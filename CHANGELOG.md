@@ -5,6 +5,8 @@ Versioning once a stable compatibility promise is published.
 
 ## [Unreleased]
 
+No user-visible changes since 0.2.1.
+
 ## [0.2.1] - 2026-08-14
 
 ### Changed

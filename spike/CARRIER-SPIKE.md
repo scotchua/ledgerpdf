@@ -124,3 +124,20 @@ engine/.venv/Scripts/python.exe spike/carrier_survival.py --fixtures DIR  # othe
 Results land in `spike/out/carrier-survival.csv`, rewritten artifacts in
 `spike/out/carriers/`. The engine venv is not in the repo — `python -m venv engine/.venv`
 then `pip install -r engine/requirements.txt`.
+
+## Closure
+
+The shipped implementation uses the recommended `dual` carrier. Saving calls
+`embed_session` from `engine/workpaper_engine/binder.py:266-275`; that function writes
+the same envelope to the document attachment collection and `/AF` array, then to the
+first page's `/AF` array (`engine/workpaper_engine/session_store.py:135-150`). Reopen
+tries the document attachment first and falls back to page attachments
+(`engine/workpaper_engine/session_store.py:158-190`).
+
+The geometry integrity check is enforced on load as a detection-and-warning check, not
+as a hard refusal to open. Every recovered session is compared with a freshly computed
+page-geometry fingerprint (`engine/workpaper_engine/session_store.py:212-225`), the main
+process carries that result into the open response (`app/src/main/index.ts:646-653`),
+and the desktop warns that marks may no longer line up while marking the opened session
+as changed (`app/src/renderer/src/App.tsx:1496-1512`). A geometry mismatch therefore
+cannot pass silently, but the binder remains available for inspection and recovery.
