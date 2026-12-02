@@ -38,6 +38,8 @@ import {
 } from '../shared/agent-roots'
 import { toSaved, type Session } from '../renderer/src/session'
 import { agentConnectCommand, unstableInstallReason } from '../shared/agent-connect'
+import { readStampLibraryFile, writeStampLibraryFileExclusive } from '../shared/stamp-library-file'
+import type { StampLibrary } from '../shared/stamp-library'
 import { argvOpenTarget } from '../shared/argv-open'
 import { acquireBinderLock, type BinderLease } from '../shared/binder-lock'
 import {
@@ -1090,6 +1092,35 @@ function registerIpc(): void {
     // Found by running the feature, not by reading the code: every model check
     // was green because none of them cross this boundary.
     allowedInputs.add(target)
+    return target
+  })
+
+  // A reusable stamp palette crosses the renderer boundary only through a
+  // person-selected file. Main reads at most 64 KiB and creates a new file
+  // exclusively, so a stale save dialog cannot replace unrelated contents.
+  ipcMain.handle('stampLibrary:open', async (event) => {
+    assertTrustedIpc(event)
+    const chosen = await dialog.showOpenDialog({
+      title: 'Import stamp library',
+      defaultPath: (await defaultSaveDir()) ?? app.getPath('home'),
+      properties: ['openFile'],
+      filters: [{ name: 'LedgerPDF stamp library', extensions: ['json'] }]
+    })
+    if (chosen.canceled || !chosen.filePaths[0]) return null
+    return readStampLibraryFile(path.resolve(chosen.filePaths[0]))
+  })
+
+  ipcMain.handle('stampLibrary:save', async (event, raw: unknown) => {
+    assertTrustedIpc(event)
+    const chosen = await dialog.showSaveDialog({
+      title: 'Export stamp library',
+      defaultPath: path.join((await defaultSaveDir()) ?? app.getPath('home'), 'Stamp Library.wptstamps.json'),
+      filters: [{ name: 'LedgerPDF stamp library', extensions: ['json'] }]
+    })
+    if (chosen.canceled || !chosen.filePath) return null
+    const selected = path.resolve(chosen.filePath)
+    const target = /\.wptstamps\.json$/i.test(selected) ? selected : selected.replace(/\.json$/i, '') + '.wptstamps.json'
+    await writeStampLibraryFileExclusive(target, raw as StampLibrary)
     return target
   })
 

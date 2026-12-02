@@ -14,6 +14,10 @@ import { ColorMenu } from './components/ColorMenu'
 import { ExportMenu } from './components/ExportMenu'
 import { LegendMenu } from './components/LegendMenu'
 import { StampMenu } from './components/StampMenu'
+import {
+  addPaletteStamp, applyStampLibraryImport, exportStampLibrary, parseStampLibrary, previewStampLibraryImport,
+  type StampLibrary, type StampLibraryDecision
+} from '../../shared/stamp-library'
 import { ConnectorMenu } from './components/ConnectorMenu'
 import { SaveMenu } from './components/SaveMenu'
 import { AgentAccessPanel } from './components/AgentAccessPanel'
@@ -49,6 +53,7 @@ import {
   movePages,
   newSession,
   nudgeBookmarkDepth,
+  normalizeStamp,
   pageForSourceIndex,
   parseSession,
   parseAmount,
@@ -1419,12 +1424,16 @@ export default function App(): React.JSX.Element {
 
   /** Save letters as a reusable stamp, and arm it immediately. */
   const addStampNamed = useCallback(
-    (raw: string) => {
-      const next = addStamp(session, raw)
-      if (next === session) return
-      const text = next.stamps![next.stamps!.length - 1]
-      apply(next, `Stamp "${text}" saved. Give it a meaning in Legend.`)
-      setArmed({ kind: 'text', text })
+    (raw: string, meaning: string) => {
+      const text = normalizeStamp(raw)
+      if (!text) return
+      try {
+        const next = addPaletteStamp(session, text, meaning)
+        if (next !== session) apply(next, `Stamp "${text}" saved to the palette.`)
+        setArmed({ kind: 'text', text })
+      } catch (error) {
+        setStatus(`Could not add "${text}": ${(error as Error).message}. Review the existing meaning in Legend.`)
+      }
     },
     [session, apply]
   )
@@ -2851,6 +2860,21 @@ export default function App(): React.JSX.Element {
             onArm={(text) => setArmed({ kind: 'text', text })}
             onAdd={addStampNamed}
             onRemove={dropStamp}
+            onExportLibrary={async () => {
+              const saved = await window.wpt.saveStampLibrary(exportStampLibrary(session))
+              if (saved) setStatus(`Stamp library exported to ${baseName(saved)}.`)
+              return saved
+            }}
+            onLoadLibrary={async () => {
+              const raw = await window.wpt.openStampLibrary()
+              if (raw === null) return null
+              const library = parseStampLibrary(raw)
+              return { library, preview: previewStampLibraryImport(session, library) }
+            }}
+            onApplyLibrary={(library: StampLibrary, decisions: Record<string, StampLibraryDecision>) => {
+              const next = applyStampLibraryImport(session, library, decisions)
+              apply(next, `Stamp library imported. Review meanings in Legend; add a legend page before sending.`)
+            }}
           />
           <span className="sep-thin" />
           {(

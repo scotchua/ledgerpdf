@@ -38,6 +38,11 @@ const EXISTING_BINDER = path.join(REPO, 'spike', 'out', 'mcp_existing.pdf')
 const MODIFIED_EXPORT = path.join(REPO, 'spike', 'out', 'mcp_modified_export.pdf')
 const UNRELATED_EXPORT = path.join(REPO, 'spike', 'out', 'mcp_unrelated_export.pdf')
 const IMAGE_OUT = path.join(REPO, 'spike', 'out', 'mcp_images.pdf')
+const STAMP_LIBRARY_OUT = path.join(REPO, 'spike', 'out', 'mcp_stamps.wptstamps.json')
+const STAMP_LIBRARY_IN = path.join(REPO, 'spike', 'out', 'mcp_stamps_in.wptstamps.json')
+const STAMP_LIBRARY_AFTER = path.join(REPO, 'spike', 'out', 'mcp_stamps_after.wptstamps.json')
+const STAMP_LEGEND_MD = path.join(REPO, 'spike', 'out', 'mcp_imported_stamp_legend.md')
+const STAMP_BINDER = path.join(REPO, 'spike', 'out', 'mcp_imported_stamp_binder.pdf')
 const MAIN_ACCESS = isolatedAgentAccess(
   path.join(REPO, 'spike', 'out', 'agent-profile-mcp'),
   [path.join(REPO, 'spike')]
@@ -82,6 +87,11 @@ rmSync(EXISTING_BINDER, { force: true })
 rmSync(MODIFIED_EXPORT, { force: true })
 rmSync(UNRELATED_EXPORT, { force: true })
 rmSync(IMAGE_OUT, { force: true })
+for (const file of [STAMP_LIBRARY_OUT, STAMP_LIBRARY_IN, STAMP_LIBRARY_AFTER]) {
+  rmSync(file, { force: true })
+}
+rmSync(STAMP_LEGEND_MD, { force: true })
+rmSync(STAMP_BINDER, { force: true })
 
 const transport = new StdioClientTransport({
   command: process.execPath,
@@ -1223,6 +1233,92 @@ check(
   'a connector is not a legend row — a circled 1 has no meaning to define',
   !/^1\t/m.test(legendSet.text),
   legendSet.text.split('\n').join(' | ').slice(0, 110)
+)
+
+const stampExport = await call('binder_export_stamp_library', { output: STAMP_LIBRARY_OUT })
+const stampBytes = readFileSync(STAMP_LIBRARY_OUT)
+const stampData = JSON.parse(stampBytes.toString('utf8'))
+check(
+  'MCP exports a bounded reusable stamp library in an approved folder',
+  !stampExport.isError && stampData.format === 'ledgerpdf-stamp-library' &&
+    stampData.meanings.GL === 'Agrees to general ledger' && stampBytes.length < 65536 &&
+    !JSON.stringify(stampData).includes('marks'),
+  stampExport.text
+)
+const repeatedStampExport = await call('binder_export_stamp_library', { output: STAMP_LIBRARY_OUT })
+check(
+  'MCP stamp export never overwrites an existing file',
+  repeatedStampExport.isError && readFileSync(STAMP_LIBRARY_OUT).equals(stampBytes),
+  repeatedStampExport.text
+)
+writeFileSync(STAMP_LIBRARY_IN, JSON.stringify({
+  format: 'ledgerpdf-stamp-library', version: 1,
+  stamps: ['GL', 'PY'], meanings: { GL: 'A different meaning', PY: 'Agrees to prior year' }
+}))
+const stampPreview = await call('binder_import_stamp_library', { file: STAMP_LIBRARY_IN })
+check(
+  'MCP import previews the conflicting marked meaning without changing it',
+  !stampPreview.isError && stampPreview.text.includes('A different meaning') &&
+    stampPreview.text.includes('Agrees to general ledger') && stampPreview.text.includes('"inUse": true'),
+  stampPreview.text.slice(0, 180)
+)
+const stampUnresolved = await call('binder_import_stamp_library', { file: STAMP_LIBRARY_IN, apply: true })
+const stampRedefine = await call('binder_import_stamp_library', {
+  file: STAMP_LIBRARY_IN, apply: true, decisions: { GL: 'use-imported' }
+})
+check(
+  'MCP refuses unresolved or destructive meaning conflicts',
+  stampUnresolved.isError && stampRedefine.isError,
+  `${stampUnresolved.text} | ${stampRedefine.text}`
+)
+const stampKeep = await call('binder_import_stamp_library', {
+  file: STAMP_LIBRARY_IN, apply: true, decisions: { GL: 'keep-existing' }
+})
+await call('binder_export_stamp_library', { output: STAMP_LIBRARY_AFTER })
+const afterStamps = JSON.parse(readFileSync(STAMP_LIBRARY_AFTER, 'utf8'))
+const journalBeforeRepeat = await call('binder_history')
+const stampRepeated = await call('binder_import_stamp_library', {
+  file: STAMP_LIBRARY_IN, apply: true, decisions: { GL: 'keep-existing' }
+})
+const journalAfterRepeat = await call('binder_history')
+check('reapplying the same stamp library leaves the journal intact',
+  !stampRepeated.isError && /no changes/i.test(stampRepeated.text) &&
+    !journalBeforeRepeat.isError && /Imported stamp library[^\n]*structural/.test(journalBeforeRepeat.text) &&
+    journalAfterRepeat.text === journalBeforeRepeat.text,
+  stampRepeated.text)
+check(
+  'MCP import adds a new stamp while preserving the marked GL meaning',
+  !stampKeep.isError && afterStamps.stamps.includes('PY') &&
+    afterStamps.meanings.PY === 'Agrees to prior year' &&
+    afterStamps.meanings.GL === 'Agrees to general ledger',
+  stampKeep.text
+)
+
+// A library is reusable across binders, but importing it does not silently
+// rewrite a recipient-facing PDF. The reviewer must place the stamp and add
+// a legend page, just as the desktop flow requires.
+await call('binder_new')
+await call('binder_add_pdfs', { paths: [a] })
+const importedInB = await call('binder_import_stamp_library', {
+  file: STAMP_LIBRARY_OUT, apply: true
+})
+const binderBPage = [...(await call('binder_status')).text.matchAll(/\bpg_\d+\b/g)][0]?.[0]
+const placedInB = await call('binder_place_mark', {
+  pageId: binderBPage, kind: 'text', nx: 0.4, ny: 0.4, text: 'GL'
+})
+const meaningInB = await call('binder_legend')
+const importedMeaning = JSON.parse(readFileSync(STAMP_LIBRARY_OUT, 'utf8')).meanings.GL
+writeFileSync(STAMP_LEGEND_MD,
+  `# Tickmark legend\n\n| Mark | Meaning |\n| --- | --- |\n| GL | ${importedMeaning} |\n`)
+await call('binder_add_pdfs', { paths: [STAMP_LEGEND_MD] })
+const exportedB = await call('binder_export', { output: STAMP_BINDER })
+const extractedB = await engine({ cmd: 'text', path: STAMP_BINDER, words: false })
+check(
+  'library from binder A works in binder B and its explicit legend page exports',
+  !importedInB.isError && !placedInB.isError && !exportedB.isError &&
+    meaningInB.text.includes(importedMeaning) &&
+    extractedB.ok && extractedB.text.pages.some((p) => p.text.includes(importedMeaning)),
+  `${importedInB.text} | ${exportedB.text}`
 )
 
 await call('binder_new')

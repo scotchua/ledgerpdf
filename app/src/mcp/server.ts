@@ -111,6 +111,13 @@ import { recordFootingException } from '../renderer/src/footing-exceptions'
 import { reviewSnapshot } from '../renderer/src/review'
 import { followUpFootingException, footingExceptionCoverSnapshot } from '../renderer/src/footing-exceptions'
 import { evidenceLocation, handoffDraftShape, handoffSchema } from '../renderer/src/handoff'
+import {
+  applyStampLibraryImport,
+  exportStampLibrary,
+  previewStampLibraryImport,
+  type StampLibraryDecision
+} from '../shared/stamp-library'
+import { readStampLibraryFile, writeStampLibraryFileExclusive } from '../shared/stamp-library-file'
 
 // ------------------------------------------------------------------- state
 
@@ -980,6 +987,66 @@ registerTool(
           ? `\n\nNo meaning recorded for: ${missing.join(', ')}. A mark without a meaning is not evidence — ask the reviewer what it means rather than guessing.`
           : '')
     )
+  }
+)
+
+registerTool(
+  'binder_export_stamp_library',
+  {
+    title: 'Export reusable stamp library',
+    description:
+      'Write this binder’s custom text stamps and their meanings to a new local JSON file in an approved folder. Existing files are never replaced; no placed marks or binder pages leave with the library.',
+    inputSchema: { output: z.string().describe('New .wptstamps.json path in an approved folder') }
+  },
+  async ({ output }) => {
+    try {
+      const target = resolveAllowedPath(output, { mustExist: false, purpose: 'exporting a stamp library' })
+      if (!target.toLowerCase().endsWith('.wptstamps.json')) {
+        return fail('stamp library output must end in .wptstamps.json')
+      }
+      const library = exportStampLibrary(session)
+      await writeStampLibraryFileExclusive(target, library)
+      return text(`Exported ${library.stamps.length} custom stamp(s) and ` +
+        `${Object.keys(library.meanings).length} meaning(s) to ${target}.`)
+    } catch (error) {
+      return fail(`stamp library export refused: ${(error as Error).message}`)
+    }
+  }
+)
+
+registerTool(
+  'binder_import_stamp_library',
+  {
+    title: 'Preview or import reusable stamp library',
+    description:
+      'Read a bounded local stamp library from an approved folder. Default is preview only. Set apply=true to add its stamps and meanings; every conflicting meaning needs an explicit per-stamp choice. A meaning already used by a mark in this binder cannot be redefined.',
+    inputSchema: {
+      file: z.string().describe('Existing .wptstamps.json path in an approved folder'),
+      apply: z.boolean().optional().describe('False or absent: preview only'),
+      decisions: z.record(z.string(), z.enum(['keep-existing', 'use-imported'])).optional()
+    }
+  },
+  async ({ file, apply, decisions }) => {
+    try {
+      const source = resolveAllowedPath(file, { mustExist: true, purpose: 'reading a stamp library' })
+      if (!source.toLowerCase().endsWith('.wptstamps.json')) {
+        return fail('stamp library input must end in .wptstamps.json')
+      }
+      const library = await readStampLibraryFile(source)
+      const preview = previewStampLibraryImport(session, library)
+      if (!apply) return text(JSON.stringify({ file: source, preview }, null, 2))
+      // Validate before opening an agent run or recording a mutation.
+      const next = applyStampLibraryImport(session, library, decisions as Record<string, StampLibraryDecision> | undefined)
+      if (next === session) return text('Stamp library already matches the selected meanings. No changes.')
+      mutating('import_stamp_library',
+        `Imported stamp library: ${preview.additions.length} addition(s), ` +
+        `${preview.conflicts.length} resolved conflict(s)`, true)
+      session = { ...session, stamps: next.stamps, legend: next.legend }
+      return text(`Imported stamp library: ${preview.additions.length} addition(s), ` +
+        `${preview.conflicts.length} resolved conflict(s).`)
+    } catch (error) {
+      return fail(`stamp library import refused: ${(error as Error).message}`)
+    }
   }
 )
 

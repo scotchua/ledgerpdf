@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
+import type { StampLibrary } from '../shared/stamp-library'
 
 /**
  * The entire surface the renderer gets. Everything is an explicit,
@@ -95,6 +96,14 @@ const api = {
    */
   writeLegendDoc: (markdown: string): Promise<string> =>
     ipcRenderer.invoke('binder:writeLegendDoc', markdown),
+
+  /** Main opens a person-selected, bounded local stamp library JSON file. */
+  openStampLibrary: (): Promise<StampLibrary | null> =>
+    ipcRenderer.invoke('stampLibrary:open'),
+
+  /** Main asks the person for a destination and creates a new file only. */
+  saveStampLibrary: (library: StampLibrary): Promise<string | null> =>
+    ipcRenderer.invoke('stampLibrary:save', library),
 
   confirmDiscard: (): Promise<boolean> => ipcRenderer.invoke('session:confirmDiscard'),
 
