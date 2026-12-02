@@ -26,6 +26,10 @@ const api = {
   probe: (filePath: string): Promise<{ ok: boolean; probe?: unknown; error?: string }> =>
     ipcRenderer.invoke('engine:probe', filePath),
 
+  /** Positional words on one explicitly opened source page. */
+  pageWords: (filePath: string, sourceIndex: number, expectedSha256: string): Promise<{ ok: boolean; text?: unknown; error?: string }> =>
+    ipcRenderer.invoke('engine:pageWords', filePath, sourceIndex, expectedSha256),
+
   chooseBinderOutput: (suggested: string): Promise<string | null> =>
     ipcRenderer.invoke('dialog:saveBinderAs', suggested),
 
@@ -48,6 +52,7 @@ const api = {
         session: unknown
         payloadIntact: boolean
         geometryMatches: boolean
+        changedEvidencePageIds: string[]
         pendingAutosave?: unknown
       }
     | { kind: 'plain'; path: string; reason?: string; flattened?: boolean }

@@ -7,6 +7,8 @@ import { SendOutPreflight } from './components/SendOutPreflight'
 import { MarkInspector } from './components/MarkInspector'
 import { ShapeInspector } from './components/ShapeInspector'
 import { Keypad } from './components/Keypad'
+import { sourceWordPresent, type TapeSourceCandidate } from './components/TapeSourcePicker'
+import { keypadButtonKeepsNativeKey, printedOperandMatchesOp, sourceHighlightForPage } from './tape-ui-routing'
 import { StatusMenu } from './components/StatusMenu'
 import { ColorMenu } from './components/ColorMenu'
 import { ExportMenu } from './components/ExportMenu'
@@ -19,6 +21,7 @@ import { PageView } from './components/PageView'
 import { ThumbnailRail } from './components/ThumbnailRail'
 import { MARK_COLOR } from './components/MarkLayer'
 import { forgetDoc } from './pdf'
+import { followUpFootingException } from './footing-exceptions'
 import {
   MARK_SIZE_DEFAULT,
   addBookmark,
@@ -31,6 +34,8 @@ import {
   clearBookmarkPage,
   addStamp,
   addTape,
+  compareTapeToStated,
+  pushTapeEntry,
   agentCreatedItems,
   legendMarkdown,
   legendEntries,
@@ -90,10 +95,13 @@ import {
   type StatusDef,
   type StatusParts,
   type TapeEntry,
+  type TapeSource,
   type TapeOp,
   type Session,
   type SourceDoc,
-  type ToolKind
+  type ToolKind,
+  sourceOf,
+  tapeSourceAvailable
 } from './session'
 import { reviewSnapshot } from './review'
 import {
@@ -157,6 +165,7 @@ export default function App(): React.JSX.Element {
   const [status, setStatus] = useState('Add PDFs or images to start a binder.')
   const [busy, setBusy] = useState(false)
   const [pageCounts, setPageCounts] = useState(true)
+  const [includeTapeVariance, setIncludeTapeVariance] = useState(true)
   const [sideW, setSideW] = useState(300)
   const [autoEditKey, setAutoEditKey] = useState<string | null>(null)
   const [armed, setArmed] = useState<{ kind: ToolKind; text?: string } | null>(null)
@@ -211,6 +220,9 @@ export default function App(): React.JSX.Element {
   const [tapeBuffer, setTapeBuffer] = useState('')
   const [tapeOp, setTapeOp] = useState<TapeOp>('+')
   const [keypadOpen, setKeypadOpen] = useState(true)
+  const [sourceHighlight, setSourceHighlight] = useState<TapeSource | null>(null)
+  const [sourceJumpSeq, setSourceJumpSeq] = useState(0)
+  const displayedSourceHighlight = sourceHighlightForPage(sourceHighlight, currentId)
   const [markSizes, setMarkSizes] = useState<MarkSizePreferences>({})
   const [shapeColor, setShapeColor] = useState<ShapeColor>('red')
   const [selectedShapeId, setSelectedShapeId] = useState<string | null>(null)
@@ -247,6 +259,16 @@ export default function App(): React.JSX.Element {
     () => (session.tapes ?? []).find((t) => t.id === activeTapeId) ?? null,
     [session.tapes, activeTapeId]
   )
+  useEffect(() => {
+    if (!sourceHighlight) return
+    const stillLinked = (session.tapes ?? []).some((tape) => tape.entries.some((entry) =>
+      entry.source?.page === sourceHighlight.page &&
+      entry.source.fingerprint === sourceHighlight.fingerprint &&
+      entry.source.sourceIndex === sourceHighlight.sourceIndex &&
+      entry.source.text === sourceHighlight.text &&
+      entry.source.rect.every((number, index) => number === sourceHighlight.rect[index])))
+    if (!displayedSourceHighlight || !stillLinked || !tapeSourceAvailable(session, sourceHighlight)) setSourceHighlight(null)
+  }, [session, sourceHighlight, displayedSourceHighlight])
   // The binder's own attribution wins; the machine's stored initials are the
   // default a fresh session starts from. Falling back here is what keeps the
   // palette's initials button live on a new binder instead of a dead dash.
@@ -261,6 +283,7 @@ export default function App(): React.JSX.Element {
   /** Annotations an agent placed, so the status bar can say so on open. */
   const aiCount = agentCreatedItems(session)
   const review = useMemo(() => reviewSnapshot(session), [session])
+  const openReviewCount = review.active.length + review.handoffPending.length + review.footingExceptions.length
   const serializedSession = useMemo(() => JSON.stringify(session), [session])
   /** Monotonic guard against a stale agent replacing newer user/agent work. */
   const liveRevision = useRef(0)
@@ -768,6 +791,7 @@ export default function App(): React.JSX.Element {
       const target = pages[Math.min(pages.length - 1, Math.max(0, index))]
       if (!target) return
       setCurrentId(target.id)
+      setSourceHighlight(null)
       setSelected(new Set([target.id]))
       setSelectedMarkId(null)
       setSelectedShapeId(null)
@@ -783,6 +807,7 @@ export default function App(): React.JSX.Element {
       const next = pages[Math.min(pages.length - 1, Math.max(0, i + dir))]
       if (next) {
         setCurrentId(next.id)
+        setSourceHighlight(null)
         setSelected(new Set([next.id]))
       }
     },
@@ -1074,6 +1099,10 @@ export default function App(): React.JSX.Element {
         setActiveTapeId(null)
         return
       }
+      if (tape.footing) {
+        setStatus('This tape has a recorded footing comparison. Start a new tape for changes.')
+        return
+      }
 
       const before = { entries: tape.entries, buffer: tapeBuffer, op: tapeOp }
       const after = tapeKeyPress(before, key)
@@ -1104,7 +1133,15 @@ export default function App(): React.JSX.Element {
   const editTapeEntry = useCallback(
     (index: number, patch: Partial<TapeEntry>) => {
       if (!activeTapeId) return
-      apply(updateTapeEntry(session, activeTapeId, index, patch), 'Tape line updated.')
+      const tape = (session.tapes ?? []).find((item) => item.id === activeTapeId)
+      const previous = tape?.entries[index]
+      if (patch.value !== undefined && previous && patch.value === previous.value) return
+      if (tape?.footing && (patch.value !== undefined || patch.op !== undefined)) {
+        setStatus('This tape has a recorded footing comparison. Start a new tape for changes.')
+        return
+      }
+      apply(updateTapeEntry(session, activeTapeId, index,
+        patch.value !== undefined && previous?.source ? { ...patch, source: undefined } : patch), 'Tape line updated.')
     },
     [activeTapeId, session, apply]
   )
@@ -1112,10 +1149,81 @@ export default function App(): React.JSX.Element {
   const removeTapeLine = useCallback(
     (index: number) => {
       if (!activeTapeId) return
+      if ((session.tapes ?? []).find((item) => item.id === activeTapeId)?.footing) {
+        setStatus('This tape has a recorded footing comparison. Start a new tape for changes.')
+        return
+      }
       apply(removeTapeEntry(session, activeTapeId, index), 'Tape line removed.')
     },
     [activeTapeId, session, apply]
   )
+
+  const pickTapeSource = useCallback((index: number | null, candidate: TapeSourceCandidate) => {
+    if (!activeTapeId || !tapeSourceAvailable(session, candidate.source)) {
+      setStatus('Printed figure is unavailable or its source has changed.')
+      return
+    }
+    const tape = (session.tapes ?? []).find((item) => item.id === activeTapeId)
+    if (!tape) return
+    if (index !== null) {
+      const op = tape.entries[index]?.op
+      if (!op || !printedOperandMatchesOp(op, candidate.negative)) {
+        setStatus('The printed sign does not match this line. Choose a matching figure or start a new line.')
+        return
+      }
+    }
+    if (tape.footing && (index === null || !tape.entries[index] ||
+        Math.round(tape.entries[index].value * 100) !== Math.round(candidate.value * 100))) {
+      setStatus('A checked tape can only relink the same line amount. Start a new tape for new figures.')
+      return
+    }
+    const entry: TapeEntry = {
+      value: candidate.value,
+      op: index === null ? (candidate.negative ? '-' : '+') : (tape.entries[index]?.op ?? '+'),
+      source: candidate.source,
+      ...(index === null ? { note: '' } : {})
+    }
+    const next = index === null
+      ? pushTapeEntry(session, activeTapeId, entry)
+      : updateTapeEntry(session, activeTapeId, index, { value: entry.value, source: entry.source })
+    apply(next, `Linked ${formatAmount(candidate.value)} to a printed figure.`)
+  }, [activeTapeId, session, apply])
+
+  const jumpTapeSource = useCallback(async (target: TapeSource) => {
+    const page = session.pages.find((item) => item.id === target.page)
+    const container = page ? sourceOf(session, page) : undefined
+    if (!page || !container?.fingerprint?.sha256 || !tapeSourceAvailable(session, target)) {
+      setSourceHighlight(null)
+      setStatus('Source page is unavailable or has changed. Relink this line.')
+      return
+    }
+    try {
+      const startedAt = liveRevision.current
+      const result = await window.wpt.pageWords(container.path, page.index, container.fingerprint.sha256)
+      if (liveRevision.current !== startedAt || !result.ok) throw new Error('Source changed while opening it')
+      const data = result.text as { pages?: Array<{ words?: unknown[]; source?: string; words_truncated?: boolean }> } | undefined
+      const extracted = data?.pages?.[0]
+      if (!extracted || extracted.source !== 'pdf' || extracted.words_truncated ||
+          !sourceWordPresent(extracted.words ?? [], page, target)) throw new Error('Printed figure could not be verified')
+      setCurrentId(page.id)
+      setSelected(new Set([page.id]))
+      setSourceHighlight(target)
+      setSourceJumpSeq((number) => number + 1)
+      setStatus(`Showing printed figure ${target.text} on page ${session.pages.indexOf(page) + 1}.`)
+    } catch {
+      setSourceHighlight(null)
+      setStatus('Printed figure could not be verified. Relink this line to a current source.')
+    }
+  }, [session])
+
+  const compareStatedTotal = useCallback((raw: string) => {
+    if (!activeTapeId) return
+    const result = compareTapeToStated(session, activeTapeId, raw)
+    if ('error' in result) return setStatus(result.error)
+    const tape = result.session.tapes?.find((item) => item.id === activeTapeId)
+    apply(result.session, tape && Math.round(tapeTotal(tape.entries) * 100) === tape.footing?.expectedCents
+      ? 'Tape matches the stated total.' : 'Tape does not foot. A review exception was recorded.')
+  }, [activeTapeId, session, apply])
 
   // Dragging and captioning fire continuously; fold each gesture into the undo
   // entry that opened it rather than one per pointer event or keystroke.
@@ -1369,7 +1477,7 @@ export default function App(): React.JSX.Element {
       setStatus(flatten ? 'Preparing copy…' : 'Saving…')
       try {
         const res = await window.wpt.exportBinder(
-          toExportSpec(target, out, { pageCounts, flatten, embedSession: !flatten })
+          toExportSpec(target, out, { pageCounts, flatten, embedSession: !flatten, includeVariance: includeTapeVariance })
         )
         if (res.ok) {
           const r = res.result as {
@@ -1395,7 +1503,7 @@ export default function App(): React.JSX.Element {
         setBusy(false)
       }
     },
-    [pageCounts]
+    [pageCounts, includeTapeVariance]
   )
 
   /** Save the binder. One file, one action. */
@@ -1550,7 +1658,8 @@ export default function App(): React.JSX.Element {
         parsed.session,
         probed.probe as ProbeWire,
         res.workingPath,
-        baseName(res.path)
+        baseName(res.path),
+        res.changedEvidencePageIds
       )
       if (rebound.error) {
         await releaseFailedNext(res.path)
@@ -1567,7 +1676,8 @@ export default function App(): React.JSX.Element {
           rebound.session,
           probed.probe as ProbeWire,
           res.workingPath,
-          baseName(res.path)
+          baseName(res.path),
+          res.changedEvidencePageIds
         )
         const choice = await window.wpt.chooseAutosave(
           res.path,
@@ -1601,16 +1711,17 @@ export default function App(): React.JSX.Element {
       // will look fine, and some of them will be in the wrong place. Say that
       // plainly rather than opening quietly.
       const moved = !res.geometryMatches
+      const changedEvidenceCount = res.changedEvidencePageIds.length
 
       await releasePrevious(res.path)
       adoptSession(
         nextSession,
         res.path,
         moved
-          ? `${recoveredAutosave ? 'Recovered unsaved changes in' : 'Opened'} ${baseName(res.path)} — WARNING: another program changed the pages since this was saved, so marks may no longer line up. Check before relying on them${recoveredAutosave ? ', then Save.' : '.'}`
+          ? `${recoveredAutosave ? 'Recovered unsaved changes in' : 'Opened'} ${baseName(res.path)} — WARNING: another program changed the pages since this was saved, so marks may no longer line up. Check before relying on them${recoveredAutosave ? ', then Save.' : '.'}${changedEvidenceCount ? ` ${changedEvidenceCount} affected source jump(s) are disabled until relinked; footing exceptions remain open.` : ''}`
           : recoveredAutosave
-            ? `Recovered unsaved changes in ${baseName(res.path)} — review them, then Save to make them permanent.`
-            : `Opened ${baseName(res.path)} — ${nextSession.pages.length} pages.`,
+            ? `Recovered unsaved changes in ${baseName(res.path)} — review them, then Save to make them permanent.${changedEvidenceCount ? ` ${changedEvidenceCount} affected source jump(s) are disabled until relinked; footing exceptions remain open.` : ''}`
+            : `Opened ${baseName(res.path)} — ${nextSession.pages.length} pages.${changedEvidenceCount ? ` ${changedEvidenceCount} affected source jump(s) are disabled until relinked; footing exceptions remain open.` : ''}`,
         !moved && !recoveredAutosave
       )
       return
@@ -2379,13 +2490,17 @@ export default function App(): React.JSX.Element {
       // Without this, typing reviewer initials armed the F stamp on "F" and
       // — much worse — deleted a binder page on Backspace. The bookmark rename
       // input guards itself with stopPropagation; this covers every field.
-      const el = e.target as HTMLElement | null
+      const el = e.target instanceof Element ? e.target as HTMLElement : null
       const saveKey = (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's'
       if (el && (el.isContentEditable || /^(input|textarea|select)$/i.test(el.tagName))) {
         // Inspector fields already update the session while typing. Other
         // dialogs/fields keep their own drafts and still own every shortcut.
         if (!(saveKey && el.hasAttribute('data-inspector-id'))) return
       }
+      // Native buttons in the keypad's source picker and footing form need
+      // Enter/Space to activate themselves. A live tape must not steal them.
+      if (el?.tagName === 'BUTTON' && el.closest('.keypad') &&
+          keypadButtonKeepsNativeKey(e.key, el.classList.contains('kp-key'))) return
 
       // A modal owns the keyboard for as long as it is up, whatever happens to
       // have focus. The field guard above is not enough on its own: the click
@@ -2579,6 +2694,8 @@ export default function App(): React.JSX.Element {
             for Save. Settings belong at the edge, before the work. */}
         <ExportMenu
           numbering={numberCfg}
+          includeTapeVariance={includeTapeVariance}
+          onIncludeTapeVariance={setIncludeTapeVariance}
           onNumbering={(patch) =>
             apply({ ...session, numbering: { ...numberCfg, ...patch } }, 'Binder options updated.')
           }
@@ -2826,7 +2943,7 @@ export default function App(): React.JSX.Element {
       {pages.length > 0 && (
         <div className="binder-review-bar">
           <button
-            className={review.active.length || review.handoffPending.length ? 'has-open' : ''}
+            className={openReviewCount ? 'has-open' : ''}
             aria-haspopup="dialog"
             onClick={() => {
               setReviewTab('attention')
@@ -2838,8 +2955,9 @@ export default function App(): React.JSX.Element {
           <span>
             {review.active.length
               ? `${review.active.length} page${review.active.length === 1 ? '' : 's'} need${review.active.length === 1 ? 's' : ''} attention`
-              : review.handoffPending.length ? 'Compilation needs review' : 'No flagged findings'}
+              : review.handoffPending.length ? 'Compilation needs review' : review.footingExceptions.length ? 'Footing needs review' : 'No flagged findings'}
             {review.handoffPending.length > 0 && ` · ${review.handoffPending.length} compilation item(s)`}
+            {review.footingExceptions.length > 0 && ` · ${review.footingExceptions.length} footing exception(s)`}
             {' · '}{review.statuses.unset} page{review.statuses.unset === 1 ? '' : 's'} without review status
           </span>
         </div>
@@ -2947,6 +3065,8 @@ export default function App(): React.JSX.Element {
             />
             <PageView
               session={session}
+              sourceHighlight={displayedSourceHighlight}
+              sourceJumpSeq={sourceJumpSeq}
               page={current}
               pageIndex={currentIndex}
               pageCount={pages.length}
@@ -2965,6 +3085,7 @@ export default function App(): React.JSX.Element {
               onMoveTape={moveTape}
               onTitleTape={titleTape}
               onDeleteTape={deleteTape}
+              onJumpTapeSource={jumpTapeSource}
               shapeColor={shapeColor}
               selectedShapeId={selectedShapeId}
               onDrawShape={drawShape}
@@ -3004,6 +3125,11 @@ export default function App(): React.JSX.Element {
             )
           }}
           onRevert={revertAgentRun}
+          onFollowUpFooting={(id, reason, by) => {
+            const result = followUpFootingException(session, id, reason, by)
+            if ('error' in result) return setStatus(result.error)
+            apply(result.session, 'Footing exception follow-up saved; the finding remains open.')
+          }}
           onResolveHandoff={(id) => apply(resolveHandoffItem(session, id, reviewerInitials), 'Compilation item resolved by reviewer.')}
           filingSections={filingSections(session)}
           reviewerInitials={reviewerInitials}
@@ -3105,11 +3231,22 @@ export default function App(): React.JSX.Element {
       {activeTape && keypadOpen && (
         <Keypad
           tape={activeTape}
+          session={session}
           buffer={tapeBuffer}
           pendingOp={tapeOp}
           onKey={tapeKey}
           onEditEntry={editTapeEntry}
           onRemoveEntry={removeTapeLine}
+          onPickSource={pickTapeSource}
+          onJumpSource={jumpTapeSource}
+          sourceShowing={!!displayedSourceHighlight}
+          onBackToTape={() => {
+            setSourceHighlight(null)
+            setCurrentId(activeTape.page)
+            setSelected(new Set([activeTape.page]))
+            setStatus(`Returned to tape on page ${session.pages.findIndex((page) => page.id === activeTape.page) + 1}.`)
+          }}
+          onCompareStated={compareStatedTotal}
           onClose={() => {
             setKeypadOpen(false)
             setActiveTapeId(null)
@@ -3154,14 +3291,14 @@ export default function App(): React.JSX.Element {
             <>
               {' '}·{' '}
               <button
-                className={`review-count link${review.active.length || review.handoffPending.length ? ' has-open' : ''}`}
+                className={`review-count link${openReviewCount ? ' has-open' : ''}`}
                 onClick={() => {
                   setReviewTab('attention')
                   setReviewOpen(true)
                 }}
                 title="Open the Review Center: exceptions, coverage, and agent work"
               >
-                Review · {review.active.length + review.handoffPending.length} open
+                Review · {openReviewCount} open
               </button>
             </>
           ) : null}

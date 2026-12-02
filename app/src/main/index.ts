@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url'
 import {
   BrowserWindow,
   app,
-  dialog,
+  dialog as electronDialog,
   ipcMain,
   net,
   protocol,
@@ -83,6 +83,23 @@ const packageUiSmoke = !isDev && process.argv.includes('--wpt-package-ui-smoke')
 /** Either headless verification run. Not a person launching the app. */
 const packageSmoke = packageUiSmoke || (!isDev && process.argv.includes('--wpt-package-smoke'))
 
+// Automated runs render and capture a real Chromium page without activating a
+// native window. A developer can opt into a visible isolated run for debugging.
+const backgroundTest = packageSmoke || (isDev && Boolean(process.env.WPT_DEV_USERDATA) &&
+  process.env.WPT_DEV_SHOW_WINDOW !== '1')
+if (process.platform === 'darwin' && backgroundTest) app.setActivationPolicy('prohibited')
+
+// A native file chooser or alert can activate the app even when its binder
+// window is hidden. Scripted dialog responses are handled at their call sites.
+const dialog: Pick<Electron.Dialog, 'showOpenDialog' | 'showSaveDialog' | 'showMessageBox'> = backgroundTest ? {
+  showOpenDialog: async () => ({ canceled: true, filePaths: [] as string[] }),
+  showSaveDialog: async () => ({ canceled: true, filePath: '' }),
+  showMessageBox: async (...args: [Electron.MessageBoxOptions] | [Electron.BaseWindow, Electron.MessageBoxOptions]) => {
+    const options = args.length === 2 ? args[1] : args[0]
+    return { response: options.cancelId ?? 0, checkboxChecked: false }
+  }
+} : electronDialog
+
 /**
  * Identity. Without this Electron calls itself "Electron" in the menu bar,
  * ⌘-Tab and the Dock — confusing when what you are actually running is a
@@ -154,7 +171,7 @@ function requestOpen(target: string): void {
     return
   }
   win.webContents.send('binder:openPath', target)
-  win.focus()
+  if (!backgroundTest) win.focus()
 }
 
 app.on('open-file', (event, filePath) => {
@@ -620,6 +637,7 @@ async function openBinderAt(target: string): Promise<unknown> {
       flattened?: boolean
       payload_intact?: boolean
       geometry_matches?: boolean
+      changed_evidence_page_ids?: string[]
       session?: unknown
     }
 
@@ -688,6 +706,9 @@ async function openBinderAt(target: string): Promise<unknown> {
       session: info.session,
       payloadIntact: info.payload_intact === true,
       geometryMatches: info.geometry_matches === true,
+      changedEvidencePageIds: Array.isArray(info.changed_evidence_page_ids)
+        ? info.changed_evidence_page_ids.filter((id): id is string => typeof id === 'string')
+        : [],
       ...(pendingAutosave !== undefined ? { pendingAutosave } : {})
     }
 }
@@ -794,6 +815,27 @@ function registerIpc(): void {
     assertTrustedIpc(_e)
     const abs = assertAllowed(allowedInputs, p, 'file')
     return runEngine({ cmd: 'probe', path: abs })
+  })
+
+  ipcMain.handle('engine:pageWords', async (_e, p: unknown, sourceIndex: unknown, expectedSha256: unknown) => {
+    assertTrustedIpc(_e)
+    const abs = assertAllowed(allowedInputs, p, 'file')
+    if (!Number.isSafeInteger(sourceIndex) || (sourceIndex as number) < 0) {
+      throw new Error('refused: invalid source page index')
+    }
+    if (typeof expectedSha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(expectedSha256)) {
+      throw new Error('refused: missing source fingerprint')
+    }
+    const probe = await runEngine({ cmd: 'probe', path: abs })
+    if (!probe.ok || (probe.probe as { fingerprint?: { sha256?: string } } | undefined)?.fingerprint?.sha256 !== expectedSha256) {
+      throw new Error('refused: source file has changed')
+    }
+    const text = await runEngine({ cmd: 'text', path: abs, pages: [sourceIndex], words: true, ocr: false })
+    const after = await runEngine({ cmd: 'probe', path: abs })
+    if (!after.ok || (after.probe as { fingerprint?: { sha256?: string } } | undefined)?.fingerprint?.sha256 !== expectedSha256) {
+      throw new Error('refused: source file changed during extraction')
+    }
+    return text
   })
 
   /**
@@ -1320,7 +1362,10 @@ function createWindow(): void {
     backgroundColor: '#F7F6F2',
     title: 'LedgerPDF',
     show: false,
+    focusable: !backgroundTest,
+    skipTaskbar: backgroundTest,
     webPreferences: {
+      backgroundThrottling: !backgroundTest,
       preload: path.join(__dirname, '../preload/index.js'),
       contextIsolation: true,
       nodeIntegration: false,
@@ -1348,7 +1393,7 @@ function createWindow(): void {
   win.webContents.on('will-navigate', (event) => event.preventDefault())
 
   win.once('ready-to-show', () => {
-    win.show()
+    if (!backgroundTest) win.show()
     /**
      * Dev seam: close the window after N ms, leaving the process running.
      *

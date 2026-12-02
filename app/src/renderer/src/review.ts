@@ -15,6 +15,7 @@ import {
   statusCounts,
   statusDefs,
   statusOf,
+  tapeSourceAvailable,
   type JournalEntry,
   type Mark,
   type PageStatus,
@@ -22,6 +23,7 @@ import {
   type StatusDef
 } from './session'
 import { handoffItems, type HandoffItem, type CompilationHandoff } from './handoff'
+import { footingExceptions, type FootingException } from './footing-exceptions'
 
 export type ReviewFindingKind = 'note' | 'cross'
 
@@ -45,6 +47,11 @@ export interface ReviewPage {
   findings: ReviewFinding[]
   /** True means a reviewer status was applied after every finding on the page. */
   resolved: boolean
+}
+
+export interface ReviewFootingException extends FootingException {
+  pageNumber: number
+  sourceName: string
 }
 
 export interface SourceCoverage {
@@ -77,6 +84,8 @@ export interface ReviewRun {
 export type ReadinessLevel = 'attention' | 'advisory'
 export type ReadinessKind =
   | 'open-items'
+  | 'footing-exceptions'
+  | 'unavailable-tape-sources'
   | 'connector-integrity'
   | 'stale-cover'
   | 'source-coverage'
@@ -102,6 +111,7 @@ export interface ReviewSnapshot {
   agentStatuses: Record<string, number>
   active: ReviewPage[]
   resolved: ReviewPage[]
+  footingExceptions: ReviewFootingException[]
   sources: SourceCoverage[]
   connectorIssues: ConnectorIssue[]
   coverStale: boolean
@@ -144,13 +154,15 @@ function pageResolved(status: StatusDef | null, record: PageStatus | null, findi
 export function reviewPages(session: Session): { active: ReviewPage[]; resolved: ReviewPage[] } {
   const active: ReviewPage[] = []
   const resolved: ReviewPage[] = []
+  const exceptions = footingExceptions(session)
+  const exceptionMarkIds = new Set(exceptions.map((item) => item.markId))
   session.pages.forEach((page, index) => {
     const source = session.sources.find((candidate) => candidate.id === page.source)
     const marks = (session.marks ?? []).filter(
       (mark): mark is Mark & { kind: ReviewFindingKind } =>
         mark.page === page.id && (mark.kind === 'note' || mark.kind === 'cross')
     )
-    const findings: ReviewFinding[] = marks.map((mark) => ({
+    const findings: ReviewFinding[] = marks.filter((mark) => !exceptionMarkIds.has(mark.id)).map((mark) => ({
       id: mark.id,
       kind: mark.kind,
       ...(mark.note ? { note: mark.note } : {}),
@@ -161,6 +173,8 @@ export function reviewPages(session: Session): { active: ReviewPage[]; resolved:
     }))
     const status = statusOf(session, page.id)
     const statusRecord = session.statuses?.[page.id] ?? null
+    if (!findings.length && status?.id === 'open' &&
+      exceptions.some((item) => item.page === page.id && item.id === statusRecord?.footingExceptionId)) return
 
     // A plain reviewed/N/A page is coverage, not an issue. A plain Open page
     // is still a handoff even if its explanatory note has not been added yet.
@@ -308,6 +322,15 @@ function plural(n: number, one: string, many = `${one}s`): string {
 
 export function reviewSnapshot(session: Session): ReviewSnapshot {
   const pages = reviewPages(session)
+  const exceptions: ReviewFootingException[] = footingExceptions(session).map((item) => {
+    const pageNumber = session.pages.findIndex((page) => page.id === item.page) + 1
+    const page = session.pages[pageNumber - 1]
+    return {
+      ...item,
+      pageNumber,
+      sourceName: session.sources.find((source) => source.id === page.source)?.name ?? '(missing source)'
+    }
+  }).sort((a, b) => a.pageNumber - b.pageNumber || a.created.localeCompare(b.created))
   const sources = sourceCoverage(session)
   const connectors = connectorIssues(session)
   const stale = coverIsStale(session)
@@ -319,6 +342,13 @@ export function reviewSnapshot(session: Session): ReviewSnapshot {
     if (record?.agent) agentStatuses[record.status] = (agentStatuses[record.status] ?? 0) + 1
   }
   const readiness: ReadinessFinding[] = []
+  const missingSources = (session.tapes ?? []).flatMap((tape) =>
+    tape.entries.filter((entry) => entry.source && !tapeSourceAvailable(session, entry.source)).map(() => tape.page))
+  if (missingSources.length) readiness.push({
+    kind: 'unavailable-tape-sources', level: 'attention', count: missingSources.length,
+    message: `${plural(missingSources.length, 'tape line')} with unavailable source evidence. Relink before sending.`,
+    pageIds: [...new Set(missingSources)]
+  })
   const handoffPending = handoffItems(session).filter((item) => !item.resolved)
   if (handoffPending.length) readiness.push({
     kind: 'compilation-handoff', level: 'attention', count: handoffPending.length,
@@ -335,6 +365,13 @@ export function reviewSnapshot(session: Session): ReviewSnapshot {
       pageIds: pages.active.map((page) => page.pageId)
     })
   }
+  if (exceptions.length) readiness.push({
+    kind: 'footing-exceptions',
+    level: 'attention',
+    count: exceptions.length,
+    message: `${plural(exceptions.length, 'footing exception')} still open${exceptions.some((item) => item.followUps.length) ? ' (follow-up recorded)' : ''}`,
+    pageIds: [...new Set(exceptions.map((item) => item.page))]
+  })
   if (connectors.length) {
     readiness.push({
       kind: 'connector-integrity',
@@ -397,6 +434,7 @@ export function reviewSnapshot(session: Session): ReviewSnapshot {
     handoffPending,
     active: pages.active,
     resolved: pages.resolved,
+    footingExceptions: exceptions,
     sources,
     connectorIssues: connectors,
     coverStale: stale,

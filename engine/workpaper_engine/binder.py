@@ -35,7 +35,7 @@ import pikepdf
 from pikepdf import Array, Name, OutlineItem
 
 from . import appearance, documents, images, session_store, sheets, shapes, status
-from .geometry import PageGeom, page_geom
+from .geometry import PageGeom, page_geom, visual_to_user
 from .probe import fingerprint_file, sanitize_text
 
 
@@ -46,6 +46,42 @@ def _page_geom(page_obj: pikepdf.Object) -> PageGeom:
 def _fit_dest(out: pikepdf.Pdf, page_index: int) -> Array:
     """Explicit /Fit destination to a page in the output document."""
     return Array([out.pages[page_index].obj, Name.Fit])
+
+
+def _source_dest(out: pikepdf.Pdf, page_index: int, rect_n: list[float]) -> Array:
+    """Fit the chosen source figure tightly, preserving duplicate-row identity."""
+    geom = _page_geom(out.pages[page_index].obj)
+    dw, dh = geom.display_size
+    x0, y0, x1, y1 = (float(v) for v in rect_n)
+    if not all(0 <= v <= 1 for v in (x0, y0, x1, y1)) or x1 <= x0 or y1 <= y0:
+        raise ValueError("invalid tape source rectangle")
+    # A broad /FitR can show a comparative figure with the same amount and
+    # make a link look ambiguous. Keep only a small margin around the exact
+    # selected box. The receiver can zoom out for page context after landing.
+    margin = 2.0
+    left = max(0.0, x0 - margin / dw)
+    top = max(0.0, y0 - margin / dh)
+    right = min(1.0, x1 + margin / dw)
+    bottom = min(1.0, y1 + margin / dh)
+    corners = (visual_to_user(geom, x, y) for x, y in ((left, top), (right, bottom)))
+    a, b = corners
+    return Array([out.pages[page_index].obj, Name.FitR,
+                  min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1])])
+
+
+def _tape_row_rect(geom: PageGeom, spec: dict, line_index: int) -> tuple[float, float, float, float]:
+    """Normalized visual rectangle covering one printed tape line."""
+    from .appearance import tape_metrics, tape_size
+
+    w, h = tape_size(spec["lines"], spec.get("size"))
+    _, line_h, pad = tape_metrics(spec.get("size"))
+    dw, dh = geom.display_size
+    left = float(spec["nx"]) * dw - w / 2
+    top = float(spec["ny"]) * dh - h / 2
+    return ((left + pad / 2) / dw,
+            (top + pad + line_index * line_h) / dh,
+            (left + w - pad / 2) / dw,
+            (top + pad + (line_index + 1) * line_h) / dh)
 
 
 def _placement_matrix(form: pikepdf.Stream, rect: list[float]) -> tuple[float, ...]:
@@ -110,6 +146,7 @@ def export_binder(spec: dict) -> dict:
     marks produced by LedgerPDF, regardless of any embedded source session.
     """
     output = Path(spec["output"])
+    link_warnings = []
     output.parent.mkdir(parents=True, exist_ok=True)
     temp_output = output.with_name(f".{output.name}.{os.getpid()}.{uuid4().hex}.tmp.pdf")
 
@@ -259,6 +296,40 @@ def export_binder(spec: dict) -> dict:
                 )
                 _annots_array(page_obj).append(annot)
 
+            # A tape's entry rows remain clickable in both editable and
+            # flattened exports. The latter burns the card into page content,
+            # but PDF link annotations still provide navigation without an
+            # editable tape or a private session in the recipient file.
+            for tape_index, tape in enumerate(spec.get("annotations", [])):
+                if tape.get("kind") != "tape" or tape["page"] not in final_index:
+                    continue
+                row_page = out.pages[final_index[tape["page"]]].obj
+                row_geom = _page_geom(row_page)
+                for link_index, source in enumerate(tape.get("source_links", [])):
+                    target = source.get("target_page")
+                    row = source.get("entry_index")
+                    if target not in final_index or not isinstance(row, int) or isinstance(row, bool):
+                        link_warnings.append(f"Tape link {link_index + 1} has no source page or entry.")
+                        continue
+                    if row < 0 or row >= len(tape.get("tape", {}).get("entries", [])):
+                        link_warnings.append(f"Tape link {link_index + 1} has no matching entry.")
+                        continue
+                    line = source.get("line_index")
+                    if type(line) is not int or not 0 <= line < len(tape["lines"]):
+                        link_warnings.append(f"Tape link {link_index + 1} has no printed line.")
+                        continue
+                    try:
+                        dest = _source_dest(out, final_index[target], source.get("rect_n"))
+                    except (TypeError, ValueError):
+                        link_warnings.append(f"Tape link {link_index + 1} has an unavailable source rectangle.")
+                        continue
+                    rect = _tape_row_rect(row_geom, tape, line)
+                    annot = appearance.make_link(
+                        out, row_geom, rect, dest,
+                        nm=f"wpt-tape-link-{tape_index:04d}-{link_index:04d}"
+                    )
+                    _annots_array(row_page).append(annot)
+
             # 5. Bookmarks (file-level + nested imported outlines, retargeted).
             with out.open_outline() as outline:
                 for item in _build_outline_items(out, spec.get("bookmarks", []), final_index):
@@ -361,4 +432,5 @@ def export_binder(spec: dict) -> dict:
         "session_bytes": session_bytes,
         "final_index": final_index,
         "check_problems": [],
+        "link_warnings": link_warnings,
     }

@@ -1602,6 +1602,56 @@ async function main(): Promise<number> {
     JSON.stringify(lines.map((l) => l.length))
   )
   check(
+    'a footing prints a signed cents variance and an export can omit only that line',
+    (() => {
+      const tape = { ...titled.tapes![0], footing: { expectedCents: 124000, toleranceCents: 0 } }
+      const positive = tapeLines(tape)
+      const negative = tapeLines({ ...tape, footing: { ...tape.footing, expectedCents: 174000 } })
+      const without = tapeLines(tape, { includeVariance: false })
+      const exportLines = toExportSpec({ ...titled, tapes: [tape] }, 'unused.pdf')
+        .annotations.find((a) => a.kind === 'tape')?.lines as string[]
+      const excludedLines = toExportSpec({ ...titled, tapes: [tape] }, 'unused.pdf', {
+        includeVariance: false
+      }).annotations.find((a) => a.kind === 'tape')?.lines as string[]
+      return positive.at(-1)?.includes('+250.00') && negative.at(-1)?.includes('-250.00') &&
+        positive.length === without.length + 1 && new Set(positive.map((l) => l.length)).size === 1 &&
+        exportLines.at(-1)?.includes('+250.00') && excludedLines.length === without.length
+    })() === true
+  )
+  check(
+    'export links only available source rows and leaves private source context out of tape metadata',
+    (() => {
+      const fp = 'a'.repeat(64)
+      const sourcePage = titled.pages[0]
+      const linked = {
+        ...titled,
+        sources: titled.sources.map((src) => src.id === sourcePage.source
+          ? { ...src, fingerprint: { sha256: fp, size: 1, mtime_ns: 1 } }
+          : src),
+        tapes: [{
+          ...titled.tapes![0],
+          entries: [
+            { value: 100, op: '+' as const, source: {
+              page: sourcePage.id, rect: [0.1, 0.2, 0.3, 0.25] as [number, number, number, number],
+              text: '100.00', context: 'Internal row explanation', sourceIndex: sourcePage.index,
+              fingerprint: fp
+            } },
+            { value: 100, op: '+' as const, source: {
+              page: 'deleted', rect: [0.1, 0.3, 0.3, 0.35] as [number, number, number, number],
+              text: '100.00', sourceIndex: sourcePage.index, fingerprint: fp
+            } }
+          ]
+        }]
+      }
+      const exported = toExportSpec(linked, 'unused.pdf')
+      const tape = exported.annotations.find((a) => a.kind === 'tape')!
+      return (tape.source_links as unknown[]).length === 1 &&
+        (tape.source_links as Array<{ entry_index: number }>)[0].entry_index === 0 &&
+        !JSON.stringify(tape.tape).includes('Internal row explanation') &&
+        !JSON.stringify(tape.tape).includes('fingerprint')
+    })()
+  )
+  check(
     'a tape wide enough for its total stays aligned when a longer number lands',
     (() => {
       const big = tapeLines({ ...titled.tapes![0], entries: [1, 1234567.89].map(toTapeEntry) })

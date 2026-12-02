@@ -16,6 +16,7 @@ Rules:
 from __future__ import annotations
 
 import json
+import math
 from typing import Callable
 
 import pikepdf
@@ -562,12 +563,67 @@ def make_tape(
     """Tape annotation. `lines` is the printed appearance; `tape_data` is the
     structured, editable form embedded as private metadata (/WPT_Data) so the
     app can reopen and edit while ordinary viewers just show the appearance."""
+    tape_data = _checked_tape_data(tape_data)
     form, w, h = tape_appearance(pdf, lines, geom.rotate, agent=agent, font=font)
     rect = visual_rect_to_user_rect(geom, nx, ny, w, h)
     contents = "Calculator tape: " + (lines[-1].strip() if lines else "")
     annot = _base_annot(pdf, rect, form, nm, author, contents, "tape")
     annot[Name("/WPT_Data")] = String(json.dumps(tape_data, separators=(",", ":")))
     return annot
+
+
+def _checked_tape_data(tape_data: dict) -> dict:
+    """Check the structured tape against the cents printed by the app.
+
+    JavaScript Math.round rounds negative half-cent ties toward positive
+    infinity, so floor(x + 0.5) mirrors the renderer's tapeRunning exactly.
+    """
+    if not isinstance(tape_data, dict):
+        raise ValueError("malformed tape")
+    # Old source binders and the spike used a display-only tape payload with
+    # string amounts. Preserve it byte-for-byte; it did not promise the current
+    # cents calculation contract. Some direct callers provide only `lines`.
+    if not tape_data or tape_data.get("schema") == 1:
+        return tape_data
+    if not isinstance(tape_data.get("entries"), list):
+        raise ValueError("malformed tape")
+    if isinstance(tape_data.get("total"), str) and all(
+        isinstance(e, dict) and isinstance(e.get("amount"), str)
+        for e in tape_data["entries"]
+    ):
+        return tape_data
+    cents = 0
+    running = []
+    for i, entry in enumerate(tape_data["entries"]):
+        if isinstance(entry, (int, float)) and not isinstance(entry, bool):
+            entry = {"value": abs(entry), "op": "-" if entry < 0 else "+"}
+        if not isinstance(entry, dict) or isinstance(entry.get("value"), bool):
+            raise ValueError("malformed tape")
+        value = entry.get("value")
+        if not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise ValueError("malformed tape")
+        op = entry.get("op")
+        if op not in ("+", "-", "×", "÷"):
+            raise ValueError("unsupported operation")
+        if i == 0:
+            cents = math.floor(((-value if op == "-" else value) * 100) + 0.5)
+        elif op == "+":
+            cents += math.floor(value * 100 + 0.5)
+        elif op == "-":
+            cents -= math.floor(value * 100 + 0.5)
+        elif op == "×":
+            cents = math.floor(cents * value + 0.5)
+        elif value != 0:
+            cents = math.floor(cents / value + 0.5)
+        running.append(cents)
+    total = cents / 100
+    if "total" in tape_data and tape_data["total"] != total:
+        raise ValueError("unbalanced tape")
+    if "total_cents" in tape_data and tape_data["total_cents"] != cents:
+        raise ValueError("unbalanced tape")
+    if "running_cents" in tape_data and tape_data["running_cents"] != running:
+        raise ValueError("unbalanced tape")
+    return {**tape_data, "running_cents": running, "total_cents": cents}
 
 
 def make_link(

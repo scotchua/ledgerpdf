@@ -142,9 +142,16 @@ def _lines_from_words(words: list[dict]) -> str:
             anchor = y
         else:
             lines[-1].append(w)
-    return "\n".join(
-        " ".join(x["t"] for x in sorted(line, key=lambda x: x["_u"][0])) for line in lines
-    )
+    body = []
+    for line in lines:
+        row = " ".join(x["t"] for x in sorted(line, key=lambda x: x["_u"][0]))
+        body.append(row)
+        # Use the same source-space grouping for every reader, including when
+        # the input PDF already carries /Rotate or a saved binder is reopened.
+        for word in line:
+            if any(ch.isdigit() for ch in word["t"]):
+                word["row"] = row[:320]
+    return "\n".join(body)
 
 
 def extract_text(spec: dict) -> dict:

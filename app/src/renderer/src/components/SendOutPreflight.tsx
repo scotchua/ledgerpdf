@@ -65,6 +65,14 @@ export function SendOutPreflight({
                   <span>!</span><p>{finding.message}</p>
                 </div>
               ))}
+              {snapshot.footingExceptions.map((item) => (
+                <div className="preflight-row attention" key={item.id}>
+                  <span>!</span>
+                  <p>p.{item.pageNumber} · {item.id}: {item.detail}
+                    {item.followUps.length ? ` · ${item.followUps.length} follow-up${item.followUps.length === 1 ? '' : 's'} recorded; still open` : ''}
+                  </p>
+                </div>
+              ))}
             </section>
           )}
 

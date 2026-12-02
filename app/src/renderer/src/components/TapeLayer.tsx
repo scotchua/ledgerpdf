@@ -11,7 +11,8 @@ import {
   tapeLines,
   tapeTotal,
   type Tape,
-  type TapeOp
+  type TapeOp,
+  type TapeSource
 } from '../session'
 
 /**
@@ -38,7 +39,8 @@ export function TapeLayer({
   onKey,
   onMove,
   onTitle,
-  onDelete
+  onDelete,
+  onJumpSource
 }: {
   tapes: Tape[]
   width: number
@@ -56,13 +58,14 @@ export function TapeLayer({
   onMove: (id: string, nx: number, ny: number) => void
   onTitle: (id: string, title: string) => void
   onDelete: (id: string) => void
+  onJumpSource: (source: TapeSource) => void
 }): React.JSX.Element {
   const box = useRef<HTMLDivElement>(null)
   const cardRef = useRef<HTMLDivElement>(null)
 
   // Keying should start the moment a tape is placed — no click to focus first.
   useEffect(() => {
-    if (activeId) cardRef.current?.focus()
+    if (activeId && cardRef.current && !cardRef.current.contains(document.activeElement)) cardRef.current.focus()
   }, [activeId])
 
   const toNorm = (clientX: number, clientY: number): { nx: number; ny: number } => {
@@ -78,7 +81,7 @@ export function TapeLayer({
    * once it actually moves, so tapping a tape to key into it never nudges it.
    */
   const startDrag = (e: React.PointerEvent, id: string): void => {
-    if ((e.target as HTMLElement).tagName === 'INPUT') return
+    if ((e.target as HTMLElement).closest('input, button')) return
     e.stopPropagation()
     e.preventDefault()
     const from = { x: e.clientX, y: e.clientY }
@@ -120,9 +123,13 @@ export function TapeLayer({
         const m = tapeMetrics(tape.size)
         const fs = (tape.size ?? TAPE_FONT_SIZE) * scale
         const all = hasTitle ? rows.slice(1) : rows
-        // The line being keyed belongs above the total, where it will land.
-        const body = all.slice(0, -1)
-        const totalRow = all[all.length - 1]
+        // Header and committed entries precede the total. A footing adds a
+        // trailing variance row, so the last row is no longer always Total.
+        // Keep pending entry above Total and keep each source row at its
+        // printed index regardless of whether variance is shown.
+        const body = all.slice(0, tape.entries.length + 1)
+        const totalRow = all[tape.entries.length + 1]
+        const varianceRow = all[tape.entries.length + 2]
 
         return (
           <div
@@ -145,6 +152,12 @@ export function TapeLayer({
             }}
             onPointerDown={(e) => startDrag(e, tape.id)}
             onKeyDown={(e) => {
+              if ((e.target as HTMLElement).tagName === 'BUTTON') {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.stopPropagation()
+                  return
+                }
+              }
               if ((e.target as HTMLElement).tagName === 'INPUT') {
                 if (e.key === 'Enter' || e.key === 'Escape') {
                   e.stopPropagation()
@@ -190,11 +203,14 @@ export function TapeLayer({
             ) : (
               hasTitle && <div className="tape-line tape-title">{tape.title}</div>
             )}
-            {body.map((r, i) => (
-              <div key={i} className="tape-line">
-                {r}
-              </div>
-            ))}
+            {body.map((r, i) => {
+              const source = i > 0 ? tape.entries[i - 1]?.source : undefined
+              return source ? <button key={i} type="button" className="tape-line tape-linked-line"
+                title={`Show printed figure ${source.text}`} aria-label={`Line ${i}, show printed figure ${source.text}`}
+                onPointerDown={(event) => event.stopPropagation()}
+                onClick={(event) => { event.stopPropagation(); onJumpSource(source) }}>{r}</button>
+                : <div key={i} className="tape-line">{r}</div>
+            })}
             {pending && (
               <div className="tape-line tape-pending">
                 {pending}
@@ -202,6 +218,7 @@ export function TapeLayer({
               </div>
             )}
             <div className="tape-line tape-total">{totalRow}</div>
+            {varianceRow && <div className="tape-line tape-variance">{varianceRow}</div>}
             {active && (
               <button
                 className="tape-close"

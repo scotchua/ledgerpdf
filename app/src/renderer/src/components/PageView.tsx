@@ -10,6 +10,7 @@ import {
   type Session,
   type Shape,
   type TapeOp,
+  type TapeSource,
   type ToolKind
 } from '../session'
 import { renderInto } from '../pdf'
@@ -96,6 +97,8 @@ function PageCanvas({
 
 export function PageView({
   session,
+  sourceHighlight,
+  sourceJumpSeq,
   page,
   pageIndex,
   pageCount,
@@ -114,6 +117,7 @@ export function PageView({
   onMoveTape,
   onTitleTape,
   onDeleteTape,
+  onJumpTapeSource,
   shapeColor,
   selectedShapeId,
   onDrawShape,
@@ -124,6 +128,8 @@ export function PageView({
   onTextShape
 }: {
   session: Session
+  sourceHighlight: TapeSource | null
+  sourceJumpSeq: number
   page: BinderPage | null
   pageIndex: number
   pageCount: number
@@ -143,6 +149,7 @@ export function PageView({
   onMoveTape: (id: string, nx: number, ny: number) => void
   onTitleTape: (id: string, title: string) => void
   onDeleteTape: (id: string) => void
+  onJumpTapeSource: (source: TapeSource) => void
   shapeColor: string
   selectedShapeId: string | null
   onDrawShape: (pageId: string, nx: number, ny: number, nx2: number, ny2: number) => void
@@ -259,6 +266,7 @@ export function PageView({
   // made following an agent look intermittent: it was not the follow failing,
   // it was the scroll never happening and the page tracker overwriting it.
   useLayoutEffect(() => {
+    if (sourceHighlight) return
     const el = scroller.current
     const top = tops[pageIndex]
     if (!el || top === undefined) return
@@ -282,7 +290,28 @@ export function PageView({
     // `topsKey` rather than `tops` on purpose — it is the same geometry by
     // value, and the array's identity changes every render. Keep it that way if
     // a dependency linter is ever added here.
-  }, [pageIndex, topsKey])
+  }, [pageIndex, topsKey, sourceHighlight])
+
+  /** Figure jumps target the ink, rather than just the top of its page. */
+  useLayoutEffect(() => {
+    if (!sourceHighlight) return
+    const index = pages.findIndex((item) => item.id === sourceHighlight.page)
+    const el = scroller.current
+    if (!el || index < 0 || tops[index] === undefined) return
+    const mid = (sourceHighlight.rect[1] + sourceHighlight.rect[3]) / 2
+    const target = Math.min(Math.max(0, totalHeight - el.clientHeight),
+      Math.max(0, tops[index] + mid * heights[index] - el.clientHeight * 0.42))
+    programmatic.current = true
+    programmaticTarget.current = target
+    el.scrollTo({ top: target, behavior: 'auto' })
+    if (settleTimer.current) window.clearTimeout(settleTimer.current)
+    settleTimer.current = window.setTimeout(() => {
+      programmatic.current = false
+      programmaticTarget.current = null
+      settleTimer.current = 0
+    }, 1200)
+    requestAnimationFrame(() => el.querySelector<HTMLElement>('[data-source-highlight="true"]')?.focus({ preventScroll: true }))
+  }, [sourceHighlight, sourceJumpSeq, topsKey])
 
   const nudgeZoom = useCallback(
     (dir: 1 | -1) => setZoom({ mode: 'scale', factor: stepFrom(effective, dir) }),
@@ -456,7 +485,15 @@ export function PageView({
                             onMove={onMoveTape}
                             onTitle={onTitleTape}
                             onDelete={onDeleteTape}
+                            onJumpSource={onJumpTapeSource}
                           />
+                          {sourceHighlight?.page === p.id && (
+                            <div className="source-highlight" data-source-highlight="true" tabIndex={-1}
+                              role="note" aria-label={`Printed figure ${sourceHighlight.text}`}
+                              style={{ left: `${sourceHighlight.rect[0] * 100}%`, top: `${sourceHighlight.rect[1] * 100}%`,
+                                width: `${(sourceHighlight.rect[2] - sourceHighlight.rect[0]) * 100}%`,
+                                height: `${(sourceHighlight.rect[3] - sourceHighlight.rect[1]) * 100}%` }} />
+                          )}
                         </div>
                       ) : (
                         // A placeholder holds the slot's height, so scrolling

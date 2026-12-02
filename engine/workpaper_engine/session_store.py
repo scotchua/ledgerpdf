@@ -25,6 +25,7 @@ Two concerns are kept separate on purpose:
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import tempfile
@@ -107,7 +108,51 @@ def _envelope_bytes(session: dict, pdf: pikepdf.Pdf) -> bytes:
         },
         "session": session,
     }
+    evidence = _evidence_text_fingerprints(pdf, session)
+    if evidence:
+        envelope["evidence_text_v1"] = evidence
     return json.dumps(envelope, separators=(",", ":"), sort_keys=True).encode("utf-8")
+
+
+def _evidence_text_fingerprints(pdf: pikepdf.Pdf, session: dict) -> dict[str, str]:
+    """Bind linked pages to printed text and positions across portable save/reopen.
+
+    The page grid alone cannot distinguish two statements of the same size.
+    Check only pages carrying source figures. Compression and object numbers
+    do not affect the extracted text, and newly drawn tape annotations do not
+    enter PDFium's page text.
+    """
+    targets = _linked_page_ids(session)
+    wanted = [(i, p["id"]) for i, p in enumerate(session.get("pages", [])) if p["id"] in targets]
+    if not wanted:
+        return {}
+    import pypdfium2 as pdfium
+
+    stream = io.BytesIO()
+    pdf.save(stream)
+    result = {}
+    with pdfium.PdfDocument(stream.getvalue()) as document:
+        for i, pid in wanted:
+            if i >= len(document):
+                continue
+            page = document[i]
+            text = page.get_textpage()
+            try:
+                digest = hashlib.sha256(text.get_text_bounded().encode("utf-8"))
+                for char in range(text.count_chars()):
+                    digest.update(("%.3f,%.3f,%.3f,%.3f;" % tuple(text.get_charbox(char))).encode("ascii"))
+                result[pid] = digest.hexdigest()
+            finally:
+                text.close()
+                page.close()
+    return result
+
+
+def _linked_page_ids(session: dict) -> set[str]:
+    return {entry["source"]["page"] for tape in session.get("tapes", [])
+            if isinstance(tape, dict) for entry in tape.get("entries", [])
+            if isinstance(entry, dict) and isinstance(entry.get("source"), dict)
+            and isinstance(entry["source"].get("page"), str)}
 
 
 # -------------------------------------------------------------------- writing
@@ -236,6 +281,21 @@ def read_session(pdf: pikepdf.Pdf) -> dict:
     envelope = best["envelope"]
     recorded = (envelope.get("binder_fingerprint") or {}).get("sha256")
     actual = page_geometry_fingerprint(pdf)
+    changed_evidence_page_ids: list[str] = []
+    if best["payload_intact"]:
+        targets = _linked_page_ids(best["session"])
+        expected = envelope.get("evidence_text_v1", {})
+        measured = _evidence_text_fingerprints(pdf, best["session"])
+        # Missing envelope evidence on a claimed linked page fails closed for
+        # that jump, while the intact editable session and its review record
+        # remain available. Old binders without linked pages have no targets.
+        if not isinstance(expected, dict):
+            changed_evidence_page_ids = sorted(targets)
+        else:
+            changed_evidence_page_ids = sorted(
+                pid for pid in targets if not isinstance(expected.get(pid), str)
+                or expected[pid] != measured.get(pid)
+            )
 
     return {
         "found": True,
@@ -244,6 +304,7 @@ def read_session(pdf: pikepdf.Pdf) -> dict:
         "geometry_matches": recorded == actual,
         "recorded_fingerprint": recorded,
         "actual_fingerprint": actual,
+        "changed_evidence_page_ids": changed_evidence_page_ids,
         "written_by": envelope.get("written_by"),
         "session": best["session"],
     }

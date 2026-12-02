@@ -17,9 +17,11 @@
  * refuse to open the file instead, which is the right failure for a record.
  */
 import { handoffSchema, type CompilationHandoff } from './handoff'
+import { footingExceptionCoverSnapshot, footingExceptionsSchema, migrateLegacyFootingExceptions, recordFootingException, type FootingException } from './footing-exceptions'
+import { z } from 'zod'
 
-// v7 preserves human filing decisions independently of agent evidence and document quality.
-export const SESSION_FORMAT_VERSION = 7
+// v8 preserves figure destinations and independent footing exceptions on save.
+export const SESSION_FORMAT_VERSION = 8
 
 // ------------------------------------------------------------------- types
 
@@ -57,6 +59,8 @@ export interface SourceDoc {
 
 export interface BinderPage {
   id: string
+  /** Original input bytes and ordinal, retained when an editable PDF becomes its own source. */
+  evidenceOrigin?: { fingerprint: string; sourceIndex: number }
   source: string
   /** 0-based index in the source document. Never changes. */
   index: number
@@ -364,6 +368,8 @@ export interface StatusDef {
 export interface PageStatus {
   /** StatusDef id. */
   status: string
+  /** The finding already represents this automatic Open stamp in the queue. */
+  footingExceptionId?: string
   /** Who set it, and when — the same review record marks and tapes carry. */
   by?: string
   at?: string
@@ -559,11 +565,44 @@ export type TapeOp = '+' | '-' | '×' | '÷'
 
 export const TAPE_OPS: readonly TapeOp[] = ['+', '-', '×', '÷']
 
+const fraction = z.number().min(0).max(1)
+const tapeSourceSchema = z.object({
+  page: z.string().min(1),
+  rect: z.tuple([fraction, fraction, fraction, fraction]).refine(([l, t, r, b]) => l < r && t < b),
+  text: z.string().min(1),
+  context: z.string().optional(),
+  sourceIndex: z.number().int().nonnegative(),
+  fingerprint: z.string().regex(/^[a-f0-9]{64}$/)
+})
+export type TapeSource = z.infer<typeof tapeSourceSchema>
+
+export function tapeSourceIdentity(session: Session, page: BinderPage) {
+  if (page.source === BINDER_SOURCE_ID) {
+    // A linked binder page without recorded origin cannot substantiate an old
+    // source jump. Keep its source text, but omit the clickable destination.
+    return page.evidenceOrigin ?? { fingerprint: undefined, sourceIndex: page.index }
+  }
+  return {
+    fingerprint: session.sources.find((src) => src.id === page.source)?.fingerprint?.sha256,
+    sourceIndex: page.index
+  }
+}
+
+export function tapeSourceAvailable(session: Session, source: TapeSource): boolean {
+  if (!tapeSourceSchema.safeParse(source).success) return false
+  const page = session.pages.find((candidate) => candidate.id === source.page)
+  if (!page) return false
+  const identity = tapeSourceIdentity(session, page)
+  return !!identity.fingerprint && identity.fingerprint === source.fingerprint &&
+    identity.sourceIndex === source.sourceIndex
+}
+
 export interface TapeEntry {
   value: number
   op: TapeOp
   /** Optional per-line label — the "Note" column. */
   note?: string
+  source?: TapeSource
 }
 
 export interface Tape extends Provenance {
@@ -574,6 +613,7 @@ export interface Tape extends Provenance {
   ny: number
   /** The lines, in the order they were keyed. */
   entries: TapeEntry[]
+  footing?: { expectedCents: number; toleranceCents: number; requestId?: string; requestDigest?: string }
   /** Section number shown in the line labels ("2 - 1"). */
   section?: number
   /** Optional caption above the numbers, e.g. "Repairs & maintenance". */
@@ -647,6 +687,7 @@ export interface Session {
   legend?: Legend
   /** Calculator tapes, anchored to page ids exactly as marks are. */
   tapes?: Tape[]
+  footingExceptions?: FootingException[]
   /** Drawn annotations — rectangles, ellipses, lines, arrows, highlights, notes. */
   shapes?: Shape[]
   /** The firm's status legend. Absent = the built-in three. */
@@ -676,7 +717,7 @@ export interface Session {
    * references are wrong — so this is what lets the app say so rather than let
    * a reviewer follow a reference to the wrong page.
    */
-  cover?: { path: string; narrative?: string; pages: string; filingDecisions?: string }
+  cover?: { path: string; narrative?: string; pages: string; filingDecisions?: string; footingExceptions?: string }
 }
 
 export interface BookmarkNode {
@@ -861,7 +902,8 @@ export function rebindToBinder(
   session: Session,
   probe: ProbeWire,
   workingPath: string,
-  binderName: string
+  binderName: string,
+  changedEvidencePageIds: string[] = []
 ): { session: Session; error?: string } {
   if (probe.n_pages !== session.pages.length) {
     return {
@@ -881,6 +923,7 @@ export function rebindToBinder(
     ...(probe.fingerprint ? { fingerprint: probe.fingerprint } : {}),
     outline: normalizeOutline(probe.outline)
   }
+  const changed = new Set(changedEvidencePageIds)
 
   const pages: BinderPage[] = session.pages.map((page, index) => {
     const geometry = probe.pages[index]
@@ -888,8 +931,12 @@ export function rebindToBinder(
     const cw = Math.abs(box[2] - box[0])
     const ch = Math.abs(box[3] - box[1])
     const quarter = (((geometry.rotate % 360) + 360) % 360) % 180 !== 0
+    const { fingerprint, sourceIndex } = changed.has(page.id)
+      ? { fingerprint: probe.fingerprint?.sha256, sourceIndex: index }
+      : tapeSourceIdentity(session, page)
     return {
       id: page.id,
+      ...(fingerprint ? { evidenceOrigin: { fingerprint, sourceIndex } } : {}),
       source: BINDER_SOURCE_ID,
       index,
       rotate: 0,
@@ -969,7 +1016,8 @@ export function recoverBinderAutosave(
   rebound: Session,
   probe: ProbeWire,
   workingPath: string,
-  binderName: string
+  binderName: string,
+  changedEvidencePageIds: string[] = []
 ): AutosaveRecovery {
   const wrapper = typeof raw === 'object' && raw !== null ? (raw as Record<string, unknown>) : null
   const savedAt = typeof wrapper?.savedAt === 'string' ? wrapper.savedAt : undefined
@@ -996,7 +1044,7 @@ export function recoverBinderAutosave(
     }
   }
 
-  const recovered = rebindToBinder(parsed.session, probe, workingPath, binderName)
+  const recovered = rebindToBinder(parsed.session, probe, workingPath, binderName, changedEvidencePageIds)
   if (recovered.error) {
     return { error: recovered.error, ...(savedAt ? { savedAt } : {}) }
   }
@@ -1070,7 +1118,7 @@ export function rotatePages(session: Session, ids: string[], delta: number): Ses
       ny2: Math.max(a.ny, b.ny)
     }
   }
-  const turnLink = (l: Link): Link => {
+  const turnLink = <T extends Pick<Link, 'page' | 'rect'>>(l: T): T => {
     if (!idSet.has(l.page) || !r) return l
     const a = rotateVisual(l.rect[0], l.rect[1], r)
     const b = rotateVisual(l.rect[2], l.rect[3], r)
@@ -1085,7 +1133,9 @@ export function rotatePages(session: Session, ids: string[], delta: number): Ses
       idSet.has(p.id) ? { ...p, rotate: (((p.rotate + delta) % 360) + 360) % 360 } : p
     ),
     ...(session.marks ? { marks: session.marks.map(turn) } : {}),
-    ...(session.tapes ? { tapes: session.tapes.map(turn) } : {}),
+    ...(session.tapes ? { tapes: session.tapes.map((t) => ({
+      ...turn(t), entries: t.entries.map((e) => e.source ? { ...e, source: turnLink(e.source) } : e)
+    })) } : {}),
     ...(session.shapes ? { shapes: session.shapes.map(turnShape) } : {}),
     ...(session.links ? { links: session.links.map(turnLink) } : {})
   }
@@ -1108,6 +1158,7 @@ export function deletePages(session: Session, ids: string[]): Session {
       ? { links: session.links.filter((l) => !idSet.has(l.page) && !idSet.has(l.target)) }
       : {}),
     ...(session.tapes ? { tapes: session.tapes.filter((t) => !idSet.has(t.page)) } : {}),
+    ...(session.footingExceptions ? { footingExceptions: session.footingExceptions.filter((e) => !idSet.has(e.page)) } : {}),
     ...(session.shapes ? { shapes: session.shapes.filter((x) => !idSet.has(x.page)) } : {}),
     ...(session.statuses
       ? {
@@ -1405,14 +1456,16 @@ export function setPageStatus(
   session: Session,
   pageIds: string[],
   statusId: string,
-  by = ''
+  by = '',
+  footingExceptionId?: string
 ): Session {
   const at = new Date().toISOString()
   // The same signal stamp() uses: an open run means an agent is doing this.
   const provenance = session.activeRun ? { agent: true, run: session.activeRun } : {}
   const statuses = { ...(session.statuses ?? {}) }
   for (const id of pageIds) {
-    statuses[id] = { status: statusId, ...(by ? { by } : {}), at, ...provenance }
+    statuses[id] = { status: statusId, ...(by ? { by } : {}), at, ...provenance,
+      ...(footingExceptionId ? { footingExceptionId } : {}) }
   }
   return { ...session, statuses }
 }
@@ -1682,7 +1735,7 @@ export function toTapeEntry(v: TapeEntry | number): TapeEntry {
     return v < 0 ? { value: -v, op: '-' } : { value: v, op: '+' }
   }
   const op = (TAPE_OPS as readonly string[]).includes(v.op) ? v.op : '+'
-  return { value: v.value, op, ...(v.note ? { note: v.note } : {}) }
+  return { value: v.value, op, ...(v.note ? { note: v.note } : {}), ...(v.source ? { source: v.source } : {}) }
 }
 
 /** "1,200.00" / "-50.00" — adding-machine convention, minus sign not parens. */
@@ -1799,7 +1852,11 @@ export function parseAmount(raw: string): number | null {
  * The engine draws these strings verbatim in Courier, so padding with spaces IS
  * the alignment.
  */
-export function tapeLines(tape: Tape): string[] {
+export function tapeEntryLineIndex(tape: Tape, entryIndex: number): number {
+  return (tape.title?.trim() ? 2 : 1) + entryIndex
+}
+
+export function tapeLines(tape: Tape, opts: { includeVariance?: boolean } = {}): string[] {
   const section = tape.section ?? 1
   const running = tapeRunning(tape.entries)
   // A chain operator is what makes the running value worth showing.
@@ -1813,13 +1870,20 @@ export function tapeLines(tape: Tape): string[] {
     result: formatAmount(running[i])
   }))
   const total = formatAmount(tapeTotal(tape.entries))
+  const varianceCents = tape.footing && Number.isSafeInteger(tape.footing.expectedCents)
+    ? Math.round(tapeTotal(tape.entries) * 100) - tape.footing.expectedCents
+    : null
+  const variance = varianceCents !== null && opts.includeVariance !== false
+    ? `${varianceCents < 0 ? '-' : '+'}${formatAmount(Math.abs(varianceCents) / 100)}`
+    : null
   const headLabel = `${section} - 0`
   const totalLabel = `${section} - T`
+  const varianceLabel = `${section} - V`
 
-  const labelW = Math.max(headLabel.length, totalLabel.length, ...rows.map((r) => r.label.length))
-  const noteW = Math.max(8, ...rows.map((r) => r.note.length), 'Total'.length)
-  const amtW = Math.max(total.length, ...rows.map((r) => r.amount.length), 8)
-  const resW = Math.max(total.length, ...rows.map((r) => r.result.length), 8)
+  const labelW = Math.max(headLabel.length, totalLabel.length, varianceLabel.length, ...rows.map((r) => r.label.length))
+  const noteW = Math.max(8, ...rows.map((r) => r.note.length), 'Variance'.length)
+  const amtW = Math.max(total.length, variance?.length ?? 0, ...rows.map((r) => r.amount.length), 8)
+  const resW = Math.max(total.length, variance?.length ?? 0, ...rows.map((r) => r.result.length), 8)
 
   // The op column is one character wide even when empty, or the header row
   // comes out a character short and the card's right edge looks ragged.
@@ -1837,7 +1901,10 @@ export function tapeLines(tape: Tape): string[] {
     // values it continues — not in the operand column.
     showResult
       ? line(totalLabel, 'Total', '', '*', total)
-      : line(totalLabel, 'Total', total, '*', '')
+      : line(totalLabel, 'Total', total, '*', ''),
+    ...(variance === null ? [] : [showResult
+      ? line(varianceLabel, 'Variance', '', '', variance)
+      : line(varianceLabel, 'Variance', variance, '', '')])
   ]
 }
 
@@ -1846,8 +1913,8 @@ export function tapeSize(tape: Tape): { w: number; h: number } {
   const lines = tapeLines(tape)
   const maxChars = Math.max(1, ...lines.map((l) => l.length))
   return {
-    w: maxChars * TAPE_CHAR_W + 2 * TAPE_PAD,
-    h: lines.length * TAPE_LINE_HEIGHT + 2 * TAPE_PAD
+    w: maxChars * tapeMetrics(tape.size).charW + 2 * tapeMetrics(tape.size).pad,
+    h: lines.length * tapeMetrics(tape.size).lineH + 2 * tapeMetrics(tape.size).pad
   }
 }
 
@@ -1868,6 +1935,9 @@ export function addTape(
 }
 
 export function updateTape(session: Session, id: string, patch: Partial<Tape>): Session {
+  const tape = session.tapes?.find((t) => t.id === id)
+  if (tape?.footing && patch.entries && (tape.entries.length !== patch.entries.length ||
+    tape.entries.some((e, i) => e.value !== patch.entries![i].value || e.op !== patch.entries![i].op))) return session
   return {
     ...session,
     tapes: (session.tapes ?? []).map((t) =>
@@ -1881,6 +1951,31 @@ export function updateTape(session: Session, id: string, patch: Partial<Tape>): 
         : t
     )
   }
+}
+
+/** Save the comparison once. The open finding records the figures as checked. */
+export function compareTapeToStated(session: Session, tapeId: string, expectedTotal: string):
+  { session: Session } | { error: string } {
+  const tape = session.tapes?.find((t) => t.id === tapeId)
+  if (!tape || !tape.entries.length) return { error: 'Add a tape line before checking the stated total.' }
+  if (tape.footing) return { error: 'This comparison is already recorded. Start a new tape to revise it.' }
+  const used = new Set<string>()
+  for (const entry of tape.entries) {
+    if (!entry.source) continue
+    if (!tapeSourceAvailable(session, entry.source)) return { error: 'Relink the unavailable source before checking this tape.' }
+    const key = JSON.stringify([entry.source.page, entry.source.rect])
+    if (used.has(key)) return { error: 'This tape counts the same printed occurrence twice. Select distinct source figures.' }
+    used.add(key)
+  }
+  const expected = parseMoney(expectedTotal)
+  const sum = Math.round(tapeTotal(tape.entries) * 100)
+  if (!expected || !Number.isSafeInteger(expected.cents) || !Number.isSafeInteger(sum) ||
+    !Number.isSafeInteger(sum - expected.cents)) return { error: 'Enter a stated total within the supported whole-cent range.' }
+  const checked = updateTape(session, tape.id, { footing: { expectedCents: expected.cents, toleranceCents: 0 } })
+  if (sum === expected.cents) return { session: checked }
+  const detail = `${tape.title || 'Calculator tape'} — DOES NOT FOOT. The lines add to ${formatCents(sum)}, ` +
+    `the page states ${formatCents(expected.cents)}. Difference ${formatCents(sum - expected.cents)}.`
+  return recordFootingException(checked, { page: tape.page, tapeId, detail })
 }
 
 /** Key one more line onto a tape. */
@@ -1910,7 +2005,15 @@ export function updateTapeEntry(
 ): Session {
   const tape = (session.tapes ?? []).find((t) => t.id === id)
   if (!tape || index < 0 || index >= tape.entries.length) return session
-  const entries = tape.entries.map((e, i) => (i === index ? { ...e, ...patch } : e))
+  const entries = tape.entries.map((e, i) => {
+    if (i !== index) return e
+    const next = { ...e, ...patch }
+    if (!('source' in patch) &&
+      ((patch.value !== undefined && patch.value !== e.value) || (patch.op !== undefined && patch.op !== e.op))) {
+      delete next.source
+    }
+    return next
+  })
   return updateTape(session, id, { entries })
 }
 
@@ -2493,7 +2596,8 @@ function stripSourceExt(name: string): string {
 export function coverIsStale(session: Session): boolean {
   if (!session.cover) return false
   return session.cover.pages !== session.pages.map((p) => p.id).join(',') ||
-    (session.cover.filingDecisions ?? '{}') !== JSON.stringify(session.handoff?.filingDecisions ?? {})
+    (session.cover.filingDecisions ?? '{}') !== JSON.stringify(session.handoff?.filingDecisions ?? {}) ||
+    (session.cover.footingExceptions ?? '[]') !== footingExceptionCoverSnapshot(session)
 }
 
 export function bookmarkSection(session: Session, key: string): string[] {
@@ -2780,6 +2884,8 @@ function mergeUserBookmarks(
 export interface ExportOptions extends BookmarkOptions {
   /** Burn marks into page content rather than writing them as annotations. */
   flatten?: boolean
+  /** Include the signed numeric variance on tapes with a footing target. */
+  includeVariance?: boolean
   /**
    * Store the editable session inside the binder (issue #3), making the PDF the
    * document rather than a companion to a `.wptsession.json`.
@@ -2812,7 +2918,7 @@ export function toExportSpec(
   output: string,
   opts: ExportOptions = {}
 ): ExportSpec {
-  const { flatten = false, embedSession = false, ...bookmarkOpts } = opts
+  const { flatten = false, embedSession = false, includeVariance = true, ...bookmarkOpts } = opts
   const used = new Set(session.pages.map((p) => p.source))
   const sources: Record<string, string> = {}
   const sourceFingerprints: Record<string, SourceFingerprint> = {}
@@ -2958,13 +3064,25 @@ export function toExportSpec(
           page: t.page,
           nx: t.nx,
           ny: t.ny,
-          lines: tapeLines(t),
+          lines: tapeLines(t, { includeVariance }),
           tape: {
-            entries: t.entries,
+            // The PDF annotation needs arithmetic, not extraction context or
+            // internal source identifiers. The full record stays in the
+            // embedded session on an editable save.
+            entries: t.entries.map((e) => ({
+              value: e.value,
+              op: e.op,
+              ...(e.note ? { note: e.note } : {})
+            })),
             total: tapeTotal(t.entries),
             ...(t.title ? { title: t.title } : {}),
             ...(t.created ? { created: t.created } : {})
           },
+          source_links: t.entries.flatMap((e, entry_index) =>
+            e.source && tapeSourceAvailable(session, e.source)
+              ? [{ entry_index, line_index: tapeEntryLineIndex(t, entry_index), target_page: e.source.page, rect_n: e.source.rect }]
+              : []
+          ),
           // Alongside the other annotation kinds, which all carry `size`.
           ...(t.size ? { size: t.size } : {}),
           ...(t.author ? { author: t.author } : {}),
@@ -2998,12 +3116,30 @@ export function parseSession(raw: unknown): { session: Session } | { error: stri
     if (!known.has(p.source)) return { error: `page ${p.id} references unknown source ${p.source}` }
   }
   const pageIds = new Set(s.pages.map((p) => p.id))
+  const exceptions = s.footingExceptions === undefined ? undefined : footingExceptionsSchema.safeParse(s.footingExceptions)
+  if (exceptions && (!exceptions.success || exceptions.data.some((item) => !pageIds.has(item.page)))) {
+    return { error: 'The saved footing exceptions are damaged. No changes were made.' }
+  }
+  if (s.tapes !== undefined && !Array.isArray(s.tapes)) return { error: 'Invalid saved calculator tapes.' }
+  for (const tape of s.tapes ?? []) {
+    if (!tape || typeof tape !== 'object') return { error: 'Invalid saved calculator tape.' }
+    if (tape.footing && (!Number.isSafeInteger(tape.footing.expectedCents) ||
+      !Number.isSafeInteger(tape.footing.toleranceCents) || tape.footing.toleranceCents < 0)) {
+      return { error: 'Invalid stated total or tolerance on a saved tape.' }
+    }
+    for (const entry of Array.isArray(tape.entries) ? tape.entries : []) {
+      if (entry?.source !== undefined && (!tapeSourceSchema.safeParse(entry.source).success ||
+        !Number.isFinite(entry.value) || !TAPE_OPS.includes(entry.op))) {
+        return { error: 'A saved tape line has damaged source evidence.' }
+      }
+    }
+  }
   const handoff = s.handoff === undefined ? undefined : handoffSchema.safeParse(s.handoff)
   if (handoff && !handoff.success) return { error: 'The compilation handoff is damaged or unsupported; it was not discarded.' }
   const seq = typeof s.seq === 'number' ? s.seq : s.pages.length + s.sources.length
-  return {
-    session: {
+  const parsed: Session = {
       formatVersion: SESSION_FORMAT_VERSION,
+      ...(exceptions?.success ? { footingExceptions: exceptions.data } : {}),
       ...(handoff?.success ? { handoff: handoff.data } : {}),
       // Sessions written before image support have no `kind`; they were all PDFs.
       sources: s.sources.map((x) => ({
@@ -3159,8 +3295,8 @@ export function parseSession(raw: unknown): { session: Session } | { error: stri
             )
           }
         : {})
-    }
   }
+  return { session: s.formatVersion < 8 ? migrateLegacyFootingExceptions(parsed) : parsed }
 }
 
 // ------------------------------------------------------------------- helpers

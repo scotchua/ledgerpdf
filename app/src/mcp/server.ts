@@ -95,6 +95,8 @@ import {
   statusOf,
   tapeTotal,
   tapeSize,
+  tapeSourceIdentity,
+  tapeSourceAvailable,
   toTapeEntry,
   toExportSpec,
   toSaved,
@@ -104,7 +106,10 @@ import {
   type ProbeWire,
   type Session
 } from '../renderer/src/session'
+import type { BinderPage, TapeSource } from '../renderer/src/session'
+import { recordFootingException } from '../renderer/src/footing-exceptions'
 import { reviewSnapshot } from '../renderer/src/review'
+import { followUpFootingException, footingExceptionCoverSnapshot } from '../renderer/src/footing-exceptions'
 import { evidenceLocation, handoffDraftShape, handoffSchema } from '../renderer/src/handoff'
 
 // ------------------------------------------------------------------- state
@@ -378,9 +383,18 @@ const server = new McpServer(
   }
 )
 
+// A server owns one mutable binder. Reads and writes must stay on that binder
+// across async extraction, live synchronisation and idempotency checks.
+let lastTool: Promise<unknown> = Promise.resolve()
+function withSessionTurn<T>(operation: () => Promise<T>): Promise<T> {
+  const result = lastTool.then(operation)
+  lastTool = result.catch(() => undefined)
+  return result
+}
+
 /** Register a tool, synchronizing with the owner around it when there is one. */
 const registerTool: typeof server.registerTool = (name, config, handler) =>
-  server.registerTool(name, config, (async (...args: unknown[]) => {
+  server.registerTool(name, config, ((...args: unknown[]) => withSessionTurn(async () => {
     let pulledRevision: number | undefined
     if (owner) {
       const pulled = await owner.pull()
@@ -419,7 +433,7 @@ const registerTool: typeof server.registerTool = (name, config, handler) =>
       if (owner && session !== before) await owner.push(toSaved(session), focusPage, pulledRevision)
       focusPage = null
     }
-  }) as never)
+  })) as never)
 
 
 registerTool(
@@ -530,6 +544,7 @@ registerTool(
         reason?: string
         payload_intact?: boolean
         geometry_matches?: boolean
+        changed_evidence_page_ids?: string[]
         session?: unknown
       }
       if (!info.found) {
@@ -539,6 +554,9 @@ registerTool(
         )
       }
 
+      if (info.payload_intact !== true) {
+        return fail('cannot open binder — the saved marks inside it are damaged. The PDF can still be viewed in a PDF reader.')
+      }
       const parsed = parseSession(info.session)
       if ('error' in parsed) return fail(`cannot open binder — ${parsed.error}`)
 
@@ -554,7 +572,8 @@ registerTool(
         parsed.session,
         probed.probe as ProbeWire,
         working,
-        baseName(target)
+        baseName(target),
+        info.changed_evidence_page_ids ?? []
       )
       if (rebound.error) return fail(`cannot open binder — ${rebound.error}`)
 
@@ -566,14 +585,16 @@ registerTool(
       keepNextLease = true
       if (previousLease && previousLease !== nextLease) await previousLease.release().catch(() => {})
       const moved = info.geometry_matches === false
+      const changedEvidence = info.changed_evidence_page_ids?.length ?? 0
       return text(
         `Opened ${baseName(target)} — ${summary(session)}` +
+          (changedEvidence
+            ? `\n\nWARNING: ${changedEvidence} source page(s) supporting tape figures changed. ` +
+              'The binder and open exceptions remain available, but jumps to affected figures are disabled until you relink them.'
+            : '') +
           (moved
             ? `\n\nWARNING: another program changed the pages since this was saved, so marks may ` +
               `no longer line up. Check before relying on them.`
-            : '') +
-          (info.payload_intact === false
-            ? `\n\nWARNING: the embedded session did not match its own checksum.`
             : '')
       )
     } catch (e) {
@@ -1120,6 +1141,7 @@ registerTool(
       "Write the binder to a single PDF: pages in order, bookmarks retargeted, marks and tapes applied. Source files are opened read-only and never modified. A path may replace only this binder's own prior export when its current SHA-256 still matches the journal; unrelated or edited files are refused. Returns qpdf validation results.",
     inputSchema: {
       output: z.string().describe('Path for the exported .pdf'),
+      includeVariance: z.boolean().optional().describe('Print the signed variance line on calculator tapes (default true).'),
       pageCounts: z.boolean().optional().describe('Append "(N pages)" to leaf bookmarks'),
       flatten: z
         .boolean()
@@ -1129,13 +1151,15 @@ registerTool(
         )
     }
   },
-  async ({ output, pageCounts, flatten }) => {
+  async ({ output, pageCounts, flatten, includeVariance }) => {
     if (session.pages.length === 0) return fail('nothing to export — the binder is empty')
     const out = resolveAllowedPath(output, { mustExist: false, purpose: 'exporting a binder' })
     const spec = toExportSpec(session, out, {
       pageCounts: pageCounts ?? false,
+      includeVariance,
       flatten: flatten ?? false
     })
+    const missingSources = reviewSnapshot(session).readiness.find((item) => item.kind === 'unavailable-tape-sources')
     let res
     let replacedSha256: string | undefined
     let exportedArtifact: JournalArtifact | undefined
@@ -1183,7 +1207,7 @@ registerTool(
       return fail(String((e as Error).message))
     }
     if (!res.ok) return fail(`export failed: ${res.error}`)
-    const r = res.result as { pages: number; marks: number; check_problems: string[] }
+    const r = res.result as { pages: number; marks: number; check_problems: string[]; link_warnings?: string[] }
     if (!exportedArtifact) return fail('export succeeded but its provenance hash could not be recorded')
     mutating(
       'export_binder',
@@ -1195,6 +1219,8 @@ registerTool(
     return text(
       `${replacedSha256 ? 'Replaced prior export' : 'Exported'} ${r.pages} page(s) and ` +
         `${r.marks} annotation(s)${flatten ? ' (flattened)' : ''} → ${out}\n` +
+        (missingSources ? `Warning: ${missingSources.message}\n` : '') +
+        (r.link_warnings?.length ? r.link_warnings.join('\n') + '\n' : '') +
         (r.check_problems.length
           ? `qpdf validation: ${r.check_problems.length} problem(s): ${r.check_problems.join('; ')}`
           : 'qpdf validation: clean')
@@ -1266,11 +1292,64 @@ registerTool(
 
 interface Word {
   t: string
+  row?: string
   nx: number
   ny: number
   box: [number, number, number, number]
   /** Present only for OCR: 0-100. A guess, and labelled as one. */
   conf?: number
+}
+
+/** Identify a particular printed occurrence, including the current source revision and display geometry. */
+function occurrenceId(page: BinderPage, word: Word): string {
+  const source = session.sources.find((s) => s.id === page.source)
+  const identity = [page.id, source?.fingerprint?.sha256, page.index, page.rotate, word.t, word.box]
+  return createHash('sha256').update(JSON.stringify(identity)).digest('hex')
+}
+
+type ChosenOccurrence = { pageId: string; hitId: string; context?: string }
+
+async function footingSources(choices: ChosenOccurrence[], cents: number[]): Promise<TapeSource[]> {
+  if (choices.length !== cents.length) throw new Error('Choose one source occurrence for each tape line.')
+  const pages = new Map<string, Word[]>()
+  const bound: TapeSource[] = []
+  const used = new Set<string>()
+  for (const [index, choice] of choices.entries()) {
+    if (used.has(choice.hitId)) throw new Error('Choose distinct printed occurrences. This source figure was counted twice.')
+    used.add(choice.hitId)
+    const page = session.pages.find((p) => p.id === choice.pageId)
+    const src = page && session.sources.find((s) => s.id === page.source)
+    if (!page || !src?.fingerprint) throw new Error('The selected source is missing or unverified.')
+    let words = pages.get(page.id)
+    if (!words) {
+      const path = resolveAllowedPath(src.path, { mustExist: true, purpose: 'checking footing evidence' })
+      if (await sha256File(path) !== src.fingerprint.sha256) throw new Error('The source file changed. Reimport it before linking figures.')
+      const data = await pageText(page)
+      if (data.source === 'ocr') throw new Error('OCR figures need manual verification.')
+      if (data.truncated) throw new Error('The source page exceeds the extraction limit. Select a figure on a fully readable page.')
+      if (await sha256File(path) !== src.fingerprint.sha256) throw new Error('The source changed during verification.')
+      words = data.words
+      pages.set(page.id, words)
+    }
+    const candidates = words.filter((w) => parseMoney(w.t)?.cents === cents[index])
+    const selected = candidates.filter((w) => occurrenceId(page, w) === choice.hitId)
+    if (selected.length !== 1) throw new Error('A source occurrence changed, is ambiguous, or disagrees with the tape amount. Run binder_find again.')
+    const context = selected[0].row || selected[0].t
+    if (candidates.length > 1) {
+      const required = choice.context?.trim().toLowerCase()
+      if (!required || !context.toLowerCase().includes(required) ||
+        candidates.filter((w) => w.row?.toLowerCase().includes(required)).length !== 1) {
+        throw new Error('This amount repeats. Supply a unique row label in sources[].context or ask the preparer to select the source.')
+      }
+    }
+    const identity = tapeSourceIdentity(session, page)
+    if (!identity.fingerprint) throw new Error('Unknown source revision.')
+    const source = { page: page.id, rect: selected[0].box, text: selected[0].t,
+      fingerprint: identity.fingerprint, sourceIndex: identity.sourceIndex }
+    if (!tapeSourceAvailable(session, source)) throw new Error('This source figure is outside the visible page or has no verifiable bounds.')
+    bound.push(source)
+  }
+  return bound
 }
 
 /**
@@ -1288,6 +1367,7 @@ async function pageText(
   text: string
   words: Word[]
   hasText: boolean
+  truncated?: boolean
   source: string
   engine?: string
   error?: string
@@ -1320,6 +1400,7 @@ async function pageText(
       pages: Array<{
         text: string
         has_text: boolean
+        words_truncated?: boolean
         source?: string
         words?: Word[]
         ocr_error?: string
@@ -1342,7 +1423,7 @@ async function pageText(
     const xs = corners.map((p) => p.nx)
     const ys = corners.map((p) => p.ny)
     return {
-      t: w.t,
+      ...w,
       nx: Number(c.nx.toFixed(5)),
       ny: Number(c.ny.toFixed(5)),
       box: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)].map((v) =>
@@ -1354,6 +1435,7 @@ async function pageText(
     text: wire.text ?? '',
     words: (wire.words ?? []).map(turn),
     hasText: wire.has_text === true,
+    truncated: wire.words_truncated,
     source: wire.source ?? 'none',
     ...(wire.ocr_engine ? { engine: wire.ocr_engine } : {}),
     ...(wire.ocr_error ? { error: wire.ocr_error } : {})
@@ -1482,22 +1564,28 @@ function summaryMarkdown(narrative?: string, coverPages = 0): string {
   // reviewer cannot trust are worse than no numbers, so they are computed
   // against the binder AS DELIVERED, cover included.
   const pageOf = new Map(session.pages.map((p, i) => [p.id, i + 1 + coverPages]))
+  const review = reviewSnapshot(session)
+  const singleLine = (value: string): string => value.replace(/\s+/g, ' ').trim()
+  const exceptionLines = review.footingExceptions.map((item) => {
+    return `- **p.${pageOf.get(item.page) ?? '?'} · ${item.id} · footing exception still open:** ${singleLine(item.detail)}` +
+      (item.followUps.length ? ' Follow-up recorded; still open.' : '')
+  })
   if (session.handoff) {
     const h = session.handoff
-    const review = reviewSnapshot(session)
     const cell = (value: string): string => value.replace(/[|\r\n]/g, ' ')
     const at = (ids: string[]): string => [...new Set(ids)].map((id) =>
       pageOf.has(id) ? `p.${pageOf.get(id)}` : 'page removed'
     ).join(', ') || 'No binder page'
     return [
       '# Compilation handoff', '',
-      `${h.inputs.length} input dispositions · ${h.checks.length} recorded checks · ${review.handoffPending.length} items need human review.`,
+      `${h.inputs.length} input dispositions · ${h.checks.length} recorded checks · ${review.handoffPending.length + review.footingExceptions.length} items need human review.`,
       `Agent preparation snapshot: ${h.recordedAt}. Checks are agent-reported; human review is separate.`, '',
       ...(narrative?.trim() ? [narrative.trim(), ''] : []),
       '## Needs human review', '',
       ...(review.handoffPending.length ? review.handoffPending.map((item) =>
         `- **${item.label}** (${at(item.pageIds)}): ${item.detail}`
-      ) : ['No unresolved compilation items. Page review status is recorded separately.']), '',
+      ) : ['No unresolved compilation items. Page review status is recorded separately.']),
+      ...exceptionLines, '',
       ...(review.active.length ? [`Page review flags: ${at(review.active.map((page) => page.pageId))}. Open those pages or Review for their notes.`, ''] : []),
       '## Input dispositions', '', '| Input | Disposition | Filing | Location |', '| --- | --- | --- | --- |',
       ...h.inputs.map((input, index) => `| ${cell(baseName(input.path))} | ${input.disposition} | ${cell(h.filingDecisions?.[String(index)]?.section ?? input.filing?.section ?? (input.pageIds.length ? 'Not recorded' : 'Not included'))} | ${at(input.pageIds)} |`), '',
@@ -1518,7 +1606,6 @@ function summaryMarkdown(narrative?: string, coverPages = 0): string {
   const marks = session.marks ?? []
   const tapes = session.tapes ?? []
   const shapes = session.shapes ?? []
-  const review = reviewSnapshot(session)
   const byKind = (k: string): number => marks.filter((m) => m.kind === k).length
   const agentMade = review.agentCreatedItems
 
@@ -1613,7 +1700,7 @@ function summaryMarkdown(narrative?: string, coverPages = 0): string {
       : []),
     `## Still needs you`,
     ``,
-    ...(outstanding.length ? outstanding : ['- Nothing outstanding.']),
+    ...(outstanding.length || exceptionLines.length ? [...outstanding, ...exceptionLines] : ['- Nothing outstanding.']),
     ``,
     `## What the agent did`,
     ``,
@@ -1865,22 +1952,41 @@ registerTool(
       pageId: z.string(),
       label: z.string().describe('What is being footed, e.g. "Total expenses"'),
       amounts: z.array(z.string()).min(2).describe('The column, as the figures appear'),
+      sources: z.array(z.object({
+        pageId: z.string(), hitId: z.string().regex(/^[a-f0-9]{64}$/),
+        context: z.string().optional().describe('Unique row label for a repeated figure')
+      })).optional().describe('One printed occurrence from binder_find per amount. Omit only for a manual, unlinked tape.'),
+      requestId: z.string().min(1).max(120).optional().describe('Reuse this ID when retrying the same footing.'),
       expectedTotal: z.string().describe('The stated total on the page'),
       nx: z.number().min(0).max(1).describe('Center of the tape; leave clear space around it for the footing stamp'),
       ny: z.number().min(0).max(1),
-      toleranceCents: z.number().min(0).optional()
+      toleranceCents: z.number().int().nonnegative().optional()
     }
   },
-  async ({ pageId, label, amounts, expectedTotal, nx, ny, toleranceCents }) => {
+  async ({ pageId, label, amounts, expectedTotal, nx, ny, toleranceCents, sources, requestId }) => {
     if (!session.pages.some((p) => p.id === pageId)) return fail(`unknown page id: ${pageId}`)
     const read = readAmounts([...amounts, expectedTotal])
     if (typeof read === 'string') return fail(read)
     const stated = read.cents[read.cents.length - 1]
     const parts = read.cents.slice(0, -1)
+    const requestDigest = createHash('sha256').update(JSON.stringify([pageId, label, amounts, expectedTotal, nx, ny, toleranceCents ?? 0, sources])).digest('hex')
+    const prior = requestId && session.tapes?.find((t) => t.footing?.requestId === requestId)
+    if (prior) return prior.footing?.requestDigest === requestDigest
+      ? text(`Already applied. Tape ${prior.id}.`)
+      : fail('That request ID was already used for a different footing.')
+    let bound: TapeSource[] = []
+    if (sources) {
+      try { bound = await footingSources(sources, parts) }
+      catch (error) { return fail((error as Error).message) }
+    }
     const sum = parts.reduce((t, c) => t + c, 0)
     const diff = sum - stated
+    if (![...parts, sum, stated, diff].every(Number.isSafeInteger)) return fail('The footing exceeds the supported whole-cent range.')
     const foots = Math.abs(diff) <= (toleranceCents ?? 0)
-    const tapeDraft = { page: pageId, nx, ny, entries: parts.map((c) => toTapeEntry(c / 100)), title: label.slice(0, 28) }
+    const tapeDraft = { page: pageId, nx, ny,
+      entries: parts.map((c, i) => ({ ...toTapeEntry(c / 100), ...(bound[i] ? { source: bound[i] } : {}) })),
+      title: label.slice(0, 28), footing: { expectedCents: stated, toleranceCents: toleranceCents ?? 0,
+        ...(requestId ? { requestId, requestDigest } : {}) } }
     const dimensions = pageSize(session.pages.find((page) => page.id === pageId)!)
     const tapeHeight = tapeSize({ ...tapeDraft, id: '', created: '', author: '' }).h
     const stampSize = 20
@@ -1900,7 +2006,8 @@ registerTool(
 
     // The tape is the evidence: it shows the addends, so the conclusion is
     // checkable rather than asserted.
-    session = addTape(session, tapeDraft).session
+    const tape = addTape(session, tapeDraft)
+    session = tape.session
 
     if (foots) {
       session = addMark(session, {
@@ -1908,17 +2015,19 @@ registerTool(
         note: `${label} — footed to ${formatCents(sum)}`
       }).session
     } else {
-      session = addMark(session, {
+      const detail = `${label} — DOES NOT FOOT. The ${parts.length} lines add to ${formatCents(sum)}, ` +
+        `the page states ${formatCents(stated)}. Difference ${formatCents(diff)}.`
+      const marked = addMark(session, {
         page: pageId, kind: 'note', nx, ny: stampNy, size: stampSize,
-        note:
-          `${label} — DOES NOT FOOT. The ${parts.length} lines add to ${formatCents(sum)}, ` +
-          `the page states ${formatCents(stated)}. Difference ${formatCents(diff)}.`
-      }).session
-      session = setPageStatus(session, [pageId], 'open', session.reviewer ?? '')
+        note: detail
+      })
+      const finding = recordFootingException(marked.session, { page: pageId, tapeId: tape.id, markId: marked.id, detail })
+      session = setPageStatus(finding.session, [pageId], 'open', session.reviewer ?? '', finding.id)
     }
 
     return text(
       `${foots ? 'FOOTS' : 'DOES NOT FOOT'} — ${label}\n` +
+        `  Tape ${tape.id}: ${sources ? 'source-linked' : 'manual amounts (unlinked)'}\n` +
         `  ${parts.length} line(s) add to ${formatCents(sum)}\n` +
         `  the page states ${formatCents(stated)}\n` +
         (foots
@@ -2214,7 +2323,8 @@ registerTool(
           path: target,
           ...(story?.trim() ? { narrative: story.trim() } : {}),
           pages: session.pages.map((p) => p.id).join(','),
-          filingDecisions: JSON.stringify(session.handoff?.filingDecisions ?? {})
+          filingDecisions: JSON.stringify(session.handoff?.filingDecisions ?? {}),
+          footingExceptions: footingExceptionCoverSnapshot(session)
         }
       }
       return text(
@@ -2277,7 +2387,7 @@ registerTool(
   {
     title: 'What still needs a human',
     description:
-      "Everything in this binder waiting on a person, in binder order: pages flagged as open items, pages carrying notes, and crosses. Use it to hand work back — an agent's findings are only useful if a reviewer can walk them.",
+      "Everything in this binder waiting on a person, in binder order: footing exceptions, pages flagged as open items, pages carrying notes, and crosses. Footing exceptions stay open after page status changes or follow-up.",
     inputSchema: {}
   },
   async () => {
@@ -2303,6 +2413,18 @@ registerTool(
       ].filter(Boolean)
       return bits.join('  ')
     })
+    rows.push(...review.footingExceptions.map((item) => {
+      const latest = item.followUps.at(-1)
+      return `p.${item.pageNumber}  ${item.page}  footing exception ${item.id}: ${item.detail}` +
+        `${item.tapeId ? ` [tape ${item.tapeId}]` : ''}${item.markId ? ` [mark ${item.markId}]` : ''}` +
+        (latest
+          ? `\n      follow-up: ${latest.reason} · ${latest.by} · ${latest.at}${latest.actor === 'agent' ? ' (AI)' : ''}; exception remains open`
+          : '\n      no follow-up recorded; exception remains open')
+    }))
+    rows.sort((a, b) => {
+      const page = (row: string): number => Number(/^p\.(\d+)/.exec(row)?.[1] ?? Number.MAX_SAFE_INTEGER)
+      return page(a) - page(b)
+    })
     const legend = `statuses in this binder: ${review.statusDefs.map((d) => `${d.id} (${d.label})`).join(', ')}`
     rows.push(...review.handoffPending.map((item) => `Compilation ${item.id}: ${item.label}\n      ${item.detail}`))
     return text(
@@ -2310,6 +2432,30 @@ registerTool(
         ? `${rows.length} review item(s) need attention:\n\n${rows.join('\n')}\n\n${legend}`
         : `Nothing flagged. ${legend}`
     )
+  }
+)
+
+registerTool(
+  'binder_follow_up_footing_exception',
+  {
+    title: 'Record footing exception follow-up',
+    description: 'Save a reason and initials against one footing exception. The response is marked as agent work and the exception remains open for human review.',
+    inputSchema: {
+      exceptionId: z.string().min(1).describe('Exact exception id from binder_review_queue'),
+      reason: z.string().trim().min(1).describe('What was checked or what action is needed'),
+      by: z.string().trim().min(1).describe('Initials of the agent or preparer recording this follow-up')
+    }
+  },
+  async ({ exceptionId, reason, by }) => {
+    if (!session.footingExceptions?.some((item) => item.id === exceptionId)) return fail(`unknown footing exception: ${exceptionId}`)
+    mutating('follow_up_footing_exception', `Followed up footing exception ${exceptionId}`, true)
+    const result = followUpFootingException(session, exceptionId, reason, by)
+    if ('error' in result) return fail(result.error)
+    session = result.session
+    const item = session.footingExceptions!.find((candidate) => candidate.id === exceptionId)!
+    focus(item.page)
+    const saved = item.followUps.at(-1)!
+    return text(`${exceptionId}: follow-up saved by ${saved.by} at ${saved.at} (AI). The footing exception remains open.`)
   }
 )
 
@@ -2417,8 +2563,10 @@ registerTool(
           // through a number. Offer a nearby position only when the whole
           // mark fits clear of extracted text and the page edge.
           const beside = besideText(w, got.words, pageSize(page), markSize ?? 24)
+          const evidence = got.source !== 'ocr' && parseMoney(w.t) !== null
+            ? `  hitId ${occurrenceId(page, w)}  row ${w.row || w.t}` : ''
           hits.push(
-            `${w.t}   [page ${page.id}  nx ${w.nx}  ny ${w.ny}  ${beside === null ? 'beside unavailable' : `beside nx ${beside}`}]${read}`
+            `${w.t}   [page ${page.id}  nx ${w.nx}  ny ${w.ny}  ${beside === null ? 'beside unavailable' : `beside nx ${beside}`}]${read}${evidence}`
           )
           if (hits.length >= cap) break
         }

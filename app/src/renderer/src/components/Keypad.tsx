@@ -1,4 +1,5 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { TapeSourcePicker, type TapeSourceCandidate } from './TapeSourcePicker'
 import {
   TAPE_OPS,
   TAPE_SIZE_DEFAULT,
@@ -11,7 +12,9 @@ import {
   tapeTotal,
   type Tape,
   type TapeEntry,
-  type TapeOp
+  type TapeOp,
+  type TapeSource,
+  type Session
 } from '../session'
 
 /**
@@ -37,10 +40,12 @@ import {
  */
 function AmountCell({
   value,
-  onCommit
+  onCommit,
+  disabled = false
 }: {
   value: number
   onCommit: (v: number) => void
+  disabled?: boolean
 }): React.JSX.Element {
   const [draft, setDraft] = useState<string | null>(null)
   const shown = draft ?? formatAmount(value)
@@ -56,6 +61,7 @@ function AmountCell({
     <input
       className="kp-amt kp-amt-input"
       value={shown}
+      disabled={disabled}
       onFocus={(e) => {
         setDraft(String(value))
         requestAnimationFrame(() => e.target.select())
@@ -76,6 +82,7 @@ function AmountCell({
 
 export function Keypad({
   tape,
+  session,
   buffer,
   pendingOp,
   onKey,
@@ -83,9 +90,15 @@ export function Keypad({
   onRemoveEntry,
   onClose,
   onNewTape,
-  onSize
+  onSize,
+  onPickSource,
+  onJumpSource,
+  onCompareStated,
+  onBackToTape,
+  sourceShowing
 }: {
   tape: Tape
+  session: Session
   buffer: string
   pendingOp: TapeOp
   onKey: (key: string) => void
@@ -94,13 +107,25 @@ export function Keypad({
   onClose: () => void
   onNewTape: () => void
   onSize: (size: number) => void
+  onPickSource: (index: number | null, candidate: TapeSourceCandidate) => void
+  onJumpSource: (source: TapeSource) => void
+  onCompareStated: (raw: string) => void
+  onBackToTape: () => void
+  sourceShowing: boolean
 }): React.JSX.Element {
   const size = tape.size ?? TAPE_SIZE_DEFAULT
   const [pos, setPos] = useState<{ x: number; y: number } | null>(null)
+  const [sourceFor, setSourceFor] = useState<number | 'new' | null>(null)
+  const [stated, setStated] = useState('')
   const panel = useRef<HTMLDivElement>(null)
 
+  useEffect(() => setStated(tape.footing ? formatAmount(tape.footing.expectedCents / 100) : ''),
+    [tape.id, tape.footing?.expectedCents])
+  const locked = !!tape.footing
+  const varianceCents = tape.footing ? Math.round(tapeTotal(tape.entries) * 100) - tape.footing.expectedCents : null
+
   const startDrag = (e: React.PointerEvent): void => {
-    if ((e.target as HTMLElement).closest('button, input')) return
+    if ((e.target as HTMLElement).closest('button, input, select, .kp-source-picker')) return
     e.preventDefault()
     const rect = panel.current!.getBoundingClientRect()
     const offX = e.clientX - rect.left
@@ -121,7 +146,7 @@ export function Keypad({
   const section = tape.section ?? 1
   const running = tapeRunning(tape.entries)
   const key = (label: string, send: string, cls = ''): React.JSX.Element => (
-    <button className={`kp-key ${cls}`} onClick={() => onKey(send)} title={label}>
+    <button className={`kp-key ${cls}`} onClick={() => onKey(send)} title={label} disabled={locked}>
       {label}
     </button>
   )
@@ -135,6 +160,7 @@ export function Keypad({
     >
       <div className="kp-title">
         <span>10 Key</span>
+        {sourceShowing && <button onClick={onBackToTape} title="Return to this tape">Back to tape</button>}
         {/* A tape is the largest thing placed on a page and was the only
             annotation that could not be resized — marks have carried a size
             all along. One control, because size is a single number here: the
@@ -172,6 +198,7 @@ export function Keypad({
           <span>Amount</span>
           <span>Op</span>
           <span className="kp-res">Result</span>
+          <span>Source</span>
         </div>
         {tape.entries.map((e, i) => (
           <div className="kp-row" key={i}>
@@ -184,9 +211,10 @@ export function Keypad({
               placeholder="—"
               onChange={(ev) => onEditEntry(i, { note: ev.target.value })}
             />
-            <AmountCell value={e.value} onCommit={(v) => onEditEntry(i, { value: v })} />
+            <AmountCell value={e.value} disabled={locked} onCommit={(v) => onEditEntry(i, { value: v })} />
             <button
               className="kp-op"
+              disabled={locked}
               title="Cycle this line's operator: + − × ÷"
               onClick={() =>
                 onEditEntry(i, {
@@ -197,7 +225,13 @@ export function Keypad({
               {e.op}
             </button>
             <span className="kp-res">{formatAmount(running[i])}</span>
-            <button className="kp-del" title="Delete this line" onClick={() => onRemoveEntry(i)}>
+            <span className="kp-source-controls">
+              <button className={`kp-source-button${e.source ? ' is-linked' : ''}`} title={e.source ? 'Jump to printed figure' : 'Link this line to a printed figure'}
+                onClick={() => e.source ? onJumpSource(e.source) : setSourceFor(i)}>{e.source ? 'View' : 'Link'}</button>
+              {e.source && <><button title="Relink printed figure" onClick={() => setSourceFor(i)}>↻</button>
+                <button title="Unlink this line" onClick={() => onEditEntry(i, { source: undefined })}>×</button></>}
+            </span>
+            <button className="kp-del" title="Delete this line" disabled={locked} onClick={() => onRemoveEntry(i)}>
               ×
             </button>
           </div>
@@ -208,8 +242,26 @@ export function Keypad({
           <span className="kp-amt" />
           <span className="kp-op-static">*</span>
           <span className="kp-res kp-res-total">{formatAmount(tapeTotal(tape.entries))}</span>
+          <span />
         </div>
       </div>
+
+      <div className="kp-source-actions"><button disabled={locked} onClick={() => setSourceFor('new')}>Add from page…</button><span>Keyed lines stay unlinked until you choose a printed figure.</span></div>
+      {sourceFor !== null && <TapeSourcePicker session={session} defaultPageId={tape.page}
+        onPick={(candidate) => { onPickSource(sourceFor === 'new' ? null : sourceFor, candidate); setSourceFor(null) }}
+        onCancel={() => setSourceFor(null)} />}
+
+      <form className="kp-footing" onSubmit={(event) => { event.preventDefault(); onCompareStated(stated) }}>
+        <label htmlFor="kp-stated-total">Stated total</label>
+        <input id="kp-stated-total" inputMode="decimal" value={stated} onChange={(event) => setStated(event.target.value)}
+          onKeyDown={(event) => event.stopPropagation()} placeholder="e.g. 1,250.00" />
+        <button disabled={!stated.trim()} type="submit">Foot tape</button>
+        {varianceCents !== null && <span className={Math.abs(varianceCents) <= (tape.footing?.toleranceCents ?? 0) ? 'kp-footing-match' : 'kp-footing-diff'}>
+          {Math.abs(varianceCents) <= (tape.footing?.toleranceCents ?? 0) ? 'Matches stated total' :
+            `Variance ${varianceCents < 0 ? '−' : '+'}${formatAmount(Math.abs(varianceCents) / 100)}`}
+        </span>}
+      </form>
+      {locked && <p className="kp-locked">Footed tape: amount and operator edits are locked. Start a new tape for new figures.</p>}
 
       <div className="kp-display">
         <span className="kp-pending" title="Operator waiting for the next figure">
@@ -246,6 +298,7 @@ export function Keypad({
 
         <button
           className="kp-key kp-enter"
+          disabled={locked}
           onClick={() => onKey('=')}
           title="Finish the calculation and add the line (Enter or =)"
         >

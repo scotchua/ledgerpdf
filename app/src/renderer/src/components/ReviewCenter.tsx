@@ -30,6 +30,7 @@ export function ReviewCenter({
   onTab,
   onJump,
   onResolve,
+  onFollowUpFooting,
   onRevert,
   onResolveHandoff,
   filingSections,
@@ -42,6 +43,7 @@ export function ReviewCenter({
   onTab: (tab: ReviewTab) => void
   onJump: (pageId: string) => void
   onResolve: (pageId: string, status: 'reviewed' | 'na') => void
+  onFollowUpFooting: (id: string, reason: string, by: string) => void
   onRevert: (run: string) => void
   onResolveHandoff: (id: string) => void
   filingSections: FilingSection[]
@@ -54,6 +56,8 @@ export function ReviewCenter({
   const agentRuns = snapshot.runs.filter((run) => run.run !== 'you')
   const drawer = useRef<HTMLElement>(null)
   const [filingDraft, setFilingDraft] = useState({ id: '', section: '', reason: '', by: reviewerInitials })
+  const [footingDraft, setFootingDraft] = useState({ id: '', reason: '', by: reviewerInitials })
+  const openCount = snapshot.active.length + snapshot.footingExceptions.length + snapshot.handoffPending.length
 
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null
@@ -73,7 +77,7 @@ export function ReviewCenter({
         onKeyDown={(event) => {
           if (event.key !== 'Tab') return
           const controls = [...event.currentTarget.querySelectorAll<HTMLElement>(
-            'button:not(:disabled), input:not(:disabled), summary, [tabindex="0"]'
+            'button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), summary, [tabindex="0"]'
           )]
           const first = controls[0]
           const last = controls[controls.length - 1]
@@ -90,8 +94,8 @@ export function ReviewCenter({
           <div>
             <h2>Review center</h2>
             <p>
-              {snapshot.active.length
-                ? `${plural(snapshot.active.length, 'page')} ${snapshot.active.length === 1 ? 'needs' : 'need'} attention`
+              {openCount
+                ? `${plural(openCount, 'item')} ${openCount === 1 ? 'needs' : 'need'} attention`
                 : snapshot.handoffPending.length ? 'Compilation needs review' : 'No flagged findings'}
               {' · '}{plural(snapshot.statuses.unset, 'page')} without review status
             </p>
@@ -103,8 +107,8 @@ export function ReviewCenter({
 
         <div className="review-overview" aria-label="Binder review overview">
           <div><b>{snapshot.pageCount}</b><span>pages</span></div>
-          <div className={snapshot.active.length || snapshot.handoffPending.length ? 'has-attention' : ''}>
-            <b>{snapshot.active.length + snapshot.handoffPending.length}</b><span>open items</span>
+          <div className={openCount ? 'has-attention' : ''}>
+            <b>{openCount}</b><span>open items</span>
           </div>
           <div><b>{snapshot.resolved.length + Object.keys(snapshot.handoff?.resolutions ?? {}).length +
             Object.keys(snapshot.handoff?.filingDecisions ?? {}).length}</b><span>resolved</span></div>
@@ -113,7 +117,7 @@ export function ReviewCenter({
 
         <nav className="review-tabs" aria-label="Review center sections">
           <button className={tab === 'attention' ? 'is-current' : ''} onClick={() => onTab('attention')}>
-            Needs attention{snapshot.active.length + snapshot.handoffPending.length ? ` ${snapshot.active.length + snapshot.handoffPending.length}` : ''}
+            Needs attention{openCount ? ` ${openCount}` : ''}
           </button>
           <button className={tab === 'coverage' ? 'is-current' : ''} onClick={() => onTab('coverage')}>
             Coverage
@@ -129,7 +133,7 @@ export function ReviewCenter({
         <div className="review-body">
           {tab === 'attention' && (
             <>
-              {attentionChecks.filter((finding) => finding.kind !== 'open-items' && finding.kind !== 'compilation-handoff').map((finding) => (
+              {attentionChecks.filter((finding) => finding.kind !== 'open-items' && finding.kind !== 'footing-exceptions' && finding.kind !== 'compilation-handoff').map((finding) => (
                 <div className="review-alert" key={finding.kind}>
                   <b>Check:</b> {finding.message}
                 </div>
@@ -154,6 +158,56 @@ export function ReviewCenter({
                     ))}
                   </div>
                 </div>
+              ))}
+
+              {snapshot.footingExceptions.map((item) => (
+                <article className="review-item footing-exception" key={item.id}>
+                  <div className="review-item-head">
+                    <button className="review-page-link" onClick={() => onJump(item.page)}>p.{item.pageNumber}</button>
+                    <span title={item.sourceName}>{item.sourceName}</span>
+                    <b>Footing exception {item.id}</b>
+                  </div>
+                  <p>{item.detail}</p>
+                  <p className="review-no-note">Open exception · {item.author || 'No initials'}{item.actor === 'agent' ? ' · AI' : ''} · {shortTime(item.created)}</p>
+                  {item.followUps.map((followUp, index) => (
+                    <div className="review-note" key={`${item.id}:follow-up:${index}`}>
+                      <p>Follow-up: {followUp.reason}</p>
+                      <span>{followUp.by}{followUp.actor === 'agent' ? ' · AI' : ''} · Saved {shortTime(followUp.at)}</span>
+                    </div>
+                  ))}
+                  <div className="review-filing">
+                    <label>
+                      Follow-up reason
+                      <textarea
+                        aria-label={`Follow-up reason for ${item.id}`}
+                        value={footingDraft.id === item.id ? footingDraft.reason : ''}
+                        onChange={(event) => setFootingDraft({
+                          ...(footingDraft.id === item.id ? footingDraft : { id: item.id, reason: '', by: reviewerInitials }),
+                          id: item.id, reason: event.target.value
+                        })}
+                      />
+                    </label>
+                    <label>
+                      Your initials
+                      <input
+                        aria-label={`Reviewer initials for ${item.id}`}
+                        value={footingDraft.id === item.id ? footingDraft.by : reviewerInitials}
+                        onChange={(event) => setFootingDraft({
+                          ...(footingDraft.id === item.id ? footingDraft : { id: item.id, reason: '', by: reviewerInitials }),
+                          id: item.id, by: event.target.value
+                        })}
+                      />
+                    </label>
+                    <button
+                      disabled={footingDraft.id !== item.id || !footingDraft.reason.trim() || !footingDraft.by.trim()}
+                      onClick={() => {
+                        onFollowUpFooting(item.id, footingDraft.reason, footingDraft.by)
+                        setFootingDraft({ id: '', reason: '', by: reviewerInitials })
+                      }}
+                    >Save follow-up</button>
+                    <p>Follow-up is recorded. The footing exception stays open.</p>
+                  </div>
+                </article>
               ))}
 
               {snapshot.handoffPending.map((item) => (
@@ -222,7 +276,7 @@ export function ReviewCenter({
                 </article>
               ))}
 
-              {snapshot.active.length === 0 && snapshot.handoffPending.length === 0 ? (
+              {openCount === 0 ? (
                 <div className="review-empty">
                   <b>No flagged findings.</b>
                   <span>
