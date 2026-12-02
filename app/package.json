@@ -1,6 +1,6 @@
 {
   "name": "workpaper-tool",
-  "version": "0.2.1",
+  "version": "0.3.1",
   "private": true,
   "author": "Ledger Labs LLC",
   "description": "Tax workpaper binder — organize, mark up, and export PDF binders locally",
@@ -23,12 +23,13 @@
     "build": "npm run clean:out && electron-vite build && npm run build:mcp",
     "preview": "electron-vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.web.json && tsc --noEmit -p tsconfig.node.json",
-    "verify:engine": "cd .. && python -m pytest engine/tests",
+    "verify:engine": "node scripts/verify-engine.mjs",
     "verify:security": "esbuild scripts/verify-security.ts --bundle --platform=node --format=cjs --outfile=out/verify-security.cjs --log-level=warning && node out/verify-security.cjs",
     "verify:persistence": "esbuild scripts/verify-persistence.ts --bundle --platform=node --format=cjs --outfile=out/verify-persistence.cjs --log-level=warning && node out/verify-persistence.cjs",
     "verify:release-config": "node scripts/verify-release-config.mjs",
     "verify:disclosures": "node scripts/verify-disclosures.mjs",
     "verify:model": "esbuild scripts/verify-model.ts --bundle --platform=node --format=cjs --outfile=out/verify-model.cjs --log-level=warning && node out/verify-model.cjs",
+    "verify:recovery": "node scripts/recovery-check.mjs",
     "prepare:assets": "node scripts/copy-pdfjs-assets.mjs",
     "predev": "npm run prepare:assets",
     "prebuild": "npm run prepare:assets",
@@ -42,7 +43,7 @@
     "build:mcp": "esbuild src/mcp/server.ts --bundle --platform=node --format=cjs --outfile=out/mcp-server.cjs --log-level=warning",
     "mcp": "npm run build:mcp && node out/mcp-server.cjs",
     "verify:mcp": "npm run build:mcp && node scripts/mcp-check.mjs",
-    "verify": "npm run typecheck && npm run verify:engine && npm run verify:release-config && npm run verify:disclosures && npm run verify:security && npm run verify:teardown && npm run verify:icon && npm run verify:persistence && npm run verify:model && npm run verify:text && npm run verify:mcp && npm run smoke && npm run verify:closed-window && npm run verify:live",
+    "verify": "npm run typecheck && npm run verify:engine && npm run verify:release-config && npm run verify:disclosures && npm run verify:security && npm run verify:teardown && npm run verify:icon && npm run verify:persistence && npm run verify:model && npm run verify:single-file && npm run verify:recovery && npm run verify:text && npm run verify:mcp && npm run smoke && npm run verify:inspectors && npm run verify:closed-window && npm run verify:live",
     "verify:viewers": "node scripts/verify-viewers.mjs",
     "verify:text": "node scripts/verify-text.mjs",
     "verify:live": "npm run build:mcp && node scripts/live-check.mjs",
@@ -50,7 +51,9 @@
     "verify:icon": "node scripts/check-icon.mjs",
     "build:icon": "node scripts/build-icon.mjs",
     "verify:closed-window": "npm run build:mcp && node scripts/closed-window-check.mjs",
-    "verify:finder-open": "node scripts/finder-open-check.mjs"
+    "verify:finder-open": "node scripts/finder-open-check.mjs",
+    "verify:single-file": "node scripts/verify-single-file.mjs",
+    "verify:inspectors": "node scripts/inspector-check.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.30.0",

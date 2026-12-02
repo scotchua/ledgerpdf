@@ -1,5 +1,11 @@
 # Contributing to LedgerPDF
 
+## How this repository is maintained
+
+Maintainer development happens in a separate private repository. This
+repository receives reviewed source exports from it; see `RELEASING.md`. That is
+why the history here is a short series of large commits.
+
 ## Never attach a real client document
 
 **Read this before opening an issue.** This is a tool for tax workpapers, so the
@@ -114,6 +120,27 @@ npm run dev
 Add `engine/requirements-build.lock` on top of either if you intend to run
 `npm run package:dir` — it carries PyInstaller. The `run_spike.py` line builds
 the gitignored fixtures that `npm run verify` checks against.
+
+Linux pull requests run the source suite on Ubuntu 22.04 with Node 22 and Python
+3.12. Xvfb provides a virtual display for the real Electron checks; the job also
+runs cross-viewer conformance with poppler and pdfium. To verify Linux packaging,
+manually dispatch the **Linux** workflow with `package` enabled. It installs the
+packaging lockfile, builds the unpacked app, then runs `npm run verify:package`
+under Xvfb. Ordinary pull requests run only the source checks. Desktop-specific
+behavior still needs a walkthrough on the target distribution; see
+[`docs/LINUX-VERIFICATION.md`](docs/LINUX-VERIFICATION.md).
+
+After `npm run verify` has generated the roundtrip binder, run the Linux-only
+negative check from `app/`:
+
+```bash
+node scripts/recovery-headless-check.mjs
+```
+
+It removes the child process's display variables and requires both recovery
+launches to fail. Recovery success requires reaching the scripted prompt and
+capturing a fresh rendered window, not just a zero launcher exit code. The
+negative check saves its output in `spike/out/recovery-headless.log`.
 
 Architecture notes live in `DATA-FLOW.md`; scope and non-goals live in the
 README. Security defects belong in the private channel described in

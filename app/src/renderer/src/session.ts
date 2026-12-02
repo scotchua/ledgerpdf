@@ -16,7 +16,10 @@
  * silently destroying an audit trail. The version guard makes such a build
  * refuse to open the file instead, which is the right failure for a record.
  */
-export const SESSION_FORMAT_VERSION = 2
+import { handoffSchema, type CompilationHandoff } from './handoff'
+
+// v7 preserves human filing decisions independently of agent evidence and document quality.
+export const SESSION_FORMAT_VERSION = 7
 
 // ------------------------------------------------------------------- types
 
@@ -147,6 +150,8 @@ export interface UserBookmark extends Provenance {
   title: string
   /** Nesting level in the exported outline. 0 = top level. */
   depth: number
+  /** A top-level divider wrapping following document bookmarks until the next divider. */
+  section?: boolean
 }
 
 /** The review-mark palette. Colors and glyphs are defined by the engine. */
@@ -156,7 +161,9 @@ export interface UserBookmark extends Provenance {
  * hanging the question off a tick puts an "agreed" glyph on the very thing it
  * is questioning.
  */
-export type MarkKind = 'tick' | 'cross' | 'text' | 'note' | 'conn'
+export type MarkKind = 'tick' | 'cross' | 'text' | 'note' | 'conn' | 'date'
+
+const MARK_KINDS: readonly MarkKind[] = ['tick', 'cross', 'text', 'note', 'conn', 'date']
 
 /**
  * Mark glyphs and colours. These mirror engine appearance.MARK_COLORS: they are
@@ -171,7 +178,9 @@ export const MARK_GLYPH: Record<MarkKind, string> = {
   // A universal symbol, per the project's glyph rule — this one needs no word.
   note: '✎',
   // Drawn as a ring around its label, so the glyph is the label itself.
-  conn: ''
+  conn: '',
+  // Drawn from the stored calendar date, not from a symbolic glyph.
+  date: ''
 }
 
 export const MARK_COLOR: Record<MarkKind, string> = {
@@ -186,7 +195,53 @@ export const MARK_COLOR: Record<MarkKind, string> = {
   // connector asserts NOTHING about the figure — it says "this is the same
   // number as that one over there" — so it must not read as an agreed or a
   // disagreed. Must match engine appearance.MARK_COLORS['conn'].
-  conn: 'rgb(112,58,148)'
+  conn: 'rgb(112,58,148)',
+  // Same content family as lettered stamps: factual blue, not a judgment.
+  date: 'rgb(26,84,153)'
+}
+
+/** Calendar date as seen on the machine where the mark was placed. */
+export function localCalendarDate(now = new Date()): string {
+  const year = now.getFullYear()
+  const month = String(now.getMonth() + 1).padStart(2, '0')
+  const day = String(now.getDate()).padStart(2, '0')
+  return `${year}-${month}-${day}`
+}
+
+export function formatCalendarDate(value: unknown): string {
+  if (typeof value !== 'string') return ''
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value)
+  if (!match) return ''
+  const [, yearText, monthText, dayText] = match
+  const year = Number(yearText)
+  const month = Number(monthText)
+  const day = Number(dayText)
+  const check = new Date(Date.UTC(year, month - 1, day))
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day
+  ) {
+    return ''
+  }
+  return `${month}/${day}/${year}`
+}
+
+export function dateMarkText(mark: Pick<Mark, 'date'>): string {
+  return formatCalendarDate(mark.date) || '?'
+}
+
+// Mirrored by appearance.py text_mark_size and checked in verify:model.
+export const TEXT_MARK_FONT_RATIO = 0.5
+export const TEXT_MARK_PAD = 4
+export const TEXT_MARK_CHAR_RATIO = 0.556
+
+export function textMarkSize(text: string, size: number): { width: number; height: number } {
+  const font = size * TEXT_MARK_FONT_RATIO
+  return {
+    width: Math.max(text.length, 1) * font * TEXT_MARK_CHAR_RATIO + 2 * TEXT_MARK_PAD,
+    height: font + 2 * TEXT_MARK_PAD
+  }
 }
 
 const XML_ESCAPE: Record<string, string> = {
@@ -209,12 +264,17 @@ const XML_ESCAPE: Record<string, string> = {
  * 32×32 is deliberate: macOS silently ignores larger cursors.
  */
 export function markCursor(kind: MarkKind, text = ''): string {
-  const glyph = (kind === 'text' || kind === 'conn' ? text : MARK_GLYPH[kind]) || '?'
+  const glyph =
+    (kind === 'date'
+      ? formatCalendarDate(localCalendarDate())
+      : kind === 'text' || kind === 'conn'
+        ? text
+        : MARK_GLYPH[kind]) || '?'
   const safe = glyph.replace(/[&<>"']/g, (c) => XML_ESCAPE[c])
   // Shrink lettered stamps so longer ones ("A/R", initials) still fit the box.
   // A connector's ring is fixed, so its label shrinks harder to stay inside it.
   const size =
-    kind === 'text'
+    kind === 'text' || kind === 'date'
       ? Math.max(9, Math.min(20, 34 / Math.max(1, glyph.length)))
       : kind === 'conn'
         ? Math.max(8, Math.min(15, 26 / Math.max(1, glyph.length)))
@@ -433,6 +493,8 @@ export interface Mark extends Provenance {
   size: number
   /** For kind 'text' — the letters, e.g. "F", "T", or reviewer initials. */
   text?: string
+  /** For kind 'date' — local calendar date at placement, YYYY-MM-DD. */
+  date?: string
   author?: string
   note?: string
   /**
@@ -600,6 +662,7 @@ export interface Session {
    * it travels with the session and is never pruned automatically.
    */
   journal?: JournalEntry[]
+  handoff?: CompilationHandoff
   /**
    * The run currently being recorded into. Set while an agent is working; new
    * artifacts are stamped with it. Absent means a person is at the keyboard.
@@ -613,7 +676,7 @@ export interface Session {
    * references are wrong — so this is what lets the app say so rather than let
    * a reviewer follow a reference to the wrong page.
    */
-  cover?: { path: string; narrative?: string; pages: string }
+  cover?: { path: string; narrative?: string; pages: string; filingDecisions?: string }
 }
 
 export interface BookmarkNode {
@@ -839,6 +902,107 @@ export function rebindToBinder(
   return { session: { ...rest, sources: [source], pages } }
 }
 
+export type AutosaveRecovery =
+  | { session: Session; savedAt?: string }
+  | { error: string; savedAt?: string }
+
+function sortedRecordEntries(value: Record<string, string> | undefined): Array<[string, string]> {
+  return Object.entries(value ?? {}).sort(([left], [right]) => left.localeCompare(right))
+}
+
+/**
+ * Whether re-pointing `candidate` at the saved binder preserves page identity.
+ *
+ * A binder autosave is the session only; the PDF bytes are still the last
+ * saved binder. Review artifacts are safe to recover when the page structure
+ * is unchanged. A reorder is not: it keeps the same page count, so blindly
+ * calling rebindToBinder would attach page ids (and their marks) to different
+ * physical pages. Rotation, imported/deleted pages and bookmark overrides have
+ * the same problem or would be silently dropped by rebindToBinder.
+ */
+function sameRecoveryStructure(candidate: Session, baseline: Session): boolean {
+  if (candidate.pages.length !== baseline.pages.length) return false
+  if (
+    candidate.pages.some((page, index) => {
+      const other = baseline.pages[index]
+      return (
+        !other ||
+        page.id !== other.id ||
+        page.source !== other.source ||
+        page.index !== other.index ||
+        (page.rotate ?? 0) !== (other.rotate ?? 0)
+      )
+    })
+  ) {
+    return false
+  }
+
+  if (
+    JSON.stringify(sortedRecordEntries(candidate.titles)) !==
+    JSON.stringify(sortedRecordEntries(baseline.titles))
+  ) {
+    return false
+  }
+  if (
+    JSON.stringify(sortedRecordEntries(candidate.bookmarkPages)) !==
+    JSON.stringify(sortedRecordEntries(baseline.bookmarkPages))
+  ) {
+    return false
+  }
+
+  const bookmarks = (session: Session): UserBookmark[] =>
+    [...(session.bookmarks ?? [])].sort((left, right) => left.id.localeCompare(right.id))
+  return JSON.stringify(bookmarks(candidate)) === JSON.stringify(bookmarks(baseline))
+}
+
+/**
+ * Validate and safely rebind a newer hidden autosave to the binder being opened.
+ *
+ * Autosaves made immediately after the first Save still describe the original
+ * source files; autosaves made after a reopen already describe the binder as a
+ * single source. Accept either known-good structural baseline, then use the
+ * same self-contained rebind path as a normal open.
+ */
+export function recoverBinderAutosave(
+  raw: unknown,
+  embedded: Session,
+  rebound: Session,
+  probe: ProbeWire,
+  workingPath: string,
+  binderName: string
+): AutosaveRecovery {
+  const wrapper = typeof raw === 'object' && raw !== null ? (raw as Record<string, unknown>) : null
+  const savedAt = typeof wrapper?.savedAt === 'string' ? wrapper.savedAt : undefined
+  if (!wrapper || !('session' in wrapper)) {
+    return { error: 'the recovery file is incomplete', ...(savedAt ? { savedAt } : {}) }
+  }
+
+  const parsed = parseSession(wrapper.session)
+  if ('error' in parsed) {
+    return {
+      error: `the recovery file cannot be read (${parsed.error})`,
+      ...(savedAt ? { savedAt } : {})
+    }
+  }
+
+  if (
+    !sameRecoveryStructure(parsed.session, embedded) &&
+    !sameRecoveryStructure(parsed.session, rebound)
+  ) {
+    return {
+      error:
+        'the recovery includes page order, page rotation, added or removed pages, or bookmark changes',
+      ...(savedAt ? { savedAt } : {})
+    }
+  }
+
+  const recovered = rebindToBinder(parsed.session, probe, workingPath, binderName)
+  if (recovered.error) {
+    return { error: recovered.error, ...(savedAt ? { savedAt } : {}) }
+  }
+  return { session: recovered.session, ...(savedAt ? { savedAt } : {}) }
+}
+
 // ------------------------------------------------------------------ mutations
 
 /**
@@ -875,13 +1039,55 @@ export function rotateVisual(nx: number, ny: number, deg: number): { nx: number;
   return { nx, ny }
 }
 
+/**
+ * Rotate pages, carrying their annotations with them.
+ *
+ * Marks, tapes, shapes and link rects are stored in the binder's display
+ * space, and the engine draws them in the page's FINAL displayed orientation.
+ * Rotating a page therefore turns the content under every annotation unless
+ * the annotations turn with it — a tick placed on a sideways scan that is then
+ * straightened would float over a different figure and export there. Box
+ * corners are re-sorted to (min, max) afterwards, the convention the resize
+ * handles rely on; lines and arrows keep their direction.
+ */
 export function rotatePages(session: Session, ids: string[], delta: number): Session {
   const idSet = new Set(ids)
+  const r = ((delta % 360) + 360) % 360
+  const turn = <T extends { page: string; nx: number; ny: number }>(item: T): T =>
+    idSet.has(item.page) && r ? { ...item, ...rotateVisual(item.nx, item.ny, r) } : item
+  const turnShape = (sh: Shape): Shape => {
+    if (!idSet.has(sh.page) || !r) return sh
+    const a = rotateVisual(sh.nx, sh.ny, r)
+    const b = rotateVisual(sh.nx2, sh.ny2, r)
+    if (sh.kind === 'line' || sh.kind === 'arrow') {
+      return { ...sh, nx: a.nx, ny: a.ny, nx2: b.nx, ny2: b.ny }
+    }
+    return {
+      ...sh,
+      nx: Math.min(a.nx, b.nx),
+      ny: Math.min(a.ny, b.ny),
+      nx2: Math.max(a.nx, b.nx),
+      ny2: Math.max(a.ny, b.ny)
+    }
+  }
+  const turnLink = (l: Link): Link => {
+    if (!idSet.has(l.page) || !r) return l
+    const a = rotateVisual(l.rect[0], l.rect[1], r)
+    const b = rotateVisual(l.rect[2], l.rect[3], r)
+    return {
+      ...l,
+      rect: [Math.min(a.nx, b.nx), Math.min(a.ny, b.ny), Math.max(a.nx, b.nx), Math.max(a.ny, b.ny)]
+    }
+  }
   return {
     ...session,
     pages: session.pages.map((p) =>
       idSet.has(p.id) ? { ...p, rotate: (((p.rotate + delta) % 360) + 360) % 360 } : p
-    )
+    ),
+    ...(session.marks ? { marks: session.marks.map(turn) } : {}),
+    ...(session.tapes ? { tapes: session.tapes.map(turn) } : {}),
+    ...(session.shapes ? { shapes: session.shapes.map(turnShape) } : {}),
+    ...(session.links ? { links: session.links.map(turnLink) } : {})
   }
 }
 
@@ -1096,12 +1302,14 @@ export function addMark(
 ): { session: Session; id: string } {
   const seq = session.seq + 1
   const id = `mk_${seq}`
+  const placed = new Date()
   const next: Mark = {
     ...mark,
     ...stamp(session),
     id,
     author: mark.author ?? session.reviewer ?? '',
-    created: new Date().toISOString()
+    created: placed.toISOString(),
+    ...(mark.kind === 'date' ? { text: undefined, date: localCalendarDate(placed) } : {})
   }
   return { session: { ...session, seq, marks: [...(session.marks ?? []), next] }, id }
 }
@@ -1123,21 +1331,30 @@ export function addLink(
 export function updateMark(session: Session, id: string, patch: Partial<Mark>): Session {
   return {
     ...session,
-    marks: (session.marks ?? []).map((m) =>
-      m.id === id
-        ? {
-            ...m,
-            ...patch,
-            // keep a mark on its page and inside it
-            nx: patch.nx === undefined ? m.nx : Math.min(1, Math.max(0, patch.nx)),
-            ny: patch.ny === undefined ? m.ny : Math.min(1, Math.max(0, patch.ny)),
-            size:
-              patch.size === undefined
-                ? m.size
-                : Math.min(MARK_SIZE_MAX, Math.max(MARK_SIZE_MIN, patch.size))
-          }
-        : m
-    )
+    marks: (session.marks ?? []).map((m) => {
+      if (m.id !== id) return m
+      // Identity and timestamp fields are evidence, not inspector inputs.
+      const {
+        id: _id,
+        page: _page,
+        kind: _kind,
+        created: _created,
+        date: _date,
+        ...editable
+      } = patch
+      if (m.kind === 'date') delete editable.text
+      return {
+        ...m,
+        ...editable,
+        // keep a mark on its page and inside it
+        nx: patch.nx === undefined ? m.nx : Math.min(1, Math.max(0, patch.nx)),
+        ny: patch.ny === undefined ? m.ny : Math.min(1, Math.max(0, patch.ny)),
+        size:
+          patch.size === undefined
+            ? m.size
+            : Math.min(MARK_SIZE_MAX, Math.max(MARK_SIZE_MIN, patch.size))
+      }
+    })
   }
 }
 
@@ -1798,7 +2015,7 @@ export type Legend = Record<string, string>
  * row per number and bury the marks that do carry meaning.
  */
 export function markToken(mark: Pick<Mark, 'kind' | 'text'>): string | null {
-  if (mark.kind === 'conn') return null
+  if (mark.kind === 'conn' || mark.kind === 'date') return null
   if (mark.kind === 'text') return normalizeStamp(mark.text ?? '') || null
   return mark.kind
 }
@@ -2201,6 +2418,32 @@ export function removeBookmark(session: Session, key: string): Session {
   return { ...session, bookmarks: (session.bookmarks ?? []).filter((b) => b.id !== id) }
 }
 
+/** Add a section at a document boundary, preserving the imported outline. */
+export function addSectionBookmark(
+  session: Session, pageId: string, title: string
+): { session: Session; key: string } | { error: string } {
+  if (!session.pages.some((page) => page.id === pageId)) return { error: `unknown page id: ${pageId}` }
+  if (!title.trim()) return { error: 'A section needs a title.' }
+  if (session.bookmarks?.some((b) => b.section && b.page === pageId)) {
+    return { error: 'A section already starts on this page; rename its bookmark instead.' }
+  }
+  const base = buildBookmarks({ ...session, bookmarks: session.bookmarks?.filter((b) => !b.section) })
+  if (!base.some((node) => node.page === pageId)) {
+    return { error: 'Start a section at an existing top-level document bookmark.' }
+  }
+  const indexOf = new Map(session.pages.map((page, i) => [page.id, i]))
+  const start = indexOf.get(pageId)!
+  // Do not split an imported parent from its children or group a backward
+  // destination under a section it does not belong to.
+  if (base.some((node) => flattenTree([node]).some((entry) =>
+    (indexOf.get(entry.page)! < start) !== (indexOf.get(node.page)! < start)))) {
+    return { error: 'This boundary would split an existing bookmark tree. Choose a document boundary.' }
+  }
+  const added = addBookmark(session, pageId, title.trim())
+  return { ...added, session: { ...added.session, bookmarks: added.session.bookmarks!.map((b) =>
+    `${USER_BOOKMARK_PREFIX}${b.id}` === added.key ? { ...b, section: true } : b) } }
+}
+
 /** Indent (+1) or outdent (-1) a user bookmark. Imported ones keep their level. */
 export function nudgeBookmarkDepth(session: Session, key: string, delta: number): Session {
   if (!key.startsWith(USER_BOOKMARK_PREFIX)) return session
@@ -2208,7 +2451,7 @@ export function nudgeBookmarkDepth(session: Session, key: string, delta: number)
   return {
     ...session,
     bookmarks: (session.bookmarks ?? []).map((b) =>
-      b.id === id ? { ...b, depth: Math.max(0, Math.min(5, b.depth + delta)) } : b
+      b.id === id && !b.section ? { ...b, depth: Math.max(0, Math.min(5, b.depth + delta)) } : b
     )
   }
 }
@@ -2249,7 +2492,8 @@ function stripSourceExt(name: string): string {
  */
 export function coverIsStale(session: Session): boolean {
   if (!session.cover) return false
-  return session.cover.pages !== session.pages.map((p) => p.id).join(',')
+  return session.cover.pages !== session.pages.map((p) => p.id).join(',') ||
+    (session.cover.filingDecisions ?? '{}') !== JSON.stringify(session.handoff?.filingDecisions ?? {})
 }
 
 export function bookmarkSection(session: Session, key: string): string[] {
@@ -2415,6 +2659,40 @@ export function buildBookmarks(session: Session, opts: BookmarkOptions = {}): Bo
 
   const indexOf = new Map(session.pages.map((p, i) => [p.id, i]))
   tree = mergeUserBookmarks(tree, session, indexOf)
+  const sections = (session.bookmarks ?? []).filter((b) => b.section && indexOf.has(b.page))
+    .sort((a, b) => indexOf.get(a.page)! - indexOf.get(b.page)!)
+  if (sections.length) {
+    const dividers: BookmarkNode[] = sections.map((b) => ({
+      key: `${USER_BOOKMARK_PREFIX}${b.id}`, title: b.title, page: b.page, children: []
+    }))
+    const unfiled: BookmarkNode[] = []
+    for (const node of tree) {
+      const at = indexOf.get(node.page)!
+      let owner = -1
+      for (let i = 0; i < sections.length && indexOf.get(sections[i].page)! <= at; i++) owner = i
+      if (owner < 0) unfiled.push(node)
+      else dividers[owner].children.push(node)
+    }
+    tree = [...unfiled, ...dividers]
+  }
+
+  // The agent's imported outline is a snapshot. A reviewer filing decision
+  // reparents the input bookmark in the live/exported outline without changing
+  // the source PDF or pretending that the agent originally filed it there.
+  for (const [index, decision] of Object.entries(session.handoff?.filingDecisions ?? {})) {
+    const input = session.handoff?.inputs[Number(index)]
+    if (!input) continue
+    const source = tree.find((node) => node.title === 'Needs filing')
+    const target = tree.find((node) => node.title === decision.section)
+    if (!source || !target || source === target) continue
+    const ids = new Set(input.pageIds)
+    const moving = source.children.filter((node) => ids.has(node.page))
+    if (!moving.length) continue
+    source.children = source.children.filter((node) => !moving.includes(node))
+    target.children = [...target.children, ...moving].sort((a, b) =>
+      (indexOf.get(a.page) ?? 0) - (indexOf.get(b.page) ?? 0))
+    if (!source.children.length) tree = tree.filter((node) => node !== source)
+  }
 
   // A status colours the bookmark of the page it is on, so the outline reads
   // as a coverage map in any viewer's bookmark panel — not just in this app.
@@ -2476,7 +2754,7 @@ function mergeUserBookmarks(
   session: Session,
   indexOf: Map<string, number>
 ): BookmarkNode[] {
-  const users = (session.bookmarks ?? []).filter((b) => indexOf.has(b.page))
+  const users = (session.bookmarks ?? []).filter((b) => !b.section && indexOf.has(b.page))
   if (users.length === 0) return tree
 
   const entries = flattenTree(tree)
@@ -2580,6 +2858,9 @@ export function toExportSpec(
         ny: m.ny,
         size: m.size,
         ...(m.text ? { text: m.text } : {}),
+        ...(m.kind === 'date'
+          ? { date: m.date, date_text: formatCalendarDate(m.date) }
+          : {}),
         ...(m.author ? { author: m.author } : {}),
         // The printed reference is rendered HERE, from the target's position in
         // the binder being exported — so it is correct for this artifact rather
@@ -2717,10 +2998,13 @@ export function parseSession(raw: unknown): { session: Session } | { error: stri
     if (!known.has(p.source)) return { error: `page ${p.id} references unknown source ${p.source}` }
   }
   const pageIds = new Set(s.pages.map((p) => p.id))
+  const handoff = s.handoff === undefined ? undefined : handoffSchema.safeParse(s.handoff)
+  if (handoff && !handoff.success) return { error: 'The compilation handoff is damaged or unsupported; it was not discarded.' }
   const seq = typeof s.seq === 'number' ? s.seq : s.pages.length + s.sources.length
   return {
     session: {
       formatVersion: SESSION_FORMAT_VERSION,
+      ...(handoff?.success ? { handoff: handoff.data } : {}),
       // Sessions written before image support have no `kind`; they were all PDFs.
       sources: s.sources.map((x) => ({
         ...x,
@@ -2747,7 +3031,32 @@ export function parseSession(raw: unknown): { session: Session } | { error: stri
         ? { bookmarks: s.bookmarks.filter((b) => pageIds.has(b.page)) }
         : {}),
       ...(Array.isArray(s.marks)
-        ? { marks: s.marks.filter((m) => pageIds.has(m.page)) }
+        ? {
+            marks: s.marks.filter(
+              (m) =>
+                !!m &&
+                typeof m.kind === 'string' &&
+                (MARK_KINDS as readonly string[]).includes(m.kind) &&
+                pageIds.has(m.page) &&
+                (m.kind !== 'date' || !!formatCalendarDate(m.date))
+            )
+          }
+        : {}),
+      ...(Array.isArray(s.links)
+        ? {
+            links: s.links.filter(
+              (link) =>
+                !!link &&
+                typeof link.id === 'string' &&
+                typeof link.page === 'string' &&
+                typeof link.target === 'string' &&
+                pageIds.has(link.page) &&
+                pageIds.has(link.target) &&
+                Array.isArray(link.rect) &&
+                link.rect.length === 4 &&
+                link.rect.every((value) => typeof value === 'number' && Number.isFinite(value))
+            )
+          }
         : {}),
       ...(Array.isArray(s.statusDefs) ? { statusDefs: s.statusDefs } : {}),
       ...(s.statuses && typeof s.statuses === 'object'

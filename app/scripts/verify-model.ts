@@ -13,8 +13,16 @@ import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { readFile, readdir, stat as statFile } from 'node:fs/promises'
 import path from 'node:path'
+import { besideText } from '../src/mcp/mark-position'
+import { recordFiling, routeUnfiled } from '../src/mcp/filing'
 import {
   SESSION_FORMAT_VERSION,
+  MARK_SIZE_DEFAULT,
+  MARK_SIZE_MIN,
+  MARK_SIZE_MAX,
+  dateMarkText,
+  formatCalendarDate,
+  textMarkSize,
   CONN_STROKE_RATIO,
   connectorFontSize,
   legendEntries,
@@ -28,12 +36,14 @@ import {
   addLink,
   addMark,
   addSource,
+  addSectionBookmark,
   addShape,
   assignBookmarkPage,
   clearBookmarkPage,
   addStamp,
   addTape,
   buildBookmarks,
+  coverIsStale,
   deletePages,
   formatAmount,
   movePages,
@@ -44,6 +54,7 @@ import {
   nudgeBookmarkDepth,
   parseAmount,
   parseSession,
+  recoverBinderAutosave,
   rebindToBinder,
   popTapeEntry,
   pushTapeEntry,
@@ -104,6 +115,12 @@ import {
   reviewRuns,
   reviewSnapshot
 } from '../src/renderer/src/review'
+import { evidenceLocation, handoffItems, handoffSchema, resolveHandoffItem } from '../src/renderer/src/handoff'
+import { filingSections, recordReviewerFiling } from '../src/renderer/src/review-filing'
+import {
+  markSizePreferenceKey,
+  preferredMarkSize
+} from '../src/renderer/src/mark-preferences'
 
 const APP = path.resolve(__dirname, '..')
 const REPO = path.resolve(APP, '..')
@@ -168,6 +185,31 @@ function flatten(nodes: any[], depth = 0): Array<[number, string, number | null]
 }
 
 async function main(): Promise<number> {
+  check('worksheet evidence renders bare and qualified ranges identically',
+    evidenceLocation({ sheet: 'Expenses', cells: 'B3:B6' }) === 'Expenses!B3:B6' &&
+    evidenceLocation({ sheet: 'Expenses', cells: 'Expenses!B3:B6' }) === 'Expenses!B3:B6')
+  check('worksheet evidence quotes spaces and apostrophes and preserves existing quoting',
+    evidenceLocation({ sheet: "Owner's expenses", cells: 'B6' }) === "'Owner''s expenses'!B6" &&
+    evidenceLocation({ sheet: 'Current year', cells: "'Current year'!B6" }) === "'Current year'!B6")
+  check('partial and conflicting cell evidence remains visible',
+    evidenceLocation({ cells: 'B6' }) === 'B6' && evidenceLocation({ sheet: 'Expenses' }) === 'Expenses' &&
+    evidenceLocation({}) === '' && evidenceLocation({ sheet: 'Expenses', cells: 'Income!B6' }).includes('Income!B6') &&
+    evidenceLocation({ sheet: 'Expenses', cells: 'Income!B6' }).includes('Expenses'))
+  const amountHit = { box: [0.6, 0.4, 0.7, 0.42], ny: 0.41 }
+  const pageDimensions = { w: 612, h: 792 }
+  const nearby = { box: [0.6, 0.425, 0.73, 0.438] }
+  const beside = besideText(amountHit, [amountHit], pageDimensions, 24)
+  check('a beside mark clears the complete source amount', beside !== null && (beside - 0.7) * 612 - 12 > 1.9)
+  const adjacent = besideText(amountHit, [amountHit, nearby], pageDimensions, 24)
+  check('a taller mark also clears an adjacent row that reaches farther right', adjacent !== null && (adjacent - 0.73) * 612 - 12 > 1.9)
+  check('a larger mark reserves its actual width',
+    (besideText(amountHit, [amountHit], pageDimensions, 48) ?? 0) - (beside ?? 0) > 0.019)
+  const landscape = besideText(amountHit, [amountHit], { w: 792, h: 612 }, 24)
+  check('beside spacing uses displayed page dimensions', landscape !== null && Math.abs((landscape - 0.7) * 792 - 14) < 0.01)
+  const edge = { box: [0.91, 0.4, 0.99, 0.42], ny: 0.41 }
+  check('a figure against the right edge gets no clipped beside position', besideText(edge, [edge], pageDimensions, 24) === null)
+  check('a busy neighboring column gets no distant or overlapping suggestion',
+    besideText(amountHit, [amountHit, { box: [0.71, 0.4, 0.94, 0.42] }], pageDimensions, 24) === null)
   const fa = path.join(FIXTURES, 'fixture_a.pdf')
   const fb = path.join(FIXTURES, 'fixture_b.pdf')
   if (!existsSync(fa) || !existsSync(fb)) {
@@ -254,6 +296,56 @@ async function main(): Promise<number> {
   )
   t = rotatePages(s, [aIds[0]], -270)
   check('negative rotation normalizes', t.pages.find((p) => p.id === aIds[0])!.rotate === 270)
+
+  // --- rotating a page carries its annotations with it. A tick on a figure
+  //     must still sit on that figure after the page is straightened; before
+  //     this the page turned under the mark and the export put it elsewhere.
+  {
+    let r = addMark(s, { page: aIds[1], kind: 'tick', nx: 0.1, ny: 0.2, size: 24 }).session
+    r = addShape(r, {
+      page: aIds[1],
+      kind: 'rect',
+      nx: 0.6,
+      ny: 0.1,
+      nx2: 0.8,
+      ny2: 0.3,
+      color: 'red',
+      width: 1.5
+    }).session
+    r = addLink(r, { page: aIds[1], target: aIds[0], rect: [0.1, 0.1, 0.2, 0.2], label: 'l' }).session
+    const otherBefore = JSON.stringify((r.marks ?? []).filter((m) => m.page !== aIds[1]))
+    r = rotatePages(r, [aIds[1]], 90)
+    const mk = (r.marks ?? []).find((m) => m.page === aIds[1])!
+    const expected = rotateVisual(0.1, 0.2, 90)
+    check(
+      'rotating a page turns its marks with it',
+      Math.abs(mk.nx - expected.nx) < 1e-9 && Math.abs(mk.ny - expected.ny) < 1e-9,
+      `${mk.nx},${mk.ny} vs ${expected.nx},${expected.ny}`
+    )
+    const sh = (r.shapes ?? []).find((x) => x.page === aIds[1])!
+    check(
+      'a rotated box keeps (min, max) corners',
+      sh.nx <= sh.nx2 && sh.ny <= sh.ny2 && Math.abs(sh.nx - 0.7) < 1e-9 && Math.abs(sh.nx2 - 0.9) < 1e-9,
+      JSON.stringify([sh.nx, sh.ny, sh.nx2, sh.ny2])
+    )
+    const ln = (r.links ?? []).find((x) => x.page === aIds[1])!
+    check(
+      'a rotated link rect keeps (min, max) corners',
+      ln.rect[0] <= ln.rect[2] && ln.rect[1] <= ln.rect[3] && Math.abs(ln.rect[0] - 0.8) < 1e-9,
+      JSON.stringify(ln.rect)
+    )
+    check(
+      'marks on other pages do not move',
+      JSON.stringify((r.marks ?? []).filter((m) => m.page !== aIds[1])) === otherBefore
+    )
+    const back = rotatePages(r, [aIds[1]], 270)
+    const mk2 = (back.marks ?? []).find((m) => m.page === aIds[1])!
+    check(
+      'a full turn returns the mark to where it was',
+      Math.abs(mk2.nx - 0.1) < 1e-9 && Math.abs(mk2.ny - 0.2) < 1e-9,
+      `${mk2.nx},${mk2.ny}`
+    )
+  }
 
   // --- money. A figure read wrong in a tie-out does not fail, it AGREES
   // confidently, so every shape a workpaper writes is pinned down.
@@ -762,6 +854,44 @@ async function main(): Promise<number> {
   )
 
   // --- user-created bookmarks (the ALFA case: a PDF with no outline at all)
+  {
+    let grouped = addSource(addSource(newSession(), pa.probe as ProbeWire), pb.probe as ProbeWire)
+    const originals = JSON.stringify(grouped.sources)
+    const pageOrder = grouped.pages.map((p) => p.id).join(',')
+    grouped = beginRun(grouped).session
+    const first = addSectionBookmark(grouped, grouped.pages[0].id, '01 Administration')
+    if ('error' in first) throw new Error(first.error)
+    const second = addSectionBookmark(first.session, grouped.pages[3].id, '02 Support')
+    if ('error' in second) throw new Error(second.error)
+    grouped = second.session
+    const sections = buildBookmarks(grouped, { pageCounts: true })
+    check('sections wrap file bookmarks and preserve nested imported outlines',
+      sections.length === 2 && sections[0].children[0].title === 'fixture_a (3 pages)' &&
+      sections[1].children[0].children.length > 0 && sections[0].title === '01 Administration')
+    check('grouping preserves source outlines and physical page order',
+      JSON.stringify(grouped.sources) === originals && grouped.pages.map((p) => p.id).join(',') === pageOrder)
+    check('a section spans its documents rather than a duplicate one-page heading',
+      bookmarkSection(grouped, first.key).length === 3)
+    check('invalid, duplicate, and mid-document section boundaries are refused',
+      'error' in addSectionBookmark(grouped, 'missing', 'Missing') &&
+      'error' in addSectionBookmark(grouped, grouped.pages[0].id, 'Duplicate') &&
+      'error' in addSectionBookmark(grouped, grouped.pages[1].id, 'Split'))
+    const moved = moveBookmarkSection(grouped, second.key, first.key)
+    check('moving a section carries its documents and preserves the other section',
+      moved.pages[0].id === grouped.pages[3].id && buildBookmarks(moved)[0].key === second.key &&
+      bookmarkSection(moved, second.key).length === grouped.pages.length - 3)
+    const parsed = parseSession(JSON.parse(JSON.stringify(toSaved(grouped))))
+    check('section hierarchy survives session serialization', 'session' in parsed &&
+      JSON.stringify(buildBookmarks(parsed.session)) === JSON.stringify(buildBookmarks(grouped)))
+    check('section bookmarks are attributed and deleting a divider preserves its documents',
+      grouped.bookmarks!.every((b) => b.by === 'agent' && b.run === grouped.activeRun) &&
+      removeBookmark(grouped, first.key).pages.length === grouped.pages.length &&
+      buildBookmarks(removeBookmark(grouped, first.key))[0].title === 'fixture_a')
+    const reverted = revertRun(grouped, grouped.activeRun!).session
+    check('reverting agent sections restores the original outline without moving pages',
+      !reverted.bookmarks?.length && reverted.pages.map((p) => p.id).join(',') === pageOrder &&
+      buildBookmarks(reverted)[0].title === 'fixture_a')
+  }
   let noOutline: Session = newSession()
   noOutline = addSource(noOutline, pa.probe as ProbeWire) // fixture_a has no outline
   check('file with no outline has one bookmark', buildBookmarks(noOutline).length === 1)
@@ -847,6 +977,109 @@ async function main(): Promise<number> {
   const dangling = parseSession({ ...s, sources: [] })
   check('dangling source rejected', 'error' in dangling)
 
+  // --- crash recovery: restore review work only when page identity is provable
+  const recoveryProbe: ProbeWire = {
+    path: '/engagement/.binder-working.pdf',
+    n_pages: s.pages.length,
+    pages: s.pages.map((page, index) => ({
+      index,
+      rotate: 0,
+      mediabox: [0, 0, page.w ?? 612, page.h ?? 792],
+      cropbox: null
+    })),
+    outline: []
+  }
+  const savedRebound = rebindToBinder(
+    s,
+    recoveryProbe,
+    recoveryProbe.path,
+    'binder.pdf'
+  ).session
+  const autosavedMark = addMark(s, {
+    page: s.pages[0].id,
+    kind: 'note',
+    nx: 0.2,
+    ny: 0.3,
+    size: 18,
+    note: 'Recovered review note'
+  }).session
+  const recoveredFromOriginalSources = recoverBinderAutosave(
+    { savedAt: '2026-08-16T12:00:00.000Z', session: autosavedMark },
+    s,
+    savedRebound,
+    recoveryProbe,
+    recoveryProbe.path,
+    'binder.pdf'
+  )
+  check(
+    'autosave recovers review work made after the first save',
+    'session' in recoveredFromOriginalSources &&
+      recoveredFromOriginalSources.session.marks?.some(
+        (mark) => mark.note === 'Recovered review note'
+      ) === true &&
+      recoveredFromOriginalSources.session.sources.length === 1 &&
+      recoveredFromOriginalSources.session.pages.every(
+        (page) => page.source === recoveredFromOriginalSources.session.sources[0].id
+      ),
+    'error' in recoveredFromOriginalSources ? recoveredFromOriginalSources.error : ''
+  )
+
+  const afterReopenMark = addMark(savedRebound, {
+    page: savedRebound.pages[1].id,
+    kind: 'tick',
+    nx: 0.6,
+    ny: 0.4,
+    size: 14
+  }).session
+  const recoveredAfterReopen = recoverBinderAutosave(
+    { session: afterReopenMark },
+    s,
+    savedRebound,
+    recoveryProbe,
+    recoveryProbe.path,
+    'binder.pdf'
+  )
+  check(
+    'autosave also recovers review work made after reopening a binder',
+    'session' in recoveredAfterReopen && recoveredAfterReopen.session.marks?.length === 1,
+    'error' in recoveredAfterReopen ? recoveredAfterReopen.error : ''
+  )
+
+  const unsafeRecoveries: Array<[string, Session]> = [
+    ['reorder', movePages(s, [s.pages[0].id], s.pages.length)],
+    ['rotation', rotatePages(s, [s.pages[0].id], 90)],
+    ['page deletion', deletePages(s, [s.pages[0].id])],
+    ['bookmark change', addBookmark(s, s.pages[0].id, 'Unsaved bookmark').session]
+  ]
+  for (const [change, candidate] of unsafeRecoveries) {
+    const refused = recoverBinderAutosave(
+      { session: candidate },
+      s,
+      savedRebound,
+      recoveryProbe,
+      recoveryProbe.path,
+      'binder.pdf'
+    )
+    check(
+      `autosave refuses unsafe ${change} recovery`,
+      'error' in refused && refused.error.includes('page order'),
+      'error' in refused ? refused.error : 'accepted'
+    )
+  }
+  const incompleteRecovery = recoverBinderAutosave(
+    { savedAt: '2026-08-16T12:00:00.000Z' },
+    s,
+    savedRebound,
+    recoveryProbe,
+    recoveryProbe.path,
+    'binder.pdf'
+  )
+  check(
+    'autosave refuses an incomplete recovery wrapper',
+    'error' in incompleteRecovery && incompleteRecovery.error.includes('incomplete'),
+    'error' in incompleteRecovery ? incompleteRecovery.error : 'accepted'
+  )
+
   // --- Phase 2: review marks
   let marked: Session = { ...s, reviewer: 'ABC' }
   const m1 = addMark(marked, { page: marked.pages[0].id, kind: 'tick', nx: 0.5, ny: 0.4, size: 24 })
@@ -883,6 +1116,144 @@ async function main(): Promise<number> {
     'size is clamped to the allowed range',
     updateMark(marked, m1.id, { size: 999 }).marks!.find((m) => m.id === m1.id)!.size === 72
   )
+  check(
+    'placement sizes are remembered per stamp rather than globally',
+    preferredMarkSize({ 'text:F': 12 }, { kind: 'text', text: 'F' }) === 12 &&
+      preferredMarkSize({ 'text:F': 12 }, { kind: 'tick' }) === MARK_SIZE_DEFAULT &&
+      markSizePreferenceKey({ kind: 'text', text: 'GL' }) === 'text:GL'
+  )
+  check(
+    'stored placement sizes are clamped before a mark is placed',
+    preferredMarkSize({ tick: 0, cross: 999 }, { kind: 'tick' }) === MARK_SIZE_MIN &&
+      preferredMarkSize({ tick: 0, cross: 999 }, { kind: 'cross' }) === MARK_SIZE_MAX
+  )
+
+  let dateSession = newSession()
+  dateSession = addSource(dateSession, pa.probe as ProbeWire)
+  const dated = addMark(dateSession, {
+    page: dateSession.pages[0].id,
+    kind: 'date',
+    nx: 0.42,
+    ny: 0.34,
+    size: 20,
+    // The model must ignore both fields for a date mark; callers do not get to
+    // choose the visible date.
+    text: '1/1/2000',
+    date: '2000-01-01'
+  })
+  dateSession = dated.session
+  const dateMark = dateSession.marks![0]
+  check(
+    'a date mark stores the placement-day calendar date separately from UTC time',
+    dateMark.kind === 'date' &&
+      dateMark.text === undefined &&
+      !!formatCalendarDate(dateMark.date) &&
+      dateMarkText(dateMark) === formatCalendarDate(dateMark.date) &&
+      typeof dateMark.created === 'string',
+    JSON.stringify(dateMark)
+  )
+  const attemptedBackdate = updateMark(dateSession, dated.id, {
+    text: '1/1/2000',
+    date: '2000-01-01',
+    created: '2000-01-01T00:00:00.000Z'
+  }).marks![0]
+  check(
+    'inspector updates cannot backdate a date stamp or rewrite its timestamp',
+    attemptedBackdate.date === dateMark.date &&
+      attemptedBackdate.created === dateMark.created &&
+      attemptedBackdate.text === undefined
+  )
+  const dateRoundTrip = parseSession(JSON.parse(JSON.stringify(dateSession)))
+  check(
+    'a date stamp survives save and reopen with the same visible day',
+    'session' in dateRoundTrip &&
+      dateMarkText(dateRoundTrip.session.marks![0]) === dateMarkText(dateMark),
+    'session' in dateRoundTrip ? JSON.stringify(dateRoundTrip.session.marks) : dateRoundTrip.error
+  )
+  const invalidDateRoundTrip = parseSession({
+    ...JSON.parse(JSON.stringify(dateSession)),
+    marks: [{ ...dateMark, date: '2026-02-30' }]
+  })
+  check(
+    'reopen drops an invalid calendar-date mark instead of printing a false day',
+    'session' in invalidDateRoundTrip && (invalidDateRoundTrip.session.marks ?? []).length === 0
+  )
+
+  const dateSpec = toExportSpec(dateSession, OUT)
+  const dateAnnotation = dateSpec.annotations[0]
+  check(
+    'the engine receives the display date from the model, not from the caller',
+    dateAnnotation.kind === 'date' &&
+      dateAnnotation.date === dateMark.date &&
+      dateAnnotation.date_text === dateMarkText(dateMark) &&
+      dateAnnotation.text === undefined,
+    JSON.stringify(dateAnnotation)
+  )
+  const metricProbe = await runPython([
+    '-c',
+    'import sys,json; sys.path.insert(0,"engine");' +
+      'from workpaper_engine.appearance import text_mark_size;' +
+      `print(json.dumps(text_mark_size(${JSON.stringify(dateMarkText(dateMark))}, 10)))`
+  ])
+  const engineDateSize = JSON.parse(metricProbe.out.trim().split('\n').pop() ?? '[]') as number[]
+  const rendererDateSize = textMarkSize(dateMarkText(dateMark), 20)
+  check(
+    'date-stamp bounds are identical in the renderer and engine',
+    Math.abs(engineDateSize[0] - rendererDateSize.width) < 1e-9 &&
+      Math.abs(engineDateSize[1] - rendererDateSize.height) < 1e-9,
+    `${JSON.stringify(engineDateSize)} vs ${JSON.stringify(rendererDateSize)}`
+  )
+  const DATE_OUT = path.join(REPO, 'spike', 'out', 'app_binder_date.pdf')
+  const dateExport = await runEngine({
+    cmd: 'export',
+    binder: toExportSpec(dateSession, DATE_OUT, { embedSession: true })
+  })
+  check('a date stamp exports cleanly', dateExport.ok === true, dateExport.error ?? '')
+  if (dateExport.ok) {
+    const dateProbe = await runEngine({ cmd: 'probe', path: DATE_OUT })
+    const dateAnnots = dateProbe.ok
+      ? dateProbe.probe.pages.flatMap((page: any) =>
+          (page.annotations ?? []).filter((annotation: any) => annotation.wpt_kind === 'date')
+        )
+      : []
+    check(
+      'the exported date annotation retains its calendar date and timestamp',
+      dateAnnots.length === 1 &&
+        dateAnnots[0].wpt_data?.date === dateMark.date &&
+        dateAnnots[0].wpt_data?.created === dateMark.created,
+      JSON.stringify(dateAnnots)
+    )
+    const datePos = await runPython([
+      path.join(REPO, 'spike', 'check_mark_positions.py'),
+      DATE_OUT,
+      '0',
+      'blue',
+      '0.42',
+      '0.34'
+    ])
+    check('a date stamp exports centred where it was clicked', datePos.code === 0, datePos.out.trim())
+  }
+  const DATE_FLAT = path.join(REPO, 'spike', 'out', 'app_binder_date_flat.pdf')
+  const dateFlatExport = await runEngine({
+    cmd: 'export',
+    binder: toExportSpec(dateSession, DATE_FLAT, { flatten: true })
+  })
+  check('a date stamp flattens cleanly', dateFlatExport.ok === true, dateFlatExport.error ?? '')
+  if (dateFlatExport.ok) {
+    const flatDatePos = await runPython([
+      path.join(REPO, 'spike', 'check_mark_positions.py'),
+      DATE_FLAT,
+      '0',
+      'blue',
+      '0.42',
+      '0.34'
+    ])
+    check(
+      'a flattened date stamp stays centred where it was clicked',
+      flatDatePos.code === 0,
+      flatDatePos.out.trim()
+    )
+  }
   check(
     'marks survive save/reopen',
     (() => {
@@ -1578,6 +1949,35 @@ async function main(): Promise<number> {
       JSON.stringify(ends.map((m) => m.refTarget))
     )
 
+    const reopenedPair = parseSession(JSON.parse(JSON.stringify(pair.session)))
+    check(
+      'connector links survive the saved-session parser',
+      'session' in reopenedPair &&
+        (reopenedPair.session.links ?? []).length === 2 &&
+        reopenedPair.session.links!.every(
+          (link) =>
+            (link.page === p1 && link.target === p2) ||
+            (link.page === p2 && link.target === p1)
+        ),
+      'session' in reopenedPair ? JSON.stringify(reopenedPair.session.links) : reopenedPair.error
+    )
+    const hostilePair = JSON.parse(JSON.stringify(pair.session))
+    hostilePair.links.push({
+      ...hostilePair.links[0],
+      id: 'ln_missing_target',
+      target: 'pg_missing'
+    })
+    const reopenedHostilePair = parseSession(hostilePair)
+    check(
+      'reopen drops a link whose target page no longer exists',
+      'session' in reopenedHostilePair &&
+        (reopenedHostilePair.session.links ?? []).length === 2 &&
+        reopenedHostilePair.session.links!.every((link) => link.target !== 'pg_missing'),
+      'session' in reopenedHostilePair
+        ? JSON.stringify(reopenedHostilePair.session.links)
+        : reopenedHostilePair.error
+    )
+
     // The whole reason refTarget holds a page id: reorder the binder and the
     // printed reference must follow. A stored number would be wrong here and
     // would still read as authoritative on a signed document.
@@ -1657,6 +2057,18 @@ async function main(): Promise<number> {
         'the exported binder carries a clickable link at each end',
         links.filter((n: number) => n > 0).length === 2,
         JSON.stringify(links)
+      )
+      const ownedLinks = cp.ok
+        ? cp.probe.pages.flatMap((p: any) =>
+            (p.annotations ?? []).filter(
+              (a: any) => a.subtype === '/Link' && a.wpt_data?.kind === 'link'
+            )
+          )
+        : []
+      check(
+        'generated links carry the ownership marker used during reopen cleanup',
+        ownedLinks.length === 2,
+        JSON.stringify(ownedLinks.map((a: any) => a.wpt_data))
       )
       const connPos = await runPython([
         path.join(REPO, 'spike', 'check_mark_positions.py'),
@@ -2062,6 +2474,125 @@ async function main(): Promise<number> {
     }
   }
   const review = reviewSnapshot(reviewBase)
+  {
+    const pageId = reviewBase.pages[0].id
+    const handoff = handoffSchema.parse({
+      version: 1, recordedAt: '2026-09-05T09:00:00Z', by: 'agent', run: 'run_handoff',
+      inputs: [{ path: '/synthetic/source.pdf', sha256: 'a'.repeat(64), disposition: 'included', reason: 'Current year', pageIds: [pageId] }],
+      checks: [{ label: 'Receipts tie', outcome: 'agrees', detail: '100 vs 100', evidence: [{
+        pageId, quote: '100.00', nx: 0.5, ny: 0.2, sourceName: 'source.pdf', sourcePage: 1, sourceSha256: 'a'.repeat(64)
+      }] }],
+      findings: [{ label: 'Lease statement missing', detail: 'Required by current-year instructions', pageIds: [] }], resolutions: {}
+    })
+    const compiled: Session = { ...reviewBase, handoff }
+    const section = addSectionBookmark(s, s.pages[0].id, 'Support')
+    if ('error' in section) throw new Error(section.error)
+    const input = { ...handoff.inputs[0], pageIds: [s.pages[0].id], filing: {
+      section: 'Support', reason: 'Business purpose established from the source',
+      evidence: [{ pageId: s.pages[0].id, quote: 'Current year business expenses' }]
+    } }
+    const reader = async () => ({ text: 'Current year\n business expenses', source: 'text' })
+    const supported = await recordFiling(section.session, input, reader)
+    check('filing evidence tolerates extraction whitespace and records provenance',
+      supported.filing?.status === 'supported' && supported.filing.evidence[0].sourceSha256 === input.sha256)
+    const invented = await recordFiling(section.session, input, async () => ({ text: '', source: 'none' }))
+    const foreign = await recordFiling(section.session, { ...input, filing: { ...input.filing,
+      evidence: [{ ...input.filing.evidence[0], pageId: s.pages[1].id }] } }, reader)
+    const absent = await recordFiling(section.session, { ...input, filing: undefined }, reader)
+    check('invented, foreign-page, and absent filing evidence all require a decision',
+      [invented, foreign, absent].every((item) => item.disposition === 'needs-decision' && item.filing?.section === 'Needs filing'))
+    let wrongSection = false
+    try { await recordFiling(section.session, { ...input, filing: { ...input.filing, section: 'Missing section' } }, reader) }
+    catch { wrongSection = true }
+    check('verified text cannot justify a section that does not contain the input', wrongSection)
+    const unknownAll = { ...absent, pageIds: section.session.pages.map((p) => p.id) }
+    const routedAll = routeUnfiled(section.session, [unknownAll])
+    check('an entirely unclassified binder retains every page beneath Needs filing',
+      routedAll.pages.length === section.session.pages.length && buildBookmarks(routedAll).length === 1 &&
+      buildBookmarks(routedAll)[0].title === 'Needs filing')
+    check('v2 handoffs refuse retained inputs without a filing decision',
+      !handoffSchema.safeParse({ ...handoff, version: 2 }).success)
+    const again = parseSession(JSON.parse(JSON.stringify(toSaved(compiled))))
+    check('the compilation handoff survives session save/reopen with its source identity',
+      'session' in again && JSON.stringify(again.session.handoff) === JSON.stringify(handoff))
+    const pending = reviewSnapshot(compiled)
+    check('a finding with no page reaches review and send-out readiness',
+      pending.handoffPending.some((item) => item.label === 'Lease statement missing' && !item.pageIds.length) &&
+      pending.readiness.some((finding) => finding.kind === 'compilation-handoff' && finding.level === 'attention'))
+    const resolved = resolveHandoffItem(compiled, 'finding:0', 'RV')
+    check('a human resolution retains the original finding as evidence',
+      reviewSnapshot(resolved).handoffPending.length === 0 && resolved.handoff?.findings.length === 1 &&
+      resolved.handoff.resolutions['finding:0'].by === 'RV')
+    const agent = beginRun(compiled).session
+    check('an agent cannot resolve its own compilation finding', resolveHandoffItem(agent, 'finding:0', 'AI') === agent)
+    const removed = deletePages(resolved, [pageId])
+    check('removing checked evidence creates an unresolved compilation warning',
+      handoffItems(removed).some((item) => item.id.startsWith('missing:') && !item.resolved))
+    check('a damaged handoff is refused rather than silently dropped',
+      'error' in parseSession({ ...compiled, handoff: { ...handoff, version: 99 } }))
+    check('older binders without a handoff remain readable', 'session' in parseSession({ ...reviewBase, formatVersion: 3 }))
+  }
+  {
+    const receipt = reviewBase.pages.at(-1)!.id
+    const fixture: Session = {
+      ...reviewBase,
+      bookmarks: [
+        { id: 'expense_section', page: reviewBase.pages[2].id, title: '04 Expenses', depth: 0, section: true },
+        { id: 'needs_filing', page: receipt, title: 'Needs filing', depth: 0, section: true }
+      ],
+      handoff: handoffSchema.parse({
+        version: 2, recordedAt: '2026-09-07T09:00:00Z', by: 'agent', run: 'receipt_run',
+        inputs: [{
+          path: '/synthetic/receipt.png', sha256: 'b'.repeat(64),
+          disposition: 'needs-decision', reason: 'The amount is obscured and cannot be verified.',
+          pageIds: [receipt], filing: {
+            status: 'needs-decision', section: 'Needs filing',
+            reason: 'Business purpose requires a reviewer decision.', evidence: []
+          }
+        }],
+        checks: [], findings: [], resolutions: {}
+      }),
+      cover: { path: '/synthetic/cover.md', pages: reviewBase.pages.map((page) => page.id).join(',') }
+    }
+    const section = filingSections(fixture).find((item) => item.title === '04 Expenses')!
+    const filed = recordReviewerFiling(fixture, 0, section.id, 'The image says office supplies.', 'RV')
+    if ('error' in filed) throw new Error(filed.error)
+    const open = handoffItems(filed.session)
+    check('reviewer filing is separate from the unreadable amount',
+      open.some((item) => item.id === 'input:0' && !item.resolved) &&
+      open.some((item) => item.id === 'filing:0' && item.resolved) &&
+      filed.session.handoff?.filingDecisions?.['0']?.section === '04 Expenses')
+    check('receipt is filed in Expenses and empty Needs filing tab is removed',
+      bookmarkSection(filed.session, 'u:expense_section').includes(receipt) &&
+      !filed.session.bookmarks?.some((bookmark) => bookmark.title === 'Needs filing'))
+    check('filing makes the printed cover stale even when page order is unchanged',
+      coverIsStale(filed.session))
+    const reopened = parseSession(JSON.parse(JSON.stringify(toSaved(filed.session))))
+    check('reviewer decision and open amount survive session save and reopen',
+      'session' in reopened &&
+      reopened.session.handoff?.filingDecisions?.['0']?.reason === 'The image says office supplies.' &&
+      handoffItems(reopened.session).some((item) => item.id === 'input:0' && !item.resolved))
+    check('filing refuses missing reviewer identity and unknown section',
+      'error' in recordReviewerFiling(fixture, 0, section.id, 'Office supplies', '') &&
+      'error' in recordReviewerFiling(fixture, 0, 'missing', 'Office supplies', 'RV'))
+  }
+  {
+    const page = reviewBase.pages[0].id
+    const proposed = setPageStatus(beginRun(reviewBase).session, [page], 'reviewed', 'AI')
+    const pending = reviewSnapshot(proposed)
+    check(
+      'review coverage separates AI-proposed status from human status',
+      pending.agentStatuses.reviewed === 1 &&
+        pending.statuses.byId.reviewed - pending.agentStatuses.reviewed === 1 &&
+        pending.active.some((item) => item.pageId === page)
+    )
+    const confirmed = reviewSnapshot(setPageStatus(endRun(proposed), [page], 'reviewed', 'RV'))
+    check(
+      'human confirmation moves a proposed status into human coverage',
+      !confirmed.agentStatuses.reviewed && confirmed.statuses.byId.reviewed === 2 &&
+        !confirmed.active.some((item) => item.pageId === page)
+    )
+  }
   check(
     'open review work is attention; missing page statuses are advisory',
     review.readiness.some((finding) => finding.kind === 'open-items' && finding.level === 'attention') &&
@@ -2641,6 +3172,12 @@ print(';'.join(f'{a}={o}' for a, o in hits))`
     s = addMark(s, { page: s.pages[0].id, kind: 'tick', nx: 0.75, ny: 0.25, size: 24, author: 'ABC' }).session
     s = addMark(s, { page: s.pages[3].id, kind: 'text', text: 'F', nx: 0.4, ny: 0.6, size: 24, author: 'ABC' }).session
     s = addTape(s, { page: s.pages[0].id, nx: 0.5, ny: 0.5, entries: [], author: 'ABC' }).session
+    s = addLink(s, {
+      page: s.pages[0].id,
+      target: s.pages[3].id,
+      rect: [0.72, 0.22, 0.78, 0.28],
+      label: 'Round-trip reference'
+    }).session
     s = { ...s, reviewer: 'ABC', stamps: ['TB'] }
 
     const wrote = await runEngine({
@@ -2652,6 +3189,33 @@ print(';'.join(f'{a}={o}' for a, o in hits))`
       'round trip: the session is actually in the file',
       (wrote.result?.session_bytes ?? 0) > 0,
       `${wrote.result?.session_bytes} bytes`
+    )
+
+    // Releases through 0.2.1 named generated links `wpt-link-*` but omitted
+    // /WPT_Data. Reopen must clean that already-shipped generation too, or the
+    // restored session link will stack a duplicate over it on the next save.
+    const legacyLink = await runPython([
+      '-c',
+      `import os,pikepdf,sys
+from pikepdf import Name
+p=sys.argv[1]; q=p+'.legacy-link'
+with pikepdf.open(p) as pdf:
+    n=0
+    for pg in pdf.pages:
+        for a in pg.obj.get(Name('/Annots')) or []:
+            if a.get(Name('/Subtype')) == Name('/Link'):
+                for k in (Name('/WPT_Data'),Name('/WPT_Kind')):
+                    if k in a: del a[k]
+                n+=1
+    pdf.save(q)
+os.replace(q,p)
+print(n)`,
+      RT
+    ])
+    check(
+      'round trip fixture simulates a pre-fix generated link',
+      legacyLink.code === 0 && legacyLink.out.trim() === '1',
+      legacyLink.out.trim()
     )
 
     const opened = await runEngine({ cmd: 'open_binder', path: RT })
@@ -2698,6 +3262,13 @@ print(';'.join(f'{a}={o}' for a, o in hits))`
       `${back.marks?.length} marks, ${back.tapes?.length} tapes`
     )
     check(
+      'round trip: clickable links still name their original pages',
+      back.links?.length === 1 &&
+        back.links[0].page === s.links?.[0].page &&
+        back.links[0].target === s.links?.[0].target,
+      JSON.stringify(back.links)
+    )
+    check(
       'round trip: the firm legend and reviewer travelled with the file',
       back.reviewer === 'ABC' && back.stamps?.[0] === 'TB'
     )
@@ -2729,7 +3300,7 @@ n=0
 with pikepdf.open(sys.argv[1]) as pdf:
     for pg in pdf.pages:
         for a in pg.obj.get(Name('/Annots')) or []:
-            if Name('/WPT_Data') in a: n+=1
+            if Name('/WPT_Data') in a and a.get(Name('/Subtype')) != Name('/Link'): n+=1
 print(n)`,
       RT2
     ])
@@ -2737,6 +3308,17 @@ print(n)`,
       'round trip: marks did not double on the second save',
       countMarks.out.trim() === '3',
       `${countMarks.out.trim()} marks (expected 3: 2 marks + 1 tape)`
+    )
+    const secondProbe = await runEngine({ cmd: 'probe', path: RT2 })
+    const secondLinks = secondProbe.ok
+      ? secondProbe.probe.pages.flatMap((page: any) =>
+          (page.annotations ?? []).filter((annotation: any) => annotation.subtype === '/Link')
+        )
+      : []
+    check(
+      'round trip: the clickable link survives Save -> Open -> Save',
+      secondLinks.length === 1,
+      `${secondLinks.length} links`
     )
 
     // --- "Save a copy to send out" must not carry the working record with it.

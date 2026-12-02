@@ -23,7 +23,13 @@ import {
 } from './persistence'
 import { restrictedProcessEnv, runJsonCommand } from '../shared/json-process'
 import { clearRecents, readRecents, rememberBinder } from './recents'
-import { readPreparerInitials, writePreparerInitials } from './preferences'
+import { configuredDocumentsDir } from './documents-dir'
+import {
+  readMarkSizes,
+  readPreparerInitials,
+  writeMarkSize,
+  writePreparerInitials
+} from './preferences'
 import {
   isPathInsideRoot,
   readAgentRoots,
@@ -207,9 +213,10 @@ if (!packageSmoke) {
       app.quit()
     }
   } else {
-    app.on('second-instance', (_e, argv) => {
+    app.on('second-instance', (_e, argv, workingDirectory) => {
       const target = argvOpenTarget(argv)
-      if (target) requestOpen(path.resolve(target))
+      // A relative path belongs to the SECOND launch's directory, not ours.
+      if (target) requestOpen(path.resolve(workingDirectory || process.cwd(), target))
     })
   }
 }
@@ -289,7 +296,7 @@ async function releaseBinderLease(binder: string): Promise<void> {
  * is exactly the kind of thing a firm should never find. The autosave sibling
  * goes too, because a clean save means there is nothing left to recover.
  */
-async function releaseBinder(binder: string): Promise<void> {
+async function releaseBinder(binder: string, preserveAutosave = false): Promise<void> {
   const absolute = path.resolve(binder)
   // Only a binder opened or saved by this main process has siblings or a lease
   // to release. A trusted-but-compromised renderer must not turn this into a
@@ -299,9 +306,20 @@ async function releaseBinder(binder: string): Promise<void> {
   openWorkingCopies.delete(absolute)
   await Promise.all([
     working ? rm(working, { force: true }).catch(() => {}) : Promise.resolve(),
-    rm(binderRecoveryPathFor(absolute), { force: true }).catch(() => {}),
+    preserveAutosave
+      ? Promise.resolve()
+      : rm(binderRecoveryPathFor(absolute), { force: true }).catch(() => {}),
     releaseBinderLease(absolute)
   ])
+}
+
+function openedBinderPath(binder: unknown): string {
+  if (typeof binder !== 'string') throw new Error('refused: invalid binder path')
+  const absolute = path.resolve(binder)
+  if (!openWorkingCopies.has(absolute) && !binderLocks.has(absolute)) {
+    throw new Error('refused: binder is not open in this process')
+  }
+  return absolute
 }
 let rendererDirty = false
 /** Live access started once by whichever dev seam fires first. */
@@ -384,8 +402,36 @@ function isSourcePath(p: string): boolean {
  * renderer replies on one channel.
  */
 let liveWindow: BrowserWindow | null = null
+let liveWindowReady = false
+let liveWindowBlock: string | null = null
 let liveSeq = 0
-const livePending = new Map<number, (payload: unknown) => void>()
+interface PendingLiveRequest {
+  windowId: number
+  request: Record<string, unknown>
+  sent: boolean
+  resolve: (payload: unknown) => void
+  reject: (error: Error) => void
+  timer: NodeJS.Timeout
+}
+const livePending = new Map<number, PendingLiveRequest>()
+
+function sendLiveRequest(id: number): void {
+  const pending = livePending.get(id)
+  const win = liveWindow
+  if (!pending || pending.sent || !liveWindowReady || !win || win.isDestroyed()) return
+  if (pending.windowId !== win.webContents.id) return
+  pending.sent = true
+  win.webContents.send('live:request', pending.request)
+}
+
+function rejectLiveRequests(windowId: number, message: string): void {
+  for (const [id, pending] of livePending) {
+    if (pending.windowId !== windowId) continue
+    livePending.delete(id)
+    clearTimeout(pending.timer)
+    pending.reject(new Error(message))
+  }
+}
 
 function askRenderer(
   kind: 'pull' | 'push',
@@ -395,56 +441,41 @@ function askRenderer(
 ): Promise<unknown> {
   const win = liveWindow
   if (!win || win.isDestroyed()) {
-    /**
-     * Live access is on and this process is alive, but its window is closed.
-     *
-     * On macOS that is just ⌘W: `window-all-closed` deliberately does not quit,
-     * so the app keeps running, the live socket keeps listening, and there is
-     * nothing to push to. Every agent call then failed with "no open binder
-     * window" — true, and useless: it names no cause and no remedy, and the
-     * person is looking at a Dock icon that appears perfectly healthy.
-     *
-     * Reopen the window rather than failing. The user turned live access on and
-     * left it on; a request arriving is exactly when they want their binder back.
-     *
-     * NOT a silent fall back to standalone, which is the tempting alternative:
-     * the agent would quietly start working on its own copy, and that is the
-     * precise failure live mode exists to prevent.
-     *
-     * The request itself is refused rather than queued, and deliberately so. A
-     * freshly created window has not yet mounted the renderer that answers
-     * `live:request`, so sending now would race its listener and time out 15
-     * seconds later with a worse message. One retry is honest and deterministic.
-     */
-    const reopened = BrowserWindow.getAllWindows().length === 0
-    if (reopened) createWindow()
-    else BrowserWindow.getAllWindows()[0]?.focus()
     return Promise.reject(
       new Error(
-        'LedgerPDF is running with live agent access on, but its binder window was closed, ' +
-          `so there was no binder to ${kind === 'pull' ? 'read' : 'change'}. The window has ` +
-          'been reopened — send the same request again.'
+        'live agent access ended because the binder window closed; reopen the binder and turn live access on again'
       )
     )
   }
+  if (liveWindowBlock) return Promise.reject(new Error(liveWindowBlock))
   const id = ++liveSeq
   return new Promise((resolve, reject) => {
-    // A renderer that never answers must not wedge the agent forever.
     const timer = setTimeout(() => {
+      const pending = livePending.get(id)
       livePending.delete(id)
-      reject(new Error('the binder window did not respond'))
+      reject(
+        new Error(
+          pending?.sent
+            ? 'the binder window did not respond'
+            : 'the binder window did not become ready'
+        )
+      )
     }, 15_000)
-    livePending.set(id, (value) => {
-      clearTimeout(timer)
-      resolve(value)
+    livePending.set(id, {
+      windowId: win.webContents.id,
+      request: {
+        id,
+        kind,
+        payload,
+        ...(focus ? { focus } : {}),
+        ...(typeof expectedRevision === 'number' ? { expectedRevision } : {})
+      },
+      sent: false,
+      resolve,
+      reject,
+      timer
     })
-    win.webContents.send('live:request', {
-      id,
-      kind,
-      payload,
-      ...(focus ? { focus } : {}),
-      ...(typeof expectedRevision === 'number' ? { expectedRevision } : {})
-    })
+    sendLiveRequest(id)
   })
 }
 
@@ -637,7 +668,14 @@ async function openBinderAt(target: string): Promise<unknown> {
       const recoveryPath = binderRecoveryPathFor(target)
       const [recoveryStat, binderStat] = await Promise.all([stat(recoveryPath), stat(target)])
       if (recoveryStat.mtimeMs > binderStat.mtimeMs) {
-        pendingAutosave = JSON.parse(await readFile(recoveryPath, 'utf8'))
+        try {
+          pendingAutosave = JSON.parse(await readFile(recoveryPath, 'utf8'))
+        } catch {
+          // A corrupt recovery is still recovery evidence. Hand a deliberately
+          // invalid wrapper to the renderer so it stops and offers Preserve or
+          // explicit Discard instead of opening normally and deleting it later.
+          pendingAutosave = { error: 'recovery file is not valid JSON' }
+        }
       }
     } catch {
       // No autosave sibling is the normal case.
@@ -655,12 +693,32 @@ async function openBinderAt(target: string): Promise<unknown> {
 }
 
 function registerIpc(): void {
+  ipcMain.on('live:ready', (e) => {
+    assertTrustedIpc(e)
+    const senderId = e.sender.id
+    const accept = (): void => {
+      if (
+        !liveWindow ||
+        liveWindow.isDestroyed() ||
+        senderId !== liveWindow.webContents.id
+      ) {
+        return
+      }
+      liveWindowReady = true
+      for (const id of livePending.keys()) sendLiveRequest(id)
+    }
+    const devDelay = isDev ? Number(process.env.WPT_DEV_LIVE_READY_DELAY_MS) : NaN
+    if (Number.isFinite(devDelay) && devDelay > 0) setTimeout(accept, devDelay)
+    else accept()
+  })
+
   ipcMain.on('live:reply', (e, id: unknown, payload: unknown) => {
     assertTrustedIpc(e)
-    const resolve = typeof id === 'number' ? livePending.get(id) : undefined
-    if (resolve) {
+    const pending = typeof id === 'number' ? livePending.get(id) : undefined
+    if (pending && pending.windowId === e.sender.id) {
       livePending.delete(id as number)
-      resolve(payload)
+      clearTimeout(pending.timer)
+      pending.resolve(payload)
     }
   })
 
@@ -683,6 +741,7 @@ function registerIpc(): void {
     assertTrustedIpc(event)
     const res = await dialog.showOpenDialog({
       title: 'Add files to binder',
+      defaultPath: configuredDocumentsDir(),
       properties: ['openFile', 'multiSelections'],
       filters: [
         { name: 'Workpaper sources', extensions: [...SOURCE_EXTS] },
@@ -755,8 +814,11 @@ function registerIpc(): void {
    *   3. else home — deliberately NOT `getPath('documents')`, which is the
    *      redirected one.
    * A `suggested` value that already names a directory is left alone.
+   * `WPT_DOCUMENTS_DIR`, when set, outranks all three (see documents-dir.ts).
    */
   const defaultSaveDir = async (): Promise<string | undefined> => {
+    const pinned = configuredDocumentsDir()
+    if (pinned) return pinned
     try {
       const recents = await readRecents(app.getPath('userData'))
       const lastPresent = recents.find((r) => r.present !== false && existsSync(path.dirname(r.path)))
@@ -769,6 +831,11 @@ function registerIpc(): void {
       if (existsSync(dir)) return dir
     }
     return app.getPath('home')
+  }
+
+  if (isDev) {
+    const pinned = configuredDocumentsDir()
+    if (pinned) console.log(`[dev] file dialogs default to ${pinned}`)
   }
 
   ipcMain.handle('dialog:saveBinderAs', async (_e, suggested: unknown) => {
@@ -860,6 +927,16 @@ function registerIpc(): void {
     return writePreparerInitials(app.getPath('userData'), value)
   })
 
+  ipcMain.handle('prefs:mark-sizes:get', async (e) => {
+    assertTrustedIpc(e)
+    return readMarkSizes(app.getPath('userData'))
+  })
+
+  ipcMain.handle('prefs:mark-size:set', async (e, key: unknown, size: unknown) => {
+    assertTrustedIpc(e)
+    return writeMarkSize(app.getPath('userData'), key, size)
+  })
+
   /**
    * The folders a standalone agent may read and write.
    *
@@ -885,6 +962,7 @@ function registerIpc(): void {
     assertTrustedIpc(e)
     const res = await dialog.showOpenDialog({
       title: 'Approve a folder for agent access',
+      defaultPath: configuredDocumentsDir(),
       message:
         'A standalone agent will be able to read documents and create or update LedgerPDF files in this folder.',
       buttonLabel: 'Approve folder',
@@ -980,6 +1058,19 @@ function registerIpc(): void {
     await releaseBinder(path.resolve(binder))
   })
 
+  /** Cancel an open attempt without destroying the crash-recovery evidence. */
+  ipcMain.handle('binder:releasePreservingAutosave', async (event, binder: unknown) => {
+    assertTrustedIpc(event)
+    await releaseBinder(openedBinderPath(binder), true)
+  })
+
+  /** The reviewer explicitly chose the last saved binder over the autosave. */
+  ipcMain.handle('binder:discardAutosave', async (event, binder: unknown) => {
+    assertTrustedIpc(event)
+    const target = openedBinderPath(binder)
+    await rm(binderRecoveryPathFor(target), { force: true })
+  })
+
   /**
    * Open a saved binder — or an older `.wptsession.json`, once, so nothing
    * made before the single-file model is stranded.
@@ -1051,6 +1142,7 @@ function registerIpc(): void {
     }
     const res = await dialog.showOpenDialog({
       title: 'Open binder',
+      defaultPath: configuredDocumentsDir(),
       properties: ['openFile'],
       filters: [
         { name: 'Workpaper binder', extensions: ['pdf'] },
@@ -1065,6 +1157,7 @@ function registerIpc(): void {
     assertTrustedIpc(_e)
     const res = await dialog.showOpenDialog({
       title: `Locate ${typeof sourceName === 'string' ? sourceName : 'missing source'}`,
+      defaultPath: configuredDocumentsDir(),
       properties: ['openFile'],
       filters: [
         { name: 'Workpaper sources', extensions: [...SOURCE_EXTS] },
@@ -1096,6 +1189,58 @@ function registerIpc(): void {
     })
     return result.response === 1
   })
+
+  ipcMain.handle(
+    'session:chooseAutosave',
+    async (event, binder: unknown, savedAt: unknown, recoverable: unknown) => {
+      assertTrustedIpc(event)
+      const target = openedBinderPath(binder)
+      const canRecover = recoverable === true
+      const parsedAt = typeof savedAt === 'string' ? new Date(savedAt) : null
+      const when = parsedAt && Number.isFinite(parsedAt.getTime()) ? parsedAt.toLocaleString() : null
+
+      // Focused UI checks can choose without automating a native dialog. This
+      // seam is development-only and never exists in a packaged release.
+      const scripted = isDev ? process.env.WPT_DEV_RECOVERY_RESPONSE : undefined
+      if (scripted === 'cancel' || scripted === 'saved' || (scripted === 'recover' && canRecover)) {
+        // The harness must prove the renderer reached this prompt. The dev
+        // launcher can exit 0 even when Electron could not start at all.
+        console.log(`[dev] recovery choice: ${scripted}`)
+        return scripted
+      }
+
+      if (!canRecover) {
+        const result = await dialog.showMessageBox({
+          type: 'warning',
+          title: 'Unsaved page changes need attention',
+          message: `${path.basename(target)} has unsaved work that this version cannot safely restore.`,
+          detail:
+            `${when ? `Autosaved ${when}. ` : ''}` +
+            'Its page order, rotations, added or removed pages, or bookmarks differ from the saved binder. ' +
+            'Cancel preserves the recovery file. Open the last saved binder only if you intend to discard those unsaved changes.',
+          buttons: ['Cancel', 'Open saved binder and discard recovery'],
+          defaultId: 0,
+          cancelId: 0,
+          noLink: true
+        })
+        return result.response === 1 ? 'saved' : 'cancel'
+      }
+
+      const result = await dialog.showMessageBox({
+        type: 'warning',
+        title: 'Recover unsaved changes?',
+        message: `${path.basename(target)} has unsaved changes from a previous LedgerPDF session.`,
+        detail:
+          `${when ? `Autosaved ${when}. ` : ''}` +
+          'Recover them and Save to make them permanent, or open the last saved binder and discard them.',
+        buttons: ['Recover unsaved changes', 'Open saved binder', 'Cancel'],
+        defaultId: 0,
+        cancelId: 2,
+        noLink: true
+      })
+      return result.response === 0 ? 'recover' : result.response === 1 ? 'saved' : 'cancel'
+    }
+  )
 
   ipcMain.on('session:setDirty', (_e, dirty: unknown) => {
     assertTrustedIpc(_e)
@@ -1182,9 +1327,18 @@ function createWindow(): void {
       sandbox: true
     }
   })
-  trustedWebContents.add(win.webContents.id)
+  const windowContentsId = win.webContents.id
+  trustedWebContents.add(windowContentsId)
   liveWindow = win
-  win.webContents.once('destroyed', () => trustedWebContents.delete(win.webContents.id))
+  liveWindowReady = false
+  liveWindowBlock = null
+  win.webContents.on('did-start-loading', () => {
+    if (liveWindow === win) liveWindowReady = false
+  })
+  win.webContents.once('destroyed', () => {
+    trustedWebContents.delete(windowContentsId)
+    rejectLiveRequests(windowContentsId, 'the binder window closed')
+  })
 
   // This application never needs browser permissions, webviews, or navigation.
   // Deny them centrally so a future renderer bug cannot silently widen scope.
@@ -1243,8 +1397,13 @@ function createWindow(): void {
       // binder. Without this, WPT_DEV_REOPEN only fired when WPT_DEV_OPEN was
       // also set, so the reopen seam could not reproduce a cold "just open a
       // binder" — the exact path a user reported broken.
+      const exportTo = process.env.WPT_DEV_EXPORT
+        ? path.resolve(process.env.WPT_DEV_EXPORT)
+        : undefined
+      if (exportTo) allowedOutputs.add(exportTo)
       win.webContents.send('dev:open', {
         paths: [],
+        exportTo,
         seedMarks: false,
         reopen: process.env.WPT_DEV_REOPEN
       })
@@ -1289,6 +1448,20 @@ function createWindow(): void {
   // Never let the app navigate away or spawn windows — it is a local tool.
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
 
+  let closePromptOpen = false
+  // Set while a quit is in progress so a dirty-close "Discard changes" can
+  // finish the quit instead of leaving a windowless app running on macOS.
+  let quitRequested = false
+  const noteQuit = (): void => {
+    quitRequested = true
+  }
+  app.on('before-quit', noteQuit)
+  const startClosing = (): void => {
+    liveWindowReady = false
+    liveWindowBlock = 'the binder window is closing; retry after reopening the binder and enabling live access'
+    rejectLiveRequests(windowContentsId, liveWindowBlock)
+  }
+
   win.on('close', (event) => {
     if (
       allowWindowClose ||
@@ -1296,20 +1469,61 @@ function createWindow(): void {
       (isDev && process.env.WPT_DEV_EXIT) ||
       packageUiSmoke
     ) {
+      startClosing()
       return
     }
-    const choice = dialog.showMessageBoxSync(win, {
-      type: 'warning',
-      title: 'Unsaved workpaper changes',
-      message: 'This binder has changes that have not been saved.',
-      detail: 'Keep editing and save the session before closing.',
-      buttons: ['Keep editing', 'Discard changes'],
-      defaultId: 0,
-      cancelId: 0,
-      noLink: true
+    event.preventDefault()
+    if (closePromptOpen) return
+    closePromptOpen = true
+    liveWindowBlock =
+      'the reviewer has an unsaved-changes dialog open; dismiss it, then retry'
+    rejectLiveRequests(windowContentsId, liveWindowBlock)
+    void (async () => {
+      let choice: number
+      const devHold = isDev ? Number(process.env.WPT_DEV_CLOSE_DIALOG_HOLD_MS) : NaN
+      if (Number.isFinite(devHold) && devHold >= 0) {
+        await new Promise((resolve) => setTimeout(resolve, devHold))
+        choice = process.env.WPT_DEV_CLOSE_DIALOG_RESPONSE === 'discard' ? 1 : 0
+      } else {
+        const result = await dialog.showMessageBox(win, {
+          type: 'warning',
+          title: 'Unsaved workpaper changes',
+          message: 'This binder has changes that have not been saved.',
+          detail: 'Keep editing and save the session before closing.',
+          buttons: ['Keep editing', 'Discard changes'],
+          defaultId: 0,
+          cancelId: 0,
+          noLink: true
+        })
+        choice = result.response
+      }
+      closePromptOpen = false
+      if (choice === 0) {
+        liveWindowBlock = null
+        quitRequested = false
+        return
+      }
+      allowWindowClose = true
+      startClosing()
+      if (quitRequested) app.quit()
+      else win.close()
+    })().catch(() => {
+      closePromptOpen = false
+      liveWindowBlock = null
     })
-    if (choice === 0) event.preventDefault()
-    else allowWindowClose = true
+  })
+
+  win.on('closed', () => {
+    app.removeListener('before-quit', noteQuit)
+    if (liveWindow !== win) return
+    liveWindow = null
+    liveWindowReady = false
+    liveWindowBlock = null
+    rendererDirty = false
+    // Live access belongs to the exact binder window that enabled it. A fresh
+    // window starts with newSession(); keeping the socket alive would let an
+    // agent believe it was still editing the closed binder.
+    void setLiveAccess(false).catch(() => {})
   })
 
   const devUrl = process.env.ELECTRON_RENDERER_URL
@@ -1391,15 +1605,18 @@ app.whenReady().then(async () => {
 })
 
 // Never leave a live socket or its token behind for the next process to find.
-// `before-quit` misses a signalled shutdown, which is exactly how a socket
-// survived a killed dev run — so the signals are handled too. SIGKILL cannot
+// `will-quit` misses a signalled shutdown, which is exactly how a socket
+// survived a killed dev run — so the signals are handled too. (It is
+// `will-quit` rather than `before-quit` so a cancelled quit at the
+// unsaved-changes prompt does not leave the socket closed while the
+// indicator still says on.) SIGKILL cannot
 // be caught; a client that dials a dead socket falls back to standalone.
 const stopLiveQuietly = (): void => {
   void import('./live-host')
     .then(({ stopLive }) => stopLive())
     .catch(() => {})
 }
-app.on('before-quit', stopLiveQuietly)
+app.on('will-quit', stopLiveQuietly)
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.on(signal, () => {
     stopLiveQuietly()
@@ -1416,10 +1633,26 @@ app.on('window-all-closed', () => {
  * synchronous-ish: a crash can still strand one, which is why opening a binder
  * overwrites any working copy already sitting beside it.
  */
-app.on('before-quit', () => {
-  // Not an async handler: a rejection from one has nothing to catch it, which
-  // surfaces as an unhandled-rejection warning and, with a dead stderr, as a
-  // crash dialog. Failing to tidy up is not worth interrupting a quit.
+// `will-quit`, not `before-quit`: Electron fires `before-quit` BEFORE it asks
+// each window to close, so a cleanup there ran before the unsaved-changes
+// prompt and still ran when the person chose "Keep editing" — deleting the
+// autosave, releasing the binder lease and dropping the working copy under a
+// window that stayed open. `will-quit` fires only once every window has
+// actually closed and the quit is committed.
+let quitCleanupDone = false
+app.on('will-quit', (event) => {
+  if (quitCleanupDone) return
   const openBinders = new Set([...openWorkingCopies.keys(), ...binderLocks.keys()])
-  void Promise.all([...openBinders].map((binder) => releaseBinder(binder))).catch(() => {})
+  if (openBinders.size === 0) return
+  // Hold the quit just long enough for the deletes to land; a sibling left
+  // behind by a slow disk is the thing this handler exists to prevent.
+  event.preventDefault()
+  const cleanup = Promise.all([...openBinders].map((binder) => releaseBinder(binder))).catch(
+    () => {}
+  )
+  const deadline = new Promise<void>((resolve) => setTimeout(resolve, 3000))
+  void Promise.race([cleanup, deadline]).then(() => {
+    quitCleanupDone = true
+    app.quit()
+  })
 })

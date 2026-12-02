@@ -22,6 +22,7 @@ pyobjc-framework-Vision>=10; sys_platform == "darwin"
                       #   nothing to bundle, sign or notarize. Darwin-only by
                       #   marker so a Windows/Linux install is unaffected.
 # Spike / test harness only (not shipped in the sidecar)
+pytest>=8.4,<10       # MIT — Python engine regression tests
 numpy>=1.26           # BSD — pixel comparison of rendered pages. Was always
                       #   imported by the render checks and never declared; a
                       #   Mac with Anaconda supplied it, a clean venv does not.

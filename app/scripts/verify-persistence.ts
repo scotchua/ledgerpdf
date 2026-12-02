@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import {
@@ -7,7 +7,14 @@ import {
   readSessionWithRecovery,
   recoveryPathFor
 } from '../src/main/persistence'
+import {
+  readMarkSizes,
+  readPreparerInitials,
+  writeMarkSize,
+  writePreparerInitials
+} from '../src/main/preferences'
 import { agentConnectCommand } from '../src/shared/agent-connect'
+import { configuredDocumentsDir, DOCUMENTS_DIR_ENV } from '../src/main/documents-dir'
 
 async function main(): Promise<void> {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'wpt-persistence-'))
@@ -55,7 +62,46 @@ async function main(): Promise<void> {
     assert.doesNotMatch(source.command, /ELECTRON_RUN_AS_NODE/)
     assert.match(source.command, /-- node "\/repo with spaces\/app\/out\/mcp-server\.cjs"/)
 
-    console.log('8/8 persistence and registration checks passed')
+    const prefDir = path.join(dir, 'user-data')
+    await writePreparerInitials(prefDir, ' cjb ')
+    assert.equal(await readPreparerInitials(prefDir), 'CJB')
+    assert.deepEqual(await writeMarkSize(prefDir, 'tick', 0), { key: 'tick', size: 10 })
+    assert.deepEqual(await writeMarkSize(prefDir, 'text:F', 999), { key: 'text:F', size: 72 })
+    assert.deepEqual(await readMarkSizes(prefDir), { tick: 10, 'text:F': 72 })
+
+    // Both preference families can be written together without a stale
+    // read-modify-write dropping whichever one reached disk first.
+    await Promise.all([
+      writePreparerInitials(prefDir, 'ab'),
+      writeMarkSize(prefDir, 'cross', 16)
+    ])
+    assert.equal(await readPreparerInitials(prefDir), 'AB')
+    assert.deepEqual(await readMarkSizes(prefDir), { tick: 10, 'text:F': 72, cross: 16 })
+    assert.equal(await writeMarkSize(prefDir, 'not-a-tool', 20), null)
+    if (process.platform !== 'win32') {
+      assert.equal(
+        (await stat(path.join(prefDir, 'preferences.json'))).mode & 0o077,
+        0,
+        'preferences must not be group/world readable'
+      )
+    }
+
+    // WPT_DOCUMENTS_DIR pins where every file dialog starts. Anything other
+    // than an existing absolute directory must be ignored, so an unset or
+    // mistyped value leaves the old defaults exactly as they were.
+    const docsDir = path.join(dir, 'demo documents')
+    await mkdir(docsDir)
+    const withDocs = (value: string | undefined): NodeJS.ProcessEnv => ({ [DOCUMENTS_DIR_ENV]: value })
+    assert.equal(configuredDocumentsDir({}), undefined)
+    assert.equal(configuredDocumentsDir(withDocs('')), undefined)
+    assert.equal(configuredDocumentsDir(withDocs('   ')), undefined)
+    assert.equal(configuredDocumentsDir(withDocs('relative/folder')), undefined)
+    assert.equal(configuredDocumentsDir(withDocs(path.join(dir, 'missing'))), undefined)
+    assert.equal(configuredDocumentsDir(withDocs(target)), undefined, 'a file is not a folder')
+    assert.equal(configuredDocumentsDir(withDocs(docsDir)), docsDir)
+    assert.equal(configuredDocumentsDir(withDocs(` ${docsDir}${path.sep} `)), docsDir)
+
+    console.log('18/18 persistence, preferences, registration and dialog-folder checks passed')
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { BookmarkPanel } from './components/BookmarkPanel'
 import { ReviewCenter, type ReviewTab } from './components/ReviewCenter'
+import { resolveHandoffItem } from './handoff'
+import { filingSections, recordReviewerFiling } from './review-filing'
 import { SendOutPreflight } from './components/SendOutPreflight'
 import { MarkInspector } from './components/MarkInspector'
 import { ShapeInspector } from './components/ShapeInspector'
@@ -45,6 +47,7 @@ import {
   pageForSourceIndex,
   parseSession,
   parseAmount,
+  recoverBinderAutosave,
   rebindToBinder,
   tapeKeyPress,
   toTapeEntry,
@@ -93,6 +96,12 @@ import {
   type ToolKind
 } from './session'
 import { reviewSnapshot } from './review'
+import {
+  clampMarkSize,
+  markSizePreferenceKey,
+  preferredMarkSize,
+  type MarkSizePreferences
+} from './mark-preferences'
 
 const MOD = window.wpt.platform === 'darwin' ? '⌘' : 'Ctrl'
 
@@ -202,7 +211,7 @@ export default function App(): React.JSX.Element {
   const [tapeBuffer, setTapeBuffer] = useState('')
   const [tapeOp, setTapeOp] = useState<TapeOp>('+')
   const [keypadOpen, setKeypadOpen] = useState(true)
-  const [markSize] = useState(MARK_SIZE_DEFAULT)
+  const [markSizes, setMarkSizes] = useState<MarkSizePreferences>({})
   const [shapeColor, setShapeColor] = useState<ShapeColor>('red')
   const [selectedShapeId, setSelectedShapeId] = useState<string | null>(null)
   const [reviewOpen, setReviewOpen] = useState(false)
@@ -319,6 +328,29 @@ export default function App(): React.JSX.Element {
     if (note) setStatus(note)
   }, [])
 
+  // Inspector keystrokes are durable immediately but share one undo entry.
+  // A different mutation breaks the group, including an intervening agent edit.
+  const inspectorHistory = useRef<{ group: symbol; before: Session; after: Session } | null>(null)
+  const applyInspector = useCallback((mutate: (prev: Session) => Session, group?: symbol, cancel = false) => {
+    setSession((prev) => {
+      const prior = inspectorHistory.current
+      const continuing = group !== undefined && prior?.group === group && prior.after === prev
+      if (cancel && continuing) {
+        past.current.pop()
+        inspectorHistory.current = null
+        return prior.before
+      }
+      const next = mutate(prev)
+      if (next === prev) return prev
+      const before = continuing ? prior.before : prev
+      if (!continuing) past.current = [...past.current.slice(-49), prev]
+      future.current = []
+      inspectorHistory.current = group ? { group, before, after: next } : null
+      return next
+    })
+    setStatus('Annotation updated.')
+  }, [])
+
   const undo = useCallback(() => {
     const prev = past.current.pop()
     if (!prev) return setStatus('Nothing to undo.')
@@ -426,6 +458,7 @@ export default function App(): React.JSX.Element {
     // moment it is visible again.
     void window.wpt.recentBinders().then(setRecents)
     void window.wpt.preparerInitials().then(setPreparerInitials)
+    void window.wpt.markSizes().then((stored) => setMarkSizes((current) => ({ ...stored, ...current })))
     // Opened from Finder while already running: pushed to this listener.
     window.wpt.onOpenPath((target) => void openRef.current(target))
     // Opened from Finder on a COLD start: the path was waiting before this
@@ -507,6 +540,9 @@ export default function App(): React.JSX.Element {
       }
       window.wpt.liveReply(req.id, { ok: true })
     })
+    // Register the request listener first. Main queues any request that arrived
+    // during mount and sends it only after this signal.
+    window.wpt.liveReady()
   }, [])
 
   /**
@@ -825,7 +861,8 @@ export default function App(): React.JSX.Element {
       if (isShapeKind(armed.kind)) return
       if (armed.kind === 'conn') {
         const label = (armed.text ?? '').trim() || '1'
-        const res = placeConnector(from, { page: pageId, nx, ny, size: markSize, label }, who)
+        const size = preferredMarkSize(markSizes, armed)
+        const res = placeConnector(from, { page: pageId, nx, ny, size, label }, who)
         apply(
           res.session,
           res.paired
@@ -851,7 +888,7 @@ export default function App(): React.JSX.Element {
         kind: armed.kind,
         nx,
         ny,
-        size: markSize,
+        size: preferredMarkSize(markSizes, armed),
         ...(armed.text ? { text: armed.text } : {})
       })
       // `|| armed.kind` because a lettered mark with no letters is possible —
@@ -869,7 +906,7 @@ export default function App(): React.JSX.Element {
       // tool off is the reviewer asking for one and done.
       if (!keepMark) setArmed(null)
     },
-    [pages, armed, session, markSize, apply, initialsPrompt, preparerInitials, keepMark]
+    [pages, armed, session, markSizes, apply, initialsPrompt, preparerInitials, keepMark]
   )
 
   /**
@@ -979,13 +1016,35 @@ export default function App(): React.JSX.Element {
     [session.marks, selectedMarkId]
   )
 
-  /** Inspector edits — note, author, letters, size — on the selected mark. */
+  const rememberMarkSize = useCallback((mark: Pick<Mark, 'kind' | 'text'>, value: number) => {
+    const key = markSizePreferenceKey(mark)
+    if (!key) return
+    const size = clampMarkSize(value)
+    setMarkSizes((current) => ({ ...current, [key]: size }))
+    // A preference write must not block editing. Main serializes preference
+    // updates so a near-simultaneous initials write cannot overwrite this one.
+    void window.wpt.setMarkSize(key, size).then((stored) => {
+      // A slow acknowledgement of 16pt must not replace a newer local choice
+      // of 12pt while the reviewer is already placing the next mark.
+      if (stored) setMarkSizes((current) =>
+        current[key] === size ? { ...current, [stored.key]: stored.size } : current
+      )
+    })
+  }, [])
+
+  /** Inspector edits target the selected object's identity against current state. */
   const editMark = useCallback(
-    (patch: Partial<Mark>) => {
+    (patch: Partial<Mark>, group?: symbol, cancel = false) => {
       if (!selectedMarkId) return
-      apply(updateMark(session, selectedMarkId, patch), 'Mark updated.')
+      if (typeof patch.size === 'number' && selectedMark) rememberMarkSize(selectedMark, patch.size)
+      applyInspector((prev) => {
+        const mark = prev.marks?.find((candidate) => candidate.id === selectedMarkId)
+        if (!mark || Object.entries(patch).every(([key, value]) =>
+          mark[key as keyof Mark] === value || (value === '' && mark[key as keyof Mark] === undefined))) return prev
+        return updateMark(prev, selectedMarkId, patch)
+      }, group, cancel)
     },
-    [selectedMarkId, session, apply]
+    [selectedMarkId, selectedMark, applyInspector, rememberMarkSize]
   )
 
   // ---------------------------------------------------------- calculator tape
@@ -1151,11 +1210,16 @@ export default function App(): React.JSX.Element {
   )
 
   const editShape = useCallback(
-    (patch: Partial<Shape>) => {
+    (patch: Partial<Shape>, group?: symbol, cancel = false) => {
       if (!selectedShapeId) return
-      apply(updateShape(session, selectedShapeId, patch), 'Shape updated.')
+      applyInspector((prev) => {
+        const shape = prev.shapes?.find((candidate) => candidate.id === selectedShapeId)
+        if (!shape || Object.entries(patch).every(([key, value]) =>
+          shape[key as keyof Shape] === value || (value === '' && shape[key as keyof Shape] === undefined))) return prev
+        return updateShape(prev, selectedShapeId, patch)
+      }, group, cancel)
     },
-    [selectedShapeId, session, apply]
+    [selectedShapeId, applyInspector]
   )
 
   // Dragging fires continuously; fold the gesture into one undo entry.
@@ -1425,7 +1489,7 @@ export default function App(): React.JSX.Element {
       if (previousBinder && previousBinder !== next) await window.wpt.releaseBinder(previousBinder)
     }
     const releaseFailedNext = async (next: string): Promise<void> => {
-      if (previousBinder !== next) await window.wpt.releaseBinder(next)
+      if (previousBinder !== next) await window.wpt.releaseBinderPreservingAutosave(next)
     }
 
     const res = await window.wpt.openBinder(target)
@@ -1493,22 +1557,61 @@ export default function App(): React.JSX.Element {
         return setStatus(`Cannot open ${baseName(res.path)} — ${rebound.error}`)
       }
 
+      let nextSession = rebound.session
+      let recoveredAutosave = false
+
+      if (res.pendingAutosave !== undefined) {
+        const recovery = recoverBinderAutosave(
+          res.pendingAutosave,
+          parsed.session,
+          rebound.session,
+          probed.probe as ProbeWire,
+          res.workingPath,
+          baseName(res.path)
+        )
+        const choice = await window.wpt.chooseAutosave(
+          res.path,
+          recovery.savedAt,
+          !('error' in recovery)
+        )
+        if (choice === 'cancel') {
+          await releaseFailedNext(res.path)
+          return setStatus(
+            'error' in recovery
+              ? `Open cancelled — the recovery file was preserved because ${recovery.error}.`
+              : 'Open cancelled — the unsaved recovery file was preserved.'
+          )
+        }
+        if (choice === 'saved') {
+          try {
+            await window.wpt.discardBinderAutosave(res.path)
+          } catch {
+            await releaseFailedNext(res.path)
+            return setStatus(
+              `Open cancelled — LedgerPDF could not discard the recovery file, so it was preserved.`
+            )
+          }
+        } else if (!('error' in recovery)) {
+          nextSession = recovery.session
+          recoveredAutosave = true
+        }
+      }
+
       // The pages moved since this session was written. The marks will load and
       // will look fine, and some of them will be in the wrong place. Say that
       // plainly rather than opening quietly.
       const moved = !res.geometryMatches
-      const stale = res.pendingAutosave !== undefined
 
       await releasePrevious(res.path)
       adoptSession(
-        rebound.session,
+        nextSession,
         res.path,
         moved
-          ? `Opened ${baseName(res.path)} — WARNING: another program changed the pages since this was saved, so marks may no longer line up. Check before relying on them.`
-          : stale
-            ? `Opened ${baseName(res.path)} — it was last closed without saving; unsaved edits from that session were not applied.`
-            : `Opened ${baseName(res.path)} — ${rebound.session.pages.length} pages.`,
-        !moved
+          ? `${recoveredAutosave ? 'Recovered unsaved changes in' : 'Opened'} ${baseName(res.path)} — WARNING: another program changed the pages since this was saved, so marks may no longer line up. Check before relying on them${recoveredAutosave ? ', then Save.' : '.'}`
+          : recoveredAutosave
+            ? `Recovered unsaved changes in ${baseName(res.path)} — review them, then Save to make them permanent.`
+            : `Opened ${baseName(res.path)} — ${nextSession.pages.length} pages.`,
+        !moved && !recoveredAutosave
       )
       return
     }
@@ -1612,7 +1715,8 @@ export default function App(): React.JSX.Element {
     keepDraw,
     keepMark,
     setAgentPanelOpen,
-    agentPanelOpen
+    agentPanelOpen,
+    binderPath
   })
   devPlay.current = {
     placeTool,
@@ -1628,7 +1732,8 @@ export default function App(): React.JSX.Element {
     keepDraw,
     keepMark,
     setAgentPanelOpen,
-    agentPanelOpen
+    agentPanelOpen,
+    binderPath
   }
   useEffect(() => {
     window.wpt.onDevOpen(async ({ paths, exportTo, seedMarks, preflight, reopen, place, openRecent }) => {
@@ -1661,6 +1766,20 @@ export default function App(): React.JSX.Element {
           'the scripted view to see the imported pages',
           () => devPlay.current.session.pages.length >= (imported?.pages.length ?? 0)
         )
+        // Background CI windows may not emit focus events from focus()/blur().
+        // Deliver the same DOM event to React if the OS did not do so.
+        let focusedField: HTMLElement | null = null
+        const fieldFocus = (field: HTMLElement, focus: boolean): void => {
+          focusedField = focus ? field : null
+          const event = focus ? 'focusin' : 'focusout'
+          let delivered = false
+          const observe = (): void => { delivered = true }
+          field.addEventListener(event, observe)
+          if (focus) field.focus()
+          else field.blur()
+          field.removeEventListener(event, observe)
+          if (!delivered) field.dispatchEvent(new FocusEvent(event, { bubbles: true }))
+        }
         let currentStep = ''
         try {
         for (const raw of place.split(';').map((x) => x.trim()).filter(Boolean)) {
@@ -1677,6 +1796,123 @@ export default function App(): React.JSX.Element {
             )
             devPlay.current.commitInitials()
             await until('the question to close', () => !devPlay.current.initialsPrompt)
+            continue
+          }
+          // Exercise real inspector fields and selection changes, not model setters.
+          const inspectorSelect = raw.match(/^inspect:(mark|shape):(\d+)$/)
+          if (inspectorSelect) {
+            const kind = inspectorSelect[1]
+            const item = (kind === 'mark' ? devPlay.current.session.marks : devPlay.current.session.shapes)?.[Number(inspectorSelect[2])]
+            if (!item) throw new Error(`dev inspector: missing ${kind}`)
+            setSelectedMarkId(kind === 'mark' ? item.id : null)
+            setSelectedShapeId(kind === 'shape' ? item.id : null)
+            await until('inspector selection', () => document.querySelector('.mi-row-note textarea')?.getAttribute('data-inspector-id') === item.id)
+            continue
+          }
+          if (raw === 'note:escape-clean') {
+            const field = document.querySelector<HTMLTextAreaElement>('.mi-row-note textarea')
+            if (!field) throw new Error('dev inspector: no note field')
+            const before = devPlay.current.session
+            field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+            await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 5)))
+            if (devPlay.current.session !== before) throw new Error('Escape changed an untouched note')
+            continue
+          }
+          if (raw === 'note:escape' || raw === 'note:blur') {
+            const field = document.querySelector<HTMLTextAreaElement>('.mi-row-note textarea')
+            if (!field) throw new Error('dev inspector: no note field')
+            if (raw.endsWith('escape')) field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+            else fieldFocus(field, false)
+            await new Promise((r) => requestAnimationFrame(r))
+            continue
+          }
+          const inspectorType = raw.match(/^note:(.*)$/)
+          if (inspectorType) {
+            const field = document.querySelector<HTMLTextAreaElement>('.mi-row-note textarea')
+            if (!field) throw new Error('dev inspector: no note field')
+            if (focusedField !== field) fieldFocus(field, true)
+            const before = devPlay.current.session
+            Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, inspectorType[1])
+            field.dispatchEvent(new Event('input', { bubbles: true }))
+            await until('typed note to reach the session', () => devPlay.current.session !== before)
+            continue
+          }
+          const inputStep = raw.match(/^input:(letters|author):(.*)$/)
+          if (inputStep) {
+            const field = document.querySelector<HTMLInputElement>(`[data-inspector-field="${inputStep[1]}"]`)
+            if (!field) throw new Error('dev inspector: missing input')
+            if (focusedField !== field) fieldFocus(field, true)
+            const action = inputStep[2]
+            if (action === 'blur') fieldFocus(field, false)
+            else if (action === 'escape') field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+            else {
+              Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, action)
+              field.dispatchEvent(new Event('input', { bubbles: true }))
+            }
+            await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 5)))
+            continue
+          }
+          const inputValue = raw.match(/^assertinput:(letters|author)=(.*)$/)
+          if (inputValue) {
+            const field = document.querySelector<HTMLInputElement>(`[data-inspector-field="${inputValue[1]}"]`)
+            if (field?.value !== inputValue[2]) throw new Error('Inspector input differs from expected value')
+            continue
+          }
+          const externalNote = raw.match(/^externalnote:(mark|shape):(\d+)=(.*)$/)
+          if (externalNote) {
+            const before = devPlay.current.session
+            const kind = externalNote[1]
+            const item = (kind === 'mark' ? before.marks : before.shapes)?.[Number(externalNote[2])]
+            if (!item) throw new Error('dev inspector: missing external target')
+            applyWith((prev) => kind === 'mark'
+              ? updateMark(prev, item.id, { note: externalNote[3] })
+              : updateShape(prev, item.id, { note: externalNote[3] }))
+            await until('external note update', () => devPlay.current.session !== before)
+            continue
+          }
+          const fieldValue = raw.match(/^fieldnote:(.*)$/)
+          if (fieldValue) {
+            const actual = document.querySelector<HTMLTextAreaElement>('.mi-row-note textarea')?.value
+            if (actual !== fieldValue[1]) throw new Error('Inspector field differs from expected note')
+            continue
+          }
+          if (raw === 'inspector:save') {
+            if (!exportTo) throw new Error('dev inspector: save requires an output')
+            // Seed a destination through the real writer, then exercise Ctrl+S
+            // while the note owns focus. No file-dialog bypass in production.
+            const saved = await devRefs.current.writeBinder(devPlay.current.session, exportTo)
+            if (!saved.ok) throw new Error('dev inspector: initial save failed')
+            setBinderPath(exportTo)
+            await until('save destination', () => devPlay.current.binderPath === exportTo)
+            const field = document.querySelector<HTMLTextAreaElement>('.mi-row-note textarea')
+            if (!field) throw new Error('dev inspector: no note field to save')
+            if (focusedField !== field) fieldFocus(field, true)
+            const before = devPlay.current.session
+            Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, 'Saved with keyboard focus')
+            field.dispatchEvent(new Event('input', { bubbles: true }))
+            await until('last typed note', () => devPlay.current.session !== before)
+            field.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true, bubbles: true }))
+            if (!saving.current) throw new Error('Save shortcut did not run from note field')
+            await until('keyboard save', () => !saving.current)
+            // Reopen the actual saved file before the enclosing dev export can
+            // rewrite it; this catches a stale snapshot in saveBinder itself.
+            await devRefs.current.openBinderAt(exportTo, true)
+            await until('saved note reopened', () => devPlay.current.session.shapes?.[1]?.note === 'Saved with keyboard focus')
+            continue
+          }
+          const inspectorAssert = raw.match(/^assertnote:(mark|shape):(\d+)=(.*)$/)
+          if (inspectorAssert) {
+            const items = inspectorAssert[1] === 'mark' ? devPlay.current.session.marks : devPlay.current.session.shapes
+            const actual = items?.[Number(inspectorAssert[2])]?.note ?? ''
+            if (actual !== inspectorAssert[3]) throw new Error(`inspector note: expected ${JSON.stringify(inspectorAssert[3])}, got ${JSON.stringify(actual)}`)
+            continue
+          }
+          if (raw === 'inspector:undo' || raw === 'inspector:redo') {
+            const field = document.querySelector<HTMLTextAreaElement>('.mi-row-note textarea')
+            if (field && focusedField === field) fieldFocus(field, false)
+            await new Promise((r) => requestAnimationFrame(r))
+            window.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, shiftKey: raw.endsWith('redo'), bubbles: true }))
+            await new Promise((r) => requestAnimationFrame(r))
             continue
           }
           // lock:on / lock:off — the Keep tool toggle, driven for real rather
@@ -1846,6 +2082,51 @@ export default function App(): React.JSX.Element {
           if (/^panel:agent$/i.test(raw)) {
             devPlay.current.setAgentPanelOpen(true)
             await until('the agent panel to open', () => devPlay.current.agentPanelOpen)
+            continue
+          }
+          // stamp:<letters> — arm a real lettered stamp. Keeping the text in
+          // the tool identity is what lets the size preference distinguish F
+          // from GL, so a generic arm:text step cannot cover this path.
+          const stamp = raw.match(/^stamp:(.*)$/i)
+          if (stamp) {
+            const text = stamp[1].trim()
+            if (!text) throw new Error('dev place script: stamp needs letters')
+            devPlay.current.setArmed({ kind: 'text', text })
+            await until(
+              `the ${text} stamp to arm`,
+              () =>
+                devPlay.current.armed?.kind === 'text' &&
+                devPlay.current.armed.text === text
+            )
+            continue
+          }
+          // size:<points> — drive the selected mark's REAL inspector buttons.
+          // This is deliberately DOM-facing: calling updateMark here would
+          // prove the model and skip the inspector -> preference -> next
+          // placement wiring that a preparer actually uses.
+          const preferredSize = raw.match(/^size:(\d+)$/i)
+          if (preferredSize) {
+            const want = Number(preferredSize[1])
+            const value = (): number =>
+              Number(document.querySelector<HTMLElement>('.mi-size-val')?.textContent ?? NaN)
+            for (let i = 0; i < 20 && value() !== want; i++) {
+              const buttons = document.querySelectorAll<HTMLButtonElement>('.mi-size button')
+              const button = want < value() ? buttons[0] : buttons[1]
+              if (!button || button.disabled) {
+                throw new Error(`dev place script: cannot resize selected mark to ${want}pt`)
+              }
+              const before = value()
+              button.click()
+              await until(
+                `the selected mark size to change from ${before}`,
+                () => value() !== before
+              )
+            }
+            if (value() !== want) {
+              throw new Error(
+                `dev place script: selected mark reached ${value()}pt, expected ${want}pt`
+              )
+            }
             continue
           }
           // arm:<kind> — select a tool without using it. Explicit, so a drag can
@@ -2027,14 +2308,7 @@ export default function App(): React.JSX.Element {
         // inspector rather than an empty side panel.
         setSelectedMarkId(lettered.id)
       }
-      // An export that fails sets a status and returns; it never throws. Carry
-      // the reason out rather than leaving the smoke to infer it from a
-      // missing file.
       let exported: string | undefined
-      if (exportTo && imported) {
-        const res = await devRefs.current.writeBinder(imported, exportTo)
-        exported = res?.ok ? 'ok' : `failed: ${res?.error ?? 'no result'}`
-      }
       // Report what loaded, not merely that we got here — an import that threw
       // lands on this line too, with `imported` still undefined.
       if (seedMarks) {
@@ -2049,6 +2323,13 @@ export default function App(): React.JSX.Element {
       // refused readSource reached a person before a check did.
       if (reopen) {
         await devRefs.current.openBinderAt(reopen, true)
+        // openBinder resolves after scheduling React state. Wait for the path
+        // itself, not merely a non-empty session: some checks import one binder
+        // and then reopen another, so pages>0 can describe the old document.
+        for (let i = 0; i < 200 && devPlay.current.binderPath !== reopen; i++) {
+          await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 5)))
+        }
+        if (devPlay.current.binderPath === reopen) imported = devPlay.current.session
       }
       // Packaged seam: click the top of "Pick up where you left off". Goes
       // through the SAME openBinder the row does, so what is covered is the
@@ -2069,6 +2350,14 @@ export default function App(): React.JSX.Element {
         for (let i = 0; i < 200 && devPlay.current.session.pages.length === 0; i++) {
           await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 5)))
         }
+      }
+      // An export that fails sets a status and returns; it never throws. Carry
+      // the reason out rather than leaving the smoke to infer it from a
+      // missing file. This runs after reopen so recovery checks export the
+      // session that actually won the prompt, not the empty pre-open state.
+      if (exportTo && imported) {
+        const res = await devRefs.current.writeBinder(imported, exportTo)
+        exported = res?.ok ? 'ok' : `failed: ${res?.error ?? 'no result'}`
       }
       window.wpt.devRendered({
         pages: openRecent
@@ -2091,7 +2380,12 @@ export default function App(): React.JSX.Element {
       // — much worse — deleted a binder page on Backspace. The bookmark rename
       // input guards itself with stopPropagation; this covers every field.
       const el = e.target as HTMLElement | null
-      if (el && (el.isContentEditable || /^(input|textarea|select)$/i.test(el.tagName))) return
+      const saveKey = (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's'
+      if (el && (el.isContentEditable || /^(input|textarea|select)$/i.test(el.tagName))) {
+        // Inspector fields already update the session while typing. Other
+        // dialogs/fields keep their own drafts and still own every shortcut.
+        if (!(saveKey && el.hasAttribute('data-inspector-id'))) return
+      }
 
       // A modal owns the keyboard for as long as it is up, whatever happens to
       // have focus. The field guard above is not enough on its own: the click
@@ -2107,7 +2401,7 @@ export default function App(): React.JSX.Element {
         e.preventDefault()
         return e.shiftKey ? redo() : undo()
       }
-      if (mod && e.key.toLowerCase() === 's') {
+      if (saveKey) {
         e.preventDefault()
         void saveBinder(e.shiftKey)
         return
@@ -2136,7 +2430,11 @@ export default function App(): React.JSX.Element {
       // routed here at the WINDOW rather than on the tape card, because the
       // moment you touch a keypad button focus leaves the card and typing
       // would otherwise go dead. That is exactly the bug this fixes.
-      if (activeTapeId && !mod) {
+      // Gate on the DERIVED tape, not the id: after an undo, a revert or an
+      // agent push removes the tape, the id lingers and every plain key
+      // (Esc, Delete, arrows, tool letters) was swallowed by a tape that no
+      // longer existed.
+      if (activeTape && !mod) {
         e.preventDefault()
         return tapeKey(e.key)
       }
@@ -2177,6 +2475,9 @@ export default function App(): React.JSX.Element {
         if (e.key === '+' || e.key === '=') return resizeMark(4)
         if (e.key === '_' || e.key === '-') return resizeMark(-4)
       }
+      // Held keys must not cascade: auto-repeat on Delete removed page after
+      // page, and on [ ] spun the page.
+      if (e.repeat) return
       if (e.key === '[') return rotate(-90)
       if (e.key === ']') return rotate(90)
       if (e.key === 'Backspace' || e.key === 'Delete') {
@@ -2315,17 +2616,19 @@ export default function App(): React.JSX.Element {
           className="move"
           onClick={() => nudge(-1)}
           disabled={!count || minSelectedIndex <= 0}
+          aria-label="Move selected pages earlier"
           title={`Move the selected page(s) earlier in the binder  ${MOD}↑`}
         >
-          Move ↑
+          ↑
         </button>
         <button
           className="move"
           onClick={() => nudge(1)}
           disabled={!count || maxSelectedIndex >= pages.length - 1}
+          aria-label="Move selected pages later"
           title={`Move the selected page(s) later in the binder  ${MOD}↓`}
         >
-          Move ↓
+          ↓
         </button>
         <button onClick={remove} disabled={!count} title="Delete (undoable)  ⌫">
           Delete
@@ -2398,6 +2701,14 @@ export default function App(): React.JSX.Element {
             }
           >
             {reviewerInitials || '··'}
+          </button>
+          <button
+            className={armed?.kind === 'date' ? 'on' : ''}
+            style={{ color: MARK_COLOR.date }}
+            onClick={() => setArmed({ kind: 'date' })}
+            title="Date stamp — uses today's local calendar date. Click the page to place."
+          >
+            Date
           </button>
           <button
             className={armed?.kind === 'tape' ? 'on' : ''}
@@ -2512,6 +2823,28 @@ export default function App(): React.JSX.Element {
         </div>
       </header>
 
+      {pages.length > 0 && (
+        <div className="binder-review-bar">
+          <button
+            className={review.active.length || review.handoffPending.length ? 'has-open' : ''}
+            aria-haspopup="dialog"
+            onClick={() => {
+              setReviewTab('attention')
+              setReviewOpen(true)
+            }}
+          >
+            Review binder
+          </button>
+          <span>
+            {review.active.length
+              ? `${review.active.length} page${review.active.length === 1 ? '' : 's'} need${review.active.length === 1 ? 's' : ''} attention`
+              : review.handoffPending.length ? 'Compilation needs review' : 'No flagged findings'}
+            {review.handoffPending.length > 0 && ` · ${review.handoffPending.length} compilation item(s)`}
+            {' · '}{review.statuses.unset} page{review.statuses.unset === 1 ? '' : 's'} without review status
+          </span>
+        </div>
+      )}
+
       <div className="body" style={{ ['--side-w' as string]: `${sideW}px` }}>
         {pages.length === 0 ? (
           <div className="dropzone">
@@ -2600,10 +2933,10 @@ export default function App(): React.JSX.Element {
                 }}
               />
               {selectedMark && (
-                <MarkInspector mark={selectedMark} onChange={editMark} onDelete={deleteMark} />
+                <MarkInspector key={selectedMark.id} mark={selectedMark} onChange={editMark} onDelete={deleteMark} />
               )}
               {selectedShape && (
-                <ShapeInspector shape={selectedShape} onChange={editShape} onDelete={deleteShape} />
+                <ShapeInspector key={selectedShape.id} shape={selectedShape} onChange={editShape} onDelete={deleteShape} />
               )}
             </aside>
             <div
@@ -2671,6 +3004,14 @@ export default function App(): React.JSX.Element {
             )
           }}
           onRevert={revertAgentRun}
+          onResolveHandoff={(id) => apply(resolveHandoffItem(session, id, reviewerInitials), 'Compilation item resolved by reviewer.')}
+          filingSections={filingSections(session)}
+          reviewerInitials={reviewerInitials}
+          onRecordFiling={(inputIndex, sectionId, reason, by) => {
+            const result = recordReviewerFiling(session, inputIndex, sectionId, reason, by)
+            if ('error' in result) return setStatus(result.error)
+            apply(result.session, 'Filing decision recorded. The document-quality issue remains open; review the cover before saving.')
+          }}
         />
       )}
 
@@ -2813,14 +3154,14 @@ export default function App(): React.JSX.Element {
             <>
               {' '}·{' '}
               <button
-                className={`review-count link${review.active.length ? ' has-open' : ''}`}
+                className={`review-count link${review.active.length || review.handoffPending.length ? ' has-open' : ''}`}
                 onClick={() => {
                   setReviewTab('attention')
                   setReviewOpen(true)
                 }}
                 title="Open the Review Center: exceptions, coverage, and agent work"
               >
-                Review · {review.active.length} open
+                Review · {review.active.length + review.handoffPending.length} open
               </button>
             </>
           ) : null}
