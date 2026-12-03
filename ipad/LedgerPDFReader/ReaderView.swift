@@ -510,6 +510,19 @@ struct ReaderView: View {
                 .accessibilityIdentifier("reader.next")
 
                 Spacer(minLength: 4)
+                Button {
+                    pageEntryFocused = false
+                    showingFind = false
+                    closeOutline(restoreFocus: false)
+                    cancelNote()
+                    showingLabels = true
+                } label: {
+                    Text("Page labels…").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut("l", modifiers: .command)
+                .accessibilityFocused($labelsButtonFocused)
+                .accessibilityIdentifier("reader.labels.open")
                 TextField("Page", text: $pageEntry)
                     .keyboardType(.numbersAndPunctuation)
                     .submitLabel(.go)
@@ -530,26 +543,12 @@ struct ReaderView: View {
             .frame(minHeight: 44)
 
             if let info = pdf.page(at: currentPageIndex) {
-                HStack {
-                    Text("Original label: \(ReaderPageLabel.display(info.label))")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                        .accessibilityIdentifier("reader.pageLabel")
-                    Spacer()
-                    Button {
-                        pageEntryFocused = false
-                        showingFind = false
-                        closeOutline(restoreFocus: false)
-                        cancelNote()
-                        showingLabels = true
-                    } label: {
-                        Text("Page labels…").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
-                    }
-                    .keyboardShortcut("l", modifiers: .command)
-                    .accessibilityFocused($labelsButtonFocused)
-                    .accessibilityIdentifier("reader.labels.open")
-                }
+                Text("Original label: \(ReaderPageLabel.display(info.label))")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .lineLimit(2)
+                    .accessibilityIdentifier("reader.pageLabel")
             }
             if noteArmed {
                 VStack(alignment: .leading, spacing: 8) {
