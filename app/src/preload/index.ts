@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
+import type { PdfAccessibilitySelection, PdfAccessibilityReport } from '../shared/pdf-accessibility'
 import type { StampLibrary } from '../shared/stamp-library'
 import type { GraphicAsset } from '../shared/graphic-stamps'
 import type { BinderFindBatchRequest, BinderFindBatchResult } from '../shared/binder-find'
@@ -23,6 +24,11 @@ const api = {
   platform: process.platform,
 
   ping: () => ipcRenderer.invoke('engine:ping'),
+
+  accessibilityChoose: (): Promise<PdfAccessibilitySelection | null> => ipcRenderer.invoke('accessibility:choose'),
+  accessibilityRead: (sourceId: string, startPageIndex: number, pageLimit?: number): Promise<PdfAccessibilityReport> =>
+    ipcRenderer.invoke('accessibility:read', sourceId, startPageIndex, pageLimit),
+  accessibilityClose: (sourceId: string): Promise<void> => ipcRenderer.invoke('accessibility:close', sourceId),
 
   compareChoose: (side: CompareSide): Promise<CompareSelection | null> => ipcRenderer.invoke('comparePages:choose', side),
   comparePages: (request: ComparePageRequest): Promise<ComparePageResult> => ipcRenderer.invoke('comparePages:read', request),

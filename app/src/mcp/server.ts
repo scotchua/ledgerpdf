@@ -74,6 +74,7 @@ import { compareInfoSchema, comparePageNumberSchema, comparePagesSchema, compare
 import { EXTRACT_MAX_SELECTED_PAGES, EXTRACT_MAX_SOURCE_PAGES, extractApplySchema,
   extractInfoSchema, extractPreviewSchema, bookmarkSectionIndices,
   physicalPageNumbersToIndices, type ExtractBookmarkSection } from '../shared/extract-pages'
+import { ACCESSIBILITY_MAX_PAGES, pdfAccessibilityReportSchema, matchesAccessibilityWindow } from '../shared/pdf-accessibility'
 import { cropApplySchema, cropInfoSchema, cropMarginsSchema, cropPageNumberSchema,
   cropPreviewSchema, cropShaSchema, publicCropResult, safeCropError } from './crop-page'
 import { searchableCopyBackendSchema, searchableCopyApplySchema,
@@ -89,7 +90,7 @@ import { grandTotal } from '../renderer/src/tape-grand-total'
 import { matchingWords, readTextWindow, type BinderFindWord, type BinderFindWirePage } from '../shared/binder-find'
 import { besideText } from './mark-position'
 import { recordFiling, routeUnfiled } from './filing'
-import { workingCopyPathFor } from '../main/persistence'
+import { isPrivateWorkingPdf, workingCopyPathFor } from '../main/persistence'
 import { acquireBinderLock, withBinderLock, type BinderLease } from '../shared/binder-lock'
 import {
   addBookmark,
@@ -1957,6 +1958,91 @@ registerTool(
       const message = (error as Error).message
       return fail((message === editCopyLiveRefusal ? message : safeFormError(message)) +
         (cleaned ? '' : ' Private temporary copy cleanup was incomplete.'))
+    }
+  }
+)
+
+const accessibilityPageNumberSchema = z.number().int().min(1).max(ACCESSIBILITY_MAX_PAGES)
+const accessibilityPageLimitSchema = z.number().int().min(1).max(20)
+const accessibilityErrorCodes = new Set([
+  'ACCESSIBILITY_SOURCE_CHANGED', 'ACCESSIBILITY_OPERATION_REFUSED'
+])
+// The current registerTool queue serializes all calls. Keep a local bound as
+// defense if read-only tools later run outside that binder queue.
+const MAX_ACCESSIBILITY_INSPECTIONS = 1
+let accessibilityInspectionsInFlight = 0
+const safeAccessibilityError = (error: unknown): string => {
+  const message = typeof error === 'string' ? error : error instanceof Error ? error.message : ''
+  const code = message.match(/\bACCESSIBILITY_[A-Z_]+\b/)?.[0]
+  return code && accessibilityErrorCodes.has(code) ? code : 'ACCESSIBILITY_OPERATION_REFUSED'
+}
+
+registerTool(
+  'inspect_pdf_accessibility',
+  {
+    title: 'Inspect declared PDF accessibility signals',
+    description: 'Read only declared PDF title, language, marked-content, structure-tree and per-page native text-presence states from one approved regular PDF. Returns bounded metadata states, not a PDF/UA verdict, page contents, title or language values. Physical pages are 1-based; later windows require the source SHA-256 from the first window. Does not change a file or binder.',
+    inputSchema: {
+      path: editCopyPathSchema.describe('Existing regular PDF in an approved folder'),
+      startPageNumber: accessibilityPageNumberSchema.optional().describe('First physical page, 1-based; default 1'),
+      pageLimit: accessibilityPageLimitSchema.optional().describe('Pages to inspect, 1–20; default 10'),
+      expectedSha256: formShaSchema.optional().describe('Current source SHA-256, required after the first window')
+    }
+  },
+  async ({ path: requested, startPageNumber = 1, pageLimit = 10, expectedSha256 }) => {
+    if (accessibilityInspectionsInFlight >= MAX_ACCESSIBILITY_INSPECTIONS) {
+      return fail('ACCESSIBILITY_OPERATION_REFUSED')
+    }
+    accessibilityInspectionsInFlight += 1
+    try {
+      if (isPrivateWorkingPdf(requested)) {
+        throw new Error('ACCESSIBILITY_OPERATION_REFUSED')
+      }
+      if (startPageNumber > 1 && expectedSha256 === undefined) {
+        throw new Error('ACCESSIBILITY_SOURCE_CHANGED')
+      }
+      const source = resolveEditCopyPdf(requested, 'inspecting PDF accessibility metadata')
+      if (isPrivateWorkingPdf(source)) {
+        throw new Error('ACCESSIBILITY_OPERATION_REFUSED')
+      }
+      const info = statSync(source)
+      assertFormSourceSize(info.size)
+      const digest = sha256FileSync(source)
+      if (expectedSha256 !== undefined && expectedSha256.toLowerCase() !== digest) {
+        throw new Error('ACCESSIBILITY_SOURCE_CHANGED')
+      }
+      const startIndex = startPageNumber - 1
+      const reply = await runEngine({ cmd: 'inspect_pdf_accessibility', path: source,
+        start_page_index: startIndex, limit: pageLimit, source_sha256: digest })
+      if (!reply.ok) throw new Error(safeAccessibilityError(reply.error))
+      const parsed = pdfAccessibilityReportSchema.parse(reply.result)
+      if (!matchesAccessibilityWindow(parsed, startIndex, pageLimit, digest)) {
+        throw new Error('ACCESSIBILITY_OPERATION_REFUSED')
+      }
+      const current = resolveEditCopyPdf(requested, 'inspecting PDF accessibility metadata')
+      if (isPrivateWorkingPdf(requested) || isPrivateWorkingPdf(current) ||
+          current !== source || !sameEditCopyFile(current, info.dev, info.ino) ||
+          sha256FileSync(current) !== digest) {
+        throw new Error('ACCESSIBILITY_SOURCE_CHANGED')
+      }
+      const result = {
+        sha256: parsed.source_sha256,
+        pageCount: parsed.page_count,
+        startPageNumber: parsed.start_page_index + 1,
+        pageLimit: parsed.limit,
+        nextPageNumber: parsed.next_page_index === null ? null : parsed.next_page_index + 1,
+        titleState: parsed.title_state,
+        languageState: parsed.language_state,
+        markedState: parsed.marked_state,
+        structureTreeState: parsed.structure_tree_state,
+        pages: parsed.pages.map((page) => ({ pageNumber: page.page_index + 1,
+          textState: page.text_state }))
+      }
+      return text(JSON.stringify({ ok: true, result }, null, 2))
+    } catch (error) {
+      return fail(safeAccessibilityError(error))
+    } finally {
+      accessibilityInspectionsInFlight -= 1
     }
   }
 )

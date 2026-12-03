@@ -36,8 +36,10 @@ export function runJsonCommand<T extends { ok: boolean; error?: string }>(option
   timeoutMs?: number
   maxOutputBytes?: number
 }): Promise<T> {
-  const timeoutMs = options.timeoutMs ?? 5 * 60_000
-  const maxOutputBytes = options.maxOutputBytes ?? 16 * 1024 * 1024
+  const inspection = typeof options.command === 'object' && options.command !== null &&
+    'cmd' in options.command && options.command.cmd === 'inspect_pdf_accessibility'
+  const timeoutMs = options.timeoutMs ?? (inspection ? 30_000 : 5 * 60_000)
+  const maxOutputBytes = options.maxOutputBytes ?? (inspection ? 64 * 1024 : 16 * 1024 * 1024)
 
   return new Promise((resolve) => {
     const child = spawn(options.executable, options.args, {
@@ -56,19 +58,19 @@ export function runJsonCommand<T extends { ok: boolean; error?: string }>(option
       clearTimeout(timer)
       resolve(value)
     }
-    const fail = (error: string): void => finish({ ok: false, error } as T)
+    const fail = (error: string): void => finish({ ok: false, error: inspection ? 'ACCESSIBILITY_OPERATION_REFUSED' : error } as T)
     const capture = (kind: 'out' | 'err', data: Buffer): void => {
       outputBytes += data.length
       if (outputBytes > maxOutputBytes) {
-        child.kill()
+        child.kill(inspection ? 'SIGKILL' : undefined)
         return fail(`engine output exceeded ${Math.round(maxOutputBytes / 1024 / 1024)} MB`)
       }
       if (kind === 'out') out += data.toString('utf8')
-      else err += data.toString('utf8')
+      else if (!inspection) err += data.toString('utf8')
     }
 
     const timer = setTimeout(() => {
-      child.kill()
+      child.kill(inspection ? 'SIGKILL' : undefined)
       fail(`engine timed out after ${Math.round(timeoutMs / 1000)} seconds`)
     }, timeoutMs)
 
@@ -78,7 +80,15 @@ export function runJsonCommand<T extends { ok: boolean; error?: string }>(option
     child.on('close', () => {
       if (settled) return
       try {
-        const parsed = JSON.parse(out.trim()) as T & { warnings?: string }
+        const parsed = JSON.parse(out.trim()) as T & { warnings?: string; result?: unknown }
+        // Native diagnostics can embed strings from a PDF. This command publishes scalar signals only.
+        if (inspection) {
+          if (parsed.ok === true) finish({ ok: true, result: parsed.result } as unknown as T)
+          else if (parsed.error === 'ACCESSIBILITY_SOURCE_CHANGED')
+            finish({ ok: false, error: 'ACCESSIBILITY_SOURCE_CHANGED' } as T)
+          else fail('')
+          return
+        }
         // stderr used to be read only when stdout failed to parse, so a
         // dependency's loud, correct warning about data loss (pikepdf's
         // PageCopyWarning on dropped form fields) reached nobody for as long

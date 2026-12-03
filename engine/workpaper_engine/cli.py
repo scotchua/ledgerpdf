@@ -124,6 +124,9 @@ def handle(command: dict) -> dict:
     if cmd == "compare_pdf_range":
         from .compare_pages import compare_pdf_range
         return {"ok": True, "result": compare_pdf_range(command)}
+    if cmd == "inspect_pdf_accessibility":
+        from .accessibility_inspection import inspect_pdf_accessibility
+        return {"ok": True, "result": inspect_pdf_accessibility(command)}
     if cmd == "image_copy_targets":
         from .image_copy import image_copy_targets
         return {"ok": True, "result": image_copy_targets(command)}
@@ -207,15 +210,24 @@ def main() -> int:
     # context managers in binder.py and session_store.py clean up.
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    command = None
     try:
         command = _read_command()
         result = handle(command)
     except Exception as exc:  # noqa: BLE001 — protocol boundary
-        result = {
-            "ok": False,
-            "error": f"{type(exc).__name__}: {exc}",
-            "trace": traceback.format_exc(limit=8),
-        }
+        if isinstance(command, dict) and command.get("cmd") == "inspect_pdf_accessibility":
+            # Paths and parser diagnostics can contain document text. This
+            # inspection has a deliberately scalar-only public boundary.
+            from .accessibility_inspection import AccessibilitySourceChanged
+            result = {"ok": False, "error": (
+                "ACCESSIBILITY_SOURCE_CHANGED" if isinstance(exc, AccessibilitySourceChanged)
+                else "ACCESSIBILITY_OPERATION_REFUSED")}
+        else:
+            result = {
+                "ok": False,
+                "error": f"{type(exc).__name__}: {exc}",
+                "trace": traceback.format_exc(limit=8),
+            }
     _write_result(result)
     return 0 if result.get("ok") else 1
 

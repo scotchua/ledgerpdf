@@ -1430,6 +1430,16 @@ Note this does not change the *product's* local-only claim: the app still has no
 telemetry and reaches no network. What leaves the machine is whatever the agent
 you point at it chooses to send to its own model.
 
+## Inspect PDF accessibility
+
+Choose **Inspect PDF…** in the desktop file tools or **Inspect PDF accessibility…** in the touch Tools menu. Select a saved PDF to see four document signals and the first ten physical pages. Use **Next** and **Previous** to inspect the rest. The inspection reads the selected file locally and leaves the PDF and the open binder unchanged.
+
+The document signals describe a nonblank document-information title, a catalog language entry, the marked-content declaration, and the immediate children of the structure tree. The report displays the state of each entry. It does not read XMP titles or judge whether a title is descriptive, a language is correct, or tags express the reading order. W3C describes how authors and reviewers can check the title and language in context. [Document language](https://www.w3.org/WAI/WCAG21/Techniques/pdf/PDF16) · [Document title](https://www.w3.org/WAI/WCAG21/Techniques/pdf/PDF18)
+
+Each page reports whether its existing text layer yields extractable characters. An invisible OCR layer can yield text. Blank and image-only pages can both yield none. A failed or incomplete sample can appear as **Could not determine**. These observations help plan a manual review. They do not establish PDF/UA or WCAG conformance.
+
+Agents can call `inspect_pdf_accessibility` with a PDF in an approved folder. The default is ten pages, with a maximum of twenty per call. Pass the returned `sha256` as `expectedSha256` together with the returned `nextPageNumber` as `startPageNumber` to read the next window. The result contains scalar observations, page numbers and a revision fingerprint. File contents and metadata values stay local to the inspection.
+
 ## Viewer conformance
 
 Every annotation this tool writes is a **hand-authored appearance stream**. That
