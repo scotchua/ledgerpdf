@@ -118,6 +118,24 @@ struct LocalPDFVerifier {
         let legacyNamed = try LocalPDF.open(url: URL(fileURLWithPath: fixture.path + ".legacy-named.pdf"))
         precondition(legacyNamed.internalLinks(on: 0).map(\.targetAnchor) ==
                      [.xyz(left: 90, top: 520)], "legacy /Dests did not resolve")
+        let compressedLegacy = try LocalPDF.open(url: URL(fileURLWithPath:
+            fixture.path + ".compressed-legacy.pdf"))
+        precondition(compressedLegacy.pageCount == 4 && compressedLegacy.internalLinks(on: 0).isEmpty,
+                     "A hidden escaped-NUL object-stream name was misrouted to a C-string prefix")
+        let compressedExplicit = try LocalPDF.open(url: URL(fileURLWithPath:
+            fixture.path + ".compressed-explicit.pdf"))
+        precondition(compressedExplicit.pageCount == 4 &&
+                     compressedExplicit.internalLinks(on: 0).count == 2,
+                     "Object-stream PDF lost ordinary explicit links")
+        let compressedTree = try LocalPDF.open(url: URL(fileURLWithPath:
+            fixture.path + ".compressed-name-tree.pdf"))
+        precondition(compressedTree.internalLinks(on: 0).count == 1,
+                     "Object-stream PDF lost byte-string name-tree links")
+        do {
+            _ = try LocalPDF.open(url: URL(fileURLWithPath:
+                fixture.path + ".compressed-legacy-open.pdf"))
+            preconditionFailure("Ambiguous compressed legacy startup action was accepted")
+        } catch LocalPDFError.unsafePDFAction { /* expected */ }
 
         _ = try LocalPDF.open(url: URL(fileURLWithPath: fixture.path + ".open-array.pdf"))
         _ = try LocalPDF.open(url: URL(fileURLWithPath: fixture.path + ".open-goto.pdf"))

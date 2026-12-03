@@ -68,6 +68,10 @@ tapes that show their addends, and link a figure to the page that supports it.
 - **Make a scan searchable.** Choose a scanned page, review the words an
   on-device reader recognized, then save a separate PDF. The page image
   stays intact. LedgerPDF labels the searchable words as OCR estimates.
+- **Redact a PDF copy.** Draw a rectangle over an occurrence on a physical
+  page and inspect the preview. The new PDF contains only 144 dpi page
+  images, with that rectangle permanently blacked out. Other occurrences
+  of the same information stay visible.
 - **Fill a PDF form.** Enter text or check boxes across several pages of a
   saved form. Review the changes together and save one new interactive PDF.
 - **Agents work in the same binder.** Not a chat box bolted onto a GUI — an MCP

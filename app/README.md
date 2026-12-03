@@ -1171,7 +1171,7 @@ saved PDF, then use its page, printed row and highlighted bounds to identify the
 exact text. Choose **Replace text** to change it or **Remove text run** to
 delete that occurrence from the page. Preview shows the affected area before
 and after the change. The original text remains in the new file's edit history.
-Use a dedicated redaction workflow to remove confidential information.
+To remove the underlying text in a selected area, use **Redact a PDF copy**.
 Saving creates a new file. Scanned text, signed or tagged
 PDFs, forms and unsupported fonts or text layouts are outside this first version.
 The agent can use `edit_copy_targets`, `edit_copy_preview`, `edit_copy_apply`
@@ -1186,7 +1186,7 @@ proportions, and check the before and after previews. Saving creates a separate
 PDF. Other occurrences keep their original image. Masks, transparency, optional
 layers, and images nested inside a form object are outside this tool's scope.
 Review any calculator evidence on the changed page before linking it again.
-Use a dedicated redaction tool to remove confidential content throughout a file.
+Use **Redact a PDF copy** to mask a selected area in a separate image-only PDF.
 
 Agents can use `image_copy_targets`, `image_copy_preview`, and `image_copy_apply`
 with file access to the source PDF and the replacement PNG. The preview returns
@@ -1229,6 +1229,32 @@ the new edges remain in the PDF and can still be recovered.
 The corresponding agent tools are `crop_page_info`, `crop_page_preview` and
 `crop_page_apply`. They return physical dimensions, native page boxes and the
 chosen margins. The agent's preview contains no page image.
+
+**Redact a PDF copy** is available in the desktop and touch tools. Choose a
+saved PDF and physical page, then drag across the page or enter the four
+edges as percentages from its top left. Inspect the black rectangle in
+the preview and choose a new filename. Only that occurrence is covered.
+The preview fits the page within 1,200 pixels. Inspect the saved copy at
+full zoom for edges, faint ink and repeated information outside the mask.
+
+The copy contains one 144 dpi image per visible page. The black pixels replace
+the selected area before the images are written. All pages lose selectable
+text, accessibility structure, links, bookmarks, page labels and editable
+annotations. Supported visible annotations become part of the image. The
+source stays intact. The tool accepts ordinary PDFs up to 128 MiB and 30
+pages, with a limit of 8 million rendered pixels per page and 64 million
+across the document. Signed, encrypted, tagged, layered and interactive
+PDFs, private working binders and PDFs carrying LedgerPDF edit history are
+outside this workflow.
+
+Page and pixel limits bound the generated images. A separate PDF process
+handles source decoding with a time limit. Complex source images can
+require additional working memory.
+
+Agents use `redaction_copy_info`, `redaction_copy_preview` and
+`redaction_copy_apply`. They receive dimensions and the exact pixel mask.
+Apply requires the same source revision, physical page, rectangle and preview
+ID. Standalone folder access must cover the input and the new destination.
 
 **Make searchable copy** adds a searchable text layer to one scanned page
 of a saved PDF. Choose the physical page, then compare the recognized words,

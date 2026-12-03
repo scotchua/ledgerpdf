@@ -6,6 +6,8 @@ import sys
 import pikepdf
 from pikepdf import Array, Dictionary, Name
 from reportlab.pdfgen.canvas import Canvas
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "engine"))
 from workpaper_engine.page_labels import write_page_labels
 
 folder = Path(sys.argv[1])

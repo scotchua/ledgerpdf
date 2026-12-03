@@ -160,6 +160,15 @@ checks. The agent receives the logical label, page dimensions, old and new
 crop boxes, and margins in points. A recipient of the cropped file also
 receives the content outside the visible box.
 
+Redaction renders the visible pages locally. LedgerPDF replaces the selected
+rectangle with black pixels before encoding the new page images, then reopens
+the PDF and checks its structure, pixel contents and absence of native text.
+Only these final page images go into the copy. Content visible elsewhere
+remains readable. The desktop shows the original and masked page previews.
+Authorized agents receive source page labels, geometry, revision hashes
+and the mask, and can create a new PDF within their standalone folder grants.
+The source file and its unredacted contents still exist at their original path.
+
 For a searchable scan copy, recognition runs on the device. An authorized
 agent receives estimated words, word rectangles, confidence and page labels
 for its selected page. These can contain the full contents of the scan.

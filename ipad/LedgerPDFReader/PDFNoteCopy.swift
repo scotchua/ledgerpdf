@@ -725,6 +725,81 @@ private extension Array where Element == UInt8 {
 }
 
 enum PDFNoteCopy {
+    /// CoreGraphics returns PDF names through NUL-terminated C pointers. Only
+    /// permit the legacy /Dests name-key lookup when the exact opened bytes
+    /// have a single, physically verifiable classic xref table. An xref stream
+    /// or incremental revision could hide `#00` in a compressed object, so a
+    /// raw byte search alone is insufficient. This is deliberately separate
+    /// from note eligibility: reading ordinary newer PDFs remains available.
+    static func hasSafeClassicNameLookup(snapshot: Data) -> Bool {
+        let bytes = [UInt8](snapshot)
+        guard bytes.count >= 32, bytes.count <= 128 * 1024 * 1024,
+              bytes.starts(with: Array("%PDF-".utf8)),
+              snapshot.range(of: Data("#00".utf8)) == nil else { return false }
+        do {
+            let marker = Array("startxref".utf8)
+            let lower = max(0, bytes.count - 4096)
+            var start: Int?
+            for offset in stride(from: bytes.count - marker.count, through: lower, by: -1) {
+                if Array(bytes[offset..<(offset + marker.count)]) == marker {
+                    start = offset + marker.count
+                    break
+                }
+            }
+            guard let start,
+                  snapshot.range(of: Data(marker))?.lowerBound == start - marker.count else {
+                return false // more than one revision or an ambiguous raw marker
+            }
+            var trailerCursor = PDFCursor(bytes, position: start)
+            guard let xrefOffset = Int(try trailerCursor.word()),
+                  xrefOffset > 0 && xrefOffset < start else { return false }
+            var cursor = PDFCursor(bytes, position: xrefOffset)
+            try cursor.expect("xref")
+            var seen: Set<Int> = []
+            var entries: [(Int, Int, Int)] = []
+            var objectZeroIsFree = false
+            while true {
+                let head = try cursor.word()
+                if head == "trailer" { break }
+                guard let first = Int(head), let count = Int(try cursor.word()),
+                      first >= 0 && first < 20_000, count > 0,
+                      count <= 20_000 - first else { return false }
+                for number in first..<(first + count) {
+                    guard let offset = Int(try cursor.word()),
+                          let generation = Int(try cursor.word()),
+                          generation >= 0 && generation <= 65_535,
+                          seen.insert(number).inserted else { return false }
+                    let state = try cursor.word()
+                    guard state == "n" || state == "f" else { return false }
+                    if number == 0 {
+                        guard state == "f" && generation == 65_535 else { return false }
+                        objectZeroIsFree = true
+                    }
+                    if state == "n" {
+                        guard number > 0 && offset > 0 && offset < xrefOffset else { return false }
+                        entries.append((number, generation, offset))
+                    }
+                }
+            }
+            let trailer = try cursor.dictionary()
+            guard objectZeroIsFree, !entries.isEmpty,
+                  trailer["/Prev"] == nil, trailer["/XRefStm"] == nil,
+                  trailer["/Encrypt"] == nil,
+                  let sizeSpan = trailer["/Size"],
+                  let size = Int(String(decoding: bytes[sizeSpan.start..<sizeSpan.end], as: UTF8.self)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)),
+                  size >= 2 && size <= 20_000,
+                  seen.allSatisfy({ $0 < size }), trailer["/Root"] != nil else { return false }
+            for (number, generation, offset) in entries {
+                var header = PDFCursor(bytes, position: offset)
+                guard try Int(header.word()) == number,
+                      try Int(header.word()) == generation,
+                      try header.word() == "obj" else { return false }
+            }
+            return true
+        } catch { return false }
+    }
+
     static let iconSize: CGFloat = 24
 
     static func checkEligibility(snapshot: Data) -> PDFNoteCopyEligibility {
