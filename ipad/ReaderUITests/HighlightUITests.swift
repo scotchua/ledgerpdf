@@ -32,12 +32,20 @@ final class HighlightUITests: XCTestCase {
     private func replaceFilename(_ filename: String, in app: XCUIApplication) {
         let field = app.textFields["reader.highlight.filename"]
         XCTAssertTrue(field.waitForExistence(timeout: 10), app.debugDescription)
+        // The iPad simulator exposes neither Command-A nor Select All in this
+        // field. Move the caret to the end with the physical End key, clear
+        // in a separate event, and confirm it is empty before typing.
+        let old = field.value as? String ?? ""
+        XCTAssertFalse(old.isEmpty)
         field.tap()
-        XCTAssertTrue(field.exists, app.debugDescription)
-        // The caret position after a tap is not stable on iPad. Select the
-        // complete existing name before typing, then wait for accessibility's
-        // value to reflect the full edit before the Save action.
-        field.typeKey("a", modifierFlags: .command)
+        field.typeText(XCUIKeyboardKey.end.rawValue)
+        field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue,
+                              count: old.utf16.count + 2))
+        let cleared = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "value == %@ OR value == %@", "", "New PDF filename"),
+            object: field)
+        XCTAssertEqual(XCTWaiter.wait(for: [cleared], timeout: 8), .completed,
+                       "Filename did not clear: \(field.value ?? "nil")")
         field.typeText(filename)
         let updated = XCTNSPredicateExpectation(
             predicate: NSPredicate(format: "value == %@", filename), object: field)
