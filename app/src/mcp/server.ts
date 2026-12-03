@@ -49,7 +49,8 @@ import path from 'node:path'
 import { isPathInsideRoot, readAgentRootsSync } from '../shared/agent-roots'
 import { z } from 'zod'
 import { runEngine } from './engine'
-import { applySchema, editCopyIdSchema, editCopySuccess, pageNumberSchema, publicApply, publicPreview,
+import { applySchema, editCopyIdSchema, editCopyOperationSchema, editCopySuccess,
+  pageNumberSchema, publicApply, publicPreview,
   publicTargets, restoreSchema, sha256Schema } from './edit-copy'
 import { imageApplySchema, imagePreviewSchema, imageTargetsSchema,
   publicImageApply, publicImagePreview, publicImageTargets } from './image-copy'
@@ -609,7 +610,18 @@ registerTool(
 // These operations edit an explicit source PDF into a NEW file. They never
 // change the working binder or silently write into a live reviewer's window.
 const editCopyPathSchema = z.string().min(1).max(4096)
-const editCopyReplacementSchema = z.string().min(1).max(2000)
+const editCopyReplacementSchema = z.string().min(1).max(160)
+  .refine((value) => value === value.trim() && value.trim().length > 0)
+const editCopyMode = (operation: 'replace' | 'remove' | undefined,
+  replacement: string | undefined): 'replace' | 'remove' => {
+  const mode = operation ?? 'replace'
+  if (mode === 'remove' ? replacement !== undefined : replacement === undefined) {
+    throw new Error(mode === 'remove'
+      ? 'Remove takes no replacement text. Omit the replacement field.'
+      : 'Replace requires nonblank replacement text.')
+  }
+  return mode
+}
 const MAX_FORM_SOURCE_BYTES = 128 * 1024 * 1024
 const assertFormSourceSize = (size: number): void => {
   if (!Number.isSafeInteger(size) || size < 0 || size > MAX_FORM_SOURCE_BYTES) {
@@ -814,23 +826,39 @@ registerTool(
 registerTool(
   'edit_copy_preview',
   {
-    title: 'Preview one exact PDF text replacement',
-    description: 'Preview replacing one selected native text run on a 1-based PDF page. Requires the source SHA-256 and opaque target id from edit_copy_targets. Returns before/after text, bounds, affected link count and an engine preview id; preview images are omitted from MCP text. No file or binder is changed.',
+    title: 'Preview one exact PDF text edit',
+    description: 'Preview replacing or removing one selected native text run on a 1-based PDF page. Omit operation for backward-compatible replacement; Remove takes no replacement field. Requires the source SHA-256 and opaque target id. Returns before/after text, bounds, affected link count and exact preview id; preview images are omitted. Removed words remain in edit history, so this is unsuitable for confidential redaction. No file or binder is changed.',
     inputSchema: {
       path: editCopyPathSchema,
       pageNumber: pageNumberSchema,
       targetId: editCopyIdSchema,
       expectedSha256: sha256Schema,
-      replacement: editCopyReplacementSchema
+      operation: editCopyOperationSchema.optional(),
+      replacement: editCopyReplacementSchema.optional()
     }
   },
-  async ({ path: p, pageNumber, targetId, expectedSha256, replacement }) => {
+  async ({ path: p, pageNumber, targetId, expectedSha256, operation, replacement }) => {
     try {
+      const mode = editCopyMode(operation, replacement)
       const source = resolveEditCopyPdf(p, 'previewing a PDF edit')
+      const sourceInfo = statSync(source)
+      const expected = expectedSha256.toLowerCase()
+      if (sha256FileSync(source) !== expected) return fail('Source changed since target selection.')
       const res = await runEngine({ cmd: 'edit_copy_preview', path: source,
-        pageIndex: pageNumber - 1, targetId, expectedSha256: expectedSha256.toLowerCase(), replacement })
+        pageIndex: pageNumber - 1, targetId, expectedSha256: expected, operation: mode,
+        ...(mode === 'replace' ? { replacement } : {}) })
       if (!res.ok) return fail(`edit-copy preview failed: ${res.error}`)
-      return text(JSON.stringify({ ok: true, result: publicPreview(res.result) }, null, 2))
+      const parsed = publicPreview(res.result) as { sha256: string; pageIndex: number;
+        targetId: string; after: string; operation: string }
+      if (parsed.sha256 !== expected || parsed.pageIndex !== pageNumber - 1 ||
+          parsed.targetId !== targetId || parsed.operation !== mode ||
+          parsed.after !== (mode === 'remove' ? '' : replacement) ||
+          resolveEditCopyPdf(p, 'previewing a PDF edit') !== source ||
+          !sameEditCopyFile(source, sourceInfo.dev, sourceInfo.ino) ||
+          sha256FileSync(source) !== expected) {
+        return fail('Source or edit operation changed during preview. List targets again.')
+      }
+      return text(JSON.stringify({ ok: true, result: parsed }, null, 2))
     } catch (error) {
       return fail(String((error as Error).message ?? error))
     }
@@ -840,22 +868,24 @@ registerTool(
 registerTool(
   'edit_copy_apply',
   {
-    title: 'Create a new PDF copy with a confirmed text replacement',
-    description: 'Apply an exact preview to a new, absent PDF path. Requires the source SHA-256, target id and preview id. Never overwrites a file or changes the open binder; unavailable during live access. The resulting PDF records agent attribution and reports any evidence links needing review.',
+    title: 'Create a new PDF copy with a confirmed text edit',
+    description: 'Apply the exact Replace or Remove preview to a new, absent PDF path. Omit operation for backward-compatible replacement; Remove takes no replacement field. Requires source SHA-256, target id and preview id. Never overwrites a file or changes the open binder; unavailable during live access. Removed words remain in PDF edit history, so this is unsuitable for confidential redaction. The copy records agent attribution and reports evidence links needing review.',
     inputSchema: {
       path: editCopyPathSchema,
       pageNumber: pageNumberSchema,
       targetId: editCopyIdSchema,
       expectedSha256: sha256Schema,
-      replacement: editCopyReplacementSchema,
+      operation: editCopyOperationSchema.optional(),
+      replacement: editCopyReplacementSchema.optional(),
       previewId: editCopyIdSchema,
       output: editCopyPathSchema
     }
   },
-  async ({ path: p, pageNumber, targetId, expectedSha256, replacement, previewId, output }) => {
+  async ({ path: p, pageNumber, targetId, expectedSha256, operation, replacement, previewId, output }) => {
     if (owner) return fail(editCopyLiveRefusal)
     let cleaned = true
     try {
+      const mode = editCopyMode(operation, replacement)
       const source = resolveEditCopyPdf(p, 'reading a PDF for edit-copy')
       const destination = resolveNewEditCopyPdf(output, source)
       const sourceInfo = statSync(source)
@@ -866,11 +896,17 @@ registerTool(
       let publicResult: unknown
       try {
         const res = await runEngine({ cmd: 'edit_copy_apply', path: source,
-          pageIndex: pageNumber - 1, targetId, expectedSha256: expected, replacement,
+          pageIndex: pageNumber - 1, targetId, expectedSha256: expected, operation: mode,
+          ...(mode === 'replace' ? { replacement } : {}),
           previewId, output: stage.file, actor: 'agent' })
         if (!res.ok) throw new Error(`edit-copy apply failed: ${res.error}`)
         const prepared = applySchema.parse(res.result)
-        if (prepared.output !== stage.file) throw new Error('Engine returned a different staged PDF path')
+        if (prepared.output !== stage.file || prepared.sha256 !== expected ||
+            prepared.pageIndex !== pageNumber - 1 || prepared.targetId !== targetId ||
+            prepared.previewId !== previewId ||
+            prepared.after !== (mode === 'remove' ? '' : replacement)) {
+          throw new Error('Engine returned a different edit operation, source, target or preview')
+        }
         publicResult = publicApply({ ...prepared, output: destination })
         const liveSnapshot = await assertNoActiveLiveEndpoint()
         publishEditCopyStage(stage, destination, prepared.outputSha256, () => {

@@ -52,6 +52,73 @@ def _pixels(path: Path, index: int) -> bytes:
         return doc[index].render(scale=2).to_pil().convert("RGB").tobytes()
 
 
+def test_remove_exact_duplicate_in_separate_copy_and_reject_implicit_delete(tmp_path):
+    source, output = tmp_path / "source.pdf", tmp_path / "removed.pdf"
+    _source(source)
+    original = source.read_bytes()
+    listing = edit_copy_targets({"path": str(source), "pageIndex": 0})
+    target = _amount_target(listing, "February")
+    request = {"path": str(source), "pageIndex": 0, "expectedSha256": listing["sha256"],
+               "targetId": target["id"]}
+    for invalid in ({}, {"replacement": ""}, {"operation": "remove", "replacement": "9"},
+                    {"operation": "remove", "replacement": ""}, {"operation": "discard"}):
+        with pytest.raises(ValueError):
+            edit_copy_preview({**request, **invalid})
+    preview = edit_copy_preview({**request, "operation": "remove"})
+    assert preview["before"] == "8,175.00" and preview["after"] == ""
+    assert preview["beforeImage"] != preview["afterImage"]
+    replace = edit_copy_preview({**request, "replacement": "85"})
+    with pytest.raises(ValueError, match="preview changed"):
+        edit_copy_apply({**request, "operation": "remove", "previewId": replace["previewId"],
+                         "output": str(output)})
+    assert not output.exists()
+    edit_copy_apply({**request, "operation": "remove", "previewId": preview["previewId"],
+                     "output": str(output), "actor": "agent"})
+    assert source.read_bytes() == original and _pixels(source, 1) == _pixels(output, 1)
+    after = edit_copy_targets({"path": str(output), "pageIndex": 0})
+    assert _amount_target(after, "January")["rect"] == _amount_target(listing, "January")["rect"]
+    assert [t["text"] for t in after["targets"]].count("8,175.00") == 1
+    assert after["provenance"]["before"] == "8,175.00" and after["provenance"]["after"] == ""
+    assert after["provenance"]["actor"] == "agent"
+    if shutil.which("pdftotext"):
+        text = subprocess.check_output(["pdftotext", str(output), "-"]).decode()
+        assert text.count("8,175.00") == 1 and "February receipt" in text
+
+
+def test_remove_only_text_from_page(tmp_path):
+    source, output = tmp_path / "source.pdf", tmp_path / "output.pdf"
+    canvas = Canvas(str(source), invariant=1)
+    canvas.drawString(180, 630, "Remove this one line")
+    canvas.save()
+    listing = edit_copy_targets({"path": str(source), "pageIndex": 0})
+    request = {"path": str(source), "pageIndex": 0, "expectedSha256": listing["sha256"],
+               "targetId": listing["targets"][0]["id"], "operation": "remove"}
+    preview = edit_copy_preview(request)
+    edit_copy_apply({**request, "previewId": preview["previewId"], "output": str(output)})
+    assert not _words(output, 0).strip()
+
+
+def test_remove_last_text_preserves_artwork_beneath_it(tmp_path):
+    source, output = tmp_path / "source.pdf", tmp_path / "output.pdf"
+    canvas = Canvas(str(source), pagesize=(400, 400), invariant=1)
+    canvas.setFillColorRGB(0, 0.5, 0.75)
+    canvas.rect(60, 155, 195, 45, stroke=0, fill=1)
+    canvas.setFillColorRGB(0, 0, 0)
+    canvas.drawString(75, 175, "Word printed on the logo")
+    canvas.save()
+    listing = edit_copy_targets({"path": str(source), "pageIndex": 0})
+    cmd = {"path": str(source), "pageIndex": 0, "expectedSha256": listing["sha256"],
+           "targetId": listing["targets"][0]["id"], "operation": "remove"}
+    preview = edit_copy_preview(cmd)
+    edit_copy_apply({**cmd, "previewId": preview["previewId"], "output": str(output)})
+    with pdfium.PdfDocument(output) as pdf:
+        page = pdf[0]
+        assert len(list(page.get_objects())) == 1 and not _words(output, 0).strip()
+        image = page.render(scale=1).to_pil().convert("RGB")
+        assert len(image.crop((75, 215, 190, 232)).getcolors()) == 1
+        assert image.getpixel((90, 222))[2] > 170 and image.getpixel((90, 222))[0] < 20
+
+
 def test_duplicate_rows_rotated_page_preview_apply_restore_and_exclusive_output(tmp_path):
     source = tmp_path / "source.pdf"
     output = tmp_path / "edited.pdf"
@@ -121,7 +188,8 @@ def test_duplicate_rows_rotated_page_preview_apply_restore_and_exclusive_output(
             assert before_image.convert("RGB").tobytes() == after_image.convert("RGB").tobytes()
 
 
-def test_editable_binder_keeps_record_and_only_removes_its_stale_evidence_link(tmp_path):
+@pytest.mark.parametrize("change", [{"replacement": "8,275.00"}, {"operation": "remove"}])
+def test_editable_binder_keeps_record_and_only_removes_its_stale_evidence_link(tmp_path, change):
     original = tmp_path / "unbound.pdf"
     binder = tmp_path / "binder.pdf"
     output = tmp_path / "edited-binder.pdf"
@@ -148,7 +216,7 @@ def test_editable_binder_keeps_record_and_only_removes_its_stale_evidence_link(t
     listing = edit_copy_targets({"path": str(binder), "pageIndex": 0})
     target = _amount_target(listing, "February")
     spec = {"path": str(binder), "pageIndex": 0, "targetId": target["id"],
-            "expectedSha256": listing["sha256"], "replacement": "8,275.00"}
+            "expectedSha256": listing["sha256"], **change}
     preview = edit_copy_preview(spec)
     assert preview["affectedLinks"] == 2  # One logical link had no external PDF annotation.
     edit_copy_apply({**spec, "previewId": preview["previewId"], "output": str(output)})

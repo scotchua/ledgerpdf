@@ -27,6 +27,8 @@ const access = isolatedAgentAccess(path.join(root, 'agent-profile'), [root])
 const source = path.join(root, 'duplicate-amounts.pdf')
 const changed = path.join(root, 'edited-copy.pdf')
 const restored = path.join(root, 'restored-copy.pdf')
+const removed = path.join(root, 'removed-copy.pdf')
+const restoredRemoved = path.join(root, 'restored-removed-copy.pdf')
 const liveEndpoint = path.join(root, 'live-endpoint.json')
 const delayedEngine = path.join(root, 'delayed-engine.py')
 
@@ -166,6 +168,59 @@ sys.exit(reply.returncode)
     replacement: '8,275.00' })
   assert.equal(januaryPreview.before, '8,175.00')
   assert.equal(januaryPreview.after, '8,275.00')
+
+  const removal = { path: source, pageNumber: 1, targetId: february.id,
+    expectedSha256: originalSha, operation: 'remove' }
+  await denied('edit_copy_preview', { ...removal, replacement: '8,275.00' },
+    'remove with replacement text')
+  await denied('edit_copy_preview', { ...removal, operation: 'replace' },
+    'replace without replacement text')
+  await denied('edit_copy_preview', { ...removal, operation: undefined },
+    'omitted operation without replacement text')
+  const removalPreview = await success('edit_copy_preview', removal)
+  assert.equal(removalPreview.operation, 'remove')
+  assert.equal(removalPreview.sha256, originalSha)
+  assert.equal(removalPreview.targetId, february.id)
+  assert.equal(removalPreview.before, '8,175.00')
+  assert.equal(removalPreview.after, '')
+  assert.deepEqual(removalPreview.rect, february.rect)
+  assert.match(removalPreview.removalNotice, /not confidential redaction/i)
+  assert.match(removalPreview.removalNotice, /edit history/i)
+  assert.notEqual(removalPreview.previewId, preview.previewId,
+    'replace and remove received the same preview token')
+  const removeApply = { ...removal, previewId: removalPreview.previewId, output: removed }
+  await denied('edit_copy_apply', { ...removeApply, operation: 'replace',
+    replacement: '8,275.00' }, 'remove token used for replacement')
+  await denied('edit_copy_apply', { ...removeApply, previewId: preview.previewId },
+    'replace token used for removal')
+  await denied('edit_copy_apply', { ...removeApply, replacement: '8,275.00' },
+    'remove apply with replacement')
+  assert(!existsSync(removed), 'mismatched remove plan created an output')
+  const removedResult = await success('edit_copy_apply', removeApply)
+  assert.equal(removedResult.operation, 'remove')
+  assert.equal(removedResult.previewId, removalPreview.previewId)
+  assert.equal(removedResult.sha256, originalSha)
+  assert.equal(removedResult.output, realpathSync(removed))
+  assert.equal(removedResult.outputSha256, hash(removed))
+  assert.equal(removedResult.before, '8,175.00')
+  assert.equal(removedResult.after, '')
+  assert.match(removedResult.removalNotice, /not confidential redaction/i)
+  const removedTargets = await success('edit_copy_targets', { path: removed, pageNumber: 1 })
+  assert.equal(removedTargets.parentSha256, originalSha)
+  assert.equal(removedTargets.targets.filter((target) => target.text === '8,175.00').length, 1,
+    'removal withdrew more than the selected duplicate')
+  assert(removedTargets.targets.some((target) => target.row?.includes('January invoice 8,175.00')))
+  const textCheck = spawnSync(PY, ['-c',
+    "import pypdfium2 as p, pikepdf, sys; from workpaper_engine.edit_copy import read_edit_provenance; d=p.PdfDocument(sys.argv[1]); s=d[0].get_textpage().get_text_range(); assert s.count('8,175.00') == 1; assert 'January invoice' in s; assert 'February receipt' in s; pdf=pikepdf.open(sys.argv[1]); record=read_edit_provenance(pdf); assert record['before'] == '8,175.00' and record['after'] == '' and record['actor'] == 'agent'; pdf.close()",
+    removed], { cwd: ENGINE, encoding: 'utf8' })
+  assert.equal(textCheck.status, 0, textCheck.stderr)
+  const restoredRemoval = await success('edit_copy_restore', { path: removed,
+    expectedSha256: hash(removed), originalPath: source, output: restoredRemoved })
+  assert.equal(restoredRemoval.parentSha256, originalSha)
+  assert.equal(restoredRemoval.outputSha256, originalSha)
+  assert(readFileSync(restoredRemoved).equals(sourceBytes),
+    'removal restore was not byte-identical to the parent')
+  assert(readFileSync(source).equals(sourceBytes), 'removal modified the source PDF')
 
   const staleSource = path.join(root, 'stale-source.pdf')
   copyFileSync(source, staleSource)

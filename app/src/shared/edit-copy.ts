@@ -18,12 +18,11 @@ export interface EditCopyTargets {
   parentSha256?: string
 }
 
-export interface EditCopyEdit {
+export type EditCopyEdit = {
   expectedSha256: string
   pageIndex: number
   targetId: string
-  replacement: string
-}
+} & ({ operation?: 'replace'; replacement: string } | { operation: 'remove'; replacement?: never })
 
 export interface EditCopyPreview {
   sha256: string

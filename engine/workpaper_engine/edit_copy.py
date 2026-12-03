@@ -332,6 +332,13 @@ def edit_copy_targets(command: dict) -> dict:
 
 
 def _replacement(command: dict) -> str:
+    operation = command.get("operation", "replace")
+    if operation == "remove":
+        if "replacement" in command:
+            raise ValueError("Remove takes only a selected text target, without replacement text.")
+        return ""
+    if operation != "replace":
+        raise ValueError("Choose Replace or Remove for this text edit.")
     value = command.get("replacement")
     if (not isinstance(value, str) or not 1 <= len(value) <= MAX_REPLACEMENT or
             value != value.strip() or any(ord(c) > 0xFFFF or
@@ -548,21 +555,28 @@ def _effective_resources(page_obj):
     return None
 
 
+def _render_open_page(page) -> Image.Image:
+    width, height = page.get_size()
+    if not 0 < width <= 4000 or not 0 < height <= 4000:
+        raise ValueError("This page geometry is outside the supported edit range.")
+    return page.render(scale=min(2.0, 1400 / max(width, height))).to_pil().convert("RGB")
+
+
 def _render_page(data: bytes, index: int) -> Image.Image:
     with pdfium.PdfDocument(data) as doc:
-        page = doc[index]
-        width, height = page.get_size()
-        if not 0 < width <= 4000 or not 0 < height <= 4000:
-            raise ValueError("This page geometry is outside the supported edit range.")
-        return page.render(scale=min(2.0, 1400 / max(width, height))).to_pil().convert("RGB")
+        return _render_open_page(doc[index])
 
 
 def _verify_render_region(source: bytes, final: bytes, index: int,
-                          before_rect: list[float], after_rect: list[float]) -> None:
+                          before_rect: list[float], after_rect: list[float],
+                          expected_render: Image.Image | None = None) -> None:
     before = _render_page(source, index)
     after = _render_page(final, index)
     if before.size != after.size:
         raise ValueError("The edited page changed its rendered dimensions.")
+    if expected_render is not None and (expected_render.size != after.size or
+            ImageChops.difference(expected_render, after).getbbox() is not None):
+        raise ValueError("The saved page does not match the drawing with only the selected text removed.")
     delta = ImageChops.difference(before, after).getbbox()
     if delta is None:
         raise ValueError("The replacement did not visibly change the page.")
@@ -593,6 +607,20 @@ def _verify_final_text(source: bytes, final: bytes, index: int,
                        before: str, after: str, after_rect: list[float]) -> None:
     original = _final_text_objects(source, index)
     saved = _final_text_objects(final, index)
+    if not after:
+        # PDFium enumerates top-level text objects in paint order. A removal
+        # must leave the other runs, including duplicate text, in place.
+        def close_rect(left, right):
+            return all(abs(a - b) <= .0001 for a, b in zip(left, right))
+        selected = [i for i, (value, rect) in enumerate(original)
+                    if value == " ".join(before.split()) and close_rect(rect, after_rect)]
+        if len(selected) != 1:
+            raise ValueError("Cannot identify one printed text run at the selected bounds.")
+        del original[selected[0]]
+        if len(original) != len(saved) or any(a != b or not close_rect(ar, br)
+                                               for (a, ar), (b, br) in zip(original, saved)):
+            raise ValueError("Text removal changed another printed run or its position.")
+        return
     counts = Counter(value for value, _ in original)
     old = " ".join(before.split())
     new = " ".join(after.split())
@@ -608,7 +636,8 @@ def _verify_final_text(source: bytes, final: bytes, index: int,
 
 
 def _finish_pdf(source: bytes, changed: bytes, index: int, bounds,
-                before_rect: list[float], after_rect: list[float], record: dict) -> tuple[bytes, int]:
+                before_rect: list[float], after_rect: list[float], record: dict,
+                *, empty_after_removal: bool, expected_render: Image.Image | None) -> tuple[bytes, int]:
     with pikepdf.open(BytesIO(source)) as output, pikepdf.open(BytesIO(changed)) as generated:
         if len(output.pages) != len(generated.pages) or _annotation_counts(output) != _annotation_counts(generated):
             raise ValueError("PDFium changed page or annotation structure; edit refused.")
@@ -620,11 +649,17 @@ def _finish_pdf(source: bytes, changed: bytes, index: int, bounds,
         # bookmarks, and opaque resources stay on the original pikepdf document.
         generated_page = output.copy_foreign(generated.pages[index].obj)
         original_page = output.pages[index].obj
-        original_page[Name("/Contents")] = generated_page[Name("/Contents")]
+        if "/Contents" in generated_page:
+            original_page[Name("/Contents")] = generated_page[Name("/Contents")]
+        elif empty_after_removal:
+            # PDFium omits Contents when the last drawing object is removed.
+            del original_page[Name("/Contents")]
+        else:
+            raise ValueError("PDFium did not provide the edited page content.")
         if Name("/Thumb") in original_page:
             del original_page[Name("/Thumb")]
         generated_resources = _effective_resources(generated_page)
-        if generated_resources is None:
+        if generated_resources is None and record["after"]:
             raise ValueError("PDFium did not provide the replacement page resources.")
         original_page[Name("/Resources")] = output.make_indirect(_merged_resources(
             _effective_resources(original_page), generated_resources))
@@ -652,7 +687,7 @@ def _finish_pdf(source: bytes, changed: bytes, index: int, bounds,
                 page_id = session["pages"][index].get("id")
                 if page_id in linked and page_id not in saved.get("changed_evidence_page_ids", []):
                     raise ValueError("The edited evidence page was not invalidated on reopen.")
-    _verify_render_region(source, data, index, before_rect, after_rect)
+    _verify_render_region(source, data, index, before_rect, after_rect, expected_render)
     _verify_final_text(source, data, index, record["before"], record["after"], after_rect)
     return data, affected
 
@@ -677,13 +712,15 @@ def _edit(command: dict, apply: bool) -> dict:
         old_bounds = selected.get_bounds()
         _assert_no_page_clipping(source, index)
         later_bounds = _later_paint_bounds(page, selected)
-        new_obj = _new_text_object(doc, selected, replacement)
+        new_obj = _new_text_object(doc, selected, replacement) if replacement else None
         textpage.close()
         textpage = None
         page.remove_obj(selected)
         selected.close()
-        page.insert_obj(new_obj)
-        new_bounds = new_obj.get_bounds()
+        new_bounds = old_bounds
+        if new_obj is not None:
+            page.insert_obj(new_obj)
+            new_bounds = new_obj.get_bounds()
         union = (min(old_bounds[0], new_bounds[0]), min(old_bounds[1], new_bounds[1]),
                  max(old_bounds[2], new_bounds[2]), max(old_bounds[3], new_bounds[3]))
         _assert_no_annotation_over_target(source, index, union)
@@ -699,10 +736,15 @@ def _edit(command: dict, apply: bool) -> dict:
         new_rect = _rect(geom, new_bounds)
         if any(not 0 <= v <= 1 for v in new_rect) or new_rect[0] >= new_rect[2] or new_rect[1] >= new_rect[3]:
             raise ValueError("Replacement would extend outside the visible page.")
-        new_pointer = ctypes.addressof(new_obj.raw.contents)
+        new_pointer = ctypes.addressof(new_obj.raw.contents) if new_obj is not None else None
         for other in page.get_objects(filter=[raw.FPDF_PAGEOBJ_TEXT], max_depth=1):
             if ctypes.addressof(other.raw.contents) != new_pointer and _intersects(other.get_bounds(), new_bounds):
-                raise ValueError("Replacement would overlap another printed text object.")
+                raise ValueError("The text edit would overlap another printed text object.")
+        # A crop around the edit cannot prove that a drawing underneath the
+        # letters survived. Render the actual remaining objects before saving
+        # and require the completed PDF to reproduce all of them.
+        empty_after_removal = not replacement and raw.FPDFPage_CountObjects(page) == 0
+        expected_render = _render_open_page(page) if not replacement else None
         page.gen_content()
         stream = BytesIO()
         doc.save(stream)
@@ -731,7 +773,8 @@ def _edit(command: dict, apply: bool) -> dict:
         expected[normalized(before)] -= 1
         if expected[normalized(before)] == 0:
             del expected[normalized(before)]
-        expected[normalized(replacement)] += 1
+        if replacement:
+            expected[normalized(replacement)] += 1
         if texts(edited_doc) != expected:
             raise ValueError("The saved PDF text did not match the requested single-object edit.")
     actor = command.get("actor", "user")
@@ -755,7 +798,8 @@ def _edit(command: dict, apply: bool) -> dict:
             record["pageId"] = page_id
             record["evidenceRevisions"] = next_evidence_revisions(
                 source_pdf, page_id, digest, target_id, record["editedAt"])
-    final, affected = _finish_pdf(source, changed, index, old_bounds, item["rect"], new_rect, record)
+    final, affected = _finish_pdf(source, changed, index, old_bounds, item["rect"], new_rect, record,
+                                  empty_after_removal=empty_after_removal, expected_render=expected_render)
     preview_id = sha256(json.dumps([digest, index, target_id, before, replacement, affected],
                                    separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
     if apply and command.get("previewId") != preview_id:
