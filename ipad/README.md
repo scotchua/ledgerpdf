@@ -24,6 +24,13 @@ zoom and reading position. Physical page entry remains available. The browser
 reports omitted pages when a viewer label disagrees with the saved label
 table, or when more than 5,000 physical pages would need to be scanned.
 
+**Reading ruler** places a horizontal guide across the page. Tap the ruler
+beside the original page label or press Shift-Command-R. Drag its yellow
+handle to the row you want to follow. The line stays at that height while
+you zoom or pan. VoiceOver can adjust the handle in small steps, and a
+focused handle responds to the Up and Down arrow keys. The ruler hides
+during note placement. Opening another PDF starts with the ruler off.
+
 **Find** searches the saved text layer offline. Press Command-F or tap the
 magnifying glass, enter a word or phrase, then select the result by physical
 page, original label and surrounding line. Previous and Next move among

@@ -26,6 +26,8 @@ struct ReaderView: View {
     @State private var fileName = ""
     @State private var currentPageIndex = 0
     @State private var pageEntry = "1"
+    @State private var rulerEnabled = false
+    @State private var rulerFraction: CGFloat = 0.5
     @State private var showingLabels = false
     @State private var showingComments = false
     @State private var pageLinksRequest: PageLinksRequest?
@@ -411,6 +413,11 @@ struct ReaderView: View {
             onPlaceNote: { pageIndex, point in placeNote(pageIndex: pageIndex, point: point) }
         )
         .accessibilityIdentifier("reader.canvas")
+        .overlay {
+            if rulerEnabled && !rulerSuspended {
+                ReaderRulerOverlay(fraction: $rulerFraction)
+            }
+        }
     }
 
     private var findPanel: some View {
@@ -435,6 +442,10 @@ struct ReaderView: View {
             .onChange(of: findQuery) { old, new in
                 if old != new { invalidateFind(clearWorker: false) }
             }
+    }
+
+    private var rulerSuspended: Bool {
+        noteArmed || noteChecking || showingNoteDraft || showingInk || highlightRequest != nil || opening
     }
 
     private var outlinePanel: some View {
@@ -684,6 +695,28 @@ struct ReaderView: View {
                         .lineLimit(2)
                         .accessibilityIdentifier("reader.pageLabel")
                     Button {
+                        pageEntryFocused = false
+                        rulerEnabled.toggle()
+                    } label: {
+                        Label("Reading ruler", systemImage: "ruler")
+                            .labelStyle(.iconOnly)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .overlay(alignment: .topTrailing) {
+                                if rulerEnabled {
+                                    Image(systemName: "checkmark.circle.fill").font(.caption).accessibilityHidden(true)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(rulerEnabled ? .accentColor : .secondary)
+                    .accessibilityLabel("Reading ruler")
+                    .accessibilityValue(rulerEnabled ? (rulerSuspended ? "On, paused" : "On") : "Off")
+                    .accessibilityAddTraits(rulerEnabled ? .isSelected : [])
+                    .disabled(rulerSuspended)
+                    .keyboardShortcut("r", modifiers: [.command, .shift])
+                    .accessibilityIdentifier("reader.ruler.toggle")
+                    Button {
                         guard !showingInk, !showingLabels, !showingComments, !showingImporter,
                               !showingNoteDraft, highlightRequest == nil, !outlineSheet else { return }
                         pageEntryFocused = false
@@ -796,6 +829,8 @@ struct ReaderView: View {
                         return
                     }
                     pdf = opened
+                    rulerEnabled = false
+                    rulerFraction = 0.5
                     invalidateFind(clearWorker: true)
                     invalidateOutline()
                     findQuery = ""

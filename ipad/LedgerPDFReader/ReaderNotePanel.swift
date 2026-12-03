@@ -32,11 +32,12 @@ struct ReaderNotePanel: View {
                 HStack {
                     Button { onCancel() } label: {
                         Text("Cancel")
-                            .frame(minWidth: 44, minHeight: 44)
+                            .padding(.horizontal, 16)
+                            .frame(minWidth: 80, minHeight: 48)
+                            .background(.quaternary, in: Capsule())
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.large)
+                    .buttonStyle(.plain)
                     .disabled(working)
                     .keyboardShortcut(.escape, modifiers: [])
                     .accessibilityIdentifier("reader.note.cancel")
