@@ -3078,7 +3078,7 @@ registerTool(
   {
     title: 'Read one calculator tape',
     description:
-      'Read up to 1,000 rows from one tape by stable tape ID. Returns operator, plain decimal operand, rounded running result, final total, footing expected total/tolerance/signed variance/status when present, and any outstanding footing exception ID. Linked rows report stable source page ID and availability; agent-appended rows carry addedBy:agent. Notes, source text and audit history are omitted. Does not write the user clipboard or change the binder. Find tape IDs with binder_annotations.',
+      'Read up to 1,000 rows from one tape by stable tape ID. Returns operator, plain decimal operand, rounded running result, final total, footing expected total/tolerance/signed variance/status when present, and any outstanding footing exception ID. A footing identifies whether its stated total was manually entered or linked to a verified printed occurrence, with availability for linked evidence. Linked addend rows report stable source page ID and availability; agent-appended rows carry addedBy:agent. Notes, source text and audit history are omitted. Does not write the user clipboard or change the binder. Find tape IDs with binder_annotations.',
     inputSchema: {
       tapeId: z.string().min(1).describe('Stable tp_* tape ID from binder_annotations')
     }
@@ -3103,6 +3103,11 @@ registerTool(
       total: exported.total,
       ...(footing ? {
         expectedTotal: (footing.expectedCents / 100).toFixed(2),
+        statedTotalSource: footing.statedSource ? 'linked' : 'manual',
+        ...(footing.statedSource ? {
+          statedSourcePageId: footing.statedSource.page,
+          statedSourceAvailable: tapeSourceAvailable(session, footing.statedSource)
+        } : {}),
         tolerance: (footing.toleranceCents / 100).toFixed(2),
         variance: `${varianceCents < 0 ? '-' : '+'}${(Math.abs(varianceCents) / 100).toFixed(2)}`,
         foots: Math.abs(varianceCents) <= footing.toleranceCents
@@ -4102,7 +4107,7 @@ registerTool(
   {
     title: 'Foot a column and check its total',
     description:
-      "Add a column of figures and check it against the stated total. The tape it leaves on the page IS the evidence — it shows every addend, so a reviewer can see what was added rather than take your word for the sum. Arithmetic is exact integer cents; never do it yourself. Ticks the total when it foots, notes and flags the page when it does not.",
+      "Add a column of figures and compare it with a stated total. `statedSource` selects one verified printed occurrence, distinct from every addend; `expectedTotal` must match it. Omit `statedSource` for an explicitly manual stated amount. The tape shows every addend, and a linked stated total prints its own clickable row when numeric variance is included. Arithmetic is exact integer cents; never do it yourself. A discrepancy remains an open finding until explicitly resolved, even if the page is later reviewed or its source removed.",
     inputSchema: {
       pageId: z.string(),
       label: z.string().describe('What is being footed, e.g. "Total expenses"'),
@@ -4110,7 +4115,11 @@ registerTool(
       sources: z.array(z.object({
         pageId: z.string(), hitId: z.string().regex(/^[a-f0-9]{64}$/),
         context: z.string().optional().describe('Unique row label for a repeated figure')
-      })).optional().describe('One printed occurrence from binder_find per amount. Omit only for a manual, unlinked tape.'),
+      })).optional().describe('One printed occurrence from binder_find per amount. Omit or pass [] for manually entered addends.'),
+      statedSource: z.object({
+        pageId: z.string(), hitId: z.string().regex(/^[a-f0-9]{64}$/),
+        context: z.string().optional().describe('Unique row label when the stated figure repeats')
+      }).optional().describe('Verified printed occurrence of the stated total from binder_find. Omit for a manually entered stated total.'),
       requestId: z.string().min(1).max(120).optional().describe('Reuse this ID when retrying the same footing.'),
       expectedTotal: z.string().describe('The stated total on the page'),
       nx: z.number().min(0).max(1).describe('Center of the tape; leave clear space around it for the footing stamp'),
@@ -4118,21 +4127,48 @@ registerTool(
       toleranceCents: z.number().int().nonnegative().optional()
     }
   },
-  async ({ pageId, label, amounts, expectedTotal, nx, ny, toleranceCents, sources, requestId }) => {
+  async ({ pageId, label, amounts, expectedTotal, nx, ny, toleranceCents, sources, statedSource, requestId }) => {
     if (!session.pages.some((p) => p.id === pageId)) return fail(`unknown page id: ${pageId}`)
     const read = readAmounts([...amounts, expectedTotal])
     if (typeof read === 'string') return fail(read)
     const stated = read.cents[read.cents.length - 1]
     const parts = read.cents.slice(0, -1)
-    const requestDigest = createHash('sha256').update(JSON.stringify([pageId, label, amounts, expectedTotal, nx, ny, toleranceCents ?? 0, sources])).digest('hex')
+    const addendSources = sources?.length ? sources : undefined
+    if (addendSources && addendSources.length !== parts.length) {
+      return fail('Choose one source occurrence for each addend, or omit addend sources for manual entries.')
+    }
+    const requestParts = [pageId, label, amounts, expectedTotal, nx, ny, toleranceCents ?? 0, addendSources]
+    // Historical manual request IDs retain their exact v12 digest. The new
+    // evidence identity participates only when a stated occurrence was chosen.
+    const requestDigest = createHash('sha256').update(JSON.stringify(
+      statedSource ? [...requestParts, statedSource] : requestParts)).digest('hex')
     const prior = requestId && session.tapes?.find((t) => t.footing?.requestId === requestId)
     if (prior) return prior.footing?.requestDigest === requestDigest
       ? text(`Already applied. Tape ${prior.id}.`)
       : fail('That request ID was already used for a different footing.')
+    const startSession = session
     let bound: TapeSource[] = []
-    if (sources) {
-      try { bound = await footingSources(sources, parts) }
-      catch (error) { return fail((error as Error).message) }
+    let boundStated: TapeSource | undefined
+    try {
+      if (statedSource && addendSources?.some((choice) => choice.pageId === statedSource.pageId &&
+        choice.hitId === statedSource.hitId)) {
+        return fail('The stated total cannot reuse an addend occurrence.')
+      }
+      const choices = [...(addendSources ?? []), ...(statedSource ? [statedSource] : [])]
+      if (choices.length) {
+        const verified = await footingSources(choices,
+          [...(addendSources ? parts : []), ...(statedSource ? [stated] : [])])
+        bound = addendSources ? verified.slice(0, addendSources.length) : []
+        boundStated = statedSource ? verified[verified.length - 1] : undefined
+      }
+      if (boundStated && bound.some((source) => samePrintedOccurrence(source, boundStated!))) {
+        return fail('The stated total cannot reuse an addend occurrence.')
+      }
+    } catch (error) { return fail((error as Error).message) }
+    if (session !== startSession) {
+      const now = requestId && session.tapes?.find((t) => t.footing?.requestId === requestId)
+      if (now && now.footing?.requestDigest === requestDigest) return text(`Already applied. Tape ${now.id}.`)
+      return fail('The binder changed during evidence verification. Retry the footing.')
     }
     const sum = parts.reduce((t, c) => t + c, 0)
     const diff = sum - stated
@@ -4141,6 +4177,7 @@ registerTool(
     const tapeDraft = { page: pageId, nx, ny,
       entries: parts.map((c, i) => ({ ...toTapeEntry(c / 100), ...(bound[i] ? { source: bound[i] } : {}) })),
       title: label.slice(0, 28), footing: { expectedCents: stated, toleranceCents: toleranceCents ?? 0,
+        ...(boundStated ? { statedSource: boundStated } : {}),
         ...(requestId ? { requestId, requestDigest } : {}) } }
     const dimensions = pageSize(session.pages.find((page) => page.id === pageId)!)
     const tapeHeight = tapeSize({ ...tapeDraft, id: '', created: '', author: '' }).h
@@ -4182,7 +4219,8 @@ registerTool(
 
     return text(
       `${foots ? 'FOOTS' : 'DOES NOT FOOT'} — ${label}\n` +
-        `  Tape ${tape.id}: ${sources ? 'source-linked' : 'manual amounts (unlinked)'}\n` +
+        `  Tape ${tape.id}: ${addendSources ? 'source-linked' : 'manual amounts (unlinked)'}; ` +
+        `stated total ${boundStated ? 'linked to printed evidence' : 'entered manually'}\n` +
         `  ${parts.length} line(s) add to ${formatCents(sum)}\n` +
         `  the page states ${formatCents(stated)}\n` +
         (foots

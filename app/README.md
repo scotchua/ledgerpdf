@@ -904,6 +904,15 @@ so nothing is embedded — same rule as the lettered stamps.
 
 ## Calculator tape (Phase 3)
 
+To foot a tape against the original PDF, open the tape, choose **Choose stated
+figure…**, and select the printed amount by page and row. **Foot tape** records
+the signed amount and its exact source. Typing over the selected amount
+switches to manual entry. On a checked tape, **View stated source** takes you
+back to the printed figure. **Back to tape** returns to the calculation.
+The agent can provide the same evidence through `binder_foot.statedSource`
+using an occurrence returned by `binder_find`. When numeric variance is
+included, the exported tape has a separate clickable stated-total row.
+
 `Tape` in the palette (or `C`), then click the page. A **10 Key panel** opens
 beside it with the tape's lines and a keypad.
 

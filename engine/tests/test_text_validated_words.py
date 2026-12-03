@@ -169,6 +169,34 @@ def test_numeric_ink_rejects_later_paint_faint_color_only_and_detached_signs(tmp
     assert {word["t"] for word in checked["words"] if any(c.isdigit() for c in word["t"])} == {"101.25", "(125.00)"}
 
 
+@pytest.mark.parametrize("rotation", [0, 90, 270])
+def test_validated_words_decline_split_sign_suffix_and_numeric_fragments(tmp_path, rotation):
+    path = tmp_path / "split-figures.pdf"
+    sheet = canvas.Canvas(str(path), pagesize=(400, 400), pageCompression=0)
+    sheet.setFont("Helvetica", 14)
+    sheet.drawString(40, 350, "123.00")
+    sheet.drawString(40 + sheet.stringWidth("123.00", "Helvetica", 14) + 7, 350, "4")
+    sheet.drawString(20, 310, "-$")
+    sheet.drawString(40, 310, "456.00")
+    sheet.drawString(40, 270, "789.00")
+    sheet.drawString(40 + sheet.stringWidth("789.00", "Helvetica", 14) + 10, 270, "DR.")
+    sheet.drawString(40, 230, "111.00")
+    sheet.drawString(230, 230, "222.00")
+    sheet.drawString(40, 190, "(125.00)")
+    sheet.save()
+    if rotation:
+        with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+            pdf.pages[0].Rotate = rotation
+            pdf.save(path)
+    raw = extract_text({"path": str(path), "pages": [0]})["pages"][0]["words"]
+    checked = extract_text({"path": str(path), "pages": [0],
+                            "validated_pdf_words": True})["pages"][0]["words"]
+    raw_figures = {word["t"] for word in raw}
+    allowed = {word["t"] for word in checked if any(char.isdigit() for char in word["t"])}
+    assert {"123.00", "4", "456.00", "789.00", "111.00", "222.00", "(125.00)"} <= raw_figures
+    assert allowed == {"111.00", "222.00", "(125.00)"}
+
+
 def test_annotation_cover_over_amount_is_not_linkable(tmp_path):
     path = tmp_path / "form-cover.pdf"
     sheet = canvas.Canvas(str(path), pagesize=(300, 200))
