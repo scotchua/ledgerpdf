@@ -4,6 +4,7 @@ import { applyRepagination, createRepaginationTemplate, parseRepaginationTemplat
   type RepaginationPreview, type RepaginationTemplate } from './repagination'
 import { ReviewCenter, type ReviewTab } from './components/ReviewCenter'
 import { BinderFindPanel } from './components/BinderFindPanel'
+import { ComparePagesWorkspace } from './components/ComparePagesWorkspace'
 import { binderFindHitKey, useBinderFind, type BinderFindHit } from './useBinderFind'
 import { resolveHandoffItem } from './handoff'
 import { filingSections, recordReviewerFiling } from './review-filing'
@@ -251,6 +252,7 @@ export default function App(): React.JSX.Element {
   const sourceJumpRequest = useRef(0)
   const [backToTapeSeq, setBackToTapeSeq] = useState(0)
   const [findOpen, setFindOpen] = useState(false)
+  const [compareOpen, setCompareOpen] = useState(false)
   const [findQuery, setFindQuery] = useState('')
   const [findOcr, setFindOcr] = useState(false)
   const [findFocusSeq, setFindFocusSeq] = useState(0)
@@ -890,7 +892,7 @@ export default function App(): React.JSX.Element {
   )
 
   const openFind = useCallback(() => {
-    if (!session.pages.length || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+    if (!session.pages.length || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen || compareOpen) return
     if (!findOpen) findReturnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
     setReviewOpen(false)
     setTouchToolsOpen(false)
@@ -898,7 +900,13 @@ export default function App(): React.JSX.Element {
     setTouchPagesOpen(false)
     setFindOpen(true)
     setFindFocusSeq((number) => number + 1)
-  }, [findOpen, session.pages.length, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
+  }, [findOpen, session.pages.length, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen, compareOpen])
+
+  const openCompare = useCallback(() => {
+    if (compareOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+    setTouchToolsOpen(false)
+    setCompareOpen(true)
+  }, [compareOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
 
   const closeFind = useCallback(() => {
     findValidationSeq.current += 1
@@ -2732,6 +2740,7 @@ export default function App(): React.JSX.Element {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
+      if (compareOpen) return
       const shortcut = e.metaKey || e.ctrlKey
       if (shortcut && e.key.toLowerCase() === 'f') {
         // Find is unavailable over a modal, including the brief interval
@@ -2908,6 +2917,7 @@ export default function App(): React.JSX.Element {
     reviewOpen,
     sendPreflightOpen,
     agentPanelOpen,
+    compareOpen,
     findOpen,
     openFind,
     closeFind,
@@ -3244,6 +3254,7 @@ export default function App(): React.JSX.Element {
         <button onClick={() => void openBinder()} title={`Open a binder  ${MOD}O`}>
           Open
         </button>
+        <button type="button" className="touch-compare-menu" onClick={openCompare}>Compare pages…</button>
         {/* One Save in the row. The send-out copy used to sit beside it as a
             second button, and both starting with "Save" made them read as two
             flavours of one action when they are two destinations — the second
@@ -3265,6 +3276,7 @@ export default function App(): React.JSX.Element {
         <div className="binder-review-bar">
           <button className="binder-find-trigger" type="button" onClick={openFind}
             title={`Find in binder  ${MOD}F`}>Find</button>
+          <button className="compare-trigger" type="button" onClick={openCompare}>Compare pages…</button>
           <button
             className={openReviewCount ? 'has-open' : ''}
             aria-haspopup="dialog"
@@ -3312,6 +3324,8 @@ export default function App(): React.JSX.Element {
                 or <button className="link" onClick={addViaDialog}>choose files</button> · nothing
                 leaves this machine
               </p>
+              <p className="dz-sub">Have two PDFs? <button className="link compare-empty-trigger" onClick={openCompare}>
+                Compare pages…</button></p>
               {recents.length > 0 && (
                 <div className="recents">
                   <div className="recents-head">
@@ -3482,6 +3496,8 @@ export default function App(): React.JSX.Element {
         activeKey={findSelectedKey} checking={findChecking} invalidated={findInvalidated}
         focusSeq={findFocusSeq} onQuery={changeFindQuery} onOcr={changeFindOcr}
         onSelect={(hit) => void activateFindHit(hit)} onStep={stepFindHit} onStop={stopFind} onClose={closeFind} />}
+
+      {compareOpen && <ComparePagesWorkspace onClose={() => setCompareOpen(false)} />}
 
       {reviewOpen && (
         <ReviewCenter

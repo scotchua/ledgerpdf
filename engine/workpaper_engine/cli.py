@@ -58,6 +58,12 @@ def handle(command: dict) -> dict:
         return {"ok": True, "probe": probe_pdf(command["path"])}
     if cmd == "text":
         return {"ok": True, "text": extract_text(command)}
+    if cmd == "compare_pdf_info":
+        from .compare_pages import compare_pdf_info
+        return {"ok": True, "result": compare_pdf_info(command)}
+    if cmd == "compare_pdf_pages":
+        from .compare_pages import compare_pdf_pages
+        return {"ok": True, "result": compare_pdf_pages(command)}
     if cmd == "cells":
         # A spreadsheet as DATA. The rendered page loses which column a figure
         # sits in, which on a trial balance is the whole meaning.

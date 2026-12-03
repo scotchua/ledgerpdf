@@ -36,6 +36,10 @@ tapes that show their addends, and link a figure to the page that supports it.
   Linux, or tap **Find**. Search for an amount or a phrase on one printed row.
   Select a result to highlight its exact position. Turn on OCR to include
   scanned PDFs and imported receipt photos. Search works with agent access turned off.
+- **Compare PDF pages.** Choose the earlier and later PDF and a physical page
+  from each. Inspect added and removed text lines alongside both rendered
+  pages and a visual difference image. You can match different page numbers
+  when an insertion moved a schedule. Comparison leaves both files intact.
 - **Agents work in the same binder.** Not a chat box bolted onto a GUI — an MCP
   server exposing the same model the UI drives, so an agent reads pages, finds a
   figure by name, and marks the binder you have open. Everything it does is
