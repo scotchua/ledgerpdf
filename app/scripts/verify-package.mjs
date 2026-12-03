@@ -332,6 +332,7 @@ console.log(
   // a destination in app/build/ is refused — which is correct, and cost a failed
   // run to notice. The binder therefore lands beside the fixtures it came from.
   const mcpBinder = path.resolve(appDir, '..', 'spike', 'out', 'package-mcp-binder.pdf')
+  await mkdir(path.dirname(mcpBinder), { recursive: true })
   await rm(mcpBinder, { force: true })
 
   const client = new Client({ name: 'verify-package', version: '1.0.0' })
