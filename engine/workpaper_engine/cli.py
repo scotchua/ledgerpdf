@@ -70,6 +70,15 @@ def handle(command: dict) -> dict:
     if cmd == "edit_copy_restore":
         from .edit_copy_restore import restore_edit_copy
         return {"ok": True, "result": restore_edit_copy(command)}
+    if cmd == "form_fields":
+        from .form_copy import form_fields
+        return {"ok": True, "result": form_fields(command)}
+    if cmd == "form_fill_preview":
+        from .form_copy import form_fill_preview
+        return {"ok": True, "result": form_fill_preview(command)}
+    if cmd == "form_fill_apply":
+        from .form_copy import form_fill_apply
+        return {"ok": True, "result": form_fill_apply(command)}
     if cmd == "compare_pdf_info":
         from .compare_pages import compare_pdf_info
         return {"ok": True, "result": compare_pdf_info(command)}

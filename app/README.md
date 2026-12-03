@@ -1118,6 +1118,19 @@ and `edit_copy_restore`. Creating files requires standalone folder access.
 Restoring requires the exact PDF the selected copy was edited from and a new
 destination. These files use restrictive permissions on POSIX systems.
 
+**Fill a form** opens a saved interactive PDF on desktop or from the touch
+Tools menu. Choose a field on the page, enter a value or change a checkbox,
+then inspect the before and after views. The saved copy keeps the other fields
+interactive. This version supports one change per copy, simple single-line
+printable ASCII fields and checkboxes with saved appearances. If any field is
+protected, grouped or unsupported, the app explains why it cannot fill that PDF.
+Encrypted, signed, scripted and private LedgerPDF review binders are excluded.
+
+Agents can list a page's fields with `form_fields`, preview a selected value
+with `form_fill_preview`, and save a new PDF with `form_fill_apply`. Apply
+requires the source revision, field ID and preview ID. Text values and checkbox
+states are visible to an authorized agent. Page images stay in the desktop app.
+
 For a read-only comparison of saved PDFs, use `compare_pdf_info` on each file
 to get its revision and page count, then call `compare_pdf_pages` with both
 revisions and the two physical page numbers. Results distinguish changes in
