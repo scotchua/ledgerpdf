@@ -970,7 +970,20 @@ def _verify_visual_changes(before, after, display_size, changes, page_fields, se
                         _refuse("FORM_RENDER_MISMATCH", "A radio change reached another widget aperture.")
             elif batch and any(_overlaps(border, box) for other, box in widget_boxes.items() if other != key):
                 _refuse("FORM_UNSUPPORTED_FIELD", "Overlapping form fields cannot be filled safely.")
-            if difference.crop(widget_boxes[key]).getbbox() is None:
+            proof_box = widget_boxes[key]
+            proof = difference.crop(proof_box)
+            if row["kind"] == "radio":
+                # Two disjoint PDF rectangles can share a pixel after
+                # floor/ceil raster rounding. That pixel alone cannot prove
+                # that both the old and new saved states visibly changed.
+                for other, box in widget_boxes.items():
+                    if other == key or not _overlaps(proof_box, box):
+                        continue
+                    overlap = (max(proof_box[0], box[0]), max(proof_box[1], box[1]),
+                               min(proof_box[2], box[2]), min(proof_box[3], box[3]))
+                    proof.paste((0, 0, 0), (overlap[0] - proof_box[0], overlap[1] - proof_box[1],
+                                           overlap[2] - proof_box[0], overlap[3] - proof_box[1]))
+            if proof.getbbox() is None:
                 _refuse("FORM_RENDER_MISMATCH", "A proposed value did not visibly change its field.")
             allowed.append(border)
         if field_id == selected_crop:

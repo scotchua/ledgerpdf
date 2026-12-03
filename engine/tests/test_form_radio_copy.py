@@ -336,6 +336,30 @@ def test_radio_rejects_physically_overlapping_widgets(tmp_path):
         form_fields({"path": str(source), "page_index": 0})
 
 
+def test_shared_rounded_edge_cannot_prove_both_radio_states_changed():
+    # The normalized rectangles are physically disjoint by 0.0001, but at
+    # 10x10 pixels both floor/ceil boxes include row 3.
+    old = {"value": "ACH", "rect": [0.1, 0.1, 0.3, 0.21]}
+    new = {"value": "Check", "rect": [0.1, 0.3101, 0.3, 0.2]}
+    assert old["rect"][1] + old["rect"][3] < new["rect"][1]
+    row = {"field_id": "radio", "kind": "radio", "rect": [0.1, 0.1, 0.3, 0.4101],
+           "before": "ACH", "after": "Check"}
+    fields = [{"id": "radio", "kind": "radio", "rect": row["rect"], "options": [old, new]}]
+    before = Image.new("RGB", (10, 10), "white")
+    edge_only = before.copy()
+    edge_only.putpixel((2, 3), (0, 0, 0))
+    assert form_copy._render_box(old["rect"], before.size)[1:4:2] == (1, 4)
+    assert form_copy._render_box(new["rect"], before.size)[1] == 3
+    with pytest.raises(FormCopyRefusal, match="FORM_RENDER_MISMATCH"):
+        form_copy._verify_visual_changes(before, edge_only, (10, 10), [row], fields,
+                                         None, batch=False)
+    independently_changed = edge_only.copy()
+    independently_changed.putpixel((2, 2), (0, 0, 0))
+    independently_changed.putpixel((2, 4), (0, 0, 0))
+    assert form_copy._verify_visual_changes(before, independently_changed, (10, 10),
+                                            [row], fields, None, batch=False) == {}
+
+
 @pytest.mark.parametrize("damage", ["widget_oc", "font_resource", "bad_procset", "dynamic_draw"])
 def test_radio_rejects_optional_or_dynamic_appearance(tmp_path, damage):
     source = tmp_path / "radio.pdf"
