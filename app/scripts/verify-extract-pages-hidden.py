@@ -157,8 +157,16 @@ def check_section(page, source, binder, output, touch):
         point = {'x': box['x'] + box['width']/2, 'y': box['y'] + box['height']/2, 'id': 1}
         cdp.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [point]})
         cdp.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
-    panel = open_workspace(page, touch)
+    if touch:
+        panel = open_workspace(page, touch=True)
+    else:
+        page.locator('.searchable-copy-trigger').click()
+        panel = page.locator('.extract-pages-workspace')
+        panel.get_by_role('button', name='Choose a PDF…').click()
+        panel.get_by_role('button', name='Choose another PDF…').wait_for(timeout=30000)
+        panel.get_by_role('button', name='Extract pages', exact=True).click()
     choose = panel.get_by_role('combobox', name='Bookmark section')
+    choose.wait_for(timeout=30000)
     assert choose.locator('option').all_text_contents()[1:] == [
         '1. Receipts · pages 2–3', '2. Receipts · pages 4–5']
     choose.select_option(index=1)
