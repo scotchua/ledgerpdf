@@ -4,7 +4,8 @@ import type { GraphicAsset } from '../shared/graphic-stamps'
 import type { BinderFindBatchRequest, BinderFindBatchResult } from '../shared/binder-find'
 import type { EditCopyTargets, EditCopyEdit, EditCopyPreview, EditCopySaved,
   ImageCopyEdit, ImageCopyPreview, ImageCopyReplacement, ImageCopyTargets } from '../shared/edit-copy'
-import type { FormCopyChange, FormCopyFields, FormCopyPreview, FormCopySaved, FormCopySelection } from '../shared/form-copy'
+import type { FormCopyChange, FormCopyFields, FormCopyPreview, FormCopySaved, FormCopySelection,
+  FormBatchPlan, FormBatchPreview } from '../shared/form-copy'
 import type { CompareSide, CompareSelection, ComparePageRequest, ComparePageResult } from '../shared/compare-pages'
 
 /**
@@ -72,6 +73,10 @@ const api = {
     ipcRenderer.invoke('formCopy:preview', sourceId, request),
   formCopySave: (sourceId: string, request: FormCopyChange, previewId: string): Promise<FormCopySaved | null> =>
     ipcRenderer.invoke('formCopy:save', sourceId, request, previewId),
+  formCopyBatchPreview: (sourceId: string, plan: FormBatchPlan): Promise<FormBatchPreview> =>
+    ipcRenderer.invoke('formCopy:batchPreview', sourceId, plan),
+  formCopyBatchSave: (sourceId: string, plan: FormBatchPlan, previewId: string): Promise<FormCopySaved | null> =>
+    ipcRenderer.invoke('formCopy:batchSave', sourceId, plan, previewId),
 
   chooseBinderOutput: (suggested: string): Promise<string | null> =>
     ipcRenderer.invoke('dialog:saveBinderAs', suggested),

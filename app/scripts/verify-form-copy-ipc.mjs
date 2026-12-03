@@ -17,8 +17,10 @@ const outputSha = 'b'.repeat(64)
 const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9YfB5mAAAAAASUVORK5CYII='
 const rect = [0.1, 0.2, 0.3, 0.04]
 const field = { id: 'field-1', label: 'Invoice number', kind: 'text', value: 'DRAFT', rect }
+const second = { id: 'field-2', label: 'Reference', kind: 'text', value: 'SECOND', rect: [0.1, 0.3, 0.3, 0.04] }
 const fields = { source_sha256: sha, page_count: 2, page_index: 0,
   field_count: 1, fields: [field], page_png: png, privatePath: '/secret/source.pdf' }
+const fieldsPage2 = { ...fields, page_index: 1, fields: [second] }
 const preview = { source_sha256: sha, page_count: 2, page_index: 0,
   field_id: field.id, before: 'DRAFT', after: 'FINAL', rect,
   preview_id: 'preview-1', before_png: png, after_png: png,
@@ -28,6 +30,7 @@ const output = path.join(root, 'filled.pdf')
 let mode = ''
 let applyCalls = 0
 let replyOverride = null
+let cancelSave = false
 
 try {
   const bundle = path.join(root, 'form-copy.cjs')
@@ -47,9 +50,10 @@ try {
   Module._load = originalLoad
   registerFormCopyIpc({ assertTrusted: () => {}, hiddenDevTest: true,
     dialog: { showOpenDialog: async () => { throw Error('unexpected dialog') },
-      showSaveDialog: async () => { throw Error('unexpected dialog') } },
+      showSaveDialog: async () => cancelSave ? { canceled: true, filePath: '' } : (() => { throw Error('unexpected dialog') })() },
     runEngine: async command => {
-      if (command.cmd === 'form_fields') return { ok: true, result: replyOverride ?? fields }
+      if (command.cmd === 'form_fields') return { ok: true, result: replyOverride ??
+        (command.page_index === 1 ? fieldsPage2 : fields) }
       if (command.cmd === 'form_fill_preview') return { ok: true, result: replyOverride ?? preview }
       if (command.cmd === 'form_fill_apply') {
         ++applyCalls
@@ -57,6 +61,26 @@ try {
         return { ok: true, result: replyOverride ?? { ...preview,
           output_path: command.output_path, output_sha256: outputSha,
           privatePath: '/secret/source.pdf' } }
+      }
+      if (command.cmd === 'form_batch_preview' || command.cmd === 'form_batch_apply') {
+        if (command.cmd === 'form_batch_apply') ++applyCalls
+        if (mode === 'stale') return { ok: false, error: 'FORM_SOURCE_CHANGED: source changed' }
+        const rows = command.changes.map(item => {
+          const original = item.field_id === field.id ? field : second
+          return { page_index: item.page_index, field_id: item.field_id,
+            label: original.label, kind: original.kind, rect: original.rect,
+            before: original.value, after: item.value, privatePath: '/secret/source.pdf' }
+        })
+        const result = { source_sha256: sha, page_count: 2, preview_id: 'batch-1',
+          changes: rows, preview_field_id: command.preview_field_id ?? rows[0].field_id,
+          before_png: png, after_png: png, privatePath: '/secret/source.pdf' }
+        if (command.cmd === 'form_batch_apply') {
+          delete result.before_png; delete result.after_png
+          delete result.preview_field_id
+          result.output_path = command.output_path
+          result.output_sha256 = outputSha
+        }
+        return { ok: true, result: replyOverride ?? result }
       }
       throw Error('unexpected command')
     } })
@@ -141,12 +165,51 @@ try {
   await assert.rejects(call('save', id, change, preview.preview_id), /Preview this exact/,
     'failed save retained its preview pin')
 
+  id = await choose()
+  await call('fields', id, 0)
+  await call('fields', id, 1)
+  const packet = { source_sha256: sha, changes: [
+    { page_index: 0, field_id: field.id, value: 'PACKET' },
+    { page_index: 1, field_id: second.id, value: 'NEW-REF' }
+  ] }
+  const packetPreview = await call('batchPreview', id, { ...packet, preview_field_id: second.id })
+  assert.equal(packetPreview.changes.length, 2, 'page navigation lost a queued source field')
+  assert.equal(packetPreview.preview_field_id, second.id)
+  assert.equal('privatePath' in packetPreview, false)
+  assert.equal('privatePath' in packetPreview.changes[0], false)
+  await assert.rejects(call('batchSave', id, { ...packet, changes: [...packet.changes].reverse() },
+    packetPreview.preview_id), /Preview this exact field queue/,
+    'reordered field plan reused a preview pin')
+  delete process.env.WPT_DEV_FORM_COPY_SAVE
+  cancelSave = true
+  assert.equal(await call('batchSave', id, packet, packetPreview.preview_id), null)
+  cancelSave = false
+  process.env.WPT_DEV_FORM_COPY_SAVE = output
+  assert.deepEqual(await call('batchSave', id, packet, packetPreview.preview_id),
+    { output, outputSha256: outputSha }, 'cancel did not preserve the exact plan for retry')
+  await assert.rejects(call('batchSave', id, packet, packetPreview.preview_id), /Preview this exact field queue/)
+
+  id = await choose()
+  await call('fields', id, 0)
+  await assert.rejects(call('batchPreview', id, packet), /queue changed/,
+    'unread page entered the packet plan')
+  await call('fields', id, 1)
+  await assert.rejects(call('batchPreview', id, { ...packet, changes: [...packet.changes, packet.changes[0]] }),
+    /distinct supported form fields/)
+  const bad = { ...packet, changes: [{ ...packet.changes[0], field_id: 'unknown' }] }
+  await assert.rejects(call('batchPreview', id, bad), /queue changed/)
+  await call('batchPreview', id, packet)
+  mode = 'stale'
+  await assert.rejects(call('batchSave', id, packet, 'batch-1'), /PDF changed/)
+  mode = ''
+  await assert.rejects(call('batchSave', id, packet, 'batch-1'), /Preview this exact field queue/)
+
   const huge = path.join(root, 'huge.pdf')
   await writeFile(huge, '%PDF-1.7\n')
   await truncate(huge, 128 * 1024 * 1024 + 1)
   process.env.WPT_DEV_FORM_COPY_SOURCE = huge
   await assert.rejects(call('open'), /128 MiB/)
-  console.log('PASS form copy IPC: reply whitelist, size, stale, source and destination guards')
+  console.log('PASS form copy IPC: reply whitelist, batch plan, cancel/retry, size and stale guards')
 } finally {
   delete process.env.WPT_DEV_FORM_COPY_SOURCE
   delete process.env.WPT_DEV_FORM_COPY_SAVE

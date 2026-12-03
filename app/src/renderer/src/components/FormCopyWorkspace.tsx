@@ -1,8 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { FORM_TEXT_LIMIT } from '../../../shared/form-copy'
-import type { FormCopyChange, FormCopyField, FormCopyFields, FormCopyPreview,
-  FormCopySelection } from '../../../shared/form-copy'
+import type { FormBatchChange, FormBatchPlan, FormBatchPreview, FormCopyField,
+  FormCopyFields, FormCopySelection } from '../../../shared/form-copy'
+
+interface QueuedField extends FormBatchChange { label: string; kind: FormCopyField['kind']; before: string | boolean }
+function queueKey(item: Pick<FormBatchChange, 'page_index' | 'field_id'>): string {
+  return `${item.page_index}:${item.field_id}`
+}
 
 function imageUrl(png: string): string { return `data:image/png;base64,${png}` }
 function message(error: unknown): string {
@@ -23,6 +28,7 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
   const generation = useRef(0)
   const sourceHash = useRef<string | null>(null)
   const sourceRef = useRef<FormCopySelection | null>(null)
+  const queuedFocus = useRef<QueuedField | null>(null)
   const saveInFlight = useRef(false)
   const [source, setSource] = useState<FormCopySelection | null>(null)
   const [pageIndex, setPageIndex] = useState(0)
@@ -31,7 +37,9 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
   const [listing, setListing] = useState<FormCopyFields | null>(null)
   const [fieldId, setFieldId] = useState<string | null>(null)
   const [value, setValue] = useState<string | boolean>('')
-  const [preview, setPreview] = useState<FormCopyPreview | null>(null)
+  const [preview, setPreview] = useState<FormBatchPreview | null>(null)
+  const [queue, setQueue] = useState<QueuedField[]>([])
+  const [notice, setNotice] = useState('')
   const [saved, setSaved] = useState<string | null>(null)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
@@ -43,10 +51,24 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
 
   const current = listing?.page_index === pageIndex ? listing : null
   const selected = current?.fields.find((field) => field.id === fieldId) ?? null
-  const request: FormCopyChange | null = source && current && selected && value !== selected.value
-    ? { page_index: pageIndex, source_sha256: current.source_sha256, field_id: selected.id, value }
+  const queuedSelected = selected ? queue.find(item => item.page_index === pageIndex && item.field_id === selected.id) : null
+  const pending = !!selected && value !== (queuedSelected?.value ?? selected.value)
+  const request: QueuedField | null = source && current && selected && value !== selected.value
+    ? { page_index: pageIndex, field_id: selected.id, label: selected.label,
+      kind: selected.kind, before: selected.value, value }
     : null
   const working = choosing || loading || saving
+
+  const upsertQueue = (item: QueuedField, prior = queue): QueuedField[] => {
+    const index = prior.findIndex(row => queueKey(row) === queueKey(item))
+    if (index < 0) return [...prior, item]
+    return prior.map((row, at) => at === index ? item : row)
+  }
+
+  const planFor = (rows: QueuedField[], inspect?: string): FormBatchPlan | null =>
+    sourceHash.current && rows.length ? { source_sha256: sourceHash.current,
+      changes: rows.map(({ page_index, field_id, value }) => ({ page_index, field_id, value })),
+      preview_field_id: inspect } : null
 
   const invalidate = (): void => {
     ++generation.current
@@ -55,6 +77,7 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
     setPreviewing(false)
     setError('')
     setAmbiguous([])
+    setNotice('')
   }
 
   const close = (): void => {
@@ -122,6 +145,15 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
         setPageCount(result.page_count)
         setListing(result)
         setPageDraft(String(pageIndex + 1))
+        if (queuedFocus.current?.page_index === pageIndex) {
+          const target = queuedFocus.current
+          queuedFocus.current = null
+          if (result.fields.some(field => field.id === target.field_id)) {
+            setFieldId(target.field_id)
+            setValue(target.value)
+            requestAnimationFrame(() => editor.current?.focus())
+          }
+        }
       })
       .catch((reason: unknown) => { if (run === generation.current) setError(message(reason)) })
       .finally(() => { if (run === generation.current) setLoading(false) })
@@ -145,12 +177,18 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
       setFieldId(null)
       setValue('')
       setSaved(null)
+      setQueue([])
     } catch (reason) { if (run === generation.current) setError(message(reason)) }
     finally { if (run === generation.current) setChoosing(false) }
   }
 
   const changePage = (next: number): void => {
     if (working || pageCount === null || next < 0 || next >= pageCount || next === pageIndex) return
+    if (pending) {
+      setPageDraft(String(pageIndex + 1))
+      setNotice('This field has an unqueued change. Add it to the queue or discard it before changing pages.')
+      return
+    }
     invalidate()
     setFieldId(null)
     setValue('')
@@ -168,9 +206,14 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
 
   const select = (field: FormCopyField): void => {
     if (working) return
+    if (field.id === fieldId) return
+    if (pending && field.id !== fieldId) {
+      setNotice('This field has an unqueued change. Add it to the queue or discard it before selecting another field.')
+      return
+    }
     invalidate()
     setFieldId(field.id)
-    setValue(field.value)
+    setValue(queue.find(item => item.page_index === pageIndex && item.field_id === field.id)?.value ?? field.value)
     requestAnimationFrame(() => editor.current?.focus())
   }
 
@@ -195,37 +238,88 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
     }
   }
 
-  const makePreview = async (): Promise<void> => {
-    if (!source || !request || working || previewing) return
-    const snapshot = request
+  const queueCurrent = (): void => {
+    if (!request) return
+    if (queue.length >= 24 && !queuedSelected) {
+      setError('A form packet can contain at most 24 distinct fields.')
+      return
+    }
+    invalidate()
+    setQueue(upsertQueue(request))
+    setNotice(`${request.label} on page ${request.page_index + 1} added to the queue.`)
+  }
+
+  const removeQueued = (item: QueuedField): void => {
+    invalidate()
+    setQueue(rows => rows.filter(row => queueKey(row) !== queueKey(item)))
+    if (selected?.id === item.field_id && pageIndex === item.page_index) {
+      setValue(selected.value)
+      setNotice('Queued field and its current draft removed.')
+    }
+  }
+
+  const editQueued = (item: QueuedField): void => {
+    if (pending) { setNotice('Add or discard the unqueued change before opening another queued field.'); return }
+    if (item.page_index === pageIndex && current) {
+      const field = current.fields.find(field => field.id === item.field_id)
+      if (field) select(field)
+    } else {
+      queuedFocus.current = item
+      changePage(item.page_index)
+    }
+  }
+
+  const discardDraft = (): void => {
+    if (!selected) return
+    invalidate()
+    setValue(queuedSelected?.value ?? selected.value)
+    setNotice('Unqueued change discarded.')
+  }
+
+  const makePreview = async (inspect?: string, existing?: QueuedField[]): Promise<void> => {
+    if (!source || working || previewing) return
+    if (!existing && pending && !request) {
+      setNotice('Remove this queued field or discard the unqueued change before previewing.')
+      return
+    }
+    const rows = existing ?? (request && pending ? upsertQueue(request) : queue)
+    if (rows.length > 24) { setError('A form packet can contain at most 24 distinct fields.'); return }
+    const preferred = inspect ?? (selected && rows.some(row => row.field_id === selected.id) ? selected.id : rows[0]?.field_id)
+    const snapshot = planFor(rows, preferred)
+    if (!snapshot) return
+    if (!existing) setQueue(rows)
     const run = ++generation.current
     setPreviewing(true)
     setError('')
-    setPreview(null)
+    if (!existing) setPreview(null)
     try {
-      const result = await window.wpt.formCopyPreview(source.sourceId, snapshot)
+      const result = await window.wpt.formCopyBatchPreview(source.sourceId, snapshot)
       if (run !== generation.current) return
-      if (result.source_sha256 !== snapshot.source_sha256 || result.page_index !== snapshot.page_index ||
-          result.field_id !== snapshot.field_id || result.after !== snapshot.value)
-        throw new Error('The preview no longer matches this field. Preview it again.')
+      if (result.source_sha256 !== snapshot.source_sha256 || result.changes.length !== snapshot.changes.length)
+        throw new Error('The preview no longer matches this queue. Preview it again.')
       setPreview(result)
     } catch (reason) { if (run === generation.current) setError(message(reason)) }
     finally { if (run === generation.current) setPreviewing(false) }
   }
 
   const save = async (): Promise<void> => {
-    if (!source || !request || !preview || working || saveInFlight.current) return
+    if (!source || !preview || working || saveInFlight.current) return
     saveInFlight.current = true
-    const snapshot = request
+    const snapshot = planFor(queue)
+    if (!snapshot) { saveInFlight.current = false; return }
     const run = ++generation.current
     setSaving(true)
     setError('')
     try {
-      const result = await window.wpt.formCopySave(source.sourceId, snapshot, preview.preview_id)
+      const result = await window.wpt.formCopyBatchSave(source.sourceId, snapshot, preview.preview_id)
       if (run === generation.current && result) setSaved(result.output)
-      else if (run === generation.current) setPreview(null)
+      else if (run === generation.current) setNotice('Save canceled. The preview is ready; choose Save again when you are ready.')
     } catch (reason) {
-      if (run === generation.current) { setError(message(reason)); setPreview(null) }
+      if (run === generation.current) {
+        const detail = message(reason)
+        setError(detail)
+        if (/changed|choose the saved PDF again/i.test(detail)) setPreview(null)
+      }
     }
     finally {
       saveInFlight.current = false
@@ -275,6 +369,27 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
               {pageCount === null ? '' : `of ${pageCount}`}</label>
             <button type="button" onClick={() => changePage(pageIndex + 1)} disabled={working || pageCount === null || pageIndex >= pageCount - 1}>Next page</button>
           </nav>
+          <section className="form-copy-queue" aria-label="Queued form changes">
+            <div className="form-copy-queue-head"><h3>Changes in this new copy</h3>
+              <strong role="status">{queue.length} of 24 fields queued</strong></div>
+            {queue.length ? <div className="form-copy-queue-list">{queue.map((item, index) =>
+              <div className="form-copy-queue-row" key={queueKey(item)}>
+                <button type="button" onClick={() => editQueued(item)} disabled={working}
+                  aria-label={`Edit queued field ${index + 1}, page ${item.page_index + 1}, ${item.label}`}>
+                  <strong>{index + 1}. Page {item.page_index + 1} · {item.label}</strong>
+                  <small>{shown(item.before)} → {shown(item.value)}</small>
+                </button>
+                <button type="button" onClick={() => removeQueued(item)} disabled={working}
+                  aria-label={`Remove ${item.label} on page ${item.page_index + 1} from queue`}>Remove</button>
+              </div>)}</div> : <p>Choose a field below, then add its value. You can queue fields on other pages before saving once.</p>}
+            <div className="form-copy-actions">
+              <button type="button" className="form-copy-primary" onClick={() => void makePreview()}
+                disabled={working || previewing || (!queue.length && !request)}>
+                {previewing ? 'Previewing…' : `Preview filled form${queue.length > 1 ? ` (${queue.length} fields)` : ''}`}</button>
+            </div>
+          </section>
+          {pending && <p className="form-copy-pending" role="status">Unqueued change on page {pageIndex + 1}. Add it to the queue or discard it before moving away.</p>}
+          {notice && <p className="form-copy-notice" role="status">{notice}</p>}
           {loading && <p role="status">Reading native fields on page {pageIndex + 1}…</p>}
           {current && <div className="form-copy-content">
             <div className={`form-copy-page${current.page_png ? ' is-pickable' : ''}`}
@@ -312,25 +427,39 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
                   <span>{value === true ? 'Checked' : 'Unchecked'}</span>
                 </label>}
                 <div className="form-copy-actions">
-                  <button type="button" onClick={() => { invalidate(); setFieldId(null) }} disabled={working}>Back to fields</button>
-                  <button type="button" onClick={() => void makePreview()} disabled={!request || working || previewing}>
-                    {previewing ? 'Previewing…' : 'Preview filled form'}</button>
+                  <button type="button" onClick={() => {
+                    if (pending) { setNotice('Add or discard this unqueued change before going back to fields.'); return }
+                    invalidate(); setFieldId(null)
+                  }} disabled={working}>Back to fields</button>
+                  {pending && <button type="button" onClick={discardDraft} disabled={working}>Discard unqueued change</button>}
+                  {queuedSelected && !request && <button type="button" onClick={() => removeQueued(queuedSelected)} disabled={working}>Remove from queue</button>}
+                  <button type="button" onClick={queueCurrent} disabled={!request || !pending || working || previewing}>
+                    {queuedSelected ? 'Update queued field' : 'Add to queue'}</button>
                 </div>
               </div>}
             </div>
           </div>}
-          {preview && request && <section ref={previewSection} className="form-copy-preview" role="region" aria-label="Filled form preview" tabIndex={-1}>
-            <h3>Preview before saving</h3>
-            <p>Page {pageIndex + 1} · {selected?.label} · {location(preview.rect)}</p>
-            <div className="form-copy-values"><p><strong>Before</strong> {shown(preview.before)}</p>
-              <p><strong>After</strong> {shown(preview.after)}</p></div>
+          {preview && <section ref={previewSection} className="form-copy-preview" role="region" aria-label="Filled form preview" tabIndex={-1}>
+            <h3>Preview all {preview.changes.length} queued field{preview.changes.length === 1 ? '' : 's'} before saving</h3>
+            <div className="form-copy-preview-list" aria-label="Preview field crops">{preview.changes.map((item, index) =>
+              <button key={queueKey(item)} type="button" disabled={working || previewing}
+                aria-pressed={preview.preview_field_id === item.field_id}
+                onClick={() => void makePreview(item.field_id, queue)}>
+                {index + 1}. Page {item.page_index + 1} · {item.label} · {shown(item.before)} → {shown(item.after)}
+              </button>)}</div>
+            {(() => {
+              const inspected = preview.changes.find(item => item.field_id === preview.preview_field_id) ?? preview.changes[0]
+              return <><p>Inspecting page {inspected.page_index + 1} · {inspected.label} · {location(inspected.rect)}</p>
+                <div className="form-copy-values"><p><strong>Before</strong> {shown(inspected.before)}</p>
+                  <p><strong>After</strong> {shown(inspected.after)}</p></div></>
+            })()}
             <div className="form-copy-images">
               {preview.before_png && <figure><img src={imageUrl(preview.before_png)} alt="Form page before filling" /><figcaption>Before</figcaption></figure>}
               {preview.after_png && <figure><img src={imageUrl(preview.after_png)} alt="Form page after filling" /><figcaption>After</figcaption></figure>}
             </div>
             <div className="form-copy-actions">
-              <button type="button" onClick={invalidate} disabled={working}>Change value</button>
-              <button type="button" className="form-copy-primary" onClick={() => void save()} disabled={working}>Save filled copy…</button>
+              <button type="button" onClick={invalidate} disabled={working || previewing}>Change value</button>
+              <button type="button" className="form-copy-primary" onClick={() => void save()} disabled={working || previewing}>Save filled copy…</button>
             </div>
           </section>}
         </>}

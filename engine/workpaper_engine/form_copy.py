@@ -506,10 +506,9 @@ def _page(command: dict, count: int) -> int:
     return index
 
 
-def _render(data: bytes, index: int):
-    with pdfium.PdfDocument(data) as doc:
-        doc.init_forms()
-        page = doc[index]
+def _render_page(doc, index: int):
+    page = doc[index]
+    try:
         width, height = page.get_size()
         if not all(math.isfinite(v) and v > 0 for v in (width, height)):
             _refuse("FORM_RENDER_MISMATCH", "The form page has invalid rendered geometry.")
@@ -519,6 +518,14 @@ def _render(data: bytes, index: int):
             return bitmap.to_pil().convert("RGB")
         finally:
             bitmap.close()
+    finally:
+        page.close()
+
+
+def _render(data: bytes, index: int):
+    with pdfium.PdfDocument(data) as doc:
+        doc.init_forms()
+        return _render_page(doc, index)
 
 
 def _png(image, rect: list[float] | None = None) -> str:
@@ -600,79 +607,148 @@ def _page_content(page) -> tuple[bytes, ...]:
     _refuse("FORM_UNSUPPORTED_FIELD", "The form page has unsupported content streams.")
 
 
-def _edited(command: dict, *, apply: bool) -> dict:
-    expected = _sha(command.get("source_sha256"))
-    source, digest = _snapshot(command.get("path"), expected)
+def _appearance_digest(item):
+    appearances = item["widget"][Name("/AP")]
+    if item["kind"] == "text":
+        return sha256(appearances[Name("/N")].read_bytes()).digest()
+    return tuple(sorted((str(mode), str(key), sha256(stream.read_bytes()).digest())
+                        for mode, states in appearances.items() for key, stream in states.items()))
+
+
+def _field_shape(item):
+    return item["page_index"], item["kind"], item["label"], tuple(item["rect"])
+
+
+def _page_signature(page):
+    return _geometry(page)[0], tuple(sha256(data).digest() for data in _page_content(page))
+
+
+def _render_box(rect, size, pad=0):
+    x, y, w, h = rect
+    width, height = size
+    return (max(0, math.floor(x*width) - pad), max(0, math.floor(y*height) - pad),
+            min(width, math.ceil((x+w)*width) + pad), min(height, math.ceil((y+h)*height) + pad))
+
+
+def _overlaps(left, right):
+    return left[0] < right[2] and right[0] < left[2] and left[1] < right[3] and right[1] < left[3]
+
+
+def _verify_visual_changes(before, after, display_size, changes, page_fields, selected_crop, *, batch):
+    if before.size != after.size or abs(before.width/before.height - display_size[0]/display_size[1]) > .01:
+        _refuse("FORM_RENDER_MISMATCH", "The rendered page geometry changed.")
+    difference = ImageChops.difference(before, after)
+    boxes = {item["id"]: _render_box(item["rect"], before.size) for item in page_fields}
+    allowed = []
+    images = {}
+    for row in changes:
+        field_id = row["field_id"]
+        region = boxes[field_id]
+        border = _render_box(row["rect"], before.size, pad=3)
+        if batch and any(_overlaps(border, box) for key, box in boxes.items() if key != field_id):
+            _refuse("FORM_UNSUPPORTED_FIELD", "Overlapping form fields cannot be filled safely.")
+        if difference.crop(region).getbbox() is None:
+            _refuse("FORM_RENDER_MISMATCH", "A proposed value did not visibly change its field.")
+        allowed.append(border)
+        if field_id == selected_crop:
+            images = {"before_png": _png(before, row["rect"]), "after_png": _png(after, row["rect"])}
+    for box in allowed:
+        difference.paste((0, 0, 0), box)
+    if difference.getbbox() is not None:
+        _refuse("FORM_RENDER_MISMATCH", "The form edit changed pixels outside its selected fields.")
+    return images
+
+
+def _edited(command: dict, *, apply: bool, batch: bool = False) -> dict:
+    requests = command.get("changes") if batch else [command]
+    if (not isinstance(requests, list) or not 1 <= len(requests) <= 24 or
+            not all(isinstance(row, dict) for row in requests)):
+        _refuse("FORM_INVALID_VALUE", "Choose between one and 24 distinct form fields.")
+    source, digest = _snapshot(command.get("path"), _sha(command.get("source_sha256")))
+    rows, by_page, proposed = [], {}, {}
     with _open(source) as pdf:
         fields = _fields(pdf, digest)
         _values(fields)
-        index = _page(command, len(pdf.pages))
-        item, wanted = _choose(command, fields, index)
-        before = item["value"]
-        page_geometry = [_geometry(page)[0] for page in pdf.pages]
-        page_contents = [_page_content(page) for page in pdf.pages]
-        selected_display = _geometry(pdf.pages[index])[1].display_size
-        original = {f["name"]: (f["value"],
-                   f["widget"][Name("/AP")][Name("/N")].read_bytes() if f["kind"] == "text" else
-                   tuple((str(k), v.read_bytes()) for k, v in f["widget"][Name("/AP")][Name("/N")].items()))
-                    for f in fields}
-        _apply_to_pdf(pdf, item, wanted)
+        count = len(pdf.pages)
+        pages_before = [_page_signature(page) for page in pdf.pages]
+        original = {f["name"]: (_field_shape(f), f["value"], _appearance_digest(f)) for f in fields}
+        page_fields = {}
+        for field in fields:
+            page_fields.setdefault(field["page_index"], []).append({"id": field["id"], "rect": field["rect"]})
+        display_sizes = {}
+        selections = []
+        for request in requests:
+            index = _page(request, count)
+            item, wanted = _choose(request, fields, index)
+            if item["name"] in proposed:
+                _refuse("FORM_INVALID_VALUE", "Each field can appear only once in the proposed changes.")
+            row = {"page_index": index, "field_id": item["id"], "label": item["label"],
+                   "kind": item["kind"], "rect": item["rect"], "before": item["value"], "after": wanted}
+            rows.append(row)
+            by_page.setdefault(index, []).append(row)
+            display_sizes[index] = _geometry(pdf.pages[index])[1].display_size
+            proposed[item["name"]] = wanted
+            selections.append((item, wanted))
+
+        # Preserve the existing one-field token for older callers. The batch token
+        # binds the order and every requested field/value, independently of which
+        # crop the reviewer has chosen to inspect.
+        values = [[row["page_index"], row["field_id"], row["after"]] for row in rows]
+        token_input = [digest, "form_batch_v1", values] if batch else [digest, *values[0]]
+        preview_id = sha256(json.dumps(token_input, separators=(",", ":")).encode()).hexdigest()
+        if apply and command.get("preview_id") != preview_id:
+            _refuse("FORM_SOURCE_CHANGED", "The preview changed. Preview these fields again.")
+        crop = command.get("preview_field_id", rows[0]["field_id"]) if batch else rows[0]["field_id"]
+        if crop not in [row["field_id"] for row in rows]:
+            _refuse("FORM_INVALID_VALUE", "Choose a preview from the proposed fields.")
+        for item, wanted in selections:
+            _apply_to_pdf(pdf, item, wanted)
+            if item["kind"] == "text":
+                shape, old_value, _ = original[item["name"]]
+                original[item["name"]] = (shape, old_value, _appearance_digest(item))
         output = BytesIO()
         pdf.save(output)
         if output.tell() > MAX_SOURCE_BYTES:
             _refuse("FORM_UNSUPPORTED_FIELD", "The filled PDF exceeds the supported file size.")
         changed = output.getvalue()
-        count = len(pdf.pages)
+
+    changed_digest = sha256(changed).hexdigest()
     with _open(changed) as reopened:
-        after_fields = _fields(reopened, sha256(changed).hexdigest())
+        after_fields = _fields(reopened, changed_digest)
         _values(after_fields)
-        if len(after_fields) != len(original):
+        if {field["name"] for field in after_fields} != set(original):
             _refuse("FORM_RENDER_MISMATCH", "The saved form field tree changed.")
         for other in after_fields:
-            if other["name"] not in original:
-                _refuse("FORM_RENDER_MISMATCH", "An unrelated field changed while saving.")
-            old_value, old_ap = original[other["name"]]
-            if other["name"] == item["name"]:
-                if other["value"] != wanted:
-                    _refuse("FORM_RENDER_MISMATCH", "The saved field value or appearance disagrees.")
-                if item["kind"] == "checkbox" and old_ap != tuple(
-                        (str(k), v.read_bytes()) for k, v in other["widget"][Name("/AP")][Name("/N")].items()):
-                    _refuse("FORM_RENDER_MISMATCH", "The checkbox appearance states changed.")
-            else:
-                current_ap = (other["widget"][Name("/AP")][Name("/N")].read_bytes() if other["kind"] == "text" else
-                              tuple((str(k), v.read_bytes()) for k, v in other["widget"][Name("/AP")][Name("/N")].items()))
-                if other["value"] != old_value or current_ap != old_ap:
-                    _refuse("FORM_RENDER_MISMATCH", "An unrelated field changed while saving.")
-        if len(reopened.pages) != count:
-            _refuse("FORM_RENDER_MISMATCH", "The saved page count changed.")
-        if ([_geometry(page)[0] for page in reopened.pages] != page_geometry or
-                [_page_content(page) for page in reopened.pages] != page_contents):
-            _refuse("FORM_RENDER_MISMATCH", "The saved page geometry or printed content changed.")
-    before_image, after_image = _render(source, index), _render(changed, index)
-    if before_image.size != after_image.size:
-        _refuse("FORM_RENDER_MISMATCH", "The rendered page geometry changed.")
-    if abs(before_image.width / before_image.height - selected_display[0] / selected_display[1]) > .01:
-        _refuse("FORM_RENDER_MISMATCH", "The rendered page aspect differs from the PDF geometry.")
-    difference = ImageChops.difference(before_image, after_image).getbbox()
-    if difference is None:
-        _refuse("FORM_RENDER_MISMATCH", "PDFium did not render the changed field appearance.")
-    x, y, w, h = item["rect"]
-    allowed = (max(0, math.floor(x * before_image.width) - 3),
-               max(0, math.floor(y * before_image.height) - 3),
-               min(before_image.width, math.ceil((x+w) * before_image.width) + 3),
-               min(before_image.height, math.ceil((y+h) * before_image.height) + 3))
-    if not (allowed[0] <= difference[0] and allowed[1] <= difference[1] and
-            difference[2] <= allowed[2] and difference[3] <= allowed[3]):
-        _refuse("FORM_RENDER_MISMATCH", "The form edit changed pixels outside its widget.")
-    preview_id = sha256(json.dumps([digest, index, item["id"], wanted], separators=(",", ":")).encode()).hexdigest()
-    if apply and command.get("preview_id") != preview_id:
-        _refuse("FORM_SOURCE_CHANGED", "The preview changed. Preview this field again.")
-    result = {"source_sha256": digest, "page_count": count, "page_index": index,
-              "field_id": item["id"], "before": before, "after": wanted, "rect": item["rect"],
-              "preview_id": preview_id}
-    if command.get("include_images", not apply) is True:
-        result["before_png"] = _png(before_image, item["rect"])
-        result["after_png"] = _png(after_image, item["rect"])
+            name = other["name"]
+            shape, old_value, expected_appearance = original[name]
+            if _field_shape(other) != shape or other["value"] != proposed.get(name, old_value):
+                _refuse("FORM_RENDER_MISMATCH", "The saved field value, position or type disagrees.")
+            if _appearance_digest(other) != expected_appearance:
+                _refuse("FORM_RENDER_MISMATCH", "A saved field appearance changed unexpectedly.")
+        if [_page_signature(page) for page in reopened.pages] != pages_before:
+            _refuse("FORM_RENDER_MISMATCH", "The saved page count, geometry or printed content changed.")
+
+    result = {"source_sha256": digest, "page_count": count, "preview_id": preview_id}
+    if batch:
+        result["changes"] = rows
+    else:
+        result.update({key: rows[0][key] for key in ("page_index", "field_id", "rect", "before", "after")})
+    include_images = command.get("include_images", not apply) is True
+    with pdfium.PdfDocument(source) as original_view, pdfium.PdfDocument(changed) as filled_view:
+        original_view.init_forms()
+        filled_view.init_forms()
+        for index in range(count):
+            before, after = _render_page(original_view, index), _render_page(filled_view, index)
+            if index not in by_page:
+                if before.size != after.size or ImageChops.difference(before, after).getbbox() is not None:
+                    _refuse("FORM_RENDER_MISMATCH", "An unrelated page changed while filling the form.")
+                continue
+            images = _verify_visual_changes(before, after, display_sizes[index], by_page[index],
+                                            page_fields[index], crop if include_images else None, batch=batch)
+            if images:
+                result.update(images)
+                if batch:
+                    result["preview_field_id"] = crop
     if apply:
         output_path = command.get("output_path")
         if not isinstance(output_path, str) or Path(output_path).suffix.lower() != ".pdf":
@@ -682,7 +758,7 @@ def _edited(command: dict, *, apply: bool) -> dict:
                 before_publish=lambda: _snapshot(command.get("path"), digest))
         except FileExistsError:
             _refuse("FORM_OUTPUT_EXISTS", "Choose a new filename; the destination already exists.")
-        result["output_sha256"] = sha256(changed).hexdigest()
+        result["output_sha256"] = changed_digest
     return result
 
 
@@ -692,3 +768,11 @@ def form_fill_preview(command: dict) -> dict:
 
 def form_fill_apply(command: dict) -> dict:
     return _edited(command, apply=True)
+
+
+def form_batch_preview(command: dict) -> dict:
+    return _edited(command, apply=False, batch=True)
+
+
+def form_batch_apply(command: dict) -> dict:
+    return _edited(command, apply=True, batch=True)

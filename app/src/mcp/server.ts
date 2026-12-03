@@ -53,8 +53,10 @@ import { applySchema, editCopyIdSchema, editCopySuccess, pageNumberSchema, publi
   publicTargets, restoreSchema, sha256Schema } from './edit-copy'
 import { imageApplySchema, imagePreviewSchema, imageTargetsSchema,
   publicImageApply, publicImagePreview, publicImageTargets } from './image-copy'
-import { formApplySchema, formFieldIdSchema, formFieldsSchema, formPageNumberSchema,
-  formPreviewSchema, formShaSchema, formValueSchema, publicFormApply,
+import { formApplySchema, formBatchApplySchema, formBatchChangesSchema,
+  formBatchMatchesRequest, formBatchPreviewSchema, formFieldIdSchema, formFieldsSchema,
+  formPageNumberSchema, formPreviewSchema, formShaSchema, formValueSchema,
+  publicFormApply, publicFormBatchApply, publicFormBatchPreview,
   publicFormFields, publicFormPreview, safeFormError } from './form-copy'
 import { assertLiveEndpointUnchanged, assertNoActiveLiveEndpoint,
   cleanupEditCopyStage, createEditCopyStage, publishEditCopyStage,
@@ -1075,6 +1077,103 @@ registerTool(
           throw new Error('FORM_SOURCE_CHANGED')
         }
         publicResult = publicFormApply({ ...prepared, output_path: destination })
+        const liveSnapshot = await assertNoActiveLiveEndpoint()
+        publishEditCopyStage(stage, destination, prepared.output_sha256, () => {
+          if (owner) throw new Error(editCopyLiveRefusal)
+          if (resolveEditCopyPdf(requested, 'reading a PDF for form fill') !== source ||
+              !sameEditCopyFile(source, info.dev, info.ino) || sha256FileSync(source) !== expected ||
+              resolveNewEditCopyPdf(output, source) !== destination) {
+            throw new Error('FORM_SOURCE_CHANGED')
+          }
+          assertLiveEndpointUnchanged(liveSnapshot)
+          if (owner) throw new Error(editCopyLiveRefusal)
+        })
+      } finally {
+        cleaned = cleanupEditCopyStage(stage)
+      }
+      return text(JSON.stringify(editCopySuccess(publicResult, cleaned), null, 2))
+    } catch (error) {
+      const message = (error as Error).message
+      return fail((message === editCopyLiveRefusal ? message : safeFormError(message)) +
+        (cleaned ? '' : ' Private temporary copy cleanup was incomplete.'))
+    }
+  }
+)
+
+registerTool(
+  'form_batch_preview',
+  {
+    title: 'Preview filling several PDF form fields',
+    description: 'Preview one ordered plan of up to 24 distinct visible fields across explicitly selected 1-based PDF pages. Requires the source SHA-256 and field IDs from form_fields. Returns only scalar changes and an exact plan token. No file or binder is changed.',
+    inputSchema: {
+      path: editCopyPathSchema,
+      sourceSha256: formShaSchema,
+      changes: formBatchChangesSchema
+    }
+  },
+  async ({ path: requested, sourceSha256, changes }) => {
+    try {
+      const source = resolveEditCopyPdf(requested, 'previewing a PDF form fill')
+      const info = statSync(source)
+      assertFormSourceSize(info.size)
+      const expected = sourceSha256.toLowerCase()
+      if (sha256FileSync(source) !== expected) return fail('FORM_SOURCE_CHANGED')
+      const res = await runEngine({ cmd: 'form_batch_preview', path: source,
+        source_sha256: expected, changes: changes.map(({ pageNumber, fieldId, value }) => ({
+          page_index: pageNumber - 1, field_id: fieldId, value
+        })), include_images: false })
+      if (!res.ok) return fail(safeFormError(res.error))
+      const parsed = formBatchPreviewSchema.parse(res.result)
+      if (parsed.source_sha256 !== expected || !formBatchMatchesRequest(parsed, changes) ||
+          resolveEditCopyPdf(requested, 'previewing a PDF form fill') !== source ||
+          !sameEditCopyFile(source, info.dev, info.ino) || sha256FileSync(source) !== expected) {
+        return fail('FORM_SOURCE_CHANGED')
+      }
+      return text(JSON.stringify({ ok: true, result: publicFormBatchPreview(parsed) }, null, 2))
+    } catch (error) {
+      return fail(safeFormError((error as Error).message))
+    }
+  }
+)
+
+registerTool(
+  'form_batch_apply',
+  {
+    title: 'Create a new PDF copy with several filled form fields',
+    description: 'Apply the exact ordered preview plan to a new, absent PDF in an approved folder. Requires source SHA-256 and preview ID. The source and open binder remain unchanged; unavailable during live access.',
+    inputSchema: {
+      path: editCopyPathSchema,
+      sourceSha256: formShaSchema,
+      changes: formBatchChangesSchema,
+      previewId: z.string().min(1).max(256),
+      output: editCopyPathSchema
+    }
+  },
+  async ({ path: requested, sourceSha256, changes, previewId, output }) => {
+    if (owner) return fail(editCopyLiveRefusal)
+    let cleaned = true
+    try {
+      const source = resolveEditCopyPdf(requested, 'reading a PDF for form fill')
+      const destination = resolveNewEditCopyPdf(output, source)
+      const info = statSync(source)
+      assertFormSourceSize(info.size)
+      const expected = sourceSha256.toLowerCase()
+      if (sha256FileSync(source) !== expected) return fail('FORM_SOURCE_CHANGED')
+      await assertNoActiveLiveEndpoint()
+      const stage = createEditCopyStage(destination)
+      let publicResult: unknown
+      try {
+        const res = await runEngine({ cmd: 'form_batch_apply', path: source,
+          source_sha256: expected, changes: changes.map(({ pageNumber, fieldId, value }) => ({
+            page_index: pageNumber - 1, field_id: fieldId, value
+          })), preview_id: previewId, output_path: stage.file, include_images: false })
+        if (!res.ok) throw new Error(safeFormError(res.error))
+        const prepared = formBatchApplySchema.parse(res.result)
+        if (prepared.output_path !== stage.file || prepared.source_sha256 !== expected ||
+            prepared.preview_id !== previewId || !formBatchMatchesRequest(prepared, changes)) {
+          throw new Error('FORM_SOURCE_CHANGED')
+        }
+        publicResult = publicFormBatchApply({ ...prepared, output_path: destination })
         const liveSnapshot = await assertNoActiveLiveEndpoint()
         publishEditCopyStage(stage, destination, prepared.output_sha256, () => {
           if (owner) throw new Error(editCopyLiveRefusal)

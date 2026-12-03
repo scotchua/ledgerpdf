@@ -3,8 +3,9 @@ import { lstat, realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { BrowserWindow, ipcMain, type Dialog, type IpcMainInvokeEvent, type WebContents } from 'electron'
 import type { FormCopyChange, FormCopyFields, FormCopyPreview, FormCopySaved,
-  FormCopySelection } from '../shared/form-copy'
-import { FORM_TEXT_LIMIT, formCopyApplySchema, formCopyFieldsSchema, formCopyPreviewSchema } from '../shared/form-copy'
+  FormCopySelection, FormBatchPlan, FormBatchPreview, FormBatchChange } from '../shared/form-copy'
+import { FORM_TEXT_LIMIT, formCopyApplySchema, formCopyFieldsSchema, formCopyPreviewSchema,
+  formBatchPlanSchema, formBatchPreviewSchema, formBatchApplySchema } from '../shared/form-copy'
 
 const MAX_SOURCE_BYTES = 128 * 1024 * 1024
 
@@ -13,7 +14,9 @@ interface SourceGrant extends PickedPdf {
   id: string
   generation: number
   listing?: FormCopyFields
+  listings: Map<number, FormCopyFields>
   preview?: { change: FormCopyChange; result: FormCopyPreview }
+  batchPreview?: { plan: FormBatchPlan; result: FormBatchPreview }
   saving: boolean
 }
 
@@ -132,6 +135,73 @@ function nativeApply(raw: unknown, pin: NonNullable<SourceGrant['preview']>, out
   return parsed.data.output_sha256
 }
 
+function batchPlan(raw: unknown, source: SourceGrant): FormBatchPlan {
+  const parsed = formBatchPlanSchema.safeParse(raw)
+  if (!parsed.success || parsed.data.changes.some(item =>
+      typeof item.value === 'string' &&
+      (item.value.length > FORM_TEXT_LIMIT || !/^[\x20-\x7e]*$/.test(item.value))) ||
+      new Set(parsed.data.changes.map(item => item.field_id)).size !== parsed.data.changes.length)
+    throw new Error('Queue 1–24 distinct supported form fields with valid values.')
+  const plan = parsed.data
+  if (plan.preview_field_id && !plan.changes.some(item => item.field_id === plan.preview_field_id))
+    throw new Error('Choose a queued field to inspect its preview.')
+  for (const item of plan.changes) {
+    const listing = source.listings.get(item.page_index)
+    const original = listing?.fields.find(field => field.id === item.field_id)
+    if (!listing || listing.source_sha256 !== plan.source_sha256 || !original ||
+        typeof original.value !== typeof item.value || original.value === item.value)
+      throw new Error('The form field queue changed. Read the page and queue it again.')
+  }
+  return plan
+}
+
+function sameBatch(a: FormBatchChange[], b: FormBatchChange[]): boolean {
+  return a.length === b.length && a.every((item, index) =>
+    item.page_index === b[index].page_index && item.field_id === b[index].field_id &&
+    item.value === b[index].value)
+}
+
+function nativeBatch(raw: unknown, plan: FormBatchPlan, source: SourceGrant): FormBatchPreview {
+  const parsed = formBatchPreviewSchema.safeParse(raw)
+  if (!parsed.success || parsed.data.source_sha256 !== plan.source_sha256 ||
+      parsed.data.changes.length !== plan.changes.length ||
+      (plan.preview_field_id && parsed.data.preview_field_id !== plan.preview_field_id) ||
+      (parsed.data.preview_field_id && !plan.changes.some(item => item.field_id === parsed.data.preview_field_id)))
+    throw new Error('The form packet preview changed. Preview the queue again.')
+  const result = parsed.data
+  for (let index = 0; index < plan.changes.length; ++index) {
+    const requested = plan.changes[index]
+    const actual = result.changes[index]
+    const listing = source.listings.get(requested.page_index)
+    const original = listing?.fields.find(field => field.id === requested.field_id)
+    if (!original || listing?.page_count !== result.page_count ||
+        actual.page_index !== requested.page_index || actual.field_id !== requested.field_id ||
+        actual.kind !== original.kind || actual.label !== original.label ||
+        actual.before !== original.value || actual.after !== requested.value ||
+        actual.rect.some((value, rectIndex) => value !== original.rect[rectIndex]))
+      throw new Error('The form packet preview does not match the queued fields.')
+  }
+  return result
+}
+
+function nativeBatchApply(raw: unknown, pin: NonNullable<SourceGrant['batchPreview']>, output: string): string {
+  const parsed = formBatchApplySchema.safeParse(raw)
+  if (!parsed.success || parsed.data.output_path !== output ||
+      parsed.data.source_sha256 !== pin.result.source_sha256 ||
+      parsed.data.page_count !== pin.result.page_count ||
+      parsed.data.preview_id !== pin.result.preview_id ||
+      parsed.data.changes.length !== pin.result.changes.length ||
+      parsed.data.changes.some((item, index) => {
+        const original = pin.result.changes[index]
+        return item.page_index !== original.page_index || item.field_id !== original.field_id ||
+          item.label !== original.label || item.kind !== original.kind ||
+          item.before !== original.before || item.after !== original.after ||
+          item.rect.some((value, rectIndex) => value !== original.rect[rectIndex])
+      }))
+    throw new Error('The engine reported a save, but the new PDF could not be verified. Check the destination before trying again.')
+  return parsed.data.output_sha256
+}
+
 async function destination(output: string, source: SourceGrant): Promise<string> {
   const selected = path.resolve(output)
   if (path.extname(selected).toLowerCase() !== '.pdf' ||
@@ -211,8 +281,9 @@ export function registerFormCopyIpc({ assertTrusted, runEngine, dialog, hiddenDe
     if (chooserGeneration.get(event.sender) !== choice)
       throw new Error('The PDF selection changed. Choose it again.')
     const prior = sources.get(event.sender)
-    if (prior) { ++prior.generation; delete prior.preview; delete prior.listing }
-    const grant: SourceGrant = { ...file, id: randomUUID(), generation: 0, saving: false }
+    if (prior) { ++prior.generation; delete prior.preview; delete prior.batchPreview; delete prior.listing }
+    const grant: SourceGrant = { ...file, id: randomUUID(), generation: 0,
+      listings: new Map(), saving: false }
     sources.set(event.sender, grant)
     return { sourceId: grant.id, name: path.basename(chosen) }
   })
@@ -232,6 +303,7 @@ export function registerFormCopyIpc({ assertTrusted, runEngine, dialog, hiddenDe
     if (source && source.id === id && !source.saving) {
       ++source.generation
       delete source.preview
+      delete source.batchPreview
     }
   })
 
@@ -242,6 +314,7 @@ export function registerFormCopyIpc({ assertTrusted, runEngine, dialog, hiddenDe
     const expectedSha = expected === undefined ? undefined : sha(expected)
     const generation = ++source.generation
     delete source.preview
+    delete source.batchPreview
     delete source.listing
     const raw = await engine<unknown>({ cmd: 'form_fields', path: source.canonical,
       page_index: selectedPage, include_page_image: true })
@@ -249,7 +322,13 @@ export function registerFormCopyIpc({ assertTrusted, runEngine, dialog, hiddenDe
     if (await sourceFor(event, id) !== source || source.generation !== generation ||
         (expectedSha !== undefined && result.source_sha256 !== expectedSha))
       throw new Error('The saved PDF changed. Choose it again.')
+    if ([...source.listings.values()].some(prior => prior.source_sha256 !== result.source_sha256 ||
+        prior.page_count !== result.page_count)) {
+      source.listings.clear()
+      throw new Error('The saved PDF changed. Choose it again.')
+    }
     source.listing = result
+    source.listings.set(selectedPage, result)
     return result
   })
 
@@ -308,6 +387,65 @@ export function registerFormCopyIpc({ assertTrusted, runEngine, dialog, hiddenDe
       return saved
     } catch (error) {
       delete source.preview
+      throw error
+    } finally {
+      source.saving = false
+    }
+  })
+
+  ipcMain.handle('formCopy:batchPreview', async (event, id: unknown, raw: unknown) => {
+    const source = await sourceFor(event, id)
+    if (source.saving) throw new Error('Finish saving the current copy first.')
+    const plan = batchPlan(raw, source)
+    const generation = ++source.generation
+    delete source.preview
+    delete source.batchPreview
+    const rawResult = await engine<unknown>({ cmd: 'form_batch_preview', path: source.canonical,
+      source_sha256: plan.source_sha256, changes: plan.changes,
+      include_images: true, preview_field_id: plan.preview_field_id })
+    if (await sourceFor(event, id) !== source || source.generation !== generation)
+      throw new Error('The form packet preview changed. Preview the queue again.')
+    const result = nativeBatch(rawResult, plan, source)
+    source.batchPreview = { plan: { source_sha256: plan.source_sha256, changes: plan.changes }, result }
+    return result
+  })
+
+  ipcMain.handle('formCopy:batchSave', async (event, id: unknown, raw: unknown, previewId: unknown) => {
+    const source = await sourceFor(event, id)
+    if (source.saving) throw new Error('Finish saving the current copy first.')
+    const plan = batchPlan(raw, source)
+    source.saving = true
+    try {
+      const pin = source.batchPreview
+      if (!pin || previewId !== pin.result.preview_id ||
+          plan.source_sha256 !== pin.plan.source_sha256 || !sameBatch(plan.changes, pin.plan.changes))
+        throw new Error('Preview this exact field queue before saving.')
+      const { dir, name } = path.parse(source.chosen)
+      let output: string | null
+      try {
+        const scripted = hiddenDevTest && process.env.WPT_DEV_FORM_COPY_SAVE
+        if (scripted) output = path.resolve(scripted)
+        else {
+          const options: Electron.SaveDialogOptions = { title: 'Save filled form packet as a new PDF',
+            defaultPath: path.join(dir, name + ' - filled.pdf'), filters: pdfFilter }
+          const parent = BrowserWindow.fromWebContents(event.sender)
+          const chosen = parent ? await dialog.showSaveDialog(parent, options) : await dialog.showSaveDialog(options)
+          output = chosen.canceled || !chosen.filePath ? null : path.resolve(chosen.filePath)
+        }
+      } catch { throw new Error('The save dialog could not open. Try again.') }
+      if (!output) return null // A canceled dialog keeps this exact preview available to retry.
+      if (await sourceFor(event, id) !== source || source.batchPreview !== pin)
+        throw new Error('Preview this field queue again before saving.')
+      output = await destination(output, source)
+      const result = await engine<unknown>({ cmd: 'form_batch_apply', path: source.canonical,
+        source_sha256: plan.source_sha256, changes: plan.changes,
+        preview_id: pin.result.preview_id, output_path: output, include_images: false })
+      const saved: FormCopySaved = { output, outputSha256: nativeBatchApply(result, pin, output) }
+      delete source.batchPreview
+      return saved
+    } catch (error) {
+      if (error instanceof Error && /source|saved PDF changed|choose the saved PDF again/i.test(error.message))
+        delete source.batchPreview
       throw error
     } finally {
       source.saving = false

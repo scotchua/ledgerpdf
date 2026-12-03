@@ -1150,15 +1150,19 @@ machine. Use `edit_copy_restore` with the exact parent PDF to undo the edit.
 
 **Fill a form** opens a saved interactive PDF on desktop or from the touch
 Tools menu. Choose a field on the page, enter a value or change a checkbox,
-then inspect the before and after views. The saved copy keeps the other fields
-interactive. This version supports one change per copy, simple single-line
-printable ASCII fields and checkboxes with saved appearances. If any field is
+then add it to the queue. You can change up to 24 distinct fields across pages.
+Review the old and new values together, open a before-and-after crop for any
+row, and save the whole set in one new interactive PDF. The app supports
+simple single-line printable ASCII fields and checkboxes with saved appearances. If any field is
 protected, grouped or unsupported, the app explains why it cannot fill that PDF.
 Encrypted, signed, scripted and private LedgerPDF review binders are excluded.
 
 Agents can list a page's fields with `form_fields`, preview a selected value
 with `form_fill_preview`, and save a new PDF with `form_fill_apply`. Apply
-requires the source revision, field ID and preview ID. Text values and checkbox
+requires the source revision, field ID and preview ID. To fill several fields
+together, use `form_batch_preview` with the ordered changes, then
+`form_batch_apply` with those changes and the returned preview ID.
+Text values and checkbox
 states are visible to an authorized agent. Page images stay in the desktop app.
 
 For a read-only comparison of saved PDFs, use `compare_pdf_info` on each file
