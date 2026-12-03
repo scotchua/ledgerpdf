@@ -109,6 +109,7 @@ import {
 import type { BinderPage, TapeSource } from '../renderer/src/session'
 import { recordFootingException } from '../renderer/src/footing-exceptions'
 import { reviewSnapshot } from '../renderer/src/review'
+import { markLocations } from '../renderer/src/mark-navigation'
 import { followUpFootingException, footingExceptionCoverSnapshot } from '../renderer/src/footing-exceptions'
 import { evidenceLocation, handoffDraftShape, handoffSchema } from '../renderer/src/handoff'
 import {
@@ -1311,6 +1312,24 @@ registerTool(
       )
     ]
     return text(rows.join('\n'))
+  }
+)
+
+registerTool(
+  'binder_mark_inventory',
+  {
+    title: 'Find review marks',
+    description: 'Read-only review mark inventory in binder page and visual order. Filter by mark token, including custom stamps. Returns stable mark ids, page provenance, normalized centers and short context; at most 100 per call.',
+    inputSchema: {
+      token: z.string().max(32).optional().describe('Exact mark token, such as tick, GL, date or connector'),
+      offset: z.number().int().min(0).max(100000).default(0),
+      limit: z.number().int().min(1).max(100).default(50)
+    }
+  },
+  async ({ token, offset, limit }) => {
+    const locations = markLocations(session, token)
+    return text(JSON.stringify({ total: locations.length, offset, count: Math.min(limit, Math.max(0, locations.length - offset)),
+      marks: locations.slice(offset, offset + limit) }))
   }
 )
 

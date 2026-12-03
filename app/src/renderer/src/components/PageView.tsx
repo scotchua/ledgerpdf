@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import type { MarkLocation } from '../mark-navigation'
+import { markRevealTarget } from '../mark-navigation'
 import {
   marksOnPage,
   pageProvenance,
@@ -100,6 +102,7 @@ export function PageView({
   session,
   sourceHighlight,
   sourceJumpSeq,
+  markReveal,
   page,
   pageIndex,
   pageCount,
@@ -131,6 +134,7 @@ export function PageView({
   session: Session
   sourceHighlight: TapeSource | null
   sourceJumpSeq: number
+  markReveal: { location: MarkLocation; seq: number } | null
   page: BinderPage | null
   pageIndex: number
   pageCount: number
@@ -173,6 +177,7 @@ export function PageView({
   const programmatic = useRef(false)
   /** The one pending arrival fallback, so a stale one cannot clear a live jump. */
   const settleTimer = useRef(0)
+  const consumedMarkReveal = useRef<number | null>(null)
 
   const pages = session.pages
 
@@ -315,6 +320,40 @@ export function PageView({
     requestAnimationFrame(() => el.querySelector<HTMLElement>('[data-source-highlight="true"]')?.focus({ preventScroll: true }))
   }, [sourceHighlight, sourceJumpSeq, topsKey])
 
+  /** Land once from the measured page slot; its canvas and marks may still be virtual. */
+  useLayoutEffect(() => {
+    const location = markReveal?.location
+    const seq = markReveal?.seq
+    const el = scroller.current
+    if (!location || seq === undefined || !el || selectedMarkId !== location.id ||
+      page?.id !== location.pageId || consumedMarkReveal.current === seq) return
+    const slot = Array.from(el.querySelectorAll<HTMLElement>('.page-slot'))
+      .find((item) => item.dataset.pageId === location.pageId)
+    if (!slot) return // every slot is laid out; never guess an offscreen page origin
+    const slotRect = slot.getBoundingClientRect()
+    const scrollerRect = el.getBoundingClientRect()
+    const target = markRevealTarget({
+      pageTop: el.scrollTop + slotRect.top - scrollerRect.top,
+      pageHeight: slotRect.height,
+      pageLeft: el.scrollLeft + slotRect.left - scrollerRect.left,
+      pageWidth: slotRect.width,
+      nx: location.nx, ny: location.ny,
+      viewportWidth: el.clientWidth, viewportHeight: el.clientHeight,
+      contentWidth: el.scrollWidth, contentHeight: el.scrollHeight
+    })
+    consumedMarkReveal.current = seq
+    programmatic.current = true
+    programmaticTarget.current = target.top
+    el.scrollTo({ ...target, behavior: 'auto' })
+    setScrollTop(target.top) // materialize a distant virtual page on the next render
+    if (settleTimer.current) window.clearTimeout(settleTimer.current)
+    settleTimer.current = window.setTimeout(() => {
+      programmatic.current = false
+      programmaticTarget.current = null
+      settleTimer.current = 0
+    }, 1200)
+  }, [markReveal?.seq, selectedMarkId, page?.id, topsKey])
+
   const nudgeZoom = useCallback(
     (dir: 1 | -1) => setZoom({ mode: 'scale', factor: stepFrom(effective, dir) }),
     [effective]
@@ -429,7 +468,8 @@ export function PageView({
 
           <ReadingRuler visible={rulerVisible} scroller={scroller} />
           <div className="sheet-scroll" ref={scroller} onScroll={onScroll}>
-            <div className="sheet-column" style={{ height: totalHeight }}>
+            <div className="sheet-column" style={{ height: totalHeight,
+              minWidth: Math.max(0, ...pages.map((item) => Math.ceil(pageSize(item).w * effective))) }}>
                 {pages.map((p, i) => {
                   const top = tops[i]
                   const h = heights[i]

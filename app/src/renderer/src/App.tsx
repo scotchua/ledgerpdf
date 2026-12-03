@@ -15,6 +15,7 @@ import { StatusMenu } from './components/StatusMenu'
 import { ColorMenu } from './components/ColorMenu'
 import { ExportMenu } from './components/ExportMenu'
 import { LegendMenu } from './components/LegendMenu'
+import type { MarkLocation } from './mark-navigation'
 import { StampMenu } from './components/StampMenu'
 import {
   addPaletteStamp, applyStampLibraryImport, exportStampLibrary, parseStampLibrary, previewStampLibraryImport,
@@ -233,6 +234,7 @@ export default function App(): React.JSX.Element {
   }
   const [agentPanelOpen, setAgentPanelOpen] = useState(false)
   const [selectedMarkId, setSelectedMarkId] = useState<string | null>(null)
+  const [markReveal, setMarkReveal] = useState<{ location: MarkLocation; seq: number } | null>(null)
   const [activeTapeId, setActiveTapeId] = useState<string | null>(null)
   const [tapeBuffer, setTapeBuffer] = useState('')
   const [tapeOp, setTapeOp] = useState<TapeOp>('+')
@@ -1062,6 +1064,14 @@ export default function App(): React.JSX.Element {
     () => (session.marks ?? []).find((m) => m.id === selectedMarkId) ?? null,
     [session.marks, selectedMarkId]
   )
+  const navigateMark = useCallback((location: MarkLocation) => {
+    // Navigation changes view state only. It must not call apply(), record(), or arm a tool.
+    setCurrentId(location.pageId)
+    setSourceHighlight(null)
+    setSelectedMarkId(location.id)
+    setSelectedShapeId(null)
+    setMarkReveal((previous) => ({ location, seq: (previous?.seq ?? 0) + 1 }))
+  }, [])
 
   const rememberMarkSize = useCallback((mark: Pick<Mark, 'kind' | 'text'>, value: number) => {
     const key = markSizePreferenceKey(mark)
@@ -2730,6 +2740,8 @@ export default function App(): React.JSX.Element {
         <LegendMenu
           session={session}
           busy={busy}
+          selectedMarkId={selectedMarkId}
+          onNavigateMark={navigateMark}
           onMeaning={(token, meaning) =>
             apply(setLegend(session, token, meaning), 'Legend updated.')
           }
@@ -3128,6 +3140,7 @@ export default function App(): React.JSX.Element {
             />
             <PageView
               session={session}
+              markReveal={markReveal}
               sourceHighlight={displayedSourceHighlight}
               sourceJumpSeq={sourceJumpSeq}
               page={current}

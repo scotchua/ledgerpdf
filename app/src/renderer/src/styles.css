@@ -2245,6 +2245,48 @@ button.link {
   align-self: flex-start;
 }
 
+.mark-navigator-toggle,
+.mark-navigator button,
+.mark-navigator select {
+  min-height: 44px;
+}
+
+.mark-navigator {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+}
+
+.mark-navigator-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.mark-navigator-controls button { flex: 1; }
+
+.mark-navigator-results {
+  max-height: 220px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.mark-navigator-results button {
+  text-align: left;
+  white-space: normal;
+}
+
+.mark-navigator-results small {
+  display: block;
+  color: var(--muted);
+}
+
 /* The connector's ring in the TOOLBAR, showing the next label. Sized in px
    rather than scaled like the mark: this one is a button, not content. */
 .conn-ring {

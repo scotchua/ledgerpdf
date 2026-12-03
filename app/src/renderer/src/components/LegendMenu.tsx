@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { TICKMARK_PRESETS, tokenGlyph, type Session, legendEntries } from '../session'
+import { adjacentMark, markLocations, type MarkLocation } from '../mark-navigation'
 
 /**
  * What the tickmarks in this binder MEAN.
@@ -22,15 +23,21 @@ export function LegendMenu({
   onMeaning,
   onAddStamp,
   onAddPage,
+  selectedMarkId,
+  onNavigateMark,
   busy
 }: {
   session: Session
   onMeaning: (token: string, meaning: string) => void
   onAddStamp: (token: string, meaning: string) => void
   onAddPage: () => void
+  selectedMarkId: string | null
+  onNavigateMark: (location: MarkLocation) => void
   busy: boolean
 }): React.JSX.Element {
   const [open, setOpen] = useState(false)
+  const [finding, setFinding] = useState(false)
+  const [token, setToken] = useState('')
   const wrap = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -53,6 +60,10 @@ export function LegendMenu({
   }, [open])
 
   const inUse = legendEntries(session)
+  const allMarks = markLocations(session)
+  const tokens = [...new Set(allMarks.map((mark) => mark.token))].sort()
+  const matches = token ? allMarks.filter((mark) => mark.token === token) : allMarks
+  const selectedIndex = matches.findIndex((mark) => mark.id === selectedMarkId)
   const undefinedCount = inUse.filter((r) => !r.meaning).length
   const palette = new Set(session.stamps ?? [])
   // Offer only what is not already available and not already explained:
@@ -79,6 +90,37 @@ export function LegendMenu({
 
       {open && (
         <div className="menu legend-panel">
+          <button className="mark-navigator-toggle" type="button" aria-expanded={finding}
+            onClick={() => setFinding((value) => !value)}>
+            {finding ? 'Hide mark navigator' : `Find marks (${allMarks.length})`}
+          </button>
+          {finding && (
+            <div className="mark-navigator" aria-label="Mark navigator">
+              <label htmlFor="mark-navigator-filter">Mark type</label>
+              <select id="mark-navigator-filter" value={token} onChange={(event) => setToken(event.target.value)}>
+                <option value="">All marks</option>
+                {tokens.map((value) => <option key={value} value={value}>{value}</option>)}
+              </select>
+              <div className="mark-navigator-controls">
+                <button type="button" disabled={!matches.length} aria-label="Previous mark"
+                  onClick={() => { const next = adjacentMark(matches, selectedMarkId, -1); if (next) onNavigateMark(next) }}>Previous</button>
+                <span aria-live="polite">{selectedIndex < 0 ? 0 : selectedIndex + 1} of {matches.length}</span>
+                <button type="button" disabled={!matches.length} aria-label="Next mark"
+                  onClick={() => { const next = adjacentMark(matches, selectedMarkId, 1); if (next) onNavigateMark(next) }}>Next</button>
+              </div>
+              {matches.length === 0 && <p className="menu-note">No matching marks in this binder.</p>}
+              <div className="mark-navigator-results">
+                {matches.map((mark) => (
+                  <button key={mark.id} type="button" className={mark.id === selectedMarkId ? 'on' : ''}
+                    aria-current={mark.id === selectedMarkId ? 'true' : undefined}
+                    onClick={() => onNavigateMark(mark)}>
+                    <strong>{mark.token}</strong> · Binder page {mark.pageNumber} · {mark.pageContext}
+                    {mark.context && <small>{mark.context}</small>}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
           <div className="menu-title">Tickmarks in this binder</div>
           {inUse.length === 0 ? (
             <p className="menu-note">

@@ -307,6 +307,22 @@ check(
 // Place one to throw away, so the remove path is exercised without disturbing
 // the marks the export assertions below depend on.
 await call('binder_place_mark', { pageId: pageIds[1], kind: 'cross', nx: 0.2, ny: 0.2 })
+const beforeInventory = (await call('binder_status')).text
+const inventory = JSON.parse((await call('binder_mark_inventory', { limit: 2 })).text)
+const inventoryTail = JSON.parse((await call('binder_mark_inventory', { offset: 2, limit: 2 })).text)
+const customInventory = JSON.parse((await call('binder_mark_inventory', { token: 'TB' })).text)
+check('mark inventory is bounded, paginated and ordered by page then visual position',
+  inventory.total === 4 && inventory.marks.length === 2 && inventoryTail.marks.length === 2 &&
+  inventory.marks[0].token === 'tick' && inventory.marks[1].token === 'TB' &&
+  inventoryTail.marks[0].token === 'date' && inventoryTail.marks[1].token === 'cross' &&
+  inventory.marks[0].pageId === pageIds[0] && inventoryTail.marks[1].pageId === pageIds[1])
+check('custom mark inventory returns stable id, exact normalized center and short context',
+  customInventory.total === 1 && customInventory.marks[0].id === markIds[1] &&
+  customInventory.marks[0].nx === 0.4 && customInventory.marks[0].ny === 0.45 &&
+  customInventory.marks[0].context.includes('Tied to trial balance'))
+check('mark inventory is read-only and refuses unbounded requests',
+  (await call('binder_status')).text === beforeInventory &&
+  (await call('binder_mark_inventory', { limit: 101 })).isError)
 const spare = [...(await call('binder_annotations', { pageId: pageIds[1] })).text.matchAll(/\bmk_\d+\b/g)]
 const removed = await call('binder_remove_marks', { markIds: [spare[0][0]] })
 check(
