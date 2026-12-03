@@ -662,6 +662,7 @@ export default function App(): React.JSX.Element {
           if (res.ok && res.probe) {
             const probe = res.probe as ProbeWire
             probes.push(probe)
+            for (const w of probe.warnings ?? []) caveats.push(`${baseName(p)} — ${w}`)
             for (const w of probe.sheet?.warnings ?? []) caveats.push(w)
           } else {
             failed.push(`${baseName(p)}: ${res.error ?? 'unreadable'}`)

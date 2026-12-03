@@ -72,6 +72,7 @@ import {
   setLegend,
   deletePages,
   formatAmount,
+  formatBinderPageLabel,
   formatCalendarDate,
   formatCents,
   parseMoney,
@@ -360,9 +361,12 @@ function pageTable(s: Session, options: { startPage?: number; pageCount?: number
 
   const rows = s.pages.slice(first, end).map((p, i) => {
     const src = sources.get(p.source)
+    const physical = first + i + 1
+    const label = formatBinderPageLabel(s, first + i)
     return [
-      String(first + i + 1),
+      String(physical),
       p.id,
+      label !== String(physical) ? `label ${JSON.stringify(label)}` : '',
       src?.name ?? p.source,
       `p.${p.index + 1}`,
       p.rotate ? `${p.rotate}°` : '',
@@ -491,7 +495,8 @@ registerTool(
       const outline = probe.outline?.length
         ? `\noutline:\n${probe.outline.map((n) => `  ${n.title} → p.${(n.dest_page ?? 0) + 1}`).join('\n')}`
         : '\noutline: none'
-      return text(`${baseName(probe.path)} — ${probe.n_pages} page(s)${outline}`)
+      const warnings = probe.warnings?.length ? `\nWarnings: ${probe.warnings.join('; ')}` : ''
+      return text(`${baseName(probe.path)} — ${probe.n_pages} page(s)${outline}${warnings}`)
     } catch (e) {
       return fail(String((e as Error).message))
     }
@@ -503,7 +508,7 @@ registerTool(
   {
     title: 'Binder status',
     description:
-      'The current binder: totals plus page ids, source file and source page. Defaults to the first 300 pages; use startPage and pageCount to page through the complete binder after a reorder.',
+      'The current binder: physical page positions, permanent page ids, logical PDF page labels when different, source file and source page. Defaults to the first 300 pages; use startPage and pageCount to page through the complete binder after a reorder. Use page ids for agent actions, never labels, which can duplicate.',
     inputSchema: {
       startPage: z.number().int().min(1).max(1_000_000).optional().describe('1-based binder page to start listing; default 1'),
       pageCount: z.number().int().min(1).max(300).optional().describe('Number of pages to list, 1-300; default 300')
@@ -741,11 +746,16 @@ registerTool(
   },
   async ({ paths }) => {
     const failed: string[] = []
+    const warnings: string[] = []
     let next = session
     for (const p of paths) {
       try {
         const res = await runEngine({ cmd: 'probe', path: resolveSource(p) })
-        if (res.ok) next = addSource(next, res.probe as ProbeWire)
+        if (res.ok) {
+          const probe = res.probe as ProbeWire
+          next = addSource(next, probe)
+          warnings.push(...(probe.warnings ?? []).map((warning) => `${baseName(p)}: ${warning}`))
+        }
         else failed.push(`${baseName(p)}: ${res.error}`)
       } catch (e) {
         failed.push(`${baseName(p)}: ${(e as Error).message}`)
@@ -757,6 +767,7 @@ registerTool(
     return text(
       `Added ${added} file(s). ${summary(session)}` +
         (failed.length ? `\nFailed: ${failed.join('; ')}` : '') +
+        (warnings.length ? `\nWarnings: ${warnings.join('; ')}` : '') +
         (added ? `\n\n${pageTable(session)}` : '')
     )
   }
@@ -2812,7 +2823,9 @@ registerTool(
     const tapes = (session.tapes ?? []).filter((t) => t.page === page.id)
     const bookmark = flatBookmarks(buildBookmarks(session)).find((line) => line.includes(page.id))
     const lines = [
-      `Binder page ${at + 1} of ${session.pages.length} — ${page.id}`,
+      `Binder page ${at + 1} of ${session.pages.length} — ${page.id}` +
+        (formatBinderPageLabel(session, at) !== String(at + 1)
+          ? ` · label ${JSON.stringify(formatBinderPageLabel(session, at))}` : ''),
       `source: ${src?.name ?? page.source} p.${page.index + 1}${page.rotate ? ` · rotated ${page.rotate}°` : ''}`,
       st ? `status: ${st.label}` : '',
       bookmark ? `bookmark: ${bookmark.trim()}` : '',

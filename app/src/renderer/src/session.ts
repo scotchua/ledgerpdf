@@ -61,6 +61,8 @@ export interface SourceDoc {
 
 export interface BinderPage {
   id: string
+  /** Exact native logical label from the imported PDF, anchored to this page ID. */
+  sourceLabel?: string
   /** Original input bytes and ordinal, retained when an editable PDF becomes its own source. */
   evidenceOrigin?: { fingerprint: string; sourceIndex: number }
   source: string
@@ -455,6 +457,13 @@ export function numbering(session: Session): Numbering {
   return { ...DEFAULT_NUMBERING, ...(session.numbering ?? {}) }
 }
 
+/** Logical label shown by PDF viewers for this final binder position. */
+export function formatBinderPageLabel(session: Session, index: number): string {
+  const config = numbering(session)
+  if (config.enabled) return formatPageNumber(index, session.pages.length, config)
+  return session.pages[index]?.sourceLabel ?? String(index + 1)
+}
+
 /** Where the number sits, normalized to the page as displayed. */
 export function numberAnchor(corner: Numbering['corner']): { nx: number; ny: number } {
   const inset = 0.055
@@ -752,7 +761,7 @@ export interface ExportSpec {
   /** The editable session, stored inside the binder. Absent on a flattened copy. */
   session?: Session
   source_fingerprints?: Record<string, SourceFingerprint>
-  pages: Array<{ id: string; source: string; index: number; rotate: number }>
+  pages: Array<{ id: string; source: string; index: number; rotate: number; label?: string }>
   bookmarks: BookmarkNode[]
   /** Engine-side annotation specs — review marks, tapes and shapes. */
   annotations: Array<Record<string, unknown>>
@@ -783,7 +792,9 @@ export interface ProbeWire {
   n_pages: number
   /** Absent for PDFs; "image" when the engine wrapped a picture into a page. */
   kind?: string
-  pages: Array<{ index: number; rotate: number; mediabox: number[]; cropbox: number[] | null }>
+  pages: Array<{ index: number; rotate: number; mediabox: number[]; cropbox: number[] | null; source_label?: string }>
+  /** Optional metadata issues do not stop page import. */
+  warnings?: string[]
   outline: Array<{ title: string; dest_page: number | null; children: unknown[] }>
   image?: { pixels: number[]; lossless: boolean; reason: string }
   /**
@@ -867,6 +878,7 @@ export function addSource(session: Session, probe: ProbeWire): Session {
     const quarter = (((p.rotate % 360) + 360) % 360) % 180 !== 0
     return {
       id: `pg_${++seq}`,
+      ...(p.source_label !== undefined ? { sourceLabel: p.source_label } : {}),
       source: sourceId,
       index: p.index,
       rotate: 0,
@@ -945,6 +957,7 @@ export function rebindToBinder(
       : tapeSourceIdentity(session, page)
     return {
       id: page.id,
+      ...(page.sourceLabel !== undefined ? { sourceLabel: page.sourceLabel } : {}),
       ...(fingerprint ? { evidenceOrigin: { fingerprint, sourceIndex } } : {}),
       source: BINDER_SOURCE_ID,
       index,
@@ -1053,7 +1066,14 @@ export function recoverBinderAutosave(
     }
   }
 
-  const recovered = rebindToBinder(parsed.session, probe, workingPath, binderName, changedEvidencePageIds)
+  // A pre-feature autosave has no sourceLabel field. Labels do not identify
+  // page content, so restore any known baseline label by stable page ID.
+  const labelsById = new Map(rebound.pages.map((page) => [page.id, page.sourceLabel]))
+  const withLabels = { ...parsed.session, pages: parsed.session.pages.map((page) =>
+    page.sourceLabel !== undefined || labelsById.get(page.id) === undefined
+      ? page : { ...page, sourceLabel: labelsById.get(page.id) }
+  ) }
+  const recovered = rebindToBinder(withLabels, probe, workingPath, binderName, changedEvidencePageIds)
   if (recovered.error) {
     return { error: recovered.error, ...(savedAt ? { savedAt } : {}) }
   }
@@ -2948,6 +2968,8 @@ export function toExportSpec(
   const { flatten = false, embedSession = false, includeVariance = true, ...bookmarkOpts } = opts
   checkGraphicState(session)
   const graphicAssets = usedGraphicAssets(session, false)
+  const emitPageLabels = numbering(session).enabled ||
+    session.pages.some((page) => page.sourceLabel !== undefined)
   const used = new Set(session.pages.map((p) => p.source))
   const sources: Record<string, string> = {}
   const sourceFingerprints: Record<string, SourceFingerprint> = {}
@@ -2961,11 +2983,12 @@ export function toExportSpec(
     sources,
     ...(Object.keys(graphicAssets).length ? { graphicAssets } : {}),
     ...(Object.keys(sourceFingerprints).length ? { source_fingerprints: sourceFingerprints } : {}),
-    pages: session.pages.map((p) => ({
+    pages: session.pages.map((p, index) => ({
       id: p.id,
       source: p.source,
       index: p.index,
-      rotate: p.rotate
+      rotate: p.rotate,
+      ...(emitPageLabels ? { label: formatBinderPageLabel(session, index) } : {})
     })),
     bookmarks: buildBookmarks(session, bookmarkOpts),
     // Both ends must still be in the binder: the engine resolves target_page
@@ -3153,6 +3176,11 @@ export function parseSession(raw: unknown): { session: Session } | { error: stri
   const known = new Set(s.sources.map((x) => x.id))
   for (const p of s.pages) {
     if (!known.has(p.source)) return { error: `page ${p.id} references unknown source ${p.source}` }
+    // The PDF engine limits labels to 1,024 Unicode code points.
+    if (p.sourceLabel !== undefined && (typeof p.sourceLabel !== 'string' ||
+      p.sourceLabel.length > 2048 || Array.from(p.sourceLabel).length > 1024)) {
+      return { error: `page ${p.id} has an invalid source page label` }
+    }
   }
   const pageIds = new Set(s.pages.map((p) => p.id))
   const exceptions = s.footingExceptions === undefined ? undefined : footingExceptionsSchema.safeParse(s.footingExceptions)

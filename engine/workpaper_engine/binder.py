@@ -35,6 +35,7 @@ import pikepdf
 from pikepdf import Array, Name, OutlineItem
 
 from . import appearance, documents, graphic_stamps, images, session_store, sheets, shapes, status
+from .page_labels import write_page_labels
 from .geometry import PageGeom, page_geom, visual_to_user
 from .probe import fingerprint_file, sanitize_text
 
@@ -204,6 +205,16 @@ def export_binder(spec: dict) -> dict:
                     page_obj = out.pages[i].obj
                     current = int(page_obj.get(Name.Rotate, 0))
                     page_obj.Rotate = (current + delta) % 360
+
+            # Page labels live in the document catalog, not on the copied page
+            # objects. Source trees cannot survive assembly/reorder as-is.
+            # Omit the tree for an old unlabeled binder with no output override;
+            # its viewers already display physical 1-based page numbers.
+            if any("label" in entry for entry in spec["pages"]):
+                write_page_labels(out, [entry.get("label", str(i + 1))
+                                        for i, entry in enumerate(spec["pages"])])
+            elif Name.PageLabels in out.Root:
+                del out.Root.PageLabels
 
             # 2a. Source annotations are part of the imported document, even
             #     when LedgerPDF originally produced them. Editable reopen

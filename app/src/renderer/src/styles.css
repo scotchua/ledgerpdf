@@ -234,6 +234,9 @@ button.link {
   grid-template-columns: 1fr;
 }
 
+.page-logical-label { font-weight: 600; }
+.thumb-logical-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
 /* thumbnail rail */
 
 .rail {

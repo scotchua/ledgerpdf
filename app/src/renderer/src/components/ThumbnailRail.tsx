@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   SHAPE_COLORS,
+  formatBinderPageLabel,
   marksByPage,
   statusOf,
   pageProvenance,
@@ -100,6 +101,7 @@ export function ThumbnailRail({
       }}
     >
       {session.pages.map((page, i) => {
+        const label = formatBinderPageLabel(session, i)
         const pageMarks = marks.get(page.id) ?? []
         // The rail is where review coverage is read at a glance, so a status
         // shows as the frame colour rather than another badge to hunt for.
@@ -155,6 +157,7 @@ export function ThumbnailRail({
           </div>
           <div className="thumb-meta">
             <span className="thumb-num">{i + 1}</span>
+            {label && label !== String(i + 1) && <span className="thumb-logical-label" title={`Page label ${label}`}>{label}</span>}
             {status && (
               <span
                 className="thumb-status"

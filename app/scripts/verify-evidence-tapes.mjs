@@ -33,6 +33,8 @@ from pathlib import Path
 from reportlab.pdfgen.canvas import Canvas
 for name, rows in [('summary',[('Reported', '25,250.00')]), ('jan',[('January receipt','12,450.00')]), ('feb',[('Prior-year comparative','8,175.00'),('February receipt','8,175.00')]), ('mar',[('March receipt','4,375.00')])]:
     canvas = Canvas(str(Path(sys.argv[1]) / (name + '.pdf')), pagesize=(612,792))
+    if name == 'feb':
+        canvas.addPageLabel(0, prefix='Schedule B-2')
     for i,(label, amount) in enumerate(rows):
         canvas.drawString(64,590-i*54,label)
         canvas.drawRightString(475,590-i*54,amount)
@@ -108,6 +110,7 @@ from pathlib import Path
 root = Path(sys.argv[1])
 for name in ['editable.pdf', 'recipient.pdf']:
     with pikepdf.open(root/name) as pdf:
+        assert pdf.pages[1].label == 'Schedule B-2', 'the February source keeps its native label after repagination'
         links = [a for a in pdf.pages[3].Annots if a.Subtype == pikepdf.Name.Link]
         assert len(links) == 3, (name, len(links))
         for i, a in enumerate(links):

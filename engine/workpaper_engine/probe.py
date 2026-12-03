@@ -18,6 +18,7 @@ from pikepdf import Name
 from .images import is_image, probe_image
 from .documents import is_doc, probe_doc
 from .sheets import is_sheet, probe_sheet
+from .page_labels import explicit_page_labels
 
 
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
@@ -140,6 +141,8 @@ def probe_pdf(path: str) -> dict:
 
     with pikepdf.open(path) as pdf:
         page_map = _page_index_map(pdf)
+        label_warnings: list[str] = []
+        native_labels = explicit_page_labels(pdf, label_warnings)
         pages = []
         for i, page in enumerate(pdf.pages):
             obj = page.obj
@@ -160,6 +163,7 @@ def probe_pdf(path: str) -> dict:
                     "mediabox": media,
                     "cropbox": crop,
                     "rotate": int(obj.get(Name.Rotate, 0)),
+                    **({"source_label": native_labels[i]} if i in native_labels else {}),
                     "annotations": annots,
                 }
             )
@@ -170,5 +174,6 @@ def probe_pdf(path: str) -> dict:
             "n_pages": len(pages),
             "pages": pages,
             "outline": outline_dicts,
+            **({"warnings": label_warnings} if label_warnings else {}),
             "fingerprint": fingerprint_file(path),
         }

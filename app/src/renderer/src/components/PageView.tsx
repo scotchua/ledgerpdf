@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import type { MarkLocation } from '../mark-navigation'
 import { markRevealTarget } from '../mark-navigation'
 import {
+  formatBinderPageLabel,
   marksOnPage,
   pageProvenance,
   pageSize,
@@ -442,6 +443,8 @@ export function PageView({
     [effective]
   )
 
+  const logicalLabel = page ? formatBinderPageLabel(session, pageIndex) : ''
+  const showLabel = !!logicalLabel && logicalLabel !== String(pageIndex + 1)
   return (
     <div className="pageview" ref={holder} onWheel={onWheel}>
       {pages.length > 0 ? (
@@ -463,6 +466,7 @@ export function PageView({
                   if (!Number.isNaN(n)) onGoto(n - 1)
                 }}
                 title="Jump to binder page"
+                aria-label="Physical binder page"
               />
               <span className="pagetotal">/ {pageCount}</span>
               <button
@@ -474,6 +478,7 @@ export function PageView({
               </button>
             </span>
             <span className="pageview-caption" title={page ? pageProvenance(session, page) : ''}>
+              {showLabel && <span className="page-logical-label" title={logicalLabel}>Label {logicalLabel} · </span>}
               {page ? pageProvenance(session, page) : ''}
               {page && page.rotate !== 0 && <span className="tag">rotated {page.rotate}°</span>}
             </span>
