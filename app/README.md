@@ -1286,6 +1286,15 @@ working review binders and unsupported annotations require a different workflow.
 Agents use `extract_info`, `extract_preview` and `extract_apply`. Page
 extraction preserves native PDF resources and is unsuitable for redaction.
 
+For a document with top-level bookmarks that begin on distinct whole pages,
+**Bookmark section** lists each title alongside its physical page range.
+Choose one section to review its pages, original labels, and the bookmarks
+and links that will be omitted. Pages before the first bookmark belong to
+no section. The final section extends through the end of the PDF. When
+bookmarks start mid-page, overlap, or arrive out of order, enter the desired
+physical pages manually. Agents can pass a listed `section_id` as the
+`sectionId` argument to preview and save the same range into a new file.
+
 Choose **Crop a page** in the page tools workspace to set margins on a saved
 PDF. Enter the points to remove from each edge as the page appears on screen
 (72 points per inch). Preview the result and save a separate file. The crop

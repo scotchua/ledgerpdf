@@ -72,7 +72,8 @@ import { compareInfoSchema, comparePageNumberSchema, comparePagesSchema, compare
   compareShaSchema, COMPARE_RANGE_LIMIT, publicComparison, publicRangeComparison,
   safeCompareError } from './compare-pages'
 import { EXTRACT_MAX_SELECTED_PAGES, EXTRACT_MAX_SOURCE_PAGES, extractApplySchema,
-  extractInfoSchema, extractPreviewSchema, physicalPageNumbersToIndices } from '../shared/extract-pages'
+  extractInfoSchema, extractPreviewSchema, bookmarkSectionIndices,
+  physicalPageNumbersToIndices, type ExtractBookmarkSection } from '../shared/extract-pages'
 import { cropApplySchema, cropInfoSchema, cropMarginsSchema, cropPageNumberSchema,
   cropPreviewSchema, cropShaSchema, publicCropResult, safeCropError } from './crop-page'
 import { searchableCopyBackendSchema, searchableCopyApplySchema,
@@ -1705,15 +1706,36 @@ const safeExtractError = (error: unknown): string => {
   return code && extractErrorCodes.has(code) ? code : 'EXTRACT_OPERATION_REFUSED'
 }
 const extractLiveRefusal = 'Page extraction apply is unavailable during live access.'
+const extractSectionIdSchema = z.string().regex(/^[a-f0-9]{64}$/)
 const publicExtractPlan = (plan: { page_indices: number[] } & Record<string, unknown>): unknown => ({
   ...plan, pageNumbers: plan.page_indices.map((index) => index + 1)
 })
+
+/** Resolve a section only from fresh, same-revision native outline discovery. */
+async function extractSelection(source: string, digest: string, pageNumbers?: number[], sectionId?: string):
+  Promise<{ indices: number[]; selectedSection?: ExtractBookmarkSection }> {
+  if ((pageNumbers === undefined) === (sectionId === undefined)) throw new Error('EXTRACT_INVALID_PAGES')
+  if (pageNumbers !== undefined) {
+    return { indices: physicalPageNumbersToIndices(pageNumbers, EXTRACT_MAX_SOURCE_PAGES) }
+  }
+  const reply = await runEngine({ cmd: 'extract_info', path: source })
+  if (!reply.ok) throw new Error(safeExtractError(reply.error))
+  const info = extractInfoSchema.parse(reply.result)
+  if (info.source_sha256 !== digest) throw new Error('EXTRACT_SOURCE_CHANGED')
+  try {
+    const indices = bookmarkSectionIndices(info, sectionId!)
+    const selectedSection = info.bookmark_sections!.find(section => section.section_id === sectionId)!
+    return { indices, selectedSection }
+  } catch {
+    throw new Error('EXTRACT_INVALID_PAGES')
+  }
+}
 
 registerTool(
   'extract_info',
   {
     title: 'Inspect a PDF for page extraction',
-    description: 'Read the current SHA-256, physical page count and all logical page labels from one approved PDF. Physical page numbers remain distinct from labels. No file or binder is changed.',
+    description: 'Read the current SHA-256, physical page count, logical page labels, and complete source-bound top-level bookmark sections from one approved PDF. Duplicate section titles have distinct IDs. Ambiguous outlines expose no automatic section selection; physical page numbers remain available. No file or binder is changed.',
     inputSchema: { path: editCopyPathSchema.describe('Existing regular PDF in an approved folder') }
   },
   async ({ path: requested }) => {
@@ -1741,23 +1763,25 @@ registerTool(
   'extract_preview',
   {
     title: 'Preview selected PDF pages as a copy',
-    description: 'Preview 1–100 distinct physical pages in the given 1-based order from an approved PDF of at most 500 pages. Returns selected logical labels, bookmark/link omission counts and a plan token. No file or binder is changed.',
+    description: 'Preview either 1–100 distinct 1-based physical pageNumbers in the given order, or one exact sectionId from fresh extract_info discovery, from an approved PDF of at most 500 pages. Section titles alone do not select pages. Returns labels, bookmark/link omission counts and a plan token. No file or binder is changed.',
     inputSchema: {
       path: editCopyPathSchema,
       sourceSha256: formShaSchema,
-      pageNumbers: extractPageNumbersSchema
+      pageNumbers: extractPageNumbersSchema.optional(),
+      sectionId: extractSectionIdSchema.optional()
     }
   },
-  async ({ path: requested, sourceSha256, pageNumbers }) => {
+  async ({ path: requested, sourceSha256, pageNumbers, sectionId }) => {
     try {
-      const indices = physicalPageNumbersToIndices(pageNumbers, EXTRACT_MAX_SOURCE_PAGES)
       const source = resolveEditCopyPdf(requested, 'previewing PDF page extraction')
       const info = statSync(source)
       assertFormSourceSize(info.size)
       const digest = sourceSha256.toLowerCase()
       if (sha256FileSync(source) !== digest) return fail('EXTRACT_SOURCE_CHANGED')
+      const { indices, selectedSection } = await extractSelection(source, digest, pageNumbers, sectionId)
       const res = await runEngine({ cmd: 'extract_preview', path: source,
-        source_sha256: digest, page_indices: indices })
+        source_sha256: digest, page_indices: indices,
+        ...(selectedSection ? { section_id: selectedSection.section_id } : {}) })
       if (!res.ok) return fail(safeExtractError(res.error))
       const parsed = extractPreviewSchema.parse(res.result)
       if (parsed.source_sha256 !== digest ||
@@ -1767,7 +1791,8 @@ registerTool(
           !sameEditCopyFile(source, info.dev, info.ino) || sha256FileSync(source) !== digest) {
         return fail('EXTRACT_SOURCE_CHANGED')
       }
-      return text(JSON.stringify({ ok: true, result: publicExtractPlan(parsed) }, null, 2))
+      return text(JSON.stringify({ ok: true, result: publicExtractPlan({ ...parsed,
+        ...(selectedSection ? { selected_section: selectedSection } : {}) }) }, null, 2))
     } catch (error) {
       return fail(safeExtractError(error))
     }
@@ -1778,33 +1803,35 @@ registerTool(
   'extract_apply',
   {
     title: 'Create a PDF copy with selected pages',
-    description: 'Apply the exact ordered page preview to a new, absent PDF in an approved folder. Requires source SHA-256 and preview ID. The source and open binder remain unchanged; unavailable during live access.',
+    description: 'Apply the exact physical-page or source-bound bookmark-section preview to a new, absent PDF in an approved folder. Supply exactly one of pageNumbers or sectionId, plus source SHA-256 and preview ID. The source and open binder remain unchanged; unavailable during live access.',
     inputSchema: {
       path: editCopyPathSchema,
       sourceSha256: formShaSchema,
-      pageNumbers: extractPageNumbersSchema,
+      pageNumbers: extractPageNumbersSchema.optional(),
+      sectionId: extractSectionIdSchema.optional(),
       previewId: z.string().min(1).max(256),
       output: editCopyPathSchema
     }
   },
-  async ({ path: requested, sourceSha256, pageNumbers, previewId, output }) => {
+  async ({ path: requested, sourceSha256, pageNumbers, sectionId, previewId, output }) => {
     if (owner) return fail(extractLiveRefusal)
     let cleaned = true
     try {
-      const indices = physicalPageNumbersToIndices(pageNumbers, EXTRACT_MAX_SOURCE_PAGES)
       const source = resolveEditCopyPdf(requested, 'reading a PDF for page extraction')
       const destination = resolveNewEditCopyPdf(output, source)
       const info = statSync(source)
       assertFormSourceSize(info.size)
       const digest = sourceSha256.toLowerCase()
       if (sha256FileSync(source) !== digest) return fail('EXTRACT_SOURCE_CHANGED')
+      const { indices, selectedSection } = await extractSelection(source, digest, pageNumbers, sectionId)
       await assertNoActiveLiveEndpoint()
       const stage = createEditCopyStage(destination)
       let publicResult: unknown
       try {
         const res = await runEngine({ cmd: 'extract_apply', path: source,
           source_sha256: digest, page_indices: indices, preview_id: previewId,
-          output_path: stage.file })
+          output_path: stage.file,
+          ...(selectedSection ? { section_id: selectedSection.section_id } : {}) })
         if (!res.ok) throw new Error(safeExtractError(res.error))
         const prepared = extractApplySchema.parse(res.result)
         if (prepared.output_path !== stage.file || prepared.source_sha256 !== digest ||
@@ -1812,7 +1839,8 @@ registerTool(
             prepared.page_indices.some((index, offset) => index !== indices[offset])) {
           throw new Error('EXTRACT_VERIFY_FAILED')
         }
-        publicResult = publicExtractPlan({ ...prepared, output_path: destination })
+        publicResult = publicExtractPlan({ ...prepared, output_path: destination,
+          ...(selectedSection ? { selected_section: selectedSection } : {}) })
         const liveSnapshot = await assertNoActiveLiveEndpoint()
         publishEditCopyStage(stage, destination, prepared.output_sha256, () => {
           if (owner) throw new Error(extractLiveRefusal)

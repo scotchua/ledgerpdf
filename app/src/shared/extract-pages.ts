@@ -14,14 +14,45 @@ const sourceShape = {
   page_count: z.number().int().min(1).max(EXTRACT_MAX_SOURCE_PAGES)
 }
 
+export const extractBookmarkSectionSchema = z.object({
+  section_id: shaSchema,
+  ordinal: z.number().int().min(1).max(EXTRACT_MAX_SOURCE_PAGES),
+  title: z.string().min(1).max(1024),
+  first_page: z.number().int().min(1).max(EXTRACT_MAX_SOURCE_PAGES),
+  last_page: z.number().int().min(1).max(EXTRACT_MAX_SOURCE_PAGES)
+})
+export type ExtractBookmarkSection = z.infer<typeof extractBookmarkSectionSchema>
+
+const sectionListSchema = z.object({
+  bookmark_sections_status: z.enum(['available', 'none', 'ambiguous']).optional(),
+  bookmark_sections: z.array(extractBookmarkSectionSchema).max(EXTRACT_MAX_SOURCE_PAGES).optional()
+})
 export const extractInfoSchema = z.object({
   ...sourceShape,
-  labels: z.array(labelSchema).min(1).max(EXTRACT_MAX_SOURCE_PAGES)
-}).refine(info => info.labels.length === info.page_count)
+  labels: z.array(labelSchema).min(1).max(EXTRACT_MAX_SOURCE_PAGES),
+  bookmark_sections_status: z.unknown().optional(),
+  bookmark_sections: z.unknown().optional()
+}).refine(info => info.labels.length === info.page_count).transform(raw => {
+  const { bookmark_sections_status, bookmark_sections, ...info } = raw
+  const parsed = sectionListSchema.safeParse({ bookmark_sections_status, bookmark_sections })
+  if (parsed.success) {
+    const status = parsed.data.bookmark_sections_status
+    const sections = parsed.data.bookmark_sections ?? []
+    if (!sections.length && status !== 'available')
+      return { ...info, ...(status ? { bookmark_sections_status: status, bookmark_sections: sections } : {}) }
+    if (status === 'available' && sections.length && new Set(sections.map(s => s.section_id)).size === sections.length &&
+        sections.every((s, i) => s.ordinal === i + 1 && s.first_page <= s.last_page &&
+          s.last_page === (sections[i + 1]?.first_page ?? info.page_count + 1) - 1))
+      return { ...info, bookmark_sections_status: status, bookmark_sections: sections }
+  }
+  // Outline discovery is optional. Preserve verified physical pages and labels.
+  return { ...info, bookmark_sections_status: 'ambiguous' as const, bookmark_sections: [] }
+})
 
 export const extractPlanSchema = z.object({
   source_sha256: shaSchema,
-  page_indices: indicesSchema
+  page_indices: indicesSchema,
+  section_id: shaSchema.optional()
 })
 
 export const extractPreviewSchema = z.object({
@@ -43,8 +74,21 @@ export type ExtractInfo = z.infer<typeof extractInfoSchema>
 export type ExtractPlan = z.infer<typeof extractPlanSchema>
 export type ExtractPreview = z.infer<typeof extractPreviewSchema>
 export type ExtractApply = z.infer<typeof extractApplySchema>
-export interface ExtractSelection extends ExtractInfo { sourceId: string; name: string }
+export type ExtractSelection = ExtractInfo & { sourceId: string; name: string }
 export interface ExtractSaved { output: string; outputSha256: string; cleanupIncomplete?: true }
+
+export function bookmarkSectionIndices(info: ExtractInfo, sectionId: string): number[] {
+  if (info.bookmark_sections_status !== 'available')
+    throw new Error('This PDF has no verified bookmark sections. Select physical pages instead.')
+  const matches = info.bookmark_sections?.filter(item => item.section_id === sectionId)
+  if (matches?.length !== 1) throw new Error('Choose a section from the current PDF.')
+  const { first_page: first, last_page: last } = matches[0]
+  const length = last - first + 1
+  if (!Number.isSafeInteger(length) || length < 1 || length > EXTRACT_MAX_SELECTED_PAGES ||
+    !Number.isSafeInteger(first) || first < 1 || last > info.page_count)
+    throw new Error(`Choose a bookmark section of up to ${EXTRACT_MAX_SELECTED_PAGES} physical pages.`)
+  return Array.from({ length }, (_, i) => first - 1 + i)
+}
 
 /** Preserve the person's order and reject duplicates rather than silently deduping. */
 export function physicalPageNumbersToIndices(numbers: number[], pageCount: number): number[] {

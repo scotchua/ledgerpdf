@@ -3,7 +3,7 @@ import { lstat, realpath, stat } from 'node:fs/promises'
 import { realpathSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { BrowserWindow, ipcMain, type Dialog, type IpcMainInvokeEvent, type WebContents } from 'electron'
-import { extractApplySchema, extractInfoSchema, extractPlanSchema, extractPreviewSchema,
+import { bookmarkSectionIndices, extractApplySchema, extractInfoSchema, extractPlanSchema, extractPreviewSchema,
   type ExtractInfo, type ExtractPlan, type ExtractPreview, type ExtractSaved,
   type ExtractSelection } from '../shared/extract-pages'
 import { cropPageApplySchema, cropPageInfoSchema, cropPagePlanSchema, cropPagePreviewSchema,
@@ -147,6 +147,14 @@ function requestedPlan(raw: unknown, info: ExtractInfo): ExtractPlan {
   if (!parsed.success || parsed.data.source_sha256 !== info.source_sha256 ||
       parsed.data.page_indices.some(index => index >= info.page_count))
     throw refuse('Review 1–100 distinct physical pages in the selected PDF.')
+  if (parsed.data.section_id) {
+    let expected: number[]
+    try { expected = bookmarkSectionIndices(info, parsed.data.section_id) }
+    catch (error) { throw refuse(error instanceof Error ? error.message : 'Choose a section from the current PDF.') }
+    if (expected.length !== parsed.data.page_indices.length ||
+        expected.some((page, i) => page !== parsed.data.page_indices[i]))
+      throw refuse('The bookmark section and physical pages do not match. Select the section again.')
+  }
   return parsed.data
 }
 
@@ -404,6 +412,23 @@ export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hidd
     return { sourceId: grant.id, name: path.basename(chosen), ...grant.info }
   })
 
+  ipcMain.handle('extractPages:info', async (event, id: unknown) => {
+    const source = await sourceFor(event, id)
+    if (source.saving || source.redaction) throw refuse('Choose the saved PDF again to extract pages.')
+    if (source.info.bookmark_sections_status) return source.info
+    const generation = source.generation
+    const raw = await engine({ cmd: 'extract_info', path: source.canonical }, safeEngineError)
+    const verified = extractInfoSchema.safeParse(raw)
+    if (!verified.success || verified.data.source_sha256 !== source.info.source_sha256 ||
+        verified.data.page_count !== source.info.page_count ||
+        verified.data.labels.some((label, i) => label !== source.info.labels[i]) ||
+        await sourceFor(event, id) !== source || source.generation !== generation || source.saving)
+      throw refuse('The selected PDF changed. Choose it again before extracting pages.')
+    currentSourceSync(event, source)
+    source.info = verified.data
+    return source.info
+  })
+
   ipcMain.handle('extractPages:close', (event, id: unknown) => {
     assertTrusted(event)
     const source = sources.get(event.sender)
@@ -456,6 +481,7 @@ export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hidd
       const pin = source.preview
       if (!pin || token !== pin.result.preview_id ||
           plan.source_sha256 !== pin.plan.source_sha256 ||
+          plan.section_id !== pin.plan.section_id ||
           plan.page_indices.length !== pin.plan.page_indices.length ||
           plan.page_indices.some((index, position) => index !== pin.plan.page_indices[position]))
         throw refuse('Preview this exact page order before saving.')
