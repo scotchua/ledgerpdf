@@ -387,12 +387,16 @@ final class PDFPageCanvasView: UIView, UIScrollViewDelegate {
         if resetZoom || lastViewport != bounds.size {
             let oldMinimum = scroll.minimumZoomScale
             let relativeZoom = oldMinimum > 0 ? scroll.zoomScale / oldMinimum : 1
+            let heightOnlyResize = !resetZoom && lastViewport != .zero &&
+                abs(lastViewport.width - bounds.width) <= 1
+            let fittedToPage = abs(oldZoom - oldMinimum) <= max(0.001, oldMinimum * 0.001)
             let fitPage = min(bounds.width / pageSize.width, bounds.height / pageSize.height)
             let fitWidth = bounds.width / pageSize.width
             scroll.minimumZoomScale = max(0.05, fitPage)
             scroll.maximumZoomScale = max(8, fitWidth * 6)
             scroll.zoomScale = resetZoom ? min(fitWidth, scroll.maximumZoomScale)
                 : min(scroll.maximumZoomScale, max(scroll.minimumZoomScale,
+                                                   heightOnlyResize && !fittedToPage ? oldZoom :
                                                    relativeZoom * scroll.minimumZoomScale))
             resetZoom = false
             lastViewport = bounds.size

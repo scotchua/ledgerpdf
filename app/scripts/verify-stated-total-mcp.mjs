@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { constants, copyFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
@@ -9,6 +9,10 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { APP, buildPython } from './lib/build-python.mjs'
 import { isolatedAgentAccess } from './lib/isolated-agent-access.mjs'
 
+const fixtureArgs = process.argv.slice(2)
+if (fixtureArgs.length && (fixtureArgs.length !== 2 || fixtureArgs[0] !== '--ipad-links-fixture' ||
+    !path.isAbsolute(fixtureArgs[1]) || !fixtureArgs[1].toLowerCase().endsWith('.pdf')))
+  throw new Error('Use --ipad-links-fixture with an absolute path for a new PDF.')
 const dir = mkdtempSync(path.join(tmpdir(), 'wpt-stated-total-'))
 const env = { ...process.env, ...isolatedAgentAccess(dir, [dir]).env, WPT_NO_LIVE: '1' }
 let client
@@ -195,6 +199,9 @@ for filename, expect_link in [('working.pdf', True), ('recipient.pdf', True),
   // The earlier manual tape is still present with its original source mode.
   assert.equal(JSON.parse(await call('binder_tape_rows', { tapeId: manualId }))
     .statedTotalSource, 'manual')
+  // The iPad reader uses the same recipient PDF that the public agent exported
+  // and both independent parsers checked. Never replace an existing fixture.
+  if (fixtureArgs.length) copyFileSync(recipient, fixtureArgs[1], constants.COPYFILE_EXCL)
   console.log('stated-total MCP and real PDF acceptance: PASS')
 } finally {
   if (client) await client.close().catch(() => {})

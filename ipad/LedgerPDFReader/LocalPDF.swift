@@ -105,6 +105,40 @@ final class LocalPDF {
     var currentTarget: NavigationTarget { current }
     var canGoBack: Bool { !backStack.isEmpty }
 
+    /// Parse explicit, visible saved links from an independent immutable
+    /// snapshot. PDFKit display objects are never read concurrently by this
+    /// background task or used to dispatch an annotation action.
+    func pageLinks(on pageIndex: Int) async throws -> ReaderPageLinkIndex {
+        let bytes = snapshot
+        let revision = sourceSHA256
+        let task = Task.detached(priority: .userInitiated) {
+            try ReaderPageLinkIndex.read(snapshot: bytes, sourceSHA256: revision,
+                                         pageIndex: pageIndex)
+        }
+        return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+    }
+
+    @discardableResult
+    func go(toPageLink row: ReaderPageLink, in index: ReaderPageLinkIndex,
+            from viewport: NavigationViewport) -> NavigationTarget? {
+        guard index.sourceSHA256 == sourceSHA256, index.pageCount == pageCount,
+              index.pageIndex == current.pageIndex,
+              index.containsExact(row), row.sourcePageIndex == current.pageIndex,
+              let sourcePage = page(at: row.sourcePageIndex),
+              index.pageLabel.utf8.elementsEqual(sourcePage.label.utf8),
+              row.rect == row.rawRect.intersection(sourcePage.cropBox),
+              let targetPage = page(at: row.targetPageIndex),
+              row.target.pageIndex == row.targetPageIndex,
+              row.targetPageLabel.utf8.elementsEqual(targetPage.label.utf8),
+              let source = measuredSourceForHistory(viewport) else { return nil }
+        // The row was produced from the same immutable bytes, and the exact
+        // selected ordinal/geometry/target is still in its verified index.
+        // Record Back even for a link to another position on this same page.
+        pushHistory(source)
+        current = row.target
+        return current
+    }
+
     func savedComments() async throws -> ReaderCommentIndex {
         let bytes = snapshot
         let revision = sourceSHA256
@@ -571,7 +605,7 @@ final class LocalPDF {
         return .some(value)
     }
 
-    private static func rawRect(_ dictionary: CGPDFDictionaryRef) -> CGRect? {
+    static func rawRect(_ dictionary: CGPDFDictionaryRef) -> CGRect? {
         var array: CGPDFArrayRef?
         guard CGPDFDictionaryGetArray(dictionary, "Rect", &array), let array,
               CGPDFArrayGetCount(array) == 4,

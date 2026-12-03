@@ -2,6 +2,12 @@ import UIKit
 import XCTest
 
 final class HighlightUITests: XCTestCase {
+    private func expectGone(_ element: XCUIElement) {
+        let dismissal = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "exists == false"), object: element)
+        XCTAssertEqual(XCTWaiter.wait(for: [dismissal], timeout: 5), .completed)
+    }
+
     private func attach(_ name: String) {
         let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         attachment.name = name
@@ -53,7 +59,7 @@ final class HighlightUITests: XCTestCase {
         let cancel = app.buttons["reader.highlight.cancel"]
         XCTAssertGreaterThanOrEqual(cancel.frame.height, 44)
         cancel.tap()
-        XCTAssertFalse(app.textFields["reader.highlight.filename"].exists)
+        expectGone(app.textFields["reader.highlight.filename"])
         XCTAssertEqual(app.staticTexts["reader.position"].label, "Page 1 of 10")
         let message = app.staticTexts["reader.message"]
         XCTAssertFalse(message.exists && message.label.contains("saved"))
@@ -80,7 +86,7 @@ final class HighlightUITests: XCTestCase {
         XCTAssertTrue(message.waitForExistence(timeout: 20), app.debugDescription)
         XCTAssertTrue(message.label.contains("ledgerpdf-highlight-beta.pdf"), message.label)
         XCTAssertEqual(app.staticTexts["reader.position"].label, "Page 1 of 10")
-        XCTAssertFalse(app.textFields["reader.highlight.filename"].exists)
+        expectGone(app.textFields["reader.highlight.filename"])
     }
 
     func testRotatedDestinationAndExistingOutputRefusal() {

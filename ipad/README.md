@@ -46,6 +46,13 @@ invisible text or uncertain character positions show an explanation. The
 writer also checks the file eligibility used for **Add note**. The original
 PDF stays at its original location.
 
+**Links on this page** lists verified internal PDF destinations on the current page.
+Open it from the reader or press **Command–Shift–K**. Choose the annotation
+number and destination page to follow a link. A calculator tape’s figure link
+shows the printed source region. **Back** returns to the part of the original
+page that you were reading. The list reports omitted or overlapping links.
+External links and actions stay outside this list.
+
 **Add note** places one standard PDF sticky note on an eligible page. Tap the
 page, enter the note, and review the preview. Choose a folder in Files and a
 new filename to save. Recipients with a PDF annotation viewer can read the
