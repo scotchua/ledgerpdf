@@ -1,10 +1,14 @@
 import { useEffect, useRef, useState, type PointerEvent } from 'react'
 import { createPortal } from 'react-dom'
 import type { ExtractSaved, ExtractSelection } from '../../../shared/extract-pages'
-import { redactionCopyRectSchema, type RedactionCopyInfo, type RedactionCopyPreview } from '../../../shared/redaction-copy'
+import { redactionCopyRectSchema, type RedactionCopyInfo, type RedactionCopyPreview,
+  type RedactionBatchArea, type RedactionBatchPreview } from '../../../shared/redaction-copy'
 
 type Point = [number, number]
 type Rect = RedactionCopyPreview['rect']
+type Mask = RedactionBatchArea & { id: string }
+type PageReview = { batchId: string; receipt: string; acknowledged: boolean }
+type EditingDraft = { rect: Rect; fields: string[] }
 const edges = ['Left', 'Top', 'Right', 'Bottom'] as const
 const emptyFields = (): string[] => ['', '', '', '']
 const png = (base64: string): string => 'data:image/png;base64,' + base64
@@ -35,16 +39,45 @@ export function RedactionCopyWorkspace({ onClose }: { onClose: () => void }): Re
   const selected = useRef<ExtractSelection | null>(null)
   const drag = useRef<{ pointer: number; point: Point } | null>(null)
   const saving = useRef(false)
+  const changingPlan = useRef(false)
+  const nextMaskId = useRef(0)
+  const planVersion = useRef(0)
   const reviewHeading = useRef<HTMLHeadingElement>(null)
   const [source, setSource] = useState<ExtractSelection | null>(null)
   const [index, setIndex] = useState(0)
   const [original, setOriginal] = useState<RedactionCopyInfo | null>(null)
-  const [fields, setFields] = useState(emptyFields)
+  const [drafts, setDrafts] = useState<Record<number, string[]>>({})
+  const [editingDrafts, setEditingDrafts] = useState<Record<number, EditingDraft>>({})
   const [preview, setPreview] = useState<RedactionCopyPreview | null>(null)
+  const [batchMode, setBatchMode] = useState(false)
+  const [masks, setMasks] = useState<Mask[]>([])
+  const [pageReviews, setPageReviews] = useState<Record<number, PageReview>>({})
+  const [visibleReviewPage, setVisibleReviewPage] = useState<number | null>(null)
+  const [visiblePreview, setVisiblePreview] = useState<RedactionBatchPreview | null>(null)
+  const [visibleLoaded, setVisibleLoaded] = useState(false)
   const [saved, setSaved] = useState<ExtractSaved | null>(null)
-  const [busy, setBusy] = useState<'choose' | 'page' | 'preview' | 'save' | ''>('')
+  const [busy, setBusy] = useState<'choose' | 'page' | 'preview' | 'review' | 'invalidate' | 'save' | ''>('')
   const [message, setMessage] = useState('')
+  const fields = drafts[index] ?? emptyFields()
   const rect = selectedRect(fields)
+  const plannedAreas: RedactionBatchArea[] = masks.map(({ page_index, rect: area }) => ({ page_index, rect: area }))
+  const affectedPages = [...new Set(masks.map(mask => mask.page_index))].sort((a, b) => a - b)
+  const pendingDraftPages = Object.entries(drafts)
+    .filter(([, values]) => values.some(value => value.trim() !== ''))
+    .map(([page]) => Number(page)).sort((a, b) => a - b)
+  const hasDraft = pendingDraftPages.length > 0
+  const visibleReview = visibleReviewPage !== null && visiblePreview?.page_index === visibleReviewPage
+    ? { preview: visiblePreview, loaded: visibleLoaded,
+        acknowledged: pageReviews[visibleReviewPage]?.acknowledged ?? false } : null
+  const batchId = affectedPages.length ? pageReviews[affectedPages[0]]?.batchId : undefined
+  const allReviewed = !!batchId && affectedPages.every(page => pageReviews[page]?.acknowledged &&
+    pageReviews[page]?.batchId === batchId)
+  const renderedPlanVersion = planVersion.current
+
+  const setFields = (next: string[]): void => setDrafts(previous => ({ ...previous, [index]: next }))
+  const hideVisibleReview = (): void => {
+    setVisibleReviewPage(null); setVisiblePreview(null); setVisibleLoaded(false)
+  }
 
   useEffect(() => {
     const element = dialog.current
@@ -57,19 +90,23 @@ export function RedactionCopyWorkspace({ onClose }: { onClose: () => void }): Re
     }
   }, [])
 
-  useEffect(() => { if (preview) reviewHeading.current?.focus() }, [preview])
+  useEffect(() => { if (preview || visibleReview) reviewHeading.current?.focus() }, [preview, visibleReviewPage])
 
-  const readPage = async (file: ExtractSelection, pageIndex: number): Promise<void> => {
+  const readPage = async (file: ExtractSelection, pageIndex: number): Promise<boolean> => {
     const run = ++serial.current
     drag.current = null
-    setIndex(pageIndex); setFields(emptyFields()); setPreview(null); setOriginal(null); setSaved(null)
+    setIndex(pageIndex)
+    if (!batchMode) { setDrafts({}); setEditingDrafts({}); setPreview(null) }
+    else hideVisibleReview()
+    setOriginal(null); setSaved(null)
     setMessage(''); setBusy('page')
     try {
       const result = await window.wpt.redactionPage(file.sourceId, pageIndex)
-      if (run === serial.current) setOriginal(result)
+      if (run === serial.current) { setOriginal(result); return true }
     } catch (error) {
       if (run === serial.current) setMessage(errorText(error))
     } finally { if (run === serial.current) setBusy('') }
+    return false
   }
 
   const choose = async (): Promise<void> => {
@@ -83,6 +120,9 @@ export function RedactionCopyWorkspace({ onClose }: { onClose: () => void }): Re
         return
       }
       selected.current = file
+      ++planVersion.current
+      setDrafts({}); setEditingDrafts({}); setMasks([]); setPageReviews({}); hideVisibleReview()
+      setPreview(null); setSaved(null)
       setSource(file)
       await readPage(file, 0)
     } catch (error) {
@@ -96,9 +136,68 @@ export function RedactionCopyWorkspace({ onClose }: { onClose: () => void }): Re
     if (selected.current) void window.wpt.extractPagesInvalidate(selected.current.sourceId).catch(() => {})
   }
 
+  const replaceMasks = async (next: Mask[]): Promise<void> => {
+    if (changingPlan.current || saving.current) return
+    changingPlan.current = true
+    const run = ++serial.current
+    ++planVersion.current
+    setMasks(next); setPageReviews({}); hideVisibleReview()
+    setPreview(null); setSaved(null); setMessage(''); setBusy('invalidate')
+    try {
+      if (selected.current) await window.wpt.extractPagesInvalidate(selected.current.sourceId)
+    } catch (error) {
+      if (run === serial.current) setMessage(errorText(error))
+    } finally {
+      changingPlan.current = false
+      if (run === serial.current) setBusy('')
+    }
+  }
+
+  const enterBatch = async (): Promise<void> => {
+    if (busy || batchMode) return
+    setBatchMode(true)
+    const first: Mask[] = rect ? [{ id: String(++nextMaskId.current), page_index: index, rect }] : []
+    setDrafts({}); setEditingDrafts({})
+    await replaceMasks(first)
+  }
+
+  const addMask = async (): Promise<void> => {
+    if (!source || !rect || busy || masks.length >= 64) return
+    const editing = editingDrafts[index]
+    const exactRect = editing && editing.fields.every((value, edge) => fields[edge] === value)
+      ? editing.rect : rect
+    setDrafts(previous => { const next = { ...previous }; delete next[index]; return next })
+    setEditingDrafts(previous => { const next = { ...previous }; delete next[index]; return next })
+    await replaceMasks([...masks, { id: String(++nextMaskId.current), page_index: index, rect: exactRect }])
+  }
+
+  const removeMask = async (id: string): Promise<void> => {
+    if (busy) return
+    await replaceMasks(masks.filter(mask => mask.id !== id))
+  }
+
+  const editMask = async (mask: Mask): Promise<void> => {
+    if (busy || !source || drafts[mask.page_index]?.some(value => value.trim() !== '')) return
+    const editFields = mask.rect.map(value => String(value * 100))
+    setDrafts(previous => ({ ...previous, [mask.page_index]: editFields }))
+    setEditingDrafts(previous => ({ ...previous, [mask.page_index]: { rect: mask.rect, fields: editFields } }))
+    await replaceMasks(masks.filter(item => item.id !== mask.id))
+    if (mask.page_index !== index) await readPage(source, mask.page_index)
+  }
+
+  const clearPageMasks = async (): Promise<void> => {
+    if (busy || changingPlan.current) return
+    setDrafts(previous => { const next = { ...previous }; delete next[index]; return next })
+    setEditingDrafts(previous => { const next = { ...previous }; delete next[index]; return next })
+    if (masks.some(mask => mask.page_index === index))
+      await replaceMasks(masks.filter(mask => mask.page_index !== index))
+  }
+
   const pointerDown = (event: PointerEvent<HTMLDivElement>): void => {
     if (busy || !original || !event.isPrimary || event.button !== 0) return
-    invalidate()
+    if (!batchMode) invalidate()
+    else { hideVisibleReview()
+      setEditingDrafts(previous => { const next = { ...previous }; delete next[index]; return next }) }
     drag.current = { pointer: event.pointerId, point: pointOnPage(event) }
     event.currentTarget.setPointerCapture(event.pointerId)
     setFields(emptyFields())
@@ -124,6 +223,69 @@ export function RedactionCopyWorkspace({ onClose }: { onClose: () => void }): Re
     } catch (error) {
       if (run === serial.current) setMessage(errorText(error))
     } finally { if (run === serial.current) setBusy('') }
+  }
+
+  const reviewBatchPage = async (pageIndex: number): Promise<void> => {
+    if (!source || busy || changingPlan.current || !affectedPages.includes(pageIndex) || hasDraft) return
+    if (index !== pageIndex || !original) {
+      if (!await readPage(source, pageIndex)) return
+    }
+    const run = ++serial.current
+    const version = planVersion.current
+    setBusy('preview'); setMessage(''); setSaved(null); hideVisibleReview()
+    try {
+      const result = await window.wpt.redactionBatchPreview(source.sourceId, plannedAreas, pageIndex)
+      if (run !== serial.current || version !== planVersion.current) return
+      if (!result.before_png || !result.after_png) throw new Error('The complete before-and-after page preview is unavailable. Review cannot continue.')
+      setPageReviews(previous => {
+        const existingId = Object.values(previous)[0]?.batchId
+        const retained = existingId && existingId !== result.batch_id ? {} : previous
+        return { ...retained, [pageIndex]: { batchId: result.batch_id,
+          receipt: result.page_preview_id, acknowledged: false } }
+      })
+      setVisiblePreview(result); setVisibleLoaded(false)
+      setVisibleReviewPage(pageIndex)
+    } catch (error) {
+      if (run === serial.current) setMessage(errorText(error))
+    } finally { if (run === serial.current) setBusy('') }
+  }
+
+  const markReviewed = async (): Promise<void> => {
+    if (!source || visibleReviewPage === null || !visibleReview?.loaded || visibleReview.acknowledged || busy) return
+    const { preview: result } = visibleReview
+    const page = visibleReviewPage
+    const run = ++serial.current
+    const version = planVersion.current
+    setBusy('review'); setMessage('')
+    try {
+      await window.wpt.redactionBatchReview(source.sourceId, result.batch_id, page, result.page_preview_id)
+      if (run === serial.current && version === planVersion.current) setPageReviews(previous => {
+        const entry = previous[page]
+        return entry?.receipt === result.page_preview_id
+          ? { ...previous, [page]: { ...entry, acknowledged: true } } : previous
+      })
+    } catch (error) {
+      if (run === serial.current) setMessage(errorText(error))
+    } finally { if (run === serial.current) setBusy('') }
+  }
+
+  const saveBatch = async (): Promise<void> => {
+    if (!source || !batchId || !allReviewed || hasDraft || busy || saving.current) return
+    const run = ++serial.current
+    const version = planVersion.current
+    saving.current = true
+    setBusy('save'); setMessage('')
+    try {
+      const result = await window.wpt.redactionBatchSave(source.sourceId, batchId)
+      if (run !== serial.current || version !== planVersion.current) return
+      if (result) setSaved(result)
+      else setMessage('Save canceled. All reviewed pages remain ready.')
+    } catch (error) {
+      if (run === serial.current) { setPageReviews({}); hideVisibleReview(); setMessage(errorText(error)) }
+    } finally {
+      saving.current = false
+      if (run === serial.current) setBusy('')
+    }
   }
 
   const save = async (): Promise<void> => {
@@ -152,10 +314,13 @@ export function RedactionCopyWorkspace({ onClose }: { onClose: () => void }): Re
         <button type="button" disabled={busy === 'save'} onClick={onClose}>Close</button>
       </header>
       <p>The copy turns every page into a 144 dpi image. Searchable text, links, bookmarks and editable annotations are removed.
-        Only the rectangle you select is blacked out. Check the other pages for repeated information.</p>
+        {batchMode ? ' Add up to 64 areas, then inspect and mark every affected physical page reviewed.'
+          : ' Only the rectangle you select is blacked out. Check the other pages for repeated information.'}</p>
       <div className="extract-pages-actions">
         <button type="button" disabled={!!busy} onClick={() => void choose()}>{source ? 'Change source PDF…' : 'Choose source PDF…'}</button>
         {source && <bdi>{source.name}</bdi>}
+        {source && !batchMode && <button type="button" disabled={!!busy} onClick={() => void enterBatch()}>Add more areas or pages…</button>}
+        {batchMode && <strong>Batch: {masks.length} of 64 areas</strong>}
       </div>
       {source && <>
         <label>Physical page <select value={index} disabled={!!busy}
@@ -166,7 +331,8 @@ export function RedactionCopyWorkspace({ onClose }: { onClose: () => void }): Re
         {!original && !busy && <button type="button" onClick={() => void readPage(source, index)}>Retry page</button>}
       </>}
       {original?.before_png && <>
-        <p id="redaction-drag-help">Drag across the original page or enter the four edges as percentages measured from the top left.</p>
+        <p id="redaction-drag-help">Drag across the original page or enter the four edges as percentages measured from the top left.
+          {batchMode && ' The orange outline is an editable draft; dashed outlines are areas already in the batch.'}</p>
         <div className="redaction-surface" aria-describedby="redaction-drag-help" onPointerDown={pointerDown}
           onPointerMove={pointerMove} onPointerUp={pointerUp} onPointerCancel={event => {
             if (drag.current?.pointer === event.pointerId) { drag.current = null; setFields(emptyFields()) }
@@ -174,25 +340,92 @@ export function RedactionCopyWorkspace({ onClose }: { onClose: () => void }): Re
             if (drag.current?.pointer === event.pointerId) { drag.current = null; setFields(emptyFields()) }
           }}>
           <img src={png(original.before_png)} alt={`Original physical page ${index + 1}`} draggable={false} />
-          {rect && <div className="redaction-rectangle" aria-hidden="true" style={{ left: rect[0] * 100 + '%',
+          {batchMode && masks.filter(mask => mask.page_index === index).map(mask =>
+            <div key={mask.id} className="redaction-rectangle redaction-rectangle--committed" aria-hidden="true"
+              style={{ left: mask.rect[0] * 100 + '%', top: mask.rect[1] * 100 + '%',
+                width: (mask.rect[2] - mask.rect[0]) * 100 + '%', height: (mask.rect[3] - mask.rect[1]) * 100 + '%' }} />)}
+          {rect && <div className="redaction-rectangle redaction-rectangle--draft" aria-hidden="true" style={{ left: rect[0] * 100 + '%',
             top: rect[1] * 100 + '%', width: (rect[2] - rect[0]) * 100 + '%', height: (rect[3] - rect[1]) * 100 + '%' }} />}
         </div>
         <fieldset className="redaction-edges" disabled={!!busy}>
           <legend>Rectangle edges (%)</legend>
           {edges.map((edge, i) => <label key={edge}>{edge}
             <input type="number" inputMode="decimal" min="0" max="100" step="any" value={fields[i]}
-              onChange={event => { invalidate(); setFields(fields.map((value, j) => i === j ? event.target.value : value)) }} />
+              onChange={event => { if (!batchMode) invalidate(); else hideVisibleReview()
+                setFields(fields.map((value, j) => i === j ? event.target.value : value)) }} />
           </label>)}
         </fieldset>
-        <div><button type="button" disabled={!!busy || !rect} onClick={() => void review()}>
+        {!batchMode ? <div><button type="button" disabled={!!busy || !rect} onClick={() => void review()}>
           {busy === 'preview' ? 'Preparing preview…' : 'Preview redacted copy'}</button></div>
+          : <div className="redaction-draft-actions">
+            <button type="button" disabled={!!busy || !rect || masks.length >= 64} onClick={() => void addMask()}>Add this area to batch</button>
+            <button type="button" disabled={!!busy ||
+              !fields.some(value => value.trim() !== '') && !masks.some(mask => mask.page_index === index)}
+              onClick={() => void clearPageMasks()}>Clear this page’s draft and masks</button>
+          </div>}
       </>}
-      {preview?.after_png && <section className="redaction-result" aria-label="Redaction preview">
+      {batchMode && source && <section className="redaction-batch" aria-label="Batch redaction plan">
+        <h3>Areas to black out</h3>
+        {!masks.length && <p>No areas added yet. Draw a rectangle or enter its edges, then add it.</p>}
+        {!!masks.length && <ol className="redaction-mask-list">{masks.map((mask, position) => <li key={mask.id}>
+          <span>Area {position + 1} · Physical page {mask.page_index + 1} · {source.labels[mask.page_index] || '(blank label)'}
+            <small>{mask.rect.map(value => (value * 100).toFixed(3)).join('%, ')}%</small></span>
+          <button type="button" disabled={!!busy || !!drafts[mask.page_index]?.some(value => value.trim() !== '')}
+            onClick={() => void editMask(mask)} aria-label={`Edit area ${position + 1}`}>Edit</button>
+          <button type="button" disabled={!!busy} onClick={() => void removeMask(mask.id)} aria-label={`Remove area ${position + 1}`}>Remove</button>
+        </li>)}</ol>}
+        {hasDraft && <div className="redaction-pending-drafts" role="status">
+          <p>Unadded {pendingDraftPages.length === 1 ? 'draft' : 'drafts'} on physical
+            {pendingDraftPages.length === 1 ? ' page ' : ' pages '}{pendingDraftPages.map(page => page + 1).join(', ')}.
+            Add or clear {pendingDraftPages.length === 1 ? 'it' : 'them'} before reviewing or saving.</p>
+          {pendingDraftPages.filter(page => page !== index).map(page =>
+            <button key={page} type="button" disabled={!!busy} onClick={() => source && void readPage(source, page)}>
+              Go to draft on page {page + 1}</button>)}
+        </div>}
+        {!!affectedPages.length && <>
+          <h3>Review each affected page</h3>
+          <ol className="redaction-review-list">{affectedPages.map(page => <li key={page}>
+            <span>Physical page {page + 1} · {source.labels[page] || '(blank label)'} ·
+              {pageReviews[page]?.acknowledged ? ' Reviewed' : ' Needs review'}</span>
+            <button type="button" disabled={!!busy || hasDraft} onClick={() => void reviewBatchPage(page)}
+              aria-label={`Preview redacted physical page ${page + 1}`}>
+              {busy === 'preview' && index === page ? 'Preparing…' : 'Preview page'}</button>
+          </li>)}</ol>
+        </>}
+      </section>}
+      {!batchMode && preview?.after_png && <section className="redaction-result" aria-label="Redaction preview">
         <h3 ref={reviewHeading} tabIndex={-1}>Redacted physical page {preview.page_index + 1}</h3>
         <img src={png(preview.after_png)} alt={`Redacted physical page ${preview.page_index + 1}, showing the final blacked-out area`} />
         <p>The preview fits within 1,200 pixels. Check the saved copy at full zoom for any visible edges or repeated information.</p>
         <button type="button" disabled={!!busy} onClick={() => void save()}>{busy === 'save' ? 'Saving…' : 'Save image-only redacted PDF…'}</button>
       </section>}
+      {batchMode && visibleReview && <section className="redaction-result redaction-batch-result" aria-label="Batch redaction preview">
+        <h3 ref={reviewHeading} tabIndex={-1}>Review physical page {visibleReview.preview.page_index + 1}
+          {' · '}{source?.labels[visibleReview.preview.page_index] || '(blank label)'}</h3>
+        <div className="redaction-before-after">
+          <figure><figcaption>Original page</figcaption><img src={png(visibleReview.preview.before_png!)}
+            alt={`Original physical page ${visibleReview.preview.page_index + 1}`} /></figure>
+          <figure><figcaption>Applied black masks — inspect this page</figcaption>
+            <img key={visibleReview.preview.page_preview_id} src={png(visibleReview.preview.after_png!)}
+              alt={`Redacted physical page ${visibleReview.preview.page_index + 1}`}
+              onError={() => { setVisibleLoaded(false)
+                setMessage('The redacted image could not be displayed. Preview this page again.') }}
+              onLoad={() => { const page = visibleReview.preview.page_index
+                const token = visibleReview.preview.page_preview_id
+                if (renderedPlanVersion === planVersion.current && pageReviews[page]?.receipt === token)
+                  setVisibleLoaded(true) }} /></figure>
+        </div>
+        <p>This view fits on screen. Inspect the saved image-only PDF at full zoom for edges and repeated information.</p>
+        <button type="button" disabled={!!busy || !visibleReview.loaded || visibleReview.acknowledged}
+          onClick={() => void markReviewed()}>
+          {visibleReview.acknowledged ? 'Page reviewed' : busy === 'review' ? 'Marking reviewed…' : 'Mark this page reviewed'}</button>
+      </section>}
+      {batchMode && !!masks.length && <div className="redaction-batch-save">
+        <p>{affectedPages.filter(page => pageReviews[page]?.acknowledged).length} of {affectedPages.length} affected pages reviewed.
+          {hasDraft && ' Add or clear pending drafts first.'}</p>
+        <button type="button" disabled={!!busy || !allReviewed || hasDraft} onClick={() => void saveBatch()}>
+          {busy === 'save' ? 'Saving…' : 'Save image-only redacted PDF…'}</button>
+      </div>}
       {message && <p role="status">{message}</p>}
       {saved && <p role="status">Saved redacted copy to <bdi>{saved.output}</bdi>.
         {saved.cleanupIncomplete && ' A temporary copy may remain in the selected folder.'}</p>}

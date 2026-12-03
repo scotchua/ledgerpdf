@@ -16,6 +16,14 @@ page. Smaller windows show a sheet. Back restores the reading location and
 zoom from before the jump. External actions and unrecognized destinations
 appear as unavailable. The reader reports when an outline exceeds its limits.
 
+Tap **Page labels…** beside the current label, or press Command-L, to
+browse the PDF’s original labels. Type a complete, case-sensitive label or
+choose **Blank labels only**. Duplicate labels list each physical page
+separately. Pick the intended row, then use **Back** to restore the previous
+zoom and reading position. Physical page entry remains available. The browser
+reports omitted pages when a viewer label disagrees with the saved label
+table, or when more than 5,000 physical pages would need to be scanned.
+
 **Find** searches the saved text layer offline. Press Command-F or tap the
 magnifying glass, enter a word or phrase, then select the result by physical
 page, original label and surrounding line. Previous and Next move among

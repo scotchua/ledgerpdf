@@ -62,7 +62,8 @@ import { formApplySchema, formBatchApplySchema, formBatchChangesSchema,
 import { assertLiveEndpointUnchanged, assertNoActiveLiveEndpoint,
   cleanupEditCopyStage, createEditCopyStage, publishEditCopyStage,
   isEditCopyStagePath, sha256FileSync } from './edit-copy-file'
-import { redactionOutputByteLimit } from '../shared/redaction-copy'
+import { redactionPageLimit, redactionBatchLimit, redactionBatchPreviewSchema, redactionBatchApplySchema,
+  sameRedactionAreas, redactionOutputByteLimit, type RedactionBatchArea } from '../shared/redaction-copy'
 import { checkedIndexPreview, parseIndexPlan } from '../shared/bookmark-index'
 import { compareInfoSchema, comparePageNumberSchema, comparePagesSchema,
   compareShaSchema, publicComparison, safeCompareError } from './compare-pages'
@@ -1541,6 +1542,45 @@ registerTool(
   }
 )
 
+async function publishAgentRedaction(requested: string, sourceSha256: string, output: string,
+  prepare: (source: string, digest: string, outputPath: string, destination: string) =>
+    Promise<{ sha: string; result: object }>) {
+  if (owner) return fail(redactionLiveRefusal)
+  let cleaned = true
+  try {
+    const source = resolveEditCopyPdf(requested, 'reading a PDF for redaction copy')
+    const destination = resolveNewEditCopyPdf(output, source)
+    const info = statSync(source)
+    redactionSourceSize(info.size)
+    const digest = sourceSha256.toLowerCase()
+    if (sha256FileSync(source) !== digest) return fail('REDACTION_SOURCE_CHANGED')
+    await assertNoActiveLiveEndpoint()
+    const stage = createEditCopyStage(destination)
+    let publicResult: unknown
+    try {
+      const prepared = await prepare(source, digest, stage.file, destination)
+      publicResult = prepared.result
+      const liveSnapshot = await assertNoActiveLiveEndpoint()
+      publishEditCopyStage(stage, destination, prepared.sha, () => {
+        if (owner) throw new Error(redactionLiveRefusal)
+        if (resolveEditCopyPdf(requested, 'reading a PDF for redaction copy') !== source ||
+            !sameEditCopyFile(source, info.dev, info.ino) || sha256FileSync(source) !== digest ||
+            resolveNewEditCopyPdf(output, source) !== destination) {
+          throw new Error('REDACTION_SOURCE_CHANGED')
+        }
+        assertLiveEndpointUnchanged(liveSnapshot)
+        if (owner) throw new Error(redactionLiveRefusal)
+      }, redactionOutputByteLimit)
+    } finally {
+      cleaned = cleanupEditCopyStage(stage)
+    }
+    return text(JSON.stringify(editCopySuccess(publicResult, cleaned), null, 2))
+  } catch (error) {
+    return fail(redactionFailure(error) +
+      (cleaned ? '' : ' Private temporary copy cleanup was incomplete.'))
+  }
+}
+
 registerTool(
   'redaction_copy_apply',
   {
@@ -1556,51 +1596,92 @@ registerTool(
     }
   },
   async ({ path: requested, pageNumber, sourceSha256, rect, previewId, output }) => {
-    if (owner) return fail(redactionLiveRefusal)
-    let cleaned = true
-    try {
-      const source = resolveEditCopyPdf(requested, 'reading a PDF for redaction copy')
-      const destination = resolveNewEditCopyPdf(output, source)
-      const info = statSync(source)
-      redactionSourceSize(info.size)
-      const digest = sourceSha256.toLowerCase()
-      if (sha256FileSync(source) !== digest) return fail('REDACTION_SOURCE_CHANGED')
-      await assertNoActiveLiveEndpoint()
-      const stage = createEditCopyStage(destination)
-      let publicResult: unknown
-      try {
-        const res = await runEngine({ cmd: 'redaction_copy_apply', path: source,
-          source_sha256: digest, page_index: pageNumber - 1, rect,
-          preview_id: previewId, output_path: stage.file, include_images: false })
-        if (!res.ok) throw new Error(safeRedactionCopyError(res.error))
-        const prepared = redactionCopyApplySchema.parse(res.result)
-        if (prepared.output_path !== stage.file || prepared.source_sha256 !== digest ||
-            prepared.page_index !== pageNumber - 1 || prepared.preview_id !== previewId ||
-            !sameRedactionRect(prepared.rect, rect)) {
-          throw new Error('REDACTION_VERIFY_FAILED')
-        }
-        publicResult = publicRedactionApply({ ...prepared, output_path: destination })
-        const liveSnapshot = await assertNoActiveLiveEndpoint()
-        publishEditCopyStage(stage, destination, prepared.output_sha256, () => {
-          if (owner) throw new Error(redactionLiveRefusal)
-          if (resolveEditCopyPdf(requested, 'reading a PDF for redaction copy') !== source ||
-              !sameEditCopyFile(source, info.dev, info.ino) || sha256FileSync(source) !== digest ||
-              resolveNewEditCopyPdf(output, source) !== destination) {
-            throw new Error('REDACTION_SOURCE_CHANGED')
-          }
-          assertLiveEndpointUnchanged(liveSnapshot)
-          if (owner) throw new Error(redactionLiveRefusal)
-        }, redactionOutputByteLimit)
-      } finally {
-        cleaned = cleanupEditCopyStage(stage)
+    return publishAgentRedaction(requested, sourceSha256, output, async (source, digest, outputPath, destination) => {
+      const res = await runEngine({ cmd: 'redaction_copy_apply', path: source,
+        source_sha256: digest, page_index: pageNumber - 1, rect,
+        preview_id: previewId, output_path: outputPath, include_images: false })
+      if (!res.ok) throw new Error(safeRedactionCopyError(res.error))
+      const prepared = redactionCopyApplySchema.parse(res.result)
+      if (prepared.output_path !== outputPath || prepared.source_sha256 !== digest ||
+          prepared.page_index !== pageNumber - 1 || prepared.preview_id !== previewId ||
+          !sameRedactionRect(prepared.rect, rect)) {
+        throw new Error('REDACTION_VERIFY_FAILED')
       }
-      return text(JSON.stringify(editCopySuccess(publicResult, cleaned), null, 2))
-    } catch (error) {
-      return fail(redactionFailure(error) +
-        (cleaned ? '' : ' Private temporary copy cleanup was incomplete.'))
-    }
+      return { sha: prepared.output_sha256, result: publicRedactionApply({ ...prepared, output_path: destination }) }
+    })
   }
 )
+
+const agentRedactionAreas = z.array(z.object({
+  pageNumber: redactionCopyPageNumberSchema, rect: redactionCopyRectSchema
+}).strict()).min(1).max(redactionBatchLimit)
+const agentRedactionReceipts = z.array(z.object({
+  pageNumber: redactionCopyPageNumberSchema, pagePreviewId: redactionCopyPreviewIdSchema
+}).strict()).min(1).max(redactionPageLimit)
+const batchCopyScope = 'All pages become image-only and lose their text layer, accessibility structure and editable annotations.'
+const engineAreas = (areas: z.infer<typeof agentRedactionAreas>): RedactionBatchArea[] =>
+  areas.map(({ pageNumber, rect }) => ({ page_index: pageNumber - 1, rect }))
+const publicMasks = (areas: z.infer<typeof redactionBatchApplySchema>['areas']) =>
+  areas.map(area => ({ pageNumber: area.page_index + 1, rect: area.rect, maskPixels: area.mask_pixels }))
+
+registerTool('redaction_batch_preview', {
+  title: 'Preview a physical page in a redaction batch',
+  description: 'Supply the same ordered list of 1 to 64 areas for each preview. Use 1-based physical page numbers and normalized left, top, right, bottom edges. Returns scalar pixel masks and a page-specific verification receipt for one affected page. Every affected page needs a receipt before apply. ' + batchCopyScope,
+  inputSchema: { path: editCopyPathSchema, sourceSha256: redactionCopyShaSchema,
+    areas: agentRedactionAreas, pageNumber: redactionCopyPageNumberSchema }
+}, async ({ path: requested, sourceSha256, areas, pageNumber }) => {
+  try {
+    if (!areas.some(area => area.pageNumber === pageNumber)) return fail('REDACTION_INVALID_PAGE')
+    const source = resolveEditCopyPdf(requested, 'previewing a PDF redaction batch')
+    const info = statSync(source)
+    redactionSourceSize(info.size)
+    const digest = sourceSha256.toLowerCase()
+    if (sha256FileSync(source) !== digest) return fail('REDACTION_SOURCE_CHANGED')
+    const plan = engineAreas(areas)
+    const res = await runEngine({ cmd: 'redaction_batch_preview', path: source, source_sha256: digest,
+      areas: plan, page_index: pageNumber - 1, include_images: false })
+    if (!res.ok) return fail(safeRedactionCopyError(res.error))
+    const preview = redactionBatchPreviewSchema.parse(res.result)
+    if (preview.source_sha256 !== digest || preview.page_index !== pageNumber - 1 ||
+        !sameRedactionAreas(preview.areas, plan)) return fail('REDACTION_VERIFY_FAILED')
+    if (resolveEditCopyPdf(requested, 'previewing a PDF redaction batch') !== source ||
+        !sameEditCopyFile(source, info.dev, info.ino) || sha256FileSync(source) !== digest)
+      return fail('REDACTION_SOURCE_CHANGED')
+    return text(JSON.stringify({ ok: true, result: { pageNumber, pageCount: preview.page_count,
+      sourceSha256: digest, widthPixels: preview.width_pixels, heightPixels: preview.height_pixels,
+      rasterDpi: preview.raster_dpi, areas: publicMasks(preview.areas),
+      batchId: preview.batch_id, pagePreviewId: preview.page_preview_id, copyScope: batchCopyScope } }))
+  } catch (error) { return fail(redactionFailure(error)) }
+})
+
+registerTool('redaction_batch_apply', {
+  title: 'Save a verified multi-page redacted PDF copy',
+  description: 'Publish one new PDF from the same ordered areas, batch ID and a unique current scalar receipt for each affected 1-based physical page. Check the original and output folder grants. Agent receipts record programmatic previews. Only available in standalone mode. ' + batchCopyScope,
+  inputSchema: { path: editCopyPathSchema, sourceSha256: redactionCopyShaSchema,
+    areas: agentRedactionAreas, batchId: redactionCopyPreviewIdSchema,
+    reviewedPages: agentRedactionReceipts, output: editCopyPathSchema }
+}, async ({ path: requested, sourceSha256, areas, batchId, reviewedPages, output }) => {
+  if (owner) return fail(redactionLiveRefusal)
+  const plan = engineAreas(areas)
+  const affected = new Set(areas.map(area => area.pageNumber))
+  const received = new Set(reviewedPages.map(item => item.pageNumber))
+  if (reviewedPages.length !== received.size || received.size !== affected.size ||
+      [...affected].some(page => !received.has(page))) return fail('REDACTION_VERIFY_FAILED')
+  return publishAgentRedaction(requested, sourceSha256, output, async (source, digest, outputPath, destination) => {
+    const res = await runEngine({ cmd: 'redaction_batch_apply', path: source, source_sha256: digest,
+      batch_id: batchId, areas: plan, output_path: outputPath, include_images: false,
+      reviewed_pages: reviewedPages.map(item => ({ page_index: item.pageNumber - 1, page_preview_id: item.pagePreviewId })) })
+    if (!res.ok) throw new Error(safeRedactionCopyError(res.error))
+    const saved = redactionBatchApplySchema.parse(res.result)
+    if (saved.output_path !== outputPath || saved.source_sha256 !== digest || saved.batch_id !== batchId ||
+        !saved.verified_pages.every(item => reviewedPages.some(receipt =>
+          receipt.pageNumber === item.page_index + 1 && receipt.pagePreviewId === item.page_preview_id)) ||
+        !sameRedactionAreas(saved.areas, plan)) throw new Error('REDACTION_VERIFY_FAILED')
+    return { sha: saved.output_sha256, result: { outputPath: destination, outputSha256: saved.output_sha256,
+      sourceSha256: digest, batchId, pageCount: saved.page_count, rasterDpi: saved.raster_dpi,
+      areas: publicMasks(saved.areas), copyScope: batchCopyScope } }
+  })
+})
 
 const extractPageNumbersSchema = z.array(z.number().int().min(1).max(EXTRACT_MAX_SOURCE_PAGES))
   .min(1).max(EXTRACT_MAX_SELECTED_PAGES)

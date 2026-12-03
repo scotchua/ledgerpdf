@@ -1250,6 +1250,12 @@ the preview and choose a new filename. Only that occurrence is covered.
 The preview fits the page within 1,200 pixels. Inspect the saved copy at
 full zoom for edges, faint ink and repeated information outside the mask.
 
+Choose **Add more areas or pages…** to build a list of up to 64 areas in one
+saved PDF. Each entry identifies its physical page. Inspect the masked image
+and mark each affected page reviewed before saving the whole copy. Changing
+the list clears the page reviews. Overlapping areas produce a single black
+region. Other visible occurrences outside the chosen regions remain readable.
+
 The copy contains one 144 dpi image per visible page. The black pixels replace
 the selected area before the images are written. All pages lose selectable
 text, accessibility structure, links, bookmarks, page labels and editable
@@ -1268,6 +1274,13 @@ Agents use `redaction_copy_info`, `redaction_copy_preview` and
 `redaction_copy_apply`. They receive dimensions and the exact pixel mask.
 Apply requires the same source revision, physical page, rectangle and preview
 ID. Standalone folder access must cover the input and the new destination.
+
+For multiple areas, call `redaction_batch_preview` on each affected physical
+page with the same ordered list and source hash. Each area takes a 1-based
+`pageNumber` and normalized `rect` edges. Pass the resulting `batchId` and
+each page's `pagePreviewId` in `reviewedPages` to `redaction_batch_apply`.
+The agent receives pixel coordinates and programmatic receipts. Desktop page
+reviews belong to the person using the preview.
 
 **Make searchable copy** adds a searchable text layer to one scanned page
 of a saved PDF. Choose the physical page, then compare the recognized words,
