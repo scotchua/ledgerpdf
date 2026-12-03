@@ -4,6 +4,9 @@ import { BookmarkPanel } from './components/BookmarkPanel'
 import { applyRepagination, createRepaginationTemplate, parseRepaginationTemplate,
   type RepaginationPreview, type RepaginationTemplate } from './repagination'
 import { ReviewCenter, type ReviewTab } from './components/ReviewCenter'
+import { ExceptionRegisterWorkspace } from './components/ExceptionRegisterWorkspace'
+import { exceptionRegister } from './exception-register'
+import { parseRegister, type ExceptionRegister } from '../../shared/exception-register'
 import { BinderFindPanel } from './components/BinderFindPanel'
 import { EditCopyWorkspace } from './components/EditCopyWorkspace'
 import { ComparePagesWorkspace } from './components/ComparePagesWorkspace'
@@ -311,6 +314,10 @@ export default function App(): React.JSX.Element {
   const [shapeColor, setShapeColor] = useState<ShapeColor>('red')
   const [selectedShapeId, setSelectedShapeId] = useState<string | null>(null)
   const [reviewOpen, setReviewOpen] = useState(false)
+  const [registerSnapshot, setRegisterSnapshot] = useState<{
+    plan: ExceptionRegister; key: string; revision: number; documentId: string
+  } | null>(null)
+  const [registerOpenError, setRegisterOpenError] = useState('')
   const [touchOutlineOpen, setTouchOutlineOpen] = useState(false)
   const [touchPagesOpen, setTouchPagesOpen] = useState(false)
   const [touchToolsOpen, setTouchToolsOpen] = useState(false)
@@ -395,12 +402,10 @@ export default function App(): React.JSX.Element {
   )
   useEffect(() => {
     if (!sourceHighlight) return
-    const stillLinked = (session.tapes ?? []).some((tape) => tape.entries.some((entry) =>
-      entry.source?.page === sourceHighlight.page &&
-      entry.source.fingerprint === sourceHighlight.fingerprint &&
-      entry.source.sourceIndex === sourceHighlight.sourceIndex &&
-      entry.source.text === sourceHighlight.text &&
-      entry.source.rect.every((number, index) => number === sourceHighlight.rect[index])))
+    const holdsHighlight = (source?: TapeSource): boolean => source?.page === sourceHighlight.page &&
+      source.text === sourceHighlight.text && samePrintedOccurrence(source, sourceHighlight)
+    const stillLinked = (session.tapes ?? []).some((tape) =>
+      holdsHighlight(tape.footing?.statedSource) || tape.entries.some((entry) => holdsHighlight(entry.source)))
     if (!displayedSourceHighlight || !stillLinked || !tapeSourceAvailable(session, sourceHighlight)) setSourceHighlight(null)
   }, [session, sourceHighlight, displayedSourceHighlight])
   // The binder's own attribution wins; the machine's stored initials are the
@@ -1668,14 +1673,53 @@ export default function App(): React.JSX.Element {
     }
   }, [session, showTapeSource, cancelFindSelection])
 
-  const compareStatedTotal = useCallback((raw: string) => {
+  const compareStatedTotal = useCallback(async (raw: string, choice: TapeSourceCandidate | undefined,
+    chosenRevision: number | undefined, signal: AbortSignal) => {
     if (!activeTapeId) return
-    const result = compareTapeToStated(session, activeTapeId, raw)
+    let verifiedSource: TapeSource | undefined
+    if (choice) {
+      if (chosenRevision !== liveRevision.current) {
+        setStatus('The binder changed. Choose the stated figure again.')
+        return
+      }
+      const target = choice.source
+      const page = session.pages.find((item) => item.id === target.page)
+      const src = page && sourceOf(session, page)
+      if (!page || !src?.fingerprint?.sha256 || !tapeSourceAvailable(session, target)) {
+        setStatus('The stated figure is unavailable. Choose it again.')
+        return
+      }
+      const revision = liveRevision.current
+      try {
+        const read = await window.wpt.pageWords(src.path, page.index, src.fingerprint.sha256)
+        if (signal.aborted) return
+        if (revision !== liveRevision.current) throw new Error()
+        const data = read.text as { pages?: Array<{ words?: unknown[]; words_truncated?: boolean; source?: string }> } | undefined
+        const extracted = data?.pages?.[0]
+        const figure = read.ok && extracted?.source === 'pdf' && !extracted.words_truncated && Array.isArray(extracted.words)
+          ? verifiedFindFigure(extracted.words, page, target.fingerprint, target.sourceIndex,
+            { text: target.text, rect: target.rect, source: 'native' }) : null
+        if (!figure || figure.value !== choice.value || figure.negative !== choice.negative) throw new Error()
+        verifiedSource = { ...figure.source, context: figure.context }
+      } catch {
+        if (!signal.aborted) setStatus('The stated figure could not be verified. Choose it again.')
+        return
+      }
+    }
+    const result = compareTapeToStated(session, activeTapeId, raw, verifiedSource)
     if ('error' in result) return setStatus(result.error)
-    const tape = result.session.tapes?.find((item) => item.id === activeTapeId)
-    apply(result.session, tape && Math.round(tapeTotal(tape.entries) * 100) === tape.footing?.expectedCents
-      ? 'Tape matches the stated total.' : 'Tape does not foot. A review exception was recorded.')
-  }, [activeTapeId, session, apply])
+    applyWith((current) => {
+      if (signal.aborted) return current
+      if (current !== session) {
+        setStatus('The binder changed before footing. Check the figures again.')
+        return current
+      }
+      const tape = result.session.tapes?.find((item) => item.id === activeTapeId)
+      setStatus(tape && Math.round(tapeTotal(tape.entries) * 100) === tape.footing?.expectedCents
+        ? 'Tape matches the stated total.' : 'Tape does not foot. A review exception was recorded.')
+      return result.session
+    })
+  }, [activeTapeId, session, applyWith])
 
   // Dragging and captioning fire continuously; fold each gesture into the undo
   // entry that opened it rather than one per pointer event or keystroke.
@@ -2998,6 +3042,7 @@ export default function App(): React.JSX.Element {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
+      if (registerSnapshot) return
       if (editCopyOpen || compareOpen || formCopyOpen || extractOpen || grandTotalOpen) return
       const shortcut = e.metaKey || e.ctrlKey
       if (shortcut && e.shiftKey && e.key.toLowerCase() === 'u') {
@@ -3185,6 +3230,7 @@ export default function App(): React.JSX.Element {
     selectedShapeId,
     initialsPrompt,
     reviewOpen,
+    registerSnapshot,
     sendPreflightOpen,
     agentPanelOpen,
     editCopyOpen,
@@ -3840,10 +3886,48 @@ export default function App(): React.JSX.Element {
           onResolveHandoff={(id) => apply(resolveHandoffItem(session, id, reviewerInitials), 'Compilation item resolved by reviewer.')}
           filingSections={filingSections(session)}
           reviewerInitials={reviewerInitials}
+          registerError={registerOpenError}
+          onOpenRegister={() => {
+            try {
+              const current = liveRefs.current
+              const plan = parseRegister(exceptionRegister(current.session))
+              setRegisterOpenError('')
+              setRegisterSnapshot({ plan, key: JSON.stringify(plan),
+                revision: current.revision, documentId: current.documentId })
+              setReviewOpen(false)
+            } catch (error) {
+              const reason = error instanceof Error ? error.message : 'Could not prepare the internal register.'
+              setRegisterOpenError(reason)
+              setStatus(reason)
+            }
+          }}
           onRecordFiling={(inputIndex, sectionId, reason, by) => {
             const result = recordReviewerFiling(session, inputIndex, sectionId, reason, by)
             if ('error' in result) return setStatus(result.error)
             apply(result.session, 'Filing decision recorded. The document-quality issue remains open; review the cover before saving.')
+          }}
+        />
+      )}
+
+      {registerSnapshot && (
+        <ExceptionRegisterWorkspace
+          plan={registerSnapshot.plan}
+          isCurrent={() => {
+            const current = liveRefs.current
+            if (current.documentId !== registerSnapshot.documentId ||
+                current.revision !== registerSnapshot.revision) return false
+            try { return JSON.stringify(exceptionRegister(current.session)) === registerSnapshot.key }
+            catch { return false }
+          }}
+          onClose={() => {
+            const sameDocument = liveRefs.current.documentId === registerSnapshot.documentId
+            setRegisterSnapshot(null)
+            if (sameDocument) setReviewOpen(true)
+          }}
+          onSaved={(output, warning) => {
+            setStatus(`Internal exception workbook saved to ${output}.${warning ? ` ${warning}` : ''}`)
+            setRegisterSnapshot(null)
+            if (liveRefs.current.documentId === registerSnapshot.documentId) setReviewOpen(true)
           }}
         />
       )}
@@ -3951,6 +4035,8 @@ export default function App(): React.JSX.Element {
 
       {activeTape && keypadOpen && (
         <Keypad
+          key={liveDocumentId.current + '/' + activeTape.id}
+          revision={liveRevision.current}
           tape={activeTape}
           session={session}
           buffer={tapeBuffer}

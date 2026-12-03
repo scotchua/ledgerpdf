@@ -65,6 +65,9 @@ import { assertLiveEndpointUnchanged, assertNoActiveLiveEndpoint,
 import { redactionPageLimit, redactionBatchLimit, redactionBatchPreviewSchema, redactionBatchApplySchema,
   sameRedactionAreas, redactionOutputByteLimit, type RedactionBatchArea } from '../shared/redaction-copy'
 import { checkedIndexPreview, parseIndexPlan } from '../shared/bookmark-index'
+import { checkedRegisterPreview, parseRegister, registerDigest } from '../shared/exception-register'
+import { checkedWorkbook, publishWorkbook } from '../shared/exception-workbook-file'
+import { exceptionRegister } from '../renderer/src/exception-register'
 import { compareInfoSchema, comparePageNumberSchema, comparePagesSchema,
   compareShaSchema, publicComparison, safeCompareError } from './compare-pages'
 import { EXTRACT_MAX_SELECTED_PAGES, EXTRACT_MAX_SOURCE_PAGES, extractApplySchema,
@@ -3078,7 +3081,7 @@ registerTool(
   {
     title: 'Read one calculator tape',
     description:
-      'Read up to 1,000 rows from one tape by stable tape ID. Returns operator, plain decimal operand, rounded running result, final total, footing expected total/tolerance/signed variance/status when present, and any outstanding footing exception ID. Linked rows report stable source page ID and availability; agent-appended rows carry addedBy:agent. Notes, source text and audit history are omitted. Does not write the user clipboard or change the binder. Find tape IDs with binder_annotations.',
+      'Read up to 1,000 rows from one tape by stable tape ID. Returns operator, plain decimal operand, rounded running result, final total, footing expected total/tolerance/signed variance/status when present, and any outstanding footing exception ID. A footing identifies whether its stated total was manually entered or linked to a verified printed occurrence, with availability for linked evidence. Linked addend rows report stable source page ID and availability; agent-appended rows carry addedBy:agent. Notes, source text and audit history are omitted. Does not write the user clipboard or change the binder. Find tape IDs with binder_annotations.',
     inputSchema: {
       tapeId: z.string().min(1).describe('Stable tp_* tape ID from binder_annotations')
     }
@@ -3103,6 +3106,11 @@ registerTool(
       total: exported.total,
       ...(footing ? {
         expectedTotal: (footing.expectedCents / 100).toFixed(2),
+        statedTotalSource: footing.statedSource ? 'linked' : 'manual',
+        ...(footing.statedSource ? {
+          statedSourcePageId: footing.statedSource.page,
+          statedSourceAvailable: tapeSourceAvailable(session, footing.statedSource)
+        } : {}),
         tolerance: (footing.toleranceCents / 100).toFixed(2),
         variance: `${varianceCents < 0 ? '-' : '+'}${(Math.abs(varianceCents) / 100).toFixed(2)}`,
         foots: Math.abs(varianceCents) <= footing.toleranceCents
@@ -3239,6 +3247,85 @@ registerTool(
     return text(`Added ${source.text} to tape ${tapeId}, line ${line} (${negative ? '-' : '+'}${formatAmount(entry.value)}). This in-place tape edit cannot be undone by agent-run revert.`)
   }
 )
+
+const currentExceptionRegister = () => parseRegister(exceptionRegister(session))
+const privateRegisterWarning = 'This internal workbook includes recorded finding and follow-up text. Save it only in an approved internal folder; it is never attached to a recipient PDF.'
+
+function resolveNewRegisterWorkbook(requested: string): string {
+  const output = resolveAllowedPath(requested, { mustExist: false,
+    purpose: 'writing an internal exception workbook' })
+  if (!/\.xlsx$/i.test(output) || isEditCopyStagePath(output) ||
+      output.split(path.sep).some(part => /^\.ledgerpdf-exception-register-/i.test(part))) {
+    throw new Error('Choose a new .xlsx destination outside private preparation folders.')
+  }
+  try {
+    lstatSync(output)
+    throw new Error('Refusing to overwrite an existing workbook.')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+  return output
+}
+
+registerTool('binder_exception_register_preview', {
+  title: 'Preview the internal footing exception register',
+  description: 'Read-only preview of every saved open footing exception and recorded follow-up in review order, including current or former physical page and logical label. The rows can contain private client findings and human/agent notes. This does not save or attach a workbook to the recipient PDF.',
+  inputSchema: {}
+}, async () => {
+  try {
+    const plan = currentExceptionRegister()
+    const snapshot = JSON.stringify(plan)
+    const response = await runEngine({ cmd: 'exception_register_preview', register: plan })
+    if (!response.ok) return fail('The exception register could not be prepared.')
+    const preview = checkedRegisterPreview(response.result, plan)
+    if (JSON.stringify(currentExceptionRegister()) !== snapshot)
+      return fail('The exception register changed. Preview it again.')
+    return text(JSON.stringify({ ok: true, result: { ...preview,
+      rows: plan.exceptions, warning: privateRegisterWarning } }))
+  } catch (error) {
+    return fail(error instanceof Error ? error.message : 'The exception register could not be verified.')
+  }
+})
+
+registerTool('binder_export_exception_register', {
+  title: 'Export a separate internal exception workbook',
+  description: 'Write a new .xlsx workbook from the exact preview ID to an approved internal folder. This contains private finding and follow-up text, is not attached to the binder PDF, and never changes the binder. Standalone agent mode only; an existing destination is refused.',
+  inputSchema: {
+    previewId: registerDigest.describe('Exact digest from binder_exception_register_preview.'),
+    output: z.string().describe('New .xlsx path in an approved internal folder.')
+  }
+}, async ({ previewId, output: requested }) => {
+  if (owner) return fail('Turn off live access before exporting the internal exception workbook.')
+  try {
+    const plan = currentExceptionRegister()
+    const snapshot = JSON.stringify(plan)
+    const destination = resolveNewRegisterWorkbook(requested)
+    await assertNoActiveLiveEndpoint()
+    const response = await runEngine({ cmd: 'exception_register_workbook',
+      register: plan, previewId })
+    if (!response.ok) return fail('The exception register changed or could not be prepared. Preview it again.')
+    const workbook = checkedWorkbook(response.result, plan, previewId)
+    if (JSON.stringify(currentExceptionRegister()) !== snapshot)
+      return fail('The exception register changed. Preview it again.')
+    const endpoint = await assertNoActiveLiveEndpoint()
+    const published = publishWorkbook(destination, workbook, () => {
+      if (owner || JSON.stringify(currentExceptionRegister()) !== snapshot ||
+          resolveNewRegisterWorkbook(requested) !== destination) {
+        throw new Error('The register or approved destination changed before publication.')
+      }
+      assertLiveEndpointUnchanged(endpoint)
+      if (owner) throw new Error('Live access started before workbook publication.')
+    })
+    return text(JSON.stringify({ ok: true, result: {
+      output: destination, workbookSha256: workbook.sha256,
+      exceptionCount: plan.exceptions.length,
+      followUpCount: plan.exceptions.reduce((sum, row) => sum + row.followUps.length, 0),
+      ...(published.warning ? { warning: published.warning } : {})
+    } }))
+  } catch (error) {
+    return fail(error instanceof Error ? error.message : 'The exception workbook could not be published.')
+  }
+})
 
 registerTool('binder_bookmark_index_preview', {
   title: 'Preview a printable workpaper index',
@@ -4102,7 +4189,7 @@ registerTool(
   {
     title: 'Foot a column and check its total',
     description:
-      "Add a column of figures and check it against the stated total. The tape it leaves on the page IS the evidence — it shows every addend, so a reviewer can see what was added rather than take your word for the sum. Arithmetic is exact integer cents; never do it yourself. Ticks the total when it foots, notes and flags the page when it does not.",
+      "Add a column of figures and compare it with a stated total. `statedSource` selects one verified printed occurrence, distinct from every addend; `expectedTotal` must match it. Omit `statedSource` for an explicitly manual stated amount. The tape shows every addend, and a linked stated total prints its own clickable row when numeric variance is included. Arithmetic is exact integer cents; never do it yourself. A discrepancy remains an open finding until explicitly resolved, even if the page is later reviewed or its source removed.",
     inputSchema: {
       pageId: z.string(),
       label: z.string().describe('What is being footed, e.g. "Total expenses"'),
@@ -4110,7 +4197,11 @@ registerTool(
       sources: z.array(z.object({
         pageId: z.string(), hitId: z.string().regex(/^[a-f0-9]{64}$/),
         context: z.string().optional().describe('Unique row label for a repeated figure')
-      })).optional().describe('One printed occurrence from binder_find per amount. Omit only for a manual, unlinked tape.'),
+      })).optional().describe('One printed occurrence from binder_find per amount. Omit or pass [] for manually entered addends.'),
+      statedSource: z.object({
+        pageId: z.string(), hitId: z.string().regex(/^[a-f0-9]{64}$/),
+        context: z.string().optional().describe('Unique row label when the stated figure repeats')
+      }).optional().describe('Verified printed occurrence of the stated total from binder_find. Omit for a manually entered stated total.'),
       requestId: z.string().min(1).max(120).optional().describe('Reuse this ID when retrying the same footing.'),
       expectedTotal: z.string().describe('The stated total on the page'),
       nx: z.number().min(0).max(1).describe('Center of the tape; leave clear space around it for the footing stamp'),
@@ -4118,21 +4209,48 @@ registerTool(
       toleranceCents: z.number().int().nonnegative().optional()
     }
   },
-  async ({ pageId, label, amounts, expectedTotal, nx, ny, toleranceCents, sources, requestId }) => {
+  async ({ pageId, label, amounts, expectedTotal, nx, ny, toleranceCents, sources, statedSource, requestId }) => {
     if (!session.pages.some((p) => p.id === pageId)) return fail(`unknown page id: ${pageId}`)
     const read = readAmounts([...amounts, expectedTotal])
     if (typeof read === 'string') return fail(read)
     const stated = read.cents[read.cents.length - 1]
     const parts = read.cents.slice(0, -1)
-    const requestDigest = createHash('sha256').update(JSON.stringify([pageId, label, amounts, expectedTotal, nx, ny, toleranceCents ?? 0, sources])).digest('hex')
+    const addendSources = sources?.length ? sources : undefined
+    if (addendSources && addendSources.length !== parts.length) {
+      return fail('Choose one source occurrence for each addend, or omit addend sources for manual entries.')
+    }
+    const requestParts = [pageId, label, amounts, expectedTotal, nx, ny, toleranceCents ?? 0, addendSources]
+    // Historical manual request IDs retain their exact v12 digest. The new
+    // evidence identity participates only when a stated occurrence was chosen.
+    const requestDigest = createHash('sha256').update(JSON.stringify(
+      statedSource ? [...requestParts, statedSource] : requestParts)).digest('hex')
     const prior = requestId && session.tapes?.find((t) => t.footing?.requestId === requestId)
     if (prior) return prior.footing?.requestDigest === requestDigest
       ? text(`Already applied. Tape ${prior.id}.`)
       : fail('That request ID was already used for a different footing.')
+    const startSession = session
     let bound: TapeSource[] = []
-    if (sources) {
-      try { bound = await footingSources(sources, parts) }
-      catch (error) { return fail((error as Error).message) }
+    let boundStated: TapeSource | undefined
+    try {
+      if (statedSource && addendSources?.some((choice) => choice.pageId === statedSource.pageId &&
+        choice.hitId === statedSource.hitId)) {
+        return fail('The stated total cannot reuse an addend occurrence.')
+      }
+      const choices = [...(addendSources ?? []), ...(statedSource ? [statedSource] : [])]
+      if (choices.length) {
+        const verified = await footingSources(choices,
+          [...(addendSources ? parts : []), ...(statedSource ? [stated] : [])])
+        bound = addendSources ? verified.slice(0, addendSources.length) : []
+        boundStated = statedSource ? verified[verified.length - 1] : undefined
+      }
+      if (boundStated && bound.some((source) => samePrintedOccurrence(source, boundStated!))) {
+        return fail('The stated total cannot reuse an addend occurrence.')
+      }
+    } catch (error) { return fail((error as Error).message) }
+    if (session !== startSession) {
+      const now = requestId && session.tapes?.find((t) => t.footing?.requestId === requestId)
+      if (now && now.footing?.requestDigest === requestDigest) return text(`Already applied. Tape ${now.id}.`)
+      return fail('The binder changed during evidence verification. Retry the footing.')
     }
     const sum = parts.reduce((t, c) => t + c, 0)
     const diff = sum - stated
@@ -4141,6 +4259,7 @@ registerTool(
     const tapeDraft = { page: pageId, nx, ny,
       entries: parts.map((c, i) => ({ ...toTapeEntry(c / 100), ...(bound[i] ? { source: bound[i] } : {}) })),
       title: label.slice(0, 28), footing: { expectedCents: stated, toleranceCents: toleranceCents ?? 0,
+        ...(boundStated ? { statedSource: boundStated } : {}),
         ...(requestId ? { requestId, requestDigest } : {}) } }
     const dimensions = pageSize(session.pages.find((page) => page.id === pageId)!)
     const tapeHeight = tapeSize({ ...tapeDraft, id: '', created: '', author: '' }).h
@@ -4182,7 +4301,8 @@ registerTool(
 
     return text(
       `${foots ? 'FOOTS' : 'DOES NOT FOOT'} — ${label}\n` +
-        `  Tape ${tape.id}: ${sources ? 'source-linked' : 'manual amounts (unlinked)'}\n` +
+        `  Tape ${tape.id}: ${addendSources ? 'source-linked' : 'manual amounts (unlinked)'}; ` +
+        `stated total ${boundStated ? 'linked to printed evidence' : 'entered manually'}\n` +
         `  ${parts.length} line(s) add to ${formatCents(sum)}\n` +
         `  the page states ${formatCents(stated)}\n` +
         (foots

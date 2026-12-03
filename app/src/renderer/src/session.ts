@@ -24,8 +24,10 @@ import { checkGraphicState, usedGraphicAssets, type GraphicAsset, type GraphicSt
 
 // v8 preserves figure destinations and independent footing exceptions.
 // v9 adds graphic artwork; v10 protects the saved calculator register;
-// v12 preserves exact connector endpoint identities across saved copies.
-export const SESSION_FORMAT_VERSION = 12
+// v12 preserves exact connector endpoint identities across saved copies;
+// v13 records an independently linked printed stated-total occurrence.
+export const SESSION_FORMAT_VERSION = 13
+const STATED_SOURCE_SESSION_VERSION = 13
 const PAIRED_CONNECTOR_SESSION_VERSION = 12
 const MEMORY_SESSION_VERSION = 10
 const DETACHED_FINDING_SESSION_VERSION = 11
@@ -637,6 +639,28 @@ export function tapeSourceAvailable(session: Session, source: TapeSource): boole
     identity.sourceIndex === source.sourceIndex
 }
 
+/** A stated total must be one exact signed, whole-cent printed token. */
+export function statedSourceCents(source: TapeSource): number | null {
+  if (!tapeSourceSchema.safeParse(source).success) return null
+  const read = parseMoney(source.text)
+  return read && !read.as?.includes('rounded from') && !Object.is(read.cents, -0) && Number.isSafeInteger(read.cents)
+    ? read.cents : null
+}
+
+function statedSourceError(session: Session, tape: Tape): string | undefined {
+  const source = tape?.footing?.statedSource
+  if (!source) return undefined
+  if (!Array.isArray(tape.entries)) return 'The stated-total tape lines are damaged.'
+  if (!tapeSourceSchema.safeParse(source).success ||
+      statedSourceCents(source) !== tape.footing?.expectedCents) {
+    return 'The stated-total source is damaged or does not equal the recorded signed total.'
+  }
+  if (tape.entries.some((entry) => entry && samePrintedOccurrence(entry.source, source))) {
+    return 'The stated total reuses a printed addend occurrence.'
+  }
+  return undefined
+}
+
 export interface TapeEntry {
   value: number
   op: TapeOp
@@ -655,7 +679,7 @@ export interface Tape extends Provenance {
   ny: number
   /** The lines, in the order they were keyed. */
   entries: TapeEntry[]
-  footing?: { expectedCents: number; toleranceCents: number; requestId?: string; requestDigest?: string }
+  footing?: { expectedCents: number; toleranceCents: number; requestId?: string; requestDigest?: string; statedSource?: TapeSource }
   /** Section number shown in the line labels ("2 - 1"). */
   section?: number
   /** Optional caption above the numbers, e.g. "Repairs & maintenance". */
@@ -1227,7 +1251,8 @@ export function rotatePages(session: Session, ids: string[], delta: number): Ses
     ),
     ...(session.marks ? { marks: session.marks.map(turn) } : {}),
     ...(session.tapes ? { tapes: session.tapes.map((t) => ({
-      ...turn(t), entries: t.entries.map((e) => e.source ? { ...e, source: turnLink(e.source) } : e)
+      ...turn(t), entries: t.entries.map((e) => e.source ? { ...e, source: turnLink(e.source) } : e),
+      ...(t.footing?.statedSource ? { footing: { ...t.footing, statedSource: turnLink(t.footing.statedSource) } } : {})
     })) } : {}),
     ...(session.shapes ? { shapes: session.shapes.map(turnShape) } : {}),
     ...(session.links ? { links: session.links.map(turnLink) } : {})
@@ -1314,6 +1339,10 @@ export function endRun(session: Session): Session {
  */
 export function toSaved(session: Session): Session {
   checkGraphicState(session)
+  for (const tape of session.tapes ?? []) {
+    const error = statedSourceError(session, tape)
+    if (error) throw new Error(`${error} The binder was not saved.`)
+  }
   const connectorError = validateConnectorSnapshot(session)
   if (connectorError) throw new Error(`${connectorError} The binder was not saved.`)
   const livePageIds = new Set(session.pages.map((page) => page.id))
@@ -1337,7 +1366,9 @@ export function toSaved(session: Session): Session {
   const hasGraphics = !!Object.keys(graphicAssets).length || !!saved.graphicStamps?.length ||
     !!saved.marks?.some(mark => mark.kind === 'graphic')
   const exactConnectors = usesExactConnectorPairs(saved)
-  const formatVersion = exactConnectors || saved.formatVersion >= PAIRED_CONNECTOR_SESSION_VERSION
+  const hasStatedSource = saved.tapes?.some((tape) => !!tape.footing?.statedSource) ?? false
+  const formatVersion = hasStatedSource ? STATED_SOURCE_SESSION_VERSION
+    : exactConnectors || saved.formatVersion >= PAIRED_CONNECTOR_SESSION_VERSION
     ? PAIRED_CONNECTOR_SESSION_VERSION
     : exceptions.data.some((item) => item.removedPage)
     ? DETACHED_FINDING_SESSION_VERSION
@@ -2104,7 +2135,7 @@ export function tapeEntryLineIndex(tape: Tape, entryIndex: number): number {
   return (tape.title?.trim() ? 2 : 1) + entryIndex
 }
 
-export function tapeLines(tape: Tape, opts: { includeVariance?: boolean } = {}): string[] {
+export function tapeLines(tape: Tape, opts: { includeVariance?: boolean; includeStatedSource?: boolean } = {}): string[] {
   const section = tape.section ?? 1
   const running = tapeRunning(tape.entries)
   // A chain operator is what makes the running value worth showing.
@@ -2127,11 +2158,14 @@ export function tapeLines(tape: Tape, opts: { includeVariance?: boolean } = {}):
   const headLabel = `${section} - 0`
   const totalLabel = `${section} - T`
   const varianceLabel = `${section} - V`
+  const statedLabel = `${section} - S`
+  const stated = !!tape.footing?.statedSource && opts.includeVariance !== false && opts.includeStatedSource !== false
 
-  const labelW = Math.max(headLabel.length, totalLabel.length, varianceLabel.length, ...rows.map((r) => r.label.length))
-  const noteW = Math.max(8, ...rows.map((r) => r.note.length), 'Variance'.length)
-  const amtW = Math.max(total.length, variance?.length ?? 0, ...rows.map((r) => r.amount.length), 8)
-  const resW = Math.max(total.length, variance?.length ?? 0, ...rows.map((r) => r.result.length), 8)
+  const labelW = Math.max(headLabel.length, totalLabel.length, varianceLabel.length, statedLabel.length, ...rows.map((r) => r.label.length))
+  const noteW = Math.max(8, ...rows.map((r) => r.note.length), 'Variance'.length, stated ? 'Stated total'.length : 0)
+  const statedAmount = stated ? formatCents(tape.footing!.expectedCents) : ''
+  const amtW = Math.max(total.length, variance?.length ?? 0, statedAmount.length, ...rows.map((r) => r.amount.length), 8)
+  const resW = Math.max(total.length, variance?.length ?? 0, statedAmount.length, ...rows.map((r) => r.result.length), 8)
 
   // The op column is one character wide even when empty, or the header row
   // comes out a character short and the card's right edge looks ragged.
@@ -2150,6 +2184,9 @@ export function tapeLines(tape: Tape, opts: { includeVariance?: boolean } = {}):
     showResult
       ? line(totalLabel, 'Total', '', '*', total)
       : line(totalLabel, 'Total', total, '*', ''),
+    ...(stated ? [showResult
+      ? line(statedLabel, 'Stated total', '', '', formatCents(tape.footing!.expectedCents))
+      : line(statedLabel, 'Stated total', formatCents(tape.footing!.expectedCents), '', '')] : []),
     ...(variance === null ? [] : [showResult
       ? line(varianceLabel, 'Variance', '', '', variance)
       : line(varianceLabel, 'Variance', variance, '', '')])
@@ -2179,15 +2216,27 @@ export function addTape(
     author: tape.author ?? session.reviewer ?? '',
     created: new Date().toISOString()
   }
-  return { session: { ...session, seq, tapes: [...(session.tapes ?? []), next] }, id }
+  if (next.footing?.statedSource) {
+    const error = statedSourceError(session, next)
+    if (error || !tapeSourceAvailable(session, next.footing.statedSource)) throw new Error(error ?? 'The stated-total source is unavailable.')
+  }
+  return { session: { ...session, seq,
+    ...(next.footing?.statedSource ? { formatVersion: STATED_SOURCE_SESSION_VERSION } : {}),
+    tapes: [...(session.tapes ?? []), next] }, id }
 }
 
 export function updateTape(session: Session, id: string, patch: Partial<Tape>): Session {
   const tape = session.tapes?.find((t) => t.id === id)
+  if (tape?.footing && Object.prototype.hasOwnProperty.call(patch, 'footing') && patch.footing !== tape.footing) return session
+  if (tape && patch.footing?.statedSource &&
+      (statedSourceError(session, { ...tape, ...patch }) || !tapeSourceAvailable(session, patch.footing.statedSource))) return session
+  if (tape?.footing?.statedSource && patch.entries?.some((entry) =>
+    entry && samePrintedOccurrence(entry.source, tape.footing!.statedSource!))) return session
   if (tape?.footing && patch.entries && (tape.entries.length !== patch.entries.length ||
     tape.entries.some((e, i) => e.value !== patch.entries![i].value || e.op !== patch.entries![i].op))) return session
   return {
     ...session,
+    ...(patch.footing?.statedSource ? { formatVersion: STATED_SOURCE_SESSION_VERSION } : {}),
     tapes: (session.tapes ?? []).map((t) =>
       t.id === id
         ? {
@@ -2202,7 +2251,7 @@ export function updateTape(session: Session, id: string, patch: Partial<Tape>): 
 }
 
 /** Save the comparison once. The open finding records the figures as checked. */
-export function compareTapeToStated(session: Session, tapeId: string, expectedTotal: string):
+export function compareTapeToStated(session: Session, tapeId: string, expectedTotal: string, statedSource?: TapeSource):
   { session: Session } | { error: string } {
   const tape = session.tapes?.find((t) => t.id === tapeId)
   if (!tape || !tape.entries.length) return { error: 'Add a tape line before checking the stated total.' }
@@ -2219,11 +2268,18 @@ export function compareTapeToStated(session: Session, tapeId: string, expectedTo
   const sum = Math.round(tapeTotal(tape.entries) * 100)
   if (!expected || !Number.isSafeInteger(expected.cents) || !Number.isSafeInteger(sum) ||
     !Number.isSafeInteger(sum - expected.cents)) return { error: 'Enter a stated total within the supported whole-cent range.' }
-  const checked = updateTape(session, tape.id, { footing: { expectedCents: expected.cents, toleranceCents: 0 } })
-  if (sum === expected.cents) return { session: checked }
+  if (statedSource) {
+    const error = statedSourceError(session, { ...tape, footing: { expectedCents: expected.cents, toleranceCents: 0, statedSource } })
+    if (error) return { error }
+    if (!tapeSourceAvailable(session, statedSource)) return { error: 'The stated-total source is unavailable. Select the printed figure again.' }
+  }
+  const checked = updateTape(session, tape.id, { footing: { expectedCents: expected.cents, toleranceCents: 0,
+    ...(statedSource ? { statedSource } : {}) } })
+  const linked = statedSource ? { ...checked, formatVersion: STATED_SOURCE_SESSION_VERSION } : checked
+  if (sum === expected.cents) return { session: linked }
   const detail = `${tape.title || 'Calculator tape'} — DOES NOT FOOT. The lines add to ${formatCents(sum)}, ` +
     `the page states ${formatCents(expected.cents)}. Difference ${formatCents(sum - expected.cents)}.`
-  return recordFootingException(checked, { page: tape.page, tapeId, detail })
+  return recordFootingException(linked, { page: tape.page, tapeId, detail })
 }
 
 /** Key one more line onto a tape. */
@@ -3494,7 +3550,8 @@ export function toExportSpec(
           page: t.page,
           nx: t.nx,
           ny: t.ny,
-          lines: tapeLines(t, { includeVariance }),
+          lines: tapeLines(t, { includeVariance, includeStatedSource:
+            !!t.footing?.statedSource && tapeSourceAvailable(session, t.footing.statedSource) }),
           tape: {
             // The PDF annotation needs arithmetic, not extraction context or
             // internal source identifiers. The full record stays in the
@@ -3513,6 +3570,13 @@ export function toExportSpec(
               ? [{ entry_index, line_index: tapeEntryLineIndex(t, entry_index), target_page: e.source.page, rect_n: e.source.rect }]
               : []
           ),
+          ...(includeVariance && t.footing?.statedSource && tapeSourceAvailable(session, t.footing.statedSource)
+            ? { stated_source_link: {
+                line_index: tapeEntryLineIndex(t, t.entries.length) + 1,
+                target_page: t.footing.statedSource.page,
+                rect_n: t.footing.statedSource.rect
+              } }
+            : {}),
           // Alongside the other annotation kinds, which all carry `size`.
           ...(t.size ? { size: t.size } : {}),
           ...(t.author ? { author: t.author } : {}),
@@ -3585,6 +3649,10 @@ export function parseSession(raw: unknown): { session: Session } | { error: stri
       !Number.isSafeInteger(tape.footing.toleranceCents) || tape.footing.toleranceCents < 0)) {
       return { error: 'Invalid stated total or tolerance on a saved tape.' }
     }
+    if (tape.footing?.statedSource && (s.formatVersion < STATED_SOURCE_SESSION_VERSION ||
+      statedSourceError(s as Session, tape))) {
+      return { error: 'The saved stated-total source is damaged or requires binder format 13. No changes were made.' }
+    }
     for (const entry of Array.isArray(tape.entries) ? tape.entries : []) {
       if (entry?.source !== undefined && (!tapeSourceSchema.safeParse(entry.source).success ||
         !Number.isFinite(entry.value) || !TAPE_OPS.includes(entry.op))) {
@@ -3596,7 +3664,10 @@ export function parseSession(raw: unknown): { session: Session } | { error: stri
   if (handoff && !handoff.success) return { error: 'The compilation handoff is damaged or unsupported; it was not discarded.' }
   const seq = sequenceHighWater(s)
   const parsed: Session = {
-      formatVersion: s.formatVersion >= PAIRED_CONNECTOR_SESSION_VERSION
+      formatVersion: s.formatVersion >= STATED_SOURCE_SESSION_VERSION &&
+        s.tapes?.some((tape) => !!tape.footing?.statedSource)
+        ? STATED_SOURCE_SESSION_VERSION
+        : s.formatVersion >= PAIRED_CONNECTOR_SESSION_VERSION
         ? PAIRED_CONNECTOR_SESSION_VERSION
         : exceptions?.success && exceptions.data.some((item) => item.removedPage)
         ? DETACHED_FINDING_SESSION_VERSION

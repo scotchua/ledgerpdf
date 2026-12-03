@@ -812,6 +812,19 @@ than leaving those pages pointing at something that no longer exists.
 
 ## Review Center
 
+Choose **Preview internal workbook…** to review the saved footing findings and
+their follow-ups before writing a separate Excel workbook. Each finding and
+response carries the same exception ID. The workbook distinguishes a current
+physical page from a former page and keeps the finding open after review,
+follow-up or page removal. A saved blank page label has its own label state.
+Reviewer names and follow-up text are included, so the workbook is for the
+engagement team. The recipient PDF workflow stays separate.
+
+Agents can preview the same rows with `binder_exception_register_preview`.
+For a standalone session, pass its `previewId` and a new approved `.xlsx`
+path to `binder_export_exception_register`. The workbook stores findings as
+literal text and opens in spreadsheet readers without macros.
+
 The status bar always names how many pages have open review work. Clicking it
 opens one reviewer pass with three views, all derived from the saved session:
 
@@ -903,6 +916,15 @@ text; the engine re-wraps with Helvetica metrics at export. Base-14 fonts only,
 so nothing is embedded — same rule as the lettered stamps.
 
 ## Calculator tape (Phase 3)
+
+To foot a tape against the original PDF, open the tape, choose **Choose stated
+figure…**, and select the printed amount by page and row. **Foot tape** records
+the signed amount and its exact source. Typing over the selected amount
+switches to manual entry. On a checked tape, **View stated source** takes you
+back to the printed figure. **Back to tape** returns to the calculation.
+The agent can provide the same evidence through `binder_foot.statedSource`
+using an occurrence returned by `binder_find`. When numeric variance is
+included, the exported tape has a separate clickable stated-total row.
 
 `Tape` in the palette (or `C`), then click the page. A **10 Key panel** opens
 beside it with the tape's lines and a keypad.

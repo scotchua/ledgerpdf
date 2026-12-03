@@ -116,7 +116,9 @@ final class OutlineUITests: XCTestCase {
         second.tap()
         XCTAssertEqual(app.staticTexts["reader.position"].label, "Page 3 of 5")
         XCTAssertTrue(app.staticTexts["reader.pageLabel"].label.contains("同"))
-        XCTAssertFalse(app.otherElements["reader.outline.panel"].exists)
+        let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"),
+                                                  object: app.otherElements["reader.outline.panel"])
+        XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 5), .completed)
         app.buttons["reader.back"].tap()
         XCTAssertEqual(app.staticTexts["reader.position"].label, "Page 1 of 5")
         if let before {

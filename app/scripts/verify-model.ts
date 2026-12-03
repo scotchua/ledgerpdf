@@ -40,6 +40,7 @@ import {
   addShape,
   assignBookmarkPage,
   clearBookmarkPage,
+  compareTapeToStated,
   addStamp,
   addTape,
   buildBookmarks,
@@ -1606,6 +1607,78 @@ async function main(): Promise<number> {
   )
 
   const titled = { ...taped, tapes: [{ ...taped.tapes![0], title: 'Repairs' }] }
+  {
+    const page = titled.pages[1]
+    const fingerprint = 'b'.repeat(64)
+    const base = { ...titled, sources: titled.sources.map(source => source.id === page.source
+      ? { ...source, fingerprint: { sha256: fingerprint, size: 1, mtime_ns: 1 } } : source) }
+    const statedSource = { page: page.id, sourceIndex: page.index, fingerprint,
+      text: '1,240.00', rect: [0.12, 0.42, 0.26, 0.45] as [number, number, number, number] }
+    const manual = compareTapeToStated(base, base.tapes![0].id, '1,240.00')
+    check('manual footing keeps the old format and no invented stated row',
+      'session' in manual && toSaved(manual.session).formatVersion < 13 &&
+      !tapeLines(manual.session.tapes![0]).some(line => line.includes('Stated total')))
+    const linked = compareTapeToStated(base, base.tapes![0].id, '1,240.00', statedSource)
+    check('linked stated total is exact, versioned, and survives saved reopen', (() => {
+      if (!('session' in linked)) return false
+      const saved = toSaved(linked.session)
+      const parsed = parseSession(JSON.parse(JSON.stringify(saved)))
+      return saved.formatVersion === 13 && 'session' in parsed &&
+        parsed.session.tapes![0].footing?.statedSource?.text === statedSource.text &&
+        tapeLines(parsed.session.tapes![0]).some(line => line.includes('Stated total'))
+    })())
+    if ('session' in linked) {
+      const spec = toExportSpec(linked.session, 'unused.pdf')
+      const tape = spec.annotations.find(annotation => annotation.kind === 'tape')!
+      const suppressed = toExportSpec(linked.session, 'unused.pdf', { includeVariance: false })
+        .annotations.find(annotation => annotation.kind === 'tape')!
+      check('stated row has a separate source link and recipient suppression removes both',
+        !!tape.stated_source_link &&
+        (tape.lines as string[])[(tape.stated_source_link as { line_index: number }).line_index].includes('Stated total') &&
+        !suppressed.stated_source_link && !(suppressed.lines as string[]).some(line => line.includes('Stated total')))
+      const rotated = rotatePages(linked.session, [page.id], 90)
+      const rect = rotated.tapes![0].footing?.statedSource?.rect
+      check('stated source geometry follows page rotation',
+        !!rect && [0.55, 0.12, 0.58, 0.26].every((value, index) => Math.abs(rect[index] - value) < 0.000001))
+      const removed = deletePages(linked.session, [page.id])
+      check('a removed stated figure stays in the record but is not exported as a live link',
+        removed.tapes?.length === 1 && removed.tapes[0].footing?.statedSource?.page === page.id &&
+        !toExportSpec(removed, 'unused.pdf').annotations.some(annotation => !!annotation.stated_source_link))
+      check('review readiness discloses the unavailable stated evidence after removal',
+        reviewSnapshot(removed).readiness.some(finding =>
+          finding.kind === 'unavailable-tape-sources' && finding.pageIds.includes(removed.tapes![0].page)))
+      const changed = { ...linked.session, sources: linked.session.sources.map(source =>
+        source.id === page.source ? { ...source, fingerprint: { sha256: 'c'.repeat(64), size: 1, mtime_ns: 2 } } : source) }
+      check('changed PDF bytes keep the historical stated source but suppress its recipient link',
+        changed.tapes![0].footing?.statedSource?.fingerprint === fingerprint &&
+        !toExportSpec(changed, 'unused.pdf').annotations.some(annotation => !!annotation.stated_source_link) &&
+        reviewSnapshot(changed).readiness.some(finding => finding.kind === 'unavailable-tape-sources'))
+      const relinkedAddend = updateTapeEntry(linked.session, linked.session.tapes![0].id, 0,
+        { source: statedSource })
+      check('checked addend cannot be relinked to its stated-total occurrence',
+        relinkedAddend === linked.session)
+    }
+    check('a mismatch between signed printed amount and comparison refuses',
+      'error' in compareTapeToStated(base, base.tapes![0].id, '-1,240.00', statedSource))
+    const duplicate = { ...base, tapes: [{ ...base.tapes![0], entries: [
+      { value: 1240, op: '+' as const, source: statedSource }] }] }
+    check('one printed occurrence cannot be both addend and stated total',
+      'error' in compareTapeToStated(duplicate, duplicate.tapes[0].id, '1,240.00', statedSource))
+    const direct = addTape(base, { page: base.tapes![0].page, nx: 0.2, ny: 0.2,
+      entries: [{ value: 1240, op: '+' }],
+      footing: { expectedCents: 124000, toleranceCents: 0, statedSource } })
+    check('direct tape creation upgrades an exact linked footing without changing manual tapes',
+      direct.session.formatVersion === 13 && toSaved(direct.session).formatVersion === 13)
+    const forged = { ...base, formatVersion: 12, tapes: [{ ...base.tapes![0],
+      footing: { expectedCents: 124000, toleranceCents: 0, statedSource } }] }
+    check('old reader format cannot conceal a linked stated source',
+      'error' in parseSession(forged))
+    const malformed = { ...forged, formatVersion: 13, tapes: [{ ...forged.tapes[0], entries: null }] }
+    let malformedSaveRefused = false
+    try { toSaved(malformed as unknown as Session) } catch { malformedSaveRefused = true }
+    check('malformed tape entries fail closed at save and reopen',
+      malformedSaveRefused && 'error' in parseSession(malformed))
+  }
   const lines = tapeLines(titled.tapes![0])
   check(
     'the tape draws the adding-machine grid: line labels, note, amount, operator',

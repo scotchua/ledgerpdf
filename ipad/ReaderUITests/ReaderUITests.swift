@@ -150,7 +150,19 @@ final class ReaderUITests: XCTestCase {
         if let portrait { attach(portrait, name: "Portrait with printed workpaper stamp") }
 
         XCUIDevice.shared.orientation = .landscapeLeft
-        app.buttons["reader.next"].tap()
+        // UIDevice reports the rotation before UIKit finishes moving the page
+        // controls. Tap only after Next has a stable landscape hit rectangle.
+        let nextPage = app.buttons["reader.next"]
+        var previousFrame: CGRect?
+        let settled = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            let frame = nextPage.frame
+            let stable = previousFrame == frame
+            previousFrame = frame
+            return app.frame.width > app.frame.height && nextPage.isHittable &&
+                !frame.isEmpty && app.frame.contains(frame) && stable
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [settled], timeout: 8), .completed)
+        nextPage.tap()
         XCTAssertEqual(position.label, "Page 3 of 4")
         XCTAssertTrue(app.staticTexts["reader.pageLabel"].label.contains("重複"))
         let landscape = waitForInk(in: app, landscape: true) { r, g, b in

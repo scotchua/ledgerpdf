@@ -87,7 +87,7 @@ try {
     tapeId: footId, pageId: ids[0], rows: [
       { line: 1, operation: '+', amount: '600', runningResult: '600.00', origin: 'linked', sourcePageId: ids[1], sourceAvailable: true },
       { line: 2, operation: '+', amount: '400', runningResult: '1000.00', origin: 'linked', sourcePageId: ids[1], sourceAvailable: true }
-    ], total: '1000.00', expectedTotal: '750.00', tolerance: '0.00',
+    ], total: '1000.00', expectedTotal: '750.00', statedTotalSource: 'manual', tolerance: '0.00',
     variance: '+250.00', foots: false, outstandingExceptionId: exceptionId
   })
   const manual = JSON.parse(await call('binder_tape_rows', { tapeId: manualId }))
@@ -97,6 +97,7 @@ try {
   ])
   assert.equal(manual.total, '11.00')
   assert.equal(manual.expectedTotal, undefined)
+  assert.equal(manual.statedTotalSource, undefined)
   assert.equal(manual.outstandingExceptionId, undefined)
   const rounding = JSON.parse(await call('binder_tape_rows', { tapeId: roundingId }))
   assert.deepEqual(rounding.rows.map((row) => [row.amount, row.runningResult]), [

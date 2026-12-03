@@ -94,6 +94,12 @@ def handle(command: dict) -> dict:
     if cmd == "edit_copy_restore":
         from .edit_copy_restore import restore_edit_copy
         return {"ok": True, "result": restore_edit_copy(command)}
+    if cmd == "exception_register_preview":
+        from .exception_register import exception_register_preview
+        return {"ok": True, "result": exception_register_preview(command)}
+    if cmd == "exception_register_workbook":
+        from .exception_register import exception_register_workbook
+        return {"ok": True, "result": exception_register_workbook(command)}
     if cmd == "form_fields":
         from .form_copy import form_fields
         return {"ok": True, "result": form_fields(command)}

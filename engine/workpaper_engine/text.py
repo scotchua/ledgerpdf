@@ -28,6 +28,7 @@ import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
 
 import io
+from bisect import bisect_left
 from collections import Counter
 from ctypes import byref, c_uint
 
@@ -35,7 +36,7 @@ from . import ocr as ocr_backend
 from .ocr_provenance import PAGE_MARKER, saved_ocr_backend
 from . import documents, images, sheets
 from .sources import materialized_pdf_bytes
-from .evidence_ink import numbers_with_ink, object_id
+from .evidence_ink import _sign_word, numbers_with_ink, object_id
 from .geometry import page_geom, user_to_visual
 from .pdf_snapshot import read_pdf_snapshot
 from .probe import sanitize_text
@@ -176,6 +177,59 @@ def _page_words(text_page, geom, limit: int, *, painted_only: bool = False,
     return words, truncated
 
 
+def _ambiguous_split_figures(words: list[dict]) -> set[int]:
+    """Decline a numeric token with a nearby separate sign or number fragment.
+
+    Search every raw word, including nonpainting neighbors, in original PDF
+    coordinates. Horizontal indexing and a per-word cap keep dense pages
+    bounded; an overfull neighborhood is ineligible rather than guessed.
+    """
+    indexed = sorted(words, key=lambda word: word["_u"][0])
+    lefts = [word["_u"][0] for word in indexed]
+    widest = max((word["_u"][2] - word["_u"][0] for word in indexed), default=0)
+    bad: set[int] = set()
+
+    def figure_fragment(token: str) -> bool:
+        return any(char.isdigit() for char in token) and all(
+            char.isdigit() or char in ",.$£€¥()+-−" for char in token)
+
+    for word in words:
+        if not any(char.isdigit() for char in word["t"]):
+            continue
+        x0, y0, x1, y1 = word["_u"]
+        height = max(y1 - y0, 1)
+        radius = max(32, height * 3)
+        # Indexing by left edge alone misses a long prior token whose right
+        # edge sits immediately beside this figure's first glyph.
+        start = bisect_left(lefts, x0 - radius - widest)
+        inspected = 0
+        for index in range(start, len(indexed)):
+            other = indexed[index]
+            if other["_u"][0] > x1 + radius:
+                break
+            if other is word:
+                continue
+            inspected += 1
+            if inspected > 256:
+                bad.add(id(word))
+                break
+            ox0, oy0, ox1, oy1 = other["_u"]
+            other_height = max(oy1 - oy0, 1)
+            if min(y1, oy1) - max(y0, oy0) < 0.4 * min(height, other_height):
+                continue
+            gap = max(ox0 - x1, x0 - ox1)
+            if gap < 0:
+                continue
+            if _sign_word(other["t"]) and gap <= radius:
+                bad.add(id(word))
+                break
+            if figure_fragment(word["t"]) and figure_fragment(other["t"]) and \
+                    gap <= max(2, 1.5 * max(height, other_height)):
+                bad.add(id(word))
+                break
+    return bad
+
+
 def _validated_words(page, words: list[dict]) -> list[dict]:
     """Drop nonpainting words and numeric fragments touching a mixed word.
 
@@ -186,6 +240,7 @@ def _validated_words(page, words: list[dict]) -> list[dict]:
     multiple native glyphs into one raw extraction occurrence.
     """
     mixed = [w for w in words if w["_mixed"] and any(c.isdigit() for c in w["t"])]
+    split = _ambiguous_split_figures(words)
     counts = Counter((w["t"], tuple(w["box"])) for w in words)
     verified = numbers_with_ink(page, [w for w in words if w["_painted"]])
     kept = []
@@ -196,6 +251,8 @@ def _validated_words(page, words: list[dict]) -> list[dict]:
         height = max(uy1 - uy0, 1)
         touches_mixed = False
         if any(c.isdigit() for c in word["t"]):
+            if id(word) in split:
+                continue
             if id(word) not in verified:
                 continue
             for other in mixed:

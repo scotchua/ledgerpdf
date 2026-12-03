@@ -31,6 +31,8 @@ export function ReviewCenter({
   onJump,
   onResolve,
   onFollowUpFooting,
+  onOpenRegister,
+  registerError,
   onRevert,
   onResolveHandoff,
   filingSections,
@@ -44,6 +46,8 @@ export function ReviewCenter({
   onJump: (pageId: string) => void
   onResolve: (pageId: string, status: 'reviewed' | 'na') => void
   onFollowUpFooting: (id: string, reason: string, by: string) => void
+  onOpenRegister: () => void
+  registerError: string
   onRevert: (run: string) => void
   onResolveHandoff: (id: string) => void
   filingSections: FilingSection[]
@@ -159,6 +163,17 @@ export function ReviewCenter({
                   </div>
                 </div>
               ))}
+
+              {snapshot.footingExceptions.length > 0 && (
+                <section className="review-register-option" aria-label="Internal exception workbook">
+                  <div>
+                    <b>Internal exception workbook</b>
+                    <p>Preview all open footing findings and recorded follow-ups in a separate local Excel file. It is not attached to the recipient copy.</p>
+                  </div>
+                  <button type="button" onClick={onOpenRegister}>Preview internal workbook…</button>
+                  {registerError && <p role="alert">{registerError}</p>}
+                </section>
+              )}
 
               {snapshot.footingExceptions.map((item) => (
                 <article className="review-item footing-exception" key={item.id}>
