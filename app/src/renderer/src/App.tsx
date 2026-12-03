@@ -3374,7 +3374,6 @@ export default function App(): React.JSX.Element {
         <button onClick={() => void openBinder()} title={`Open a binder  ${MOD}O`}>
           Open
         </button>
-        <button type="button" className="touch-compare-menu" onClick={openCompare}>Compare pages…</button>
         {/* One Save in the row. The send-out copy used to sit beside it as a
             second button, and both starting with "Save" made them read as two
             flavours of one action when they are two destinations — the second
@@ -3390,6 +3389,7 @@ export default function App(): React.JSX.Element {
           sendHint={`Save a copy for a client or a file room. Marks are printed on permanently and it cannot be reopened for editing.  ${MOD}E`}
         />
         </div>
+        <button type="button" className="touch-compare-menu" onClick={openCompare}>Compare pages…</button>
       </header>
 
       {pages.length > 0 && (
