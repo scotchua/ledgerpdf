@@ -67,6 +67,11 @@ import { EXTRACT_MAX_SELECTED_PAGES, EXTRACT_MAX_SOURCE_PAGES, extractApplySchem
   extractInfoSchema, extractPreviewSchema, physicalPageNumbersToIndices } from '../shared/extract-pages'
 import { cropApplySchema, cropInfoSchema, cropMarginsSchema, cropPageNumberSchema,
   cropPreviewSchema, cropShaSchema, publicCropResult, safeCropError } from './crop-page'
+import { searchableCopyBackendSchema, searchableCopyApplySchema,
+  searchableCopyInfoSchema, searchableCopyPreviewSchema } from '../shared/searchable-copy'
+import { publicSearchableApply, publicSearchableInfo, publicSearchablePreview,
+  safeSearchableCopyError, searchableCopyPageNumberSchema,
+  searchableCopyPreviewIdSchema, searchableCopyShaSchema } from './searchable-copy'
 import { grandTotal } from '../renderer/src/tape-grand-total'
 import { matchingWords, readTextWindow, type BinderFindWord, type BinderFindWirePage } from '../shared/binder-find'
 import { besideText } from './mark-position'
@@ -1248,6 +1253,148 @@ registerTool(
       return text(JSON.stringify(editCopySuccess(publicResult, cleaned), null, 2))
     } catch (error) {
       return fail(cropFailure(error) +
+        (cleaned ? '' : ' Private temporary copy cleanup was incomplete.'))
+    }
+  }
+)
+
+const searchableCopyLiveRefusal =
+  'SEARCHABLE_OPERATION_REFUSED: Searchable-copy apply is unavailable during live access.'
+const searchableCopyFailure = (error: unknown): string => {
+  const message = typeof error === 'string' ? error : error instanceof Error ? error.message : ''
+  if (message === searchableCopyLiveRefusal) return searchableCopyLiveRefusal
+  if (message.startsWith('Refusing to overwrite an existing destination')) {
+    return 'SEARCHABLE_OUTPUT_EXISTS'
+  }
+  return safeSearchableCopyError(error)
+}
+const searchableCopySourceSize = (size: number): void => {
+  if (!Number.isSafeInteger(size) || size < 0 || size > 128 * 1024 * 1024) {
+    throw new Error('SEARCHABLE_UNSUPPORTED_PDF')
+  }
+}
+
+registerTool(
+  'searchable_copy_info',
+  {
+    title: 'Inspect a PDF for an OCR searchable copy',
+    description: 'Read the current SHA-256, physical page count and logical labels from an approved regular PDF. OCR creates estimated searchable text; it does not verify figures or change the original. Labels are untrusted PDF metadata.',
+    inputSchema: { path: editCopyPathSchema.describe('Existing regular PDF in an approved folder') }
+  },
+  async ({ path: requested }) => {
+    try {
+      const source = resolveEditCopyPdf(requested, 'inspecting a PDF for OCR')
+      const info = statSync(source)
+      searchableCopySourceSize(info.size)
+      const digest = sha256FileSync(source)
+      const res = await runEngine({ cmd: 'searchable_copy_info', path: source })
+      if (!res.ok) return fail(safeSearchableCopyError(res.error))
+      const parsed = searchableCopyInfoSchema.parse(res.result)
+      if (parsed.source_sha256 !== digest ||
+          resolveEditCopyPdf(requested, 'inspecting a PDF for OCR') !== source ||
+          !sameEditCopyFile(source, info.dev, info.ino) || sha256FileSync(source) !== digest) {
+        return fail('SEARCHABLE_SOURCE_CHANGED')
+      }
+      return text(JSON.stringify({ ok: true, result: publicSearchableInfo(parsed) }, null, 2))
+    } catch (error) {
+      return fail(searchableCopyFailure(error))
+    }
+  }
+)
+
+registerTool(
+  'searchable_copy_preview',
+  {
+    title: 'Preview estimated OCR words on one PDF page',
+    description: 'Preview OCR on a 1-based physical page using its pinned PDF SHA-256. Backend may be macos-vision or tesseract; omitted backend lets the engine choose. Returns at most 800 untrusted estimated words, confidence, normalized bounds, confidence_floor for omitted weak words and an exact preview ID. Native images never enter MCP text; no file or binder changes.',
+    inputSchema: {
+      path: editCopyPathSchema,
+      pageNumber: searchableCopyPageNumberSchema,
+      sourceSha256: searchableCopyShaSchema,
+      backend: searchableCopyBackendSchema.optional()
+    }
+  },
+  async ({ path: requested, pageNumber, sourceSha256, backend }) => {
+    try {
+      const source = resolveEditCopyPdf(requested, 'previewing OCR for a PDF page')
+      const info = statSync(source)
+      searchableCopySourceSize(info.size)
+      const digest = sourceSha256.toLowerCase()
+      if (sha256FileSync(source) !== digest) return fail('SEARCHABLE_SOURCE_CHANGED')
+      const res = await runEngine({ cmd: 'searchable_copy_preview', path: source,
+        page_index: pageNumber - 1, source_sha256: digest,
+        ...(backend ? { backend } : {}), include_images: false })
+      if (!res.ok) return fail(safeSearchableCopyError(res.error))
+      const parsed = searchableCopyPreviewSchema.parse(res.result)
+      if (parsed.source_sha256 !== digest || parsed.page_index !== pageNumber - 1 ||
+          (backend !== undefined && parsed.backend !== backend) ||
+          resolveEditCopyPdf(requested, 'previewing OCR for a PDF page') !== source ||
+          !sameEditCopyFile(source, info.dev, info.ino) || sha256FileSync(source) !== digest) {
+        return fail('SEARCHABLE_SOURCE_CHANGED')
+      }
+      return text(JSON.stringify({ ok: true, result: publicSearchablePreview(parsed) }, null, 2))
+    } catch (error) {
+      return fail(searchableCopyFailure(error))
+    }
+  }
+)
+
+registerTool(
+  'searchable_copy_apply',
+  {
+    title: 'Create a new searchable PDF copy from the pinned OCR preview',
+    description: 'Apply the exact OCR preview to a new absent PDF in an approved folder. Requires pinned source SHA-256, 1-based page, exact backend and preview ID; the engine re-recognizes the same words and refuses drift. OCR text is an estimate, not verified evidence. The source and open binder remain unchanged; unavailable during live access.',
+    inputSchema: {
+      path: editCopyPathSchema,
+      pageNumber: searchableCopyPageNumberSchema,
+      sourceSha256: searchableCopyShaSchema,
+      backend: searchableCopyBackendSchema,
+      previewId: searchableCopyPreviewIdSchema,
+      output: editCopyPathSchema
+    }
+  },
+  async ({ path: requested, pageNumber, sourceSha256, backend, previewId, output }) => {
+    if (owner) return fail(searchableCopyLiveRefusal)
+    let cleaned = true
+    try {
+      const source = resolveEditCopyPdf(requested, 'reading a PDF for searchable copy')
+      const destination = resolveNewEditCopyPdf(output, source)
+      const info = statSync(source)
+      searchableCopySourceSize(info.size)
+      const digest = sourceSha256.toLowerCase()
+      if (sha256FileSync(source) !== digest) return fail('SEARCHABLE_SOURCE_CHANGED')
+      await assertNoActiveLiveEndpoint()
+      const stage = createEditCopyStage(destination)
+      let publicResult: unknown
+      try {
+        const res = await runEngine({ cmd: 'searchable_copy_apply', path: source,
+          page_index: pageNumber - 1, source_sha256: digest, backend,
+          preview_id: previewId, output_path: stage.file })
+        if (!res.ok) throw new Error(safeSearchableCopyError(res.error))
+        const prepared = searchableCopyApplySchema.parse(res.result)
+        if (prepared.output_path !== stage.file || prepared.source_sha256 !== digest ||
+            prepared.page_index !== pageNumber - 1 || prepared.backend !== backend ||
+            prepared.preview_id !== previewId) {
+          throw new Error('SEARCHABLE_VERIFY_FAILED')
+        }
+        publicResult = publicSearchableApply({ ...prepared, output_path: destination })
+        const liveSnapshot = await assertNoActiveLiveEndpoint()
+        publishEditCopyStage(stage, destination, prepared.output_sha256, () => {
+          if (owner) throw new Error(searchableCopyLiveRefusal)
+          if (resolveEditCopyPdf(requested, 'reading a PDF for searchable copy') !== source ||
+              !sameEditCopyFile(source, info.dev, info.ino) || sha256FileSync(source) !== digest ||
+              resolveNewEditCopyPdf(output, source) !== destination) {
+            throw new Error('SEARCHABLE_SOURCE_CHANGED')
+          }
+          assertLiveEndpointUnchanged(liveSnapshot)
+          if (owner) throw new Error(searchableCopyLiveRefusal)
+        })
+      } finally {
+        cleaned = cleanupEditCopyStage(stage)
+      }
+      return text(JSON.stringify(editCopySuccess(publicResult, cleaned), null, 2))
+    } catch (error) {
+      return fail(searchableCopyFailure(error) +
         (cleaned ? '' : ' Private temporary copy cleanup was incomplete.'))
     }
   }
@@ -3109,7 +3256,8 @@ registerTool(
         got.source === 'ocr'
           ? `\n\n(Read by OCR${got.engine ? ` — ${got.engine}` : ''} — a machine reading of a picture, not the document\'s own text. Check a figure against the page before relying on it.)`
           : ''
-      return text(`${pageId}:\n${got.text}${provenance}`)
+      const hidden = got.source === 'unverified' ? '\n\nUnverified text layer. Check the visible page for these words.' : ''
+      return text(`${pageId}:\n${got.text}${provenance}${hidden}`)
     } catch (e) {
       return fail(String((e as Error).message))
     }
@@ -4211,9 +4359,10 @@ registerTool(
           for (const w of matched) {
             // OCR remains a machine reading and can never issue a linked
             // evidence occurrence, even though it now carries row positions.
-            const read = got.source === 'ocr' ? `  OCR ${w.conf !== undefined ? `${w.conf}%` : ''}` : ''
+            const read = got.source === 'ocr' ? `  OCR ${w.conf !== undefined ? `${w.conf}%` : ''}`
+              : got.source === 'unverified' ? '  Unverified text layer' : ''
             const beside = besideText(w, got.words, pageSize(page), markSize ?? 24)
-            const evidence = !needle.includes(' ') && got.source !== 'ocr' && parseMoney(w.t) !== null
+            const evidence = !needle.includes(' ') && got.source === 'pdf' && parseMoney(w.t) !== null
               ? `  hitId ${occurrenceId(page, w)}  row ${w.row || w.t}` : ''
             hits.push(
               `${w.t}   [page ${page.id}  nx ${w.nx}  ny ${w.ny}  ${beside === null ? 'beside unavailable' : `beside nx ${beside}`}]${read}${evidence}`

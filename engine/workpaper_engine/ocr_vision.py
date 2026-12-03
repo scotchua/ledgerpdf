@@ -32,6 +32,17 @@ import re
 _WORD = re.compile(r"\S+")
 
 
+def _utf16_range(text: str, start: int, end: int) -> tuple[int, int]:
+    """Convert Python code-point offsets to NSString's UTF-16 NSRange units.
+
+    Vision's per-word box API uses NSRange.  A preceding astral character
+    occupies two UTF-16 units but only one Python string index.
+    """
+    location = len(text[:start].encode("utf-16-le")) // 2
+    length = len(text[start:end].encode("utf-16-le")) // 2
+    return location, length
+
+
 def name() -> str:
     return "macos-vision"
 
@@ -88,8 +99,9 @@ def read(png_path: str) -> tuple[list[dict], str | None]:
         line = candidate.string()
         confidence = float(candidate.confidence()) * 100.0
         for match in _WORD.finditer(line):
+            location, length = _utf16_range(line, match.start(), match.end())
             box, _err = candidate.boundingBoxForRange_error_(
-                NSRange(match.start(), match.end() - match.start()), None
+                NSRange(location, length), None
             )
             if box is None:
                 continue

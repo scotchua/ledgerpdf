@@ -15,7 +15,7 @@ export type BinderFindHit = {
   text: string
   row: string
   rect: [number, number, number, number]
-  source: 'native' | 'ocr'
+  source: 'native' | 'ocr' | 'unverified'
   confidence?: number
 }
 

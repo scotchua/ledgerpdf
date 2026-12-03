@@ -63,6 +63,7 @@ final class FindUITests: XCTestCase {
         XCTAssertTrue(second.label.contains("beta") && !second.label.contains("alpha"))
         let third = app.buttons["reader.find.result.3"]
         XCTAssertTrue(third.label.contains("Physical page 2") && third.label.contains("rotated ninety"))
+        XCTAssertTrue(app.buttons["reader.find.result.4"].label.contains("OCR estimate"))
         let listScreenshot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         listScreenshot.name = "Offline Find across duplicate page labels"
         listScreenshot.lifetime = .keepAlways

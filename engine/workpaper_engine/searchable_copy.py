@@ -1,0 +1,461 @@
+"""Add a clearly marked, invisible OCR layer to one scanned PDF page in a new copy.
+
+OCR is an estimate.  The page marker lets downstream readers distinguish it
+from the source's native text; the private on-ink extractor also excludes text
+rendering mode 3.  This module never changes the source file.
+"""
+from __future__ import annotations
+
+import base64
+from hashlib import sha256
+from io import BytesIO
+import json
+import math
+from pathlib import Path
+import tempfile
+
+import pikepdf
+from pikepdf import Array, Dictionary, Name, Stream, String
+import pypdfium2 as pdfium
+from PIL import ImageChops
+from reportlab.pdfbase import pdfmetrics
+
+from . import ocr
+from .edit_copy_io import publish_new_pdf
+from .extract_pages import _open, _preflight
+from .geometry import page_geom, visual_to_user
+from .pdf_snapshot import MAX_SOURCE_BYTES, read_pdf_snapshot
+
+
+MAX_PAGES = 500
+MAX_WORDS = 800
+MAX_TOKEN_CHARS = 160
+MAX_CONTENT_INSTRUCTIONS = 100_000
+MARKER = Name('/WPT_SearchableCopy')
+FONT_NAME = Name('/WPT_OCR_Helvetica')
+
+
+class SearchableRefusal(ValueError):
+    def __init__(self, code: str, detail: str):
+        super().__init__(f'SEARCHABLE_{code}: {detail}')
+
+
+def _refuse(code: str, detail: str):
+    raise SearchableRefusal(code, detail)
+
+
+def _snapshot(path, expected=None):
+    try:
+        data, digest = read_pdf_snapshot(path, operation='Searchable copy')
+    except (ValueError, OSError):
+        _refuse('UNSUPPORTED_PDF', 'Choose a readable ordinary PDF up to 128 MiB.')
+    if expected is not None and (not isinstance(expected, str) or digest != expected):
+        _refuse('SOURCE_CHANGED', 'The source changed. Choose and preview it again.')
+    return data, digest
+
+
+def _labels(pdf):
+    try:
+        labels = _preflight(pdf)
+    except (ValueError, pikepdf.PdfError):
+        _refuse('UNSUPPORTED_PDF', 'Signed, interactive, tagged, layered or private PDFs are unsupported.')
+    if not 1 <= len(labels) <= MAX_PAGES or any(len(label) > 1024 for label in labels):
+        _refuse('UNSUPPORTED_PDF', 'Choose a PDF with 1 to 500 readable page labels.')
+    return labels
+
+
+def _open_pdf(data):
+    try:
+        return _open(data)
+    except (ValueError, pikepdf.PdfError):
+        _refuse('UNSUPPORTED_PDF', 'Choose a readable, unencrypted ordinary PDF.')
+
+
+def _index(command, count):
+    index = command.get('page_index')
+    if type(index) is not int or not 0 <= index < count:
+        _refuse('UNSUPPORTED_PDF', 'Choose an existing physical page.')
+    return index
+
+
+def _backends(command):
+    requested = command.get('backend')
+    if requested is not None and requested not in ('macos-vision', 'tesseract'):
+        _refuse('NO_BACKEND', 'Choose an available local OCR backend.')
+    candidates = [(name, read) for name, available, read in ocr._BACKENDS
+                  if (requested is None or requested == name) and available()]
+    if not candidates:
+        _refuse('NO_BACKEND', 'No requested local OCR backend is available.')
+    return candidates
+
+
+def _geometry(pdf, index):
+    page = pdf.pages[index].obj
+    try:
+        geom = page_geom(page)
+        unit = float(page.get('/UserUnit', 1))
+        if (not all(math.isfinite(v) for v in geom.crop) or
+                geom.crop_w <= 0 or geom.crop_h <= 0 or
+                not math.isfinite(unit) or unit != 1 or
+                max(geom.display_size) > 20000 or min(geom.display_size) < 1):
+            raise ValueError
+        # PDFium's OCR bitmap and this module's coordinate mapping must use
+        # the same displayed CropBox.  These cases are supported by the
+        # rotation-specific text matrices below; other transforms decline.
+        return geom
+    except (ValueError, TypeError, OverflowError, KeyError, AttributeError):
+        _refuse('UNSUPPORTED_PDF', 'The selected page has unsupported geometry.')
+
+
+def _source_page(data, index, count):
+    try:
+        doc = pdfium.PdfDocument(data)
+        if len(doc) != count:
+            raise ValueError
+        page = doc[index]
+        text_page = page.get_textpage()
+        try:
+            if text_page.count_chars():
+                _refuse('ALREADY_SEARCHABLE', 'This page already contains native text.')
+        finally:
+            text_page.close()
+        return doc, page
+    except SearchableRefusal:
+        raise
+    except (pdfium.PdfiumError, ValueError, IndexError):
+        _refuse('UNSUPPORTED_PDF', 'The selected page cannot be read consistently.')
+
+
+def _page_preflight(pdf, data, index, count):
+    page = pdf.pages[index].obj
+    if MARKER in page:
+        _refuse('ALREADY_SEARCHABLE', 'This page already has a recognized text layer.')
+    geom = _geometry(pdf, index)
+    _original_streams(page)
+    _effective_resources(page)
+    doc, rendered_page = _source_page(data, index, count)
+    if (abs(rendered_page.get_size()[0] - geom.display_size[0]) > 0.05 or
+            abs(rendered_page.get_size()[1] - geom.display_size[1]) > 0.05):
+        rendered_page.close()
+        doc.close()
+        _refuse('UNSUPPORTED_PDF', 'The PDF readers disagree about this page geometry.')
+    return geom, doc, rendered_page
+
+
+def _recognize(page, name, read):
+    # Existing reviewer marks are preserved in the output, but OCR estimates
+    # only the underlying scanned page.  Annotation appearance is not source
+    # evidence and must never become machine-recognized page text.
+    bitmap = page.render(scale=ocr._scale_for(page), draw_annots=False)
+    try:
+        image = bitmap.to_pil().convert('L')
+    finally:
+        bitmap.close()
+    with tempfile.TemporaryDirectory() as tmp:
+        png = Path(tmp) / 'page.png'
+        image.save(png)
+        raw, problem = read(str(png))
+    if problem:
+        _refuse('NO_BACKEND', f'{name} could not read this page: {problem[:160]}')
+    words = []
+    for item in raw:
+        conf = item.get('conf')
+        box = item.get('box')
+        value = item.get('t')
+        if type(conf) not in (int, float) or not math.isfinite(conf):
+            _refuse('VERIFY_FAILED', 'OCR returned an unbounded confidence value.')
+        if conf < ocr.MIN_CONFIDENCE:
+            continue  # Same disclosed 40/100 floor as ordinary local OCR.
+        if (not isinstance(value, str) or not 1 <= len(value) <= MAX_TOKEN_CHARS or
+                not value.isprintable() or not _win_ansi(value) or
+                not isinstance(box, (list, tuple)) or len(box) != 4 or
+                not all(type(v) in (int, float) and math.isfinite(v) and 0 <= v <= 1 for v in box) or
+                not (box[0] < box[2] and box[1] < box[3]) or not 0 <= conf <= 100):
+            _refuse('VERIFY_FAILED', 'OCR returned unsupported text or geometry; no text was saved.')
+        words.append({'text': value, 'confidence': round(float(conf), 1),
+                      'rect': [round(float(v), 5) for v in box]})
+        if len(words) > MAX_WORDS:
+            _refuse('TOO_MANY_WORDS', 'The OCR result exceeds 800 words on one page.')
+    if not words:
+        _refuse('NO_TEXT', 'No words met the local OCR confidence floor of 40/100.')
+    return words
+
+
+def _preview_id(digest, index, backend, words):
+    encoded = json.dumps([1, digest, index, backend, words], separators=(',', ':'), ensure_ascii=True)
+    return sha256(encoded.encode('ascii')).hexdigest()
+
+
+def _win_ansi(value):
+    try:
+        value.encode('cp1252')
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _pdf_text(value):
+    # Hex avoids PDF string escaping ambiguity and emits the exact WinAnsi
+    # bytes named by the page's Helvetica encoding, including Euro and accents.
+    return '<' + value.encode('cp1252').hex().upper() + '>'
+
+
+def _original_streams(page):
+    original = page.get('/Contents')
+    if original is None:
+        streams = []
+    elif isinstance(original, Stream):
+        streams = [original]
+    elif isinstance(original, Array) and all(isinstance(item, Stream) for item in original):
+        streams = list(original)
+    else:
+        _refuse('UNSUPPORTED_PDF', 'The selected page content cannot be preserved.')
+    # Q cannot restore a known default state if the original stream leaks a
+    # nested graphics, text, or marked-content scope.  Parse the source page
+    # before writing and refuse any mismatch, including a Q underflow.
+    graphics = text = marked = 0
+    try:
+        for index, instruction in enumerate(pikepdf.parse_content_stream(page)):
+            if index >= MAX_CONTENT_INSTRUCTIONS:
+                _refuse('UNSUPPORTED_PDF', 'The scanned page has too many drawing operations.')
+            op = str(instruction.operator)
+            if op == 'q':
+                graphics += 1
+            elif op == 'Q':
+                graphics -= 1
+            elif op == 'BT':
+                text += 1
+            elif op == 'ET':
+                text -= 1
+            elif op in ('BMC', 'BDC'):
+                marked += 1
+            elif op == 'EMC':
+                marked -= 1
+            if min(graphics, text, marked) < 0 or graphics > 64 or text > 1 or marked > 64:
+                _refuse('UNSUPPORTED_PDF', 'The scanned page has unbalanced drawing state.')
+    except (pikepdf.PdfError, ValueError, TypeError, OverflowError):
+        _refuse('UNSUPPORTED_PDF', 'The scanned page drawing stream could not be parsed.')
+    if graphics or text or marked:
+        _refuse('UNSUPPORTED_PDF', 'The scanned page has unbalanced drawing state.')
+    return streams
+
+
+def _effective_resources(page):
+    current = page
+    for _ in range(64):
+        resources = current.get('/Resources')
+        if resources is not None:
+            if not isinstance(resources, Dictionary):
+                _refuse('UNSUPPORTED_PDF', 'The selected page has unsupported resources.')
+            return resources
+        current = current.get('/Parent')
+        if current is None:
+            return Dictionary()
+        if not isinstance(current, Dictionary):
+            break
+    _refuse('UNSUPPORTED_PDF', 'The selected page resources could not be resolved.')
+
+
+def _content(geom, words):
+    # Text render mode 3 adds search text without painting; each word is its
+    # own text object so its native location is independently testable.
+    vectors = {0: (1, 0, 0, 1), 90: (0, 1, -1, 0),
+               180: (-1, 0, 0, -1), 270: (0, -1, 1, 0)}
+    a, b, c, d = vectors[geom.rotate]
+    lines = ['q']
+    display_w, display_h = geom.display_size
+    for word in words:
+        left, top, right, bottom = word['rect']
+        x, y = visual_to_user(geom, left, bottom)
+        height = (bottom - top) * display_h
+        width = (right - left) * display_w
+        # Helvetica cap height is ~0.718em.  The baseline sits just above the
+        # bottom of the OCR rectangle; PDFium's glyph boxes verify location.
+        font_size = min(max(height / 0.75, 0.5), 1000.0)
+        advance = pdfmetrics.stringWidth(word['text'], 'Helvetica', font_size)
+        if advance <= 0 or not math.isfinite(advance):
+            _refuse('VERIFY_FAILED', 'A recognized word has no native font advance.')
+        hscale = 100.0 * width / advance
+        if not 1 <= hscale <= 10000:
+            _refuse('VERIFY_FAILED', 'A recognized word cannot be positioned reliably.')
+        # Explicit trailing space keeps adjacent Vision word boxes distinct
+        # in PDFium and Poppler extraction. The next word has its own Tm, so
+        # this separator does not move the next recognized rectangle.
+        lines.append(f'BT {FONT_NAME} {font_size:.5f} Tf 3 Tr 0 Tc 0 Tw 0 Ts {hscale:.5f} Tz '
+                     f'{a} {b} {c} {d} {x:.5f} {y:.5f} Tm {_pdf_text(word["text"] + " ")} Tj ET')
+    lines.append('Q')
+    return ('\n'.join(lines) + '\n').encode('ascii')
+
+
+def _append(pdf, index, geom, words, digest, backend, preview_id):
+    page = pdf.pages[index].obj
+    original_streams = _original_streams(page)
+    resources = _effective_resources(page)
+    local = Dictionary(resources)
+    existing_fonts = local.get('/Font', Dictionary())
+    if not isinstance(existing_fonts, Dictionary):
+        _refuse('UNSUPPORTED_PDF', 'The selected page has unsupported font resources.')
+    fonts = Dictionary(existing_fonts)
+    if FONT_NAME in fonts:
+        _refuse('UNSUPPORTED_PDF', 'The selected page already uses the reserved OCR font name.')
+    fonts[FONT_NAME] = pdf.make_indirect(Dictionary(Type=Name.Font, Subtype=Name.Type1,
+                                                    BaseFont=Name.Helvetica, Encoding=Name.WinAnsiEncoding))
+    local[Name.Font] = pdf.make_indirect(fonts)
+    page[Name.Resources] = pdf.make_indirect(local)
+    added = pdf.make_stream(_content(geom, words))
+    page[Name.Contents] = Array([pdf.make_stream(b'q\n'), *original_streams,
+                                  pdf.make_stream(b'Q\n'), added])
+    page[MARKER] = Dictionary(Version=1, SourceSha256=String(digest),
+                              Backend=String(backend), WordCount=len(words),
+                              PreviewId=String(preview_id))
+
+
+def _png(page):
+    scale = min(1.5, 1200 / max(page.get_size()))
+    bitmap = page.render(scale=scale, draw_annots=True)
+    try:
+        stream = BytesIO()
+        bitmap.to_pil().convert('RGB').save(stream, format='PNG')
+        return stream.getvalue()
+    finally:
+        bitmap.close()
+
+
+def _bounds_match(actual, expected):
+    """Require each native word to occupy the corresponding OCR rectangle.
+
+    A center-only check could accept a word whose font or transformed text
+    span covers unrelated ink.  Font glyph boxes need some room for ascenders,
+    descenders and OCR's pixel edge, but width, height, and overlap must agree.
+    """
+    for left, right in ((0, 2), (1, 3)):
+        a0, a1 = actual[left], actual[right]
+        e0, e1 = expected[left], expected[right]
+        actual_span, expected_span = a1 - a0, e1 - e0
+        if actual_span <= 0 or expected_span <= 0:
+            return False
+        ratio = actual_span / expected_span
+        overlap = max(0, min(a1, e1) - max(a0, e0))
+        if not .6 <= ratio <= 1.6 or overlap / max(actual_span, expected_span) < .5:
+            return False
+        if abs((a0 + a1 - e0 - e1) / 2) > .01:
+            return False
+    return True
+
+
+def _verify(source, output, index, words, geom, *, images):
+    try:
+        with pdfium.PdfDocument(source) as old, pdfium.PdfDocument(output) as new:
+            if len(old) != len(new):
+                raise ValueError
+            original, changed = old[index], new[index]
+            text_page = changed.get_textpage()
+            try:
+                from .text import _page_words
+                extracted, clipped = _page_words(text_page, geom, MAX_WORDS + 1)
+                if clipped or len(extracted) != len(words):
+                    raise ValueError
+                available = extracted.copy()
+                for word in words:
+                    match = next((item for item in available if item['t'] == word['text'] and
+                                  _bounds_match(item['box'], word['rect'])), None)
+                    if match is None:
+                        raise ValueError
+                    available.remove(match)
+            finally:
+                text_page.close()
+            before_png = _png(original)
+            after_png = _png(changed)
+            from PIL import Image
+            with Image.open(BytesIO(before_png)) as before, Image.open(BytesIO(after_png)) as after:
+                if before.size != after.size or ImageChops.difference(before, after).getbbox() is not None:
+                    raise ValueError
+            if images:
+                return base64.b64encode(before_png).decode('ascii'), base64.b64encode(after_png).decode('ascii')
+    except (ValueError, pdfium.PdfiumError, IndexError):
+        _refuse('VERIFY_FAILED', 'The saved native words or page appearance did not verify.')
+    return None, None
+
+
+def searchable_copy_info(command):
+    data, digest = _snapshot(command.get('path'))
+    with _open_pdf(data) as pdf:
+        labels = _labels(pdf)
+    return {'source_sha256': digest, 'page_count': len(labels), 'labels': labels}
+
+
+def _copy(command, *, apply):
+    if apply and command.get('backend') not in ('macos-vision', 'tesseract'):
+        _refuse('NO_BACKEND', 'Saving requires the OCR backend from the preview.')
+    data, digest = _snapshot(command.get('path'), command.get('source_sha256'))
+    if not isinstance(command.get('source_sha256'), str):
+        _refuse('SOURCE_CHANGED', 'Open this exact source revision before previewing.')
+    with _open_pdf(data) as pdf:
+        labels = _labels(pdf)
+        index = _index(command, len(labels))
+        geom, document, page = _page_preflight(pdf, data, index, len(labels))
+        try:
+            problems = []
+            for backend, reader in _backends(command):
+                try:
+                    words = _recognize(page, backend, reader)
+                    break
+                except SearchableRefusal as exc:
+                    # Match ordinary OCR's local fallback when no backend was
+                    # selected. A pinned backend never silently changes.
+                    if command.get('backend') is not None or not str(exc).startswith(
+                            ('SEARCHABLE_NO_BACKEND:', 'SEARCHABLE_NO_TEXT:')):
+                        raise
+                    problems.append(str(exc))
+            else:
+                code = 'NO_BACKEND' if all(problem.startswith('SEARCHABLE_NO_BACKEND:')
+                                           for problem in problems) else 'NO_TEXT'
+                _refuse(code, '; '.join(problems)[:300])
+        finally:
+            page.close()
+            document.close()
+        token = _preview_id(digest, index, backend, words)
+        if apply and command.get('preview_id') != token:
+            _refuse('SOURCE_CHANGED', 'The OCR preview changed. Preview this page again.')
+        _append(pdf, index, geom, words, digest, backend, token)
+        stream = BytesIO()
+        pdf.save(stream, object_stream_mode=pikepdf.ObjectStreamMode.disable)
+        output = stream.getvalue()
+    if len(output) > MAX_SOURCE_BYTES:
+        _refuse('UNSUPPORTED_PDF', 'The completed copy exceeds 128 MiB.')
+    before, after = _verify(data, output, index, words, geom,
+                            images=command.get('include_images') is True and not apply)
+    result = {'source_sha256': digest, 'page_count': len(labels), 'page_index': index,
+              'label': labels[index], 'backend': backend, 'word_count': len(words),
+              'confidence_floor': ocr.MIN_CONFIDENCE,
+              'preview_id': token}
+    if not apply:
+        result['words'] = words
+        if before is not None:
+            result['before_png'], result['after_png'] = before, after
+        return result
+    target = command.get('output_path')
+    if not isinstance(target, str):
+        _refuse('WRITE_FAILED', 'Choose a new output PDF path.')
+    try:
+        def recheck():
+            if _snapshot(command['path'])[1] != digest:
+                _refuse('SOURCE_CHANGED', 'The source changed before the new copy was saved.')
+        published = publish_new_pdf(target, output, before_publish=recheck)
+    except FileExistsError:
+        _refuse('OUTPUT_EXISTS', 'Choose a new filename; the destination exists.')
+    except SearchableRefusal:
+        raise
+    except (OSError, ValueError):
+        _refuse('WRITE_FAILED', 'The new PDF could not be published safely.')
+    result['output_path'] = published
+    result['output_sha256'] = sha256(output).hexdigest()
+    return result
+
+
+def searchable_copy_preview(command):
+    return _copy(command, apply=False)
+
+
+def searchable_copy_apply(command):
+    return _copy(command, apply=True)

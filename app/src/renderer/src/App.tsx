@@ -265,6 +265,7 @@ export default function App(): React.JSX.Element {
   const [compareOpen, setCompareOpen] = useState(false)
   const [formCopyOpen, setFormCopyOpen] = useState(false)
   const [extractOpen, setExtractOpen] = useState(false)
+  const [extractMode, setExtractMode] = useState<'extract' | 'crop' | 'searchable'>('extract')
   const [grandTotalOpen, setGrandTotalOpen] = useState(false)
   const [findQuery, setFindQuery] = useState('')
   const [findOcr, setFindOcr] = useState(false)
@@ -944,9 +945,10 @@ export default function App(): React.JSX.Element {
     setFormCopyOpen(true)
   }, [formCopyOpen, editCopyOpen, compareOpen, extractOpen, grandTotalOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
 
-  const openExtract = useCallback(() => {
+  const openExtract = useCallback((mode: 'extract' | 'crop' | 'searchable' = 'extract') => {
     if (extractOpen || grandTotalOpen || formCopyOpen || editCopyOpen || compareOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
     setTouchToolsOpen(false)
+    setExtractMode(mode)
     setExtractOpen(true)
   }, [extractOpen, grandTotalOpen, formCopyOpen, editCopyOpen, compareOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
 
@@ -3425,7 +3427,8 @@ export default function App(): React.JSX.Element {
         </div>
         <button type="button" className="touch-compare-menu" onClick={openCompare}>Compare pages…</button>
         <button type="button" className="touch-form-copy-menu" onClick={openFormCopy}>Fill a PDF form…</button>
-        <button type="button" className="touch-extract-pages-menu" onClick={openExtract}>Extract / crop…</button>
+        <button type="button" className="touch-extract-pages-menu" onClick={() => openExtract('extract')}>Extract / crop…</button>
+        <button type="button" className="touch-searchable-copy-menu" onClick={() => openExtract('searchable')}>Make searchable copy…</button>
         <button type="button" className="touch-grand-total-menu" onClick={openGrandTotal}
           disabled={!session.tapes?.length}>Grand total…</button>
       </header>
@@ -3439,8 +3442,10 @@ export default function App(): React.JSX.Element {
           <button className="compare-trigger" type="button" onClick={openCompare}>Compare pages…</button>
           <button className="form-copy-trigger" type="button" onClick={openFormCopy}
             title={`Fill a native PDF form in a new copy  ${MOD}⇧U`}>Fill a form…</button>
-          <button className="extract-pages-trigger" type="button" onClick={openExtract}
+          <button className="extract-pages-trigger" type="button" onClick={() => openExtract('extract')}
             title="Extract pages or crop one page into a new PDF">Extract / crop…</button>
+          <button className="searchable-copy-trigger" type="button" onClick={() => openExtract('searchable')}
+            title="Make one scanned PDF page searchable in a new copy">OCR copy…</button>
           <button
             className={openReviewCount ? 'has-open' : ''}
             aria-haspopup="dialog"
@@ -3495,8 +3500,10 @@ export default function App(): React.JSX.Element {
                 Compare pages…</button></p>
               <p className="dz-sub">Have a saved PDF form? <button className="link form-copy-empty-trigger" onClick={openFormCopy}>
                 Fill a copy…</button></p>
-              <p className="dz-sub">Working with saved PDF pages? <button className="link extract-pages-empty-trigger" onClick={openExtract}>
+              <p className="dz-sub">Working with saved PDF pages? <button className="link extract-pages-empty-trigger" onClick={() => openExtract('extract')}>
                 Extract or crop pages…</button></p>
+              <p className="dz-sub">Have a scanned PDF page? <button className="link searchable-copy-empty-trigger" onClick={() => openExtract('searchable')}>
+                Make a searchable copy…</button></p>
               {recents.length > 0 && (
                 <div className="recents">
                   <div className="recents-head">
@@ -3934,7 +3941,7 @@ export default function App(): React.JSX.Element {
       </footer>
       {editCopyOpen && <EditCopyWorkspace onClose={() => setEditCopyOpen(false)} />}
       {formCopyOpen && <FormCopyWorkspace onClose={() => setFormCopyOpen(false)} />}
-      {extractOpen && <ExtractPagesWorkspace onClose={() => setExtractOpen(false)} />}
+      {extractOpen && <ExtractPagesWorkspace initialMode={extractMode} onClose={() => setExtractOpen(false)} />}
       {grandTotalOpen && <TapeGrandTotal session={session} unplacedBuffer={activeTape ? tapeBuffer : ''}
         onClose={() => setGrandTotalOpen(false)} />}
     </div>

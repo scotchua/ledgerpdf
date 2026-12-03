@@ -4,8 +4,9 @@ import { parseExtractRange, type ExtractPlan, type ExtractPreview,
   type ExtractSelection, type ExtractSaved } from '../../../shared/extract-pages'
 import { cropMarginsSchema, type CropMargins, type CropPageInfo,
   type CropPagePlan, type CropPagePreview } from '../../../shared/crop-page'
+import type { SearchableCopyBackend, SearchableCopyPreview } from '../../../shared/searchable-copy'
 
-type Mode = 'extract' | 'crop'
+type Mode = 'extract' | 'crop' | 'searchable'
 const edges = ['left', 'top', 'right', 'bottom'] as const
 const emptyMargins = (): Record<(typeof edges)[number], string> =>
   ({ left: '0', top: '0', right: '0', bottom: '0' })
@@ -14,7 +15,8 @@ function message(error: unknown): string {
   return error instanceof Error ? error.message : 'The pages could not be extracted safely.'
 }
 
-export function ExtractPagesWorkspace({ onClose }: { onClose: () => void }): React.JSX.Element {
+export function ExtractPagesWorkspace({ initialMode = 'extract', onClose }:
+  { initialMode?: Mode; onClose: () => void }): React.JSX.Element {
   const dialog = useRef<HTMLElement>(null)
   const chooser = useRef<HTMLButtonElement>(null)
   const previewRegion = useRef<HTMLElement>(null)
@@ -24,12 +26,16 @@ export function ExtractPagesWorkspace({ onClose }: { onClose: () => void }): Rea
   const closeRef = useRef<() => void>(() => {})
   const saveInFlight = useRef(false)
   const [source, setSource] = useState<ExtractSelection | null>(null)
-  const [mode, setMode] = useState<Mode>('extract')
+  const [mode, setMode] = useState<Mode>(initialMode)
   const [range, setRange] = useState('')
   const [preview, setPreview] = useState<ExtractPreview | null>(null)
   const [cropPageIndex, setCropPageIndex] = useState(0)
   const [cropInfo, setCropInfo] = useState<CropPageInfo | null>(null)
   const [cropPreview, setCropPreview] = useState<CropPagePreview | null>(null)
+  const [scanPageIndex, setScanPageIndex] = useState(0)
+  const [scanBackend, setScanBackend] = useState<'automatic' | SearchableCopyBackend>('automatic')
+  const [scanPreview, setScanPreview] = useState<SearchableCopyPreview | null>(null)
+  const [selectedWord, setSelectedWord] = useState(0)
   const [marginsDraft, setMarginsDraft] = useState(emptyMargins)
   const [readingCrop, setReadingCrop] = useState(false)
   const [saved, setSaved] = useState<ExtractSaved | null>(null)
@@ -67,6 +73,7 @@ export function ExtractPagesWorkspace({ onClose }: { onClose: () => void }): Rea
     if (sourceRef.current) void window.wpt.extractPagesInvalidate(sourceRef.current.sourceId).catch(() => {})
     setPreview(null)
     setCropPreview(null)
+    setScanPreview(null)
     setPreviewing(false)
     setError('')
     setNotice('')
@@ -109,11 +116,11 @@ export function ExtractPagesWorkspace({ onClose }: { onClose: () => void }): Rea
   }, [])
   useEffect(() => { if (saved) done.current?.focus() }, [saved])
   useEffect(() => {
-    if (preview || cropPreview) {
+    if (preview || cropPreview || scanPreview) {
       previewRegion.current?.scrollIntoView({ block: 'nearest' })
       previewRegion.current?.focus({ preventScroll: true })
     }
-  }, [preview, cropPreview])
+  }, [preview, cropPreview, scanPreview])
   useEffect(() => {
     if (dialog.current && !dialog.current.contains(document.activeElement)) dialog.current.focus({ preventScroll: true })
   }, [choosing, previewing, readingCrop, saving, saved])
@@ -130,7 +137,9 @@ export function ExtractPagesWorkspace({ onClose }: { onClose: () => void }): Rea
       setPreview(null)
       setCropInfo(null)
       setCropPreview(null)
+      setScanPreview(null)
       setCropPageIndex(0)
+      setScanPageIndex(0)
       setMarginsDraft(emptyMargins())
       setSaved(null)
       if (mode === 'crop') {
@@ -146,6 +155,7 @@ export function ExtractPagesWorkspace({ onClose }: { onClose: () => void }): Rea
     setCropPageIndex(index)
     setCropInfo(null)
     setCropPreview(null)
+    setScanPreview(null)
     setReadingCrop(true)
     setError('')
     setNotice('')
@@ -164,6 +174,7 @@ export function ExtractPagesWorkspace({ onClose }: { onClose: () => void }): Rea
     setPreview(null)
     setCropInfo(null)
     setCropPreview(null)
+    setScanPreview(null)
     setSaved(null)
     setError('')
     setNotice('')
@@ -171,6 +182,46 @@ export function ExtractPagesWorkspace({ onClose }: { onClose: () => void }): Rea
       try { await window.wpt.extractPagesInvalidate(source.sourceId) }
       catch (cause) { if (run === generation.current) setError(message(cause)) }
       if (run === generation.current && next === 'crop') void inspectCropPage(source, cropPageIndex)
+    }
+  }
+
+  const reviewSearchable = async (): Promise<void> => {
+    if (!source || choosing || previewing || saving) return
+    const run = ++generation.current
+    setPreviewing(true); setScanPreview(null); setError(''); setNotice('')
+    try {
+      const result = await window.wpt.searchableCopyPreview(source.sourceId, scanPageIndex,
+        scanBackend === 'automatic' ? undefined : scanBackend)
+      if (run !== generation.current) return
+      if (result.source_sha256 !== source.source_sha256 ||
+          result.page_count !== source.page_count || result.page_index !== scanPageIndex ||
+          result.label !== source.labels[scanPageIndex])
+        throw new Error('The OCR preview no longer matches this physical page.')
+      setSelectedWord(0)
+      setScanPreview(result)
+    } catch (cause) { if (run === generation.current) setError(message(cause)) }
+    finally { if (run === generation.current) setPreviewing(false) }
+  }
+
+  const saveSearchable = async (): Promise<void> => {
+    if (!source || !scanPreview || scanPreview.word_count === 0 || saving || saveInFlight.current) return
+    saveInFlight.current = true
+    const run = ++generation.current
+    setSaving(true); setError(''); setNotice('')
+    try {
+      const result = await window.wpt.searchableCopySave(source.sourceId, scanPageIndex,
+        scanPreview.preview_id)
+      if (run === generation.current && result) setSaved(result)
+      else if (run === generation.current) setNotice('Save canceled. You can save this OCR preview when ready.')
+    } catch (cause) {
+      if (run === generation.current) {
+        const detail = message(cause)
+        setError(detail)
+        if (/changed|choose the saved PDF again/i.test(detail)) setScanPreview(null)
+      }
+    } finally {
+      saveInFlight.current = false
+      if (run === generation.current) setSaving(false)
     }
   }
 
@@ -263,18 +314,20 @@ export function ExtractPagesWorkspace({ onClose }: { onClose: () => void }): Rea
   }
 
   return createPortal(<div className="extract-pages-backdrop">
-    <section ref={dialog} role="dialog" aria-modal="true" aria-label="Extract or crop pages"
+    <section ref={dialog} role="dialog" aria-modal="true" aria-label="PDF page copy tools"
       className="extract-pages-workspace" tabIndex={-1} onKeyDown={trapKeys}>
-      <header className="extract-pages-head"><div><h2>Extract or crop pages</h2>
+      <header className="extract-pages-head"><div><h2>PDF page copy tools</h2>
         <p>Choose a saved PDF and work with its physical pages.</p></div>
-        <button type="button" aria-label="Close Extract or crop pages" onClick={close} disabled={saving}>Close</button></header>
+        <button type="button" aria-label="Close PDF page copy tools" onClick={close} disabled={saving}>Close</button></header>
       <div className="extract-pages-modes" role="group" aria-label="PDF copy operation">
         <button type="button" aria-pressed={mode === 'extract'} disabled={choosing || previewing || saving || readingCrop}
           onClick={() => void switchMode('extract')}>Extract pages</button>
         <button type="button" aria-pressed={mode === 'crop'} disabled={choosing || previewing || saving || readingCrop}
           onClick={() => void switchMode('crop')}>Crop a page</button>
+        <button type="button" aria-pressed={mode === 'searchable'} disabled={choosing || previewing || saving || readingCrop}
+          onClick={() => void switchMode('searchable')}>Make searchable copy</button>
       </div>
-      {saved ? <div className="extract-pages-saved" role="status"><h3>{mode === 'crop' ? 'Cropped PDF saved' : 'Extracted PDF saved'}</h3>
+      {saved ? <div className="extract-pages-saved" role="status"><h3>{mode === 'crop' ? 'Cropped PDF saved' : mode === 'searchable' ? 'Searchable PDF saved' : 'Extracted PDF saved'}</h3>
         <p>{saved.output}</p>
         {saved.cleanupIncomplete && <p className="extract-pages-notice">The PDF was saved successfully, but its private temporary copy could not be cleaned up.</p>}
         <button ref={done} type="button" onClick={close}>Done</button></div> : <>
@@ -358,6 +411,64 @@ export function ExtractPagesWorkspace({ onClose }: { onClose: () => void }): Rea
                 onClick={() => void saveCrop()} disabled={saving}>Save cropped PDF…</button></div>
             </section>}
           </>}
+        </>}
+        {source && mode === 'searchable' && <>
+          <label className="extract-pages-crop-page">Physical scanned page
+            <select aria-label="Physical scanned page" value={scanPageIndex}
+              disabled={choosing || previewing || saving}
+              onChange={event => { invalidate(); setScanPageIndex(Number(event.target.value)) }}>
+              {source.labels.map((label, index) => <option key={index} value={index} dir="auto">
+                Physical page {index + 1} · {label || '(blank)'}
+              </option>)}
+            </select>
+          </label>
+          <label className="extract-pages-crop-page">On-device recognition
+            <select aria-label="On-device recognition" value={scanBackend}
+              disabled={choosing || previewing || saving}
+              onChange={event => {
+                invalidate()
+                setScanBackend(event.target.value as 'automatic' | SearchableCopyBackend)
+              }}>
+              <option value="automatic">Automatic local backend</option>
+              <option value="macos-vision">macOS Vision</option>
+              <option value="tesseract">Tesseract</option>
+            </select>
+          </label>
+          <p className="extract-pages-crop-warning">OCR text is an estimate, not verified evidence. The original PDF and open binder stay unchanged.</p>
+          <div className="extract-pages-actions"><button type="button" onClick={() => void reviewSearchable()}
+            disabled={choosing || previewing || saving}>
+            {previewing ? 'Recognizing text…' : 'Preview searchable page'}</button></div>
+          {scanPreview && <section ref={previewRegion} className="extract-pages-preview searchable-copy-preview"
+            role="region" aria-label="Searchable page preview" tabIndex={-1}>
+            <h3>Review recognized text on physical page {scanPreview.page_index + 1}</h3>
+            <p>Original label: <bdi>{scanPreview.label || '(blank)'}</bdi> · {scanPreview.word_count} word{scanPreview.word_count === 1 ? '' : 's'} · {scanPreview.backend === 'macos-vision' ? 'macOS Vision' : 'Tesseract'} on this device · {scanPreview.confidence_floor}% confidence floor</p>
+            <div className="extract-pages-crop-images searchable-copy-images">
+              <figure><figcaption>Original page</figcaption>
+                {scanPreview.before_png && <img alt={`Original scanned physical page ${scanPreview.page_index + 1}`}
+                  src={`data:image/png;base64,${scanPreview.before_png}`} />}</figure>
+              <figure><figcaption>Searchable copy preview</figcaption>
+                {scanPreview.after_png && <div className="searchable-copy-image-stage">
+                  <img alt={`Searchable preview of physical page ${scanPreview.page_index + 1}`}
+                    src={`data:image/png;base64,${scanPreview.after_png}`} />
+                  {scanPreview.words[selectedWord] && <span className="searchable-copy-word-box" aria-hidden="true"
+                    style={{ left: `${scanPreview.words[selectedWord].rect[0] * 100}%`,
+                      top: `${scanPreview.words[selectedWord].rect[1] * 100}%`,
+                      width: `${(scanPreview.words[selectedWord].rect[2] - scanPreview.words[selectedWord].rect[0]) * 100}%`,
+                      height: `${(scanPreview.words[selectedWord].rect[3] - scanPreview.words[selectedWord].rect[1]) * 100}%` }} />}
+                </div>}</figure>
+            </div>
+            {scanPreview.word_count > 0 ? <div className="searchable-copy-words" role="list" aria-label="Recognized words and locations">
+              {scanPreview.words.map((word, index) => <div key={index} role="listitem">
+                <button type="button" className={selectedWord === index ? 'is-selected' : ''}
+                  onClick={() => setSelectedWord(index)}
+                  aria-label={`Word ${index + 1} of ${scanPreview.word_count}: ${word.text}, ${Math.round(word.confidence)} percent confidence, left ${Math.round(word.rect[0] * 100)} percent, top ${Math.round(word.rect[1] * 100)} percent`}>
+                  <bdi>{word.text}</bdi><span>{Math.round(word.confidence)}% confidence</span>
+                  <span>Box {word.rect.map(value => value.toFixed(3)).join(', ')}</span>
+                </button></div>)}</div> : <p>No words were recognized on this page. Choose another scanned page.</p>}
+            <div className="extract-pages-actions"><button className="extract-pages-primary" type="button"
+              onClick={() => void saveSearchable()} disabled={saving || scanPreview.word_count === 0}>
+              Save searchable PDF…</button></div>
+          </section>}
         </>}
         {notice && <p className="extract-pages-notice" role="status">{notice}</p>}
         {error && <p className="extract-pages-error" role="alert">{error}</p>}

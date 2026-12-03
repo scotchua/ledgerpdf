@@ -9,6 +9,33 @@ from reportlab.pdfgen import canvas
 from workpaper_engine.text import extract_text
 
 
+@pytest.mark.parametrize("malformed", [False, True])
+def test_saved_ocr_is_searchable_but_never_authorizes_printed_evidence(tmp_path, monkeypatch, malformed):
+    from workpaper_engine import ocr
+    path = tmp_path / "saved-ocr.pdf"
+    sheet = canvas.Canvas(str(path), pagesize=(400, 400))
+    sheet._code.append("BT /F1 12 Tf 3 Tr 40 330 Td (8175.00) Tj ET")
+    sheet.showPage()
+    sheet.drawString(40, 330, "9025.00")
+    sheet.save()
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        pdf.pages[0].obj.WPT_SearchableCopy = (pikepdf.String("invalid") if malformed else
+            pikepdf.Dictionary(Version=1, Backend=pikepdf.String("tesseract")))
+        pdf.save(path)
+    monkeypatch.setattr(ocr, "ocr_page", lambda page: pytest.fail("a saved layer ran OCR again"))
+    read, ordinary = extract_text({"path": str(path), "ocr": True})["pages"]
+    assert read["source"] == "ocr" and read["ocr_layer_saved"] and read["words"][0]["t"] == "8175.00"
+    assert read.get("ocr_engine") == (None if malformed else "tesseract")
+    assert ordinary["source"] == "pdf" and "ocr_layer_saved" not in ordinary
+    result = extract_text({"path": str(path), "pages": [0], "validated_pdf_words": True, "ocr": True})
+    assert result["pages"][0]["source"] == "none" and result["pages"][0]["words"] == []
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        del pdf.pages[0].obj["/WPT_SearchableCopy"]
+        pdf.save(path)
+    unmarked = extract_text({"path": str(path), "pages": [0]})["pages"][0]
+    assert unmarked["source"] == "unverified" and unmarked["words"][0]["t"] == "8175.00"
+
+
 def _fixture(path: Path, rotation: int) -> None:
     sheet = canvas.Canvas(str(path), pagesize=(612, 792), pageCompression=0)
     sheet.setFont("Helvetica", 14)
