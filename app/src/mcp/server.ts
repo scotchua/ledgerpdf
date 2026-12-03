@@ -72,7 +72,8 @@ import { compareInfoSchema, comparePageNumberSchema, comparePagesSchema, compare
   compareShaSchema, COMPARE_RANGE_LIMIT, publicComparison, publicRangeComparison,
   safeCompareError } from './compare-pages'
 import { EXTRACT_MAX_SELECTED_PAGES, EXTRACT_MAX_SOURCE_PAGES, extractApplySchema,
-  extractInfoSchema, extractPreviewSchema, physicalPageNumbersToIndices } from '../shared/extract-pages'
+  extractInfoSchema, extractPreviewSchema, bookmarkSectionIndices,
+  physicalPageNumbersToIndices, type ExtractBookmarkSection } from '../shared/extract-pages'
 import { cropApplySchema, cropInfoSchema, cropMarginsSchema, cropPageNumberSchema,
   cropPreviewSchema, cropShaSchema, publicCropResult, safeCropError } from './crop-page'
 import { searchableCopyBackendSchema, searchableCopyApplySchema,
@@ -135,6 +136,7 @@ import {
   statusDefs,
   statusOf,
   tapeTotal,
+  tapeRunningCents,
   tapeSize,
   tapeSourceIdentity,
   tapeSourceAvailable,
@@ -850,7 +852,7 @@ registerTool(
   'edit_copy_preview',
   {
     title: 'Preview one exact PDF text edit',
-    description: 'Preview replacing or removing one selected native text run on a 1-based PDF page. Omit operation for backward-compatible replacement; Remove takes no replacement or font strategy. Set fontStrategy only for a flagged target to explicitly use the listed bundled Bitstream Vera Sans regular or bold face. Font shapes, weight and spacing can change. Requires the source SHA-256 and opaque target id. Returns before/after text, bounds, affected link count and exact preview id; preview images are omitted. Removed words remain in edit history, so this is unsuitable for confidential redaction. No file or binder is changed.',
+    description: 'Preview replacing or removing one selected native text run on a 1-based PDF page. Omit operation for backward-compatible replacement; Remove takes no replacement or font strategy. Set fontStrategy only for a flagged target to explicitly use the listed bundled Bitstream Vera Sans regular, bold or oblique face. Font shapes, weight and spacing can change. Requires the source SHA-256 and opaque target id. Returns before/after text, bounds, affected link count and exact preview id; preview images are omitted. Removed words remain in edit history, so this is unsuitable for confidential redaction. No file or binder is changed.',
     inputSchema: {
       path: editCopyPathSchema,
       fontStrategy: editFontStrategySchema.optional(),
@@ -893,7 +895,7 @@ registerTool(
   'edit_copy_apply',
   {
     title: 'Create a new PDF copy with a confirmed text edit',
-    description: 'Apply the exact Replace or Remove preview to a new, absent PDF path. Omit operation for backward-compatible replacement; Remove takes no replacement or font strategy. Set fontStrategy only for a flagged target to explicitly use the listed bundled Bitstream Vera Sans regular or bold face. Font shapes, weight and spacing can change. Requires source SHA-256, target id and preview id. Never overwrites a file or changes the open binder; unavailable during live access. Removed words remain in PDF edit history, so this is unsuitable for confidential redaction. The copy records agent attribution and reports evidence links needing review.',
+    description: 'Apply the exact Replace or Remove preview to a new, absent PDF path. Omit operation for backward-compatible replacement; Remove takes no replacement or font strategy. Set fontStrategy only for a flagged target to explicitly use the listed bundled Bitstream Vera Sans regular, bold or oblique face. Font shapes, weight and spacing can change. Requires source SHA-256, target id and preview id. Never overwrites a file or changes the open binder; unavailable during live access. Removed words remain in PDF edit history, so this is unsuitable for confidential redaction. The copy records agent attribution and reports evidence links needing review.',
     inputSchema: {
       path: editCopyPathSchema,
       fontStrategy: editFontStrategySchema.optional(),
@@ -1704,15 +1706,36 @@ const safeExtractError = (error: unknown): string => {
   return code && extractErrorCodes.has(code) ? code : 'EXTRACT_OPERATION_REFUSED'
 }
 const extractLiveRefusal = 'Page extraction apply is unavailable during live access.'
+const extractSectionIdSchema = z.string().regex(/^[a-f0-9]{64}$/)
 const publicExtractPlan = (plan: { page_indices: number[] } & Record<string, unknown>): unknown => ({
   ...plan, pageNumbers: plan.page_indices.map((index) => index + 1)
 })
+
+/** Resolve a section only from fresh, same-revision native outline discovery. */
+async function extractSelection(source: string, digest: string, pageNumbers?: number[], sectionId?: string):
+  Promise<{ indices: number[]; selectedSection?: ExtractBookmarkSection }> {
+  if ((pageNumbers === undefined) === (sectionId === undefined)) throw new Error('EXTRACT_INVALID_PAGES')
+  if (pageNumbers !== undefined) {
+    return { indices: physicalPageNumbersToIndices(pageNumbers, EXTRACT_MAX_SOURCE_PAGES) }
+  }
+  const reply = await runEngine({ cmd: 'extract_info', path: source })
+  if (!reply.ok) throw new Error(safeExtractError(reply.error))
+  const info = extractInfoSchema.parse(reply.result)
+  if (info.source_sha256 !== digest) throw new Error('EXTRACT_SOURCE_CHANGED')
+  try {
+    const indices = bookmarkSectionIndices(info, sectionId!)
+    const selectedSection = info.bookmark_sections!.find(section => section.section_id === sectionId)!
+    return { indices, selectedSection }
+  } catch {
+    throw new Error('EXTRACT_INVALID_PAGES')
+  }
+}
 
 registerTool(
   'extract_info',
   {
     title: 'Inspect a PDF for page extraction',
-    description: 'Read the current SHA-256, physical page count and all logical page labels from one approved PDF. Physical page numbers remain distinct from labels. No file or binder is changed.',
+    description: 'Read the current SHA-256, physical page count, logical page labels, and complete source-bound top-level bookmark sections from one approved PDF. Duplicate section titles have distinct IDs. Ambiguous outlines expose no automatic section selection; physical page numbers remain available. No file or binder is changed.',
     inputSchema: { path: editCopyPathSchema.describe('Existing regular PDF in an approved folder') }
   },
   async ({ path: requested }) => {
@@ -1740,23 +1763,25 @@ registerTool(
   'extract_preview',
   {
     title: 'Preview selected PDF pages as a copy',
-    description: 'Preview 1–100 distinct physical pages in the given 1-based order from an approved PDF of at most 500 pages. Returns selected logical labels, bookmark/link omission counts and a plan token. No file or binder is changed.',
+    description: 'Preview either 1–100 distinct 1-based physical pageNumbers in the given order, or one exact sectionId from fresh extract_info discovery, from an approved PDF of at most 500 pages. Section titles alone do not select pages. Returns labels, bookmark/link omission counts and a plan token. No file or binder is changed.',
     inputSchema: {
       path: editCopyPathSchema,
       sourceSha256: formShaSchema,
-      pageNumbers: extractPageNumbersSchema
+      pageNumbers: extractPageNumbersSchema.optional(),
+      sectionId: extractSectionIdSchema.optional()
     }
   },
-  async ({ path: requested, sourceSha256, pageNumbers }) => {
+  async ({ path: requested, sourceSha256, pageNumbers, sectionId }) => {
     try {
-      const indices = physicalPageNumbersToIndices(pageNumbers, EXTRACT_MAX_SOURCE_PAGES)
       const source = resolveEditCopyPdf(requested, 'previewing PDF page extraction')
       const info = statSync(source)
       assertFormSourceSize(info.size)
       const digest = sourceSha256.toLowerCase()
       if (sha256FileSync(source) !== digest) return fail('EXTRACT_SOURCE_CHANGED')
+      const { indices, selectedSection } = await extractSelection(source, digest, pageNumbers, sectionId)
       const res = await runEngine({ cmd: 'extract_preview', path: source,
-        source_sha256: digest, page_indices: indices })
+        source_sha256: digest, page_indices: indices,
+        ...(selectedSection ? { section_id: selectedSection.section_id } : {}) })
       if (!res.ok) return fail(safeExtractError(res.error))
       const parsed = extractPreviewSchema.parse(res.result)
       if (parsed.source_sha256 !== digest ||
@@ -1766,7 +1791,8 @@ registerTool(
           !sameEditCopyFile(source, info.dev, info.ino) || sha256FileSync(source) !== digest) {
         return fail('EXTRACT_SOURCE_CHANGED')
       }
-      return text(JSON.stringify({ ok: true, result: publicExtractPlan(parsed) }, null, 2))
+      return text(JSON.stringify({ ok: true, result: publicExtractPlan({ ...parsed,
+        ...(selectedSection ? { selected_section: selectedSection } : {}) }) }, null, 2))
     } catch (error) {
       return fail(safeExtractError(error))
     }
@@ -1777,33 +1803,35 @@ registerTool(
   'extract_apply',
   {
     title: 'Create a PDF copy with selected pages',
-    description: 'Apply the exact ordered page preview to a new, absent PDF in an approved folder. Requires source SHA-256 and preview ID. The source and open binder remain unchanged; unavailable during live access.',
+    description: 'Apply the exact physical-page or source-bound bookmark-section preview to a new, absent PDF in an approved folder. Supply exactly one of pageNumbers or sectionId, plus source SHA-256 and preview ID. The source and open binder remain unchanged; unavailable during live access.',
     inputSchema: {
       path: editCopyPathSchema,
       sourceSha256: formShaSchema,
-      pageNumbers: extractPageNumbersSchema,
+      pageNumbers: extractPageNumbersSchema.optional(),
+      sectionId: extractSectionIdSchema.optional(),
       previewId: z.string().min(1).max(256),
       output: editCopyPathSchema
     }
   },
-  async ({ path: requested, sourceSha256, pageNumbers, previewId, output }) => {
+  async ({ path: requested, sourceSha256, pageNumbers, sectionId, previewId, output }) => {
     if (owner) return fail(extractLiveRefusal)
     let cleaned = true
     try {
-      const indices = physicalPageNumbersToIndices(pageNumbers, EXTRACT_MAX_SOURCE_PAGES)
       const source = resolveEditCopyPdf(requested, 'reading a PDF for page extraction')
       const destination = resolveNewEditCopyPdf(output, source)
       const info = statSync(source)
       assertFormSourceSize(info.size)
       const digest = sourceSha256.toLowerCase()
       if (sha256FileSync(source) !== digest) return fail('EXTRACT_SOURCE_CHANGED')
+      const { indices, selectedSection } = await extractSelection(source, digest, pageNumbers, sectionId)
       await assertNoActiveLiveEndpoint()
       const stage = createEditCopyStage(destination)
       let publicResult: unknown
       try {
         const res = await runEngine({ cmd: 'extract_apply', path: source,
           source_sha256: digest, page_indices: indices, preview_id: previewId,
-          output_path: stage.file })
+          output_path: stage.file,
+          ...(selectedSection ? { section_id: selectedSection.section_id } : {}) })
         if (!res.ok) throw new Error(safeExtractError(res.error))
         const prepared = extractApplySchema.parse(res.result)
         if (prepared.output_path !== stage.file || prepared.source_sha256 !== digest ||
@@ -1811,7 +1839,8 @@ registerTool(
             prepared.page_indices.some((index, offset) => index !== indices[offset])) {
           throw new Error('EXTRACT_VERIFY_FAILED')
         }
-        publicResult = publicExtractPlan({ ...prepared, output_path: destination })
+        publicResult = publicExtractPlan({ ...prepared, output_path: destination,
+          ...(selectedSection ? { selected_section: selectedSection } : {}) })
         const liveSnapshot = await assertNoActiveLiveEndpoint()
         publishEditCopyStage(stage, destination, prepared.output_sha256, () => {
           if (owner) throw new Error(extractLiveRefusal)
@@ -4238,11 +4267,11 @@ registerTool(
   {
     title: 'Foot a column and check its total',
     description:
-      "Add a column of figures and compare it with a stated total. `statedSource` selects one verified printed occurrence, distinct from every addend; `expectedTotal` must match it. Omit `statedSource` for an explicitly manual stated amount. The tape shows every addend, and a linked stated total prints its own clickable row when numeric variance is included. Arithmetic is exact integer cents; never do it yourself. A discrepancy remains an open finding until explicitly resolved, even if the page is later reviewed or its source removed.",
+      "Add a column of figures and compare it with a stated total. A one-figure comparison requires one verified `sources` occurrence, a distinct verified `statedSource` occurrence, and zero tolerance; two or more addends retain the manual and tolerance options. `expectedTotal` must match a chosen stated source. The tape shows every addend, and a linked stated total prints its own clickable row when numeric variance is included. Arithmetic is exact integer cents; never do it yourself. A discrepancy remains an open finding until explicitly resolved, even if the page is later reviewed or its source removed.",
     inputSchema: {
       pageId: z.string(),
       label: z.string().describe('What is being footed, e.g. "Total expenses"'),
-      amounts: z.array(z.string()).min(2).describe('The column, as the figures appear'),
+      amounts: z.array(z.string()).min(1).describe('The column, as the figures appear. One figure requires both a verified addend source and a distinct verified stated source.'),
       sources: z.array(z.object({
         pageId: z.string(), hitId: z.string().regex(/^[a-f0-9]{64}$/),
         context: z.string().optional().describe('Unique row label for a repeated figure')
@@ -4255,7 +4284,7 @@ registerTool(
       expectedTotal: z.string().describe('The stated total on the page'),
       nx: z.number().min(0).max(1).describe('Center of the tape; leave clear space around it for the footing stamp'),
       ny: z.number().min(0).max(1),
-      toleranceCents: z.number().int().nonnegative().optional()
+      toleranceCents: z.number().int().nonnegative().optional().describe('Allowed difference in cents for multi-line footing. One-figure comparisons require zero tolerance.')
     }
   },
   async ({ pageId, label, amounts, expectedTotal, nx, ny, toleranceCents, sources, statedSource, requestId }) => {
@@ -4265,8 +4294,34 @@ registerTool(
     const stated = read.cents[read.cents.length - 1]
     const parts = read.cents.slice(0, -1)
     const addendSources = sources?.length ? sources : undefined
+    if (parts.length === 1 && (!addendSources || !statedSource)) {
+      return fail('A one-figure footing requires one verified addend occurrence and a distinct verified stated-total occurrence.')
+    }
+    if (parts.length === 1 && (toleranceCents ?? 0) !== 0) {
+      return fail('A one-figure comparison requires zero tolerance; record its exact signed difference.')
+    }
     if (addendSources && addendSources.length !== parts.length) {
       return fail('Choose one source occurrence for each addend, or omit addend sources for manual entries.')
+    }
+    // A safe final total can still pass through an unsafe running subtotal.
+    // Check every visible tape step and confirm cents survive the historical
+    // Number-valued tape entry representation before any source reads or mark.
+    let sum = 0
+    const running: number[] = []
+    for (const cents of parts) {
+      if (!Number.isSafeInteger(cents)) return fail('The footing exceeds the supported whole-cent range.')
+      sum += cents
+      if (!Number.isSafeInteger(sum)) return fail('The footing exceeds the supported whole-cent range.')
+      running.push(sum)
+    }
+    const diff = sum - stated
+    if (!Number.isSafeInteger(stated) || !Number.isSafeInteger(diff)) {
+      return fail('The footing exceeds the supported whole-cent range.')
+    }
+    const tapeEntries = parts.map((cents) => toTapeEntry(cents / 100))
+    if (tapeRunningCents(tapeEntries).some((cents, index) =>
+      !Number.isSafeInteger(cents) || cents !== running[index])) {
+      return fail('A figure cannot be represented exactly as whole cents on the saved tape.')
     }
     const requestParts = [pageId, label, amounts, expectedTotal, nx, ny, toleranceCents ?? 0, addendSources]
     // Historical manual request IDs retain their exact v12 digest. The new
@@ -4301,12 +4356,9 @@ registerTool(
       if (now && now.footing?.requestDigest === requestDigest) return text(`Already applied. Tape ${now.id}.`)
       return fail('The binder changed during evidence verification. Retry the footing.')
     }
-    const sum = parts.reduce((t, c) => t + c, 0)
-    const diff = sum - stated
-    if (![...parts, sum, stated, diff].every(Number.isSafeInteger)) return fail('The footing exceeds the supported whole-cent range.')
     const foots = Math.abs(diff) <= (toleranceCents ?? 0)
     const tapeDraft = { page: pageId, nx, ny,
-      entries: parts.map((c, i) => ({ ...toTapeEntry(c / 100), ...(bound[i] ? { source: bound[i] } : {}) })),
+      entries: tapeEntries.map((entry, i) => ({ ...entry, ...(bound[i] ? { source: bound[i] } : {}) })),
       title: label.slice(0, 28), footing: { expectedCents: stated, toleranceCents: toleranceCents ?? 0,
         ...(boundStated ? { statedSource: boundStated } : {}),
         ...(requestId ? { requestId, requestDigest } : {}) } }

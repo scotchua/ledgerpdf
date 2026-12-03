@@ -931,6 +931,19 @@ The agent can provide the same evidence through `binder_foot.statedSource`
 using an occurrence returned by `binder_find`. When numeric variance is
 included, the exported tape has a separate clickable stated-total row.
 
+You can also start from **Find in binder** on desktop or touch. Select the
+exact printed amount, choose an editable destination tape, then choose
+**Compare tape to this figure…**. Check the page and row when an amount appears
+twice. The preview shows the signed tape total, printed amount and difference.
+Expand **Inspect tape lines** to see which figures have a verified PDF source
+and which were keyed manually.
+
+**Save comparison** checks the linked figures again and records the result.
+Even a single linked line can be checked against a different printed figure.
+A difference stays open in the Review Center when you mark its page reviewed.
+Use **Open checked tape** to revisit either figure. If someone edits the binder
+while the comparison is open, preview the updated figures before saving.
+
 `Tape` in the palette (or `C`), then click the page. A **10 Key panel** opens
 beside it with the tape's lines and a keypad.
 
@@ -1214,11 +1227,11 @@ and after the change. The original text remains in the new file's edit history.
 To remove the underlying text in a selected area, use **Redact a PDF copy**.
 For a PDF with an embedded subset font, enable the optional font-substitution
 choice to see eligible text runs. Select a run and confirm **Bitstream Vera Sans**
-for regular text or **Bitstream Vera Sans Bold** for supported bold text
+for regular text, **Bitstream Vera Sans Bold** for bold, or **Bitstream Vera Sans Oblique** for italic
 to preview the same occurrence in the bundled font. Compare the letter shapes,
 weight, spacing and fit in the two images before saving. The replacement uses
-an embedded font so readers can display it offline. This supports upright
-horizontal text with a verified regular or bold face and verified glyphs. The agent uses the same explicit
+an embedded font so readers can display it offline. This supports horizontal
+text with a verified font face and verified glyphs. The agent uses the same explicit
 `fontStrategy: "substitute-vera"` for discovery, preview and apply.
 
 Saving creates a new file. Scanned text, signed or tagged
@@ -1274,6 +1287,15 @@ within rotated pages. Extract up to 100 distinct pages from a source of up to
 working review binders and unsupported annotations require a different workflow.
 Agents use `extract_info`, `extract_preview` and `extract_apply`. Page
 extraction preserves native PDF resources and is unsuitable for redaction.
+
+For a document with top-level bookmarks that begin on distinct whole pages,
+**Bookmark section** lists each title alongside its physical page range.
+Choose one section to review its pages, original labels, and the bookmarks
+and links that will be omitted. Pages before the first bookmark belong to
+no section. The final section extends through the end of the PDF. When
+bookmarks start mid-page, overlap, or arrive out of order, enter the desired
+physical pages manually. Agents can pass a listed `section_id` as the
+`sectionId` argument to preview and save the same range into a new file.
 
 Choose **Crop a page** in the page tools workspace to set margins on a saved
 PDF. Enter the points to remove from each edge as the page appears on screen

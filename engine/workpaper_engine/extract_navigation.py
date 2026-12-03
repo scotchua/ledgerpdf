@@ -159,11 +159,13 @@ def _thaw(value: tuple):
 
 
 def _destination(value, source_pages: dict[tuple[int, int], int],
-                 selected: dict[int, int]) -> Destination | None:
+                 selected: dict[int, int], *, require_page_reference: bool = False) -> Destination | None:
     if not isinstance(value, Array) or len(value) < 2:
         raise ValueError("Named or malformed destinations are not supported.")
     first = value[0]
     if type(first) is int:
+        if require_page_reference:
+            raise ValueError("Section boundaries require local PDF page references.")
         source_index = first
     else:
         source_index = source_pages.get(getattr(first, "objgen", None))
@@ -218,7 +220,7 @@ def _read_link(annot, page: int, source_pages: dict, selected: dict) -> Link | N
     raise ValueError("Unsupported link action.")
 
 
-def _outline_dest(item, source_pages: dict, selected: dict) -> Destination | None:
+def _outline_dest(item, source_pages: dict, selected: dict, *, require_page_reference: bool = False) -> Destination | None:
     raw = item.obj
     if not isinstance(raw, Dictionary):
         raise ValueError("Malformed outline item.")
@@ -229,13 +231,13 @@ def _outline_dest(item, source_pages: dict, selected: dict) -> Destination | Non
     if ("/Dest" in keys) == ("/A" in keys):
         raise ValueError("Unsupported bookmark destination.")
     if "/Dest" in keys:
-        return _destination(raw[Name("/Dest")], source_pages, selected)
+        return _destination(raw[Name("/Dest")], source_pages, selected, require_page_reference=require_page_reference)
     action = raw[Name("/A")]
     if not isinstance(action, Dictionary) or not set(action).issubset({"/Type", "/S", "/D"}) or \
             action.get(Name("/S")) != Name("/GoTo") or \
             (Name("/Type") in action and action[Name("/Type")] != Name("/Action")):
         raise ValueError("Unsupported bookmark action.")
-    return _destination(action.get(Name("/D")), source_pages, selected)
+    return _destination(action.get(Name("/D")), source_pages, selected, require_page_reference=require_page_reference)
 
 
 def read_navigation(pdf: pikepdf.Pdf, page_indices: list[int] | tuple[int, ...]) -> NavigationPlan:

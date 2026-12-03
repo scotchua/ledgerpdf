@@ -2,9 +2,12 @@ import { useEffect, useRef } from 'react'
 import { formatBinderPageLabel, sourceOf, type Session } from '../session'
 import { binderFindHitKey, type BinderFindHit, type BinderFindState } from '../useBinderFind'
 import { canAppendFoundFigure, isPrintedAmount } from '../printed-figures'
+import type { FindTapeComparisonPreview } from '../find-tape-comparison'
+import { decimalFromCents } from '../calculator-memory'
 
 export function BinderFindPanel({ session, query, ocr, state, searchable, unsearchable, imageNeedsOcr,
   activeKey, checking, invalidated, focusSeq, selectedFigure, tapeId, tapeNotice, onTape, onAddFigure,
+  comparison, comparisonStale, checkedTape, onCompare, onCancelComparison, onOpenCheckedTape,
   onQuery, onOcr, onSelect, onStep, onStop, onClose }: {
   session: Session
   query: string
@@ -28,14 +31,26 @@ export function BinderFindPanel({ session, query, ocr, state, searchable, unsear
   tapeNotice: string
   onTape: (id: string) => void
   onAddFigure: () => void
+  comparison: FindTapeComparisonPreview | null
+  comparisonStale: boolean
+  checkedTape: string | null
+  onCompare: (save: boolean) => void
+  onCancelComparison: () => void
+  onOpenCheckedTape: (id: string) => void
 }): React.JSX.Element {
   const input = useRef<HTMLInputElement>(null)
+  const previewButton = useRef<HTMLButtonElement>(null)
+  const saveButton = useRef<HTMLButtonElement>(null)
+  const savedButton = useRef<HTMLButtonElement>(null)
+  useEffect(() => { if (comparison) saveButton.current?.focus() }, [comparison])
+  useEffect(() => { if (checkedTape) savedButton.current?.focus() }, [checkedTape])
   useEffect(() => { input.current?.focus(); input.current?.select() }, [focusSeq])
   const hits = invalidated ? [] : state.hits
   const activeIndex = hits.findIndex((hit) => binderFindHitKey(hit) === activeKey)
   const pageIndex = new Map(session.pages.map((page, index) => [page.id, index]))
   const tapes = (session.tapes ?? []).filter((tape) => !tape.footing && pageIndex.has(tape.page))
   const destination = tapes.find((tape) => tape.id === tapeId)
+  const verifiedLines = new Map(comparison?.linkedLines.map(line => [line.lineNumber, line]))
   const active = selectedFigure
   const matchPage = active && session.pages[pageIndex.get(active.pageId) ?? -1]
   const canLink = active?.source === 'native' && matchPage && sourceOf(session, matchPage)?.kind === 'pdf' &&
@@ -121,11 +136,42 @@ export function BinderFindPanel({ session, query, ocr, state, searchable, unsear
           </option>)}
         </select>
       </label>
-      <button type="button" disabled={!canLink || checking || !destination || !canAppendFoundFigure(destination)}
-        onClick={onAddFigure}>Add to tape</button>
+      {!comparison && <>
+        <button type="button" disabled={!canLink || checking || !destination || !canAppendFoundFigure(destination)}
+          onClick={onAddFigure}>Add to tape</button>
+        <button type="button" ref={previewButton} disabled={!canLink || checking || !destination?.entries.length}
+          onClick={() => onCompare(false)}>Compare tape to this figure…</button>
+      </>}
+      {comparison && active && destination && <section className="find-comparison" aria-label="Printed figure comparison">
+        <h3>Check {destination.title || destination.id}</h3>
+        <p>Tape on page {(pageIndex.get(destination.page) ?? 0) + 1}. Printed figure on page {(pageIndex.get(active.pageId) ?? 0) + 1}.</p>
+        <p><bdi>{active.row || active.text}</bdi></p>
+        <dl>
+          <dt>Tape total</dt><dd>{decimalFromCents(comparison.supportCents)}</dd>
+          <dt>Printed figure</dt><dd>{decimalFromCents(comparison.statedCents)}</dd>
+          <dt>Tape minus printed</dt><dd>{comparison.varianceCents > 0 ? '+' : ''}{decimalFromCents(comparison.varianceCents)}</dd>
+        </dl>
+        <p>{comparison.manualLineIndices.length
+          ? `${comparison.manualLineIndices.length} manually entered tape ${comparison.manualLineIndices.length === 1 ? 'line' : 'lines'}. Only linked lines have verified PDF sources.`
+          : 'All tape lines have verified PDF sources.'}</p>
+        <details>
+          <summary>Inspect tape lines</summary>
+          <ol>{destination.entries.map((entry, index) => {
+            const line = verifiedLines.get(index + 1)
+            return <li key={index}>{entry.op} {entry.value} · {line
+              ? <>Page {line.pageNumber} · <bdi>{line.row}</bdi></>
+              : 'Manual entry'}</li>
+          })}</ol>
+        </details>
+        {comparison.varianceCents !== 0 && <p>Saving records an open exception.</p>}
+        <button type="button" ref={saveButton} disabled={checking} onClick={() => onCompare(true)}>Save comparison</button>
+        <button type="button" onClick={() => { onCancelComparison(); requestAnimationFrame(() => previewButton.current?.focus()) }}>Cancel comparison</button>
+      </section>}
       {canLink && <p>Inspect the page first. This uses PDF-native text and a rendered ink check; it does not visually read the digits.</p>}
-      <p role="status">{destination && !canAppendFoundFigure(destination)
-        ? 'This tape has reached the 1,000-row limit.' : tapeNotice}</p>
+      {destination && !canAppendFoundFigure(destination) && <p>This tape has reached the 1,000-row limit.</p>}
     </div>}
+    {(comparisonStale || tapeNotice) && <p role="status">{comparisonStale
+      ? 'The tape or selected figure changed. Preview the comparison again.' : tapeNotice}</p>}
+    {checkedTape && <button ref={savedButton} type="button" onClick={() => onOpenCheckedTape(checkedTape)}>Open checked tape</button>}
   </aside>
 }

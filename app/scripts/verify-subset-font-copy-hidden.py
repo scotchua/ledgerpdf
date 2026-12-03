@@ -169,7 +169,8 @@ def exercise(page, source, output, touch, face):
 
 def main():
     with hidden_test_directory('wpt-subset-font-') as root:
-        for weight, face in [('Regular', 'Bitstream Vera Sans'), ('Bold', 'Bitstream Vera Sans Bold')]:
+        for weight, face in [('Regular', 'Bitstream Vera Sans'), ('Bold', 'Bitstream Vera Sans Bold'),
+                             ('Italic', 'Bitstream Vera Sans Oblique')]:
             source = root / f'subset-{weight}.pdf'
             make_source(source, weight)
             binder = root / f'open-binder-{weight}.pdf'
