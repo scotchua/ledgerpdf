@@ -65,6 +65,14 @@ final class NoteUITests: XCTestCase {
                              "Landscape must settle before zooming the page")
         let surface = app.otherElements["reader.pageSurface"]
         XCTAssertTrue(surface.waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertLessThan(abs(surface.frame.height - scroll.frame.height), 3,
+                          "The unzoomed rotated page should fit the visible canvas")
+        app.buttons["reader.note.arm"].tap()
+        XCTAssertTrue(pageTarget.waitForExistence(timeout: 8))
+        XCTAssertLessThan(abs(pageTarget.frame.height - scroll.frame.height), 3,
+                          "A fitted page should follow the smaller canvas when note controls appear")
+        app.buttons["reader.note.cancelPlacement"].tap()
+        expectGone(pageTarget)
         let beforeZoom = surface.frame
         scroll.pinch(withScale: 2.5, velocity: 1)
         let afterZoom = surface.frame
