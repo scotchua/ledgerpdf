@@ -2976,6 +2976,105 @@ button.review-page-link {
   font-size: 12px;
 }
 
+.review-register-option {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+}
+
+.review-register-option p {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.review-register-option button {
+  min-height: 44px;
+  width: fit-content;
+}
+
+.exception-register-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 95;
+  display: grid;
+  place-items: center;
+  background: rgb(27 25 20 / 0.42);
+}
+
+.exception-register-workspace {
+  width: min(1100px, 96vw);
+  max-height: 94vh;
+  min-height: min(680px, 94vh);
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  box-shadow: 0 20px 60px rgb(0 0 0 / 0.28);
+  overflow: hidden;
+}
+
+.exception-register-head,
+.exception-register-summary,
+.exception-register-actions {
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--border);
+}
+
+.exception-register-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 14px;
+}
+
+.exception-register-head h2,
+.exception-register-scroll h3 { margin: 0 0 6px; }
+
+.exception-register-head p,
+.exception-register-scroll > p { margin: 0; color: var(--muted); font-size: 12px; }
+
+.exception-register-summary { display: flex; flex-wrap: wrap; gap: 8px 20px; font-size: 12px; }
+.exception-register-summary > span { flex-basis: 100%; color: var(--muted); }
+
+.exception-register-scroll { overflow: auto; padding: 16px 18px; }
+.exception-register-scroll h3:not(:first-child) { margin-top: 20px; }
+.exception-register-table-scroll { overflow-x: auto; margin-top: 10px; }
+.exception-register-table { border-collapse: collapse; min-width: 1000px; width: 100%; font-size: 12px; }
+.exception-register-table th,
+.exception-register-table td {
+  border: 1px solid var(--border);
+  padding: 7px;
+  text-align: left;
+  vertical-align: top;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.exception-register-table thead th { background: var(--canvas); position: sticky; top: 0; }
+.exception-register-table tbody th { font-weight: 600; }
+
+.exception-register-actions {
+  border-top: 1px solid var(--border);
+  border-bottom: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.exception-register-actions p { margin: 0 auto 0 0; flex: 1 1 300px; font-size: 12px; }
+.exception-register-workspace button { min-height: 44px; min-width: 44px; }
+
+@media (pointer: coarse) {
+  .exception-register-table th,
+  .exception-register-table td { padding: 10px; }
+  .exception-register-workspace button { min-height: 44px; }
+}
+
 .review-resolved {
   margin-top: var(--md);
   border-top: 1px solid var(--border);

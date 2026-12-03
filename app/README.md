@@ -812,6 +812,19 @@ than leaving those pages pointing at something that no longer exists.
 
 ## Review Center
 
+Choose **Preview internal workbook…** to review the saved footing findings and
+their follow-ups before writing a separate Excel workbook. Each finding and
+response carries the same exception ID. The workbook distinguishes a current
+physical page from a former page and keeps the finding open after review,
+follow-up or page removal. A saved blank page label has its own label state.
+Reviewer names and follow-up text are included, so the workbook is for the
+engagement team. The recipient PDF workflow stays separate.
+
+Agents can preview the same rows with `binder_exception_register_preview`.
+For a standalone session, pass its `previewId` and a new approved `.xlsx`
+path to `binder_export_exception_register`. The workbook stores findings as
+literal text and opens in spreadsheet readers without macros.
+
 The status bar always names how many pages have open review work. Clicking it
 opens one reviewer pass with three views, all derived from the saved session:
 

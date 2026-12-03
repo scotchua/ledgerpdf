@@ -353,9 +353,8 @@ function plural(n: number, one: string, many = `${one}s`): string {
   return `${n} ${n === 1 ? one : many}`
 }
 
-export function reviewSnapshot(session: Session): ReviewSnapshot {
-  const pages = reviewPages(session)
-  const exceptions: ReviewFootingException[] = footingExceptions(session).map((item) => {
+export function reviewFootingExceptions(session: Session): ReviewFootingException[] {
+  return footingExceptions(session).map((item) => {
     const index = item.removedPage ? -1 : session.pages.findIndex((page) => page.id === item.page)
     const page = session.pages[index]
     return {
@@ -365,6 +364,11 @@ export function reviewSnapshot(session: Session): ReviewSnapshot {
     }
   }).sort((a, b) => (a.pageNumber ?? Number.MAX_SAFE_INTEGER) - (b.pageNumber ?? Number.MAX_SAFE_INTEGER) ||
     a.created.localeCompare(b.created) || a.id.localeCompare(b.id))
+}
+
+export function reviewSnapshot(session: Session): ReviewSnapshot {
+  const pages = reviewPages(session)
+  const exceptions = reviewFootingExceptions(session)
   const sources = sourceCoverage(session)
   const connectors = connectorIssues(session)
   const stale = coverIsStale(session)

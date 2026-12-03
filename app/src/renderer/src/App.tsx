@@ -4,6 +4,9 @@ import { BookmarkPanel } from './components/BookmarkPanel'
 import { applyRepagination, createRepaginationTemplate, parseRepaginationTemplate,
   type RepaginationPreview, type RepaginationTemplate } from './repagination'
 import { ReviewCenter, type ReviewTab } from './components/ReviewCenter'
+import { ExceptionRegisterWorkspace } from './components/ExceptionRegisterWorkspace'
+import { exceptionRegister } from './exception-register'
+import { parseRegister, type ExceptionRegister } from '../../shared/exception-register'
 import { BinderFindPanel } from './components/BinderFindPanel'
 import { EditCopyWorkspace } from './components/EditCopyWorkspace'
 import { ComparePagesWorkspace } from './components/ComparePagesWorkspace'
@@ -311,6 +314,10 @@ export default function App(): React.JSX.Element {
   const [shapeColor, setShapeColor] = useState<ShapeColor>('red')
   const [selectedShapeId, setSelectedShapeId] = useState<string | null>(null)
   const [reviewOpen, setReviewOpen] = useState(false)
+  const [registerSnapshot, setRegisterSnapshot] = useState<{
+    plan: ExceptionRegister; key: string; revision: number; documentId: string
+  } | null>(null)
+  const [registerOpenError, setRegisterOpenError] = useState('')
   const [touchOutlineOpen, setTouchOutlineOpen] = useState(false)
   const [touchPagesOpen, setTouchPagesOpen] = useState(false)
   const [touchToolsOpen, setTouchToolsOpen] = useState(false)
@@ -2998,6 +3005,7 @@ export default function App(): React.JSX.Element {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
+      if (registerSnapshot) return
       if (editCopyOpen || compareOpen || formCopyOpen || extractOpen || grandTotalOpen) return
       const shortcut = e.metaKey || e.ctrlKey
       if (shortcut && e.shiftKey && e.key.toLowerCase() === 'u') {
@@ -3185,6 +3193,7 @@ export default function App(): React.JSX.Element {
     selectedShapeId,
     initialsPrompt,
     reviewOpen,
+    registerSnapshot,
     sendPreflightOpen,
     agentPanelOpen,
     editCopyOpen,
@@ -3840,10 +3849,48 @@ export default function App(): React.JSX.Element {
           onResolveHandoff={(id) => apply(resolveHandoffItem(session, id, reviewerInitials), 'Compilation item resolved by reviewer.')}
           filingSections={filingSections(session)}
           reviewerInitials={reviewerInitials}
+          registerError={registerOpenError}
+          onOpenRegister={() => {
+            try {
+              const current = liveRefs.current
+              const plan = parseRegister(exceptionRegister(current.session))
+              setRegisterOpenError('')
+              setRegisterSnapshot({ plan, key: JSON.stringify(plan),
+                revision: current.revision, documentId: current.documentId })
+              setReviewOpen(false)
+            } catch (error) {
+              const reason = error instanceof Error ? error.message : 'Could not prepare the internal register.'
+              setRegisterOpenError(reason)
+              setStatus(reason)
+            }
+          }}
           onRecordFiling={(inputIndex, sectionId, reason, by) => {
             const result = recordReviewerFiling(session, inputIndex, sectionId, reason, by)
             if ('error' in result) return setStatus(result.error)
             apply(result.session, 'Filing decision recorded. The document-quality issue remains open; review the cover before saving.')
+          }}
+        />
+      )}
+
+      {registerSnapshot && (
+        <ExceptionRegisterWorkspace
+          plan={registerSnapshot.plan}
+          isCurrent={() => {
+            const current = liveRefs.current
+            if (current.documentId !== registerSnapshot.documentId ||
+                current.revision !== registerSnapshot.revision) return false
+            try { return JSON.stringify(exceptionRegister(current.session)) === registerSnapshot.key }
+            catch { return false }
+          }}
+          onClose={() => {
+            const sameDocument = liveRefs.current.documentId === registerSnapshot.documentId
+            setRegisterSnapshot(null)
+            if (sameDocument) setReviewOpen(true)
+          }}
+          onSaved={(output, warning) => {
+            setStatus(`Internal exception workbook saved to ${output}.${warning ? ` ${warning}` : ''}`)
+            setRegisterSnapshot(null)
+            if (liveRefs.current.documentId === registerSnapshot.documentId) setReviewOpen(true)
           }}
         />
       )}

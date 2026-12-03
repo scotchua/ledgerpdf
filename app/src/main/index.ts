@@ -45,6 +45,7 @@ import { argvOpenTarget } from '../shared/argv-open'
 import { acquireBinderLock, type BinderLease } from '../shared/binder-lock'
 import { authorizeBinderFindSource, findBinderBatch } from './binder-find'
 import { registerEditCopyIpc } from './edit-copy'
+import { registerExceptionWorkbookIpc } from './exception-register'
 import { registerFormCopyIpc } from './form-copy'
 import { registerExtractPagesIpc } from './extract-pages'
 import { registerComparePagesIpc } from './compare-pages'
@@ -953,6 +954,7 @@ function registerIpc(): void {
   }
 
   registerEditCopyIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, defaultDir: defaultSaveDir, hiddenDevTest: isDev && backgroundTest })
+  registerExceptionWorkbookIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, defaultDir: defaultSaveDir, hiddenDevTest: isDev && backgroundTest })
   registerFormCopyIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest })
   registerExtractPagesIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog,
     hiddenDevTest: isDev && backgroundTest,
