@@ -43,6 +43,8 @@ import type { StampLibrary } from '../shared/stamp-library'
 import { checkGraphicAsset, type GraphicAsset } from '../shared/graphic-stamps'
 import { argvOpenTarget } from '../shared/argv-open'
 import { acquireBinderLock, type BinderLease } from '../shared/binder-lock'
+import { authorizeBinderFindSource, findBinderBatch } from './binder-find'
+import { DOC_EXTS, IMAGE_EXTS, SHEET_EXTS, SOURCE_EXTS, isSourcePath } from '../shared/source-types'
 import {
   RENDERER_ENTRY_URL,
   RENDERER_SCHEME,
@@ -282,6 +284,22 @@ function appIconPath(): string | null {
 
 /** Files the user explicitly opened. Gate for every read/probe. */
 const allowedInputs = new Set<string>()
+/** Canonical identity at a person-initiated open; live agent grants never enter this map. */
+const openedInputCanonical = new Map<string, string>()
+/** Exact files in the last accepted live push, distinct from dialog grants. */
+const agentSessionCanonical = new Map<string, string>()
+function authorizeOpenedInput(p: string): void {
+  const abs = path.resolve(p)
+  allowedInputs.add(abs)
+  try { openedInputCanonical.set(abs, realpathSync(abs)) } catch { /* a missing legacy source stays unreadable */ }
+}
+
+function openedSearchSource(p: string): string {
+  return authorizeBinderFindSource(p, {
+    allowedInputs, openedInputCanonical, agentSessionCanonical,
+    currentAgentRoots: readAgentRootsSync()
+  })
+}
 /** Paths the user picked in a save dialog. Gate for every write. */
 const allowedOutputs = new Set<string>()
 /** Session paths chosen in a save/open dialog. Existing saves must stay here. */
@@ -322,6 +340,7 @@ async function releaseBinder(binder: string, preserveAutosave = false): Promise<
   // to release. A trusted-but-compromised renderer must not turn this into a
   // generic "delete the recovery-shaped sibling of any path" capability.
   if (!openWorkingCopies.has(absolute) && !binderLocks.has(absolute)) return
+  agentSessionCanonical.clear()
   const working = openWorkingCopies.get(absolute)
   openWorkingCopies.delete(absolute)
   await Promise.all([
@@ -409,23 +428,6 @@ async function verifyCanonicalGraphicStamp(raw: GraphicAsset): Promise<GraphicAs
     throw new Error('Graphic stamp artwork does not match its saved identity.')
   }
   return asset
-}
-
-/**
- * What may enter a binder. Images become one Letter page each at export — the
- * engine's images.py is the only place that knows how. Keep this list in step
- * with IMAGE_SUFFIXES there.
- */
-const IMAGE_EXTS = ['png', 'jpg', 'jpeg', 'jpe', 'gif', 'bmp', 'tif', 'tiff', 'webp'] as const
-/** Excel IS the workpaper format — see engine/sheets.py for what it becomes. */
-const SHEET_EXTS = ['xlsx', 'xlsm', 'csv'] as const
-/** Prose an agent writes — typeset, not dumped. See engine/documents.py. */
-const DOC_EXTS = ['md', 'markdown', 'docx'] as const
-const SOURCE_EXTS = ['pdf', ...SHEET_EXTS, ...DOC_EXTS, ...IMAGE_EXTS] as const
-
-function isSourcePath(p: string): boolean {
-  const ext = path.extname(p).slice(1).toLowerCase()
-  return (SOURCE_EXTS as readonly string[]).includes(ext)
 }
 
 // --------------------------------------------------------------------- IPC
@@ -534,32 +536,44 @@ function askRenderer(
  * deliberately. Same rule the older session-open path already used: opening a
  * session authorizes the files it names, never a path string on its own.
  */
-function authorizeSessionSources(session: unknown): number {
-  if (typeof session !== 'object' || session === null) return 0
+function authorizeSessionSources(session: unknown): Map<string, string> {
+  const admitted = new Map<string, string>()
+  if (typeof session !== 'object' || session === null) return admitted
   const sources = (session as { sources?: unknown }).sources
-  if (!Array.isArray(sources)) return 0
+  if (!Array.isArray(sources)) return admitted
+  const pages = (session as { pages?: unknown }).pages
+  const usedSources = new Set(Array.isArray(pages)
+    ? pages.map((page) => (page as { source?: unknown })?.source).filter((id): id is string => typeof id === 'string')
+    : [])
   const roots = readAgentRootsSync()
-  let added = 0
   const refused: string[] = []
   for (const source of sources) {
+    const sourceId = (source as { id?: unknown })?.id
+    if (typeof sourceId !== 'string' || !usedSources.has(sourceId)) continue
     const candidate = (source as { path?: unknown })?.path
     if (typeof candidate !== 'string' || !isSourcePath(candidate)) continue
     const abs = path.resolve(candidate)
-    if (!existsSync(abs) || allowedInputs.has(abs)) continue
+    if (!existsSync(abs)) continue
     const canonical = realpathSync(abs)
+    const opened = openedInputCanonical.get(abs)
+    if (opened !== undefined) {
+      if (opened !== canonical) throw new Error('The opened source path changed. Reopen the source before continuing.')
+      continue
+    }
     if (!roots.some((root) => isPathInsideRoot(root, canonical))) {
       refused.push(canonical)
       continue
     }
-    allowedInputs.add(canonical)
-    added += 1
+    // Stage exact source identities only. A failed/stale push must not extend
+    // the ordinary renderer read gate or the desktop Find gate.
+    admitted.set(abs, canonical)
   }
   if (refused.length) {
     throw new Error(
       `live agent requested source(s) outside the approved folders: ${refused.join(', ')}`
     )
   }
-  return added
+  return admitted
 }
 
 /** Turn live agent access on or off. Off is the default and the safe state. */
@@ -589,12 +603,17 @@ async function setLiveAccess(on: boolean): Promise<{ on: boolean; socketPath?: s
       },
     push: async (session, focus, expectedRevision) => {
       // Before the renderer is asked to draw it.
-      authorizeSessionSources(session)
+      const admitted = authorizeSessionSources(session)
       const reply = (await askRenderer('push', session, focus, expectedRevision)) as {
         ok?: boolean
         error?: string
       }
       if (reply?.ok !== true) throw new Error(reply?.error ?? 'the binder rejected the change')
+      // Keep the pre-existing renderer gate canonical. Commit only after the
+      // renderer accepted this exact session; Find separately tracks its files.
+      for (const canonical of admitted.values()) allowedInputs.add(canonical)
+      agentSessionCanonical.clear()
+      for (const [file, canonical] of admitted) agentSessionCanonical.set(file, canonical)
     }
   })
   return announce({ on: true, socketPath: started.socketPath })
@@ -628,7 +647,7 @@ async function openBinderAt(target: string): Promise<unknown> {
         for (const source of sources) {
           const candidate = (source as { path?: unknown })?.path
           if (typeof candidate === 'string' && isSourcePath(candidate)) {
-            allowedInputs.add(path.resolve(candidate))
+            authorizeOpenedInput(candidate)
           }
         }
       }
@@ -636,7 +655,7 @@ async function openBinderAt(target: string): Promise<unknown> {
     }
 
     // ---- a binder
-    allowedInputs.add(target)
+    authorizeOpenedInput(target)
     // Saving writes back over this same file, so it is an authorized output too.
     allowedOutputs.add(target)
 
@@ -702,7 +721,7 @@ async function openBinderAt(target: string): Promise<unknown> {
       return { kind: 'error' as const, path: target, error: (cleaned as EngineErr).error }
     }
     await hideFromUser(working)
-    allowedInputs.add(working)
+    authorizeOpenedInput(working)
     openWorkingCopies.set(target, working)
     void rememberBinder(app.getPath('userData'), target).catch(() => {})
 
@@ -801,7 +820,7 @@ function registerIpc(): void {
       ]
     })
     if (res.canceled) return []
-    for (const p of res.filePaths) allowedInputs.add(path.resolve(p))
+    for (const p of res.filePaths) authorizeOpenedInput(p)
     return res.filePaths
   })
 
@@ -813,7 +832,7 @@ function registerIpc(): void {
     for (const p of paths) {
       if (typeof p === 'string' && isSourcePath(p) && existsSync(path.resolve(p))) {
         const abs = path.resolve(p)
-        allowedInputs.add(abs)
+        authorizeOpenedInput(abs)
         ok.push(abs)
       }
     }
@@ -864,6 +883,13 @@ function registerIpc(): void {
       throw new Error('refused: source file changed during extraction')
     }
     return text
+  })
+
+  ipcMain.handle('binder:findBatch', async (event, request: unknown) => {
+    assertTrustedIpc(event)
+    const result = await findBinderBatch(request, { authorizePath: openedSearchSource, runEngine })
+    assertTrustedIpc(event)
+    return result
   })
 
   /**
@@ -1117,7 +1143,7 @@ function registerIpc(): void {
     //
     // Found by running the feature, not by reading the code: every model check
     // was green because none of them cross this boundary.
-    allowedInputs.add(target)
+    authorizeOpenedInput(target)
     return target
   })
 
@@ -1304,7 +1330,7 @@ function registerIpc(): void {
     if (res.canceled || !res.filePaths[0]) return null
     const target = path.resolve(res.filePaths[0])
     if (!isSourcePath(target)) return null
-    allowedInputs.add(target)
+    authorizeOpenedInput(target)
     return target
   })
 
@@ -1570,7 +1596,7 @@ function createWindow(): void {
         .split(path.delimiter)
         .map((p) => path.resolve(p.trim()))
         .filter(isSourcePath)
-      for (const p of paths) allowedInputs.add(p)
+      for (const p of paths) authorizeOpenedInput(p)
       // Optional: lets the smoke test drive a real export through IPC + the
       // engine without a save dialog. The packaged variant matters more than
       // the dev one — until it existed, no export had ever run through the
@@ -1673,6 +1699,7 @@ function createWindow(): void {
   win.on('closed', () => {
     app.removeListener('before-quit', noteQuit)
     if (liveWindow !== win) return
+    agentSessionCanonical.clear()
     liveWindow = null
     liveWindowReady = false
     liveWindowBlock = null

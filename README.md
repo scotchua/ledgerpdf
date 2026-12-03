@@ -32,6 +32,10 @@ tapes that show their addends, and link a figure to the page that supports it.
 - **Whole-cent arithmetic.** Calculator tapes never touch floating point, and
   anything ambiguous is refused rather than assumed. A figure guessed wrong
   agrees confidently, which is worse than no figure at all.
+- **Find a figure in the binder.** Press Cmd+F on Mac, Ctrl+F on Windows or
+  Linux, or tap **Find**. Search for an amount or a phrase on one printed row.
+  Select a result to highlight its exact position. Turn on OCR to include
+  scanned PDFs and imported receipt photos. Search works with agent access turned off.
 - **Agents work in the same binder.** Not a chat box bolted onto a GUI — an MCP
   server exposing the same model the UI drives, so an agent reads pages, finds a
   figure by name, and marks the binder you have open. Everything it does is

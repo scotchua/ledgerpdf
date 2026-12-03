@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { StampLibrary } from '../shared/stamp-library'
 import type { GraphicAsset } from '../shared/graphic-stamps'
+import type { BinderFindBatchRequest, BinderFindBatchResult } from '../shared/binder-find'
 
 /**
  * The entire surface the renderer gets. Everything is an explicit,
@@ -31,6 +32,10 @@ const api = {
   /** Positional words on one explicitly opened source page. */
   pageWords: (filePath: string, sourceIndex: number, expectedSha256: string): Promise<{ ok: boolean; text?: unknown; error?: string }> =>
     ipcRenderer.invoke('engine:pageWords', filePath, sourceIndex, expectedSha256),
+
+  /** Search at most 16 pages of one source opened by the person. */
+  findBinderBatch: (request: BinderFindBatchRequest): Promise<BinderFindBatchResult> =>
+    ipcRenderer.invoke('binder:findBatch', request),
 
   chooseBinderOutput: (suggested: string): Promise<string | null> =>
     ipcRenderer.invoke('dialog:saveBinderAs', suggested),

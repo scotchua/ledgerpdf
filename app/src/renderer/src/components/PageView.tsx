@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { MarkLocation } from '../mark-navigation'
 import { markRevealTarget } from '../mark-navigation'
+import type { BinderFindHit } from '../useBinderFind'
 import {
   formatBinderPageLabel,
   marksOnPage,
@@ -103,6 +104,8 @@ export function PageView({
   session,
   sourceHighlight,
   sourceJumpSeq,
+  findHighlight,
+  findJumpSeq,
   backToTapeSeq,
   markReveal,
   page,
@@ -136,6 +139,8 @@ export function PageView({
   session: Session
   sourceHighlight: TapeSource | null
   sourceJumpSeq: number
+  findHighlight: BinderFindHit | null
+  findJumpSeq: number
   backToTapeSeq: number
   markReveal: { location: MarkLocation; seq: number } | null
   page: BinderPage | null
@@ -182,6 +187,7 @@ export function PageView({
   const settleTimer = useRef(0)
   const consumedMarkReveal = useRef<number | null>(null)
   const consumedSourceJump = useRef<number | null>(null)
+  const consumedFindJump = useRef<{ seq: number; geometry: string } | null>(null)
   const consumedBackToTape = useRef(backToTapeSeq)
 
   const pages = session.pages
@@ -278,7 +284,7 @@ export function PageView({
   // made following an agent look intermittent: it was not the follow failing,
   // it was the scroll never happening and the page tracker overwriting it.
   useLayoutEffect(() => {
-    if (sourceHighlight) return
+    if (sourceHighlight || findHighlight) return
     const el = scroller.current
     const top = tops[pageIndex]
     if (!el || top === undefined) return
@@ -302,7 +308,7 @@ export function PageView({
     // `topsKey` rather than `tops` on purpose — it is the same geometry by
     // value, and the array's identity changes every render. Keep it that way if
     // a dependency linter is ever added here.
-  }, [pageIndex, topsKey, sourceHighlight])
+  }, [pageIndex, topsKey, sourceHighlight, findHighlight])
 
   /** Figure jumps target the ink in both axes, including on rotated pages. */
   useLayoutEffect(() => {
@@ -337,6 +343,41 @@ export function PageView({
     }, 1200)
     requestAnimationFrame(() => el.querySelector<HTMLElement>('[data-source-highlight="true"]')?.focus({ preventScroll: true }))
   }, [sourceHighlight, sourceJumpSeq, page?.id, topsKey])
+
+  /** Find marks are transient and get their own two-axis landing request. */
+  const findGeometryKey = `${topsKey}:${box.w}:${box.h}:${effective}`
+  useLayoutEffect(() => {
+    if (!findHighlight) return
+    const el = scroller.current
+    if (!el || page?.id !== findHighlight.pageId ||
+      (consumedFindJump.current?.seq === findJumpSeq && consumedFindJump.current.geometry === findGeometryKey)) return
+    const slot = Array.from(el.querySelectorAll<HTMLElement>('.page-slot'))
+      .find((item) => item.dataset.pageId === findHighlight.pageId)
+    if (!slot) return
+    const slotRect = slot.getBoundingClientRect()
+    const scrollerRect = el.getBoundingClientRect()
+    const target = markRevealTarget({
+      pageTop: el.scrollTop + slotRect.top - scrollerRect.top,
+      pageHeight: slotRect.height,
+      pageLeft: el.scrollLeft + slotRect.left - scrollerRect.left,
+      pageWidth: slotRect.width,
+      nx: (findHighlight.rect[0] + findHighlight.rect[2]) / 2,
+      ny: (findHighlight.rect[1] + findHighlight.rect[3]) / 2,
+      viewportWidth: el.clientWidth, viewportHeight: el.clientHeight,
+      contentWidth: el.scrollWidth, contentHeight: el.scrollHeight
+    })
+    consumedFindJump.current = { seq: findJumpSeq, geometry: findGeometryKey }
+    programmatic.current = true
+    programmaticTarget.current = target.top
+    el.scrollTo({ ...target, behavior: 'auto' })
+    setScrollTop(target.top)
+    if (settleTimer.current) window.clearTimeout(settleTimer.current)
+    settleTimer.current = window.setTimeout(() => {
+      programmatic.current = false
+      programmaticTarget.current = null
+      settleTimer.current = 0
+    }, 1200)
+  }, [findHighlight, findJumpSeq, page?.id, findGeometryKey])
 
   /** Only the explicit Back command restores tape context. Other clears leave the viewport alone. */
   useLayoutEffect(() => {
@@ -596,6 +637,14 @@ export function PageView({
                               style={{ left: `${sourceHighlight.rect[0] * 100}%`, top: `${sourceHighlight.rect[1] * 100}%`,
                                 width: `${(sourceHighlight.rect[2] - sourceHighlight.rect[0]) * 100}%`,
                                 height: `${(sourceHighlight.rect[3] - sourceHighlight.rect[1]) * 100}%` }} />
+                          )}
+                          {findHighlight?.pageId === p.id && (
+                            <div className="binder-find-highlight" data-find-highlight="true"
+                              data-find-label={findHighlight.row || findHighlight.text} tabIndex={-1}
+                              role="note" aria-label={`Find result: ${findHighlight.row || findHighlight.text}`}
+                              style={{ left: `${findHighlight.rect[0] * 100}%`, top: `${findHighlight.rect[1] * 100}%`,
+                                width: `${(findHighlight.rect[2] - findHighlight.rect[0]) * 100}%`,
+                                height: `${(findHighlight.rect[3] - findHighlight.rect[1]) * 100}%` }} />
                           )}
                         </div>
                       ) : (

@@ -49,6 +49,7 @@ import path from 'node:path'
 import { isPathInsideRoot, readAgentRootsSync } from '../shared/agent-roots'
 import { z } from 'zod'
 import { runEngine } from './engine'
+import { matchingWords, readTextWindow, type BinderFindWord, type BinderFindWirePage } from '../shared/binder-find'
 import { besideText } from './mark-position'
 import { recordFiling, routeUnfiled } from './filing'
 import { workingCopyPathFor } from '../main/persistence'
@@ -1718,18 +1719,7 @@ registerTool(
 
 // ------------------------------------------------------------------- text
 
-interface Word {
-  t: string
-  row?: string
-  nx: number
-  ny: number
-  box: [number, number, number, number]
-  /** Native text only: page-local row and reading order from source-space grouping. */
-  r?: number
-  ro?: number
-  /** Present only for OCR: 0-100. A guess, and labelled as one. */
-  conf?: number
-}
+type Word = BinderFindWord
 
 /** Identify a particular printed occurrence, including the current source revision and display geometry. */
 function occurrenceId(page: BinderPage, word: Word): string {
@@ -1801,16 +1791,7 @@ type PageTextResult = {
   engine?: string
   error?: string
 }
-type TextWirePage = {
-  index: number
-  text: string
-  has_text: boolean
-  words_truncated?: boolean
-  source?: string
-  words?: Word[]
-  ocr_error?: string
-  ocr_engine?: string
-}
+type TextWirePage = BinderFindWirePage
 
 async function pageText(page: TextPageRef, useOcr = false): Promise<PageTextResult> {
   return (await pageTexts([page], useOcr))[0]
@@ -1876,27 +1857,7 @@ async function pageTexts(pages: TextPageRef[], useOcr = false): Promise<PageText
       if (!res.ok) throw new Error(String(res.error))
       return (res.text as { pages: TextWirePage[] }).pages
     }
-    const wirePages = await read(indices, useOcr && indices.length === 1)
-    const byIndex = new Map(wirePages.map((wire) => [wire.index, wire]))
-    // Older single-page responders omitted the index. A singleton has only
-    // one possible destination. Never guess a position in a multi-page batch.
-    if (indices.length === 1 && wirePages.length === 1 && wirePages[0].index === undefined) {
-      byIndex.set(indices[0], wirePages[0])
-    }
-    if (indices.some(index => !byIndex.has(index))) {
-      throw new Error('A requested source page is unavailable. Check whether the document changed after import.')
-    }
-    if (indices.length > 1) {
-      for (const index of indices) {
-        const batched = byIndex.get(index)
-        if (!batched?.words_truncated && !(useOcr && !batched?.has_text)) continue
-        // A preceding page may have spent the 20k-word batch budget. Retry
-        // this page alone. A real scan is also OCR'd alone so a single batch
-        // cannot accumulate unbounded OCR output inside the Python process.
-        const single = await read([index])
-        if (single[0]) byIndex.set(index, single[0])
-      }
-    }
+    const byIndex = await readTextWindow(indices, useOcr, (wanted, withOcr) => read(wanted, withOcr))
     for (const { page, at } of group.members) results[at] = pageTextResult(page, byIndex.get(page.index))
   }
   return results
@@ -2982,72 +2943,6 @@ registerTool(
   }
 )
 
-/** Locate a phrase within one printed row, preserving a single-word hit's old shape. */
-function phraseWords(words: Word[], text: string, needle: string, vertical: boolean): Word[] {
-  const lines = text.split(/\r?\n/).map((line) => line.replace(/\s+/g, ' ').trim().toLowerCase())
-  const firstToken = needle.split(' ')[0]
-  const maxWords = Math.min(64, needle.split(' ').length + 5)
-  const hits: Word[] = []
-  const hasNativeRows = words.every((word) => Number.isInteger(word.r) && Number.isInteger(word.ro))
-  const rows = new Map<number, Word[]>()
-  if (hasNativeRows) {
-    for (const word of words) {
-      const row = word.r!
-      if (!rows.has(row)) rows.set(row, [])
-      rows.get(row)!.push(word)
-    }
-  }
-  // Native rows are authoritative even for /Rotate pages and PDF drawing ops
-  // emitted out of order. OCR has no row ids, so retain a conservative check
-  // against the OCR line text and the candidate words' displayed geometry.
-  const candidates = hasNativeRows
-    ? [...rows.entries()].sort(([a], [b]) => a - b).map(([, row]) => row.sort((a, b) => a.ro! - b.ro!))
-    : [words]
-  for (const row of candidates) for (let i = 0; i < row.length; i++) {
-    if (!row[i].t.toLowerCase().includes(firstToken)) continue
-    let phrase = ''
-    for (let j = i; j < row.length && j < i + maxWords; j++) {
-      phrase += (j === i ? '' : ' ') + row[j].t
-      if (phrase.length > 256) break
-      const matchAt = phrase.toLowerCase().indexOf(needle)
-      if (matchAt < 0) continue
-      // The query must begin in this candidate word. Otherwise an earlier
-      // occurrence of its first token can make a much wider false hit.
-      if (matchAt >= row[i].t.length) continue
-      const matched = row.slice(i, j + 1)
-      if (!hasNativeRows) {
-        if (!lines.some((line) => line.includes(phrase.toLowerCase()))) break
-        const sameRow = matched.every((word) => {
-          const first = matched[0].box
-          const current = word.box
-          const firstCross = vertical ? (first[0] + first[2]) / 2 : (first[1] + first[3]) / 2
-          const currentCross = vertical ? (current[0] + current[2]) / 2 : (current[1] + current[3]) / 2
-          const firstHeight = vertical ? first[2] - first[0] : first[3] - first[1]
-          const currentHeight = vertical ? current[2] - current[0] : current[3] - current[1]
-          return Math.abs(currentCross - firstCross) <= 0.6 * Math.max(firstHeight, currentHeight)
-        })
-        if (!sameRow) break
-      }
-      const box: Word['box'] = [
-        Math.min(...matched.map((word) => word.box[0])),
-        Math.min(...matched.map((word) => word.box[1])),
-        Math.max(...matched.map((word) => word.box[2])),
-        Math.max(...matched.map((word) => word.box[3]))
-      ]
-      const confidence = matched.map((word) => word.conf).filter((value): value is number => value !== undefined)
-      hits.push({
-        t: phrase,
-        nx: Number(((box[0] + box[2]) / 2).toFixed(5)),
-        ny: Number(((box[1] + box[3]) / 2).toFixed(5)),
-        box,
-        ...(confidence.length ? { conf: Math.min(...confidence) } : {})
-      })
-      break
-    }
-  }
-  return hits
-}
-
 registerTool(
   'binder_find',
   {
@@ -3099,9 +2994,7 @@ registerTool(
             skipped.push(page.id)
             continue
           }
-          const matched = needle.includes(' ')
-            ? phraseWords(got.words, got.text, needle, page.rotate % 180 !== 0)
-            : got.words.filter((word) => word.t.toLowerCase().includes(needle))
+          const matched = matchingWords(got.words, got.text, needle, page.rotate % 180 !== 0)
           for (const w of matched) {
             // OCR remains a machine reading and can never issue a linked
             // evidence occurrence, even though it now carries row positions.

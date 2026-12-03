@@ -3,6 +3,8 @@ import { BookmarkPanel } from './components/BookmarkPanel'
 import { applyRepagination, createRepaginationTemplate, parseRepaginationTemplate,
   type RepaginationPreview, type RepaginationTemplate } from './repagination'
 import { ReviewCenter, type ReviewTab } from './components/ReviewCenter'
+import { BinderFindPanel } from './components/BinderFindPanel'
+import { binderFindHitKey, useBinderFind, type BinderFindHit } from './useBinderFind'
 import { resolveHandoffItem } from './handoff'
 import { filingSections, recordReviewerFiling } from './review-filing'
 import { SendOutPreflight } from './components/SendOutPreflight'
@@ -173,6 +175,8 @@ export default function App(): React.JSX.Element {
   const [binderPath, setBinderPath] = useState<string | null>(null)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [currentId, setCurrentId] = useState<string | null>(null)
+  const currentIdRef = useRef(currentId)
+  currentIdRef.current = currentId
   const [status, setStatus] = useState('Add PDFs or images to start a binder.')
   const [busy, setBusy] = useState(false)
   const [pageCounts, setPageCounts] = useState(true)
@@ -246,6 +250,25 @@ export default function App(): React.JSX.Element {
   const [sourceJumpSeq, setSourceJumpSeq] = useState(0)
   const sourceJumpRequest = useRef(0)
   const [backToTapeSeq, setBackToTapeSeq] = useState(0)
+  const [findOpen, setFindOpen] = useState(false)
+  const [findQuery, setFindQuery] = useState('')
+  const [findOcr, setFindOcr] = useState(false)
+  const [findFocusSeq, setFindFocusSeq] = useState(0)
+  const [findInvalidated, setFindInvalidated] = useState(false)
+  const [findChecking, setFindChecking] = useState(false)
+  const [findSelectedKey, setFindSelectedKey] = useState<string | null>(null)
+  const [findHighlight, setFindHighlight] = useState<{ hit: BinderFindHit; contextKey: string } | null>(null)
+  const [findJumpSeq, setFindJumpSeq] = useState(0)
+  const findValidationSeq = useRef(0)
+  const findReturnFocus = useRef<HTMLElement | null>(null)
+  const cancelFindSelection = useCallback(() => {
+    // Navigation is an explicit choice. An older single-page validation must
+    // never arrive later and replace its page or selected figure.
+    findValidationSeq.current += 1
+    setFindChecking(false)
+    setFindSelectedKey(null)
+    setFindHighlight(null)
+  }, [])
   const showTapeSource = useCallback((target: TapeSource) => {
     // Keep every non-null highlight paired with a fresh navigation request.
     setSourceHighlight(target)
@@ -331,6 +354,21 @@ export default function App(): React.JSX.Element {
    * when the person actually replaces the binder.
    */
   const liveDocumentId = useRef(crypto.randomUUID())
+  const { state: findState, searchable: findSearchable, unsearchable: findUnsearchable,
+    imageNeedsOcr: findImageNeedsOcr, snapshotKey: findSnapshotKey, stop: stopFind } = useBinderFind(session, binderPath, liveDocumentId.current,
+    findOpen && !findInvalidated, findQuery, findOcr)
+  const findContextKey = `${findSnapshotKey}\u0000${findQuery.trim()}\u0000${findOcr}\u0000${findOpen}\u0000${findInvalidated}`
+  const latestFindContext = useRef(findContextKey)
+  latestFindContext.current = findContextKey
+  const displayedFindHighlight = findOpen && !findInvalidated && findHighlight?.contextKey === findContextKey &&
+    findHighlight.hit.pageId === currentId && findState.hits.some((hit) => binderFindHitKey(hit) === binderFindHitKey(findHighlight.hit))
+      ? findHighlight.hit : null
+  useEffect(() => {
+    findValidationSeq.current += 1
+    setFindChecking(false)
+    setFindSelectedKey(null)
+    setFindHighlight(null)
+  }, [findSnapshotKey, findQuery, findOcr, findOpen, findInvalidated])
   const liveRevisionSession = useRef(serializedSession)
   if (liveRevisionSession.current !== serializedSession) {
     liveRevisionSession.current = serializedSession
@@ -590,6 +628,7 @@ export default function App(): React.JSX.Element {
       ) {
         if (import.meta.env.DEV) console.info(`[live-follow] following ${req.focus}`)
         navIntent.current = req.focus
+        cancelFindSelection()
         setCurrentId(req.focus)
       } else if (req.focus) {
         if (import.meta.env.DEV) {
@@ -627,12 +666,13 @@ export default function App(): React.JSX.Element {
         )
         return
       }
+      cancelFindSelection()
       setCurrentId(target.id)
       setSelectedMarkId(null)
       setSelectedShapeId(null)
       setStatus(`Followed a link to binder page ${session.pages.indexOf(target) + 1}.`)
     },
-    [session]
+    [session, cancelFindSelection]
   )
 
   /**
@@ -641,11 +681,17 @@ export default function App(): React.JSX.Element {
    * `lastUserInput` was just bumped and the pin — if any — clears here at once.
    */
   const onScrolledToPage = useCallback((id: string) => {
+    // Same-page panning and zooming do not choose a different Find target.
+    if (id === currentIdRef.current) {
+      if (navIntent.current === id) navIntent.current = null
+      return
+    }
     const pinned = navIntent.current
     if (pinned && id !== pinned && Date.now() - lastUserInput.current > FOLLOW_IDLE_MS) return
     navIntent.current = null
+    cancelFindSelection()
     setCurrentId(id)
-  }, [])
+  }, [cancelFindSelection])
 
   // ------------------------------------------------------------------ import
 
@@ -681,6 +727,7 @@ export default function App(): React.JSX.Element {
           // The closure-based preview serves only the return value and the
           // first-page fallback; the committed state above is the truth.
           preview = probes.reduce(addSource, session)
+          cancelFindSelection()
           setCurrentId((cur) => cur ?? preview!.pages[0]?.id ?? null)
         }
         // Failures first: not adding a file at all is the bigger news.
@@ -691,7 +738,7 @@ export default function App(): React.JSX.Element {
         setBusy(false)
       }
     },
-    [session, applyWith]
+    [session, applyWith, cancelFindSelection]
   )
 
   const addViaDialog = useCallback(async () => {
@@ -745,11 +792,12 @@ export default function App(): React.JSX.Element {
           ? `Legend page rebuilt at the front — ${legendEntries(session).length} tickmark(s).`
           : `Legend page added at the front — ${legendEntries(session).length} tickmark(s). Drag it anywhere you like.`
       )
+      cancelFindSelection()
       setCurrentId(null)
     } finally {
       setBusy(false)
     }
-  }, [session, applyWith])
+  }, [session, applyWith, cancelFindSelection])
 
   // ------------------------------------------------------------- page actions
 
@@ -776,11 +824,12 @@ export default function App(): React.JSX.Element {
     apply(next, `Deleted ${ids.length} page(s). ${MOD}Z to undo.`)
     setSelected(new Set())
     setActiveTapeId(null)
+    cancelFindSelection()
     setCurrentId(next.pages[Math.min(firstIdx, next.pages.length - 1)]?.id ?? null)
     for (const s of session.sources) {
       if (!next.sources.some((n) => n.id === s.id)) forgetDoc(s.id)
     }
-  }, [targetIds, session, pages, apply])
+  }, [targetIds, session, pages, apply, cancelFindSelection])
 
   const nudge = useCallback(
     (dir: -1 | 1) => {
@@ -796,6 +845,7 @@ export default function App(): React.JSX.Element {
 
   const select = useCallback(
     (id: string, mode: 'single' | 'toggle' | 'range') => {
+      cancelFindSelection()
       setCurrentId(id)
       setSelected((prev) => {
         if (mode === 'toggle') {
@@ -814,7 +864,7 @@ export default function App(): React.JSX.Element {
         return new Set([id])
       })
     },
-    [currentId, pages]
+    [currentId, pages, cancelFindSelection]
   )
 
   const currentIndex = useMemo(
@@ -828,6 +878,7 @@ export default function App(): React.JSX.Element {
       if (!pages.length) return
       const target = pages[Math.min(pages.length - 1, Math.max(0, index))]
       if (!target) return
+      cancelFindSelection()
       setCurrentId(target.id)
       setSourceHighlight(null)
       setSelected(new Set([target.id]))
@@ -835,8 +886,96 @@ export default function App(): React.JSX.Element {
       setSelectedShapeId(null)
       setActiveTapeId(null)
     },
-    [pages]
+    [pages, cancelFindSelection]
   )
+
+  const openFind = useCallback(() => {
+    if (!session.pages.length || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+    if (!findOpen) findReturnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    setReviewOpen(false)
+    setTouchToolsOpen(false)
+    setTouchOutlineOpen(false)
+    setTouchPagesOpen(false)
+    setFindOpen(true)
+    setFindFocusSeq((number) => number + 1)
+  }, [findOpen, session.pages.length, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
+
+  const closeFind = useCallback(() => {
+    findValidationSeq.current += 1
+    setFindOpen(false)
+    setFindHighlight(null)
+    setFindSelectedKey(null)
+    setFindChecking(false)
+    setFindInvalidated(false)
+    const restore = findReturnFocus.current
+    requestAnimationFrame(() => {
+      if (restore?.isConnected && restore !== document.body) restore.focus()
+      else document.querySelector<HTMLInputElement>('.pagenum')?.focus()
+    })
+  }, [])
+
+  const changeFindQuery = useCallback((value: string) => {
+    findValidationSeq.current += 1
+    setFindQuery(value)
+    setFindInvalidated(false)
+    setFindHighlight(null)
+    setFindSelectedKey(null)
+  }, [])
+
+  const changeFindOcr = useCallback((value: boolean) => {
+    findValidationSeq.current += 1
+    setFindOcr(value)
+    setFindInvalidated(false)
+    setFindHighlight(null)
+    setFindSelectedKey(null)
+  }, [])
+
+  const activateFindHit = useCallback(async (hit: BinderFindHit) => {
+    const key = binderFindHitKey(hit)
+    if (!findOpen || findInvalidated || !findState.hits.some((item) => binderFindHitKey(item) === key)) return
+    const page = session.pages.find((item) => item.id === hit.pageId)
+    const source = page ? sourceOf(session, page) : undefined
+    const request = ++findValidationSeq.current
+    const context = findContextKey
+    setFindChecking(true)
+    try {
+      if (!page || !source?.fingerprint?.sha256 || !source.path || (source.kind === 'image' && !findOcr))
+        throw new Error('Source unavailable')
+      const reply = await window.wpt.findBinderBatch({
+        path: source.path, sha256: source.fingerprint.sha256,
+        pages: [{ pageId: page.id, index: page.index, rotate: page.rotate }],
+        query: findQuery.trim(), ocr: findOcr, limit: 200
+      })
+      if (request !== findValidationSeq.current || latestFindContext.current !== context) return
+      if (!reply.hits.some((item) => binderFindHitKey(item) === key)) throw new Error('Match changed')
+      sourceJumpRequest.current += 1
+      setSourceHighlight(null)
+      setCurrentId(page.id)
+      setSelected(new Set([page.id]))
+      setSelectedMarkId(null)
+      setSelectedShapeId(null)
+      setActiveTapeId(null)
+      setFindSelectedKey(key)
+      setFindHighlight({ hit, contextKey: context })
+      setFindJumpSeq((number) => number + 1)
+    } catch {
+      if (request !== findValidationSeq.current || latestFindContext.current !== context) return
+      setFindInvalidated(true)
+      setFindHighlight(null)
+      setFindSelectedKey(null)
+    } finally {
+      if (request === findValidationSeq.current && latestFindContext.current === context) setFindChecking(false)
+    }
+  }, [findOpen, findInvalidated, findState.hits, session, findContextKey, findQuery, findOcr])
+
+  const stepFindHit = useCallback((direction: -1 | 1) => {
+    const hits = findState.hits
+    if (!hits.length) return
+    const current = hits.findIndex((hit) => binderFindHitKey(hit) === findSelectedKey)
+    const next = current < 0 ? (direction === 1 ? 0 : hits.length - 1)
+      : (current + direction + hits.length) % hits.length
+    void activateFindHit(hits[next])
+  }, [findState.hits, findSelectedKey, activateFindHit])
 
   const step = useCallback(
     (dir: -1 | 1) => {
@@ -844,12 +983,13 @@ export default function App(): React.JSX.Element {
       const i = Math.max(0, pages.findIndex((p) => p.id === current?.id))
       const next = pages[Math.min(pages.length - 1, Math.max(0, i + dir))]
       if (next) {
+        cancelFindSelection()
         setCurrentId(next.id)
         setSourceHighlight(null)
         setSelected(new Set([next.id]))
       }
     },
-    [pages, current]
+    [pages, current, cancelFindSelection]
   )
 
   /** Add a bookmark on the current page and drop straight into renaming it. */
@@ -1104,12 +1244,13 @@ export default function App(): React.JSX.Element {
   )
   const navigateMark = useCallback((location: MarkLocation) => {
     // Navigation changes view state only. It must not call apply(), record(), or arm a tool.
+    cancelFindSelection()
     setCurrentId(location.pageId)
     setSourceHighlight(null)
     setSelectedMarkId(location.id)
     setSelectedShapeId(null)
     setMarkReveal((previous) => ({ location, seq: (previous?.seq ?? 0) + 1 }))
-  }, [])
+  }, [cancelFindSelection])
 
   const rememberMarkSize = useCallback((mark: Pick<Mark, 'kind' | 'text'>, value: number) => {
     const key = markSizePreferenceKey(mark)
@@ -1260,6 +1401,7 @@ export default function App(): React.JSX.Element {
   }, [activeTapeId, session, apply])
 
   const jumpTapeSource = useCallback(async (target: TapeSource) => {
+    cancelFindSelection()
     const request = ++sourceJumpRequest.current
     const page = session.pages.find((item) => item.id === target.page)
     const container = page ? sourceOf(session, page) : undefined
@@ -1286,7 +1428,7 @@ export default function App(): React.JSX.Element {
       setSourceHighlight(null)
       setStatus('Printed figure could not be verified. Relink this line to a current source.')
     }
-  }, [session, showTapeSource])
+  }, [session, showTapeSource, cancelFindSelection])
 
   const compareStatedTotal = useCallback((raw: string) => {
     if (!activeTapeId) return
@@ -1666,6 +1808,7 @@ export default function App(): React.JSX.Element {
   /** Load a session into the editor, replacing whatever is open. */
   const adoptSession = useCallback(
     (next: Session, path: string | null, note: string, clean: boolean) => {
+      cancelFindSelection()
       for (const s of next.sources) forgetDoc(s.id)
       liveDocumentId.current = crypto.randomUUID()
       liveRefs.current.documentId = liveDocumentId.current
@@ -1679,7 +1822,7 @@ export default function App(): React.JSX.Element {
       setCurrentId(next.pages[0]?.id ?? null)
       setStatus(note)
     },
-    []
+    [cancelFindSelection]
   )
 
   /**
@@ -2589,6 +2732,15 @@ export default function App(): React.JSX.Element {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
+      const shortcut = e.metaKey || e.ctrlKey
+      if (shortcut && e.key.toLowerCase() === 'f') {
+        // Find is unavailable over a modal, including the brief interval
+        // before that dialog has moved focus to its own controls.
+        if (initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+        e.preventDefault()
+        openFind()
+        return
+      }
       // While the cursor is in a text field, the field owns the keyboard.
       // Without this, typing reviewer initials armed the F stamp on "F" and
       // — much worse — deleted a binder page on Backspace. The bookmark rename
@@ -2600,6 +2752,7 @@ export default function App(): React.JSX.Element {
         // dialogs/fields keep their own drafts and still own every shortcut.
         if (!(saveKey && el.hasAttribute('data-inspector-id'))) return
       }
+      if (el?.closest('.binder-find-panel')) return
       // Native buttons in the keypad's source picker and footing form need
       // Enter/Space to activate themselves. A live tape must not steal them.
       if (el?.tagName === 'BUTTON' && el.closest('.keypad') &&
@@ -2613,6 +2766,22 @@ export default function App(): React.JSX.Element {
       // answering the question — and a stray letter that silently rearms a tool
       // while a dialog is open is how a preparer ends up placing the wrong mark.
       if (initialsPrompt) return
+      if (e.key === 'Escape' && !shortcut && (reviewOpen || sendPreflightOpen)) {
+        e.preventDefault()
+        if (reviewOpen) setReviewOpen(false)
+        else { setSendPreflightOpen(false); setSendAnywayArmed(false) }
+        return
+      }
+      if (findOpen && !reviewOpen && !sendPreflightOpen && !agentPanelOpen && e.key === 'Escape') {
+        e.preventDefault()
+        closeFind()
+        return
+      }
+      if (findOpen && !reviewOpen && !sendPreflightOpen && !agentPanelOpen && shortcut && e.key.toLowerCase() === 'g') {
+        e.preventDefault()
+        stepFindHit(e.shiftKey ? -1 : 1)
+        return
+      }
 
       const mod = e.metaKey || e.ctrlKey
       if (mod && e.key.toLowerCase() === 'z') {
@@ -2737,7 +2906,12 @@ export default function App(): React.JSX.Element {
     selectedShapeId,
     initialsPrompt,
     reviewOpen,
-    sendPreflightOpen
+    sendPreflightOpen,
+    agentPanelOpen,
+    findOpen,
+    openFind,
+    closeFind,
+    stepFindHit
   ])
 
   /** Drag the divider to widen the bookmark panel — real titles are long.
@@ -3089,6 +3263,8 @@ export default function App(): React.JSX.Element {
 
       {pages.length > 0 && (
         <div className="binder-review-bar">
+          <button className="binder-find-trigger" type="button" onClick={openFind}
+            title={`Find in binder  ${MOD}F`}>Find</button>
           <button
             className={openReviewCount ? 'has-open' : ''}
             aria-haspopup="dialog"
@@ -3118,6 +3294,7 @@ export default function App(): React.JSX.Element {
           setTouchOutlineOpen(false)
           setTouchPagesOpen((open) => !open)
         }}>Pages</button>
+        <button type="button" className="touch-find-trigger" onClick={openFind}>Find</button>
         <button type="button" aria-haspopup="dialog" onClick={() => {
           setTouchOutlineOpen(false)
           setTouchPagesOpen(false)
@@ -3232,6 +3409,7 @@ export default function App(): React.JSX.Element {
                 autoEditKey={autoEditKey}
                 onAutoEditDone={() => setAutoEditKey(null)}
                 onJump={(id) => {
+                  cancelFindSelection()
                   setCurrentId(id)
                   setSelected(new Set([id]))
                   setTouchOutlineOpen(false)
@@ -3257,6 +3435,8 @@ export default function App(): React.JSX.Element {
               markReveal={markReveal}
               sourceHighlight={displayedSourceHighlight}
               sourceJumpSeq={sourceJumpSeq}
+              findHighlight={displayedFindHighlight}
+              findJumpSeq={findJumpSeq}
               backToTapeSeq={backToTapeSeq}
               page={current}
               pageIndex={currentIndex}
@@ -3297,6 +3477,12 @@ export default function App(): React.JSX.Element {
         )}
       </div>
 
+      {findOpen && <BinderFindPanel session={session} query={findQuery} ocr={findOcr}
+        state={findState} searchable={findSearchable} unsearchable={findUnsearchable} imageNeedsOcr={findImageNeedsOcr}
+        activeKey={findSelectedKey} checking={findChecking} invalidated={findInvalidated}
+        focusSeq={findFocusSeq} onQuery={changeFindQuery} onOcr={changeFindOcr}
+        onSelect={(hit) => void activateFindHit(hit)} onStep={stepFindHit} onStop={stopFind} onClose={closeFind} />}
+
       {reviewOpen && (
         <ReviewCenter
           snapshot={review}
@@ -3304,6 +3490,7 @@ export default function App(): React.JSX.Element {
           onTab={setReviewTab}
           onClose={() => setReviewOpen(false)}
           onJump={(pageId) => {
+            cancelFindSelection()
             setCurrentId(pageId)
             setSelected(new Set([pageId]))
             setReviewOpen(false)
@@ -3434,6 +3621,7 @@ export default function App(): React.JSX.Element {
           onBackToTape={() => {
             // A second verification request can still be in flight after a
             // quick tap. Back wins over every earlier source jump.
+            cancelFindSelection()
             sourceJumpRequest.current += 1
             setSourceHighlight(null)
             setCurrentId(activeTape.page)

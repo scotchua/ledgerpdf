@@ -29,7 +29,8 @@ import pypdfium2 as pdfium
 import io
 
 from . import ocr as ocr_backend
-from . import documents, sheets
+from . import documents, images, sheets
+from .sources import materialized_pdf_bytes
 from .geometry import page_geom, user_to_visual
 from .probe import sanitize_text
 
@@ -176,17 +177,11 @@ def extract_text(spec: dict) -> dict:
     out_pages: list[dict] = []
     budget = MAX_WORDS_TOTAL
 
-    # A spreadsheet has no PDF until export, so build its pages in memory and
-    # read those. Because the cells are really DRAWN with a font, the ordinary
-    # extraction finds them with exact positions — a figure off a trial balance
-    # is addressable and tickable with no OCR anywhere in the path.
+    # Read the same rendered pages the desktop displays, including the margins
+    # and EXIF orientation of an imported receipt photo.
     source: object = path
-    if sheets.is_sheet(path) or documents.is_doc(path):
-        buffer = io.BytesIO()
-        maker = documents.doc_to_pdf if documents.is_doc(path) else sheets.sheet_to_pdf
-        with maker(path) as made:
-            made.save(buffer)
-        source = buffer.getvalue()
+    if sheets.is_sheet(path) or documents.is_doc(path) or images.is_image(path):
+        source = materialized_pdf_bytes(path)
 
     with pikepdf.open(io.BytesIO(source) if isinstance(source, bytes) else source) as pdf:
         n_pages = len(pdf.pages)

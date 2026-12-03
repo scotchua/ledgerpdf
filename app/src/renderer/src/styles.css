@@ -3794,3 +3794,108 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   .keypad .kp-tape { height: 16dvh; max-height: none; }
   .statusbar .counts { display: none; }
 }
+
+/* Find keeps its result box separate from the verified tape source outline. */
+.binder-find-highlight {
+  position: absolute;
+  z-index: 13;
+  box-sizing: border-box;
+  border: 3px solid #b25700;
+  border-radius: 3px;
+  background: rgb(245 157 38 / 20%);
+  box-shadow: 0 0 0 3px rgb(255 255 255 / 85%);
+  pointer-events: none;
+}
+.binder-find-highlight::after {
+  content: 'Find · ' attr(data-find-label);
+  position: absolute;
+  bottom: calc(100% + 4px);
+  left: 0;
+  max-width: min(240px, 45vw);
+  padding: 4px 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border-radius: 3px;
+  color: #fff;
+  background: #8e4800;
+  font: 600 12px/1.25 var(--ui);
+}
+.binder-find-highlight:focus { outline: 3px solid #703500; outline-offset: 3px; }
+
+.app:has(.binder-find-panel) .body {
+  grid-template-columns: var(--side-w, 300px) 5px minmax(0, 1fr) 0;
+  padding-right: min(380px, 38vw);
+}
+.app:has(.binder-find-panel) .rail { display: none; }
+.binder-find-panel {
+  position: fixed;
+  z-index: 70;
+  top: 140px;
+  right: 0;
+  bottom: 28px;
+  width: min(380px, 38vw);
+  min-width: 300px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 6px 0 0 0;
+  background: var(--surface);
+  box-shadow: -6px 0 24px rgb(0 0 0 / 0.16);
+}
+.binder-find-head,
+.binder-find-nav { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.binder-find-head { padding: 8px 10px; border-bottom: 1px solid var(--border); }
+.binder-find-head h2 { margin: 0; font-size: 16px; }
+.binder-find-controls { display: grid; gap: 8px; padding: 10px; border-bottom: 1px solid var(--border); }
+.binder-find-controls > input { width: 100%; min-width: 0; font-size: 15px; }
+.binder-find-controls label { display: flex; align-items: center; gap: 7px; font-size: 13px; }
+.binder-find-controls label input { margin: 0; }
+.binder-find-nav { padding: 6px 10px; border-bottom: 1px solid var(--border); font-variant-numeric: tabular-nums; }
+.binder-find-status { padding: 8px 10px; font-size: 12px; line-height: 1.4; border-bottom: 1px solid var(--border); }
+.binder-find-status p { margin: 3px 0 0; color: var(--warning); }
+.binder-find-results { flex: 1; min-height: 0; overflow-y: auto; }
+.binder-find-result {
+  display: grid;
+  gap: 3px;
+  width: 100%;
+  min-height: 64px;
+  padding: 8px 10px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  text-align: left;
+}
+.binder-find-result[aria-current='true'] { background: #fff1dd; box-shadow: inset 3px 0 #b25700; }
+.binder-find-result-page { color: var(--primary); font-size: 12px; font-weight: 700; }
+.binder-find-result strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.binder-find-result-origin { color: var(--muted); font-size: 11px; }
+
+@media (pointer: coarse), (max-width: 1100px) {
+  .app:has(.touch-review-nav):has(.binder-find-panel) .body {
+    grid-template-columns: minmax(0, 1fr);
+    padding-right: min(380px, 38vw);
+  }
+  .binder-find-panel { top: 91px; width: min(380px, 38vw); }
+  .binder-find-panel button { min-height: 44px; }
+  .binder-find-controls > input,
+  .binder-find-controls label { min-height: 44px; }
+  .binder-find-controls label input { width: 22px; height: 22px; }
+  .touch-find-trigger { font-weight: 700; }
+}
+
+@media (max-width: 820px), ((pointer: coarse) and (orientation: portrait)) {
+  .app:has(.touch-review-nav):has(.binder-find-panel) .body {
+    padding-right: 0;
+    padding-bottom: 45dvh;
+  }
+  .binder-find-panel {
+    inset: auto 0 0;
+    width: 100vw;
+    min-width: 0;
+    max-height: 45dvh;
+    border-radius: 9px 9px 0 0;
+    box-shadow: 0 -6px 20px rgb(0 0 0 / 0.16);
+  }
+}
