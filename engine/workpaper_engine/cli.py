@@ -58,6 +58,18 @@ def handle(command: dict) -> dict:
         return {"ok": True, "probe": probe_pdf(command["path"])}
     if cmd == "text":
         return {"ok": True, "text": extract_text(command)}
+    if cmd == "edit_copy_targets":
+        from .edit_copy import edit_copy_targets
+        return {"ok": True, "result": edit_copy_targets(command)}
+    if cmd == "edit_copy_preview":
+        from .edit_copy import edit_copy_preview
+        return {"ok": True, "result": edit_copy_preview(command)}
+    if cmd == "edit_copy_apply":
+        from .edit_copy import edit_copy_apply
+        return {"ok": True, "result": edit_copy_apply(command)}
+    if cmd == "edit_copy_restore":
+        from .edit_copy_restore import restore_edit_copy
+        return {"ok": True, "result": restore_edit_copy(command)}
     if cmd == "cells":
         # A spreadsheet as DATA. The rendered page loses which column a figure
         # sits in, which on a trial balance is the whole meaning.

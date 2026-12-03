@@ -370,6 +370,13 @@ def export_binder(spec: dict) -> dict:
             session_bytes = 0
             if session is not None and not flatten:
                 graphic_stamps.match_editable_marks(spec.get("annotations", []), session)
+                # The rebound working binder carries the text edit's source
+                # revision. A new binder importing pages has no such lineage.
+                if "binder" in sources:
+                    from .edit_copy import read_edit_provenance, write_edit_provenance
+                    edit = read_edit_provenance(sources["binder"])
+                    if edit:
+                        write_edit_provenance(out, edit)
                 session_bytes = session_store.embed_session(out, session)
 
             # A flattened copy deliberately has no session, but the app still

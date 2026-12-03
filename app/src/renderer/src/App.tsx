@@ -4,6 +4,7 @@ import { applyRepagination, createRepaginationTemplate, parseRepaginationTemplat
   type RepaginationPreview, type RepaginationTemplate } from './repagination'
 import { ReviewCenter, type ReviewTab } from './components/ReviewCenter'
 import { BinderFindPanel } from './components/BinderFindPanel'
+import { EditCopyWorkspace } from './components/EditCopyWorkspace'
 import { binderFindHitKey, useBinderFind, type BinderFindHit } from './useBinderFind'
 import { resolveHandoffItem } from './handoff'
 import { filingSections, recordReviewerFiling } from './review-filing'
@@ -251,6 +252,7 @@ export default function App(): React.JSX.Element {
   const sourceJumpRequest = useRef(0)
   const [backToTapeSeq, setBackToTapeSeq] = useState(0)
   const [findOpen, setFindOpen] = useState(false)
+  const [editCopyOpen, setEditCopyOpen] = useState(false)
   const [findQuery, setFindQuery] = useState('')
   const [findOcr, setFindOcr] = useState(false)
   const [findFocusSeq, setFindFocusSeq] = useState(0)
@@ -890,7 +892,7 @@ export default function App(): React.JSX.Element {
   )
 
   const openFind = useCallback(() => {
-    if (!session.pages.length || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+    if (!session.pages.length || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen || editCopyOpen) return
     if (!findOpen) findReturnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
     setReviewOpen(false)
     setTouchToolsOpen(false)
@@ -898,7 +900,12 @@ export default function App(): React.JSX.Element {
     setTouchPagesOpen(false)
     setFindOpen(true)
     setFindFocusSeq((number) => number + 1)
-  }, [findOpen, session.pages.length, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
+  }, [findOpen, session.pages.length, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen, editCopyOpen])
+
+  const openEditCopy = useCallback(() => {
+    if (editCopyOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+    setEditCopyOpen(true)
+  }, [editCopyOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
 
   const closeFind = useCallback(() => {
     findValidationSeq.current += 1
@@ -2732,7 +2739,14 @@ export default function App(): React.JSX.Element {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
+      if (editCopyOpen) return
       const shortcut = e.metaKey || e.ctrlKey
+      if (shortcut && e.shiftKey && e.key.toLowerCase() === 'e') {
+        if (initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+        e.preventDefault()
+        openEditCopy()
+        return
+      }
       if (shortcut && e.key.toLowerCase() === 'f') {
         // Find is unavailable over a modal, including the brief interval
         // before that dialog has moved focus to its own controls.
@@ -2908,6 +2922,8 @@ export default function App(): React.JSX.Element {
     reviewOpen,
     sendPreflightOpen,
     agentPanelOpen,
+    editCopyOpen,
+    openEditCopy,
     findOpen,
     openFind,
     closeFind,
@@ -3265,6 +3281,8 @@ export default function App(): React.JSX.Element {
         <div className="binder-review-bar">
           <button className="binder-find-trigger" type="button" onClick={openFind}
             title={`Find in binder  ${MOD}F`}>Find</button>
+          <button type="button" className="edit-copy-trigger" onClick={openEditCopy}
+            title={`Edit a separate PDF copy  ${MOD}⇧E`}>Edit a copy…</button>
           <button
             className={openReviewCount ? 'has-open' : ''}
             aria-haspopup="dialog"
@@ -3295,6 +3313,7 @@ export default function App(): React.JSX.Element {
           setTouchPagesOpen((open) => !open)
         }}>Pages</button>
         <button type="button" className="touch-find-trigger" onClick={openFind}>Find</button>
+        <button type="button" className="touch-edit-copy-trigger" onClick={openEditCopy}>Edit copy</button>
         <button type="button" aria-haspopup="dialog" onClick={() => {
           setTouchOutlineOpen(false)
           setTouchPagesOpen(false)
@@ -3312,6 +3331,8 @@ export default function App(): React.JSX.Element {
                 or <button className="link" onClick={addViaDialog}>choose files</button> · nothing
                 leaves this machine
               </p>
+              <p className="dz-sub">Already have a saved PDF? <button className="link edit-copy-empty-trigger"
+                onClick={openEditCopy}>Edit a copy…</button></p>
               {recents.length > 0 && (
                 <div className="recents">
                   <div className="recents-head">
@@ -3738,6 +3759,7 @@ export default function App(): React.JSX.Element {
           ⌫ delete · {MOD}Z undo
         </span>
       </footer>
+      {editCopyOpen && <EditCopyWorkspace onClose={() => setEditCopyOpen(false)} />}
     </div>
   )
 }

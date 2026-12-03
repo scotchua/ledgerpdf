@@ -130,6 +130,14 @@ the next restart.
 An MCP client can receive file paths and names, page counts/order/rotation,
 bookmark titles, and mark/tape metadata.
 
+The edit-copy tools also return editable text, nearby text on the same row,
+coordinates, and revision hashes. The preview returns both text values and a
+count of tape links affected by the change. Preview images stay in the
+desktop app. Applying an edit writes a separate PDF containing the prior and
+replacement text, the actor, and the source revision. Treat the edited PDF
+as containing both values when sharing it. An editable binder save retains
+that record. A flattened binder export omits the edit record.
+
 **It can also receive the page content itself.** `binder_read_page` returns a
 page's embedded text, `binder_read_cells` returns a spreadsheet page's parsed
 cell values, and `binder_find` locates a figure and reports its coordinates.

@@ -1077,7 +1077,7 @@ it correctly — this second, older copy further down the file was missed. Worth
 a look whenever the MCP surface changes: there is more than one place here that
 describes it.)
 
-Tools — all 38: `probe_pdf` · `binder_new` / `binder_open` / `binder_save` /
+Workpaper tools include `probe_pdf` · `binder_new` / `binder_open` / `binder_save` /
 `binder_status` · `binder_add_pdfs` / `binder_add_folder` · `binder_move_pages`
 / `binder_rotate_pages` / `binder_delete_pages` · `binder_bookmarks` /
 `binder_add_bookmark` / `binder_add_section` / `binder_rename_bookmark` ·
@@ -1090,6 +1090,16 @@ Tools — all 38: `probe_pdf` · `binder_new` / `binder_open` / `binder_save` /
 / `binder_add_cover` · `binder_place_connector` / `binder_legend` ·
 `binder_export`.
 
+**Edit a copy** is also available in the desktop and touch interfaces. Choose a
+saved PDF, then use its page, printed row and highlighted bounds to identify the
+exact text. Preview checks that the replacement fits and that surrounding page
+content survives. Saving creates a new file. Scanned text, signed or tagged
+PDFs, forms and unsupported fonts or text layouts are outside this first version.
+The agent can use `edit_copy_targets`, `edit_copy_preview`, `edit_copy_apply`
+and `edit_copy_restore`. Creating files requires standalone folder access.
+Restoring requires the exact PDF the selected copy was edited from and a new
+destination. These files use restrictive permissions on POSIX systems.
+
 Page ids (`pg_*`) are permanent and are how every tool refers to pages, so an
 agent reads them once from `binder_status` and they stay valid across reordering.
 
@@ -1099,7 +1109,7 @@ This matters more here than anywhere else in the app, so it is stated plainly.
 
 **Does cross:** file paths, file names, page counts, page order and rotation,
 bookmark titles, mark/tape metadata (positions, letters, notes, totals), **and
-the page text itself** via `binder_read_page` and `binder_find`.
+the page text itself** via `binder_read_page`, `binder_find` and the edit-copy tools.
 
 **Page text crossing is new, and it is the largest disclosure in this app.**
 Until text extraction shipped, the worst case was a model learning a client's

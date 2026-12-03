@@ -49,6 +49,11 @@ import path from 'node:path'
 import { isPathInsideRoot, readAgentRootsSync } from '../shared/agent-roots'
 import { z } from 'zod'
 import { runEngine } from './engine'
+import { applySchema, editCopyIdSchema, editCopySuccess, pageNumberSchema, publicApply, publicPreview,
+  publicTargets, restoreSchema, sha256Schema } from './edit-copy'
+import { assertLiveEndpointUnchanged, assertNoActiveLiveEndpoint,
+  cleanupEditCopyStage, createEditCopyStage, publishEditCopyStage,
+  sha256FileSync } from './edit-copy-file'
 import { matchingWords, readTextWindow, type BinderFindWord, type BinderFindWirePage } from '../shared/binder-find'
 import { besideText } from './mark-position'
 import { recordFiling, routeUnfiled } from './filing'
@@ -322,6 +327,33 @@ function resolveSource(p: string): string {
   return abs
 }
 
+function resolveEditCopyPdf(p: string, purpose: string): string {
+  const source = resolveAllowedPath(p, { mustExist: true, purpose })
+  if (!/\.pdf$/i.test(source) || !statSync(source).isFile()) {
+    throw new Error(`${purpose} requires an existing regular PDF file`)
+  }
+  return source
+}
+
+function resolveNewEditCopyPdf(p: string, source: string): string {
+  const output = resolveAllowedPath(p, { mustExist: false, purpose: 'writing an edited PDF copy' })
+  if (!/\.pdf$/i.test(output)) throw new Error('the edited copy destination must end in .pdf')
+  if (output === source) throw new Error('the edited copy destination must differ from its source')
+  // lstat also sees a dangling symlink, which existsSync deliberately misses.
+  try {
+    lstatSync(output)
+    throw new Error(`Refusing to overwrite an existing destination: ${output}`)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+  return output
+}
+
+function sameEditCopyFile(file: string, dev: number, ino: number): boolean {
+  const current = statSync(file)
+  return current.dev === dev && current.ino === ino
+}
+
 function sha256File(file: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const hash = createHash('sha256')
@@ -500,6 +532,197 @@ registerTool(
       return text(`${baseName(probe.path)} — ${probe.n_pages} page(s)${outline}${warnings}`)
     } catch (e) {
       return fail(String((e as Error).message))
+    }
+  }
+)
+
+// These operations edit an explicit source PDF into a NEW file. They never
+// change the working binder or silently write into a live reviewer's window.
+const editCopyPathSchema = z.string().min(1).max(4096)
+const editCopyReplacementSchema = z.string().min(1).max(2000)
+const editCopyLiveRefusal = 'Edit-copy apply and restore are unavailable during live access. ' +
+  'Turn live access off and use a standalone MCP process to create a new PDF copy.'
+
+registerTool(
+  'edit_copy_targets',
+  {
+    title: 'List exact editable PDF text targets',
+    description: 'List native text runs on one 1-based PDF page. Each opaque target id includes exact text, printed row when available, normalized bounds and center to distinguish duplicates. File access requires an approved folder. This does not change the binder or source.',
+    inputSchema: {
+      path: editCopyPathSchema.describe('Existing source PDF in an approved folder'),
+      pageNumber: pageNumberSchema.describe('1-based page number in that PDF'),
+      expectedSha256: sha256Schema.optional().describe('Optional source fingerprint to reject a changed PDF'),
+      targetOffset: z.number().int().min(0).max(50_000).optional().describe('Offset into this page’s native target list; default 0. Use nextOffset while capped is true.'),
+      targetLimit: z.number().int().min(1).max(500).optional().describe('Maximum targets returned, 1–500; default 200.')
+    }
+  },
+  async ({ path: p, pageNumber, expectedSha256, targetOffset, targetLimit }) => {
+    try {
+      const source = resolveEditCopyPdf(p, 'listing editable text targets')
+      const res = await runEngine({ cmd: 'edit_copy_targets', path: source,
+        pageIndex: pageNumber - 1, ...(expectedSha256 ? { expectedSha256: expectedSha256.toLowerCase() } : {}),
+        ...(targetOffset !== undefined ? { targetOffset } : {}),
+        ...(targetLimit !== undefined ? { targetLimit } : {}) })
+      if (!res.ok) return fail(`edit-copy targets failed: ${res.error}`)
+      return text(JSON.stringify({ ok: true, result: publicTargets(res.result) }, null, 2))
+    } catch (error) {
+      return fail(String((error as Error).message ?? error))
+    }
+  }
+)
+
+registerTool(
+  'edit_copy_preview',
+  {
+    title: 'Preview one exact PDF text replacement',
+    description: 'Preview replacing one selected native text run on a 1-based PDF page. Requires the source SHA-256 and opaque target id from edit_copy_targets. Returns before/after text, bounds, affected link count and an engine preview id; preview images are omitted from MCP text. No file or binder is changed.',
+    inputSchema: {
+      path: editCopyPathSchema,
+      pageNumber: pageNumberSchema,
+      targetId: editCopyIdSchema,
+      expectedSha256: sha256Schema,
+      replacement: editCopyReplacementSchema
+    }
+  },
+  async ({ path: p, pageNumber, targetId, expectedSha256, replacement }) => {
+    try {
+      const source = resolveEditCopyPdf(p, 'previewing a PDF edit')
+      const res = await runEngine({ cmd: 'edit_copy_preview', path: source,
+        pageIndex: pageNumber - 1, targetId, expectedSha256: expectedSha256.toLowerCase(), replacement })
+      if (!res.ok) return fail(`edit-copy preview failed: ${res.error}`)
+      return text(JSON.stringify({ ok: true, result: publicPreview(res.result) }, null, 2))
+    } catch (error) {
+      return fail(String((error as Error).message ?? error))
+    }
+  }
+)
+
+registerTool(
+  'edit_copy_apply',
+  {
+    title: 'Create a new PDF copy with a confirmed text replacement',
+    description: 'Apply an exact preview to a new, absent PDF path. Requires the source SHA-256, target id and preview id. Never overwrites a file or changes the open binder; unavailable during live access. The resulting PDF records agent attribution and reports any evidence links needing review.',
+    inputSchema: {
+      path: editCopyPathSchema,
+      pageNumber: pageNumberSchema,
+      targetId: editCopyIdSchema,
+      expectedSha256: sha256Schema,
+      replacement: editCopyReplacementSchema,
+      previewId: editCopyIdSchema,
+      output: editCopyPathSchema
+    }
+  },
+  async ({ path: p, pageNumber, targetId, expectedSha256, replacement, previewId, output }) => {
+    if (owner) return fail(editCopyLiveRefusal)
+    let cleaned = true
+    try {
+      const source = resolveEditCopyPdf(p, 'reading a PDF for edit-copy')
+      const destination = resolveNewEditCopyPdf(output, source)
+      const sourceInfo = statSync(source)
+      const expected = expectedSha256.toLowerCase()
+      if (sha256FileSync(source) !== expected) return fail('Source changed since preview. Run edit_copy_targets again.')
+      await assertNoActiveLiveEndpoint()
+      const stage = createEditCopyStage(destination)
+      let publicResult: unknown
+      try {
+        const res = await runEngine({ cmd: 'edit_copy_apply', path: source,
+          pageIndex: pageNumber - 1, targetId, expectedSha256: expected, replacement,
+          previewId, output: stage.file, actor: 'agent' })
+        if (!res.ok) throw new Error(`edit-copy apply failed: ${res.error}`)
+        const prepared = applySchema.parse(res.result)
+        if (prepared.output !== stage.file) throw new Error('Engine returned a different staged PDF path')
+        publicResult = publicApply({ ...prepared, output: destination })
+        const liveSnapshot = await assertNoActiveLiveEndpoint()
+        publishEditCopyStage(stage, destination, prepared.outputSha256, () => {
+          if (owner) throw new Error(editCopyLiveRefusal)
+          const current = resolveEditCopyPdf(p, 'reading a PDF for edit-copy')
+          if (current !== source || !sameEditCopyFile(source, sourceInfo.dev, sourceInfo.ino) ||
+              sha256FileSync(source) !== expected) {
+            throw new Error('Source changed while preparing the copy. Preview again.')
+          }
+          if (resolveNewEditCopyPdf(output, source) !== destination) {
+            throw new Error('Destination changed while preparing the copy. Try again.')
+          }
+          if (resolveEditCopyPdf(p, 'reading a PDF for edit-copy') !== source) {
+            throw new Error('Source approval changed while preparing the copy. Try again.')
+          }
+          assertLiveEndpointUnchanged(liveSnapshot)
+          if (owner) throw new Error(editCopyLiveRefusal)
+        })
+      } finally {
+        cleaned = cleanupEditCopyStage(stage)
+      }
+      return text(JSON.stringify(editCopySuccess(publicResult, cleaned), null, 2))
+    } catch (error) {
+      return fail(String((error as Error).message ?? error) +
+        (cleaned ? '' : ' Private temporary copy cleanup was incomplete.'))
+    }
+  }
+)
+
+registerTool(
+  'edit_copy_restore',
+  {
+    title: 'Restore an edited PDF into a new copy',
+    description: 'Create a new PDF from the explicit original parent of an edit-copy file. Both PDFs must be in approved folders; the engine verifies the edited file SHA-256 and its embedded parent SHA-256. The destination must be absent. Unavailable during live access.',
+    inputSchema: {
+      path: editCopyPathSchema.describe('Edited PDF to restore'),
+      expectedSha256: sha256Schema.describe('Current SHA-256 of that edited PDF'),
+      originalPath: editCopyPathSchema.describe('Original parent PDF with matching embedded SHA-256'),
+      output: editCopyPathSchema.describe('New absent PDF destination')
+    }
+  },
+  async ({ path: p, expectedSha256, originalPath, output }) => {
+    if (owner) return fail(editCopyLiveRefusal)
+    let cleaned = true
+    try {
+      const source = resolveEditCopyPdf(p, 'reading an edited PDF for restore')
+      const original = resolveEditCopyPdf(originalPath, 'reading the original PDF for restore')
+      const destination = resolveNewEditCopyPdf(output, source)
+      if (destination === original) throw new Error('restore destination must differ from the original PDF')
+      const sourceInfo = statSync(source)
+      const originalInfo = statSync(original)
+      const expected = expectedSha256.toLowerCase()
+      if (sha256FileSync(source) !== expected) return fail('Edited source changed. Open it again before restoring.')
+      await assertNoActiveLiveEndpoint()
+      const stage = createEditCopyStage(destination)
+      let publicResult: unknown
+      try {
+        const res = await runEngine({ cmd: 'edit_copy_restore', path: source,
+          expectedSha256: expected, originalPath: original, output: stage.file })
+        if (!res.ok) throw new Error(`edit-copy restore failed: ${res.error}`)
+        const prepared = restoreSchema.parse(res.result)
+        if (prepared.output !== stage.file) throw new Error('Engine returned a different staged PDF path')
+        publicResult = { ...prepared, output: destination }
+        const liveSnapshot = await assertNoActiveLiveEndpoint()
+        publishEditCopyStage(stage, destination, prepared.outputSha256, () => {
+          if (owner) throw new Error(editCopyLiveRefusal)
+          const current = resolveEditCopyPdf(p, 'reading an edited PDF for restore')
+          const parent = resolveEditCopyPdf(originalPath, 'reading the original PDF for restore')
+          if (current !== source || parent !== original ||
+              !sameEditCopyFile(source, sourceInfo.dev, sourceInfo.ino) ||
+              !sameEditCopyFile(original, originalInfo.dev, originalInfo.ino) ||
+              sha256FileSync(source) !== expected ||
+              sha256FileSync(original) !== prepared.parentSha256.toLowerCase()) {
+            throw new Error('A restore input changed while preparing the copy. Try again.')
+          }
+          if (resolveNewEditCopyPdf(output, source) !== destination) {
+            throw new Error('Destination changed while preparing the copy. Try again.')
+          }
+          if (resolveEditCopyPdf(p, 'reading an edited PDF for restore') !== source ||
+              resolveEditCopyPdf(originalPath, 'reading the original PDF for restore') !== original) {
+            throw new Error('Restore input approval changed while preparing the copy. Try again.')
+          }
+          assertLiveEndpointUnchanged(liveSnapshot)
+          if (owner) throw new Error(editCopyLiveRefusal)
+        })
+      } finally {
+        cleaned = cleanupEditCopyStage(stage)
+      }
+      return text(JSON.stringify(editCopySuccess(publicResult, cleaned), null, 2))
+    } catch (error) {
+      return fail(String((error as Error).message ?? error) +
+        (cleaned ? '' : ' Private temporary copy cleanup was incomplete.'))
     }
   }
 )

@@ -1,0 +1,300 @@
+/** File-scoped edit-copy acceptance through the public MCP tools and a real PDF. */
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { spawnSync } from 'node:child_process'
+import { createRequire } from 'node:module'
+import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdtempSync,
+  readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
+import { buildSync } from 'esbuild'
+import { isolatedAgentAccess } from './lib/isolated-agent-access.mjs'
+
+const APP = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const REPO = path.resolve(APP, '..')
+const ENGINE = path.join(REPO, 'engine')
+const PY = path.join(ENGINE, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python')
+const SERVER = path.join(APP, 'out', 'mcp-server.cjs')
+assert(existsSync(SERVER), 'run npm run build:mcp first')
+
+const root = mkdtempSync(path.join(os.tmpdir(), 'wpt-edit-copy-'))
+const outside = mkdtempSync(path.join(os.tmpdir(), 'wpt-edit-copy-denied-'))
+const access = isolatedAgentAccess(path.join(root, 'agent-profile'), [root])
+const source = path.join(root, 'duplicate-amounts.pdf')
+const changed = path.join(root, 'edited-copy.pdf')
+const restored = path.join(root, 'restored-copy.pdf')
+const liveEndpoint = path.join(root, 'live-endpoint.json')
+const delayedEngine = path.join(root, 'delayed-engine.py')
+
+function hash(file) { return createHash('sha256').update(readFileSync(file)).digest('hex') }
+function makePdf(file, second = '8,175.00') {
+  const result = spawnSync(PY, ['-c', `
+from reportlab.pdfgen.canvas import Canvas
+import sys
+c=Canvas(sys.argv[1],pagesize=(612,792))
+c.setFont('Helvetica',15)
+c.drawString(72,700,'January invoice')
+c.drawString(320,700,'8,175.00')
+c.drawString(72,650,'February receipt')
+c.drawString(320,650,sys.argv[2])
+c.showPage();c.save()
+`, file, second], { cwd: ENGINE, encoding: 'utf8' })
+  assert.equal(result.status, 0, result.stderr)
+}
+
+let client
+try {
+  if (process.platform !== 'win32') {
+    writeFileSync(delayedEngine, `#!${PY}\n` + `
+import json, pathlib, subprocess, sys, time
+command = json.loads(sys.stdin.read())
+replacement = command.get('replacement', '')
+if command.get('cmd') == 'edit_copy_apply' and replacement in ('8,375.00', '8,475.00'):
+    key = replacement.replace(',', '').replace('.', '')
+    gate = pathlib.Path(${JSON.stringify(root)})
+    (gate / ('gate-' + key + '.ready')).write_text('ready')
+    deadline = time.monotonic() + 15
+    while not (gate / ('gate-' + key + '.go')).exists():
+        if time.monotonic() > deadline:
+            raise TimeoutError('test did not release edit-copy engine gate')
+        time.sleep(.02)
+reply = subprocess.run([${JSON.stringify(PY)}, *sys.argv[1:]],
+    input=json.dumps(command), text=True, capture_output=True)
+sys.stdout.write(reply.stdout)
+sys.stderr.write(reply.stderr)
+sys.exit(reply.returncode)
+`)
+    chmodSync(delayedEngine, 0o700)
+  }
+  makePdf(source)
+  const outsideSource = path.join(outside, 'hidden.pdf')
+  makePdf(outsideSource)
+  const sourceBytes = readFileSync(source)
+  const originalSha = hash(source)
+  const transport = new StdioClientTransport({
+    command: process.execPath, args: [SERVER],
+    env: { ...process.env, ...access.env, WPT_NO_LIVE: '1', WPT_LIVE_ENDPOINT: liveEndpoint,
+      ...(process.platform !== 'win32' ? { WPT_ENGINE_PYTHON: delayedEngine } : {}) }
+  })
+  client = new Client({ name: 'wpt-edit-copy-check', version: '1.0.0' })
+  await client.connect(transport)
+  const tools = (await client.listTools()).tools.map((tool) => tool.name)
+  for (const name of ['edit_copy_targets', 'edit_copy_preview', 'edit_copy_apply', 'edit_copy_restore']) {
+    assert(tools.includes(name), `missing public MCP operation ${name}`)
+  }
+  const call = async (name, args) => {
+    const reply = await client.callTool({ name, arguments: args })
+    return { error: !!reply.isError, text: (reply.content ?? []).map((item) => item.text ?? '').join('\n') }
+  }
+  const success = async (name, args) => {
+    const reply = await call(name, args)
+    assert(!reply.error, `${name}: ${reply.text}`)
+    const parsed = JSON.parse(reply.text)
+    assert.equal(parsed.ok, true)
+    assert(!/beforeImage|afterImage|pageImage|pngBase64/.test(reply.text), 'preview image bytes crossed MCP text')
+    return parsed.result
+  }
+  const denied = async (name, args, why) => {
+    const reply = await call(name, args)
+    assert(reply.error, `${name} accepted ${why}: ${reply.text}`)
+    return reply.text
+  }
+  const waitForFile = async (file) => {
+    for (let attempt = 0; attempt < 500 && !existsSync(file); attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    assert(existsSync(file), `timed out waiting for engine gate ${file}`)
+  }
+
+  const statusBefore = (await call('binder_status', {})).text
+  await denied('edit_copy_targets', { path: outsideSource, pageNumber: 1 }, 'an unapproved source')
+  await denied('edit_copy_targets', { path: source, pageNumber: 0 }, 'a zero page number')
+  await denied('edit_copy_targets', { path: source, pageNumber: 2 }, 'an out-of-range page')
+  const first = await success('edit_copy_targets', { path: source, pageNumber: 1, targetLimit: 1 })
+  assert.equal(first.sha256, originalSha)
+  const upperHashPage = await success('edit_copy_targets', { path: source, pageNumber: 1,
+    expectedSha256: originalSha.toUpperCase(), targetLimit: 1 })
+  assert.equal(upperHashPage.sha256, originalSha, 'uppercase expected SHA was not normalized')
+  assert.equal(first.pageNumber, 1)
+  assert.equal(first.pageIndex, 0)
+  assert(first.targetCount >= 4 && first.capped && Number.isInteger(first.nextOffset))
+  const targets = [...first.targets]
+  let window = first
+  while (window.capped) {
+    const nextOffset = window.nextOffset
+    assert(Number.isInteger(nextOffset), 'capped targets omitted nextOffset')
+    const part = await success('edit_copy_targets', { path: source, pageNumber: 1,
+      expectedSha256: originalSha, targetOffset: nextOffset, targetLimit: 1 })
+    targets.push(...part.targets)
+    if (part.capped) assert(part.nextOffset > nextOffset, 'target pagination did not advance')
+    window = part
+  }
+  assert.equal(targets.length, first.targetCount, 'target pagination omitted or duplicated a run')
+  const duplicates = targets.filter((target) => target.text === '8,175.00')
+  assert.equal(duplicates.length, 2, JSON.stringify(targets))
+  assert.notEqual(duplicates[0].id, duplicates[1].id, 'duplicate text lacks independent opaque ids')
+  assert.notDeepEqual(duplicates[0].rect, duplicates[1].rect, 'duplicate text lacks distinct bounds')
+  assert(duplicates.every((target) => Number.isFinite(target.center.nx) &&
+    Number.isFinite(target.center.ny)), 'target center is missing')
+  const february = duplicates.find((target) => target.row?.includes('February receipt')) ??
+    duplicates.reduce((lower, target) => target.rect[1] > lower.rect[1] ? target : lower)
+  assert(february.row?.includes('February receipt 8,175.00'),
+    `printed row does not identify the duplicate: ${JSON.stringify(duplicates)}`)
+
+  const choice = { path: source, pageNumber: 1, targetId: february.id,
+    expectedSha256: originalSha, replacement: '8,275.00' }
+  await denied('edit_copy_preview', { ...choice, expectedSha256: '0'.repeat(64) }, 'a stale source hash')
+  await denied('edit_copy_preview', { ...choice, targetId: 'missing' }, 'an unknown target id')
+  const preview = await success('edit_copy_preview', choice)
+  const upperHashPreview = await success('edit_copy_preview', {
+    ...choice, expectedSha256: originalSha.toUpperCase() })
+  assert.equal(upperHashPreview.previewId, preview.previewId)
+  assert.equal(preview.sha256, originalSha)
+  assert.equal(preview.pageNumber, 1)
+  assert.equal(preview.targetId, february.id)
+  assert.equal(preview.before, '8,175.00')
+  assert.equal(preview.after, '8,275.00')
+  assert.deepEqual(preview.rect, february.rect)
+  assert(Number.isInteger(preview.affectedLinks) && preview.affectedLinks >= 0)
+  assert(preview.previewId)
+  const january = duplicates.find((target) => target.id !== february.id)
+  const januaryPreview = await success('edit_copy_preview', { ...choice, targetId: january.id,
+    replacement: '8,275.00' })
+  assert.equal(januaryPreview.before, '8,175.00')
+  assert.equal(januaryPreview.after, '8,275.00')
+
+  const staleSource = path.join(root, 'stale-source.pdf')
+  copyFileSync(source, staleSource)
+  const staleTargets = await success('edit_copy_targets', { path: staleSource, pageNumber: 1 })
+  const staleTarget = staleTargets.targets.find((target) => target.text === '8,175.00' &&
+    target.row?.includes('February receipt'))
+  assert(staleTarget)
+  const staleChoice = { path: staleSource, pageNumber: 1, targetId: staleTarget.id,
+    expectedSha256: staleTargets.sha256, replacement: '8,275.00' }
+  const stalePreview = await success('edit_copy_preview', staleChoice)
+  appendFileSync(staleSource, '\n% changed after preview\n')
+  const staleOutput = path.join(root, 'stale-output.pdf')
+  await denied('edit_copy_apply', { ...staleChoice, previewId: stalePreview.previewId,
+    output: staleOutput }, 'a source changed after preview')
+  assert(!existsSync(staleOutput), 'stale preview created an output')
+
+  const apply = { ...choice, previewId: preview.previewId, output: changed }
+  await denied('edit_copy_apply', { ...apply, output: source }, 'same-file output')
+  const collision = path.join(root, 'collision.pdf')
+  writeFileSync(collision, 'sentinel')
+  await denied('edit_copy_apply', { ...apply, output: collision }, 'an existing destination')
+  assert.equal(readFileSync(collision, 'utf8'), 'sentinel')
+  await denied('edit_copy_apply', { ...apply, output: path.join(outside, 'denied.pdf') }, 'an unapproved destination')
+  assert(!existsSync(changed))
+  const applied = await success('edit_copy_apply', apply)
+  assert(existsSync(changed), 'apply did not create the new PDF')
+  assert.equal(applied.output, realpathSync(changed))
+  assert.equal(applied.outputSha256, hash(changed))
+  assert.equal(applied.sha256, originalSha)
+  assert.equal(applied.before, '8,175.00')
+  assert.equal(applied.after, '8,275.00')
+  assert(readFileSync(source).equals(sourceBytes), 'apply modified the original PDF')
+  await denied('edit_copy_apply', apply, 'reusing an existing output')
+
+  const editedTargets = await success('edit_copy_targets', { path: changed, pageNumber: 1 })
+  assert.equal(editedTargets.parentSha256, originalSha, 'edited PDF lost parent provenance')
+  assert(!('provenance' in editedTargets), 'private edit metadata crossed MCP tool text')
+  const wrongParent = path.join(root, 'wrong-parent.pdf')
+  makePdf(wrongParent, '9,999.00')
+  const wrongRestore = path.join(root, 'wrong-restore.pdf')
+  await denied('edit_copy_restore', { path: changed, expectedSha256: hash(changed),
+    originalPath: wrongParent, output: wrongRestore }, 'a mismatched original parent')
+  assert(!existsSync(wrongRestore))
+  const restoredResult = await success('edit_copy_restore', { path: changed,
+    expectedSha256: hash(changed), originalPath: source, output: restored })
+  assert.equal(restoredResult.parentSha256, originalSha)
+  assert.equal(restoredResult.outputSha256, originalSha)
+  assert(readFileSync(restored).equals(sourceBytes), 'restore was not the verified original PDF')
+
+  // A Windows busy-file cleanup failure after the exclusive link must still
+  // report the real published success, with a generic warning and no hidden
+  // stage path in MCP text. Exercise the same helpers the server uses.
+  const require = createRequire(import.meta.url)
+  const fileHelper = path.join(root, 'edit-copy-file.cjs')
+  const responseHelper = path.join(root, 'edit-copy-response.cjs')
+  buildSync({ entryPoints: [path.join(APP, 'src/mcp/edit-copy-file.ts')], bundle: true,
+    platform: 'node', format: 'cjs', outfile: fileHelper, logLevel: 'silent' })
+  buildSync({ entryPoints: [path.join(APP, 'src/mcp/edit-copy.ts')], bundle: true,
+    platform: 'node', format: 'cjs', outfile: responseHelper, logLevel: 'silent' })
+  const { createEditCopyStage, publishEditCopyStage, cleanupEditCopyStage } = require(fileHelper)
+  const { editCopySuccess } = require(responseHelper)
+  const cleanupOutput = path.join(root, 'cleanup-busy.pdf')
+  const stage = createEditCopyStage(cleanupOutput)
+  writeFileSync(stage.file, sourceBytes)
+  publishEditCopyStage(stage, cleanupOutput, originalSha, () => {})
+  const busy = cleanupEditCopyStage(stage, () => {
+    const error = new Error('synthetic busy file')
+    error.code = 'EBUSY'
+    throw error
+  })
+  assert.equal(busy, false)
+  const publishedReply = editCopySuccess({ output: cleanupOutput, outputSha256: originalSha }, busy)
+  assert.equal(publishedReply.ok, true)
+  assert.equal(publishedReply.result.outputSha256, hash(cleanupOutput))
+  assert.match(publishedReply.warning, /private temporary copy could not be removed/)
+  assert(!JSON.stringify(publishedReply).includes(stage.directory), 'cleanup warning leaked private stage path')
+  assert(cleanupEditCopyStage(stage), 'retry could not remove the private stage')
+
+  if (process.platform !== 'win32') {
+    // Pause the real engine process after MCP has authorized and staged the
+    // operation. Revoking the grant before its reply must prevent publication.
+    const revokeChoice = { ...choice, replacement: '8,375.00' }
+    const revokePreview = await success('edit_copy_preview', revokeChoice)
+    const revokeOutput = path.join(root, 'revoke-race.pdf')
+    const revokePending = call('edit_copy_apply', { ...revokeChoice,
+      previewId: revokePreview.previewId, output: revokeOutput })
+    await waitForFile(path.join(root, 'gate-837500.ready'))
+    writeFileSync(access.rootsFile, JSON.stringify({ roots: [] }))
+    writeFileSync(path.join(root, 'gate-837500.go'), 'go')
+    const revoked = await revokePending
+    assert(revoked.error, `mid-flight grant revoke published a PDF: ${revoked.text}`)
+    assert(!existsSync(revokeOutput))
+    assert(!readdirSync(root).some((name) => name.startsWith('.ledgerpdf-edit-copy-')),
+      'private stage remained after revoked grant')
+    writeFileSync(access.rootsFile, JSON.stringify({ roots: [root] }))
+
+    // A live endpoint appearing while the engine works also blocks the final
+    // link, even though this MCP process started in standalone mode.
+    const liveChoice = { ...choice, replacement: '8,475.00' }
+    const livePreview = await success('edit_copy_preview', liveChoice)
+    const liveOutput = path.join(root, 'live-race.pdf')
+    const livePending = call('edit_copy_apply', { ...liveChoice,
+      previewId: livePreview.previewId, output: liveOutput })
+    await waitForFile(path.join(root, 'gate-847500.ready'))
+    const socketPath = path.join(root, 'live.sock')
+    const liveServer = createServer((socket) => {
+      socket.once('data', () => socket.write('{"id":1,"ok":true}\n'))
+    })
+    try {
+      await new Promise((resolve, reject) => {
+        liveServer.once('error', reject)
+        liveServer.listen(socketPath, resolve)
+      })
+      writeFileSync(liveEndpoint, JSON.stringify({ socketPath, token: 'synthetic-token' }))
+      writeFileSync(path.join(root, 'gate-847500.go'), 'go')
+      const blocked = await livePending
+      assert(blocked.error, `mid-flight live connection published a PDF: ${blocked.text}`)
+      assert(!existsSync(liveOutput))
+      assert(!readdirSync(root).some((name) => name.startsWith('.ledgerpdf-edit-copy-')),
+        'private stage remained after live connection')
+    } finally {
+      rmSync(liveEndpoint, { force: true })
+      await new Promise((resolve) => liveServer.close(resolve))
+    }
+  }
+  assert.equal((await call('binder_status', {})).text, statusBefore, 'file-scoped operations changed the binder session')
+  console.log('PASS MCP edit copy: exact duplicate, paginated targets, preview, new PDF, stale/collision/root checks, restore, mid-flight revoke/live, unchanged session')
+} finally {
+  await client?.close()
+  rmSync(root, { recursive: true, force: true })
+  rmSync(outside, { recursive: true, force: true })
+}

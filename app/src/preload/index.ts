@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { StampLibrary } from '../shared/stamp-library'
 import type { GraphicAsset } from '../shared/graphic-stamps'
 import type { BinderFindBatchRequest, BinderFindBatchResult } from '../shared/binder-find'
+import type { EditCopyTargets, EditCopyEdit, EditCopyPreview, EditCopySaved } from '../shared/edit-copy'
 
 /**
  * The entire surface the renderer gets. Everything is an explicit,
@@ -36,6 +37,17 @@ const api = {
   /** Search at most 16 pages of one source opened by the person. */
   findBinderBatch: (request: BinderFindBatchRequest): Promise<BinderFindBatchResult> =>
     ipcRenderer.invoke('binder:findBatch', request),
+
+  editCopyOpen: (): Promise<{ sourceId: string; name: string } | null> =>
+    ipcRenderer.invoke('editCopy:open'),
+  editCopyTargets: (sourceId: string, pageIndex: number, expectedSha256?: string, targetOffset?: number): Promise<EditCopyTargets> =>
+    ipcRenderer.invoke('editCopy:targets', sourceId, pageIndex, expectedSha256, targetOffset),
+  editCopyPreview: (sourceId: string, request: EditCopyEdit): Promise<EditCopyPreview> =>
+    ipcRenderer.invoke('editCopy:preview', sourceId, request),
+  editCopySave: (sourceId: string, request: EditCopyEdit, previewId: string): Promise<EditCopySaved | null> =>
+    ipcRenderer.invoke('editCopy:save', sourceId, request, previewId),
+  editCopyRestore: (sourceId: string, expectedSha256: string): Promise<EditCopySaved | null> =>
+    ipcRenderer.invoke('editCopy:restore', sourceId, expectedSha256),
 
   chooseBinderOutput: (suggested: string): Promise<string | null> =>
     ipcRenderer.invoke('dialog:saveBinderAs', suggested),

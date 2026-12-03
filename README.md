@@ -36,6 +36,11 @@ tapes that show their addends, and link a figure to the page that supports it.
   Linux, or tap **Find**. Search for an amount or a phrase on one printed row.
   Select a result to highlight its exact position. Turn on OCR to include
   scanned PDFs and imported receipt photos. Search works with agent access turned off.
+- **Edit a copy.** Choose a saved PDF, select one native text run by its
+  position and printed row, and preview the change before saving a new PDF.
+  The open binder and source file stay intact. When the changed page supports
+  a tape, the edited binder flags its source links for review and keeps its
+  outstanding exceptions open.
 - **Agents work in the same binder.** Not a chat box bolted onto a GUI — an MCP
   server exposing the same model the UI drives, so an agent reads pages, finds a
   figure by name, and marks the binder you have open. Everything it does is

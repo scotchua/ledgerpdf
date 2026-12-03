@@ -103,6 +103,52 @@ for name, rows in [('summary',[('Reported', '25,250.00')]), ('jan',[('January re
     assert.deepEqual(inventory.marks.map(mark => [mark.pageId, mark.pageNumber]), [[ids[0], 4]])
     assert.match(await call('binder_legend'), /Receipt checked against source/)
   }
+  // Editing February's receipt changes the evidence on just that page.
+  // Both copies retain the reviewed summary and the outstanding variance.
+  const originalBytesBeforeEdit = readFileSync(editable)
+  const list = JSON.parse(await call('edit_copy_targets', { path: editable, pageNumber: 2 })).result
+  const receipt = list.targets.find(t => t.text === '8,175.00' && t.row?.includes('February receipt'))
+  assert.ok(receipt, 'edit targets distinguish the receipt from the identical comparative')
+  const choice = { path: editable, pageNumber: 2, expectedSha256: list.sha256,
+    targetId: receipt.id, replacement: '8,275.00' }
+  const preview = JSON.parse(await call('edit_copy_preview', choice)).result
+  assert.equal(preview.affectedLinks, 1)
+  const edited = path.join(dir, 'edited-receipt.pdf')
+  await call('edit_copy_apply', { ...choice, previewId: preview.previewId, output: edited })
+  assert.deepEqual(readFileSync(editable), originalBytesBeforeEdit)
+  assert.match(await call('binder_open', { path: edited }), /source page\(s\) supporting tape figures changed/)
+  const review = await call('binder_review_queue')
+  assert.ok(review.includes(exceptionId) && review.includes('250.00') && review.includes('Request February deposit support'))
+  const editedRows = JSON.parse(await call('binder_tape_rows', { tapeId }))
+  assert.deepEqual(editedRows.rows.map(line => line.sourceAvailable), [true, false, true])
+  assert.equal(editedRows.variance, '-250.00')
+  const resaved = path.join(dir, 'edited-working-save.pdf')
+  await call('binder_save', { path: resaved })
+  await call('binder_export', { output: path.join(dir, 'edited-for-recipient.pdf'), flatten: true })
+  for (const [i, file] of [edited, resaved].entries()) {
+    const history = JSON.parse(await call('edit_copy_targets', { path: file, pageNumber: 2 })).result
+    assert.equal(history.parentSha256, list.sha256, 'working save retains the source revision of the edit')
+    const restored = path.join(dir, `restored-receipt-${i}.pdf`)
+    await call('edit_copy_restore', { path: file, originalPath: editable, output: restored, expectedSha256: history.sha256 })
+    assert.deepEqual(readFileSync(restored), originalBytesBeforeEdit)
+  }
+  python(`
+import sys, pikepdf, pypdfium2 as pdfium
+from pathlib import Path
+root = Path(sys.argv[1])
+for name in ['edited-receipt.pdf', 'edited-working-save.pdf', 'edited-for-recipient.pdf']:
+    with pikepdf.open(root/name) as p:
+        assert ('/WPT_EditCopy' in p.Root) == (name != 'edited-for-recipient.pdf')
+        assert p.pages[1].label == 'Schedule B-2'
+        links = [a for a in p.pages[3].Annots if a.Subtype == pikepdf.Name.Link]
+        dests = [list(a.Dest if '/Dest' in a else a.A.D)[0].objgen for a in links]
+        assert dests == [p.pages[i].obj.objgen for i in (0, 2)], (name, dests)
+    with pdfium.PdfDocument(root/name) as pdf:
+        text = pdf[1].get_textpage().get_text_bounded()
+        assert text.count('8,175.00') == text.count('8,275.00') == 1
+`)
+  await call('binder_open', { path: editable })
+  assert.deepEqual(JSON.parse(await call('binder_tape_rows', { tapeId })).rows.map(line => line.sourceAvailable), [true, true, true])
   await call('binder_export', { output: path.join(dir, 'recipient.pdf'), flatten: true })
   python(`
 import sys, pikepdf, pypdfium2 as pdfium
