@@ -21,6 +21,11 @@ struct ReaderView: View {
     @State private var currentPageIndex = 0
     @State private var pageEntry = "1"
     @State private var showingLabels = false
+    @State private var showingComments = false
+    @State private var selectedComment: ReaderPDFComment?
+    @State private var commentFocusRevision: String?
+    @State private var commentFocusTarget: NavigationTarget?
+    @AccessibilityFocusState private var commentsButtonFocused: Bool
     @AccessibilityFocusState private var labelsButtonFocused: Bool
     @State private var navigationToken = 0
     @State private var targetAnchor: NavigationAnchor = .page
@@ -220,6 +225,32 @@ struct ReaderView: View {
                     .id(opened.sourceSHA256)
                 }
             }
+            .sheet(isPresented: $showingComments, onDismiss: {
+                defer { commentFocusTarget = nil; commentFocusRevision = nil }
+                guard let pdf, pdf.sourceSHA256 == commentFocusRevision else { return }
+                if let target = commentFocusTarget, pdf.currentTarget == target {
+                    focusPosition(after: target, in: pdf)
+                } else {
+                    commentsButtonFocused = true
+                }
+            }) {
+                if let opened = pdf {
+                    ReaderCommentPanel(document: opened, onSelect: { report, row in
+                        showingComments = false
+                        guard self.pdf === opened, let viewport = visibleViewport(in: opened),
+                              let target = opened.go(toComment: row, in: report, from: viewport) else {
+                            message = "The document or reading position changed. Open Saved comments again."
+                            return
+                        }
+                        navigate(target, in: opened)
+                        selectedComment = row
+                        commentFocusTarget = target
+                    }, onClose: {
+                        showingComments = false
+                    })
+                    .id(opened.sourceSHA256)
+                }
+            }
             .sheet(isPresented: $outlineSheet, onDismiss: {
                 if outlineSheetHandoff {
                     outlineSheetHandoff = false
@@ -298,6 +329,7 @@ struct ReaderView: View {
             findRects: selectedFindMatch?.physicalPageNumber == currentPageIndex + 1
                 ? selectedFindMatch?.lineRects ?? [] : [],
             findLandingRect: findLandingRect,
+            selectedComment: selectedComment,
             navigationToken: navigationToken,
             targetAnchor: targetAnchor,
             viewportStore: viewportStore,
@@ -511,6 +543,24 @@ struct ReaderView: View {
 
                 Spacer(minLength: 4)
                 Button {
+                    guard !showingLabels, !showingImporter, !showingNoteDraft,
+                          highlightRequest == nil, !outlineSheet else { return }
+                    pageEntryFocused = false
+                    showingFind = false
+                    closeOutline(restoreFocus: false)
+                    cancelNote()
+                    commentFocusRevision = pdf.sourceSHA256
+                    commentFocusTarget = nil
+                    showingComments = true
+                } label: {
+                    Label("Saved comments", systemImage: "text.bubble").labelStyle(.iconOnly)
+                        .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut("m", modifiers: [.command, .shift])
+                .accessibilityFocused($commentsButtonFocused)
+                .accessibilityIdentifier("reader.comments.open")
+                Button {
                     pageEntryFocused = false
                     showingFind = false
                     closeOutline(restoreFocus: false)
@@ -610,6 +660,10 @@ struct ReaderView: View {
 
     private func open(_ url: URL) {
         showingLabels = false
+        showingComments = false
+        selectedComment = nil
+        commentFocusRevision = nil
+        commentFocusTarget = nil
         guard url.isFileURL else {
             message = "Only local PDF files can be opened."
             return
@@ -657,6 +711,7 @@ struct ReaderView: View {
     private func navigate(_ target: NavigationTarget?, in pdf: LocalPDF) {
         guard let target, (0..<pdf.pageCount).contains(target.pageIndex) else { return }
         cancelNote()
+        selectedComment = nil
         findLandingRect = nil
         selectedFindID = nil
         currentPageIndex = target.pageIndex

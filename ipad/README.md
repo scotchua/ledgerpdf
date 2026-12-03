@@ -52,6 +52,14 @@ new filename to save. Recipients with a PDF annotation viewer can read the
 note text. LedgerPDF preserves the original bytes and prior annotations and
 checks that the source still matches when it publishes the copy.
 
+**Saved comments** opens the notes and text-markup comments already in the
+local PDF. Choose a row by its physical page, page label and annotation number.
+The reader outlines the selected annotation. **Back** restores the previous
+zoom and reading position. Long comments can be expanded in the list.
+The author shown is the name recorded in the PDF. The reader reports omitted
+annotations, including hidden annotations, replies and rich-text comments.
+It can read a standard note produced by **Add note** after the copy is reopened.
+
 The note writer supports single-revision, classic cross-reference PDFs up to
 32 MiB and 200 pages. Signed, encrypted, tagged, form, attachment, and private
 workpaper PDFs remain available for reading when supported by the reader.
