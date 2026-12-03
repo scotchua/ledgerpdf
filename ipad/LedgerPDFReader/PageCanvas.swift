@@ -21,6 +21,8 @@ struct PageCanvas: UIViewRepresentable {
     let viewportStore: PageViewportStore
     let labelForPage: (Int) -> String
     let onOpenLink: (InternalLink, NavigationViewport?) -> Void
+    let placingNote: Bool
+    let onPlaceNote: (Int, CGPoint) -> Void
 
     func makeUIView(context: Context) -> PDFPageCanvasView {
         PDFPageCanvasView()
@@ -31,7 +33,8 @@ struct PageCanvas: UIViewRepresentable {
                        findLandingRect: findLandingRect,
                        navigationToken: navigationToken, targetAnchor: targetAnchor,
                        viewportStore: viewportStore, labelForPage: labelForPage,
-                       onOpenLink: onOpenLink)
+                       onOpenLink: onOpenLink, placingNote: placingNote,
+                       onPlaceNote: onPlaceNote)
     }
 }
 
@@ -183,12 +186,45 @@ private final class InternalLinkLayer: UIView {
     }
 }
 
+/// A one-shot gesture over the printed page. It is enabled only while the
+/// person is placing a note; link actions remain disabled in that mode.
+private final class NotePlacementLayer: UIView {
+    var onTap: ((CGPoint) -> Void)?
+    var onActivate: (() -> Bool)?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isAccessibilityElement = true
+        accessibilityTraits = [.button]
+        accessibilityLabel = "Tap the PDF page to place a note"
+        accessibilityIdentifier = "reader.note.pageTarget"
+        let recognizer = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
+        recognizer.cancelsTouchesInView = false
+        addGestureRecognizer(recognizer)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("NotePlacementLayer is created in code")
+    }
+
+    @objc private func tapped(_ recognizer: UITapGestureRecognizer) {
+        guard recognizer.state == .ended else { return }
+        onTap?(recognizer.location(in: self))
+    }
+
+    override func accessibilityActivate() -> Bool {
+        onActivate?() ?? false
+    }
+}
+
 final class PDFPageCanvasView: UIView, UIScrollViewDelegate {
     private let scroll = UIScrollView()
     private let surface = UIView()
     private let image = UIImageView()
     private let findHighlight = FindHighlightLayer()
     private let linkLayer = InternalLinkLayer()
+    private let noteLayer = NotePlacementLayer()
     private var renderedPage: PDFPage?
     private var renderedPageIndex = -1
     private var viewportStore: PageViewportStore?
@@ -212,6 +248,7 @@ final class PDFPageCanvasView: UIView, UIScrollViewDelegate {
         scroll.accessibilityIdentifier = "reader.scrollView"
         addSubview(scroll)
         surface.backgroundColor = .white
+        surface.accessibilityIdentifier = "reader.pageSurface"
         surface.layer.shadowColor = UIColor.black.cgColor
         surface.layer.shadowOpacity = 0.16
         surface.layer.shadowRadius = 5
@@ -222,6 +259,8 @@ final class PDFPageCanvasView: UIView, UIScrollViewDelegate {
         surface.addSubview(image)
         surface.addSubview(findHighlight)
         surface.addSubview(linkLayer)
+        surface.addSubview(noteLayer)
+        noteLayer.isHidden = true
     }
 
     required init?(coder: NSCoder) {
@@ -233,12 +272,36 @@ final class PDFPageCanvasView: UIView, UIScrollViewDelegate {
                    navigationToken: Int,
                    targetAnchor: NavigationAnchor, viewportStore: PageViewportStore,
                    labelForPage: (Int) -> String,
-                   onOpenLink: @escaping (InternalLink, NavigationViewport?) -> Void) {
+                   onOpenLink: @escaping (InternalLink, NavigationViewport?) -> Void,
+                   placingNote: Bool, onPlaceNote: @escaping (Int, CGPoint) -> Void) {
         self.viewportStore = viewportStore
+        linkLayer.isUserInteractionEnabled = !placingNote
+        noteLayer.isHidden = !placingNote
+        noteLayer.onTap = { [weak self] visual in
+            guard let self, let page = self.renderedPage else { return }
+            let crop = page.bounds(for: .cropBox)
+            let source = CGPoint(x: visual.x, y: self.pageSize.height - visual.y)
+                .applying(page.transform(for: .cropBox).inverted())
+            guard visual.x >= 0, visual.y >= 0,
+                  visual.x <= self.pageSize.width, visual.y <= self.pageSize.height,
+                  source.x.isFinite, source.y.isFinite, crop.contains(source) else { return }
+            onPlaceNote(self.renderedPageIndex, source)
+        }
+        noteLayer.onActivate = { [weak self] in
+            guard let self, let visible = self.captureViewport(),
+                  visible.pageIndex == self.renderedPageIndex else { return false }
+            onPlaceNote(visible.pageIndex, visible.center)
+            return true
+        }
         linkLayer.onOpenLink = { [weak self] link in
             onOpenLink(link, self?.captureViewport())
         }
-        if renderedPage !== page {
+        // PDFDocument may vend a different PDFPage wrapper for the same
+        // physical page during a SwiftUI state update (such as arming a note).
+        // Keep the person's current pan and zoom in that case.
+        let changedPage = renderedPageIndex != pageIndex ||
+            renderedPage?.document !== page.document
+        if changedPage {
             renderedPage = page
             renderedPageIndex = pageIndex
             viewportStore.current = nil
@@ -260,10 +323,12 @@ final class PDFPageCanvasView: UIView, UIScrollViewDelegate {
             findHighlight.frame = surface.bounds
             findHighlight.normalizedRects = findRects
             linkLayer.frame = surface.bounds
+            noteLayer.frame = surface.bounds
             scroll.contentSize = pageSize
             scroll.contentOffset = .zero
             resetZoom = true
         } else {
+            renderedPage = page
             renderedPageIndex = pageIndex
         }
 

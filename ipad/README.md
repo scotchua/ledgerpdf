@@ -1,6 +1,7 @@
 # LedgerPDF iPad reader prototype
 
-This is an offline, read-only iPad PDF reader. It opens a local PDF through a
+This offline iPad app reads an original PDF and can save a separate annotated
+copy. It opens a local PDF through a
 security-scoped, coordinated read into an immutable snapshot (128 MiB limit).
 It shows physical page position and native PDF page labels, including blank,
 Unicode, and duplicate labels. PDFKit renders the visible CropBox, rotation,
@@ -15,10 +16,18 @@ occurrences. Close Find to give the page more room while keeping the selected
 text highlighted. Scans without a saved text layer need OCR before Find can
 read them. The search reports incomplete coverage when it reaches a limit.
 
-The app uses only Apple PDFKit, CoreGraphics, Foundation, SwiftUI, and UIKit.
-It does not expose editable workpaper sessions, private review status or
-notes, annotation editing, OCR, or external link opening. Phone, web, and
-physical iPad use are outside this tested prototype.
+**Add note** places one standard PDF sticky note on an eligible page. Tap the
+page, enter the note, and review the preview. Choose a folder in Files and a
+new filename to save. Recipients with a PDF annotation viewer can read the
+note text. LedgerPDF preserves the original bytes and prior annotations and
+checks that the source still matches when it publishes the copy.
+
+The note writer supports single-revision, classic cross-reference PDFs up to
+32 MiB and 200 pages. Signed, encrypted, tagged, form, attachment, and private
+workpaper PDFs remain available for reading when supported by the reader.
+Saving a note adds a revision, so another note on that copy is outside this
+pilot. LedgerPDF uses the installed Apple frameworks. Physical iPad, Apple
+Pencil, and third-party Files provider behavior await device testing.
 
 ## Reproduce the synthetic Simulator check
 
