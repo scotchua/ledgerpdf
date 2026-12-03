@@ -78,6 +78,8 @@ final class NoteUITests: XCTestCase {
         XCTAssertTrue(pageTarget.waitForExistence(timeout: 8), app.debugDescription)
         XCTAssertGreaterThan(pageTarget.frame.width, beforeZoom.width * 1.05,
                              "Arming a note must keep the person's zoom")
+        XCTAssertGreaterThan(pageTarget.frame.width, afterZoom.width * 0.95,
+                             "Adding note controls must not shrink the zoomed page")
         let visible = pageTarget.frame.intersection(scroll.frame)
         XCTAssertFalse(visible.isNull || visible.isEmpty, "The rotated page must remain visible after pan")
         let chosen = CGPoint(x: visible.minX + visible.width * 0.70,
