@@ -8,6 +8,12 @@ private struct HighlightRequest: Identifiable {
     var id: String { match.id }
 }
 
+private struct PageLinksRequest: Identifiable {
+    let id = UUID()
+    let document: LocalPDF
+    let pageIndex: Int
+}
+
 /// The reader opens a local PDF into LocalPDF's immutable snapshot. Navigation
 /// changes only in-memory state; the picked file is never modified.
 struct ReaderView: View {
@@ -22,6 +28,11 @@ struct ReaderView: View {
     @State private var pageEntry = "1"
     @State private var showingLabels = false
     @State private var showingComments = false
+    @State private var pageLinksRequest: PageLinksRequest?
+    @State private var pageLinksFocusDocument: LocalPDF?
+    @State private var pageLinksFocusTarget: NavigationTarget?
+    @State private var pageLinksRefusal: String?
+    @AccessibilityFocusState private var pageLinksButtonFocused: Bool
     @State private var showingInk = false
     @State private var selectedComment: ReaderPDFComment?
     @State private var commentFocusRevision: String?
@@ -265,6 +276,46 @@ struct ReaderView: View {
                     .id(opened.sourceSHA256)
                 }
             }
+            .sheet(item: $pageLinksRequest, onDismiss: {
+                defer {
+                    pageLinksFocusDocument = nil
+                    pageLinksFocusTarget = nil
+                    pageLinksRefusal = nil
+                }
+                guard let pdf else { return }
+                if let target = pageLinksFocusTarget, pdf === pageLinksFocusDocument,
+                   pdf.currentTarget == target {
+                    focusPosition(after: target, in: pdf)
+                } else {
+                    pageLinksButtonFocused = true
+                }
+            }) { request in
+                    let opened = request.document
+                    let pinnedPage = request.pageIndex
+                    ReaderPageLinksPanel(document: opened, pageIndex: pinnedPage,
+                                         staleReason: pageLinksRefusal ?? (
+                            self.pdf !== opened
+                                ? "The opened PDF changed. Close and open Links again."
+                                : self.currentPageIndex != pinnedPage || opened.currentPageIndex != pinnedPage
+                                    ? "The physical page changed. Close and open Links again."
+                                    : nil),
+                                         onSelect: { index, row in
+                        guard self.pdf === opened, self.currentPageIndex == pinnedPage,
+                              opened.currentPageIndex == pinnedPage,
+                              let viewport = visibleViewport(in: opened),
+                              let target = opened.go(toPageLink: row, in: index, from: viewport) else {
+                            pageLinksRefusal = "The link or reading position changed. Close and open Links again."
+                            return
+                        }
+                        pageLinksRequest = nil
+                        navigate(target, in: opened)
+                        pageLinksFocusDocument = opened
+                        pageLinksFocusTarget = target
+                    }, onClose: {
+                        pageLinksRequest = nil
+                    })
+                    .id(request.id)
+            }
             .sheet(isPresented: $outlineSheet, onDismiss: {
                 if outlineSheetHandoff {
                     outlineSheetHandoff = false
@@ -331,6 +382,10 @@ struct ReaderView: View {
                 invalidateFind(clearWorker: true)
                 invalidateOutline()
                 cancelNote()
+                pageLinksRequest = nil
+                pageLinksFocusDocument = nil
+                pageLinksFocusTarget = nil
+                pageLinksRefusal = nil
             }
         }
     }
@@ -621,12 +676,35 @@ struct ReaderView: View {
             .frame(minHeight: 44)
 
             if let info = pdf.page(at: currentPageIndex) {
-                Text("Original label: \(ReaderPageLabel.display(info.label))")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .lineLimit(2)
-                    .accessibilityIdentifier("reader.pageLabel")
+                HStack(spacing: 12) {
+                    Text("Original label: \(ReaderPageLabel.display(info.label))")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .lineLimit(2)
+                        .accessibilityIdentifier("reader.pageLabel")
+                    Button {
+                        guard !showingInk, !showingLabels, !showingComments, !showingImporter,
+                              !showingNoteDraft, highlightRequest == nil, !outlineSheet else { return }
+                        pageEntryFocused = false
+                        showingFind = false
+                        closeOutline(restoreFocus: false)
+                        cancelNote()
+                        pageLinksFocusDocument = nil
+                        pageLinksFocusTarget = nil
+                        pageLinksRefusal = nil
+                        pageLinksRequest = PageLinksRequest(document: pdf, pageIndex: currentPageIndex)
+                    } label: {
+                        Text("Links on this page")
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+                    .keyboardShortcut("k", modifiers: [.command, .shift])
+                    .accessibilityFocused($pageLinksButtonFocused)
+                    .accessibilityIdentifier("reader.links.open")
+                }
             }
             if noteArmed {
                 VStack(alignment: .leading, spacing: 8) {
