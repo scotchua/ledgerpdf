@@ -10,6 +10,7 @@ import type { ExtractPlan, ExtractPreview, ExtractSaved, ExtractSelection } from
 import type { CropPageInfo, CropPagePlan, CropPagePreview } from '../shared/crop-page'
 import type { SearchableCopyBackend, SearchableCopyPreview } from '../shared/searchable-copy'
 import type { RedactionCopyInfo, RedactionCopyPreview } from '../shared/redaction-copy'
+import type { BookmarkIndexPlan, BookmarkIndexPreview } from '../shared/bookmark-index'
 import type { CompareSide, CompareSelection, ComparePageRequest, ComparePageResult } from '../shared/compare-pages'
 
 /**
@@ -40,6 +41,8 @@ const api = {
 
   probe: (filePath: string): Promise<{ ok: boolean; probe?: unknown; error?: string }> =>
     ipcRenderer.invoke('engine:probe', filePath),
+  bookmarkIndexPreview: (plan: BookmarkIndexPlan): Promise<BookmarkIndexPreview> =>
+    ipcRenderer.invoke('engine:bookmarkIndexPreview', plan),
 
   /** Positional words on one explicitly opened source page. */
   pageWords: (filePath: string, sourceIndex: number, expectedSha256: string): Promise<{ ok: boolean; text?: unknown; error?: string }> =>

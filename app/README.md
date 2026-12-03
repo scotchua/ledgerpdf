@@ -444,6 +444,19 @@ otherwise the finding dies in a chat log.
 Notes carry attribution like every other agent artifact, so the exported
 annotation reads `ABC (AI)`.
 
+## Print a workpaper index for the recipient
+
+When preparing a flattened recipient copy, select **Printable workpaper index**
+and review the entries before saving. The appendix prints your bookmark titles,
+page labels and physical page numbers. Recipients can click an entry or use its
+page number on paper. The appendix follows the original pages, so existing page
+references stay valid. Review the list for titles you intend to share.
+
+Changing the binder or the bookmark page-count option requires a fresh preview.
+LedgerPDF identifies any character its bundled print font cannot reproduce.
+Agents can call `binder_bookmark_index_preview` and pass the returned
+`preview_id` as `bookmarkIndexPreviewId` to `binder_export` with `flatten: true`.
+
 ## Bookmarks move sections, not just labels
 
 Dragging a bookmark in the panel moves **the pages it owns**, as one block, in
