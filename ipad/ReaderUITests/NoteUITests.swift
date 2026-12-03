@@ -37,6 +37,21 @@ final class NoteUITests: XCTestCase {
         XCTAssertFalse(app.buttons["reader.note.preview"].isEnabled,
                        "Whitespace alone is not a note draft")
         let cancel = app.buttons["reader.note.cancel"]
+        // The software keyboard can appear after XCTest has already delivered
+        // the text. iPadOS then moves the whole sheet, including this button.
+        let keyboard = app.keyboards.firstMatch
+        let raised = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            keyboard.exists && keyboard.frame.height > 160
+        }, object: nil)
+        // A hardware keyboard leaves just the accessory strip.
+        _ = XCTWaiter.wait(for: [raised], timeout: 4)
+        var previousFrame = CGRect.null
+        let stable = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            let frame = cancel.frame
+            defer { previousFrame = frame }
+            return !frame.isEmpty && frame.equalTo(previousFrame) && cancel.isHittable
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [stable], timeout: 8), .completed)
         XCTAssertGreaterThanOrEqual(cancel.frame.height, 44)
         cancel.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
         expectGone(app.textViews["reader.note.text"])
