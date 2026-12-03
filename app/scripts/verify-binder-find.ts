@@ -9,6 +9,8 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { authorizeBinderFindSource, findBinderBatch } from '../src/main/binder-find'
 import { runEngine } from '../src/mcp/engine'
+import { canAppendFoundFigure, isPrintedAmount, printedFigureCents, printedFigures, verifiedFindFigure } from '../src/renderer/src/printed-figures'
+import { samePrintedOccurrence } from '../src/renderer/src/session'
 import { verifyBinderFindEdges } from './verify-binder-find-defensive'
 // @ts-expect-error The shared test-only JavaScript helper has no declaration file.
 import { isolatedAgentAccess } from './lib/isolated-agent-access.mjs'
@@ -167,6 +169,35 @@ async function main() {
   assert.equal(more.hits.length, 1)
   assert.match(more.hits[0].row, /february/i)
   assert.notDeepEqual(first.hits[0].rect, more.hits[0].rect)
+  const wordsReply = await runEngine({ cmd: 'text', path: source, pages: [1], words: true, ocr: false,
+    validated_pdf_words: true, expected_sha256: sha256 })
+  const nativeWords = (wordsReply.text as { pages: { words: unknown[] }[] }).pages[0].words
+  const sourcePage = { id: more.hits[0].pageId, index: 1, rotate: 90, source: 'receipt', w: 792, h: 612 }
+  const receiptHit = more.hits[0]
+  const figure = verifiedFindFigure(nativeWords, sourcePage, sha256, 1, receiptHit)
+  assert.ok(figure && figure.value === 8175 && !figure.negative)
+  assert.match(figure.context, /february/i)
+  const comparison = verifiedFindFigure(nativeWords, sourcePage, sha256, 1, first.hits[0])
+  assert.ok(comparison && !samePrintedOccurrence(comparison.source, figure.source))
+  assert.ok(samePrintedOccurrence({ ...figure.source, rect: receiptHit.rect }, figure.source))
+  assert.equal(verifiedFindFigure(nativeWords, sourcePage, sha256, 1, { ...receiptHit, source: 'ocr' }), null)
+  assert.equal(verifiedFindFigure([...nativeWords, ...nativeWords], sourcePage, sha256, 1, receiptHit), null,
+    'two identical glyph boxes cannot identify one unique source occurrence')
+  assert.equal(verifiedFindFigure(nativeWords, sourcePage, sha256, 1, { ...receiptHit, text: '175' }), null)
+  assert.equal(isPrintedAmount('8,175.00 net'), false)
+  assert.equal(isPrintedAmount('1.234'), false)
+  assert.equal(isPrintedAmount('(125.00)'), true)
+  assert.equal(Object.is(printedFigureCents('(0.00)'), -0), true)
+  assert.equal(printedFigures([{ ...nativeWords[0] as object, t: '(0.00)', rawOccurrenceCount: 1 }],
+    sourcePage, sha256, 1)[0]?.negative, true)
+  const lines = Array.from({ length: 999 }, () => ({ value: 1, op: '+' as const }))
+  assert.equal(canAppendFoundFigure({ entries: lines }), true)
+  assert.equal(canAppendFoundFigure({ entries: [...lines, { value: 1, op: '+' }] }), false)
+  assert.equal(canAppendFoundFigure({ entries: lines, footing: { expectedCents: 99900, toleranceCents: 0 } }), false)
+  for (const invalid of ['(-125)', '125)-', '(125', '--25', '($-10)']) assert.equal(isPrintedAmount(invalid), false)
+  const [left, top, right, bottom] = figure.source.rect
+  assert.ok(samePrintedOccurrence(figure.source, { ...figure.source, page: 'another-import-of-this-page',
+    rect: [1 - bottom, left, 1 - top, right] }))
   if (!benchmark) {
     const none = await findBinderBatch({ ...request, query: queries[3] }, deps)
     assert.equal(none.skipped, 1, 'image-only page must be accounted for')

@@ -1409,6 +1409,26 @@ async function main(): Promise<number> {
       return t === 500 && Number.isFinite(t)
     })()
   )
+  // Row origin survives the save/read boundary and cannot be rewritten by a
+  // later keypad edit. Older human rows remain unlabelled.
+  {
+    const created = addTape(s, { page: s.pages[0].id, nx: 0.5, ny: 0.5,
+      entries: [{ value: 250, op: '+' }] })
+    const withAgent = pushTapeEntry(created.session, created.id,
+      { value: 12, op: '+', addedBy: 'agent' })
+    const saved = parseSession(JSON.parse(JSON.stringify(toSaved(withAgent))))
+    const entries = 'session' in saved ? saved.session.tapes?.find((tape) => tape.id === created.id)?.entries : undefined
+    check('saved agent tape row keeps attribution without relabelling a human row',
+      entries?.[0]?.addedBy === undefined && entries?.[1]?.addedBy === 'agent')
+    if ('session' in saved) {
+      const edited = updateTapeEntry(saved.session, created.id, 1,
+        { value: 13, addedBy: undefined })
+      const relabelAttempt = updateTapeEntry(edited, created.id, 0, { addedBy: 'agent' })
+      const rows = relabelAttempt.tapes?.find((tape) => tape.id === created.id)?.entries
+      check('editing a tape row cannot erase or forge its original attribution',
+        rows?.[0]?.addedBy === undefined && rows?.[1]?.addedBy === 'agent')
+    }
+  }
   check(
     'a chain tape shows a Result column; an add-only tape does not',
     (() => {

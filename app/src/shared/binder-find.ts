@@ -79,6 +79,8 @@ export async function readTextWindow(
 export interface BinderFindWord {
   t: string
   row?: string
+  /** Private validated extraction only: raw words with identical text and box. */
+  rawOccurrenceCount?: number
   nx: number
   ny: number
   box: [number, number, number, number]

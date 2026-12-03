@@ -11,7 +11,7 @@ import { SendOutPreflight } from './components/SendOutPreflight'
 import { MarkInspector } from './components/MarkInspector'
 import { ShapeInspector } from './components/ShapeInspector'
 import { Keypad } from './components/Keypad'
-import { sourceWordContext, sourceWordPresent, type TapeSourceCandidate } from './components/TapeSourcePicker'
+import { FIND_TAPE_LINE_LIMIT, sourceWordContext, sourceWordPresent, verifiedFindFigure, type TapeSourceCandidate } from './printed-figures'
 import { keypadButtonKeepsNativeKey, printedOperandMatchesOp, sourceHighlightForPage } from './tape-ui-routing'
 import { StatusMenu } from './components/StatusMenu'
 import { ColorMenu } from './components/ColorMenu'
@@ -113,6 +113,8 @@ import {
   type SourceDoc,
   type ToolKind,
   sourceOf,
+  samePrintedOccurrence,
+  tapeSourceIdentity,
   tapeSourceAvailable
 } from './session'
 import { reviewSnapshot } from './review'
@@ -257,8 +259,15 @@ export default function App(): React.JSX.Element {
   const [findInvalidated, setFindInvalidated] = useState(false)
   const [findChecking, setFindChecking] = useState(false)
   const [findSelectedKey, setFindSelectedKey] = useState<string | null>(null)
+  const [findTapeId, setFindTapeId] = useState('')
+  const [findTapeNotice, setFindTapeNotice] = useState<string | {
+    message: string; tape: string; line: number; source: TapeSource
+  }>('')
   const [findHighlight, setFindHighlight] = useState<{ hit: BinderFindHit; contextKey: string } | null>(null)
   const [findJumpSeq, setFindJumpSeq] = useState(0)
+  const findTapeMessage = typeof findTapeNotice === 'string' ? findTapeNotice :
+    samePrintedOccurrence(session.tapes?.find(t => t.id === findTapeNotice.tape)?.entries[findTapeNotice.line]?.source,
+      findTapeNotice.source) ? findTapeNotice.message : 'The tape changed. Select the figure again.'
   const findValidationSeq = useRef(0)
   const findReturnFocus = useRef<HTMLElement | null>(null)
   const cancelFindSelection = useCallback(() => {
@@ -365,6 +374,7 @@ export default function App(): React.JSX.Element {
       ? findHighlight.hit : null
   useEffect(() => {
     findValidationSeq.current += 1
+    setFindTapeNotice('')
     setFindChecking(false)
     setFindSelectedKey(null)
     setFindHighlight(null)
@@ -891,14 +901,18 @@ export default function App(): React.JSX.Element {
 
   const openFind = useCallback(() => {
     if (!session.pages.length || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
-    if (!findOpen) findReturnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    if (!findOpen) {
+      findReturnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+      setFindTapeId(activeTape && !activeTape.footing ? activeTape.id : '')
+      setFindTapeNotice('')
+    }
     setReviewOpen(false)
     setTouchToolsOpen(false)
     setTouchOutlineOpen(false)
     setTouchPagesOpen(false)
     setFindOpen(true)
     setFindFocusSeq((number) => number + 1)
-  }, [findOpen, session.pages.length, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
+  }, [findOpen, session.pages.length, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen, activeTape])
 
   const closeFind = useCallback(() => {
     findValidationSeq.current += 1
@@ -937,6 +951,9 @@ export default function App(): React.JSX.Element {
     const source = page ? sourceOf(session, page) : undefined
     const request = ++findValidationSeq.current
     const context = findContextKey
+    setFindTapeNotice('')
+    setFindSelectedKey(null)
+    setFindHighlight(null)
     setFindChecking(true)
     try {
       if (!page || !source?.fingerprint?.sha256 || !source.path || (source.kind === 'image' && !findOcr))
@@ -967,6 +984,56 @@ export default function App(): React.JSX.Element {
       if (request === findValidationSeq.current && latestFindContext.current === context) setFindChecking(false)
     }
   }, [findOpen, findInvalidated, findState.hits, session, findContextKey, findQuery, findOcr])
+
+  const addFindFigure = async (): Promise<void> => {
+    const hit = displayedFindHighlight
+    const page = hit && session.pages.find((item) => item.id === hit.pageId)
+    const source = page && sourceOf(session, page)
+    const tape = session.tapes?.find((item) => item.id === findTapeId)
+    if (!hit || hit.source !== 'native' || !page || !source?.fingerprint?.sha256 || source.kind !== 'pdf' ||
+        !tape || tape.footing || findChecking) return
+    if (tape.entries.length >= FIND_TAPE_LINE_LIMIT) {
+      setFindTapeNotice('This tape has reached the 1,000-row limit.')
+      return
+    }
+    const origin = tapeSourceIdentity(session, page)
+    if (!origin.fingerprint) {
+      setFindTapeNotice('This page has no verified source revision.')
+      return
+    }
+    const request = ++findValidationSeq.current
+    const revision = liveRevision.current
+    const context = findContextKey
+    const current = (): boolean => request === findValidationSeq.current && latestFindContext.current === context
+    setFindChecking(true)
+    setFindTapeNotice('')
+    try {
+      const read = await window.wpt.pageWords(source.path, page.index, source.fingerprint.sha256)
+      if (!current()) return
+      if (revision !== liveRevision.current) throw new Error('The binder changed. Select the figure again.')
+      const data = read.text as { pages?: Array<{ words?: unknown[]; words_truncated?: boolean; source?: string }> } | undefined
+      const extracted = data?.pages?.[0]
+      if (!read.ok || extracted?.source !== 'pdf' || extracted.words_truncated || !Array.isArray(extracted.words))
+        throw new Error('This figure could not be verified against the current PDF.')
+      const figure = verifiedFindFigure(extracted.words, page, origin.fingerprint, origin.sourceIndex, hit)
+      if (!figure) throw new Error('Choose one unambiguous PDF-native amount and inspect it on the page.')
+      if (tape.entries.some((entry) => samePrintedOccurrence(entry.source, figure.source))) {
+        setFindTapeNotice('This printed figure is already on the selected tape.')
+        return
+      }
+      const entry: TapeEntry = { value: figure.value, op: figure.negative ? '-' : '+',
+        source: { ...figure.source, context: figure.context } }
+      // React may already have queued a live agent update. Never replace it
+      // with the session captured before verification.
+      applyWith((previous) => previous === session ? pushTapeEntry(previous, tape.id, entry) : previous)
+      setFindTapeNotice({ message: `Added ${figure.source.text} to ${tape.title || tape.id}.`,
+        tape: tape.id, line: tape.entries.length, source: figure.source })
+    } catch (error) {
+      if (current()) setFindTapeNotice(error instanceof Error ? error.message : 'The selected figure could not be verified.')
+    } finally {
+      if (current()) setFindChecking(false)
+    }
+  }
 
   const stepFindHit = useCallback((direction: -1 | 1) => {
     const hits = findState.hits
@@ -3480,7 +3547,11 @@ export default function App(): React.JSX.Element {
       {findOpen && <BinderFindPanel session={session} query={findQuery} ocr={findOcr}
         state={findState} searchable={findSearchable} unsearchable={findUnsearchable} imageNeedsOcr={findImageNeedsOcr}
         activeKey={findSelectedKey} checking={findChecking} invalidated={findInvalidated}
+        selectedFigure={displayedFindHighlight}
         focusSeq={findFocusSeq} onQuery={changeFindQuery} onOcr={changeFindOcr}
+        tapeId={findTapeId} tapeNotice={findTapeMessage}
+        onTape={(id) => { setFindTapeId(id); setFindTapeNotice('') }}
+        onAddFigure={() => void addFindFigure()}
         onSelect={(hit) => void activateFindHit(hit)} onStep={stepFindHit} onStop={stopFind} onClose={closeFind} />}
 
       {reviewOpen && (

@@ -591,6 +591,19 @@ const tapeSourceSchema = z.object({
 })
 export type TapeSource = z.infer<typeof tapeSourceSchema>
 
+/** Search rounds rotated bounds to five decimals. Keep distinct printed rows separate. */
+export function samePrintedOccurrence(first: TapeSource | undefined, second: TapeSource): boolean {
+  if (!first || first.sourceIndex !== second.sourceIndex || first.fingerprint !== second.fingerprint) return false
+  const matches = (box: number[]) => box.every((edge, i) => Math.abs(edge - second.rect[i]) < 0.00001)
+  if (matches(first.rect)) return true
+  if (first.page === second.page || first.text !== second.text) return false
+  // The same physical source page can be imported twice with different
+  // rotations. A saved binder may already have baked one turn into its PDF.
+  const [x0, y0, x1, y1] = first.rect
+  return matches([1 - y1, x0, 1 - y0, x1]) || matches([1 - x1, 1 - y1, 1 - x0, 1 - y0]) ||
+    matches([y0, 1 - x1, y1, 1 - x0])
+}
+
 export function tapeSourceIdentity(session: Session, page: BinderPage) {
   if (page.source === BINDER_SOURCE_ID) {
     // A linked binder page without recorded origin cannot substantiate an old
@@ -615,6 +628,8 @@ export function tapeSourceAvailable(session: Session, source: TapeSource): boole
 export interface TapeEntry {
   value: number
   op: TapeOp
+  /** An immutable record of an agent-appended row. Absent on human and legacy rows. */
+  addedBy?: 'agent'
   /** Optional per-line label — the "Note" column. */
   note?: string
   source?: TapeSource
@@ -1783,7 +1798,8 @@ export function toTapeEntry(v: TapeEntry | number): TapeEntry {
     return v < 0 ? { value: -v, op: '-' } : { value: v, op: '+' }
   }
   const op = (TAPE_OPS as readonly string[]).includes(v.op) ? v.op : '+'
-  return { value: v.value, op, ...(v.note ? { note: v.note } : {}), ...(v.source ? { source: v.source } : {}) }
+  return { value: v.value, op, ...(v.note ? { note: v.note } : {}), ...(v.source ? { source: v.source } : {}),
+    ...(v.addedBy === 'agent' ? { addedBy: 'agent' as const } : {}) }
 }
 
 /** "1,200.00" / "-50.00" — adding-machine convention, minus sign not parens. */
@@ -2055,7 +2071,9 @@ export function updateTapeEntry(
   if (!tape || index < 0 || index >= tape.entries.length) return session
   const entries = tape.entries.map((e, i) => {
     if (i !== index) return e
-    const next = { ...e, ...patch }
+    // Figure edits and notes never rewrite who originally appended the line.
+    const { addedBy: _ignored, ...editable } = patch
+    const next = { ...e, ...editable }
     if (!('source' in patch) &&
       ((patch.value !== undefined && patch.value !== e.value) || (patch.op !== undefined && patch.op !== e.op))) {
       delete next.source
