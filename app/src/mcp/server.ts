@@ -65,6 +65,9 @@ import { assertLiveEndpointUnchanged, assertNoActiveLiveEndpoint,
 import { redactionPageLimit, redactionBatchLimit, redactionBatchPreviewSchema, redactionBatchApplySchema,
   sameRedactionAreas, redactionOutputByteLimit, type RedactionBatchArea } from '../shared/redaction-copy'
 import { checkedIndexPreview, parseIndexPlan } from '../shared/bookmark-index'
+import { checkedRegisterPreview, parseRegister, registerDigest } from '../shared/exception-register'
+import { checkedWorkbook, publishWorkbook } from '../shared/exception-workbook-file'
+import { exceptionRegister } from '../renderer/src/exception-register'
 import { compareInfoSchema, comparePageNumberSchema, comparePagesSchema,
   compareShaSchema, publicComparison, safeCompareError } from './compare-pages'
 import { EXTRACT_MAX_SELECTED_PAGES, EXTRACT_MAX_SOURCE_PAGES, extractApplySchema,
@@ -3244,6 +3247,85 @@ registerTool(
     return text(`Added ${source.text} to tape ${tapeId}, line ${line} (${negative ? '-' : '+'}${formatAmount(entry.value)}). This in-place tape edit cannot be undone by agent-run revert.`)
   }
 )
+
+const currentExceptionRegister = () => parseRegister(exceptionRegister(session))
+const privateRegisterWarning = 'This internal workbook includes recorded finding and follow-up text. Save it only in an approved internal folder; it is never attached to a recipient PDF.'
+
+function resolveNewRegisterWorkbook(requested: string): string {
+  const output = resolveAllowedPath(requested, { mustExist: false,
+    purpose: 'writing an internal exception workbook' })
+  if (!/\.xlsx$/i.test(output) || isEditCopyStagePath(output) ||
+      output.split(path.sep).some(part => /^\.ledgerpdf-exception-register-/i.test(part))) {
+    throw new Error('Choose a new .xlsx destination outside private preparation folders.')
+  }
+  try {
+    lstatSync(output)
+    throw new Error('Refusing to overwrite an existing workbook.')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+  return output
+}
+
+registerTool('binder_exception_register_preview', {
+  title: 'Preview the internal footing exception register',
+  description: 'Read-only preview of every saved open footing exception and recorded follow-up in review order, including current or former physical page and logical label. The rows can contain private client findings and human/agent notes. This does not save or attach a workbook to the recipient PDF.',
+  inputSchema: {}
+}, async () => {
+  try {
+    const plan = currentExceptionRegister()
+    const snapshot = JSON.stringify(plan)
+    const response = await runEngine({ cmd: 'exception_register_preview', register: plan })
+    if (!response.ok) return fail('The exception register could not be prepared.')
+    const preview = checkedRegisterPreview(response.result, plan)
+    if (JSON.stringify(currentExceptionRegister()) !== snapshot)
+      return fail('The exception register changed. Preview it again.')
+    return text(JSON.stringify({ ok: true, result: { ...preview,
+      rows: plan.exceptions, warning: privateRegisterWarning } }))
+  } catch (error) {
+    return fail(error instanceof Error ? error.message : 'The exception register could not be verified.')
+  }
+})
+
+registerTool('binder_export_exception_register', {
+  title: 'Export a separate internal exception workbook',
+  description: 'Write a new .xlsx workbook from the exact preview ID to an approved internal folder. This contains private finding and follow-up text, is not attached to the binder PDF, and never changes the binder. Standalone agent mode only; an existing destination is refused.',
+  inputSchema: {
+    previewId: registerDigest.describe('Exact digest from binder_exception_register_preview.'),
+    output: z.string().describe('New .xlsx path in an approved internal folder.')
+  }
+}, async ({ previewId, output: requested }) => {
+  if (owner) return fail('Turn off live access before exporting the internal exception workbook.')
+  try {
+    const plan = currentExceptionRegister()
+    const snapshot = JSON.stringify(plan)
+    const destination = resolveNewRegisterWorkbook(requested)
+    await assertNoActiveLiveEndpoint()
+    const response = await runEngine({ cmd: 'exception_register_workbook',
+      register: plan, previewId })
+    if (!response.ok) return fail('The exception register changed or could not be prepared. Preview it again.')
+    const workbook = checkedWorkbook(response.result, plan, previewId)
+    if (JSON.stringify(currentExceptionRegister()) !== snapshot)
+      return fail('The exception register changed. Preview it again.')
+    const endpoint = await assertNoActiveLiveEndpoint()
+    const published = publishWorkbook(destination, workbook, () => {
+      if (owner || JSON.stringify(currentExceptionRegister()) !== snapshot ||
+          resolveNewRegisterWorkbook(requested) !== destination) {
+        throw new Error('The register or approved destination changed before publication.')
+      }
+      assertLiveEndpointUnchanged(endpoint)
+      if (owner) throw new Error('Live access started before workbook publication.')
+    })
+    return text(JSON.stringify({ ok: true, result: {
+      output: destination, workbookSha256: workbook.sha256,
+      exceptionCount: plan.exceptions.length,
+      followUpCount: plan.exceptions.reduce((sum, row) => sum + row.followUps.length, 0),
+      ...(published.warning ? { warning: published.warning } : {})
+    } }))
+  } catch (error) {
+    return fail(error instanceof Error ? error.message : 'The exception workbook could not be published.')
+  }
+})
 
 registerTool('binder_bookmark_index_preview', {
   title: 'Preview a printable workpaper index',

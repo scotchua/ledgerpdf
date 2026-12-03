@@ -11,6 +11,7 @@ import type { CropPageInfo, CropPagePlan, CropPagePreview } from '../shared/crop
 import type { SearchableCopyBackend, SearchableCopyPreview } from '../shared/searchable-copy'
 import type { RedactionBatchArea, RedactionBatchPreview, RedactionCopyInfo, RedactionCopyPreview } from '../shared/redaction-copy'
 import type { BookmarkIndexPlan, BookmarkIndexPreview } from '../shared/bookmark-index'
+import type { ExceptionRegister, RegisterPreview } from '../shared/exception-register'
 import type { CompareSide, CompareSelection, ComparePageRequest, ComparePageResult } from '../shared/compare-pages'
 
 /**
@@ -43,6 +44,14 @@ const api = {
     ipcRenderer.invoke('engine:probe', filePath),
   bookmarkIndexPreview: (plan: BookmarkIndexPlan): Promise<BookmarkIndexPreview> =>
     ipcRenderer.invoke('engine:bookmarkIndexPreview', plan),
+  exceptionRegisterPreview: (plan: ExceptionRegister): Promise<RegisterPreview> =>
+    ipcRenderer.invoke('exceptionRegister:preview', plan),
+  exceptionRegisterPrepare: (plan: ExceptionRegister, previewId: string): Promise<{ grantId: string } | null> =>
+    ipcRenderer.invoke('exceptionRegister:prepare', plan, previewId),
+  exceptionRegisterPublish: (grantId: string, previewId: string): Promise<{ output: string; warning?: string }> =>
+    ipcRenderer.invoke('exceptionRegister:publish', grantId, previewId),
+  exceptionRegisterDiscard: (grantId: string): Promise<void> =>
+    ipcRenderer.invoke('exceptionRegister:discard', grantId),
 
   /** Positional words on one explicitly opened source page. */
   pageWords: (filePath: string, sourceIndex: number, expectedSha256: string): Promise<{ ok: boolean; text?: unknown; error?: string }> =>
