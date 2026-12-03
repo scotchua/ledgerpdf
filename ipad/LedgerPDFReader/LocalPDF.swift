@@ -1,6 +1,7 @@
 import Foundation
 import CoreGraphics
 import PDFKit
+import CryptoKit
 
 /// Physical PDF metadata. The label is native PDF metadata and may be empty or duplicated.
 struct PageInfo {
@@ -87,12 +88,15 @@ enum LocalPDFError: Error {
 /// `document` to an action-enabled PDFView would bypass this link whitelist.
 final class LocalPDF {
     static let maximumBytes = 128 * 1024 * 1024
+    static let maximumBackEntries = 256
 
     private let snapshot: Data
+    let sourceSHA256: String
     let document: PDFDocument
     private let coreDocument: CGPDFDocument
     private var current: NavigationTarget
     private var backStack: [NavigationTarget] = []
+    private let sourceContainsEscapedNameNUL: Bool
 
     var pageCount: Int { document.pageCount }
     var currentPageIndex: Int { current.pageIndex }
@@ -113,8 +117,27 @@ final class LocalPDF {
         }
     }
 
-    private init(snapshot: Data, document: PDFDocument, coreDocument: CGPDFDocument) {
+    /// Parse the immutable opened bytes on a worker queue. The callback is off
+    /// main, like Find; the display's PDFKit document is never shared with it.
+    func makeOfflineOutlineWorker(
+        completion: @escaping (Result<OfflinePDFOutlineWorker, Error>) -> Void
+    ) {
+        let openedBytes = snapshot
+        let callback = OfflineFindCompletionBox(completion)
+        DispatchQueue.global(qos: .userInitiated).async {
+            callback.run(Result { try OfflinePDFOutlineWorker(snapshot: openedBytes) })
+        }
+    }
+
+    private init(snapshot: Data, document: PDFDocument, coreDocument: CGPDFDocument,
+                 containsEscapedNameNUL: Bool) {
         self.snapshot = snapshot
+        self.sourceSHA256 = SHA256.hash(data: snapshot).map { String(format: "%02x", $0) }.joined()
+        // CoreGraphics exposes PDF names as NUL-terminated C strings. A PDF
+        // name containing #00 could otherwise alias a shorter dictionary key.
+        // This conservative byte check may disable name destinations when the
+        // same literal appears elsewhere in the PDF; direct arrays still work.
+        self.sourceContainsEscapedNameNUL = containsEscapedNameNUL
         self.document = document
         self.coreDocument = coreDocument
         self.current = NavigationTarget(pageIndex: 0, point: nil)
@@ -135,10 +158,13 @@ final class LocalPDF {
         if let coordinatorError { throw coordinatorError }
         guard let readResult else { throw LocalPDFError.unreadablePDF }
         let bytes = try readResult.get()
+        let containsEscapedNameNUL = bytes.range(of: Data("#00".utf8)) != nil
         guard let provider = CGDataProvider(data: bytes as CFData),
               let core = CGPDFDocument(provider), core.numberOfPages > 0,
               !core.isEncrypted else { throw LocalPDFError.unreadablePDF }
-        guard !hasDocumentAction(core) else { throw LocalPDFError.unsafePDFAction }
+        guard !hasDocumentAction(core, containsEscapedNameNUL: containsEscapedNameNUL) else {
+            throw LocalPDFError.unsafePDFAction
+        }
         guard let pdf = PDFDocument(data: bytes), pdf.pageCount == core.numberOfPages,
               !pdf.isLocked else { throw LocalPDFError.unreadablePDF }
         // The UI only displays a static thumbnail and dispatches our whitelisted
@@ -152,10 +178,12 @@ final class LocalPDF {
                 }
             }
         }
-        return LocalPDF(snapshot: bytes, document: pdf, coreDocument: core)
+        return LocalPDF(snapshot: bytes, document: pdf, coreDocument: core,
+                        containsEscapedNameNUL: containsEscapedNameNUL)
     }
 
-    private static func hasDocumentAction(_ pdf: CGPDFDocument) -> Bool {
+    private static func hasDocumentAction(_ pdf: CGPDFDocument,
+                                          containsEscapedNameNUL: Bool) -> Bool {
         guard let catalog = pdf.catalog else { return true }
         var value: CGPDFObjectRef?
         if CGPDFDictionaryGetObject(catalog, "AA", &value) { return true }
@@ -170,7 +198,8 @@ final class LocalPDF {
                 var action: CGPDFDictionaryRef?
                 guard CGPDFDictionaryGetDictionary(catalog, "OpenAction", &action), let action,
                       name(action, "S") == "GoTo",
-                      let destination = destinationArray(action, "D", in: pdf),
+                      let destination = destinationArray(action, "D", in: pdf,
+                          containsEscapedNameNUL: containsEscapedNameNUL),
                       destinationPageIndex(destination, pdf) != nil else { return true }
             }
         }
@@ -180,7 +209,7 @@ final class LocalPDF {
         return false
     }
 
-    private static func destinationPageIndex(_ destination: CGPDFArrayRef,
+    static func destinationPageIndex(_ destination: CGPDFArrayRef,
                                               _ pdf: CGPDFDocument) -> Int? {
         guard explicitTarget(destination) != nil else { return nil }
         var target: CGPDFDictionaryRef?
@@ -188,31 +217,55 @@ final class LocalPDF {
         return (1...pdf.numberOfPages).first { pdf.page(at: $0)?.dictionary == target }.map { $0 - 1 }
     }
 
-    private static func destinationArray(_ dictionary: CGPDFDictionaryRef, _ key: String,
-                                         in pdf: CGPDFDocument) -> CGPDFArrayRef? {
+    private enum NamedNamespace { case legacyName, nameTreeString }
+
+    static func destinationArray(_ dictionary: CGPDFDictionaryRef, _ key: String,
+                                 in pdf: CGPDFDocument,
+                                 containsEscapedNameNUL: Bool) -> CGPDFArrayRef? {
         var direct: CGPDFArrayRef?
         if CGPDFDictionaryGetArray(dictionary, key, &direct), let direct { return direct }
         var named: UnsafePointer<CChar>?
-        if CGPDFDictionaryGetName(dictionary, key, &named), let named {
-            return namedDestination(String(cString: named), in: pdf)
+        if CGPDFDictionaryGetName(dictionary, key, &named), let named,
+           !containsEscapedNameNUL,
+           let bytes = rawNameBytes(named) {
+            return namedDestination(bytes, namespace: .legacyName, in: pdf)
         }
         var text: CGPDFStringRef?
         if CGPDFDictionaryGetString(dictionary, key, &text), let text,
-           let key = CGPDFStringCopyTextString(text) as String? {
-            return namedDestination(key, in: pdf)
+           let bytes = rawStringBytes(text) {
+            return namedDestination(bytes, namespace: .nameTreeString, in: pdf)
         }
         return nil
     }
 
-    private static func namedDestination(_ key: String, in pdf: CGPDFDocument) -> CGPDFArrayRef? {
-        guard !key.isEmpty && key.utf8.count <= 256, let catalog = pdf.catalog else { return nil }
-        var legacy: CGPDFDictionaryRef?
-        if CGPDFDictionaryGetDictionary(catalog, "Dests", &legacy), let legacy {
+    private static func rawNameBytes(_ pointer: UnsafePointer<CChar>) -> Data? {
+        let count = strnlen(pointer, 257)
+        guard count > 0 && count <= 256 else { return nil }
+        let bytes = Data(bytes: pointer, count: count)
+        guard bytes.allSatisfy({ $0 >= 0x21 && $0 <= 0x7e }) else { return nil }
+        return bytes
+    }
+
+    private static func rawStringBytes(_ value: CGPDFStringRef) -> Data? {
+        let count = CGPDFStringGetLength(value)
+        guard count > 0 && count <= 256,
+              let pointer = CGPDFStringGetBytePtr(value) else { return nil }
+        return Data(bytes: pointer, count: count)
+    }
+
+    private static func namedDestination(_ key: Data, namespace: NamedNamespace,
+                                         in pdf: CGPDFDocument) -> CGPDFArrayRef? {
+        guard let catalog = pdf.catalog else { return nil }
+        if namespace == .legacyName {
+            guard let ascii = String(data: key, encoding: .ascii) else { return nil }
+            var legacy: CGPDFDictionaryRef?
+            guard CGPDFDictionaryGetDictionary(catalog, "Dests", &legacy), let legacy else { return nil }
             var array: CGPDFArrayRef?
-            if CGPDFDictionaryGetArray(legacy, key, &array), let array { return array }
+            if CGPDFDictionaryGetArray(legacy, ascii, &array), let array { return array }
             var wrapped: CGPDFDictionaryRef?
-            if CGPDFDictionaryGetDictionary(legacy, key, &wrapped), let wrapped,
+            if CGPDFDictionaryGetDictionary(legacy, ascii, &wrapped), let wrapped,
                CGPDFDictionaryGetArray(wrapped, "D", &array), let array { return array }
+            return nil
         }
         var names: CGPDFDictionaryRef?
         var tree: CGPDFDictionaryRef?
@@ -220,40 +273,50 @@ final class LocalPDF {
               CGPDFDictionaryGetDictionary(names, "Dests", &tree), let tree else { return nil }
         var visited = 0
         var scannedPairs = 0
-        func visit(_ node: CGPDFDictionaryRef, _ depth: Int) -> CGPDFArrayRef? {
+        var found: CGPDFArrayRef?
+        var invalid = false
+        func visit(_ node: CGPDFDictionaryRef, _ depth: Int) {
             visited += 1
-            guard depth <= 16 && visited <= 2048 else { return nil }
+            guard depth <= 16 && visited <= 2048 else { invalid = true; return }
             var entries: CGPDFArrayRef?
             if CGPDFDictionaryGetArray(node, "Names", &entries), let entries {
                 let count = CGPDFArrayGetCount(entries)
-                guard count <= 4096 && count % 2 == 0 else { return nil }
+                guard count <= 8192 && count % 2 == 0 else { invalid = true; return }
                 for offset in stride(from: 0, to: count, by: 2) {
                     scannedPairs += 1
-                    guard scannedPairs <= 4096 else { return nil }
+                    guard scannedPairs <= 4096 else { invalid = true; return }
                     var label: CGPDFStringRef?
                     guard CGPDFArrayGetString(entries, offset, &label), let label,
-                          let name = CGPDFStringCopyTextString(label) as String? else { return nil }
-                    if name != key { continue }
+                          let bytes = rawStringBytes(label) else { invalid = true; return }
+                    if bytes != key { continue }
+                    if found != nil { invalid = true; return }
                     var array: CGPDFArrayRef?
-                    if CGPDFArrayGetArray(entries, offset + 1, &array), let array { return array }
+                    if CGPDFArrayGetArray(entries, offset + 1, &array), let array {
+                        found = array
+                        continue
+                    }
                     var wrapped: CGPDFDictionaryRef?
                     if CGPDFArrayGetDictionary(entries, offset + 1, &wrapped), let wrapped,
-                       CGPDFDictionaryGetArray(wrapped, "D", &array), let array { return array }
-                    return nil
+                       CGPDFDictionaryGetArray(wrapped, "D", &array), let array {
+                        found = array
+                    } else { invalid = true; return }
                 }
             }
             var kids: CGPDFArrayRef?
             if CGPDFDictionaryGetArray(node, "Kids", &kids), let kids {
-                guard CGPDFArrayGetCount(kids) <= 256 else { return nil }
+                guard CGPDFArrayGetCount(kids) <= 256 else { invalid = true; return }
                 for offset in 0..<CGPDFArrayGetCount(kids) {
                     var child: CGPDFDictionaryRef?
-                    guard CGPDFArrayGetDictionary(kids, offset, &child), let child else { return nil }
-                    if let result = visit(child, depth + 1) { return result }
+                    guard CGPDFArrayGetDictionary(kids, offset, &child), let child else {
+                        invalid = true
+                        return
+                    }
+                    visit(child, depth + 1)
                 }
             }
-            return nil
         }
-        return visit(tree, 0)
+        visit(tree, 0)
+        return invalid ? nil : found
     }
 
     private static func readBoundedSnapshot(_ url: URL) throws -> Data {
@@ -330,10 +393,12 @@ final class LocalPDF {
             var destinationArray: CGPDFArrayRef?
             if CGPDFDictionaryGetDictionary(rawAnnotation, "A", &action), let action {
                 guard Self.name(action, "S") == "GoTo",
-                      let resolved = Self.destinationArray(action, "D", in: coreDocument) else { continue }
+                      let resolved = Self.destinationArray(action, "D", in: coreDocument,
+                          containsEscapedNameNUL: sourceContainsEscapedNameNUL) else { continue }
                 destinationArray = resolved
             } else {
-                guard let resolved = Self.destinationArray(rawAnnotation, "Dest", in: coreDocument) else { continue }
+                guard let resolved = Self.destinationArray(rawAnnotation, "Dest", in: coreDocument,
+                    containsEscapedNameNUL: sourceContainsEscapedNameNUL) else { continue }
                 destinationArray = resolved
             }
             guard let destinationArray,
@@ -344,7 +409,7 @@ final class LocalPDF {
         return found
     }
 
-    private static func name(_ dictionary: CGPDFDictionaryRef, _ key: String) -> String? {
+    static func name(_ dictionary: CGPDFDictionaryRef, _ key: String) -> String? {
         var pointer: UnsafePointer<CChar>?
         guard CGPDFDictionaryGetName(dictionary, key, &pointer), let pointer else { return nil }
         return String(cString: pointer)
@@ -377,7 +442,7 @@ final class LocalPDF {
                       width: abs(right - left), height: abs(top - bottom))
     }
 
-    private static func explicitTarget(_ array: CGPDFArrayRef) -> NavigationAnchor? {
+    static func explicitTarget(_ array: CGPDFArrayRef) -> NavigationAnchor? {
         guard CGPDFArrayGetCount(array) >= 2 else { return nil }
         var targetPage: CGPDFDictionaryRef?
         guard CGPDFArrayGetDictionary(array, 0, &targetPage), targetPage != nil else { return nil }
@@ -412,9 +477,22 @@ final class LocalPDF {
         let next = NavigationTarget(pageIndex: link.targetPageIndex, anchor: link.targetAnchor,
                                     point: link.targetPoint)
         if next != current {
-            backStack.append(sourceForHistory(viewport))
+            pushHistory(sourceForHistory(viewport))
             current = next
         }
+        return current
+    }
+
+    @discardableResult
+    func go(toOutline row: OfflineOutlineRow,
+            from viewport: NavigationViewport) -> NavigationTarget? {
+        guard row.sourceSHA256 == sourceSHA256, row.kind == .destination,
+              let next = row.target, next.pageIndex >= 0, next.pageIndex < pageCount,
+              row.pageIndex == next.pageIndex,
+              let source = measuredSourceForHistory(viewport) else { return nil }
+        // Even a same-page outline jump records the live reading location.
+        pushHistory(source)
+        current = next
         return current
     }
 
@@ -424,24 +502,34 @@ final class LocalPDF {
         guard index >= 0 && index < document.pageCount else { return nil }
         let next = NavigationTarget(pageIndex: index, point: point)
         if next != current || recordReadingPosition {
-            backStack.append(sourceForHistory(viewport))
+            pushHistory(sourceForHistory(viewport))
             current = next
         }
         return current
     }
 
     private func sourceForHistory(_ viewport: NavigationViewport?) -> NavigationTarget {
-        guard let viewport, viewport.pageIndex == current.pageIndex,
+        guard let viewport, let measured = measuredSourceForHistory(viewport) else { return current }
+        return measured
+    }
+
+    private func measuredSourceForHistory(_ viewport: NavigationViewport) -> NavigationTarget? {
+        guard viewport.pageIndex == current.pageIndex,
               let crop = page(at: current.pageIndex)?.cropBox,
               viewport.center.x.isFinite, viewport.center.y.isFinite,
               viewport.center.x >= crop.minX, viewport.center.x <= crop.maxX,
               viewport.center.y >= crop.minY, viewport.center.y <= crop.maxY,
               viewport.relativeZoom.isFinite,
-              viewport.relativeZoom > 0 else { return current }
+              viewport.relativeZoom > 0 else { return nil }
         return NavigationTarget(pageIndex: current.pageIndex,
                                 anchor: .viewport(center: viewport.center,
                                                   relativeZoom: viewport.relativeZoom),
                                 point: viewport.center)
+    }
+
+    private func pushHistory(_ source: NavigationTarget) {
+        if backStack.count == Self.maximumBackEntries { backStack.removeFirst() }
+        backStack.append(source)
     }
 
     @discardableResult

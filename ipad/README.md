@@ -8,6 +8,13 @@ and saved static annotation appearances. Only explicit internal GoTo links
 are touchable. Back returns to the prior reading position. External link actions and PDF
 scripts are never dispatched by the reader.
 
+**Outline** displays the bookmarks saved in the PDF. Expand a heading to
+see its entries, then select a destination by title, physical page and
+original page label. A wide landscape window keeps the outline beside the
+page. Smaller windows show a sheet. Back restores the reading location and
+zoom from before the jump. External actions and unrecognized destinations
+appear as unavailable. The reader reports when an outline exceeds its limits.
+
 **Find** searches the saved text layer offline. Press Command-F or tap the
 magnifying glass, enter a word or phrase, then select the result by physical
 page, original label and surrounding line. Previous and Next move among
@@ -27,6 +34,7 @@ The fixture generator uses the already installed Python test environment
 
 ```sh
 engine/.venv/bin/python ipad/Tests/make_fixture.py /tmp/ledgerpdf-reader-test.pdf
+engine/.venv/bin/python ipad/Tests/make_outline_fixture.py /tmp/ledgerpdf-outline-test.pdf
 engine/.venv/bin/python ipad/Tests/make_find_fixture.py /tmp/ledgerpdf-find-test.pdf
 # Use an installed, booted iPad simulator. Replace this value with its UDID.
 sim_id='<UDID>'
@@ -37,6 +45,7 @@ xcodebuild -project ipad/LedgerPDFReader.xcodeproj -scheme LedgerPDFReader \
 xcrun simctl install "$sim_id" "$build_dir/Build/Products/Debug-iphonesimulator/LedgerPDFReader.app"
 container="$(xcrun simctl get_app_container "$sim_id" org.ledgerpdf.reader data)"
 cp /tmp/ledgerpdf-reader-test.pdf "$container/Documents/ledgerpdf-reader-test.pdf"
+cp /tmp/ledgerpdf-outline-test.pdf "$container/Documents/ledgerpdf-outline-test.pdf"
 cp /tmp/ledgerpdf-find-test.pdf "$container/Documents/ledgerpdf-find-test.pdf"
 xcodebuild -project ipad/LedgerPDFReader.xcodeproj -scheme LedgerPDFReader \
   -configuration Debug -destination "id=$sim_id" -derivedDataPath "$build_dir" \
@@ -51,6 +60,10 @@ session and a cold landscape start. Its screenshots use
 `XCUIApplication.screenshot()` with a false black strip in landscape.
 
 The verified run used an iPad Air 11-inch (M4) Simulator on iOS 27.2.
+The outline checks use the Debug-only `--reader-outline-fixture` launch
+argument to exercise headings, duplicate titles, unavailable actions and
+the return to a zoomed page. Hardware keyboard and VoiceOver behavior on a
+physical iPad still need device testing.
 The simulator tests run headlessly. To verify the source copy, compare its
 SHA-256 with the original fixture after the run.
 
