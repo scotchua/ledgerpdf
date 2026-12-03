@@ -1,0 +1,277 @@
+"""Hidden desktop/touch acceptance for the saved calculator memory register.
+
+Builds a disposable synthetic binder using the existing clipboard fixture maker.
+Run under spike/check_background_verification.py; no OS clipboard or visible UI.
+"""
+
+from hashlib import sha256
+from pathlib import Path
+import json
+import os
+import re
+import shutil
+import subprocess
+
+from lib.hidden_cdp import hidden_electron, hidden_test_directory
+
+
+APP = Path(__file__).resolve().parents[1]
+REPO = APP.parent
+ENGINE = REPO / 'engine'
+SHOTS = REPO / 'spike/out/tape-memory'
+
+
+def fixture(root):
+    build = subprocess.run(['npm', 'run', 'build:mcp'], cwd=APP, text=True, capture_output=True, timeout=60)
+    assert build.returncode == 0, build.stderr or build.stdout
+    made = subprocess.run(['node', 'scripts/verify-tape-clipboard.mjs'], cwd=APP,
+                          text=True, capture_output=True, timeout=120)
+    assert made.returncode == 0, made.stderr or made.stdout
+    match = re.search(r'PASS tape clipboard MCP: (.+)', made.stdout)
+    assert match, made.stdout
+    binder = root / 'memory-test.pdf'
+    generated = Path(match.group(1).strip())
+    shutil.copyfile(generated / 'editable.pdf', binder)
+    shutil.copyfile(generated / 'summary.pdf', root / 'synthetic-input.pdf')
+    return binder
+
+
+def saved_session(binder):
+    command = subprocess.run([str(ENGINE / '.venv/bin/python'), '-m', 'workpaper_engine.cli'],
+        input=json.dumps({'cmd': 'open_binder', 'path': str(binder)}), text=True,
+        capture_output=True, cwd=ENGINE, timeout=30)
+    assert command.returncode == 0, command.stderr or command.stdout
+    reply = json.loads(command.stdout)
+    assert reply['ok'], reply
+    return reply['binder']['session']
+
+
+def button(keypad, label):
+    return keypad.get_by_role('button', name=re.compile(r'^' + re.escape(label) + r'(?:\s|$)'))
+
+
+def readout(keypad):
+    return keypad.locator('.kp-memory-value').inner_text()
+
+
+def buffer(keypad):
+    return keypad.locator('.kp-display > span').last.inner_text()
+
+
+def entry_count(keypad):
+    return keypad.locator('.kp-row:not(.kp-head):not(.kp-total)').count()
+
+
+def save(page):
+    save_button = page.locator('.savemenu .sm-main')
+    if save_button.is_visible():
+        save_button.click()
+    else:
+        page.keyboard.press('ControlOrMeta+s')
+    try:
+        page.locator('.statusbar > span').first.filter(has_text=re.compile(r'^Saved ')).wait_for(timeout=30000)
+    except Exception as error:
+        status = page.locator('.statusbar > span').first.inner_text()
+        raise AssertionError(f'Binder save did not complete; status: {status}') from error
+
+
+def tap(cdp, target):
+    target.scroll_into_view_if_needed()
+    box = target.bounding_box()
+    assert box and box['height'] >= 44 and box['width'] >= 44, box
+    x, y = box['x'] + box['width'] / 2, box['y'] + box['height'] / 2
+    cdp.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [{'x': x, 'y': y, 'id': 1}]})
+    cdp.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
+
+
+def check_first_run(page):
+    page.get_by_role('group', name='Calculator tape, total 11.00').click()
+    keypad = page.locator('.keypad')
+    keypad.wait_for()
+    assert readout(keypad) == 'Memory empty'
+    SHOTS.mkdir(parents=True, exist_ok=True)
+    keypad.locator('.kp-memory').screenshot(path=str(SHOTS / 'memory-empty.png'))
+    assert entry_count(keypad) == 4
+    for label in ('M+', 'M−', 'MR', 'MC'):
+        control = button(keypad, label)
+        assert control.count() == 1 and control.get_attribute('title'), label
+        assert control.bounding_box()['height'] >= 44, label
+    assert button(keypad, 'MR').is_disabled()
+
+    # Multiplication is pending; memory actions must leave it and the draft alone.
+    keypad.locator('.kp-key.kp-op-key[title="×"]').click()
+    page.keyboard.type('12.345')
+    assert buffer(keypad) == '12.345'
+    button(keypad, 'M+').click()
+    assert readout(keypad) == 'Memory empty'
+    assert 'no more than two decimal places' in keypad.locator('.kp-memory-feedback').inner_text()
+    page.keyboard.press('Backspace')
+    assert buffer(keypad) == '12.34'
+    button(keypad, 'M+').click()
+    assert readout(keypad) == 'Memory 12.34'
+    assert buffer(keypad) == '12.34' and keypad.locator('.kp-pending').inner_text() == '×'
+    assert entry_count(keypad) == 4
+    button(keypad, 'M−').click()
+    assert readout(keypad) == 'Memory 0.00', 'zero must differ from empty'
+    keypad.locator('.kp-memory').screenshot(path=str(SHOTS / 'memory-zero.png'))
+    button(keypad, 'MC').click()
+    assert readout(keypad) == 'Memory empty'
+    button(keypad, 'M−').click()
+    assert readout(keypad) == 'Memory -12.34'
+    recalled = button(keypad, 'MR')
+    recalled.focus()
+    recalled.press('Enter')
+    assert buffer(keypad) == '-12.34' and keypad.locator('.kp-pending').inner_text() == '×'
+    assert entry_count(keypad) == 4, 'MR appended a line'
+
+    keypad.get_by_role('button', name='CE', exact=True).click()
+    assert buffer(keypad) == '0'
+    button(keypad, 'MC').click()
+    button(keypad, 'M+').click()
+    assert readout(keypad) == 'Memory 11.00', 'empty buffer did not use displayed tape total'
+    assert entry_count(keypad) == 4
+    keypad.locator('.kp-close').click()
+
+    page.get_by_role('group', name='Calculator tape, total 1,000.00').click()
+    keypad = page.locator('.keypad')
+    assert '250.00' in keypad.locator('#kp-copy-context').inner_text()
+    assert button(keypad, 'MR').is_disabled(), 'footed tape allowed recall into locked input'
+    button(keypad, 'M+').click()
+    assert readout(keypad) == 'Memory 1,011.00'
+    page.keyboard.press('Enter')
+    assert readout(keypad) == 'Memory 1,011.00', 'Enter after a pointer click added twice'
+    button(keypad, 'M+').focus()
+    page.keyboard.press('Enter')
+    assert readout(keypad) == 'Memory 2,011.00', 'intentional keyboard activation was lost'
+    button(keypad, 'M−').click()
+    assert readout(keypad) == 'Memory 1,011.00'
+    assert keypad.locator('.kp-review-source').count() == 2
+    SHOTS.mkdir(parents=True, exist_ok=True)
+    page.screenshot(path=str(SHOTS / 'desktop.png'))
+
+    cdp = page.context.new_cdp_session(page)
+    try:
+        for width, height, name, action, expected in (
+            (1024, 768, 'touch-landscape.png', 'M−', 'Memory 11.00'),
+            (768, 1024, 'touch-portrait.png', 'M+', 'Memory 1,011.00'),
+        ):
+            page.set_viewport_size({'width': width, 'height': height})
+            cdp.send('Emulation.setDeviceMetricsOverride', {'width': width, 'height': height,
+                'deviceScaleFactor': 1, 'mobile': False})
+            cdp.send('Emulation.setTouchEmulationEnabled', {'enabled': True, 'maxTouchPoints': 1})
+            cdp.send('Emulation.setEmulatedMedia', {'features': [
+                {'name': 'pointer', 'value': 'coarse'}, {'name': 'hover', 'value': 'none'}]})
+            assert page.evaluate("matchMedia('(pointer: coarse)').matches")
+            for label in ('M+', 'M−', 'MR', 'MC'):
+                bounds = button(keypad, label).bounding_box()
+                assert bounds and bounds['height'] >= 44 and bounds['width'] >= 44, (name, label, bounds)
+            tap(cdp, button(keypad, action))
+            page.wait_for_function('expected => document.querySelector(".kp-memory-value")?.textContent === expected',
+                                   arg=expected)
+            assert keypad.locator('.kp-review-source').count() == 2
+            list_box = keypad.locator('.kp-review-list').bounding_box()
+            for source_row in keypad.locator('.kp-review-source').all():
+                row_box = source_row.bounding_box()
+                assert row_box and list_box and row_box['y'] >= list_box['y'] - 2 and \
+                    row_box['y'] + row_box['height'] <= list_box['y'] + list_box['height'] + 2, \
+                    (name, row_box, list_box)
+            page.screenshot(path=str(SHOTS / name))
+    finally:
+        cdp.send('Emulation.setTouchEmulationEnabled', {'enabled': False})
+        cdp.send('Emulation.setEmulatedMedia', {'features': []})
+        cdp.detach()
+    save(page)
+
+
+def check_reopen(page):
+    page.get_by_role('group', name='Calculator tape, total 11.00').click()
+    keypad = page.locator('.keypad')
+    assert readout(keypad) == 'Memory 1,011.00', 'saved memory did not reopen'
+    assert entry_count(keypad) == 4
+    button(keypad, 'MR').click()
+    assert buffer(keypad) == '1011.00' and entry_count(keypad) == 4
+    button(keypad, 'MC').click()
+    assert readout(keypad) == 'Memory empty'
+    page.keyboard.press('ControlOrMeta+z')
+    assert readout(keypad) == 'Memory 1,011.00', 'undo did not restore register'
+    page.keyboard.press('ControlOrMeta+Shift+z')
+    assert readout(keypad) == 'Memory empty', 'redo did not clear register'
+    save(page)
+
+
+def check_live_memory(root, binder):
+    client = ['node', 'scripts/lib/memory-live-client.mjs']
+    profile = subprocess.check_output([*client, 'profile', str(root)], cwd=APP, text=True)
+    live_env = {**json.loads(profile), 'WPT_LIVE_ENDPOINT': str(root / 'memory-endpoint.json'),
+                'WPT_DEV_LIVE': '1', 'WPT_NO_LIVE': '0', 'WPT_DEV_OPEN': str(root / 'synthetic-input.pdf')}
+
+    def memory(args, error=False):
+        command = [*client, 'memory', str(root), json.dumps(args)]
+        result = subprocess.run(command, cwd=APP, env={**os.environ, **live_env},
+                                text=True, capture_output=True, timeout=30)
+        assert result.returncode == 0, result.stderr
+        reply = json.loads(result.stdout)
+        assert reply['error'] == error, reply
+        return reply['text'] if error else json.loads(reply['text'])
+
+    before = saved_session(binder)
+    with hidden_electron(APP, binder, root / 'profile-live', live_env) as page:
+        try:
+            page.get_by_role('group', name='Calculator tape, total 11.00').click(timeout=20000)
+        except Exception as error:
+            raise AssertionError(page.locator('body').inner_text()[-1200:]) from error
+        keypad = page.locator('.keypad')
+        assert memory({}) == {'cents': None, 'decimal': None}
+        button(keypad, 'M+').click()
+        assert memory({}) == {'cents': 1100, 'decimal': '11.00'}
+        assert 'again' in memory({'action': 'add', 'amount': '9.00', 'expected': None}, error=True)
+        assert memory({'action': 'subtract', 'amount': '0.10', 'expected': '11.00'})['decimal'] == '10.90'
+        page.wait_for_function('document.querySelector(".kp-memory-value")?.textContent === "Memory 10.90"')
+        largest = memory({'action': 'add', 'amount': '90071992547399.01', 'expected': '10.90'})
+        assert largest['cents'] == 9007199254740991
+        page.wait_for_function('document.querySelector(".kp-memory-value")?.textContent === "Memory 90,071,992,547,409.91"')
+        for width, height in ((1440, 900), (768, 1024)):
+            page.set_viewport_size({'width': width, 'height': height})
+            readable = keypad.locator('.kp-memory-value').evaluate('node => ({'
+                'text: node.textContent, title: node.title, width: node.clientWidth, scroll: node.scrollWidth,'
+                'height: node.clientHeight, scrollHeight: node.scrollHeight, whiteSpace: getComputedStyle(node).whiteSpace})')
+            assert readable['title'] == readable['text'] and readable['whiteSpace'] == 'normal' and \
+                readable['scroll'] <= readable['width'] + 1 and readable['scrollHeight'] <= readable['height'] + 1, readable
+        assert memory({'action': 'subtract', 'amount': '90071992547399.01',
+                       'expected': '90071992547409.91'})['decimal'] == '10.90'
+        page.wait_for_function('document.querySelector(".kp-memory-value")?.textContent === "Memory 10.90"')
+        page.set_viewport_size({'width': 1440, 'height': 900})
+        assert entry_count(keypad) == 4
+        save(page)
+    saved = saved_session(binder)
+    assert saved['calculatorMemoryCents'] == 1090
+    assert saved['tapes'] == before['tapes'] and saved['footingExceptions'] == before['footingExceptions']
+
+
+def main():
+    with hidden_test_directory('wpt-tape-memory-') as root:
+        binder = fixture(root)
+        other_binder = root / 'other-binder.pdf'
+        shutil.copyfile(binder, other_binder)
+        before = saved_session(binder)
+        before_hash = sha256(binder.read_bytes()).hexdigest()
+        with hidden_electron(APP, binder, root / 'profile-first') as page:
+            check_first_run(page)
+        first = saved_session(binder)
+        assert first.get('calculatorMemoryCents') == 101100
+        assert first['tapes'] == before['tapes'] and first['footingExceptions'] == before['footingExceptions']
+        assert sha256(binder.read_bytes()).hexdigest() != before_hash, 'saved register did not write binder'
+        with hidden_electron(APP, other_binder, root / 'profile-other') as page:
+            page.get_by_role('group', name='Calculator tape, total 11.00').click()
+            assert readout(page.locator('.keypad')) == 'Memory empty', 'memory leaked into a different binder'
+        with hidden_electron(APP, binder, root / 'profile-reopen') as page:
+            check_reopen(page)
+        final = saved_session(binder)
+        assert 'calculatorMemoryCents' not in final
+        assert final['tapes'] == before['tapes'] and final['footingExceptions'] == before['footingExceptions']
+        check_live_memory(root, other_binder)
+    print(f'PASS tape memory desktop/touch/reopen/undo with $250 exception; screenshots {SHOTS}')
+
+
+if __name__ == '__main__':
+    main()

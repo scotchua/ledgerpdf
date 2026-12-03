@@ -872,6 +872,24 @@ so nothing is embedded — same rule as the lettered stamps.
 `Tape` in the palette (or `C`), then click the page. A **10 Key panel** opens
 beside it with the tape's lines and a keypad.
 
+**Binder memory** is shared by the tapes in one working binder. **M+** adds
+the typed amount to memory and **M−** subtracts it. With an empty input, both
+use the tape's displayed total. **MR** puts the saved amount into an editable
+input and keeps the pending operator. Press an operator or Enter to commit
+the figure. **MC** clears the register. The display distinguishes an empty
+register from a stored zero. A footed tape can supply its total to memory.
+
+Agents can use `binder_calculator_memory` to read or change the same register.
+For a change, supply the exact decimal from the last read as `expected`
+(`null` for empty). Whole-cent arithmetic preserves the sign and rejects
+excess precision. The keypad explains when a very large saved amount exceeds
+the precision of a tape entry.
+
+A working binder with stored memory uses format 10, including when the
+register contains zero. Clear the register and save to use format 8 again
+for a text-only binder or format 9 for a binder with graphic stamps.
+Flattened recipient PDFs omit calculator memory.
+
 The tape is an adding-machine grid, the format a preparer recognises:
 
 ```

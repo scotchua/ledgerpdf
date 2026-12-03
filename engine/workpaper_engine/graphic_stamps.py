@@ -162,7 +162,7 @@ def normalized_graphic_state(session: dict) -> dict:
         return session
     if not isinstance(marks, list):
         raise ValueError("Invalid saved graphic marks.")
-    if session.get("formatVersion") != 9:
+    if type(session.get("formatVersion")) is not int or session["formatVersion"] < 9:
         raise ValueError("Graphic stamps require binder format 9.")
     encoded = 0
     for asset in assets.values():

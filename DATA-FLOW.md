@@ -61,7 +61,8 @@ Optional MCP client ─local stdio─ MCP server ─same session model/engine─
   on reopen and before and after export.
 - **The binder PDF is the document.** Saving writes the assembled pages plus the
   editable session — page order, bookmarks, reviewer names/initials, mark
-  positions and notes, and calculator tape entries — stored inside the PDF at two
+  positions and notes, calculator tape entries, and the binder's saved
+  calculator memory when set — stored inside the PDF at two
   anchors (`spike/CARRIER-SPIKE.md`). The session records where each page came
   from as provenance. A compilation handoff also retains input paths and hashes,
   disposition reasons, filing proposals and reasons, verified source quotations

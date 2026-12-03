@@ -322,7 +322,8 @@ function applyCheckedStampLibraryImport(
   if (!graphicChanged && !textChanged) return session
   const next: Session = { ...session,
     ...(textChanged ? { stamps, legend } : {}),
-    ...(graphicChanged ? { graphicAssets, graphicStamps, formatVersion: 9 } : {})
+    ...(graphicChanged ? { graphicAssets, graphicStamps,
+      formatVersion: session.calculatorMemoryCents === undefined ? 9 : 10 } : {})
   }
   checkGraphicState(next)
   return next

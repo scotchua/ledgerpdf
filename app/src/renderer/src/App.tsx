@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
 import { BookmarkPanel } from './components/BookmarkPanel'
 import { applyRepagination, createRepaginationTemplate, parseRepaginationTemplate,
   type RepaginationPreview, type RepaginationTemplate } from './repagination'
@@ -12,6 +13,8 @@ import { SendOutPreflight } from './components/SendOutPreflight'
 import { MarkInspector } from './components/MarkInspector'
 import { ShapeInspector } from './components/ShapeInspector'
 import { Keypad } from './components/Keypad'
+import { addCalculatorMemory, clearCalculatorMemory, recallCalculatorMemory,
+  subtractCalculatorMemory, type CalculatorMemorySource } from './calculator-memory'
 import { sourceWordContext, sourceWordPresent, type TapeSourceCandidate } from './components/TapeSourcePicker'
 import { keypadButtonKeepsNativeKey, printedOperandMatchesOp, sourceHighlightForPage } from './tape-ui-routing'
 import { StatusMenu } from './components/StatusMenu'
@@ -1291,6 +1294,41 @@ export default function App(): React.JSX.Element {
   )
 
   // ---------------------------------------------------------- calculator tape
+
+  const calculatorMemoryAction = useCallback((action: 'add' | 'subtract' | 'recall' | 'clear'): string => {
+    if (action === 'recall') {
+      const tape = (session.tapes ?? []).find((item) => item.id === activeTapeId)
+      const recalled = recallCalculatorMemory(session)
+      const message = !tape || tape.footing ? 'Recall is available on an editable tape.'
+        : recalled === null ? 'Calculator memory is empty.'
+        : 'error' in recalled ? recalled.error : `Recalled ${recalled.decimal} to the input. Press = to add a line.`
+      if (tape && !tape.footing && recalled !== null && 'decimal' in recalled) setTapeBuffer(recalled.decimal)
+      setStatus(message)
+      return message
+    }
+
+    let message = 'Calculator memory is unavailable.'
+    // A functional session mutation reads the latest binder, including an
+    // agent update that arrived between the prior render and this click.
+    // flushSync lets the keypad announce the actual result of that mutation.
+    flushSync(() => applyWith((current) => {
+      if (action === 'clear') {
+        const cleared = clearCalculatorMemory(current)
+        message = cleared === current ? 'Calculator memory is already empty.' : 'Calculator memory cleared.'
+        return cleared
+      }
+      const tape = (current.tapes ?? []).find((item) => item.id === activeTapeId)
+      if (!tape) { message = 'Choose a tape before using calculator memory.'; return current }
+      const source: CalculatorMemorySource = tape.footing || !tapeBuffer ? { tape } : { tape, buffer: tapeBuffer }
+      const result = action === 'add' ? addCalculatorMemory(current, source)
+        : subtractCalculatorMemory(current, source)
+      if ('error' in result) { message = result.error; return current }
+      message = `${action === 'add' ? 'M+' : 'M−'} updated calculator memory.`
+      return result.session
+    }))
+    setStatus(message)
+    return message
+  }, [activeTapeId, tapeBuffer, session, applyWith])
 
   /**
    * One key router for the tape, used by BOTH the keyboard and the on-screen
@@ -3634,6 +3672,7 @@ export default function App(): React.JSX.Element {
           buffer={tapeBuffer}
           pendingOp={tapeOp}
           onKey={tapeKey}
+          onMemory={calculatorMemoryAction}
           onEditEntry={editTapeEntry}
           onRemoveEntry={removeTapeLine}
           onPickSource={pickTapeSource}

@@ -2104,6 +2104,35 @@ button.link {
   border-bottom: 1px solid var(--border);
 }
 
+.kp-memory {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px 8px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+}
+.kp-memory-value {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 600 11px var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+.kp-memory.is-long .kp-memory-value {
+  grid-column: 1 / -1;
+  overflow: visible;
+  text-overflow: clip;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.kp-memory.is-long .kp-memory-actions { grid-column: 1 / -1; justify-content: end; }
+.kp-memory-actions { display: grid; grid-template-columns: repeat(4, 44px); gap: 4px; }
+.kp-memory-actions button { min-width: 44px; min-height: 44px; padding: 4px 0; font-weight: 700; }
+.kp-memory-feedback { grid-column: 1 / -1; margin: 0; font-size: 11px; color: var(--muted); }
+.kp-memory-feedback:empty { display: none; }
+
 .kp-grid {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
@@ -3700,7 +3729,7 @@ button.preflight-anyway.armed:hover:not(:disabled) {
     align-items: center;
     gap: 2px 8px;
     flex: none;
-    min-height: 56px;
+    min-height: 44px;
     width: 100%;
     padding: 6px 10px;
     border: 0;
@@ -3766,6 +3795,8 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   .kp-footing { font-size: 13px; }
   .kp-footing-diff { font-size: 15px; color: #8d3900; }
   .kp-source-picker { font-size: 13px; }
+  .kp-memory-value { font-size: 13px; }
+  .kp-memory-feedback { font-size: 12px; }
   .keypad.is-footed .kp-source-picker {
     position: absolute;
     z-index: 4;
@@ -3790,7 +3821,9 @@ button.preflight-anyway.armed:hover:not(:disabled) {
     border-radius: 10px 10px 0 0;
     box-shadow: 0 -6px 20px rgb(0 0 0 / 0.15);
   }
+  .app:has(.touch-review-nav) .keypad.is-footed { max-height: 45dvh; }
   .app:has(.keypad) .body { padding-right: 0; padding-bottom: 43dvh; }
+  .app:has(.keypad.is-footed) .body { padding-bottom: 45dvh; }
   .keypad .kp-tape { height: 16dvh; max-height: none; }
   .statusbar .counts { display: none; }
 }
