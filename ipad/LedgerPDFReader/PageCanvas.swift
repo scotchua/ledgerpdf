@@ -14,6 +14,8 @@ struct PageCanvas: UIViewRepresentable {
     let page: PDFPage
     let pageIndex: Int
     let links: [InternalLink]
+    let findRects: [OfflineFindRect]
+    let findLandingRect: OfflineFindRect?
     let navigationToken: Int
     let targetAnchor: NavigationAnchor
     let viewportStore: PageViewportStore
@@ -25,7 +27,8 @@ struct PageCanvas: UIViewRepresentable {
     }
 
     func updateUIView(_ view: PDFPageCanvasView, context: Context) {
-        view.configure(page: page, pageIndex: pageIndex, links: links,
+        view.configure(page: page, pageIndex: pageIndex, links: links, findRects: findRects,
+                       findLandingRect: findLandingRect,
                        navigationToken: navigationToken, targetAnchor: targetAnchor,
                        viewportStore: viewportStore, labelForPage: labelForPage,
                        onOpenLink: onOpenLink)
@@ -36,6 +39,59 @@ private struct LinkHit {
     let link: InternalLink
     let rect: CGRect
     let label: String
+}
+
+/// The model supplies clipped visual CropBox rectangles. This overlay has no
+/// gestures and cannot dispatch any PDF annotation action.
+private final class FindHighlightLayer: UIView {
+    var normalizedRects: [OfflineFindRect] = [] {
+        didSet { setNeedsDisplay(); refreshAccessibility() }
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isOpaque = false
+        backgroundColor = .clear
+        isUserInteractionEnabled = false
+        isAccessibilityElement = false
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("FindHighlightLayer is created in code")
+    }
+
+    override func draw(_ rect: CGRect) {
+        guard let context = UIGraphicsGetCurrentContext() else { return }
+        context.setFillColor(UIColor(red: 1, green: 0.86, blue: 0.1, alpha: 0.32).cgColor)
+        context.setStrokeColor(UIColor(red: 0.95, green: 0.45, blue: 0.03, alpha: 0.95).cgColor)
+        context.setLineWidth(1)
+        for item in normalizedRects {
+            guard let box = box(for: item) else { continue }
+            context.fill(box)
+            context.stroke(box)
+        }
+    }
+
+    private func box(for item: OfflineFindRect) -> CGRect? {
+        guard item.x.isFinite, item.y.isFinite, item.width.isFinite, item.height.isFinite,
+              item.width > 0, item.height > 0 else { return nil }
+        let box = CGRect(x: item.x * bounds.width, y: item.y * bounds.height,
+                         width: item.width * bounds.width, height: item.height * bounds.height)
+            .intersection(bounds)
+        return box.isNull || box.isEmpty ? nil : box
+    }
+
+    private func refreshAccessibility() {
+        accessibilityElements = normalizedRects.enumerated().compactMap { index, item in
+            guard let box = box(for: item) else { return nil }
+            let element = UIAccessibilityElement(accessibilityContainer: self)
+            element.accessibilityLabel = "Selected native text result, line \(index + 1)"
+            element.accessibilityIdentifier = index == 0
+                ? "reader.find.highlight" : "reader.find.highlight.\(index + 1)"
+            element.accessibilityFrameInContainerSpace = box
+            return element
+        }
+    }
 }
 
 private final class LinkAccessibilityElement: UIAccessibilityElement {
@@ -131,6 +187,7 @@ final class PDFPageCanvasView: UIView, UIScrollViewDelegate {
     private let scroll = UIScrollView()
     private let surface = UIView()
     private let image = UIImageView()
+    private let findHighlight = FindHighlightLayer()
     private let linkLayer = InternalLinkLayer()
     private var renderedPage: PDFPage?
     private var renderedPageIndex = -1
@@ -138,6 +195,7 @@ final class PDFPageCanvasView: UIView, UIScrollViewDelegate {
     private var pageSize = CGSize(width: 1, height: 1)
     private var lastNavigationToken = -1
     private var pendingAnchor: NavigationAnchor = .page
+    private var pendingFindRect: OfflineFindRect?
     private var navigationPending = false
     private var resetZoom = true
     private var lastViewport = CGSize.zero
@@ -162,6 +220,7 @@ final class PDFPageCanvasView: UIView, UIScrollViewDelegate {
         image.contentMode = .scaleToFill
         image.isUserInteractionEnabled = false
         surface.addSubview(image)
+        surface.addSubview(findHighlight)
         surface.addSubview(linkLayer)
     }
 
@@ -169,7 +228,9 @@ final class PDFPageCanvasView: UIView, UIScrollViewDelegate {
         fatalError("PDFPageCanvasView is created in code")
     }
 
-    func configure(page: PDFPage, pageIndex: Int, links: [InternalLink], navigationToken: Int,
+    func configure(page: PDFPage, pageIndex: Int, links: [InternalLink], findRects: [OfflineFindRect],
+                   findLandingRect: OfflineFindRect?,
+                   navigationToken: Int,
                    targetAnchor: NavigationAnchor, viewportStore: PageViewportStore,
                    labelForPage: (Int) -> String,
                    onOpenLink: @escaping (InternalLink, NavigationViewport?) -> Void) {
@@ -196,6 +257,8 @@ final class PDFPageCanvasView: UIView, UIScrollViewDelegate {
             surface.transform = .identity
             surface.frame = CGRect(origin: .zero, size: pageSize)
             image.frame = surface.bounds
+            findHighlight.frame = surface.bounds
+            findHighlight.normalizedRects = findRects
             linkLayer.frame = surface.bounds
             scroll.contentSize = pageSize
             scroll.contentOffset = .zero
@@ -203,6 +266,8 @@ final class PDFPageCanvasView: UIView, UIScrollViewDelegate {
         } else {
             renderedPageIndex = pageIndex
         }
+
+        findHighlight.normalizedRects = findRects
 
         let transform = page.transform(for: .cropBox)
         linkLayer.hits = links.enumerated().compactMap { number, link in
@@ -219,6 +284,7 @@ final class PDFPageCanvasView: UIView, UIScrollViewDelegate {
         if navigationToken != lastNavigationToken {
             lastNavigationToken = navigationToken
             pendingAnchor = targetAnchor
+            pendingFindRect = findLandingRect
             navigationPending = true
         }
         setNeedsLayout()
@@ -255,7 +321,8 @@ final class PDFPageCanvasView: UIView, UIScrollViewDelegate {
         }
         if navigationPending {
             navigationPending = false
-            land(on: pendingAnchor)
+            if let pendingFindRect { land(onFindRect: pendingFindRect) }
+            else { land(on: pendingAnchor) }
         }
         publishViewport()
     }
@@ -366,6 +433,24 @@ final class PDFPageCanvasView: UIView, UIScrollViewDelegate {
             zoomTo(bounds.width / pageSize.width * relativeZoom)
             position(pagePoint(center), horizontalAt: bounds.midX, verticalAt: bounds.midY)
         }
+    }
+
+    private func land(onFindRect normalized: OfflineFindRect) {
+        guard normalized.x.isFinite, normalized.y.isFinite,
+              normalized.width.isFinite, normalized.height.isFinite,
+              normalized.width > 0, normalized.height > 0 else { return }
+        let rect = CGRect(x: normalized.x * pageSize.width,
+                          y: normalized.y * pageSize.height,
+                          width: normalized.width * pageSize.width,
+                          height: normalized.height * pageSize.height)
+            .intersection(CGRect(origin: .zero, size: pageSize))
+        guard !rect.isNull, !rect.isEmpty else { return }
+        let fitWidth = bounds.width / pageSize.width
+        zoomTo(min((bounds.width - 48) / rect.width,
+                   (bounds.height - 48) / rect.height,
+                   fitWidth * 1.8))
+        position(CGPoint(x: rect.midX, y: rect.midY),
+                 horizontalAt: bounds.midX, verticalAt: bounds.midY)
     }
 
     func viewForZooming(in scrollView: UIScrollView) -> UIView? { surface }
