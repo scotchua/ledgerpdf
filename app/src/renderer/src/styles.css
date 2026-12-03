@@ -613,6 +613,24 @@ button.link {
 
 .source-highlight:focus { outline: 3px solid #045f5c; outline-offset: 3px; }
 
+@media (pointer: coarse), (max-width: 1100px) {
+  .source-highlight::after {
+    content: attr(data-source-label);
+    position: absolute;
+    bottom: calc(100% + 4px);
+    left: 0;
+    max-width: min(180px, 45vw);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    padding: 4px 6px;
+    border-radius: 3px;
+    color: #fff;
+    background: #075c59;
+    font: 600 12px/1.25 var(--ui);
+  }
+}
+
 .marklayer {
   position: absolute;
   inset: 0;
@@ -1923,6 +1941,8 @@ button.link {
 }
 
 .kp-source-button.is-linked { color: #066762; border-color: #68aaa5; }
+.kp-review-list,
+.kp-details-toggle { display: none; }
 .kp-source-controls { display: flex; align-items: center; gap: 1px; }
 .kp-source-controls button { min-width: 19px; padding: 2px; }
 
@@ -3550,4 +3570,227 @@ button.preflight-anyway.armed:hover:not(:disabled) {
 .live-settings {
   font-size: 11.5px;
   padding: 2px 7px;
+}
+
+/* Review on a touch display or in a compact window. The document remains the
+   primary surface; its existing mark, zoom and keyboard handlers are unchanged. */
+.touch-review-nav,
+.touch-outline-head { display: none; }
+
+@media (pointer: coarse), (max-width: 1100px) {
+  .app:has(.touch-review-nav) {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    overflow: hidden;
+  }
+  .touch-review-nav {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: none;
+    min-height: 50px;
+    padding: 3px 8px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    order: -2;
+  }
+  .touch-review-nav button {
+    min-height: 44px;
+    min-width: 66px;
+    font-weight: 600;
+  }
+  .touch-review-nav button[aria-expanded='true'] {
+    color: var(--primary);
+    background: #e4efef;
+    border-color: #a9cccd;
+  }
+  .touch-review-location {
+    margin-left: auto;
+    color: var(--muted);
+    white-space: nowrap;
+    font-size: 12px;
+  }
+  .app:has(.touch-review-nav) .toolbar {
+    display: none;
+    position: fixed;
+    inset: 50px 0 auto 0;
+    max-height: calc(100dvh - 50px);
+    z-index: 75;
+    overflow: auto;
+    box-shadow: 0 10px 28px rgb(0 0 0 / 0.22);
+  }
+  .app:has(.touch-review-nav) .toolbar.touch-tools-open { display: block; }
+  .app:has(.touch-review-nav) .toolbar button { min-height: 44px; }
+  .binder-review-bar {
+    order: -1;
+    min-height: 40px;
+    padding: 3px 8px;
+    gap: 8px;
+  }
+  .binder-review-bar button { min-height: 44px; flex: none; }
+  .app:has(.touch-review-nav) .binder-review-bar button { display: none; }
+  .binder-review-bar > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .app:has(.touch-review-nav) .body {
+    flex: 1;
+    min-height: 0;
+    position: relative;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .app:has(.touch-review-nav) .pageview { grid-column: 1; min-height: 0; }
+  .app:has(.touch-review-nav) .splitter { display: none; }
+  .app:has(.touch-review-nav) .side,
+  .app:has(.touch-review-nav) .rail { display: none; }
+  .app:has(.touch-review-nav) .side.touch-outline-open,
+  .app:has(.touch-review-nav) .body.touch-pages-open .rail {
+    display: flex;
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    width: min(360px, 84vw);
+    max-height: 100dvh;
+    z-index: 82;
+    box-shadow: 8px 0 28px rgb(0 0 0 / 0.22);
+  }
+  .app:has(.touch-review-nav) .side.touch-outline-open { left: 0; }
+  .app:has(.touch-review-nav) .body.touch-pages-open .rail {
+    right: 0;
+    overflow-y: auto;
+    display: block;
+    box-shadow: -8px 0 28px rgb(0 0 0 / 0.22);
+  }
+  .touch-outline-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    min-height: 56px;
+    padding: 4px 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  .touch-outline-head button,
+  .side.touch-outline-open .bm-row,
+  .body.touch-pages-open .thumb { min-height: 44px; }
+  .pageview-bar { min-height: 48px; }
+  .zoom button { min-width: 44px; min-height: 44px; }
+  .keypad {
+    left: auto !important;
+    right: 0 !important;
+    top: 140px !important;
+    bottom: 28px !important;
+    width: min(400px, 40vw);
+    max-width: none;
+    max-height: none;
+    border-radius: 8px 0 0 0;
+    box-shadow: -6px 0 18px rgb(0 0 0 / 0.14);
+  }
+  .app:has(.keypad) .body { padding-right: min(400px, 40vw); }
+  .kp-title { min-height: 48px; cursor: default; }
+  .keypad.is-footed .kp-details-toggle { display: inline-block; }
+  .keypad.is-footed .kp-review-list {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    border-bottom: 1px solid var(--border);
+  }
+  .kp-review-source {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 2px 8px;
+    flex: none;
+    min-height: 56px;
+    width: 100%;
+    padding: 6px 10px;
+    border: 0;
+    border-bottom: 1px solid var(--border);
+    border-radius: 0;
+    text-align: left;
+  }
+  .kp-review-source:nth-child(even) { background: #faf9f6; }
+  .kp-review-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 600;
+  }
+  .kp-review-source strong { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  .kp-review-view { color: var(--primary); font-size: 12px; font-weight: 700; }
+  .kp-review-total {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex: none;
+    min-height: 44px;
+    padding: 5px 10px;
+    font-size: 14px;
+    font-weight: 700;
+  }
+  .kp-review-total strong { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  .keypad.is-footed:not(.show-footed-details) .kp-tape,
+  .keypad.is-footed:not(.show-footed-details) .kp-source-actions,
+  .keypad.is-footed .kp-display,
+  .keypad.is-footed .kp-grid { display: none; }
+  .keypad.is-footed.show-footed-details .kp-review-list { display: none; }
+  .kp-title button,
+  .kp-source-actions button,
+  .kp-source-list button,
+  .kp-footing button,
+  .kp-foot button,
+  .kp-key { min-height: 44px; }
+  .kp-title > button:first-of-type { font-size: 13px; font-weight: 700; color: var(--primary); }
+  .kp-tape { font-size: 12px; height: min(28dvh, 230px); max-height: none; flex: none; }
+  .kp-head { display: none; }
+  .kp-row {
+    grid-template-columns: 34px minmax(0, 1fr) 70px 25px 72px;
+    grid-template-areas: 'label note amt op result' 'label source source source delete';
+    min-height: 89px;
+    gap: 2px;
+    padding: 4px 8px;
+  }
+  .kp-row > .kp-label { grid-area: label; }
+  .kp-row > .kp-note,
+  .kp-row > .kp-note-static { grid-area: note; }
+  .kp-row > .kp-amt { grid-area: amt; }
+  .kp-row > .kp-op,
+  .kp-row > .kp-op-static { grid-area: op; }
+  .kp-row > .kp-res { grid-area: result; }
+  .kp-row > .kp-source-controls { grid-area: source; }
+  .kp-row > .kp-del { grid-area: delete; }
+  .kp-total { min-height: 44px; grid-template-areas: 'label note amt op result'; }
+  .kp-source-controls { gap: 4px; }
+  .kp-source-controls button { min-height: 44px; min-width: 44px; font-size: 12px; }
+  .kp-source-controls .kp-source-button { flex: 1; text-align: left; padding-inline: 10px; }
+  .kp-footing { font-size: 13px; }
+  .kp-footing-diff { font-size: 15px; color: #8d3900; }
+  .kp-source-picker { font-size: 13px; }
+  .keypad.is-footed .kp-source-picker {
+    position: absolute;
+    z-index: 4;
+    inset: 48px 0 0;
+    overflow-y: auto;
+    align-content: start;
+    background: var(--surface);
+  }
+  .review-drawer { width: min(560px, 100vw); }
+  .review-tabs button,
+  .review-close,
+  .review-page-link,
+  .review-item button { min-height: 44px; }
+  .statusbar { flex: none; }
+}
+
+@media (max-width: 820px), ((pointer: coarse) and (orientation: portrait)) {
+  .app:has(.touch-review-nav) .keypad {
+    inset: auto 0 0 0 !important;
+    width: 100vw;
+    max-height: 43dvh;
+    border-radius: 10px 10px 0 0;
+    box-shadow: 0 -6px 20px rgb(0 0 0 / 0.15);
+  }
+  .app:has(.keypad) .body { padding-right: 0; padding-bottom: 43dvh; }
+  .keypad .kp-tape { height: 16dvh; max-height: none; }
+  .statusbar .counts { display: none; }
 }

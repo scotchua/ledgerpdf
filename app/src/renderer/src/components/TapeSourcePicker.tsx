@@ -48,12 +48,21 @@ function candidates(words: Word[], page: BinderPage, fingerprint: string, source
   })
 }
 
-export function sourceWordPresent(words: unknown[], page: BinderPage, source: TapeSource): boolean {
-  return words.filter(validWord).some((word) => {
+function matchedSourceWord(words: unknown[], page: BinderPage, source: TapeSource): Word | undefined {
+  return words.filter(validWord).find((word) => {
     if (word.t !== source.text) return false
     const rect = rotatedRect(word.box, page.rotate)
     return rect.every((n, i) => Math.abs(n - source.rect[i]) < 0.003)
   })
+}
+
+export function sourceWordPresent(words: unknown[], page: BinderPage, source: TapeSource): boolean {
+  return !!matchedSourceWord(words, page, source)
+}
+
+/** A display-only row label from the verified extraction; never stored on the tape. */
+export function sourceWordContext(words: unknown[], page: BinderPage, source: TapeSource): string | undefined {
+  return matchedSourceWord(words, page, source)?.row?.trim() || undefined
 }
 
 export function TapeSourcePicker({ session, defaultPageId, onPick, onCancel }: {

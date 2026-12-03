@@ -590,7 +590,8 @@ export function PageView({
                             onJumpSource={onJumpTapeSource}
                           />
                           {sourceHighlight?.page === p.id && (
-                            <div className="source-highlight" data-source-highlight="true" tabIndex={-1}
+                            <div className="source-highlight" data-source-highlight="true"
+                              data-source-label={sourceHighlight.context || `Printed figure ${sourceHighlight.text}`} tabIndex={-1}
                               role="note" aria-label={`Printed figure ${sourceHighlight.text}`}
                               style={{ left: `${sourceHighlight.rect[0] * 100}%`, top: `${sourceHighlight.rect[1] * 100}%`,
                                 width: `${(sourceHighlight.rect[2] - sourceHighlight.rect[0]) * 100}%`,

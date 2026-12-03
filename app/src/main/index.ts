@@ -1449,7 +1449,7 @@ function createWindow(): void {
   const win = new BrowserWindow({
     width: 1440,
     height: 920,
-    minWidth: 1100,
+    minWidth: 600,
     minHeight: 700,
     backgroundColor: '#F7F6F2',
     title: 'LedgerPDF',

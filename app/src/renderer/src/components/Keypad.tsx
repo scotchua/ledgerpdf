@@ -117,6 +117,7 @@ export function Keypad({
   const size = tape.size ?? TAPE_SIZE_DEFAULT
   const [pos, setPos] = useState<{ x: number; y: number } | null>(null)
   const [sourceFor, setSourceFor] = useState<number | 'new' | null>(null)
+  const [showFootedDetails, setShowFootedDetails] = useState(false)
   const [stated, setStated] = useState('')
   const [copyResult, setCopyResult] = useState<{ key: string; revision: number; message: string; fallback?: string } | null>(null)
   const panel = useRef<HTMLDivElement>(null)
@@ -138,6 +139,11 @@ export function Keypad({
     item.tapeId === tape.id && item.page === tape.page)
 
   const startDrag = (e: React.PointerEvent): void => {
+    // Touch uses a docked evidence panel; a finger on its header must never
+    // move the panel or steal a tap from the return control.
+    // Mouse and pen can move the floating pad on a wide desktop. Compact
+    // layouts dock it, and a finger on the header is a tap rather than a drag.
+    if (e.pointerType === 'touch' || window.matchMedia('(pointer: coarse), (max-width: 1100px)').matches) return
     if ((e.target as HTMLElement).closest('button, input, select, .kp-source-picker')) return
     e.preventDefault()
     const rect = panel.current!.getBoundingClientRect()
@@ -193,13 +199,15 @@ export function Keypad({
   return (
     <div
       ref={panel}
-      className="keypad"
+      className={`keypad${locked ? ' is-footed' : ''}${showFootedDetails ? ' show-footed-details' : ''}`}
       style={pos ? { left: pos.x, top: pos.y, right: 'auto', bottom: 'auto' } : undefined}
       onPointerDown={startDrag}
     >
       <div className="kp-title">
         <span>10 Key</span>
         {sourceShowing && <button onClick={onBackToTape} title="Return to this tape">Back to tape</button>}
+        {locked && <button className="kp-details-toggle" aria-pressed={showFootedDetails}
+          onClick={() => setShowFootedDetails((shown) => !shown)}>{showFootedDetails ? 'Show sources' : 'Edit links & notes'}</button>}
         {/* A tape is the largest thing placed on a page and was the only
             annotation that could not be resized — marks have carried a size
             all along. One control, because size is a single number here: the
@@ -227,6 +235,21 @@ export function Keypad({
           ×
         </button>
       </div>
+
+      {locked && <div className="kp-review-list" aria-label="Footed tape sources">
+        {tape.entries.map((entry, index) => {
+          const pageNumber = entry.source ? session.pages.findIndex((page) => page.id === entry.source?.page) + 1 : 0
+          const label = entry.source?.context?.trim() || (pageNumber ? `Printed figure on page ${pageNumber}` : 'Manual line')
+          return <button key={index} type="button" className="kp-review-source"
+            onClick={() => entry.source ? onJumpSource(entry.source) : setSourceFor(index)}
+            aria-label={`Line ${index + 1}, ${label}, ${entry.op} ${formatAmount(entry.value)}, ${entry.source ? 'view printed figure' : 'link source'}`}>
+            <span className="kp-review-name">Line {index + 1} · {label}</span>
+            <strong>{entry.op} {formatAmount(entry.value)}</strong>
+            <span className="kp-review-view">{entry.source ? 'View source' : 'Link source'}</span>
+          </button>
+        })}
+        <div className="kp-review-total"><span>Total</span><strong>{formatAmount(tapeTotal(tape.entries))}</strong></div>
+      </div>}
 
       {/* The tape's lines, editable: a mis-key in the middle shouldn't mean
           retyping the whole thing. */}

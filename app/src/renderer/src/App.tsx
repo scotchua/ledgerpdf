@@ -9,7 +9,7 @@ import { SendOutPreflight } from './components/SendOutPreflight'
 import { MarkInspector } from './components/MarkInspector'
 import { ShapeInspector } from './components/ShapeInspector'
 import { Keypad } from './components/Keypad'
-import { sourceWordPresent, type TapeSourceCandidate } from './components/TapeSourcePicker'
+import { sourceWordContext, sourceWordPresent, type TapeSourceCandidate } from './components/TapeSourcePicker'
 import { keypadButtonKeepsNativeKey, printedOperandMatchesOp, sourceHighlightForPage } from './tape-ui-routing'
 import { StatusMenu } from './components/StatusMenu'
 import { ColorMenu } from './components/ColorMenu'
@@ -244,6 +244,7 @@ export default function App(): React.JSX.Element {
   const [keypadOpen, setKeypadOpen] = useState(true)
   const [sourceHighlight, setSourceHighlight] = useState<TapeSource | null>(null)
   const [sourceJumpSeq, setSourceJumpSeq] = useState(0)
+  const sourceJumpRequest = useRef(0)
   const [backToTapeSeq, setBackToTapeSeq] = useState(0)
   const showTapeSource = useCallback((target: TapeSource) => {
     // Keep every non-null highlight paired with a fresh navigation request.
@@ -255,6 +256,9 @@ export default function App(): React.JSX.Element {
   const [shapeColor, setShapeColor] = useState<ShapeColor>('red')
   const [selectedShapeId, setSelectedShapeId] = useState<string | null>(null)
   const [reviewOpen, setReviewOpen] = useState(false)
+  const [touchOutlineOpen, setTouchOutlineOpen] = useState(false)
+  const [touchPagesOpen, setTouchPagesOpen] = useState(false)
+  const [touchToolsOpen, setTouchToolsOpen] = useState(false)
   const [reviewTab, setReviewTab] = useState<ReviewTab>('attention')
   const [sendPreflightOpen, setSendPreflightOpen] = useState(false)
   const [sendAnywayArmed, setSendAnywayArmed] = useState(false)
@@ -1256,6 +1260,7 @@ export default function App(): React.JSX.Element {
   }, [activeTapeId, session, apply])
 
   const jumpTapeSource = useCallback(async (target: TapeSource) => {
+    const request = ++sourceJumpRequest.current
     const page = session.pages.find((item) => item.id === target.page)
     const container = page ? sourceOf(session, page) : undefined
     if (!page || !container?.fingerprint?.sha256 || !tapeSourceAvailable(session, target)) {
@@ -1266,6 +1271,7 @@ export default function App(): React.JSX.Element {
     try {
       const startedAt = liveRevision.current
       const result = await window.wpt.pageWords(container.path, page.index, container.fingerprint.sha256)
+      if (sourceJumpRequest.current !== request) return
       if (liveRevision.current !== startedAt || !result.ok) throw new Error('Source changed while opening it')
       const data = result.text as { pages?: Array<{ words?: unknown[]; source?: string; words_truncated?: boolean }> } | undefined
       const extracted = data?.pages?.[0]
@@ -1273,9 +1279,10 @@ export default function App(): React.JSX.Element {
           !sourceWordPresent(extracted.words ?? [], page, target)) throw new Error('Printed figure could not be verified')
       setCurrentId(page.id)
       setSelected(new Set([page.id]))
-      showTapeSource(target)
+      showTapeSource({ ...target, context: sourceWordContext(extracted.words ?? [], page, target) ?? target.context })
       setStatus(`Showing printed figure ${target.text} on page ${session.pages.indexOf(page) + 1}.`)
     } catch {
+      if (sourceJumpRequest.current !== request) return
       setSourceHighlight(null)
       setStatus('Printed figure could not be verified. Relink this line to a current source.')
     }
@@ -2782,7 +2789,7 @@ export default function App(): React.JSX.Element {
       }}
       onDrop={onDrop}
     >
-      <header className="toolbar">
+      <header className={`toolbar${touchToolsOpen ? ' touch-tools-open' : ''}`}>
         <div className="toolbar-row">
         {/* Options leads the row. It sat at the far right beside Save because
             page numbering is a decision about the OUTPUT — but that put a
@@ -3103,7 +3110,23 @@ export default function App(): React.JSX.Element {
         </div>
       )}
 
-      <div className="body" style={{ ['--side-w' as string]: `${sideW}px` }}>
+      {pages.length > 0 && <nav className="touch-review-nav" aria-label="Touch review navigation">
+        <button type="button" aria-expanded={touchToolsOpen} onClick={() => setTouchToolsOpen((open) => !open)}>Tools</button>
+        <button type="button" aria-expanded={touchOutlineOpen} aria-controls="binder-outline"
+          onClick={() => { setTouchPagesOpen(false); setTouchOutlineOpen((open) => !open) }}>Outline</button>
+        <button type="button" aria-expanded={touchPagesOpen} onClick={() => {
+          setTouchOutlineOpen(false)
+          setTouchPagesOpen((open) => !open)
+        }}>Pages</button>
+        <button type="button" aria-haspopup="dialog" onClick={() => {
+          setTouchOutlineOpen(false)
+          setTouchPagesOpen(false)
+          setReviewTab('attention')
+          setReviewOpen(true)
+        }}>Review{openReviewCount ? ` · ${openReviewCount} open` : ''}</button>
+        <span className="touch-review-location">Page {currentIndex + 1} of {pages.length}</span>
+      </nav>}
+      <div className={`body${touchPagesOpen ? ' touch-pages-open' : ''}`} style={{ ['--side-w' as string]: `${sideW}px` }}>
         {pages.length === 0 ? (
           <div className="dropzone">
             <div className="dropzone-inner">
@@ -3150,7 +3173,8 @@ export default function App(): React.JSX.Element {
           </div>
         ) : (
           <>
-            <aside className="side">
+            <aside id="binder-outline" className={`side${touchOutlineOpen ? ' touch-outline-open' : ''}`}>
+              <div className="touch-outline-head"><strong>Outline</strong><button type="button" onClick={() => setTouchOutlineOpen(false)} aria-label="Close outline">Close</button></div>
               <BookmarkPanel
                 session={session}
                 templates={repaginationTemplates}
@@ -3210,6 +3234,7 @@ export default function App(): React.JSX.Element {
                 onJump={(id) => {
                   setCurrentId(id)
                   setSelected(new Set([id]))
+                  setTouchOutlineOpen(false)
                 }}
               />
               {selectedMark && (
@@ -3265,7 +3290,7 @@ export default function App(): React.JSX.Element {
               session={session}
               selected={selected}
               currentId={current?.id ?? null}
-              onSelect={select}
+              onSelect={(id, mode) => { select(id, mode); setTouchPagesOpen(false) }}
               onReorder={(ids, before) => apply(movePages(session, ids, before), 'Reordered.')}
             />
           </>
@@ -3407,6 +3432,9 @@ export default function App(): React.JSX.Element {
           onJumpSource={jumpTapeSource}
           sourceShowing={!!displayedSourceHighlight}
           onBackToTape={() => {
+            // A second verification request can still be in flight after a
+            // quick tap. Back wins over every earlier source jump.
+            sourceJumpRequest.current += 1
             setSourceHighlight(null)
             setCurrentId(activeTape.page)
             setSelected(new Set([activeTape.page]))
