@@ -42,6 +42,16 @@ npm run verify     # typecheck + model verification + GUI smoke test
 | `smoke` | drives the **actual Electron app** headlessly: imports two PDFs, a receipt photo and a two-sheet workbook → renders → places marks incl. a custom stamp → exports through IPC + engine → asserts page count, nested/retargeted bookmarks, mark coordinates in pdfium, `qpdf --check`, and snapshots the window to a PNG |
 | `verify:package` | reads every Electron fuse from the packaged binary, launches the packaged main process, pings its frozen engine, checks required PDF.js assets in ASAR, confirms the renderer loaded from `ledgerpdf://app`, renders a synthetic PDF, and captures the native window — **asserting the binder that loaded is the expected 3 pages from 1 source, and that a real export completed through the frozen sidecar**, because a failed import or export still paints a window, still screenshots, and still exits 0 |
 
+For a local ad-hoc macOS package, run
+`engine/.venv/bin/python spike/check_background_verification.py --packaged`
+from the repository root to run the packaged UI and agent verification in the
+background. The helper inspects the built app, verifies its signature, then
+creates a private background-only copy with a separate bundle identifier.
+It checks the copy's contents, monitors macOS focus and window events during
+the tests, and compares both bundles again afterward. Add `--prepare-only`
+to check the copy without launching it. This uses the macOS test environment
+with PyObjC installed.
+
 All suites use synthetic fixtures only — **never client documents**.
 
 ## Package it

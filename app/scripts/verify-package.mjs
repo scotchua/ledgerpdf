@@ -1,4 +1,4 @@
-import { access, mkdir, readdir, readFile, rm } from 'node:fs/promises'
+import { access, mkdir, readdir, readFile, realpath, rm } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import path from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
@@ -14,12 +14,26 @@ const packageJson = require('../package.json')
 
 const appDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const arch = process.arch === 'arm64' ? 'arm64' : process.arch
-const packagedRoot =
+const builtRoot =
   process.platform === 'darwin'
     ? path.join(appDir, 'release', `mac-${arch}`, 'LedgerPDF.app')
     : process.platform === 'linux'
       ? path.join(appDir, 'release', `linux${arch === 'x64' ? '' : `-${arch}`}-unpacked`)
       : path.join(appDir, 'release', 'win-unpacked')
+const args = process.argv.slice(2)
+const inspectOnly = args.length === 1 && args[0] === '--inspect-only'
+const backgroundCopy = process.platform === 'darwin' && args.length === 2 && args[0] === '--background-copy'
+if (args.length && !inspectOnly && !backgroundCopy) throw new Error('Unknown package verification arguments')
+const packagedRoot = backgroundCopy ? await realpath(args[1]) : builtRoot
+if (backgroundCopy) {
+  const privateBundle = /^\/private\/tmp\/wpt-electron-background-[^/]+\/dist\/LedgerPDF\.app$/
+  if (!privateBundle.test(packagedRoot) || packagedRoot === await realpath(builtRoot)) {
+    throw new Error('Invalid background-only package location')
+  }
+  const plist = path.join(packagedRoot, 'Contents', 'Info.plist')
+  const flag = spawnSync('/usr/bin/plutil', ['-extract', 'LSBackgroundOnly', 'raw', '-expect', 'bool', plist], { encoding: 'utf8' })
+  if (flag.status !== 0 || flag.stdout.trim() !== 'true') throw new Error('Package is not background-only')
+}
 const executable =
   process.platform === 'darwin'
     ? path.join(packagedRoot, 'Contents', 'MacOS', 'LedgerPDF')
@@ -28,6 +42,9 @@ const resources =
   process.platform === 'darwin'
     ? path.join(packagedRoot, 'Contents', 'Resources')
     : path.join(packagedRoot, 'resources')
+if (backgroundCopy && (await realpath(executable) !== executable || await realpath(resources) !== resources)) {
+  throw new Error('The background executable or resources resolve outside their expected location')
+}
 const fixture = path.resolve(appDir, '..', 'spike', 'fixtures', 'fixture_a.pdf')
 const uiFixtures = [
   fixture,
@@ -38,11 +55,9 @@ const uiFixtures = [
 const screenshot = path.join(appDir, 'build', 'package-smoke.png')
 const exported = path.join(appDir, 'build', 'package-smoke-binder.pdf')
 const smokeReport = path.join(appDir, 'build', 'package-smoke.txt')
-const smokeUserData = path.join(appDir, 'build', 'userdata-package')
-const PACKAGE_ACCESS = isolatedAgentAccess(
-  path.resolve(appDir, '..', 'spike', 'out', 'agent-profile-package'),
-  [path.resolve(appDir, '..', 'spike')]
-)
+const smokeUserData = backgroundCopy
+  ? path.join(path.dirname(path.dirname(packagedRoot)), 'userdata-package')
+  : path.join(appDir, 'build', 'userdata-package')
 
 await access(executable, constants.X_OK)
 
@@ -146,6 +161,16 @@ if (process.platform === 'darwin') {
     }
   }
 }
+
+if (inspectOnly) {
+  console.log('Packaged binary, resources, licenses and configuration verified')
+  process.exit(0)
+}
+
+const PACKAGE_ACCESS = isolatedAgentAccess(
+  path.resolve(appDir, '..', 'spike', 'out', 'agent-profile-package'),
+  [path.resolve(appDir, '..', 'spike')]
+)
 
 function runPackaged(args, env = {}) {
   return new Promise((resolve, reject) => {
