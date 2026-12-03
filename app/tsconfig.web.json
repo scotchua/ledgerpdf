@@ -12,5 +12,5 @@
     "noEmit": true,
     "types": ["vite/client"]
   },
-  "include": ["src/renderer/src/**/*.ts", "src/renderer/src/**/*.tsx", "src/shared/stamp-library.ts", "src/shared/graphic-stamps.ts", "src/shared/binder-find.ts", "src/shared/edit-copy.ts", "src/shared/compare-pages.ts", "src/shared/form-copy.ts", "src/preload/api.d.ts"]
+  "include": ["src/renderer/src/**/*.ts", "src/renderer/src/**/*.tsx", "src/shared/stamp-library.ts", "src/shared/graphic-stamps.ts", "src/shared/binder-find.ts", "src/shared/edit-copy.ts", "src/shared/compare-pages.ts", "src/shared/form-copy.ts", "src/shared/extract-pages.ts", "src/preload/api.d.ts"]
 }

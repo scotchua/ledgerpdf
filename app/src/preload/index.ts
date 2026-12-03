@@ -5,6 +5,7 @@ import type { BinderFindBatchRequest, BinderFindBatchResult } from '../shared/bi
 import type { EditCopyTargets, EditCopyEdit, EditCopyPreview, EditCopySaved,
   ImageCopyEdit, ImageCopyPreview, ImageCopyReplacement, ImageCopyTargets } from '../shared/edit-copy'
 import type { FormCopyChange, FormCopyFields, FormCopyPreview, FormCopySaved, FormCopySelection } from '../shared/form-copy'
+import type { ExtractPlan, ExtractPreview, ExtractSaved, ExtractSelection } from '../shared/extract-pages'
 import type { CompareSide, CompareSelection, ComparePageRequest, ComparePageResult } from '../shared/compare-pages'
 
 /**
@@ -72,6 +73,14 @@ const api = {
     ipcRenderer.invoke('formCopy:preview', sourceId, request),
   formCopySave: (sourceId: string, request: FormCopyChange, previewId: string): Promise<FormCopySaved | null> =>
     ipcRenderer.invoke('formCopy:save', sourceId, request, previewId),
+
+  extractPagesOpen: (): Promise<ExtractSelection | null> => ipcRenderer.invoke('extractPages:open'),
+  extractPagesClose: (sourceId: string): Promise<void> => ipcRenderer.invoke('extractPages:close', sourceId),
+  extractPagesInvalidate: (sourceId: string): Promise<void> => ipcRenderer.invoke('extractPages:invalidate', sourceId),
+  extractPagesPreview: (sourceId: string, plan: ExtractPlan): Promise<ExtractPreview> =>
+    ipcRenderer.invoke('extractPages:preview', sourceId, plan),
+  extractPagesSave: (sourceId: string, plan: ExtractPlan, previewId: string): Promise<ExtractSaved | null> =>
+    ipcRenderer.invoke('extractPages:save', sourceId, plan, previewId),
 
   chooseBinderOutput: (suggested: string): Promise<string | null> =>
     ipcRenderer.invoke('dialog:saveBinderAs', suggested),

@@ -146,6 +146,13 @@ previews stay in the desktop app. Apply writes an exclusive new PDF in an
 approved folder. Forms containing a protected field are refused before values
 or images are returned.
 
+For page extraction, a standalone agent with approved folder access can read
+the original page labels and choose an ordered set of physical pages. The
+preview includes the selected labels and counts of omitted links and bookmarks.
+Save rechecks the source revision and folder grants, then publishes the verified
+pages to a new filename. A working review binder must go through its ordinary
+send-out export before page extraction.
+
 An authorized agent can compare two pages from saved PDFs in approved folders.
 The comparison returns revision hashes, page numbers, changes in native text
 lines, and regions where the sampled page images differ. Text includes what

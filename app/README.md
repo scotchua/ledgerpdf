@@ -1161,6 +1161,16 @@ with `form_fill_preview`, and save a new PDF with `form_fill_apply`. Apply
 requires the source revision, field ID and preview ID. Text values and checkbox
 states are visible to an authorized agent. Page images stay in the desktop app.
 
+**Extract pages** creates a separate PDF from a saved ordinary document. Enter
+physical pages in output order, such as `5, 2-3`, then review their original
+labels. The preview reports how many bookmarks and links lose their targets.
+Retained destinations continue to point to their original location, including
+within rotated pages. Extract up to 100 distinct pages from a source of up to
+500 pages or 128 MiB. Signed, encrypted, interactive, tagged and layered PDFs,
+working review binders and unsupported annotations require a different workflow.
+Agents use `extract_info`, `extract_preview` and `extract_apply`. Page
+extraction preserves native PDF resources and is unsuitable for redaction.
+
 For a read-only comparison of saved PDFs, use `compare_pdf_info` on each file
 to get its revision and page count, then call `compare_pdf_pages` with both
 revisions and the two physical page numbers. Results distinguish changes in
