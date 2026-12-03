@@ -671,6 +671,12 @@ check the project had.
 
 ## Review marks (Phase 2)
 
+Use **Ruler** above the page to follow a printed row as you scroll through a
+table. Drag its handle or move it with the arrow keys. Choose **Pin row** to
+keep the guide on that row while you check another page. **Go to pinned row**
+returns to it after scrolling, page reordering or rotation. **Unpin** releases
+the row. The guide is a temporary viewing aid and stays out of saved PDFs.
+
 Arm a tool in the toolbar palette, then click the page. Marks are dragged to
 move, `+`/`−` to resize, `⌫` to delete, and every change is undoable. Your
 initials (Status ▸ Options) are stamped as the mark's author along with an ISO
