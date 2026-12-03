@@ -854,7 +854,7 @@ registerTool(
   'edit_copy_preview',
   {
     title: 'Preview one exact PDF text edit',
-    description: 'Preview replacing or removing one selected native text run on a 1-based PDF page. Omit operation for backward-compatible replacement; Remove takes no replacement or font strategy. Set fontStrategy only for a flagged target to explicitly use the listed bundled Bitstream Vera Sans regular, bold or oblique face. Font shapes, weight and spacing can change. Requires the source SHA-256 and opaque target id. Returns before/after text, bounds, affected link count and exact preview id; preview images are omitted. Removed words remain in edit history, so this is unsuitable for confidential redaction. No file or binder is changed.',
+    description: 'Preview replacing or removing one selected native text run on a 1-based PDF page. Omit operation for backward-compatible replacement; Remove takes no replacement or font strategy. Set fontStrategy only for a flagged target to explicitly use the listed bundled Bitstream Vera Sans regular, bold, oblique or bold oblique face. Font shapes, weight and spacing can change. Requires the source SHA-256 and opaque target id. Returns before/after text, bounds, affected link count and exact preview id; preview images are omitted. Removed words remain in edit history, so this is unsuitable for confidential redaction. No file or binder is changed.',
     inputSchema: {
       path: editCopyPathSchema,
       fontStrategy: editFontStrategySchema.optional(),
@@ -897,7 +897,7 @@ registerTool(
   'edit_copy_apply',
   {
     title: 'Create a new PDF copy with a confirmed text edit',
-    description: 'Apply the exact Replace or Remove preview to a new, absent PDF path. Omit operation for backward-compatible replacement; Remove takes no replacement or font strategy. Set fontStrategy only for a flagged target to explicitly use the listed bundled Bitstream Vera Sans regular, bold or oblique face. Font shapes, weight and spacing can change. Requires source SHA-256, target id and preview id. Never overwrites a file or changes the open binder; unavailable during live access. Removed words remain in PDF edit history, so this is unsuitable for confidential redaction. The copy records agent attribution and reports evidence links needing review.',
+    description: 'Apply the exact Replace or Remove preview to a new, absent PDF path. Omit operation for backward-compatible replacement; Remove takes no replacement or font strategy. Set fontStrategy only for a flagged target to explicitly use the listed bundled Bitstream Vera Sans regular, bold, oblique or bold oblique face. Font shapes, weight and spacing can change. Requires source SHA-256, target id and preview id. Never overwrites a file or changes the open binder; unavailable during live access. Removed words remain in PDF edit history, so this is unsuitable for confidential redaction. The copy records agent attribution and reports evidence links needing review.',
     inputSchema: {
       path: editCopyPathSchema,
       fontStrategy: editFontStrategySchema.optional(),

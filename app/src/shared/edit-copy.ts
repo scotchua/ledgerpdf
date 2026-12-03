@@ -1,5 +1,5 @@
 export type EditFontStrategy = 'substitute-vera'
-export const REPLACEMENT_FONTS = ['Bitstream Vera Sans', 'Bitstream Vera Sans Bold', 'Bitstream Vera Sans Oblique'] as const
+export const REPLACEMENT_FONTS = ['Bitstream Vera Sans', 'Bitstream Vera Sans Bold', 'Bitstream Vera Sans Oblique', 'Bitstream Vera Sans Bold Oblique'] as const
 
 export interface EditFontDetails {
   fontStrategy?: EditFontStrategy

@@ -48,14 +48,26 @@ c.drawString(72,700,'January invoice')
 c.drawString(320,700,'8,175.00')
 c.drawString(72,650,'February receipt')
 c.drawString(320,650,sys.argv[2])
-if sys.argv[3].endswith('LiberationSans-Italic.ttf'):
+if sys.argv[3].endswith(('LiberationSans-Italic.ttf','LiberationSans-BoldItalic.ttf')):
     c.setFont('Helvetica',10)
     c.drawString(72,600,'Unrelated standard-font control')
     pdfmetrics.registerFont(TTFont('LedgerRegular', str(Path(sys.argv[3]).with_name('LiberationSans-Regular.ttf'))))
     c.setFont('LedgerRegular',15)
     c.drawString(72,550,'Regular control')
     c.drawString(320,550,'8,175.00')
-c.showPage();c.save()
+if sys.argv[3].endswith('LiberationSans-BoldItalic.ttf'):
+    for name,filename,y,label in (
+        ('LedgerBoldControl','LiberationSans-Bold.ttf',500,'Bold control'),
+        ('LedgerItalicControl','LiberationSans-Italic.ttf',450,'Italic control')):
+        pdfmetrics.registerFont(TTFont(name,str(Path(sys.argv[3]).with_name(filename))))
+        c.setFont(name,15)
+        c.drawString(72,y,label+' 8,175.00')
+    c.showPage()
+    c.setFont('Helvetica',12)
+    c.drawString(72,700,'Second page remains untouched')
+else:
+    c.showPage()
+c.save()
 `, file, second, embeddedFont], { cwd: ENGINE, encoding: 'utf8' })
   assert.equal(result.status, 0, result.stderr)
 }
@@ -125,10 +137,12 @@ sys.exit(reply.returncode)
   }
 
   const statusBefore = (await call('binder_status', {})).text
+  let priorItalicShapes
   for (const [weight, replacementFont] of [
     ['Regular', 'Bitstream Vera Sans'],
     ['Bold', 'Bitstream Vera Sans Bold'],
-    ['Italic', 'Bitstream Vera Sans Oblique']
+    ['Italic', 'Bitstream Vera Sans Oblique'],
+    ['BoldItalic', 'Bitstream Vera Sans Bold Oblique']
   ]) {
     const subset = path.join(root, `subset-${weight}.pdf`)
     const veraCopy = path.join(root, `subset-edited-${weight}.pdf`)
@@ -136,7 +150,7 @@ sys.exit(reply.returncode)
     const subsetSha = hash(subset)
     const fontRequest = { path: subset, pageNumber: 1, expectedSha256: subsetSha }
     const plainList = await success('edit_copy_targets', fontRequest)
-    if (weight === 'Italic') {
+    if (weight === 'Italic' || weight === 'BoldItalic') {
       assert.deepEqual(plainList.targets.map(target => target.text),
         ['Unrelated standard-font control'],
         'default italic discovery included embedded subset text')
@@ -147,11 +161,16 @@ sys.exit(reply.returncode)
     const fontStrategy = 'substitute-vera'
     const expanded = await success('edit_copy_targets', { ...fontRequest, fontStrategy })
     const subsetAmounts = expanded.targets.filter(t => t.text === '8,175.00')
-    assert.equal(subsetAmounts.length, weight === 'Italic' ? 3 : 2)
+    assert.equal(subsetAmounts.length,
+      weight === 'Italic' || weight === 'BoldItalic' ? 3 : 2)
     const selectedSubset = subsetAmounts.find(t => t.row.includes('February'))
     assert.equal(selectedSubset?.fontStrategy, fontStrategy)
     assert.equal(selectedSubset.replacementFont, replacementFont)
     assert.match(selectedSubset.sourceFont, /LiberationSans/i)
+    if (weight === 'BoldItalic') {
+      assert.deepEqual(Object.keys(selectedSubset).sort(), priorItalicShapes.target,
+        'bold-italic discovery added a new public field')
+    }
     const substitute = { ...fontRequest, targetId: selectedSubset.id, replacement: '8,275.00' }
     await denied('edit_copy_preview', substitute, 'embedded-font replacement without opt-in')
     await denied('edit_copy_preview', { ...fontRequest, targetId: selectedSubset.id,
@@ -161,25 +180,36 @@ sys.exit(reply.returncode)
     assert.equal(subPreview.replacementFont, selectedSubset.replacementFont)
     assert.match(subPreview.appearanceNotice, /spacing/)
     assert.ok(subPreview.appearanceNotice.includes(replacementFont))
+    if (weight === 'BoldItalic') {
+      assert.deepEqual(Object.keys(subPreview).sort(), priorItalicShapes.preview,
+        'bold-italic preview added a new public field')
+    }
     const saveSub = { ...substitute, output: veraCopy, previewId: subPreview.previewId }
     await denied('edit_copy_apply', saveSub, 'saving the reviewed replacement without its font strategy')
     const januaryTarget = subsetAmounts.find(t => t.row.includes('January'))
     await denied('edit_copy_apply', { ...saveSub, fontStrategy, targetId: januaryTarget.id },
       'applying the February preview to the January occurrence')
-    if (weight === 'Italic') {
+    if (weight === 'Italic' || weight === 'BoldItalic') {
       const regularTarget = subsetAmounts.find(t => t.row.includes('Regular control'))
       assert.equal(regularTarget?.replacementFont, 'Bitstream Vera Sans')
       await denied('edit_copy_apply', { ...saveSub, fontStrategy, targetId: regularTarget.id },
-        'using an italic preview for the regular face in the same source')
+        'using a styled preview for the regular face in the same source')
       await denied('edit_copy_apply', { ...saveSub, fontStrategy,
-        replacement: '8,375.00' }, 'using the italic preview for a different replacement')
+        replacement: '8,375.00' }, 'using the styled preview for a different replacement')
       const noStrategyPreview = await call('edit_copy_preview', substitute)
-      assert(noStrategyPreview.error, 'italic subset was offered without explicit strategy')
+      assert(noStrategyPreview.error, 'styled subset was offered without explicit strategy')
     }
     assert(!existsSync(veraCopy))
     const subSaved = await success('edit_copy_apply', { ...saveSub, fontStrategy })
     assert.equal(subSaved.fontStrategy, fontStrategy)
     assert.equal(subSaved.sourceFont, subPreview.sourceFont)
+    if (weight === 'Italic') {
+      priorItalicShapes = { target: Object.keys(selectedSubset).sort(),
+        preview: Object.keys(subPreview).sort(), apply: Object.keys(subSaved).sort() }
+    } else if (weight === 'BoldItalic') {
+      assert.deepEqual(Object.keys(subSaved).sort(), priorItalicShapes.apply,
+        'bold-italic save added a new public field')
+    }
     assert.equal(hash(veraCopy), subSaved.outputSha256)
     assert.equal(hash(subset), subsetSha)
     const recovered = await success('edit_copy_restore', { path: veraCopy,
@@ -285,6 +315,85 @@ def poppler(path,tag):
 popbox=ImageChops.difference(poppler(source,'before'),poppler(edited,'after')).getbbox()
 assert popbox and 630<=popbox[0]<popbox[2]<=850 and 240<=popbox[1]<popbox[3]<=340,popbox
 `, subset, veraCopy, regularCopy], { cwd: ENGINE, encoding: 'utf8' })
+      assert.equal(check.status, 0, check.stderr || check.stdout)
+    }
+    if (weight === 'BoldItalic') {
+      const check = spawnSync(PY, ['-c', `
+import ctypes,subprocess,sys
+from hashlib import sha256
+from pathlib import Path
+import pikepdf,pypdfium2 as pdfium,reportlab
+from pypdfium2 import raw
+from pikepdf import Name,Dictionary
+from PIL import Image,ImageChops
+source,edited=map(Path,sys.argv[1:])
+expected=sha256((Path(reportlab.__file__).parent/'fonts'/'VeraBI.ttf').read_bytes()).hexdigest()
+with pikepdf.open(edited) as pdf:
+    programs=[]
+    for font in pdf.pages[0].Resources.Font.values():
+        for descendant in font.get(Name('/DescendantFonts'),[font]):
+            descriptor=descendant.get(Name('/FontDescriptor'))
+            if isinstance(descriptor,Dictionary) and Name('/FontFile2') in descriptor:
+                programs.append(sha256(descriptor.FontFile2.read_bytes()).hexdigest())
+    assert expected in programs,(expected,programs)
+def page_text_and_pixels(path,page_index):
+    with pdfium.PdfDocument(str(path)) as doc:
+        page=doc[page_index]
+        return page.get_textpage().get_text_range(),page.render(scale=2).to_pil().convert('RGB')
+before_text,before=page_text_and_pixels(source,0)
+after_text,after=page_text_and_pixels(edited,0)
+assert before_text.count('8,175.00')==5,before_text
+assert after_text.count('8,175.00')==4 and after_text.count('8,275.00')==1,after_text
+for control in ('January invoice','Regular control','Bold control','Italic control',
+                'Unrelated standard-font control'):
+    assert control in before_text and control in after_text,control
+with pdfium.PdfDocument(str(edited)) as doc:
+    page=doc[0]
+    textpage=page.get_textpage()
+    used=[]; replacement_bounds=[]
+    for obj in page.get_objects(filter=[raw.FPDF_PAGEOBJ_TEXT],max_depth=1):
+        length=raw.FPDFTextObj_GetText(obj.raw,textpage.raw,None,0)
+        chars=(ctypes.c_ushort*length)()
+        assert raw.FPDFTextObj_GetText(obj.raw,textpage.raw,chars,length)==length
+        text=bytes(chars).decode('utf-16-le').rstrip(chr(0))
+        if text!='8,275.00': continue
+        replacement_bounds.append(obj.get_bounds())
+        font=obj.get_font().raw
+        size=ctypes.c_ulong(0)
+        assert raw.FPDFFont_GetFontData(font,None,0,ctypes.byref(size)) and size.value
+        data=(ctypes.c_ubyte*size.value)(); copied=ctypes.c_ulong(0)
+        assert raw.FPDFFont_GetFontData(font,data,size.value,ctypes.byref(copied))
+        assert copied.value==size.value
+        used.append(sha256(bytes(data)).hexdigest())
+    assert used==[expected] and len(replacement_bounds)==1,used
+    left,bottom,right,top=replacement_bounds[0]
+    new_rect=[left/612,(792-top)/792,right/612,(792-bottom)/792]
+def only_selected_change(before,after):
+    assert before.size==after.size
+    difference=ImageChops.difference(before,after)
+    assert difference.getbbox() is not None
+    width,height=before.size
+    old_rect=${JSON.stringify(selectedSubset.rect)}
+    box=(max(0,int(min(old_rect[0],new_rect[0])*width)-8),
+         max(0,int(min(old_rect[1],new_rect[1])*height)-8),
+         min(width,int(max(old_rect[2],new_rect[2])*width)+9),
+         min(height,int(max(old_rect[3],new_rect[3])*height)+9))
+    assert difference.crop(box).getbbox() is not None,box
+    difference.paste((0,0,0),box)
+    assert difference.getbbox() is None,(box,difference.getbbox())
+only_selected_change(before,after)
+second_before_text,second_before=page_text_and_pixels(source,1)
+second_after_text,second_after=page_text_and_pixels(edited,1)
+assert second_before_text==second_after_text
+assert ImageChops.difference(second_before,second_after).getbbox() is None
+def poppler(path,tag,page):
+    prefix=source.parent/('bold-italic-'+tag+'-'+str(page))
+    subprocess.run(['pdftoppm','-f',str(page),'-l',str(page),'-r','144',
+                    '-singlefile','-png',str(path),str(prefix)],check=True,capture_output=True)
+    return Image.open(str(prefix)+'.png').convert('RGB')
+only_selected_change(poppler(source,'before',1),poppler(edited,'after',1))
+assert ImageChops.difference(poppler(source,'before',2),poppler(edited,'after',2)).getbbox() is None
+`, subset, veraCopy], { cwd: ENGINE, encoding: 'utf8' })
       assert.equal(check.status, 0, check.stderr || check.stdout)
     }
   }
