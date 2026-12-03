@@ -1,4 +1,4 @@
-import { markToken, pageProvenance, type Session } from './session'
+import { markToken, pageProvenance, type BinderPage, type Mark, type Session } from './session'
 
 export interface MarkLocation {
   id: string
@@ -15,6 +15,16 @@ export interface MarkLocation {
   meaning?: string
 }
 
+export function markLocation(session: Session, mark: Mark, page: BinderPage, pageNumber: number): MarkLocation {
+  const context = [mark.kind === 'graphic' ? mark.meaning : mark.text, mark.note, mark.author].filter(Boolean).join(' · ').slice(0, 160)
+  return {
+    id: mark.id, pageId: page.id, pageNumber, pageContext: pageProvenance(session, page),
+    token: markToken(mark) ?? (mark.kind === 'date' ? 'date' : 'connector'),
+    kind: mark.kind, nx: mark.nx, ny: mark.ny, size: mark.size, context,
+    ...(mark.kind === 'graphic' ? { assetId: mark.assetId, meaning: mark.meaning } : {})
+  }
+}
+
 /** One ordering and one token definition for the reviewer and the agent. */
 export function markLocations(
   session: Session, token?: string, graphicFilter?: { assetId?: string; meaning?: string }
@@ -23,25 +33,11 @@ export function markLocations(
   return (session.marks ?? []).flatMap((mark) => {
     const position = pages.get(mark.page)
     if (!position) return []
-    const markType = markToken(mark) ?? (mark.kind === 'date' ? 'date' : 'connector')
-    if (token && markType !== token) return []
     if (graphicFilter && (mark.kind !== 'graphic' ||
         (graphicFilter.assetId !== undefined && mark.assetId !== graphicFilter.assetId) ||
         (graphicFilter.meaning !== undefined && mark.meaning !== graphicFilter.meaning))) return []
-    const context = [mark.kind === 'graphic' ? mark.meaning : mark.text, mark.note, mark.author].filter(Boolean).join(' · ').slice(0, 160)
-    return [{
-      id: mark.id,
-      pageId: mark.page,
-      pageNumber: position.index + 1,
-      pageContext: pageProvenance(session, position.page),
-      token: markType,
-      kind: mark.kind,
-      nx: mark.nx,
-      ny: mark.ny,
-      size: mark.size,
-      context,
-      ...(mark.kind === 'graphic' ? { assetId: mark.assetId, meaning: mark.meaning } : {})
-    }]
+    const location = markLocation(session, mark, position.page, position.index + 1)
+    return !token || token === location.token ? [location] : []
   }).sort((a, b) => a.pageNumber - b.pageNumber || a.ny - b.ny || a.nx - b.nx || a.id.localeCompare(b.id))
 }
 

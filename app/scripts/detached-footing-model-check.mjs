@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import {
-  addSource, deletePages, movePages, newSession, parseSession, toSaved
+  SESSION_FORMAT_VERSION, addSource, deletePages, movePages, newSession, parseSession, toSaved
 } from '../src/renderer/src/session'
 import {
   followUpFootingException, footingExceptions, recordFootingException
@@ -56,7 +56,7 @@ assert.equal(reopened.session.footingExceptions.length, 2)
 
 const changed = (finding) => ({ ...removed, footingExceptions: [finding] })
 assert.ok('error' in parseSession({ ...removed, formatVersion: 10 }), 'older format cannot claim detached findings')
-assert.ok('error' in parseSession({ ...removed, formatVersion: 12 }), 'unknown future version fails closed')
+assert.ok('error' in parseSession({ ...removed, formatVersion: SESSION_FORMAT_VERSION + 1 }), 'unknown future version fails closed')
 assert.ok('error' in parseSession(changed({ ...removed.footingExceptions[0], removedPage: undefined })),
   'missing removal snapshot cannot silently discard a finding')
 assert.ok('error' in parseSession(changed({ ...removed.footingExceptions[0],

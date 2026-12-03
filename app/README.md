@@ -1138,8 +1138,18 @@ Workpaper tools include `probe_pdf` · `binder_new` / `binder_open` / `binder_sa
 `binder_tie` · `binder_set_status` / `binder_review_queue` · `binder_read_page`
 / `binder_read_cells` / `binder_find` · `binder_current_page` ·
 `binder_history` / `binder_revert_run` · `binder_inventory` / `binder_summary`
-/ `binder_add_cover` · `binder_place_connector` / `binder_legend` ·
+/ `binder_add_cover` · `binder_place_connector` / `binder_connector_peer` / `binder_legend` ·
 `binder_export`.
+
+Place two matching numbered or lettered connectors, then select either mark
+and choose **Follow connector**. LedgerPDF centers its partner and offers a
+return to the first mark, including when both figures are on the same page.
+Editable and flattened PDFs include links to the partner's current position.
+An older connector with only a recorded page destination opens that page.
+An unpaired mark has no figure destination. Agents can inspect the pair with
+`binder_connector_peer` and the mark ID from `binder_annotations`. The lookup
+reports the current physical page, logical label and coordinates for an
+exact pair and leaves the reviewer's reading position alone.
 
 An agent can append a search result to an existing editable tape using
 `binder_append_found_figure`. Supply the tape and page IDs, the occurrence ID
@@ -1484,8 +1494,8 @@ Findings from dogfooding actual tax-software output, each pinned by a test:
   in `../RELEASING.md` and final clean-machine installation checks.
 - Windows OCR is not implemented; scanned pages need OCR from a supported macOS
   build or another approved workflow.
-- Cross-page workpaper references have UI through paired connectors, and
-  `binder_tie` creates the same stable links for agents. There is no
+- Paired connectors support exact cross-references. The amount-comparison
+  tool `binder_tie` creates page-level links. There is no
   general-purpose link inspector or arbitrary link-rectangle authoring yet.
 - A tape's caption and drag position are not individually undoable — they fold
   into the undo entry that opened the gesture, like the reviewer-initials field.

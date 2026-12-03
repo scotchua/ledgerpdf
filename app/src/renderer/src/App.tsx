@@ -25,7 +25,7 @@ import { StatusMenu } from './components/StatusMenu'
 import { ColorMenu } from './components/ColorMenu'
 import { ExportMenu } from './components/ExportMenu'
 import { LegendMenu } from './components/LegendMenu'
-import type { MarkLocation } from './mark-navigation'
+import { markLocation, type MarkLocation } from './mark-navigation'
 import { StampMenu, type StampLibraryImportPlan } from './components/StampMenu'
 import { addGraphicStamp, ensureGraphicAsset, placedGraphic, removeGraphicStamp,
   type GraphicAsset, type GraphicStamp } from '../../shared/graphic-stamps'
@@ -60,6 +60,7 @@ import {
   legendEntries,
   nextConnectorLabel,
   placeConnector,
+  resolveConnectorPeer,
   setLegend,
   baseName,
   formatAmount,
@@ -251,6 +252,7 @@ export default function App(): React.JSX.Element {
   }
   const [agentPanelOpen, setAgentPanelOpen] = useState(false)
   const [selectedMarkId, setSelectedMarkId] = useState<string | null>(null)
+  const [connectorReturn, setConnectorReturn] = useState<{ document: string; from: string; to: string } | null>(null)
   const [markReveal, setMarkReveal] = useState<{ location: MarkLocation; seq: number } | null>(null)
   const [activeTapeId, setActiveTapeId] = useState<string | null>(null)
   const [tapeBuffer, setTapeBuffer] = useState('')
@@ -1367,6 +1369,37 @@ export default function App(): React.JSX.Element {
     setSelectedShapeId(null)
     setMarkReveal((previous) => ({ location, seq: (previous?.seq ?? 0) + 1 }))
   }, [cancelFindSelection])
+
+  const selectedConnector = selectedMark?.kind === 'conn' ? selectedMark : null
+  const counterpart = useMemo(() => selectedConnector ? resolveConnectorPeer(session, selectedConnector) : null,
+    [session, selectedConnector])
+  const referencedPage = counterpart?.page ?? (selectedConnector && !selectedConnector.peerMarkId ? selectedConnector.refTarget : undefined)
+  const referencedPageNumber = referencedPage ? pages.findIndex(page => page.id === referencedPage) + 1 : 0
+  const returningToConnector = !!connectorReturn && connectorReturn.document === liveDocumentId.current &&
+    connectorReturn.to === selectedConnector?.id && connectorReturn.from === counterpart?.id
+
+  function followConnector(): void {
+    if (!selectedConnector || !referencedPageNumber || !referencedPage) return
+    setTouchOutlineOpen(false)
+    setTouchPagesOpen(false)
+    if (counterpart) {
+      const target = markLocation(session, counterpart, pages[referencedPageNumber - 1], referencedPageNumber)
+      setConnectorReturn(returningToConnector ? null : {
+        document: liveDocumentId.current, from: selectedConnector.id, to: counterpart.id
+      })
+      navigateMark(target)
+      setStatus(`Connector ${selectedConnector.text} · page ${target.pageNumber}.`)
+    } else {
+      cancelFindSelection()
+      setSourceHighlight(null)
+      setSelectedShapeId(null)
+      setSelectedMarkId(null)
+      setConnectorReturn(null)
+      setMarkReveal(null)
+      setCurrentId(referencedPage)
+      setStatus(`Opened the page recorded for connector ${selectedConnector.text}.`)
+    }
+  }
 
   const rememberMarkSize = useCallback((mark: Pick<Mark, 'kind' | 'text'>, value: number) => {
     const key = markSizePreferenceKey(mark)
@@ -3490,6 +3523,13 @@ export default function App(): React.JSX.Element {
         }}>Review{openReviewCount ? ` · ${openReviewCount} open` : ''}</button>
         <span className="touch-review-location">Page {currentIndex + 1} of {pages.length}</span>
       </nav>}
+      {selectedConnector && <nav className="connector-navigation" aria-label="Selected connector">
+        {referencedPageNumber > 0
+          ? <button type="button" onClick={followConnector}>{counterpart
+              ? `${returningToConnector ? 'Back to' : 'Follow'} connector ${selectedConnector.text} on page ${referencedPageNumber}`
+              : `Open referenced page ${referencedPageNumber}`}</button>
+          : <span>Connector {selectedConnector.text} has no verified counterpart.</span>}
+      </nav>}
       <div className={`body${touchPagesOpen ? ' touch-pages-open' : ''}`} style={{ ['--side-w' as string]: `${sideW}px` }}>
         {pages.length === 0 ? (
           <div className="dropzone">
@@ -3644,7 +3684,7 @@ export default function App(): React.JSX.Element {
               selectedMarkId={selectedMarkId}
               onCurrentPage={onScrolledToPage}
               onPlaceMark={placeTool}
-              onSelectMark={setSelectedMarkId}
+              onSelectMark={id => { setConnectorReturn(null); setSelectedMarkId(id) }}
               onMoveMark={moveMark}
               activeTapeId={activeTapeId}
               onActivateTape={activateTape}
