@@ -21,7 +21,7 @@ function position(rect: [number, number, number, number]): string {
 
 function targetLabel(target: Target): string {
   return `${target.text}, ${position(target.rect)}${target.row && target.row !== target.text ? `, ${target.row}` : ''}` +
-    (target.fontStrategy === 'substitute-vera' ? ', optional Bitstream Vera Sans substitution' : '')
+    (target.fontStrategy === 'substitute-vera' ? `, optional ${target.replacementFont} substitution` : '')
 }
 
 /** Resolve a touch against the actual target rectangle, then a 44px minimum area. */

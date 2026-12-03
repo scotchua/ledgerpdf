@@ -12,7 +12,7 @@ from lib.hidden_cdp import hidden_electron, hidden_test_directory
 
 APP = Path(__file__).resolve().parents[1]
 REPO = APP.parent
-FONT = APP / 'node_modules/pdfjs-dist/standard_fonts/LiberationSans-Regular.ttf'
+FONTS = APP / 'node_modules/pdfjs-dist/standard_fonts'
 SHOTS = REPO / 'spike/out/subset-font-copy'
 PYTHON = REPO / 'engine/.venv/bin/python'
 
@@ -28,8 +28,9 @@ def native(code, *args):
     return result.stdout.strip()
 
 
-def make_source(path):
-    assert FONT.is_file(), f'Missing installed free test font: {FONT}'
+def make_source(path, weight):
+    font = FONTS / f'LiberationSans-{weight}.ttf'
+    assert font.is_file(), f'Missing installed free test font: {font}'
     native('''
 import sys
 from reportlab.pdfbase import pdfmetrics
@@ -43,7 +44,7 @@ c.setFillColorRGB(0,0,0); c.setFont('LedgerSubsetLiberation',14)
 c.drawString(80,690,'January receipt'); c.drawString(340,690,'8,175.00')
 c.drawString(80,640,'February receipt'); c.drawString(340,640,'8,175.00')
 c.save()
-''', path, FONT)
+''', path, font)
 
 
 def verify_output(source, output):
@@ -69,7 +70,7 @@ def touch_at(cdp, x, y):
     cdp.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
 
 
-def exercise(page, source, output, touch):
+def exercise(page, source, output, touch, face):
     original_hash = digest(source)
     if touch:
         page.set_viewport_size({'width': 768, 'height': 1024})
@@ -109,13 +110,13 @@ def exercise(page, source, output, touch):
             amounts.nth(1).click()
         choice = panel.get_by_role('region', name='Font substitution choice')
         assert 'Original font:' in choice.inner_text()
-        assert 'Bitstream Vera Sans' in choice.inner_text()
+        assert face in choice.inner_text()
         assert panel.get_by_role('button', name='Remove text run').is_disabled()
         field = panel.locator('#edit-copy-replacement')
         field.fill('8,275.00')
         preview_button = panel.get_by_role('button', name='Preview edit')
         assert preview_button.is_disabled(), 'substitution was not explicitly chosen'
-        use_font = panel.get_by_role('checkbox', name='Use Bitstream Vera Sans for this run')
+        use_font = panel.get_by_role('checkbox', name=f'Use {face} for this run')
         if touch:
             for control in (discovery.locator('..'), use_font.locator('..'), preview_button):
                 box = control.bounding_box()
@@ -125,12 +126,12 @@ def exercise(page, source, output, touch):
         preview_button.click()
         preview = panel.locator('.edit-copy-preview')
         preview.wait_for(timeout=30000)
-        assert 'changes from' in preview.inner_text() and 'Bitstream Vera Sans' in preview.inner_text()
+        assert 'changes from' in preview.inner_text() and face in preview.inner_text()
         expect(preview.locator('img')).to_have_count(2)
         assert preview.locator('img').nth(0).get_attribute('src') != preview.locator('img').nth(1).get_attribute('src')
         expect(panel.get_by_role('button', name='Save edited copy…')).to_be_enabled()
         SHOTS.mkdir(parents=True, exist_ok=True)
-        panel.screenshot(path=str(SHOTS / ('touch-preview.png' if touch else 'desktop-preview.png')))
+        panel.screenshot(path=str(SHOTS / f'{source.stem}-{"touch" if touch else "desktop"}-preview.png'))
         # Even an ABA edit must require a fresh preview token.
         field.fill('8,276.00')
         field.fill('8,275.00')
@@ -150,7 +151,7 @@ def exercise(page, source, output, touch):
             expect(amounts).to_have_count(2, timeout=30000)
             amounts.nth(1).click()
             panel.locator('#edit-copy-replacement').fill('8,275.00')
-            panel.get_by_role('checkbox', name='Use Bitstream Vera Sans for this run').check()
+            panel.get_by_role('checkbox', name=f'Use {face} for this run').check()
         preview_button.click()
         panel.locator('.edit-copy-preview').wait_for(timeout=30000)
         panel.get_by_role('button', name='Save edited copy…').click()
@@ -168,21 +169,22 @@ def exercise(page, source, output, touch):
 
 def main():
     with hidden_test_directory('wpt-subset-font-') as root:
-        source = root / 'subset-source.pdf'
-        make_source(source)
-        binder = root / 'open-binder.pdf'
-        shutil.copyfile(source, binder)
-        binder_hash = digest(binder)
-        for name, touch in (('desktop', False), ('touch', True)):
-            output = root / f'{name}-vera-copy.pdf'
-            with hidden_electron(APP, None, root / f'profile-{name}', {
-                'WPT_DEV_OPEN': str(binder),
-                'WPT_DEV_EDIT_COPY_SOURCE': str(source),
-                'WPT_DEV_EDIT_COPY_SAVE': str(output)
-            }) as page:
-                page.locator('.edit-copy-trigger').wait_for(timeout=30000)
-                exercise(page, source, output, touch)
-            assert digest(binder) == binder_hash, 'The open binder changed during separate-copy editing'
+        for weight, face in [('Regular', 'Bitstream Vera Sans'), ('Bold', 'Bitstream Vera Sans Bold')]:
+            source = root / f'subset-{weight}.pdf'
+            make_source(source, weight)
+            binder = root / f'open-binder-{weight}.pdf'
+            shutil.copyfile(source, binder)
+            binder_hash = digest(binder)
+            for name, touch in (('desktop', False), ('touch', True)):
+                output = root / f'{name}-{weight}-copy.pdf'
+                with hidden_electron(APP, None, root / f'profile-{name}-{weight}', {
+                    'WPT_DEV_OPEN': str(binder),
+                    'WPT_DEV_EDIT_COPY_SOURCE': str(source),
+                    'WPT_DEV_EDIT_COPY_SAVE': str(output)
+                }) as page:
+                    page.locator('.edit-copy-trigger').wait_for(timeout=30000)
+                    exercise(page, source, output, touch, face)
+                assert digest(binder) == binder_hash, 'The open binder changed during separate-copy editing'
     print(f'PASS subset font substitution desktop/touch, screenshots {SHOTS}')
 
 

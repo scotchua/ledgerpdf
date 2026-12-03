@@ -1,9 +1,10 @@
 export type EditFontStrategy = 'substitute-vera'
+export const REPLACEMENT_FONTS = ['Bitstream Vera Sans', 'Bitstream Vera Sans Bold'] as const
 
 export interface EditFontDetails {
   fontStrategy?: EditFontStrategy
   sourceFont?: string
-  replacementFont?: 'Bitstream Vera Sans'
+  replacementFont?: (typeof REPLACEMENT_FONTS)[number]
 }
 
 export function fontDetailsMatch(details: EditFontDetails, strategy?: EditFontStrategy): boolean {
@@ -11,7 +12,7 @@ export function fontDetailsMatch(details: EditFontDetails, strategy?: EditFontSt
   return strategy === undefined
     ? details.sourceFont === undefined && details.replacementFont === undefined
     : typeof details.sourceFont === 'string' && /^[A-Z]{6}\+[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$/.test(details.sourceFont) &&
-      details.replacementFont === 'Bitstream Vera Sans'
+      REPLACEMENT_FONTS.some(font => font === details.replacementFont)
 }
 
 /** A native PDF text run, positioned in the displayed page coordinate system. */

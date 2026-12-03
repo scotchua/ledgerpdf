@@ -117,42 +117,45 @@ sys.exit(reply.returncode)
   }
 
   const statusBefore = (await call('binder_status', {})).text
-  const subset = path.join(root, 'subset-font.pdf')
-  const veraCopy = path.join(root, 'subset-edited.pdf')
-  makePdf(subset, '8,175.00', path.join(APP, 'node_modules', 'pdfjs-dist', 'standard_fonts', 'LiberationSans-Regular.ttf'))
-  const subsetSha = hash(subset)
-  const fontRequest = { path: subset, pageNumber: 1, expectedSha256: subsetSha }
-  const plainList = await success('edit_copy_targets', fontRequest)
-  assert.equal(plainList.targets.length, 0, 'default discovery offered a silently substituted font')
-  const fontStrategy = 'substitute-vera'
-  const expanded = await success('edit_copy_targets', { ...fontRequest, fontStrategy })
-  const subsetAmounts = expanded.targets.filter(t => t.text === '8,175.00')
-  assert.equal(subsetAmounts.length, 2)
-  const selectedSubset = subsetAmounts.find(t => t.row.includes('February'))
-  assert.equal(selectedSubset?.fontStrategy, fontStrategy)
-  assert.equal(selectedSubset.replacementFont, 'Bitstream Vera Sans')
-  assert.match(selectedSubset.sourceFont, /LiberationSans/i)
-  const substitute = { ...fontRequest, targetId: selectedSubset.id, replacement: '8,275.00' }
-  await denied('edit_copy_preview', substitute, 'embedded-font replacement without opt-in')
-  await denied('edit_copy_preview', { ...fontRequest, targetId: selectedSubset.id,
-    operation: 'remove', fontStrategy }, 'substitution with a remove operation')
-  const subPreview = await success('edit_copy_preview', { ...substitute, fontStrategy })
-  assert.equal(subPreview.sourceFont, selectedSubset.sourceFont)
-  assert.equal(subPreview.replacementFont, selectedSubset.replacementFont)
-  assert.match(subPreview.appearanceNotice, /spacing/)
-  const saveSub = { ...substitute, output: veraCopy, previewId: subPreview.previewId }
-  await denied('edit_copy_apply', saveSub, 'saving the reviewed replacement without its font strategy')
-  await denied('edit_copy_apply', { ...saveSub, fontStrategy, targetId: subsetAmounts[0].id },
-    'applying the second occurrence preview to the first')
-  assert(!existsSync(veraCopy))
-  const subSaved = await success('edit_copy_apply', { ...saveSub, fontStrategy })
-  assert.equal(subSaved.fontStrategy, fontStrategy)
-  assert.equal(subSaved.sourceFont, subPreview.sourceFont)
-  assert.equal(hash(veraCopy), subSaved.outputSha256)
-  assert.equal(hash(subset), subsetSha)
-  const recovered = await success('edit_copy_restore', { path: veraCopy,
-    expectedSha256: subSaved.outputSha256, originalPath: subset, output: path.join(root, 'subset-restored.pdf') })
-  assert.equal(hash(recovered.output), subsetSha, 'restored PDF differs from original subset-font source')
+  for (const [weight, replacementFont] of [['Regular', 'Bitstream Vera Sans'], ['Bold', 'Bitstream Vera Sans Bold']]) {
+    const subset = path.join(root, `subset-${weight}.pdf`)
+    const veraCopy = path.join(root, `subset-edited-${weight}.pdf`)
+    makePdf(subset, '8,175.00', path.join(APP, 'node_modules', 'pdfjs-dist', 'standard_fonts', `LiberationSans-${weight}.ttf`))
+    const subsetSha = hash(subset)
+    const fontRequest = { path: subset, pageNumber: 1, expectedSha256: subsetSha }
+    const plainList = await success('edit_copy_targets', fontRequest)
+    assert.equal(plainList.targets.length, 0, 'default discovery offered a silently substituted font')
+    const fontStrategy = 'substitute-vera'
+    const expanded = await success('edit_copy_targets', { ...fontRequest, fontStrategy })
+    const subsetAmounts = expanded.targets.filter(t => t.text === '8,175.00')
+    assert.equal(subsetAmounts.length, 2)
+    const selectedSubset = subsetAmounts.find(t => t.row.includes('February'))
+    assert.equal(selectedSubset?.fontStrategy, fontStrategy)
+    assert.equal(selectedSubset.replacementFont, replacementFont)
+    assert.match(selectedSubset.sourceFont, /LiberationSans/i)
+    const substitute = { ...fontRequest, targetId: selectedSubset.id, replacement: '8,275.00' }
+    await denied('edit_copy_preview', substitute, 'embedded-font replacement without opt-in')
+    await denied('edit_copy_preview', { ...fontRequest, targetId: selectedSubset.id,
+      operation: 'remove', fontStrategy }, 'substitution with a remove operation')
+    const subPreview = await success('edit_copy_preview', { ...substitute, fontStrategy })
+    assert.equal(subPreview.sourceFont, selectedSubset.sourceFont)
+    assert.equal(subPreview.replacementFont, selectedSubset.replacementFont)
+    assert.match(subPreview.appearanceNotice, /spacing/)
+    assert.ok(subPreview.appearanceNotice.includes(replacementFont))
+    const saveSub = { ...substitute, output: veraCopy, previewId: subPreview.previewId }
+    await denied('edit_copy_apply', saveSub, 'saving the reviewed replacement without its font strategy')
+    await denied('edit_copy_apply', { ...saveSub, fontStrategy, targetId: subsetAmounts[0].id },
+      'applying the second occurrence preview to the first')
+    assert(!existsSync(veraCopy))
+    const subSaved = await success('edit_copy_apply', { ...saveSub, fontStrategy })
+    assert.equal(subSaved.fontStrategy, fontStrategy)
+    assert.equal(subSaved.sourceFont, subPreview.sourceFont)
+    assert.equal(hash(veraCopy), subSaved.outputSha256)
+    assert.equal(hash(subset), subsetSha)
+    const recovered = await success('edit_copy_restore', { path: veraCopy,
+      expectedSha256: subSaved.outputSha256, originalPath: subset, output: path.join(root, `subset-restored-${weight}.pdf`) })
+    assert.equal(hash(recovered.output), subsetSha, 'restored PDF differs from original subset-font source')
+  }
 
   await denied('edit_copy_targets', { path: outsideSource, pageNumber: 1 }, 'an unapproved source')
   await denied('edit_copy_targets', { path: source, pageNumber: 0 }, 'a zero page number')

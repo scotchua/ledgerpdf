@@ -39,6 +39,7 @@ MAX_REPLACEMENT = 160
 MAX_EVIDENCE_REVISIONS = 5000
 SUBSTITUTE_VERA = "substitute-vera"
 REPLACEMENT_FONT = "Bitstream Vera Sans"
+REPLACEMENT_BOLD_FONT = "Bitstream Vera Sans Bold"
 _SUBSET_NAME = re.compile(r"^[A-Z]{6}\+[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$")
 MAX_SOURCE_FONT_BYTES = 2_000_000
 MAX_SOURCE_FONT_TOTAL_BYTES = 8_000_000
@@ -59,6 +60,14 @@ def _vera_font() -> tuple[Path, bytes, str]:
     content = path.read_bytes()
     if not 1000 <= len(content) <= 2_000_000:
         raise ValueError("The bundled replacement font is unavailable.")
+    return path, content, sha256(content).hexdigest()
+
+
+def _vera_bold_font() -> tuple[Path, bytes, str]:
+    path = Path(reportlab.__file__).parent / "fonts" / "VeraBd.ttf"
+    content = path.read_bytes()
+    if not 1000 <= len(content) <= 2_000_000 or _truetype_face(content) != "bold":
+        raise ValueError("The bundled bold replacement font is unavailable.")
     return path, content, sha256(content).hexdigest()
 
 
@@ -281,39 +290,83 @@ def _resource_font_aliases(font: Dictionary) -> set[str] | None:
     return aliases or None
 
 
-def _regular_truetype_program(content: bytes) -> bool:
+def _truetype_face(content: bytes) -> str | None:
     """Check the embedded program's own style bits, not only PDF metadata."""
     try:
         if len(content) < 12 or content[:4] != b"\x00\x01\x00\x00":
-            return False
+            return None
         count = struct.unpack_from(">H", content, 4)[0]
         if not 3 <= count <= 64 or 12 + 16 * count > len(content):
-            return False
+            return None
         tables = {}
         for index in range(count):
             tag, _, offset, length = struct.unpack_from(">4sIII", content, 12 + 16 * index)
             if tag in tables or offset > len(content) or length > len(content) - offset:
-                return False
+                return None
             tables[tag] = offset, length
         if any(tag not in tables for tag in (b"head", b"OS/2", b"post")):
-            return False
+            return None
         head, head_len = tables[b"head"]
         os2, os2_len = tables[b"OS/2"]
         post, post_len = tables[b"post"]
         if head_len < 46 or os2_len < 64 or post_len < 8:
-            return False
+            return None
         mac_style = struct.unpack_from(">H", content, head + 44)[0]
         weight = struct.unpack_from(">H", content, os2 + 4)[0]
+        width_class = struct.unpack_from(">H", content, os2 + 6)[0]
         selection = struct.unpack_from(">H", content, os2 + 62)[0]
         italic = struct.unpack_from(">i", content, post + 4)[0]
-        return ((mac_style & 0b11) == 0 and (selection & 0b100001) == 0 and
-                350 <= weight <= 500 and italic == 0)
+        # fsSelection bits 0..4 and 9 denote italic, underscored, negative,
+        # outlined, struck-out, or oblique. None is a plain filled face.
+        if (italic != 0 or width_class != 5 or mac_style & ~0b11 or
+                selection & 0x21F):
+            return None
+        if mac_style & 0b11 == 0 and 350 <= weight <= 450 and selection & 0b100000 == 0:
+            return "regular"
+        if (mac_style & 0b11 == 1 and weight == 700 and
+                selection & 0b100000 and not selection & 0b1000000):
+            return "bold"
+        return None
     except (struct.error, ValueError):
-        return False
+        return None
 
 
-def _decoded_font_digest(stream: pikepdf.Stream) -> tuple[str, int] | None:
-    """Hash only a bounded regular TrueType stream with one known filter."""
+def _truetype_names(content: bytes) -> tuple[str | None, str | None] | None:
+    """Return absent names, or refuse malformed/contradictory existing names."""
+    try:
+        count = struct.unpack_from(">H", content, 4)[0]
+        for index in range(count):
+            tag, _, offset, length = struct.unpack_from(">4sIII", content, 12 + 16 * index)
+            if tag != b"name":
+                continue
+            if length < 6 or offset > len(content) or length > len(content) - offset:
+                return None
+            _, records, storage = struct.unpack_from(">HHH", content, offset)
+            if records > 128 or 6 + 12 * records > length or storage > length:
+                return None
+            names: dict[int, set[str]] = {2: set(), 6: set()}
+            for record in range(records):
+                platform, _, _, name_id, size, start = struct.unpack_from(
+                    ">HHHHHH", content, offset + 6 + 12 * record)
+                if name_id not in names:
+                    continue
+                if size > 192 or start + size > length - storage:
+                    return None
+                encoded = content[offset + storage + start:offset + storage + start + size]
+                value = encoded.decode("utf-16-be" if platform in (0, 3) else "latin-1")
+                names[name_id].add(value)
+            if len(names[6]) != 1 or len(names[2]) > 1:
+                return None
+            postscript = next(iter(names[6]))
+            style = next(iter(names[2])) if names[2] else None
+            return (postscript, style) if postscript and style != "" else None
+        return None, None
+    except (UnicodeError, struct.error, ValueError):
+        return None
+
+
+def _decoded_font_digest(stream: pikepdf.Stream) -> tuple[str, int, str, str | None, str | None] | None:
+    """Hash only a bounded upright TrueType stream with one known filter."""
     try:
         expected = int(stream.get(Name("/Length1")))
         compressed = int(stream.get(Name("/Length")))
@@ -337,15 +390,20 @@ def _decoded_font_digest(stream: pikepdf.Stream) -> tuple[str, int] | None:
             decoded = decoder.decompress(raw_bytes, MAX_SOURCE_FONT_BYTES + 1)
             if not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
                 return None
-        if len(decoded) != expected or not _regular_truetype_program(decoded):
+        face = _truetype_face(decoded) if len(decoded) == expected else None
+        if face is None:
             return None
-        return sha256(decoded).hexdigest(), len(decoded)
+        names = _truetype_names(decoded)
+        if names is None:
+            return None
+        intrinsic_name, style_name = names
+        return sha256(decoded).hexdigest(), len(decoded), face, intrinsic_name, style_name
     except (TypeError, ValueError, OverflowError, pikepdf.PdfError, zlib.error):
         return None
 
 
-def _substitution_fonts(data: bytes, page_index: int) -> dict[str, tuple[str, str]]:
-    """Admit only simple, regular, embedded TrueType subsets on this page.
+def _substitution_fonts(data: bytes, page_index: int) -> dict[str, tuple[str, str, str]]:
+    """Admit only simple, upright regular or bold TrueType subsets on this page.
 
     PDFium supplies the drawing object's font program. Every page font
     resource contributes its normalized names, including unprefixed and Type0
@@ -367,7 +425,7 @@ def _substitution_fonts(data: bytes, page_index: int) -> dict[str, tuple[str, st
             font_resources.append(font)
             for name in names:
                 aliases[name] = aliases.get(name, 0) + 1
-        admitted: dict[str, tuple[str, str]] = {}
+        admitted: dict[str, tuple[str, str, str]] = {}
         total = 0
         programs = 0
         for font in font_resources:
@@ -375,19 +433,45 @@ def _substitution_fonts(data: bytes, page_index: int) -> dict[str, tuple[str, st
             if not _SUBSET_NAME.fullmatch(full_name):
                 continue
             native_name = full_name.split("+", 1)[1]
-            if aliases.get(native_name) != 1 or not _font_resource_is_regular_subset(font, full_name):
+            if aliases.get(native_name) != 1:
+                continue
+            # Mixed Type1/Type0 pages are ordinary. Inspect only an actual
+            # simple TrueType subset with a real embedded FontFile2 stream.
+            descriptor = font.get(Name("/FontDescriptor"))
+            if (font.get(Name("/Subtype")) != Name("/TrueType") or
+                    not isinstance(descriptor, Dictionary) or
+                    not isinstance(descriptor.get(Name("/FontFile2")), pikepdf.Stream)):
                 continue
             programs += 1
             if programs > MAX_SOURCE_FONT_PROGRAMS:
                 return {}
-            program = _decoded_font_digest(font[Name("/FontDescriptor")][Name("/FontFile2")])
-            if program is None:
+            stream = descriptor[Name("/FontFile2")]
+            try:
+                claimed_length = int(stream.get(Name("/Length1")))
+            except (TypeError, ValueError, OverflowError):
                 continue
-            digest, length = program
-            total += length
+            if not 1000 <= claimed_length <= MAX_SOURCE_FONT_BYTES:
+                continue
+            # Charge every attempted program before decompression, including
+            # malformed streams and fonts whose style will later be refused.
+            total += claimed_length
             if total > MAX_SOURCE_FONT_TOTAL_BYTES:
                 return {}
-            admitted[native_name] = full_name, digest
+            program = _decoded_font_digest(stream)
+            if program is None:
+                continue
+            digest, _, face, intrinsic_name, style_name = program
+            if (face == "bold" and intrinsic_name != native_name or
+                    face == "regular" and intrinsic_name is not None and intrinsic_name != native_name):
+                continue
+            if (face == "bold" and style_name != "Bold" or
+                    face == "regular" and style_name is not None and
+                    re.search(r"bold|italic|oblique|semi|demi|extra|ultra|narrow|condensed|"
+                              r"compressed|wide|outline|negative", style_name, re.I)):
+                continue
+            if not _font_resource_matches_face(font, full_name, face):
+                continue
+            admitted[native_name] = full_name, digest, face
         return admitted
 
 
@@ -417,16 +501,16 @@ def _pdfium_font_digest(font, cache: dict[int, str | None]) -> str | None:
     return cache[pointer]
 
 
-def _verified_substitution_font(obj, candidates: dict[str, tuple[str, str]],
-                                cache: dict[int, str | None]) -> str | None:
+def _verified_substitution_font(obj, candidates: dict[str, tuple[str, str, str]],
+                                cache: dict[int, str | None]) -> tuple[str, str] | None:
     font = obj.get_font()
     candidate = candidates.get(font.get_base_name())
     if candidate is None or not font.is_embedded:
         return None
-    return candidate[0] if _pdfium_font_digest(font, cache) == candidate[1] else None
+    return (candidate[0], candidate[2]) if _pdfium_font_digest(font, cache) == candidate[1] else None
 
 
-def _font_resource_is_regular_subset(font, name: str) -> bool:
+def _font_resource_matches_face(font, name: str, face: str) -> bool:
     try:
         desc = font.get(Name("/FontDescriptor"))
         if (font.get(Name("/Subtype")) != Name("/TrueType") or
@@ -438,18 +522,22 @@ def _font_resource_is_regular_subset(font, name: str) -> bool:
         flags = int(desc.get(Name("/Flags")))
         angle = float(desc.get(Name("/ItalicAngle")))
         stem = float(desc.get(Name("/StemV")))
-        # Only plain, horizontal sans faces. The alternate face visibly differs
-        # in metrics, but a bold/italic/serif/symbolic face is not a safe substitute.
-        if flags not in (4, 32) or angle != 0 or not 35 <= stem <= 130:
+        if angle != 0:
             return False
         family = name.split("+", 1)[1]
-        return not re.search(r"bold|italic|oblique|serif|script|black|heavy|light|condensed|expanded", family, re.I)
+        if re.search(r"italic|oblique|serif|script|black|heavy|light|semi|demi|extra|ultra|"
+                     r"narrow|condensed|compressed|expanded|wide|outline|negative", family, re.I):
+            return False
+        if face == "regular":
+            return flags in (4, 32) and 35 <= stem <= 130 and not re.search(r"bold", family, re.I)
+        return (face == "bold" and flags in (4, 32, 4 | 0x40000, 32 | 0x40000) and
+                80 <= stem <= 250 and bool(re.search(r"bold", family, re.I)))
     except (TypeError, ValueError, OverflowError):
         return False
 
 
-def _eligible(obj, geom, substitute_fonts: dict[str, tuple[str, str]],
-              font_cache: dict[int, str | None]) -> tuple[bool, str | None]:
+def _eligible(obj, geom, substitute_fonts: dict[str, tuple[str, str, str]],
+              font_cache: dict[int, str | None]) -> tuple[bool, tuple[str, str] | None]:
     try:
         matrix = obj.get_matrix()
         if not (abs(matrix.b) < .0001 and abs(matrix.c) < .0001 and
@@ -502,8 +590,9 @@ def _objects(data: bytes, page_index: int, source_hash: str, *, substitute: bool
             item = {"id": identifier, "text": value, "rect": rect}
             if source_font is not None:
                 item.update(fontStrategy=SUBSTITUTE_VERA,
-                            sourceFont=source_font,
-                            replacementFont=REPLACEMENT_FONT)
+                            sourceFont=source_font[0],
+                            replacementFont=(REPLACEMENT_BOLD_FONT if source_font[1] == "bold"
+                                             else REPLACEMENT_FONT))
             found.append((item, obj, bounds))
         complete = []
         for item, obj, bounds in found:
@@ -1017,7 +1106,8 @@ def _edit(command: dict, apply: bool) -> dict:
             raise ValueError("This target uses its original font. Preview without font substitution.")
         font_bytes = font_digest = None
         if requires_substitution:
-            _, font_bytes, font_digest = _vera_font()
+            _, font_bytes, font_digest = (_vera_bold_font() if item["replacementFont"] == REPLACEMENT_BOLD_FONT
+                                          else _vera_font())
         before = item["text"]
         if replacement == before:
             raise ValueError("Choose a replacement that changes the selected text.")
@@ -1044,7 +1134,7 @@ def _edit(command: dict, apply: bool) -> dict:
             new_height = new_bounds[3] - new_bounds[1]
             if (not all(math.isfinite(v) and v > 0 for v in
                         (old_width, old_height, new_width, new_height)) or
-                    not .8 <= new_width / old_width <= 1.25 or
+                    not .8 <= new_width / old_width <= (1.30 if item["replacementFont"] == REPLACEMENT_BOLD_FONT else 1.25) or
                     not .8 <= new_height / old_height <= 1.25):
                 raise ValueError("The substitute font's rendered metrics differ too much for this target.")
         union = (min(old_bounds[0], new_bounds[0]), min(old_bounds[1], new_bounds[1]),
@@ -1137,7 +1227,7 @@ def _edit(command: dict, apply: bool) -> dict:
         # Bind the proposed rendered page as well as the font binary. A new
         # asset or changed renderer cannot silently use an old confirmation.
         rendered_digest = sha256(_render_page(final, index).tobytes()).hexdigest()
-        token_data.extend([SUBSTITUTE_VERA, item["sourceFont"], REPLACEMENT_FONT,
+        token_data.extend([SUBSTITUTE_VERA, item["sourceFont"], item["replacementFont"],
                            font_digest, rendered_digest])
     preview_id = sha256(json.dumps(token_data,
                                    separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
@@ -1149,7 +1239,7 @@ def _edit(command: dict, apply: bool) -> dict:
               "affectedLinks": affected, "provenance": record}
     if requires_substitution:
         result.update(fontStrategy=SUBSTITUTE_VERA, sourceFont=item["sourceFont"],
-                      replacementFont=REPLACEMENT_FONT)
+                      replacementFont=item["replacementFont"])
     if not apply:
         crop = _rect(geom, union)
         result["beforeImage"] = _png(source, index, crop)
