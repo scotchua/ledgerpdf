@@ -175,8 +175,9 @@ def _make_form(
     m = appearance_matrix(rotate)
     if m is not None:
         form.Matrix = Array(m)
-    if resources is not None:
-        form.Resources = resources
+    # PDFKit renders RGB stamp strokes in gray if the appearance has no local
+    # resource dictionary, even when the path uses only built-in color spaces.
+    form.Resources = resources if resources is not None else Dictionary()
     return form
 
 
@@ -429,14 +430,7 @@ def note_appearance(
         f"{size * 0.18:.3f} {h * 0.38:.3f} m {w - size * 0.18:.3f} {h * 0.38:.3f} l S",
         f"{size * 0.18:.3f} {h * 0.60:.3f} m {w - size * 0.45:.3f} {h * 0.60:.3f} l S",
     ]
-    form = pdf.make_stream(" ".join(ops).encode("ascii"))
-    form[Name("/Type")] = Name.XObject
-    form[Name("/Subtype")] = Name.Form
-    form[Name("/BBox")] = Array([0, 0, w, h])
-    matrix = appearance_matrix(rotate)
-    if matrix:
-        form[Name("/Matrix")] = Array(matrix)
-    return form
+    return _make_form(pdf, " ".join(ops).encode("ascii"), (0, 0, w, h), rotate)
 
 
 def _base_annot(

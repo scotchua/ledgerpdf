@@ -24,7 +24,7 @@ from pikepdf import Array, Dictionary, Name, String
 
 from . import appearance
 from .appearance import _display_author, _esc, ellipse_path
-from .geometry import PageGeom, appearance_matrix, visual_rect_to_user_rect
+from .geometry import PageGeom, visual_rect_to_user_rect, visual_to_user
 
 # Named colors, so the app and the engine cannot drift into different reds.
 # These are annotation CONTENT (they must match on screen and in the PDF), not
@@ -148,28 +148,6 @@ def shape_geometry(
     return pad, box_w, box_h, cx, cy, sx, sy
 
 
-def _make_form(
-    pdf: pikepdf.Pdf,
-    content: bytes,
-    box: tuple[float, float],
-    rotate: int,
-    resources: Dictionary | None = None,
-    agent: bool = False,
-) -> pikepdf.Stream:
-    if agent:
-        content = appearance._agent_outline((0.0, 0.0, box[0], box[1])) + content
-    form = pdf.make_stream(content)
-    form.Type = Name.XObject
-    form.Subtype = Name.Form
-    form.BBox = Array([0, 0, box[0], box[1]])
-    m = appearance_matrix(rotate)
-    if m is not None:
-        form.Matrix = Array(m)
-    if resources is not None:
-        form.Resources = resources
-    return form
-
-
 def make_shape(pdf: pikepdf.Pdf, geom: PageGeom, spec: dict, nm: str) -> pikepdf.Object:
     """One drawn annotation. `spec` mirrors the app's Shape model:
 
@@ -247,15 +225,19 @@ def make_shape(pdf: pikepdf.Pdf, geom: PageGeom, spec: dict, nm: str) -> pikepdf
     # textbox carries WORDS: it is a comment with a border, and a comment is an
     # assertion, so it is outlined with the notes and ticks rather than with
     # the shapes it is filed under.
-    form = _make_form(
-        pdf, " ".join(parts).encode("ascii"), (box_w, box_h), geom.rotate, resources,
+    # The common mark constructor supplies explicit local /Resources even for
+    # RGB-only paths, which PDFKit requires to preserve their colors.
+    form = appearance._make_form(
+        pdf, " ".join(parts).encode("ascii"), (0.0, 0.0, box_w, box_h),
+        geom.rotate, resources,
         agent=(kind == "textbox" and spec.get("by") == "agent"),
     )
 
     rect = visual_rect_to_user_rect(geom, cx, cy, box_w, box_h)
     annot = Dictionary(
         Type=Name.Annot,
-        Subtype=Name.Square if kind in ("rect", "highlight", "textbox") else Name.Line,
+        Subtype=(Name.Circle if kind == "ellipse" else
+                 Name.Line if kind in ("line", "arrow") else Name.Square),
         Rect=Array(list(rect)),
         AP=Dictionary(N=form),
         NM=String(nm),
@@ -263,6 +245,13 @@ def make_shape(pdf: pikepdf.Pdf, geom: PageGeom, spec: dict, nm: str) -> pikepdf
         Contents=String(str(spec.get("note", "") or _default_note(kind, spec))),
         F=4,  # print flag — drawn annotations are part of the record
     )
+    if kind in ("line", "arrow"):
+        # /Line annotations require their ordered user-space endpoints even
+        # when a custom /AP is supplied. PDFKit otherwise omits the AP. The
+        # order comes from the actual drag, not the sorted /Rect corners.
+        start = visual_to_user(geom, float(spec["nx"]), float(spec["ny"]))
+        end = visual_to_user(geom, float(spec["nx2"]), float(spec["ny2"]))
+        annot.L = Array([*start, *end])
     annot[Name("/WPT_Kind")] = String(kind)
     obj = pdf.make_indirect(annot)
     import json

@@ -56,8 +56,14 @@ on the Mac to confirm.
 
 ```bash
 engine/.venv/bin/python spike/run_spike.py       # fixtures + binder + 20 checks
-engine/.venv/bin/python spike/check_preview.py   # macOS Preview engine, 19 checks
+engine/.venv/bin/python spike/check_preview.py   # headless macOS PDFKit draw and save checks
 ```
+
+The PDFKit check draws each green tick against a copy of the same page with the
+tick removed. It checks placement and color on the flat and rotated pages,
+then saves and reopens the binder and checks both ticks again. Generated
+appearances declare their own resource dictionaries so PDFKit paints their RGB
+colors. These checks operate on the synthetic files in `spike/out/`.
 
 On Windows the venv is `Scripts\` rather than `bin/`, and `check_preview.py`
 does not apply — it drives the macOS Preview engine:
