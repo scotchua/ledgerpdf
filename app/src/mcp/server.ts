@@ -97,6 +97,7 @@ import {
   rotatePages,
   rebindToBinder,
   rotateVisual,
+  samePrintedOccurrence,
   setBookmarkTitle,
   setPageStatus,
   SHAPE_WIDTH_DEFAULT,
@@ -111,6 +112,7 @@ import {
   toTapeEntry,
   toExportSpec,
   toSaved,
+  updateTape,
   type BookmarkNode,
   type JournalArtifact,
   type JournalEntry,
@@ -124,6 +126,7 @@ import {
   addCalculatorMemory, clearCalculatorMemory, readCalculatorMemory,
   calculatorMemoryDecimal, subtractCalculatorMemory
 } from '../renderer/src/calculator-memory'
+import { FIND_TAPE_LINE_LIMIT, printedFigureCents } from '../renderer/src/printed-figures'
 import { reviewSnapshot } from '../renderer/src/review'
 import { markLocations } from '../renderer/src/mark-navigation'
 import { followUpFootingException, footingExceptionCoverSnapshot } from '../renderer/src/footing-exceptions'
@@ -223,6 +226,8 @@ let pendingRepagination: {
 } | null = null
 /** The desktop document the current run belongs to. */
 let currentDocumentId: string | null = null
+/** Serialized tool turn's live identity, used by long evidence reads before mutation. */
+let activeTurn: { revision?: number; documentId?: string } | null = null
 
 export function setSessionOwner(next: SessionOwner): void {
   owner = next
@@ -251,6 +256,14 @@ function mutating(
     session = { ...session, activeRun: currentRun }
   }
   session = record(session, { action, what, structural, ...(artifact ? { artifact } : {}) })
+}
+
+async function liveTurnStillCurrent(): Promise<boolean> {
+  if (!owner) return true
+  const turn = activeTurn
+  if (!turn || !Number.isSafeInteger(turn.revision) || !turn.documentId) return false
+  const current = await owner.pull()
+  return current.revision === turn.revision && current.documentId === turn.documentId
 }
 
 const text = (s: string): { content: Array<{ type: 'text'; text: string }> } => ({
@@ -534,6 +547,7 @@ const registerTool: typeof server.registerTool = (name, config, handler) =>
       sessionPath = pulled.path
       currentPage = pulled.currentPage ?? null
       pulledRevision = pulled.revision
+      activeTurn = { revision: pulled.revision, documentId: pulled.documentId }
       // The app's session never carries a run (see currentRun above). Restore
       // this process's own run; strip anything foreign that leaked in.
       if (currentRun && session.activeRun !== currentRun) {
@@ -550,8 +564,12 @@ const registerTool: typeof server.registerTool = (name, config, handler) =>
       // binder dirty or lands on their undo stack. Pushed WITHOUT the run id:
       // if activeRun crossed the socket, the person's next mark would be
       // stamped as agent work.
-      if (owner && session !== before) await owner.push(toSaved(session), focusPage, pulledRevision)
-      focusPage = null
+      try {
+        if (owner && session !== before) await owner.push(toSaved(session), focusPage, pulledRevision)
+      } finally {
+        activeTurn = null
+        focusPage = null
+      }
     }
   })) as never)
 
@@ -2030,7 +2048,7 @@ registerTool(
   {
     title: 'Read one calculator tape',
     description:
-      'Read up to 1,000 rows from one tape by stable tape ID. Returns operator, plain decimal operand, rounded running result, final total, footing expected total/tolerance/signed variance/status when present, and any outstanding footing exception ID. Linked rows report stable source page ID and availability. Notes, source text and audit history are omitted. Does not write the user clipboard or change the binder. Find tape IDs with binder_annotations.',
+      'Read up to 1,000 rows from one tape by stable tape ID. Returns operator, plain decimal operand, rounded running result, final total, footing expected total/tolerance/signed variance/status when present, and any outstanding footing exception ID. Linked rows report stable source page ID and availability; agent-appended rows carry addedBy:agent. Notes, source text and audit history are omitted. Does not write the user clipboard or change the binder. Find tape IDs with binder_annotations.',
     inputSchema: {
       tapeId: z.string().min(1).describe('Stable tp_* tape ID from binder_annotations')
     }
@@ -2048,6 +2066,7 @@ registerTool(
       tapeId: tape.id,
       pageId: tape.page,
       rows: exported.rows.map((row, index) => ({ line: index + 1, ...row,
+        ...(tape.entries[index]?.addedBy === 'agent' ? { addedBy: 'agent' } : {}),
         ...(tape.entries[index]?.source
           ? { sourceAvailable: tapeSourceAvailable(session, tape.entries[index].source) }
           : {}) })),
@@ -2113,6 +2132,61 @@ registerTool(
     return text(
       `Tape on ${pageId}: ${lines.length} line(s), total ${formatAmount(tapeTotal(lines))}.`
     )
+  }
+)
+
+registerTool(
+  'binder_append_found_figure',
+  {
+    title: 'Add one found printed figure to an existing tape',
+    description:
+      'Append one complete native PDF text word from binder_find to an existing editable tape. Inspect the original page before calling: the amount and sign come from the PDF character map, not independent visual digit recognition. Give its pageId and hitId, plus the signed amount shown by native text. A repeated amount also needs a unique row context. Rechecks the current source revision and folder approval, conservatively refuses OCR, invisible, faint, covered or overlapping text, and refuses a figure already counted on this tape. An in-place tape edit is journaled but cannot be removed by agent-run revert.',
+    inputSchema: {
+      tapeId: z.string().min(1).max(120).describe('Existing tp_* tape ID from binder_annotations'),
+      pageId: z.string().min(1).max(120).describe('Page ID from binder_find'),
+      hitId: z.string().regex(/^[a-f0-9]{64}$/).describe('Exact occurrence ID from binder_find'),
+      amount: z.string().trim().min(1).max(40).describe('Signed amount, e.g. 8,175.00 or (125.00)'),
+      context: z.string().trim().min(1).max(160).optional().describe('Unique printed row label when the amount repeats')
+    }
+  },
+  async ({ tapeId, pageId, hitId, amount, context }) => {
+    const tape = session.tapes?.find((item) => item.id === tapeId)
+    if (!tape) return fail(`unknown tape id: ${tapeId}`)
+    if (tape.footing) return fail('This tape has a recorded footing comparison and cannot accept another line.')
+    if (tape.entries.length >= FIND_TAPE_LINE_LIMIT) return fail('This tape has reached the 1,000-row limit.')
+    const page = session.pages.find((item) => item.id === pageId)
+    const src = page && session.sources.find((item) => item.id === page.source)
+    if (!page || !src || src.kind !== 'pdf') return fail('Choose a native PDF page from this binder.')
+    const cents = printedFigureCents(amount)
+    if (cents === null) {
+      return fail('Enter one exact printed amount in whole cents, including its printed sign.')
+    }
+    const beforeVerification = session
+    let bound: TapeSource[]
+    try { bound = await footingSources([{ pageId, hitId, ...(context ? { context } : {}) }], [cents]) }
+    catch (error) { return fail((error as Error).message) }
+    if (!(await liveTurnStillCurrent()) || session !== beforeVerification) return fail('The live binder changed during source verification. Select the tape and figure again.')
+    const currentTape = session.tapes?.find((item) => item.id === tapeId)
+    if (currentTape !== tape || !currentTape || currentTape.footing || currentTape.entries.length >= FIND_TAPE_LINE_LIMIT) {
+      return fail('The destination tape changed during source verification. Select it again.')
+    }
+    const source = bound[0]
+    if (currentTape.entries.some((entry) => samePrintedOccurrence(entry.source, source))) {
+      return fail('This printed figure is already on the selected tape.')
+    }
+    const negative = cents < 0 || Object.is(cents, -0)
+    const entry = { value: Math.abs(cents) / 100, op: negative ? '-' as const : '+' as const,
+      addedBy: 'agent' as const,
+      source: { ...source, ...(context ? { context } : {}) } }
+    const line = currentTape.entries.length + 1
+    // This modifies a pre-existing artifact, so run-level revert cannot
+    // surgically subtract the line without risking later human edits.
+    mutating('append_found_figure', `Appended ${negative ? '-' : '+'}${formatAmount(entry.value)} to tape ${tapeId} line ${line}; ` +
+      `printed source ${JSON.stringify({ page: source.page, sourceIndex: source.sourceIndex,
+        fingerprint: source.fingerprint, rect: source.rect, text: source.text })}; by agent`, true)
+    session = updateTape(session, tapeId, { entries: [...currentTape.entries, entry] })
+    focus(currentTape.page)
+    return text(`Added ${source.text} to tape ${tapeId}, line ${line} (${negative ? '-' : '+'}${formatAmount(entry.value)}). This in-place tape edit cannot be undone by agent-run revert.`)
   }
 )
 
@@ -2286,7 +2360,7 @@ type ChosenOccurrence = { pageId: string; hitId: string; context?: string }
 
 async function footingSources(choices: ChosenOccurrence[], cents: number[]): Promise<TapeSource[]> {
   if (choices.length !== cents.length) throw new Error('Choose one source occurrence for each tape line.')
-  const pages = new Map<string, Word[]>()
+  const pages = new Map<string, { raw: Word[]; painted: Word[] }>()
   const bound: TapeSource[] = []
   const used = new Set<string>()
   for (const [index, choice] of choices.entries()) {
@@ -2299,16 +2373,36 @@ async function footingSources(choices: ChosenOccurrence[], cents: number[]): Pro
     if (!words) {
       const path = resolveAllowedPath(src.path, { mustExist: true, purpose: 'checking footing evidence' })
       if (await sha256File(path) !== src.fingerprint.sha256) throw new Error('The source file changed. Reimport it before linking figures.')
-      const data = await pageText(page)
-      if (data.source === 'ocr') throw new Error('OCR figures need manual verification.')
-      if (data.truncated) throw new Error('The source page exceeds the extraction limit. Select a figure on a fully readable page.')
+      const raw = await pageText(page, false, false, src.fingerprint.sha256)
+      const painted = await pageText(page, false, true, src.fingerprint.sha256)
+      if (raw.source !== 'pdf' || painted.source !== 'pdf') {
+        throw new Error('Only native printed PDF figures can be linked to a tape.')
+      }
+      if (raw.truncated || painted.truncated) throw new Error('The source page exceeds the extraction limit. Select a figure on a fully readable page.')
+      if (resolveAllowedPath(src.path, { mustExist: true, purpose: 'checking footing evidence' }) !== path) {
+        throw new Error('The source approval changed during verification.')
+      }
       if (await sha256File(path) !== src.fingerprint.sha256) throw new Error('The source changed during verification.')
-      words = data.words
+      if (resolveAllowedPath(src.path, { mustExist: true, purpose: 'checking footing evidence' }) !== path) {
+        throw new Error('The source approval changed during verification.')
+      }
+      words = { raw: raw.words, painted: painted.words }
       pages.set(page.id, words)
     }
-    const candidates = words.filter((w) => parseMoney(w.t)?.cents === cents[index])
+    // IDs are intentionally unchanged from binder_find. If two overlaid text
+    // objects have identical text and bounds, their public IDs collide; the
+    // caller cannot distinguish them, so even one painted survivor is unsafe.
+    const rawMatches = words.raw.filter((w) => occurrenceId(page, w) === choice.hitId)
+    if (rawMatches.length !== 1) throw new Error('The source occurrence is ambiguous or changed. Run binder_find again.')
+    const sameSignedCents = (value: number | null): boolean => value !== null && value === cents[index] &&
+      Object.is(value, -0) === Object.is(cents[index], -0)
+    const candidates = words.painted.filter((w) => sameSignedCents(printedFigureCents(w.t)))
     const selected = candidates.filter((w) => occurrenceId(page, w) === choice.hitId)
-    if (selected.length !== 1) throw new Error('A source occurrence changed, is ambiguous, or disagrees with the tape amount. Run binder_find again.')
+    if (selected.length !== 1 || rawMatches[0].t !== selected[0].t ||
+        rawMatches[0].box.some((edge, i) => edge !== selected[0].box[i]) ||
+        selected[0].rawOccurrenceCount !== 1) {
+      throw new Error('A source occurrence changed, is invisible, or disagrees with the tape amount. Run binder_find again.')
+    }
     const context = selected[0].row || selected[0].t
     if (candidates.length > 1) {
       const required = choice.context?.trim().toLowerCase()
@@ -2347,8 +2441,9 @@ type PageTextResult = {
 }
 type TextWirePage = BinderFindWirePage
 
-async function pageText(page: TextPageRef, useOcr = false): Promise<PageTextResult> {
-  return (await pageTexts([page], useOcr))[0]
+async function pageText(page: TextPageRef, useOcr = false, validatedPdfWords = false,
+  expectedSha256?: string): Promise<PageTextResult> {
+  return (await pageTexts([page], useOcr, validatedPdfWords, expectedSha256))[0]
 }
 
 function pageTextResult(page: TextPageRef, wire?: TextWirePage): PageTextResult {
@@ -2386,7 +2481,8 @@ function pageTextResult(page: TextPageRef, wire?: TextWirePage): PageTextResult 
 }
 
 /** A fixed-size binder-order window, with one engine call per source. */
-async function pageTexts(pages: TextPageRef[], useOcr = false): Promise<PageTextResult[]> {
+async function pageTexts(pages: TextPageRef[], useOcr = false, validatedPdfWords = false,
+  expectedSha256?: string): Promise<PageTextResult[]> {
   const results: PageTextResult[] = Array(pages.length)
   const groups = new Map<string, { path: string; members: Array<{ page: TextPageRef; at: number }> }>()
   const readable = ['.pdf', '.xlsx', '.xlsm', '.csv', '.md', '.markdown', '.docx']
@@ -2407,7 +2503,9 @@ async function pageTexts(pages: TextPageRef[], useOcr = false): Promise<PageText
     const indices = [...new Set(group.members.map(({ page }) => page.index))]
     const read = async (wanted: number[], withOcr = useOcr): Promise<TextWirePage[]> => {
       const res = await runEngine({ cmd: 'text', path: group.path, pages: wanted,
-        ...(withOcr ? { ocr: true } : {}) })
+        ...(withOcr ? { ocr: true } : {}),
+        ...(validatedPdfWords ? { validated_pdf_words: true } : {}),
+        ...(expectedSha256 ? { expected_sha256: expectedSha256 } : {}) })
       if (!res.ok) throw new Error(String(res.error))
       return (res.text as { pages: TextWirePage[] }).pages
     }

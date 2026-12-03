@@ -1,9 +1,11 @@
 import { useEffect, useRef } from 'react'
 import { formatBinderPageLabel, sourceOf, type Session } from '../session'
 import { binderFindHitKey, type BinderFindHit, type BinderFindState } from '../useBinderFind'
+import { canAppendFoundFigure, isPrintedAmount } from '../printed-figures'
 
 export function BinderFindPanel({ session, query, ocr, state, searchable, unsearchable, imageNeedsOcr,
-  activeKey, checking, invalidated, focusSeq, onQuery, onOcr, onSelect, onStep, onStop, onClose }: {
+  activeKey, checking, invalidated, focusSeq, selectedFigure, tapeId, tapeNotice, onTape, onAddFigure,
+  onQuery, onOcr, onSelect, onStep, onStop, onClose }: {
   session: Session
   query: string
   ocr: boolean
@@ -12,6 +14,7 @@ export function BinderFindPanel({ session, query, ocr, state, searchable, unsear
   unsearchable: number
   imageNeedsOcr: number
   activeKey: string | null
+  selectedFigure: BinderFindHit | null
   checking: boolean
   invalidated: boolean
   focusSeq: number
@@ -21,12 +24,22 @@ export function BinderFindPanel({ session, query, ocr, state, searchable, unsear
   onStep: (direction: -1 | 1) => void
   onStop: () => void
   onClose: () => void
+  tapeId: string
+  tapeNotice: string
+  onTape: (id: string) => void
+  onAddFigure: () => void
 }): React.JSX.Element {
   const input = useRef<HTMLInputElement>(null)
   useEffect(() => { input.current?.focus(); input.current?.select() }, [focusSeq])
   const hits = invalidated ? [] : state.hits
   const activeIndex = hits.findIndex((hit) => binderFindHitKey(hit) === activeKey)
   const pageIndex = new Map(session.pages.map((page, index) => [page.id, index]))
+  const tapes = (session.tapes ?? []).filter((tape) => !tape.footing && pageIndex.has(tape.page))
+  const destination = tapes.find((tape) => tape.id === tapeId)
+  const active = selectedFigure
+  const matchPage = active && session.pages[pageIndex.get(active.pageId) ?? -1]
+  const canLink = active?.source === 'native' && matchPage && sourceOf(session, matchPage)?.kind === 'pdf' &&
+    isPrintedAmount(active.text)
 
   return <aside className="binder-find-panel" role="search" aria-label="Find in binder"
     onKeyDown={(event) => {
@@ -97,5 +110,21 @@ export function BinderFindPanel({ session, query, ocr, state, searchable, unsear
         </button>
       })}
     </div>
+    {tapes.length > 0 && <div className="binder-find-tape">
+      <label>Destination tape
+        <select aria-label="Destination tape" disabled={checking}
+          value={tapes.some(t => t.id === tapeId) ? tapeId : ''} onChange={e => onTape(e.target.value)}>
+          <option value="">Choose a tape</option>
+          {tapes.map(tape => <option key={tape.id} value={tape.id}>
+            {tape.title || tape.id} · page {(pageIndex.get(tape.page) ?? 0) + 1}
+          </option>)}
+        </select>
+      </label>
+      <button type="button" disabled={!canLink || checking || !destination || !canAppendFoundFigure(destination)}
+        onClick={onAddFigure}>Add to tape</button>
+      {canLink && <p>Inspect the page first. This uses PDF-native text and a rendered ink check; it does not visually read the digits.</p>}
+      <p role="status">{destination && !canAppendFoundFigure(destination)
+        ? 'This tape has reached the 1,000-row limit.' : tapeNotice}</p>
+    </div>}
   </aside>
 }

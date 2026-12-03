@@ -257,7 +257,8 @@ export function Keypad({
           return <button key={index} type="button" className="kp-review-source"
             onClick={() => entry.source ? onJumpSource(entry.source) : setSourceFor(index)}
             aria-label={`Line ${index + 1}, ${label}, ${entry.op} ${formatAmount(entry.value)}, ${entry.source ? 'view printed figure' : 'link source'}`}>
-            <span className="kp-review-name">Line {index + 1} · {label}</span>
+            <span className="kp-review-name">Line {index + 1} · {label}{entry.addedBy === 'agent' &&
+              <span className="kp-agent-attribution" aria-label="Added by agent"> · AI added</span>}</span>
             <strong>{entry.op} {formatAmount(entry.value)}</strong>
             <span className="kp-review-view">{entry.source ? 'View source' : 'Link source'}</span>
           </button>
@@ -279,7 +280,8 @@ export function Keypad({
         {tape.entries.map((e, i) => (
           <div className="kp-row" key={i}>
             <span className="kp-label">
-              {section} - {i + 1}
+              {section} - {i + 1}{e.addedBy === 'agent' &&
+                <span className="kp-agent-attribution" aria-label="Added by agent" title="Added by agent"> AI</span>}
             </span>
             <input
               className="kp-note"

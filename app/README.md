@@ -271,8 +271,10 @@ non-negotiable:
   end with "a machine reading of a picture, not the document's own text", and
   nothing is ever presented as the document's own text layer. Words below 40%
   confidence are dropped rather than shown as figures.
-- **A page that HAS text is never OCR'd.** Embedded text is exact; OCR of the
-  same page is slower and worse.
+- **A page that HAS text is never OCR'd by ordinary read/search.** Its text
+  layer can still include invisible or covered words, so extracted text alone
+  does not establish what was printed. OCR is a machine guess, not a guarantee
+  that a scanned figure was read correctly.
 
 Coordinates come back in the same normalized display space as everything else,
 so a figure read off a scan can be ticked where it sits.
@@ -1107,6 +1109,21 @@ Workpaper tools include `probe_pdf` · `binder_new` / `binder_open` / `binder_sa
 `binder_history` / `binder_revert_run` · `binder_inventory` / `binder_summary`
 / `binder_add_cover` · `binder_place_connector` / `binder_legend` ·
 `binder_export`.
+
+An agent can append a search result to an existing editable tape using
+`binder_append_found_figure`. Supply the tape and page IDs, the occurrence ID
+from `binder_find`, the expected PDF-native amount and, for a repeated amount,
+enough row context to distinguish the intended figure. The operation verifies
+the current PDF's source hash and per-glyph rendered contribution again. Only
+an unambiguous, top-level native word with a complete PDF-native amount can be
+linked. Inspect the original page before adding it: the value and sign come
+from the PDF's character mapping, not an independent visual reading of its
+digits. Hidden, faint, covered or marked text is refused; overlapping text,
+patterned backgrounds, forms and scans may also be refused conservatively.
+OCR hits remain read-only and their correctness is not guaranteed. A checked
+tape or one with 1,000 lines cannot accept another figure. Adding a line to an
+existing tape is recorded with its source tuple in the agent journal as an
+in-place change. Run reversal does not remove that line.
 
 **Edit a copy** is also available in the desktop and touch interfaces. Choose a
 saved PDF, then use its page, printed row and highlighted bounds to identify the

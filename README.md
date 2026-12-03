@@ -36,6 +36,16 @@ tapes that show their addends, and link a figure to the page that supports it.
   Linux, or tap **Find**. Search for an amount or a phrase on one printed row.
   Select a result to highlight its exact position. Turn on OCR to include
   scanned PDFs and imported receipt photos. Search works with agent access turned off.
+  To add a printed PDF amount to an existing tape, select its search result,
+  choose **Destination tape**, then **Add to tape**. LedgerPDF verifies the
+  selected occurrence against the current page and carries its PDF-native sign and
+  source link onto the new line. Inspect the original page before adding: the
+  amount comes from the PDF's character map, while a rendered-ink check confirms
+  that its text object paints. This does not independently decode visible digits.
+  Linking is limited to unambiguous, top-level native PDF figures. Overlapping
+  text, markings, forms and scans may be refused; OCR results can help locate a
+  page but cannot substantiate a linked tape line, and OCR correctness is never
+  guaranteed. A tape with a recorded comparison keeps its original entries.
 - **Edit a copy.** Choose a saved PDF, select a printed text run or a single
   image by its position, and preview the change before saving a new PDF.
   Replacing one use of an image preserves other uses of that image.

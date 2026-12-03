@@ -1,78 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import {
-  formatAmount,
-  parseMoney,
-  sourceOf,
-  tapeSourceIdentity,
-  type BinderPage,
-  type Session,
-  type TapeSource
-} from '../session'
-
-type Word = { t: string; box: [number, number, number, number]; row?: string }
-type Candidate = { source: TapeSource; value: number; negative: boolean; context: string }
-
-function validWord(value: unknown): value is Word {
-  if (!value || typeof value !== 'object') return false
-  const word = value as Partial<Word>
-  return typeof word.t === 'string' && Array.isArray(word.box) && word.box.length === 4 &&
-    word.box.every((n) => typeof n === 'number' && Number.isFinite(n) && n >= 0 && n <= 1) &&
-    word.box[0] < word.box[2] && word.box[1] < word.box[3]
-}
-
-/** Engine words are in the PDF's intrinsic display frame. Apply the user's turn. */
-function rotatedRect(box: Word['box'], degrees: number): Word['box'] {
-  const turn = ((degrees % 360) + 360) % 360
-  const corners: Array<[number, number]> = [[box[0], box[1]], [box[2], box[1]], [box[2], box[3]], [box[0], box[3]]]
-  const points = corners.map(([x, y]): [number, number] =>
-    turn === 90 ? [1 - y, x] : turn === 180 ? [1 - x, 1 - y] : turn === 270 ? [y, 1 - x] : [x, y])
-  return [Math.min(...points.map((p) => p[0])), Math.min(...points.map((p) => p[1])),
-    Math.max(...points.map((p) => p[0])), Math.max(...points.map((p) => p[1]))]
-}
-
-function candidates(words: Word[], page: BinderPage, fingerprint: string, sourceIndex: number): Candidate[] {
-  return words.flatMap((word) => {
-    // A whole extracted word gives us an exact character box. Mixed text runs
-    // cannot be narrowed honestly with this API, so they are not link targets.
-    if (!/^(?:\(?[-−]?[£€$]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?\)?|\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?-)$/.test(word.t)) return []
-    const read = parseMoney(word.t)
-    if (!read || !Number.isSafeInteger(read.cents)) return []
-    const nearby = (typeof word.row === 'string' && word.row.trim() ? word.row : word.t).slice(0, 150)
-    return [{
-      source: { page: page.id, rect: rotatedRect(word.box, page.rotate), text: word.t,
-        fingerprint, sourceIndex },
-      value: Math.abs(read.cents) / 100,
-      negative: read.cents < 0,
-      context: nearby || word.t
-    }]
-  })
-}
-
-function matchedSourceWord(words: unknown[], page: BinderPage, source: TapeSource): Word | undefined {
-  return words.filter(validWord).find((word) => {
-    if (word.t !== source.text) return false
-    const rect = rotatedRect(word.box, page.rotate)
-    return rect.every((n, i) => Math.abs(n - source.rect[i]) < 0.003)
-  })
-}
-
-export function sourceWordPresent(words: unknown[], page: BinderPage, source: TapeSource): boolean {
-  return !!matchedSourceWord(words, page, source)
-}
-
-/** A display-only row label from the verified extraction; never stored on the tape. */
-export function sourceWordContext(words: unknown[], page: BinderPage, source: TapeSource): string | undefined {
-  return matchedSourceWord(words, page, source)?.row?.trim() || undefined
-}
+import { formatAmount, sourceOf, tapeSourceIdentity, type Session } from '../session'
+import { printedFigures, type TapeSourceCandidate } from '../printed-figures'
 
 export function TapeSourcePicker({ session, defaultPageId, onPick, onCancel }: {
   session: Session
   defaultPageId: string
-  onPick: (candidate: Candidate) => void
+  onPick: (candidate: TapeSourceCandidate) => void
   onCancel: () => void
 }): React.JSX.Element {
   const [pageId, setPageId] = useState(defaultPageId)
-  const [items, setItems] = useState<Candidate[]>([])
+  const [items, setItems] = useState<TapeSourceCandidate[]>([])
   const [loading, setLoading] = useState(false)
   const [message, setMessage] = useState('')
   const [query, setQuery] = useState('')
@@ -103,7 +40,7 @@ export function TapeSourcePicker({ session, defaultPageId, onPick, onCancel }: {
           setMessage(extracted?.words_truncated ? 'This page has too many words to select safely.' : 'No selectable printed text on this page.')
           return
         }
-        const found = candidates((extracted.words ?? []).filter(validWord), page, identity.fingerprint!, identity.sourceIndex)
+        const found = printedFigures(extracted.words ?? [], page, identity.fingerprint!, identity.sourceIndex)
         setItems(found)
         if (!found.length) setMessage('No whole printed figures were found on this page.')
       })
@@ -136,4 +73,4 @@ export function TapeSourcePicker({ session, defaultPageId, onPick, onCancel }: {
   )
 }
 
-export type { Candidate as TapeSourceCandidate }
+export type { TapeSourceCandidate } from '../printed-figures'

@@ -868,7 +868,8 @@ function registerIpc(): void {
 
   ipcMain.handle('engine:pageWords', async (_e, p: unknown, sourceIndex: unknown, expectedSha256: unknown) => {
     assertTrustedIpc(_e)
-    const abs = assertAllowed(allowedInputs, p, 'file')
+    if (typeof p !== 'string') throw new Error('refused: invalid source path')
+    const abs = openedSearchSource(p)
     if (!Number.isSafeInteger(sourceIndex) || (sourceIndex as number) < 0) {
       throw new Error('refused: invalid source page index')
     }
@@ -876,12 +877,17 @@ function registerIpc(): void {
       throw new Error('refused: missing source fingerprint')
     }
     const probe = await runEngine({ cmd: 'probe', path: abs })
-    if (!probe.ok || (probe.probe as { fingerprint?: { sha256?: string } } | undefined)?.fingerprint?.sha256 !== expectedSha256) {
+    if (!probe.ok || (probe.probe as { fingerprint?: { sha256?: string } } | undefined)?.fingerprint?.sha256?.toLowerCase() !== expectedSha256.toLowerCase()) {
       throw new Error('refused: source file has changed')
     }
-    const text = await runEngine({ cmd: 'text', path: abs, pages: [sourceIndex], words: true, ocr: false })
+    const text = await runEngine({ cmd: 'text', path: abs, pages: [sourceIndex], words: true, ocr: false,
+      validated_pdf_words: true, ...(path.extname(abs).toLowerCase() === '.pdf' ? { expected_sha256: expectedSha256 } : {}) })
+    assertTrustedIpc(_e)
+    if (openedSearchSource(p) !== abs) throw new Error('refused: source grant changed during extraction')
     const after = await runEngine({ cmd: 'probe', path: abs })
-    if (!after.ok || (after.probe as { fingerprint?: { sha256?: string } } | undefined)?.fingerprint?.sha256 !== expectedSha256) {
+    assertTrustedIpc(_e)
+    if (openedSearchSource(p) !== abs) throw new Error('refused: source grant changed during extraction')
+    if (!after.ok || (after.probe as { fingerprint?: { sha256?: string } } | undefined)?.fingerprint?.sha256?.toLowerCase() !== expectedSha256.toLowerCase()) {
       throw new Error('refused: source file changed during extraction')
     }
     return text

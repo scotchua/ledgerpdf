@@ -2008,6 +2008,13 @@ button.link {
   color: var(--muted);
 }
 
+.kp-agent-attribution {
+  color: var(--ink-gray, #46565c);
+  font-size: 9px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
 .kp-amt,
 .kp-res {
   text-align: right;
@@ -3958,6 +3965,15 @@ button.preflight-anyway.armed:hover:not(:disabled) {
 .binder-find-status { padding: 8px 10px; font-size: 12px; line-height: 1.4; border-bottom: 1px solid var(--border); }
 .binder-find-status p { margin: 3px 0 0; color: var(--warning); }
 .binder-find-results { flex: 1; min-height: 0; overflow-y: auto; }
+.binder-find-tape { display: flex; flex-wrap: wrap; align-items: end; gap: 8px;
+  padding: 8px 10px; border-top: 1px solid var(--border); }
+.binder-find-tape label { display: grid; flex: 1; min-width: 90px; gap: 3px; font-size: 12px; }
+.binder-find-tape select { width: 100%; min-width: 0; }
+.binder-find-tape p { flex-basis: 100%; margin: 0; font-size: 12px; }
+.binder-find-tape p:empty { position: absolute; width: 1px; height: 1px; overflow: hidden; }
+@media (pointer: coarse) {
+  .binder-find-tape select, .binder-find-tape button { min-height: 44px; }
+}
 .binder-find-result {
   display: grid;
   gap: 3px;
