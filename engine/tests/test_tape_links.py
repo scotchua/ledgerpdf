@@ -117,6 +117,90 @@ def test_tape_row_links_fit_exact_source_regions(tmp_path, rotate, delta, flatte
             assert recovered["session"] == spec["session"]
 
 
+@pytest.mark.parametrize("flatten", [False, True])
+@pytest.mark.parametrize("rotate", [0, 90, 180, 270])
+def test_stated_total_has_own_printed_row_and_fitr_link(tmp_path, flatten, rotate) -> None:
+    source = tmp_path / "source.pdf"
+    output = tmp_path / "binder.pdf"
+    _source_pdf(source, rotate)
+    spec = _spec(source, output, flatten=flatten)
+    tape = spec["annotations"][0]
+    tape["lines"].insert(-1, "1 - S | Stated total |  15,850.00 |  ")
+    tape["stated_source_link"] = {
+        "line_index": len(tape["lines"]) - 2,
+        "target_page": "source", "rect_n": [0.44, 0.63, 0.61, 0.66],
+    }
+    binder.export_binder(spec)
+    with pikepdf.open(output) as pdf:
+        links = [a for a in pdf.pages[0].Annots if a.Subtype == Name.Link]
+        assert len(links) == 4
+        stated = links[-1]
+        assert str(stated.NM) == "wpt-stated-link-0000"
+        assert stated.Dest[0].objgen == pdf.pages[1].obj.objgen
+        assert stated.Dest[1] == Name.FitR
+        geom = page_geom(pdf.pages[0].obj)
+        stated_box = _visual_box(geom, stated.Rect)
+        total_box = _visual_box(geom, links[-2].Rect)
+        assert stated_box[1] > total_box[1]
+        target_geom = page_geom(pdf.pages[1].obj)
+        target_rect = tape["stated_source_link"]["rect_n"]
+        corners = [visual_to_user(target_geom, x, y) for x, y in
+                   ((target_rect[0], target_rect[1]), (target_rect[2], target_rect[3]))]
+        fit = [float(v) for v in stated.Dest[2:]]
+        assert fit[0] <= min(x for x, _ in corners) < max(x for x, _ in corners) <= fit[2]
+        assert fit[1] <= min(y for _, y in corners) < max(y for _, y in corners) <= fit[3]
+        if flatten:
+            assert session_store.read_session(pdf)["flattened"] is True
+    if not flatten:
+        clean = tmp_path / "clean.pdf"
+        second = tmp_path / "second.pdf"
+        session_store.clean_copy(str(output), str(clean))
+        with pikepdf.open(clean) as pdf:
+            assert not [a for page in pdf.pages for a in page.obj.get(Name.Annots, [])
+                        if a.Subtype == Name.Link]
+        spec["sources"] = {"a": str(clean)}
+        spec["output"] = str(second)
+        binder.export_binder(spec)
+        with pikepdf.open(second) as pdf:
+            assert len([a for a in pdf.pages[0].Annots if a.Subtype == Name.Link]) == 4
+
+
+def test_stated_total_page_is_fingerprinted_and_version_gated(tmp_path) -> None:
+    source = tmp_path / "source.pdf"
+    output = tmp_path / "binder.pdf"
+    _source_pdf(source, 0)
+    spec = _spec(source, output, flatten=False)
+    stated_source = {
+        "page": "source", "sourceIndex": 1, "fingerprint": "a" * 64,
+        "text": "15,850.00", "rect": [0.44, 0.63, 0.61, 0.66],
+    }
+    spec["session"] = {
+        "formatVersion": 13,
+        "pages": [{"id": "tape"}, {"id": "source"}],
+        "tapes": [{"entries": [], "footing": {"expectedCents": 1585000, "toleranceCents": 0,
+                               "statedSource": stated_source}}],
+    }
+    assert session_store._linked_page_ids(spec["session"]) == {"source"}
+    binder.export_binder(spec)
+    with pikepdf.open(output) as pdf:
+        recovered = session_store.read_session(pdf)
+        assert recovered["found"] is True
+        assert recovered["payload_intact"] is True
+    spec["session"]["formatVersion"] = 12
+    spec["output"] = str(tmp_path / "wrong-version.pdf")
+    with pytest.raises(ValueError, match="stated-total"):
+        binder.export_binder(spec)
+    assert not (tmp_path / "wrong-version.pdf").exists()
+    spec["session"]["formatVersion"] = 13
+    spec["session"]["tapes"][0]["footing"]["expectedCents"] = 1585001
+    with pytest.raises(ValueError, match="signed cents"):
+        binder.export_binder(spec)
+    spec["session"]["tapes"][0]["footing"]["expectedCents"] = 1585000
+    spec["session"]["tapes"][0]["entries"] = [{"source": stated_source}]
+    with pytest.raises(ValueError, match="addend occurrence"):
+        binder.export_binder(spec)
+
+
 def test_editable_reexport_replaces_tape_links(tmp_path) -> None:
     source = tmp_path / "source.pdf"
     first = tmp_path / "first.pdf"

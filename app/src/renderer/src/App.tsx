@@ -402,12 +402,10 @@ export default function App(): React.JSX.Element {
   )
   useEffect(() => {
     if (!sourceHighlight) return
-    const stillLinked = (session.tapes ?? []).some((tape) => tape.entries.some((entry) =>
-      entry.source?.page === sourceHighlight.page &&
-      entry.source.fingerprint === sourceHighlight.fingerprint &&
-      entry.source.sourceIndex === sourceHighlight.sourceIndex &&
-      entry.source.text === sourceHighlight.text &&
-      entry.source.rect.every((number, index) => number === sourceHighlight.rect[index])))
+    const holdsHighlight = (source?: TapeSource): boolean => source?.page === sourceHighlight.page &&
+      source.text === sourceHighlight.text && samePrintedOccurrence(source, sourceHighlight)
+    const stillLinked = (session.tapes ?? []).some((tape) =>
+      holdsHighlight(tape.footing?.statedSource) || tape.entries.some((entry) => holdsHighlight(entry.source)))
     if (!displayedSourceHighlight || !stillLinked || !tapeSourceAvailable(session, sourceHighlight)) setSourceHighlight(null)
   }, [session, sourceHighlight, displayedSourceHighlight])
   // The binder's own attribution wins; the machine's stored initials are the
@@ -1675,14 +1673,53 @@ export default function App(): React.JSX.Element {
     }
   }, [session, showTapeSource, cancelFindSelection])
 
-  const compareStatedTotal = useCallback((raw: string) => {
+  const compareStatedTotal = useCallback(async (raw: string, choice: TapeSourceCandidate | undefined,
+    chosenRevision: number | undefined, signal: AbortSignal) => {
     if (!activeTapeId) return
-    const result = compareTapeToStated(session, activeTapeId, raw)
+    let verifiedSource: TapeSource | undefined
+    if (choice) {
+      if (chosenRevision !== liveRevision.current) {
+        setStatus('The binder changed. Choose the stated figure again.')
+        return
+      }
+      const target = choice.source
+      const page = session.pages.find((item) => item.id === target.page)
+      const src = page && sourceOf(session, page)
+      if (!page || !src?.fingerprint?.sha256 || !tapeSourceAvailable(session, target)) {
+        setStatus('The stated figure is unavailable. Choose it again.')
+        return
+      }
+      const revision = liveRevision.current
+      try {
+        const read = await window.wpt.pageWords(src.path, page.index, src.fingerprint.sha256)
+        if (signal.aborted) return
+        if (revision !== liveRevision.current) throw new Error()
+        const data = read.text as { pages?: Array<{ words?: unknown[]; words_truncated?: boolean; source?: string }> } | undefined
+        const extracted = data?.pages?.[0]
+        const figure = read.ok && extracted?.source === 'pdf' && !extracted.words_truncated && Array.isArray(extracted.words)
+          ? verifiedFindFigure(extracted.words, page, target.fingerprint, target.sourceIndex,
+            { text: target.text, rect: target.rect, source: 'native' }) : null
+        if (!figure || figure.value !== choice.value || figure.negative !== choice.negative) throw new Error()
+        verifiedSource = { ...figure.source, context: figure.context }
+      } catch {
+        if (!signal.aborted) setStatus('The stated figure could not be verified. Choose it again.')
+        return
+      }
+    }
+    const result = compareTapeToStated(session, activeTapeId, raw, verifiedSource)
     if ('error' in result) return setStatus(result.error)
-    const tape = result.session.tapes?.find((item) => item.id === activeTapeId)
-    apply(result.session, tape && Math.round(tapeTotal(tape.entries) * 100) === tape.footing?.expectedCents
-      ? 'Tape matches the stated total.' : 'Tape does not foot. A review exception was recorded.')
-  }, [activeTapeId, session, apply])
+    applyWith((current) => {
+      if (signal.aborted) return current
+      if (current !== session) {
+        setStatus('The binder changed before footing. Check the figures again.')
+        return current
+      }
+      const tape = result.session.tapes?.find((item) => item.id === activeTapeId)
+      setStatus(tape && Math.round(tapeTotal(tape.entries) * 100) === tape.footing?.expectedCents
+        ? 'Tape matches the stated total.' : 'Tape does not foot. A review exception was recorded.')
+      return result.session
+    })
+  }, [activeTapeId, session, applyWith])
 
   // Dragging and captioning fire continuously; fold each gesture into the undo
   // entry that opened it rather than one per pointer event or keystroke.
@@ -3998,6 +4035,8 @@ export default function App(): React.JSX.Element {
 
       {activeTape && keypadOpen && (
         <Keypad
+          key={liveDocumentId.current + '/' + activeTape.id}
+          revision={liveRevision.current}
           tape={activeTape}
           session={session}
           buffer={tapeBuffer}

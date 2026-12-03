@@ -2061,6 +2061,11 @@ button.link {
 .kp-source-list span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .kp-footing { display: flex; align-items: center; gap: 5px; padding: 7px 8px; flex-wrap: wrap; font-size: 11px; }
 .kp-footing input { width: 94px; min-width: 0; }
+.kp-stated-origin { flex-basis: 100%; overflow-wrap: anywhere; }
+.kp-footing button, .kp-footing input { min-height: 32px; }
+@media (pointer: coarse), (max-width: 1100px) {
+  .kp-footing button, .kp-footing input, .kp-source-list button { min-height: 44px; }
+}
 .kp-footing-match { color: #06734f; font-weight: 600; }
 .kp-footing-diff { color: #a34c05; font-weight: 600; }
 .kp-locked { margin: 0; padding: 0 8px 6px; color: var(--muted); font-size: 10px; }

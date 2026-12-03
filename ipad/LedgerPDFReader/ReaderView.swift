@@ -22,6 +22,7 @@ struct ReaderView: View {
     @State private var pageEntry = "1"
     @State private var showingLabels = false
     @State private var showingComments = false
+    @State private var showingInk = false
     @State private var selectedComment: ReaderPDFComment?
     @State private var commentFocusRevision: String?
     @State private var commentFocusTarget: NavigationTarget?
@@ -223,6 +224,19 @@ struct ReaderView: View {
                         labelsButtonFocused = true
                     })
                     .id(opened.sourceSHA256)
+                }
+            }
+            .sheet(isPresented: $showingInk) {
+                if let opened = pdf {
+                    ReaderInkPanel(document: opened, pageIndex: currentPageIndex,
+                                   testDestination: noteTestDestination,
+                                   onClose: { showingInk = false }, onSaved: { result in
+                        showingInk = false
+                        let warning = result.cleanupWarning ? " A private temporary file also remains in the chosen folder." : ""
+                        message = "Saved " + result.url.lastPathComponent + "." + warning
+                    })
+                    .id(opened.sourceSHA256)
+                    .interactiveDismissDisabled(true)
                 }
             }
             .sheet(isPresented: $showingComments, onDismiss: {
@@ -543,7 +557,21 @@ struct ReaderView: View {
 
                 Spacer(minLength: 4)
                 Button {
-                    guard !showingLabels, !showingImporter, !showingNoteDraft,
+                    guard !showingLabels, !showingComments, !showingImporter,
+                          !showingNoteDraft, highlightRequest == nil, !outlineSheet else { return }
+                    pageEntryFocused = false
+                    cancelNote()
+                    showingFind = false
+                    closeOutline(restoreFocus: false)
+                    showingInk = true
+                } label: {
+                    Label("Draw on a copy", systemImage: "pencil.tip").labelStyle(.iconOnly)
+                        .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("reader.ink.open")
+                Button {
+                    guard !showingInk, !showingLabels, !showingImporter, !showingNoteDraft,
                           highlightRequest == nil, !outlineSheet else { return }
                     pageEntryFocused = false
                     showingFind = false
@@ -659,6 +687,7 @@ struct ReaderView: View {
     }
 
     private func open(_ url: URL) {
+        showingInk = false
         showingLabels = false
         showingComments = false
         selectedComment = nil

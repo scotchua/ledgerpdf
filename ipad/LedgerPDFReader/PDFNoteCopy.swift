@@ -27,6 +27,7 @@ enum PDFNoteCopyError: LocalizedError {
     case invalidPoint
     case invalidContents
     case invalidHighlight
+    case invalidInk
     case verificationFailed
 
     var errorDescription: String? {
@@ -36,6 +37,7 @@ enum PDFNoteCopyError: LocalizedError {
         case .invalidPoint: return "Tap a point inside the visible page."
         case .invalidContents: return "Enter 1–1000 printable characters for this note."
         case .invalidHighlight: return "Select 1–32 distinct text lines inside the visible page."
+        case .invalidInk: return "Draw 1–24 visible strokes inside the page."
         case .verificationFailed: return "The annotated copy could not be verified."
         }
     }
@@ -1244,6 +1246,202 @@ enum PDFHighlightCopy {
                     ($0.value(forAnnotationKey: .name) as? String) == annotationID &&
                     $0.bounds.nearlyEquals(rect) &&
                     ($0.contents ?? "").isEmpty
+                }
+                guard matching.count == 1,
+                      old.annotations.count == priorAnnotationCount,
+                      output.range(of: Data(("/NM (" + annotationID + ")").utf8)) != nil else {
+                    throw PDFNoteCopyError.verificationFailed
+                }
+            }
+        }
+    }
+}
+
+struct PDFInkCopyResult {
+    let data: Data
+    let sourceSHA256: String
+    let outputSHA256: String
+    let pageIndex: Int
+    let annotationID: String
+    /// Unrotated PDF user-space rectangle, including half the 2 pt stroke.
+    let rect: CGRect
+    let strokes: [[CGPoint]]
+}
+
+enum PDFInkCopy {
+    static let maximumStrokes = 24
+    static let maximumPointsPerStroke = 2048
+    static let maximumTotalPoints = 8192
+    static let lineWidth: CGFloat = 2
+
+    /// Points use the physical page's unrotated PDF user space, including its crop origin.
+    static func make(snapshot: Data, pageIndex: Int,
+                     strokes: [[CGPoint]]) throws -> PDFInkCopyResult {
+        let structure = try PDFStructure(snapshot)
+        // Adding an ordinary annotation could invalidate archival conformance.
+        if try structure.objectDictionary(structure.root).entries["/OutputIntents"] != nil {
+            throw PDFNoteCopyError.unsupported(
+                "Ink copies are unavailable for output-intent PDFs.")
+        }
+        guard pageIndex >= 0 && pageIndex < structure.pages.count else {
+            throw PDFNoteCopyError.invalidPage
+        }
+        guard let original = PDFDocument(data: snapshot), original.pageCount == structure.pages.count,
+              let page = original.page(at: pageIndex) else {
+            throw PDFNoteCopyError.verificationFailed
+        }
+        let crop = page.bounds(for: .cropBox)
+        guard (1...maximumStrokes).contains(strokes.count),
+              crop.width.isFinite, crop.height.isFinite,
+              crop.width > lineWidth, crop.height > lineWidth,
+              [0, 90, 180, 270].contains(((page.rotation % 360) + 360) % 360) else {
+            throw PDFNoteCopyError.invalidInk
+        }
+        var canonical: [[CGPoint]] = []
+        var count = 0
+        var seen: Set<String> = []
+        var minX = CGFloat.infinity, minY = CGFloat.infinity
+        var maxX = -CGFloat.infinity, maxY = -CGFloat.infinity
+        for stroke in strokes {
+            guard (2...maximumPointsPerStroke).contains(stroke.count) else {
+                throw PDFNoteCopyError.invalidInk
+            }
+            count += stroke.count
+            guard count <= maximumTotalPoints else { throw PDFNoteCopyError.invalidInk }
+            var points: [CGPoint] = []
+            var distance: CGFloat = 0
+            for source in stroke {
+                guard source.x.isFinite, source.y.isFinite else {
+                    throw PDFNoteCopyError.invalidInk
+                }
+                let point = CGPoint(x: rounded(source.x), y: rounded(source.y))
+                guard point.x.isFinite, point.y.isFinite,
+                      point.x - lineWidth / 2 >= crop.minX,
+                      point.y - lineWidth / 2 >= crop.minY,
+                      point.x + lineWidth / 2 <= crop.maxX,
+                      point.y + lineWidth / 2 <= crop.maxY else {
+                    throw PDFNoteCopyError.invalidInk
+                }
+                if let prior = points.last {
+                    let segment = hypot(point.x - prior.x, point.y - prior.y)
+                    guard segment >= 0.001 else { throw PDFNoteCopyError.invalidInk }
+                    distance += segment
+                }
+                points.append(point)
+                minX = min(minX, point.x); minY = min(minY, point.y)
+                maxX = max(maxX, point.x); maxY = max(maxY, point.y)
+            }
+            guard distance >= lineWidth else { throw PDFNoteCopyError.invalidInk }
+            let coordinates = points.map { "\(pdfNumber($0.x)) \(pdfNumber($0.y))" }
+            let forward = coordinates.joined(separator: " ")
+            let reverse = coordinates.reversed().joined(separator: " ")
+            let key = min(forward, reverse)
+            guard seen.insert(key).inserted else { throw PDFNoteCopyError.invalidInk }
+            canonical.append(points)
+        }
+        let rect = CGRect(x: minX - lineWidth / 2, y: minY - lineWidth / 2,
+                          width: maxX - minX + lineWidth,
+                          height: maxY - minY + lineWidth)
+        let rectText = [rect.minX, rect.minY, rect.maxX, rect.maxY]
+            .map(pdfNumber).joined(separator: " ")
+        let inkList = canonical.map { stroke in
+            "[" + stroke.flatMap { [pdfNumber($0.x), pdfNumber($0.y)] }
+                .joined(separator: " ") + "]"
+        }.joined(separator: " ")
+        var commands = ["q", "0.12 0.35 0.95 RG", "2 w", "1 J", "1 j"]
+        for stroke in canonical {
+            commands.append("\(pdfNumber(stroke[0].x)) \(pdfNumber(stroke[0].y)) m")
+            commands += stroke.dropFirst().map {
+                "\(pdfNumber($0.x)) \(pdfNumber($0.y)) l"
+            }
+            commands.append("S")
+        }
+        commands += ["Q", ""]
+        let appearance = Data(commands.joined(separator: "\n").utf8)
+        let appearanceBody = Data((
+            "<< /Type /XObject /Subtype /Form /BBox [\(rectText)] " +
+            "/Resources << >> /Length \(appearance.count) >>\nstream\n"
+        ).utf8) + appearance + Data("\nendstream".utf8)
+        var annotationID = ""
+        for _ in 0..<8 {
+            let candidate = "wpt-ink-" + UUID().uuidString.lowercased()
+            if !structure.bytes.containsSubsequence(Array(candidate.utf8)) {
+                annotationID = candidate
+                break
+            }
+        }
+        guard !annotationID.isEmpty else {
+            throw PDFNoteCopyError.unsupported("Could not create a unique ink identifier.")
+        }
+        let date = DateFormatter()
+        date.locale = Locale(identifier: "en_US_POSIX")
+        date.timeZone = TimeZone(secondsFromGMT: 0)
+        date.dateFormat = "'D:'yyyyMMddHHmmss'Z'"
+        let timestamp = date.string(from: Date())
+        let appended = try appendPDFAnnotation(snapshot: snapshot, structure: structure,
+            pageIndex: pageIndex, annotationID: annotationID,
+            appearanceBody: appearanceBody) { appearanceNumber, pageRef in
+            Data((
+                "<< /Type /Annot /Subtype /Ink /Rect [\(rectText)] " +
+                "/InkList [\(inkList)] /NM (\(annotationID)) " +
+                "/P \(pageRef.source) /M (\(timestamp)) /F 4 " +
+                "/C [0.12 0.35 0.95] /BS << /W 2 /S /S >> " +
+                "/AP << /N \(appearanceNumber) 0 R >> >>"
+            ).utf8)
+        }
+        try verify(source: snapshot, output: appended.data, pageIndex: pageIndex,
+                   annotationID: annotationID, rect: rect,
+                   priorAnnotationCount: appended.priorAnnotations.count)
+        return PDFInkCopyResult(data: appended.data,
+            sourceSHA256: digest(snapshot), outputSHA256: digest(appended.data),
+            pageIndex: pageIndex, annotationID: annotationID, rect: rect,
+            strokes: canonical)
+    }
+
+    private static func pdfNumber(_ value: CGFloat) -> String {
+        String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), Double(value))
+    }
+
+    private static func rounded(_ value: CGFloat) -> CGFloat {
+        CGFloat(Double(pdfNumber(value)) ?? .nan)
+    }
+
+    private static func digest(_ bytes: Data) -> String {
+        SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func verify(source: Data, output: Data, pageIndex: Int,
+                               annotationID: String, rect: CGRect,
+                               priorAnnotationCount: Int) throws {
+        guard output.starts(with: source),
+              let beforeCore = CGPDFDocument(CGDataProvider(data: source as CFData)!),
+              let afterCore = CGPDFDocument(CGDataProvider(data: output as CFData)!),
+              beforeCore.numberOfPages == afterCore.numberOfPages,
+              let before = PDFDocument(data: source),
+              let after = PDFDocument(data: output),
+              before.pageCount == after.pageCount else {
+            throw PDFNoteCopyError.verificationFailed
+        }
+        for index in 0..<before.pageCount {
+            guard let old = before.page(at: index), let saved = after.page(at: index),
+                  old.bounds(for: .mediaBox).nearlyEquals(saved.bounds(for: .mediaBox)),
+                  old.bounds(for: .cropBox).nearlyEquals(saved.bounds(for: .cropBox)),
+                  old.rotation == saved.rotation, old.label == saved.label,
+                  old.string == saved.string,
+                  saved.annotations.count == old.annotations.count + (index == pageIndex ? 1 : 0)
+            else { throw PDFNoteCopyError.verificationFailed }
+            for (prior, current) in zip(old.annotations, saved.annotations) {
+                guard prior.type == current.type,
+                      prior.bounds.nearlyEquals(current.bounds),
+                      prior.contents == current.contents else {
+                    throw PDFNoteCopyError.verificationFailed
+                }
+            }
+            if index == pageIndex {
+                let matching = saved.annotations.filter {
+                    $0.type == "Ink" &&
+                    ($0.value(forAnnotationKey: .name) as? String) == annotationID &&
+                    $0.bounds.nearlyEquals(rect) && ($0.contents ?? "").isEmpty
                 }
                 guard matching.count == 1,
                       old.annotations.count == priorAnnotationCount,

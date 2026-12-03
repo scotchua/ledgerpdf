@@ -27,7 +27,9 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import math
 import os
+import re
 import tempfile
 
 import pikepdf
@@ -39,7 +41,7 @@ from .graphic_stamps import normalized_graphic_state
 
 PAYLOAD_NAME = "workpaper.session.json"
 SESSION_ENVELOPE_VERSION = 1
-MAX_SESSION_FORMAT_VERSION = 12
+MAX_SESSION_FORMAT_VERSION = 13
 DETACHED_FINDING_FORMAT_VERSION = 11
 
 #: Annotations generated from the editable session carry `/WPT_Data`.
@@ -94,6 +96,55 @@ def page_geometry_fingerprint(pdf: pikepdf.Pdf) -> str:
     return digest.hexdigest()
 
 
+def _stated_cents(text: str) -> int | None:
+    token = "".join(ch for ch in text if not ch.isspace() and ch not in "\u00a0\u2007\u202f")
+    for mark in "\u2212\u2013\u2014":
+        token = token.replace(mark, "-")
+    negative = False
+    if token.startswith("(") and token.endswith(")"):
+        negative, token = True, token[1:-1]
+    elif token.endswith("-"):
+        negative, token = True, token[:-1]
+    if token.startswith(("$", "£", "€")):
+        token = token[1:]
+    if token.endswith(("$", "£", "€")):
+        token = token[:-1]
+    if token.startswith("-"):
+        negative, token = True, token[1:]
+    if "," in token:
+        if not re.fullmatch(r"\d{1,3}(,\d{3})*(\.\d{0,2})?", token):
+            return None
+        token = token.replace(",", "")
+    if not re.fullmatch(r"(?:\d+(?:\.\d{0,2})?|\.\d{1,2})", token):
+        return None
+    whole, _, fractional = token.partition(".")
+    cents = int(whole or "0") * 100 + int(fractional.ljust(2, "0") or "0")
+    if cents > 9_007_199_254_740_991 or (negative and cents == 0):
+        return None
+    return -cents if negative else cents
+
+
+def _same_source_occurrence(first: dict, second: dict) -> bool:
+    if (first.get("sourceIndex") != second.get("sourceIndex") or
+            first.get("fingerprint") != second.get("fingerprint")):
+        return False
+    a, b = first.get("rect"), second["rect"]
+    if (not isinstance(a, list) or len(a) != 4 or
+            any(type(value) not in (int, float) or not math.isfinite(value) for value in a)):
+        return False
+    def matches(box):
+        return all(type(value) in (int, float) and math.isfinite(value) and
+                   abs(value - edge) < 0.00001 for value, edge in zip(box, b))
+    if matches(a):
+        return True
+    if first.get("page") == second.get("page") or first.get("text") != second.get("text"):
+        return False
+    x0, y0, x1, y1 = a
+    return any(matches(box) for box in ((1-y1, x0, 1-y0, x1),
+                                        (1-x1, 1-y1, 1-x0, 1-y0),
+                                        (y0, 1-x1, y1, 1-x0)))
+
+
 def _validate_saved_findings(session: dict) -> None:
     """Keep page-removed findings intact and refuse unreadable future models."""
     if not isinstance(session, dict):
@@ -112,6 +163,40 @@ def _validate_saved_findings(session: dict) -> None:
         raise ValueError("Invalid saved footing findings.")
     if findings and not pages:
         raise ValueError("A binder with open footing findings needs a physical page to carry its session.")
+    tapes = session.get("tapes", [])
+    if not isinstance(tapes, list):
+        raise ValueError("Invalid saved calculator tapes.")
+    for tape in tapes:
+        if not isinstance(tape, dict):
+            raise ValueError("Invalid saved calculator tape.")
+        footing = tape.get("footing")
+        if footing is not None and not isinstance(footing, dict):
+            raise ValueError("Invalid saved calculator footing.")
+        source = footing.get("statedSource") if isinstance(footing, dict) else None
+        if source is None:
+            continue
+        if (version < 13 or not isinstance(source, dict) or
+                not isinstance(source.get("page"), str) or not source["page"] or
+                not isinstance(source.get("fingerprint"), str) or
+                len(source["fingerprint"]) != 64 or
+                any(c not in "0123456789abcdef" for c in source["fingerprint"]) or
+                type(source.get("sourceIndex")) is not int or source["sourceIndex"] < 0 or
+                not isinstance(source.get("text"), str) or not source["text"] or
+                not isinstance(source.get("rect"), list) or len(source["rect"]) != 4 or
+                any(type(v) not in (int, float) or not math.isfinite(v) or not 0 <= v <= 1
+                    for v in source["rect"]) or
+                not (source["rect"][0] < source["rect"][2] and
+                     source["rect"][1] < source["rect"][3])):
+            raise ValueError("Invalid saved stated-total evidence.")
+        expected = footing.get("expectedCents")
+        if type(expected) is not int or _stated_cents(source["text"]) != expected:
+            raise ValueError("Saved stated-total evidence does not match its signed cents.")
+        entries = tape.get("entries")
+        if not isinstance(entries, list) or any(not isinstance(entry, dict) for entry in entries):
+            raise ValueError("Invalid saved stated-total tape lines.")
+        if any(isinstance(entry.get("source"), dict) and
+               _same_source_occurrence(entry["source"], source) for entry in entries):
+            raise ValueError("Saved stated-total evidence reuses an addend occurrence.")
     for item in findings:
         if not isinstance(item, dict) or not isinstance(item.get("page"), str) or not item["page"]:
             raise ValueError("Invalid saved footing finding page.")
@@ -226,10 +311,16 @@ def _evidence_edit_revisions(pdf: pikepdf.Pdf) -> dict[str, str]:
 
 
 def _linked_page_ids(session: dict) -> set[str]:
-    return {entry["source"]["page"] for tape in session.get("tapes", [])
+    addends = {entry["source"]["page"] for tape in session.get("tapes", [])
             if isinstance(tape, dict) for entry in tape.get("entries", [])
             if isinstance(entry, dict) and isinstance(entry.get("source"), dict)
             and isinstance(entry["source"].get("page"), str)}
+    stated = {tape["footing"]["statedSource"]["page"]
+              for tape in session.get("tapes", []) if isinstance(tape, dict)
+              and isinstance(tape.get("footing"), dict)
+              and isinstance(tape["footing"].get("statedSource"), dict)
+              and isinstance(tape["footing"]["statedSource"].get("page"), str)}
+    return addends | stated
 
 
 # -------------------------------------------------------------------- writing

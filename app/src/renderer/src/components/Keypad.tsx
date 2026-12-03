@@ -11,6 +11,7 @@ import {
   formatAmount,
   parseAmount,
   tapeRunning,
+  tapeSourceAvailable,
   tapeTotal,
   type Tape,
   type TapeEntry,
@@ -85,6 +86,7 @@ function AmountCell({
 export function Keypad({
   tape,
   session,
+  revision,
   buffer,
   pendingOp,
   onKey,
@@ -103,6 +105,7 @@ export function Keypad({
 }: {
   tape: Tape
   session: Session
+  revision: number
   buffer: string
   pendingOp: TapeOp
   onKey: (key: string) => void
@@ -115,15 +118,22 @@ export function Keypad({
   onSize: (size: number) => void
   onPickSource: (index: number | null, candidate: TapeSourceCandidate) => void
   onJumpSource: (source: TapeSource) => void
-  onCompareStated: (raw: string) => void
+  onCompareStated: (raw: string, choice: TapeSourceCandidate | undefined, chosenRevision: number | undefined,
+    signal: AbortSignal) => Promise<void>
   onBackToTape: () => void
   sourceShowing: boolean
 }): React.JSX.Element {
   const size = tape.size ?? TAPE_SIZE_DEFAULT
   const [pos, setPos] = useState<{ x: number; y: number } | null>(null)
-  const [sourceFor, setSourceFor] = useState<number | 'new' | null>(null)
+  const [sourceFor, setSourceFor] = useState<number | 'new' | 'stated' | null>(null)
   const [showFootedDetails, setShowFootedDetails] = useState(false)
   const [stated, setStated] = useState('')
+  const [statedChoice, setStatedChoice] = useState<{ figure: TapeSourceCandidate; revision: number } | null>(null)
+  const chooseStated = useRef<HTMLButtonElement>(null)
+  const viewStated = useRef<HTMLButtonElement>(null)
+  const comparison = useRef<AbortController | null>(null)
+  const [checkingStated, setCheckingStated] = useState(false)
+  useEffect(() => () => comparison.current?.abort(), [])
   const [copyResult, setCopyResult] = useState<{ key: string; revision: number; message: string; fallback?: string } | null>(null)
   const [memoryFeedback, setMemoryFeedback] = useState('')
   const panel = useRef<HTMLDivElement>(null)
@@ -141,6 +151,21 @@ export function Keypad({
   useEffect(() => setCopyResult(null), [copyKey])
   useEffect(() => setMemoryFeedback(''), [tape.id])
   const locked = !!tape.footing
+  const savedStated = tape.footing?.statedSource
+  const staleChoice = !!statedChoice && statedChoice.revision !== revision
+  const submitStated = async (): Promise<void> => {
+    if (comparison.current || locked || staleChoice) return
+    const request = new AbortController()
+    comparison.current = request
+    setCheckingStated(true)
+    try {
+      await onCompareStated(stated, statedChoice?.figure, statedChoice?.revision, request.signal)
+      if (!request.signal.aborted) requestAnimationFrame(() => viewStated.current?.focus())
+    } finally {
+      if (!request.signal.aborted) setCheckingStated(false)
+      comparison.current = null
+    }
+  }
   const memoryCents = readCalculatorMemory(session)
   const memoryValue = memoryCents === null ? 'Memory empty' : `Memory ${formatCalculatorMemoryCents(memoryCents)}`
   const longMemoryValue = memoryValue.length > 24
@@ -349,15 +374,34 @@ export function Keypad({
       </div>
 
       <div className="kp-source-actions"><button disabled={locked} onClick={() => setSourceFor('new')}>Add from page…</button><span>Keyed lines stay unlinked until you choose a printed figure.</span></div>
-      {sourceFor !== null && <TapeSourcePicker session={session} defaultPageId={tape.page}
-        onPick={(candidate) => { onPickSource(sourceFor === 'new' ? null : sourceFor, candidate); setSourceFor(null) }}
-        onCancel={() => setSourceFor(null)} />}
+      {sourceFor !== null && <TapeSourcePicker key={revision} session={session} defaultPageId={tape.page}
+        onPick={(candidate) => {
+          if (sourceFor === 'stated') {
+            setStatedChoice({ figure: candidate, revision })
+            setStated((candidate.negative ? '-' : '') + formatAmount(candidate.value))
+            chooseStated.current?.focus()
+          } else onPickSource(sourceFor === 'new' ? null : sourceFor, candidate)
+          setSourceFor(null)
+        }}
+        onCancel={() => { if (sourceFor === 'stated') chooseStated.current?.focus(); setSourceFor(null) }} />}
 
-      <form className="kp-footing" onSubmit={(event) => { event.preventDefault(); onCompareStated(stated) }}>
+      <form className="kp-footing" onSubmit={(event) => { event.preventDefault(); void submitStated() }}>
         <label htmlFor="kp-stated-total">Stated total</label>
-        <input id="kp-stated-total" inputMode="decimal" value={stated} onChange={(event) => setStated(event.target.value)}
+        <input id="kp-stated-total" inputMode="decimal" value={stated} readOnly={locked || checkingStated}
+          onChange={(event) => { setStated(event.target.value); setStatedChoice(null) }}
           onKeyDown={(event) => event.stopPropagation()} placeholder="e.g. 1,250.00" />
-        <button disabled={!stated.trim()} type="submit">Foot tape</button>
+        {!locked && <button ref={chooseStated} type="button" aria-disabled={checkingStated}
+          onClick={() => { if (!checkingStated) setSourceFor('stated') }}>Choose stated figure…</button>}
+        {!locked && <button disabled={!stated.trim() || staleChoice || sourceFor === 'stated'} aria-busy={checkingStated}
+          aria-disabled={checkingStated || !stated.trim() || staleChoice || sourceFor === 'stated'} type="submit">{checkingStated ? 'Checking…' : 'Foot tape'}</button>}
+        <span className="kp-stated-origin" role="status">{!locked && statedChoice && (staleChoice ? 'Binder changed. Choose the stated figure again.' :
+          `Printed figure on page ${session.pages.findIndex((p) => p.id === statedChoice.figure.source.page) + 1} · ${statedChoice.figure.context}`)}</span>
+        {locked && (savedStated ? <>
+          <button ref={viewStated} type="button" disabled={!tapeSourceAvailable(session, savedStated)} onClick={() => onJumpSource(savedStated)}>
+            {tapeSourceAvailable(session, savedStated) ? 'View stated source' : 'Stated source unavailable'}
+          </button>
+          <span className="kp-stated-origin">{savedStated.context || savedStated.text}</span>
+        </> : <span>Manual entry</span>)}
         {varianceCents !== null && <span className={Math.abs(varianceCents) <= (tape.footing?.toleranceCents ?? 0) ? 'kp-footing-match' : 'kp-footing-diff'}>
           {Math.abs(varianceCents) <= (tape.footing?.toleranceCents ?? 0) ? 'Matches stated total' :
             `Variance ${varianceCents < 0 ? '−' : '+'}${formatAmount(Math.abs(varianceCents) / 100)}`}

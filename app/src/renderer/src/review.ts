@@ -380,11 +380,13 @@ export function reviewSnapshot(session: Session): ReviewSnapshot {
     if (record?.agent) agentStatuses[record.status] = (agentStatuses[record.status] ?? 0) + 1
   }
   const readiness: ReadinessFinding[] = []
-  const missingSources = (session.tapes ?? []).flatMap((tape) =>
-    tape.entries.filter((entry) => entry.source && !tapeSourceAvailable(session, entry.source)).map(() => tape.page))
+  const missingSources = (session.tapes ?? []).flatMap((tape) => [
+    ...tape.entries.filter((entry) => entry.source && !tapeSourceAvailable(session, entry.source)).map(() => tape.page),
+    ...(tape.footing?.statedSource && !tapeSourceAvailable(session, tape.footing.statedSource) ? [tape.page] : [])
+  ])
   if (missingSources.length) readiness.push({
     kind: 'unavailable-tape-sources', level: 'attention', count: missingSources.length,
-    message: `${plural(missingSources.length, 'tape line')} with unavailable source evidence. Relink before sending.`,
+    message: `${plural(missingSources.length, 'tape figure')} with unavailable source evidence, including stated totals. Relink before sending.`,
     pageIds: [...new Set(missingSources)]
   })
   const handoffPending = handoffItems(session).filter((item) => !item.resolved)

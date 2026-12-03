@@ -417,6 +417,23 @@ def export_binder(spec: dict) -> dict:
                         nm=f"wpt-tape-link-{tape_index:04d}-{link_index:04d}"
                     )
                     _annots_array(row_page).append(annot)
+                stated = tape.get("stated_source_link")
+                if stated is not None:
+                    if not isinstance(stated, dict) or set(stated) != {"line_index", "target_page", "rect_n"}:
+                        raise ValueError("invalid stated-total source link")
+                    target = stated["target_page"]
+                    line = stated["line_index"]
+                    if target not in final_index or type(line) is not int or not 0 <= line < len(tape["lines"]):
+                        raise ValueError("unavailable stated-total source link")
+                    if "Stated total" not in tape["lines"][line]:
+                        raise ValueError("stated-total source link has no matching printed row")
+                    dest = _source_dest(out, final_index[target], stated["rect_n"])
+                    rect = _tape_row_rect(row_geom, tape, line)
+                    annot = appearance.make_link(
+                        out, row_geom, rect, dest,
+                        nm=f"wpt-stated-link-{tape_index:04d}"
+                    )
+                    _annots_array(row_page).append(annot)
 
             # 5. Bookmarks (file-level + nested imported outlines, retargeted).
             if index_plan is not None:
