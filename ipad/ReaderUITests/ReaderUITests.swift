@@ -223,6 +223,16 @@ final class ReaderUITests: XCTestCase {
         XCTAssertLessThan(abs(beforeBounds.midY - afterBounds.midY), 24)
         XCTAssertLessThan(abs(beforeBounds.width - afterBounds.width), 20)
         XCTAssertLessThan(abs(beforeBounds.height - afterBounds.height), 20)
+        app.buttons["reader.next"].tap()
+        XCTAssertEqual(position.label, "Page 2 of 4")
+        app.buttons["reader.back"].tap()
+        guard let returned = waitForInk(in: app, landscape: false, where: orange),
+              let bounds = inkBounds(returned.image, where: orange) else {
+            return XCTFail("Back after Next lost the zoomed reading position")
+        }
+        XCTAssertLessThan(abs(beforeBounds.midX - bounds.midX), 24)
+        XCTAssertLessThan(abs(beforeBounds.midY - bounds.midY), 24)
+        XCTAssertLessThan(abs(beforeBounds.width - bounds.width), 20)
     }
 
     func testBackRestoresRotatedCroppedReadingLocation() throws {
