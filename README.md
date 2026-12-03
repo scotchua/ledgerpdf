@@ -59,6 +59,9 @@ tapes that show their addends, and link a figure to the page that supports it.
 - **Extract selected pages.** Enter physical pages in the order you want, such
   as `5, 2-3`. Review their original page labels and any omitted links or
   bookmarks before saving a new PDF.
+- **Crop a page.** Trim any edge of a page by a measured number of PDF points.
+  Preview the visible area before saving a separate PDF. Content outside the
+  crop remains in the file.
 - **Fill a PDF form.** Enter text or check boxes across several pages of a
   saved form. Review the changes together and save one new interactive PDF.
 - **Agents work in the same binder.** Not a chat box bolted onto a GUI — an MCP

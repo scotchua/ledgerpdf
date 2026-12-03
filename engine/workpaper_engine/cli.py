@@ -61,6 +61,9 @@ def handle(command: dict) -> dict:
     if cmd == "extract_info":
         from .extract_pages import extract_info
         return {"ok": True, "result": extract_info(command)}
+    if cmd in ("crop_page_info", "crop_page_preview", "crop_page_apply"):
+        from .crop_page import crop_page
+        return {"ok": True, "result": crop_page(command, cmd.removeprefix("crop_page_"))}
     if cmd in ("extract_preview", "extract_apply"):
         from .extract_pages import extract_selection
         return {"ok": True, "result": extract_selection(command, apply=cmd == "extract_apply")}

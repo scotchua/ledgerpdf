@@ -946,7 +946,11 @@ function registerIpc(): void {
 
   registerEditCopyIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, defaultDir: defaultSaveDir, hiddenDevTest: isDev && backgroundTest })
   registerFormCopyIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest })
-  registerExtractPagesIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest })
+  registerExtractPagesIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog,
+    hiddenDevTest: isDev && backgroundTest,
+    isActiveWorkingCopy: canonical => [...openWorkingCopies.values()].some(working => {
+      try { return realpathSync(working) === canonical } catch { return false }
+    }) })
   registerComparePagesIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest })
 
   ipcMain.handle('dialog:saveBinderAs', async (_e, suggested: unknown) => {

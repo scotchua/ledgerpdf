@@ -155,6 +155,11 @@ Save rechecks the source revision and folder grants, then publishes the verified
 pages to a new filename. A working review binder must go through its ordinary
 send-out export before page extraction.
 
+Cropping follows the same local source selection and exclusive publication
+checks. The agent receives the logical label, page dimensions, old and new
+crop boxes, and margins in points. A recipient of the cropped file also
+receives the content outside the visible box.
+
 An authorized agent can compare two pages from saved PDFs in approved folders.
 The comparison returns revision hashes, page numbers, changes in native text
 lines, and regions where the sampled page images differ. Text includes what

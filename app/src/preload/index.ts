@@ -7,6 +7,7 @@ import type { EditCopyTargets, EditCopyEdit, EditCopyPreview, EditCopySaved,
 import type { FormCopyChange, FormCopyFields, FormCopyPreview, FormCopySaved, FormCopySelection,
   FormBatchPlan, FormBatchPreview } from '../shared/form-copy'
 import type { ExtractPlan, ExtractPreview, ExtractSaved, ExtractSelection } from '../shared/extract-pages'
+import type { CropPageInfo, CropPagePlan, CropPagePreview } from '../shared/crop-page'
 import type { CompareSide, CompareSelection, ComparePageRequest, ComparePageResult } from '../shared/compare-pages'
 
 /**
@@ -79,13 +80,19 @@ const api = {
   formCopyBatchSave: (sourceId: string, plan: FormBatchPlan, previewId: string): Promise<FormCopySaved | null> =>
     ipcRenderer.invoke('formCopy:batchSave', sourceId, plan, previewId),
 
-  extractPagesOpen: (): Promise<ExtractSelection | null> => ipcRenderer.invoke('extractPages:open'),
+  extractPagesOpen: (mode?: 'extract' | 'crop'): Promise<ExtractSelection | null> => ipcRenderer.invoke('extractPages:open', mode),
   extractPagesClose: (sourceId: string): Promise<void> => ipcRenderer.invoke('extractPages:close', sourceId),
   extractPagesInvalidate: (sourceId: string): Promise<void> => ipcRenderer.invoke('extractPages:invalidate', sourceId),
   extractPagesPreview: (sourceId: string, plan: ExtractPlan): Promise<ExtractPreview> =>
     ipcRenderer.invoke('extractPages:preview', sourceId, plan),
   extractPagesSave: (sourceId: string, plan: ExtractPlan, previewId: string): Promise<ExtractSaved | null> =>
     ipcRenderer.invoke('extractPages:save', sourceId, plan, previewId),
+  cropPageInfo: (sourceId: string, pageIndex: number): Promise<CropPageInfo> =>
+    ipcRenderer.invoke('cropPage:info', sourceId, pageIndex),
+  cropPagePreview: (sourceId: string, plan: CropPagePlan): Promise<CropPagePreview> =>
+    ipcRenderer.invoke('cropPage:preview', sourceId, plan),
+  cropPageSave: (sourceId: string, plan: CropPagePlan, previewId: string): Promise<ExtractSaved | null> =>
+    ipcRenderer.invoke('cropPage:save', sourceId, plan, previewId),
 
   chooseBinderOutput: (suggested: string): Promise<string | null> =>
     ipcRenderer.invoke('dialog:saveBinderAs', suggested),
