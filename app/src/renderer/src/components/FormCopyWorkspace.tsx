@@ -4,7 +4,9 @@ import { FORM_TEXT_LIMIT } from '../../../shared/form-copy'
 import type { FormBatchChange, FormBatchPlan, FormBatchPreview, FormCopyField,
   FormCopyFields, FormCopySelection } from '../../../shared/form-copy'
 
-interface QueuedField extends FormBatchChange { label: string; kind: FormCopyField['kind']; before: string | boolean }
+interface QueuedField extends FormBatchChange {
+  label: string; kind: FormCopyField['kind']; before: string | boolean; options?: FormCopyField['options']
+}
 function queueKey(item: Pick<FormBatchChange, 'page_index' | 'field_id'>): string {
   return `${item.page_index}:${item.field_id}`
 }
@@ -16,12 +18,18 @@ function message(error: unknown): string {
 function location(rect: FormCopyField['rect']): string {
   return `${Math.round(rect[0] * 100)}% from left, ${Math.round(rect[1] * 100)}% from top`
 }
-function shown(value: string | boolean): string { return typeof value === 'boolean' ? value ? 'Checked' : 'Unchecked' : value || '(blank)' }
+const fieldKinds = { text: 'Text', checkbox: 'Checkbox', choice: 'Dropdown' }
+function shown(value: string | boolean, options?: FormCopyField['options']): string {
+  if (typeof value === 'boolean') return value ? 'Checked' : 'Unchecked'
+  const label = options?.find(option => option.value === value)?.label
+  return label && label !== value ? `${label} (${value})` : value || '(blank)'
+}
 
 export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.JSX.Element {
   const dialog = useRef<HTMLElement>(null)
   const chooser = useRef<HTMLButtonElement>(null)
-  const editor = useRef<HTMLInputElement>(null)
+  const editor = useRef<HTMLInputElement | HTMLSelectElement>(null)
+  const setEditor = (element: HTMLInputElement | HTMLSelectElement | null): void => { editor.current = element }
   const previewSection = useRef<HTMLElement>(null)
   const doneButton = useRef<HTMLButtonElement>(null)
   const closeRef = useRef<() => void>(() => {})
@@ -55,7 +63,7 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
   const pending = !!selected && value !== (queuedSelected?.value ?? selected.value)
   const request: QueuedField | null = source && current && selected && value !== selected.value
     ? { page_index: pageIndex, field_id: selected.id, label: selected.label,
-      kind: selected.kind, before: selected.value, value }
+      kind: selected.kind, before: selected.value, value, options: selected.options }
     : null
   const working = choosing || loading || saving
 
@@ -295,7 +303,9 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
     try {
       const result = await window.wpt.formCopyBatchPreview(source.sourceId, snapshot)
       if (run !== generation.current) return
-      if (result.source_sha256 !== snapshot.source_sha256 || result.changes.length !== snapshot.changes.length)
+      if (result.source_sha256 !== snapshot.source_sha256 || result.changes.length !== rows.length ||
+          result.changes.some((change, index) => queueKey(change) !== queueKey(rows[index]) ||
+            change.before !== rows[index].before || change.after !== rows[index].value || change.kind !== rows[index].kind))
         throw new Error('The preview no longer matches this queue. Preview it again.')
       setPreview(result)
     } catch (reason) { if (run === generation.current) setError(message(reason)) }
@@ -330,7 +340,7 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
   const trapKeys = (event: React.KeyboardEvent): void => {
     event.stopPropagation()
     if (event.key !== 'Tab') return
-    const controls = [...(dialog.current?.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled)') ?? [])]
+    const controls = [...(dialog.current?.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled)') ?? [])]
       .filter((item) => item.offsetParent !== null)
     if (!controls.length) return
     if (document.activeElement === dialog.current) {
@@ -377,7 +387,7 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
                 <button type="button" onClick={() => editQueued(item)} disabled={working}
                   aria-label={`Edit queued field ${index + 1}, page ${item.page_index + 1}, ${item.label}`}>
                   <strong>{index + 1}. Page {item.page_index + 1} · {item.label}</strong>
-                  <small>{shown(item.before)} → {shown(item.value)}</small>
+                  <small>{shown(item.before, item.options)} → {shown(item.value, item.options)}</small>
                 </button>
                 <button type="button" onClick={() => removeQueued(item)} disabled={working}
                   aria-label={`Remove ${item.label} on page ${item.page_index + 1} from queue`}>Remove</button>
@@ -409,20 +419,28 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
                 {current.fields.length ? current.fields.map((field, index) => <button key={field.id} type="button"
                   className={field.id === fieldId ? 'is-selected' : ambiguous.includes(field.id) ? 'is-nearby' : ''}
                   data-field-id={field.id} aria-pressed={field.id === fieldId}
-                  aria-label={`Field ${index + 1}: ${field.label}, ${field.kind === 'text' ? 'text' : 'checkbox'}, ${shown(field.value)}, ${location(field.rect)}`}
+                  aria-label={`Field ${index + 1}: ${field.label}, ${fieldKinds[field.kind].toLowerCase()}, ${shown(field.value, field.options)}, ${location(field.rect)}`}
                   disabled={working} onClick={() => select(field)}>
-                  <strong>{field.label}</strong><small>{field.kind === 'text' ? 'Text' : 'Checkbox'} · {shown(field.value)} · {location(field.rect)}</small>
+                  <strong>{field.label}</strong><small>{fieldKinds[field.kind]} · {shown(field.value, field.options)} · {location(field.rect)}</small>
                 </button>) : <p>No supported native fields on this page.</p>}
               </div>
               <p className="form-copy-count">{current.fields.length} of {current.field_count} supported field{current.field_count === 1 ? '' : 's'} shown.</p>
               {selected && <div className="form-copy-editor">
                 <h3>{selected.label}</h3>
                 {selected.kind === 'text' ? <label>New text
-                  <input ref={editor} type="text" aria-label="New text" maxLength={FORM_TEXT_LIMIT} value={typeof value === 'string' ? value : ''}
+                  <input ref={setEditor} type="text" aria-label="New text" maxLength={FORM_TEXT_LIMIT} value={typeof value === 'string' ? value : ''}
                     onChange={(event) => { invalidate(); setValue(event.target.value) }} disabled={working} />
                   <small>Use single-line standard keyboard characters; the text must fit in this field.</small>
+                </label> : selected.kind === 'choice' ? <label>Dropdown selection
+                  <select ref={setEditor} value={String(value)} disabled={working}
+                    onChange={(event) => { invalidate(); setValue(event.target.value) }}>
+                    {selected.value === '' && <option value="" disabled>Choose an option</option>}
+                    {selected.options?.map(option => <option key={option.value} value={option.value}>
+                      {shown(option.value, selected.options)}
+                    </option>)}
+                  </select>
                 </label> : <label className="form-copy-checkbox">New checkbox value
-                  <input ref={editor} type="checkbox" aria-label="New checkbox value" checked={value === true} disabled={working}
+                  <input ref={setEditor} type="checkbox" aria-label="New checkbox value" checked={value === true} disabled={working}
                     onChange={(event) => { invalidate(); setValue(event.target.checked) }} />
                   <span>{value === true ? 'Checked' : 'Unchecked'}</span>
                 </label>}
@@ -445,13 +463,14 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
               <button key={queueKey(item)} type="button" disabled={working || previewing}
                 aria-pressed={preview.preview_field_id === item.field_id}
                 onClick={() => void makePreview(item.field_id, queue)}>
-                {index + 1}. Page {item.page_index + 1} · {item.label} · {shown(item.before)} → {shown(item.after)}
+                {index + 1}. Page {item.page_index + 1} · {item.label} · {shown(item.before, queue[index]?.options)} → {shown(item.after, queue[index]?.options)}
               </button>)}</div>
             {(() => {
               const inspected = preview.changes.find(item => item.field_id === preview.preview_field_id) ?? preview.changes[0]
+              const options = queue.find(item => queueKey(item) === queueKey(inspected))?.options
               return <><p>Inspecting page {inspected.page_index + 1} · {inspected.label} · {location(inspected.rect)}</p>
-                <div className="form-copy-values"><p><strong>Before</strong> {shown(inspected.before)}</p>
-                  <p><strong>After</strong> {shown(inspected.after)}</p></div></>
+                <div className="form-copy-values"><p><strong>Before</strong> {shown(inspected.before, options)}</p>
+                  <p><strong>After</strong> {shown(inspected.after, options)}</p></div></>
             })()}
             <div className="form-copy-images">
               {preview.before_png && <figure><img src={imageUrl(preview.before_png)} alt="Form page before filling" /><figcaption>Before</figcaption></figure>}

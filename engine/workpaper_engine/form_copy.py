@@ -34,6 +34,11 @@ MAX_FIELDS = 500
 MAX_FIELD_DEPTH = 32
 MAX_AP_BYTES = 65536
 MAX_TEXT_CHARS = 256
+MAX_CHOICE_OPTIONS = 100
+MAX_CHOICE_OPTIONS_TOTAL = 1000
+MAX_CHOICE_TEXT_BYTES = 65536
+_CHOICE_COMBO_FLAG = 1 << 17
+_CHOICE_SAFE_FLAGS = _CHOICE_COMBO_FLAG | (1 << 1) | (1 << 2)  # Required, NoExport
 MAX_IMAGE_BYTES = 1_500_000
 _TEXT_FLAGS = (1 << 12) | (1 << 13) | (1 << 20) | (1 << 24) | (1 << 25)
 _SENSITIVE_TEXT_FLAGS = (1 << 13) | (1 << 20)
@@ -191,7 +196,8 @@ def _fields(pdf, digest: str) -> list[dict]:
 
     defaults = {key: acro.get(key) for key in ("/Q", "/DA", "/MaxLen")}
 
-    def walk(node, parent_name: str, inherited, inherited_type=None, inherited_flags=0, depth=0):
+    def walk(node, parent_name: str, inherited, inherited_type=None, inherited_flags=0,
+             ancestor_selected=False, depth=0):
         if depth >= MAX_FIELD_DEPTH or not isinstance(node, Dictionary):
             _refuse("FORM_UNSUPPORTED_FIELD", "The form field tree is too deep or malformed.")
         key = _key(node)
@@ -225,7 +231,8 @@ def _fields(pdf, digest: str) -> list[dict]:
                 for child in kids:
                     if child.get(Name("/Parent")) != node:
                         _refuse("FORM_UNSUPPORTED_FIELD", "A form field has ambiguous ownership.")
-                    walk(child, name, attributes, field_type, flags, depth + 1)
+                    walk(child, name, attributes, field_type, flags,
+                         ancestor_selected or (Name("/V") in node and str(node[Name("/V")]) != ""), depth + 1)
                 return
         else:
             widget = node if node.get(Name("/Subtype")) == Name("/Widget") else None
@@ -242,20 +249,24 @@ def _fields(pdf, digest: str) -> list[dict]:
         annot_flags = _flags(widget.get(Name("/F"), 0))
         if annot_flags & _SENSITIVE_ANNOT_FLAGS or not (annot_flags & 4):
             _refuse("FORM_PROTECTED_FIELD", "A protected form field prevents listing or filling this PDF.")
-        if flags & 1 or field_type not in (Name("/Tx"), Name("/Btn")):
-            _refuse("FORM_UNSUPPORTED_FIELD", "Only editable single-line text and checkboxes are supported.")
+        if flags & 1 or field_type not in (Name("/Tx"), Name("/Btn"), Name("/Ch")):
+            _refuse("FORM_UNSUPPORTED_FIELD", "Only printable single-line text, checkboxes and dropdowns are supported.")
         if field_type == Name("/Tx") and flags & _TEXT_FLAGS:
             _refuse("FORM_UNSUPPORTED_FIELD", "Only ordinary single-line text fields are supported.")
         if field_type == Name("/Btn") and flags & _BUTTON_UNSUPPORTED_FLAGS:
             _refuse("FORM_UNSUPPORTED_FIELD", "Only checkboxes with saved states are supported.")
+        if field_type == Name("/Ch") and (not flags & _CHOICE_COMBO_FLAG or flags & ~_CHOICE_SAFE_FLAGS):
+            _refuse("FORM_UNSUPPORTED_FIELD", "Only noneditable, single-select dropdowns are supported.")
         if any(k in widget for k in (Name("/AA"), Name("/A"))):
             _refuse("FORM_UNSAFE_DOCUMENT", "Scripted form widgets are not supported.")
         visual, user_rect = _rect(widget, pdf.pages[page_index])
         label = _part(node.get(Name("/TU"))) if node.get(Name("/TU")) is not None else name
         field_id = sha256(f"{digest}:{name}:{key}:{widget_key}:{page_index}".encode()).hexdigest()[:32]
-        found.append({"id": field_id, "label": label, "kind": "text" if field_type == Name("/Tx") else "checkbox",
+        kind = "text" if field_type == Name("/Tx") else "choice" if field_type == Name("/Ch") else "checkbox"
+        found.append({"id": field_id, "label": label, "kind": kind,
                       "rect": visual, "page_index": page_index, "name": name, "field": node,
-                      "widget": actual_widget, "user_rect": user_rect, "flags": flags, "attributes": attributes})
+                      "widget": actual_widget, "user_rect": user_rect, "flags": flags,
+                      "ancestor_selected": ancestor_selected, "attributes": attributes})
 
     for node in acro.Fields:
         walk(node, "", defaults)
@@ -407,7 +418,7 @@ def _text_ap(item, new_value: str | None = None):
     shows = [i for i, inst in enumerate(instructions) if str(inst.operator) == "Tj"]
     fonts = [inst for inst in instructions if str(inst.operator) == "Tf"]
     matrices = [inst for inst in instructions if str(inst.operator) == "Tm"]
-    current = _ascii(item["value"])
+    current = _ascii(item.get("display_value", item["value"]))
     if not shows and current == "":
         return _blank_text_ap(item, normal, instructions, resources, bbox, new_value)
     if len(shows) != 1 or len(fonts) != 1 or len(matrices) != 1 or \
@@ -479,15 +490,76 @@ def _checkbox_ap(item):
     return on
 
 
+def _choice_options(item) -> tuple[list[dict], int | None, str]:
+    field = item["field"]
+    raw = field.get(Name("/Opt"))
+    if not isinstance(raw, Array) or not 1 <= len(raw) <= MAX_CHOICE_OPTIONS or \
+            any(key in field for key in (Name("/TI"), Name("/RV"))):
+        _refuse("FORM_UNSUPPORTED_FIELD", "The dropdown has no bounded, static option list.")
+    options = []
+    values, labels = set(), set()
+    for option in raw:
+        if isinstance(option, String):
+            export = label = _ascii(str(option))
+        elif isinstance(option, Array) and len(option) == 2 and all(isinstance(part, String) for part in option):
+            export, label = (_ascii(str(part)) for part in option)
+        else:
+            _refuse("FORM_UNSUPPORTED_FIELD", "The dropdown has an unsupported option.")
+        if not export.strip() or not label.strip() or len(export) > 120 or len(label) > 120 or \
+                export in values or label in labels:
+            _refuse("FORM_UNSUPPORTED_FIELD", "The dropdown options are blank, excessive or ambiguous.")
+        values.add(export)
+        labels.add(label)
+        options.append({"value": export, "label": label})
+    if any(option["value"] == other["label"] and option is not other
+           for option in options for other in options):
+        _refuse("FORM_UNSUPPORTED_FIELD", "An export value is ambiguous with another visible dropdown label.")
+    saved = field.get(Name("/V"))
+    selected = field.get(Name("/I"))
+    blank = saved is None or (isinstance(saved, String) and str(saved) == "")
+    if blank:
+        if item["ancestor_selected"]:
+            _refuse("FORM_UNSUPPORTED_FIELD", "The dropdown has an inherited selected value.")
+        if selected is not None and (not isinstance(selected, Array) or len(selected) != 0):
+            _refuse("FORM_UNSUPPORTED_FIELD", "The blank dropdown has a selected index.")
+        actual_index, display = None, ""
+    else:
+        if not isinstance(saved, String) or str(saved) not in values:
+            _refuse("FORM_UNSUPPORTED_FIELD", "The dropdown value and selected index disagree.")
+        actual_index = next(index for index, option in enumerate(options) if option["value"] == str(saved))
+        if selected is not None and (not isinstance(selected, Array) or len(selected) != 1 or
+                                     type(selected[0]) is not int or selected[0] != actual_index):
+            _refuse("FORM_UNSUPPORTED_FIELD", "The dropdown value and selected index disagree.")
+        display = options[actual_index]["label"]
+    default = field.get(Name("/DV"))
+    if default is not None and (not isinstance(default, String) or str(default) not in values):
+        _refuse("FORM_UNSUPPORTED_FIELD", "The dropdown default is not a saved option.")
+    item["has_selection_index"] = selected is not None
+    return options, actual_index, display
+
+
 def _values(fields: list[dict]) -> None:
     # Called only after the entire document's protected-field preflight. No
     # value from a hidden/password/file/signature widget crosses this boundary.
+    choice_count = choice_bytes = 0
     for item in fields:
         if item["kind"] == "text":
             value = item["field"].get(Name("/V"), String(""))
             if not isinstance(value, String):
                 _refuse("FORM_UNSUPPORTED_FIELD", "A text field has an unsupported saved value.")
             item["value"] = _ascii(str(value))
+            _text_ap(item)
+        elif item["kind"] == "choice":
+            options, index, display = _choice_options(item)
+            choice_count += len(options)
+            choice_bytes += sum(len(option["value"].encode("utf-8")) +
+                                len(option["label"].encode("utf-8")) for option in options)
+            if choice_count > MAX_CHOICE_OPTIONS_TOTAL or choice_bytes > MAX_CHOICE_TEXT_BYTES:
+                _refuse("FORM_UNSUPPORTED_FIELD", "The form has too many dropdown options to list safely.")
+            item["options"] = options
+            item["choice_index"] = index
+            item["value"] = options[index]["value"] if index is not None else ""
+            item["display_value"] = display
             _text_ap(item)
         else:
             on = _checkbox_ap(item)
@@ -496,7 +568,8 @@ def _values(fields: list[dict]) -> None:
 
 
 def _public(item: dict) -> dict:
-    return {key: item[key] for key in ("id", "label", "kind", "value", "rect")}
+    return {**{key: item[key] for key in ("id", "label", "kind", "value", "rect")},
+            **({"options": item["options"]} if item["kind"] == "choice" else {})}
 
 
 def _page(command: dict, count: int) -> int:
@@ -570,6 +643,11 @@ def _choose(command: dict, fields: list[dict], page_index: int):
     if item["kind"] == "text":
         wanted = _ascii(wanted)
         _text_ap(item, wanted)
+    elif item["kind"] == "choice":
+        if not isinstance(wanted, str) or wanted not in {option["value"] for option in item["options"]}:
+            _refuse("FORM_INVALID_VALUE", "Select one exact dropdown export value from the listed options.")
+        display = next(option["label"] for option in item["options"] if option["value"] == wanted)
+        _text_ap(item, display)
     elif type(wanted) is not bool:
         _refuse("FORM_INVALID_VALUE", "A checkbox requires a true or false value.")
     if wanted == item["value"]:
@@ -584,7 +662,9 @@ def _apply_to_pdf(pdf, item: dict, wanted) -> None:
         field[Name("/V")] = state
         widget[Name("/AS")] = state
         return
-    normal, instructions = _text_ap(item, wanted)
+    display = (next(option["label"] for option in item["options"] if option["value"] == wanted)
+               if item["kind"] == "choice" else wanted)
+    normal, instructions = _text_ap(item, display)
     revised = pdf.make_stream(pikepdf.unparse_content_stream(instructions))
     for key in (Name("/Type"), Name("/Subtype"), Name("/BBox"), Name("/Matrix"),
                 Name("/Resources"), Name("/FormType")):
@@ -594,6 +674,11 @@ def _apply_to_pdf(pdf, item: dict, wanted) -> None:
     appearances[Name("/N")] = revised
     widget[Name("/AP")] = appearances
     field[Name("/V")] = String(wanted)
+    if item["kind"] == "choice" and item["has_selection_index"]:
+        selected = next(index for index, option in enumerate(item["options"]) if option["value"] == wanted)
+        field[Name("/I")] = Array([selected])
+    if item["kind"] == "choice":
+        item["display_value"] = display
 
 
 def _page_content(page) -> tuple[bytes, ...]:
@@ -609,14 +694,17 @@ def _page_content(page) -> tuple[bytes, ...]:
 
 def _appearance_digest(item):
     appearances = item["widget"][Name("/AP")]
-    if item["kind"] == "text":
+    if item["kind"] in ("text", "choice"):
         return sha256(appearances[Name("/N")].read_bytes()).digest()
     return tuple(sorted((str(mode), str(key), sha256(stream.read_bytes()).digest())
                         for mode, states in appearances.items() for key, stream in states.items()))
 
 
 def _field_shape(item):
-    return item["page_index"], item["kind"], item["label"], tuple(item["rect"])
+    return (item["page_index"], item["kind"], item["label"], tuple(item["rect"]),
+            item["flags"], str(item["field"].get(Name("/DV"), "")),
+            item.get("has_selection_index"),
+            tuple((option["value"], option["label"]) for option in item.get("options", [])))
 
 
 def _page_signature(page):
@@ -703,7 +791,7 @@ def _edited(command: dict, *, apply: bool, batch: bool = False) -> dict:
             _refuse("FORM_INVALID_VALUE", "Choose a preview from the proposed fields.")
         for item, wanted in selections:
             _apply_to_pdf(pdf, item, wanted)
-            if item["kind"] == "text":
+            if item["kind"] in ("text", "choice"):
                 shape, old_value, _ = original[item["name"]]
                 original[item["name"]] = (shape, old_value, _appearance_digest(item))
         output = BytesIO()

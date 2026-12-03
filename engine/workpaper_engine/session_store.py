@@ -97,29 +97,33 @@ def page_geometry_fingerprint(pdf: pikepdf.Pdf) -> str:
 
 
 def _stated_cents(text: str) -> int | None:
-    token = "".join(ch for ch in text if not ch.isspace() and ch not in "\u00a0\u2007\u202f")
-    for mark in "\u2212\u2013\u2014":
-        token = token.replace(mark, "-")
+    if not isinstance(text, str):
+        return None
+    token = text
     negative = False
     if token.startswith("(") and token.endswith(")"):
         negative, token = True, token[1:-1]
+    elif token.startswith(("-", "\u2212")):
+        negative, token = True, token[1:]
     elif token.endswith("-"):
         negative, token = True, token[:-1]
-    if token.startswith(("$", "£", "€")):
-        token = token[1:]
-    if token.endswith(("$", "£", "€")):
-        token = token[:-1]
-    if token.startswith("-"):
-        negative, token = True, token[1:]
-    if "," in token:
-        if not re.fullmatch(r"\d{1,3}(,\d{3})*(\.\d{0,2})?", token):
-            return None
-        token = token.replace(",", "")
-    if not re.fullmatch(r"(?:\d+(?:\.\d{0,2})?|\.\d{1,2})", token):
+    elif len(token) > 1 and token[0] in "£€$" and token[1] in "-\u2212":
+        negative, token = True, token[0] + token[2:]
+    matched = re.fullmatch(
+        r"[£€$]?([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.([0-9]{1,2}))?",
+        token,
+    )
+    if matched is None:
         return None
-    whole, _, fractional = token.partition(".")
-    cents = int(whole or "0") * 100 + int(fractional.ljust(2, "0") or "0")
+    whole = matched.group(1).replace(",", "").lstrip("0") or "0"
+    if len(whole) > 14:
+        return None
+    cents = int(whole) * 100 + int((matched.group(2) or "").ljust(2, "0") or "0")
     if cents > 9_007_199_254_740_991 or (negative and cents == 0):
+        return None
+    replayed = float(cents) / 100.0 * 100.0
+    fraction, integral = math.modf(replayed)
+    if int(integral) + (1 if fraction >= 0.5 else 0) != cents:
         return None
     return -cents if negative else cents
 

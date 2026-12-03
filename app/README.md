@@ -1237,11 +1237,14 @@ the selected occurrence and file revisions as text. The image stays on the
 machine. Use `edit_copy_restore` with the exact parent PDF to undo the edit.
 
 **Fill a form** opens a saved interactive PDF on desktop or from the touch
-Tools menu. Choose a field on the page, enter a value or change a checkbox,
+Tools menu. Choose a field on the page, type a value, select a dropdown option or change a checkbox,
 then add it to the queue. You can change up to 24 distinct fields across pages.
 Review the old and new values together, open a before-and-after crop for any
 row, and save the whole set in one new interactive PDF. The app supports
-simple single-line printable ASCII fields and checkboxes with saved appearances. If any field is
+simple single-line printable ASCII fields, checkboxes with saved appearances,
+and single-selection dropdowns with a fixed list of supported options.
+When the printed label and stored value differ, the form shows both, as in
+**February (FEB)**. If any field is
 protected, grouped or unsupported, the app explains why it cannot fill that PDF.
 Encrypted, signed, scripted and private LedgerPDF review binders are excluded.
 
@@ -1250,8 +1253,9 @@ with `form_fill_preview`, and save a new PDF with `form_fill_apply`. Apply
 requires the source revision, field ID and preview ID. To fill several fields
 together, use `form_batch_preview` with the ordered changes, then
 `form_batch_apply` with those changes and the returned preview ID.
-Text values and checkbox
-states are visible to an authorized agent. Page images stay in the desktop app.
+For dropdowns, supply the listed option's `value`. The new PDF stores that
+value and displays its label. Authorized agents can read field values and
+dropdown choices. Page images stay in the desktop app.
 
 **Extract pages** creates a separate PDF from a saved ordinary document. Enter
 physical pages in output order, such as `5, 2-3`, then review their original

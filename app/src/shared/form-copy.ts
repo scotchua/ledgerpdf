@@ -5,8 +5,10 @@ export const FORM_TEXT_LIMIT = 256
 export interface FormCopyField {
   id: string
   label: string
-  kind: 'text' | 'checkbox'
+  kind: 'text' | 'checkbox' | 'choice'
   value: string | boolean
+  /** A dropdown's stored export values and labels printed in the PDF. */
+  options?: { value: string; label: string }[]
   /** Normalized top-left rectangle: x, y, width, height. */
   rect: [number, number, number, number]
 }
@@ -95,16 +97,26 @@ const rectSchema = z.tuple([z.number().finite(), z.number().finite(),
   z.number().finite(), z.number().finite()])
   .refine(([x, y, w, h]) => x >= 0 && y >= 0 && w > 0 && h > 0 &&
     x + w <= 1.00001 && y + h <= 1.00001)
-const fieldSchema = z.object({
-  id: fieldIdSchema, label: z.string().max(256), kind: z.enum(['text', 'checkbox']),
-  value: formValueSchema, rect: rectSchema
-}).refine(({ kind, value }) => (kind === 'text') === (typeof value === 'string'))
+const optionText = z.string().min(1).max(120).regex(/^[ -~]+$/).refine(text => !!text.trim())
+export const formChoiceOptionsSchema = z.array(z.object({ value: optionText, label: optionText })).min(1).max(100)
+  .refine(options => {
+    const values = new Set(options.map(option => option.value))
+    return values.size === options.length && new Set(options.map(option => option.label)).size === options.length &&
+      options.every(option => option.label === option.value || !values.has(option.label))
+  })
+export const formCopyFieldSchema = z.object({
+  id: fieldIdSchema, label: z.string().max(256), kind: z.enum(['text', 'checkbox', 'choice']),
+  value: formValueSchema, rect: rectSchema, options: formChoiceOptionsSchema.optional()
+}).refine(({ kind, value, options }) => {
+  if (kind === 'choice') return typeof value === 'string' && !!options && (value === '' || options.some(o => o.value === value))
+  return options === undefined && (kind === 'text') === (typeof value === 'string')
+})
 const baseSchema = z.object({
   source_sha256: shaSchema, page_count: pageCountSchema, page_index: pageIndexSchema
 }).refine(({ page_count, page_index }) => page_index < page_count)
 
 export const formCopyFieldsSchema = baseSchema.safeExtend({
-  fields: z.array(fieldSchema).max(500), field_count: z.number().int().min(0).max(500),
+  fields: z.array(formCopyFieldSchema).max(500), field_count: z.number().int().min(0).max(500),
   page_png: pngSchema.optional()
 }).refine(({ fields, field_count }) => fields.length === field_count &&
   new Set(fields.map(field => field.id)).size === fields.length)
@@ -131,10 +143,10 @@ export const formBatchPlanSchema = z.object({
 
 const batchResultChangeSchema = z.object({
   page_index: pageIndexSchema, field_id: fieldIdSchema,
-  label: z.string().max(256), kind: z.enum(['text', 'checkbox']),
+  label: z.string().max(256), kind: z.enum(['text', 'checkbox', 'choice']),
   rect: rectSchema, before: formValueSchema, after: formValueSchema
 }).refine(({ kind, before, after }) => typeof before === typeof after &&
-  (kind === 'text') === (typeof before === 'string'))
+  (kind !== 'checkbox') === (typeof before === 'string'))
 
 export const formBatchPreviewSchema = z.object({
   source_sha256: shaSchema, page_count: pageCountSchema,

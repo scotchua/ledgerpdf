@@ -37,6 +37,9 @@ c.acroForm.textfield(name='invoice_number', tooltip='Invoice number', x=220, y=6
 c.drawString(72, 584, 'Approved')
 c.acroForm.checkbox(name='approved', tooltip='Approved', x=220, y=575,
                     size=26, checked=False, borderWidth=1, forceBorder=True)
+c.acroForm.choice(name='period', tooltip='Reporting period', x=220, y=485,
+                  width=220, height=30, options=[('January', 'JAN'), ('February', 'FEB')],
+                  value='JAN', fieldFlags='combo')
 c.showPage()
 c.setFont('Helvetica', 14)
 c.drawString(72, 720, 'Second form page')
@@ -167,15 +170,31 @@ def check_packet(page, binder, source, output, touch=False):
     select_field(panel, 'Approved')
     panel.get_by_role('checkbox', name='New checkbox value').check()
     panel.get_by_role('button', name='Add to queue').click()
-    assert '3 of 24 fields queued' in panel.locator('.form-copy-queue-head').inner_text()
+    dropdown = select_field(panel, 'Reporting period')
+    assert 'January (JAN)' in dropdown.inner_text()
+    select = panel.get_by_role('combobox', name='Dropdown selection')
+    assert select.input_value() == 'JAN'
+    assert not touch or select.bounding_box()['height'] >= 44
+    if touch:
+        select.select_option(label='February (FEB)')
+    else:
+        select.focus()
+        select.press('f')
+    assert select.input_value() == 'FEB'
+    panel.get_by_role('button', name='Add to queue').click()
+    assert '4 of 24 fields queued' in panel.locator('.form-copy-queue-head').inner_text()
+    assert 'January (JAN) → February (FEB)' in panel.locator('.form-copy-queue-list').inner_text()
     if touch:
         for button in panel.locator('.form-copy-queue-row button').all():
             box = button.bounding_box()
             assert box and box['height'] >= 44, box
-    panel.get_by_role('button', name='Preview filled form (3 fields)').click()
+    panel.get_by_role('button', name='Preview filled form (4 fields)').click()
     preview = panel.get_by_role('region', name='Filled form preview')
     preview.wait_for(timeout=30000)
-    assert preview.locator('.form-copy-preview-list button').count() == 3
+    assert preview.locator('.form-copy-preview-list button').count() == 4
+    preview.get_by_role('button', name='4. Page 1 · Reporting period', exact=False).click()
+    preview.get_by_text('Inspecting page 1 · Reporting period', exact=False).wait_for(timeout=30000)
+    assert 'February (FEB)' in preview.locator('.form-copy-values').inner_text()
     preview.get_by_role('button', name='2. Page 2 · Reference', exact=False).click()
     preview.get_by_text('Inspecting page 2 · Reference', exact=False).wait_for(timeout=30000)
     assert preview.locator('.form-copy-images img').count() == 2
@@ -188,6 +207,9 @@ def check_packet(page, binder, source, output, touch=False):
     second_page = engine_fields(output, 1)['fields']
     assert next(f for f in first if f['label'] == 'Invoice number')['value'] == 'PACKET-26'
     assert next(f for f in first if f['label'] == 'Approved')['value'] is True
+    period = next(f for f in first if f['label'] == 'Reporting period')
+    assert period['kind'] == 'choice' and period['value'] == 'FEB'
+    assert period['options'] == [{'value': 'JAN', 'label': 'January'}, {'value': 'FEB', 'label': 'February'}]
     assert next(f for f in second_page if f['label'] == 'Reference')['value'] == 'REF-26'
     assert next(f for f in second_page if f['label'] == 'Control field')['value'] == 'HOLD'
     assert next(f for f in engine_fields(source, 0)['fields'] if f['label'] == 'Invoice number')['value'] == 'DRAFT'
