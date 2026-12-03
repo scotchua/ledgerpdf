@@ -171,7 +171,10 @@ final class PageLinksUITests: XCTestCase {
         let close = app.buttons["reader.links.close"]
         XCTAssertGreaterThanOrEqual(close.frame.height, 44)
         close.tap()
-        XCTAssertFalse(app.otherElements["reader.links.panel"].exists)
+        let dismissed = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "exists == false"),
+            object: app.otherElements["reader.links.panel"])
+        XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 5), .completed)
 
         app.buttons["reader.next"].tap()
         XCTAssertEqual(app.staticTexts["reader.position"].label, "Page 3 of 4")

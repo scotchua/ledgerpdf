@@ -2,6 +2,12 @@ import XCTest
 import UIKit
 
 final class PageLabelUITests: XCTestCase {
+    private func expectGone(_ element: XCUIElement) {
+        let dismissal = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "exists == false"), object: element)
+        XCTAssertEqual(XCTWaiter.wait(for: [dismissal], timeout: 5), .completed)
+    }
+
     private func launch(_ orientation: UIDeviceOrientation) -> XCUIApplication {
         XCUIDevice.shared.orientation = orientation
         let app = XCUIApplication()
@@ -110,7 +116,7 @@ final class PageLabelUITests: XCTestCase {
         app.buttons["reader.labels.row.2"].tap()
         XCTAssertEqual(app.staticTexts["reader.position"].label, "Page 3 of 4")
         XCTAssertTrue(app.staticTexts["reader.pageLabel"].label.contains("重複"))
-        XCTAssertFalse(app.otherElements["reader.labels.panel"].exists)
+        expectGone(app.otherElements["reader.labels.panel"])
         app.buttons["reader.back"].tap()
         XCTAssertEqual(app.staticTexts["reader.position"].label, "Page 1 of 4")
         XCTAssertLessThan(waitForRestoredCanvas(app, comparedWith: before), 48 * 48 / 5,
@@ -148,7 +154,7 @@ final class PageLabelUITests: XCTestCase {
         let close = app.buttons["reader.labels.close"]
         XCTAssertGreaterThanOrEqual(close.frame.height, 44)
         close.tap()
-        XCTAssertFalse(app.otherElements["reader.labels.panel"].exists)
+        expectGone(app.otherElements["reader.labels.panel"])
         let pageEntry = app.textFields["reader.pageEntry"]
         XCTAssertTrue(pageEntry.exists)
         let trailing = pageEntry.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5))

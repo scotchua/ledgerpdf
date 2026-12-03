@@ -2,6 +2,12 @@ import UIKit
 import XCTest
 
 final class NoteUITests: XCTestCase {
+    private func expectGone(_ element: XCUIElement) {
+        let dismissal = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "exists == false"), object: element)
+        XCTAssertEqual(XCTWaiter.wait(for: [dismissal], timeout: 5), .completed)
+    }
+
     private func attach(_ name: String) {
         let item = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         item.name = name
@@ -33,7 +39,7 @@ final class NoteUITests: XCTestCase {
         let cancel = app.buttons["reader.note.cancel"]
         XCTAssertGreaterThanOrEqual(cancel.frame.height, 44)
         cancel.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
-        XCTAssertFalse(app.textViews["reader.note.text"].exists)
+        expectGone(app.textViews["reader.note.text"])
 
         app.buttons["reader.note.arm"].tap()
         let placeVisibleCenter = app.buttons["reader.note.placeVisibleCenter"]
@@ -127,7 +133,7 @@ final class NoteUITests: XCTestCase {
         XCTAssertTrue(message.waitForExistence(timeout: 20), app.debugDescription)
         XCTAssertTrue(message.label.contains("Note copy saved"), message.label)
         XCTAssertEqual(position.label, "Page 2 of 3", "Saving must leave the original reader open")
-        XCTAssertFalse(app.textViews["reader.note.text"].exists)
+        expectGone(app.textViews["reader.note.text"])
     }
 
     func testProtectedDocumentRefusesNoteMode() throws {
@@ -140,7 +146,7 @@ final class NoteUITests: XCTestCase {
         let message = app.staticTexts["reader.message"]
         XCTAssertTrue(message.waitForExistence(timeout: 10), app.debugDescription)
         XCTAssertFalse(app.buttons["reader.note.pageTarget"].exists)
-        XCTAssertFalse(app.textViews["reader.note.text"].exists)
+        expectGone(app.textViews["reader.note.text"])
     }
 
     func testChangedOriginalRefusesSaveWithoutLosingDraft() throws {
