@@ -12,7 +12,8 @@ import type { SearchableCopyBackend, SearchableCopyPreview } from '../shared/sea
 import type { RedactionBatchArea, RedactionBatchPreview, RedactionCopyInfo, RedactionCopyPreview } from '../shared/redaction-copy'
 import type { BookmarkIndexPlan, BookmarkIndexPreview } from '../shared/bookmark-index'
 import type { ExceptionRegister, RegisterPreview } from '../shared/exception-register'
-import type { CompareSide, CompareSelection, ComparePageRequest, ComparePageResult } from '../shared/compare-pages'
+import type { CompareSide, CompareSelection, ComparePageRequest, ComparePageResult, CompareRangeRequest,
+  CompareRangeResult } from '../shared/compare-pages'
 
 /**
  * The entire surface the renderer gets. Everything is an explicit,
@@ -25,6 +26,7 @@ const api = {
 
   compareChoose: (side: CompareSide): Promise<CompareSelection | null> => ipcRenderer.invoke('comparePages:choose', side),
   comparePages: (request: ComparePageRequest): Promise<ComparePageResult> => ipcRenderer.invoke('comparePages:read', request),
+  compareRange: (request: CompareRangeRequest): Promise<CompareRangeResult> => ipcRenderer.invoke('comparePages:range', request),
 
   /** Open dialog; returns chosen paths (also authorizes them). PDFs or images. */
   openPdfs: (): Promise<string[]> => ipcRenderer.invoke('dialog:openPdfs'),

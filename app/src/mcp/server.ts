@@ -68,8 +68,9 @@ import { checkedIndexPreview, parseIndexPlan } from '../shared/bookmark-index'
 import { checkedRegisterPreview, parseRegister, registerDigest } from '../shared/exception-register'
 import { checkedWorkbook, publishWorkbook } from '../shared/exception-workbook-file'
 import { exceptionRegister } from '../renderer/src/exception-register'
-import { compareInfoSchema, comparePageNumberSchema, comparePagesSchema,
-  compareShaSchema, publicComparison, safeCompareError } from './compare-pages'
+import { compareInfoSchema, comparePageNumberSchema, comparePagesSchema, compareRangeSchema,
+  compareShaSchema, COMPARE_RANGE_LIMIT, publicComparison, publicRangeComparison,
+  safeCompareError } from './compare-pages'
 import { EXTRACT_MAX_SELECTED_PAGES, EXTRACT_MAX_SOURCE_PAGES, extractApplySchema,
   extractInfoSchema, extractPreviewSchema, physicalPageNumbersToIndices } from '../shared/extract-pages'
 import { cropApplySchema, cropInfoSchema, cropMarginsSchema, cropPageNumberSchema,
@@ -1997,6 +1998,54 @@ registerTool(
         throw new Error('PDF access changed while comparing. Try again.')
       }
       return text(JSON.stringify({ ok: true, result: publicComparison(checked) }, null, 2))
+    } catch (error) {
+      return fail(safeCompareError(error, 'mcp', 'pages'))
+    }
+  }
+)
+
+registerTool(
+  'compare_pdf_range',
+  {
+    title: 'Compare a short PDF page range',
+    description: 'Read-only positional overview of 1–8 same-numbered physical page positions in two approved regular PDFs. Page counts describe each whole PDF; totalPageCount describes the maximum positions covered by the two PDFs. Trailing pages appear as beforeOnly or afterOnly. No page alignment or reordering is inferred. Native PDF text is compared in displayed CropBox order, and textChanged is null when extraction is incomplete; scans can have no native text. Appearance is a sampled on-screen PDFium render on white, including visible form and annotation appearances, at up to 1200 pixels on the longer side. Transparency is separate. False change flags do not establish whole-file equality. No document text, paths, page images or base64 are returned.',
+    inputSchema: {
+      beforePath: z.string().min(1).max(4096).describe('Earlier PDF in an approved folder'),
+      afterPath: z.string().min(1).max(4096).describe('Later PDF in an approved folder'),
+      beforeSha256: compareShaSchema.describe('Current SHA-256 from compare_pdf_info for the earlier PDF'),
+      afterSha256: compareShaSchema.describe('Current SHA-256 from compare_pdf_info for the later PDF'),
+      startPageNumber: comparePageNumberSchema.describe('1-based physical page position to begin comparing'),
+      limit: z.number().int().min(1).max(COMPARE_RANGE_LIMIT).describe('Number of positions to return, 1–8')
+    }
+  },
+  async ({ beforePath, afterPath, beforeSha256, afterSha256, startPageNumber, limit }) => {
+    try {
+      const before = resolveComparablePdf(beforePath, 'reading the earlier comparison PDF')
+      const after = resolveComparablePdf(afterPath, 'reading the later comparison PDF')
+      const expectedBefore = beforeSha256.toLowerCase()
+      const expectedAfter = afterSha256.toLowerCase()
+      if (sha256FileSync(before.path) !== expectedBefore || sha256FileSync(after.path) !== expectedAfter) {
+        throw new Error('A comparison source changed. Run compare_pdf_info again.')
+      }
+      const res = await runEngine({ cmd: 'compare_pdf_range',
+        beforePath: before.path, afterPath: after.path,
+        beforeSha256: expectedBefore, afterSha256: expectedAfter,
+        startPage: startPageNumber - 1, limit })
+      if (!res.ok) throw new Error(res.error || '')
+      const checked = compareRangeSchema.parse(res.result)
+      const totalPositions = Math.max(checked.beforeCount, checked.afterCount)
+      if (checked.beforeSha256 !== expectedBefore || checked.afterSha256 !== expectedAfter ||
+          checked.startPage !== startPageNumber - 1 ||
+          checked.rows.length !== Math.min(limit, totalPositions - checked.startPage)) {
+        throw new Error('The comparison result did not match the selected PDF revisions and range.')
+      }
+      recheckComparablePdf(beforePath, before, expectedBefore, 'reading the earlier comparison PDF')
+      recheckComparablePdf(afterPath, after, expectedAfter, 'reading the later comparison PDF')
+      if (!sameComparablePdf(resolveComparablePdf(beforePath, 'reading the earlier comparison PDF'), before) ||
+          !sameComparablePdf(resolveComparablePdf(afterPath, 'reading the later comparison PDF'), after)) {
+        throw new Error('PDF access changed while comparing. Try again.')
+      }
+      return text(JSON.stringify({ ok: true, result: publicRangeComparison(checked) }, null, 2))
     } catch (error) {
       return fail(safeCompareError(error, 'mcp', 'pages'))
     }

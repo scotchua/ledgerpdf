@@ -121,6 +121,9 @@ def handle(command: dict) -> dict:
     if cmd == "compare_pdf_pages":
         from .compare_pages import compare_pdf_pages
         return {"ok": True, "result": compare_pdf_pages(command)}
+    if cmd == "compare_pdf_range":
+        from .compare_pages import compare_pdf_range
+        return {"ok": True, "result": compare_pdf_range(command)}
     if cmd == "image_copy_targets":
         from .image_copy import image_copy_targets
         return {"ok": True, "result": image_copy_targets(command)}
