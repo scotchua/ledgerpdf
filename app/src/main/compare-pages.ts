@@ -2,8 +2,8 @@ import { randomUUID } from 'node:crypto'
 import { realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { BrowserWindow, ipcMain, type Dialog, type IpcMainInvokeEvent, type OpenDialogOptions, type WebContents } from 'electron'
-import { compareDesktopSchema, compareInfoSchema, safeCompareError,
-  type ComparePageRequest, type CompareSelection, type CompareSide } from '../shared/compare-pages'
+import { COMPARE_RANGE_LIMIT, compareDesktopSchema, compareInfoSchema, compareRangeSchema, safeCompareError,
+  type ComparePageRequest, type CompareRangeRequest, type CompareSelection, type CompareSide } from '../shared/compare-pages'
 
 interface ChosenFile extends CompareSelection {
   chosen: string
@@ -83,15 +83,14 @@ export function registerComparePagesIpc({ assertTrusted, runEngine, dialog, hidd
     return selection
   })
 
-  ipcMain.handle('comparePages:read', async (event, request: ComparePageRequest) => {
+  async function readSelected<T>(event: IpcMainInvokeEvent, request: { beforeId: string; afterId: string },
+    compare: (before: ChosenFile, after: ChosenFile) => Promise<T>): Promise<T> {
     assertTrusted(event)
     const files = windows.get(event.sender)
     const before = files?.before
     const after = files?.after
     if (!before || !after || request?.beforeId !== before.sourceId || request.afterId !== after.sourceId)
       throw new Error('Choose both PDFs again before comparing.')
-    const beforePage = pageIndex(request.beforePage, before)
-    const afterPage = pageIndex(request.afterPage, after)
     async function checkFiles(earlier: ChosenFile, later: ChosenFile): Promise<void> {
       const selected = [earlier, later]
       const ids = await Promise.all(selected.map(file => identity(file.chosen)))
@@ -101,16 +100,48 @@ export function registerComparePagesIpc({ assertTrusted, runEngine, dialog, hidd
         throw new Error('The comparison file selection changed. Choose it again.')
     }
     await checkFiles(before, after)
-    const reply = await engine({ cmd: 'compare_pdf_pages', beforePath: before.canonical,
-      afterPath: after.canonical, beforeSha256: before.sha256, afterSha256: after.sha256,
-      beforePage, afterPage, includeImages: true }, 'pages')
+    const result = await compare(before, after)
     await checkFiles(before, after)
-    const checked = compareDesktopSchema.safeParse(reply)
-    if (!checked.success) throw new Error('The engine returned an incomplete page comparison.')
-    const result = checked.data
-    if (result.beforeSha256 !== before.sha256 || result.afterSha256 !== after.sha256 ||
-        result.beforePage !== beforePage || result.afterPage !== afterPage)
-      throw new Error('The comparison does not match the selected revisions and pages.')
     return result
-  })
+  }
+
+  ipcMain.handle('comparePages:read', (event, request: ComparePageRequest) =>
+    readSelected(event, request, async (before, after) => {
+      const beforePage = pageIndex(request.beforePage, before)
+      const afterPage = pageIndex(request.afterPage, after)
+      const reply = await engine({ cmd: 'compare_pdf_pages', beforePath: before.canonical,
+        afterPath: after.canonical, beforeSha256: before.sha256, afterSha256: after.sha256,
+        beforePage, afterPage, includeImages: true }, 'pages')
+      const checked = compareDesktopSchema.safeParse(reply)
+      if (!checked.success) throw new Error('The engine returned an incomplete page comparison.')
+      const result = checked.data
+      if (result.beforeSha256 !== before.sha256 || result.afterSha256 !== after.sha256 ||
+          result.beforePage !== beforePage || result.afterPage !== afterPage)
+        throw new Error('The comparison does not match the selected revisions and pages.')
+      return result
+    }))
+
+  ipcMain.handle('comparePages:range', (event, request: CompareRangeRequest) =>
+    readSelected(event, request, async (before, after) => {
+      const { startPage, limit } = request
+      const total = Math.max(before.pageCount, after.pageCount)
+      if (!Number.isSafeInteger(startPage) || startPage < 0 || startPage >= total ||
+          !Number.isSafeInteger(limit) || limit < 1 || limit > COMPARE_RANGE_LIMIT)
+        throw new Error('Choose a valid comparison page range.')
+      const reply = await engine({ cmd: 'compare_pdf_range', beforePath: before.canonical, afterPath: after.canonical,
+        beforeSha256: before.sha256, afterSha256: after.sha256, startPage, limit }, 'pages')
+      const parsed = compareRangeSchema.safeParse(reply)
+      if (!parsed.success) throw new Error('Could not verify the comparison overview.')
+      const result = parsed.data
+      if (result.beforeSha256 !== before.sha256 || result.afterSha256 !== after.sha256 ||
+          result.beforeCount !== before.pageCount || result.afterCount !== after.pageCount ||
+          result.startPage !== startPage || result.rows.length !== Math.min(limit, total - startPage))
+        throw new Error('The overview does not match the selected revisions and range.')
+      if (hiddenDevTest) {
+        const delay = Number(process.env.WPT_DEV_COMPARE_RANGE_DELAY_MS)
+        if (Number.isInteger(delay) && delay > 0 && delay <= 5000)
+          await new Promise(resolve => setTimeout(resolve, delay))
+      }
+      return result
+    }))
 }

@@ -19,6 +19,34 @@ export interface ComparePageRequest {
 
 export const compareShaSchema = z.string().regex(/^[a-f0-9]{64}$/i)
 export const comparePageNumberSchema = z.number().int().min(1).max(1_000_000)
+export const COMPARE_RANGE_LIMIT = 8
+export interface CompareRangeRequest {
+  beforeId: string
+  afterId: string
+  startPage: number
+  limit: number
+}
+const physicalIndex = z.number().int().min(0).max(999_999)
+const pageCount = z.number().int().min(1).max(1_000_000)
+const rangeRow = z.discriminatedUnion('kind', [
+  z.object({ page: physicalIndex, kind: z.literal('pair'), appearanceChanged: z.boolean(),
+    transparencyChanged: z.boolean(), geometryChanged: z.boolean(), textChanged: z.boolean().nullable(),
+    textTruncated: z.boolean() }),
+  z.object({ page: physicalIndex, kind: z.literal('beforeOnly') }),
+  z.object({ page: physicalIndex, kind: z.literal('afterOnly') }),
+  z.object({ page: physicalIndex, kind: z.literal('unavailable') })
+])
+export const compareRangeSchema = z.object({
+  beforeSha256: compareShaSchema, afterSha256: compareShaSchema, beforeCount: pageCount, afterCount: pageCount,
+  startPage: physicalIndex, rows: z.array(rangeRow).min(1).max(COMPARE_RANGE_LIMIT)
+}).refine(range => range.rows.every((row, i) => {
+  if (row.page !== range.startPage + i || row.page >= Math.max(range.beforeCount, range.afterCount)) return false
+  if (row.page >= range.beforeCount) return row.kind === 'afterOnly'
+  if (row.page >= range.afterCount) return row.kind === 'beforeOnly'
+  return row.kind === 'pair' || row.kind === 'unavailable'
+}))
+export type CompareRangeResult = z.infer<typeof compareRangeSchema>
+export type CompareRangeRow = CompareRangeResult['rows'][number]
 
 export const compareInfoSchema = z.object({
   sha256: compareShaSchema,

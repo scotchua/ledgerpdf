@@ -33,6 +33,30 @@ MAX_REGIONS = 64
 MAX_IMAGE_BYTES = 1_500_000
 
 
+class _PageUnavailable(ValueError):
+    """Only documented failures of one selected page may become a row."""
+
+
+_PAGE_ERROR_MESSAGES = (
+    "The selected page has no valid MediaBox.",
+    "The selected page has no valid CropBox.",
+    "The selected page has an invalid page tree.",
+    "The selected page has unsupported geometry.",
+    "PDF readers disagree about the selected page geometry.",
+    "The selected page cannot be rendered within the comparison limit.",
+    "The selected page has inconsistent visible geometry.",
+    "The selected form appearance cannot be compared reliably.",
+    "The selected page exceeded the bounded comparison frame.",
+)
+
+
+def _page_failure(exc: Exception) -> None:
+    if isinstance(exc, (pikepdf.PdfError, pdfium.PdfiumError)) or \
+            isinstance(exc, ValueError) and str(exc) in _PAGE_ERROR_MESSAGES:
+        raise _PageUnavailable(str(exc)) from exc
+    raise exc
+
+
 def _snapshot(value: str) -> tuple[bytes, str]:
     return read_pdf_snapshot(value, operation="Page comparison")
 
@@ -398,3 +422,83 @@ def compare_pdf_pages(command: dict) -> dict:
             _snapshot(command["afterPath"])[1] != after_hash):
         raise ValueError("A selected PDF changed during comparison. Select it again.")
     return result
+
+
+def _range_pair(before: bytes, after: bytes, before_pdf, after_pdf,
+                before_count: int, after_count: int, index: int) -> dict:
+    """The existing single-page comparison's scalar semantics, without output crops."""
+    try:
+        before_geometry, before_geom = _geometry(before_pdf.pages[index])
+        after_geometry, after_geom = _geometry(after_pdf.pages[index])
+        _verify_pdfium(before, before_count, index, before_geometry, before_geom)
+        _verify_pdfium(after, after_count, index, after_geometry, after_geom)
+        before_lines, _, before_truncated = _native_lines(before, index, before_geom)
+        after_lines, _, after_truncated = _native_lines(after, index, after_geom)
+    except (ValueError, pikepdf.PdfError, pdfium.PdfiumError) as exc:
+        _page_failure(exc)
+    before_size = tuple(value * before_geometry[3] for value in before_geom.display_size)
+    after_size = tuple(value * after_geometry[3] for value in after_geom.display_size)
+    max_width = max(before_size[0], after_size[0])
+    max_height = max(before_size[1], after_size[1])
+    if not all(math.isfinite(value) and 0 < value <= 20_000 for value in (max_width, max_height)):
+        raise _PageUnavailable("The selected page cannot be rendered within the comparison limit.")
+    scale = (MAX_SIDE - 1) / max(max_width, max_height)
+    try:
+        first = _render(before, index, scale, before_geom, before_geometry[3])
+        second = _render(after, index, scale, after_geom, after_geometry[3])
+        size = (max(first.width, second.width), max(first.height, second.height))
+        first, second = _pad(first, size), _pad(second, size)
+    except (ValueError, pikepdf.PdfError, pdfium.PdfiumError) as exc:
+        _page_failure(exc)
+    return {"page": index, "kind": "pair",
+            "appearanceChanged": _difference(first, second).getbbox() is not None,
+            "transparencyChanged": ImageChops.difference(first.getchannel("A"),
+                                                           second.getchannel("A")).getbbox() is not None,
+            "geometryChanged": before_geometry != after_geometry,
+            "textChanged": before_lines != after_lines if not (before_truncated or after_truncated) else None,
+            "textTruncated": before_truncated or after_truncated}
+
+
+def compare_pdf_range(command: dict) -> dict:
+    """Compare up to eight same-numbered physical pages from two pinned PDFs.
+
+    This is a positional overview, not a page alignment or unchanged-file
+    verdict. A single unsupported page is explicitly unavailable; invalid or
+    changed source PDFs fail the entire request.
+    """
+    before, before_hash = _snapshot(command["beforePath"])
+    after, after_hash = _snapshot(command["afterPath"])
+    if before_hash != command.get("beforeSha256") or after_hash != command.get("afterSha256"):
+        raise ValueError("A selected PDF changed. Inspect both files again before comparing.")
+    limit = command.get("limit")
+    start = command.get("startPage")
+    if type(limit) is not int or not 1 <= limit <= 8:
+        raise ValueError("Choose a comparison limit from 1 to 8 pages.")
+    rows = []
+    with _open_pdf(before) as before_pdf, _open_pdf(after) as after_pdf:
+        before_count, after_count = len(before_pdf.pages), len(after_pdf.pages)
+        count = max(before_count, after_count)
+        if type(start) is not int or not 0 <= start < count:
+            raise ValueError("Choose an existing startPage (0-based physical page index).")
+        # A malformed whole document must not be reported as a set of
+        # unavailable pages. Each reader must first accept the full page tree.
+        with pdfium.PdfDocument(before) as before_view, pdfium.PdfDocument(after) as after_view:
+            if len(before_view) != before_count or len(after_view) != after_count:
+                raise ValueError("PDF readers disagree about a selected PDF's page count.")
+        for index in range(start, min(start + limit, count)):
+            if index >= before_count:
+                rows.append({"page": index, "kind": "afterOnly"})
+            elif index >= after_count:
+                rows.append({"page": index, "kind": "beforeOnly"})
+            else:
+                try:
+                    rows.append(_range_pair(before, after, before_pdf, after_pdf,
+                                            before_count, after_count, index))
+                except _PageUnavailable:
+                    rows.append({"page": index, "kind": "unavailable"})
+    if (_snapshot(command["beforePath"])[1] != before_hash or
+            _snapshot(command["afterPath"])[1] != after_hash):
+        raise ValueError("A selected PDF changed during comparison. Select it again.")
+    return {"beforeSha256": before_hash, "afterSha256": after_hash,
+            "beforeCount": before_count, "afterCount": after_count,
+            "startPage": start, "rows": rows}

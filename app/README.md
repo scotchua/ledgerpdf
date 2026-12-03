@@ -1337,6 +1337,18 @@ the native text layer, page geometry and sampled appearance. A scan with
 no native text can still be compared visually. Select **Compare pages** in
 LedgerPDF to see the two page images and a difference view.
 
+The document comparison overview checks corresponding physical positions.
+A page inserted in the middle can shift every later pair. Open a paired row
+to inspect the two page images or choose different page numbers manually.
+A remaining page in the longer PDF is shown as present only on that side.
+The overview reports how many positions it checked. Each comparison uses the
+selected PDF revisions, and small appearance changes can fall below its
+sampling resolution. An incomplete native-text check is marked separately.
+Agents can use `compare_pdf_range` with both revisions, a one-based
+`startPageNumber` and a limit of up to eight positions per call. The range
+response contains counts and change flags. It can be used without returning
+PDF text or images.
+
 Page ids (`pg_*`) are permanent and are how binder tools refer to pages, so an
 agent reads them once from `binder_status` and they stay valid across reordering.
 

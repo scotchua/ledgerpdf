@@ -1,7 +1,12 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { escapeCompareBidi, type ComparePageResult, type CompareSelection,
-  type CompareSide } from '../../../shared/compare-pages'
+  type CompareSide, type CompareRangeRow, COMPARE_RANGE_LIMIT } from '../../../shared/compare-pages'
+import { CompareDocumentOverview, type DocumentOverview } from './CompareDocumentOverview'
+import { overviewCategory, overviewFlags } from './compare-document-categories'
+
+type CompareView = 'pair' | 'overview' | 'range-detail'
+const OVERVIEW_WINDOW_LIMIT = 200
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : 'These pages could not be compared. Choose the PDFs again.'
@@ -20,6 +25,9 @@ export function ComparePagesWorkspace({ onClose }: { onClose: () => void }): Rea
   const dialog = useRef<HTMLElement>(null)
   const closeRef = useRef<() => void>(() => {})
   const beforeButton = useRef<HTMLButtonElement>(null)
+  const detailBackButton = useRef<HTMLButtonElement>(null)
+  const returnPosition = useRef<number | null>(null)
+  const overviewRunInFlight = useRef(false)
   const generation = useRef(0)
   const [before, setBefore] = useState<CompareSelection | null>(null)
   const [after, setAfter] = useState<CompareSelection | null>(null)
@@ -32,6 +40,21 @@ export function ComparePagesWorkspace({ onClose }: { onClose: () => void }): Rea
   const [result, setResult] = useState<ComparePageResult | null>(null)
   const [diffOpen, setDiffOpen] = useState(false)
   const [error, setError] = useState('')
+  const [view, setView] = useState<CompareView>('pair')
+  const [overview, setOverview] = useState<DocumentOverview | null>(null)
+  const [overviewBusy, setOverviewBusy] = useState(false)
+  const [overviewError, setOverviewError] = useState('')
+  const [overviewStartDraft, setOverviewStartDraft] = useState('1')
+  const [detailRow, setDetailRow] = useState<CompareRangeRow | null>(null)
+
+  useLayoutEffect(() => {
+    if (view === 'range-detail') detailBackButton.current?.focus()
+    else if (view === 'overview' && returnPosition.current !== null) {
+      const position = returnPosition.current
+      returnPosition.current = null
+      dialog.current?.querySelector<HTMLButtonElement>(`[data-compare-position="${position}"]`)?.focus()
+    }
+  }, [view])
 
   useLayoutEffect(() => {
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null
@@ -67,7 +90,7 @@ export function ComparePagesWorkspace({ onClose }: { onClose: () => void }): Rea
     if (dialog.current && (!dialog.current.contains(active) ||
         (active instanceof HTMLButtonElement && active.disabled)))
       dialog.current.focus()
-  }, [choosing, comparing, result])
+  }, [choosing, comparing, result, overviewBusy, view, overview])
 
   const invalidate = (): void => {
     ++generation.current
@@ -77,8 +100,18 @@ export function ComparePagesWorkspace({ onClose }: { onClose: () => void }): Rea
     setError('')
   }
 
+  const discardOverview = (): void => {
+    ++generation.current
+    overviewRunInFlight.current = false
+    setOverviewBusy(false)
+    setOverview(null)
+    setOverviewError('')
+    setDetailRow(null)
+  }
+
   const close = (): void => {
     ++generation.current
+    overviewRunInFlight.current = false
     onClose()
   }
   closeRef.current = close
@@ -86,6 +119,8 @@ export function ComparePagesWorkspace({ onClose }: { onClose: () => void }): Rea
   const choose = async (side: CompareSide): Promise<void> => {
     if (choosing) return
     invalidate()
+    discardOverview()
+    if (view === 'range-detail') setView('overview')
     const run = ++generation.current
     setChoosing(side)
     try {
@@ -104,6 +139,7 @@ export function ComparePagesWorkspace({ onClose }: { onClose: () => void }): Rea
     const selected = side === 'before' ? before : after
     if (!selected || value < 0 || value >= selected.pageCount) return
     invalidate()
+    setDetailRow(null)
     if (side === 'before') { setBeforePage(value); setBeforeDraft(String(value + 1)) }
     else { setAfterPage(value); setAfterDraft(String(value + 1)) }
   }
@@ -121,14 +157,8 @@ export function ComparePagesWorkspace({ onClose }: { onClose: () => void }): Rea
     setPage(side, parsed)
   }
 
-  const compare = async (): Promise<void> => {
+  const comparePair = async (requestedBefore: number, requestedAfter: number): Promise<void> => {
     if (!before || !after || choosing || comparing) return
-    const requestedBefore = pageNumber(beforeDraft, before.pageCount)
-    const requestedAfter = pageNumber(afterDraft, after.pageCount)
-    if (requestedBefore === null || requestedAfter === null) {
-      setError('Choose an existing physical page number in each PDF.')
-      return
-    }
     const request = { beforeId: before.sourceId, afterId: after.sourceId,
       beforePage: requestedBefore, afterPage: requestedAfter }
     setBeforePage(requestedBefore)
@@ -151,6 +181,118 @@ export function ComparePagesWorkspace({ onClose }: { onClose: () => void }): Rea
     } finally {
       if (run === generation.current) setComparing(false)
     }
+  }
+
+  const compare = async (): Promise<void> => {
+    if (!before || !after) return
+    const requestedBefore = pageNumber(beforeDraft, before.pageCount)
+    const requestedAfter = pageNumber(afterDraft, after.pageCount)
+    if (requestedBefore === null || requestedAfter === null) {
+      setError('Choose an existing physical page number in each PDF.')
+      return
+    }
+    setDetailRow(null)
+    await comparePair(requestedBefore, requestedAfter)
+  }
+
+  const switchView = (next: CompareView): void => {
+    ++generation.current
+    overviewRunInFlight.current = false
+    setComparing(false)
+    if (overviewBusy) setOverview((current) => current ? { ...current, stopped: true } : null)
+    setOverviewBusy(false)
+    setResult(null)
+    setDiffOpen(false)
+    setError('')
+    setOverviewError('')
+    setDetailRow(null)
+    setView(next)
+  }
+
+  const loadOverview = async (start: number, existing: DocumentOverview | null): Promise<void> => {
+    if (!before || !after || choosing || overviewRunInFlight.current) return
+    const total = Math.max(before.pageCount, after.pageCount)
+    const base: DocumentOverview = existing ?? { start, rows: [], beforeSha256: before.sha256,
+      afterSha256: after.sha256, beforeCount: before.pageCount, afterCount: after.pageCount, stopped: false }
+    const windowEnd = Math.min(total, base.start + OVERVIEW_WINDOW_LIMIT)
+    if (base.start + base.rows.length >= windowEnd) return
+    overviewRunInFlight.current = true
+    const run = ++generation.current
+    setResult(null)
+    setComparing(false)
+    setOverview({ ...base, stopped: false })
+    setOverviewBusy(true)
+    setOverviewError('')
+    try {
+      let completed = [...base.rows]
+      while (base.start + completed.length < windowEnd) {
+        if (run !== generation.current) return
+        const next = base.start + completed.length
+        const limit = Math.min(COMPARE_RANGE_LIMIT, windowEnd - next)
+        const reply = await window.wpt.compareRange({ beforeId: before.sourceId, afterId: after.sourceId,
+          startPage: next, limit })
+        if (run !== generation.current) return
+        if (reply.beforeSha256 !== before.sha256 || reply.afterSha256 !== after.sha256 ||
+            reply.beforeCount !== before.pageCount || reply.afterCount !== after.pageCount ||
+            reply.startPage !== next || reply.rows.length !== limit ||
+            reply.rows.some((row, i) => row.page !== next + i))
+          throw new Error('The selected PDFs changed during this overview. Choose both PDFs again.')
+        completed = [...completed, ...reply.rows]
+        setOverview({ ...base, rows: completed, stopped: false })
+      }
+    } catch (reason) {
+      if (run === generation.current) {
+        setOverview(null)
+        setOverviewError(`Prior overview rows were withdrawn because this batch could not be verified. ${errorMessage(reason)} Start the overview again to retry.`)
+      }
+    } finally {
+      if (run === generation.current) {
+        overviewRunInFlight.current = false
+        setOverviewBusy(false)
+      }
+    }
+  }
+
+  const startOverview = (): void => {
+    if (!before || !after) return
+    const total = Math.max(before.pageCount, after.pageCount)
+    const parsed = pageNumber(overviewStartDraft, total)
+    if (parsed === null) {
+      setOverviewError(`Choose a physical position from 1 to ${total}.`)
+      return
+    }
+    void loadOverview(parsed, null)
+  }
+
+  const stopOverview = (): void => {
+    ++generation.current
+    overviewRunInFlight.current = false
+    setOverviewBusy(false)
+    setOverview((current) => current ? { ...current, stopped: true } : null)
+  }
+
+  const openOverviewRow = (row: CompareRangeRow): void => {
+    if (overviewRunInFlight.current) return
+    ++generation.current
+    if (overviewBusy) setOverview((current) => current ? { ...current, stopped: true } : null)
+    setOverviewBusy(false)
+    setDetailRow(row)
+    setView('range-detail')
+    setResult(null)
+    setDiffOpen(false)
+    setError('')
+    if (row.kind === 'pair') void comparePair(row.page, row.page)
+  }
+
+  const returnToOverview = (): void => {
+    ++generation.current
+    setComparing(false)
+    setResult(null)
+    setDiffOpen(false)
+    setError('')
+    returnPosition.current = detailRow?.page ?? null
+    setDetailRow(null)
+    setView('overview')
   }
 
   const trapKeys = (event: React.KeyboardEvent): void => {
@@ -200,29 +342,61 @@ export function ComparePagesWorkspace({ onClose }: { onClose: () => void }): Rea
     <section ref={dialog} className="compare-workspace" role="dialog" aria-modal="true" aria-label="Compare PDF pages" tabIndex={-1}
       onKeyDown={trapKeys}>
       <header className="compare-head">
-        <div><h2>Compare pages</h2><p>Select two saved PDFs and the physical page in each. The open binder stays unchanged.</p></div>
+        <div><h2>Compare pages</h2><p>{view === 'pair'
+          ? 'Select two saved PDFs and the physical page in each. The open binder stays unchanged.'
+          : 'Select two saved PDFs to compare physical positions. The open binder stays unchanged.'}</p></div>
         <button type="button" aria-label="Close Compare pages" onClick={close}>Close</button>
       </header>
+      <div className="compare-modes" aria-label="Comparison view">
+        <button type="button" aria-pressed={view === 'pair'} onClick={() => switchView('pair')}>Page pair</button>
+        <button type="button" aria-pressed={view !== 'pair'} onClick={() => switchView('overview')}>
+          Document overview</button>
+      </div>
       <div className="compare-choices">
         <section aria-label="Before PDF">
           <div className="compare-file"><button ref={beforeButton} type="button" disabled={!!choosing}
             onClick={() => void choose('before')}>Choose before PDF…</button>
             <strong><bdi dir="auto">{before ? escapeCompareBidi(before.name) : 'No PDF selected'}</bdi></strong></div>
-          {pageControl('before', before, beforePage, beforeDraft)}
+          {view === 'pair' && pageControl('before', before, beforePage, beforeDraft)}
         </section>
         <section aria-label="After PDF">
           <div className="compare-file"><button type="button" disabled={!!choosing}
             onClick={() => void choose('after')}>Choose after PDF…</button>
             <strong><bdi dir="auto">{after ? escapeCompareBidi(after.name) : 'No PDF selected'}</bdi></strong></div>
-          {pageControl('after', after, afterPage, afterDraft)}
+          {view === 'pair' && pageControl('after', after, afterPage, afterDraft)}
         </section>
       </div>
-      <div className="compare-command">
+      {view === 'pair' && <div className="compare-command">
         <span>{before && after ? before.sha256 === after.sha256 ? 'Same PDF revision selected' : 'Different PDF revisions selected'
           : 'Choose both PDFs to compare pages.'}</span>
         <button type="button" className="compare-primary primary" disabled={!before || !after || !!choosing || comparing}
           onClick={() => void compare()}>{comparing ? 'Comparing…' : 'Compare selected pages'}</button>
-      </div>
+      </div>}
+      {view === 'overview' && before && after && <CompareDocumentOverview before={before} after={after}
+        overview={overview} startDraft={overviewStartDraft} onStartDraft={(value) => {
+          if (value !== overviewStartDraft) { discardOverview(); setOverviewStartDraft(value) }
+        }}
+        busy={overviewBusy} error={overviewError} onStart={startOverview}
+        onResume={() => { if (overview) void loadOverview(overview.start, overview) }}
+        onNextWindow={() => {
+          if (!overview) return
+          const start = overview.start + OVERVIEW_WINDOW_LIMIT
+          setOverviewStartDraft(String(start + 1))
+          void loadOverview(start, null)
+        }}
+        onStop={stopOverview} onDiscard={discardOverview} onRow={openOverviewRow} />}
+      {view === 'overview' && (!before || !after) &&
+        <p className="compare-limits">Choose both saved PDFs to start a document overview.</p>}
+      {view === 'range-detail' && detailRow && <div className="compare-range-detail-head">
+        <button ref={detailBackButton} type="button" onClick={returnToOverview}>Back to document overview</button>
+        <div><h3>Physical position {detailRow.page + 1}: {overviewCategory(detailRow)}</h3>
+          <p>{detailRow.kind === 'pair' ?
+            `${overviewFlags(detailRow).join(' · ') || 'No sampled change found'}. The page-pair detail follows.` :
+            detailRow.kind === 'beforeOnly' ? 'Only the Before PDF has a page at this position.' :
+            detailRow.kind === 'afterOnly' ? 'Only the After PDF has a page at this position.' :
+            'The two pages could not be compared at this position; no clean result was recorded.'}</p></div>
+      </div>}
+      {view === 'range-detail' && comparing && <p role="status">Loading this page pair…</p>}
       {error && <p className="compare-error" role="alert">{error}</p>}
       {result && before && after && <div className="compare-result">
         <div className="compare-findings" role="status">
