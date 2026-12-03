@@ -9,7 +9,7 @@ import {
 } from './stamp-library'
 
 export async function readStampLibraryFile(filePath: string): Promise<StampLibrary> {
-  const handle = await open(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+  const handle = await open(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0))
   try {
     const stats = await handle.stat()
     if (!stats.isFile() || stats.size > STAMP_LIBRARY_MAX_BYTES) {
