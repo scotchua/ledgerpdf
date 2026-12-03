@@ -42,6 +42,9 @@ c.setFont('Helvetica', 14)
 c.drawString(72, 720, 'Second form page')
 c.acroForm.textfield(name='reference', tooltip='Reference', x=220, y=647,
                      width=220, height=30, value='SECOND', borderWidth=1, forceBorder=True)
+c.drawString(72, 584, 'Control field')
+c.acroForm.textfield(name='control', tooltip='Control field', x=220, y=566,
+                     width=220, height=30, value='HOLD', borderWidth=1, forceBorder=True)
 c.save()
 plain = Canvas(sys.argv[2], pagesize=(612, 792))
 plain.drawString(72, 720, 'Open binder remains untouched')
@@ -143,6 +146,53 @@ def check_touch(page, binder, source, output):
     assert next(f for f in new['fields'] if f['label'] == 'Approved')['value'] is True
 
 
+def check_packet(page, binder, source, output, touch=False):
+    if touch:
+        page.set_viewport_size({'width': 768, 'height': 1024})
+    binder_hash, source_hash = digest(binder), digest(source)
+    panel = open_workspace(page, touch=touch)
+    select_field(panel, 'Invoice number')
+    panel.get_by_role('textbox', name='New text').fill('PACKET-26')
+    panel.get_by_role('button', name='Next page').click()
+    assert 'Unqueued change' in panel.locator('.form-copy-pending').inner_text()
+    assert 'page 1' in panel.locator('.form-copy-detail h3').first.inner_text()
+    panel.get_by_role('button', name='Add to queue').click()
+    panel.get_by_role('button', name='Next page').click()
+    panel.locator('.form-copy-field-list button').filter(has_text='Reference').wait_for(timeout=30000)
+    select_field(panel, 'Reference')
+    panel.get_by_role('textbox', name='New text').fill('REF-26')
+    panel.get_by_role('button', name='Add to queue').click()
+    panel.get_by_role('button', name='Previous page').click()
+    panel.locator('.form-copy-field-list button').filter(has_text='Approved').wait_for(timeout=30000)
+    select_field(panel, 'Approved')
+    panel.get_by_role('checkbox', name='New checkbox value').check()
+    panel.get_by_role('button', name='Add to queue').click()
+    assert '3 of 24 fields queued' in panel.locator('.form-copy-queue-head').inner_text()
+    if touch:
+        for button in panel.locator('.form-copy-queue-row button').all():
+            box = button.bounding_box()
+            assert box and box['height'] >= 44, box
+    panel.get_by_role('button', name='Preview filled form (3 fields)').click()
+    preview = panel.get_by_role('region', name='Filled form preview')
+    preview.wait_for(timeout=30000)
+    assert preview.locator('.form-copy-preview-list button').count() == 3
+    preview.get_by_role('button', name='2. Page 2 · Reference', exact=False).click()
+    preview.get_by_text('Inspecting page 2 · Reference', exact=False).wait_for(timeout=30000)
+    assert preview.locator('.form-copy-images img').count() == 2
+    SHOTS.mkdir(parents=True, exist_ok=True)
+    page.screenshot(path=str(SHOTS / ('touch-packet-preview.png' if touch else 'desktop-packet-preview.png')))
+    preview.get_by_role('button', name='Save filled copy…').click()
+    panel.get_by_text('Filled form copy saved').wait_for(timeout=30000)
+    assert output.exists() and digest(source) == source_hash and digest(binder) == binder_hash
+    first = engine_fields(output, 0)['fields']
+    second_page = engine_fields(output, 1)['fields']
+    assert next(f for f in first if f['label'] == 'Invoice number')['value'] == 'PACKET-26'
+    assert next(f for f in first if f['label'] == 'Approved')['value'] is True
+    assert next(f for f in second_page if f['label'] == 'Reference')['value'] == 'REF-26'
+    assert next(f for f in second_page if f['label'] == 'Control field')['value'] == 'HOLD'
+    assert next(f for f in engine_fields(source, 0)['fields'] if f['label'] == 'Invoice number')['value'] == 'DRAFT'
+
+
 def check_changed_source(page, source, output):
     panel = open_workspace(page)
     select_field(panel, 'Invoice number')
@@ -183,6 +233,16 @@ def main():
             'WPT_DEV_FORM_COPY_SOURCE': str(source), 'WPT_DEV_FORM_COPY_SAVE': str(root / 'checkbox-filled.pdf')
         }) as page:
             check_touch(page, binder, source, root / 'checkbox-filled.pdf')
+        with hidden_electron(APP, None, root / 'profile-packet-desktop', {
+            'WPT_DEV_OPEN': str(binder),
+            'WPT_DEV_FORM_COPY_SOURCE': str(source), 'WPT_DEV_FORM_COPY_SAVE': str(root / 'packet-filled.pdf')
+        }) as page:
+            check_packet(page, binder, source, root / 'packet-filled.pdf')
+        with hidden_electron(APP, None, root / 'profile-packet-touch', {
+            'WPT_DEV_OPEN': str(binder),
+            'WPT_DEV_FORM_COPY_SOURCE': str(source), 'WPT_DEV_FORM_COPY_SAVE': str(root / 'packet-touch-filled.pdf')
+        }) as page:
+            check_packet(page, binder, source, root / 'packet-touch-filled.pdf', touch=True)
         stale = root / 'stale-source.pdf'
         shutil.copyfile(source, stale)
         with hidden_electron(APP, None, root / 'profile-stale', {
@@ -203,7 +263,7 @@ with pikepdf.open(sys.argv[1]) as source:
             'WPT_DEV_FORM_COPY_SAVE': str(root / 'protected-refused.pdf')
         }) as page:
             check_protected(page, root / 'protected-refused.pdf')
-    print(f'PASS form copy desktop/touch/text/checkbox/stale/protected; screenshots {SHOTS}')
+    print(f'PASS form packet desktop/touch/two-page queue, single-field, stale/protected; screenshots {SHOTS}')
 
 
 if __name__ == '__main__':

@@ -50,6 +50,38 @@ export interface FormCopySaved {
   outputSha256: string
 }
 
+export interface FormBatchChange {
+  page_index: number
+  field_id: string
+  value: string | boolean
+}
+
+export interface FormBatchPlan {
+  source_sha256: string
+  changes: FormBatchChange[]
+  preview_field_id?: string
+}
+
+export interface FormBatchResultChange {
+  page_index: number
+  field_id: string
+  label: string
+  kind: FormCopyField['kind']
+  rect: FormCopyField['rect']
+  before: string | boolean
+  after: string | boolean
+}
+
+export interface FormBatchPreview {
+  source_sha256: string
+  page_count: number
+  preview_id: string
+  changes: FormBatchResultChange[]
+  preview_field_id?: string
+  before_png?: string
+  after_png?: string
+}
+
 // Main must whitelist native replies before they cross contextBridge. Keep
 // render bytes bounded even if a future engine response accidentally expands.
 const shaSchema = z.string().regex(/^[0-9a-f]{64}$/)
@@ -84,5 +116,34 @@ export const formCopyPreviewSchema = baseSchema.safeExtend({
 }).refine(({ before, after }) => typeof before === typeof after)
 
 export const formCopyApplySchema = formCopyPreviewSchema.safeExtend({
+  output_path: z.string().min(1), output_sha256: shaSchema
+})
+
+const batchChangeSchema = z.object({
+  page_index: pageIndexSchema, field_id: fieldIdSchema, value: formValueSchema
+})
+
+export const formBatchPlanSchema = z.object({
+  source_sha256: shaSchema, changes: z.array(batchChangeSchema).min(1).max(24),
+  preview_field_id: fieldIdSchema.optional()
+}).refine(({ changes }) => new Set(changes.map(change =>
+  `${change.page_index}:${change.field_id}`)).size === changes.length)
+
+const batchResultChangeSchema = z.object({
+  page_index: pageIndexSchema, field_id: fieldIdSchema,
+  label: z.string().max(256), kind: z.enum(['text', 'checkbox']),
+  rect: rectSchema, before: formValueSchema, after: formValueSchema
+}).refine(({ kind, before, after }) => typeof before === typeof after &&
+  (kind === 'text') === (typeof before === 'string'))
+
+export const formBatchPreviewSchema = z.object({
+  source_sha256: shaSchema, page_count: pageCountSchema,
+  preview_id: z.string().min(1).max(256),
+  changes: z.array(batchResultChangeSchema).min(1).max(24),
+  preview_field_id: fieldIdSchema.optional(),
+  before_png: pngSchema.optional(), after_png: pngSchema.optional()
+})
+
+export const formBatchApplySchema = formBatchPreviewSchema.safeExtend({
   output_path: z.string().min(1), output_sha256: shaSchema
 })

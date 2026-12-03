@@ -4124,7 +4124,20 @@ button.preflight-anyway.armed:hover:not(:disabled) {
 .form-copy-checkbox input { width: 22px; height: 22px; }
 .form-copy-actions { flex-wrap: wrap; justify-content: flex-end; }
 .form-copy-primary { background: var(--primary); color: white; }
+.form-copy-queue { display: grid; gap: 8px; padding: 10px; border: 1px solid var(--border); border-radius: 6px; }
+.form-copy-queue-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.form-copy-queue-head strong { color: var(--primary); font-size: 13px; }
+.form-copy-queue > p { color: var(--muted); }
+.form-copy-queue-list { display: grid; gap: 6px; max-height: 168px; overflow-y: auto; }
+.form-copy-queue-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px; }
+.form-copy-queue-row button:first-child { display: grid; gap: 3px; text-align: left; min-width: 0; }
+.form-copy-queue-row strong, .form-copy-queue-row small { overflow-wrap: anywhere; }
+.form-copy-queue-row small { color: var(--muted); }
+.form-copy-pending { color: var(--warning); font-weight: 600; }
+.form-copy-notice { color: var(--primary); }
 .form-copy-preview { display: grid; gap: 8px; border-top: 1px solid var(--border); padding-top: 10px; }
+.form-copy-preview-list { display: flex; flex-wrap: wrap; gap: 6px; }
+.form-copy-preview-list button[aria-pressed='true'] { border-color: var(--primary); background: #e7f3f6; }
 .form-copy-values, .form-copy-images { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .form-copy-preview figure { margin: 0; min-width: 0; }
 .form-copy-preview img { display: block; max-width: 100%; max-height: 280px; object-fit: contain; border: 1px solid var(--border); }

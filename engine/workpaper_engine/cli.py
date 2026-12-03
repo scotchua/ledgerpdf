@@ -79,6 +79,12 @@ def handle(command: dict) -> dict:
     if cmd == "form_fill_apply":
         from .form_copy import form_fill_apply
         return {"ok": True, "result": form_fill_apply(command)}
+    if cmd == "form_batch_preview":
+        from .form_copy import form_batch_preview
+        return {"ok": True, "result": form_batch_preview(command)}
+    if cmd == "form_batch_apply":
+        from .form_copy import form_batch_apply
+        return {"ok": True, "result": form_batch_apply(command)}
     if cmd == "compare_pdf_info":
         from .compare_pages import compare_pdf_info
         return {"ok": True, "result": compare_pdf_info(command)}

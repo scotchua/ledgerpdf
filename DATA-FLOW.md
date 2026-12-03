@@ -141,7 +141,9 @@ that record. A flattened binder export omits the edit record.
 
 An authorized agent can read field labels, positions and current text or
 checkbox values in a supported PDF form. The fill preview returns the proposed
-and current values and a revision-bound preview ID. Page images and cropped
+and current values and a revision-bound preview ID. A multi-field preview
+returns the values and page locations for each field in the proposed set.
+Page images and cropped
 previews stay in the desktop app. Apply writes an exclusive new PDF in an
 approved folder. Forms containing a protected field are refused before values
 or images are returned.

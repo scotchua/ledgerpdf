@@ -56,8 +56,8 @@ tapes that show their addends, and link a figure to the page that supports it.
   from each. Inspect added and removed text lines alongside both rendered
   pages and a visual difference image. You can match different page numbers
   when an insertion moved a schedule. Comparison leaves both files intact.
-- **Fill a PDF form.** Choose a saved form, select a text field or checkbox,
-  and preview the filled field before saving a separate interactive PDF.
+- **Fill a PDF form.** Enter text or check boxes across several pages of a
+  saved form. Review the changes together and save one new interactive PDF.
 - **Agents work in the same binder.** Not a chat box bolted onto a GUI — an MCP
   server exposing the same model the UI drives, so an agent reads pages, finds a
   figure by name, and marks the binder you have open. Everything it does is
