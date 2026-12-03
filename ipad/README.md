@@ -60,12 +60,21 @@ The author shown is the name recorded in the PDF. The reader reports omitted
 annotations, including hidden annotations, replies and rich-text comments.
 It can read a standard note produced by **Add note** after the copy is reopened.
 
+**Draw on a copy** opens a fitted view of the current physical page. Draw in
+blue with one finger or Apple Pencil. **Undo last stroke** and **Clear draft**
+change the drawing before you save. An accessible button can add a short mark
+at the page center. **Preview ink copy** shows the reopened PDF with the ink.
+Pick a folder in Files and a new filename to save a separate copy. The copy
+contains one standard PDF ink annotation with its own printable appearance.
+Each drawing supports 24 strokes and 8,192 points in total.
+
 The note writer supports single-revision, classic cross-reference PDFs up to
 32 MiB and 200 pages. Signed, encrypted, tagged, form, attachment, and private
 workpaper PDFs remain available for reading when supported by the reader.
 Saving a note adds a revision, so another note on that copy is outside this
 pilot. LedgerPDF uses the installed Apple frameworks. Physical iPad, Apple
 Pencil, and third-party Files provider behavior await device testing.
+Ink copies use the same eligible source format and also decline output-intent PDFs.
 
 ## Reproduce the synthetic Simulator check
 

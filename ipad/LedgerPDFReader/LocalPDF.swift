@@ -199,6 +199,23 @@ final class LocalPDF {
                                         outputDigest: prepared.outputSHA256, to: directory, filename: filename)
     }
 
+    func prepareInk(pageIndex: Int, strokes: [[CGPoint]]) async throws -> PDFInkCopyResult {
+        let bytes = snapshot
+        let task = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            let prepared = try PDFInkCopy.make(snapshot: bytes, pageIndex: pageIndex, strokes: strokes)
+            try Task.checkCancellation()
+            return prepared
+        }
+        return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+    }
+
+    func publishInk(_ prepared: PDFInkCopyResult, to directory: URL,
+                    filename: String) async throws -> NotePublishedCopy {
+        try await publishAnnotationCopy(prepared.data, sourceDigest: prepared.sourceSHA256,
+                                        outputDigest: prepared.outputSHA256, to: directory, filename: filename)
+    }
+
     func prepareHighlight(_ match: OfflineFindMatch) async throws -> PDFHighlightCopyResult {
         let bytes = snapshot
         let work = Task.detached(priority: .userInitiated) {
