@@ -6,6 +6,7 @@ import { z } from 'zod'
 export const sha256Schema = z.string().regex(/^[a-f0-9]{64}$/i)
 export const pageNumberSchema = z.number().int().min(1).max(1_000_000)
 export const editCopyIdSchema = z.string().min(1).max(256)
+export const editCopyOperationSchema = z.enum(['replace', 'remove'])
 const rectSchema = z.tuple([z.number(), z.number(), z.number(), z.number()])
   .refine(([left, top, right, bottom]) =>
     left >= 0 && top >= 0 && right <= 1 && bottom <= 1 && left < right && top < bottom)
@@ -48,6 +49,7 @@ export const applySchema = z.object({
   rect: rectSchema,
   pageIndex: z.number().int().min(0),
   targetId: editCopyIdSchema,
+  previewId: editCopyIdSchema,
   affectedLinks: z.number().int().min(0)
 })
 
@@ -59,6 +61,8 @@ export const restoreSchema = z.object({
 
 export const EDIT_COPY_CLEANUP_WARNING =
   'The new PDF was created, but a private temporary copy could not be removed automatically.'
+export const EDIT_COPY_REMOVAL_NOTICE =
+  'Visible text removal is not confidential redaction. Removed words remain in the PDF edit history and original source.'
 
 export function editCopySuccess(result: unknown, cleaned: boolean): {
   ok: true; result: unknown; warning?: string
@@ -76,10 +80,14 @@ export function publicTargets(value: unknown): unknown {
 
 export function publicPreview(value: unknown): unknown {
   const result = previewSchema.parse(value)
-  return { ...result, pageNumber: result.pageIndex + 1 }
+  const operation = result.after === '' ? 'remove' : 'replace'
+  return { ...result, pageNumber: result.pageIndex + 1, operation,
+    ...(operation === 'remove' ? { removalNotice: EDIT_COPY_REMOVAL_NOTICE } : {}) }
 }
 
 export function publicApply(value: unknown): unknown {
   const result = applySchema.parse(value)
-  return { ...result, pageNumber: result.pageIndex + 1 }
+  const operation = result.after === '' ? 'remove' : 'replace'
+  return { ...result, pageNumber: result.pageIndex + 1, operation,
+    ...(operation === 'remove' ? { removalNotice: EDIT_COPY_REMOVAL_NOTICE } : {}) }
 }

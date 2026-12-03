@@ -1144,11 +1144,15 @@ in-place change. Run reversal does not remove that line.
 
 **Edit a copy** is also available in the desktop and touch interfaces. Choose a
 saved PDF, then use its page, printed row and highlighted bounds to identify the
-exact text. Preview checks that the replacement fits and that surrounding page
-content survives. Saving creates a new file. Scanned text, signed or tagged
+exact text. Choose **Replace text** to change it or **Remove text run** to
+delete that occurrence from the page. Preview shows the affected area before
+and after the change. The original text remains in the new file's edit history.
+Use a dedicated redaction workflow to remove confidential information.
+Saving creates a new file. Scanned text, signed or tagged
 PDFs, forms and unsupported fonts or text layouts are outside this first version.
 The agent can use `edit_copy_targets`, `edit_copy_preview`, `edit_copy_apply`
-and `edit_copy_restore`. Creating files requires standalone folder access.
+and `edit_copy_restore`. For removal, send `operation: "remove"` and omit
+`replacement` in both preview and apply. Creating files requires standalone folder access.
 Restoring requires the exact PDF the selected copy was edited from and a new
 destination. These files use restrictive permissions on POSIX systems.
 

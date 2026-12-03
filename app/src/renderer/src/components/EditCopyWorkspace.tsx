@@ -70,6 +70,7 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
   const [imageTargetId, setImageTargetId] = useState<string | null>(null)
   const [nearbyIds, setNearbyIds] = useState<string[]>([])
   const [replacement, setReplacement] = useState('')
+  const [textAction, setTextAction] = useState<'replace' | 'remove'>('replace')
   const [replacementImage, setReplacementImage] = useState<ImageCopyReplacement | null>(null)
   const [preview, setPreview] = useState<EditCopyPreview | null>(null)
   const [imagePreview, setImagePreview] = useState<ImageCopyPreview | null>(null)
@@ -233,6 +234,7 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
     if (working) return
     invalidate()
     setTargetId(target.id)
+    setTextAction('replace')
     setReplacement(target.text)
     setRestoreConfirm(false)
     requestAnimationFrame(() => replacementInput.current?.focus())
@@ -316,8 +318,10 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
     }
   }
 
-  const edit: EditCopyEdit | null = source && validTargets && selected && replacement !== selected.text
-    ? { pageIndex, targetId: selected.id, expectedSha256: validTargets.sha256, replacement }
+  const edit: EditCopyEdit | null = source && validTargets && selected &&
+    (textAction === 'remove' || (replacement.trim() && replacement !== selected.text))
+    ? { pageIndex, targetId: selected.id, expectedSha256: validTargets.sha256,
+      ...(textAction === 'remove' ? { operation: 'remove' as const } : { replacement }) }
     : null
   const imageEdit: ImageCopyEdit | null = source && validImageTargets && selectedImage && replacementImage
     ? { pageIndex, targetId: selectedImage.id, expectedSha256: validImageTargets.sha256,
@@ -351,7 +355,7 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
       const result = await window.wpt.editCopyPreview(source.sourceId, request)
       if (run !== generation.current) return
       if (result.sha256 !== request.expectedSha256 || result.pageIndex !== request.pageIndex ||
-          result.targetId !== request.targetId || result.after !== request.replacement) {
+          result.targetId !== request.targetId || result.after !== (request.replacement ?? '')) {
         throw new Error('The preview no longer matches this edit. Preview it again.')
       }
       setPreview(result)
@@ -529,13 +533,21 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
                 {loadingMore ? 'Loading more…' : 'Load more text runs'}
               </button>}
               {selected && <div className="edit-copy-editor">
-                <label htmlFor="edit-copy-replacement">Replacement text</label>
+                <div className="edit-copy-actions" role="group" aria-label="Text edit">
+                  <button type="button" aria-pressed={textAction === 'replace'} disabled={working}
+                    onClick={() => { invalidate(); setTextAction('replace') }}>Replace text</button>
+                  <button type="button" aria-pressed={textAction === 'remove'} disabled={working}
+                    onClick={() => { invalidate(); setTextAction('remove') }}>Remove text run</button>
+                </div>
+                {textAction === 'remove'
+                  ? <p>The original words stay in this copy’s edit history. Use a redaction tool for confidential text.</p>
+                  : <><label htmlFor="edit-copy-replacement">Replacement text</label>
                 <input ref={replacementInput} id="edit-copy-replacement" value={replacement} disabled={working}
-                  onChange={(event) => { invalidate(); setReplacement(event.target.value) }} />
+                  onChange={(event) => { invalidate(); setReplacement(event.target.value) }} /></>}
                 <div className="edit-copy-actions">
                   <button type="button" onClick={() => { invalidate(); setTargetId(null); setReplacement('') }} disabled={working}>Back to targets</button>
                   <button type="button" onClick={() => void makePreview()} disabled={!edit || working || previewing}>
-                    {previewing ? 'Previewing…' : 'Preview edit'}</button>
+                    {previewing ? 'Previewing…' : textAction === 'remove' ? 'Preview removal' : 'Preview edit'}</button>
                 </div>
               </div>}
               </>}
@@ -585,14 +597,14 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
             <h3>Preview before saving</h3>
             <p>Page {pageIndex + 1} · Run {(validTargets?.targets.findIndex((item) => item.id === targetId) ?? -1) + 1} · {selected?.row || selected?.text} · {selected ? position(selected.rect) : ''}</p>
             <div className="edit-copy-values"><p><strong>Before</strong> <span>{preview.before}</span></p>
-              <p><strong>After</strong> <span>{preview.after}</span></p></div>
+              <p><strong>After</strong> <span>{textAction === 'remove' ? 'Text run removed' : preview.after}</span></p></div>
             {preview.affectedLinks > 0 && <p className="edit-copy-links">{preview.affectedLinks} saved tape source link{preview.affectedLinks === 1 ? '' : 's'} on this page will need review in the edited copy.</p>}
             <div className="edit-copy-preview-images">
               {preview.beforeImage && <figure><img src={imageUrl(preview.beforeImage)} alt="Page before edit" /><figcaption>Before</figcaption></figure>}
               {preview.afterImage && <figure><img src={imageUrl(preview.afterImage)} alt="Page after edit" /><figcaption>After</figcaption></figure>}
             </div>
             <div className="edit-copy-actions">
-              <button type="button" onClick={() => { invalidate(); setPreview(null) }} disabled={working}>Edit replacement</button>
+              <button type="button" onClick={() => { invalidate(); setPreview(null) }} disabled={working}>{textAction === 'remove' ? 'Back to edit' : 'Edit replacement'}</button>
               <button type="button" className="edit-copy-primary" onClick={() => void save()} disabled={working}>Save edited copy…</button>
             </div>
           </section>}

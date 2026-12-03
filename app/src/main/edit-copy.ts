@@ -40,13 +40,17 @@ function nonnegative(value: unknown): number {
 
 function editFields(raw: unknown): EditCopyEdit {
   if (typeof raw !== 'object' || !raw) throw new Error('Select a text run to edit.')
-  const { expectedSha256, pageIndex, targetId, replacement } = raw as EditCopyEdit
-  if (typeof targetId !== 'string' || !targetId || targetId.length > 256 ||
-      typeof replacement !== 'string' || !replacement || Array.from(replacement).length > 160) {
+  const { expectedSha256, pageIndex, targetId, operation, replacement } = raw as EditCopyEdit
+  if (typeof targetId !== 'string' || !targetId || targetId.length > 256)
+    throw new Error('Choose a current text run.')
+  const target = { expectedSha256: revision(expectedSha256), pageIndex: nonnegative(pageIndex), targetId }
+  if (operation === 'remove' && !('replacement' in raw)) return { ...target, operation }
+  if ((operation !== undefined && operation !== 'replace') ||
+      typeof replacement !== 'string' || !replacement.trim() || Array.from(replacement).length > 160) {
     throw new Error('Choose a text run and enter replacement text.')
   }
   // Keep only the data fields. Paths, operation names and attribution are owned by main.
-  return { expectedSha256: revision(expectedSha256), pageIndex: nonnegative(pageIndex), targetId, replacement }
+  return { ...target, replacement }
 }
 
 function imageFields(raw: unknown): ImageCopyEdit {
@@ -62,7 +66,7 @@ function imageFields(raw: unknown): ImageCopyEdit {
 
 function sameTextEdit(a: EditCopyEdit, b: EditCopyEdit): boolean {
   return a.expectedSha256 === b.expectedSha256 && a.pageIndex === b.pageIndex &&
-    a.targetId === b.targetId && a.replacement === b.replacement
+    a.targetId === b.targetId && a.operation === b.operation && a.replacement === b.replacement
 }
 
 function sameImageEdit(a: ImageCopyEdit, b: ImageCopyEdit): boolean {
@@ -202,7 +206,7 @@ export function registerEditCopyIpc({ assertTrusted, runEngine, dialog, defaultD
     if (await sourceFor(event, id) !== source || source.previewGeneration !== generation)
       throw new Error('The selected edit changed. Preview it again.')
     if (result.sha256 !== request.expectedSha256 || result.pageIndex !== request.pageIndex ||
-        result.targetId !== request.targetId || result.after !== request.replacement)
+        result.targetId !== request.targetId || result.after !== (request.replacement ?? ''))
       throw new Error('The preview no longer matches this text edit. Preview it again.')
     source.preview = { kind: 'text', previewId: result.previewId, edit: request }
     return result

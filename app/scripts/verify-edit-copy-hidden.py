@@ -7,8 +7,13 @@ disposable; the only outputs are new PDFs and screenshots in spike/out/edit-copy
 from hashlib import sha256
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 
+import pikepdf
+import pypdfium2 as pdfium
+import numpy as np
+from PIL import Image, ImageChops
 from reportlab.pdfgen.canvas import Canvas
 from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
@@ -83,6 +88,14 @@ def adjacent_amounts(workspace):
 
 def printed_box(workspace, target_id):
     return workspace.locator(f'.edit-copy-target-box[data-target-id="{target_id}"]')
+
+
+def normalized_box(workspace, target_id):
+    return printed_box(workspace, target_id).evaluate('''node => [
+      parseFloat(node.style.left) / 100, parseFloat(node.style.top) / 100,
+      (parseFloat(node.style.left) + parseFloat(node.style.width)) / 100,
+      (parseFloat(node.style.top) + parseFloat(node.style.height)) / 100
+    ]''')
 
 
 def touch_at(cdp, x, y):
@@ -210,6 +223,180 @@ def check_desktop(page, binder, source, edited, ui_only=False):
     assert page.locator('.edit-copy-trigger').evaluate('node => document.activeElement === node'), 'focus did not return to File control'
 
 
+def check_removal_desktop(page, binder, source, removed, root, ui_only=False):
+    binder_hash, source_hash = digest(binder), digest(source)
+    page.locator('.edit-copy-trigger').wait_for(timeout=30000)
+    # A stale preview cannot be repurposed across Replace/Remove at the native
+    # IPC boundary, even if a caller bypasses the workspace's disabled Save.
+    token_checks = page.evaluate('''async () => {
+      const source = await window.wpt.editCopyOpen()
+      if (!source) throw new Error('The synthetic source was not selected')
+      const listed = await window.wpt.editCopyTargets(source.sourceId, 0)
+      const amounts = listed.targets.filter(item => item.text === '8,175.00')
+        .sort((a, b) => a.rect[1] - b.rect[1])
+      if (amounts.length !== 2) throw new Error('Expected two duplicate amounts')
+      const base = { pageIndex: 0, targetId: amounts[1].id, expectedSha256: listed.sha256 }
+      const replace = { ...base, replacement: '8,125.00' }
+      const remove = { ...base, operation: 'remove' }
+      const first = await window.wpt.editCopyPreview(source.sourceId, replace)
+      let replaceTokenRejected = false
+      try { await window.wpt.editCopySave(source.sourceId, remove, first.previewId) }
+      catch { replaceTokenRejected = true }
+      const second = await window.wpt.editCopyPreview(source.sourceId, remove)
+      let removeTokenRejected = false
+      try { await window.wpt.editCopySave(source.sourceId, replace, second.previewId) }
+      catch { removeTokenRejected = true }
+      return { replaceTokenRejected, removeTokenRejected, after: second.after }
+    }''')
+    assert token_checks == {'replaceTokenRejected': True, 'removeTokenRejected': True, 'after': ''}, token_checks
+    assert not removed.exists(), 'a mismatched preview token published a PDF'
+    workspace = open_workspace(page, '.edit-copy-trigger')
+    choices = duplicate_amounts(workspace)
+    first, second = choices[0], choices[1]
+    assert 'Prior year comparative' in second['text'], second
+    first_rect = normalized_box(workspace, first['id'])
+    second_rect = normalized_box(workspace, second['id'])
+    assert first_rect[3] < second_rect[1], 'duplicate rows overlap in printed geometry'
+    assert_overlay_aligned(workspace, second['id'])
+    box = printed_box(workspace, second['id'])
+    bounds = box.bounding_box()
+    assert bounds
+    page.mouse.click(bounds['x'] + bounds['width'] / 2, bounds['y'] + bounds['height'] / 2)
+    selected = workspace.locator(f'.edit-copy-target-list button[data-target-id="{second["id"]}"]')
+    assert selected.get_attribute('aria-pressed') == 'true'
+    assert printed_box(workspace, first['id']).get_attribute('class') == 'edit-copy-target-box'
+
+    field = workspace.locator('#edit-copy-replacement')
+    field.fill('8,125.00')
+    workspace.get_by_role('button', name='Preview edit').click()
+    preview = wait_preview(workspace)
+    assert '8,125.00' in preview.inner_text()
+    workspace.get_by_role('button', name='Remove text run').click()
+    assert preview.count() == 0 and field.count() == 0
+    assert workspace.get_by_role('button', name='Save edited copy…').count() == 0
+    assert 'Use a redaction tool' in workspace.inner_text()
+    workspace.get_by_role('button', name='Preview removal').click()
+    preview = wait_preview(workspace)
+    assert 'Text run removed' in preview.inner_text() and '8,175.00' in preview.inner_text()
+    assert preview.locator('img').count() == 2
+    workspace.screenshot(path=str(SCREENSHOTS / 'desktop-removal-preview.png'))
+
+    # Both directions must discard the old plan and its Save action.
+    workspace.get_by_role('button', name='Replace text').click()
+    assert preview.count() == 0
+    assert workspace.get_by_role('button', name='Save edited copy…').count() == 0
+    field.wait_for()
+    workspace.get_by_role('button', name='Remove text run').click()
+    assert preview.count() == 0 and field.count() == 0
+    workspace.get_by_role('button', name='Preview removal').click()
+    preview = wait_preview(workspace)
+    if ui_only:
+        workspace.get_by_role('button', name='Close Edit a copy').click()
+        assert digest(source) == source_hash and digest(binder) == binder_hash
+        return
+    preview.get_by_role('button', name='Save edited copy…').click()
+    workspace.get_by_text('Edited copy saved').wait_for(timeout=30000)
+    assert removed.is_file() and digest(removed) != source_hash
+    assert digest(source) == source_hash and digest(binder) == binder_hash
+    workspace.get_by_role('button', name='Done').click()
+    verify_removed_copy(source, removed, first_rect, second_rect, second['id'], root)
+    shutil.copy2(source, SCREENSHOTS / 'remove-source.pdf')
+    shutil.copy2(removed, SCREENSHOTS / 'remove-derived.pdf')
+    print(f'Remove copy: source={source_hash} derived={digest(removed)} '
+          f'target={second["id"]} rect={second_rect}', flush=True)
+
+
+def _pdfium_text(path):
+    document = pdfium.PdfDocument(str(path))
+    try:
+        page = document[0]
+        try:
+            textpage = page.get_textpage()
+            try:
+                return textpage.get_text_range()
+            finally:
+                textpage.close()
+        finally:
+            page.close()
+    finally:
+        document.close()
+
+
+def _render_pdfium(path):
+    document = pdfium.PdfDocument(str(path))
+    try:
+        page = document[0]
+        try:
+            return page.render(scale=2).to_pil().convert('RGB').copy()
+        finally:
+            page.close()
+    finally:
+        document.close()
+
+
+def _render_poppler(path, output):
+    result = subprocess.run(
+        ['pdftoppm', '-f', '1', '-l', '1', '-r', '144', '-png', '-singlefile',
+         str(path), str(output.with_suffix(''))], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    with Image.open(output) as image:
+        return image.convert('RGB').copy()
+
+
+def _region(image, rect):
+    width, height = image.size
+    padding = 0.004
+    return image.crop((
+        max(0, int((rect[0] - padding) * width)),
+        max(0, int((rect[1] - padding) * height)),
+        min(width, int((rect[2] + padding) * width) + 1),
+        min(height, int((rect[3] + padding) * height) + 1)
+    ))
+
+
+def _dark_pixels(image):
+    pixels = np.asarray(image.convert('RGB'))
+    return int(np.all(pixels < 170, axis=2).sum())
+
+
+def verify_removed_copy(source, removed, first_rect, second_rect, target_id, root):
+    sys.path.insert(0, str(REPO / 'engine'))
+    from workpaper_engine.edit_copy import read_edit_provenance
+
+    with pikepdf.open(removed) as pdf:
+        record = read_edit_provenance(pdf)
+        assert record and record['parentSha256'] == digest(source)
+        assert record['pageIndex'] == 0 and record['targetId'] == target_id
+        assert record['before'] == '8,175.00' and record['after'] == ''
+        assert record['actor'] == 'user' and 'who' not in record and 'kind' not in record
+        assert '/WPT_Data' not in pdf.Root, 'ordinary source unexpectedly gained private binder data'
+
+    for viewer, render, extract in (
+        ('PDFium', _render_pdfium, _pdfium_text),
+        ('Poppler', lambda path: _render_poppler(path, root / (path.stem + '.png')),
+         lambda path: subprocess.run(
+             ['pdftotext', '-f', '1', '-l', '1', '-layout', str(path), '-'],
+             capture_output=True, text=True, check=True).stdout)
+    ):
+        before_text, after_text = extract(source), extract(removed)
+        assert before_text.count('8,175.00') == 2, (viewer, before_text)
+        assert after_text.count('8,175.00') == 1, (viewer, after_text)
+        assert 'February receipt' in after_text and 'Prior year comparative' in after_text
+        original, changed = render(source), render(removed)
+        assert original.size == changed.size, viewer
+        untouched_before = _region(original, first_rect)
+        untouched_after = _region(changed, first_rect)
+        assert ImageChops.difference(untouched_before, untouched_after).getbbox() is None, \
+            f'{viewer} altered the untouched duplicate figure'
+        removed_before = _dark_pixels(_region(original, second_rect))
+        removed_after = _dark_pixels(_region(changed, second_rect))
+        assert removed_before > 50 and removed_after < 5, \
+            f'{viewer} removal ink was not isolated: {removed_before} -> {removed_after}'
+        print(f'{viewer}: retained first duplicate pixel-identical; '
+              f'selected ink {removed_before}->{removed_after}; '
+              f'amount occurrences 2->1', flush=True)
+
+
 def check_touch(page):
     cdp = page.context.new_cdp_session(page)
     try:
@@ -238,6 +425,19 @@ def check_touch(page):
             x = bounds['x'] + bounds['width'] / 2
             touch_at(cdp, x, bounds['y'] - 10)
             assert printed_box(workspace, choices[0]['id']).get_attribute('class').endswith('is-selected')
+            second_box = printed_box(workspace, choices[1]['id'])
+            second_box.scroll_into_view_if_needed()
+            second = second_box.bounding_box()
+            assert second
+            touch_at(cdp, second['x'] + second['width'] / 2, second['y'] + second['height'] / 2)
+            page.wait_for_function('''id => document.querySelector(`.edit-copy-target-list button[data-target-id="${id}"]`)?.getAttribute('aria-pressed') === 'true' ''',
+                                   arg=choices[1]['id'])
+            workspace.get_by_role('button', name='Remove text run').click()
+            assert workspace.locator('#edit-copy-replacement').count() == 0
+            workspace.get_by_role('button', name='Preview removal').click()
+            assert 'Text run removed' in wait_preview(workspace).inner_text()
+            page.wait_for_function("() => { const button = document.querySelector('.edit-copy-preview button.edit-copy-primary'); return !!button && !button.disabled }")
+            workspace.screenshot(path=str(SCREENSHOTS / ('remove-' + screenshot)))
             workspace.get_by_role('button', name='Next page').click()
             adjacent = adjacent_amounts(workspace)
             for choice in adjacent:
@@ -325,13 +525,19 @@ def main():
         shutil.copy2(fixture, binder)
         source = root / 'duplicate-receipts.pdf'
         edited = root / 'duplicate-receipts-edited.pdf'
+        removed = root / 'duplicate-receipts-removed.pdf'
         restored = root / 'duplicate-receipts-restored.pdf'
+        removed_restored = root / 'duplicate-receipts-removed-restored.pdf'
         make_source(source)
         with hidden_electron(APP, binder, root / 'profile-edit', {
             'WPT_DEV_EDIT_COPY_SOURCE': str(source), 'WPT_DEV_EDIT_COPY_SAVE': str(edited)
         }) as page:
             check_desktop(page, binder, source, edited, ui_only)
             check_touch(page)
+        with hidden_electron(APP, binder, root / 'profile-remove', {
+            'WPT_DEV_EDIT_COPY_SOURCE': str(source), 'WPT_DEV_EDIT_COPY_SAVE': str(removed)
+        }) as page:
+            check_removal_desktop(page, binder, source, removed, root, ui_only)
         with hidden_electron(APP, None, root / 'profile-empty', {
             'WPT_DEV_EDIT_COPY_SOURCE': str(source)
         }) as page:
@@ -342,6 +548,14 @@ def main():
                 'WPT_DEV_EDIT_COPY_RESTORE': str(restored)
             }) as page:
                 check_restore(page, source, edited, restored)
+            with hidden_electron(APP, binder, root / 'profile-remove-restore', {
+                'WPT_DEV_EDIT_COPY_SOURCE': str(removed), 'WPT_DEV_EDIT_COPY_ORIGINAL': str(source),
+                'WPT_DEV_EDIT_COPY_RESTORE': str(removed_restored)
+            }) as page:
+                check_restore(page, source, removed, removed_restored)
+            shutil.copy2(removed_restored, SCREENSHOTS / 'remove-restored.pdf')
+            print(f'Remove restore: restored={digest(removed_restored)} matches source={digest(source)}',
+                  flush=True)
             changed = root / 'changed-derived.pdf'
             shutil.copy2(edited, changed)
             with hidden_electron(APP, binder, root / 'profile-error', {
