@@ -255,7 +255,57 @@ with pikepdf.open(Path(sys.argv[1])/'missing-evidence-recipient.pdf') as pdf:
     dest = list(links[0].Dest if '/Dest' in links[0] else links[0].A.D)
     assert dest[0].objgen == pdf.pages[2].obj.objgen
 `)
-  console.log('Passed linked footing, changed-source recovery, two durable saves, selective flattened links, missing evidence hash, exception retention and damaged payload rejection.')
+  // A file-format upgrade is needed only after its finding loses the page.
+  // Reimport the same original to prove even identical pixels cannot reattach it.
+  await call('binder_open', { path: editable })
+  const sourceBytes = readFileSync(editable)
+  assert.match(await call('binder_delete_pages', { pageIds: ids }, true), /Add a replacement page/)
+  assert((await call('binder_review_queue')).includes('Request February deposit support'))
+  assert.match(await call('binder_delete_pages', { pageIds: [ids[0]] }), /remain open/)
+  await call('binder_add_pdfs', { paths: [path.join(dir, 'summary.pdf')] })
+  const detached = path.join(dir, 'removed-page-finding.pdf')
+  await call('binder_save', { path: detached })
+  await client.close()
+  client = await connect()
+  await call('binder_open', { path: detached })
+  const historical = await call('binder_review_queue')
+  assert(historical.includes('Source page removed (formerly p.4)') && historical.includes(ids[0]) &&
+    historical.includes(exceptionId) && historical.includes('250.00') &&
+    historical.includes('Request February deposit support'), historical)
+  const cover = await call('binder_summary')
+  assert(cover.includes('Source page removed (formerly p.4)') && cover.includes('250.00'), cover)
+  assert(!cover.includes('Request February deposit support'), 'private follow-up appeared in the cover')
+  await call('binder_follow_up_footing_exception', { exceptionId, reason: 'Waiting for a corrected receipt', by: 'QA' })
+  await call('binder_save', { path: detached })
+  const publicCover = path.join(dir, 'retained-finding-cover.md')
+  await call('binder_add_cover', { path: publicCover })
+  const printed = readFileSync(publicCover, 'utf8')
+  assert(printed.includes('1 open footing exception requires review in the editable binder.'), printed)
+  for (const privateText of ['formerly p.4', '250.00', 'Waiting for a corrected receipt',
+    'Request February deposit support', exceptionId]) {
+    assert(!printed.includes(privateText), `private finding data appeared on the generated cover: ${privateText}`)
+  }
+  await call('binder_export', { output: path.join(dir, 'removed-page-recipient.pdf'), flatten: true })
+  assert.deepEqual(readFileSync(editable), sourceBytes, 'working on a separate copy changed the original')
+  python(`
+import json, sys, pikepdf, pypdfium2 as pdfium
+from pathlib import Path
+sys.path.insert(0, str(Path.cwd().parent/'engine'))
+from workpaper_engine import session_store
+folder = Path(sys.argv[1])
+with pikepdf.open(folder/'removed-page-finding.pdf') as pdf:
+    session = json.loads(bytes(pdf.attachments[session_store.PAYLOAD_NAME].get_file().read_bytes()))['session']
+    finding, = session['footingExceptions']
+    assert session['formatVersion'] == 11 and finding['removedPage']['pageNumber'] == 4
+    assert finding['page'] not in {page['id'] for page in session['pages']}
+    assert [f['reason'] for f in finding['followUps']] == ['Request February deposit support', 'Waiting for a corrected receipt']
+with pikepdf.open(folder/'removed-page-recipient.pdf') as pdf:
+    assert not pdf.attachments
+with pdfium.PdfDocument(folder/'removed-page-recipient.pdf') as pdf:
+    text = '\\n'.join(pdf[i].get_textpage().get_text_bounded() for i in range(len(pdf)))
+    assert 'Waiting for a corrected receipt' not in text and 'Request February deposit support' not in text
+`)
+  console.log('Passed linked footing, changed-source recovery, permanent-copy links, damaged payload rejection and retained $250 finding after page deletion, reimport, follow-up and reopen.')
 } finally {
   if (client) await client.close()
   if (process.env.WPT_KEEP_EVIDENCE_FIXTURE === '1') console.log('Synthetic binder directory:', dir)

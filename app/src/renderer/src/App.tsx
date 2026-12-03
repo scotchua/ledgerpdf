@@ -125,7 +125,7 @@ import {
   tapeSourceIdentity,
   tapeSourceAvailable
 } from './session'
-import { reviewSnapshot } from './review'
+import { footingPageRemoval, reviewSnapshot } from './review'
 import {
   clampMarkSize,
   markSizePreferenceKey,
@@ -797,7 +797,10 @@ export default function App(): React.JSX.Element {
       // this render's closure would silently drop anything an agent pushed
       // meanwhile. The status text reads from the closure — worst case it
       // says "added" for a rebuild, never wrong state.
-      const rebuilt = session.sources.some((s) => baseName(s.path).startsWith(LEGEND_DOC_PREFIX))
+      const oldLegends = new Set(session.sources.filter((s) => baseName(s.path).startsWith(LEGEND_DOC_PREFIX)).map((s) => s.id))
+      const rebuilt = oldLegends.size > 0
+      const oldLegendPages = new Set(session.pages.filter((page) => oldLegends.has(page.source)).map((page) => page.id))
+      const retained = session.footingExceptions?.some((finding) => !finding.removedPage && oldLegendPages.has(finding.page))
       applyWith(
         (prev) => {
           const stale = new Set(
@@ -812,7 +815,7 @@ export default function App(): React.JSX.Element {
           return next
         },
         rebuilt
-          ? `Legend page rebuilt at the front — ${legendEntries(session).length} tickmark(s).`
+          ? `Legend page rebuilt at the front — ${legendEntries(session).length} tickmark(s).${retained ? ' Findings on the replaced legend remain open in the Review center.' : ''}`
           : `Legend page added at the front — ${legendEntries(session).length} tickmark(s). Drag it anywhere you like.`
       )
       cancelFindSelection()
@@ -841,10 +844,12 @@ export default function App(): React.JSX.Element {
   const remove = useCallback(() => {
     const ids = targetIds()
     if (!ids.length) return
+    const findings = footingPageRemoval(session, ids)
+    if (findings.blocked) return setStatus(findings.notice)
     const next = deletePages(session, ids)
     // Keep a sensible cursor: the page that took the first deleted slot.
     const firstIdx = pages.findIndex((p) => p.id === ids[0])
-    apply(next, `Deleted ${ids.length} page(s). ${MOD}Z to undo.`)
+    apply(next, [`Deleted ${ids.length} page(s).`, findings.notice, `${MOD}Z to undo.`].filter(Boolean).join(' '))
     setSelected(new Set())
     setActiveTapeId(null)
     cancelFindSelection()

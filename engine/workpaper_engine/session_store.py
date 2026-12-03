@@ -39,6 +39,8 @@ from .graphic_stamps import normalized_graphic_state
 
 PAYLOAD_NAME = "workpaper.session.json"
 SESSION_ENVELOPE_VERSION = 1
+MAX_SESSION_FORMAT_VERSION = 11
+DETACHED_FINDING_FORMAT_VERSION = 11
 
 #: Annotations generated from the editable session carry `/WPT_Data`.
 WPT_DATA = Name("/WPT_Data")
@@ -92,6 +94,41 @@ def page_geometry_fingerprint(pdf: pikepdf.Pdf) -> str:
     return digest.hexdigest()
 
 
+def _validate_saved_findings(session: dict) -> None:
+    """Keep page-removed findings intact and refuse unreadable future models."""
+    if not isinstance(session, dict):
+        raise ValueError("Invalid editable session.")
+    version = session.get("formatVersion")
+    if type(version) is not int or not 1 <= version <= MAX_SESSION_FORMAT_VERSION:
+        raise ValueError("Unsupported editable session format version.")
+    pages = session.get("pages")
+    if not isinstance(pages, list) or any(not isinstance(page, dict) or
+                                          not isinstance(page.get("id"), str) for page in pages):
+        raise ValueError("Invalid editable session pages.")
+    live = {page["id"] for page in pages}
+    findings = session.get("footingExceptions", [])
+    if not isinstance(findings, list):
+        raise ValueError("Invalid saved footing findings.")
+    if findings and not pages:
+        raise ValueError("A binder with open footing findings needs a physical page to carry its session.")
+    for item in findings:
+        if not isinstance(item, dict) or not isinstance(item.get("page"), str) or not item["page"]:
+            raise ValueError("Invalid saved footing finding page.")
+        removed = item.get("removedPage")
+        if removed is None:
+            if item["page"] not in live:
+                raise ValueError("A footing finding lost its page without a removal snapshot.")
+            continue
+        if (version < DETACHED_FINDING_FORMAT_VERSION or item["page"] in live or
+                not isinstance(removed, dict) or set(removed) != {"pageNumber", "label"} or
+                type(removed["pageNumber"]) is not int or
+                not 1 <= removed["pageNumber"] <= 9_007_199_254_740_991 or
+                not isinstance(removed["label"], str) or len(removed["label"]) > 1024):
+            raise ValueError("Invalid removed-page footing finding.")
+        if not isinstance(item.get("followUps"), list):
+            raise ValueError("Removed-page footing finding lost its follow-up history.")
+
+
 def _envelope_bytes(session: dict, pdf: pikepdf.Pdf) -> bytes:
     """Wrap a session in the envelope that is actually embedded.
 
@@ -99,6 +136,7 @@ def _envelope_bytes(session: dict, pdf: pikepdf.Pdf) -> bytes:
     is distinguishable from an intact one. `binder_fingerprint` is the page
     geometry the session was written against, compared on reopen.
     """
+    _validate_saved_findings(session)
     session = normalized_graphic_state(session)
     body = json.dumps(session, separators=(",", ":"), sort_keys=True).encode("utf-8")
     envelope = {
@@ -308,6 +346,9 @@ def read_session(pdf: pikepdf.Pdf) -> dict:
         if session is None:
             reasons.append(f"{anchor}: embedded session envelope had no session")
             continue
+        if envelope.get("wpt_session_version") != SESSION_ENVELOPE_VERSION:
+            reasons.append(f"{anchor}: unsupported embedded session envelope version")
+            continue
         body = json.dumps(session, separators=(",", ":"), sort_keys=True).encode("utf-8")
         parsed.append(
             {
@@ -326,6 +367,7 @@ def read_session(pdf: pikepdf.Pdf) -> dict:
     for candidate in parsed:
         if candidate["payload_intact"]:
             try:
+                _validate_saved_findings(candidate["session"])
                 candidate["session"] = normalized_graphic_state(candidate["session"])
             except (ValueError, OSError, TypeError, AttributeError, OverflowError, Image.DecompressionBombError):
                 candidate["payload_intact"] = False

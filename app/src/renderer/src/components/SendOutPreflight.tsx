@@ -1,4 +1,4 @@
-import type { ReviewSnapshot } from '../review'
+import { footingPageLocation, type ReviewSnapshot } from '../review'
 
 /**
  * The deliberate boundary between a working binder and the permanent copy.
@@ -68,7 +68,7 @@ export function SendOutPreflight({
               {snapshot.footingExceptions.map((item) => (
                 <div className="preflight-row attention" key={item.id}>
                   <span>!</span>
-                  <p>p.{item.pageNumber} · {item.id}: {item.detail}
+                  <p>{footingPageLocation(item)} · {item.id}: {item.detail}
                     {item.followUps.length ? ` · ${item.followUps.length} follow-up${item.followUps.length === 1 ? '' : 's'} recorded; still open` : ''}
                   </p>
                 </div>
