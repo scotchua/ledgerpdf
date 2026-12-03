@@ -34,7 +34,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import packageJson from '../../package.json'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import {
   createReadStream,
   existsSync,
@@ -118,6 +118,16 @@ import {
   type StampLibraryDecision
 } from '../shared/stamp-library'
 import { readStampLibraryFile, writeStampLibraryFileExclusive } from '../shared/stamp-library-file'
+import {
+  applyRepagination,
+  createRepaginationTemplate,
+  parseRepaginationTemplate,
+  previewRepagination
+} from '../renderer/src/repagination'
+import {
+  readBookmarkTemplateFile,
+  writeBookmarkTemplateFileExclusive
+} from './bookmark-template-file'
 
 // ------------------------------------------------------------------- state
 
@@ -184,6 +194,10 @@ let currentPage: string | null = null
  * (`toSaved`) whenever it leaves this process.
  */
 let currentRun: string | null = null
+let pendingRepagination: {
+  id: string
+  preview: ReturnType<typeof previewRepagination>
+} | null = null
 /** The desktop document the current run belongs to. */
 let currentDocumentId: string | null = null
 
@@ -324,17 +338,22 @@ const existingExportRefusal = (out: string): string =>
   `It does not match this binder's last export to that path, so it may have been edited ` +
   'or replaced. Choose a new path instead.'
 
-/** Page ids are how every other tool refers to pages, so always show them. */
-function pageTable(s: Session, limit = 300): string {
+/** Page ids are how every other tool refers to pages. The default stays 300. */
+function pageTable(s: Session, options: { startPage?: number; pageCount?: number } = {}): string {
+  const startPage = options.startPage ?? 1
+  const pageCount = options.pageCount ?? 300
   const marks = new Map<string, number>()
   for (const m of s.marks ?? []) marks.set(m.page, (marks.get(m.page) ?? 0) + 1)
   const tapes = new Map<string, number>()
   for (const t of s.tapes ?? []) tapes.set(t.page, (tapes.get(t.page) ?? 0) + 1)
+  const sources = new Map(s.sources.map((source) => [source.id, source]))
+  const first = startPage - 1
+  const end = Math.min(s.pages.length, first + pageCount)
 
-  const rows = s.pages.slice(0, limit).map((p, i) => {
-    const src = s.sources.find((x) => x.id === p.source)
+  const rows = s.pages.slice(first, end).map((p, i) => {
+    const src = sources.get(p.source)
     return [
-      String(i + 1),
+      String(first + i + 1),
       p.id,
       src?.name ?? p.source,
       `p.${p.index + 1}`,
@@ -345,8 +364,12 @@ function pageTable(s: Session, limit = 300): string {
       .filter(Boolean)
       .join('  ')
   })
-  const more = s.pages.length > limit ? `\n… ${s.pages.length - limit} more pages` : ''
-  return rows.join('\n') + more
+  if (startPage === 1 && end === s.pages.length) return rows.join('\n')
+  const head = `Showing binder pages ${startPage}-${end} of ${s.pages.length}; each row gives its permanent page id, source file and source page.`
+  const next = end < s.pages.length
+    ? `\n… ${s.pages.length - end} more pages. Next: binder_status({startPage:${end + 1},pageCount:${pageCount}}).`
+    : ''
+  return `${head}\n${rows.join('\n')}${next}`
 }
 
 function flatBookmarks(nodes: BookmarkNode[], depth = 0): string[] {
@@ -415,6 +438,7 @@ const registerTool: typeof server.registerTool = (name, config, handler) =>
         pulled.documentId !== currentDocumentId
       ) {
         currentRun = null
+        pendingRepagination = null
       }
       if (pulled.documentId) currentDocumentId = pulled.documentId
       session = pulled.session
@@ -471,10 +495,16 @@ registerTool(
   {
     title: 'Binder status',
     description:
-      'The current binder: totals plus every page with its permanent page id, source file, source page number, rotation, and how many marks/tapes it carries.',
-    inputSchema: {}
+      'The current binder: totals plus page ids, source file and source page. Defaults to the first 300 pages; use startPage and pageCount to page through the complete binder after a reorder.',
+    inputSchema: {
+      startPage: z.number().int().min(1).max(1_000_000).optional().describe('1-based binder page to start listing; default 1'),
+      pageCount: z.number().int().min(1).max(300).optional().describe('Number of pages to list, 1-300; default 300')
+    }
   },
-  async () => {
+  async ({ startPage, pageCount }) => {
+    if (startPage !== undefined && startPage > Math.max(1, session.pages.length)) {
+      return fail(`startPage ${startPage} is outside this ${session.pages.length}-page binder`)
+    }
     // Which binder this is must never be left to inference: editing a private
     // copy while believing you are editing the open window is the whole failure
     // this feature exists to remove.
@@ -488,7 +518,7 @@ registerTool(
     return text(
       session.pages.length === 0
         ? `Empty binder. ${summary(session)}\n${where}${stale}`
-        : `${summary(session)}\n${where}${stale}\n\n${pageTable(session)}`
+        : `${summary(session)}\n${where}${stale}\n\n${pageTable(session, { startPage, pageCount })}`
     )
   }
 )
@@ -516,6 +546,7 @@ registerTool(
     await releaseSessionLease()
     session = newSession()
     sessionPath = null
+    pendingRepagination = null
     // A new document means a new run: run ids are seq-derived and would
     // otherwise collide with or leak into an unrelated binder's record.
     currentRun = null
@@ -586,6 +617,7 @@ registerTool(
 
       session = rebound.session
       currentRun = null
+      pendingRepagination = null
       const previousLease = sessionLease
       sessionPath = target
       sessionLease = nextLease
@@ -793,6 +825,141 @@ registerTool(
   async ({ pageCounts }) => {
     const tree = buildBookmarks(session, { pageCounts: pageCounts ?? false })
     return text(tree.length ? flatBookmarks(tree).join('\n') : 'No bookmarks.')
+  }
+)
+
+const bookmarkTemplateSchema = z.object({
+  version: z.literal(1),
+  id: z.string().min(1).max(128),
+  name: z.string().trim().min(1).max(120),
+  originSourceSignature: z.string().max(16000).optional(),
+  sections: z.array(z.object({
+    id: z.string().min(1).max(128),
+    path: z.array(z.string().trim().min(1).max(240)).min(1).max(32),
+    anchorKey: z.string().min(1).max(256),
+    anchorPageId: z.string().min(1).max(256),
+    pageIds: z.array(z.string().min(1).max(256)).min(1).max(10000)
+  }).strict()).min(1).max(100)
+}).strict()
+
+registerTool(
+  'binder_capture_bookmark_template',
+  {
+    title: 'Capture reusable bookmark order',
+    description:
+      'Create a data-only template from named bookmark sections in the order supplied. It includes each selected section’s bookmark title ancestry for reuse. Use keys from binder_bookmarks. Overlapping or ambiguous title paths are refused; rename duplicates before capture. Imported templates can instead be mapped explicitly during preview. The returned JSON can be previewed or exported to an approved local folder.',
+    inputSchema: {
+      name: z.string().trim().min(1).max(120),
+      bookmarkKeys: z.array(z.string().min(1)).min(1).max(100)
+    }
+  },
+  async ({ name, bookmarkKeys }) => {
+    const result = createRepaginationTemplate(session, name, bookmarkKeys)
+    return 'error' in result ? fail(result.error) : text(JSON.stringify(result.template, null, 2))
+  }
+)
+
+registerTool(
+  'binder_export_bookmark_template',
+  {
+    title: 'Export reusable bookmark template',
+    description:
+      'Write a validated data-only bookmark order template as a new .wptbookmarks.json file in an approved folder. The file includes selected section titles and their full bookmark title paths, plus anchor and page IDs; it contains no PDF page content. Never replaces an existing file.',
+    inputSchema: {
+      output: z.string(),
+      template: bookmarkTemplateSchema
+    }
+  },
+  async ({ output, template }) => {
+    const checked = parseRepaginationTemplate(template)
+    if ('error' in checked) return fail(checked.error)
+    try {
+      const target = resolveAllowedPath(output, { mustExist: false, purpose: 'exporting a bookmark template' })
+      if (!target.toLowerCase().endsWith('.wptbookmarks.json')) {
+        return fail('bookmark template output must end in .wptbookmarks.json')
+      }
+      await writeBookmarkTemplateFileExclusive(target, checked.template)
+      return text(`Exported bookmark template with ${checked.template.sections.length} section(s) to ${target}.`)
+    } catch (error) {
+      return fail(`bookmark template export refused: ${(error as Error).message}`)
+    }
+  }
+)
+
+registerTool(
+  'binder_import_bookmark_template',
+  {
+    title: 'Read reusable bookmark template',
+    description:
+      'Read and validate a bounded .wptbookmarks.json template from an approved local folder. Returns data only; the binder is unchanged until preview and explicit apply.',
+    inputSchema: { file: z.string() }
+  },
+  async ({ file }) => {
+    try {
+      const source = resolveAllowedPath(file, { mustExist: true, purpose: 'reading a bookmark template' })
+      if (!source.toLowerCase().endsWith('.wptbookmarks.json')) {
+        return fail('bookmark template input must end in .wptbookmarks.json')
+      }
+      const checked = parseRepaginationTemplate(await readBookmarkTemplateFile(source))
+      return 'error' in checked ? fail(checked.error) : text(JSON.stringify(checked.template, null, 2))
+    } catch (error) {
+      return fail(`bookmark template import refused: ${(error as Error).message}`)
+    }
+  }
+)
+
+registerTool(
+  'binder_preview_repagination',
+  {
+    title: 'Preview physical page order from bookmarks',
+    description:
+      'Resolve every template title path to current bookmarks and preview a complete physical page order. Ambiguous or missing anchors need explicit sectionId-to-bookmarkKey mappings. Unmatched pages retain their order at the end. Returns a previewId for explicit stale-checked apply.',
+    inputSchema: {
+      template: bookmarkTemplateSchema,
+      mappings: z.record(z.string(), z.string()).optional()
+    }
+  },
+  async ({ template, mappings }) => {
+    const checked = parseRepaginationTemplate(template)
+    if ('error' in checked) return fail(checked.error)
+    const preview = previewRepagination(session, checked.template, mappings ?? {})
+    if (!preview.ok) {
+      pendingRepagination = null
+      return text(JSON.stringify({ ok: false, preview }, null, 2))
+    }
+    const previewId = randomUUID()
+    pendingRepagination = { id: previewId, preview }
+    return text(JSON.stringify({ ok: true, previewId, preview }, null, 2))
+  }
+)
+
+registerTool(
+  'binder_apply_repagination',
+  {
+    title: 'Apply previewed physical repagination',
+    description:
+      'Apply the last successful bookmark order preview by its previewId. Refuses stale previews and never drops or duplicates pages. Reordering is a structural journal event; undoing an agent run cannot reverse it.',
+    inputSchema: { previewId: z.string().uuid() }
+  },
+  async ({ previewId }) => {
+    if (!pendingRepagination || pendingRepagination.id !== previewId) {
+      return fail('unknown or expired repagination preview; preview again')
+    }
+    const applied = applyRepagination(session, pendingRepagination.preview)
+    pendingRepagination = null
+    if ('error' in applied) return fail(applied.error)
+    const before = session.pages.map((page) => page.id)
+    const after = applied.session.pages.map((page) => page.id)
+    if (after.length !== before.length || new Set(after).size !== before.length ||
+        after.some((id) => !before.includes(id))) {
+      return fail('repagination did not preserve every page exactly once')
+    }
+    if (after.every((id, index) => id === before[index])) {
+      return text('Already in the previewed page order; no structural change recorded.')
+    }
+    session = applied.session
+    mutating('repaginate_pages', `Repaginated ${after.length} page(s) from a bookmark template`, true)
+    return text(`Repaginated ${after.length} page(s).\n\n${pageTable(session)}`)
   }
 )
 
@@ -1363,6 +1530,9 @@ interface Word {
   nx: number
   ny: number
   box: [number, number, number, number]
+  /** Native text only: page-local row and reading order from source-space grouping. */
+  r?: number
+  ro?: number
   /** Present only for OCR: 0-100. A guess, and labelled as one. */
   conf?: number
 }
@@ -2587,16 +2757,82 @@ registerTool(
   }
 )
 
+/** Locate a phrase within one printed row, preserving a single-word hit's old shape. */
+function phraseWords(words: Word[], text: string, needle: string, vertical: boolean): Word[] {
+  const lines = text.split(/\r?\n/).map((line) => line.replace(/\s+/g, ' ').trim().toLowerCase())
+  const firstToken = needle.split(' ')[0]
+  const maxWords = Math.min(64, needle.split(' ').length + 5)
+  const hits: Word[] = []
+  const hasNativeRows = words.every((word) => Number.isInteger(word.r) && Number.isInteger(word.ro))
+  const rows = new Map<number, Word[]>()
+  if (hasNativeRows) {
+    for (const word of words) {
+      const row = word.r!
+      if (!rows.has(row)) rows.set(row, [])
+      rows.get(row)!.push(word)
+    }
+  }
+  // Native rows are authoritative even for /Rotate pages and PDF drawing ops
+  // emitted out of order. OCR has no row ids, so retain a conservative check
+  // against the OCR line text and the candidate words' displayed geometry.
+  const candidates = hasNativeRows
+    ? [...rows.entries()].sort(([a], [b]) => a - b).map(([, row]) => row.sort((a, b) => a.ro! - b.ro!))
+    : [words]
+  for (const row of candidates) for (let i = 0; i < row.length; i++) {
+    if (!row[i].t.toLowerCase().includes(firstToken)) continue
+    let phrase = ''
+    for (let j = i; j < row.length && j < i + maxWords; j++) {
+      phrase += (j === i ? '' : ' ') + row[j].t
+      if (phrase.length > 256) break
+      const matchAt = phrase.toLowerCase().indexOf(needle)
+      if (matchAt < 0) continue
+      // The query must begin in this candidate word. Otherwise an earlier
+      // occurrence of its first token can make a much wider false hit.
+      if (matchAt >= row[i].t.length) continue
+      const matched = row.slice(i, j + 1)
+      if (!hasNativeRows) {
+        if (!lines.some((line) => line.includes(phrase.toLowerCase()))) break
+        const sameRow = matched.every((word) => {
+          const first = matched[0].box
+          const current = word.box
+          const firstCross = vertical ? (first[0] + first[2]) / 2 : (first[1] + first[3]) / 2
+          const currentCross = vertical ? (current[0] + current[2]) / 2 : (current[1] + current[3]) / 2
+          const firstHeight = vertical ? first[2] - first[0] : first[3] - first[1]
+          const currentHeight = vertical ? current[2] - current[0] : current[3] - current[1]
+          return Math.abs(currentCross - firstCross) <= 0.6 * Math.max(firstHeight, currentHeight)
+        })
+        if (!sameRow) break
+      }
+      const box: Word['box'] = [
+        Math.min(...matched.map((word) => word.box[0])),
+        Math.min(...matched.map((word) => word.box[1])),
+        Math.max(...matched.map((word) => word.box[2])),
+        Math.max(...matched.map((word) => word.box[3]))
+      ]
+      const confidence = matched.map((word) => word.conf).filter((value): value is number => value !== undefined)
+      hits.push({
+        t: phrase,
+        nx: Number(((box[0] + box[2]) / 2).toFixed(5)),
+        ny: Number(((box[1] + box[3]) / 2).toFixed(5)),
+        box,
+        ...(confidence.length ? { conf: Math.min(...confidence) } : {})
+      })
+      break
+    }
+  }
+  return hits
+}
+
 registerTool(
   'binder_find',
   {
     title: 'Find text in the binder',
     description:
-      'Search the binder for a figure or phrase and get back each hit WITH coordinates. Use "beside nx" with the hit ny to place a mark clear of extracted text. Raw nx/ny is the text center and would cover the figure. Beside is unavailable if a mark will not fit nearby; do not guess then. Clearance checks text boxes, not image content. Searches every page unless pageId is given. Case-insensitive substring match.',
+      'Search the binder for a figure or phrase on one printed row and get back each hit WITH coordinates. Use "beside nx" with the hit ny to place a mark clear of extracted text. Raw nx/ny is the text center and would cover the figure. Beside is unavailable if a mark will not fit nearby; do not guess then. Clearance checks text boxes, not image content. Searches every page unless pageId is given. Case-insensitive substring match.',
     inputSchema: {
-      query: z.string().min(1).describe('e.g. "84,200.00" or "Taxable interest"'),
+      query: z.string().trim().min(1).max(200).describe('e.g. "84,200.00" or "Taxable interest"'),
       pageId: z.string().optional().describe('Restrict to one page'),
-      limit: z.number().min(1).max(200).optional().describe('Max hits, default 50'),
+      limit: z.number().int().min(1).max(200).optional().describe('Max hits, default 50'),
       markSize: z.number().min(10).max(144).optional().describe('Mark size in points to reserve clearance for; default 24. Use the actual size if larger.'),
       ocr: z
         .boolean()
@@ -2608,7 +2844,7 @@ registerTool(
     const pages = pageId ? session.pages.filter((p) => p.id === pageId) : session.pages
     if (pageId && pages.length === 0) return fail(`unknown page id: ${pageId}`)
     const cap = limit ?? 50
-    const needle = query.toLowerCase()
+    const needle = query.replace(/\s+/g, ' ').toLowerCase()
     const hits: string[] = []
     const skipped: string[] = []
     try {
@@ -2619,8 +2855,10 @@ registerTool(
           skipped.push(page.id)
           continue
         }
-        for (const w of got.words) {
-          if (!w.t.toLowerCase().includes(needle)) continue
+        const matched = needle.includes(' ')
+          ? phraseWords(got.words, got.text, needle, page.rotate % 180 !== 0)
+          : got.words.filter((word) => word.t.toLowerCase().includes(needle))
+        for (const w of matched) {
           // An OCR hit is a guess. It is never presented like an exact reading:
           // a figure read at 61% and one read at 97% are different claims, and
           // the preparer signing the file is entitled to know which this is.
@@ -2630,7 +2868,7 @@ registerTool(
           // through a number. Offer a nearby position only when the whole
           // mark fits clear of extracted text and the page edge.
           const beside = besideText(w, got.words, pageSize(page), markSize ?? 24)
-          const evidence = got.source !== 'ocr' && parseMoney(w.t) !== null
+          const evidence = !needle.includes(' ') && got.source !== 'ocr' && parseMoney(w.t) !== null
             ? `  hitId ${occurrenceId(page, w)}  row ${w.row || w.t}` : ''
           hits.push(
             `${w.t}   [page ${page.id}  nx ${w.nx}  ny ${w.ny}  ${beside === null ? 'beside unavailable' : `beside nx ${beside}`}]${read}${evidence}`

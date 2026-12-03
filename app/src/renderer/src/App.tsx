@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { BookmarkPanel } from './components/BookmarkPanel'
+import { applyRepagination, createRepaginationTemplate, parseRepaginationTemplate,
+  type RepaginationPreview, type RepaginationTemplate } from './repagination'
 import { ReviewCenter, type ReviewTab } from './components/ReviewCenter'
 import { resolveHandoffItem } from './handoff'
 import { filingSections, recordReviewerFiling } from './review-filing'
@@ -117,6 +119,7 @@ import {
 } from './mark-preferences'
 
 const MOD = window.wpt.platform === 'darwin' ? '⌘' : 'Ctrl'
+const REPAGINATION_TEMPLATES_KEY = 'ledgerpdf:repagination-templates:v1'
 
 /**
  * How a legend page is recognised on rebuild. Must match the name main writes
@@ -171,6 +174,15 @@ export default function App(): React.JSX.Element {
   const [busy, setBusy] = useState(false)
   const [pageCounts, setPageCounts] = useState(true)
   const [includeTapeVariance, setIncludeTapeVariance] = useState(true)
+  const [repaginationTemplates, setRepaginationTemplates] = useState<RepaginationTemplate[]>(() => {
+    try {
+      const raw = JSON.parse(window.localStorage.getItem(REPAGINATION_TEMPLATES_KEY) ?? '[]') as unknown
+      return Array.isArray(raw) ? raw.flatMap((item) => {
+        const parsed = parseRepaginationTemplate(item)
+        return 'template' in parsed ? [parsed.template] : []
+      }) : []
+    } catch { return [] }
+  })
   const [sideW, setSideW] = useState(300)
   const [autoEditKey, setAutoEditKey] = useState<string | null>(null)
   const [armed, setArmed] = useState<{ kind: ToolKind; text?: string } | null>(null)
@@ -283,6 +295,11 @@ export default function App(): React.JSX.Element {
   const future = useRef<Session[]>([])
   const lastSaved = useRef(JSON.stringify(newSession()))
   const saving = useRef(false)
+
+  useEffect(() => {
+    try { window.localStorage.setItem(REPAGINATION_TEMPLATES_KEY, JSON.stringify(repaginationTemplates)) }
+    catch { setStatus('Bookmark template could not be saved on this computer.') }
+  }, [repaginationTemplates])
 
   const pages = session.pages
   /** Annotations an agent placed, so the status bar can say so on open. */
@@ -3037,6 +3054,28 @@ export default function App(): React.JSX.Element {
             <aside className="side">
               <BookmarkPanel
                 session={session}
+                templates={repaginationTemplates}
+                onCreateTemplate={(name, keys) => {
+                  const result = createRepaginationTemplate(session, name, keys)
+                  if ('error' in result) { setStatus(result.error); return result }
+                  setRepaginationTemplates((current) => [...current, result.template])
+                  setStatus(`Bookmark template “${result.template.name}” saved on this computer.`)
+                  return { id: result.template.id }
+                }}
+                onDeleteTemplate={(id) => {
+                  setRepaginationTemplates((current) => current.filter((template) => template.id !== id))
+                  setStatus('Bookmark template deleted from this computer.')
+                }}
+                onApplyRepagination={(preview: RepaginationPreview) => {
+                  const result = applyRepagination(session, preview)
+                  if ('error' in result) { setStatus(result.error); return result.error }
+                  if (result.session.pages.every((page, index) => page.id === session.pages[index]?.id)) {
+                    setStatus('Pages already match this template.')
+                    return null
+                  }
+                  apply(result.session, `Repaginated ${result.session.pages.length} pages from “${preview.template.name}”. ${preview.unfiledPageIds.length} unfiled page(s) moved to the end in their original order. ${MOD}Z to undo.`)
+                  return null
+                }}
                 pageCounts={pageCounts}
                 onTogglePageCounts={setPageCounts}
                 onRename={(key, title) =>

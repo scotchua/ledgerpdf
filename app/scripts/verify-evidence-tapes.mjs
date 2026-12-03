@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
@@ -66,8 +66,24 @@ for name, rows in [('summary',[('Reported', '25,250.00')]), ('jan',[('January re
   const exceptionId = (await call('binder_review_queue')).match(/fx_\d+/)[0]
   await call('binder_set_status', { pageId: ids[0], status: 'reviewed' })
   await call('binder_follow_up_footing_exception', { exceptionId, reason: 'Request February deposit support', by: 'QA' })
+  const stampLibrary = path.join(dir, 'receipts.wptstamps.json')
+  writeFileSync(stampLibrary, JSON.stringify({ format: 'ledgerpdf-stamp-library', version: 1,
+    stamps: ['RC'], meanings: { RC: 'Receipt checked against source' } }))
+  await call('binder_import_stamp_library', { file: stampLibrary, apply: true })
+  await call('binder_place_mark', { pageId: ids[0], kind: 'text', text: 'RC', nx: .2, ny: .2 })
   await call('binder_rotate_pages', { pageIds: [ids[2]], degrees: 90 })
-  await call('binder_move_pages', { pageIds: [ids[0]], beforeIndex: 4 })
+  const bookmarks = (await call('binder_bookmarks')).split('\n')
+  const keys = ['jan', 'feb', 'mar', 'summary'].map(name => {
+    const row = bookmarks.find(line => line.trimStart().startsWith(name + ' '))
+    const key = row?.match(/\[key (\S+) →/)?.[1]
+    assert.ok(key, 'missing source bookmark ' + name)
+    return key
+  })
+  const template = JSON.parse(await call('binder_capture_bookmark_template', { name: 'Receipts then summary', bookmarkKeys: keys }))
+  const plan = JSON.parse(await call('binder_preview_repagination', { template }))
+  assert.ok(plan.ok)
+  assert.deepEqual(plan.preview.targetPageIds, [ids[1], ids[2], ids[3], ids[0]])
+  await call('binder_apply_repagination', { previewId: plan.previewId })
   const editable = path.join(dir, 'editable.pdf')
   for (let i = 0; i < 2; i++) {
     await call('binder_save', { path: editable })
@@ -76,6 +92,7 @@ for name, rows in [('summary',[('Reported', '25,250.00')]), ('jan',[('January re
     await call('binder_open', { path: editable })
     const queue = await call('binder_review_queue')
     assert.ok(queue.includes(exceptionId) && queue.includes('250.00') && queue.includes('Request February deposit support'), queue)
+    assert.match(await call('binder_legend'), /Receipt checked against source/)
   }
   await call('binder_export', { output: path.join(dir, 'recipient.pdf'), flatten: true })
   python(`

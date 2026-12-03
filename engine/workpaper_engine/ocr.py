@@ -209,6 +209,13 @@ def ocr_lines(words: list[dict]) -> str:
             anchor = w["ny"]
         else:
             lines[-1].append(w)
-    return "\n".join(
-        " ".join(x["t"] for x in sorted(line, key=lambda x: x["nx"])) for line in lines
-    )
+    body = []
+    for row_index, line in enumerate(lines):
+        reading_order = sorted(line, key=lambda word: word["nx"])
+        for word_index, word in enumerate(reading_order):
+            # Reuse the displayed-line grouping for phrase search. Confidence
+            # stays on each OCR word; row identity does not make it exact text.
+            word["r"] = row_index
+            word["ro"] = word_index
+        body.append(" ".join(word["t"] for word in reading_order))
+    return "\n".join(body)

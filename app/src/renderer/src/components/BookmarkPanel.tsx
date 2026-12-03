@@ -1,4 +1,6 @@
 import { useEffect, useState } from 'react'
+import { RepaginationPanel } from './RepaginationPanel'
+import type { RepaginationPreview, RepaginationTemplate } from '../repagination'
 import {
   USER_BOOKMARK_PREFIX,
   buildBookmarks,
@@ -28,6 +30,10 @@ function findNode(nodes: BookmarkNode[], key: string): BookmarkNode | null {
 
 export function BookmarkPanel({
   session,
+  templates,
+  onCreateTemplate,
+  onDeleteTemplate,
+  onApplyRepagination,
   pageCounts,
   onTogglePageCounts,
   onRename,
@@ -44,6 +50,10 @@ export function BookmarkPanel({
   onAutoEditDone
 }: {
   session: Session
+  templates: RepaginationTemplate[]
+  onCreateTemplate: (name: string, keys: string[]) => { id: string } | { error: string }
+  onDeleteTemplate: (id: string) => void
+  onApplyRepagination: (preview: RepaginationPreview) => string | null
   pageCounts: boolean
   onTogglePageCounts: (next: boolean) => void
   onRename: (key: string, title: string | null) => void
@@ -271,6 +281,8 @@ export function BookmarkPanel({
           </div>
         </div>
       )}
+      <RepaginationPanel session={session} templates={templates}
+        onCreate={onCreateTemplate} onDelete={onDeleteTemplate} onApply={onApplyRepagination} />
     </div>
   )
 }

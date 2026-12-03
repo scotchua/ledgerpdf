@@ -143,12 +143,13 @@ def _lines_from_words(words: list[dict]) -> str:
         else:
             lines[-1].append(w)
     body = []
-    for line in lines:
-        row = " ".join(x["t"] for x in sorted(line, key=lambda x: x["_u"][0]))
+    for row_index, line in enumerate(lines):
+        reading_order = sorted(line, key=lambda word: word["_u"][0])
+        row = " ".join(word["t"] for word in reading_order)
         body.append(row)
-        # Use the same source-space grouping for every reader, including when
-        # the input PDF already carries /Rotate or a saved binder is reopened.
-        for word in line:
+        for word_index, word in enumerate(reading_order):
+            word["r"] = row_index
+            word["ro"] = word_index
             if any(ch.isdigit() for ch in word["t"]):
                 word["row"] = row[:320]
     return "\n".join(body)
