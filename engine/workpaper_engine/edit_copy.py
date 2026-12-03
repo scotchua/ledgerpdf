@@ -85,10 +85,12 @@ def _vera_italic_font() -> tuple[Path, bytes, str]:
 def _vera_bold_italic_font() -> tuple[Path, bytes, str]:
     path = Path(reportlab.__file__).parent / "fonts" / "VeraBI.ttf"
     content = path.read_bytes()
-    if (not 1000 <= len(content) <= 2_000_000 or _truetype_face(content) != "bold-italic" or
+    digest = sha256(content).hexdigest()
+    if (digest != "fca0d4eeac1ced7e75e1b2274c869a351d2d83b5ed1f61d249e7bcc477c33ebe" or
+            _truetype_face(content) != "bold-italic" or
             _truetype_names(content) != ("BitstreamVeraSans-BoldOblique", "Bold Oblique")):
         raise ValueError("The bundled bold italic replacement font is unavailable.")
-    return path, content, sha256(content).hexdigest()
+    return path, content, digest
 
 
 def _revision(parent: str, target: str, edited_at: str, page_id: str) -> str:
