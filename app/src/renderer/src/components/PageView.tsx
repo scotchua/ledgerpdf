@@ -102,6 +102,7 @@ export function PageView({
   session,
   sourceHighlight,
   sourceJumpSeq,
+  backToTapeSeq,
   markReveal,
   page,
   pageIndex,
@@ -134,6 +135,7 @@ export function PageView({
   session: Session
   sourceHighlight: TapeSource | null
   sourceJumpSeq: number
+  backToTapeSeq: number
   markReveal: { location: MarkLocation; seq: number } | null
   page: BinderPage | null
   pageIndex: number
@@ -178,6 +180,8 @@ export function PageView({
   /** The one pending arrival fallback, so a stale one cannot clear a live jump. */
   const settleTimer = useRef(0)
   const consumedMarkReveal = useRef<number | null>(null)
+  const consumedSourceJump = useRef<number | null>(null)
+  const consumedBackToTape = useRef(backToTapeSeq)
 
   const pages = session.pages
 
@@ -299,18 +303,31 @@ export function PageView({
     // a dependency linter is ever added here.
   }, [pageIndex, topsKey, sourceHighlight])
 
-  /** Figure jumps target the ink, rather than just the top of its page. */
+  /** Figure jumps target the ink in both axes, including on rotated pages. */
   useLayoutEffect(() => {
     if (!sourceHighlight) return
-    const index = pages.findIndex((item) => item.id === sourceHighlight.page)
     const el = scroller.current
-    if (!el || index < 0 || tops[index] === undefined) return
-    const mid = (sourceHighlight.rect[1] + sourceHighlight.rect[3]) / 2
-    const target = Math.min(Math.max(0, totalHeight - el.clientHeight),
-      Math.max(0, tops[index] + mid * heights[index] - el.clientHeight * 0.42))
+    if (!el || page?.id !== sourceHighlight.page || consumedSourceJump.current === sourceJumpSeq) return
+    const slot = Array.from(el.querySelectorAll<HTMLElement>('.page-slot'))
+      .find((item) => item.dataset.pageId === sourceHighlight.page)
+    if (!slot) return
+    const slotRect = slot.getBoundingClientRect()
+    const scrollerRect = el.getBoundingClientRect()
+    const target = markRevealTarget({
+      pageTop: el.scrollTop + slotRect.top - scrollerRect.top,
+      pageHeight: slotRect.height,
+      pageLeft: el.scrollLeft + slotRect.left - scrollerRect.left,
+      pageWidth: slotRect.width,
+      nx: (sourceHighlight.rect[0] + sourceHighlight.rect[2]) / 2,
+      ny: (sourceHighlight.rect[1] + sourceHighlight.rect[3]) / 2,
+      viewportWidth: el.clientWidth, viewportHeight: el.clientHeight,
+      contentWidth: el.scrollWidth, contentHeight: el.scrollHeight
+    })
+    consumedSourceJump.current = sourceJumpSeq
     programmatic.current = true
-    programmaticTarget.current = target
-    el.scrollTo({ top: target, behavior: 'auto' })
+    programmaticTarget.current = target.top
+    el.scrollTo({ ...target, behavior: 'auto' })
+    setScrollTop(target.top)
     if (settleTimer.current) window.clearTimeout(settleTimer.current)
     settleTimer.current = window.setTimeout(() => {
       programmatic.current = false
@@ -318,7 +335,39 @@ export function PageView({
       settleTimer.current = 0
     }, 1200)
     requestAnimationFrame(() => el.querySelector<HTMLElement>('[data-source-highlight="true"]')?.focus({ preventScroll: true }))
-  }, [sourceHighlight, sourceJumpSeq, topsKey])
+  }, [sourceHighlight, sourceJumpSeq, page?.id, topsKey])
+
+  /** Only the explicit Back command restores tape context. Other clears leave the viewport alone. */
+  useLayoutEffect(() => {
+    if (sourceHighlight || consumedBackToTape.current === backToTapeSeq) return
+    const tape = (session.tapes ?? []).find((item) => item.id === activeTapeId)
+    const el = scroller.current
+    if (!tape || !el || page?.id !== tape.page) return
+    const slot = Array.from(el.querySelectorAll<HTMLElement>('.page-slot'))
+      .find((item) => item.dataset.pageId === tape.page)
+    if (!slot) return
+    const slotRect = slot.getBoundingClientRect()
+    const scrollerRect = el.getBoundingClientRect()
+    const target = markRevealTarget({
+      pageTop: el.scrollTop + slotRect.top - scrollerRect.top,
+      pageHeight: slotRect.height,
+      pageLeft: el.scrollLeft + slotRect.left - scrollerRect.left,
+      pageWidth: slotRect.width, nx: tape.nx, ny: tape.ny,
+      viewportWidth: el.clientWidth, viewportHeight: el.clientHeight,
+      contentWidth: el.scrollWidth, contentHeight: el.scrollHeight
+    })
+    consumedBackToTape.current = backToTapeSeq
+    programmatic.current = true
+    programmaticTarget.current = target.top
+    el.scrollTo({ ...target, behavior: 'auto' })
+    setScrollTop(target.top)
+    if (settleTimer.current) window.clearTimeout(settleTimer.current)
+    settleTimer.current = window.setTimeout(() => {
+      programmatic.current = false
+      programmaticTarget.current = null
+      settleTimer.current = 0
+    }, 1200)
+  }, [sourceHighlight, activeTapeId, page?.id, backToTapeSeq, topsKey])
 
   /** Land once from the measured page slot; its canvas and marks may still be virtual. */
   useLayoutEffect(() => {

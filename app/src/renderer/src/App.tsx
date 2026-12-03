@@ -241,6 +241,12 @@ export default function App(): React.JSX.Element {
   const [keypadOpen, setKeypadOpen] = useState(true)
   const [sourceHighlight, setSourceHighlight] = useState<TapeSource | null>(null)
   const [sourceJumpSeq, setSourceJumpSeq] = useState(0)
+  const [backToTapeSeq, setBackToTapeSeq] = useState(0)
+  const showTapeSource = useCallback((target: TapeSource) => {
+    // Keep every non-null highlight paired with a fresh navigation request.
+    setSourceHighlight(target)
+    setSourceJumpSeq((number) => number + 1)
+  }, [])
   const displayedSourceHighlight = sourceHighlightForPage(sourceHighlight, currentId)
   const [markSizes, setMarkSizes] = useState<MarkSizePreferences>({})
   const [shapeColor, setShapeColor] = useState<ShapeColor>('red')
@@ -1239,14 +1245,13 @@ export default function App(): React.JSX.Element {
           !sourceWordPresent(extracted.words ?? [], page, target)) throw new Error('Printed figure could not be verified')
       setCurrentId(page.id)
       setSelected(new Set([page.id]))
-      setSourceHighlight(target)
-      setSourceJumpSeq((number) => number + 1)
+      showTapeSource(target)
       setStatus(`Showing printed figure ${target.text} on page ${session.pages.indexOf(page) + 1}.`)
     } catch {
       setSourceHighlight(null)
       setStatus('Printed figure could not be verified. Relink this line to a current source.')
     }
-  }, [session])
+  }, [session, showTapeSource])
 
   const compareStatedTotal = useCallback((raw: string) => {
     if (!activeTapeId) return
@@ -3143,6 +3148,7 @@ export default function App(): React.JSX.Element {
               markReveal={markReveal}
               sourceHighlight={displayedSourceHighlight}
               sourceJumpSeq={sourceJumpSeq}
+              backToTapeSeq={backToTapeSeq}
               page={current}
               pageIndex={currentIndex}
               pageCount={pages.length}
@@ -3320,6 +3326,7 @@ export default function App(): React.JSX.Element {
             setSourceHighlight(null)
             setCurrentId(activeTape.page)
             setSelected(new Set([activeTape.page]))
+            setBackToTapeSeq((number) => number + 1)
             setStatus(`Returned to tape on page ${session.pages.findIndex((page) => page.id === activeTape.page) + 1}.`)
           }}
           onCompareStated={compareStatedTotal}
