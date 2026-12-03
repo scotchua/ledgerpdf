@@ -64,6 +64,9 @@ def handle(command: dict) -> dict:
     if cmd == "searchable_copy_info":
         from .searchable_copy import searchable_copy_info
         return {"ok": True, "result": searchable_copy_info(command)}
+    if cmd in ("redaction_copy_info", "redaction_copy_preview", "redaction_copy_apply"):
+        from .redaction_copy import redaction_copy
+        return {"ok": True, "result": redaction_copy(command, cmd.removeprefix("redaction_copy_"))}
     if cmd == "searchable_copy_preview":
         from .searchable_copy import searchable_copy_preview
         return {"ok": True, "result": searchable_copy_preview(command)}

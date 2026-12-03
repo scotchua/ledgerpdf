@@ -1,6 +1,6 @@
 /** Private staging and exclusive publication for file-scoped MCP edits. */
 import { createHash } from 'node:crypto'
-import { chmodSync, closeSync, constants, fstatSync, lstatSync, linkSync, mkdtempSync, openSync,
+import { closeSync, constants, fstatSync, lstatSync, linkSync, mkdtempSync, openSync,
   readFileSync, readSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { connect } from 'node:net'
 import path from 'node:path'
@@ -46,26 +46,30 @@ export interface EditCopyStage {
   directoryIdentity: Identity
 }
 
+export function isEditCopyStagePath(file: string): boolean {
+  return file.split(path.sep).some(part => /^\.ledgerpdf-edit-copy-/i.test(part))
+}
+
 export function createEditCopyStage(output: string): EditCopyStage {
   const parent = realpathSync(path.dirname(output))
+  if (isEditCopyStagePath(output) || isEditCopyStagePath(parent))
+    throw new Error('Choose a destination outside the private PDF preparation folder.')
   const parentIdentity = identity(parent)
+  // mkdtemp creates a 0700 directory on POSIX. Windows inherits its parent's ACL.
   const directory = mkdtempSync(path.join(parent, '.ledgerpdf-edit-copy-'))
-  // mkdtemp is private on POSIX; Windows inherits the parent's ACL. chmod on
-  // Windows can fail despite the directory being restricted to its owner.
-  if (process.platform !== 'win32') chmodSync(directory, 0o700)
   return { directory, file: path.join(directory, 'draft.pdf'), parent,
     parentIdentity, directoryIdentity: identity(directory) }
 }
 
 /** `recheck` and linkSync execute in one JavaScript turn, with no await gap. */
 export function publishEditCopyStage(stage: EditCopyStage, output: string,
-  expectedOutputSha256: string, recheck: () => void): void {
+  expectedOutputSha256: string, recheck: () => void, maxOutputBytes?: number): void {
   if (realpathSync(path.dirname(output)) !== stage.parent ||
       !sameIdentity(identity(stage.parent), stage.parentIdentity) ||
       !sameIdentity(identity(stage.directory), stage.directoryIdentity)) {
     throw new Error('The destination folder changed while preparing this copy. Try again.')
   }
-  if (sha256FileSync(stage.file) !== expectedOutputSha256.toLowerCase()) {
+  if (sha256FileSync(stage.file, maxOutputBytes) !== expectedOutputSha256.toLowerCase()) {
     throw new Error('The prepared PDF changed before publication. Try again.')
   }
   recheck()

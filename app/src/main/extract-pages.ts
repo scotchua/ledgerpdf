@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { lstat, realpath, stat } from 'node:fs/promises'
 import { realpathSync, statSync } from 'node:fs'
 import path from 'node:path'
@@ -10,19 +10,24 @@ import { cropPageApplySchema, cropPageInfoSchema, cropPagePlanSchema, cropPagePr
   type CropPageInfo, type CropPagePlan, type CropPagePreview } from '../shared/crop-page'
 import { searchableCopyApplySchema, searchableCopyBackendSchema, searchableCopyInfoSchema,
   searchableCopyPreviewSchema, type SearchableCopyBackend, type SearchableCopyPreview } from '../shared/searchable-copy'
+import { redactionCopyApplySchema, redactionCopyInfoSchema, redactionCopyPreviewSchema,
+  redactionCopyRectSchema, redactionOutputByteLimit, type RedactionCopyPreview } from '../shared/redaction-copy'
 import { cleanupEditCopyStage, createEditCopyStage, publishEditCopyStage,
-  sha256FileSync } from '../mcp/edit-copy-file'
+  isEditCopyStagePath, sha256FileSync } from '../mcp/edit-copy-file'
 
 const MAX_SOURCE_BYTES = 128 * 1024 * 1024
 interface PickedPdf { chosen: string; canonical: string; dev: bigint; ino: bigint }
 interface SourceGrant extends PickedPdf {
   id: string
+  redaction: boolean
   info: ExtractInfo
   generation: number
   preview?: { plan: ExtractPlan; result: ExtractPreview }
   cropInfo?: CropPageInfo
   cropPreview?: { plan: CropPagePlan; result: CropPagePreview }
   searchablePreview?: { pageIndex: number; result: SearchableCopyPreview }
+  redactionPreview?: RedactionCopyPreview
+  redactionPage?: { index: number; width: number; height: number; pngDigest: string }
   devCropInfoFailedOnce?: boolean
   saving: boolean
 }
@@ -55,8 +60,7 @@ async function stillPicked(file: PickedPdf): Promise<boolean> {
 
 function isApplicationPrivatePdf(file: PickedPdf, isActiveWorkingCopy?: (canonical: string) => boolean): boolean {
   if (isActiveWorkingCopy?.(file.canonical)) return true
-  return [file.chosen, file.canonical].some(location =>
-    location.split(path.sep).some(part => /^\.ledgerpdf-edit-copy-/i.test(part)))
+  return [file.chosen, file.canonical].some(isEditCopyStagePath)
 }
 
 class ExtractUserError extends Error {}
@@ -103,6 +107,18 @@ function safeBoundaryError(error: unknown): ExtractUserError {
   if ((error as NodeJS.ErrnoException | null)?.code === 'EEXIST')
     return refuse('That destination already exists. Choose a new PDF filename.')
   return refuse('The PDF copy could not be prepared safely. The source PDF was not modified.')
+}
+
+function redactionError(reason: unknown): ExtractUserError {
+  const code = typeof reason === 'string' ? /\bREDACTION_[A-Z_]+\b/.exec(reason)?.[0] : ''
+  switch (code) {
+    case 'REDACTION_UNSUPPORTED_PDF': return refuse('Choose an eligible ordinary PDF within the page and image limits.')
+    case 'REDACTION_INVALID_RECT': return refuse('Choose a rectangle with positive width and height inside the page.')
+    case 'REDACTION_SOURCE_CHANGED': return refuse('The PDF or redaction preview changed. Choose your source and preview again.')
+    case 'REDACTION_OUTPUT_EXISTS': return refuse('That filename is already in use. Choose a new PDF filename.')
+    case 'REDACTION_WRITE_FAILED': return refuse('Could not save the redacted copy. Choose another new filename or folder.')
+    default: return refuse('The image-only redacted copy could not be verified.')
+  }
 }
 
 async function destination(output: string, source: SourceGrant, purpose = 'extracted pages'): Promise<string> {
@@ -256,10 +272,10 @@ export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hidd
   const watched = new WeakSet<WebContents>()
   const pdfFilter = [{ name: 'PDF document', extensions: ['pdf'] }]
 
-  async function sourceFor(event: IpcMainInvokeEvent, id: unknown): Promise<SourceGrant> {
+  async function sourceFor(event: IpcMainInvokeEvent, id: unknown, redaction = false): Promise<SourceGrant> {
     assertTrusted(event)
     const source = sources.get(event.sender)
-    if (!source || source.id !== id || !await stillPicked(source))
+    if (!source || source.id !== id || source.redaction !== redaction || !await stillPicked(source))
       throw refuse('Choose the saved PDF again.')
     return source
   }
@@ -270,13 +286,15 @@ export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hidd
       assertTrusted(event)
       if (event.sender.isDestroyed?.() || sources.get(event.sender) !== source ||
           (pin && source.preview !== pin))
-        throw refuse('The extraction selection changed. Preview the pages again.')
+        throw refuse(source.redaction ? 'The redaction source changed. Choose it and preview again.' :
+          'The extraction selection changed. Preview the pages again.')
       const canonical = realpathSync(source.chosen)
       const info = statSync(canonical, { bigint: true })
       if (canonical !== source.canonical || !info.isFile() || info.dev !== source.dev ||
           info.ino !== source.ino || info.size > BigInt(MAX_SOURCE_BYTES) ||
           sha256FileSync(canonical, MAX_SOURCE_BYTES) !== source.info.source_sha256)
-        throw refuse('The selected PDF changed. Choose it again before extracting pages.')
+        throw refuse(source.redaction ? 'The selected PDF changed. Choose it again before redacting the copy.' :
+          'The selected PDF changed. Choose it again before extracting pages.')
     } catch (error) { throw safeBoundaryError(error) }
   }
 
@@ -307,7 +325,7 @@ export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hidd
 
   ipcMain.handle('extractPages:open', async (event, mode: unknown = 'extract'): Promise<ExtractSelection | null> => {
     assertTrusted(event)
-    if (mode !== 'extract' && mode !== 'crop' && mode !== 'searchable')
+    if (mode !== 'extract' && mode !== 'crop' && mode !== 'searchable' && mode !== 'redact')
       throw refuse('Choose a PDF copy operation.')
     if (!watched.has(event.sender)) {
       const sender = event.sender
@@ -325,13 +343,13 @@ export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hidd
     choices.set(event.sender, choice)
     let chosen: string | null
     try {
-      const scripted = hiddenDevTest && (mode === 'searchable'
+      const scripted = hiddenDevTest && (mode === 'redact' ? process.env.WPT_DEV_REDACTION_SOURCE : mode === 'searchable'
         ? process.env.WPT_DEV_SEARCHABLE_SOURCE || process.env.WPT_DEV_EXTRACT_SOURCE
         : mode === 'crop' ? process.env.WPT_DEV_CROP_SOURCE || process.env.WPT_DEV_EXTRACT_SOURCE
         : process.env.WPT_DEV_EXTRACT_SOURCE)
       if (scripted) chosen = path.resolve(scripted)
       else {
-        const options: Electron.OpenDialogOptions = { title: mode === 'searchable'
+        const options: Electron.OpenDialogOptions = { title: mode === 'redact' ? 'Choose a PDF to redact as a separate image-only copy' : mode === 'searchable'
           ? 'Choose a scanned PDF for a searchable copy' : mode === 'crop'
           ? 'Choose a saved PDF to crop a page' : 'Choose a saved PDF to extract pages',
           properties: ['openFile'], filters: pdfFilter }
@@ -352,9 +370,13 @@ export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hidd
     }
     if (isApplicationPrivatePdf(file, isActiveWorkingCopy))
       throw refuse('Choose an ordinary saved PDF, not a binder working copy or temporary draft.')
-    const raw = await engine({ cmd: mode === 'searchable' ? 'searchable_copy_info' : 'extract_info',
-      path: file.canonical }, mode === 'searchable' ? safeSearchableEngineError : safeEngineError)
-    const checked = (mode === 'searchable' ? searchableCopyInfoSchema : extractInfoSchema).safeParse(raw)
+    const inspection = mode === 'redact'
+      ? { cmd: 'redaction_copy_info', error: redactionError, schema: redactionCopyInfoSchema }
+      : mode === 'searchable'
+        ? { cmd: 'searchable_copy_info', error: safeSearchableEngineError, schema: searchableCopyInfoSchema }
+        : { cmd: 'extract_info', error: safeEngineError, schema: extractInfoSchema }
+    const raw = await engine({ cmd: inspection.cmd, path: file.canonical }, inspection.error)
+    const checked = inspection.schema.safeParse(raw)
     if (!checked.success) throw new Error('The PDF page count or labels could not be verified.')
     let latest: PickedPdf
     try { latest = await picked(chosen) }
@@ -369,7 +391,7 @@ export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hidd
     } catch (error) { throw safeBoundaryError(error) }
     const prior = sources.get(event.sender)
     if (prior) { ++prior.generation; delete prior.preview; delete prior.cropInfo; delete prior.cropPreview; delete prior.searchablePreview }
-    const grant: SourceGrant = { ...file, id: randomUUID(), info: checked.data,
+    const grant: SourceGrant = { ...file, id: randomUUID(), redaction: mode === 'redact', info: checked.data,
       generation: 0, saving: false }
     sources.set(event.sender, grant)
     return { sourceId: grant.id, name: path.basename(chosen), ...grant.info }
@@ -395,6 +417,7 @@ export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hidd
       delete source.preview
       delete source.cropPreview
       delete source.searchablePreview
+      delete source.redactionPreview
     }
   })
 
@@ -654,6 +677,114 @@ export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hidd
       const safe = safeBoundaryError(error)
       if (/changed|choose the saved PDF again/i.test(safe.message)) delete source.searchablePreview
       throw safe
+    } finally {
+      source.saving = false
+    }
+  })
+
+  function redactionPageNumber(raw: unknown, source: SourceGrant): number {
+    if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0 || raw >= source.info.page_count)
+      throw refuse('Choose a physical page in this PDF.')
+    return raw
+  }
+
+  ipcMain.handle('redactionCopy:page', async (event, id: unknown, rawIndex: unknown) => {
+    const source = await sourceFor(event, id, true)
+    if (source.saving) throw refuse('Finish saving the current copy first.')
+    const pageIndex = redactionPageNumber(rawIndex, source)
+    const generation = ++source.generation
+    delete source.redactionPage
+    delete source.redactionPreview
+    const response = redactionCopyInfoSchema.safeParse(await engine({ cmd: 'redaction_copy_info',
+      path: source.canonical, source_sha256: source.info.source_sha256, page_index: pageIndex,
+      include_images: true }, redactionError))
+    if (source.generation !== generation) throw refuse('The selected page changed.')
+    currentSourceSync(event, source)
+    if (!response.success || !response.data.before_png || !response.data.width_pixels || !response.data.height_pixels ||
+        response.data.source_sha256 !== source.info.source_sha256 || response.data.page_index !== pageIndex ||
+        response.data.page_count !== source.info.page_count || response.data.label !== source.info.labels[pageIndex])
+      throw redactionError(undefined)
+    source.redactionPage = { index: pageIndex, width: response.data.width_pixels, height: response.data.height_pixels,
+      pngDigest: createHash('sha256').update(response.data.before_png).digest('hex') }
+    return response.data
+  })
+
+  ipcMain.handle('redactionCopy:preview', async (event, id: unknown, rawIndex: unknown, rawRect: unknown) => {
+    const source = await sourceFor(event, id, true)
+    if (source.saving) throw refuse('Finish saving the current copy first.')
+    const pageIndex = redactionPageNumber(rawIndex, source)
+    const page = source.redactionPage
+    const rect = redactionCopyRectSchema.safeParse(rawRect)
+    if (!page || page.index !== pageIndex) throw refuse('Load the original page before placing the redaction.')
+    if (!rect.success) throw redactionError('REDACTION_INVALID_RECT')
+    const generation = ++source.generation
+    delete source.redactionPreview
+    const response = redactionCopyPreviewSchema.safeParse(await engine({ cmd: 'redaction_copy_preview',
+      path: source.canonical, source_sha256: source.info.source_sha256, page_index: pageIndex,
+      rect: rect.data, include_images: true }, redactionError))
+    if (generation !== source.generation || page !== source.redactionPage) throw refuse('The selected redaction changed.')
+    currentSourceSync(event, source)
+    if (!response.success || !response.data.before_png || !response.data.after_png ||
+        createHash('sha256').update(response.data.before_png).digest('hex') !== page.pngDigest ||
+        response.data.page_index !== pageIndex || response.data.page_count !== source.info.page_count ||
+        response.data.source_sha256 !== source.info.source_sha256 || response.data.label !== source.info.labels[pageIndex] ||
+        response.data.width_pixels !== page.width || response.data.height_pixels !== page.height ||
+        !sameBox(response.data.rect, rect.data)) throw redactionError(undefined)
+    source.redactionPreview = response.data
+    return response.data
+  })
+
+  ipcMain.handle('redactionCopy:save', async (event, id: unknown, token: unknown): Promise<ExtractSaved | null> => {
+    const source = await sourceFor(event, id, true)
+    const pin = source.redactionPreview
+    if (source.saving) throw refuse('Finish saving the current copy first.')
+    if (!pin || token !== pin.preview_id) throw refuse('Preview the selected redaction before saving.')
+    const recheck = (): void => {
+      currentSourceSync(event, source)
+      if (source.redactionPreview !== pin) throw refuse('The redaction changed. Preview the selected rectangle again.')
+    }
+    source.saving = true
+    try {
+      const scripted = hiddenDevTest && process.env.WPT_DEV_REDACTION_SAVE
+      let output = scripted ? path.resolve(scripted) : null
+      if (!output) {
+        const { dir, name } = path.parse(source.chosen)
+        const options: Electron.SaveDialogOptions = { title: 'Save image-only redacted PDF',
+          defaultPath: path.join(dir, name + ' (redacted).pdf'), filters: pdfFilter }
+        const parent = BrowserWindow.fromWebContents(event.sender)
+        const choice = parent ? await dialog.showSaveDialog(parent, options) : await dialog.showSaveDialog(options)
+        if (choice.canceled || !choice.filePath) return null
+        output = choice.filePath
+      }
+      output = await destination(output, source, 'redacted copy')
+      recheck()
+      const stage = createEditCopyStage(output)
+      let saved: ExtractSaved | undefined
+      let failure: ExtractUserError | undefined
+      try {
+        const result = redactionCopyApplySchema.safeParse(await engine({ cmd: 'redaction_copy_apply',
+          path: source.canonical, source_sha256: pin.source_sha256, page_index: pin.page_index,
+          rect: pin.rect, preview_id: pin.preview_id, output_path: stage.file }, redactionError))
+        if (!result.success || result.data.output_path !== stage.file || result.data.source_sha256 !== pin.source_sha256 ||
+            result.data.page_count !== pin.page_count || result.data.page_index !== pin.page_index ||
+            result.data.label !== pin.label || result.data.preview_id !== pin.preview_id ||
+            result.data.width_pixels !== pin.width_pixels || result.data.height_pixels !== pin.height_pixels ||
+            !sameBox(result.data.rect, pin.rect) || !sameBox(result.data.mask_pixels, pin.mask_pixels))
+          throw redactionError(undefined)
+        publishEditCopyStage(stage, output, result.data.output_sha256, recheck, redactionOutputByteLimit)
+        saved = { output, outputSha256: result.data.output_sha256 }
+        delete source.redactionPreview
+        return saved
+      } catch (error) {
+        failure = safeBoundaryError(error)
+        throw failure
+      } finally {
+        const cleaned = cleanupEditCopyStage(stage, removeStage)
+        if (saved && !cleaned) saved.cleanupIncomplete = true
+        if (failure && !cleaned) throw refuse(failure.message + ' A private temporary copy may remain in the selected folder.')
+      }
+    } catch (error) {
+      throw safeBoundaryError(error)
     } finally {
       source.saving = false
     }
