@@ -1227,11 +1227,11 @@ and after the change. The original text remains in the new file's edit history.
 To remove the underlying text in a selected area, use **Redact a PDF copy**.
 For a PDF with an embedded subset font, enable the optional font-substitution
 choice to see eligible text runs. Select a run and confirm **Bitstream Vera Sans**
-for regular text or **Bitstream Vera Sans Bold** for supported bold text
+for regular text, **Bitstream Vera Sans Bold** for bold, or **Bitstream Vera Sans Oblique** for italic
 to preview the same occurrence in the bundled font. Compare the letter shapes,
 weight, spacing and fit in the two images before saving. The replacement uses
-an embedded font so readers can display it offline. This supports upright
-horizontal text with a verified regular or bold face and verified glyphs. The agent uses the same explicit
+an embedded font so readers can display it offline. This supports horizontal
+text with a verified font face and verified glyphs. The agent uses the same explicit
 `fontStrategy: "substitute-vera"` for discovery, preview and apply.
 
 Saving creates a new file. Scanned text, signed or tagged

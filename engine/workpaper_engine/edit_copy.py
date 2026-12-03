@@ -40,6 +40,7 @@ MAX_EVIDENCE_REVISIONS = 5000
 SUBSTITUTE_VERA = "substitute-vera"
 REPLACEMENT_FONT = "Bitstream Vera Sans"
 REPLACEMENT_BOLD_FONT = "Bitstream Vera Sans Bold"
+REPLACEMENT_ITALIC_FONT = "Bitstream Vera Sans Oblique"
 _SUBSET_NAME = re.compile(r"^[A-Z]{6}\+[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$")
 MAX_SOURCE_FONT_BYTES = 2_000_000
 MAX_SOURCE_FONT_TOTAL_BYTES = 8_000_000
@@ -68,6 +69,15 @@ def _vera_bold_font() -> tuple[Path, bytes, str]:
     content = path.read_bytes()
     if not 1000 <= len(content) <= 2_000_000 or _truetype_face(content) != "bold":
         raise ValueError("The bundled bold replacement font is unavailable.")
+    return path, content, sha256(content).hexdigest()
+
+
+def _vera_italic_font() -> tuple[Path, bytes, str]:
+    path = Path(reportlab.__file__).parent / "fonts" / "VeraIt.ttf"
+    content = path.read_bytes()
+    if (not 1000 <= len(content) <= 2_000_000 or _truetype_face(content) != "italic" or
+            _truetype_names(content) != ("BitstreamVeraSans-Oblique", "Oblique")):
+        raise ValueError("The bundled italic replacement font is unavailable.")
     return path, content, sha256(content).hexdigest()
 
 
@@ -290,7 +300,7 @@ def _resource_font_aliases(font: Dictionary) -> set[str] | None:
     return aliases or None
 
 
-def _truetype_face(content: bytes) -> str | None:
+def _truetype_style(content: bytes) -> tuple[str, float] | None:
     """Check the embedded program's own style bits, not only PDF metadata."""
     try:
         if len(content) < 12 or content[:4] != b"\x00\x01\x00\x00":
@@ -316,19 +326,35 @@ def _truetype_face(content: bytes) -> str | None:
         width_class = struct.unpack_from(">H", content, os2 + 6)[0]
         selection = struct.unpack_from(">H", content, os2 + 62)[0]
         italic = struct.unpack_from(">i", content, post + 4)[0]
-        # fsSelection bits 0..4 and 9 denote italic, underscored, negative,
-        # outlined, struck-out, or oblique. None is a plain filled face.
-        if (italic != 0 or width_class != 5 or mac_style & ~0b11 or
-                selection & 0x21F):
+        # Intrinsic weight, italic angle, macStyle and fsSelection must agree.
+        # Reject other synthetic or combined styles, including bold italic.
+        if width_class != 5 or mac_style & ~0b11 or selection & 0x21E:
             return None
-        if mac_style & 0b11 == 0 and 350 <= weight <= 450 and selection & 0b100000 == 0:
-            return "regular"
-        if (mac_style & 0b11 == 1 and weight == 700 and
-                selection & 0b100000 and not selection & 0b1000000):
-            return "bold"
+        if (mac_style & 0b11 == 0 and italic == 0 and 350 <= weight <= 450 and
+                selection & 0b100001 == 0):
+            return "regular", 0.
+        if (mac_style & 0b11 == 1 and italic == 0 and weight == 700 and
+                selection & 0b100000 and not selection & 0b1000001):
+            return "bold", 0.
+        if (mac_style == 2 and 350 <= weight <= 450 and
+                selection & 0x61 == 1 and -25 <= italic / 65536 <= -3 and post_len >= 16):
+            # A producer may omit Serif and FixedPitch from the PDF descriptor.
+            # Admit only proportional Latin text whose OS/2 family class and
+            # PANOSE serif style both identify a sans-serif face.
+            family_class = content[os2 + 30]
+            family_type, serif_style, _, proportion = content[os2 + 32:os2 + 36]
+            fixed_pitch = struct.unpack_from(">I", content, post + 12)[0]
+            if (family_class == 8 and family_type == 2 and 11 <= serif_style <= 15 and
+                    2 <= proportion <= 8 and fixed_pitch == 0):
+                return "italic", italic / 65536
         return None
     except (struct.error, ValueError):
         return None
+
+
+def _truetype_face(content: bytes) -> str | None:
+    style = _truetype_style(content)
+    return style[0] if style is not None else None
 
 
 def _truetype_names(content: bytes) -> tuple[str | None, str | None] | None:
@@ -365,8 +391,8 @@ def _truetype_names(content: bytes) -> tuple[str | None, str | None] | None:
         return None
 
 
-def _decoded_font_digest(stream: pikepdf.Stream) -> tuple[str, int, str, str | None, str | None] | None:
-    """Hash only a bounded upright TrueType stream with one known filter."""
+def _decoded_font_digest(stream: pikepdf.Stream) -> tuple[str, int, str, str | None, str | None, float] | None:
+    """Hash only a bounded regular, bold or italic TrueType font program."""
     try:
         expected = int(stream.get(Name("/Length1")))
         compressed = int(stream.get(Name("/Length")))
@@ -390,20 +416,21 @@ def _decoded_font_digest(stream: pikepdf.Stream) -> tuple[str, int, str, str | N
             decoded = decoder.decompress(raw_bytes, MAX_SOURCE_FONT_BYTES + 1)
             if not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
                 return None
-        face = _truetype_face(decoded) if len(decoded) == expected else None
-        if face is None:
+        style = _truetype_style(decoded) if len(decoded) == expected else None
+        if style is None:
             return None
+        face, intrinsic_angle = style
         names = _truetype_names(decoded)
         if names is None:
             return None
         intrinsic_name, style_name = names
-        return sha256(decoded).hexdigest(), len(decoded), face, intrinsic_name, style_name
+        return sha256(decoded).hexdigest(), len(decoded), face, intrinsic_name, style_name, intrinsic_angle
     except (TypeError, ValueError, OverflowError, pikepdf.PdfError, zlib.error):
         return None
 
 
 def _substitution_fonts(data: bytes, page_index: int) -> dict[str, tuple[str, str, str]]:
-    """Admit only simple, upright regular or bold TrueType subsets on this page.
+    """Admit simple unsheared regular, bold or genuine italic TrueType subsets.
 
     PDFium supplies the drawing object's font program. Every page font
     resource contributes its normalized names, including unprefixed and Type0
@@ -460,16 +487,17 @@ def _substitution_fonts(data: bytes, page_index: int) -> dict[str, tuple[str, st
             program = _decoded_font_digest(stream)
             if program is None:
                 continue
-            digest, _, face, intrinsic_name, style_name = program
-            if (face == "bold" and intrinsic_name != native_name or
+            digest, _, face, intrinsic_name, style_name, intrinsic_angle = program
+            if (face in ("bold", "italic") and intrinsic_name != native_name or
                     face == "regular" and intrinsic_name is not None and intrinsic_name != native_name):
                 continue
             if (face == "bold" and style_name != "Bold" or
+                    face == "italic" and style_name not in ("Italic", "Oblique") or
                     face == "regular" and style_name is not None and
                     re.search(r"bold|italic|oblique|semi|demi|extra|ultra|narrow|condensed|"
                               r"compressed|wide|outline|negative", style_name, re.I)):
                 continue
-            if not _font_resource_matches_face(font, full_name, face):
+            if not _font_resource_matches_face(font, full_name, face, intrinsic_angle):
                 continue
             admitted[native_name] = full_name, digest, face
         return admitted
@@ -510,7 +538,7 @@ def _verified_substitution_font(obj, candidates: dict[str, tuple[str, str, str]]
     return (candidate[0], candidate[2]) if _pdfium_font_digest(font, cache) == candidate[1] else None
 
 
-def _font_resource_matches_face(font, name: str, face: str) -> bool:
+def _font_resource_matches_face(font, name: str, face: str, intrinsic_angle: float) -> bool:
     try:
         desc = font.get(Name("/FontDescriptor"))
         if (font.get(Name("/Subtype")) != Name("/TrueType") or
@@ -522,9 +550,16 @@ def _font_resource_matches_face(font, name: str, face: str) -> bool:
         flags = int(desc.get(Name("/Flags")))
         angle = float(desc.get(Name("/ItalicAngle")))
         stem = float(desc.get(Name("/StemV")))
-        if angle != 0:
+        if not math.isfinite(angle) or not math.isfinite(stem) or abs(angle - intrinsic_angle) > .1:
             return False
         family = name.split("+", 1)[1]
+        if face == "italic":
+            return (flags in (4 | 64, 32 | 64) and 35 <= stem <= 130 and
+                    re.fullmatch(r"[A-Za-z0-9_.]+-(?:Italic|Oblique)", family) is not None and
+                    not re.search(r"serif|script|black|heavy|light|semi|demi|extra|ultra|"
+                                  r"narrow|condensed|compressed|expanded|wide|outline|negative", family, re.I))
+        if angle != 0:
+            return False
         if re.search(r"italic|oblique|serif|script|black|heavy|light|semi|demi|extra|ultra|"
                      r"narrow|condensed|compressed|expanded|wide|outline|negative", family, re.I):
             return False
@@ -592,6 +627,7 @@ def _objects(data: bytes, page_index: int, source_hash: str, *, substitute: bool
                 item.update(fontStrategy=SUBSTITUTE_VERA,
                             sourceFont=source_font[0],
                             replacementFont=(REPLACEMENT_BOLD_FONT if source_font[1] == "bold"
+                                             else REPLACEMENT_ITALIC_FONT if source_font[1] == "italic"
                                              else REPLACEMENT_FONT))
             found.append((item, obj, bounds))
         complete = []
@@ -1107,6 +1143,7 @@ def _edit(command: dict, apply: bool) -> dict:
         font_bytes = font_digest = None
         if requires_substitution:
             _, font_bytes, font_digest = (_vera_bold_font() if item["replacementFont"] == REPLACEMENT_BOLD_FONT
+                                          else _vera_italic_font() if item["replacementFont"] == REPLACEMENT_ITALIC_FONT
                                           else _vera_font())
         before = item["text"]
         if replacement == before:
