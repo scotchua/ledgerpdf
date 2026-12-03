@@ -144,7 +144,8 @@ def _attach_windows_job(kernel=None):
     kernel.GetErrorMode.restype = ctypes.c_uint32
     kernel.SetErrorMode.argtypes = [ctypes.c_uint32]
     kernel.SetErrorMode.restype = ctypes.c_uint32
-    # SEM_NOGPFAULTERRORBOX suppresses Windows Error Reporting for this sidecar.
+    # Suppress ordinary OS fault reporting. Host crash collectors and fast-fail
+    # handling still require validation on a Windows deployment.
     kernel.SetErrorMode(kernel.GetErrorMode() | 0x0002)
     if not kernel.GetErrorMode() & 0x0002:
         raise ValueError("The PDF cannot be inspected without private crash handling.")
@@ -172,8 +173,7 @@ def _linux_inspection_limits():
     libc = ctypes.CDLL(None, use_errno=True)
     # Linux may pipe core dumps to a collector even when RLIMIT_CORE is zero.
     # PR_SET_DUMPABLE disables kernel dump generation for the parser process.
-    prior_dumpable = libc.prctl(3, 0, 0, 0, 0)  # PR_GET_DUMPABLE
-    if prior_dumpable < 0 or libc.prctl(4, 0, 0, 0, 0) != 0:
+    if libc.prctl(4, 0, 0, 0, 0) != 0:  # PR_SET_DUMPABLE
         raise ValueError("The PDF cannot be inspected without private crash handling.")
     core_limits = resource.getrlimit(resource.RLIMIT_CORE)
     soft, hard = resource.getrlimit(resource.RLIMIT_AS)
@@ -184,9 +184,8 @@ def _linux_inspection_limits():
         yield
     finally:
         resource.setrlimit(resource.RLIMIT_AS, (soft, hard))
-        resource.setrlimit(resource.RLIMIT_CORE, core_limits)
-        if prior_dumpable == 1:
-            libc.prctl(4, 1, 0, 0, 0)
+        # Freed parser memory can still contain PDF bytes. The one-shot worker
+        # keeps dump suppression through JSON serialization and process exit.
 
 
 @contextmanager

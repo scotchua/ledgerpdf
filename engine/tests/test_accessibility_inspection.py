@@ -430,8 +430,8 @@ def test_linux_limit_and_windows_job_cleanup_are_explicit(monkeypatch):
         with guard._memory_guard():
             pass
         assert recorded == [(resource.RLIMIT_CORE, (0, -1)), (resource.RLIMIT_AS, (2 * 1024 * 1024 * 1024, -1)),
-                            (resource.RLIMIT_AS, (-1, -1)), (resource.RLIMIT_CORE, (-1, -1))]
-        assert calls == [(3, 0), (4, 0), (4, 1)]
+                            (resource.RLIMIT_AS, (-1, -1))]
+        assert calls == [(4, 0)]
         monkeypatch.setattr(guard.sys, "platform", "win32")
         closed = []
         monkeypatch.setattr(guard, "_attach_windows_job",
