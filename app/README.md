@@ -1100,6 +1100,19 @@ and `edit_copy_restore`. Creating files requires standalone folder access.
 Restoring requires the exact PDF the selected copy was edited from and a new
 destination. These files use restrictive permissions on POSIX systems.
 
+In **Edit a copy**, choose **Image** to replace one occurrence of a page image.
+Select the occurrence on the page, choose an opaque 8-bit RGB PNG with the same
+proportions, and check the before and after previews. Saving creates a separate
+PDF. Other occurrences keep their original image. Masks, transparency, optional
+layers, and images nested inside a form object are outside this tool's scope.
+Review any calculator evidence on the changed page before linking it again.
+Use a dedicated redaction tool to remove confidential content throughout a file.
+
+Agents can use `image_copy_targets`, `image_copy_preview`, and `image_copy_apply`
+with file access to the source PDF and the replacement PNG. The preview returns
+the selected occurrence and file revisions as text. The image stays on the
+machine. Use `edit_copy_restore` with the exact parent PDF to undo the edit.
+
 Page ids (`pg_*`) are permanent and are how every tool refers to pages, so an
 agent reads them once from `binder_status` and they stay valid across reordering.
 

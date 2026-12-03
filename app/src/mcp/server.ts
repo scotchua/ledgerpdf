@@ -51,6 +51,8 @@ import { z } from 'zod'
 import { runEngine } from './engine'
 import { applySchema, editCopyIdSchema, editCopySuccess, pageNumberSchema, publicApply, publicPreview,
   publicTargets, restoreSchema, sha256Schema } from './edit-copy'
+import { imageApplySchema, imagePreviewSchema, imageTargetsSchema,
+  publicImageApply, publicImagePreview, publicImageTargets } from './image-copy'
 import { assertLiveEndpointUnchanged, assertNoActiveLiveEndpoint,
   cleanupEditCopyStage, createEditCopyStage, publishEditCopyStage,
   sha256FileSync } from './edit-copy-file'
@@ -335,6 +337,16 @@ function resolveEditCopyPdf(p: string, purpose: string): string {
   return source
 }
 
+const MAX_IMAGE_COPY_PNG_BYTES = 16 * 1024 * 1024
+
+function resolveImageCopyPng(p: string, purpose: string): string {
+  const source = resolveAllowedPath(p, { mustExist: true, purpose })
+  if (!/\.png$/i.test(source) || !statSync(source).isFile()) {
+    throw new Error(`${purpose} requires an existing regular PNG file`)
+  }
+  return source
+}
+
 function resolveNewEditCopyPdf(p: string, source: string): string {
   const output = resolveAllowedPath(p, { mustExist: false, purpose: 'writing an edited PDF copy' })
   if (!/\.pdf$/i.test(output)) throw new Error('the edited copy destination must end in .pdf')
@@ -542,6 +554,170 @@ const editCopyPathSchema = z.string().min(1).max(4096)
 const editCopyReplacementSchema = z.string().min(1).max(2000)
 const editCopyLiveRefusal = 'Edit-copy apply and restore are unavailable during live access. ' +
   'Turn live access off and use a standalone MCP process to create a new PDF copy.'
+
+registerTool(
+  'image_copy_targets',
+  {
+    title: 'List exact PDF image targets',
+    description: 'List opaque ids, bounds and dimensions for top-level compatible image resources on one 1-based PDF page. Only static opaque RGB images with a simple page draw are eligible. Uses only an approved regular PDF. No image bytes, source file or binder change is returned.',
+    inputSchema: {
+      path: editCopyPathSchema.describe('Existing source PDF in an approved folder'),
+      pageNumber: pageNumberSchema.describe('1-based page number in that PDF'),
+      expectedSha256: sha256Schema.optional().describe('Optional source fingerprint to reject a changed PDF'),
+      targetOffset: z.number().int().min(0).max(5_000).optional().describe('Offset into this page’s image targets, 0–5,000; default 0'),
+      targetLimit: z.number().int().min(1).max(500).optional().describe('Maximum targets returned, 1–500; default 200')
+    }
+  },
+  async ({ path: p, pageNumber, expectedSha256, targetOffset, targetLimit }) => {
+    try {
+      const source = resolveEditCopyPdf(p, 'listing PDF image targets')
+      const sourceInfo = statSync(source)
+      const actual = sha256FileSync(source)
+      if (expectedSha256 && actual !== expectedSha256.toLowerCase()) {
+        return fail('Source changed. List its image targets again.')
+      }
+      const res = await runEngine({ cmd: 'image_copy_targets', path: source,
+        pageIndex: pageNumber - 1, expectedSha256: actual,
+        ...(targetOffset !== undefined ? { targetOffset } : {}),
+        ...(targetLimit !== undefined ? { targetLimit } : {}), includeImages: false })
+      if (!res.ok) return fail(`image-copy targets failed: ${res.error}`)
+      const prepared = imageTargetsSchema.parse(res.result)
+      if (prepared.sha256.toLowerCase() !== actual || prepared.pageIndex !== pageNumber - 1 ||
+          resolveEditCopyPdf(p, 'listing PDF image targets') !== source ||
+          !sameEditCopyFile(source, sourceInfo.dev, sourceInfo.ino) || sha256FileSync(source) !== actual) {
+        return fail('Source or approval changed during image target listing. Try again.')
+      }
+      return text(JSON.stringify({ ok: true, result: publicImageTargets(prepared) }, null, 2))
+    } catch (error) {
+      return fail(String((error as Error).message ?? error))
+    }
+  }
+)
+
+registerTool(
+  'image_copy_preview',
+  {
+    title: 'Preview one PDF image replacement',
+    description: 'Preview replacing one compatible top-level image resource with an approved regular, static, opaque RGB PNG of the same aspect ratio. Requires source SHA-256 and target id from image_copy_targets. Returns bounds, dimension descriptions, affected link count and a preview id without image bytes. Neither input nor the binder is changed.',
+    inputSchema: {
+      path: editCopyPathSchema,
+      pageNumber: pageNumberSchema,
+      targetId: editCopyIdSchema,
+      expectedSha256: sha256Schema,
+      replacementPath: editCopyPathSchema.describe('Existing regular PNG in an approved folder'),
+      expectedReplacementSha256: sha256Schema.optional().describe('Optional PNG fingerprint; required for apply')
+    }
+  },
+  async ({ path: p, pageNumber, targetId, expectedSha256, replacementPath, expectedReplacementSha256 }) => {
+    try {
+      const source = resolveEditCopyPdf(p, 'previewing a PDF image replacement')
+      const replacement = resolveImageCopyPng(replacementPath, 'reading replacement PNG')
+      const sourceInfo = statSync(source)
+      const replacementInfo = statSync(replacement)
+      const expected = expectedSha256.toLowerCase()
+      const replacementSha = sha256FileSync(replacement, MAX_IMAGE_COPY_PNG_BYTES)
+      if (sha256FileSync(source) !== expected) return fail('Source changed. List image targets again.')
+      if (expectedReplacementSha256 && replacementSha !== expectedReplacementSha256.toLowerCase()) {
+        return fail('Replacement PNG changed. Preview again.')
+      }
+      const res = await runEngine({ cmd: 'image_copy_preview', path: source,
+        pageIndex: pageNumber - 1, targetId, expectedSha256: expected,
+        replacementPath: replacement, expectedReplacementSha256: replacementSha, includeImages: false })
+      if (!res.ok) return fail(`image-copy preview failed: ${res.error}`)
+      const prepared = imagePreviewSchema.parse(res.result)
+      if (prepared.sha256.toLowerCase() !== expected ||
+          prepared.replacementSha256.toLowerCase() !== replacementSha ||
+          prepared.pageIndex !== pageNumber - 1 || prepared.targetId !== targetId ||
+          resolveEditCopyPdf(p, 'previewing a PDF image replacement') !== source ||
+          resolveImageCopyPng(replacementPath, 'reading replacement PNG') !== replacement ||
+          !sameEditCopyFile(source, sourceInfo.dev, sourceInfo.ino) ||
+          !sameEditCopyFile(replacement, replacementInfo.dev, replacementInfo.ino) ||
+          sha256FileSync(source) !== expected || sha256FileSync(replacement, MAX_IMAGE_COPY_PNG_BYTES) !== replacementSha) {
+        return fail('A source, replacement PNG or approval changed during preview. Try again.')
+      }
+      return text(JSON.stringify({ ok: true, result: publicImagePreview(prepared) }, null, 2))
+    } catch (error) {
+      return fail(String((error as Error).message ?? error))
+    }
+  }
+)
+
+registerTool(
+  'image_copy_apply',
+  {
+    title: 'Create a new PDF copy with a confirmed image replacement',
+    description: 'Apply one confirmed image-copy preview to a new absent PDF. Requires full source and replacement PNG SHA-256 values and the preview id. Never overwrites either input or changes the binder; unavailable during live access. Restore the resulting copy through edit_copy_restore with the original PDF.',
+    inputSchema: {
+      path: editCopyPathSchema,
+      pageNumber: pageNumberSchema,
+      targetId: editCopyIdSchema,
+      expectedSha256: sha256Schema,
+      replacementPath: editCopyPathSchema,
+      expectedReplacementSha256: sha256Schema,
+      previewId: editCopyIdSchema,
+      output: editCopyPathSchema
+    }
+  },
+  async ({ path: p, pageNumber, targetId, expectedSha256, replacementPath,
+    expectedReplacementSha256, previewId, output }) => {
+    if (owner) return fail(editCopyLiveRefusal)
+    let cleaned = true
+    try {
+      const source = resolveEditCopyPdf(p, 'reading a PDF for image-copy')
+      const replacement = resolveImageCopyPng(replacementPath, 'reading replacement PNG')
+      const destination = resolveNewEditCopyPdf(output, source)
+      if (destination === replacement) throw new Error('Destination must differ from the replacement PNG')
+      const sourceInfo = statSync(source)
+      const replacementInfo = statSync(replacement)
+      const expected = expectedSha256.toLowerCase()
+      const replacementSha = expectedReplacementSha256.toLowerCase()
+      if (sha256FileSync(source) !== expected || sha256FileSync(replacement, MAX_IMAGE_COPY_PNG_BYTES) !== replacementSha) {
+        return fail('A source or replacement PNG changed since preview. Preview again.')
+      }
+      await assertNoActiveLiveEndpoint()
+      const stage = createEditCopyStage(destination)
+      let publicResult: unknown
+      try {
+        const res = await runEngine({ cmd: 'image_copy_apply', path: source,
+          pageIndex: pageNumber - 1, targetId, expectedSha256: expected,
+          replacementPath: replacement, expectedReplacementSha256: replacementSha,
+          previewId, output: stage.file, actor: 'agent', includeImages: false })
+        if (!res.ok) throw new Error(`image-copy apply failed: ${res.error}`)
+        const prepared = imageApplySchema.parse(res.result)
+        if (prepared.output !== stage.file || prepared.sha256.toLowerCase() !== expected ||
+            prepared.replacementSha256.toLowerCase() !== replacementSha ||
+            prepared.pageIndex !== pageNumber - 1 || prepared.targetId !== targetId ||
+            prepared.previewId !== previewId) {
+          throw new Error('Engine returned inconsistent image-copy result')
+        }
+        publicResult = publicImageApply({ ...prepared, output: destination })
+        const liveSnapshot = await assertNoActiveLiveEndpoint()
+        publishEditCopyStage(stage, destination, prepared.outputSha256, () => {
+          if (owner) throw new Error(editCopyLiveRefusal)
+          const current = resolveEditCopyPdf(p, 'reading a PDF for image-copy')
+          const currentPng = resolveImageCopyPng(replacementPath, 'reading replacement PNG')
+          if (current !== source || currentPng !== replacement ||
+              !sameEditCopyFile(source, sourceInfo.dev, sourceInfo.ino) ||
+              !sameEditCopyFile(replacement, replacementInfo.dev, replacementInfo.ino) ||
+              sha256FileSync(source) !== expected || sha256FileSync(replacement, MAX_IMAGE_COPY_PNG_BYTES) !== replacementSha) {
+            throw new Error('An image-copy input changed while preparing the copy. Preview again.')
+          }
+          if (resolveNewEditCopyPdf(output, source) !== destination) {
+            throw new Error('Destination or approval changed while preparing the copy. Try again.')
+          }
+          assertLiveEndpointUnchanged(liveSnapshot)
+          if (owner) throw new Error(editCopyLiveRefusal)
+        })
+      } finally {
+        cleaned = cleanupEditCopyStage(stage)
+      }
+      return text(JSON.stringify(editCopySuccess(publicResult, cleaned), null, 2))
+    } catch (error) {
+      return fail(String((error as Error).message ?? error) +
+        (cleaned ? '' : ' Private temporary copy cleanup was incomplete.'))
+    }
+  }
+)
 
 registerTool(
   'edit_copy_targets',

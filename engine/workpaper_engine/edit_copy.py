@@ -33,6 +33,39 @@ EDIT_RECORD = Name("/WPT_EditCopy")
 MAX_TARGETS = 500
 MAX_PAGE_TEXT_OBJECTS = 5000
 MAX_REPLACEMENT = 160
+MAX_EVIDENCE_REVISIONS = 5000
+
+
+def _revision(parent: str, target: str, edited_at: str, page_id: str) -> str:
+    return sha256(json.dumps([parent, target, edited_at, page_id],
+                             separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def next_evidence_revisions(pdf: pikepdf.Pdf, page_id: str, parent: str,
+                            target: str, edited_at: str) -> dict[str, str]:
+    """Carry all edited page revisions when the immediate edit record changes."""
+    previous = read_edit_provenance(pdf)
+    revisions = dict(previous.get("evidenceRevisions", {})) if previous else {}
+    if previous and not revisions and previous.get("pageId"):
+        # The first image-edit generation predates cumulative history.
+        prior_page = previous["pageId"]
+        revisions[prior_page] = _revision(previous["parentSha256"], previous["targetId"],
+                                          previous["editedAt"], prior_page)
+    if not isinstance(page_id, str) or not page_id:
+        raise ValueError("The edited binder page has no stable identity.")
+    revisions[page_id] = _revision(parent, target, edited_at, page_id)
+    if len(revisions) > MAX_EVIDENCE_REVISIONS:
+        raise ValueError("This binder has too many recorded page edits.")
+    return revisions
+
+
+def _validated_revisions(value) -> dict[str, str]:
+    if (not isinstance(value, dict) or len(value) > MAX_EVIDENCE_REVISIONS or
+            any(not isinstance(key, str) or not key or len(key) > 200 or not isinstance(digest, str) or
+                len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest)
+                for key, digest in value.items())):
+        raise ValueError("This PDF has damaged evidence edit history.")
+    return value
 
 
 def read_edit_provenance(pdf: pikepdf.Pdf) -> dict | None:
@@ -56,8 +89,23 @@ def read_edit_provenance(pdf: pikepdf.Pdf) -> dict | None:
                   "before": before, "after": after, "actor": actor, "editedAt": edited_at}
         if "/Who" in record:
             result["who"] = str(record["/Who"])
+        if "/Kind" in record:
+            kind = str(record["/Kind"])
+            if kind != "image":
+                raise ValueError
+            result["kind"] = kind
+        if "/PageId" in record:
+            page_id = str(record["/PageId"])
+            if not page_id:
+                raise ValueError
+            result["pageId"] = page_id
+        if "/EvidenceRevisions" in record:
+            encoded = str(record["/EvidenceRevisions"])
+            if len(encoded) > 500_000:
+                raise ValueError
+            result["evidenceRevisions"] = _validated_revisions(json.loads(encoded))
         return result
-    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+    except (KeyError, TypeError, ValueError, OverflowError, json.JSONDecodeError) as exc:
         raise ValueError("This PDF has a damaged LedgerPDF edit record.") from exc
 
 
@@ -75,6 +123,17 @@ def write_edit_provenance(pdf: pikepdf.Pdf, record: dict) -> None:
               "Actor": String(record["actor"]), "EditedAt": String(record["editedAt"])}
     if record.get("who"):
         fields["Who"] = String(record["who"])
+    if record.get("kind") is not None:
+        if record["kind"] != "image":
+            raise ValueError("Invalid image edit record.")
+        fields["Kind"] = String("image")
+    if "pageId" in record:
+        if not isinstance(record["pageId"], str) or not record["pageId"]:
+            raise ValueError("Invalid edited page identity.")
+        fields["PageId"] = String(record["pageId"])
+    if "evidenceRevisions" in record:
+        revisions = _validated_revisions(record["evidenceRevisions"])
+        fields["EvidenceRevisions"] = String(json.dumps(revisions, separators=(",", ":"), sort_keys=True))
     edit_record = Dictionary()
     for key, value in fields.items():
         edit_record[Name("/" + key)] = value
@@ -687,6 +746,15 @@ def _edit(command: dict, apply: bool) -> dict:
               "editedAt": datetime.now(timezone.utc).isoformat(timespec="seconds")}
     if who:
         record["who"] = who
+    with pikepdf.open(BytesIO(source)) as source_pdf:
+        recovered = session_store.read_session(source_pdf)
+        if recovered.get("found"):
+            if index >= len(recovered["session"].get("pages", [])):
+                raise ValueError("The editable binder page map is incomplete.")
+            page_id = recovered["session"]["pages"][index]["id"]
+            record["pageId"] = page_id
+            record["evidenceRevisions"] = next_evidence_revisions(
+                source_pdf, page_id, digest, target_id, record["editedAt"])
     final, affected = _finish_pdf(source, changed, index, old_bounds, item["rect"], new_rect, record)
     preview_id = sha256(json.dumps([digest, index, target_id, before, replacement, affected],
                                    separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()

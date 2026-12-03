@@ -70,6 +70,15 @@ def handle(command: dict) -> dict:
     if cmd == "edit_copy_restore":
         from .edit_copy_restore import restore_edit_copy
         return {"ok": True, "result": restore_edit_copy(command)}
+    if cmd == "image_copy_targets":
+        from .image_copy import image_copy_targets
+        return {"ok": True, "result": image_copy_targets(command)}
+    if cmd == "image_copy_preview":
+        from .image_copy import image_copy_preview
+        return {"ok": True, "result": image_copy_preview(command)}
+    if cmd == "image_copy_apply":
+        from .image_copy import image_copy_apply
+        return {"ok": True, "result": image_copy_apply(command)}
     if cmd == "cells":
         # A spreadsheet as DATA. The rendered page loses which column a figure
         # sits in, which on a trial balance is the whole meaning.

@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import type { EditCopyEdit, EditCopyPreview, EditCopyTargets } from '../../../shared/edit-copy'
+import type { EditCopyEdit, EditCopyPreview, EditCopyTargets, ImageCopyEdit,
+  ImageCopyPreview, ImageCopyReplacement, ImageCopyTargets } from '../../../shared/edit-copy'
 
 type Source = { sourceId: string; name: string }
 type Target = EditCopyTargets['targets'][number]
+type ImageTarget = ImageCopyTargets['targets'][number]
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : 'The PDF could not be read. Choose it again.'
@@ -21,9 +23,9 @@ function targetLabel(target: Target): string {
   return `${target.text}, ${position(target.rect)}${target.row && target.row !== target.text ? `, ${target.row}` : ''}`
 }
 
-/** Resolve a touch against actual ink first, then an invisible 44px minimum area. */
-function targetAtPoint(targets: Target[], x: number, y: number, width: number, height: number):
-  { target?: Target; nearby?: Target[] } {
+/** Resolve a touch against the actual target rectangle, then a 44px minimum area. */
+function targetAtPoint<T extends { id: string; rect: [number, number, number, number] }>(
+  targets: T[], x: number, y: number, width: number, height: number): { target?: T; nearby?: T[] } {
   const measured = targets.map((target) => {
     const [left, top, right, bottom] = target.rect
     const x1 = left * width, y1 = top * height, x2 = right * width, y2 = bottom * height
@@ -49,36 +51,46 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
   const closeRef = useRef<() => void>(() => {})
   const chooseButton = useRef<HTMLButtonElement>(null)
   const replacementInput = useRef<HTMLInputElement>(null)
+  const replacementButton = useRef<HTMLButtonElement>(null)
   const pageImage = useRef<HTMLImageElement>(null)
   const restoreButton = useRef<HTMLButtonElement>(null)
   const doneButton = useRef<HTMLButtonElement>(null)
   const previewSection = useRef<HTMLElement>(null)
   const generation = useRef(0)
+  const saveInFlight = useRef(false)
   const expectedSha = useRef<string | null>(null)
   const [source, setSource] = useState<Source | null>(null)
+  const [mode, setMode] = useState<'text' | 'image'>('text')
   const [pageIndex, setPageIndex] = useState(0)
   const [pageDraft, setPageDraft] = useState('1')
   const [targets, setTargets] = useState<EditCopyTargets | null>(null)
+  const [imageTargets, setImageTargets] = useState<ImageCopyTargets | null>(null)
   const [documentInfo, setDocumentInfo] = useState<Pick<EditCopyTargets, 'sha256' | 'pageCount' | 'parentSha256'> | null>(null)
   const [targetId, setTargetId] = useState<string | null>(null)
+  const [imageTargetId, setImageTargetId] = useState<string | null>(null)
   const [nearbyIds, setNearbyIds] = useState<string[]>([])
   const [replacement, setReplacement] = useState('')
+  const [replacementImage, setReplacementImage] = useState<ImageCopyReplacement | null>(null)
   const [preview, setPreview] = useState<EditCopyPreview | null>(null)
+  const [imagePreview, setImagePreview] = useState<ImageCopyPreview | null>(null)
   const [loading, setLoading] = useState(false)
   const [loadingMore, setLoadingMore] = useState(false)
   const [choosing, setChoosing] = useState(false)
+  const [choosingPng, setChoosingPng] = useState(false)
   const [previewing, setPreviewing] = useState(false)
   const [saving, setSaving] = useState(false)
   const [restoring, setRestoring] = useState(false)
   const [restoreConfirm, setRestoreConfirm] = useState(false)
   const [error, setError] = useState('')
-  const [saved, setSaved] = useState<{ output: string; outputSha256: string; kind: 'edit' | 'restore' } | null>(null)
+  const [saved, setSaved] = useState<{ output: string; outputSha256: string; kind: 'edit' | 'image' | 'restore' } | null>(null)
 
-  const selected = targets?.targets.find((item) => item.id === targetId) ?? null
-  const validTargets = targets?.pageIndex === pageIndex ? targets : null
+  const selected = mode === 'text' ? targets?.targets.find((item) => item.id === targetId) ?? null : null
+  const selectedImage = mode === 'image' ? imageTargets?.targets.find((item) => item.id === imageTargetId) ?? null : null
+  const validTargets = mode === 'text' && targets?.pageIndex === pageIndex ? targets : null
+  const validImageTargets = mode === 'image' && imageTargets?.pageIndex === pageIndex ? imageTargets : null
   // Preview is cancellable: changing the page, run, or replacement invalidates
   // its token and the late response is discarded. File dialogs/save stay locked.
-  const working = choosing || loading || loadingMore || saving || restoring
+  const working = choosing || choosingPng || loading || loadingMore || saving || restoring
 
   useEffect(() => {
     const prior = document.activeElement instanceof HTMLElement ? document.activeElement : null
@@ -112,14 +124,14 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
   useEffect(() => { if (saved) doneButton.current?.focus() }, [saved])
   useEffect(() => { if (restoreConfirm) restoreButton.current?.focus() }, [restoreConfirm])
   useEffect(() => {
-    if (!preview) return
+    if (!preview && !imagePreview) return
     previewSection.current?.scrollIntoView({ block: 'start', behavior: 'auto' })
     previewSection.current?.focus({ preventScroll: true })
-  }, [preview])
+  }, [preview, imagePreview])
   useEffect(() => {
     if (dialog.current && !dialog.current.contains(document.activeElement))
       dialog.current.focus({ preventScroll: true })
-  }, [choosing, loading, loadingMore, previewing, saving, restoring, targets, saved])
+  }, [choosing, choosingPng, loading, loadingMore, previewing, saving, restoring, targets, imageTargets, saved])
 
   useEffect(() => {
     if (!source) return
@@ -127,14 +139,19 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
     setLoading(true)
     setError('')
     setTargets(null)
+    setImageTargets(null)
     setPreview(null)
-    void window.wpt.editCopyTargets(source.sourceId, pageIndex, expectedSha.current ?? undefined)
+    setImagePreview(null)
+    void (mode === 'text'
+      ? window.wpt.editCopyTargets(source.sourceId, pageIndex, expectedSha.current ?? undefined)
+      : window.wpt.imageCopyTargets(source.sourceId, pageIndex, expectedSha.current ?? undefined))
       .then((result) => {
         if (run !== generation.current) return
         if (expectedSha.current && result.sha256 !== expectedSha.current) throw new Error('The PDF changed. Choose it again.')
         expectedSha.current = result.sha256
         setDocumentInfo({ sha256: result.sha256, pageCount: result.pageCount, parentSha256: result.parentSha256 })
-        setTargets(result)
+        if (mode === 'text') setTargets(result as EditCopyTargets)
+        else setImageTargets(result as ImageCopyTargets)
         setPageDraft(String(pageIndex + 1))
       })
       .catch((reason: unknown) => {
@@ -143,18 +160,19 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
       })
       .finally(() => { if (run === generation.current) setLoading(false) })
     return () => { ++generation.current }
-  }, [source, pageIndex])
+  }, [source, pageIndex, mode])
 
   const invalidate = (): void => {
     ++generation.current
     setPreviewing(false)
     setPreview(null)
+    setImagePreview(null)
     setError('')
     setNearbyIds([])
   }
 
   const close = (): void => {
-    if (saving || restoring) return
+    if (saving || restoring || saveInFlight.current) return
     ++generation.current
     onClose()
   }
@@ -174,9 +192,12 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
       setPageIndex(0)
       setPageDraft('1')
       setTargets(null)
+      setImageTargets(null)
       setDocumentInfo(null)
       setTargetId(null)
+      setImageTargetId(null)
       setReplacement('')
+      setReplacementImage(null)
       setPreview(null)
       setRestoreConfirm(false)
       setSaved(null)
@@ -191,7 +212,9 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
     if (!documentInfo || working || next < 0 || next >= documentInfo.pageCount || next === pageIndex) return
     invalidate()
     setTargetId(null)
+    setImageTargetId(null)
     setReplacement('')
+    setReplacementImage(null)
     setRestoreConfirm(false)
     setPageIndex(next)
     setPageDraft(String(next + 1))
@@ -215,21 +238,49 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
     requestAnimationFrame(() => replacementInput.current?.focus())
   }
 
+  const selectImage = (target: ImageTarget): void => {
+    if (working) return
+    invalidate()
+    setImageTargetId(target.id)
+    setReplacementImage(null)
+    setRestoreConfirm(false)
+    requestAnimationFrame(() => replacementButton.current?.focus())
+  }
+
+  const switchMode = (next: 'text' | 'image'): void => {
+    if (working || next === mode) return
+    invalidate()
+    setTargetId(null)
+    setImageTargetId(null)
+    setReplacement('')
+    setReplacementImage(null)
+    setMode(next)
+  }
+
   const selectFromPage = (event: React.MouseEvent<HTMLDivElement>): void => {
     const image = pageImage.current
-    if (!validTargets?.pageImage || !image || working || validTargets.capped) return
+    const current = mode === 'text' ? validTargets : validImageTargets
+    if (!current?.pageImage || !image || working || current.capped) return
     const bounds = image.getBoundingClientRect()
     const x = event.clientX - bounds.left, y = event.clientY - bounds.top
     if (x < 0 || y < 0 || x > bounds.width || y > bounds.height) return
-    const choice = targetAtPoint(validTargets.targets, x, y, bounds.width, bounds.height)
-    if (choice.target) { select(choice.target); return }
+    const choice = targetAtPoint<{ id: string; rect: [number, number, number, number] }>(
+      current.targets, x, y, bounds.width, bounds.height)
+    if (choice.target) {
+      if (mode === 'text') select(choice.target as Target)
+      else selectImage(choice.target as ImageTarget)
+      return
+    }
     if (choice.nearby?.length) {
       invalidate()
       setTargetId(null)
+      setImageTargetId(null)
       setReplacement('')
+      setReplacementImage(null)
       setNearbyIds(choice.nearby.map((item) => item.id))
       requestAnimationFrame(() => {
-        const first = [...(dialog.current?.querySelectorAll<HTMLButtonElement>('.edit-copy-target-list button') ?? [])]
+        const first = [...(dialog.current?.querySelectorAll<HTMLButtonElement>(
+          mode === 'text' ? '.edit-copy-target-list button' : '.edit-copy-image-target-list button') ?? [])]
           .find((item) => item.dataset.targetId === choice.nearby?.[0].id)
         first?.scrollIntoView({ block: 'nearest' })
         first?.focus({ preventScroll: true })
@@ -238,21 +289,26 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
   }
 
   const loadMore = async (): Promise<void> => {
-    if (!source || !validTargets || validTargets.nextOffset == null || working || previewing) return
-    const prior = validTargets
+    const prior = mode === 'text' ? validTargets : validImageTargets
+    if (!source || !prior || prior.nextOffset == null || working || previewing) return
     const run = ++generation.current
     setLoadingMore(true)
     setError('')
     try {
-      const next = await window.wpt.editCopyTargets(source.sourceId, pageIndex, prior.sha256, prior.nextOffset ?? undefined)
+      const next = mode === 'text'
+        ? await window.wpt.editCopyTargets(source.sourceId, pageIndex, prior.sha256, prior.nextOffset ?? undefined)
+        : await window.wpt.imageCopyTargets(source.sourceId, pageIndex, prior.sha256, prior.nextOffset ?? undefined)
       if (run !== generation.current) return
       if (next.sha256 !== prior.sha256 || next.pageIndex !== pageIndex)
-        throw new Error('The PDF changed while loading more text. Choose it again.')
+        throw new Error('The PDF changed while loading more targets. Choose it again.')
       const seen = new Set(prior.targets.map((item) => item.id))
       const added = next.targets.filter((item) => !seen.has(item.id))
       if (!added.length && next.nextOffset === prior.nextOffset)
-        throw new Error('No more text runs could be loaded on this page.')
-      setTargets({ ...next, targets: [...prior.targets, ...added], pageImage: prior.pageImage ?? next.pageImage })
+        throw new Error('No more targets could be loaded on this page.')
+      if (mode === 'text') setTargets({ ...(next as EditCopyTargets), targets: [...(prior as EditCopyTargets).targets, ...(added as Target[])],
+        pageImage: prior.pageImage ?? next.pageImage })
+      else setImageTargets({ ...(next as ImageCopyTargets), targets: [...(prior as ImageCopyTargets).targets, ...(added as ImageTarget[])],
+        pageImage: prior.pageImage ?? next.pageImage })
     } catch (reason) {
       if (run === generation.current) setError(errorText(reason))
     } finally {
@@ -263,6 +319,26 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
   const edit: EditCopyEdit | null = source && validTargets && selected && replacement !== selected.text
     ? { pageIndex, targetId: selected.id, expectedSha256: validTargets.sha256, replacement }
     : null
+  const imageEdit: ImageCopyEdit | null = source && validImageTargets && selectedImage && replacementImage
+    ? { pageIndex, targetId: selectedImage.id, expectedSha256: validImageTargets.sha256,
+      replacementId: replacementImage.replacementId, expectedReplacementSha256: replacementImage.sha256 }
+    : null
+
+  const choosePng = async (): Promise<void> => {
+    if (!source || !selectedImage || working) return
+    invalidate()
+    setReplacementImage(null)
+    const run = ++generation.current
+    setChoosingPng(true)
+    try {
+      const chosen = await window.wpt.imageCopyChoose(source.sourceId)
+      if (run === generation.current) setReplacementImage(chosen)
+    } catch (reason) {
+      if (run === generation.current) setError(errorText(reason))
+    } finally {
+      if (run === generation.current) setChoosingPng(false)
+    }
+  }
 
   const makePreview = async (): Promise<void> => {
     if (!source || !edit || working || previewing) return
@@ -286,8 +362,31 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
     }
   }
 
+  const makeImagePreview = async (): Promise<void> => {
+    if (!source || !imageEdit || working || previewing) return
+    const request = imageEdit
+    const run = ++generation.current
+    setPreviewing(true)
+    setError('')
+    setImagePreview(null)
+    try {
+      const result = await window.wpt.imageCopyPreview(source.sourceId, request)
+      if (run !== generation.current) return
+      if (result.sha256 !== request.expectedSha256 || result.pageIndex !== request.pageIndex ||
+          result.targetId !== request.targetId || result.replacementSha256 !== request.expectedReplacementSha256) {
+        throw new Error('The image preview no longer matches this selection. Preview it again.')
+      }
+      setImagePreview(result)
+    } catch (reason) {
+      if (run === generation.current) setError(errorText(reason))
+    } finally {
+      if (run === generation.current) setPreviewing(false)
+    }
+  }
+
   const save = async (): Promise<void> => {
-    if (!source || !edit || !preview || working) return
+    if (!source || !edit || !preview || working || saveInFlight.current) return
+    saveInFlight.current = true
     const request = edit
     const previewId = preview.previewId
     const run = ++generation.current
@@ -300,12 +399,32 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
     } catch (reason) {
       if (run === generation.current) setError(errorText(reason))
     } finally {
+      saveInFlight.current = false
+      if (run === generation.current) setSaving(false)
+    }
+  }
+
+  const saveImage = async (): Promise<void> => {
+    if (!source || !imageEdit || !imagePreview || working || saveInFlight.current) return
+    saveInFlight.current = true
+    const request = imageEdit
+    const run = ++generation.current
+    setSaving(true)
+    setError('')
+    try {
+      const result = await window.wpt.imageCopySave(source.sourceId, request, imagePreview.previewId)
+      if (run === generation.current && result) setSaved({ ...result, kind: 'image' })
+    } catch (reason) {
+      if (run === generation.current) setError(errorText(reason))
+    } finally {
+      saveInFlight.current = false
       if (run === generation.current) setSaving(false)
     }
   }
 
   const restore = async (): Promise<void> => {
-    if (!source || !documentInfo?.parentSha256 || working) return
+    if (!source || !documentInfo?.parentSha256 || working || saveInFlight.current) return
+    saveInFlight.current = true
     const run = ++generation.current
     setRestoring(true)
     setError('')
@@ -316,6 +435,7 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
     } catch (reason) {
       if (run === generation.current) setError(errorText(reason))
     } finally {
+      saveInFlight.current = false
       if (run === generation.current) setRestoring(false)
     }
   }
@@ -333,6 +453,9 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
     else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus() }
   }
 
+  const displayedTargets = mode === 'text' ? validTargets : validImageTargets
+  const displayedTargetId = mode === 'text' ? targetId : imageTargetId
+
   return createPortal(<div className="edit-copy-backdrop">
     <section ref={dialog} className="edit-copy-workspace" role="dialog" tabIndex={-1} aria-modal="true" aria-label="Edit a copy of a PDF"
       onKeyDown={trapKeys}>
@@ -341,7 +464,8 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
         <button type="button" aria-label="Close Edit a copy" onClick={close} disabled={saving || restoring}>Close</button>
       </header>
       {saved ? <div className="edit-copy-saved" role="status">
-        <h3>{saved.kind === 'restore' ? 'Original restored as a new copy' : 'Edited copy saved'}</h3>
+        <h3>{saved.kind === 'restore' ? 'Original restored as a new copy' :
+          saved.kind === 'image' ? 'Image edited copy saved' : 'Edited copy saved'}</h3>
         <p>{saved.output}</p>
         <button ref={doneButton} type="button" onClick={close}>Done</button>
       </div> : <>
@@ -352,6 +476,10 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
           <span>{source?.name ?? 'Select an on-disk PDF to begin.'}</span>
         </div>
         {source && <>
+          <div className="edit-copy-mode" role="group" aria-label="Edit copy target type">
+            <button type="button" aria-pressed={mode === 'text'} onClick={() => switchMode('text')} disabled={working}>Text</button>
+            <button type="button" aria-pressed={mode === 'image'} onClick={() => switchMode('image')} disabled={working}>Image</button>
+          </div>
           <nav className="edit-copy-page-nav" aria-label="Edit copy page navigation">
             <button type="button" onClick={() => changePage(pageIndex - 1)} disabled={working || !documentInfo || pageIndex === 0}>Previous page</button>
             <label>Page <input aria-label="Edit copy page number" inputMode="numeric" type="number" min={1}
@@ -362,19 +490,21 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
             <button type="button" onClick={() => changePage(pageIndex + 1)} disabled={working || !documentInfo || pageIndex >= documentInfo.pageCount - 1}>Next page</button>
           </nav>
           {loading && <p className="edit-copy-progress" role="status">Reading page {pageIndex + 1}…</p>}
-          {validTargets && <div className="edit-copy-content">
-            <div className={`edit-copy-page${validTargets.pageImage && !validTargets.capped ? ' is-pickable' : ''}`}
-              aria-label={`Page ${pageIndex + 1} native text positions`} onClick={selectFromPage}>
-              {validTargets.pageImage ? <img ref={pageImage} src={imageUrl(validTargets.pageImage)} alt={`PDF page ${pageIndex + 1}; tap printed text to choose a run`} />
-                : <div className="edit-copy-no-image">Page image unavailable. Select a run by its text and position.</div>}
-              {validTargets.pageImage && validTargets.targets.map((target) => <span key={`box:${target.id}`}
-                className={`edit-copy-target-box${target.id === targetId ? ' is-selected' : ''}`}
+          {displayedTargets && <div className="edit-copy-content">
+            <div className={`edit-copy-page${displayedTargets.pageImage && !displayedTargets.capped ? ' is-pickable' : ''}`}
+              aria-label={`Page ${pageIndex + 1} ${mode === 'text' ? 'native text' : 'image use'} positions`} onClick={selectFromPage}>
+              {displayedTargets.pageImage ? <img ref={pageImage} src={imageUrl(displayedTargets.pageImage)}
+                alt={`PDF page ${pageIndex + 1}; tap a ${mode === 'text' ? 'printed text run' : 'printed image'} to choose it`} />
+                : <div className="edit-copy-no-image">Page image unavailable. Select a target by its position.</div>}
+              {displayedTargets.pageImage && displayedTargets.targets.map((target) => <span key={`box:${target.id}`}
+                className={`edit-copy-target-box${target.id === displayedTargetId ? ' is-selected' : ''}`}
                 data-target-id={target.id} data-target-top={target.rect[1]}
                 style={{ left: `${target.rect[0] * 100}%`, top: `${target.rect[1] * 100}%`,
                   width: `${(target.rect[2] - target.rect[0]) * 100}%`,
                   height: `${(target.rect[3] - target.rect[1]) * 100}%` }} />)}
             </div>
             <div className="edit-copy-detail">
+              {mode === 'text' && validTargets && <>
               <h3>Native text on page {pageIndex + 1}</h3>
               <p>{validTargets.capped
                 ? 'Choose a numbered run, or load all runs to enable tapping this page.'
@@ -408,6 +538,47 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
                     {previewing ? 'Previewing…' : 'Preview edit'}</button>
                 </div>
               </div>}
+              </>}
+              {mode === 'image' && validImageTargets && <>
+                <h3>Images on page {pageIndex + 1}</h3>
+                <p>{validImageTargets.capped
+                  ? 'Choose a numbered image use, or load all images to enable tapping this page.'
+                  : 'Tap the exact image on the page or choose its numbered use. Shared artwork can have several uses.'}</p>
+                {nearbyIds.length > 0 && <p className="edit-copy-ambiguity" role="status">
+                  Several image uses are close here. Choose the exact one from the highlighted list rows.
+                </p>}
+                <div className="edit-copy-target-list edit-copy-image-target-list" aria-label="Exact image uses">
+                  {validImageTargets.targets.length ? validImageTargets.targets.map((target, index) =>
+                    <button key={target.id} type="button" className={target.id === imageTargetId ? 'is-selected' : nearbyIds.includes(target.id) ? 'is-nearby' : ''}
+                      data-target-id={target.id} data-target-top={target.rect[1]} data-target-left={target.rect[0]}
+                      aria-pressed={target.id === imageTargetId}
+                      aria-label={`Image use ${index + 1}: ${target.width} by ${target.height} pixels, ${position(target.rect)}`}
+                      disabled={working} onClick={() => selectImage(target)}>
+                      <strong>Image use {index + 1}</strong>
+                      <small>{target.width} × {target.height} pixels · {position(target.rect)}</small>
+                    </button>) : <p>No replaceable image uses on this page.</p>}
+                </div>
+                <p className="edit-copy-target-count" role="status">
+                  Showing {validImageTargets.targets.length} of {validImageTargets.targetCount} image uses.
+                  {validImageTargets.capped && validImageTargets.nextOffset == null ? ' The remaining images are unavailable.' : ''}
+                </p>
+                {validImageTargets.nextOffset != null && <button type="button" onClick={() => void loadMore()} disabled={working || previewing}>
+                  {loadingMore ? 'Loading more…' : 'Load more image uses'}
+                </button>}
+                {selectedImage && <div className="edit-copy-editor">
+                  <p>Selected image use {(validImageTargets.targets.findIndex((item) => item.id === selectedImage.id)) + 1} · {position(selectedImage.rect)}</p>
+                  <div className="edit-copy-image-replacement">
+                    <button ref={replacementButton} type="button" onClick={() => void choosePng()} disabled={working}>
+                      {replacementImage ? 'Choose another PNG…' : 'Choose replacement PNG…'}</button>
+                    <span>{replacementImage?.name ?? 'No replacement PNG selected.'}</span>
+                  </div>
+                  <div className="edit-copy-actions">
+                    <button type="button" onClick={() => { invalidate(); setImageTargetId(null); setReplacementImage(null) }} disabled={working}>Back to image uses</button>
+                    <button type="button" onClick={() => void makeImagePreview()} disabled={!imageEdit || working || previewing}>
+                      {previewing ? 'Previewing…' : 'Preview image replacement'}</button>
+                  </div>
+                </div>}
+              </>}
             </div>
           </div>}
           {preview && edit && <section ref={previewSection} className="edit-copy-preview" aria-label="Edit preview" tabIndex={-1}>
@@ -423,6 +594,21 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
             <div className="edit-copy-actions">
               <button type="button" onClick={() => { invalidate(); setPreview(null) }} disabled={working}>Edit replacement</button>
               <button type="button" className="edit-copy-primary" onClick={() => void save()} disabled={working}>Save edited copy…</button>
+            </div>
+          </section>}
+          {imagePreview && imageEdit && <section ref={previewSection} className="edit-copy-preview" aria-label="Image edit preview" tabIndex={-1}>
+            <h3>Preview image replacement before saving</h3>
+            <p>Page {pageIndex + 1} · Image use {(validImageTargets?.targets.findIndex((item) => item.id === imageTargetId) ?? -1) + 1} · {selectedImage ? position(selectedImage.rect) : ''}</p>
+            <div className="edit-copy-values"><p><strong>Before</strong> <span>{imagePreview.before}</span></p>
+              <p><strong>After</strong> <span>{imagePreview.after}</span></p></div>
+            {imagePreview.affectedLinks > 0 && <p className="edit-copy-links">{imagePreview.affectedLinks} saved tape source link{imagePreview.affectedLinks === 1 ? '' : 's'} on this page will need review in the edited copy.</p>}
+            <div className="edit-copy-preview-images">
+              {imagePreview.beforeImage && <figure><img src={imageUrl(imagePreview.beforeImage)} alt="Page before image replacement" /><figcaption>Before</figcaption></figure>}
+              {imagePreview.afterImage && <figure><img src={imageUrl(imagePreview.afterImage)} alt="Page after image replacement" /><figcaption>After</figcaption></figure>}
+            </div>
+            <div className="edit-copy-actions">
+              <button type="button" onClick={invalidate} disabled={working}>Back to image selection</button>
+              <button type="button" className="edit-copy-primary" onClick={() => void saveImage()} disabled={working}>Save image edited copy…</button>
             </div>
           </section>}
           {documentInfo?.parentSha256 && <div className="edit-copy-restore">
