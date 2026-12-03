@@ -134,11 +134,13 @@ body {
 .binder-review-bar {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 8px;
   padding: 6px 10px;
   border-bottom: 1px solid var(--border);
   background: var(--surface);
   flex-shrink: 0;
+  min-width: 0;
+  overflow-x: auto;
 }
 
 .binder-review-bar > span {
@@ -152,6 +154,7 @@ body {
 .binder-review-bar button {
   font-weight: 600;
   flex-shrink: 0;
+  padding-inline: 8px;
 }
 
 .binder-review-bar button.has-open {
@@ -4073,7 +4076,7 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   .statusbar .counts { display: none; }
 }
 
-/* Read-only comparison lives outside the binder's editing canvas. */
+/* PDF utility workspaces stay outside the binder's editing canvas. */
 .touch-compare-menu, .touch-pdf-accessibility-menu, .touch-document-properties-menu { display: none; }
 .touch-form-copy-menu { display: none; }
 .touch-extract-pages-menu, .touch-searchable-copy-menu, .touch-redact-menu, .touch-grand-total-menu { display: none; }
