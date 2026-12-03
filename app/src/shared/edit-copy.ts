@@ -1,5 +1,21 @@
+export type EditFontStrategy = 'substitute-vera'
+
+export interface EditFontDetails {
+  fontStrategy?: EditFontStrategy
+  sourceFont?: string
+  replacementFont?: 'Bitstream Vera Sans'
+}
+
+export function fontDetailsMatch(details: EditFontDetails, strategy?: EditFontStrategy): boolean {
+  if (details.fontStrategy !== strategy) return false
+  return strategy === undefined
+    ? details.sourceFont === undefined && details.replacementFont === undefined
+    : typeof details.sourceFont === 'string' && /^[A-Z]{6}\+[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$/.test(details.sourceFont) &&
+      details.replacementFont === 'Bitstream Vera Sans'
+}
+
 /** A native PDF text run, positioned in the displayed page coordinate system. */
-export interface EditCopyTarget {
+export interface EditCopyTarget extends EditFontDetails {
   id: string
   text: string
   rect: [number, number, number, number]
@@ -22,9 +38,10 @@ export type EditCopyEdit = {
   expectedSha256: string
   pageIndex: number
   targetId: string
+  fontStrategy?: EditFontStrategy
 } & ({ operation?: 'replace'; replacement: string } | { operation: 'remove'; replacement?: never })
 
-export interface EditCopyPreview {
+export interface EditCopyPreview extends EditFontDetails {
   sha256: string
   pageIndex: number
   targetId: string

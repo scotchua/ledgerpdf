@@ -1,4 +1,5 @@
 import { footingPageLocation, type ReviewSnapshot } from '../review'
+import type { BookmarkIndexPreview } from '../../../shared/bookmark-index'
 
 /**
  * The deliberate boundary between a working binder and the permanent copy.
@@ -13,7 +14,13 @@ export function SendOutPreflight({
   onArmAnyway,
   onReview,
   onContinue,
-  onClose
+  onClose,
+  indexPreview,
+  indexBusy,
+  indexError,
+  includeIndex,
+  onPreviewIndex,
+  onIncludeIndex
 }: {
   snapshot: ReviewSnapshot
   confirmAnyway: boolean
@@ -21,10 +28,19 @@ export function SendOutPreflight({
   onReview: () => void
   onContinue: () => void
   onClose: () => void
+  indexPreview: BookmarkIndexPreview | null
+  indexBusy: boolean
+  indexError: string | null
+  includeIndex: boolean
+  onPreviewIndex: () => void
+  onIncludeIndex: (included: boolean) => void
 }): React.JSX.Element {
   const attention = snapshot.readiness.filter((finding) => finding.level === 'attention')
   const advisories = snapshot.readiness.filter((finding) => finding.level === 'advisory')
   const clear = attention.length === 0 && advisories.length === 0
+  const indexPages = indexPreview
+    ? [...new Set(indexPreview.rows.map(row => row.index_page))]
+    : []
 
   return (
     <div className="preflight-backdrop" onMouseDown={onClose}>
@@ -93,19 +109,51 @@ export function SendOutPreflight({
               <span>This is a mechanical readiness check, not an audit conclusion.</span>
             </div>
           )}
+
+          <section className="preflight-index" aria-label="Printable workpaper index">
+            <h3>Printable workpaper index (optional)</h3>
+            <p>Append clickable index pages after the binder pages. Each row links to an original physical page.</p>
+            <button type="button" onClick={onPreviewIndex} disabled={indexBusy}>
+              {indexBusy ? 'Preparing index preview…' : indexPreview ? 'Refresh index preview' : 'Preview index rows'}
+            </button>
+            {indexBusy && <p role="status">Checking the current bookmark titles and page destinations…</p>}
+            {indexError && <p className="preflight-index-error" role="alert">Index unavailable: {indexError}
+              {' '}You can send the copy without an index.</p>}
+            {indexPreview && <div className="preflight-index-preview">
+              <p><strong>{indexPreview.rows.length} bookmark rows</strong> on {indexPreview.index_page_count}
+                {' '}index {indexPreview.index_page_count === 1 ? 'page' : 'pages'}, after
+                {' '}{indexPreview.binder_page_count} binder pages. The appended outline entry is
+                {' '}<bdi>{indexPreview.outline_title}</bdi>.</p>
+              <div className="preflight-index-pages">
+                {indexPages.map(indexPage => <section key={indexPage} aria-label={`Index page ${indexPage}`}>
+                  <h4>Index page {indexPage} · <bdi>{indexPreview.index_labels[indexPage - 1]}</bdi></h4>
+                  <ol>{indexPreview.rows.filter(row => row.index_page === indexPage).map((row, position) =>
+                    <li key={`${indexPage}-${position}`} style={{ paddingInlineStart: `${Math.min(row.depth, 8) * 12}px` }}>
+                      <span className="preflight-index-title"><bdi>{row.title}</bdi></span>
+                      <span className="preflight-index-destination">Physical page {row.page_number} ·
+                        {' '}<bdi>{row.page_label === '' ? '(blank label)' : row.page_label}</bdi></span>
+                    </li>)}</ol>
+                </section>)}
+              </div>
+              <label className="preflight-index-optin">
+                <input type="checkbox" checked={includeIndex} onChange={event => onIncludeIndex(event.target.checked)} />
+                Include this reviewed index in the recipient copy
+              </label>
+            </div>}
+          </section>
         </div>
 
         <footer className="preflight-actions">
           <button onClick={onClose}>Cancel</button>
           {attention.length ? (
             <>
-              <button onClick={onArmAnyway} className={confirmAnyway ? 'preflight-anyway armed' : 'preflight-anyway'}>
+              <button onClick={onArmAnyway} disabled={indexBusy} className={confirmAnyway ? 'preflight-anyway armed' : 'preflight-anyway'}>
                 {confirmAnyway ? 'Send anyway — choose file' : 'Send anyway…'}
               </button>
               <button className="primary" onClick={onReview}>Review items</button>
             </>
           ) : (
-            <button className="primary" onClick={onContinue}>Continue to save</button>
+            <button className="primary" onClick={onContinue} disabled={indexBusy}>Continue to save</button>
           )}
         </footer>
         {confirmAnyway && (

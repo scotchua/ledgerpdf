@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import ctypes
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
@@ -10,6 +11,7 @@ import subprocess
 
 import pikepdf
 import pypdfium2 as pdfium
+from pypdfium2 import raw
 import pytest
 from pikepdf import Array, Dictionary, Name, String
 from reportlab.pdfbase import pdfmetrics
@@ -22,6 +24,7 @@ from workpaper_engine import session_store
 from workpaper_engine.edit_copy import (
     edit_copy_apply, edit_copy_preview, edit_copy_targets, read_edit_provenance,
 )
+from workpaper_engine.edit_copy_restore import restore_edit_copy
 
 
 def _source(path: Path, *, vera: bool = False) -> None:
@@ -421,3 +424,240 @@ def test_covered_clipped_and_misnamed_subset_targets_refuse(tmp_path):
     with pytest.raises(ValueError, match="no glyph"):
         edit_copy_preview({"path": str(vera), "pageIndex": 0, "targetId": target["id"],
                            "expectedSha256": original["sha256"], "replacement": "♛8,275.00"})
+
+
+def test_opt_in_regular_embedded_subset_is_local_and_restorable(tmp_path):
+    font_path = Path(__file__).resolve().parents[2] / "app/node_modules/pdfjs-dist/standard_fonts/LiberationSans-Regular.ttf"
+    if not font_path.exists():
+        pytest.skip("The existing pdfjs standard font package is not installed")
+    pdfmetrics.registerFont(TTFont("LedgerSubsetLiberation", str(font_path)))
+    source, output, restored = (tmp_path / name for name in ("source.pdf", "edited.pdf", "restored.pdf"))
+    canvas = Canvas(str(source), pagesize=(500, 400), invariant=1)
+    canvas.setFont("LedgerSubsetLiberation", 15)
+    for y, label in ((300, "January invoice"), (250, "February receipt")):
+        canvas.drawString(64, y, label)
+        canvas.drawString(360, y, "8,175.00")
+    canvas.showPage()
+    canvas.drawString(64, 250, "Untouched control page")
+    canvas.save()
+    original = source.read_bytes()
+    normal = edit_copy_targets({"path": str(source), "pageIndex": 0})
+    assert normal["targets"] == []
+    listing = edit_copy_targets({"path": str(source), "pageIndex": 0,
+                                 "fontStrategy": "substitute-vera"})
+    february = _amount_target(listing, "February")
+    assert february["fontStrategy"] == "substitute-vera"
+    assert february["sourceFont"].endswith("+LiberationSans")
+    assert february["replacementFont"] == "Bitstream Vera Sans"
+    spec = {"path": str(source), "pageIndex": 0, "expectedSha256": listing["sha256"],
+            "targetId": february["id"], "replacement": "8,275.00",
+            "fontStrategy": "substitute-vera"}
+    with pytest.raises(ValueError, match="not editable"):
+        edit_copy_preview({k: v for k, v in spec.items() if k != "fontStrategy"})
+    with pytest.raises(ValueError, match="only for replacement"):
+        edit_copy_preview({**spec, "operation": "remove", "replacement": None})
+    preview = edit_copy_preview(spec)
+    assert {key: preview[key] for key in ("fontStrategy", "sourceFont", "replacementFont")} == {
+        key: february[key] for key in ("fontStrategy", "sourceFont", "replacementFont")}
+    assert preview["beforeImage"] != preview["afterImage"]
+    from workpaper_engine import edit_copy
+    pinned_font = edit_copy._vera_font
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(edit_copy, "_vera_font", lambda: (*pinned_font()[:2], "f" * 64))
+    try:
+        with pytest.raises(ValueError, match="preview changed"):
+            edit_copy_apply({**spec, "previewId": preview["previewId"],
+                             "output": str(tmp_path / "changed-font.pdf")})
+    finally:
+        monkeypatch.undo()
+    assert not (tmp_path / "changed-font.pdf").exists()
+    with pytest.raises(ValueError, match="preview changed"):
+        edit_copy_apply({**spec, "replacement": "8,375.00", "previewId": preview["previewId"],
+                         "output": str(tmp_path / "wrong.pdf")})
+    applied = edit_copy_apply({**spec, "previewId": preview["previewId"],
+                               "output": str(output), "actor": "agent"})
+    assert applied["previewId"] == preview["previewId"]
+    assert output.exists() and source.read_bytes() == original
+    assert _words(output, 0).count("8,175.00") == 1
+    assert _words(output, 0).count("8,275.00") == 1
+    assert _pixels(output, 1) == _pixels(source, 1)
+    with pdfium.PdfDocument(source) as prior_pdf, pdfium.PdfDocument(output) as edited_pdf:
+        prior_image = prior_pdf[0].render(scale=2).to_pil().convert("RGB")
+        edited_image = edited_pdf[0].render(scale=2).to_pil().convert("RGB")
+        delta = ImageChops.difference(prior_image, edited_image).getbbox()
+        assert delta is not None
+        x0, y0, x1, y1 = february["rect"]
+        assert x0 * prior_image.width - 20 <= delta[0] <= delta[2] <= x1 * prior_image.width + 55
+        assert y0 * prior_image.height - 20 <= delta[1] <= delta[3] <= y1 * prior_image.height + 20
+    with pikepdf.open(output) as pdf:
+        record = read_edit_provenance(pdf)
+        assert record["parentSha256"] == listing["sha256"] and record["actor"] == "agent"
+        expected_vera = sha256((Path(reportlab.__file__).parent / "fonts" / "Vera.ttf").read_bytes()).hexdigest()
+        embedded_programs = [sha256(desc.FontDescriptor.FontFile2.read_bytes()).hexdigest()
+                             for font in pdf.pages[0].obj.Resources.Font.values()
+                             for desc in font.get(Name("/DescendantFonts"), [])
+                             if Name("/FontFile2") in desc.FontDescriptor]
+        assert expected_vera in embedded_programs
+    result = restore_edit_copy({"path": str(output), "expectedSha256": applied["outputSha256"],
+                                "originalPath": str(source), "output": str(restored)})
+    assert restored.read_bytes() == original and result["outputSha256"] == listing["sha256"]
+
+
+def test_substitution_refuses_same_name_with_different_or_identical_font_program(tmp_path, monkeypatch):
+    """A font name cannot stand in for the actual selected TrueType program."""
+    font_path = Path(__file__).resolve().parents[2] / "app/node_modules/pdfjs-dist/standard_fonts/LiberationSans-Regular.ttf"
+    if not font_path.exists():
+        pytest.skip("The existing pdfjs standard font package is not installed")
+    pdfmetrics.registerFont(TTFont("LedgerMixedLiberation", str(font_path)))
+    pdfmetrics.registerFont(TTFont("LedgerMixedVera", str(Path(reportlab.__file__).parent / "fonts" / "Vera.ttf")))
+    source = tmp_path / "mixed-fonts.pdf"
+    canvas = Canvas(str(source), pagesize=(500, 400), invariant=1)
+    canvas.setFont("LedgerMixedLiberation", 15)
+    canvas.drawString(64, 300, "January invoice 8,175.00")
+    canvas.setFont("LedgerMixedVera", 15)
+    canvas.drawString(64, 250, "February receipt 8,175.00")
+    canvas.save()
+    with pikepdf.open(source) as pdf:
+        fonts = pdf.pages[0].obj.Resources.Font
+        liberation = next(font for font in fonts.values() if "LiberationSans" in str(font.BaseFont))
+        vera = next(font for font in fonts.values() if "BitstreamVera" in str(font.BaseFont))
+        assert liberation.FontDescriptor.FontFile2.read_bytes() != vera.FontDescriptor.FontFile2.read_bytes()
+        expected_programs = [sha256(font.FontDescriptor.FontFile2.read_bytes()).hexdigest()
+                             for font in (liberation, vera)]
+        # The Vera drawing object now reports the same unprefixed PDFium name
+        # as the regular Liberation subset, despite using different bytes.
+        vera.BaseFont = Name("/LiberationSans")
+        vera.FontDescriptor.FontName = Name("/LiberationSans")
+        mixed = tmp_path / "unprefixed-same-name.pdf"
+        pdf.save(mixed)
+    with pdfium.PdfDocument(str(mixed)) as document:
+        objects = list(document[0].get_objects(filter=[raw.FPDF_PAGEOBJ_TEXT], max_depth=1))
+        names = [obj.get_font().get_base_name() for obj in objects]
+        assert names == ["LiberationSans", "LiberationSans"]
+        actual_programs = []
+        for obj in objects:
+            font = obj.get_font().raw
+            size = ctypes.c_ulong(0)
+            assert raw.FPDFFont_GetFontData(font, None, 0, ctypes.byref(size))
+            data = (ctypes.c_ubyte * size.value)()
+            copied = ctypes.c_ulong(0)
+            assert raw.FPDFFont_GetFontData(font, data, size.value, ctypes.byref(copied))
+            assert copied.value == size.value
+            actual_programs.append(sha256(bytes(data)).hexdigest())
+        assert actual_programs == expected_programs
+    assert edit_copy_targets({"path": str(mixed), "pageIndex": 0,
+                              "fontStrategy": "substitute-vera"})["targets"] == []
+
+    # Even identical byte programs under two indistinguishable resource aliases
+    # cannot identify which resource the selected drawing object used.
+    identical = tmp_path / "identical-aliases.pdf"
+    with pikepdf.open(source) as pdf:
+        fonts = pdf.pages[0].obj.Resources.Font
+        liberation = next(font for font in fonts.values() if "LiberationSans" in str(font.BaseFont))
+        fonts[Name("/DuplicateLiberation")] = liberation
+        pdf.save(identical)
+    identical_targets = edit_copy_targets({"path": str(identical), "pageIndex": 0,
+                                           "fontStrategy": "substitute-vera"})["targets"]
+    assert not any("January" in item["text"] for item in identical_targets)
+
+    # An unused Type0 font with the same unprefixed name is also ambiguous;
+    # its descendant must be included in the page's alias accounting.
+    type0_alias = tmp_path / "type0-alias.pdf"
+    with pikepdf.open(source) as pdf:
+        pdf.pages[0].obj.Resources.Font[Name("/UnusedType0")] = pdf.make_indirect(Dictionary(
+            Type=Name.Font, Subtype=Name.Type0, BaseFont=Name("/LiberationSans"),
+            Encoding=Name("/Identity-H"), DescendantFonts=Array([Dictionary(
+                Type=Name.Font, Subtype=Name.CIDFontType2,
+                BaseFont=Name("/LiberationSans"))])))
+        pdf.save(type0_alias)
+    type0_targets = edit_copy_targets({"path": str(type0_alias), "pageIndex": 0,
+                                       "fontStrategy": "substitute-vera"})["targets"]
+    assert not any("January" in item["text"] for item in type0_targets)
+
+    oversized = tmp_path / "oversized-font-length.pdf"
+    with pikepdf.open(source) as pdf:
+        font = next(font for font in pdf.pages[0].obj.Resources.Font.values()
+                    if "LiberationSans" in str(font.BaseFont))
+        font.FontDescriptor.FontFile2[Name("/Length1")] = 2_000_001
+        pdf.save(oversized)
+    oversized_targets = edit_copy_targets({"path": str(oversized), "pageIndex": 0,
+                                           "fontStrategy": "substitute-vera"})["targets"]
+    assert not any("January" in item["text"] for item in oversized_targets)
+
+    # A PDFium/font-stream mismatch must fail before it can advertise a
+    # sourceFont or offer a preview, even for an otherwise admitted subset.
+    from workpaper_engine import edit_copy
+    monkeypatch.setattr(edit_copy, "_pdfium_font_digest", lambda font, cache: "0" * 64)
+    mismatched_targets = edit_copy_targets({"path": str(source), "pageIndex": 0,
+                                            "fontStrategy": "substitute-vera"})["targets"]
+    assert not any("January" in item["text"] for item in mismatched_targets)
+
+
+def test_substitution_rejects_style_and_wrong_strategy(tmp_path):
+    bold = tmp_path / "bold.pdf"
+    pdfmetrics.registerFont(TTFont("LedgerSubsetBold", str(Path(reportlab.__file__).parent / "fonts" / "VeraBd.ttf")))
+    canvas = Canvas(str(bold), pagesize=(500, 400), invariant=1)
+    canvas.setFont("LedgerSubsetBold", 15)
+    canvas.drawString(64, 250, "Styled amount 8,175.00")
+    canvas.save()
+    assert edit_copy_targets({"path": str(bold), "pageIndex": 0,
+                              "fontStrategy": "substitute-vera"})["targets"] == []
+    spoofed = tmp_path / "bold-disguised-as-regular.pdf"
+    with pikepdf.open(bold) as pdf:
+        subset = next(font for font in pdf.pages[0].obj.Resources.Font.values()
+                      if Name("/ToUnicode") in font)
+        subset.BaseFont = Name("/AAAAAA+LiberationSans")
+        subset.FontDescriptor.FontName = Name("/AAAAAA+LiberationSans")
+        subset.FontDescriptor.Flags = 4
+        subset.FontDescriptor.ItalicAngle = 0
+        subset.FontDescriptor.StemV = 87
+        pdf.save(spoofed)
+    assert edit_copy_targets({"path": str(spoofed), "pageIndex": 0,
+                              "fontStrategy": "substitute-vera"})["targets"] == []
+    with pytest.raises(ValueError, match="strategy"):
+        edit_copy_targets({"path": str(bold), "pageIndex": 0, "fontStrategy": "auto"})
+
+    regular = tmp_path / "regular.pdf"
+    _source(regular, vera=True)
+    exact = edit_copy_targets({"path": str(regular), "pageIndex": 0})
+    flagged = edit_copy_targets({"path": str(regular), "pageIndex": 0,
+                                 "fontStrategy": "substitute-vera"})
+    assert [item["id"] for item in exact["targets"]] == [item["id"] for item in flagged["targets"]]
+    assert not any("fontStrategy" in item for item in flagged["targets"])
+    target = _amount_target(exact, "February")
+    request = {"path": str(regular), "pageIndex": 0, "expectedSha256": exact["sha256"],
+               "targetId": target["id"], "replacement": "8,275.00", "fontStrategy": "substitute-vera"}
+    with pytest.raises(ValueError, match="original font"):
+        edit_copy_preview(request)
+
+
+def test_substitution_refuses_invisible_original_and_non_lookalike_metrics(tmp_path):
+    font_path = Path(__file__).resolve().parents[2] / "app/node_modules/pdfjs-dist/standard_fonts/LiberationSans-Regular.ttf"
+    if not font_path.exists():
+        pytest.skip("The existing pdfjs standard font package is not installed")
+    pdfmetrics.registerFont(TTFont("LedgerSubsetVisibleCheck", str(font_path)))
+    invisible = tmp_path / "white-on-white.pdf"
+    canvas = Canvas(str(invisible), pagesize=(500, 400), invariant=1)
+    canvas.setFont("LedgerSubsetVisibleCheck", 15)
+    canvas.setFillColorRGB(1, 1, 1)
+    canvas.drawString(64, 250, "8,175.00")
+    canvas.save()
+    listing = edit_copy_targets({"path": str(invisible), "pageIndex": 0,
+                                 "fontStrategy": "substitute-vera"})
+    target = listing["targets"][0]
+    with pytest.raises(ValueError, match="not visibly printed"):
+        edit_copy_preview({"path": str(invisible), "pageIndex": 0,
+                           "fontStrategy": "substitute-vera", "targetId": target["id"],
+                           "expectedSha256": listing["sha256"], "replacement": "8,275.00"})
+
+    visible = tmp_path / "visible.pdf"
+    canvas = Canvas(str(visible), pagesize=(500, 400), invariant=1)
+    canvas.setFont("LedgerSubsetVisibleCheck", 15)
+    canvas.drawString(64, 250, "8,175.00")
+    canvas.save()
+    listing = edit_copy_targets({"path": str(visible), "pageIndex": 0,
+                                 "fontStrategy": "substitute-vera"})
+    with pytest.raises(ValueError, match="metrics differ"):
+        edit_copy_preview({"path": str(visible), "pageIndex": 0,
+                           "fontStrategy": "substitute-vera", "targetId": listing["targets"][0]["id"],
+                           "expectedSha256": listing["sha256"], "replacement": "8,275.00 USD extended"})

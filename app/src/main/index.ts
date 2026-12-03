@@ -48,6 +48,7 @@ import { registerEditCopyIpc } from './edit-copy'
 import { registerFormCopyIpc } from './form-copy'
 import { registerExtractPagesIpc } from './extract-pages'
 import { registerComparePagesIpc } from './compare-pages'
+import { checkedIndexPreview, parseIndexPlan } from '../shared/bookmark-index'
 import { DOC_EXTS, IMAGE_EXTS, SHEET_EXTS, SOURCE_EXTS, isSourcePath } from '../shared/source-types'
 import {
   RENDERER_ENTRY_URL,
@@ -808,6 +809,13 @@ function registerIpc(): void {
     assertTrustedIpc(event)
     return runEngine({ cmd: 'ping' })
   })
+  ipcMain.handle('engine:bookmarkIndexPreview', async (event, raw: unknown) => {
+    assertTrustedIpc(event)
+    const plan = parseIndexPlan(raw)
+    const reply = await runEngine({ cmd: 'bookmark_index_preview', binder: plan })
+    if (!reply.ok) throw new Error(reply.error)
+    return checkedIndexPreview(reply.result, plan)
+  })
 
   ipcMain.handle('dialog:openPdfs', async (event) => {
     assertTrustedIpc(event)
@@ -955,6 +963,15 @@ function registerIpc(): void {
 
   ipcMain.handle('dialog:saveBinderAs', async (_e, suggested: unknown) => {
     assertTrustedIpc(_e)
+    if (isDev && backgroundTest && process.env.WPT_DEV_BOOKMARK_INDEX_SAVE) {
+      const scripted = path.resolve(process.env.WPT_DEV_BOOKMARK_INDEX_SAVE)
+      const delay = Number(process.env.WPT_DEV_BOOKMARK_INDEX_SAVE_DELAY_MS)
+      if (Number.isInteger(delay) && delay > 0 && delay <= 2_000) {
+        await new Promise<void>(resolve => setTimeout(resolve, delay))
+      }
+      allowedOutputs.add(scripted)
+      return scripted
+    }
     const name = typeof suggested === 'string' ? suggested : 'binder.pdf'
     const already = path.dirname(name)
     const defaultPath =
@@ -1429,6 +1446,7 @@ function registerIpc(): void {
   ipcMain.handle('shell:reveal', (_e, p: unknown) => {
     assertTrustedIpc(_e)
     const target = assertAllowed(allowedOutputs, p, 'revealed output')
+    if (isDev && backgroundTest) return
     shell.showItemInFolder(target)
   })
 

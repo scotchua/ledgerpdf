@@ -444,6 +444,19 @@ otherwise the finding dies in a chat log.
 Notes carry attribution like every other agent artifact, so the exported
 annotation reads `ABC (AI)`.
 
+## Print a workpaper index for the recipient
+
+When preparing a flattened recipient copy, select **Printable workpaper index**
+and review the entries before saving. The appendix prints your bookmark titles,
+page labels and physical page numbers. Recipients can click an entry or use its
+page number on paper. The appendix follows the original pages, so existing page
+references stay valid. Review the list for titles you intend to share.
+
+Changing the binder or the bookmark page-count option requires a fresh preview.
+LedgerPDF identifies any character its bundled print font cannot reproduce.
+Agents can call `binder_bookmark_index_preview` and pass the returned
+`preview_id` as `bookmarkIndexPreviewId` to `binder_export` with `flatten: true`.
+
 ## Bookmarks move sections, not just labels
 
 Dragging a bookmark in the panel moves **the pages it owns**, as one block, in
@@ -1172,6 +1185,14 @@ exact text. Choose **Replace text** to change it or **Remove text run** to
 delete that occurrence from the page. Preview shows the affected area before
 and after the change. The original text remains in the new file's edit history.
 To remove the underlying text in a selected area, use **Redact a PDF copy**.
+For a PDF with an embedded subset font, enable the optional font-substitution
+choice to see eligible text runs. Select a run and confirm **Bitstream Vera Sans**
+to preview the same occurrence in the bundled font. Compare the letter shapes,
+weight, spacing and fit in the two images before saving. The replacement uses
+an embedded font so readers can display it offline. This supports regular
+horizontal text with verified glyphs. The agent uses the same explicit
+`fontStrategy: "substitute-vera"` for discovery, preview and apply.
+
 Saving creates a new file. Scanned text, signed or tagged
 PDFs, forms and unsupported fonts or text layouts are outside this first version.
 The agent can use `edit_copy_targets`, `edit_copy_preview`, `edit_copy_apply`

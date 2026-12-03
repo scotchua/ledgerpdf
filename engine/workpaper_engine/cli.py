@@ -133,6 +133,9 @@ def handle(command: dict) -> dict:
         # spreadsheet by displaying exactly the pages that will be exported,
         # rather than a separate preview that could drift from the binder.
         return {"ok": True, "pdf_base64": materialize_source(command["path"])}
+    if cmd == "bookmark_index_preview":
+        from .bookmark_index import bookmark_index_preview
+        return {"ok": True, "result": bookmark_index_preview(command)}
     if cmd == "export":
         return {"ok": True, "result": export_binder(command["binder"])}
     if cmd == "open_binder":

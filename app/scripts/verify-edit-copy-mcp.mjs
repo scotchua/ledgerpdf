@@ -33,18 +33,22 @@ const liveEndpoint = path.join(root, 'live-endpoint.json')
 const delayedEngine = path.join(root, 'delayed-engine.py')
 
 function hash(file) { return createHash('sha256').update(readFileSync(file)).digest('hex') }
-function makePdf(file, second = '8,175.00') {
+function makePdf(file, second = '8,175.00', embeddedFont = '') {
   const result = spawnSync(PY, ['-c', `
 from reportlab.pdfgen.canvas import Canvas
 import sys
 c=Canvas(sys.argv[1],pagesize=(612,792))
-c.setFont('Helvetica',15)
+if sys.argv[3]:
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    pdfmetrics.registerFont(TTFont('LedgerOriginal', sys.argv[3]))
+c.setFont('LedgerOriginal' if sys.argv[3] else 'Helvetica',15)
 c.drawString(72,700,'January invoice')
 c.drawString(320,700,'8,175.00')
 c.drawString(72,650,'February receipt')
 c.drawString(320,650,sys.argv[2])
 c.showPage();c.save()
-`, file, second], { cwd: ENGINE, encoding: 'utf8' })
+`, file, second, embeddedFont], { cwd: ENGINE, encoding: 'utf8' })
   assert.equal(result.status, 0, result.stderr)
 }
 
@@ -113,6 +117,43 @@ sys.exit(reply.returncode)
   }
 
   const statusBefore = (await call('binder_status', {})).text
+  const subset = path.join(root, 'subset-font.pdf')
+  const veraCopy = path.join(root, 'subset-edited.pdf')
+  makePdf(subset, '8,175.00', path.join(APP, 'node_modules', 'pdfjs-dist', 'standard_fonts', 'LiberationSans-Regular.ttf'))
+  const subsetSha = hash(subset)
+  const fontRequest = { path: subset, pageNumber: 1, expectedSha256: subsetSha }
+  const plainList = await success('edit_copy_targets', fontRequest)
+  assert.equal(plainList.targets.length, 0, 'default discovery offered a silently substituted font')
+  const fontStrategy = 'substitute-vera'
+  const expanded = await success('edit_copy_targets', { ...fontRequest, fontStrategy })
+  const subsetAmounts = expanded.targets.filter(t => t.text === '8,175.00')
+  assert.equal(subsetAmounts.length, 2)
+  const selectedSubset = subsetAmounts.find(t => t.row.includes('February'))
+  assert.equal(selectedSubset?.fontStrategy, fontStrategy)
+  assert.equal(selectedSubset.replacementFont, 'Bitstream Vera Sans')
+  assert.match(selectedSubset.sourceFont, /LiberationSans/i)
+  const substitute = { ...fontRequest, targetId: selectedSubset.id, replacement: '8,275.00' }
+  await denied('edit_copy_preview', substitute, 'embedded-font replacement without opt-in')
+  await denied('edit_copy_preview', { ...fontRequest, targetId: selectedSubset.id,
+    operation: 'remove', fontStrategy }, 'substitution with a remove operation')
+  const subPreview = await success('edit_copy_preview', { ...substitute, fontStrategy })
+  assert.equal(subPreview.sourceFont, selectedSubset.sourceFont)
+  assert.equal(subPreview.replacementFont, selectedSubset.replacementFont)
+  assert.match(subPreview.appearanceNotice, /spacing/)
+  const saveSub = { ...substitute, output: veraCopy, previewId: subPreview.previewId }
+  await denied('edit_copy_apply', saveSub, 'saving the reviewed replacement without its font strategy')
+  await denied('edit_copy_apply', { ...saveSub, fontStrategy, targetId: subsetAmounts[0].id },
+    'applying the second occurrence preview to the first')
+  assert(!existsSync(veraCopy))
+  const subSaved = await success('edit_copy_apply', { ...saveSub, fontStrategy })
+  assert.equal(subSaved.fontStrategy, fontStrategy)
+  assert.equal(subSaved.sourceFont, subPreview.sourceFont)
+  assert.equal(hash(veraCopy), subSaved.outputSha256)
+  assert.equal(hash(subset), subsetSha)
+  const recovered = await success('edit_copy_restore', { path: veraCopy,
+    expectedSha256: subSaved.outputSha256, originalPath: subset, output: path.join(root, 'subset-restored.pdf') })
+  assert.equal(hash(recovered.output), subsetSha, 'restored PDF differs from original subset-font source')
+
   await denied('edit_copy_targets', { path: outsideSource, pageNumber: 1 }, 'an unapproved source')
   await denied('edit_copy_targets', { path: source, pageNumber: 0 }, 'a zero page number')
   await denied('edit_copy_targets', { path: source, pageNumber: 2 }, 'an out-of-range page')

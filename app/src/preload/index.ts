@@ -2,7 +2,7 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { StampLibrary } from '../shared/stamp-library'
 import type { GraphicAsset } from '../shared/graphic-stamps'
 import type { BinderFindBatchRequest, BinderFindBatchResult } from '../shared/binder-find'
-import type { EditCopyTargets, EditCopyEdit, EditCopyPreview, EditCopySaved,
+import type { EditFontStrategy, EditCopyTargets, EditCopyEdit, EditCopyPreview, EditCopySaved,
   ImageCopyEdit, ImageCopyPreview, ImageCopyReplacement, ImageCopyTargets } from '../shared/edit-copy'
 import type { FormCopyChange, FormCopyFields, FormCopyPreview, FormCopySaved, FormCopySelection,
   FormBatchPlan, FormBatchPreview } from '../shared/form-copy'
@@ -10,6 +10,7 @@ import type { ExtractPlan, ExtractPreview, ExtractSaved, ExtractSelection } from
 import type { CropPageInfo, CropPagePlan, CropPagePreview } from '../shared/crop-page'
 import type { SearchableCopyBackend, SearchableCopyPreview } from '../shared/searchable-copy'
 import type { RedactionBatchArea, RedactionBatchPreview, RedactionCopyInfo, RedactionCopyPreview } from '../shared/redaction-copy'
+import type { BookmarkIndexPlan, BookmarkIndexPreview } from '../shared/bookmark-index'
 import type { CompareSide, CompareSelection, ComparePageRequest, ComparePageResult } from '../shared/compare-pages'
 
 /**
@@ -40,6 +41,8 @@ const api = {
 
   probe: (filePath: string): Promise<{ ok: boolean; probe?: unknown; error?: string }> =>
     ipcRenderer.invoke('engine:probe', filePath),
+  bookmarkIndexPreview: (plan: BookmarkIndexPlan): Promise<BookmarkIndexPreview> =>
+    ipcRenderer.invoke('engine:bookmarkIndexPreview', plan),
 
   /** Positional words on one explicitly opened source page. */
   pageWords: (filePath: string, sourceIndex: number, expectedSha256: string): Promise<{ ok: boolean; text?: unknown; error?: string }> =>
@@ -51,8 +54,8 @@ const api = {
 
   editCopyOpen: (): Promise<{ sourceId: string; name: string } | null> =>
     ipcRenderer.invoke('editCopy:open'),
-  editCopyTargets: (sourceId: string, pageIndex: number, expectedSha256?: string, targetOffset?: number): Promise<EditCopyTargets> =>
-    ipcRenderer.invoke('editCopy:targets', sourceId, pageIndex, expectedSha256, targetOffset),
+  editCopyTargets: (sourceId: string, pageIndex: number, expectedSha256?: string, targetOffset?: number, fontStrategy?: EditFontStrategy): Promise<EditCopyTargets> =>
+    ipcRenderer.invoke('editCopy:targets', sourceId, pageIndex, expectedSha256, targetOffset, fontStrategy),
   editCopyPreview: (sourceId: string, request: EditCopyEdit): Promise<EditCopyPreview> =>
     ipcRenderer.invoke('editCopy:preview', sourceId, request),
   editCopySave: (sourceId: string, request: EditCopyEdit, previewId: string): Promise<EditCopySaved | null> =>

@@ -2,16 +2,25 @@
  * The engine may include preview PNGs; those bytes stay out of tool text.
  */
 import { z } from 'zod'
+import { fontDetailsMatch, type EditFontStrategy } from '../shared/edit-copy'
 
 export const sha256Schema = z.string().regex(/^[a-f0-9]{64}$/i)
 export const pageNumberSchema = z.number().int().min(1).max(1_000_000)
 export const editCopyIdSchema = z.string().min(1).max(256)
 export const editCopyOperationSchema = z.enum(['replace', 'remove'])
+export const editFontStrategySchema = z.literal('substitute-vera')
+const fontFields = {
+  fontStrategy: editFontStrategySchema.optional(),
+  sourceFont: z.string().max(104).optional(),
+  replacementFont: z.literal('Bitstream Vera Sans').optional()
+}
+const appearanceNotice = 'This edit uses Bitstream Vera Sans in place of the original embedded font. Letter shapes, weight and spacing may change.'
 const rectSchema = z.tuple([z.number(), z.number(), z.number(), z.number()])
   .refine(([left, top, right, bottom]) =>
     left >= 0 && top >= 0 && right <= 1 && bottom <= 1 && left < right && top < bottom)
 
 const targetSchema = z.object({
+  ...fontFields,
   id: editCopyIdSchema,
   text: z.string(),
   row: z.string().optional(),
@@ -30,6 +39,7 @@ export const targetsSchema = z.object({
 })
 
 export const previewSchema = z.object({
+  ...fontFields,
   sha256: sha256Schema,
   pageIndex: z.number().int().min(0),
   targetId: editCopyIdSchema,
@@ -41,6 +51,7 @@ export const previewSchema = z.object({
 })
 
 export const applySchema = z.object({
+  ...fontFields,
   sha256: sha256Schema,
   outputSha256: sha256Schema,
   output: z.string(),
@@ -70,24 +81,32 @@ export function editCopySuccess(result: unknown, cleaned: boolean): {
   return { ok: true, result, ...(cleaned ? {} : { warning: EDIT_COPY_CLEANUP_WARNING }) }
 }
 
-export function publicTargets(value: unknown): unknown {
+export function publicTargets(value: unknown, strategy?: EditFontStrategy) {
   const result = targetsSchema.parse(value)
+  if (!result.targets.every(target => (!target.fontStrategy || strategy === target.fontStrategy) &&
+      fontDetailsMatch(target, target.fontStrategy)))
+    throw new Error('The listed targets do not match the requested font choice.')
   return { ...result, pageNumber: result.pageIndex + 1,
     targets: result.targets.map((target) => ({ ...target,
+      ...(target.fontStrategy && { appearanceNotice }),
       center: { nx: (target.rect[0] + target.rect[2]) / 2,
         ny: (target.rect[1] + target.rect[3]) / 2 } })) }
 }
 
-export function publicPreview(value: unknown): unknown {
+export function publicPreview(value: unknown, strategy?: EditFontStrategy) {
   const result = previewSchema.parse(value)
+  if (!fontDetailsMatch(result, strategy)) throw new Error('The edit does not match the requested font choice.')
   const operation = result.after === '' ? 'remove' : 'replace'
   return { ...result, pageNumber: result.pageIndex + 1, operation,
+    ...(result.fontStrategy && { appearanceNotice }),
     ...(operation === 'remove' ? { removalNotice: EDIT_COPY_REMOVAL_NOTICE } : {}) }
 }
 
-export function publicApply(value: unknown): unknown {
+export function publicApply(value: unknown, strategy?: EditFontStrategy) {
   const result = applySchema.parse(value)
+  if (!fontDetailsMatch(result, strategy)) throw new Error('The edit does not match the requested font choice.')
   const operation = result.after === '' ? 'remove' : 'replace'
   return { ...result, pageNumber: result.pageIndex + 1, operation,
+    ...(result.fontStrategy && { appearanceNotice }),
     ...(operation === 'remove' ? { removalNotice: EDIT_COPY_REMOVAL_NOTICE } : {}) }
 }

@@ -25,7 +25,8 @@ tapes that show their addends, and link a figure to the page that supports it.
   macOS Preview. Every mark's position is pixel-verified against two independent
   render engines.
 - **Bookmarks that follow their pages.** Reorder anything; the outline moves with
-  it. Drag a bookmark and its whole section of pages moves.
+  it. Drag a bookmark and its whole section of pages moves. A recipient copy can
+  include a printable index with a link from each entry to its binder page.
 - **Real inputs.** PDFs, `.xlsx`/`.xlsm`/`.csv`, `.md`/`.docx`, and images. A
   spreadsheet becomes pages whose cells are real text, so a figure off a trial
   balance can be read exactly — not OCR'd, not guessed.
@@ -48,6 +49,8 @@ tapes that show their addends, and link a figure to the page that supports it.
   guaranteed. A tape with a recorded comparison keeps its original entries.
 - **Edit a copy.** Choose a saved PDF, select a printed text run or a single
   image by its position, and preview the change before saving a new PDF.
+  Some embedded-font text can be replaced using bundled Bitstream Vera Sans.
+  You choose the font and compare the printed result before saving.
   Replacing one use of an image preserves other uses of that image.
   The open binder and source file stay intact. When the changed page supports
   a tape, the edited binder flags its source links for review and keeps its
