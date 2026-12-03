@@ -173,12 +173,49 @@ final class LocalPDF {
 
     func publishNote(_ prepared: PDFNoteCopyResult, to directory: URL,
                      filename: String) async throws -> NotePublishedCopy {
+        try await publishAnnotationCopy(prepared.data, sourceDigest: prepared.sourceSHA256,
+                                        outputDigest: prepared.outputSHA256, to: directory, filename: filename)
+    }
+
+    func prepareHighlight(_ match: OfflineFindMatch) async throws -> PDFHighlightCopyResult {
         let bytes = snapshot
+        let work = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            let boxes = try PDFHighlightGeometry.resolve(snapshot: bytes, match: match)
+            try Task.checkCancellation()
+            let index = match.physicalPageNumber - 1
+            let result = try PDFHighlightCopy.make(snapshot: bytes, pageIndex: index, lineRects: boxes)
+            try Task.checkCancellation()
+            let worker = try OfflinePDFSearchWorker(snapshot: result.data)
+            let reopened = try worker.occurrence(pageIndex: index, range: match.utf16Range)
+            guard reopened.text.utf8.elementsEqual(match.text.utf8),
+                  reopened.sourceSHA256 == result.outputSHA256 else { throw PDFNoteCopyError.verificationFailed }
+            let verified = try PDFHighlightGeometry.resolve(snapshot: result.data, match: reopened,
+                                                          ignoringAnnotationID: result.annotationID)
+            guard verified == boxes else { throw PDFNoteCopyError.verificationFailed }
+            return result
+        }
+        return try await withTaskCancellationHandler {
+            try await work.value
+        } onCancel: {
+            work.cancel()
+        }
+    }
+
+    func publishHighlight(_ prepared: PDFHighlightCopyResult, to directory: URL,
+                          filename: String) async throws -> NotePublishedCopy {
+        try await publishAnnotationCopy(prepared.data, sourceDigest: prepared.sourceSHA256,
+                                        outputDigest: prepared.outputSHA256, to: directory, filename: filename)
+    }
+
+    private func publishAnnotationCopy(_ bytes: Data, sourceDigest: String, outputDigest: String,
+                                       to directory: URL, filename: String) async throws -> NotePublishedCopy {
+        guard sourceDigest == sourceSHA256 else { throw NotePublishError.sourceChanged }
         let source = sourceURL
         return try await Task.detached(priority: .userInitiated) {
             let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
-            guard digest == prepared.sourceSHA256 else { throw NotePublishError.sourceChanged }
-            return try NoteFilePublisher.publish(prepared.data, source: source, expectedSourceSHA256: digest,
+            guard digest == outputDigest else { throw PDFNoteCopyError.verificationFailed }
+            return try NoteFilePublisher.publish(bytes, source: source, expectedSourceSHA256: sourceDigest,
                                                  directory: directory, filename: filename)
         }.value
     }

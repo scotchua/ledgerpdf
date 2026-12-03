@@ -10,7 +10,8 @@ import { cropPageApplySchema, cropPageInfoSchema, cropPagePlanSchema, cropPagePr
   type CropPageInfo, type CropPagePlan, type CropPagePreview } from '../shared/crop-page'
 import { searchableCopyApplySchema, searchableCopyBackendSchema, searchableCopyInfoSchema,
   searchableCopyPreviewSchema, type SearchableCopyBackend, type SearchableCopyPreview } from '../shared/searchable-copy'
-import { redactionCopyApplySchema, redactionCopyInfoSchema, redactionCopyPreviewSchema,
+import { redactionBatchApplySchema, redactionBatchAreasSchema, redactionBatchPreviewSchema,
+  sameRedactionAreas, type RedactionBatchPreview, redactionCopyApplySchema, redactionCopyInfoSchema, redactionCopyPreviewSchema,
   redactionCopyRectSchema, redactionOutputByteLimit, type RedactionCopyPreview } from '../shared/redaction-copy'
 import { cleanupEditCopyStage, createEditCopyStage, publishEditCopyStage,
   isEditCopyStagePath, sha256FileSync } from '../mcp/edit-copy-file'
@@ -26,6 +27,12 @@ interface SourceGrant extends PickedPdf {
   cropInfo?: CropPageInfo
   cropPreview?: { plan: CropPagePlan; result: CropPagePreview }
   searchablePreview?: { pageIndex: number; result: SearchableCopyPreview }
+  redactionBatch?: {
+    batchId: string
+    areas: RedactionBatchPreview['areas']
+    reviewed: Map<number, string>
+    displayed?: { page: number; receipt: string }
+  }
   redactionPreview?: RedactionCopyPreview
   redactionPage?: { index: number; width: number; height: number; pngDigest: string }
   devCropInfoFailedOnce?: boolean
@@ -418,6 +425,7 @@ export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hidd
       delete source.cropPreview
       delete source.searchablePreview
       delete source.redactionPreview
+      delete source.redactionBatch
     }
   })
 
@@ -694,6 +702,7 @@ export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hidd
     const pageIndex = redactionPageNumber(rawIndex, source)
     const generation = ++source.generation
     delete source.redactionPage
+    if (source.redactionBatch) delete source.redactionBatch.displayed
     delete source.redactionPreview
     const response = redactionCopyInfoSchema.safeParse(await engine({ cmd: 'redaction_copy_info',
       path: source.canonical, source_sha256: source.info.source_sha256, page_index: pageIndex,
@@ -718,6 +727,7 @@ export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hidd
     if (!page || page.index !== pageIndex) throw refuse('Load the original page before placing the redaction.')
     if (!rect.success) throw redactionError('REDACTION_INVALID_RECT')
     const generation = ++source.generation
+    delete source.redactionBatch
     delete source.redactionPreview
     const response = redactionCopyPreviewSchema.safeParse(await engine({ cmd: 'redaction_copy_preview',
       path: source.canonical, source_sha256: source.info.source_sha256, page_index: pageIndex,
@@ -734,6 +744,83 @@ export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hidd
     return response.data
   })
 
+  ipcMain.handle('redactionBatch:preview', async (event, id: unknown, rawAreas: unknown, rawIndex: unknown) => {
+    const source = await sourceFor(event, id, true)
+    if (source.saving) throw refuse('Finish saving the current copy first.')
+    const pageIndex = redactionPageNumber(rawIndex, source)
+    const page = source.redactionPage
+    const parsed = redactionBatchAreasSchema.safeParse(rawAreas)
+    const previous = source.redactionBatch
+    // Discard old authority before an asynchronous call or any rejection of a changed draft.
+    if (!parsed.success || !previous || !sameRedactionAreas(previous.areas, parsed.data)) delete source.redactionBatch
+    if (source.redactionBatch) delete source.redactionBatch.displayed
+    delete source.redactionPreview
+    const generation = ++source.generation
+    if (!parsed.success || parsed.data.some(area => area.page_index >= source.info.page_count) ||
+        !parsed.data.some(area => area.page_index === pageIndex))
+      throw refuse('Choose 1 to 64 valid areas, including one on the page you want to review.')
+    if (!page || page.index !== pageIndex) throw refuse('Load the original page before reviewing its redactions.')
+    const result = redactionBatchPreviewSchema.safeParse(await engine({ cmd: 'redaction_batch_preview',
+      path: source.canonical, source_sha256: source.info.source_sha256, areas: parsed.data,
+      page_index: pageIndex, include_images: true }, redactionError))
+    if (generation !== source.generation || page !== source.redactionPage) throw refuse('The redaction selection changed.')
+    currentSourceSync(event, source)
+    if (!result.success) throw redactionError(undefined)
+    const preview = result.data
+    if (!preview.before_png || !preview.after_png ||
+        createHash('sha256').update(preview.before_png).digest('hex') !== page.pngDigest ||
+        preview.source_sha256 !== source.info.source_sha256 || preview.page_index !== pageIndex ||
+        preview.page_count !== source.info.page_count || preview.label !== source.info.labels[pageIndex] ||
+        preview.width_pixels !== page.width || preview.height_pixels !== page.height ||
+        !sameRedactionAreas(preview.areas, parsed.data)) throw redactionError(undefined)
+    const pin = source.redactionBatch
+    if (pin && (pin.batchId !== preview.batch_id ||
+        !pin.areas.every((area, i) => sameBox(area.mask_pixels, preview.areas[i].mask_pixels)) ||
+        (pin.reviewed.has(pageIndex) && pin.reviewed.get(pageIndex) !== preview.page_preview_id))) {
+      delete source.redactionBatch
+      throw refuse('The redacted pages changed. Review each affected page again.')
+    }
+    source.redactionBatch = { batchId: preview.batch_id, areas: preview.areas,
+      reviewed: pin?.reviewed ?? new Map(), displayed: { page: pageIndex, receipt: preview.page_preview_id } }
+    return preview
+  })
+
+  ipcMain.handle('redactionBatch:review', async (event, id: unknown, batchId: unknown, rawPage: unknown, receipt: unknown) => {
+    const source = await sourceFor(event, id, true)
+    const pin = source.redactionBatch
+    currentSourceSync(event, source)
+    if (source.saving || !pin || pin.batchId !== batchId || !pin.displayed ||
+        pin.displayed.page !== rawPage || pin.displayed.receipt !== receipt ||
+        source.redactionPage?.index !== rawPage)
+      throw refuse('Preview this physical page again before marking it reviewed.')
+    pin.reviewed.set(pin.displayed.page, pin.displayed.receipt)
+  })
+
+  ipcMain.handle('redactionBatch:save', async (event, id: unknown, batchId: unknown) => {
+    const source = await sourceFor(event, id, true)
+    const pin = source.redactionBatch
+    if (!pin || pin.batchId !== batchId || pin.areas.some(area => !pin.reviewed.has(area.page_index)))
+      throw refuse('Review every affected physical page before saving this copy.')
+    const recheck = (): void => {
+      currentSourceSync(event, source)
+      if (source.redactionBatch !== pin) throw refuse('The redaction selection changed.')
+    }
+    return saveRedaction(event, source, recheck, async outputPath => {
+      const reviewed = [...pin.reviewed].map(([page_index, page_preview_id]) => ({ page_index, page_preview_id }))
+      const result = redactionBatchApplySchema.safeParse(await engine({ cmd: 'redaction_batch_apply',
+        path: source.canonical, source_sha256: source.info.source_sha256, batch_id: pin.batchId,
+        areas: pin.areas.map(({ page_index, rect }) => ({ page_index, rect })),
+        reviewed_pages: reviewed, output_path: outputPath }, redactionError))
+      if (!result.success || result.data.output_path !== outputPath || result.data.source_sha256 !== source.info.source_sha256 ||
+          result.data.page_count !== source.info.page_count || result.data.batch_id !== pin.batchId ||
+          !sameRedactionAreas(result.data.areas, pin.areas) ||
+          !result.data.verified_pages.every(item => pin.reviewed.get(item.page_index) === item.page_preview_id) ||
+          !result.data.areas.every((area, i) => sameBox(area.mask_pixels, pin.areas[i].mask_pixels)))
+        throw redactionError(undefined)
+      return result.data.output_sha256
+    })
+  })
+
   ipcMain.handle('redactionCopy:save', async (event, id: unknown, token: unknown): Promise<ExtractSaved | null> => {
     const source = await sourceFor(event, id, true)
     const pin = source.redactionPreview
@@ -743,6 +830,23 @@ export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hidd
       currentSourceSync(event, source)
       if (source.redactionPreview !== pin) throw refuse('The redaction changed. Preview the selected rectangle again.')
     }
+    return saveRedaction(event, source, recheck, async outputPath => {
+      const result = redactionCopyApplySchema.safeParse(await engine({ cmd: 'redaction_copy_apply',
+        path: source.canonical, source_sha256: pin.source_sha256, page_index: pin.page_index,
+        rect: pin.rect, preview_id: pin.preview_id, output_path: outputPath }, redactionError))
+      if (!result.success || result.data.output_path !== outputPath || result.data.source_sha256 !== pin.source_sha256 ||
+          result.data.page_count !== pin.page_count || result.data.page_index !== pin.page_index ||
+          result.data.label !== pin.label || result.data.preview_id !== pin.preview_id ||
+          result.data.width_pixels !== pin.width_pixels || result.data.height_pixels !== pin.height_pixels ||
+          !sameBox(result.data.rect, pin.rect) || !sameBox(result.data.mask_pixels, pin.mask_pixels))
+        throw redactionError(undefined)
+      return result.data.output_sha256
+    })
+  })
+
+  async function saveRedaction(event: IpcMainInvokeEvent, source: SourceGrant, recheck: () => void,
+    apply: (outputPath: string) => Promise<string>): Promise<ExtractSaved | null> {
+    if (source.saving) throw refuse('Finish saving the current copy first.')
     source.saving = true
     try {
       const scripted = hiddenDevTest && process.env.WPT_DEV_REDACTION_SAVE
@@ -762,18 +866,11 @@ export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hidd
       let saved: ExtractSaved | undefined
       let failure: ExtractUserError | undefined
       try {
-        const result = redactionCopyApplySchema.safeParse(await engine({ cmd: 'redaction_copy_apply',
-          path: source.canonical, source_sha256: pin.source_sha256, page_index: pin.page_index,
-          rect: pin.rect, preview_id: pin.preview_id, output_path: stage.file }, redactionError))
-        if (!result.success || result.data.output_path !== stage.file || result.data.source_sha256 !== pin.source_sha256 ||
-            result.data.page_count !== pin.page_count || result.data.page_index !== pin.page_index ||
-            result.data.label !== pin.label || result.data.preview_id !== pin.preview_id ||
-            result.data.width_pixels !== pin.width_pixels || result.data.height_pixels !== pin.height_pixels ||
-            !sameBox(result.data.rect, pin.rect) || !sameBox(result.data.mask_pixels, pin.mask_pixels))
-          throw redactionError(undefined)
-        publishEditCopyStage(stage, output, result.data.output_sha256, recheck, redactionOutputByteLimit)
-        saved = { output, outputSha256: result.data.output_sha256 }
+        const outputSha256 = await apply(stage.file)
+        publishEditCopyStage(stage, output, outputSha256, recheck, redactionOutputByteLimit)
+        saved = { output, outputSha256 }
         delete source.redactionPreview
+        delete source.redactionBatch
         return saved
       } catch (error) {
         failure = safeBoundaryError(error)
@@ -788,5 +885,5 @@ export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hidd
     } finally {
       source.saving = false
     }
-  })
+  }
 }

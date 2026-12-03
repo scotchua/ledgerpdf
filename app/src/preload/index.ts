@@ -9,7 +9,7 @@ import type { FormCopyChange, FormCopyFields, FormCopyPreview, FormCopySaved, Fo
 import type { ExtractPlan, ExtractPreview, ExtractSaved, ExtractSelection } from '../shared/extract-pages'
 import type { CropPageInfo, CropPagePlan, CropPagePreview } from '../shared/crop-page'
 import type { SearchableCopyBackend, SearchableCopyPreview } from '../shared/searchable-copy'
-import type { RedactionCopyInfo, RedactionCopyPreview } from '../shared/redaction-copy'
+import type { RedactionBatchArea, RedactionBatchPreview, RedactionCopyInfo, RedactionCopyPreview } from '../shared/redaction-copy'
 import type { CompareSide, CompareSelection, ComparePageRequest, ComparePageResult } from '../shared/compare-pages'
 
 /**
@@ -106,6 +106,12 @@ const api = {
     ipcRenderer.invoke('redactionCopy:preview', sourceId, pageIndex, rect),
   redactionSave: (sourceId: string, previewId: string): Promise<ExtractSaved | null> =>
     ipcRenderer.invoke('redactionCopy:save', sourceId, previewId),
+  redactionBatchPreview: (sourceId: string, areas: RedactionBatchArea[], pageIndex: number): Promise<RedactionBatchPreview> =>
+    ipcRenderer.invoke('redactionBatch:preview', sourceId, areas, pageIndex),
+  redactionBatchReview: (sourceId: string, batchId: string, pageIndex: number, pagePreviewId: string): Promise<void> =>
+    ipcRenderer.invoke('redactionBatch:review', sourceId, batchId, pageIndex, pagePreviewId),
+  redactionBatchSave: (sourceId: string, batchId: string): Promise<ExtractSaved | null> =>
+    ipcRenderer.invoke('redactionBatch:save', sourceId, batchId),
 
   chooseBinderOutput: (suggested: string): Promise<string | null> =>
     ipcRenderer.invoke('dialog:saveBinderAs', suggested),

@@ -1,4 +1,4 @@
-"""Make a new, bounded image-only PDF with one irreversible pixel mask.
+"""Make a new, bounded image-only PDF with reviewed irreversible pixel masks.
 
 The source is an immutable snapshot. No source page, stream, annotation, font,
 text layer, label, or metadata object is imported into the new document.
@@ -31,6 +31,8 @@ MAX_OUTPUT_BYTES = 256 * 1024 * 1024
 MAX_PREVIEW_SIDE = 1200
 MAX_PREVIEW_PNG_BYTES = 5 * 1024 * 1024
 POLICY = "redaction-rgb-white-144dpi-outward-v1"
+BATCH_POLICY = "redaction-rgb-white-144dpi-outward-batch-v1"
+MAX_AREAS = 64
 STATIC_ANNOTATIONS = {Name.Stamp, Name.Square, Name.Circle, Name.Line,
                       Name.Ink, Name.Highlight, Name.Underline, Name.StrikeOut,
                       Name.Squiggly}
@@ -188,12 +190,17 @@ def _preview_png(image):
 
 
 def _paint_black(image, mask):
+    return _paint_black_many(image, [mask])
+
+
+def _paint_black_many(image, masks):
     width, height = image.size
     pixels = bytearray(image.tobytes())
-    run = b"\x00" * ((mask[2] - mask[0]) * 3)
-    for y in range(mask[1], mask[3]):
-        offset = (y * width + mask[0]) * 3
-        pixels[offset:offset + len(run)] = run
+    for mask in masks:
+        run = b"\x00" * ((mask[2] - mask[0]) * 3)
+        for y in range(mask[1], mask[3]):
+            offset = (y * width + mask[0]) * 3
+            pixels[offset:offset + len(run)] = run
     return bytes(pixels)
 
 
@@ -231,7 +238,7 @@ def _verified_flate(stream, expected_size):
     return decoded
 
 
-def _verify(candidate, signatures, sizes, selected, mask):
+def _verify_masks(candidate, signatures, sizes, masks_by_page):
     try:
         with pikepdf.open(BytesIO(candidate), attempt_recovery=False) as pdf:
             if (len(pdf.pages) != len(signatures)
@@ -266,8 +273,8 @@ def _verify(candidate, signatures, sizes, selected, mask):
                 pixels = _verified_flate(image, sizes[index][2] * sizes[index][3] * 3)
                 if sha256(pixels).hexdigest() != signatures[index][1]:
                     _refuse("VERIFY_FAILED", "A saved image differs from the verified masked raster.")
-                if index == selected:
-                    stride = sizes[index][2] * 3
+                stride = sizes[index][2] * 3
+                for mask in masks_by_page.get(index, []):
                     for y in range(mask[1], mask[3]):
                         if any(pixels[y * stride + mask[0] * 3:y * stride + mask[2] * 3]):
                             _refuse("VERIFY_FAILED", "The selected mask is not opaque black.")
@@ -281,6 +288,7 @@ def _verify(candidate, signatures, sizes, selected, mask):
         raise
     except (pikepdf.PdfError, TypeError, ValueError, KeyError, AttributeError, OverflowError):
         _refuse("VERIFY_FAILED", "The saved PDF could not be decoded independently.")
+    output_digests = []
     try:
         with pdfium.PdfDocument(candidate) as document:
             for index in range(len(signatures)):
@@ -296,14 +304,22 @@ def _verify(candidate, signatures, sizes, selected, mask):
                     page.close()
                 rendered = _render(document, index, sizes[index])
                 try:
-                    if sha256(rendered.tobytes()).hexdigest() != signatures[index][1]:
+                    saved_digest = sha256(rendered.tobytes()).hexdigest()
+                    if saved_digest != signatures[index][1]:
                         _refuse("VERIFY_FAILED", "A saved page does not display the verified masked pixels.")
+                    output_digests.append(saved_digest)
                 finally:
                     rendered.close()
     except RedactionRefusal:
         raise
     except (pdfium.PdfiumError, RuntimeError, ValueError):
         _refuse("VERIFY_FAILED", "The saved PDF could not be checked for native text.")
+    return output_digests
+
+
+def _verify(candidate, signatures, sizes, selected, mask):
+    """Preserve the original single-mask verifier contract."""
+    return _verify_masks(candidate, signatures, sizes, {selected: [mask]})
 
 
 def _run(command, mode):
@@ -374,6 +390,160 @@ def _run(command, mode):
             _refuse("WRITE_FAILED", "The redacted copy could not be saved. Choose a writable folder and a new PDF filename.")
         result["output_sha256"] = sha256(candidate).hexdigest()
     return result
+
+
+def _batch_areas(command, sizes):
+    raw = command.get("areas")
+    if not isinstance(raw, list) or not 1 <= len(raw) <= MAX_AREAS:
+        _refuse("INVALID_RECT", "Choose 1 to 64 redaction rectangles.")
+    areas = []
+    by_page = {}
+    for item in raw:
+        if not isinstance(item, dict) or set(item) != {"page_index", "rect"}:
+            _refuse("INVALID_RECT", "Each area needs one physical page and rectangle.")
+        index = _index(item, len(sizes))
+        rect = _rect(item)
+        mask = _mask(rect, sizes[index][2], sizes[index][3])
+        areas.append({"page_index": index, "rect": list(rect), "mask_pixels": list(mask)})
+        by_page.setdefault(index, []).append(mask)
+    return areas, by_page
+
+
+def _batch_digest(parts):
+    return sha256(json.dumps(parts, separators=(",", ":"),
+                             allow_nan=False).encode("utf-8")).hexdigest()
+
+
+def _batch_receipt(batch_id, index, size, original_digest, masked_digest):
+    return _batch_digest([BATCH_POLICY, batch_id, index, size,
+                          original_digest, masked_digest])
+
+
+def _reviewed_pages(command, affected):
+    raw = command.get("reviewed_pages")
+    if not isinstance(raw, list) or len(raw) != len(affected):
+        _refuse("SOURCE_CHANGED", "Review every affected physical page before saving.")
+    supplied = {}
+    for entry in raw:
+        if (not isinstance(entry, dict)
+                or set(entry) != {"page_index", "page_preview_id"}
+                or type(entry["page_index"]) is not int
+                or entry["page_index"] not in affected
+                or entry["page_index"] in supplied
+                or not isinstance(entry["page_preview_id"], str)
+                or len(entry["page_preview_id"]) != 64
+                or any(ch not in "0123456789abcdef" for ch in entry["page_preview_id"])):
+            _refuse("SOURCE_CHANGED", "The reviewed page list is missing, duplicated or unrelated.")
+        supplied[entry["page_index"]] = entry["page_preview_id"]
+    return supplied
+
+
+def _run_batch(command, mode):
+    expected = command.get("source_sha256")
+    if not isinstance(expected, str) or len(expected) != 64:
+        _refuse("SOURCE_CHANGED", "Pin the source revision before reviewing redactions.")
+    source, digest = _snapshot(command.get("path"), expected)
+    with _open_source(source) as pdf:
+        labels, displays = _source_pages(pdf)
+    sizes = _dimensions(source, len(labels), displays)
+    areas, by_page = _batch_areas(command, sizes)
+    affected = sorted(by_page)
+    # Ordered areas, including overlaps and duplicates, are part of identity.
+    # The dimensions of every page also bind a review to this exact layout.
+    batch_id = _batch_digest([BATCH_POLICY, digest, areas, sizes])
+    base = {"source_sha256": digest, "page_count": len(labels),
+            "raster_dpi": RASTER_DPI, "batch_id": batch_id, "areas": areas}
+
+    if mode == "preview":
+        index = _index(command, len(labels))
+        if index not in by_page:
+            _refuse("INVALID_RECT", "Preview an affected physical page.")
+        result = {**base, "page_index": index, "label": labels[index],
+                  "width_pixels": sizes[index][2], "height_pixels": sizes[index][3]}
+        with pdfium.PdfDocument(source) as document:
+            original = _render(document, index, sizes[index])
+            try:
+                masked = _paint_black_many(original, by_page[index])
+                original_digest = sha256(original.tobytes()).hexdigest()
+                masked_digest = sha256(masked).hexdigest()
+                result["page_preview_id"] = _batch_receipt(
+                    batch_id, index, sizes[index], original_digest, masked_digest)
+                if command.get("include_images") is True:
+                    result["before_png"] = _preview_png(original)
+                    result["after_png"] = _preview_png(
+                        Image.frombytes("RGB", original.size, masked))
+            finally:
+                original.close()
+        return result
+
+    if mode != "apply":
+        _refuse("INVALID_RECT", "Choose preview or apply for a batch.")
+    if command.get("batch_id") != batch_id:
+        _refuse("SOURCE_CHANGED", "The ordered redaction plan changed. Review it again.")
+    reviewed = _reviewed_pages(command, affected)
+    signatures = []
+    with pdfium.PdfDocument(source) as document, pikepdf.Pdf.new() as out:
+        for index, size in enumerate(sizes):
+            original = _render(document, index, size)
+            try:
+                original_digest = sha256(original.tobytes()).hexdigest()
+                masked = (_paint_black_many(original, by_page[index])
+                          if index in by_page else original.tobytes())
+                masked_digest = sha256(masked).hexdigest()
+                signatures.append((original_digest, masked_digest, size[2], size[3]))
+                if index in by_page:
+                    receipt = _batch_receipt(batch_id, index, size,
+                                             original_digest, masked_digest)
+                    if reviewed[index] != receipt:
+                        _refuse("SOURCE_CHANGED", "A reviewed page image changed. Preview every affected page again.")
+                _append_image_page(out, size, masked)
+            finally:
+                original.close()
+        stream = BytesIO()
+        out.save(stream, min_version="1.4", object_stream_mode=pikepdf.ObjectStreamMode.disable,
+                 deterministic_id=True)
+        if stream.tell() > MAX_OUTPUT_BYTES:
+            _refuse("UNSUPPORTED_PDF", "The image-only output would exceed 256 MiB.")
+        candidate = stream.getvalue()
+    output_digests = _verify_masks(candidate, signatures, sizes, by_page)
+    verified_pages = []
+    for index in affected:
+        receipt = _batch_receipt(batch_id, index, sizes[index], signatures[index][0], output_digests[index])
+        if receipt != reviewed[index]:
+            _refuse("VERIFY_FAILED", "The saved masked pixels differ from the page preview.")
+        verified_pages.append({"page_index": index, "page_preview_id": receipt})
+    result = {**base, "verified_pages": verified_pages,
+              "verified_page_count": len(output_digests)}
+    try:
+        result["output_path"] = publish_new_pdf(
+            command.get("output_path"), candidate,
+            before_publish=lambda: _snapshot(command.get("path"), digest))
+    except FileExistsError:
+        _refuse("OUTPUT_EXISTS", "Choose a new destination PDF filename.")
+    except RedactionRefusal:
+        raise
+    except (OSError, ValueError):
+        _refuse("WRITE_FAILED", "The redacted copy could not be saved. Choose a writable folder and a new PDF filename.")
+    result["output_sha256"] = sha256(candidate).hexdigest()
+    return result
+
+
+def redaction_batch(command, mode):
+    try:
+        return _run_batch(command, mode)
+    except RedactionRefusal:
+        raise
+    except (pikepdf.PdfError, pdfium.PdfiumError, OSError, ValueError, TypeError,
+            KeyError, IndexError, OverflowError, RuntimeError, AttributeError, MemoryError):
+        _refuse("UNSUPPORTED_PDF", "Choose a readable ordinary PDF within the 144 dpi raster limits.")
+
+
+def redaction_batch_preview(command):
+    return redaction_batch(command, "preview")
+
+
+def redaction_batch_apply(command):
+    return redaction_batch(command, "apply")
 
 
 def redaction_copy(command, mode):

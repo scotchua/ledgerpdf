@@ -192,6 +192,39 @@ try {
   assert(!boundary.redactionCopyPreviewSchema.safeParse({ ...preview,
     mask_pixels: [preview.mask_pixels[0] + 1, ...preview.mask_pixels.slice(1)] }).success,
     'a one-pixel inward mask must not be accepted')
+  const areas = [{pageNumber: 2, rect}, {pageNumber: 1, rect: [.1,.24,.62,.32]},
+    {pageNumber: 1, rect: [.12,.21,.61,.31]}]
+  const batchRequest = { path: source, sourceSha256: info.source_sha256, areas }
+  const pageOne = await success('redaction_batch_preview', { ...batchRequest, pageNumber: 1 })
+  const pageTwo = await success('redaction_batch_preview', { ...batchRequest, pageNumber: 2 })
+  assert.equal(pageOne.batchId, pageTwo.batchId)
+  assert.notEqual(pageOne.pagePreviewId, pageTwo.pagePreviewId)
+  assert.deepEqual(pageOne.areas.map(area => area.pageNumber), [2, 1, 1])
+  assert.deepEqual(pageOne.areas[1].maskPixels, [122,380,759,507])
+  assert(!JSON.stringify(pageOne).includes('iVBOR'))
+  await denied('redaction_batch_preview', { ...batchRequest, path: outside, pageNumber: 2 }, 'batch source grant')
+  const batchOutput = path.join(root, 'batch.pdf')
+  const receipts = [pageOne, pageTwo].map(p => ({ pageNumber: p.pageNumber, pagePreviewId: p.pagePreviewId }))
+  const saveBatch = { ...batchRequest, output: batchOutput, batchId: pageOne.batchId, reviewedPages: receipts }
+  for (const [name, overrides] of [
+    ['missing', { reviewedPages: receipts.slice(1) }],
+    ['duplicate', { reviewedPages: [receipts[0], receipts[0]] }],
+    ['swapped', { reviewedPages: receipts.map(p => ({ ...p, pageNumber: 3 - p.pageNumber })) }],
+    ['reordered', { areas: [...areas].reverse() }],
+    ['source', { sourceSha256: '0'.repeat(64) }],
+    ['destination', { output: path.join(deniedRoot, 'batch.pdf') }]
+  ]) {
+    await denied('redaction_batch_apply', { ...saveBatch, ...overrides }, 'batch ' + name)
+    assert(!existsSync(batchOutput))
+  }
+  const batchSaved = await success('redaction_batch_apply', saveBatch)
+  assert.equal(batchSaved.outputSha256, sha(batchOutput))
+  assert.equal(batchSaved.outputPath, realpathSync(batchOutput))
+  assert.equal(batchSaved.batchId, pageOne.batchId)
+  assert.deepEqual(batchSaved.areas, pageOne.areas)
+  await denied('redaction_batch_apply', saveBatch, 'reused batch output', 'REDACTION_OUTPUT_EXISTS')
+  assert.deepEqual(readFileSync(source), original)
+
   const apply = { ...request, previewId: preview.preview_id, output }
   await denied('redaction_copy_apply', { ...apply, previewId: '0'.repeat(64) },
     'wrong preview token', 'REDACTION_SOURCE_CHANGED')

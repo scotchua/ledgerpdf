@@ -62,10 +62,24 @@ try {
     runEngine: async command => {
       if (command.cmd === 'redaction_copy_info') {
         if (mode === 'raw_error') throw Error('EACCES /private/client/source.pdf')
-        return { ok: true, result: command.page_index === undefined ? info : page }
+        return { ok: true, result: command.page_index === undefined ? info : { ...page, page_index: command.page_index, label: info.labels[command.page_index] } }
       }
       if (command.cmd === 'extract_info') return { ok: true, result: {
         source_sha256: sha, page_count: 2, labels: info.labels } }
+      if (command.cmd === 'redaction_batch_preview' || command.cmd === 'redaction_batch_apply') {
+        const parsedAreas = command.areas.map(area => ({ ...area, mask_pixels: area.rect.map((v, i) =>
+          i < 2 ? Math.floor(v * 100) : Math.ceil(v * 100)) }))
+        const fields = { ...info, batch_id: 'b'.repeat(64), areas: parsedAreas }
+        if (command.cmd === 'redaction_batch_preview') {
+          return { ok: true, result: { ...fields, page_index: command.page_index,
+            label: info.labels[command.page_index], width_pixels: 100, height_pixels: 100,
+            before_png: png, after_png: png, page_preview_id: String(command.page_index).repeat(64) } }
+        }
+        assert.deepEqual(command.reviewed_pages.map(item => item.page_index).sort(), [0, 1])
+        await writeFile(command.output_path, savedBytes)
+        return { ok: true, result: { ...fields, output_path: command.output_path, output_sha256: savedSha,
+          verified_page_count: 2, verified_pages: [...command.reviewed_pages].sort((a,b) => a.page_index - b.page_index) } }
+      }
       if (command.cmd === 'redaction_copy_preview') {
         if (previewStarted) previewStarted()
         if (pausePreview) await new Promise(resolve => { releasePreview = resolve })
@@ -122,6 +136,33 @@ try {
   assert.deepEqual(await readFile(output), savedBytes)
   assert.deepEqual(await stages(), [])
   await rm(output)
+
+  const batchSource = await choose()
+  const areas = [0, 1].map(page_index => ({ page_index, rect }))
+  await call('redactionCopy:page', batchSource, 0)
+  const first = await call('redactionBatch:preview', batchSource, areas, 0)
+  const batchId = first.batch_id
+  const saveBatch = () => call('redactionBatch:save', batchSource, batchId)
+  const review = (preview) => call('redactionBatch:review', batchSource, preview.batch_id,
+    preview.page_index, preview.page_preview_id)
+  await assert.rejects(saveBatch(), /Review every affected/)
+  await review(first)
+  await call('redactionCopy:page', batchSource, 1)
+  const second = await call('redactionBatch:preview', batchSource, areas, 1)
+  await assert.rejects(review(first), /Preview this physical page/)
+  await assert.rejects(saveBatch(), /Review every affected/)
+  await review(second)
+  await call('extractPages:invalidate', batchSource)
+  await assert.rejects(saveBatch(), /Review every affected/)
+  await assert.rejects(review(second), /Preview this physical page/)
+  await review(await call('redactionBatch:preview', batchSource, areas, 1))
+  await assert.rejects(saveBatch(), /Review every affected/)
+  await call('redactionCopy:page', batchSource, 0)
+  await review(await call('redactionBatch:preview', batchSource, areas, 0))
+  assert.deepEqual(await saveBatch(), { output, outputSha256: savedSha })
+  assert.deepEqual(await readFile(output), savedBytes)
+  await rm(output)
+  await assert.rejects(saveBatch(), /Review every affected/)
 
   const old = await choose()
   await call('redactionCopy:page', old, 0)

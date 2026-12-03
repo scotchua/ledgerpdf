@@ -3,6 +3,11 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
+private struct HighlightRequest: Identifiable {
+    let match: OfflineFindMatch
+    var id: String { match.id }
+}
+
 /// The reader opens a local PDF into LocalPDF's immutable snapshot. Navigation
 /// changes only in-memory state; the picked file is never modified.
 struct ReaderView: View {
@@ -35,6 +40,7 @@ struct ReaderView: View {
     @State private var findError: String?
     @State private var selectedFindID: String?
     @State private var findLandingRect: OfflineFindRect?
+    @State private var highlightRequest: HighlightRequest?
     @State private var showingOutline = false
     @State private var outlineSheet = false
     @State private var outlineLandscape = false
@@ -242,6 +248,20 @@ struct ReaderView: View {
                     .interactiveDismissDisabled(noteBusy)
                 }
             }
+            .sheet(item: $highlightRequest) { request in
+                if let pdf, request.match.sourceSHA256 == pdf.sourceSHA256 {
+                    ReaderHighlightPanel(document: pdf, match: request.match,
+                        testDestination: noteTestDestination,
+                        onCancel: { highlightRequest = nil },
+                        onSaved: { result in
+                            guard highlightRequest?.id == request.id, self.pdf === pdf else { return }
+                            highlightRequest = nil
+                            message = result.cleanupWarning
+                                ? "Highlighted copy saved as \(result.url.lastPathComponent). A temporary file may remain in the chosen folder."
+                                : "Highlighted copy saved as \(result.url.lastPathComponent)."
+                        })
+                }
+            }
             .onChange(of: noteText) { old, new in
                 if old != new { invalidatePreparedNote() }
             }
@@ -304,6 +324,12 @@ struct ReaderView: View {
                         },
                         onCancel: cancelFind, onSelect: selectFindMatch,
                         onPrevious: { stepFind(-1) }, onNext: { stepFind(1) },
+                        onHighlight: {
+                            guard let pdf, let match = selectedFindMatch,
+                                  match.sourceSHA256 == pdf.sourceSHA256,
+                                  match.physicalPageNumber == currentPageIndex + 1 else { return }
+                            highlightRequest = HighlightRequest(match: match)
+                        },
                         onClose: closeFind)
             .onChange(of: findQuery) { old, new in
                 if old != new { invalidateFind(clearWorker: false) }
@@ -591,6 +617,7 @@ struct ReaderView: View {
         }
         openSequence += 1
         cancelNote()
+        highlightRequest = nil
         let request = openSequence
         opening = true
         message = nil
