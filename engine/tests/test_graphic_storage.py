@@ -70,10 +70,13 @@ def test_visible_and_editable_marks_agree():
         match_editable_marks([{**mark, "meaning": "Changed"}], {"marks": [mark]})
 
 
-def test_preserve_damaged_palette_and_good_redundant_anchor():
+@pytest.mark.parametrize("version,memory", [(9, None), (10, 0)])
+def test_preserve_damaged_palette_and_good_redundant_anchor(version, memory):
     asset = canonicalize_stamp({"pngBase64": artwork()})
-    state = {"formatVersion": 9, "pages": [{"id": "p1"}], "graphicAssets": {asset["id"]: asset},
+    state = {"formatVersion": version, "pages": [{"id": "p1"}], "graphicAssets": {asset["id"]: asset},
              "graphicStamps": [{"label": "RC", "meaning": "Recalculated", "assetId": asset["id"]}]}
+    if memory is not None:
+        state["calculatorMemoryCents"] = memory
     with pikepdf.new() as pdf:
         pdf.add_blank_page()
         session_store.embed_session(pdf, state)
@@ -97,6 +100,16 @@ def test_preserve_damaged_palette_and_good_redundant_anchor():
         with pytest.raises(ValueError):
             session_store.embed_session(pdf, damaged)
         assert session_store._read_catalog_attachment(pdf) == payload
+
+
+def test_graphics_still_require_at_least_format_nine():
+    asset = canonicalize_stamp({"pngBase64": artwork()})
+    state = {"formatVersion": 8, "pages": [], "graphicAssets": {asset["id"]: asset},
+             "graphicStamps": [{"label": "RC", "meaning": "Recalculated", "assetId": asset["id"]}]}
+    with pikepdf.new() as pdf:
+        pdf.add_blank_page()
+        with pytest.raises(ValueError, match="format 9"):
+            session_store.embed_session(pdf, state)
 
 
 def test_unreadable_existing_carriers_are_recognized_as_damaged():

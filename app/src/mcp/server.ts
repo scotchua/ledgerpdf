@@ -118,6 +118,10 @@ import {
 import type { BinderPage, TapeSource } from '../renderer/src/session'
 import { recordFootingException } from '../renderer/src/footing-exceptions'
 import { tapeExport } from '../renderer/src/tape-export'
+import {
+  addCalculatorMemory, clearCalculatorMemory, readCalculatorMemory,
+  calculatorMemoryDecimal, subtractCalculatorMemory
+} from '../renderer/src/calculator-memory'
 import { reviewSnapshot } from '../renderer/src/review'
 import { markLocations } from '../renderer/src/mark-navigation'
 import { followUpFootingException, footingExceptionCoverSnapshot } from '../renderer/src/footing-exceptions'
@@ -1791,6 +1795,57 @@ registerTool(
     const locations = markLocations(session, token, graphicFilter)
     return text(JSON.stringify({ total: locations.length, offset, count: Math.min(limit, Math.max(0, locations.length - offset)),
       marks: locations.slice(offset, offset + limit) }))
+  }
+)
+
+registerTool(
+  'binder_calculator_memory',
+  {
+    title: 'Use this binder’s calculator memory',
+    description:
+      'Read the saved calculator memory or add, subtract, or clear it. Read returns integer cents and an exact decimal string, both null for an empty register. A change must include expected, copied from the last decimal response (null for empty). For add or subtract give exactly one of a signed decimal amount or a saved tape ID whose displayed total to use. Memory is private to this working binder. Recall is a read. These operations never add a tape line or resolve a review exception. Memory changes are recorded as structural actions and can be adjusted manually.',
+    inputSchema: {
+      action: z.enum(['read', 'add', 'subtract', 'clear']).default('read'),
+      expected: z.string().max(32).nullable().optional().describe('Exact decimal read previously, or null for empty. Required for changes.'),
+      amount: z.string().min(1).max(64).optional().describe('An exact decimal amount in whole cents.'),
+      tapeId: z.string().min(1).max(128).optional().describe('A saved tape whose displayed total should be used.')
+    }
+  },
+  async ({ action, expected, amount, tapeId }) => {
+    const memory = () => text(JSON.stringify({
+      cents: readCalculatorMemory(session), decimal: calculatorMemoryDecimal(session)
+    }))
+    if (action === 'read') {
+      if (expected !== undefined || amount !== undefined || tapeId !== undefined) {
+        return fail('Read accepts no amount, tape ID, or expected value.')
+      }
+      return memory()
+    }
+    if (!session.pages.length) return fail('Open a binder with pages before changing calculator memory.')
+    if (expected === undefined || expected !== calculatorMemoryDecimal(session)) {
+      return fail('Read calculator memory again and supply its current decimal value as expected.')
+    }
+    if (action === 'clear') {
+      if (tapeId !== undefined || amount !== undefined) return fail('Clear accepts no amount or tape ID.')
+      if (readCalculatorMemory(session) !== null) {
+        mutating('calculator_memory', 'Cleared the binder calculator memory', true)
+        session = clearCalculatorMemory(session)
+      }
+      return memory()
+    }
+    if ((tapeId === undefined) === (amount === undefined)) return fail('Supply exactly one decimal amount or tape ID.')
+    const tape = tapeId === undefined ? undefined : session.tapes?.find((candidate) => candidate.id === tapeId)
+    if (tapeId !== undefined && !tape) return fail('The selected calculator tape is unavailable.')
+    const operand = amount !== undefined ? { buffer: amount } : { tape: tape! }
+    const result = action === 'add' ? addCalculatorMemory(session, operand) : subtractCalculatorMemory(session, operand)
+    if ('error' in result) return fail(result.error)
+    if (result.cents !== readCalculatorMemory(session)) {
+      const verb = action === 'add' ? 'Added to' : 'Subtracted from'
+      mutating('calculator_memory', verb + ' binder calculator memory' + (tape ? ' using tape ' + tape.id : ''), true)
+      session = { ...session, formatVersion: result.session.formatVersion,
+        calculatorMemoryCents: result.cents }
+    }
+    return memory()
   }
 )
 

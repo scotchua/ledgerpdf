@@ -21,8 +21,10 @@ import { footingExceptionCoverSnapshot, footingExceptionsSchema, migrateLegacyFo
 import { z } from 'zod'
 import { checkGraphicState, usedGraphicAssets, type GraphicAsset, type GraphicStamp } from '../../shared/graphic-stamps'
 
-// v8 preserves figure destinations and independent footing exceptions on save.
-export const SESSION_FORMAT_VERSION = 9
+// v8 preserves figure destinations and independent footing exceptions.
+// v9 adds graphic artwork; v10 protects the saved calculator register.
+export const SESSION_FORMAT_VERSION = 10
+const GRAPHIC_SESSION_VERSION = 9
 const TEXT_SESSION_VERSION = 8
 
 // ------------------------------------------------------------------- types
@@ -704,6 +706,8 @@ export interface Session {
   legend?: Legend
   /** Calculator tapes, anchored to page ids exactly as marks are. */
   tapes?: Tape[]
+  /** Binder-wide 10-key register in exact safe cents. Absent means empty; zero is stored. */
+  calculatorMemoryCents?: number
   footingExceptions?: FootingException[]
   /** Drawn annotations — rectangles, ellipses, lines, arrows, highlights, notes. */
   shapes?: Shape[]
@@ -1240,17 +1244,25 @@ export function endRun(session: Session): Session {
  */
 export function toSaved(session: Session): Session {
   checkGraphicState(session)
-  const saved = endRun(session)
+  if (session.calculatorMemoryCents !== undefined &&
+      !Number.isSafeInteger(session.calculatorMemoryCents)) {
+    throw new Error('The calculator memory is invalid; the binder was not saved.')
+  }
+  const ended = endRun(session)
+  const saved = ended.calculatorMemoryCents === undefined
+    ? ended : { ...ended, calculatorMemoryCents: ended.calculatorMemoryCents || 0 }
   const graphicAssets = usedGraphicAssets(session, true)
   const hasGraphics = !!Object.keys(graphicAssets).length || !!saved.graphicStamps?.length ||
     !!saved.marks?.some(mark => mark.kind === 'graphic')
+  const formatVersion = saved.calculatorMemoryCents !== undefined ? SESSION_FORMAT_VERSION
+    : hasGraphics ? GRAPHIC_SESSION_VERSION : TEXT_SESSION_VERSION
   if (!hasGraphics) {
     // Keep text-only v8 files byte-compatible with the old model. This also
     // drops empty graphic fields left after deleting the final stamp.
     const { graphicAssets: _assets, graphicStamps: _stamps, ...textOnly } = saved
-    return { ...textOnly, formatVersion: TEXT_SESSION_VERSION }
+    return { ...textOnly, formatVersion }
   }
-  return { ...saved, graphicAssets, formatVersion: SESSION_FORMAT_VERSION }
+  return { ...saved, graphicAssets, formatVersion }
 }
 
 function usesGraphicStamps(s: Partial<Session>): boolean {
@@ -3167,7 +3179,7 @@ export function parseSession(raw: unknown): { session: Session } | { error: stri
   if (!Array.isArray(s.sources) || !Array.isArray(s.pages)) return { error: 'malformed session' }
   try {
     checkGraphicState(s)
-    if (usesGraphicStamps(s) && s.formatVersion < SESSION_FORMAT_VERSION) {
+    if (usesGraphicStamps(s) && s.formatVersion < GRAPHIC_SESSION_VERSION) {
       throw new Error('This saved graphic stamp requires binder format 9.')
     }
   } catch (error) {
@@ -3188,6 +3200,12 @@ export function parseSession(raw: unknown): { session: Session } | { error: stri
     return { error: 'The saved footing exceptions are damaged. No changes were made.' }
   }
   if (s.tapes !== undefined && !Array.isArray(s.tapes)) return { error: 'Invalid saved calculator tapes.' }
+  if (s.calculatorMemoryCents !== undefined && !Number.isSafeInteger(s.calculatorMemoryCents)) {
+    return { error: 'The saved calculator memory is invalid. No changes were made.' }
+  }
+  if (s.calculatorMemoryCents !== undefined && s.formatVersion < SESSION_FORMAT_VERSION) {
+    return { error: 'This saved calculator memory requires binder format 10. No changes were made.' }
+  }
   for (const tape of s.tapes ?? []) {
     if (!tape || typeof tape !== 'object') return { error: 'Invalid saved calculator tape.' }
     if (tape.footing && (!Number.isSafeInteger(tape.footing.expectedCents) ||
@@ -3205,10 +3223,14 @@ export function parseSession(raw: unknown): { session: Session } | { error: stri
   if (handoff && !handoff.success) return { error: 'The compilation handoff is damaged or unsupported; it was not discarded.' }
   const seq = typeof s.seq === 'number' ? s.seq : s.pages.length + s.sources.length
   const parsed: Session = {
-      formatVersion: usesGraphicStamps(s) ? SESSION_FORMAT_VERSION : TEXT_SESSION_VERSION,
+      formatVersion: s.calculatorMemoryCents !== undefined ? SESSION_FORMAT_VERSION
+        : usesGraphicStamps(s) ? GRAPHIC_SESSION_VERSION : TEXT_SESSION_VERSION,
       ...(s.graphicAssets ? { graphicAssets: s.graphicAssets } : {}),
       ...(s.graphicStamps ? { graphicStamps: s.graphicStamps } : {}),
       ...(exceptions?.success ? { footingExceptions: exceptions.data } : {}),
+      ...(s.calculatorMemoryCents !== undefined
+        ? { calculatorMemoryCents: s.calculatorMemoryCents || 0 }
+        : {}),
       ...(handoff?.success ? { handoff: handoff.data } : {}),
       // Sessions written before image support have no `kind`; they were all PDFs.
       sources: s.sources.map((x) => ({

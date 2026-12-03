@@ -96,7 +96,8 @@ export function addGraphicStamp(session: Session, stamp: GraphicStamp, asset: Gr
       !session.marks?.some(mark => mark.kind === 'graphic' && mark.assetId === current.assetId)) {
     delete graphicAssets[current.assetId]
   }
-  const next = { ...session, formatVersion: 9, graphicStamps, graphicAssets }
+  const next = { ...session, formatVersion: session.calculatorMemoryCents === undefined ? 9 : 10,
+    graphicStamps, graphicAssets }
   next.graphicAssets = usedGraphicAssets(next, true)
   checkGraphicState(next)
   return next
@@ -106,7 +107,8 @@ export function addGraphicStamp(session: Session, stamp: GraphicStamp, asset: Gr
 export function ensureGraphicAsset(session: Session, asset: GraphicAsset): Session {
   checkGraphicAsset(asset.id, asset)
   if (session.graphicAssets?.[asset.id]) return session
-  const next = { ...session, formatVersion: 9, graphicAssets: { ...usedGraphicAssets(session, true), [asset.id]: asset } }
+  const next = { ...session, formatVersion: session.calculatorMemoryCents === undefined ? 9 : 10,
+    graphicAssets: { ...usedGraphicAssets(session, true), [asset.id]: asset } }
   checkGraphicState(next)
   return next
 }

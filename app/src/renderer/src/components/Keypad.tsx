@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { TapeSourcePicker, type TapeSourceCandidate } from './TapeSourcePicker'
 import { tapeExport, tapeRowsTsv } from '../tape-export'
+import { formatCalculatorMemoryCents, readCalculatorMemory } from '../calculator-memory'
 import {
   TAPE_OPS,
   TAPE_SIZE_DEFAULT,
@@ -87,6 +88,7 @@ export function Keypad({
   buffer,
   pendingOp,
   onKey,
+  onMemory,
   onEditEntry,
   onRemoveEntry,
   onClose,
@@ -103,6 +105,7 @@ export function Keypad({
   buffer: string
   pendingOp: TapeOp
   onKey: (key: string) => void
+  onMemory: (action: 'add' | 'subtract' | 'recall' | 'clear') => string
   onEditEntry: (index: number, patch: Partial<TapeEntry>) => void
   onRemoveEntry: (index: number) => void
   onClose: () => void
@@ -120,6 +123,7 @@ export function Keypad({
   const [showFootedDetails, setShowFootedDetails] = useState(false)
   const [stated, setStated] = useState('')
   const [copyResult, setCopyResult] = useState<{ key: string; revision: number; message: string; fallback?: string } | null>(null)
+  const [memoryFeedback, setMemoryFeedback] = useState('')
   const panel = useRef<HTMLDivElement>(null)
   const copyRequest = useRef(0)
   const exported = tapeExport(tape)
@@ -133,7 +137,17 @@ export function Keypad({
   useEffect(() => setStated(tape.footing ? formatAmount(tape.footing.expectedCents / 100) : ''),
     [tape.id, tape.footing?.expectedCents])
   useEffect(() => setCopyResult(null), [copyKey])
+  useEffect(() => setMemoryFeedback(''), [tape.id])
   const locked = !!tape.footing
+  const memoryCents = readCalculatorMemory(session)
+  const memoryValue = memoryCents === null ? 'Memory empty' : `Memory ${formatCalculatorMemoryCents(memoryCents)}`
+  const longMemoryValue = memoryValue.length > 24
+  const memoryAction = (action: 'add' | 'subtract' | 'recall' | 'clear', event: React.MouseEvent<HTMLButtonElement>): void => {
+    setMemoryFeedback(onMemory(action))
+    // A pointer click must not leave M+ focused so the next Enter adds twice.
+    // Keyboard activation has detail 0 and keeps focus for deliberate repeats.
+    if (event.detail > 0) event.currentTarget.blur()
+  }
   const varianceCents = tape.footing ? Math.round(tapeTotal(tape.entries) * 100) - tape.footing.expectedCents : null
   const outstandingException = session.footingExceptions?.find((item) =>
     item.tapeId === tape.id && item.page === tape.page)
@@ -350,6 +364,27 @@ export function Keypad({
           {pendingOp === '+' ? '' : pendingOp}
         </span>
         <span>{buffer || '0'}</span>
+      </div>
+
+      <div className={`kp-memory${longMemoryValue ? ' is-long' : ''}`} role="group" aria-label="Calculator memory">
+        <output className="kp-memory-value" aria-label="Calculator memory value" aria-live="polite" title={memoryValue}>
+          {memoryValue}
+        </output>
+        <div className="kp-memory-actions">
+          <button type="button" aria-label="M+ add input or tape total to memory"
+            title="M+: add the exact typed input, or the displayed tape total if input is empty. No tape line is added."
+            onClick={(event) => memoryAction('add', event)}>M+</button>
+          <button type="button" aria-label="M− subtract input or tape total from memory"
+            title="M−: subtract the exact typed input, or the displayed tape total if input is empty. No tape line is added."
+            onClick={(event) => memoryAction('subtract', event)}>M−</button>
+          <button type="button" aria-label="MR recall memory into input" disabled={locked || memoryCents === null}
+            title={locked ? 'Recall is available on an editable tape.' : 'MR: replace the input with memory. Press = to add a line.'}
+            onClick={(event) => memoryAction('recall', event)}>MR</button>
+          <button type="button" aria-label="MC clear memory only"
+            title="MC: clear the memory register without changing this tape."
+            onClick={(event) => memoryAction('clear', event)}>MC</button>
+        </div>
+        <p className="kp-memory-feedback" role="status" aria-live="polite">{memoryFeedback}</p>
       </div>
 
       <div className="kp-grid">
