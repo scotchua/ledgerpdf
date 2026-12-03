@@ -20,6 +20,16 @@ struct ReaderView: View {
     @State private var openSequence = 0
     @State private var didOpenInitial = false
     @State private var message: String?
+    @State private var showingFind = false
+    @State private var findQuery = ""
+    @State private var findReport: OfflineFindReport?
+    @State private var findWorker: OfflinePDFSearchWorker?
+    @State private var findCancellation: OfflineFindCancellation?
+    @State private var findRequest = 0
+    @State private var findSearching = false
+    @State private var findError: String?
+    @State private var selectedFindID: String?
+    @State private var findLandingRect: OfflineFindRect?
     @FocusState private var pageEntryFocused: Bool
 
     #if DEBUG
@@ -37,19 +47,24 @@ struct ReaderView: View {
                     controls(for: pdf)
                     Divider()
                     if let page = pdf.document.page(at: currentPageIndex) {
-                        PageCanvas(
-                            page: page,
-                            pageIndex: currentPageIndex,
-                            links: pdf.internalLinks(on: currentPageIndex),
-                            navigationToken: navigationToken,
-                            targetAnchor: targetAnchor,
-                            viewportStore: viewportStore,
-                            labelForPage: { index in pdf.page(at: index)?.label ?? "" },
-                            onOpenLink: { link, viewport in
-                                navigate(pdf.go(to: link, from: viewport), in: pdf)
+                        GeometryReader { geometry in
+                            if showingFind && geometry.size.width >= 900 &&
+                                geometry.size.width > geometry.size.height {
+                                HStack(spacing: 0) {
+                                    canvas(page: page, in: pdf)
+                                    Divider()
+                                    findPanel.frame(width: min(380, geometry.size.width * 0.36))
+                                }
+                            } else {
+                                VStack(spacing: 0) {
+                                    canvas(page: page, in: pdf)
+                                    if showingFind {
+                                        Divider()
+                                        findPanel.frame(height: min(330, max(240, geometry.size.height * 0.42)))
+                                    }
+                                }
                             }
-                        )
-                        .accessibilityIdentifier("reader.canvas")
+                        }
                     } else {
                         ContentUnavailableView("Page unavailable", systemImage: "doc.questionmark")
                     }
@@ -83,6 +98,16 @@ struct ReaderView: View {
             .navigationTitle("PDF reader")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        showingFind = true
+                    } label: {
+                        Label("Find", systemImage: "magnifyingglass")
+                    }
+                    .disabled(pdf == nil)
+                    .keyboardShortcut("f", modifiers: .command)
+                    .accessibilityIdentifier("reader.find.open")
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         showingImporter = true
@@ -121,8 +146,52 @@ struct ReaderView: View {
                 // A completed background read cannot replace a view that left.
                 openSequence += 1
                 opening = false
+                invalidateFind(clearWorker: true)
             }
         }
+    }
+
+    private func canvas(page: PDFPage, in pdf: LocalPDF) -> some View {
+        PageCanvas(
+            page: page,
+            pageIndex: currentPageIndex,
+            links: pdf.internalLinks(on: currentPageIndex),
+            findRects: selectedFindMatch?.physicalPageNumber == currentPageIndex + 1
+                ? selectedFindMatch?.lineRects ?? [] : [],
+            findLandingRect: findLandingRect,
+            navigationToken: navigationToken,
+            targetAnchor: targetAnchor,
+            viewportStore: viewportStore,
+            labelForPage: { index in pdf.page(at: index)?.label ?? "" },
+            onOpenLink: { link, viewport in
+                findLandingRect = nil
+                navigate(pdf.go(to: link, from: viewport), in: pdf)
+            }
+        )
+        .accessibilityIdentifier("reader.canvas")
+    }
+
+    private var findPanel: some View {
+        ReaderFindPanel(query: $findQuery, report: findReport,
+                        selectedMatchID: selectedFindID, isSearching: findSearching,
+                        errorMessage: findError, onSubmit: { startFind($0) },
+                        onReturn: { query in
+                            if let report = findReport,
+                               report.query == query.trimmingCharacters(in: .whitespacesAndNewlines),
+                               !report.matches.isEmpty { stepFind(1) }
+                            else { startFind(query) }
+                        },
+                        onCancel: cancelFind, onSelect: selectFindMatch,
+                        onPrevious: { stepFind(-1) }, onNext: { stepFind(1) },
+                        onClose: closeFind)
+            .onChange(of: findQuery) { old, new in
+                if old != new { invalidateFind(clearWorker: false) }
+            }
+    }
+
+    private var selectedFindMatch: OfflineFindMatch? {
+        guard let selectedFindID else { return nil }
+        return findReport?.matches.first { $0.id == selectedFindID }
     }
 
     @ViewBuilder
@@ -168,7 +237,8 @@ struct ReaderView: View {
 
                 Spacer(minLength: 4)
                 TextField("Page", text: $pageEntry)
-                    .keyboardType(.numberPad)
+                    .keyboardType(.numbersAndPunctuation)
+                    .submitLabel(.go)
                     .multilineTextAlignment(.center)
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 64)
@@ -192,6 +262,23 @@ struct ReaderView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .lineLimit(2)
                     .accessibilityIdentifier("reader.pageLabel")
+            }
+            if !showingFind, let report = findReport, !report.matches.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(findPositionText(in: report))
+                        .font(.subheadline)
+                        .accessibilityIdentifier("reader.find.count")
+                    HStack(spacing: 8) {
+                        Spacer()
+                        closedFindButton(previous: true)
+                        closedFindButton(previous: false)
+                        Button("Show Find") { showingFind = true }
+                            .accessibilityIdentifier("reader.find.reopen")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+                .frame(minHeight: 44)
             }
         }
         .padding(.horizontal, 16)
@@ -233,6 +320,9 @@ struct ReaderView: View {
                         return
                     }
                     pdf = opened
+                    invalidateFind(clearWorker: true)
+                    findQuery = ""
+                    showingFind = false
                     viewportStore.current = nil
                     fileName = url.lastPathComponent
                     currentPageIndex = opened.currentPageIndex
@@ -250,6 +340,8 @@ struct ReaderView: View {
 
     private func navigate(_ target: NavigationTarget?, in pdf: LocalPDF) {
         guard let target, (0..<pdf.pageCount).contains(target.pageIndex) else { return }
+        findLandingRect = nil
+        selectedFindID = nil
         currentPageIndex = target.pageIndex
         pageEntry = String(target.pageIndex + 1)
         targetAnchor = target.anchor
@@ -262,5 +354,138 @@ struct ReaderView: View {
               viewport.pageIndex == currentPageIndex,
               pdf.currentPageIndex == currentPageIndex else { return nil }
         return viewport
+    }
+
+    private func findPositionText(in report: OfflineFindReport) -> String {
+        let position = report.matches.firstIndex { $0.id == selectedFindID }
+        let partial = report.truncated || report.cancelled ||
+            !report.pagesUnreadable.isEmpty || !report.pagesSkippedForTextLimit.isEmpty ||
+            !report.pagesWithoutNativeText.isEmpty || report.unlocatableNativeHits > 0
+        let lowerBound = max(report.matches.count, report.hitCountLowerBound)
+        return "Match \(position.map { $0 + 1 } ?? 0) of \(partial ? "at least " : "")\(lowerBound)\(partial ? " · partial results" : "")"
+    }
+
+    @ViewBuilder
+    private func closedFindButton(previous: Bool) -> some View {
+        if pageEntryFocused {
+            Button(previous ? "Previous match" : "Next match",
+                   systemImage: previous ? "chevron.up" : "chevron.down") {
+                stepFind(previous ? -1 : 1)
+            }
+            .accessibilityIdentifier(previous ? "reader.find.previousClosed" : "reader.find.nextClosed")
+        } else {
+            Button(previous ? "Previous match" : "Next match",
+                   systemImage: previous ? "chevron.up" : "chevron.down") {
+                stepFind(previous ? -1 : 1)
+            }
+            .keyboardShortcut(.return, modifiers: previous ? .shift : [])
+            .accessibilityIdentifier(previous ? "reader.find.previousClosed" : "reader.find.nextClosed")
+        }
+    }
+
+    private func invalidateFind(clearWorker: Bool) {
+        findRequest += 1
+        findCancellation?.cancel()
+        findCancellation = nil
+        findSearching = false
+        findReport = nil
+        selectedFindID = nil
+        findLandingRect = nil
+        findError = nil
+        if clearWorker { findWorker = nil }
+    }
+
+    private func cancelFind() {
+        findRequest += 1
+        findCancellation?.cancel()
+        findCancellation = nil
+        findSearching = false
+        findError = "Search canceled."
+    }
+
+    private func closeFind() {
+        if findSearching { cancelFind() }
+        showingFind = false
+    }
+
+    private func startFind(_ rawQuery: String) {
+        guard let pdf else { return }
+        let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else {
+            findError = "Enter a word or phrase."
+            return
+        }
+        guard query.utf16.count <= 256 else {
+            findError = "Use 256 characters or fewer."
+            return
+        }
+        invalidateFind(clearWorker: false)
+        findSearching = true
+        let request = findRequest
+        if let findWorker {
+            runFind(query, worker: findWorker, pdf: pdf, request: request)
+        } else {
+            pdf.makeOfflineSearchWorker { result in
+                DispatchQueue.main.async {
+                    guard request == findRequest, self.pdf === pdf,
+                          query == findQuery.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
+                    switch result {
+                    case .success(let worker):
+                        findWorker = worker
+                        runFind(query, worker: worker, pdf: pdf, request: request)
+                    case .failure:
+                        findSearching = false
+                        findError = "This PDF could not be prepared for native text search."
+                    }
+                }
+            }
+        }
+    }
+
+    private func runFind(_ query: String, worker: OfflinePDFSearchWorker,
+                         pdf: LocalPDF, request: Int) {
+        findCancellation = worker.search(query) { result in
+            DispatchQueue.main.async {
+                guard request == findRequest, self.pdf === pdf,
+                      query == findQuery.trimmingCharacters(in: .whitespacesAndNewlines),
+                      findWorker === worker else { return }
+                findCancellation = nil
+                findSearching = false
+                switch result {
+                case .success(let report):
+                    guard report.sourceSHA256 == worker.sourceSHA256,
+                          report.query == query else {
+                        findError = "The search result no longer matches this PDF. Search again."
+                        return
+                    }
+                    findReport = report
+                case .failure:
+                    findError = "Native text search could not read this PDF. Try another phrase."
+                }
+            }
+        }
+    }
+
+    private func selectFindMatch(_ match: OfflineFindMatch) {
+        guard let pdf, let report = findReport, let worker = findWorker,
+              report.sourceSHA256 == worker.sourceSHA256,
+              match.sourceSHA256 == report.sourceSHA256,
+              report.matches.contains(where: { $0.id == match.id }),
+              (1...pdf.pageCount).contains(match.physicalPageNumber),
+              let rect = match.lineRects.first else { return }
+        let target = pdf.go(toPage: match.physicalPageNumber - 1,
+                            from: visibleViewport(in: pdf), recordReadingPosition: selectedFindID != match.id)
+        navigate(target, in: pdf)
+        selectedFindID = match.id
+        findLandingRect = rect
+    }
+
+    private func stepFind(_ offset: Int) {
+        guard let report = findReport, !report.matches.isEmpty else { return }
+        let count = report.matches.count
+        let current = report.matches.firstIndex { $0.id == selectedFindID }
+        let next = current.map { ($0 + offset + count) % count }
+            ?? (offset < 0 ? count - 1 : 0)
+        selectFindMatch(report.matches[next])
     }
 }
