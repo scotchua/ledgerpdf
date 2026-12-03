@@ -22,6 +22,27 @@ def free_port() -> int:
         return sock.getsockname()[1]
 
 
+def stop_group(proc: subprocess.Popen) -> None:
+    # npm may exit before Chromium has flushed the isolated user profile.
+    # Wait for our entire session's process group before the caller removes it.
+    for sig, timeout in ((signal.SIGTERM, 10), (signal.SIGKILL, 5)):
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            proc.wait()
+            return
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            proc.poll()  # Reap npm if it has exited.
+            try:
+                os.killpg(proc.pid, 0)
+            except ProcessLookupError:
+                proc.wait()
+                return
+            time.sleep(0.05)
+    raise RuntimeError("The isolated Electron test processes did not stop")
+
+
 @contextmanager
 def hidden_electron(app: Path, binder: Path, userdata: Path, extra_env: dict[str, str] | None = None):
     """Yield a Playwright page attached by isolated CDP; stop only our process group."""
@@ -66,12 +87,6 @@ def hidden_electron(app: Path, binder: Path, userdata: Path, extra_env: dict[str
             finally:
                 browser.close()
       finally:
-          if proc.poll() is None:
-              os.killpg(proc.pid, signal.SIGTERM)
-              try:
-                  proc.wait(timeout=10)
-              except subprocess.TimeoutExpired:
-                  os.killpg(proc.pid, signal.SIGKILL)
-                  proc.wait(timeout=5)
+          stop_group(proc)
           if proc.returncode not in (0, -signal.SIGTERM):
               print(log_path.read_text()[-8000:])
