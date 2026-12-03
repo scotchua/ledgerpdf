@@ -18,7 +18,12 @@ function message(error: unknown): string {
 function location(rect: FormCopyField['rect']): string {
   return `${Math.round(rect[0] * 100)}% from left, ${Math.round(rect[1] * 100)}% from top`
 }
-const fieldKinds = { text: 'Text', checkbox: 'Checkbox', choice: 'Dropdown' }
+const fieldKinds = { text: 'Text', checkbox: 'Checkbox', choice: 'Dropdown', radio: 'Radio group' }
+function positions(field: FormCopyField): { rect: FormCopyField['rect']; option?: string }[] {
+  return field.kind === 'radio'
+    ? (field.options ?? []).flatMap(option => option.rect ? [{ rect: option.rect, option: option.value }] : [])
+    : [{ rect: field.rect }]
+}
 function shown(value: string | boolean, options?: FormCopyField['options']): string {
   if (typeof value === 'boolean') return value ? 'Checked' : 'Unchecked'
   const label = options?.find(option => option.value === value)?.label
@@ -212,16 +217,16 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
     changePage(next - 1)
   }
 
-  const select = (field: FormCopyField): void => {
+  const select = (field: FormCopyField, option?: string): void => {
     if (working) return
-    if (field.id === fieldId) return
+    if (field.id === fieldId && option === undefined) return
     if (pending && field.id !== fieldId) {
       setNotice('This field has an unqueued change. Add it to the queue or discard it before selecting another field.')
       return
     }
     invalidate()
     setFieldId(field.id)
-    setValue(queue.find(item => item.page_index === pageIndex && item.field_id === field.id)?.value ?? field.value)
+    setValue(option ?? queue.find(item => item.page_index === pageIndex && item.field_id === field.id)?.value ?? field.value)
     requestAnimationFrame(() => editor.current?.focus())
   }
 
@@ -232,16 +237,15 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
     const box = image.getBoundingClientRect()
     const x = (event.clientX - box.left) / box.width, y = (event.clientY - box.top) / box.height
     if (x < 0 || y < 0 || x > 1 || y > 1) return
-    const hits = current.fields.filter((field) => {
-      const [left, top, width, height] = field.rect
-      return x >= left && x <= left + width && y >= top && y <= top + height
-    })
-    if (hits.length === 1) select(hits[0])
+    const hits = current.fields.flatMap(field => positions(field).filter(({ rect: [left, top, width, height] }) =>
+      x >= left && x < left + width && y >= top && y < top + height
+    ).map(pos => ({ field, option: pos.option })))
+    if (hits.length === 1) select(hits[0].field, hits[0].option)
     else if (hits.length > 1) {
       invalidate()
-      setAmbiguous(hits.map((field) => field.id))
+      setAmbiguous(hits.map(hit => hit.field.id))
       const first = [...(dialog.current?.querySelectorAll<HTMLButtonElement>('.form-copy-field-list button') ?? [])]
-        .find((item) => item.dataset.fieldId === hits[0].id)
+        .find((item) => item.dataset.fieldId === hits[0].field.id)
       first?.focus()
     }
   }
@@ -406,10 +410,10 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
               aria-label={`PDF page ${pageIndex + 1} field positions`} onClick={selectFromPage}>
               {current.page_png ? <img src={imageUrl(current.page_png)} alt={`PDF page ${pageIndex + 1}; select a field from the list or tap its box`} />
                 : <p>Page image unavailable. Choose a named field from the list.</p>}
-              {current.page_png && current.fields.map((field) => <span key={field.id}
+              {current.page_png && current.fields.flatMap(field => positions(field).map(({rect, option}) => <span key={JSON.stringify([field.id, option])}
                 className={`form-copy-field-box${field.id === fieldId ? ' is-selected' : ''}`}
-                data-field-id={field.id} style={{ left: `${field.rect[0] * 100}%`, top: `${field.rect[1] * 100}%`,
-                  width: `${field.rect[2] * 100}%`, height: `${field.rect[3] * 100}%` }} />)}
+                data-field-id={field.id} data-option={option} style={{ left: `${rect[0] * 100}%`, top: `${rect[1] * 100}%`,
+                  width: `${rect[2] * 100}%`, height: `${rect[3] * 100}%` }} />))}
             </div>
             <div className="form-copy-detail">
               <h3>Fields on page {pageIndex + 1}</h3>
@@ -439,7 +443,17 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
                       {shown(option.value, selected.options)}
                     </option>)}
                   </select>
-                </label> : <label className="form-copy-checkbox">New checkbox value
+                </label> : selected.kind === 'radio' ? <fieldset className="form-copy-radio" disabled={working}>
+                  <legend>Choose one option for {selected.label}</legend>
+                  {selected.options?.map((option, index) => <label key={option.value}>
+                    <input type="radio" name={selected.id} value={option.value} checked={value === option.value}
+                      ref={value === option.value || (value === '' && index === 0) ? setEditor : undefined}
+                      onChange={() => { invalidate(); setValue(option.value) }} />
+                    <span>{shown(option.value, selected.options)}
+                      {option.rect && <small>{location(option.rect)}</small>}
+                    </span>
+                  </label>)}
+                </fieldset> : <label className="form-copy-checkbox">New checkbox value
                   <input ref={setEditor} type="checkbox" aria-label="New checkbox value" checked={value === true} disabled={working}
                     onChange={(event) => { invalidate(); setValue(event.target.checked) }} />
                   <span>{value === true ? 'Checked' : 'Unchecked'}</span>

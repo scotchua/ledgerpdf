@@ -70,12 +70,12 @@ const formBatchChangeSchema = z.object({
   page_index: z.number().int().min(0),
   field_id: formFieldIdSchema,
   label: z.string().max(256),
-  kind: z.enum(['text', 'checkbox', 'choice']),
+  kind: z.enum(['text', 'checkbox', 'choice', 'radio']),
   rect: rectSchema,
   before: formValueSchema,
   after: formValueSchema
 }).superRefine((change, context) => {
-  if (((change.kind === 'text' || change.kind === 'choice') &&
+  if (((change.kind === 'text' || change.kind === 'choice' || change.kind === 'radio') &&
        (typeof change.before !== 'string' || typeof change.after !== 'string')) ||
       (change.kind === 'checkbox' && (typeof change.before !== 'boolean' || typeof change.after !== 'boolean'))) {
     context.addIssue({ code: 'custom', message: 'form field value does not match its kind' })

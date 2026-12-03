@@ -4569,6 +4569,10 @@ button.preflight-anyway.armed:hover:not(:disabled) {
 .form-copy-editor select { width: 100%; min-height: 44px; font: 14px var(--ui); padding: 6px; }
 .form-copy-checkbox { display: flex; align-items: center; gap: 10px; min-height: 44px; }
 .form-copy-checkbox input { width: 22px; height: 22px; }
+.form-copy-radio { margin: 0; padding: 8px; border: 1px solid var(--border); min-width: 0; }
+.form-copy-editor .form-copy-radio label { display: flex; align-items: center; gap: 8px; min-height: 44px; cursor: pointer; }
+.form-copy-radio input { flex: none; width: 22px; height: 22px; }
+.form-copy-radio small { display: block; color: var(--muted); }
 .form-copy-actions { flex-wrap: wrap; justify-content: flex-end; }
 .form-copy-primary { background: var(--primary); color: white; }
 .form-copy-queue { display: grid; gap: 8px; padding: 10px; border: 1px solid var(--border); border-radius: 6px; }

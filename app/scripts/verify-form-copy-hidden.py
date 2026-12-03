@@ -24,7 +24,7 @@ def digest(file):
     return sha256(file.read_bytes()).hexdigest()
 
 
-def fixture(root):
+def fixture(root, *, radio=False):
     created = subprocess.run([str(PYTHON), '-c', '''
 import sys
 from reportlab.pdfgen.canvas import Canvas
@@ -40,6 +40,11 @@ c.acroForm.checkbox(name='approved', tooltip='Approved', x=220, y=575,
 c.acroForm.choice(name='period', tooltip='Reporting period', x=220, y=485,
                   width=220, height=30, options=[('January', 'JAN'), ('February', 'FEB')],
                   value='JAN', fieldFlags='combo')
+if sys.argv[3] == 'radio':
+    for value, x in [('ACH', 100), ('Check', 350)]:
+        c.drawString(x + 25, 407, value)
+        c.acroForm.radio(name='payment', value=value, selected=value=='ACH',
+                         x=x, y=400, size=20, buttonStyle='circle')
 c.showPage()
 c.setFont('Helvetica', 14)
 c.drawString(72, 720, 'Second form page')
@@ -52,7 +57,8 @@ c.save()
 plain = Canvas(sys.argv[2], pagesize=(612, 792))
 plain.drawString(72, 720, 'Open binder remains untouched')
 plain.save()
-''', str(root / 'native-form.pdf'), str(root / 'open-binder.pdf')], cwd=ENGINE, capture_output=True, text=True, timeout=30)
+''', str(root / 'native-form.pdf'), str(root / 'open-binder.pdf'), 'radio' if radio else 'base'],
+        cwd=ENGINE, capture_output=True, text=True, timeout=30)
     assert created.returncode == 0, created.stderr or created.stdout
     return root / 'open-binder.pdf', root / 'native-form.pdf'
 
@@ -242,6 +248,56 @@ def check_protected(page, output):
     panel.wait_for(state='hidden')
 
 
+def check_radio(page, source, binder, output, touch):
+    before = digest(source), digest(binder)
+    if touch:
+        page.set_viewport_size({'width': 768, 'height': 1024})
+        cdp = page.context.new_cdp_session(page)
+        cdp.send('Emulation.setTouchEmulationEnabled', {'enabled': True, 'maxTouchPoints': 1})
+    panel = open_workspace(page, touch=touch)
+    group = panel.locator('.form-copy-field-list button').filter(has_text='Radio group')
+    assert group.count() == 1
+    widgets = panel.locator('.form-copy-field-box[data-option]')
+    assert widgets.count() == 2
+    if touch:
+        group.click()
+        label = panel.locator('.form-copy-radio label').filter(has_text='Check')
+        label.scroll_into_view_if_needed()
+        box = label.bounding_box()
+        assert box and box['height'] >= 44
+        point = {'x': box['x'] + box['width']/2, 'y': box['y'] + box['height']/2, 'id': 1}
+        cdp.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [point]})
+        cdp.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
+    else:
+        widgets.last.scroll_into_view_if_needed()
+        left = widgets.nth(0).bounding_box()
+        right = widgets.nth(1).bounding_box()
+        y = right['y'] + right['height']/2
+        page.mouse.click((left['x'] + left['width'] + right['x'])/2, y)
+        assert group.get_attribute('aria-pressed') == 'false', 'gap between widgets selected the group'
+        page.mouse.click(right['x'] + right['width']/2, y)
+    checked = panel.get_by_role('radio', name='Check', exact=False)
+    assert checked.is_checked() and not panel.get_by_role('radio', name='ACH', exact=False).is_checked()
+    checked.focus()
+    page.keyboard.press('ArrowLeft')
+    assert panel.get_by_role('radio', name='ACH', exact=False).is_checked()
+    page.keyboard.press('ArrowRight')
+    assert checked.is_checked()
+    panel.get_by_role('button', name='Preview filled form', exact=True).click()
+    preview = panel.get_by_role('region', name='Filled form preview')
+    preview.wait_for(timeout=30000)
+    assert 'ACH' in preview.locator('.form-copy-values').inner_text()
+    assert 'Check' in preview.locator('.form-copy-values').inner_text()
+    images = preview.locator('.form-copy-images img')
+    assert images.count() == 2 and images.first.get_attribute('src') != images.last.get_attribute('src')
+    preview.get_by_role('button', name='Save filled copy…').click()
+    panel.get_by_text('Filled form copy saved').wait_for(timeout=30000)
+    field = next(f for f in engine_fields(output)['fields'] if f['kind'] == 'radio')
+    assert field['value'] == 'Check' and [o['value'] for o in field['options']] == ['ACH', 'Check']
+    assert (digest(source), digest(binder)) == before
+    if touch: cdp.detach()
+
+
 def main():
     with hidden_test_directory('wpt-form-copy-') as root:
         binder, source = fixture(root)
@@ -285,7 +341,17 @@ with pikepdf.open(sys.argv[1]) as source:
             'WPT_DEV_FORM_COPY_SAVE': str(root / 'protected-refused.pdf')
         }) as page:
             check_protected(page, root / 'protected-refused.pdf')
-    print(f'PASS form packet desktop/touch/two-page queue, single-field, stale/protected; screenshots {SHOTS}')
+        radio_dir = root / 'radio'
+        radio_dir.mkdir()
+        binder, source = fixture(radio_dir, radio=True)
+        for touch in (False, True):
+            output = radio_dir / ('touch.pdf' if touch else 'desktop.pdf')
+            with hidden_electron(APP, None, radio_dir / (output.stem + '-profile'), {
+                'WPT_DEV_OPEN': str(binder), 'WPT_DEV_FORM_COPY_SOURCE': str(source),
+                'WPT_DEV_FORM_COPY_SAVE': str(output)
+            }) as page:
+                check_radio(page, source, binder, output, touch)
+    print(f'PASS form packet desktop/touch/two-page queue, radio single selection, stale/protected; screenshots {SHOTS}')
 
 
 if __name__ == '__main__':

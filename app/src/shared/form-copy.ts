@@ -1,16 +1,17 @@
 import { z } from 'zod'
 
 export const FORM_TEXT_LIMIT = 256
-/** A single supported native PDF widget on a physical page. */
+export type FormCopyRect = [number, number, number, number]
+/** A native field and its visible widget positions on one physical page. */
 export interface FormCopyField {
   id: string
   label: string
-  kind: 'text' | 'checkbox' | 'choice'
+  kind: 'text' | 'checkbox' | 'choice' | 'radio'
   value: string | boolean
-  /** A dropdown's stored export values and labels printed in the PDF. */
-  options?: { value: string; label: string }[]
+  /** Radio choices also identify the individual widget on the page. */
+  options?: { value: string; label: string; rect?: FormCopyRect }[]
   /** Normalized top-left rectangle: x, y, width, height. */
-  rect: [number, number, number, number]
+  rect: FormCopyRect
 }
 
 export interface FormCopyFields {
@@ -98,18 +99,37 @@ const rectSchema = z.tuple([z.number().finite(), z.number().finite(),
   .refine(([x, y, w, h]) => x >= 0 && y >= 0 && w > 0 && h > 0 &&
     x + w <= 1.00001 && y + h <= 1.00001)
 const optionText = z.string().min(1).max(120).regex(/^[ -~]+$/).refine(text => !!text.trim())
-export const formChoiceOptionsSchema = z.array(z.object({ value: optionText, label: optionText })).min(1).max(100)
-  .refine(options => {
-    const values = new Set(options.map(option => option.value))
-    return values.size === options.length && new Set(options.map(option => option.label)).size === options.length &&
-      options.every(option => option.label === option.value || !values.has(option.label))
-  })
-export const formCopyFieldSchema = z.object({
-  id: fieldIdSchema, label: z.string().max(256), kind: z.enum(['text', 'checkbox', 'choice']),
-  value: formValueSchema, rect: rectSchema, options: formChoiceOptionsSchema.optional()
-}).refine(({ kind, value, options }) => {
-  if (kind === 'choice') return typeof value === 'string' && !!options && (value === '' || options.some(o => o.value === value))
-  return options === undefined && (kind === 'text') === (typeof value === 'string')
+function distinctOptions(options: { value: string; label: string }[]): boolean {
+  const values = new Set(options.map(option => option.value))
+  return values.size === options.length && new Set(options.map(option => option.label)).size === options.length &&
+    options.every(option => option.label === option.value || !values.has(option.label))
+}
+export const formChoiceOptionsSchema = z.array(z.object({ value: optionText, label: optionText }))
+  .min(1).max(100).refine(distinctOptions)
+const formRadioOptionsSchema = z.array(z.object({
+  value: z.string().regex(/^[A-Za-z0-9_.-]{1,120}$/), label: optionText, rect: rectSchema
+})).min(2).max(100).refine(opts => distinctOptions(opts) &&
+  opts.every((option, i) => option.value !== 'Off' && opts.slice(0, i).every(other => {
+    const [left, top, width, height] = option.rect
+    const [otherLeft, otherTop, otherWidth, otherHeight] = other.rect
+    return left >= otherLeft + otherWidth || otherLeft >= left + width ||
+      top >= otherTop + otherHeight || otherTop >= top + height
+  })))
+const fieldBase = z.object({ id: fieldIdSchema, label: z.string().max(256), rect: rectSchema })
+export const formCopyFieldSchema = z.discriminatedUnion('kind', [
+  fieldBase.extend({ kind: z.literal('text'), value: z.string().max(FORM_TEXT_LIMIT), options: z.undefined().optional() }),
+  fieldBase.extend({ kind: z.literal('checkbox'), value: z.boolean(), options: z.undefined().optional() }),
+  fieldBase.extend({ kind: z.literal('choice'), value: z.string().max(FORM_TEXT_LIMIT), options: formChoiceOptionsSchema }),
+  fieldBase.extend({ kind: z.literal('radio'), value: z.string().max(FORM_TEXT_LIMIT), options: formRadioOptionsSchema })
+]).refine(field => {
+  if (field.kind !== 'radio' && field.kind !== 'choice') return true
+  if (field.value !== '' && !field.options.some(option => option.value === field.value)) return false
+  if (field.kind !== 'radio') return true
+  const left = Math.min(...field.options.map(o => o.rect[0]))
+  const top = Math.min(...field.options.map(o => o.rect[1]))
+  const right = Math.max(...field.options.map(o => o.rect[0] + o.rect[2]))
+  const bottom = Math.max(...field.options.map(o => o.rect[1] + o.rect[3]))
+  return [left, top, right - left, bottom - top].every((edge, i) => Math.abs(edge - field.rect[i]) < 0.00003)
 })
 const baseSchema = z.object({
   source_sha256: shaSchema, page_count: pageCountSchema, page_index: pageIndexSchema
@@ -143,7 +163,7 @@ export const formBatchPlanSchema = z.object({
 
 const batchResultChangeSchema = z.object({
   page_index: pageIndexSchema, field_id: fieldIdSchema,
-  label: z.string().max(256), kind: z.enum(['text', 'checkbox', 'choice']),
+  label: z.string().max(256), kind: z.enum(['text', 'checkbox', 'choice', 'radio']),
   rect: rectSchema, before: formValueSchema, after: formValueSchema
 }).refine(({ kind, before, after }) => typeof before === typeof after &&
   (kind !== 'checkbox') === (typeof before === 'string'))

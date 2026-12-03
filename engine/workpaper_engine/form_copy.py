@@ -1,9 +1,9 @@
 """Fill one conservative AcroForm field into a new, interactive PDF copy.
 
-The source is a bounded immutable snapshot. This intentionally accepts only
-one visible widget per terminal field, simple saved text appearances using a
-standard Latin font, and existing checkbox appearance states. It never asks a
-viewer to invent a missing appearance from /NeedAppearances.
+The source is a bounded immutable snapshot. This accepts one visible widget
+per terminal text/checkbox/choice field, or one ordinary same-page radio group
+whose widgets have distinct saved states. It never asks a viewer to invent a
+missing appearance from /NeedAppearances.
 """
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ import math
 from pathlib import Path
 import re
 from unicodedata import category
+import zlib
 
 from PIL import ImageChops
 import pikepdf
@@ -33,6 +34,7 @@ MAX_PAGES = 500
 MAX_FIELDS = 500
 MAX_FIELD_DEPTH = 32
 MAX_AP_BYTES = 65536
+MAX_RADIO_AP_TOTAL_BYTES = 8_000_000
 MAX_TEXT_CHARS = 256
 MAX_CHOICE_OPTIONS = 100
 MAX_CHOICE_OPTIONS_TOTAL = 1000
@@ -43,9 +45,14 @@ MAX_IMAGE_BYTES = 1_500_000
 _TEXT_FLAGS = (1 << 12) | (1 << 13) | (1 << 20) | (1 << 24) | (1 << 25)
 _SENSITIVE_TEXT_FLAGS = (1 << 13) | (1 << 20)
 _BUTTON_UNSUPPORTED_FLAGS = (1 << 15) | (1 << 16)
+_RADIO_FLAG = 1 << 15
+_PUSHBUTTON_FLAG = 1 << 16
+_RADIO_SAFE_FLAGS = _RADIO_FLAG | (1 << 14) | (1 << 1) | (1 << 2)
 _SENSITIVE_ANNOT_FLAGS = 1 | 2 | 32 | 256
 _SAFE_AP_OPS = frozenset({"q", "Q", "rg", "RG", "g", "G", "re", "f", "f*", "S", "s", "w",
                            "W", "n", "BMC", "EMC", "BT", "ET", "Tf", "Tm", "Tj"})
+_SAFE_RADIO_AP_OPS = frozenset({"q", "Q", "cm", "g", "G", "rg", "RG", "w", "m", "l", "c",
+                                 "v", "y", "h", "re", "S", "s", "f", "f*", "B", "B*", "b", "b*", "n"})
 _LATIN_FONTS = frozenset({"Helvetica", "Helvetica-Bold", "Helvetica-Oblique",
                            "Helvetica-BoldOblique", "Times-Roman", "Times-Bold",
                            "Times-Italic", "Times-BoldItalic", "Courier", "Courier-Bold",
@@ -98,7 +105,7 @@ def _snapshot(path: str, expected: str | None = None) -> tuple[bytes, str]:
 
 def _open(data: bytes):
     try:
-        pdf = pikepdf.open(BytesIO(data))
+        pdf = pikepdf.open(BytesIO(data), attempt_recovery=False)
     except (pikepdf.PasswordError, pikepdf.PdfError) as exc:
         _refuse("FORM_UNSAFE_DOCUMENT", "Encrypted or unreadable PDFs cannot be filled as a copy.")
     if pdf.is_encrypted:
@@ -193,6 +200,7 @@ def _fields(pdf, digest: str) -> list[dict]:
     seen_nodes = set()
     seen_widgets = set()
     names = set()
+    radio_ap_budget = [0]
 
     defaults = {key: acro.get(key) for key in ("/Q", "/DA", "/MaxLen")}
 
@@ -215,6 +223,7 @@ def _fields(pdf, digest: str) -> list[dict]:
         if field_type == Name("/Sig") or (field_type == Name("/Tx") and flags & _SENSITIVE_TEXT_FLAGS):
             _refuse("FORM_PROTECTED_FIELD", "A protected form field prevents listing or filling this PDF.")
         kids = node.get(Name("/Kids"))
+        radio_widgets = None
         if kids is not None:
             if not isinstance(kids, Array) or not kids or len(kids) > MAX_FIELDS:
                 _refuse("FORM_UNSUPPORTED_FIELD", "The form field tree is ambiguous.")
@@ -222,14 +231,22 @@ def _fields(pdf, digest: str) -> list[dict]:
                 _refuse("FORM_UNSUPPORTED_FIELD", "The form field tree is malformed.")
             widget_children = [child for child in kids if child.get(Name("/Subtype")) == Name("/Widget")]
             if widget_children:
-                if len(kids) != 1 or len(widget_children) != 1 or node.get(Name("/Subtype")) == Name("/Widget"):
-                    _refuse("FORM_UNSUPPORTED_FIELD", "Grouped widgets are not supported in this form slice.")
-                widget = widget_children[0]
-                if widget.get(Name("/Parent")) != node or Name("/T") in widget:
+                if (field_type == Name("/Btn") and flags & _RADIO_FLAG and
+                        not flags & _PUSHBUTTON_FLAG and len(widget_children) >= 2):
+                    if len(kids) != len(widget_children) or len(kids) > MAX_CHOICE_OPTIONS or \
+                            node.get(Name("/Subtype")) == Name("/Widget"):
+                        _refuse("FORM_UNSUPPORTED_FIELD", "The radio group has ambiguous widgets.")
+                    radio_widgets = widget_children
+                    widget = radio_widgets[0]
+                else:
+                    if len(kids) != 1 or len(widget_children) != 1 or node.get(Name("/Subtype")) == Name("/Widget"):
+                        _refuse("FORM_UNSUPPORTED_FIELD", "Grouped widgets are not supported in this form slice.")
+                    widget = widget_children[0]
+                if any(_key(child.get(Name("/Parent"))) != key or Name("/T") in child for child in widget_children):
                     _refuse("FORM_UNSUPPORTED_FIELD", "A form widget has ambiguous ownership.")
             else:
                 for child in kids:
-                    if child.get(Name("/Parent")) != node:
+                    if _key(child.get(Name("/Parent"))) != key:
                         _refuse("FORM_UNSUPPORTED_FIELD", "A form field has ambiguous ownership.")
                     walk(child, name, attributes, field_type, flags,
                          ancestor_selected or (Name("/V") in node and str(node[Name("/V")]) != ""), depth + 1)
@@ -239,12 +256,71 @@ def _fields(pdf, digest: str) -> list[dict]:
         if widget is None or name in names:
             _refuse("FORM_UNSUPPORTED_FIELD", "A form field has no unique visible widget.")
         names.add(name)
+        if radio_widgets is not None:
+            if flags & ~_RADIO_SAFE_FLAGS or flags & 1 or ancestor_selected or \
+                    any(key in node for key in (Name("/Opt"), Name("/I"), Name("/AS"))):
+                _refuse("FORM_UNSUPPORTED_FIELD", "This radio group has unsupported flags or option mapping.")
+            radio_page = None
+            options = []
+            seen_values, seen_labels = set(), set()
+            for child in radio_widgets:
+                child_key = _key(child)
+                if child_key not in widgets or child_key in seen_widgets:
+                    _refuse("FORM_UNSUPPORTED_FIELD", "A radio widget is missing or duplicated.")
+                seen_widgets.add(child_key)
+                page_index, actual = widgets[child_key]
+                if radio_page is None:
+                    radio_page = page_index
+                elif page_index != radio_page:
+                    _refuse("FORM_UNSUPPORTED_FIELD", "Radio widgets on different pages are unsupported.")
+                if child.get(Name("/P")) is not None and _key(child.P) != _key(pdf.pages[page_index].obj):
+                    _refuse("FORM_UNSUPPORTED_FIELD", "A radio widget points to another page.")
+                annot_flags = _flags(child.get(Name("/F"), 0))
+                if annot_flags & _SENSITIVE_ANNOT_FLAGS or not annot_flags & 4:
+                    _refuse("FORM_PROTECTED_FIELD", "A protected form field prevents listing or filling this PDF.")
+                if any(key in child for key in (Name("/AA"), Name("/A"), Name("/OC"), Name("/V"), Name("/DV"),
+                                                 Name("/Opt"), Name("/I"))) or \
+                        child.get(Name("/FT"), Name("/Btn")) != Name("/Btn") or Name("/Ff") in child:
+                    _refuse("FORM_UNSUPPORTED_FIELD", "A radio widget has ambiguous behavior.")
+                on = _radio_widget_ap(actual, radio_ap_budget)
+                value = str(on)[1:]
+                option_label = _part(child[Name("/TU")]) if Name("/TU") in child else value
+                if not option_label.strip() or len(option_label) > 120 or any(
+                        not 32 <= ord(char) <= 126 for char in option_label):
+                    _refuse("FORM_UNSUPPORTED_FIELD", "A radio option has an unsupported visible label.")
+                if value in seen_values or option_label in seen_labels:
+                    _refuse("FORM_UNSUPPORTED_FIELD", "Radio options must have distinct states and labels.")
+                seen_values.add(value)
+                seen_labels.add(option_label)
+                visual, _ = _rect(child, pdf.pages[page_index])
+                options.append({"value": value, "label": option_label, "rect": visual,
+                                "widget": actual, "on_state": on})
+            if any(option["value"] == other["label"] and option is not other
+                   for option in options for other in options):
+                _refuse("FORM_UNSUPPORTED_FIELD", "A radio export value is ambiguous with another visible label.")
+            for i, first in enumerate(options):
+                a = first["rect"]
+                for second in options[i+1:]:
+                    b = second["rect"]
+                    if a[0] < b[0]+b[2] and b[0] < a[0]+a[2] and a[1] < b[1]+b[3] and b[1] < a[1]+a[3]:
+                        _refuse("FORM_UNSUPPORTED_FIELD", "Radio widget apertures overlap.")
+            left = min(option["rect"][0] for option in options)
+            top = min(option["rect"][1] for option in options)
+            right = max(option["rect"][0] + option["rect"][2] for option in options)
+            bottom = max(option["rect"][1] + option["rect"][3] for option in options)
+            label = _part(node.get(Name("/TU"))) if node.get(Name("/TU")) is not None else name
+            field_id = sha256(f"{digest}:{name}:{key}:{tuple(_key(child) for child in radio_widgets)}:{radio_page}".encode()).hexdigest()[:32]
+            found.append({"id": field_id, "label": label, "kind": "radio",
+                          "rect": [round(left, 6), round(top, 6), round(right-left, 6), round(bottom-top, 6)],
+                          "page_index": radio_page, "name": name, "field": node,
+                          "widget": widget, "radio_options": options, "flags": flags})
+            return
         widget_key = _key(widget)
         if widget_key not in widgets or widget_key in seen_widgets:
             _refuse("FORM_UNSUPPORTED_FIELD", "A form widget is missing or duplicated.")
         seen_widgets.add(widget_key)
         page_index, actual_widget = widgets[widget_key]
-        if widget.get(Name("/P")) is not None and widget.get(Name("/P")) != pdf.pages[page_index].obj:
+        if widget.get(Name("/P")) is not None and _key(widget.P) != _key(pdf.pages[page_index].obj):
             _refuse("FORM_UNSUPPORTED_FIELD", "A form widget points to another page.")
         annot_flags = _flags(widget.get(Name("/F"), 0))
         if annot_flags & _SENSITIVE_ANNOT_FLAGS or not (annot_flags & 4):
@@ -490,6 +566,114 @@ def _checkbox_ap(item):
     return on
 
 
+def _bounded_radio_stream(stream: Stream, budget: list[int] | None = None) -> bytes:
+    """Read only a small raw or single-Flate static radio appearance."""
+    try:
+        compressed = stream.get(Name("/Length"))
+        if type(compressed) is not int or not 0 < compressed <= MAX_AP_BYTES:
+            raise ValueError("invalid appearance length")
+        filters = stream.get(Name("/Filter"))
+        if isinstance(filters, Array):
+            if len(filters) != 1:
+                raise ValueError("unsupported appearance filter")
+            filters = filters[0]
+        if filters not in (None, Name("/FlateDecode")) or Name("/DecodeParms") in stream:
+            raise ValueError("unsupported appearance filter")
+        raw = stream.read_raw_bytes()
+        if len(raw) != compressed:
+            raise ValueError("appearance length changed")
+        if filters is None:
+            decoded = raw
+        else:
+            decoder = zlib.decompressobj()
+            decoded = decoder.decompress(raw, MAX_AP_BYTES + 1)
+            if not decoder.eof or decoder.unconsumed_tail or decoder.unused_data:
+                raise ValueError("appearance exceeds bounded decoder")
+        if len(decoded) > MAX_AP_BYTES:
+            raise ValueError("appearance exceeds bounded decoder")
+        if budget is not None:
+            budget[0] += len(decoded)
+            if budget[0] > MAX_RADIO_AP_TOTAL_BYTES:
+                raise ValueError("radio appearances exceed document budget")
+        return decoded
+    except (pikepdf.PdfError, OSError, ValueError, TypeError, OverflowError, zlib.error):
+        _refuse("FORM_UNSUPPORTED_FIELD", "A radio appearance cannot be decoded within its limits.")
+
+
+def _radio_widget_ap(widget, budget: list[int] | None = None) -> Name:
+    ap = widget.get(Name("/AP"))
+    if not isinstance(ap, Dictionary) or not set(ap).issubset({"/N", "/R", "/D"}) or \
+            Name("/N") not in ap or Name("/OC") in ap:
+        _refuse("FORM_UNSUPPORTED_FIELD", "A radio widget has no static saved appearance states.")
+    normal = ap[Name("/N")]
+    if not isinstance(normal, Dictionary) or len(normal) != 2 or Name("/Off") not in normal:
+        _refuse("FORM_UNSUPPORTED_FIELD", "A radio widget has ambiguous saved states.")
+    on_key = next((state for state in normal if state != "/Off"), None)
+    if not isinstance(on_key, str) or not re.fullmatch(r"/[A-Za-z0-9_.-]{1,120}", on_key):
+        _refuse("FORM_UNSUPPORTED_FIELD", "A radio option has an unsupported export state.")
+    on = Name(on_key)
+    for mode in ap:
+        states = ap[Name(mode)]
+        if not isinstance(states, Dictionary) or set(states) != {"/Off", str(on)}:
+            _refuse("FORM_UNSUPPORTED_FIELD", "A radio widget has inconsistent appearance states.")
+        for state in states:
+            stream = states[Name(state)]
+            if not isinstance(stream, Stream) or any(key in stream for key in
+                    (Name("/OC"), Name("/Group"), Name("/SMask"))) or \
+                    stream.get(Name("/Subtype")) != Name("/Form") or \
+                    stream.get(Name("/FormType"), 1) != 1:
+                _refuse("FORM_UNSUPPORTED_FIELD", "A radio widget has an unsupported appearance stream.")
+            resources = stream.get(Name("/Resources"))
+            if resources is not None:
+                if not isinstance(resources, Dictionary) or not set(resources).issubset({"/ProcSet"}):
+                    _refuse("FORM_UNSUPPORTED_FIELD", "A radio appearance has unsupported resources.")
+                procset = resources.get(Name("/ProcSet"))
+                if procset is not None and (not isinstance(procset, Array) or list(procset) != [Name("/PDF")]):
+                    _refuse("FORM_UNSUPPORTED_FIELD", "A radio appearance has unsupported resources.")
+            matrix = stream.get(Name("/Matrix"))
+            if matrix is not None and (not isinstance(matrix, Array) or list(matrix) != [1, 0, 0, 1, 0, 0]):
+                _refuse("FORM_UNSUPPORTED_FIELD", "A radio appearance has unsupported geometry.")
+            bbox = stream.get(Name("/BBox"))
+            try:
+                box = [float(value) for value in bbox] if isinstance(bbox, Array) else []
+            except (TypeError, ValueError, OverflowError):
+                box = []
+            if len(box) != 4 or not all(math.isfinite(value) for value in box) or \
+                    box[0] >= box[2] or box[1] >= box[3]:
+                _refuse("FORM_UNSUPPORTED_FIELD", "A radio appearance has unsupported geometry.")
+            _bounded_radio_stream(stream, budget)
+            try:
+                instructions = list(pikepdf.parse_content_stream(stream))
+            except (pikepdf.PdfError, ValueError):
+                _refuse("FORM_UNSUPPORTED_FIELD", "A radio appearance has malformed drawing commands.")
+            if len(instructions) > 2048 or any(str(item.operator) not in _SAFE_RADIO_AP_OPS
+                                               for item in instructions):
+                _refuse("FORM_UNSUPPORTED_FIELD", "A radio appearance has unsupported drawing commands.")
+    return on
+
+
+def _radio_value(item) -> str:
+    options = item["radio_options"]
+    field = item["field"]
+    raw = field.get(Name("/V"))
+    if raw is None or raw == Name("/Off"):
+        current = ""
+    elif isinstance(raw, Name) and str(raw)[1:] in {option["value"] for option in options}:
+        current = str(raw)[1:]
+    else:
+        _refuse("FORM_UNSUPPORTED_FIELD", "The radio value is not one of its saved states.")
+    default = field.get(Name("/DV"))
+    if default is not None and (not isinstance(default, Name) or
+                                default != Name("/Off") and str(default)[1:] not in
+                                {option["value"] for option in options}):
+        _refuse("FORM_UNSUPPORTED_FIELD", "The radio default is not one of its saved states.")
+    for option in options:
+        expected = option["on_state"] if option["value"] == current else Name("/Off")
+        if option["widget"].get(Name("/AS")) != expected:
+            _refuse("FORM_UNSUPPORTED_FIELD", "The radio value and displayed states disagree.")
+    return current
+
+
 def _choice_options(item) -> tuple[list[dict], int | None, str]:
     field = item["field"]
     raw = field.get(Name("/Opt"))
@@ -561,6 +745,10 @@ def _values(fields: list[dict]) -> None:
             item["value"] = options[index]["value"] if index is not None else ""
             item["display_value"] = display
             _text_ap(item)
+        elif item["kind"] == "radio":
+            item["value"] = _radio_value(item)
+            item["options"] = [{key: option[key] for key in ("value", "label", "rect")}
+                               for option in item["radio_options"]]
         else:
             on = _checkbox_ap(item)
             item["on_state"] = on
@@ -569,7 +757,7 @@ def _values(fields: list[dict]) -> None:
 
 def _public(item: dict) -> dict:
     return {**{key: item[key] for key in ("id", "label", "kind", "value", "rect")},
-            **({"options": item["options"]} if item["kind"] == "choice" else {})}
+            **({"options": item["options"]} if item["kind"] in ("choice", "radio") else {})}
 
 
 def _page(command: dict, count: int) -> int:
@@ -648,6 +836,9 @@ def _choose(command: dict, fields: list[dict], page_index: int):
             _refuse("FORM_INVALID_VALUE", "Select one exact dropdown export value from the listed options.")
         display = next(option["label"] for option in item["options"] if option["value"] == wanted)
         _text_ap(item, display)
+    elif item["kind"] == "radio":
+        if not isinstance(wanted, str) or wanted not in {option["value"] for option in item["options"]}:
+            _refuse("FORM_INVALID_VALUE", "Select one exact radio export value from the listed options.")
     elif type(wanted) is not bool:
         _refuse("FORM_INVALID_VALUE", "A checkbox requires a true or false value.")
     if wanted == item["value"]:
@@ -661,6 +852,13 @@ def _apply_to_pdf(pdf, item: dict, wanted) -> None:
         state = item["on_state"] if wanted else Name("/Off")
         field[Name("/V")] = state
         widget[Name("/AS")] = state
+        return
+    if item["kind"] == "radio":
+        selected = next(option for option in item["radio_options"] if option["value"] == wanted)
+        field[Name("/V")] = selected["on_state"]
+        for option in item["radio_options"]:
+            option["widget"][Name("/AS")] = (option["on_state"] if option["value"] == wanted
+                                                  else Name("/Off"))
         return
     display = (next(option["label"] for option in item["options"] if option["value"] == wanted)
                if item["kind"] == "choice" else wanted)
@@ -693,6 +891,11 @@ def _page_content(page) -> tuple[bytes, ...]:
 
 
 def _appearance_digest(item):
+    if item["kind"] == "radio":
+        return tuple((option["value"], tuple(sorted(
+            (str(mode), str(state), sha256(_bounded_radio_stream(stream)).digest())
+            for mode, states in option["widget"][Name("/AP")].items()
+            for state, stream in states.items()))) for option in item["radio_options"])
     appearances = item["widget"][Name("/AP")]
     if item["kind"] in ("text", "choice"):
         return sha256(appearances[Name("/N")].read_bytes()).digest()
@@ -704,7 +907,9 @@ def _field_shape(item):
     return (item["page_index"], item["kind"], item["label"], tuple(item["rect"]),
             item["flags"], str(item["field"].get(Name("/DV"), "")),
             item.get("has_selection_index"),
-            tuple((option["value"], option["label"]) for option in item.get("options", [])))
+            tuple((option["value"], option["label"],
+                   tuple(option["rect"]) if item["kind"] == "radio" else None)
+                  for option in item.get("options", [])))
 
 
 def _page_signature(page):
@@ -726,18 +931,48 @@ def _verify_visual_changes(before, after, display_size, changes, page_fields, se
     if before.size != after.size or abs(before.width/before.height - display_size[0]/display_size[1]) > .01:
         _refuse("FORM_RENDER_MISMATCH", "The rendered page geometry changed.")
     difference = ImageChops.difference(before, after)
-    boxes = {item["id"]: _render_box(item["rect"], before.size) for item in page_fields}
+    # A radio group's bounding box can enclose unrelated fields in the space
+    # between buttons. Only the individual widget apertures may change.
+    widget_boxes = {}
+    for item in page_fields:
+        positions = item["options"] if item["kind"] == "radio" else [{"value": None, "rect": item["rect"]}]
+        for position in positions:
+            widget_boxes[item["id"], position["value"]] = _render_box(position["rect"], before.size)
+    fields_by_id = {item["id"]: item for item in page_fields}
     allowed = []
     images = {}
     for row in changes:
         field_id = row["field_id"]
-        region = boxes[field_id]
-        border = _render_box(row["rect"], before.size, pad=3)
-        if batch and any(_overlaps(border, box) for key, box in boxes.items() if key != field_id):
-            _refuse("FORM_UNSUPPORTED_FIELD", "Overlapping form fields cannot be filled safely.")
-        if difference.crop(region).getbbox() is None:
-            _refuse("FORM_RENDER_MISMATCH", "A proposed value did not visibly change its field.")
-        allowed.append(border)
+        if row["kind"] == "radio":
+            options = fields_by_id[field_id]["options"]
+            changed_values = [row["after"]] + ([row["before"]] if row["before"] else [])
+            targets = [option for option in options if option["value"] in changed_values]
+            if len(targets) != len(changed_values):
+                _refuse("FORM_RENDER_MISMATCH", "A saved radio state is missing from its group.")
+            target_keys = {(field_id, value) for value in changed_values}
+        else:
+            targets = [{"rect": row["rect"], "value": None}]
+            target_keys = {(field_id, None)}
+        for target in targets:
+            key = (field_id, target["value"])
+            border = _render_box(target["rect"], before.size, pad=3)
+            if row["kind"] == "radio":
+                # A neighboring widget may sit inside the three-pixel raster
+                # allowance while its physical rectangle remains disjoint.
+                # Admit that layout only when not one changed pixel falls in
+                # the neighbor's aperture, including the shared edge pixel.
+                for other, box in widget_boxes.items():
+                    if other in target_keys or not _overlaps(border, box):
+                        continue
+                    overlap = (max(border[0], box[0]), max(border[1], box[1]),
+                               min(border[2], box[2]), min(border[3], box[3]))
+                    if difference.crop(overlap).getbbox() is not None:
+                        _refuse("FORM_RENDER_MISMATCH", "A radio change reached another widget aperture.")
+            elif batch and any(_overlaps(border, box) for other, box in widget_boxes.items() if other != key):
+                _refuse("FORM_UNSUPPORTED_FIELD", "Overlapping form fields cannot be filled safely.")
+            if difference.crop(widget_boxes[key]).getbbox() is None:
+                _refuse("FORM_RENDER_MISMATCH", "A proposed value did not visibly change its field.")
+            allowed.append(border)
         if field_id == selected_crop:
             images = {"before_png": _png(before, row["rect"]), "after_png": _png(after, row["rect"])}
     for box in allowed:
@@ -762,7 +997,8 @@ def _edited(command: dict, *, apply: bool, batch: bool = False) -> dict:
         original = {f["name"]: (_field_shape(f), f["value"], _appearance_digest(f)) for f in fields}
         page_fields = {}
         for field in fields:
-            page_fields.setdefault(field["page_index"], []).append({"id": field["id"], "rect": field["rect"]})
+            page_fields.setdefault(field["page_index"], []).append({"id": field["id"], "rect": field["rect"],
+                "kind": field["kind"], "options": field.get("options", [])})
         display_sizes = {}
         selections = []
         for request in requests:

@@ -1243,15 +1243,17 @@ the selected occurrence and file revisions as text. The image stays on the
 machine. Use `edit_copy_restore` with the exact parent PDF to undo the edit.
 
 **Fill a form** opens a saved interactive PDF on desktop or from the touch
-Tools menu. Choose a field on the page, type a value, select a dropdown option or change a checkbox,
+Tools menu. Choose a field on the page, type a value, select a dropdown or radio option, or change a checkbox,
 then add it to the queue. You can change up to 24 distinct fields across pages.
 Review the old and new values together, open a before-and-after crop for any
 row, and save the whole set in one new interactive PDF. The app supports
 simple single-line printable ASCII fields, checkboxes with saved appearances,
-and single-selection dropdowns with a fixed list of supported options.
+fixed single-selection dropdowns and same-page radio groups with distinct saved states.
+For a radio group, tap a printed button or choose its named option in the
+field editor. The preview shows the former and new selection together.
 When the printed label and stored value differ, the form shows both, as in
-**February (FEB)**. If any field is
-protected, grouped or unsupported, the app explains why it cannot fill that PDF.
+**February (FEB)**. If a field is protected or its widget configuration is
+unsupported, the app explains why it cannot fill that PDF.
 Encrypted, signed, scripted and private LedgerPDF review binders are excluded.
 
 Agents can list a page's fields with `form_fields`, preview a selected value
@@ -1259,9 +1261,9 @@ with `form_fill_preview`, and save a new PDF with `form_fill_apply`. Apply
 requires the source revision, field ID and preview ID. To fill several fields
 together, use `form_batch_preview` with the ordered changes, then
 `form_batch_apply` with those changes and the returned preview ID.
-For dropdowns, supply the listed option's `value`. The new PDF stores that
+For dropdowns and radio groups, supply the listed option's `value`. The new PDF stores that
 value and displays its label. Authorized agents can read field values and
-dropdown choices. Page images stay in the desktop app.
+dropdown choices and radio option locations. Page images stay in the desktop app.
 
 **Extract pages** creates a separate PDF from a saved ordinary document. Enter
 physical pages in output order, such as `5, 2-3`, then review their original
