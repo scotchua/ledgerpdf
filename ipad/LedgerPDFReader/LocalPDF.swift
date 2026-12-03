@@ -99,6 +99,20 @@ final class LocalPDF {
     var currentTarget: NavigationTarget { current }
     var canGoBack: Bool { !backStack.isEmpty }
 
+    /// Hash and prepare search on a background queue from the exact immutable
+    /// bytes opened here. Search owns a separate PDFDocument, so the reader's
+    /// displayed PDFKit objects are never used concurrently by Find.
+    /// Completion runs off main; the caller must dispatch UI updates to main.
+    func makeOfflineSearchWorker(
+        completion: @escaping (Result<OfflinePDFSearchWorker, Error>) -> Void
+    ) {
+        let openedBytes = snapshot
+        let callback = OfflineFindCompletionBox(completion)
+        DispatchQueue.global(qos: .userInitiated).async {
+            callback.run(Result { try OfflinePDFSearchWorker(snapshot: openedBytes) })
+        }
+    }
+
     private init(snapshot: Data, document: PDFDocument, coreDocument: CGPDFDocument) {
         self.snapshot = snapshot
         self.document = document
@@ -406,10 +420,10 @@ final class LocalPDF {
 
     @discardableResult
     func go(toPage index: Int, point: CGPoint? = nil,
-            from viewport: NavigationViewport? = nil) -> NavigationTarget? {
+            from viewport: NavigationViewport? = nil, recordReadingPosition: Bool = false) -> NavigationTarget? {
         guard index >= 0 && index < document.pageCount else { return nil }
         let next = NavigationTarget(pageIndex: index, point: point)
-        if next != current {
+        if next != current || recordReadingPosition {
             backStack.append(sourceForHistory(viewport))
             current = next
         }
