@@ -53,6 +53,9 @@ import { applySchema, editCopyIdSchema, editCopySuccess, pageNumberSchema, publi
   publicTargets, restoreSchema, sha256Schema } from './edit-copy'
 import { imageApplySchema, imagePreviewSchema, imageTargetsSchema,
   publicImageApply, publicImagePreview, publicImageTargets } from './image-copy'
+import { formApplySchema, formFieldIdSchema, formFieldsSchema, formPageNumberSchema,
+  formPreviewSchema, formShaSchema, formValueSchema, publicFormApply,
+  publicFormFields, publicFormPreview, safeFormError } from './form-copy'
 import { assertLiveEndpointUnchanged, assertNoActiveLiveEndpoint,
   cleanupEditCopyStage, createEditCopyStage, publishEditCopyStage,
   sha256FileSync } from './edit-copy-file'
@@ -602,6 +605,12 @@ registerTool(
 // change the working binder or silently write into a live reviewer's window.
 const editCopyPathSchema = z.string().min(1).max(4096)
 const editCopyReplacementSchema = z.string().min(1).max(2000)
+const MAX_FORM_SOURCE_BYTES = 128 * 1024 * 1024
+const assertFormSourceSize = (size: number): void => {
+  if (!Number.isSafeInteger(size) || size < 0 || size > MAX_FORM_SOURCE_BYTES) {
+    throw new Error('FORM_UNSAFE_DOCUMENT')
+  }
+}
 const editCopyLiveRefusal = 'Edit-copy apply and restore are unavailable during live access. ' +
   'Turn live access off and use a standalone MCP process to create a new PDF copy.'
 
@@ -948,6 +957,142 @@ registerTool(
       return text(JSON.stringify(editCopySuccess(publicResult, cleaned), null, 2))
     } catch (error) {
       return fail(String((error as Error).message ?? error) +
+        (cleaned ? '' : ' Private temporary copy cleanup was incomplete.'))
+    }
+  }
+)
+
+registerTool(
+  'form_fields',
+  {
+    title: 'List fillable fields on one PDF page',
+    description: 'List eligible visible text and checkbox fields on an explicitly selected 1-based PDF page in an approved folder. Returns bounded field labels, values and normalized top-left bounds. Password, hidden, scripted, signed and unsupported forms are refused or omitted by the engine. No file or binder is changed.',
+    inputSchema: {
+      path: editCopyPathSchema.describe('Existing PDF in an approved folder'),
+      pageNumber: formPageNumberSchema,
+      expectedSha256: formShaSchema.optional().describe('Optional current PDF SHA-256')
+    }
+  },
+  async ({ path: requested, pageNumber, expectedSha256 }) => {
+    try {
+      const source = resolveEditCopyPdf(requested, 'listing PDF form fields')
+      const info = statSync(source)
+      assertFormSourceSize(info.size)
+      const digest = sha256FileSync(source)
+      if (expectedSha256 && digest !== expectedSha256.toLowerCase()) return fail('FORM_SOURCE_CHANGED')
+      const res = await runEngine({ cmd: 'form_fields', path: source,
+        page_index: pageNumber - 1, include_page_image: false })
+      if (!res.ok) return fail(safeFormError(res.error))
+      const parsed = formFieldsSchema.parse(res.result)
+      if (parsed.source_sha256 !== digest || parsed.page_index !== pageNumber - 1 ||
+          resolveEditCopyPdf(requested, 'listing PDF form fields') !== source ||
+          !sameEditCopyFile(source, info.dev, info.ino) || sha256FileSync(source) !== digest) {
+        return fail('FORM_SOURCE_CHANGED')
+      }
+      return text(JSON.stringify({ ok: true, result: publicFormFields(parsed) }, null, 2))
+    } catch (error) {
+      return fail(safeFormError((error as Error).message))
+    }
+  }
+)
+
+registerTool(
+  'form_fill_preview',
+  {
+    title: 'Preview filling one PDF form field',
+    description: 'Preview one visible native text or checkbox field on an explicitly selected PDF page. Requires the source SHA-256 and opaque field ID from form_fields. Returns scalar before/after values, bounds and a preview ID; renderer PNGs stay out of MCP text. No file or binder is changed.',
+    inputSchema: {
+      path: editCopyPathSchema,
+      pageNumber: formPageNumberSchema,
+      fieldId: formFieldIdSchema,
+      sourceSha256: formShaSchema,
+      value: formValueSchema
+    }
+  },
+  async ({ path: requested, pageNumber, fieldId, sourceSha256, value }) => {
+    try {
+      const source = resolveEditCopyPdf(requested, 'previewing a PDF form fill')
+      const info = statSync(source)
+      assertFormSourceSize(info.size)
+      const expected = sourceSha256.toLowerCase()
+      if (sha256FileSync(source) !== expected) return fail('FORM_SOURCE_CHANGED')
+      const res = await runEngine({ cmd: 'form_fill_preview', path: source,
+        page_index: pageNumber - 1, source_sha256: expected, field_id: fieldId,
+        value, include_images: false })
+      if (!res.ok) return fail(safeFormError(res.error))
+      const parsed = formPreviewSchema.parse(res.result)
+      if (parsed.source_sha256 !== expected || parsed.page_index !== pageNumber - 1 ||
+          parsed.field_id !== fieldId || parsed.after !== value ||
+          resolveEditCopyPdf(requested, 'previewing a PDF form fill') !== source ||
+          !sameEditCopyFile(source, info.dev, info.ino) || sha256FileSync(source) !== expected) {
+        return fail('FORM_SOURCE_CHANGED')
+      }
+      return text(JSON.stringify({ ok: true, result: publicFormPreview(parsed) }, null, 2))
+    } catch (error) {
+      return fail(safeFormError((error as Error).message))
+    }
+  }
+)
+
+registerTool(
+  'form_fill_apply',
+  {
+    title: 'Create a new PDF copy with one filled form field',
+    description: 'Apply a confirmed field preview to a new, absent PDF in an approved folder. Requires its SHA-256, field ID, exact value and preview ID. The source and any open binder remain unchanged; unavailable during live access.',
+    inputSchema: {
+      path: editCopyPathSchema,
+      pageNumber: formPageNumberSchema,
+      fieldId: formFieldIdSchema,
+      sourceSha256: formShaSchema,
+      value: formValueSchema,
+      previewId: z.string().min(1).max(256),
+      output: editCopyPathSchema
+    }
+  },
+  async ({ path: requested, pageNumber, fieldId, sourceSha256, value, previewId, output }) => {
+    if (owner) return fail(editCopyLiveRefusal)
+    let cleaned = true
+    try {
+      const source = resolveEditCopyPdf(requested, 'reading a PDF for form fill')
+      const destination = resolveNewEditCopyPdf(output, source)
+      const info = statSync(source)
+      assertFormSourceSize(info.size)
+      const expected = sourceSha256.toLowerCase()
+      if (sha256FileSync(source) !== expected) return fail('FORM_SOURCE_CHANGED')
+      await assertNoActiveLiveEndpoint()
+      const stage = createEditCopyStage(destination)
+      let publicResult: unknown
+      try {
+        const res = await runEngine({ cmd: 'form_fill_apply', path: source,
+          page_index: pageNumber - 1, source_sha256: expected, field_id: fieldId,
+          value, preview_id: previewId, output_path: stage.file,
+          include_images: false })
+        if (!res.ok) throw new Error(safeFormError(res.error))
+        const prepared = formApplySchema.parse(res.result)
+        if (prepared.output_path !== stage.file || prepared.source_sha256 !== expected ||
+            prepared.page_index !== pageNumber - 1 || prepared.field_id !== fieldId ||
+            prepared.after !== value || prepared.preview_id !== previewId) {
+          throw new Error('FORM_SOURCE_CHANGED')
+        }
+        publicResult = publicFormApply({ ...prepared, output_path: destination })
+        const liveSnapshot = await assertNoActiveLiveEndpoint()
+        publishEditCopyStage(stage, destination, prepared.output_sha256, () => {
+          if (owner) throw new Error(editCopyLiveRefusal)
+          if (resolveEditCopyPdf(requested, 'reading a PDF for form fill') !== source ||
+              !sameEditCopyFile(source, info.dev, info.ino) || sha256FileSync(source) !== expected ||
+              resolveNewEditCopyPdf(output, source) !== destination) {
+            throw new Error('FORM_SOURCE_CHANGED')
+          }
+          assertLiveEndpointUnchanged(liveSnapshot)
+          if (owner) throw new Error(editCopyLiveRefusal)
+        })
+      } finally {
+        cleaned = cleanupEditCopyStage(stage)
+      }
+      return text(JSON.stringify(editCopySuccess(publicResult, cleaned), null, 2))
+    } catch (error) {
+      const message = (error as Error).message
+      return fail((message === editCopyLiveRefusal ? message : safeFormError(message)) +
         (cleaned ? '' : ' Private temporary copy cleanup was incomplete.'))
     }
   }

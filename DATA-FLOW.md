@@ -139,6 +139,13 @@ replacement text, the actor, and the source revision. Treat the edited PDF
 as containing both values when sharing it. An editable binder save retains
 that record. A flattened binder export omits the edit record.
 
+An authorized agent can read field labels, positions and current text or
+checkbox values in a supported PDF form. The fill preview returns the proposed
+and current values and a revision-bound preview ID. Page images and cropped
+previews stay in the desktop app. Apply writes an exclusive new PDF in an
+approved folder. Forms containing a protected field are refused before values
+or images are returned.
+
 An authorized agent can compare two pages from saved PDFs in approved folders.
 The comparison returns revision hashes, page numbers, changes in native text
 lines, and regions where the sampled page images differ. Text includes what

@@ -4,6 +4,7 @@ import type { GraphicAsset } from '../shared/graphic-stamps'
 import type { BinderFindBatchRequest, BinderFindBatchResult } from '../shared/binder-find'
 import type { EditCopyTargets, EditCopyEdit, EditCopyPreview, EditCopySaved,
   ImageCopyEdit, ImageCopyPreview, ImageCopyReplacement, ImageCopyTargets } from '../shared/edit-copy'
+import type { FormCopyChange, FormCopyFields, FormCopyPreview, FormCopySaved, FormCopySelection } from '../shared/form-copy'
 import type { CompareSide, CompareSelection, ComparePageRequest, ComparePageResult } from '../shared/compare-pages'
 
 /**
@@ -61,6 +62,16 @@ const api = {
     ipcRenderer.invoke('imageCopy:preview', sourceId, request),
   imageCopySave: (sourceId: string, request: ImageCopyEdit, previewId: string): Promise<EditCopySaved | null> =>
     ipcRenderer.invoke('imageCopy:save', sourceId, request, previewId),
+
+  formCopyOpen: (): Promise<FormCopySelection | null> => ipcRenderer.invoke('formCopy:open'),
+  formCopyClose: (sourceId: string): Promise<void> => ipcRenderer.invoke('formCopy:close', sourceId),
+  formCopyInvalidate: (sourceId: string): Promise<void> => ipcRenderer.invoke('formCopy:invalidate', sourceId),
+  formCopyFields: (sourceId: string, pageIndex: number, expectedSha256?: string): Promise<FormCopyFields> =>
+    ipcRenderer.invoke('formCopy:fields', sourceId, pageIndex, expectedSha256),
+  formCopyPreview: (sourceId: string, request: FormCopyChange): Promise<FormCopyPreview> =>
+    ipcRenderer.invoke('formCopy:preview', sourceId, request),
+  formCopySave: (sourceId: string, request: FormCopyChange, previewId: string): Promise<FormCopySaved | null> =>
+    ipcRenderer.invoke('formCopy:save', sourceId, request, previewId),
 
   chooseBinderOutput: (suggested: string): Promise<string | null> =>
     ipcRenderer.invoke('dialog:saveBinderAs', suggested),

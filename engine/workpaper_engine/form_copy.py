@@ -1,0 +1,694 @@
+"""Fill one conservative AcroForm field into a new, interactive PDF copy.
+
+The source is a bounded immutable snapshot. This intentionally accepts only
+one visible widget per terminal field, simple saved text appearances using a
+standard Latin font, and existing checkbox appearance states. It never asks a
+viewer to invent a missing appearance from /NeedAppearances.
+"""
+from __future__ import annotations
+
+import base64
+from hashlib import sha256
+from io import BytesIO
+import json
+import math
+from pathlib import Path
+import re
+from unicodedata import category
+
+from PIL import ImageChops
+import pikepdf
+from pikepdf import Array, ContentStreamInstruction, Dictionary, Name, Operator, Stream, String
+import pypdfium2 as pdfium
+from reportlab.pdfbase import _fontdata, pdfmetrics
+
+from . import session_store
+from .compare_pages import _geometry
+from .edit_copy_io import MAX_SOURCE_BYTES, publish_new_pdf
+from .geometry import user_to_visual
+from .pdf_snapshot import read_pdf_snapshot
+
+
+MAX_PAGES = 500
+MAX_FIELDS = 500
+MAX_FIELD_DEPTH = 32
+MAX_AP_BYTES = 65536
+MAX_TEXT_CHARS = 256
+MAX_IMAGE_BYTES = 1_500_000
+_TEXT_FLAGS = (1 << 12) | (1 << 13) | (1 << 20) | (1 << 24) | (1 << 25)
+_SENSITIVE_TEXT_FLAGS = (1 << 13) | (1 << 20)
+_BUTTON_UNSUPPORTED_FLAGS = (1 << 15) | (1 << 16)
+_SENSITIVE_ANNOT_FLAGS = 1 | 2 | 32 | 256
+_SAFE_AP_OPS = frozenset({"q", "Q", "rg", "RG", "g", "G", "re", "f", "f*", "S", "s", "w",
+                           "W", "n", "BMC", "EMC", "BT", "ET", "Tf", "Tm", "Tj"})
+_LATIN_FONTS = frozenset({"Helvetica", "Helvetica-Bold", "Helvetica-Oblique",
+                           "Helvetica-BoldOblique", "Times-Roman", "Times-Bold",
+                           "Times-Italic", "Times-BoldItalic", "Courier", "Courier-Bold",
+                           "Courier-Oblique", "Courier-BoldOblique"})
+_BLANK_AP_OPS = ("rg", "re", "f", "RG", "w", "re", "s", "BMC", "q",
+                 "re", "W", "n", "g", "G", "Q", "EMC")
+_FILLED_AP_OPS = _BLANK_AP_OPS[:14] + ("BT", "Tf", "rg", "Tm", "Tj", "ET") + _BLANK_AP_OPS[14:]
+
+
+class FormCopyRefusal(ValueError):
+    def __init__(self, code: str, detail: str):
+        super().__init__(f"{code}: {detail}")
+
+
+def _refuse(code: str, detail: str):
+    raise FormCopyRefusal(code, detail)
+
+
+def _key(obj) -> tuple[int, int]:
+    try:
+        key = tuple(obj.objgen)
+    except (AttributeError, TypeError):
+        key = (0, 0)
+    if len(key) != 2 or key[0] <= 0:
+        _refuse("FORM_UNSUPPORTED_FIELD", "Direct or ambiguous form objects are not supported.")
+    return key
+
+
+def _sha(value: object) -> str:
+    if not isinstance(value, str) or len(value) != 64 or any(c not in "0123456789abcdefABCDEF" for c in value):
+        _refuse("FORM_SOURCE_CHANGED", "Reopen the source PDF before filling a form.")
+    return value.lower()
+
+
+def _flags(value: object) -> int:
+    if type(value) is not int or not 0 <= value < (1 << 32):
+        _refuse("FORM_UNSUPPORTED_FIELD", "Malformed form flags are not supported.")
+    return value
+
+
+def _snapshot(path: str, expected: str | None = None) -> tuple[bytes, str]:
+    try:
+        data, digest = read_pdf_snapshot(path, operation="Form fill")
+    except (OSError, ValueError) as exc:
+        _refuse("FORM_UNSAFE_DOCUMENT", "Choose a regular, readable PDF source.")
+    if expected is not None and digest != _sha(expected):
+        _refuse("FORM_SOURCE_CHANGED", "The PDF changed. List its fields again.")
+    return data, digest
+
+
+def _open(data: bytes):
+    try:
+        pdf = pikepdf.open(BytesIO(data))
+    except (pikepdf.PasswordError, pikepdf.PdfError) as exc:
+        _refuse("FORM_UNSAFE_DOCUMENT", "Encrypted or unreadable PDFs cannot be filled as a copy.")
+    if pdf.is_encrypted:
+        pdf.close()
+        _refuse("FORM_UNSAFE_DOCUMENT", "Encrypted PDFs cannot be filled as a copy.")
+    return pdf
+
+
+def _preflight(pdf) -> None:
+    if not 0 < len(pdf.pages) <= MAX_PAGES:
+        _refuse("FORM_UNSUPPORTED_FIELD", "This form exceeds the supported page limit.")
+    root = pdf.Root
+    acro = root.get(Name("/AcroForm"))
+    if not isinstance(acro, Dictionary) or not isinstance(acro.get(Name("/Fields")), Array):
+        _refuse("FORM_UNSUPPORTED_FIELD", "The PDF has no ordinary AcroForm field tree.")
+    if Name("/OCProperties") in root:
+        _refuse("FORM_UNSAFE_DOCUMENT", "Optional-content forms are not supported.")
+    if any(key in root for key in (Name("/Perms"), Name("/OpenAction"), Name("/AA"))) or \
+            any(key in acro for key in (Name("/XFA"), Name("/CO"), Name("/AA"))) or \
+            bool(acro.get(Name("/NeedAppearances"), False)) or _flags(acro.get(Name("/SigFlags"), 0)):
+        _refuse("FORM_UNSAFE_DOCUMENT", "Signed, scripted or dynamic forms are not supported.")
+    names = root.get(Name("/Names"))
+    if isinstance(names, Dictionary) and Name("/JavaScript") in names:
+        _refuse("FORM_UNSAFE_DOCUMENT", "Scripted forms are not supported.")
+    for page in pdf.pages:
+        if Name("/AA") in page.obj:
+            _refuse("FORM_UNSAFE_DOCUMENT", "Scripted forms are not supported.")
+    for obj in pdf.objects:
+        if isinstance(obj, (Dictionary, Stream)) and (
+                Name("/ByteRange") in obj or obj.get(Name("/Type")) == Name("/Sig") or
+                Name("/JS") in obj or Name("/JavaScript") in obj or Name("/OC") in obj):
+            _refuse("FORM_UNSAFE_DOCUMENT", "Signed, scripted or optional-content forms are not supported.")
+    # Even a damaged private review payload is out of scope. Do not expose its
+    # contents or render it into an agent's preview.
+    try:
+        saved = session_store.read_session(pdf)
+    except Exception:
+        _refuse("FORM_UNSAFE_DOCUMENT", "Private review binders cannot be filled as a copy.")
+    if saved.get("found"):
+        _refuse("FORM_UNSAFE_DOCUMENT", "Private review binders cannot be filled as a copy.")
+
+
+def _part(value) -> str:
+    if not isinstance(value, String):
+        _refuse("FORM_UNSUPPORTED_FIELD", "Form field names must be simple text.")
+    text = str(value)
+    if not text or len(text) > 120 or any(category(c) in {"Cc", "Cf"} for c in text):
+        _refuse("FORM_UNSUPPORTED_FIELD", "Form field names are unsupported.")
+    return text
+
+
+def _rect(widget, page) -> tuple[list[float], tuple[float, float, float, float]]:
+    values = widget.get(Name("/Rect"))
+    if not isinstance(values, Array) or len(values) != 4:
+        _refuse("FORM_UNSUPPORTED_FIELD", "A form widget has no usable rectangle.")
+    try:
+        x0, y0, x1, y1 = (float(v) for v in values)
+        _, geom = _geometry(page)
+        corners = [user_to_visual(geom, x, y) for x, y in
+                   ((x0, y0), (x0, y1), (x1, y0), (x1, y1))]
+    except (TypeError, ValueError, OverflowError):
+        _refuse("FORM_UNSUPPORTED_FIELD", "A form widget has unsupported page geometry.")
+    if not all(math.isfinite(v) for v in (x0, y0, x1, y1)) or x1 - x0 < 8 or y1 - y0 < 8:
+        _refuse("FORM_UNSUPPORTED_FIELD", "A form widget is too small to fill safely.")
+    left, top = min(x for x, _ in corners), min(y for _, y in corners)
+    right, bottom = max(x for x, _ in corners), max(y for _, y in corners)
+    if not (0 <= left < right <= 1 and 0 <= top < bottom <= 1):
+        _refuse("FORM_UNSUPPORTED_FIELD", "A form widget is not fully visible on its page.")
+    return [round(left, 6), round(top, 6), round(right-left, 6), round(bottom-top, 6)], (x0, y0, x1, y1)
+
+
+def _fields(pdf, digest: str) -> list[dict]:
+    _preflight(pdf)
+    acro = pdf.Root.AcroForm
+    widgets = {}
+    for index, page in enumerate(pdf.pages):
+        annots = page.obj.get(Name("/Annots"), Array())
+        if not isinstance(annots, Array) or len(annots) > MAX_FIELDS:
+            _refuse("FORM_UNSUPPORTED_FIELD", "A page has malformed or excessive annotations.")
+        for annot in annots:
+            if not isinstance(annot, Dictionary):
+                _refuse("FORM_UNSUPPORTED_FIELD", "A page has malformed annotations.")
+            if annot.get(Name("/Subtype")) != Name("/Widget"):
+                continue
+            key = _key(annot)
+            if key in widgets:
+                _refuse("FORM_UNSUPPORTED_FIELD", "A form widget appears on multiple pages.")
+            widgets[key] = (index, annot)
+    if len(widgets) > MAX_FIELDS:
+        _refuse("FORM_UNSUPPORTED_FIELD", "This form exceeds the supported field limit.")
+    found = []
+    seen_nodes = set()
+    seen_widgets = set()
+    names = set()
+
+    defaults = {key: acro.get(key) for key in ("/Q", "/DA", "/MaxLen")}
+
+    def walk(node, parent_name: str, inherited, inherited_type=None, inherited_flags=0, depth=0):
+        if depth >= MAX_FIELD_DEPTH or not isinstance(node, Dictionary):
+            _refuse("FORM_UNSUPPORTED_FIELD", "The form field tree is too deep or malformed.")
+        key = _key(node)
+        if key in seen_nodes:
+            _refuse("FORM_UNSUPPORTED_FIELD", "The form field tree is ambiguous.")
+        seen_nodes.add(key)
+        if len(seen_nodes) > MAX_FIELDS * 2:
+            _refuse("FORM_UNSUPPORTED_FIELD", "This form exceeds the supported field limit.")
+        if any(k in node for k in (Name("/AA"), Name("/A"), Name("/RV"), Name("/Lock"))):
+            _refuse("FORM_UNSAFE_DOCUMENT", "Scripted or dynamic form fields are not supported.")
+        name = parent_name + ("." if parent_name else "") + _part(node.get(Name("/T")))
+        field_type = node.get(Name("/FT"), inherited_type)
+        flags = _flags(node.get(Name("/Ff"), inherited_flags))
+        attributes = {key: node.get(key, fallback) for key, fallback in inherited.items()}
+        if field_type == Name("/Sig") or (field_type == Name("/Tx") and flags & _SENSITIVE_TEXT_FLAGS):
+            _refuse("FORM_PROTECTED_FIELD", "A protected form field prevents listing or filling this PDF.")
+        kids = node.get(Name("/Kids"))
+        if kids is not None:
+            if not isinstance(kids, Array) or not kids or len(kids) > MAX_FIELDS:
+                _refuse("FORM_UNSUPPORTED_FIELD", "The form field tree is ambiguous.")
+            if any(not isinstance(child, Dictionary) for child in kids):
+                _refuse("FORM_UNSUPPORTED_FIELD", "The form field tree is malformed.")
+            widget_children = [child for child in kids if child.get(Name("/Subtype")) == Name("/Widget")]
+            if widget_children:
+                if len(kids) != 1 or len(widget_children) != 1 or node.get(Name("/Subtype")) == Name("/Widget"):
+                    _refuse("FORM_UNSUPPORTED_FIELD", "Grouped widgets are not supported in this form slice.")
+                widget = widget_children[0]
+                if widget.get(Name("/Parent")) != node or Name("/T") in widget:
+                    _refuse("FORM_UNSUPPORTED_FIELD", "A form widget has ambiguous ownership.")
+            else:
+                for child in kids:
+                    if child.get(Name("/Parent")) != node:
+                        _refuse("FORM_UNSUPPORTED_FIELD", "A form field has ambiguous ownership.")
+                    walk(child, name, attributes, field_type, flags, depth + 1)
+                return
+        else:
+            widget = node if node.get(Name("/Subtype")) == Name("/Widget") else None
+        if widget is None or name in names:
+            _refuse("FORM_UNSUPPORTED_FIELD", "A form field has no unique visible widget.")
+        names.add(name)
+        widget_key = _key(widget)
+        if widget_key not in widgets or widget_key in seen_widgets:
+            _refuse("FORM_UNSUPPORTED_FIELD", "A form widget is missing or duplicated.")
+        seen_widgets.add(widget_key)
+        page_index, actual_widget = widgets[widget_key]
+        if widget.get(Name("/P")) is not None and widget.get(Name("/P")) != pdf.pages[page_index].obj:
+            _refuse("FORM_UNSUPPORTED_FIELD", "A form widget points to another page.")
+        annot_flags = _flags(widget.get(Name("/F"), 0))
+        if annot_flags & _SENSITIVE_ANNOT_FLAGS or not (annot_flags & 4):
+            _refuse("FORM_PROTECTED_FIELD", "A protected form field prevents listing or filling this PDF.")
+        if flags & 1 or field_type not in (Name("/Tx"), Name("/Btn")):
+            _refuse("FORM_UNSUPPORTED_FIELD", "Only editable single-line text and checkboxes are supported.")
+        if field_type == Name("/Tx") and flags & _TEXT_FLAGS:
+            _refuse("FORM_UNSUPPORTED_FIELD", "Only ordinary single-line text fields are supported.")
+        if field_type == Name("/Btn") and flags & _BUTTON_UNSUPPORTED_FLAGS:
+            _refuse("FORM_UNSUPPORTED_FIELD", "Only checkboxes with saved states are supported.")
+        if any(k in widget for k in (Name("/AA"), Name("/A"))):
+            _refuse("FORM_UNSAFE_DOCUMENT", "Scripted form widgets are not supported.")
+        visual, user_rect = _rect(widget, pdf.pages[page_index])
+        label = _part(node.get(Name("/TU"))) if node.get(Name("/TU")) is not None else name
+        field_id = sha256(f"{digest}:{name}:{key}:{widget_key}:{page_index}".encode()).hexdigest()[:32]
+        found.append({"id": field_id, "label": label, "kind": "text" if field_type == Name("/Tx") else "checkbox",
+                      "rect": visual, "page_index": page_index, "name": name, "field": node,
+                      "widget": actual_widget, "user_rect": user_rect, "flags": flags, "attributes": attributes})
+
+    for node in acro.Fields:
+        walk(node, "", defaults)
+    if seen_widgets != set(widgets):
+        _refuse("FORM_UNSUPPORTED_FIELD", "The form has orphaned or ambiguous widgets.")
+    return found
+
+
+def _ascii(value: object) -> str:
+    if not isinstance(value, str) or len(value) > MAX_TEXT_CHARS or any(not 32 <= ord(c) <= 126 for c in value):
+        _refuse("FORM_INVALID_VALUE", "Use one line of printable ASCII text within the field limit.")
+    return value
+
+
+def _font_vector(font) -> tuple[str, list[str | None]]:
+    if not isinstance(font, Dictionary) or font.get(Name("/Subtype")) != Name("/Type1") or \
+            Name("/FontDescriptor") in font:
+        _refuse("FORM_UNSUPPORTED_FIELD", "The saved text appearance uses an unsupported font.")
+    face = str(font.get(Name("/BaseFont"), ""))[1:]
+    if face not in _LATIN_FONTS:
+        _refuse("FORM_UNSUPPORTED_FIELD", "The saved text appearance uses an unsupported font.")
+    encoding = font.get(Name("/Encoding"))
+    if encoding is None or encoding == Name("/StandardEncoding"):
+        vector = list(_fontdata.StandardEncoding)
+    elif encoding == Name("/WinAnsiEncoding"):
+        vector = list(_fontdata.WinAnsiEncoding)
+    elif isinstance(encoding, Dictionary):
+        base = encoding.get(Name("/BaseEncoding"), Name("/StandardEncoding"))
+        if base not in (Name("/StandardEncoding"), Name("/WinAnsiEncoding")):
+            _refuse("FORM_UNSUPPORTED_FIELD", "The saved text appearance has an unsupported encoding.")
+        vector = list(_fontdata.WinAnsiEncoding if base == Name("/WinAnsiEncoding") else _fontdata.StandardEncoding)
+        number = None
+        for item in encoding.get(Name("/Differences"), []):
+            if isinstance(item, int):
+                number = item
+            elif isinstance(item, Name) and number is not None and 0 <= number < 256:
+                vector[number] = str(item)[1:]
+                number += 1
+            else:
+                _refuse("FORM_UNSUPPORTED_FIELD", "The saved text appearance has an unsupported encoding.")
+    else:
+        _refuse("FORM_UNSUPPORTED_FIELD", "The saved text appearance has an unsupported encoding.")
+    return face, vector
+
+
+def _simple_ap_frame(instructions, bbox, *, blank: bool) -> tuple[float, float, float, float, float, float]:
+    expected = _BLANK_AP_OPS if blank else _FILLED_AP_OPS
+    if tuple(str(inst.operator) for inst in instructions) != expected or \
+            list(instructions[7].operands) != [Name("/Tx")]:
+        _refuse("FORM_UNSUPPORTED_FIELD", "Only a static, single-run saved text appearance is supported.")
+    try:
+        x0, y0, x1, y1 = (float(v) for v in bbox)
+        background = [float(v) for v in instructions[1].operands]
+        clip = [float(v) for v in instructions[9].operands]
+    except (TypeError, ValueError, OverflowError):
+        _refuse("FORM_UNSUPPORTED_FIELD", "The saved text appearance has invalid geometry.")
+    if len(background) != 4 or len(clip) != 4 or \
+            not all(math.isfinite(v) for v in (x0, y0, x1, y1, *background, *clip)) or \
+            x0 != 0 or y0 != 0 or x1 < 8 or y1 < 8 or \
+            background != [0, 0, x1, y1]:
+        _refuse("FORM_UNSUPPORTED_FIELD", "The saved text appearance has unsupported bounds.")
+    cx, cy, cw, ch = clip
+    if not (0 <= cx < cx + cw <= x1 and 0 <= cy < cy + ch <= y1 and cw > 4 and ch > 4):
+        _refuse("FORM_UNSUPPORTED_FIELD", "The saved text clip is not a visible rectangle.")
+    return cx, cy, cx + cw, cy + ch, x1, y1
+
+
+def _fits_text(text: str, face: str, size: float, tx: float, ty: float,
+               frame: tuple[float, float, float, float, float, float]) -> None:
+    left, bottom, right, top, _, height = frame
+    try:
+        ascent, descent = pdfmetrics.getAscentDescent(face, size)
+        advance = pdfmetrics.stringWidth(text, face, size)
+    except (TypeError, ValueError):
+        _refuse("FORM_UNSUPPORTED_FIELD", "The saved font metrics are not supported.")
+    if not all(math.isfinite(v) for v in (size, tx, ty, ascent, descent, advance)) or \
+            not 4 <= size <= 72 or size > height - 2 or \
+            tx < left + 1 or tx + advance > right - 1 or \
+            ty + descent < bottom + 1 or ty + ascent > top - 1:
+        _refuse("FORM_INVALID_VALUE", "The complete text cannot be shown inside the saved appearance.")
+
+
+def _blank_text_ap(item, normal, instructions, resources, bbox, new_value):
+    # ReportLab's saved empty-field AP has its border and clipping path but no
+    # BT/Tj at all. Admit only that exact simple shape; derive the font and ink
+    # from the field's own DA, then independently check the rendered change.
+    frame = _simple_ap_frame(instructions, bbox, blank=True)
+    da = item["attributes"]["/DA"]
+    pattern = r"\s*/([A-Za-z0-9]+)\s+([0-9]+(?:\.[0-9]+)?)\s+Tf\s+" \
+              r"([0-9]*\.?[0-9]+)\s+([0-9]*\.?[0-9]+)\s+([0-9]*\.?[0-9]+)\s+rg\s*"
+    match = re.fullmatch(pattern, str(da)) if isinstance(da, String) else None
+    if match is None:
+        _refuse("FORM_UNSUPPORTED_FIELD", "The blank field has unsupported default text styling.")
+    font_name, size_text, red, green, blue = match.groups()
+    font_resources = resources.get(Name("/Font"))
+    font = font_resources.get(Name("/" + font_name)) if isinstance(font_resources, Dictionary) else None
+    face, vector = _font_vector(font)
+    check = new_value if new_value is not None else ""
+    if any(vector[ord(c)] != _fontdata.WinAnsiEncoding[ord(c)] for c in check):
+        _refuse("FORM_UNSUPPORTED_FIELD", "The saved font does not map text to standard visible glyphs.")
+    size = float(size_text)
+    _fits_text(check, face, size, 4, frame[5] / 2, frame)
+    max_len = item["attributes"]["/MaxLen"]
+    if max_len is not None and (type(max_len) is not int or len(check) > max_len or max_len < 0):
+        _refuse("FORM_INVALID_VALUE", "The text exceeds this field's length limit.")
+    if new_value is None:
+        return normal, instructions
+    color = [float(red), float(green), float(blue)]
+    if any(not 0 <= c <= 1 for c in color):
+        _refuse("FORM_UNSUPPORTED_FIELD", "The blank field has unsupported text color.")
+    replacement = [
+        ContentStreamInstruction([], Operator("BT")),
+        ContentStreamInstruction([Name("/" + font_name), size], Operator("Tf")),
+        ContentStreamInstruction(color, Operator("rg")),
+        ContentStreamInstruction([1, 0, 0, 1, 4, frame[5] / 2], Operator("Tm")),
+        ContentStreamInstruction([String(new_value.encode("ascii"))], Operator("Tj")),
+        ContentStreamInstruction([], Operator("ET")),
+    ]
+    return normal, instructions[:14] + replacement + instructions[14:]
+
+
+def _text_ap(item, new_value: str | None = None):
+    widget = item["widget"]
+    ap = widget.get(Name("/AP"))
+    if not isinstance(ap, Dictionary) or set(ap) != {"/N"} or Name("/OC") in ap:
+        _refuse("FORM_UNSUPPORTED_FIELD", "Only one static normal text appearance is supported.")
+    normal = ap.get(Name("/N"))
+    if not isinstance(normal, Stream) or len(normal.read_bytes()) > MAX_AP_BYTES or \
+            normal.get(Name("/Subtype")) != Name("/Form") or \
+            normal.get(Name("/FormType"), 1) != 1 or \
+            any(key in normal for key in (Name("/OC"), Name("/Group"), Name("/SMask"))):
+        _refuse("FORM_UNSUPPORTED_FIELD", "The text field has no simple saved appearance.")
+    bbox = normal.get(Name("/BBox"))
+    resources = normal.get(Name("/Resources"))
+    if not isinstance(bbox, Array) or len(bbox) != 4 or not isinstance(resources, Dictionary):
+        _refuse("FORM_UNSUPPORTED_FIELD", "The text field has an unsafe appearance box.")
+    matrix = normal.get(Name("/Matrix"))
+    if matrix is not None and (not isinstance(matrix, Array) or list(matrix) != [1, 0, 0, 1, 0, 0]):
+        _refuse("FORM_UNSUPPORTED_FIELD", "Transformed text appearances are not supported.")
+    alignment = item["attributes"]["/Q"]
+    if alignment is not None and _flags(alignment) != 0:
+        _refuse("FORM_UNSUPPORTED_FIELD", "Only left-aligned text appearances are supported.")
+    try:
+        instructions = list(pikepdf.parse_content_stream(normal))
+    except pikepdf.PdfError:
+        _refuse("FORM_UNSUPPORTED_FIELD", "The saved text appearance cannot be parsed.")
+    if any(str(inst.operator) not in _SAFE_AP_OPS for inst in instructions):
+        _refuse("FORM_UNSUPPORTED_FIELD", "The saved text appearance has dynamic content.")
+    shows = [i for i, inst in enumerate(instructions) if str(inst.operator) == "Tj"]
+    fonts = [inst for inst in instructions if str(inst.operator) == "Tf"]
+    matrices = [inst for inst in instructions if str(inst.operator) == "Tm"]
+    current = _ascii(item["value"])
+    if not shows and current == "":
+        return _blank_text_ap(item, normal, instructions, resources, bbox, new_value)
+    if len(shows) != 1 or len(fonts) != 1 or len(matrices) != 1 or \
+            sum(str(inst.operator) == "BT" for inst in instructions) != 1 or \
+            sum(str(inst.operator) == "ET" for inst in instructions) != 1:
+        _refuse("FORM_UNSUPPORTED_FIELD", "Only one saved text run per field is supported.")
+    frame = _simple_ap_frame(instructions, bbox, blank=False)
+    shown = instructions[shows[0]].operands
+    if len(shown) != 1 or not isinstance(shown[0], String):
+        _refuse("FORM_UNSUPPORTED_FIELD", "The saved text value is ambiguous.")
+    try:
+        displayed = bytes(shown[0]).decode("ascii")
+    except UnicodeDecodeError:
+        _refuse("FORM_UNSUPPORTED_FIELD", "The saved text value uses unsupported characters.")
+    if displayed != current:
+        _refuse("FORM_UNSUPPORTED_FIELD", "The field value and saved appearance disagree.")
+    font_op = fonts[0].operands
+    matrix_op = matrices[0].operands
+    if len(font_op) != 2 or not isinstance(font_op[0], Name) or len(matrix_op) != 6:
+        _refuse("FORM_UNSUPPORTED_FIELD", "The saved text appearance is ambiguous.")
+    font_resources = resources.get(Name("/Font"))
+    font = font_resources.get(font_op[0]) if isinstance(font_resources, Dictionary) else None
+    face, vector = _font_vector(font)
+    check = new_value if new_value is not None else current
+    if any(vector[ord(c)] != _fontdata.WinAnsiEncoding[ord(c)] for c in check):
+        _refuse("FORM_UNSUPPORTED_FIELD", "The saved font does not map text to standard visible glyphs.")
+    try:
+        size = float(font_op[1])
+        tm = [float(value) for value in matrix_op]
+    except (TypeError, ValueError, OverflowError):
+        _refuse("FORM_UNSUPPORTED_FIELD", "The saved text placement is invalid.")
+    if tm[:4] != [1, 0, 0, 1]:
+        _refuse("FORM_UNSUPPORTED_FIELD", "Transformed or scaled text is not supported.")
+    _fits_text(check, face, size, tm[4], tm[5], frame)
+    max_len = item["attributes"]["/MaxLen"]
+    if max_len is not None and (type(max_len) is not int or len(check) > max_len or max_len < 0):
+        _refuse("FORM_INVALID_VALUE", "The text exceeds this field's length limit.")
+    if new_value is None:
+        return normal, instructions
+    instructions[shows[0]] = ContentStreamInstruction([String(new_value.encode("ascii"))], Operator("Tj"))
+    return normal, instructions
+
+
+def _checkbox_ap(item):
+    widget = item["widget"]
+    ap = widget.get(Name("/AP"))
+    if not isinstance(ap, Dictionary) or "/N" not in ap or \
+            not set(ap).issubset({"/N", "/R", "/D"}) or Name("/OC") in ap:
+        _refuse("FORM_UNSUPPORTED_FIELD", "Only saved checkbox appearance states are supported.")
+    normal = ap.get(Name("/N"))
+    if not isinstance(normal, Dictionary) or len(normal) != 2 or Name("/Off") not in normal:
+        _refuse("FORM_UNSUPPORTED_FIELD", "The checkbox has ambiguous saved appearance states.")
+    on_name = next((state for state in normal if state != "/Off"), None)
+    on = Name(on_name) if isinstance(on_name, str) and on_name.startswith("/") else None
+    if on is None:
+        _refuse("FORM_UNSUPPORTED_FIELD", "The checkbox has no usable saved appearance states.")
+    for mode in ap:
+        states = ap[Name(mode)]
+        if not isinstance(states, Dictionary) or set(states) != {"/Off", str(on)}:
+            _refuse("FORM_UNSUPPORTED_FIELD", "The checkbox has ambiguous saved appearance states.")
+        for state in states:
+            stream = states[Name(state)]
+            if not isinstance(stream, Stream) or any(key in stream for key in
+                    (Name("/OC"), Name("/Group"), Name("/SMask"))):
+                _refuse("FORM_UNSUPPORTED_FIELD", "The checkbox has unsupported appearance streams.")
+    value, appearance = item["field"].get(Name("/V")), widget.get(Name("/AS"))
+    if value not in (Name("/Off"), on) or appearance != value:
+        _refuse("FORM_UNSUPPORTED_FIELD", "The checkbox value and appearance disagree.")
+    return on
+
+
+def _values(fields: list[dict]) -> None:
+    # Called only after the entire document's protected-field preflight. No
+    # value from a hidden/password/file/signature widget crosses this boundary.
+    for item in fields:
+        if item["kind"] == "text":
+            value = item["field"].get(Name("/V"), String(""))
+            if not isinstance(value, String):
+                _refuse("FORM_UNSUPPORTED_FIELD", "A text field has an unsupported saved value.")
+            item["value"] = _ascii(str(value))
+            _text_ap(item)
+        else:
+            on = _checkbox_ap(item)
+            item["on_state"] = on
+            item["value"] = item["field"][Name("/V")] == on
+
+
+def _public(item: dict) -> dict:
+    return {key: item[key] for key in ("id", "label", "kind", "value", "rect")}
+
+
+def _page(command: dict, count: int) -> int:
+    index = command.get("page_index")
+    if type(index) is not int or not 0 <= index < count:
+        _refuse("FORM_UNSUPPORTED_FIELD", "Choose an existing zero-based PDF page index.")
+    return index
+
+
+def _render(data: bytes, index: int):
+    with pdfium.PdfDocument(data) as doc:
+        doc.init_forms()
+        page = doc[index]
+        width, height = page.get_size()
+        if not all(math.isfinite(v) and v > 0 for v in (width, height)):
+            _refuse("FORM_RENDER_MISMATCH", "The form page has invalid rendered geometry.")
+        scale = min(2.0, 1200 / max(width, height))
+        bitmap = page.render(scale=scale, draw_annots=True)
+        try:
+            return bitmap.to_pil().convert("RGB")
+        finally:
+            bitmap.close()
+
+
+def _png(image, rect: list[float] | None = None) -> str:
+    if rect is not None:
+        x, y, w, h = rect
+        border = 5
+        box = (max(0, math.floor(x * image.width) - border),
+               max(0, math.floor(y * image.height) - border),
+               min(image.width, math.ceil((x+w) * image.width) + border),
+               min(image.height, math.ceil((y+h) * image.height) + border))
+        image = image.crop(box)
+    output = BytesIO()
+    image.save(output, format="PNG", optimize=True)
+    if output.tell() > MAX_IMAGE_BYTES:
+        _refuse("FORM_RENDER_MISMATCH", "A form preview exceeds the safe image limit.")
+    return base64.b64encode(output.getvalue()).decode("ascii")
+
+
+def form_fields(command: dict) -> dict:
+    data, digest = _snapshot(command.get("path"))
+    with _open(data) as pdf:
+        fields = _fields(pdf, digest)
+        _values(fields)
+        index = _page(command, len(pdf.pages))
+        visible = [_public(item) for item in fields if item["page_index"] == index]
+        result = {"source_sha256": digest, "page_count": len(pdf.pages), "page_index": index,
+                  "fields": visible, "field_count": len(visible)}
+    if command.get("include_page_image") is True:
+        result["page_png"] = _png(_render(data, index))
+    return result
+
+
+def _choose(command: dict, fields: list[dict], page_index: int):
+    ident = command.get("field_id")
+    if not isinstance(ident, str) or len(ident) != 32:
+        _refuse("FORM_UNSUPPORTED_FIELD", "Select a current form field id.")
+    matches = [item for item in fields if item["id"] == ident and item["page_index"] == page_index]
+    if len(matches) != 1:
+        _refuse("FORM_UNSUPPORTED_FIELD", "The selected form field changed. List fields again.")
+    item = matches[0]
+    wanted = command.get("value")
+    if item["kind"] == "text":
+        wanted = _ascii(wanted)
+        _text_ap(item, wanted)
+    elif type(wanted) is not bool:
+        _refuse("FORM_INVALID_VALUE", "A checkbox requires a true or false value.")
+    if wanted == item["value"]:
+        _refuse("FORM_INVALID_VALUE", "The form field already has that value.")
+    return item, wanted
+
+
+def _apply_to_pdf(pdf, item: dict, wanted) -> None:
+    field, widget = item["field"], item["widget"]
+    if item["kind"] == "checkbox":
+        state = item["on_state"] if wanted else Name("/Off")
+        field[Name("/V")] = state
+        widget[Name("/AS")] = state
+        return
+    normal, instructions = _text_ap(item, wanted)
+    revised = pdf.make_stream(pikepdf.unparse_content_stream(instructions))
+    for key in (Name("/Type"), Name("/Subtype"), Name("/BBox"), Name("/Matrix"),
+                Name("/Resources"), Name("/FormType")):
+        if key in normal:
+            revised[key] = normal[key]
+    appearances = Dictionary(widget[Name("/AP")])
+    appearances[Name("/N")] = revised
+    widget[Name("/AP")] = appearances
+    field[Name("/V")] = String(wanted)
+
+
+def _page_content(page) -> tuple[bytes, ...]:
+    contents = page.obj.get(Name("/Contents"))
+    if contents is None:
+        return ()
+    if isinstance(contents, Stream):
+        return (contents.read_bytes(),)
+    if isinstance(contents, Array) and all(isinstance(part, Stream) for part in contents):
+        return tuple(part.read_bytes() for part in contents)
+    _refuse("FORM_UNSUPPORTED_FIELD", "The form page has unsupported content streams.")
+
+
+def _edited(command: dict, *, apply: bool) -> dict:
+    expected = _sha(command.get("source_sha256"))
+    source, digest = _snapshot(command.get("path"), expected)
+    with _open(source) as pdf:
+        fields = _fields(pdf, digest)
+        _values(fields)
+        index = _page(command, len(pdf.pages))
+        item, wanted = _choose(command, fields, index)
+        before = item["value"]
+        page_geometry = [_geometry(page)[0] for page in pdf.pages]
+        page_contents = [_page_content(page) for page in pdf.pages]
+        selected_display = _geometry(pdf.pages[index])[1].display_size
+        original = {f["name"]: (f["value"],
+                   f["widget"][Name("/AP")][Name("/N")].read_bytes() if f["kind"] == "text" else
+                   tuple((str(k), v.read_bytes()) for k, v in f["widget"][Name("/AP")][Name("/N")].items()))
+                    for f in fields}
+        _apply_to_pdf(pdf, item, wanted)
+        output = BytesIO()
+        pdf.save(output)
+        if output.tell() > MAX_SOURCE_BYTES:
+            _refuse("FORM_UNSUPPORTED_FIELD", "The filled PDF exceeds the supported file size.")
+        changed = output.getvalue()
+        count = len(pdf.pages)
+    with _open(changed) as reopened:
+        after_fields = _fields(reopened, sha256(changed).hexdigest())
+        _values(after_fields)
+        if len(after_fields) != len(original):
+            _refuse("FORM_RENDER_MISMATCH", "The saved form field tree changed.")
+        for other in after_fields:
+            if other["name"] not in original:
+                _refuse("FORM_RENDER_MISMATCH", "An unrelated field changed while saving.")
+            old_value, old_ap = original[other["name"]]
+            if other["name"] == item["name"]:
+                if other["value"] != wanted:
+                    _refuse("FORM_RENDER_MISMATCH", "The saved field value or appearance disagrees.")
+                if item["kind"] == "checkbox" and old_ap != tuple(
+                        (str(k), v.read_bytes()) for k, v in other["widget"][Name("/AP")][Name("/N")].items()):
+                    _refuse("FORM_RENDER_MISMATCH", "The checkbox appearance states changed.")
+            else:
+                current_ap = (other["widget"][Name("/AP")][Name("/N")].read_bytes() if other["kind"] == "text" else
+                              tuple((str(k), v.read_bytes()) for k, v in other["widget"][Name("/AP")][Name("/N")].items()))
+                if other["value"] != old_value or current_ap != old_ap:
+                    _refuse("FORM_RENDER_MISMATCH", "An unrelated field changed while saving.")
+        if len(reopened.pages) != count:
+            _refuse("FORM_RENDER_MISMATCH", "The saved page count changed.")
+        if ([_geometry(page)[0] for page in reopened.pages] != page_geometry or
+                [_page_content(page) for page in reopened.pages] != page_contents):
+            _refuse("FORM_RENDER_MISMATCH", "The saved page geometry or printed content changed.")
+    before_image, after_image = _render(source, index), _render(changed, index)
+    if before_image.size != after_image.size:
+        _refuse("FORM_RENDER_MISMATCH", "The rendered page geometry changed.")
+    if abs(before_image.width / before_image.height - selected_display[0] / selected_display[1]) > .01:
+        _refuse("FORM_RENDER_MISMATCH", "The rendered page aspect differs from the PDF geometry.")
+    difference = ImageChops.difference(before_image, after_image).getbbox()
+    if difference is None:
+        _refuse("FORM_RENDER_MISMATCH", "PDFium did not render the changed field appearance.")
+    x, y, w, h = item["rect"]
+    allowed = (max(0, math.floor(x * before_image.width) - 3),
+               max(0, math.floor(y * before_image.height) - 3),
+               min(before_image.width, math.ceil((x+w) * before_image.width) + 3),
+               min(before_image.height, math.ceil((y+h) * before_image.height) + 3))
+    if not (allowed[0] <= difference[0] and allowed[1] <= difference[1] and
+            difference[2] <= allowed[2] and difference[3] <= allowed[3]):
+        _refuse("FORM_RENDER_MISMATCH", "The form edit changed pixels outside its widget.")
+    preview_id = sha256(json.dumps([digest, index, item["id"], wanted], separators=(",", ":")).encode()).hexdigest()
+    if apply and command.get("preview_id") != preview_id:
+        _refuse("FORM_SOURCE_CHANGED", "The preview changed. Preview this field again.")
+    result = {"source_sha256": digest, "page_count": count, "page_index": index,
+              "field_id": item["id"], "before": before, "after": wanted, "rect": item["rect"],
+              "preview_id": preview_id}
+    if command.get("include_images", not apply) is True:
+        result["before_png"] = _png(before_image, item["rect"])
+        result["after_png"] = _png(after_image, item["rect"])
+    if apply:
+        output_path = command.get("output_path")
+        if not isinstance(output_path, str) or Path(output_path).suffix.lower() != ".pdf":
+            _refuse("FORM_INVALID_VALUE", "Choose a new PDF output filename.")
+        try:
+            result["output_path"] = publish_new_pdf(output_path, changed,
+                before_publish=lambda: _snapshot(command.get("path"), digest))
+        except FileExistsError:
+            _refuse("FORM_OUTPUT_EXISTS", "Choose a new filename; the destination already exists.")
+        result["output_sha256"] = sha256(changed).hexdigest()
+    return result
+
+
+def form_fill_preview(command: dict) -> dict:
+    return _edited(command, apply=False)
+
+
+def form_fill_apply(command: dict) -> dict:
+    return _edited(command, apply=True)

@@ -7,6 +7,7 @@ import { ReviewCenter, type ReviewTab } from './components/ReviewCenter'
 import { BinderFindPanel } from './components/BinderFindPanel'
 import { EditCopyWorkspace } from './components/EditCopyWorkspace'
 import { ComparePagesWorkspace } from './components/ComparePagesWorkspace'
+import { FormCopyWorkspace } from './components/FormCopyWorkspace'
 import { binderFindHitKey, useBinderFind, type BinderFindHit } from './useBinderFind'
 import { resolveHandoffItem } from './handoff'
 import { filingSections, recordReviewerFiling } from './review-filing'
@@ -260,6 +261,7 @@ export default function App(): React.JSX.Element {
   const [findOpen, setFindOpen] = useState(false)
   const [editCopyOpen, setEditCopyOpen] = useState(false)
   const [compareOpen, setCompareOpen] = useState(false)
+  const [formCopyOpen, setFormCopyOpen] = useState(false)
   const [findQuery, setFindQuery] = useState('')
   const [findOcr, setFindOcr] = useState(false)
   const [findFocusSeq, setFindFocusSeq] = useState(0)
@@ -907,7 +909,7 @@ export default function App(): React.JSX.Element {
   )
 
   const openFind = useCallback(() => {
-    if (!session.pages.length || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen || editCopyOpen || compareOpen) return
+    if (!session.pages.length || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen || editCopyOpen || compareOpen || formCopyOpen) return
     if (!findOpen) {
       findReturnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
       setFindTapeId(activeTape && !activeTape.footing ? activeTape.id : '')
@@ -919,18 +921,24 @@ export default function App(): React.JSX.Element {
     setTouchPagesOpen(false)
     setFindOpen(true)
     setFindFocusSeq((number) => number + 1)
-  }, [findOpen, session.pages.length, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen, editCopyOpen, compareOpen, activeTape])
+  }, [findOpen, session.pages.length, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen, editCopyOpen, compareOpen, formCopyOpen, activeTape])
 
   const openEditCopy = useCallback(() => {
-    if (editCopyOpen || compareOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+    if (editCopyOpen || compareOpen || formCopyOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
     setEditCopyOpen(true)
-  }, [editCopyOpen, compareOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
+  }, [editCopyOpen, compareOpen, formCopyOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
 
   const openCompare = useCallback(() => {
-    if (compareOpen || editCopyOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+    if (compareOpen || editCopyOpen || formCopyOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
     setTouchToolsOpen(false)
     setCompareOpen(true)
-  }, [compareOpen, editCopyOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
+  }, [compareOpen, editCopyOpen, formCopyOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
+
+  const openFormCopy = useCallback(() => {
+    if (formCopyOpen || editCopyOpen || compareOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+    setTouchToolsOpen(false)
+    setFormCopyOpen(true)
+  }, [formCopyOpen, editCopyOpen, compareOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
 
   const closeFind = useCallback(() => {
     findValidationSeq.current += 1
@@ -2852,8 +2860,14 @@ export default function App(): React.JSX.Element {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
-      if (editCopyOpen || compareOpen) return
+      if (editCopyOpen || compareOpen || formCopyOpen) return
       const shortcut = e.metaKey || e.ctrlKey
+      if (shortcut && e.shiftKey && e.key.toLowerCase() === 'u') {
+        if (initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+        e.preventDefault()
+        openFormCopy()
+        return
+      }
       if (shortcut && e.shiftKey && e.key.toLowerCase() === 'e') {
         if (initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
         e.preventDefault()
@@ -3038,6 +3052,8 @@ export default function App(): React.JSX.Element {
     editCopyOpen,
     openEditCopy,
     compareOpen,
+    formCopyOpen,
+    openFormCopy,
     findOpen,
     openFind,
     closeFind,
@@ -3390,6 +3406,7 @@ export default function App(): React.JSX.Element {
         />
         </div>
         <button type="button" className="touch-compare-menu" onClick={openCompare}>Compare pages…</button>
+        <button type="button" className="touch-form-copy-menu" onClick={openFormCopy}>Fill a PDF form…</button>
       </header>
 
       {pages.length > 0 && (
@@ -3399,6 +3416,8 @@ export default function App(): React.JSX.Element {
           <button type="button" className="edit-copy-trigger" onClick={openEditCopy}
             title={`Edit a separate PDF copy  ${MOD}⇧E`}>Edit a copy…</button>
           <button className="compare-trigger" type="button" onClick={openCompare}>Compare pages…</button>
+          <button className="form-copy-trigger" type="button" onClick={openFormCopy}
+            title={`Fill a native PDF form in a new copy  ${MOD}⇧U`}>Fill a form…</button>
           <button
             className={openReviewCount ? 'has-open' : ''}
             aria-haspopup="dialog"
@@ -3451,6 +3470,8 @@ export default function App(): React.JSX.Element {
                 onClick={openEditCopy}>Edit a copy…</button></p>
               <p className="dz-sub">Have two PDFs? <button className="link compare-empty-trigger" onClick={openCompare}>
                 Compare pages…</button></p>
+              <p className="dz-sub">Have a saved PDF form? <button className="link form-copy-empty-trigger" onClick={openFormCopy}>
+                Fill a copy…</button></p>
               {recents.length > 0 && (
                 <div className="recents">
                   <div className="recents-head">
@@ -3885,6 +3906,7 @@ export default function App(): React.JSX.Element {
         </span>
       </footer>
       {editCopyOpen && <EditCopyWorkspace onClose={() => setEditCopyOpen(false)} />}
+      {formCopyOpen && <FormCopyWorkspace onClose={() => setFormCopyOpen(false)} />}
     </div>
   )
 }
