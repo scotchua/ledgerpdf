@@ -47,6 +47,7 @@ import { authorizeBinderFindSource, findBinderBatch } from './binder-find'
 import { registerEditCopyIpc } from './edit-copy'
 import { registerExceptionWorkbookIpc } from './exception-register'
 import { registerFormCopyIpc } from './form-copy'
+import { registerDocumentPropertiesIpc } from './document-properties'
 import { registerExtractPagesIpc } from './extract-pages'
 import { registerComparePagesIpc } from './compare-pages'
 import { checkedIndexPreview, parseIndexPlan } from '../shared/bookmark-index'
@@ -956,11 +957,11 @@ function registerIpc(): void {
   registerEditCopyIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, defaultDir: defaultSaveDir, hiddenDevTest: isDev && backgroundTest })
   registerExceptionWorkbookIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, defaultDir: defaultSaveDir, hiddenDevTest: isDev && backgroundTest })
   registerFormCopyIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest })
-  registerExtractPagesIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog,
-    hiddenDevTest: isDev && backgroundTest,
-    isActiveWorkingCopy: canonical => [...openWorkingCopies.values()].some(working => {
-      try { return realpathSync(working) === canonical } catch { return false }
-    }) })
+  const isActiveWorkingCopy = (canonical: string): boolean => [...openWorkingCopies.values()].some(working => {
+    try { return realpathSync(working) === canonical } catch { return false }
+  })
+  registerExtractPagesIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest, isActiveWorkingCopy })
+  registerDocumentPropertiesIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest, isActiveWorkingCopy })
   registerComparePagesIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest })
 
   ipcMain.handle('dialog:saveBinderAs', async (_e, suggested: unknown) => {

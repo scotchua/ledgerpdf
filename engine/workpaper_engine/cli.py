@@ -64,6 +64,15 @@ def handle(command: dict) -> dict:
     if cmd == "searchable_copy_info":
         from .searchable_copy import searchable_copy_info
         return {"ok": True, "result": searchable_copy_info(command)}
+    if cmd == "document_properties_info":
+        from .document_properties_copy import document_properties_info
+        return {"ok": True, "result": document_properties_info(command)}
+    if cmd == "document_properties_preview":
+        from .document_properties_copy import document_properties_preview
+        return {"ok": True, "result": document_properties_preview(command)}
+    if cmd == "document_properties_apply":
+        from .document_properties_copy import document_properties_apply
+        return {"ok": True, "result": document_properties_apply(command)}
     if cmd in ("redaction_copy_info", "redaction_copy_preview", "redaction_copy_apply"):
         from .redaction_copy import redaction_copy
         return {"ok": True, "result": redaction_copy(command, cmd.removeprefix("redaction_copy_"))}
@@ -207,15 +216,24 @@ def main() -> int:
     # context managers in binder.py and session_store.py clean up.
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    command: dict | None = None
     try:
         command = _read_command()
         result = handle(command)
     except Exception as exc:  # noqa: BLE001 — protocol boundary
-        result = {
-            "ok": False,
-            "error": f"{type(exc).__name__}: {exc}",
-            "trace": traceback.format_exc(limit=8),
-        }
+        if isinstance(command, dict) and command.get("cmd") in {
+            "document_properties_info", "document_properties_preview", "document_properties_apply"
+        }:
+            from .document_properties_copy import DocumentPropertiesRefusal
+            result = {"ok": False,
+                      "error": str(exc) if isinstance(exc, DocumentPropertiesRefusal)
+                      else "DOC_PROPERTIES_OPERATION_REFUSED: The PDF could not be inspected or copied."}
+        else:
+            result = {
+                "ok": False,
+                "error": f"{type(exc).__name__}: {exc}",
+                "trace": traceback.format_exc(limit=8),
+            }
     _write_result(result)
     return 0 if result.get("ok") else 1
 

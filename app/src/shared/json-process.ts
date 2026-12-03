@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'
+import { documentPropertiesErrorCode } from './document-properties'
 
 export function restrictedProcessEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {}
@@ -36,8 +37,10 @@ export function runJsonCommand<T extends { ok: boolean; error?: string }>(option
   timeoutMs?: number
   maxOutputBytes?: number
 }): Promise<T> {
-  const timeoutMs = options.timeoutMs ?? 5 * 60_000
-  const maxOutputBytes = options.maxOutputBytes ?? 16 * 1024 * 1024
+  const properties = typeof options.command === 'object' && options.command !== null && 'cmd' in options.command &&
+    ['document_properties_info', 'document_properties_preview', 'document_properties_apply'].includes(String(options.command.cmd))
+  const timeoutMs = options.timeoutMs ?? (properties ? 60_000 : 5 * 60_000)
+  const maxOutputBytes = options.maxOutputBytes ?? (properties ? 64 * 1024 : 16 * 1024 * 1024)
 
   return new Promise((resolve) => {
     const child = spawn(options.executable, options.args, {
@@ -56,7 +59,7 @@ export function runJsonCommand<T extends { ok: boolean; error?: string }>(option
       clearTimeout(timer)
       resolve(value)
     }
-    const fail = (error: string): void => finish({ ok: false, error } as T)
+    const fail = (error: string): void => finish({ ok: false, error: properties ? documentPropertiesErrorCode(error) : error } as T)
     const capture = (kind: 'out' | 'err', data: Buffer): void => {
       outputBytes += data.length
       if (outputBytes > maxOutputBytes) {
@@ -64,7 +67,7 @@ export function runJsonCommand<T extends { ok: boolean; error?: string }>(option
         return fail(`engine output exceeded ${Math.round(maxOutputBytes / 1024 / 1024)} MB`)
       }
       if (kind === 'out') out += data.toString('utf8')
-      else err += data.toString('utf8')
+      else if (!properties) err += data.toString('utf8')
     }
 
     const timer = setTimeout(() => {
@@ -78,7 +81,12 @@ export function runJsonCommand<T extends { ok: boolean; error?: string }>(option
     child.on('close', () => {
       if (settled) return
       try {
-        const parsed = JSON.parse(out.trim()) as T & { warnings?: string }
+        const parsed = JSON.parse(out.trim()) as T & { warnings?: string; result?: unknown }
+        if (properties) {
+          if (parsed.ok === true) finish({ ok: true, result: parsed.result } as unknown as T)
+          else fail(typeof parsed.error === 'string' ? parsed.error : '')
+          return
+        }
         // stderr used to be read only when stdout failed to parse, so a
         // dependency's loud, correct warning about data loss (pikepdf's
         // PageCopyWarning on dropped form fields) reached nobody for as long

@@ -1430,6 +1430,16 @@ Note this does not change the *product's* local-only claim: the app still has no
 telemetry and reaches no network. What leaves the machine is whatever the agent
 you point at it chooses to send to its own model.
 
+## Correct a PDF title or language
+
+Choose **PDF title/language…** in the desktop file tools or **Edit PDF title/language…** in the touch Tools menu. Select a saved PDF and choose the properties to change. **Preview changes** shows the current and proposed values. **Save edited copy…** creates a new file at an unused filename. The original PDF and the open binder stay as they were.
+
+The editor updates the document-information title and the catalog default language. The viewer preference for displaying a document title carries over. Language entries accept a two- or three-letter lowercase language code, an optional title-case script, and an optional uppercase region or three-digit region, such as `fr`, `en-US`, or `zh-Hant-TW`. The editor checks this format. It does not determine the language of the page contents.
+
+This first version supports ordinary standalone PDFs. It refuses documents with XMP metadata, protection, signatures, editable binder records, forms, outlines, linearization or an incremental revision history. The copy is a full PDF rewrite. LedgerPDF checks the saved properties, page contents and geometry before publication.
+
+The standalone agent workflow uses `inspect_document_properties_for_copy`, `preview_document_properties_copy`, and `save_document_properties_copy`. Inspection returns the revision and property-presence flags. The preview returns the names of changed fields and a single-use review ID. Saving requires that ID in the same process, the same source revision, and a new destination in an approved folder.
+
 ## Viewer conformance
 
 Every annotation this tool writes is a **hand-authored appearance stream**. That
