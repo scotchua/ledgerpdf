@@ -9,6 +9,7 @@ import { EditCopyWorkspace } from './components/EditCopyWorkspace'
 import { ComparePagesWorkspace } from './components/ComparePagesWorkspace'
 import { FormCopyWorkspace } from './components/FormCopyWorkspace'
 import { ExtractPagesWorkspace } from './components/ExtractPagesWorkspace'
+import { RedactionCopyWorkspace } from './components/RedactionCopyWorkspace'
 import { binderFindHitKey, useBinderFind, type BinderFindHit } from './useBinderFind'
 import { resolveHandoffItem } from './handoff'
 import { filingSections, recordReviewerFiling } from './review-filing'
@@ -265,7 +266,7 @@ export default function App(): React.JSX.Element {
   const [compareOpen, setCompareOpen] = useState(false)
   const [formCopyOpen, setFormCopyOpen] = useState(false)
   const [extractOpen, setExtractOpen] = useState(false)
-  const [extractMode, setExtractMode] = useState<'extract' | 'crop' | 'searchable'>('extract')
+  const [extractMode, setExtractMode] = useState<'extract' | 'crop' | 'searchable' | 'redact'>('extract')
   const [grandTotalOpen, setGrandTotalOpen] = useState(false)
   const [findQuery, setFindQuery] = useState('')
   const [findOcr, setFindOcr] = useState(false)
@@ -945,7 +946,7 @@ export default function App(): React.JSX.Element {
     setFormCopyOpen(true)
   }, [formCopyOpen, editCopyOpen, compareOpen, extractOpen, grandTotalOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
 
-  const openExtract = useCallback((mode: 'extract' | 'crop' | 'searchable' = 'extract') => {
+  const openExtract = useCallback((mode: 'extract' | 'crop' | 'searchable' | 'redact' = 'extract') => {
     if (extractOpen || grandTotalOpen || formCopyOpen || editCopyOpen || compareOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
     setTouchToolsOpen(false)
     setExtractMode(mode)
@@ -3429,6 +3430,7 @@ export default function App(): React.JSX.Element {
         <button type="button" className="touch-form-copy-menu" onClick={openFormCopy}>Fill a PDF form…</button>
         <button type="button" className="touch-extract-pages-menu" onClick={() => openExtract('extract')}>Extract / crop…</button>
         <button type="button" className="touch-searchable-copy-menu" onClick={() => openExtract('searchable')}>Make searchable copy…</button>
+        <button type="button" className="touch-redact-menu" onClick={() => openExtract('redact')}>Redact a copy…</button>
         <button type="button" className="touch-grand-total-menu" onClick={openGrandTotal}
           disabled={!session.tapes?.length}>Grand total…</button>
       </header>
@@ -3446,6 +3448,7 @@ export default function App(): React.JSX.Element {
             title="Extract pages or crop one page into a new PDF">Extract / crop…</button>
           <button className="searchable-copy-trigger" type="button" onClick={() => openExtract('searchable')}
             title="Make one scanned PDF page searchable in a new copy">OCR copy…</button>
+          <button className="redaction-copy-trigger" type="button" onClick={() => openExtract('redact')}>Redact a copy…</button>
           <button
             className={openReviewCount ? 'has-open' : ''}
             aria-haspopup="dialog"
@@ -3495,7 +3498,8 @@ export default function App(): React.JSX.Element {
                 leaves this machine
               </p>
               <p className="dz-sub">Already have a saved PDF? <button className="link edit-copy-empty-trigger"
-                onClick={openEditCopy}>Edit a copy…</button></p>
+                onClick={openEditCopy}>Edit a copy…</button> · <button className="link redaction-copy-empty-trigger"
+                onClick={() => openExtract('redact')}>Redact a copy…</button></p>
               <p className="dz-sub">Have two PDFs? <button className="link compare-empty-trigger" onClick={openCompare}>
                 Compare pages…</button></p>
               <p className="dz-sub">Have a saved PDF form? <button className="link form-copy-empty-trigger" onClick={openFormCopy}>
@@ -3941,7 +3945,9 @@ export default function App(): React.JSX.Element {
       </footer>
       {editCopyOpen && <EditCopyWorkspace onClose={() => setEditCopyOpen(false)} />}
       {formCopyOpen && <FormCopyWorkspace onClose={() => setFormCopyOpen(false)} />}
-      {extractOpen && <ExtractPagesWorkspace initialMode={extractMode} onClose={() => setExtractOpen(false)} />}
+      {extractOpen && (extractMode === 'redact'
+        ? <RedactionCopyWorkspace onClose={() => setExtractOpen(false)} />
+        : <ExtractPagesWorkspace initialMode={extractMode} onClose={() => setExtractOpen(false)} />)}
       {grandTotalOpen && <TapeGrandTotal session={session} unplacedBuffer={activeTape ? tapeBuffer : ''}
         onClose={() => setGrandTotalOpen(false)} />}
     </div>

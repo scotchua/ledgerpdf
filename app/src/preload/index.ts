@@ -9,6 +9,7 @@ import type { FormCopyChange, FormCopyFields, FormCopyPreview, FormCopySaved, Fo
 import type { ExtractPlan, ExtractPreview, ExtractSaved, ExtractSelection } from '../shared/extract-pages'
 import type { CropPageInfo, CropPagePlan, CropPagePreview } from '../shared/crop-page'
 import type { SearchableCopyBackend, SearchableCopyPreview } from '../shared/searchable-copy'
+import type { RedactionCopyInfo, RedactionCopyPreview } from '../shared/redaction-copy'
 import type { CompareSide, CompareSelection, ComparePageRequest, ComparePageResult } from '../shared/compare-pages'
 
 /**
@@ -81,7 +82,7 @@ const api = {
   formCopyBatchSave: (sourceId: string, plan: FormBatchPlan, previewId: string): Promise<FormCopySaved | null> =>
     ipcRenderer.invoke('formCopy:batchSave', sourceId, plan, previewId),
 
-  extractPagesOpen: (mode?: 'extract' | 'crop' | 'searchable'): Promise<ExtractSelection | null> => ipcRenderer.invoke('extractPages:open', mode),
+  extractPagesOpen: (mode?: 'extract' | 'crop' | 'searchable' | 'redact'): Promise<ExtractSelection | null> => ipcRenderer.invoke('extractPages:open', mode),
   extractPagesClose: (sourceId: string): Promise<void> => ipcRenderer.invoke('extractPages:close', sourceId),
   extractPagesInvalidate: (sourceId: string): Promise<void> => ipcRenderer.invoke('extractPages:invalidate', sourceId),
   extractPagesPreview: (sourceId: string, plan: ExtractPlan): Promise<ExtractPreview> =>
@@ -99,6 +100,12 @@ const api = {
     ipcRenderer.invoke('searchableCopy:preview', sourceId, pageIndex, backend),
   searchableCopySave: (sourceId: string, pageIndex: number, previewId: string): Promise<ExtractSaved | null> =>
     ipcRenderer.invoke('searchableCopy:save', sourceId, pageIndex, previewId),
+  redactionPage: (sourceId: string, pageIndex: number): Promise<RedactionCopyInfo> =>
+    ipcRenderer.invoke('redactionCopy:page', sourceId, pageIndex),
+  redactionPreview: (sourceId: string, pageIndex: number, rect: RedactionCopyPreview['rect']): Promise<RedactionCopyPreview> =>
+    ipcRenderer.invoke('redactionCopy:preview', sourceId, pageIndex, rect),
+  redactionSave: (sourceId: string, previewId: string): Promise<ExtractSaved | null> =>
+    ipcRenderer.invoke('redactionCopy:save', sourceId, previewId),
 
   chooseBinderOutput: (suggested: string): Promise<string | null> =>
     ipcRenderer.invoke('dialog:saveBinderAs', suggested),

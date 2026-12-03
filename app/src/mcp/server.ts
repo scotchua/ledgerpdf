@@ -61,7 +61,8 @@ import { formApplySchema, formBatchApplySchema, formBatchChangesSchema,
   publicFormFields, publicFormPreview, safeFormError } from './form-copy'
 import { assertLiveEndpointUnchanged, assertNoActiveLiveEndpoint,
   cleanupEditCopyStage, createEditCopyStage, publishEditCopyStage,
-  sha256FileSync } from './edit-copy-file'
+  isEditCopyStagePath, sha256FileSync } from './edit-copy-file'
+import { redactionOutputByteLimit } from '../shared/redaction-copy'
 import { compareInfoSchema, comparePageNumberSchema, comparePagesSchema,
   compareShaSchema, publicComparison, safeCompareError } from './compare-pages'
 import { EXTRACT_MAX_SELECTED_PAGES, EXTRACT_MAX_SOURCE_PAGES, extractApplySchema,
@@ -73,6 +74,10 @@ import { searchableCopyBackendSchema, searchableCopyApplySchema,
 import { publicSearchableApply, publicSearchableInfo, publicSearchablePreview,
   safeSearchableCopyError, searchableCopyPageNumberSchema,
   searchableCopyPreviewIdSchema, searchableCopyShaSchema } from './searchable-copy'
+import { redactionCopyApplySchema, redactionCopyInfoSchema, redactionCopyPreviewSchema,
+  redactionCopyPageNumberSchema, redactionCopyPreviewIdSchema, redactionCopyRectSchema,
+  redactionCopyShaSchema, publicRedactionApply, publicRedactionInfo,
+  publicRedactionPreview, safeRedactionCopyError } from './redaction-copy'
 import { grandTotal } from '../renderer/src/tape-grand-total'
 import { matchingWords, readTextWindow, type BinderFindWord, type BinderFindWirePage } from '../shared/binder-find'
 import { besideText } from './mark-position'
@@ -366,6 +371,8 @@ function resolveSource(p: string): string {
 
 function resolveEditCopyPdf(p: string, purpose: string): string {
   const source = resolveAllowedPath(p, { mustExist: true, purpose })
+  if (isEditCopyStagePath(p) || isEditCopyStagePath(source))
+    throw new Error('Private PDF preparation files cannot be selected.')
   if (!/\.pdf$/i.test(source) || !statSync(source).isFile()) {
     throw new Error(`${purpose} requires an existing regular PDF file`)
   }
@@ -1431,6 +1438,162 @@ registerTool(
       return text(JSON.stringify(editCopySuccess(publicResult, cleaned), null, 2))
     } catch (error) {
       return fail(searchableCopyFailure(error) +
+        (cleaned ? '' : ' Private temporary copy cleanup was incomplete.'))
+    }
+  }
+)
+
+const redactionLiveRefusal =
+  'REDACTION_OPERATION_REFUSED: Redaction-copy apply is unavailable during live access.'
+const redactionFailure = (error: unknown): string => {
+  const message = typeof error === 'string' ? error : error instanceof Error ? error.message : ''
+  if (message === redactionLiveRefusal) return redactionLiveRefusal
+  if (message.startsWith('Refusing to overwrite an existing destination')) {
+    return 'REDACTION_OUTPUT_EXISTS'
+  }
+  return safeRedactionCopyError(error)
+}
+const redactionSourceSize = (size: number): void => {
+  if (!Number.isSafeInteger(size) || size < 0 || size > 128 * 1024 * 1024) {
+    throw new Error('REDACTION_UNSUPPORTED_PDF')
+  }
+}
+const sameRedactionRect = (a: [number, number, number, number],
+  b: [number, number, number, number]): boolean => a.every((value, index) => value === b[index])
+
+registerTool(
+  'redaction_copy_info',
+  {
+    title: 'Inspect an image-only redaction copy',
+    description: 'Read the source SHA-256, physical page count, logical labels, and fixed 144 DPI raster scale of an approved regular PDF. Optionally inspect one 1-based page with its pinned SHA-256 for pixel dimensions. This proposed copy turns every page into image-only ink, losing native text/search/accessibility and annotations. No original or binder changes.',
+    inputSchema: {
+      path: editCopyPathSchema.describe('Existing regular PDF in an approved folder'),
+      pageNumber: redactionCopyPageNumberSchema.optional(),
+      sourceSha256: redactionCopyShaSchema.optional()
+    }
+  },
+  async ({ path: requested, pageNumber, sourceSha256 }) => {
+    try {
+      if ((pageNumber === undefined) !== (sourceSha256 === undefined)) {
+        return fail('REDACTION_OPERATION_REFUSED')
+      }
+      const source = resolveEditCopyPdf(requested, 'inspecting a PDF for redaction copy')
+      const info = statSync(source)
+      redactionSourceSize(info.size)
+      const digest = sha256FileSync(source)
+      if (sourceSha256 && sourceSha256.toLowerCase() !== digest) {
+        return fail('REDACTION_SOURCE_CHANGED')
+      }
+      const res = await runEngine({ cmd: 'redaction_copy_info', path: source,
+        ...(pageNumber ? { page_index: pageNumber - 1, source_sha256: digest,
+          include_images: false } : {}) })
+      if (!res.ok) return fail(safeRedactionCopyError(res.error))
+      const parsed = redactionCopyInfoSchema.parse(res.result)
+      if (parsed.source_sha256 !== digest ||
+          parsed.page_index !== (pageNumber === undefined ? undefined : pageNumber - 1) ||
+          resolveEditCopyPdf(requested, 'inspecting a PDF for redaction copy') !== source ||
+          !sameEditCopyFile(source, info.dev, info.ino) || sha256FileSync(source) !== digest) {
+        return fail('REDACTION_SOURCE_CHANGED')
+      }
+      return text(JSON.stringify({ ok: true, result: publicRedactionInfo(parsed) }, null, 2))
+    } catch (error) {
+      return fail(redactionFailure(error))
+    }
+  }
+)
+
+registerTool(
+  'redaction_copy_preview',
+  {
+    title: 'Preview one masked PDF rectangle',
+    description: 'Preview one normalized [left,top,right,bottom] rectangle on a 1-based physical page of an approved PDF, pinned to its source SHA-256. Returns the exact outward pixel mask and preview ID, without image bytes. Applying will make every page image-only: native text/search/accessibility and annotations are lost. No original or binder changes.',
+    inputSchema: {
+      path: editCopyPathSchema,
+      pageNumber: redactionCopyPageNumberSchema,
+      sourceSha256: redactionCopyShaSchema,
+      rect: redactionCopyRectSchema
+    }
+  },
+  async ({ path: requested, pageNumber, sourceSha256, rect }) => {
+    try {
+      const source = resolveEditCopyPdf(requested, 'previewing a PDF redaction copy')
+      const info = statSync(source)
+      redactionSourceSize(info.size)
+      const digest = sourceSha256.toLowerCase()
+      if (sha256FileSync(source) !== digest) return fail('REDACTION_SOURCE_CHANGED')
+      const res = await runEngine({ cmd: 'redaction_copy_preview', path: source,
+        source_sha256: digest, page_index: pageNumber - 1, rect, include_images: false })
+      if (!res.ok) return fail(safeRedactionCopyError(res.error))
+      const parsed = redactionCopyPreviewSchema.parse(res.result)
+      if (parsed.source_sha256 !== digest || parsed.page_index !== pageNumber - 1 ||
+          !sameRedactionRect(parsed.rect, rect) ||
+          resolveEditCopyPdf(requested, 'previewing a PDF redaction copy') !== source ||
+          !sameEditCopyFile(source, info.dev, info.ino) || sha256FileSync(source) !== digest) {
+        return fail('REDACTION_SOURCE_CHANGED')
+      }
+      return text(JSON.stringify({ ok: true, result: publicRedactionPreview(parsed) }, null, 2))
+    } catch (error) {
+      return fail(redactionFailure(error))
+    }
+  }
+)
+
+registerTool(
+  'redaction_copy_apply',
+  {
+    title: 'Create a new image-only PDF with one masked rectangle',
+    description: 'Create a new absent PDF from the exact pinned preview. One rectangle on one 1-based physical page is masked; EVERY output page is image-only and loses native text/search/accessibility and annotations. Requires approved source and destination folders, source SHA-256 and preview ID. The source and working binder remain unchanged. Unavailable during live access. The agent tool is not human approval to release this copy.',
+    inputSchema: {
+      path: editCopyPathSchema,
+      pageNumber: redactionCopyPageNumberSchema,
+      sourceSha256: redactionCopyShaSchema,
+      rect: redactionCopyRectSchema,
+      previewId: redactionCopyPreviewIdSchema,
+      output: editCopyPathSchema
+    }
+  },
+  async ({ path: requested, pageNumber, sourceSha256, rect, previewId, output }) => {
+    if (owner) return fail(redactionLiveRefusal)
+    let cleaned = true
+    try {
+      const source = resolveEditCopyPdf(requested, 'reading a PDF for redaction copy')
+      const destination = resolveNewEditCopyPdf(output, source)
+      const info = statSync(source)
+      redactionSourceSize(info.size)
+      const digest = sourceSha256.toLowerCase()
+      if (sha256FileSync(source) !== digest) return fail('REDACTION_SOURCE_CHANGED')
+      await assertNoActiveLiveEndpoint()
+      const stage = createEditCopyStage(destination)
+      let publicResult: unknown
+      try {
+        const res = await runEngine({ cmd: 'redaction_copy_apply', path: source,
+          source_sha256: digest, page_index: pageNumber - 1, rect,
+          preview_id: previewId, output_path: stage.file, include_images: false })
+        if (!res.ok) throw new Error(safeRedactionCopyError(res.error))
+        const prepared = redactionCopyApplySchema.parse(res.result)
+        if (prepared.output_path !== stage.file || prepared.source_sha256 !== digest ||
+            prepared.page_index !== pageNumber - 1 || prepared.preview_id !== previewId ||
+            !sameRedactionRect(prepared.rect, rect)) {
+          throw new Error('REDACTION_VERIFY_FAILED')
+        }
+        publicResult = publicRedactionApply({ ...prepared, output_path: destination })
+        const liveSnapshot = await assertNoActiveLiveEndpoint()
+        publishEditCopyStage(stage, destination, prepared.output_sha256, () => {
+          if (owner) throw new Error(redactionLiveRefusal)
+          if (resolveEditCopyPdf(requested, 'reading a PDF for redaction copy') !== source ||
+              !sameEditCopyFile(source, info.dev, info.ino) || sha256FileSync(source) !== digest ||
+              resolveNewEditCopyPdf(output, source) !== destination) {
+            throw new Error('REDACTION_SOURCE_CHANGED')
+          }
+          assertLiveEndpointUnchanged(liveSnapshot)
+          if (owner) throw new Error(redactionLiveRefusal)
+        }, redactionOutputByteLimit)
+      } finally {
+        cleaned = cleanupEditCopyStage(stage)
+      }
+      return text(JSON.stringify(editCopySuccess(publicResult, cleaned), null, 2))
+    } catch (error) {
+      return fail(redactionFailure(error) +
         (cleaned ? '' : ' Private temporary copy cleanup was incomplete.'))
     }
   }
