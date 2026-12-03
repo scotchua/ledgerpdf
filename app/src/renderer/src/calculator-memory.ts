@@ -89,7 +89,7 @@ export function calculatorMemoryDecimal(session: Session): string | null {
   return decimalFromCents(cents)
 }
 
-function decimalFromCents(cents: number): string {
+export function decimalFromCents(cents: number): string {
   const abs = cents < 0 ? -BigInt(cents) : BigInt(cents)
   return `${cents < 0 ? '-' : ''}${abs / 100n}.${String(abs % 100n).padStart(2, '0')}`
 }

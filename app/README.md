@@ -898,6 +898,17 @@ register contains zero. Clear the register and save to use format 8 again
 for a text-only binder or format 9 for a binder with graphic stamps.
 Flattened recipient PDFs omit calculator memory.
 
+Choose **Grand total** on the 10-key calculator to sum up to 100 placed tapes.
+Select each tape you want to include. The result lists its contribution,
+physical page, binder page label and any saved open findings. The current
+difference compares today's tape result to its recorded footing target. An
+earlier finding stays visible even if the tape moves or the difference becomes
+zero. Amounts still in the keypad input are outside the selection.
+
+Agents can use `binder_tape_grand_total` with the stable tape IDs in the order
+they want to inspect. The decimal string preserves the signed total in cents.
+This calculation reads the binder without adding a journal entry.
+
 The tape is an adding-machine grid, the format a preparer recognises:
 
 ```

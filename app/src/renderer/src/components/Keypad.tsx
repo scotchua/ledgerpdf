@@ -89,6 +89,7 @@ export function Keypad({
   pendingOp,
   onKey,
   onMemory,
+  onGrandTotal,
   onEditEntry,
   onRemoveEntry,
   onClose,
@@ -106,6 +107,7 @@ export function Keypad({
   pendingOp: TapeOp
   onKey: (key: string) => void
   onMemory: (action: 'add' | 'subtract' | 'recall' | 'clear') => string
+  onGrandTotal: () => void
   onEditEntry: (index: number, patch: Partial<TapeEntry>) => void
   onRemoveEntry: (index: number) => void
   onClose: () => void
@@ -330,6 +332,8 @@ export function Keypad({
             onClick={(event) => { if (event.nativeEvent.isTrusted) void copyTape('total') }}>Copy total</button>
           <button type="button" aria-describedby={locked ? 'kp-copy-context' : undefined}
             onClick={(event) => { if (event.nativeEvent.isTrusted) void copyTape('rows') }}>Copy rows</button>
+          <button type="button" className="kp-grand-total" onClick={onGrandTotal}
+            title="Select saved tapes for a read-only grand total">Grand total…</button>
         </div>
         {locked && <p id="kp-copy-context" className="kp-copy-context">
           Stated {formatAmount(tape.footing!.expectedCents / 100)} · tolerance {formatAmount(tape.footing!.toleranceCents / 100)} ·

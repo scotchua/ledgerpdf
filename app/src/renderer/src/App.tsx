@@ -15,6 +15,7 @@ import { SendOutPreflight } from './components/SendOutPreflight'
 import { MarkInspector } from './components/MarkInspector'
 import { ShapeInspector } from './components/ShapeInspector'
 import { Keypad } from './components/Keypad'
+import { TapeGrandTotal } from './components/TapeGrandTotal'
 import { addCalculatorMemory, clearCalculatorMemory, recallCalculatorMemory,
   subtractCalculatorMemory, type CalculatorMemorySource } from './calculator-memory'
 import { FIND_TAPE_LINE_LIMIT, sourceWordContext, sourceWordPresent, verifiedFindFigure, type TapeSourceCandidate } from './printed-figures'
@@ -262,6 +263,7 @@ export default function App(): React.JSX.Element {
   const [editCopyOpen, setEditCopyOpen] = useState(false)
   const [compareOpen, setCompareOpen] = useState(false)
   const [formCopyOpen, setFormCopyOpen] = useState(false)
+  const [grandTotalOpen, setGrandTotalOpen] = useState(false)
   const [findQuery, setFindQuery] = useState('')
   const [findOcr, setFindOcr] = useState(false)
   const [findFocusSeq, setFindFocusSeq] = useState(0)
@@ -909,7 +911,7 @@ export default function App(): React.JSX.Element {
   )
 
   const openFind = useCallback(() => {
-    if (!session.pages.length || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen || editCopyOpen || compareOpen || formCopyOpen) return
+    if (!session.pages.length || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen || editCopyOpen || compareOpen || formCopyOpen || grandTotalOpen) return
     if (!findOpen) {
       findReturnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
       setFindTapeId(activeTape && !activeTape.footing ? activeTape.id : '')
@@ -921,24 +923,30 @@ export default function App(): React.JSX.Element {
     setTouchPagesOpen(false)
     setFindOpen(true)
     setFindFocusSeq((number) => number + 1)
-  }, [findOpen, session.pages.length, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen, editCopyOpen, compareOpen, formCopyOpen, activeTape])
+  }, [findOpen, session.pages.length, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen, editCopyOpen, compareOpen, formCopyOpen, grandTotalOpen, activeTape])
 
   const openEditCopy = useCallback(() => {
-    if (editCopyOpen || compareOpen || formCopyOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+    if (editCopyOpen || compareOpen || formCopyOpen || grandTotalOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
     setEditCopyOpen(true)
-  }, [editCopyOpen, compareOpen, formCopyOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
+  }, [editCopyOpen, compareOpen, formCopyOpen, grandTotalOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
 
   const openCompare = useCallback(() => {
-    if (compareOpen || editCopyOpen || formCopyOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+    if (compareOpen || editCopyOpen || formCopyOpen || grandTotalOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
     setTouchToolsOpen(false)
     setCompareOpen(true)
-  }, [compareOpen, editCopyOpen, formCopyOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
+  }, [compareOpen, editCopyOpen, formCopyOpen, grandTotalOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
 
   const openFormCopy = useCallback(() => {
-    if (formCopyOpen || editCopyOpen || compareOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+    if (formCopyOpen || editCopyOpen || compareOpen || grandTotalOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
     setTouchToolsOpen(false)
     setFormCopyOpen(true)
-  }, [formCopyOpen, editCopyOpen, compareOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
+  }, [formCopyOpen, editCopyOpen, compareOpen, grandTotalOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
+
+  const openGrandTotal = useCallback(() => {
+    if (grandTotalOpen || formCopyOpen || editCopyOpen || compareOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+    setTouchToolsOpen(false)
+    setGrandTotalOpen(true)
+  }, [grandTotalOpen, formCopyOpen, editCopyOpen, compareOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
 
   const closeFind = useCallback(() => {
     findValidationSeq.current += 1
@@ -2860,7 +2868,7 @@ export default function App(): React.JSX.Element {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
-      if (editCopyOpen || compareOpen || formCopyOpen) return
+      if (editCopyOpen || compareOpen || formCopyOpen || grandTotalOpen) return
       const shortcut = e.metaKey || e.ctrlKey
       if (shortcut && e.shiftKey && e.key.toLowerCase() === 'u') {
         if (initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
@@ -3054,6 +3062,7 @@ export default function App(): React.JSX.Element {
     compareOpen,
     formCopyOpen,
     openFormCopy,
+    grandTotalOpen,
     findOpen,
     openFind,
     closeFind,
@@ -3407,6 +3416,8 @@ export default function App(): React.JSX.Element {
         </div>
         <button type="button" className="touch-compare-menu" onClick={openCompare}>Compare pages…</button>
         <button type="button" className="touch-form-copy-menu" onClick={openFormCopy}>Fill a PDF form…</button>
+        <button type="button" className="touch-grand-total-menu" onClick={openGrandTotal}
+          disabled={!session.tapes?.length}>Grand total…</button>
       </header>
 
       {pages.length > 0 && (
@@ -3781,6 +3792,7 @@ export default function App(): React.JSX.Element {
           pendingOp={tapeOp}
           onKey={tapeKey}
           onMemory={calculatorMemoryAction}
+          onGrandTotal={openGrandTotal}
           onEditEntry={editTapeEntry}
           onRemoveEntry={removeTapeLine}
           onPickSource={pickTapeSource}
@@ -3908,6 +3920,8 @@ export default function App(): React.JSX.Element {
       </footer>
       {editCopyOpen && <EditCopyWorkspace onClose={() => setEditCopyOpen(false)} />}
       {formCopyOpen && <FormCopyWorkspace onClose={() => setFormCopyOpen(false)} />}
+      {grandTotalOpen && <TapeGrandTotal session={session} unplacedBuffer={activeTape ? tapeBuffer : ''}
+        onClose={() => setGrandTotalOpen(false)} />}
     </div>
   )
 }
