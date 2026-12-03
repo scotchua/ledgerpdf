@@ -70,6 +70,12 @@ def handle(command: dict) -> dict:
     if cmd == "edit_copy_restore":
         from .edit_copy_restore import restore_edit_copy
         return {"ok": True, "result": restore_edit_copy(command)}
+    if cmd == "compare_pdf_info":
+        from .compare_pages import compare_pdf_info
+        return {"ok": True, "result": compare_pdf_info(command)}
+    if cmd == "compare_pdf_pages":
+        from .compare_pages import compare_pdf_pages
+        return {"ok": True, "result": compare_pdf_pages(command)}
     if cmd == "cells":
         # A spreadsheet as DATA. The rendered page loses which column a figure
         # sits in, which on a trial balance is the whole meaning.

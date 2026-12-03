@@ -3795,6 +3795,75 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   .statusbar .counts { display: none; }
 }
 
+/* Read-only comparison lives outside the binder's editing canvas. */
+.touch-compare-menu { display: none; }
+@media (pointer: coarse), (max-width: 1100px) {
+  .app:has(.touch-review-nav) .toolbar .touch-compare-menu { display: inline-flex; }
+}
+.compare-backdrop {
+  position: fixed; inset: 0; z-index: 500; padding: 14px;
+  display: grid; place-items: center; background: rgb(17 30 34 / 0.55);
+}
+.compare-workspace {
+  display: flex; flex-direction: column; gap: 12px;
+  width: min(1200px, 100%); max-height: calc(100dvh - 28px);
+  overflow-y: auto; overscroll-behavior: contain;
+  padding: 16px; background: var(--surface); border: 1px solid var(--border);
+  border-radius: 8px; box-shadow: 0 20px 60px rgb(0 0 0 / 0.28);
+}
+.compare-workspace > * { flex-shrink: 0; }
+.compare-workspace h2, .compare-workspace h3, .compare-workspace p,
+.compare-workspace figure { margin: 0; }
+.compare-workspace h2 { font-size: 19px; }
+.compare-workspace h3 { font-size: 14px; }
+.compare-workspace button { min-height: 34px; }
+.compare-head, .compare-file, .compare-page-control, .compare-command, .compare-findings {
+  display: flex; align-items: center; gap: 9px;
+}
+.compare-head { justify-content: space-between; border-bottom: 1px solid var(--border); padding-bottom: 9px; }
+.compare-head p, .compare-scope, .compare-foot { color: var(--muted); }
+.compare-choices { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.compare-choices > section { display: grid; gap: 8px; min-width: 0; }
+.compare-file { flex-wrap: wrap; }
+.compare-file strong { overflow-wrap: anywhere; font-size: 13px; }
+.compare-page-control { justify-content: space-between; }
+.compare-page-control label { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+.compare-page-control input { width: 64px; text-align: center; }
+.compare-command { justify-content: space-between; border-block: 1px solid var(--border); padding-block: 8px; }
+.compare-command span { color: var(--muted); }
+.compare-primary { color: #fff; background: var(--primary); }
+.compare-error, .compare-limits { color: var(--warning); }
+.compare-result { display: grid; gap: 12px; }
+.compare-findings { flex-wrap: wrap; gap: 5px 15px; font-weight: 600; }
+.compare-images, .compare-lines { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.compare-images figure { min-width: 0; border: 1px solid var(--border); background: #f0f0ed; }
+.compare-images figcaption, .compare-diff-control figcaption {
+  padding: 5px 7px; font-size: 12px; font-weight: 600; overflow-wrap: anywhere;
+}
+.compare-images img { display: block; width: 100%; height: auto; }
+.compare-images figure > p { padding: 14px; }
+.compare-diff-control { display: grid; justify-items: start; gap: 6px; }
+.compare-diff-control figure { max-width: 100%; border: 1px solid var(--border); }
+.compare-diff-control img { display: block; max-width: 100%; max-height: 440px; object-fit: contain; }
+.compare-lines > section { min-width: 0; border-top: 1px solid var(--border); padding-top: 8px; }
+.compare-lines ul { max-height: 230px; overflow-y: auto; margin: 5px 0 0; padding-left: 20px; user-select: text; }
+.compare-lines li { overflow-wrap: anywhere; }
+.compare-lines p { margin-top: 5px; color: var(--muted); }
+.compare-foot { border-top: 1px solid var(--border); padding-top: 8px; font-size: 12px; }
+
+@media (pointer: coarse), (max-width: 820px) {
+  .compare-backdrop { padding: 0; }
+  .compare-workspace { width: 100%; max-height: 100dvh; min-height: 100dvh; border: 0; border-radius: 0; padding: 12px; }
+  .compare-workspace button, .compare-workspace input { min-height: 44px; }
+}
+@media (max-width: 820px) and (orientation: portrait) {
+  .compare-images { grid-template-columns: 1fr; }
+}
+@media (max-width: 700px) {
+  .compare-choices, .compare-images, .compare-lines { grid-template-columns: 1fr; }
+  .compare-command { align-items: stretch; flex-direction: column; }
+}
+
 /* Find keeps its result box separate from the verified tape source outline. */
 .binder-find-highlight {
   position: absolute;

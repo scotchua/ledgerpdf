@@ -41,6 +41,10 @@ tapes that show their addends, and link a figure to the page that supports it.
   The open binder and source file stay intact. When the changed page supports
   a tape, the edited binder flags its source links for review and keeps its
   outstanding exceptions open.
+- **Compare PDF pages.** Choose the earlier and later PDF and a physical page
+  from each. Inspect added and removed text lines alongside both rendered
+  pages and a visual difference image. You can match different page numbers
+  when an insertion moved a schedule. Comparison leaves both files intact.
 - **Agents work in the same binder.** Not a chat box bolted onto a GUI — an MCP
   server exposing the same model the UI drives, so an agent reads pages, finds a
   figure by name, and marks the binder you have open. Everything it does is

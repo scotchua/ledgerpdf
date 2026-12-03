@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import pikepdf
 import pypdfium2 as pdfium
+import pypdfium2.raw as pdfium_c
 
 import io
 
@@ -46,7 +47,7 @@ def _is_break(ch: str) -> bool:
     return not ch.strip()
 
 
-def _page_words(text_page, geom, limit: int) -> tuple[list[dict], bool]:
+def _page_words(text_page, geom, limit: int, *, include_angle: bool = False) -> tuple[list[dict], bool]:
     """Group pdfium's characters into words carrying normalized visual boxes."""
     words: list[dict] = []
     n = text_page.count_chars()
@@ -58,6 +59,8 @@ def _page_words(text_page, geom, limit: int) -> tuple[list[dict], bool]:
     buf: list[str] = []
     box: list[float] | None = None  # nx0, ny0, nx1, ny1 (display space)
     ubox: list[float] | None = None  # ux0, uy0, ux1, uy1 (user space)
+
+    first_index = 0
 
     def flush() -> bool:
         """Close the pending word. Returns False once the limit is reached."""
@@ -76,6 +79,7 @@ def _page_words(text_page, geom, limit: int) -> tuple[list[dict], bool]:
                         # User-space anchor, for line assembly only. Stripped
                         # before the result leaves this module.
                         "_u": ubox,
+                        **({"_angle": pdfium_c.FPDFText_GetCharAngle(text_page.raw, first_index)} if include_angle else {}),
                     }
                 )
         buf = []
@@ -105,6 +109,8 @@ def _page_words(text_page, geom, limit: int) -> tuple[list[dict], bool]:
         ubox = u if ubox is None else [
             min(ubox[0], u[0]), min(ubox[1], u[1]), max(ubox[2], u[2]), max(ubox[3], u[3])
         ]
+        if include_angle and not buf:
+            first_index = i
         buf.append(ch)
 
     truncated = not flush()

@@ -1100,7 +1100,14 @@ and `edit_copy_restore`. Creating files requires standalone folder access.
 Restoring requires the exact PDF the selected copy was edited from and a new
 destination. These files use restrictive permissions on POSIX systems.
 
-Page ids (`pg_*`) are permanent and are how every tool refers to pages, so an
+For a read-only comparison of saved PDFs, use `compare_pdf_info` on each file
+to get its revision and page count, then call `compare_pdf_pages` with both
+revisions and the two physical page numbers. Results distinguish changes in
+the native text layer, page geometry and sampled appearance. A scan with
+no native text can still be compared visually. Select **Compare pages** in
+LedgerPDF to see the two page images and a difference view.
+
+Page ids (`pg_*`) are permanent and are how binder tools refer to pages, so an
 agent reads them once from `binder_status` and they stay valid across reordering.
 
 ### What crosses the boundary

@@ -3,6 +3,7 @@ import type { StampLibrary } from '../shared/stamp-library'
 import type { GraphicAsset } from '../shared/graphic-stamps'
 import type { BinderFindBatchRequest, BinderFindBatchResult } from '../shared/binder-find'
 import type { EditCopyTargets, EditCopyEdit, EditCopyPreview, EditCopySaved } from '../shared/edit-copy'
+import type { CompareSide, CompareSelection, ComparePageRequest, ComparePageResult } from '../shared/compare-pages'
 
 /**
  * The entire surface the renderer gets. Everything is an explicit,
@@ -12,6 +13,9 @@ const api = {
   platform: process.platform,
 
   ping: () => ipcRenderer.invoke('engine:ping'),
+
+  compareChoose: (side: CompareSide): Promise<CompareSelection | null> => ipcRenderer.invoke('comparePages:choose', side),
+  comparePages: (request: ComparePageRequest): Promise<ComparePageResult> => ipcRenderer.invoke('comparePages:read', request),
 
   /** Open dialog; returns chosen paths (also authorizes them). PDFs or images. */
   openPdfs: (): Promise<string[]> => ipcRenderer.invoke('dialog:openPdfs'),

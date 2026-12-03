@@ -138,6 +138,13 @@ replacement text, the actor, and the source revision. Treat the edited PDF
 as containing both values when sharing it. An editable binder save retains
 that record. A flattened binder export omits the edit record.
 
+An authorized agent can compare two pages from saved PDFs in approved folders.
+The comparison returns revision hashes, page numbers, changes in native text
+lines, and regions where the sampled page images differ. Text includes what
+the PDF text layer contains, which can include text beneath other content.
+The desktop comparison displays page images locally. The agent receives text
+and coordinates. This operation reads both PDFs without creating a file.
+
 **It can also receive the page content itself.** `binder_read_page` returns a
 page's embedded text, `binder_read_cells` returns a spreadsheet page's parsed
 cell values, and `binder_find` locates a figure and reports its coordinates.

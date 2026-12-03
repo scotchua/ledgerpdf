@@ -45,6 +45,7 @@ import { argvOpenTarget } from '../shared/argv-open'
 import { acquireBinderLock, type BinderLease } from '../shared/binder-lock'
 import { authorizeBinderFindSource, findBinderBatch } from './binder-find'
 import { registerEditCopyIpc } from './edit-copy'
+import { registerComparePagesIpc } from './compare-pages'
 import { DOC_EXTS, IMAGE_EXTS, SHEET_EXTS, SOURCE_EXTS, isSourcePath } from '../shared/source-types'
 import {
   RENDERER_ENTRY_URL,
@@ -936,6 +937,7 @@ function registerIpc(): void {
   }
 
   registerEditCopyIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, defaultDir: defaultSaveDir, hiddenDevTest: isDev && backgroundTest })
+  registerComparePagesIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest })
 
   ipcMain.handle('dialog:saveBinderAs', async (_e, suggested: unknown) => {
     assertTrustedIpc(_e)
