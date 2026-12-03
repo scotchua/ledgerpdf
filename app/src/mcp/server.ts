@@ -49,7 +49,7 @@ import path from 'node:path'
 import { isPathInsideRoot, readAgentRootsSync } from '../shared/agent-roots'
 import { z } from 'zod'
 import { runEngine } from './engine'
-import { applySchema, editCopyIdSchema, editCopyOperationSchema, editCopySuccess,
+import { applySchema, editCopyIdSchema, editCopyOperationSchema, editCopySuccess, editFontStrategySchema,
   pageNumberSchema, publicApply, publicPreview,
   publicTargets, restoreSchema, sha256Schema } from './edit-copy'
 import { imageApplySchema, imagePreviewSchema, imageTargetsSchema,
@@ -820,24 +820,25 @@ registerTool(
   'edit_copy_targets',
   {
     title: 'List exact editable PDF text targets',
-    description: 'List native text runs on one 1-based PDF page. Each opaque target id includes exact text, printed row when available, normalized bounds and center to distinguish duplicates. File access requires an approved folder. This does not change the binder or source.',
+    description: 'List native text runs on one 1-based PDF page. Each opaque target id includes exact text, printed row when available, normalized bounds and center to distinguish duplicates. Set fontStrategy to substitute-vera to also discover eligible embedded-font runs. Only flagged runs require that font strategy for replacement. File access requires an approved folder. This does not change the binder or source.',
     inputSchema: {
       path: editCopyPathSchema.describe('Existing source PDF in an approved folder'),
+      fontStrategy: editFontStrategySchema.optional(),
       pageNumber: pageNumberSchema.describe('1-based page number in that PDF'),
       expectedSha256: sha256Schema.optional().describe('Optional source fingerprint to reject a changed PDF'),
       targetOffset: z.number().int().min(0).max(50_000).optional().describe('Offset into this page’s native target list; default 0. Use nextOffset while capped is true.'),
       targetLimit: z.number().int().min(1).max(500).optional().describe('Maximum targets returned, 1–500; default 200.')
     }
   },
-  async ({ path: p, pageNumber, expectedSha256, targetOffset, targetLimit }) => {
+  async ({ path: p, pageNumber, fontStrategy, expectedSha256, targetOffset, targetLimit }) => {
     try {
       const source = resolveEditCopyPdf(p, 'listing editable text targets')
       const res = await runEngine({ cmd: 'edit_copy_targets', path: source,
-        pageIndex: pageNumber - 1, ...(expectedSha256 ? { expectedSha256: expectedSha256.toLowerCase() } : {}),
+        pageIndex: pageNumber - 1, ...(fontStrategy && { fontStrategy }), ...(expectedSha256 ? { expectedSha256: expectedSha256.toLowerCase() } : {}),
         ...(targetOffset !== undefined ? { targetOffset } : {}),
         ...(targetLimit !== undefined ? { targetLimit } : {}) })
       if (!res.ok) return fail(`edit-copy targets failed: ${res.error}`)
-      return text(JSON.stringify({ ok: true, result: publicTargets(res.result) }, null, 2))
+      return text(JSON.stringify({ ok: true, result: publicTargets(res.result, fontStrategy) }, null, 2))
     } catch (error) {
       return fail(String((error as Error).message ?? error))
     }
@@ -848,9 +849,10 @@ registerTool(
   'edit_copy_preview',
   {
     title: 'Preview one exact PDF text edit',
-    description: 'Preview replacing or removing one selected native text run on a 1-based PDF page. Omit operation for backward-compatible replacement; Remove takes no replacement field. Requires the source SHA-256 and opaque target id. Returns before/after text, bounds, affected link count and exact preview id; preview images are omitted. Removed words remain in edit history, so this is unsuitable for confidential redaction. No file or binder is changed.',
+    description: 'Preview replacing or removing one selected native text run on a 1-based PDF page. Omit operation for backward-compatible replacement; Remove takes no replacement or font strategy. Set fontStrategy only for a flagged target to explicitly use bundled Bitstream Vera Sans. Font shapes, weight and spacing can change. Requires the source SHA-256 and opaque target id. Returns before/after text, bounds, affected link count and exact preview id; preview images are omitted. Removed words remain in edit history, so this is unsuitable for confidential redaction. No file or binder is changed.',
     inputSchema: {
       path: editCopyPathSchema,
+      fontStrategy: editFontStrategySchema.optional(),
       pageNumber: pageNumberSchema,
       targetId: editCopyIdSchema,
       expectedSha256: sha256Schema,
@@ -858,19 +860,19 @@ registerTool(
       replacement: editCopyReplacementSchema.optional()
     }
   },
-  async ({ path: p, pageNumber, targetId, expectedSha256, operation, replacement }) => {
+  async ({ path: p, pageNumber, targetId, expectedSha256, fontStrategy, operation, replacement }) => {
     try {
       const mode = editCopyMode(operation, replacement)
+      if (mode === 'remove' && fontStrategy) return fail('Remove takes no font strategy.')
       const source = resolveEditCopyPdf(p, 'previewing a PDF edit')
       const sourceInfo = statSync(source)
       const expected = expectedSha256.toLowerCase()
       if (sha256FileSync(source) !== expected) return fail('Source changed since target selection.')
       const res = await runEngine({ cmd: 'edit_copy_preview', path: source,
-        pageIndex: pageNumber - 1, targetId, expectedSha256: expected, operation: mode,
+        pageIndex: pageNumber - 1, targetId, expectedSha256: expected, operation: mode, ...(fontStrategy && { fontStrategy }),
         ...(mode === 'replace' ? { replacement } : {}) })
       if (!res.ok) return fail(`edit-copy preview failed: ${res.error}`)
-      const parsed = publicPreview(res.result) as { sha256: string; pageIndex: number;
-        targetId: string; after: string; operation: string }
+      const parsed = publicPreview(res.result, fontStrategy)
       if (parsed.sha256 !== expected || parsed.pageIndex !== pageNumber - 1 ||
           parsed.targetId !== targetId || parsed.operation !== mode ||
           parsed.after !== (mode === 'remove' ? '' : replacement) ||
@@ -890,9 +892,10 @@ registerTool(
   'edit_copy_apply',
   {
     title: 'Create a new PDF copy with a confirmed text edit',
-    description: 'Apply the exact Replace or Remove preview to a new, absent PDF path. Omit operation for backward-compatible replacement; Remove takes no replacement field. Requires source SHA-256, target id and preview id. Never overwrites a file or changes the open binder; unavailable during live access. Removed words remain in PDF edit history, so this is unsuitable for confidential redaction. The copy records agent attribution and reports evidence links needing review.',
+    description: 'Apply the exact Replace or Remove preview to a new, absent PDF path. Omit operation for backward-compatible replacement; Remove takes no replacement or font strategy. Set fontStrategy only for a flagged target to explicitly use bundled Bitstream Vera Sans. Font shapes, weight and spacing can change. Requires source SHA-256, target id and preview id. Never overwrites a file or changes the open binder; unavailable during live access. Removed words remain in PDF edit history, so this is unsuitable for confidential redaction. The copy records agent attribution and reports evidence links needing review.',
     inputSchema: {
       path: editCopyPathSchema,
+      fontStrategy: editFontStrategySchema.optional(),
       pageNumber: pageNumberSchema,
       targetId: editCopyIdSchema,
       expectedSha256: sha256Schema,
@@ -902,11 +905,12 @@ registerTool(
       output: editCopyPathSchema
     }
   },
-  async ({ path: p, pageNumber, targetId, expectedSha256, operation, replacement, previewId, output }) => {
+  async ({ path: p, pageNumber, targetId, expectedSha256, fontStrategy, operation, replacement, previewId, output }) => {
     if (owner) return fail(editCopyLiveRefusal)
     let cleaned = true
     try {
       const mode = editCopyMode(operation, replacement)
+      if (mode === 'remove' && fontStrategy) return fail('Remove takes no font strategy.')
       const source = resolveEditCopyPdf(p, 'reading a PDF for edit-copy')
       const destination = resolveNewEditCopyPdf(output, source)
       const sourceInfo = statSync(source)
@@ -917,7 +921,7 @@ registerTool(
       let publicResult: unknown
       try {
         const res = await runEngine({ cmd: 'edit_copy_apply', path: source,
-          pageIndex: pageNumber - 1, targetId, expectedSha256: expected, operation: mode,
+          pageIndex: pageNumber - 1, targetId, expectedSha256: expected, operation: mode, ...(fontStrategy && { fontStrategy }),
           ...(mode === 'replace' ? { replacement } : {}),
           previewId, output: stage.file, actor: 'agent' })
         if (!res.ok) throw new Error(`edit-copy apply failed: ${res.error}`)
@@ -928,7 +932,7 @@ registerTool(
             prepared.after !== (mode === 'remove' ? '' : replacement)) {
           throw new Error('Engine returned a different edit operation, source, target or preview')
         }
-        publicResult = publicApply({ ...prepared, output: destination })
+        publicResult = publicApply({ ...prepared, output: destination }, fontStrategy)
         const liveSnapshot = await assertNoActiveLiveEndpoint()
         publishEditCopyStage(stage, destination, prepared.outputSha256, () => {
           if (owner) throw new Error(editCopyLiveRefusal)

@@ -1198,6 +1198,14 @@ exact text. Choose **Replace text** to change it or **Remove text run** to
 delete that occurrence from the page. Preview shows the affected area before
 and after the change. The original text remains in the new file's edit history.
 To remove the underlying text in a selected area, use **Redact a PDF copy**.
+For a PDF with an embedded subset font, enable the optional font-substitution
+choice to see eligible text runs. Select a run and confirm **Bitstream Vera Sans**
+to preview the same occurrence in the bundled font. Compare the letter shapes,
+weight, spacing and fit in the two images before saving. The replacement uses
+an embedded font so readers can display it offline. This supports regular
+horizontal text with verified glyphs. The agent uses the same explicit
+`fontStrategy: "substitute-vera"` for discovery, preview and apply.
+
 Saving creates a new file. Scanned text, signed or tagged
 PDFs, forms and unsupported fonts or text layouts are outside this first version.
 The agent can use `edit_copy_targets`, `edit_copy_preview`, `edit_copy_apply`

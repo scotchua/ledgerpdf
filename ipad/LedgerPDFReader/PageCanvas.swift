@@ -16,6 +16,7 @@ struct PageCanvas: UIViewRepresentable {
     let links: [InternalLink]
     let findRects: [OfflineFindRect]
     let findLandingRect: OfflineFindRect?
+    let selectedComment: ReaderPDFComment?
     let navigationToken: Int
     let targetAnchor: NavigationAnchor
     let viewportStore: PageViewportStore
@@ -30,7 +31,7 @@ struct PageCanvas: UIViewRepresentable {
 
     func updateUIView(_ view: PDFPageCanvasView, context: Context) {
         view.configure(page: page, pageIndex: pageIndex, links: links, findRects: findRects,
-                       findLandingRect: findLandingRect,
+                       findLandingRect: findLandingRect, selectedComment: selectedComment,
                        navigationToken: navigationToken, targetAnchor: targetAnchor,
                        viewportStore: viewportStore, labelForPage: labelForPage,
                        onOpenLink: onOpenLink, placingNote: placingNote,
@@ -223,6 +224,7 @@ final class PDFPageCanvasView: UIView, UIScrollViewDelegate {
     private let surface = UIView()
     private let image = UIImageView()
     private let findHighlight = FindHighlightLayer()
+    private let commentOutline = UIView()
     private let linkLayer = InternalLinkLayer()
     private let noteLayer = NotePlacementLayer()
     private var renderedPage: PDFPage?
@@ -258,6 +260,14 @@ final class PDFPageCanvasView: UIView, UIScrollViewDelegate {
         image.isUserInteractionEnabled = false
         surface.addSubview(image)
         surface.addSubview(findHighlight)
+        commentOutline.isUserInteractionEnabled = false
+        commentOutline.isAccessibilityElement = true
+        commentOutline.accessibilityIdentifier = "reader.comments.selected"
+        commentOutline.layer.borderColor = UIColor.systemBlue.cgColor
+        commentOutline.layer.borderWidth = 1.5
+        commentOutline.layer.cornerRadius = 2
+        commentOutline.isHidden = true
+        surface.addSubview(commentOutline)
         surface.addSubview(linkLayer)
         surface.addSubview(noteLayer)
         noteLayer.isHidden = true
@@ -268,7 +278,7 @@ final class PDFPageCanvasView: UIView, UIScrollViewDelegate {
     }
 
     func configure(page: PDFPage, pageIndex: Int, links: [InternalLink], findRects: [OfflineFindRect],
-                   findLandingRect: OfflineFindRect?,
+                   findLandingRect: OfflineFindRect?, selectedComment: ReaderPDFComment?,
                    navigationToken: Int,
                    targetAnchor: NavigationAnchor, viewportStore: PageViewportStore,
                    labelForPage: (Int) -> String,
@@ -335,6 +345,15 @@ final class PDFPageCanvasView: UIView, UIScrollViewDelegate {
         findHighlight.normalizedRects = findRects
 
         let transform = page.transform(for: .cropBox)
+        if let comment = selectedComment, comment.pageIndex == pageIndex {
+            commentOutline.frame = pageRect(comment.rect)
+            commentOutline.accessibilityLabel = "Selected \(comment.title), physical page \(pageIndex + 1), annotation \(comment.annotationIndex + 1)"
+            commentOutline.accessibilityValue = comment.id
+            commentOutline.isHidden = false
+        } else {
+            commentOutline.isHidden = true
+            commentOutline.accessibilityValue = nil
+        }
         linkLayer.hits = links.enumerated().compactMap { number, link in
             let converted = link.rect.applying(transform).standardized
             let rect = CGRect(x: converted.minX, y: pageSize.height - converted.maxY,

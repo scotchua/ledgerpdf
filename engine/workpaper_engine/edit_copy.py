@@ -15,7 +15,10 @@ from io import BytesIO
 import json
 import math
 from pathlib import Path
+import re
+import struct
 import unicodedata
+import zlib
 
 import pikepdf
 from pikepdf import Array, Dictionary, Name, String
@@ -34,6 +37,29 @@ MAX_TARGETS = 500
 MAX_PAGE_TEXT_OBJECTS = 5000
 MAX_REPLACEMENT = 160
 MAX_EVIDENCE_REVISIONS = 5000
+SUBSTITUTE_VERA = "substitute-vera"
+REPLACEMENT_FONT = "Bitstream Vera Sans"
+_SUBSET_NAME = re.compile(r"^[A-Z]{6}\+[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$")
+MAX_SOURCE_FONT_BYTES = 2_000_000
+MAX_SOURCE_FONT_TOTAL_BYTES = 8_000_000
+MAX_SOURCE_FONT_PROGRAMS = 32
+
+
+def _font_strategy(command: dict) -> bool:
+    strategy = command.get("fontStrategy")
+    if strategy is None:
+        return False
+    if strategy != SUBSTITUTE_VERA:
+        raise ValueError("Choose a supported font replacement strategy.")
+    return True
+
+
+def _vera_font() -> tuple[Path, bytes, str]:
+    path = Path(reportlab.__file__).parent / "fonts" / "Vera.ttf"
+    content = path.read_bytes()
+    if not 1000 <= len(content) <= 2_000_000:
+        raise ValueError("The bundled replacement font is unavailable.")
+    return path, content, sha256(content).hexdigest()
 
 
 def _revision(parent: str, target: str, edited_at: str, page_id: str) -> str:
@@ -220,31 +246,240 @@ def _font_kind(obj) -> str | None:
     return None
 
 
-def _eligible(obj, geom) -> bool:
+def _normalized_font_name(value) -> str | None:
+    if not isinstance(value, Name):
+        return None
+    name = str(value).lstrip("/")
+    if _SUBSET_NAME.fullmatch(name):
+        name = name.split("+", 1)[1]
+    return name if 0 < len(name) <= 96 else None
+
+
+def _resource_font_aliases(font: Dictionary) -> set[str] | None:
+    """Names PDFium could report for one resource, including Type0 descendants."""
+    dictionaries = [font]
+    descendants = font.get(Name("/DescendantFonts"))
+    if descendants is not None:
+        if not isinstance(descendants, Array) or not 1 <= len(descendants) <= 8:
+            return None
+        dictionaries.extend(descendants)
+    aliases = set()
+    for item in dictionaries:
+        if not isinstance(item, Dictionary):
+            return None
+        descriptor = item.get(Name("/FontDescriptor"))
+        values = [item.get(Name("/BaseFont"))]
+        if isinstance(descriptor, Dictionary):
+            values.append(descriptor.get(Name("/FontName")))
+        for value in values:
+            if value is None:
+                continue
+            name = _normalized_font_name(value)
+            if name is None:
+                return None
+            aliases.add(name)
+    return aliases or None
+
+
+def _regular_truetype_program(content: bytes) -> bool:
+    """Check the embedded program's own style bits, not only PDF metadata."""
+    try:
+        if len(content) < 12 or content[:4] != b"\x00\x01\x00\x00":
+            return False
+        count = struct.unpack_from(">H", content, 4)[0]
+        if not 3 <= count <= 64 or 12 + 16 * count > len(content):
+            return False
+        tables = {}
+        for index in range(count):
+            tag, _, offset, length = struct.unpack_from(">4sIII", content, 12 + 16 * index)
+            if tag in tables or offset > len(content) or length > len(content) - offset:
+                return False
+            tables[tag] = offset, length
+        if any(tag not in tables for tag in (b"head", b"OS/2", b"post")):
+            return False
+        head, head_len = tables[b"head"]
+        os2, os2_len = tables[b"OS/2"]
+        post, post_len = tables[b"post"]
+        if head_len < 46 or os2_len < 64 or post_len < 8:
+            return False
+        mac_style = struct.unpack_from(">H", content, head + 44)[0]
+        weight = struct.unpack_from(">H", content, os2 + 4)[0]
+        selection = struct.unpack_from(">H", content, os2 + 62)[0]
+        italic = struct.unpack_from(">i", content, post + 4)[0]
+        return ((mac_style & 0b11) == 0 and (selection & 0b100001) == 0 and
+                350 <= weight <= 500 and italic == 0)
+    except (struct.error, ValueError):
+        return False
+
+
+def _decoded_font_digest(stream: pikepdf.Stream) -> tuple[str, int] | None:
+    """Hash only a bounded regular TrueType stream with one known filter."""
+    try:
+        expected = int(stream.get(Name("/Length1")))
+        compressed = int(stream.get(Name("/Length")))
+        if not (1000 <= expected <= MAX_SOURCE_FONT_BYTES and
+                1 <= compressed <= MAX_SOURCE_FONT_BYTES):
+            return None
+        filters = stream.get(Name("/Filter"))
+        if isinstance(filters, Array):
+            if len(filters) != 1:
+                return None
+            filters = filters[0]
+        if filters not in (None, Name("/FlateDecode")):
+            return None
+        raw_bytes = stream.read_raw_bytes()
+        if len(raw_bytes) != compressed:
+            return None
+        if filters is None:
+            decoded = raw_bytes
+        else:
+            decoder = zlib.decompressobj()
+            decoded = decoder.decompress(raw_bytes, MAX_SOURCE_FONT_BYTES + 1)
+            if not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
+                return None
+        if len(decoded) != expected or not _regular_truetype_program(decoded):
+            return None
+        return sha256(decoded).hexdigest(), len(decoded)
+    except (TypeError, ValueError, OverflowError, pikepdf.PdfError, zlib.error):
+        return None
+
+
+def _substitution_fonts(data: bytes, page_index: int) -> dict[str, tuple[str, str]]:
+    """Admit only simple, regular, embedded TrueType subsets on this page.
+
+    PDFium supplies the drawing object's font program. Every page font
+    resource contributes its normalized names, including unprefixed and Type0
+    aliases, so an ambiguous name is refused even if only one is substitutable.
+    """
+    with pikepdf.open(BytesIO(data)) as pdf:
+        resources = _effective_resources(pdf.pages[page_index].obj)
+        fonts = resources.get(Name("/Font")) if isinstance(resources, Dictionary) else None
+        if not isinstance(fonts, Dictionary) or len(fonts) > 512:
+            return {}
+        aliases: dict[str, int] = {}
+        font_resources = []
+        for font in fonts.values():
+            if not isinstance(font, Dictionary):
+                return {}
+            names = _resource_font_aliases(font)
+            if names is None:
+                return {}
+            font_resources.append(font)
+            for name in names:
+                aliases[name] = aliases.get(name, 0) + 1
+        admitted: dict[str, tuple[str, str]] = {}
+        total = 0
+        programs = 0
+        for font in font_resources:
+            full_name = str(font.get(Name("/BaseFont"), "")).lstrip("/")
+            if not _SUBSET_NAME.fullmatch(full_name):
+                continue
+            native_name = full_name.split("+", 1)[1]
+            if aliases.get(native_name) != 1 or not _font_resource_is_regular_subset(font, full_name):
+                continue
+            programs += 1
+            if programs > MAX_SOURCE_FONT_PROGRAMS:
+                return {}
+            program = _decoded_font_digest(font[Name("/FontDescriptor")][Name("/FontFile2")])
+            if program is None:
+                continue
+            digest, length = program
+            total += length
+            if total > MAX_SOURCE_FONT_TOTAL_BYTES:
+                return {}
+            admitted[native_name] = full_name, digest
+        return admitted
+
+
+def _pdfium_font_digest(font, cache: dict[int, str | None]) -> str | None:
+    """Copy each actual PDFium font program at most once per page."""
+    handle = getattr(font, "raw", font)
+    pointer = ctypes.cast(handle, ctypes.c_void_p).value
+    if pointer is None:
+        return None
+    if pointer in cache:
+        return cache[pointer]
+    if len(cache) >= MAX_SOURCE_FONT_PROGRAMS:
+        return None
+    cache[pointer] = None
+    length = ctypes.c_ulong(0)
+    if not raw.FPDFFont_GetFontData(handle, None, 0, ctypes.byref(length)):
+        return None
+    if not 1000 <= length.value <= MAX_SOURCE_FONT_BYTES:
+        return None
+    buffer = (ctypes.c_ubyte * length.value)()
+    copied = ctypes.c_ulong(0)
+    if not raw.FPDFFont_GetFontData(handle, buffer, length.value, ctypes.byref(copied)):
+        return None
+    if copied.value != length.value:
+        return None
+    cache[pointer] = sha256(bytes(buffer)).hexdigest()
+    return cache[pointer]
+
+
+def _verified_substitution_font(obj, candidates: dict[str, tuple[str, str]],
+                                cache: dict[int, str | None]) -> str | None:
+    font = obj.get_font()
+    candidate = candidates.get(font.get_base_name())
+    if candidate is None or not font.is_embedded:
+        return None
+    return candidate[0] if _pdfium_font_digest(font, cache) == candidate[1] else None
+
+
+def _font_resource_is_regular_subset(font, name: str) -> bool:
+    try:
+        desc = font.get(Name("/FontDescriptor"))
+        if (font.get(Name("/Subtype")) != Name("/TrueType") or
+                not isinstance(font.get(Name("/ToUnicode")), pikepdf.Stream) or
+                not isinstance(desc, Dictionary) or
+                str(desc.get(Name("/FontName"), "")).lstrip("/") != name or
+                not isinstance(desc.get(Name("/FontFile2")), pikepdf.Stream)):
+            return False
+        flags = int(desc.get(Name("/Flags")))
+        angle = float(desc.get(Name("/ItalicAngle")))
+        stem = float(desc.get(Name("/StemV")))
+        # Only plain, horizontal sans faces. The alternate face visibly differs
+        # in metrics, but a bold/italic/serif/symbolic face is not a safe substitute.
+        if flags not in (4, 32) or angle != 0 or not 35 <= stem <= 130:
+            return False
+        family = name.split("+", 1)[1]
+        return not re.search(r"bold|italic|oblique|serif|script|black|heavy|light|condensed|expanded", family, re.I)
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def _eligible(obj, geom, substitute_fonts: dict[str, tuple[str, str]],
+              font_cache: dict[int, str | None]) -> tuple[bool, str | None]:
     try:
         matrix = obj.get_matrix()
         if not (abs(matrix.b) < .0001 and abs(matrix.c) < .0001 and
                 abs(matrix.a - 1) < .0001 and abs(matrix.d - 1) < .0001):
-            return False
+            return False, None
         size = obj.get_font_size()
         if not (4 <= size <= 72 and math.isfinite(size)):
-            return False
+            return False, None
         if raw.FPDFTextObj_GetTextRenderMode(obj) != raw.FPDF_TEXTRENDERMODE_FILL:
-            return False
+            return False, None
         box = _rect(geom, obj.get_bounds())
-        return (_font_kind(obj) is not None and all(math.isfinite(v) for v in box) and
-                0 <= box[0] < box[2] <= 1 and 0 <= box[1] < box[3] <= 1)
+        kind = _font_kind(obj)
+        source = (_verified_substitution_font(obj, substitute_fonts, font_cache)
+                  if kind is None else None)
+        return ((kind is not None or source is not None) and
+                all(math.isfinite(v) for v in box) and
+                0 <= box[0] < box[2] <= 1 and 0 <= box[1] < box[3] <= 1), source
     except (ValueError, RuntimeError):
-        return False
+        return False, None
 
 
-def _objects(data: bytes, page_index: int, source_hash: str):
+def _objects(data: bytes, page_index: int, source_hash: str, *, substitute: bool = False):
     with pikepdf.open(BytesIO(data)) as pdf:
         geom = page_geom(pdf.pages[page_index].obj)
+    substitution_fonts = _substitution_fonts(data, page_index) if substitute else {}
     doc = pdfium.PdfDocument(data)
     page = doc[page_index]
     textpage = page.get_textpage()
     found = []
+    font_cache: dict[int, str | None] = {}
     try:
         candidates = []
         for ordinal, obj in enumerate(page.get_objects(filter=[raw.FPDF_PAGEOBJ_TEXT], max_depth=1)):
@@ -253,7 +488,10 @@ def _objects(data: bytes, page_index: int, source_hash: str):
             value = _text_of(obj, textpage)
             if value.strip():
                 candidates.append((value, obj.get_bounds()))
-            if not value.strip() or len(value) > 256 or not _eligible(obj, geom):
+            if not value.strip() or len(value) > 256:
+                continue
+            eligible, source_font = _eligible(obj, geom, substitution_fonts, font_cache)
+            if not eligible:
                 continue
             bounds = obj.get_bounds()
             rect = _rect(geom, bounds)
@@ -261,7 +499,12 @@ def _objects(data: bytes, page_index: int, source_hash: str):
                         [round(v, 4) for v in bounds],
                         [round(v, 4) for v in obj.get_matrix().get()]]
             identifier = sha256(json.dumps(identity, ensure_ascii=False).encode("utf-8")).hexdigest()[:32]
-            found.append(({"id": identifier, "text": value, "rect": rect}, obj, bounds))
+            item = {"id": identifier, "text": value, "rect": rect}
+            if source_font is not None:
+                item.update(fontStrategy=SUBSTITUTE_VERA,
+                            sourceFont=source_font,
+                            replacementFont=REPLACEMENT_FONT)
+            found.append((item, obj, bounds))
         complete = []
         for item, obj, bounds in found:
             center = (bounds[1] + bounds[3]) / 2
@@ -304,6 +547,7 @@ def _png(data: bytes, page_index: int, rect: list[float] | None = None) -> str:
 
 
 def edit_copy_targets(command: dict) -> dict:
+    substitute = _font_strategy(command)
     data, digest = _source(command, False)
     count, provenance = _validated_pdf(data)
     index = _page_index(command, count)
@@ -311,7 +555,7 @@ def edit_copy_targets(command: dict) -> dict:
     limit = command.get("targetLimit", 200)
     if type(offset) is not int or not 0 <= offset <= MAX_PAGE_TEXT_OBJECTS or type(limit) is not int or not 1 <= limit <= MAX_TARGETS:
         raise ValueError("Target page window is out of range.")
-    doc, page, textpage, found = _objects(data, index, digest)
+    doc, page, textpage, found = _objects(data, index, digest, substitute=substitute)
     try:
         targets = [item for item, _ in found[offset:offset + limit]]
         result = {"sha256": digest, "pageCount": count, "pageIndex": index,
@@ -348,17 +592,18 @@ def _replacement(command: dict) -> str:
     return value
 
 
-def _new_text_object(doc, selected, replacement: str):
-    kind = _font_kind(selected)
+def _new_text_object(doc, selected, replacement: str, *, vera_bytes: bytes | None = None):
+    kind = "substitute" if vera_bytes is not None else _font_kind(selected)
     font = selected.get_font()
     loaded_font = None
-    if kind == "vera":
-        font_file = Path(reportlab.__file__).parent / "fonts" / "Vera.ttf"
-        font_bytes = font_file.read_bytes()
+    if kind in ("vera", "substitute"):
+        font_bytes = vera_bytes if vera_bytes is not None else _vera_font()[1]
         buffer = (ctypes.c_ubyte * len(font_bytes)).from_buffer_copy(font_bytes)
         loaded_font = raw.FPDFText_LoadFont(doc, buffer, len(font_bytes), raw.FPDF_FONT_TRUETYPE, 1)
         if not loaded_font:
             raise ValueError("The supported replacement font could not be loaded.")
+        if _pdfium_font_digest(loaded_font, {}) != sha256(font_bytes).hexdigest():
+            raise ValueError("The loaded replacement font differs from the bundled Vera program.")
         font = loaded_font
     elif kind != "standard":
         raise ValueError("This text object uses an unsupported font.")
@@ -370,11 +615,11 @@ def _new_text_object(doc, selected, replacement: str):
                 raise ValueError("The standard font cannot draw this Unicode character.") from exc
         else:
             from reportlab.pdfbase.ttfonts import TTFont
-            coverage = TTFont("LedgerEditCoverage", str(font_file)).face.charToGlyph
+            coverage = TTFont("LedgerEditCoverage", BytesIO(font_bytes)).face.charToGlyph
         for char in replacement:
             if char.isspace():
                 continue
-            if kind == "vera" and not coverage.get(ord(char)):
+            if kind in ("vera", "substitute") and not coverage.get(ord(char)):
                 raise ValueError(f"The replacement font has no glyph for U+{ord(char):04X}.")
             if not raw.FPDFFont_GetGlyphPath(font, ord(char), selected.get_font_size()):
                 raise ValueError(f"The replacement font cannot draw U+{ord(char):04X}.")
@@ -567,6 +812,22 @@ def _render_page(data: bytes, index: int) -> Image.Image:
         return _render_open_page(doc[index])
 
 
+def _assert_original_text_visible(before: Image.Image, without: Image.Image,
+                                  rect: list[float]) -> None:
+    if before.size != without.size:
+        raise ValueError("The original text's rendered page changed size.")
+    delta = ImageChops.difference(before, without).convert("L").point(
+        lambda value: 255 if value >= 12 else 0).getbbox()
+    if delta is None:
+        raise ValueError("The selected original text is not visibly printed.")
+    width, height = before.size
+    allowance = (int(rect[0] * width) - 8, int(rect[1] * height) - 8,
+                 int(rect[2] * width) + 8, int(rect[3] * height) + 8)
+    if not (allowance[0] <= delta[0] and allowance[1] <= delta[1] and
+            delta[2] <= allowance[2] and delta[3] <= allowance[3]):
+        raise ValueError("The selected original text has unverified visible geometry.")
+
+
 def _verify_render_region(source: bytes, final: bytes, index: int,
                           before_rect: list[float], after_rect: list[float],
                           expected_render: Image.Image | None = None) -> None:
@@ -635,6 +896,47 @@ def _verify_final_text(source: bytes, final: bytes, index: int,
         raise ValueError("The final PDF did not place the replacement at the selected bounds.")
 
 
+def _verify_substitution_text_positions(source: bytes, final: bytes, index: int,
+                                        before: str, before_rect: list[float],
+                                        after: str, after_rect: list[float]) -> None:
+    """Keep every other physical text occurrence fixed, including duplicates."""
+    def key(value, rect):
+        return (" ".join(value.split()), tuple(round(v, 3) for v in rect))
+
+    original = Counter(key(value, rect) for value, rect in _final_text_objects(source, index))
+    saved = Counter(key(value, rect) for value, rect in _final_text_objects(final, index))
+    old = key(before, before_rect)
+    new = key(after, after_rect)
+    if original[old] != 1 or saved[new] < 1:
+        raise ValueError("The selected font-substitution occurrence is ambiguous after saving.")
+    original[old] -= 1
+    saved[new] -= 1
+    if not original[old]:
+        del original[old]
+    if not saved[new]:
+        del saved[new]
+    if original != saved:
+        raise ValueError("Font substitution moved or changed another printed text occurrence.")
+
+
+def _verify_substitution_output_font(final: bytes, index: int, after: str,
+                                     after_rect: list[float], expected_digest: str) -> None:
+    """Reopen the completed PDF and prove the selected ink uses bundled Vera."""
+    with pikepdf.open(BytesIO(final)) as pdf:
+        geom = page_geom(pdf.pages[index].obj)
+    with pdfium.PdfDocument(final) as document:
+        page = document[index]
+        textpage = page.get_textpage()
+        try:
+            matches = [obj for obj in page.get_objects(filter=[raw.FPDF_PAGEOBJ_TEXT], max_depth=1)
+                       if _text_of(obj, textpage) == after and
+                       max(abs(a - b) for a, b in zip(_rect(geom, obj.get_bounds()), after_rect)) <= .005]
+            if len(matches) != 1 or _pdfium_font_digest(matches[0].get_font(), {}) != expected_digest:
+                raise ValueError("The saved replacement does not use the bundled Vera font.")
+        finally:
+            textpage.close()
+
+
 def _finish_pdf(source: bytes, changed: bytes, index: int, bounds,
                 before_rect: list[float], after_rect: list[float], record: dict,
                 *, empty_after_removal: bool, expected_render: Image.Image | None) -> tuple[bytes, int]:
@@ -693,6 +995,9 @@ def _finish_pdf(source: bytes, changed: bytes, index: int, bounds,
 
 
 def _edit(command: dict, apply: bool) -> dict:
+    substitute = _font_strategy(command)
+    if substitute and command.get("operation", "replace") == "remove":
+        raise ValueError("Font substitution is available only for replacement, not removal.")
     source, digest = _source(command, True)
     count, _ = _validated_pdf(source, for_edit=True)
     index = _page_index(command, count)
@@ -700,27 +1005,48 @@ def _edit(command: dict, apply: bool) -> dict:
     if not isinstance(target_id, str) or len(target_id) != 32:
         raise ValueError("Choose a current text target.")
     replacement = _replacement(command)
-    doc, page, textpage, found = _objects(source, index, digest)
+    doc, page, textpage, found = _objects(source, index, digest, substitute=substitute)
+    new_obj = None
     try:
         chosen = next(((item, obj) for item, obj in found if item["id"] == target_id), None)
         if chosen is None:
             raise ValueError("This text target changed or is not editable. List targets again.")
         item, selected = chosen
+        requires_substitution = item.get("fontStrategy") == SUBSTITUTE_VERA
+        if substitute and not requires_substitution:
+            raise ValueError("This target uses its original font. Preview without font substitution.")
+        font_bytes = font_digest = None
+        if requires_substitution:
+            _, font_bytes, font_digest = _vera_font()
         before = item["text"]
         if replacement == before:
             raise ValueError("Choose a replacement that changes the selected text.")
         old_bounds = selected.get_bounds()
         _assert_no_page_clipping(source, index)
         later_bounds = _later_paint_bounds(page, selected)
-        new_obj = _new_text_object(doc, selected, replacement) if replacement else None
+        new_obj = (_new_text_object(doc, selected, replacement, vera_bytes=font_bytes)
+                   if replacement else None)
+        original_render = _render_open_page(page) if requires_substitution else None
         textpage.close()
         textpage = None
         page.remove_obj(selected)
         selected.close()
+        if original_render is not None:
+            _assert_original_text_visible(original_render, _render_open_page(page), item["rect"])
         new_bounds = old_bounds
         if new_obj is not None:
             page.insert_obj(new_obj)
             new_bounds = new_obj.get_bounds()
+        if requires_substitution:
+            old_width = old_bounds[2] - old_bounds[0]
+            old_height = old_bounds[3] - old_bounds[1]
+            new_width = new_bounds[2] - new_bounds[0]
+            new_height = new_bounds[3] - new_bounds[1]
+            if (not all(math.isfinite(v) and v > 0 for v in
+                        (old_width, old_height, new_width, new_height)) or
+                    not .8 <= new_width / old_width <= 1.25 or
+                    not .8 <= new_height / old_height <= 1.25):
+                raise ValueError("The substitute font's rendered metrics differ too much for this target.")
         union = (min(old_bounds[0], new_bounds[0]), min(old_bounds[1], new_bounds[1]),
                  max(old_bounds[2], new_bounds[2]), max(old_bounds[3], new_bounds[3]))
         _assert_no_annotation_over_target(source, index, union)
@@ -752,6 +1078,8 @@ def _edit(command: dict, apply: bool) -> dict:
     finally:
         if textpage is not None:
             textpage.close()
+        if new_obj is not None:
+            new_obj.close()
         page.close()
         doc.close()
     with pdfium.PdfDocument(source) as original_doc, pdfium.PdfDocument(changed) as edited_doc:
@@ -800,7 +1128,18 @@ def _edit(command: dict, apply: bool) -> dict:
                 source_pdf, page_id, digest, target_id, record["editedAt"])
     final, affected = _finish_pdf(source, changed, index, old_bounds, item["rect"], new_rect, record,
                                   empty_after_removal=empty_after_removal, expected_render=expected_render)
-    preview_id = sha256(json.dumps([digest, index, target_id, before, replacement, affected],
+    token_data = [digest, index, target_id, before, replacement, affected]
+    if requires_substitution:
+        _verify_substitution_text_positions(source, final, index, before, item["rect"],
+                                            replacement, new_rect)
+        _verify_substitution_output_font(final, index, replacement, new_rect,
+                                         sha256(font_bytes).hexdigest())
+        # Bind the proposed rendered page as well as the font binary. A new
+        # asset or changed renderer cannot silently use an old confirmation.
+        rendered_digest = sha256(_render_page(final, index).tobytes()).hexdigest()
+        token_data.extend([SUBSTITUTE_VERA, item["sourceFont"], REPLACEMENT_FONT,
+                           font_digest, rendered_digest])
+    preview_id = sha256(json.dumps(token_data,
                                    separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
     if apply and command.get("previewId") != preview_id:
         raise ValueError("The preview changed. Preview this edit again before applying it.")
@@ -808,6 +1147,9 @@ def _edit(command: dict, apply: bool) -> dict:
               "targetId": target_id, "before": before, "after": replacement,
               "rect": item["rect"], "previewId": preview_id,
               "affectedLinks": affected, "provenance": record}
+    if requires_substitution:
+        result.update(fontStrategy=SUBSTITUTE_VERA, sourceFont=item["sourceFont"],
+                      replacementFont=REPLACEMENT_FONT)
     if not apply:
         crop = _rect(geom, union)
         result["beforeImage"] = _png(source, index, crop)

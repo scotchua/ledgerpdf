@@ -7,6 +7,9 @@ struct LedgerPDFReaderApp: App {
             #if DEBUG
             let fixtures = [
                 ("--reader-ui-fixture", "ledgerpdf-reader-test.pdf"),
+                ("--reader-comments-fixture", "ledgerpdf-comments-test.pdf"),
+                ("--reader-comments-empty-fixture", "ledgerpdf-comments-empty.pdf"),
+                ("--reader-comments-note-fixture", "ledgerpdf-comments-note.pdf"),
                 ("--reader-find-fixture", "ledgerpdf-find-test.pdf"),
                 ("--reader-outline-fixture", "ledgerpdf-outline-test.pdf"),
                 ("--reader-highlight-fixture", "ledgerpdf-highlight-test.pdf"),

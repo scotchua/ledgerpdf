@@ -105,6 +105,28 @@ final class LocalPDF {
     var currentTarget: NavigationTarget { current }
     var canGoBack: Bool { !backStack.isEmpty }
 
+    func savedComments() async throws -> ReaderCommentIndex {
+        let bytes = snapshot
+        let revision = sourceSHA256
+        let task = Task.detached(priority: .userInitiated) {
+            try ReaderCommentIndex.read(snapshot: bytes, sourceSHA256: revision)
+        }
+        return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+    }
+
+    func go(toComment row: ReaderPDFComment, in index: ReaderCommentIndex,
+            from viewport: NavigationViewport) -> NavigationTarget? {
+        guard index.sourceSHA256 == sourceSHA256, index.pageCount == pageCount,
+              index.containsExact(row), let page = page(at: row.pageIndex),
+              row.rect.isFinite, !row.rect.isEmpty, page.cropBox.contains(row.rect),
+              let source = measuredSourceForHistory(viewport) else { return nil }
+        let center = CGPoint(x: row.rect.midX, y: row.rect.midY)
+        let target = NavigationTarget(pageIndex: row.pageIndex, anchor: .fitRect(row.rect), point: center)
+        pushHistory(source)
+        current = target
+        return target
+    }
+
     func originalPageLabels() async throws -> ReaderPageLabelIndex {
         let bytes = snapshot
         let revision = sourceSHA256

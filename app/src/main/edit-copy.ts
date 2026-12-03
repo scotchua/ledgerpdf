@@ -3,6 +3,7 @@ import { createReadStream } from 'node:fs'
 import { realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { ipcMain, type Dialog, type IpcMainInvokeEvent, type WebContents } from 'electron'
+import { fontDetailsMatch, type EditFontStrategy } from '../shared/edit-copy'
 import type { EditCopyEdit, EditCopyPreview, EditCopySaved, EditCopyTargets,
   ImageCopyEdit, ImageCopyPreview, ImageCopyReplacement, ImageCopyTargets } from '../shared/edit-copy'
 
@@ -38,19 +39,26 @@ function nonnegative(value: unknown): number {
   return value
 }
 
+function chosenFont(value: unknown): EditFontStrategy | undefined {
+  if (value === undefined || value === 'substitute-vera') return value
+  throw new Error('Choose an available replacement font.')
+}
+
 function editFields(raw: unknown): EditCopyEdit {
   if (typeof raw !== 'object' || !raw) throw new Error('Select a text run to edit.')
-  const { expectedSha256, pageIndex, targetId, operation, replacement } = raw as EditCopyEdit
+  const { expectedSha256, pageIndex, targetId, operation, replacement, fontStrategy } = raw as EditCopyEdit
   if (typeof targetId !== 'string' || !targetId || targetId.length > 256)
     throw new Error('Choose a current text run.')
   const target = { expectedSha256: revision(expectedSha256), pageIndex: nonnegative(pageIndex), targetId }
+  const strategy = chosenFont(fontStrategy)
+  if (operation === 'remove' && strategy) throw new Error('Font substitution is available only for replacement.')
   if (operation === 'remove' && !('replacement' in raw)) return { ...target, operation }
   if ((operation !== undefined && operation !== 'replace') ||
       typeof replacement !== 'string' || !replacement.trim() || Array.from(replacement).length > 160) {
     throw new Error('Choose a text run and enter replacement text.')
   }
   // Keep only the data fields. Paths, operation names and attribution are owned by main.
-  return { ...target, replacement }
+  return { ...target, replacement, ...(strategy && { fontStrategy: strategy }) }
 }
 
 function imageFields(raw: unknown): ImageCopyEdit {
@@ -66,7 +74,8 @@ function imageFields(raw: unknown): ImageCopyEdit {
 
 function sameTextEdit(a: EditCopyEdit, b: EditCopyEdit): boolean {
   return a.expectedSha256 === b.expectedSha256 && a.pageIndex === b.pageIndex &&
-    a.targetId === b.targetId && a.operation === b.operation && a.replacement === b.replacement
+    a.targetId === b.targetId && a.operation === b.operation && a.replacement === b.replacement &&
+    a.fontStrategy === b.fontStrategy
 }
 
 function sameImageEdit(a: ImageCopyEdit, b: ImageCopyEdit): boolean {
@@ -187,13 +196,19 @@ export function registerEditCopyIpc({ assertTrusted, runEngine, dialog, defaultD
     return { sourceId: source.id, name: path.basename(chosen) }
   })
 
-  ipcMain.handle('editCopy:targets', async (event, id: unknown, index: unknown, hash: unknown, offset: unknown) => {
+  ipcMain.handle('editCopy:targets', async (event, id: unknown, index: unknown, hash: unknown, offset: unknown, font: unknown) => {
     const source = await sourceFor(event, id)
-    return engine<EditCopyTargets>({
+    const strategy = chosenFont(font)
+    const result = await engine<EditCopyTargets>({
       cmd: 'edit_copy_targets', path: source.canonical, pageIndex: nonnegative(index),
       expectedSha256: hash === undefined ? undefined : revision(hash),
-      targetOffset: nonnegative(offset ?? 0), includePageImage: !offset
+      targetOffset: nonnegative(offset ?? 0), includePageImage: !offset,
+      ...(strategy && { fontStrategy: strategy })
     })
+    if (!result.targets.every(target => (!target.fontStrategy || strategy === target.fontStrategy) &&
+        fontDetailsMatch(target, target.fontStrategy)))
+      throw new Error('The returned text targets did not match your font choice.')
+    return result
   })
 
   ipcMain.handle('editCopy:preview', async (event, id: unknown, edit: unknown) => {
@@ -206,7 +221,7 @@ export function registerEditCopyIpc({ assertTrusted, runEngine, dialog, defaultD
     if (await sourceFor(event, id) !== source || source.previewGeneration !== generation)
       throw new Error('The selected edit changed. Preview it again.')
     if (result.sha256 !== request.expectedSha256 || result.pageIndex !== request.pageIndex ||
-        result.targetId !== request.targetId || result.after !== (request.replacement ?? ''))
+        result.targetId !== request.targetId || !fontDetailsMatch(result, request.fontStrategy) || result.after !== (request.replacement ?? ''))
       throw new Error('The preview no longer matches this text edit. Preview it again.')
     source.preview = { kind: 'text', previewId: result.previewId, edit: request }
     return result

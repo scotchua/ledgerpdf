@@ -2,7 +2,7 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { StampLibrary } from '../shared/stamp-library'
 import type { GraphicAsset } from '../shared/graphic-stamps'
 import type { BinderFindBatchRequest, BinderFindBatchResult } from '../shared/binder-find'
-import type { EditCopyTargets, EditCopyEdit, EditCopyPreview, EditCopySaved,
+import type { EditFontStrategy, EditCopyTargets, EditCopyEdit, EditCopyPreview, EditCopySaved,
   ImageCopyEdit, ImageCopyPreview, ImageCopyReplacement, ImageCopyTargets } from '../shared/edit-copy'
 import type { FormCopyChange, FormCopyFields, FormCopyPreview, FormCopySaved, FormCopySelection,
   FormBatchPlan, FormBatchPreview } from '../shared/form-copy'
@@ -63,8 +63,8 @@ const api = {
 
   editCopyOpen: (): Promise<{ sourceId: string; name: string } | null> =>
     ipcRenderer.invoke('editCopy:open'),
-  editCopyTargets: (sourceId: string, pageIndex: number, expectedSha256?: string, targetOffset?: number): Promise<EditCopyTargets> =>
-    ipcRenderer.invoke('editCopy:targets', sourceId, pageIndex, expectedSha256, targetOffset),
+  editCopyTargets: (sourceId: string, pageIndex: number, expectedSha256?: string, targetOffset?: number, fontStrategy?: EditFontStrategy): Promise<EditCopyTargets> =>
+    ipcRenderer.invoke('editCopy:targets', sourceId, pageIndex, expectedSha256, targetOffset, fontStrategy),
   editCopyPreview: (sourceId: string, request: EditCopyEdit): Promise<EditCopyPreview> =>
     ipcRenderer.invoke('editCopy:preview', sourceId, request),
   editCopySave: (sourceId: string, request: EditCopyEdit, previewId: string): Promise<EditCopySaved | null> =>

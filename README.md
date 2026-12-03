@@ -49,6 +49,8 @@ tapes that show their addends, and link a figure to the page that supports it.
   guaranteed. A tape with a recorded comparison keeps its original entries.
 - **Edit a copy.** Choose a saved PDF, select a printed text run or a single
   image by its position, and preview the change before saving a new PDF.
+  Some embedded-font text can be replaced using bundled Bitstream Vera Sans.
+  You choose the font and compare the printed result before saving.
   Replacing one use of an image preserves other uses of that image.
   The open binder and source file stay intact. When the changed page supports
   a tape, the edited binder flags its source links for review and keeps its

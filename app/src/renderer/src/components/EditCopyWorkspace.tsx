@@ -20,7 +20,8 @@ function position(rect: [number, number, number, number]): string {
 }
 
 function targetLabel(target: Target): string {
-  return `${target.text}, ${position(target.rect)}${target.row && target.row !== target.text ? `, ${target.row}` : ''}`
+  return `${target.text}, ${position(target.rect)}${target.row && target.row !== target.text ? `, ${target.row}` : ''}` +
+    (target.fontStrategy === 'substitute-vera' ? ', optional Bitstream Vera Sans substitution' : '')
 }
 
 /** Resolve a touch against the actual target rectangle, then a 44px minimum area. */
@@ -64,6 +65,8 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
   const [pageIndex, setPageIndex] = useState(0)
   const [pageDraft, setPageDraft] = useState('1')
   const [targets, setTargets] = useState<EditCopyTargets | null>(null)
+  const [showSubstitution, setShowSubstitution] = useState(false)
+  const [acceptSubstitution, setAcceptSubstitution] = useState(false)
   const [imageTargets, setImageTargets] = useState<ImageCopyTargets | null>(null)
   const [documentInfo, setDocumentInfo] = useState<Pick<EditCopyTargets, 'sha256' | 'pageCount' | 'parentSha256'> | null>(null)
   const [targetId, setTargetId] = useState<string | null>(null)
@@ -144,7 +147,8 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
     setPreview(null)
     setImagePreview(null)
     void (mode === 'text'
-      ? window.wpt.editCopyTargets(source.sourceId, pageIndex, expectedSha.current ?? undefined)
+      ? window.wpt.editCopyTargets(source.sourceId, pageIndex, expectedSha.current ?? undefined,
+        undefined, showSubstitution ? 'substitute-vera' : undefined)
       : window.wpt.imageCopyTargets(source.sourceId, pageIndex, expectedSha.current ?? undefined))
       .then((result) => {
         if (run !== generation.current) return
@@ -161,7 +165,7 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
       })
       .finally(() => { if (run === generation.current) setLoading(false) })
     return () => { ++generation.current }
-  }, [source, pageIndex, mode])
+  }, [source, pageIndex, mode, showSubstitution])
 
   const invalidate = (): void => {
     ++generation.current
@@ -193,6 +197,8 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
       setPageIndex(0)
       setPageDraft('1')
       setTargets(null)
+      setShowSubstitution(false)
+      setAcceptSubstitution(false)
       setImageTargets(null)
       setDocumentInfo(null)
       setTargetId(null)
@@ -213,6 +219,7 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
     if (!documentInfo || working || next < 0 || next >= documentInfo.pageCount || next === pageIndex) return
     invalidate()
     setTargetId(null)
+    setAcceptSubstitution(false)
     setImageTargetId(null)
     setReplacement('')
     setReplacementImage(null)
@@ -234,6 +241,7 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
     if (working) return
     invalidate()
     setTargetId(target.id)
+    setAcceptSubstitution(false)
     setTextAction('replace')
     setReplacement(target.text)
     setRestoreConfirm(false)
@@ -253,10 +261,23 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
     if (working || next === mode) return
     invalidate()
     setTargetId(null)
+    setAcceptSubstitution(false)
     setImageTargetId(null)
     setReplacement('')
     setReplacementImage(null)
     setMode(next)
+    setShowSubstitution(false)
+  }
+
+  const toggleSubstitution = (enabled: boolean): void => {
+    if (working || previewing) return
+    invalidate()
+    setTargets(null)
+    setTargetId(null)
+    setReplacement('')
+    setTextAction('replace')
+    setAcceptSubstitution(false)
+    setShowSubstitution(enabled)
   }
 
   const selectFromPage = (event: React.MouseEvent<HTMLDivElement>): void => {
@@ -298,7 +319,8 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
     setError('')
     try {
       const next = mode === 'text'
-        ? await window.wpt.editCopyTargets(source.sourceId, pageIndex, prior.sha256, prior.nextOffset ?? undefined)
+        ? await window.wpt.editCopyTargets(source.sourceId, pageIndex, prior.sha256,
+          prior.nextOffset ?? undefined, showSubstitution ? 'substitute-vera' : undefined)
         : await window.wpt.imageCopyTargets(source.sourceId, pageIndex, prior.sha256, prior.nextOffset ?? undefined)
       if (run !== generation.current) return
       if (next.sha256 !== prior.sha256 || next.pageIndex !== pageIndex)
@@ -318,10 +340,13 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
     }
   }
 
+  const substitute = selected?.fontStrategy === 'substitute-vera'
   const edit: EditCopyEdit | null = source && validTargets && selected &&
+    (!substitute || (showSubstitution && acceptSubstitution && textAction === 'replace')) &&
     (textAction === 'remove' || (replacement.trim() && replacement !== selected.text))
     ? { pageIndex, targetId: selected.id, expectedSha256: validTargets.sha256,
-      ...(textAction === 'remove' ? { operation: 'remove' as const } : { replacement }) }
+      ...(textAction === 'remove' ? { operation: 'remove' as const } : { replacement }),
+      ...(substitute ? { fontStrategy: 'substitute-vera' as const } : {}) }
     : null
   const imageEdit: ImageCopyEdit | null = source && validImageTargets && selectedImage && replacementImage
     ? { pageIndex, targetId: selectedImage.id, expectedSha256: validImageTargets.sha256,
@@ -355,7 +380,10 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
       const result = await window.wpt.editCopyPreview(source.sourceId, request)
       if (run !== generation.current) return
       if (result.sha256 !== request.expectedSha256 || result.pageIndex !== request.pageIndex ||
-          result.targetId !== request.targetId || result.after !== (request.replacement ?? '')) {
+          result.targetId !== request.targetId || result.after !== (request.replacement ?? '') ||
+          (request.fontStrategy === 'substitute-vera' &&
+            (result.fontStrategy !== 'substitute-vera' || result.sourceFont !== selected?.sourceFont ||
+             result.replacementFont !== selected?.replacementFont || !result.beforeImage || !result.afterImage))) {
         throw new Error('The preview no longer matches this edit. Preview it again.')
       }
       setPreview(result)
@@ -494,6 +522,14 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
             <button type="button" onClick={() => changePage(pageIndex + 1)} disabled={working || !documentInfo || pageIndex >= documentInfo.pageCount - 1}>Next page</button>
           </nav>
           {loading && <p className="edit-copy-progress" role="status">Reading page {pageIndex + 1}…</p>}
+          {mode === 'text' && <div className="edit-copy-font-discovery-wrap">
+            <label className="edit-copy-font-discovery">
+              <input type="checkbox" checked={showSubstitution} disabled={working || previewing}
+                onChange={(event) => toggleSubstitution(event.target.checked)} />
+              Show text runs that can be replaced using Bitstream Vera Sans
+            </label>
+            {showSubstitution && <p className="edit-copy-font-note">Additional runs use a different font and may change weight, style, width and spacing. Choose one exact run, then confirm the substitution before previewing.</p>}
+          </div>}
           {displayedTargets && <div className="edit-copy-content">
             <div className={`edit-copy-page${displayedTargets.pageImage && !displayedTargets.capped ? ' is-pickable' : ''}`}
               aria-label={`Page ${pageIndex + 1} ${mode === 'text' ? 'native text' : 'image use'} positions`} onClick={selectFromPage}>
@@ -522,7 +558,8 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
                     data-target-id={target.id} data-target-top={target.rect[1]} data-target-left={target.rect[0]}
                     aria-pressed={target.id === targetId} aria-label={`Run ${index + 1}: ${targetLabel(target)}`}
                     disabled={working} onClick={() => select(target)}>
-                    <strong>{target.text}</strong><small>Run {index + 1} · {target.row && target.row !== target.text ? `${target.row} · ` : ''}{position(target.rect)}</small>
+                    <strong>{target.text}</strong><small>Run {index + 1} · {target.row && target.row !== target.text ? `${target.row} · ` : ''}{position(target.rect)}
+                      {target.fontStrategy === 'substitute-vera' && ' · Font substitution available'}</small>
                   </button>) : <p>No editable native text runs on this page.</p>}
               </div>
               <p className="edit-copy-target-count" role="status">
@@ -533,10 +570,18 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
                 {loadingMore ? 'Loading more…' : 'Load more text runs'}
               </button>}
               {selected && <div className="edit-copy-editor">
+                {substitute && <section className="edit-copy-font-choice" aria-label="Font substitution choice">
+                  <p>Original font: <bdi>{selected.sourceFont}</bdi></p>
+                  <p>Replacement font: <strong>{selected.replacementFont}</strong></p>
+                  <p>Weight, style, character width and spacing can change. Check both page images before saving.</p>
+                  <label><input type="checkbox" checked={acceptSubstitution} disabled={working}
+                    onChange={(event) => { invalidate(); setAcceptSubstitution(event.target.checked) }} />
+                    Use {selected.replacementFont} for this run</label>
+                </section>}
                 <div className="edit-copy-actions" role="group" aria-label="Text edit">
                   <button type="button" aria-pressed={textAction === 'replace'} disabled={working}
                     onClick={() => { invalidate(); setTextAction('replace') }}>Replace text</button>
-                  <button type="button" aria-pressed={textAction === 'remove'} disabled={working}
+                  <button type="button" aria-pressed={textAction === 'remove'} disabled={working || substitute}
                     onClick={() => { invalidate(); setTextAction('remove') }}>Remove text run</button>
                 </div>
                 {textAction === 'remove'
@@ -596,6 +641,8 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
           {preview && edit && <section ref={previewSection} className="edit-copy-preview" aria-label="Edit preview" tabIndex={-1}>
             <h3>Preview before saving</h3>
             <p>Page {pageIndex + 1} · Run {(validTargets?.targets.findIndex((item) => item.id === targetId) ?? -1) + 1} · {selected?.row || selected?.text} · {selected ? position(selected.rect) : ''}</p>
+            {preview.fontStrategy === 'substitute-vera' && <p className="edit-copy-font-preview">This run changes from
+              {' '}<bdi>{preview.sourceFont}</bdi> to <strong>{preview.replacementFont}</strong>. Compare the page images for changed appearance and spacing.</p>}
             <div className="edit-copy-values"><p><strong>Before</strong> <span>{preview.before}</span></p>
               <p><strong>After</strong> <span>{textAction === 'remove' ? 'Text run removed' : preview.after}</span></p></div>
             {preview.affectedLinks > 0 && <p className="edit-copy-links">{preview.affectedLinks} saved tape source link{preview.affectedLinks === 1 ? '' : 's'} on this page will need review in the edited copy.</p>}
