@@ -92,6 +92,13 @@ for name, rows in [('summary',[('Reported', '25,250.00')]), ('jan',[('January re
     await call('binder_open', { path: editable })
     const queue = await call('binder_review_queue')
     assert.ok(queue.includes(exceptionId) && queue.includes('250.00') && queue.includes('Request February deposit support'), queue)
+    const rows = JSON.parse(await call('binder_tape_rows', { tapeId }))
+    assert.deepEqual([rows.pageId, rows.total, rows.expectedTotal, rows.variance, rows.foots, rows.outstandingExceptionId],
+      [ids[0], '25000.00', '25250.00', '-250.00', false, exceptionId])
+    assert.deepEqual(rows.rows.map(line => [line.sourcePageId, line.sourceAvailable]),
+      ids.slice(1).map(id => [id, true]))
+    const inventory = JSON.parse(await call('binder_mark_inventory', { token: 'RC' }))
+    assert.deepEqual(inventory.marks.map(mark => [mark.pageId, mark.pageNumber]), [[ids[0], 4]])
     assert.match(await call('binder_legend'), /Receipt checked against source/)
   }
   await call('binder_export', { output: path.join(dir, 'recipient.pdf'), flatten: true })
