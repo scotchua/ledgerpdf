@@ -1032,7 +1032,7 @@ registerTool(
   'form_fields',
   {
     title: 'List fillable fields on one PDF page',
-    description: 'List eligible visible text and checkbox fields on an explicitly selected 1-based PDF page in an approved folder. Returns bounded field labels, values and normalized top-left bounds. Password, hidden, scripted, signed and unsupported forms are refused or omitted by the engine. No file or binder is changed.',
+    description: 'List eligible visible text, checkbox and noneditable dropdown choice fields on an explicitly selected 1-based PDF page in an approved folder. Choice options include both exact export value and displayed label in PDF order; submit the export value when filling. Returns bounded field labels, values and normalized top-left bounds. Password, hidden, scripted, signed and unsupported forms are refused or omitted by the engine. No file or binder is changed.',
     inputSchema: {
       path: editCopyPathSchema.describe('Existing PDF in an approved folder'),
       pageNumber: formPageNumberSchema,
@@ -1066,7 +1066,7 @@ registerTool(
   'form_fill_preview',
   {
     title: 'Preview filling one PDF form field',
-    description: 'Preview one visible native text or checkbox field on an explicitly selected PDF page. Requires the source SHA-256 and opaque field ID from form_fields. Returns scalar before/after values, bounds and a preview ID; renderer PNGs stay out of MCP text. No file or binder is changed.',
+    description: 'Preview one visible native text, checkbox or noneditable dropdown choice field on an explicitly selected PDF page. For a choice, pass an exact export value from form_fields.options, not its displayed label. Requires the source SHA-256 and opaque field ID from form_fields. Returns scalar before/after export values, bounds and a preview ID; renderer PNGs stay out of MCP text. No file or binder is changed.',
     inputSchema: {
       path: editCopyPathSchema,
       pageNumber: formPageNumberSchema,
@@ -1104,7 +1104,7 @@ registerTool(
   'form_fill_apply',
   {
     title: 'Create a new PDF copy with one filled form field',
-    description: 'Apply a confirmed field preview to a new, absent PDF in an approved folder. Requires its SHA-256, field ID, exact value and preview ID. The source and any open binder remain unchanged; unavailable during live access.',
+    description: 'Apply a confirmed text, checkbox or dropdown choice preview to a new, absent PDF in an approved folder. Choice values are exact export values from form_fields.options; the visible label may differ. Requires source SHA-256, field ID, exact value and preview ID. The source and any open binder remain unchanged; unavailable during live access.',
     inputSchema: {
       path: editCopyPathSchema,
       pageNumber: formPageNumberSchema,
@@ -1838,7 +1838,7 @@ registerTool(
   'form_batch_preview',
   {
     title: 'Preview filling several PDF form fields',
-    description: 'Preview one ordered plan of up to 24 distinct visible fields across explicitly selected 1-based PDF pages. Requires the source SHA-256 and field IDs from form_fields. Returns only scalar changes and an exact plan token. No file or binder is changed.',
+    description: 'Preview one ordered plan of up to 24 distinct visible text, checkbox and dropdown choice fields across explicitly selected 1-based PDF pages. Choice changes use exact export values from form_fields.options, never display-only labels. Requires the source SHA-256 and field IDs from form_fields. Returns only scalar changes and an exact plan token. No file or binder is changed.',
     inputSchema: {
       path: editCopyPathSchema,
       sourceSha256: formShaSchema,
@@ -1874,7 +1874,7 @@ registerTool(
   'form_batch_apply',
   {
     title: 'Create a new PDF copy with several filled form fields',
-    description: 'Apply the exact ordered preview plan to a new, absent PDF in an approved folder. Requires source SHA-256 and preview ID. The source and open binder remain unchanged; unavailable during live access.',
+    description: 'Apply the exact ordered preview plan of text, checkbox and dropdown choice fields to a new, absent PDF in an approved folder. Choice changes retain exact export values and display their verified labels in the PDF. Requires source SHA-256 and preview ID. The source and open binder remain unchanged; unavailable during live access.',
     inputSchema: {
       path: editCopyPathSchema,
       sourceSha256: formShaSchema,

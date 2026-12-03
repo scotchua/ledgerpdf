@@ -4500,6 +4500,7 @@ button.preflight-anyway.armed:hover:not(:disabled) {
 .form-copy-editor { display: grid; gap: 8px; padding-top: 8px; border-top: 1px solid var(--border); }
 .form-copy-editor label:not(.form-copy-checkbox) { display: grid; gap: 5px; }
 .form-copy-editor input[type='text'] { width: 100%; font: 14px var(--ui); padding: 8px; }
+.form-copy-editor select { width: 100%; min-height: 44px; font: 14px var(--ui); padding: 6px; }
 .form-copy-checkbox { display: flex; align-items: center; gap: 10px; min-height: 44px; }
 .form-copy-checkbox input { width: 22px; height: 22px; }
 .form-copy-actions { flex-wrap: wrap; justify-content: flex-end; }

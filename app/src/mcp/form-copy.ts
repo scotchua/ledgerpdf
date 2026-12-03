@@ -1,7 +1,7 @@
 /** Public, text-only form-copy results. Engine render bytes and source paths
  * are deliberately omitted at the MCP boundary. */
 import { z } from 'zod'
-import { FORM_TEXT_LIMIT } from '../shared/form-copy'
+import { FORM_TEXT_LIMIT, formCopyFieldSchema } from '../shared/form-copy'
 
 export const formShaSchema = z.string().regex(/^[a-f0-9]{64}$/i)
 export const formPageNumberSchema = z.number().int().min(1).max(1_000_000)
@@ -25,25 +25,12 @@ const rectSchema = z.tuple([z.number().finite(), z.number().finite(),
   .refine(([x, y, w, h]) => x >= 0 && y >= 0 && w > 0 && h > 0 &&
     x + w <= 1.00001 && y + h <= 1.00001)
 
-const fieldSchema = z.object({
-  id: formFieldIdSchema,
-  label: z.string().max(256),
-  kind: z.enum(['text', 'checkbox']),
-  value: formValueSchema,
-  rect: rectSchema
-}).superRefine((field, context) => {
-  if ((field.kind === 'text' && typeof field.value !== 'string') ||
-      (field.kind === 'checkbox' && typeof field.value !== 'boolean')) {
-    context.addIssue({ code: 'custom', message: 'form field value does not match its kind' })
-  }
-})
-
 export const formFieldsSchema = z.object({
   source_sha256: formShaSchema,
   page_count: z.number().int().min(1),
   page_index: z.number().int().min(0),
   field_count: z.number().int().min(0).max(500),
-  fields: z.array(fieldSchema).max(500)
+  fields: z.array(formCopyFieldSchema).max(500)
 }).refine((result) => result.field_count === result.fields.length)
 
 export function publicFormFields(value: unknown): unknown {
@@ -83,12 +70,13 @@ const formBatchChangeSchema = z.object({
   page_index: z.number().int().min(0),
   field_id: formFieldIdSchema,
   label: z.string().max(256),
-  kind: z.enum(['text', 'checkbox']),
+  kind: z.enum(['text', 'checkbox', 'choice']),
   rect: rectSchema,
   before: formValueSchema,
   after: formValueSchema
 }).superRefine((change, context) => {
-  if ((change.kind === 'text' && (typeof change.before !== 'string' || typeof change.after !== 'string')) ||
+  if (((change.kind === 'text' || change.kind === 'choice') &&
+       (typeof change.before !== 'string' || typeof change.after !== 'string')) ||
       (change.kind === 'checkbox' && (typeof change.before !== 'boolean' || typeof change.after !== 'boolean'))) {
     context.addIssue({ code: 'custom', message: 'form field value does not match its kind' })
   }
