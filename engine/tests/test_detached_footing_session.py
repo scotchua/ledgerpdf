@@ -58,7 +58,7 @@ def test_long_valid_label_and_large_former_physical_position_survive():
 
 @pytest.mark.parametrize("change", [
     lambda s: s.update(formatVersion=10),
-    lambda s: s.update(formatVersion=12),
+    lambda s: s.update(formatVersion=13),
     lambda s: s["footingExceptions"][0].pop("removedPage"),
     lambda s: s["footingExceptions"][0]["removedPage"].update(label=42),
     lambda s: s["pages"].append({"id": "removed"}),
@@ -87,7 +87,7 @@ def test_checksum_and_unknown_model_fail_closed_after_both_anchors_change():
         assert result["found"] and not result["payload_intact"] and "session" not in result
 
         future = deepcopy(original)
-        future["session"]["formatVersion"] = 12
+        future["session"]["formatVersion"] = 13
         body = json.dumps(future["session"], separators=(",", ":"), sort_keys=True).encode()
         future["payload_sha256"] = sha256(body).hexdigest()
         _replace_both(pdf, future)

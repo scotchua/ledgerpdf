@@ -4435,3 +4435,14 @@ button.preflight-anyway.armed:hover:not(:disabled) {
     box-shadow: 0 -6px 20px rgb(0 0 0 / 0.16);
   }
 }
+.connector-navigation {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 8px;
+  padding: 2px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+.connector-navigation button { min-height: 44px; }
+.connector-navigation span { padding-block: 8px; }

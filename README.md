@@ -56,6 +56,9 @@ tapes that show their addends, and link a figure to the page that supports it.
   from each. Inspect added and removed text lines alongside both rendered
   pages and a visual difference image. You can match different page numbers
   when an insertion moved a schedule. Comparison leaves both files intact.
+- **Follow paired references.** Select a numbered or lettered connector to
+  jump to its partner on the lead sheet or supporting schedule. The pair
+  stays linked when the marks move and when pages are reordered.
 - **Extract selected pages.** Enter physical pages in the order you want, such
   as `5, 2-3`. Review their original page labels and any omitted links or
   bookmarks before saving a new PDF.

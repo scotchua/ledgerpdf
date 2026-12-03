@@ -49,6 +49,7 @@ import {
   movePages,
   pageForSourceIndex,
   refNote,
+  resolveConnectorPeer,
   newSession,
   normalizeStamp,
   nudgeBookmarkDepth,
@@ -2014,9 +2015,189 @@ async function main(): Promise<number> {
     )
     const ends = (pair.session.marks ?? []).filter((m) => m.kind === 'conn')
     check(
-      'each end points at the other PAGE, never at a position',
-      ends.length === 2 && ends[0].refTarget === p2 && ends[1].refTarget === p1,
-      JSON.stringify(ends.map((m) => m.refTarget))
+      'new connector ends persist reciprocal stable mark identities',
+      ends.length === 2 && ends[0].peerMarkId === ends[1].id &&
+        ends[1].peerMarkId === ends[0].id &&
+        resolveConnectorPeer(pair.session, ends[0])?.id === ends[1].id &&
+        resolveConnectorPeer(pair.session, ends[1])?.id === ends[0].id &&
+        pair.session.formatVersion === 12,
+      JSON.stringify(ends.map((m) => [m.id, m.peerMarkId]))
+    )
+    const exactSpec = toExportSpec(pair.session, '/tmp/connector-exact.pdf')
+    check(
+      'new connector links export each current mark footprint and exact counterpart point',
+      exactSpec.links?.length === 2 &&
+        exactSpec.links.some((link) => link.page === p1 && link.target_page === p2 &&
+          Math.abs(link.rect_n[0] - 0.28) < 1e-9 && link.target_point_n?.[0] === 0.6 &&
+          link.target_point_n?.[1] === 0.5) &&
+        exactSpec.links.some((link) => link.page === p2 && link.target_page === p1 &&
+          link.target_point_n?.[0] === 0.3 && link.target_point_n?.[1] === 0.25),
+      JSON.stringify(exactSpec.links)
+    )
+    const movedEnd = updateMark(pair.session, ends[0].id, { nx: 0.42, ny: 0.33 })
+    const movedSpec = toExportSpec(movedEnd, '/tmp/connector-moved.pdf')
+    check(
+      'moving a connector derives a new click footprint and reciprocal landing point',
+      !!movedSpec.links?.some((link) => link.page === p1 &&
+        Math.abs(link.rect_n[0] - 0.4) < 1e-9) &&
+        !!movedSpec.links?.some((link) => link.page === p2 &&
+          link.target_point_n?.[0] === 0.42 && link.target_point_n?.[1] === 0.33),
+      JSON.stringify(movedSpec.links)
+    )
+    const rotatedPair = rotatePages(movedEnd, [p2], 90)
+    const rotatedTarget = rotatedPair.marks!.find((m) => m.id === ends[1].id)!
+    check(
+      'rotating a destination derives its new exact visual point',
+      !!toExportSpec(rotatedPair, '/tmp/connector-rotated.pdf').links?.some((link) =>
+        link.page === p1 && link.target_point_n?.[0] === rotatedTarget.nx &&
+        link.target_point_n?.[1] === rotatedTarget.ny),
+      JSON.stringify(rotatedTarget)
+    )
+    const sameFirst = placeConnector(cx, { page: p1, nx: 0.2, ny: 0.3, size: 24, label: 'A' })
+    const samePair = placeConnector(sameFirst.session,
+      { page: p1, nx: 0.7, ny: 0.8, size: 24, label: 'A' })
+    const sameEnds = samePair.session.marks!.filter((mark) => mark.kind === 'conn')
+    check(
+      'same-page pair has exact reciprocal links without a redundant printed page reference',
+      samePair.paired && samePair.sameSide && samePair.session.links?.length === 2 &&
+        resolveConnectorPeer(samePair.session, sameEnds[0])?.id === sameEnds[1].id &&
+        refNote(samePair.session, sameEnds[0]) === undefined &&
+        !!toExportSpec(samePair.session, '/tmp/connector-same-page.pdf').links?.every((link) =>
+          link.page === p1 && link.target_page === p1 && !!link.target_point_n),
+      JSON.stringify(samePair.session.links)
+    )
+    check(
+      'a sound exact pair is not reported as a connector integrity issue, including same-page',
+      connectorIssues(pair.session).length === 0 && connectorIssues(samePair.session).length === 0
+    )
+    const third = placeConnector(pair.session,
+      { page: p1, nx: 0.8, ny: 0.8, size: 24, label: '1' })
+    const thirdMark = third.session.marks!.find((mark) => mark.id === third.id)!
+    check(
+      'a third same-label mark stays unpaired without breaking the explicit first pair',
+      !third.paired && resolveConnectorPeer(third.session, thirdMark) === null &&
+        resolveConnectorPeer(third.session, ends[0])?.id === ends[1].id &&
+        toExportSpec(third.session, '/tmp/connector-third.pdf').links?.length === 2,
+      JSON.stringify(third.session.marks)
+    )
+    check(
+      'the third loose mark creates one finding without flagging the explicit pair',
+      connectorIssues(third.session).length === 1 &&
+        connectorIssues(third.session)[0].kind === 'unpaired' &&
+        connectorIssues(third.session)[0].pageIds.length === 1
+    )
+    const duplicateClaim = {
+      ...third.session,
+      marks: third.session.marks!.map((mark) => mark.id === third.id
+        ? { ...mark, peerMarkId: ends[0].id } : mark)
+    }
+    check(
+      'a competing identity claim or duplicate mark ID fails closed',
+      resolveConnectorPeer(duplicateClaim, ends[0]) === null &&
+        resolveConnectorPeer({ ...pair.session, marks: [...pair.session.marks!, ends[0]] }, ends[0]) === null,
+      JSON.stringify(duplicateClaim.marks)
+    )
+    const stalePrintedTarget = {
+      ...pair.session,
+      marks: pair.session.marks!.map((mark) => mark.id === ends[0].id
+        ? { ...mark, refTarget: p1 } : mark)
+    }
+    check(
+      'a new pair with a stale saved page reference has no exact destination or printed see note',
+      resolveConnectorPeer(stalePrintedTarget, stalePrintedTarget.marks[0]) === null &&
+        refNote(stalePrintedTarget, stalePrintedTarget.marks[0]) === undefined &&
+        toExportSpec(stalePrintedTarget, '/tmp/connector-stale-note.pdf').links?.length === 0
+    )
+    check(
+      'stale cross-page and same-page links are visible in connector integrity review',
+      connectorIssues(stalePrintedTarget).some((finding) => finding.kind === 'broken-reference') &&
+        connectorIssues({ ...samePair.session, links: samePair.session.links!.slice(1) })
+          .some((finding) => finding.kind === 'broken-reference')
+    )
+    const removedEnd = removeMarks(pair.session, [ends[1].id])
+    check(
+      'removing a paired mark suppresses both the stale printed reference and jump',
+      resolveConnectorPeer(removedEnd, removedEnd.marks![0]) === null &&
+        refNote(removedEnd, removedEnd.marks![0]) === undefined &&
+        toExportSpec(removedEnd, '/tmp/connector-removed.pdf').links?.length === 0,
+      JSON.stringify(toExportSpec(removedEnd, '/tmp/connector-removed.pdf').links)
+    )
+    check(
+      'a removed exact endpoint remains an explicit broken-reference finding',
+      connectorIssues(removedEnd).length === 1 &&
+        connectorIssues(removedEnd)[0].kind === 'broken-reference'
+    )
+    const agentRun = beginRun(first.session)
+    const agentPair = placeConnector(agentRun.session,
+      { page: p2, nx: 0.6, ny: 0.5, size: 24, label: '1' })
+    const revertedPair = revertRun(endRun(agentPair.session), agentRun.run).session
+    const survivingEnd = revertedPair.marks!.find((mark) => mark.id === first.id)!
+    check(
+      'agent reversal leaves no stale exact jump or printed see reference',
+      resolveConnectorPeer(revertedPair, survivingEnd) === null &&
+        refNote(revertedPair, survivingEnd) === undefined &&
+        (toExportSpec(revertedPair, '/tmp/connector-reverted.pdf').links ?? []).length === 0 &&
+        nextConnectorLabel(revertedPair, 'number') === '2' &&
+        !placeConnector(revertedPair,
+          { page: p2, nx: 0.6, ny: 0.5, size: 24, label: '1' }).paired,
+      JSON.stringify({ marks: revertedPair.marks, links: revertedPair.links,
+        specLinks: toExportSpec(revertedPair, '/tmp/connector-reverted.pdf').links })
+    )
+    check(
+      'new exact identities persist as v12 and malformed identity fields fail closed',
+      toSaved(pair.session).formatVersion === 12 &&
+        'error' in parseSession({ ...pair.session, marks: pair.session.marks!.map((mark) =>
+          mark.id === ends[0].id ? { ...mark, peerMarkId: 123 } : mark) }) &&
+        'error' in parseSession({ ...pair.session, links: pair.session.links!.map((link, index) =>
+          index === 0 ? { ...link, connectorToMarkId: undefined } : link) }) &&
+        'error' in parseSession({ ...pair.session, marks: {} })
+    )
+    const oldPageOnly = {
+      ...pair.session,
+      formatVersion: 8,
+      marks: pair.session.marks!.map(({ peerMarkId: _peer, ...mark }) => mark),
+      links: pair.session.links!.map(({ connectorFromMarkId: _from,
+        connectorToMarkId: _to, ...link }) => link)
+    }
+    const oldParsed = parseSession(JSON.parse(JSON.stringify(oldPageOnly)))
+    check(
+      'legacy page-only connector links reopen without an invented exact destination',
+      'session' in oldParsed &&
+        resolveConnectorPeer(oldParsed.session, oldParsed.session.marks![0]) === null &&
+        !!toExportSpec(oldParsed.session, '/tmp/connector-legacy.pdf').links?.every((link) =>
+          link.target_point_n === undefined) &&
+        refNote(oldParsed.session, oldParsed.session.marks![0]) ===
+          `see p.${oldParsed.session.pages.findIndex((page) => page.id === p2) + 1}`,
+      'session' in oldParsed ? JSON.stringify(oldParsed.session.links) : oldParsed.error
+    )
+    check(
+      'legacy reciprocal page-only references retain their established review result',
+      'session' in oldParsed && connectorIssues(oldParsed.session).length === 0
+    )
+    check(
+      'an exact connector in a pre-v12 file is refused instead of silently downgraded',
+      'error' in parseSession({ ...pair.session, formatVersion: 8 })
+    )
+    const manyMarks = Array.from({ length: 4_000 }, (_, index) => ({
+      ...ends[0], id: `mk_scale_${index}`, kind: 'text' as const,
+      text: 'S', peerMarkId: undefined, refTarget: undefined
+    }))
+    const manyLinks = Array.from({ length: 4_000 }, (_, index) => ({
+      ...pair.session.links![0], id: `ln_scale_${index}`,
+      connectorFromMarkId: undefined, connectorToMarkId: undefined
+    }))
+    const scaled = {
+      ...pair.session,
+      marks: [...pair.session.marks!, ...manyMarks],
+      links: [...pair.session.links!, ...manyLinks]
+    }
+    const scaledSpec = toExportSpec(scaled, '/tmp/connector-scale.pdf')
+    check(
+      'large ordinary mark/link sets keep exact connector output and ordinary links',
+      scaledSpec.annotations.length === pair.session.marks!.length + manyMarks.length &&
+        scaledSpec.links?.length === pair.session.links!.length + manyLinks.length &&
+        scaledSpec.links?.filter((link) => !!link.target_point_n).length === 2 &&
+        connectorIssues(scaled).length === 0
     )
 
     const reopenedPair = parseSession(JSON.parse(JSON.stringify(pair.session)))
@@ -2039,13 +2220,10 @@ async function main(): Promise<number> {
     })
     const reopenedHostilePair = parseSession(hostilePair)
     check(
-      'reopen drops a link whose target page no longer exists',
-      'session' in reopenedHostilePair &&
-        (reopenedHostilePair.session.links ?? []).length === 2 &&
-        reopenedHostilePair.session.links!.every((link) => link.target !== 'pg_missing'),
-      'session' in reopenedHostilePair
-        ? JSON.stringify(reopenedHostilePair.session.links)
-        : reopenedHostilePair.error
+      'v12 reopen refuses a damaged exact connector link rather than dropping identity evidence',
+      'error' in reopenedHostilePair,
+      'error' in reopenedHostilePair ? reopenedHostilePair.error
+        : JSON.stringify(reopenedHostilePair.session.links)
     )
 
     // The whole reason refTarget holds a page id: reorder the binder and the
@@ -2069,6 +2247,116 @@ async function main(): Promise<number> {
         nextConnectorLabel(pair.session, 'letter') === 'A',
       `${nextConnectorLabel(first.session, 'number')} / ${nextConnectorLabel(pair.session, 'number')}`
     )
+
+    // Delete one physical endpoint, save the editable PDF, and read it through
+    // a fresh engine process. The surviving mark keeps its historical peer ID
+    // but cannot jump or print a reference to a deleted page.
+    const deletedPairPage = deletePages(pair.session, [p2])
+    const orphanSaved = toSaved(deletedPairPage)
+    const orphanOutput = path.join(REPO, 'spike', 'out', 'connector-orphan-roundtrip.pdf')
+    const orphanWritten = await runEngine({
+      cmd: 'export', binder: toExportSpec(deletedPairPage, orphanOutput, { embedSession: true })
+    })
+    const orphanOpened = orphanWritten.ok
+      ? await runEngine({ cmd: 'open_binder', path: orphanOutput }) : null
+    const orphanParsed = parseSession(orphanOpened?.binder?.session)
+    const reopenedOrphan = 'session' in orphanParsed
+      ? orphanParsed.session.marks?.find((mark) => mark.id === ends[0].id) : undefined
+    check(
+      'delete endpoint -> save -> new engine process open retains a readable unavailable orphan',
+      orphanSaved.formatVersion === 12 && orphanWritten.ok === true &&
+        orphanOpened?.binder?.found === true && orphanOpened.binder.payload_intact === true &&
+        'session' in orphanParsed && !!reopenedOrphan &&
+        reopenedOrphan.peerMarkId === ends[1].id &&
+        !orphanParsed.session.pages.some((page) => page.id === p2) &&
+        resolveConnectorPeer(orphanParsed.session, reopenedOrphan) === null &&
+        refNote(orphanParsed.session, reopenedOrphan) === undefined &&
+        connectorIssues(orphanParsed.session).some((finding) => finding.kind === 'broken-reference'),
+      `export=${orphanWritten.ok} opened=${orphanOpened?.binder?.found ?? false} ` +
+        `intact=${orphanOpened?.binder?.payload_intact ?? false} ` +
+        `parse=${'error' in orphanParsed ? orphanParsed.error : 'ok'}`
+    )
+    if ('session' in orphanParsed && orphanWritten.ok) {
+      const workingCopy = path.join(REPO, 'spike', 'out',
+        `connector-orphan-working-${process.pid}.pdf`)
+      const cleaned = await runEngine({ cmd: 'clean_copy', path: orphanOutput, output: workingCopy })
+      const probed = cleaned.ok ? await runEngine({ cmd: 'probe', path: workingCopy }) : null
+      const rebound = probed?.ok
+        ? rebindToBinder(orphanParsed.session, probed.probe, workingCopy,
+          'connector-orphan-working.pdf') : null
+      const reboundMark = rebound?.session.marks?.find((mark) => mark.id === ends[0].id)
+      check(
+        'desktop reopen rebind keeps the orphan identity unavailable after stripping the session shell',
+        cleaned.ok === true && probed?.ok === true && !!rebound && !rebound.error &&
+          !!reboundMark && reboundMark.peerMarkId === ends[1].id &&
+          resolveConnectorPeer(rebound.session, reboundMark) === null &&
+          refNote(rebound.session, reboundMark) === undefined,
+        `clean=${cleaned.ok} probe=${probed?.ok ?? false} rebind=${rebound?.error ?? 'ok'}`
+      )
+    }
+    if (orphanWritten.ok) {
+      const lastGoodBytes = await readFile(orphanOutput)
+      const changed = (change: (raw: any) => void): Session => {
+        const raw = JSON.parse(JSON.stringify(pair.session))
+        change(raw)
+        return raw as Session
+      }
+      const malformed: Array<[string, Session]> = [
+        ['mark page', changed((raw) => { raw.marks[0].page = 'pg_missing' })],
+        ['mark position', changed((raw) => { raw.marks[0].nx = 1.25 })],
+        ['mark size', changed((raw) => { raw.marks[0].size = 999 })],
+        ['connector label', changed((raw) => { raw.marks[0].text = '12A' })],
+        ['link page', changed((raw) => { raw.links[0].target = 'pg_missing' })],
+        ['link rectangle', changed((raw) => { raw.links[0].rect[0] = -0.1 })],
+        ['partial link identity', changed((raw) => { delete raw.links[0].connectorToMarkId })],
+        ['duplicate mark ID', changed((raw) => { raw.marks.push({ ...raw.marks[0] }) })],
+        ['duplicate link ID', changed((raw) => { raw.links.push({ ...raw.links[0] }) })],
+        ['duplicate page ID', changed((raw) => { raw.pages[1].id = raw.pages[0].id })],
+        ['page source', changed((raw) => { raw.pages[0].source = 'src_missing' })],
+        ['page rotation', changed((raw) => { raw.pages[0].rotate = 45 })],
+        ['page label', changed((raw) => { raw.pages[0].sourceLabel = 'L'.repeat(1_025) })],
+        ['non-array marks', changed((raw) => { raw.marks = {} })],
+        ['non-array links', changed((raw) => { raw.links = {} })]
+      ]
+      for (const [name, damaged] of malformed) {
+        let saveRefused = false
+        let exportRefused = false
+        try { toSaved(damaged) } catch { saveRefused = true }
+        try { toExportSpec(damaged, orphanOutput, { embedSession: true }) }
+        catch { exportRefused = true }
+        check(
+          `v12 malformed ${name} is refused by save, export preflight and reopen`,
+          saveRefused && exportRefused && 'error' in parseSession(damaged),
+          `save=${saveRefused} export=${exportRefused}`
+        )
+      }
+      for (const version of [8, 9, 10, 11]) {
+        const old = changed(raw => {
+          raw.formatVersion = version
+          raw.marks = [p1, p2].map(page => ({
+            id: 'mk_old', kind: 'tick', page, nx: -0.01, ny: 0.4, size: 8
+          }))
+          raw.links = [
+            { id: 'ln_old', page: p1, target: p2, rect: [-0.01, 0.1, 0.2, 0.2] },
+            { id: 'ln_removed', page: p1, target: 'pg_removed', rect: [0.1, 0.1, 0.2, 0.2] }
+          ]
+        })
+        const opened = parseSession(old)
+        if ('error' in opened) throw new Error(opened.error)
+        const firstEnd = placeConnector(opened.session, { page: p1, nx: .2, ny: .2, size: 24, label: '2' })
+        const secondEnd = placeConnector(firstEnd.session, { page: p2, nx: .4, ny: .4, size: 24, label: '2' })
+        const upgraded = parseSession(toSaved(secondEnd.session))
+        check(`format ${version} can add exact connectors and retain its original ordinary marks and links`,
+          'session' in upgraded && upgraded.session.formatVersion === 12 &&
+          upgraded.session.marks?.filter(mark => mark.id === 'mk_old' && mark.size === 8).length === 2 &&
+          !upgraded.session.links?.some(link => link.id === 'ln_removed') &&
+          upgraded.session.links?.find(link => link.id === 'ln_old')?.rect[0] === -0.01)
+      }
+      check(
+        'invalid v12 connector snapshots never replace the last good PDF',
+        (await readFile(orphanOutput)).equals(lastGoodBytes)
+      )
+    }
 
     // The font ratio exists in session.ts and in appearance.py. If they drift,
     // a connector reading "12" on screen exports with its digits crossing the

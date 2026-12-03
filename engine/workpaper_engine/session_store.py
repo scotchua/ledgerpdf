@@ -39,7 +39,7 @@ from .graphic_stamps import normalized_graphic_state
 
 PAYLOAD_NAME = "workpaper.session.json"
 SESSION_ENVELOPE_VERSION = 1
-MAX_SESSION_FORMAT_VERSION = 11
+MAX_SESSION_FORMAT_VERSION = 12
 DETACHED_FINDING_FORMAT_VERSION = 11
 
 #: Annotations generated from the editable session carry `/WPT_Data`.
@@ -101,7 +101,8 @@ def _validate_saved_findings(session: dict) -> None:
     version = session.get("formatVersion")
     if type(version) is not int or not 1 <= version <= MAX_SESSION_FORMAT_VERSION:
         raise ValueError("Unsupported editable session format version.")
-    pages = session.get("pages")
+    # The original single-file v1 payload named its stable page table binder_pages.
+    pages = session.get("pages", session.get("binder_pages") if version == 1 else None)
     if not isinstance(pages, list) or any(not isinstance(page, dict) or
                                           not isinstance(page.get("id"), str) for page in pages):
         raise ValueError("Invalid editable session pages.")

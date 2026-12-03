@@ -10,6 +10,7 @@
 import {
   agentCreatedItems,
   connectorsUsed,
+  resolvedConnectorPeers,
   coverIsStale,
   revertibleRunItems,
   statusCounts,
@@ -238,6 +239,8 @@ function reciprocalLinkExists(session: Session, from: string, to: string): boole
 
 export function connectorIssues(session: Session): ConnectorIssue[] {
   const issues: ConnectorIssue[] = []
+  const exactPeers = resolvedConnectorPeers(session)
+  const pageNumberById = new Map(session.pages.map((page, index) => [page.id, index + 1]))
   const issue = (
     label: string,
     kind: ConnectorIssue['kind'],
@@ -247,11 +250,24 @@ export function connectorIssues(session: Session): ConnectorIssue[] {
     kind,
     pageIds,
     pageNumbers: pageIds
-      .map((pageId) => session.pages.findIndex((page) => page.id === pageId) + 1)
-      .filter((pageNumber) => pageNumber > 0)
+      .map((pageId) => pageNumberById.get(pageId))
+      .filter((pageNumber): pageNumber is number => pageNumber !== undefined)
   })
   for (const [label, marks] of connectorsUsed(session)) {
     const pageIds = [...new Set(marks.map((mark) => mark.page))]
+    if (marks.some((mark) => mark.peerMarkId)) {
+      const broken = marks.filter((mark) => mark.peerMarkId &&
+        exactPeers.get(mark.id)?.id !== mark.peerMarkId)
+      if (broken.length) {
+        issues.push(issue(label, 'broken-reference', [...new Set(broken.map((mark) => mark.page))]))
+      }
+      const loose = marks.filter((mark) => !mark.peerMarkId)
+      if (loose.length) {
+        issues.push(issue(label, loose.length === 1 ? 'unpaired' : 'too-many-ends',
+          [...new Set(loose.map((mark) => mark.page))]))
+      }
+      continue
+    }
     if (marks.length === 1) {
       issues.push(issue(label, 'unpaired', pageIds))
       continue

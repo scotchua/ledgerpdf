@@ -26,6 +26,7 @@ enum PDFNoteCopyError: LocalizedError {
     case invalidPage
     case invalidPoint
     case invalidContents
+    case invalidHighlight
     case verificationFailed
 
     var errorDescription: String? {
@@ -34,7 +35,8 @@ enum PDFNoteCopyError: LocalizedError {
         case .invalidPage: return "Choose one physical page in the opened PDF."
         case .invalidPoint: return "Tap a point inside the visible page."
         case .invalidContents: return "Enter 1–1000 printable characters for this note."
-        case .verificationFailed: return "The note copy did not preserve the original PDF."
+        case .invalidHighlight: return "Select 1–32 distinct text lines inside the visible page."
+        case .verificationFailed: return "The annotated copy could not be verified."
         }
     }
 }
@@ -234,11 +236,11 @@ private struct PDFStructure {
         let bytes = [UInt8](source)
         guard bytes.count >= 32, bytes.count <= 32 * 1024 * 1024,
               bytes.starts(with: Array("%PDF-".utf8)) else {
-            throw PDFNoteCopyError.unsupported("Notes support ordinary PDFs up to 32 MiB.")
+            throw PDFNoteCopyError.unsupported("Native annotation copies support ordinary PDFs up to 32 MiB.")
         }
         if Array(bytes.prefix(min(bytes.count, 2048)))
             .containsSubsequence(Array("/Linearized".utf8)) {
-            throw PDFNoteCopyError.unsupported("Linearized PDFs need a new ordinary copy before notes.")
+            throw PDFNoteCopyError.unsupported("Linearized PDFs need a new ordinary copy before native annotations.")
         }
         let marker = Array("startxref".utf8)
         let lower = max(0, bytes.count - 4096)
@@ -302,7 +304,7 @@ private struct PDFStructure {
               let rootSpan = trailer["/Root"], let root = Self.reference(bytes, rootSpan),
               root.generation == 0 else {
             throw PDFNoteCopyError.unsupported(
-                "Notes require one unsigned, unencrypted, classic PDF revision."
+                "Native annotation copies require one unsigned, unencrypted, classic PDF revision."
             )
         }
         let allowedTrailer = Set(["/Size", "/Root", "/Info", "/ID"])
@@ -371,14 +373,14 @@ private struct PDFStructure {
         guard forbiddenCatalog.allSatisfy({ catalog[$0] == nil }) &&
               !catalog.keys.contains(where: { $0.hasPrefix("/WPT_") }) else {
             throw PDFNoteCopyError.unsupported(
-                "Notes are unavailable for forms, tags, attachments, actions or private review PDFs."
+                "Native annotation copies are unavailable for forms, tags, attachments, actions or private review PDFs."
             )
         }
         var found: [PDFRef] = []
         var visited: Set<PDFRef> = []
         try walkPages(pageRoot, parent: nil, depth: 0, visited: &visited, found: &found)
         guard !found.isEmpty && found.count <= 200 else {
-            throw PDFNoteCopyError.unsupported("Notes support PDFs of 1–200 ordinary pages.")
+            throw PDFNoteCopyError.unsupported("Native annotation copies support PDFs of 1–200 ordinary pages.")
         }
         self.pages = found
         try preflightOutlines(catalog)
@@ -389,7 +391,7 @@ private struct PDFStructure {
             !bytes.containsSubsequence(Array($0.utf8))
         }) else {
             throw PDFNoteCopyError.unsupported(
-                "Notes are unavailable for private, signed, attached, scripted or dynamic PDFs."
+                "Native annotation copies are unavailable for private, signed, attached, scripted or dynamic PDFs."
             )
         }
         guard let provider = CGDataProvider(data: source as CFData),
@@ -489,7 +491,7 @@ private struct PDFStructure {
             }
             found.append(ref)
             guard found.count <= 200 else {
-                throw PDFNoteCopyError.unsupported("This PDF has too many pages for notes.")
+                throw PDFNoteCopyError.unsupported("This PDF has too many pages for native annotations.")
             }
         case "/Pages":
             guard let kidsSpan = dictionary["/Kids"],
@@ -528,7 +530,7 @@ private struct PDFStructure {
         cursor.skip()
         guard cursor.position < span.end,
               bytes[cursor.position] == UInt8(ascii: "[") else {
-            throw PDFNoteCopyError.unsupported("Notes require direct local page destinations.")
+            throw PDFNoteCopyError.unsupported("Native annotation copies require direct local page destinations.")
         }
         cursor.position += 1
         let pageSpan = try cursor.value()
@@ -687,7 +689,7 @@ private struct PDFStructure {
                           Set(actionEntries.keys).isSubset(of: ["/Type", "/S", "/D", "/URI"]),
                           actionEntries["/Next"] == nil else {
                         throw PDFNoteCopyError.unsupported(
-                            "Notes refuse scripted, remote or launch link actions."
+                            "Native annotation copies refuse scripted, remote or launch link actions."
                         )
                     }
                     if kind == "/GoTo" {
@@ -706,7 +708,7 @@ private struct PDFStructure {
                               rawURI.allSatisfy({ $0 >= 0x21 && $0 <= 0x7e && $0 != 0x5c }),
                               (rawURI.starts(with: Array("https://".utf8)) ||
                                rawURI.starts(with: Array("http://".utf8))) else {
-                            throw PDFNoteCopyError.unsupported("Notes support only ordinary web links.")
+                            throw PDFNoteCopyError.unsupported("Native annotation copies support only ordinary web links.")
                         }
                     }
                 }
@@ -722,6 +724,141 @@ private extension Array where Element == UInt8 {
             self[index..<(index + sequence.count)].elementsEqual(sequence)
         }
     }
+}
+
+private struct AppendedPDFAnnotation {
+    let data: Data
+    let priorAnnotations: [PDFRef]
+}
+
+/// The single append path for the narrow native note and highlight writers.
+/// It replaces only the chosen page dictionary's /Annots reference, then adds
+/// one appearance, annotation and annotation-array object in a new revision.
+/// Read the new revision itself before handing its bytes to a repair-tolerant PDF reader.
+private func verifyAnnotationRevision(_ output: Data, prefix: Int, previous: Int,
+                                      root: PDFRef, size: Int, bodies: [Int: Data]) throws {
+    let tail = Data(output.dropFirst(prefix))
+    let marker = Data("startxref\n".utf8)
+    let eof = Data("%%EOF\n".utf8)
+    guard tail.suffix(eof.count) == eof, let offsetField = tail.range(of: marker, options: .backwards),
+          offsetField.upperBound < tail.endIndex - eof.count,
+          let absolute = Int(String(decoding: tail[offsetField.upperBound..<(tail.endIndex - eof.count)],
+                                    as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)),
+          absolute >= prefix, absolute - prefix < offsetField.lowerBound else {
+        throw PDFNoteCopyError.verificationFailed
+    }
+    let bytes = [UInt8](tail)
+    let xref = absolute - prefix
+    var cursor = PDFCursor(bytes, position: xref, end: offsetField.lowerBound)
+    try cursor.expect("xref")
+    var found = Set<Int>()
+    while true {
+        let firstWord = try cursor.word()
+        if firstWord == "trailer" { break }
+        guard let first = Int(firstWord), let count = Int(try cursor.word()), first > 0,
+              first < size, count > 0, count <= bodies.count, count <= size - first
+        else { throw PDFNoteCopyError.verificationFailed }
+        for number in first..<(first + count) {
+            guard let offset = Int(try cursor.word()), offset >= prefix, offset - prefix < xref,
+                  try cursor.word() == "00000", try cursor.word() == "n",
+                  let body = bodies[number], found.insert(number).inserted
+            else { throw PDFNoteCopyError.verificationFailed }
+            let expected = Data("\(number) 0 obj\n".utf8) + body + Data("\nendobj\n".utf8)
+            let relative = offset - prefix
+            guard expected.count <= xref - relative,
+                  tail[relative..<(relative + expected.count)].elementsEqual(expected)
+            else { throw PDFNoteCopyError.verificationFailed }
+        }
+    }
+    let trailer = try cursor.dictionary()
+    func value(_ key: String) -> String? {
+        trailer[key].map { String(decoding: bytes[$0.start..<$0.end], as: UTF8.self) }
+    }
+    cursor.skip()
+    guard cursor.position == offsetField.lowerBound, found == Set(bodies.keys),
+          value("/Size") == String(size), value("/Prev") == String(previous),
+          value("/Root") == root.source, trailer["/ID"] != nil
+    else { throw PDFNoteCopyError.verificationFailed }
+}
+
+private func appendPDFAnnotation(snapshot: Data, structure: PDFStructure,
+                                 pageIndex: Int, annotationID: String,
+                                 appearanceBody: Data,
+                                 annotationBody: (Int, PDFRef) -> Data) throws -> AppendedPDFAnnotation {
+    let pageRef = structure.pages[pageIndex]
+    let originalPage = try structure.objectDictionary(pageRef)
+    let priorAnnotations = try structure.annotations(on: pageRef)
+    let appearanceNumber = structure.size
+    let annotationNumber = structure.size + 1
+    let annotsNumber = structure.size + 2
+    guard annotsNumber < 20_000, pageRef.number < structure.size else {
+        throw PDFNoteCopyError.unsupported("This PDF has too many objects for an annotation.")
+    }
+    let newAnnotsRef = PDFRef(number: annotsNumber, generation: 0)
+    let pageBody: Data
+    if let old = originalPage.entries["/Annots"] {
+        pageBody = Data(structure.bytes[originalPage.span.start..<old.start]) +
+            Data(newAnnotsRef.source.utf8) +
+            Data(structure.bytes[old.end..<originalPage.span.end])
+    } else {
+        let end = originalPage.span.end
+        pageBody = Data(structure.bytes[originalPage.span.start..<(end - 2)]) +
+            Data((" /Annots " + newAnnotsRef.source + " ").utf8) +
+            Data(structure.bytes[(end - 2)..<end])
+    }
+    let annotationRefs = (priorAnnotations + [PDFRef(number: annotationNumber, generation: 0)])
+        .map(\.source).joined(separator: " ")
+    let annotsBody = Data(("[ " + annotationRefs + " ]").utf8)
+
+    var output = snapshot
+    if output.last != 10 { output.append(10) }
+    var offsets: [Int: Int] = [:]
+    func appendObject(_ number: Int, _ body: Data) {
+        offsets[number] = output.count
+        output.append(Data("\(number) 0 obj\n".utf8))
+        output.append(body)
+        output.append(Data("\nendobj\n".utf8))
+    }
+    let markup = annotationBody(appearanceNumber, pageRef)
+    appendObject(appearanceNumber, appearanceBody)
+    appendObject(annotationNumber, markup)
+    appendObject(annotsNumber, annotsBody)
+    appendObject(pageRef.number, pageBody)
+    let newXref = output.count
+    var xref = "xref\n"
+    let sorted = offsets.keys.sorted()
+    var groupStart = 0
+    while groupStart < sorted.count {
+        var groupEnd = groupStart + 1
+        while groupEnd < sorted.count && sorted[groupEnd] == sorted[groupEnd - 1] + 1 {
+            groupEnd += 1
+        }
+        let group = sorted[groupStart..<groupEnd]
+        xref += "\(group.first!) \(group.count)\n"
+        for number in group {
+            xref += String(format: "%010d 00000 n \n", offsets[number]!)
+        }
+        groupStart = groupEnd
+    }
+    xref += "trailer << /Size \(structure.size + 3) /Root \(structure.root.source)"
+    if let info = structure.info { xref += " /Info \(info.source)" }
+    var xrefBytes = Data(xref.utf8)
+    let sourceSHA = SHA256.hash(data: snapshot).map { String(format: "%02x", $0) }.joined()
+    xrefBytes.append(Data(" /ID [".utf8))
+    xrefBytes.append(structure.firstID ?? Data("<\(sourceSHA.prefix(32))>".utf8))
+    let secondID = SHA256.hash(data: Data((UUID().uuidString + annotationID + sourceSHA).utf8))
+        .map { String(format: "%02x", $0) }.joined()
+    xrefBytes.append(Data(" <\(secondID.prefix(32))>]".utf8))
+    xrefBytes.append(Data(" /Prev \(structure.xrefOffset) >>\nstartxref\n\(newXref)\n%%EOF\n".utf8))
+    output.append(xrefBytes)
+    guard output.count <= 32 * 1024 * 1024 else {
+        throw PDFNoteCopyError.unsupported("The annotation copy exceeds 32 MiB.")
+    }
+    try verifyAnnotationRevision(output, prefix: snapshot.count, previous: structure.xrefOffset,
+                                 root: structure.root, size: structure.size + 3,
+                                 bodies: [appearanceNumber: appearanceBody, annotationNumber: markup,
+                                          annotsNumber: annotsBody, pageRef.number: pageBody])
+    return AppendedPDFAnnotation(data: output, priorAnnotations: priorAnnotations)
 }
 
 enum PDFNoteCopy {
@@ -843,27 +980,6 @@ enum PDFNoteCopy {
         let x = min(max(point.x - iconSize / 2, crop.minX), crop.maxX - iconSize)
         let y = min(max(point.y - iconSize / 2, crop.minY), crop.maxY - iconSize)
         let rect = CGRect(x: x, y: y, width: iconSize, height: iconSize)
-        let pageRef = structure.pages[pageIndex]
-        let originalPage = try structure.objectDictionary(pageRef)
-        let priorAnnotations = try structure.annotations(on: pageRef)
-        let appearanceNumber = structure.size
-        let noteNumber = structure.size + 1
-        let annotsNumber = structure.size + 2
-        guard annotsNumber < 20_000, pageRef.number < structure.size else {
-            throw PDFNoteCopyError.unsupported("This PDF has too many objects for a note.")
-        }
-        let newAnnotsRef = PDFRef(number: annotsNumber, generation: 0)
-        let pageBody: Data
-        if let old = originalPage.entries["/Annots"] {
-            pageBody = Data(structure.bytes[originalPage.span.start..<old.start]) +
-                Data(newAnnotsRef.source.utf8) +
-                Data(structure.bytes[old.end..<originalPage.span.end])
-        } else {
-            let end = originalPage.span.end
-            pageBody = Data(structure.bytes[originalPage.span.start..<(end - 2)]) +
-                Data((" /Annots " + newAnnotsRef.source + " ").utf8) +
-                Data(structure.bytes[(end - 2)..<end])
-        }
         let sourceSHA = digest(snapshot)
         var noteID = ""
         for _ in 0..<8 {
@@ -884,7 +1000,7 @@ enum PDFNoteCopy {
         let appearanceBody = Data((
             "<< /Type /XObject /Subtype /Form /BBox [0 0 24 24] /Resources << >> " +
             "/Length \(appearance.count) >>\nstream\n"
-        ).utf8) + appearance + Data("endstream".utf8)
+        ).utf8) + appearance + Data("\nendstream".utf8)
         let rectText = [rect.minX, rect.minY, rect.maxX, rect.maxY]
             .map { pdfNumber($0) }.joined(separator: " ")
         let date = DateFormatter()
@@ -892,65 +1008,21 @@ enum PDFNoteCopy {
         date.timeZone = TimeZone(secondsFromGMT: 0)
         date.dateFormat = "'D:'yyyyMMddHHmmss'Z'"
         let timestamp = date.string(from: Date())
-        let noteBody = Data((
-            "<< /Type /Annot /Subtype /Text /Rect [\(rectText)] /Contents <\(unicodeHex(contents))> " +
-            "/NM (\(noteID)) /P \(pageRef.source) /M (\(timestamp)) " +
-            "/F 4 /Name /Note /Open false " +
-            "/AP << /N \(appearanceNumber) 0 R >> >>"
-        ).utf8)
-        let annotationRefs = (priorAnnotations + [PDFRef(number: noteNumber, generation: 0)])
-            .map(\.source).joined(separator: " ")
-        let annotsBody = Data(("[ " + annotationRefs + " ]").utf8)
-
-        var output = snapshot
-        if output.last != 10 { output.append(10) }
-        var offsets: [Int: Int] = [:]
-        func appendObject(_ number: Int, _ body: Data) {
-            offsets[number] = output.count
-            output.append(Data("\(number) 0 obj\n".utf8))
-            output.append(body)
-            output.append(Data("\nendobj\n".utf8))
+        let appended = try appendPDFAnnotation(snapshot: snapshot, structure: structure,
+            pageIndex: pageIndex, annotationID: noteID, appearanceBody: appearanceBody) {
+            appearanceNumber, pageRef in
+            Data((
+                "<< /Type /Annot /Subtype /Text /Rect [\(rectText)] /Contents <\(unicodeHex(contents))> " +
+                "/NM (\(noteID)) /P \(pageRef.source) /M (\(timestamp)) " +
+                "/F 4 /Name /Note /Open false " +
+                "/AP << /N \(appearanceNumber) 0 R >> >>"
+            ).utf8)
         }
-        appendObject(appearanceNumber, appearanceBody)
-        appendObject(noteNumber, noteBody)
-        appendObject(annotsNumber, annotsBody)
-        appendObject(pageRef.number, pageBody)
-        let newXref = output.count
-        var xref = "xref\n"
-        let sorted = offsets.keys.sorted()
-        var groupStart = 0
-        while groupStart < sorted.count {
-            var groupEnd = groupStart + 1
-            while groupEnd < sorted.count && sorted[groupEnd] == sorted[groupEnd - 1] + 1 {
-                groupEnd += 1
-            }
-            let group = sorted[groupStart..<groupEnd]
-            xref += "\(group.first!) \(group.count)\n"
-            for number in group {
-                xref += String(format: "%010d 00000 n \n", offsets[number]!)
-            }
-            groupStart = groupEnd
-        }
-        xref += "trailer << /Size \(structure.size + 3) /Root \(structure.root.source)"
-        if let info = structure.info { xref += " /Info \(info.source)" }
-        var xrefBytes = Data(xref.utf8)
-        // The permanent first ID follows the source; absent IDs are derived
-        // from its immutable bytes. A fresh random second ID identifies the
-        // new revision. Keep an existing literal first ID as exact bytes.
-        xrefBytes.append(Data(" /ID [".utf8))
-        xrefBytes.append(structure.firstID ?? Data("<\(sourceSHA.prefix(32))>".utf8))
-        let secondID = digest(Data((UUID().uuidString + noteID + sourceSHA).utf8))
-        xrefBytes.append(Data(" <\(secondID.prefix(32))>]".utf8))
-        xrefBytes.append(Data(" /Prev \(structure.xrefOffset) >>\nstartxref\n\(newXref)\n%%EOF\n".utf8))
-        output.append(xrefBytes)
-        guard output.count <= 32 * 1024 * 1024 else {
-            throw PDFNoteCopyError.unsupported("The note copy exceeds 32 MiB.")
-        }
-        try verify(source: snapshot, output: output, pageIndex: pageIndex,
+        try verify(source: snapshot, output: appended.data, pageIndex: pageIndex,
                    contents: contents, noteID: noteID, rect: rect,
-                   priorAnnotations: priorAnnotations)
-        return PDFNoteCopyResult(data: output, sourceSHA256: sourceSHA,
-                                 outputSHA256: digest(output), noteID: noteID,
+                   priorAnnotations: appended.priorAnnotations)
+        return PDFNoteCopyResult(data: appended.data, sourceSHA256: sourceSHA,
+                                 outputSHA256: digest(appended.data), noteID: noteID,
                                  pageIndex: pageIndex, rect: rect)
     }
 
@@ -1007,6 +1079,175 @@ enum PDFNoteCopy {
                 }
                 guard notes.count == 1, saved.annotations.count == priorAnnotations.count + 1,
                       output.range(of: Data(("/NM (" + noteID + ")").utf8)) != nil else {
+                    throw PDFNoteCopyError.verificationFailed
+                }
+            }
+        }
+    }
+}
+
+/// The caller supplies already verified, horizontal source-space text boxes.
+/// No recognized text is serialized into the annotation or returned here.
+struct PDFHighlightCopyResult {
+    let data: Data
+    let sourceSHA256: String
+    let outputSHA256: String
+    let pageIndex: Int
+    let annotationID: String
+    let lineRects: [CGRect]
+}
+
+enum PDFHighlightCopy {
+    static let maximumLines = 32
+
+    static func make(snapshot: Data, pageIndex: Int,
+                     lineRects: [CGRect]) throws -> PDFHighlightCopyResult {
+        let structure = try PDFStructure(snapshot)
+        // A transparent Multiply appearance is outside PDF/A-1's graphics
+        // model. OutputIntent documents are conservatively excluded; ordinary
+        // PDF/A-1 also carries XMP /Metadata, which common preflight rejects.
+        if try structure.objectDictionary(structure.root).entries["/OutputIntents"] != nil {
+            throw PDFNoteCopyError.unsupported(
+                "Transparent highlights are unavailable for output-intent PDFs.")
+        }
+        guard pageIndex >= 0 && pageIndex < structure.pages.count else {
+            throw PDFNoteCopyError.invalidPage
+        }
+        guard let original = PDFDocument(data: snapshot),
+              let targetPage = original.page(at: pageIndex) else {
+            throw PDFNoteCopyError.verificationFailed
+        }
+        let crop = targetPage.bounds(for: .cropBox)
+        guard (1...maximumLines).contains(lineRects.count),
+              crop.width.isFinite, crop.height.isFinite,
+              crop.width > 0, crop.height > 0 else {
+            throw PDFNoteCopyError.invalidHighlight
+        }
+        var seen: Set<String> = []
+        for rect in lineRects {
+            guard rect.minX.isFinite, rect.minY.isFinite,
+                  rect.maxX.isFinite, rect.maxY.isFinite,
+                  rect.size.width >= 0.25, rect.size.height >= 0.25,
+                  rect.minX >= crop.minX, rect.minY >= crop.minY,
+                  rect.maxX <= crop.maxX, rect.maxY <= crop.maxY else {
+                throw PDFNoteCopyError.invalidHighlight
+            }
+            let key = [rect.minX, rect.minY, rect.maxX, rect.maxY]
+                .map(pdfNumber).joined(separator: " ")
+            guard seen.insert(key).inserted else {
+                throw PDFNoteCopyError.invalidHighlight
+            }
+        }
+        let union = lineRects.dropFirst().reduce(lineRects[0]) { $0.union($1) }
+        let rotation = ((targetPage.rotation % 360) + 360) % 360
+        guard [0, 90, 180, 270].contains(rotation) else {
+            throw PDFNoteCopyError.invalidHighlight
+        }
+        // PDF Highlight /QuadPoints are visual TL, TR, BL, BR. A page's /Rotate
+        // changes which source-space corners occupy those displayed positions.
+        func visualQuad(_ rect: CGRect) -> [CGFloat] {
+            let l = rect.minX, r = rect.maxX, b = rect.minY, t = rect.maxY
+            switch rotation {
+            case 90: return [l,b, l,t, r,b, r,t]
+            case 180: return [r,b, l,b, r,t, l,t]
+            case 270: return [r,t, r,b, l,t, l,b]
+            default: return [l,t, r,t, l,b, r,b]
+            }
+        }
+        let quadText = lineRects.flatMap(visualQuad).map(pdfNumber).joined(separator: " ")
+        let rectText = [union.minX, union.minY, union.maxX, union.maxY]
+            .map(pdfNumber).joined(separator: " ")
+        let appearance = Data((["q", "/GS0 gs", "1 0.91 0 rg"] + lineRects.map { rect in
+            "\(pdfNumber(rect.minX)) \(pdfNumber(rect.minY)) " +
+            "\(pdfNumber(rect.width)) \(pdfNumber(rect.height)) re"
+        } + ["f", "Q", ""]).joined(separator: "\n").utf8)
+        let appearanceBody = Data((
+            "<< /Type /XObject /Subtype /Form /BBox [\(rectText)] " +
+            "/Resources << /ExtGState << /GS0 << /Type /ExtGState " +
+            "/ca 0.38 /BM /Multiply >> >> >> /Length \(appearance.count) >>\nstream\n"
+        ).utf8) + appearance + Data("\nendstream".utf8)
+        var annotationID = ""
+        for _ in 0..<8 {
+            let candidate = "wpt-highlight-" + UUID().uuidString.lowercased()
+            if !structure.bytes.containsSubsequence(Array(candidate.utf8)) {
+                annotationID = candidate
+                break
+            }
+        }
+        guard !annotationID.isEmpty else {
+            throw PDFNoteCopyError.unsupported("Could not create a unique highlight identifier.")
+        }
+        let date = DateFormatter()
+        date.locale = Locale(identifier: "en_US_POSIX")
+        date.timeZone = TimeZone(secondsFromGMT: 0)
+        date.dateFormat = "'D:'yyyyMMddHHmmss'Z'"
+        let timestamp = date.string(from: Date())
+        let appended = try appendPDFAnnotation(snapshot: snapshot, structure: structure,
+            pageIndex: pageIndex, annotationID: annotationID,
+            appearanceBody: appearanceBody) { appearanceNumber, pageRef in
+            Data((
+                "<< /Type /Annot /Subtype /Highlight /Rect [\(rectText)] " +
+                "/QuadPoints [\(quadText)] /NM (\(annotationID)) " +
+                "/P \(pageRef.source) /M (\(timestamp)) /F 4 " +
+                "/C [1 0.91 0] /BM /Multiply " +
+                "/AP << /N \(appearanceNumber) 0 R >> >>"
+            ).utf8)
+        }
+        try verify(source: snapshot, output: appended.data, pageIndex: pageIndex,
+                   annotationID: annotationID, rect: union,
+                   priorAnnotationCount: appended.priorAnnotations.count)
+        return PDFHighlightCopyResult(data: appended.data,
+            sourceSHA256: digest(snapshot), outputSHA256: digest(appended.data),
+            pageIndex: pageIndex, annotationID: annotationID, lineRects: lineRects)
+    }
+
+    private static func pdfNumber(_ number: CGFloat) -> String {
+        String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), Double(number))
+    }
+
+    private static func digest(_ bytes: Data) -> String {
+        SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func verify(source: Data, output: Data, pageIndex: Int,
+                               annotationID: String, rect: CGRect,
+                               priorAnnotationCount: Int) throws {
+        guard output.starts(with: source),
+              let sourceProvider = CGDataProvider(data: source as CFData),
+              let outputProvider = CGDataProvider(data: output as CFData),
+              let beforeCore = CGPDFDocument(sourceProvider),
+              let afterCore = CGPDFDocument(outputProvider),
+              beforeCore.numberOfPages == afterCore.numberOfPages,
+              let before = PDFDocument(data: source),
+              let after = PDFDocument(data: output),
+              before.pageCount == after.pageCount else {
+            throw PDFNoteCopyError.verificationFailed
+        }
+        for index in 0..<before.pageCount {
+            guard let old = before.page(at: index), let new = after.page(at: index),
+                  old.bounds(for: .mediaBox).nearlyEquals(new.bounds(for: .mediaBox)),
+                  old.bounds(for: .cropBox).nearlyEquals(new.bounds(for: .cropBox)),
+                  old.rotation == new.rotation, old.label == new.label,
+                  old.string == new.string,
+                  new.annotations.count == old.annotations.count + (index == pageIndex ? 1 : 0)
+            else { throw PDFNoteCopyError.verificationFailed }
+            for (original, saved) in zip(old.annotations, new.annotations) {
+                guard original.type == saved.type,
+                      original.bounds.nearlyEquals(saved.bounds),
+                      original.contents == saved.contents else {
+                    throw PDFNoteCopyError.verificationFailed
+                }
+            }
+            if index == pageIndex {
+                let matching = new.annotations.filter {
+                    $0.type == "Highlight" &&
+                    ($0.value(forAnnotationKey: .name) as? String) == annotationID &&
+                    $0.bounds.nearlyEquals(rect) &&
+                    ($0.contents ?? "").isEmpty
+                }
+                guard matching.count == 1,
+                      old.annotations.count == priorAnnotationCount,
+                      output.range(of: Data(("/NM (" + annotationID + ")").utf8)) != nil else {
                     throw PDFNoteCopyError.verificationFailed
                 }
             }

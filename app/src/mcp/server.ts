@@ -100,6 +100,7 @@ import {
   connectorsUsed,
   legendEntries,
   nextConnectorLabel,
+  resolveConnectorPeer,
   placeConnector,
   setLegend,
   deletePages,
@@ -2636,6 +2637,59 @@ registerTool(
           : `Placed connector ${chosen} and tied it to its other end. It is clickable in the exported PDF and prints the page number, resolved at export so a reorder cannot make it lie.`
         : `Placed connector ${chosen} on ${pageId}. Place ${chosen} again on the page it ties to and the pair becomes a reference.`
     )
+  }
+)
+
+registerTool(
+  'binder_connector_peer',
+  {
+    title: 'Find the exact other end of a connector',
+    description: 'Read-only lookup by stable connector mark ID in the current binder. A paired result gives the reciprocal saved mark ID, current physical page and logical label, and its exact normalized center. A legacy page reference returns only a current page, never a guessed figure. Orphaned, stale, absent and ambiguous connectors return no destination. This never changes the active binder or page.',
+    inputSchema: {
+      markId: z.string().min(1).max(128).describe('Stable ID of an existing connector mark')
+    }
+  },
+  async ({ markId }) => {
+    const matches = (session.marks ?? []).filter((mark) => mark.id === markId)
+    if (matches.length !== 1 || matches[0].kind !== 'conn') {
+      return fail('No unique current connector has that mark ID.')
+    }
+    const mark = matches[0]
+    const sourceIndex = session.pages.findIndex((page) => page.id === mark.page)
+    if (sourceIndex < 0 || !Number.isFinite(mark.nx) || !Number.isFinite(mark.ny) ||
+        mark.nx < 0 || mark.nx > 1 || mark.ny < 0 || mark.ny > 1) {
+      return fail('The connector mark is not on a current page at a valid position.')
+    }
+    const source = {
+      markId: mark.id, pageId: mark.page, pageNumber: sourceIndex + 1,
+      pageLabel: formatBinderPageLabel(session, sourceIndex), nx: mark.nx, ny: mark.ny
+    }
+    const peer = resolveConnectorPeer(session, mark)
+    if (peer) {
+      const peerIndex = session.pages.findIndex((page) => page.id === peer.page)
+      // The resolver promises a live page and valid center. Check again at the
+      // public boundary before reporting an exact figure destination.
+      if (peerIndex < 0 || !Number.isFinite(peer.nx) || !Number.isFinite(peer.ny) ||
+          peer.nx < 0 || peer.nx > 1 || peer.ny < 0 || peer.ny > 1) {
+        return text(JSON.stringify({ status: 'unavailable', source }))
+      }
+      return text(JSON.stringify({ status: 'paired', source, peer: {
+        markId: peer.id, pageId: peer.page, pageNumber: peerIndex + 1,
+        pageLabel: formatBinderPageLabel(session, peerIndex), nx: peer.nx, ny: peer.ny
+      } }))
+    }
+    // A legacy reference named only a page. It has no durable peer identity,
+    // so even a matching label on that page cannot provide a figure location.
+    if (!mark.peerMarkId && mark.refTarget) {
+      const targetIndex = session.pages.findIndex((page) => page.id === mark.refTarget)
+      if (targetIndex >= 0) {
+        return text(JSON.stringify({ status: 'page-only', source, targetPage: {
+          pageId: mark.refTarget, pageNumber: targetIndex + 1,
+          pageLabel: formatBinderPageLabel(session, targetIndex)
+        } }))
+      }
+    }
+    return text(JSON.stringify({ status: 'unavailable', source }))
   }
 )
 

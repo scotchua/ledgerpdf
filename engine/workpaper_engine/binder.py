@@ -15,7 +15,8 @@ Binder spec (JSON-friendly dict):
       {"kind": "tape", "page": "pg3", "nx": 0.6, "ny": 0.62,
        "lines": ["  100.00", ...], "tape": {...structured...}, "author": "CB"}
   ],
-  "links":    [{"page": "pg1", "rect_n": [x0,y0,x1,y1], "target_page": "pg3"}],
+  "links":    [{"page": "pg1", "rect_n": [x0,y0,x1,y1], "target_page": "pg3",
+                "target_point_n": [nx,ny]}],  # optional exact visual target; absent => /Fit
   "bookmarks":[{"title": "...", "page": "pg1", "children": [...]}],
   "flatten":  false,   # true = paint marks into page content, not annotations
   "session":  {...},   # the editable session, embedded in the binder (issue #3).
@@ -27,6 +28,7 @@ Binder spec (JSON-friendly dict):
 from __future__ import annotations
 
 import os
+import math
 from contextlib import ExitStack
 from pathlib import Path
 from uuid import uuid4
@@ -47,6 +49,44 @@ def _page_geom(page_obj: pikepdf.Object) -> PageGeom:
 def _fit_dest(out: pikepdf.Pdf, page_index: int) -> Array:
     """Explicit /Fit destination to a page in the output document."""
     return Array([out.pages[page_index].obj, Name.Fit])
+
+
+def _connector_dest(out: pikepdf.Pdf, page_index: int, link: dict) -> Array:
+    """Frame a paired connector with nearby ink on its final target page.
+
+    Absent points retain the historical whole-page jump. A present malformed
+    point fails export instead of silently making a plausible but wrong link.
+    /FitR uses a bounded visual CropBox window instead of /XYZ, whose chosen
+    point lands at the viewer's top-left edge. The point remains exact in the
+    public connector metadata. /UserUnit scales the raw destination coordinates
+    on display and must not be applied a second time here.
+    """
+    if "target_point_n" not in link:
+        return _fit_dest(out, page_index)
+    point = link["target_point_n"]
+    if (not isinstance(point, (list, tuple)) or len(point) != 2 or
+            any(type(value) not in (float, int) or not math.isfinite(value) or
+                not 0 <= value <= 1 for value in point)):
+        raise ValueError("invalid connector target point")
+    target = out.pages[page_index].obj
+    geom = _page_geom(target)
+    dw, dh = geom.display_size
+    # At least one full 72-unit supported connector plus 24 units of context,
+    # and roughly half the displayed page in either dimension. Tiny pages use
+    # their entire CropBox. All dimensions are raw PDF user units, matching the
+    # review mark appearance; /UserUnit is applied by the viewer.
+    def visual_window(center: float, extent: float) -> tuple[float, float]:
+        span = min(extent, max(extent * .55, 96.0))
+        start = min(max(center * extent - span / 2, 0.0), extent - span)
+        return start / extent, (start + span) / extent
+
+    left, right = visual_window(float(point[0]), dw)
+    top, bottom = visual_window(float(point[1]), dh)
+    corners = [visual_to_user(geom, x, y) for x, y in
+               ((left, top), (right, top), (left, bottom), (right, bottom))]
+    return Array([target, Name.FitR,
+                  min(x for x, _ in corners), min(y for _, y in corners),
+                  max(x for x, _ in corners), max(y for _, y in corners)])
 
 
 def _source_dest(out: pikepdf.Pdf, page_index: int, rect_n: list[float]) -> Array:
@@ -312,7 +352,7 @@ def export_binder(spec: dict) -> dict:
                 idx = final_index[ln["page"]]
                 page_obj = out.pages[idx].obj
                 geom = _page_geom(page_obj)
-                dest = _fit_dest(out, final_index[ln["target_page"]])
+                dest = _connector_dest(out, final_index[ln["target_page"]], ln)
                 annot = appearance.make_link(
                     out, geom, tuple(ln["rect_n"]), dest, nm=f"wpt-link-{i:04d}"
                 )

@@ -23,6 +23,21 @@ occurrences. Close Find to give the page more room while keeping the selected
 text highlighted. Scans without a saved text layer need OCR before Find can
 read them. The search reports incomplete coverage when it reaches a limit.
 
+To keep a highlight, select the intended Find occurrence and tap **Highlight
+result**. Inspect the actual highlighted page in the preview, enter a new PDF
+filename, and choose a folder in Files. The new annotation is a standard
+yellow PDF highlight. A match that wraps across lines gets a separate
+highlight band for each line. Other occurrences are left alone.
+
+The first version supports up to four lines and 256 printable ASCII characters
+of dark, horizontal, left-to-right text, with at least two letters or digits
+per line. Rotated pages qualify when the text reads horizontally on screen.
+LedgerPDF checks individual character positions and rendered ink on both the
+original and the reopened copy. Pages with images, arbitrary graphics,
+invisible text or uncertain character positions show an explanation. The
+writer also checks the file eligibility used for **Add note**. The original
+PDF stays at its original location.
+
 **Add note** places one standard PDF sticky note on an eligible page. Tap the
 page, enter the note, and review the preview. Choose a folder in Files and a
 new filename to save. Recipients with a PDF annotation viewer can read the
@@ -45,6 +60,7 @@ The fixture generator uses the already installed Python test environment
 engine/.venv/bin/python ipad/Tests/make_fixture.py /tmp/ledgerpdf-reader-test.pdf
 engine/.venv/bin/python ipad/Tests/make_outline_fixture.py /tmp/ledgerpdf-outline-test.pdf
 engine/.venv/bin/python ipad/Tests/make_find_fixture.py /tmp/ledgerpdf-find-test.pdf
+engine/.venv/bin/python ipad/Tests/make_highlight_fixture.py /tmp/ledgerpdf-highlight-test.pdf
 note_fixtures="$(mktemp -d)"
 engine/.venv/bin/python ipad/Tests/make_note_fixture.py "$note_fixtures"
 # Use an installed, booted iPad simulator. Replace this value with its UDID.
@@ -58,6 +74,7 @@ container="$(xcrun simctl get_app_container "$sim_id" org.ledgerpdf.reader data)
 cp /tmp/ledgerpdf-reader-test.pdf "$container/Documents/ledgerpdf-reader-test.pdf"
 cp /tmp/ledgerpdf-outline-test.pdf "$container/Documents/ledgerpdf-outline-test.pdf"
 cp /tmp/ledgerpdf-find-test.pdf "$container/Documents/ledgerpdf-find-test.pdf"
+cp /tmp/ledgerpdf-highlight-test.pdf "$container/Documents/ledgerpdf-highlight-test.pdf"
 cp "$note_fixtures/ordinary.pdf" "$container/Documents/ledgerpdf-note-test.pdf"
 cp "$note_fixtures/private.pdf" "$container/Documents/ledgerpdf-note-protected-test.pdf"
 cp "$note_fixtures/ordinary.pdf" "$container/Documents/ledgerpdf-note-change-test.pdf"

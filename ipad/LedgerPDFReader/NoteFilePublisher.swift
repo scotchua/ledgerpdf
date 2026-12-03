@@ -20,7 +20,7 @@ enum NotePublishError: LocalizedError {
         case .folderUnavailable: return "Choose an available folder in Files."
         case .cannotWrite: return "The PDF could not be created in that folder. Choose another folder."
         case .cleanupFailed(let stage):
-            return "The note copy was not saved, and temporary file \(stage) could not be removed. Inspect the chosen folder before sharing it."
+            return "The annotated copy was not saved, and temporary file \(stage) could not be removed. Inspect the chosen folder before sharing it."
         case .publishedUnverified(let name, let stage):
             let temporary = stage.map { " Temporary file \($0) may also remain." } ?? ""
             return "A file named \(name) may have been created, but its contents could not be verified. Do not share it; inspect the chosen folder.\(temporary)"

@@ -22,8 +22,10 @@ import { z } from 'zod'
 import { checkGraphicState, usedGraphicAssets, type GraphicAsset, type GraphicStamp } from '../../shared/graphic-stamps'
 
 // v8 preserves figure destinations and independent footing exceptions.
-// v9 adds graphic artwork; v10 protects the saved calculator register.
-export const SESSION_FORMAT_VERSION = 11
+// v9 adds graphic artwork; v10 protects the saved calculator register;
+// v12 preserves exact connector endpoint identities across saved copies.
+export const SESSION_FORMAT_VERSION = 12
+const PAIRED_CONNECTOR_SESSION_VERSION = 12
 const MEMORY_SESSION_VERSION = 10
 const DETACHED_FINDING_SESSION_VERSION = 11
 const GRAPHIC_SESSION_VERSION = 9
@@ -529,6 +531,8 @@ export interface Mark extends Provenance {
    * clickable half; this is the half that survives being printed.
    */
   refTarget?: string
+  /** Reciprocal stable mark ID for a confirmed new connector pair. */
+  peerMarkId?: string
   /** ISO timestamp — part of the review record. */
   created?: string
 }
@@ -555,6 +559,9 @@ export interface Link extends Provenance {
   target: string
   /** Clickable rect in visual coords: [nx0, ny0, nx1, ny1]. */
   rect: [number, number, number, number]
+  /** New connector links derive both endpoints from current mark positions. */
+  connectorFromMarkId?: string
+  connectorToMarkId?: string
   /** What the reference is about — for the journal and the inventory. */
   label?: string
   created?: string
@@ -790,7 +797,7 @@ export interface ExportSpec {
    * Internal links, a separate array because the engine builds them in its own
    * pass (binder.py step 4) against the final page order.
    */
-  links?: Array<{ page: string; target_page: string; rect_n: number[] }>
+  links?: Array<{ page: string; target_page: string; rect_n: number[]; target_point_n?: [number, number] }>
   /**
    * Burn our marks into the page content instead of writing them as
    * annotations. For a binder that leaves the building: nothing to drag off,
@@ -1305,6 +1312,8 @@ export function endRun(session: Session): Session {
  */
 export function toSaved(session: Session): Session {
   checkGraphicState(session)
+  const connectorError = validateConnectorSnapshot(session)
+  if (connectorError) throw new Error(`${connectorError} The binder was not saved.`)
   const livePageIds = new Set(session.pages.map((page) => page.id))
   const exceptions = footingExceptionsSchema.safeParse(session.footingExceptions ?? [])
   if (!exceptions.success || exceptions.data.some((item) =>
@@ -1325,7 +1334,10 @@ export function toSaved(session: Session): Session {
   const graphicAssets = usedGraphicAssets(session, true)
   const hasGraphics = !!Object.keys(graphicAssets).length || !!saved.graphicStamps?.length ||
     !!saved.marks?.some(mark => mark.kind === 'graphic')
-  const formatVersion = exceptions.data.some((item) => item.removedPage)
+  const exactConnectors = usesExactConnectorPairs(saved)
+  const formatVersion = exactConnectors || saved.formatVersion >= PAIRED_CONNECTOR_SESSION_VERSION
+    ? PAIRED_CONNECTOR_SESSION_VERSION
+    : exceptions.data.some((item) => item.removedPage)
     ? DETACHED_FINDING_SESSION_VERSION
     : saved.calculatorMemoryCents !== undefined ? MEMORY_SESSION_VERSION
     : hasGraphics ? GRAPHIC_SESSION_VERSION : TEXT_SESSION_VERSION
@@ -1336,6 +1348,99 @@ export function toSaved(session: Session): Session {
     return { ...textOnly, formatVersion }
   }
   return { ...saved, graphicAssets, formatVersion }
+}
+
+function usesExactConnectorPairs(s: Partial<Session>): boolean {
+  return (Array.isArray(s.marks) && s.marks.some((mark) => mark?.peerMarkId !== undefined)) ||
+    (Array.isArray(s.links) && s.links.some((link) =>
+      link?.connectorFromMarkId !== undefined || link?.connectorToMarkId !== undefined))
+}
+
+/** Same v12 gate at save and reopen. An orphaned peer ID is valid history. */
+function validateConnectorSnapshot(s: Partial<Session>): string | undefined {
+  const exact = usesExactConnectorPairs(s)
+  if (!exact && (s.formatVersion ?? 0) < PAIRED_CONNECTOR_SESSION_VERSION) return undefined
+  if (exact && (s.formatVersion ?? 0) < PAIRED_CONNECTOR_SESSION_VERSION) {
+    return 'The saved connector identities require binder format 12.'
+  }
+  if (!Array.isArray(s.sources) || !Array.isArray(s.pages) ||
+      (s.marks !== undefined && !Array.isArray(s.marks)) ||
+      (s.links !== undefined && !Array.isArray(s.links))) {
+    return 'The saved connector or link inventory is damaged.'
+  }
+  const pairedMarks = (s.marks ?? []).filter(mark => mark?.peerMarkId !== undefined)
+  const ownedLinks = (s.links ?? []).filter(link =>
+    link?.connectorFromMarkId !== undefined || link?.connectorToMarkId !== undefined)
+  const endpointPages = new Set([...pairedMarks.map(mark => mark.page),
+    ...ownedLinks.flatMap(link => [link.page, link.target])])
+  const sourceIds = new Set(s.sources.map((source) => source?.id))
+  const pageIds = new Set(s.pages.map((page) => page?.id))
+  const pairedPages = s.pages.filter(page => endpointPages.has(page?.id))
+  const endpointSources = new Set(pairedPages.map(page => page?.source))
+  const pairedSources = s.sources.filter(source => endpointSources.has(source?.id))
+  if (new Set(pairedSources.map(source => source?.id)).size !== pairedSources.length ||
+      pairedSources.some(source => !source || typeof source.id !== 'string' || !source.id))
+    return 'The saved connector source identities are damaged.'
+  if (new Set(pairedPages.map(page => page?.id)).size !== pairedPages.length ||
+      pairedPages.some((page) => !page || typeof page.id !== 'string' || !page.id ||
+        typeof page.source !== 'string' || !sourceIds.has(page.source) ||
+        !Number.isSafeInteger(page.index) || page.index < 0 ||
+        ![0, 90, 180, 270].includes(page.rotate ?? 0) ||
+        (page.sourceLabel !== undefined && (typeof page.sourceLabel !== 'string' ||
+          page.sourceLabel.length > 2048 || Array.from(page.sourceLabel).length > 1024)))) {
+    return 'The saved connector page identities are damaged.'
+  }
+  const markIds = new Set<string>()
+  const protectedMarkIds = new Set(pairedMarks.flatMap(mark => [mark.id, mark.peerMarkId]))
+  for (const mark of s.marks ?? []) {
+    if (!protectedMarkIds.has(mark?.id) && mark?.peerMarkId === undefined) continue
+    if (!mark || typeof mark !== 'object' || typeof mark.id !== 'string' ||
+        !mark.id || markIds.has(mark.id)) {
+      return 'The saved connector mark identities are damaged.'
+    }
+    markIds.add(mark.id)
+    if (!(MARK_KINDS as readonly string[]).includes(mark.kind) ||
+        typeof mark.page !== 'string' || !pageIds.has(mark.page) ||
+        !validConnectorPosition(mark) ||
+        !Number.isFinite(mark.size) || mark.size < MARK_SIZE_MIN || mark.size > MARK_SIZE_MAX ||
+        (mark.kind === 'date' && !formatCalendarDate(mark.date)) ||
+        (mark.refTarget !== undefined &&
+          (typeof mark.refTarget !== 'string' || !mark.refTarget))) {
+      return 'The saved connector mark positions or page identities are damaged.'
+    }
+    if (mark.peerMarkId === undefined) continue
+    if (mark.kind !== 'conn' || typeof mark.peerMarkId !== 'string' ||
+        !mark.peerMarkId || mark.peerMarkId === mark.id ||
+        typeof mark.text !== 'string' || !VALID_CONNECTOR_LABELS.has(mark.text)) {
+      return 'The saved connector positions or page identities are damaged.'
+    }
+  }
+  const linkIds = new Set<string>()
+  const protectedLinkIds = new Set(ownedLinks.map(link => link.id))
+  for (const link of s.links ?? []) {
+    if (!protectedLinkIds.has(link?.id) && link?.connectorFromMarkId === undefined &&
+        link?.connectorToMarkId === undefined) continue
+    if (!link || typeof link !== 'object' || typeof link.id !== 'string' ||
+        !link.id || linkIds.has(link.id)) {
+      return 'The saved connector link identities are damaged.'
+    }
+    linkIds.add(link.id)
+    if (typeof link.page !== 'string' || !pageIds.has(link.page) ||
+        typeof link.target !== 'string' || !pageIds.has(link.target) ||
+        !Array.isArray(link.rect) || link.rect.length !== 4 ||
+        link.rect.some((value) => typeof value !== 'number' ||
+          !Number.isFinite(value) || value < 0 || value > 1) ||
+        link.rect[0] > link.rect[2] || link.rect[1] > link.rect[3]) {
+      return 'The saved connector link positions or page identities are damaged.'
+    }
+    if (link.connectorFromMarkId === undefined && link.connectorToMarkId === undefined) continue
+    if (typeof link.connectorFromMarkId !== 'string' || !link.connectorFromMarkId ||
+        typeof link.connectorToMarkId !== 'string' || !link.connectorToMarkId ||
+        link.connectorFromMarkId === link.connectorToMarkId) {
+      return 'The saved connector link positions or page identities are damaged.'
+    }
+  }
+  return undefined
 }
 
 function usesGraphicStamps(s: Partial<Session>): boolean {
@@ -1527,6 +1632,8 @@ export function updateMark(session: Session, id: string, patch: Partial<Mark>): 
         date: _date,
         assetId: _assetId,
         meaning: _meaning,
+        peerMarkId: _peerMarkId,
+        refTarget: _refTarget,
         ...editable
       } = patch
       if (m.kind === 'date' || m.kind === 'graphic') delete editable.text
@@ -2392,6 +2499,116 @@ export function connectorLabels(): string[] {
   ]
 }
 
+function validConnectorPosition(mark: Mark): boolean {
+  return Number.isFinite(mark.nx) && Number.isFinite(mark.ny) &&
+    mark.nx >= 0 && mark.nx <= 1 && mark.ny >= 0 && mark.ny <= 1
+}
+
+interface ConnectorLookup {
+  pages: Set<string>
+  pageNumbers: Map<string, number>
+  marksById: Map<string, Mark[]>
+  incoming: Map<string, Mark[]>
+  linksByMarkId: Map<string, number[]>
+  links: Link[]
+}
+
+function connectorLookup(session: Session): ConnectorLookup {
+  const marksById = new Map<string, Mark[]>()
+  const incoming = new Map<string, Mark[]>()
+  for (const mark of session.marks ?? []) {
+    const sameId = marksById.get(mark.id)
+    if (sameId) sameId.push(mark)
+    else marksById.set(mark.id, [mark])
+    if (mark.peerMarkId) {
+      const claims = incoming.get(mark.peerMarkId)
+      if (claims) claims.push(mark)
+      else incoming.set(mark.peerMarkId, [mark])
+    }
+  }
+  const links = session.links ?? []
+  const linksByMarkId = new Map<string, number[]>()
+  links.forEach((link, index) => {
+    for (const id of new Set([link.connectorFromMarkId, link.connectorToMarkId])) {
+      if (id) {
+        const owned = linksByMarkId.get(id)
+        if (owned) owned.push(index)
+        else linksByMarkId.set(id, [index])
+      }
+    }
+  })
+  return {
+    pages: new Set(session.pages.map((page) => page.id)),
+    pageNumbers: new Map(session.pages.map((page, index) => [page.id, index + 1])),
+    marksById,
+    incoming,
+    linksByMarkId,
+    links
+  }
+}
+
+const VALID_CONNECTOR_LABELS = new Set(connectorLabels())
+
+function resolveConnectorPeerWithLookup(lookup: ConnectorLookup, mark: Mark): Mark | null {
+  if (mark.kind !== 'conn' || !mark.peerMarkId || !validConnectorPosition(mark)) return null
+  const label = (mark.text ?? '').trim()
+  if (!VALID_CONNECTOR_LABELS.has(label)) return null
+  const currentGroup = lookup.marksById.get(mark.id) ?? []
+  const peerGroup = lookup.marksById.get(mark.peerMarkId) ?? []
+  if (currentGroup.length !== 1 || peerGroup.length !== 1) return null
+  const current = currentGroup[0]
+  const peer = peerGroup[0]
+  if (current.kind !== 'conn' || current.page !== mark.page ||
+      current.nx !== mark.nx || current.ny !== mark.ny ||
+      current.peerMarkId !== mark.peerMarkId || current.text !== mark.text ||
+      current.refTarget !== mark.refTarget ||
+      peer.kind !== 'conn' || peer.id === mark.id ||
+      (peer.text ?? '').trim() !== label || peer.peerMarkId !== mark.id ||
+      !validConnectorPosition(peer) ||
+      (peer.page === mark.page
+        ? mark.refTarget !== undefined || peer.refTarget !== undefined
+        : mark.refTarget !== peer.page || peer.refTarget !== mark.page) ||
+      (lookup.incoming.get(mark.id) ?? []).length !== 1 ||
+      (lookup.incoming.get(peer.id) ?? []).length !== 1 ||
+      !lookup.pages.has(mark.page) || !lookup.pages.has(peer.page)) return null
+  const ownedIndices = new Set([
+    ...(lookup.linksByMarkId.get(mark.id) ?? []),
+    ...(lookup.linksByMarkId.get(peer.id) ?? [])
+  ])
+  if (ownedIndices.size !== 2) return null
+  const owned = [...ownedIndices].map((index) => lookup.links[index])
+  if (!owned.some((link) => link.connectorFromMarkId === mark.id &&
+        link.connectorToMarkId === peer.id && link.page === mark.page && link.target === peer.page) ||
+      !owned.some((link) => link.connectorFromMarkId === peer.id &&
+        link.connectorToMarkId === mark.id && link.page === peer.page && link.target === mark.page)) {
+    return null
+  }
+  return peer
+}
+
+/**
+ * Resolve only a saved, reciprocal identity pair. A matching label alone is
+ * never enough: after removal or rollback, no endpoint is guessed. A third
+ * unpaired mark with the same label does not invalidate the first explicit
+ * pair; any competing identity claim does. Legacy page-only references have
+ * no peer ID and return null.
+ */
+export function resolveConnectorPeer(session: Session, mark: Mark): Mark | null {
+  return resolveConnectorPeerWithLookup(connectorLookup(session), mark)
+}
+
+/** Resolve every exact pair in one indexed pass for reviews and inventories. */
+export function resolvedConnectorPeers(session: Session): Map<string, Mark> {
+  const lookup = connectorLookup(session)
+  const peers = new Map<string, Mark>()
+  for (const mark of session.marks ?? []) {
+    if (!mark.peerMarkId) continue
+    const peer = resolveConnectorPeerWithLookup(lookup, mark)
+    if (peer) peers.set(mark.id, peer)
+  }
+  return peers
+}
+
 /**
  * Place one end of a connector, and close the reference if this is the second
  * end of a pair.
@@ -2402,9 +2619,9 @@ export function connectorLabels(): string[] {
  * reference at somewhere new — a workpaper reference that quietly changes what
  * it points at is worse than one that is obviously incomplete.
  *
- * Pairing writes `refTarget` on both ends (the printed "see p.N", resolved at
- * export so a reorder cannot make it lie) and a `Link` each way (the clickable
- * half). Both halves matter: paper and screen have to agree.
+ * Pairing writes reciprocal mark IDs. The current positions produce both link
+ * footprints and exact destinations at export, so moving either mark never
+ * leaves a clickable region or a landing point at its former position.
  */
 export function placeConnector(
   session: Session,
@@ -2412,6 +2629,12 @@ export function placeConnector(
   author?: string
 ): { session: Session; id: string; paired: boolean; sameSide: boolean } {
   const label = at.label.trim()
+  if (!connectorLabels().includes(label) ||
+      !Number.isFinite(at.nx) || at.nx < 0 || at.nx > 1 ||
+      !Number.isFinite(at.ny) || at.ny < 0 || at.ny > 1 ||
+      !Number.isFinite(at.size) || at.size < MARK_SIZE_MIN || at.size > MARK_SIZE_MAX) {
+    throw new Error('Choose a numbered or lettered connector and a position on the page.')
+  }
   const existing = connectorsUsed(session).get(label) ?? []
   const { session: withMark, id } = addMark(session, {
     page: at.page,
@@ -2428,30 +2651,38 @@ export function placeConnector(
     return { session: withMark, id, paired: false, sameSide: existing.length > 1 }
   }
   const twin = existing[0]
-  // A pair on one page needs no page reference — "see p.4" printed on page 4
-  // is noise — but it is still a legitimate way to tie two figures in one
-  // schedule, so it is placed, just not linked.
-  if (twin.page === at.page) return { session: withMark, id, paired: true, sameSide: true }
-
+  // A surviving end whose old partner was removed or reverted retains its
+  // historical identity. A new same-label mark must not silently become that
+  // old partner by coincidence.
+  if (twin.peerMarkId || twin.refTarget) {
+    return { session: withMark, id, paired: false, sameSide: twin.page === at.page }
+  }
   let out: Session = {
     ...withMark,
+    formatVersion: PAIRED_CONNECTOR_SESSION_VERSION,
     marks: (withMark.marks ?? []).map((m) =>
-      m.id === id ? { ...m, refTarget: twin.page } : m.id === twin.id ? { ...m, refTarget: at.page } : m
+      m.id === id ? { ...m, peerMarkId: twin.id, ...(twin.page !== at.page ? { refTarget: twin.page } : {}) }
+        : m.id === twin.id ? { ...m, peerMarkId: id, ...(twin.page !== at.page ? { refTarget: at.page } : {}) }
+          : m
     )
   }
   out = addLink(out, {
     page: at.page,
     target: twin.page,
     rect: markLinkRect(at.nx, at.ny),
-    label: `Connector ${label}`
+    label: `Connector ${label}`,
+    connectorFromMarkId: id,
+    connectorToMarkId: twin.id
   }).session
   out = addLink(out, {
     page: twin.page,
     target: at.page,
     rect: markLinkRect(twin.nx, twin.ny),
-    label: `Connector ${label}`
+    label: `Connector ${label}`,
+    connectorFromMarkId: twin.id,
+    connectorToMarkId: id
   }).session
-  return { session: out, id, paired: true, sameSide: false }
+  return { session: out, id, paired: true, sameSide: twin.page === at.page }
 }
 
 /**
@@ -2481,7 +2712,9 @@ export function connectorsUsed(session: Session): Map<string, Mark[]> {
     if (m.kind !== 'conn') continue
     const label = (m.text ?? '').trim()
     if (!label) continue
-    used.set(label, [...(used.get(label) ?? []), m])
+    const marks = used.get(label)
+    if (marks) marks.push(m)
+    else used.set(label, [m])
   }
   return used
 }
@@ -2499,7 +2732,10 @@ export function nextConnectorLabel(session: Session, series: 'number' | 'letter'
   const pool = connectorLabels().filter((l) =>
     series === 'number' ? /^\d+$/.test(l) : /^[A-Z]$/.test(l)
   )
-  const open = pool.find((l) => (used.get(l)?.length ?? 0) === 1)
+  const open = pool.find((l) => {
+    const marks = used.get(l)
+    return marks?.length === 1 && !marks[0].peerMarkId && !marks[0].refTarget
+  })
   if (open) return open
   return pool.find((l) => !used.has(l)) ?? pool[pool.length - 1]
 }
@@ -3046,11 +3282,21 @@ export interface ExportOptions extends BookmarkOptions {
  * the moment it is written and wrong after the next reorder, while still
  * reading as authoritative on a document someone signs.
  */
-export function refNote(session: Session, m: Mark): string | undefined {
+function refNoteWithLookup(m: Mark, lookup: ConnectorLookup): string | undefined {
+  if (m.kind === 'conn' && m.peerMarkId) {
+    const peer = resolveConnectorPeerWithLookup(lookup, m)
+    if (!peer || peer.page === m.page) return m.note
+    const number = lookup.pageNumbers.get(peer.page)
+    return number === undefined ? m.note : `${m.note ? `${m.note} — ` : ''}see p.${number}`
+  }
   if (!m.refTarget) return m.note
-  const idx = session.pages.findIndex((p) => p.id === m.refTarget)
-  if (idx < 0) return m.note
-  return `${m.note ? `${m.note} — ` : ''}see p.${idx + 1}`
+  const number = lookup.pageNumbers.get(m.refTarget)
+  if (number === undefined) return m.note
+  return `${m.note ? `${m.note} — ` : ''}see p.${number}`
+}
+
+export function refNote(session: Session, m: Mark): string | undefined {
+  return refNoteWithLookup(m, connectorLookup(session))
 }
 
 export function toExportSpec(
@@ -3061,6 +3307,8 @@ export function toExportSpec(
   const { flatten = false, embedSession = false, includeVariance = true, ...bookmarkOpts } = opts
   checkGraphicState(session)
   const graphicAssets = usedGraphicAssets(session, false)
+  const connectorIndex = connectorLookup(session)
+  const pageIds = connectorIndex.pages
   const emitPageLabels = numbering(session).enabled ||
     session.pages.some((page) => page.sourceLabel !== undefined)
   const used = new Set(session.pages.map((p) => p.source))
@@ -3090,19 +3338,32 @@ export function toExportSpec(
     // cross-reference and a failed export.
     ...(session.links?.length
       ? {
-          links: session.links
-            .filter(
-              (l) =>
-                session.pages.some((p) => p.id === l.page) &&
-                session.pages.some((p) => p.id === l.target)
-            )
-            .map((l) => ({ page: l.page, target_page: l.target, rect_n: l.rect }))
+          links: session.links.flatMap((link) => {
+            if (!pageIds.has(link.page) || !pageIds.has(link.target)) return []
+            if (link.connectorFromMarkId !== undefined ||
+                link.connectorToMarkId !== undefined) {
+              const sources = connectorIndex.marksById.get(link.connectorFromMarkId ?? '') ?? []
+              const source = sources.length === 1 ? sources[0] : undefined
+              if (!source || !link.connectorToMarkId) return []
+              const peer = resolveConnectorPeerWithLookup(connectorIndex, source)
+              if (!peer || peer.id !== link.connectorToMarkId ||
+                  source.page !== link.page || peer.page !== link.target) return []
+              return [{
+                page: source.page,
+                target_page: peer.page,
+                rect_n: markLinkRect(source.nx, source.ny),
+                target_point_n: [peer.nx, peer.ny] as [number, number]
+              }]
+            }
+            // Saved v8–v11 links retain their explicit page-only /Fit target.
+            return [{ page: link.page, target_page: link.target, rect_n: link.rect }]
+          })
         }
       : {}),
     // Marks and tapes whose page survived; the engine reads these as annotations.
     annotations: [
       ...(session.marks ?? [])
-      .filter((m) => session.pages.some((p) => p.id === m.page))
+      .filter((m) => pageIds.has(m.page))
       .map((m) => ({
         kind: m.kind,
         page: m.page,
@@ -3119,7 +3380,8 @@ export function toExportSpec(
         // the binder being exported — so it is correct for this artifact rather
         // than for whatever the order was when the tie was made. A target that
         // no longer exists degrades to the note alone, never to a wrong number.
-        ...(refNote(session, m) ? { note: refNote(session, m) } : {}),
+        ...(refNoteWithLookup(m, connectorIndex)
+          ? { note: refNoteWithLookup(m, connectorIndex) } : {}),
         ...(m.created ? { created: m.created } : {}),
         // Attribution travels into the PDF: /WPT_Data keeps the raw values and
         // the visible author is qualified, so a reviewer opening the exported
@@ -3260,6 +3522,8 @@ export function parseSession(raw: unknown): { session: Session } | { error: stri
     }
   }
   if (!Array.isArray(s.sources) || !Array.isArray(s.pages)) return { error: 'malformed session' }
+  const connectorError = validateConnectorSnapshot(s)
+  if (connectorError) return { error: connectorError }
   try {
     checkGraphicState(s)
     if (usesGraphicStamps(s) && s.formatVersion < GRAPHIC_SESSION_VERSION) {
@@ -3311,7 +3575,9 @@ export function parseSession(raw: unknown): { session: Session } | { error: stri
   if (handoff && !handoff.success) return { error: 'The compilation handoff is damaged or unsupported; it was not discarded.' }
   const seq = sequenceHighWater(s)
   const parsed: Session = {
-      formatVersion: exceptions?.success && exceptions.data.some((item) => item.removedPage)
+      formatVersion: s.formatVersion >= PAIRED_CONNECTOR_SESSION_VERSION
+        ? PAIRED_CONNECTOR_SESSION_VERSION
+        : exceptions?.success && exceptions.data.some((item) => item.removedPage)
         ? DETACHED_FINDING_SESSION_VERSION
         : s.calculatorMemoryCents !== undefined ? MEMORY_SESSION_VERSION
         : usesGraphicStamps(s) ? GRAPHIC_SESSION_VERSION : TEXT_SESSION_VERSION,
