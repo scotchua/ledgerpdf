@@ -56,6 +56,9 @@ tapes that show their addends, and link a figure to the page that supports it.
   from each. Inspect added and removed text lines alongside both rendered
   pages and a visual difference image. You can match different page numbers
   when an insertion moved a schedule. Comparison leaves both files intact.
+- **Extract selected pages.** Enter physical pages in the order you want, such
+  as `5, 2-3`. Review their original page labels and any omitted links or
+  bookmarks before saving a new PDF.
 - **Fill a PDF form.** Enter text or check boxes across several pages of a
   saved form. Review the changes together and save one new interactive PDF.
 - **Agents work in the same binder.** Not a chat box bolted onto a GUI — an MCP

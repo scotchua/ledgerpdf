@@ -58,6 +58,12 @@ def handle(command: dict) -> dict:
         return {"ok": True, "probe": probe_pdf(command["path"])}
     if cmd == "text":
         return {"ok": True, "text": extract_text(command)}
+    if cmd == "extract_info":
+        from .extract_pages import extract_info
+        return {"ok": True, "result": extract_info(command)}
+    if cmd in ("extract_preview", "extract_apply"):
+        from .extract_pages import extract_selection
+        return {"ok": True, "result": extract_selection(command, apply=cmd == "extract_apply")}
     if cmd == "edit_copy_targets":
         from .edit_copy import edit_copy_targets
         return {"ok": True, "result": edit_copy_targets(command)}
