@@ -37,6 +37,8 @@ The fixture generator uses the already installed Python test environment
 ```sh
 engine/.venv/bin/python ipad/Tests/make_fixture.py /tmp/ledgerpdf-reader-test.pdf
 engine/.venv/bin/python ipad/Tests/make_find_fixture.py /tmp/ledgerpdf-find-test.pdf
+note_fixtures="$(mktemp -d)"
+engine/.venv/bin/python ipad/Tests/make_note_fixture.py "$note_fixtures"
 # Use an installed, booted iPad simulator. Replace this value with its UDID.
 sim_id='<UDID>'
 build_dir="$(mktemp -d)"
@@ -47,6 +49,9 @@ xcrun simctl install "$sim_id" "$build_dir/Build/Products/Debug-iphonesimulator/
 container="$(xcrun simctl get_app_container "$sim_id" org.ledgerpdf.reader data)"
 cp /tmp/ledgerpdf-reader-test.pdf "$container/Documents/ledgerpdf-reader-test.pdf"
 cp /tmp/ledgerpdf-find-test.pdf "$container/Documents/ledgerpdf-find-test.pdf"
+cp "$note_fixtures/ordinary.pdf" "$container/Documents/ledgerpdf-note-test.pdf"
+cp "$note_fixtures/private.pdf" "$container/Documents/ledgerpdf-note-protected-test.pdf"
+cp "$note_fixtures/ordinary.pdf" "$container/Documents/ledgerpdf-note-change-test.pdf"
 xcodebuild -project ipad/LedgerPDFReader.xcodeproj -scheme LedgerPDFReader \
   -configuration Debug -destination "id=$sim_id" -derivedDataPath "$build_dir" \
   -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO test
@@ -66,3 +71,7 @@ SHA-256 with the original fixture after the run.
 `FindUITests` uses the separate Debug-only `--reader-find-fixture` argument.
 It checks two identical phrases on the same page, a match on a rotated blue
 text line, original page labels, keyboard navigation and visible highlights.
+
+`NoteUITests` checks a Unicode sticky note on a rotated, zoomed page, the
+accessible placement action, cancellation, and refusal of protected or
+changed sources. Recopy the three note fixtures before repeating these tests.
