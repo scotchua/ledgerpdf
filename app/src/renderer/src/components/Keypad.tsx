@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { TapeSourcePicker, type TapeSourceCandidate } from './TapeSourcePicker'
+import { tapeExport, tapeRowsTsv } from '../tape-export'
 import {
   TAPE_OPS,
   TAPE_SIZE_DEFAULT,
@@ -117,12 +118,24 @@ export function Keypad({
   const [pos, setPos] = useState<{ x: number; y: number } | null>(null)
   const [sourceFor, setSourceFor] = useState<number | 'new' | null>(null)
   const [stated, setStated] = useState('')
+  const [copyResult, setCopyResult] = useState<{ key: string; revision: number; message: string; fallback?: string } | null>(null)
   const panel = useRef<HTMLDivElement>(null)
+  const copyRequest = useRef(0)
+  const exported = tapeExport(tape)
+  const rowText = tapeRowsTsv(tape)
+  const copyKey = JSON.stringify([tape.id, exported.total, rowText, tape.footing])
+  const currentCopy = useRef({ key: copyKey, revision: 0 })
+  if (currentCopy.current.key !== copyKey) {
+    currentCopy.current = { key: copyKey, revision: currentCopy.current.revision + 1 }
+  }
 
   useEffect(() => setStated(tape.footing ? formatAmount(tape.footing.expectedCents / 100) : ''),
     [tape.id, tape.footing?.expectedCents])
+  useEffect(() => setCopyResult(null), [copyKey])
   const locked = !!tape.footing
   const varianceCents = tape.footing ? Math.round(tapeTotal(tape.entries) * 100) - tape.footing.expectedCents : null
+  const outstandingException = session.footingExceptions?.find((item) =>
+    item.tapeId === tape.id && item.page === tape.page)
 
   const startDrag = (e: React.PointerEvent): void => {
     if ((e.target as HTMLElement).closest('button, input, select, .kp-source-picker')) return
@@ -145,6 +158,32 @@ export function Keypad({
 
   const section = tape.section ?? 1
   const running = tapeRunning(tape.entries)
+  const copyTape = async (kind: 'total' | 'rows'): Promise<void> => {
+    const payload = kind === 'total' ? exported.total : rowText
+    const key = copyKey
+    const revision = currentCopy.current.revision
+    const request = ++copyRequest.current
+    setCopyResult(null)
+    const announce = (message: string, fallback?: string): void => {
+      // Leave the live region mounted, but give it a new text update for each
+      // attempt. A slow permission result may not overwrite a newer edit/copy.
+      window.setTimeout(() => {
+        if (currentCopy.current.key === key && currentCopy.current.revision === revision &&
+            copyRequest.current === request) {
+          setCopyResult({ key, revision, message, ...(fallback === undefined ? {} : { fallback }) })
+        }
+      }, 0)
+    }
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable')
+      await navigator.clipboard.writeText(payload)
+      announce(`${kind === 'total' ? 'Total' : 'Rows'} copied.`)
+    } catch {
+      announce('Clipboard access was denied. Select and copy the text below, or retry.', payload)
+    }
+  }
+  const currentCopyResult = copyResult?.key === copyKey &&
+    copyResult.revision === currentCopy.current.revision ? copyResult : null
   const key = (label: string, send: string, cls = ''): React.JSX.Element => (
     <button className={`kp-key ${cls}`} onClick={() => onKey(send)} title={label} disabled={locked}>
       {label}
@@ -244,6 +283,26 @@ export function Keypad({
           <span className="kp-res kp-res-total">{formatAmount(tapeTotal(tape.entries))}</span>
           <span />
         </div>
+      </div>
+
+      <div className="kp-copy">
+        <div className="kp-copy-actions">
+          <button type="button" aria-describedby={locked ? 'kp-copy-context' : undefined}
+            onClick={(event) => { if (event.nativeEvent.isTrusted) void copyTape('total') }}>Copy total</button>
+          <button type="button" aria-describedby={locked ? 'kp-copy-context' : undefined}
+            onClick={(event) => { if (event.nativeEvent.isTrusted) void copyTape('rows') }}>Copy rows</button>
+        </div>
+        {locked && <p id="kp-copy-context" className="kp-copy-context">
+          Stated {formatAmount(tape.footing!.expectedCents / 100)} · tolerance {formatAmount(tape.footing!.toleranceCents / 100)} ·
+          {varianceCents === null ? '' : ` variance ${varianceCents < 0 ? '−' : '+'}${formatAmount(Math.abs(varianceCents) / 100)}`}
+          {outstandingException ? ' · Open review item' : ''}
+        </p>}
+        <p role="status" aria-live="polite">{currentCopyResult?.message ?? ''}</p>
+        {currentCopyResult?.fallback !== undefined && <label className="kp-copy-fallback">
+          Text to copy
+          <textarea readOnly value={currentCopyResult.fallback} rows={4}
+            onFocus={(event) => event.currentTarget.select()} />
+        </label>}
       </div>
 
       <div className="kp-source-actions"><button disabled={locked} onClick={() => setSourceFor('new')}>Add from page…</button><span>Keyed lines stay unlinked until you choose a printed figure.</span></div>

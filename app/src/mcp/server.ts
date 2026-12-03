@@ -108,6 +108,7 @@ import {
 } from '../renderer/src/session'
 import type { BinderPage, TapeSource } from '../renderer/src/session'
 import { recordFootingException } from '../renderer/src/footing-exceptions'
+import { tapeExport } from '../renderer/src/tape-export'
 import { reviewSnapshot } from '../renderer/src/review'
 import { markLocations } from '../renderer/src/mark-navigation'
 import { followUpFootingException, footingExceptionCoverSnapshot } from '../renderer/src/footing-exceptions'
@@ -1330,6 +1331,44 @@ registerTool(
     const locations = markLocations(session, token)
     return text(JSON.stringify({ total: locations.length, offset, count: Math.min(limit, Math.max(0, locations.length - offset)),
       marks: locations.slice(offset, offset + limit) }))
+  }
+)
+
+registerTool(
+  'binder_tape_rows',
+  {
+    title: 'Read one calculator tape',
+    description:
+      'Read up to 1,000 rows from one tape by stable tape ID. Returns operator, plain decimal operand, rounded running result, final total, footing expected total/tolerance/signed variance/status when present, and any outstanding footing exception ID. Linked rows report stable source page ID and availability. Notes, source text and audit history are omitted. Does not write the user clipboard or change the binder. Find tape IDs with binder_annotations.',
+    inputSchema: {
+      tapeId: z.string().min(1).describe('Stable tp_* tape ID from binder_annotations')
+    }
+  },
+  async ({ tapeId }) => {
+    const tape = session.tapes?.find((candidate) => candidate.id === tapeId)
+    if (!tape) return fail(`unknown tape id: ${tapeId}`)
+    if (tape.entries.length > 1000) return fail(`tape ${tapeId} exceeds the 1,000-row read limit`)
+    const exported = tapeExport(tape)
+    const footing = tape.footing
+    const varianceCents = footing ? Math.round(Number(exported.total) * 100) - footing.expectedCents : 0
+    const outstandingExceptionId = session.footingExceptions?.find((item) =>
+      item.tapeId === tape.id && item.page === tape.page)?.id
+    return text(JSON.stringify({
+      tapeId: tape.id,
+      pageId: tape.page,
+      rows: exported.rows.map((row, index) => ({ line: index + 1, ...row,
+        ...(tape.entries[index]?.source
+          ? { sourceAvailable: tapeSourceAvailable(session, tape.entries[index].source) }
+          : {}) })),
+      total: exported.total,
+      ...(footing ? {
+        expectedTotal: (footing.expectedCents / 100).toFixed(2),
+        tolerance: (footing.toleranceCents / 100).toFixed(2),
+        variance: `${varianceCents < 0 ? '-' : '+'}${(Math.abs(varianceCents) / 100).toFixed(2)}`,
+        foots: Math.abs(varianceCents) <= footing.toleranceCents
+      } : {}),
+      ...(outstandingExceptionId ? { outstandingExceptionId } : {})
+    }))
   }
 )
 

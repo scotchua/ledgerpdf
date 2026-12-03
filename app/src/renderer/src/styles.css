@@ -1901,6 +1901,16 @@ button.link {
 
 .kp-source-actions button { flex: none; }
 
+.kp-copy { padding: 7px 8px; border-block: 1px solid var(--border); font-size: 11px; }
+.kp-copy-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.kp-copy-actions button { min-height: 44px; min-width: 96px; padding-inline: 10px; }
+.kp-copy p { margin: 5px 0 0; color: var(--muted); }
+.kp-copy-fallback { display: grid; gap: 4px; margin-top: 6px; }
+.kp-copy-fallback textarea {
+  width: 100%; box-sizing: border-box; resize: vertical; min-height: 58px;
+  font: 11px var(--mono); white-space: pre; color: var(--text);
+}
+
 .kp-source-picker {
   padding: 8px;
   border-block: 1px solid var(--border);

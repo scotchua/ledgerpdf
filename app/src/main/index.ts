@@ -1416,10 +1416,30 @@ function createWindow(): void {
     rejectLiveRequests(windowContentsId, 'the binder window closed')
   })
 
-  // This application never needs browser permissions, webviews, or navigation.
-  // Deny them centrally so a future renderer bug cannot silently widen scope.
-  win.webContents.session.setPermissionRequestHandler((_wc, _permission, callback) => callback(false))
-  win.webContents.session.setPermissionCheckHandler(() => false)
+  // The tape's explicit Copy buttons need sanitized text writes. Grant only
+  // that permission to this window's own main frame at the loaded app URL;
+  // every other browser permission remains denied (including clipboard read).
+  const rendererUrl = isDev && process.env.ELECTRON_RENDERER_URL
+    ? process.env.ELECTRON_RENDERER_URL : RENDERER_ENTRY_URL
+  const allowClipboardWrite = (
+    webContents: Electron.WebContents | null, permission: string,
+    requestingUrl: string | undefined, isMainFrame: boolean
+  ): boolean => {
+    if (permission !== 'clipboard-sanitized-write' || !webContents || !trustedWebContents.has(webContents.id) ||
+        !isMainFrame || !requestingUrl) return false
+    try {
+      const requested = new URL(requestingUrl)
+      const expected = new URL(rendererUrl)
+      return requested.protocol === expected.protocol && requested.host === expected.host &&
+        requested.pathname === expected.pathname
+    } catch {
+      return false
+    }
+  }
+  win.webContents.session.setPermissionRequestHandler((wc, permission, callback, details) =>
+    callback(allowClipboardWrite(wc, permission, details.requestingUrl, details.isMainFrame)))
+  win.webContents.session.setPermissionCheckHandler((wc, permission, _origin, details) =>
+    allowClipboardWrite(wc, permission, details.requestingUrl, details.isMainFrame))
   win.webContents.on('will-attach-webview', (event) => event.preventDefault())
   win.webContents.on('will-navigate', (event) => event.preventDefault())
 
