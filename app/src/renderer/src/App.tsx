@@ -3592,6 +3592,7 @@ export default function App(): React.JSX.Element {
             />
             <PageView
               session={session}
+              documentId={liveDocumentId.current}
               markReveal={markReveal}
               sourceHighlight={displayedSourceHighlight}
               sourceJumpSeq={sourceJumpSeq}

@@ -428,6 +428,40 @@ button.link {
 }
 
 .reading-ruler-track { position: absolute; inset: 22px 0; }
+.reading-ruler-controls {
+  grid-area: 2 / 1;
+  position: relative;
+  z-index: 3;
+  align-self: start;
+  justify-self: start;
+  margin: 4px 0 0 24px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  gap: 4px;
+  max-width: min(calc(100% - 112px), 560px);
+  pointer-events: auto;
+}
+.reading-ruler-controls button {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 4px 10px;
+  border: 1px solid #176568;
+  border-radius: 6px;
+  color: white;
+  background: #176568;
+  cursor: pointer;
+}
+.reading-ruler-controls button:focus-visible { outline: 3px solid #fff; outline-offset: -5px; }
+.reading-ruler-status {
+  max-width: 230px;
+  padding: 4px 6px;
+  border-radius: 4px;
+  color: #154d50;
+  background: rgb(255 255 255 / 92%);
+  font-size: 11px;
+}
 .reading-ruler-line {
   position: absolute;
   inset-inline: 0;
@@ -437,11 +471,15 @@ button.link {
   background: rgb(80 179 175 / 14%);
 }
 
-.reading-ruler-line button {
-  position: absolute;
-  inset-inline-end: 24px;
-  bottom: -2px;
-  transform: translateY(50%);
+.reading-ruler-handle {
+  grid-area: 2 / 1;
+  position: relative;
+  z-index: 4;
+  transform: translateZ(0);
+  isolation: isolate;
+  align-self: start;
+  justify-self: end;
+  margin-right: 24px;
   width: 44px;
   height: 44px;
   padding: 0;
@@ -454,7 +492,46 @@ button.link {
   pointer-events: auto;
 }
 
-.reading-ruler-line button:focus-visible { outline: 3px solid currentColor; outline-offset: -5px; }
+.reading-ruler-handle:focus-visible { outline: 3px solid currentColor; outline-offset: -5px; }
+.reading-ruler-controls[hidden], .reading-ruler-handle[hidden] { display: none; }
+.pinned-reading-guide {
+  position: absolute;
+  z-index: 5;
+  pointer-events: none;
+  background: rgb(236 152 32 / 18%);
+}
+.pinned-reading-guide.is-horizontal {
+  left: 0;
+  right: 0;
+  height: 10px;
+  transform: translateY(-50%);
+}
+.pinned-reading-guide.is-vertical {
+  top: 0;
+  bottom: 0;
+  width: 10px;
+  transform: translateX(-50%);
+}
+.pinned-reading-guide.is-horizontal::after,
+.pinned-reading-guide.is-vertical::after {
+  content: '';
+  position: absolute;
+  background: #b35d00;
+}
+.pinned-reading-guide.is-horizontal::after {
+  left: 0;
+  right: 0;
+  top: 50%;
+  height: 2px;
+  transform: translateY(-50%);
+}
+.pinned-reading-guide.is-vertical::after {
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 2px;
+  transform: translateX(-50%);
+}
 @media (pointer: coarse) {
   .zoom .ruler-toggle { min-width: 44px; min-height: 44px; }
 }
