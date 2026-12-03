@@ -39,6 +39,7 @@ canvas.drawString(80, 600, "April\u00a0receipt")
 canvas.showPage()
 canvas.save()
 with pikepdf.open(target) as pdf:
+    pdf.pages[2].obj.WPT_SearchableCopy = pikepdf.Dictionary(Version=1, Backend=pikepdf.String("tesseract"))
     for index in (1, 2):
         page = pdf.pages[index]
         page.MediaBox = pikepdf.Array([50, 100, 500, 700])

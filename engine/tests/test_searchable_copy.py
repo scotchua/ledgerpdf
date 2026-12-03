@@ -1,0 +1,347 @@
+"""Synthetic, source-preserving acceptance for invisible local OCR copies."""
+from __future__ import annotations
+
+import base64
+from hashlib import sha256
+from io import BytesIO
+from pathlib import Path
+import shutil
+import subprocess
+
+from PIL import Image, ImageChops, ImageDraw, ImageFont
+import pikepdf
+import pypdfium2 as pdfium
+import pytest
+from reportlab.lib.utils import ImageReader
+from reportlab.pdfgen.canvas import Canvas
+import reportlab
+
+from workpaper_engine import searchable_copy as target
+from workpaper_engine.cli import handle
+from workpaper_engine.page_labels import write_page_labels
+from workpaper_engine.text import extract_text
+
+
+def _image():
+    image = Image.new('RGB', (1400, 1800), 'white')
+    font = ImageFont.truetype(str(Path(reportlab.__file__).parent/'fonts'/'Vera.ttf'), 58)
+    drawing = ImageDraw.Draw(image)
+    drawing.text((120, 180), 'February receipt 8,175.00', font=font, fill='black')
+    drawing.text((120, 360), 'January invoice 4,250.00', font=font, fill='black')
+    return image
+
+
+def _fixture(path, *, two_pages=True, rotate=0, crop=False):
+    canvas = Canvas(str(path), pagesize=(612, 792), invariant=1)
+    canvas.drawImage(ImageReader(_image()), 0, 0, 612, 792)
+    canvas.showPage()
+    if two_pages:
+        canvas.drawImage(ImageReader(Image.new('RGB', (1400, 1800), (235, 245, 251))),
+                         0, 0, 612, 792)
+        canvas.showPage()
+    canvas.save()
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        if crop:
+            pdf.pages[0].CropBox = [40, 50, 580, 740]
+        if rotate:
+            pdf.pages[0].Rotate = rotate
+        write_page_labels(pdf, ['SCAN-α', 'SCAN-α'] if two_pages else ['SCAN-α'])
+        page = pdf.pages[0].obj
+        page.Annots = pikepdf.Array([pdf.make_indirect(pikepdf.Dictionary(
+            Type=pikepdf.Name.Annot, Subtype=pikepdf.Name.Square,
+            Rect=pikepdf.Array([420, 400, 450, 430]),
+            C=pikepdf.Array([1, 0, 0]), F=4))])
+        pdf.save(path)
+
+
+def _command(path, index=0, backend='tesseract'):
+    info = target.searchable_copy_info({'path': str(path)})
+    return {'path': str(path), 'page_index': index, 'source_sha256': info['source_sha256'],
+            'backend': backend}
+
+
+@pytest.mark.skipif(not shutil.which('tesseract'), reason='local Tesseract unavailable')
+def test_actual_ocr_native_layer_ink_evidence_and_immutable_source(tmp_path):
+    source, output = tmp_path/'scan.pdf', tmp_path/'searchable.pdf'
+    _fixture(source)
+    original = source.read_bytes()
+    cmd = _command(source)
+    info = target.searchable_copy_info({'path': str(source)})
+    assert info == {'source_sha256': sha256(original).hexdigest(), 'page_count': 2,
+                    'labels': ['SCAN-α', 'SCAN-α']}
+    preview = target.searchable_copy_preview({**cmd, 'include_images': True})
+    assert preview['label'] == 'SCAN-α' and preview['confidence_floor'] == 40.0
+    assert preview['word_count'] == len(preview['words']) and 6 <= preview['word_count'] <= 10
+    assert {'February', '8,175.00', 'January', '4,250.00'} <= {w['text'] for w in preview['words']}
+    assert all(0 <= w['confidence'] <= 100 and all(0 <= v <= 1 for v in w['rect'])
+               for w in preview['words'])
+    assert len(preview['preview_id']) == 64
+    assert ImageChops.difference(Image.open(BytesIO(base64.b64decode(preview['before_png']))),
+                                 Image.open(BytesIO(base64.b64decode(preview['after_png'])))).getbbox() is None
+    result = target.searchable_copy_apply({**cmd, 'preview_id': preview['preview_id'],
+                                            'output_path': str(output)})
+    assert source.read_bytes() == original and result['output_sha256'] == sha256(output.read_bytes()).hexdigest()
+    assert result['word_count'] == preview['word_count'] and 'before_png' not in result
+    with pikepdf.open(source) as old, pikepdf.open(output) as new:
+        marker = new.pages[0].obj[target.MARKER]
+        assert str(marker['/SourceSha256']) == cmd['source_sha256']
+        assert str(marker['/Backend']) == 'tesseract'
+        assert int(marker['/WordCount']) == preview['word_count']
+        assert target.MARKER not in new.pages[1].obj
+        assert len(new.pages[0].Annots) == len(old.pages[0].Annots) == 1
+        assert new.pages[0].Annots[0].Subtype == old.pages[0].Annots[0].Subtype
+        assert new.pages[1].Contents.read_bytes() == old.pages[1].Contents.read_bytes()
+    visible = extract_text({'path': str(output), 'pages': [0], 'validated_pdf_words': True,
+                            'expected_sha256': result['output_sha256']})
+    assert visible['pages'][0]['words'] == []  # Invisible OCR never certifies on-ink evidence.
+    with pdfium.PdfDocument(str(output)) as pdf:
+        assert '8,175.00' in pdf[0].get_textpage().get_text_range()
+    with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_ALREADY_SEARCHABLE'):
+        target.searchable_copy_preview(_command(output))
+
+
+@pytest.mark.skipif(not shutil.which('pdftoppm') or not shutil.which('tesseract'),
+                    reason='Poppler and local Tesseract required')
+def test_poppler_raster_equality_on_both_pages(tmp_path):
+    source, output = tmp_path/'scan.pdf', tmp_path/'out.pdf'
+    _fixture(source)
+    cmd = _command(source)
+    preview = target.searchable_copy_preview(cmd)
+    target.searchable_copy_apply({**cmd, 'preview_id': preview['preview_id'], 'output_path': str(output)})
+    for path in (source, output):
+        subprocess.run(['pdftoppm', '-cropbox', '-png', '-r', '120', str(path),
+                        str(path.with_suffix(''))], capture_output=True, check=True)
+    for number in (1, 2):
+        with Image.open(tmp_path/f'scan-{number}.png') as before, Image.open(tmp_path/f'out-{number}.png') as after:
+            assert before.size == after.size
+            assert ImageChops.difference(before.convert('RGB'), after.convert('RGB')).getbbox() is None
+
+
+@pytest.mark.parametrize('rotation', [0, 90, 180, 270])
+def test_offset_crop_and_rotation_native_text_position_or_refusal(tmp_path, monkeypatch, rotation):
+    source, output = tmp_path/'scan.pdf', tmp_path/'out.pdf'
+    _fixture(source, two_pages=False, rotate=rotation, crop=True)
+    words = [{'text': 'SCAN', 'confidence': 92.0, 'rect': [0.2, 0.2, 0.3, 0.23]}]
+    monkeypatch.setattr(target, '_recognize', lambda *_: words)
+    cmd = _command(source)
+    preview = target.searchable_copy_preview(cmd)
+    assert preview['words'] == words
+    applied = target.searchable_copy_apply({**cmd, 'preview_id': preview['preview_id'],
+                                             'output_path': str(output)})
+    assert applied['output_path'] == str(output)
+    with pdfium.PdfDocument(str(output)) as pdf:
+        page = pdf[0]
+        assert 'SCAN' in page.get_textpage().get_text_range()
+
+
+@pytest.mark.parametrize('kind', ['native', 'form', 'private', 'signed', 'layered'])
+def test_unsupported_source_rejected_before_ocr_or_image_disclosure(tmp_path, monkeypatch, kind):
+    source = tmp_path/'scan.pdf'
+    _fixture(source)
+    with pikepdf.open(source, allow_overwriting_input=True) as pdf:
+        if kind == 'native':
+            page = pdf.pages[0].obj
+            page.Contents = pikepdf.Array([page.Contents, pdf.make_stream(b'BT /F1 12 Tf 20 20 Td (native) Tj ET')])
+            page.Resources.Font['/F1'] = pdf.make_indirect(pikepdf.Dictionary(
+                Type=pikepdf.Name.Font, Subtype=pikepdf.Name.Type1, BaseFont=pikepdf.Name.Helvetica))
+        elif kind == 'form':
+            pdf.Root.AcroForm = pikepdf.Dictionary(Fields=pikepdf.Array())
+        elif kind == 'private':
+            pdf.pages[0].Annots[0]['/WPT_Data'] = pikepdf.String('private')
+        elif kind == 'signed':
+            pdf.Root.Perms = pikepdf.Dictionary()
+        else:
+            pdf.Root.OCProperties = pikepdf.Dictionary()
+        pdf.save(source)
+    def no_ocr(*_):
+        raise AssertionError('OCR was called before source refusal')
+    monkeypatch.setattr(target, '_recognize', no_ocr)
+    cmd = _command(source) if kind == 'native' else {'path': str(source), 'page_index': 0,
+                                                      'source_sha256': sha256(source.read_bytes()).hexdigest(),
+                                                      'backend': 'tesseract'}
+    with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_ALREADY_SEARCHABLE|SEARCHABLE_UNSUPPORTED_PDF'):
+        target.searchable_copy_preview({**cmd, 'include_images': True})
+
+
+def test_preview_exact_binding_overflow_and_output_collision(tmp_path, monkeypatch):
+    source, output = tmp_path/'scan.pdf', tmp_path/'copy.pdf'
+    _fixture(source)
+    cmd = _command(source)
+    word = {'text': 'SCAN', 'confidence': 90.0, 'rect': [0.2, 0.2, 0.3, 0.23]}
+    real_recognize, real_backends = target._recognize, target._backends
+    monkeypatch.setattr(target, '_recognize', lambda *_: [word])
+    preview = target.searchable_copy_preview(cmd)
+    without_backend = {key: value for key, value in cmd.items() if key != 'backend'}
+    with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_NO_BACKEND'):
+        target.searchable_copy_apply({**without_backend, 'preview_id': preview['preview_id'],
+                                      'output_path': str(output)})
+    assert not output.exists()
+    with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_SOURCE_CHANGED'):
+        target.searchable_copy_apply({**cmd, 'preview_id': '0'*64, 'output_path': str(output)})
+    assert not output.exists()
+    monkeypatch.setattr(target, '_recognize', lambda *_: [{**word, 'rect': [0.21, 0.2, 0.31, 0.23]}])
+    with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_SOURCE_CHANGED'):
+        target.searchable_copy_apply({**cmd, 'preview_id': preview['preview_id'], 'output_path': str(output)})
+    assert not output.exists()
+    # Exercise the real admission loop, not a mocked post-validation result:
+    # all 801 have eligible confidence and must cause a refusal, never a
+    # silently truncated 800-word preview or a partial published PDF.
+    dense = [{'t': 'SCAN', 'conf': 90.0, 'box': [0.2, 0.2, 0.3, 0.23]}]*801
+    monkeypatch.setattr(target, '_recognize', real_recognize)
+    monkeypatch.setattr(target, '_backends', lambda *_: [('tesseract', lambda *_: (dense, None))])
+    with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_TOO_MANY_WORDS'):
+        target.searchable_copy_preview(cmd)
+    with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_TOO_MANY_WORDS'):
+        target.searchable_copy_apply({**cmd, 'preview_id': preview['preview_id'],
+                                      'output_path': str(output)})
+    assert not output.exists()
+    monkeypatch.setattr(target, '_backends', real_backends)
+    monkeypatch.setattr(target, '_recognize', lambda *_: [word])
+    output.write_bytes(b'keep me')
+    with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_OUTPUT_EXISTS'):
+        target.searchable_copy_apply({**cmd, 'preview_id': preview['preview_id'], 'output_path': str(output)})
+    assert output.read_bytes() == b'keep me'
+    source.write_bytes(source.read_bytes() + b'\n% changed\n')
+    with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_SOURCE_CHANGED'):
+        target.searchable_copy_preview(cmd)
+
+
+@pytest.mark.skipif(not shutil.which('pdftotext'), reason='Poppler text extraction unavailable')
+def test_winansi_currencies_and_accents_extract_in_two_readers(tmp_path, monkeypatch):
+    source, output = tmp_path/'scan.pdf', tmp_path/'copy.pdf'
+    _fixture(source, two_pages=False)
+    words = [{'text': value, 'confidence': 93.0, 'rect': rect} for value, rect in (
+        ('€', [0.1, 0.1, 0.13, 0.13]), ('£', [0.2, 0.1, 0.23, 0.13]),
+        ('Peña', [0.3, 0.1, 0.39, 0.13]), ('Café', [0.5, 0.1, 0.59, 0.13]))]
+    monkeypatch.setattr(target, '_recognize', lambda *_: words)
+    cmd = _command(source)
+    preview = target.searchable_copy_preview(cmd)
+    target.searchable_copy_apply({**cmd, 'preview_id': preview['preview_id'],
+                                  'output_path': str(output)})
+    with pdfium.PdfDocument(str(output)) as pdf:
+        native = pdf[0].get_textpage().get_text_range()
+        assert all(word['text'] in native for word in words)
+    poppler = subprocess.run(['pdftotext', '-enc', 'UTF-8', str(output), '-'],
+                             capture_output=True, check=True).stdout.decode('utf-8')
+    assert all(word['text'] in poppler for word in words)
+    # PDFium still sees these chars as native; the private evidence path must
+    # decline them because their text rendering mode is invisible.
+    validated = extract_text({'path': str(output), 'pages': [0], 'validated_pdf_words': True})
+    assert validated['pages'][0]['words'] == []
+
+
+def test_non_winansi_text_refuses_without_file(tmp_path, monkeypatch):
+    source, output = tmp_path/'scan.pdf', tmp_path/'copy.pdf'
+    _fixture(source, two_pages=False)
+    monkeypatch.setattr(target, '_backends', lambda *_: [('tesseract', lambda *_: ([
+        {'t': '漢字', 'conf': 99.0, 'box': [0.1, 0.1, 0.2, 0.13]}], None))])
+    with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_VERIFY_FAILED'):
+        target.searchable_copy_apply({**_command(source), 'preview_id': '0'*64,
+                                      'output_path': str(output)})
+    assert not output.exists()
+
+
+def test_inherited_image_resources_and_trailing_graphics_state(tmp_path, monkeypatch):
+    source, output = tmp_path/'scan.pdf', tmp_path/'copy.pdf'
+    _fixture(source)
+    with pikepdf.open(source, allow_overwriting_input=True, inherit_page_attributes=False) as pdf:
+        first = pdf.pages[0].obj
+        resources = first.Resources
+        pdf.Root.Pages.Resources = resources
+        del first['/Resources']
+        first.Contents = pikepdf.Array([first.Contents, pdf.make_stream(
+            b'2 0 0 2 5 7 cm 50 Tc 20 Tw 5 Ts\n')])
+        pdf.save(source)
+    original = source.read_bytes()
+    word = {'text': 'SCAN', 'confidence': 90.0, 'rect': [0.2, 0.2, 0.3, 0.23]}
+    monkeypatch.setattr(target, '_recognize', lambda *_: [word])
+    cmd = _command(source)
+    preview = target.searchable_copy_preview(cmd)
+    target.searchable_copy_apply({**cmd, 'preview_id': preview['preview_id'],
+                                  'output_path': str(output)})
+    assert source.read_bytes() == original
+    with pikepdf.open(source, inherit_page_attributes=False) as before, \
+            pikepdf.open(output, inherit_page_attributes=False) as after:
+        assert '/Resources' not in before.pages[0].obj
+        previous_images = [obj.read_bytes() for obj in before.Root.Pages.Resources.XObject.values()]
+        saved_images = [obj.read_bytes() for obj in after.pages[0].Resources.XObject.values()]
+        assert saved_images == previous_images and len(saved_images) == 1
+        assert [obj.read_bytes() for obj in after.pages[1].Resources.XObject.values()] == [
+            obj.read_bytes() for obj in before.pages[1].Resources.XObject.values()]
+    with pdfium.PdfDocument(str(output)) as pdf:
+        assert 'SCAN' in pdf[0].get_textpage().get_text_range()
+
+
+@pytest.mark.parametrize('bad_stream', [b'q\n', b'Q\n', b'BT\n', b'BMC\n'])
+def test_unbalanced_source_state_refused_before_ocr(tmp_path, monkeypatch, bad_stream):
+    source = tmp_path/'scan.pdf'
+    _fixture(source, two_pages=False)
+    with pikepdf.open(source, allow_overwriting_input=True) as pdf:
+        page = pdf.pages[0].obj
+        page.Contents = pikepdf.Array([page.Contents, pdf.make_stream(bad_stream)])
+        pdf.save(source)
+    monkeypatch.setattr(target, '_recognize', lambda *_: (_ for _ in ()).throw(
+        AssertionError('OCR ran before unsafe content refusal')))
+    cmd = _command(source)
+    with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_UNSUPPORTED_PDF'):
+        target.searchable_copy_preview(cmd)
+
+
+def test_ocr_bitmap_excludes_existing_annotation_appearance(tmp_path, monkeypatch):
+    source = tmp_path/'scan.pdf'
+    _fixture(source, two_pages=False)
+    with pikepdf.open(source, allow_overwriting_input=True) as pdf:
+        page = pdf.pages[0].obj
+        appearance = pdf.make_stream(b'0 0 0 rg 0 0 100 100 re f\n')
+        appearance.Type = pikepdf.Name.XObject
+        appearance.Subtype = pikepdf.Name.Form
+        appearance.BBox = pikepdf.Array([0, 0, 100, 100])
+        appearance.Resources = pikepdf.Dictionary()
+        stamp = pdf.make_indirect(pikepdf.Dictionary(
+            Type=pikepdf.Name.Annot, Subtype=pikepdf.Name.Stamp,
+            Rect=pikepdf.Array([100, 100, 200, 200]), F=4,
+            AP=pikepdf.Dictionary(N=appearance)))
+        page.Annots = pikepdf.Array([stamp])
+        pdf.save(source)
+    checked = []
+    def inspect_backend(png):
+        with Image.open(png) as image:
+            # Annotation rect centre in PDF user space, converted to rendered
+            # top-left pixel coordinates. OCR input must show the white scan.
+            scale = image.width / 612
+            pixel = image.getpixel((round(150*scale), round((792-150)*scale)))
+            checked.append(pixel)
+            assert pixel > 245
+        return [{'t': 'SCAN', 'conf': 90.0, 'box': [.2, .2, .3, .23]}], None
+    monkeypatch.setattr(target, '_backends', lambda *_: [('tesseract', inspect_backend)])
+    preview = target.searchable_copy_preview(_command(source))
+    assert preview['word_count'] == 1 and checked
+
+
+def test_full_bounds_verification_rejects_same_center_wrong_width():
+    assert target._bounds_match([.10, .10, .30, .15], [.10, .10, .30, .15])
+    assert not target._bounds_match([.15, .10, .25, .15], [.10, .10, .30, .15])
+    assert not target._bounds_match([.10, .10, .30, .12], [.10, .10, .30, .15])
+
+
+def test_cli_envelope_and_source_publish_recheck(tmp_path, monkeypatch):
+    source, output = tmp_path/'scan.pdf', tmp_path/'copy.pdf'
+    _fixture(source)
+    info = handle({'cmd': 'searchable_copy_info', 'path': str(source)})
+    assert info['ok'] and info['result']['page_count'] == 2
+    word = {'text': 'SCAN', 'confidence': 90.0, 'rect': [0.2, 0.2, 0.3, 0.23]}
+    monkeypatch.setattr(target, '_recognize', lambda *_: [word])
+    cmd = _command(source)
+    preview = handle({'cmd': 'searchable_copy_preview', **cmd})
+    assert preview['ok'] and preview['result']['word_count'] == 1
+    real_publisher = target.publish_new_pdf
+    def raced(path, data, *, before_publish):
+        def mutate():
+            source.write_bytes(source.read_bytes()+b'\n% changed\n')
+            before_publish()
+        return real_publisher(path, data, before_publish=mutate)
+    monkeypatch.setattr(target, 'publish_new_pdf', raced)
+    with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_SOURCE_CHANGED'):
+        target.searchable_copy_apply({**cmd, 'preview_id': preview['result']['preview_id'],
+                                      'output_path': str(output)})
+    assert not output.exists()

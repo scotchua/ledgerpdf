@@ -14,6 +14,7 @@ import pypdfium2 as pdfium
 from .edit_copy_io import publish_new_pdf
 from .extract_navigation import navigation_matches, read_navigation, write_navigation
 from .extract_resources import RESOURCE_TYPES, audit_resources, remove_private_resource_metadata
+from .ocr_provenance import PAGE_MARKER, saved_ocr_backend
 from .page_labels import explicit_page_labels, write_page_labels
 from .pdf_snapshot import MAX_SOURCE_BYTES, read_pdf_snapshot
 
@@ -24,7 +25,7 @@ PAGE_CONTENT = (*BOXES, "/Resources", "/Contents", "/Rotate", "/Group", "/UserUn
 # Omit page/document metadata and thumbnails in the new document. Navigation
 # is rebuilt against the final page tree; no source page parent is imported.
 PAGE_KEYS = {*PAGE_CONTENT, "/Type", "/Parent", "/Annots", "/Metadata", "/Thumb",
-             "/LastModified", "/Trans"}
+             "/LastModified", "/Trans", PAGE_MARKER}
 UNSUPPORTED_ROOT = {"/AcroForm", "/Perms", "/StructTreeRoot", "/OCProperties", "/AA",
                     "/OpenAction", "/OutputIntents", "/Collection", "/AF", "/Threads",
                     "/Requirements", "/Extensions", "/SpiderInfo", "/DPartRoot", "/Legal",
@@ -183,6 +184,14 @@ def _assemble(pdf, indices, labels):
             for key in PAGE_CONTENT:
                 if key in original:
                     page[key] = original[key]
+            if PAGE_MARKER in original:
+                # A selected page must keep its OCR attribution. Recreate
+                # the classification without importing source-level metadata.
+                estimate = Dictionary(Version=1)
+                backend = saved_ocr_backend(original)
+                if backend:
+                    estimate.Backend = pikepdf.String(backend)
+                page[PAGE_MARKER] = estimate
             out.pages.append(pikepdf.Page(pdf.make_indirect(page)))
         if pdf.Root.get("/WPT_Flattened") is True:
             out.Root["/WPT_Flattened"] = True

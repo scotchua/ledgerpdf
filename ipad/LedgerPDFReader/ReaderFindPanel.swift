@@ -152,15 +152,16 @@ struct ReaderFindPanel: View {
     private func location(for match: OfflineFindMatch) -> String {
         let number = match.physicalPageNumber
         let label = match.logicalPageLabel
-        if label.isEmpty { return "Physical page \(number) · blank original label" }
-        if label == String(number) { return "Physical page \(number)" }
-        return "Physical page \(number) · original label \(label)"
+        var location = "Physical page \(number)"
+        if label.isEmpty { location += " · blank original label" }
+        else if label != String(number) { location += " · original label \(label)" }
+        return match.isSavedOCR ? location + " · OCR estimate" : location
     }
 
     @ViewBuilder
     private func limits(for report: OfflineFindReport) -> some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text("Native PDF text only. A match does not verify visible ink.")
+            Text("Find reads the saved text layer. Check figures against the visible page.")
             if report.truncated {
                 Text("At least \(report.hitCountLowerBound) matches. Results are capped; refine the query.")
             }

@@ -23,7 +23,7 @@ function validHit(value: unknown, pageIds: Set<string>): value is BinderFindHit 
   const hit = value as Partial<BinderFindHit>
   return typeof hit.pageId === 'string' && pageIds.has(hit.pageId) &&
     typeof hit.text === 'string' && typeof hit.row === 'string' &&
-    (hit.source === 'native' || hit.source === 'ocr') &&
+    (hit.source === 'native' || hit.source === 'ocr' || hit.source === 'unverified') &&
     Array.isArray(hit.rect) && hit.rect.length === 4 &&
     hit.rect.every((n) => typeof n === 'number' && Number.isFinite(n) && n >= 0 && n <= 1) &&
     hit.rect[0] < hit.rect[2] && hit.rect[1] < hit.rect[3]

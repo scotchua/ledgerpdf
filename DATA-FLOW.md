@@ -160,6 +160,18 @@ checks. The agent receives the logical label, page dimensions, old and new
 crop boxes, and margins in points. A recipient of the cropped file also
 receives the content outside the visible box.
 
+For a searchable scan copy, recognition runs on the device. An authorized
+agent receives estimated words, word rectangles, confidence and page labels
+for its selected page. These can contain the full contents of the scan.
+In standalone mode, an agent with access to the source and destination folders
+can create the copy. Saving writes the recognized words into the new PDF along with the backend
+name and the source revision hash. Recipients can search and extract them.
+LedgerPDF labels the saved layer as OCR and keeps its words ineligible for
+certified tape links. If another program removes that label, desktop and
+agent search identify wholly invisible text layers as unverified. Certifying
+a figure also requires visible ink at each selected character. Page images
+stay on the device.
+
 An authorized agent can compare two pages from saved PDFs in approved folders.
 The comparison returns revision hashes, page numbers, changes in native text
 lines, and regions where the sampled page images differ. Text includes what

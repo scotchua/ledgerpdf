@@ -36,6 +36,7 @@ struct CheckOfflineFind {
         assert(report.pagesWithoutNativeText == [4, 5])
         assert(!report.truncated && !report.cancelled)
         assert(report.matches.map(\.physicalPageNumber) == [1, 1, 2, 3])
+        assert(report.matches.map(\.isSavedOCR) == [false, false, false, true])
         assert(report.matches.map(\.logicalPageLabel) == ["A", "A", "A", "C"])
         assert(Set(report.matches.map(\.id)).count == 4)
         assert(report.matches.allSatisfy { !$0.snippet.isEmpty && $0.snippet.count <= 162 })

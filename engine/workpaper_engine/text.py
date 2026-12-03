@@ -32,6 +32,7 @@ from collections import Counter
 from ctypes import byref, c_uint
 
 from . import ocr as ocr_backend
+from .ocr_provenance import PAGE_MARKER, saved_ocr_backend
 from . import documents, images, sheets
 from .sources import materialized_pdf_bytes
 from .evidence_ink import numbers_with_ink, object_id
@@ -49,6 +50,18 @@ MAX_CHARS_PER_PAGE = 40000
 
 def _is_break(ch: str) -> bool:
     return not ch.strip()
+
+
+def _only_nonprinting_text(page) -> bool:
+    """A third-party PDF writer may have discarded the provenance marker."""
+    found = False
+    for index, obj in enumerate(page.get_objects(filter=[pdfium_c.FPDF_PAGEOBJ_TEXT], max_depth=16)):
+        if pdfium_c.FPDFTextObj_GetTextRenderMode(obj) not in (3, 7):
+            return False
+        found = True
+        if index >= 2047:
+            break  # Unverified is conservative beyond this inspection limit.
+    return found
 
 
 def _painted_pdf_char(text_page, index: int, obj) -> bool:
@@ -292,6 +305,11 @@ def extract_text(spec: dict) -> dict:
             else list(range(n_pages))
         )
         geoms = {i: page_geom(pdf.pages[i].obj) for i in indices}
+        # A saved OCR layer can be read without running recognition again.
+        # The marker only lowers trust. Even a malformed marker must never
+        # turn machine-estimated digits into a verified printed figure.
+        saved_ocr = {i: saved_ocr_backend(pdf.pages[i].obj) for i in indices
+                     if PAGE_MARKER in pdf.pages[i].obj}
 
     doc = pdfium.PdfDocument(source)
     try:
@@ -304,7 +322,9 @@ def extract_text(spec: dict) -> dict:
                 # Words are always computed — the readable text is rebuilt from
                 # their positions — and only returned when asked for.
                 limit = min(MAX_WORDS_PER_PAGE, max(budget, 0))
-                if painted_only and text_page.count_chars() > 50000:
+                if painted_only and i in saved_ocr:
+                    words, truncated = [], False
+                elif painted_only and text_page.count_chars() > 50000:
                     words, truncated = [], True
                 else:
                     words, truncated = _page_words(text_page, geoms[i], limit, painted_only=painted_only)
@@ -327,10 +347,19 @@ def extract_text(spec: dict) -> dict:
                 }
                 if clipped:
                     entry["text_truncated"] = True
+                if i in saved_ocr and entry["has_text"]:
+                    entry["source"] = "ocr"
+                    entry["ocr_layer_saved"] = True
+                    if saved_ocr[i]:
+                        entry["ocr_engine"] = saved_ocr[i]
+                elif not painted_only and entry["has_text"] and _only_nonprinting_text(page):
+                    # Classification of an unknown producer carries no claim
+                    # that the invisible words came from OCR or match the ink.
+                    entry["source"] = "unverified"
 
                 # Only a page with NO text layer is an OCR candidate. OCR would
                 # not independently authenticate embedded character mappings.
-                if want_ocr and not entry["has_text"] and not truncated:
+                if want_ocr and not painted_only and not entry["has_text"] and not truncated:
                     read, problem, engine = ocr_backend.ocr_page(page)
                     if engine:
                         entry["ocr_engine"] = engine

@@ -20,6 +20,7 @@ struct OfflineFindMatch {
     let snippet: String
     let physicalPageNumber: Int
     let logicalPageLabel: String
+    let isSavedOCR: Bool
     let utf16Range: NSRange
     let lineRects: [OfflineFindRect]
 }
@@ -186,6 +187,10 @@ final class OfflinePDFSearchWorker: @unchecked Sendable {
                 truncated = true
                 continue
             }
+            var ocrMarker: CGPDFObjectRef?
+            let savedOCR = page.pageRef?.dictionary.map {
+                CGPDFDictionaryGetObject($0, "WPT_SearchableCopy", &ocrMarker)
+            } ?? false
             guard let nativeText = page.string else {
                 unreadablePages.append(index + 1)
                 truncated = true
@@ -241,6 +246,7 @@ final class OfflinePDFSearchWorker: @unchecked Sendable {
                             snippet: Self.snippet(in: text, around: sourceRange),
                             physicalPageNumber: index + 1,
                             logicalPageLabel: Self.displayLabel(page.label, fallback: index + 1),
+                            isSavedOCR: savedOCR,
                             utf16Range: sourceRange, lineRects: lineRects
                         ))
                     } else {

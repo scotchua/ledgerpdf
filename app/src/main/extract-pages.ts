@@ -8,6 +8,8 @@ import { extractApplySchema, extractInfoSchema, extractPlanSchema, extractPrevie
   type ExtractSelection } from '../shared/extract-pages'
 import { cropPageApplySchema, cropPageInfoSchema, cropPagePlanSchema, cropPagePreviewSchema,
   type CropPageInfo, type CropPagePlan, type CropPagePreview } from '../shared/crop-page'
+import { searchableCopyApplySchema, searchableCopyBackendSchema, searchableCopyInfoSchema,
+  searchableCopyPreviewSchema, type SearchableCopyBackend, type SearchableCopyPreview } from '../shared/searchable-copy'
 import { cleanupEditCopyStage, createEditCopyStage, publishEditCopyStage,
   sha256FileSync } from '../mcp/edit-copy-file'
 
@@ -20,6 +22,7 @@ interface SourceGrant extends PickedPdf {
   preview?: { plan: ExtractPlan; result: ExtractPreview }
   cropInfo?: CropPageInfo
   cropPreview?: { plan: CropPagePlan; result: CropPagePreview }
+  searchablePreview?: { pageIndex: number; result: SearchableCopyPreview }
   devCropInfoFailedOnce?: boolean
   saving: boolean
 }
@@ -80,6 +83,21 @@ function safeCropEngineError(reason: unknown): ExtractUserError {
     default: return refuse('The cropped copy could not be prepared safely. The source PDF was not modified.')
   }
 }
+function safeSearchableEngineError(reason: unknown): ExtractUserError {
+  const code = typeof reason === 'string' ? /\bSEARCHABLE_[A-Z_]+\b/.exec(reason)?.[0] : undefined
+  switch (code) {
+    case 'SEARCHABLE_SOURCE_CHANGED': return refuse('The selected PDF changed. Choose it again before making a searchable copy.')
+    case 'SEARCHABLE_OUTPUT_EXISTS': return refuse('That destination already exists. Choose a new PDF filename.')
+    case 'SEARCHABLE_NO_BACKEND': return refuse('On-device text recognition is unavailable. Check the local OCR installation and try again.')
+    case 'SEARCHABLE_NO_TEXT': return refuse('No readable words were found on this page. Try another scanned page.')
+    case 'SEARCHABLE_ALREADY_SEARCHABLE': return refuse('This page already has native searchable text. Choose a scanned page.')
+    case 'SEARCHABLE_UNSUPPORTED_PDF': return refuse('This PDF cannot safely receive a searchable copy. Choose an ordinary saved PDF.')
+    case 'SEARCHABLE_VERIFY_FAILED': return refuse('The searchable copy could not be verified. The source PDF was not modified.')
+    case 'SEARCHABLE_TOO_MANY_WORDS': return refuse('This page exceeds the limit of 800 recognized words. Choose another page.')
+    case 'SEARCHABLE_WRITE_FAILED': return refuse('The searchable PDF could not be saved at that destination. Choose another filename or folder.')
+    default: return refuse('The searchable copy could not be prepared safely. The source PDF was not modified.')
+  }
+}
 function safeBoundaryError(error: unknown): ExtractUserError {
   if (error instanceof ExtractUserError) return error
   if ((error as NodeJS.ErrnoException | null)?.code === 'EEXIST')
@@ -87,11 +105,11 @@ function safeBoundaryError(error: unknown): ExtractUserError {
   return refuse('The PDF copy could not be prepared safely. The source PDF was not modified.')
 }
 
-async function destination(output: string, source: SourceGrant): Promise<string> {
+async function destination(output: string, source: SourceGrant, purpose = 'extracted pages'): Promise<string> {
   const selected = path.resolve(output)
   if (path.extname(selected).toLowerCase() !== '.pdf' ||
       selected === source.chosen || selected === source.canonical)
-    throw refuse('Choose a new PDF filename for the extracted pages.')
+    throw refuse(`Choose a new PDF filename for the ${purpose}.`)
   try {
     await lstat(selected)
     throw refuse('That destination already exists. Choose a new PDF filename.')
@@ -202,6 +220,34 @@ function matchesCropApply(raw: unknown, pin: NonNullable<SourceGrant['cropPrevie
   return parsed.data.output_sha256
 }
 
+function matchesSearchablePreview(raw: unknown, source: SourceGrant, pageIndex: number,
+  requestedBackend?: SearchableCopyBackend): SearchableCopyPreview {
+  const parsed = searchableCopyPreviewSchema.safeParse(raw)
+  if (!parsed.success || !parsed.data.before_png || !parsed.data.after_png ||
+      parsed.data.source_sha256 !== source.info.source_sha256 ||
+      parsed.data.page_count !== source.info.page_count ||
+      parsed.data.page_index !== pageIndex ||
+      parsed.data.label !== source.info.labels[pageIndex] ||
+      (requestedBackend && parsed.data.backend !== requestedBackend))
+    throw refuse('The searchable page preview could not be verified. Preview this page again.')
+  return parsed.data
+}
+
+function matchesSearchableApply(raw: unknown, pin: NonNullable<SourceGrant['searchablePreview']>,
+  output: string): string {
+  const parsed = searchableCopyApplySchema.safeParse(raw)
+  const preview = pin.result
+  if (!parsed.success || parsed.data.output_path !== output ||
+      parsed.data.source_sha256 !== preview.source_sha256 ||
+      parsed.data.page_count !== preview.page_count ||
+      parsed.data.page_index !== preview.page_index || parsed.data.label !== preview.label ||
+      parsed.data.backend !== preview.backend || parsed.data.word_count !== preview.word_count ||
+      parsed.data.confidence_floor !== preview.confidence_floor ||
+      parsed.data.preview_id !== preview.preview_id)
+    throw refuse('The searchable PDF could not be verified after saving. Check the destination before trying again.')
+  return parsed.data.output_sha256
+}
+
 /** A person-selected source and output, separate from the open binder. */
 export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hiddenDevTest,
   removeStage, isActiveWorkingCopy }: Dependencies): void {
@@ -241,6 +287,13 @@ export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hidd
       throw refuse('The crop selection changed. Preview this page and margins again.')
   }
 
+  function currentSearchableSync(event: IpcMainInvokeEvent, source: SourceGrant,
+    pin?: NonNullable<SourceGrant['searchablePreview']>): void {
+    currentSourceSync(event, source)
+    if (pin && source.searchablePreview !== pin)
+      throw refuse('The searchable-page selection changed. Preview this page again.')
+  }
+
   async function engine(command: object, errorFor: (reason: unknown) => ExtractUserError = safeEngineError): Promise<unknown> {
     try {
       const reply = await runEngine(command)
@@ -254,7 +307,8 @@ export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hidd
 
   ipcMain.handle('extractPages:open', async (event, mode: unknown = 'extract'): Promise<ExtractSelection | null> => {
     assertTrusted(event)
-    if (mode !== 'extract' && mode !== 'crop') throw refuse('Choose a PDF copy operation.')
+    if (mode !== 'extract' && mode !== 'crop' && mode !== 'searchable')
+      throw refuse('Choose a PDF copy operation.')
     if (!watched.has(event.sender)) {
       const sender = event.sender
       const revoke = (): void => {
@@ -271,12 +325,14 @@ export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hidd
     choices.set(event.sender, choice)
     let chosen: string | null
     try {
-      const scripted = hiddenDevTest && (mode === 'crop'
-        ? process.env.WPT_DEV_CROP_SOURCE || process.env.WPT_DEV_EXTRACT_SOURCE
+      const scripted = hiddenDevTest && (mode === 'searchable'
+        ? process.env.WPT_DEV_SEARCHABLE_SOURCE || process.env.WPT_DEV_EXTRACT_SOURCE
+        : mode === 'crop' ? process.env.WPT_DEV_CROP_SOURCE || process.env.WPT_DEV_EXTRACT_SOURCE
         : process.env.WPT_DEV_EXTRACT_SOURCE)
       if (scripted) chosen = path.resolve(scripted)
       else {
-        const options: Electron.OpenDialogOptions = { title: mode === 'crop'
+        const options: Electron.OpenDialogOptions = { title: mode === 'searchable'
+          ? 'Choose a scanned PDF for a searchable copy' : mode === 'crop'
           ? 'Choose a saved PDF to crop a page' : 'Choose a saved PDF to extract pages',
           properties: ['openFile'], filters: pdfFilter }
         const parent = BrowserWindow.fromWebContents(event.sender)
@@ -296,8 +352,9 @@ export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hidd
     }
     if (isApplicationPrivatePdf(file, isActiveWorkingCopy))
       throw refuse('Choose an ordinary saved PDF, not a binder working copy or temporary draft.')
-    const raw = await engine({ cmd: 'extract_info', path: file.canonical })
-    const checked = extractInfoSchema.safeParse(raw)
+    const raw = await engine({ cmd: mode === 'searchable' ? 'searchable_copy_info' : 'extract_info',
+      path: file.canonical }, mode === 'searchable' ? safeSearchableEngineError : safeEngineError)
+    const checked = (mode === 'searchable' ? searchableCopyInfoSchema : extractInfoSchema).safeParse(raw)
     if (!checked.success) throw new Error('The PDF page count or labels could not be verified.')
     let latest: PickedPdf
     try { latest = await picked(chosen) }
@@ -311,7 +368,7 @@ export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hidd
         throw refuse('The selected PDF changed while it was being inspected. Choose it again.')
     } catch (error) { throw safeBoundaryError(error) }
     const prior = sources.get(event.sender)
-    if (prior) { ++prior.generation; delete prior.preview; delete prior.cropInfo; delete prior.cropPreview }
+    if (prior) { ++prior.generation; delete prior.preview; delete prior.cropInfo; delete prior.cropPreview; delete prior.searchablePreview }
     const grant: SourceGrant = { ...file, id: randomUUID(), info: checked.data,
       generation: 0, saving: false }
     sources.set(event.sender, grant)
@@ -325,6 +382,7 @@ export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hidd
       ++source.generation
       delete source.cropInfo
       delete source.cropPreview
+      delete source.searchablePreview
       sources.delete(event.sender)
     }
   })
@@ -336,6 +394,7 @@ export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hidd
       ++source.generation
       delete source.preview
       delete source.cropPreview
+      delete source.searchablePreview
     }
   })
 
@@ -345,7 +404,9 @@ export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hidd
     const plan = requestedPlan(raw, source.info)
     const generation = ++source.generation
     delete source.preview
+    delete source.cropInfo
     delete source.cropPreview
+    delete source.searchablePreview
     const native = await engine({ cmd: 'extract_preview', path: source.canonical, ...plan })
     if (await sourceFor(event, id) !== source || source.generation !== generation)
       throw new Error('The extraction preview changed. Preview the page order again.')
@@ -426,6 +487,7 @@ export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hidd
     delete source.preview
     delete source.cropPreview
     delete source.cropInfo
+    delete source.searchablePreview
     if (hiddenDevTest && process.env.WPT_DEV_CROP_INFO_FAIL_ONCE === '1' &&
         !source.devCropInfoFailedOnce) {
       source.devCropInfoFailedOnce = true
@@ -448,6 +510,7 @@ export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hidd
     const generation = ++source.generation
     delete source.preview
     delete source.cropPreview
+    delete source.searchablePreview
     const native = await engine({ cmd: 'crop_page_preview', path: source.canonical,
       ...plan, include_images: true }, safeCropEngineError)
     if (await sourceFor(event, id) !== source || source.generation !== generation)
@@ -486,7 +549,7 @@ export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hidd
       if (!output) return null
       if (await sourceFor(event, id) !== source || source.cropPreview !== pin)
         throw refuse('Preview this crop again before saving.')
-      output = await destination(output, source)
+      output = await destination(output, source, 'cropped page')
       currentCropSync(event, source, pin)
       const stage = createEditCopyStage(output)
       let saved: ExtractSaved | undefined
@@ -508,6 +571,88 @@ export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hidd
     } catch (error) {
       const safe = safeBoundaryError(error)
       if (/changed|choose the saved PDF again/i.test(safe.message)) delete source.cropPreview
+      throw safe
+    } finally {
+      source.saving = false
+    }
+  })
+
+  ipcMain.handle('searchableCopy:preview', async (event, id: unknown, pageIndex: unknown,
+    backend?: unknown): Promise<SearchableCopyPreview> => {
+    const source = await sourceFor(event, id)
+    if (source.saving) throw refuse('Finish saving the current copy first.')
+    if (!Number.isSafeInteger(pageIndex) || (pageIndex as number) < 0 ||
+        (pageIndex as number) >= source.info.page_count)
+      throw refuse('Choose a physical page in this PDF.')
+    if (backend !== undefined && !searchableCopyBackendSchema.safeParse(backend).success)
+      throw refuse('Choose an available on-device text recognition backend.')
+    const generation = ++source.generation
+    delete source.preview
+    delete source.cropInfo
+    delete source.cropPreview
+    delete source.searchablePreview
+    const native = await engine({ cmd: 'searchable_copy_preview', path: source.canonical,
+      source_sha256: source.info.source_sha256, page_index: pageIndex,
+      ...(backend ? { backend } : {}), include_images: true }, safeSearchableEngineError)
+    if (await sourceFor(event, id) !== source || source.generation !== generation)
+      throw refuse('The searchable-page selection changed. Preview this page again.')
+    const result = matchesSearchablePreview(native, source, pageIndex as number,
+      backend as SearchableCopyBackend | undefined)
+    currentSearchableSync(event, source)
+    source.searchablePreview = { pageIndex: pageIndex as number, result }
+    return result
+  })
+
+  ipcMain.handle('searchableCopy:save', async (event, id: unknown, pageIndex: unknown,
+    token: unknown): Promise<ExtractSaved | null> => {
+    const source = await sourceFor(event, id)
+    if (source.saving) throw refuse('Finish saving the current copy first.')
+    const pin = source.searchablePreview
+    if (!pin || pin.pageIndex !== pageIndex || token !== pin.result.preview_id ||
+        pin.result.word_count === 0)
+      throw refuse('Preview this exact scanned page before saving.')
+    source.saving = true
+    try {
+      const { dir, name } = path.parse(source.chosen)
+      let output: string | null
+      try {
+        const scripted = hiddenDevTest && process.env.WPT_DEV_SEARCHABLE_SAVE
+        if (scripted) output = path.resolve(scripted)
+        else {
+          const options: Electron.SaveDialogOptions = { title: 'Save searchable PDF as a new copy',
+            defaultPath: path.join(dir, name + ' - searchable.pdf'), filters: pdfFilter }
+          const parent = BrowserWindow.fromWebContents(event.sender)
+          const chosen = parent ? await dialog.showSaveDialog(parent, options) : await dialog.showSaveDialog(options)
+          output = chosen.canceled || !chosen.filePath ? null : path.resolve(chosen.filePath)
+        }
+      } catch { throw refuse('The save dialog could not open. Try again.') }
+      if (!output) return null
+      if (await sourceFor(event, id) !== source || source.searchablePreview !== pin)
+        throw refuse('Preview this scanned page again before saving.')
+      output = await destination(output, source, 'searchable copy')
+      currentSearchableSync(event, source, pin)
+      const stage = createEditCopyStage(output)
+      let saved: ExtractSaved | undefined
+      try {
+        const native = await engine({ cmd: 'searchable_copy_apply', path: source.canonical,
+          source_sha256: source.info.source_sha256, page_index: pin.pageIndex,
+          backend: pin.result.backend, preview_id: pin.result.preview_id,
+          output_path: stage.file }, safeSearchableEngineError)
+        const outputSha256 = matchesSearchableApply(native, pin, stage.file)
+        currentSearchableSync(event, source, pin)
+        publishEditCopyStage(stage, output, outputSha256,
+          () => currentSearchableSync(event, source, pin))
+        saved = { output, outputSha256 }
+        delete source.searchablePreview
+        return saved
+      } finally {
+        let cleaned = false
+        try { cleaned = cleanupEditCopyStage(stage, removeStage) } catch { /* report only result status */ }
+        if (!cleaned && saved) saved.cleanupIncomplete = true
+      }
+    } catch (error) {
+      const safe = safeBoundaryError(error)
+      if (/changed|choose the saved PDF again/i.test(safe.message)) delete source.searchablePreview
       throw safe
     } finally {
       source.saving = false

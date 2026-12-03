@@ -1206,6 +1206,24 @@ The corresponding agent tools are `crop_page_info`, `crop_page_preview` and
 `crop_page_apply`. They return physical dimensions, native page boxes and the
 chosen margins. The agent's preview contains no page image.
 
+**Make searchable copy** adds a searchable text layer to one scanned page
+of a saved PDF. Choose the physical page, then compare the recognized words,
+their positions and confidence with the scan. OCR runs locally using an
+available backend and omits words below its confidence floor. Saving keeps
+the image and writes the accepted layer into a separate PDF. LedgerPDF shows
+those words as OCR estimates when the file is reopened.
+
+The public agent tools are `searchable_copy_info`, `searchable_copy_preview`
+and `searchable_copy_apply`. Apply requires the exact PDF revision, physical
+page, OCR backend and preview ID. The preview returns text and coordinates.
+In standalone agent mode, folder access granted under Agent access permits the
+agent to create a new copy there. The preview ID binds the recognized words
+and their positions. Confidence scores depend on the selected OCR backend.
+Current output supports printable WinAnsi characters, including accented
+Latin names, the euro and pound signs. A recognized word outside that set,
+or a page with more than 800 eligible words, prevents saving the layer.
+Use the original scan to check figures.
+
 For a read-only comparison of saved PDFs, use `compare_pdf_info` on each file
 to get its revision and page count, then call `compare_pdf_pages` with both
 revisions and the two physical page numbers. Results distinguish changes in

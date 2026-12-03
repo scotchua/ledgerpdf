@@ -41,6 +41,23 @@ def save(cmd, target):
                                       "output_path": str(target)}, apply=True)
 
 
+def test_reordered_extract_preserves_only_saved_ocr_classification(tmp_path):
+    from workpaper_engine.text import extract_text
+    source, target = tmp_path / "input.pdf", tmp_path / "extracted.pdf"
+    fixture_pdf(source)
+    with pikepdf.open(source, allow_overwriting_input=True) as pdf:
+        pdf.pages[1].obj.WPT_SearchableCopy = pikepdf.Dictionary(
+            Version=1, Backend=pikepdf.String("tesseract"), SourceSha256=pikepdf.String("a" * 64),
+            Extra=pikepdf.String("private draft value"))
+        pdf.save(source)
+    save(command(source, [1, 0]), target)
+    with pikepdf.open(target) as pdf:
+        assert set(pdf.pages[0].obj.WPT_SearchableCopy.keys()) == {"/Version", "/Backend"}
+        assert "/WPT_SearchableCopy" not in pdf.pages[1].obj
+    result = extract_text({"path": str(target), "words": False})
+    assert [p["source"] for p in result["pages"]] == ["ocr", "pdf"]
+
+
 def test_partial_reordered_selection_preserves_exact_pages_and_labels(tmp_path):
     source, target = tmp_path / "source.pdf", tmp_path / "extract.pdf"
     fixture_pdf(source)

@@ -99,7 +99,8 @@ export function BinderFindPanel({ session, query, ocr, state, searchable, unsear
         const label = index === undefined ? 'Unavailable page' :
           `Page ${index + 1}${logical === String(index + 1) ? '' : ` · ${logical}`}`
         const sourceName = page ? sourceOf(session, page)?.name ?? 'Unknown source' : 'Unknown source'
-        const origin = hit.source === 'ocr' ? `OCR${hit.confidence === undefined ? '' : ` · ${Math.round(hit.confidence)}% confidence`}` : 'Native text'
+        const origin = hit.source === 'ocr' ? `OCR${hit.confidence === undefined ? '' : ` · ${Math.round(hit.confidence)}% confidence`}`
+          : hit.source === 'unverified' ? 'Unverified text layer' : 'Native text'
         return <button type="button" key={binderFindHitKey(hit)} className="binder-find-result"
           aria-current={binderFindHitKey(hit) === activeKey ? 'true' : undefined}
           aria-label={`${label}, ${origin}, ${hit.row || hit.text}`}

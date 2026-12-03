@@ -153,7 +153,7 @@ export async function findBinderBatch(raw: unknown, deps: BinderFindDependencies
         text: word.t.slice(0, 256),
         row: (word.row || word.t).slice(0, 512),
         rect,
-        source: got.source === 'ocr' ? 'ocr' : 'native',
+        source: got.source === 'ocr' || got.source === 'unverified' ? got.source : 'native',
         ...(got.source === 'ocr' && typeof word.conf === 'number' && Number.isFinite(word.conf)
           ? { confidence: Math.max(0, Math.min(100, word.conf)) } : {})
       })

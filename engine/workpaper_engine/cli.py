@@ -61,6 +61,15 @@ def handle(command: dict) -> dict:
     if cmd == "extract_info":
         from .extract_pages import extract_info
         return {"ok": True, "result": extract_info(command)}
+    if cmd == "searchable_copy_info":
+        from .searchable_copy import searchable_copy_info
+        return {"ok": True, "result": searchable_copy_info(command)}
+    if cmd == "searchable_copy_preview":
+        from .searchable_copy import searchable_copy_preview
+        return {"ok": True, "result": searchable_copy_preview(command)}
+    if cmd == "searchable_copy_apply":
+        from .searchable_copy import searchable_copy_apply
+        return {"ok": True, "result": searchable_copy_apply(command)}
     if cmd in ("crop_page_info", "crop_page_preview", "crop_page_apply"):
         from .crop_page import crop_page
         return {"ok": True, "result": crop_page(command, cmd.removeprefix("crop_page_"))}
