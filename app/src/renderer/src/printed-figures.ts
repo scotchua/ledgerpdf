@@ -1,4 +1,6 @@
-import { parseMoney, type BinderPage, type Tape, type TapeSource } from './session'
+import { printedFigureCents, type BinderPage, type Tape, type TapeSource } from './session'
+
+export { printedFigureCents } from './session'
 
 export const FIND_TAPE_LINE_LIMIT = 1000
 export function canAppendFoundFigure(tape: Pick<Tape, 'entries' | 'footing'>): boolean {
@@ -24,29 +26,6 @@ function rotatedRect(box: Word['box'], degrees: number): Word['box'] {
     turn === 90 ? [1 - y, x] : turn === 180 ? [1 - x, 1 - y] : turn === 270 ? [y, 1 - x] : [x, y])
   return [Math.min(...points.map((p) => p[0])), Math.min(...points.map((p) => p[1])),
     Math.max(...points.map((p) => p[0])), Math.max(...points.map((p) => p[1]))]
-}
-
-export function printedFigureCents(text: string): number | null {
-  let magnitude = text
-  let negative = false
-  if (magnitude.startsWith('(') && magnitude.endsWith(')')) {
-    magnitude = magnitude.slice(1, -1)
-    negative = true
-  } else if (/^[-−]/.test(magnitude)) {
-    magnitude = magnitude.slice(1)
-    negative = true
-  } else if (magnitude.endsWith('-')) {
-    magnitude = magnitude.slice(0, -1)
-    negative = true
-  } else if (/^[£€$][-−]/.test(magnitude)) {
-    magnitude = magnitude.slice(0, 1) + magnitude.slice(2)
-    negative = true
-  }
-  if (!/^[£€$]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?$/.test(magnitude)) return null
-  const read = parseMoney(magnitude)
-  if (!read || !Number.isSafeInteger(read.cents) || Math.round(Math.abs(read.cents) / 100 * 100) !== Math.abs(read.cents))
-    return null
-  return negative ? -read.cents : read.cents
 }
 
 export function isPrintedAmount(text: string): boolean {

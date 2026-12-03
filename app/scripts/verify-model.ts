@@ -41,6 +41,8 @@ import {
   assignBookmarkPage,
   clearBookmarkPage,
   compareTapeToStated,
+  printedFigureCents,
+  statedSourceCents,
   addStamp,
   addTape,
   buildBookmarks,
@@ -1614,6 +1616,30 @@ async function main(): Promise<number> {
       ? { ...source, fingerprint: { sha256: fingerprint, size: 1, mtime_ns: 1 } } : source) }
     const statedSource = { page: page.id, sourceIndex: page.index, fingerprint,
       text: '1,240.00', rect: [0.12, 0.42, 0.26, 0.45] as [number, number, number, number] }
+    type PrintedVector = { token: string; pickerCents: string | null; statedCents: string | null }
+    const printedVectors = JSON.parse(await readFile(
+      path.join(__dirname, '../../engine/tests/data/printed_token_vectors.json'), 'utf8')) as PrintedVector[]
+    for (const vector of printedVectors) {
+      const picked = printedFigureCents(vector.token)
+      const stated = statedSourceCents({ ...statedSource, text: vector.token })
+      const expectedPicked = vector.pickerCents === null ? null : Number(vector.pickerCents)
+      const expectedStated = vector.statedCents === null ? null : Number(vector.statedCents)
+      check(`printed token ${JSON.stringify(vector.token)} has exact picker/stated cents`,
+        Object.is(picked, expectedPicked) && Object.is(stated, expectedStated),
+        `picked=${String(picked)} stated=${String(stated)}`)
+    }
+    const signedSource = { ...statedSource, text: '-$500' }
+    const signed = compareTapeToStated(base, base.tapes![0].id, '-500.00', signedSource)
+    check('signed currency stated source survives saved snapshot with exact negative cents',
+      'session' in signed && (() => {
+        const saved = toSaved(signed.session)
+        const reopened = parseSession(JSON.parse(JSON.stringify(saved)))
+        return 'session' in reopened && reopened.session.tapes![0].footing?.expectedCents === -50000 &&
+          reopened.session.tapes![0].footing?.statedSource?.text === '-$500'
+      })())
+    check('negative-zero and malformed currency stated sources fail closed',
+      'error' in compareTapeToStated(base, base.tapes![0].id, '-0.00', { ...statedSource, text: '-0' }) &&
+      'error' in compareTapeToStated(base, base.tapes![0].id, '500.00', { ...statedSource, text: '$(500)' }))
     const manual = compareTapeToStated(base, base.tapes![0].id, '1,240.00')
     check('manual footing keeps the old format and no invented stated row',
       'session' in manual && toSaved(manual.session).formatVersion < 13 &&
