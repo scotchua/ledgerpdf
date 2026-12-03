@@ -1,7 +1,7 @@
 /** Headless public-API regression for a real 500-page synthetic binder. */
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
@@ -11,7 +11,11 @@ import { isolatedAgentAccess } from './lib/isolated-agent-access.mjs'
 
 const dir = mkdtempSync(path.join(tmpdir(), 'wpt-pages-'))
 const source = path.join(dir, 'five-hundred.pdf')
-const scanSource = path.join(dir, 'scanned-workpaper.pdf')
+const scanDir = path.join(dir, 'scans')
+mkdirSync(scanDir)
+const scanSource = path.join(scanDir, 'scanned-workpaper.pdf')
+const mixedSource = path.join(dir, 'mixed-native.pdf')
+const denseSource = path.join(dir, 'dense-batch.pdf')
 const profile = isolatedAgentAccess(dir, [dir])
 const env = { ...process.env, ...profile.env, WPT_NO_LIVE: '1', WPT_OCR_ENGINE: 'tesseract' }
 const created = spawnSync(buildPython(), ['-c', `
@@ -62,7 +66,29 @@ scan = Canvas(sys.argv[2], pagesize=(612, 792))
 scan.drawImage(ImageReader(image), 0, 0, width=612, height=792)
 scan.save()
 os.remove(text_pdf)
-`, source, scanSource], { encoding: 'utf8' })
+mixed = Canvas(sys.argv[3], pagesize=(612, 792))
+mixed.drawString(64, 620, 'Native ledger phrase 7,510.25')
+mixed.showPage()
+mixed.drawString(64, 620, 'This page has no matching phrase')
+mixed.showPage()
+mixed.drawString(64, 620, 'Native ledger phrase 7,510.25')
+mixed.showPage()
+mixed.save()
+with pikepdf.open(sys.argv[3]) as pdf:
+    pdf.pages[2].Rotate = 270
+    pdf.save(sys.argv[3] + '.rotated')
+os.replace(sys.argv[3] + '.rotated', sys.argv[3])
+dense = Canvas(sys.argv[4], pagesize=(612, 792))
+dense.setFont('Helvetica', 5)
+for page in range(6):
+    for line in range(100):
+        dense.drawString(10, 760 - line * 7, 'x ' * 41)
+    dense.showPage()
+dense.setFont('Helvetica', 12)
+dense.drawString(64, 620, 'Budget recovery marker')
+dense.showPage()
+dense.save()
+`, source, scanSource, mixedSource, denseSource], { encoding: 'utf8' })
 assert.equal(created.status, 0, created.stderr)
 
 const client = new Client({ name: 'page-inventory-regression', version: '1' })
@@ -102,6 +128,19 @@ try {
   await call('binder_status', { startPage: 0 }, true)
   await call('binder_status', { pageCount: 301 }, true)
   await call('binder_status', { pageCount: 1.5 }, true)
+
+  const fullBegan = performance.now()
+  const full = await call('binder_find', { query: 'Mirror phrase' })
+  const fullMs = performance.now() - fullBegan
+  assert.match(full, /1 hit\(s\)/)
+  assert.match(full, new RegExp(`Mirror phrase\\s+\\[page ${page500}\\s+nx `))
+  const absentBegan = performance.now()
+  const absent = await call('binder_find', { query: 'not-on-any-page' })
+  const absentMs = performance.now() - absentBegan
+  assert.match(absent, /No hits/)
+  const absentOneBegan = performance.now()
+  assert.match(await call('binder_find', { query: 'not-on-any-page', limit: 1 }), /No hits/)
+  const absentOneMs = performance.now() - absentOneBegan
 
   await call('binder_move_pages', { pageIds: [page500], beforeIndex: 0 })
   const moved = await call('binder_status', { startPage: 1, pageCount: 1 })
@@ -205,7 +244,130 @@ print(json.dumps(extract_text({'cmd':'text','path':sys.argv[1],'pages':[0],'ocr'
   assert.ok(Math.abs(Number(turnedCoords[1]) - (turnedBox[0] + turnedBox[2]) / 2) < 0.01 &&
     Math.abs(Number(turnedCoords[2]) - (turnedBox[1] + turnedBox[3]) / 2) < 0.01,
     `rotated OCR hit must follow the transformed word box: ${turnedPhrase}`)
-  console.log(`Passed 500-page MCP inventory, scoped row search, and scanned OCR rotation; median scoped latency ${samples[1].toFixed(1)} ms (target <1000 ms on this Mac).`)
+
+  await call('binder_new')
+  await call('binder_add_pdfs', { paths: [mixedSource, scanSource] })
+  const mixedStatus = await call('binder_status')
+  const mixedIds = [...mixedStatus.matchAll(/^\d+\s+(pg_\d+)\s+/gm)].map((match) => match[1])
+  assert.equal(mixedIds.length, 4, mixedStatus)
+  const [native1, native2, native3, scan] = mixedIds
+  await call('binder_move_pages', { pageIds: [scan], beforeIndex: 0 })
+  await call('binder_move_pages', { pageIds: [native3], beforeIndex: 1 })
+  await call('binder_rotate_pages', { pageIds: [native1], degrees: 90 })
+  const binderOrder = [scan, native3, native1, native2]
+  const hitLines = (body) => body.split('\n').filter((line) => line.includes('[page '))
+  const scopedPhrase = []
+  for (const pageId of binderOrder) {
+    scopedPhrase.push(...hitLines(await call('binder_find', { query: 'ledger phrase', pageId, ocr: true })))
+  }
+  const mixedPhrase = await call('binder_find', { query: 'ledger phrase', ocr: true })
+  assert.deepEqual(hitLines(mixedPhrase), scopedPhrase,
+    'binder-wide multiword hits retain binder order, OCR labels, and rotated coordinates')
+  assert.equal(scopedPhrase.length, 3)
+  const firstTwo = await call('binder_find', { query: 'ledger phrase', ocr: true, limit: 2 })
+  assert.deepEqual(hitLines(firstTwo), scopedPhrase.slice(0, 2), 'hit cap stops in binder order')
+  const skippedScan = await call('binder_find', { query: 'ledger phrase' })
+  assert.deepEqual(hitLines(skippedScan), scopedPhrase.slice(1))
+  assert.match(skippedScan, new RegExp(`have no text layer.*${scan}`))
+
+  const scopedAmounts = []
+  for (const pageId of binderOrder) {
+    scopedAmounts.push(...hitLines(await call('binder_find', { query: '7,510.25', pageId })))
+  }
+  const allAmounts = await call('binder_find', { query: '7,510.25' })
+  assert.deepEqual(hitLines(allAmounts), scopedAmounts,
+    'linked numeric hit IDs, row context and exact positions match scoped calls across rotated sources')
+  assert.equal(scopedAmounts.length, 2)
+  assert.ok(scopedAmounts.every((line) => /\bhitId [a-f0-9]{64}\s+row Native ledger phrase 7,510\.25/.test(line)))
+  const scanAmount = await call('binder_find', { query: '4827.63', ocr: true })
+  assert.match(scanAmount, /OCR \d+(?:\.\d+)?%/)
+  assert.doesNotMatch(scanAmount, /\bhitId\b/)
+  writeFileSync(profile.rootsFile, JSON.stringify({ roots: [scanDir] }))
+  const early = await call('binder_find', { query: 'ledger phrase', ocr: true, limit: 1 })
+  assert.deepEqual(hitLines(early), scopedPhrase.slice(0, 1),
+    'an early hit must not require permission for a later source')
+  assert.match(await call('binder_find', { query: 'ledger phrase', ocr: true, limit: 2 }, true),
+    /outside the approved folders/)
+  writeFileSync(profile.rootsFile, JSON.stringify({ roots: [dir] }))
+
+  await call('binder_new')
+  await call('binder_add_pdfs', { paths: [denseSource] })
+  const denseStatus = await call('binder_status')
+  const denseLast = denseStatus.match(/^7\s+(pg_\d+)\s+.*p\.7/m)?.[1]
+  assert.ok(denseLast, denseStatus)
+  const budgetProbe = spawnSync(buildPython(), ['-c', `
+import json, sys
+sys.path.insert(0, sys.argv[2])
+from workpaper_engine.text import extract_text
+result = extract_text({'cmd':'text','path':sys.argv[1],'pages':[1,2,3,4,5,6],'ocr':True})
+print(json.dumps([{'words':len(p['words']),'truncated':p.get('words_truncated',False),
+                   'source':p['source'],'ocr_engine':p.get('ocr_engine')} for p in result['pages']]))
+`, denseSource, path.resolve(APP, '..', 'engine')], { encoding: 'utf8', env })
+  assert.equal(budgetProbe.status, 0, budgetProbe.stderr)
+  const budgetPages = JSON.parse(budgetProbe.stdout)
+  assert.equal(budgetPages.slice(0, 5).reduce((sum, page) => sum + page.words, 0), 20_000)
+  assert.deepEqual(budgetPages[5], { words: 0, truncated: true, source: 'pdf', ocr_engine: null },
+    'budget exhaustion reports unread text for retry and never misclassifies it as OCR')
+  const recovered = await call('binder_find', { query: 'Budget recovery marker' })
+  assert.match(recovered, new RegExp(`1 hit\\(s\\)[\\s\\S]*page ${denseLast}`),
+    'a later page must be retried after the engine batch word budget is exhausted')
+  assert.match(recovered, /exceeded the per-page text extraction limit/)
+  const recoveredScoped = await call('binder_find', { query: 'Budget recovery marker', pageId: denseLast })
+  assert.deepEqual(hitLines(recovered), hitLines(recoveredScoped))
+  const recoveredOcr = await call('binder_find', { query: 'Budget recovery marker', ocr: true })
+  assert.deepEqual(hitLines(recoveredOcr), hitLines(recoveredScoped))
+  assert.doesNotMatch(recoveredOcr, /OCR \d+(?:\.\d+)?%/)
+  // Every supported document conversion rejoins the same indexed PDF text path.
+  // Exercise the single-page and whole-binder entry points for each file type.
+  const inputFiles = ['md', 'markdown', 'csv', 'xlsx', 'xlsm', 'docx'].map(ext => path.join(dir, `fixture.${ext}`))
+  const converted = spawnSync(buildPython(), ['-c', `
+import sys
+from pathlib import Path
+from docx import Document
+from openpyxl import Workbook
+for name in sys.argv[1:]:
+    path = Path(name)
+    if path.suffix in ('.xlsx', '.xlsm'):
+        workbook = Workbook()
+        workbook.active['A1'] = 'IndexCheck'
+        workbook.save(path)
+    elif path.suffix == '.docx':
+        document = Document()
+        document.add_paragraph('IndexCheck')
+        document.save(path)
+    else:
+        path.write_text('IndexCheck,1\\n', encoding='utf-8')
+`, ...inputFiles], { encoding: 'utf8' })
+  assert.equal(converted.status, 0, converted.stderr)
+  await call('binder_new')
+  await call('binder_add_pdfs', { paths: inputFiles })
+  const convertedIds = [...new Set((await call('binder_status')).match(/pg_\d+/g))]
+  assert.equal(convertedIds.length, inputFiles.length)
+  const allConverted = hitLines(await call('binder_find', { query: 'IndexCheck' }))
+  for (const id of convertedIds) {
+    assert.match(await call('binder_read_page', { pageId: id }), /IndexCheck/i)
+    const scoped = hitLines(await call('binder_find', { pageId: id, query: 'IndexCheck' }))
+    assert.equal(scoped.length, 1)
+    assert.ok(allConverted.includes(scoped[0]))
+  }
+
+  await call('binder_new')
+  await call('binder_add_pdfs', { paths: [mixedSource] })
+  const shortened = spawnSync(buildPython(), ['-c', `
+import os, sys, pikepdf
+with pikepdf.open(sys.argv[1]) as pdf:
+    del pdf.pages[2]
+    pdf.save(sys.argv[1] + '.shortened')
+os.replace(sys.argv[1] + '.shortened', sys.argv[1])
+`, mixedSource], { encoding: 'utf8' })
+  assert.equal(shortened.status, 0, shortened.stderr)
+  assert.match(await call('binder_find', { query: 'matching', limit: 1 }), /1 hit\(s\)/)
+  assert.match(await call('binder_find', { query: 'absent', limit: 1 }, true), /page is unavailable/)
+
+  console.log(`Passed 500-page MCP inventory, scoped row search, and scanned OCR rotation; ` +
+    `full-binder last-page ${fullMs.toFixed(1)} ms, no-hit ${absentMs.toFixed(1)} ms, ` +
+    `no-hit limit 1 ${absentOneMs.toFixed(1)} ms, ` +
+    `median scoped ${samples[1].toFixed(1)} ms (previous binder-wide baseline ~144,000 ms).`)
 } finally {
   await client.close().catch(() => {})
   rmSync(dir, { recursive: true, force: true })

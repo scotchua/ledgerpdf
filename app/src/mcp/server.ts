@@ -1616,10 +1616,8 @@ async function footingSources(choices: ChosenOccurrence[], cents: number[]): Pro
  * and every coordinate is then turned by the user's rotation delta so a word's
  * position means the same thing a mark's position does.
  */
-async function pageText(
-  page: { id: string; source: string; index: number; rotate: number },
-  useOcr = false
-): Promise<{
+type TextPageRef = { id: string; source: string; index: number; rotate: number }
+type PageTextResult = {
   text: string
   words: Word[]
   hasText: boolean
@@ -1627,44 +1625,23 @@ async function pageText(
   source: string
   engine?: string
   error?: string
-}> {
-  const src = session.sources.find((s) => s.id === page.source)
-  if (!src) throw new Error(`page ${page.id} has no source in this session`)
-  // Images are scans by definition — no text layer, and the engine's PDF
-  // reader would simply fail to open one.
-  // A spreadsheet's cells are really drawn into its pages, so its text is
-  // exact — only a picture genuinely has nothing to read.
-  const readable = ['.pdf', '.xlsx', '.xlsm', '.csv', '.md', '.markdown', '.docx']
-  if (!readable.some((e) => src.path.toLowerCase().endsWith(e))) {
-    return { text: '', words: [], hasText: false, source: 'none' }
-  }
-  // Content, not metadata: the folder gate the header promises has to be
-  // checked here, at the read, not only when a path was first added. A source
-  // can enter a session without passing through this process (a binder the
-  // person built in the app, then shared live), and an approved folder can be
-  // narrowed after the import.
-  const sourcePath = resolveAllowedPath(src.path, { mustExist: true, purpose: 'reading page text' })
-  const res = await runEngine({
-    cmd: 'text',
-    path: sourcePath,
-    pages: [page.index],
-    ...(useOcr ? { ocr: true } : {})
-  })
-  if (!res.ok) throw new Error(String(res.error))
-  const wire = (
-    res.text as {
-      pages: Array<{
-        text: string
-        has_text: boolean
-        words_truncated?: boolean
-        source?: string
-        words?: Word[]
-        ocr_error?: string
-        ocr_engine?: string
-        ocr_confidence?: number
-      }>
-    }
-  ).pages[0]
+}
+type TextWirePage = {
+  index: number
+  text: string
+  has_text: boolean
+  words_truncated?: boolean
+  source?: string
+  words?: Word[]
+  ocr_error?: string
+  ocr_engine?: string
+}
+
+async function pageText(page: TextPageRef, useOcr = false): Promise<PageTextResult> {
+  return (await pageTexts([page], useOcr))[0]
+}
+
+function pageTextResult(page: TextPageRef, wire?: TextWirePage): PageTextResult {
   if (!wire) return { text: '', words: [], hasText: false, source: 'none' }
   const turn = (w: Word): Word => {
     if (!page.rotate) return w
@@ -1696,6 +1673,58 @@ async function pageText(
     ...(wire.ocr_engine ? { engine: wire.ocr_engine } : {}),
     ...(wire.ocr_error ? { error: wire.ocr_error } : {})
   }
+}
+
+/** A fixed-size binder-order window, with one engine call per source. */
+async function pageTexts(pages: TextPageRef[], useOcr = false): Promise<PageTextResult[]> {
+  const results: PageTextResult[] = Array(pages.length)
+  const groups = new Map<string, { path: string; members: Array<{ page: TextPageRef; at: number }> }>()
+  const readable = ['.pdf', '.xlsx', '.xlsm', '.csv', '.md', '.markdown', '.docx']
+  for (const [at, page] of pages.entries()) {
+    const src = session.sources.find((source) => source.id === page.source)
+    if (!src) throw new Error(`page ${page.id} has no source in this session`)
+    if (!readable.some((extension) => src.path.toLowerCase().endsWith(extension))) {
+      results[at] = { text: '', words: [], hasText: false, source: 'none' }
+      continue
+    }
+    // Apply the same approval gate as a scoped read, including live sessions
+    // imported from the desktop and folders narrowed after import.
+    const sourcePath = resolveAllowedPath(src.path, { mustExist: true, purpose: 'reading page text' })
+    if (!groups.has(page.source)) groups.set(page.source, { path: sourcePath, members: [] })
+    groups.get(page.source)!.members.push({ page, at })
+  }
+  for (const group of groups.values()) {
+    const indices = [...new Set(group.members.map(({ page }) => page.index))]
+    const read = async (wanted: number[], withOcr = useOcr): Promise<TextWirePage[]> => {
+      const res = await runEngine({ cmd: 'text', path: group.path, pages: wanted,
+        ...(withOcr ? { ocr: true } : {}) })
+      if (!res.ok) throw new Error(String(res.error))
+      return (res.text as { pages: TextWirePage[] }).pages
+    }
+    const wirePages = await read(indices, useOcr && indices.length === 1)
+    const byIndex = new Map(wirePages.map((wire) => [wire.index, wire]))
+    // Older single-page responders omitted the index. A singleton has only
+    // one possible destination. Never guess a position in a multi-page batch.
+    if (indices.length === 1 && wirePages.length === 1 && wirePages[0].index === undefined) {
+      byIndex.set(indices[0], wirePages[0])
+    }
+    if (indices.some(index => !byIndex.has(index))) {
+      throw new Error('A requested source page is unavailable. Check whether the document changed after import.')
+    }
+    if (indices.length > 1) {
+      for (const index of indices) {
+        const batched = byIndex.get(index)
+        if (!batched?.words_truncated && !(useOcr && !batched?.has_text)) continue
+        // A preceding page may have spent the 20k-word batch budget. Retry
+        // this page alone. A real scan is also OCR'd alone so a single batch
+        // cannot accumulate unbounded OCR output inside the Python process.
+        const single = await read([index])
+        if (single[0]) byIndex.set(index, single[0])
+      }
+    }
+    for (const { page, at } of group.members) results[at] = pageTextResult(page, byIndex.get(page.index))
+  }
+  return results
 }
 
 registerTool(
@@ -2866,43 +2895,64 @@ registerTool(
     const needle = query.replace(/\s+/g, ' ').toLowerCase()
     const hits: string[] = []
     const skipped: string[] = []
+    const truncated: string[] = []
     try {
-      for (const page of pages) {
-        if (hits.length >= cap) break
-        const got = await pageText(page, ocr === true)
-        if (!got.hasText) {
-          skipped.push(page.id)
-          continue
+      let at = 0
+      while (at < pages.length && hits.length < cap) {
+        // Small source-local windows bound both sidecar output (20k words) and
+        // server memory. Starting with one page keeps common early-hit limits
+        // from opening later sources or checking unrelated folder grants.
+        const batchSize = at === 0 ? 1 : 16
+        let end = at + 1
+        while (end < Math.min(pages.length, at + batchSize) && pages[end].source === pages[at].source) end++
+        const window = pages.slice(at, end)
+        let readings: PageTextResult[] | undefined
+        try {
+          readings = await pageTexts(window, ocr === true)
+        } catch (error) {
+          if (window.length === 1) throw error
+          // A later page can fail or the batch can exceed the transport limit.
+          // Read on demand in binder order so earlier hits can still satisfy the request.
         }
-        const matched = needle.includes(' ')
-          ? phraseWords(got.words, got.text, needle, page.rotate % 180 !== 0)
-          : got.words.filter((word) => word.t.toLowerCase().includes(needle))
-        for (const w of matched) {
-          // An OCR hit is a guess. It is never presented like an exact reading:
-          // a figure read at 61% and one read at 97% are different claims, and
-          // the preparer signing the file is entitled to know which this is.
-          const read =
-            got.source === 'ocr' ? `  OCR ${w.conf !== undefined ? `${w.conf}%` : ''}` : ''
-          // A tick centred on a figure covers its digits — no preparer ticks
-          // through a number. Offer a nearby position only when the whole
-          // mark fits clear of extracted text and the page edge.
-          const beside = besideText(w, got.words, pageSize(page), markSize ?? 24)
-          const evidence = !needle.includes(' ') && got.source !== 'ocr' && parseMoney(w.t) !== null
-            ? `  hitId ${occurrenceId(page, w)}  row ${w.row || w.t}` : ''
-          hits.push(
-            `${w.t}   [page ${page.id}  nx ${w.nx}  ny ${w.ny}  ${beside === null ? 'beside unavailable' : `beside nx ${beside}`}]${read}${evidence}`
-          )
+        for (const [offset, page] of window.entries()) {
           if (hits.length >= cap) break
+          const got = readings ? readings[offset] : await pageText(page, ocr === true)
+          if (got.truncated) truncated.push(page.id)
+          if (!got.hasText) {
+            skipped.push(page.id)
+            continue
+          }
+          const matched = needle.includes(' ')
+            ? phraseWords(got.words, got.text, needle, page.rotate % 180 !== 0)
+            : got.words.filter((word) => word.t.toLowerCase().includes(needle))
+          for (const w of matched) {
+            // OCR remains a machine reading and can never issue a linked
+            // evidence occurrence, even though it now carries row positions.
+            const read = got.source === 'ocr' ? `  OCR ${w.conf !== undefined ? `${w.conf}%` : ''}` : ''
+            const beside = besideText(w, got.words, pageSize(page), markSize ?? 24)
+            const evidence = !needle.includes(' ') && got.source !== 'ocr' && parseMoney(w.t) !== null
+              ? `  hitId ${occurrenceId(page, w)}  row ${w.row || w.t}` : ''
+            hits.push(
+              `${w.t}   [page ${page.id}  nx ${w.nx}  ny ${w.ny}  ${beside === null ? 'beside unavailable' : `beside nx ${beside}`}]${read}${evidence}`
+            )
+            if (hits.length >= cap) break
+          }
         }
+        at = end
       }
     } catch (e) {
       return fail(String((e as Error).message))
     }
-    const note = skipped.length
+    const scanNote = skipped.length
       ? `\n\n${skipped.length} page(s) have no text layer and were not searched (scans/photos): ` +
         `${skipped.slice(0, 10).join(', ')}${skipped.length > 10 ? ' …' : ''}` +
         (ocr ? '' : '\nCall again with ocr:true to read them.')
       : ''
+    const truncationNote = truncated.length
+      ? `\n\n${truncated.length} page(s) exceeded the per-page text extraction limit and may have more matches: ` +
+        `${truncated.slice(0, 10).join(', ')}${truncated.length > 10 ? ' …' : ''}`
+      : ''
+    const note = scanNote + truncationNote
     return text(
       hits.length
         ? `${hits.length} hit(s) for "${query}":\n${hits.join('\n')}${note}`

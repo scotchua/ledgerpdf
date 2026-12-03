@@ -49,6 +49,11 @@ def _page_words(text_page, geom, limit: int) -> tuple[list[dict], bool]:
     """Group pdfium's characters into words carrying normalized visual boxes."""
     words: list[dict] = []
     n = text_page.count_chars()
+    if limit <= 0:
+        # A batch may exhaust its word budget before this page. Distinguish a
+        # real empty scan from unread native text so the caller can retry this
+        # page without accidentally sending its text through OCR.
+        return [], n > 0
     buf: list[str] = []
     box: list[float] | None = None  # nx0, ny0, nx1, ny1 (display space)
     ubox: list[float] | None = None  # ux0, uy0, ux1, uy1 (user space)
@@ -210,18 +215,18 @@ def extract_text(spec: dict) -> dict:
                 entry: dict = {
                     "index": i,
                     "text": body[:MAX_CHARS_PER_PAGE],
-                    "has_text": bool(body.strip()),
+                    "has_text": bool(body.strip()) or (not words and truncated),
                     # Where the reading came from. "pdf" is the document's own
                     # text and is exact; "ocr" is a machine reading of a picture
                     # and can be wrong. A caller must never have to guess which.
-                    "source": "pdf" if body.strip() else "none",
+                    "source": "pdf" if body.strip() or (not words and truncated) else "none",
                 }
                 if clipped:
                     entry["text_truncated"] = True
 
                 # Only a page with NO text layer is a candidate: embedded text is
                 # exact, so OCR of the same page would be slower and worse.
-                if want_ocr and not entry["has_text"]:
+                if want_ocr and not entry["has_text"] and not truncated:
                     read, problem, engine = ocr_backend.ocr_page(page)
                     if engine:
                         entry["ocr_engine"] = engine
