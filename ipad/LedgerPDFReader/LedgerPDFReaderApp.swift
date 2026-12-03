@@ -9,6 +9,7 @@ struct LedgerPDFReaderApp: App {
                 ("--reader-ui-fixture", "ledgerpdf-reader-test.pdf"),
                 ("--reader-find-fixture", "ledgerpdf-find-test.pdf"),
                 ("--reader-outline-fixture", "ledgerpdf-outline-test.pdf"),
+                ("--reader-highlight-fixture", "ledgerpdf-highlight-test.pdf"),
                 ("--reader-note-fixture", "ledgerpdf-note-test.pdf"),
                 ("--reader-note-protected-fixture", "ledgerpdf-note-protected-test.pdf"),
                 ("--reader-note-source-change-fixture", "ledgerpdf-note-change-test.pdf")
@@ -16,7 +17,7 @@ struct LedgerPDFReaderApp: App {
             if let (argument, filename) = fixtures.first(where: { ProcessInfo.processInfo.arguments.contains($0.0) }) {
                 let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
                 ReaderView(initialDocument: folder.appendingPathComponent(filename),
-                           noteTestDestination: argument.hasPrefix("--reader-note-") ? folder : nil,
+                           noteTestDestination: argument.hasPrefix("--reader-note-") || argument == "--reader-highlight-fixture" ? folder : nil,
                            noteTestSourceChangeOnSave: argument == "--reader-note-source-change-fixture")
             } else {
                 ReaderView()
