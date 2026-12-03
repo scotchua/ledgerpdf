@@ -47,10 +47,15 @@ c.save()
 ''', path, font)
 
 
-def verify_output(source, output):
+def verify_output(source, output, face):
     native('''
-import sys,pypdfium2 as pdfium
+import ctypes,sys,pypdfium2 as pdfium
+from hashlib import sha256
+from pathlib import Path
+import pikepdf,reportlab
+from pypdfium2 import raw
 from PIL import ImageChops
+from workpaper_engine.edit_copy_restore import restore_edit_copy
 a=pdfium.PdfDocument(sys.argv[1]); b=pdfium.PdfDocument(sys.argv[2])
 old=a[0].get_textpage().get_text_range(); new=b[0].get_textpage().get_text_range()
 assert old.count('8,175.00')==2 and new.count('8,175.00')==1,(old,new)
@@ -62,7 +67,27 @@ w,h=before.size
 for control in ((50,45,500,130),(50,180,160,225)):
     area=tuple(int(value/(612 if i%2==0 else 792)*(w if i%2==0 else h)) for i,value in enumerate(control))
     assert ImageChops.difference(before.crop(area),after.crop(area)).getbbox() is None,control
-''', source, output)
+if sys.argv[3]=='Bitstream Vera Sans Bold Oblique':
+    expected=sha256((Path(reportlab.__file__).parent/'fonts'/'VeraBI.ttf').read_bytes()).hexdigest()
+    page=b[0]; textpage=page.get_textpage(); used=[]
+    for obj in page.get_objects(filter=[raw.FPDF_PAGEOBJ_TEXT],max_depth=1):
+        count=raw.FPDFTextObj_GetText(obj.raw,textpage.raw,None,0)
+        chars=(ctypes.c_ushort*count)()
+        assert raw.FPDFTextObj_GetText(obj.raw,textpage.raw,chars,count)==count
+        text=bytes(chars).decode('utf-16-le').rstrip(chr(0))
+        if text!='8,275.00': continue
+        font=obj.get_font().raw; size=ctypes.c_ulong(0)
+        assert raw.FPDFFont_GetFontData(font,None,0,ctypes.byref(size)) and size.value
+        data=(ctypes.c_ubyte*size.value)(); copied=ctypes.c_ulong(0)
+        assert raw.FPDFFont_GetFontData(font,data,size.value,ctypes.byref(copied))
+        assert copied.value==size.value
+        used.append(sha256(bytes(data)).hexdigest())
+    assert used==[expected],used
+restored=Path(sys.argv[2]).with_name(Path(sys.argv[2]).stem+'-restored.pdf')
+restore_edit_copy({'path':sys.argv[2], 'expectedSha256':sha256(Path(sys.argv[2]).read_bytes()).hexdigest(),
+                   'originalPath':sys.argv[1], 'output':str(restored)})
+assert restored.read_bytes()==Path(sys.argv[1]).read_bytes()
+''', source, output, face)
 
 
 def touch_at(cdp, x, y):
@@ -159,7 +184,7 @@ def exercise(page, source, output, touch, face):
         assert output.is_file() and digest(source) == original_hash
         # Independent PDFium text/pixel checks keep the first duplicate and
         # colored control untouched while the selected February run changes.
-        verify_output(source, output)
+        verify_output(source, output, face)
         panel.get_by_role('button', name='Done').click()
     finally:
         if cdp:
@@ -170,7 +195,8 @@ def exercise(page, source, output, touch, face):
 def main():
     with hidden_test_directory('wpt-subset-font-') as root:
         for weight, face in [('Regular', 'Bitstream Vera Sans'), ('Bold', 'Bitstream Vera Sans Bold'),
-                             ('Italic', 'Bitstream Vera Sans Oblique')]:
+                             ('Italic', 'Bitstream Vera Sans Oblique'),
+                             ('BoldItalic', 'Bitstream Vera Sans Bold Oblique')]:
             source = root / f'subset-{weight}.pdf'
             make_source(source, weight)
             binder = root / f'open-binder-{weight}.pdf'

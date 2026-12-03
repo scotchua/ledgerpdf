@@ -980,6 +980,43 @@ def _italic_subset_fixture(path: Path) -> None:
     canvas.save()
 
 
+def _bold_italic_subset_fixture(path: Path) -> None:
+    fonts = Path(__file__).resolve().parents[2] / "app/node_modules/pdfjs-dist/standard_fonts"
+    for name, filename in (("LedgerBoldItalicSource", "LiberationSans-BoldItalic.ttf"),
+                           ("LedgerBIRegularControl", "LiberationSans-Regular.ttf"),
+                           ("LedgerBIBoldControl", "LiberationSans-Bold.ttf"),
+                           ("LedgerBIItalicControl", "LiberationSans-Italic.ttf")):
+        pdfmetrics.registerFont(TTFont(name, str(fonts / filename)))
+    canvas = Canvas(str(path), pagesize=(500, 400), invariant=1)
+    canvas.setFont("LedgerBoldItalicSource", 15)
+    for y, label in ((300, "January invoice"), (250, "February receipt")):
+        canvas.drawString(64, y, label)
+        canvas.drawString(350, y, "8,175.00")
+    for y, name, label in ((175, "LedgerBIRegularControl", "Regular"),
+                           (135, "LedgerBIBoldControl", "Bold"),
+                           (95, "LedgerBIItalicControl", "Italic")):
+        canvas.setFont(name, 14)
+        canvas.drawString(64, y, f"{label} 8,175.00")
+    canvas.showPage()
+    canvas.setFont("Helvetica", 12)
+    canvas.drawString(64, 250, "Untouched control page")
+    canvas.save()
+
+
+def _bundled_bold_italic_fixture(path: Path) -> None:
+    font_path = Path(reportlab.__file__).parent / "fonts" / "VeraBI.ttf"
+    pdfmetrics.registerFont(TTFont("LedgerBundledBoldItalic", str(font_path)))
+    canvas = Canvas(str(path), pagesize=(500, 400), invariant=1)
+    canvas.setFont("LedgerBundledBoldItalic", 15)
+    for y, label in ((300, "January invoice"), (250, "February receipt")):
+        canvas.drawString(64, y, label)
+        canvas.drawString(350, y, "8,175.00")
+    canvas.showPage()
+    canvas.setFont("Helvetica", 12)
+    canvas.drawString(64, 250, "Untouched control page")
+    canvas.save()
+
+
 def _poppler_page_image(path: Path, page: int, stem: Path) -> Image.Image:
     if not shutil.which("pdftoppm"):
         pytest.skip("Poppler is not installed")
@@ -1070,6 +1107,190 @@ def test_opt_in_italic_subset_duplicate_and_mixed_controls_roundtrip(tmp_path, m
     assert restored.read_bytes() == original and restored_result["outputSha256"] == listing["sha256"]
 
 
+def test_bundled_bold_italic_path_and_unknown_replacement_refusal(tmp_path, monkeypatch):
+    from workpaper_engine import edit_copy
+    source, output, restored = (tmp_path / name for name in
+                                ("bundled-bi.pdf", "edited.pdf", "restored.pdf"))
+    _bundled_bold_italic_fixture(source)
+    original = source.read_bytes()
+    assert edit_copy_targets({"path": str(source), "pageIndex": 0})["targets"] == []
+    listing = edit_copy_targets({"path": str(source), "pageIndex": 0,
+                                 "fontStrategy": "substitute-vera"})
+    target = _amount_target(listing, "February")
+    assert target["replacementFont"] == edit_copy.REPLACEMENT_BOLD_ITALIC_FONT
+    request = {"path": str(source), "pageIndex": 0, "expectedSha256": listing["sha256"],
+               "targetId": target["id"], "replacement": "8,275.00",
+               "fontStrategy": "substitute-vera"}
+    with monkeypatch.context() as patch:
+        original_objects = edit_copy._objects
+
+        def unexpected_font(*args, **kwargs):
+            document, page, textpage, found = original_objects(*args, **kwargs)
+            for item, _ in found:
+                if item["id"] == target["id"]:
+                    item["replacementFont"] = "Unexpected substitute"
+            return document, page, textpage, found
+
+        patch.setattr(edit_copy, "_objects", unexpected_font)
+        with pytest.raises(ValueError, match="replacement font is unsupported"):
+            edit_copy_preview(request)
+    preview = edit_copy_preview(request)
+    applied = edit_copy_apply({**request, "previewId": preview["previewId"],
+                               "output": str(output)})
+    assert source.read_bytes() == original
+    assert _words(output, 0).count("8,175.00") == 1
+    assert _words(output, 0).count("8,275.00") == 1
+    assert _pixels(output, 1) == _pixels(source, 1)
+    assert restore_edit_copy({"path": str(output), "expectedSha256": applied["outputSha256"],
+                              "originalPath": str(source), "output": str(restored)})["outputSha256"] == listing["sha256"]
+    assert restored.read_bytes() == original
+
+
+def test_opt_in_bold_italic_subset_uses_exact_verabi_and_restores(tmp_path, monkeypatch):
+    from workpaper_engine import edit_copy
+    fonts = Path(__file__).resolve().parents[2] / "app/node_modules/pdfjs-dist/standard_fonts"
+    if not (fonts / "LiberationSans-BoldItalic.ttf").exists():
+        pytest.skip("The installed free bold italic source font is unavailable")
+    source, output, restored = (tmp_path / name for name in
+                                ("bold-italic-source.pdf", "edited.pdf", "restored.pdf"))
+    _bold_italic_subset_fixture(source)
+    original = source.read_bytes()
+    assert edit_copy_targets({"path": str(source), "pageIndex": 0})["targets"] == []
+    listing = edit_copy_targets({"path": str(source), "pageIndex": 0,
+                                 "fontStrategy": "substitute-vera"})
+    selected = _amount_target(listing, "February")
+    assert selected["sourceFont"].endswith("+LiberationSans-BoldItalic")
+    assert selected["replacementFont"] == "Bitstream Vera Sans Bold Oblique"
+    assert {item.get("replacementFont") for item in listing["targets"]} >= {
+        "Bitstream Vera Sans", "Bitstream Vera Sans Bold",
+        "Bitstream Vera Sans Oblique", "Bitstream Vera Sans Bold Oblique"}
+    with pikepdf.open(source) as pdf:
+        font = next(font for font in pdf.pages[0].obj.Resources.Font.values()
+                    if "LiberationSans-BoldItalic" in str(font.get(Name("/BaseFont"), "")))
+        assert int(font.FontDescriptor.Flags) == 4 | 64 | 0x40000
+        assert float(font.FontDescriptor.ItalicAngle) == -12
+        assert edit_copy._truetype_face(font.FontDescriptor.FontFile2.read_bytes()) == "bold-italic"
+    request = {"path": str(source), "pageIndex": 0, "expectedSha256": listing["sha256"],
+               "targetId": selected["id"], "replacement": "8,275.00",
+               "fontStrategy": "substitute-vera"}
+    with pytest.raises(ValueError, match="not editable"):
+        edit_copy_preview({key: value for key, value in request.items() if key != "fontStrategy"})
+    preview = edit_copy_preview(request)
+    assert preview["replacementFont"] == selected["replacementFont"]
+    assert preview["beforeImage"] != preview["afterImage"]
+    with monkeypatch.context() as patch:
+        pinned = edit_copy._vera_bold_italic_font
+        patch.setattr(edit_copy, "_vera_bold_italic_font", lambda: (*pinned()[:2], "f" * 64))
+        with pytest.raises(ValueError, match="preview changed"):
+            edit_copy_apply({**request, "previewId": preview["previewId"],
+                             "output": str(tmp_path / "wrong-asset.pdf")})
+    other = _amount_target(listing, "January")
+    with pytest.raises(ValueError, match="preview changed"):
+        edit_copy_apply({**request, "targetId": other["id"],
+                         "previewId": preview["previewId"],
+                         "output": str(tmp_path / "wrong-target.pdf")})
+    applied = edit_copy_apply({**request, "previewId": preview["previewId"],
+                               "output": str(output), "actor": "agent"})
+    assert source.read_bytes() == original
+    assert _words(output, 0).count("8,175.00") == 4
+    assert _words(output, 0).count("8,275.00") == 1
+    assert _pixels(output, 1) == _pixels(source, 1)
+    with pikepdf.open(output) as pdf:
+        assert read_edit_provenance(pdf)["actor"] == "agent"
+        expected = sha256((Path(reportlab.__file__).parent / "fonts" / "VeraBI.ttf").read_bytes()).hexdigest()
+        programs = [sha256(desc.FontDescriptor.FontFile2.read_bytes()).hexdigest()
+                    for font in pdf.pages[0].obj.Resources.Font.values()
+                    for desc in font.get(Name("/DescendantFonts"), [])
+                    if Name("/FontFile2") in desc.FontDescriptor]
+        assert expected in programs
+    new_rect = next(rect for text, rect in edit_copy._final_text_objects(output.read_bytes(), 0)
+                    if text == "8,275.00")
+    with pdfium.PdfDocument(source) as before_pdf, pdfium.PdfDocument(output) as after_pdf:
+        _italic_delta_only_at_target(before_pdf[0].render(scale=2).to_pil().convert("RGB"),
+                                     after_pdf[0].render(scale=2).to_pil().convert("RGB"),
+                                     selected["rect"], new_rect)
+    _italic_delta_only_at_target(_poppler_page_image(source, 0, tmp_path / "poppler-old"),
+                                 _poppler_page_image(output, 0, tmp_path / "poppler-new"),
+                                 selected["rect"], new_rect)
+    assert ImageChops.difference(_poppler_page_image(source, 1, tmp_path / "poppler-old2"),
+                                 _poppler_page_image(output, 1, tmp_path / "poppler-new2")).getbbox() is None
+    restored_result = restore_edit_copy({"path": str(output),
+                                         "expectedSha256": applied["outputSha256"],
+                                         "originalPath": str(source), "output": str(restored)})
+    assert restored.read_bytes() == original and restored_result["outputSha256"] == listing["sha256"]
+
+
+def test_bold_italic_intrinsic_and_pdf_metadata_conflicts_refused(tmp_path):
+    from workpaper_engine import edit_copy
+    fonts = Path(__file__).resolve().parents[2] / "app/node_modules/pdfjs-dist/standard_fonts"
+    source_program = fonts / "LiberationSans-BoldItalic.ttf"
+    if not source_program.exists():
+        pytest.skip("The installed free bold italic source font is unavailable")
+    for program in (source_program, Path(reportlab.__file__).parent / "fonts" / "VeraBI.ttf"):
+        original = program.read_bytes()
+        assert edit_copy._truetype_face(original) == "bold-italic"
+        count = struct.unpack_from(">H", original, 4)[0]
+        tables = {tag: offset for tag, _, offset, _ in
+                  (struct.unpack_from(">4sIII", original, 12 + 16 * index)
+                   for index in range(count))}
+        head, os2, post = (tables[tag] for tag in (b"head", b"OS/2", b"post"))
+        for offset, fmt, value in (
+            (head + 44, "H", 2),       # not intrinsically bold
+            (os2 + 4, "H", 600),       # semibold is not exact bold
+            (os2 + 6, "H", 3),         # condensed
+            (os2 + 30, "B", 1),       # serif family class
+            (os2 + 33, "B", 2),       # serif PANOSE style
+            (os2 + 35, "B", 9),       # monospaced PANOSE proportion
+            (os2 + 62, "H", 0x61),    # contradictory Regular bit
+            (os2 + 62, "H", 0x221),   # unsupported Oblique bit
+            (post + 4, "i", 0),       # no intrinsic slant
+            (post + 12, "I", 1),      # fixed pitch
+        ):
+            changed = bytearray(original)
+            struct.pack_into(">" + fmt, changed, offset, value)
+            assert edit_copy._truetype_face(changed) is None, (program.name, offset, value)
+
+    source = tmp_path / "source.pdf"
+    _bold_italic_subset_fixture(source)
+    def selected_font(pdf):
+        return next(font for font in pdf.pages[0].obj.Resources.Font.values()
+                    if "LiberationSans-BoldItalic" in str(font.get(Name("/BaseFont"), "")))
+
+    for name in ("wrong-angle", "wrong-flags", "wrong-stem", "wrong-font-name",
+                 "wrong-program", "missing-unicode", "duplicate-alias",
+                 "stroke-mode", "faux-slant"):
+        path = tmp_path / f"{name}.pdf"
+        with pikepdf.open(source) as pdf:
+            font = selected_font(pdf)
+            descriptor = font.FontDescriptor
+            if name == "wrong-angle":
+                descriptor.ItalicAngle = 0
+            elif name == "wrong-flags":
+                descriptor.Flags = 4 | 0x40000
+            elif name == "wrong-stem":
+                descriptor.StemV = 30
+            elif name == "wrong-font-name":
+                descriptor.FontName = Name("/AAAAAA+UnrelatedSans-BoldItalic")
+            elif name == "wrong-program":
+                bold = next(other for other in pdf.pages[0].obj.Resources.Font.values()
+                            if "LiberationSans-Bold" in str(other.get(Name("/BaseFont"), "")) and
+                            "BoldItalic" not in str(other.get(Name("/BaseFont"), "")))
+                descriptor.FontFile2 = bold.FontDescriptor.FontFile2
+            elif name == "missing-unicode":
+                del font[Name("/ToUnicode")]
+            elif name == "duplicate-alias":
+                pdf.pages[0].obj.Resources.Font[Name("/DuplicateBoldItalic")] = font
+            else:
+                original_content = pdf.pages[0].Contents.read_bytes()
+                prefix = b"1 Tr\n" if name == "stroke-mode" else b"1 .2 0 1 0 0 cm\n"
+                pdf.pages[0].Contents.write(prefix + original_content)
+            pdf.save(path)
+        listing = edit_copy_targets({"path": str(path), "pageIndex": 0,
+                                     "fontStrategy": "substitute-vera"})
+        assert not any(item.get("replacementFont") == "Bitstream Vera Sans Bold Oblique"
+                       for item in listing["targets"]), name
+
+
 def test_italic_substitution_requires_proportional_sans_serif_program():
     from workpaper_engine import edit_copy
     path = Path(reportlab.__file__).parent / "fonts" / "VeraIt.ttf"
@@ -1098,15 +1319,7 @@ def test_italic_subset_refuses_false_style_angle_shear_and_near_ink(tmp_path):
     assert edit_copy._truetype_face((Path(reportlab.__file__).parent / "fonts" / "VeraIt.ttf").read_bytes()) == "italic"
     bold_italic = fonts / "LiberationSans-BoldItalic.ttf"
     if bold_italic.exists():
-        assert edit_copy._truetype_face(bold_italic.read_bytes()) is None
-        pdfmetrics.registerFont(TTFont("LedgerBoldItalicRefusal", str(bold_italic)))
-        bold_path = tmp_path / "bold-italic.pdf"
-        canvas = Canvas(str(bold_path), pagesize=(500, 400), invariant=1)
-        canvas.setFont("LedgerBoldItalicRefusal", 15)
-        canvas.drawString(64, 250, "8,175.00")
-        canvas.save()
-        assert edit_copy_targets({"path": str(bold_path), "pageIndex": 0,
-                                  "fontStrategy": "substitute-vera"})["targets"] == []
+        assert edit_copy._truetype_face(bold_italic.read_bytes()) == "bold-italic"
     source = tmp_path / "italic.pdf"
     _italic_subset_fixture(source)
     for name, angle, flags in (("wrong-angle", 0, 68), ("wrong-flags", -12, 4),
