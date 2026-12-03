@@ -150,11 +150,8 @@ final class InkUITests: XCTestCase {
         XCTAssertTrue(app.buttons["reader.ink.save"].isEnabled)
         let filename = app.textFields["reader.ink.filename"]
         let outputName = "ink-ui-rotated-\(UUID().uuidString.prefix(8)).pdf"
-        let old = filename.value as? String ?? ""
-        filename.tap()
-        filename.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue,
-                                 count: old.utf16.count + 3) + outputName)
-        XCTAssertEqual(filename.value as? String, outputName)
+        XCTAssertTrue(filename.waitForExistence(timeout: 10), app.debugDescription)
+        replaceReaderCopyFilename(filename, with: outputName)
         let save = app.buttons["reader.ink.save"]
         XCTAssertGreaterThanOrEqual(save.frame.height, 44)
         save.tap()
