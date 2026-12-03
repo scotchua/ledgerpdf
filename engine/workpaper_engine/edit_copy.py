@@ -344,8 +344,8 @@ def _truetype_style(content: bytes) -> tuple[str, float] | None:
             family_class = content[os2 + 30]
             family_type, serif_style, _, proportion = content[os2 + 32:os2 + 36]
             fixed_pitch = struct.unpack_from(">I", content, post + 12)[0]
-            if (family_class == 8 and family_type == 2 and 11 <= serif_style <= 15 and
-                    2 <= proportion <= 8 and fixed_pitch == 0):
+            if (family_class == 8 and family_type == 2 and 11 <= serif_style <= 13 and
+                    2 <= proportion <= 4 and fixed_pitch == 0):
                 return "italic", italic / 65536
         return None
     except (struct.error, ValueError):

@@ -1081,6 +1081,7 @@ def test_italic_substitution_requires_proportional_sans_serif_program():
     assert edit_copy._truetype_face(original) == "italic"
     for offset, fmt, value in ((os2 + 30, "B", 1), (os2 + 30, "B", 0),
                                (os2 + 32, "B", 3), (os2 + 33, "B", 2),
+                               (os2 + 33, "B", 14), (os2 + 35, "B", 7),
                                (os2 + 35, "B", 9), (post + 12, "I", 1),
                                (os2 + 62, "H", 0x41)):
         changed = bytearray(original)

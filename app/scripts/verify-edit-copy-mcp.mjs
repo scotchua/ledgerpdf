@@ -258,6 +258,10 @@ for y in (700,550):
     assert old_program==figure(new_runs,'8,175.00',y)[2]
 assert figure(regular_runs,'8,275.00',550)[2]==sha256(
     (Path(reportlab.__file__).parent/'fonts'/'Vera.ttf').read_bytes()).hexdigest()
+assert not any(text=='8,175.00' and 540<bounds[1]<560 for text,bounds,_ in regular_runs)
+with pypdfium2.PdfDocument(str(regular_edit)) as pdf:
+    regular_text=pdf[0].get_textpage().get_text_range()
+    assert regular_text.count('8,175.00')==2 and regular_text.count('8,275.00')==1
 for y in (700,650):
     old_program=figure(old_runs,'8,175.00',y)[2]
     assert old_program is not None
