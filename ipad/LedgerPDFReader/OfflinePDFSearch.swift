@@ -230,28 +230,9 @@ final class OfflinePDFSearchWorker: @unchecked Sendable {
                     }
                     continue
                 }
-                if let selection = page.selection(for: sourceRange),
-                   let selectedText = selection.string,
-                   Self.equivalentNativeText(selectedText, text.substring(with: sourceRange)) {
-                    let lineRects = selection.selectionsByLine().compactMap {
-                        Self.visualRect($0.bounds(for: page), on: page)
-                    }
-                    if !lineRects.isEmpty {
-                        let identity = "pdf-native-find-v1|\(sourceSHA256)|\(index)|\(sourceRange.location)|\(sourceRange.length)"
-                        let id = SHA256.hash(data: Data(identity.utf8))
-                            .map { String(format: "%02x", $0) }.joined()
-                        matches.append(OfflineFindMatch(
-                            id: id, sourceSHA256: sourceSHA256,
-                            text: text.substring(with: sourceRange),
-                            snippet: Self.snippet(in: text, around: sourceRange),
-                            physicalPageNumber: index + 1,
-                            logicalPageLabel: Self.displayLabel(page.label, fallback: index + 1),
-                            isSavedOCR: savedOCR,
-                            utf16Range: sourceRange, lineRects: lineRects
-                        ))
-                    } else {
-                        unlocatable += 1
-                    }
+                if let match = occurrence(on: page, pageIndex: index, text: text,
+                                          range: sourceRange, isSavedOCR: savedOCR) {
+                    matches.append(match)
                 } else {
                     unlocatable += 1
                 }
@@ -333,6 +314,39 @@ final class OfflinePDFSearchWorker: @unchecked Sendable {
         raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
+    /// Reopen one physical page and its known UTF-16 range without scanning unrelated pages.
+    func occurrence(pageIndex: Int, range: NSRange) throws -> OfflineFindMatch {
+        guard let pdf = PDFDocument(data: snapshot), !pdf.isLocked,
+              pageIndex >= 0, pageIndex < pdf.pageCount, let page = pdf.page(at: pageIndex),
+              page.numberOfCharacters <= 20_000, let text = page.string as NSString?,
+              text.length <= 20_000, range.location >= 0, range.length > 0,
+              range.length <= text.length, range.location <= text.length - range.length
+        else { throw OfflineFindError.unreadablePDF }
+        var marker: CGPDFObjectRef?
+        let savedOCR = page.pageRef?.dictionary.map {
+            CGPDFDictionaryGetObject($0, "WPT_SearchableCopy", &marker)
+        } ?? false
+        guard let match = occurrence(on: page, pageIndex: pageIndex, text: text,
+                                     range: range, isSavedOCR: savedOCR)
+        else { throw OfflineFindError.unreadablePDF }
+        return match
+    }
+
+    private func occurrence(on page: PDFPage, pageIndex: Int, text: NSString,
+                            range: NSRange, isSavedOCR: Bool) -> OfflineFindMatch? {
+        let expected = text.substring(with: range)
+        guard let selection = page.selection(for: range), let selected = selection.string,
+              Self.equivalentNativeText(selected, expected) else { return nil }
+        let rects = selection.selectionsByLine().compactMap { Self.visualRect($0.bounds(for: page), on: page) }
+        guard !rects.isEmpty else { return nil }
+        let identity = "pdf-native-find-v1|\(sourceSHA256)|\(pageIndex)|\(range.location)|\(range.length)"
+        let id = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
+        return OfflineFindMatch(id: id, sourceSHA256: sourceSHA256, text: expected,
+            snippet: Self.snippet(in: text, around: range), physicalPageNumber: pageIndex + 1,
+            logicalPageLabel: Self.displayLabel(page.label, fallback: pageIndex + 1),
+            isSavedOCR: isSavedOCR, utf16Range: range, lineRects: rects)
+    }
+
     private static func equivalentNativeText(_ selected: String, _ expected: String) -> Bool {
         let options: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
         return collapseWhitespace(selected).folding(options: options, locale: nil) ==
@@ -403,7 +417,7 @@ final class OfflinePDFSearchWorker: @unchecked Sendable {
         return String(normalized.prefix(128))
     }
 
-    private static func visualRect(_ rawRect: CGRect, on page: PDFPage) -> OfflineFindRect? {
+    static func visualRect(_ rawRect: CGRect, on page: PDFPage) -> OfflineFindRect? {
         let crop = page.bounds(for: .cropBox)
         guard crop.width > 0, crop.height > 0, rawRect.width > 0, rawRect.height > 0 else {
             return nil

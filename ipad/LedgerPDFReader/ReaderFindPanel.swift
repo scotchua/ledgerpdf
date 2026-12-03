@@ -14,6 +14,7 @@ struct ReaderFindPanel: View {
     let onSelect: (OfflineFindMatch) -> Void
     let onPrevious: () -> Void
     let onNext: () -> Void
+    let onHighlight: () -> Void
     let onClose: () -> Void
 
     @FocusState private var queryFocused: Bool
@@ -73,6 +74,14 @@ struct ReaderFindPanel: View {
                     Spacer(minLength: 0)
                 }
                 HStack(spacing: 8) {
+                    Button(action: onHighlight) {
+                        Label("Highlight result", systemImage: "highlighter")
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .disabled(!hasSelection || isSearching)
+                    .accessibilityHint("Preview this occurrence in a separate highlighted PDF.")
+                    .accessibilityIdentifier("reader.find.highlight")
                     Spacer()
                     Button("Previous", systemImage: "chevron.up") { onPrevious() }
                         .disabled(!hasSelection)
