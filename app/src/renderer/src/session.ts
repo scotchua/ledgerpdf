@@ -19,6 +19,7 @@
 import { handoffSchema, type CompilationHandoff } from './handoff'
 import { footingExceptionCoverSnapshot, footingExceptionsSchema, migrateLegacyFootingExceptions, recordFootingException, type FootingException } from './footing-exceptions'
 import { z } from 'zod'
+import type { BookmarkIndexPlan, IndexBookmark } from '../../shared/bookmark-index'
 import { checkGraphicState, usedGraphicAssets, type GraphicAsset, type GraphicStamp } from '../../shared/graphic-stamps'
 
 // v8 preserves figure destinations and independent footing exceptions.
@@ -784,6 +785,7 @@ export interface BookmarkNode {
 }
 
 export interface ExportSpec {
+  bookmark_index_preview_id?: string
   graphicAssets?: Record<string, GraphicAsset>
   sources: Record<string, string>
   /** The editable session, stored inside the binder. Absent on a flattened copy. */
@@ -3258,6 +3260,7 @@ function mergeUserBookmarks(
 // --------------------------------------------------------------------- export
 
 export interface ExportOptions extends BookmarkOptions {
+  bookmarkIndexPreviewId?: string
   /** Burn marks into page content rather than writing them as annotations. */
   flatten?: boolean
   /** Include the signed numeric variance on tapes with a footing target. */
@@ -3299,18 +3302,41 @@ export function refNote(session: Session, m: Mark): string | undefined {
   return refNoteWithLookup(m, connectorLookup(session))
 }
 
+function exportPageEntries(session: Session): ExportSpec['pages'] {
+  const emitPageLabels = numbering(session).enabled ||
+    session.pages.some((page) => page.sourceLabel !== undefined)
+  return session.pages.map((p, index) => ({
+    id: p.id,
+    source: p.source,
+    index: p.index,
+    rotate: p.rotate,
+    ...(emitPageLabels ? { label: formatBinderPageLabel(session, index) } : {})
+  }))
+}
+
+export function bookmarkIndexPlan(session: Session, options: BookmarkOptions = {}): BookmarkIndexPlan {
+  const pages = exportPageEntries(session)
+  const used = new Set(pages.map(page => page.source))
+  const publicTree = (nodes: BookmarkNode[]): IndexBookmark[] => nodes.map(({ title, page, children }) =>
+    ({ title, page, children: publicTree(children) }))
+  const source_fingerprints = Object.fromEntries(session.sources
+    .filter(source => used.has(source.id) && source.fingerprint)
+    .map(source => [source.id, { sha256: source.fingerprint!.sha256 }]))
+  return { pages, bookmarks: publicTree(buildBookmarks(session, options)), source_fingerprints }
+}
+
 export function toExportSpec(
   session: Session,
   output: string,
   opts: ExportOptions = {}
 ): ExportSpec {
-  const { flatten = false, embedSession = false, includeVariance = true, ...bookmarkOpts } = opts
+  const { flatten = false, embedSession = false, includeVariance = true, bookmarkIndexPreviewId, ...bookmarkOpts } = opts
+  if (bookmarkIndexPreviewId !== undefined && (!flatten || embedSession || !/^[0-9a-f]{64}$/.test(bookmarkIndexPreviewId)))
+    throw Error('A printable index needs a current preview and a flattened recipient copy.')
   checkGraphicState(session)
   const graphicAssets = usedGraphicAssets(session, false)
   const connectorIndex = connectorLookup(session)
   const pageIds = connectorIndex.pages
-  const emitPageLabels = numbering(session).enabled ||
-    session.pages.some((page) => page.sourceLabel !== undefined)
   const used = new Set(session.pages.map((p) => p.source))
   const sources: Record<string, string> = {}
   const sourceFingerprints: Record<string, SourceFingerprint> = {}
@@ -3324,13 +3350,8 @@ export function toExportSpec(
     sources,
     ...(Object.keys(graphicAssets).length ? { graphicAssets } : {}),
     ...(Object.keys(sourceFingerprints).length ? { source_fingerprints: sourceFingerprints } : {}),
-    pages: session.pages.map((p, index) => ({
-      id: p.id,
-      source: p.source,
-      index: p.index,
-      rotate: p.rotate,
-      ...(emitPageLabels ? { label: formatBinderPageLabel(session, index) } : {})
-    })),
+    pages: exportPageEntries(session),
+    ...(bookmarkIndexPreviewId ? { bookmark_index_preview_id: bookmarkIndexPreviewId } : {}),
     bookmarks: buildBookmarks(session, bookmarkOpts),
     // Both ends must still be in the binder: the engine resolves target_page
     // through final_index, so a link to a deleted page would throw rather than

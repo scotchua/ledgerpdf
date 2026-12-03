@@ -37,6 +37,7 @@ import pikepdf
 from pikepdf import Array, Name, OutlineItem
 
 from . import appearance, documents, graphic_stamps, images, session_store, sheets, shapes, status
+from .bookmark_index import append_bookmark_index, plan_index
 from .page_labels import write_page_labels
 from .geometry import PageGeom, page_geom, visual_to_user
 from .probe import fingerprint_file, sanitize_text
@@ -186,6 +187,31 @@ def export_binder(spec: dict) -> dict:
     pages as sources. Direct imports preserve all source annotations, including
     marks produced by LedgerPDF, regardless of any embedded source session.
     """
+    index_plan = None
+    if "bookmark_index_preview_id" in spec:
+        token = spec["bookmark_index_preview_id"]
+        if (spec.get("flatten") is not True or not isinstance(token, str) or
+                len(token) != 64 or any(char not in "0123456789abcdef" for char in token)):
+            raise ValueError("A printable index requires a flattened export and valid preview ID.")
+        def public_tree(nodes):
+            if not isinstance(nodes, list):
+                return nodes
+            return [({"title": node.get("title"), "page": node.get("page"),
+                      "children": public_tree(node.get("children", []))}
+                     if isinstance(node, dict) else node) for node in nodes]
+        entries = spec.get("pages")
+        index_plan = plan_index({
+            "pages": [({key: entry[key] for key in ("id", "source", "index", "rotate", "label")
+                       if key in entry} if isinstance(entry, dict) else entry)
+                      for entry in entries] if isinstance(entries, list) else entries,
+            "bookmarks": public_tree(spec.get("bookmarks")),
+            "source_fingerprints": {
+                key: {"sha256": value.get("sha256")} if isinstance(value, dict) else value
+                for key, value in (spec.get("source_fingerprints") or {}).items()
+            },
+        })
+        if index_plan.preview_id != token:
+            raise ValueError("The workpaper index preview is stale; preview the current binder again.")
     output = Path(spec["output"])
     link_warnings = []
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -393,9 +419,14 @@ def export_binder(spec: dict) -> dict:
                     _annots_array(row_page).append(annot)
 
             # 5. Bookmarks (file-level + nested imported outlines, retargeted).
+            if index_plan is not None:
+                append_bookmark_index(out, index_plan)
             with out.open_outline() as outline:
                 for item in _build_outline_items(out, spec.get("bookmarks", []), final_index):
                     outline.root.append(item)
+                if index_plan is not None:
+                    outline.root.append(OutlineItem(index_plan.outline_title,
+                        _fit_dest(out, index_plan.binder_page_count)))
             # Colour/bold has to wait until the outline exists — pikepdf's
             # OutlineItem has no object until it is written.
             status.style_outline(out, spec.get("bookmarks", []))
@@ -503,4 +534,6 @@ def export_binder(spec: dict) -> dict:
         "final_index": final_index,
         "check_problems": [],
         "link_warnings": link_warnings,
+        **({"bookmark_index_pages": index_plan.index_page_count,
+            "bookmark_index_preview_id": index_plan.preview_id} if index_plan else {}),
     }

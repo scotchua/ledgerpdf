@@ -20,6 +20,8 @@ struct ReaderView: View {
     @State private var fileName = ""
     @State private var currentPageIndex = 0
     @State private var pageEntry = "1"
+    @State private var showingLabels = false
+    @AccessibilityFocusState private var labelsButtonFocused: Bool
     @State private var navigationToken = 0
     @State private var targetAnchor: NavigationAnchor = .page
     @State private var viewportStore = PageViewportStore()
@@ -197,6 +199,25 @@ struct ReaderView: View {
                     if (error as? CocoaError)?.code != .userCancelled {
                         message = "Could not choose a PDF. Try Open PDF again."
                     }
+                }
+            }
+            .sheet(isPresented: $showingLabels) {
+                if let opened = pdf {
+                    ReaderPageLabelPanel(document: opened, onSelect: { report, row in
+                        guard self.pdf === opened, let viewport = visibleViewport(in: opened),
+                              let target = opened.go(toLabel: row, in: report, from: viewport) else {
+                            showingLabels = false
+                            message = "The page or its reading position changed. Open Page labels again."
+                            return
+                        }
+                        showingLabels = false
+                        navigate(target, in: opened)
+                        focusPosition(after: target, in: opened)
+                    }, onClose: {
+                        showingLabels = false
+                        labelsButtonFocused = true
+                    })
+                    .id(opened.sourceSHA256)
                 }
             }
             .sheet(isPresented: $outlineSheet, onDismiss: {
@@ -435,7 +456,7 @@ struct ReaderView: View {
                   currentPageIndex == target.pageIndex else { return }
             positionAccessibilityFocused = true
             let label = pdf.page(at: target.pageIndex)?.label ?? ""
-            let suffix = label.isEmpty ? "" : ", original label \(label)"
+            let suffix = label.isEmpty ? "" : ", original label \(ReaderPageLabel.display(label))"
             UIAccessibility.post(notification: .announcement,
                                  argument: "Physical page \(target.pageIndex + 1) of \(pdf.pageCount)\(suffix)")
         }
@@ -489,6 +510,19 @@ struct ReaderView: View {
                 .accessibilityIdentifier("reader.next")
 
                 Spacer(minLength: 4)
+                Button {
+                    pageEntryFocused = false
+                    showingFind = false
+                    closeOutline(restoreFocus: false)
+                    cancelNote()
+                    showingLabels = true
+                } label: {
+                    Text("Page labels…").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut("l", modifiers: .command)
+                .accessibilityFocused($labelsButtonFocused)
+                .accessibilityIdentifier("reader.labels.open")
                 TextField("Page", text: $pageEntry)
                     .keyboardType(.numbersAndPunctuation)
                     .submitLabel(.go)
@@ -509,7 +543,7 @@ struct ReaderView: View {
             .frame(minHeight: 44)
 
             if let info = pdf.page(at: currentPageIndex) {
-                Text("Original label: \(info.label.isEmpty ? "(blank)" : info.label)")
+                Text("Original label: \(ReaderPageLabel.display(info.label))")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -575,6 +609,7 @@ struct ReaderView: View {
     }
 
     private func open(_ url: URL) {
+        showingLabels = false
         guard url.isFileURL else {
             message = "Only local PDF files can be opened."
             return

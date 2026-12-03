@@ -14,6 +14,7 @@ import { binderFindHitKey, useBinderFind, type BinderFindHit } from './useBinder
 import { resolveHandoffItem } from './handoff'
 import { filingSections, recordReviewerFiling } from './review-filing'
 import { SendOutPreflight } from './components/SendOutPreflight'
+import type { BookmarkIndexPreview } from '../../shared/bookmark-index'
 import { MarkInspector } from './components/MarkInspector'
 import { ShapeInspector } from './components/ShapeInspector'
 import { Keypad } from './components/Keypad'
@@ -100,6 +101,7 @@ import {
   statusOf,
   statusParts,
   numbering,
+  bookmarkIndexPlan,
   toExportSpec,
   updateMark,
   updateShape,
@@ -192,7 +194,11 @@ export default function App(): React.JSX.Element {
   const [status, setStatus] = useState('Add PDFs or images to start a binder.')
   const [busy, setBusy] = useState(false)
   const [pageCounts, setPageCounts] = useState(true)
+  const pageCountsRef = useRef(pageCounts)
+  pageCountsRef.current = pageCounts
   const [includeTapeVariance, setIncludeTapeVariance] = useState(true)
+  const includeTapeVarianceRef = useRef(includeTapeVariance)
+  includeTapeVarianceRef.current = includeTapeVariance
   const [repaginationTemplates, setRepaginationTemplates] = useState<RepaginationTemplate[]>(() => {
     try {
       const raw = JSON.parse(window.localStorage.getItem(REPAGINATION_TEMPLATES_KEY) ?? '[]') as unknown
@@ -311,6 +317,53 @@ export default function App(): React.JSX.Element {
   const [reviewTab, setReviewTab] = useState<ReviewTab>('attention')
   const [sendPreflightOpen, setSendPreflightOpen] = useState(false)
   const [sendAnywayArmed, setSendAnywayArmed] = useState(false)
+  const [indexPreview, setIndexPreview] = useState<{ key: string; value: BookmarkIndexPreview } | null>(null)
+  const [indexIncluded, setIndexIncluded] = useState(false)
+  const [indexPreviewBusy, setIndexPreviewBusy] = useState(false)
+  const [indexPreviewError, setIndexPreviewError] = useState<string | null>(null)
+  const indexPreviewGeneration = useRef(0)
+  const indexPlanState = useMemo(() => {
+    if (!sendPreflightOpen) return null
+    try {
+      const plan = bookmarkIndexPlan(session, { pageCounts })
+      return { plan, key: JSON.stringify(plan), error: null as string | null }
+    } catch (error) {
+      return { plan: null, key: '', error: error instanceof Error ? error.message : 'Could not prepare the index plan.' }
+    }
+  }, [sendPreflightOpen, session, pageCounts])
+  const indexPlanKey = indexPlanState?.key ?? ''
+  const currentIndexPlanKey = useRef(indexPlanKey)
+  currentIndexPlanKey.current = indexPlanKey
+  const preflightOpenRef = useRef(sendPreflightOpen)
+  preflightOpenRef.current = sendPreflightOpen
+  const activeIndexPreview = indexPreview?.key === indexPlanKey ? indexPreview.value : null
+  const clearIndexChoice = useCallback(() => {
+    ++indexPreviewGeneration.current
+    setIndexPreview(null)
+    setIndexIncluded(false)
+    setIndexPreviewBusy(false)
+    setIndexPreviewError(null)
+  }, [])
+  useEffect(() => { clearIndexChoice() }, [indexPlanKey, clearIndexChoice])
+  const previewBookmarkIndex = useCallback(async () => {
+    if (!sendPreflightOpen || !indexPlanState?.plan || indexPreviewBusy) {
+      if (indexPlanState?.error) setIndexPreviewError(indexPlanState.error)
+      return
+    }
+    const run = ++indexPreviewGeneration.current
+    const key = indexPlanState.key
+    setIndexPreview(null); setIndexIncluded(false); setIndexPreviewError(null); setIndexPreviewBusy(true)
+    try {
+      const value = await window.wpt.bookmarkIndexPreview(indexPlanState.plan)
+      if (run === indexPreviewGeneration.current && currentIndexPlanKey.current === key && preflightOpenRef.current)
+        setIndexPreview({ key, value })
+    } catch (error) {
+      if (run === indexPreviewGeneration.current && currentIndexPlanKey.current === key && preflightOpenRef.current)
+        setIndexPreviewError(error instanceof Error ? error.message : 'Could not preview this index.')
+    } finally {
+      if (run === indexPreviewGeneration.current) setIndexPreviewBusy(false)
+    }
+  }, [sendPreflightOpen, indexPlanState, indexPreviewBusy])
   const [liveOn, setLiveOn] = useState(false)
   /**
    * The initials question, open.
@@ -1899,14 +1952,16 @@ export default function App(): React.JSX.Element {
     async (
       target: Session,
       out: string,
-      opts: { flatten?: boolean; reveal?: boolean } = {}
+      opts: { flatten?: boolean; reveal?: boolean; bookmarkIndexPreviewId?: string } = {}
     ) => {
-      const { flatten = false, reveal = false } = opts
+      const { flatten = false, reveal = false, bookmarkIndexPreviewId } = opts
       setBusy(true)
       setStatus(flatten ? 'Preparing copy…' : 'Saving…')
       try {
         const res = await window.wpt.exportBinder(
-          toExportSpec(target, out, { pageCounts, flatten, embedSession: !flatten, includeVariance: includeTapeVariance })
+          toExportSpec(target, out, { pageCounts, flatten, embedSession: !flatten,
+            includeVariance: includeTapeVariance,
+            ...(flatten && bookmarkIndexPreviewId ? { bookmarkIndexPreviewId } : {}) })
         )
         if (res.ok) {
           const r = res.result as {
@@ -1965,30 +2020,56 @@ export default function App(): React.JSX.Element {
    * no editable session inside. Deliberately a separate destination — it must
    * never overwrite the working binder.
    */
-  const writeCopyToSendOut = useCallback(async () => {
-    if (!pages.length) return setStatus('Nothing to send yet — add some pages.')
+  const writeCopyToSendOut = useCallback(async (indexChoice?: { key: string; previewId: string }) => {
+    if (!liveRefs.current.session.pages.length) return setStatus('Nothing to send yet — add some pages.')
+    const reviewedSession = liveRefs.current.session
+    const reviewedBinderPath = liveRefs.current.binderPath
+    const reviewedPageCounts = pageCountsRef.current
+    const reviewedVarianceSetting = includeTapeVarianceRef.current
+    const indexStillCurrent = (): boolean => {
+      if (!indexChoice) return true
+      try { return JSON.stringify(bookmarkIndexPlan(liveRefs.current.session, { pageCounts: pageCountsRef.current })) === indexChoice.key }
+      catch { return false }
+    }
+    if (!indexStillCurrent()) return setStatus('The binder changed after the index preview. Review its index again before saving.')
     const out = await window.wpt.chooseBinderOutput(`${binderStem} (copy to send).pdf`)
     if (!out) return
+    if (liveRefs.current.session !== reviewedSession ||
+        liveRefs.current.binderPath !== reviewedBinderPath ||
+        pageCountsRef.current !== reviewedPageCounts ||
+        includeTapeVarianceRef.current !== reviewedVarianceSetting || !indexStillCurrent()) {
+      setStatus(indexChoice
+        ? 'The binder changed while choosing a destination. Review its index again before saving.'
+        : 'The binder changed while choosing a destination. Review it again before saving.')
+      return
+    }
+    const target = reviewedSession
     // A refusal, not a warning. Writing a flattened copy over the binder you
     // have open destroys the editable session inside it — the marks stop being
     // marks and become ink, and there is no saving again to undo it. That is
     // the only irreversible thing this app can do to a file, so it is the one
     // place a message you can click past is not enough.
-    if (binderPath && out === binderPath) {
+    if (liveRefs.current.binderPath && out === liveRefs.current.binderPath) {
       return setStatus(
         'Refused — that is the binder you are working in. A flattened copy cannot be edited again, ' +
           'and writing it here would take the editable session with it. Choose a different name.'
       )
     }
-    await writeBinder(session, out, { flatten: true, reveal: true })
-  }, [session, pages.length, binderPath, binderStem, writeBinder])
+    try {
+      await writeBinder(target, out, { flatten: true, reveal: true,
+        bookmarkIndexPreviewId: indexChoice?.previewId })
+    } catch {
+      setStatus('Copy failed. The working binder and any earlier recipient copy are unchanged.')
+    }
+  }, [binderStem, writeBinder])
 
   /** Show what the binder itself can prove before making the permanent copy. */
   const saveCopyToSendOut = useCallback(() => {
     if (!pages.length) return setStatus('Nothing to send yet — add some pages.')
+    clearIndexChoice()
     setSendAnywayArmed(false)
     setSendPreflightOpen(true)
-  }, [pages.length])
+  }, [pages.length, clearIndexChoice])
 
   /** Load a session into the editor, replacing whatever is open. */
   const adoptSession = useCallback(
@@ -3618,7 +3699,7 @@ export default function App(): React.JSX.Element {
                   return null
                 }}
                 pageCounts={pageCounts}
-                onTogglePageCounts={setPageCounts}
+                onTogglePageCounts={(enabled) => { pageCountsRef.current = enabled; setPageCounts(enabled) }}
                 onRename={(key, title) =>
                   apply(
                     setBookmarkTitle(session, key, title),
@@ -3771,25 +3852,39 @@ export default function App(): React.JSX.Element {
         <SendOutPreflight
           snapshot={review}
           confirmAnyway={sendAnywayArmed}
+          indexPreview={activeIndexPreview}
+          indexBusy={indexPreviewBusy}
+          indexError={indexPlanState?.error ?? indexPreviewError}
+          includeIndex={indexIncluded && !!activeIndexPreview}
+          onPreviewIndex={() => { void previewBookmarkIndex() }}
+          onIncludeIndex={(included) => setIndexIncluded(included && !!activeIndexPreview)}
           onArmAnyway={() => {
             if (!sendAnywayArmed) return setSendAnywayArmed(true)
+            const choice = indexIncluded && activeIndexPreview
+              ? { key: indexPlanKey, previewId: activeIndexPreview.preview_id } : undefined
             setSendPreflightOpen(false)
             setSendAnywayArmed(false)
-            void writeCopyToSendOut()
+            clearIndexChoice()
+            void writeCopyToSendOut(choice)
           }}
           onReview={() => {
             setSendPreflightOpen(false)
             setSendAnywayArmed(false)
+            clearIndexChoice()
             setReviewTab('attention')
             setReviewOpen(true)
           }}
           onContinue={() => {
+            const choice = indexIncluded && activeIndexPreview
+              ? { key: indexPlanKey, previewId: activeIndexPreview.preview_id } : undefined
             setSendPreflightOpen(false)
-            void writeCopyToSendOut()
+            clearIndexChoice()
+            void writeCopyToSendOut(choice)
           }}
           onClose={() => {
             setSendPreflightOpen(false)
             setSendAnywayArmed(false)
+            clearIndexChoice()
           }}
         />
       )}
