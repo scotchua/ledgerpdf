@@ -639,12 +639,46 @@ export function tapeSourceAvailable(session: Session, source: TapeSource): boole
     identity.sourceIndex === source.sourceIndex
 }
 
-/** A stated total must be one exact signed, whole-cent printed token. */
+/** One whole printed figure, with the exact sign/currency layouts the picker accepts. */
+export function printedFigureCents(text: string): number | null {
+  if (typeof text !== 'string') return null
+  let magnitude = text
+  let negative = false
+  if (magnitude.startsWith('(') && magnitude.endsWith(')')) {
+    magnitude = magnitude.slice(1, -1)
+    negative = true
+  } else if (/^[-−]/.test(magnitude)) {
+    magnitude = magnitude.slice(1)
+    negative = true
+  } else if (magnitude.endsWith('-')) {
+    magnitude = magnitude.slice(0, -1)
+    negative = true
+  } else if (/^[£€$][-−]/.test(magnitude)) {
+    magnitude = magnitude.slice(0, 1) + magnitude.slice(2)
+    negative = true
+  }
+  const match = /^[£€$]?((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+))(?:\.([0-9]{1,2}))?$/.exec(magnitude)
+  // JavaScript's $ also matches before one final newline; a printed source
+  // must match the entire extracted token, as Python fullmatch does.
+  if (!match || match[0] !== magnitude) return null
+  const whole = match[1].replace(/,/g, '').replace(/^0+/, '') || '0'
+  // A safe cent value has at most 14 whole-dollar digits. Avoid turning an
+  // arbitrarily long extracted token into a huge BigInt first.
+  if (whole.length > 14) return null
+  const cents = BigInt(whole) * 100n + BigInt((match[2] ?? '').padEnd(2, '0') || '0')
+  if (cents > BigInt(Number.MAX_SAFE_INTEGER)) return null
+  const amount = Number(cents)
+  // Tape entries store a decimal value, so retain the picker's historical
+  // requirement that converting cents to that value replays the same cents.
+  if (Math.round(amount / 100 * 100) !== amount) return null
+  return negative ? -amount : amount
+}
+
+/** A saved stated total must use the same printed token and an unambiguous sign. */
 export function statedSourceCents(source: TapeSource): number | null {
   if (!tapeSourceSchema.safeParse(source).success) return null
-  const read = parseMoney(source.text)
-  return read && !read.as?.includes('rounded from') && !Object.is(read.cents, -0) && Number.isSafeInteger(read.cents)
-    ? read.cents : null
+  const cents = printedFigureCents(source.text)
+  return cents !== null && !Object.is(cents, -0) ? cents : null
 }
 
 function statedSourceError(session: Session, tape: Tape): string | undefined {

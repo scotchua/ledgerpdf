@@ -3565,12 +3565,12 @@ async function footingSources(choices: ChosenOccurrence[], cents: number[]): Pro
         selected[0].rawOccurrenceCount !== 1) {
       throw new Error('A source occurrence changed, is invisible, or disagrees with the tape amount. Run binder_find again.')
     }
-    const context = selected[0].row || selected[0].t
     if (candidates.length > 1) {
       const required = choice.context?.trim().toLowerCase()
-      if (!required || !context.toLowerCase().includes(required) ||
-        candidates.filter((w) => w.row?.toLowerCase().includes(required)).length !== 1) {
-        throw new Error('This amount repeats. Supply a unique row label in sources[].context or ask the preparer to select the source.')
+      const matchingRows = required ? candidates.filter((w) =>
+        (w.row || w.t).toLowerCase().includes(required)) : []
+      if (matchingRows.length !== 1 || matchingRows[0] !== selected[0]) {
+        throw new Error('This amount repeats. Supply the selected occurrence’s unique row label in its context field.')
       }
     }
     const identity = tapeSourceIdentity(session, page)
