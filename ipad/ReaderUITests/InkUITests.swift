@@ -56,6 +56,21 @@ final class InkUITests: XCTestCase {
                       "\(count.label); feedback=\(feedback.exists ? feedback.label : "none"); surface=\(surface.value ?? "none")")
     }
 
+    private func assertDismissed(_ panel: XCUIElement, in app: XCUIApplication,
+                                 at expectedPosition: String, afterCancel: Bool = true) {
+        let dismissed = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "exists == false"), object: panel)
+        XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 10), .completed,
+                       "The ink panel did not dismiss")
+        XCTAssertEqual(app.staticTexts["reader.position"].label, expectedPosition,
+                       "The original reader did not return to its prior page")
+        if afterCancel {
+            let message = app.staticTexts["reader.message"]
+            XCTAssertFalse(message.exists && message.label.localizedCaseInsensitiveContains("saved"),
+                           "Cancel must not report a saved copy")
+        }
+    }
+
     func testCancelUndoClearThenSaveRotatedCopy() {
         continueAfterFailure = false
         defer { XCUIDevice.shared.orientation = .portrait }
@@ -63,7 +78,7 @@ final class InkUITests: XCTestCase {
         let position = app.staticTexts["reader.position"]
         XCTAssertEqual(position.label, "Page 1 of 3")
 
-        _ = openInk(app)
+        let firstPanel = openInk(app)
         let surface = app.otherElements["reader.ink.surface"]
         XCTAssertTrue(surface.waitForExistence(timeout: 10), app.debugDescription)
         waitForDrawing(app)
@@ -74,8 +89,7 @@ final class InkUITests: XCTestCase {
         let cancel = app.buttons["reader.ink.cancel"]
         XCTAssertGreaterThanOrEqual(cancel.frame.height, 44)
         cancel.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)).tap()
-        XCTAssertFalse(app.descendants(matching: .any)["reader.ink.panel"].exists)
-        XCTAssertEqual(position.label, "Page 1 of 3")
+        assertDismissed(firstPanel, in: app, at: "Page 1 of 3")
 
         app.buttons["reader.next"].tap()
         XCTAssertEqual(position.label, "Page 2 of 3")
@@ -106,7 +120,7 @@ final class InkUITests: XCTestCase {
         // Reopening after Clear also proves the discarded sheet has not
         // retained the earlier strokes. The fitted canvas starts in view.
         cancel.tap()
-        XCTAssertFalse(panel.exists)
+        assertDismissed(panel, in: app, at: "Page 2 of 3")
         _ = openInk(app)
         waitForDrawing(app)
         assertCount(0, in: app)
@@ -148,9 +162,7 @@ final class InkUITests: XCTestCase {
         XCTAssertTrue(message.waitForExistence(timeout: 20), app.debugDescription)
         XCTAssertTrue(message.label.contains(outputName), message.label)
         print("INK_UI_OUTPUT=\(outputName)")
-        XCTAssertFalse(panel.exists)
-        XCTAssertEqual(position.label, "Page 2 of 3",
-                       "Saving the new copy must leave the original reader on its page")
+        assertDismissed(panel, in: app, at: "Page 2 of 3", afterCancel: false)
     }
 
     func testProtectedPDFRefusesDrawingAndAccessibilityCenterCanBeCancelled() {
@@ -163,8 +175,9 @@ final class InkUITests: XCTestCase {
         XCTAssertFalse(app.buttons["reader.ink.centerStroke"].isEnabled)
         XCTAssertFalse(app.buttons["reader.ink.preview"].isEnabled)
         XCTAssertFalse(app.buttons["reader.ink.save"].isEnabled)
+        let position = app.staticTexts["reader.position"].label
         app.buttons["reader.ink.cancel"].tap()
-        XCTAssertFalse(panel.exists)
+        assertDismissed(panel, in: app, at: position)
     }
 
     func testAccessibleCenteredMarkPreviewAndCancel() {
@@ -182,7 +195,6 @@ final class InkUITests: XCTestCase {
         XCTAssertTrue(app.buttons["reader.ink.save"].isEnabled)
         attach("Accessible centered blue mark in actual PDF preview")
         app.buttons["reader.ink.cancel"].tap()
-        XCTAssertFalse(panel.exists)
-        XCTAssertEqual(app.staticTexts["reader.position"].label, "Page 1 of 3")
+        assertDismissed(panel, in: app, at: "Page 1 of 3")
     }
 }
