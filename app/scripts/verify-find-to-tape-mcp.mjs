@@ -55,14 +55,18 @@ async function verifyLiveRace(hitId) {
   const probe = JSON.parse(probed.stdout).probe
   const modelPath = path.join(root, 'session-model.cjs')
   const hostPath = path.join(root, 'live-host.cjs')
+  const comparePath = path.join(root, 'find-compare.cjs')
   await Promise.all([
     build({ entryPoints: [path.join(APP, 'src/renderer/src/session.ts')], bundle: true,
       platform: 'node', format: 'cjs', outfile: modelPath, logLevel: 'silent' }),
     build({ entryPoints: [path.join(APP, 'src/main/live-host.ts')], bundle: true,
-      platform: 'node', format: 'cjs', outfile: hostPath, logLevel: 'silent' })
+      platform: 'node', format: 'cjs', outfile: hostPath, logLevel: 'silent' }),
+    build({ entryPoints: [path.join(APP, 'src/renderer/src/find-tape-comparison.ts')], bundle: true,
+      platform: 'node', format: 'cjs', outfile: comparePath, logLevel: 'silent' })
   ])
   const model = require(modelPath)
   const host = require(hostPath)
+  const compare = require(comparePath)
   let owned = model.addSource(model.newSession(), probe)
   const pageId = owned.pages[0].id
   const added = model.addTape(owned, { page: pageId, nx: 0.8, ny: 0.4,
@@ -113,6 +117,51 @@ async function verifyLiveRace(hitId) {
     assert.match(reply.content.map((part) => part.text ?? '').join('\n'), /live binder changed/i)
     assert.equal(revision, 2)
     assert.deepEqual(owned.tapes[0].entries.map((entry) => entry.value), [250, 42])
+
+    // A normal Find comparison previews the current tape from a validated
+    // printed PDF row. A public agent turn then lands while Save's fresh page
+    // read is pending. The held preview must never replace the newer tape.
+    const checkedText = spawnSync(buildPython(), ['-m', 'workpaper_engine.cli'], {
+      cwd: engineDir, input: JSON.stringify({ cmd: 'text', path: source, pages: [0],
+        words: true, ocr: false, validated_pdf_words: true,
+        expected_sha256: probe.fingerprint.sha256 }), encoding: 'utf8',
+      env: { ...process.env, PYTHONPATH: engineDir }
+    })
+    assert.equal(checkedText.status, 0, checkedText.stderr)
+    const pageWords = JSON.parse(checkedText.stdout)
+    assert.equal(pageWords.ok, true)
+    const printed = pageWords.text.pages[0].words.find((word) =>
+      word.t === '8,175.00' && word.row?.includes('February receipt'))
+    assert.ok(printed, 'real native February source word is missing')
+    const stated = { page: pageId, rect: printed.box, text: printed.t,
+      context: printed.row, sourceIndex: 0, fingerprint: probe.fingerprint.sha256 }
+    const captured = structuredClone(owned)
+    const capturedRevision = revision
+    const current = () => revision === capturedRevision
+    const preview = await compare.previewFindTapeComparison(captured, added.id, stated, {
+      isCurrent: current, pageWords: async () => pageWords
+    })
+    assert.ok('preview' in preview, JSON.stringify(preview))
+    assert.equal(preview.preview.supportCents, 29_200)
+    let beginRead
+    const readStarted = new Promise((resolve) => { beginRead = resolve })
+    let releaseRead
+    const heldWords = new Promise((resolve) => { releaseRead = resolve })
+    const pendingSave = compare.saveFindTapeComparison(captured, added.id, stated, {
+      isCurrent: current,
+      pageWords: async () => { beginRead(); return heldWords }
+    })
+    await readStarted
+    const agentTurn = await liveClient.callTool({ name: 'binder_append_found_figure', arguments: {
+      tapeId: added.id, pageId, hitId, amount: '8,175.00', context: 'February receipt'
+    } })
+    assert.equal(!!agentTurn.isError, false, agentTurn.content.map((part) => part.text ?? '').join('\n'))
+    assert.equal(revision, 3)
+    releaseRead(pageWords)
+    const staleSave = await pendingSave
+    assert.ok('error' in staleSave && /binder changed/i.test(staleSave.error), JSON.stringify(staleSave))
+    assert.equal(owned.tapes[0].entries.length, 3)
+    assert.equal(owned.tapes[0].footing, undefined)
   } finally {
     if (liveClient) await liveClient.close()
     await host.stopLive()

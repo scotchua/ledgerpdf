@@ -931,6 +931,19 @@ The agent can provide the same evidence through `binder_foot.statedSource`
 using an occurrence returned by `binder_find`. When numeric variance is
 included, the exported tape has a separate clickable stated-total row.
 
+You can also start from **Find in binder** on desktop or touch. Select the
+exact printed amount, choose an editable destination tape, then choose
+**Compare tape to this figure…**. Check the page and row when an amount appears
+twice. The preview shows the signed tape total, printed amount and difference.
+Expand **Inspect tape lines** to see which figures have a verified PDF source
+and which were keyed manually.
+
+**Save comparison** checks the linked figures again and records the result.
+Even a single linked line can be checked against a different printed figure.
+A difference stays open in the Review Center when you mark its page reviewed.
+Use **Open checked tape** to revisit either figure. If someone edits the binder
+while the comparison is open, preview the updated figures before saving.
+
 `Tape` in the palette (or `C`), then click the page. A **10 Key panel** opens
 beside it with the tape's lines and a keypad.
 

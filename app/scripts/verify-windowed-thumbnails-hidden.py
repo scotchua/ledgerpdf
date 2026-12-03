@@ -179,14 +179,12 @@ def check(page, touch):
         page.get_by_role('button', name='Pages', exact=True).click()
         assert page.locator('.rail .thumb.is-current').get_attribute('aria-selected') == 'true'
         page.locator('.rail .thumb.is-current').click()
-        tools = page.get_by_role('button', name='Tools', exact=True)
-        tools.click()
-        page.get_by_role('button', name='Move to…', exact=True).click()
+        move = page.get_by_role('button', name='Move to…', exact=True)
+        assert move.bounding_box()['height'] >= 44
+        move.click()
         dialog = page.get_by_role('dialog', name='Move selected pages')
         dialog.get_by_label('New starting position').fill('1')
         dialog.get_by_role('button', name='Move pages', exact=True).click()
-        if tools.get_attribute('aria-expanded') == 'true':
-            tools.click()
         page.get_by_role('button', name='Pages', exact=True).click()
         page.wait_for_function("""() => document.querySelector('.rail [aria-posinset="1"] .thumb-logical-label')?.textContent === 'Sheet-500'""")
     else:

@@ -44,7 +44,7 @@ export function MovePagesTo({ pages, count, selectedIds, move }: Props): React.J
     dialog.current?.close()
   }
   return <>
-    <button type="button" disabled={!count || count >= pages.length} onClick={open}
+    <button type="button" className="page-move-trigger" disabled={!count || count >= pages.length} onClick={open}
       title="Move selected pages to a physical position">Move to…</button>
     {createPortal(<dialog ref={dialog} className="page-move-dialog" aria-labelledby="page-move-title"
       onKeyDown={event => event.stopPropagation()} onClose={() => setSnapshot(null)}>

@@ -126,6 +126,7 @@ function PageCanvas({
 }
 
 export function PageView({
+  pageMoveAction,
   session,
   documentId,
   sourceHighlight,
@@ -173,6 +174,7 @@ export function PageView({
   page: BinderPage | null
   pageIndex: number
   pageCount: number
+  pageMoveAction?: React.ReactNode
   onGoto: (index: number) => void
   /** Reports the page the reader is actually looking at, as they scroll. */
   onCurrentPage: (id: string) => void
@@ -652,6 +654,7 @@ export function PageView({
                 ›
               </button>
             </span>
+            {pageMoveAction}
             <span className="pageview-caption" title={page ? pageProvenance(session, page) : ''}>
               {showLabel && <span className="page-logical-label" title={logicalLabel}>Label {logicalLabel} · </span>}
               {page ? pageProvenance(session, page) : ''}
