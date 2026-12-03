@@ -66,6 +66,12 @@ struct LocalPDFVerifier {
         precondition(reader.back()?.anchor == .viewport(center: edge.center,
                                                         relativeZoom: edge.relativeZoom),
                      "A visible page-edge viewport was dropped")
+        for ratio: CGFloat in [0.05, 64] {
+            let measured = NavigationViewport(pageIndex: 0, center: reading.center,
+                                               relativeZoom: ratio)
+            precondition(reader.go(toPage: 1, from: measured)?.pageIndex == 1)
+            precondition(reader.back()?.anchor == .viewport(center: reading.center, relativeZoom: ratio))
+        }
 
         #if canImport(AppKit)
         let image = reader.document.page(at: 1)!.thumbnail(

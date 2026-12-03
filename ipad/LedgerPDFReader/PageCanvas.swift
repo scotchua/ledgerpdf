@@ -275,7 +275,7 @@ final class PDFPageCanvasView: UIView, UIScrollViewDelegate {
         let fitWidth = scroll.bounds.width / pageSize.width
         let relativeZoom = zoom / fitWidth
         guard unrotated.x.isFinite, unrotated.y.isFinite, relativeZoom.isFinite,
-              (0.1...32).contains(relativeZoom) else { return nil }
+              relativeZoom > 0 else { return nil }
         let center = CGPoint(x: min(max(unrotated.x, crop.minX), crop.maxX),
                              y: min(max(unrotated.y, crop.minY), crop.maxY))
         return NavigationViewport(pageIndex: renderedPageIndex, center: center,

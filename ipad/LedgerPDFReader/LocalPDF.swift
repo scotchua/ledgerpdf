@@ -423,7 +423,7 @@ final class LocalPDF {
               viewport.center.x >= crop.minX, viewport.center.x <= crop.maxX,
               viewport.center.y >= crop.minY, viewport.center.y <= crop.maxY,
               viewport.relativeZoom.isFinite,
-              (0.1...32).contains(viewport.relativeZoom) else { return current }
+              viewport.relativeZoom > 0 else { return current }
         return NavigationTarget(pageIndex: current.pageIndex,
                                 anchor: .viewport(center: viewport.center,
                                                   relativeZoom: viewport.relativeZoom),
