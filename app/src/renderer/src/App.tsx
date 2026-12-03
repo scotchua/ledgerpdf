@@ -11,6 +11,7 @@ import { BinderFindPanel } from './components/BinderFindPanel'
 import { EditCopyWorkspace } from './components/EditCopyWorkspace'
 import { ComparePagesWorkspace } from './components/ComparePagesWorkspace'
 import { PdfAccessibilityWorkspace } from './components/PdfAccessibilityWorkspace'
+import { DocumentPropertiesWorkspace } from './components/DocumentPropertiesWorkspace'
 import { FormCopyWorkspace } from './components/FormCopyWorkspace'
 import { ExtractPagesWorkspace } from './components/ExtractPagesWorkspace'
 import { RedactionCopyWorkspace } from './components/RedactionCopyWorkspace'
@@ -289,6 +290,7 @@ export default function App(): React.JSX.Element {
   const [editCopyOpen, setEditCopyOpen] = useState(false)
   const [compareOpen, setCompareOpen] = useState(false)
   const [accessibilityOpen, setAccessibilityOpen] = useState(false)
+  const [documentPropertiesOpen, setDocumentPropertiesOpen] = useState(false)
   const [formCopyOpen, setFormCopyOpen] = useState(false)
   const [extractOpen, setExtractOpen] = useState(false)
   const [extractMode, setExtractMode] = useState<'extract' | 'crop' | 'searchable' | 'redact'>('extract')
@@ -1001,7 +1003,7 @@ export default function App(): React.JSX.Element {
   )
 
   const openFind = useCallback(() => {
-    if (!session.pages.length || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen || editCopyOpen || compareOpen || accessibilityOpen || formCopyOpen || extractOpen || grandTotalOpen) return
+    if (!session.pages.length || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen || editCopyOpen || compareOpen || accessibilityOpen || documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen) return
     if (!findOpen) {
       findReturnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
       setFindTapeId(activeTape && !activeTape.footing ? activeTape.id : '')
@@ -1013,45 +1015,53 @@ export default function App(): React.JSX.Element {
     setTouchPagesOpen(false)
     setFindOpen(true)
     setFindFocusSeq((number) => number + 1)
-  }, [findOpen, session.pages.length, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen, editCopyOpen, compareOpen, accessibilityOpen, formCopyOpen, extractOpen, grandTotalOpen, activeTape])
+  }, [findOpen, session.pages.length, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen, editCopyOpen, compareOpen, accessibilityOpen, documentPropertiesOpen, formCopyOpen, extractOpen, grandTotalOpen, activeTape])
 
   const openEditCopy = useCallback(() => {
-    if (editCopyOpen || compareOpen || accessibilityOpen || formCopyOpen || extractOpen || grandTotalOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+    if (editCopyOpen || compareOpen || accessibilityOpen || documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
     setEditCopyOpen(true)
-  }, [editCopyOpen, compareOpen, accessibilityOpen, formCopyOpen, extractOpen, grandTotalOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
+  }, [editCopyOpen, compareOpen, accessibilityOpen, documentPropertiesOpen, formCopyOpen, extractOpen, grandTotalOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
 
   const openCompare = useCallback(() => {
-    if (compareOpen || editCopyOpen || accessibilityOpen || formCopyOpen || extractOpen || grandTotalOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+    if (compareOpen || editCopyOpen || accessibilityOpen || documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
     setTouchToolsOpen(false)
     setCompareOpen(true)
-  }, [compareOpen, editCopyOpen, accessibilityOpen, formCopyOpen, extractOpen, grandTotalOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
+  }, [compareOpen, editCopyOpen, accessibilityOpen, documentPropertiesOpen, formCopyOpen, extractOpen, grandTotalOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
 
   const openAccessibility = useCallback(() => {
-    if (accessibilityOpen || editCopyOpen || compareOpen || formCopyOpen || extractOpen || grandTotalOpen ||
+    if (accessibilityOpen || documentPropertiesOpen || editCopyOpen || compareOpen || formCopyOpen || extractOpen || grandTotalOpen ||
         initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
     setTouchToolsOpen(false)
     setAccessibilityOpen(true)
-  }, [accessibilityOpen, editCopyOpen, compareOpen, formCopyOpen, extractOpen, grandTotalOpen,
+  }, [accessibilityOpen, documentPropertiesOpen, editCopyOpen, compareOpen, formCopyOpen, extractOpen, grandTotalOpen,
+    initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
+
+  const openDocumentProperties = useCallback(() => {
+    if (documentPropertiesOpen || accessibilityOpen || editCopyOpen || compareOpen || formCopyOpen || extractOpen || grandTotalOpen ||
+        initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+    setTouchToolsOpen(false)
+    setDocumentPropertiesOpen(true)
+  }, [documentPropertiesOpen, accessibilityOpen, editCopyOpen, compareOpen, formCopyOpen, extractOpen, grandTotalOpen,
     initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
 
   const openFormCopy = useCallback(() => {
-    if (formCopyOpen || editCopyOpen || compareOpen || accessibilityOpen || extractOpen || grandTotalOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+    if (formCopyOpen || editCopyOpen || compareOpen || accessibilityOpen || documentPropertiesOpen || extractOpen || grandTotalOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
     setTouchToolsOpen(false)
     setFormCopyOpen(true)
-  }, [formCopyOpen, editCopyOpen, compareOpen, accessibilityOpen, extractOpen, grandTotalOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
+  }, [formCopyOpen, editCopyOpen, compareOpen, accessibilityOpen, documentPropertiesOpen, extractOpen, grandTotalOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
 
   const openExtract = useCallback((mode: 'extract' | 'crop' | 'searchable' | 'redact' = 'extract') => {
-    if (extractOpen || grandTotalOpen || formCopyOpen || editCopyOpen || compareOpen || accessibilityOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+    if (extractOpen || grandTotalOpen || formCopyOpen || editCopyOpen || compareOpen || accessibilityOpen || documentPropertiesOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
     setTouchToolsOpen(false)
     setExtractMode(mode)
     setExtractOpen(true)
-  }, [extractOpen, grandTotalOpen, formCopyOpen, editCopyOpen, compareOpen, accessibilityOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
+  }, [extractOpen, grandTotalOpen, formCopyOpen, editCopyOpen, compareOpen, accessibilityOpen, documentPropertiesOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
 
   const openGrandTotal = useCallback(() => {
-    if (extractOpen || grandTotalOpen || formCopyOpen || editCopyOpen || compareOpen || accessibilityOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+    if (extractOpen || grandTotalOpen || formCopyOpen || editCopyOpen || compareOpen || accessibilityOpen || documentPropertiesOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
     setTouchToolsOpen(false)
     setGrandTotalOpen(true)
-  }, [extractOpen, grandTotalOpen, formCopyOpen, editCopyOpen, compareOpen, accessibilityOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
+  }, [extractOpen, grandTotalOpen, formCopyOpen, editCopyOpen, compareOpen, accessibilityOpen, documentPropertiesOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
 
   const closeFind = useCallback(() => {
     findValidationSeq.current += 1
@@ -3145,7 +3155,7 @@ export default function App(): React.JSX.Element {
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
       if (registerSnapshot) return
-      if (editCopyOpen || compareOpen || accessibilityOpen || formCopyOpen || extractOpen || grandTotalOpen) return
+      if (editCopyOpen || compareOpen || accessibilityOpen || documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen) return
       const shortcut = e.metaKey || e.ctrlKey
       if (shortcut && e.shiftKey && e.key.toLowerCase() === 'u') {
         if (initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
@@ -3339,6 +3349,7 @@ export default function App(): React.JSX.Element {
     openEditCopy,
     compareOpen,
     accessibilityOpen,
+    documentPropertiesOpen,
     formCopyOpen,
     openFormCopy,
     extractOpen,
@@ -3696,6 +3707,7 @@ export default function App(): React.JSX.Element {
         </div>
         <button type="button" className="touch-compare-menu" onClick={openCompare}>Compare pages…</button>
         <button type="button" className="touch-pdf-accessibility-menu" onClick={openAccessibility}>Inspect PDF accessibility…</button>
+        <button type="button" className="touch-document-properties-menu" onClick={openDocumentProperties}>Edit PDF title/language…</button>
         <button type="button" className="touch-form-copy-menu" onClick={openFormCopy}>Fill a PDF form…</button>
         <button type="button" className="touch-extract-pages-menu" onClick={() => openExtract('extract')}>Extract / crop…</button>
         <button type="button" className="touch-searchable-copy-menu" onClick={() => openExtract('searchable')}>Make searchable copy…</button>
@@ -3712,6 +3724,7 @@ export default function App(): React.JSX.Element {
             title={`Edit a separate PDF copy  ${MOD}⇧E`}>Edit a copy…</button>
           <button className="compare-trigger" type="button" onClick={openCompare}>Compare pages…</button>
           <button className="pdf-accessibility-trigger" type="button" onClick={openAccessibility}>Inspect PDF…</button>
+          <button className="document-properties-trigger" type="button" onClick={openDocumentProperties}>PDF title/language…</button>
           <button className="form-copy-trigger" type="button" onClick={openFormCopy}
             title={`Fill a native PDF form in a new copy  ${MOD}⇧U`}>Fill a form…</button>
           <button className="extract-pages-trigger" type="button" onClick={() => openExtract('extract')}
@@ -3781,6 +3794,8 @@ export default function App(): React.JSX.Element {
                 Compare pages…</button></p>
               <p className="dz-sub">Check a saved PDF? <button className="link pdf-accessibility-empty-trigger" onClick={openAccessibility}>
                 Inspect accessibility signals…</button></p>
+              <p className="dz-sub">Correct a saved PDF's title or language? <button className="link document-properties-empty-trigger"
+                onClick={openDocumentProperties}>Edit a copy…</button></p>
               <p className="dz-sub">Have a saved PDF form? <button className="link form-copy-empty-trigger" onClick={openFormCopy}>
                 Fill a copy…</button></p>
               <p className="dz-sub">Working with saved PDF pages? <button className="link extract-pages-empty-trigger" onClick={() => openExtract('extract')}>
@@ -3977,6 +3992,7 @@ export default function App(): React.JSX.Element {
 
       {compareOpen && <ComparePagesWorkspace onClose={() => setCompareOpen(false)} />}
       {accessibilityOpen && <PdfAccessibilityWorkspace onClose={() => setAccessibilityOpen(false)} />}
+      {documentPropertiesOpen && <DocumentPropertiesWorkspace onClose={() => setDocumentPropertiesOpen(false)} />}
 
       {reviewOpen && (
         <ReviewCenter

@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'
+import { documentPropertiesErrorCode } from './document-properties'
 
 export function restrictedProcessEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {}
@@ -36,10 +37,13 @@ export function runJsonCommand<T extends { ok: boolean; error?: string }>(option
   timeoutMs?: number
   maxOutputBytes?: number
 }): Promise<T> {
-  const inspection = typeof options.command === 'object' && options.command !== null &&
-    'cmd' in options.command && options.command.cmd === 'inspect_pdf_accessibility'
-  const timeoutMs = options.timeoutMs ?? (inspection ? 30_000 : 5 * 60_000)
-  const maxOutputBytes = options.maxOutputBytes ?? (inspection ? 64 * 1024 : 16 * 1024 * 1024)
+  const name = typeof options.command === 'object' && options.command !== null && 'cmd' in options.command
+    ? options.command.cmd : undefined
+  const inspection = name === 'inspect_pdf_accessibility'
+  const properties = name === 'document_properties_info' || name === 'document_properties_preview' || name === 'document_properties_apply'
+  const privateDiagnostics = inspection || properties
+  const timeoutMs = options.timeoutMs ?? (inspection ? 30_000 : properties ? 60_000 : 5 * 60_000)
+  const maxOutputBytes = options.maxOutputBytes ?? (privateDiagnostics ? 64 * 1024 : 16 * 1024 * 1024)
 
   return new Promise((resolve) => {
     const child = spawn(options.executable, options.args, {
@@ -58,7 +62,10 @@ export function runJsonCommand<T extends { ok: boolean; error?: string }>(option
       clearTimeout(timer)
       resolve(value)
     }
-    const fail = (error: string): void => finish({ ok: false, error: inspection ? 'ACCESSIBILITY_OPERATION_REFUSED' : error } as T)
+    const fail = (error: string): void => {
+      const safeError = inspection ? 'ACCESSIBILITY_OPERATION_REFUSED' : properties ? documentPropertiesErrorCode(error) : error
+      finish({ ok: false, error: safeError } as T)
+    }
     const capture = (kind: 'out' | 'err', data: Buffer): void => {
       outputBytes += data.length
       if (outputBytes > maxOutputBytes) {
@@ -66,7 +73,7 @@ export function runJsonCommand<T extends { ok: boolean; error?: string }>(option
         return fail(`engine output exceeded ${Math.round(maxOutputBytes / 1024 / 1024)} MB`)
       }
       if (kind === 'out') out += data.toString('utf8')
-      else if (!inspection) err += data.toString('utf8')
+      else if (!privateDiagnostics) err += data.toString('utf8')
     }
 
     const timer = setTimeout(() => {
@@ -81,12 +88,12 @@ export function runJsonCommand<T extends { ok: boolean; error?: string }>(option
       if (settled) return
       try {
         const parsed = JSON.parse(out.trim()) as T & { warnings?: string; result?: unknown }
-        // Native diagnostics can embed strings from a PDF. This command publishes scalar signals only.
-        if (inspection) {
+        // Selected-file diagnostics may contain private text. Only a checked result or a fixed code can leave this process.
+        if (privateDiagnostics) {
           if (parsed.ok === true) finish({ ok: true, result: parsed.result } as unknown as T)
-          else if (parsed.error === 'ACCESSIBILITY_SOURCE_CHANGED')
+          else if (inspection && parsed.error === 'ACCESSIBILITY_SOURCE_CHANGED')
             finish({ ok: false, error: 'ACCESSIBILITY_SOURCE_CHANGED' } as T)
-          else fail('')
+          else fail(typeof parsed.error === 'string' ? parsed.error : '')
           return
         }
         // stderr used to be read only when stdout failed to parse, so a

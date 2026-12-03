@@ -1,5 +1,8 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { PdfAccessibilitySelection, PdfAccessibilityReport } from '../shared/pdf-accessibility'
+
+import type { DocumentPropertiesSelection, DocumentPropertiesChanges, DocumentPropertiesPreview,
+  DocumentPropertiesSaved } from '../shared/document-properties'
 import type { StampLibrary } from '../shared/stamp-library'
 import type { GraphicAsset } from '../shared/graphic-stamps'
 import type { BinderFindBatchRequest, BinderFindBatchResult } from '../shared/binder-find'
@@ -29,6 +32,14 @@ const api = {
   accessibilityRead: (sourceId: string, startPageIndex: number, pageLimit?: number): Promise<PdfAccessibilityReport> =>
     ipcRenderer.invoke('accessibility:read', sourceId, startPageIndex, pageLimit),
   accessibilityClose: (sourceId: string): Promise<void> => ipcRenderer.invoke('accessibility:close', sourceId),
+
+  propertiesChoose: (): Promise<DocumentPropertiesSelection | null> => ipcRenderer.invoke('properties:choose'),
+  propertiesPreview: (sourceId: string, changes: DocumentPropertiesChanges): Promise<DocumentPropertiesPreview> =>
+    ipcRenderer.invoke('properties:preview', sourceId, changes),
+  propertiesSave: (sourceId: string, changes: DocumentPropertiesChanges, previewSha256: string): Promise<DocumentPropertiesSaved | null> =>
+    ipcRenderer.invoke('properties:save', sourceId, changes, previewSha256),
+  propertiesInvalidate: (sourceId: string): Promise<void> => ipcRenderer.invoke('properties:invalidate', sourceId),
+  propertiesClose: (sourceId: string): Promise<void> => ipcRenderer.invoke('properties:close', sourceId),
 
   compareChoose: (side: CompareSide): Promise<CompareSelection | null> => ipcRenderer.invoke('comparePages:choose', side),
   comparePages: (request: ComparePageRequest): Promise<ComparePageResult> => ipcRenderer.invoke('comparePages:read', request),

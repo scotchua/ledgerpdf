@@ -47,6 +47,7 @@ import { authorizeBinderFindSource, findBinderBatch } from './binder-find'
 import { registerEditCopyIpc } from './edit-copy'
 import { registerExceptionWorkbookIpc } from './exception-register'
 import { registerFormCopyIpc } from './form-copy'
+import { registerDocumentPropertiesIpc } from './document-properties'
 import { registerExtractPagesIpc } from './extract-pages'
 import { registerComparePagesIpc } from './compare-pages'
 import { registerPdfAccessibilityIpc } from './pdf-accessibility'
@@ -962,6 +963,7 @@ function registerIpc(): void {
   })
   registerExtractPagesIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest, isActiveWorkingCopy })
   registerPdfAccessibilityIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest, isActiveWorkingCopy })
+  registerDocumentPropertiesIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest, isActiveWorkingCopy })
   registerComparePagesIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest })
 
   ipcMain.handle('dialog:saveBinderAs', async (_e, suggested: unknown) => {
