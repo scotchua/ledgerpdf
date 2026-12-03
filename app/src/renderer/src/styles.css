@@ -259,6 +259,10 @@ button.link {
    stationary pointer during autoscroll. The dragged card itself stays mounted. */
 .rail-dragging, .rail-dragging .thumb { cursor: grabbing; user-select: none; }
 .rail .thumb { user-select: none; }
+.page-move-trigger { flex: none; }
+@media (pointer: coarse), (max-width: 820px) {
+  .pageview-bar .page-move-trigger { min-height: 44px; }
+}
 .page-move-dialog {
   width: min(370px, calc(100vw - 32px)); color: var(--text); background: var(--surface);
   border: 1px solid var(--border); border-radius: var(--r-sm); padding: 18px;

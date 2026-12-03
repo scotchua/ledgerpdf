@@ -3368,8 +3368,6 @@ export default function App(): React.JSX.Element {
         >
           ↓
         </button>
-        <MovePagesTo key={liveDocumentId.current} pages={pages} count={count} selectedIds={targetIds}
-          move={(ids, before) => apply(movePages(session, ids, before), 'Moved selected pages.')} />
         <button onClick={remove} disabled={!count} title="Delete (undoable)  ⌫">
           Delete
         </button>
@@ -3811,6 +3809,8 @@ export default function App(): React.JSX.Element {
               role="separator"
             />
             <PageView
+              pageMoveAction={<MovePagesTo key={liveDocumentId.current} pages={pages} count={count} selectedIds={targetIds}
+                move={(ids, before) => apply(movePages(session, ids, before), 'Moved selected pages.')} />}
               session={session}
               documentId={liveDocumentId.current}
               markReveal={markReveal}
