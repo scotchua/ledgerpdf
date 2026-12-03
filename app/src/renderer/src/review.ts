@@ -50,8 +50,25 @@ export interface ReviewPage {
 }
 
 export interface ReviewFootingException extends FootingException {
-  pageNumber: number
+  pageNumber: number | null
   sourceName: string
+}
+
+/** A former page number is historical and can never be used for navigation. */
+export function footingPageLocation(item: ReviewFootingException): string {
+  if (item.removedPage) return `Source page removed (formerly p.${item.removedPage.pageNumber})`
+  return item.pageNumber === null ? 'Source page unavailable' : `p.${item.pageNumber}`
+}
+
+export function footingPageRemoval(session: Session, ids: string[]): { blocked: boolean; notice: string } {
+  const findings = session.footingExceptions ?? []
+  if (!findings.length) return { blocked: false, notice: '' }
+  const removed = new Set(ids)
+  if (session.pages.length && session.pages.every((page) => removed.has(page.id))) {
+    return { blocked: true, notice: 'Add a replacement page before removing every page. The binder needs a page to save its open footing exceptions.' }
+  }
+  const count = findings.filter((item) => !item.removedPage && removed.has(item.page)).length
+  return { blocked: false, notice: count ? `${plural(count, 'footing exception')} will remain open in the Review center.` : '' }
 }
 
 export interface SourceCoverage {
@@ -323,14 +340,15 @@ function plural(n: number, one: string, many = `${one}s`): string {
 export function reviewSnapshot(session: Session): ReviewSnapshot {
   const pages = reviewPages(session)
   const exceptions: ReviewFootingException[] = footingExceptions(session).map((item) => {
-    const pageNumber = session.pages.findIndex((page) => page.id === item.page) + 1
-    const page = session.pages[pageNumber - 1]
+    const index = item.removedPage ? -1 : session.pages.findIndex((page) => page.id === item.page)
+    const page = session.pages[index]
     return {
       ...item,
-      pageNumber,
-      sourceName: session.sources.find((source) => source.id === page.source)?.name ?? '(missing source)'
+      pageNumber: page ? index + 1 : null,
+      sourceName: page ? session.sources.find((source) => source.id === page.source)?.name ?? '(missing source)' : ''
     }
-  }).sort((a, b) => a.pageNumber - b.pageNumber || a.created.localeCompare(b.created))
+  }).sort((a, b) => (a.pageNumber ?? Number.MAX_SAFE_INTEGER) - (b.pageNumber ?? Number.MAX_SAFE_INTEGER) ||
+    a.created.localeCompare(b.created) || a.id.localeCompare(b.id))
   const sources = sourceCoverage(session)
   const connectors = connectorIssues(session)
   const stale = coverIsStale(session)
@@ -370,7 +388,7 @@ export function reviewSnapshot(session: Session): ReviewSnapshot {
     level: 'attention',
     count: exceptions.length,
     message: `${plural(exceptions.length, 'footing exception')} still open${exceptions.some((item) => item.followUps.length) ? ' (follow-up recorded)' : ''}`,
-    pageIds: [...new Set(exceptions.map((item) => item.page))]
+    pageIds: [...new Set(exceptions.filter((item) => item.pageNumber !== null).map((item) => item.page))]
   })
   if (connectors.length) {
     readiness.push({

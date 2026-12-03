@@ -143,7 +143,7 @@ import {
   calculatorMemoryDecimal, subtractCalculatorMemory
 } from '../renderer/src/calculator-memory'
 import { FIND_TAPE_LINE_LIMIT, printedFigureCents } from '../renderer/src/printed-figures'
-import { reviewSnapshot } from '../renderer/src/review'
+import { footingPageLocation, footingPageRemoval, reviewSnapshot } from '../renderer/src/review'
 import { markLocations } from '../renderer/src/mark-navigation'
 import { followUpFootingException, footingExceptionCoverSnapshot } from '../renderer/src/footing-exceptions'
 import { evidenceLocation, handoffDraftShape, handoffSchema } from '../renderer/src/handoff'
@@ -2064,16 +2064,18 @@ registerTool(
   {
     title: 'Delete pages',
     description:
-      'Remove pages from the binder. Marks, tapes and bookmarks anchored to them go too. Source files are untouched.',
+      'Remove pages from the binder. Their marks, tapes and bookmarks are removed. Open footing exceptions and follow-ups retain their original page identity. Source files are untouched.',
     inputSchema: { pageIds: z.array(z.string()).min(1) }
   },
   async ({ pageIds }) => {
     const before = session.pages.length
+    const findings = footingPageRemoval(session, pageIds)
+    if (findings.blocked) return fail(findings.notice)
     // Deletion is the one destructive structural act. Name the pages in the
     // record, because reverting the run cannot restore them.
     mutating('delete_pages', `Deleted ${pageIds.length} page(s): ${pageIds.join(', ')}`, true)
     session = deletePages(session, pageIds)
-    return text(`Deleted ${before - session.pages.length} page(s). ${summary(session)}`)
+    return text([`Deleted ${before - session.pages.length} page(s).`, findings.notice, summary(session)].filter(Boolean).join(' '))
   }
 )
 
@@ -3377,17 +3379,20 @@ registerTool(
  * the worker's word for what the work was — same reason a tape shows its
  * addends rather than just its total.
  */
-function summaryMarkdown(narrative?: string, coverPages = 0): string {
+function summaryMarkdown(narrative?: string, coverPages = 0, printedCover = false): string {
   // Inserting the cover at the front shifts every page number in it. Numbers a
   // reviewer cannot trust are worse than no numbers, so they are computed
   // against the binder AS DELIVERED, cover included.
   const pageOf = new Map(session.pages.map((p, i) => [p.id, i + 1 + coverPages]))
   const review = reviewSnapshot(session)
   const singleLine = (value: string): string => value.replace(/\s+/g, ' ').trim()
-  const exceptionLines = review.footingExceptions.map((item) => {
-    return `- **p.${pageOf.get(item.page) ?? '?'} · ${item.id} · footing exception still open:** ${singleLine(item.detail)}` +
+  const retainedPrivately = printedCover ? review.footingExceptions.filter((item) => item.removedPage).length : 0
+  const exceptionLines = review.footingExceptions.filter((item) => !printedCover || !item.removedPage).map((item) => {
+    const location = item.pageNumber === null ? footingPageLocation(item) : `p.${pageOf.get(item.page) ?? '?'}`
+    return `- **${location} · ${item.id} · footing exception still open:** ${singleLine(item.detail)}` +
       (item.followUps.length ? ' Follow-up recorded; still open.' : '')
   })
+  if (retainedPrivately) exceptionLines.push(`- ${retainedPrivately} open footing ${retainedPrivately === 1 ? 'exception requires' : 'exceptions require'} review in the editable binder.`)
   if (session.handoff) {
     const h = session.handoff
     const cell = (value: string): string => value.replace(/[|\r\n]/g, ' ')
@@ -3451,6 +3456,9 @@ function summaryMarkdown(narrative?: string, coverPages = 0): string {
   const runLines = runs.map((item, index) => {
     const first = item.firstAt?.slice(0, 16).replace('T', ' ') ?? ''
     const last = item.lastAt?.slice(11, 16) ?? ''
+    // A journal entry can quote the original footing amounts and description.
+    // Keep the detailed audit in the working binder when its source was removed.
+    if (retainedPrivately) return `**Run ${index + 1}** — ${item.entries.length} action(s). Details in the editable binder.`
     return (
       `**Run ${index + 1}** — ${first}${last ? `–${last}` : ''}, ${item.entries.length} action(s)\n` +
       (item.entries.length
@@ -4098,10 +4106,14 @@ registerTool(
       }
 
       // Replace rather than stack: a binder with three covers has none.
+      let findingNotice = ''
       const existing = session.sources.find((x) => path.resolve(x.path) === target)
       if (existing) {
         const ids = session.pages.filter((p) => p.source === existing.id).map((p) => p.id)
         if (ids.length) {
+          const removal = footingPageRemoval(session, ids)
+          if (removal.blocked) return fail(removal.notice)
+          findingNotice = removal.notice
           mutating('replace_cover', `Replaced the cover memo (${ids.length} page(s))`, true)
           session = deletePages(session, ids)
         }
@@ -4113,7 +4125,7 @@ registerTool(
       let probe = await runEngine({ cmd: 'probe', path: target })
       let coverPages = 0
       for (let pass = 0; pass < 3; pass++) {
-        await writeFile(target, `${summaryMarkdown(story, coverPages)}\n`, 'utf8')
+        await writeFile(target, `${summaryMarkdown(story, coverPages, true)}\n`, 'utf8')
         probe = await runEngine({ cmd: 'probe', path: target })
         if (!probe.ok) return fail(`could not typeset the cover: ${String(probe.error)}`)
         const made = (probe.probe as ProbeWire).n_pages
@@ -4147,7 +4159,7 @@ registerTool(
       }
       return text(
         `Cover memo written to ${baseName(target)} and placed as page 1 ` +
-          `(${added.length} page(s)).\n\n${summary(session)}`
+          [`(${added.length} page(s)).`, findingNotice, summary(session)].filter(Boolean).join('\n\n')
       )
     } catch (e) {
       return fail(String((e as Error).message))
@@ -4235,8 +4247,10 @@ registerTool(
     })
     rows.push(...review.footingExceptions.map((item) => {
       const latest = item.followUps.at(-1)
-      return `p.${item.pageNumber}  ${item.page}  footing exception ${item.id}: ${item.detail}` +
-        `${item.tapeId ? ` [tape ${item.tapeId}]` : ''}${item.markId ? ` [mark ${item.markId}]` : ''}` +
+      const formerLabel = item.removedPage ? `  Former label ${JSON.stringify(item.removedPage.label)}` : ''
+      const historical = item.removedPage ? 'former ' : ''
+      return `${footingPageLocation(item)}  ${item.page}${formerLabel}  footing exception ${item.id}: ${item.detail}` +
+        `${item.tapeId ? ` [${historical}tape ${item.tapeId}]` : ''}${item.markId ? ` [${historical}mark ${item.markId}]` : ''}` +
         (latest
           ? `\n      follow-up: ${latest.reason} · ${latest.by} · ${latest.at}${latest.actor === 'agent' ? ' (AI)' : ''}; exception remains open`
           : '\n      no follow-up recorded; exception remains open')
@@ -4273,7 +4287,7 @@ registerTool(
     if ('error' in result) return fail(result.error)
     session = result.session
     const item = session.footingExceptions!.find((candidate) => candidate.id === exceptionId)!
-    focus(item.page)
+    if (!item.removedPage) focus(item.page)
     const saved = item.followUps.at(-1)!
     return text(`${exceptionId}: follow-up saved by ${saved.by} at ${saved.at} (AI). The footing exception remains open.`)
   }
