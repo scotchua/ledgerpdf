@@ -114,6 +114,9 @@ def _envelope_bytes(session: dict, pdf: pikepdf.Pdf) -> bytes:
     evidence = _evidence_text_fingerprints(pdf, session)
     if evidence:
         envelope["evidence_text_v1"] = evidence
+    edit_revisions = _evidence_edit_revisions(pdf)
+    if edit_revisions:
+        envelope["evidence_edit_v2"] = edit_revisions
     return json.dumps(envelope, separators=(",", ":"), sort_keys=True).encode("utf-8")
 
 
@@ -149,6 +152,38 @@ def _evidence_text_fingerprints(pdf: pikepdf.Pdf, session: dict) -> dict[str, st
                 text.close()
                 page.close()
     return result
+
+
+def _evidence_edit_revisions(pdf: pikepdf.Pdf) -> dict[str, str]:
+    """Read cumulative page edits, including older single-image records."""
+    record = pdf.Root.get(Name("/WPT_EditCopy"))
+    if record is None:
+        return {}
+    encoded = record.get(Name("/EvidenceRevisions"))
+    if encoded is not None:
+        try:
+            if len(str(encoded)) > 500_000:
+                raise ValueError
+            revisions = json.loads(str(encoded))
+            if (not isinstance(revisions, dict) or len(revisions) > 5000 or
+                    any(not isinstance(key, str) or not key or not isinstance(value, str) or
+                        len(value) != 64 or any(c not in "0123456789abcdef" for c in value)
+                        for key, value in revisions.items())):
+                raise ValueError
+            return revisions
+        except (TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise ValueError("The saved evidence edit history is damaged.") from exc
+    if str(record.get(Name("/Kind"), "")) != "image":
+        return {}
+    page_id = str(record.get(Name("/PageId"), ""))
+    if not page_id:
+        return {}
+    parts = [str(record.get(Name(key), "")) for key in
+             ("/ParentSha256", "/TargetId", "/EditedAt", "/PageId")]
+    if not all(parts):
+        return {}
+    revision = hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode("utf-8")).hexdigest()
+    return {page_id: revision}
 
 
 def _linked_page_ids(session: dict) -> set[str]:
@@ -315,6 +350,22 @@ def read_session(pdf: pikepdf.Pdf) -> dict:
                 pid for pid in targets if not isinstance(expected.get(pid), str)
                 or expected[pid] != measured.get(pid)
             )
+        # Native-text hashes cannot see changed image pixels. The cumulative
+        # edit map also keeps earlier page edits when a later edit replaces the
+        # immediate-parent provenance record. Source fingerprints in each tape
+        # row remain the authority for whether that row has been relinked.
+        expected_edits = envelope.get("evidence_edit_v2",
+                                      envelope.get("evidence_image_edit_v1", {}))
+        try:
+            measured_edits = _evidence_edit_revisions(pdf)
+        except ValueError:
+            measured_edits = None
+        if not isinstance(expected_edits, dict) or measured_edits is None:
+            changed_evidence_page_ids = sorted(targets)
+        else:
+            changed_evidence_page_ids = sorted(set(changed_evidence_page_ids) | {
+                pid for pid in targets if expected_edits.get(pid) != measured_edits.get(pid)
+            })
 
     return {
         "found": True,

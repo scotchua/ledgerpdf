@@ -3999,6 +3999,10 @@ button.preflight-anyway.armed:hover:not(:disabled) {
 .edit-copy-head p, .edit-copy-detail > p, .edit-copy-foot { color: var(--muted); }
 .edit-copy-source { flex-wrap: wrap; }
 .edit-copy-source span { font-weight: 600; overflow-wrap: anywhere; }
+.edit-copy-mode { display: flex; gap: 6px; border-bottom: 1px solid var(--border); padding-bottom: 10px; }
+.edit-copy-mode button[aria-pressed="true"] { border-color: var(--primary); background: var(--primary); color: white; }
+.edit-copy-image-replacement { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.edit-copy-image-replacement span { overflow-wrap: anywhere; }
 .edit-copy-page-nav { justify-content: space-between; }
 .edit-copy-page-nav label { display: flex; align-items: center; gap: 6px; }
 .edit-copy-page-nav input { width: 72px; text-align: center; }
@@ -4041,6 +4045,7 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   .edit-copy-backdrop { padding: 0; }
   .edit-copy-workspace { width: 100%; max-height: 100dvh; min-height: 100dvh; border: 0; border-radius: 0; padding: 12px; }
   .edit-copy-workspace button { min-height: 44px; }
+  .edit-copy-mode button { min-width: 72px; }
   .edit-copy-target-list { max-height: 34dvh; }
   .edit-copy-preview-images img { max-height: 220px; }
 }

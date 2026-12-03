@@ -36,8 +36,9 @@ tapes that show their addends, and link a figure to the page that supports it.
   Linux, or tap **Find**. Search for an amount or a phrase on one printed row.
   Select a result to highlight its exact position. Turn on OCR to include
   scanned PDFs and imported receipt photos. Search works with agent access turned off.
-- **Edit a copy.** Choose a saved PDF, select one native text run by its
-  position and printed row, and preview the change before saving a new PDF.
+- **Edit a copy.** Choose a saved PDF, select a printed text run or a single
+  image by its position, and preview the change before saving a new PDF.
+  Replacing one use of an image preserves other uses of that image.
   The open binder and source file stay intact. When the changed page supports
   a tape, the edited binder flags its source links for review and keeps its
   outstanding exceptions open.

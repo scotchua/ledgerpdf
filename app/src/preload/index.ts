@@ -2,7 +2,8 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { StampLibrary } from '../shared/stamp-library'
 import type { GraphicAsset } from '../shared/graphic-stamps'
 import type { BinderFindBatchRequest, BinderFindBatchResult } from '../shared/binder-find'
-import type { EditCopyTargets, EditCopyEdit, EditCopyPreview, EditCopySaved } from '../shared/edit-copy'
+import type { EditCopyTargets, EditCopyEdit, EditCopyPreview, EditCopySaved,
+  ImageCopyEdit, ImageCopyPreview, ImageCopyReplacement, ImageCopyTargets } from '../shared/edit-copy'
 import type { CompareSide, CompareSelection, ComparePageRequest, ComparePageResult } from '../shared/compare-pages'
 
 /**
@@ -52,6 +53,14 @@ const api = {
     ipcRenderer.invoke('editCopy:save', sourceId, request, previewId),
   editCopyRestore: (sourceId: string, expectedSha256: string): Promise<EditCopySaved | null> =>
     ipcRenderer.invoke('editCopy:restore', sourceId, expectedSha256),
+  imageCopyChoose: (sourceId: string): Promise<ImageCopyReplacement | null> =>
+    ipcRenderer.invoke('imageCopy:choose', sourceId),
+  imageCopyTargets: (sourceId: string, pageIndex: number, expectedSha256?: string, targetOffset?: number): Promise<ImageCopyTargets> =>
+    ipcRenderer.invoke('imageCopy:targets', sourceId, pageIndex, expectedSha256, targetOffset),
+  imageCopyPreview: (sourceId: string, request: ImageCopyEdit): Promise<ImageCopyPreview> =>
+    ipcRenderer.invoke('imageCopy:preview', sourceId, request),
+  imageCopySave: (sourceId: string, request: ImageCopyEdit, previewId: string): Promise<EditCopySaved | null> =>
+    ipcRenderer.invoke('imageCopy:save', sourceId, request, previewId),
 
   chooseBinderOutput: (suggested: string): Promise<string | null> =>
     ipcRenderer.invoke('dialog:saveBinderAs', suggested),

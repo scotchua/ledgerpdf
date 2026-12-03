@@ -1,6 +1,6 @@
 /** Private staging and exclusive publication for file-scoped MCP edits. */
 import { createHash } from 'node:crypto'
-import { chmodSync, closeSync, lstatSync, linkSync, mkdtempSync, openSync,
+import { chmodSync, closeSync, constants, fstatSync, lstatSync, linkSync, mkdtempSync, openSync,
   readFileSync, readSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { connect } from 'node:net'
 import path from 'node:path'
@@ -14,16 +14,24 @@ const identity = (file: string): Identity => {
 const sameIdentity = (left: Identity, right: Identity): boolean =>
   left.dev === right.dev && left.ino === right.ino
 
-export function sha256FileSync(file: string): string {
+export function sha256FileSync(file: string, maxBytes = 128 * 1024 * 1024): string {
   const hash = createHash('sha256')
-  const handle = openSync(file, 'r')
+  const handle = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0))
   const buffer = Buffer.allocUnsafe(1024 * 1024)
   try {
+    const stat = fstatSync(handle)
+    if (!stat.isFile() || stat.size > maxBytes) throw new Error('Selected file exceeds the supported size or is not a regular file.')
+    let consumed = 0
     while (true) {
-      const size = readSync(handle, buffer, 0, buffer.length, null)
+      const size = readSync(handle, buffer, 0, Math.min(buffer.length, maxBytes + 1 - consumed), null)
       if (!size) break
+      consumed += size
+      if (consumed > maxBytes) throw new Error('Selected file grew beyond the supported size.')
       hash.update(buffer.subarray(0, size))
     }
+    const current = fstatSync(handle)
+    if (consumed !== stat.size || current.size !== stat.size || current.mtimeMs !== stat.mtimeMs)
+      throw new Error('The selected file changed while its revision was checked.')
   } finally {
     closeSync(handle)
   }

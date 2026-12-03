@@ -76,6 +76,15 @@ def handle(command: dict) -> dict:
     if cmd == "compare_pdf_pages":
         from .compare_pages import compare_pdf_pages
         return {"ok": True, "result": compare_pdf_pages(command)}
+    if cmd == "image_copy_targets":
+        from .image_copy import image_copy_targets
+        return {"ok": True, "result": image_copy_targets(command)}
+    if cmd == "image_copy_preview":
+        from .image_copy import image_copy_preview
+        return {"ok": True, "result": image_copy_preview(command)}
+    if cmd == "image_copy_apply":
+        from .image_copy import image_copy_apply
+        return {"ok": True, "result": image_copy_apply(command)}
     if cmd == "cells":
         # A spreadsheet as DATA. The rendered page loses which column a figure
         # sits in, which on a trial balance is the whole meaning.
