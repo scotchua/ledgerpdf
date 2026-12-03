@@ -172,6 +172,6 @@ def bookmark_sections(pdf: pikepdf.Pdf, source_sha256: str) -> dict:
             rows.append({"section_id": identity, "ordinal": ordinal,
                          "title": node.title, "first_page": first_page, "last_page": last_page})
         return {"bookmark_sections_status": "available", "bookmark_sections": rows}
-    except (_Ambiguous, pikepdf.PdfError, ValueError, IndexError, TypeError, KeyError, AttributeError,
-            OverflowError, RecursionError):
+    except (_Ambiguous, pikepdf.PdfError, pikepdf.DeletedObjectError, ValueError, IndexError,
+            TypeError, KeyError, AttributeError, OverflowError, RuntimeError):
         return {"bookmark_sections_status": "ambiguous"}

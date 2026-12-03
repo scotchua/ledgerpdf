@@ -81,22 +81,37 @@ def test_absent_outline_is_none(tmp_path):
 
 
 @pytest.mark.parametrize("action", [False, True])
-def test_integer_local_page_operand_never_establishes_a_section_boundary(tmp_path, action):
+@pytest.mark.parametrize("nested", [False, True])
+def test_integer_local_page_operand_never_establishes_a_section_boundary(tmp_path, action, nested):
     path = tmp_path / "integer-page.pdf"
     _source(path)
     _outline(path)
-    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
-        first = pdf.Root.Outlines.First
-        destination = Array([1, Name.Fit])
-        if action:
-            del first.Dest
-            first.A = pikepdf.Dictionary(S=Name.GoTo, D=destination)
-        else:
-            first.Dest = destination
-        pdf.save(path)
+    for valid in (True, False):
+        with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+            node = pdf.Root.Outlines.First.First if nested else pdf.Root.Outlines.First
+            index = 2 if nested else 1
+            destination = Array([pdf.pages[index].obj if valid else index, Name.Fit])
+            if action:
+                if Name.Dest in node:
+                    del node.Dest
+                node.A = pikepdf.Dictionary(S=Name.GoTo, D=destination)
+            else:
+                node.Dest = destination
+            pdf.save(path)
+        info = extract_info({"path": str(path)})
+        assert info["bookmark_sections_status"] == ("available" if valid else "ambiguous")
+        assert ("bookmark_sections" in info) == valid
+
+
+def test_manual_info_survives_optional_outline_read_failure(tmp_path, monkeypatch):
+    path = tmp_path / "outline-unavailable.pdf"
+    _source(path)
+    def unavailable(_pdf):
+        raise pikepdf.DeletedObjectError("outline object unavailable")
+    monkeypatch.setattr(discovery, "_read", unavailable)
     info = extract_info({"path": str(path)})
+    assert info["page_count"] == 6
     assert info["bookmark_sections_status"] == "ambiguous"
-    assert "bookmark_sections" not in info
 
 
 def test_ambiguous_top_level_order_same_page_midpage_and_displaced_child(tmp_path):
