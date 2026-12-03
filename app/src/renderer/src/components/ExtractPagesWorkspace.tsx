@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { parseExtractRange, type ExtractPlan, type ExtractPreview,
+import { bookmarkSectionIndices, EXTRACT_MAX_SELECTED_PAGES, parseExtractRange, type ExtractPlan, type ExtractPreview,
   type ExtractSelection, type ExtractSaved } from '../../../shared/extract-pages'
 import { cropMarginsSchema, type CropMargins, type CropPageInfo,
   type CropPagePlan, type CropPagePreview } from '../../../shared/crop-page'
@@ -28,6 +28,7 @@ export function ExtractPagesWorkspace({ initialMode = 'extract', onClose }:
   const [source, setSource] = useState<ExtractSelection | null>(null)
   const [mode, setMode] = useState<Mode>(initialMode)
   const [range, setRange] = useState('')
+  const [sectionId, setSectionId] = useState('')
   const [preview, setPreview] = useState<ExtractPreview | null>(null)
   const [cropPageIndex, setCropPageIndex] = useState(0)
   const [cropInfo, setCropInfo] = useState<CropPageInfo | null>(null)
@@ -48,11 +49,12 @@ export function ExtractPagesWorkspace({ initialMode = 'extract', onClose }:
 
   const parsed = useMemo(() => {
     if (!source) return { indices: [] as number[], error: '' }
-    try { return { indices: parseExtractRange(range, source.page_count), error: '' } }
+    try { return { indices: sectionId ? bookmarkSectionIndices(source, sectionId) : parseExtractRange(range, source.page_count), error: '' } }
     catch (cause) { return { indices: [] as number[], error: message(cause) } }
-  }, [range, source])
+  }, [range, source, sectionId])
+  const section = source?.bookmark_sections?.find(item => item.section_id === sectionId)
   const plan: ExtractPlan | null = source && parsed.indices.length
-    ? { source_sha256: source.source_sha256, page_indices: parsed.indices }
+    ? { source_sha256: source.source_sha256, page_indices: parsed.indices, ...(sectionId ? { section_id: sectionId } : {}) }
     : null
   const cropPlan = useMemo((): { plan: CropPagePlan | null; error: string } => {
     if (!source || !cropInfo) return { plan: null, error: '' }
@@ -133,6 +135,7 @@ export function ExtractPagesWorkspace({ initialMode = 'extract', onClose }:
       const selected = await window.wpt.extractPagesOpen(mode)
       if (run !== generation.current || !selected) return
       setSource(selected)
+      setSectionId('')
       setRange('1')
       setPreview(null)
       setCropInfo(null)
@@ -179,8 +182,17 @@ export function ExtractPagesWorkspace({ initialMode = 'extract', onClose }:
     setError('')
     setNotice('')
     if (source) {
-      try { await window.wpt.extractPagesInvalidate(source.sourceId) }
-      catch (cause) { if (run === generation.current) setError(message(cause)) }
+      // OCR inspection returns page labels but does not inspect the outline.
+      const needsOutline = next === 'extract' && !source.bookmark_sections_status
+      if (needsOutline) setChoosing(true)
+      try {
+        await window.wpt.extractPagesInvalidate(source.sourceId)
+        if (needsOutline && run === generation.current) {
+          const info = await window.wpt.extractPagesInfo(source.sourceId)
+          if (run === generation.current) setSource({ ...source, ...info })
+        }
+      } catch (cause) { if (run === generation.current) setError(message(cause)) }
+      finally { if (needsOutline && run === generation.current) setChoosing(false) }
       if (run === generation.current && next === 'crop') void inspectCropPage(source, cropPageIndex)
     }
   }
@@ -233,6 +245,7 @@ export function ExtractPagesWorkspace({ initialMode = 'extract', onClose }:
       const result = await window.wpt.extractPagesPreview(source.sourceId, plan)
       if (run !== generation.current) return
       if (result.source_sha256 !== plan.source_sha256 ||
+          result.page_indices.length !== plan.page_indices.length ||
           result.page_indices.some((index, position) => index !== plan.page_indices[position]))
         throw new Error('The extraction preview no longer matches this page order.')
       setPreview(result)
@@ -335,12 +348,30 @@ export function ExtractPagesWorkspace({ initialMode = 'extract', onClose }:
           disabled={choosing || previewing || readingCrop || saving}>{source ? 'Choose another PDF…' : 'Choose a PDF…'}</button>
           <strong>{source?.name ?? 'Select an ordinary saved PDF.'}</strong></div>
         {source && mode === 'extract' && <>
-          <label className="extract-pages-range">Physical pages in output order
+          {source.bookmark_sections_status === 'available' && <label className="extract-pages-crop-page">
+            Bookmark section
+            <select aria-label="Bookmark section" value={sectionId} disabled={choosing || previewing || saving}
+              onChange={event => { invalidate(); setSectionId(event.target.value) }}>
+              <option value="">Enter physical pages manually</option>
+              {source.bookmark_sections?.map(item => {
+                const tooLong = item.last_page - item.first_page + 1 > EXTRACT_MAX_SELECTED_PAGES
+                return <option key={item.section_id} value={item.section_id} disabled={tooLong} dir="auto">
+                  {item.ordinal}. {item.title} · pages {item.first_page}–{item.last_page}{tooLong ? ' · exceeds 100 pages' : ''}
+                </option>
+              })}
+            </select>
+          </label>}
+          {source.bookmark_sections_status === 'ambiguous' && <p>Bookmark destinations do not establish complete sections. Enter the physical pages to extract.</p>}
+          {!!section && <p>Section {section.ordinal} · <bdi>{section.title}</bdi> · physical pages {section.first_page}–{section.last_page}.
+            {section.last_page === source.page_count && ' This final section includes all pages through the end of the PDF.'}
+            {section.ordinal === 1 && section.first_page > 1 && ` The ${section.first_page - 1} preceding page(s) are excluded.`}
+          </p>}
+          {!section && <label className="extract-pages-range">Physical pages in output order
             <input type="text" aria-label="Physical pages in output order" value={range}
               placeholder="3, 1-2" disabled={choosing || previewing || saving}
               onChange={event => { invalidate(); setRange(event.target.value) }} />
             <small>Use commas and ascending ranges. “3, 1-2” makes output pages 3, 1, then 2.</small>
-          </label>
+          </label>}
           {parsed.error && <p className="extract-pages-input-error" role="status">{parsed.error}</p>}
           {plan && <section className="extract-pages-list" aria-label="Selected pages in output order">
             <h3>{plan.page_indices.length} page{plan.page_indices.length === 1 ? '' : 's'} in the new PDF</h3>
@@ -354,6 +385,7 @@ export function ExtractPagesWorkspace({ initialMode = 'extract', onClose }:
           {preview && <section ref={previewRegion} className="extract-pages-preview" role="region"
             aria-label="Extraction preview" tabIndex={-1}>
             <h3>Review before saving</h3>
+            {section && <p>Section {section.ordinal} · <bdi>{section.title}</bdi> · physical pages {section.first_page}–{section.last_page} of {source.page_count}.</p>}
             <p>{preview.page_indices.length} pages will be copied in the order shown above.</p>
             <p>{preview.omitted_bookmarks} bookmark{preview.omitted_bookmarks === 1 ? '' : 's'} and {preview.omitted_links} link{preview.omitted_links === 1 ? '' : 's'} will be omitted from the new PDF.</p>
             <div className="extract-pages-actions"><button className="extract-pages-primary" type="button"

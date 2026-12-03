@@ -113,6 +113,22 @@ try {
   assert.equal('privatePath' in selected, false, 'native source path escaped to renderer')
   id = selected.sourceId
   const one = { source_sha256: sha, page_indices: [1] }
+  const sections = [
+    { section_id: 'b'.repeat(64), title: 'Receipts', ordinal: 1, first_page: 1, last_page: 1 },
+    { section_id: 'c'.repeat(64), title: 'Receipts', ordinal: 2, first_page: 2, last_page: 3 }
+  ]
+  info.bookmark_sections = sections
+  info.bookmark_sections_status = 'available'
+  assert.equal(shared.extractInfoSchema.parse({ ...info,
+    bookmark_sections: [sections[0], { ...sections[1], first_page: 1 }] }).bookmark_sections_status, 'ambiguous')
+  id = await choose()
+  const sectionPlan = { source_sha256: sha, page_indices: [1, 2], section_id: sections[1].section_id }
+  const sectionPreview = await call('preview', id, sectionPlan)
+  assert.deepEqual(sectionPreview.labels, ['Schedule B', 'iii'])
+  await assert.rejects(call('preview', id, { ...sectionPlan, page_indices: [2] }), /do not match/)
+  await assert.rejects(call('preview', id, { ...sectionPlan, section_id: 'f'.repeat(64) }), /current PDF/)
+  await assert.rejects(call('save', id, { ...sectionPlan, section_id: undefined }, sectionPreview.preview_id),
+    /exact page order/, 'a manual plan reused a section-specific preview')
   const onePreview = await call('preview', id, one)
   assert.deepEqual(onePreview.labels, ['Schedule B'])
   assert.equal('privatePath' in onePreview, false)

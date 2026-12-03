@@ -12,6 +12,7 @@ from pikepdf import Array, Dictionary, Name, Stream
 import pypdfium2 as pdfium
 
 from .edit_copy_io import publish_new_pdf
+from .extract_bookmark_sections import bookmark_sections
 from .extract_navigation import navigation_matches, read_navigation, write_navigation
 from .extract_resources import RESOURCE_TYPES, audit_resources, remove_private_resource_metadata
 from .ocr_provenance import PAGE_MARKER, saved_ocr_backend
@@ -167,7 +168,8 @@ def extract_info(command):
     data, digest = _snapshot(command.get("path"))
     with _inspect(), _open(data) as pdf:
         labels = _preflight(pdf)
-        return {"source_sha256": digest, "page_count": len(labels), "labels": labels}
+        return {"source_sha256": digest, "page_count": len(labels), "labels": labels,
+                **bookmark_sections(pdf, digest)}
 
 
 def _assemble(pdf, indices, labels):
@@ -240,7 +242,24 @@ def extract_selection(command, *, apply):
         all_labels = _preflight(pdf)
         indices = _selection(command, len(all_labels))
         labels = [all_labels[i] for i in indices]
-        token = sha256(json.dumps(["extract-v1", digest, indices], separators=(",", ":")).encode()).hexdigest()
+        token_parts = ["extract-v1", digest, indices]
+        if "section_id" in command:
+            section_id = command["section_id"]
+            if (not isinstance(section_id, str) or len(section_id) != 64
+                    or any(char not in "0123456789abcdef" for char in section_id)):
+                raise ExtractRefusal("EXTRACT_SOURCE_CHANGED", "Inspect the current bookmark section again.")
+            discovery = bookmark_sections(pdf, digest)
+            selected = next((item for item in discovery.get("bookmark_sections", [])
+                             if item["section_id"] == section_id), None)
+            if discovery["bookmark_sections_status"] != "available" or selected is None:
+                raise ExtractRefusal("EXTRACT_SOURCE_CHANGED", "The bookmark section changed. Inspect it again.")
+            first, last = selected["first_page"], selected["last_page"]
+            if last - first + 1 > MAX_SELECTION or indices != list(range(first - 1, last)):
+                raise ExtractRefusal("EXTRACT_INVALID_PAGES", "Select the exact eligible bookmark section pages.")
+            token_parts.append(section_id)
+        # Keep the original three-element digest for manual selections, including
+        # when an outline cannot establish reliable section boundaries.
+        token = sha256(json.dumps(token_parts, separators=(",", ":")).encode()).hexdigest()
         if apply and token != command.get("preview_id"):
             raise ExtractRefusal("EXTRACT_SOURCE_CHANGED", "Preview this exact page selection before saving.")
         signatures = [_signature(pdf.pages[i]) for i in indices]

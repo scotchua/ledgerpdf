@@ -17,18 +17,22 @@ def digest(file):
     return sha256(file.read_bytes()).hexdigest()
 
 
-def make_fixture(root):
+def make_fixture(root, *, sections=False):
     code = '''
 import sys,os,pikepdf
 from reportlab.pdfgen.canvas import Canvas
-source,binder = sys.argv[1:3]
+source,binder,mode = sys.argv[1:4]
 c = Canvas(source, pagesize=(612,792), pageCompression=0)
-for letter in 'ABC':
+for letter in ('ABCDE' if mode == 'sections' else 'ABC'):
     c.setFont('Helvetica',20)
     c.drawString(72,720,'ORIGINAL PAGE '+letter)
     c.drawString(72,675,'Example link '+letter)
     c.bookmarkPage('page-'+letter)
-    c.addOutlineEntry('Section '+letter,'page-'+letter,level=0)
+    if mode != 'sections':
+        c.addOutlineEntry('Section '+letter,'page-'+letter,level=0)
+    elif letter != 'A':
+        c.addOutlineEntry('Receipts' if letter in 'BD' else 'Detail', 'page-'+letter,
+                          level=0 if letter in 'BD' else 1)
     c.linkURL('https://example.com/'+letter, rect=(72,665,260,695), relative=0)
     c.showPage()
 c.save()
@@ -45,7 +49,7 @@ b.save()
 '''
     source = root / 'ordinary-pages.pdf'
     binder = root / 'open-binder.pdf'
-    result = subprocess.run([str(PYTHON), '-c', code, str(source), str(binder)],
+    result = subprocess.run([str(PYTHON), '-c', code, str(source), str(binder), 'sections' if sections else 'manual'],
         capture_output=True, text=True, cwd=ENGINE, timeout=30)
     assert result.returncode == 0, result.stderr or result.stdout
     return source, binder
@@ -138,6 +142,47 @@ def check_stale(page, source, output):
     panel.wait_for(state='hidden')
 
 
+def check_section(page, source, binder, output, touch):
+    before = digest(source), digest(binder)
+    cdp = page.context.new_cdp_session(page)
+    if touch:
+        cdp.send('Emulation.setTouchEmulationEnabled', {'enabled': True, 'maxTouchPoints': 1})
+    def press(button):
+        if not touch:
+            button.click()
+            return
+        button.scroll_into_view_if_needed()
+        box = button.bounding_box()
+        assert box and box['height'] >= 44, box
+        point = {'x': box['x'] + box['width']/2, 'y': box['y'] + box['height']/2, 'id': 1}
+        cdp.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [point]})
+        cdp.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
+    panel = open_workspace(page, touch)
+    choose = panel.get_by_role('combobox', name='Bookmark section')
+    assert choose.locator('option').all_text_contents()[1:] == [
+        '1. Receipts · pages 2–3', '2. Receipts · pages 4–5']
+    choose.select_option(index=1)
+    assert 'preceding page' in panel.inner_text()
+    go = panel.get_by_role('button', name='Preview extracted pages')
+    press(go)
+    preview = panel.get_by_role('region', name='Extraction preview')
+    preview.wait_for(timeout=30000)
+    assert 'physical pages 2–3 of 5' in preview.inner_text()
+    choose.select_option(index=2)
+    assert not preview.count(), 'a new section retained the previous preview'
+    assert 'through the end of the PDF' in panel.inner_text()
+    assert 'Physical page 4' in panel.locator('.extract-pages-list li').first.inner_text()
+    press(go)
+    preview.wait_for(timeout=30000)
+    assert 'physical pages 4–5 of 5' in preview.inner_text()
+    press(preview.get_by_role('button', name='Save extracted PDF…'))
+    panel.get_by_text('Extracted PDF saved').wait_for(timeout=30000)
+    texts = page_texts(output)
+    assert len(texts) == 2 and 'ORIGINAL PAGE D' in texts[0] and 'ORIGINAL PAGE E' in texts[1]
+    assert (digest(source), digest(binder)) == before
+    cdp.detach()
+
+
 def main():
     with hidden_test_directory('wpt-extract-pages-') as root:
         source, binder = make_fixture(root)
@@ -158,6 +203,16 @@ def main():
             'WPT_DEV_EXTRACT_SAVE': str(root / 'stale-refused.pdf')
         }) as page:
             check_stale(page, stale, root / 'stale-refused.pdf')
+        section_dir = root / 'sections'
+        section_dir.mkdir()
+        source, binder = make_fixture(section_dir, sections=True)
+        for touch in (False, True):
+            output = section_dir / ('touch.pdf' if touch else 'desktop.pdf')
+            with hidden_electron(APP, None, section_dir / (output.stem + '-profile'), {
+                'WPT_DEV_OPEN': str(binder), 'WPT_DEV_EXTRACT_SOURCE': str(source),
+                'WPT_DEV_EXTRACT_SAVE': str(output)
+            }) as page:
+                check_section(page, source, binder, output, touch)
     print(f'PASS extract pages desktop/touch/ordered preview/stale source; screenshots {SHOTS}')
 
 
