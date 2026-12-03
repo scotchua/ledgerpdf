@@ -43,6 +43,7 @@ import { SaveMenu } from './components/SaveMenu'
 import { AgentAccessPanel } from './components/AgentAccessPanel'
 import { PageView } from './components/PageView'
 import { ThumbnailRail } from './components/ThumbnailRail'
+import { previewFindTapeComparison, saveFindTapeComparison, type FindTapeComparisonPreview } from './find-tape-comparison'
 import { MARK_COLOR } from './components/MarkLayer'
 import { forgetDoc } from './pdf'
 import { followUpFootingException } from './footing-exceptions'
@@ -286,6 +287,11 @@ export default function App(): React.JSX.Element {
   const [findChecking, setFindChecking] = useState(false)
   const [findSelectedKey, setFindSelectedKey] = useState<string | null>(null)
   const [findTapeId, setFindTapeId] = useState('')
+  const [findComparison, setFindComparison] = useState<{
+    baseline: Session; revision: number; context: string; hitKey: string; tapeId: string
+    source: TapeSource; result: FindTapeComparisonPreview
+  } | null>(null)
+  const [findCheckedTape, setFindCheckedTape] = useState<string | null>(null)
   const [findTapeNotice, setFindTapeNotice] = useState<string | {
     message: string; tape: string; line: number; source: TapeSource
   }>('')
@@ -300,6 +306,8 @@ export default function App(): React.JSX.Element {
     // Navigation is an explicit choice. An older single-page validation must
     // never arrive later and replace its page or selected figure.
     findValidationSeq.current += 1
+    setFindComparison(null)
+    setFindCheckedTape(null)
     setFindChecking(false)
     setFindSelectedKey(null)
     setFindHighlight(null)
@@ -1026,6 +1034,8 @@ export default function App(): React.JSX.Element {
 
   const closeFind = useCallback(() => {
     findValidationSeq.current += 1
+    setFindComparison(null)
+    setFindCheckedTape(null)
     setFindOpen(false)
     setFindHighlight(null)
     setFindSelectedKey(null)
@@ -1040,6 +1050,10 @@ export default function App(): React.JSX.Element {
 
   const changeFindQuery = useCallback((value: string) => {
     findValidationSeq.current += 1
+    setFindComparison(null)
+    setFindCheckedTape(null)
+    setFindChecking(false)
+    setFindTapeNotice('')
     setFindQuery(value)
     setFindInvalidated(false)
     setFindHighlight(null)
@@ -1048,6 +1062,10 @@ export default function App(): React.JSX.Element {
 
   const changeFindOcr = useCallback((value: boolean) => {
     findValidationSeq.current += 1
+    setFindComparison(null)
+    setFindCheckedTape(null)
+    setFindChecking(false)
+    setFindTapeNotice('')
     setFindOcr(value)
     setFindInvalidated(false)
     setFindHighlight(null)
@@ -1062,6 +1080,8 @@ export default function App(): React.JSX.Element {
     const request = ++findValidationSeq.current
     const context = findContextKey
     setFindTapeNotice('')
+    setFindComparison(null)
+    setFindCheckedTape(null)
     setFindSelectedKey(null)
     setFindHighlight(null)
     setFindChecking(true)
@@ -1142,6 +1162,68 @@ export default function App(): React.JSX.Element {
       if (current()) setFindTapeNotice(error instanceof Error ? error.message : 'The selected figure could not be verified.')
     } finally {
       if (current()) setFindChecking(false)
+    }
+  }
+
+  const currentComparison = findComparison && displayedFindHighlight &&
+    findComparison.baseline === session && findComparison.revision === liveRevision.current &&
+    findComparison.tapeId === findTapeId && findComparison.context === findContextKey &&
+    findComparison.hitKey === binderFindHitKey(displayedFindHighlight) ? findComparison : null
+
+  const compareFindFigure = async (save: boolean): Promise<void> => {
+    const hit = displayedFindHighlight
+    const page = hit && session.pages.find(item => item.id === hit.pageId)
+    const tape = session.tapes?.find(item => item.id === findTapeId)
+    if (findChecking || !hit || hit.source !== 'native' || !page || !tape?.entries.length || tape.footing ||
+        (save && !currentComparison)) return
+    const origin = tapeSourceIdentity(session, page)
+    if (!origin.fingerprint) return
+    const source: TapeSource = currentComparison?.source ?? { page: page.id, fingerprint: origin.fingerprint,
+      sourceIndex: origin.sourceIndex, text: hit.text, rect: hit.rect, context: hit.row }
+    const request = ++findValidationSeq.current
+    const revision = liveRevision.current
+    const doc = liveDocumentId.current
+    const current = (): boolean => findValidationSeq.current === request && latestFindContext.current === findContextKey &&
+      liveDocumentId.current === doc && liveRevision.current === revision && liveRefs.current.session === session
+    const deps = { pageWords: window.wpt.pageWords, isCurrent: current }
+    let saved = false
+    setFindChecking(true)
+    setFindTapeNotice('')
+    setFindCheckedTape(null)
+    try {
+      if (!save) {
+        const checked = await previewFindTapeComparison(session, tape.id, source, deps)
+        if (!current()) return
+        if ('error' in checked) throw new Error(checked.error)
+        setFindComparison({ baseline: session, revision, context: findContextKey, hitKey: binderFindHitKey(hit),
+          tapeId: tape.id, source, result: checked.preview })
+        return
+      }
+      const checked = await saveFindTapeComparison(session, tape.id, source, deps)
+      if (!current()) return
+      if ('error' in checked) throw new Error(checked.error)
+      if (JSON.stringify(checked.preview) !== JSON.stringify(currentComparison!.result))
+        throw new Error('The figures changed. Preview the comparison again.')
+      flushSync(() => applyWith(previous => previous === session && current() ? checked.session : previous))
+      if (liveRefs.current.session !== checked.session) throw new Error('The binder changed before the comparison was saved.')
+      saved = true
+      setFindComparison(null)
+      setFindCheckedTape(tape.id)
+      setFindTapeNotice(checked.preview.varianceCents === 0 ? 'Comparison saved. The figures match.' :
+        'Comparison saved. The difference is open in the Review Center.')
+    } catch (error) {
+      if (request === findValidationSeq.current) {
+        setFindComparison(null)
+        setFindTapeNotice(error instanceof Error ? error.message : 'The printed figures could not be checked.')
+      }
+    } finally {
+      if (request === findValidationSeq.current) {
+        setFindChecking(false)
+        if (!saved && !current()) {
+          setFindComparison(null)
+          setFindTapeNotice('The binder changed. Preview the comparison again.')
+        }
+      }
     }
   }
 
@@ -3850,7 +3932,16 @@ export default function App(): React.JSX.Element {
         selectedFigure={displayedFindHighlight}
         focusSeq={findFocusSeq} onQuery={changeFindQuery} onOcr={changeFindOcr}
         tapeId={findTapeId} tapeNotice={findTapeMessage}
-        onTape={(id) => { setFindTapeId(id); setFindTapeNotice('') }}
+        comparison={currentComparison?.result ?? null} comparisonStale={!!findComparison && !currentComparison}
+        checkedTape={findCheckedTape && session.tapes?.some(t => t.id === findCheckedTape && t.footing) ? findCheckedTape : null}
+        onCompare={(save) => { void compareFindFigure(save) }}
+        onCancelComparison={() => { findValidationSeq.current++; setFindComparison(null); setFindChecking(false) }}
+        onOpenCheckedTape={(id) => {
+          const tape = session.tapes?.find(item => item.id === id)
+          if (tape) { closeFind(); setCurrentId(tape.page); setSelected(new Set([tape.page])); activateTape(id) }
+        }}
+        onTape={(id) => { findValidationSeq.current++; setFindComparison(null); setFindCheckedTape(null)
+          setFindChecking(false); setFindTapeId(id); setFindTapeNotice('') }}
         onAddFigure={() => void addFindFigure()}
         onSelect={(hit) => void activateFindHit(hit)} onStep={stepFindHit} onStop={stopFind} onClose={closeFind} />}
 

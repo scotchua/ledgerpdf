@@ -608,14 +608,21 @@ export type TapeSource = z.infer<typeof tapeSourceSchema>
 /** Search rounds rotated bounds to five decimals. Keep distinct printed rows separate. */
 export function samePrintedOccurrence(first: TapeSource | undefined, second: TapeSource): boolean {
   if (!first || first.sourceIndex !== second.sourceIndex || first.fingerprint !== second.fingerprint) return false
-  const matches = (box: number[]) => box.every((edge, i) => Math.abs(edge - second.rect[i]) < 0.00001)
-  if (matches(first.rect)) return true
-  if (first.page === second.page || first.text !== second.text) return false
-  // The same physical source page can be imported twice with different
-  // rotations. A saved binder may already have baked one turn into its PDF.
+  const matches = (box: number[], tolerance: number) =>
+    box.every((edge, i) => Math.abs(edge - second.rect[i]) < tolerance)
+  // Within one binder page, direct source identity stays strict even if a
+  // second text object happens to occupy the same visual rectangle.
+  if (first.page === second.page) return matches(first.rect, 0.00001)
+  if (first.text !== second.text) return false
+  // The same original source page can be imported as another binder page at
+  // any quarter-turn, including no turn. Five-decimal bounds on each copy can
+  // differ slightly beyond 1e-5 after transforms and independent rounding.
+  // 2e-5 is about 0.012 pt on Letter paper, far below a separate printed row.
   const [x0, y0, x1, y1] = first.rect
-  return matches([1 - y1, x0, 1 - y0, x1]) || matches([1 - x1, 1 - y1, 1 - x0, 1 - y0]) ||
-    matches([y0, 1 - x1, y1, 1 - x0])
+  return matches(first.rect, 0.00002) ||
+    matches([1 - y1, x0, 1 - y0, x1], 0.00002) ||
+    matches([1 - x1, 1 - y1, 1 - x0, 1 - y0], 0.00002) ||
+    matches([y0, 1 - x1, y1, 1 - x0], 0.00002)
 }
 
 export function tapeSourceIdentity(session: Session, page: BinderPage) {
@@ -2299,7 +2306,8 @@ export function compareTapeToStated(session: Session, tapeId: string, expectedTo
     used.add(key)
   }
   const expected = parseMoney(expectedTotal)
-  const sum = Math.round(tapeTotal(tape.entries) * 100)
+  const running = tapeRunningCents(tape.entries)
+  const sum = running[running.length - 1]
   if (!expected || !Number.isSafeInteger(expected.cents) || !Number.isSafeInteger(sum) ||
     !Number.isSafeInteger(sum - expected.cents)) return { error: 'Enter a stated total within the supported whole-cent range.' }
   if (statedSource) {

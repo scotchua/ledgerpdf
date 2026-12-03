@@ -135,6 +135,7 @@ import {
   statusDefs,
   statusOf,
   tapeTotal,
+  tapeRunningCents,
   tapeSize,
   tapeSourceIdentity,
   tapeSourceAvailable,
@@ -4238,11 +4239,11 @@ registerTool(
   {
     title: 'Foot a column and check its total',
     description:
-      "Add a column of figures and compare it with a stated total. `statedSource` selects one verified printed occurrence, distinct from every addend; `expectedTotal` must match it. Omit `statedSource` for an explicitly manual stated amount. The tape shows every addend, and a linked stated total prints its own clickable row when numeric variance is included. Arithmetic is exact integer cents; never do it yourself. A discrepancy remains an open finding until explicitly resolved, even if the page is later reviewed or its source removed.",
+      "Add a column of figures and compare it with a stated total. A one-figure comparison requires one verified `sources` occurrence, a distinct verified `statedSource` occurrence, and zero tolerance; two or more addends retain the manual and tolerance options. `expectedTotal` must match a chosen stated source. The tape shows every addend, and a linked stated total prints its own clickable row when numeric variance is included. Arithmetic is exact integer cents; never do it yourself. A discrepancy remains an open finding until explicitly resolved, even if the page is later reviewed or its source removed.",
     inputSchema: {
       pageId: z.string(),
       label: z.string().describe('What is being footed, e.g. "Total expenses"'),
-      amounts: z.array(z.string()).min(2).describe('The column, as the figures appear'),
+      amounts: z.array(z.string()).min(1).describe('The column, as the figures appear. One figure requires both a verified addend source and a distinct verified stated source.'),
       sources: z.array(z.object({
         pageId: z.string(), hitId: z.string().regex(/^[a-f0-9]{64}$/),
         context: z.string().optional().describe('Unique row label for a repeated figure')
@@ -4255,7 +4256,7 @@ registerTool(
       expectedTotal: z.string().describe('The stated total on the page'),
       nx: z.number().min(0).max(1).describe('Center of the tape; leave clear space around it for the footing stamp'),
       ny: z.number().min(0).max(1),
-      toleranceCents: z.number().int().nonnegative().optional()
+      toleranceCents: z.number().int().nonnegative().optional().describe('Allowed difference in cents for multi-line footing. One-figure comparisons require zero tolerance.')
     }
   },
   async ({ pageId, label, amounts, expectedTotal, nx, ny, toleranceCents, sources, statedSource, requestId }) => {
@@ -4265,8 +4266,34 @@ registerTool(
     const stated = read.cents[read.cents.length - 1]
     const parts = read.cents.slice(0, -1)
     const addendSources = sources?.length ? sources : undefined
+    if (parts.length === 1 && (!addendSources || !statedSource)) {
+      return fail('A one-figure footing requires one verified addend occurrence and a distinct verified stated-total occurrence.')
+    }
+    if (parts.length === 1 && (toleranceCents ?? 0) !== 0) {
+      return fail('A one-figure comparison requires zero tolerance; record its exact signed difference.')
+    }
     if (addendSources && addendSources.length !== parts.length) {
       return fail('Choose one source occurrence for each addend, or omit addend sources for manual entries.')
+    }
+    // A safe final total can still pass through an unsafe running subtotal.
+    // Check every visible tape step and confirm cents survive the historical
+    // Number-valued tape entry representation before any source reads or mark.
+    let sum = 0
+    const running: number[] = []
+    for (const cents of parts) {
+      if (!Number.isSafeInteger(cents)) return fail('The footing exceeds the supported whole-cent range.')
+      sum += cents
+      if (!Number.isSafeInteger(sum)) return fail('The footing exceeds the supported whole-cent range.')
+      running.push(sum)
+    }
+    const diff = sum - stated
+    if (!Number.isSafeInteger(stated) || !Number.isSafeInteger(diff)) {
+      return fail('The footing exceeds the supported whole-cent range.')
+    }
+    const tapeEntries = parts.map((cents) => toTapeEntry(cents / 100))
+    if (tapeRunningCents(tapeEntries).some((cents, index) =>
+      !Number.isSafeInteger(cents) || cents !== running[index])) {
+      return fail('A figure cannot be represented exactly as whole cents on the saved tape.')
     }
     const requestParts = [pageId, label, amounts, expectedTotal, nx, ny, toleranceCents ?? 0, addendSources]
     // Historical manual request IDs retain their exact v12 digest. The new
@@ -4301,12 +4328,9 @@ registerTool(
       if (now && now.footing?.requestDigest === requestDigest) return text(`Already applied. Tape ${now.id}.`)
       return fail('The binder changed during evidence verification. Retry the footing.')
     }
-    const sum = parts.reduce((t, c) => t + c, 0)
-    const diff = sum - stated
-    if (![...parts, sum, stated, diff].every(Number.isSafeInteger)) return fail('The footing exceeds the supported whole-cent range.')
     const foots = Math.abs(diff) <= (toleranceCents ?? 0)
     const tapeDraft = { page: pageId, nx, ny,
-      entries: parts.map((c, i) => ({ ...toTapeEntry(c / 100), ...(bound[i] ? { source: bound[i] } : {}) })),
+      entries: tapeEntries.map((entry, i) => ({ ...entry, ...(bound[i] ? { source: bound[i] } : {}) })),
       title: label.slice(0, 28), footing: { expectedCents: stated, toleranceCents: toleranceCents ?? 0,
         ...(boundStated ? { statedSource: boundStated } : {}),
         ...(requestId ? { requestId, requestDigest } : {}) } }

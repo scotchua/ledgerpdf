@@ -2,6 +2,7 @@
 from hashlib import sha256
 import json
 from pathlib import Path
+from playwright.sync_api import expect
 import shutil
 import subprocess
 
@@ -18,6 +19,8 @@ def fixture(directory):
     from reportlab.pdfgen.canvas import Canvas
     pdf = Canvas(str(source), pagesize=(612, 792), invariant=1)
     pdf.drawString(60, 650, "Tape cover")
+    pdf.drawString(60, 580, "Supporting balance")
+    pdf.drawRightString(460, 580, "1,000.00")
     pdf.showPage()
     for name, y in [("Prior year", 650), ("Current year", 480)]:
         pdf.drawString(64, y, name)
@@ -50,7 +53,7 @@ try {
     return source, working
 
 
-def test_ui(page, *, touch):
+def test_ui(page, *, touch, from_find=False):
     page.locator(".tape").first.wait_for(timeout=30000)
     cdp = page.context.new_cdp_session(page)
     if touch:
@@ -59,6 +62,7 @@ def test_ui(page, *, touch):
         cdp.send("Emulation.setEmulatedMedia", {"features": [{"name": "pointer", "value": "coarse"}]})
 
     def select(node, *, touch_target=True):
+        expect(node).to_be_enabled(timeout=30000)
         node.scroll_into_view_if_needed()
         if touch:
             box = node.bounding_box()
@@ -71,6 +75,70 @@ def test_ui(page, *, touch):
 
     select(page.locator(".tape").first, touch_target=False)
     pad = page.locator(".keypad")
+    if from_find:
+        select(pad.get_by_title("Link this line to a printed figure"), touch_target=False)
+        select(pad.locator(".kp-source-list button").filter(has_text="Supporting balance"))
+        pad.get_by_title("Jump to printed figure").wait_for()
+        select(pad.get_by_title("Close (the tape stays)"), touch_target=False)
+        select(page.locator(".touch-find-trigger" if touch else ".binder-find-trigger"))
+        panel = page.get_by_role("search", name="Find in binder")
+        query = panel.get_by_role("searchbox")
+        query.fill("750.00")
+        current = panel.locator(".binder-find-result").filter(has_text="Current year")
+        current.wait_for(timeout=30000)
+        prior = panel.locator(".binder-find-result").filter(has_text="Prior year")
+        assert prior.count() == 1
+        select(prior)
+        expect(prior).to_have_attribute("aria-current", "true", timeout=30000)
+        panel.get_by_role("combobox", name="Destination tape").select_option(index=1)
+        preview = panel.get_by_role("button", name="Compare tape to this figure…")
+        select(preview)
+        region = panel.get_by_role("region", name="Printed figure comparison")
+        region.get_by_text("Prior year", exact=False).wait_for()
+        select(region.get_by_role("button", name="Cancel comparison"))
+        assert not region.count()
+        select(current)
+        expect(current).to_have_attribute("aria-current", "true", timeout=30000)
+        select(preview)
+        region.get_by_text("Current year", exact=False).wait_for()
+        assert region.locator("dd").all_text_contents() == ["1000.00", "750.00", "+250.00"]
+        assert "All tape lines have verified PDF sources" in region.inner_text()
+        select(region.locator("summary"))
+        assert "Supporting balance" in region.locator("li").inner_text()
+        select(region.get_by_role("button", name="Save comparison"))
+        recorded = panel.get_by_role("button", name="Open checked tape")
+        recorded.wait_for()
+        assert not region.count()
+        select(recorded)
+        pad.get_by_role("button", name="View stated source").wait_for()
+    else:
+        keypad_comparison(pad, select)
+
+    saved = pad.get_by_role("button", name="View stated source")
+    saved.wait_for()
+    assert "+250.00" in pad.locator(".kp-footing-diff").inner_text()
+    select(saved)
+    mark = page.locator(".source-highlight")
+    mark.wait_for()
+    assert page.locator(".pagenum").input_value() == "2"
+    top = mark.evaluate("el => parseFloat(el.style.top)")
+    assert 35 < top < 43, top
+    select(pad.get_by_role("button", name="Back to tape"))
+    page.wait_for_function("document.querySelector('.pagenum')?.value === '1'")
+    if from_find:
+        select(pad.get_by_title("Close (the tape stays)"), touch_target=False)
+        if touch: select(page.get_by_role("button", name="Tools", exact=True))
+        select(page.get_by_role("button", name="Status", exact=True))
+        select(page.locator(".st-label").filter(has_text="Reviewed"), touch_target=False)
+    page.keyboard.press("ControlOrMeta+s")
+    page.wait_for_function("""() => {
+      const status = document.querySelector('.statusbar')?.textContent || '';
+      return status.includes('saved') && !status.includes('unsaved changes');
+    }""", timeout=30000)
+    cdp.detach()
+
+
+def keypad_comparison(pad, select):
     choose = pad.get_by_role("button", name="Choose stated figure…")
 
     def choose_current():
@@ -89,23 +157,6 @@ def test_ui(page, *, touch):
     assert not pad.get_by_role("status").filter(has_text="Current year").count()
     choose_current()
     select(pad.get_by_role("button", name="Foot tape", exact=True))
-    saved = pad.get_by_role("button", name="View stated source")
-    saved.wait_for()
-    assert "+250.00" in pad.locator(".kp-footing-diff").inner_text()
-    select(saved)
-    mark = page.locator(".source-highlight")
-    mark.wait_for()
-    assert page.locator(".pagenum").input_value() == "2"
-    top = mark.evaluate("el => parseFloat(el.style.top)")
-    assert 35 < top < 43, top
-    select(pad.get_by_role("button", name="Back to tape"))
-    page.wait_for_function("document.querySelector('.pagenum')?.value === '1'")
-    page.keyboard.press("ControlOrMeta+s")
-    page.wait_for_function("""() => {
-      const status = document.querySelector('.statusbar')?.textContent || '';
-      return status.includes('saved') && !status.includes('unsaved changes');
-    }""", timeout=30000)
-    cdp.detach()
 
 
 if __name__ == "__main__":
@@ -113,11 +164,11 @@ if __name__ == "__main__":
         root = Path(tmp)
         source, seed = fixture(root)
         original = sha256(source.read_bytes()).digest()
-        for touch in (False, True):
-            working = root / ("touch.pdf" if touch else "desktop.pdf")
+        for touch, from_find in [(False, True), (True, True), (False, False), (True, False)]:
+            working = root / (("touch" if touch else "desktop") + ("-find.pdf" if from_find else ".pdf"))
             shutil.copyfile(seed, working)
             with hidden_electron(APP, working, root / (working.stem + "-profile")) as page:
-                test_ui(page, touch=touch)
+                test_ui(page, touch=touch, from_find=from_find)
             opened = subprocess.run([str(PYTHON), "-m", "workpaper_engine.cli"], cwd=ENGINE,
                 input=json.dumps({"cmd": "open_binder", "path": str(working)}),
                 text=True, capture_output=True, check=True)
@@ -127,5 +178,9 @@ if __name__ == "__main__":
             footing = session["tapes"][0]["footing"]
             assert footing["expectedCents"] == 75000 and "Current year" in footing["statedSource"]["context"]
             assert len(session["footingExceptions"]) == 1 and "250.00" in session["footingExceptions"][0]["detail"]
+            if from_find:
+                assert len(session["tapes"][0]["entries"]) == 1
+                assert "Supporting balance" in session["tapes"][0]["entries"][0]["source"]["context"]
+                assert session["statuses"][session["pages"][0]["id"]]["status"] == "reviewed"
         assert sha256(source.read_bytes()).digest() == original
-    print("Desktop and touch chose the current-year occurrence, detached a manual override, verified the exact jump and Back, and saved the open $250 finding.")
+    print("Desktop and touch verified Find and keypad comparisons, exact duplicate selection, jump and Back, and the open $250 finding after page review.")
