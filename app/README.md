@@ -1214,10 +1214,11 @@ and after the change. The original text remains in the new file's edit history.
 To remove the underlying text in a selected area, use **Redact a PDF copy**.
 For a PDF with an embedded subset font, enable the optional font-substitution
 choice to see eligible text runs. Select a run and confirm **Bitstream Vera Sans**
+for regular text or **Bitstream Vera Sans Bold** for supported bold text
 to preview the same occurrence in the bundled font. Compare the letter shapes,
 weight, spacing and fit in the two images before saving. The replacement uses
-an embedded font so readers can display it offline. This supports regular
-horizontal text with verified glyphs. The agent uses the same explicit
+an embedded font so readers can display it offline. This supports upright
+horizontal text with a verified regular or bold face and verified glyphs. The agent uses the same explicit
 `fontStrategy: "substitute-vera"` for discovery, preview and apply.
 
 Saving creates a new file. Scanned text, signed or tagged
@@ -1345,6 +1346,18 @@ revisions and the two physical page numbers. Results distinguish changes in
 the native text layer, page geometry and sampled appearance. A scan with
 no native text can still be compared visually. Select **Compare pages** in
 LedgerPDF to see the two page images and a difference view.
+
+The document comparison overview checks corresponding physical positions.
+A page inserted in the middle can shift every later pair. Open a paired row
+to inspect the two page images or choose different page numbers manually.
+A remaining page in the longer PDF is shown as present only on that side.
+The overview reports how many positions it checked. Each comparison uses the
+selected PDF revisions, and small appearance changes can fall below its
+sampling resolution. An incomplete native-text check is marked separately.
+Agents can use `compare_pdf_range` with both revisions, a one-based
+`startPageNumber` and a limit of up to eight positions per call. The range
+response contains counts and change flags. It can be used without returning
+PDF text or images.
 
 Page ids (`pg_*`) are permanent and are how binder tools refer to pages, so an
 agent reads them once from `binder_status` and they stay valid across reordering.

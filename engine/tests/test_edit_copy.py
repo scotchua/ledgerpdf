@@ -7,6 +7,7 @@ from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 
 import pikepdf
@@ -503,6 +504,299 @@ def test_opt_in_regular_embedded_subset_is_local_and_restorable(tmp_path):
     assert restored.read_bytes() == original and result["outputSha256"] == listing["sha256"]
 
 
+def test_opt_in_bold_subset_preserves_other_occurrence_and_exact_restore(tmp_path, monkeypatch):
+    bold_path = Path(__file__).resolve().parents[2] / "app/node_modules/pdfjs-dist/standard_fonts/LiberationSans-Bold.ttf"
+    regular_path = bold_path.with_name("LiberationSans-Regular.ttf")
+    if not bold_path.exists() or not regular_path.exists():
+        pytest.skip("The existing pdfjs standard fonts package is not installed")
+    pdfmetrics.registerFont(TTFont("LedgerBoldSubsetPositive", str(bold_path)))
+    pdfmetrics.registerFont(TTFont("LedgerRegularControl", str(regular_path)))
+    source, output, restored = (tmp_path / name for name in ("source.pdf", "edited.pdf", "restored.pdf"))
+    canvas = Canvas(str(source), pagesize=(500, 400), invariant=1)
+    for face in ("LedgerRegularControl", "LedgerBoldSubsetPositive"):
+        canvas.setFont(face, 15)
+        for y, label in ((300, "January invoice"), (250, "February receipt")):
+            canvas.drawString(64, y, label)
+            canvas.drawString(360, y, "8,175.00")
+        canvas.showPage()
+    canvas.save()
+    original = source.read_bytes()
+    assert edit_copy_targets({"path": str(source), "pageIndex": 1})["targets"] == []
+    regular = edit_copy_targets({"path": str(source), "pageIndex": 0,
+                                 "fontStrategy": "substitute-vera"})
+    assert _amount_target(regular, "February")["replacementFont"] == "Bitstream Vera Sans"
+    listing = edit_copy_targets({"path": str(source), "pageIndex": 1,
+                                 "fontStrategy": "substitute-vera"})
+    chosen = _amount_target(listing, "February")
+    assert chosen["sourceFont"].endswith("+LiberationSans-Bold")
+    assert chosen["replacementFont"] == "Bitstream Vera Sans Bold"
+    request = {"path": str(source), "pageIndex": 1, "expectedSha256": listing["sha256"],
+               "targetId": chosen["id"], "replacement": "8,275.00", "fontStrategy": "substitute-vera"}
+    preview = edit_copy_preview(request)
+    assert preview["sourceFont"] == chosen["sourceFont"]
+    assert preview["replacementFont"] == chosen["replacementFont"]
+    assert preview["beforeImage"] != preview["afterImage"]
+    from workpaper_engine import edit_copy
+    pinned = edit_copy._vera_bold_font
+    monkeypatch.setattr(edit_copy, "_vera_bold_font", lambda: (*pinned()[:2], "f" * 64))
+    with pytest.raises(ValueError, match="preview changed"):
+        edit_copy_apply({**request, "previewId": preview["previewId"],
+                         "output": str(tmp_path / "changed-font.pdf")})
+    monkeypatch.undo()
+    assert not (tmp_path / "changed-font.pdf").exists()
+    applied = edit_copy_apply({**request, "previewId": preview["previewId"],
+                               "output": str(output), "actor": "agent"})
+    assert applied["replacementFont"] == "Bitstream Vera Sans Bold"
+    assert source.read_bytes() == original
+    assert _pixels(source, 0) == _pixels(output, 0)
+    assert _words(output, 1).count("8,175.00") == 1
+    assert _words(output, 1).count("8,275.00") == 1
+    with pdfium.PdfDocument(source) as prior_pdf, pdfium.PdfDocument(output) as edited_pdf:
+        delta = ImageChops.difference(prior_pdf[1].render(scale=2).to_pil().convert("RGB"),
+                                      edited_pdf[1].render(scale=2).to_pil().convert("RGB")).getbbox()
+        assert delta is not None
+        left, top, right, bottom = chosen["rect"]
+        assert left * 1000 - 20 <= delta[0] <= delta[2] <= right * 1000 + 55
+        assert top * 800 - 20 <= delta[1] <= delta[3] <= bottom * 800 + 20
+    with pikepdf.open(output) as pdf:
+        assert read_edit_provenance(pdf)["actor"] == "agent"
+        expected_bold = sha256((Path(reportlab.__file__).parent / "fonts" / "VeraBd.ttf").read_bytes()).hexdigest()
+        programs = [sha256(desc.FontDescriptor.FontFile2.read_bytes()).hexdigest()
+                    for font in pdf.pages[1].obj.Resources.Font.values()
+                    for desc in font.get(Name("/DescendantFonts"), [])
+                    if Name("/FontFile2") in desc.FontDescriptor]
+        assert expected_bold in programs
+    restored_result = restore_edit_copy({"path": str(output), "expectedSha256": applied["outputSha256"],
+                                         "originalPath": str(source), "output": str(restored)})
+    assert restored.read_bytes() == original and restored_result["outputSha256"] == listing["sha256"]
+
+
+def test_bold_substitution_refuses_style_spoof_and_duplicate_font_alias(tmp_path):
+    bold_path = Path(__file__).resolve().parents[2] / "app/node_modules/pdfjs-dist/standard_fonts/LiberationSans-Bold.ttf"
+    regular_path = bold_path.with_name("LiberationSans-Regular.ttf")
+    if not bold_path.exists() or not regular_path.exists():
+        pytest.skip("The existing pdfjs standard fonts package is not installed")
+    pdfmetrics.registerFont(TTFont("LedgerBoldStyleCheck", str(bold_path)))
+    pdfmetrics.registerFont(TTFont("LedgerRegularStyleCheck", str(regular_path)))
+    bold, regular = tmp_path / "bold.pdf", tmp_path / "regular.pdf"
+    for path, face in ((bold, "LedgerBoldStyleCheck"), (regular, "LedgerRegularStyleCheck")):
+        canvas = Canvas(str(path), pagesize=(500, 400), invariant=1)
+        canvas.setFont(face, 15)
+        canvas.drawString(64, 250, "Amount 8,175.00")
+        canvas.save()
+    duplicate = tmp_path / "duplicate-bold-alias.pdf"
+    with pikepdf.open(bold) as pdf:
+        subset = next(font for font in pdf.pages[0].obj.Resources.Font.values() if Name("/FontDescriptor") in font)
+        pdf.pages[0].obj.Resources.Font[Name("/DuplicateBold")] = subset
+        pdf.save(duplicate)
+    assert edit_copy_targets({"path": str(duplicate), "pageIndex": 0,
+                              "fontStrategy": "substitute-vera"})["targets"] == []
+    fake_bold = tmp_path / "regular-pretends-bold.pdf"
+    with pikepdf.open(regular) as pdf:
+        subset = next(font for font in pdf.pages[0].obj.Resources.Font.values() if Name("/FontDescriptor") in font)
+        subset.BaseFont = Name("/AAAAAA+LiberationSans-Bold")
+        subset.FontDescriptor.FontName = Name("/AAAAAA+LiberationSans-Bold")
+        subset.FontDescriptor.Flags = 262148
+        subset.FontDescriptor.StemV = 165
+        pdf.save(fake_bold)
+    assert edit_copy_targets({"path": str(fake_bold), "pageIndex": 0,
+                              "fontStrategy": "substitute-vera"})["targets"] == []
+    fake_regular = tmp_path / "bold-pretends-regular.pdf"
+    with pikepdf.open(bold) as pdf:
+        subset = next(font for font in pdf.pages[0].obj.Resources.Font.values() if Name("/FontDescriptor") in font)
+        subset.BaseFont = Name("/AAAAAA+LiberationSans")
+        subset.FontDescriptor.FontName = Name("/AAAAAA+LiberationSans")
+        subset.FontDescriptor.Flags = 4
+        subset.FontDescriptor.StemV = 87
+        pdf.save(fake_regular)
+    assert edit_copy_targets({"path": str(fake_regular), "pageIndex": 0,
+                              "fontStrategy": "substitute-vera"})["targets"] == []
+
+    other_bold = tmp_path / "different-bold-program-same-name.pdf"
+    pdfmetrics.registerFont(TTFont("LedgerOtherBoldProgram", str(Path(reportlab.__file__).parent / "fonts" / "VeraBd.ttf")))
+    canvas = Canvas(str(other_bold), pagesize=(500, 400), invariant=1)
+    canvas.setFont("LedgerOtherBoldProgram", 15)
+    canvas.drawString(64, 250, "Amount 8,175.00")
+    canvas.save()
+    disguised = tmp_path / "different-bold-program-disguised.pdf"
+    with pikepdf.open(other_bold) as pdf:
+        subset = next(font for font in pdf.pages[0].obj.Resources.Font.values() if Name("/FontDescriptor") in font)
+        subset.BaseFont = Name("/AAAAAA+LiberationSans-Bold")
+        subset.FontDescriptor.FontName = Name("/AAAAAA+LiberationSans-Bold")
+        pdf.save(disguised)
+    assert edit_copy_targets({"path": str(disguised), "pageIndex": 0,
+                              "fontStrategy": "substitute-vera"})["targets"] == []
+
+    for suffix in ("SemiBold", "NarrowBold", "OutlineBold", "Arial,Bold"):
+        styled = tmp_path / f"claimed-{suffix}.pdf"
+        with pikepdf.open(bold) as pdf:
+            subset = next(font for font in pdf.pages[0].obj.Resources.Font.values()
+                          if Name("/FontDescriptor") in font)
+            subset.BaseFont = Name(f"/AAAAAA+LiberationSans-{suffix}")
+            subset.FontDescriptor.FontName = subset.BaseFont
+            pdf.save(styled)
+        assert edit_copy_targets({"path": str(styled), "pageIndex": 0,
+                                  "fontStrategy": "substitute-vera"})["targets"] == []
+
+    faux_bold = tmp_path / "fill-and-stroke.pdf"
+    canvas = Canvas(str(faux_bold), pagesize=(500, 400), invariant=1)
+    word = canvas.beginText(64, 250)
+    word.setFont("LedgerBoldStyleCheck", 15)
+    word.setTextRenderMode(2)  # PDF fill and stroke, not a simple intrinsic bold face.
+    word.textOut("Amount 8,175.00")
+    canvas.drawText(word)
+    canvas.save()
+    assert edit_copy_targets({"path": str(faux_bold), "pageIndex": 0,
+                              "fontStrategy": "substitute-vera"})["targets"] == []
+
+
+def test_mixed_type1_compact_resources_do_not_exhaust_bold_subset_budget(tmp_path):
+    bold_path = Path(__file__).resolve().parents[2] / "app/node_modules/pdfjs-dist/standard_fonts/LiberationSans-Bold.ttf"
+    if not bold_path.exists():
+        pytest.skip("The existing pdfjs standard fonts package is not installed")
+    pdfmetrics.registerFont(TTFont("LedgerMixedBold", str(bold_path)))
+    source, mixed = tmp_path / "source.pdf", tmp_path / "mixed.pdf"
+    canvas = Canvas(str(source), pagesize=(500, 400), invariant=1)
+    canvas.setFont("Helvetica", 12)  # Real Type1 text remains on this page.
+    canvas.drawString(64, 300, "Regular control")
+    canvas.setFont("LedgerMixedBold", 15)
+    canvas.drawString(64, 250, "Bold amount 8,175.00")
+    canvas.save()
+    with pikepdf.open(source) as pdf:
+        fonts = pdf.pages[0].obj.Resources.Font
+        for index in range(40):
+            fonts[Name(f"/UnusedC{index}")] = pdf.make_indirect(Dictionary(
+                Type=Name.Font, Subtype=Name.Type1C,
+                BaseFont=Name(f"/ABCDEF+UnusedCompact{index}")))
+        pdf.save(mixed)
+    listing = edit_copy_targets({"path": str(mixed), "pageIndex": 0,
+                                 "fontStrategy": "substitute-vera"})
+    assert [item["text"] for item in listing["targets"]] == ["Regular control", "Bold amount 8,175.00"]
+    assert "fontStrategy" not in listing["targets"][0]
+    assert listing["targets"][1]["replacementFont"] == "Bitstream Vera Sans Bold"
+
+
+def test_bold_intrinsic_width_weight_and_descriptor_forcebold_policy(tmp_path):
+    from workpaper_engine import edit_copy
+    font_path = Path(__file__).resolve().parents[2] / "app/node_modules/pdfjs-dist/standard_fonts/LiberationSans-Bold.ttf"
+    if not font_path.exists():
+        pytest.skip("The existing pdfjs standard fonts package is not installed")
+    original_font = font_path.read_bytes()
+    count = struct.unpack_from(">H", original_font, 4)[0]
+    tables = {tag: offset for tag, _, offset, _ in
+              (struct.unpack_from(">4sIII", original_font, 12 + 16 * index) for index in range(count))}
+    os2 = tables[b"OS/2"]
+    assert edit_copy._truetype_face(original_font) == "bold"
+    assert edit_copy._truetype_names(original_font) == ("LiberationSans-Bold", "Bold")
+    for offset, value in ((os2 + 4, 600), (os2 + 4, 800), (os2 + 6, 4), (os2 + 6, 6)):
+        changed = bytearray(original_font)
+        struct.pack_into(">H", changed, offset, value)
+        assert edit_copy._truetype_face(changed) is None
+    for bit in (0, 1, 2, 3, 4, 9):
+        changed = bytearray(original_font)
+        selection = struct.unpack_from(">H", changed, os2 + 62)[0]
+        struct.pack_into(">H", changed, os2 + 62, selection | (1 << bit))
+        assert edit_copy._truetype_face(changed) is None
+
+    pdfmetrics.registerFont(TTFont("LedgerNoForceBold", str(font_path)))
+    source, no_force = tmp_path / "source.pdf", tmp_path / "no-force-bold.pdf"
+    canvas = Canvas(str(source), pagesize=(500, 400), invariant=1)
+    canvas.setFont("LedgerNoForceBold", 15)
+    canvas.drawString(64, 250, "Amount 8,175.00")
+    canvas.save()
+    with pikepdf.open(source) as pdf:
+        subset = next(font for font in pdf.pages[0].obj.Resources.Font.values() if Name("/FontDescriptor") in font)
+        assert int(subset.FontDescriptor.Flags) & 0x40000
+        subset.FontDescriptor.Flags = int(subset.FontDescriptor.Flags) & ~0x40000
+        pdf.save(no_force)
+    listing = edit_copy_targets({"path": str(no_force), "pageIndex": 0,
+                                 "fontStrategy": "substitute-vera"})
+    assert len(listing["targets"]) == 1
+    target = listing["targets"][0]
+    assert target["replacementFont"] == "Bitstream Vera Sans Bold"
+    request = {"path": str(no_force), "pageIndex": 0, "targetId": target["id"],
+               "expectedSha256": listing["sha256"], "replacement": "Amount 8,275.00",
+               "fontStrategy": "substitute-vera"}
+    assert edit_copy_preview(request)["replacementFont"] == "Bitstream Vera Sans Bold"
+
+
+def test_intrinsic_regular_names_fail_closed_when_present_but_contradictory():
+    from workpaper_engine import edit_copy
+    path = Path(__file__).resolve().parents[2] / "app/node_modules/pdfjs-dist/standard_fonts/LiberationSans-Regular.ttf"
+    if not path.exists():
+        pytest.skip("The existing pdfjs standard fonts package is not installed")
+    original = path.read_bytes()
+    assert edit_copy._truetype_face(original) == "regular"
+    assert edit_copy._truetype_names(original) == ("LiberationSans", "Regular")
+    count = struct.unpack_from(">H", original, 4)[0]
+    table = next((offset, length) for tag, _, offset, length in
+                 (struct.unpack_from(">4sIII", original, 12 + 16 * index) for index in range(count))
+                 if tag == b"name")
+    os2 = next(offset for tag, _, offset, _ in
+               (struct.unpack_from(">4sIII", original, 12 + 16 * index) for index in range(count))
+               if tag == b"OS/2")
+    medium = bytearray(original)
+    struct.pack_into(">H", medium, os2 + 4, 500)
+    assert edit_copy._truetype_face(medium) is None
+    for bit in (0, 1, 2, 3, 4, 9):
+        marked = bytearray(original)
+        selection = struct.unpack_from(">H", marked, os2 + 62)[0]
+        struct.pack_into(">H", marked, os2 + 62, selection | (1 << bit))
+        assert edit_copy._truetype_face(marked) is None
+    table_start, _ = table
+    _, record_count, strings = struct.unpack_from(">HHH", original, table_start)
+    contradictory = bytearray(original)
+    for index in range(record_count):
+        platform, _, _, name_id, size, start = struct.unpack_from(
+            ">HHHHHH", original, table_start + 6 + 12 * index)
+        if name_id == 6 and platform == 1 and size >= 2:
+            contradictory[table_start + strings + start] = ord("X")
+            break
+    else:
+        pytest.fail("The bundled regular font has no Mac PostScript name record")
+    assert edit_copy._truetype_names(contradictory) is None
+    malformed = bytearray(original)
+    struct.pack_into(">H", malformed, table_start + 4, 0xFFFF)
+    assert edit_copy._truetype_names(malformed) is None
+    no_name_table = bytearray(original)
+    name_record = next(12 + 16 * index for index in range(count)
+                       if struct.unpack_from(">4s", original, 12 + 16 * index)[0] == b"name")
+    no_name_table[name_record:name_record + 4] = b"omit"
+    assert edit_copy._truetype_names(no_name_table) == (None, None)
+
+
+def test_attempted_font_bytes_are_bounded_before_invalid_style_decoding(tmp_path, monkeypatch):
+    from workpaper_engine import edit_copy
+    bold_path = Path(__file__).resolve().parents[2] / "app/node_modules/pdfjs-dist/standard_fonts/LiberationSans-Bold.ttf"
+    if not bold_path.exists():
+        pytest.skip("The existing pdfjs standard fonts package is not installed")
+    pdfmetrics.registerFont(TTFont("LedgerDecodeBudgetBold", str(bold_path)))
+    source, inflated = tmp_path / "source.pdf", tmp_path / "inflated.pdf"
+    canvas = Canvas(str(source), pagesize=(500, 400), invariant=1)
+    canvas.setFont("LedgerDecodeBudgetBold", 15)
+    canvas.drawString(64, 250, "Amount 8,175.00")
+    canvas.save()
+    with pikepdf.open(source) as pdf:
+        fonts = pdf.pages[0].obj.Resources.Font
+        original = next(font for font in fonts.values() if Name("/FontDescriptor") in font)
+        original.FontDescriptor.FontFile2[Name("/Length1")] = 1_900_000
+        for index in range(5):
+            copy = Dictionary(original)
+            copy[Name("/BaseFont")] = Name(f"/ABCDEF+BudgetBold{index}")
+            copy[Name("/FontDescriptor")] = Dictionary(original.FontDescriptor)
+            copy.FontDescriptor.FontName = copy.BaseFont
+            fonts[Name(f"/Budget{index}")] = copy
+        pdf.save(inflated)
+    attempts = 0
+    def rejected_program(_stream):
+        nonlocal attempts
+        attempts += 1
+        return None
+    monkeypatch.setattr(edit_copy, "_decoded_font_digest", rejected_program)
+    assert edit_copy._substitution_fonts(inflated.read_bytes(), 0) == {}
+    assert attempts == 4  # The fifth 1.9 MiB claim would exceed 8 MiB.
+
+
 def test_substitution_refuses_same_name_with_different_or_identical_font_program(tmp_path, monkeypatch):
     """A font name cannot stand in for the actual selected TrueType program."""
     font_path = Path(__file__).resolve().parents[2] / "app/node_modules/pdfjs-dist/standard_fonts/LiberationSans-Regular.ttf"
@@ -593,15 +887,17 @@ def test_substitution_refuses_same_name_with_different_or_identical_font_program
     assert not any("January" in item["text"] for item in mismatched_targets)
 
 
-def test_substitution_rejects_style_and_wrong_strategy(tmp_path):
+def test_substitution_admits_verified_bold_but_rejects_lying_style_and_wrong_strategy(tmp_path):
     bold = tmp_path / "bold.pdf"
     pdfmetrics.registerFont(TTFont("LedgerSubsetBold", str(Path(reportlab.__file__).parent / "fonts" / "VeraBd.ttf")))
     canvas = Canvas(str(bold), pagesize=(500, 400), invariant=1)
     canvas.setFont("LedgerSubsetBold", 15)
     canvas.drawString(64, 250, "Styled amount 8,175.00")
     canvas.save()
-    assert edit_copy_targets({"path": str(bold), "pageIndex": 0,
-                              "fontStrategy": "substitute-vera"})["targets"] == []
+    bold_targets = edit_copy_targets({"path": str(bold), "pageIndex": 0,
+                                      "fontStrategy": "substitute-vera"})["targets"]
+    assert len(bold_targets) == 1
+    assert bold_targets[0]["replacementFont"] == "Bitstream Vera Sans Bold"
     spoofed = tmp_path / "bold-disguised-as-regular.pdf"
     with pikepdf.open(bold) as pdf:
         subset = next(font for font in pdf.pages[0].obj.Resources.Font.values()

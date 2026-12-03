@@ -64,8 +64,10 @@ const veraLookup = await run(
   { input: '' }
 )
 const veraFont = veraLookup.stdout.trim()
+const veraBoldFont = path.join(path.dirname(veraFont), 'VeraBd.ttf')
 const veraLicense = path.join(path.dirname(veraFont), 'bitstream-vera-license.txt')
 await access(veraFont, constants.R_OK)
+await access(veraBoldFont, constants.R_OK)
 await access(veraLicense, constants.R_OK)
 console.log(
   `Packaging Python ${pythonInfo.version}: ${pythonInfo.executable} (base ${pythonInfo.base_prefix})`
@@ -94,6 +96,8 @@ await run(
     'workpaper-engine',
     '--add-data',
     `${veraFont}${path.delimiter}reportlab/fonts`,
+    '--add-data',
+    `${veraBoldFont}${path.delimiter}reportlab/fonts`,
     '--add-data',
     `${veraLicense}${path.delimiter}reportlab/fonts`,
     '--paths',

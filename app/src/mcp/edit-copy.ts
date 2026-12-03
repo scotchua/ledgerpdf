@@ -2,7 +2,7 @@
  * The engine may include preview PNGs; those bytes stay out of tool text.
  */
 import { z } from 'zod'
-import { fontDetailsMatch, type EditFontStrategy } from '../shared/edit-copy'
+import { fontDetailsMatch, REPLACEMENT_FONTS, type EditFontStrategy } from '../shared/edit-copy'
 
 export const sha256Schema = z.string().regex(/^[a-f0-9]{64}$/i)
 export const pageNumberSchema = z.number().int().min(1).max(1_000_000)
@@ -12,9 +12,11 @@ export const editFontStrategySchema = z.literal('substitute-vera')
 const fontFields = {
   fontStrategy: editFontStrategySchema.optional(),
   sourceFont: z.string().max(104).optional(),
-  replacementFont: z.literal('Bitstream Vera Sans').optional()
+  replacementFont: z.enum(REPLACEMENT_FONTS).optional()
 }
-const appearanceNotice = 'This edit uses Bitstream Vera Sans in place of the original embedded font. Letter shapes, weight and spacing may change.'
+function fontNotice(font?: (typeof REPLACEMENT_FONTS)[number]): { appearanceNotice?: string } {
+  return font ? { appearanceNotice: `This edit uses ${font} in place of the original embedded font. Letter shapes, weight and spacing may change.` } : {}
+}
 const rectSchema = z.tuple([z.number(), z.number(), z.number(), z.number()])
   .refine(([left, top, right, bottom]) =>
     left >= 0 && top >= 0 && right <= 1 && bottom <= 1 && left < right && top < bottom)
@@ -88,7 +90,7 @@ export function publicTargets(value: unknown, strategy?: EditFontStrategy) {
     throw new Error('The listed targets do not match the requested font choice.')
   return { ...result, pageNumber: result.pageIndex + 1,
     targets: result.targets.map((target) => ({ ...target,
-      ...(target.fontStrategy && { appearanceNotice }),
+      ...fontNotice(target.replacementFont),
       center: { nx: (target.rect[0] + target.rect[2]) / 2,
         ny: (target.rect[1] + target.rect[3]) / 2 } })) }
 }
@@ -98,7 +100,7 @@ export function publicPreview(value: unknown, strategy?: EditFontStrategy) {
   if (!fontDetailsMatch(result, strategy)) throw new Error('The edit does not match the requested font choice.')
   const operation = result.after === '' ? 'remove' : 'replace'
   return { ...result, pageNumber: result.pageIndex + 1, operation,
-    ...(result.fontStrategy && { appearanceNotice }),
+    ...fontNotice(result.replacementFont),
     ...(operation === 'remove' ? { removalNotice: EDIT_COPY_REMOVAL_NOTICE } : {}) }
 }
 
@@ -107,6 +109,6 @@ export function publicApply(value: unknown, strategy?: EditFontStrategy) {
   if (!fontDetailsMatch(result, strategy)) throw new Error('The edit does not match the requested font choice.')
   const operation = result.after === '' ? 'remove' : 'replace'
   return { ...result, pageNumber: result.pageIndex + 1, operation,
-    ...(result.fontStrategy && { appearanceNotice }),
+    ...fontNotice(result.replacementFont),
     ...(operation === 'remove' ? { removalNotice: EDIT_COPY_REMOVAL_NOTICE } : {}) }
 }

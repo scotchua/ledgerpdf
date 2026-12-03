@@ -32,17 +32,7 @@ final class HighlightUITests: XCTestCase {
     private func replaceFilename(_ filename: String, in app: XCUIApplication) {
         let field = app.textFields["reader.highlight.filename"]
         XCTAssertTrue(field.waitForExistence(timeout: 10), app.debugDescription)
-        field.tap()
-        XCTAssertTrue(field.exists, app.debugDescription)
-        // The caret position after a tap is not stable on iPad. Select the
-        // complete existing name before typing, then wait for accessibility's
-        // value to reflect the full edit before the Save action.
-        field.typeKey("a", modifierFlags: .command)
-        field.typeText(filename)
-        let updated = XCTNSPredicateExpectation(
-            predicate: NSPredicate(format: "value == %@", filename), object: field)
-        XCTAssertEqual(XCTWaiter.wait(for: [updated], timeout: 8), .completed,
-                       "Filename entry did not persist: \(field.value ?? "nil")")
+        replaceReaderCopyFilename(field, with: filename)
     }
 
     func testCancelKeepsOriginalAndDoesNotPublish() {
