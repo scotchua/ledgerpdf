@@ -6,6 +6,7 @@ import base64
 import io
 import json
 import math
+import shutil
 import subprocess
 
 import pikepdf
@@ -149,8 +150,13 @@ def test_graphic_mark_reuses_rgb_and_mask_and_renders_all_rotations(tmp_path, fl
         with pikepdf.open(output) as pdf:
             size = page_geom(pdf.pages[index].obj).display_size
         _check_pixels(page.render(scale=2).to_pil().convert("RGB"), size)
+    # The Windows verification runner ships PDFium. macOS and Linux CI also
+    # install Poppler and check the same pixels in that independent renderer.
+    pdftoppm = shutil.which("pdftoppm")
+    if pdftoppm is None:
+        return
     prefix = tmp_path / "poppler"
-    subprocess.run(["pdftoppm", "-cropbox", "-png", "-r", "144", str(output), str(prefix)], check=True,
+    subprocess.run([pdftoppm, "-cropbox", "-png", "-r", "144", str(output), str(prefix)], check=True,
                    stdout=subprocess.DEVNULL)
     with pikepdf.open(output) as pdf:
         sizes = [page_geom(page.obj).display_size for page in pdf.pages]
