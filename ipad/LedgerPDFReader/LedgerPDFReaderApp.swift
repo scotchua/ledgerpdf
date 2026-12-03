@@ -5,23 +5,19 @@ struct LedgerPDFReaderApp: App {
     var body: some Scene {
         WindowGroup {
             #if DEBUG
-            if ProcessInfo.processInfo.arguments.contains("--reader-ui-fixture") ||
-                ProcessInfo.processInfo.arguments.contains("--reader-find-fixture") ||
-                ProcessInfo.processInfo.arguments.contains("--reader-note-fixture") ||
-                ProcessInfo.processInfo.arguments.contains("--reader-note-protected-fixture") ||
-                ProcessInfo.processInfo.arguments.contains("--reader-note-source-change-fixture") {
+            let fixtures = [
+                ("--reader-ui-fixture", "ledgerpdf-reader-test.pdf"),
+                ("--reader-find-fixture", "ledgerpdf-find-test.pdf"),
+                ("--reader-outline-fixture", "ledgerpdf-outline-test.pdf"),
+                ("--reader-note-fixture", "ledgerpdf-note-test.pdf"),
+                ("--reader-note-protected-fixture", "ledgerpdf-note-protected-test.pdf"),
+                ("--reader-note-source-change-fixture", "ledgerpdf-note-change-test.pdf")
+            ]
+            if let (argument, filename) = fixtures.first(where: { ProcessInfo.processInfo.arguments.contains($0.0) }) {
                 let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-                let find = ProcessInfo.processInfo.arguments.contains("--reader-find-fixture")
-                let note = ProcessInfo.processInfo.arguments.contains("--reader-note-fixture")
-                let protectedNote = ProcessInfo.processInfo.arguments.contains("--reader-note-protected-fixture")
-                let changedNote = ProcessInfo.processInfo.arguments.contains("--reader-note-source-change-fixture")
-                let name = changedNote ? "ledgerpdf-note-change-test.pdf" :
-                    (protectedNote ? "ledgerpdf-note-protected-test.pdf" :
-                    (note ? "ledgerpdf-note-test.pdf" :
-                     (find ? "ledgerpdf-find-test.pdf" : "ledgerpdf-reader-test.pdf")))
-                ReaderView(initialDocument: folder.appendingPathComponent(name),
-                           noteTestDestination: note || protectedNote || changedNote ? folder : nil,
-                           noteTestSourceChangeOnSave: changedNote)
+                ReaderView(initialDocument: folder.appendingPathComponent(filename),
+                           noteTestDestination: argument.hasPrefix("--reader-note-") ? folder : nil,
+                           noteTestSourceChangeOnSave: argument == "--reader-note-source-change-fixture")
             } else {
                 ReaderView()
             }

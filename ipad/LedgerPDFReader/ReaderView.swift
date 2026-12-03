@@ -1,5 +1,6 @@
 import PDFKit
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 /// The reader opens a local PDF into LocalPDF's immutable snapshot. Navigation
@@ -32,6 +33,17 @@ struct ReaderView: View {
     @State private var findError: String?
     @State private var selectedFindID: String?
     @State private var findLandingRect: OfflineFindRect?
+    @State private var showingOutline = false
+    @State private var outlineSheet = false
+    @State private var outlineLandscape = false
+    @State private var outlineReport: OfflineOutlineReport?
+    @State private var outlineWorker: OfflinePDFOutlineWorker?
+    @State private var outlineRequest = 0
+    @State private var outlineLoading = false
+    @State private var outlineError: String?
+    @State private var collapsedOutlineIDs: Set<String> = []
+    @State private var outlineSheetHandoff = false
+    @State private var outlineFocusRequest = 0
     @State private var noteArmed = false
     @State private var noteChecking = false
     @State private var showingNoteDraft = false
@@ -45,6 +57,8 @@ struct ReaderView: View {
     @State private var noteError: String?
     @State private var noteGeneration = 0
     @FocusState private var pageEntryFocused: Bool
+    @AccessibilityFocusState private var outlineButtonFocused: Bool
+    @AccessibilityFocusState private var positionAccessibilityFocused: Bool
 
     #if DEBUG
     init(initialDocument: URL? = nil, noteTestDestination: URL? = nil,
@@ -65,22 +79,32 @@ struct ReaderView: View {
                     Divider()
                     if let page = pdf.document.page(at: currentPageIndex) {
                         GeometryReader { geometry in
-                            if showingFind && geometry.size.width >= 900 &&
-                                geometry.size.width > geometry.size.height {
-                                HStack(spacing: 0) {
-                                    canvas(page: page, in: pdf)
-                                    Divider()
-                                    findPanel.frame(width: min(380, geometry.size.width * 0.36))
-                                }
-                            } else {
-                                VStack(spacing: 0) {
-                                    canvas(page: page, in: pdf)
-                                    if showingFind {
+                            Group {
+                                if showingOutline && outlineLandscape {
+                                    HStack(spacing: 0) {
+                                        outlinePanel.frame(width: min(380, geometry.size.width * 0.36))
                                         Divider()
-                                        findPanel.frame(height: min(330, max(240, geometry.size.height * 0.42)))
+                                        canvas(page: page, in: pdf)
+                                    }
+                                } else if showingFind && geometry.size.width >= 900 &&
+                                    geometry.size.width > geometry.size.height {
+                                    HStack(spacing: 0) {
+                                        canvas(page: page, in: pdf)
+                                        Divider()
+                                        findPanel.frame(width: min(380, geometry.size.width * 0.36))
+                                    }
+                                } else {
+                                    VStack(spacing: 0) {
+                                        canvas(page: page, in: pdf)
+                                        if showingFind {
+                                            Divider()
+                                            findPanel.frame(height: min(330, max(240, geometry.size.height * 0.42)))
+                                        }
                                     }
                                 }
                             }
+                            .onAppear { updateOutlineLayout(geometry.size) }
+                            .onChange(of: geometry.size) { _, size in updateOutlineLayout(size) }
                         }
                     } else {
                         ContentUnavailableView("Page unavailable", systemImage: "doc.questionmark")
@@ -117,6 +141,18 @@ struct ReaderView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
+                        openOutline()
+                    } label: {
+                        Label("Outline", systemImage: "list.bullet.indent")
+                            .frame(minWidth: 44, minHeight: 44)
+                    }
+                    .disabled(pdf == nil)
+                    .keyboardShortcut("b", modifiers: .command)
+                    .accessibilityFocused($outlineButtonFocused)
+                    .accessibilityIdentifier("reader.outline.open")
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
                         beginNote()
                     } label: {
                         Label("Add note", systemImage: "note.text.badge.plus")
@@ -127,6 +163,7 @@ struct ReaderView: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
+                        closeOutline(restoreFocus: false)
                         cancelNote()
                         showingFind = true
                     } label: {
@@ -155,6 +192,17 @@ struct ReaderView: View {
                         message = "Could not choose a PDF. Try Open PDF again."
                     }
                 }
+            }
+            .sheet(isPresented: $outlineSheet, onDismiss: {
+                if outlineSheetHandoff {
+                    outlineSheetHandoff = false
+                    if showingOutline && !outlineLandscape { outlineSheet = true }
+                } else if !outlineLandscape {
+                    showingOutline = false
+                }
+            }) {
+                outlinePanel
+                    .presentationDetents([.large])
             }
             .sheet(isPresented: $showingNoteDraft, onDismiss: cancelNote) {
                 if let notePageIndex, let notePoint, let pdf {
@@ -195,6 +243,7 @@ struct ReaderView: View {
                 openSequence += 1
                 opening = false
                 invalidateFind(clearWorker: true)
+                invalidateOutline()
                 cancelNote()
             }
         }
@@ -240,6 +289,132 @@ struct ReaderView: View {
             }
     }
 
+    private var outlinePanel: some View {
+        ReaderOutlinePanel(report: outlineReport, isLoading: outlineLoading,
+                           errorMessage: outlineError, collapsed: $collapsedOutlineIDs,
+                           onSelect: selectOutline, onClose: { closeOutline() })
+    }
+
+    private func updateOutlineLayout(_ size: CGSize) {
+        let landscape = size.width >= 900 && size.width > size.height
+        guard landscape != outlineLandscape else { return }
+        if showingOutline && landscape && outlineSheet { outlineSheetHandoff = true }
+        outlineLandscape = landscape
+        if showingOutline { outlineSheet = !landscape }
+    }
+
+    private func openOutline() {
+        guard let pdf, !noteBusy, !showingNoteDraft else { return }
+        cancelNote()
+        showingFind = false
+        showingOutline = true
+        outlineSheet = !outlineLandscape
+        if let outlineWorker, outlineWorker.report.sourceSHA256 == pdf.sourceSHA256 {
+            outlineLoading = false
+            outlineError = nil
+            outlineReport = outlineWorker.report
+            return
+        }
+        outlineRequest += 1
+        let request = outlineRequest
+        outlineWorker = nil
+        outlineReport = nil
+        outlineLoading = true
+        outlineError = nil
+        pdf.makeOfflineOutlineWorker { result in
+            DispatchQueue.main.async {
+                guard request == outlineRequest, self.pdf === pdf else { return }
+                outlineLoading = false
+                switch result {
+                case .success(let worker):
+                    guard worker.report.sourceSHA256 == pdf.sourceSHA256 else {
+                        outlineWorker = nil
+                        outlineReport = nil
+                        outlineError = "The outline no longer matches this PDF. Open it again."
+                        return
+                    }
+                    outlineWorker = worker
+                    outlineReport = worker.report
+                case .failure:
+                    outlineWorker = nil
+                    outlineReport = nil
+                    outlineError = "This PDF's saved bookmarks could not be read safely."
+                }
+            }
+        }
+    }
+
+    private func closeOutline(restoreFocus: Bool = true) {
+        if outlineLoading {
+            outlineRequest += 1
+            outlineLoading = false
+            outlineWorker = nil
+            outlineReport = nil
+        }
+        showingOutline = false
+        outlineSheet = false
+        outlineSheetHandoff = false
+        if restoreFocus { focusOutlineButton() }
+    }
+
+    private func invalidateOutline() {
+        outlineRequest += 1
+        outlineFocusRequest += 1
+        outlineLoading = false
+        outlineWorker = nil
+        outlineReport = nil
+        outlineError = nil
+        collapsedOutlineIDs = []
+        closeOutline(restoreFocus: false)
+    }
+
+    private func selectOutline(_ row: OfflineOutlineRow) {
+        guard let pdf, let report = outlineReport, let worker = outlineWorker,
+              report.sourceSHA256 == pdf.sourceSHA256,
+              worker.report.sourceSHA256 == report.sourceSHA256,
+              report.rows.contains(where: { $0.id == row.id && $0.sourceSHA256 == row.sourceSHA256 }) else {
+            outlineError = "This outline entry no longer matches the open PDF. Reopen the outline."
+            return
+        }
+        guard let viewport = visibleViewport(in: pdf) else {
+            outlineError = "The current reading position is not ready. Try this entry again."
+            return
+        }
+        guard let target = pdf.go(toOutline: row, from: viewport) else {
+            outlineError = "This outline destination is unavailable. Reopen the outline."
+            return
+        }
+        outlineError = nil
+        navigate(target, in: pdf)
+        if !outlineLandscape { closeOutline(restoreFocus: false) }
+        focusPosition(after: target, in: pdf)
+    }
+
+    private func focusOutlineButton() {
+        outlineFocusRequest += 1
+        let request = outlineFocusRequest
+        outlineButtonFocused = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+            guard request == outlineFocusRequest, !showingOutline else { return }
+            outlineButtonFocused = true
+        }
+    }
+
+    private func focusPosition(after target: NavigationTarget, in pdf: LocalPDF) {
+        outlineFocusRequest += 1
+        let request = outlineFocusRequest
+        positionAccessibilityFocused = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            guard request == outlineFocusRequest, self.pdf === pdf,
+                  currentPageIndex == target.pageIndex else { return }
+            positionAccessibilityFocused = true
+            let label = pdf.page(at: target.pageIndex)?.label ?? ""
+            let suffix = label.isEmpty ? "" : ", original label \(label)"
+            UIAccessibility.post(notification: .announcement,
+                                 argument: "Physical page \(target.pageIndex + 1) of \(pdf.pageCount)\(suffix)")
+        }
+    }
+
     private var selectedFindMatch: OfflineFindMatch? {
         guard let selectedFindID else { return nil }
         return findReport?.matches.first { $0.id == selectedFindID }
@@ -260,6 +435,7 @@ struct ReaderView: View {
                 Spacer(minLength: 8)
                 Text("Page \(currentPageIndex + 1) of \(pdf.pageCount)")
                     .font(.subheadline.monospacedDigit())
+                    .accessibilityFocused($positionAccessibilityFocused)
                     .accessibilityIdentifier("reader.position")
             }
             HStack(spacing: 8) {
@@ -382,6 +558,7 @@ struct ReaderView: View {
         let request = openSequence
         opening = true
         message = nil
+        invalidateOutline()
         // LocalPDF performs its coordinated, bounded security-scoped snapshot
         // and PDF decode here. No reading or parsing blocks the main thread.
         DispatchQueue.global(qos: .userInitiated).async {
@@ -397,6 +574,7 @@ struct ReaderView: View {
                     }
                     pdf = opened
                     invalidateFind(clearWorker: true)
+                    invalidateOutline()
                     findQuery = ""
                     showingFind = false
                     viewportStore.current = nil
@@ -568,6 +746,7 @@ struct ReaderView: View {
 
     private func beginNote() {
         guard let pdf, !noteChecking, !noteBusy else { return }
+        closeOutline(restoreFocus: false)
         cancelNote()
         noteChecking = true
         let generation = noteGeneration

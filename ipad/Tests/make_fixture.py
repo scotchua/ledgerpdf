@@ -146,6 +146,23 @@ def make(path: Path) -> None:
                            A=Dictionary(S=Name.GoTo, D=Name.LocalPage))
         pdf.pages[0].Annots = Array([pdf.make_indirect(named)])
         pdf.save(str(path) + ".legacy-named.pdf")
+    with pikepdf.open(str(path) + ".legacy-named.pdf") as pdf:
+        pdf.Root.Dests[Name("/LocalPage\x00Tail")] = Array([pdf.pages[1].obj, Name.Fit])
+        pdf.pages[0].Annots[0].A.D = Name("/LocalPage\x00Tail")
+        pdf.save(str(path) + ".compressed-legacy.pdf",
+                 object_stream_mode=pikepdf.ObjectStreamMode.generate)
+    compressed_bytes = Path(str(path) + ".compressed-legacy.pdf").read_bytes()
+    assert b"#00" not in compressed_bytes and b"/ObjStm" in compressed_bytes
+    with pikepdf.open(str(path) + ".compressed-legacy.pdf") as pdf:
+        pdf.Root.OpenAction = Dictionary(S=Name.GoTo, D=Name("/LocalPage\x00Tail"))
+        pdf.save(str(path) + ".compressed-legacy-open.pdf",
+                 object_stream_mode=pikepdf.ObjectStreamMode.generate)
+    with pikepdf.open(str(path) + ".open-array.pdf") as pdf:
+        pdf.save(str(path) + ".compressed-explicit.pdf",
+                 object_stream_mode=pikepdf.ObjectStreamMode.generate)
+    with pikepdf.open(str(path) + ".named.pdf") as pdf:
+        pdf.save(str(path) + ".compressed-name-tree.pdf",
+                 object_stream_mode=pikepdf.ObjectStreamMode.generate)
 
 
 if __name__ == "__main__":

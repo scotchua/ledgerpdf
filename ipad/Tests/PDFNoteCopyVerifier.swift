@@ -3,9 +3,21 @@ import PDFKit
 
 @main
 struct PDFNoteCopyVerifier {
-    static func main() throws {
+    static func main() async throws {
         let folder = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         let source = try Data(contentsOf: folder.appendingPathComponent("ordinary.pdf"))
+        let local = try LocalPDF.open(url: folder.appendingPathComponent("ordinary.pdf"))
+        try await local.checkNoteEligibility()
+        let bridged = try await local.prepareNote(pageIndex: 0,
+            point: CGPoint(x: 240, y: 420), contents: "Bridge provenance")
+        precondition(bridged.sourceSHA256 == local.sourceSHA256)
+        let published = try await local.publishNote(bridged, to: folder,
+            filename: "bridge-\(UUID().uuidString).pdf")
+        defer { try? FileManager.default.removeItem(at: published.url) }
+        let publishedBytes = try Data(contentsOf: published.url)
+        let sourceAfter = try Data(contentsOf: folder.appendingPathComponent("ordinary.pdf"))
+        precondition(publishedBytes == bridged.data && sourceAfter == source,
+                     "The merged LocalPDF note bridge lost its opened-source provenance")
         let eligibility = PDFNoteCopy.checkEligibility(snapshot: source)
         precondition(eligibility.eligible && eligibility.pageCount == 3, eligibility.reason ?? "eligibility")
         let contents = "café 📝\nSecond line"
