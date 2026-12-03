@@ -6,6 +6,8 @@ import { BrowserWindow, ipcMain, type Dialog, type IpcMainInvokeEvent, type WebC
 import { extractApplySchema, extractInfoSchema, extractPlanSchema, extractPreviewSchema,
   type ExtractInfo, type ExtractPlan, type ExtractPreview, type ExtractSaved,
   type ExtractSelection } from '../shared/extract-pages'
+import { cropPageApplySchema, cropPageInfoSchema, cropPagePlanSchema, cropPagePreviewSchema,
+  type CropPageInfo, type CropPagePlan, type CropPagePreview } from '../shared/crop-page'
 import { cleanupEditCopyStage, createEditCopyStage, publishEditCopyStage,
   sha256FileSync } from '../mcp/edit-copy-file'
 
@@ -16,6 +18,9 @@ interface SourceGrant extends PickedPdf {
   info: ExtractInfo
   generation: number
   preview?: { plan: ExtractPlan; result: ExtractPreview }
+  cropInfo?: CropPageInfo
+  cropPreview?: { plan: CropPagePlan; result: CropPagePreview }
+  devCropInfoFailedOnce?: boolean
   saving: boolean
 }
 interface Dependencies {
@@ -23,6 +28,8 @@ interface Dependencies {
   runEngine: (command: unknown) => Promise<{ ok: boolean; error?: string; result?: unknown }>
   dialog: Pick<Dialog, 'showOpenDialog' | 'showSaveDialog'>
   hiddenDevTest: boolean
+  /** The open binder's private de-marked sibling, held by the main process. */
+  isActiveWorkingCopy?: (canonical: string) => boolean
   /** Test seam; the production cleanup still pins the private directory. */
   removeStage?: (directory: string) => void
 }
@@ -43,6 +50,12 @@ async function stillPicked(file: PickedPdf): Promise<boolean> {
   } catch { return false }
 }
 
+function isApplicationPrivatePdf(file: PickedPdf, isActiveWorkingCopy?: (canonical: string) => boolean): boolean {
+  if (isActiveWorkingCopy?.(file.canonical)) return true
+  return [file.chosen, file.canonical].some(location =>
+    location.split(path.sep).some(part => /^\.ledgerpdf-edit-copy-/i.test(part)))
+}
+
 class ExtractUserError extends Error {}
 function refuse(message: string): ExtractUserError { return new ExtractUserError(message) }
 function safeEngineError(reason: unknown): ExtractUserError {
@@ -53,6 +66,18 @@ function safeEngineError(reason: unknown): ExtractUserError {
     case 'EXTRACT_UNSUPPORTED_PDF': return refuse('This PDF cannot be safely extracted as a copy. Choose an ordinary saved PDF.')
     case 'EXTRACT_INVALID_PAGES': return refuse('The selected page order is unavailable. Review the pages and preview again.')
     default: return refuse('Pages could not be extracted safely. The source PDF was not modified.')
+  }
+}
+function safeCropEngineError(reason: unknown): ExtractUserError {
+  const code = typeof reason === 'string' ? /\bCROP_[A-Z_]+\b/.exec(reason)?.[0] : undefined
+  switch (code) {
+    case 'CROP_SOURCE_CHANGED': return refuse('The selected PDF changed. Choose it again before cropping.')
+    case 'CROP_OUTPUT_EXISTS': return refuse('That destination already exists. Choose a new PDF filename.')
+    case 'CROP_INVALID_MARGINS': return refuse('Enter four nonnegative margins with up to three decimal places, leaving visible page area.')
+    case 'CROP_VERIFY_FAILED': return refuse('The cropped copy could not be verified. The source PDF was not modified.')
+    case 'CROP_WRITE_FAILED': return refuse('The cropped PDF could not be saved at that destination. Choose another filename or folder.')
+    case 'CROP_UNSUPPORTED_PDF': return refuse('This PDF cannot be safely cropped as a copy. Choose an ordinary saved PDF.')
+    default: return refuse('The cropped copy could not be prepared safely. The source PDF was not modified.')
   }
 }
 function safeBoundaryError(error: unknown): ExtractUserError {
@@ -110,9 +135,76 @@ function matchesApply(raw: unknown, pin: NonNullable<SourceGrant['preview']>, ou
   return parsed.data.output_sha256
 }
 
+function requestedCropPlan(raw: unknown, source: SourceGrant): CropPagePlan {
+  const parsed = cropPagePlanSchema.safeParse(raw)
+  if (!parsed.success || parsed.data.source_sha256 !== source.info.source_sha256 ||
+      parsed.data.page_index >= source.info.page_count)
+    throw refuse('Choose a physical page and enter four valid crop margins.')
+  const info = source.cropInfo
+  if (!info || info.page_index !== parsed.data.page_index)
+    throw refuse('Inspect this physical page before previewing a crop.')
+  const margins = parsed.data.margins
+  if (info.display_size[0] - margins.left - margins.right < 1 ||
+      info.display_size[1] - margins.top - margins.bottom < 1)
+    throw refuse('Leave at least one visible point in both directions.')
+  return parsed.data
+}
+
+function sameBox(a: number[], b: number[]): boolean {
+  return a.length === b.length && a.every((value, index) => value === b[index])
+}
+
+function matchesCropInfo(raw: unknown, source: SourceGrant, pageIndex: number): CropPageInfo {
+  const parsed = cropPageInfoSchema.safeParse(raw)
+  if (!parsed.success || !parsed.data.before_png ||
+      parsed.data.source_sha256 !== source.info.source_sha256 ||
+      parsed.data.page_count !== source.info.page_count ||
+      parsed.data.page_index !== pageIndex ||
+      parsed.data.label !== source.info.labels[pageIndex])
+    throw refuse('The physical page preview could not be verified. Choose the PDF again.')
+  return parsed.data
+}
+
+function matchesCropPreview(raw: unknown, source: SourceGrant, plan: CropPagePlan): CropPagePreview {
+  const parsed = cropPagePreviewSchema.safeParse(raw)
+  const info = source.cropInfo
+  if (!parsed.success || !info || !parsed.data.before_png || !parsed.data.after_png ||
+      parsed.data.source_sha256 !== source.info.source_sha256 ||
+      parsed.data.page_count !== source.info.page_count ||
+      parsed.data.page_index !== plan.page_index || parsed.data.label !== info.label ||
+      parsed.data.rotation !== info.rotation ||
+      !sameBox(parsed.data.media_box, info.media_box) ||
+      !sameBox(parsed.data.crop_box, info.crop_box) ||
+      !sameBox(parsed.data.display_size, info.display_size) ||
+      Object.keys(plan.margins).some(key =>
+        parsed.data.margins[key as keyof typeof plan.margins] !== plan.margins[key as keyof typeof plan.margins]))
+    throw refuse('The cropped page preview does not match this page and margin plan. Preview again.')
+  return parsed.data
+}
+
+function matchesCropApply(raw: unknown, pin: NonNullable<SourceGrant['cropPreview']>, output: string): string {
+  const parsed = cropPageApplySchema.safeParse(raw)
+  const preview = pin.result
+  if (!parsed.success || parsed.data.output_path !== output ||
+      parsed.data.preview_id !== preview.preview_id ||
+      parsed.data.source_sha256 !== preview.source_sha256 ||
+      parsed.data.page_count !== preview.page_count ||
+      parsed.data.page_index !== preview.page_index ||
+      parsed.data.label !== preview.label || parsed.data.rotation !== preview.rotation ||
+      !sameBox(parsed.data.media_box, preview.media_box) ||
+      !sameBox(parsed.data.crop_box, preview.crop_box) ||
+      !sameBox(parsed.data.display_size, preview.display_size) ||
+      !sameBox(parsed.data.new_crop_box, preview.new_crop_box) ||
+      !sameBox(parsed.data.new_display_size, preview.new_display_size) ||
+      Object.keys(pin.plan.margins).some(key =>
+        parsed.data.margins[key as keyof typeof pin.plan.margins] !== pin.plan.margins[key as keyof typeof pin.plan.margins]))
+    throw refuse('The engine reported a save, but the cropped PDF could not be verified. Check the destination before trying again.')
+  return parsed.data.output_sha256
+}
+
 /** A person-selected source and output, separate from the open binder. */
 export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hiddenDevTest,
-  removeStage }: Dependencies): void {
+  removeStage, isActiveWorkingCopy }: Dependencies): void {
   const sources = new WeakMap<WebContents, SourceGrant>()
   const choices = new WeakMap<WebContents, number>()
   const watched = new WeakSet<WebContents>()
@@ -142,19 +234,27 @@ export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hidd
     } catch (error) { throw safeBoundaryError(error) }
   }
 
-  async function engine(command: object): Promise<unknown> {
+  function currentCropSync(event: IpcMainInvokeEvent, source: SourceGrant,
+    pin?: NonNullable<SourceGrant['cropPreview']>): void {
+    currentSourceSync(event, source)
+    if (pin && source.cropPreview !== pin)
+      throw refuse('The crop selection changed. Preview this page and margins again.')
+  }
+
+  async function engine(command: object, errorFor: (reason: unknown) => ExtractUserError = safeEngineError): Promise<unknown> {
     try {
       const reply = await runEngine(command)
-      if (!reply.ok || !reply.result) throw safeEngineError(reply.error)
+      if (!reply.ok || !reply.result) throw errorFor(reply.error)
       return reply.result
     } catch (error) {
       if (error instanceof ExtractUserError) throw error
-      throw safeEngineError(undefined)
+      throw errorFor(undefined)
     }
   }
 
-  ipcMain.handle('extractPages:open', async (event): Promise<ExtractSelection | null> => {
+  ipcMain.handle('extractPages:open', async (event, mode: unknown = 'extract'): Promise<ExtractSelection | null> => {
     assertTrusted(event)
+    if (mode !== 'extract' && mode !== 'crop') throw refuse('Choose a PDF copy operation.')
     if (!watched.has(event.sender)) {
       const sender = event.sender
       const revoke = (): void => {
@@ -171,10 +271,13 @@ export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hidd
     choices.set(event.sender, choice)
     let chosen: string | null
     try {
-      const scripted = hiddenDevTest && process.env.WPT_DEV_EXTRACT_SOURCE
+      const scripted = hiddenDevTest && (mode === 'crop'
+        ? process.env.WPT_DEV_CROP_SOURCE || process.env.WPT_DEV_EXTRACT_SOURCE
+        : process.env.WPT_DEV_EXTRACT_SOURCE)
       if (scripted) chosen = path.resolve(scripted)
       else {
-        const options: Electron.OpenDialogOptions = { title: 'Choose a saved PDF to extract pages',
+        const options: Electron.OpenDialogOptions = { title: mode === 'crop'
+          ? 'Choose a saved PDF to crop a page' : 'Choose a saved PDF to extract pages',
           properties: ['openFile'], filters: pdfFilter }
         const parent = BrowserWindow.fromWebContents(event.sender)
         const result = parent ? await dialog.showOpenDialog(parent, options) : await dialog.showOpenDialog(options)
@@ -191,6 +294,8 @@ export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hidd
       if (error instanceof Error && error.message.includes('128 MiB')) throw refuse('Choose a saved PDF up to 128 MiB.')
       throw refuse('Choose an available saved PDF.')
     }
+    if (isApplicationPrivatePdf(file, isActiveWorkingCopy))
+      throw refuse('Choose an ordinary saved PDF, not a binder working copy or temporary draft.')
     const raw = await engine({ cmd: 'extract_info', path: file.canonical })
     const checked = extractInfoSchema.safeParse(raw)
     if (!checked.success) throw new Error('The PDF page count or labels could not be verified.')
@@ -206,7 +311,7 @@ export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hidd
         throw refuse('The selected PDF changed while it was being inspected. Choose it again.')
     } catch (error) { throw safeBoundaryError(error) }
     const prior = sources.get(event.sender)
-    if (prior) { ++prior.generation; delete prior.preview }
+    if (prior) { ++prior.generation; delete prior.preview; delete prior.cropInfo; delete prior.cropPreview }
     const grant: SourceGrant = { ...file, id: randomUUID(), info: checked.data,
       generation: 0, saving: false }
     sources.set(event.sender, grant)
@@ -218,6 +323,8 @@ export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hidd
     const source = sources.get(event.sender)
     if (source && source.id === id && !source.saving) {
       ++source.generation
+      delete source.cropInfo
+      delete source.cropPreview
       sources.delete(event.sender)
     }
   })
@@ -228,6 +335,7 @@ export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hidd
     if (source && source.id === id && !source.saving) {
       ++source.generation
       delete source.preview
+      delete source.cropPreview
     }
   })
 
@@ -237,6 +345,7 @@ export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hidd
     const plan = requestedPlan(raw, source.info)
     const generation = ++source.generation
     delete source.preview
+    delete source.cropPreview
     const native = await engine({ cmd: 'extract_preview', path: source.canonical, ...plan })
     if (await sourceFor(event, id) !== source || source.generation !== generation)
       throw new Error('The extraction preview changed. Preview the page order again.')
@@ -301,6 +410,104 @@ export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hidd
       const safe = safeBoundaryError(error)
       if (/changed|choose the saved PDF again/i.test(safe.message))
         delete source.preview
+      throw safe
+    } finally {
+      source.saving = false
+    }
+  })
+
+  ipcMain.handle('cropPage:info', async (event, id: unknown, pageIndex: unknown): Promise<CropPageInfo> => {
+    const source = await sourceFor(event, id)
+    if (source.saving) throw refuse('Finish saving the current copy first.')
+    if (!Number.isSafeInteger(pageIndex) || (pageIndex as number) < 0 ||
+        (pageIndex as number) >= source.info.page_count)
+      throw refuse('Choose a physical page in this PDF.')
+    const generation = ++source.generation
+    delete source.preview
+    delete source.cropPreview
+    delete source.cropInfo
+    if (hiddenDevTest && process.env.WPT_DEV_CROP_INFO_FAIL_ONCE === '1' &&
+        !source.devCropInfoFailedOnce) {
+      source.devCropInfoFailedOnce = true
+      throw refuse('The physical page could not be read. Retry this page.')
+    }
+    const native = await engine({ cmd: 'crop_page_info', path: source.canonical,
+      source_sha256: source.info.source_sha256, page_index: pageIndex, include_images: true }, safeCropEngineError)
+    if (await sourceFor(event, id) !== source || source.generation !== generation)
+      throw refuse('The selected page changed. Inspect it again.')
+    const info = matchesCropInfo(native, source, pageIndex as number)
+    currentSourceSync(event, source)
+    source.cropInfo = info
+    return info
+  })
+
+  ipcMain.handle('cropPage:preview', async (event, id: unknown, raw: unknown): Promise<CropPagePreview> => {
+    const source = await sourceFor(event, id)
+    if (source.saving) throw refuse('Finish saving the current copy first.')
+    const plan = requestedCropPlan(raw, source)
+    const generation = ++source.generation
+    delete source.preview
+    delete source.cropPreview
+    const native = await engine({ cmd: 'crop_page_preview', path: source.canonical,
+      ...plan, include_images: true }, safeCropEngineError)
+    if (await sourceFor(event, id) !== source || source.generation !== generation)
+      throw refuse('The crop changed while it was being previewed. Preview again.')
+    const result = matchesCropPreview(native, source, plan)
+    currentSourceSync(event, source)
+    source.cropPreview = { plan, result }
+    return result
+  })
+
+  ipcMain.handle('cropPage:save', async (event, id: unknown, raw: unknown, token: unknown): Promise<ExtractSaved | null> => {
+    const source = await sourceFor(event, id)
+    if (source.saving) throw refuse('Finish saving the current copy first.')
+    const plan = requestedCropPlan(raw, source)
+    source.saving = true
+    try {
+      const pin = source.cropPreview
+      if (!pin || token !== pin.result.preview_id ||
+          plan.page_index !== pin.plan.page_index || plan.source_sha256 !== pin.plan.source_sha256 ||
+          Object.keys(plan.margins).some(key =>
+            plan.margins[key as keyof typeof plan.margins] !== pin.plan.margins[key as keyof typeof plan.margins]))
+        throw refuse('Preview this exact crop before saving.')
+      const { dir, name } = path.parse(source.chosen)
+      let output: string | null
+      try {
+        const scripted = hiddenDevTest && process.env.WPT_DEV_CROP_SAVE
+        if (scripted) output = path.resolve(scripted)
+        else {
+          const options: Electron.SaveDialogOptions = { title: 'Save cropped page as a new PDF',
+            defaultPath: path.join(dir, name + ' - cropped.pdf'), filters: pdfFilter }
+          const parent = BrowserWindow.fromWebContents(event.sender)
+          const chosen = parent ? await dialog.showSaveDialog(parent, options) : await dialog.showSaveDialog(options)
+          output = chosen.canceled || !chosen.filePath ? null : path.resolve(chosen.filePath)
+        }
+      } catch { throw refuse('The save dialog could not open. Try again.') }
+      if (!output) return null
+      if (await sourceFor(event, id) !== source || source.cropPreview !== pin)
+        throw refuse('Preview this crop again before saving.')
+      output = await destination(output, source)
+      currentCropSync(event, source, pin)
+      const stage = createEditCopyStage(output)
+      let saved: ExtractSaved | undefined
+      try {
+        const native = await engine({ cmd: 'crop_page_apply', path: source.canonical,
+          ...plan, preview_id: pin.result.preview_id, output_path: stage.file,
+          include_images: false }, safeCropEngineError)
+        const outputSha256 = matchesCropApply(native, pin, stage.file)
+        currentCropSync(event, source, pin)
+        publishEditCopyStage(stage, output, outputSha256, () => currentCropSync(event, source, pin))
+        saved = { output, outputSha256 }
+        delete source.cropPreview
+        return saved
+      } finally {
+        let cleaned = false
+        try { cleaned = cleanupEditCopyStage(stage, removeStage) } catch { /* report only result status */ }
+        if (!cleaned && saved) saved.cleanupIncomplete = true
+      }
+    } catch (error) {
+      const safe = safeBoundaryError(error)
+      if (/changed|choose the saved PDF again/i.test(safe.message)) delete source.cropPreview
       throw safe
     } finally {
       source.saving = false

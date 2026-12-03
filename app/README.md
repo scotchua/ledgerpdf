@@ -1192,6 +1192,16 @@ working review binders and unsupported annotations require a different workflow.
 Agents use `extract_info`, `extract_preview` and `extract_apply`. Page
 extraction preserves native PDF resources and is unsuitable for redaction.
 
+Choose **Crop a page** in the page tools workspace to set margins on a saved
+PDF. Enter the points to remove from each edge as the page appears on screen
+(72 points per inch). Preview the result and save a separate file. The crop
+changes the visible area of that physical page. Text, images and links beyond
+the new edges remain in the PDF and can still be recovered.
+
+The corresponding agent tools are `crop_page_info`, `crop_page_preview` and
+`crop_page_apply`. They return physical dimensions, native page boxes and the
+chosen margins. The agent's preview contains no page image.
+
 For a read-only comparison of saved PDFs, use `compare_pdf_info` on each file
 to get its revision and page count, then call `compare_pdf_pages` with both
 revisions and the two physical page numbers. Results distinguish changes in

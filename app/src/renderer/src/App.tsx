@@ -3425,7 +3425,7 @@ export default function App(): React.JSX.Element {
         </div>
         <button type="button" className="touch-compare-menu" onClick={openCompare}>Compare pages…</button>
         <button type="button" className="touch-form-copy-menu" onClick={openFormCopy}>Fill a PDF form…</button>
-        <button type="button" className="touch-extract-pages-menu" onClick={openExtract}>Extract pages…</button>
+        <button type="button" className="touch-extract-pages-menu" onClick={openExtract}>Extract / crop…</button>
         <button type="button" className="touch-grand-total-menu" onClick={openGrandTotal}
           disabled={!session.tapes?.length}>Grand total…</button>
       </header>
@@ -3440,7 +3440,7 @@ export default function App(): React.JSX.Element {
           <button className="form-copy-trigger" type="button" onClick={openFormCopy}
             title={`Fill a native PDF form in a new copy  ${MOD}⇧U`}>Fill a form…</button>
           <button className="extract-pages-trigger" type="button" onClick={openExtract}
-            title="Extract selected pages to a new PDF">Extract pages…</button>
+            title="Extract pages or crop one page into a new PDF">Extract / crop…</button>
           <button
             className={openReviewCount ? 'has-open' : ''}
             aria-haspopup="dialog"
@@ -3495,8 +3495,8 @@ export default function App(): React.JSX.Element {
                 Compare pages…</button></p>
               <p className="dz-sub">Have a saved PDF form? <button className="link form-copy-empty-trigger" onClick={openFormCopy}>
                 Fill a copy…</button></p>
-              <p className="dz-sub">Need selected PDF pages? <button className="link extract-pages-empty-trigger" onClick={openExtract}>
-                Extract pages…</button></p>
+              <p className="dz-sub">Working with saved PDF pages? <button className="link extract-pages-empty-trigger" onClick={openExtract}>
+                Extract or crop pages…</button></p>
               {recents.length > 0 && (
                 <div className="recents">
                   <div className="recents-head">

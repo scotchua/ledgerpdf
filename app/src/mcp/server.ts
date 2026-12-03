@@ -65,6 +65,8 @@ import { compareInfoSchema, comparePageNumberSchema, comparePagesSchema,
   compareShaSchema, publicComparison, safeCompareError } from './compare-pages'
 import { EXTRACT_MAX_SELECTED_PAGES, EXTRACT_MAX_SOURCE_PAGES, extractApplySchema,
   extractInfoSchema, extractPreviewSchema, physicalPageNumbersToIndices } from '../shared/extract-pages'
+import { cropApplySchema, cropInfoSchema, cropMarginsSchema, cropPageNumberSchema,
+  cropPreviewSchema, cropShaSchema, publicCropResult, safeCropError } from './crop-page'
 import { grandTotal } from '../renderer/src/tape-grand-total'
 import { matchingWords, readTextWindow, type BinderFindWord, type BinderFindWirePage } from '../shared/binder-find'
 import { besideText } from './mark-position'
@@ -1098,6 +1100,154 @@ registerTool(
     } catch (error) {
       const message = (error as Error).message
       return fail((message === editCopyLiveRefusal ? message : safeFormError(message)) +
+        (cleaned ? '' : ' Private temporary copy cleanup was incomplete.'))
+    }
+  }
+)
+
+const cropLiveRefusal = 'CROP_OPERATION_REFUSED: Crop apply is unavailable during live access.'
+const cropFailure = (error: unknown): string => {
+  const message = typeof error === 'string' ? error : error instanceof Error ? error.message : ''
+  if (message === cropLiveRefusal) return cropLiveRefusal
+  if (message.startsWith('Refusing to overwrite an existing destination')) return 'CROP_OUTPUT_EXISTS'
+  return safeCropError(error)
+}
+const cropSourceSize = (size: number): void => {
+  if (!Number.isSafeInteger(size) || size < 0 || size > 128 * 1024 * 1024) {
+    throw new Error('CROP_UNSUPPORTED_PDF')
+  }
+}
+const sameCropMargins = (a: { left: number; top: number; right: number; bottom: number },
+  b: typeof a): boolean =>
+  a.left === b.left && a.top === b.top && a.right === b.right && a.bottom === b.bottom
+
+registerTool(
+  'crop_page_info',
+  {
+    title: 'Inspect one PDF page for visible cropping',
+    description: 'Read the current geometry and SHA-256 of a 1-based physical PDF page in an approved folder. The label is informational. Cropping changes the visible page area; cropped material remains in the PDF and ordinary page content is preserved. No file or binder is changed.',
+    inputSchema: {
+      path: editCopyPathSchema.describe('Existing regular PDF in an approved folder'),
+      pageNumber: cropPageNumberSchema,
+      sourceSha256: cropShaSchema.optional()
+    }
+  },
+  async ({ path: requested, pageNumber, sourceSha256 }) => {
+    try {
+      const source = resolveEditCopyPdf(requested, 'inspecting a PDF page for cropping')
+      const info = statSync(source)
+      cropSourceSize(info.size)
+      const digest = sha256FileSync(source)
+      if (sourceSha256 && sourceSha256.toLowerCase() !== digest) return fail('CROP_SOURCE_CHANGED')
+      const res = await runEngine({ cmd: 'crop_page_info', path: source,
+        page_index: pageNumber - 1, ...(sourceSha256 ? { source_sha256: digest } : {}),
+        include_images: false })
+      if (!res.ok) return fail(safeCropError(res.error))
+      const parsed = cropInfoSchema.parse(res.result)
+      if (parsed.source_sha256 !== digest || parsed.page_index !== pageNumber - 1 ||
+          resolveEditCopyPdf(requested, 'inspecting a PDF page for cropping') !== source ||
+          !sameEditCopyFile(source, info.dev, info.ino) || sha256FileSync(source) !== digest) {
+        return fail('CROP_SOURCE_CHANGED')
+      }
+      return text(JSON.stringify({ ok: true, result: publicCropResult(parsed, 'info') }, null, 2))
+    } catch (error) {
+      return fail(cropFailure(error))
+    }
+  }
+)
+
+registerTool(
+  'crop_page_preview',
+  {
+    title: 'Preview changing a PDF page CropBox',
+    description: 'Preview nonnegative visual margins in physical PDF points (up to three decimal places) on one 1-based page. Requires the source SHA-256. The preview returns exact new bounds and a preview ID; native image bytes stay out of MCP text. No file or binder is changed.',
+    inputSchema: {
+      path: editCopyPathSchema,
+      pageNumber: cropPageNumberSchema,
+      sourceSha256: cropShaSchema,
+      margins: cropMarginsSchema
+    }
+  },
+  async ({ path: requested, pageNumber, sourceSha256, margins }) => {
+    try {
+      const source = resolveEditCopyPdf(requested, 'previewing a PDF page crop')
+      const info = statSync(source)
+      cropSourceSize(info.size)
+      const digest = sourceSha256.toLowerCase()
+      if (sha256FileSync(source) !== digest) return fail('CROP_SOURCE_CHANGED')
+      const res = await runEngine({ cmd: 'crop_page_preview', path: source,
+        page_index: pageNumber - 1, source_sha256: digest, margins, include_images: false })
+      if (!res.ok) return fail(safeCropError(res.error))
+      const parsed = cropPreviewSchema.parse(res.result)
+      if (parsed.source_sha256 !== digest || parsed.page_index !== pageNumber - 1 ||
+          !sameCropMargins(parsed.margins, margins) ||
+          resolveEditCopyPdf(requested, 'previewing a PDF page crop') !== source ||
+          !sameEditCopyFile(source, info.dev, info.ino) || sha256FileSync(source) !== digest) {
+        return fail('CROP_SOURCE_CHANGED')
+      }
+      return text(JSON.stringify({ ok: true, result: publicCropResult(parsed, 'preview') }, null, 2))
+    } catch (error) {
+      return fail(cropFailure(error))
+    }
+  }
+)
+
+registerTool(
+  'crop_page_apply',
+  {
+    title: 'Create a new PDF copy with one page cropped',
+    description: 'Apply the exact previewed visible crop to a new, absent PDF in an approved folder. Requires source SHA-256 and preview ID. Cropped material remains in the PDF; the original and working binder stay unchanged. Unavailable during live access.',
+    inputSchema: {
+      path: editCopyPathSchema,
+      pageNumber: cropPageNumberSchema,
+      sourceSha256: cropShaSchema,
+      margins: cropMarginsSchema,
+      previewId: cropShaSchema,
+      output: editCopyPathSchema
+    }
+  },
+  async ({ path: requested, pageNumber, sourceSha256, margins, previewId, output }) => {
+    if (owner) return fail(cropLiveRefusal)
+    let cleaned = true
+    try {
+      const source = resolveEditCopyPdf(requested, 'reading a PDF for cropping')
+      const destination = resolveNewEditCopyPdf(output, source)
+      const info = statSync(source)
+      cropSourceSize(info.size)
+      const digest = sourceSha256.toLowerCase()
+      if (sha256FileSync(source) !== digest) return fail('CROP_SOURCE_CHANGED')
+      await assertNoActiveLiveEndpoint()
+      const stage = createEditCopyStage(destination)
+      let publicResult: unknown
+      try {
+        const res = await runEngine({ cmd: 'crop_page_apply', path: source,
+          page_index: pageNumber - 1, source_sha256: digest, margins,
+          preview_id: previewId, output_path: stage.file, include_images: false })
+        if (!res.ok) throw new Error(safeCropError(res.error))
+        const prepared = cropApplySchema.parse(res.result)
+        if (prepared.output_path !== stage.file || prepared.source_sha256 !== digest ||
+            prepared.page_index !== pageNumber - 1 || prepared.preview_id !== previewId ||
+            !sameCropMargins(prepared.margins, margins)) {
+          throw new Error('CROP_VERIFY_FAILED')
+        }
+        publicResult = publicCropResult({ ...prepared, output_path: destination }, 'apply')
+        const liveSnapshot = await assertNoActiveLiveEndpoint()
+        publishEditCopyStage(stage, destination, prepared.output_sha256, () => {
+          if (owner) throw new Error(cropLiveRefusal)
+          if (resolveEditCopyPdf(requested, 'reading a PDF for cropping') !== source ||
+              !sameEditCopyFile(source, info.dev, info.ino) || sha256FileSync(source) !== digest ||
+              resolveNewEditCopyPdf(output, source) !== destination) {
+            throw new Error('CROP_SOURCE_CHANGED')
+          }
+          assertLiveEndpointUnchanged(liveSnapshot)
+          if (owner) throw new Error(cropLiveRefusal)
+        })
+      } finally {
+        cleaned = cleanupEditCopyStage(stage)
+      }
+      return text(JSON.stringify(editCopySuccess(publicResult, cleaned), null, 2))
+    } catch (error) {
+      return fail(cropFailure(error) +
         (cleaned ? '' : ' Private temporary copy cleanup was incomplete.'))
     }
   }
