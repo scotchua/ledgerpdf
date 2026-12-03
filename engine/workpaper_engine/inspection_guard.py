@@ -140,6 +140,14 @@ def _attach_windows_job(kernel=None):
     kernel.CloseHandle.argtypes = [ctypes.c_void_p]
     kernel.CloseHandle.restype = ctypes.c_int
 
+    kernel.GetErrorMode.argtypes = []
+    kernel.GetErrorMode.restype = ctypes.c_uint32
+    kernel.SetErrorMode.argtypes = [ctypes.c_uint32]
+    kernel.SetErrorMode.restype = ctypes.c_uint32
+    # SEM_NOGPFAULTERRORBOX suppresses Windows Error Reporting for this sidecar.
+    kernel.SetErrorMode(kernel.GetErrorMode() | 0x0002)
+    if not kernel.GetErrorMode() & 0x0002:
+        raise ValueError("The PDF cannot be inspected without private crash handling.")
     handle = kernel.CreateJobObjectW(None, None)
     if not handle:
         raise ValueError("The PDF cannot be inspected without a memory limit.")
@@ -156,6 +164,29 @@ def _attach_windows_job(kernel=None):
         kernel.CloseHandle(handle)
         raise ValueError("The PDF cannot be inspected without a memory limit.") from None
     return kernel, handle
+
+
+@contextmanager
+def _linux_inspection_limits():
+    import resource
+    libc = ctypes.CDLL(None, use_errno=True)
+    # Linux may pipe core dumps to a collector even when RLIMIT_CORE is zero.
+    # PR_SET_DUMPABLE disables kernel dump generation for the parser process.
+    prior_dumpable = libc.prctl(3, 0, 0, 0, 0)  # PR_GET_DUMPABLE
+    if prior_dumpable < 0 or libc.prctl(4, 0, 0, 0, 0) != 0:
+        raise ValueError("The PDF cannot be inspected without private crash handling.")
+    core_limits = resource.getrlimit(resource.RLIMIT_CORE)
+    soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+    cap = min(2 * 1024 * 1024 * 1024, hard if hard >= 0 else 2 * 1024 * 1024 * 1024)
+    try:
+        resource.setrlimit(resource.RLIMIT_CORE, (0, core_limits[1]))
+        resource.setrlimit(resource.RLIMIT_AS, (min(soft, cap) if soft >= 0 else cap, hard))
+        yield
+    finally:
+        resource.setrlimit(resource.RLIMIT_AS, (soft, hard))
+        resource.setrlimit(resource.RLIMIT_CORE, core_limits)
+        if prior_dumpable == 1:
+            libc.prctl(4, 1, 0, 0, 0)
 
 
 @contextmanager
@@ -199,13 +230,9 @@ def _memory_guard():
                 monitor.wait(timeout=2)
             raise ValueError("The PDF cannot be inspected without its memory monitor.") from None
     elif sys.platform.startswith("linux"):
-        import resource
-        soft, hard = resource.getrlimit(resource.RLIMIT_AS)
-        cap = min(2 * 1024 * 1024 * 1024, hard if hard >= 0 else 2 * 1024 * 1024 * 1024)
-        try:
-            resource.setrlimit(resource.RLIMIT_AS, (min(soft, cap) if soft >= 0 else cap, hard))
-        except (OSError, ValueError):
-            raise ValueError("The PDF cannot be inspected without a memory limit.") from None
+        with _linux_inspection_limits():
+            yield
+        return
     elif sys.platform == "win32":
         try:
             windows_job = _attach_windows_job()

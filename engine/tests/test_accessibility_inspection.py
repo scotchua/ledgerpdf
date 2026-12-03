@@ -382,6 +382,9 @@ def test_windows_job_memory_limit_abi_and_failure_cleanup():
         def __init__(self, assign=True):
             self.closed = []
             self.raw_info = None
+            self.error_mode = 1
+            self.GetErrorMode = Fn(lambda: self.error_mode)
+            self.SetErrorMode = Fn(lambda flags: setattr(self, "error_mode", flags))
             self.CreateJobObjectW = Fn(lambda _security, _name: 123)
             self.GetCurrentProcess = Fn(lambda: 456)
             self.SetInformationJobObject = Fn(self.set_info)
@@ -395,6 +398,7 @@ def test_windows_job_memory_limit_abi_and_failure_cleanup():
     kernel = Kernel()
     returned, handle = guard._attach_windows_job(kernel)
     assert returned is kernel and handle == 123
+    assert kernel.error_mode == 3
     size, raw = kernel.raw_info
     assert size == 144
     assert struct.unpack_from("<I", raw, 16)[0] == 0x100
@@ -410,17 +414,24 @@ def test_windows_job_memory_limit_abi_and_failure_cleanup():
 
 
 def test_linux_limit_and_windows_job_cleanup_are_explicit(monkeypatch):
-    import resource
+    resource = pytest.importorskip("resource")
     original_platform = guard.sys.platform
     try:
         recorded = []
+        calls = []
+        def prctl(command, value, *_unused):
+            calls.append((command, value))
+            return 1 if command == 3 else 0
+        monkeypatch.setattr(guard.ctypes, "CDLL", lambda *_a, **_k: SimpleNamespace(prctl=prctl))
         monkeypatch.setattr(resource, "getrlimit", lambda _kind: (-1, -1))
         monkeypatch.setattr(resource, "setrlimit",
                             lambda kind, limits: recorded.append((kind, limits)))
         monkeypatch.setattr(guard.sys, "platform", "linux")
         with guard._memory_guard():
             pass
-        assert recorded == [(resource.RLIMIT_AS, (2 * 1024 * 1024 * 1024, -1))]
+        assert recorded == [(resource.RLIMIT_CORE, (0, -1)), (resource.RLIMIT_AS, (2 * 1024 * 1024 * 1024, -1)),
+                            (resource.RLIMIT_AS, (-1, -1)), (resource.RLIMIT_CORE, (-1, -1))]
+        assert calls == [(3, 0), (4, 0), (4, 1)]
         monkeypatch.setattr(guard.sys, "platform", "win32")
         closed = []
         monkeypatch.setattr(guard, "_attach_windows_job",
