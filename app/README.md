@@ -625,7 +625,12 @@ page".
 navigates (and the page number is editable — type to jump). The `Move ↑` /
 `Move ↓` toolbar buttons reorder the selected page and deliberately leave you on
 it; they disable at the ends of the binder rather than silently doing nothing.
-The thumbnail rail scrolls to keep the current page visible.
+The thumbnail rail draws the pages near the visible part of the list. Jumping
+to page 500 goes directly to its thumbnail. A long binder keeps its physical
+page order, logical labels, selection and review marks as you scroll. Focus
+the rail to navigate with the arrow keys, Home, End, Page Up or Page Down.
+Choose **Move to…** to place the selected pages at a physical position in
+one step. **Use last position** moves them together to the end.
 
 ## Default folder for file dialogs
 
@@ -1614,6 +1619,5 @@ Findings from dogfooding actual tax-software output, each pinned by a test:
 - Flatten burns **our** marks only; annotations that came in on a source page
   stay annotations. Deliberate for now — worth revisiting when a binder first
   goes to someone outside the firm.
-- Thumbnails render eagerly as they mount; a 300-page binder needs windowing.
 - Recovery retains one previous generation, not a configurable history. There
   is not yet a recent-engagement/recovery browser.

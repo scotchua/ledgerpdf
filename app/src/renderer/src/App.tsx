@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import { BookmarkPanel } from './components/BookmarkPanel'
 import { applyRepagination, createRepaginationTemplate, parseRepaginationTemplate,
@@ -44,6 +44,7 @@ import { AgentAccessPanel } from './components/AgentAccessPanel'
 import { PageView } from './components/PageView'
 import { ThumbnailRail } from './components/ThumbnailRail'
 import { previewFindTapeComparison, saveFindTapeComparison, type FindTapeComparisonPreview } from './find-tape-comparison'
+import { MovePagesTo } from './components/MovePagesTo'
 import { MARK_COLOR } from './components/MarkLayer'
 import { forgetDoc } from './pdf'
 import { followUpFootingException } from './footing-exceptions'
@@ -189,6 +190,16 @@ function sourceMatches(source: SourceDoc, probe: ProbeWire): boolean {
 
 export default function App(): React.JSX.Element {
   const [session, setSession] = useState<Session>(newSession)
+  const lastSources = useRef(session.sources)
+  useLayoutEffect(() => {
+    const currentSources = new Map(session.sources.map(source => [source.id, source]))
+    for (const previous of lastSources.current) {
+      const current = currentSources.get(previous.id)
+      if (!current || current.path !== previous.path || current.kind !== previous.kind ||
+          current.fingerprint?.sha256 !== previous.fingerprint?.sha256) forgetDoc(previous.id)
+    }
+    lastSources.current = session.sources
+  }, [session.sources])
   /** The binder PDF being edited. The document itself, not a companion file. */
   const [binderPath, setBinderPath] = useState<string | null>(null)
   const [selected, setSelected] = useState<Set<string>>(new Set())
@@ -2199,7 +2210,8 @@ export default function App(): React.JSX.Element {
   const adoptSession = useCallback(
     (next: Session, path: string | null, note: string, clean: boolean) => {
       cancelFindSelection()
-      for (const s of next.sources) forgetDoc(s.id)
+      const sourceIds = new Set([...liveRefs.current.session.sources, ...next.sources].map(source => source.id))
+      for (const id of sourceIds) forgetDoc(id)
       liveDocumentId.current = crypto.randomUUID()
       liveRefs.current.documentId = liveDocumentId.current
       past.current = []
@@ -3879,6 +3891,8 @@ export default function App(): React.JSX.Element {
               role="separator"
             />
             <PageView
+              pageMoveAction={<MovePagesTo key={liveDocumentId.current} pages={pages} count={count} selectedIds={targetIds}
+                move={(ids, before) => apply(movePages(session, ids, before), 'Moved selected pages.')} />}
               session={session}
               documentId={liveDocumentId.current}
               markReveal={markReveal}
@@ -3916,6 +3930,7 @@ export default function App(): React.JSX.Element {
               onTextShape={(id, text) => setSession((prev) => updateShape(prev, id, { text }))}
             />
             <ThumbnailRail
+              key={liveDocumentId.current}
               session={session}
               selected={selected}
               currentId={current?.id ?? null}

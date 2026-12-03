@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   SHAPE_COLORS,
   formatBinderPageLabel,
@@ -12,24 +12,24 @@ import {
 } from '../session'
 import { renderThumb } from '../pdf'
 import { MARK_COLOR } from './MarkLayer'
+import { ROW_CHROME, THUMB_WIDTH, thumbnailAt, thumbnailGeometry, thumbnailOffsets, thumbnailWindow } from './thumbnail-window'
 
 function Thumb({ session, page }: { session: Session; page: BinderPage }): React.JSX.Element {
-  const [url, setUrl] = useState<string | null>(null)
   const src = sourceOf(session, page)
+  const identity = src ? `${src.id}:${src.path}:${src.kind}:${src.fingerprint?.sha256 ?? ''}:${page.index}:${page.rotate}` : ''
+  const [image, setImage] = useState<{ identity: string; url: string } | null>(null)
 
   useEffect(() => {
-    let live = true
+    const controller = new AbortController()
     if (!src) return
-    renderThumb(src.id, src.path, page.index, page.rotate, 132, src.kind)
-      .then((u) => live && setUrl(u))
-      .catch(() => live && setUrl(null))
-    return () => {
-      live = false
-    }
-  }, [src?.id, src?.path, src?.kind, page.index, page.rotate])
+    renderThumb(src.id, src.path, page.index, page.rotate, THUMB_WIDTH, src.kind, controller.signal)
+      .then((url) => { if (!controller.signal.aborted) setImage({ identity, url }) })
+      .catch(() => { if (!controller.signal.aborted) setImage(null) })
+    return () => controller.abort()
+  }, [identity])
 
-  return url ? (
-    <img className="thumb-img" src={url} alt="" draggable={false} />
+  return image?.identity === identity ? (
+    <img className="thumb-img" src={image.url} alt="" draggable={false} />
   ) : (
     <div className="thumb-img thumb-placeholder" />
   )
@@ -78,38 +78,218 @@ export function ThumbnailRail({
   onReorder
 }: Props): React.JSX.Element {
   const [dropAt, setDropAt] = useState<number | null>(null)
+  const [dragPage, setDragPage] = useState<string | null>(null)
+  const dragY = useRef<number | null>(null)
+  const gesture = useRef<{ pointer: number; page: string; ids: string[]; x: number; y: number; active: boolean } | null>(null)
+  const [viewport, setViewport] = useState({ width: 155, height: 600, top: 0 })
   const railRef = useRef<HTMLDivElement>(null)
+  const focusId = useRef<string | null>(null)
   const marks = useMemo(() => marksByPage(session), [session.marks])
+  const offsets = useMemo(() => thumbnailOffsets(session.pages, viewport.width), [session.pages, viewport.width])
+  const visible = thumbnailWindow(offsets, viewport.top, viewport.height)
+  const mounted = Array.from({ length: visible.end - visible.start }, (_, n) => visible.start + n)
+  const pinned = dragPage ? session.pages.findIndex(page => page.id === dragPage) : -1
+  if (pinned >= 0 && pinned < visible.start) mounted.unshift(pinned)
+  if (pinned >= visible.end && pinned >= 0) mounted.push(pinned)
 
-  // Keep the current page visible. On a 62-page binder, navigating with the
-  // keyboard or the page controls otherwise scrolls the selection off-screen.
+  useLayoutEffect(() => {
+    const rail = railRef.current
+    if (!rail) return
+    const measure = () => {
+      const style = getComputedStyle(rail)
+      const width = rail.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight)
+      setViewport({ width, height: rail.clientHeight, top: rail.scrollTop })
+    }
+    const observer = new ResizeObserver(measure)
+    observer.observe(rail)
+    measure()
+    return () => observer.disconnect()
+  }, [])
+
+  const clearDrag = useCallback(() => {
+    const pointer = gesture.current?.pointer
+    gesture.current = null
+    dragY.current = null
+    const rail = railRef.current
+    if (pointer !== undefined && rail?.hasPointerCapture(pointer)) rail.releasePointerCapture(pointer)
+    setDropAt(null)
+    setDragPage(null)
+  }, [])
+
+  useLayoutEffect(() => { clearDrag() }, [session.pages, clearDrag])
   useEffect(() => {
-    if (!currentId || !railRef.current) return
-    const el = railRef.current.querySelector(`[data-page-id="${currentId}"]`)
-    el?.scrollIntoView({ block: 'nearest' })
-  }, [currentId])
+    const clear = clearDrag
+    const escape = (event: KeyboardEvent) => { if (event.key === 'Escape') clear() }
+    window.addEventListener('pointerup', clear)
+    window.addEventListener('blur', clear)
+    window.addEventListener('keydown', escape, true)
+    return () => {
+      window.removeEventListener('pointerup', clear)
+      window.removeEventListener('blur', clear)
+      window.removeEventListener('keydown', escape, true)
+    }
+  }, [clearDrag])
+
+  useEffect(() => {
+    const rail = railRef.current
+    if (!rail || !dragPage) return
+    let previous = performance.now()
+    let frame = 0
+    const scroll = (now: number): void => {
+      const elapsed = Math.min(now - previous, 50) / 1000
+      previous = now
+      const y = dragY.current
+      if (y !== null) {
+        const bounds = rail.getBoundingClientRect()
+        const edge = Math.min(56, bounds.height / 4)
+        const depth = y < bounds.top + edge ? (y - bounds.top - edge) / edge :
+          y > bounds.bottom - edge ? (y - bounds.bottom + edge) / edge : 0
+        if (depth) rail.scrollTop += Math.sign(depth) * Math.min(1, depth * depth) * 6000 * elapsed
+      }
+      frame = requestAnimationFrame(scroll)
+    }
+    frame = requestAnimationFrame(scroll)
+    return () => cancelAnimationFrame(frame)
+  }, [dragPage])
+
+  // Current page can be outside the mounted window. Scroll to its reserved
+  // position without mounting intervening thumbnails.
+  useLayoutEffect(() => {
+    const rail = railRef.current
+    if (!rail || !currentId) return
+    const i = session.pages.findIndex((p) => p.id === currentId)
+    if (i < 0) return
+    const previous = rail.scrollTop
+    const padding = parseFloat(getComputedStyle(rail).paddingTop)
+    const top = offsets[i] + padding
+    const bottom = offsets[i + 1] + padding - 8
+    if (top < previous) rail.scrollTop = top
+    else if (bottom > previous + rail.clientHeight) rail.scrollTop = bottom - rail.clientHeight
+    if (previous !== rail.scrollTop) setViewport((v) => ({ ...v, top: rail.scrollTop }))
+  }, [currentId, offsets])
+
+  useEffect(() => {
+    if (!focusId.current) return
+    const card = Array.from(railRef.current?.querySelectorAll<HTMLElement>('.thumb') ?? [])
+      .find((node) => node.dataset.pageId === focusId.current)
+    if (card) {
+      card.focus({ preventScroll: true })
+      focusId.current = null
+    }
+  }, [currentId, visible.start, visible.end])
 
   const dragIds = (id: string): string[] =>
     selected.has(id) ? session.pages.filter((p) => selected.has(p.id)).map((p) => p.id) : [id]
 
+  const insertionAt = (clientY: number): number => {
+    const rail = railRef.current
+    if (!rail) return 0
+    const y = clientY - rail.getBoundingClientRect().top - parseFloat(getComputedStyle(rail).paddingTop) + rail.scrollTop
+    if (y <= 0) return 0
+    if (y >= offsets[offsets.length - 1]) return session.pages.length
+    const i = thumbnailAt(offsets, y)
+    return y < (offsets[i] + offsets[i + 1]) / 2 ? i : i + 1
+  }
+
+  const choose = (id: string, e: { shiftKey: boolean; metaKey: boolean; ctrlKey: boolean }) =>
+    onSelect(id, e.shiftKey ? 'range' : e.metaKey || e.ctrlKey ? 'toggle' : 'single')
+
+  const keyPage = (i: number, mode: 'single' | 'range') => {
+    const p = session.pages[Math.max(0, Math.min(session.pages.length - 1, i))]
+    if (!p) return
+    focusId.current = p.id
+    onSelect(p.id, mode)
+  }
+
   return (
     <div
-      className="rail"
+      className={dragPage ? 'rail rail-dragging' : 'rail'}
       ref={railRef}
-      onDragLeave={(e) => {
-        if (e.currentTarget === e.target) setDropAt(null)
+      role="listbox"
+      aria-label="Binder pages"
+      aria-activedescendant={mounted.some(i => session.pages[i].id === currentId) ? `thumb-${currentId}` : undefined}
+      aria-multiselectable="true"
+      tabIndex={0}
+      onScroll={(e) => {
+        const rail = e.currentTarget
+        const top = rail.scrollTop
+        if (gesture.current?.active && dragY.current !== null) setDropAt(insertionAt(dragY.current))
+        const next = thumbnailWindow(offsets, top, rail.clientHeight)
+        const focused = document.activeElement as HTMLElement | null
+        if (focused?.classList.contains('thumb')) {
+          const index = session.pages.findIndex((p) => p.id === focused.dataset.pageId)
+          if (index < next.start || index >= next.end) rail.focus({ preventScroll: true })
+        }
+        setViewport((v) => ({ ...v, top }))
+      }}
+      onKeyDown={(e) => {
+        if (!['ArrowDown', 'ArrowUp', 'Home', 'End', 'PageDown', 'PageUp', 'Enter', ' '].includes(e.key)) return
+        e.preventDefault()
+        const target = e.target as HTMLElement
+        const focusedIndex = target.classList.contains('thumb')
+          ? session.pages.findIndex((p) => p.id === target.dataset.pageId)
+          : session.pages.findIndex((p) => p.id === currentId)
+        const i = focusedIndex >= 0 ? focusedIndex : thumbnailAt(offsets, viewport.top)
+        if (e.key === 'Enter' || e.key === ' ') {
+          const page = session.pages[i]
+          if (page) choose(page.id, e)
+          return
+        }
+        const step = Math.max(1, Math.floor(viewport.height / Math.max(1, offsets[i + 1] - offsets[i])))
+        keyPage(e.key === 'Home' ? 0 : e.key === 'End' ? session.pages.length - 1 :
+          i + (e.key === 'ArrowDown' ? 1 : e.key === 'ArrowUp' ? -1 : e.key === 'PageDown' ? step : -step),
+          e.shiftKey ? 'range' : 'single')
+      }}
+      onPointerMove={(e) => {
+        const pending = gesture.current
+        if (!pending || pending.pointer !== e.pointerId) return
+        if (!(e.buttons & 1)) { clearDrag(); return }
+        if (!pending.active) {
+          if (Math.hypot(e.clientX - pending.x, e.clientY - pending.y) < 6) return
+          pending.active = true
+          // The rail survives when a card scrolls out of the rendered window.
+          e.currentTarget.setPointerCapture(e.pointerId)
+          setDragPage(pending.page)
+        }
+        e.preventDefault()
+        const bounds = e.currentTarget.getBoundingClientRect()
+        const inColumn = e.clientX >= bounds.left && e.clientX < bounds.right
+        dragY.current = inColumn ? Math.max(bounds.top, Math.min(bounds.bottom - 1, e.clientY)) : null
+        setDropAt(dragY.current === null ? null : insertionAt(dragY.current))
+      }}
+      onPointerCancel={clearDrag}
+      onLostPointerCapture={clearDrag}
+      onPointerUp={(e) => {
+        const pending = gesture.current
+        if (!pending || pending.pointer !== e.pointerId) return
+        const bounds = e.currentTarget.getBoundingClientRect()
+        const inside = e.clientX >= bounds.left && e.clientX < bounds.right &&
+          e.clientY >= bounds.top && e.clientY < bounds.bottom
+        clearDrag()
+        if (pending.active && inside) onReorder(pending.ids, insertionAt(e.clientY))
       }}
     >
-      {session.pages.map((page, i) => {
+      {mounted.map((i, ordinal) => {
+        const page = session.pages[i]
+        const gap = offsets[i] - (ordinal ? offsets[mounted[ordinal - 1] + 1] : 0)
         const label = formatBinderPageLabel(session, i)
         const pageMarks = marks.get(page.id) ?? []
         // The rail is where review coverage is read at a glance, so a status
         // shows as the frame colour rather than another badge to hunt for.
         const status = statusOf(session, page.id)
+        const geometry = thumbnailGeometry(page, viewport.width)
         return (
+        <Fragment key={page.id}>
+        {gap > 0 && <div className="thumb-spacer" aria-hidden="true" style={{ height: gap }} />}
         <div
-          key={page.id}
+          id={`thumb-${page.id}`}
           data-page-id={page.id}
+          role="option"
+          aria-posinset={i + 1}
+          aria-setsize={session.pages.length}
+          aria-label={`Physical page ${i + 1}${label && label !== String(i + 1) ? `, label ${label}` : ''}${status ? `, ${status.label}` : ''}`}
+          aria-selected={selected.has(page.id)}
+          tabIndex={currentId === page.id || (!currentId && i === 0) ? 0 : -1}
           className={[
             'thumb',
             selected.has(page.id) ? 'is-selected' : '',
@@ -119,41 +299,26 @@ export function ThumbnailRail({
           ]
             .filter(Boolean)
             .join(' ')}
+          style={{ height: geometry.slotHeight + ROW_CHROME - 8 }}
           title={`${pageProvenance(session, page)}${page.rotate ? ` · rotated ${page.rotate}°` : ''}${
             pageMarks.length ? ` · ${pageMarks.length} mark${pageMarks.length === 1 ? '' : 's'}` : ''
           }${status ? ` · ${status.label}` : ''}`}
-          draggable
-          onDragStart={(e) => {
-            e.dataTransfer.effectAllowed = 'move'
-            e.dataTransfer.setData('application/x-wpt-pages', JSON.stringify(dragIds(page.id)))
+          onPointerDown={(e) => {
+            if (e.pointerType !== 'mouse' || e.button !== 0 || !e.isPrimary) return
+            gesture.current = { pointer: e.pointerId, page: page.id, ids: dragIds(page.id),
+              x: e.clientX, y: e.clientY, active: false }
           }}
-          onDragOver={(e) => {
-            if (!e.dataTransfer.types.includes('application/x-wpt-pages')) return
-            e.preventDefault()
-            const box = e.currentTarget.getBoundingClientRect()
-            setDropAt(e.clientY < box.top + box.height / 2 ? i : i + 1)
-          }}
-          onDrop={(e) => {
-            const raw = e.dataTransfer.getData('application/x-wpt-pages')
-            setDropAt(null)
-            if (!raw) return
-            e.preventDefault()
-            onReorder(JSON.parse(raw) as string[], dropAt ?? i)
-          }}
-          onMouseDown={(e) =>
-            onSelect(page.id, e.shiftKey ? 'range' : e.metaKey || e.ctrlKey ? 'toggle' : 'single')
-          }
+          onClick={(e) => choose(page.id, e)}
         >
+          <div className="thumb-sheet-slot" style={{ height: geometry.slotHeight }}>
           <div
             className="thumb-frame"
-            style={
-              status
-                ? { borderColor: SHAPE_COLORS[status.color], borderWidth: 2, padding: 0 }
-                : undefined
-            }
+            style={{ width: geometry.sheetWidth, height: geometry.sheetHeight,
+              boxShadow: status ? `0 0 0 2px ${SHAPE_COLORS[status.color]}` : undefined }}
           >
             <Thumb session={session} page={page} />
             {pageMarks.length > 0 && <MarkDots marks={pageMarks} />}
+          </div>
           </div>
           <div className="thumb-meta">
             <span className="thumb-num">{i + 1}</span>
@@ -171,8 +336,11 @@ export function ThumbnailRail({
             {page.rotate !== 0 && <span className="thumb-badge">{page.rotate}°</span>}
           </div>
         </div>
+        </Fragment>
         )
       })}
+      {mounted.length > 0 && <div className="thumb-spacer" aria-hidden="true"
+        style={{ height: offsets[session.pages.length] - offsets[mounted[mounted.length - 1] + 1] }} />}
     </div>
   )
 }
