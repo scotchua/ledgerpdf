@@ -1776,6 +1776,11 @@ export function tapeMetrics(size?: number): { charW: number; lineH: number; pad:
  * workpaper.
  */
 export function tapeRunning(entries: TapeEntry[]): number[] {
+  return tapeRunningCents(entries).map((cents) => cents / 100)
+}
+
+/** Integer cent replay shared with read-only aggregations; same 10-key steps. */
+export function tapeRunningCents(entries: TapeEntry[]): number[] {
   let cents = 0
   return entries.map((e, i) => {
     const v = e.value
@@ -1795,7 +1800,7 @@ export function tapeRunning(entries: TapeEntry[]): number[] {
       // agent-written session must not be able to poison a total.
       if (v !== 0) cents = Math.round(cents / v)
     }
-    return cents / 100
+    return cents
   })
 }
 

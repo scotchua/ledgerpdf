@@ -65,6 +65,7 @@ import { compareInfoSchema, comparePageNumberSchema, comparePagesSchema,
   compareShaSchema, publicComparison, safeCompareError } from './compare-pages'
 import { EXTRACT_MAX_SELECTED_PAGES, EXTRACT_MAX_SOURCE_PAGES, extractApplySchema,
   extractInfoSchema, extractPreviewSchema, physicalPageNumbersToIndices } from '../shared/extract-pages'
+import { grandTotal } from '../renderer/src/tape-grand-total'
 import { matchingWords, readTextWindow, type BinderFindWord, type BinderFindWirePage } from '../shared/binder-find'
 import { besideText } from './mark-position'
 import { recordFiling, routeUnfiled } from './filing'
@@ -2469,6 +2470,26 @@ registerTool(
       } : {}),
       ...(outstandingExceptionId ? { outstandingExceptionId } : {})
     }))
+  }
+)
+
+registerTool(
+  'binder_tape_grand_total',
+  {
+    title: 'Total selected calculator tapes',
+    description: 'Read an exact signed arithmetic total from 1–100 distinct saved calculator tapes, in the supplied order, summing each tape’s displayed result after per-step cent rounding. Each row reports stable tape/page IDs, page number and label, title, currentDifferenceCents (current tape minus recorded expected cents, or null without a saved footing), and all saved openFindings by original ID/page/detail. Findings remain open even if current arithmetic now agrees, the tape moved, or its footing is absent. This reads saved source identities/text, not PDF pixels, and is not a new verification or sign-off. Rejects missing, invalid or unsafe arithmetic and repeated source evidence. Read-only: no binder, journal or source-file change.',
+    inputSchema: {
+      tapeIds: z.array(z.string().min(1).max(120)).min(1).max(100)
+        .refine((ids) => new Set(ids).size === ids.length)
+        .describe('Ordered distinct stable tp_* IDs from binder_annotations')
+    }
+  },
+  async ({ tapeIds }) => {
+    try {
+      return text(JSON.stringify(grandTotal(session, tapeIds)))
+    } catch (error) {
+      return fail((error as Error).message)
+    }
   }
 )
 
