@@ -1,6 +1,7 @@
 # LedgerPDF iPad reader prototype
 
-This is an offline, read-only iPad PDF reader. It opens a local PDF through a
+This offline iPad app reads an original PDF and can save a separate annotated
+copy. It opens a local PDF through a
 security-scoped, coordinated read into an immutable snapshot (128 MiB limit).
 It shows physical page position and native PDF page labels, including blank,
 Unicode, and duplicate labels. PDFKit renders the visible CropBox, rotation,
@@ -22,10 +23,18 @@ occurrences. Close Find to give the page more room while keeping the selected
 text highlighted. Scans without a saved text layer need OCR before Find can
 read them. The search reports incomplete coverage when it reaches a limit.
 
-The app uses only Apple PDFKit, CoreGraphics, Foundation, SwiftUI, and UIKit.
-It does not expose editable workpaper sessions, private review status or
-notes, annotation editing, OCR, or external link opening. Phone, web, and
-physical iPad use are outside this tested prototype.
+**Add note** places one standard PDF sticky note on an eligible page. Tap the
+page, enter the note, and review the preview. Choose a folder in Files and a
+new filename to save. Recipients with a PDF annotation viewer can read the
+note text. LedgerPDF preserves the original bytes and prior annotations and
+checks that the source still matches when it publishes the copy.
+
+The note writer supports single-revision, classic cross-reference PDFs up to
+32 MiB and 200 pages. Signed, encrypted, tagged, form, attachment, and private
+workpaper PDFs remain available for reading when supported by the reader.
+Saving a note adds a revision, so another note on that copy is outside this
+pilot. LedgerPDF uses the installed Apple frameworks. Physical iPad, Apple
+Pencil, and third-party Files provider behavior await device testing.
 
 ## Reproduce the synthetic Simulator check
 
@@ -36,6 +45,8 @@ The fixture generator uses the already installed Python test environment
 engine/.venv/bin/python ipad/Tests/make_fixture.py /tmp/ledgerpdf-reader-test.pdf
 engine/.venv/bin/python ipad/Tests/make_outline_fixture.py /tmp/ledgerpdf-outline-test.pdf
 engine/.venv/bin/python ipad/Tests/make_find_fixture.py /tmp/ledgerpdf-find-test.pdf
+note_fixtures="$(mktemp -d)"
+engine/.venv/bin/python ipad/Tests/make_note_fixture.py "$note_fixtures"
 # Use an installed, booted iPad simulator. Replace this value with its UDID.
 sim_id='<UDID>'
 build_dir="$(mktemp -d)"
@@ -47,6 +58,9 @@ container="$(xcrun simctl get_app_container "$sim_id" org.ledgerpdf.reader data)
 cp /tmp/ledgerpdf-reader-test.pdf "$container/Documents/ledgerpdf-reader-test.pdf"
 cp /tmp/ledgerpdf-outline-test.pdf "$container/Documents/ledgerpdf-outline-test.pdf"
 cp /tmp/ledgerpdf-find-test.pdf "$container/Documents/ledgerpdf-find-test.pdf"
+cp "$note_fixtures/ordinary.pdf" "$container/Documents/ledgerpdf-note-test.pdf"
+cp "$note_fixtures/private.pdf" "$container/Documents/ledgerpdf-note-protected-test.pdf"
+cp "$note_fixtures/ordinary.pdf" "$container/Documents/ledgerpdf-note-change-test.pdf"
 xcodebuild -project ipad/LedgerPDFReader.xcodeproj -scheme LedgerPDFReader \
   -configuration Debug -destination "id=$sim_id" -derivedDataPath "$build_dir" \
   -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO test
@@ -70,3 +84,7 @@ SHA-256 with the original fixture after the run.
 `FindUITests` uses the separate Debug-only `--reader-find-fixture` argument.
 It checks two identical phrases on the same page, a match on a rotated blue
 text line, original page labels, keyboard navigation and visible highlights.
+
+`NoteUITests` checks a Unicode sticky note on a rotated, zoomed page, the
+accessible placement action, cancellation, and refusal of protected or
+changed sources. Recopy the three note fixtures before repeating these tests.

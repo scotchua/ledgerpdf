@@ -123,6 +123,22 @@ struct OfflinePDFOutlineVerifier {
         precondition(guardedRows[5].title == "Blank label" &&
                      guardedRows[5].kind == .invalid,
                      "The conservative escaped-NUL byte guard was not applied")
+        let compressedLegacy = try LocalPDF.open(url: URL(fileURLWithPath:
+            fixture.path + ".compressed-legacy.pdf"))
+        let compressedRows = try handoff(compressedLegacy).rows
+        precondition(compressedRows[1].kind == .destination &&
+                     compressedRows[2].kind == .destination &&
+                     compressedRows[3].kind == .destination &&
+                     compressedRows[5].title == "Blank label" &&
+                     compressedRows[5].kind == .invalid,
+                     "Compressed object-stream legacy names were misrouted or blocked ordinary navigation")
+        let incremental = try LocalPDF.open(url: URL(fileURLWithPath:
+            fixture.path + ".incremental-legacy.pdf"))
+        let incrementalRows = try handoff(incremental).rows
+        precondition(incrementalRows[1].kind == .destination &&
+                     incrementalRows[3].kind == .destination &&
+                     incrementalRows[5].kind == .invalid,
+                     "Incremental PDF was blocked or its legacy name was guessed")
         let unsafeTitle = try LocalPDF.open(url: URL(fileURLWithPath:
             fixture.path + ".unsafe-title.pdf"))
         let safeTitle = try handoff(unsafeTitle)

@@ -8,7 +8,9 @@ import UniformTypeIdentifiers
 struct ReaderView: View {
     #if DEBUG
     private let initialDocument: URL?
+    private let noteTestSourceChangeOnSave: Bool
     #endif
+    private let noteTestDestination: URL?
     @State private var pdf: LocalPDF?
     @State private var fileName = ""
     @State private var currentPageIndex = 0
@@ -42,16 +44,31 @@ struct ReaderView: View {
     @State private var collapsedOutlineIDs: Set<String> = []
     @State private var outlineSheetHandoff = false
     @State private var outlineFocusRequest = 0
+    @State private var noteArmed = false
+    @State private var noteChecking = false
+    @State private var showingNoteDraft = false
+    @State private var notePageIndex: Int?
+    @State private var notePoint: CGPoint?
+    @State private var noteText = ""
+    @State private var noteFilename = "Note copy.pdf"
+    @State private var notePrepared: PDFNoteCopyResult?
+    @State private var notePreviewImage: UIImage?
+    @State private var noteBusy = false
+    @State private var noteError: String?
+    @State private var noteGeneration = 0
     @FocusState private var pageEntryFocused: Bool
     @AccessibilityFocusState private var outlineButtonFocused: Bool
     @AccessibilityFocusState private var positionAccessibilityFocused: Bool
 
     #if DEBUG
-    init(initialDocument: URL? = nil) {
+    init(initialDocument: URL? = nil, noteTestDestination: URL? = nil,
+         noteTestSourceChangeOnSave: Bool = false) {
         self.initialDocument = initialDocument
+        self.noteTestDestination = noteTestDestination
+        self.noteTestSourceChangeOnSave = noteTestSourceChangeOnSave
     }
     #else
-    init() {}
+    init() { noteTestDestination = nil }
     #endif
 
     var body: some View {
@@ -127,6 +144,7 @@ struct ReaderView: View {
                         openOutline()
                     } label: {
                         Label("Outline", systemImage: "list.bullet.indent")
+                            .frame(minWidth: 44, minHeight: 44)
                     }
                     .disabled(pdf == nil)
                     .keyboardShortcut("b", modifiers: .command)
@@ -135,7 +153,18 @@ struct ReaderView: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
+                        beginNote()
+                    } label: {
+                        Label("Add note", systemImage: "note.text.badge.plus")
+                            .frame(minWidth: 44, minHeight: 44)
+                    }
+                    .disabled(pdf == nil || noteChecking || noteBusy || showingNoteDraft)
+                    .accessibilityIdentifier("reader.note.arm")
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
                         closeOutline(restoreFocus: false)
+                        cancelNote()
                         showingFind = true
                     } label: {
                         Label("Find", systemImage: "magnifyingglass")
@@ -175,6 +204,26 @@ struct ReaderView: View {
                 outlinePanel
                     .presentationDetents([.large])
             }
+            .sheet(isPresented: $showingNoteDraft, onDismiss: cancelNote) {
+                if let notePageIndex, let notePoint, let pdf {
+                    ReaderNotePanel(
+                        contents: $noteText, filename: $noteFilename,
+                        physicalPage: notePageIndex + 1,
+                        originalLabel: pdf.page(at: notePageIndex)?.label ?? "",
+                        location: notePoint, previewImage: notePreviewImage,
+                        hasCurrentPreview: notePrepared != nil && notePreviewImage != nil,
+                        working: noteBusy, error: noteError,
+                        onPreview: prepareNote, onSave: saveNoteCopy,
+                        onCancel: cancelNote,
+                        onFolderError: { noteError = "Could not choose a folder in Files. Try Save note copy again." },
+                        testDestination: noteTestDestination
+                    )
+                    .interactiveDismissDisabled(noteBusy)
+                }
+            }
+            .onChange(of: noteText) { old, new in
+                if old != new { invalidatePreparedNote() }
+            }
             .onOpenURL { url in
                 guard url.isFileURL else {
                     message = "Only local PDF files can be opened."
@@ -195,6 +244,7 @@ struct ReaderView: View {
                 opening = false
                 invalidateFind(clearWorker: true)
                 invalidateOutline()
+                cancelNote()
             }
         }
     }
@@ -214,7 +264,9 @@ struct ReaderView: View {
             onOpenLink: { link, viewport in
                 findLandingRect = nil
                 navigate(pdf.go(to: link, from: viewport), in: pdf)
-            }
+            },
+            placingNote: noteArmed,
+            onPlaceNote: { pageIndex, point in placeNote(pageIndex: pageIndex, point: point) }
         )
         .accessibilityIdentifier("reader.canvas")
     }
@@ -252,7 +304,8 @@ struct ReaderView: View {
     }
 
     private func openOutline() {
-        guard let pdf else { return }
+        guard let pdf, !noteBusy, !showingNoteDraft else { return }
+        cancelNote()
         showingFind = false
         showingOutline = true
         outlineSheet = !outlineLandscape
@@ -437,6 +490,30 @@ struct ReaderView: View {
                     .lineLimit(2)
                     .accessibilityIdentifier("reader.pageLabel")
             }
+            if noteArmed {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Tap the page where the note belongs, or place it at the visible center.")
+                        .accessibilityIdentifier("reader.note.placementHint")
+                    HStack(spacing: 8) {
+                        Button("Place at center of visible page") {
+                            guard let viewport = visibleViewport(in: pdf) else {
+                                message = "Wait for the page to settle, then try Place at center again."
+                                return
+                            }
+                            placeNote(pageIndex: viewport.pageIndex, point: viewport.center)
+                        }
+                        .accessibilityIdentifier("reader.note.placeVisibleCenter")
+                        Spacer(minLength: 4)
+                        Button("Cancel note") { cancelNote() }
+                            .accessibilityIdentifier("reader.note.cancelPlacement")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+                    .frame(minHeight: 44)
+                }
+                .font(.subheadline)
+            }
+            if noteChecking { ProgressView("Checking this PDF for notes…") }
             if !showingFind, let report = findReport, !report.matches.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(findPositionText(in: report))
@@ -477,6 +554,7 @@ struct ReaderView: View {
             return
         }
         openSequence += 1
+        cancelNote()
         let request = openSequence
         opening = true
         message = nil
@@ -516,6 +594,7 @@ struct ReaderView: View {
 
     private func navigate(_ target: NavigationTarget?, in pdf: LocalPDF) {
         guard let target, (0..<pdf.pageCount).contains(target.pageIndex) else { return }
+        cancelNote()
         findLandingRect = nil
         selectedFindID = nil
         currentPageIndex = target.pageIndex
@@ -663,5 +742,140 @@ struct ReaderView: View {
         let next = current.map { ($0 + offset + count) % count }
             ?? (offset < 0 ? count - 1 : 0)
         selectFindMatch(report.matches[next])
+    }
+
+    private func beginNote() {
+        guard let pdf, !noteChecking, !noteBusy else { return }
+        closeOutline(restoreFocus: false)
+        cancelNote()
+        noteChecking = true
+        let generation = noteGeneration
+        Task {
+            do {
+                try await pdf.checkNoteEligibility()
+                guard self.pdf === pdf, generation == noteGeneration else { return }
+                noteChecking = false
+                noteArmed = true
+                showingFind = false
+                message = nil
+            } catch {
+                guard self.pdf === pdf, generation == noteGeneration else { return }
+                noteChecking = false
+                message = error.localizedDescription
+            }
+        }
+    }
+
+    private func placeNote(pageIndex: Int, point: CGPoint) {
+        guard noteArmed, let pdf, pageIndex == currentPageIndex,
+              pdf.page(at: pageIndex) != nil else { return }
+        noteArmed = false
+        notePageIndex = pageIndex
+        notePoint = point
+        noteText = ""
+        notePrepared = nil
+        notePreviewImage = nil
+        noteError = nil
+        let stem = URL(fileURLWithPath: fileName).deletingPathExtension().lastPathComponent
+        #if DEBUG
+        // Disposable UI tests can run repeatedly without clobbering an
+        // earlier output. The release flow keeps a human-readable default.
+        if noteTestDestination != nil {
+            noteFilename = "\(stem) note copy \(UUID().uuidString.prefix(8)).pdf"
+        } else {
+            noteFilename = "\(stem) note copy.pdf"
+        }
+        #else
+        noteFilename = "\(stem) note copy.pdf"
+        #endif
+        showingNoteDraft = true
+    }
+
+    private func invalidatePreparedNote() {
+        noteGeneration += 1
+        notePrepared = nil
+        notePreviewImage = nil
+        noteError = nil
+    }
+
+    private func cancelNote() {
+        noteGeneration += 1
+        noteArmed = false
+        noteChecking = false
+        noteBusy = false
+        showingNoteDraft = false
+        notePrepared = nil
+        notePreviewImage = nil
+        notePageIndex = nil
+        notePoint = nil
+        noteError = nil
+    }
+
+    private func prepareNote() {
+        guard let pdf, let pageIndex = notePageIndex, let point = notePoint,
+              showingNoteDraft, !noteBusy,
+              !noteText.isEmpty, noteText.count <= 1000 else { return }
+        invalidatePreparedNote()
+        let generation = noteGeneration
+        let contents = noteText
+        noteBusy = true
+        Task {
+            do {
+                let prepared = try await pdf.prepareNote(pageIndex: pageIndex, point: point, contents: contents)
+                guard generation == noteGeneration, self.pdf === pdf,
+                      notePageIndex == pageIndex, notePoint == point,
+                      noteText == contents, showingNoteDraft else { return }
+                let bytes = prepared.data
+                let previewPNG = await Task.detached(priority: .userInitiated) {
+                    PDFDocument(data: bytes)?.page(at: pageIndex)?
+                        .thumbnail(of: CGSize(width: 700, height: 900), for: .cropBox).pngData()
+                }.value
+                guard generation == noteGeneration, self.pdf === pdf,
+                      noteText == contents, showingNoteDraft else { return }
+                notePreviewImage = previewPNG.flatMap(UIImage.init(data:))
+                notePrepared = notePreviewImage == nil ? nil : prepared
+                noteBusy = false
+                if notePreviewImage == nil { noteError = "The note preview could not be displayed. Try Preview again." }
+            } catch {
+                guard generation == noteGeneration, self.pdf === pdf else { return }
+                noteBusy = false
+                noteError = error.localizedDescription
+            }
+        }
+    }
+
+    private func saveNoteCopy(to directory: URL) {
+        guard let pdf, let prepared = notePrepared, let pageIndex = notePageIndex,
+              let point = notePoint, showingNoteDraft, !noteBusy,
+              prepared.pageIndex == pageIndex, notePreviewImage != nil else { return }
+        let generation = noteGeneration
+        let filename = noteFilename
+        noteBusy = true
+        noteError = nil
+        Task {
+            do {
+                #if DEBUG
+                if noteTestSourceChangeOnSave, let initialDocument,
+                   initialDocument.lastPathComponent == "ledgerpdf-note-change-test.pdf" {
+                    let handle = try FileHandle(forWritingTo: initialDocument)
+                    try handle.seekToEnd()
+                    try handle.write(contentsOf: Data([0x20]))
+                    try handle.close()
+                }
+                #endif
+                let published = try await pdf.publishNote(prepared, to: directory, filename: filename)
+                guard generation == noteGeneration, self.pdf === pdf,
+                      notePageIndex == pageIndex, notePoint == point,
+                      noteFilename == filename, showingNoteDraft else { return }
+                cancelNote()
+                message = published.cleanupWarning
+                    ? "Note copy saved as \(published.url.lastPathComponent). A temporary file may remain in the chosen folder."
+                    : "Note copy saved as \(published.url.lastPathComponent)."
+            } catch {
+                guard generation == noteGeneration, self.pdf === pdf else { return }
+                noteBusy = false
+                noteError = error.localizedDescription
+            }
+        }
     }
 }

@@ -813,6 +813,20 @@ The desktop view, `binder_review_queue`, generated cover summary, and send-out
 preflight all call the same pure `reviewSnapshot()`. This is the important part:
 four review surfaces cannot quietly develop four definitions of "open."
 
+Removing a page retains each open footing exception and its follow-up history.
+The Review center shows the former physical page number and label. Follow-up
+continues under the same exception ID, including after save and reopen. A page
+that later occupies the same position gets its own identity. Keep at least one
+page in the binder so the open findings can be saved in the PDF. A binder with
+removed-page findings requires a LedgerPDF reader that supports format 11.
+An already saved binder from an older release can only show the findings it
+still contains.
+
+The agent's working summary includes historical findings. A newly generated
+cover gives the count of these open exceptions and leaves their financial
+details and journal entries in the editable binder. Refresh an existing cover
+after removing pages if you plan to send it.
+
 ## Drawn annotations
 
 Rectangle, ellipse, line, arrow, highlighter and text note — drag to draw. Hold

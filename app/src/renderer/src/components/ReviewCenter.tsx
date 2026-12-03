@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { SHAPE_COLORS } from '../session'
-import type { ReviewSnapshot } from '../review'
+import { footingPageLocation, type ReviewSnapshot } from '../review'
 import { evidenceLocation } from '../handoff'
 import type { FilingSection } from '../review-filing'
 
@@ -163,8 +163,12 @@ export function ReviewCenter({
               {snapshot.footingExceptions.map((item) => (
                 <article className="review-item footing-exception" key={item.id}>
                   <div className="review-item-head">
-                    <button className="review-page-link" onClick={() => onJump(item.page)}>p.{item.pageNumber}</button>
-                    <span title={item.sourceName}>{item.sourceName}</span>
+                    {item.pageNumber !== null
+                      ? <button className="review-page-link" onClick={() => onJump(item.page)}>{footingPageLocation(item)}</button>
+                      : <span>{footingPageLocation(item)}</span>}
+                    {item.removedPage
+                      ? <span>Former label <bdi>{item.removedPage.label || '(blank)'}</bdi></span>
+                      : <span title={item.sourceName}>{item.sourceName}</span>}
                     <b>Footing exception {item.id}</b>
                   </div>
                   <p>{item.detail}</p>

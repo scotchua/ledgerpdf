@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -111,8 +112,30 @@ def ordinary(path: Path) -> None:
         pdf.docinfo["/Title"] = "Benign synthetic #00 marker"
         pdf.save(str(path) + ".nul-guard.pdf")
     with pikepdf.open(path) as pdf:
+        last_child = pdf.Root.Outlines.First.First.Next.Next.Next.Next
+        pdf.Root.Dests[Name.Alias] = Array([pdf.pages[0].obj, Name.Fit])
+        pdf.Root.Dests[Name("/Alias\x00Tail")] = Array([pdf.pages[4].obj, Name.Fit])
+        last_child.Dest = Name("/Alias\x00Tail")
+        compressed = Path(str(path) + ".compressed-legacy.pdf")
+        pdf.save(compressed, object_stream_mode=pikepdf.ObjectStreamMode.generate)
+    # The marker is inside a compressed object stream. A global raw #00 scan
+    # would incorrectly authorize the truncated C-string lookup of /Alias.
+    compressed_bytes = compressed.read_bytes()
+    assert b"#00" not in compressed_bytes and b"/ObjStm" in compressed_bytes
+    compressed_xref = int(re.search(rb"startxref\s+(\d+)\s+%%EOF\s*$", compressed_bytes).group(1))
+    assert not compressed_bytes[compressed_xref:].startswith(b"xref")
+    with pikepdf.open(path) as pdf:
         pdf.Root.Outlines.First.Title = String("Section\u202eX\nControl\u2028Tail")
         pdf.save(str(path) + ".unsafe-title.pdf")
+    with pikepdf.open(path) as pdf:
+        root_number, root_generation = pdf.Root.objgen
+        size = int(pdf.trailer.Size)
+    original = path.read_bytes()
+    prior = int(re.search(rb"startxref\s+(\d+)\s+%%EOF\s*$", original).group(1))
+    appendix = (f"\nxref\n0 1\n0000000000 65535 f \n"
+                f"trailer << /Size {size} /Root {root_number} {root_generation} R /Prev {prior} >>\n"
+                f"startxref\n{len(original) + 1}\n%%EOF\n").encode("ascii")
+    Path(str(path) + ".incremental-legacy.pdf").write_bytes(original + appendix)
 
 
 def deep(path: Path) -> None:

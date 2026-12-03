@@ -23,7 +23,9 @@ import { checkGraphicState, usedGraphicAssets, type GraphicAsset, type GraphicSt
 
 // v8 preserves figure destinations and independent footing exceptions.
 // v9 adds graphic artwork; v10 protects the saved calculator register.
-export const SESSION_FORMAT_VERSION = 10
+export const SESSION_FORMAT_VERSION = 11
+const MEMORY_SESSION_VERSION = 10
+const DETACHED_FINDING_SESSION_VERSION = 11
 const GRAPHIC_SESSION_VERSION = 9
 const TEXT_SESSION_VERSION = 8
 
@@ -839,6 +841,37 @@ export function newSession(): Session {
   return { formatVersion: TEXT_SESSION_VERSION, sources: [], pages: [], seq: 0 }
 }
 
+/** Repair old counters using every live or historically retained generated ID. */
+function sequenceHighWater(session: Partial<Session>): number {
+  let maximum = Number.isSafeInteger(session.seq) && (session.seq ?? -1) >= 0 ? session.seq! : 0
+  const see = (value: unknown): void => {
+    if (typeof value !== 'string') return
+    const match = /^(?:src|pg|mk|tp|sh|ln|bm|je|fx|run)_(\d+)$/.exec(value)
+    if (!match) return
+    const number = Number(match[1])
+    if (Number.isSafeInteger(number)) maximum = Math.max(maximum, number)
+  }
+  for (const list of [session.sources, session.pages, session.marks, session.tapes,
+    session.shapes, session.links, session.bookmarks, session.journal]) {
+    if (!Array.isArray(list)) continue
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue
+      see(item.id)
+      if ('run' in item) see(item.run)
+    }
+  }
+  for (const finding of session.footingExceptions ?? []) {
+    see(finding.id)
+    see(finding.page)
+    see(finding.markId)
+    see(finding.tapeId)
+    see(finding.run)
+    for (const followUp of finding.followUps ?? []) see(followUp.run)
+  }
+  see(session.activeRun)
+  return maximum
+}
+
 /**
  * Scrub control characters out of text that came from a PDF.
  *
@@ -871,7 +904,10 @@ export function baseName(p: string): string {
  * Importing the same file twice is allowed and yields a distinct source.
  */
 export function addSource(session: Session, probe: ProbeWire): Session {
-  let seq = session.seq
+  let seq = sequenceHighWater(session)
+  if (seq + probe.n_pages + 1 > Number.MAX_SAFE_INTEGER) {
+    throw new Error('The binder has no remaining safe IDs for imported pages.')
+  }
   const sourceId = `src_${++seq}`
   const source: SourceDoc = {
     id: sourceId,
@@ -1191,11 +1227,18 @@ export function rotatePages(session: Session, ids: string[], delta: number): Ses
 
 export function deletePages(session: Session, ids: string[]): Session {
   const idSet = new Set(ids)
+  const removedPages = new Map(session.pages.flatMap((page, index) => idSet.has(page.id)
+    ? [[page.id, { pageNumber: index + 1, label: formatBinderPageLabel(session, index) }] as const]
+    : []))
+  const detachesFinding = session.footingExceptions?.some((finding) =>
+    !finding.removedPage && removedPages.has(finding.page)) ?? false
   const pages = session.pages.filter((p) => !idSet.has(p.id))
   // Drop sources that no longer contribute any page.
   const used = new Set(pages.map((p) => p.source))
   return {
     ...session,
+    seq: sequenceHighWater(session),
+    ...(detachesFinding ? { formatVersion: DETACHED_FINDING_SESSION_VERSION } : {}),
     pages,
     sources: session.sources.filter((s) => used.has(s.id)),
     // Anything anchored to a deleted page goes with it (undo restores both).
@@ -1206,7 +1249,10 @@ export function deletePages(session: Session, ids: string[]): Session {
       ? { links: session.links.filter((l) => !idSet.has(l.page) && !idSet.has(l.target)) }
       : {}),
     ...(session.tapes ? { tapes: session.tapes.filter((t) => !idSet.has(t.page)) } : {}),
-    ...(session.footingExceptions ? { footingExceptions: session.footingExceptions.filter((e) => !idSet.has(e.page)) } : {}),
+    ...(session.footingExceptions ? { footingExceptions: session.footingExceptions.map((finding) =>
+      finding.removedPage || !removedPages.has(finding.page) ? finding
+        : { ...finding, removedPage: removedPages.get(finding.page)! }
+    ) } : {}),
     ...(session.shapes ? { shapes: session.shapes.filter((x) => !idSet.has(x.page)) } : {}),
     ...(session.statuses
       ? {
@@ -1259,17 +1305,29 @@ export function endRun(session: Session): Session {
  */
 export function toSaved(session: Session): Session {
   checkGraphicState(session)
+  const livePageIds = new Set(session.pages.map((page) => page.id))
+  const exceptions = footingExceptionsSchema.safeParse(session.footingExceptions ?? [])
+  if (!exceptions.success || exceptions.data.some((item) =>
+    item.removedPage ? livePageIds.has(item.page) : !livePageIds.has(item.page))) {
+    throw new Error('The footing findings have damaged page identity; the binder was not saved.')
+  }
+  if (session.pages.length === 0 && exceptions.data.length > 0) {
+    throw new Error('Add a page before saving this binder so its open footing findings remain in the record.')
+  }
   if (session.calculatorMemoryCents !== undefined &&
       !Number.isSafeInteger(session.calculatorMemoryCents)) {
     throw new Error('The calculator memory is invalid; the binder was not saved.')
   }
   const ended = endRun(session)
   const saved = ended.calculatorMemoryCents === undefined
-    ? ended : { ...ended, calculatorMemoryCents: ended.calculatorMemoryCents || 0 }
+    ? { ...ended, seq: sequenceHighWater(ended) }
+    : { ...ended, seq: sequenceHighWater(ended), calculatorMemoryCents: ended.calculatorMemoryCents || 0 }
   const graphicAssets = usedGraphicAssets(session, true)
   const hasGraphics = !!Object.keys(graphicAssets).length || !!saved.graphicStamps?.length ||
     !!saved.marks?.some(mark => mark.kind === 'graphic')
-  const formatVersion = saved.calculatorMemoryCents !== undefined ? SESSION_FORMAT_VERSION
+  const formatVersion = exceptions.data.some((item) => item.removedPage)
+    ? DETACHED_FINDING_SESSION_VERSION
+    : saved.calculatorMemoryCents !== undefined ? MEMORY_SESSION_VERSION
     : hasGraphics ? GRAPHIC_SESSION_VERSION : TEXT_SESSION_VERSION
   if (!hasGraphics) {
     // Keep text-only v8 files byte-compatible with the old model. This also
@@ -3193,7 +3251,9 @@ export function toExportSpec(
 export function parseSession(raw: unknown): { session: Session } | { error: string } {
   if (typeof raw !== 'object' || raw === null) return { error: 'not a session file' }
   const s = raw as Partial<Session>
-  if (typeof s.formatVersion !== 'number') return { error: 'missing formatVersion' }
+  if (!Number.isInteger(s.formatVersion) || !s.formatVersion || s.formatVersion < 1) {
+    return { error: 'missing or invalid formatVersion' }
+  }
   if (s.formatVersion > SESSION_FORMAT_VERSION) {
     return {
       error: `session was written by a newer version (format ${s.formatVersion}, this build reads ${SESSION_FORMAT_VERSION})`
@@ -3219,14 +3279,19 @@ export function parseSession(raw: unknown): { session: Session } | { error: stri
   }
   const pageIds = new Set(s.pages.map((p) => p.id))
   const exceptions = s.footingExceptions === undefined ? undefined : footingExceptionsSchema.safeParse(s.footingExceptions)
-  if (exceptions && (!exceptions.success || exceptions.data.some((item) => !pageIds.has(item.page)))) {
+  if (exceptions && (!exceptions.success || exceptions.data.some((item) =>
+    item.removedPage ? pageIds.has(item.page) || s.formatVersion! < DETACHED_FINDING_SESSION_VERSION
+      : !pageIds.has(item.page)))) {
     return { error: 'The saved footing exceptions are damaged. No changes were made.' }
+  }
+  if (s.pages.length === 0 && exceptions?.success && exceptions.data.length > 0) {
+    return { error: 'The saved footing exceptions have no physical page to carry the binder. No changes were made.' }
   }
   if (s.tapes !== undefined && !Array.isArray(s.tapes)) return { error: 'Invalid saved calculator tapes.' }
   if (s.calculatorMemoryCents !== undefined && !Number.isSafeInteger(s.calculatorMemoryCents)) {
     return { error: 'The saved calculator memory is invalid. No changes were made.' }
   }
-  if (s.calculatorMemoryCents !== undefined && s.formatVersion < SESSION_FORMAT_VERSION) {
+  if (s.calculatorMemoryCents !== undefined && s.formatVersion < MEMORY_SESSION_VERSION) {
     return { error: 'This saved calculator memory requires binder format 10. No changes were made.' }
   }
   for (const tape of s.tapes ?? []) {
@@ -3244,9 +3309,11 @@ export function parseSession(raw: unknown): { session: Session } | { error: stri
   }
   const handoff = s.handoff === undefined ? undefined : handoffSchema.safeParse(s.handoff)
   if (handoff && !handoff.success) return { error: 'The compilation handoff is damaged or unsupported; it was not discarded.' }
-  const seq = typeof s.seq === 'number' ? s.seq : s.pages.length + s.sources.length
+  const seq = sequenceHighWater(s)
   const parsed: Session = {
-      formatVersion: s.calculatorMemoryCents !== undefined ? SESSION_FORMAT_VERSION
+      formatVersion: exceptions?.success && exceptions.data.some((item) => item.removedPage)
+        ? DETACHED_FINDING_SESSION_VERSION
+        : s.calculatorMemoryCents !== undefined ? MEMORY_SESSION_VERSION
         : usesGraphicStamps(s) ? GRAPHIC_SESSION_VERSION : TEXT_SESSION_VERSION,
       ...(s.graphicAssets ? { graphicAssets: s.graphicAssets } : {}),
       ...(s.graphicStamps ? { graphicStamps: s.graphicStamps } : {}),

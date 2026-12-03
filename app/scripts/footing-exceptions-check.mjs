@@ -9,7 +9,7 @@ import {
 import {
   followUpFootingException, footingExceptionCoverSnapshot, recordFootingException
 } from '../src/renderer/src/footing-exceptions'
-import { reviewSnapshot } from '../src/renderer/src/review'
+import { footingPageRemoval, reviewSnapshot } from '../src/renderer/src/review'
 import { ReviewCenter } from '../src/renderer/src/components/ReviewCenter'
 import { SendOutPreflight } from '../src/renderer/src/components/SendOutPreflight'
 
@@ -107,9 +107,28 @@ assert.ok('error' in parseSession({ ...session, footingExceptions: [{
   ...session.footingExceptions[1], followUps: [{ ...session.footingExceptions[1].followUps[0], actor: 'human' }]
 }] }), 'agent follow-up cannot be relabeled human while retaining its run')
 
-const deleted = deletePages(session, [page])
-assert.equal(reviewSnapshot(deleted).footingExceptions.length, 0, 'deleted page removes its exceptions')
-assert.equal(deleted.footingExceptions?.length, 0)
+assert.equal(footingPageRemoval(session, [page]).blocked, true, 'last-page deletion would leave findings unsavable')
+const twoPages = { ...session, pages: [...session.pages, { ...session.pages[0], id: 'pg_other' }] }
+assert.equal(footingPageRemoval(twoPages, [page]).blocked, false)
+const deleted = deletePages(twoPages, [page])
+const removedReview = reviewSnapshot(deleted)
+assert.equal(removedReview.footingExceptions.length, 2)
+assert.deepEqual(removedReview.footingExceptions.map(item => item.id), [first.id, second.id])
+assert(removedReview.footingExceptions.every(item => item.pageNumber === null && item.page === page &&
+  item.removedPage.pageNumber === 1 && item.followUps.length === 1))
+assert.deepEqual(removedReview.readiness.find(item => item.kind === 'footing-exceptions').pageIds, [])
+const subsequent = followUpFootingException(deleted, first.id, 'Requested an update', 'AB')
+assert.equal(footingExceptionCoverSnapshot(subsequent.session), footingExceptionCoverSnapshot(deleted),
+  'private follow-up leaves count-only printed cover current')
+const removedHtml = renderToStaticMarkup(createElement(ReviewCenter, {
+  snapshot: removedReview, tab: 'attention', onTab() {}, onJump() {}, onResolve() {},
+  onFollowUpFooting() {}, onRevert() {}, onResolveHandoff() {}, filingSections: [],
+  reviewerInitials: 'RV', onRecordFiling() {}, onClose() {}
+}))
+assert(removedHtml.includes('Source page removed (formerly p.1)') && removedHtml.includes('Recomputed and requested source support'))
+assert(!removedHtml.includes('class="review-page-link"'), 'detached findings have no source jump')
+assert(renderToStaticMarkup(createElement(SendOutPreflight, { snapshot: removedReview, onClose() {} }))
+  .includes('Source page removed (formerly p.1)'))
 
 // A v7 binder kept the generated note and structured foot journal, but page
 // Reviewed used to hide the discrepancy. A copied phrase alone is insufficient.

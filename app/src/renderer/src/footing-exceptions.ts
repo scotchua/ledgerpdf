@@ -15,6 +15,10 @@ const followUpSchema = attributionSchema.extend({
 export const footingExceptionSchema = attributionSchema.extend({
   id: z.string().min(1),
   page: z.string().min(1),
+  removedPage: z.object({
+    pageNumber: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+    label: z.string().max(2048).refine((value) => Array.from(value).length <= 1024)
+  }).strict().optional(),
   detail: z.string().trim().min(1),
   tapeId: z.string().min(1).optional(),
   markId: z.string().min(1).optional(),
@@ -91,17 +95,19 @@ export function followUpFootingException(
   }
 }
 
-/** Old or hand-edited binders may contain stale references; only live pages queue. */
+/** Findings remain open after the physical page is removed. */
 export function footingExceptions(session: Session): FootingException[] {
-  const pageIds = new Set(session.pages.map((page) => page.id))
-  return (session.footingExceptions ?? []).filter((item) => pageIds.has(item.page))
+  return session.footingExceptions ?? []
 }
 
 /** Stable cover freshness key for the facts the printed summary actually uses. */
 export function footingExceptionCoverSnapshot(session: Session): string {
-  return JSON.stringify(footingExceptions(session)
+  const findings = footingExceptions(session)
+  const current = findings.filter((item) => !item.removedPage)
     .map((item) => ({ id: item.id, page: item.page, detail: item.detail, followUpCount: item.followUps.length }))
-    .sort((a, b) => a.id.localeCompare(b.id)))
+    .sort((a, b) => a.id.localeCompare(b.id))
+  const removedCount = findings.length - current.length
+  return JSON.stringify(removedCount ? { current, removedCount } : current)
 }
 
 /**

@@ -1,7 +1,7 @@
 import Foundation
+import CryptoKit
 import CoreGraphics
 import PDFKit
-import CryptoKit
 
 /// Physical PDF metadata. The label is native PDF metadata and may be empty or duplicated.
 struct PageInfo {
@@ -83,7 +83,8 @@ enum LocalPDFError: Error {
     case unsafePDFAction
 }
 
-/// A read-only PDF snapshot. The original URL is not retained after open.
+/// A read-only PDF snapshot. The original URL is retained only so that an
+/// explicitly requested separate copy can recheck its source revision.
 /// The UI must render pages itself and use `internalLinks(on:)` for taps; handing
 /// `document` to an action-enabled PDFView would bypass this link whitelist.
 final class LocalPDF {
@@ -92,11 +93,12 @@ final class LocalPDF {
 
     private let snapshot: Data
     let sourceSHA256: String
+    private let sourceURL: URL
     let document: PDFDocument
     private let coreDocument: CGPDFDocument
     private var current: NavigationTarget
     private var backStack: [NavigationTarget] = []
-    private let sourceContainsEscapedNameNUL: Bool
+    private let legacyNameLookupSafe: Bool
 
     var pageCount: Int { document.pageCount }
     var currentPageIndex: Int { current.pageIndex }
@@ -129,15 +131,41 @@ final class LocalPDF {
         }
     }
 
+    func checkNoteEligibility() async throws {
+        let bytes = snapshot
+        let eligibility = await Task.detached(priority: .userInitiated) {
+            PDFNoteCopy.checkEligibility(snapshot: bytes)
+        }.value
+        guard eligibility.eligible else {
+            throw PDFNoteCopyError.unsupported(eligibility.reason ?? "Choose an ordinary saved PDF for a note copy.")
+        }
+    }
+
+    func prepareNote(pageIndex: Int, point: CGPoint, contents: String) async throws -> PDFNoteCopyResult {
+        let bytes = snapshot
+        return try await Task.detached(priority: .userInitiated) {
+            try PDFNoteCopy.make(snapshot: bytes, pageIndex: pageIndex, point: point, contents: contents)
+        }.value
+    }
+
+    func publishNote(_ prepared: PDFNoteCopyResult, to directory: URL,
+                     filename: String) async throws -> NotePublishedCopy {
+        let bytes = snapshot
+        let source = sourceURL
+        return try await Task.detached(priority: .userInitiated) {
+            let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+            guard digest == prepared.sourceSHA256 else { throw NotePublishError.sourceChanged }
+            return try NoteFilePublisher.publish(prepared.data, source: source, expectedSourceSHA256: digest,
+                                                 directory: directory, filename: filename)
+        }.value
+    }
+
     private init(snapshot: Data, document: PDFDocument, coreDocument: CGPDFDocument,
-                 containsEscapedNameNUL: Bool) {
+                 sourceURL: URL, legacyNameLookupSafe: Bool) {
         self.snapshot = snapshot
+        self.sourceURL = sourceURL
         self.sourceSHA256 = SHA256.hash(data: snapshot).map { String(format: "%02x", $0) }.joined()
-        // CoreGraphics exposes PDF names as NUL-terminated C strings. A PDF
-        // name containing #00 could otherwise alias a shorter dictionary key.
-        // This conservative byte check may disable name destinations when the
-        // same literal appears elsewhere in the PDF; direct arrays still work.
-        self.sourceContainsEscapedNameNUL = containsEscapedNameNUL
+        self.legacyNameLookupSafe = legacyNameLookupSafe
         self.document = document
         self.coreDocument = coreDocument
         self.current = NavigationTarget(pageIndex: 0, point: nil)
@@ -158,11 +186,11 @@ final class LocalPDF {
         if let coordinatorError { throw coordinatorError }
         guard let readResult else { throw LocalPDFError.unreadablePDF }
         let bytes = try readResult.get()
-        let containsEscapedNameNUL = bytes.range(of: Data("#00".utf8)) != nil
         guard let provider = CGDataProvider(data: bytes as CFData),
               let core = CGPDFDocument(provider), core.numberOfPages > 0,
               !core.isEncrypted else { throw LocalPDFError.unreadablePDF }
-        guard !hasDocumentAction(core, containsEscapedNameNUL: containsEscapedNameNUL) else {
+        let legacyNameLookupSafe = safeLegacyNameLookup(snapshot: bytes, core: core)
+        guard !hasDocumentAction(core, legacyNameLookupSafe: legacyNameLookupSafe) else {
             throw LocalPDFError.unsafePDFAction
         }
         guard let pdf = PDFDocument(data: bytes), pdf.pageCount == core.numberOfPages,
@@ -179,11 +207,24 @@ final class LocalPDF {
             }
         }
         return LocalPDF(snapshot: bytes, document: pdf, coreDocument: core,
-                        containsEscapedNameNUL: containsEscapedNameNUL)
+                        sourceURL: url, legacyNameLookupSafe: legacyNameLookupSafe)
+    }
+
+    /// Legacy /Dests keys are exposed to CoreGraphics only as NUL-terminated
+    /// C strings. Inspect the raw bytes only when this catalog actually has
+    /// that namespace; classic physical xref validation refuses compressed or
+    /// incremental revisions whose hidden names raw scanning cannot rule out.
+    static func safeLegacyNameLookup(snapshot: Data, core: CGPDFDocument) -> Bool {
+        guard let catalog = core.catalog else { return false }
+        var legacy: CGPDFDictionaryRef?
+        guard CGPDFDictionaryGetDictionary(catalog, "Dests", &legacy), legacy != nil else {
+            return false
+        }
+        return PDFNoteCopy.hasSafeClassicNameLookup(snapshot: snapshot)
     }
 
     private static func hasDocumentAction(_ pdf: CGPDFDocument,
-                                          containsEscapedNameNUL: Bool) -> Bool {
+                                          legacyNameLookupSafe: Bool) -> Bool {
         guard let catalog = pdf.catalog else { return true }
         var value: CGPDFObjectRef?
         if CGPDFDictionaryGetObject(catalog, "AA", &value) { return true }
@@ -199,7 +240,7 @@ final class LocalPDF {
                 guard CGPDFDictionaryGetDictionary(catalog, "OpenAction", &action), let action,
                       name(action, "S") == "GoTo",
                       let destination = destinationArray(action, "D", in: pdf,
-                          containsEscapedNameNUL: containsEscapedNameNUL),
+                          legacyNameLookupSafe: legacyNameLookupSafe),
                       destinationPageIndex(destination, pdf) != nil else { return true }
             }
         }
@@ -221,12 +262,12 @@ final class LocalPDF {
 
     static func destinationArray(_ dictionary: CGPDFDictionaryRef, _ key: String,
                                  in pdf: CGPDFDocument,
-                                 containsEscapedNameNUL: Bool) -> CGPDFArrayRef? {
+                                 legacyNameLookupSafe: Bool) -> CGPDFArrayRef? {
         var direct: CGPDFArrayRef?
         if CGPDFDictionaryGetArray(dictionary, key, &direct), let direct { return direct }
         var named: UnsafePointer<CChar>?
         if CGPDFDictionaryGetName(dictionary, key, &named), let named,
-           !containsEscapedNameNUL,
+           legacyNameLookupSafe,
            let bytes = rawNameBytes(named) {
             return namedDestination(bytes, namespace: .legacyName, in: pdf)
         }
@@ -394,11 +435,11 @@ final class LocalPDF {
             if CGPDFDictionaryGetDictionary(rawAnnotation, "A", &action), let action {
                 guard Self.name(action, "S") == "GoTo",
                       let resolved = Self.destinationArray(action, "D", in: coreDocument,
-                          containsEscapedNameNUL: sourceContainsEscapedNameNUL) else { continue }
+                          legacyNameLookupSafe: legacyNameLookupSafe) else { continue }
                 destinationArray = resolved
             } else {
                 guard let resolved = Self.destinationArray(rawAnnotation, "Dest", in: coreDocument,
-                    containsEscapedNameNUL: sourceContainsEscapedNameNUL) else { continue }
+                    legacyNameLookupSafe: legacyNameLookupSafe) else { continue }
                 destinationArray = resolved
             }
             guard let destinationArray,

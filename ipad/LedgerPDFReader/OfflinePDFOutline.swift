@@ -62,7 +62,7 @@ final class OfflinePDFOutlineWorker: @unchecked Sendable {
         }
         let sha = SHA256.hash(data: snapshot).map { String(format: "%02x", $0) }.joined()
         let parser = OutlineParser(core: core, display: display, sourceSHA256: sha,
-            containsEscapedNameNUL: snapshot.range(of: Data("#00".utf8)) != nil)
+            legacyNameLookupSafe: LocalPDF.safeLegacyNameLookup(snapshot: snapshot, core: core))
         self.report = parser.parse()
     }
 }
@@ -74,7 +74,7 @@ private final class OutlineParser {
     private var pages: [CGPDFDictionaryRef: Int] = [:]
     private var named: [Data: CGPDFArrayRef] = [:]
     private var duplicateNames: Set<Data> = []
-    private let containsEscapedNameNUL: Bool
+    private let legacyNameLookupSafe: Bool
     private var nameTreeIncomplete = false
     private var rows: [OfflineOutlineRow] = []
     private var seenNodes: Set<CGPDFDictionaryRef> = []
@@ -82,11 +82,11 @@ private final class OutlineParser {
     private var issueCount = 0
 
     init(core: CGPDFDocument, display: PDFDocument, sourceSHA256: String,
-         containsEscapedNameNUL: Bool) {
+         legacyNameLookupSafe: Bool) {
         self.core = core
         self.display = display
         self.sourceSHA256 = sourceSHA256
-        self.containsEscapedNameNUL = containsEscapedNameNUL
+        self.legacyNameLookupSafe = legacyNameLookupSafe
         for number in 1...core.numberOfPages {
             if let dictionary = core.page(at: number)?.dictionary { pages[dictionary] = number - 1 }
         }
@@ -235,7 +235,7 @@ private final class OutlineParser {
         if CGPDFDictionaryGetArray(dictionary, key, &array), let array { return array }
         var name: UnsafePointer<CChar>?
         if CGPDFDictionaryGetName(dictionary, key, &name), let name,
-           !containsEscapedNameNUL, let bytes = rawNameBytes(name) {
+           legacyNameLookupSafe, let bytes = rawNameBytes(name) {
             return legacyDestination(bytes)
         }
         var raw: CGPDFStringRef?
@@ -247,7 +247,7 @@ private final class OutlineParser {
     }
 
     private func legacyDestination(_ key: Data) -> CGPDFArrayRef? {
-        guard !containsEscapedNameNUL,
+        guard legacyNameLookupSafe,
               let ascii = String(data: key, encoding: .ascii),
               let catalog = core.catalog else { return nil }
         var legacyArray: CGPDFArrayRef?
