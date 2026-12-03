@@ -18,6 +18,7 @@ import { MarkLayer } from './MarkLayer'
 import { TapeLayer } from './TapeLayer'
 import { ShapeLayer } from './ShapeLayer'
 import { LinkLayer } from './LinkLayer'
+import { ReadingRuler } from './ReadingRuler'
 
 /**
  * The binder, as one continuously scrolling column of pages.
@@ -165,6 +166,7 @@ export function PageView({
   const [box, setBox] = useState({ w: 800, h: 900 })
   const [zoom, setZoom] = useState<Zoom>({ mode: 'fitWidth' })
   const [scrollTop, setScrollTop] = useState(0)
+  const [rulerVisible, setRulerVisible] = useState(false)
   /** Where a programmatic scroll is headed, so arrival can be detected. */
   const programmaticTarget = useRef<number | null>(null)
   /** Set while WE scroll, so the scroll handler doesn't fight the jump. */
@@ -388,6 +390,10 @@ export function PageView({
               {page && page.rotate !== 0 && <span className="tag">rotated {page.rotate}°</span>}
             </span>
             <span className="zoom">
+              <button type="button" className="ruler-toggle" aria-label="Reading ruler"
+                aria-pressed={rulerVisible} onClick={() => setRulerVisible(!rulerVisible)}>
+                Ruler
+              </button>
               <button onClick={() => nudgeZoom(-1)} title="Zoom out  ⌘−">
                 −
               </button>
@@ -421,6 +427,7 @@ export function PageView({
             </span>
           </div>
 
+          <ReadingRuler visible={rulerVisible} scroller={scroller} />
           <div className="sheet-scroll" ref={scroller} onScroll={onScroll}>
             <div className="sheet-column" style={{ height: totalHeight }}>
                 {pages.map((p, i) => {

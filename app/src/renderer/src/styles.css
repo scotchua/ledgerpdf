@@ -403,9 +403,57 @@ button.link {
 }
 
 /* the scrolling binder */
+.pageview > .sheet-scroll { grid-area: 2 / 1; }
 .sheet-scroll {
   overflow: auto;
   padding: var(--lg);
+}
+
+.zoom .ruler-toggle[aria-pressed='true'] {
+  color: var(--primary);
+  background: #e4efef;
+  border-color: #a9cccd;
+}
+
+.reading-ruler {
+  grid-area: 2 / 1;
+  position: relative;
+  z-index: 2;
+  min-height: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.reading-ruler-track { position: absolute; inset: 22px 0; }
+.reading-ruler-line {
+  position: absolute;
+  inset-inline: 0;
+  height: 14px;
+  transform: translateY(-100%);
+  border-bottom: 2px solid #147477;
+  background: rgb(80 179 175 / 14%);
+}
+
+.reading-ruler-line button {
+  position: absolute;
+  inset-inline-end: 24px;
+  bottom: -2px;
+  transform: translateY(50%);
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  color: white;
+  background: #176568;
+  border-radius: 8px;
+  cursor: ns-resize;
+  touch-action: none;
+  user-select: none;
+  pointer-events: auto;
+}
+
+.reading-ruler-line button:focus-visible { outline: 3px solid currentColor; outline-offset: -5px; }
+@media (pointer: coarse) {
+  .zoom .ruler-toggle { min-width: 44px; min-height: 44px; }
 }
 
 /* Slots are absolutely positioned from a computed layout, so an unrendered
