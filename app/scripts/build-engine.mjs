@@ -54,6 +54,19 @@ const provenance = await run(
   { input: '' }
 )
 const pythonInfo = JSON.parse(provenance.stdout)
+// Edit a copy can replace a glyph absent from an embedded Vera subset by
+// loading ReportLab's complete Vera face. PyInstaller does not discover this
+// runtime file read from an import alone, so include that font and its
+// accompanying Bitstream Vera redistribution notice.
+const veraLookup = await run(
+  python,
+  ['-c', 'from pathlib import Path; import reportlab; print(Path(reportlab.__file__).parent / "fonts" / "Vera.ttf")'],
+  { input: '' }
+)
+const veraFont = veraLookup.stdout.trim()
+const veraLicense = path.join(path.dirname(veraFont), 'bitstream-vera-license.txt')
+await access(veraFont, constants.R_OK)
+await access(veraLicense, constants.R_OK)
 console.log(
   `Packaging Python ${pythonInfo.version}: ${pythonInfo.executable} (base ${pythonInfo.base_prefix})`
 )
@@ -79,6 +92,10 @@ await run(
     '--noupx',
     '--name',
     'workpaper-engine',
+    '--add-data',
+    `${veraFont}${path.delimiter}reportlab/fonts`,
+    '--add-data',
+    `${veraLicense}${path.delimiter}reportlab/fonts`,
     '--paths',
     engineDir,
     '--distpath',
