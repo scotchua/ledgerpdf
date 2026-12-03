@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pikepdf
 import pytest
 from pikepdf import Array, Name
@@ -186,6 +189,20 @@ def test_stated_total_page_is_fingerprinted_and_version_gated(tmp_path) -> None:
         recovered = session_store.read_session(pdf)
         assert recovered["found"] is True
         assert recovered["payload_intact"] is True
+    signed = _spec(source, tmp_path / "signed-binder.pdf", flatten=False)
+    signed_source = {**stated_source, "text": "-$500"}
+    signed["session"] = {
+        "formatVersion": 13,
+        "pages": [{"id": "tape"}, {"id": "source"}],
+        "tapes": [{"entries": [], "footing": {"expectedCents": -50000, "toleranceCents": 0,
+                                       "statedSource": signed_source}}],
+    }
+    binder.export_binder(signed)
+    with pikepdf.open(signed["output"]) as pdf:
+        recovered_signed = session_store.read_session(pdf)
+        assert recovered_signed["payload_intact"] is True
+        assert recovered_signed["session"]["tapes"][0]["footing"]["expectedCents"] == -50000
+        assert recovered_signed["session"]["tapes"][0]["footing"]["statedSource"]["text"] == "-$500"
     spec["session"]["formatVersion"] = 12
     spec["output"] = str(tmp_path / "wrong-version.pdf")
     with pytest.raises(ValueError, match="stated-total"):
@@ -199,6 +216,13 @@ def test_stated_total_page_is_fingerprinted_and_version_gated(tmp_path) -> None:
     spec["session"]["tapes"][0]["entries"] = [{"source": stated_source}]
     with pytest.raises(ValueError, match="addend occurrence"):
         binder.export_binder(spec)
+
+
+def test_stated_printed_token_vectors_match_picker_grammar() -> None:
+    vectors = json.loads((Path(__file__).parent / "data" / "printed_token_vectors.json").read_text())
+    for vector in vectors:
+        expected = None if vector["statedCents"] is None else int(vector["statedCents"])
+        assert session_store._stated_cents(vector["token"]) == expected, vector["token"]
 
 
 def test_editable_reexport_replaces_tape_links(tmp_path) -> None:

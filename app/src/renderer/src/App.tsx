@@ -1708,17 +1708,15 @@ export default function App(): React.JSX.Element {
     }
     const result = compareTapeToStated(session, activeTapeId, raw, verifiedSource)
     if ('error' in result) return setStatus(result.error)
-    applyWith((current) => {
-      if (signal.aborted) return current
-      if (current !== session) {
-        setStatus('The binder changed before footing. Check the figures again.')
-        return current
-      }
-      const tape = result.session.tapes?.find((item) => item.id === activeTapeId)
-      setStatus(tape && Math.round(tapeTotal(tape.entries) * 100) === tape.footing?.expectedCents
-        ? 'Tape matches the stated total.' : 'Tape does not foot. A review exception was recorded.')
-      return result.session
-    })
+    flushSync(() => applyWith((current) => current === session && !signal.aborted ? result.session : current))
+    if (signal.aborted) return
+    if (liveRefs.current.session !== result.session) {
+      setStatus('The binder changed before footing. Check the figures again.')
+      return
+    }
+    const tape = result.session.tapes?.find((item) => item.id === activeTapeId)
+    setStatus(tape && Math.round(tapeTotal(tape.entries) * 100) === tape.footing?.expectedCents
+      ? 'Tape matches the stated total.' : 'Tape does not foot. A review exception was recorded.')
   }, [activeTapeId, session, applyWith])
 
   // Dragging and captioning fire continuously; fold each gesture into the undo

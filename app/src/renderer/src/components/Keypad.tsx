@@ -131,6 +131,7 @@ export function Keypad({
   const [statedChoice, setStatedChoice] = useState<{ figure: TapeSourceCandidate; revision: number } | null>(null)
   const chooseStated = useRef<HTMLButtonElement>(null)
   const viewStated = useRef<HTMLButtonElement>(null)
+  const statedInput = useRef<HTMLInputElement>(null)
   const comparison = useRef<AbortController | null>(null)
   const [checkingStated, setCheckingStated] = useState(false)
   useEffect(() => () => comparison.current?.abort(), [])
@@ -160,7 +161,9 @@ export function Keypad({
     setCheckingStated(true)
     try {
       await onCompareStated(stated, statedChoice?.figure, statedChoice?.revision, request.signal)
-      if (!request.signal.aborted) requestAnimationFrame(() => viewStated.current?.focus())
+      if (!request.signal.aborted) requestAnimationFrame(() => {
+        if (statedInput.current?.readOnly) (viewStated.current ?? statedInput.current).focus()
+      })
     } finally {
       if (!request.signal.aborted) setCheckingStated(false)
       comparison.current = null
@@ -387,7 +390,7 @@ export function Keypad({
 
       <form className="kp-footing" onSubmit={(event) => { event.preventDefault(); void submitStated() }}>
         <label htmlFor="kp-stated-total">Stated total</label>
-        <input id="kp-stated-total" inputMode="decimal" value={stated} readOnly={locked || checkingStated}
+        <input ref={statedInput} id="kp-stated-total" inputMode="decimal" value={stated} readOnly={locked || checkingStated}
           onChange={(event) => { setStated(event.target.value); setStatedChoice(null) }}
           onKeyDown={(event) => event.stopPropagation()} placeholder="e.g. 1,250.00" />
         {!locked && <button ref={chooseStated} type="button" aria-disabled={checkingStated}
