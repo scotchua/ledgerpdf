@@ -2,10 +2,13 @@
 
 Usage from the repository root:
     engine/.venv/bin/python spike/check_background_verification.py npm run verify:inspectors
+    engine/.venv/bin/python spike/check_background_verification.py --packaged npm run verify:package
 
 Only a matching Electron bundle's activity is counted or printed.
 """
+import argparse
 from pathlib import Path
+import platform
 import subprocess
 import sys
 
@@ -16,17 +19,25 @@ from Quartz import (CGWindowListCopyWindowInfo, kCGNullWindowID,
                     kCGWindowLayer)
 
 APP = Path(__file__).resolve().parents[1] / "app"
-BUNDLE = (APP / "node_modules/electron/dist/Electron.app").resolve()
-
-
-def is_test_app(application):
-    return bool(application and application.bundleURL()
-                and Path(application.bundleURL().path()).resolve() == BUNDLE)
 
 
 def main():
-    if len(sys.argv) < 2:
-        raise SystemExit("Supply the verification command.")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--packaged", action="store_true", help="Observe this checkout's built LedgerPDF.app")
+    parser.add_argument("command", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if not args.command:
+        parser.error("Supply the verification command.")
+    arch = {"x86_64": "x64"}.get(platform.machine(), platform.machine())
+    bundle = (APP / "release" / f"mac-{arch}" / "LedgerPDF.app" if args.packaged
+              else APP / "node_modules/electron/dist/Electron.app").resolve()
+    if not bundle.is_dir():
+        parser.error(f"Build the app first. Missing {bundle}")
+
+    def is_test_app(application):
+        return bool(application and application.bundleURL()
+                    and Path(application.bundleURL().path()).resolve() == bundle)
+
     workspace = NSWorkspace.sharedWorkspace()
     signals = {"activations": 0, "visible_window": False}
     seen = set()
@@ -39,7 +50,7 @@ def main():
     observer = center.addObserverForName_object_queue_usingBlock_(
         NSWorkspaceDidActivateApplicationNotification, None, None, activated)
     try:
-        command = subprocess.Popen(sys.argv[1:], cwd=APP)
+        command = subprocess.Popen(args.command, cwd=APP)
         while command.poll() is None:
             if is_test_app(workspace.frontmostApplication()):
                 signals["activations"] += 1
