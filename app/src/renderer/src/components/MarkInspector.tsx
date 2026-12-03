@@ -1,4 +1,5 @@
 import { useInspectorField } from './useInspectorField'
+import type { GraphicAsset } from '../../../shared/graphic-stamps'
 import {
   MARK_SIZE_MAX,
   MARK_SIZE_MIN,
@@ -21,10 +22,12 @@ import { MARK_COLOR, MARK_GLYPH } from './MarkLayer'
  */
 export function MarkInspector({
   mark,
+  asset,
   onChange,
   onDelete
 }: {
   mark: Mark
+  asset?: GraphicAsset
   onChange: (patch: Partial<Mark>, group?: symbol, cancel?: boolean) => void
   onDelete: () => void
 }): React.JSX.Element {
@@ -53,7 +56,11 @@ export function MarkInspector({
 
       <div className="mi-id">
         <span className="mi-glyph" style={{ color: MARK_COLOR[mark.kind] }}>
-          {mark.kind === 'text' || mark.kind === 'conn'
+          {mark.kind === 'graphic'
+            ? asset
+              ? <img className="mi-graphic" src={`data:image/png;base64,${asset.pngBase64}`} alt={mark.text ?? 'Graphic stamp'} />
+              : 'Missing artwork'
+            : mark.kind === 'text' || mark.kind === 'conn'
             ? mark.text
             : mark.kind === 'date'
               ? dateMarkText(mark)
@@ -62,6 +69,8 @@ export function MarkInspector({
         <span className="mi-kind">
           {mark.kind === 'text'
             ? 'Lettered stamp'
+            : mark.kind === 'graphic'
+              ? `Graphic stamp — ${mark.text ?? ''}`
             : mark.kind === 'date'
               ? 'Date stamp'
             : mark.kind === 'conn'
@@ -76,6 +85,10 @@ export function MarkInspector({
       </div>
 
       <div className="mi-fields">
+        {mark.kind === 'graphic' && <div className="mi-row">
+          <span>Meaning</span>
+          <b>{mark.meaning ?? 'Missing pinned meaning'}</b>
+        </div>}
         {mark.kind === 'text' && (
           <label className="mi-row">
             <span>Letters</span>

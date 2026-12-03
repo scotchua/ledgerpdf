@@ -40,6 +40,7 @@ import { toSaved, type Session } from '../renderer/src/session'
 import { agentConnectCommand, unstableInstallReason } from '../shared/agent-connect'
 import { readStampLibraryFile, writeStampLibraryFileExclusive } from '../shared/stamp-library-file'
 import type { StampLibrary } from '../shared/stamp-library'
+import { checkGraphicAsset, type GraphicAsset } from '../shared/graphic-stamps'
 import { argvOpenTarget } from '../shared/argv-open'
 import { acquireBinderLock, type BinderLease } from '../shared/binder-lock'
 import {
@@ -389,6 +390,27 @@ async function runEngine(command: unknown): Promise<EngineOk | EngineErr> {
   return result
 }
 
+/** File/library boundaries must agree with the engine's decoded pixel identity. */
+async function verifyCanonicalGraphicStamp(raw: GraphicAsset): Promise<GraphicAsset> {
+  if (!raw || typeof raw !== 'object') throw new Error('Invalid graphic stamp artwork.')
+  checkGraphicAsset(raw.id, raw)
+  // A hidden desktop test holds verification open so Cancel can be exercised
+  // before the renderer commits an imported palette. Never delay packaged runs.
+  const testDelay = isDev ? Number(process.env.WPT_DEV_GRAPHIC_VERIFY_DELAY_MS ?? 0) : 0
+  if (Number.isInteger(testDelay) && testDelay > 0 && testDelay <= 2000) {
+    await new Promise<void>((resolve) => setTimeout(resolve, testDelay))
+  }
+  const checked = await runEngine({ cmd: 'verify_stamp_asset', asset: raw })
+  if (!checked.ok || !checked.asset || typeof checked.asset !== 'object') {
+    throw new Error(`Cannot verify graphic stamp: ${checked.error ?? 'unreadable PNG'}`)
+  }
+  const asset = checked.asset as GraphicAsset
+  if (asset.id !== raw.id || asset.width !== raw.width || asset.height !== raw.height) {
+    throw new Error('Graphic stamp artwork does not match its saved identity.')
+  }
+  return asset
+}
+
 /**
  * What may enter a binder. Images become one Letter page each at export — the
  * engine's images.py is the only place that knows how. Keep this list in step
@@ -669,6 +691,10 @@ async function openBinderAt(target: string): Promise<unknown> {
       }
     }
 
+    if (info.payload_intact !== true) {
+      await releaseFailedOpen()
+      return { kind: 'error' as const, path: target, error: 'The saved review data is damaged. The original binder was preserved.' }
+    }
     const working = workingCopyPathFor(target)
     const cleaned = await runEngine({ cmd: 'clean_copy', path: target, output: working })
     if (!cleaned.ok) {
@@ -1096,32 +1122,67 @@ function registerIpc(): void {
   })
 
   // A reusable stamp palette crosses the renderer boundary only through a
-  // person-selected file. Main reads at most 64 KiB and creates a new file
+  // person-selected file. Main enforces the v1 64 KiB or v2 8 MiB cap and creates a new file
   // exclusively, so a stale save dialog cannot replace unrelated contents.
   ipcMain.handle('stampLibrary:open', async (event) => {
     assertTrustedIpc(event)
-    const chosen = await dialog.showOpenDialog({
+    const scripted = isDev ? process.env.WPT_DEV_STAMP_LIBRARY_OPEN : undefined
+    const chosen = scripted ? null : await dialog.showOpenDialog({
       title: 'Import stamp library',
       defaultPath: (await defaultSaveDir()) ?? app.getPath('home'),
       properties: ['openFile'],
       filters: [{ name: 'LedgerPDF stamp library', extensions: ['json'] }]
     })
-    if (chosen.canceled || !chosen.filePaths[0]) return null
-    return readStampLibraryFile(path.resolve(chosen.filePaths[0]))
+    if (!scripted && (chosen?.canceled || !chosen?.filePaths[0])) return null
+    return readStampLibraryFile(path.resolve(scripted ?? chosen!.filePaths[0]), verifyCanonicalGraphicStamp)
   })
 
   ipcMain.handle('stampLibrary:save', async (event, raw: unknown) => {
     assertTrustedIpc(event)
-    const chosen = await dialog.showSaveDialog({
+    const scripted = isDev ? process.env.WPT_DEV_STAMP_LIBRARY_SAVE : undefined
+    const chosen = scripted ? null : await dialog.showSaveDialog({
       title: 'Export stamp library',
       defaultPath: path.join((await defaultSaveDir()) ?? app.getPath('home'), 'Stamp Library.wptstamps.json'),
       filters: [{ name: 'LedgerPDF stamp library', extensions: ['json'] }]
     })
-    if (chosen.canceled || !chosen.filePath) return null
-    const selected = path.resolve(chosen.filePath)
+    if (!scripted && (chosen?.canceled || !chosen?.filePath)) return null
+    const selected = path.resolve(scripted ?? chosen!.filePath)
     const target = /\.wptstamps\.json$/i.test(selected) ? selected : selected.replace(/\.json$/i, '') + '.wptstamps.json'
-    await writeStampLibraryFileExclusive(target, raw as StampLibrary)
+    await writeStampLibraryFileExclusive(target, raw as StampLibrary, verifyCanonicalGraphicStamp)
     return target
+  })
+
+  ipcMain.handle('graphicStamp:choose', async (event) => {
+    assertTrustedIpc(event)
+    // The environment seam is confined to a dev launch and still requires a
+    // person-style button click in the renderer. Hidden tests never show a dialog.
+    const scripted = isDev ? process.env.WPT_DEV_GRAPHIC_STAMP : undefined
+    let chosenPath: string | undefined = scripted ? path.resolve(scripted) : undefined
+    if (!chosenPath) {
+      const chosen = await dialog.showOpenDialog({
+        title: 'Choose graphic stamp PNG',
+        defaultPath: configuredDocumentsDir(),
+        properties: ['openFile'],
+        filters: [{ name: 'PNG image', extensions: ['png'] }]
+      })
+      if (chosen.canceled || !chosen.filePaths[0]) return null
+      chosenPath = path.resolve(chosen.filePaths[0])
+    }
+    if (path.extname(chosenPath).toLowerCase() !== '.png') return { ok: false, error: 'Choose a PNG file.' }
+    const info = await stat(chosenPath)
+    if (!info.isFile() || info.size > 1024 * 1024) {
+      return { ok: false, error: 'Graphic stamp must be a PNG of at most 1 MiB.' }
+    }
+    const result = await runEngine({ cmd: 'canonicalize_stamp', path: chosenPath })
+    if (!result.ok) return { ok: false, error: result.error }
+    const asset = result.asset as GraphicAsset
+    checkGraphicAsset(asset.id, asset)
+    return { ok: true, asset }
+  })
+
+  ipcMain.handle('graphicStamp:verify', async (event, asset: unknown) => {
+    assertTrustedIpc(event)
+    return verifyCanonicalGraphicStamp(asset as GraphicAsset)
   })
 
   /** Discard the working copy and autosave sibling once a binder is closed. */

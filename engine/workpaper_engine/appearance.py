@@ -17,12 +17,15 @@ from __future__ import annotations
 
 import json
 import math
+import zlib
 from typing import Callable
 
 import pikepdf
 from pikepdf import Array, Dictionary, Name, String
+from PIL import Image
 
 from .geometry import PageGeom, appearance_matrix, visual_rect_to_user_rect
+from .graphic_stamps import validate_graphic_mark
 
 # Visual constants (points, displayed size)
 TICK_SIZE = 24.0
@@ -544,6 +547,63 @@ def make_mark(
         annot[Name("/Open")] = False
     payload = {k: v for k, v in spec.items() if k not in ("nx", "ny")}
     payload.update({"nx": spec["nx"], "ny": spec["ny"]})
+    annot[Name("/WPT_Data")] = String(json.dumps(payload, separators=(",", ":")))
+    return annot
+
+
+def graphic_image(pdf: pikepdf.Pdf, pixels: Image.Image) -> pikepdf.Stream:
+    """One reusable RGB image resource, with a shared alpha mask if needed."""
+    if pixels.mode != "RGBA":
+        raise ValueError("verified graphic pixels must be RGBA")
+
+    def image_stream(data: bytes, color_space: pikepdf.Name) -> pikepdf.Stream:
+        stream = pdf.make_stream(zlib.compress(data))
+        stream.Type = Name.XObject
+        stream.Subtype = Name.Image
+        stream.Width = pixels.width
+        stream.Height = pixels.height
+        stream.ColorSpace = color_space
+        stream.BitsPerComponent = 8
+        stream.Filter = Name.FlateDecode
+        return stream
+
+    rgb = image_stream(pixels.convert("RGB").tobytes(), Name.DeviceRGB)
+    alpha = pixels.getchannel("A")
+    if alpha.getextrema() != (255, 255):
+        rgb.SMask = image_stream(alpha.tobytes(), Name.DeviceGray)
+    return rgb
+
+
+def make_graphic_mark(
+    pdf: pikepdf.Pdf,
+    geom: PageGeom,
+    spec: dict,
+    nm: str,
+    image: pikepdf.Stream,
+) -> pikepdf.Object:
+    """Place a pinned graphic as a printable Stamp with an editable reference."""
+    validate_graphic_mark(spec)
+    label, meaning = spec["text"], spec["meaning"]
+    size, nx, ny = spec["size"], spec["nx"], spec["ny"]
+    image_w, image_h = int(image.Width), int(image.Height)
+    longest = max(image_w, image_h)
+    w, h = size * image_w / longest, size * image_h / longest
+    bbox = (0.0, 0.0, w, h)
+    content = f"q {w:.6f} 0 0 {h:.6f} 0 0 cm /Im0 Do Q ".encode("ascii")
+    if spec.get("by") == "agent":
+        content += _agent_outline(bbox)  # paint after the pixels, so it stays visible
+    xobjects = Dictionary()
+    xobjects[Name("/Im0")] = image
+    form = _make_form(pdf, content, bbox, geom.rotate,
+                      resources=Dictionary(XObject=xobjects))
+    rect = visual_rect_to_user_rect(geom, nx, ny, w, h)
+    annot = _base_annot(pdf, rect, form, nm, _display_author(spec),
+                        f"{label.strip()} — {meaning.strip()}", "graphic")
+    # A placed mark is immutable evidence: library edits cannot change its
+    # artwork or meaning. Never copy the PNG, path or asset record per mark.
+    fields = ("kind", "page", "nx", "ny", "size", "assetId", "text", "meaning",
+              "author", "note", "created", "by", "run")
+    payload = {key: spec[key] for key in fields if key in spec}
     annot[Name("/WPT_Data")] = String(json.dumps(payload, separators=(",", ":")))
     return annot
 

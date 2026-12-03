@@ -26,7 +26,7 @@ assert.equal(usedPlan.preview.conflicts[0].inUse, true)
 assert.ok(usedPlan.preview.additions.some((item) => item.stamp === 'GL'))
 
 const render = (plan, decisions) => renderToStaticMarkup(createElement(StampLibraryImportPreview, {
-  plan, decisions, busy: false, onDecision: () => {}, onCancel: () => {}, onApply: () => {}
+  plan, decisions, busy: false, existingAssets: {}, onDecision: () => {}, onCancel: () => {}, onApply: () => {}
 }))
 const blocked = render(usedPlan, {})
 assert.ok(blocked.includes('Prior binder meaning') && blocked.includes('Agrees to trial balance'))
@@ -37,7 +37,8 @@ const accepted = render(usedPlan, { TB: 'keep-existing' })
 assert.doesNotMatch(accepted, /disabled=""[^>]*>Import library/)
 const noChanges = render({ library, preview: {
   additions: [], unchanged: usedPlan.preview.unchanged,
-  conflicts: usedPlan.preview.conflicts
+  conflicts: usedPlan.preview.conflicts,
+  graphicAdditions: [], graphicUnchanged: [], graphicConflicts: []
 } }, { TB: 'keep-existing' })
 assert.match(noChanges, /disabled=""[^>]*>Import library/)
 

@@ -34,7 +34,7 @@ from uuid import uuid4
 import pikepdf
 from pikepdf import Array, Name, OutlineItem
 
-from . import appearance, documents, images, session_store, sheets, shapes, status
+from . import appearance, documents, graphic_stamps, images, session_store, sheets, shapes, status
 from .geometry import PageGeom, page_geom, visual_to_user
 from .probe import fingerprint_file, sanitize_text
 
@@ -247,6 +247,7 @@ def export_binder(spec: dict) -> dict:
             flatten = bool(spec.get("flatten"))
             n_marks = 0
             pending_flat: dict[int, list[bytes]] = {}
+            graphic_images: dict[str, pikepdf.Stream] = {}
             for i, a in enumerate(spec.get("annotations", [])):
                 idx = final_index[a["page"]]
                 page = out.pages[idx]
@@ -255,6 +256,16 @@ def export_binder(spec: dict) -> dict:
                 nm = f"wpt-{a['kind']}-{i:04d}"
                 if a["kind"] in ("tick", "cross", "text", "note", "conn", "date"):
                     annot = appearance.make_mark(out, geom, a, nm)
+                elif a["kind"] == "graphic":
+                    asset_id = a.get("assetId")
+                    assets = spec.get("graphicAssets", {})
+                    if (not isinstance(asset_id, str) or not isinstance(assets, dict) or
+                            not isinstance(assets.get(asset_id), dict)):
+                        raise ValueError("graphic mark references an unavailable asset")
+                    if asset_id not in graphic_images:
+                        pixels = graphic_stamps.verified_pixels(asset_id, assets[asset_id])
+                        graphic_images[asset_id] = appearance.graphic_image(out, pixels)
+                    annot = appearance.make_graphic_mark(out, geom, a, nm, graphic_images[asset_id])
                 elif a["kind"] in ("rect", "ellipse", "line", "arrow", "highlight", "textbox"):
                     annot = shapes.make_shape(out, geom, a, nm)
                 elif a["kind"] == "statusstamp":
@@ -347,6 +358,7 @@ def export_binder(spec: dict) -> dict:
             session = spec.get("session")
             session_bytes = 0
             if session is not None and not flatten:
+                graphic_stamps.match_editable_marks(spec.get("annotations", []), session)
                 session_bytes = session_store.embed_session(out, session)
 
             # A flattened copy deliberately has no session, but the app still

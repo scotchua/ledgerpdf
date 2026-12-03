@@ -37,7 +37,7 @@ export function LegendMenu({
 }): React.JSX.Element {
   const [open, setOpen] = useState(false)
   const [finding, setFinding] = useState(false)
-  const [token, setToken] = useState('')
+  const [filterKey, setFilterKey] = useState('')
   const wrap = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -62,7 +62,20 @@ export function LegendMenu({
   const inUse = legendEntries(session)
   const allMarks = markLocations(session)
   const tokens = [...new Set(allMarks.map((mark) => mark.token))].sort()
-  const matches = token ? allMarks.filter((mark) => mark.token === token) : allMarks
+  const graphicDefinitions = inUse.filter((row) => row.assetId)
+  const graphicKey = (row: { token: string; assetId?: string; meaning: string }): string =>
+    `graphic:${JSON.stringify([row.token, row.assetId, row.meaning])}`
+  const filterOptions = [
+    { key: '', label: 'All marks', token: undefined as string | undefined,
+      graphicFilter: undefined as { assetId?: string; meaning?: string } | undefined },
+    ...tokens.map((value) => ({ key: `token:${value}`, label: value, token: value,
+      graphicFilter: undefined as { assetId?: string; meaning?: string } | undefined })),
+    ...graphicDefinitions.map((row) => ({ key: graphicKey(row),
+      label: `${row.token} · ${row.meaning} · artwork ${row.assetId!.slice(0, 12)}`,
+      token: row.token, graphicFilter: { assetId: row.assetId, meaning: row.meaning } }))
+  ]
+  const selectedFilter = filterOptions.find((option) => option.key === filterKey) ?? filterOptions[0]
+  const matches = markLocations(session, selectedFilter.token, selectedFilter.graphicFilter)
   const selectedIndex = matches.findIndex((mark) => mark.id === selectedMarkId)
   const undefinedCount = inUse.filter((r) => !r.meaning).length
   const palette = new Set(session.stamps ?? [])
@@ -96,10 +109,9 @@ export function LegendMenu({
           </button>
           {finding && (
             <div className="mark-navigator" aria-label="Mark navigator">
-              <label htmlFor="mark-navigator-filter">Mark type</label>
-              <select id="mark-navigator-filter" value={token} onChange={(event) => setToken(event.target.value)}>
-                <option value="">All marks</option>
-                {tokens.map((value) => <option key={value} value={value}>{value}</option>)}
+              <label htmlFor="mark-navigator-filter">Mark type or graphic definition</label>
+              <select id="mark-navigator-filter" value={selectedFilter.key} onChange={(event) => setFilterKey(event.target.value)}>
+                {filterOptions.map((option) => <option key={option.key} value={option.key}>{option.label}</option>)}
               </select>
               <div className="mark-navigator-controls">
                 <button type="button" disabled={!matches.length} aria-label="Previous mark"
@@ -130,9 +142,14 @@ export function LegendMenu({
           ) : (
             <div className="legend-rows">
               {inUse.map((r) => (
-                <label key={r.token} className="legend-row">
+                <div key={r.assetId ? JSON.stringify([r.token, r.assetId, r.meaning]) : r.token} className="legend-row">
                   <span className="legend-glyph">{r.glyph}</span>
+                  {r.assetId && session.graphicAssets?.[r.assetId] && <img
+                    src={`data:image/png;base64,${session.graphicAssets[r.assetId].pngBase64}`}
+                    alt="Pinned stamp artwork" style={{ width: 30, height: 30, objectFit: 'contain' }} />}
                   <input
+                    readOnly={!!r.assetId}
+                    aria-label={r.assetId ? `Meaning recorded when ${r.token} was placed` : `Meaning for ${r.token}`}
                     value={r.meaning}
                     placeholder="What does this mark mean?"
                     maxLength={120}
@@ -141,7 +158,10 @@ export function LegendMenu({
                   <span className="legend-count" title="How many times this mark is used">
                     ×{r.count}
                   </span>
-                </label>
+                  {r.assetId && <button type="button" style={{ minHeight: 44, minWidth: 44 }}
+                    aria-label={`Find ${r.token} with meaning ${r.meaning} and artwork ${r.assetId.slice(0, 12)}`}
+                    onClick={() => { setFilterKey(graphicKey(r)); setFinding(true) }}>Find</button>}
+                </div>
               ))}
             </div>
           )}

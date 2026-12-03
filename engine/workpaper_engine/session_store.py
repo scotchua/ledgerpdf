@@ -31,9 +31,11 @@ import os
 import tempfile
 
 import pikepdf
+from PIL import Image
 from pikepdf import Array, Name, String
 
 from . import __version__
+from .graphic_stamps import normalized_graphic_state
 
 PAYLOAD_NAME = "workpaper.session.json"
 SESSION_ENVELOPE_VERSION = 1
@@ -97,6 +99,7 @@ def _envelope_bytes(session: dict, pdf: pikepdf.Pdf) -> bytes:
     is distinguishable from an intact one. `binder_fingerprint` is the page
     geometry the session was written against, compared on reopen.
     """
+    session = normalized_graphic_state(session)
     body = json.dumps(session, separators=(",", ":"), sort_keys=True).encode("utf-8")
     envelope = {
         "wpt_session_version": SESSION_ENVELOPE_VERSION,
@@ -206,9 +209,12 @@ def _read_catalog_attachment(pdf: pikepdf.Pdf) -> bytes | None:
     try:
         if PAYLOAD_NAME not in pdf.attachments:
             return None
-        return bytes(pdf.attachments[PAYLOAD_NAME].get_file().read_bytes())
     except Exception:
         return None
+    try:
+        return bytes(pdf.attachments[PAYLOAD_NAME].get_file().read_bytes())
+    except Exception:
+        return b""  # The named attachment exists but failed to decode.
 
 
 def _read_page_attachment(pdf: pikepdf.Pdf) -> bytes | None:
@@ -217,7 +223,10 @@ def _read_page_attachment(pdf: pikepdf.Pdf) -> bytes | None:
             for spec in page.obj.get(Name("/AF")) or []:
                 name = str(spec.get(Name("/UF")) or spec.get(Name("/F")) or "")
                 if name == PAYLOAD_NAME:
-                    return bytes(spec[Name("/EF")][Name("/F")].read_bytes())
+                    try:
+                        return bytes(spec[Name("/EF")][Name("/F")].read_bytes())
+                    except Exception:
+                        return b""
         return None
     except Exception:
         return None
@@ -274,10 +283,20 @@ def read_session(pdf: pikepdf.Pdf) -> dict:
             }
         )
     if not parsed:
-        return {"found": False, "reason": "; ".join(reasons)}
+        return {"found": True, "payload_intact": False, "reason": "; ".join(reasons)}
 
-    # Prefer a copy whose hash still checks out; otherwise the first that parses.
-    best = next((c for c in parsed if c["payload_intact"]), parsed[0])
+    # A matching envelope checksum alone does not establish a graphic asset's
+    # identity. Try the redundant anchor if the first candidate is unusable.
+    best = parsed[0]
+    for candidate in parsed:
+        if candidate["payload_intact"]:
+            try:
+                candidate["session"] = normalized_graphic_state(candidate["session"])
+            except (ValueError, OSError, TypeError, AttributeError, OverflowError, Image.DecompressionBombError):
+                candidate["payload_intact"] = False
+                continue
+            best = candidate
+            break
     envelope = best["envelope"]
     recorded = (envelope.get("binder_fingerprint") or {}).get("sha256")
     actual = page_geometry_fingerprint(pdf)
@@ -306,7 +325,7 @@ def read_session(pdf: pikepdf.Pdf) -> dict:
         "actual_fingerprint": actual,
         "changed_evidence_page_ids": changed_evidence_page_ids,
         "written_by": envelope.get("written_by"),
-        "session": best["session"],
+        **({"session": best["session"]} if best["payload_intact"] else {}),
     }
 
 

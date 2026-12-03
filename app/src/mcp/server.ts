@@ -114,12 +114,18 @@ import { markLocations } from '../renderer/src/mark-navigation'
 import { followUpFootingException, footingExceptionCoverSnapshot } from '../renderer/src/footing-exceptions'
 import { evidenceLocation, handoffDraftShape, handoffSchema } from '../renderer/src/handoff'
 import {
-  applyStampLibraryImport,
+  applyVerifiedStampLibraryImport,
   exportStampLibrary,
   previewStampLibraryImport,
-  type StampLibraryDecision
+  type VerifyGraphicAsset
 } from '../shared/stamp-library'
 import { readStampLibraryFile, writeStampLibraryFileExclusive } from '../shared/stamp-library-file'
+import {
+  addGraphicStamp,
+  checkGraphicState,
+  placedGraphic,
+  type GraphicAsset
+} from '../shared/graphic-stamps'
 import {
   applyRepagination,
   createRepaginationTemplate,
@@ -1159,6 +1165,14 @@ registerTool(
   }
 )
 
+const verifyGraphicAsset: VerifyGraphicAsset = async (asset) => {
+  const result = await runEngine({ cmd: 'verify_stamp_asset', asset })
+  if (!result.ok) throw new Error(String(result.error))
+  const verified = (result as typeof result & { asset?: GraphicAsset }).asset
+  if (!verified) throw new Error('engine did not return verified graphic artwork')
+  return verified
+}
+
 registerTool(
   'binder_export_stamp_library',
   {
@@ -1174,9 +1188,10 @@ registerTool(
         return fail('stamp library output must end in .wptstamps.json')
       }
       const library = exportStampLibrary(session)
-      await writeStampLibraryFileExclusive(target, library)
+      await writeStampLibraryFileExclusive(target, library, verifyGraphicAsset)
       return text(`Exported ${library.stamps.length} custom stamp(s) and ` +
-        `${Object.keys(library.meanings).length} meaning(s) to ${target}.`)
+        `${Object.keys(library.meanings).length} meaning(s)` +
+        `${library.version === 2 ? ` and ${library.graphicStamps.length} graphic stamp(s)` : ''} to ${target}.`)
     } catch (error) {
       return fail(`stamp library export refused: ${(error as Error).message}`)
     }
@@ -1201,20 +1216,125 @@ registerTool(
       if (!source.toLowerCase().endsWith('.wptstamps.json')) {
         return fail('stamp library input must end in .wptstamps.json')
       }
-      const library = await readStampLibraryFile(source)
+      const library = await readStampLibraryFile(source, verifyGraphicAsset)
       const preview = previewStampLibraryImport(session, library)
       if (!apply) return text(JSON.stringify({ file: source, preview }, null, 2))
       // Validate before opening an agent run or recording a mutation.
-      const next = applyStampLibraryImport(session, library, decisions as Record<string, StampLibraryDecision> | undefined)
+      const before = session
+      const next = await applyVerifiedStampLibraryImport(
+        before, library, decisions ?? {}, verifyGraphicAsset)
+      if (session !== before) throw new Error('binder changed during verification; preview the import again')
       if (next === session) return text('Stamp library already matches the selected meanings. No changes.')
       mutating('import_stamp_library',
         `Imported stamp library: ${preview.additions.length} addition(s), ` +
-        `${preview.conflicts.length} resolved conflict(s)`, true)
-      session = { ...session, stamps: next.stamps, legend: next.legend }
+        `${preview.conflicts.length + preview.graphicConflicts.length} resolved conflict(s)`, true)
+      session = { ...session, stamps: next.stamps, legend: next.legend,
+        ...(next.graphicStamps ? { graphicStamps: next.graphicStamps } : {}),
+        ...(next.graphicAssets ? { graphicAssets: next.graphicAssets } : {}),
+        formatVersion: next.formatVersion }
       return text(`Imported stamp library: ${preview.additions.length} addition(s), ` +
-        `${preview.conflicts.length} resolved conflict(s).`)
+        `${preview.graphicAdditions.length} graphic addition(s), ` +
+        `${preview.conflicts.length + preview.graphicConflicts.length} resolved conflict(s).`)
     } catch (error) {
       return fail(`stamp library import refused: ${(error as Error).message}`)
+    }
+  }
+)
+
+registerTool(
+  'binder_import_graphic_stamp',
+  {
+    title: 'Import one reusable graphic stamp',
+    description:
+      'Read a static PNG in an approved folder, verify and normalize it locally, then add a labelled graphic to this binder’s palette. A changed label requires an explicit conflict choice. Existing placed graphics keep their original pixels and meaning.',
+    inputSchema: {
+      path: z.string().describe('Existing PNG path in an approved folder'),
+      label: z.string().trim().min(1).max(60),
+      meaning: z.string().trim().min(1).max(120),
+      decision: z.enum(['keep-existing', 'use-imported']).optional()
+    }
+  },
+  async ({ path: inputPath, label, meaning, decision }) => {
+    try {
+      const source = resolveAllowedPath(inputPath, { mustExist: true, purpose: 'reading graphic stamp artwork' })
+      const result = await runEngine({ cmd: 'canonicalize_stamp', path: source })
+      if (!result.ok) throw new Error(String(result.error))
+      const asset = (result as typeof result & { asset?: GraphicAsset }).asset
+      if (!asset) throw new Error('engine did not return graphic artwork')
+      const next = addGraphicStamp(session, { label, meaning, assetId: asset.id }, asset, decision)
+      if (next === session) return text(`Graphic stamp "${label}" already matches the selected definition. No changes.`)
+      mutating('import_graphic_stamp', `Imported graphic stamp "${label}"`, true)
+      session = { ...session, graphicAssets: next.graphicAssets,
+        graphicStamps: next.graphicStamps, formatVersion: next.formatVersion }
+      return text(`Imported graphic stamp "${label}" (${asset.width}×${asset.height}); ` +
+        `meaning: ${meaning}. Use binder_place_graphic_stamp with this exact label.`)
+    } catch (error) {
+      return fail(`graphic stamp import refused: ${(error as Error).message}`)
+    }
+  }
+)
+
+registerTool(
+  'binder_graphic_stamps',
+  {
+    title: 'List reusable graphic stamps',
+    description: 'List exact graphic labels, meanings, and artwork dimensions available in this binder. Graphic labels are separate from text stamps.',
+    inputSchema: {}
+  },
+  async () => {
+    const stamps = session.graphicStamps ?? []
+    if (!stamps.length) return text('No graphic stamps in this binder.')
+    return text(stamps.map((stamp) => {
+      const asset = session.graphicAssets?.[stamp.assetId]
+      const used = (session.marks ?? []).filter((mark) => mark.kind === 'graphic' &&
+        mark.text === stamp.label && mark.assetId === stamp.assetId && mark.meaning === stamp.meaning).length
+      return `${stamp.label}\t${stamp.meaning}\t${asset?.width ?? '?'}×${asset?.height ?? '?'} px` +
+        `\tasset ${stamp.assetId}\t×${used}`
+    }).join('\n'))
+  }
+)
+
+registerTool(
+  'binder_place_graphic_stamp',
+  {
+    title: 'Place a graphic stamp',
+    description:
+      'Place an already imported graphic by its exact label. The mark keeps this artwork and meaning even if the palette later changes. This is an attributed workpaper mark, not an authenticated sign-off.',
+    inputSchema: {
+      pageId: z.string(),
+      label: z.string().min(1).max(60).describe('Exact label from binder_graphic_stamps'),
+      nx: z.number().min(0).max(1),
+      ny: z.number().min(0).max(1),
+      size: z.number().min(10).max(72).optional().describe('Longest displayed side in points, default 24'),
+      note: z.string().optional()
+    }
+  },
+  async ({ pageId, label, nx, ny, size, note }) => {
+    try {
+      if (!session.pages.some((page) => page.id === pageId)) return fail(`unknown page id: ${pageId}`)
+      const graphic = session.graphicStamps?.find((stamp) => stamp.label === label)
+      if (!graphic) return fail(`unknown graphic stamp label: ${label}`)
+      checkGraphicState(session)
+      const asset = session.graphicAssets?.[graphic.assetId]
+      if (!asset) throw new Error('graphic stamp artwork is missing')
+      const before = session
+      const verified = await verifyGraphicAsset(asset)
+      if (session !== before) throw new Error('binder changed during artwork verification; choose the stamp again')
+      if (verified.id !== asset.id || verified.width !== asset.width ||
+          verified.height !== asset.height) {
+        throw new Error('graphic stamp artwork no longer matches its verified identity')
+      }
+      const mark = { ...placedGraphic(graphic), page: pageId, nx, ny, size: size ?? 24,
+        ...(note ? { note } : {}) }
+      addMark(session, mark) // Preflight validation before opening an agent run.
+      mutating('place_graphic_stamp', `Placed graphic stamp "${label}" on ${pageId}`)
+      const placed = addMark(session, mark)
+      session = placed.session
+      focus(pageId)
+      return text(`Placed graphic stamp "${label}" on ${pageId} at (${nx}, ${ny}) ` +
+        `(mark ${placed.id}; ${session.marks?.length} mark(s) total).`)
+    } catch (error) {
+      return fail(`graphic stamp placement refused: ${(error as Error).message}`)
     }
   }
 )
@@ -1320,15 +1440,20 @@ registerTool(
   'binder_mark_inventory',
   {
     title: 'Find review marks',
-    description: 'Read-only review mark inventory in binder page and visual order. Filter by mark token, including custom stamps. Returns stable mark ids, page provenance, normalized centers and short context; at most 100 per call.',
+    description: 'Read-only review mark inventory in binder page and visual order. Filter by mark token, including custom stamps, or by the pinned asset and meaning of a graphic. Returns stable mark ids, page provenance, normalized centers and short context; at most 100 per call.',
     inputSchema: {
-      token: z.string().max(32).optional().describe('Exact mark token, such as tick, GL, date or connector'),
+      token: z.string().max(76).optional().describe('Exact mark token, including Graphic stamp · followed by a 60-character label'),
+      graphicFilter: z.object({
+        assetId: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+        meaning: z.string().trim().min(1).max(120).optional()
+      }).refine((value) => value.assetId !== undefined || value.meaning !== undefined,
+        'Specify an assetId or meaning for a graphic filter').optional(),
       offset: z.number().int().min(0).max(100000).default(0),
       limit: z.number().int().min(1).max(100).default(50)
     }
   },
-  async ({ token, offset, limit }) => {
-    const locations = markLocations(session, token)
+  async ({ token, graphicFilter, offset, limit }) => {
+    const locations = markLocations(session, token, graphicFilter)
     return text(JSON.stringify({ total: locations.length, offset, count: Math.min(limit, Math.max(0, locations.length - offset)),
       marks: locations.slice(offset, offset + limit) }))
   }

@@ -536,6 +536,7 @@ export function PageView({
                           <PageCanvas session={session} page={p} zoom={effective} />
                           <MarkLayer
                             marks={marksOnPage(session, p.id)}
+                            graphicAssets={session.graphicAssets ?? {}}
                             width={w}
                             height={h}
                             scale={effective}

@@ -23,7 +23,7 @@ def free_port() -> int:
 
 
 @contextmanager
-def hidden_electron(app: Path, binder: Path, userdata: Path):
+def hidden_electron(app: Path, binder: Path, userdata: Path, extra_env: dict[str, str] | None = None):
     """Yield a Playwright page attached by isolated CDP; stop only our process group."""
     cdp_port = free_port()
     # electron-vite uses Vite's 5173 default. Refuse a port collision instead of
@@ -31,7 +31,7 @@ def hidden_electron(app: Path, binder: Path, userdata: Path):
     with socket.socket() as sock:
         if sock.connect_ex(("127.0.0.1", 5173)) == 0:
             raise RuntimeError("Vite port 5173 is occupied; run this check when it is free")
-    env = {**os.environ, "WPT_DEV_USERDATA": str(userdata),
+    env = {**os.environ, **(extra_env or {}), "WPT_DEV_USERDATA": str(userdata),
            "WPT_DEV_REOPEN": str(binder), "WPT_DEV_SHOW_WINDOW": "0",
            "ELECTRON_ENABLE_LOGGING": "1"}
     log_path = userdata.parent / "electron.log"

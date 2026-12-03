@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { StampLibrary } from '../shared/stamp-library'
+import type { GraphicAsset } from '../shared/graphic-stamps'
 
 /**
  * The entire surface the renderer gets. Everything is an explicit,
@@ -104,6 +105,14 @@ const api = {
   /** Main asks the person for a destination and creates a new file only. */
   saveStampLibrary: (library: StampLibrary): Promise<string | null> =>
     ipcRenderer.invoke('stampLibrary:save', library),
+
+  /** Choose one PNG in a native dialog; main returns canonical, bounded artwork. */
+  chooseGraphicStamp: (): Promise<{ ok: true; asset: GraphicAsset } | { ok: false; error: string } | null> =>
+    ipcRenderer.invoke('graphicStamp:choose'),
+
+  /** Recheck a library asset against decoded pixels before adding it to a binder. */
+  verifyGraphicStamp: (asset: GraphicAsset): Promise<GraphicAsset> =>
+    ipcRenderer.invoke('graphicStamp:verify', asset),
 
   confirmDiscard: (): Promise<boolean> => ipcRenderer.invoke('session:confirmDiscard'),
 

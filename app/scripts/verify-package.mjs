@@ -363,10 +363,23 @@ console.log(
     throw new Error(`Packaged MCP could not reach the frozen engine: ${added.text}`)
   }
 
+  const pageId = (await mcp('binder_status')).text.match(/\bpg_\d+\b/)?.[0]
+  const imported = await mcp('binder_import_graphic_stamp', {
+    path: path.join(path.dirname(fixture), 'screenshot.png'), label: 'QA', meaning: 'Package check'
+  })
+  if (!pageId || imported.isError) throw new Error(`Packaged graphic import failed: ${imported.text}`)
+  const placed = await mcp('binder_place_graphic_stamp', { pageId, label: 'QA', nx: .2, ny: .3, size: 32 })
+  if (placed.isError) throw new Error(`Packaged graphic placement failed: ${placed.text}`)
   const saved = await mcp('binder_save', { path: mcpBinder })
   const mcpBytes = await readFile(mcpBinder).catch(() => Buffer.alloc(0))
   if (saved.isError || mcpBytes.length < 1_000 || !mcpBytes.subarray(0, 5).equals(Buffer.from('%PDF-'))) {
     throw new Error(`Packaged MCP did not write a binder: ${saved.text}`)
+  }
+
+  const reopened = await mcp('binder_open', { path: mcpBinder })
+  const graphics = await mcp('binder_graphic_stamps')
+  if (reopened.isError || graphics.isError || !/QA\s+Package check[^\n]*×1/.test(graphics.text)) {
+    throw new Error(`Packaged graphic did not survive editable reopen: ${reopened.text} ${graphics.text}`)
   }
 
   // The §7216 posture has to hold in this mode too. Asserted on "Added 0",

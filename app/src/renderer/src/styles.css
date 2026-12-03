@@ -634,6 +634,9 @@ button.link {
   cursor: grabbing;
 }
 
+.mark.is-graphic img { display: block; width: 100%; height: 100%; object-fit: contain; pointer-events: none; }
+.mark-graphic-missing { display: grid; place-items: center; padding: 2px; color: var(--error); font: 10px var(--ui); text-align: center; }
+
 /* A connector's ring. Mirrors engine appearance.conn_appearance: a violet ring
    with a white fill under the label, because a connector lands ON a figure in a
    dense table and an unfilled ring leaves the digits underneath tangled with
@@ -1078,9 +1081,12 @@ button.link {
 }
 
 .stamp-primary {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   font-family: var(--mono);
   font-weight: 600;
-  min-height: 40px;
+  min-height: 44px;
   border-top-right-radius: 0;
   border-bottom-right-radius: 0;
   max-width: 96px;
@@ -1089,9 +1095,21 @@ button.link {
   white-space: nowrap;
 }
 
+.stamp-primary img { display: block; max-width: 24px; max-height: 24px; object-fit: contain; }
+
+.stamp-armed-previous {
+  align-self: center;
+  max-width: 170px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10px;
+  color: var(--warning);
+}
+
 .stamp-caret {
-  min-width: 40px;
-  min-height: 40px;
+  min-width: 44px;
+  min-height: 44px;
   border-top-left-radius: 0;
   border-bottom-left-radius: 0;
   margin-left: -1px;
@@ -1160,7 +1178,7 @@ button.link {
   align-items: baseline;
   gap: 10px;
   text-align: left;
-  min-height: 40px;
+  min-height: 44px;
 }
 
 .stamp-row-letters {
@@ -1186,12 +1204,25 @@ button.link {
   flex: none;
   font-size: 11px;
   color: var(--muted);
-  min-height: 40px;
+  min-height: 44px;
 }
 
 .stamp-row-drop:hover {
   color: var(--error);
 }
+
+.stamp-graphic-icon { width: 36px; height: 36px; flex: none; object-fit: contain; }
+.stamp-graphic-missing { width: 36px; color: var(--error); text-align: center; }
+.stamp-row-meaning small { display: block; white-space: normal; line-height: 1.2; }
+.stamp-graphic-add { display: grid; gap: 7px; padding: 8px; border: 1px solid var(--border); border-radius: var(--r-sm); }
+.stamp-graphic-add > button { min-height: 44px; }
+.stamp-graphic-add > label { display: grid; gap: 3px; font-size: 11px; }
+.stamp-graphic-add > label input { min-height: 40px; padding: 4px 7px; }
+.stamp-graphic-preview { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 11px; }
+.stamp-graphic-preview img { max-width: 72px; max-height: 54px; object-fit: contain; }
+.stamp-graphic-compare { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.stamp-graphic-compare span { display: grid; gap: 3px; min-width: 0; overflow-wrap: anywhere; }
+.stamp-graphic-compare img { display: block; max-width: 72px; max-height: 54px; object-fit: contain; }
 
 .stamp-add {
   display: flex;
@@ -1412,6 +1443,8 @@ button.link {
   min-width: 20px;
   text-align: center;
 }
+
+.mi-graphic { display: block; max-width: 64px; max-height: 48px; object-fit: contain; }
 
 .mi-kind {
   color: var(--muted);

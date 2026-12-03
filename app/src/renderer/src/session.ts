@@ -19,9 +19,11 @@
 import { handoffSchema, type CompilationHandoff } from './handoff'
 import { footingExceptionCoverSnapshot, footingExceptionsSchema, migrateLegacyFootingExceptions, recordFootingException, type FootingException } from './footing-exceptions'
 import { z } from 'zod'
+import { checkGraphicState, usedGraphicAssets, type GraphicAsset, type GraphicStamp } from '../../shared/graphic-stamps'
 
 // v8 preserves figure destinations and independent footing exceptions on save.
-export const SESSION_FORMAT_VERSION = 8
+export const SESSION_FORMAT_VERSION = 9
+const TEXT_SESSION_VERSION = 8
 
 // ------------------------------------------------------------------- types
 
@@ -165,9 +167,9 @@ export interface UserBookmark extends Provenance {
  * hanging the question off a tick puts an "agreed" glyph on the very thing it
  * is questioning.
  */
-export type MarkKind = 'tick' | 'cross' | 'text' | 'note' | 'conn' | 'date'
+export type MarkKind = 'tick' | 'cross' | 'text' | 'note' | 'conn' | 'date' | 'graphic'
 
-const MARK_KINDS: readonly MarkKind[] = ['tick', 'cross', 'text', 'note', 'conn', 'date']
+const MARK_KINDS: readonly MarkKind[] = ['tick', 'cross', 'text', 'note', 'conn', 'date', 'graphic']
 
 /**
  * Mark glyphs and colours. These mirror engine appearance.MARK_COLORS: they are
@@ -184,7 +186,8 @@ export const MARK_GLYPH: Record<MarkKind, string> = {
   // Drawn as a ring around its label, so the glyph is the label itself.
   conn: '',
   // Drawn from the stored calendar date, not from a symbolic glyph.
-  date: ''
+  date: '',
+  graphic: ''
 }
 
 export const MARK_COLOR: Record<MarkKind, string> = {
@@ -201,7 +204,8 @@ export const MARK_COLOR: Record<MarkKind, string> = {
   // disagreed. Must match engine appearance.MARK_COLORS['conn'].
   conn: 'rgb(112,58,148)',
   // Same content family as lettered stamps: factual blue, not a judgment.
-  date: 'rgb(26,84,153)'
+  date: 'rgb(26,84,153)',
+  graphic: 'currentColor'
 }
 
 /** Calendar date as seen on the machine where the mark was placed. */
@@ -490,6 +494,8 @@ export function isShapeKind(k: ToolKind): k is ShapeKind {
  * exactly what the engine's geometry module consumes.
  */
 export interface Mark extends Provenance {
+  assetId?: string
+  meaning?: string
   id: string
   page: string
   kind: MarkKind
@@ -668,6 +674,8 @@ export interface Session {
   bookmarkPages?: Record<string, string>
   /** Review marks (ticks, crosses, lettered stamps), anchored to page ids. */
   marks?: Mark[]
+  graphicAssets?: Record<string, GraphicAsset>
+  graphicStamps?: GraphicStamp[]
   /** Cross-page references, anchored to page ids at both ends. */
   links?: Link[]
   /** Reviewer initials, stamped as the author of new marks. */
@@ -739,6 +747,7 @@ export interface BookmarkNode {
 }
 
 export interface ExportSpec {
+  graphicAssets?: Record<string, GraphicAsset>
   sources: Record<string, string>
   /** The editable session, stored inside the binder. Absent on a flattened copy. */
   session?: Session
@@ -797,7 +806,7 @@ export interface ProbeWire {
 // --------------------------------------------------------------- construction
 
 export function newSession(): Session {
-  return { formatVersion: SESSION_FORMAT_VERSION, sources: [], pages: [], seq: 0 }
+  return { formatVersion: TEXT_SESSION_VERSION, sources: [], pages: [], seq: 0 }
 }
 
 /**
@@ -1210,7 +1219,23 @@ export function endRun(session: Session): Session {
  * writer goes through, rather than trusting each caller to remember.
  */
 export function toSaved(session: Session): Session {
-  return endRun(session)
+  checkGraphicState(session)
+  const saved = endRun(session)
+  const graphicAssets = usedGraphicAssets(session, true)
+  const hasGraphics = !!Object.keys(graphicAssets).length || !!saved.graphicStamps?.length ||
+    !!saved.marks?.some(mark => mark.kind === 'graphic')
+  if (!hasGraphics) {
+    // Keep text-only v8 files byte-compatible with the old model. This also
+    // drops empty graphic fields left after deleting the final stamp.
+    const { graphicAssets: _assets, graphicStamps: _stamps, ...textOnly } = saved
+    return { ...textOnly, formatVersion: TEXT_SESSION_VERSION }
+  }
+  return { ...saved, graphicAssets, formatVersion: SESSION_FORMAT_VERSION }
+}
+
+function usesGraphicStamps(s: Partial<Session>): boolean {
+  return !!Object.keys(s.graphicAssets ?? {}).length || !!s.graphicStamps?.length ||
+    (Array.isArray(s.marks) && s.marks.some(mark => mark?.kind === 'graphic'))
 }
 
 /** Append to the record. No-op for human actions — see JournalEntry. */
@@ -1362,7 +1387,9 @@ export function addMark(
     created: placed.toISOString(),
     ...(mark.kind === 'date' ? { text: undefined, date: localCalendarDate(placed) } : {})
   }
-  return { session: { ...session, seq, marks: [...(session.marks ?? []), next] }, id }
+  const updated = { ...session, seq, marks: [...(session.marks ?? []), next] }
+  if (mark.kind === 'graphic') checkGraphicState(updated)
+  return { session: updated, id }
 }
 
 /**
@@ -1380,6 +1407,8 @@ export function addLink(
 }
 
 export function updateMark(session: Session, id: string, patch: Partial<Mark>): Session {
+  const finiteClamp = (value: number | undefined, current: number, min: number, max: number): number =>
+    value === undefined || !Number.isFinite(value) ? current : Math.min(max, Math.max(min, value))
   return {
     ...session,
     marks: (session.marks ?? []).map((m) => {
@@ -1391,19 +1420,18 @@ export function updateMark(session: Session, id: string, patch: Partial<Mark>): 
         kind: _kind,
         created: _created,
         date: _date,
+        assetId: _assetId,
+        meaning: _meaning,
         ...editable
       } = patch
-      if (m.kind === 'date') delete editable.text
+      if (m.kind === 'date' || m.kind === 'graphic') delete editable.text
       return {
         ...m,
         ...editable,
         // keep a mark on its page and inside it
-        nx: patch.nx === undefined ? m.nx : Math.min(1, Math.max(0, patch.nx)),
-        ny: patch.ny === undefined ? m.ny : Math.min(1, Math.max(0, patch.ny)),
-        size:
-          patch.size === undefined
-            ? m.size
-            : Math.min(MARK_SIZE_MAX, Math.max(MARK_SIZE_MIN, patch.size))
+        nx: finiteClamp(patch.nx, m.nx, 0, 1),
+        ny: finiteClamp(patch.ny, m.ny, 0, 1),
+        size: finiteClamp(patch.size, m.size, MARK_SIZE_MIN, MARK_SIZE_MAX)
       }
     })
   }
@@ -2119,6 +2147,7 @@ export type Legend = Record<string, string>
  */
 export function markToken(mark: Pick<Mark, 'kind' | 'text'>): string | null {
   if (mark.kind === 'conn' || mark.kind === 'date') return null
+  if (mark.kind === 'graphic') return `Graphic stamp · ${mark.text}`
   if (mark.kind === 'text') return normalizeStamp(mark.text ?? '') || null
   return mark.kind
 }
@@ -2154,7 +2183,7 @@ export const TICKMARK_PRESETS: ReadonlyArray<{ token: string; meaning: string }>
 /** Define or change what a tickmark means. A blank meaning removes the row. */
 export function setLegend(session: Session, token: string, meaning: string): Session {
   const key = token.trim()
-  if (!key) return session
+  if (!key || key.startsWith('Graphic stamp · ')) return session
   const text = sanitizeTitle(meaning).replace(/\s+/g, ' ').slice(0, 120).trim()
   const legend = { ...(session.legend ?? {}) }
   if (!text) delete legend[key]
@@ -2172,26 +2201,24 @@ export function setLegend(session: Session, token: string, meaning: string): Ses
  */
 export function legendEntries(
   session: Session
-): Array<{ token: string; glyph: string; meaning: string; count: number }> {
+): Array<{ token: string; glyph: string; meaning: string; count: number; assetId?: string }> {
   const order = session.pages.map((p) => p.id)
-  const seen = new Map<string, number>()
-  const rank = new Map<string, number>()
+  const seen = new Map<string, { token: string; glyph: string; meaning: string; count: number; assetId?: string }>()
   for (const m of [...(session.marks ?? [])].sort(
     (a, b) => order.indexOf(a.page) - order.indexOf(b.page)
   )) {
     const token = markToken(m)
     if (!token) continue
-    seen.set(token, (seen.get(token) ?? 0) + 1)
-    if (!rank.has(token)) rank.set(token, rank.size)
+    const graphic = m.kind === 'graphic'
+    const identity = graphic ? JSON.stringify([token, m.assetId, m.meaning]) : token
+    const row = seen.get(identity)
+    if (row) row.count++
+    else seen.set(identity, {
+      token, glyph: tokenGlyph(token), ...(graphic ? { assetId: m.assetId } : {}),
+      meaning: graphic ? m.meaning! : session.legend?.[token] ?? '', count: 1
+    })
   }
-  return [...seen.entries()]
-    .sort((a, b) => (rank.get(a[0]) ?? 0) - (rank.get(b[0]) ?? 0))
-    .map(([token, count]) => ({
-      token,
-      glyph: tokenGlyph(token),
-      meaning: session.legend?.[token] ?? '',
-      count
-    }))
+  return [...seen.values()]
 }
 
 /**
@@ -2919,6 +2946,8 @@ export function toExportSpec(
   opts: ExportOptions = {}
 ): ExportSpec {
   const { flatten = false, embedSession = false, includeVariance = true, ...bookmarkOpts } = opts
+  checkGraphicState(session)
+  const graphicAssets = usedGraphicAssets(session, false)
   const used = new Set(session.pages.map((p) => p.source))
   const sources: Record<string, string> = {}
   const sourceFingerprints: Record<string, SourceFingerprint> = {}
@@ -2930,6 +2959,7 @@ export function toExportSpec(
   }
   return {
     sources,
+    ...(Object.keys(graphicAssets).length ? { graphicAssets } : {}),
     ...(Object.keys(sourceFingerprints).length ? { source_fingerprints: sourceFingerprints } : {}),
     pages: session.pages.map((p) => ({
       id: p.id,
@@ -2964,6 +2994,7 @@ export function toExportSpec(
         ny: m.ny,
         size: m.size,
         ...(m.text ? { text: m.text } : {}),
+        ...(m.kind === 'graphic' ? { assetId: m.assetId, meaning: m.meaning } : {}),
         ...(m.kind === 'date'
           ? { date: m.date, date_text: formatCalendarDate(m.date) }
           : {}),
@@ -3111,6 +3142,14 @@ export function parseSession(raw: unknown): { session: Session } | { error: stri
     }
   }
   if (!Array.isArray(s.sources) || !Array.isArray(s.pages)) return { error: 'malformed session' }
+  try {
+    checkGraphicState(s)
+    if (usesGraphicStamps(s) && s.formatVersion < SESSION_FORMAT_VERSION) {
+      throw new Error('This saved graphic stamp requires binder format 9.')
+    }
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : 'Invalid saved graphic stamps.' }
+  }
   const known = new Set(s.sources.map((x) => x.id))
   for (const p of s.pages) {
     if (!known.has(p.source)) return { error: `page ${p.id} references unknown source ${p.source}` }
@@ -3138,7 +3177,9 @@ export function parseSession(raw: unknown): { session: Session } | { error: stri
   if (handoff && !handoff.success) return { error: 'The compilation handoff is damaged or unsupported; it was not discarded.' }
   const seq = typeof s.seq === 'number' ? s.seq : s.pages.length + s.sources.length
   const parsed: Session = {
-      formatVersion: SESSION_FORMAT_VERSION,
+      formatVersion: usesGraphicStamps(s) ? SESSION_FORMAT_VERSION : TEXT_SESSION_VERSION,
+      ...(s.graphicAssets ? { graphicAssets: s.graphicAssets } : {}),
+      ...(s.graphicStamps ? { graphicStamps: s.graphicStamps } : {}),
       ...(exceptions?.success ? { footingExceptions: exceptions.data } : {}),
       ...(handoff?.success ? { handoff: handoff.data } : {}),
       // Sessions written before image support have no `kind`; they were all PDFs.

@@ -1,4 +1,5 @@
 import { useCallback, useRef } from 'react'
+import { graphicDimensions, type GraphicAsset } from '../../../shared/graphic-stamps'
 import {
   CONN_STROKE_RATIO,
   MARK_COLOR,
@@ -24,6 +25,7 @@ export { MARK_COLOR, MARK_GLYPH }
 
 export function MarkLayer({
   marks,
+  graphicAssets,
   width,
   height,
   scale,
@@ -34,6 +36,7 @@ export function MarkLayer({
   onMove
 }: {
   marks: Mark[]
+  graphicAssets: Record<string, GraphicAsset>
   /** CSS size of the page canvas this overlays. */
   width: number
   height: number
@@ -106,6 +109,8 @@ export function MarkLayer({
         const text = m.kind === 'date' ? dateMarkText(m) : m.text ?? ''
         const textBox =
           m.kind === 'text' || m.kind === 'date' ? textMarkSize(text, m.size) : null
+        const artwork = m.kind === 'graphic' && m.assetId ? graphicAssets[m.assetId] : undefined
+        const graphicBox = artwork ? graphicDimensions(artwork, m.size) : null
         return (
           <span
             key={m.id}
@@ -114,12 +119,12 @@ export function MarkLayer({
             // in the export, and attribution is part of how a mark looks now.
             className={`mark${m.by === 'agent' ? ' is-agent' : ''}${
               selectedId === m.id ? ' is-selected' : ''
-            }${m.kind === 'conn' ? ' is-conn' : ''}`}
+            }${m.kind === 'conn' ? ' is-conn' : ''}${m.kind === 'graphic' ? ' is-graphic' : ''}`}
             style={{
               left: `${m.nx * 100}%`,
               top: `${m.ny * 100}%`,
-              width: textBox ? textBox.width * scale : px,
-              height: textBox ? textBox.height * scale : px,
+              width: graphicBox ? graphicBox.width * scale : textBox ? textBox.width * scale : px,
+              height: graphicBox ? graphicBox.height * scale : textBox ? textBox.height * scale : px,
               color: MARK_COLOR[m.kind],
               // The ring is drawn in CSS here and as a Bezier in the engine, so
               // its stroke has to be stated in both. `is-conn` in styles.css
@@ -132,7 +137,9 @@ export function MarkLayer({
                 : { fontSize: m.kind === 'text' || m.kind === 'date' ? px * 0.5 : px })
             }}
             title={
-              m.kind === 'conn'
+              m.kind === 'graphic'
+                ? `Graphic stamp “${m.text ?? ''}”${m.meaning ? ` — ${m.meaning}` : ''}${m.author ? ` · ${m.author}` : ''}`
+                : m.kind === 'conn'
                 ? `Connector ${m.text}${m.refTarget ? ' · tied to another page' : ' · waiting for its other end'}${
                     m.author ? ` · ${m.author}` : ''
                   }`
@@ -142,7 +149,11 @@ export function MarkLayer({
             }
             onPointerDown={(e) => startDrag(e, m.id)}
           >
-            {m.kind === 'text' || m.kind === 'conn'
+            {m.kind === 'graphic'
+              ? artwork
+                ? <img src={`data:image/png;base64,${artwork.pngBase64}`} alt={m.text ?? 'Graphic stamp'} draggable={false} />
+                : <span className="mark-graphic-missing">Missing artwork</span>
+              : m.kind === 'text' || m.kind === 'conn'
               ? m.text
               : m.kind === 'date'
                 ? text

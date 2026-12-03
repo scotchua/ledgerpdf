@@ -26,6 +26,8 @@ import traceback
 
 import pikepdf
 
+from .graphic_stamps import canonicalize_stamp, normalized_asset
+
 from . import __version__, session_store
 from .binder import export_binder
 from .probe import probe_pdf
@@ -48,6 +50,10 @@ def handle(command: dict) -> dict:
     cmd = command.get("cmd")
     if cmd == "ping":
         return {"ok": True, "engine": "workpaper_engine", "version": __version__}
+    if cmd == "canonicalize_stamp":
+        return {"ok": True, "asset": canonicalize_stamp(command)}
+    if cmd == "verify_stamp_asset":
+        return {"ok": True, "asset": normalized_asset(command.get("asset"))}
     if cmd == "probe":
         return {"ok": True, "probe": probe_pdf(command["path"])}
     if cmd == "text":

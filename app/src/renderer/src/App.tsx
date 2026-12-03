@@ -16,9 +16,11 @@ import { ColorMenu } from './components/ColorMenu'
 import { ExportMenu } from './components/ExportMenu'
 import { LegendMenu } from './components/LegendMenu'
 import type { MarkLocation } from './mark-navigation'
-import { StampMenu } from './components/StampMenu'
+import { StampMenu, type StampLibraryImportPlan } from './components/StampMenu'
+import { addGraphicStamp, ensureGraphicAsset, placedGraphic, removeGraphicStamp,
+  type GraphicAsset, type GraphicStamp } from '../../shared/graphic-stamps'
 import {
-  addPaletteStamp, applyStampLibraryImport, exportStampLibrary, parseStampLibrary, previewStampLibraryImport,
+  addPaletteStamp, applyVerifiedStampLibraryImport, exportStampLibrary, parseStampLibrary, previewStampLibraryImport,
   type StampLibrary, type StampLibraryDecision
 } from '../../shared/stamp-library'
 import { ConnectorMenu } from './components/ConnectorMenu'
@@ -186,7 +188,8 @@ export default function App(): React.JSX.Element {
   })
   const [sideW, setSideW] = useState(300)
   const [autoEditKey, setAutoEditKey] = useState<string | null>(null)
-  const [armed, setArmed] = useState<{ kind: ToolKind; text?: string } | null>(null)
+  const [armed, setArmed] = useState<{ kind: ToolKind; text?: string;
+    graphic?: { stamp: GraphicStamp; asset: GraphicAsset } } | null>(null)
   /**
    * Keep the armed tool armed after each use, instead of disarming.
    *
@@ -914,6 +917,30 @@ export default function App(): React.JSX.Element {
       }
       // Shapes are dragged out, not clicked into place — drawShape handles them.
       if (isShapeKind(armed.kind)) return
+      if (armed.kind === 'graphic') {
+        const captured = armed.graphic
+        if (!captured) {
+          setStatus('Graphic stamp artwork is unavailable. Choose a stamp again.')
+          setArmed(null)
+          return
+        }
+        try {
+          const withArtwork = ensureGraphicAsset(from, captured.asset)
+          const { session: next, id } = addMark(withArtwork, {
+            page: pageId, nx, ny, size: preferredMarkSize(markSizes, armed),
+            ...placedGraphic(captured.stamp)
+          })
+          apply(next, keepMark
+            ? `Graphic stamp “${captured.stamp.label}” placed — tool kept. Esc to stop.`
+            : `Graphic stamp “${captured.stamp.label}” placed.`)
+          setSelectedMarkId(id)
+          if (!keepMark) setArmed(null)
+        } catch (error) {
+          setStatus(`Could not place captured graphic stamp: ${(error as Error).message}`)
+          setArmed(null)
+        }
+        return
+      }
       if (armed.kind === 'conn') {
         const label = (armed.text ?? '').trim() || '1'
         const size = preferredMarkSize(markSizes, armed)
@@ -1478,6 +1505,32 @@ export default function App(): React.JSX.Element {
     [session, apply]
   )
 
+  const addGraphicNamed = useCallback((definition: GraphicStamp, asset: GraphicAsset,
+    decision?: 'keep-existing' | 'use-imported') => {
+    const next = addGraphicStamp(session, definition, asset, decision)
+    if (next !== session) apply(next, `Graphic stamp “${definition.label}” saved to the palette.`)
+    const selected = next.graphicStamps?.find((stamp) => stamp.label === definition.label)
+    const selectedAsset = selected && next.graphicAssets?.[selected.assetId]
+    if (selected && selectedAsset) setArmed({ kind: 'graphic', text: selected.label,
+      graphic: { stamp: { ...selected }, asset: { ...selectedAsset } } })
+  }, [session, apply])
+
+  const armGraphic = useCallback((label: string) => {
+    const selected = session.graphicStamps?.find((stamp) => stamp.label === label)
+    const asset = selected && session.graphicAssets?.[selected.assetId]
+    if (!selected || !asset) {
+      setStatus('Graphic stamp artwork is unavailable. Choose a stamp again.')
+      return
+    }
+    setArmed({ kind: 'graphic', text: label,
+      graphic: { stamp: { ...selected }, asset: { ...asset } } })
+  }, [session])
+
+  const dropGraphic = useCallback((label: string) => {
+    apply(removeGraphicStamp(session, label), `Graphic stamp “${label}” removed from the palette. Placed marks keep their artwork and meaning.`)
+    setArmed((cur) => cur?.kind === 'graphic' && cur.text === label ? null : cur)
+  }, [session, apply])
+
   // --------------------------------------------------------------- persistence
 
   /**
@@ -1612,6 +1665,7 @@ export default function App(): React.JSX.Element {
       future.current = []
       lastSaved.current = clean ? JSON.stringify(next) : `${JSON.stringify(next)} `
       setSession(next)
+      setArmed(null)
       setBinderPath(path)
       setSelected(new Set())
       setCurrentId(next.pages[0]?.id ?? null)
@@ -2890,24 +2944,51 @@ export default function App(): React.JSX.Element {
           <StampMenu
             stamps={stamps}
             legend={session.legend ?? {}}
+            graphicStamps={session.graphicStamps ?? []}
+            graphicAssets={session.graphicAssets ?? {}}
             armedText={armed?.kind === 'text' ? (armed.text ?? null) : null}
+            armedGraphic={armed?.kind === 'graphic' ? (armed.graphic ?? null) : null}
             onArm={(text) => setArmed({ kind: 'text', text })}
+            onArmGraphic={armGraphic}
             onAdd={addStampNamed}
             onRemove={dropStamp}
+            onChooseGraphic={async () => {
+              const result = await window.wpt.chooseGraphicStamp()
+              if (!result) return null
+              if (!result.ok) throw new Error(result.error)
+              return result.asset
+            }}
+            onAddGraphic={addGraphicNamed}
+            onRemoveGraphic={dropGraphic}
             onExportLibrary={async () => {
               const saved = await window.wpt.saveStampLibrary(exportStampLibrary(session))
               if (saved) setStatus(`Stamp library exported to ${baseName(saved)}.`)
               return saved
             }}
             onLoadLibrary={async () => {
+              const baseSession = session
+              const baseRevision = liveRefs.current.revision
               const raw = await window.wpt.openStampLibrary()
               if (raw === null) return null
+              if (liveRefs.current.session !== baseSession || liveRefs.current.revision !== baseRevision) {
+                throw new Error('Binder changed while opening the library. Preview the import again.')
+              }
               const library = parseStampLibrary(raw)
-              return { library, preview: previewStampLibraryImport(session, library) }
+              return { library, preview: previewStampLibraryImport(baseSession, library), baseSession, baseRevision }
             }}
-            onApplyLibrary={(library: StampLibrary, decisions: Record<string, StampLibraryDecision>) => {
-              const next = applyStampLibraryImport(session, library, decisions)
-              apply(next, `Stamp library imported. Review meanings in Legend; add a legend page before sending.`)
+            onApplyLibrary={async (plan: StampLibraryImportPlan, decisions: Record<string, StampLibraryDecision>,
+              isActive: () => boolean) => {
+              const { baseSession, baseRevision } = plan
+              if (liveRefs.current.session !== baseSession || liveRefs.current.revision !== baseRevision) {
+                throw new Error('Binder changed since the import preview. Preview the import again.')
+              }
+              const next = await applyVerifiedStampLibraryImport(baseSession, plan.library, decisions,
+                (asset) => window.wpt.verifyGraphicStamp(asset))
+              if (!isActive()) return
+              if (liveRefs.current.session !== baseSession || liveRefs.current.revision !== baseRevision) {
+                throw new Error('Binder changed during verification. Preview the import again.')
+              }
+              if (next !== baseSession) apply(next, 'Stamp library imported. Graphic marks already placed keep their pinned artwork and meaning.')
             }}
           />
           <span className="sep-thin" />
@@ -3131,7 +3212,9 @@ export default function App(): React.JSX.Element {
                 }}
               />
               {selectedMark && (
-                <MarkInspector key={selectedMark.id} mark={selectedMark} onChange={editMark} onDelete={deleteMark} />
+                <MarkInspector key={selectedMark.id} mark={selectedMark}
+                  asset={selectedMark.assetId ? session.graphicAssets?.[selectedMark.assetId] : undefined}
+                  onChange={editMark} onDelete={deleteMark} />
               )}
               {selectedShape && (
                 <ShapeInspector key={selectedShape.id} shape={selectedShape} onChange={editShape} onDelete={deleteShape} />
