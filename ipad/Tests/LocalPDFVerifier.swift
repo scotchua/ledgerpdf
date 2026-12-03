@@ -11,6 +11,21 @@ struct LocalPDFVerifier {
         precondition(CommandLine.arguments.count >= 2, "Pass the generated synthetic fixture")
         let fixture = URL(fileURLWithPath: CommandLine.arguments[1])
         let reader = try LocalPDF.open(url: fixture)
+        let labelReader = try LocalPDF.open(url: fixture)
+        let labelIndex = try ReaderPageLabelIndex.read(snapshot: Data(contentsOf: fixture),
+                                                      sourceSHA256: labelReader.sourceSHA256)
+        let duplicate = labelIndex.matches("重複", blanksOnly: false)
+        precondition(duplicate.map(\.pageIndex) == [1, 2])
+        let beforeLabels = NavigationViewport(pageIndex: 0, center: CGPoint(x: 75, y: 200), relativeZoom: 2)
+        let stale = ReaderPageLabelIndex(sourceSHA256: "another PDF", pageCount: labelIndex.pageCount,
+                                         visited: labelIndex.visited, omitted: 0, hasOriginalLabels: true,
+                                         rows: labelIndex.rows)
+        precondition(labelReader.go(toLabel: duplicate[1], in: stale, from: beforeLabels) == nil)
+        precondition(labelReader.go(toLabel: ReaderPageLabel(pageIndex: 3, label: duplicate[1].label),
+                               in: labelIndex, from: beforeLabels) == nil)
+        precondition(!labelReader.canGoBack)
+        precondition(labelReader.go(toLabel: duplicate[1], in: labelIndex, from: beforeLabels)?.pageIndex == 2)
+        precondition(labelReader.back()?.anchor == .viewport(center: beforeLabels.center, relativeZoom: 2))
         precondition(reader.pageCount == 4)
         precondition((0..<4).compactMap { reader.page(at: $0)?.label } ==
                      ["", "重複", "重複", "WP-0007"])

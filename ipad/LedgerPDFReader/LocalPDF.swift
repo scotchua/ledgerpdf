@@ -105,6 +105,29 @@ final class LocalPDF {
     var currentTarget: NavigationTarget { current }
     var canGoBack: Bool { !backStack.isEmpty }
 
+    func originalPageLabels() async throws -> ReaderPageLabelIndex {
+        let bytes = snapshot
+        let revision = sourceSHA256
+        let task = Task.detached(priority: .userInitiated) {
+            try ReaderPageLabelIndex.read(snapshot: bytes, sourceSHA256: revision)
+        }
+        return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+    }
+
+    func go(toLabel row: ReaderPageLabel, in index: ReaderPageLabelIndex,
+            from viewport: NavigationViewport) -> NavigationTarget? {
+        guard index.sourceSHA256 == sourceSHA256, index.pageCount == pageCount,
+              row.pageIndex >= 0, row.pageIndex < pageCount,
+              index.rows.contains(where: { $0.pageIndex == row.pageIndex && $0.label.utf8.elementsEqual(row.label.utf8) }),
+              let page = document.page(at: row.pageIndex), let label = page.label,
+              label.utf8.elementsEqual(row.label.utf8),
+              let source = measuredSourceForHistory(viewport) else { return nil }
+        let target = NavigationTarget(pageIndex: row.pageIndex, point: nil)
+        pushHistory(source)
+        current = target
+        return target
+    }
+
     /// Hash and prepare search on a background queue from the exact immutable
     /// bytes opened here. Search owns a separate PDFDocument, so the reader's
     /// displayed PDFKit objects are never used concurrently by Find.
