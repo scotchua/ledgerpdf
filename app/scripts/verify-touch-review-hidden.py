@@ -3,6 +3,8 @@
 This measures Chromium touch emulation at three viewport sizes, plus desktop
 pointer layout. It does not claim physical iPad or Pencil coverage.
 """
+from contextlib import contextmanager
+import errno
 from hashlib import sha256
 from pathlib import Path
 import os
@@ -10,6 +12,7 @@ import re
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
+import time
 
 from lib.hidden_cdp import hidden_electron
 
@@ -17,6 +20,24 @@ APP = Path(__file__).resolve().parents[1]
 FIXTURE_OVERRIDE = os.environ.get('WPT_TOUCH_REVIEW_FIXTURE')
 SCREENSHOTS = APP.parent / 'spike/out/touch-review'
 TAP_CDP = None
+
+
+@contextmanager
+def touch_test_directory():
+    directory = TemporaryDirectory(prefix='ledgerpdf-touch-review-')
+    try:
+        yield Path(directory.name)
+    finally:
+        # A finishing Chromium helper can add a file during profile removal.
+        deadline = time.monotonic() + 3
+        while True:
+            try:
+                directory.cleanup()
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.1)
 
 
 def tap(page, selector, index=0):
@@ -242,8 +263,7 @@ if __name__ == '__main__':
         generated = Path(match.group(1).strip())
         fixture = generated / 'editable.pdf'
     try:
-        with TemporaryDirectory(prefix='ledgerpdf-touch-review-') as directory:
-            root = Path(directory)
+        with touch_test_directory() as root:
             binder = root / 'touch-review.pdf'
             shutil.copyfile(fixture, binder)
             before = sha256(binder.read_bytes()).hexdigest()
