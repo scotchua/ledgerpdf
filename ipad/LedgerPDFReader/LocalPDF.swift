@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import CoreGraphics
 import PDFKit
 
@@ -82,13 +83,15 @@ enum LocalPDFError: Error {
     case unsafePDFAction
 }
 
-/// A read-only PDF snapshot. The original URL is not retained after open.
+/// A read-only PDF snapshot. The original URL is retained only so that an
+/// explicitly requested separate copy can recheck its source revision.
 /// The UI must render pages itself and use `internalLinks(on:)` for taps; handing
 /// `document` to an action-enabled PDFView would bypass this link whitelist.
 final class LocalPDF {
     static let maximumBytes = 128 * 1024 * 1024
 
     private let snapshot: Data
+    private let sourceURL: URL
     let document: PDFDocument
     private let coreDocument: CGPDFDocument
     private var current: NavigationTarget
@@ -113,8 +116,38 @@ final class LocalPDF {
         }
     }
 
-    private init(snapshot: Data, document: PDFDocument, coreDocument: CGPDFDocument) {
+    func checkNoteEligibility() async throws {
+        let bytes = snapshot
+        let eligibility = await Task.detached(priority: .userInitiated) {
+            PDFNoteCopy.checkEligibility(snapshot: bytes)
+        }.value
+        guard eligibility.eligible else {
+            throw PDFNoteCopyError.unsupported(eligibility.reason ?? "Choose an ordinary saved PDF for a note copy.")
+        }
+    }
+
+    func prepareNote(pageIndex: Int, point: CGPoint, contents: String) async throws -> PDFNoteCopyResult {
+        let bytes = snapshot
+        return try await Task.detached(priority: .userInitiated) {
+            try PDFNoteCopy.make(snapshot: bytes, pageIndex: pageIndex, point: point, contents: contents)
+        }.value
+    }
+
+    func publishNote(_ prepared: PDFNoteCopyResult, to directory: URL,
+                     filename: String) async throws -> NotePublishedCopy {
+        let bytes = snapshot
+        let source = sourceURL
+        return try await Task.detached(priority: .userInitiated) {
+            let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+            guard digest == prepared.sourceSHA256 else { throw NotePublishError.sourceChanged }
+            return try NoteFilePublisher.publish(prepared.data, source: source, expectedSourceSHA256: digest,
+                                                 directory: directory, filename: filename)
+        }.value
+    }
+
+    private init(snapshot: Data, document: PDFDocument, coreDocument: CGPDFDocument, sourceURL: URL) {
         self.snapshot = snapshot
+        self.sourceURL = sourceURL
         self.document = document
         self.coreDocument = coreDocument
         self.current = NavigationTarget(pageIndex: 0, point: nil)
@@ -152,7 +185,7 @@ final class LocalPDF {
                 }
             }
         }
-        return LocalPDF(snapshot: bytes, document: pdf, coreDocument: core)
+        return LocalPDF(snapshot: bytes, document: pdf, coreDocument: core, sourceURL: url)
     }
 
     private static func hasDocumentAction(_ pdf: CGPDFDocument) -> Bool {
