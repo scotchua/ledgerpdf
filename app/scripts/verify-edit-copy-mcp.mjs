@@ -265,11 +265,11 @@ def active_runs(path):
             assert raw.FPDFTextObj_GetText(obj.raw,textpage.raw,chars,length)==length
             text=bytes(chars).decode('utf-16-le').rstrip(chr(0))
             font=obj.get_font().raw
-            size=ctypes.c_ulong(0)
+            size=ctypes.c_size_t(0)
             program=None
             if raw.FPDFFont_GetFontData(font,None,0,ctypes.byref(size)) and size.value:
                 data=(ctypes.c_ubyte*size.value)()
-                copied=ctypes.c_ulong(0)
+                copied=ctypes.c_size_t(0)
                 assert raw.FPDFFont_GetFontData(font,data,size.value,ctypes.byref(copied))
                 assert copied.value==size.value
                 program=sha256(bytes(data)).hexdigest()
@@ -359,9 +359,9 @@ with pdfium.PdfDocument(str(edited)) as doc:
         if text!='8,275.00': continue
         replacement_bounds.append(obj.get_bounds())
         font=obj.get_font().raw
-        size=ctypes.c_ulong(0)
+        size=ctypes.c_size_t(0)
         assert raw.FPDFFont_GetFontData(font,None,0,ctypes.byref(size)) and size.value
-        data=(ctypes.c_ubyte*size.value)(); copied=ctypes.c_ulong(0)
+        data=(ctypes.c_ubyte*size.value)(); copied=ctypes.c_size_t(0)
         assert raw.FPDFFont_GetFontData(font,data,size.value,ctypes.byref(copied))
         assert copied.value==size.value
         used.append(sha256(bytes(data)).hexdigest())
