@@ -77,9 +77,15 @@ the findings stay listed and jumps are turned off. Only binders written in
 session formats 8 to 13 are eligible. The reader verifies ordinary, single-revision
 PDFs with a classic cross-reference table and a plain or single Flate session
 stream. The actual stored and decoded attachment must each fit within 16 MiB.
-Unsupported containers show “Cannot confirm” when a session is present. The
-session must retain the desktop writer's JSON encoding. The panel checks up to
-10,000 pages and displays up to 2,000 findings.
+The reader opens files up to 128 MiB. The panel checks up to 100,000
+cross-reference slots and 10,000 physical pages, and displays up to 2,000
+findings. The session must retain the desktop writer's JSON encoding.
+
+Another PDF app may append a revision when it saves a comment or rewrite the
+file using compressed objects or linearization. A binder in these formats can
+still open for reading, but the panel shows “Cannot confirm.” Use a fresh
+editable LedgerPDF export to review the findings. The iPad’s note-copy tool
+accepts ordinary PDFs and declines binders with saved attachments.
 
 The synthetic binders come from the real engine writer:
 `engine/.venv/bin/python ipad/Tests/make_footing_fixture.py <dir>` writes the

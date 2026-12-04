@@ -162,7 +162,9 @@ enum ReaderFootingReader {
             }
             do {
                 guard let index else { return .unreadable("its physical attachment index is unavailable") }
-                return .bytes(try index.get().bytes(at: path))
+                return .bytes(try index.get().bytes(at: path, named: carrierName))
+            } catch let error as PDFBoundedAttachmentReader.ReadError {
+                return .unreadable(error.reason)
             } catch {
                 return .unreadable("its attachment is damaged, exceeds 16 MiB encoded or decoded, or uses an unsupported PDF structure")
             }

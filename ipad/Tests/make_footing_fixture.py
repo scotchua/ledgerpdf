@@ -68,7 +68,7 @@ CARRIER_PLAN = {
 }
 
 
-for variant in ("duplicate-open", "plain", "size-absent", "size-negative", "size-mismatch", "size-string",
+for variant in ("duplicate-open", "plain", "plain-size-mismatch", "size-absent", "size-negative", "size-mismatch", "size-string",
                 "array-filter", "decode-params"):
     FILENAMES[variant] = f"ledgerpdf-footing-{variant}.pdf"
     CARRIER_PLAN[variant] = ("valid", "valid")
@@ -262,7 +262,7 @@ def make(directory: Path) -> dict[str, Path]:
         if variant == "geometry":
             pdf.pages[1].obj["/Rotate"] = 90  # after writing: the layout moved underneath
         target = directory / filename
-        if variant.startswith("size-") or variant in ("array-filter", "decode-params"):
+        if variant.startswith("size-") or variant in ("array-filter", "decode-params", "plain-size-mismatch"):
             import zlib
             for spec in (pdf.attachments[PAYLOAD_NAME].obj, pdf.pages[0].obj.AF[0]):
                 stream = spec.EF.F
@@ -270,7 +270,7 @@ def make(directory: Path) -> dict[str, Path]:
                     del stream.Params["/Size"]
                 elif variant == "size-negative":
                     stream.Params.Size = -1
-                elif variant == "size-mismatch":
+                elif variant in ("size-mismatch", "plain-size-mismatch"):
                     stream.Params.Size = int(stream.Params.Size) + 1
                 elif variant == "size-string":
                     stream.Params.Size = String("invalid")
@@ -278,7 +278,7 @@ def make(directory: Path) -> dict[str, Path]:
                     compressed = zlib.compress(stream.read_bytes())
                     stream.write(compressed, filter=Array([Name.FlateDecode]) if variant == "array-filter"
                                  else Name.FlateDecode, decode_parms=Dictionary() if variant == "decode-params" else None)
-        pdf.save(target, compress_streams=variant != "plain")
+        pdf.save(target, compress_streams=variant not in ("plain", "plain-size-mismatch"))
         pdf.close()
         if variant == "array-filter":
             # qpdf normalizes a singleton filter array when saving. Restore the
@@ -291,9 +291,14 @@ def make(directory: Path) -> dict[str, Path]:
         written[variant] = target
 
     with pikepdf.open(written["valid"]) as reopened:
+        assert reopened.attachments[PAYLOAD_NAME].obj.EF.F.Filter == Name.FlateDecode
         result = session_store.read_session(reopened)
         if not (result.get("found") and result.get("payload_intact") and result.get("geometry_matches")):
             raise RuntimeError(f"fixture did not round-trip through the engine: {result}")
+    for name in ("plain", "plain-size-mismatch"):
+        with pikepdf.open(written[name]) as reopened:
+            for spec in (reopened.attachments[PAYLOAD_NAME].obj, reopened.pages[0].obj.AF[0]):
+                assert "/Filter" not in spec.EF.F
     return written
 
 

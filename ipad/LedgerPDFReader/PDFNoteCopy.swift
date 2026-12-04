@@ -63,13 +63,13 @@ private struct PDFXRefEntry {
 /// Tokenizes only ordinary uncompressed PDF objects. Streams are never parsed
 /// as syntax, and unsupported cross-reference formats are refused.
 private struct PDFCursor {
-    let bytes: [UInt8]
+    let bytes: Data
     var position: Int
     let end: Int
     var tokens = 0
     var permitsEscapedNameValues = false
 
-    init(_ bytes: [UInt8], position: Int, end: Int? = nil) {
+    init(_ bytes: Data, position: Int, end: Int? = nil) {
         self.bytes = bytes
         self.position = position
         self.end = end ?? bytes.count
@@ -227,7 +227,7 @@ private struct PDFCursor {
 }
 
 private struct PDFStructure {
-    let bytes: [UInt8]
+    let bytes: Data
     let xrefOffset: Int
     let entries: [Int: PDFXRefEntry]
     let size: Int
@@ -239,9 +239,11 @@ private struct PDFStructure {
     init(_ source: Data, attachmentIndexOnly: Bool = false) throws {
         let maximumObjects = attachmentIndexOnly ? 100_000 : 20_000
         let maximumBytes = attachmentIndexOnly ? 128 * 1024 * 1024 : 32 * 1024 * 1024
-        let bytes = [UInt8](source)
+        // Share the opened snapshot's storage. Rebase a nonzero-index Data slice.
+        let bytes = source.startIndex == 0 ? source : Data(source)
         guard bytes.count >= 32, bytes.count <= maximumBytes,
               bytes.starts(with: Array("%PDF-".utf8)) else {
+            if attachmentIndexOnly { throw PDFBoundedAttachmentReader.ReadError.unsupportedIndex }
             throw PDFNoteCopyError.unsupported("Native annotation copies support ordinary PDFs up to 32 MiB.")
         }
         if Array(bytes.prefix(min(bytes.count, 2048)))
@@ -276,9 +278,11 @@ private struct PDFStructure {
             guard let first = Int(head), let count = Int(try cursor.word()),
                   first >= 0, first < maximumObjects, count > 0,
                   count <= maximumObjects - first else {
+                if attachmentIndexOnly { throw PDFBoundedAttachmentReader.ReadError.objectLimit }
                 throw PDFNoteCopyError.unsupported("This PDF has an oversized cross-reference table.")
             }
             for number in first..<(first + count) {
+                if attachmentIndexOnly && number.isMultiple(of: 1024) { try Task.checkCancellation() }
                 guard let offset = Int(try cursor.word()), let generation = Int(try cursor.word()),
                       generation >= 0 && generation <= 65535 else {
                     throw PDFNoteCopyError.unsupported("This PDF has a malformed cross-reference entry.")
@@ -302,6 +306,10 @@ private struct PDFStructure {
             }
         }
         let trailer = try cursor.dictionary()
+        if attachmentIndexOnly, let span = trailer["/Size"],
+           let size = Self.integer(bytes, span), size > maximumObjects {
+            throw PDFBoundedAttachmentReader.ReadError.objectLimit
+        }
         guard trailer["/Prev"] == nil, trailer["/XRefStm"] == nil,
               trailer["/Encrypt"] == nil,
               let sizeSpan = trailer["/Size"],
@@ -395,7 +403,7 @@ private struct PDFStructure {
         let forbiddenBytes = ["/WPT_", "/ByteRange", "/EmbeddedFile", "/Filespec",
                               "/JavaScript", "/Launch", "/RichMedia", "/XFA"]
         guard forbiddenBytes.allSatisfy({
-            !bytes.containsSubsequence(Array($0.utf8))
+            bytes.range(of: Data($0.utf8)) == nil
         }) else {
             throw PDFNoteCopyError.unsupported(
                 "Native annotation copies are unavailable for private, signed, attached, scripted or dynamic PDFs."
@@ -410,11 +418,11 @@ private struct PDFStructure {
         }
     }
 
-    private static func integer(_ bytes: [UInt8], _ span: PDFSpan) -> Int? {
+    private static func integer(_ bytes: Data, _ span: PDFSpan) -> Int? {
         Int(String(decoding: bytes[span.start..<span.end], as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines))
     }
-    private static func reference(_ bytes: [UInt8], _ span: PDFSpan) -> PDFRef? {
+    private static func reference(_ bytes: Data, _ span: PDFSpan) -> PDFRef? {
         let parts = String(decoding: bytes[span.start..<span.end], as: UTF8.self)
             .split(whereSeparator: \.isWhitespace)
         guard parts.count == 3, parts[2] == "R",
@@ -754,7 +762,7 @@ private func verifyAnnotationRevision(_ output: Data, prefix: Int, previous: Int
           absolute >= prefix, absolute - prefix < offsetField.lowerBound else {
         throw PDFNoteCopyError.verificationFailed
     }
-    let bytes = [UInt8](tail)
+    let bytes = tail
     let xref = absolute - prefix
     var cursor = PDFCursor(bytes, position: xref, end: offsetField.lowerBound)
     try cursor.expect("xref")
@@ -876,7 +884,7 @@ enum PDFNoteCopy {
     /// raw byte search alone is insufficient. This is deliberately separate
     /// from note eligibility: reading ordinary newer PDFs remains available.
     static func hasSafeClassicNameLookup(snapshot: Data) -> Bool {
-        let bytes = [UInt8](snapshot)
+        let bytes = snapshot.startIndex == 0 ? snapshot : Data(snapshot)
         guard bytes.count >= 32, bytes.count <= 128 * 1024 * 1024,
               bytes.starts(with: Array("%PDF-".utf8)),
               snapshot.range(of: Data("#00".utf8)) == nil else { return false }
@@ -991,7 +999,7 @@ enum PDFNoteCopy {
         var noteID = ""
         for _ in 0..<8 {
             let candidate = "wpt-note-" + UUID().uuidString.lowercased()
-            if !structure.bytes.containsSubsequence(Array(candidate.utf8)) {
+            if structure.bytes.range(of: Data(candidate.utf8)) == nil {
                 noteID = candidate
                 break
             }
@@ -1176,7 +1184,7 @@ enum PDFHighlightCopy {
         var annotationID = ""
         for _ in 0..<8 {
             let candidate = "wpt-highlight-" + UUID().uuidString.lowercased()
-            if !structure.bytes.containsSubsequence(Array(candidate.utf8)) {
+            if structure.bytes.range(of: Data(candidate.utf8)) == nil {
                 annotationID = candidate
                 break
             }
@@ -1370,7 +1378,7 @@ enum PDFInkCopy {
         var annotationID = ""
         for _ in 0..<8 {
             let candidate = "wpt-ink-" + UUID().uuidString.lowercased()
-            if !structure.bytes.containsSubsequence(Array(candidate.utf8)) {
+            if structure.bytes.range(of: Data(candidate.utf8)) == nil {
                 annotationID = candidate
                 break
             }
@@ -1468,6 +1476,18 @@ private extension CGRect {
 /// Read a named embedded stream from the physical bytes of a classic PDF revision.
 /// The caller supplies the path it observed in the catalog or page tree.
 struct PDFBoundedAttachmentReader {
+    enum ReadError: Error {
+        case unsupportedIndex, objectLimit
+        var reason: String {
+            switch self {
+            case .unsupportedIndex:
+                return "its PDF structure is unsupported. Re-saving or annotating a PDF in another app can change its cross-reference table. Open a fresh editable export from LedgerPDF"
+            case .objectLimit:
+                return "its PDF cross-reference table is invalid or exceeds the limit of 100,000 object slots"
+            }
+        }
+    }
+
     enum Step {
         case key(String)
         case index(Int)
@@ -1479,7 +1499,10 @@ struct PDFBoundedAttachmentReader {
 
     init(snapshot: Data, limit: Int) throws {
         self.limit = limit
-        pdf = try PDFStructure(snapshot, attachmentIndexOnly: true)
+        do { pdf = try PDFStructure(snapshot, attachmentIndexOnly: true) }
+        catch let error as ReadError { throw error }
+        catch is CancellationError { throw CancellationError() }
+        catch { throw ReadError.unsupportedIndex }
         let offsets = pdf.entries.values.map(\.offset).sorted()
         guard Set(offsets).count == offsets.count else { throw Self.invalid }
         ends = Dictionary(uniqueKeysWithValues: zip(offsets, offsets.dropFirst() + [pdf.xrefOffset]))
@@ -1530,11 +1553,26 @@ struct PDFBoundedAttachmentReader {
         }
     }
 
-    func bytes(at pathToSpec: [Step]) throws -> [UInt8] {
+    func bytes(at pathToSpec: [Step], named filename: String) throws -> [UInt8] {
         var root = try body(pdf.root)
         var span = try root.value()
         try root.expect("endobj")
-        for step in pathToSpec + [.key("EF"), .key("F")] { span = try child(step, of: span) }
+        // Cross-check the selected name against the physical tree as well as
+        // CoreGraphics. Ordinary writer output uses a literal ASCII filename.
+        let literal = Data(("(" + filename + ")").utf8)
+        for (index, step) in pathToSpec.enumerated() {
+            if index == pathToSpec.count - 1, index > 0,
+               case .key("Names") = pathToSpec[index - 1], case .index(let n) = step {
+                guard n > 0 else { throw Self.invalid }
+                let label = try child(.index(n - 1), of: span)
+                guard pdf.bytes[label.start..<label.end] == literal else { throw Self.invalid }
+            }
+            span = try child(step, of: span)
+        }
+        let specName = try (try? child(.key("UF"), of: span)) ?? child(.key("F"), of: span)
+        guard pdf.bytes[specName.start..<specName.end] == literal else { throw Self.invalid }
+        span = try child(.key("EF"), of: span)
+        span = try child(.key("F"), of: span)
         guard let ref = reference(span) else { throw Self.invalid }
         var object = try body(ref)
         let fields = try object.dictionary()
@@ -1580,13 +1618,12 @@ struct PDFBoundedAttachmentReader {
         var outputCount = uLongf(output.count)
         var inputCount = uLong(length)
         let result = output.withUnsafeMutableBufferPointer { dst in
-            pdf.bytes.withUnsafeBufferPointer { src in
-                uncompress2(dst.baseAddress, &outputCount, src.baseAddress!.advanced(by: start), &inputCount)
+            pdf.bytes.withUnsafeBytes { (src: UnsafeRawBufferPointer) in
+                uncompress2(dst.baseAddress, &outputCount, src.bindMemory(to: UInt8.self).baseAddress!.advanced(by: start), &inputCount)
             }
         }
         guard result == Z_OK, inputCount == length, outputCount <= limit,
               declared == nil || declared == Int(outputCount) else { throw Self.invalid }
-        output.removeLast(output.count - Int(outputCount))
-        return output
+        return outputCount == output.count ? output : Array(output.prefix(Int(outputCount)))
     }
 }

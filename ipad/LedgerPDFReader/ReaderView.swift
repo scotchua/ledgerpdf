@@ -904,6 +904,8 @@ struct ReaderView: View {
                     navigationToken += 1
                     pageEntryFocused = false
                     message = nil
+                case .failure(LocalPDFError.fileTooLarge):
+                    message = "This PDF exceeds the iPad reader’s 128 MiB file limit."
                 case .failure:
                     message = "Could not open that PDF for reading. Choose another local PDF."
                 }

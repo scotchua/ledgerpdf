@@ -61,7 +61,7 @@ struct ReaderFootingVerifier {
             let declined = try await open(name).footingExceptions()
             precondition(declined.conclusion == .cannotConfirm && declined.rows.isEmpty, name)
         }
-        for name in ["size-negative", "size-mismatch", "size-string", "array-filter", "decode-params"] {
+        for name in ["size-negative", "size-mismatch", "plain-size-mismatch", "size-string", "array-filter", "decode-params"] {
             let declined = try await open("ledgerpdf-footing-\(name).pdf").footingExceptions()
             precondition(declined.conclusion == .cannotConfirm && declined.rows.isEmpty, name)
         }
@@ -73,17 +73,35 @@ struct ReaderFootingVerifier {
         }
         // The absent-Size carrier fits in 900 bytes compressed but exceeds that size decoded.
         let small = try Data(contentsOf: directory.appendingPathComponent("ledgerpdf-footing-size-absent.pdf"))
-        let bounded = try PDFBoundedAttachmentReader(snapshot: small, limit: 900)
-        do {
-            _ = try bounded.bytes(at: [.key("Names"), .key("EmbeddedFiles"), .key("Names"), .index(1)])
-            preconditionFailure("Accepted output above the supplied limit")
-        } catch PDFNoteCopyError.unsupported { /* expected */ }
-        if CommandLine.arguments.count == 3 {
+        func mustDecline(_ snapshot: Data, limit: Int) throws {
+            let bounded = try PDFBoundedAttachmentReader(snapshot: snapshot, limit: limit)
+            do {
+                _ = try bounded.bytes(at: [.key("Names"), .key("EmbeddedFiles"), .key("Names"), .index(1)],
+                                      named: ReaderFootingReader.carrierName)
+                preconditionFailure("Accepted an attachment above the supplied limit")
+            } catch PDFNoteCopyError.unsupported { /* expected */ }
+        }
+        try mustDecline(small, limit: 900) // decoded output exceeds the cap
+        try mustDecline(small, limit: 16) // encoded input exceeds the cap
+        let valid = try Data(contentsOf: directory.appendingPathComponent("ledgerpdf-footing-test.pdf"))
+        try mustDecline(valid, limit: 900) // declared Size exceeds the cap
+        precondition(!PDFNoteCopy.checkEligibility(snapshot: valid).eligible)
+        if CommandLine.arguments.count >= 3 {
             let data = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[2]))
             let result = try ReaderFootingReader.read(snapshot: data, sourceSHA256: ReaderFootingReader.digestHex(data))
             precondition(result.pageCount == 10_000 && result.conclusion == .outstanding && result.rows.count == 2_000)
             precondition(result.rows.allSatisfy { $0.navigable && $0.followUps.count == 1 })
             print("Verified 10,000 physical pages and 2,000 navigable findings")
+        }
+        if CommandLine.arguments.count == 6 {
+            let noted = try await LocalPDF.open(url: URL(fileURLWithPath: CommandLine.arguments[3])).footingExceptions()
+            precondition(noted.conclusion == .noSession && noted.rows.isEmpty)
+            let appended = try await LocalPDF.open(url: URL(fileURLWithPath: CommandLine.arguments[4])).footingExceptions()
+            precondition(appended.conclusion == .cannotConfirm && appended.rows.isEmpty &&
+                         appended.notices.contains { $0.contains("fresh editable export") })
+            let exported = try await LocalPDF.open(url: URL(fileURLWithPath: CommandLine.arguments[5])).footingExceptions()
+            precondition(exported.conclusion == .outstanding && exported.rows.count == 2)
+            print("Verified ordinary note copy, incremental binder and desktop export from an object-stream source")
         }
         let fallback = try await open("ledgerpdf-footing-fallback.pdf").footingExceptions()
         precondition(fallback.conclusion == .outstanding && fallback.rows.count == 2 &&
@@ -123,6 +141,7 @@ struct ReaderFootingVerifier {
         let range = document.topLevelRanges[0].range
         precondition(String(decoding: Array(text.utf8)[range], as: UTF8.self) == "1.0")
         for bad in [#"{"a":1,"a":2}"#, #"{"a":"\ud800"}"#, #"{"a":NaN}"#, #"{"a":01}"#,
+                    #"{"session":{"formatVersion":8,"formatVersion":13}}"#,
                     #"{"a":1} x"#, #"[1]"#, "{\"a\":\"\u{1}\"}"] {
             do {
                 _ = try StrictJSONParser.parse(Array(bad.utf8))
