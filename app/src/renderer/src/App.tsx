@@ -636,7 +636,7 @@ export default function App(): React.JSX.Element {
    * Read through a ref so this subscribes once — resubscribing on every session
    * change would drop requests already in flight.
    */
-  const openRef = useRef<(target?: string) => Promise<void>>(async () => {})
+  const openRef = useRef<(target?: string) => Promise<true | void>>(async () => {})
   const liveRefs = useRef({
     session,
     binderPath,
@@ -2377,7 +2377,7 @@ export default function App(): React.JSX.Element {
           : `Opened ${baseName(res.path)} — a new binder from this PDF. Add more, mark it up, then Save.`,
         true
       )
-      return
+      return true
     }
 
     // ---- a saved binder
@@ -2468,7 +2468,7 @@ export default function App(): React.JSX.Element {
             : `Opened ${baseName(res.path)} — ${nextSession.pages.length} pages.${changedEvidenceCount ? ` ${changedEvidenceCount} affected source jump(s) are disabled until relinked; footing exceptions remain open.` : ''}`,
         !moved && !recoveredAutosave
       )
-      return
+      return true
     }
 
     // ---- the older two-file format, opened once so it can be converted
@@ -2537,6 +2537,7 @@ export default function App(): React.JSX.Element {
         : `Opened ${baseName(res.path)} — ${openedSession.pages.length} pages, source identity verified. This is the older two-file format — Save will convert it to a single binder.`,
       false
     )
+    return true
   }, [dirty, binderPath, adoptSession])
   openRef.current = openBinder
 
@@ -3177,11 +3178,13 @@ export default function App(): React.JSX.Element {
       // the primary flow now and had no headless coverage, which is how a
       // refused readSource reached a person before a check did.
       if (reopen) {
-        await devRefs.current.openBinderAt(reopen, true)
+        const opened = await devRefs.current.openBinderAt(reopen, true)
         // openBinder resolves after scheduling React state. Wait for the path
         // itself, not merely a non-empty session: some checks import one binder
         // and then reopen another, so pages>0 can describe the old document.
-        for (let i = 0; i < 200 && devPlay.current.binderPath !== reopen; i++) {
+        // Only when it adopted one: a cancelled recovery prompt never sets the
+        // path, and waiting for it burned the whole budget (rAF is slow headless).
+        for (let i = 0; opened && i < 200 && devPlay.current.binderPath !== reopen; i++) {
           await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 5)))
         }
         if (devPlay.current.binderPath === reopen) imported = devPlay.current.session
