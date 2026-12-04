@@ -2,6 +2,7 @@ import Foundation
 import CoreGraphics
 import CryptoKit
 import PDFKit
+import zlib
 
 /// An in-memory, append-only sticky-note edit for a deliberately narrow class
 /// of ordinary PDFs. The caller owns source currency and exclusive publication.
@@ -66,6 +67,7 @@ private struct PDFCursor {
     var position: Int
     let end: Int
     var tokens = 0
+    var permitsEscapedNameValues = false
 
     init(_ bytes: [UInt8], position: Int, end: Int? = nil) {
         self.bytes = bytes
@@ -167,7 +169,7 @@ private struct PDFCursor {
         } else if current == UInt8(ascii: "/") {
             position += 1
             while position < end && !blank(bytes[position]) && !delimiter(bytes[position]) {
-                if bytes[position] == UInt8(ascii: "#") {
+                if bytes[position] == UInt8(ascii: "#") && !permitsEscapedNameValues {
                     // PDF name escapes can alias a structural key or action
                     // under a different byte spelling. This narrow writer
                     // refuses them wherever it parses object syntax.
@@ -213,7 +215,7 @@ private struct PDFCursor {
             }
             let keySpan = try value(depth: depth + 1)
             guard let key = String(bytes: bytes[keySpan.start..<keySpan.end], encoding: .ascii),
-                  key.count <= 128, entries[key] == nil else {
+                  key.count <= 128, !key.contains("#"), entries[key] == nil else {
                 throw PDFNoteCopyError.unsupported("This PDF dictionary has an unsafe key.")
             }
             entries[key] = try value(depth: depth + 1)
@@ -234,9 +236,11 @@ private struct PDFStructure {
     let firstID: Data?
     var pages: [PDFRef] = []
 
-    init(_ source: Data) throws {
+    init(_ source: Data, attachmentIndexOnly: Bool = false) throws {
+        let maximumObjects = attachmentIndexOnly ? 100_000 : 20_000
+        let maximumBytes = attachmentIndexOnly ? 128 * 1024 * 1024 : 32 * 1024 * 1024
         let bytes = [UInt8](source)
-        guard bytes.count >= 32, bytes.count <= 32 * 1024 * 1024,
+        guard bytes.count >= 32, bytes.count <= maximumBytes,
               bytes.starts(with: Array("%PDF-".utf8)) else {
             throw PDFNoteCopyError.unsupported("Native annotation copies support ordinary PDFs up to 32 MiB.")
         }
@@ -270,8 +274,8 @@ private struct PDFStructure {
             let head = try cursor.word()
             if head == "trailer" { break }
             guard let first = Int(head), let count = Int(try cursor.word()),
-                  first >= 0, first < 20_000, count > 0,
-                  count <= 20_000 - first else {
+                  first >= 0, first < maximumObjects, count > 0,
+                  count <= maximumObjects - first else {
                 throw PDFNoteCopyError.unsupported("This PDF has an oversized cross-reference table.")
             }
             for number in first..<(first + count) {
@@ -301,7 +305,7 @@ private struct PDFStructure {
         guard trailer["/Prev"] == nil, trailer["/XRefStm"] == nil,
               trailer["/Encrypt"] == nil,
               let sizeSpan = trailer["/Size"],
-              let size = Self.integer(bytes, sizeSpan), size >= 2 && size <= 20_000,
+              let size = Self.integer(bytes, sizeSpan), size >= 2 && size <= maximumObjects,
               objectZeroIsFree, seen.allSatisfy({ $0 < size }),
               let rootSpan = trailer["/Root"], let root = Self.reference(bytes, rootSpan),
               root.generation == 0 else {
@@ -363,6 +367,7 @@ private struct PDFStructure {
         self.root = root
         self.info = info
         self.firstID = firstID
+        if attachmentIndexOnly { return }
         let catalog = try objectDictionary(root).entries
         guard name(catalog["/Type"]) == "/Catalog",
               let pageRootSpan = catalog["/Pages"],
@@ -1457,5 +1462,131 @@ private extension CGRect {
     func nearlyEquals(_ other: CGRect) -> Bool {
         abs(minX - other.minX) < 0.01 && abs(minY - other.minY) < 0.01 &&
         abs(maxX - other.maxX) < 0.01 && abs(maxY - other.maxY) < 0.01
+    }
+}
+
+/// Read a named embedded stream from the physical bytes of a classic PDF revision.
+/// The caller supplies the path it observed in the catalog or page tree.
+struct PDFBoundedAttachmentReader {
+    enum Step {
+        case key(String)
+        case index(Int)
+    }
+
+    private let pdf: PDFStructure
+    private let ends: [Int: Int]
+    private let limit: Int
+
+    init(snapshot: Data, limit: Int) throws {
+        self.limit = limit
+        pdf = try PDFStructure(snapshot, attachmentIndexOnly: true)
+        let offsets = pdf.entries.values.map(\.offset).sorted()
+        guard Set(offsets).count == offsets.count else { throw Self.invalid }
+        ends = Dictionary(uniqueKeysWithValues: zip(offsets, offsets.dropFirst() + [pdf.xrefOffset]))
+    }
+
+    private static var invalid: PDFNoteCopyError {
+        .unsupported("Its attachment structure or size could not be verified.")
+    }
+
+    private func cursor(_ span: PDFSpan) -> PDFCursor {
+        var cursor = PDFCursor(pdf.bytes, position: span.start, end: span.end)
+        cursor.permitsEscapedNameValues = true // e.g. /application#2fjson; dictionary keys stay exact.
+        return cursor
+    }
+
+    private func body(_ ref: PDFRef) throws -> PDFCursor {
+        guard let entry = pdf.entries[ref.number], entry.generation == ref.generation,
+              let end = ends[entry.offset] else { throw Self.invalid }
+        var c = cursor(PDFSpan(start: entry.offset, end: end))
+        try c.expect(String(ref.number))
+        try c.expect(String(ref.generation))
+        try c.expect("obj")
+        return c
+    }
+
+    private func reference(_ span: PDFSpan) -> PDFRef? {
+        guard span.end - span.start <= 48, (48...57).contains(pdf.bytes[span.start]) else { return nil }
+        return pdf.reference(span)
+    }
+
+    private func child(_ step: Step, of span: PDFSpan) throws -> PDFSpan {
+        var c = cursor(span)
+        if let ref = reference(span) {
+            var object = try body(ref)
+            let value = try object.value()
+            try object.expect("endobj")
+            c = cursor(value)
+        }
+        switch step {
+        case .key(let key):
+            guard let entry = try c.dictionary()["/" + key] else { throw Self.invalid }
+            return entry
+        case .index(let index):
+            guard index >= 0, c.position < c.end, c.bytes[c.position] == 91 else { throw Self.invalid }
+            c.position += 1
+            for _ in 0..<index { _ = try c.value() }
+            return try c.value()
+        }
+    }
+
+    func bytes(at pathToSpec: [Step]) throws -> [UInt8] {
+        var root = try body(pdf.root)
+        var span = try root.value()
+        try root.expect("endobj")
+        for step in pathToSpec + [.key("EF"), .key("F")] { span = try child(step, of: span) }
+        guard let ref = reference(span) else { throw Self.invalid }
+        var object = try body(ref)
+        let fields = try object.dictionary()
+        func integer(_ span: PDFSpan?) -> Int? {
+            guard let span, span.end - span.start <= 24 else { return nil }
+            return pdf.integer(span)
+        }
+        guard fields["/F"] == nil, fields["/DecodeParms"] == nil,
+              let length = integer(fields["/Length"]), (0...limit).contains(length) else { throw Self.invalid }
+        var declared: Int?
+        if let params = fields["/Params"] {
+            var c = cursor(params)
+            let attributes = try c.dictionary()
+            if let size = attributes["/Size"] {
+                guard let n = integer(size), (0...limit).contains(n) else { throw Self.invalid }
+                declared = n
+            }
+        }
+        try object.expect("stream")
+        if object.position < object.end && pdf.bytes[object.position] == 13 { object.position += 1 }
+        guard object.position < object.end, pdf.bytes[object.position] == 10 else { throw Self.invalid }
+        let start = object.position + 1
+        guard length <= object.end - start else { throw Self.invalid }
+        let range = start..<(start + length)
+        object.position = range.upperBound
+        if object.position < object.end && pdf.bytes[object.position] == 13 { object.position += 1 }
+        if object.position < object.end && pdf.bytes[object.position] == 10 { object.position += 1 }
+        guard pdf.bytes[object.position..<object.end].starts(with: "endstream".utf8) else { throw Self.invalid }
+        try object.expect("endstream")
+        try object.expect("endobj")
+        object.skip()
+        guard object.position == object.end else { throw Self.invalid }
+
+        guard let filter = fields["/Filter"] else {
+            guard declared == nil || declared == length else { throw Self.invalid }
+            return Array(pdf.bytes[range])
+        }
+        guard pdf.bytes[filter.start..<filter.end].elementsEqual("/FlateDecode".utf8),
+              length > 0 else { throw Self.invalid }
+        // zlib receives only the located slice and a caller-owned output buffer.
+        // It validates the zlib checksum and reports exactly how much input it consumed.
+        var output = [UInt8](repeating: 0, count: max(1, declared ?? limit))
+        var outputCount = uLongf(output.count)
+        var inputCount = uLong(length)
+        let result = output.withUnsafeMutableBufferPointer { dst in
+            pdf.bytes.withUnsafeBufferPointer { src in
+                uncompress2(dst.baseAddress, &outputCount, src.baseAddress!.advanced(by: start), &inputCount)
+            }
+        }
+        guard result == Z_OK, inputCount == length, outputCount <= limit,
+              declared == nil || declared == Int(outputCount) else { throw Self.invalid }
+        output.removeLast(output.count - Int(outputCount))
+        return output
     }
 }

@@ -91,10 +91,6 @@ final class ReaderFootingReport: @unchecked Sendable {
 enum ReaderFootingReader {
     static let carrierName = "workpaper.session.json"
     static let maximumCarrierBytes = 16 * 1024 * 1024
-    // CoreGraphics allocates the decoded stream before returning it. A single
-    // DEFLATE stream can expand roughly 1,032-fold. Keep that temporary
-    // allocation below 128 MiB even when the PDF's advertised size is wrong.
-    static let maximumFlateBytes = 120 * 1024
     static let maximumPages = 10_000
     static let maximumFindings = 2_000
     static let maximumFollowUps = 500
@@ -159,8 +155,20 @@ enum ReaderFootingReader {
                 notices: ["This PDF has more than \(maximumPages) pages, beyond what the reader verifies."],
                 rows: [])
         }
-        let documentCarrier = readDocumentCarrier(core)
-        let pageCarrier = try readPageCarrier(core)
+        var index: Result<PDFBoundedAttachmentReader, Error>?
+        func embeddedBytes(at path: [PDFBoundedAttachmentReader.Step]) -> Carrier {
+            if index == nil {
+                index = Result { try PDFBoundedAttachmentReader(snapshot: snapshot, limit: maximumCarrierBytes) }
+            }
+            do {
+                guard let index else { return .unreadable("its physical attachment index is unavailable") }
+                return .bytes(try index.get().bytes(at: path))
+            } catch {
+                return .unreadable("its attachment is damaged, exceeds 16 MiB encoded or decoded, or uses an unsupported PDF structure")
+            }
+        }
+        let documentCarrier = readDocumentCarrier(core, read: embeddedBytes)
+        let pageCarrier = try readPageCarrier(core, read: embeddedBytes)
         try Task.checkCancellation()
         var flattened = false
         if let catalog = core.catalog {
@@ -209,17 +217,18 @@ enum ReaderFootingReader {
     }
 
     /// Document anchor: the EmbeddedFiles name tree, found by exact key.
-    private static func readDocumentCarrier(_ pdf: CGPDFDocument) -> Carrier {
+    private typealias Step = PDFBoundedAttachmentReader.Step
+    private static func readDocumentCarrier(_ pdf: CGPDFDocument, read: ([Step]) -> Carrier) -> Carrier {
         guard let catalog = pdf.catalog else { return .unreadable("the document catalog is missing") }
         var names: CGPDFDictionaryRef?
         guard CGPDFDictionaryGetDictionary(catalog, "Names", &names), let names else { return .absent }
         var tree: CGPDFDictionaryRef?
         guard CGPDFDictionaryGetDictionary(names, "EmbeddedFiles", &tree), let tree else { return .absent }
-        var matches: [CGPDFDictionaryRef] = []
+        var matches: [[Step]] = []
         var visited = 0
         var pairs = 0
         var invalid = false
-        func visit(_ node: CGPDFDictionaryRef, _ depth: Int) {
+        func visit(_ node: CGPDFDictionaryRef, _ depth: Int, path: [Step]) {
             visited += 1
             guard depth <= 16, visited <= 2048, !invalid else { invalid = true; return }
             var entries: CGPDFArrayRef?
@@ -234,11 +243,11 @@ enum ReaderFootingReader {
                           let key = text(label) else { invalid = true; return }
                     guard key.utf8.elementsEqual(carrierName.utf8) else { continue }
                     var spec: CGPDFDictionaryRef?
-                    guard CGPDFArrayGetDictionary(entries, offset + 1, &spec), let spec else {
+                    guard CGPDFArrayGetDictionary(entries, offset + 1, &spec), spec != nil else {
                         invalid = true
                         return
                     }
-                    matches.append(spec)
+                    matches.append(path + [.key("Names"), .index(offset + 1)])
                 }
             }
             var kids: CGPDFArrayRef?
@@ -251,21 +260,21 @@ enum ReaderFootingReader {
                         invalid = true
                         return
                     }
-                    visit(child, depth + 1)
+                    visit(child, depth + 1, path: path + [.key("Kids"), .index(offset)])
                     if invalid { return }
                 }
             }
         }
-        visit(tree, 0)
+        visit(tree, 0, path: [.key("Names"), .key("EmbeddedFiles")])
         if invalid { return .unreadable("the attachment list is malformed or too large to inspect") }
         if matches.count > 1 { return .unreadable("the attachment name is ambiguous") }
-        guard let spec = matches.first else { return .absent }
-        return embeddedBytes(spec)
+        guard let path = matches.first else { return .absent }
+        return read(path)
     }
 
     /// Page anchor: the page /AF array, bounded per page. Two matches are ambiguous.
-    private static func readPageCarrier(_ pdf: CGPDFDocument) throws -> Carrier {
-        var matches: [CGPDFDictionaryRef] = []
+    private static func readPageCarrier(_ pdf: CGPDFDocument, read: ([Step]) -> Carrier) throws -> Carrier {
+        var matches: [(page: CGPDFDictionaryRef, index: Int)] = []
         var invalid = false
         for number in 1...pdf.numberOfPages {
             if number & 0xFF == 0 { try Task.checkCancellation() }
@@ -285,54 +294,46 @@ enum ReaderFootingReader {
             for offset in 0..<count {
                 var spec: CGPDFDictionaryRef?
                 guard CGPDFArrayGetDictionary(array, offset, &spec), let spec else { continue }
-                if fileName(spec).utf8.elementsEqual(carrierName.utf8) { matches.append(spec) }
+                if fileName(spec).utf8.elementsEqual(carrierName.utf8) { matches.append((dictionary, offset)) }
             }
         }
-        if invalid && matches.isEmpty { return .unreadable("a page's attachment list is malformed") }
+        if invalid { return .unreadable("a page's attachment list is malformed") }
         if matches.count > 1 { return .unreadable("the attachment name is ambiguous") }
-        guard let spec = matches.first else { return .absent }
-        return embeddedBytes(spec)
+        guard let match = matches.first else { return .absent }
+        guard let catalog = pdf.catalog, let path = pagePath(match.page, in: catalog) else {
+            return .unreadable("its physical page attachment could not be located")
+        }
+        return read(path + [.key("AF"), .index(match.index)])
     }
 
-    /// The native writer emits plain or single Flate streams. Validate the
-    /// encoded length and filter before asking CoreGraphics to allocate.
-    private static func embeddedBytes(_ spec: CGPDFDictionaryRef) -> Carrier {
-        var files: CGPDFDictionaryRef?
-        var stream: CGPDFStreamRef?
-        guard CGPDFDictionaryGetDictionary(spec, "EF", &files), let files,
-              CGPDFDictionaryGetStream(files, "F", &stream), let stream,
-              let dictionary = CGPDFStreamGetDictionary(stream) else {
-            return .unreadable("its embedded file stream is missing")
-        }
-        var declared: CGPDFInteger = -1
-        var params: CGPDFDictionaryRef?
-        if CGPDFDictionaryGetDictionary(dictionary, "Params", &params), let params {
-            _ = CGPDFDictionaryGetInteger(params, "Size", &declared)
-        }
-        var encoded: CGPDFInteger = -1
-        guard CGPDFDictionaryGetInteger(dictionary, "Length", &encoded), encoded >= 0,
-              encoded <= maximumCarrierBytes, declared <= maximumCarrierBytes else {
-            return .unreadable("its size exceeds the reader's limit or is unavailable")
-        }
-        var filter: CGPDFObjectRef?
-        if CGPDFDictionaryGetObject(dictionary, "Filter", &filter) {
-            var parameters: CGPDFObjectRef?
-            guard LocalPDF.name(dictionary, "Filter") == "FlateDecode",
-                  !CGPDFDictionaryGetObject(dictionary, "DecodeParms", &parameters) else {
-                return .unreadable("its compression format is unsupported")
+    /// Recover the selected page's exact path through /Pages/.../Kids. The
+    /// physical reader follows that same path from the immutable snapshot.
+    private static func pagePath(_ page: CGPDFDictionaryRef, in catalog: CGPDFDictionaryRef) -> [Step]? {
+        var root: CGPDFDictionaryRef?
+        guard CGPDFDictionaryGetDictionary(catalog, "Pages", &root), let root else { return nil }
+        var current = page
+        var offsets: [Int] = []
+        while current != root {
+            var parent: CGPDFDictionaryRef?
+            var kids: CGPDFArrayRef?
+            guard offsets.count < 32, CGPDFDictionaryGetDictionary(current, "Parent", &parent), let parent,
+                  CGPDFDictionaryGetArray(parent, "Kids", &kids), let kids,
+                  CGPDFArrayGetCount(kids) <= maximumPages else { return nil }
+            var position: Int?
+            for index in 0..<CGPDFArrayGetCount(kids) {
+                var child: CGPDFDictionaryRef?
+                if CGPDFArrayGetDictionary(kids, index, &child), child == current {
+                    guard position == nil else { return nil }
+                    position = index
+                }
             }
-            guard encoded <= maximumFlateBytes else {
-                return .unreadable("its compressed attachment exceeds the iPad verification limit")
-            }
+            guard let position else { return nil }
+            offsets.append(position)
+            current = parent
         }
-        var format = CGPDFDataFormat.raw
-        guard let copy = CGPDFStreamCopyData(stream, &format), format == .raw else {
-            return .unreadable("its stream could not be decoded")
-        }
-        let data = copy as Data
-        guard data.count <= maximumCarrierBytes else { return .unreadable("it is larger than the reader verifies") }
-        guard declared < 0 || declared == data.count else { return .unreadable("its declared size does not match") }
-        return .bytes([UInt8](data))
+        var path: [Step] = [.key("Pages")]
+        for offset in offsets.reversed() { path += [.key("Kids"), .index(offset)] }
+        return path
     }
 
     // MARK: Geometry (page-geometry-v1)

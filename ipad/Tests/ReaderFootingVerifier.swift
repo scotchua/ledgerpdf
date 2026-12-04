@@ -61,6 +61,30 @@ struct ReaderFootingVerifier {
             let declined = try await open(name).footingExceptions()
             precondition(declined.conclusion == .cannotConfirm && declined.rows.isEmpty, name)
         }
+        for name in ["size-negative", "size-mismatch", "size-string", "array-filter", "decode-params"] {
+            let declined = try await open("ledgerpdf-footing-\(name).pdf").footingExceptions()
+            precondition(declined.conclusion == .cannotConfirm && declined.rows.isEmpty, name)
+        }
+        for name in ["plain", "size-absent", "duplicate-open"] {
+            let result = try await open("ledgerpdf-footing-\(name).pdf").footingExceptions()
+            precondition(result.conclusion == .outstanding && result.rows.count == 2, name)
+            precondition(result.rows[0].detail.contains("$250.00") && result.rows[0].navigable == (name != "duplicate-open"))
+            precondition(!result.rows[1].navigable)
+        }
+        // The absent-Size carrier fits in 900 bytes compressed but exceeds that size decoded.
+        let small = try Data(contentsOf: directory.appendingPathComponent("ledgerpdf-footing-size-absent.pdf"))
+        let bounded = try PDFBoundedAttachmentReader(snapshot: small, limit: 900)
+        do {
+            _ = try bounded.bytes(at: [.key("Names"), .key("EmbeddedFiles"), .key("Names"), .index(1)])
+            preconditionFailure("Accepted output above the supplied limit")
+        } catch PDFNoteCopyError.unsupported { /* expected */ }
+        if CommandLine.arguments.count == 3 {
+            let data = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[2]))
+            let result = try ReaderFootingReader.read(snapshot: data, sourceSHA256: ReaderFootingReader.digestHex(data))
+            precondition(result.pageCount == 10_000 && result.conclusion == .outstanding && result.rows.count == 2_000)
+            precondition(result.rows.allSatisfy { $0.navigable && $0.followUps.count == 1 })
+            print("Verified 10,000 physical pages and 2,000 navigable findings")
+        }
         let fallback = try await open("ledgerpdf-footing-fallback.pdf").footingExceptions()
         precondition(fallback.conclusion == .outstanding && fallback.rows.count == 2 &&
                      fallback.rows[0].navigable && !fallback.notices.isEmpty)
@@ -82,8 +106,12 @@ struct ReaderFootingVerifier {
         }
         let canonical = try native(#"{"a":"\u00eb","b":[null,1e-05,250.0]}"#)
         precondition(canonical)
+        let numbers = try native("[1e+16,1.5e+16,1.8014398509481984e+16,0.0001,1e-05,5e-324,-0.0]")
+        precondition(numbers)
         for member in [#"{"b":1,"a":2}"#, #"{"a": 0}"#, #"{"a":"ë"}"#, #"{"a":"\u00EB"}"#,
-                       #"{"a":"\u0061"}"#, #"{"a":"\/"}"#, #"{"a":1.00}"#, #"{"a":-0}"#] {
+                       #"{"a":"\u0061"}"#, #"{"a":"\/"}"#, #"{"a":1.00}"#, #"{"a":-0}"#,
+                       #"{"a":"\u0022"}"#, #"{"a":"\u0008"}"#, "{\"a\":\"\u{7f}\"}",
+                       #"[1 ,2]"#, #"[1 ]"#, #"[1E-05]"#] {
             let accepted = try native(member)
             precondition(!accepted, "Accepted a non-native spelling in the hashed session")
         }

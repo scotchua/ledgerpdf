@@ -68,6 +68,12 @@ CARRIER_PLAN = {
 }
 
 
+for variant in ("duplicate-open", "plain", "size-absent", "size-negative", "size-mismatch", "size-string",
+                "array-filter", "decode-params"):
+    FILENAMES[variant] = f"ledgerpdf-footing-{variant}.pdf"
+    CARRIER_PLAN[variant] = ("valid", "valid")
+
+
 def _pages() -> list[dict]:
     # Array position is the physical page. `index` is the source page and is
     # deliberately different for the target.
@@ -132,7 +138,7 @@ def build_session(variant: str = "valid") -> dict | None:
     }
     if variant == "short-map":
         session["pages"].pop()
-    elif variant == "duplicate-id":
+    elif variant in ("duplicate-id", "duplicate-open"):
         session["pages"][1]["id"] = session["pages"][0]["id"]
     elif variant == "empty-id":
         session["pages"][0]["id"] = ""
@@ -256,8 +262,32 @@ def make(directory: Path) -> dict[str, Path]:
         if variant == "geometry":
             pdf.pages[1].obj["/Rotate"] = 90  # after writing: the layout moved underneath
         target = directory / filename
-        pdf.save(target)
+        if variant.startswith("size-") or variant in ("array-filter", "decode-params"):
+            import zlib
+            for spec in (pdf.attachments[PAYLOAD_NAME].obj, pdf.pages[0].obj.AF[0]):
+                stream = spec.EF.F
+                if variant == "size-absent":
+                    del stream.Params["/Size"]
+                elif variant == "size-negative":
+                    stream.Params.Size = -1
+                elif variant == "size-mismatch":
+                    stream.Params.Size = int(stream.Params.Size) + 1
+                elif variant == "size-string":
+                    stream.Params.Size = String("invalid")
+                else:
+                    compressed = zlib.compress(stream.read_bytes())
+                    stream.write(compressed, filter=Array([Name.FlateDecode]) if variant == "array-filter"
+                                 else Name.FlateDecode, decode_parms=Dictionary() if variant == "decode-params" else None)
+        pdf.save(target, compress_streams=variant != "plain")
         pdf.close()
+        if variant == "array-filter":
+            # qpdf normalizes a singleton filter array when saving. Restore the
+            # equivalent legal spelling in the two file streams without moving offsets.
+            content = target.read_bytes()
+            scalar = b"/Filter /FlateDecode /Params"
+            array = b"/Filter[/FlateDecode]/Params"
+            assert len(scalar) == len(array) and content.count(scalar) == 2
+            target.write_bytes(content.replace(scalar, array))
         written[variant] = target
 
     with pikepdf.open(written["valid"]) as reopened:
