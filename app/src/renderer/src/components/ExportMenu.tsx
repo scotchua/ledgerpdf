@@ -15,11 +15,15 @@ import { formatPageNumber, type Numbering } from '../session'
 export function ExportMenu({
   numbering,
   onNumbering,
-  pageCount
+  pageCount,
+  includeTapeVariance,
+  onIncludeTapeVariance
 }: {
   numbering: Numbering
   onNumbering: (patch: Partial<Numbering>) => void
   pageCount: number
+  includeTapeVariance: boolean
+  onIncludeTapeVariance: (value: boolean) => void
 }): React.JSX.Element {
   const [open, setOpen] = useState(false)
   const wrap = useRef<HTMLDivElement>(null)
@@ -59,6 +63,12 @@ export function ExportMenu({
 
       {open && (
         <div className="ex-menu">
+          <label className="toggle">
+            <input type="checkbox" checked={includeTapeVariance}
+              onChange={(event) => onIncludeTapeVariance(event.target.checked)} />
+            Print tape variance lines
+          </label>
+          <p className="ex-note">Discrepancy notes and review exceptions remain in the editable binder.</p>
           <label className="toggle">
             <input
               type="checkbox"

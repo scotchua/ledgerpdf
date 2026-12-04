@@ -17,8 +17,8 @@ import io
 from . import documents, images, sheets
 
 
-def materialize_source(path: str) -> str:
-    """Base64 PDF bytes for a source that is not already a PDF."""
+def materialized_pdf_bytes(path: str) -> bytes:
+    """Render a document, spreadsheet or image into its binder page geometry."""
     if documents.is_doc(path):
         made = documents.doc_to_pdf(path)
     elif sheets.is_sheet(path):
@@ -30,4 +30,9 @@ def materialize_source(path: str) -> str:
     buffer = io.BytesIO()
     with made as pdf:
         pdf.save(buffer)
-    return base64.b64encode(buffer.getvalue()).decode("ascii")
+    return buffer.getvalue()
+
+
+def materialize_source(path: str) -> str:
+    """Base64 PDF bytes for the renderer's JSON transport."""
+    return base64.b64encode(materialized_pdf_bytes(path)).decode("ascii")

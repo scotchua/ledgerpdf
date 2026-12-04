@@ -6,6 +6,7 @@
 import * as pdfjs from 'pdfjs-dist'
 import type { PDFDocumentProxy } from 'pdfjs-dist'
 import { imageLayout, type SourceKind } from './session'
+import { ThumbnailRenderer } from './thumbnail-renderer'
 
 /**
  * Runtime-relative asset base so it resolves under both the dev server and the
@@ -35,23 +36,24 @@ const DOC_OPTS = {
 
 const docs = new Map<string, Promise<PDFDocumentProxy>>()
 const bitmaps = new Map<string, Promise<ImageBitmap>>()
-const thumbs = new Map<string, string>()
+const thumbnails = new ThumbnailRenderer()
 
 /** Load (and cache) a source document by its session source id. */
 export function getDoc(sourceId: string, filePath: string): Promise<PDFDocumentProxy> {
-  let existing = docs.get(sourceId)
+  const key = JSON.stringify(sourceId) + ':' + filePath
+  let existing = docs.get(key)
   if (!existing) {
     existing = (async () => {
       const bytes = await window.wpt.readSource(filePath)
       // Copy: pdf.js takes ownership of the buffer it is handed.
       return pdfjs.getDocument({ ...DOC_OPTS, data: new Uint8Array(bytes) }).promise
     })()
-    docs.set(sourceId, existing)
+    docs.set(key, existing)
     // A failed load must not be remembered: a transient read failure (an
     // antivirus scan holding the file, a sync client mid-write) would
     // otherwise be permanent for the rest of the session.
     existing.catch(() => {
-      if (docs.get(sourceId) === existing) docs.delete(sourceId)
+      if (docs.get(key) === existing) docs.delete(key)
     })
   }
   return existing
@@ -65,16 +67,17 @@ export function getDoc(sourceId: string, filePath: string): Promise<PDFDocumentP
  * through the exported page's /Rotate.
  */
 function getBitmap(sourceId: string, filePath: string): Promise<ImageBitmap> {
-  let existing = bitmaps.get(sourceId)
+  const key = JSON.stringify(sourceId) + ':' + filePath
+  let existing = bitmaps.get(key)
   if (!existing) {
     existing = (async () => {
       const bytes = await window.wpt.readSource(filePath)
       const blob = new Blob([new Uint8Array(bytes)])
       return createImageBitmap(blob, { imageOrientation: 'from-image' })
     })()
-    bitmaps.set(sourceId, existing)
+    bitmaps.set(key, existing)
     existing.catch(() => {
-      if (bitmaps.get(sourceId) === existing) bitmaps.delete(sourceId)
+      if (bitmaps.get(key) === existing) bitmaps.delete(key)
     })
   }
   return existing
@@ -83,12 +86,17 @@ function getBitmap(sourceId: string, filePath: string): Promise<ImageBitmap> {
 export function forgetDoc(sourceId: string): void {
   // Release the worker-side document too; deleting the map entry alone kept
   // every binder ever opened in this window alive in the pdf.js worker.
-  docs.get(sourceId)?.then((d) => d.loadingTask.destroy()).catch(() => {})
-  docs.delete(sourceId)
-  bitmaps.get(sourceId)?.then((b) => b.close()).catch(() => {})
-  bitmaps.delete(sourceId)
-  for (const key of [...thumbs.keys()]) {
-    if (key.startsWith(`${sourceId}:`)) thumbs.delete(key)
+  thumbnails.forget(sourceId)
+  const prefix = JSON.stringify(sourceId) + ':'
+  for (const [key, doc] of docs) {
+    if (!key.startsWith(prefix)) continue
+    docs.delete(key)
+    doc.then(d => d.loadingTask.destroy()).catch(() => {})
+  }
+  for (const [key, bitmap] of bitmaps) {
+    if (!key.startsWith(prefix)) continue
+    bitmaps.delete(key)
+    bitmap.then(b => b.close()).catch(() => {})
   }
   // Link hit regions are keyed by source id as well. Reopened binders reuse
   // the id `binder`, so without this binder B showed binder A's links.
@@ -153,41 +161,51 @@ export async function renderThumb(
   index: number,
   rotate: number,
   cssWidth = 132,
-  kind: SourceKind = 'pdf'
+  kind: SourceKind = 'pdf',
+  signal: AbortSignal = new AbortController().signal
 ): Promise<string> {
-  const key = `${sourceId}:${index}:${rotate}:${cssWidth}`
-  const hit = thumbs.get(key)
-  if (hit) return hit
-
-  if (kind === 'image') {
-    const bmp = await getBitmap(sourceId, filePath)
-    const L = imageLayout(bmp.width, bmp.height)
-    const quarter = rotate % 180 !== 0
-    const canvas = document.createElement('canvas')
-    const dpr = Math.min(window.devicePixelRatio || 1, 2)
-    paintImage(canvas, bmp, rotate, cssWidth / (quarter ? L.pageH : L.pageW), dpr)
-    const url = canvas.toDataURL('image/png')
-    thumbs.set(key, url)
-    return url
-  }
-
-  const doc = await getDoc(sourceId, filePath)
-  const page = await doc.getPage(index + 1)
   const dpr = Math.min(window.devicePixelRatio || 1, 2)
-  const base = page.getViewport({ scale: 1, rotation: totalRotation(page.rotate, rotate) })
-  const scale = (cssWidth * dpr) / base.width
-  const viewport = page.getViewport({ scale, rotation: totalRotation(page.rotate, rotate) })
+  const key = JSON.stringify([sourceId, filePath, kind, index, rotate, cssWidth, dpr])
+  return thumbnails.request(sourceId, key, signal, async (active) => {
+    function scaleFor(width: number, height: number): number {
+      if (![width, height, cssWidth].every(value => Number.isFinite(value) && value > 0))
+        throw new Error('Invalid thumbnail dimensions')
+      // A tall receipt or engineering drawing must also fit a bounded canvas.
+      return Math.min(cssWidth * dpr / width, 768 / Math.max(width, height))
+    }
 
-  const canvas = document.createElement('canvas')
-  canvas.width = Math.ceil(viewport.width)
-  canvas.height = Math.ceil(viewport.height)
-  const ctx = canvas.getContext('2d')
-  if (!ctx) throw new Error('no 2d context')
-  await page.render({ canvasContext: ctx, viewport, canvas }).promise
-
-  const url = canvas.toDataURL('image/png')
-  thumbs.set(key, url)
-  return url
+    const canvas = document.createElement('canvas')
+    if (kind === 'image') {
+      const bmp = await getBitmap(sourceId, filePath)
+      active.throwIfAborted()
+      const layout = imageLayout(bmp.width, bmp.height)
+      const quarter = rotate % 180 !== 0
+      const scale = quarter ? scaleFor(layout.pageH, layout.pageW) : scaleFor(layout.pageW, layout.pageH)
+      paintImage(canvas, bmp, rotate, scale / dpr, dpr)
+    } else {
+      const doc = await getDoc(sourceId, filePath)
+      active.throwIfAborted()
+      const page = await doc.getPage(index + 1)
+      active.throwIfAborted()
+      const rotation = totalRotation(page.rotate, rotate)
+      const base = page.getViewport({ scale: 1, rotation })
+      const viewport = page.getViewport({ scale: scaleFor(base.width, base.height), rotation })
+      canvas.width = Math.ceil(viewport.width)
+      canvas.height = Math.ceil(viewport.height)
+      const ctx = canvas.getContext('2d')
+      if (!ctx) throw new Error('no 2d context')
+      const task = page.render({ canvasContext: ctx, viewport, canvas })
+      const cancel = (): void => task.cancel()
+      active.addEventListener('abort', cancel, { once: true })
+      try {
+        await task.promise
+      } finally {
+        active.removeEventListener('abort', cancel)
+      }
+    }
+    active.throwIfAborted()
+    return canvas.toDataURL('image/png')
+  })
 }
 
 /**

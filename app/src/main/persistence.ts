@@ -60,6 +60,11 @@ export function workingCopyPathFor(binder: string): string {
   return path.join(dir, `.${path.basename(binder, path.extname(binder))}.wpt-working.pdf`)
 }
 
+export function isPrivateWorkingPdf(file: string): boolean {
+  const name = path.basename(file).toLowerCase()
+  return name.startsWith('.') && name.endsWith('.wpt-working.pdf')
+}
+
 /**
  * Autosave sibling for an open binder.
  *

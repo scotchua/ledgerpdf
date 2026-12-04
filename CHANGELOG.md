@@ -7,6 +7,10 @@ Versioning once a stable compatibility promise is published.
 
 ### Added
 
+- Added a read-only recipient-page preview: the engine command
+  `recipient_page_preview` and the MCP tool `binder_recipient_page_preview`
+  render one physical page of the real flattened export, including any printable
+  index pages, as a bounded PNG without writing a PDF or changing the binder.
 - Added a binder-owned compilation handoff with input hashes/dispositions,
   agent-reported checks and source references, and findings without page targets.
   These findings appear in Review, MCP queues and send-out preflight; humans can
@@ -17,6 +21,15 @@ Versioning once a stable compatibility promise is published.
 
 ### Changed
 
+- `recipient_page_preview` now requires the probe SHA-256 identity of every
+  source that contributes a page, in the plan's `source_fingerprints`. A path-only
+  plan is refused with `RECIPIENT_PREVIEW_SOURCE_IDENTITY_REQUIRED` instead of
+  previewing a file replaced since the plan was made. Direct callers should probe
+  each source, keep the fingerprints in the plan and export that same plan. The
+  MCP tool and the desktop app already supply them; ordinary export is unchanged.
+- Footed calculator tapes on touch and narrow windows keep every evidence row
+  reachable: the keypad is the single scroller, the title and memory controls
+  stay pinned (memory scrolls on short screens), and rows keep 44px targets.
 - Session format v6 preserves filing decisions in handoff version 2, alongside
   section dividers; this build continues to read v1-v5 binders and older handoffs.
   Earlier builds refuse new editable saves.
@@ -42,6 +55,10 @@ Versioning once a stable compatibility promise is published.
 
 ### Fixed
 
+- Calculator tape captions and drags are now undoable. A focused caption edit
+  and a drag each make one undo step while the binder updates live. A tap, an
+  unchanged caption, a drag back to the start, or a cancelled drag adds no step
+  and keeps the undo and redo history intact.
 - Inspector notes, author initials and stamp text now update the binder while
   typing, so changing selection cannot discard an edit. Each focused edit is
   one undo step; Escape cancels it without overwriting a later external update.

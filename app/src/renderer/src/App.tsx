@@ -1,24 +1,60 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
 import { BookmarkPanel } from './components/BookmarkPanel'
+import { applyRepagination, createRepaginationTemplate, parseRepaginationTemplate,
+  type RepaginationPreview, type RepaginationTemplate } from './repagination'
 import { ReviewCenter, type ReviewTab } from './components/ReviewCenter'
+import { ExceptionRegisterWorkspace } from './components/ExceptionRegisterWorkspace'
+import { exceptionRegister } from './exception-register'
+import { parseRegister, type ExceptionRegister } from '../../shared/exception-register'
+import { BinderFindPanel } from './components/BinderFindPanel'
+import { EditCopyWorkspace } from './components/EditCopyWorkspace'
+import { ComparePagesWorkspace } from './components/ComparePagesWorkspace'
+import { PdfAccessibilityWorkspace } from './components/PdfAccessibilityWorkspace'
+import { DocumentPropertiesWorkspace } from './components/DocumentPropertiesWorkspace'
+import { FormCopyWorkspace } from './components/FormCopyWorkspace'
+import { ExtractPagesWorkspace } from './components/ExtractPagesWorkspace'
+import { RedactionCopyWorkspace } from './components/RedactionCopyWorkspace'
+import { binderFindHitKey, useBinderFind, type BinderFindHit } from './useBinderFind'
 import { resolveHandoffItem } from './handoff'
 import { filingSections, recordReviewerFiling } from './review-filing'
 import { SendOutPreflight } from './components/SendOutPreflight'
+import type { BookmarkIndexPreview } from '../../shared/bookmark-index'
+import type { RecipientPreviewSource } from './recipient-preview'
 import { MarkInspector } from './components/MarkInspector'
 import { ShapeInspector } from './components/ShapeInspector'
 import { Keypad } from './components/Keypad'
+import { TapeGrandTotal } from './components/TapeGrandTotal'
+import { addCalculatorMemory, clearCalculatorMemory, recallCalculatorMemory,
+  subtractCalculatorMemory, type CalculatorMemorySource } from './calculator-memory'
+import {
+  beginGesture, finishGesture, isLive, stepGesture,
+  type HistoryStacks, type HistoryTransition, type TapeGesture
+} from './tape-history'
+import { FIND_TAPE_LINE_LIMIT, sourceWordContext, sourceWordPresent, verifiedFindFigure, type TapeSourceCandidate } from './printed-figures'
+import { keypadButtonKeepsNativeKey, printedOperandMatchesOp, sourceHighlightForPage } from './tape-ui-routing'
 import { StatusMenu } from './components/StatusMenu'
 import { ColorMenu } from './components/ColorMenu'
 import { ExportMenu } from './components/ExportMenu'
 import { LegendMenu } from './components/LegendMenu'
-import { StampMenu } from './components/StampMenu'
+import { markLocation, type MarkLocation } from './mark-navigation'
+import { StampMenu, type StampLibraryImportPlan } from './components/StampMenu'
+import { addGraphicStamp, ensureGraphicAsset, placedGraphic, removeGraphicStamp,
+  type GraphicAsset, type GraphicStamp } from '../../shared/graphic-stamps'
+import {
+  addPaletteStamp, applyVerifiedStampLibraryImport, exportStampLibrary, parseStampLibrary, previewStampLibraryImport,
+  type StampLibrary, type StampLibraryDecision
+} from '../../shared/stamp-library'
 import { ConnectorMenu } from './components/ConnectorMenu'
 import { SaveMenu } from './components/SaveMenu'
 import { AgentAccessPanel } from './components/AgentAccessPanel'
 import { PageView } from './components/PageView'
 import { ThumbnailRail } from './components/ThumbnailRail'
+import { previewFindTapeComparison, saveFindTapeComparison, type FindTapeComparisonPreview } from './find-tape-comparison'
+import { MovePagesTo } from './components/MovePagesTo'
 import { MARK_COLOR } from './components/MarkLayer'
 import { forgetDoc } from './pdf'
+import { followUpFootingException } from './footing-exceptions'
 import {
   MARK_SIZE_DEFAULT,
   addBookmark,
@@ -31,11 +67,14 @@ import {
   clearBookmarkPage,
   addStamp,
   addTape,
+  compareTapeToStated,
+  pushTapeEntry,
   agentCreatedItems,
   legendMarkdown,
   legendEntries,
   nextConnectorLabel,
   placeConnector,
+  resolveConnectorPeer,
   setLegend,
   baseName,
   formatAmount,
@@ -44,6 +83,7 @@ import {
   movePages,
   newSession,
   nudgeBookmarkDepth,
+  normalizeStamp,
   pageForSourceIndex,
   parseSession,
   parseAmount,
@@ -73,7 +113,9 @@ import {
   statusOf,
   statusParts,
   numbering,
+  bookmarkIndexPlan,
   toExportSpec,
+  toRecipientPreviewBinder,
   updateMark,
   updateShape,
   updateTape,
@@ -90,12 +132,17 @@ import {
   type StatusDef,
   type StatusParts,
   type TapeEntry,
+  type TapeSource,
   type TapeOp,
   type Session,
   type SourceDoc,
-  type ToolKind
+  type ToolKind,
+  sourceOf,
+  samePrintedOccurrence,
+  tapeSourceIdentity,
+  tapeSourceAvailable
 } from './session'
-import { reviewSnapshot } from './review'
+import { footingPageRemoval, reviewSnapshot } from './review'
 import {
   clampMarkSize,
   markSizePreferenceKey,
@@ -104,6 +151,7 @@ import {
 } from './mark-preferences'
 
 const MOD = window.wpt.platform === 'darwin' ? '⌘' : 'Ctrl'
+const REPAGINATION_TEMPLATES_KEY = 'ledgerpdf:repagination-templates:v1'
 
 /**
  * How a legend page is recognised on rebuild. Must match the name main writes
@@ -150,16 +198,43 @@ function sourceMatches(source: SourceDoc, probe: ProbeWire): boolean {
 
 export default function App(): React.JSX.Element {
   const [session, setSession] = useState<Session>(newSession)
+  const lastSources = useRef(session.sources)
+  useLayoutEffect(() => {
+    const currentSources = new Map(session.sources.map(source => [source.id, source]))
+    for (const previous of lastSources.current) {
+      const current = currentSources.get(previous.id)
+      if (!current || current.path !== previous.path || current.kind !== previous.kind ||
+          current.fingerprint?.sha256 !== previous.fingerprint?.sha256) forgetDoc(previous.id)
+    }
+    lastSources.current = session.sources
+  }, [session.sources])
   /** The binder PDF being edited. The document itself, not a companion file. */
   const [binderPath, setBinderPath] = useState<string | null>(null)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [currentId, setCurrentId] = useState<string | null>(null)
+  const currentIdRef = useRef(currentId)
+  currentIdRef.current = currentId
   const [status, setStatus] = useState('Add PDFs or images to start a binder.')
   const [busy, setBusy] = useState(false)
   const [pageCounts, setPageCounts] = useState(true)
+  const pageCountsRef = useRef(pageCounts)
+  pageCountsRef.current = pageCounts
+  const [includeTapeVariance, setIncludeTapeVariance] = useState(true)
+  const includeTapeVarianceRef = useRef(includeTapeVariance)
+  includeTapeVarianceRef.current = includeTapeVariance
+  const [repaginationTemplates, setRepaginationTemplates] = useState<RepaginationTemplate[]>(() => {
+    try {
+      const raw = JSON.parse(window.localStorage.getItem(REPAGINATION_TEMPLATES_KEY) ?? '[]') as unknown
+      return Array.isArray(raw) ? raw.flatMap((item) => {
+        const parsed = parseRepaginationTemplate(item)
+        return 'template' in parsed ? [parsed.template] : []
+      }) : []
+    } catch { return [] }
+  })
   const [sideW, setSideW] = useState(300)
   const [autoEditKey, setAutoEditKey] = useState<string | null>(null)
-  const [armed, setArmed] = useState<{ kind: ToolKind; text?: string } | null>(null)
+  const [armed, setArmed] = useState<{ kind: ToolKind; text?: string;
+    graphic?: { stamp: GraphicStamp; asset: GraphicAsset } } | null>(null)
   /**
    * Keep the armed tool armed after each use, instead of disarming.
    *
@@ -207,17 +282,144 @@ export default function App(): React.JSX.Element {
   }
   const [agentPanelOpen, setAgentPanelOpen] = useState(false)
   const [selectedMarkId, setSelectedMarkId] = useState<string | null>(null)
+  const [connectorReturn, setConnectorReturn] = useState<{ document: string; from: string; to: string } | null>(null)
+  const [markReveal, setMarkReveal] = useState<{ location: MarkLocation; seq: number } | null>(null)
   const [activeTapeId, setActiveTapeId] = useState<string | null>(null)
   const [tapeBuffer, setTapeBuffer] = useState('')
   const [tapeOp, setTapeOp] = useState<TapeOp>('+')
   const [keypadOpen, setKeypadOpen] = useState(true)
+  const [sourceHighlight, setSourceHighlight] = useState<TapeSource | null>(null)
+  const [sourceJumpSeq, setSourceJumpSeq] = useState(0)
+  const sourceJumpRequest = useRef(0)
+  const [backToTapeSeq, setBackToTapeSeq] = useState(0)
+  const [findOpen, setFindOpen] = useState(false)
+  const [editCopyOpen, setEditCopyOpen] = useState(false)
+  const [compareOpen, setCompareOpen] = useState(false)
+  const [accessibilityOpen, setAccessibilityOpen] = useState(false)
+  const [documentPropertiesOpen, setDocumentPropertiesOpen] = useState(false)
+  const [formCopyOpen, setFormCopyOpen] = useState(false)
+  const [extractOpen, setExtractOpen] = useState(false)
+  const [extractMode, setExtractMode] = useState<'extract' | 'crop' | 'searchable' | 'redact'>('extract')
+  const [grandTotalOpen, setGrandTotalOpen] = useState(false)
+  const [findQuery, setFindQuery] = useState('')
+  const [findOcr, setFindOcr] = useState(false)
+  const [findFocusSeq, setFindFocusSeq] = useState(0)
+  const [findInvalidated, setFindInvalidated] = useState(false)
+  const [findChecking, setFindChecking] = useState(false)
+  const [findSelectedKey, setFindSelectedKey] = useState<string | null>(null)
+  const [findTapeId, setFindTapeId] = useState('')
+  const [findComparison, setFindComparison] = useState<{
+    baseline: Session; revision: number; context: string; hitKey: string; tapeId: string
+    source: TapeSource; result: FindTapeComparisonPreview
+  } | null>(null)
+  const [findCheckedTape, setFindCheckedTape] = useState<string | null>(null)
+  const [findTapeNotice, setFindTapeNotice] = useState<string | {
+    message: string; tape: string; line: number; source: TapeSource
+  }>('')
+  const [findHighlight, setFindHighlight] = useState<{ hit: BinderFindHit; contextKey: string } | null>(null)
+  const [findJumpSeq, setFindJumpSeq] = useState(0)
+  const findTapeMessage = typeof findTapeNotice === 'string' ? findTapeNotice :
+    samePrintedOccurrence(session.tapes?.find(t => t.id === findTapeNotice.tape)?.entries[findTapeNotice.line]?.source,
+      findTapeNotice.source) ? findTapeNotice.message : 'The tape changed. Select the figure again.'
+  const findValidationSeq = useRef(0)
+  const findReturnFocus = useRef<HTMLElement | null>(null)
+  const cancelFindSelection = useCallback(() => {
+    // Navigation is an explicit choice. An older single-page validation must
+    // never arrive later and replace its page or selected figure.
+    findValidationSeq.current += 1
+    setFindComparison(null)
+    setFindCheckedTape(null)
+    setFindChecking(false)
+    setFindSelectedKey(null)
+    setFindHighlight(null)
+  }, [])
+  const showTapeSource = useCallback((target: TapeSource) => {
+    // Keep every non-null highlight paired with a fresh navigation request.
+    setSourceHighlight(target)
+    setSourceJumpSeq((number) => number + 1)
+  }, [])
+  const displayedSourceHighlight = sourceHighlightForPage(sourceHighlight, currentId)
   const [markSizes, setMarkSizes] = useState<MarkSizePreferences>({})
   const [shapeColor, setShapeColor] = useState<ShapeColor>('red')
   const [selectedShapeId, setSelectedShapeId] = useState<string | null>(null)
   const [reviewOpen, setReviewOpen] = useState(false)
+  const [registerSnapshot, setRegisterSnapshot] = useState<{
+    plan: ExceptionRegister; key: string; revision: number; documentId: string
+  } | null>(null)
+  const [registerOpenError, setRegisterOpenError] = useState('')
+  const [touchOutlineOpen, setTouchOutlineOpen] = useState(false)
+  const [touchPagesOpen, setTouchPagesOpen] = useState(false)
+  const [touchToolsOpen, setTouchToolsOpen] = useState(false)
   const [reviewTab, setReviewTab] = useState<ReviewTab>('attention')
   const [sendPreflightOpen, setSendPreflightOpen] = useState(false)
   const [sendAnywayArmed, setSendAnywayArmed] = useState(false)
+  const [indexPreview, setIndexPreview] = useState<{ key: string; value: BookmarkIndexPreview } | null>(null)
+  const [indexIncluded, setIndexIncluded] = useState(false)
+  const [indexPreviewBusy, setIndexPreviewBusy] = useState(false)
+  const [indexPreviewError, setIndexPreviewError] = useState<string | null>(null)
+  const indexPreviewGeneration = useRef(0)
+  const indexPlanState = useMemo(() => {
+    if (!sendPreflightOpen) return null
+    try {
+      const plan = bookmarkIndexPlan(session, { pageCounts })
+      return { plan, key: JSON.stringify(plan), error: null as string | null }
+    } catch (error) {
+      return { plan: null, key: '', error: error instanceof Error ? error.message : 'Could not prepare the index plan.' }
+    }
+  }, [sendPreflightOpen, session, pageCounts])
+  const indexPlanKey = indexPlanState?.key ?? ''
+  const currentIndexPlanKey = useRef(indexPlanKey)
+  currentIndexPlanKey.current = indexPlanKey
+  const preflightOpenRef = useRef(sendPreflightOpen)
+  preflightOpenRef.current = sendPreflightOpen
+  const activeIndexPreview = indexPreview?.key === indexPlanKey ? indexPreview.value : null
+  const clearIndexChoice = useCallback(() => {
+    ++indexPreviewGeneration.current
+    setIndexPreview(null)
+    setIndexIncluded(false)
+    setIndexPreviewBusy(false)
+    setIndexPreviewError(null)
+  }, [])
+  useEffect(() => { clearIndexChoice() }, [indexPlanKey, clearIndexChoice])
+  const previewBookmarkIndex = useCallback(async () => {
+    if (!sendPreflightOpen || !indexPlanState?.plan || indexPreviewBusy) {
+      if (indexPlanState?.error) setIndexPreviewError(indexPlanState.error)
+      return
+    }
+    const run = ++indexPreviewGeneration.current
+    const key = indexPlanState.key
+    setIndexPreview(null); setIndexIncluded(false); setIndexPreviewError(null); setIndexPreviewBusy(true)
+    try {
+      const value = await window.wpt.bookmarkIndexPreview(indexPlanState.plan)
+      if (run === indexPreviewGeneration.current && currentIndexPlanKey.current === key && preflightOpenRef.current)
+        setIndexPreview({ key, value })
+    } catch (error) {
+      if (run === indexPreviewGeneration.current && currentIndexPlanKey.current === key && preflightOpenRef.current)
+        setIndexPreviewError(error instanceof Error ? error.message : 'Could not preview this index.')
+    } finally {
+      if (run === indexPreviewGeneration.current) setIndexPreviewBusy(false)
+    }
+  }, [sendPreflightOpen, indexPlanState, indexPreviewBusy])
+  // One frozen choice for the page preview. Any change to the binder, the page
+  // count or variance options, or the index decision makes a new object, which
+  // discards whatever the preview was showing. Nothing is built until asked.
+  const recipientPreviewSource = useMemo<RecipientPreviewSource | null>(() => {
+    if (!sendPreflightOpen || session.pages.length === 0) return null
+    const reviewedIndex = indexIncluded ? activeIndexPreview : null
+    return {
+      binderPages: session.pages.length,
+      indexPages: reviewedIndex?.index_page_count ?? 0,
+      currentPage: () => {
+        const live = liveRefs.current
+        return live.session.pages.findIndex((page) => page.id === live.currentId) + 1 || 1
+      },
+      buildBinder: () => toRecipientPreviewBinder(session, {
+        pageCounts,
+        includeVariance: includeTapeVariance,
+        ...(reviewedIndex ? { bookmarkIndexPreviewId: reviewedIndex.preview_id } : {})
+      })
+    }
+  }, [sendPreflightOpen, session, pageCounts, includeTapeVariance, indexIncluded, activeIndexPreview])
   const [liveOn, setLiveOn] = useState(false)
   /**
    * The initials question, open.
@@ -247,6 +449,14 @@ export default function App(): React.JSX.Element {
     () => (session.tapes ?? []).find((t) => t.id === activeTapeId) ?? null,
     [session.tapes, activeTapeId]
   )
+  useEffect(() => {
+    if (!sourceHighlight) return
+    const holdsHighlight = (source?: TapeSource): boolean => source?.page === sourceHighlight.page &&
+      source.text === sourceHighlight.text && samePrintedOccurrence(source, sourceHighlight)
+    const stillLinked = (session.tapes ?? []).some((tape) =>
+      holdsHighlight(tape.footing?.statedSource) || tape.entries.some((entry) => holdsHighlight(entry.source)))
+    if (!displayedSourceHighlight || !stillLinked || !tapeSourceAvailable(session, sourceHighlight)) setSourceHighlight(null)
+  }, [session, sourceHighlight, displayedSourceHighlight])
   // The binder's own attribution wins; the machine's stored initials are the
   // default a fresh session starts from. Falling back here is what keeps the
   // palette's initials button live on a new binder instead of a dead dash.
@@ -254,13 +464,21 @@ export default function App(): React.JSX.Element {
   const stamps = session.stamps ?? []
   const past = useRef<Session[]>([])
   const future = useRef<Session[]>([])
+  /** The open tape caption or drag, if any. Every other commit closes it. */
+  const tapeGesture = useRef<TapeGesture | null>(null)
   const lastSaved = useRef(JSON.stringify(newSession()))
   const saving = useRef(false)
+
+  useEffect(() => {
+    try { window.localStorage.setItem(REPAGINATION_TEMPLATES_KEY, JSON.stringify(repaginationTemplates)) }
+    catch { setStatus('Bookmark template could not be saved on this computer.') }
+  }, [repaginationTemplates])
 
   const pages = session.pages
   /** Annotations an agent placed, so the status bar can say so on open. */
   const aiCount = agentCreatedItems(session)
   const review = useMemo(() => reviewSnapshot(session), [session])
+  const openReviewCount = review.active.length + review.handoffPending.length + review.footingExceptions.length
   const serializedSession = useMemo(() => JSON.stringify(session), [session])
   /** Monotonic guard against a stale agent replacing newer user/agent work. */
   const liveRevision = useRef(0)
@@ -271,6 +489,22 @@ export default function App(): React.JSX.Element {
    * when the person actually replaces the binder.
    */
   const liveDocumentId = useRef(crypto.randomUUID())
+  const { state: findState, searchable: findSearchable, unsearchable: findUnsearchable,
+    imageNeedsOcr: findImageNeedsOcr, snapshotKey: findSnapshotKey, stop: stopFind } = useBinderFind(session, binderPath, liveDocumentId.current,
+    findOpen && !findInvalidated, findQuery, findOcr)
+  const findContextKey = `${findSnapshotKey}\u0000${findQuery.trim()}\u0000${findOcr}\u0000${findOpen}\u0000${findInvalidated}`
+  const latestFindContext = useRef(findContextKey)
+  latestFindContext.current = findContextKey
+  const displayedFindHighlight = findOpen && !findInvalidated && findHighlight?.contextKey === findContextKey &&
+    findHighlight.hit.pageId === currentId && findState.hits.some((hit) => binderFindHitKey(hit) === binderFindHitKey(findHighlight.hit))
+      ? findHighlight.hit : null
+  useEffect(() => {
+    findValidationSeq.current += 1
+    setFindTapeNotice('')
+    setFindChecking(false)
+    setFindSelectedKey(null)
+    setFindHighlight(null)
+  }, [findSnapshotKey, findQuery, findOcr, findOpen, findInvalidated])
   const liveRevisionSession = useRef(serializedSession)
   if (liveRevisionSession.current !== serializedSession) {
     liveRevisionSession.current = serializedSession
@@ -298,6 +532,7 @@ export default function App(): React.JSX.Element {
   /** Every mutation goes through here so undo/redo is never bypassed. */
   const apply = useCallback((next: Session, note?: string) => {
     setSession((prev) => {
+      tapeGesture.current = null
       past.current = [...past.current.slice(-49), prev]
       future.current = []
       return next
@@ -321,6 +556,7 @@ export default function App(): React.JSX.Element {
     setSession((prev) => {
       const next = mutate(prev)
       if (next === prev) return prev
+      tapeGesture.current = null
       past.current = [...past.current.slice(-49), prev]
       future.current = []
       return next
@@ -336,12 +572,14 @@ export default function App(): React.JSX.Element {
       const prior = inspectorHistory.current
       const continuing = group !== undefined && prior?.group === group && prior.after === prev
       if (cancel && continuing) {
+        tapeGesture.current = null
         past.current.pop()
         inspectorHistory.current = null
         return prior.before
       }
       const next = mutate(prev)
       if (next === prev) return prev
+      tapeGesture.current = null
       const before = continuing ? prior.before : prev
       if (!continuing) past.current = [...past.current.slice(-49), prev]
       future.current = []
@@ -355,6 +593,7 @@ export default function App(): React.JSX.Element {
     const prev = past.current.pop()
     if (!prev) return setStatus('Nothing to undo.')
     setSession((cur) => {
+      tapeGesture.current = null
       future.current = [...future.current, cur]
       return prev
     })
@@ -365,6 +604,7 @@ export default function App(): React.JSX.Element {
     const next = future.current.pop()
     if (!next) return setStatus('Nothing to redo.')
     setSession((cur) => {
+      tapeGesture.current = null
       past.current = [...past.current, cur]
       return next
     })
@@ -396,7 +636,7 @@ export default function App(): React.JSX.Element {
    * Read through a ref so this subscribes once — resubscribing on every session
    * change would drop requests already in flight.
    */
-  const openRef = useRef<(target?: string) => Promise<void>>(async () => {})
+  const openRef = useRef<(target?: string) => Promise<true | void>>(async () => {})
   const liveRefs = useRef({
     session,
     binderPath,
@@ -530,6 +770,7 @@ export default function App(): React.JSX.Element {
       ) {
         if (import.meta.env.DEV) console.info(`[live-follow] following ${req.focus}`)
         navIntent.current = req.focus
+        cancelFindSelection()
         setCurrentId(req.focus)
       } else if (req.focus) {
         if (import.meta.env.DEV) {
@@ -567,12 +808,13 @@ export default function App(): React.JSX.Element {
         )
         return
       }
+      cancelFindSelection()
       setCurrentId(target.id)
       setSelectedMarkId(null)
       setSelectedShapeId(null)
       setStatus(`Followed a link to binder page ${session.pages.indexOf(target) + 1}.`)
     },
-    [session]
+    [session, cancelFindSelection]
   )
 
   /**
@@ -581,11 +823,17 @@ export default function App(): React.JSX.Element {
    * `lastUserInput` was just bumped and the pin — if any — clears here at once.
    */
   const onScrolledToPage = useCallback((id: string) => {
+    // Same-page panning and zooming do not choose a different Find target.
+    if (id === currentIdRef.current) {
+      if (navIntent.current === id) navIntent.current = null
+      return
+    }
     const pinned = navIntent.current
     if (pinned && id !== pinned && Date.now() - lastUserInput.current > FOLLOW_IDLE_MS) return
     navIntent.current = null
+    cancelFindSelection()
     setCurrentId(id)
-  }, [])
+  }, [cancelFindSelection])
 
   // ------------------------------------------------------------------ import
 
@@ -606,6 +854,7 @@ export default function App(): React.JSX.Element {
           if (res.ok && res.probe) {
             const probe = res.probe as ProbeWire
             probes.push(probe)
+            for (const w of probe.warnings ?? []) caveats.push(`${baseName(p)} — ${w}`)
             for (const w of probe.sheet?.warnings ?? []) caveats.push(w)
           } else {
             failed.push(`${baseName(p)}: ${res.error ?? 'unreadable'}`)
@@ -620,6 +869,7 @@ export default function App(): React.JSX.Element {
           // The closure-based preview serves only the return value and the
           // first-page fallback; the committed state above is the truth.
           preview = probes.reduce(addSource, session)
+          cancelFindSelection()
           setCurrentId((cur) => cur ?? preview!.pages[0]?.id ?? null)
         }
         // Failures first: not adding a file at all is the bigger news.
@@ -630,7 +880,7 @@ export default function App(): React.JSX.Element {
         setBusy(false)
       }
     },
-    [session, applyWith]
+    [session, applyWith, cancelFindSelection]
   )
 
   const addViaDialog = useCallback(async () => {
@@ -666,7 +916,10 @@ export default function App(): React.JSX.Element {
       // this render's closure would silently drop anything an agent pushed
       // meanwhile. The status text reads from the closure — worst case it
       // says "added" for a rebuild, never wrong state.
-      const rebuilt = session.sources.some((s) => baseName(s.path).startsWith(LEGEND_DOC_PREFIX))
+      const oldLegends = new Set(session.sources.filter((s) => baseName(s.path).startsWith(LEGEND_DOC_PREFIX)).map((s) => s.id))
+      const rebuilt = oldLegends.size > 0
+      const oldLegendPages = new Set(session.pages.filter((page) => oldLegends.has(page.source)).map((page) => page.id))
+      const retained = session.footingExceptions?.some((finding) => !finding.removedPage && oldLegendPages.has(finding.page))
       applyWith(
         (prev) => {
           const stale = new Set(
@@ -681,14 +934,15 @@ export default function App(): React.JSX.Element {
           return next
         },
         rebuilt
-          ? `Legend page rebuilt at the front — ${legendEntries(session).length} tickmark(s).`
+          ? `Legend page rebuilt at the front — ${legendEntries(session).length} tickmark(s).${retained ? ' Findings on the replaced legend remain open in the Review center.' : ''}`
           : `Legend page added at the front — ${legendEntries(session).length} tickmark(s). Drag it anywhere you like.`
       )
+      cancelFindSelection()
       setCurrentId(null)
     } finally {
       setBusy(false)
     }
-  }, [session, applyWith])
+  }, [session, applyWith, cancelFindSelection])
 
   // ------------------------------------------------------------- page actions
 
@@ -709,17 +963,20 @@ export default function App(): React.JSX.Element {
   const remove = useCallback(() => {
     const ids = targetIds()
     if (!ids.length) return
+    const findings = footingPageRemoval(session, ids)
+    if (findings.blocked) return setStatus(findings.notice)
     const next = deletePages(session, ids)
     // Keep a sensible cursor: the page that took the first deleted slot.
     const firstIdx = pages.findIndex((p) => p.id === ids[0])
-    apply(next, `Deleted ${ids.length} page(s). ${MOD}Z to undo.`)
+    apply(next, [`Deleted ${ids.length} page(s).`, findings.notice, `${MOD}Z to undo.`].filter(Boolean).join(' '))
     setSelected(new Set())
     setActiveTapeId(null)
+    cancelFindSelection()
     setCurrentId(next.pages[Math.min(firstIdx, next.pages.length - 1)]?.id ?? null)
     for (const s of session.sources) {
       if (!next.sources.some((n) => n.id === s.id)) forgetDoc(s.id)
     }
-  }, [targetIds, session, pages, apply])
+  }, [targetIds, session, pages, apply, cancelFindSelection])
 
   const nudge = useCallback(
     (dir: -1 | 1) => {
@@ -735,6 +992,7 @@ export default function App(): React.JSX.Element {
 
   const select = useCallback(
     (id: string, mode: 'single' | 'toggle' | 'range') => {
+      cancelFindSelection()
       setCurrentId(id)
       setSelected((prev) => {
         if (mode === 'toggle') {
@@ -753,7 +1011,7 @@ export default function App(): React.JSX.Element {
         return new Set([id])
       })
     },
-    [currentId, pages]
+    [currentId, pages, cancelFindSelection]
   )
 
   const currentIndex = useMemo(
@@ -767,14 +1025,281 @@ export default function App(): React.JSX.Element {
       if (!pages.length) return
       const target = pages[Math.min(pages.length - 1, Math.max(0, index))]
       if (!target) return
+      cancelFindSelection()
       setCurrentId(target.id)
+      setSourceHighlight(null)
       setSelected(new Set([target.id]))
       setSelectedMarkId(null)
       setSelectedShapeId(null)
       setActiveTapeId(null)
     },
-    [pages]
+    [pages, cancelFindSelection]
   )
+
+  const openFind = useCallback(() => {
+    if (!session.pages.length || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen || editCopyOpen || compareOpen || accessibilityOpen || documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen) return
+    if (!findOpen) {
+      findReturnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+      setFindTapeId(activeTape && !activeTape.footing ? activeTape.id : '')
+      setFindTapeNotice('')
+    }
+    setReviewOpen(false)
+    setTouchToolsOpen(false)
+    setTouchOutlineOpen(false)
+    setTouchPagesOpen(false)
+    setFindOpen(true)
+    setFindFocusSeq((number) => number + 1)
+  }, [findOpen, session.pages.length, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen, editCopyOpen, compareOpen, accessibilityOpen, documentPropertiesOpen, formCopyOpen, extractOpen, grandTotalOpen, activeTape])
+
+  const openEditCopy = useCallback(() => {
+    if (editCopyOpen || compareOpen || accessibilityOpen || documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+    setEditCopyOpen(true)
+  }, [editCopyOpen, compareOpen, accessibilityOpen, documentPropertiesOpen, formCopyOpen, extractOpen, grandTotalOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
+
+  const openCompare = useCallback(() => {
+    if (compareOpen || editCopyOpen || accessibilityOpen || documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+    setTouchToolsOpen(false)
+    setCompareOpen(true)
+  }, [compareOpen, editCopyOpen, accessibilityOpen, documentPropertiesOpen, formCopyOpen, extractOpen, grandTotalOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
+
+  const openAccessibility = useCallback(() => {
+    if (accessibilityOpen || documentPropertiesOpen || editCopyOpen || compareOpen || formCopyOpen || extractOpen || grandTotalOpen ||
+        initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+    setTouchToolsOpen(false)
+    setAccessibilityOpen(true)
+  }, [accessibilityOpen, documentPropertiesOpen, editCopyOpen, compareOpen, formCopyOpen, extractOpen, grandTotalOpen,
+    initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
+
+  const openDocumentProperties = useCallback(() => {
+    if (documentPropertiesOpen || accessibilityOpen || editCopyOpen || compareOpen || formCopyOpen || extractOpen || grandTotalOpen ||
+        initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+    setTouchToolsOpen(false)
+    setDocumentPropertiesOpen(true)
+  }, [documentPropertiesOpen, accessibilityOpen, editCopyOpen, compareOpen, formCopyOpen, extractOpen, grandTotalOpen,
+    initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
+
+  const openFormCopy = useCallback(() => {
+    if (formCopyOpen || editCopyOpen || compareOpen || accessibilityOpen || documentPropertiesOpen || extractOpen || grandTotalOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+    setTouchToolsOpen(false)
+    setFormCopyOpen(true)
+  }, [formCopyOpen, editCopyOpen, compareOpen, accessibilityOpen, documentPropertiesOpen, extractOpen, grandTotalOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
+
+  const openExtract = useCallback((mode: 'extract' | 'crop' | 'searchable' | 'redact' = 'extract') => {
+    if (extractOpen || grandTotalOpen || formCopyOpen || editCopyOpen || compareOpen || accessibilityOpen || documentPropertiesOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+    setTouchToolsOpen(false)
+    setExtractMode(mode)
+    setExtractOpen(true)
+  }, [extractOpen, grandTotalOpen, formCopyOpen, editCopyOpen, compareOpen, accessibilityOpen, documentPropertiesOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
+
+  const openGrandTotal = useCallback(() => {
+    if (extractOpen || grandTotalOpen || formCopyOpen || editCopyOpen || compareOpen || accessibilityOpen || documentPropertiesOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+    setTouchToolsOpen(false)
+    setGrandTotalOpen(true)
+  }, [extractOpen, grandTotalOpen, formCopyOpen, editCopyOpen, compareOpen, accessibilityOpen, documentPropertiesOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
+
+  const closeFind = useCallback(() => {
+    findValidationSeq.current += 1
+    setFindComparison(null)
+    setFindCheckedTape(null)
+    setFindOpen(false)
+    setFindHighlight(null)
+    setFindSelectedKey(null)
+    setFindChecking(false)
+    setFindInvalidated(false)
+    const restore = findReturnFocus.current
+    requestAnimationFrame(() => {
+      if (restore?.isConnected && restore !== document.body) restore.focus()
+      else document.querySelector<HTMLInputElement>('.pagenum')?.focus()
+    })
+  }, [])
+
+  const changeFindQuery = useCallback((value: string) => {
+    findValidationSeq.current += 1
+    setFindComparison(null)
+    setFindCheckedTape(null)
+    setFindChecking(false)
+    setFindTapeNotice('')
+    setFindQuery(value)
+    setFindInvalidated(false)
+    setFindHighlight(null)
+    setFindSelectedKey(null)
+  }, [])
+
+  const changeFindOcr = useCallback((value: boolean) => {
+    findValidationSeq.current += 1
+    setFindComparison(null)
+    setFindCheckedTape(null)
+    setFindChecking(false)
+    setFindTapeNotice('')
+    setFindOcr(value)
+    setFindInvalidated(false)
+    setFindHighlight(null)
+    setFindSelectedKey(null)
+  }, [])
+
+  const activateFindHit = useCallback(async (hit: BinderFindHit) => {
+    const key = binderFindHitKey(hit)
+    if (!findOpen || findInvalidated || !findState.hits.some((item) => binderFindHitKey(item) === key)) return
+    const page = session.pages.find((item) => item.id === hit.pageId)
+    const source = page ? sourceOf(session, page) : undefined
+    const request = ++findValidationSeq.current
+    const context = findContextKey
+    setFindTapeNotice('')
+    setFindComparison(null)
+    setFindCheckedTape(null)
+    setFindSelectedKey(null)
+    setFindHighlight(null)
+    setFindChecking(true)
+    try {
+      if (!page || !source?.fingerprint?.sha256 || !source.path || (source.kind === 'image' && !findOcr))
+        throw new Error('Source unavailable')
+      const reply = await window.wpt.findBinderBatch({
+        path: source.path, sha256: source.fingerprint.sha256,
+        pages: [{ pageId: page.id, index: page.index, rotate: page.rotate }],
+        query: findQuery.trim(), ocr: findOcr, limit: 200
+      })
+      if (request !== findValidationSeq.current || latestFindContext.current !== context) return
+      if (!reply.hits.some((item) => binderFindHitKey(item) === key)) throw new Error('Match changed')
+      sourceJumpRequest.current += 1
+      setSourceHighlight(null)
+      setCurrentId(page.id)
+      setSelected(new Set([page.id]))
+      setSelectedMarkId(null)
+      setSelectedShapeId(null)
+      setActiveTapeId(null)
+      setFindSelectedKey(key)
+      setFindHighlight({ hit, contextKey: context })
+      setFindJumpSeq((number) => number + 1)
+    } catch {
+      if (request !== findValidationSeq.current || latestFindContext.current !== context) return
+      setFindInvalidated(true)
+      setFindHighlight(null)
+      setFindSelectedKey(null)
+    } finally {
+      if (request === findValidationSeq.current && latestFindContext.current === context) setFindChecking(false)
+    }
+  }, [findOpen, findInvalidated, findState.hits, session, findContextKey, findQuery, findOcr])
+
+  const addFindFigure = async (): Promise<void> => {
+    const hit = displayedFindHighlight
+    const page = hit && session.pages.find((item) => item.id === hit.pageId)
+    const source = page && sourceOf(session, page)
+    const tape = session.tapes?.find((item) => item.id === findTapeId)
+    if (!hit || hit.source !== 'native' || !page || !source?.fingerprint?.sha256 || source.kind !== 'pdf' ||
+        !tape || tape.footing || findChecking) return
+    if (tape.entries.length >= FIND_TAPE_LINE_LIMIT) {
+      setFindTapeNotice('This tape has reached the 1,000-row limit.')
+      return
+    }
+    const origin = tapeSourceIdentity(session, page)
+    if (!origin.fingerprint) {
+      setFindTapeNotice('This page has no verified source revision.')
+      return
+    }
+    const request = ++findValidationSeq.current
+    const revision = liveRevision.current
+    const context = findContextKey
+    const current = (): boolean => request === findValidationSeq.current && latestFindContext.current === context
+    setFindChecking(true)
+    setFindTapeNotice('')
+    try {
+      const read = await window.wpt.pageWords(source.path, page.index, source.fingerprint.sha256)
+      if (!current()) return
+      if (revision !== liveRevision.current) throw new Error('The binder changed. Select the figure again.')
+      const data = read.text as { pages?: Array<{ words?: unknown[]; words_truncated?: boolean; source?: string }> } | undefined
+      const extracted = data?.pages?.[0]
+      if (!read.ok || extracted?.source !== 'pdf' || extracted.words_truncated || !Array.isArray(extracted.words))
+        throw new Error('This figure could not be verified against the current PDF.')
+      const figure = verifiedFindFigure(extracted.words, page, origin.fingerprint, origin.sourceIndex, hit)
+      if (!figure) throw new Error('Choose one unambiguous PDF-native amount and inspect it on the page.')
+      if (tape.entries.some((entry) => samePrintedOccurrence(entry.source, figure.source))) {
+        setFindTapeNotice('This printed figure is already on the selected tape.')
+        return
+      }
+      const entry: TapeEntry = { value: figure.value, op: figure.negative ? '-' : '+',
+        source: { ...figure.source, context: figure.context } }
+      // React may already have queued a live agent update. Never replace it
+      // with the session captured before verification.
+      applyWith((previous) => previous === session ? pushTapeEntry(previous, tape.id, entry) : previous)
+      setFindTapeNotice({ message: `Added ${figure.source.text} to ${tape.title || tape.id}.`,
+        tape: tape.id, line: tape.entries.length, source: figure.source })
+    } catch (error) {
+      if (current()) setFindTapeNotice(error instanceof Error ? error.message : 'The selected figure could not be verified.')
+    } finally {
+      if (current()) setFindChecking(false)
+    }
+  }
+
+  const currentComparison = findComparison && displayedFindHighlight &&
+    findComparison.baseline === session && findComparison.revision === liveRevision.current &&
+    findComparison.tapeId === findTapeId && findComparison.context === findContextKey &&
+    findComparison.hitKey === binderFindHitKey(displayedFindHighlight) ? findComparison : null
+
+  const compareFindFigure = async (save: boolean): Promise<void> => {
+    const hit = displayedFindHighlight
+    const page = hit && session.pages.find(item => item.id === hit.pageId)
+    const tape = session.tapes?.find(item => item.id === findTapeId)
+    if (findChecking || !hit || hit.source !== 'native' || !page || !tape?.entries.length || tape.footing ||
+        (save && !currentComparison)) return
+    const origin = tapeSourceIdentity(session, page)
+    if (!origin.fingerprint) return
+    const source: TapeSource = currentComparison?.source ?? { page: page.id, fingerprint: origin.fingerprint,
+      sourceIndex: origin.sourceIndex, text: hit.text, rect: hit.rect, context: hit.row }
+    const request = ++findValidationSeq.current
+    const revision = liveRevision.current
+    const doc = liveDocumentId.current
+    const current = (): boolean => findValidationSeq.current === request && latestFindContext.current === findContextKey &&
+      liveDocumentId.current === doc && liveRevision.current === revision && liveRefs.current.session === session
+    const deps = { pageWords: window.wpt.pageWords, isCurrent: current }
+    let saved = false
+    setFindChecking(true)
+    setFindTapeNotice('')
+    setFindCheckedTape(null)
+    try {
+      if (!save) {
+        const checked = await previewFindTapeComparison(session, tape.id, source, deps)
+        if (!current()) return
+        if ('error' in checked) throw new Error(checked.error)
+        setFindComparison({ baseline: session, revision, context: findContextKey, hitKey: binderFindHitKey(hit),
+          tapeId: tape.id, source, result: checked.preview })
+        return
+      }
+      const checked = await saveFindTapeComparison(session, tape.id, source, deps)
+      if (!current()) return
+      if ('error' in checked) throw new Error(checked.error)
+      if (JSON.stringify(checked.preview) !== JSON.stringify(currentComparison!.result))
+        throw new Error('The figures changed. Preview the comparison again.')
+      flushSync(() => applyWith(previous => previous === session && current() ? checked.session : previous))
+      if (liveRefs.current.session !== checked.session) throw new Error('The binder changed before the comparison was saved.')
+      saved = true
+      setFindComparison(null)
+      setFindCheckedTape(tape.id)
+      setFindTapeNotice(checked.preview.varianceCents === 0 ? 'Comparison saved. The figures match.' :
+        'Comparison saved. The difference is open in the Review Center.')
+    } catch (error) {
+      if (request === findValidationSeq.current) {
+        setFindComparison(null)
+        setFindTapeNotice(error instanceof Error ? error.message : 'The printed figures could not be checked.')
+      }
+    } finally {
+      if (request === findValidationSeq.current) {
+        setFindChecking(false)
+        if (!saved && !current()) {
+          setFindComparison(null)
+          setFindTapeNotice('The binder changed. Preview the comparison again.')
+        }
+      }
+    }
+  }
+
+  const stepFindHit = useCallback((direction: -1 | 1) => {
+    const hits = findState.hits
+    if (!hits.length) return
+    const current = hits.findIndex((hit) => binderFindHitKey(hit) === findSelectedKey)
+    const next = current < 0 ? (direction === 1 ? 0 : hits.length - 1)
+      : (current + direction + hits.length) % hits.length
+    void activateFindHit(hits[next])
+  }, [findState.hits, findSelectedKey, activateFindHit])
 
   const step = useCallback(
     (dir: -1 | 1) => {
@@ -782,11 +1307,13 @@ export default function App(): React.JSX.Element {
       const i = Math.max(0, pages.findIndex((p) => p.id === current?.id))
       const next = pages[Math.min(pages.length - 1, Math.max(0, i + dir))]
       if (next) {
+        cancelFindSelection()
         setCurrentId(next.id)
+        setSourceHighlight(null)
         setSelected(new Set([next.id]))
       }
     },
-    [pages, current]
+    [pages, current, cancelFindSelection]
   )
 
   /** Add a bookmark on the current page and drop straight into renaming it. */
@@ -859,6 +1386,30 @@ export default function App(): React.JSX.Element {
       }
       // Shapes are dragged out, not clicked into place — drawShape handles them.
       if (isShapeKind(armed.kind)) return
+      if (armed.kind === 'graphic') {
+        const captured = armed.graphic
+        if (!captured) {
+          setStatus('Graphic stamp artwork is unavailable. Choose a stamp again.')
+          setArmed(null)
+          return
+        }
+        try {
+          const withArtwork = ensureGraphicAsset(from, captured.asset)
+          const { session: next, id } = addMark(withArtwork, {
+            page: pageId, nx, ny, size: preferredMarkSize(markSizes, armed),
+            ...placedGraphic(captured.stamp)
+          })
+          apply(next, keepMark
+            ? `Graphic stamp “${captured.stamp.label}” placed — tool kept. Esc to stop.`
+            : `Graphic stamp “${captured.stamp.label}” placed.`)
+          setSelectedMarkId(id)
+          if (!keepMark) setArmed(null)
+        } catch (error) {
+          setStatus(`Could not place captured graphic stamp: ${(error as Error).message}`)
+          setArmed(null)
+        }
+        return
+      }
       if (armed.kind === 'conn') {
         const label = (armed.text ?? '').trim() || '1'
         const size = preferredMarkSize(markSizes, armed)
@@ -1015,6 +1566,46 @@ export default function App(): React.JSX.Element {
     () => (session.marks ?? []).find((m) => m.id === selectedMarkId) ?? null,
     [session.marks, selectedMarkId]
   )
+  const navigateMark = useCallback((location: MarkLocation) => {
+    // Navigation changes view state only. It must not call apply(), record(), or arm a tool.
+    cancelFindSelection()
+    setCurrentId(location.pageId)
+    setSourceHighlight(null)
+    setSelectedMarkId(location.id)
+    setSelectedShapeId(null)
+    setMarkReveal((previous) => ({ location, seq: (previous?.seq ?? 0) + 1 }))
+  }, [cancelFindSelection])
+
+  const selectedConnector = selectedMark?.kind === 'conn' ? selectedMark : null
+  const counterpart = useMemo(() => selectedConnector ? resolveConnectorPeer(session, selectedConnector) : null,
+    [session, selectedConnector])
+  const referencedPage = counterpart?.page ?? (selectedConnector && !selectedConnector.peerMarkId ? selectedConnector.refTarget : undefined)
+  const referencedPageNumber = referencedPage ? pages.findIndex(page => page.id === referencedPage) + 1 : 0
+  const returningToConnector = !!connectorReturn && connectorReturn.document === liveDocumentId.current &&
+    connectorReturn.to === selectedConnector?.id && connectorReturn.from === counterpart?.id
+
+  function followConnector(): void {
+    if (!selectedConnector || !referencedPageNumber || !referencedPage) return
+    setTouchOutlineOpen(false)
+    setTouchPagesOpen(false)
+    if (counterpart) {
+      const target = markLocation(session, counterpart, pages[referencedPageNumber - 1], referencedPageNumber)
+      setConnectorReturn(returningToConnector ? null : {
+        document: liveDocumentId.current, from: selectedConnector.id, to: counterpart.id
+      })
+      navigateMark(target)
+      setStatus(`Connector ${selectedConnector.text} · page ${target.pageNumber}.`)
+    } else {
+      cancelFindSelection()
+      setSourceHighlight(null)
+      setSelectedShapeId(null)
+      setSelectedMarkId(null)
+      setConnectorReturn(null)
+      setMarkReveal(null)
+      setCurrentId(referencedPage)
+      setStatus(`Opened the page recorded for connector ${selectedConnector.text}.`)
+    }
+  }
 
   const rememberMarkSize = useCallback((mark: Pick<Mark, 'kind' | 'text'>, value: number) => {
     const key = markSizePreferenceKey(mark)
@@ -1049,6 +1640,41 @@ export default function App(): React.JSX.Element {
 
   // ---------------------------------------------------------- calculator tape
 
+  const calculatorMemoryAction = useCallback((action: 'add' | 'subtract' | 'recall' | 'clear'): string => {
+    if (action === 'recall') {
+      const tape = (session.tapes ?? []).find((item) => item.id === activeTapeId)
+      const recalled = recallCalculatorMemory(session)
+      const message = !tape || tape.footing ? 'Recall is available on an editable tape.'
+        : recalled === null ? 'Calculator memory is empty.'
+        : 'error' in recalled ? recalled.error : `Recalled ${recalled.decimal} to the input. Press = to add a line.`
+      if (tape && !tape.footing && recalled !== null && 'decimal' in recalled) setTapeBuffer(recalled.decimal)
+      setStatus(message)
+      return message
+    }
+
+    let message = 'Calculator memory is unavailable.'
+    // A functional session mutation reads the latest binder, including an
+    // agent update that arrived between the prior render and this click.
+    // flushSync lets the keypad announce the actual result of that mutation.
+    flushSync(() => applyWith((current) => {
+      if (action === 'clear') {
+        const cleared = clearCalculatorMemory(current)
+        message = cleared === current ? 'Calculator memory is already empty.' : 'Calculator memory cleared.'
+        return cleared
+      }
+      const tape = (current.tapes ?? []).find((item) => item.id === activeTapeId)
+      if (!tape) { message = 'Choose a tape before using calculator memory.'; return current }
+      const source: CalculatorMemorySource = tape.footing || !tapeBuffer ? { tape } : { tape, buffer: tapeBuffer }
+      const result = action === 'add' ? addCalculatorMemory(current, source)
+        : subtractCalculatorMemory(current, source)
+      if ('error' in result) { message = result.error; return current }
+      message = `${action === 'add' ? 'M+' : 'M−'} updated calculator memory.`
+      return result.session
+    }))
+    setStatus(message)
+    return message
+  }, [activeTapeId, tapeBuffer, session, applyWith])
+
   /**
    * One key router for the tape, used by BOTH the keyboard and the on-screen
    * keypad — so a button and a keystroke can never drift apart.
@@ -1072,6 +1698,10 @@ export default function App(): React.JSX.Element {
         setTapeBuffer('')
         setTapeOp('+')
         setActiveTapeId(null)
+        return
+      }
+      if (tape.footing) {
+        setStatus('This tape has a recorded footing comparison. Start a new tape for changes.')
         return
       }
 
@@ -1104,7 +1734,15 @@ export default function App(): React.JSX.Element {
   const editTapeEntry = useCallback(
     (index: number, patch: Partial<TapeEntry>) => {
       if (!activeTapeId) return
-      apply(updateTapeEntry(session, activeTapeId, index, patch), 'Tape line updated.')
+      const tape = (session.tapes ?? []).find((item) => item.id === activeTapeId)
+      const previous = tape?.entries[index]
+      if (patch.value !== undefined && previous && patch.value === previous.value) return
+      if (tape?.footing && (patch.value !== undefined || patch.op !== undefined)) {
+        setStatus('This tape has a recorded footing comparison. Start a new tape for changes.')
+        return
+      }
+      apply(updateTapeEntry(session, activeTapeId, index,
+        patch.value !== undefined && previous?.source ? { ...patch, source: undefined } : patch), 'Tape line updated.')
     },
     [activeTapeId, session, apply]
   )
@@ -1112,20 +1750,173 @@ export default function App(): React.JSX.Element {
   const removeTapeLine = useCallback(
     (index: number) => {
       if (!activeTapeId) return
+      if ((session.tapes ?? []).find((item) => item.id === activeTapeId)?.footing) {
+        setStatus('This tape has a recorded footing comparison. Start a new tape for changes.')
+        return
+      }
       apply(removeTapeEntry(session, activeTapeId, index), 'Tape line removed.')
     },
     [activeTapeId, session, apply]
   )
 
-  // Dragging and captioning fire continuously; fold each gesture into the undo
-  // entry that opened it rather than one per pointer event or keystroke.
-  const moveTape = useCallback((id: string, nx: number, ny: number) => {
-    setSession((prev) => updateTape(prev, id, { nx, ny }))
+  const pickTapeSource = useCallback((index: number | null, candidate: TapeSourceCandidate) => {
+    if (!activeTapeId || !tapeSourceAvailable(session, candidate.source)) {
+      setStatus('Printed figure is unavailable or its source has changed.')
+      return
+    }
+    const tape = (session.tapes ?? []).find((item) => item.id === activeTapeId)
+    if (!tape) return
+    if (index !== null) {
+      const op = tape.entries[index]?.op
+      if (!op || !printedOperandMatchesOp(op, candidate.negative)) {
+        setStatus('The printed sign does not match this line. Choose a matching figure or start a new line.')
+        return
+      }
+    }
+    if (tape.footing && (index === null || !tape.entries[index] ||
+        Math.round(tape.entries[index].value * 100) !== Math.round(candidate.value * 100))) {
+      setStatus('A checked tape can only relink the same line amount. Start a new tape for new figures.')
+      return
+    }
+    const entry: TapeEntry = {
+      value: candidate.value,
+      op: index === null ? (candidate.negative ? '-' : '+') : (tape.entries[index]?.op ?? '+'),
+      source: candidate.source,
+      ...(index === null ? { note: '' } : {})
+    }
+    const next = index === null
+      ? pushTapeEntry(session, activeTapeId, entry)
+      : updateTapeEntry(session, activeTapeId, index, { value: entry.value, source: entry.source })
+    apply(next, `Linked ${formatAmount(candidate.value)} to a printed figure.`)
+  }, [activeTapeId, session, apply])
+
+  const jumpTapeSource = useCallback(async (target: TapeSource) => {
+    cancelFindSelection()
+    const request = ++sourceJumpRequest.current
+    const page = session.pages.find((item) => item.id === target.page)
+    const container = page ? sourceOf(session, page) : undefined
+    if (!page || !container?.fingerprint?.sha256 || !tapeSourceAvailable(session, target)) {
+      setSourceHighlight(null)
+      setStatus('Source page is unavailable or has changed. Relink this line.')
+      return
+    }
+    try {
+      const startedAt = liveRevision.current
+      const result = await window.wpt.pageWords(container.path, page.index, container.fingerprint.sha256)
+      if (sourceJumpRequest.current !== request) return
+      if (liveRevision.current !== startedAt || !result.ok) throw new Error('Source changed while opening it')
+      const data = result.text as { pages?: Array<{ words?: unknown[]; source?: string; words_truncated?: boolean }> } | undefined
+      const extracted = data?.pages?.[0]
+      if (!extracted || extracted.source !== 'pdf' || extracted.words_truncated ||
+          !sourceWordPresent(extracted.words ?? [], page, target)) throw new Error('Printed figure could not be verified')
+      setCurrentId(page.id)
+      setSelected(new Set([page.id]))
+      showTapeSource({ ...target, context: sourceWordContext(extracted.words ?? [], page, target) ?? target.context })
+      setStatus(`Showing printed figure ${target.text} on page ${session.pages.indexOf(page) + 1}.`)
+    } catch {
+      if (sourceJumpRequest.current !== request) return
+      setSourceHighlight(null)
+      setStatus('Printed figure could not be verified. Relink this line to a current source.')
+    }
+  }, [session, showTapeSource, cancelFindSelection])
+
+  const compareStatedTotal = useCallback(async (raw: string, choice: TapeSourceCandidate | undefined,
+    chosenRevision: number | undefined, signal: AbortSignal) => {
+    if (!activeTapeId) return
+    let verifiedSource: TapeSource | undefined
+    if (choice) {
+      if (chosenRevision !== liveRevision.current) {
+        setStatus('The binder changed. Choose the stated figure again.')
+        return
+      }
+      const target = choice.source
+      const page = session.pages.find((item) => item.id === target.page)
+      const src = page && sourceOf(session, page)
+      if (!page || !src?.fingerprint?.sha256 || !tapeSourceAvailable(session, target)) {
+        setStatus('The stated figure is unavailable. Choose it again.')
+        return
+      }
+      const revision = liveRevision.current
+      try {
+        const read = await window.wpt.pageWords(src.path, page.index, src.fingerprint.sha256)
+        if (signal.aborted) return
+        if (revision !== liveRevision.current) throw new Error()
+        const data = read.text as { pages?: Array<{ words?: unknown[]; words_truncated?: boolean; source?: string }> } | undefined
+        const extracted = data?.pages?.[0]
+        const figure = read.ok && extracted?.source === 'pdf' && !extracted.words_truncated && Array.isArray(extracted.words)
+          ? verifiedFindFigure(extracted.words, page, target.fingerprint, target.sourceIndex,
+            { text: target.text, rect: target.rect, source: 'native' }) : null
+        if (!figure || figure.value !== choice.value || figure.negative !== choice.negative) throw new Error()
+        verifiedSource = { ...figure.source, context: figure.context }
+      } catch {
+        if (!signal.aborted) setStatus('The stated figure could not be verified. Choose it again.')
+        return
+      }
+    }
+    const result = compareTapeToStated(session, activeTapeId, raw, verifiedSource)
+    if ('error' in result) return setStatus(result.error)
+    flushSync(() => applyWith((current) => current === session && !signal.aborted ? result.session : current))
+    if (signal.aborted) return
+    if (liveRefs.current.session !== result.session) {
+      setStatus('The binder changed before footing. Check the figures again.')
+      return
+    }
+    const tape = result.session.tapes?.find((item) => item.id === activeTapeId)
+    setStatus(tape && Math.round(tapeTotal(tape.entries) * 100) === tape.footing?.expectedCents
+      ? 'Tape matches the stated total.' : 'Tape does not foot. A review exception was recorded.')
+  }, [activeTapeId, session, applyWith])
+
+  // Dragging and captioning change the binder live but share one undo step per
+  // gesture (see tape-history.ts). Each step runs inside the session updater so
+  // it is ordered with every other commit and reads the session React holds.
+  const runTapeGesture = useCallback((
+    step: (gesture: TapeGesture | null, stacks: HistoryStacks, cur: Session) => HistoryTransition
+  ) => {
+    setSession((cur) => {
+      const result = step(tapeGesture.current, { past: past.current, future: future.current }, cur)
+      tapeGesture.current = result.gesture
+      past.current = result.stacks.past
+      future.current = result.stacks.future
+      return result.session
+    })
   }, [])
 
+  const beginTapeMove = useCallback((id: string): symbol => {
+    const token = Symbol('tape-move')
+    runTapeGesture((_gesture, stacks, cur) =>
+      ({ session: cur, stacks, gesture: beginGesture(token, 'move', id, cur) }))
+    return token
+  }, [runTapeGesture])
+
+  const moveTape = useCallback((token: symbol, nx: number, ny: number) => {
+    runTapeGesture((gesture, stacks, cur) => stepGesture(gesture, stacks, cur, token, { kind: 'move', nx, ny }))
+  }, [runTapeGesture])
+
+  const endTapeMove = useCallback((token: symbol, cancel: boolean) => {
+    runTapeGesture((gesture, stacks, cur) => finishGesture(gesture, stacks, cur, token, cancel))
+  }, [runTapeGesture])
+
+  const beginTapeTitle = useCallback((id: string) => {
+    runTapeGesture((_gesture, stacks, cur) =>
+      ({ session: cur, stacks, gesture: beginGesture(Symbol('tape-title'), 'title', id, cur) }))
+  }, [runTapeGesture])
+
   const titleTape = useCallback((id: string, title: string) => {
-    setSession((prev) => updateTape(prev, id, { title }))
-  }, [])
+    runTapeGesture((gesture, stacks, cur) => {
+      // Typing after an undo, or after anything else changed the binder, is a
+      // new edit even though the field never lost focus.
+      const open = gesture?.kind === 'title' && gesture.id === id && isLive(gesture, cur)
+        ? gesture
+        : beginGesture(Symbol('tape-title'), 'title', id, cur)
+      return stepGesture(open, stacks, cur, open.token, { kind: 'title', title })
+    })
+  }, [runTapeGesture])
+
+  const endTapeTitle = useCallback((id: string) => {
+    runTapeGesture((gesture, stacks, cur) => gesture?.kind === 'title' && gesture.id === id
+      ? finishGesture(gesture, stacks, cur, gesture.token, false)
+      : { session: cur, stacks, gesture })
+  }, [runTapeGesture])
 
   const deleteTape = useCallback(
     (id: string) => {
@@ -1311,12 +2102,16 @@ export default function App(): React.JSX.Element {
 
   /** Save letters as a reusable stamp, and arm it immediately. */
   const addStampNamed = useCallback(
-    (raw: string) => {
-      const next = addStamp(session, raw)
-      if (next === session) return
-      const text = next.stamps![next.stamps!.length - 1]
-      apply(next, `Stamp "${text}" saved. Give it a meaning in Legend.`)
-      setArmed({ kind: 'text', text })
+    (raw: string, meaning: string) => {
+      const text = normalizeStamp(raw)
+      if (!text) return
+      try {
+        const next = addPaletteStamp(session, text, meaning)
+        if (next !== session) apply(next, `Stamp "${text}" saved to the palette.`)
+        setArmed({ kind: 'text', text })
+      } catch (error) {
+        setStatus(`Could not add "${text}": ${(error as Error).message}. Review the existing meaning in Legend.`)
+      }
     },
     [session, apply]
   )
@@ -1328,6 +2123,32 @@ export default function App(): React.JSX.Element {
     },
     [session, apply]
   )
+
+  const addGraphicNamed = useCallback((definition: GraphicStamp, asset: GraphicAsset,
+    decision?: 'keep-existing' | 'use-imported') => {
+    const next = addGraphicStamp(session, definition, asset, decision)
+    if (next !== session) apply(next, `Graphic stamp “${definition.label}” saved to the palette.`)
+    const selected = next.graphicStamps?.find((stamp) => stamp.label === definition.label)
+    const selectedAsset = selected && next.graphicAssets?.[selected.assetId]
+    if (selected && selectedAsset) setArmed({ kind: 'graphic', text: selected.label,
+      graphic: { stamp: { ...selected }, asset: { ...selectedAsset } } })
+  }, [session, apply])
+
+  const armGraphic = useCallback((label: string) => {
+    const selected = session.graphicStamps?.find((stamp) => stamp.label === label)
+    const asset = selected && session.graphicAssets?.[selected.assetId]
+    if (!selected || !asset) {
+      setStatus('Graphic stamp artwork is unavailable. Choose a stamp again.')
+      return
+    }
+    setArmed({ kind: 'graphic', text: label,
+      graphic: { stamp: { ...selected }, asset: { ...asset } } })
+  }, [session])
+
+  const dropGraphic = useCallback((label: string) => {
+    apply(removeGraphicStamp(session, label), `Graphic stamp “${label}” removed from the palette. Placed marks keep their artwork and meaning.`)
+    setArmed((cur) => cur?.kind === 'graphic' && cur.text === label ? null : cur)
+  }, [session, apply])
 
   // --------------------------------------------------------------- persistence
 
@@ -1362,14 +2183,16 @@ export default function App(): React.JSX.Element {
     async (
       target: Session,
       out: string,
-      opts: { flatten?: boolean; reveal?: boolean } = {}
+      opts: { flatten?: boolean; reveal?: boolean; bookmarkIndexPreviewId?: string } = {}
     ) => {
-      const { flatten = false, reveal = false } = opts
+      const { flatten = false, reveal = false, bookmarkIndexPreviewId } = opts
       setBusy(true)
       setStatus(flatten ? 'Preparing copy…' : 'Saving…')
       try {
         const res = await window.wpt.exportBinder(
-          toExportSpec(target, out, { pageCounts, flatten, embedSession: !flatten })
+          toExportSpec(target, out, { pageCounts, flatten, embedSession: !flatten,
+            includeVariance: includeTapeVariance,
+            ...(flatten && bookmarkIndexPreviewId ? { bookmarkIndexPreviewId } : {}) })
         )
         if (res.ok) {
           const r = res.result as {
@@ -1395,7 +2218,7 @@ export default function App(): React.JSX.Element {
         setBusy(false)
       }
     },
-    [pageCounts]
+    [pageCounts, includeTapeVariance]
   )
 
   /** Save the binder. One file, one action. */
@@ -1428,47 +2251,76 @@ export default function App(): React.JSX.Element {
    * no editable session inside. Deliberately a separate destination — it must
    * never overwrite the working binder.
    */
-  const writeCopyToSendOut = useCallback(async () => {
-    if (!pages.length) return setStatus('Nothing to send yet — add some pages.')
+  const writeCopyToSendOut = useCallback(async (indexChoice?: { key: string; previewId: string }) => {
+    if (!liveRefs.current.session.pages.length) return setStatus('Nothing to send yet — add some pages.')
+    const reviewedSession = liveRefs.current.session
+    const reviewedBinderPath = liveRefs.current.binderPath
+    const reviewedPageCounts = pageCountsRef.current
+    const reviewedVarianceSetting = includeTapeVarianceRef.current
+    const indexStillCurrent = (): boolean => {
+      if (!indexChoice) return true
+      try { return JSON.stringify(bookmarkIndexPlan(liveRefs.current.session, { pageCounts: pageCountsRef.current })) === indexChoice.key }
+      catch { return false }
+    }
+    if (!indexStillCurrent()) return setStatus('The binder changed after the index preview. Review its index again before saving.')
     const out = await window.wpt.chooseBinderOutput(`${binderStem} (copy to send).pdf`)
     if (!out) return
+    if (liveRefs.current.session !== reviewedSession ||
+        liveRefs.current.binderPath !== reviewedBinderPath ||
+        pageCountsRef.current !== reviewedPageCounts ||
+        includeTapeVarianceRef.current !== reviewedVarianceSetting || !indexStillCurrent()) {
+      setStatus(indexChoice
+        ? 'The binder changed while choosing a destination. Review its index again before saving.'
+        : 'The binder changed while choosing a destination. Review it again before saving.')
+      return
+    }
+    const target = reviewedSession
     // A refusal, not a warning. Writing a flattened copy over the binder you
     // have open destroys the editable session inside it — the marks stop being
     // marks and become ink, and there is no saving again to undo it. That is
     // the only irreversible thing this app can do to a file, so it is the one
     // place a message you can click past is not enough.
-    if (binderPath && out === binderPath) {
+    if (liveRefs.current.binderPath && out === liveRefs.current.binderPath) {
       return setStatus(
         'Refused — that is the binder you are working in. A flattened copy cannot be edited again, ' +
           'and writing it here would take the editable session with it. Choose a different name.'
       )
     }
-    await writeBinder(session, out, { flatten: true, reveal: true })
-  }, [session, pages.length, binderPath, binderStem, writeBinder])
+    try {
+      await writeBinder(target, out, { flatten: true, reveal: true,
+        bookmarkIndexPreviewId: indexChoice?.previewId })
+    } catch {
+      setStatus('Copy failed. The working binder and any earlier recipient copy are unchanged.')
+    }
+  }, [binderStem, writeBinder])
 
   /** Show what the binder itself can prove before making the permanent copy. */
   const saveCopyToSendOut = useCallback(() => {
     if (!pages.length) return setStatus('Nothing to send yet — add some pages.')
+    clearIndexChoice()
     setSendAnywayArmed(false)
     setSendPreflightOpen(true)
-  }, [pages.length])
+  }, [pages.length, clearIndexChoice])
 
   /** Load a session into the editor, replacing whatever is open. */
   const adoptSession = useCallback(
     (next: Session, path: string | null, note: string, clean: boolean) => {
-      for (const s of next.sources) forgetDoc(s.id)
+      cancelFindSelection()
+      const sourceIds = new Set([...liveRefs.current.session.sources, ...next.sources].map(source => source.id))
+      for (const id of sourceIds) forgetDoc(id)
       liveDocumentId.current = crypto.randomUUID()
       liveRefs.current.documentId = liveDocumentId.current
       past.current = []
       future.current = []
       lastSaved.current = clean ? JSON.stringify(next) : `${JSON.stringify(next)} `
       setSession(next)
+      setArmed(null)
       setBinderPath(path)
       setSelected(new Set())
       setCurrentId(next.pages[0]?.id ?? null)
       setStatus(note)
     },
-    []
+    [cancelFindSelection]
   )
 
   /**
@@ -1525,7 +2377,7 @@ export default function App(): React.JSX.Element {
           : `Opened ${baseName(res.path)} — a new binder from this PDF. Add more, mark it up, then Save.`,
         true
       )
-      return
+      return true
     }
 
     // ---- a saved binder
@@ -1550,7 +2402,8 @@ export default function App(): React.JSX.Element {
         parsed.session,
         probed.probe as ProbeWire,
         res.workingPath,
-        baseName(res.path)
+        baseName(res.path),
+        res.changedEvidencePageIds
       )
       if (rebound.error) {
         await releaseFailedNext(res.path)
@@ -1567,7 +2420,8 @@ export default function App(): React.JSX.Element {
           rebound.session,
           probed.probe as ProbeWire,
           res.workingPath,
-          baseName(res.path)
+          baseName(res.path),
+          res.changedEvidencePageIds
         )
         const choice = await window.wpt.chooseAutosave(
           res.path,
@@ -1601,19 +2455,20 @@ export default function App(): React.JSX.Element {
       // will look fine, and some of them will be in the wrong place. Say that
       // plainly rather than opening quietly.
       const moved = !res.geometryMatches
+      const changedEvidenceCount = res.changedEvidencePageIds.length
 
       await releasePrevious(res.path)
       adoptSession(
         nextSession,
         res.path,
         moved
-          ? `${recoveredAutosave ? 'Recovered unsaved changes in' : 'Opened'} ${baseName(res.path)} — WARNING: another program changed the pages since this was saved, so marks may no longer line up. Check before relying on them${recoveredAutosave ? ', then Save.' : '.'}`
+          ? `${recoveredAutosave ? 'Recovered unsaved changes in' : 'Opened'} ${baseName(res.path)} — WARNING: another program changed the pages since this was saved, so marks may no longer line up. Check before relying on them${recoveredAutosave ? ', then Save.' : '.'}${changedEvidenceCount ? ` ${changedEvidenceCount} affected source jump(s) are disabled until relinked; footing exceptions remain open.` : ''}`
           : recoveredAutosave
-            ? `Recovered unsaved changes in ${baseName(res.path)} — review them, then Save to make them permanent.`
-            : `Opened ${baseName(res.path)} — ${nextSession.pages.length} pages.`,
+            ? `Recovered unsaved changes in ${baseName(res.path)} — review them, then Save to make them permanent.${changedEvidenceCount ? ` ${changedEvidenceCount} affected source jump(s) are disabled until relinked; footing exceptions remain open.` : ''}`
+            : `Opened ${baseName(res.path)} — ${nextSession.pages.length} pages.${changedEvidenceCount ? ` ${changedEvidenceCount} affected source jump(s) are disabled until relinked; footing exceptions remain open.` : ''}`,
         !moved && !recoveredAutosave
       )
-      return
+      return true
     }
 
     // ---- the older two-file format, opened once so it can be converted
@@ -1682,6 +2537,7 @@ export default function App(): React.JSX.Element {
         : `Opened ${baseName(res.path)} — ${openedSession.pages.length} pages, source identity verified. This is the older two-file format — Save will convert it to a single binder.`,
       false
     )
+    return true
   }, [dirty, binderPath, adoptSession])
   openRef.current = openBinder
 
@@ -2322,11 +3178,13 @@ export default function App(): React.JSX.Element {
       // the primary flow now and had no headless coverage, which is how a
       // refused readSource reached a person before a check did.
       if (reopen) {
-        await devRefs.current.openBinderAt(reopen, true)
+        const opened = await devRefs.current.openBinderAt(reopen, true)
         // openBinder resolves after scheduling React state. Wait for the path
         // itself, not merely a non-empty session: some checks import one binder
         // and then reopen another, so pages>0 can describe the old document.
-        for (let i = 0; i < 200 && devPlay.current.binderPath !== reopen; i++) {
+        // Only when it adopted one: a cancelled recovery prompt never sets the
+        // path, and waiting for it burned the whole budget (rAF is slow headless).
+        for (let i = 0; opened && i < 200 && devPlay.current.binderPath !== reopen; i++) {
           await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 5)))
         }
         if (devPlay.current.binderPath === reopen) imported = devPlay.current.session
@@ -2375,17 +3233,48 @@ export default function App(): React.JSX.Element {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
+      if (registerSnapshot) return
+      if (editCopyOpen || compareOpen || accessibilityOpen || documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen) return
+      // The send-out dialog owns the keyboard (Tab, Escape and every other key),
+      // so no binder shortcut or typed letter acts through it, whatever has focus.
+      if (sendPreflightOpen) return
+      const shortcut = e.metaKey || e.ctrlKey
+      if (shortcut && e.shiftKey && e.key.toLowerCase() === 'u') {
+        if (initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+        e.preventDefault()
+        openFormCopy()
+        return
+      }
+      if (shortcut && e.shiftKey && e.key.toLowerCase() === 'e') {
+        if (initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+        e.preventDefault()
+        openEditCopy()
+        return
+      }
+      if (shortcut && e.key.toLowerCase() === 'f') {
+        // Find is unavailable over a modal, including the brief interval
+        // before that dialog has moved focus to its own controls.
+        if (initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+        e.preventDefault()
+        openFind()
+        return
+      }
       // While the cursor is in a text field, the field owns the keyboard.
       // Without this, typing reviewer initials armed the F stamp on "F" and
       // — much worse — deleted a binder page on Backspace. The bookmark rename
       // input guards itself with stopPropagation; this covers every field.
-      const el = e.target as HTMLElement | null
+      const el = e.target instanceof Element ? e.target as HTMLElement : null
       const saveKey = (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's'
       if (el && (el.isContentEditable || /^(input|textarea|select)$/i.test(el.tagName))) {
         // Inspector fields already update the session while typing. Other
         // dialogs/fields keep their own drafts and still own every shortcut.
         if (!(saveKey && el.hasAttribute('data-inspector-id'))) return
       }
+      if (el?.closest('.binder-find-panel')) return
+      // Native buttons in the keypad's source picker and footing form need
+      // Enter/Space to activate themselves. A live tape must not steal them.
+      if (el?.tagName === 'BUTTON' && el.closest('.keypad') &&
+          keypadButtonKeepsNativeKey(e.key, el.classList.contains('kp-key'))) return
 
       // A modal owns the keyboard for as long as it is up, whatever happens to
       // have focus. The field guard above is not enough on its own: the click
@@ -2395,6 +3284,21 @@ export default function App(): React.JSX.Element {
       // answering the question — and a stray letter that silently rearms a tool
       // while a dialog is open is how a preparer ends up placing the wrong mark.
       if (initialsPrompt) return
+      if (e.key === 'Escape' && !shortcut && reviewOpen) {
+        e.preventDefault()
+        setReviewOpen(false)
+        return
+      }
+      if (findOpen && !reviewOpen && !sendPreflightOpen && !agentPanelOpen && e.key === 'Escape') {
+        e.preventDefault()
+        closeFind()
+        return
+      }
+      if (findOpen && !reviewOpen && !sendPreflightOpen && !agentPanelOpen && shortcut && e.key.toLowerCase() === 'g') {
+        e.preventDefault()
+        stepFindHit(e.shiftKey ? -1 : 1)
+        return
+      }
 
       const mod = e.metaKey || e.ctrlKey
       if (mod && e.key.toLowerCase() === 'z') {
@@ -2443,11 +3347,6 @@ export default function App(): React.JSX.Element {
       // and OS's modifier shortcuts.
       if (!mod && !e.repeat) {
         if (e.key === 'Escape') {
-          if (sendPreflightOpen) {
-            setSendPreflightOpen(false)
-            setSendAnywayArmed(false)
-            return
-          }
           if (reviewOpen) {
             setReviewOpen(false)
             return
@@ -2519,7 +3418,22 @@ export default function App(): React.JSX.Element {
     selectedShapeId,
     initialsPrompt,
     reviewOpen,
-    sendPreflightOpen
+    registerSnapshot,
+    sendPreflightOpen,
+    agentPanelOpen,
+    editCopyOpen,
+    openEditCopy,
+    compareOpen,
+    accessibilityOpen,
+    documentPropertiesOpen,
+    formCopyOpen,
+    openFormCopy,
+    extractOpen,
+    grandTotalOpen,
+    findOpen,
+    openFind,
+    closeFind,
+    stepFindHit
   ])
 
   /** Drag the divider to widen the bookmark panel — real titles are long.
@@ -2571,7 +3485,7 @@ export default function App(): React.JSX.Element {
       }}
       onDrop={onDrop}
     >
-      <header className="toolbar">
+      <header className={`toolbar${touchToolsOpen ? ' touch-tools-open' : ''}`}>
         <div className="toolbar-row">
         {/* Options leads the row. It sat at the far right beside Save because
             page numbering is a decision about the OUTPUT — but that put a
@@ -2579,6 +3493,8 @@ export default function App(): React.JSX.Element {
             for Save. Settings belong at the edge, before the work. */}
         <ExportMenu
           numbering={numberCfg}
+          includeTapeVariance={includeTapeVariance}
+          onIncludeTapeVariance={setIncludeTapeVariance}
           onNumbering={(patch) =>
             apply({ ...session, numbering: { ...numberCfg, ...patch } }, 'Binder options updated.')
           }
@@ -2587,6 +3503,8 @@ export default function App(): React.JSX.Element {
         <LegendMenu
           session={session}
           busy={busy}
+          selectedMarkId={selectedMarkId}
+          onNavigateMark={navigateMark}
           onMeaning={(token, meaning) =>
             apply(setLegend(session, token, meaning), 'Legend updated.')
           }
@@ -2730,10 +3648,52 @@ export default function App(): React.JSX.Element {
           <StampMenu
             stamps={stamps}
             legend={session.legend ?? {}}
+            graphicStamps={session.graphicStamps ?? []}
+            graphicAssets={session.graphicAssets ?? {}}
             armedText={armed?.kind === 'text' ? (armed.text ?? null) : null}
+            armedGraphic={armed?.kind === 'graphic' ? (armed.graphic ?? null) : null}
             onArm={(text) => setArmed({ kind: 'text', text })}
+            onArmGraphic={armGraphic}
             onAdd={addStampNamed}
             onRemove={dropStamp}
+            onChooseGraphic={async () => {
+              const result = await window.wpt.chooseGraphicStamp()
+              if (!result) return null
+              if (!result.ok) throw new Error(result.error)
+              return result.asset
+            }}
+            onAddGraphic={addGraphicNamed}
+            onRemoveGraphic={dropGraphic}
+            onExportLibrary={async () => {
+              const saved = await window.wpt.saveStampLibrary(exportStampLibrary(session))
+              if (saved) setStatus(`Stamp library exported to ${baseName(saved)}.`)
+              return saved
+            }}
+            onLoadLibrary={async () => {
+              const baseSession = session
+              const baseRevision = liveRefs.current.revision
+              const raw = await window.wpt.openStampLibrary()
+              if (raw === null) return null
+              if (liveRefs.current.session !== baseSession || liveRefs.current.revision !== baseRevision) {
+                throw new Error('Binder changed while opening the library. Preview the import again.')
+              }
+              const library = parseStampLibrary(raw)
+              return { library, preview: previewStampLibraryImport(baseSession, library), baseSession, baseRevision }
+            }}
+            onApplyLibrary={async (plan: StampLibraryImportPlan, decisions: Record<string, StampLibraryDecision>,
+              isActive: () => boolean) => {
+              const { baseSession, baseRevision } = plan
+              if (liveRefs.current.session !== baseSession || liveRefs.current.revision !== baseRevision) {
+                throw new Error('Binder changed since the import preview. Preview the import again.')
+              }
+              const next = await applyVerifiedStampLibraryImport(baseSession, plan.library, decisions,
+                (asset) => window.wpt.verifyGraphicStamp(asset))
+              if (!isActive()) return
+              if (liveRefs.current.session !== baseSession || liveRefs.current.revision !== baseRevision) {
+                throw new Error('Binder changed during verification. Preview the import again.')
+              }
+              if (next !== baseSession) apply(next, 'Stamp library imported. Graphic marks already placed keep their pinned artwork and meaning.')
+            }}
           />
           <span className="sep-thin" />
           {(
@@ -2821,12 +3781,35 @@ export default function App(): React.JSX.Element {
           sendHint={`Save a copy for a client or a file room. Marks are printed on permanently and it cannot be reopened for editing.  ${MOD}E`}
         />
         </div>
+        <button type="button" className="touch-compare-menu" onClick={openCompare}>Compare pages…</button>
+        <button type="button" className="touch-pdf-accessibility-menu" onClick={openAccessibility}>Inspect PDF accessibility…</button>
+        <button type="button" className="touch-document-properties-menu" onClick={openDocumentProperties}>Edit PDF title/language…</button>
+        <button type="button" className="touch-form-copy-menu" onClick={openFormCopy}>Fill a PDF form…</button>
+        <button type="button" className="touch-extract-pages-menu" onClick={() => openExtract('extract')}>Extract / crop…</button>
+        <button type="button" className="touch-searchable-copy-menu" onClick={() => openExtract('searchable')}>Make searchable copy…</button>
+        <button type="button" className="touch-redact-menu" onClick={() => openExtract('redact')}>Redact a copy…</button>
+        <button type="button" className="touch-grand-total-menu" onClick={openGrandTotal}
+          disabled={!session.tapes?.length}>Grand total…</button>
       </header>
 
       {pages.length > 0 && (
         <div className="binder-review-bar">
+          <button className="binder-find-trigger" type="button" onClick={openFind}
+            title={`Find in binder  ${MOD}F`}>Find</button>
+          <button type="button" className="edit-copy-trigger" onClick={openEditCopy}
+            title={`Edit a separate PDF copy  ${MOD}⇧E`}>Edit a copy…</button>
+          <button className="compare-trigger" type="button" onClick={openCompare}>Compare pages…</button>
+          <button className="pdf-accessibility-trigger" type="button" onClick={openAccessibility}>Inspect PDF…</button>
+          <button className="document-properties-trigger" type="button" onClick={openDocumentProperties}>PDF title/language…</button>
+          <button className="form-copy-trigger" type="button" onClick={openFormCopy}
+            title={`Fill a native PDF form in a new copy  ${MOD}⇧U`}>Fill a form…</button>
+          <button className="extract-pages-trigger" type="button" onClick={() => openExtract('extract')}
+            title="Extract pages or crop one page into a new PDF">Extract / crop…</button>
+          <button className="searchable-copy-trigger" type="button" onClick={() => openExtract('searchable')}
+            title="Make one scanned PDF page searchable in a new copy">OCR copy…</button>
+          <button className="redaction-copy-trigger" type="button" onClick={() => openExtract('redact')}>Redact a copy…</button>
           <button
-            className={review.active.length || review.handoffPending.length ? 'has-open' : ''}
+            className={openReviewCount ? 'has-open' : ''}
             aria-haspopup="dialog"
             onClick={() => {
               setReviewTab('attention')
@@ -2838,14 +3821,40 @@ export default function App(): React.JSX.Element {
           <span>
             {review.active.length
               ? `${review.active.length} page${review.active.length === 1 ? '' : 's'} need${review.active.length === 1 ? 's' : ''} attention`
-              : review.handoffPending.length ? 'Compilation needs review' : 'No flagged findings'}
+              : review.handoffPending.length ? 'Compilation needs review' : review.footingExceptions.length ? 'Footing needs review' : 'No flagged findings'}
             {review.handoffPending.length > 0 && ` · ${review.handoffPending.length} compilation item(s)`}
+            {review.footingExceptions.length > 0 && ` · ${review.footingExceptions.length} footing exception(s)`}
             {' · '}{review.statuses.unset} page{review.statuses.unset === 1 ? '' : 's'} without review status
           </span>
         </div>
       )}
 
-      <div className="body" style={{ ['--side-w' as string]: `${sideW}px` }}>
+      {pages.length > 0 && <nav className="touch-review-nav" aria-label="Touch review navigation">
+        <button type="button" data-send-out-trigger="" aria-expanded={touchToolsOpen} onClick={() => setTouchToolsOpen((open) => !open)}>Tools</button>
+        <button type="button" aria-expanded={touchOutlineOpen} aria-controls="binder-outline"
+          onClick={() => { setTouchPagesOpen(false); setTouchOutlineOpen((open) => !open) }}>Outline</button>
+        <button type="button" aria-expanded={touchPagesOpen} onClick={() => {
+          setTouchOutlineOpen(false)
+          setTouchPagesOpen((open) => !open)
+        }}>Pages</button>
+        <button type="button" className="touch-find-trigger" onClick={openFind}>Find</button>
+        <button type="button" className="touch-edit-copy-trigger" onClick={openEditCopy}>Edit copy</button>
+        <button type="button" aria-haspopup="dialog" onClick={() => {
+          setTouchOutlineOpen(false)
+          setTouchPagesOpen(false)
+          setReviewTab('attention')
+          setReviewOpen(true)
+        }}>Review{openReviewCount ? ` · ${openReviewCount} open` : ''}</button>
+        <span className="touch-review-location">Page {currentIndex + 1} of {pages.length}</span>
+      </nav>}
+      {selectedConnector && <nav className="connector-navigation" aria-label="Selected connector">
+        {referencedPageNumber > 0
+          ? <button type="button" onClick={followConnector}>{counterpart
+              ? `${returningToConnector ? 'Back to' : 'Follow'} connector ${selectedConnector.text} on page ${referencedPageNumber}`
+              : `Open referenced page ${referencedPageNumber}`}</button>
+          : <span>Connector {selectedConnector.text} has no verified counterpart.</span>}
+      </nav>}
+      <div className={`body${touchPagesOpen ? ' touch-pages-open' : ''}`} style={{ ['--side-w' as string]: `${sideW}px` }}>
         {pages.length === 0 ? (
           <div className="dropzone">
             <div className="dropzone-inner">
@@ -2854,6 +3863,21 @@ export default function App(): React.JSX.Element {
                 or <button className="link" onClick={addViaDialog}>choose files</button> · nothing
                 leaves this machine
               </p>
+              <p className="dz-sub">Already have a saved PDF? <button className="link edit-copy-empty-trigger"
+                onClick={openEditCopy}>Edit a copy…</button> · <button className="link redaction-copy-empty-trigger"
+                onClick={() => openExtract('redact')}>Redact a copy…</button></p>
+              <p className="dz-sub">Have two PDFs? <button className="link compare-empty-trigger" onClick={openCompare}>
+                Compare pages…</button></p>
+              <p className="dz-sub">Check a saved PDF? <button className="link pdf-accessibility-empty-trigger" onClick={openAccessibility}>
+                Inspect accessibility signals…</button></p>
+              <p className="dz-sub">Correct a saved PDF's title or language? <button className="link document-properties-empty-trigger"
+                onClick={openDocumentProperties}>Edit a copy…</button></p>
+              <p className="dz-sub">Have a saved PDF form? <button className="link form-copy-empty-trigger" onClick={openFormCopy}>
+                Fill a copy…</button></p>
+              <p className="dz-sub">Working with saved PDF pages? <button className="link extract-pages-empty-trigger" onClick={() => openExtract('extract')}>
+                Extract or crop pages…</button></p>
+              <p className="dz-sub">Have a scanned PDF page? <button className="link searchable-copy-empty-trigger" onClick={() => openExtract('searchable')}>
+                Make a searchable copy…</button></p>
               {recents.length > 0 && (
                 <div className="recents">
                   <div className="recents-head">
@@ -2892,11 +3916,34 @@ export default function App(): React.JSX.Element {
           </div>
         ) : (
           <>
-            <aside className="side">
+            <aside id="binder-outline" className={`side${touchOutlineOpen ? ' touch-outline-open' : ''}`}>
+              <div className="touch-outline-head"><strong>Outline</strong><button type="button" onClick={() => setTouchOutlineOpen(false)} aria-label="Close outline">Close</button></div>
               <BookmarkPanel
                 session={session}
+                templates={repaginationTemplates}
+                onCreateTemplate={(name, keys) => {
+                  const result = createRepaginationTemplate(session, name, keys)
+                  if ('error' in result) { setStatus(result.error); return result }
+                  setRepaginationTemplates((current) => [...current, result.template])
+                  setStatus(`Bookmark template “${result.template.name}” saved on this computer.`)
+                  return { id: result.template.id }
+                }}
+                onDeleteTemplate={(id) => {
+                  setRepaginationTemplates((current) => current.filter((template) => template.id !== id))
+                  setStatus('Bookmark template deleted from this computer.')
+                }}
+                onApplyRepagination={(preview: RepaginationPreview) => {
+                  const result = applyRepagination(session, preview)
+                  if ('error' in result) { setStatus(result.error); return result.error }
+                  if (result.session.pages.every((page, index) => page.id === session.pages[index]?.id)) {
+                    setStatus('Pages already match this template.')
+                    return null
+                  }
+                  apply(result.session, `Repaginated ${result.session.pages.length} pages from “${preview.template.name}”. ${preview.unfiledPageIds.length} unfiled page(s) moved to the end in their original order. ${MOD}Z to undo.`)
+                  return null
+                }}
                 pageCounts={pageCounts}
-                onTogglePageCounts={setPageCounts}
+                onTogglePageCounts={(enabled) => { pageCountsRef.current = enabled; setPageCounts(enabled) }}
                 onRename={(key, title) =>
                   apply(
                     setBookmarkTitle(session, key, title),
@@ -2928,12 +3975,16 @@ export default function App(): React.JSX.Element {
                 autoEditKey={autoEditKey}
                 onAutoEditDone={() => setAutoEditKey(null)}
                 onJump={(id) => {
+                  cancelFindSelection()
                   setCurrentId(id)
                   setSelected(new Set([id]))
+                  setTouchOutlineOpen(false)
                 }}
               />
               {selectedMark && (
-                <MarkInspector key={selectedMark.id} mark={selectedMark} onChange={editMark} onDelete={deleteMark} />
+                <MarkInspector key={selectedMark.id} mark={selectedMark}
+                  asset={selectedMark.assetId ? session.graphicAssets?.[selectedMark.assetId] : undefined}
+                  onChange={editMark} onDelete={deleteMark} />
               )}
               {selectedShape && (
                 <ShapeInspector key={selectedShape.id} shape={selectedShape} onChange={editShape} onDelete={deleteShape} />
@@ -2946,7 +3997,16 @@ export default function App(): React.JSX.Element {
               role="separator"
             />
             <PageView
+              pageMoveAction={<MovePagesTo key={liveDocumentId.current} pages={pages} count={count} selectedIds={targetIds}
+                move={(ids, before) => apply(movePages(session, ids, before), 'Moved selected pages.')} />}
               session={session}
+              documentId={liveDocumentId.current}
+              markReveal={markReveal}
+              sourceHighlight={displayedSourceHighlight}
+              sourceJumpSeq={sourceJumpSeq}
+              findHighlight={displayedFindHighlight}
+              findJumpSeq={findJumpSeq}
+              backToTapeSeq={backToTapeSeq}
               page={current}
               pageIndex={currentIndex}
               pageCount={pages.length}
@@ -2955,16 +4015,21 @@ export default function App(): React.JSX.Element {
               selectedMarkId={selectedMarkId}
               onCurrentPage={onScrolledToPage}
               onPlaceMark={placeTool}
-              onSelectMark={setSelectedMarkId}
+              onSelectMark={id => { setConnectorReturn(null); setSelectedMarkId(id) }}
               onMoveMark={moveMark}
               activeTapeId={activeTapeId}
               onActivateTape={activateTape}
               tapeBuffer={tapeBuffer}
               tapeOp={tapeOp}
               onTapeKey={tapeKey}
+              onBeginMoveTape={beginTapeMove}
               onMoveTape={moveTape}
+              onEndMoveTape={endTapeMove}
+              onBeginTitleTape={beginTapeTitle}
               onTitleTape={titleTape}
+              onEndTitleTape={endTapeTitle}
               onDeleteTape={deleteTape}
+              onJumpTapeSource={jumpTapeSource}
               shapeColor={shapeColor}
               selectedShapeId={selectedShapeId}
               onDrawShape={drawShape}
@@ -2975,15 +4040,39 @@ export default function App(): React.JSX.Element {
               onTextShape={(id, text) => setSession((prev) => updateShape(prev, id, { text }))}
             />
             <ThumbnailRail
+              key={liveDocumentId.current}
               session={session}
               selected={selected}
               currentId={current?.id ?? null}
-              onSelect={select}
+              onSelect={(id, mode) => { select(id, mode); setTouchPagesOpen(false) }}
               onReorder={(ids, before) => apply(movePages(session, ids, before), 'Reordered.')}
             />
           </>
         )}
       </div>
+
+      {findOpen && <BinderFindPanel session={session} query={findQuery} ocr={findOcr}
+        state={findState} searchable={findSearchable} unsearchable={findUnsearchable} imageNeedsOcr={findImageNeedsOcr}
+        activeKey={findSelectedKey} checking={findChecking} invalidated={findInvalidated}
+        selectedFigure={displayedFindHighlight}
+        focusSeq={findFocusSeq} onQuery={changeFindQuery} onOcr={changeFindOcr}
+        tapeId={findTapeId} tapeNotice={findTapeMessage}
+        comparison={currentComparison?.result ?? null} comparisonStale={!!findComparison && !currentComparison}
+        checkedTape={findCheckedTape && session.tapes?.some(t => t.id === findCheckedTape && t.footing) ? findCheckedTape : null}
+        onCompare={(save) => { void compareFindFigure(save) }}
+        onCancelComparison={() => { findValidationSeq.current++; setFindComparison(null); setFindChecking(false) }}
+        onOpenCheckedTape={(id) => {
+          const tape = session.tapes?.find(item => item.id === id)
+          if (tape) { closeFind(); setCurrentId(tape.page); setSelected(new Set([tape.page])); activateTape(id) }
+        }}
+        onTape={(id) => { findValidationSeq.current++; setFindComparison(null); setFindCheckedTape(null)
+          setFindChecking(false); setFindTapeId(id); setFindTapeNotice('') }}
+        onAddFigure={() => void addFindFigure()}
+        onSelect={(hit) => void activateFindHit(hit)} onStep={stepFindHit} onStop={stopFind} onClose={closeFind} />}
+
+      {compareOpen && <ComparePagesWorkspace onClose={() => setCompareOpen(false)} />}
+      {accessibilityOpen && <PdfAccessibilityWorkspace onClose={() => setAccessibilityOpen(false)} />}
+      {documentPropertiesOpen && <DocumentPropertiesWorkspace onClose={() => setDocumentPropertiesOpen(false)} />}
 
       {reviewOpen && (
         <ReviewCenter
@@ -2992,6 +4081,7 @@ export default function App(): React.JSX.Element {
           onTab={setReviewTab}
           onClose={() => setReviewOpen(false)}
           onJump={(pageId) => {
+            cancelFindSelection()
             setCurrentId(pageId)
             setSelected(new Set([pageId]))
             setReviewOpen(false)
@@ -3004,9 +4094,29 @@ export default function App(): React.JSX.Element {
             )
           }}
           onRevert={revertAgentRun}
+          onFollowUpFooting={(id, reason, by) => {
+            const result = followUpFootingException(session, id, reason, by)
+            if ('error' in result) return setStatus(result.error)
+            apply(result.session, 'Footing exception follow-up saved; the finding remains open.')
+          }}
           onResolveHandoff={(id) => apply(resolveHandoffItem(session, id, reviewerInitials), 'Compilation item resolved by reviewer.')}
           filingSections={filingSections(session)}
           reviewerInitials={reviewerInitials}
+          registerError={registerOpenError}
+          onOpenRegister={() => {
+            try {
+              const current = liveRefs.current
+              const plan = parseRegister(exceptionRegister(current.session))
+              setRegisterOpenError('')
+              setRegisterSnapshot({ plan, key: JSON.stringify(plan),
+                revision: current.revision, documentId: current.documentId })
+              setReviewOpen(false)
+            } catch (error) {
+              const reason = error instanceof Error ? error.message : 'Could not prepare the internal register.'
+              setRegisterOpenError(reason)
+              setStatus(reason)
+            }
+          }}
           onRecordFiling={(inputIndex, sectionId, reason, by) => {
             const result = recordReviewerFiling(session, inputIndex, sectionId, reason, by)
             if ('error' in result) return setStatus(result.error)
@@ -3015,29 +4125,67 @@ export default function App(): React.JSX.Element {
         />
       )}
 
+      {registerSnapshot && (
+        <ExceptionRegisterWorkspace
+          plan={registerSnapshot.plan}
+          isCurrent={() => {
+            const current = liveRefs.current
+            if (current.documentId !== registerSnapshot.documentId ||
+                current.revision !== registerSnapshot.revision) return false
+            try { return JSON.stringify(exceptionRegister(current.session)) === registerSnapshot.key }
+            catch { return false }
+          }}
+          onClose={() => {
+            const sameDocument = liveRefs.current.documentId === registerSnapshot.documentId
+            setRegisterSnapshot(null)
+            if (sameDocument) setReviewOpen(true)
+          }}
+          onSaved={(output, warning) => {
+            setStatus(`Internal exception workbook saved to ${output}.${warning ? ` ${warning}` : ''}`)
+            setRegisterSnapshot(null)
+            if (liveRefs.current.documentId === registerSnapshot.documentId) setReviewOpen(true)
+          }}
+        />
+      )}
+
       {sendPreflightOpen && (
         <SendOutPreflight
           snapshot={review}
           confirmAnyway={sendAnywayArmed}
+          indexPreview={activeIndexPreview}
+          indexBusy={indexPreviewBusy}
+          indexError={indexPlanState?.error ?? indexPreviewError}
+          includeIndex={indexIncluded && !!activeIndexPreview}
+          recipientPreview={recipientPreviewSource}
+          onPreviewIndex={() => { void previewBookmarkIndex() }}
+          onIncludeIndex={(included) => setIndexIncluded(included && !!activeIndexPreview)}
           onArmAnyway={() => {
             if (!sendAnywayArmed) return setSendAnywayArmed(true)
+            const choice = indexIncluded && activeIndexPreview
+              ? { key: indexPlanKey, previewId: activeIndexPreview.preview_id } : undefined
             setSendPreflightOpen(false)
             setSendAnywayArmed(false)
-            void writeCopyToSendOut()
+            clearIndexChoice()
+            void writeCopyToSendOut(choice)
           }}
           onReview={() => {
             setSendPreflightOpen(false)
             setSendAnywayArmed(false)
+            clearIndexChoice()
             setReviewTab('attention')
             setReviewOpen(true)
           }}
           onContinue={() => {
+            const choice = indexIncluded && activeIndexPreview
+              ? { key: indexPlanKey, previewId: activeIndexPreview.preview_id } : undefined
             setSendPreflightOpen(false)
-            void writeCopyToSendOut()
+            clearIndexChoice()
+            void writeCopyToSendOut(choice)
           }}
           onClose={() => {
             setSendPreflightOpen(false)
             setSendAnywayArmed(false)
+            clearIndexChoice()
           }}
         />
       )}
@@ -3104,12 +4252,32 @@ export default function App(): React.JSX.Element {
 
       {activeTape && keypadOpen && (
         <Keypad
+          key={liveDocumentId.current + '/' + activeTape.id}
+          revision={liveRevision.current}
           tape={activeTape}
+          session={session}
           buffer={tapeBuffer}
           pendingOp={tapeOp}
           onKey={tapeKey}
+          onMemory={calculatorMemoryAction}
+          onGrandTotal={openGrandTotal}
           onEditEntry={editTapeEntry}
           onRemoveEntry={removeTapeLine}
+          onPickSource={pickTapeSource}
+          onJumpSource={jumpTapeSource}
+          sourceShowing={!!displayedSourceHighlight}
+          onBackToTape={() => {
+            // A second verification request can still be in flight after a
+            // quick tap. Back wins over every earlier source jump.
+            cancelFindSelection()
+            sourceJumpRequest.current += 1
+            setSourceHighlight(null)
+            setCurrentId(activeTape.page)
+            setSelected(new Set([activeTape.page]))
+            setBackToTapeSeq((number) => number + 1)
+            setStatus(`Returned to tape on page ${session.pages.findIndex((page) => page.id === activeTape.page) + 1}.`)
+          }}
+          onCompareStated={compareStatedTotal}
           onClose={() => {
             setKeypadOpen(false)
             setActiveTapeId(null)
@@ -3154,14 +4322,14 @@ export default function App(): React.JSX.Element {
             <>
               {' '}·{' '}
               <button
-                className={`review-count link${review.active.length || review.handoffPending.length ? ' has-open' : ''}`}
+                className={`review-count link${openReviewCount ? ' has-open' : ''}`}
                 onClick={() => {
                   setReviewTab('attention')
                   setReviewOpen(true)
                 }}
                 title="Open the Review Center: exceptions, coverage, and agent work"
               >
-                Review · {review.active.length + review.handoffPending.length} open
+                Review · {openReviewCount} open
               </button>
             </>
           ) : null}
@@ -3218,6 +4386,13 @@ export default function App(): React.JSX.Element {
           ⌫ delete · {MOD}Z undo
         </span>
       </footer>
+      {editCopyOpen && <EditCopyWorkspace onClose={() => setEditCopyOpen(false)} />}
+      {formCopyOpen && <FormCopyWorkspace onClose={() => setFormCopyOpen(false)} />}
+      {extractOpen && (extractMode === 'redact'
+        ? <RedactionCopyWorkspace onClose={() => setExtractOpen(false)} />
+        : <ExtractPagesWorkspace initialMode={extractMode} onClose={() => setExtractOpen(false)} />)}
+      {grandTotalOpen && <TapeGrandTotal session={session} unplacedBuffer={activeTape ? tapeBuffer : ''}
+        onClose={() => setGrandTotalOpen(false)} />}
     </div>
   )
 }

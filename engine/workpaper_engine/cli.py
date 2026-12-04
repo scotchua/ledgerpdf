@@ -26,6 +26,8 @@ import traceback
 
 import pikepdf
 
+from .graphic_stamps import canonicalize_stamp, normalized_asset
+
 from . import __version__, session_store
 from .binder import export_binder
 from .probe import probe_pdf
@@ -48,10 +50,101 @@ def handle(command: dict) -> dict:
     cmd = command.get("cmd")
     if cmd == "ping":
         return {"ok": True, "engine": "workpaper_engine", "version": __version__}
+    if cmd == "canonicalize_stamp":
+        return {"ok": True, "asset": canonicalize_stamp(command)}
+    if cmd == "verify_stamp_asset":
+        return {"ok": True, "asset": normalized_asset(command.get("asset"))}
     if cmd == "probe":
         return {"ok": True, "probe": probe_pdf(command["path"])}
     if cmd == "text":
         return {"ok": True, "text": extract_text(command)}
+    if cmd == "extract_info":
+        from .extract_pages import extract_info
+        return {"ok": True, "result": extract_info(command)}
+    if cmd == "searchable_copy_info":
+        from .searchable_copy import searchable_copy_info
+        return {"ok": True, "result": searchable_copy_info(command)}
+    if cmd == "document_properties_info":
+        from .document_properties_copy import document_properties_info
+        return {"ok": True, "result": document_properties_info(command)}
+    if cmd == "document_properties_preview":
+        from .document_properties_copy import document_properties_preview
+        return {"ok": True, "result": document_properties_preview(command)}
+    if cmd == "document_properties_apply":
+        from .document_properties_copy import document_properties_apply
+        return {"ok": True, "result": document_properties_apply(command)}
+    if cmd in ("redaction_copy_info", "redaction_copy_preview", "redaction_copy_apply"):
+        from .redaction_copy import redaction_copy
+        return {"ok": True, "result": redaction_copy(command, cmd.removeprefix("redaction_copy_"))}
+    if cmd in ("redaction_batch_preview", "redaction_batch_apply"):
+        from .redaction_copy import redaction_batch
+        return {"ok": True, "result": redaction_batch(command, cmd.removeprefix("redaction_batch_"))}
+    if cmd == "searchable_copy_preview":
+        from .searchable_copy import searchable_copy_preview
+        return {"ok": True, "result": searchable_copy_preview(command)}
+    if cmd == "searchable_copy_apply":
+        from .searchable_copy import searchable_copy_apply
+        return {"ok": True, "result": searchable_copy_apply(command)}
+    if cmd in ("crop_page_info", "crop_page_preview", "crop_page_apply"):
+        from .crop_page import crop_page
+        return {"ok": True, "result": crop_page(command, cmd.removeprefix("crop_page_"))}
+    if cmd in ("extract_preview", "extract_apply"):
+        from .extract_pages import extract_selection
+        return {"ok": True, "result": extract_selection(command, apply=cmd == "extract_apply")}
+    if cmd == "edit_copy_targets":
+        from .edit_copy import edit_copy_targets
+        return {"ok": True, "result": edit_copy_targets(command)}
+    if cmd == "edit_copy_preview":
+        from .edit_copy import edit_copy_preview
+        return {"ok": True, "result": edit_copy_preview(command)}
+    if cmd == "edit_copy_apply":
+        from .edit_copy import edit_copy_apply
+        return {"ok": True, "result": edit_copy_apply(command)}
+    if cmd == "edit_copy_restore":
+        from .edit_copy_restore import restore_edit_copy
+        return {"ok": True, "result": restore_edit_copy(command)}
+    if cmd == "exception_register_preview":
+        from .exception_register import exception_register_preview
+        return {"ok": True, "result": exception_register_preview(command)}
+    if cmd == "exception_register_workbook":
+        from .exception_register import exception_register_workbook
+        return {"ok": True, "result": exception_register_workbook(command)}
+    if cmd == "form_fields":
+        from .form_copy import form_fields
+        return {"ok": True, "result": form_fields(command)}
+    if cmd == "form_fill_preview":
+        from .form_copy import form_fill_preview
+        return {"ok": True, "result": form_fill_preview(command)}
+    if cmd == "form_fill_apply":
+        from .form_copy import form_fill_apply
+        return {"ok": True, "result": form_fill_apply(command)}
+    if cmd == "form_batch_preview":
+        from .form_copy import form_batch_preview
+        return {"ok": True, "result": form_batch_preview(command)}
+    if cmd == "form_batch_apply":
+        from .form_copy import form_batch_apply
+        return {"ok": True, "result": form_batch_apply(command)}
+    if cmd == "compare_pdf_info":
+        from .compare_pages import compare_pdf_info
+        return {"ok": True, "result": compare_pdf_info(command)}
+    if cmd == "compare_pdf_pages":
+        from .compare_pages import compare_pdf_pages
+        return {"ok": True, "result": compare_pdf_pages(command)}
+    if cmd == "compare_pdf_range":
+        from .compare_pages import compare_pdf_range
+        return {"ok": True, "result": compare_pdf_range(command)}
+    if cmd == "inspect_pdf_accessibility":
+        from .accessibility_inspection import inspect_pdf_accessibility
+        return {"ok": True, "result": inspect_pdf_accessibility(command)}
+    if cmd == "image_copy_targets":
+        from .image_copy import image_copy_targets
+        return {"ok": True, "result": image_copy_targets(command)}
+    if cmd == "image_copy_preview":
+        from .image_copy import image_copy_preview
+        return {"ok": True, "result": image_copy_preview(command)}
+    if cmd == "image_copy_apply":
+        from .image_copy import image_copy_apply
+        return {"ok": True, "result": image_copy_apply(command)}
     if cmd == "cells":
         # A spreadsheet as DATA. The rendered page loses which column a figure
         # sits in, which on a trial balance is the whole meaning.
@@ -61,6 +154,12 @@ def handle(command: dict) -> dict:
         # spreadsheet by displaying exactly the pages that will be exported,
         # rather than a separate preview that could drift from the binder.
         return {"ok": True, "pdf_base64": materialize_source(command["path"])}
+    if cmd == "bookmark_index_preview":
+        from .bookmark_index import bookmark_index_preview
+        return {"ok": True, "result": bookmark_index_preview(command)}
+    if cmd == "recipient_page_preview":
+        from .recipient_page_preview import recipient_page_preview
+        return {"ok": True, "result": recipient_page_preview(command)}
     if cmd == "export":
         return {"ok": True, "result": export_binder(command["binder"])}
     if cmd == "open_binder":
@@ -123,15 +222,38 @@ def main() -> int:
     # context managers in binder.py and session_store.py clean up.
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    command: dict | None = None
     try:
         command = _read_command()
         result = handle(command)
     except Exception as exc:  # noqa: BLE001 — protocol boundary
-        result = {
-            "ok": False,
-            "error": f"{type(exc).__name__}: {exc}",
-            "trace": traceback.format_exc(limit=8),
-        }
+        if isinstance(command, dict) and command.get("cmd") == "inspect_pdf_accessibility":
+            # Paths and parser diagnostics can contain document text. This
+            # inspection has a deliberately scalar-only public boundary.
+            from .accessibility_inspection import AccessibilitySourceChanged
+            result = {"ok": False, "error": (
+                "ACCESSIBILITY_SOURCE_CHANGED" if isinstance(exc, AccessibilitySourceChanged)
+                else "ACCESSIBILITY_OPERATION_REFUSED")}
+        elif isinstance(command, dict) and command.get("cmd") == "recipient_page_preview":
+            # Source paths and parser diagnostics can contain client text. The
+            # preview operation reports only its fixed refusal messages, never
+            # the exception type, a traceback or any other detail.
+            result = {"ok": False,
+                      "error": str(exc) if getattr(exc, "recipient_preview_public", False) is True
+                      else "RECIPIENT_PREVIEW_EXPORT_FAILED: The recipient PDF could not be prepared."}
+        elif isinstance(command, dict) and command.get("cmd") in {
+            "document_properties_info", "document_properties_preview", "document_properties_apply"
+        }:
+            from .document_properties_copy import DocumentPropertiesRefusal
+            result = {"ok": False,
+                      "error": str(exc) if isinstance(exc, DocumentPropertiesRefusal)
+                      else "DOC_PROPERTIES_OPERATION_REFUSED: The PDF could not be inspected or copied."}
+        else:
+            result = {
+                "ok": False,
+                "error": f"{type(exc).__name__}: {exc}",
+                "trace": traceback.format_exc(limit=8),
+            }
     _write_result(result)
     return 0 if result.get("ok") else 1
 

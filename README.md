@@ -25,13 +25,58 @@ tapes that show their addends, and link a figure to the page that supports it.
   macOS Preview. Every mark's position is pixel-verified against two independent
   render engines.
 - **Bookmarks that follow their pages.** Reorder anything; the outline moves with
-  it. Drag a bookmark and its whole section of pages moves.
+  it. Drag a bookmark and its whole section of pages moves. A recipient copy can
+  include a printable index with a link from each entry to its binder page.
 - **Real inputs.** PDFs, `.xlsx`/`.xlsm`/`.csv`, `.md`/`.docx`, and images. A
   spreadsheet becomes pages whose cells are real text, so a figure off a trial
   balance can be read exactly — not OCR'd, not guessed.
-- **Whole-cent arithmetic.** Calculator tapes never touch floating point, and
-  anything ambiguous is refused rather than assumed. A figure guessed wrong
-  agrees confidently, which is worse than no figure at all.
+- **Calculator tapes and memory.** Tapes round each running result to cents.
+  Store a typed amount or the displayed total in binder memory, switch tapes,
+  and recall it when you need it. The register keeps exact integer cents.
+- **Find a figure in the binder.** Press Cmd+F on Mac, Ctrl+F on Windows or
+  Linux, or tap **Find**. Search for an amount or a phrase on one printed row.
+  Select a result to highlight its exact position. Turn on OCR to include
+  scanned PDFs and imported receipt photos. Search works with agent access turned off.
+  To add a printed PDF amount to an existing tape, select its search result,
+  choose **Destination tape**, then **Add to tape**. LedgerPDF verifies the
+  selected occurrence against the current page and carries its PDF-native sign and
+  source link onto the new line. Inspect the original page before adding: the
+  amount comes from the PDF's character map, while a rendered-ink check confirms
+  that its text object paints. This does not independently decode visible digits.
+  Linking is limited to unambiguous, top-level native PDF figures. Overlapping
+  text, markings, forms and scans may be refused; OCR results can help locate a
+  page but cannot substantiate a linked tape line, and OCR correctness is never
+  guaranteed. A tape with a recorded comparison keeps its original entries.
+- **Edit a copy.** Choose a saved PDF, select a printed text run or a single
+  image by its position, and preview the change before saving a new PDF.
+  Eligible regular, bold, italic and bold italic embedded text can be replaced with the corresponding bundled Bitstream Vera Sans face.
+  You choose the font and compare the printed result before saving.
+  Replacing one use of an image preserves other uses of that image.
+  The open binder and source file stay intact. When the changed page supports
+  a tape, the edited binder flags its source links for review and keeps its
+  outstanding exceptions open.
+- **Compare PDF pages.** Choose the earlier and later PDF and a physical page
+  from each. Inspect added and removed text lines alongside both rendered
+  pages and a visual difference image. You can match different page numbers
+  when an insertion moved a schedule. Comparison leaves both files intact.
+- **Follow paired references.** Select a numbered or lettered connector to
+  jump to its partner on the lead sheet or supporting schedule. The pair
+  stays linked when the marks move and when pages are reordered.
+- **Extract selected pages.** Enter physical pages in the order you want, such
+  as `5, 2-3`. Review their original page labels and any omitted links or
+  bookmarks before saving a new PDF.
+- **Crop a page.** Trim any edge of a page by a measured number of PDF points.
+  Preview the visible area before saving a separate PDF. Content outside the
+  crop remains in the file.
+- **Make a scan searchable.** Choose a scanned page, review the words an
+  on-device reader recognized, then save a separate PDF. The page image
+  stays intact. LedgerPDF labels the searchable words as OCR estimates.
+- **Redact a PDF copy.** Draw up to 64 rectangles across the physical pages
+  of a saved PDF. Inspect each affected page before saving a separate file
+  with the selected areas permanently blacked out. Every page becomes a
+  144 dpi image. Other occurrences of the same information stay visible.
+- **Fill a PDF form.** Enter text or check boxes across several pages of a
+  saved form. Review the changes together and save one new interactive PDF.
 - **Agents work in the same binder.** Not a chat box bolted onto a GUI — an MCP
   server exposing the same model the UI drives, so an agent reads pages, finds a
   figure by name, and marks the binder you have open. Everything it does is

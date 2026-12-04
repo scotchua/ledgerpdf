@@ -1,4 +1,4 @@
-import { access, mkdir, readdir, readFile, rm } from 'node:fs/promises'
+import { access, mkdir, readdir, readFile, realpath, rm } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import path from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
@@ -14,12 +14,26 @@ const packageJson = require('../package.json')
 
 const appDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const arch = process.arch === 'arm64' ? 'arm64' : process.arch
-const packagedRoot =
+const builtRoot =
   process.platform === 'darwin'
     ? path.join(appDir, 'release', `mac-${arch}`, 'LedgerPDF.app')
     : process.platform === 'linux'
       ? path.join(appDir, 'release', `linux${arch === 'x64' ? '' : `-${arch}`}-unpacked`)
       : path.join(appDir, 'release', 'win-unpacked')
+const args = process.argv.slice(2)
+const inspectOnly = args.length === 1 && args[0] === '--inspect-only'
+const backgroundCopy = process.platform === 'darwin' && args.length === 2 && args[0] === '--background-copy'
+if (args.length && !inspectOnly && !backgroundCopy) throw new Error('Unknown package verification arguments')
+const packagedRoot = backgroundCopy ? await realpath(args[1]) : builtRoot
+if (backgroundCopy) {
+  const privateBundle = /^\/private\/tmp\/wpt-electron-background-[^/]+\/dist\/LedgerPDF\.app$/
+  if (!privateBundle.test(packagedRoot) || packagedRoot === await realpath(builtRoot)) {
+    throw new Error('Invalid background-only package location')
+  }
+  const plist = path.join(packagedRoot, 'Contents', 'Info.plist')
+  const flag = spawnSync('/usr/bin/plutil', ['-extract', 'LSBackgroundOnly', 'raw', '-expect', 'bool', plist], { encoding: 'utf8' })
+  if (flag.status !== 0 || flag.stdout.trim() !== 'true') throw new Error('Package is not background-only')
+}
 const executable =
   process.platform === 'darwin'
     ? path.join(packagedRoot, 'Contents', 'MacOS', 'LedgerPDF')
@@ -28,6 +42,9 @@ const resources =
   process.platform === 'darwin'
     ? path.join(packagedRoot, 'Contents', 'Resources')
     : path.join(packagedRoot, 'resources')
+if (backgroundCopy && (await realpath(executable) !== executable || await realpath(resources) !== resources)) {
+  throw new Error('The background executable or resources resolve outside their expected location')
+}
 const fixture = path.resolve(appDir, '..', 'spike', 'fixtures', 'fixture_a.pdf')
 const uiFixtures = [
   fixture,
@@ -38,11 +55,9 @@ const uiFixtures = [
 const screenshot = path.join(appDir, 'build', 'package-smoke.png')
 const exported = path.join(appDir, 'build', 'package-smoke-binder.pdf')
 const smokeReport = path.join(appDir, 'build', 'package-smoke.txt')
-const smokeUserData = path.join(appDir, 'build', 'userdata-package')
-const PACKAGE_ACCESS = isolatedAgentAccess(
-  path.resolve(appDir, '..', 'spike', 'out', 'agent-profile-package'),
-  [path.resolve(appDir, '..', 'spike')]
-)
+const smokeUserData = backgroundCopy
+  ? path.join(path.dirname(path.dirname(packagedRoot)), 'userdata-package')
+  : path.join(appDir, 'build', 'userdata-package')
 
 await access(executable, constants.X_OK)
 
@@ -146,6 +161,16 @@ if (process.platform === 'darwin') {
     }
   }
 }
+
+if (inspectOnly) {
+  console.log('Packaged binary, resources, licenses and configuration verified')
+  process.exit(0)
+}
+
+const PACKAGE_ACCESS = isolatedAgentAccess(
+  path.resolve(appDir, '..', 'spike', 'out', 'agent-profile-package'),
+  [path.resolve(appDir, '..', 'spike')]
+)
 
 function runPackaged(args, env = {}) {
   return new Promise((resolve, reject) => {
@@ -332,6 +357,7 @@ console.log(
   // a destination in app/build/ is refused — which is correct, and cost a failed
   // run to notice. The binder therefore lands beside the fixtures it came from.
   const mcpBinder = path.resolve(appDir, '..', 'spike', 'out', 'package-mcp-binder.pdf')
+  await mkdir(path.dirname(mcpBinder), { recursive: true })
   await rm(mcpBinder, { force: true })
 
   const client = new Client({ name: 'verify-package', version: '1.0.0' })
@@ -362,10 +388,23 @@ console.log(
     throw new Error(`Packaged MCP could not reach the frozen engine: ${added.text}`)
   }
 
+  const pageId = (await mcp('binder_status')).text.match(/\bpg_\d+\b/)?.[0]
+  const imported = await mcp('binder_import_graphic_stamp', {
+    path: path.join(path.dirname(fixture), 'screenshot.png'), label: 'QA', meaning: 'Package check'
+  })
+  if (!pageId || imported.isError) throw new Error(`Packaged graphic import failed: ${imported.text}`)
+  const placed = await mcp('binder_place_graphic_stamp', { pageId, label: 'QA', nx: .2, ny: .3, size: 32 })
+  if (placed.isError) throw new Error(`Packaged graphic placement failed: ${placed.text}`)
   const saved = await mcp('binder_save', { path: mcpBinder })
   const mcpBytes = await readFile(mcpBinder).catch(() => Buffer.alloc(0))
   if (saved.isError || mcpBytes.length < 1_000 || !mcpBytes.subarray(0, 5).equals(Buffer.from('%PDF-'))) {
     throw new Error(`Packaged MCP did not write a binder: ${saved.text}`)
+  }
+
+  const reopened = await mcp('binder_open', { path: mcpBinder })
+  const graphics = await mcp('binder_graphic_stamps')
+  if (reopened.isError || graphics.isError || !/QA\s+Package check[^\n]*×1/.test(graphics.text)) {
+    throw new Error(`Packaged graphic did not survive editable reopen: ${reopened.text} ${graphics.text}`)
   }
 
   // The §7216 posture has to hold in this mode too. Asserted on "Added 0",

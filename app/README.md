@@ -42,6 +42,16 @@ npm run verify     # typecheck + model verification + GUI smoke test
 | `smoke` | drives the **actual Electron app** headlessly: imports two PDFs, a receipt photo and a two-sheet workbook → renders → places marks incl. a custom stamp → exports through IPC + engine → asserts page count, nested/retargeted bookmarks, mark coordinates in pdfium, `qpdf --check`, and snapshots the window to a PNG |
 | `verify:package` | reads every Electron fuse from the packaged binary, launches the packaged main process, pings its frozen engine, checks required PDF.js assets in ASAR, confirms the renderer loaded from `ledgerpdf://app`, renders a synthetic PDF, and captures the native window — **asserting the binder that loaded is the expected 3 pages from 1 source, and that a real export completed through the frozen sidecar**, because a failed import or export still paints a window, still screenshots, and still exits 0 |
 
+For a local ad-hoc macOS package, run
+`engine/.venv/bin/python spike/check_background_verification.py --packaged`
+from the repository root to run the packaged UI and agent verification in the
+background. The helper inspects the built app, verifies its signature, then
+creates a private background-only copy with a separate bundle identifier.
+It checks the copy's contents, monitors macOS focus and window events during
+the tests, and compares both bundles again afterward. Add `--prepare-only`
+to check the copy without launching it. This uses the macOS test environment
+with PyObjC installed.
+
 All suites use synthetic fixtures only — **never client documents**.
 
 ## Package it
@@ -271,8 +281,10 @@ non-negotiable:
   end with "a machine reading of a picture, not the document's own text", and
   nothing is ever presented as the document's own text layer. Words below 40%
   confidence are dropped rather than shown as figures.
-- **A page that HAS text is never OCR'd.** Embedded text is exact; OCR of the
-  same page is slower and worse.
+- **A page that HAS text is never OCR'd by ordinary read/search.** Its text
+  layer can still include invisible or covered words, so extracted text alone
+  does not establish what was printed. OCR is a machine guess, not a guarantee
+  that a scanned figure was read correctly.
 
 Coordinates come back in the same normalized display space as everything else,
 so a figure read off a scan can be ticked where it sits.
@@ -442,6 +454,42 @@ otherwise the finding dies in a chat log.
 Notes carry attribution like every other agent artifact, so the exported
 annotation reads `ABC (AI)`.
 
+## Print a workpaper index for the recipient
+
+When preparing a flattened recipient copy, select **Printable workpaper index**
+and review the entries before saving. The appendix prints your bookmark titles,
+page labels and physical page numbers. Recipients can click an entry or use its
+page number on paper. The appendix follows the original pages, so existing page
+references stay valid. Review the list for titles you intend to share.
+
+Changing the binder or the bookmark page-count option requires a fresh preview.
+LedgerPDF identifies any character its bundled print font cannot reproduce.
+Agents can call `binder_bookmark_index_preview` and pass the returned
+`preview_id` as `bookmarkIndexPreviewId` to `binder_export` with `flatten: true`.
+
+Agents can also look at one recipient page before exporting. The read-only
+`binder_recipient_page_preview` tool renders physical page `page` of the
+flattened copy through the same exporter and returns one PNG plus its page
+numbers. Pass the same `includeVariance`, `pageCounts` and
+`bookmarkIndexPreviewId` choices you would give `binder_export`; index pages
+appear after the binder pages and only with a current index preview. `maxEdge`
+sets the longer image side (256 to 1600, default 1200). The picture can show
+client data, so it follows the same approved-folder rules as other reads, and
+nothing is written or recorded.
+
+Direct engine callers of `recipient_page_preview` must now bind every source that
+contributes a page to its raw-byte SHA-256. Run the `probe` command on each
+source and keep its `fingerprint` under that source's id in the plan's
+`source_fingerprints`, as binder import and open already do. The preview never
+computes a digest from the current path, so a plan that carries only paths is
+refused with `RECIPIENT_PREVIEW_SOURCE_IDENTITY_REQUIRED` before any export,
+and a malformed digest is refused as `INVALID_BINDER`. A source whose bytes no
+longer match is refused as `SOURCE_CHANGED`, and a byte-identical replacement is
+accepted. Export that same bound plan afterwards: its `source_fingerprints` are
+what make the exporter refuse a source replaced between the preview and the
+export. The MCP tool and the desktop app already supply these, so they are
+unchanged. Ordinary export of a plan without fingerprints behaves as before.
+
 ## Bookmarks move sections, not just labels
 
 Dragging a bookmark in the panel moves **the pages it owns**, as one block, in
@@ -610,7 +658,12 @@ page".
 navigates (and the page number is editable — type to jump). The `Move ↑` /
 `Move ↓` toolbar buttons reorder the selected page and deliberately leave you on
 it; they disable at the ends of the binder rather than silently doing nothing.
-The thumbnail rail scrolls to keep the current page visible.
+The thumbnail rail draws the pages near the visible part of the list. Jumping
+to page 500 goes directly to its thumbnail. A long binder keeps its physical
+page order, logical labels, selection and review marks as you scroll. Focus
+the rail to navigate with the arrow keys, Home, End, Page Up or Page Down.
+Choose **Move to…** to place the selected pages at a physical position in
+one step. **Use last position** moves them together to the end.
 
 ## Default folder for file dialogs
 
@@ -668,6 +721,12 @@ through the venv Python, which is how a Windows-only export bug survived every
 check the project had.
 
 ## Review marks (Phase 2)
+
+Use **Ruler** above the page to follow a printed row as you scroll through a
+table. Drag its handle or move it with the arrow keys. Choose **Pin row** to
+keep the guide on that row while you check another page. **Go to pinned row**
+returns to it after scrolling, page reordering or rotation. **Unpin** releases
+the row. The guide is a temporary viewing aid and stays out of saved PDFs.
 
 Arm a tool in the toolbar palette, then click the page. Marks are dragged to
 move, `+`/`−` to resize, `⌫` to delete, and every change is undoable. Your
@@ -791,6 +850,19 @@ than leaving those pages pointing at something that no longer exists.
 
 ## Review Center
 
+Choose **Preview internal workbook…** to review the saved footing findings and
+their follow-ups before writing a separate Excel workbook. Each finding and
+response carries the same exception ID. The workbook distinguishes a current
+physical page from a former page and keeps the finding open after review,
+follow-up or page removal. A saved blank page label has its own label state.
+Reviewer names and follow-up text are included, so the workbook is for the
+engagement team. The recipient PDF workflow stays separate.
+
+Agents can preview the same rows with `binder_exception_register_preview`.
+For a standalone session, pass its `previewId` and a new approved `.xlsx`
+path to `binder_export_exception_register`. The workbook stores findings as
+literal text and opens in spreadsheet readers without macros.
+
 The status bar always names how many pages have open review work. Clicking it
 opens one reviewer pass with three views, all derived from the saved session:
 
@@ -804,6 +876,20 @@ opens one reviewer pass with three views, all derived from the saved session:
 The desktop view, `binder_review_queue`, generated cover summary, and send-out
 preflight all call the same pure `reviewSnapshot()`. This is the important part:
 four review surfaces cannot quietly develop four definitions of "open."
+
+Removing a page retains each open footing exception and its follow-up history.
+The Review center shows the former physical page number and label. Follow-up
+continues under the same exception ID, including after save and reopen. A page
+that later occupies the same position gets its own identity. Keep at least one
+page in the binder so the open findings can be saved in the PDF. A binder with
+removed-page findings requires a LedgerPDF reader that supports format 11.
+An already saved binder from an older release can only show the findings it
+still contains.
+
+The agent's working summary includes historical findings. A newly generated
+cover gives the count of these open exceptions and leaves their financial
+details and journal entries in the editable binder. Refresh an existing cover
+after removing pages if you plan to send it.
 
 ## Drawn annotations
 
@@ -869,8 +955,59 @@ so nothing is embedded — same rule as the lettered stamps.
 
 ## Calculator tape (Phase 3)
 
+To foot a tape against the original PDF, open the tape, choose **Choose stated
+figure…**, and select the printed amount by page and row. **Foot tape** records
+the signed amount and its exact source. Typing over the selected amount
+switches to manual entry. On a checked tape, **View stated source** takes you
+back to the printed figure. **Back to tape** returns to the calculation.
+The agent can provide the same evidence through `binder_foot.statedSource`
+using an occurrence returned by `binder_find`. When numeric variance is
+included, the exported tape has a separate clickable stated-total row.
+
+You can also start from **Find in binder** on desktop or touch. Select the
+exact printed amount, choose an editable destination tape, then choose
+**Compare tape to this figure…**. Check the page and row when an amount appears
+twice. The preview shows the signed tape total, printed amount and difference.
+Expand **Inspect tape lines** to see which figures have a verified PDF source
+and which were keyed manually.
+
+**Save comparison** checks the linked figures again and records the result.
+Even a single linked line can be checked against a different printed figure.
+A difference stays open in the Review Center when you mark its page reviewed.
+Use **Open checked tape** to revisit either figure. If someone edits the binder
+while the comparison is open, preview the updated figures before saving.
+
 `Tape` in the palette (or `C`), then click the page. A **10 Key panel** opens
 beside it with the tape's lines and a keypad.
+
+**Binder memory** is shared by the tapes in one working binder. **M+** adds
+the typed amount to memory and **M−** subtracts it. With an empty input, both
+use the tape's displayed total. **MR** puts the saved amount into an editable
+input and keeps the pending operator. Press an operator or Enter to commit
+the figure. **MC** clears the register. The display distinguishes an empty
+register from a stored zero. A footed tape can supply its total to memory.
+
+Agents can use `binder_calculator_memory` to read or change the same register.
+For a change, supply the exact decimal from the last read as `expected`
+(`null` for empty). Whole-cent arithmetic preserves the sign and rejects
+excess precision. The keypad explains when a very large saved amount exceeds
+the precision of a tape entry.
+
+A working binder with stored memory uses format 10, including when the
+register contains zero. Clear the register and save to use format 8 again
+for a text-only binder or format 9 for a binder with graphic stamps.
+Flattened recipient PDFs omit calculator memory.
+
+Choose **Grand total** on the 10-key calculator to sum up to 100 placed tapes.
+Select each tape you want to include. The result lists its contribution,
+physical page, binder page label and any saved open findings. The current
+difference compares today's tape result to its recorded footing target. An
+earlier finding stays visible even if the tape moves or the difference becomes
+zero. Amounts still in the keypad input are outside the selection.
+
+Agents can use `binder_tape_grand_total` with the stable tape IDs in the order
+they want to inspect. The decimal string preserves the signed total in cents.
+This calculation reads the binder without adding a journal entry.
 
 The tape is an adding-machine grid, the format a preparer recognises:
 
@@ -1077,7 +1214,7 @@ it correctly — this second, older copy further down the file was missed. Worth
 a look whenever the MCP surface changes: there is more than one place here that
 describes it.)
 
-Tools — all 38: `probe_pdf` · `binder_new` / `binder_open` / `binder_save` /
+Workpaper tools include `probe_pdf` · `binder_new` / `binder_open` / `binder_save` /
 `binder_status` · `binder_add_pdfs` / `binder_add_folder` · `binder_move_pages`
 / `binder_rotate_pages` / `binder_delete_pages` · `binder_bookmarks` /
 `binder_add_bookmark` / `binder_add_section` / `binder_rename_bookmark` ·
@@ -1087,10 +1224,199 @@ Tools — all 38: `probe_pdf` · `binder_new` / `binder_open` / `binder_save` /
 `binder_tie` · `binder_set_status` / `binder_review_queue` · `binder_read_page`
 / `binder_read_cells` / `binder_find` · `binder_current_page` ·
 `binder_history` / `binder_revert_run` · `binder_inventory` / `binder_summary`
-/ `binder_add_cover` · `binder_place_connector` / `binder_legend` ·
+/ `binder_add_cover` · `binder_place_connector` / `binder_connector_peer` / `binder_legend` ·
 `binder_export`.
 
-Page ids (`pg_*`) are permanent and are how every tool refers to pages, so an
+Place two matching numbered or lettered connectors, then select either mark
+and choose **Follow connector**. LedgerPDF centers its partner and offers a
+return to the first mark, including when both figures are on the same page.
+Editable and flattened PDFs include links to the partner's current position.
+An older connector with only a recorded page destination opens that page.
+An unpaired mark has no figure destination. Agents can inspect the pair with
+`binder_connector_peer` and the mark ID from `binder_annotations`. The lookup
+reports the current physical page, logical label and coordinates for an
+exact pair and leaves the reviewer's reading position alone.
+
+An agent can append a search result to an existing editable tape using
+`binder_append_found_figure`. Supply the tape and page IDs, the occurrence ID
+from `binder_find`, the expected PDF-native amount and, for a repeated amount,
+enough row context to distinguish the intended figure. The operation verifies
+the current PDF's source hash and per-glyph rendered contribution again. Only
+an unambiguous, top-level native word with a complete PDF-native amount can be
+linked. Inspect the original page before adding it: the value and sign come
+from the PDF's character mapping, not an independent visual reading of its
+digits. Hidden, faint, covered or marked text is refused; overlapping text,
+patterned backgrounds, forms and scans may also be refused conservatively.
+OCR hits remain read-only and their correctness is not guaranteed. A checked
+tape or one with 1,000 lines cannot accept another figure. Adding a line to an
+existing tape is recorded with its source tuple in the agent journal as an
+in-place change. Run reversal does not remove that line.
+
+**Edit a copy** is also available in the desktop and touch interfaces. Choose a
+saved PDF, then use its page, printed row and highlighted bounds to identify the
+exact text. Choose **Replace text** to change it or **Remove text run** to
+delete that occurrence from the page. Preview shows the affected area before
+and after the change. The original text remains in the new file's edit history.
+To remove the underlying text in a selected area, use **Redact a PDF copy**.
+For a PDF with an embedded subset font, enable the optional font-substitution
+choice to see eligible text runs. Select a run and confirm **Bitstream Vera Sans**
+for regular text, **Bitstream Vera Sans Bold** for bold, **Bitstream Vera Sans Oblique** for italic, or **Bitstream Vera Sans Bold Oblique** for bold italic
+to preview the same occurrence in the bundled font. Compare the letter shapes,
+weight, spacing and fit in the two images before saving. The replacement uses
+an embedded font so readers can display it offline. This supports horizontal
+text with a verified font face and verified glyphs. The agent uses the same explicit
+`fontStrategy: "substitute-vera"` for discovery, preview and apply.
+
+Saving creates a new file. Scanned text, signed or tagged
+PDFs, forms and unsupported fonts or text layouts are outside this first version.
+The agent can use `edit_copy_targets`, `edit_copy_preview`, `edit_copy_apply`
+and `edit_copy_restore`. For removal, send `operation: "remove"` and omit
+`replacement` in both preview and apply. Creating files requires standalone folder access.
+Restoring requires the exact PDF the selected copy was edited from and a new
+destination. These files use restrictive permissions on POSIX systems.
+
+In **Edit a copy**, choose **Image** to replace one occurrence of a page image.
+Select the occurrence on the page, choose an opaque 8-bit RGB PNG with the same
+proportions, and check the before and after previews. Saving creates a separate
+PDF. Other occurrences keep their original image. Masks, transparency, optional
+layers, and images nested inside a form object are outside this tool's scope.
+Review any calculator evidence on the changed page before linking it again.
+Use **Redact a PDF copy** to mask a selected area in a separate image-only PDF.
+
+Agents can use `image_copy_targets`, `image_copy_preview`, and `image_copy_apply`
+with file access to the source PDF and the replacement PNG. The preview returns
+the selected occurrence and file revisions as text. The image stays on the
+machine. Use `edit_copy_restore` with the exact parent PDF to undo the edit.
+
+**Fill a form** opens a saved interactive PDF on desktop or from the touch
+Tools menu. Choose a field on the page, type a value, select a dropdown or radio option, or change a checkbox,
+then add it to the queue. You can change up to 24 distinct fields across pages.
+Review the old and new values together, open a before-and-after crop for any
+row, and save the whole set in one new interactive PDF. The app supports
+simple single-line printable ASCII fields, checkboxes with saved appearances,
+fixed single-selection dropdowns and same-page radio groups with distinct saved states.
+For a radio group, tap a printed button or choose its named option in the
+field editor. The preview shows the former and new selection together.
+When the printed label and stored value differ, the form shows both, as in
+**February (FEB)**. If a field is protected or its widget configuration is
+unsupported, the app explains why it cannot fill that PDF.
+Encrypted, signed, scripted and private LedgerPDF review binders are excluded.
+
+Agents can list a page's fields with `form_fields`, preview a selected value
+with `form_fill_preview`, and save a new PDF with `form_fill_apply`. Apply
+requires the source revision, field ID and preview ID. To fill several fields
+together, use `form_batch_preview` with the ordered changes, then
+`form_batch_apply` with those changes and the returned preview ID.
+For dropdowns and radio groups, supply the listed option's `value`. The new PDF stores that
+value and displays its label. Authorized agents can read field values and
+dropdown choices and radio option locations. Page images stay in the desktop app.
+
+**Extract pages** creates a separate PDF from a saved ordinary document. Enter
+physical pages in output order, such as `5, 2-3`, then review their original
+labels. The preview reports how many bookmarks and links lose their targets.
+Retained destinations continue to point to their original location, including
+within rotated pages. Extract up to 100 distinct pages from a source of up to
+500 pages or 128 MiB. Signed, encrypted, interactive, tagged and layered PDFs,
+working review binders and unsupported annotations require a different workflow.
+Agents use `extract_info`, `extract_preview` and `extract_apply`. Page
+extraction preserves native PDF resources and is unsuitable for redaction.
+
+For a document with top-level bookmarks that begin on distinct whole pages,
+**Bookmark section** lists each title alongside its physical page range.
+Choose one section to review its pages, original labels, and the bookmarks
+and links that will be omitted. Pages before the first bookmark belong to
+no section. The final section extends through the end of the PDF. When
+bookmarks start mid-page, overlap, or arrive out of order, enter the desired
+physical pages manually. Agents can pass a listed `section_id` as the
+`sectionId` argument to preview and save the same range into a new file.
+
+Choose **Crop a page** in the page tools workspace to set margins on a saved
+PDF. Enter the points to remove from each edge as the page appears on screen
+(72 points per inch). Preview the result and save a separate file. The crop
+changes the visible area of that physical page. Text, images and links beyond
+the new edges remain in the PDF and can still be recovered.
+
+The corresponding agent tools are `crop_page_info`, `crop_page_preview` and
+`crop_page_apply`. They return physical dimensions, native page boxes and the
+chosen margins. The agent's preview contains no page image.
+
+**Redact a PDF copy** is available in the desktop and touch tools. Choose a
+saved PDF and physical page, then drag across the page or enter the four
+edges as percentages from its top left. Inspect the black rectangle in
+the preview and choose a new filename. Only that occurrence is covered.
+The preview fits the page within 1,200 pixels. Inspect the saved copy at
+full zoom for edges, faint ink and repeated information outside the mask.
+
+Choose **Add more areas or pages…** to build a list of up to 64 areas in one
+saved PDF. Each entry identifies its physical page. Inspect the masked image
+and mark each affected page reviewed before saving the whole copy. Changing
+the list clears the page reviews. Overlapping areas produce a single black
+region. Other visible occurrences outside the chosen regions remain readable.
+
+The copy contains one 144 dpi image per visible page. The black pixels replace
+the selected area before the images are written. All pages lose selectable
+text, accessibility structure, links, bookmarks, page labels and editable
+annotations. Supported visible annotations become part of the image. The
+source stays intact. The tool accepts ordinary PDFs up to 128 MiB and 30
+pages, with a limit of 8 million rendered pixels per page and 64 million
+across the document. Signed, encrypted, tagged, layered and interactive
+PDFs, private working binders and PDFs carrying LedgerPDF edit history are
+outside this workflow.
+
+Page and pixel limits bound the generated images. A separate PDF process
+handles source decoding with a time limit. Complex source images can
+require additional working memory.
+
+Agents use `redaction_copy_info`, `redaction_copy_preview` and
+`redaction_copy_apply`. They receive dimensions and the exact pixel mask.
+Apply requires the same source revision, physical page, rectangle and preview
+ID. Standalone folder access must cover the input and the new destination.
+
+For multiple areas, call `redaction_batch_preview` on each affected physical
+page with the same ordered list and source hash. Each area takes a 1-based
+`pageNumber` and normalized `rect` edges. Pass the resulting `batchId` and
+each page's `pagePreviewId` in `reviewedPages` to `redaction_batch_apply`.
+The agent receives pixel coordinates and programmatic receipts. Desktop page
+reviews belong to the person using the preview.
+
+**Make searchable copy** adds a searchable text layer to one scanned page
+of a saved PDF. Choose the physical page, then compare the recognized words,
+their positions and confidence with the scan. OCR runs locally using an
+available backend and omits words below its confidence floor. Saving keeps
+the image and writes the accepted layer into a separate PDF. LedgerPDF shows
+those words as OCR estimates when the file is reopened.
+
+The public agent tools are `searchable_copy_info`, `searchable_copy_preview`
+and `searchable_copy_apply`. Apply requires the exact PDF revision, physical
+page, OCR backend and preview ID. The preview returns text and coordinates.
+In standalone agent mode, folder access granted under Agent access permits the
+agent to create a new copy there. The preview ID binds the recognized words
+and their positions. Confidence scores depend on the selected OCR backend.
+Current output supports printable WinAnsi characters, including accented
+Latin names, the euro and pound signs. A recognized word outside that set,
+or a page with more than 800 eligible words, prevents saving the layer.
+Use the original scan to check figures.
+
+For a read-only comparison of saved PDFs, use `compare_pdf_info` on each file
+to get its revision and page count, then call `compare_pdf_pages` with both
+revisions and the two physical page numbers. Results distinguish changes in
+the native text layer, page geometry and sampled appearance. A scan with
+no native text can still be compared visually. Select **Compare pages** in
+LedgerPDF to see the two page images and a difference view.
+
+The document comparison overview checks corresponding physical positions.
+A page inserted in the middle can shift every later pair. Open a paired row
+to inspect the two page images or choose different page numbers manually.
+A remaining page in the longer PDF is shown as present only on that side.
+The overview reports how many positions it checked. Each comparison uses the
+selected PDF revisions, and small appearance changes can fall below its
+sampling resolution. An incomplete native-text check is marked separately.
+Agents can use `compare_pdf_range` with both revisions, a one-based
+`startPageNumber` and a limit of up to eight positions per call. The range
+response contains counts and change flags. It can be used without returning
+PDF text or images.
+
+Page ids (`pg_*`) are permanent and are how binder tools refer to pages, so an
 agent reads them once from `binder_status` and they stay valid across reordering.
 
 ### What crosses the boundary
@@ -1099,7 +1425,7 @@ This matters more here than anywhere else in the app, so it is stated plainly.
 
 **Does cross:** file paths, file names, page counts, page order and rotation,
 bookmark titles, mark/tape metadata (positions, letters, notes, totals), **and
-the page text itself** via `binder_read_page` and `binder_find`.
+the page text itself** via `binder_read_page`, `binder_find` and the edit-copy tools.
 
 **Page text crossing is new, and it is the largest disclosure in this app.**
 Until text extraction shipped, the worst case was a model learning a client's
@@ -1136,6 +1462,26 @@ by that same standalone session remains supported.
 Note this does not change the *product's* local-only claim: the app still has no
 telemetry and reaches no network. What leaves the machine is whatever the agent
 you point at it chooses to send to its own model.
+
+## Inspect PDF accessibility
+
+Choose **Inspect PDF…** in the desktop file tools or **Inspect PDF accessibility…** in the touch Tools menu. Select a saved PDF to see four document signals and the first ten physical pages. Use **Next** and **Previous** to inspect the rest. The inspection reads the selected file locally and leaves the PDF and the open binder unchanged.
+
+The document signals describe a nonblank document-information title, a catalog language entry, the marked-content declaration, and the immediate children of the structure tree. The report displays the state of each entry. It does not read XMP titles or judge whether a title is descriptive, a language is correct, or tags express the reading order. W3C describes how authors and reviewers can check the title and language in context. [Document language](https://www.w3.org/WAI/WCAG21/Techniques/pdf/PDF16) · [Document title](https://www.w3.org/WAI/WCAG21/Techniques/pdf/PDF18)
+
+Each page reports whether its existing text layer yields extractable characters. An invisible OCR layer can yield text. Blank and image-only pages can both yield none. A failed or incomplete sample can appear as **Could not determine**. These observations help plan a manual review. They do not establish PDF/UA or WCAG conformance.
+
+Agents can call `inspect_pdf_accessibility` with a PDF in an approved folder. The default is ten pages, with a maximum of twenty per call. Pass the returned `sha256` as `expectedSha256` together with the returned `nextPageNumber` as `startPageNumber` to read the next window. The result contains scalar observations, page numbers and a revision fingerprint. File contents and metadata values stay local to the inspection.
+
+## Correct a PDF title or language
+
+Choose **PDF title/language…** in the desktop file tools or **Edit PDF title/language…** in the touch Tools menu. Select a saved PDF and choose the properties to change. **Preview changes** shows the current and proposed values. **Save edited copy…** creates a new file at an unused filename. The original PDF and the open binder stay as they were.
+
+The editor updates the document-information title and the catalog default language. The viewer preference for displaying a document title carries over. Language entries accept a two- or three-letter lowercase language code, an optional title-case script, and an optional uppercase region or three-digit region, such as `fr`, `en-US`, or `zh-Hant-TW`. The editor checks this format. It does not determine the language of the page contents.
+
+This first version supports ordinary standalone PDFs. It refuses documents with XMP metadata, protection, signatures, editable binder records, forms, outlines, linearization or an incremental revision history. The copy is a full PDF rewrite. LedgerPDF checks the saved properties, page contents and geometry before publication.
+
+The standalone agent workflow uses `inspect_document_properties_for_copy`, `preview_document_properties_copy`, and `save_document_properties_copy`. Inspection returns the revision and property-presence flags. The preview returns the names of changed fields and a single-use review ID. Saving requires that ID in the same process, the same source revision, and a new destination in an approved folder.
 
 ## Viewer conformance
 
@@ -1329,14 +1675,18 @@ Findings from dogfooding actual tax-software output, each pinned by a test:
   in `../RELEASING.md` and final clean-machine installation checks.
 - Windows OCR is not implemented; scanned pages need OCR from a supported macOS
   build or another approved workflow.
-- Cross-page workpaper references have UI through paired connectors, and
-  `binder_tie` creates the same stable links for agents. There is no
+- Paired connectors support exact cross-references. The amount-comparison
+  tool `binder_tie` creates page-level links. There is no
   general-purpose link inspector or arbitrary link-rectangle authoring yet.
-- A tape's caption and drag position are not individually undoable — they fold
-  into the undo entry that opened the gesture, like the reviewer-initials field.
+- A tape's caption and drag position change the binder as you type or drag, and
+  each focused caption edit or each drag is one shared undo step. A tap, a
+  caption left unchanged, a drag back to where it began, or a cancelled drag adds
+  no step and leaves the undo and redo history exactly as it was. Another edit,
+  a new gesture, or undo or redo ends the step, so typing afterwards starts a
+  new one. Tape lines, printed-figure links and open footing exceptions are not
+  touched by either gesture.
 - Flatten burns **our** marks only; annotations that came in on a source page
   stay annotations. Deliberate for now — worth revisiting when a binder first
   goes to someone outside the firm.
-- Thumbnails render eagerly as they mount; a 300-page binder needs windowing.
 - Recovery retains one previous generation, not a configurable history. There
   is not yet a recent-engagement/recovery browser.

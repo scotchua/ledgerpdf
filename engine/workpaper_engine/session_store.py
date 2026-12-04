@@ -25,17 +25,24 @@ Two concerns are kept separate on purpose:
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+import math
 import os
+import re
 import tempfile
 
 import pikepdf
+from PIL import Image
 from pikepdf import Array, Name, String
 
 from . import __version__
+from .graphic_stamps import normalized_graphic_state
 
 PAYLOAD_NAME = "workpaper.session.json"
 SESSION_ENVELOPE_VERSION = 1
+MAX_SESSION_FORMAT_VERSION = 13
+DETACHED_FINDING_FORMAT_VERSION = 11
 
 #: Annotations generated from the editable session carry `/WPT_Data`.
 WPT_DATA = Name("/WPT_Data")
@@ -89,6 +96,129 @@ def page_geometry_fingerprint(pdf: pikepdf.Pdf) -> str:
     return digest.hexdigest()
 
 
+def _stated_cents(text: str) -> int | None:
+    if not isinstance(text, str):
+        return None
+    token = text
+    negative = False
+    if token.startswith("(") and token.endswith(")"):
+        negative, token = True, token[1:-1]
+    elif token.startswith(("-", "\u2212")):
+        negative, token = True, token[1:]
+    elif token.endswith("-"):
+        negative, token = True, token[:-1]
+    elif len(token) > 1 and token[0] in "£€$" and token[1] in "-\u2212":
+        negative, token = True, token[0] + token[2:]
+    matched = re.fullmatch(
+        r"[£€$]?([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.([0-9]{1,2}))?",
+        token,
+    )
+    if matched is None:
+        return None
+    whole = matched.group(1).replace(",", "").lstrip("0") or "0"
+    if len(whole) > 14:
+        return None
+    cents = int(whole) * 100 + int((matched.group(2) or "").ljust(2, "0") or "0")
+    if cents > 9_007_199_254_740_991 or (negative and cents == 0):
+        return None
+    replayed = float(cents) / 100.0 * 100.0
+    fraction, integral = math.modf(replayed)
+    if int(integral) + (1 if fraction >= 0.5 else 0) != cents:
+        return None
+    return -cents if negative else cents
+
+
+def _same_source_occurrence(first: dict, second: dict) -> bool:
+    if (first.get("sourceIndex") != second.get("sourceIndex") or
+            first.get("fingerprint") != second.get("fingerprint")):
+        return False
+    a, b = first.get("rect"), second["rect"]
+    if (not isinstance(a, list) or len(a) != 4 or
+            any(type(value) not in (int, float) or not math.isfinite(value) for value in a)):
+        return False
+    def matches(box):
+        return all(type(value) in (int, float) and math.isfinite(value) and
+                   abs(value - edge) < 0.00001 for value, edge in zip(box, b))
+    if matches(a):
+        return True
+    if first.get("page") == second.get("page") or first.get("text") != second.get("text"):
+        return False
+    x0, y0, x1, y1 = a
+    return any(matches(box) for box in ((1-y1, x0, 1-y0, x1),
+                                        (1-x1, 1-y1, 1-x0, 1-y0),
+                                        (y0, 1-x1, y1, 1-x0)))
+
+
+def _validate_saved_findings(session: dict) -> None:
+    """Keep page-removed findings intact and refuse unreadable future models."""
+    if not isinstance(session, dict):
+        raise ValueError("Invalid editable session.")
+    version = session.get("formatVersion")
+    if type(version) is not int or not 1 <= version <= MAX_SESSION_FORMAT_VERSION:
+        raise ValueError("Unsupported editable session format version.")
+    # The original single-file v1 payload named its stable page table binder_pages.
+    pages = session.get("pages", session.get("binder_pages") if version == 1 else None)
+    if not isinstance(pages, list) or any(not isinstance(page, dict) or
+                                          not isinstance(page.get("id"), str) for page in pages):
+        raise ValueError("Invalid editable session pages.")
+    live = {page["id"] for page in pages}
+    findings = session.get("footingExceptions", [])
+    if not isinstance(findings, list):
+        raise ValueError("Invalid saved footing findings.")
+    if findings and not pages:
+        raise ValueError("A binder with open footing findings needs a physical page to carry its session.")
+    tapes = session.get("tapes", [])
+    if not isinstance(tapes, list):
+        raise ValueError("Invalid saved calculator tapes.")
+    for tape in tapes:
+        if not isinstance(tape, dict):
+            raise ValueError("Invalid saved calculator tape.")
+        footing = tape.get("footing")
+        if footing is not None and not isinstance(footing, dict):
+            raise ValueError("Invalid saved calculator footing.")
+        source = footing.get("statedSource") if isinstance(footing, dict) else None
+        if source is None:
+            continue
+        if (version < 13 or not isinstance(source, dict) or
+                not isinstance(source.get("page"), str) or not source["page"] or
+                not isinstance(source.get("fingerprint"), str) or
+                len(source["fingerprint"]) != 64 or
+                any(c not in "0123456789abcdef" for c in source["fingerprint"]) or
+                type(source.get("sourceIndex")) is not int or source["sourceIndex"] < 0 or
+                not isinstance(source.get("text"), str) or not source["text"] or
+                not isinstance(source.get("rect"), list) or len(source["rect"]) != 4 or
+                any(type(v) not in (int, float) or not math.isfinite(v) or not 0 <= v <= 1
+                    for v in source["rect"]) or
+                not (source["rect"][0] < source["rect"][2] and
+                     source["rect"][1] < source["rect"][3])):
+            raise ValueError("Invalid saved stated-total evidence.")
+        expected = footing.get("expectedCents")
+        if type(expected) is not int or _stated_cents(source["text"]) != expected:
+            raise ValueError("Saved stated-total evidence does not match its signed cents.")
+        entries = tape.get("entries")
+        if not isinstance(entries, list) or any(not isinstance(entry, dict) for entry in entries):
+            raise ValueError("Invalid saved stated-total tape lines.")
+        if any(isinstance(entry.get("source"), dict) and
+               _same_source_occurrence(entry["source"], source) for entry in entries):
+            raise ValueError("Saved stated-total evidence reuses an addend occurrence.")
+    for item in findings:
+        if not isinstance(item, dict) or not isinstance(item.get("page"), str) or not item["page"]:
+            raise ValueError("Invalid saved footing finding page.")
+        removed = item.get("removedPage")
+        if removed is None:
+            if item["page"] not in live:
+                raise ValueError("A footing finding lost its page without a removal snapshot.")
+            continue
+        if (version < DETACHED_FINDING_FORMAT_VERSION or item["page"] in live or
+                not isinstance(removed, dict) or set(removed) != {"pageNumber", "label"} or
+                type(removed["pageNumber"]) is not int or
+                not 1 <= removed["pageNumber"] <= 9_007_199_254_740_991 or
+                not isinstance(removed["label"], str) or len(removed["label"]) > 1024):
+            raise ValueError("Invalid removed-page footing finding.")
+        if not isinstance(item.get("followUps"), list):
+            raise ValueError("Removed-page footing finding lost its follow-up history.")
+
+
 def _envelope_bytes(session: dict, pdf: pikepdf.Pdf) -> bytes:
     """Wrap a session in the envelope that is actually embedded.
 
@@ -96,6 +226,8 @@ def _envelope_bytes(session: dict, pdf: pikepdf.Pdf) -> bytes:
     is distinguishable from an intact one. `binder_fingerprint` is the page
     geometry the session was written against, compared on reopen.
     """
+    _validate_saved_findings(session)
+    session = normalized_graphic_state(session)
     body = json.dumps(session, separators=(",", ":"), sort_keys=True).encode("utf-8")
     envelope = {
         "wpt_session_version": SESSION_ENVELOPE_VERSION,
@@ -107,7 +239,92 @@ def _envelope_bytes(session: dict, pdf: pikepdf.Pdf) -> bytes:
         },
         "session": session,
     }
+    evidence = _evidence_text_fingerprints(pdf, session)
+    if evidence:
+        envelope["evidence_text_v1"] = evidence
+    edit_revisions = _evidence_edit_revisions(pdf)
+    if edit_revisions:
+        envelope["evidence_edit_v2"] = edit_revisions
     return json.dumps(envelope, separators=(",", ":"), sort_keys=True).encode("utf-8")
+
+
+def _evidence_text_fingerprints(pdf: pikepdf.Pdf, session: dict) -> dict[str, str]:
+    """Bind linked pages to printed text and positions across portable save/reopen.
+
+    The page grid alone cannot distinguish two statements of the same size.
+    Check only pages carrying source figures. Compression and object numbers
+    do not affect the extracted text, and newly drawn tape annotations do not
+    enter PDFium's page text.
+    """
+    targets = _linked_page_ids(session)
+    wanted = [(i, p["id"]) for i, p in enumerate(session.get("pages", [])) if p["id"] in targets]
+    if not wanted:
+        return {}
+    import pypdfium2 as pdfium
+
+    stream = io.BytesIO()
+    pdf.save(stream)
+    result = {}
+    with pdfium.PdfDocument(stream.getvalue()) as document:
+        for i, pid in wanted:
+            if i >= len(document):
+                continue
+            page = document[i]
+            text = page.get_textpage()
+            try:
+                digest = hashlib.sha256(text.get_text_bounded().encode("utf-8"))
+                for char in range(text.count_chars()):
+                    digest.update(("%.3f,%.3f,%.3f,%.3f;" % tuple(text.get_charbox(char))).encode("ascii"))
+                result[pid] = digest.hexdigest()
+            finally:
+                text.close()
+                page.close()
+    return result
+
+
+def _evidence_edit_revisions(pdf: pikepdf.Pdf) -> dict[str, str]:
+    """Read cumulative page edits, including older single-image records."""
+    record = pdf.Root.get(Name("/WPT_EditCopy"))
+    if record is None:
+        return {}
+    encoded = record.get(Name("/EvidenceRevisions"))
+    if encoded is not None:
+        try:
+            if len(str(encoded)) > 500_000:
+                raise ValueError
+            revisions = json.loads(str(encoded))
+            if (not isinstance(revisions, dict) or len(revisions) > 5000 or
+                    any(not isinstance(key, str) or not key or not isinstance(value, str) or
+                        len(value) != 64 or any(c not in "0123456789abcdef" for c in value)
+                        for key, value in revisions.items())):
+                raise ValueError
+            return revisions
+        except (TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise ValueError("The saved evidence edit history is damaged.") from exc
+    if str(record.get(Name("/Kind"), "")) != "image":
+        return {}
+    page_id = str(record.get(Name("/PageId"), ""))
+    if not page_id:
+        return {}
+    parts = [str(record.get(Name(key), "")) for key in
+             ("/ParentSha256", "/TargetId", "/EditedAt", "/PageId")]
+    if not all(parts):
+        return {}
+    revision = hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode("utf-8")).hexdigest()
+    return {page_id: revision}
+
+
+def _linked_page_ids(session: dict) -> set[str]:
+    addends = {entry["source"]["page"] for tape in session.get("tapes", [])
+            if isinstance(tape, dict) for entry in tape.get("entries", [])
+            if isinstance(entry, dict) and isinstance(entry.get("source"), dict)
+            and isinstance(entry["source"].get("page"), str)}
+    stated = {tape["footing"]["statedSource"]["page"]
+              for tape in session.get("tapes", []) if isinstance(tape, dict)
+              and isinstance(tape.get("footing"), dict)
+              and isinstance(tape["footing"].get("statedSource"), dict)
+              and isinstance(tape["footing"]["statedSource"].get("page"), str)}
+    return addends | stated
 
 
 # -------------------------------------------------------------------- writing
@@ -161,9 +378,12 @@ def _read_catalog_attachment(pdf: pikepdf.Pdf) -> bytes | None:
     try:
         if PAYLOAD_NAME not in pdf.attachments:
             return None
-        return bytes(pdf.attachments[PAYLOAD_NAME].get_file().read_bytes())
     except Exception:
         return None
+    try:
+        return bytes(pdf.attachments[PAYLOAD_NAME].get_file().read_bytes())
+    except Exception:
+        return b""  # The named attachment exists but failed to decode.
 
 
 def _read_page_attachment(pdf: pikepdf.Pdf) -> bytes | None:
@@ -172,7 +392,10 @@ def _read_page_attachment(pdf: pikepdf.Pdf) -> bytes | None:
             for spec in page.obj.get(Name("/AF")) or []:
                 name = str(spec.get(Name("/UF")) or spec.get(Name("/F")) or "")
                 if name == PAYLOAD_NAME:
-                    return bytes(spec[Name("/EF")][Name("/F")].read_bytes())
+                    try:
+                        return bytes(spec[Name("/EF")][Name("/F")].read_bytes())
+                    except Exception:
+                        return b""
         return None
     except Exception:
         return None
@@ -219,6 +442,9 @@ def read_session(pdf: pikepdf.Pdf) -> dict:
         if session is None:
             reasons.append(f"{anchor}: embedded session envelope had no session")
             continue
+        if envelope.get("wpt_session_version") != SESSION_ENVELOPE_VERSION:
+            reasons.append(f"{anchor}: unsupported embedded session envelope version")
+            continue
         body = json.dumps(session, separators=(",", ":"), sort_keys=True).encode("utf-8")
         parsed.append(
             {
@@ -229,13 +455,55 @@ def read_session(pdf: pikepdf.Pdf) -> dict:
             }
         )
     if not parsed:
-        return {"found": False, "reason": "; ".join(reasons)}
+        return {"found": True, "payload_intact": False, "reason": "; ".join(reasons)}
 
-    # Prefer a copy whose hash still checks out; otherwise the first that parses.
-    best = next((c for c in parsed if c["payload_intact"]), parsed[0])
+    # A matching envelope checksum alone does not establish a graphic asset's
+    # identity. Try the redundant anchor if the first candidate is unusable.
+    best = parsed[0]
+    for candidate in parsed:
+        if candidate["payload_intact"]:
+            try:
+                _validate_saved_findings(candidate["session"])
+                candidate["session"] = normalized_graphic_state(candidate["session"])
+            except (ValueError, OSError, TypeError, AttributeError, OverflowError, Image.DecompressionBombError):
+                candidate["payload_intact"] = False
+                continue
+            best = candidate
+            break
     envelope = best["envelope"]
     recorded = (envelope.get("binder_fingerprint") or {}).get("sha256")
     actual = page_geometry_fingerprint(pdf)
+    changed_evidence_page_ids: list[str] = []
+    if best["payload_intact"]:
+        targets = _linked_page_ids(best["session"])
+        expected = envelope.get("evidence_text_v1", {})
+        measured = _evidence_text_fingerprints(pdf, best["session"])
+        # Missing envelope evidence on a claimed linked page fails closed for
+        # that jump, while the intact editable session and its review record
+        # remain available. Old binders without linked pages have no targets.
+        if not isinstance(expected, dict):
+            changed_evidence_page_ids = sorted(targets)
+        else:
+            changed_evidence_page_ids = sorted(
+                pid for pid in targets if not isinstance(expected.get(pid), str)
+                or expected[pid] != measured.get(pid)
+            )
+        # Native-text hashes cannot see changed image pixels. The cumulative
+        # edit map also keeps earlier page edits when a later edit replaces the
+        # immediate-parent provenance record. Source fingerprints in each tape
+        # row remain the authority for whether that row has been relinked.
+        expected_edits = envelope.get("evidence_edit_v2",
+                                      envelope.get("evidence_image_edit_v1", {}))
+        try:
+            measured_edits = _evidence_edit_revisions(pdf)
+        except ValueError:
+            measured_edits = None
+        if not isinstance(expected_edits, dict) or measured_edits is None:
+            changed_evidence_page_ids = sorted(targets)
+        else:
+            changed_evidence_page_ids = sorted(set(changed_evidence_page_ids) | {
+                pid for pid in targets if expected_edits.get(pid) != measured_edits.get(pid)
+            })
 
     return {
         "found": True,
@@ -244,8 +512,9 @@ def read_session(pdf: pikepdf.Pdf) -> dict:
         "geometry_matches": recorded == actual,
         "recorded_fingerprint": recorded,
         "actual_fingerprint": actual,
+        "changed_evidence_page_ids": changed_evidence_page_ids,
         "written_by": envelope.get("written_by"),
-        "session": best["session"],
+        **({"session": best["session"]} if best["payload_intact"] else {}),
     }
 
 

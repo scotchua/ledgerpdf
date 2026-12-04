@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url'
 import {
   BrowserWindow,
   app,
-  dialog,
+  dialog as electronDialog,
   ipcMain,
   net,
   protocol,
@@ -38,8 +38,22 @@ import {
 } from '../shared/agent-roots'
 import { toSaved, type Session } from '../renderer/src/session'
 import { agentConnectCommand, unstableInstallReason } from '../shared/agent-connect'
+import { readStampLibraryFile, writeStampLibraryFileExclusive } from '../shared/stamp-library-file'
+import type { StampLibrary } from '../shared/stamp-library'
+import { checkGraphicAsset, type GraphicAsset } from '../shared/graphic-stamps'
 import { argvOpenTarget } from '../shared/argv-open'
 import { acquireBinderLock, type BinderLease } from '../shared/binder-lock'
+import { authorizeBinderFindSource, findBinderBatch } from './binder-find'
+import { registerEditCopyIpc } from './edit-copy'
+import { registerExceptionWorkbookIpc } from './exception-register'
+import { registerFormCopyIpc } from './form-copy'
+import { registerDocumentPropertiesIpc } from './document-properties'
+import { registerExtractPagesIpc } from './extract-pages'
+import { registerComparePagesIpc } from './compare-pages'
+import { registerPdfAccessibilityIpc } from './pdf-accessibility'
+import { registerRecipientPagePreviewIpc } from './recipient-page-preview'
+import { checkedIndexPreview, parseIndexPlan } from '../shared/bookmark-index'
+import { DOC_EXTS, IMAGE_EXTS, SHEET_EXTS, SOURCE_EXTS, isSourcePath } from '../shared/source-types'
 import {
   RENDERER_ENTRY_URL,
   RENDERER_SCHEME,
@@ -82,6 +96,23 @@ const isDev = !app.isPackaged
 const packageUiSmoke = !isDev && process.argv.includes('--wpt-package-ui-smoke')
 /** Either headless verification run. Not a person launching the app. */
 const packageSmoke = packageUiSmoke || (!isDev && process.argv.includes('--wpt-package-smoke'))
+
+// Automated runs render and capture a real Chromium page without activating a
+// native window. A developer can opt into a visible isolated run for debugging.
+const backgroundTest = packageSmoke || (isDev && Boolean(process.env.WPT_DEV_USERDATA) &&
+  process.env.WPT_DEV_SHOW_WINDOW !== '1')
+if (process.platform === 'darwin' && backgroundTest) app.setActivationPolicy('prohibited')
+
+// A native file chooser or alert can activate the app even when its binder
+// window is hidden. Scripted dialog responses are handled at their call sites.
+const dialog: Pick<Electron.Dialog, 'showOpenDialog' | 'showSaveDialog' | 'showMessageBox'> = backgroundTest ? {
+  showOpenDialog: async () => ({ canceled: true, filePaths: [] as string[] }),
+  showSaveDialog: async () => ({ canceled: true, filePath: '' }),
+  showMessageBox: async (...args: [Electron.MessageBoxOptions] | [Electron.BaseWindow, Electron.MessageBoxOptions]) => {
+    const options = args.length === 2 ? args[1] : args[0]
+    return { response: options.cancelId ?? 0, checkboxChecked: false }
+  }
+} : electronDialog
 
 /**
  * Identity. Without this Electron calls itself "Electron" in the menu bar,
@@ -154,7 +185,7 @@ function requestOpen(target: string): void {
     return
   }
   win.webContents.send('binder:openPath', target)
-  win.focus()
+  if (!backgroundTest) win.focus()
 }
 
 app.on('open-file', (event, filePath) => {
@@ -262,6 +293,22 @@ function appIconPath(): string | null {
 
 /** Files the user explicitly opened. Gate for every read/probe. */
 const allowedInputs = new Set<string>()
+/** Canonical identity at a person-initiated open; live agent grants never enter this map. */
+const openedInputCanonical = new Map<string, string>()
+/** Exact files in the last accepted live push, distinct from dialog grants. */
+const agentSessionCanonical = new Map<string, string>()
+function authorizeOpenedInput(p: string): void {
+  const abs = path.resolve(p)
+  allowedInputs.add(abs)
+  try { openedInputCanonical.set(abs, realpathSync(abs)) } catch { /* a missing legacy source stays unreadable */ }
+}
+
+function openedSearchSource(p: string): string {
+  return authorizeBinderFindSource(p, {
+    allowedInputs, openedInputCanonical, agentSessionCanonical,
+    currentAgentRoots: readAgentRootsSync()
+  })
+}
 /** Paths the user picked in a save dialog. Gate for every write. */
 const allowedOutputs = new Set<string>()
 /** Session paths chosen in a save/open dialog. Existing saves must stay here. */
@@ -302,6 +349,7 @@ async function releaseBinder(binder: string, preserveAutosave = false): Promise<
   // to release. A trusted-but-compromised renderer must not turn this into a
   // generic "delete the recovery-shaped sibling of any path" capability.
   if (!openWorkingCopies.has(absolute) && !binderLocks.has(absolute)) return
+  agentSessionCanonical.clear()
   const working = openWorkingCopies.get(absolute)
   openWorkingCopies.delete(absolute)
   await Promise.all([
@@ -370,21 +418,25 @@ async function runEngine(command: unknown): Promise<EngineOk | EngineErr> {
   return result
 }
 
-/**
- * What may enter a binder. Images become one Letter page each at export — the
- * engine's images.py is the only place that knows how. Keep this list in step
- * with IMAGE_SUFFIXES there.
- */
-const IMAGE_EXTS = ['png', 'jpg', 'jpeg', 'jpe', 'gif', 'bmp', 'tif', 'tiff', 'webp'] as const
-/** Excel IS the workpaper format — see engine/sheets.py for what it becomes. */
-const SHEET_EXTS = ['xlsx', 'xlsm', 'csv'] as const
-/** Prose an agent writes — typeset, not dumped. See engine/documents.py. */
-const DOC_EXTS = ['md', 'markdown', 'docx'] as const
-const SOURCE_EXTS = ['pdf', ...SHEET_EXTS, ...DOC_EXTS, ...IMAGE_EXTS] as const
-
-function isSourcePath(p: string): boolean {
-  const ext = path.extname(p).slice(1).toLowerCase()
-  return (SOURCE_EXTS as readonly string[]).includes(ext)
+/** File/library boundaries must agree with the engine's decoded pixel identity. */
+async function verifyCanonicalGraphicStamp(raw: GraphicAsset): Promise<GraphicAsset> {
+  if (!raw || typeof raw !== 'object') throw new Error('Invalid graphic stamp artwork.')
+  checkGraphicAsset(raw.id, raw)
+  // A hidden desktop test holds verification open so Cancel can be exercised
+  // before the renderer commits an imported palette. Never delay packaged runs.
+  const testDelay = isDev ? Number(process.env.WPT_DEV_GRAPHIC_VERIFY_DELAY_MS ?? 0) : 0
+  if (Number.isInteger(testDelay) && testDelay > 0 && testDelay <= 2000) {
+    await new Promise<void>((resolve) => setTimeout(resolve, testDelay))
+  }
+  const checked = await runEngine({ cmd: 'verify_stamp_asset', asset: raw })
+  if (!checked.ok || !checked.asset || typeof checked.asset !== 'object') {
+    throw new Error(`Cannot verify graphic stamp: ${checked.error ?? 'unreadable PNG'}`)
+  }
+  const asset = checked.asset as GraphicAsset
+  if (asset.id !== raw.id || asset.width !== raw.width || asset.height !== raw.height) {
+    throw new Error('Graphic stamp artwork does not match its saved identity.')
+  }
+  return asset
 }
 
 // --------------------------------------------------------------------- IPC
@@ -493,32 +545,44 @@ function askRenderer(
  * deliberately. Same rule the older session-open path already used: opening a
  * session authorizes the files it names, never a path string on its own.
  */
-function authorizeSessionSources(session: unknown): number {
-  if (typeof session !== 'object' || session === null) return 0
+function authorizeSessionSources(session: unknown): Map<string, string> {
+  const admitted = new Map<string, string>()
+  if (typeof session !== 'object' || session === null) return admitted
   const sources = (session as { sources?: unknown }).sources
-  if (!Array.isArray(sources)) return 0
+  if (!Array.isArray(sources)) return admitted
+  const pages = (session as { pages?: unknown }).pages
+  const usedSources = new Set(Array.isArray(pages)
+    ? pages.map((page) => (page as { source?: unknown })?.source).filter((id): id is string => typeof id === 'string')
+    : [])
   const roots = readAgentRootsSync()
-  let added = 0
   const refused: string[] = []
   for (const source of sources) {
+    const sourceId = (source as { id?: unknown })?.id
+    if (typeof sourceId !== 'string' || !usedSources.has(sourceId)) continue
     const candidate = (source as { path?: unknown })?.path
     if (typeof candidate !== 'string' || !isSourcePath(candidate)) continue
     const abs = path.resolve(candidate)
-    if (!existsSync(abs) || allowedInputs.has(abs)) continue
+    if (!existsSync(abs)) continue
     const canonical = realpathSync(abs)
+    const opened = openedInputCanonical.get(abs)
+    if (opened !== undefined) {
+      if (opened !== canonical) throw new Error('The opened source path changed. Reopen the source before continuing.')
+      continue
+    }
     if (!roots.some((root) => isPathInsideRoot(root, canonical))) {
       refused.push(canonical)
       continue
     }
-    allowedInputs.add(canonical)
-    added += 1
+    // Stage exact source identities only. A failed/stale push must not extend
+    // the ordinary renderer read gate or the desktop Find gate.
+    admitted.set(abs, canonical)
   }
   if (refused.length) {
     throw new Error(
       `live agent requested source(s) outside the approved folders: ${refused.join(', ')}`
     )
   }
-  return added
+  return admitted
 }
 
 /** Turn live agent access on or off. Off is the default and the safe state. */
@@ -548,12 +612,17 @@ async function setLiveAccess(on: boolean): Promise<{ on: boolean; socketPath?: s
       },
     push: async (session, focus, expectedRevision) => {
       // Before the renderer is asked to draw it.
-      authorizeSessionSources(session)
+      const admitted = authorizeSessionSources(session)
       const reply = (await askRenderer('push', session, focus, expectedRevision)) as {
         ok?: boolean
         error?: string
       }
       if (reply?.ok !== true) throw new Error(reply?.error ?? 'the binder rejected the change')
+      // Keep the pre-existing renderer gate canonical. Commit only after the
+      // renderer accepted this exact session; Find separately tracks its files.
+      for (const canonical of admitted.values()) allowedInputs.add(canonical)
+      agentSessionCanonical.clear()
+      for (const [file, canonical] of admitted) agentSessionCanonical.set(file, canonical)
     }
   })
   return announce({ on: true, socketPath: started.socketPath })
@@ -587,7 +656,7 @@ async function openBinderAt(target: string): Promise<unknown> {
         for (const source of sources) {
           const candidate = (source as { path?: unknown })?.path
           if (typeof candidate === 'string' && isSourcePath(candidate)) {
-            allowedInputs.add(path.resolve(candidate))
+            authorizeOpenedInput(candidate)
           }
         }
       }
@@ -595,7 +664,7 @@ async function openBinderAt(target: string): Promise<unknown> {
     }
 
     // ---- a binder
-    allowedInputs.add(target)
+    authorizeOpenedInput(target)
     // Saving writes back over this same file, so it is an authorized output too.
     allowedOutputs.add(target)
 
@@ -620,6 +689,7 @@ async function openBinderAt(target: string): Promise<unknown> {
       flattened?: boolean
       payload_intact?: boolean
       geometry_matches?: boolean
+      changed_evidence_page_ids?: string[]
       session?: unknown
     }
 
@@ -649,6 +719,10 @@ async function openBinderAt(target: string): Promise<unknown> {
       }
     }
 
+    if (info.payload_intact !== true) {
+      await releaseFailedOpen()
+      return { kind: 'error' as const, path: target, error: 'The saved review data is damaged. The original binder was preserved.' }
+    }
     const working = workingCopyPathFor(target)
     const cleaned = await runEngine({ cmd: 'clean_copy', path: target, output: working })
     if (!cleaned.ok) {
@@ -656,7 +730,7 @@ async function openBinderAt(target: string): Promise<unknown> {
       return { kind: 'error' as const, path: target, error: (cleaned as EngineErr).error }
     }
     await hideFromUser(working)
-    allowedInputs.add(working)
+    authorizeOpenedInput(working)
     openWorkingCopies.set(target, working)
     void rememberBinder(app.getPath('userData'), target).catch(() => {})
 
@@ -688,6 +762,9 @@ async function openBinderAt(target: string): Promise<unknown> {
       session: info.session,
       payloadIntact: info.payload_intact === true,
       geometryMatches: info.geometry_matches === true,
+      changedEvidencePageIds: Array.isArray(info.changed_evidence_page_ids)
+        ? info.changed_evidence_page_ids.filter((id): id is string => typeof id === 'string')
+        : [],
       ...(pendingAutosave !== undefined ? { pendingAutosave } : {})
     }
 }
@@ -736,6 +813,13 @@ function registerIpc(): void {
     assertTrustedIpc(event)
     return runEngine({ cmd: 'ping' })
   })
+  ipcMain.handle('engine:bookmarkIndexPreview', async (event, raw: unknown) => {
+    assertTrustedIpc(event)
+    const plan = parseIndexPlan(raw)
+    const reply = await runEngine({ cmd: 'bookmark_index_preview', binder: plan })
+    if (!reply.ok) throw new Error(reply.error)
+    return checkedIndexPreview(reply.result, plan)
+  })
 
   ipcMain.handle('dialog:openPdfs', async (event) => {
     assertTrustedIpc(event)
@@ -752,7 +836,7 @@ function registerIpc(): void {
       ]
     })
     if (res.canceled) return []
-    for (const p of res.filePaths) allowedInputs.add(path.resolve(p))
+    for (const p of res.filePaths) authorizeOpenedInput(p)
     return res.filePaths
   })
 
@@ -764,7 +848,7 @@ function registerIpc(): void {
     for (const p of paths) {
       if (typeof p === 'string' && isSourcePath(p) && existsSync(path.resolve(p))) {
         const abs = path.resolve(p)
-        allowedInputs.add(abs)
+        authorizeOpenedInput(abs)
         ok.push(abs)
       }
     }
@@ -794,6 +878,40 @@ function registerIpc(): void {
     assertTrustedIpc(_e)
     const abs = assertAllowed(allowedInputs, p, 'file')
     return runEngine({ cmd: 'probe', path: abs })
+  })
+
+  ipcMain.handle('engine:pageWords', async (_e, p: unknown, sourceIndex: unknown, expectedSha256: unknown) => {
+    assertTrustedIpc(_e)
+    if (typeof p !== 'string') throw new Error('refused: invalid source path')
+    const abs = openedSearchSource(p)
+    if (!Number.isSafeInteger(sourceIndex) || (sourceIndex as number) < 0) {
+      throw new Error('refused: invalid source page index')
+    }
+    if (typeof expectedSha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(expectedSha256)) {
+      throw new Error('refused: missing source fingerprint')
+    }
+    const probe = await runEngine({ cmd: 'probe', path: abs })
+    if (!probe.ok || (probe.probe as { fingerprint?: { sha256?: string } } | undefined)?.fingerprint?.sha256?.toLowerCase() !== expectedSha256.toLowerCase()) {
+      throw new Error('refused: source file has changed')
+    }
+    const text = await runEngine({ cmd: 'text', path: abs, pages: [sourceIndex], words: true, ocr: false,
+      validated_pdf_words: true, ...(path.extname(abs).toLowerCase() === '.pdf' ? { expected_sha256: expectedSha256 } : {}) })
+    assertTrustedIpc(_e)
+    if (openedSearchSource(p) !== abs) throw new Error('refused: source grant changed during extraction')
+    const after = await runEngine({ cmd: 'probe', path: abs })
+    assertTrustedIpc(_e)
+    if (openedSearchSource(p) !== abs) throw new Error('refused: source grant changed during extraction')
+    if (!after.ok || (after.probe as { fingerprint?: { sha256?: string } } | undefined)?.fingerprint?.sha256?.toLowerCase() !== expectedSha256.toLowerCase()) {
+      throw new Error('refused: source file changed during extraction')
+    }
+    return text
+  })
+
+  ipcMain.handle('binder:findBatch', async (event, request: unknown) => {
+    assertTrustedIpc(event)
+    const result = await findBinderBatch(request, { authorizePath: openedSearchSource, runEngine })
+    assertTrustedIpc(event)
+    return result
   })
 
   /**
@@ -838,8 +956,35 @@ function registerIpc(): void {
     if (pinned) console.log(`[dev] file dialogs default to ${pinned}`)
   }
 
+  registerEditCopyIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, defaultDir: defaultSaveDir, hiddenDevTest: isDev && backgroundTest })
+  registerExceptionWorkbookIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, defaultDir: defaultSaveDir, hiddenDevTest: isDev && backgroundTest })
+  registerFormCopyIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest })
+  const isActiveWorkingCopy = (canonical: string): boolean => [...openWorkingCopies.values()].some(working => {
+    try { return realpathSync.native(working) === canonical } catch { return false }
+  })
+  registerExtractPagesIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest, isActiveWorkingCopy })
+  registerPdfAccessibilityIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest, isActiveWorkingCopy })
+  registerDocumentPropertiesIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest, isActiveWorkingCopy })
+  registerComparePagesIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest })
+  // The same input grants the reader and the export writer use; no output grant is involved.
+  registerRecipientPagePreviewIpc({
+    ipcMain,
+    assertTrusted: assertTrustedIpc,
+    runEngine,
+    authorizeSource: (candidate) => assertAllowed(allowedInputs, candidate, 'source file')
+  })
+
   ipcMain.handle('dialog:saveBinderAs', async (_e, suggested: unknown) => {
     assertTrustedIpc(_e)
+    if (isDev && backgroundTest && process.env.WPT_DEV_BOOKMARK_INDEX_SAVE) {
+      const scripted = path.resolve(process.env.WPT_DEV_BOOKMARK_INDEX_SAVE)
+      const delay = Number(process.env.WPT_DEV_BOOKMARK_INDEX_SAVE_DELAY_MS)
+      if (Number.isInteger(delay) && delay > 0 && delay <= 2_000) {
+        await new Promise<void>(resolve => setTimeout(resolve, delay))
+      }
+      allowedOutputs.add(scripted)
+      return scripted
+    }
     const name = typeof suggested === 'string' ? suggested : 'binder.pdf'
     const already = path.dirname(name)
     const defaultPath =
@@ -1047,8 +1192,72 @@ function registerIpc(): void {
     //
     // Found by running the feature, not by reading the code: every model check
     // was green because none of them cross this boundary.
-    allowedInputs.add(target)
+    authorizeOpenedInput(target)
     return target
+  })
+
+  // A reusable stamp palette crosses the renderer boundary only through a
+  // person-selected file. Main enforces the v1 64 KiB or v2 8 MiB cap and creates a new file
+  // exclusively, so a stale save dialog cannot replace unrelated contents.
+  ipcMain.handle('stampLibrary:open', async (event) => {
+    assertTrustedIpc(event)
+    const scripted = isDev ? process.env.WPT_DEV_STAMP_LIBRARY_OPEN : undefined
+    const chosen = scripted ? null : await dialog.showOpenDialog({
+      title: 'Import stamp library',
+      defaultPath: (await defaultSaveDir()) ?? app.getPath('home'),
+      properties: ['openFile'],
+      filters: [{ name: 'LedgerPDF stamp library', extensions: ['json'] }]
+    })
+    if (!scripted && (chosen?.canceled || !chosen?.filePaths[0])) return null
+    return readStampLibraryFile(path.resolve(scripted ?? chosen!.filePaths[0]), verifyCanonicalGraphicStamp)
+  })
+
+  ipcMain.handle('stampLibrary:save', async (event, raw: unknown) => {
+    assertTrustedIpc(event)
+    const scripted = isDev ? process.env.WPT_DEV_STAMP_LIBRARY_SAVE : undefined
+    const chosen = scripted ? null : await dialog.showSaveDialog({
+      title: 'Export stamp library',
+      defaultPath: path.join((await defaultSaveDir()) ?? app.getPath('home'), 'Stamp Library.wptstamps.json'),
+      filters: [{ name: 'LedgerPDF stamp library', extensions: ['json'] }]
+    })
+    if (!scripted && (chosen?.canceled || !chosen?.filePath)) return null
+    const selected = path.resolve(scripted ?? chosen!.filePath)
+    const target = /\.wptstamps\.json$/i.test(selected) ? selected : selected.replace(/\.json$/i, '') + '.wptstamps.json'
+    await writeStampLibraryFileExclusive(target, raw as StampLibrary, verifyCanonicalGraphicStamp)
+    return target
+  })
+
+  ipcMain.handle('graphicStamp:choose', async (event) => {
+    assertTrustedIpc(event)
+    // The environment seam is confined to a dev launch and still requires a
+    // person-style button click in the renderer. Hidden tests never show a dialog.
+    const scripted = isDev ? process.env.WPT_DEV_GRAPHIC_STAMP : undefined
+    let chosenPath: string | undefined = scripted ? path.resolve(scripted) : undefined
+    if (!chosenPath) {
+      const chosen = await dialog.showOpenDialog({
+        title: 'Choose graphic stamp PNG',
+        defaultPath: configuredDocumentsDir(),
+        properties: ['openFile'],
+        filters: [{ name: 'PNG image', extensions: ['png'] }]
+      })
+      if (chosen.canceled || !chosen.filePaths[0]) return null
+      chosenPath = path.resolve(chosen.filePaths[0])
+    }
+    if (path.extname(chosenPath).toLowerCase() !== '.png') return { ok: false, error: 'Choose a PNG file.' }
+    const info = await stat(chosenPath)
+    if (!info.isFile() || info.size > 1024 * 1024) {
+      return { ok: false, error: 'Graphic stamp must be a PNG of at most 1 MiB.' }
+    }
+    const result = await runEngine({ cmd: 'canonicalize_stamp', path: chosenPath })
+    if (!result.ok) return { ok: false, error: result.error }
+    const asset = result.asset as GraphicAsset
+    checkGraphicAsset(asset.id, asset)
+    return { ok: true, asset }
+  })
+
+  ipcMain.handle('graphicStamp:verify', async (event, asset: unknown) => {
+    assertTrustedIpc(event)
+    return verifyCanonicalGraphicStamp(asset as GraphicAsset)
   })
 
   /** Discard the working copy and autosave sibling once a binder is closed. */
@@ -1170,7 +1379,7 @@ function registerIpc(): void {
     if (res.canceled || !res.filePaths[0]) return null
     const target = path.resolve(res.filePaths[0])
     if (!isSourcePath(target)) return null
-    allowedInputs.add(target)
+    authorizeOpenedInput(target)
     return target
   })
 
@@ -1250,6 +1459,7 @@ function registerIpc(): void {
   ipcMain.handle('shell:reveal', (_e, p: unknown) => {
     assertTrustedIpc(_e)
     const target = assertAllowed(allowedOutputs, p, 'revealed output')
+    if (isDev && backgroundTest) return
     shell.showItemInFolder(target)
   })
 
@@ -1315,12 +1525,15 @@ function createWindow(): void {
   const win = new BrowserWindow({
     width: 1440,
     height: 920,
-    minWidth: 1100,
+    minWidth: 600,
     minHeight: 700,
     backgroundColor: '#F7F6F2',
     title: 'LedgerPDF',
     show: false,
+    focusable: !backgroundTest,
+    skipTaskbar: backgroundTest,
     webPreferences: {
+      backgroundThrottling: !backgroundTest,
       preload: path.join(__dirname, '../preload/index.js'),
       contextIsolation: true,
       nodeIntegration: false,
@@ -1340,15 +1553,35 @@ function createWindow(): void {
     rejectLiveRequests(windowContentsId, 'the binder window closed')
   })
 
-  // This application never needs browser permissions, webviews, or navigation.
-  // Deny them centrally so a future renderer bug cannot silently widen scope.
-  win.webContents.session.setPermissionRequestHandler((_wc, _permission, callback) => callback(false))
-  win.webContents.session.setPermissionCheckHandler(() => false)
+  // The tape's explicit Copy buttons need sanitized text writes. Grant only
+  // that permission to this window's own main frame at the loaded app URL;
+  // every other browser permission remains denied (including clipboard read).
+  const rendererUrl = isDev && process.env.ELECTRON_RENDERER_URL
+    ? process.env.ELECTRON_RENDERER_URL : RENDERER_ENTRY_URL
+  const allowClipboardWrite = (
+    webContents: Electron.WebContents | null, permission: string,
+    requestingUrl: string | undefined, isMainFrame: boolean
+  ): boolean => {
+    if (permission !== 'clipboard-sanitized-write' || !webContents || !trustedWebContents.has(webContents.id) ||
+        !isMainFrame || !requestingUrl) return false
+    try {
+      const requested = new URL(requestingUrl)
+      const expected = new URL(rendererUrl)
+      return requested.protocol === expected.protocol && requested.host === expected.host &&
+        requested.pathname === expected.pathname
+    } catch {
+      return false
+    }
+  }
+  win.webContents.session.setPermissionRequestHandler((wc, permission, callback, details) =>
+    callback(allowClipboardWrite(wc, permission, details.requestingUrl, details.isMainFrame)))
+  win.webContents.session.setPermissionCheckHandler((wc, permission, _origin, details) =>
+    allowClipboardWrite(wc, permission, details.requestingUrl, details.isMainFrame))
   win.webContents.on('will-attach-webview', (event) => event.preventDefault())
   win.webContents.on('will-navigate', (event) => event.preventDefault())
 
   win.once('ready-to-show', () => {
-    win.show()
+    if (!backgroundTest) win.show()
     /**
      * Dev seam: close the window after N ms, leaving the process running.
      *
@@ -1413,7 +1646,7 @@ function createWindow(): void {
         .split(path.delimiter)
         .map((p) => path.resolve(p.trim()))
         .filter(isSourcePath)
-      for (const p of paths) allowedInputs.add(p)
+      for (const p of paths) authorizeOpenedInput(p)
       // Optional: lets the smoke test drive a real export through IPC + the
       // engine without a save dialog. The packaged variant matters more than
       // the dev one — until it existed, no export had ever run through the
@@ -1516,6 +1749,7 @@ function createWindow(): void {
   win.on('closed', () => {
     app.removeListener('before-quit', noteQuit)
     if (liveWindow !== win) return
+    agentSessionCanonical.clear()
     liveWindow = null
     liveWindowReady = false
     liveWindowBlock = null

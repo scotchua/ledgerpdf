@@ -61,7 +61,8 @@ Optional MCP client ─local stdio─ MCP server ─same session model/engine─
   on reopen and before and after export.
 - **The binder PDF is the document.** Saving writes the assembled pages plus the
   editable session — page order, bookmarks, reviewer names/initials, mark
-  positions and notes, and calculator tape entries — stored inside the PDF at two
+  positions and notes, calculator tape entries, and the binder's saved
+  calculator memory when set — stored inside the PDF at two
   anchors (`spike/CARRIER-SPIKE.md`). The session records where each page came
   from as provenance. A compilation handoff also retains input paths and hashes,
   disposition reasons, filing proposals and reasons, verified source quotations
@@ -129,6 +130,63 @@ the next restart.
 
 An MCP client can receive file paths and names, page counts/order/rotation,
 bookmark titles, and mark/tape metadata.
+
+The edit-copy tools also return editable text, nearby text on the same row,
+coordinates, and revision hashes. The preview returns both text values and a
+count of tape links affected by the change. Preview images stay in the
+desktop app. Applying an edit writes a separate PDF containing the prior and
+replacement text, the actor, and the source revision. Treat the edited PDF
+as containing both values when sharing it. An editable binder save retains
+that record. A flattened binder export omits the edit record.
+
+An authorized agent can read field labels, positions and current text or
+checkbox values in a supported PDF form. The fill preview returns the proposed
+and current values and a revision-bound preview ID. A multi-field preview
+returns the values and page locations for each field in the proposed set.
+Page images and cropped
+previews stay in the desktop app. Apply writes an exclusive new PDF in an
+approved folder. Forms containing a protected field are refused before values
+or images are returned.
+
+For page extraction, a standalone agent with approved folder access can read
+the original page labels and choose an ordered set of physical pages. The
+preview includes the selected labels and counts of omitted links and bookmarks.
+Save rechecks the source revision and folder grants, then publishes the verified
+pages to a new filename. A working review binder must go through its ordinary
+send-out export before page extraction.
+
+Cropping follows the same local source selection and exclusive publication
+checks. The agent receives the logical label, page dimensions, old and new
+crop boxes, and margins in points. A recipient of the cropped file also
+receives the content outside the visible box.
+
+Redaction renders the visible pages locally. LedgerPDF replaces the selected
+rectangle with black pixels before encoding the new page images, then reopens
+the PDF and checks its structure, pixel contents and absence of native text.
+Only these final page images go into the copy. Content visible elsewhere
+remains readable. The desktop shows the original and masked page previews.
+Authorized agents receive source page labels, geometry, revision hashes
+and the mask, and can create a new PDF within their standalone folder grants.
+The source file and its unredacted contents still exist at their original path.
+
+For a searchable scan copy, recognition runs on the device. An authorized
+agent receives estimated words, word rectangles, confidence and page labels
+for its selected page. These can contain the full contents of the scan.
+In standalone mode, an agent with access to the source and destination folders
+can create the copy. Saving writes the recognized words into the new PDF along with the backend
+name and the source revision hash. Recipients can search and extract them.
+LedgerPDF labels the saved layer as OCR and keeps its words ineligible for
+certified tape links. If another program removes that label, desktop and
+agent search identify wholly invisible text layers as unverified. Certifying
+a figure also requires visible ink at each selected character. Page images
+stay on the device.
+
+An authorized agent can compare two pages from saved PDFs in approved folders.
+The comparison returns revision hashes, page numbers, changes in native text
+lines, and regions where the sampled page images differ. Text includes what
+the PDF text layer contains, which can include text beneath other content.
+The desktop comparison displays page images locally. The agent receives text
+and coordinates. This operation reads both PDFs without creating a file.
 
 **It can also receive the page content itself.** `binder_read_page` returns a
 page's embedded text, `binder_read_cells` returns a spreadsheet page's parsed

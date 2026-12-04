@@ -1,0 +1,687 @@
+import { useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
+import type { EditCopyEdit, EditCopyPreview, EditCopyTargets, ImageCopyEdit,
+  ImageCopyPreview, ImageCopyReplacement, ImageCopyTargets } from '../../../shared/edit-copy'
+
+type Source = { sourceId: string; name: string }
+type Target = EditCopyTargets['targets'][number]
+type ImageTarget = ImageCopyTargets['targets'][number]
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : 'The PDF could not be read. Choose it again.'
+}
+
+function imageUrl(base64: string): string {
+  return `data:image/png;base64,${base64}`
+}
+
+function position(rect: [number, number, number, number]): string {
+  return `${Math.round(rect[0] * 100)}% from left, ${Math.round(rect[1] * 100)}% from top`
+}
+
+function targetLabel(target: Target): string {
+  return `${target.text}, ${position(target.rect)}${target.row && target.row !== target.text ? `, ${target.row}` : ''}` +
+    (target.fontStrategy === 'substitute-vera' ? `, optional ${target.replacementFont} substitution` : '')
+}
+
+/** Resolve a touch against the actual target rectangle, then a 44px minimum area. */
+function targetAtPoint<T extends { id: string; rect: [number, number, number, number] }>(
+  targets: T[], x: number, y: number, width: number, height: number): { target?: T; nearby?: T[] } {
+  const measured = targets.map((target) => {
+    const [left, top, right, bottom] = target.rect
+    const x1 = left * width, y1 = top * height, x2 = right * width, y2 = bottom * height
+    const cx = (x1 + x2) / 2, cy = (y1 + y2) / 2
+    const distance = Math.hypot(Math.max(x1 - x, 0, x - x2), Math.max(y1 - y, 0, y - y2))
+    const exact = x >= x1 && x <= x2 && y >= y1 && y <= y2
+    const expanded = Math.abs(x - cx) <= Math.max(22, (x2 - x1) / 2) &&
+      Math.abs(y - cy) <= Math.max(22, (y2 - y1) / 2)
+    return { target, distance, exact, expanded }
+  })
+  const exact = measured.filter((item) => item.exact)
+  if (exact.length === 1) return { target: exact[0].target }
+  if (exact.length > 1) return { nearby: exact.map((item) => item.target) }
+  const nearby = measured.filter((item) => item.expanded).sort((a, b) => a.distance - b.distance)
+  if (!nearby.length) return {}
+  if (nearby.length === 1 || nearby[1].distance - nearby[0].distance > 3)
+    return { target: nearby[0].target }
+  return { nearby: nearby.filter((item) => item.distance - nearby[0].distance <= 3).map((item) => item.target) }
+}
+
+export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.JSX.Element {
+  const dialog = useRef<HTMLElement>(null)
+  const closeRef = useRef<() => void>(() => {})
+  const chooseButton = useRef<HTMLButtonElement>(null)
+  const replacementInput = useRef<HTMLInputElement>(null)
+  const replacementButton = useRef<HTMLButtonElement>(null)
+  const pageImage = useRef<HTMLImageElement>(null)
+  const restoreButton = useRef<HTMLButtonElement>(null)
+  const doneButton = useRef<HTMLButtonElement>(null)
+  const previewSection = useRef<HTMLElement>(null)
+  const generation = useRef(0)
+  const saveInFlight = useRef(false)
+  const expectedSha = useRef<string | null>(null)
+  const [source, setSource] = useState<Source | null>(null)
+  const [mode, setMode] = useState<'text' | 'image'>('text')
+  const [pageIndex, setPageIndex] = useState(0)
+  const [pageDraft, setPageDraft] = useState('1')
+  const [targets, setTargets] = useState<EditCopyTargets | null>(null)
+  const [showSubstitution, setShowSubstitution] = useState(false)
+  const [acceptSubstitution, setAcceptSubstitution] = useState(false)
+  const [imageTargets, setImageTargets] = useState<ImageCopyTargets | null>(null)
+  const [documentInfo, setDocumentInfo] = useState<Pick<EditCopyTargets, 'sha256' | 'pageCount' | 'parentSha256'> | null>(null)
+  const [targetId, setTargetId] = useState<string | null>(null)
+  const [imageTargetId, setImageTargetId] = useState<string | null>(null)
+  const [nearbyIds, setNearbyIds] = useState<string[]>([])
+  const [replacement, setReplacement] = useState('')
+  const [textAction, setTextAction] = useState<'replace' | 'remove'>('replace')
+  const [replacementImage, setReplacementImage] = useState<ImageCopyReplacement | null>(null)
+  const [preview, setPreview] = useState<EditCopyPreview | null>(null)
+  const [imagePreview, setImagePreview] = useState<ImageCopyPreview | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [loadingMore, setLoadingMore] = useState(false)
+  const [choosing, setChoosing] = useState(false)
+  const [choosingPng, setChoosingPng] = useState(false)
+  const [previewing, setPreviewing] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [restoring, setRestoring] = useState(false)
+  const [restoreConfirm, setRestoreConfirm] = useState(false)
+  const [error, setError] = useState('')
+  const [saved, setSaved] = useState<{ output: string; outputSha256: string; kind: 'edit' | 'image' | 'restore' } | null>(null)
+
+  const selected = mode === 'text' ? targets?.targets.find((item) => item.id === targetId) ?? null : null
+  const selectedImage = mode === 'image' ? imageTargets?.targets.find((item) => item.id === imageTargetId) ?? null : null
+  const validTargets = mode === 'text' && targets?.pageIndex === pageIndex ? targets : null
+  const validImageTargets = mode === 'image' && imageTargets?.pageIndex === pageIndex ? imageTargets : null
+  // Preview is cancellable: changing the page, run, or replacement invalidates
+  // its token and the late response is discarded. File dialogs/save stay locked.
+  const working = choosing || choosingPng || loading || loadingMore || saving || restoring
+
+  useEffect(() => {
+    const prior = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const background = document.querySelector<HTMLElement>('.app')
+    if (background) background.inert = true
+    chooseButton.current?.focus()
+    return () => {
+      ++generation.current
+      if (background) background.inert = false
+      if (prior?.isConnected) prior.focus()
+    }
+  }, [])
+  useEffect(() => {
+    const onDocumentKey = (event: KeyboardEvent): void => {
+      if (event.isComposing) return
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        closeRef.current()
+      } else if (event.key === 'Tab' && dialog.current && !dialog.current.contains(document.activeElement)) {
+        event.preventDefault()
+        const controls = [...dialog.current.querySelectorAll<HTMLElement>(
+          'button:not(:disabled), input:not(:disabled), textarea:not(:disabled), [tabindex="0"]'
+        )].filter((item) => item.offsetParent !== null)
+        ;(event.shiftKey ? controls.at(-1) : controls[0])?.focus()
+      }
+    }
+    document.addEventListener('keydown', onDocumentKey, true)
+    return () => document.removeEventListener('keydown', onDocumentKey, true)
+  }, [])
+  useEffect(() => { if (saved) doneButton.current?.focus() }, [saved])
+  useEffect(() => { if (restoreConfirm) restoreButton.current?.focus() }, [restoreConfirm])
+  useEffect(() => {
+    if (!preview && !imagePreview) return
+    previewSection.current?.scrollIntoView({ block: 'start', behavior: 'auto' })
+    previewSection.current?.focus({ preventScroll: true })
+  }, [preview, imagePreview])
+  useEffect(() => {
+    if (dialog.current && !dialog.current.contains(document.activeElement))
+      dialog.current.focus({ preventScroll: true })
+  }, [choosing, choosingPng, loading, loadingMore, previewing, saving, restoring, targets, imageTargets, saved])
+
+  useEffect(() => {
+    if (!source) return
+    const run = ++generation.current
+    setLoading(true)
+    setError('')
+    setTargets(null)
+    setImageTargets(null)
+    setPreview(null)
+    setImagePreview(null)
+    void (mode === 'text'
+      ? window.wpt.editCopyTargets(source.sourceId, pageIndex, expectedSha.current ?? undefined,
+        undefined, showSubstitution ? 'substitute-vera' : undefined)
+      : window.wpt.imageCopyTargets(source.sourceId, pageIndex, expectedSha.current ?? undefined))
+      .then((result) => {
+        if (run !== generation.current) return
+        if (expectedSha.current && result.sha256 !== expectedSha.current) throw new Error('The PDF changed. Choose it again.')
+        expectedSha.current = result.sha256
+        setDocumentInfo({ sha256: result.sha256, pageCount: result.pageCount, parentSha256: result.parentSha256 })
+        if (mode === 'text') setTargets(result as EditCopyTargets)
+        else setImageTargets(result as ImageCopyTargets)
+        setPageDraft(String(pageIndex + 1))
+      })
+      .catch((reason: unknown) => {
+        if (run !== generation.current) return
+        setError(errorText(reason))
+      })
+      .finally(() => { if (run === generation.current) setLoading(false) })
+    return () => { ++generation.current }
+  }, [source, pageIndex, mode, showSubstitution])
+
+  const invalidate = (): void => {
+    ++generation.current
+    setPreviewing(false)
+    setPreview(null)
+    setImagePreview(null)
+    setError('')
+    setNearbyIds([])
+  }
+
+  const close = (): void => {
+    if (saving || restoring || saveInFlight.current) return
+    ++generation.current
+    onClose()
+  }
+  closeRef.current = close
+
+  const choose = async (): Promise<void> => {
+    if (working) return
+    invalidate()
+    const run = ++generation.current
+    setChoosing(true)
+    setError('')
+    try {
+      const chosen = await window.wpt.editCopyOpen()
+      if (run !== generation.current || !chosen) return
+      expectedSha.current = null
+      setSource(chosen)
+      setPageIndex(0)
+      setPageDraft('1')
+      setTargets(null)
+      setShowSubstitution(false)
+      setAcceptSubstitution(false)
+      setImageTargets(null)
+      setDocumentInfo(null)
+      setTargetId(null)
+      setImageTargetId(null)
+      setReplacement('')
+      setReplacementImage(null)
+      setPreview(null)
+      setRestoreConfirm(false)
+      setSaved(null)
+    } catch (reason) {
+      if (run === generation.current) setError(errorText(reason))
+    } finally {
+      if (run === generation.current) setChoosing(false)
+    }
+  }
+
+  const changePage = (next: number): void => {
+    if (!documentInfo || working || next < 0 || next >= documentInfo.pageCount || next === pageIndex) return
+    invalidate()
+    setTargetId(null)
+    setAcceptSubstitution(false)
+    setImageTargetId(null)
+    setReplacement('')
+    setReplacementImage(null)
+    setRestoreConfirm(false)
+    setPageIndex(next)
+    setPageDraft(String(next + 1))
+  }
+
+  const submitPage = (): void => {
+    const number = Number(pageDraft)
+    if (!documentInfo || !Number.isInteger(number) || number < 1 || number > documentInfo.pageCount) {
+      setPageDraft(String(pageIndex + 1))
+      return
+    }
+    changePage(number - 1)
+  }
+
+  const select = (target: Target): void => {
+    if (working) return
+    invalidate()
+    setTargetId(target.id)
+    setAcceptSubstitution(false)
+    setTextAction('replace')
+    setReplacement(target.text)
+    setRestoreConfirm(false)
+    requestAnimationFrame(() => replacementInput.current?.focus())
+  }
+
+  const selectImage = (target: ImageTarget): void => {
+    if (working) return
+    invalidate()
+    setImageTargetId(target.id)
+    setReplacementImage(null)
+    setRestoreConfirm(false)
+    requestAnimationFrame(() => replacementButton.current?.focus())
+  }
+
+  const switchMode = (next: 'text' | 'image'): void => {
+    if (working || next === mode) return
+    invalidate()
+    setTargetId(null)
+    setAcceptSubstitution(false)
+    setImageTargetId(null)
+    setReplacement('')
+    setReplacementImage(null)
+    setMode(next)
+    setShowSubstitution(false)
+  }
+
+  const toggleSubstitution = (enabled: boolean): void => {
+    if (working || previewing) return
+    invalidate()
+    setTargets(null)
+    setTargetId(null)
+    setReplacement('')
+    setTextAction('replace')
+    setAcceptSubstitution(false)
+    setShowSubstitution(enabled)
+  }
+
+  const selectFromPage = (event: React.MouseEvent<HTMLDivElement>): void => {
+    const image = pageImage.current
+    const current = mode === 'text' ? validTargets : validImageTargets
+    if (!current?.pageImage || !image || working || current.capped) return
+    const bounds = image.getBoundingClientRect()
+    const x = event.clientX - bounds.left, y = event.clientY - bounds.top
+    if (x < 0 || y < 0 || x > bounds.width || y > bounds.height) return
+    const choice = targetAtPoint<{ id: string; rect: [number, number, number, number] }>(
+      current.targets, x, y, bounds.width, bounds.height)
+    if (choice.target) {
+      if (mode === 'text') select(choice.target as Target)
+      else selectImage(choice.target as ImageTarget)
+      return
+    }
+    if (choice.nearby?.length) {
+      invalidate()
+      setTargetId(null)
+      setImageTargetId(null)
+      setReplacement('')
+      setReplacementImage(null)
+      setNearbyIds(choice.nearby.map((item) => item.id))
+      requestAnimationFrame(() => {
+        const first = [...(dialog.current?.querySelectorAll<HTMLButtonElement>(
+          mode === 'text' ? '.edit-copy-target-list button' : '.edit-copy-image-target-list button') ?? [])]
+          .find((item) => item.dataset.targetId === choice.nearby?.[0].id)
+        first?.scrollIntoView({ block: 'nearest' })
+        first?.focus({ preventScroll: true })
+      })
+    }
+  }
+
+  const loadMore = async (): Promise<void> => {
+    const prior = mode === 'text' ? validTargets : validImageTargets
+    if (!source || !prior || prior.nextOffset == null || working || previewing) return
+    const run = ++generation.current
+    setLoadingMore(true)
+    setError('')
+    try {
+      const next = mode === 'text'
+        ? await window.wpt.editCopyTargets(source.sourceId, pageIndex, prior.sha256,
+          prior.nextOffset ?? undefined, showSubstitution ? 'substitute-vera' : undefined)
+        : await window.wpt.imageCopyTargets(source.sourceId, pageIndex, prior.sha256, prior.nextOffset ?? undefined)
+      if (run !== generation.current) return
+      if (next.sha256 !== prior.sha256 || next.pageIndex !== pageIndex)
+        throw new Error('The PDF changed while loading more targets. Choose it again.')
+      const seen = new Set(prior.targets.map((item) => item.id))
+      const added = next.targets.filter((item) => !seen.has(item.id))
+      if (!added.length && next.nextOffset === prior.nextOffset)
+        throw new Error('No more targets could be loaded on this page.')
+      if (mode === 'text') setTargets({ ...(next as EditCopyTargets), targets: [...(prior as EditCopyTargets).targets, ...(added as Target[])],
+        pageImage: prior.pageImage ?? next.pageImage })
+      else setImageTargets({ ...(next as ImageCopyTargets), targets: [...(prior as ImageCopyTargets).targets, ...(added as ImageTarget[])],
+        pageImage: prior.pageImage ?? next.pageImage })
+    } catch (reason) {
+      if (run === generation.current) setError(errorText(reason))
+    } finally {
+      if (run === generation.current) setLoadingMore(false)
+    }
+  }
+
+  const substitute = selected?.fontStrategy === 'substitute-vera'
+  const edit: EditCopyEdit | null = source && validTargets && selected &&
+    (!substitute || (showSubstitution && acceptSubstitution && textAction === 'replace')) &&
+    (textAction === 'remove' || (replacement.trim() && replacement !== selected.text))
+    ? { pageIndex, targetId: selected.id, expectedSha256: validTargets.sha256,
+      ...(textAction === 'remove' ? { operation: 'remove' as const } : { replacement }),
+      ...(substitute ? { fontStrategy: 'substitute-vera' as const } : {}) }
+    : null
+  const imageEdit: ImageCopyEdit | null = source && validImageTargets && selectedImage && replacementImage
+    ? { pageIndex, targetId: selectedImage.id, expectedSha256: validImageTargets.sha256,
+      replacementId: replacementImage.replacementId, expectedReplacementSha256: replacementImage.sha256 }
+    : null
+
+  const choosePng = async (): Promise<void> => {
+    if (!source || !selectedImage || working) return
+    invalidate()
+    setReplacementImage(null)
+    const run = ++generation.current
+    setChoosingPng(true)
+    try {
+      const chosen = await window.wpt.imageCopyChoose(source.sourceId)
+      if (run === generation.current) setReplacementImage(chosen)
+    } catch (reason) {
+      if (run === generation.current) setError(errorText(reason))
+    } finally {
+      if (run === generation.current) setChoosingPng(false)
+    }
+  }
+
+  const makePreview = async (): Promise<void> => {
+    if (!source || !edit || working || previewing) return
+    const request = edit
+    const run = ++generation.current
+    setPreviewing(true)
+    setError('')
+    setPreview(null)
+    try {
+      const result = await window.wpt.editCopyPreview(source.sourceId, request)
+      if (run !== generation.current) return
+      if (result.sha256 !== request.expectedSha256 || result.pageIndex !== request.pageIndex ||
+          result.targetId !== request.targetId || result.after !== (request.replacement ?? '') ||
+          (request.fontStrategy === 'substitute-vera' &&
+            (result.fontStrategy !== 'substitute-vera' || result.sourceFont !== selected?.sourceFont ||
+             result.replacementFont !== selected?.replacementFont || !result.beforeImage || !result.afterImage))) {
+        throw new Error('The preview no longer matches this edit. Preview it again.')
+      }
+      setPreview(result)
+    } catch (reason) {
+      if (run === generation.current) setError(errorText(reason))
+    } finally {
+      if (run === generation.current) setPreviewing(false)
+    }
+  }
+
+  const makeImagePreview = async (): Promise<void> => {
+    if (!source || !imageEdit || working || previewing) return
+    const request = imageEdit
+    const run = ++generation.current
+    setPreviewing(true)
+    setError('')
+    setImagePreview(null)
+    try {
+      const result = await window.wpt.imageCopyPreview(source.sourceId, request)
+      if (run !== generation.current) return
+      if (result.sha256 !== request.expectedSha256 || result.pageIndex !== request.pageIndex ||
+          result.targetId !== request.targetId || result.replacementSha256 !== request.expectedReplacementSha256) {
+        throw new Error('The image preview no longer matches this selection. Preview it again.')
+      }
+      setImagePreview(result)
+    } catch (reason) {
+      if (run === generation.current) setError(errorText(reason))
+    } finally {
+      if (run === generation.current) setPreviewing(false)
+    }
+  }
+
+  const save = async (): Promise<void> => {
+    if (!source || !edit || !preview || working || saveInFlight.current) return
+    saveInFlight.current = true
+    const request = edit
+    const previewId = preview.previewId
+    const run = ++generation.current
+    setSaving(true)
+    setError('')
+    try {
+      const result = await window.wpt.editCopySave(source.sourceId, request, previewId)
+      if (run !== generation.current) return
+      if (result) setSaved({ ...result, kind: 'edit' })
+    } catch (reason) {
+      if (run === generation.current) setError(errorText(reason))
+    } finally {
+      saveInFlight.current = false
+      if (run === generation.current) setSaving(false)
+    }
+  }
+
+  const saveImage = async (): Promise<void> => {
+    if (!source || !imageEdit || !imagePreview || working || saveInFlight.current) return
+    saveInFlight.current = true
+    const request = imageEdit
+    const run = ++generation.current
+    setSaving(true)
+    setError('')
+    try {
+      const result = await window.wpt.imageCopySave(source.sourceId, request, imagePreview.previewId)
+      if (run === generation.current && result) setSaved({ ...result, kind: 'image' })
+    } catch (reason) {
+      if (run === generation.current) setError(errorText(reason))
+    } finally {
+      saveInFlight.current = false
+      if (run === generation.current) setSaving(false)
+    }
+  }
+
+  const restore = async (): Promise<void> => {
+    if (!source || !documentInfo?.parentSha256 || working || saveInFlight.current) return
+    saveInFlight.current = true
+    const run = ++generation.current
+    setRestoring(true)
+    setError('')
+    try {
+      const result = await window.wpt.editCopyRestore(source.sourceId, documentInfo.sha256)
+      if (run !== generation.current) return
+      if (result) setSaved({ ...result, kind: 'restore' })
+    } catch (reason) {
+      if (run === generation.current) setError(errorText(reason))
+    } finally {
+      saveInFlight.current = false
+      if (run === generation.current) setRestoring(false)
+    }
+  }
+
+  const trapKeys = (event: React.KeyboardEvent): void => {
+    event.stopPropagation()
+    if (event.nativeEvent.isComposing || event.key !== 'Tab') return
+    const controls = [...(dialog.current?.querySelectorAll<HTMLElement>(
+      'button:not(:disabled), input:not(:disabled), textarea:not(:disabled), [tabindex="0"]'
+    ) ?? [])].filter((item) => item.offsetParent !== null)
+    if (!controls.length) return
+    const first = controls[0]
+    const last = controls[controls.length - 1]
+    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus() }
+    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus() }
+  }
+
+  const displayedTargets = mode === 'text' ? validTargets : validImageTargets
+  const displayedTargetId = mode === 'text' ? targetId : imageTargetId
+
+  return createPortal(<div className="edit-copy-backdrop">
+    <section ref={dialog} className="edit-copy-workspace" role="dialog" tabIndex={-1} aria-modal="true" aria-label="Edit a copy of a PDF"
+      onKeyDown={trapKeys}>
+      <header className="edit-copy-head">
+        <div><h2>Edit a copy of a PDF</h2><p>Choose a saved PDF on disk. Unsaved binder changes are not included. The open binder stays as is.</p></div>
+        <button type="button" aria-label="Close Edit a copy" onClick={close} disabled={saving || restoring}>Close</button>
+      </header>
+      {saved ? <div className="edit-copy-saved" role="status">
+        <h3>{saved.kind === 'restore' ? 'Original restored as a new copy' :
+          saved.kind === 'image' ? 'Image edited copy saved' : 'Edited copy saved'}</h3>
+        <p>{saved.output}</p>
+        <button ref={doneButton} type="button" onClick={close}>Done</button>
+      </div> : <>
+        <div className="edit-copy-source">
+          <button ref={chooseButton} type="button" onClick={() => void choose()} disabled={working}>
+            {source ? 'Choose a different PDF…' : 'Choose a PDF…'}
+          </button>
+          <span>{source?.name ?? 'Select an on-disk PDF to begin.'}</span>
+        </div>
+        {source && <>
+          <div className="edit-copy-mode" role="group" aria-label="Edit copy target type">
+            <button type="button" aria-pressed={mode === 'text'} onClick={() => switchMode('text')} disabled={working}>Text</button>
+            <button type="button" aria-pressed={mode === 'image'} onClick={() => switchMode('image')} disabled={working}>Image</button>
+          </div>
+          <nav className="edit-copy-page-nav" aria-label="Edit copy page navigation">
+            <button type="button" onClick={() => changePage(pageIndex - 1)} disabled={working || !documentInfo || pageIndex === 0}>Previous page</button>
+            <label>Page <input aria-label="Edit copy page number" inputMode="numeric" type="number" min={1}
+              max={documentInfo?.pageCount} value={pageDraft} disabled={working || !documentInfo}
+              onChange={(event) => setPageDraft(event.target.value)} onBlur={submitPage}
+              onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); submitPage() } }} />
+              {documentInfo ? `of ${documentInfo.pageCount}` : ''}</label>
+            <button type="button" onClick={() => changePage(pageIndex + 1)} disabled={working || !documentInfo || pageIndex >= documentInfo.pageCount - 1}>Next page</button>
+          </nav>
+          {loading && <p className="edit-copy-progress" role="status">Reading page {pageIndex + 1}…</p>}
+          {mode === 'text' && <div className="edit-copy-font-discovery-wrap">
+            <label className="edit-copy-font-discovery">
+              <input type="checkbox" checked={showSubstitution} disabled={working || previewing}
+                onChange={(event) => toggleSubstitution(event.target.checked)} />
+              Show text runs that can be replaced using Bitstream Vera Sans
+            </label>
+            {showSubstitution && <p className="edit-copy-font-note">Additional runs use a different font and may change weight, style, width and spacing. Choose one exact run, then confirm the substitution before previewing.</p>}
+          </div>}
+          {displayedTargets && <div className="edit-copy-content">
+            <div className={`edit-copy-page${displayedTargets.pageImage && !displayedTargets.capped ? ' is-pickable' : ''}`}
+              aria-label={`Page ${pageIndex + 1} ${mode === 'text' ? 'native text' : 'image use'} positions`} onClick={selectFromPage}>
+              {displayedTargets.pageImage ? <img ref={pageImage} src={imageUrl(displayedTargets.pageImage)}
+                alt={`PDF page ${pageIndex + 1}; tap a ${mode === 'text' ? 'printed text run' : 'printed image'} to choose it`} />
+                : <div className="edit-copy-no-image">Page image unavailable. Select a target by its position.</div>}
+              {displayedTargets.pageImage && displayedTargets.targets.map((target) => <span key={`box:${target.id}`}
+                className={`edit-copy-target-box${target.id === displayedTargetId ? ' is-selected' : ''}`}
+                data-target-id={target.id} data-target-top={target.rect[1]}
+                style={{ left: `${target.rect[0] * 100}%`, top: `${target.rect[1] * 100}%`,
+                  width: `${(target.rect[2] - target.rect[0]) * 100}%`,
+                  height: `${(target.rect[3] - target.rect[1]) * 100}%` }} />)}
+            </div>
+            <div className="edit-copy-detail">
+              {mode === 'text' && validTargets && <>
+              <h3>Native text on page {pageIndex + 1}</h3>
+              <p>{validTargets.capped
+                ? 'Choose a numbered run, or load all runs to enable tapping this page.'
+                : 'Tap printed text or choose its numbered run. Identical words are separate targets.'}</p>
+              {nearbyIds.length > 0 && <p className="edit-copy-ambiguity" role="status">
+                Several runs are close here. Choose the exact one from the highlighted list rows.
+              </p>}
+              <div className="edit-copy-target-list" aria-label="Exact native text runs">
+                {validTargets.targets.length ? validTargets.targets.map((target, index) =>
+                  <button key={target.id} type="button" className={target.id === targetId ? 'is-selected' : nearbyIds.includes(target.id) ? 'is-nearby' : ''}
+                    data-target-id={target.id} data-target-top={target.rect[1]} data-target-left={target.rect[0]}
+                    aria-pressed={target.id === targetId} aria-label={`Run ${index + 1}: ${targetLabel(target)}`}
+                    disabled={working} onClick={() => select(target)}>
+                    <strong>{target.text}</strong><small>Run {index + 1} · {target.row && target.row !== target.text ? `${target.row} · ` : ''}{position(target.rect)}
+                      {target.fontStrategy === 'substitute-vera' && ' · Font substitution available'}</small>
+                  </button>) : <p>No editable native text runs on this page.</p>}
+              </div>
+              <p className="edit-copy-target-count" role="status">
+                Showing {validTargets.targets.length} of {validTargets.targetCount} native runs.
+                {validTargets.capped && validTargets.nextOffset == null ? ' The remaining runs are unavailable.' : ''}
+              </p>
+              {validTargets.nextOffset != null && <button type="button" onClick={() => void loadMore()} disabled={working || previewing}>
+                {loadingMore ? 'Loading more…' : 'Load more text runs'}
+              </button>}
+              {selected && <div className="edit-copy-editor">
+                {substitute && <section className="edit-copy-font-choice" aria-label="Font substitution choice">
+                  <p>Original font: <bdi>{selected.sourceFont}</bdi></p>
+                  <p>Replacement font: <strong>{selected.replacementFont}</strong></p>
+                  <p>Weight, style, character width and spacing can change. Check both page images before saving.</p>
+                  <label><input type="checkbox" checked={acceptSubstitution} disabled={working}
+                    onChange={(event) => { invalidate(); setAcceptSubstitution(event.target.checked) }} />
+                    Use {selected.replacementFont} for this run</label>
+                </section>}
+                <div className="edit-copy-actions" role="group" aria-label="Text edit">
+                  <button type="button" aria-pressed={textAction === 'replace'} disabled={working}
+                    onClick={() => { invalidate(); setTextAction('replace') }}>Replace text</button>
+                  <button type="button" aria-pressed={textAction === 'remove'} disabled={working || substitute}
+                    onClick={() => { invalidate(); setTextAction('remove') }}>Remove text run</button>
+                </div>
+                {textAction === 'remove'
+                  ? <p>The original words stay in this copy’s edit history. Use a redaction tool for confidential text.</p>
+                  : <><label htmlFor="edit-copy-replacement">Replacement text</label>
+                <input ref={replacementInput} id="edit-copy-replacement" value={replacement} disabled={working}
+                  onChange={(event) => { invalidate(); setReplacement(event.target.value) }} /></>}
+                <div className="edit-copy-actions">
+                  <button type="button" onClick={() => { invalidate(); setTargetId(null); setReplacement('') }} disabled={working}>Back to targets</button>
+                  <button type="button" onClick={() => void makePreview()} disabled={!edit || working || previewing}>
+                    {previewing ? 'Previewing…' : textAction === 'remove' ? 'Preview removal' : 'Preview edit'}</button>
+                </div>
+              </div>}
+              </>}
+              {mode === 'image' && validImageTargets && <>
+                <h3>Images on page {pageIndex + 1}</h3>
+                <p>{validImageTargets.capped
+                  ? 'Choose a numbered image use, or load all images to enable tapping this page.'
+                  : 'Tap the exact image on the page or choose its numbered use. Shared artwork can have several uses.'}</p>
+                {nearbyIds.length > 0 && <p className="edit-copy-ambiguity" role="status">
+                  Several image uses are close here. Choose the exact one from the highlighted list rows.
+                </p>}
+                <div className="edit-copy-target-list edit-copy-image-target-list" aria-label="Exact image uses">
+                  {validImageTargets.targets.length ? validImageTargets.targets.map((target, index) =>
+                    <button key={target.id} type="button" className={target.id === imageTargetId ? 'is-selected' : nearbyIds.includes(target.id) ? 'is-nearby' : ''}
+                      data-target-id={target.id} data-target-top={target.rect[1]} data-target-left={target.rect[0]}
+                      aria-pressed={target.id === imageTargetId}
+                      aria-label={`Image use ${index + 1}: ${target.width} by ${target.height} pixels, ${position(target.rect)}`}
+                      disabled={working} onClick={() => selectImage(target)}>
+                      <strong>Image use {index + 1}</strong>
+                      <small>{target.width} × {target.height} pixels · {position(target.rect)}</small>
+                    </button>) : <p>No replaceable image uses on this page.</p>}
+                </div>
+                <p className="edit-copy-target-count" role="status">
+                  Showing {validImageTargets.targets.length} of {validImageTargets.targetCount} image uses.
+                  {validImageTargets.capped && validImageTargets.nextOffset == null ? ' The remaining images are unavailable.' : ''}
+                </p>
+                {validImageTargets.nextOffset != null && <button type="button" onClick={() => void loadMore()} disabled={working || previewing}>
+                  {loadingMore ? 'Loading more…' : 'Load more image uses'}
+                </button>}
+                {selectedImage && <div className="edit-copy-editor">
+                  <p>Selected image use {(validImageTargets.targets.findIndex((item) => item.id === selectedImage.id)) + 1} · {position(selectedImage.rect)}</p>
+                  <div className="edit-copy-image-replacement">
+                    <button ref={replacementButton} type="button" onClick={() => void choosePng()} disabled={working}>
+                      {replacementImage ? 'Choose another PNG…' : 'Choose replacement PNG…'}</button>
+                    <span>{replacementImage?.name ?? 'No replacement PNG selected.'}</span>
+                  </div>
+                  <div className="edit-copy-actions">
+                    <button type="button" onClick={() => { invalidate(); setImageTargetId(null); setReplacementImage(null) }} disabled={working}>Back to image uses</button>
+                    <button type="button" onClick={() => void makeImagePreview()} disabled={!imageEdit || working || previewing}>
+                      {previewing ? 'Previewing…' : 'Preview image replacement'}</button>
+                  </div>
+                </div>}
+              </>}
+            </div>
+          </div>}
+          {preview && edit && <section ref={previewSection} className="edit-copy-preview" aria-label="Edit preview" tabIndex={-1}>
+            <h3>Preview before saving</h3>
+            <p>Page {pageIndex + 1} · Run {(validTargets?.targets.findIndex((item) => item.id === targetId) ?? -1) + 1} · {selected?.row || selected?.text} · {selected ? position(selected.rect) : ''}</p>
+            {preview.fontStrategy === 'substitute-vera' && <p className="edit-copy-font-preview">This run changes from
+              {' '}<bdi>{preview.sourceFont}</bdi> to <strong>{preview.replacementFont}</strong>. Compare the page images for changed appearance and spacing.</p>}
+            <div className="edit-copy-values"><p><strong>Before</strong> <span>{preview.before}</span></p>
+              <p><strong>After</strong> <span>{textAction === 'remove' ? 'Text run removed' : preview.after}</span></p></div>
+            {preview.affectedLinks > 0 && <p className="edit-copy-links">{preview.affectedLinks} saved tape source link{preview.affectedLinks === 1 ? '' : 's'} on this page will need review in the edited copy.</p>}
+            <div className="edit-copy-preview-images">
+              {preview.beforeImage && <figure><img src={imageUrl(preview.beforeImage)} alt="Page before edit" /><figcaption>Before</figcaption></figure>}
+              {preview.afterImage && <figure><img src={imageUrl(preview.afterImage)} alt="Page after edit" /><figcaption>After</figcaption></figure>}
+            </div>
+            <div className="edit-copy-actions">
+              <button type="button" onClick={() => { invalidate(); setPreview(null) }} disabled={working}>{textAction === 'remove' ? 'Back to edit' : 'Edit replacement'}</button>
+              <button type="button" className="edit-copy-primary" onClick={() => void save()} disabled={working}>Save edited copy…</button>
+            </div>
+          </section>}
+          {imagePreview && imageEdit && <section ref={previewSection} className="edit-copy-preview" aria-label="Image edit preview" tabIndex={-1}>
+            <h3>Preview image replacement before saving</h3>
+            <p>Page {pageIndex + 1} · Image use {(validImageTargets?.targets.findIndex((item) => item.id === imageTargetId) ?? -1) + 1} · {selectedImage ? position(selectedImage.rect) : ''}</p>
+            <div className="edit-copy-values"><p><strong>Before</strong> <span>{imagePreview.before}</span></p>
+              <p><strong>After</strong> <span>{imagePreview.after}</span></p></div>
+            {imagePreview.affectedLinks > 0 && <p className="edit-copy-links">{imagePreview.affectedLinks} saved tape source link{imagePreview.affectedLinks === 1 ? '' : 's'} on this page will need review in the edited copy.</p>}
+            <div className="edit-copy-preview-images">
+              {imagePreview.beforeImage && <figure><img src={imageUrl(imagePreview.beforeImage)} alt="Page before image replacement" /><figcaption>Before</figcaption></figure>}
+              {imagePreview.afterImage && <figure><img src={imageUrl(imagePreview.afterImage)} alt="Page after image replacement" /><figcaption>After</figcaption></figure>}
+            </div>
+            <div className="edit-copy-actions">
+              <button type="button" onClick={invalidate} disabled={working}>Back to image selection</button>
+              <button type="button" className="edit-copy-primary" onClick={() => void saveImage()} disabled={working}>Save image edited copy…</button>
+            </div>
+          </section>}
+          {documentInfo?.parentSha256 && <div className="edit-copy-restore">
+            {restoreConfirm ? <>
+              <p>Choose the PDF this copy was edited from, then choose a new destination and name. Nothing is written until both choices are confirmed. This copy and the open binder stay unchanged.</p>
+              <button type="button" onClick={() => setRestoreConfirm(false)} disabled={working}>Back</button>
+              <button ref={restoreButton} type="button" onClick={() => void restore()} disabled={working}>Choose prior PDF and save new copy…</button>
+            </> : <button type="button" onClick={() => { invalidate(); setRestoreConfirm(true) }} disabled={working}>
+              Restore original as a new copy…</button>}
+          </div>}
+        </>}
+        {error && <p className="edit-copy-error" role="alert">{error}</p>}
+        <footer className="edit-copy-foot">Tab moves between controls. Escape closes this workspace. Every save creates a separate PDF.</footer>
+      </>}
+    </section>
+  </div>, document.body)
+}

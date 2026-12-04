@@ -17,9 +17,23 @@
  * refuse to open the file instead, which is the right failure for a record.
  */
 import { handoffSchema, type CompilationHandoff } from './handoff'
+import { footingExceptionCoverSnapshot, footingExceptionsSchema, migrateLegacyFootingExceptions, recordFootingException, type FootingException } from './footing-exceptions'
+import { z } from 'zod'
+import type { BookmarkIndexPlan, IndexBookmark } from '../../shared/bookmark-index'
+import type { RecipientPreviewBinder } from '../../shared/recipient-page-preview-desktop'
+import { checkGraphicState, usedGraphicAssets, type GraphicAsset, type GraphicStamp } from '../../shared/graphic-stamps'
 
-// v7 preserves human filing decisions independently of agent evidence and document quality.
-export const SESSION_FORMAT_VERSION = 7
+// v8 preserves figure destinations and independent footing exceptions.
+// v9 adds graphic artwork; v10 protects the saved calculator register;
+// v12 preserves exact connector endpoint identities across saved copies;
+// v13 records an independently linked printed stated-total occurrence.
+export const SESSION_FORMAT_VERSION = 13
+const STATED_SOURCE_SESSION_VERSION = 13
+const PAIRED_CONNECTOR_SESSION_VERSION = 12
+const MEMORY_SESSION_VERSION = 10
+const DETACHED_FINDING_SESSION_VERSION = 11
+const GRAPHIC_SESSION_VERSION = 9
+const TEXT_SESSION_VERSION = 8
 
 // ------------------------------------------------------------------- types
 
@@ -57,6 +71,10 @@ export interface SourceDoc {
 
 export interface BinderPage {
   id: string
+  /** Exact native logical label from the imported PDF, anchored to this page ID. */
+  sourceLabel?: string
+  /** Original input bytes and ordinal, retained when an editable PDF becomes its own source. */
+  evidenceOrigin?: { fingerprint: string; sourceIndex: number }
   source: string
   /** 0-based index in the source document. Never changes. */
   index: number
@@ -161,9 +179,9 @@ export interface UserBookmark extends Provenance {
  * hanging the question off a tick puts an "agreed" glyph on the very thing it
  * is questioning.
  */
-export type MarkKind = 'tick' | 'cross' | 'text' | 'note' | 'conn' | 'date'
+export type MarkKind = 'tick' | 'cross' | 'text' | 'note' | 'conn' | 'date' | 'graphic'
 
-const MARK_KINDS: readonly MarkKind[] = ['tick', 'cross', 'text', 'note', 'conn', 'date']
+const MARK_KINDS: readonly MarkKind[] = ['tick', 'cross', 'text', 'note', 'conn', 'date', 'graphic']
 
 /**
  * Mark glyphs and colours. These mirror engine appearance.MARK_COLORS: they are
@@ -180,7 +198,8 @@ export const MARK_GLYPH: Record<MarkKind, string> = {
   // Drawn as a ring around its label, so the glyph is the label itself.
   conn: '',
   // Drawn from the stored calendar date, not from a symbolic glyph.
-  date: ''
+  date: '',
+  graphic: ''
 }
 
 export const MARK_COLOR: Record<MarkKind, string> = {
@@ -197,7 +216,8 @@ export const MARK_COLOR: Record<MarkKind, string> = {
   // disagreed. Must match engine appearance.MARK_COLORS['conn'].
   conn: 'rgb(112,58,148)',
   // Same content family as lettered stamps: factual blue, not a judgment.
-  date: 'rgb(26,84,153)'
+  date: 'rgb(26,84,153)',
+  graphic: 'currentColor'
 }
 
 /** Calendar date as seen on the machine where the mark was placed. */
@@ -364,6 +384,8 @@ export interface StatusDef {
 export interface PageStatus {
   /** StatusDef id. */
   status: string
+  /** The finding already represents this automatic Open stamp in the queue. */
+  footingExceptionId?: string
   /** Who set it, and when — the same review record marks and tapes carry. */
   by?: string
   at?: string
@@ -445,6 +467,13 @@ export function numbering(session: Session): Numbering {
   return { ...DEFAULT_NUMBERING, ...(session.numbering ?? {}) }
 }
 
+/** Logical label shown by PDF viewers for this final binder position. */
+export function formatBinderPageLabel(session: Session, index: number): string {
+  const config = numbering(session)
+  if (config.enabled) return formatPageNumber(index, session.pages.length, config)
+  return session.pages[index]?.sourceLabel ?? String(index + 1)
+}
+
 /** Where the number sits, normalized to the page as displayed. */
 export function numberAnchor(corner: Numbering['corner']): { nx: number; ny: number } {
   const inset = 0.055
@@ -484,6 +513,8 @@ export function isShapeKind(k: ToolKind): k is ShapeKind {
  * exactly what the engine's geometry module consumes.
  */
 export interface Mark extends Provenance {
+  assetId?: string
+  meaning?: string
   id: string
   page: string
   kind: MarkKind
@@ -504,6 +535,8 @@ export interface Mark extends Provenance {
    * clickable half; this is the half that survives being printed.
    */
   refTarget?: string
+  /** Reciprocal stable mark ID for a confirmed new connector pair. */
+  peerMarkId?: string
   /** ISO timestamp — part of the review record. */
   created?: string
 }
@@ -530,6 +563,9 @@ export interface Link extends Provenance {
   target: string
   /** Clickable rect in visual coords: [nx0, ny0, nx1, ny1]. */
   rect: [number, number, number, number]
+  /** New connector links derive both endpoints from current mark positions. */
+  connectorFromMarkId?: string
+  connectorToMarkId?: string
   /** What the reference is about — for the journal and the inventory. */
   label?: string
   created?: string
@@ -559,11 +595,122 @@ export type TapeOp = '+' | '-' | '×' | '÷'
 
 export const TAPE_OPS: readonly TapeOp[] = ['+', '-', '×', '÷']
 
+const fraction = z.number().min(0).max(1)
+const tapeSourceSchema = z.object({
+  page: z.string().min(1),
+  rect: z.tuple([fraction, fraction, fraction, fraction]).refine(([l, t, r, b]) => l < r && t < b),
+  text: z.string().min(1),
+  context: z.string().optional(),
+  sourceIndex: z.number().int().nonnegative(),
+  fingerprint: z.string().regex(/^[a-f0-9]{64}$/)
+})
+export type TapeSource = z.infer<typeof tapeSourceSchema>
+
+/** Search rounds rotated bounds to five decimals. Keep distinct printed rows separate. */
+export function samePrintedOccurrence(first: TapeSource | undefined, second: TapeSource): boolean {
+  if (!first || first.sourceIndex !== second.sourceIndex || first.fingerprint !== second.fingerprint) return false
+  const matches = (box: number[], tolerance: number) =>
+    box.every((edge, i) => Math.abs(edge - second.rect[i]) < tolerance)
+  // Within one binder page, direct source identity stays strict even if a
+  // second text object happens to occupy the same visual rectangle.
+  if (first.page === second.page) return matches(first.rect, 0.00001)
+  if (first.text !== second.text) return false
+  // The same original source page can be imported as another binder page at
+  // any quarter-turn, including no turn. Five-decimal bounds on each copy can
+  // differ slightly beyond 1e-5 after transforms and independent rounding.
+  // 2e-5 is about 0.012 pt on Letter paper, far below a separate printed row.
+  const [x0, y0, x1, y1] = first.rect
+  return matches(first.rect, 0.00002) ||
+    matches([1 - y1, x0, 1 - y0, x1], 0.00002) ||
+    matches([1 - x1, 1 - y1, 1 - x0, 1 - y0], 0.00002) ||
+    matches([y0, 1 - x1, y1, 1 - x0], 0.00002)
+}
+
+export function tapeSourceIdentity(session: Session, page: BinderPage) {
+  if (page.source === BINDER_SOURCE_ID) {
+    // A linked binder page without recorded origin cannot substantiate an old
+    // source jump. Keep its source text, but omit the clickable destination.
+    return page.evidenceOrigin ?? { fingerprint: undefined, sourceIndex: page.index }
+  }
+  return {
+    fingerprint: session.sources.find((src) => src.id === page.source)?.fingerprint?.sha256,
+    sourceIndex: page.index
+  }
+}
+
+export function tapeSourceAvailable(session: Session, source: TapeSource): boolean {
+  if (!tapeSourceSchema.safeParse(source).success) return false
+  const page = session.pages.find((candidate) => candidate.id === source.page)
+  if (!page) return false
+  const identity = tapeSourceIdentity(session, page)
+  return !!identity.fingerprint && identity.fingerprint === source.fingerprint &&
+    identity.sourceIndex === source.sourceIndex
+}
+
+/** One whole printed figure, with the exact sign/currency layouts the picker accepts. */
+export function printedFigureCents(text: string): number | null {
+  if (typeof text !== 'string') return null
+  let magnitude = text
+  let negative = false
+  if (magnitude.startsWith('(') && magnitude.endsWith(')')) {
+    magnitude = magnitude.slice(1, -1)
+    negative = true
+  } else if (/^[-−]/.test(magnitude)) {
+    magnitude = magnitude.slice(1)
+    negative = true
+  } else if (magnitude.endsWith('-')) {
+    magnitude = magnitude.slice(0, -1)
+    negative = true
+  } else if (/^[£€$][-−]/.test(magnitude)) {
+    magnitude = magnitude.slice(0, 1) + magnitude.slice(2)
+    negative = true
+  }
+  const match = /^[£€$]?((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+))(?:\.([0-9]{1,2}))?$/.exec(magnitude)
+  // JavaScript's $ also matches before one final newline; a printed source
+  // must match the entire extracted token, as Python fullmatch does.
+  if (!match || match[0] !== magnitude) return null
+  const whole = match[1].replace(/,/g, '').replace(/^0+/, '') || '0'
+  // A safe cent value has at most 14 whole-dollar digits. Avoid turning an
+  // arbitrarily long extracted token into a huge BigInt first.
+  if (whole.length > 14) return null
+  const cents = BigInt(whole) * 100n + BigInt((match[2] ?? '').padEnd(2, '0') || '0')
+  if (cents > BigInt(Number.MAX_SAFE_INTEGER)) return null
+  const amount = Number(cents)
+  // Tape entries store a decimal value, so retain the picker's historical
+  // requirement that converting cents to that value replays the same cents.
+  if (Math.round(amount / 100 * 100) !== amount) return null
+  return negative ? -amount : amount
+}
+
+/** A saved stated total must use the same printed token and an unambiguous sign. */
+export function statedSourceCents(source: TapeSource): number | null {
+  if (!tapeSourceSchema.safeParse(source).success) return null
+  const cents = printedFigureCents(source.text)
+  return cents !== null && !Object.is(cents, -0) ? cents : null
+}
+
+function statedSourceError(session: Session, tape: Tape): string | undefined {
+  const source = tape?.footing?.statedSource
+  if (!source) return undefined
+  if (!Array.isArray(tape.entries)) return 'The stated-total tape lines are damaged.'
+  if (!tapeSourceSchema.safeParse(source).success ||
+      statedSourceCents(source) !== tape.footing?.expectedCents) {
+    return 'The stated-total source is damaged or does not equal the recorded signed total.'
+  }
+  if (tape.entries.some((entry) => entry && samePrintedOccurrence(entry.source, source))) {
+    return 'The stated total reuses a printed addend occurrence.'
+  }
+  return undefined
+}
+
 export interface TapeEntry {
   value: number
   op: TapeOp
+  /** An immutable record of an agent-appended row. Absent on human and legacy rows. */
+  addedBy?: 'agent'
   /** Optional per-line label — the "Note" column. */
   note?: string
+  source?: TapeSource
 }
 
 export interface Tape extends Provenance {
@@ -574,6 +721,7 @@ export interface Tape extends Provenance {
   ny: number
   /** The lines, in the order they were keyed. */
   entries: TapeEntry[]
+  footing?: { expectedCents: number; toleranceCents: number; requestId?: string; requestDigest?: string; statedSource?: TapeSource }
   /** Section number shown in the line labels ("2 - 1"). */
   section?: number
   /** Optional caption above the numbers, e.g. "Repairs & maintenance". */
@@ -628,6 +776,8 @@ export interface Session {
   bookmarkPages?: Record<string, string>
   /** Review marks (ticks, crosses, lettered stamps), anchored to page ids. */
   marks?: Mark[]
+  graphicAssets?: Record<string, GraphicAsset>
+  graphicStamps?: GraphicStamp[]
   /** Cross-page references, anchored to page ids at both ends. */
   links?: Link[]
   /** Reviewer initials, stamped as the author of new marks. */
@@ -647,6 +797,9 @@ export interface Session {
   legend?: Legend
   /** Calculator tapes, anchored to page ids exactly as marks are. */
   tapes?: Tape[]
+  /** Binder-wide 10-key register in exact safe cents. Absent means empty; zero is stored. */
+  calculatorMemoryCents?: number
+  footingExceptions?: FootingException[]
   /** Drawn annotations — rectangles, ellipses, lines, arrows, highlights, notes. */
   shapes?: Shape[]
   /** The firm's status legend. Absent = the built-in three. */
@@ -676,7 +829,7 @@ export interface Session {
    * references are wrong — so this is what lets the app say so rather than let
    * a reviewer follow a reference to the wrong page.
    */
-  cover?: { path: string; narrative?: string; pages: string; filingDecisions?: string }
+  cover?: { path: string; narrative?: string; pages: string; filingDecisions?: string; footingExceptions?: string }
 }
 
 export interface BookmarkNode {
@@ -698,11 +851,13 @@ export interface BookmarkNode {
 }
 
 export interface ExportSpec {
+  bookmark_index_preview_id?: string
+  graphicAssets?: Record<string, GraphicAsset>
   sources: Record<string, string>
   /** The editable session, stored inside the binder. Absent on a flattened copy. */
   session?: Session
   source_fingerprints?: Record<string, SourceFingerprint>
-  pages: Array<{ id: string; source: string; index: number; rotate: number }>
+  pages: Array<{ id: string; source: string; index: number; rotate: number; label?: string }>
   bookmarks: BookmarkNode[]
   /** Engine-side annotation specs — review marks, tapes and shapes. */
   annotations: Array<Record<string, unknown>>
@@ -710,7 +865,7 @@ export interface ExportSpec {
    * Internal links, a separate array because the engine builds them in its own
    * pass (binder.py step 4) against the final page order.
    */
-  links?: Array<{ page: string; target_page: string; rect_n: number[] }>
+  links?: Array<{ page: string; target_page: string; rect_n: number[]; target_point_n?: [number, number] }>
   /**
    * Burn our marks into the page content instead of writing them as
    * annotations. For a binder that leaves the building: nothing to drag off,
@@ -733,7 +888,9 @@ export interface ProbeWire {
   n_pages: number
   /** Absent for PDFs; "image" when the engine wrapped a picture into a page. */
   kind?: string
-  pages: Array<{ index: number; rotate: number; mediabox: number[]; cropbox: number[] | null }>
+  pages: Array<{ index: number; rotate: number; mediabox: number[]; cropbox: number[] | null; source_label?: string }>
+  /** Optional metadata issues do not stop page import. */
+  warnings?: string[]
   outline: Array<{ title: string; dest_page: number | null; children: unknown[] }>
   image?: { pixels: number[]; lossless: boolean; reason: string }
   /**
@@ -756,7 +913,38 @@ export interface ProbeWire {
 // --------------------------------------------------------------- construction
 
 export function newSession(): Session {
-  return { formatVersion: SESSION_FORMAT_VERSION, sources: [], pages: [], seq: 0 }
+  return { formatVersion: TEXT_SESSION_VERSION, sources: [], pages: [], seq: 0 }
+}
+
+/** Repair old counters using every live or historically retained generated ID. */
+function sequenceHighWater(session: Partial<Session>): number {
+  let maximum = Number.isSafeInteger(session.seq) && (session.seq ?? -1) >= 0 ? session.seq! : 0
+  const see = (value: unknown): void => {
+    if (typeof value !== 'string') return
+    const match = /^(?:src|pg|mk|tp|sh|ln|bm|je|fx|run)_(\d+)$/.exec(value)
+    if (!match) return
+    const number = Number(match[1])
+    if (Number.isSafeInteger(number)) maximum = Math.max(maximum, number)
+  }
+  for (const list of [session.sources, session.pages, session.marks, session.tapes,
+    session.shapes, session.links, session.bookmarks, session.journal]) {
+    if (!Array.isArray(list)) continue
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue
+      see(item.id)
+      if ('run' in item) see(item.run)
+    }
+  }
+  for (const finding of session.footingExceptions ?? []) {
+    see(finding.id)
+    see(finding.page)
+    see(finding.markId)
+    see(finding.tapeId)
+    see(finding.run)
+    for (const followUp of finding.followUps ?? []) see(followUp.run)
+  }
+  see(session.activeRun)
+  return maximum
 }
 
 /**
@@ -791,7 +979,10 @@ export function baseName(p: string): string {
  * Importing the same file twice is allowed and yields a distinct source.
  */
 export function addSource(session: Session, probe: ProbeWire): Session {
-  let seq = session.seq
+  let seq = sequenceHighWater(session)
+  if (seq + probe.n_pages + 1 > Number.MAX_SAFE_INTEGER) {
+    throw new Error('The binder has no remaining safe IDs for imported pages.')
+  }
   const sourceId = `src_${++seq}`
   const source: SourceDoc = {
     id: sourceId,
@@ -817,6 +1008,7 @@ export function addSource(session: Session, probe: ProbeWire): Session {
     const quarter = (((p.rotate % 360) + 360) % 360) % 180 !== 0
     return {
       id: `pg_${++seq}`,
+      ...(p.source_label !== undefined ? { sourceLabel: p.source_label } : {}),
       source: sourceId,
       index: p.index,
       rotate: 0,
@@ -861,7 +1053,8 @@ export function rebindToBinder(
   session: Session,
   probe: ProbeWire,
   workingPath: string,
-  binderName: string
+  binderName: string,
+  changedEvidencePageIds: string[] = []
 ): { session: Session; error?: string } {
   if (probe.n_pages !== session.pages.length) {
     return {
@@ -881,6 +1074,7 @@ export function rebindToBinder(
     ...(probe.fingerprint ? { fingerprint: probe.fingerprint } : {}),
     outline: normalizeOutline(probe.outline)
   }
+  const changed = new Set(changedEvidencePageIds)
 
   const pages: BinderPage[] = session.pages.map((page, index) => {
     const geometry = probe.pages[index]
@@ -888,8 +1082,13 @@ export function rebindToBinder(
     const cw = Math.abs(box[2] - box[0])
     const ch = Math.abs(box[3] - box[1])
     const quarter = (((geometry.rotate % 360) + 360) % 360) % 180 !== 0
+    const { fingerprint, sourceIndex } = changed.has(page.id)
+      ? { fingerprint: probe.fingerprint?.sha256, sourceIndex: index }
+      : tapeSourceIdentity(session, page)
     return {
       id: page.id,
+      ...(page.sourceLabel !== undefined ? { sourceLabel: page.sourceLabel } : {}),
+      ...(fingerprint ? { evidenceOrigin: { fingerprint, sourceIndex } } : {}),
       source: BINDER_SOURCE_ID,
       index,
       rotate: 0,
@@ -969,7 +1168,8 @@ export function recoverBinderAutosave(
   rebound: Session,
   probe: ProbeWire,
   workingPath: string,
-  binderName: string
+  binderName: string,
+  changedEvidencePageIds: string[] = []
 ): AutosaveRecovery {
   const wrapper = typeof raw === 'object' && raw !== null ? (raw as Record<string, unknown>) : null
   const savedAt = typeof wrapper?.savedAt === 'string' ? wrapper.savedAt : undefined
@@ -996,7 +1196,14 @@ export function recoverBinderAutosave(
     }
   }
 
-  const recovered = rebindToBinder(parsed.session, probe, workingPath, binderName)
+  // A pre-feature autosave has no sourceLabel field. Labels do not identify
+  // page content, so restore any known baseline label by stable page ID.
+  const labelsById = new Map(rebound.pages.map((page) => [page.id, page.sourceLabel]))
+  const withLabels = { ...parsed.session, pages: parsed.session.pages.map((page) =>
+    page.sourceLabel !== undefined || labelsById.get(page.id) === undefined
+      ? page : { ...page, sourceLabel: labelsById.get(page.id) }
+  ) }
+  const recovered = rebindToBinder(withLabels, probe, workingPath, binderName, changedEvidencePageIds)
   if (recovered.error) {
     return { error: recovered.error, ...(savedAt ? { savedAt } : {}) }
   }
@@ -1070,7 +1277,7 @@ export function rotatePages(session: Session, ids: string[], delta: number): Ses
       ny2: Math.max(a.ny, b.ny)
     }
   }
-  const turnLink = (l: Link): Link => {
+  const turnLink = <T extends Pick<Link, 'page' | 'rect'>>(l: T): T => {
     if (!idSet.has(l.page) || !r) return l
     const a = rotateVisual(l.rect[0], l.rect[1], r)
     const b = rotateVisual(l.rect[2], l.rect[3], r)
@@ -1085,7 +1292,10 @@ export function rotatePages(session: Session, ids: string[], delta: number): Ses
       idSet.has(p.id) ? { ...p, rotate: (((p.rotate + delta) % 360) + 360) % 360 } : p
     ),
     ...(session.marks ? { marks: session.marks.map(turn) } : {}),
-    ...(session.tapes ? { tapes: session.tapes.map(turn) } : {}),
+    ...(session.tapes ? { tapes: session.tapes.map((t) => ({
+      ...turn(t), entries: t.entries.map((e) => e.source ? { ...e, source: turnLink(e.source) } : e),
+      ...(t.footing?.statedSource ? { footing: { ...t.footing, statedSource: turnLink(t.footing.statedSource) } } : {})
+    })) } : {}),
     ...(session.shapes ? { shapes: session.shapes.map(turnShape) } : {}),
     ...(session.links ? { links: session.links.map(turnLink) } : {})
   }
@@ -1093,11 +1303,18 @@ export function rotatePages(session: Session, ids: string[], delta: number): Ses
 
 export function deletePages(session: Session, ids: string[]): Session {
   const idSet = new Set(ids)
+  const removedPages = new Map(session.pages.flatMap((page, index) => idSet.has(page.id)
+    ? [[page.id, { pageNumber: index + 1, label: formatBinderPageLabel(session, index) }] as const]
+    : []))
+  const detachesFinding = session.footingExceptions?.some((finding) =>
+    !finding.removedPage && removedPages.has(finding.page)) ?? false
   const pages = session.pages.filter((p) => !idSet.has(p.id))
   // Drop sources that no longer contribute any page.
   const used = new Set(pages.map((p) => p.source))
   return {
     ...session,
+    seq: sequenceHighWater(session),
+    ...(detachesFinding ? { formatVersion: DETACHED_FINDING_SESSION_VERSION } : {}),
     pages,
     sources: session.sources.filter((s) => used.has(s.id)),
     // Anything anchored to a deleted page goes with it (undo restores both).
@@ -1108,6 +1325,10 @@ export function deletePages(session: Session, ids: string[]): Session {
       ? { links: session.links.filter((l) => !idSet.has(l.page) && !idSet.has(l.target)) }
       : {}),
     ...(session.tapes ? { tapes: session.tapes.filter((t) => !idSet.has(t.page)) } : {}),
+    ...(session.footingExceptions ? { footingExceptions: session.footingExceptions.map((finding) =>
+      finding.removedPage || !removedPages.has(finding.page) ? finding
+        : { ...finding, removedPage: removedPages.get(finding.page)! }
+    ) } : {}),
     ...(session.shapes ? { shapes: session.shapes.filter((x) => !idSet.has(x.page)) } : {}),
     ...(session.statuses
       ? {
@@ -1159,7 +1380,147 @@ export function endRun(session: Session): Session {
  * writer goes through, rather than trusting each caller to remember.
  */
 export function toSaved(session: Session): Session {
-  return endRun(session)
+  checkGraphicState(session)
+  for (const tape of session.tapes ?? []) {
+    const error = statedSourceError(session, tape)
+    if (error) throw new Error(`${error} The binder was not saved.`)
+  }
+  const connectorError = validateConnectorSnapshot(session)
+  if (connectorError) throw new Error(`${connectorError} The binder was not saved.`)
+  const livePageIds = new Set(session.pages.map((page) => page.id))
+  const exceptions = footingExceptionsSchema.safeParse(session.footingExceptions ?? [])
+  if (!exceptions.success || exceptions.data.some((item) =>
+    item.removedPage ? livePageIds.has(item.page) : !livePageIds.has(item.page))) {
+    throw new Error('The footing findings have damaged page identity; the binder was not saved.')
+  }
+  if (session.pages.length === 0 && exceptions.data.length > 0) {
+    throw new Error('Add a page before saving this binder so its open footing findings remain in the record.')
+  }
+  if (session.calculatorMemoryCents !== undefined &&
+      !Number.isSafeInteger(session.calculatorMemoryCents)) {
+    throw new Error('The calculator memory is invalid; the binder was not saved.')
+  }
+  const ended = endRun(session)
+  const saved = ended.calculatorMemoryCents === undefined
+    ? { ...ended, seq: sequenceHighWater(ended) }
+    : { ...ended, seq: sequenceHighWater(ended), calculatorMemoryCents: ended.calculatorMemoryCents || 0 }
+  const graphicAssets = usedGraphicAssets(session, true)
+  const hasGraphics = !!Object.keys(graphicAssets).length || !!saved.graphicStamps?.length ||
+    !!saved.marks?.some(mark => mark.kind === 'graphic')
+  const exactConnectors = usesExactConnectorPairs(saved)
+  const hasStatedSource = saved.tapes?.some((tape) => !!tape.footing?.statedSource) ?? false
+  const formatVersion = hasStatedSource ? STATED_SOURCE_SESSION_VERSION
+    : exactConnectors || saved.formatVersion >= PAIRED_CONNECTOR_SESSION_VERSION
+    ? PAIRED_CONNECTOR_SESSION_VERSION
+    : exceptions.data.some((item) => item.removedPage)
+    ? DETACHED_FINDING_SESSION_VERSION
+    : saved.calculatorMemoryCents !== undefined ? MEMORY_SESSION_VERSION
+    : hasGraphics ? GRAPHIC_SESSION_VERSION : TEXT_SESSION_VERSION
+  if (!hasGraphics) {
+    // Keep text-only v8 files byte-compatible with the old model. This also
+    // drops empty graphic fields left after deleting the final stamp.
+    const { graphicAssets: _assets, graphicStamps: _stamps, ...textOnly } = saved
+    return { ...textOnly, formatVersion }
+  }
+  return { ...saved, graphicAssets, formatVersion }
+}
+
+function usesExactConnectorPairs(s: Partial<Session>): boolean {
+  return (Array.isArray(s.marks) && s.marks.some((mark) => mark?.peerMarkId !== undefined)) ||
+    (Array.isArray(s.links) && s.links.some((link) =>
+      link?.connectorFromMarkId !== undefined || link?.connectorToMarkId !== undefined))
+}
+
+/** Same v12 gate at save and reopen. An orphaned peer ID is valid history. */
+function validateConnectorSnapshot(s: Partial<Session>): string | undefined {
+  const exact = usesExactConnectorPairs(s)
+  if (!exact && (s.formatVersion ?? 0) < PAIRED_CONNECTOR_SESSION_VERSION) return undefined
+  if (exact && (s.formatVersion ?? 0) < PAIRED_CONNECTOR_SESSION_VERSION) {
+    return 'The saved connector identities require binder format 12.'
+  }
+  if (!Array.isArray(s.sources) || !Array.isArray(s.pages) ||
+      (s.marks !== undefined && !Array.isArray(s.marks)) ||
+      (s.links !== undefined && !Array.isArray(s.links))) {
+    return 'The saved connector or link inventory is damaged.'
+  }
+  const pairedMarks = (s.marks ?? []).filter(mark => mark?.peerMarkId !== undefined)
+  const ownedLinks = (s.links ?? []).filter(link =>
+    link?.connectorFromMarkId !== undefined || link?.connectorToMarkId !== undefined)
+  const endpointPages = new Set([...pairedMarks.map(mark => mark.page),
+    ...ownedLinks.flatMap(link => [link.page, link.target])])
+  const sourceIds = new Set(s.sources.map((source) => source?.id))
+  const pageIds = new Set(s.pages.map((page) => page?.id))
+  const pairedPages = s.pages.filter(page => endpointPages.has(page?.id))
+  const endpointSources = new Set(pairedPages.map(page => page?.source))
+  const pairedSources = s.sources.filter(source => endpointSources.has(source?.id))
+  if (new Set(pairedSources.map(source => source?.id)).size !== pairedSources.length ||
+      pairedSources.some(source => !source || typeof source.id !== 'string' || !source.id))
+    return 'The saved connector source identities are damaged.'
+  if (new Set(pairedPages.map(page => page?.id)).size !== pairedPages.length ||
+      pairedPages.some((page) => !page || typeof page.id !== 'string' || !page.id ||
+        typeof page.source !== 'string' || !sourceIds.has(page.source) ||
+        !Number.isSafeInteger(page.index) || page.index < 0 ||
+        ![0, 90, 180, 270].includes(page.rotate ?? 0) ||
+        (page.sourceLabel !== undefined && (typeof page.sourceLabel !== 'string' ||
+          page.sourceLabel.length > 2048 || Array.from(page.sourceLabel).length > 1024)))) {
+    return 'The saved connector page identities are damaged.'
+  }
+  const markIds = new Set<string>()
+  const protectedMarkIds = new Set(pairedMarks.flatMap(mark => [mark.id, mark.peerMarkId]))
+  for (const mark of s.marks ?? []) {
+    if (!protectedMarkIds.has(mark?.id) && mark?.peerMarkId === undefined) continue
+    if (!mark || typeof mark !== 'object' || typeof mark.id !== 'string' ||
+        !mark.id || markIds.has(mark.id)) {
+      return 'The saved connector mark identities are damaged.'
+    }
+    markIds.add(mark.id)
+    if (!(MARK_KINDS as readonly string[]).includes(mark.kind) ||
+        typeof mark.page !== 'string' || !pageIds.has(mark.page) ||
+        !validConnectorPosition(mark) ||
+        !Number.isFinite(mark.size) || mark.size < MARK_SIZE_MIN || mark.size > MARK_SIZE_MAX ||
+        (mark.kind === 'date' && !formatCalendarDate(mark.date)) ||
+        (mark.refTarget !== undefined &&
+          (typeof mark.refTarget !== 'string' || !mark.refTarget))) {
+      return 'The saved connector mark positions or page identities are damaged.'
+    }
+    if (mark.peerMarkId === undefined) continue
+    if (mark.kind !== 'conn' || typeof mark.peerMarkId !== 'string' ||
+        !mark.peerMarkId || mark.peerMarkId === mark.id ||
+        typeof mark.text !== 'string' || !VALID_CONNECTOR_LABELS.has(mark.text)) {
+      return 'The saved connector positions or page identities are damaged.'
+    }
+  }
+  const linkIds = new Set<string>()
+  const protectedLinkIds = new Set(ownedLinks.map(link => link.id))
+  for (const link of s.links ?? []) {
+    if (!protectedLinkIds.has(link?.id) && link?.connectorFromMarkId === undefined &&
+        link?.connectorToMarkId === undefined) continue
+    if (!link || typeof link !== 'object' || typeof link.id !== 'string' ||
+        !link.id || linkIds.has(link.id)) {
+      return 'The saved connector link identities are damaged.'
+    }
+    linkIds.add(link.id)
+    if (typeof link.page !== 'string' || !pageIds.has(link.page) ||
+        typeof link.target !== 'string' || !pageIds.has(link.target) ||
+        !Array.isArray(link.rect) || link.rect.length !== 4 ||
+        link.rect.some((value) => typeof value !== 'number' ||
+          !Number.isFinite(value) || value < 0 || value > 1) ||
+        link.rect[0] > link.rect[2] || link.rect[1] > link.rect[3]) {
+      return 'The saved connector link positions or page identities are damaged.'
+    }
+    if (link.connectorFromMarkId === undefined && link.connectorToMarkId === undefined) continue
+    if (typeof link.connectorFromMarkId !== 'string' || !link.connectorFromMarkId ||
+        typeof link.connectorToMarkId !== 'string' || !link.connectorToMarkId ||
+        link.connectorFromMarkId === link.connectorToMarkId) {
+      return 'The saved connector link positions or page identities are damaged.'
+    }
+  }
+  return undefined
+}
+
+function usesGraphicStamps(s: Partial<Session>): boolean {
+  return !!Object.keys(s.graphicAssets ?? {}).length || !!s.graphicStamps?.length ||
+    (Array.isArray(s.marks) && s.marks.some(mark => mark?.kind === 'graphic'))
 }
 
 /** Append to the record. No-op for human actions — see JournalEntry. */
@@ -1311,7 +1672,9 @@ export function addMark(
     created: placed.toISOString(),
     ...(mark.kind === 'date' ? { text: undefined, date: localCalendarDate(placed) } : {})
   }
-  return { session: { ...session, seq, marks: [...(session.marks ?? []), next] }, id }
+  const updated = { ...session, seq, marks: [...(session.marks ?? []), next] }
+  if (mark.kind === 'graphic') checkGraphicState(updated)
+  return { session: updated, id }
 }
 
 /**
@@ -1329,6 +1692,8 @@ export function addLink(
 }
 
 export function updateMark(session: Session, id: string, patch: Partial<Mark>): Session {
+  const finiteClamp = (value: number | undefined, current: number, min: number, max: number): number =>
+    value === undefined || !Number.isFinite(value) ? current : Math.min(max, Math.max(min, value))
   return {
     ...session,
     marks: (session.marks ?? []).map((m) => {
@@ -1340,19 +1705,20 @@ export function updateMark(session: Session, id: string, patch: Partial<Mark>): 
         kind: _kind,
         created: _created,
         date: _date,
+        assetId: _assetId,
+        meaning: _meaning,
+        peerMarkId: _peerMarkId,
+        refTarget: _refTarget,
         ...editable
       } = patch
-      if (m.kind === 'date') delete editable.text
+      if (m.kind === 'date' || m.kind === 'graphic') delete editable.text
       return {
         ...m,
         ...editable,
         // keep a mark on its page and inside it
-        nx: patch.nx === undefined ? m.nx : Math.min(1, Math.max(0, patch.nx)),
-        ny: patch.ny === undefined ? m.ny : Math.min(1, Math.max(0, patch.ny)),
-        size:
-          patch.size === undefined
-            ? m.size
-            : Math.min(MARK_SIZE_MAX, Math.max(MARK_SIZE_MIN, patch.size))
+        nx: finiteClamp(patch.nx, m.nx, 0, 1),
+        ny: finiteClamp(patch.ny, m.ny, 0, 1),
+        size: finiteClamp(patch.size, m.size, MARK_SIZE_MIN, MARK_SIZE_MAX)
       }
     })
   }
@@ -1405,14 +1771,16 @@ export function setPageStatus(
   session: Session,
   pageIds: string[],
   statusId: string,
-  by = ''
+  by = '',
+  footingExceptionId?: string
 ): Session {
   const at = new Date().toISOString()
   // The same signal stamp() uses: an open run means an agent is doing this.
   const provenance = session.activeRun ? { agent: true, run: session.activeRun } : {}
   const statuses = { ...(session.statuses ?? {}) }
   for (const id of pageIds) {
-    statuses[id] = { status: statusId, ...(by ? { by } : {}), at, ...provenance }
+    statuses[id] = { status: statusId, ...(by ? { by } : {}), at, ...provenance,
+      ...(footingExceptionId ? { footingExceptionId } : {}) }
   }
   return { ...session, statuses }
 }
@@ -1648,6 +2016,11 @@ export function tapeMetrics(size?: number): { charW: number; lineH: number; pad:
  * workpaper.
  */
 export function tapeRunning(entries: TapeEntry[]): number[] {
+  return tapeRunningCents(entries).map((cents) => cents / 100)
+}
+
+/** Integer cent replay shared with read-only aggregations; same 10-key steps. */
+export function tapeRunningCents(entries: TapeEntry[]): number[] {
   let cents = 0
   return entries.map((e, i) => {
     const v = e.value
@@ -1667,7 +2040,7 @@ export function tapeRunning(entries: TapeEntry[]): number[] {
       // agent-written session must not be able to poison a total.
       if (v !== 0) cents = Math.round(cents / v)
     }
-    return cents / 100
+    return cents
   })
 }
 
@@ -1682,7 +2055,8 @@ export function toTapeEntry(v: TapeEntry | number): TapeEntry {
     return v < 0 ? { value: -v, op: '-' } : { value: v, op: '+' }
   }
   const op = (TAPE_OPS as readonly string[]).includes(v.op) ? v.op : '+'
-  return { value: v.value, op, ...(v.note ? { note: v.note } : {}) }
+  return { value: v.value, op, ...(v.note ? { note: v.note } : {}), ...(v.source ? { source: v.source } : {}),
+    ...(v.addedBy === 'agent' ? { addedBy: 'agent' as const } : {}) }
 }
 
 /** "1,200.00" / "-50.00" — adding-machine convention, minus sign not parens. */
@@ -1799,7 +2173,11 @@ export function parseAmount(raw: string): number | null {
  * The engine draws these strings verbatim in Courier, so padding with spaces IS
  * the alignment.
  */
-export function tapeLines(tape: Tape): string[] {
+export function tapeEntryLineIndex(tape: Tape, entryIndex: number): number {
+  return (tape.title?.trim() ? 2 : 1) + entryIndex
+}
+
+export function tapeLines(tape: Tape, opts: { includeVariance?: boolean; includeStatedSource?: boolean } = {}): string[] {
   const section = tape.section ?? 1
   const running = tapeRunning(tape.entries)
   // A chain operator is what makes the running value worth showing.
@@ -1813,13 +2191,23 @@ export function tapeLines(tape: Tape): string[] {
     result: formatAmount(running[i])
   }))
   const total = formatAmount(tapeTotal(tape.entries))
+  const varianceCents = tape.footing && Number.isSafeInteger(tape.footing.expectedCents)
+    ? Math.round(tapeTotal(tape.entries) * 100) - tape.footing.expectedCents
+    : null
+  const variance = varianceCents !== null && opts.includeVariance !== false
+    ? `${varianceCents < 0 ? '-' : '+'}${formatAmount(Math.abs(varianceCents) / 100)}`
+    : null
   const headLabel = `${section} - 0`
   const totalLabel = `${section} - T`
+  const varianceLabel = `${section} - V`
+  const statedLabel = `${section} - S`
+  const stated = !!tape.footing?.statedSource && opts.includeVariance !== false && opts.includeStatedSource !== false
 
-  const labelW = Math.max(headLabel.length, totalLabel.length, ...rows.map((r) => r.label.length))
-  const noteW = Math.max(8, ...rows.map((r) => r.note.length), 'Total'.length)
-  const amtW = Math.max(total.length, ...rows.map((r) => r.amount.length), 8)
-  const resW = Math.max(total.length, ...rows.map((r) => r.result.length), 8)
+  const labelW = Math.max(headLabel.length, totalLabel.length, varianceLabel.length, statedLabel.length, ...rows.map((r) => r.label.length))
+  const noteW = Math.max(8, ...rows.map((r) => r.note.length), 'Variance'.length, stated ? 'Stated total'.length : 0)
+  const statedAmount = stated ? formatCents(tape.footing!.expectedCents) : ''
+  const amtW = Math.max(total.length, variance?.length ?? 0, statedAmount.length, ...rows.map((r) => r.amount.length), 8)
+  const resW = Math.max(total.length, variance?.length ?? 0, statedAmount.length, ...rows.map((r) => r.result.length), 8)
 
   // The op column is one character wide even when empty, or the header row
   // comes out a character short and the card's right edge looks ragged.
@@ -1837,7 +2225,13 @@ export function tapeLines(tape: Tape): string[] {
     // values it continues — not in the operand column.
     showResult
       ? line(totalLabel, 'Total', '', '*', total)
-      : line(totalLabel, 'Total', total, '*', '')
+      : line(totalLabel, 'Total', total, '*', ''),
+    ...(stated ? [showResult
+      ? line(statedLabel, 'Stated total', '', '', formatCents(tape.footing!.expectedCents))
+      : line(statedLabel, 'Stated total', formatCents(tape.footing!.expectedCents), '', '')] : []),
+    ...(variance === null ? [] : [showResult
+      ? line(varianceLabel, 'Variance', '', '', variance)
+      : line(varianceLabel, 'Variance', variance, '', '')])
   ]
 }
 
@@ -1846,8 +2240,8 @@ export function tapeSize(tape: Tape): { w: number; h: number } {
   const lines = tapeLines(tape)
   const maxChars = Math.max(1, ...lines.map((l) => l.length))
   return {
-    w: maxChars * TAPE_CHAR_W + 2 * TAPE_PAD,
-    h: lines.length * TAPE_LINE_HEIGHT + 2 * TAPE_PAD
+    w: maxChars * tapeMetrics(tape.size).charW + 2 * tapeMetrics(tape.size).pad,
+    h: lines.length * tapeMetrics(tape.size).lineH + 2 * tapeMetrics(tape.size).pad
   }
 }
 
@@ -1864,12 +2258,27 @@ export function addTape(
     author: tape.author ?? session.reviewer ?? '',
     created: new Date().toISOString()
   }
-  return { session: { ...session, seq, tapes: [...(session.tapes ?? []), next] }, id }
+  if (next.footing?.statedSource) {
+    const error = statedSourceError(session, next)
+    if (error || !tapeSourceAvailable(session, next.footing.statedSource)) throw new Error(error ?? 'The stated-total source is unavailable.')
+  }
+  return { session: { ...session, seq,
+    ...(next.footing?.statedSource ? { formatVersion: STATED_SOURCE_SESSION_VERSION } : {}),
+    tapes: [...(session.tapes ?? []), next] }, id }
 }
 
 export function updateTape(session: Session, id: string, patch: Partial<Tape>): Session {
+  const tape = session.tapes?.find((t) => t.id === id)
+  if (tape?.footing && Object.prototype.hasOwnProperty.call(patch, 'footing') && patch.footing !== tape.footing) return session
+  if (tape && patch.footing?.statedSource &&
+      (statedSourceError(session, { ...tape, ...patch }) || !tapeSourceAvailable(session, patch.footing.statedSource))) return session
+  if (tape?.footing?.statedSource && patch.entries?.some((entry) =>
+    entry && samePrintedOccurrence(entry.source, tape.footing!.statedSource!))) return session
+  if (tape?.footing && patch.entries && (tape.entries.length !== patch.entries.length ||
+    tape.entries.some((e, i) => e.value !== patch.entries![i].value || e.op !== patch.entries![i].op))) return session
   return {
     ...session,
+    ...(patch.footing?.statedSource ? { formatVersion: STATED_SOURCE_SESSION_VERSION } : {}),
     tapes: (session.tapes ?? []).map((t) =>
       t.id === id
         ? {
@@ -1881,6 +2290,39 @@ export function updateTape(session: Session, id: string, patch: Partial<Tape>): 
         : t
     )
   }
+}
+
+/** Save the comparison once. The open finding records the figures as checked. */
+export function compareTapeToStated(session: Session, tapeId: string, expectedTotal: string, statedSource?: TapeSource):
+  { session: Session } | { error: string } {
+  const tape = session.tapes?.find((t) => t.id === tapeId)
+  if (!tape || !tape.entries.length) return { error: 'Add a tape line before checking the stated total.' }
+  if (tape.footing) return { error: 'This comparison is already recorded. Start a new tape to revise it.' }
+  const used = new Set<string>()
+  for (const entry of tape.entries) {
+    if (!entry.source) continue
+    if (!tapeSourceAvailable(session, entry.source)) return { error: 'Relink the unavailable source before checking this tape.' }
+    const key = JSON.stringify([entry.source.page, entry.source.rect])
+    if (used.has(key)) return { error: 'This tape counts the same printed occurrence twice. Select distinct source figures.' }
+    used.add(key)
+  }
+  const expected = parseMoney(expectedTotal)
+  const running = tapeRunningCents(tape.entries)
+  const sum = running[running.length - 1]
+  if (!expected || !Number.isSafeInteger(expected.cents) || !Number.isSafeInteger(sum) ||
+    !Number.isSafeInteger(sum - expected.cents)) return { error: 'Enter a stated total within the supported whole-cent range.' }
+  if (statedSource) {
+    const error = statedSourceError(session, { ...tape, footing: { expectedCents: expected.cents, toleranceCents: 0, statedSource } })
+    if (error) return { error }
+    if (!tapeSourceAvailable(session, statedSource)) return { error: 'The stated-total source is unavailable. Select the printed figure again.' }
+  }
+  const checked = updateTape(session, tape.id, { footing: { expectedCents: expected.cents, toleranceCents: 0,
+    ...(statedSource ? { statedSource } : {}) } })
+  const linked = statedSource ? { ...checked, formatVersion: STATED_SOURCE_SESSION_VERSION } : checked
+  if (sum === expected.cents) return { session: linked }
+  const detail = `${tape.title || 'Calculator tape'} — DOES NOT FOOT. The lines add to ${formatCents(sum)}, ` +
+    `the page states ${formatCents(expected.cents)}. Difference ${formatCents(sum - expected.cents)}.`
+  return recordFootingException(linked, { page: tape.page, tapeId, detail })
 }
 
 /** Key one more line onto a tape. */
@@ -1910,7 +2352,17 @@ export function updateTapeEntry(
 ): Session {
   const tape = (session.tapes ?? []).find((t) => t.id === id)
   if (!tape || index < 0 || index >= tape.entries.length) return session
-  const entries = tape.entries.map((e, i) => (i === index ? { ...e, ...patch } : e))
+  const entries = tape.entries.map((e, i) => {
+    if (i !== index) return e
+    // Figure edits and notes never rewrite who originally appended the line.
+    const { addedBy: _ignored, ...editable } = patch
+    const next = { ...e, ...editable }
+    if (!('source' in patch) &&
+      ((patch.value !== undefined && patch.value !== e.value) || (patch.op !== undefined && patch.op !== e.op))) {
+      delete next.source
+    }
+    return next
+  })
   return updateTape(session, id, { entries })
 }
 
@@ -2016,6 +2468,7 @@ export type Legend = Record<string, string>
  */
 export function markToken(mark: Pick<Mark, 'kind' | 'text'>): string | null {
   if (mark.kind === 'conn' || mark.kind === 'date') return null
+  if (mark.kind === 'graphic') return `Graphic stamp · ${mark.text}`
   if (mark.kind === 'text') return normalizeStamp(mark.text ?? '') || null
   return mark.kind
 }
@@ -2051,7 +2504,7 @@ export const TICKMARK_PRESETS: ReadonlyArray<{ token: string; meaning: string }>
 /** Define or change what a tickmark means. A blank meaning removes the row. */
 export function setLegend(session: Session, token: string, meaning: string): Session {
   const key = token.trim()
-  if (!key) return session
+  if (!key || key.startsWith('Graphic stamp · ')) return session
   const text = sanitizeTitle(meaning).replace(/\s+/g, ' ').slice(0, 120).trim()
   const legend = { ...(session.legend ?? {}) }
   if (!text) delete legend[key]
@@ -2069,26 +2522,24 @@ export function setLegend(session: Session, token: string, meaning: string): Ses
  */
 export function legendEntries(
   session: Session
-): Array<{ token: string; glyph: string; meaning: string; count: number }> {
+): Array<{ token: string; glyph: string; meaning: string; count: number; assetId?: string }> {
   const order = session.pages.map((p) => p.id)
-  const seen = new Map<string, number>()
-  const rank = new Map<string, number>()
+  const seen = new Map<string, { token: string; glyph: string; meaning: string; count: number; assetId?: string }>()
   for (const m of [...(session.marks ?? [])].sort(
     (a, b) => order.indexOf(a.page) - order.indexOf(b.page)
   )) {
     const token = markToken(m)
     if (!token) continue
-    seen.set(token, (seen.get(token) ?? 0) + 1)
-    if (!rank.has(token)) rank.set(token, rank.size)
+    const graphic = m.kind === 'graphic'
+    const identity = graphic ? JSON.stringify([token, m.assetId, m.meaning]) : token
+    const row = seen.get(identity)
+    if (row) row.count++
+    else seen.set(identity, {
+      token, glyph: tokenGlyph(token), ...(graphic ? { assetId: m.assetId } : {}),
+      meaning: graphic ? m.meaning! : session.legend?.[token] ?? '', count: 1
+    })
   }
-  return [...seen.entries()]
-    .sort((a, b) => (rank.get(a[0]) ?? 0) - (rank.get(b[0]) ?? 0))
-    .map(([token, count]) => ({
-      token,
-      glyph: tokenGlyph(token),
-      meaning: session.legend?.[token] ?? '',
-      count
-    }))
+  return [...seen.values()]
 }
 
 /**
@@ -2149,6 +2600,116 @@ export function connectorLabels(): string[] {
   ]
 }
 
+function validConnectorPosition(mark: Mark): boolean {
+  return Number.isFinite(mark.nx) && Number.isFinite(mark.ny) &&
+    mark.nx >= 0 && mark.nx <= 1 && mark.ny >= 0 && mark.ny <= 1
+}
+
+interface ConnectorLookup {
+  pages: Set<string>
+  pageNumbers: Map<string, number>
+  marksById: Map<string, Mark[]>
+  incoming: Map<string, Mark[]>
+  linksByMarkId: Map<string, number[]>
+  links: Link[]
+}
+
+function connectorLookup(session: Session): ConnectorLookup {
+  const marksById = new Map<string, Mark[]>()
+  const incoming = new Map<string, Mark[]>()
+  for (const mark of session.marks ?? []) {
+    const sameId = marksById.get(mark.id)
+    if (sameId) sameId.push(mark)
+    else marksById.set(mark.id, [mark])
+    if (mark.peerMarkId) {
+      const claims = incoming.get(mark.peerMarkId)
+      if (claims) claims.push(mark)
+      else incoming.set(mark.peerMarkId, [mark])
+    }
+  }
+  const links = session.links ?? []
+  const linksByMarkId = new Map<string, number[]>()
+  links.forEach((link, index) => {
+    for (const id of new Set([link.connectorFromMarkId, link.connectorToMarkId])) {
+      if (id) {
+        const owned = linksByMarkId.get(id)
+        if (owned) owned.push(index)
+        else linksByMarkId.set(id, [index])
+      }
+    }
+  })
+  return {
+    pages: new Set(session.pages.map((page) => page.id)),
+    pageNumbers: new Map(session.pages.map((page, index) => [page.id, index + 1])),
+    marksById,
+    incoming,
+    linksByMarkId,
+    links
+  }
+}
+
+const VALID_CONNECTOR_LABELS = new Set(connectorLabels())
+
+function resolveConnectorPeerWithLookup(lookup: ConnectorLookup, mark: Mark): Mark | null {
+  if (mark.kind !== 'conn' || !mark.peerMarkId || !validConnectorPosition(mark)) return null
+  const label = (mark.text ?? '').trim()
+  if (!VALID_CONNECTOR_LABELS.has(label)) return null
+  const currentGroup = lookup.marksById.get(mark.id) ?? []
+  const peerGroup = lookup.marksById.get(mark.peerMarkId) ?? []
+  if (currentGroup.length !== 1 || peerGroup.length !== 1) return null
+  const current = currentGroup[0]
+  const peer = peerGroup[0]
+  if (current.kind !== 'conn' || current.page !== mark.page ||
+      current.nx !== mark.nx || current.ny !== mark.ny ||
+      current.peerMarkId !== mark.peerMarkId || current.text !== mark.text ||
+      current.refTarget !== mark.refTarget ||
+      peer.kind !== 'conn' || peer.id === mark.id ||
+      (peer.text ?? '').trim() !== label || peer.peerMarkId !== mark.id ||
+      !validConnectorPosition(peer) ||
+      (peer.page === mark.page
+        ? mark.refTarget !== undefined || peer.refTarget !== undefined
+        : mark.refTarget !== peer.page || peer.refTarget !== mark.page) ||
+      (lookup.incoming.get(mark.id) ?? []).length !== 1 ||
+      (lookup.incoming.get(peer.id) ?? []).length !== 1 ||
+      !lookup.pages.has(mark.page) || !lookup.pages.has(peer.page)) return null
+  const ownedIndices = new Set([
+    ...(lookup.linksByMarkId.get(mark.id) ?? []),
+    ...(lookup.linksByMarkId.get(peer.id) ?? [])
+  ])
+  if (ownedIndices.size !== 2) return null
+  const owned = [...ownedIndices].map((index) => lookup.links[index])
+  if (!owned.some((link) => link.connectorFromMarkId === mark.id &&
+        link.connectorToMarkId === peer.id && link.page === mark.page && link.target === peer.page) ||
+      !owned.some((link) => link.connectorFromMarkId === peer.id &&
+        link.connectorToMarkId === mark.id && link.page === peer.page && link.target === mark.page)) {
+    return null
+  }
+  return peer
+}
+
+/**
+ * Resolve only a saved, reciprocal identity pair. A matching label alone is
+ * never enough: after removal or rollback, no endpoint is guessed. A third
+ * unpaired mark with the same label does not invalidate the first explicit
+ * pair; any competing identity claim does. Legacy page-only references have
+ * no peer ID and return null.
+ */
+export function resolveConnectorPeer(session: Session, mark: Mark): Mark | null {
+  return resolveConnectorPeerWithLookup(connectorLookup(session), mark)
+}
+
+/** Resolve every exact pair in one indexed pass for reviews and inventories. */
+export function resolvedConnectorPeers(session: Session): Map<string, Mark> {
+  const lookup = connectorLookup(session)
+  const peers = new Map<string, Mark>()
+  for (const mark of session.marks ?? []) {
+    if (!mark.peerMarkId) continue
+    const peer = resolveConnectorPeerWithLookup(lookup, mark)
+    if (peer) peers.set(mark.id, peer)
+  }
+  return peers
+}
+
 /**
  * Place one end of a connector, and close the reference if this is the second
  * end of a pair.
@@ -2159,9 +2720,9 @@ export function connectorLabels(): string[] {
  * reference at somewhere new — a workpaper reference that quietly changes what
  * it points at is worse than one that is obviously incomplete.
  *
- * Pairing writes `refTarget` on both ends (the printed "see p.N", resolved at
- * export so a reorder cannot make it lie) and a `Link` each way (the clickable
- * half). Both halves matter: paper and screen have to agree.
+ * Pairing writes reciprocal mark IDs. The current positions produce both link
+ * footprints and exact destinations at export, so moving either mark never
+ * leaves a clickable region or a landing point at its former position.
  */
 export function placeConnector(
   session: Session,
@@ -2169,6 +2730,12 @@ export function placeConnector(
   author?: string
 ): { session: Session; id: string; paired: boolean; sameSide: boolean } {
   const label = at.label.trim()
+  if (!connectorLabels().includes(label) ||
+      !Number.isFinite(at.nx) || at.nx < 0 || at.nx > 1 ||
+      !Number.isFinite(at.ny) || at.ny < 0 || at.ny > 1 ||
+      !Number.isFinite(at.size) || at.size < MARK_SIZE_MIN || at.size > MARK_SIZE_MAX) {
+    throw new Error('Choose a numbered or lettered connector and a position on the page.')
+  }
   const existing = connectorsUsed(session).get(label) ?? []
   const { session: withMark, id } = addMark(session, {
     page: at.page,
@@ -2185,30 +2752,38 @@ export function placeConnector(
     return { session: withMark, id, paired: false, sameSide: existing.length > 1 }
   }
   const twin = existing[0]
-  // A pair on one page needs no page reference — "see p.4" printed on page 4
-  // is noise — but it is still a legitimate way to tie two figures in one
-  // schedule, so it is placed, just not linked.
-  if (twin.page === at.page) return { session: withMark, id, paired: true, sameSide: true }
-
+  // A surviving end whose old partner was removed or reverted retains its
+  // historical identity. A new same-label mark must not silently become that
+  // old partner by coincidence.
+  if (twin.peerMarkId || twin.refTarget) {
+    return { session: withMark, id, paired: false, sameSide: twin.page === at.page }
+  }
   let out: Session = {
     ...withMark,
+    formatVersion: PAIRED_CONNECTOR_SESSION_VERSION,
     marks: (withMark.marks ?? []).map((m) =>
-      m.id === id ? { ...m, refTarget: twin.page } : m.id === twin.id ? { ...m, refTarget: at.page } : m
+      m.id === id ? { ...m, peerMarkId: twin.id, ...(twin.page !== at.page ? { refTarget: twin.page } : {}) }
+        : m.id === twin.id ? { ...m, peerMarkId: id, ...(twin.page !== at.page ? { refTarget: at.page } : {}) }
+          : m
     )
   }
   out = addLink(out, {
     page: at.page,
     target: twin.page,
     rect: markLinkRect(at.nx, at.ny),
-    label: `Connector ${label}`
+    label: `Connector ${label}`,
+    connectorFromMarkId: id,
+    connectorToMarkId: twin.id
   }).session
   out = addLink(out, {
     page: twin.page,
     target: at.page,
     rect: markLinkRect(twin.nx, twin.ny),
-    label: `Connector ${label}`
+    label: `Connector ${label}`,
+    connectorFromMarkId: twin.id,
+    connectorToMarkId: id
   }).session
-  return { session: out, id, paired: true, sameSide: false }
+  return { session: out, id, paired: true, sameSide: twin.page === at.page }
 }
 
 /**
@@ -2238,7 +2813,9 @@ export function connectorsUsed(session: Session): Map<string, Mark[]> {
     if (m.kind !== 'conn') continue
     const label = (m.text ?? '').trim()
     if (!label) continue
-    used.set(label, [...(used.get(label) ?? []), m])
+    const marks = used.get(label)
+    if (marks) marks.push(m)
+    else used.set(label, [m])
   }
   return used
 }
@@ -2256,7 +2833,10 @@ export function nextConnectorLabel(session: Session, series: 'number' | 'letter'
   const pool = connectorLabels().filter((l) =>
     series === 'number' ? /^\d+$/.test(l) : /^[A-Z]$/.test(l)
   )
-  const open = pool.find((l) => (used.get(l)?.length ?? 0) === 1)
+  const open = pool.find((l) => {
+    const marks = used.get(l)
+    return marks?.length === 1 && !marks[0].peerMarkId && !marks[0].refTarget
+  })
   if (open) return open
   return pool.find((l) => !used.has(l)) ?? pool[pool.length - 1]
 }
@@ -2493,7 +3073,8 @@ function stripSourceExt(name: string): string {
 export function coverIsStale(session: Session): boolean {
   if (!session.cover) return false
   return session.cover.pages !== session.pages.map((p) => p.id).join(',') ||
-    (session.cover.filingDecisions ?? '{}') !== JSON.stringify(session.handoff?.filingDecisions ?? {})
+    (session.cover.filingDecisions ?? '{}') !== JSON.stringify(session.handoff?.filingDecisions ?? {}) ||
+    (session.cover.footingExceptions ?? '[]') !== footingExceptionCoverSnapshot(session)
 }
 
 export function bookmarkSection(session: Session, key: string): string[] {
@@ -2778,8 +3359,11 @@ function mergeUserBookmarks(
 // --------------------------------------------------------------------- export
 
 export interface ExportOptions extends BookmarkOptions {
+  bookmarkIndexPreviewId?: string
   /** Burn marks into page content rather than writing them as annotations. */
   flatten?: boolean
+  /** Include the signed numeric variance on tapes with a footing target. */
+  includeVariance?: boolean
   /**
    * Store the editable session inside the binder (issue #3), making the PDF the
    * document rather than a companion to a `.wptsession.json`.
@@ -2800,11 +3384,44 @@ export interface ExportOptions extends BookmarkOptions {
  * the moment it is written and wrong after the next reorder, while still
  * reading as authoritative on a document someone signs.
  */
-export function refNote(session: Session, m: Mark): string | undefined {
+function refNoteWithLookup(m: Mark, lookup: ConnectorLookup): string | undefined {
+  if (m.kind === 'conn' && m.peerMarkId) {
+    const peer = resolveConnectorPeerWithLookup(lookup, m)
+    if (!peer || peer.page === m.page) return m.note
+    const number = lookup.pageNumbers.get(peer.page)
+    return number === undefined ? m.note : `${m.note ? `${m.note} — ` : ''}see p.${number}`
+  }
   if (!m.refTarget) return m.note
-  const idx = session.pages.findIndex((p) => p.id === m.refTarget)
-  if (idx < 0) return m.note
-  return `${m.note ? `${m.note} — ` : ''}see p.${idx + 1}`
+  const number = lookup.pageNumbers.get(m.refTarget)
+  if (number === undefined) return m.note
+  return `${m.note ? `${m.note} — ` : ''}see p.${number}`
+}
+
+export function refNote(session: Session, m: Mark): string | undefined {
+  return refNoteWithLookup(m, connectorLookup(session))
+}
+
+function exportPageEntries(session: Session): ExportSpec['pages'] {
+  const emitPageLabels = numbering(session).enabled ||
+    session.pages.some((page) => page.sourceLabel !== undefined)
+  return session.pages.map((p, index) => ({
+    id: p.id,
+    source: p.source,
+    index: p.index,
+    rotate: p.rotate,
+    ...(emitPageLabels ? { label: formatBinderPageLabel(session, index) } : {})
+  }))
+}
+
+export function bookmarkIndexPlan(session: Session, options: BookmarkOptions = {}): BookmarkIndexPlan {
+  const pages = exportPageEntries(session)
+  const used = new Set(pages.map(page => page.source))
+  const publicTree = (nodes: BookmarkNode[]): IndexBookmark[] => nodes.map(({ title, page, children }) =>
+    ({ title, page, children: publicTree(children) }))
+  const source_fingerprints = Object.fromEntries(session.sources
+    .filter(source => used.has(source.id) && source.fingerprint)
+    .map(source => [source.id, { sha256: source.fingerprint!.sha256 }]))
+  return { pages, bookmarks: publicTree(buildBookmarks(session, options)), source_fingerprints }
 }
 
 export function toExportSpec(
@@ -2812,7 +3429,13 @@ export function toExportSpec(
   output: string,
   opts: ExportOptions = {}
 ): ExportSpec {
-  const { flatten = false, embedSession = false, ...bookmarkOpts } = opts
+  const { flatten = false, embedSession = false, includeVariance = true, bookmarkIndexPreviewId, ...bookmarkOpts } = opts
+  if (bookmarkIndexPreviewId !== undefined && (!flatten || embedSession || !/^[0-9a-f]{64}$/.test(bookmarkIndexPreviewId)))
+    throw Error('A printable index needs a current preview and a flattened recipient copy.')
+  checkGraphicState(session)
+  const graphicAssets = usedGraphicAssets(session, false)
+  const connectorIndex = connectorLookup(session)
+  const pageIds = connectorIndex.pages
   const used = new Set(session.pages.map((p) => p.source))
   const sources: Record<string, string> = {}
   const sourceFingerprints: Record<string, SourceFingerprint> = {}
@@ -2824,13 +3447,10 @@ export function toExportSpec(
   }
   return {
     sources,
+    ...(Object.keys(graphicAssets).length ? { graphicAssets } : {}),
     ...(Object.keys(sourceFingerprints).length ? { source_fingerprints: sourceFingerprints } : {}),
-    pages: session.pages.map((p) => ({
-      id: p.id,
-      source: p.source,
-      index: p.index,
-      rotate: p.rotate
-    })),
+    pages: exportPageEntries(session),
+    ...(bookmarkIndexPreviewId ? { bookmark_index_preview_id: bookmarkIndexPreviewId } : {}),
     bookmarks: buildBookmarks(session, bookmarkOpts),
     // Both ends must still be in the binder: the engine resolves target_page
     // through final_index, so a link to a deleted page would throw rather than
@@ -2838,19 +3458,32 @@ export function toExportSpec(
     // cross-reference and a failed export.
     ...(session.links?.length
       ? {
-          links: session.links
-            .filter(
-              (l) =>
-                session.pages.some((p) => p.id === l.page) &&
-                session.pages.some((p) => p.id === l.target)
-            )
-            .map((l) => ({ page: l.page, target_page: l.target, rect_n: l.rect }))
+          links: session.links.flatMap((link) => {
+            if (!pageIds.has(link.page) || !pageIds.has(link.target)) return []
+            if (link.connectorFromMarkId !== undefined ||
+                link.connectorToMarkId !== undefined) {
+              const sources = connectorIndex.marksById.get(link.connectorFromMarkId ?? '') ?? []
+              const source = sources.length === 1 ? sources[0] : undefined
+              if (!source || !link.connectorToMarkId) return []
+              const peer = resolveConnectorPeerWithLookup(connectorIndex, source)
+              if (!peer || peer.id !== link.connectorToMarkId ||
+                  source.page !== link.page || peer.page !== link.target) return []
+              return [{
+                page: source.page,
+                target_page: peer.page,
+                rect_n: markLinkRect(source.nx, source.ny),
+                target_point_n: [peer.nx, peer.ny] as [number, number]
+              }]
+            }
+            // Saved v8–v11 links retain their explicit page-only /Fit target.
+            return [{ page: link.page, target_page: link.target, rect_n: link.rect }]
+          })
         }
       : {}),
     // Marks and tapes whose page survived; the engine reads these as annotations.
     annotations: [
       ...(session.marks ?? [])
-      .filter((m) => session.pages.some((p) => p.id === m.page))
+      .filter((m) => pageIds.has(m.page))
       .map((m) => ({
         kind: m.kind,
         page: m.page,
@@ -2858,6 +3491,7 @@ export function toExportSpec(
         ny: m.ny,
         size: m.size,
         ...(m.text ? { text: m.text } : {}),
+        ...(m.kind === 'graphic' ? { assetId: m.assetId, meaning: m.meaning } : {}),
         ...(m.kind === 'date'
           ? { date: m.date, date_text: formatCalendarDate(m.date) }
           : {}),
@@ -2866,7 +3500,8 @@ export function toExportSpec(
         // the binder being exported — so it is correct for this artifact rather
         // than for whatever the order was when the tie was made. A target that
         // no longer exists degrades to the note alone, never to a wrong number.
-        ...(refNote(session, m) ? { note: refNote(session, m) } : {}),
+        ...(refNoteWithLookup(m, connectorIndex)
+          ? { note: refNoteWithLookup(m, connectorIndex) } : {}),
         ...(m.created ? { created: m.created } : {}),
         // Attribution travels into the PDF: /WPT_Data keeps the raw values and
         // the visible author is qualified, so a reviewer opening the exported
@@ -2958,13 +3593,33 @@ export function toExportSpec(
           page: t.page,
           nx: t.nx,
           ny: t.ny,
-          lines: tapeLines(t),
+          lines: tapeLines(t, { includeVariance, includeStatedSource:
+            !!t.footing?.statedSource && tapeSourceAvailable(session, t.footing.statedSource) }),
           tape: {
-            entries: t.entries,
+            // The PDF annotation needs arithmetic, not extraction context or
+            // internal source identifiers. The full record stays in the
+            // embedded session on an editable save.
+            entries: t.entries.map((e) => ({
+              value: e.value,
+              op: e.op,
+              ...(e.note ? { note: e.note } : {})
+            })),
             total: tapeTotal(t.entries),
             ...(t.title ? { title: t.title } : {}),
             ...(t.created ? { created: t.created } : {})
           },
+          source_links: t.entries.flatMap((e, entry_index) =>
+            e.source && tapeSourceAvailable(session, e.source)
+              ? [{ entry_index, line_index: tapeEntryLineIndex(t, entry_index), target_page: e.source.page, rect_n: e.source.rect }]
+              : []
+          ),
+          ...(includeVariance && t.footing?.statedSource && tapeSourceAvailable(session, t.footing.statedSource)
+            ? { stated_source_link: {
+                line_index: tapeEntryLineIndex(t, t.entries.length) + 1,
+                target_page: t.footing.statedSource.page,
+                rect_n: t.footing.statedSource.rect
+              } }
+            : {}),
           // Alongside the other annotation kinds, which all carry `size`.
           ...(t.size ? { size: t.size } : {}),
           ...(t.author ? { author: t.author } : {}),
@@ -2980,30 +3635,110 @@ export function toExportSpec(
   }
 }
 
+/**
+ * The recipient copy's spec for a page preview.
+ *
+ * Built by the real exporter with the real flatten, page-count and variance
+ * choices, so the picture is what the written file would contain. It carries no
+ * destination and no editable session (which holds private follow-ups), and the
+ * reviewed printable-index token only when the person chose to include the index.
+ */
+export function toRecipientPreviewBinder(
+  session: Session,
+  opts: Pick<ExportOptions, 'pageCounts' | 'includeVariance' | 'bookmarkIndexPreviewId'> = {}
+): RecipientPreviewBinder {
+  const { output: _output, session: _session, output_guard: _guard, ...spec } =
+    toExportSpec(session, '', { ...opts, flatten: true, embedSession: false })
+  return { ...spec, flatten: true }
+}
+
 // ---------------------------------------------------------------- validation
 
 /** Accept a session read from disk, or explain why it can't be used. */
 export function parseSession(raw: unknown): { session: Session } | { error: string } {
   if (typeof raw !== 'object' || raw === null) return { error: 'not a session file' }
   const s = raw as Partial<Session>
-  if (typeof s.formatVersion !== 'number') return { error: 'missing formatVersion' }
+  if (!Number.isInteger(s.formatVersion) || !s.formatVersion || s.formatVersion < 1) {
+    return { error: 'missing or invalid formatVersion' }
+  }
   if (s.formatVersion > SESSION_FORMAT_VERSION) {
     return {
       error: `session was written by a newer version (format ${s.formatVersion}, this build reads ${SESSION_FORMAT_VERSION})`
     }
   }
   if (!Array.isArray(s.sources) || !Array.isArray(s.pages)) return { error: 'malformed session' }
+  const connectorError = validateConnectorSnapshot(s)
+  if (connectorError) return { error: connectorError }
+  try {
+    checkGraphicState(s)
+    if (usesGraphicStamps(s) && s.formatVersion < GRAPHIC_SESSION_VERSION) {
+      throw new Error('This saved graphic stamp requires binder format 9.')
+    }
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : 'Invalid saved graphic stamps.' }
+  }
   const known = new Set(s.sources.map((x) => x.id))
   for (const p of s.pages) {
     if (!known.has(p.source)) return { error: `page ${p.id} references unknown source ${p.source}` }
+    // The PDF engine limits labels to 1,024 Unicode code points.
+    if (p.sourceLabel !== undefined && (typeof p.sourceLabel !== 'string' ||
+      p.sourceLabel.length > 2048 || Array.from(p.sourceLabel).length > 1024)) {
+      return { error: `page ${p.id} has an invalid source page label` }
+    }
   }
   const pageIds = new Set(s.pages.map((p) => p.id))
+  const exceptions = s.footingExceptions === undefined ? undefined : footingExceptionsSchema.safeParse(s.footingExceptions)
+  if (exceptions && (!exceptions.success || exceptions.data.some((item) =>
+    item.removedPage ? pageIds.has(item.page) || s.formatVersion! < DETACHED_FINDING_SESSION_VERSION
+      : !pageIds.has(item.page)))) {
+    return { error: 'The saved footing exceptions are damaged. No changes were made.' }
+  }
+  if (s.pages.length === 0 && exceptions?.success && exceptions.data.length > 0) {
+    return { error: 'The saved footing exceptions have no physical page to carry the binder. No changes were made.' }
+  }
+  if (s.tapes !== undefined && !Array.isArray(s.tapes)) return { error: 'Invalid saved calculator tapes.' }
+  if (s.calculatorMemoryCents !== undefined && !Number.isSafeInteger(s.calculatorMemoryCents)) {
+    return { error: 'The saved calculator memory is invalid. No changes were made.' }
+  }
+  if (s.calculatorMemoryCents !== undefined && s.formatVersion < MEMORY_SESSION_VERSION) {
+    return { error: 'This saved calculator memory requires binder format 10. No changes were made.' }
+  }
+  for (const tape of s.tapes ?? []) {
+    if (!tape || typeof tape !== 'object') return { error: 'Invalid saved calculator tape.' }
+    if (tape.footing && (!Number.isSafeInteger(tape.footing.expectedCents) ||
+      !Number.isSafeInteger(tape.footing.toleranceCents) || tape.footing.toleranceCents < 0)) {
+      return { error: 'Invalid stated total or tolerance on a saved tape.' }
+    }
+    if (tape.footing?.statedSource && (s.formatVersion < STATED_SOURCE_SESSION_VERSION ||
+      statedSourceError(s as Session, tape))) {
+      return { error: 'The saved stated-total source is damaged or requires binder format 13. No changes were made.' }
+    }
+    for (const entry of Array.isArray(tape.entries) ? tape.entries : []) {
+      if (entry?.source !== undefined && (!tapeSourceSchema.safeParse(entry.source).success ||
+        !Number.isFinite(entry.value) || !TAPE_OPS.includes(entry.op))) {
+        return { error: 'A saved tape line has damaged source evidence.' }
+      }
+    }
+  }
   const handoff = s.handoff === undefined ? undefined : handoffSchema.safeParse(s.handoff)
   if (handoff && !handoff.success) return { error: 'The compilation handoff is damaged or unsupported; it was not discarded.' }
-  const seq = typeof s.seq === 'number' ? s.seq : s.pages.length + s.sources.length
-  return {
-    session: {
-      formatVersion: SESSION_FORMAT_VERSION,
+  const seq = sequenceHighWater(s)
+  const parsed: Session = {
+      formatVersion: s.formatVersion >= STATED_SOURCE_SESSION_VERSION &&
+        s.tapes?.some((tape) => !!tape.footing?.statedSource)
+        ? STATED_SOURCE_SESSION_VERSION
+        : s.formatVersion >= PAIRED_CONNECTOR_SESSION_VERSION
+        ? PAIRED_CONNECTOR_SESSION_VERSION
+        : exceptions?.success && exceptions.data.some((item) => item.removedPage)
+        ? DETACHED_FINDING_SESSION_VERSION
+        : s.calculatorMemoryCents !== undefined ? MEMORY_SESSION_VERSION
+        : usesGraphicStamps(s) ? GRAPHIC_SESSION_VERSION : TEXT_SESSION_VERSION,
+      ...(s.graphicAssets ? { graphicAssets: s.graphicAssets } : {}),
+      ...(s.graphicStamps ? { graphicStamps: s.graphicStamps } : {}),
+      ...(exceptions?.success ? { footingExceptions: exceptions.data } : {}),
+      ...(s.calculatorMemoryCents !== undefined
+        ? { calculatorMemoryCents: s.calculatorMemoryCents || 0 }
+        : {}),
       ...(handoff?.success ? { handoff: handoff.data } : {}),
       // Sessions written before image support have no `kind`; they were all PDFs.
       sources: s.sources.map((x) => ({
@@ -3159,8 +3894,8 @@ export function parseSession(raw: unknown): { session: Session } | { error: stri
             )
           }
         : {})
-    }
   }
+  return { session: s.formatVersion < 8 ? migrateLegacyFootingExceptions(parsed) : parsed }
 }
 
 // ------------------------------------------------------------------- helpers

@@ -16,12 +16,16 @@ Rules:
 from __future__ import annotations
 
 import json
+import math
+import zlib
 from typing import Callable
 
 import pikepdf
 from pikepdf import Array, Dictionary, Name, String
+from PIL import Image
 
 from .geometry import PageGeom, appearance_matrix, visual_rect_to_user_rect
+from .graphic_stamps import validate_graphic_mark
 
 # Visual constants (points, displayed size)
 TICK_SIZE = 24.0
@@ -171,8 +175,9 @@ def _make_form(
     m = appearance_matrix(rotate)
     if m is not None:
         form.Matrix = Array(m)
-    if resources is not None:
-        form.Resources = resources
+    # PDFKit renders RGB stamp strokes in gray if the appearance has no local
+    # resource dictionary, even when the path uses only built-in color spaces.
+    form.Resources = resources if resources is not None else Dictionary()
     return form
 
 
@@ -425,14 +430,7 @@ def note_appearance(
         f"{size * 0.18:.3f} {h * 0.38:.3f} m {w - size * 0.18:.3f} {h * 0.38:.3f} l S",
         f"{size * 0.18:.3f} {h * 0.60:.3f} m {w - size * 0.45:.3f} {h * 0.60:.3f} l S",
     ]
-    form = pdf.make_stream(" ".join(ops).encode("ascii"))
-    form[Name("/Type")] = Name.XObject
-    form[Name("/Subtype")] = Name.Form
-    form[Name("/BBox")] = Array([0, 0, w, h])
-    matrix = appearance_matrix(rotate)
-    if matrix:
-        form[Name("/Matrix")] = Array(matrix)
-    return form
+    return _make_form(pdf, " ".join(ops).encode("ascii"), (0, 0, w, h), rotate)
 
 
 def _base_annot(
@@ -547,6 +545,63 @@ def make_mark(
     return annot
 
 
+def graphic_image(pdf: pikepdf.Pdf, pixels: Image.Image) -> pikepdf.Stream:
+    """One reusable RGB image resource, with a shared alpha mask if needed."""
+    if pixels.mode != "RGBA":
+        raise ValueError("verified graphic pixels must be RGBA")
+
+    def image_stream(data: bytes, color_space: pikepdf.Name) -> pikepdf.Stream:
+        stream = pdf.make_stream(zlib.compress(data))
+        stream.Type = Name.XObject
+        stream.Subtype = Name.Image
+        stream.Width = pixels.width
+        stream.Height = pixels.height
+        stream.ColorSpace = color_space
+        stream.BitsPerComponent = 8
+        stream.Filter = Name.FlateDecode
+        return stream
+
+    rgb = image_stream(pixels.convert("RGB").tobytes(), Name.DeviceRGB)
+    alpha = pixels.getchannel("A")
+    if alpha.getextrema() != (255, 255):
+        rgb.SMask = image_stream(alpha.tobytes(), Name.DeviceGray)
+    return rgb
+
+
+def make_graphic_mark(
+    pdf: pikepdf.Pdf,
+    geom: PageGeom,
+    spec: dict,
+    nm: str,
+    image: pikepdf.Stream,
+) -> pikepdf.Object:
+    """Place a pinned graphic as a printable Stamp with an editable reference."""
+    validate_graphic_mark(spec)
+    label, meaning = spec["text"], spec["meaning"]
+    size, nx, ny = spec["size"], spec["nx"], spec["ny"]
+    image_w, image_h = int(image.Width), int(image.Height)
+    longest = max(image_w, image_h)
+    w, h = size * image_w / longest, size * image_h / longest
+    bbox = (0.0, 0.0, w, h)
+    content = f"q {w:.6f} 0 0 {h:.6f} 0 0 cm /Im0 Do Q ".encode("ascii")
+    if spec.get("by") == "agent":
+        content += _agent_outline(bbox)  # paint after the pixels, so it stays visible
+    xobjects = Dictionary()
+    xobjects[Name("/Im0")] = image
+    form = _make_form(pdf, content, bbox, geom.rotate,
+                      resources=Dictionary(XObject=xobjects))
+    rect = visual_rect_to_user_rect(geom, nx, ny, w, h)
+    annot = _base_annot(pdf, rect, form, nm, _display_author(spec),
+                        f"{label.strip()} — {meaning.strip()}", "graphic")
+    # A placed mark is immutable evidence: library edits cannot change its
+    # artwork or meaning. Never copy the PNG, path or asset record per mark.
+    fields = ("kind", "page", "nx", "ny", "size", "assetId", "text", "meaning",
+              "author", "note", "created", "by", "run")
+    payload = {key: spec[key] for key in fields if key in spec}
+    annot[Name("/WPT_Data")] = String(json.dumps(payload, separators=(",", ":")))
+    return annot
+
+
 def make_tape(
     pdf: pikepdf.Pdf,
     geom: PageGeom,
@@ -562,12 +617,67 @@ def make_tape(
     """Tape annotation. `lines` is the printed appearance; `tape_data` is the
     structured, editable form embedded as private metadata (/WPT_Data) so the
     app can reopen and edit while ordinary viewers just show the appearance."""
+    tape_data = _checked_tape_data(tape_data)
     form, w, h = tape_appearance(pdf, lines, geom.rotate, agent=agent, font=font)
     rect = visual_rect_to_user_rect(geom, nx, ny, w, h)
     contents = "Calculator tape: " + (lines[-1].strip() if lines else "")
     annot = _base_annot(pdf, rect, form, nm, author, contents, "tape")
     annot[Name("/WPT_Data")] = String(json.dumps(tape_data, separators=(",", ":")))
     return annot
+
+
+def _checked_tape_data(tape_data: dict) -> dict:
+    """Check the structured tape against the cents printed by the app.
+
+    JavaScript Math.round rounds negative half-cent ties toward positive
+    infinity, so floor(x + 0.5) mirrors the renderer's tapeRunning exactly.
+    """
+    if not isinstance(tape_data, dict):
+        raise ValueError("malformed tape")
+    # Old source binders and the spike used a display-only tape payload with
+    # string amounts. Preserve it byte-for-byte; it did not promise the current
+    # cents calculation contract. Some direct callers provide only `lines`.
+    if not tape_data or tape_data.get("schema") == 1:
+        return tape_data
+    if not isinstance(tape_data.get("entries"), list):
+        raise ValueError("malformed tape")
+    if isinstance(tape_data.get("total"), str) and all(
+        isinstance(e, dict) and isinstance(e.get("amount"), str)
+        for e in tape_data["entries"]
+    ):
+        return tape_data
+    cents = 0
+    running = []
+    for i, entry in enumerate(tape_data["entries"]):
+        if isinstance(entry, (int, float)) and not isinstance(entry, bool):
+            entry = {"value": abs(entry), "op": "-" if entry < 0 else "+"}
+        if not isinstance(entry, dict) or isinstance(entry.get("value"), bool):
+            raise ValueError("malformed tape")
+        value = entry.get("value")
+        if not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise ValueError("malformed tape")
+        op = entry.get("op")
+        if op not in ("+", "-", "×", "÷"):
+            raise ValueError("unsupported operation")
+        if i == 0:
+            cents = math.floor(((-value if op == "-" else value) * 100) + 0.5)
+        elif op == "+":
+            cents += math.floor(value * 100 + 0.5)
+        elif op == "-":
+            cents -= math.floor(value * 100 + 0.5)
+        elif op == "×":
+            cents = math.floor(cents * value + 0.5)
+        elif value != 0:
+            cents = math.floor(cents / value + 0.5)
+        running.append(cents)
+    total = cents / 100
+    if "total" in tape_data and tape_data["total"] != total:
+        raise ValueError("unbalanced tape")
+    if "total_cents" in tape_data and tape_data["total_cents"] != cents:
+        raise ValueError("unbalanced tape")
+    if "running_cents" in tape_data and tape_data["running_cents"] != running:
+        raise ValueError("unbalanced tape")
+    return {**tape_data, "running_cents": running, "total_cents": cents}
 
 
 def make_link(

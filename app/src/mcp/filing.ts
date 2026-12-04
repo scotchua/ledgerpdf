@@ -24,6 +24,10 @@ export async function recordFiling(
       const page = session.pages.find((p) => p.id === evidence.pageId)!
       try {
         const got = await read(page.id)
+        if (got.source === 'unverified') {
+          problem = 'The filing quote came from an unverified text layer. Check the visible source.'
+          continue
+        }
         const quote = normalize(evidence.quote)
         if (quote.length < 12 || !normalize(got.text).includes(quote)) {
           problem = 'A filing quote could not be verified on this input’s pages.'

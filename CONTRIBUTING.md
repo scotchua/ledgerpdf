@@ -97,6 +97,12 @@ tidy them.
 
 ## Development setup
 
+Automated Electron checks use an isolated profile and render their windows in
+the background. To watch a scripted development run, set
+`WPT_DEV_SHOW_WINDOW=1`. To check for foreground activation on macOS, run
+`engine/.venv/bin/python spike/check_background_verification.py npm run verify:inspectors`
+from the repository root.
+
 See [Build from source](README.md#build-from-source). The short version:
 
 ```bash

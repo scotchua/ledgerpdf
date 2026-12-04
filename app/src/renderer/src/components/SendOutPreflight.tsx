@@ -1,4 +1,12 @@
-import type { ReviewSnapshot } from '../review'
+import { useEffect, useRef } from 'react'
+import { footingPageLocation, type ReviewSnapshot } from '../review'
+import type { BookmarkIndexPreview } from '../../../shared/bookmark-index'
+import type { RecipientPreviewSource } from '../recipient-preview'
+import { dialogKeyHandler, focusReturnTarget } from '../dialog-focus'
+import { RecipientPagePreview } from './RecipientPagePreview'
+
+/** Marks the visible control a person used to ask for the send-out copy. */
+export const SEND_OUT_TRIGGER_ATTRIBUTE = 'data-send-out-trigger'
 
 /**
  * The deliberate boundary between a working binder and the permanent copy.
@@ -13,7 +21,14 @@ export function SendOutPreflight({
   onArmAnyway,
   onReview,
   onContinue,
-  onClose
+  onClose,
+  indexPreview,
+  indexBusy,
+  indexError,
+  includeIndex,
+  onPreviewIndex,
+  onIncludeIndex,
+  recipientPreview
 }: {
   snapshot: ReviewSnapshot
   confirmAnyway: boolean
@@ -21,18 +36,79 @@ export function SendOutPreflight({
   onReview: () => void
   onContinue: () => void
   onClose: () => void
+  indexPreview: BookmarkIndexPreview | null
+  indexBusy: boolean
+  indexError: string | null
+  includeIndex: boolean
+  onPreviewIndex: () => void
+  onIncludeIndex: (included: boolean) => void
+  /** When present, offers an on-request picture of one page of the recipient copy. */
+  recipientPreview?: RecipientPreviewSource | null
 }): React.JSX.Element {
   const attention = snapshot.readiness.filter((finding) => finding.level === 'attention')
   const advisories = snapshot.readiness.filter((finding) => finding.level === 'advisory')
   const clear = attention.length === 0 && advisories.length === 0
+  const indexPages = indexPreview
+    ? [...new Set(indexPreview.rows.map(row => row.index_page))]
+    : []
+  const dialog = useRef<HTMLElement>(null)
+  const heading = useRef<HTMLHeadingElement>(null)
+  const indexButton = useRef<HTMLButtonElement>(null)
+  const closeRef = useRef(onClose)
+  closeRef.current = onClose
+
+  // The dialog owns the keyboard while it is open: focus enters it, Tab stays on
+  // its live controls in both directions, Escape dismisses it from any control,
+  // and nothing typed reaches the binder shortcuts behind it. Default actions are
+  // left alone, so fields, buttons and the scrollable preview keep working.
+  useEffect(() => {
+    const root = dialog.current
+    if (!root) return
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    heading.current?.focus({ preventScroll: true })
+    const onKey = dialogKeyHandler({
+      root: {
+        querySelectorAll: (selector) => root.querySelectorAll<HTMLElement>(selector),
+        focus: (focusOptions) => root.focus(focusOptions)
+      },
+      active: () => document.activeElement,
+      onEscape: () => closeRef.current()
+    })
+    document.addEventListener('keydown', onKey, true)
+    return () => {
+      document.removeEventListener('keydown', onKey, true)
+      // Give focus back, but never take it from a view that has just opened (the
+      // review handoff) or from anything else that already holds it.
+      const active = document.activeElement
+      if (active && active !== document.body && active.isConnected && !root.contains(active)) return
+      focusReturnTarget(
+        opener,
+        document.querySelectorAll<HTMLElement>(`[${SEND_OUT_TRIGGER_ATTRIBUTE}]`),
+        (element) => element === document.body
+      )?.focus()
+    }
+  }, [])
+
+  // A busy index preview disables its own button, which drops focus to the page.
+  // When the work ends, put focus back unless the person has already moved on.
+  const wasBusy = useRef(false)
+  useEffect(() => {
+    if (indexBusy) { wasBusy.current = true; return }
+    if (!wasBusy.current) return
+    wasBusy.current = false
+    const active = document.activeElement
+    if (!active || active === document.body || !dialog.current?.contains(active)) indexButton.current?.focus()
+  }, [indexBusy])
 
   return (
     <div className="preflight-backdrop" onMouseDown={onClose}>
       <section
+        ref={dialog}
         className="preflight"
         role="dialog"
         aria-modal="true"
         aria-label="Send-out readiness"
+        tabIndex={-1}
         onMouseDown={(event) => event.stopPropagation()}
       >
         <header className="preflight-head">
@@ -40,7 +116,7 @@ export function SendOutPreflight({
             {attention.length ? '!' : '✓'}
           </div>
           <div>
-            <h2>{attention.length ? 'Review before sending' : 'Send-out readiness'}</h2>
+            <h2 ref={heading} tabIndex={-1}>{attention.length ? 'Review before sending' : 'Send-out readiness'}</h2>
             <p>
               {clear
                 ? 'LedgerPDF found no open review or binder-structure checks.'
@@ -65,6 +141,14 @@ export function SendOutPreflight({
                   <span>!</span><p>{finding.message}</p>
                 </div>
               ))}
+              {snapshot.footingExceptions.map((item) => (
+                <div className="preflight-row attention" key={item.id}>
+                  <span>!</span>
+                  <p>{footingPageLocation(item)} · {item.id}: {item.detail}
+                    {item.followUps.length ? ` · ${item.followUps.length} follow-up${item.followUps.length === 1 ? '' : 's'} recorded; still open` : ''}
+                  </p>
+                </div>
+              ))}
             </section>
           )}
 
@@ -85,19 +169,53 @@ export function SendOutPreflight({
               <span>This is a mechanical readiness check, not an audit conclusion.</span>
             </div>
           )}
+
+          <section className="preflight-index" aria-label="Printable workpaper index">
+            <h3>Printable workpaper index (optional)</h3>
+            <p>Append clickable index pages after the binder pages. Each row links to an original physical page.</p>
+            <button type="button" ref={indexButton} onClick={onPreviewIndex} disabled={indexBusy}>
+              {indexBusy ? 'Preparing index preview…' : indexPreview ? 'Refresh index preview' : 'Preview index rows'}
+            </button>
+            {indexBusy && <p role="status">Checking the current bookmark titles and page destinations…</p>}
+            {indexError && <p className="preflight-index-error" role="alert">Index unavailable: {indexError}
+              {' '}You can send the copy without an index.</p>}
+            {indexPreview && <div className="preflight-index-preview">
+              <p><strong>{indexPreview.rows.length} bookmark rows</strong> on {indexPreview.index_page_count}
+                {' '}index {indexPreview.index_page_count === 1 ? 'page' : 'pages'}, after
+                {' '}{indexPreview.binder_page_count} binder pages. The appended outline entry is
+                {' '}<bdi>{indexPreview.outline_title}</bdi>.</p>
+              <div className="preflight-index-pages">
+                {indexPages.map(indexPage => <section key={indexPage} aria-label={`Index page ${indexPage}`}>
+                  <h4>Index page {indexPage} · <bdi>{indexPreview.index_labels[indexPage - 1]}</bdi></h4>
+                  <ol>{indexPreview.rows.filter(row => row.index_page === indexPage).map((row, position) =>
+                    <li key={`${indexPage}-${position}`} style={{ paddingInlineStart: `${Math.min(row.depth, 8) * 12}px` }}>
+                      <span className="preflight-index-title"><bdi>{row.title}</bdi></span>
+                      <span className="preflight-index-destination">Physical page {row.page_number} ·
+                        {' '}<bdi>{row.page_label === '' ? '(blank label)' : row.page_label}</bdi></span>
+                    </li>)}</ol>
+                </section>)}
+              </div>
+              <label className="preflight-index-optin">
+                <input type="checkbox" checked={includeIndex} onChange={event => onIncludeIndex(event.target.checked)} />
+                Include this reviewed index in the recipient copy
+              </label>
+            </div>}
+          </section>
+
+          {recipientPreview && <RecipientPagePreview source={recipientPreview} />}
         </div>
 
         <footer className="preflight-actions">
           <button onClick={onClose}>Cancel</button>
           {attention.length ? (
             <>
-              <button onClick={onArmAnyway} className={confirmAnyway ? 'preflight-anyway armed' : 'preflight-anyway'}>
+              <button onClick={onArmAnyway} disabled={indexBusy} className={confirmAnyway ? 'preflight-anyway armed' : 'preflight-anyway'}>
                 {confirmAnyway ? 'Send anyway — choose file' : 'Send anyway…'}
               </button>
               <button className="primary" onClick={onReview}>Review items</button>
             </>
           ) : (
-            <button className="primary" onClick={onContinue}>Continue to save</button>
+            <button className="primary" onClick={onContinue} disabled={indexBusy}>Continue to save</button>
           )}
         </footer>
         {confirmAnyway && (

@@ -89,10 +89,6 @@ def test_whole_cent_tape_metadata_round_trips_without_coercion(appearance) -> No
     assert render_tape_data(appearance, tape) == tape
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="the Python engine renders tape metadata but has no arithmetic evaluator",
-)
 @pytest.mark.parametrize(
     ("entries", "running_cents"),
     [
@@ -114,6 +110,8 @@ def test_whole_cent_tape_metadata_round_trips_without_coercion(appearance) -> No
             [10000, 3333, 9999],
         ),
         ([{"value": 250, "op": "-"}], [-25000]),
+        ([{"value": 0.01, "op": "-"}, {"value": 0.5, "op": "×"}], [-1, 0]),
+        ([{"value": 0.015, "op": "+"}, {"value": 0.005, "op": "-"}], [2, 1]),
     ],
 )
 def test_tape_arithmetic_uses_running_whole_cents(
@@ -126,10 +124,6 @@ def test_tape_arithmetic_uses_running_whole_cents(
     assert all(isinstance(value, int) for value in result["running_cents"])
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="the Python engine does not validate tape metadata before rendering it",
-)
 @pytest.mark.parametrize(
     ("tape_data", "message"),
     [

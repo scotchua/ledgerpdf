@@ -15,7 +15,8 @@ Binder spec (JSON-friendly dict):
       {"kind": "tape", "page": "pg3", "nx": 0.6, "ny": 0.62,
        "lines": ["  100.00", ...], "tape": {...structured...}, "author": "CB"}
   ],
-  "links":    [{"page": "pg1", "rect_n": [x0,y0,x1,y1], "target_page": "pg3"}],
+  "links":    [{"page": "pg1", "rect_n": [x0,y0,x1,y1], "target_page": "pg3",
+                "target_point_n": [nx,ny]}],  # optional exact visual target; absent => /Fit
   "bookmarks":[{"title": "...", "page": "pg1", "children": [...]}],
   "flatten":  false,   # true = paint marks into page content, not annotations
   "session":  {...},   # the editable session, embedded in the binder (issue #3).
@@ -27,6 +28,7 @@ Binder spec (JSON-friendly dict):
 from __future__ import annotations
 
 import os
+import math
 from contextlib import ExitStack
 from pathlib import Path
 from uuid import uuid4
@@ -34,8 +36,10 @@ from uuid import uuid4
 import pikepdf
 from pikepdf import Array, Name, OutlineItem
 
-from . import appearance, documents, images, session_store, sheets, shapes, status
-from .geometry import PageGeom, page_geom
+from . import appearance, documents, graphic_stamps, images, session_store, sheets, shapes, status
+from .bookmark_index import append_bookmark_index, plan_index
+from .page_labels import write_page_labels
+from .geometry import PageGeom, page_geom, visual_to_user
 from .probe import fingerprint_file, sanitize_text
 
 
@@ -46,6 +50,80 @@ def _page_geom(page_obj: pikepdf.Object) -> PageGeom:
 def _fit_dest(out: pikepdf.Pdf, page_index: int) -> Array:
     """Explicit /Fit destination to a page in the output document."""
     return Array([out.pages[page_index].obj, Name.Fit])
+
+
+def _connector_dest(out: pikepdf.Pdf, page_index: int, link: dict) -> Array:
+    """Frame a paired connector with nearby ink on its final target page.
+
+    Absent points retain the historical whole-page jump. A present malformed
+    point fails export instead of silently making a plausible but wrong link.
+    /FitR uses a bounded visual CropBox window instead of /XYZ, whose chosen
+    point lands at the viewer's top-left edge. The point remains exact in the
+    public connector metadata. /UserUnit scales the raw destination coordinates
+    on display and must not be applied a second time here.
+    """
+    if "target_point_n" not in link:
+        return _fit_dest(out, page_index)
+    point = link["target_point_n"]
+    if (not isinstance(point, (list, tuple)) or len(point) != 2 or
+            any(type(value) not in (float, int) or not math.isfinite(value) or
+                not 0 <= value <= 1 for value in point)):
+        raise ValueError("invalid connector target point")
+    target = out.pages[page_index].obj
+    geom = _page_geom(target)
+    dw, dh = geom.display_size
+    # At least one full 72-unit supported connector plus 24 units of context,
+    # and roughly half the displayed page in either dimension. Tiny pages use
+    # their entire CropBox. All dimensions are raw PDF user units, matching the
+    # review mark appearance; /UserUnit is applied by the viewer.
+    def visual_window(center: float, extent: float) -> tuple[float, float]:
+        span = min(extent, max(extent * .55, 96.0))
+        start = min(max(center * extent - span / 2, 0.0), extent - span)
+        return start / extent, (start + span) / extent
+
+    left, right = visual_window(float(point[0]), dw)
+    top, bottom = visual_window(float(point[1]), dh)
+    corners = [visual_to_user(geom, x, y) for x, y in
+               ((left, top), (right, top), (left, bottom), (right, bottom))]
+    return Array([target, Name.FitR,
+                  min(x for x, _ in corners), min(y for _, y in corners),
+                  max(x for x, _ in corners), max(y for _, y in corners)])
+
+
+def _source_dest(out: pikepdf.Pdf, page_index: int, rect_n: list[float]) -> Array:
+    """Fit the chosen source figure tightly, preserving duplicate-row identity."""
+    geom = _page_geom(out.pages[page_index].obj)
+    dw, dh = geom.display_size
+    x0, y0, x1, y1 = (float(v) for v in rect_n)
+    if not all(0 <= v <= 1 for v in (x0, y0, x1, y1)) or x1 <= x0 or y1 <= y0:
+        raise ValueError("invalid tape source rectangle")
+    # A broad /FitR can show a comparative figure with the same amount and
+    # make a link look ambiguous. Keep only a small margin around the exact
+    # selected box. The receiver can zoom out for page context after landing.
+    margin = 2.0
+    left = max(0.0, x0 - margin / dw)
+    top = max(0.0, y0 - margin / dh)
+    right = min(1.0, x1 + margin / dw)
+    bottom = min(1.0, y1 + margin / dh)
+    corners = (visual_to_user(geom, x, y) for x, y in ((left, top), (right, bottom)))
+    a, b = corners
+    return Array([out.pages[page_index].obj, Name.FitR,
+                  min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1])])
+
+
+def _tape_row_rect(geom: PageGeom, spec: dict, line_index: int) -> tuple[float, float, float, float]:
+    """Normalized visual rectangle covering one printed tape line."""
+    from .appearance import tape_metrics, tape_size
+
+    w, h = tape_size(spec["lines"], spec.get("size"))
+    _, line_h, pad = tape_metrics(spec.get("size"))
+    dw, dh = geom.display_size
+    left = float(spec["nx"]) * dw - w / 2
+    top = float(spec["ny"]) * dh - h / 2
+    return ((left + pad / 2) / dw,
+            (top + pad + line_index * line_h) / dh,
+            (left + w - pad / 2) / dw,
+            (top + pad + (line_index + 1) * line_h) / dh)
 
 
 def _placement_matrix(form: pikepdf.Stream, rect: list[float]) -> tuple[float, ...]:
@@ -109,7 +187,33 @@ def export_binder(spec: dict) -> dict:
     pages as sources. Direct imports preserve all source annotations, including
     marks produced by LedgerPDF, regardless of any embedded source session.
     """
+    index_plan = None
+    if "bookmark_index_preview_id" in spec:
+        token = spec["bookmark_index_preview_id"]
+        if (spec.get("flatten") is not True or not isinstance(token, str) or
+                len(token) != 64 or any(char not in "0123456789abcdef" for char in token)):
+            raise ValueError("A printable index requires a flattened export and valid preview ID.")
+        def public_tree(nodes):
+            if not isinstance(nodes, list):
+                return nodes
+            return [({"title": node.get("title"), "page": node.get("page"),
+                      "children": public_tree(node.get("children", []))}
+                     if isinstance(node, dict) else node) for node in nodes]
+        entries = spec.get("pages")
+        index_plan = plan_index({
+            "pages": [({key: entry[key] for key in ("id", "source", "index", "rotate", "label")
+                       if key in entry} if isinstance(entry, dict) else entry)
+                      for entry in entries] if isinstance(entries, list) else entries,
+            "bookmarks": public_tree(spec.get("bookmarks")),
+            "source_fingerprints": {
+                key: {"sha256": value.get("sha256")} if isinstance(value, dict) else value
+                for key, value in (spec.get("source_fingerprints") or {}).items()
+            },
+        })
+        if index_plan.preview_id != token:
+            raise ValueError("The workpaper index preview is stale; preview the current binder again.")
     output = Path(spec["output"])
+    link_warnings = []
     output.parent.mkdir(parents=True, exist_ok=True)
     temp_output = output.with_name(f".{output.name}.{os.getpid()}.{uuid4().hex}.tmp.pdf")
 
@@ -168,6 +272,16 @@ def export_binder(spec: dict) -> dict:
                     current = int(page_obj.get(Name.Rotate, 0))
                     page_obj.Rotate = (current + delta) % 360
 
+            # Page labels live in the document catalog, not on the copied page
+            # objects. Source trees cannot survive assembly/reorder as-is.
+            # Omit the tree for an old unlabeled binder with no output override;
+            # its viewers already display physical 1-based page numbers.
+            if any("label" in entry for entry in spec["pages"]):
+                write_page_labels(out, [entry.get("label", str(i + 1))
+                                        for i, entry in enumerate(spec["pages"])])
+            elif Name.PageLabels in out.Root:
+                del out.Root.PageLabels
+
             # 2a. Source annotations are part of the imported document, even
             #     when LedgerPDF originally produced them. Editable reopen
             #     already removes its own generation through clean_copy before
@@ -210,6 +324,7 @@ def export_binder(spec: dict) -> dict:
             flatten = bool(spec.get("flatten"))
             n_marks = 0
             pending_flat: dict[int, list[bytes]] = {}
+            graphic_images: dict[str, pikepdf.Stream] = {}
             for i, a in enumerate(spec.get("annotations", [])):
                 idx = final_index[a["page"]]
                 page = out.pages[idx]
@@ -218,6 +333,16 @@ def export_binder(spec: dict) -> dict:
                 nm = f"wpt-{a['kind']}-{i:04d}"
                 if a["kind"] in ("tick", "cross", "text", "note", "conn", "date"):
                     annot = appearance.make_mark(out, geom, a, nm)
+                elif a["kind"] == "graphic":
+                    asset_id = a.get("assetId")
+                    assets = spec.get("graphicAssets", {})
+                    if (not isinstance(asset_id, str) or not isinstance(assets, dict) or
+                            not isinstance(assets.get(asset_id), dict)):
+                        raise ValueError("graphic mark references an unavailable asset")
+                    if asset_id not in graphic_images:
+                        pixels = graphic_stamps.verified_pixels(asset_id, assets[asset_id])
+                        graphic_images[asset_id] = appearance.graphic_image(out, pixels)
+                    annot = appearance.make_graphic_mark(out, geom, a, nm, graphic_images[asset_id])
                 elif a["kind"] in ("rect", "ellipse", "line", "arrow", "highlight", "textbox"):
                     annot = shapes.make_shape(out, geom, a, nm)
                 elif a["kind"] == "statusstamp":
@@ -253,16 +378,72 @@ def export_binder(spec: dict) -> dict:
                 idx = final_index[ln["page"]]
                 page_obj = out.pages[idx].obj
                 geom = _page_geom(page_obj)
-                dest = _fit_dest(out, final_index[ln["target_page"]])
+                dest = _connector_dest(out, final_index[ln["target_page"]], ln)
                 annot = appearance.make_link(
                     out, geom, tuple(ln["rect_n"]), dest, nm=f"wpt-link-{i:04d}"
                 )
                 _annots_array(page_obj).append(annot)
 
+            # A tape's entry rows remain clickable in both editable and
+            # flattened exports. The latter burns the card into page content,
+            # but PDF link annotations still provide navigation without an
+            # editable tape or a private session in the recipient file.
+            for tape_index, tape in enumerate(spec.get("annotations", [])):
+                if tape.get("kind") != "tape" or tape["page"] not in final_index:
+                    continue
+                row_page = out.pages[final_index[tape["page"]]].obj
+                row_geom = _page_geom(row_page)
+                for link_index, source in enumerate(tape.get("source_links", [])):
+                    target = source.get("target_page")
+                    row = source.get("entry_index")
+                    if target not in final_index or not isinstance(row, int) or isinstance(row, bool):
+                        link_warnings.append(f"Tape link {link_index + 1} has no source page or entry.")
+                        continue
+                    if row < 0 or row >= len(tape.get("tape", {}).get("entries", [])):
+                        link_warnings.append(f"Tape link {link_index + 1} has no matching entry.")
+                        continue
+                    line = source.get("line_index")
+                    if type(line) is not int or not 0 <= line < len(tape["lines"]):
+                        link_warnings.append(f"Tape link {link_index + 1} has no printed line.")
+                        continue
+                    try:
+                        dest = _source_dest(out, final_index[target], source.get("rect_n"))
+                    except (TypeError, ValueError):
+                        link_warnings.append(f"Tape link {link_index + 1} has an unavailable source rectangle.")
+                        continue
+                    rect = _tape_row_rect(row_geom, tape, line)
+                    annot = appearance.make_link(
+                        out, row_geom, rect, dest,
+                        nm=f"wpt-tape-link-{tape_index:04d}-{link_index:04d}"
+                    )
+                    _annots_array(row_page).append(annot)
+                stated = tape.get("stated_source_link")
+                if stated is not None:
+                    if not isinstance(stated, dict) or set(stated) != {"line_index", "target_page", "rect_n"}:
+                        raise ValueError("invalid stated-total source link")
+                    target = stated["target_page"]
+                    line = stated["line_index"]
+                    if target not in final_index or type(line) is not int or not 0 <= line < len(tape["lines"]):
+                        raise ValueError("unavailable stated-total source link")
+                    if "Stated total" not in tape["lines"][line]:
+                        raise ValueError("stated-total source link has no matching printed row")
+                    dest = _source_dest(out, final_index[target], stated["rect_n"])
+                    rect = _tape_row_rect(row_geom, tape, line)
+                    annot = appearance.make_link(
+                        out, row_geom, rect, dest,
+                        nm=f"wpt-stated-link-{tape_index:04d}"
+                    )
+                    _annots_array(row_page).append(annot)
+
             # 5. Bookmarks (file-level + nested imported outlines, retargeted).
+            if index_plan is not None:
+                append_bookmark_index(out, index_plan)
             with out.open_outline() as outline:
                 for item in _build_outline_items(out, spec.get("bookmarks", []), final_index):
                     outline.root.append(item)
+                if index_plan is not None:
+                    outline.root.append(OutlineItem(index_plan.outline_title,
+                        _fit_dest(out, index_plan.binder_page_count)))
             # Colour/bold has to wait until the outline exists — pikepdf's
             # OutlineItem has no object until it is written.
             status.style_outline(out, spec.get("bookmarks", []))
@@ -276,6 +457,14 @@ def export_binder(spec: dict) -> dict:
             session = spec.get("session")
             session_bytes = 0
             if session is not None and not flatten:
+                graphic_stamps.match_editable_marks(spec.get("annotations", []), session)
+                # The rebound working binder carries the text edit's source
+                # revision. A new binder importing pages has no such lineage.
+                if "binder" in sources:
+                    from .edit_copy import read_edit_provenance, write_edit_provenance
+                    edit = read_edit_provenance(sources["binder"])
+                    if edit:
+                        write_edit_provenance(out, edit)
                 session_bytes = session_store.embed_session(out, session)
 
             # A flattened copy deliberately has no session, but the app still
@@ -361,4 +550,7 @@ def export_binder(spec: dict) -> dict:
         "session_bytes": session_bytes,
         "final_index": final_index,
         "check_problems": [],
+        "link_warnings": link_warnings,
+        **({"bookmark_index_pages": index_plan.index_page_count,
+            "bookmark_index_preview_id": index_plan.preview_id} if index_plan else {}),
     }

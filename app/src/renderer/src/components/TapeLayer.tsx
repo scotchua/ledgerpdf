@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react'
+import { trackTapeDrag, type DragHost } from '../tape-drag'
 import {
   TAPE_CHAR_W,
   TAPE_FONT_SIZE,
@@ -11,8 +12,40 @@ import {
   tapeLines,
   tapeTotal,
   type Tape,
-  type TapeOp
+  type TapeOp,
+  type TapeSource
 } from '../session'
+
+/**
+ * The caption field. One focus is one undo step: the field reports where the
+ * gesture starts and ends, and ends it if it unmounts while still focused
+ * (a removed element does not blur).
+ */
+function TapeCaption({ id, value, fontSize, height, onBegin, onChange, onEnd }: {
+  id: string
+  value: string
+  fontSize: number
+  height: number
+  onBegin: (id: string) => void
+  onChange: (id: string, title: string) => void
+  onEnd: (id: string) => void
+}): React.JSX.Element {
+  const end = useRef(onEnd)
+  end.current = onEnd
+  useEffect(() => () => end.current(id), [id])
+  return (
+    <input
+      className="tape-title-input"
+      value={value}
+      maxLength={TAPE_TITLE_MAX_LEN}
+      placeholder="caption…"
+      style={{ fontSize, height }}
+      onFocus={() => onBegin(id)}
+      onChange={(e) => onChange(id, e.target.value)}
+      onBlur={() => onEnd(id)}
+    />
+  )
+}
 
 /**
  * Calculator tapes, drawn on top of the page.
@@ -36,9 +69,14 @@ export function TapeLayer({
   pendingOp,
   onActivate,
   onKey,
+  onBeginMove,
   onMove,
+  onEndMove,
+  onBeginTitle,
   onTitle,
-  onDelete
+  onEndTitle,
+  onDelete,
+  onJumpSource
 }: {
   tapes: Tape[]
   width: number
@@ -53,16 +91,30 @@ export function TapeLayer({
   pendingOp: TapeOp
   onActivate: (id: string | null) => void
   onKey: (key: string) => void
-  onMove: (id: string, nx: number, ny: number) => void
+  /** A drag has travelled far enough to count. Returns the gesture to move and end. */
+  onBeginMove: (id: string) => symbol
+  onMove: (gesture: symbol, nx: number, ny: number) => void
+  onEndMove: (gesture: symbol, cancel: boolean) => void
+  /** One focus in the caption field is one gesture. */
+  onBeginTitle: (id: string) => void
   onTitle: (id: string, title: string) => void
+  onEndTitle: (id: string) => void
   onDelete: (id: string) => void
+  onJumpSource: (source: TapeSource) => void
 }): React.JSX.Element {
   const box = useRef<HTMLDivElement>(null)
   const cardRef = useRef<HTMLDivElement>(null)
+  const dragging = useRef<(() => void) | null>(null)
+  // Handlers outlive a render; read the latest through a ref.
+  const latest = useRef({ onActivate, onBeginMove, onMove, onEndMove })
+  latest.current = { onActivate, onBeginMove, onMove, onEndMove }
+
+  // Unmounting mid-drag must not leave window handlers behind.
+  useEffect(() => () => dragging.current?.(), [])
 
   // Keying should start the moment a tape is placed — no click to focus first.
   useEffect(() => {
-    if (activeId) cardRef.current?.focus()
+    if (activeId && cardRef.current && !cardRef.current.contains(document.activeElement)) cardRef.current.focus()
   }, [activeId])
 
   const toNorm = (clientX: number, clientY: number): { nx: number; ny: number } => {
@@ -78,24 +130,30 @@ export function TapeLayer({
    * once it actually moves, so tapping a tape to key into it never nudges it.
    */
   const startDrag = (e: React.PointerEvent, id: string): void => {
-    if ((e.target as HTMLElement).tagName === 'INPUT') return
+    if ((e.target as HTMLElement).closest('input, button')) return
     e.stopPropagation()
     e.preventDefault()
-    const from = { x: e.clientX, y: e.clientY }
-    let dragging = false
-    const move = (ev: PointerEvent): void => {
-      if (!dragging && Math.hypot(ev.clientX - from.x, ev.clientY - from.y) < 3) return
-      dragging = true
-      const { nx, ny } = toNorm(ev.clientX, ev.clientY)
-      onMove(id, nx, ny)
+    // One pointer owns the drag; a second finger cannot start another.
+    if (dragging.current) return
+    const host: DragHost = {
+      addEventListener: (type, listener) => window.addEventListener(type, listener as unknown as EventListener),
+      removeEventListener: (type, listener) => window.removeEventListener(type, listener as unknown as EventListener)
     }
-    const up = (): void => {
-      window.removeEventListener('pointermove', move)
-      window.removeEventListener('pointerup', up)
-      if (!dragging) onActivate(id)
-    }
-    window.addEventListener('pointermove', move)
-    window.addEventListener('pointerup', up)
+    dragging.current = trackTapeDrag<symbol>(
+      host,
+      { pointerId: e.pointerId, clientX: e.clientX, clientY: e.clientY },
+      {
+        begin: () => latest.current.onBeginMove(id),
+        move: (gesture, ev) => {
+          if (!box.current) return
+          const { nx, ny } = toNorm(ev.clientX, ev.clientY)
+          latest.current.onMove(gesture, nx, ny)
+        },
+        end: (gesture, cancel) => latest.current.onEndMove(gesture, cancel),
+        tap: () => latest.current.onActivate(id),
+        settled: () => { dragging.current = null }
+      }
+    )
   }
 
   return (
@@ -120,9 +178,13 @@ export function TapeLayer({
         const m = tapeMetrics(tape.size)
         const fs = (tape.size ?? TAPE_FONT_SIZE) * scale
         const all = hasTitle ? rows.slice(1) : rows
-        // The line being keyed belongs above the total, where it will land.
-        const body = all.slice(0, -1)
-        const totalRow = all[all.length - 1]
+        // Header and committed entries precede the total. A footing adds a
+        // trailing variance row, so the last row is no longer always Total.
+        // Keep pending entry above Total and keep each source row at its
+        // printed index regardless of whether variance is shown.
+        const body = all.slice(0, tape.entries.length + 1)
+        const totalRow = all[tape.entries.length + 1]
+        const varianceRow = all[tape.entries.length + 2]
 
         return (
           <div
@@ -145,6 +207,12 @@ export function TapeLayer({
             }}
             onPointerDown={(e) => startDrag(e, tape.id)}
             onKeyDown={(e) => {
+              if ((e.target as HTMLElement).tagName === 'BUTTON') {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.stopPropagation()
+                  return
+                }
+              }
               if ((e.target as HTMLElement).tagName === 'INPUT') {
                 if (e.key === 'Enter' || e.key === 'Escape') {
                   e.stopPropagation()
@@ -164,13 +232,14 @@ export function TapeLayer({
           >
             {active ? (
               <>
-                <input
-                  className="tape-title-input"
+                <TapeCaption
+                  id={tape.id}
                   value={tape.title ?? ''}
-                  maxLength={TAPE_TITLE_MAX_LEN}
-                  placeholder="caption…"
-                  style={{ fontSize: fs, height: TAPE_LINE_HEIGHT * scale }}
-                  onChange={(e) => onTitle(tape.id, e.target.value)}
+                  fontSize={fs}
+                  height={TAPE_LINE_HEIGHT * scale}
+                  onBegin={onBeginTitle}
+                  onChange={onTitle}
+                  onEnd={onEndTitle}
                 />
                 {/* `maxLength` alone stops accepting keystrokes and says
                     nothing, so a caption typed past the cap is silently
@@ -190,11 +259,14 @@ export function TapeLayer({
             ) : (
               hasTitle && <div className="tape-line tape-title">{tape.title}</div>
             )}
-            {body.map((r, i) => (
-              <div key={i} className="tape-line">
-                {r}
-              </div>
-            ))}
+            {body.map((r, i) => {
+              const source = i > 0 ? tape.entries[i - 1]?.source : undefined
+              return source ? <button key={i} type="button" className="tape-line tape-linked-line"
+                title={`Show printed figure ${source.text}`} aria-label={`Line ${i}, show printed figure ${source.text}`}
+                onPointerDown={(event) => event.stopPropagation()}
+                onClick={(event) => { event.stopPropagation(); onJumpSource(source) }}>{r}</button>
+                : <div key={i} className="tape-line">{r}</div>
+            })}
             {pending && (
               <div className="tape-line tape-pending">
                 {pending}
@@ -202,6 +274,7 @@ export function TapeLayer({
               </div>
             )}
             <div className="tape-line tape-total">{totalRow}</div>
+            {varianceRow && <div className="tape-line tape-variance">{varianceRow}</div>}
             {active && (
               <button
                 className="tape-close"

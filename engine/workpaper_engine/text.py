@@ -25,12 +25,20 @@ from __future__ import annotations
 
 import pikepdf
 import pypdfium2 as pdfium
+import pypdfium2.raw as pdfium_c
 
 import io
+from bisect import bisect_left
+from collections import Counter
+from ctypes import byref, c_uint
 
 from . import ocr as ocr_backend
-from . import documents, sheets
+from .ocr_provenance import PAGE_MARKER, saved_ocr_backend
+from . import documents, images, sheets
+from .sources import materialized_pdf_bytes
+from .evidence_ink import _sign_word, numbers_with_ink, object_id
 from .geometry import page_geom, user_to_visual
+from .pdf_snapshot import read_pdf_snapshot
 from .probe import sanitize_text
 
 # A dense page runs a few thousand words. These bound one command's output well
@@ -45,36 +53,92 @@ def _is_break(ch: str) -> bool:
     return not ch.strip()
 
 
-def _page_words(text_page, geom, limit: int) -> tuple[list[dict], bool]:
+def _only_nonprinting_text(page) -> bool:
+    """A third-party PDF writer may have discarded the provenance marker."""
+    found = False
+    for index, obj in enumerate(page.get_objects(filter=[pdfium_c.FPDF_PAGEOBJ_TEXT], max_depth=16)):
+        if pdfium_c.FPDFTextObj_GetTextRenderMode(obj) not in (3, 7):
+            return False
+        found = True
+        if index >= 2047:
+            break  # Unverified is conservative beyond this inspection limit.
+    return found
+
+
+def _painted_pdf_char(text_page, index: int, obj) -> bool:
+    """Fail closed for a native glyph that does not paint on the page.
+
+    This is only used by the private evidence-word extraction. Search and
+    ordinary text reads intentionally retain the PDF's full searchable layer.
+    """
+    if not obj:
+        return False
+    mode = pdfium_c.FPDFTextObj_GetTextRenderMode(obj)
+    if mode in (3, 7):  # invisible, clipping only
+        return False
+    if mode not in (0, 1, 2, 4, 5, 6):
+        return False
+
+    def alpha(get_color) -> int | None:
+        red, green, blue, opacity = (c_uint() for _ in range(4))
+        if not get_color(text_page.raw, index, byref(red), byref(green), byref(blue), byref(opacity)):
+            return None
+        return opacity.value
+
+    fill = alpha(pdfium_c.FPDFText_GetFillColor) if mode in (0, 2, 4, 6) else 0
+    stroke = alpha(pdfium_c.FPDFText_GetStrokeColor) if mode in (1, 2, 5, 6) else 0
+    return bool(fill or stroke)
+
+
+def _page_words(text_page, geom, limit: int, *, painted_only: bool = False,
+                include_angle: bool = False) -> tuple[list[dict], bool]:
     """Group pdfium's characters into words carrying normalized visual boxes."""
     words: list[dict] = []
     n = text_page.count_chars()
+    if limit <= 0:
+        # A batch may exhaust its word budget before this page. Distinguish a
+        # real empty scan from unread native text so the caller can retry this
+        # page without accidentally sending its text through OCR.
+        return [], n > 0
     buf: list[str] = []
     box: list[float] | None = None  # nx0, ny0, nx1, ny1 (display space)
     ubox: list[float] | None = None  # ux0, uy0, ux1, uy1 (user space)
+    fully_painted = True
+    any_painted = False
+    glyphs = []
+
+    first_index = 0
 
     def flush() -> bool:
         """Close the pending word. Returns False once the limit is reached."""
-        nonlocal buf, box, ubox
+        nonlocal buf, box, ubox, fully_painted, any_painted, glyphs
         if buf and box is not None:
             raw = sanitize_text("".join(buf)).strip()
             if raw:
                 nx0, ny0, nx1, ny1 = box
-                words.append(
-                    {
-                        "t": raw,
-                        # Center — directly usable as a mark's (nx, ny).
-                        "nx": round((nx0 + nx1) / 2, 5),
-                        "ny": round((ny0 + ny1) / 2, 5),
-                        "box": [round(v, 5) for v in (nx0, ny0, nx1, ny1)],
-                        # User-space anchor, for line assembly only. Stripped
-                        # before the result leaves this module.
-                        "_u": ubox,
-                    }
-                )
+                word = {
+                    "t": raw,
+                    # Center — directly usable as a mark's (nx, ny).
+                    "nx": round((nx0 + nx1) / 2, 5),
+                    "ny": round((ny0 + ny1) / 2, 5),
+                    "box": [round(v, 5) for v in (nx0, ny0, nx1, ny1)],
+                    # User-space anchor, for line assembly only. Stripped
+                    # before the result leaves this module.
+                    "_u": ubox,
+                }
+                if include_angle:
+                    word["_angle"] = pdfium_c.FPDFText_GetCharAngle(text_page.raw, first_index)
+                if painted_only:
+                    word["_painted"] = fully_painted
+                    word["_glyphs"] = glyphs
+                    word["_mixed"] = any_painted and not fully_painted
+                words.append(word)
         buf = []
+        glyphs = []
         box = None
         ubox = None
+        fully_painted = True
+        any_painted = False
         return len(words) < limit
 
     for i in range(n):
@@ -99,10 +163,112 @@ def _page_words(text_page, geom, limit: int) -> tuple[list[dict], bool]:
         ubox = u if ubox is None else [
             min(ubox[0], u[0]), min(ubox[1], u[1]), max(ubox[2], u[2]), max(ubox[3], u[3])
         ]
+        if include_angle and not buf:
+            first_index = i
         buf.append(ch)
+        if painted_only:
+            obj = pdfium_c.FPDFText_GetTextObject(text_page.raw, i)
+            paints = _painted_pdf_char(text_page, i, obj)
+            glyphs.append((object_id(obj), c))
+            fully_painted = fully_painted and paints
+            any_painted = any_painted or paints
 
     truncated = not flush()
     return words, truncated
+
+
+def _ambiguous_split_figures(words: list[dict]) -> set[int]:
+    """Decline a numeric token with a nearby separate sign or number fragment.
+
+    Search every raw word, including nonpainting neighbors, in original PDF
+    coordinates. Horizontal indexing and a per-word cap keep dense pages
+    bounded; an overfull neighborhood is ineligible rather than guessed.
+    """
+    indexed = sorted(words, key=lambda word: word["_u"][0])
+    lefts = [word["_u"][0] for word in indexed]
+    widest = max((word["_u"][2] - word["_u"][0] for word in indexed), default=0)
+    bad: set[int] = set()
+
+    def figure_fragment(token: str) -> bool:
+        return any(char.isdigit() for char in token) and all(
+            char.isdigit() or char in ",.$£€¥()+-−" for char in token)
+
+    for word in words:
+        if not any(char.isdigit() for char in word["t"]):
+            continue
+        x0, y0, x1, y1 = word["_u"]
+        height = max(y1 - y0, 1)
+        radius = max(32, height * 3)
+        # Indexing by left edge alone misses a long prior token whose right
+        # edge sits immediately beside this figure's first glyph.
+        start = bisect_left(lefts, x0 - radius - widest)
+        inspected = 0
+        for index in range(start, len(indexed)):
+            other = indexed[index]
+            if other["_u"][0] > x1 + radius:
+                break
+            if other is word:
+                continue
+            inspected += 1
+            if inspected > 256:
+                bad.add(id(word))
+                break
+            ox0, oy0, ox1, oy1 = other["_u"]
+            other_height = max(oy1 - oy0, 1)
+            if min(y1, oy1) - max(y0, oy0) < 0.4 * min(height, other_height):
+                continue
+            gap = max(ox0 - x1, x0 - ox1)
+            if gap < 0:
+                continue
+            if _sign_word(other["t"]) and gap <= radius:
+                bad.add(id(word))
+                break
+            if figure_fragment(word["t"]) and figure_fragment(other["t"]) and \
+                    gap <= max(2, 1.5 * max(height, other_height)):
+                bad.add(id(word))
+                break
+    return bad
+
+
+def _validated_words(page, words: list[dict]) -> list[dict]:
+    """Drop nonpainting words and numeric fragments touching a mixed word.
+
+    PDFium may insert synthetic line breaks inside one text-showing sequence
+    on a rotated sheet. A painted "12" can then sit immediately beside a
+    mixed "345" (hidden 3, painted 45). Neither is a whole printed figure.
+    Overlapping physical text objects are declined even if PDFium collapsed
+    multiple native glyphs into one raw extraction occurrence.
+    """
+    mixed = [w for w in words if w["_mixed"] and any(c.isdigit() for c in w["t"])]
+    split = _ambiguous_split_figures(words)
+    counts = Counter((w["t"], tuple(w["box"])) for w in words)
+    verified = numbers_with_ink(page, [w for w in words if w["_painted"]])
+    kept = []
+    for word in words:
+        if not word["_painted"]:
+            continue
+        ux0, uy0, ux1, uy1 = word["_u"]
+        height = max(uy1 - uy0, 1)
+        touches_mixed = False
+        if any(c.isdigit() for c in word["t"]):
+            if id(word) in split:
+                continue
+            if id(word) not in verified:
+                continue
+            for other in mixed:
+                ox0, oy0, ox1, oy1 = other["_u"]
+                overlap = min(uy1, oy1) - max(uy0, oy0)
+                gap = max(ox0 - ux1, ux0 - ox1)
+                if overlap > 0.5 * min(height, max(oy1 - oy0, 1)) and 0 <= gap <= max(2, height * 0.25):
+                    touches_mixed = True
+                    break
+        if not touches_mixed:
+            word.pop("_painted", None)
+            word.pop("_mixed", None)
+            word.pop("_glyphs", None)
+            word["rawOccurrenceCount"] = counts[word["t"], tuple(word["box"])]
+            kept.append(word)
+    return kept
 
 
 def _lines_from_words(words: list[dict]) -> str:
@@ -142,9 +308,17 @@ def _lines_from_words(words: list[dict]) -> str:
             anchor = y
         else:
             lines[-1].append(w)
-    return "\n".join(
-        " ".join(x["t"] for x in sorted(line, key=lambda x: x["_u"][0])) for line in lines
-    )
+    body = []
+    for row_index, line in enumerate(lines):
+        reading_order = sorted(line, key=lambda word: word["_u"][0])
+        row = " ".join(word["t"] for word in reading_order)
+        body.append(row)
+        for word_index, word in enumerate(reading_order):
+            word["r"] = row_index
+            word["ro"] = word_index
+            if any(ch.isdigit() for ch in word["t"]):
+                word["row"] = row[:320]
+    return "\n".join(body)
 
 
 def extract_text(spec: dict) -> dict:
@@ -159,21 +333,26 @@ def extract_text(spec: dict) -> dict:
     wanted = spec.get("pages")
     # OCR is opt-in: it is slow, and it is a guess. Never implicit.
     want_ocr = spec.get("ocr", False)
+    painted_only = spec.get("validated_pdf_words") is True
 
     out_pages: list[dict] = []
     budget = MAX_WORDS_TOTAL
 
-    # A spreadsheet has no PDF until export, so build its pages in memory and
-    # read those. Because the cells are really DRAWN with a font, the ordinary
-    # extraction finds them with exact positions — a figure off a trial balance
-    # is addressable and tickable with no OCR anywhere in the path.
+    # Read the same rendered pages the desktop displays, including the margins
+    # and EXIF orientation of an imported receipt photo.
     source: object = path
-    if sheets.is_sheet(path) or documents.is_doc(path):
-        buffer = io.BytesIO()
-        maker = documents.doc_to_pdf if documents.is_doc(path) else sheets.sheet_to_pdf
-        with maker(path) as made:
-            made.save(buffer)
-        source = buffer.getvalue()
+    if sheets.is_sheet(path) or documents.is_doc(path) or images.is_image(path):
+        if spec.get("expected_sha256") is not None:
+            raise ValueError("Native PDF evidence verification requires a PDF source.")
+        source = materialized_pdf_bytes(path)
+    elif painted_only or spec.get("expected_sha256") is not None:
+        # Both PDF readers and the visual ink check operate on the bytes whose
+        # digest the binder recorded, including if a path changes mid-read.
+        source, digest = read_pdf_snapshot(path, operation="Figure verification")
+        expected = spec.get("expected_sha256")
+        if expected is not None and (not isinstance(expected, str) or
+                                     digest != expected.lower()):
+            raise ValueError("The selected PDF changed. Select the figure again.")
 
     with pikepdf.open(io.BytesIO(source) if isinstance(source, bytes) else source) as pdf:
         n_pages = len(pdf.pages)
@@ -183,9 +362,16 @@ def extract_text(spec: dict) -> dict:
             else list(range(n_pages))
         )
         geoms = {i: page_geom(pdf.pages[i].obj) for i in indices}
+        # A saved OCR layer can be read without running recognition again.
+        # The marker only lowers trust. Even a malformed marker must never
+        # turn machine-estimated digits into a verified printed figure.
+        saved_ocr = {i: saved_ocr_backend(pdf.pages[i].obj) for i in indices
+                     if PAGE_MARKER in pdf.pages[i].obj}
 
     doc = pdfium.PdfDocument(source)
     try:
+        if painted_only:
+            doc.init_forms()
         for i in indices:
             page = doc[i]
             text_page = page.get_textpage()
@@ -193,8 +379,15 @@ def extract_text(spec: dict) -> dict:
                 # Words are always computed — the readable text is rebuilt from
                 # their positions — and only returned when asked for.
                 limit = min(MAX_WORDS_PER_PAGE, max(budget, 0))
-                words, truncated = _page_words(text_page, geoms[i], limit)
+                if painted_only and i in saved_ocr:
+                    words, truncated = [], False
+                elif painted_only and text_page.count_chars() > 50000:
+                    words, truncated = [], True
+                else:
+                    words, truncated = _page_words(text_page, geoms[i], limit, painted_only=painted_only)
                 budget -= len(words)
+                if painted_only:
+                    words = _validated_words(page, words)
                 body = _lines_from_words(words)
                 for w in words:
                     w.pop("_u", None)
@@ -202,18 +395,28 @@ def extract_text(spec: dict) -> dict:
                 entry: dict = {
                     "index": i,
                     "text": body[:MAX_CHARS_PER_PAGE],
-                    "has_text": bool(body.strip()),
+                    "has_text": bool(body.strip()) or (not words and truncated),
                     # Where the reading came from. "pdf" is the document's own
-                    # text and is exact; "ocr" is a machine reading of a picture
-                    # and can be wrong. A caller must never have to guess which.
-                    "source": "pdf" if body.strip() else "none",
+                    # text; its character map may still misdescribe visible
+                    # glyphs. "ocr" is a machine reading of a picture and can
+                    # also be wrong. A caller must never have to guess which.
+                    "source": "pdf" if body.strip() or (not words and truncated) else "none",
                 }
                 if clipped:
                     entry["text_truncated"] = True
+                if i in saved_ocr and entry["has_text"]:
+                    entry["source"] = "ocr"
+                    entry["ocr_layer_saved"] = True
+                    if saved_ocr[i]:
+                        entry["ocr_engine"] = saved_ocr[i]
+                elif not painted_only and entry["has_text"] and _only_nonprinting_text(page):
+                    # Classification of an unknown producer carries no claim
+                    # that the invisible words came from OCR or match the ink.
+                    entry["source"] = "unverified"
 
-                # Only a page with NO text layer is a candidate: embedded text is
-                # exact, so OCR of the same page would be slower and worse.
-                if want_ocr and not entry["has_text"]:
+                # Only a page with NO text layer is an OCR candidate. OCR would
+                # not independently authenticate embedded character mappings.
+                if want_ocr and not painted_only and not entry["has_text"] and not truncated:
                     read, problem, engine = ocr_backend.ocr_page(page)
                     if engine:
                         entry["ocr_engine"] = engine

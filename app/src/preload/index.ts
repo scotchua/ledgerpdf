@@ -1,4 +1,24 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
+import type { PdfAccessibilitySelection, PdfAccessibilityReport } from '../shared/pdf-accessibility'
+
+import type { DocumentPropertiesSelection, DocumentPropertiesChanges, DocumentPropertiesPreview,
+  DocumentPropertiesSaved } from '../shared/document-properties'
+import type { StampLibrary } from '../shared/stamp-library'
+import type { GraphicAsset } from '../shared/graphic-stamps'
+import type { BinderFindBatchRequest, BinderFindBatchResult } from '../shared/binder-find'
+import type { EditFontStrategy, EditCopyTargets, EditCopyEdit, EditCopyPreview, EditCopySaved,
+  ImageCopyEdit, ImageCopyPreview, ImageCopyReplacement, ImageCopyTargets } from '../shared/edit-copy'
+import type { FormCopyChange, FormCopyFields, FormCopyPreview, FormCopySaved, FormCopySelection,
+  FormBatchPlan, FormBatchPreview } from '../shared/form-copy'
+import type { ExtractInfo, ExtractPlan, ExtractPreview, ExtractSaved, ExtractSelection } from '../shared/extract-pages'
+import type { CropPageInfo, CropPagePlan, CropPagePreview } from '../shared/crop-page'
+import type { SearchableCopyBackend, SearchableCopyPreview } from '../shared/searchable-copy'
+import type { RedactionBatchArea, RedactionBatchPreview, RedactionCopyInfo, RedactionCopyPreview } from '../shared/redaction-copy'
+import type { BookmarkIndexPlan, BookmarkIndexPreview } from '../shared/bookmark-index'
+import type { RecipientPagePreviewReply, RecipientPagePreviewRequest } from '../shared/recipient-page-preview-desktop'
+import type { ExceptionRegister, RegisterPreview } from '../shared/exception-register'
+import type { CompareSide, CompareSelection, ComparePageRequest, ComparePageResult, CompareRangeRequest,
+  CompareRangeResult } from '../shared/compare-pages'
 
 /**
  * The entire surface the renderer gets. Everything is an explicit,
@@ -8,6 +28,23 @@ const api = {
   platform: process.platform,
 
   ping: () => ipcRenderer.invoke('engine:ping'),
+
+  accessibilityChoose: (): Promise<PdfAccessibilitySelection | null> => ipcRenderer.invoke('accessibility:choose'),
+  accessibilityRead: (sourceId: string, startPageIndex: number, pageLimit?: number): Promise<PdfAccessibilityReport> =>
+    ipcRenderer.invoke('accessibility:read', sourceId, startPageIndex, pageLimit),
+  accessibilityClose: (sourceId: string): Promise<void> => ipcRenderer.invoke('accessibility:close', sourceId),
+
+  propertiesChoose: (): Promise<DocumentPropertiesSelection | null> => ipcRenderer.invoke('properties:choose'),
+  propertiesPreview: (sourceId: string, changes: DocumentPropertiesChanges): Promise<DocumentPropertiesPreview> =>
+    ipcRenderer.invoke('properties:preview', sourceId, changes),
+  propertiesSave: (sourceId: string, changes: DocumentPropertiesChanges, previewSha256: string): Promise<DocumentPropertiesSaved | null> =>
+    ipcRenderer.invoke('properties:save', sourceId, changes, previewSha256),
+  propertiesInvalidate: (sourceId: string): Promise<void> => ipcRenderer.invoke('properties:invalidate', sourceId),
+  propertiesClose: (sourceId: string): Promise<void> => ipcRenderer.invoke('properties:close', sourceId),
+
+  compareChoose: (side: CompareSide): Promise<CompareSelection | null> => ipcRenderer.invoke('comparePages:choose', side),
+  comparePages: (request: ComparePageRequest): Promise<ComparePageResult> => ipcRenderer.invoke('comparePages:read', request),
+  compareRange: (request: CompareRangeRequest): Promise<CompareRangeResult> => ipcRenderer.invoke('comparePages:range', request),
 
   /** Open dialog; returns chosen paths (also authorizes them). PDFs or images. */
   openPdfs: (): Promise<string[]> => ipcRenderer.invoke('dialog:openPdfs'),
@@ -25,6 +62,92 @@ const api = {
 
   probe: (filePath: string): Promise<{ ok: boolean; probe?: unknown; error?: string }> =>
     ipcRenderer.invoke('engine:probe', filePath),
+  bookmarkIndexPreview: (plan: BookmarkIndexPlan): Promise<BookmarkIndexPreview> =>
+    ipcRenderer.invoke('engine:bookmarkIndexPreview', plan),
+  /** One page of the recipient copy as a PNG. Returns data only; nothing is written. */
+  recipientPagePreview: (request: RecipientPagePreviewRequest): Promise<RecipientPagePreviewReply> =>
+    ipcRenderer.invoke('engine:recipientPagePreview', request),
+  exceptionRegisterPreview: (plan: ExceptionRegister): Promise<RegisterPreview> =>
+    ipcRenderer.invoke('exceptionRegister:preview', plan),
+  exceptionRegisterPrepare: (plan: ExceptionRegister, previewId: string): Promise<{ grantId: string } | null> =>
+    ipcRenderer.invoke('exceptionRegister:prepare', plan, previewId),
+  exceptionRegisterPublish: (grantId: string, previewId: string): Promise<{ output: string; warning?: string }> =>
+    ipcRenderer.invoke('exceptionRegister:publish', grantId, previewId),
+  exceptionRegisterDiscard: (grantId: string): Promise<void> =>
+    ipcRenderer.invoke('exceptionRegister:discard', grantId),
+
+  /** Positional words on one explicitly opened source page. */
+  pageWords: (filePath: string, sourceIndex: number, expectedSha256: string): Promise<{ ok: boolean; text?: unknown; error?: string }> =>
+    ipcRenderer.invoke('engine:pageWords', filePath, sourceIndex, expectedSha256),
+
+  /** Search at most 16 pages of one source opened by the person. */
+  findBinderBatch: (request: BinderFindBatchRequest): Promise<BinderFindBatchResult> =>
+    ipcRenderer.invoke('binder:findBatch', request),
+
+  editCopyOpen: (): Promise<{ sourceId: string; name: string } | null> =>
+    ipcRenderer.invoke('editCopy:open'),
+  editCopyTargets: (sourceId: string, pageIndex: number, expectedSha256?: string, targetOffset?: number, fontStrategy?: EditFontStrategy): Promise<EditCopyTargets> =>
+    ipcRenderer.invoke('editCopy:targets', sourceId, pageIndex, expectedSha256, targetOffset, fontStrategy),
+  editCopyPreview: (sourceId: string, request: EditCopyEdit): Promise<EditCopyPreview> =>
+    ipcRenderer.invoke('editCopy:preview', sourceId, request),
+  editCopySave: (sourceId: string, request: EditCopyEdit, previewId: string): Promise<EditCopySaved | null> =>
+    ipcRenderer.invoke('editCopy:save', sourceId, request, previewId),
+  editCopyRestore: (sourceId: string, expectedSha256: string): Promise<EditCopySaved | null> =>
+    ipcRenderer.invoke('editCopy:restore', sourceId, expectedSha256),
+  imageCopyChoose: (sourceId: string): Promise<ImageCopyReplacement | null> =>
+    ipcRenderer.invoke('imageCopy:choose', sourceId),
+  imageCopyTargets: (sourceId: string, pageIndex: number, expectedSha256?: string, targetOffset?: number): Promise<ImageCopyTargets> =>
+    ipcRenderer.invoke('imageCopy:targets', sourceId, pageIndex, expectedSha256, targetOffset),
+  imageCopyPreview: (sourceId: string, request: ImageCopyEdit): Promise<ImageCopyPreview> =>
+    ipcRenderer.invoke('imageCopy:preview', sourceId, request),
+  imageCopySave: (sourceId: string, request: ImageCopyEdit, previewId: string): Promise<EditCopySaved | null> =>
+    ipcRenderer.invoke('imageCopy:save', sourceId, request, previewId),
+
+  formCopyOpen: (): Promise<FormCopySelection | null> => ipcRenderer.invoke('formCopy:open'),
+  formCopyClose: (sourceId: string): Promise<void> => ipcRenderer.invoke('formCopy:close', sourceId),
+  formCopyInvalidate: (sourceId: string): Promise<void> => ipcRenderer.invoke('formCopy:invalidate', sourceId),
+  formCopyFields: (sourceId: string, pageIndex: number, expectedSha256?: string): Promise<FormCopyFields> =>
+    ipcRenderer.invoke('formCopy:fields', sourceId, pageIndex, expectedSha256),
+  formCopyPreview: (sourceId: string, request: FormCopyChange): Promise<FormCopyPreview> =>
+    ipcRenderer.invoke('formCopy:preview', sourceId, request),
+  formCopySave: (sourceId: string, request: FormCopyChange, previewId: string): Promise<FormCopySaved | null> =>
+    ipcRenderer.invoke('formCopy:save', sourceId, request, previewId),
+  formCopyBatchPreview: (sourceId: string, plan: FormBatchPlan): Promise<FormBatchPreview> =>
+    ipcRenderer.invoke('formCopy:batchPreview', sourceId, plan),
+  formCopyBatchSave: (sourceId: string, plan: FormBatchPlan, previewId: string): Promise<FormCopySaved | null> =>
+    ipcRenderer.invoke('formCopy:batchSave', sourceId, plan, previewId),
+
+  extractPagesOpen: (mode?: 'extract' | 'crop' | 'searchable' | 'redact'): Promise<ExtractSelection | null> => ipcRenderer.invoke('extractPages:open', mode),
+  extractPagesInfo: (sourceId: string): Promise<ExtractInfo> => ipcRenderer.invoke('extractPages:info', sourceId),
+  extractPagesClose: (sourceId: string): Promise<void> => ipcRenderer.invoke('extractPages:close', sourceId),
+  extractPagesInvalidate: (sourceId: string): Promise<void> => ipcRenderer.invoke('extractPages:invalidate', sourceId),
+  extractPagesPreview: (sourceId: string, plan: ExtractPlan): Promise<ExtractPreview> =>
+    ipcRenderer.invoke('extractPages:preview', sourceId, plan),
+  extractPagesSave: (sourceId: string, plan: ExtractPlan, previewId: string): Promise<ExtractSaved | null> =>
+    ipcRenderer.invoke('extractPages:save', sourceId, plan, previewId),
+  cropPageInfo: (sourceId: string, pageIndex: number): Promise<CropPageInfo> =>
+    ipcRenderer.invoke('cropPage:info', sourceId, pageIndex),
+  cropPagePreview: (sourceId: string, plan: CropPagePlan): Promise<CropPagePreview> =>
+    ipcRenderer.invoke('cropPage:preview', sourceId, plan),
+  cropPageSave: (sourceId: string, plan: CropPagePlan, previewId: string): Promise<ExtractSaved | null> =>
+    ipcRenderer.invoke('cropPage:save', sourceId, plan, previewId),
+  searchableCopyPreview: (sourceId: string, pageIndex: number,
+    backend?: SearchableCopyBackend): Promise<SearchableCopyPreview> =>
+    ipcRenderer.invoke('searchableCopy:preview', sourceId, pageIndex, backend),
+  searchableCopySave: (sourceId: string, pageIndex: number, previewId: string): Promise<ExtractSaved | null> =>
+    ipcRenderer.invoke('searchableCopy:save', sourceId, pageIndex, previewId),
+  redactionPage: (sourceId: string, pageIndex: number): Promise<RedactionCopyInfo> =>
+    ipcRenderer.invoke('redactionCopy:page', sourceId, pageIndex),
+  redactionPreview: (sourceId: string, pageIndex: number, rect: RedactionCopyPreview['rect']): Promise<RedactionCopyPreview> =>
+    ipcRenderer.invoke('redactionCopy:preview', sourceId, pageIndex, rect),
+  redactionSave: (sourceId: string, previewId: string): Promise<ExtractSaved | null> =>
+    ipcRenderer.invoke('redactionCopy:save', sourceId, previewId),
+  redactionBatchPreview: (sourceId: string, areas: RedactionBatchArea[], pageIndex: number): Promise<RedactionBatchPreview> =>
+    ipcRenderer.invoke('redactionBatch:preview', sourceId, areas, pageIndex),
+  redactionBatchReview: (sourceId: string, batchId: string, pageIndex: number, pagePreviewId: string): Promise<void> =>
+    ipcRenderer.invoke('redactionBatch:review', sourceId, batchId, pageIndex, pagePreviewId),
+  redactionBatchSave: (sourceId: string, batchId: string): Promise<ExtractSaved | null> =>
+    ipcRenderer.invoke('redactionBatch:save', sourceId, batchId),
 
   chooseBinderOutput: (suggested: string): Promise<string | null> =>
     ipcRenderer.invoke('dialog:saveBinderAs', suggested),
@@ -48,6 +171,7 @@ const api = {
         session: unknown
         payloadIntact: boolean
         geometryMatches: boolean
+        changedEvidencePageIds: string[]
         pendingAutosave?: unknown
       }
     | { kind: 'plain'; path: string; reason?: string; flattened?: boolean }
@@ -90,6 +214,22 @@ const api = {
    */
   writeLegendDoc: (markdown: string): Promise<string> =>
     ipcRenderer.invoke('binder:writeLegendDoc', markdown),
+
+  /** Main opens a person-selected, bounded local stamp library JSON file. */
+  openStampLibrary: (): Promise<StampLibrary | null> =>
+    ipcRenderer.invoke('stampLibrary:open'),
+
+  /** Main asks the person for a destination and creates a new file only. */
+  saveStampLibrary: (library: StampLibrary): Promise<string | null> =>
+    ipcRenderer.invoke('stampLibrary:save', library),
+
+  /** Choose one PNG in a native dialog; main returns canonical, bounded artwork. */
+  chooseGraphicStamp: (): Promise<{ ok: true; asset: GraphicAsset } | { ok: false; error: string } | null> =>
+    ipcRenderer.invoke('graphicStamp:choose'),
+
+  /** Recheck a library asset against decoded pixels before adding it to a binder. */
+  verifyGraphicStamp: (asset: GraphicAsset): Promise<GraphicAsset> =>
+    ipcRenderer.invoke('graphicStamp:verify', asset),
 
   confirmDiscard: (): Promise<boolean> => ipcRenderer.invoke('session:confirmDiscard'),
 

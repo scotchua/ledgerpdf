@@ -1,0 +1,289 @@
+"""Hidden desktop/touch acceptance for replacing one PDF image use in Edit a copy.
+
+Run through spike/check_background_verification.py. All PDFs, PNGs and profiles
+are disposable. The test never opens a native dialog or activates a window.
+"""
+
+from hashlib import sha256
+from pathlib import Path
+import json
+import re
+import shutil
+import subprocess
+import sys
+
+from PIL import Image
+from playwright.sync_api import TimeoutError as PlaywrightTimeout
+from lib.hidden_cdp import hidden_electron, hidden_test_directory
+
+
+APP = Path(__file__).resolve().parents[1]
+REPO = APP.parent
+ENGINE_PY = REPO / 'engine/.venv/bin/python'
+SHOTS = REPO / 'spike/out/image-copy'
+
+
+def digest(path):
+    return sha256(path.read_bytes()).hexdigest()
+
+
+def fixtures(root):
+    built = subprocess.run(['npm', 'run', 'build:mcp'], cwd=APP, text=True, capture_output=True, timeout=60)
+    assert built.returncode == 0, built.stderr or built.stdout
+    made = subprocess.run(['node', 'scripts/verify-tape-clipboard.mjs'], cwd=APP,
+                          text=True, capture_output=True, timeout=120)
+    assert made.returncode == 0, made.stderr or made.stdout
+    match = re.search(r'PASS tape clipboard MCP: (.+)', made.stdout)
+    assert match, made.stdout
+    binder = root / 'open-binder.pdf'
+    shutil.copyfile(Path(match.group(1).strip()) / 'editable.pdf', binder)
+    source = root / 'three-image-uses.pdf'
+    created = subprocess.run([str(ENGINE_PY), '-c', '''
+import sys
+import pikepdf
+from pikepdf import Dictionary, Name
+with pikepdf.new() as pdf:
+    page = pdf.add_blank_page(page_size=(500, 400))
+    pdf.add_blank_page(page_size=(500, 400))
+    image = pdf.make_stream(bytes((210, 25, 25)) * (100 * 50))
+    image[Name('/Type')] = Name('/XObject')
+    image[Name('/Subtype')] = Name('/Image')
+    image[Name('/Width')] = 100
+    image[Name('/Height')] = 50
+    image[Name('/ColorSpace')] = Name('/DeviceRGB')
+    image[Name('/BitsPerComponent')] = 8
+    page.obj[Name('/Resources')] = Dictionary(XObject=Dictionary(ImA=image))
+    page.obj[Name('/Contents')] = pdf.make_stream(''.join(
+        f'q 100 0 0 50 {x} 250 cm /ImA Do Q\\n' for x in (40, 200, 360)).encode())
+    pdf.save(sys.argv[1])
+''', str(source)], cwd=REPO / 'engine', text=True, capture_output=True, timeout=30)
+    assert created.returncode == 0, created.stderr or created.stdout
+    png = root / 'replacement.png'
+    Image.new('RGB', (200, 100), (20, 60, 215)).save(png)
+    return binder, source, png
+
+
+def workspace(page, touch=False):
+    page.locator('.touch-edit-copy-trigger' if touch else '.edit-copy-trigger').click()
+    panel = page.locator('.edit-copy-workspace')
+    panel.get_by_role('button', name='Choose a PDF…').click()
+    panel.get_by_text('No editable native text runs on this page.').wait_for(timeout=30000)
+    panel.get_by_role('button', name='Image', exact=True).click()
+    panel.locator('.edit-copy-image-target-list button').first.wait_for(timeout=30000)
+    assert panel.locator('.edit-copy-image-target-list button').count() == 3
+    assert panel.locator('.edit-copy-page img').count() == 1
+    assert page.locator('.app').evaluate('node => node.inert')
+    return panel
+
+
+def choose_second(page, panel, touch=False):
+    target = panel.locator('.edit-copy-target-box').nth(1)
+    target.scroll_into_view_if_needed()
+    box = target.bounding_box()
+    assert box and box['width'] > 20 and box['height'] > 20, box
+    x, y = box['x'] + box['width'] / 2, box['y'] + box['height'] / 2
+    if touch:
+        cdp = page.context.new_cdp_session(page)
+        try:
+            cdp.send('Emulation.setTouchEmulationEnabled', {'enabled': True, 'maxTouchPoints': 1})
+            cdp.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [{'x': x, 'y': y, 'id': 1}]})
+            cdp.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
+        finally:
+            cdp.send('Emulation.setTouchEmulationEnabled', {'enabled': False})
+            cdp.detach()
+    else:
+        page.mouse.click(x, y)
+    assert panel.locator('.edit-copy-image-target-list button[aria-pressed="true"]').count() == 1
+    assert panel.locator('.edit-copy-image-target-list button[aria-pressed="true"]').get_attribute('data-target-id') == target.get_attribute('data-target-id')
+
+
+def edited_pixels(source, edited):
+    checked = subprocess.run([str(ENGINE_PY), '-c', '''
+import json, sys
+import pypdfium2 as pdfium
+def pixels(name):
+    with pdfium.PdfDocument(name) as doc:
+        image = doc[0].render(scale=2).to_pil().convert('RGB')
+        return [image.getpixel((2*x, 250)) for x in (90, 250, 410)]
+print(json.dumps({'before': pixels(sys.argv[1]), 'after': pixels(sys.argv[2])}))
+''', str(source), str(edited)], cwd=REPO / 'engine', text=True, capture_output=True, timeout=30)
+    assert checked.returncode == 0, checked.stderr or checked.stdout
+    result = json.loads(checked.stdout)
+    assert result['before'][0] == result['after'][0]
+    assert result['before'][1] != result['after'][1]
+    assert result['before'][2] == result['after'][2], result
+
+
+def check_run(page, binder, source, png, edited, touch=False):
+    binder_hash, source_hash = digest(binder), digest(source)
+    if touch:
+        page.set_viewport_size({'width': 768, 'height': 1024})
+    panel = workspace(page, touch)
+    panel.get_by_role('button', name='Next page').click()
+    try:
+        panel.get_by_text('No replaceable image uses on this page.').wait_for(timeout=30000)
+    except PlaywrightTimeout as error:
+        raise AssertionError(f'Image page 2 did not settle: {panel.inner_text()}') from error
+    panel.get_by_role('button', name='Previous page').click()
+    panel.locator('.edit-copy-image-target-list button').first.wait_for(timeout=30000)
+    if not touch:
+        first = panel.locator('.edit-copy-image-target-list button').first
+        first.focus()
+        page.keyboard.press('Enter')
+        assert first.get_attribute('aria-pressed') == 'true', 'keyboard did not select image use'
+    else:
+        for control in panel.locator('.edit-copy-image-target-list button').all():
+            box = control.bounding_box()
+            assert box and box['height'] >= 44, box
+    choose_second(page, panel, touch)
+    panel.get_by_role('button', name='Choose replacement PNG…').click()
+    panel.get_by_text(png.name).wait_for()
+    assert str(png) not in panel.inner_text(), 'replacement path leaked to renderer'
+    panel.get_by_role('button', name='Preview image replacement').click()
+    preview = panel.get_by_role('region', name='Image edit preview')
+    preview.wait_for(timeout=30000)
+    assert preview.locator('.edit-copy-preview-images img').count() == 2
+    assert preview.locator('.edit-copy-preview-images img').nth(0).get_attribute('src') != \
+        preview.locator('.edit-copy-preview-images img').nth(1).get_attribute('src')
+    SHOTS.mkdir(parents=True, exist_ok=True)
+    page.screenshot(path=str(SHOTS / ('touch-preview.png' if touch else 'desktop-preview.png')))
+    save_button = preview.get_by_role('button', name='Save image edited copy…')
+    if touch:
+        save_button.click()
+    else:
+        # Two same-task activations reach React before a disabled render.
+        save_button.evaluate('button => { button.click(); button.click() }')
+    panel.get_by_text('Image edited copy saved').wait_for(timeout=30000)
+    assert edited.is_file() and digest(edited) != source_hash
+    assert digest(source) == source_hash and digest(binder) == binder_hash
+    edited_pixels(source, edited)
+    panel.get_by_role('button', name='Done').click()
+    assert not page.locator('.app').evaluate('node => node.inert')
+
+
+def check_stale_png(page, png, edited):
+    panel = workspace(page)
+    choose_second(page, panel)
+    panel.get_by_role('button', name='Choose replacement PNG…').click()
+    Image.new('RGB', (200, 100), (0, 200, 50)).save(png)
+    panel.get_by_role('button', name='Preview image replacement').click()
+    panel.locator('.edit-copy-error').wait_for(timeout=30000)
+    assert 'PNG changed' in panel.locator('.edit-copy-error').inner_text()
+    assert not edited.exists(), 'stale PNG published an edited copy'
+    panel.get_by_role('button', name='Choose another PNG…').click()
+    panel.get_by_role('button', name='Preview image replacement').click()
+    panel.get_by_role('region', name='Image edit preview').wait_for(timeout=30000)
+    Image.new('RGB', (200, 100), (80, 100, 120)).save(png)
+    panel.get_by_role('button', name='Save image edited copy…').click()
+    panel.locator('.edit-copy-error').wait_for(timeout=30000)
+    assert 'PNG changed' in panel.locator('.edit-copy-error').inner_text()
+    assert not edited.exists(), 'PNG changed after preview was published'
+    page.keyboard.press('Escape')
+    panel.wait_for(state='hidden')
+
+
+def check_stale_source(page, source, edited):
+    panel = workspace(page)
+    choose_second(page, panel)
+    panel.get_by_role('button', name='Choose replacement PNG…').click()
+    panel.get_by_role('button', name='Preview image replacement').click()
+    panel.get_by_role('region', name='Image edit preview').wait_for(timeout=30000)
+    with source.open('ab') as file:
+        file.write(b'\n% source revision changed after preview\n')
+    panel.get_by_role('button', name='Save image edited copy…').click()
+    panel.locator('.edit-copy-error').wait_for(timeout=30000)
+    assert 'PDF or replacement PNG changed' in panel.locator('.edit-copy-error').inner_text()
+    assert not edited.exists(), 'stale source published an edited copy'
+    page.keyboard.press('Escape')
+    panel.wait_for(state='hidden')
+
+
+def check_refusals(page, png, existing):
+    panel = workspace(page)
+    choose_second(page, panel)
+    panel.get_by_role('button', name='Choose replacement PNG…').click()
+    Image.new('RGBA', (200, 100), (20, 60, 215, 100)).save(png)
+    panel.get_by_role('button', name='Choose another PNG…').click()
+    panel.get_by_role('button', name='Preview image replacement').click()
+    try:
+        panel.locator('.edit-copy-error').filter(has_text='opaque 8-bit RGB PNG').wait_for(timeout=30000)
+    except PlaywrightTimeout as error:
+        raise AssertionError(f'Opacity refusal: {panel.inner_text()}') from error
+    Image.new('RGB', (100, 100), (20, 60, 215)).save(png)
+    panel.get_by_role('button', name='Choose another PNG…').click()
+    panel.get_by_role('button', name='Preview image replacement').click()
+    panel.locator('.edit-copy-error').filter(has_text='aspect ratio').wait_for(timeout=30000)
+    Image.new('RGB', (200, 100), (20, 60, 215)).save(png)
+    panel.get_by_role('button', name='Choose another PNG…').click()
+    panel.get_by_role('button', name='Preview image replacement').click()
+    panel.get_by_role('region', name='Image edit preview').wait_for(timeout=30000)
+    existing.write_bytes(b'preexisting destination must survive')
+    panel.get_by_role('button', name='Save image edited copy…').click()
+    panel.locator('.edit-copy-error').filter(has_text='destination already exists').wait_for(timeout=30000)
+    assert existing.read_bytes() == b'preexisting destination must survive'
+    page.keyboard.press('Escape')
+    panel.wait_for(state='hidden')
+
+
+def check_restore(page, source, restored):
+    page.locator('.edit-copy-trigger').click()
+    panel = page.locator('.edit-copy-workspace')
+    panel.get_by_role('button', name='Choose a PDF…').click()
+    panel.get_by_role('button', name='Restore original as a new copy…').wait_for(timeout=30000)
+    panel.get_by_role('button', name='Restore original as a new copy…').click()
+    assert 'choose a new destination and name' in panel.inner_text()
+    panel.get_by_role('button', name='Choose prior PDF and save new copy…').click()
+    panel.get_by_text('Original restored as a new copy').wait_for(timeout=30000)
+    assert restored.is_file() and digest(restored) == digest(source)
+    panel.get_by_role('button', name='Done').click()
+
+
+def main():
+    with hidden_test_directory('wpt-image-copy-') as root:
+        binder, source, png = fixtures(root)
+        if '--refusals-only' in sys.argv[1:]:
+            with hidden_electron(APP, binder, root / 'profile-refusals', {
+                'WPT_DEV_EDIT_COPY_SOURCE': str(source), 'WPT_DEV_IMAGE_COPY_PNG': str(png),
+                'WPT_DEV_IMAGE_COPY_SAVE': str(root / 'destination-exists.pdf')
+            }) as page:
+                check_refusals(page, png, root / 'destination-exists.pdf')
+            print('PASS image copy refusal messages')
+            return
+        with hidden_electron(APP, binder, root / 'profile-desktop', {
+            'WPT_DEV_EDIT_COPY_SOURCE': str(source), 'WPT_DEV_IMAGE_COPY_PNG': str(png),
+            'WPT_DEV_IMAGE_COPY_SAVE': str(root / 'image-edited.pdf')
+        }) as page:
+            check_run(page, binder, source, png, root / 'image-edited.pdf')
+        with hidden_electron(APP, binder, root / 'profile-touch', {
+            'WPT_DEV_EDIT_COPY_SOURCE': str(source), 'WPT_DEV_IMAGE_COPY_PNG': str(png),
+            'WPT_DEV_IMAGE_COPY_SAVE': str(root / 'touch-edited.pdf')
+        }) as page:
+            check_run(page, binder, source, png, root / 'touch-edited.pdf', touch=True)
+        with hidden_electron(APP, binder, root / 'profile-restore', {
+            'WPT_DEV_EDIT_COPY_SOURCE': str(root / 'image-edited.pdf'),
+            'WPT_DEV_EDIT_COPY_ORIGINAL': str(source),
+            'WPT_DEV_EDIT_COPY_RESTORE': str(root / 'restored.pdf')
+        }) as page:
+            check_restore(page, source, root / 'restored.pdf')
+        with hidden_electron(APP, binder, root / 'profile-stale', {
+            'WPT_DEV_EDIT_COPY_SOURCE': str(source), 'WPT_DEV_IMAGE_COPY_PNG': str(png),
+            'WPT_DEV_IMAGE_COPY_SAVE': str(root / 'stale-refused.pdf')
+        }) as page:
+            check_stale_png(page, png, root / 'stale-refused.pdf')
+        stale_source = root / 'stale-source.pdf'
+        shutil.copyfile(source, stale_source)
+        with hidden_electron(APP, binder, root / 'profile-stale-source', {
+            'WPT_DEV_EDIT_COPY_SOURCE': str(stale_source), 'WPT_DEV_IMAGE_COPY_PNG': str(png),
+            'WPT_DEV_IMAGE_COPY_SAVE': str(root / 'stale-source-refused.pdf')
+        }) as page:
+            check_stale_source(page, stale_source, root / 'stale-source-refused.pdf')
+        with hidden_electron(APP, binder, root / 'profile-refusals', {
+            'WPT_DEV_EDIT_COPY_SOURCE': str(source), 'WPT_DEV_IMAGE_COPY_PNG': str(png),
+            'WPT_DEV_IMAGE_COPY_SAVE': str(root / 'destination-exists.pdf')
+        }) as page:
+            check_refusals(page, png, root / 'destination-exists.pdf')
+    print(f'PASS image Edit a copy desktop/touch/exact-use/races/refusals; screenshots {SHOTS}')
+
+
+if __name__ == '__main__':
+    main()

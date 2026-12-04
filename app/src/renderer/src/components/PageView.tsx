@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import type { MarkLocation } from '../mark-navigation'
+import { markRevealTarget } from '../mark-navigation'
+import type { BinderFindHit } from '../useBinderFind'
 import {
+  formatBinderPageLabel,
   marksOnPage,
   pageProvenance,
   pageSize,
@@ -10,6 +14,7 @@ import {
   type Session,
   type Shape,
   type TapeOp,
+  type TapeSource,
   type ToolKind
 } from '../session'
 import { renderInto } from '../pdf'
@@ -17,6 +22,7 @@ import { MarkLayer } from './MarkLayer'
 import { TapeLayer } from './TapeLayer'
 import { ShapeLayer } from './ShapeLayer'
 import { LinkLayer } from './LinkLayer'
+import { ReadingRuler } from './ReadingRuler'
 
 /**
  * The binder, as one continuously scrolling column of pages.
@@ -40,6 +46,31 @@ const PAD = 40
 const GAP = 16
 /** How far beyond the viewport to keep canvases alive, in viewport heights. */
 const OVERSCAN = 0.6
+
+type RulerPin = {
+  documentId: string
+  pageId: string
+  /** Coordinates in the page's imported display orientation, before its user rotation. */
+  axis: 'x' | 'y'
+  fraction: number
+  rotationAtPin: number
+}
+
+function quarterTurn(rotate: number): 0 | 90 | 180 | 270 {
+  return ((((rotate % 360) + 360) % 360) / 90 * 90) as 0 | 90 | 180 | 270
+}
+
+/** Convert a stable physical line into the current displayed orientation. */
+function displayedPin(pin: RulerPin, rotate: number): { axis: 'x' | 'y'; fraction: number } {
+  switch (quarterTurn(rotate)) {
+    case 90: return pin.axis === 'y'
+      ? { axis: 'x', fraction: 1 - pin.fraction } : { axis: 'y', fraction: pin.fraction }
+    case 180: return { axis: pin.axis, fraction: 1 - pin.fraction }
+    case 270: return pin.axis === 'y'
+      ? { axis: 'x', fraction: pin.fraction } : { axis: 'y', fraction: 1 - pin.fraction }
+    default: return { axis: pin.axis, fraction: pin.fraction }
+  }
+}
 
 function stepFrom(current: number, dir: 1 | -1): number {
   if (dir > 0) return STEPS.find((s) => s > current + 0.001) ?? STEPS[STEPS.length - 1]
@@ -95,7 +126,15 @@ function PageCanvas({
 }
 
 export function PageView({
+  pageMoveAction,
   session,
+  documentId,
+  sourceHighlight,
+  sourceJumpSeq,
+  findHighlight,
+  findJumpSeq,
+  backToTapeSeq,
+  markReveal,
   page,
   pageIndex,
   pageCount,
@@ -111,9 +150,14 @@ export function PageView({
   tapeBuffer,
   tapeOp,
   onTapeKey,
+  onBeginMoveTape,
   onMoveTape,
+  onEndMoveTape,
+  onBeginTitleTape,
   onTitleTape,
+  onEndTitleTape,
   onDeleteTape,
+  onJumpTapeSource,
   shapeColor,
   selectedShapeId,
   onDrawShape,
@@ -124,9 +168,17 @@ export function PageView({
   onTextShape
 }: {
   session: Session
+  documentId: string
+  sourceHighlight: TapeSource | null
+  sourceJumpSeq: number
+  findHighlight: BinderFindHit | null
+  findJumpSeq: number
+  backToTapeSeq: number
+  markReveal: { location: MarkLocation; seq: number } | null
   page: BinderPage | null
   pageIndex: number
   pageCount: number
+  pageMoveAction?: React.ReactNode
   onGoto: (index: number) => void
   /** Reports the page the reader is actually looking at, as they scroll. */
   onCurrentPage: (id: string) => void
@@ -140,9 +192,14 @@ export function PageView({
   tapeBuffer: string
   tapeOp: TapeOp
   onTapeKey: (key: string) => void
-  onMoveTape: (id: string, nx: number, ny: number) => void
+  onBeginMoveTape: (id: string) => symbol
+  onMoveTape: (gesture: symbol, nx: number, ny: number) => void
+  onEndMoveTape: (gesture: symbol, cancel: boolean) => void
+  onBeginTitleTape: (id: string) => void
   onTitleTape: (id: string, title: string) => void
+  onEndTitleTape: (id: string) => void
   onDeleteTape: (id: string) => void
+  onJumpTapeSource: (source: TapeSource) => void
   shapeColor: string
   selectedShapeId: string | null
   onDrawShape: (pageId: string, nx: number, ny: number, nx2: number, ny2: number) => void
@@ -158,14 +215,41 @@ export function PageView({
   const [box, setBox] = useState({ w: 800, h: 900 })
   const [zoom, setZoom] = useState<Zoom>({ mode: 'fitWidth' })
   const [scrollTop, setScrollTop] = useState(0)
+  const [rulerVisible, setRulerVisible] = useState(false)
+  const [rulerPin, setRulerPin] = useState<RulerPin | null>(null)
+  const [rulerNotice, setRulerNotice] = useState('')
+  const [pinGoSeq, setPinGoSeq] = useState(0)
+  const pendingPinnedGo = useRef<string | null>(null)
+  const pinnedGoTimer = useRef(0)
   /** Where a programmatic scroll is headed, so arrival can be detected. */
   const programmaticTarget = useRef<number | null>(null)
   /** Set while WE scroll, so the scroll handler doesn't fight the jump. */
   const programmatic = useRef(false)
   /** The one pending arrival fallback, so a stale one cannot clear a live jump. */
   const settleTimer = useRef(0)
+  const consumedMarkReveal = useRef<number | null>(null)
+  const consumedSourceJump = useRef<number | null>(null)
+  const consumedFindJump = useRef<{ seq: number; geometry: string } | null>(null)
+  const consumedBackToTape = useRef(backToTapeSeq)
 
   const pages = session.pages
+  const activePin = rulerPin?.documentId === documentId &&
+    pages.some((item) => item.id === rulerPin.pageId) ? rulerPin : null
+
+  useEffect(() => {
+    setRulerPin(null)
+    setRulerNotice('')
+    pendingPinnedGo.current = null
+    if (pinnedGoTimer.current) window.clearTimeout(pinnedGoTimer.current)
+  }, [documentId])
+  useEffect(() => {
+    if (rulerPin?.documentId === documentId && !pages.some((item) => item.id === rulerPin.pageId)) {
+      setRulerPin(null)
+      setRulerNotice('Pinned page was removed from this binder.')
+      pendingPinnedGo.current = null
+      if (pinnedGoTimer.current) window.clearTimeout(pinnedGoTimer.current)
+    }
+  }, [rulerPin, pages, documentId])
 
   useEffect(() => {
     const el = holder.current
@@ -222,6 +306,7 @@ export function PageView({
     const el = scroller.current
     if (!el) return
     setScrollTop(el.scrollTop)
+    setRulerNotice((current) => current.startsWith('The ruler is between pages') ? '' : current)
     // A programmatic jump is over when the column has ARRIVED, not when a timer
     // says so. This used to clear after a flat 60ms, and a long jump — page 1 to
     // page 11 — does not always settle inside it: a late scroll event then ran
@@ -259,6 +344,13 @@ export function PageView({
   // made following an agent look intermittent: it was not the follow failing,
   // it was the scroll never happening and the page tracker overwriting it.
   useLayoutEffect(() => {
+    if (sourceHighlight || findHighlight) {
+      pendingPinnedGo.current = null
+      return
+    }
+    if (pendingPinnedGo.current === page?.id) return
+    // An intervening page command supersedes a pending ruler return.
+    if (pendingPinnedGo.current) pendingPinnedGo.current = null
     const el = scroller.current
     const top = tops[pageIndex]
     if (!el || top === undefined) return
@@ -282,7 +374,176 @@ export function PageView({
     // `topsKey` rather than `tops` on purpose — it is the same geometry by
     // value, and the array's identity changes every render. Keep it that way if
     // a dependency linter is ever added here.
-  }, [pageIndex, topsKey])
+  }, [pageIndex, topsKey, sourceHighlight, findHighlight])
+
+  /** Figure jumps target the ink in both axes, including on rotated pages. */
+  useLayoutEffect(() => {
+    if (!sourceHighlight) return
+    const el = scroller.current
+    if (!el || page?.id !== sourceHighlight.page || consumedSourceJump.current === sourceJumpSeq) return
+    const slot = Array.from(el.querySelectorAll<HTMLElement>('.page-slot'))
+      .find((item) => item.dataset.pageId === sourceHighlight.page)
+    if (!slot) return
+    const slotRect = slot.getBoundingClientRect()
+    const scrollerRect = el.getBoundingClientRect()
+    const target = markRevealTarget({
+      pageTop: el.scrollTop + slotRect.top - scrollerRect.top,
+      pageHeight: slotRect.height,
+      pageLeft: el.scrollLeft + slotRect.left - scrollerRect.left,
+      pageWidth: slotRect.width,
+      nx: (sourceHighlight.rect[0] + sourceHighlight.rect[2]) / 2,
+      ny: (sourceHighlight.rect[1] + sourceHighlight.rect[3]) / 2,
+      viewportWidth: el.clientWidth, viewportHeight: el.clientHeight,
+      contentWidth: el.scrollWidth, contentHeight: el.scrollHeight
+    })
+    consumedSourceJump.current = sourceJumpSeq
+    programmatic.current = true
+    programmaticTarget.current = target.top
+    el.scrollTo({ ...target, behavior: 'auto' })
+    setScrollTop(target.top)
+    if (settleTimer.current) window.clearTimeout(settleTimer.current)
+    settleTimer.current = window.setTimeout(() => {
+      programmatic.current = false
+      programmaticTarget.current = null
+      settleTimer.current = 0
+    }, 1200)
+    requestAnimationFrame(() => el.querySelector<HTMLElement>('[data-source-highlight="true"]')?.focus({ preventScroll: true }))
+  }, [sourceHighlight, sourceJumpSeq, page?.id, topsKey])
+
+  /** Find marks are transient and get their own two-axis landing request. */
+  const findGeometryKey = `${topsKey}:${box.w}:${box.h}:${effective}`
+  useLayoutEffect(() => {
+    if (!findHighlight) return
+    const el = scroller.current
+    if (!el || page?.id !== findHighlight.pageId ||
+      (consumedFindJump.current?.seq === findJumpSeq && consumedFindJump.current.geometry === findGeometryKey)) return
+    const slot = Array.from(el.querySelectorAll<HTMLElement>('.page-slot'))
+      .find((item) => item.dataset.pageId === findHighlight.pageId)
+    if (!slot) return
+    const slotRect = slot.getBoundingClientRect()
+    const scrollerRect = el.getBoundingClientRect()
+    const target = markRevealTarget({
+      pageTop: el.scrollTop + slotRect.top - scrollerRect.top,
+      pageHeight: slotRect.height,
+      pageLeft: el.scrollLeft + slotRect.left - scrollerRect.left,
+      pageWidth: slotRect.width,
+      nx: (findHighlight.rect[0] + findHighlight.rect[2]) / 2,
+      ny: (findHighlight.rect[1] + findHighlight.rect[3]) / 2,
+      viewportWidth: el.clientWidth, viewportHeight: el.clientHeight,
+      contentWidth: el.scrollWidth, contentHeight: el.scrollHeight
+    })
+    consumedFindJump.current = { seq: findJumpSeq, geometry: findGeometryKey }
+    programmatic.current = true
+    programmaticTarget.current = target.top
+    el.scrollTo({ ...target, behavior: 'auto' })
+    setScrollTop(target.top)
+    if (settleTimer.current) window.clearTimeout(settleTimer.current)
+    settleTimer.current = window.setTimeout(() => {
+      programmatic.current = false
+      programmaticTarget.current = null
+      settleTimer.current = 0
+    }, 1200)
+  }, [findHighlight, findJumpSeq, page?.id, findGeometryKey])
+
+  /** Only the explicit Back command restores tape context. Other clears leave the viewport alone. */
+  useLayoutEffect(() => {
+    if (sourceHighlight || consumedBackToTape.current === backToTapeSeq) return
+    const tape = (session.tapes ?? []).find((item) => item.id === activeTapeId)
+    const el = scroller.current
+    if (!tape || !el || page?.id !== tape.page) return
+    const slot = Array.from(el.querySelectorAll<HTMLElement>('.page-slot'))
+      .find((item) => item.dataset.pageId === tape.page)
+    if (!slot) return
+    const slotRect = slot.getBoundingClientRect()
+    const scrollerRect = el.getBoundingClientRect()
+    const target = markRevealTarget({
+      pageTop: el.scrollTop + slotRect.top - scrollerRect.top,
+      pageHeight: slotRect.height,
+      pageLeft: el.scrollLeft + slotRect.left - scrollerRect.left,
+      pageWidth: slotRect.width, nx: tape.nx, ny: tape.ny,
+      viewportWidth: el.clientWidth, viewportHeight: el.clientHeight,
+      contentWidth: el.scrollWidth, contentHeight: el.scrollHeight
+    })
+    consumedBackToTape.current = backToTapeSeq
+    programmatic.current = true
+    programmaticTarget.current = target.top
+    el.scrollTo({ ...target, behavior: 'auto' })
+    setScrollTop(target.top)
+    if (settleTimer.current) window.clearTimeout(settleTimer.current)
+    settleTimer.current = window.setTimeout(() => {
+      programmatic.current = false
+      programmaticTarget.current = null
+      settleTimer.current = 0
+    }, 1200)
+  }, [sourceHighlight, activeTapeId, page?.id, backToTapeSeq, topsKey])
+
+  /** Land once from the measured page slot; its canvas and marks may still be virtual. */
+  useLayoutEffect(() => {
+    const location = markReveal?.location
+    const seq = markReveal?.seq
+    const el = scroller.current
+    if (!location || seq === undefined || !el || selectedMarkId !== location.id ||
+      page?.id !== location.pageId || consumedMarkReveal.current === seq) return
+    const slot = Array.from(el.querySelectorAll<HTMLElement>('.page-slot'))
+      .find((item) => item.dataset.pageId === location.pageId)
+    if (!slot) return // every slot is laid out; never guess an offscreen page origin
+    const slotRect = slot.getBoundingClientRect()
+    const scrollerRect = el.getBoundingClientRect()
+    const target = markRevealTarget({
+      pageTop: el.scrollTop + slotRect.top - scrollerRect.top,
+      pageHeight: slotRect.height,
+      pageLeft: el.scrollLeft + slotRect.left - scrollerRect.left,
+      pageWidth: slotRect.width,
+      nx: location.nx, ny: location.ny,
+      viewportWidth: el.clientWidth, viewportHeight: el.clientHeight,
+      contentWidth: el.scrollWidth, contentHeight: el.scrollHeight
+    })
+    consumedMarkReveal.current = seq
+    programmatic.current = true
+    programmaticTarget.current = target.top
+    el.scrollTo({ ...target, behavior: 'auto' })
+    setScrollTop(target.top) // materialize a distant virtual page on the next render
+    if (settleTimer.current) window.clearTimeout(settleTimer.current)
+    settleTimer.current = window.setTimeout(() => {
+      programmatic.current = false
+      programmaticTarget.current = null
+      settleTimer.current = 0
+    }, 1200)
+  }, [markReveal?.seq, selectedMarkId, page?.id, topsKey])
+
+  /** Return to the pinned physical line even when its page canvas is virtual. */
+  useLayoutEffect(() => {
+    const el = scroller.current
+    if (!el || !activePin || pendingPinnedGo.current !== activePin.pageId || page?.id !== activePin.pageId) return
+    const slot = Array.from(el.querySelectorAll<HTMLElement>('.page-slot'))
+      .find((item) => item.dataset.pageId === activePin.pageId)
+    if (!slot) return
+    const slotRect = slot.getBoundingClientRect()
+    const scrollerRect = el.getBoundingClientRect()
+    const line = displayedPin(activePin, page.rotate)
+    const target = markRevealTarget({
+      pageTop: el.scrollTop + slotRect.top - scrollerRect.top,
+      pageHeight: slotRect.height,
+      pageLeft: el.scrollLeft + slotRect.left - scrollerRect.left,
+      pageWidth: slotRect.width,
+      nx: line.axis === 'x' ? line.fraction : 0.5,
+      ny: line.axis === 'y' ? line.fraction : 0.5,
+      viewportWidth: el.clientWidth, viewportHeight: el.clientHeight,
+      contentWidth: el.scrollWidth, contentHeight: el.scrollHeight
+    })
+    pendingPinnedGo.current = null
+    if (pinnedGoTimer.current) window.clearTimeout(pinnedGoTimer.current)
+    programmatic.current = true
+    programmaticTarget.current = target.top
+    el.scrollTo({ ...target, behavior: 'auto' })
+    setScrollTop(target.top)
+    if (settleTimer.current) window.clearTimeout(settleTimer.current)
+    settleTimer.current = window.setTimeout(() => {
+      programmatic.current = false
+      programmaticTarget.current = null
+      settleTimer.current = 0
+    }, 1200)
+  }, [activePin, pinGoSeq, page?.id, topsKey])
 
   const nudgeZoom = useCallback(
     (dir: 1 | -1) => setZoom({ mode: 'scale', factor: stepFrom(effective, dir) }),
@@ -323,6 +584,52 @@ export function PageView({
     [effective]
   )
 
+  const logicalLabel = page ? formatBinderPageLabel(session, pageIndex) : ''
+  const showLabel = !!logicalLabel && logicalLabel !== String(pageIndex + 1)
+  const pinRow = (clientY: number): void => {
+    const el = scroller.current
+    if (!el) return
+    const viewport = el.getBoundingClientRect()
+    const slot = Array.from(el.querySelectorAll<HTMLElement>('.page-slot')).find((item) => {
+      const rect = item.getBoundingClientRect()
+      return rect.top <= clientY && clientY <= rect.bottom &&
+        rect.right > viewport.left && rect.left < viewport.right
+    })
+    const physicalPage = pages.find((item) => item.id === slot?.dataset.pageId)
+    if (!slot || !physicalPage) {
+      setRulerNotice('The ruler is between pages. Move it onto a displayed page to pin.')
+      return
+    }
+    const rect = slot.getBoundingClientRect()
+    const rendered = slot.querySelector<HTMLCanvasElement>('canvas.sheet')
+    const canvasRect = rendered?.getBoundingClientRect()
+    if (!rendered?.style.width || !canvasRect ||
+        Math.abs(canvasRect.width - rect.width) > 2 || Math.abs(canvasRect.height - rect.height) > 2) {
+      setRulerNotice('This page is still rendering. Try pinning after it appears.')
+      return
+    }
+    const fraction = Math.min(1, Math.max(0, (clientY - rect.top) / rect.height))
+    const rotation = quarterTurn(physicalPage.rotate)
+    setRulerPin({ documentId, pageId: physicalPage.id,
+      axis: rotation === 90 || rotation === 270 ? 'x' : 'y',
+      fraction: rotation === 180 || rotation === 270 ? 1 - fraction : fraction,
+      rotationAtPin: rotation })
+    setRulerNotice('')
+  }
+  const goToPin = (): void => {
+    if (!activePin) return
+    const index = pages.findIndex((item) => item.id === activePin.pageId)
+    if (index < 0) return
+    pendingPinnedGo.current = activePin.pageId
+    setPinGoSeq((current) => current + 1)
+    onGoto(index)
+    if (pinnedGoTimer.current) window.clearTimeout(pinnedGoTimer.current)
+    pinnedGoTimer.current = window.setTimeout(() => {
+      pendingPinnedGo.current = null
+      pinnedGoTimer.current = 0
+    }, 1200)
+    setRulerNotice('')
+  }
   return (
     <div className="pageview" ref={holder} onWheel={onWheel}>
       {pages.length > 0 ? (
@@ -344,6 +651,7 @@ export function PageView({
                   if (!Number.isNaN(n)) onGoto(n - 1)
                 }}
                 title="Jump to binder page"
+                aria-label="Physical binder page"
               />
               <span className="pagetotal">/ {pageCount}</span>
               <button
@@ -354,11 +662,17 @@ export function PageView({
                 ›
               </button>
             </span>
+            {pageMoveAction}
             <span className="pageview-caption" title={page ? pageProvenance(session, page) : ''}>
+              {showLabel && <span className="page-logical-label" title={logicalLabel}>Label {logicalLabel} · </span>}
               {page ? pageProvenance(session, page) : ''}
               {page && page.rotate !== 0 && <span className="tag">rotated {page.rotate}°</span>}
             </span>
             <span className="zoom">
+              <button type="button" className="ruler-toggle" aria-label="Reading ruler"
+                aria-pressed={rulerVisible} onClick={() => setRulerVisible(!rulerVisible)}>
+                Ruler
+              </button>
               <button onClick={() => nudgeZoom(-1)} title="Zoom out  ⌘−">
                 −
               </button>
@@ -392,8 +706,25 @@ export function PageView({
             </span>
           </div>
 
+          <ReadingRuler visible={rulerVisible} scroller={scroller}
+            pinned={!!activePin}
+            pinDescription={activePin ? (() => {
+              const index = pages.findIndex((item) => item.id === activePin.pageId)
+              const label = formatBinderPageLabel(session, index)
+              return `Pinned to binder page ${index + 1}${label && label !== String(index + 1) ? ` (label ${label})` : ''}.`
+            })() : ''}
+            onPin={pinRow} onGo={goToPin}
+            onUnpin={() => {
+              pendingPinnedGo.current = null
+              if (pinnedGoTimer.current) window.clearTimeout(pinnedGoTimer.current)
+              setRulerPin(null)
+              setRulerNotice('Pinned row cleared.')
+            }}
+            onMove={() => setRulerNotice('')}
+            notice={rulerNotice} />
           <div className="sheet-scroll" ref={scroller} onScroll={onScroll}>
-            <div className="sheet-column" style={{ height: totalHeight }}>
+            <div className="sheet-column" style={{ height: totalHeight,
+              minWidth: Math.max(0, ...pages.map((item) => Math.ceil(pageSize(item).w * effective))) }}>
                 {pages.map((p, i) => {
                   const top = tops[i]
                   const h = heights[i]
@@ -411,6 +742,7 @@ export function PageView({
                           <PageCanvas session={session} page={p} zoom={effective} />
                           <MarkLayer
                             marks={marksOnPage(session, p.id)}
+                            graphicAssets={session.graphicAssets ?? {}}
                             width={w}
                             height={h}
                             scale={effective}
@@ -453,16 +785,46 @@ export function PageView({
                             pendingOp={tapeOp}
                             onActivate={onActivateTape}
                             onKey={onTapeKey}
+                            onBeginMove={onBeginMoveTape}
                             onMove={onMoveTape}
+                            onEndMove={onEndMoveTape}
+                            onBeginTitle={onBeginTitleTape}
                             onTitle={onTitleTape}
+                            onEndTitle={onEndTitleTape}
                             onDelete={onDeleteTape}
+                            onJumpSource={onJumpTapeSource}
                           />
+                          {sourceHighlight?.page === p.id && (
+                            <div className="source-highlight" data-source-highlight="true"
+                              data-source-label={sourceHighlight.context || `Printed figure ${sourceHighlight.text}`} tabIndex={-1}
+                              role="note" aria-label={`Printed figure ${sourceHighlight.text}`}
+                              style={{ left: `${sourceHighlight.rect[0] * 100}%`, top: `${sourceHighlight.rect[1] * 100}%`,
+                                width: `${(sourceHighlight.rect[2] - sourceHighlight.rect[0]) * 100}%`,
+                                height: `${(sourceHighlight.rect[3] - sourceHighlight.rect[1]) * 100}%` }} />
+                          )}
+                          {findHighlight?.pageId === p.id && (
+                            <div className="binder-find-highlight" data-find-highlight="true"
+                              data-find-label={findHighlight.row || findHighlight.text} tabIndex={-1}
+                              role="note" aria-label={`Find result: ${findHighlight.row || findHighlight.text}`}
+                              style={{ left: `${findHighlight.rect[0] * 100}%`, top: `${findHighlight.rect[1] * 100}%`,
+                                width: `${(findHighlight.rect[2] - findHighlight.rect[0]) * 100}%`,
+                                height: `${(findHighlight.rect[3] - findHighlight.rect[1]) * 100}%` }} />
+                          )}
                         </div>
                       ) : (
                         // A placeholder holds the slot's height, so scrolling
                         // past unrendered pages never reflows the column.
                         <div className="sheet sheet-pending" style={{ width: w, height: h }} />
                       )}
+                      {rulerVisible && activePin?.pageId === p.id && (() => {
+                        const line = displayedPin(activePin, p.rotate)
+                        return <div className={`pinned-reading-guide ${line.axis === 'x' ? 'is-vertical' : 'is-horizontal'}`}
+                          data-page-id={p.id} data-axis={line.axis} data-physical-axis={activePin.axis}
+                          data-physical-fraction={activePin.fraction.toFixed(6)}
+                          data-pinned-rotation={activePin.rotationAtPin}
+                          style={line.axis === 'x' ? { left: `${line.fraction * 100}%` } : { top: `${line.fraction * 100}%` }}
+                          aria-hidden="true" />
+                      })()}
                       <span className="page-slot-num">{i + 1}</span>
                     </div>
                   )

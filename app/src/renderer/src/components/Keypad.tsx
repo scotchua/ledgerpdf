@@ -1,4 +1,7 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { TapeSourcePicker, type TapeSourceCandidate } from './TapeSourcePicker'
+import { tapeExport, tapeRowsTsv } from '../tape-export'
+import { formatCalculatorMemoryCents, readCalculatorMemory } from '../calculator-memory'
 import {
   TAPE_OPS,
   TAPE_SIZE_DEFAULT,
@@ -8,10 +11,13 @@ import {
   formatAmount,
   parseAmount,
   tapeRunning,
+  tapeSourceAvailable,
   tapeTotal,
   type Tape,
   type TapeEntry,
-  type TapeOp
+  type TapeOp,
+  type TapeSource,
+  type Session
 } from '../session'
 
 /**
@@ -37,10 +43,12 @@ import {
  */
 function AmountCell({
   value,
-  onCommit
+  onCommit,
+  disabled = false
 }: {
   value: number
   onCommit: (v: number) => void
+  disabled?: boolean
 }): React.JSX.Element {
   const [draft, setDraft] = useState<string | null>(null)
   const shown = draft ?? formatAmount(value)
@@ -56,6 +64,7 @@ function AmountCell({
     <input
       className="kp-amt kp-amt-input"
       value={shown}
+      disabled={disabled}
       onFocus={(e) => {
         setDraft(String(value))
         requestAnimationFrame(() => e.target.select())
@@ -76,31 +85,110 @@ function AmountCell({
 
 export function Keypad({
   tape,
+  session,
+  revision,
   buffer,
   pendingOp,
   onKey,
+  onMemory,
+  onGrandTotal,
   onEditEntry,
   onRemoveEntry,
   onClose,
   onNewTape,
-  onSize
+  onSize,
+  onPickSource,
+  onJumpSource,
+  onCompareStated,
+  onBackToTape,
+  sourceShowing
 }: {
   tape: Tape
+  session: Session
+  revision: number
   buffer: string
   pendingOp: TapeOp
   onKey: (key: string) => void
+  onMemory: (action: 'add' | 'subtract' | 'recall' | 'clear') => string
+  onGrandTotal: () => void
   onEditEntry: (index: number, patch: Partial<TapeEntry>) => void
   onRemoveEntry: (index: number) => void
   onClose: () => void
   onNewTape: () => void
   onSize: (size: number) => void
+  onPickSource: (index: number | null, candidate: TapeSourceCandidate) => void
+  onJumpSource: (source: TapeSource) => void
+  onCompareStated: (raw: string, choice: TapeSourceCandidate | undefined, chosenRevision: number | undefined,
+    signal: AbortSignal) => Promise<void>
+  onBackToTape: () => void
+  sourceShowing: boolean
 }): React.JSX.Element {
   const size = tape.size ?? TAPE_SIZE_DEFAULT
   const [pos, setPos] = useState<{ x: number; y: number } | null>(null)
+  const [sourceFor, setSourceFor] = useState<number | 'new' | 'stated' | null>(null)
+  const [showFootedDetails, setShowFootedDetails] = useState(false)
+  const [stated, setStated] = useState('')
+  const [statedChoice, setStatedChoice] = useState<{ figure: TapeSourceCandidate; revision: number } | null>(null)
+  const chooseStated = useRef<HTMLButtonElement>(null)
+  const viewStated = useRef<HTMLButtonElement>(null)
+  const statedInput = useRef<HTMLInputElement>(null)
+  const comparison = useRef<AbortController | null>(null)
+  const [checkingStated, setCheckingStated] = useState(false)
+  useEffect(() => () => comparison.current?.abort(), [])
+  const [copyResult, setCopyResult] = useState<{ key: string; revision: number; message: string; fallback?: string } | null>(null)
+  const [memoryFeedback, setMemoryFeedback] = useState('')
   const panel = useRef<HTMLDivElement>(null)
+  const copyRequest = useRef(0)
+  const exported = tapeExport(tape)
+  const rowText = tapeRowsTsv(tape)
+  const copyKey = JSON.stringify([tape.id, exported.total, rowText, tape.footing])
+  const currentCopy = useRef({ key: copyKey, revision: 0 })
+  if (currentCopy.current.key !== copyKey) {
+    currentCopy.current = { key: copyKey, revision: currentCopy.current.revision + 1 }
+  }
+
+  useEffect(() => setStated(tape.footing ? formatAmount(tape.footing.expectedCents / 100) : ''),
+    [tape.id, tape.footing?.expectedCents])
+  useEffect(() => setCopyResult(null), [copyKey])
+  useEffect(() => setMemoryFeedback(''), [tape.id])
+  const locked = !!tape.footing
+  const savedStated = tape.footing?.statedSource
+  const staleChoice = !!statedChoice && statedChoice.revision !== revision
+  const submitStated = async (): Promise<void> => {
+    if (comparison.current || locked || staleChoice) return
+    const request = new AbortController()
+    comparison.current = request
+    setCheckingStated(true)
+    try {
+      await onCompareStated(stated, statedChoice?.figure, statedChoice?.revision, request.signal)
+      if (!request.signal.aborted) requestAnimationFrame(() => {
+        if (statedInput.current?.readOnly) (viewStated.current ?? statedInput.current).focus()
+      })
+    } finally {
+      if (!request.signal.aborted) setCheckingStated(false)
+      comparison.current = null
+    }
+  }
+  const memoryCents = readCalculatorMemory(session)
+  const memoryValue = memoryCents === null ? 'Memory empty' : `Memory ${formatCalculatorMemoryCents(memoryCents)}`
+  const longMemoryValue = memoryValue.length > 24
+  const memoryAction = (action: 'add' | 'subtract' | 'recall' | 'clear', event: React.MouseEvent<HTMLButtonElement>): void => {
+    setMemoryFeedback(onMemory(action))
+    // A pointer click must not leave M+ focused so the next Enter adds twice.
+    // Keyboard activation has detail 0 and keeps focus for deliberate repeats.
+    if (event.detail > 0) event.currentTarget.blur()
+  }
+  const varianceCents = tape.footing ? Math.round(tapeTotal(tape.entries) * 100) - tape.footing.expectedCents : null
+  const outstandingException = session.footingExceptions?.find((item) =>
+    item.tapeId === tape.id && item.page === tape.page)
 
   const startDrag = (e: React.PointerEvent): void => {
-    if ((e.target as HTMLElement).closest('button, input')) return
+    // Touch uses a docked evidence panel; a finger on its header must never
+    // move the panel or steal a tap from the return control.
+    // Mouse and pen can move the floating pad on a wide desktop. Compact
+    // layouts dock it, and a finger on the header is a tap rather than a drag.
+    if (e.pointerType === 'touch' || window.matchMedia('(pointer: coarse), (max-width: 1100px)').matches) return
+    if ((e.target as HTMLElement).closest('button, input, select, .kp-source-picker')) return
     e.preventDefault()
     const rect = panel.current!.getBoundingClientRect()
     const offX = e.clientX - rect.left
@@ -120,8 +208,34 @@ export function Keypad({
 
   const section = tape.section ?? 1
   const running = tapeRunning(tape.entries)
+  const copyTape = async (kind: 'total' | 'rows'): Promise<void> => {
+    const payload = kind === 'total' ? exported.total : rowText
+    const key = copyKey
+    const revision = currentCopy.current.revision
+    const request = ++copyRequest.current
+    setCopyResult(null)
+    const announce = (message: string, fallback?: string): void => {
+      // Leave the live region mounted, but give it a new text update for each
+      // attempt. A slow permission result may not overwrite a newer edit/copy.
+      window.setTimeout(() => {
+        if (currentCopy.current.key === key && currentCopy.current.revision === revision &&
+            copyRequest.current === request) {
+          setCopyResult({ key, revision, message, ...(fallback === undefined ? {} : { fallback }) })
+        }
+      }, 0)
+    }
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable')
+      await navigator.clipboard.writeText(payload)
+      announce(`${kind === 'total' ? 'Total' : 'Rows'} copied.`)
+    } catch {
+      announce('Clipboard access was denied. Select and copy the text below, or retry.', payload)
+    }
+  }
+  const currentCopyResult = copyResult?.key === copyKey &&
+    copyResult.revision === currentCopy.current.revision ? copyResult : null
   const key = (label: string, send: string, cls = ''): React.JSX.Element => (
-    <button className={`kp-key ${cls}`} onClick={() => onKey(send)} title={label}>
+    <button className={`kp-key ${cls}`} onClick={() => onKey(send)} title={label} disabled={locked}>
       {label}
     </button>
   )
@@ -129,12 +243,15 @@ export function Keypad({
   return (
     <div
       ref={panel}
-      className="keypad"
+      className={`keypad${locked ? ' is-footed' : ''}${showFootedDetails ? ' show-footed-details' : ''}`}
       style={pos ? { left: pos.x, top: pos.y, right: 'auto', bottom: 'auto' } : undefined}
       onPointerDown={startDrag}
     >
       <div className="kp-title">
         <span>10 Key</span>
+        {sourceShowing && <button onClick={onBackToTape} title="Return to this tape">Back to tape</button>}
+        {locked && <button className="kp-details-toggle" aria-pressed={showFootedDetails}
+          onClick={() => setShowFootedDetails((shown) => !shown)}>{showFootedDetails ? 'Show sources' : 'Edit links & notes'}</button>}
         {/* A tape is the largest thing placed on a page and was the only
             annotation that could not be resized — marks have carried a size
             all along. One control, because size is a single number here: the
@@ -163,6 +280,22 @@ export function Keypad({
         </button>
       </div>
 
+      {locked && <div className="kp-review-list" aria-label="Footed tape sources">
+        {tape.entries.map((entry, index) => {
+          const pageNumber = entry.source ? session.pages.findIndex((page) => page.id === entry.source?.page) + 1 : 0
+          const label = entry.source?.context?.trim() || (pageNumber ? `Printed figure on page ${pageNumber}` : 'Manual line')
+          return <button key={index} type="button" className="kp-review-source"
+            onClick={() => entry.source ? onJumpSource(entry.source) : setSourceFor(index)}
+            aria-label={`Line ${index + 1}, ${label}, ${entry.op} ${formatAmount(entry.value)}, ${entry.source ? 'view printed figure' : 'link source'}`}>
+            <span className="kp-review-name">Line {index + 1} · {label}{entry.addedBy === 'agent' &&
+              <span className="kp-agent-attribution" aria-label="Added by agent"> · AI added</span>}</span>
+            <strong>{entry.op} {formatAmount(entry.value)}</strong>
+            <span className="kp-review-view">{entry.source ? 'View source' : 'Link source'}</span>
+          </button>
+        })}
+        <div className="kp-review-total"><span>Total</span><strong>{formatAmount(tapeTotal(tape.entries))}</strong></div>
+      </div>}
+
       {/* The tape's lines, editable: a mis-key in the middle shouldn't mean
           retyping the whole thing. */}
       <div className="kp-tape">
@@ -172,11 +305,13 @@ export function Keypad({
           <span>Amount</span>
           <span>Op</span>
           <span className="kp-res">Result</span>
+          <span>Source</span>
         </div>
         {tape.entries.map((e, i) => (
           <div className="kp-row" key={i}>
             <span className="kp-label">
-              {section} - {i + 1}
+              {section} - {i + 1}{e.addedBy === 'agent' &&
+                <span className="kp-agent-attribution" aria-label="Added by agent" title="Added by agent"> AI</span>}
             </span>
             <input
               className="kp-note"
@@ -184,9 +319,10 @@ export function Keypad({
               placeholder="—"
               onChange={(ev) => onEditEntry(i, { note: ev.target.value })}
             />
-            <AmountCell value={e.value} onCommit={(v) => onEditEntry(i, { value: v })} />
+            <AmountCell value={e.value} disabled={locked} onCommit={(v) => onEditEntry(i, { value: v })} />
             <button
               className="kp-op"
+              disabled={locked}
               title="Cycle this line's operator: + − × ÷"
               onClick={() =>
                 onEditEntry(i, {
@@ -197,7 +333,13 @@ export function Keypad({
               {e.op}
             </button>
             <span className="kp-res">{formatAmount(running[i])}</span>
-            <button className="kp-del" title="Delete this line" onClick={() => onRemoveEntry(i)}>
+            <span className="kp-source-controls">
+              <button className={`kp-source-button${e.source ? ' is-linked' : ''}`} title={e.source ? 'Jump to printed figure' : 'Link this line to a printed figure'}
+                onClick={() => e.source ? onJumpSource(e.source) : setSourceFor(i)}>{e.source ? 'View' : 'Link'}</button>
+              {e.source && <><button title="Relink printed figure" onClick={() => setSourceFor(i)}>↻</button>
+                <button title="Unlink this line" onClick={() => onEditEntry(i, { source: undefined })}>×</button></>}
+            </span>
+            <button className="kp-del" title="Delete this line" disabled={locked} onClick={() => onRemoveEntry(i)}>
               ×
             </button>
           </div>
@@ -208,14 +350,94 @@ export function Keypad({
           <span className="kp-amt" />
           <span className="kp-op-static">*</span>
           <span className="kp-res kp-res-total">{formatAmount(tapeTotal(tape.entries))}</span>
+          <span />
         </div>
       </div>
+
+      <div className="kp-copy">
+        <div className="kp-copy-actions">
+          <button type="button" aria-describedby={locked ? 'kp-copy-context' : undefined}
+            onClick={(event) => { if (event.nativeEvent.isTrusted) void copyTape('total') }}>Copy total</button>
+          <button type="button" aria-describedby={locked ? 'kp-copy-context' : undefined}
+            onClick={(event) => { if (event.nativeEvent.isTrusted) void copyTape('rows') }}>Copy rows</button>
+          <button type="button" className="kp-grand-total" onClick={onGrandTotal}
+            title="Select saved tapes for a read-only grand total">Grand total…</button>
+        </div>
+        {locked && <p id="kp-copy-context" className="kp-copy-context">
+          Stated {formatAmount(tape.footing!.expectedCents / 100)} · tolerance {formatAmount(tape.footing!.toleranceCents / 100)} ·
+          {varianceCents === null ? '' : ` variance ${varianceCents < 0 ? '−' : '+'}${formatAmount(Math.abs(varianceCents) / 100)}`}
+          {outstandingException ? ' · Open review item' : ''}
+        </p>}
+        <p role="status" aria-live="polite">{currentCopyResult?.message ?? ''}</p>
+        {currentCopyResult?.fallback !== undefined && <label className="kp-copy-fallback">
+          Text to copy
+          <textarea readOnly value={currentCopyResult.fallback} rows={4}
+            onFocus={(event) => event.currentTarget.select()} />
+        </label>}
+      </div>
+
+      <div className="kp-source-actions"><button disabled={locked} onClick={() => setSourceFor('new')}>Add from page…</button><span>Keyed lines stay unlinked until you choose a printed figure.</span></div>
+      {sourceFor !== null && <TapeSourcePicker key={revision} session={session} defaultPageId={tape.page}
+        onPick={(candidate) => {
+          if (sourceFor === 'stated') {
+            setStatedChoice({ figure: candidate, revision })
+            setStated((candidate.negative ? '-' : '') + formatAmount(candidate.value))
+            chooseStated.current?.focus()
+          } else onPickSource(sourceFor === 'new' ? null : sourceFor, candidate)
+          setSourceFor(null)
+        }}
+        onCancel={() => { if (sourceFor === 'stated') chooseStated.current?.focus(); setSourceFor(null) }} />}
+
+      <form className="kp-footing" onSubmit={(event) => { event.preventDefault(); void submitStated() }}>
+        <label htmlFor="kp-stated-total">Stated total</label>
+        <input ref={statedInput} id="kp-stated-total" inputMode="decimal" value={stated} readOnly={locked || checkingStated}
+          onChange={(event) => { setStated(event.target.value); setStatedChoice(null) }}
+          onKeyDown={(event) => event.stopPropagation()} placeholder="e.g. 1,250.00" />
+        {!locked && <button ref={chooseStated} type="button" aria-disabled={checkingStated}
+          onClick={() => { if (!checkingStated) setSourceFor('stated') }}>Choose stated figure…</button>}
+        {!locked && <button disabled={!stated.trim() || staleChoice || sourceFor === 'stated'} aria-busy={checkingStated}
+          aria-disabled={checkingStated || !stated.trim() || staleChoice || sourceFor === 'stated'} type="submit">{checkingStated ? 'Checking…' : 'Foot tape'}</button>}
+        <span className="kp-stated-origin" role="status">{!locked && statedChoice && (staleChoice ? 'Binder changed. Choose the stated figure again.' :
+          `Printed figure on page ${session.pages.findIndex((p) => p.id === statedChoice.figure.source.page) + 1} · ${statedChoice.figure.context}`)}</span>
+        {locked && (savedStated ? <>
+          <button ref={viewStated} type="button" disabled={!tapeSourceAvailable(session, savedStated)} onClick={() => onJumpSource(savedStated)}>
+            {tapeSourceAvailable(session, savedStated) ? 'View stated source' : 'Stated source unavailable'}
+          </button>
+          <span className="kp-stated-origin">{savedStated.context || savedStated.text}</span>
+        </> : <span>Manual entry</span>)}
+        {varianceCents !== null && <span className={Math.abs(varianceCents) <= (tape.footing?.toleranceCents ?? 0) ? 'kp-footing-match' : 'kp-footing-diff'}>
+          {Math.abs(varianceCents) <= (tape.footing?.toleranceCents ?? 0) ? 'Matches stated total' :
+            `Variance ${varianceCents < 0 ? '−' : '+'}${formatAmount(Math.abs(varianceCents) / 100)}`}
+        </span>}
+      </form>
+      {locked && <p className="kp-locked">Footed tape: amount and operator edits are locked. Start a new tape for new figures.</p>}
 
       <div className="kp-display">
         <span className="kp-pending" title="Operator waiting for the next figure">
           {pendingOp === '+' ? '' : pendingOp}
         </span>
         <span>{buffer || '0'}</span>
+      </div>
+
+      <div className={`kp-memory${longMemoryValue ? ' is-long' : ''}`} role="group" aria-label="Calculator memory">
+        <output className="kp-memory-value" aria-label="Calculator memory value" aria-live="polite" title={memoryValue}>
+          {memoryValue}
+        </output>
+        <div className="kp-memory-actions">
+          <button type="button" aria-label="M+ add input or tape total to memory"
+            title="M+: add the exact typed input, or the displayed tape total if input is empty. No tape line is added."
+            onClick={(event) => memoryAction('add', event)}>M+</button>
+          <button type="button" aria-label="M− subtract input or tape total from memory"
+            title="M−: subtract the exact typed input, or the displayed tape total if input is empty. No tape line is added."
+            onClick={(event) => memoryAction('subtract', event)}>M−</button>
+          <button type="button" aria-label="MR recall memory into input" disabled={locked || memoryCents === null}
+            title={locked ? 'Recall is available on an editable tape.' : 'MR: replace the input with memory. Press = to add a line.'}
+            onClick={(event) => memoryAction('recall', event)}>MR</button>
+          <button type="button" aria-label="MC clear memory only"
+            title="MC: clear the memory register without changing this tape."
+            onClick={(event) => memoryAction('clear', event)}>MC</button>
+        </div>
+        <p className="kp-memory-feedback" role="status" aria-live="polite">{memoryFeedback}</p>
       </div>
 
       <div className="kp-grid">
@@ -246,6 +468,7 @@ export function Keypad({
 
         <button
           className="kp-key kp-enter"
+          disabled={locked}
           onClick={() => onKey('=')}
           title="Finish the calculation and add the line (Enter or =)"
         >

@@ -40,6 +40,8 @@ becomes permanent.
 
 ## Dependency licences
 
+For additions to this fork, build the feature in-house or use open-source or other free resources whose terms permit the intended use at no cost. For anything distributed with the app, check that the terms allow redistribution with this GPL-licensed fork. For fonts embedded in exported PDFs, check that the licence also permits embedding.
+
 Every runtime dependency is GPL-3.0 compatible. Checked 2026-08-05:
 
 | Dependency | Licence | Note |
