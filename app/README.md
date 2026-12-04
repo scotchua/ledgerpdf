@@ -467,6 +467,16 @@ LedgerPDF identifies any character its bundled print font cannot reproduce.
 Agents can call `binder_bookmark_index_preview` and pass the returned
 `preview_id` as `bookmarkIndexPreviewId` to `binder_export` with `flatten: true`.
 
+Agents can also look at one recipient page before exporting. The read-only
+`binder_recipient_page_preview` tool renders physical page `page` of the
+flattened copy through the same exporter and returns one PNG plus its page
+numbers. Pass the same `includeVariance`, `pageCounts` and
+`bookmarkIndexPreviewId` choices you would give `binder_export`; index pages
+appear after the binder pages and only with a current index preview. `maxEdge`
+sets the longer image side (256 to 1600, default 1200). The picture can show
+client data, so it follows the same approved-folder rules as other reads, and
+nothing is written or recorded.
+
 ## Bookmarks move sections, not just labels
 
 Dragging a bookmark in the panel moves **the pages it owns**, as one block, in

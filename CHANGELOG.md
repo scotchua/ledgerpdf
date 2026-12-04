@@ -7,6 +7,10 @@ Versioning once a stable compatibility promise is published.
 
 ### Added
 
+- Added a read-only recipient-page preview: the engine command
+  `recipient_page_preview` and the MCP tool `binder_recipient_page_preview`
+  render one physical page of the real flattened export, including any printable
+  index pages, as a bounded PNG without writing a PDF or changing the binder.
 - Added a binder-owned compilation handoff with input hashes/dispositions,
   agent-reported checks and source references, and findings without page targets.
   These findings appear in Review, MCP queues and send-out preflight; humans can

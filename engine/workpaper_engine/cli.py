@@ -157,6 +157,9 @@ def handle(command: dict) -> dict:
     if cmd == "bookmark_index_preview":
         from .bookmark_index import bookmark_index_preview
         return {"ok": True, "result": bookmark_index_preview(command)}
+    if cmd == "recipient_page_preview":
+        from .recipient_page_preview import recipient_page_preview
+        return {"ok": True, "result": recipient_page_preview(command)}
     if cmd == "export":
         return {"ok": True, "result": export_binder(command["binder"])}
     if cmd == "open_binder":
@@ -231,6 +234,13 @@ def main() -> int:
             result = {"ok": False, "error": (
                 "ACCESSIBILITY_SOURCE_CHANGED" if isinstance(exc, AccessibilitySourceChanged)
                 else "ACCESSIBILITY_OPERATION_REFUSED")}
+        elif isinstance(command, dict) and command.get("cmd") == "recipient_page_preview":
+            # Source paths and parser diagnostics can contain client text. The
+            # preview operation reports only its fixed refusal messages, never
+            # the exception type, a traceback or any other detail.
+            result = {"ok": False,
+                      "error": str(exc) if getattr(exc, "recipient_preview_public", False) is True
+                      else "RECIPIENT_PREVIEW_EXPORT_FAILED: The recipient PDF could not be prepared."}
         elif isinstance(command, dict) and command.get("cmd") in {
             "document_properties_info", "document_properties_preview", "document_properties_apply"
         }:
