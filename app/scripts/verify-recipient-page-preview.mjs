@@ -107,6 +107,39 @@ invalidRequest({ binder: binder({ pages: [{ id: 'p1', source: 'missing', index: 
 invalidRequest({ binder: binder({ pages: [] }), page: 1 }, 'empty binder')
 invalidRequest(null, 'null')
 
+// The same 10,000-page binder that the ordinary writer can export remains
+// previewable without an index. The printable index has its own 5,000-page cap.
+{
+  const pages = Array.from({ length: 10_000 }, (_, i) => ({
+    id: `p${i + 1}`, source: 'src_1', index: i, rotate: 0
+  }))
+  const request = { binder: binder({ pages }), page: 10_000 }
+  assert.equal(parseRecipientPagePreviewRequest(request).page, 10_000)
+  const expected = { page: 10_000, binderPages: 10_000, hasIndex: false }
+  const last = result({ page: 10_000, binder_page_count: 10_000, index_page_count: 0, page_count: 10_000 })
+  assert.equal(parseRecipientPagePreview(last, expected).page, 10_000)
+  invalidRequest({ ...request, binder: { ...request.binder, bookmark_index_preview_id: 'a'.repeat(64) } },
+    'the index writer cannot append to this many pages')
+  invalidResult({ ...last, index_page_count: 1, page_count: 10_001 }, { ...expected, hasIndex: true },
+    'an indexed reply cannot exceed the index writer limit')
+  const indexed = { pages: pages.slice(0, 5_000), bookmark_index_preview_id: 'a'.repeat(64) }
+  const appendix = result({ page: 5_001, binder_page_count: 5_000, index_page_count: 1,
+    page_count: 5_001, page_kind: 'index' })
+  assert.equal(parseRecipientPagePreviewRequest({ binder: binder(indexed), page: 5_001 }).page, 5_001)
+  assert.equal(parseRecipientPagePreview(appendix, {
+    page: 5_001, binderPages: 5_000, hasIndex: true, indexPages: 1
+  }).page_kind, 'index')
+
+  const overIndexLimit = pages.slice(0, 5_001)
+  invalidRequest({ binder: binder({ ...indexed, pages: overIndexLimit }), page: 5_001 },
+    'one extra binder page exceeds the index limit')
+  invalidResult({ ...appendix, page: 5_002, binder_page_count: 5_001, page_count: 5_002 },
+    { page: 5_002, binderPages: 5_001, hasIndex: true, indexPages: 1 }, 'the same index limit applies to replies')
+  assert.equal(parseRecipientPagePreviewRequest({ binder: binder({ pages: overIndexLimit }), page: 5_001 }).page, 5_001)
+  const unindexed = result({ page: 5_001, binder_page_count: 5_001, index_page_count: 0, page_count: 5_001 })
+  assert.equal(parseRecipientPagePreview(unindexed, { page: 5_001, binderPages: 5_001, hasIndex: false }).page_kind, 'binder')
+}
+
 // --------------------------------------------------------- main authorization
 
 const granted = new Set(['/granted/a.pdf', '/granted/b.pdf'])
@@ -174,6 +207,9 @@ function harness(over = {}) {
   assert.deepEqual(await previewRecipientPage({ binder: binder({ bookmark_index_preview_id: 'b'.repeat(64) }), page: 1 }, harness({
     async runEngine() { return { ok: true, result: result({ index_page_count: 0, page_count: 2 }) } }
   }).deps), { ok: false, code: 'invalid-result' }, 'an indexed request needs index pages')
+  assert.deepEqual(await previewRecipientPage({ binder: binder(), page: 1 }, harness({
+    async runEngine() { return { ok: true, result: result() } }
+  }).deps), { ok: false, code: 'invalid-result' }, 'a reply cannot add an index to an ordinary copy')
 }
 {
   let withdrawn = false

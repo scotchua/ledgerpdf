@@ -18,7 +18,9 @@ export const RECIPIENT_PREVIEW_MIN_EDGE = 256
 export const RECIPIENT_PREVIEW_MAX_EDGE = 1600
 export const RECIPIENT_PREVIEW_MAX_PNG_BYTES = 2 * 1024 * 1024
 
-const MAX_BINDER_PAGES = 5_000
+const MAX_BINDER_PAGES = 10_000
+// The printable index writer has a separate limit on the binder it indexes.
+const MAX_INDEXED_BINDER_PAGES = 5_000
 const MAX_INDEX_PAGES = 64
 const MAX_BASE64_CHARS = Math.ceil(RECIPIENT_PREVIEW_MAX_PNG_BYTES / 3) * 4
 const SHA256 = /^[0-9a-f]{64}$/
@@ -108,7 +110,8 @@ export function parseRecipientPagePreviewRequest(raw: unknown): RecipientPagePre
   if (!parsed.success) throw new RecipientPreviewError('invalid-request')
   const { binder, page, max_edge } = parsed.data
   const hasIndex = binder.bookmark_index_preview_id !== undefined
-  if (binder.pages.some(entry => !Object.hasOwn(binder.sources, entry.source)) ||
+  if ((hasIndex && binder.pages.length > MAX_INDEXED_BINDER_PAGES) ||
+      binder.pages.some(entry => !Object.hasOwn(binder.sources, entry.source)) ||
       page > binder.pages.length + (hasIndex ? MAX_INDEX_PAGES : 0)) {
     throw new RecipientPreviewError('invalid-request')
   }
@@ -202,9 +205,9 @@ export function parseRecipientPagePreview(raw: unknown, expected: RecipientPageE
   if (!parsed.success) return fail()
   const result = parsed.data
   const edge = expected.maxEdge ?? RECIPIENT_PREVIEW_DEFAULT_EDGE
-  const indexOk = expected.indexPages !== undefined
-    ? result.index_page_count === expected.indexPages
-    : expected.hasIndex ? result.index_page_count >= 1 : result.index_page_count === 0
+  const indexOk = (result.index_page_count > 0) === expected.hasIndex &&
+    (!expected.hasIndex || result.binder_page_count <= MAX_INDEXED_BINDER_PAGES) &&
+    (expected.indexPages === undefined || result.index_page_count === expected.indexPages)
   if (result.page !== expected.page ||
       result.binder_page_count !== expected.binderPages || !indexOk ||
       result.page_count !== result.binder_page_count + result.index_page_count ||
