@@ -150,6 +150,17 @@ export function Keypad({
   const size = tape.size ?? TAPE_SIZE_DEFAULT
   const [pos, setPos] = useState<{ x: number; y: number } | null>(null)
   const [sourceFor, setSourceFor] = useState<number | 'new' | 'stated' | null>(null)
+  // A row index is only meaningful for the revision and tape it was opened on.
+  const [rowSourceBinding, setRowSourceBinding] = useState<{ revision: number; tapeId: string } | null>(null)
+  const openRowSource = (index: number): void => {
+    setRowSourceBinding({ revision, tapeId: tape.id })
+    setSourceFor(index)
+  }
+  const rowSourceStale = typeof sourceFor === 'number' &&
+    (rowSourceBinding?.revision !== revision || rowSourceBinding.tapeId !== tape.id)
+  useEffect(() => {
+    if (rowSourceStale) setSourceFor(null)
+  }, [rowSourceStale])
   const [showFootedDetails, setShowFootedDetails] = useState(false)
   const [stated, setStated] = useState('')
   const [statedChoice, setStatedChoice] = useState<{ figure: TapeSourceCandidate; revision: number } | null>(null)
@@ -411,7 +422,7 @@ export function Keypad({
           const pageNumber = entry.source ? session.pages.findIndex((page) => page.id === entry.source?.page) + 1 : 0
           const label = entry.source?.context?.trim() || (pageNumber ? `Printed figure on page ${pageNumber}` : 'Manual line')
           return <button key={index} type="button" className="kp-review-source"
-            onClick={() => entry.source ? onJumpSource(entry.source) : setSourceFor(index)}
+            onClick={() => entry.source ? onJumpSource(entry.source) : openRowSource(index)}
             aria-label={`Line ${index + 1}, ${label}, ${entry.op} ${formatAmount(entry.value)}, ${entry.source ? 'view printed figure' : 'link source'}`}>
             <span className="kp-review-name">Line {index + 1} · {label}{entry.addedBy === 'agent' &&
               <span className="kp-agent-attribution" aria-label="Added by agent"> · AI added</span>}</span>
@@ -461,8 +472,8 @@ export function Keypad({
             <span className="kp-res">{formatAmount(running[i])}</span>
             <span className="kp-source-controls">
               <button className={`kp-source-button${e.source ? ' is-linked' : ''}`} title={e.source ? 'Jump to printed figure' : 'Link this line to a printed figure'}
-                onClick={() => e.source ? onJumpSource(e.source) : setSourceFor(i)}>{e.source ? 'View' : 'Link'}</button>
-              {e.source && <><button title="Relink printed figure" onClick={() => setSourceFor(i)}>↻</button>
+                onClick={() => e.source ? onJumpSource(e.source) : openRowSource(i)}>{e.source ? 'View' : 'Link'}</button>
+              {e.source && <><button title="Relink printed figure" onClick={() => openRowSource(i)}>↻</button>
                 <button title="Unlink this line" onClick={() => onEditEntry(i, { source: undefined })}>×</button></>}
             </span>
             <button className="kp-del" title="Delete this line" disabled={locked} onClick={() => onRemoveEntry(i)}>
@@ -503,8 +514,9 @@ export function Keypad({
       </div>
 
       <div className="kp-source-actions"><button disabled={locked} onClick={() => setSourceFor('new')}>Add from page…</button><span>Keyed lines stay unlinked until you choose a printed figure.</span></div>
-      {sourceFor !== null && <TapeSourcePicker key={revision} session={session} defaultPageId={tape.page}
+      {sourceFor !== null && !rowSourceStale && <TapeSourcePicker key={revision} session={session} defaultPageId={tape.page}
         onPick={(candidate) => {
+          if (rowSourceStale) { setSourceFor(null); return }
           if (sourceFor === 'stated') {
             setStatedChoice({ figure: candidate, revision })
             setStated((candidate.negative ? '-' : '') + formatAmount(candidate.value))
