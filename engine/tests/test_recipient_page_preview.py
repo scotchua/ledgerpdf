@@ -37,10 +37,10 @@ PRIVATE_NOTE = "PRIVATE_NOTE_5521"
 PRIVATE_LABEL = "PRIVATE_LABEL_5521"
 
 
-def make_source(path: Path) -> Path:
+def make_source(path: Path, fill: tuple[float, float, float] = (1, 0, 0)) -> Path:
     """Letter, landscape and a small cropped page, each with its own colour."""
     canvas = Canvas(str(path), pagesize=(612, 792), invariant=1, pageCompression=0)
-    canvas.setFillColorRGB(1, 0, 0)
+    canvas.setFillColorRGB(*fill)
     canvas.rect(72, 600, 200, 60, fill=1, stroke=0)
     canvas.setFillColorRGB(0, 0, 0)
     canvas.setFont("Helvetica", 18)
@@ -83,6 +83,14 @@ def make_form(path: Path, value: str) -> Path:
     canvas.showPage()
     canvas.save()
     return path
+
+
+def bound(sources: dict[str, Path], pages: list[dict]) -> dict:
+    """A minimal plan whose every source carries its real probe fingerprint."""
+    return {"sources": {key: str(path) for key, path in sources.items()},
+            "source_fingerprints": {key: fingerprint_file(str(path))
+                                    for key, path in sources.items()},
+            "pages": pages, "bookmarks": [], "annotations": []}
 
 
 def tape(lines: list[str]) -> dict:
@@ -306,9 +314,7 @@ def make_sized(path: Path, size: tuple[float, float]) -> Path:
 
 
 def single_page(source: Path, rotate: int = 0) -> dict:
-    return {"sources": {"s": str(source)},
-            "pages": [{"id": "a", "source": "s", "index": 0, "rotate": rotate}],
-            "bookmarks": [], "annotations": []}
+    return bound({"s": source}, [{"id": "a", "source": "s", "index": 0, "rotate": rotate}])
 
 
 @pytest.mark.parametrize("rotate, size", [(0, (937, 1200)), (90, (1200, 937))])
@@ -428,7 +434,7 @@ def test_unindexed_preview_reaches_physical_page_ten_thousand(tmp_path):
     source = make_source(tmp_path / "source.pdf")
     pages = [{"id": str(i), "source": "s", "index": 0, "rotate": 0} for i in range(9_999)]
     pages.append({"id": "last", "source": "s", "index": 2, "rotate": 0})
-    spec = {"sources": {"s": str(source)}, "pages": pages, "bookmarks": [], "annotations": []}
+    spec = bound({"s": source}, pages)
     result = preview(spec, 10_000, max_edge=256)
     assert (result["page"], result["page_count"], result["binder_page_count"],
             result["index_page_count"], result["page_kind"]) == (10_000, 10_000, 10_000, 0, "binder")
@@ -529,6 +535,8 @@ def test_operator_destination_guard_session_and_flatten_are_not_used(tmp_path, m
     result = preview(spec, 1)
     (request,) = seen
     assert request["flatten"] is True
+    # The exporter checks the caller's own identities, not freshly made ones.
+    assert request["source_fingerprints"] == spec["source_fingerprints"]
     assert not {"output_guard", "session", "unknown_field"} & set(request)
     assert request["output"] != str(destination)
     assert not destination.exists() and not destination.parent.exists()
@@ -564,13 +572,14 @@ def test_changed_missing_and_unreadable_sources_have_bounded_codes(tmp_path):
     indexed["bookmark_index_preview_id"] = token
     source.write_bytes(source.read_bytes() + b"\n%altered again\n")
     assert refusal(indexed, page=4).code == "SOURCE_CHANGED"
+    # The identity was retained while the file has since gone: unavailable,
+    # which is neither a missing identity nor a changed source.
     missing = plan(source, extra={"sources": {"s": str(tmp_path / "gone.pdf")}})
-    del missing["source_fingerprints"]
     assert refusal(missing).code == "SOURCE_UNAVAILABLE"
     damaged = tmp_path / "damaged.pdf"
     damaged.write_bytes(b"%PDF-1.4\nnot really a pdf\n")
-    unreadable = plan(source, extra={"sources": {"s": str(damaged)}})
-    del unreadable["source_fingerprints"]
+    unreadable = plan(source, extra={"sources": {"s": str(damaged)},
+                                     "source_fingerprints": {"s": fingerprint_file(str(damaged))}})
     assert refusal(unreadable).code == "SOURCE_UNSUPPORTED"
 
 
@@ -627,9 +636,7 @@ def test_temp_files_are_private_and_removed_on_success_and_every_failure(tmp_pat
 def test_png_bytes_adapt_deterministically_to_the_limit(tmp_path, monkeypatch):
     assert rpp.MAX_PNG_BYTES == 2 * 1024 * 1024
     source = make_noisy(tmp_path / "noisy.pdf")
-    spec = {"sources": {"s": str(source)},
-            "pages": [{"id": "a", "source": "s", "index": 0, "rotate": 0}],
-            "bookmarks": [], "annotations": []}
+    spec = single_page(source)
     full = preview(spec, 1, max_edge=1600)
     assert len(decoded(full)[0]) <= rpp.MAX_PNG_BYTES
     monkeypatch.setattr(rpp, "MAX_PNG_BYTES", 120_000)
@@ -649,9 +656,7 @@ def test_a_huge_page_is_rendered_at_the_requested_frame(tmp_path):
     canvas.rect(0, 0, 7_000, 3_500, fill=1, stroke=0)
     canvas.showPage()
     canvas.save()
-    spec = {"sources": {"s": str(tmp_path / "huge.pdf")},
-            "pages": [{"id": "a", "source": "s", "index": 0, "rotate": 0}],
-            "bookmarks": [], "annotations": []}
+    spec = single_page(tmp_path / "huge.pdf")
     result = preview(spec, 1)
     assert (result["width_px"], result["height_px"]) == (1200, 600)
     _, image = decoded(result)
@@ -662,9 +667,7 @@ def test_form_widget_appearance_is_part_of_the_preview(tmp_path):
     counts = []
     for name, value in (("filled", "WWWWWWWWWW"), ("empty", "")):
         source = make_form(tmp_path / f"{name}.pdf", value)
-        spec = {"sources": {"s": str(source)},
-                "pages": [{"id": "a", "source": "s", "index": 0, "rotate": 0}],
-                "bookmarks": [], "annotations": []}
+        spec = single_page(source)
         result = preview(spec, 1)
         _, image = decoded(result)
         scale = image.width / 612
@@ -693,6 +696,157 @@ def test_the_reply_contains_only_the_documented_fields(tmp_path):
     assert not result["png_base64"].startswith("data:")
 
 
+def two_source_plan(tmp_path: Path) -> dict:
+    first = make_source(tmp_path / "FIRST_PRIVATE_PATH.pdf")
+    second = make_source(tmp_path / "SECOND_PRIVATE_PATH.pdf", fill=(0, 0.5, 0))
+    return bound({"s": first, "t": second}, [
+        {"id": "a", "source": "s", "index": 0, "rotate": 0},
+        {"id": "b", "source": "t", "index": 0, "rotate": 0}])
+
+
+def identity_message_is_actionable_and_path_free(error: RecipientPreviewRefusal) -> None:
+    assert (error.code, str(error)) == ("SOURCE_IDENTITY_REQUIRED", fixed("SOURCE_IDENTITY_REQUIRED"))
+    text = str(error)
+    assert "PRIVATE_PATH" not in text and "/" not in text and "\\" not in text
+    assert "Probe" in text and "source_fingerprints" in text and "same plan" in text
+
+
+def test_a_plan_with_only_paths_is_refused_before_any_export(tmp_path, monkeypatch):
+    source = make_source(tmp_path / "SOURCE_PRIVATE_PATH.pdf")
+    monkeypatch.setattr(rpp, "export_binder", lambda _spec: pytest.fail("export must not run"))
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    without = single_page(source)
+    del without["source_fingerprints"]
+    empty = single_page(source)
+    empty["source_fingerprints"] = {}
+    blank = single_page(source)
+    blank["source_fingerprints"]["s"] = {"size": 1}
+    nulled = single_page(source)
+    nulled["source_fingerprints"]["s"] = {"sha256": None}
+    emptied = single_page(source)
+    emptied["source_fingerprints"]["s"] = {"sha256": ""}
+    for label, spec in (("absent", without), ("empty", empty), ("no digest", blank),
+                        ("null digest", nulled), ("empty digest", emptied)):
+        for page in (1, 2):  # out-of-range pages are refused for identity first
+            identity_message_is_actionable_and_path_free(refusal(spec, page=page))
+    assert not list(scratch.iterdir())
+
+
+def test_partial_coverage_with_several_sources_is_refused_until_every_source_has_an_identity(
+        tmp_path):
+    spec = two_source_plan(tmp_path)
+    assert preview(spec, 2)["page_kind"] == "binder"
+    partial = deepcopy(spec)
+    del partial["source_fingerprints"]["t"]
+    identity_message_is_actionable_and_path_free(refusal(partial, page=1))
+    identity_message_is_actionable_and_path_free(refusal(partial, page=2))
+    half = deepcopy(spec)
+    half["source_fingerprints"]["t"] = {"size": 3}
+    identity_message_is_actionable_and_path_free(refusal(half))
+    # A source that contributes no page needs no identity of its own.
+    spare = make_source(tmp_path / "spare.pdf")
+    unused = deepcopy(spec)
+    unused["sources"]["u"] = str(spare)
+    assert preview(unused, 1)["page_count"] == 2
+    # Absent identity and changed bytes are different refusals.
+    with pikepdf.open(tmp_path / "SECOND_PRIVATE_PATH.pdf", allow_overwriting_input=True) as pdf:
+        pdf.docinfo[pikepdf.Name.Title] = "ALTERED"
+        pdf.save(tmp_path / "SECOND_PRIVATE_PATH.pdf")
+    changed = refusal(spec)
+    assert (changed.code, str(changed)) == ("SOURCE_CHANGED", fixed("SOURCE_CHANGED"))
+    assert str(changed) != str(refusal(partial))
+
+
+@pytest.mark.parametrize("digest", ["B" * 64, "b" * 63, "b" * 65, "g" * 64, " " + "b" * 63,
+                                    "not a digest", 7, True, ["b" * 64], {"sha256": "b" * 64}])
+def test_malformed_identities_never_produce_a_picture(tmp_path, digest, monkeypatch):
+    source = make_source(tmp_path / "source.pdf")
+    monkeypatch.setattr(rpp, "export_binder", lambda _spec: pytest.fail("export must not run"))
+    spec = single_page(source)
+    spec["source_fingerprints"]["s"]["sha256"] = digest
+    error = refusal(spec)
+    assert (error.code, str(error)) == ("INVALID_BINDER", fixed("INVALID_BINDER"))
+    for shape in (None, [], "text", 5):
+        broken = single_page(source)
+        broken["source_fingerprints"] = shape if shape is not None else {"s": None}
+        assert refusal(broken).code == "INVALID_BINDER"
+    stray = single_page(source)
+    stray["source_fingerprints"]["other"] = {"sha256": "b" * 64}
+    assert refusal(stray).code == "INVALID_BINDER"
+    orphan = single_page(source)
+    orphan["pages"][0]["source"] = "missing"
+    assert refusal(orphan).code == "INVALID_BINDER"
+
+
+def test_unchanged_plan_refuses_a_between_call_edit_and_keeps_prior_output(tmp_path):
+    source = make_source(tmp_path / "source.pdf")
+    spec = plan(source)
+    before = preview(spec, 1)
+    final, editable = tmp_path / "out" / "final.pdf", tmp_path / "out" / "editable.pdf"
+    final.parent.mkdir()
+    for flatten, target in ((True, final), (False, editable)):
+        export_binder({**deepcopy(spec), "flatten": flatten, "output": str(target)})
+    prior = {path: path.read_bytes() for path in (final, editable)}
+    # Ordinary replacement at the same path, visibly different, by a normal save.
+    replacement = make_source(tmp_path / "replacement.pdf", fill=(0, 0, 0.9))
+    replacement.replace(source)
+    # The legacy path (a plan that carries no identities) happily follows it.
+    legacy = deepcopy(spec)
+    del legacy["source_fingerprints"]
+    drifted = export_reference(legacy, tmp_path / "drifted.pdf")
+    scale = 400 / 792
+    spot = (round(172 * scale), round((792 - 630) * scale))
+    old_pixel = render_reference(final, 1, 400).getpixel(spot)
+    new_pixel = render_reference(drifted, 1, 400).getpixel(spot)
+    assert old_pixel[0] > 200 and new_pixel[2] > 150 and new_pixel[0] < 60
+    # The same bound plan does not: preview and export both refuse.
+    error = refusal(spec)
+    assert (error.code, str(error)) == ("SOURCE_CHANGED", fixed("SOURCE_CHANGED"))
+    for flatten, target in ((True, final), (False, editable)):
+        with pytest.raises(ValueError, match="source changed"):
+            export_binder({**deepcopy(spec), "flatten": flatten, "output": str(target)})
+        assert target.read_bytes() == prior[target]
+    assert sorted(path.name for path in final.parent.iterdir()) == ["editable.pdf", "final.pdf"]
+    assert before["png_base64"] and before["page"] == 1
+
+
+def test_byte_identical_replacement_is_accepted_and_exports_the_same_plan(tmp_path):
+    source = make_source(tmp_path / "source.pdf")
+    spec = plan(source)
+    first = preview(spec, 1)
+    original = source.read_bytes()
+    stat_before = source.stat().st_mtime_ns
+    # A normal save-over: new inode and new modification time, same bytes.
+    scratch = tmp_path / "saved.pdf"
+    scratch.write_bytes(original)
+    scratch.replace(source)
+    assert source.read_bytes() == original and source.stat().st_mtime_ns >= stat_before
+    assert preview(spec, 1) == first
+    output = tmp_path / "out.pdf"
+    export_binder({**deepcopy(spec), "flatten": True, "output": str(output)})
+    assert_matches_reference(first, output)
+
+
+def test_probe_fingerprints_from_the_public_command_bind_a_plan(tmp_path):
+    source = make_source(tmp_path / "source.pdf")
+    probed = handle({"cmd": "probe", "path": str(source)})["probe"]["fingerprint"]
+    assert probed == fingerprint_file(str(source))
+    spec = plan(source, extra={"source_fingerprints": {"s": probed}})
+    reply = handle({"cmd": "recipient_page_preview", "binder": spec, "page": 1})
+    assert reply["ok"] is True and reply["result"] == preview(spec, 1)
+    # Ordinary export without identities is untouched by the preview rule.
+    legacy = deepcopy(spec)
+    del legacy["source_fingerprints"]
+    output = tmp_path / "ordinary.pdf"
+    result = handle({"cmd": "export", "binder": {**legacy, "flatten": True, "output": str(output)}})
+    assert result["ok"] is True and output.exists()
+    with pytest.raises(RecipientPreviewRefusal) as caught:
+        handle({"cmd": "recipient_page_preview", "binder": legacy, "page": 1})
+    assert caught.value.code == "SOURCE_IDENTITY_REQUIRED"
+
+
 def run_cli(payload: dict) -> tuple[subprocess.CompletedProcess[str], dict]:
     completed = subprocess.run([sys.executable, "-m", "workpaper_engine.cli"],
                                cwd=ENGINE_ROOT, input=json.dumps(payload),
@@ -712,8 +866,10 @@ def test_cli_success_and_private_failure_envelopes(tmp_path):
         ({"cmd": "recipient_page_preview", "binder": spec, "page": 0}, "INVALID_PAGE"),
         ({"cmd": "recipient_page_preview", "binder": spec, "page": 9}, "PAGE_OUT_OF_RANGE"),
         ({"cmd": "recipient_page_preview", "binder": plan(
-            source, extra={"sources": {"s": str(tmp_path / "gone.pdf")},
-                           "source_fingerprints": {}}), "page": 1}, "SOURCE_UNAVAILABLE"),
+            source, extra={"sources": {"s": str(tmp_path / "gone.pdf")}}), "page": 1},
+         "SOURCE_UNAVAILABLE"),
+        ({"cmd": "recipient_page_preview", "binder": plan(
+            source, extra={"source_fingerprints": {}}), "page": 1}, "SOURCE_IDENTITY_REQUIRED"),
         ({"cmd": "recipient_page_preview", "binder": "not a plan", "page": 1}, "INVALID_BINDER"),
     ):
         completed, reply = run_cli(payload)

@@ -22,6 +22,17 @@ page kind, the raster size and the PNG. No PDF bytes, paths, labels, user text
 or parser diagnostics leave this module: every failure is a fixed
 RECIPIENT_PREVIEW_<CODE> message.
 
+Source identity. Every source that contributes a page must carry the raw-byte
+SHA-256 the caller already holds, in `source_fingerprints` (the `fingerprint`
+returned by the `probe` command, which binder import and open also supply). The
+preview never computes a digest from the current path, because a file replaced
+since the plan was made would then match its own fresh digest. The real exporter
+checks each identity before and after it writes, so a changed source is refused
+as SOURCE_CHANGED. A missing or empty identity is refused first as
+SOURCE_IDENTITY_REQUIRED, and a malformed one as INVALID_BINDER, so no picture
+is produced. Export the same bound plan afterwards: its `source_fingerprints`
+are what make that export refuse a replaced file as well.
+
 The binder plan is copied through an allowlist. A destination, output guard,
 embedded session or any other field outside the export plan is ignored, the
 engine chooses its own output inside its private directory, and the export is
@@ -33,6 +44,7 @@ import base64
 import math
 from io import BytesIO
 from pathlib import Path
+import re
 import tempfile
 
 import pikepdf
@@ -67,12 +79,19 @@ COMMAND_KEYS = frozenset({"cmd", "binder", "page", "max_edge"})
 PLAN_KEYS = ("sources", "graphicAssets", "source_fingerprints", "pages",
              "bookmark_index_preview_id", "bookmarks", "links", "annotations")
 
+# The digest the probe reports: lowercase hex of the raw source bytes.
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+
 MESSAGES = {
     "INVALID_REQUEST": "The preview request is not valid.",
     "INVALID_PAGE": "Choose a physical page as a whole number of 1 or more.",
     "INVALID_MAX_EDGE": "The image size must be a whole number from 256 to 1600.",
     "INVALID_BINDER": "The binder export plan is not valid for a recipient preview.",
     "PAGE_OUT_OF_RANGE": "The page is past the end of the outgoing PDF. Choose an existing physical page.",
+    "SOURCE_IDENTITY_REQUIRED": (
+        "Every source needs its SHA-256 identity. Probe each source and keep its "
+        "fingerprint in the export plan's source_fingerprints, then preview and "
+        "export that same plan."),
     "SOURCE_CHANGED": "A source file changed since it was imported. Reload it and preview again.",
     "SOURCE_UNAVAILABLE": "A source file is missing or cannot be read.",
     "SOURCE_UNSUPPORTED": "A source file is damaged, protected or not supported.",
@@ -131,11 +150,31 @@ def _request(command: dict) -> tuple[int, int, dict]:
                     for key, value in sources.items())):
         raise RecipientPreviewRefusal("INVALID_BINDER")
     fingerprints = spec.get("source_fingerprints", {})
-    if (not isinstance(fingerprints, dict) or
-            not all(key in sources and isinstance(value, dict) and
-                    isinstance(value.get("sha256"), str)
-                    for key, value in fingerprints.items())):
+    if not isinstance(fingerprints, dict) or not all(
+            key in sources and isinstance(value, dict) and
+            isinstance(value.get("sha256"), (str, type(None)))
+            for key, value in fingerprints.items()):
         raise RecipientPreviewRefusal("INVALID_BINDER")
+    # Every source that contributes a page needs the raw-byte identity the
+    # caller already holds (the `fingerprint` of the engine probe). It is never
+    # computed here from the current path: the export would then compare the
+    # file with its own fresh digest and could not notice a replacement.
+    contributing = set()
+    for entry in pages:
+        name = entry.get("source")
+        if not isinstance(name, str) or name not in sources:
+            raise RecipientPreviewRefusal("INVALID_BINDER")
+        contributing.add(name)
+    incomplete = False
+    for key, value in fingerprints.items():
+        digest = value.get("sha256")
+        if digest is None or digest == "":
+            # An empty entry would also make the exporter report a change.
+            incomplete = True
+        elif not _SHA256.fullmatch(digest):
+            raise RecipientPreviewRefusal("INVALID_BINDER")
+    if incomplete or not contributing <= set(fingerprints):
+        raise RecipientPreviewRefusal("SOURCE_IDENTITY_REQUIRED")
     token = spec.get("bookmark_index_preview_id")
     if "bookmark_index_preview_id" in spec and not isinstance(token, str):
         raise RecipientPreviewRefusal("INVALID_BINDER")

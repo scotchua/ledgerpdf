@@ -125,6 +125,7 @@ export const RECIPIENT_PREVIEW_ERROR_MESSAGES: Readonly<Record<string, string>> 
   INVALID_MAX_EDGE: 'The image size must be a whole number from 256 to 1600.',
   INVALID_BINDER: 'The binder export plan is not valid for a recipient preview.',
   PAGE_OUT_OF_RANGE: 'The page is past the end of the outgoing PDF. Choose an existing physical page.',
+  SOURCE_IDENTITY_REQUIRED: "Every source needs its SHA-256 identity. Probe each source and keep its fingerprint in the export plan's source_fingerprints, then preview and export that same plan.",
   SOURCE_CHANGED: 'A source file changed since it was imported. Reload it and preview again.',
   SOURCE_UNAVAILABLE: 'A source file is missing or cannot be read.',
   SOURCE_UNSUPPORTED: 'A source file is damaged, protected or not supported.',

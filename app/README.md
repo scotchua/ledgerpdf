@@ -477,6 +477,19 @@ sets the longer image side (256 to 1600, default 1200). The picture can show
 client data, so it follows the same approved-folder rules as other reads, and
 nothing is written or recorded.
 
+Direct engine callers of `recipient_page_preview` must now bind every source that
+contributes a page to its raw-byte SHA-256. Run the `probe` command on each
+source and keep its `fingerprint` under that source's id in the plan's
+`source_fingerprints`, as binder import and open already do. The preview never
+computes a digest from the current path, so a plan that carries only paths is
+refused with `RECIPIENT_PREVIEW_SOURCE_IDENTITY_REQUIRED` before any export,
+and a malformed digest is refused as `INVALID_BINDER`. A source whose bytes no
+longer match is refused as `SOURCE_CHANGED`, and a byte-identical replacement is
+accepted. Export that same bound plan afterwards: its `source_fingerprints` are
+what make the exporter refuse a source replaced between the preview and the
+export. The MCP tool and the desktop app already supply these, so they are
+unchanged. Ordinary export of a plan without fingerprints behaves as before.
+
 ## Bookmarks move sections, not just labels
 
 Dragging a bookmark in the panel moves **the pages it owns**, as one block, in
