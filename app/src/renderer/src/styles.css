@@ -2467,6 +2467,38 @@ button.link {
   gap: 6px;
 }
 
+.kp-insert {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sm);
+  padding: 0 var(--sm) var(--sm);
+}
+
+.kp-insert-note {
+  font-size: 10px;
+  color: var(--muted);
+}
+
+.kp-insert-panel {
+  flex: 1 0 100%;
+  display: grid;
+  gap: 6px;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 11px;
+}
+
+.kp-insert-summary {
+  margin: 0;
+}
+
+.kp-insert-actions {
+  display: flex;
+  gap: 6px;
+}
+
 
 /* export options */
 
@@ -4199,6 +4231,7 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   .kp-position button,
   .kp-paste button { min-width: 44px; padding-inline: 12px; }
   .kp-paste-panel { font-size: 12px; }
+  .kp-insert-panel { font-size: 12px; }
   .kp-position-field { font-size: 12px; }
   .kp-title > button:first-of-type { font-size: 13px; font-weight: 700; color: var(--primary); }
   .kp-tape { font-size: 12px; height: min(28dvh, 230px); max-height: none; flex: none; }

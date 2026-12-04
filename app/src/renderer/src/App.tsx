@@ -32,6 +32,7 @@ import {
 } from './tape-history'
 import { placementPercent, placeTapeOnce, type TapePlacementOutcome } from './tape-placement'
 import { commitTapePaste, pasteOutcomeMessage, type TapePasteOutcome, type TapePastePreview } from './tape-paste'
+import { commitTapeInsert, insertOutcomeMessage, type TapeInsertOutcome, type TapeInsertPreview } from './tape-insert'
 import { FIND_TAPE_LINE_LIMIT, sourceWordContext, sourceWordPresent, verifiedFindFigure, type TapeSourceCandidate } from './printed-figures'
 import { activeTapeKeyRoute, keypadButtonKeepsNativeKey, printedOperandMatchesOp, sourceHighlightForPage } from './tape-ui-routing'
 import { StatusMenu } from './components/StatusMenu'
@@ -1957,6 +1958,28 @@ export default function App(): React.JSX.Element {
       : pasteOutcomeMessage(outcome))
     return outcome
   }, [activeTapeId, tapeBuffer, tapeOp])
+
+  /** Insert one reviewed manual operand before a chosen row as one undoable step. */
+  const insertTapeAmount = useCallback((preview: TapeInsertPreview): TapeInsertOutcome => {
+    if (preview.tapeId !== activeTapeId) {
+      setStatus('The selected tape changed. Nothing was added.')
+      return 'stale'
+    }
+    let outcome = 'stale' as TapeInsertOutcome
+    flushSync(() => setSession((cur) => {
+      const result = commitTapeInsert({ past: past.current, future: future.current }, cur, preview)
+      outcome = result.outcome
+      if (result.outcome !== 'inserted') return cur
+      tapeGesture.current = null
+      past.current = result.stacks.past
+      future.current = result.stacks.future
+      return result.session
+    }))
+    setStatus(outcome === 'inserted'
+      ? `Inserted ${preview.text.trim()} before line ${preview.index + 1}. Total ${preview.totalText}. ${MOD}Z undoes it.`
+      : insertOutcomeMessage(outcome))
+    return outcome
+  }, [activeTapeId])
 
   const deleteTape = useCallback(
     (id: string) => {
@@ -4336,6 +4359,7 @@ export default function App(): React.JSX.Element {
           onNewTape={() => setArmed({ kind: 'tape' })}
           onPlace={placeActiveTape}
           onPasteAmounts={appendPastedAmounts}
+          onInsertAmount={insertTapeAmount}
         />
       )}
 

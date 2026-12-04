@@ -18,6 +18,13 @@ import {
   type TapePlacementDraft,
   type TapePlacementOutcome
 } from '../tape-placement'
+import {
+  insertBlockReason,
+  insertOutcomeMessage,
+  planTapeInsert,
+  type TapeInsertOutcome,
+  type TapeInsertPreview
+} from '../tape-insert'
 import { placementFieldKey } from '../tape-ui-routing'
 import { formatCalculatorMemoryCents, readCalculatorMemory } from '../calculator-memory'
 import {
@@ -117,6 +124,7 @@ export function Keypad({
   onSize,
   onPlace,
   onPasteAmounts,
+  onInsertAmount,
   onPickSource,
   onJumpSource,
   onCompareStated,
@@ -140,6 +148,8 @@ export function Keypad({
   onPlace: (expected: { tapeId: string; nx: number; ny: number }, target: { nx: number; ny: number }) => TapePlacementOutcome
   /** Appends a reviewed paste as one undoable step, only if the live tape still matches it. */
   onPasteAmounts: (preview: TapePastePreview) => TapePasteOutcome
+  /** Inserts one reviewed amount before a row as one undoable step, only if the live tape still matches. */
+  onInsertAmount: (preview: TapeInsertPreview) => TapeInsertOutcome
   onPickSource: (index: number | null, candidate: TapeSourceCandidate) => void
   onJumpSource: (source: TapeSource) => void
   onCompareStated: (raw: string, choice: TapeSourceCandidate | undefined, chosenRevision: number | undefined,
@@ -318,6 +328,51 @@ export function Keypad({
     setPasteNote('The tape changed. Pasted amounts were discarded. Open Paste amounts to try again.')
     if (hadFocus) pasteTrigger.current?.focus()
   }, [paste, tape.id, tape.entries, tape.footing])
+
+  // Insert before a row. The draft is bound to this tape, the binder revision and
+  // the exact figures it was opened on; nothing changes until Insert is used.
+  const [insert, setInsert] = useState<{ tapeId: string; revision: number; entries: TapeEntry[]; index: number; text: string } | null>(null)
+  const [insertNote, setInsertNote] = useState('')
+  const insertTrigger = useRef<HTMLButtonElement>(null)
+  const insertField = useRef<HTMLInputElement>(null)
+  const insertBox = useRef<HTMLDivElement>(null)
+  const insertBusy = useRef(false)
+  const insertPlan = insert ? planTapeInsert(tape, insert.index, insert.text) : null
+  const insertText = insert?.text ?? ''
+  const closeInsert = (note = ''): void => {
+    setInsert(null)
+    setInsertNote(note)
+    insertTrigger.current?.focus()
+  }
+  const openInsert = (): void => {
+    const reason = insertBlockReason(tape, 0)
+    if (reason) return setInsertNote(reason)
+    setInsertNote('')
+    setInsert({ tapeId: tape.id, revision, entries: tape.entries, index: 0, text: '' })
+    requestAnimationFrame(() => insertField.current?.focus())
+  }
+  const confirmInsert = (): void => {
+    if (!insert || !insertPlan?.ok || insertBusy.current) return
+    insertBusy.current = true
+    const preview: TapeInsertPreview = { ...insertPlan.preview, entries: insert.entries }
+    try {
+      setInsert(null)
+      const outcome = onInsertAmount(preview)
+      closeInsert(outcome === 'inserted'
+        ? `Inserted ${insertText.trim()} before line ${section} - ${preview.index + 1}. Total ${preview.totalText}. One undo removes it.`
+        : insertOutcomeMessage(outcome))
+    } finally {
+      insertBusy.current = false
+    }
+  }
+  useEffect(() => {
+    if (!insert || (tape.id === insert.tapeId && insert.revision === revision && !tape.footing &&
+      sameEntrySet(tape.entries, insert.entries))) return
+    const hadFocus = !!insertBox.current?.contains(document.activeElement)
+    setInsert(null)
+    setInsertNote('The tape changed. Nothing was added. Open Insert before to try again.')
+    if (hadFocus) insertTrigger.current?.focus()
+  }, [insert, revision, tape.id, tape.entries, tape.footing])
 
   const startDrag = (e: React.PointerEvent): void => {
     // Touch uses a docked evidence panel; a finger on its header must never
@@ -695,6 +750,78 @@ export function Keypad({
                   : 'Add amounts to tape'}
               </button>
               <button type="button" onClick={() => closePaste()}>Cancel</button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Insert a missing operand before a chosen line. Select names the target
+          line with its figure; Insert is the separate confirm; Escape and Cancel
+          change nothing. */}
+      <div
+        className="kp-insert"
+        ref={insertBox}
+        onKeyDown={(event) => {
+          if (insert && event.key === 'Escape') {
+            event.preventDefault()
+            event.stopPropagation()
+            closeInsert()
+          }
+        }}
+      >
+        <button
+          ref={insertTrigger}
+          type="button"
+          className="kp-insert-toggle"
+          disabled={locked || tape.entries.length === 0}
+          aria-expanded={!!insert}
+          aria-controls="kp-insert-panel"
+          title="Insert a missing amount immediately before a chosen line"
+          onClick={() => (insert ? closeInsert() : openInsert())}
+        >
+          Insert before…
+        </button>
+        <span className="kp-insert-note" role="status" aria-live="polite">{insertNote}</span>
+        {insert && (
+          <div id="kp-insert-panel" className="kp-insert-panel" role="group" aria-label="Insert an amount before a line">
+            <label htmlFor="kp-insert-line">Insert before</label>
+            <select
+              id="kp-insert-line"
+              value={insert.index}
+              onChange={(event) => setInsert({ ...insert, index: Number(event.target.value) })}
+              onKeyDown={(event) => { if (event.key !== 'Escape') event.stopPropagation() }}
+            >
+              {insert.entries.map((entry, i) => (
+                <option key={i} value={i}>Line {section} - {i + 1}: {entry.op} {formatAmount(entry.value)}</option>
+              ))}
+            </select>
+            <label htmlFor="kp-insert-amount">Missing amount (negative to subtract)</label>
+            <input
+              ref={insertField}
+              id="kp-insert-amount"
+              inputMode="decimal"
+              autoComplete="off"
+              spellCheck={false}
+              value={insert.text}
+              aria-invalid={insertPlan?.ok === false && insertPlan.kind === 'invalid'}
+              aria-describedby="kp-insert-summary"
+              placeholder="e.g. 125.00"
+              onChange={(event) => setInsert({ ...insert, text: event.target.value })}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') { event.preventDefault(); event.stopPropagation(); confirmInsert() }
+                else if (event.key !== 'Escape') event.stopPropagation()
+              }}
+            />
+            <p id="kp-insert-summary" className="kp-insert-summary" role="status" aria-live="polite">
+              {insertPlan?.ok
+                ? `Adds ${insertPlan.preview.entry.op} ${formatAmount(insertPlan.preview.entry.value)} before line ${section} - ${insert.index + 1}. Total ${insertPlan.preview.beforeText} becomes ${insertPlan.preview.totalText}.`
+                : insertPlan?.message}
+            </p>
+            <div className="kp-insert-actions">
+              <button type="button" className="kp-insert-confirm" disabled={!insertPlan?.ok} onClick={confirmInsert}>
+                Insert amount
+              </button>
+              <button type="button" onClick={() => closeInsert()}>Cancel</button>
             </div>
           </div>
         )}
