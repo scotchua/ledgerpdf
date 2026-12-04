@@ -7,6 +7,10 @@ Versioning once a stable compatibility promise is published.
 
 ### Added
 
+- Added a read-only recipient-page preview: the engine command
+  `recipient_page_preview` and the MCP tool `binder_recipient_page_preview`
+  render one physical page of the real flattened export, including any printable
+  index pages, as a bounded PNG without writing a PDF or changing the binder.
 - Added a binder-owned compilation handoff with input hashes/dispositions,
   agent-reported checks and source references, and findings without page targets.
   These findings appear in Review, MCP queues and send-out preflight; humans can
@@ -17,6 +21,12 @@ Versioning once a stable compatibility promise is published.
 
 ### Changed
 
+- `recipient_page_preview` now requires the probe SHA-256 identity of every
+  source that contributes a page, in the plan's `source_fingerprints`. A path-only
+  plan is refused with `RECIPIENT_PREVIEW_SOURCE_IDENTITY_REQUIRED` instead of
+  previewing a file replaced since the plan was made. Direct callers should probe
+  each source, keep the fingerprints in the plan and export that same plan. The
+  MCP tool and the desktop app already supply them; ordinary export is unchanged.
 - Footed calculator tapes on touch and narrow windows keep every evidence row
   reachable: the keypad is the single scroller, the title and memory controls
   stay pinned (memory scrolls on short screens), and rows keep 44px targets.

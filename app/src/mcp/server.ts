@@ -66,6 +66,11 @@ import { assertLiveEndpointUnchanged, assertNoActiveLiveEndpoint,
 import { redactionPageLimit, redactionBatchLimit, redactionBatchPreviewSchema, redactionBatchApplySchema,
   sameRedactionAreas, redactionOutputByteLimit, type RedactionBatchArea } from '../shared/redaction-copy'
 import { checkedIndexPreview, parseIndexPlan } from '../shared/bookmark-index'
+import {
+  RECIPIENT_PREVIEW_DEFAULT_EDGE, RECIPIENT_PREVIEW_ERROR_MESSAGES,
+  parseRecipientPagePreview, publicRecipientPreviewError, recipientPreviewMaxEdgeSchema,
+  recipientPreviewMetadata, recipientPreviewPageSchema
+} from '../shared/recipient-page-preview'
 import { checkedRegisterPreview, parseRegister, registerDigest } from '../shared/exception-register'
 import { checkedWorkbook, publishWorkbook } from '../shared/exception-workbook-file'
 import { exceptionRegister } from '../renderer/src/exception-register'
@@ -147,6 +152,7 @@ import {
   toSaved,
   updateTape,
   type BookmarkNode,
+  type ExportSpec,
   type JournalArtifact,
   type JournalEntry,
   type ProbeWire,
@@ -3513,6 +3519,119 @@ registerTool('binder_bookmark_index_preview', {
   } catch (error) {
     return fail(error instanceof z.ZodError ? 'The binder exceeds the printable index limits.' :
       error instanceof Error ? error.message : 'The printable index could not be verified.')
+  }
+})
+
+/** A refusal whose text is fixed and safe to return: no path, name or engine output. */
+class RecipientPreviewRefusal extends Error {}
+
+interface RecipientPreviewSource {
+  canonical: string
+  dev: bigint
+  ino: bigint
+  size: bigint
+  mtimeNs: bigint
+}
+
+/**
+ * The same approved-folder and source-type rules as every other source read,
+ * but any failure is reduced to fixed text because the underlying messages
+ * name the path. A reopened binder's working copy resolves like any other
+ * file inside an approved folder; no path is special-cased.
+ */
+function resolveRecipientPreviewSource(requested: string): RecipientPreviewSource {
+  if (mcpRoots().length === 0) {
+    throw new RecipientPreviewRefusal(
+      'MCP file access is disabled: no folder has been approved. Approve the engagement folder in LedgerPDF and try again.')
+  }
+  try {
+    const canonical = resolveSource(requested)
+    const info = statSync(canonical, { bigint: true })
+    if (!info.isFile()) throw new Error('not a regular file')
+    return { canonical, dev: info.dev, ino: info.ino, size: info.size, mtimeNs: info.mtimeNs }
+  } catch {
+    throw new RecipientPreviewRefusal(
+      'A source file is missing, unsupported or outside the approved folders.')
+  }
+}
+
+const sameRecipientPreviewSource = (a: RecipientPreviewSource, b: RecipientPreviewSource): boolean =>
+  a.canonical === b.canonical && a.dev === b.dev && a.ino === b.ino &&
+  a.size === b.size && a.mtimeNs === b.mtimeNs
+
+registerTool('binder_recipient_page_preview', {
+  title: 'Preview one recipient page',
+  description: 'Render one physical page of the flattened recipient PDF this binder would export, using the same exporter, and return it as a PNG with its page numbers. Pages are 1-based; printable-index pages follow the binder pages and appear only when bookmarkIndexPreviewId from binder_bookmark_index_preview is given. includeVariance (default true) and pageCounts (default false) match the same options of binder_export. maxEdge is the longer image side in pixels, 256 to 1600 (default 1200). The picture shows recipient-visible content, which can include client data. This does not write a PDF or change the binder.',
+  inputSchema: {
+    page: recipientPreviewPageSchema.describe('Physical page of the outgoing PDF, 1-based'),
+    includeVariance: z.boolean().optional().describe('Print the signed variance line on calculator tapes (default true).'),
+    pageCounts: z.boolean().optional().describe('Append "(N pages)" to leaf bookmarks, as in binder_export (default false).'),
+    bookmarkIndexPreviewId: z.string().regex(/^[0-9a-f]{64}$/).optional()
+      .describe('Preview with the printable index from this exact binder_bookmark_index_preview result.'),
+    maxEdge: recipientPreviewMaxEdgeSchema.optional().describe('Longer image side in pixels (default 1200).')
+  },
+  annotations: { readOnlyHint: true, openWorldHint: false }
+}, async ({ page, includeVariance, pageCounts, bookmarkIndexPreviewId, maxEdge }) => {
+  try {
+    const turn = session
+    if (turn.pages.length === 0) throw new RecipientPreviewRefusal('The binder has no pages to preview.')
+    if (bookmarkIndexPreviewId === undefined && page > turn.pages.length) {
+      throw new RecipientPreviewRefusal(RECIPIENT_PREVIEW_ERROR_MESSAGES.PAGE_OUT_OF_RANGE)
+    }
+    const edge = maxEdge ?? RECIPIENT_PREVIEW_DEFAULT_EDGE
+    // The same spec binder_export builds for a flattened copy, so counts and
+    // signed variance cannot differ from the real export. Its destination is
+    // dropped: the engine picks a private one and nothing here is written.
+    const build = (): Omit<ExportSpec, 'output'> => {
+      const { output: _destination, ...plan } = toExportSpec(turn, '', {
+        pageCounts: pageCounts ?? false,
+        includeVariance,
+        flatten: true,
+        ...(bookmarkIndexPreviewId === undefined ? {} : { bookmarkIndexPreviewId })
+      })
+      return plan
+    }
+    // Resolve every source this export reads before the engine opens any.
+    const used = [...new Set(turn.pages.map((entry) => entry.source))]
+    const resolved = new Map<string, RecipientPreviewSource>()
+    for (const id of used) {
+      const doc = turn.sources.find((source) => source.id === id)
+      if (!doc) throw new RecipientPreviewRefusal('A page refers to a source that is not in this binder.')
+      resolved.set(id, resolveRecipientPreviewSource(doc.path))
+    }
+    const plan = build()
+    const snapshot = JSON.stringify(plan)
+    const response = await runEngine({
+      cmd: 'recipient_page_preview',
+      binder: { ...plan, sources: Object.fromEntries(used.map((id) => [id, resolved.get(id)!.canonical])) },
+      page,
+      max_edge: edge
+    })
+    if (!response.ok) throw new RecipientPreviewRefusal(publicRecipientPreviewError(response.error))
+    const result = parseRecipientPagePreview(response.result, {
+      page, maxEdge: edge, binderPageCount: turn.pages.length,
+      indexRequested: bookmarkIndexPreviewId !== undefined
+    })
+    // Nothing is returned unless the binder, the live revision and every
+    // source's access and identity are still what the engine read.
+    if (!(await liveTurnStillCurrent()) || session !== turn || JSON.stringify(build()) !== snapshot) {
+      throw new RecipientPreviewRefusal('The binder changed while the page was being prepared. Preview it again.')
+    }
+    for (const id of used) {
+      const doc = turn.sources.find((source) => source.id === id)
+      if (!doc || !sameRecipientPreviewSource(resolveRecipientPreviewSource(doc.path), resolved.get(id)!)) {
+        throw new RecipientPreviewRefusal(
+          'A source file or its folder approval changed while the page was being prepared. Preview it again.')
+      }
+    }
+    return {
+      content: [
+        { type: 'text' as const, text: JSON.stringify({ ok: true, result: recipientPreviewMetadata(result) }) },
+        { type: 'image' as const, mimeType: 'image/png', data: result.png_base64 }
+      ]
+    }
+  } catch (error) {
+    return fail(error instanceof RecipientPreviewRefusal ? error.message : publicRecipientPreviewError(''))
   }
 })
 
