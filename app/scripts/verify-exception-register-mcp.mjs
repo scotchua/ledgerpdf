@@ -66,7 +66,7 @@ function verifyWorkbook(output, expected) {
   python(`
 import json,sys,zipfile,openpyxl
 from pathlib import Path
-p=Path(sys.argv[1]); expected=json.loads(Path(sys.argv[2]).read_text())
+p=Path(sys.argv[1]); expected=json.loads(Path(sys.argv[2]).read_text(encoding='utf-8'))
 w=openpyxl.load_workbook(p,read_only=False,data_only=False,keep_links=False)
 assert w.sheetnames==['Open exceptions','Follow-ups']
 rows=expected['rows']

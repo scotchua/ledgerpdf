@@ -96,7 +96,7 @@ import pikepdf,pypdfium2
 from workpaper_engine.page_labels import explicit_page_labels
 from workpaper_engine.session_store import read_session
 plain,indexed,expected_path,original=sys.argv[1:]
-expected=json.loads(Path(expected_path).read_text())
+expected=json.loads(Path(expected_path).read_text(encoding='utf-8'))
 rows=expected['rows']; count=expected['binder_page_count']; appendix=expected['index_page_count']
 with pikepdf.open(plain) as a,pikepdf.open(indexed) as b:
     assert len(a.pages)==count and len(b.pages)==count+appendix
