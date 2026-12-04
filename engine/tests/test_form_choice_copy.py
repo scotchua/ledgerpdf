@@ -129,7 +129,8 @@ def test_choice_export_value_ap_label_and_other_fields_survive_new_copy(tmp_path
         assert old.pages[0].Contents.read_bytes() == new.pages[0].Contents.read_bytes()
     assert _render(source, 0) != _render(output, 0)
     if shutil.which("pdftotext"):
-        text = subprocess.check_output(["pdftotext", "-layout", str(output), "-"], text=True)
+        text = subprocess.check_output(["pdftotext", "-enc", "UTF-8", "-layout", str(output), "-"],
+                                       text=True, encoding="utf-8")
         assert "February" in text and "JAN" not in text
 
 
@@ -191,8 +192,10 @@ def test_genuine_blank_choice_and_ordinary_field_flags(tmp_path, empty_value, em
         assert old.Root.AcroForm.Fields[1].AP.N.read_bytes() == new.Root.AcroForm.Fields[1].AP.N.read_bytes()
     assert _render(source, 0) != _render(output, 0)
     if shutil.which("pdftotext"):
-        before_text = subprocess.check_output(["pdftotext", "-layout", str(source), "-"], text=True)
-        after_text = subprocess.check_output(["pdftotext", "-layout", str(output), "-"], text=True)
+        before_text = subprocess.check_output(["pdftotext", "-enc", "UTF-8", "-layout", str(source), "-"],
+                                              text=True, encoding="utf-8")
+        after_text = subprocess.check_output(["pdftotext", "-enc", "UTF-8", "-layout", str(output), "-"],
+                                             text=True, encoding="utf-8")
         assert "January" not in before_text and "February" in after_text
 
 

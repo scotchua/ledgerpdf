@@ -529,13 +529,14 @@ def _pdfium_font_digest(font, cache: dict[int, str | None]) -> str | None:
     if len(cache) >= MAX_SOURCE_FONT_PROGRAMS:
         return None
     cache[pointer] = None
-    length = ctypes.c_ulong(0)
+    # FPDFFont_GetFontData takes size_t; c_ulong is only 32 bits on Windows x64.
+    length = ctypes.c_size_t(0)
     if not raw.FPDFFont_GetFontData(handle, None, 0, ctypes.byref(length)):
         return None
     if not 1000 <= length.value <= MAX_SOURCE_FONT_BYTES:
         return None
     buffer = (ctypes.c_ubyte * length.value)()
-    copied = ctypes.c_ulong(0)
+    copied = ctypes.c_size_t(0)
     if not raw.FPDFFont_GetFontData(handle, buffer, length.value, ctypes.byref(copied)):
         return None
     if copied.value != length.value:

@@ -284,7 +284,7 @@ def test_ink_probe_restores_original_object_activity_after_render_error(tmp_path
 ])
 def test_legacy_materialized_source_picker_retains_native_number(tmp_path, name, body):
     path = tmp_path / name
-    path.write_text(body)
+    path.write_text(body, encoding="utf-8")
     raw = extract_text({"path": str(path), "pages": [0]})["pages"][0]
     checked = extract_text({"path": str(path), "pages": [0],
                             "validated_pdf_words": True})["pages"][0]

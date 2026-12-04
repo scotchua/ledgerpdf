@@ -58,11 +58,38 @@ MIN_CONFIDENCE = 40.0
 
 
 def _tesseract_exe() -> str | None:
-    return os.environ.get("WPT_TESSERACT") or shutil.which("tesseract")
+    forced = os.environ.get("WPT_TESSERACT")
+    if forced:
+        return forced
+    found = shutil.which("tesseract")
+    if found:
+        return found
+    if os.name == "nt":
+        # The UB-Mannheim installer does not always add itself to PATH.
+        for base in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)")):
+            candidate = os.path.join(base, "Tesseract-OCR", "tesseract.exe") if base else ""
+            if candidate and os.path.isfile(candidate):
+                return candidate
+    return None
 
 
 def _tesseract_available() -> bool:
-    return _tesseract_exe() is not None
+    exe = _tesseract_exe()
+    # A stale WPT_TESSERACT must not report a backend that cannot run.
+    return exe is not None and (shutil.which(exe) is not None or os.path.isfile(exe))
+
+
+def _tesseract_env(png_path: str) -> dict[str, str]:
+    """Minimal environment for the OCR child; nothing else is inherited."""
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": os.path.dirname(png_path)}
+    if os.name == "nt":
+        # Windows processes need these to load DLLs and resolve temp paths.
+        for key in ("SystemRoot", "SYSTEMROOT", "TEMP", "TMP"):
+            if os.environ.get(key):
+                env[key] = os.environ[key]
+    if os.environ.get("TESSDATA_PREFIX"):
+        env["TESSDATA_PREFIX"] = os.environ["TESSDATA_PREFIX"]
+    return env
 
 
 def _tesseract_read(png_path: str) -> tuple[list[dict], str | None]:
@@ -78,9 +105,12 @@ def _tesseract_read(png_path: str) -> tuple[list[dict], str | None]:
             [exe, png_path, "stdout", "--psm", "6", "tsv"],
             capture_output=True,
             text=True,
+            # Tesseract emits UTF-8 regardless of the Windows code page.
+            encoding="utf-8",
+            errors="replace",
             timeout=120,
             # The parser runs on client documents; give it nothing inherited.
-            env={"PATH": os.environ.get("PATH", ""), "HOME": os.path.dirname(png_path)},
+            env=_tesseract_env(png_path),
         )
     except subprocess.TimeoutExpired:
         return [], "OCR timed out"

@@ -219,7 +219,7 @@ def test_stated_total_page_is_fingerprinted_and_version_gated(tmp_path) -> None:
 
 
 def test_stated_printed_token_vectors_match_picker_grammar() -> None:
-    vectors = json.loads((Path(__file__).parent / "data" / "printed_token_vectors.json").read_text())
+    vectors = json.loads((Path(__file__).parent / "data" / "printed_token_vectors.json").read_text(encoding="utf-8"))
     for vector in vectors:
         expected = None if vector["statedCents"] is None else int(vector["statedCents"])
         assert session_store._stated_cents(vector["token"]) == expected, vector["token"]

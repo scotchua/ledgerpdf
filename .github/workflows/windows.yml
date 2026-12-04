@@ -61,6 +61,54 @@ jobs:
         with:
           python-version: '3.12'
 
+      # The engine tests shell out to Poppler (pdftoppm, pdftotext) and
+      # Tesseract, as the Linux job does with apt. Skipping them here would
+      # silently drop rendering and OCR coverage, so install them, put the
+      # real executables on PATH for later steps, and fail the step if any is
+      # missing or Tesseract lacks English data.
+      - name: Install Poppler and Tesseract (with English OCR data)
+        shell: pwsh
+        run: |
+          choco install poppler tesseract --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "choco install failed ($LASTEXITCODE)" }
+
+          function Find-Tool([string]$name, [string[]]$roots) {
+            $cmd = Get-Command $name -ErrorAction SilentlyContinue
+            if ($cmd) { return $cmd.Source }
+            foreach ($root in $roots) {
+              if (-not (Test-Path $root)) { continue }
+              $hit = Get-ChildItem -Path $root -Recurse -Filter "$name.exe" -ErrorAction SilentlyContinue |
+                Select-Object -First 1
+              if ($hit) { return $hit.FullName }
+            }
+            throw "$name.exe not found after install"
+          }
+
+          $choco = Join-Path $env:ProgramData 'chocolatey\lib'
+          $pdftoppm = Find-Tool 'pdftoppm' @((Join-Path $choco 'poppler'))
+          $pdftotext = Find-Tool 'pdftotext' @((Join-Path $choco 'poppler'))
+          $tesseract = Find-Tool 'tesseract' @($env:ProgramFiles, (Join-Path $choco 'tesseract'))
+
+          foreach ($exe in @($pdftoppm, $pdftotext, $tesseract)) {
+            $dir = Split-Path $exe -Parent
+            Add-Content -Path $env:GITHUB_PATH -Value $dir
+            $env:PATH = "$dir;$env:PATH"
+          }
+          # Explicit path for the engine's OCR backend detection (ocr.py).
+          Add-Content -Path $env:GITHUB_ENV -Value "WPT_TESSERACT=$tesseract"
+
+          $tessdata = Join-Path (Split-Path $tesseract -Parent) 'tessdata'
+          if (Test-Path (Join-Path $tessdata 'eng.traineddata')) {
+            Add-Content -Path $env:GITHUB_ENV -Value "TESSDATA_PREFIX=$tessdata"
+            $env:TESSDATA_PREFIX = $tessdata
+          }
+
+          & $pdftoppm -v
+          & $pdftotext -v
+          & $tesseract --version
+          $langs = & $tesseract --list-langs 2>&1 | Out-String
+          if ($langs -notmatch '(?m)^eng\s*$') { throw "Tesseract has no English data:`n$langs" }
+
       # The engine runs from a venv on every platform, so CI builds the same
       # shape a developer has rather than a special CI-only arrangement.
       - name: Create the engine venv

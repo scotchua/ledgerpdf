@@ -831,10 +831,10 @@ def test_substitution_refuses_same_name_with_different_or_identical_font_program
         actual_programs = []
         for obj in objects:
             font = obj.get_font().raw
-            size = ctypes.c_ulong(0)
+            size = ctypes.c_size_t(0)
             assert raw.FPDFFont_GetFontData(font, None, 0, ctypes.byref(size))
             data = (ctypes.c_ubyte * size.value)()
-            copied = ctypes.c_ulong(0)
+            copied = ctypes.c_size_t(0)
             assert raw.FPDFFont_GetFontData(font, data, size.value, ctypes.byref(copied))
             assert copied.value == size.value
             actual_programs.append(sha256(bytes(data)).hexdigest())
