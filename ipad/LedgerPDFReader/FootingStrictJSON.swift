@@ -40,6 +40,7 @@ enum StrictJSON {
 
 struct StrictJSONDocument {
     let root: StrictJSON
+    let nativeSessionEncoding: Bool
     /// Exact byte range of every top-level member's value, in file order.
     let topLevelRanges: [(key: String, range: Range<Int>)]
 }
@@ -54,7 +55,8 @@ enum StrictJSONParser {
     static func parse(_ bytes: [UInt8]) throws -> StrictJSONDocument {
         var parser = Parser(bytes: bytes)
         let root = try parser.parseDocument()
-        return StrictJSONDocument(root: root, topLevelRanges: parser.topLevel)
+        return StrictJSONDocument(root: root, nativeSessionEncoding: parser.nativeSessionEncoding,
+                                  topLevelRanges: parser.topLevel)
     }
 
     private struct Parser {
@@ -62,13 +64,17 @@ enum StrictJSONParser {
         var index = 0
         var values = 0
         var topLevel: [(key: String, range: Range<Int>)] = []
+        var readingSession = false
+        var nativeSessionEncoding = true
 
         init(bytes: [UInt8]) { self.bytes = bytes }
 
         mutating func skipSpace() {
+            let start = index
             while index < bytes.count,
                   bytes[index] == 0x20 || bytes[index] == 0x0A ||
                   bytes[index] == 0x0D || bytes[index] == 0x09 { index += 1 }
+            if readingSession && start != index { nativeSessionEncoding = false }
         }
 
         mutating func parseDocument() throws -> StrictJSON {
@@ -119,13 +125,19 @@ enum StrictJSONParser {
                 guard index < bytes.count, bytes[index] == 0x22 else { throw StrictJSONError.invalid }
                 let key = try parseString()
                 guard seen.insert(Array(key.utf8)).inserted else { throw StrictJSONError.duplicateKey }
+                if readingSession, let previous = object.members.last?.key,
+                   !previous.utf8.lexicographicallyPrecedes(key.utf8) { nativeSessionEncoding = false }
                 skipSpace()
                 guard index < bytes.count, bytes[index] == 0x3A else { throw StrictJSONError.invalid }
                 index += 1
                 skipSpace()
                 let start = index
+                if depth == 0 { readingSession = key.utf8.elementsEqual("session".utf8) }
                 let value = try parseValue(depth: depth + 1)
-                if depth == 0 { topLevel.append((key, start..<index)) }
+                if depth == 0 {
+                    readingSession = false
+                    topLevel.append((key, start..<index))
+                }
                 object.members.append((key, value))
                 skipSpace()
                 guard index < bytes.count else { throw StrictJSONError.invalid }
@@ -162,7 +174,9 @@ enum StrictJSONParser {
                 let digit: UInt32
                 switch byte {
                 case 0x30...0x39: digit = UInt32(byte - 0x30)
-                case 0x41...0x46: digit = UInt32(byte - 0x41 + 10)
+                case 0x41...0x46:
+                    if readingSession { nativeSessionEncoding = false }
+                    digit = UInt32(byte - 0x41 + 10)
                 case 0x61...0x66: digit = UInt32(byte - 0x61 + 10)
                 default: throw StrictJSONError.invalid
                 }
@@ -193,6 +207,7 @@ enum StrictJSONParser {
                     return String(scalars)
                 }
                 if byte < 0x20 { throw StrictJSONError.invalid }
+                if readingSession && byte >= 0x7F { nativeSessionEncoding = false }
                 if byte != 0x5C { index += 1; continue }
                 flush(self, upTo: index)
                 index += 1
@@ -202,7 +217,9 @@ enum StrictJSONParser {
                 switch escape {
                 case 0x22: scalars.append("\"")
                 case 0x5C: scalars.append("\\")
-                case 0x2F: scalars.append("/")
+                case 0x2F:
+                    if readingSession { nativeSessionEncoding = false }
+                    scalars.append("/")
                 case 0x62: scalars.append("\u{08}")
                 case 0x66: scalars.append("\u{0C}")
                 case 0x6E: scalars.append("\n")
@@ -210,6 +227,8 @@ enum StrictJSONParser {
                 case 0x74: scalars.append("\t")
                 case 0x75:
                     let first = try hex4()
+                    if readingSession && first < 0x7F &&
+                        (first >= 0x20 || [8, 9, 10, 12, 13].contains(first)) { nativeSessionEncoding = false }
                     if (0xD800...0xDBFF).contains(first) {
                         guard index + 2 <= bytes.count, bytes[index] == 0x5C, bytes[index + 1] == 0x75 else {
                             throw StrictJSONError.invalid
@@ -267,8 +286,14 @@ enum StrictJSONParser {
             }
             guard index - start <= 400 else { throw StrictJSONError.invalid }
             let text = String(decoding: bytes[start..<index], as: UTF8.self)
+            if readingSession && text == "-0" { nativeSessionEncoding = false }
             if integral, let value = Int64(text) { return .int(value) }
             guard let value = Double(text), value.isFinite else { throw StrictJSONError.invalid }
+            if readingSession && !integral {
+                let magnitude = abs(value)
+                let scientific = magnitude != 0 && (magnitude < 1e-4 || magnitude >= 1e16)
+                if text != String(value) || text.contains("e") != scientific { nativeSessionEncoding = false }
+            }
             return .double(value)
         }
     }

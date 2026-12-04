@@ -56,7 +56,8 @@ struct ReaderFootingVerifier {
         precondition(empty.conclusion == .clean && empty.rows.isEmpty)
         for name in ["ledgerpdf-footing-omitted.pdf", "ledgerpdf-footing-corrupt.pdf",
                      "ledgerpdf-footing-conflict.pdf", "ledgerpdf-footing-short-map.pdf",
-                     "ledgerpdf-footing-duplicate-id.pdf", "ledgerpdf-footing-empty-id.pdf"] {
+                     "ledgerpdf-footing-duplicate-id.pdf", "ledgerpdf-footing-empty-id.pdf",
+                     "ledgerpdf-footing-noncanonical.pdf"] {
             let declined = try await open(name).footingExceptions()
             precondition(declined.conclusion == .cannotConfirm && declined.rows.isEmpty, name)
         }
@@ -74,6 +75,18 @@ struct ReaderFootingVerifier {
     static func verifyStrictJSON() throws {
         let text = #"{"a":1.0,"b":"é😀","c":[1e-05,250,-0],"d":{"x":null}}"#
         let document = try StrictJSONParser.parse(Array(text.utf8))
+        // Only the session member must have the writer's compact, sorted,
+        // ASCII-escaped spelling for this reader to hash the original bytes.
+        func native(_ member: String) throws -> Bool {
+            try StrictJSONParser.parse(Array(("{ \"session\" : " + member + " }").utf8)).nativeSessionEncoding
+        }
+        let canonical = try native(#"{"a":"\u00eb","b":[null,1e-05,250.0]}"#)
+        precondition(canonical)
+        for member in [#"{"b":1,"a":2}"#, #"{"a": 0}"#, #"{"a":"ë"}"#, #"{"a":"\u00EB"}"#,
+                       #"{"a":"\u0061"}"#, #"{"a":"\/"}"#, #"{"a":1.00}"#, #"{"a":-0}"#] {
+            let accepted = try native(member)
+            precondition(!accepted, "Accepted a non-native spelling in the hashed session")
+        }
         let object = document.root.objectValue!
         precondition(object.value("b")?.stringValue == "\u{e9}\u{1F600}")
         precondition(object.value("c")?.arrayValue?.count == 3)

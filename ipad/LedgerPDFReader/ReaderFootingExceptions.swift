@@ -433,6 +433,9 @@ enum ReaderFootingReader {
         // The writer hashes Python's compact, sorted, ASCII-escaped session. It
         // embeds those same bytes, so the exact member bytes are hashed; a native
         // re-serialization would change float and Unicode spellings.
+        guard document.nativeSessionEncoding else {
+            return .invalid("its session is not in the writer's supported checksum encoding")
+        }
         let digest = raw[range].withUnsafeBytes { SHA256.hash(data: $0) }
             .map { String(format: "%02x", $0) }.joined()
         guard digest == recordedHash else { return .invalid("its checksum does not match") }

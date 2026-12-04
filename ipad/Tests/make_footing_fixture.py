@@ -46,6 +46,7 @@ FILENAMES = {
     "short-map": "ledgerpdf-footing-short-map.pdf",
     "duplicate-id": "ledgerpdf-footing-duplicate-id.pdf",
     "empty-id": "ledgerpdf-footing-empty-id.pdf",
+    "noncanonical": "ledgerpdf-footing-noncanonical.pdf",
     "ordinary": "ledgerpdf-footing-ordinary.pdf",
 }
 
@@ -62,6 +63,7 @@ CARRIER_PLAN = {
     "short-map": ("valid", "valid"),
     "duplicate-id": ("valid", "valid"),
     "empty-id": ("valid", "valid"),
+    "noncanonical": ("noncanonical", "noncanonical"),
     "ordinary": ("absent", "absent"),
 }
 
@@ -134,7 +136,7 @@ def build_session(variant: str = "valid") -> dict | None:
         session["pages"][1]["id"] = session["pages"][0]["id"]
     elif variant == "empty-id":
         session["pages"][0]["id"] = ""
-    if variant in ("empty", "short-map", "duplicate-id", "empty-id"):
+    if variant in ("empty", "short-map", "duplicate-id", "empty-id", "noncanonical"):
         session["footingExceptions"] = []
     elif variant != "omitted":
         session["footingExceptions"] = _findings(TARGET_DETAIL)
@@ -194,6 +196,13 @@ def _bad_hash(data: bytes) -> bytes:
     return json.dumps(envelope, separators=(",", ":"), sort_keys=True).encode("utf-8")
 
 
+def _noncanonical_checksum(data: bytes) -> bytes:
+    envelope = json.loads(data)
+    spaced_session = json.dumps(envelope["session"], sort_keys=True).encode()
+    envelope["payload_sha256"] = hashlib.sha256(spaced_session).hexdigest()
+    return json.dumps(envelope, sort_keys=True).encode()
+
+
 def make(directory: Path) -> dict[str, Path]:
     """Write every variant into `directory`. Needs pikepdf and the engine."""
     import pikepdf
@@ -241,7 +250,7 @@ def make(directory: Path) -> dict[str, Path]:
                 good = session_store._envelope_bytes(session, pdf)
                 other = session_store._envelope_bytes(build_other_session(), pdf)
                 data = {"valid": good, "truncated": _truncated(good), "bad_hash": _bad_hash(good),
-                        "other_session": other}
+                        "other_session": other, "noncanonical": _noncanonical_checksum(good)}
                 anchor(pdf, data[document_kind], pdf.Root, named=True)
                 anchor(pdf, data[page_kind], pdf.pages[0].obj, named=False)
         if variant == "geometry":
