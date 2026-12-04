@@ -52,7 +52,7 @@ class LiveTargetTests(unittest.TestCase):
 
     def test_reviewed_page_retains_the_250_dollar_finding_after_follow_up(self):
         session = _session()
-        self.assertEqual(session["statuses"][fixture.TARGET_ID], "Reviewed")
+        self.assertEqual(session["statuses"][fixture.TARGET_ID]["status"], "reviewed")
         finding = _finding(session, fixture.TARGET_FINDING_ID)
         self.assertEqual(finding["page"], fixture.TARGET_ID)
         self.assertNotIn("removedPage", finding)

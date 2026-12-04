@@ -43,6 +43,9 @@ FILENAMES = {
     "fallback": "ledgerpdf-footing-fallback.pdf",
     "conflict": "ledgerpdf-footing-conflict.pdf",
     "geometry": "ledgerpdf-footing-geometry.pdf",
+    "short-map": "ledgerpdf-footing-short-map.pdf",
+    "duplicate-id": "ledgerpdf-footing-duplicate-id.pdf",
+    "empty-id": "ledgerpdf-footing-empty-id.pdf",
     "ordinary": "ledgerpdf-footing-ordinary.pdf",
 }
 
@@ -56,6 +59,9 @@ CARRIER_PLAN = {
     "fallback": ("truncated", "valid"),
     "conflict": ("valid", "other_session"),
     "geometry": ("valid", "valid"),
+    "short-map": ("valid", "valid"),
+    "duplicate-id": ("valid", "valid"),
+    "empty-id": ("valid", "valid"),
     "ordinary": ("absent", "absent"),
 }
 
@@ -120,9 +126,15 @@ def build_session(variant: str = "valid") -> dict | None:
         "sources": [{"id": "src_1", "path": "synthetic-source.pdf", "name": "synthetic-source.pdf",
                      "nPages": 4, "kind": "pdf", "outline": []}],
         "pages": _pages(),
-        "statuses": {TARGET_ID: "Reviewed"},
+        "statuses": {TARGET_ID: {"status": "reviewed", "by": "ZR", "at": "2026-03-03T09:00:00.000Z"}},
     }
-    if variant == "empty":
+    if variant == "short-map":
+        session["pages"].pop()
+    elif variant == "duplicate-id":
+        session["pages"][1]["id"] = session["pages"][0]["id"]
+    elif variant == "empty-id":
+        session["pages"][0]["id"] = ""
+    if variant in ("empty", "short-map", "duplicate-id", "empty-id"):
         session["footingExceptions"] = []
     elif variant != "omitted":
         session["footingExceptions"] = _findings(TARGET_DETAIL)

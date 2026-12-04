@@ -55,7 +55,8 @@ struct ReaderFootingVerifier {
         let empty = try await open("ledgerpdf-footing-empty.pdf").footingExceptions()
         precondition(empty.conclusion == .clean && empty.rows.isEmpty)
         for name in ["ledgerpdf-footing-omitted.pdf", "ledgerpdf-footing-corrupt.pdf",
-                     "ledgerpdf-footing-conflict.pdf"] {
+                     "ledgerpdf-footing-conflict.pdf", "ledgerpdf-footing-short-map.pdf",
+                     "ledgerpdf-footing-duplicate-id.pdf", "ledgerpdf-footing-empty-id.pdf"] {
             let declined = try await open(name).footingExceptions()
             precondition(declined.conclusion == .cannotConfirm && declined.rows.isEmpty, name)
         }

@@ -74,8 +74,9 @@ damaged. It says "Cannot confirm" and never reports a clean state when the
 session is absent, unreadable, unsupported, omits the register, has two copies
 that disagree, or has damaged entries. If the page layout changed since saving,
 the findings stay listed and jumps are turned off. Only binders written in
-session formats 8 to 13 are eligible, with at most 16 MiB per saved session,
-10,000 pages and 2,000 findings. Ordinary PDFs open exactly as before.
+session formats 8 to 13 are eligible. The iPad reads uncompressed attachments
+up to 16 MiB and single Flate attachments up to 120 KiB compressed and 16 MiB
+decoded. The panel checks up to 10,000 pages and displays up to 2,000 findings.
 
 The synthetic binders come from the real engine writer:
 `engine/.venv/bin/python ipad/Tests/make_footing_fixture.py <dir>` writes the

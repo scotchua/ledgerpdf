@@ -46,7 +46,7 @@ struct ReaderFootingRow: Equatable, Identifiable, Sendable {
     let followUps: [ReaderFootingFollowUp]
     let location: ReaderFootingLocation
     let navigable: Bool
-    var id: String { key }
+    var id: Int { ordinal }
 }
 
 /// A read-only view of the footing register saved in a LedgerPDF binder. It is
@@ -91,8 +91,10 @@ final class ReaderFootingReport: @unchecked Sendable {
 enum ReaderFootingReader {
     static let carrierName = "workpaper.session.json"
     static let maximumCarrierBytes = 16 * 1024 * 1024
-    /// Used only when the stream does not declare its decoded size.
-    static let maximumUndeclaredRawBytes = 1024 * 1024
+    // CoreGraphics allocates the decoded stream before returning it. A single
+    // DEFLATE stream can expand roughly 1,032-fold. Keep that temporary
+    // allocation below 128 MiB even when the PDF's advertised size is wrong.
+    static let maximumFlateBytes = 120 * 1024
     static let maximumPages = 10_000
     static let maximumFindings = 2_000
     static let maximumFollowUps = 500
@@ -132,16 +134,14 @@ enum ReaderFootingReader {
     }
 
     fileprivate struct SavedSession {
-        let formatVersion: Int
         let pageIDs: [String]
         let registerPresent: Bool
         let findings: [SavedFinding]
         let unreadable: Int
         let truncated: Bool
         let geometryMatches: Bool
-        /// Length-prefixed UTF-8 of everything that matters, so two copies are
-        /// "the same" only when their strings are byte-identical.
-        let signature: [UInt8]
+        let payloadHash: String
+        let recordedGeometry: String
     }
 
     static func read(snapshot: Data, sourceSHA256: String) throws -> ReaderFootingReport {
@@ -294,8 +294,8 @@ enum ReaderFootingReader {
         return embeddedBytes(spec)
     }
 
-    /// Decode the named /EF /F stream (CoreGraphics applies Flate and other
-    /// declared filters). The declared decoded size gates the decode.
+    /// The native writer emits plain or single Flate streams. Validate the
+    /// encoded length and filter before asking CoreGraphics to allocate.
     private static func embeddedBytes(_ spec: CGPDFDictionaryRef) -> Carrier {
         var files: CGPDFDictionaryRef?
         var stream: CGPDFStreamRef?
@@ -309,13 +309,20 @@ enum ReaderFootingReader {
         if CGPDFDictionaryGetDictionary(dictionary, "Params", &params), let params {
             _ = CGPDFDictionaryGetInteger(params, "Size", &declared)
         }
-        if declared >= 0 {
-            guard declared <= maximumCarrierBytes else { return .unreadable("it is larger than the reader verifies") }
-        } else {
-            var raw: CGPDFInteger = -1
-            guard CGPDFDictionaryGetInteger(dictionary, "Length", &raw), raw >= 0,
-                  raw <= maximumUndeclaredRawBytes else {
-                return .unreadable("its size is not declared")
+        var encoded: CGPDFInteger = -1
+        guard CGPDFDictionaryGetInteger(dictionary, "Length", &encoded), encoded >= 0,
+              encoded <= maximumCarrierBytes, declared <= maximumCarrierBytes else {
+            return .unreadable("its size exceeds the reader's limit or is unavailable")
+        }
+        var filter: CGPDFObjectRef?
+        if CGPDFDictionaryGetObject(dictionary, "Filter", &filter) {
+            var parameters: CGPDFObjectRef?
+            guard LocalPDF.name(dictionary, "Filter") == "FlateDecode",
+                  !CGPDFDictionaryGetObject(dictionary, "DecodeParms", &parameters) else {
+                return .unreadable("its compression format is unsupported")
+            }
+            guard encoded <= maximumFlateBytes else {
+                return .unreadable("its compressed attachment exceeds the iPad verification limit")
             }
         }
         var format = CGPDFDataFormat.raw
@@ -324,6 +331,7 @@ enum ReaderFootingReader {
         }
         let data = copy as Data
         guard data.count <= maximumCarrierBytes else { return .unreadable("it is larger than the reader verifies") }
+        guard declared < 0 || declared == data.count else { return .unreadable("its declared size does not match") }
         return .bytes([UInt8](data))
     }
 
@@ -346,7 +354,7 @@ enum ReaderFootingReader {
         var array: CGPDFArrayRef?
         guard CGPDFDictionaryGetArray(dictionary, key, &array), let array else { return nil }
         let count = CGPDFArrayGetCount(array)
-        guard count <= 16 else { return nil }
+        guard count == 4 else { return nil }
         var spelled: [String] = []
         for offset in 0..<count {
             var number: CGPDFReal = 0
@@ -371,7 +379,7 @@ enum ReaderFootingReader {
             if CGPDFDictionaryGetObject(dictionary, "Rotate", &rotateObject), rotateObject != nil {
                 var value: CGPDFInteger = 0
                 guard CGPDFDictionaryGetInteger(dictionary, "Rotate", &value),
-                      abs(value) < 1_000_000_000 else { return nil }
+                      (-999_999_999...999_999_999).contains(value) else { return nil }
                 rotation = ((Int(value) % 360) + 360) % 360
             }
             let line = "{\"crop\":[\(crop.joined(separator: ","))],\"i\":\(index)," +
@@ -441,7 +449,7 @@ enum ReaderFootingReader {
         }
         var pageIDs: [String] = []
         for page in pages {
-            guard let id = page.objectValue?.value("id")?.stringValue else {
+            guard let id = page.objectValue?.value("id")?.stringValue, !id.isEmpty else {
                 return .invalid("a saved page has no stable ID")
             }
             pageIDs.append(id)
@@ -464,51 +472,11 @@ enum ReaderFootingReader {
             }
         }
         let geometryMatches = actualGeometry != nil && recordedGeometry == actualGeometry &&
-            pages.count <= pageCount
-        var signature = Signature()
-        signature.add(Int(version))
-        signature.add(registerPresent ? 1 : 0)
-        signature.add(geometryMatches ? 1 : 0)
-        signature.add(unreadable)
-        signature.add(truncated ? 1 : 0)
-        signature.add(pageIDs.count)
-        pageIDs.forEach { signature.add($0) }
-        signature.add(findings.count)
-        for finding in findings {
-            signature.add(finding.id)
-            signature.add(finding.page)
-            signature.add(finding.removed.map { String($0.pageNumber) } ?? "-")
-            signature.add(finding.removed?.label ?? "-")
-            signature.add(finding.detail)
-            signature.add(finding.author ?? "-")
-            signature.add(finding.actor)
-            signature.add(finding.run ?? "-")
-            signature.add(finding.created)
-            signature.add(finding.followUps.count)
-            for followUp in finding.followUps {
-                signature.add(followUp.actor)
-                signature.add(followUp.run ?? "-")
-                signature.add(followUp.reason)
-                signature.add(followUp.by)
-                signature.add(followUp.at)
-            }
-        }
+            pages.count == pageCount
         return .valid(SavedSession(
-            formatVersion: Int(version), pageIDs: pageIDs, registerPresent: registerPresent,
+            pageIDs: pageIDs, registerPresent: registerPresent,
             findings: findings, unreadable: unreadable, truncated: truncated,
-            geometryMatches: geometryMatches, signature: signature.bytes))
-    }
-
-    private struct Signature {
-        var bytes: [UInt8] = []
-        mutating func add(_ value: String) {
-            add(value.utf8.count)
-            bytes.append(contentsOf: value.utf8)
-        }
-        mutating func add(_ value: Int) {
-            var copy = Int64(value)
-            withUnsafeBytes(of: &copy) { bytes.append(contentsOf: $0) }
-        }
+            geometryMatches: geometryMatches, payloadHash: recordedHash, recordedGeometry: recordedGeometry))
     }
 
     /// The removal snapshot is only meaningful from the detached-finding format.
@@ -626,9 +594,10 @@ enum ReaderFootingReader {
         guard let session = valid.first else {
             return report(.cannotConfirm, "Cannot confirm footing status.", failures)
         }
-        if valid.count == 2 && valid[0].signature != valid[1].signature {
+        if valid.count == 2 && (valid[0].payloadHash != valid[1].payloadHash ||
+                                valid[0].recordedGeometry != valid[1].recordedGeometry) {
             return report(.cannotConfirm, "Cannot confirm footing status.", [
-                "The two saved copies of the session disagree about the findings or the page map.",
+                "The two saved copies of the session disagree.",
                 "No jump or clean conclusion is offered."
             ])
         }
@@ -694,7 +663,7 @@ enum ReaderFootingReader {
                           ["This session has no footing register, so absence of findings is not evidence." ] + notices)
         }
         if rows.isEmpty {
-            if session.unreadable > 0 || session.truncated || !session.geometryMatches || !failures.isEmpty {
+            if session.unreadable > 0 || session.truncated || !mappingTrusted || !failures.isEmpty {
                 return report(.cannotConfirm, "Cannot confirm footing status.", notices)
             }
             return report(.clean, "No saved footing exceptions in this binder's verified register.", notices)

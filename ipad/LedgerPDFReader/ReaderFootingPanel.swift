@@ -123,6 +123,7 @@ struct ReaderFootingPanel: View {
     private func title(_ row: ReaderFootingRow) -> String {
         switch row.location {
         case .live(let index):
+            guard row.navigable else { return "Saved page \(index + 1) · location unverified" }
             let label = document.page(at: index)?.label ?? ""
             return "Physical page \(index + 1) of \(document.pageCount), label \(ReaderPageLabel.display(label))"
         case .removed(let number, let label):
@@ -163,7 +164,7 @@ struct ReaderFootingPanel: View {
                     Image(systemName: "arrow.turn.down.right").accessibilityHidden(true)
                 }
             }
-            Text(verbatim: detail).font(.subheadline).lineLimit(8)
+            Text(verbatim: detail).font(.subheadline)
             Text(verbatim: progress).font(.subheadline).foregroundStyle(.secondary)
             Text(verbatim: note).font(.footnote).foregroundStyle(.secondary)
         }
