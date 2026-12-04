@@ -9,7 +9,10 @@ import {
   parseRecipientPagePreviewRequest
 } from '../src/shared/recipient-page-preview-desktop'
 import { previewRecipientPage, registerRecipientPagePreviewIpc } from '../src/main/recipient-page-preview'
-import { createRecipientPreviewController } from '../src/renderer/src/recipient-preview'
+import { readFileSync } from 'node:fs'
+import { createRecipientPreviewController, firstIndexPageAvailable } from '../src/renderer/src/recipient-preview'
+import { dialogKeyHandler, focusReturnTarget, tabStopsWithin } from '../src/renderer/src/dialog-focus'
+import { SaveMenu } from '../src/renderer/src/components/SaveMenu'
 import { addMark, addTape, newSession, toExportSpec, toRecipientPreviewBinder } from '../src/renderer/src/session'
 import { followUpFootingException, recordFootingException } from '../src/renderer/src/footing-exceptions'
 import { reviewSnapshot } from '../src/renderer/src/review'
@@ -437,5 +440,154 @@ assert.ok(withPreview.includes('Continue to save') || withPreview.includes('Send
 assert.ok(!withPreview.includes('<img') && !withPreview.includes('Go to page'), 'no picture or page controls before a request')
 assert.equal(built, 0, 'rendering the dialog never builds the outgoing spec')
 assert.ok(without.includes(`${exception.id}: Difference`), 'the existing preflight is unchanged')
+assert.ok(without.includes('role="dialog"') && without.includes('aria-modal="true"'), 'still a modal dialog')
+assert.match(without, /<section[^>]*class="preflight"[^>]*tabindex="-1"/, 'the dialog itself can hold focus')
+assert.match(without, /<h2 tabindex="-1">/, 'the heading can take focus on entry')
+assert.ok(renderToStaticMarkup(createElement(SaveMenu, { onSave() {}, onSendOut() {}, disabled: false, saveHint: '', sendHint: '' }))
+  .includes('data-send-out-trigger'), 'the menu caret names itself as the send-out affordance')
+assert.match(readFileSync(new URL('../src/renderer/src/App.tsx', import.meta.url), 'utf8'),
+  /<button type="button" data-send-out-trigger="" aria-expanded=\{touchToolsOpen\}/,
+  'the compact layout names its visible send-out affordance')
+
+// ------------------------------------------------------- first index page
+{
+  const FIRST = 3
+  assert.equal(firstIndexPageAvailable({ status: 'idle' }, FIRST), true)
+  assert.equal(firstIndexPageAvailable({ status: 'loading', page: 1 }, FIRST), false, 'not while a request runs')
+  assert.equal(firstIndexPageAvailable({ status: 'ready', page: 1, preview: result() }, FIRST), true)
+  assert.equal(firstIndexPageAvailable({ status: 'ready', page: FIRST, preview: result({ page: FIRST }) }, FIRST), false,
+    'not when its picture is already shown')
+  assert.equal(firstIndexPageAvailable({ status: 'failed', page: FIRST, message: 'x' }, FIRST), true,
+    'a failed request for that page can be retried')
+  assert.equal(firstIndexPageAvailable({ status: 'ready', page: 1, preview: result() }, null), false, 'no index, no control')
+  // The guarded click: the engine is only asked when the control is available.
+  const requests = []
+  const controller = createRecipientPreviewController(sourceFor(), async (request) => {
+    requests.push(request.page); return replyFor(request.page)
+  })
+  const click = () => { if (firstIndexPageAvailable(controller.getState(), FIRST)) controller.show(FIRST) }
+  click(); await settle(); click(); click(); await settle()
+  assert.deepEqual(requests, [FIRST], 'clicking while already on the first index page does not rebuild the copy')
+  controller.show(1); await settle(); click(); await settle()
+  assert.deepEqual(requests, [FIRST, 1, FIRST], 'it works again from another page')
+  let fail = true
+  const flaky = createRecipientPreviewController(sourceFor(), async (request) => {
+    requests.push(`flaky ${request.page}`)
+    return fail ? { ok: false, code: 'busy' } : replyFor(request.page)
+  })
+  const flakyClick = () => { if (firstIndexPageAvailable(flaky.getState(), FIRST)) flaky.show(FIRST) }
+  flakyClick(); await settle()
+  assert.equal(flaky.getState().status, 'failed')
+  fail = false; flakyClick(); await settle()
+  assert.equal(flaky.getState().status, 'ready', 'a failed first index page request can be retried')
+}
+
+// ------------------------------------------------------- dialog keyboard
+{
+  let focused = null
+  const element = (name, over = {}) => ({
+    name, tabIndex: 0, disabled: false, hidden: false, inert: false,
+    matches(selector) { return selector === ':disabled' && this.disabled },
+    closest() { return this.inert || this.hidden ? {} : null },
+    getClientRects() { return this.hidden ? [] : [{}] },
+    focus() { focused = this },
+    ...over
+  })
+  const heading = element('heading', { tabIndex: -1 })
+  const preview = element('preview')
+  const viewer = element('viewer')
+  const nextPage = element('next', { hidden: true })
+  const cancel = element('cancel')
+  const review = element('review')
+  const parts = [heading, preview, nextPage, viewer, cancel, review]
+  const root = { querySelectorAll: () => parts, focus() { focused = root } }
+  const stops = () => tabStopsWithin(root).map((item) => item.name)
+  assert.deepEqual(stops(), ['preview', 'viewer', 'cancel', 'review'],
+    'only enabled, rendered, tabbable controls, including the scrollable preview')
+  nextPage.hidden = false
+  assert.deepEqual(stops(), ['preview', 'next', 'viewer', 'cancel', 'review'], 'a control that appears joins the cycle')
+  review.disabled = true
+  assert.deepEqual(stops(), ['preview', 'next', 'viewer', 'cancel'], 'a control that is disabled leaves it')
+  review.disabled = false
+
+  let closed = 0
+  const press = (key, active, over = {}) => {
+    const event = { key, shiftKey: false, ctrlKey: false, metaKey: false, altKey: false, isComposing: false, ...over,
+      prevented: false, stopped: false,
+      preventDefault() { this.prevented = true }, stopPropagation() { this.stopped = true } }
+    focused = null
+    dialogKeyHandler({ root, active: () => active, onEscape: () => { closed++ } })(event)
+    return { event, focused }
+  }
+  let outcome = press('Tab', review)
+  assert.ok(outcome.event.prevented && outcome.focused === preview, 'Tab on the last button wraps to the first control')
+  outcome = press('Tab', preview, { shiftKey: true })
+  assert.ok(outcome.event.prevented && outcome.focused === review, 'Shift+Tab on the first control wraps to the last')
+  outcome = press('Tab', viewer)
+  assert.ok(!outcome.event.prevented && outcome.focused === null, 'Tab inside the cycle is left to the browser')
+  assert.ok(outcome.event.stopped, 'and never reaches the page behind')
+  outcome = press('Tab', heading)
+  assert.ok(outcome.event.prevented && outcome.focused === preview, 'Tab from the heading enters at the first control')
+  outcome = press('Tab', heading, { shiftKey: true })
+  assert.ok(outcome.event.prevented && outcome.focused === review, 'Shift+Tab from the heading enters at the last control')
+  outcome = press('Tab', { name: 'body' })
+  assert.ok(outcome.focused === preview, 'focus lost to the page comes back into the dialog')
+  outcome = press('Tab', { name: 'toolbar button' }, { shiftKey: true })
+  assert.ok(outcome.focused === review, 'focus outside the dialog comes back in from the end')
+  review.disabled = true
+  outcome = press('Tab', cancel)
+  assert.ok(outcome.focused === preview, 'the last enabled control is the end of the cycle')
+  review.disabled = false
+  outcome = press('Tab', review, { ctrlKey: true })
+  assert.ok(!outcome.event.prevented && outcome.event.stopped, 'a modified Tab is not ours to move')
+
+  assert.equal(closed, 0)
+  outcome = press('Escape', viewer)
+  assert.equal(closed, 1, 'Escape dismisses from the preview')
+  assert.ok(outcome.event.prevented && outcome.event.stopped)
+  press('Escape', cancel); press('Escape', { name: 'body' })
+  assert.equal(closed, 3, 'and from a button or with focus on the page')
+  press('Escape', viewer, { isComposing: true })
+  assert.equal(closed, 3, 'Escape that ends text composition does not dismiss')
+
+  for (const [key, over] of [['t', {}], ['x', {}], ['Delete', {}], ['Backspace', {}], ['ArrowRight', {}], ['[', {}],
+    ['z', { metaKey: true }], ['s', { metaKey: true }], ['e', { ctrlKey: true }], ['f', { metaKey: true }]]) {
+    outcome = press(key, preview, over)
+    assert.ok(outcome.event.stopped, `${over.metaKey || over.ctrlKey ? 'modified ' : ''}${key} cannot reach the binder shortcuts`)
+    assert.ok(!outcome.event.prevented, `${key} keeps its native action in fields and buttons`)
+  }
+  assert.equal(closed, 3)
+  const emptyRoot = { querySelectorAll: () => [], focus() { focused = emptyRoot } }
+  focused = null
+  dialogKeyHandler({ root: emptyRoot, active: () => null, onEscape() {} })(
+    { key: 'Tab', shiftKey: false, ctrlKey: false, metaKey: false, altKey: false, isComposing: false,
+      preventDefault() {}, stopPropagation() {} })
+  assert.equal(focused, emptyRoot, 'with nothing to tab to, focus stays on the dialog')
+}
+
+// ------------------------------------------------------- returning focus
+{
+  const control = (name, over = {}) => ({
+    name, tabIndex: 0, isConnected: true, disabled: false, visible: true,
+    matches(selector) { return selector === ':disabled' && this.disabled },
+    closest() { return null },
+    getClientRects() { return this.visible ? [{}] : [] },
+    ...over
+  })
+  const caret = control('caret')
+  const tools = control('tools')
+  const gone = control('menu item', { isConnected: false })
+  const body = control('body')
+  const isBody = (item) => item === body
+  assert.equal(focusReturnTarget(caret, [tools]), caret, 'the opener, when it can take focus')
+  assert.equal(focusReturnTarget(gone, [caret, tools]), caret, 'an unmounted menu item gives way to the visible affordance')
+  assert.equal(focusReturnTarget(null, [caret, tools]), caret, 'no opener at all')
+  assert.equal(focusReturnTarget(body, [caret, tools], isBody), caret, 'the page body is not an opener')
+  caret.visible = false
+  assert.equal(focusReturnTarget(gone, [caret, tools]), tools, 'compact layout: the hidden toolbar caret is skipped')
+  assert.equal(focusReturnTarget(caret, [caret, tools]), tools, 'an opener that is no longer visible is skipped')
+  tools.disabled = true
+  assert.equal(focusReturnTarget(gone, [caret, tools]), null, 'nothing visible and enabled means nothing is focused')
+}
 
 console.log('recipient page preview checks passed')

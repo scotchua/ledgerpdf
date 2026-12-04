@@ -3232,6 +3232,9 @@ export default function App(): React.JSX.Element {
     const onKey = (e: KeyboardEvent): void => {
       if (registerSnapshot) return
       if (editCopyOpen || compareOpen || accessibilityOpen || documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen) return
+      // The send-out dialog owns the keyboard (Tab, Escape and every other key),
+      // so no binder shortcut or typed letter acts through it, whatever has focus.
+      if (sendPreflightOpen) return
       const shortcut = e.metaKey || e.ctrlKey
       if (shortcut && e.shiftKey && e.key.toLowerCase() === 'u') {
         if (initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
@@ -3278,10 +3281,9 @@ export default function App(): React.JSX.Element {
       // answering the question — and a stray letter that silently rearms a tool
       // while a dialog is open is how a preparer ends up placing the wrong mark.
       if (initialsPrompt) return
-      if (e.key === 'Escape' && !shortcut && (reviewOpen || sendPreflightOpen)) {
+      if (e.key === 'Escape' && !shortcut && reviewOpen) {
         e.preventDefault()
-        if (reviewOpen) setReviewOpen(false)
-        else { setSendPreflightOpen(false); setSendAnywayArmed(false) }
+        setReviewOpen(false)
         return
       }
       if (findOpen && !reviewOpen && !sendPreflightOpen && !agentPanelOpen && e.key === 'Escape') {
@@ -3342,11 +3344,6 @@ export default function App(): React.JSX.Element {
       // and OS's modifier shortcuts.
       if (!mod && !e.repeat) {
         if (e.key === 'Escape') {
-          if (sendPreflightOpen) {
-            setSendPreflightOpen(false)
-            setSendAnywayArmed(false)
-            return
-          }
           if (reviewOpen) {
             setReviewOpen(false)
             return
@@ -3830,7 +3827,7 @@ export default function App(): React.JSX.Element {
       )}
 
       {pages.length > 0 && <nav className="touch-review-nav" aria-label="Touch review navigation">
-        <button type="button" aria-expanded={touchToolsOpen} onClick={() => setTouchToolsOpen((open) => !open)}>Tools</button>
+        <button type="button" data-send-out-trigger="" aria-expanded={touchToolsOpen} onClick={() => setTouchToolsOpen((open) => !open)}>Tools</button>
         <button type="button" aria-expanded={touchOutlineOpen} aria-controls="binder-outline"
           onClick={() => { setTouchPagesOpen(false); setTouchOutlineOpen((open) => !open) }}>Outline</button>
         <button type="button" aria-expanded={touchPagesOpen} onClick={() => {

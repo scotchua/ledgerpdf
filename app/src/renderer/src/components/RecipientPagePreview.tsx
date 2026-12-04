@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { RecipientPagePreviewReply, RecipientPagePreviewRequest } from '../../../shared/recipient-page-preview-desktop'
 import {
   createRecipientPreviewController,
+  firstIndexPageAvailable,
   recipientPreviewPageCount,
   type RecipientPreviewSource,
   type RecipientPreviewState
@@ -49,11 +50,25 @@ export function RecipientPagePreview({ source, load = defaultLoad }: {
     if (state.status !== 'idle') setDraft(String(state.page))
   }, [state])
 
+  // A changed choice (page count, options, index) discards the picture and its
+  // page controls. If focus was inside them, return it to the button that starts
+  // a preview rather than letting it fall to the page. Focus elsewhere is left alone.
+  const startButton = useRef<HTMLButtonElement>(null)
+  const hadPreview = useRef(false)
+  useEffect(() => {
+    if (state.status !== 'idle') { hadPreview.current = true; return }
+    if (!hadPreview.current) return
+    hadPreview.current = false
+    const active = document.activeElement
+    if (!active || active === document.body) startButton.current?.focus()
+  }, [state.status])
+
   const busy = state.status === 'loading'
   const shown = state.status === 'idle' ? null : state.page
   const target = Number(draft)
   const draftValid = draft.trim() !== '' && Number.isInteger(target) && target >= 1 && target <= total
   const firstIndexPage = source.indexPages > 0 ? source.binderPages + 1 : null
+  const firstIndexAvailable = firstIndexPageAvailable(state, firstIndexPage)
   const pngUrl = state.status === 'ready' ? `data:image/png;base64,${state.preview.png_base64}` : null
 
   return (
@@ -63,7 +78,7 @@ export function RecipientPagePreview({ source, load = defaultLoad }: {
         See one page as the recipient copy will print it, with marks printed on permanently.
         Nothing is saved, and you can send the copy without viewing a page.
       </p>
-      <button type="button" aria-disabled={busy} onClick={() => controller.showCurrent()}>
+      <button type="button" ref={startButton} aria-disabled={busy} onClick={() => controller.showCurrent()}>
         {busy ? 'Preparing page…' : shown === null ? 'Preview current page' : 'Preview current page again'}
       </button>
 
@@ -76,8 +91,8 @@ export function RecipientPagePreview({ source, load = defaultLoad }: {
             Next page
           </button>
           {firstIndexPage !== null && (
-            <button type="button" aria-disabled={busy || shown === firstIndexPage}
-              onClick={() => controller.show(firstIndexPage)}>
+            <button type="button" aria-disabled={!firstIndexAvailable}
+              onClick={() => { if (firstIndexAvailable) controller.show(firstIndexPage) }}>
               First index page
             </button>
           )}

@@ -35,6 +35,7 @@ export function SaveMenu({
 }): React.JSX.Element {
   const [open, setOpen] = useState(false)
   const wrap = useRef<HTMLDivElement>(null)
+  const caret = useRef<HTMLButtonElement>(null)
 
   useEffect(() => {
     if (!open) return
@@ -61,6 +62,8 @@ export function SaveMenu({
         Save
       </button>
       <button
+        ref={caret}
+        data-send-out-trigger=""
         className={`primary sm-caret${open ? ' on' : ''}`}
         onClick={() => setOpen((v) => !v)}
         disabled={disabled}
@@ -77,6 +80,9 @@ export function SaveMenu({
             className="sm-item"
             onClick={() => {
               setOpen(false)
+              // This item unmounts as the menu closes. Park focus on the caret
+              // that opened it so the dialog it starts can return there.
+              caret.current?.focus()
               onSendOut()
             }}
             title={sendHint}

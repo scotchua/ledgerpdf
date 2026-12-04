@@ -3289,6 +3289,8 @@ button.review-page-link {
   overflow: hidden;
 }
 
+.preflight:focus { outline: none; }
+
 .preflight-head {
   display: flex;
   align-items: flex-start;

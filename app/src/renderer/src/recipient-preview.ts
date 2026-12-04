@@ -49,6 +49,18 @@ export function recipientPreviewPageCount(source: RecipientPreviewSource): numbe
 }
 
 /**
+ * Whether the First index page control has anything to do.
+ *
+ * Not while a request runs, and not while that page's picture is already shown,
+ * since either would only make the engine rebuild the same copy. A request for
+ * that page that failed leaves it available, so the failure can be retried.
+ */
+export function firstIndexPageAvailable(state: RecipientPreviewState, firstIndexPage: number | null): boolean {
+  if (firstIndexPage === null || state.status === 'loading') return false
+  return !(state.status === 'ready' && state.page === firstIndexPage)
+}
+
+/**
  * One request at a time, nothing automatic.
  *
  * Every page costs the engine a full rebuild of the copy, so a page is fetched
