@@ -3963,12 +3963,34 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   .app:has(.keypad) .body { padding-right: min(400px, 40vw); }
   .kp-title { min-height: 48px; cursor: default; }
   .keypad.is-footed .kp-details-toggle { display: inline-block; }
+  /* The keypad is the one scroller. The evidence list keeps its natural
+     height (never squeezed under the controls below it), so every row stays
+     reachable with ordinary finger scrolling and no nested scroll trap. The
+     title and the memory controls stay pinned so the list and M+ are always
+     in view together. */
+  .keypad {
+    overscroll-behavior: contain;
+    touch-action: pan-y;
+    -webkit-overflow-scrolling: touch;
+  }
+  .keypad.is-footed .kp-title {
+    position: sticky;
+    top: 0;
+    z-index: 3;
+  }
+  .keypad.is-footed .kp-memory {
+    position: sticky;
+    bottom: 0;
+    z-index: 2;
+    background: var(--surface);
+    box-shadow: 0 -1px 0 var(--border);
+  }
   .keypad.is-footed .kp-review-list {
     display: flex;
     flex-direction: column;
-    flex: 1 1 auto;
+    flex: none;
     min-height: 0;
-    overflow-y: auto;
+    overflow: visible;
     border-bottom: 1px solid var(--border);
   }
   .kp-review-source {
@@ -4074,6 +4096,12 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   .app:has(.keypad.is-footed) .body { padding-bottom: 45dvh; }
   .keypad .kp-tape { height: 16dvh; max-height: none; }
   .statusbar .counts { display: none; }
+}
+
+/* A short bottom sheet cannot spare a pinned memory bar: let it scroll with
+   the rest of the controls so the evidence rows keep the room. */
+@media (max-width: 820px) and (max-height: 640px), (pointer: coarse) and (orientation: portrait) and (max-height: 640px) {
+  .keypad.is-footed .kp-memory { position: static; box-shadow: none; }
 }
 
 /* PDF utility workspaces stay outside the binder's editing canvas. */

@@ -26,6 +26,10 @@ import { Keypad } from './components/Keypad'
 import { TapeGrandTotal } from './components/TapeGrandTotal'
 import { addCalculatorMemory, clearCalculatorMemory, recallCalculatorMemory,
   subtractCalculatorMemory, type CalculatorMemorySource } from './calculator-memory'
+import {
+  beginGesture, finishGesture, isLive, stepGesture,
+  type HistoryStacks, type HistoryTransition, type TapeGesture
+} from './tape-history'
 import { FIND_TAPE_LINE_LIMIT, sourceWordContext, sourceWordPresent, verifiedFindFigure, type TapeSourceCandidate } from './printed-figures'
 import { keypadButtonKeepsNativeKey, printedOperandMatchesOp, sourceHighlightForPage } from './tape-ui-routing'
 import { StatusMenu } from './components/StatusMenu'
@@ -438,6 +442,8 @@ export default function App(): React.JSX.Element {
   const stamps = session.stamps ?? []
   const past = useRef<Session[]>([])
   const future = useRef<Session[]>([])
+  /** The open tape caption or drag, if any. Every other commit closes it. */
+  const tapeGesture = useRef<TapeGesture | null>(null)
   const lastSaved = useRef(JSON.stringify(newSession()))
   const saving = useRef(false)
 
@@ -504,6 +510,7 @@ export default function App(): React.JSX.Element {
   /** Every mutation goes through here so undo/redo is never bypassed. */
   const apply = useCallback((next: Session, note?: string) => {
     setSession((prev) => {
+      tapeGesture.current = null
       past.current = [...past.current.slice(-49), prev]
       future.current = []
       return next
@@ -527,6 +534,7 @@ export default function App(): React.JSX.Element {
     setSession((prev) => {
       const next = mutate(prev)
       if (next === prev) return prev
+      tapeGesture.current = null
       past.current = [...past.current.slice(-49), prev]
       future.current = []
       return next
@@ -542,12 +550,14 @@ export default function App(): React.JSX.Element {
       const prior = inspectorHistory.current
       const continuing = group !== undefined && prior?.group === group && prior.after === prev
       if (cancel && continuing) {
+        tapeGesture.current = null
         past.current.pop()
         inspectorHistory.current = null
         return prior.before
       }
       const next = mutate(prev)
       if (next === prev) return prev
+      tapeGesture.current = null
       const before = continuing ? prior.before : prev
       if (!continuing) past.current = [...past.current.slice(-49), prev]
       future.current = []
@@ -561,6 +571,7 @@ export default function App(): React.JSX.Element {
     const prev = past.current.pop()
     if (!prev) return setStatus('Nothing to undo.')
     setSession((cur) => {
+      tapeGesture.current = null
       future.current = [...future.current, cur]
       return prev
     })
@@ -571,6 +582,7 @@ export default function App(): React.JSX.Element {
     const next = future.current.pop()
     if (!next) return setStatus('Nothing to redo.')
     setSession((cur) => {
+      tapeGesture.current = null
       past.current = [...past.current, cur]
       return next
     })
@@ -1832,15 +1844,57 @@ export default function App(): React.JSX.Element {
       ? 'Tape matches the stated total.' : 'Tape does not foot. A review exception was recorded.')
   }, [activeTapeId, session, applyWith])
 
-  // Dragging and captioning fire continuously; fold each gesture into the undo
-  // entry that opened it rather than one per pointer event or keystroke.
-  const moveTape = useCallback((id: string, nx: number, ny: number) => {
-    setSession((prev) => updateTape(prev, id, { nx, ny }))
+  // Dragging and captioning change the binder live but share one undo step per
+  // gesture (see tape-history.ts). Each step runs inside the session updater so
+  // it is ordered with every other commit and reads the session React holds.
+  const runTapeGesture = useCallback((
+    step: (gesture: TapeGesture | null, stacks: HistoryStacks, cur: Session) => HistoryTransition
+  ) => {
+    setSession((cur) => {
+      const result = step(tapeGesture.current, { past: past.current, future: future.current }, cur)
+      tapeGesture.current = result.gesture
+      past.current = result.stacks.past
+      future.current = result.stacks.future
+      return result.session
+    })
   }, [])
 
+  const beginTapeMove = useCallback((id: string): symbol => {
+    const token = Symbol('tape-move')
+    runTapeGesture((_gesture, stacks, cur) =>
+      ({ session: cur, stacks, gesture: beginGesture(token, 'move', id, cur) }))
+    return token
+  }, [runTapeGesture])
+
+  const moveTape = useCallback((token: symbol, nx: number, ny: number) => {
+    runTapeGesture((gesture, stacks, cur) => stepGesture(gesture, stacks, cur, token, { kind: 'move', nx, ny }))
+  }, [runTapeGesture])
+
+  const endTapeMove = useCallback((token: symbol, cancel: boolean) => {
+    runTapeGesture((gesture, stacks, cur) => finishGesture(gesture, stacks, cur, token, cancel))
+  }, [runTapeGesture])
+
+  const beginTapeTitle = useCallback((id: string) => {
+    runTapeGesture((_gesture, stacks, cur) =>
+      ({ session: cur, stacks, gesture: beginGesture(Symbol('tape-title'), 'title', id, cur) }))
+  }, [runTapeGesture])
+
   const titleTape = useCallback((id: string, title: string) => {
-    setSession((prev) => updateTape(prev, id, { title }))
-  }, [])
+    runTapeGesture((gesture, stacks, cur) => {
+      // Typing after an undo, or after anything else changed the binder, is a
+      // new edit even though the field never lost focus.
+      const open = gesture?.kind === 'title' && gesture.id === id && isLive(gesture, cur)
+        ? gesture
+        : beginGesture(Symbol('tape-title'), 'title', id, cur)
+      return stepGesture(open, stacks, cur, open.token, { kind: 'title', title })
+    })
+  }, [runTapeGesture])
+
+  const endTapeTitle = useCallback((id: string) => {
+    runTapeGesture((gesture, stacks, cur) => gesture?.kind === 'title' && gesture.id === id
+      ? finishGesture(gesture, stacks, cur, gesture.token, false)
+      : { session: cur, stacks, gesture })
+  }, [runTapeGesture])
 
   const deleteTape = useCallback(
     (id: string) => {
@@ -3946,8 +4000,12 @@ export default function App(): React.JSX.Element {
               tapeBuffer={tapeBuffer}
               tapeOp={tapeOp}
               onTapeKey={tapeKey}
+              onBeginMoveTape={beginTapeMove}
               onMoveTape={moveTape}
+              onEndMoveTape={endTapeMove}
+              onBeginTitleTape={beginTapeTitle}
               onTitleTape={titleTape}
+              onEndTitleTape={endTapeTitle}
               onDeleteTape={deleteTape}
               onJumpTapeSource={jumpTapeSource}
               shapeColor={shapeColor}

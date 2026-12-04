@@ -17,6 +17,9 @@ Versioning once a stable compatibility promise is published.
 
 ### Changed
 
+- Footed calculator tapes on touch and narrow windows keep every evidence row
+  reachable: the keypad is the single scroller, the title and memory controls
+  stay pinned (memory scrolls on short screens), and rows keep 44px targets.
 - Session format v6 preserves filing decisions in handoff version 2, alongside
   section dividers; this build continues to read v1-v5 binders and older handoffs.
   Earlier builds refuse new editable saves.
@@ -42,6 +45,10 @@ Versioning once a stable compatibility promise is published.
 
 ### Fixed
 
+- Calculator tape captions and drags are now undoable. A focused caption edit
+  and a drag each make one undo step while the binder updates live. A tap, an
+  unchanged caption, a drag back to the start, or a cancelled drag adds no step
+  and keeps the undo and redo history intact.
 - Inspector notes, author initials and stamp text now update the binder while
   typing, so changing selection cannot discard an edit. Each focused edit is
   one undo step; Escape cancels it without overwriting a later external update.

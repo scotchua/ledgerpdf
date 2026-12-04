@@ -42,6 +42,113 @@ def tap(page, selector, index=0):
         cdp.detach()
 
 
+SAVED = """() => { const text = document.querySelector('.statusbar .muted')?.textContent || '';
+  return / · saved(?: ·|$)/.test(text) && !text.includes('unsaved'); }"""
+UNSAVED = """() => (document.querySelector('.statusbar .muted')?.textContent || '').includes('unsaved changes')"""
+
+
+def wait_saved(page, binder=None, before=None):
+    # 'unsaved changes' and 'unsaved binder' both contain the word 'saved', so
+    # match the exact saved state, then wait for the file itself to change.
+    page.wait_for_function(SAVED, timeout=30000)
+    if binder is not None:
+        deadline = 150
+        while sha256(binder.read_bytes()).hexdigest() == before and deadline:
+            page.wait_for_timeout(100)
+            deadline -= 1
+        assert sha256(binder.read_bytes()).hexdigest() != before, 'status says saved but the binder was not written'
+
+
+def band(page):
+    """The part of the keypad a finger can actually reach without scrolling."""
+    return page.evaluate('''() => {
+      const pad = document.querySelector('.keypad').getBoundingClientRect();
+      const title = document.querySelector('.kp-title').getBoundingClientRect();
+      const memory = document.querySelector('.kp-memory');
+      const pinned = memory && getComputedStyle(memory).position === 'sticky';
+      return {top: Math.max(pad.top, title.bottom), left: pad.left, right: pad.right,
+        bottom: Math.min(pad.bottom, pinned ? memory.getBoundingClientRect().top : pad.bottom)}; }''')
+
+
+def fully_in_band(page, node):
+    box, view = node.bounding_box(), band(page)
+    return bool(box) and box['y'] >= view['top'] - 1 and box['y'] + box['height'] <= view['bottom'] + 1
+
+
+def touch_scroll(page, cdp, distance):
+    """A real finger swipe on the keypad. Positive distance scrolls back up."""
+    view = band(page)
+    cdp.send('Input.synthesizeScrollGesture', {'x': (view['left'] + view['right']) / 2,
+        'y': (view['top'] + view['bottom']) / 2, 'yDistance': distance,
+        'gestureSourceType': 'touch', 'speed': 700, 'preventFling': True})
+    page.wait_for_timeout(120)
+
+
+def owns_center(node):
+    return node.evaluate('''el => { const r = el.getBoundingClientRect();
+      const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+      return !!hit && el.contains(hit); }''')
+
+
+def assert_february(page):
+    page.locator('.page-slot[data-page-id="pg_6"] .source-highlight').wait_for()
+    page.wait_for_function("() => document.querySelector('.pagenum')?.value === '2'")
+    highlight = page.locator('.page-slot[data-page-id="pg_6"] .source-highlight')
+    assert 'February receipt' in (highlight.get_attribute('data-source-label') or ''), 'source needs the verified row label'
+    assert highlight.evaluate("""node => Math.abs(parseFloat(node.style.left) - 67.463) < .02 &&
+      Math.abs(parseFloat(node.style.top) - 70.063) < .02"""), 'selected comparative figure instead of February receipt'
+    page.wait_for_function("""() => { const hit=document.querySelector('.source-highlight')?.getBoundingClientRect();
+      const view=document.querySelector('.sheet-scroll')?.getBoundingClientRect();
+      if (!hit || !view) return false;
+      const x=(hit.left+hit.right)/2, y=(hit.top+hit.bottom)/2;
+      return x>=view.left && x<=view.right && y>=view.top && y<=view.bottom; }""", timeout=10000)
+
+
+def check_offscreen_touch(page, cdp):
+    """Reach the February row by finger scrolling, prove it owns its coordinates, then tap it."""
+    for width, height in [(600, 900), (600, 520)]:
+        page.set_viewport_size({'width': width, 'height': height})
+        cdp.send('Emulation.setDeviceMetricsOverride', {'width': width, 'height': height,
+            'deviceScaleFactor': 1, 'mobile': False})
+        page.wait_for_timeout(150)
+        if page.locator('.keypad.show-footed-details').count():
+            tap(page, '.kp-details-toggle')
+        rows = page.locator('.kp-review-source')
+        assert rows.count() == 3
+        feb = rows.nth(1)
+        page.locator('.keypad').evaluate('el => el.scrollTop = 0')
+        # Two rows are visible before any scrolling at the portrait size.
+        if height >= 900:
+            assert fully_in_band(page, rows.nth(0)) and fully_in_band(page, feb), (width, height, band(page))
+        # Finger-scroll down until the February row has left the visible band.
+        for _ in range(6):
+            if not fully_in_band(page, feb):
+                break
+            touch_scroll(page, cdp, -400)
+        assert not fully_in_band(page, feb), (width, height, 'February row never left the band')
+        before_top = page.locator('.keypad').evaluate('el => el.scrollTop')
+        assert before_top > 0, 'finger scroll did not move the keypad'
+        # Finger-scroll back until it is reachable; the keypad, not a script, moves.
+        for _ in range(20):
+            if fully_in_band(page, feb):
+                break
+            touch_scroll(page, cdp, 60)
+        assert fully_in_band(page, feb), (width, height, band(page), feb.bounding_box())
+        box = feb.bounding_box()
+        assert box['height'] >= 44, box
+        assert owns_center(feb), (width, height, 'another control owns the February row coordinates')
+        x, y = box['x'] + box['width'] / 2, box['y'] + box['height'] / 2
+        cdp.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [{'x': x, 'y': y, 'id': 1}]})
+        cdp.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
+        page.wait_for_timeout(100)
+        assert_february(page)
+        back = boxes(page)['back']
+        assert back and back['height'] >= 44, back
+        tap(page, '.kp-title button[title="Return to this tape"]')
+        page.wait_for_function("() => document.querySelector('.pagenum')?.value === '4'", timeout=10000)
+        assert page.locator('.source-highlight').count() == 0
+
+
 def boxes(page):
     return page.evaluate('''() => {
       const box = selector => { const node = document.querySelector(selector); if (!node) return null;
@@ -87,7 +194,7 @@ def touch_mode(page, width, height, cdp):
 
 def check(page, binder, original_hash):
     global TAP_CDP
-    page.wait_for_function("() => document.querySelector('.statusbar')?.textContent?.includes('saved')", timeout=30000)
+    wait_saved(page)
     open_tape(page)
     cdp = page.context.new_cdp_session(page)
     TAP_CDP = cdp
@@ -96,17 +203,7 @@ def check(page, binder, original_hash):
         layout = touch_mode(page, width, height, cdp)
         measurements[f'{width}x{height}'] = {key: value for key, value in layout.items() if key in ('pdf','keypad','source','review')}
         tap(page, '.kp-review-source', 1)
-        page.locator('.page-slot[data-page-id="pg_6"] .source-highlight').wait_for()
-        page.wait_for_function("() => document.querySelector('.pagenum')?.value === '2'")
-        highlight = page.locator('.page-slot[data-page-id="pg_6"] .source-highlight')
-        assert 'February receipt' in (highlight.get_attribute('data-source-label') or ''), 'source needs the verified row label'
-        assert highlight.evaluate("""node => Math.abs(parseFloat(node.style.left) - 67.463) < .02 &&
-          Math.abs(parseFloat(node.style.top) - 70.063) < .02"""), 'selected comparative figure instead of February receipt'
-        page.wait_for_function("""() => { const hit=document.querySelector('.source-highlight')?.getBoundingClientRect();
-          const view=document.querySelector('.sheet-scroll')?.getBoundingClientRect();
-          if (!hit || !view) return false;
-          const x=(hit.left+hit.right)/2, y=(hit.top+hit.bottom)/2;
-          return x>=view.left && x<=view.right && y>=view.top && y<=view.bottom; }""", timeout=10000)
+        assert_february(page)
         if width in (1024, 768):
             SCREENSHOTS.mkdir(parents=True, exist_ok=True)
             page.screenshot(path=str(SCREENSHOTS / ('february-landscape.png' if width == 1024 else 'february-portrait.png')))
@@ -118,6 +215,14 @@ def check(page, binder, original_hash):
         if width in (1024, 768):
             SCREENSHOTS.mkdir(parents=True, exist_ok=True)
             page.screenshot(path=str(SCREENSHOTS / ('landscape.png' if width == 1024 else 'portrait.png')))
+    # Two rows must be reachable at the tested portrait size without scrolling.
+    touch_mode(page, 768, 1024, cdp)
+    page.locator('.keypad').evaluate('el => el.scrollTop = 0')
+    first_rows = page.locator('.kp-review-source')
+    assert fully_in_band(page, first_rows.nth(0)) and fully_in_band(page, first_rows.nth(1)), band(page)
+    assert owns_center(first_rows.nth(1)), 'another control owns the second evidence row'
+    check_offscreen_touch(page, cdp)
+    touch_mode(page, 600, 900, cdp)
     assert sha256(binder.read_bytes()).hexdigest() == original_hash, 'layout or source navigation changed the binder'
     tap(page, '.kp-details-toggle')
     assert page.locator('.kp-tape').is_visible() and page.locator('.kp-source-button').count() == 3
@@ -157,8 +262,12 @@ def check(page, binder, original_hash):
     assert page.locator('.touch-review-nav button[aria-haspopup="dialog"]').inner_text() == 'Review · 1 open'
     tap(page, '.review-close')
     tap(page, '.touch-review-nav button', 0)
+    # Marking Reviewed leaves unsaved changes until the explicit Save lands.
+    page.wait_for_function(UNSAVED, timeout=10000)
+    assert not page.evaluate(SAVED), 'status claims saved while changes are pending'
     tap(page, '.savemenu .sm-main')
-    page.wait_for_function("() => document.querySelector('.statusbar .muted')?.textContent?.includes('saved')")
+    wait_saved(page, binder, original_hash)
+    assert not page.evaluate(UNSAVED)
     tap(page, '.touch-review-nav button', 0)
     # A narrow fine-pointer desktop uses the same compact controls; the normal
     # full-width desktop still keeps its three-column pointer layout.
@@ -189,7 +298,7 @@ def check(page, binder, original_hash):
     assert menu.evaluate("node => { const r=node.getBoundingClientRect(); return r.left>=0 && r.top>=0 && r.right<=innerWidth && r.top<innerHeight }")
     page.locator('.statusmenu > button').click()
     page.locator('.savemenu .sm-main').click()
-    page.wait_for_function("() => document.querySelector('.statusbar .muted')?.textContent?.includes('saved')")
+    wait_saved(page)
     page.locator('.touch-review-nav button').nth(0).click()
     page.set_viewport_size({'width': 600, 'height': 900})
     cdp.send('Emulation.setDeviceMetricsOverride', {'width': 600, 'height': 900,
@@ -249,7 +358,7 @@ if __name__ == '__main__':
                 observed = check(page, binder, before)
             assert sha256(binder.read_bytes()).hexdigest() != before, 'explicit Save did not persist review status'
             with hidden_electron(APP, binder, root / 'reopened-profile') as page:
-                page.wait_for_function("() => document.querySelector('.statusbar')?.textContent?.includes('saved')", timeout=30000)
+                wait_saved(page)
                 page.get_by_role('button', name='Review binder', exact=True).click()
                 drawer = page.locator('.review-drawer')
                 drawer.wait_for()

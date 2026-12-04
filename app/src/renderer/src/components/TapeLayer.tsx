@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react'
+import { trackTapeDrag, type DragHost } from '../tape-drag'
 import {
   TAPE_CHAR_W,
   TAPE_FONT_SIZE,
@@ -14,6 +15,37 @@ import {
   type TapeOp,
   type TapeSource
 } from '../session'
+
+/**
+ * The caption field. One focus is one undo step: the field reports where the
+ * gesture starts and ends, and ends it if it unmounts while still focused
+ * (a removed element does not blur).
+ */
+function TapeCaption({ id, value, fontSize, height, onBegin, onChange, onEnd }: {
+  id: string
+  value: string
+  fontSize: number
+  height: number
+  onBegin: (id: string) => void
+  onChange: (id: string, title: string) => void
+  onEnd: (id: string) => void
+}): React.JSX.Element {
+  const end = useRef(onEnd)
+  end.current = onEnd
+  useEffect(() => () => end.current(id), [id])
+  return (
+    <input
+      className="tape-title-input"
+      value={value}
+      maxLength={TAPE_TITLE_MAX_LEN}
+      placeholder="caption…"
+      style={{ fontSize, height }}
+      onFocus={() => onBegin(id)}
+      onChange={(e) => onChange(id, e.target.value)}
+      onBlur={() => onEnd(id)}
+    />
+  )
+}
 
 /**
  * Calculator tapes, drawn on top of the page.
@@ -37,8 +69,12 @@ export function TapeLayer({
   pendingOp,
   onActivate,
   onKey,
+  onBeginMove,
   onMove,
+  onEndMove,
+  onBeginTitle,
   onTitle,
+  onEndTitle,
   onDelete,
   onJumpSource
 }: {
@@ -55,13 +91,26 @@ export function TapeLayer({
   pendingOp: TapeOp
   onActivate: (id: string | null) => void
   onKey: (key: string) => void
-  onMove: (id: string, nx: number, ny: number) => void
+  /** A drag has travelled far enough to count. Returns the gesture to move and end. */
+  onBeginMove: (id: string) => symbol
+  onMove: (gesture: symbol, nx: number, ny: number) => void
+  onEndMove: (gesture: symbol, cancel: boolean) => void
+  /** One focus in the caption field is one gesture. */
+  onBeginTitle: (id: string) => void
   onTitle: (id: string, title: string) => void
+  onEndTitle: (id: string) => void
   onDelete: (id: string) => void
   onJumpSource: (source: TapeSource) => void
 }): React.JSX.Element {
   const box = useRef<HTMLDivElement>(null)
   const cardRef = useRef<HTMLDivElement>(null)
+  const dragging = useRef<(() => void) | null>(null)
+  // Handlers outlive a render; read the latest through a ref.
+  const latest = useRef({ onActivate, onBeginMove, onMove, onEndMove })
+  latest.current = { onActivate, onBeginMove, onMove, onEndMove }
+
+  // Unmounting mid-drag must not leave window handlers behind.
+  useEffect(() => () => dragging.current?.(), [])
 
   // Keying should start the moment a tape is placed — no click to focus first.
   useEffect(() => {
@@ -84,21 +133,27 @@ export function TapeLayer({
     if ((e.target as HTMLElement).closest('input, button')) return
     e.stopPropagation()
     e.preventDefault()
-    const from = { x: e.clientX, y: e.clientY }
-    let dragging = false
-    const move = (ev: PointerEvent): void => {
-      if (!dragging && Math.hypot(ev.clientX - from.x, ev.clientY - from.y) < 3) return
-      dragging = true
-      const { nx, ny } = toNorm(ev.clientX, ev.clientY)
-      onMove(id, nx, ny)
+    // One pointer owns the drag; a second finger cannot start another.
+    if (dragging.current) return
+    const host: DragHost = {
+      addEventListener: (type, listener) => window.addEventListener(type, listener as unknown as EventListener),
+      removeEventListener: (type, listener) => window.removeEventListener(type, listener as unknown as EventListener)
     }
-    const up = (): void => {
-      window.removeEventListener('pointermove', move)
-      window.removeEventListener('pointerup', up)
-      if (!dragging) onActivate(id)
-    }
-    window.addEventListener('pointermove', move)
-    window.addEventListener('pointerup', up)
+    dragging.current = trackTapeDrag<symbol>(
+      host,
+      { pointerId: e.pointerId, clientX: e.clientX, clientY: e.clientY },
+      {
+        begin: () => latest.current.onBeginMove(id),
+        move: (gesture, ev) => {
+          if (!box.current) return
+          const { nx, ny } = toNorm(ev.clientX, ev.clientY)
+          latest.current.onMove(gesture, nx, ny)
+        },
+        end: (gesture, cancel) => latest.current.onEndMove(gesture, cancel),
+        tap: () => latest.current.onActivate(id),
+        settled: () => { dragging.current = null }
+      }
+    )
   }
 
   return (
@@ -177,13 +232,14 @@ export function TapeLayer({
           >
             {active ? (
               <>
-                <input
-                  className="tape-title-input"
+                <TapeCaption
+                  id={tape.id}
                   value={tape.title ?? ''}
-                  maxLength={TAPE_TITLE_MAX_LEN}
-                  placeholder="caption…"
-                  style={{ fontSize: fs, height: TAPE_LINE_HEIGHT * scale }}
-                  onChange={(e) => onTitle(tape.id, e.target.value)}
+                  fontSize={fs}
+                  height={TAPE_LINE_HEIGHT * scale}
+                  onBegin={onBeginTitle}
+                  onChange={onTitle}
+                  onEnd={onEndTitle}
                 />
                 {/* `maxLength` alone stops accepting keystrokes and says
                     nothing, so a caption typed past the cap is silently

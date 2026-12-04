@@ -175,6 +175,25 @@ def check_first_run(page):
                 assert row_box and list_box and row_box['y'] >= list_box['y'] - 2 and \
                     row_box['y'] + row_box['height'] <= list_box['y'] + list_box['height'] + 2, \
                     (name, row_box, list_box)
+            # The list box above can be taller than what a finger can see, so
+            # also require both rows to sit wholly inside the keypad's visible
+            # band (below the pinned title, above any pinned memory bar).
+            band = page.evaluate('''() => {
+              const pad = document.querySelector('.keypad').getBoundingClientRect();
+              const title = document.querySelector('.kp-title').getBoundingClientRect();
+              const memory = document.querySelector('.kp-memory');
+              const pinned = getComputedStyle(memory).position === 'sticky';
+              return {top: Math.max(pad.top, title.bottom),
+                      bottom: Math.min(pad.bottom, pinned ? memory.getBoundingClientRect().top : pad.bottom),
+                      left: pad.left, right: pad.right}; }''')
+            for number, source_row in enumerate(keypad.locator('.kp-review-source').all()[:2], start=1):
+                row_box = source_row.bounding_box()
+                assert row_box['y'] >= band['top'] - 1 and row_box['y'] + row_box['height'] <= band['bottom'] + 1, \
+                    (name, number, row_box, band)
+                owner = source_row.evaluate('''el => { const r = el.getBoundingClientRect();
+                  const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+                  return !!hit && el.contains(hit); }''')
+                assert owner, (name, number, 'another control owns the center of the evidence row')
             page.screenshot(path=str(SHOTS / name))
     finally:
         cdp.send('Emulation.setTouchEmulationEnabled', {'enabled': False})

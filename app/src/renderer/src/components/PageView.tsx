@@ -150,8 +150,12 @@ export function PageView({
   tapeBuffer,
   tapeOp,
   onTapeKey,
+  onBeginMoveTape,
   onMoveTape,
+  onEndMoveTape,
+  onBeginTitleTape,
   onTitleTape,
+  onEndTitleTape,
   onDeleteTape,
   onJumpTapeSource,
   shapeColor,
@@ -188,8 +192,12 @@ export function PageView({
   tapeBuffer: string
   tapeOp: TapeOp
   onTapeKey: (key: string) => void
-  onMoveTape: (id: string, nx: number, ny: number) => void
+  onBeginMoveTape: (id: string) => symbol
+  onMoveTape: (gesture: symbol, nx: number, ny: number) => void
+  onEndMoveTape: (gesture: symbol, cancel: boolean) => void
+  onBeginTitleTape: (id: string) => void
   onTitleTape: (id: string, title: string) => void
+  onEndTitleTape: (id: string) => void
   onDeleteTape: (id: string) => void
   onJumpTapeSource: (source: TapeSource) => void
   shapeColor: string
@@ -777,8 +785,12 @@ export function PageView({
                             pendingOp={tapeOp}
                             onActivate={onActivateTape}
                             onKey={onTapeKey}
+                            onBeginMove={onBeginMoveTape}
                             onMove={onMoveTape}
+                            onEndMove={onEndMoveTape}
+                            onBeginTitle={onBeginTitleTape}
                             onTitle={onTitleTape}
+                            onEndTitle={onEndTitleTape}
                             onDelete={onDeleteTape}
                             onJumpSource={onJumpTapeSource}
                           />
