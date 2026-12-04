@@ -4,6 +4,7 @@ import { mkdtemp, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
 
 const require = createRequire(import.meta.url)
@@ -22,7 +23,7 @@ const result = { beforeSha256: hashes[0], afterSha256: hashes[1], beforeCount: 1
 
 try {
   const bundle = path.join(folder, 'compare.cjs')
-  await build({ entryPoints: [new URL('../src/main/compare-pages.ts', import.meta.url).pathname],
+  await build({ entryPoints: [fileURLToPath(new URL('../src/main/compare-pages.ts', import.meta.url))],
     outfile: bundle, bundle: true, platform: 'node', format: 'cjs', external: ['electron'], logLevel: 'silent' })
   const Module = require('node:module')
   const originalLoad = Module._load

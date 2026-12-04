@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto'
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
 import { build } from 'esbuild'
 
@@ -44,7 +45,7 @@ try {
   await writeFile(source, bytes)
   await writeFile(other, bytes)
   const bundle = path.join(root, 'main.cjs')
-  await build({ entryPoints: [new URL('../src/main/extract-pages.ts', import.meta.url).pathname],
+  await build({ entryPoints: [fileURLToPath(new URL('../src/main/extract-pages.ts', import.meta.url))],
     bundle: true, platform: 'node', format: 'cjs', outfile: bundle,
     external: ['electron'], logLevel: 'silent' })
   const Module = require('node:module')

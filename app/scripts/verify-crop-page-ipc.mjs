@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
 import { build } from 'esbuild'
 
@@ -38,7 +39,7 @@ let activeWorkingCopy = ''
 
 try {
   const sharedBundle = path.join(root, 'geometry.cjs')
-  await build({ entryPoints: [new URL('../src/shared/crop-page.ts', import.meta.url).pathname],
+  await build({ entryPoints: [fileURLToPath(new URL('../src/shared/crop-page.ts', import.meta.url))],
     bundle: true, platform: 'node', format: 'cjs', outfile: sharedBundle, logLevel: 'silent' })
   const { cropPagePreviewSchema } = require(sharedBundle)
   for (const [rotation, expected] of [
@@ -56,7 +57,7 @@ try {
       'same-size crop on the wrong edge passed the contract at rotation ' + rotation)
   }
   const mainBundle = path.join(root, 'main.cjs')
-  await build({ entryPoints: [new URL('../src/main/extract-pages.ts', import.meta.url).pathname],
+  await build({ entryPoints: [fileURLToPath(new URL('../src/main/extract-pages.ts', import.meta.url))],
     bundle: true, platform: 'node', format: 'cjs', outfile: mainBundle,
     external: ['electron'], logLevel: 'silent' })
   const Module = require('node:module')

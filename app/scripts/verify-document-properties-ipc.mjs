@@ -5,6 +5,7 @@ import { mkdtemp, readFile, realpath, rename, rm, stat, writeFile } from 'node:f
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
 
 const require = createRequire(import.meta.url)
@@ -27,7 +28,7 @@ let dialogOutput = output
 
 try {
   const bundle = path.join(folder,'properties.cjs')
-  await build({entryPoints:[new URL('../src/main/document-properties.ts',import.meta.url).pathname],outfile:bundle,
+  await build({entryPoints:[fileURLToPath(new URL('../src/main/document-properties.ts',import.meta.url))],outfile:bundle,
     bundle:true,platform:'node',format:'cjs',external:['electron'],logLevel:'silent'})
   const Module = require('node:module')
   const prior = Module._load

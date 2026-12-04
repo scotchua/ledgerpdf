@@ -5,6 +5,7 @@ import { mkdtemp, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
 
 const dir = await realpath(await mkdtemp(path.join(tmpdir(), 'ledgerpdf-inspection-ipc-')))
@@ -22,7 +23,7 @@ const previousDevSource = process.env.WPT_DEV_ACCESSIBILITY_SOURCE
 
 try {
   const bundle = path.join(dir, 'ipc.cjs')
-  await build({ entryPoints: [new URL('../src/main/pdf-accessibility.ts', import.meta.url).pathname],
+  await build({ entryPoints: [fileURLToPath(new URL('../src/main/pdf-accessibility.ts', import.meta.url))],
     outfile: bundle, bundle: true, platform: 'node', format: 'cjs', external: ['electron'], logLevel: 'silent' })
   const Module = require('node:module')
   const originalLoad = Module._load
@@ -127,7 +128,7 @@ try {
 
   // The actual child process must suppress both native stderr and arbitrary outer JSON diagnostics.
   const childBundle = path.join(dir, 'child.cjs')
-  await build({ entryPoints: [new URL('../src/shared/json-process.ts', import.meta.url).pathname],
+  await build({ entryPoints: [fileURLToPath(new URL('../src/shared/json-process.ts', import.meta.url))],
     outfile: childBundle, bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' })
   const { runJsonCommand } = require(childBundle)
   const child = (code, options = {}) => runJsonCommand({ executable: process.execPath, cwd: dir, env: {}, args: ['-e', code],

@@ -4,6 +4,7 @@ import { EventEmitter } from 'node:events'
 import { mkdtemp, readFile, rename, rm, truncate, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
 import { build } from 'esbuild'
 
@@ -34,7 +35,7 @@ let cancelSave = false
 
 try {
   const bundle = path.join(root, 'form-copy.cjs')
-  await build({ entryPoints: [new URL('../src/main/form-copy.ts', import.meta.url).pathname],
+  await build({ entryPoints: [fileURLToPath(new URL('../src/main/form-copy.ts', import.meta.url))],
     bundle: true, platform: 'node', format: 'cjs', outfile: bundle, external: ['electron'],
     logLevel: 'silent' })
   const Module = require('node:module')

@@ -6,6 +6,7 @@ import { rmSync } from 'node:fs'
 import { mkdtemp, readFile, readdir, rename, rm, truncate, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
 import { build } from 'esbuild'
 
@@ -36,10 +37,10 @@ try {
   const mainBundle = path.join(root, 'extract-main.cjs')
   const sharedBundle = path.join(root, 'extract-shared.cjs')
   await Promise.all([
-    build({ entryPoints: [new URL('../src/main/extract-pages.ts', import.meta.url).pathname],
+    build({ entryPoints: [fileURLToPath(new URL('../src/main/extract-pages.ts', import.meta.url))],
       bundle: true, platform: 'node', format: 'cjs', outfile: mainBundle,
       external: ['electron'], logLevel: 'silent' }),
-    build({ entryPoints: [new URL('../src/shared/extract-pages.ts', import.meta.url).pathname],
+    build({ entryPoints: [fileURLToPath(new URL('../src/shared/extract-pages.ts', import.meta.url))],
       bundle: true, platform: 'node', format: 'cjs', outfile: sharedBundle, logLevel: 'silent' })
   ])
   const shared = require(sharedBundle)
