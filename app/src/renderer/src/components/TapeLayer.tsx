@@ -135,6 +135,24 @@ export function TapeLayer({
     if (field) field.focus()
   }
 
+  /**
+   * Same handoff for the keypad's reviewed paste field. Closed: activate its
+   * native trigger (validates, opens, focuses). Open: focus the field, never
+   * toggle it shut. A disabled trigger (footed tape) is left alone.
+   */
+  const openPasteEditor = (): void => {
+    const toggle = document.querySelector<HTMLButtonElement>('.keypad .kp-paste-toggle')
+    if (!toggle || toggle.disabled) return
+    if (toggle.getAttribute('aria-expanded') !== 'true') {
+      toggle.click()
+      return
+    }
+    const region = toggle.getAttribute('aria-controls')
+    const panel = region ? document.getElementById(region) : toggle.parentElement
+    const field = panel?.querySelector<HTMLElement>('textarea')
+    if (field) field.focus()
+  }
+
   const toNorm = (clientX: number, clientY: number): { nx: number; ny: number } => {
     const r = box.current!.getBoundingClientRect()
     return {
@@ -259,6 +277,19 @@ export function TapeLayer({
                 }}
               >
                 Position this tape
+              </button>
+            )}
+            {active && !tape.footing && (
+              <button
+                type="button"
+                className="tape-position-skip tape-paste-skip"
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  openPasteEditor()
+                }}
+              >
+                Paste amounts into this tape
               </button>
             )}
             {active ? (

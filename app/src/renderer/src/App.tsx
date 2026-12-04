@@ -31,6 +31,7 @@ import {
   type HistoryStacks, type HistoryTransition, type TapeGesture
 } from './tape-history'
 import { placementPercent, placeTapeOnce, type TapePlacementOutcome } from './tape-placement'
+import { commitTapePaste, pasteOutcomeMessage, type TapePasteOutcome, type TapePastePreview } from './tape-paste'
 import { FIND_TAPE_LINE_LIMIT, sourceWordContext, sourceWordPresent, verifiedFindFigure, type TapeSourceCandidate } from './printed-figures'
 import { activeTapeKeyRoute, keypadButtonKeepsNativeKey, printedOperandMatchesOp, sourceHighlightForPage } from './tape-ui-routing'
 import { StatusMenu } from './components/StatusMenu'
@@ -1927,6 +1928,35 @@ export default function App(): React.JSX.Element {
       : 'The tape moved or changed. Position was not applied.')
     return outcome
   }, [activeTapeId])
+
+  /**
+   * Reviewed paste from the keypad: the whole preview is one undoable append.
+   * Like placement, the check runs on the session React holds at commit time, so
+   * an agent push or edit between preview and confirm cannot slip past it. The
+   * keypad buffer and operator are read, never changed.
+   */
+  const appendPastedAmounts = useCallback((preview: TapePastePreview): TapePasteOutcome => {
+    if (preview.tapeId !== activeTapeId) {
+      setStatus('The selected tape changed. Nothing was added.')
+      return 'stale'
+    }
+    let outcome = 'stale' as TapePasteOutcome
+    flushSync(() => setSession((cur) => {
+      const result = commitTapePaste({ past: past.current, future: future.current }, cur, preview,
+        { buffer: tapeBuffer, op: tapeOp })
+      outcome = result.outcome
+      if (result.outcome !== 'appended') return cur
+      tapeGesture.current = null
+      past.current = result.stacks.past
+      future.current = result.stacks.future
+      return result.session
+    }))
+    const count = preview.rows.length
+    setStatus(outcome === 'appended'
+      ? `Added ${count} pasted amount${count === 1 ? '' : 's'}. Total ${preview.totalText}. ${MOD}Z undoes them all.`
+      : pasteOutcomeMessage(outcome))
+    return outcome
+  }, [activeTapeId, tapeBuffer, tapeOp])
 
   const deleteTape = useCallback(
     (id: string) => {
@@ -4305,6 +4335,7 @@ export default function App(): React.JSX.Element {
           }
           onNewTape={() => setArmed({ kind: 'tape' })}
           onPlace={placeActiveTape}
+          onPasteAmounts={appendPastedAmounts}
         />
       )}
 

@@ -1,6 +1,16 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { TapeSourcePicker, type TapeSourceCandidate } from './TapeSourcePicker'
 import { tapeExport, tapeRowsTsv } from '../tape-export'
+import {
+  PASTE_REPORT_LIMIT,
+  pasteBlockReason,
+  pasteOutcomeMessage,
+  planTapePaste,
+  sameEntrySet,
+  signedCentsText,
+  type TapePasteOutcome,
+  type TapePastePreview
+} from '../tape-paste'
 import {
   openPlacementDraft,
   placementDraftIsCurrent,
@@ -106,6 +116,7 @@ export function Keypad({
   onNewTape,
   onSize,
   onPlace,
+  onPasteAmounts,
   onPickSource,
   onJumpSource,
   onCompareStated,
@@ -127,6 +138,8 @@ export function Keypad({
   onSize: (size: number) => void
   /** Moves this tape's center as one undoable step, only if it is still where `expected` says. */
   onPlace: (expected: { tapeId: string; nx: number; ny: number }, target: { nx: number; ny: number }) => TapePlacementOutcome
+  /** Appends a reviewed paste as one undoable step, only if the live tape still matches it. */
+  onPasteAmounts: (preview: TapePastePreview) => TapePasteOutcome
   onPickSource: (index: number | null, candidate: TapeSourceCandidate) => void
   onJumpSource: (source: TapeSource) => void
   onCompareStated: (raw: string, choice: TapeSourceCandidate | undefined, chosenRevision: number | undefined,
@@ -244,13 +257,64 @@ export function Keypad({
   const outstandingException = session.footingExceptions?.find((item) =>
     item.tapeId === tape.id && item.page === tape.page)
 
+  // Reviewed paste. The draft is bound to this tape and the exact lines it was
+  // opened on; nothing is added until the separate confirm button is used.
+  const [paste, setPaste] = useState<{ tapeId: string; entries: TapeEntry[]; text: string } | null>(null)
+  const [pasteNote, setPasteNote] = useState('')
+  const pasteTrigger = useRef<HTMLButtonElement>(null)
+  const pasteField = useRef<HTMLTextAreaElement>(null)
+  const pasteBox = useRef<HTMLDivElement>(null)
+  const pasteBusy = useRef(false)
+  const pasteKeypad = { buffer, op: pendingOp }
+  const pasteBlock = pasteBlockReason(tape, pasteKeypad)
+  const pasteText = paste ? paste.text : null
+  const pastePlan = useMemo(() => pasteText === null ? null : planTapePaste(tape, pasteText),
+    [pasteText, tape.id, tape.entries, tape.footing])
+  const closePaste = (note = ''): void => {
+    setPaste(null)
+    setPasteNote(note)
+    pasteTrigger.current?.focus()
+  }
+  const openPaste = (): void => {
+    const reason = pasteBlockReason(tape, pasteKeypad)
+    if (reason) return setPasteNote(reason)
+    setPasteNote('')
+    setPaste({ tapeId: tape.id, entries: tape.entries, text: '' })
+    requestAnimationFrame(() => pasteField.current?.focus())
+  }
+  const confirmPaste = (): void => {
+    if (!paste || !pastePlan?.ok || pasteBusy.current || pasteBlockReason(tape, pasteKeypad)) return
+    pasteBusy.current = true
+    const preview: TapePastePreview = { ...pastePlan.preview, entries: paste.entries }
+    try {
+      // Close the draft first so the append cannot read as a stale entry.
+      setPaste(null)
+      const outcome = onPasteAmounts(preview)
+      const count = preview.rows.length
+      closePaste(outcome === 'appended'
+        ? `Added ${count} amount${count === 1 ? '' : 's'}. Total ${preview.totalText}. One undo removes them all.`
+        : pasteOutcomeMessage(outcome))
+    } finally {
+      pasteBusy.current = false
+    }
+  }
+  // Selection, entries or footing changed under an open draft (undo, agent edit,
+  // another tape): refuse it rather than append against a different tape.
+  useEffect(() => {
+    if (!paste || (tape.id === paste.tapeId && !tape.footing && sameEntrySet(tape.entries, paste.entries))) return
+    const hadFocus = !!pasteBox.current?.contains(document.activeElement)
+    setPaste(null)
+    setPasteNote('The tape changed. Pasted amounts were discarded. Open Paste amounts to try again.')
+    if (hadFocus) pasteTrigger.current?.focus()
+  }, [paste, tape.id, tape.entries, tape.footing])
+
   const startDrag = (e: React.PointerEvent): void => {
     // Touch uses a docked evidence panel; a finger on its header must never
     // move the panel or steal a tap from the return control.
     // Mouse and pen can move the floating pad on a wide desktop. Compact
     // layouts dock it, and a finger on the header is a tap rather than a drag.
     if (e.pointerType === 'touch' || window.matchMedia('(pointer: coarse), (max-width: 1100px)').matches) return
-    if ((e.target as HTMLElement).closest('button, input, select, label, .kp-source-picker')) return
+    if ((e.target as HTMLElement).closest('button, input, select, textarea, label, .kp-source-picker')) return
     e.preventDefault()
     const rect = panel.current!.getBoundingClientRect()
     const offX = e.clientX - rect.left
@@ -536,6 +600,92 @@ export function Keypad({
         >
           =
         </button>
+      </div>
+
+      {/* Reviewed paste. A native paste or typing fills the field and shows a
+          preview; only the separate Add button changes the tape. Escape and
+          Cancel discard the text. The clipboard is never read from code. */}
+      <div
+        className="kp-paste"
+        ref={pasteBox}
+        onKeyDown={(event) => {
+          if (paste && event.key === 'Escape') {
+            event.preventDefault()
+            event.stopPropagation()
+            closePaste()
+          }
+        }}
+      >
+        <button
+          ref={pasteTrigger}
+          type="button"
+          className="kp-paste-toggle"
+          disabled={locked}
+          aria-expanded={!!paste}
+          aria-controls="kp-paste-panel"
+          title="Review a pasted column of amounts, then add all of them to this tape"
+          onClick={() => (paste ? closePaste() : openPaste())}
+        >
+          Paste amounts
+        </button>
+        <span className="kp-paste-note" role="status" aria-live="polite">{pasteNote}</span>
+        {paste && (
+          <div id="kp-paste-panel" className="kp-paste-panel" role="group" aria-label="Paste amounts into the tape">
+            <label htmlFor="kp-paste-text">Amounts, one per line</label>
+            <textarea
+              ref={pasteField}
+              id="kp-paste-text"
+              className="kp-paste-text"
+              rows={6}
+              spellCheck={false}
+              autoComplete="off"
+              autoCapitalize="off"
+              value={paste.text}
+              aria-invalid={pastePlan?.ok === false && pastePlan.kind === 'invalid'}
+              aria-describedby="kp-paste-summary"
+              onChange={(event) => setPaste({ ...paste, text: event.target.value })}
+              onKeyDown={(event) => { if (event.key !== 'Escape') event.stopPropagation() }}
+            />
+            <div id="kp-paste-summary" className="kp-paste-summary" role="status" aria-live="polite">
+              {pastePlan?.ok ? <>
+                <p>
+                  {pastePlan.preview.rows.length} amount{pastePlan.preview.rows.length === 1 ? '' : 's'} accepted.{' '}
+                  {pastePlan.preview.blankLines.length === 0 ? 'No blank lines.'
+                    : `${pastePlan.preview.blankLines.length} blank line${pastePlan.preview.blankLines.length === 1 ? '' : 's'} ignored (line${pastePlan.preview.blankLines.length === 1 ? '' : 's'} ${pastePlan.preview.blankLines.slice(0, 10).join(', ')}${pastePlan.preview.blankLines.length > 10 ? ', and more' : ''}).`}
+                </p>
+                <p>Current total {pastePlan.preview.beforeText}. Total after adding {pastePlan.preview.totalText}.</p>
+              </> : <p>{pastePlan?.message}</p>}
+            </div>
+            {pastePlan?.ok && (
+              <ol className="kp-paste-rows" aria-label="Amounts that will be added, in order">
+                {pastePlan.preview.rows.map((row) => (
+                  <li key={row.line}>Line {row.line}: <strong>{signedCentsText(row.cents)}</strong></li>
+                ))}
+              </ol>
+            )}
+            {pastePlan && !pastePlan.ok && pastePlan.issues.length > 0 && (
+              <ul className="kp-paste-issues" aria-label="Lines that cannot be added">
+                {pastePlan.issues.slice(0, PASTE_REPORT_LIMIT).map((issue, index) => (
+                  <li key={`${issue.line}-${index}`}>
+                    {issue.line ? `Line ${issue.line}` : 'Tape'}: {issue.reason}{issue.text ? ` (${issue.text})` : ''}
+                  </li>
+                ))}
+                {pastePlan.issues.length > PASTE_REPORT_LIMIT && (
+                  <li>and {pastePlan.issues.length - PASTE_REPORT_LIMIT} more</li>
+                )}
+              </ul>
+            )}
+            {pasteBlock && <p className="kp-paste-block">{pasteBlock}</p>}
+            <div className="kp-paste-actions">
+              <button type="button" className="kp-paste-confirm" disabled={!pastePlan?.ok || !!pasteBlock} onClick={confirmPaste}>
+                {pastePlan?.ok
+                  ? `Add ${pastePlan.preview.rows.length} amount${pastePlan.preview.rows.length === 1 ? '' : 's'} to tape`
+                  : 'Add amounts to tape'}
+              </button>
+              <button type="button" onClick={() => closePaste()}>Cancel</button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Typed placement lives here, not on the card: the card can sit at a page

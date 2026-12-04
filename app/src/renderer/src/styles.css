@@ -1031,6 +1031,13 @@ button.link {
   z-index: 3;
 }
 
+/* Second skip control sits beside the first when focused, not on top of it. */
+.tape-paste-skip:focus,
+.tape-paste-skip:focus-visible {
+  top: 100%;
+  bottom: auto;
+}
+
 .tape-close {
   position: absolute;
   top: -9px;
@@ -2025,7 +2032,8 @@ button.link {
   bottom: 44px;
   width: 450px;
   max-width: calc(100vw - 24px);
-  max-height: calc(100vh - 72px);
+  /* Bottom-anchored at 44px; keep the top edge 60px down, clear of the 52px toolbar. */
+  max-height: calc(100vh - 104px);
   z-index: 50;
   background: var(--surface);
   border: 1px solid var(--border);
@@ -2392,6 +2400,62 @@ button.link {
   margin: 0;
   font-size: 12px;
   color: #8d3900;
+}
+
+/* Reviewed paste: a field, a preview, and a separate confirm. */
+.kp-paste {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sm);
+  padding: 0 var(--sm) var(--sm);
+}
+
+.kp-paste-note {
+  font-size: 10px;
+  color: var(--muted);
+}
+
+.kp-paste-panel {
+  flex: 1 0 100%;
+  display: grid;
+  gap: 6px;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 11px;
+}
+
+.kp-paste-text {
+  width: 100%;
+  box-sizing: border-box;
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.kp-paste-summary p,
+.kp-paste-block {
+  margin: 0;
+}
+
+.kp-paste-rows,
+.kp-paste-issues {
+  margin: 0;
+  padding-left: 18px;
+  max-height: 120px;
+  overflow-y: auto;
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.kp-paste-issues,
+.kp-paste-block {
+  color: #8d3900;
+}
+
+.kp-paste-actions {
+  display: flex;
+  gap: 6px;
 }
 
 
@@ -4121,8 +4185,11 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   .kp-foot button,
   .kp-position button,
   .kp-position input,
+  .kp-paste button,
   .kp-key { min-height: 44px; }
-  .kp-position button { min-width: 44px; padding-inline: 12px; }
+  .kp-position button,
+  .kp-paste button { min-width: 44px; padding-inline: 12px; }
+  .kp-paste-panel { font-size: 12px; }
   .kp-position-field { font-size: 12px; }
   .kp-title > button:first-of-type { font-size: 13px; font-weight: 700; color: var(--primary); }
   .kp-tape { font-size: 12px; height: min(28dvh, 230px); max-height: none; flex: none; }
