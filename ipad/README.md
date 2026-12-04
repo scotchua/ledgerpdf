@@ -60,6 +60,42 @@ shows the printed source region. **Back** returns to the part of the original
 page that you were reading. The list reports omitted or overlapping links.
 External links and actions stay outside this list.
 
+**Footing exceptions** (Command–Shift–E) lists the footing findings saved in a
+LedgerPDF binder, offline and read-only. A finding stays outstanding whatever
+the page status, marks, tape or follow-ups say. A finding on a live page opens
+that physical page, found from the page's stable ID; Back returns to your place.
+A finding whose page was removed appears as its own row with the former page and
+label and has no jump, even if another page now has that number or label. The
+reader reads the session from both saved copies (document attachment and page
+attachment), checks the envelope, the session checksum (over the exact saved
+bytes of Python's compact, sorted, ASCII-escaped session) and the page-geometry
+fingerprint with its page count, and uses a surviving copy when the other is
+damaged. It says "Cannot confirm" and never reports a clean state when the
+session is absent, unreadable, unsupported, omits the register, has two copies
+that disagree, or has damaged entries. If the page layout changed since saving,
+the findings stay listed and jumps are turned off. Only binders written in
+session formats 8 to 13 are eligible. The reader verifies ordinary, single-revision
+PDFs with a classic cross-reference table and a plain or single Flate session
+stream. The actual stored and decoded attachment must each fit within 16 MiB.
+The reader opens files up to 128 MiB. The panel checks up to 100,000
+cross-reference slots and 10,000 physical pages, and displays up to 2,000
+findings. The session must retain the desktop writer's JSON encoding.
+
+Another PDF app may append a revision when it saves a comment or rewrite the
+file using compressed objects or linearization. A binder in these formats can
+still open for reading, but the panel shows “Cannot confirm.” Use a fresh
+editable LedgerPDF export to review the findings. The iPad’s note-copy tool
+accepts ordinary PDFs and declines binders with saved attachments.
+
+The synthetic binders come from the real engine writer:
+`engine/.venv/bin/python ipad/Tests/make_footing_fixture.py <dir>` writes the
+`ledgerpdf-footing-*.pdf` files that the Debug-only `--reader-footing-*-fixture`
+launch arguments open from Documents (copy them in as above). `FootingUITests`
+is the functional check. Without installing anything, the fixture input contract
+is checked with `python3 -m unittest ipad.Tests.test_footing_fixture` from the
+repository root. `ipad/Tests/ReaderFootingVerifier.swift` is a headless
+verifier for the reader and navigation model.
+
 **Add note** places one standard PDF sticky note on an eligible page. Tap the
 page, enter the note, and review the preview. Choose a folder in Files and a
 new filename to save. Recipients with a PDF annotation viewer can read the
