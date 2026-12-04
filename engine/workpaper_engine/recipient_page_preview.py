@@ -12,7 +12,12 @@ Public contract (see app/src/shared/recipient-page-preview.ts):
      "max_edge": 1200}
 
 `page` is the 1-based physical page of the outgoing PDF. Binder pages come
-first, then any printable-index pages. The reply carries only page numbers, the
+first, then any printable-index pages. An ordinary (unindexed) plan has no page
+cap beyond the pages the outgoing PDF holds. The printable-index limits (5,000
+binder pages and 64 appendix pages) apply to indexed plans only. The page is
+rendered with PDFium's normal page render (white paper, annotations and
+initialised forms) at a scale chosen so its long edge fits `max_edge`.
+The reply carries only page numbers, the
 page kind, the raster size and the PNG. No PDF bytes, paths, labels, user text
 or parser diagnostics leave this module: every failure is a fixed
 RECIPIENT_PREVIEW_<CODE> message.
@@ -36,8 +41,8 @@ from PIL import Image
 
 from . import session_store
 from .binder import export_binder
-from .bookmark_index import MAX_BINDER_PAGES
-from .compare_pages import _geometry, _render, _verify_pdfium
+from .bookmark_index import MAX_BINDER_PAGES, MAX_INDEX_PAGES
+from .compare_pages import _geometry, _verify_pdfium
 from .pdf_snapshot import MAX_SOURCE_BYTES
 
 
@@ -51,6 +56,10 @@ MAX_PNG_BYTES = 2 * 1024 * 1024
 SHRINK_FACTOR = 0.8
 MIN_SHRUNK_EDGE = 64
 MAX_SHRINK_STEPS = 12
+# Largest displayed page side PDFium is asked to open, in points.
+MAX_PAGE_POINTS = 20_000
+# Representable scale steps tried when rounding would allocate one pixel over.
+MAX_SCALE_STEPS = 8
 
 COMMAND_KEYS = frozenset({"cmd", "binder", "page", "max_edge"})
 # Everything the exporter reads for a flattened recipient copy. `output`,
@@ -111,7 +120,11 @@ def _request(command: dict) -> tuple[int, int, dict]:
         raise RecipientPreviewRefusal("INVALID_BINDER")
     spec = {key: binder[key] for key in PLAN_KEYS if key in binder}
     pages, sources = spec.get("pages"), spec.get("sources")
-    if (not isinstance(pages, list) or not 1 <= len(pages) <= MAX_BINDER_PAGES or
+    # The printable-index page cap bounds indexed plans only. An ordinary
+    # export has no such limit, so neither does its preview.
+    indexed = "bookmark_index_preview_id" in spec
+    if (not isinstance(pages, list) or not pages or
+            (indexed and len(pages) > MAX_BINDER_PAGES) or
             not all(isinstance(entry, dict) for entry in pages) or
             not isinstance(sources, dict) or not sources or
             not all(isinstance(key, str) and isinstance(value, str) and value
@@ -127,7 +140,7 @@ def _request(command: dict) -> tuple[int, int, dict]:
     if "bookmark_index_preview_id" in spec and not isinstance(token, str):
         raise RecipientPreviewRefusal("INVALID_BINDER")
     # Page selection that is already out of range needs no export at all.
-    if token is None and page > len(pages):
+    if not indexed and page > len(pages):
         raise RecipientPreviewRefusal("PAGE_OUT_OF_RANGE")
     return page, max_edge, spec
 
@@ -188,22 +201,61 @@ def _check_png(png: bytes, size: tuple[int, int]) -> None:
             raise RecipientPreviewRefusal("OUTPUT_INVALID")
 
 
-def _raster(data: bytes, index: int, geom, edge: int) -> tuple[bytes, tuple[int, int]]:
+def _fit_scale(width_pt: float, height_pt: float, edge: int) -> float:
+    """Scale that puts the displayed page's long edge at `edge` pixels.
+
+    The scale is the plain long-edge ratio, so a page whose long side already
+    measures `edge` points renders at exactly native scale. PDFium sizes its
+    bitmap as the ceiling of each side times the scale, and floating-point
+    rounding can push the ceiling one pixel past the cap. Only then is the
+    scale lowered, one representable step at a time, until the bitmap fits.
+    Nothing is allocated until the size is known to be within the cap.
+    """
+    scale = edge / max(width_pt, height_pt)
+    for _ in range(MAX_SCALE_STEPS):
+        if max(math.ceil(width_pt * scale), math.ceil(height_pt * scale)) <= edge:
+            return scale
+        scale = math.nextafter(scale, 0.0)
+    raise RecipientPreviewRefusal("RENDER_FAILED")
+
+
+def _render(data: bytes, index: int, edge: int) -> Image.Image:
+    """The page as ordinary PDFium shows it: white paper, annotations, forms.
+
+    This is PDFium's normal page render of the exported file, with the form
+    environment initialised before the page loads so widget appearances are
+    drawn as a reader draws them. The displayed width and height used to pick
+    the scale are the render reader's own.
+    """
+    with pdfium.PdfDocument(data) as doc:
+        doc.init_forms()
+        page = doc[index]
+        try:
+            width_pt, height_pt = page.get_size()
+            if (not math.isfinite(width_pt) or not math.isfinite(height_pt) or
+                    width_pt <= 0 or height_pt <= 0 or
+                    max(width_pt, height_pt) > MAX_PAGE_POINTS):
+                raise RecipientPreviewRefusal("RENDER_FAILED")
+            scale = _fit_scale(width_pt, height_pt, edge)
+            bitmap = page.render(scale=scale, may_draw_forms=True, draw_annots=True,
+                                 fill_color=(255, 255, 255, 255))
+            try:
+                return bitmap.to_pil().convert("RGB").copy()
+            finally:
+                bitmap.close()
+        finally:
+            page.close()
+
+
+def _raster(data: bytes, index: int, edge: int) -> tuple[bytes, tuple[int, int]]:
     """Render the displayed page with its long edge at `edge` pixels.
 
-    The scale is chosen from the page size first, so the bitmap is never as big
-    as the page itself. Tiny pages scale up and huge pages scale down to the
-    same bounded frame. The offset keeps the ceiling of the long side from
-    landing one pixel past the limit.
+    Tiny pages scale up and huge pages scale down to the same bounded frame. A
+    page whose encoding is over the byte limit is rendered again at a smaller
+    long edge.
     """
-    width_pt, height_pt = geom.display_size
-    long_pt = max(width_pt, height_pt)
     for _ in range(MAX_SHRINK_STEPS + 1):
-        scale = (edge - 1e-6) / long_pt
-        rendered = _render(data, index, scale, geom, 1.0)
-        # PDFium leaves unpainted paper transparent. A recipient sees white.
-        white = Image.new("RGBA", rendered.size, (255, 255, 255, 255))
-        flat = Image.alpha_composite(white, rendered).convert("RGB")
+        flat = _render(data, index, edge)
         if min(flat.size) < 1 or max(flat.size) > edge:
             raise RecipientPreviewRefusal("RENDER_FAILED")
         png = _png(flat)
@@ -228,6 +280,7 @@ def _preview(page: int, max_edge: int, spec: dict) -> dict:
             index_pages = exported.get("bookmark_index_pages", 0) if indexed else 0
             total = binder_pages + index_pages
             if (type(index_pages) is not int or index_pages < (1 if indexed else 0) or
+                    index_pages > MAX_INDEX_PAGES or
                     exported.get("flattened") is not True or exported.get("pages") != total):
                 raise RecipientPreviewRefusal("OUTPUT_INVALID")
             if page > total:
@@ -239,7 +292,7 @@ def _preview(page: int, max_edge: int, spec: dict) -> dict:
             finally:
                 pdf.close()
             _verify_pdfium(data, total, page - 1, geometry, geom)
-            png, (width, height) = _raster(data, page - 1, geom, max_edge)
+            png, (width, height) = _raster(data, page - 1, max_edge)
         except RecipientPreviewRefusal:
             raise
         except Exception as exc:  # noqa: BLE001 - private diagnostics stop here

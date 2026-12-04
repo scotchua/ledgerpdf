@@ -14,23 +14,28 @@ export const RECIPIENT_PREVIEW_MIN_EDGE = 256
 export const RECIPIENT_PREVIEW_MAX_EDGE = 1600
 /** Absolute limit on the decoded PNG, shared with the engine. */
 export const RECIPIENT_PREVIEW_MAX_PNG_BYTES = 2 * 1024 * 1024
+/**
+ * Printable-index limits. They bound indexed plans only: an ordinary
+ * (unindexed) preview accepts any physical page the outgoing PDF has.
+ */
 export const RECIPIENT_PREVIEW_MAX_BINDER_PAGES = 5_000
 export const RECIPIENT_PREVIEW_MAX_INDEX_PAGES = 64
 
 /** Base64 characters needed for the largest allowed PNG. */
 const MAX_BASE64_LENGTH = Math.ceil(RECIPIENT_PREVIEW_MAX_PNG_BYTES / 3) * 4
 
-export const recipientPreviewPageSchema = z.number().int().min(1)
-  .max(RECIPIENT_PREVIEW_MAX_BINDER_PAGES + RECIPIENT_PREVIEW_MAX_INDEX_PAGES)
+/** A safe positive whole number: any physical page, indexed or not. */
+const physicalPage = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER)
+
+export const recipientPreviewPageSchema = physicalPage
 export const recipientPreviewMaxEdgeSchema = z.number().int()
   .min(RECIPIENT_PREVIEW_MIN_EDGE).max(RECIPIENT_PREVIEW_MAX_EDGE)
 
 const edge = z.number().int().min(1).max(RECIPIENT_PREVIEW_MAX_EDGE)
 const resultSchema = z.object({
   page: recipientPreviewPageSchema,
-  page_count: z.number().int().min(1)
-    .max(RECIPIENT_PREVIEW_MAX_BINDER_PAGES + RECIPIENT_PREVIEW_MAX_INDEX_PAGES),
-  binder_page_count: z.number().int().min(1).max(RECIPIENT_PREVIEW_MAX_BINDER_PAGES),
+  page_count: physicalPage,
+  binder_page_count: physicalPage,
   index_page_count: z.number().int().min(0).max(RECIPIENT_PREVIEW_MAX_INDEX_PAGES),
   page_kind: z.enum(['binder', 'index']),
   width_px: edge,
@@ -98,6 +103,7 @@ export function parseRecipientPagePreview(
   if (result.binder_page_count !== expected.binderPageCount ||
       result.page_count !== result.binder_page_count + result.index_page_count ||
       (expected.indexRequested ? result.index_page_count < 1 : result.index_page_count !== 0) ||
+      (expected.indexRequested && result.binder_page_count > RECIPIENT_PREVIEW_MAX_BINDER_PAGES) ||
       result.page !== expected.page || result.page > result.page_count ||
       result.page_kind !== (result.page <= result.binder_page_count ? 'binder' : 'index') ||
       png.width !== result.width_px || png.height !== result.height_px ||

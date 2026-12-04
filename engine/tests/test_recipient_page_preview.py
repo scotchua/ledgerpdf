@@ -5,6 +5,7 @@ import base64
 from copy import deepcopy
 from io import BytesIO
 import json
+import math
 from pathlib import Path
 import random
 import subprocess
@@ -145,18 +146,38 @@ def export_reference(spec: dict, output: Path, token: str | None = None) -> Path
     return output
 
 
-def render_reference(path: Path, page: int, size: tuple[int, int]) -> Image.Image:
+def long_edge_scale(width: float, height: float, edge: int) -> float:
+    """The documented scale: the displayed long edge at `edge` pixels.
+
+    PDFium sizes a bitmap as the ceiling of each side times the scale. Only
+    when floating-point rounding would allocate a pixel past `edge` is the
+    scale lowered by one representable step.
+    """
+    scale = edge / max(width, height)
+    while max(math.ceil(width * scale), math.ceil(height * scale)) > edge:
+        scale = math.nextafter(scale, 0.0)
+    return scale
+
+
+def render_reference(path: Path, page: int, edge: int) -> Image.Image:
+    """Ordinary PDFium page render of the exported file, never resized."""
     with pdfium.PdfDocument(str(path)) as document:
+        document.init_forms()
         view = document[page - 1]
-        image = view.render(scale=size[0] / view.get_width(), draw_annots=True)
-        image = image.to_pil().convert("RGB")
-    return image if image.size == size else image.resize(size, Image.Resampling.LANCZOS)
+        width, height = view.get_size()
+        bitmap = view.render(scale=long_edge_scale(width, height, edge),
+                             may_draw_forms=True, draw_annots=True)
+        try:
+            return bitmap.to_pil().convert("RGB").copy()
+        finally:
+            bitmap.close()
 
 
-def assert_matches_reference(result: dict, path: Path) -> Image.Image:
+def assert_matches_reference(result: dict, path: Path, edge: int = 1200) -> Image.Image:
     _, image = decoded(result)
     assert image.mode == "RGB"
-    expected = render_reference(path, result["page"], image.size)
+    expected = render_reference(path, result["page"], edge)
+    assert image.size == expected.size
     assert max(ImageStat.Stat(ImageChops.difference(image, expected)).mean) < 3.0
     return image
 
@@ -272,6 +293,86 @@ def test_size_boundaries_are_accepted(tmp_path):
     assert preview(spec, 1, max_edge=1600)["height_px"] == 1600
 
 
+def make_sized(path: Path, size: tuple[float, float]) -> Path:
+    canvas = Canvas(str(path), pagesize=size, invariant=1, pageCompression=0)
+    canvas.setFillColorRGB(0.8, 0.1, 0.1)
+    canvas.rect(size[0] * 0.1, size[1] * 0.1, size[0] * 0.5, size[1] * 0.3, fill=1, stroke=0)
+    canvas.setFillColorRGB(0, 0, 0)
+    canvas.setFont("Helvetica", 14)
+    canvas.drawString(size[0] * 0.1, size[1] * 0.8, "Fractional page")
+    canvas.showPage()
+    canvas.save()
+    return path
+
+
+def single_page(source: Path, rotate: int = 0) -> dict:
+    return {"sources": {"s": str(source)},
+            "pages": [{"id": "a", "source": "s", "index": 0, "rotate": rotate}],
+            "bookmarks": [], "annotations": []}
+
+
+@pytest.mark.parametrize("rotate, size", [(0, (937, 1200)), (90, (1200, 937))])
+def test_fractional_page_stays_inside_the_cap_and_matches_the_reader(tmp_path, rotate, size):
+    # At the exact long-edge ratio, floating-point rounding allocates 1201.
+    source = make_sized(tmp_path / "fractional.pdf", (420.2, 538.7))
+    spec = single_page(source, rotate)
+    result = preview(spec, 1, max_edge=1200)
+    assert (result["width_px"], result["height_px"]) == size
+    reference = export_reference(spec, tmp_path / "reference.pdf")
+    assert_matches_reference(result, reference, 1200)
+
+
+def test_fractional_page_at_the_largest_cap_matches_the_reader(tmp_path):
+    source = make_sized(tmp_path / "narrow.pdf", (150.4, 300.3))
+    spec = single_page(source)
+    result = preview(spec, 1, max_edge=1600)
+    assert result["height_px"] == 1600 and result["width_px"] < 1600
+    reference = export_reference(spec, tmp_path / "reference.pdf")
+    assert_matches_reference(result, reference, 1600)
+
+
+def test_native_scale_is_exact_when_the_cap_equals_the_long_edge(tmp_path):
+    source = make_source(tmp_path / "source.pdf")
+    spec = plan(source)
+    reference = export_reference(spec, tmp_path / "reference.pdf")
+    result = preview(spec, 1, max_edge=792)
+    assert (result["width_px"], result["height_px"]) == (612, 792)
+    _, image = decoded(result)
+    with pdfium.PdfDocument(str(reference)) as document:
+        document.init_forms()
+        bitmap = document[0].render(scale=1, may_draw_forms=True, draw_annots=True)
+        try:
+            native = bitmap.to_pil().convert("RGB").copy()
+        finally:
+            bitmap.close()
+    assert image.size == native.size
+    assert max(ImageStat.Stat(ImageChops.difference(image, native)).mean) < 3.0
+
+
+def test_scale_is_lowered_only_when_rounding_would_exceed_the_cap():
+    assert rpp._fit_scale(612, 792, 792) == 1.0
+    assert rpp._fit_scale(200, 100, 400) == 2.0
+    for width, height, edge in ((420.2, 538.7, 1200), (538.7, 420.2, 1200),
+                                (150.4, 300.3, 1600), (612, 792, 1200), (14_000, 7_000, 1200),
+                                (595.276, 841.89, 1000), (200, 100, 256)):
+        scale = rpp._fit_scale(width, height, edge)
+        ideal = edge / max(width, height)
+        # Never raised, and lowered by a few representable steps at most.
+        assert scale <= ideal
+        assert scale >= ideal * (1 - 1e-12)
+        assert math.ceil(max(width, height) * scale) == edge
+        assert max(math.ceil(width * scale), math.ceil(height * scale)) <= edge
+
+
+def test_page_bounds_are_checked_before_any_bitmap_is_allocated(tmp_path, monkeypatch):
+    source = make_source(tmp_path / "source.pdf")
+    monkeypatch.setattr(rpp, "MAX_PAGE_POINTS", 100)
+    monkeypatch.setattr(pdfium.PdfPage, "render",
+                        lambda *_args, **_kwargs: pytest.fail("a bitmap must not be allocated"))
+    error = refusal(plan(source))
+    assert (error.code, str(error)) == ("RENDER_FAILED", fixed("RENDER_FAILED"))
+
+
 def test_out_of_range_pages_do_not_invent_index_pages(tmp_path):
     source = make_source(tmp_path / "source.pdf")
     spec = plan(source)
@@ -307,12 +408,37 @@ def test_invalid_requests_have_fixed_codes(tmp_path, change):
     assert caught.value.code == expected
 
 
-def test_page_limit_is_enforced_before_any_export(tmp_path, monkeypatch):
+def test_indexed_page_limit_is_enforced_before_any_export(tmp_path, monkeypatch):
     source = make_source(tmp_path / "source.pdf")
     spec = plan(source)
     spec["pages"] = [{"id": str(i), "source": "s", "index": 0} for i in range(5_001)]
+    spec["bookmark_index_preview_id"] = "a" * 64
     monkeypatch.setattr(rpp, "export_binder", lambda _spec: pytest.fail("export must not run"))
     assert refusal(spec).code == "INVALID_BINDER"
+    assert refusal(spec, page=5_002).code == "INVALID_BINDER"
+    # Exactly at the indexed limit the plan is accepted, so only the (here
+    # stubbed) export decides. The appendix bound is unchanged too.
+    spec["pages"] = spec["pages"][:5_000]
+    monkeypatch.setattr(rpp, "export_binder", lambda _spec: (_ for _ in ()).throw(
+        ValueError("The printable index exceeds 64 appendix pages.")))
+    assert refusal(spec).code == "INDEX_INVALID"
+
+
+def test_unindexed_preview_reaches_physical_page_ten_thousand(tmp_path):
+    source = make_source(tmp_path / "source.pdf")
+    pages = [{"id": str(i), "source": "s", "index": 0, "rotate": 0} for i in range(9_999)]
+    pages.append({"id": "last", "source": "s", "index": 2, "rotate": 0})
+    spec = {"sources": {"s": str(source)}, "pages": pages, "bookmarks": [], "annotations": []}
+    result = preview(spec, 10_000, max_edge=256)
+    assert (result["page"], result["page_count"], result["binder_page_count"],
+            result["index_page_count"], result["page_kind"]) == (10_000, 10_000, 10_000, 0, "binder")
+    assert (result["width_px"], result["height_px"]) == (256, 256)
+    _, image = decoded(result)
+    # The last binder page is the cropped green square, not the first page's red.
+    centre = image.getpixel((128, 128))
+    assert centre[1] > 100 and centre[0] < 80
+    assert refusal(spec, page=10_001).code == "PAGE_OUT_OF_RANGE"
+    assert refusal(spec, page=2 ** 53 - 1).code == "PAGE_OUT_OF_RANGE"
 
 
 def test_index_pages_follow_binder_pages_and_use_the_actual_token(tmp_path):
@@ -336,7 +462,7 @@ def test_index_pages_follow_binder_pages_and_use_the_actual_token(tmp_path):
         assert (result["page_count"], result["binder_page_count"],
                 result["index_page_count"]) == (total, 3, counts["index_page_count"])
         assert result["page_kind"] == ("binder" if page <= 3 else "index")
-        image = assert_matches_reference(result, reference)
+        image = assert_matches_reference(result, reference, 700)
         if page > 3:
             assert image.getextrema()[0][0] < 255  # printed index text, not a blank sheet
     without = deepcopy(spec)
