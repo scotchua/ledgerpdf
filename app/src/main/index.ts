@@ -960,7 +960,7 @@ function registerIpc(): void {
   registerExceptionWorkbookIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, defaultDir: defaultSaveDir, hiddenDevTest: isDev && backgroundTest })
   registerFormCopyIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest })
   const isActiveWorkingCopy = (canonical: string): boolean => [...openWorkingCopies.values()].some(working => {
-    try { return realpathSync(working) === canonical } catch { return false }
+    try { return realpathSync.native(working) === canonical } catch { return false }
   })
   registerExtractPagesIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest, isActiveWorkingCopy })
   registerPdfAccessibilityIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest, isActiveWorkingCopy })

@@ -303,7 +303,8 @@ export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hidd
           (pin && source.preview !== pin))
         throw refuse(source.redaction ? 'The redaction source changed. Choose it and preview again.' :
           'The extraction selection changed. Preview the pages again.')
-      const canonical = realpathSync(source.chosen)
+      // Match fs.promises.realpath used when the source was picked, including Windows 8.3 paths.
+      const canonical = realpathSync.native(source.chosen)
       const info = statSync(canonical, { bigint: true })
       if (canonical !== source.canonical || !info.isFile() || info.dev !== source.dev ||
           info.ino !== source.ino || info.size > BigInt(MAX_SOURCE_BYTES) ||
