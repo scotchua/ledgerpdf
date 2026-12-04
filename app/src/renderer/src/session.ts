@@ -20,6 +20,7 @@ import { handoffSchema, type CompilationHandoff } from './handoff'
 import { footingExceptionCoverSnapshot, footingExceptionsSchema, migrateLegacyFootingExceptions, recordFootingException, type FootingException } from './footing-exceptions'
 import { z } from 'zod'
 import type { BookmarkIndexPlan, IndexBookmark } from '../../shared/bookmark-index'
+import type { RecipientPreviewBinder } from '../../shared/recipient-page-preview-desktop'
 import { checkGraphicState, usedGraphicAssets, type GraphicAsset, type GraphicStamp } from '../../shared/graphic-stamps'
 
 // v8 preserves figure destinations and independent footing exceptions.
@@ -3632,6 +3633,23 @@ export function toExportSpec(
     ...(embedSession && !flatten ? { session: toSaved(session) } : {}),
     output
   }
+}
+
+/**
+ * The recipient copy's spec for a page preview.
+ *
+ * Built by the real exporter with the real flatten, page-count and variance
+ * choices, so the picture is what the written file would contain. It carries no
+ * destination and no editable session (which holds private follow-ups), and the
+ * reviewed printable-index token only when the person chose to include the index.
+ */
+export function toRecipientPreviewBinder(
+  session: Session,
+  opts: Pick<ExportOptions, 'pageCounts' | 'includeVariance' | 'bookmarkIndexPreviewId'> = {}
+): RecipientPreviewBinder {
+  const { output: _output, session: _session, output_guard: _guard, ...spec } =
+    toExportSpec(session, '', { ...opts, flatten: true, embedSession: false })
+  return { ...spec, flatten: true }
 }
 
 // ---------------------------------------------------------------- validation

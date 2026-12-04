@@ -51,6 +51,7 @@ import { registerDocumentPropertiesIpc } from './document-properties'
 import { registerExtractPagesIpc } from './extract-pages'
 import { registerComparePagesIpc } from './compare-pages'
 import { registerPdfAccessibilityIpc } from './pdf-accessibility'
+import { registerRecipientPagePreviewIpc } from './recipient-page-preview'
 import { checkedIndexPreview, parseIndexPlan } from '../shared/bookmark-index'
 import { DOC_EXTS, IMAGE_EXTS, SHEET_EXTS, SOURCE_EXTS, isSourcePath } from '../shared/source-types'
 import {
@@ -965,6 +966,13 @@ function registerIpc(): void {
   registerPdfAccessibilityIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest, isActiveWorkingCopy })
   registerDocumentPropertiesIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest, isActiveWorkingCopy })
   registerComparePagesIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest })
+  // The same input grants the reader and the export writer use; no output grant is involved.
+  registerRecipientPagePreviewIpc({
+    ipcMain,
+    assertTrusted: assertTrustedIpc,
+    runEngine,
+    authorizeSource: (candidate) => assertAllowed(allowedInputs, candidate, 'source file')
+  })
 
   ipcMain.handle('dialog:saveBinderAs', async (_e, suggested: unknown) => {
     assertTrustedIpc(_e)

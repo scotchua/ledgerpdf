@@ -3426,6 +3426,24 @@ button.review-page-link {
   .preflight-index-destination { white-space: normal; }
 }
 
+.preflight-preview { display: grid; gap: 10px; margin-top: var(--lg); padding-top: var(--md); border-top: 1px solid var(--border); }
+.preflight-preview h3, .preflight-preview p { margin: 0; }
+.preflight-preview h3 { font-size: 15px; }
+.preflight-preview button, .preflight-preview input { min-height: 44px; }
+.preflight-preview > button { justify-self: start; }
+.preflight-preview button[aria-disabled="true"] { opacity: 0.55; cursor: default; }
+.preflight-preview button[aria-pressed="true"] { background: var(--primary); border-color: var(--primary); color: #fff; }
+.preflight-preview-nav, .preflight-preview-zoom { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sm); }
+.preflight-preview-nav form { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sm); }
+.preflight-preview-nav label { display: flex; align-items: center; gap: var(--sm); }
+.preflight-preview-nav input { width: 88px; padding-inline: 8px; }
+.preflight-preview-caption { color: var(--muted); font-size: 12px; min-height: 1.4em; }
+.preflight-preview-error { color: var(--warning); }
+.preflight-preview-viewer { max-height: 60vh; overflow: auto; background: var(--bg);
+  border: 1px solid var(--border); border-radius: var(--r-sm); }
+.preflight-preview-viewer img { display: block; background: #fff; }
+.preflight-preview-viewer:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+
 button.preflight-anyway {
   color: var(--warning);
 }

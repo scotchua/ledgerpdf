@@ -1,5 +1,7 @@
 import { footingPageLocation, type ReviewSnapshot } from '../review'
 import type { BookmarkIndexPreview } from '../../../shared/bookmark-index'
+import type { RecipientPreviewSource } from '../recipient-preview'
+import { RecipientPagePreview } from './RecipientPagePreview'
 
 /**
  * The deliberate boundary between a working binder and the permanent copy.
@@ -20,7 +22,8 @@ export function SendOutPreflight({
   indexError,
   includeIndex,
   onPreviewIndex,
-  onIncludeIndex
+  onIncludeIndex,
+  recipientPreview
 }: {
   snapshot: ReviewSnapshot
   confirmAnyway: boolean
@@ -34,6 +37,8 @@ export function SendOutPreflight({
   includeIndex: boolean
   onPreviewIndex: () => void
   onIncludeIndex: (included: boolean) => void
+  /** When present, offers an on-request picture of one page of the recipient copy. */
+  recipientPreview?: RecipientPreviewSource | null
 }): React.JSX.Element {
   const attention = snapshot.readiness.filter((finding) => finding.level === 'attention')
   const advisories = snapshot.readiness.filter((finding) => finding.level === 'advisory')
@@ -141,6 +146,8 @@ export function SendOutPreflight({
               </label>
             </div>}
           </section>
+
+          {recipientPreview && <RecipientPagePreview source={recipientPreview} />}
         </div>
 
         <footer className="preflight-actions">

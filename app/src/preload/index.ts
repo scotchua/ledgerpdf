@@ -15,6 +15,7 @@ import type { CropPageInfo, CropPagePlan, CropPagePreview } from '../shared/crop
 import type { SearchableCopyBackend, SearchableCopyPreview } from '../shared/searchable-copy'
 import type { RedactionBatchArea, RedactionBatchPreview, RedactionCopyInfo, RedactionCopyPreview } from '../shared/redaction-copy'
 import type { BookmarkIndexPlan, BookmarkIndexPreview } from '../shared/bookmark-index'
+import type { RecipientPagePreviewReply, RecipientPagePreviewRequest } from '../shared/recipient-page-preview-desktop'
 import type { ExceptionRegister, RegisterPreview } from '../shared/exception-register'
 import type { CompareSide, CompareSelection, ComparePageRequest, ComparePageResult, CompareRangeRequest,
   CompareRangeResult } from '../shared/compare-pages'
@@ -63,6 +64,9 @@ const api = {
     ipcRenderer.invoke('engine:probe', filePath),
   bookmarkIndexPreview: (plan: BookmarkIndexPlan): Promise<BookmarkIndexPreview> =>
     ipcRenderer.invoke('engine:bookmarkIndexPreview', plan),
+  /** One page of the recipient copy as a PNG. Returns data only; nothing is written. */
+  recipientPagePreview: (request: RecipientPagePreviewRequest): Promise<RecipientPagePreviewReply> =>
+    ipcRenderer.invoke('engine:recipientPagePreview', request),
   exceptionRegisterPreview: (plan: ExceptionRegister): Promise<RegisterPreview> =>
     ipcRenderer.invoke('exceptionRegister:preview', plan),
   exceptionRegisterPrepare: (plan: ExceptionRegister, previewId: string): Promise<{ grantId: string } | null> =>

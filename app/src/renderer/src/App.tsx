@@ -20,6 +20,7 @@ import { resolveHandoffItem } from './handoff'
 import { filingSections, recordReviewerFiling } from './review-filing'
 import { SendOutPreflight } from './components/SendOutPreflight'
 import type { BookmarkIndexPreview } from '../../shared/bookmark-index'
+import type { RecipientPreviewSource } from './recipient-preview'
 import { MarkInspector } from './components/MarkInspector'
 import { ShapeInspector } from './components/ShapeInspector'
 import { Keypad } from './components/Keypad'
@@ -114,6 +115,7 @@ import {
   numbering,
   bookmarkIndexPlan,
   toExportSpec,
+  toRecipientPreviewBinder,
   updateMark,
   updateShape,
   updateTape,
@@ -398,6 +400,26 @@ export default function App(): React.JSX.Element {
       if (run === indexPreviewGeneration.current) setIndexPreviewBusy(false)
     }
   }, [sendPreflightOpen, indexPlanState, indexPreviewBusy])
+  // One frozen choice for the page preview. Any change to the binder, the page
+  // count or variance options, or the index decision makes a new object, which
+  // discards whatever the preview was showing. Nothing is built until asked.
+  const recipientPreviewSource = useMemo<RecipientPreviewSource | null>(() => {
+    if (!sendPreflightOpen || session.pages.length === 0) return null
+    const reviewedIndex = indexIncluded ? activeIndexPreview : null
+    return {
+      binderPages: session.pages.length,
+      indexPages: reviewedIndex?.index_page_count ?? 0,
+      currentPage: () => {
+        const live = liveRefs.current
+        return live.session.pages.findIndex((page) => page.id === live.currentId) + 1 || 1
+      },
+      buildBinder: () => toRecipientPreviewBinder(session, {
+        pageCounts,
+        includeVariance: includeTapeVariance,
+        ...(reviewedIndex ? { bookmarkIndexPreviewId: reviewedIndex.preview_id } : {})
+      })
+    }
+  }, [sendPreflightOpen, session, pageCounts, includeTapeVariance, indexIncluded, activeIndexPreview])
   const [liveOn, setLiveOn] = useState(false)
   /**
    * The initials question, open.
@@ -4134,6 +4156,7 @@ export default function App(): React.JSX.Element {
           indexBusy={indexPreviewBusy}
           indexError={indexPlanState?.error ?? indexPreviewError}
           includeIndex={indexIncluded && !!activeIndexPreview}
+          recipientPreview={recipientPreviewSource}
           onPreviewIndex={() => { void previewBookmarkIndex() }}
           onIncludeIndex={(included) => setIndexIncluded(included && !!activeIndexPreview)}
           onArmAnyway={() => {
