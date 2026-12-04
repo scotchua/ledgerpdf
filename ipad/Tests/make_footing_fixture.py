@@ -1,0 +1,251 @@
+"""Synthetic binders for the iPad Footing Exceptions panel.
+
+Usage: engine/.venv/bin/python ipad/Tests/make_footing_fixture.py <output-directory>
+
+Everything above `make` is standard library only, so the input contract can be
+checked with `python3 -m unittest ipad.Tests.test_footing_fixture` and nothing
+installed. PDF generation needs pikepdf and the existing engine, and imports
+them inside `make`. The data is invented; no client information is used.
+
+Contract the iPad tests rely on (physical page numbers are 1-based):
+  * pg_target sits at physical page 3 although its source index is 0, has the
+    Reviewed status, one follow-up and a $250.00 finding (fx_1).
+  * Physical pages 1 and 3 share the displayed label T.
+  * pg_deleted is gone. Its finding (fx_2) records former page 2 / B, and the
+    current page 2 has that same number and label under a different ID.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+PAYLOAD_NAME = "workpaper.session.json"
+PAGE_SIZE = (612, 792)
+#: Native PDF page labels for physical pages 1 to 4.
+PAGE_LABELS = ("T", "B", "T", "D")
+
+TARGET_ID = "pg_target"
+DELETED_ID = "pg_deleted"
+CURRENT_TWO_ID = "pg_current_two"
+TARGET_PHYSICAL_PAGE = 3
+TARGET_SOURCE_INDEX = 0
+TARGET_FINDING_ID = "fx_1"
+REMOVED_FINDING_ID = "fx_2"
+
+#: variant -> file name in the app's Documents folder.
+FILENAMES = {
+    "valid": "ledgerpdf-footing-test.pdf",
+    "empty": "ledgerpdf-footing-empty.pdf",
+    "omitted": "ledgerpdf-footing-omitted.pdf",
+    "corrupt": "ledgerpdf-footing-corrupt.pdf",
+    "fallback": "ledgerpdf-footing-fallback.pdf",
+    "conflict": "ledgerpdf-footing-conflict.pdf",
+    "geometry": "ledgerpdf-footing-geometry.pdf",
+    "ordinary": "ledgerpdf-footing-ordinary.pdf",
+}
+
+#: variant -> (document anchor, page anchor). Kinds: valid, truncated,
+#: bad_hash, other_session, absent. `geometry` also rotates a page after writing.
+CARRIER_PLAN = {
+    "valid": ("valid", "valid"),
+    "empty": ("valid", "valid"),
+    "omitted": ("valid", "valid"),
+    "corrupt": ("truncated", "bad_hash"),
+    "fallback": ("truncated", "valid"),
+    "conflict": ("valid", "other_session"),
+    "geometry": ("valid", "valid"),
+    "ordinary": ("absent", "absent"),
+}
+
+
+def _pages() -> list[dict]:
+    # Array position is the physical page. `index` is the source page and is
+    # deliberately different for the target.
+    return [
+        {"id": "pg_front", "source": "src_1", "index": 1, "rotate": 0,
+         "w": 612.0, "h": 792.0, "sourceLabel": "T"},
+        {"id": CURRENT_TWO_ID, "source": "src_1", "index": 2, "rotate": 0,
+         "w": 612.0, "h": 792.0, "sourceLabel": "B"},
+        {"id": TARGET_ID, "source": "src_1", "index": TARGET_SOURCE_INDEX, "rotate": 0,
+         "w": 612.0, "h": 792.0, "sourceLabel": "T"},
+        {"id": "pg_tail", "source": "src_1", "index": 3, "rotate": 0,
+         "w": 612.0, "h": 792.0, "sourceLabel": "D"},
+    ]
+
+
+def _findings(target_detail: str) -> list[dict]:
+    return [
+        {
+            "actor": "human",
+            "author": "Zoë 同",
+            "created": "2026-03-02T15:04:05.250Z",
+            "detail": target_detail,
+            "followUps": [{
+                "actor": "human",
+                "at": "2026-03-03T09:00:00.000Z",
+                "by": "ZR",
+                "reason": "Asked the client for the invoice behind the $250.00 difference.",
+            }],
+            "id": TARGET_FINDING_ID,
+            "page": TARGET_ID,
+        },
+        {
+            "actor": "agent",
+            "author": "",
+            "created": "2026-03-01T10:00:00.000Z",
+            "detail": "Former schedule did not foot. Difference $75.00.",
+            "followUps": [],
+            "id": REMOVED_FINDING_ID,
+            "page": DELETED_ID,
+            "removedPage": {"pageNumber": 2, "label": "B"},
+            "run": "run_1",
+        },
+    ]
+
+
+TARGET_DETAIL = ("Schedule B does not foot: lines add to $4,750.00, page states "
+                 "$5,000.00. Difference $250.00.")
+
+
+def build_session(variant: str = "valid") -> dict | None:
+    """The editable session as the desktop writer would hand it to the engine."""
+    if variant == "ordinary":
+        return None
+    session: dict = {
+        "formatVersion": 13,
+        "seq": 12,
+        "reviewer": "ZR",
+        "sources": [{"id": "src_1", "path": "synthetic-source.pdf", "name": "synthetic-source.pdf",
+                     "nPages": 4, "kind": "pdf", "outline": []}],
+        "pages": _pages(),
+        "statuses": {TARGET_ID: "Reviewed"},
+    }
+    if variant == "empty":
+        session["footingExceptions"] = []
+    elif variant != "omitted":
+        session["footingExceptions"] = _findings(TARGET_DETAIL)
+    return session
+
+
+def build_other_session() -> dict:
+    """A second, individually valid session whose finding text differs."""
+    session = build_session("valid")
+    assert session is not None
+    session["footingExceptions"] = _findings(TARGET_DETAIL.replace("$250.00", "$205.00"))
+    return session
+
+
+def canonical_body(session: dict) -> bytes:
+    """Python's compact, sorted, ASCII-escaped session: the checksummed bytes."""
+    return json.dumps(session, separators=(",", ":"), sort_keys=True).encode("utf-8")
+
+
+def page_geometry_spelling(page_count: int = len(PAGE_LABELS)) -> list[str]:
+    """The exact per-page text the writer hashes, for the fixture's blank pages."""
+    width, height = PAGE_SIZE
+    box = f"[0.0,0.0,{float(width)},{float(height)}]"
+    return [f'{{"crop":{box},"i":{i},"media":{box},"rotate":0}}' for i in range(page_count)]
+
+
+def page_geometry_sha256(page_count: int = len(PAGE_LABELS)) -> str:
+    digest = hashlib.sha256()
+    for line in page_geometry_spelling(page_count):
+        digest.update(line.encode("utf-8"))
+    return digest.hexdigest()
+
+
+def envelope_bytes(session: dict, geometry_sha256: str) -> bytes:
+    """The writer's envelope shape, without the PDF libraries."""
+    body = canonical_body(session)
+    envelope = {
+        "wpt_session_version": 1,
+        "written_by": "ledgerpdf/fixture",
+        "payload_sha256": hashlib.sha256(body).hexdigest(),
+        "binder_fingerprint": {"algo": "page-geometry-v1", "sha256": geometry_sha256},
+        "session": session,
+    }
+    return json.dumps(envelope, separators=(",", ":"), sort_keys=True).encode("utf-8")
+
+
+# ------------------------------------------------------------------ PDF output
+
+
+def _truncated(data: bytes) -> bytes:
+    return data[: len(data) // 2]
+
+
+def _bad_hash(data: bytes) -> bytes:
+    envelope = json.loads(data.decode("utf-8"))
+    envelope["payload_sha256"] = "0" * 64
+    return json.dumps(envelope, separators=(",", ":"), sort_keys=True).encode("utf-8")
+
+
+def make(directory: Path) -> dict[str, Path]:
+    """Write every variant into `directory`. Needs pikepdf and the engine."""
+    import pikepdf
+    from pikepdf import Array, Dictionary, Name, NumberTree, String
+
+    engine = Path(__file__).resolve().parents[2] / "engine"
+    sys.path.insert(0, str(engine))
+    from workpaper_engine import session_store
+
+    directory.mkdir(parents=True, exist_ok=True)
+    written: dict[str, Path] = {}
+
+    def blank_pdf() -> "pikepdf.Pdf":
+        pdf = pikepdf.new()
+        for number in range(len(PAGE_LABELS)):
+            page = pdf.add_blank_page(page_size=PAGE_SIZE)
+            font = pdf.make_indirect(Dictionary(Type=Name.Font, Subtype=Name.Type1,
+                                                BaseFont=Name.Helvetica))
+            page.obj["/Resources"] = Dictionary(Font=Dictionary(F1=font))
+            page.obj["/Contents"] = pdf.make_stream(
+                f"BT /F1 24 Tf 72 700 Td (Synthetic page {number + 1}) Tj ET".encode("ascii"))
+        labels = NumberTree.new(pdf)
+        pdf.Root.PageLabels = labels.obj
+        for index, label in enumerate(PAGE_LABELS):
+            labels[index] = Dictionary(P=String(label))
+        return pdf
+
+    def anchor(pdf: "pikepdf.Pdf", data: bytes, owner: "pikepdf.Object", named: bool) -> None:
+        spec = session_store._new_spec(pdf, data)
+        if named:
+            pdf.attachments[PAYLOAD_NAME] = spec
+            session_store._append_af(pdf, owner, pdf.attachments[PAYLOAD_NAME].obj)
+        else:
+            session_store._append_af(pdf, owner, spec.obj)
+
+    for variant, filename in FILENAMES.items():
+        pdf = blank_pdf()
+        session = build_session(variant)
+        document_kind, page_kind = CARRIER_PLAN[variant]
+        if session is not None:
+            assert page_geometry_sha256() == session_store.page_geometry_fingerprint(pdf)
+            if (document_kind, page_kind) == ("valid", "valid"):
+                session_store.embed_session(pdf, session)  # the real writer
+            else:
+                good = session_store._envelope_bytes(session, pdf)
+                other = session_store._envelope_bytes(build_other_session(), pdf)
+                data = {"valid": good, "truncated": _truncated(good), "bad_hash": _bad_hash(good),
+                        "other_session": other}
+                anchor(pdf, data[document_kind], pdf.Root, named=True)
+                anchor(pdf, data[page_kind], pdf.pages[0].obj, named=False)
+        if variant == "geometry":
+            pdf.pages[1].obj["/Rotate"] = 90  # after writing: the layout moved underneath
+        target = directory / filename
+        pdf.save(target)
+        pdf.close()
+        written[variant] = target
+
+    with pikepdf.open(written["valid"]) as reopened:
+        result = session_store.read_session(reopened)
+        if not (result.get("found") and result.get("payload_intact") and result.get("geometry_matches")):
+            raise RuntimeError(f"fixture did not round-trip through the engine: {result}")
+    return written
+
+
+if __name__ == "__main__":
+    for name, path in make(Path(sys.argv[1])).items():
+        print(f"{name}: {path}")

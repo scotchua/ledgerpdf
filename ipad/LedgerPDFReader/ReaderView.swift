@@ -35,6 +35,10 @@ struct ReaderView: View {
     @State private var pageLinksFocusTarget: NavigationTarget?
     @State private var pageLinksRefusal: String?
     @AccessibilityFocusState private var pageLinksButtonFocused: Bool
+    @State private var showingFooting = false
+    @State private var footingFocusTarget: NavigationTarget?
+    @State private var footingFocusDocument: LocalPDF?
+    @AccessibilityFocusState private var footingButtonFocused: Bool
     @State private var showingInk = false
     @State private var selectedComment: ReaderPDFComment?
     @State private var commentFocusRevision: String?
@@ -239,6 +243,36 @@ struct ReaderView: View {
                     .id(opened.sourceSHA256)
                 }
             }
+            .sheet(isPresented: $showingFooting, onDismiss: {
+                defer { footingFocusTarget = nil; footingFocusDocument = nil }
+                guard let pdf else { return }
+                if let target = footingFocusTarget, pdf === footingFocusDocument,
+                   pdf.currentTarget == target {
+                    focusPosition(after: target, in: pdf)
+                } else {
+                    footingButtonFocused = true
+                }
+            }) {
+                if let opened = pdf {
+                    ReaderFootingPanel(document: opened, onSelect: { report, row in
+                        // A live row is revalidated against the exact opened bytes and
+                        // the current viewport; a removed or stale row cannot move us.
+                        guard self.pdf === opened, let viewport = visibleViewport(in: opened),
+                              let target = opened.go(toFootingException: row, in: report, from: viewport) else {
+                            message = "The finding, document or reading position changed. Open Footing exceptions again."
+                            showingFooting = false
+                            return
+                        }
+                        footingFocusDocument = opened
+                        footingFocusTarget = target
+                        showingFooting = false
+                        navigate(target, in: opened)
+                    }, onClose: {
+                        showingFooting = false
+                    })
+                    .id(opened.sourceSHA256)
+                }
+            }
             .sheet(isPresented: $showingInk) {
                 if let opened = pdf {
                     ReaderInkPanel(document: opened, pageIndex: currentPageIndex,
@@ -384,6 +418,9 @@ struct ReaderView: View {
                 invalidateFind(clearWorker: true)
                 invalidateOutline()
                 cancelNote()
+                showingFooting = false
+                footingFocusDocument = nil
+                footingFocusTarget = nil
                 pageLinksRequest = nil
                 pageLinksFocusDocument = nil
                 pageLinksFocusTarget = nil
@@ -737,6 +774,27 @@ struct ReaderView: View {
                     .keyboardShortcut("k", modifiers: [.command, .shift])
                     .accessibilityFocused($pageLinksButtonFocused)
                     .accessibilityIdentifier("reader.links.open")
+                    Button {
+                        guard !showingInk, !showingLabels, !showingComments, !showingImporter,
+                              !showingNoteDraft, highlightRequest == nil, !outlineSheet,
+                              pageLinksRequest == nil else { return }
+                        pageEntryFocused = false
+                        showingFind = false
+                        closeOutline(restoreFocus: false)
+                        cancelNote()
+                        footingFocusDocument = nil
+                        footingFocusTarget = nil
+                        showingFooting = true
+                    } label: {
+                        Text("Footing exceptions")
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+                    .keyboardShortcut("e", modifiers: [.command, .shift])
+                    .accessibilityFocused($footingButtonFocused)
+                    .accessibilityIdentifier("reader.footing.open")
                 }
             }
             if noteArmed {
@@ -798,6 +856,9 @@ struct ReaderView: View {
     }
 
     private func open(_ url: URL) {
+        showingFooting = false
+        footingFocusDocument = nil
+        footingFocusTarget = nil
         showingInk = false
         showingLabels = false
         showingComments = false

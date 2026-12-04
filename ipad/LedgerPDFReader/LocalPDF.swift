@@ -139,6 +139,35 @@ final class LocalPDF {
         return current
     }
 
+    /// Read the saved footing register from an independent immutable snapshot,
+    /// off the main thread and cancellable. PDFKit display objects are not used.
+    func footingExceptions() async throws -> ReaderFootingReport {
+        let bytes = snapshot
+        let revision = sourceSHA256
+        let task = Task.detached(priority: .userInitiated) {
+            try ReaderFootingReader.read(snapshot: bytes, sourceSHA256: revision)
+        }
+        return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+    }
+
+    /// Only a verified, uniquely resolved live finding can move the reader. The
+    /// physical page comes from the stable page ID's position in the saved page
+    /// list, never from a label, a source index, or the nearest page. A removed
+    /// finding has no destination, so it neither moves nor records history.
+    @discardableResult
+    func go(toFootingException row: ReaderFootingRow, in report: ReaderFootingReport,
+            from viewport: NavigationViewport) -> NavigationTarget? {
+        guard report.sourceSHA256 == sourceSHA256, report.pageCount == pageCount,
+              report.containsExact(row), row.navigable,
+              case .live(let index) = row.location,
+              index >= 0, index < pageCount, page(at: index) != nil,
+              let source = measuredSourceForHistory(viewport) else { return nil }
+        let target = NavigationTarget(pageIndex: index, point: nil)
+        pushHistory(source)
+        current = target
+        return target
+    }
+
     func savedComments() async throws -> ReaderCommentIndex {
         let bytes = snapshot
         let revision = sourceSHA256

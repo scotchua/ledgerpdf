@@ -19,7 +19,15 @@ struct LedgerPDFReaderApp: App {
                 ("--reader-highlight-fixture", "ledgerpdf-highlight-test.pdf"),
                 ("--reader-note-fixture", "ledgerpdf-note-test.pdf"),
                 ("--reader-note-protected-fixture", "ledgerpdf-note-protected-test.pdf"),
-                ("--reader-note-source-change-fixture", "ledgerpdf-note-change-test.pdf")
+                ("--reader-note-source-change-fixture", "ledgerpdf-note-change-test.pdf"),
+                ("--reader-footing-fixture", "ledgerpdf-footing-test.pdf"),
+                ("--reader-footing-empty-fixture", "ledgerpdf-footing-empty.pdf"),
+                ("--reader-footing-omitted-fixture", "ledgerpdf-footing-omitted.pdf"),
+                ("--reader-footing-corrupt-fixture", "ledgerpdf-footing-corrupt.pdf"),
+                ("--reader-footing-fallback-fixture", "ledgerpdf-footing-fallback.pdf"),
+                ("--reader-footing-conflict-fixture", "ledgerpdf-footing-conflict.pdf"),
+                ("--reader-footing-geometry-fixture", "ledgerpdf-footing-geometry.pdf"),
+                ("--reader-footing-ordinary-fixture", "ledgerpdf-footing-ordinary.pdf")
             ]
             if let (argument, filename) = fixtures.first(where: { ProcessInfo.processInfo.arguments.contains($0.0) }) {
                 let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
