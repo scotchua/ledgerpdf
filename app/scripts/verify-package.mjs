@@ -95,7 +95,7 @@ const entries = new Set(listPackage(asarPath).map((entry) => entry.split(path.se
 // runtime dependency before Electron blocks on a native missing-module dialog.
 for (const entry of entries) {
   if (!entry.startsWith('/out/main/') || !/\.[cm]?js$/.test(entry)) continue
-  const code = extractFile(asarPath, entry.slice(1)).toString('utf8')
+  const code = extractFile(asarPath, path.normalize(entry.slice(1))).toString('utf8')
   if (/require\(["'](?:zod|proper-lockfile)(?:\/[^"']*)?["']\)/.test(code)) {
     throw new Error(`Packaged main leaves a runtime dependency external: ${entry}`)
   }
