@@ -42,6 +42,10 @@ Versioning once a stable compatibility promise is published.
 
 ### Fixed
 
+- Calculator tape captions and drags are now undoable. A focused caption edit
+  and a drag each make one undo step while the binder updates live. A tap, an
+  unchanged caption, a drag back to the start, or a cancelled drag adds no step
+  and keeps the undo and redo history intact.
 - Inspector notes, author initials and stamp text now update the binder while
   typing, so changing selection cannot discard an edit. Each focused edit is
   one undo step; Escape cancels it without overwriting a later external update.

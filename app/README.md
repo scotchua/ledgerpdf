@@ -1655,8 +1655,13 @@ Findings from dogfooding actual tax-software output, each pinned by a test:
 - Paired connectors support exact cross-references. The amount-comparison
   tool `binder_tie` creates page-level links. There is no
   general-purpose link inspector or arbitrary link-rectangle authoring yet.
-- A tape's caption and drag position are not individually undoable — they fold
-  into the undo entry that opened the gesture, like the reviewer-initials field.
+- A tape's caption and drag position change the binder as you type or drag, and
+  each focused caption edit or each drag is one shared undo step. A tap, a
+  caption left unchanged, a drag back to where it began, or a cancelled drag adds
+  no step and leaves the undo and redo history exactly as it was. Another edit,
+  a new gesture, or undo or redo ends the step, so typing afterwards starts a
+  new one. Tape lines, printed-figure links and open footing exceptions are not
+  touched by either gesture.
 - Flatten burns **our** marks only; annotations that came in on a source page
   stay annotations. Deliberate for now — worth revisiting when a binder first
   goes to someone outside the firm.
