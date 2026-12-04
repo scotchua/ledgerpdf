@@ -484,7 +484,7 @@ export function Keypad({
         <div className="kp-copy-actions">
           <button type="button" aria-describedby={locked ? 'kp-copy-context' : undefined}
             onClick={(event) => { if (event.nativeEvent.isTrusted) void copyTape('total') }}>Copy total</button>
-          <button type="button" aria-describedby={locked ? 'kp-copy-context' : undefined}
+          <button type="button" data-tape-copy-rows aria-describedby={locked ? 'kp-copy-context' : undefined}
             onClick={(event) => { if (event.nativeEvent.isTrusted) void copyTape('rows') }}>Copy rows</button>
           <button type="button" className="kp-grand-total" onClick={onGrandTotal}
             title="Select saved tapes for a read-only grand total">Grand total…</button>

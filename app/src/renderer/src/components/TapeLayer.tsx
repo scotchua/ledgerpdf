@@ -292,6 +292,20 @@ export function TapeLayer({
                 Paste amounts into this tape
               </button>
             )}
+            {active && (
+              <button
+                type="button"
+                className="tape-position-skip tape-copy-skip"
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  // Navigation only: focus the real button. Never click or copy.
+                  document.querySelector<HTMLButtonElement>('.keypad [data-tape-copy-rows]')?.focus()
+                }}
+              >
+                Go to Copy rows
+              </button>
+            )}
             {active ? (
               <>
                 <TapeCaption

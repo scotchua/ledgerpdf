@@ -1038,6 +1038,13 @@ button.link {
   bottom: auto;
 }
 
+.tape-copy-skip:focus,
+.tape-copy-skip:focus-visible {
+  top: 100%;
+  bottom: auto;
+  margin-top: 26px;
+}
+
 .tape-close {
   position: absolute;
   top: -9px;
@@ -2069,6 +2076,8 @@ button.link {
 /* the tape's lines, editable */
 .kp-tape {
   max-height: 160px;
+  /* Never let the flex column squeeze the tape when the copy fallback appears; the keypad scrolls instead. */
+  flex: none;
   overflow-y: auto;
   border-bottom: 1px solid var(--border);
   font-family: var(--mono);
