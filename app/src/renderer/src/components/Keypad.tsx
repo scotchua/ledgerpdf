@@ -1,6 +1,14 @@
 import { useEffect, useRef, useState } from 'react'
 import { TapeSourcePicker, type TapeSourceCandidate } from './TapeSourcePicker'
 import { tapeExport, tapeRowsTsv } from '../tape-export'
+import {
+  openPlacementDraft,
+  placementDraftIsCurrent,
+  planPlacement,
+  type TapePlacementDraft,
+  type TapePlacementOutcome
+} from '../tape-placement'
+import { placementFieldKey } from '../tape-ui-routing'
 import { formatCalculatorMemoryCents, readCalculatorMemory } from '../calculator-memory'
 import {
   TAPE_OPS,
@@ -97,6 +105,7 @@ export function Keypad({
   onClose,
   onNewTape,
   onSize,
+  onPlace,
   onPickSource,
   onJumpSource,
   onCompareStated,
@@ -116,6 +125,8 @@ export function Keypad({
   onClose: () => void
   onNewTape: () => void
   onSize: (size: number) => void
+  /** Moves this tape's center as one undoable step, only if it is still where `expected` says. */
+  onPlace: (expected: { tapeId: string; nx: number; ny: number }, target: { nx: number; ny: number }) => TapePlacementOutcome
   onPickSource: (index: number | null, candidate: TapeSourceCandidate) => void
   onJumpSource: (source: TapeSource) => void
   onCompareStated: (raw: string, choice: TapeSourceCandidate | undefined, chosenRevision: number | undefined,
@@ -139,6 +150,57 @@ export function Keypad({
   const [memoryFeedback, setMemoryFeedback] = useState('')
   const panel = useRef<HTMLDivElement>(null)
   const copyRequest = useRef(0)
+
+  // Typed placement. The draft is bound to this tape and the coordinates it was
+  // opened on; anything that moves the tape underneath it discards the draft.
+  const [placement, setPlacement] = useState<TapePlacementDraft | null>(null)
+  const [placementNote, setPlacementNote] = useState('')
+  const [placementError, setPlacementError] = useState<{ axis: 'x' | 'y'; message: string } | null>(null)
+  const placementTrigger = useRef<HTMLButtonElement>(null)
+  const placementX = useRef<HTMLInputElement>(null)
+  const placementY = useRef<HTMLInputElement>(null)
+  const placementBox = useRef<HTMLDivElement>(null)
+  const closePlacement = (note = ''): void => {
+    setPlacement(null)
+    setPlacementError(null)
+    setPlacementNote(note)
+    placementTrigger.current?.focus()
+  }
+  const openPlacement = (): void => {
+    setPlacementNote('')
+    setPlacementError(null)
+    setPlacement(openPlacementDraft(tape))
+    requestAnimationFrame(() => placementX.current?.select())
+  }
+  const applyPlacement = (): void => {
+    if (!placement) return
+    const plan = planPlacement(placement, tape)
+    if (plan.kind === 'stale') return closePlacement('The tape moved. Position entry was discarded. Open Position to try again.')
+    if (plan.kind === 'invalid') {
+      setPlacementError({ axis: plan.axis, message: plan.message })
+      ;(plan.axis === 'x' ? placementX : placementY).current?.focus()
+      return
+    }
+    if (plan.kind === 'unchanged') return closePlacement('Position unchanged.')
+    // Close the draft first so the move below cannot read as a stale entry.
+    const expected = { tapeId: placement.tapeId, nx: placement.nx, ny: placement.ny }
+    setPlacement(null)
+    setPlacementError(null)
+    const outcome = onPlace(expected, { nx: plan.nx, ny: plan.ny })
+    closePlacement(outcome === 'moved' ? 'Tape moved.'
+      : outcome === 'unchanged' ? 'Position unchanged.'
+      : 'The tape moved or changed. Position was not applied.')
+  }
+  // Selection or placement changed under an open draft (drag, undo, agent edit):
+  // refuse it rather than apply numbers typed against a different spot.
+  useEffect(() => {
+    if (!placement || placementDraftIsCurrent(placement, tape)) return
+    const hadFocus = !!placementBox.current?.contains(document.activeElement)
+    setPlacement(null)
+    setPlacementError(null)
+    setPlacementNote('The tape moved. Position entry was discarded. Open Position to try again.')
+    if (hadFocus) placementTrigger.current?.focus()
+  }, [placement, tape.id, tape.nx, tape.ny])
   const exported = tapeExport(tape)
   const rowText = tapeRowsTsv(tape)
   const copyKey = JSON.stringify([tape.id, exported.total, rowText, tape.footing])
@@ -188,7 +250,7 @@ export function Keypad({
     // Mouse and pen can move the floating pad on a wide desktop. Compact
     // layouts dock it, and a finger on the header is a tap rather than a drag.
     if (e.pointerType === 'touch' || window.matchMedia('(pointer: coarse), (max-width: 1100px)').matches) return
-    if ((e.target as HTMLElement).closest('button, input, select, .kp-source-picker')) return
+    if ((e.target as HTMLElement).closest('button, input, select, label, .kp-source-picker')) return
     e.preventDefault()
     const rect = panel.current!.getBoundingClientRect()
     const offX = e.clientX - rect.left
@@ -474,6 +536,73 @@ export function Keypad({
         >
           =
         </button>
+      </div>
+
+      {/* Typed placement lives here, not on the card: the card can sit at a page
+          edge where a floating control would be clipped or untappable, and the
+          keypad is always on screen, footed or not. */}
+      <div
+        className="kp-position"
+        ref={placementBox}
+        onKeyDown={(event) => {
+          if (placement && event.key === 'Escape') {
+            event.preventDefault()
+            event.stopPropagation()
+            closePlacement()
+          }
+        }}
+      >
+        <button
+          ref={placementTrigger}
+          type="button"
+          className="kp-position-toggle"
+          aria-expanded={!!placement}
+          aria-controls="kp-position-panel"
+          title="Place this tape's center at a horizontal and vertical percentage of the page"
+          onClick={() => (placement ? closePlacement() : openPlacement())}
+        >
+          Position…
+        </button>
+        <span className="kp-position-note" role="status" aria-live="polite">{placementNote}</span>
+        {placement && (
+          <div id="kp-position-panel" className="kp-position-panel" role="group" aria-label="Tape position, center of the tape">
+            <label className="kp-position-field">
+              <span>X · from left (%)</span>
+              <input
+                ref={placementX}
+                inputMode="decimal"
+                enterKeyHint="done"
+                value={placement.x}
+                aria-invalid={placementError?.axis === 'x'}
+                aria-describedby={placementError ? 'kp-position-error' : undefined}
+                onChange={(event) => { setPlacement({ ...placement, x: event.target.value }); setPlacementError(null) }}
+                onKeyDown={(event) => {
+                  if (placementFieldKey(event.key) === 'apply') { event.preventDefault(); applyPlacement() }
+                }}
+              />
+            </label>
+            <label className="kp-position-field">
+              <span>Y · from top (%)</span>
+              <input
+                ref={placementY}
+                inputMode="decimal"
+                enterKeyHint="done"
+                value={placement.y}
+                aria-invalid={placementError?.axis === 'y'}
+                aria-describedby={placementError ? 'kp-position-error' : undefined}
+                onChange={(event) => { setPlacement({ ...placement, y: event.target.value }); setPlacementError(null) }}
+                onKeyDown={(event) => {
+                  if (placementFieldKey(event.key) === 'apply') { event.preventDefault(); applyPlacement() }
+                }}
+              />
+            </label>
+            <div className="kp-position-actions">
+              <button type="button" className="kp-position-apply" onClick={applyPlacement}>Apply</button>
+              <button type="button" onClick={() => closePlacement()}>Cancel</button>
+            </div>
+            {placementError && <p id="kp-position-error" className="kp-position-error" role="alert">{placementError.message}</p>}
+          </div>
+        )}
       </div>
 
       <div className="kp-foot">

@@ -36,6 +36,7 @@
     "verify:tape-clipboard": "esbuild scripts/verify-tape-export.ts --bundle --platform=node --format=cjs --outfile=out/verify-tape-export.cjs --log-level=warning && node out/verify-tape-export.cjs && esbuild scripts/verify-agent-tape-ui.mjs --bundle --platform=node --format=cjs --jsx=automatic --outfile=out/verify-agent-tape-ui.cjs --log-level=warning && node out/verify-agent-tape-ui.cjs && npm run build:mcp && node scripts/verify-tape-clipboard.mjs",
     "verify:calculator-memory": "esbuild scripts/verify-calculator-memory.ts --bundle --platform=node --format=cjs --outfile=out/verify-calculator-memory.cjs --log-level=warning && node out/verify-calculator-memory.cjs && npm run build:mcp && node scripts/verify-calculator-memory-mcp.mjs",
     "verify:tape-history": "esbuild scripts/verify-tape-history.ts --bundle --platform=node --format=cjs --outfile=out/verify-tape-history.cjs --log-level=warning && node out/verify-tape-history.cjs",
+    "verify:tape-placement": "esbuild scripts/verify-tape-placement.ts --bundle --platform=node --format=cjs --outfile=out/verify-tape-placement.cjs --log-level=warning && node out/verify-tape-placement.cjs",
     "verify:tape-grand-total":"esbuild scripts/verify-tape-grand-total.ts --bundle --platform=node --format=cjs --outfile=out/verify-tape-grand-total.cjs --log-level=warning && node out/verify-tape-grand-total.cjs && npm run build:mcp && node scripts/verify-tape-grand-total-mcp.mjs",
     "verify:recovery": "node scripts/recovery-check.mjs",
     "prepare:assets": "node scripts/copy-pdfjs-assets.mjs",

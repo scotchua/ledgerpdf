@@ -30,8 +30,9 @@ import {
   beginGesture, finishGesture, isLive, stepGesture,
   type HistoryStacks, type HistoryTransition, type TapeGesture
 } from './tape-history'
+import { placementPercent, placeTapeOnce, type TapePlacementOutcome } from './tape-placement'
 import { FIND_TAPE_LINE_LIMIT, sourceWordContext, sourceWordPresent, verifiedFindFigure, type TapeSourceCandidate } from './printed-figures'
-import { keypadButtonKeepsNativeKey, printedOperandMatchesOp, sourceHighlightForPage } from './tape-ui-routing'
+import { activeTapeKeyRoute, keypadButtonKeepsNativeKey, printedOperandMatchesOp, sourceHighlightForPage } from './tape-ui-routing'
 import { StatusMenu } from './components/StatusMenu'
 import { ColorMenu } from './components/ColorMenu'
 import { ExportMenu } from './components/ExportMenu'
@@ -1896,6 +1897,37 @@ export default function App(): React.JSX.Element {
       : { session: cur, stacks, gesture })
   }, [runTapeGesture])
 
+  /**
+   * Typed placement from the keypad: both axes are one undoable move. Bound to
+   * the selected tape and the coordinates the entry was opened on; if either has
+   * changed since, nothing is applied. The check runs on the session React holds
+   * at commit time, so an agent push or a drag in between cannot slip past it.
+   */
+  const placeActiveTape = useCallback((
+    expected: { tapeId: string; nx: number; ny: number },
+    target: { nx: number; ny: number }
+  ): TapePlacementOutcome => {
+    if (expected.tapeId !== activeTapeId) {
+      setStatus('The selected tape changed. Position was not applied.')
+      return 'stale'
+    }
+    let outcome = 'stale' as TapePlacementOutcome
+    flushSync(() => setSession((cur) => {
+      const result = placeTapeOnce({ past: past.current, future: future.current }, cur, expected, target)
+      outcome = result.outcome
+      if (result.outcome !== 'moved') return cur
+      tapeGesture.current = null
+      past.current = result.stacks.past
+      future.current = result.stacks.future
+      return result.session
+    }))
+    setStatus(outcome === 'moved'
+      ? `Tape moved to ${placementPercent(target.nx)}% across, ${placementPercent(target.ny)}% down. ${MOD}Z to undo.`
+      : outcome === 'unchanged' ? 'Tape position unchanged.'
+      : 'The tape moved or changed. Position was not applied.')
+    return outcome
+  }, [activeTapeId])
+
   const deleteTape = useCallback(
     (id: string) => {
       apply(removeTapes(session, [id]), `Tape deleted. ${MOD}Z to undo.`)
@@ -3311,6 +3343,9 @@ export default function App(): React.JSX.Element {
       // agent push removes the tape, the id lingers and every plain key
       // (Esc, Delete, arrows, tool letters) was swallowed by a tape that no
       // longer existed.
+      // Tab and Shift-Tab are left alone (no preventDefault) so focus can leave
+      // the card for the keypad and its Position control.
+      if (activeTape && activeTapeKeyRoute(e) === 'native') return
       if (activeTape && !mod) {
         e.preventDefault()
         return tapeKey(e.key)
@@ -4269,6 +4304,7 @@ export default function App(): React.JSX.Element {
             )
           }
           onNewTape={() => setArmed({ kind: 'tape' })}
+          onPlace={placeActiveTape}
         />
       )}
 

@@ -117,6 +117,24 @@ export function TapeLayer({
     if (activeId && cardRef.current && !cardRef.current.contains(document.activeElement)) cardRef.current.focus()
   }, [activeId])
 
+  /**
+   * Hand off to the keypad's single position editor for the selected tape.
+   * Closed: activate its native trigger (opens and focuses the field). Already
+   * open: activating would toggle it shut, so focus the field directly.
+   */
+  const openPositionEditor = (): void => {
+    const toggle = document.querySelector<HTMLButtonElement>('.keypad .kp-position-toggle')
+    if (!toggle) return
+    if (toggle.getAttribute('aria-expanded') !== 'true') {
+      toggle.click()
+      return
+    }
+    const region = toggle.getAttribute('aria-controls')
+    const panel = region ? document.getElementById(region) : toggle.parentElement
+    const field = panel?.querySelector<HTMLElement>('input, select, textarea')
+    if (field) field.focus()
+  }
+
   const toNorm = (clientX: number, clientY: number): { nx: number; ny: number } => {
     const r = box.current!.getBoundingClientRect()
     return {
@@ -230,6 +248,19 @@ export function TapeLayer({
             }}
             onFocus={() => !active && onActivate(tape.id)}
           >
+            {active && (
+              <button
+                type="button"
+                className="tape-position-skip"
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation()
+                  openPositionEditor()
+                }}
+              >
+                Position this tape
+              </button>
+            )}
             {active ? (
               <>
                 <TapeCaption
