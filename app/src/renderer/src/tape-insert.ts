@@ -31,6 +31,8 @@ export interface TapeInsertFailure {
 
 export interface TapeInsertPreview {
   tapeId: string
+  /** Binder revision the draft was opened on. A commit needs this to still be live. */
+  expectedRevision: number
   /** Row the amount goes before (0-based). */
   index: number
   /** The tape's lines when the draft was opened. A commit needs the same figures. */
@@ -53,7 +55,9 @@ export function insertBlockReason(tape: Tape | undefined, index: number): string
   return null
 }
 
-export function planTapeInsert(tape: Tape | undefined, index: number, text: string): TapeInsertPlan {
+export function planTapeInsert(
+  tape: Tape | undefined, index: number, text: string, expectedRevision: number
+): TapeInsertPlan {
   const blocked = insertBlockReason(tape, index)
   if (blocked || !tape) return fail('blocked', blocked ?? 'Choose a tape first.')
   if (typeof text !== 'string' || text.trim() === '') return fail('empty', 'Type the missing amount. Nothing will be added.')
@@ -79,7 +83,7 @@ export function planTapeInsert(tape: Tape | undefined, index: number, text: stri
   return {
     ok: true,
     preview: {
-      tapeId: tape.id, index, entries: tape.entries, text, cents, entry,
+      tapeId: tape.id, expectedRevision, index, entries: tape.entries, text, cents, entry,
       beforeText: centsText(before), totalText: centsText(replay[replay.length - 1])
     }
   }
@@ -102,13 +106,29 @@ export function insertOutcomeMessage(outcome: TapeInsertOutcome): string {
   }
 }
 
-export function commitTapeInsert(stacks: HistoryStacks, session: Session, preview: TapeInsertPreview): TapeInsertResult {
+/**
+ * The live binder at the moment of commit: its current revision and the session
+ * object that revision was rendered from. The updater can be handed a newer
+ * session before React renders the next revision, so both are compared.
+ */
+export interface TapeInsertLive {
+  revision: number
+  session: Session
+}
+
+export function commitTapeInsert(
+  stacks: HistoryStacks, session: Session, preview: TapeInsertPreview, live: TapeInsertLive
+): TapeInsertResult {
   const refuse = (outcome: TapeInsertOutcome): TapeInsertResult => ({ outcome, session, stacks })
+  // Figures alone cannot tell two equal rows apart (swapped evidence, same-value
+  // replacement), so the draft's binder revision must still be the live one, and
+  // the session being updated must be the one that revision was rendered from.
+  if (preview.expectedRevision !== live.revision || session !== live.session) return refuse('stale')
   const tape = session.tapes?.find((item) => item.id === preview.tapeId)
   if (!tape) return refuse('stale')
   if (tape.footing) return refuse('locked')
   if (!sameEntrySet(tape.entries, preview.entries)) return refuse('stale')
-  const plan = planTapeInsert(tape, preview.index, preview.text)
+  const plan = planTapeInsert(tape, preview.index, preview.text, preview.expectedRevision)
   if (!plan.ok) return refuse('refused')
   if (plan.preview.cents !== preview.cents) return refuse('stale')
   const entries = [...tape.entries.slice(0, preview.index), plan.preview.entry, ...tape.entries.slice(preview.index)]

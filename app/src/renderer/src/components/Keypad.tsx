@@ -337,7 +337,7 @@ export function Keypad({
   const insertField = useRef<HTMLInputElement>(null)
   const insertBox = useRef<HTMLDivElement>(null)
   const insertBusy = useRef(false)
-  const insertPlan = insert ? planTapeInsert(tape, insert.index, insert.text) : null
+  const insertPlan = insert ? planTapeInsert(tape, insert.index, insert.text, insert.revision) : null
   const insertText = insert?.text ?? ''
   const closeInsert = (note = ''): void => {
     setInsert(null)
@@ -354,7 +354,7 @@ export function Keypad({
   const confirmInsert = (): void => {
     if (!insert || !insertPlan?.ok || insertBusy.current) return
     insertBusy.current = true
-    const preview: TapeInsertPreview = { ...insertPlan.preview, entries: insert.entries }
+    const preview: TapeInsertPreview = { ...insertPlan.preview, entries: insert.entries, expectedRevision: insert.revision }
     try {
       setInsert(null)
       const outcome = onInsertAmount(preview)

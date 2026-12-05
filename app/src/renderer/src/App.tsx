@@ -1967,7 +1967,10 @@ export default function App(): React.JSX.Element {
     }
     let outcome = 'stale' as TapeInsertOutcome
     flushSync(() => setSession((cur) => {
-      const result = commitTapeInsert({ past: past.current, future: future.current }, cur, preview)
+      // Compare with live state, not the rendered props: the updater may be handed a
+      // newer session than the one the draft's revision was rendered from.
+      const result = commitTapeInsert({ past: past.current, future: future.current }, cur, preview,
+        { revision: liveRevision.current, session: liveRefs.current.session })
       outcome = result.outcome
       if (result.outcome !== 'inserted') return cur
       tapeGesture.current = null
