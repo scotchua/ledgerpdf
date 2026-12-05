@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import type { TapeEvidenceOrigin } from '../tape-evidence-origin'
 import type { MarkLocation } from '../mark-navigation'
 import { markRevealTarget } from '../mark-navigation'
 import type { BinderFindHit } from '../useBinderFind'
@@ -199,7 +200,7 @@ export function PageView({
   onTitleTape: (id: string, title: string) => void
   onEndTitleTape: (id: string) => void
   onDeleteTape: (id: string) => void
-  onJumpTapeSource: (source: TapeSource) => void
+  onJumpTapeSource: (source: TapeSource, origin?: TapeEvidenceOrigin) => void
   shapeColor: string
   selectedShapeId: string | null
   onDrawShape: (pageId: string, nx: number, ny: number, nx2: number, ny2: number) => void
