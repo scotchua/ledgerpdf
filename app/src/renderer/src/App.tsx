@@ -35,7 +35,7 @@ import {
   beginGesture, finishGesture, isLive, stepGesture,
   type HistoryStacks, type HistoryTransition, type TapeGesture
 } from './tape-history'
-import { evidenceOriginCurrent, pickOriginControl, type TapeEvidenceOrigin } from './tape-evidence-origin'
+import { evidenceOriginCurrent, resolveOriginFocus, type TapeEvidenceOrigin } from './tape-evidence-origin'
 import { placementPercent, placeTapeOnce, type TapePlacementOutcome } from './tape-placement'
 import { commitTapePaste, pasteOutcomeMessage, type TapePasteOutcome, type TapePastePreview } from './tape-paste'
 import { commitTapeInsert, insertOutcomeMessage, type TapeInsertOutcome, type TapeInsertPreview } from './tape-insert'
@@ -303,6 +303,8 @@ export default function App(): React.JSX.Element {
   const [backToTapeSeq, setBackToTapeSeq] = useState(0)
   const evidenceOrigin = useRef<TapeEvidenceOrigin | null>(null)
   const pendingOriginFocus = useRef<TapeEvidenceOrigin | null>(null)
+  const latestSession = useRef(session)
+  latestSession.current = session
   const [findOpen, setFindOpen] = useState(false)
   const [editCopyOpen, setEditCopyOpen] = useState(false)
   const [compareOpen, setCompareOpen] = useState(false)
@@ -480,7 +482,12 @@ export default function App(): React.JSX.Element {
     let tries = 0
     const attempt = (): void => {
       if (pendingOriginFocus.current !== origin) return
-      const control = pickOriginControl(document.querySelectorAll<HTMLElement>('[data-origin-tape]'), origin)
+      const { stale, control } = resolveOriginFocus(
+        latestSession.current.tapes, origin, document.querySelectorAll<HTMLElement>('[data-origin-tape]'))
+      if (stale) {
+        pendingOriginFocus.current = null
+        return
+      }
       if (control) {
         pendingOriginFocus.current = null
         if (control.closest('.keypad')) {

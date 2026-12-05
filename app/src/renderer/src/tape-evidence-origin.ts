@@ -18,6 +18,21 @@ export function evidenceOriginCurrent(tape: Tape | undefined, origin: TapeEviden
     tape.entries[origin.index] === origin.entry && !!origin.entry.source
 }
 
+/**
+ * Deferred Back focus. Revalidates the originating entry against the tape in
+ * the latest live session at the moment of focus, not at the moment of Back.
+ * `stale` means the line was replaced or removed meanwhile: focus nothing and
+ * stop retrying. `control: null` with `stale: false` means not rendered yet.
+ */
+export function resolveOriginFocus<T extends OriginControl>(
+  latestTapes: readonly Tape[] | undefined, origin: TapeEvidenceOrigin,
+  controls: Iterable<T>, isShown?: (el: T) => boolean
+): { stale: boolean; control: T | null } {
+  const tape = latestTapes?.find((candidate) => candidate.id === origin.tapeId)
+  if (!evidenceOriginCurrent(tape, origin)) return { stale: true, control: null }
+  return { stale: false, control: pickOriginControl(controls, origin, isShown) }
+}
+
 /** Minimal element surface so the picker can be checked without a DOM. */
 export interface OriginControl {
   dataset: { originTape?: string; originLine?: string; originSurface?: string }
