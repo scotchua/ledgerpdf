@@ -60,7 +60,8 @@ def is_doc(path: str | Path) -> bool:
 # Both formats reduce to the same short list of blocks, so there is one
 # renderer rather than one per input format.
 #   ("h", level, text) ("p", text) ("li", level, ordered, text)
-#   ("code", text) ("quote", text) ("rule",) ("table", rows)
+#   ("code", text) ("quote", text) ("rule",) ("table", rows, header_rows)
+# header_rows is how many leading rows repeat on continuation pages.
 
 
 # ------------------------------------------------------------ glyph safety
@@ -292,7 +293,8 @@ def _blocks_from_markdown(text: str) -> list[tuple]:
             table = []
         elif t.type == "table_close":
             if table:
-                blocks.append(("table", table))
+                # Markdown's header row is the labels row by definition.
+                blocks.append(("table", table, 1))
             table = None
         elif t.type == "tr_open":
             row = []
@@ -353,8 +355,39 @@ def _blocks_from_docx(path: str | Path) -> list[tuple]:
             table = Table(child, document)
             rows = [[_escape(cell.text) for cell in r.cells] for r in table.rows]
             if rows:
-                blocks.append(("table", rows))
+                blocks.append(("table", rows, _docx_header_rows(table)))
     return blocks
+
+
+#: ST_OnOff values that switch a property on. A bare element counts too.
+#: Anything else (false, 0, off, or an unrecognised value) leaves it off.
+_ON_VALUES = frozenset({"true", "1", "on"})
+
+
+def _row_is_header(row) -> bool:
+    """True only if the row explicitly carries w:trPr/w:tblHeader enabled."""
+    from docx.oxml.ns import qn
+
+    trpr = row._tr.trPr
+    if trpr is None:
+        return False
+    flag = trpr.find(qn("w:tblHeader"))
+    if flag is None:
+        return False
+    val = flag.get(qn("w:val"))
+    if val is None:
+        return True
+    return val.strip() in _ON_VALUES
+
+
+def _docx_header_rows(table) -> int:
+    """Count of contiguous leading rows explicitly marked as repeating headers."""
+    n = 0
+    for row in table.rows:
+        if not _row_is_header(row):
+            break
+        n += 1
+    return n
 
 
 def read_blocks(path: str | Path) -> list[tuple]:
@@ -435,13 +468,20 @@ def _story(blocks: list[tuple], title: str):
             ncols = max(1, max(len(r) for r in rows))
             width = usable / ncols
 
-            def make(subset, first_is_label=True):
+            # Only explicitly marked leading rows repeat. The first row keeps its
+            # bold/background look on its original occurrence either way. Capped
+            # so at least one row is left to flow (an all-header table has
+            # nothing to continue).
+            repeat = int(block[2]) if len(block) > 2 else 1
+            repeat = max(0, min(repeat, len(rows) - 1))
+
+            def make(subset):
                 data = [
-                    [Paragraph(c, head if (r == 0 and first_is_label) else cell) for c in row]
+                    [Paragraph(c, head if r == 0 else cell) for c in row]
                     for r, row in enumerate(subset)
                 ]
                 t = Table(data, colWidths=[width] * ncols, hAlign="LEFT",
-                          repeatRows=1 if first_is_label else 0)
+                          repeatRows=min(repeat, max(0, len(subset) - 1)))
                 t.setStyle(
                     TableStyle(
                         [
@@ -465,7 +505,10 @@ def _story(blocks: list[tuple], title: str):
             # its labels repeated and earlier pages stay full of data.
             avail = usable - 12
             need = 4.0
-            _, lead_h = make(rows[:2]).wrap(avail, 10**6)
+            # Repeated labels plus the first data row (for an unmarked table the
+            # first row is itself the first data row, so the lead is two rows as
+            # before).
+            _, lead_h = make(rows[: max(repeat + 1, 2)]).wrap(avail, 10**6)
             need += lead_h
             heading_at = None
             if prev_kind == "h" and flow:
