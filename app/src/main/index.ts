@@ -1362,22 +1362,47 @@ function registerIpc(): void {
     return openBinderAt(path.resolve(res.filePaths[0]))
   })
 
+  /**
+   * Hidden-development chooser answers for independent UI tests, in order.
+   *
+   * Exists only when this is a development build in the private background
+   * mode (the same guard that stubs every native dialog above), so a packaged
+   * app or a person's visible window can never be steered by it. Entries are
+   * separated by the platform path delimiter; an empty entry, or running out of
+   * entries, answers as Cancel. A scripted answer still passes the same source
+   * type check and the same read grant as a path chosen in the real dialog.
+   */
+  let scriptedRelinkIndex = 0
+  const scriptedRelinkAnswers = (): string[] | null =>
+    isDev && backgroundTest && process.env.WPT_DEV_RELINK_SOURCE !== undefined
+      ? process.env.WPT_DEV_RELINK_SOURCE.split(path.delimiter)
+      : null
+
   ipcMain.handle('dialog:relinkSource', async (_e, sourceName: unknown) => {
     assertTrustedIpc(_e)
-    const res = await dialog.showOpenDialog({
-      title: `Locate ${typeof sourceName === 'string' ? sourceName : 'missing source'}`,
-      defaultPath: configuredDocumentsDir(),
-      properties: ['openFile'],
-      filters: [
-        { name: 'Workpaper sources', extensions: [...SOURCE_EXTS] },
-        { name: 'PDF', extensions: ['pdf'] },
-        { name: 'Spreadsheets', extensions: [...SHEET_EXTS] },
-        { name: 'Documents', extensions: [...DOC_EXTS] },
-        { name: 'Images', extensions: [...IMAGE_EXTS] }
-      ]
-    })
-    if (res.canceled || !res.filePaths[0]) return null
-    const target = path.resolve(res.filePaths[0])
+    let chosen: string | undefined
+    const scripted = scriptedRelinkAnswers()
+    if (scripted) {
+      const answer = scripted[scriptedRelinkIndex++]
+      console.log(`[dev] relink choice: ${answer ? 'file' : 'cancel'}`)
+      chosen = answer || undefined
+    } else {
+      const res = await dialog.showOpenDialog({
+        title: `Locate ${typeof sourceName === 'string' ? sourceName : 'missing source'}`,
+        defaultPath: configuredDocumentsDir(),
+        properties: ['openFile'],
+        filters: [
+          { name: 'Workpaper sources', extensions: [...SOURCE_EXTS] },
+          { name: 'PDF', extensions: ['pdf'] },
+          { name: 'Spreadsheets', extensions: [...SHEET_EXTS] },
+          { name: 'Documents', extensions: [...DOC_EXTS] },
+          { name: 'Images', extensions: [...IMAGE_EXTS] }
+        ]
+      })
+      chosen = res.canceled ? undefined : res.filePaths[0]
+    }
+    if (!chosen) return null
+    const target = path.resolve(chosen)
     if (!isSourcePath(target)) return null
     authorizeOpenedInput(target)
     return target

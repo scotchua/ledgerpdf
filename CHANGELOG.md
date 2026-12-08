@@ -7,10 +7,43 @@ Versioning once a stable compatibility promise is published.
 
 ### Added
 
+- Edit a copy's saved screen now offers **Continue editing this copy** after a text
+  or image edit, next to **Done**. It starts a fresh selection from the exact saved
+  output without a chooser. The app verifies the file's identity and digest when it
+  is saved and again before use, pins later reads to that digest, and refuses changed,
+  missing, replaced or superseded copies without writing anything. Each pass needs a
+  fresh preview and a new output file. A development-only
+  `WPT_DEV_EDIT_COPY_SAVE_SEQUENCE` list can script successive save destinations.
+- Added **Locate original** to the desktop binder (review bar, and Tools on touch
+  and narrow windows). A reviewed source that was moved or renamed can be pointed
+  at its new file without the older two-file open. It uses the existing file
+  chooser and probe and adopts a file only when its SHA-256, size, kind and page
+  count match what was reviewed. A wrong file, a cancel, a missing saved identity
+  or a binder that changed meanwhile leaves the binder, the undo and redo history
+  and the destination untouched. Success changes only that source's path, is not
+  saved until Save, and keeps earlier undo and redo working. `verify:locate-original`
+  covers it headlessly. Development builds in the private background mode accept
+  `WPT_DEV_RELINK_SOURCE` (path-delimited answers, empty means Cancel) for UI tests.
+  The change commits through a pure, replay-safe update that rechecks the binder
+  generation, the source's recorded identity and original path, eligibility and the
+  exact chosen file against the newest state. Undo and redo are rewritten and
+  success is announced only after that commit, so a competing relink, a different
+  document, or a removed source is refused without changing anything.
+- Save or Copy after a reviewed source was renamed or moved now says the source is
+  missing and points to **Locate original**, with no raw path. Other missing-file
+  and destination failures keep their own messages.
 - Added a read-only recipient-page preview: the engine command
   `recipient_page_preview` and the MCP tool `binder_recipient_page_preview`
   render one physical page of the real flattened export, including any printable
   index pages, as a bounded PNG without writing a PDF or changing the binder.
+- Edit a copy's original-font final word may now gain or lose letters at its end on
+  a line that already qualified for a width change, when the whole word sits in the
+  run's last string with no spacing number inside or after it. Appended letters are
+  proven letters the font already embeds, at least one letter stays, and the preview
+  re-proves the room to the neighbor and page edge, the retained letters and spacing,
+  the shifted text positions after the run, and every pixel outside the new word.
+  Targets advertise the offered letters and length limits; other runs keep the
+  same-length options and refusals.
 - Added a binder-owned compilation handoff with input hashes/dispositions,
   agent-reported checks and source references, and findings without page targets.
   These findings appear in Review, MCP queues and send-out preflight; humans can

@@ -3713,7 +3713,14 @@ registerTool(
     } catch (e) {
       return fail(String((e as Error).message))
     }
-    if (!res.ok) return fail(`export failed: ${res.error}`)
+    if (!res.ok) {
+      if (/^ValueError: source changed (?:since import|during export):/.test(String(res.error ?? ''))) {
+        return fail(
+          'Export refused: a source file changed after it was imported. Restore the originally imported file, or reload and review the changed file, then retry the export. No file was written.'
+        )
+      }
+      return fail(`export failed: ${res.error}`)
+    }
     const r = res.result as { pages: number; marks: number; check_problems: string[]; link_warnings?: string[] }
     if (!exportedArtifact) return fail('export succeeded but its provenance hash could not be recorded')
     mutating(

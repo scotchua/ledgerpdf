@@ -1002,6 +1002,49 @@ button.link {
   pointer-events: none;
 }
 
+/* Skip-style keyboard control: invisible until it takes keyboard focus. */
+.tape-position-skip {
+  position: absolute;
+  left: 0;
+  bottom: 100%;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  padding: 0;
+  border: 0;
+}
+
+.tape-position-skip:focus,
+.tape-position-skip:focus-visible {
+  width: auto;
+  height: auto;
+  overflow: visible;
+  clip-path: none;
+  padding: 2px 8px;
+  border: 1px solid var(--primary);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--primary);
+  font: 12px/1.4 system-ui, sans-serif;
+  z-index: 3;
+}
+
+/* Second skip control sits beside the first when focused, not on top of it. */
+.tape-paste-skip:focus,
+.tape-paste-skip:focus-visible {
+  top: 100%;
+  bottom: auto;
+}
+
+.tape-copy-skip:focus,
+.tape-copy-skip:focus-visible {
+  top: 100%;
+  bottom: auto;
+  margin-top: 26px;
+}
+
 .tape-close {
   position: absolute;
   top: -9px;
@@ -1902,6 +1945,21 @@ button.link {
   white-space: nowrap;
 }
 
+/* Changed-source recovery message: its own full-width wrapping row at every
+   window size; the other footer items flow below it. */
+.statusbar:has(> .status-recovery) {
+  flex-wrap: wrap;
+}
+
+.statusbar > span.status-text.status-recovery:first-child {
+  flex: 1 0 100%;
+  min-width: 0;
+  overflow: visible;
+  text-overflow: clip;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .stats {
   display: grid;
   grid-template-columns: 1fr auto;
@@ -1996,7 +2054,8 @@ button.link {
   bottom: 44px;
   width: 450px;
   max-width: calc(100vw - 24px);
-  max-height: calc(100vh - 72px);
+  /* Bottom-anchored at 44px; keep the top edge 60px down, clear of the 52px toolbar. */
+  max-height: calc(100vh - 104px);
   z-index: 50;
   background: var(--surface);
   border: 1px solid var(--border);
@@ -2032,6 +2091,8 @@ button.link {
 /* the tape's lines, editable */
 .kp-tape {
   max-height: 160px;
+  /* Never let the flex column squeeze the tape when the copy fallback appears; the keypad scrolls instead. */
+  flex: none;
   overflow-y: auto;
   border-bottom: 1px solid var(--border);
   font-family: var(--mono);
@@ -2311,6 +2372,146 @@ button.link {
 .kp-hint {
   font-size: 10px;
   color: var(--muted);
+}
+
+/* Typed tape placement. Lives in the keypad so it stays reachable by touch and
+   keyboard when the tape itself sits against a page edge. */
+.kp-position {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sm);
+  padding: 0 var(--sm) var(--sm);
+}
+
+.kp-position-note {
+  font-size: 10px;
+  color: var(--muted);
+}
+
+.kp-position-panel {
+  flex: 1 0 100%;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.kp-position-field {
+  display: grid;
+  gap: 2px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.kp-position-field input {
+  width: 100%;
+  box-sizing: border-box;
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.kp-position-actions {
+  grid-column: 1 / -1;
+  display: flex;
+  gap: 6px;
+}
+
+.kp-position-error {
+  grid-column: 1 / -1;
+  margin: 0;
+  font-size: 12px;
+  color: #8d3900;
+}
+
+/* Reviewed paste: a field, a preview, and a separate confirm. */
+.kp-paste {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sm);
+  padding: 0 var(--sm) var(--sm);
+}
+
+.kp-paste-note {
+  font-size: 10px;
+  color: var(--muted);
+}
+
+.kp-paste-panel {
+  flex: 1 0 100%;
+  display: grid;
+  gap: 6px;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 11px;
+}
+
+.kp-paste-text {
+  width: 100%;
+  box-sizing: border-box;
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.kp-paste-summary p,
+.kp-paste-block {
+  margin: 0;
+}
+
+.kp-paste-rows,
+.kp-paste-issues {
+  margin: 0;
+  padding-left: 18px;
+  max-height: 120px;
+  overflow-y: auto;
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.kp-paste-issues,
+.kp-paste-block {
+  color: #8d3900;
+}
+
+.kp-paste-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.kp-insert {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sm);
+  padding: 0 var(--sm) var(--sm);
+}
+
+.kp-insert-note {
+  font-size: 10px;
+  color: var(--muted);
+}
+
+.kp-insert-panel {
+  flex: 1 0 100%;
+  display: grid;
+  gap: 6px;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 11px;
+}
+
+.kp-insert-summary {
+  margin: 0;
+}
+
+.kp-insert-actions {
+  display: flex;
+  gap: 6px;
 }
 
 
@@ -3869,6 +4070,79 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   padding: 2px 7px;
 }
 
+/* Locate original: a small chooser for the source that was moved or renamed.
+   Files are named by file name and page count only, never by folder. */
+.locate-original-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: grid;
+  place-items: center;
+  padding: var(--lg);
+  background: rgb(27 25 20 / 0.4);
+}
+
+.locate-original {
+  width: min(520px, 96vw);
+  max-height: min(640px, 92vh);
+  overflow-y: auto;
+  padding: var(--md) var(--lg);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  box-shadow: 0 16px 48px rgb(0 0 0 / 0.24);
+}
+
+.locate-original:focus,
+.locate-original h2:focus { outline: none; }
+
+.locate-original h2 {
+  margin: 0 0 var(--xs);
+  font-size: 15px;
+}
+
+.lo-why {
+  margin: 0 0 var(--sm);
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.lo-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--xs);
+}
+
+.lo-source {
+  display: grid;
+  width: 100%;
+  min-height: 44px;
+  text-align: left;
+  gap: 2px;
+}
+
+.lo-name { font-weight: 600; overflow-wrap: anywhere; }
+.lo-meta { color: var(--muted); font-size: 12px; }
+
+.lo-note {
+  margin: 2px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.lo-foot {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: var(--md);
+}
+
+@media (pointer: coarse) {
+  .lo-foot button { min-height: 44px; min-width: 88px; }
+}
+
 /* Review on a touch display or in a compact window. The document remains the
    primary surface; its existing mark, zoom and keyboard handlers are unchanged. */
 .touch-review-nav,
@@ -4058,7 +4332,15 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   .kp-source-list button,
   .kp-footing button,
   .kp-foot button,
+  .kp-position button,
+  .kp-position input,
+  .kp-paste button,
   .kp-key { min-height: 44px; }
+  .kp-position button,
+  .kp-paste button { min-width: 44px; padding-inline: 12px; }
+  .kp-paste-panel { font-size: 12px; }
+  .kp-insert-panel { font-size: 12px; }
+  .kp-position-field { font-size: 12px; }
   .kp-title > button:first-of-type { font-size: 13px; font-weight: 700; color: var(--primary); }
   .kp-tape { font-size: 12px; height: min(28dvh, 230px); max-height: none; flex: none; }
   .kp-head { display: none; }
@@ -4101,6 +4383,13 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   .review-page-link,
   .review-item button { min-height: 44px; }
   .statusbar { flex: none; }
+  .statusbar > span.status-text:first-child {
+    min-width: 0;
+    overflow: visible;
+    text-overflow: clip;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
 }
 
 @media (max-width: 820px), ((pointer: coarse) and (orientation: portrait)) {
@@ -4128,7 +4417,9 @@ button.preflight-anyway.armed:hover:not(:disabled) {
 .touch-compare-menu, .touch-pdf-accessibility-menu, .touch-document-properties-menu { display: none; }
 .touch-form-copy-menu { display: none; }
 .touch-extract-pages-menu, .touch-searchable-copy-menu, .touch-redact-menu, .touch-grand-total-menu { display: none; }
+.touch-locate-original-menu { display: none; }
 @media (pointer: coarse), (max-width: 1100px) {
+  .app:has(.touch-review-nav) .toolbar .touch-locate-original-menu { display: inline-flex; }
   .app:has(.touch-review-nav) .toolbar .touch-compare-menu { display: inline-flex; }
   .app:has(.touch-review-nav) .toolbar .touch-pdf-accessibility-menu { display: inline-flex; }
   .app:has(.touch-review-nav) .toolbar .touch-document-properties-menu { display: inline-flex; }
@@ -4689,6 +4980,8 @@ button.preflight-anyway.armed:hover:not(:disabled) {
 .edit-copy-foot { border-top: 1px solid var(--border); padding-top: 8px; font-size: 12px; }
 .edit-copy-saved { display: grid; gap: 12px; padding: 24px 0; }
 .edit-copy-saved p { overflow-wrap: anywhere; user-select: text; }
+.edit-copy-saved-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.edit-copy-saved-actions button:disabled { opacity: 0.6; cursor: progress; }
 
 @media (pointer: coarse), (max-width: 820px) {
   .edit-copy-backdrop { padding: 0; }

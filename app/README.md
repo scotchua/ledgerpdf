@@ -170,7 +170,9 @@ This app holds client tax documents, so the boundaries are deliberate:
 - Source files are opened read-only; a binder is always written to a new file.
   Images are converted in memory at export — the original is never rewritten.
 - Every imported source is SHA-256 fingerprinted. Reopen verifies the same
-  bytes (and offers a relink dialog when a file moved); export checks again
+  bytes (and offers a relink dialog when a file moved, or **Locate original** in
+  an open binder, which adopts a file only on an exact SHA-256, size, kind and
+  page-count match and changes nothing otherwise); export checks again
   before and after materialization, so old marks can never silently land on a
   replacement document at the same path.
 - The Python PDF sidecar receives a minimal environment (no inherited API keys),
@@ -1282,6 +1284,21 @@ PDF. Other occurrences keep their original image. Masks, transparency, optional
 layers, and images nested inside a form object are outside this tool's scope.
 Review any calculator evidence on the changed page before linking it again.
 Use **Redact a PDF copy** to mask a selected area in a separate image-only PDF.
+
+After a text or image edit is saved, **Continue editing this copy** (next to
+**Done**) starts a fresh selection from that exact saved PDF in the same window,
+with no file chooser. Main recorded the file's identity and SHA-256 at save time and
+proves both again before opening it, then keeps every read, preview and save pinned
+to that digest. The window only holds opaque ids, never a path. A changed, missing,
+replaced or superseded copy is refused with a message and nothing is written. Each
+continuation loads fresh targets, drops the earlier preview and asks for a new
+preview and a new output file; the first output and the original stay as saved.
+**Restore original as a new copy…** still returns the immediate parent PDF.
+For hidden development runs only, `WPT_DEV_EDIT_COPY_SAVE_SEQUENCE` can hold a JSON
+array of 1 to 8 distinct absolute paths, used in order for text and image saves, so one
+window can be scripted through two edits. It overrides `WPT_DEV_EDIT_COPY_SAVE` and
+`WPT_DEV_IMAGE_COPY_SAVE` only when set. `npm run verify:edit-copy-continue` checks
+the IPC rules without a window.
 
 Agents can use `image_copy_targets`, `image_copy_preview`, and `image_copy_apply`
 with file access to the source PDF and the replacement PNG. The preview returns

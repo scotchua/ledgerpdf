@@ -40,6 +40,10 @@ def save(page):
     page.locator(".statusbar > span").first.filter(has_text=re.compile(r"^Saved ")).wait_for(timeout=30000)
 
 
+def copy_status(keypad):
+    return keypad.locator(".kp-copy").get_by_role("status")
+
+
 with hidden_electron(APP, BINDER, BINDER.parent / "userdata") as page:
     # Querying permissions never reads or writes the actual clipboard. The
     # native main-process gate must allow only sanitized writes for this frame.
@@ -106,7 +110,7 @@ with hidden_electron(APP, BINDER, BINDER.parent / "userdata") as page:
         raise AssertionError(f"Wrong selectable fallback: {fallback.input_value()!r}")
     if page.evaluate("() => window.__tapeClipboardTest.writes.length") != 0:
         raise AssertionError("Denied write reached fake clipboard")
-    if not keypad.get_by_role("status").get_by_text("Clipboard access was denied", exact=False).is_visible():
+    if not copy_status(keypad).get_by_text("Clipboard access was denied", exact=False).is_visible():
         raise AssertionError("Clipboard failure was not announced")
     # A denied fallback must disappear as soon as a line changes, even when
     # this is still the same tape. A late rejected promise must not restore it.
@@ -114,7 +118,7 @@ with hidden_electron(APP, BINDER, BINDER.parent / "userdata") as page:
     page.evaluate("() => new Promise(resolve => requestAnimationFrame(resolve))")
     amount.fill("-0.6")
     amount.press("Tab")
-    if fallback.count() or keypad.get_by_role("status").inner_text():
+    if fallback.count() or copy_status(keypad).inner_text():
         raise AssertionError("Old selectable text survived an amount edit")
     page.evaluate("() => { const s = window.__tapeClipboardTest; s.hold = true }")
     rows_button.click()
@@ -129,7 +133,7 @@ with hidden_electron(APP, BINDER, BINDER.parent / "userdata") as page:
       s.hold = false;
     }""")
     page.wait_for_timeout(50)
-    if fallback.count() or keypad.get_by_role("status").inner_text():
+    if fallback.count() or copy_status(keypad).inner_text():
         raise AssertionError("A stale asynchronous denial restored old copy text")
     # Even if the user reverts to the identical payload, a completion from
     # before those edits must not reappear as a current copy announcement.
@@ -147,19 +151,19 @@ with hidden_electron(APP, BINDER, BINDER.parent / "userdata") as page:
       s.hold = false;
     }""")
     page.wait_for_timeout(50)
-    if fallback.count() or keypad.get_by_role("status").inner_text():
+    if fallback.count() or copy_status(keypad).inner_text():
         raise AssertionError("A completion replayed after edit and revert")
     save(page)
     before_copy = saved_session()
     page.evaluate("() => { window.__tapeClipboardTest.deny = false }")
     rows_button.click()  # visible retry control
-    keypad.get_by_role("status").get_by_text("Rows copied.").wait_for()
+    copy_status(keypad).get_by_text("Rows copied.").wait_for()
     if fallback.count():
         raise AssertionError("Fallback remained after successful retry")
     total_button = keypad.get_by_role("button", name="Copy total")
     total_button.focus()
     total_button.press("Space")
-    keypad.get_by_role("status").get_by_text("Total copied.").wait_for()
+    copy_status(keypad).get_by_text("Total copied.").wait_for()
     writes = page.evaluate("() => window.__tapeClipboardTest.writes")
     if writes != [expected_rows, "7.17"]:
         raise AssertionError(f"Fake clipboard got unexpected writes: {writes!r}")
@@ -178,7 +182,7 @@ with hidden_electron(APP, BINDER, BINDER.parent / "userdata") as page:
       s.hold = false;
     }""")
     page.wait_for_timeout(50)
-    if keypad.get_by_role("status").inner_text():
+    if copy_status(keypad).inner_text():
         raise AssertionError("A stale asynchronous success announced on another tape")
     context = keypad.locator("#kp-copy-context").inner_text()
     if "Stated 750.00" not in context or "variance +250.00" not in context or "Open review item" not in context:
@@ -186,12 +190,12 @@ with hidden_electron(APP, BINDER, BINDER.parent / "userdata") as page:
     if keypad.get_by_role("button", name="Copy total").get_attribute("aria-describedby") != "kp-copy-context":
         raise AssertionError("Footing context is not associated with Copy total")
     keypad.get_by_role("button", name="Copy rows").click()
-    keypad.get_by_role("status").get_by_text("Rows copied.").wait_for()
+    copy_status(keypad).get_by_text("Rows copied.").wait_for()
     linked_rows = page.evaluate("() => window.__tapeClipboardTest.writes.at(-1)")
     if linked_rows != 'Operation\tAmount\tRunning result\nAdd\t600\t600.00\nAdd\t400\t1000.00\nTotal\t\t1000.00':
         raise AssertionError(f"Linked tape copied unexpected text: {linked_rows!r}")
     keypad.get_by_role("button", name="Copy total").click()
-    keypad.get_by_role("status").get_by_text("Total copied.").wait_for()
+    copy_status(keypad).get_by_text("Total copied.").wait_for()
     if page.evaluate("() => window.__tapeClipboardTest.writes.at(-1)") != "1000.00":
         raise AssertionError("Footed total copy contained nonnumeric context")
     keypad.locator(".kp-close").click()
@@ -200,11 +204,41 @@ with hidden_electron(APP, BINDER, BINDER.parent / "userdata") as page:
     if keypad.locator(".kp-row:not(.kp-head):not(.kp-total) .kp-res").all_inner_texts() != ["1.00", "3.68"]:
         raise AssertionError("Half-cent renderer chain diverged from MCP")
     keypad.get_by_role("button", name="Copy rows").click()
-    keypad.get_by_role("status").get_by_text("Rows copied.").wait_for()
-    if page.evaluate("() => window.__tapeClipboardTest.writes.at(-1)") != (
-        "Operation\tAmount\tRunning result\nAdd\t1.005\t1.00\nAdd\t2.675\t3.68\nTotal\t\t3.68"
-    ):
+    copy_status(keypad).get_by_text("Rows copied.").wait_for()
+    half_cent_rows = "Operation\tAmount\tRunning result\nAdd\t1.005\t1.00\nAdd\t2.675\t3.68\nTotal\t\t3.68"
+    if page.evaluate("() => window.__tapeClipboardTest.writes.at(-1)") != half_cent_rows:
         raise AssertionError("Half-cent TSV diverged from renderer")
+
+    # Keyboard handoff from a selected card (not the first/last) to the real
+    # Copy rows button. Focus only: nothing is written until Enter on that button.
+    cards = page.locator(".tapelayer > .tape")
+    if cards.count() != 3:
+        raise AssertionError("Expected three tape cards")
+    middle = cards.nth(1)
+    middle.focus()
+    total = middle.get_attribute("aria-label")
+    keypad = page.locator(".keypad")
+    keypad.wait_for()
+    writes_before = page.evaluate("() => window.__tapeClipboardTest.writes.length")
+    for _ in range(6):
+        if page.evaluate("() => document.activeElement?.textContent") == "Go to Copy rows":
+            break
+        page.keyboard.press("Tab")
+    if page.evaluate("() => document.activeElement?.textContent") != "Go to Copy rows":
+        raise AssertionError("Go to Copy rows was not reachable by Tab from the selected card")
+    page.keyboard.press("Enter")
+    if page.evaluate("() => document.activeElement?.hasAttribute('data-tape-copy-rows')") is not True:
+        raise AssertionError("Handoff did not focus the real Copy rows button")
+    if page.evaluate("() => window.__tapeClipboardTest.writes.length") != writes_before or copy_status(keypad).inner_text():
+        raise AssertionError("Focus handoff copied")
+    if page.locator(".tapelayer > .tape.is-active").get_attribute("aria-label") != total:
+        raise AssertionError("Handoff changed the selected tape")
+    page.keyboard.press("Space")
+    copy_status(keypad).get_by_text("Rows copied.").wait_for()
+    if page.evaluate("() => window.__tapeClipboardTest.writes.length") != writes_before + 1:
+        raise AssertionError("Explicit keyboard activation did not copy exactly once")
+    if "Operation\tAmount\tRunning result" not in page.evaluate("() => window.__tapeClipboardTest.writes.at(-1)"):
+        raise AssertionError("Keyboard copy produced unexpected text")
     for secret in ("Private", "/internal/client/path", "pg_", "tp_", "fx_"):
         if secret in linked_rows or secret in expected_rows:
             raise AssertionError(f"Private context leaked: {secret}")

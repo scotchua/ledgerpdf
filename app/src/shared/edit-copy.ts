@@ -15,8 +15,157 @@ export function fontDetailsMatch(details: EditFontDetails, strategy?: EditFontSt
       REPLACEMENT_FONTS.some(font => font === details.replacementFont)
 }
 
+/**
+ * Ordinary discovery may flag a run whose font stays untouched and whose only
+ * edit is its final ASCII digit becoming another digit the font already encodes
+ * at the same width. It is not a substitution: no fontStrategy, sourceFont or
+ * replacementFont, and no removal.
+ */
+export interface OriginalFontDigitDetails {
+  originalFontDigit?: true
+  replaceOnly?: boolean
+  replacementDigits?: string[]
+  originalFont?: string
+}
+
+export function originalDigitDetailsMatch(
+  details: OriginalFontDigitDetails & OriginalFontWordDetails, strategy?: EditFontStrategy
+): boolean {
+  if (details.originalFontWord !== undefined) return originalWordDetailsMatch(details, strategy)
+  if (details.originalFontDigit === undefined)
+    return details.replacementDigits === undefined && details.replacementLetters === undefined &&
+      details.fitQualified === undefined && details.fitLetters === undefined &&
+      details.lengthChange === undefined && details.lengthChanged === undefined &&
+      details.originalFont === undefined
+  return strategy === undefined && details.originalFontDigit === true &&
+    details.replacementLetters === undefined &&
+    details.fitQualified === undefined && details.fitLetters === undefined &&
+    details.lengthChange === undefined && details.lengthChanged === undefined &&
+    typeof details.originalFont === 'string' && /^[A-Z]{6}\+[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$/.test(details.originalFont) &&
+    (details.replacementDigits === undefined ||
+      (Array.isArray(details.replacementDigits) && details.replacementDigits.length <= 9 &&
+        details.replacementDigits.every(digit => /^[0-9]$/.test(digit))))
+}
+
+/**
+ * Ordinary discovery may also flag a run whose font stays untouched and whose only
+ * edit is its final lowercase word respelled with letters the font already embeds at
+ * exactly the same advances. Not a substitution; replace-only, same letter count.
+ * `replacementLetters` maps each letter of that word to the letters it may become at exactly
+ * the same advance.
+ *
+ * A line with a disjoint right neighbor and measured clear space to it is also `fitQualified`:
+ * `fitLetters` maps each word letter to proven letters of a different advance. Such a change
+ * alters the word's width, so the engine re-proves the predicted positions, the clear space to
+ * the neighbor and the page edge, and every untouched pixel at preview, and refuses otherwise.
+ * A preview or saved result carries `fitQualified` (no `fitLetters`) only when the edit changed
+ * the word's width. Lines without that evidence carry neither field.
+ *
+ * A fit-qualified line whose final word is wholly inside the run's last string may also carry
+ * `lengthChange`: the word may gain letters at its end (only `letters`, each already embedded and
+ * proven) or lose trailing letters, always keeping at least `minLength` letters and never more than
+ * `maxLength`. `maxLength` is a ceiling; the preview re-measures the real space and may refuse sooner.
+ * A preview or saved result carries `lengthChanged` (and `fitQualified`) only when the letter count
+ * changed.
+ */
+export interface LengthChange {
+  letters: string[]
+  minLength: number
+  maxLength: number
+}
+
+export interface OriginalFontWordDetails {
+  originalFontWord?: true
+  replacementLetters?: Record<string, string[]>
+  fitQualified?: true
+  fitLetters?: Record<string, string[]>
+  lengthChange?: LengthChange
+  lengthChanged?: true
+}
+
+export function lengthChangeMatches(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const { letters, minLength, maxLength } = value as Record<string, unknown>
+  return Array.isArray(letters) && letters.length >= 1 && letters.length <= 26 &&
+    letters.every(letter => typeof letter === 'string' && /^[a-z]$/.test(letter)) &&
+    new Set(letters).size === letters.length &&
+    Number.isInteger(minLength) && Number.isInteger(maxLength) &&
+    (minLength as number) >= 1 && (maxLength as number) >= (minLength as number) && (maxLength as number) <= 32
+}
+
+function letterMapMatches(letters: unknown): boolean {
+  if (typeof letters !== 'object' || letters === null || Array.isArray(letters)) return false
+  const entries = Object.entries(letters as Record<string, unknown>)
+  return entries.length <= 26 && entries.every(([letter, options]) =>
+    /^[a-z]$/.test(letter) && Array.isArray(options) && options.length <= 25 &&
+    options.every(option => typeof option === 'string' && /^[a-z]$/.test(option) && option !== letter))
+}
+
+function originalWordDetailsMatch(
+  details: OriginalFontDigitDetails & OriginalFontWordDetails, strategy?: EditFontStrategy
+): boolean {
+  const letters = details.replacementLetters
+  const fit = details.fitLetters
+  return strategy === undefined && details.originalFontWord === true &&
+    details.originalFontDigit === undefined && details.replacementDigits === undefined &&
+    typeof details.originalFont === 'string' && /^[A-Z]{6}\+[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$/.test(details.originalFont) &&
+    (letters === undefined || letterMapMatches(letters)) &&
+    (details.fitQualified === undefined || details.fitQualified === true) &&
+    (fit === undefined || (details.fitQualified === true && letterMapMatches(fit))) &&
+    (details.lengthChange === undefined ||
+      (details.fitQualified === true && lengthChangeMatches(details.lengthChange))) &&
+    (details.lengthChanged === undefined ||
+      (details.lengthChanged === true && details.fitQualified === true && details.lengthChange === undefined))
+}
+
+/**
+ * True only when `replacement` is `text` with just letters of its final lowercase word changed to offered
+ * letters: `letters` (same advance) or, on a fit-qualified line, `fitLetters` (different advance). With
+ * `lengthChange`, the word may instead gain offered letters at its end or lose trailing letters (keeping
+ * at least `minLength` and at most `maxLength` letters) with every other letter unchanged.
+ */
+export function isFinalWordReplacement(
+  text: string, letters: Readonly<Record<string, readonly string[]>> | undefined, replacement: string,
+  fitLetters?: Readonly<Record<string, readonly string[]>>, lengthChange?: LengthChange
+): boolean {
+  const before = Array.from(text)
+  const after = Array.from(replacement)
+  if (!before.length) return false
+  let start = before.length
+  while (start > 0 && /^[a-z]$/.test(before[start - 1])) start--
+  if (start === before.length || (start > 0 && before[start - 1] !== ' ')) return false
+  if (before.length !== after.length) {
+    if (lengthChange === undefined || !lengthChangeMatches(lengthChange)) return false
+    if (before.slice(0, start).some((character, index) => character !== after[index])) return false
+    const word = before.slice(start).join('')
+    const next = after.slice(start).join('')
+    if (next.length < lengthChange.minLength || next.length > lengthChange.maxLength ||
+        !/^[a-z]+$/.test(next)) return false
+    if (next.startsWith(word)) return Array.from(next.slice(word.length)).every(letter => lengthChange.letters.includes(letter))
+    return word.startsWith(next)
+  }
+  let changed = false
+  for (let index = 0; index < before.length; index++) {
+    if (before[index] === after[index]) continue
+    if (index < start || !((letters?.[before[index]] ?? []).includes(after[index]) ||
+        (fitLetters?.[before[index]] ?? []).includes(after[index]))) return false
+    changed = true
+  }
+  return changed
+}
+
+/** True only when `replacement` is `text` with its last character changed to one of the offered digits. */
+export function isFinalDigitReplacement(text: string, digits: readonly string[] | undefined, replacement: string): boolean {
+  const before = Array.from(text)
+  const after = Array.from(replacement)
+  if (!before.length || before.length !== after.length) return false
+  const last = after[after.length - 1]
+  return last !== before[before.length - 1] && (digits ?? []).includes(last) &&
+    before.slice(0, -1).every((character, index) => character === after[index])
+}
+
 /** A native PDF text run, positioned in the displayed page coordinate system. */
-export interface EditCopyTarget extends EditFontDetails {
+export interface EditCopyTarget extends EditFontDetails, OriginalFontDigitDetails, OriginalFontWordDetails {
   id: string
   text: string
   rect: [number, number, number, number]
@@ -42,7 +191,7 @@ export type EditCopyEdit = {
   fontStrategy?: EditFontStrategy
 } & ({ operation?: 'replace'; replacement: string } | { operation: 'remove'; replacement?: never })
 
-export interface EditCopyPreview extends EditFontDetails {
+export interface EditCopyPreview extends EditFontDetails, OriginalFontDigitDetails, OriginalFontWordDetails {
   sha256: string
   pageIndex: number
   targetId: string
@@ -58,6 +207,19 @@ export interface EditCopyPreview extends EditFontDetails {
 export interface EditCopySaved {
   output: string
   outputSha256: string
+  /**
+   * Opaque, main-owned handle for the text or image edit just saved by this window. It is
+   * only an argument to `editCopyContinue`; it carries no path and is absent when main could
+   * not verify the saved file or for a restore.
+   */
+  continueId?: string
+}
+
+/** A fresh source selection made by main from the exact saved copy. */
+export interface EditCopyContinued {
+  sourceId: string
+  name: string
+  sha256: string
 }
 
 /** One physical image use on a PDF page, not an image object shared by pages. */

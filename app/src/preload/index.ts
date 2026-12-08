@@ -6,7 +6,7 @@ import type { DocumentPropertiesSelection, DocumentPropertiesChanges, DocumentPr
 import type { StampLibrary } from '../shared/stamp-library'
 import type { GraphicAsset } from '../shared/graphic-stamps'
 import type { BinderFindBatchRequest, BinderFindBatchResult } from '../shared/binder-find'
-import type { EditFontStrategy, EditCopyTargets, EditCopyEdit, EditCopyPreview, EditCopySaved,
+import type { EditFontStrategy, EditCopyTargets, EditCopyEdit, EditCopyPreview, EditCopySaved, EditCopyContinued,
   ImageCopyEdit, ImageCopyPreview, ImageCopyReplacement, ImageCopyTargets } from '../shared/edit-copy'
 import type { FormCopyChange, FormCopyFields, FormCopyPreview, FormCopySaved, FormCopySelection,
   FormBatchPlan, FormBatchPreview } from '../shared/form-copy'
@@ -94,6 +94,8 @@ const api = {
     ipcRenderer.invoke('editCopy:save', sourceId, request, previewId),
   editCopyRestore: (sourceId: string, expectedSha256: string): Promise<EditCopySaved | null> =>
     ipcRenderer.invoke('editCopy:restore', sourceId, expectedSha256),
+  editCopyContinue: (sourceId: string, continueId: string): Promise<EditCopyContinued> =>
+    ipcRenderer.invoke('editCopy:continue', sourceId, continueId),
   imageCopyChoose: (sourceId: string): Promise<ImageCopyReplacement | null> =>
     ipcRenderer.invoke('imageCopy:choose', sourceId),
   imageCopyTargets: (sourceId: string, pageIndex: number, expectedSha256?: string, targetOffset?: number): Promise<ImageCopyTargets> =>

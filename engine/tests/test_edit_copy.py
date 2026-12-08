@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import zlib
 
 import pikepdf
 import pypdfium2 as pdfium
@@ -1378,3 +1379,1104 @@ def test_italic_subset_refuses_false_style_angle_shear_and_near_ink(tmp_path):
         edit_copy_preview({"path": str(near), "pageIndex": 0,
                            "fontStrategy": "substitute-vera", "targetId": target["id"],
                            "expectedSha256": listing["sha256"], "replacement": "8,275.00"})
+
+
+# Replace-only group targets: adjacent plain runs on one line.
+
+def _phrase_pdf(path: Path, *, rows=((60, 320), (210, 220)), font="Helvetica", size=14,
+                first="Draft ", second="copy", second_font=None, second_dy=0.0,
+                second_dx=0.0, control=True) -> None:
+    canvas = Canvas(str(path), pagesize=(500, 400), invariant=1)
+    for x, y in rows:
+        canvas.setFont(font, size)
+        canvas.drawString(x, y, first)
+        canvas.setFont(second_font or font, size)
+        canvas.drawString(x + pdfmetrics.stringWidth(first, font, size) + second_dx,
+                          y + second_dy, second)
+    if control:
+        canvas.showPage()
+        canvas.setFont("Helvetica", 12)
+        canvas.drawString(45, 260, "Untouched control page")
+    canvas.save()
+
+
+def _groups(listing: dict) -> list[dict]:
+    return sorted((t for t in listing["targets"] if t.get("group")), key=lambda t: t["rect"][1])
+
+
+def _singles(listing: dict) -> list[dict]:
+    return [t for t in listing["targets"] if not t.get("group")]
+
+
+def _page_stream(path: Path, index: int) -> bytes:
+    with pikepdf.open(path) as pdf:
+        contents = pdf.pages[index].obj.Contents
+        streams = list(contents) if isinstance(contents, Array) else [contents]
+        return b"".join(stream.read_bytes() for stream in streams)
+
+
+def _group_request(source: Path, listing: dict, target: dict, replacement: str = "FINAL 42") -> dict:
+    return {"path": str(source), "pageIndex": 0, "expectedSha256": listing["sha256"],
+            "targetId": target["id"], "replacement": replacement}
+
+
+def test_adjacent_helvetica_group_matches_reference_roundtrips_and_restores(tmp_path):
+    source, output, restored = (tmp_path / name for name in ("source.pdf", "edited.pdf", "restored.pdf"))
+    reference = tmp_path / "reference.pdf"
+    _phrase_pdf(source)
+    original = source.read_bytes()
+    listing = edit_copy_targets({"path": str(source), "pageIndex": 0})
+    # The four physical runs keep their raw text and stable ids; groups are extra.
+    assert sorted(t["text"] for t in _singles(listing)) == ["Draft ", "Draft ", "copy", "copy"]
+    assert listing["targetCount"] == 6 and not listing["capped"]
+    again = edit_copy_targets({"path": str(source), "pageIndex": 0})
+    assert [t["id"] for t in again["targets"]] == [t["id"] for t in listing["targets"]]
+    upper, lower = _groups(listing)
+    assert [g["text"] for g in (upper, lower)] == ["Draft copy", "Draft copy"]
+    assert lower["replaceOnly"] is True and lower["memberCount"] == 2
+    assert len({t["id"] for t in listing["targets"]}) == 6
+    spec = _group_request(source, listing, lower)
+    with pytest.raises(ValueError, match="replacement only"):
+        edit_copy_preview({**{k: v for k, v in spec.items() if k != "replacement"},
+                           "operation": "remove"})
+    preview = edit_copy_preview(spec)
+    assert preview["before"] == "Draft copy" and preview["after"] == "FINAL 42"
+    assert preview["group"] is True and preview["beforeImage"] != preview["afterImage"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["source.pdf"]
+    applied = edit_copy_apply({**spec, "previewId": preview["previewId"], "output": str(output)})
+    assert source.read_bytes() == original
+    assert applied["outputSha256"] == sha256(output.read_bytes()).hexdigest()
+    with pytest.raises(FileExistsError, match="new filename"):
+        edit_copy_apply({**spec, "previewId": preview["previewId"], "output": str(output)})
+
+    canvas = Canvas(str(reference), pagesize=(500, 400), invariant=1)
+    canvas.setFont("Helvetica", 14)
+    canvas.drawString(60, 320, "Draft ")
+    canvas.drawString(60 + pdfmetrics.stringWidth("Draft ", "Helvetica", 14), 320, "copy")
+    canvas.drawString(210, 220, "FINAL 42")
+    canvas.showPage()
+    canvas.setFont("Helvetica", 12)
+    canvas.drawString(45, 260, "Untouched control page")
+    canvas.save()
+    assert _pixels(output, 0) == _pixels(reference, 0)
+    assert _pixels(output, 1) == _pixels(source, 1)
+    assert _page_stream(output, 1) == _page_stream(source, 1)
+    text = _words(output, 0)
+    assert text.count("FINAL 42") == 1 and text.count("Draft copy") == 1
+    with pdfium.PdfDocument(output) as document:
+        page = document[0]
+        textpage = page.get_textpage()
+        new = [obj for obj in page.get_objects(filter=[raw.FPDF_PAGEOBJ_TEXT], max_depth=1)
+               if "FINAL 42" in _text_value(obj, textpage)]
+        assert len(new) == 1
+        matrix = new[0].get_matrix()
+        assert new[0].get_font().get_base_name() == "Helvetica" and not new[0].get_font().is_embedded
+        assert abs(new[0].get_font_size() - 14) < .01
+        assert abs(matrix.e - 210) < .01 and abs(matrix.f - 220) < .01
+        textpage.close()
+    with pikepdf.open(output) as pdf:
+        record = read_edit_provenance(pdf)
+        assert record["before"] == "Draft copy" and record["after"] == "FINAL 42"
+        assert record["targetId"] == lower["id"] and record["parentSha256"] == listing["sha256"]
+    if shutil.which("pdftotext"):
+        extracted = subprocess.check_output(["pdftotext", "-layout", str(output), "-"]).decode()
+        assert extracted.count("FINAL 42") == 1 and extracted.count("Draft copy") == 1
+    if shutil.which("pdftoppm"):
+        assert ImageChops.difference(_poppler_page_image(output, 0, tmp_path / "out0"),
+                                     _poppler_page_image(reference, 0, tmp_path / "ref0")).getbbox() is None
+        assert ImageChops.difference(_poppler_page_image(output, 1, tmp_path / "out1"),
+                                     _poppler_page_image(source, 1, tmp_path / "src1")).getbbox() is None
+    derived = edit_copy_targets({"path": str(output), "pageIndex": 0})
+    assert any(t["text"].strip() == "FINAL 42" for t in _singles(derived))
+    restore_edit_copy({"path": str(output), "expectedSha256": applied["outputSha256"],
+                       "originalPath": str(source), "output": str(restored)})
+    assert restored.read_bytes() == original
+
+
+def _text_value(obj, textpage) -> str:
+    from workpaper_engine.edit_copy import _text_of
+    return _text_of(obj, textpage)
+
+
+def test_cross_target_preview_is_bound_and_single_run_edits_still_work(tmp_path):
+    source, output, single = (tmp_path / name for name in ("source.pdf", "group.pdf", "single.pdf"))
+    _phrase_pdf(source)
+    original = source.read_bytes()
+    listing = edit_copy_targets({"path": str(source), "pageIndex": 0})
+    upper, lower = _groups(listing)
+    spec = _group_request(source, listing, lower)
+    preview = edit_copy_preview(spec)
+    other = edit_copy_preview(_group_request(source, listing, upper))
+    assert other["previewId"] != preview["previewId"]
+    with pytest.raises(ValueError, match="preview changed"):
+        edit_copy_apply({**_group_request(source, listing, upper), "previewId": preview["previewId"],
+                         "output": str(output)})
+    with pytest.raises(ValueError, match="preview changed"):
+        edit_copy_apply({**spec, "replacement": "FINAL 43", "previewId": preview["previewId"],
+                         "output": str(output)})
+    assert not output.exists()
+    edit_copy_apply({**spec, "previewId": preview["previewId"], "output": str(output)})
+    assert source.read_bytes() == original and output.exists()
+    # A single physical run is still replaced, with no group involved.
+    copy_lower = max((t for t in _singles(listing) if t["text"] == "copy"), key=lambda t: t["rect"][1])
+    single_spec = {**_group_request(source, listing, copy_lower, "memo")}
+    single_preview = edit_copy_preview(single_spec)
+    assert single_preview["before"] == "copy" and "group" not in single_preview
+    edit_copy_apply({**single_spec, "previewId": single_preview["previewId"], "output": str(single)})
+    assert _words(single, 0).count("memo") == 1 and _words(single, 0).count("copy") == 1
+    removal = {**single_spec, "operation": "remove"}
+    removal.pop("replacement")
+    assert edit_copy_preview(removal)["after"] == ""
+    assert source.read_bytes() == original
+
+
+def test_group_text_is_exact_physical_text_and_never_inferred_from_ink_gaps(tmp_path):
+    source = tmp_path / "courier.pdf"
+    canvas = Canvas(str(source), pagesize=(500, 400), invariant=1)
+    canvas.setFont("Courier", 12)
+    canvas.drawString(80, 300, "I")
+    canvas.drawString(80 + pdfmetrics.stringWidth("I", "Courier", 12), 300, "I")
+    canvas.save()
+    listing = edit_copy_targets({"path": str(source), "pageIndex": 0})
+    assert [t["text"] for t in _singles(listing)] == ["I", "I"]
+    assert [g["text"] for g in _groups(listing)] == ["II"]
+    if shutil.which("pdftotext"):
+        extracted = subprocess.check_output(["pdftotext", str(source), "-"]).decode()
+        assert "II" in extracted and "I I" not in extracted
+    preview = edit_copy_preview(_group_request(source, listing, _groups(listing)[0], "OK"))
+    assert preview["before"] == "II" and preview["after"] == "OK"
+
+
+def test_word_space_runs_with_far_amount_keep_raw_singles_and_group_exact_text(tmp_path):
+    source = tmp_path / "total.pdf"
+    canvas = Canvas(str(source), pagesize=(500, 400), invariant=1)
+    canvas.setFont("Helvetica", 12)
+    canvas.drawString(60, 300, "Total")
+    canvas.drawString(60 + pdfmetrics.stringWidth("Total ", "Helvetica", 12), 300, "receipts")
+    canvas.drawString(360, 300, "1,000.00")
+    canvas.save()
+    listing = edit_copy_targets({"path": str(source), "pageIndex": 0})
+    raw_runs = {t["text"] for t in _singles(listing)}
+    actual = {t["text"] for t in _singles(listing) if t["text"].strip() in ("Total", "receipts")}
+    assert actual == {t for t in raw_runs if t.strip() in ("Total", "receipts")} and len(actual) == 2
+    groups = _groups(listing)
+    # Exactly the physical text, including any separator PDFium already supplied.
+    assert [g["text"] for g in groups] == ["".join(sorted(actual, key=lambda v: v.strip() != "Total"))]
+    assert groups[0]["text"].split() == ["Total", "receipts"]
+    assert not any("1,000.00" in g["text"] for g in groups)
+    preview = edit_copy_preview(_group_request(source, listing, groups[0], "Total paid"))
+    assert preview["after"] == "Total paid"
+
+
+@pytest.mark.parametrize("fixture", [
+    {"second_font": "Courier"},
+    {"second_dy": 1.5},
+    {"second_dx": 19.0},
+    # Half a word space, with and without a provided separator: any space would be a guess.
+    {"second_dx": 1.95},
+    {"first": "Draft", "second_dx": 1.95},
+])
+def test_mixed_font_baseline_gap_and_ambiguous_spacing_offer_no_group(tmp_path, fixture):
+    source = tmp_path / "mixed.pdf"
+    _phrase_pdf(source, control=False, **fixture)
+    listing = edit_copy_targets({"path": str(source), "pageIndex": 0})
+    assert _groups(listing) == [] and len(_singles(listing)) == 4
+
+
+def test_neighbor_at_word_distance_or_longer_chain_offers_no_group(tmp_path):
+    close, long_chain = tmp_path / "close.pdf", tmp_path / "long.pdf"
+    canvas = Canvas(str(close), pagesize=(500, 400), invariant=1)
+    canvas.setFont("Helvetica", 14)
+    canvas.drawString(60, 300, "Draft ")
+    canvas.drawString(60 + pdfmetrics.stringWidth("Draft ", "Helvetica", 14), 300, "copy")
+    canvas.setFont("Courier", 14)
+    canvas.drawString(60 + pdfmetrics.stringWidth("Draft copy ", "Helvetica", 14), 300, "next")
+    canvas.save()
+    assert _groups(edit_copy_targets({"path": str(close), "pageIndex": 0})) == []
+    canvas = Canvas(str(long_chain), pagesize=(500, 400), invariant=1)
+    canvas.setFont("Helvetica", 12)
+    x = 40
+    for word in ("one ", "two ", "three ", "four ", "five"):
+        canvas.drawString(x, 300, word)
+        x += pdfmetrics.stringWidth(word, "Helvetica", 12)
+    canvas.save()
+    assert _groups(edit_copy_targets({"path": str(long_chain), "pageIndex": 0})) == []
+
+
+def test_group_requires_plain_nonembedded_unrotated_unencoded_fonts(tmp_path):
+    vera = tmp_path / "vera.pdf"
+    pdfmetrics.registerFont(TTFont("LedgerGroupVera", str(Path(reportlab.__file__).parent / "fonts" / "Vera.ttf")))
+    _phrase_pdf(vera, font="LedgerGroupVera", control=False)
+    listing = edit_copy_targets({"path": str(vera), "pageIndex": 0})
+    assert len(_singles(listing)) == 4 and _groups(listing) == []
+    plain = tmp_path / "plain.pdf"
+    _phrase_pdf(plain)
+    assert len(_groups(edit_copy_targets({"path": str(plain), "pageIndex": 0}))) == 2
+    encoded, rotated = tmp_path / "encoded.pdf", tmp_path / "rotated.pdf"
+    with pikepdf.open(plain) as pdf:
+        for font in pdf.pages[0].obj.Resources.Font.values():
+            font.Encoding = Dictionary(Type=Name.Encoding, BaseEncoding=Name.WinAnsiEncoding,
+                                       Differences=Array([1, Name.A]))
+        pdf.save(encoded)
+    with pikepdf.open(plain) as pdf:
+        pdf.pages[0].obj[Name("/Rotate")] = 90
+        pdf.save(rotated)
+    for path in (encoded, rotated):
+        listing = edit_copy_targets({"path": str(path), "pageIndex": 0})
+        assert len(_singles(listing)) == 4 and _groups(listing) == []
+
+
+def _two_t_pdf(path: Path, *, strip: bool) -> None:
+    canvas = Canvas(str(path), pagesize=(500, 400), invariant=1)
+    canvas.setFillColorRGB(0, 0, 0)
+    if strip:
+        canvas.rect(98, 296, 17, 28, stroke=0, fill=1)  # Covers all ink of the first T only.
+    canvas.setFont("Helvetica", 24)
+    canvas.drawString(100, 300, "T")
+    canvas.drawString(100 + pdfmetrics.stringWidth("T", "Helvetica", 24), 300, "T")
+    canvas.save()
+
+
+def test_every_group_member_must_paint_its_own_ink(tmp_path):
+    hidden, visible, output = tmp_path / "hidden.pdf", tmp_path / "visible.pdf", tmp_path / "out.pdf"
+    _two_t_pdf(hidden, strip=True)
+    _two_t_pdf(visible, strip=False)
+    original = hidden.read_bytes()
+    listing = edit_copy_targets({"path": str(hidden), "pageIndex": 0})
+    assert [g["text"] for g in _groups(listing)] == ["TT"]
+    with pytest.raises(ValueError, match="not visibly printed"):
+        edit_copy_preview(_group_request(hidden, listing, _groups(listing)[0], "XY"))
+    with pytest.raises(ValueError, match="not visibly printed"):
+        edit_copy_apply({**_group_request(hidden, listing, _groups(listing)[0], "XY"),
+                         "previewId": "0" * 64, "output": str(output)})
+    assert not output.exists() and hidden.read_bytes() == original
+    listing = edit_copy_targets({"path": str(visible), "pageIndex": 0})
+    request = _group_request(visible, listing, _groups(listing)[0], "XY")
+    preview = edit_copy_preview(request)
+    edit_copy_apply({**request, "previewId": preview["previewId"], "output": str(output)})
+    assert _words(output, 0).count("XY") == 1
+
+
+def test_group_keeps_drawing_under_other_members_and_refuses_later_cover(tmp_path):
+    underlay, covered, output = (tmp_path / name for name in ("underlay.pdf", "covered.pdf", "out.pdf"))
+    canvas = Canvas(str(underlay), pagesize=(500, 400), invariant=1)
+    canvas.setFillColorRGB(.8, .9, 1)
+    canvas.rect(40, 290, 200, 40, stroke=0, fill=1)
+    canvas.setFillColorRGB(0, 0, 0)
+    canvas.setFont("Helvetica", 14)
+    canvas.drawString(60, 300, "Draft ")
+    canvas.drawString(60 + pdfmetrics.stringWidth("Draft ", "Helvetica", 14), 300, "copy")
+    canvas.save()
+    listing = edit_copy_targets({"path": str(underlay), "pageIndex": 0})
+    request = _group_request(underlay, listing, _groups(listing)[0], "FINAL 42")
+    preview = edit_copy_preview(request)
+    edit_copy_apply({**request, "previewId": preview["previewId"], "output": str(output)})
+    with pdfium.PdfDocument(output) as edited, pdfium.PdfDocument(underlay) as original:
+        after = edited[0].render(scale=2).to_pil().convert("RGB")
+        before = original[0].render(scale=2).to_pil().convert("RGB")
+    # Pixels of the drawing beside and under the members survive the edit.
+    for point in ((90, 180), (400, 160), (130, 150), (130, 205)):
+        assert after.getpixel(point) == before.getpixel(point) != (255, 255, 255)
+    canvas = Canvas(str(covered), pagesize=(500, 400), invariant=1)
+    canvas.setFont("Helvetica", 14)
+    canvas.drawString(60, 300, "Draft ")
+    canvas.drawString(60 + pdfmetrics.stringWidth("Draft ", "Helvetica", 14), 300, "copy")
+    canvas.setFillColorRGB(1, 1, 1)
+    canvas.rect(55, 295, 80, 20, stroke=0, fill=1)
+    canvas.save()
+    listing = edit_copy_targets({"path": str(covered), "pageIndex": 0})
+    with pytest.raises(ValueError, match="later drawing object"):
+        edit_copy_preview(_group_request(covered, listing, _groups(listing)[0]))
+
+
+def _on_black_pdf(path: Path, replacement: str | None = None, *, words: bool = True) -> None:
+    canvas = Canvas(str(path), pagesize=(300, 150), invariant=1)
+    canvas.setFillColorRGB(0, 0, 0)
+    canvas.rect(39, 57, 6, 20, stroke=0, fill=1)
+    canvas.setFont("Helvetica", 14)
+    if words:
+        canvas.drawString(40, 60, "Draft ")
+        canvas.drawString(40 + pdfmetrics.stringWidth("Draft ", "Helvetica", 14), 60, "copy")
+    elif replacement:
+        canvas.drawString(40, 60, replacement)
+    canvas.save()
+
+
+def test_group_replacement_must_leave_its_own_visible_ink(tmp_path):
+    source, output, ghost, bare = (tmp_path / name for name in
+                                   ("on_black.pdf", "out.pdf", "ghost.pdf", "bare.pdf"))
+    _on_black_pdf(source)
+    _on_black_pdf(ghost, "I", words=False)
+    _on_black_pdf(bare, words=False)
+    # Independent references: an "I" entirely on black looks exactly like no glyph.
+    assert _pixels(ghost, 0) == _pixels(bare, 0)
+    original = source.read_bytes()
+    listing = edit_copy_targets({"path": str(source), "pageIndex": 0})
+    assert [g["text"] for g in _groups(listing)] == ["Draft copy"]
+    hidden = _group_request(source, listing, _groups(listing)[0], "I")
+    with pytest.raises(ValueError, match="replacement text is not visibly printed"):
+        edit_copy_preview(hidden)
+    with pytest.raises(ValueError, match="replacement text is not visibly printed"):
+        edit_copy_apply({**hidden, "previewId": "0" * 64, "output": str(output)})
+    assert not output.exists() and source.read_bytes() == original
+    request = _group_request(source, listing, _groups(listing)[0], "OK")
+    preview = edit_copy_preview(request)
+    edit_copy_apply({**request, "previewId": preview["previewId"], "output": str(output)})
+    assert _words(output, 0).count("OK") == 1 and source.read_bytes() == original
+
+
+def _rows_pdf(path: Path, rows, extra=None) -> bytes:
+    canvas = Canvas(str(path), pagesize=(500, 400), invariant=1)
+    canvas.setFont("Helvetica", 14)
+    for x, y in rows:
+        canvas.drawString(x, y, "Draft ")
+        canvas.drawString(x + pdfmetrics.stringWidth("Draft ", "Helvetica", 14), y, "copy")
+    if extra:
+        canvas.drawString(*extra)
+    canvas.save()
+    return path.read_bytes()
+
+
+def test_group_text_position_verifier_refuses_moved_duplicate_with_same_multiset(tmp_path):
+    from collections import Counter
+    from workpaper_engine.edit_copy import _final_text_objects, _verify_group_text_positions
+    source = _rows_pdf(tmp_path / "source.pdf", [(60, 320), (60, 260), (60, 200)])
+    kept = _rows_pdf(tmp_path / "kept.pdf", [(60, 320), (60, 260)], (60, 200, "FINAL 42"))
+    moved = _rows_pdf(tmp_path / "moved.pdf", [(60, 320), (90, 260)], (60, 200, "FINAL 42"))
+    objects = _final_text_objects(source, 0)
+    assert [value for value, _ in objects] == ["Draft", "copy"] * 3
+    members = [(4, "Draft ", objects[4][1]), (5, "copy", objects[5][1])]
+    after_rect = next(rect for value, rect in _final_text_objects(kept, 0) if value == "FINAL 42")
+    _verify_group_text_positions(source, kept, 0, members, "FINAL 42", after_rect)
+    assert (Counter(value for value, _ in _final_text_objects(kept, 0)) ==
+            Counter(value for value, _ in _final_text_objects(moved, 0)))
+    with pytest.raises(ValueError, match="moved or changed another printed text"):
+        _verify_group_text_positions(source, moved, 0, members, "FINAL 42", after_rect)
+    with pytest.raises(ValueError, match="Cannot identify the selected printed runs"):
+        _verify_group_text_positions(source, kept, 0, [(3, "Draft ", objects[4][1]), members[1]],
+                                     "FINAL 42", after_rect)
+
+
+def test_one_item_pages_reach_every_group_with_small_physical_cap(tmp_path, monkeypatch):
+    from workpaper_engine import edit_copy
+    source = tmp_path / "split.pdf"
+    _phrase_pdf(source, control=False)
+    monkeypatch.setattr(edit_copy, "MAX_PAGE_TEXT_OBJECTS", 4)
+    ids, offset, offsets = [], 0, []
+    while True:
+        page = edit_copy_targets({"path": str(source), "pageIndex": 0,
+                                  "targetLimit": 1, "targetOffset": offset})
+        assert len(page["targets"]) == 1 and page["targetCount"] == 6
+        ids.append(page["targets"][0]["id"])
+        if not page["capped"]:
+            assert "nextOffset" not in page
+            break
+        assert page["nextOffset"] == offset + 1 <= 5
+        offset = page["nextOffset"]
+        offsets.append(offset)
+    assert len(ids) == 6 == len(set(ids)) and offsets == [1, 2, 3, 4, 5]
+    window = edit_copy_targets({"path": str(source), "pageIndex": 0, "targetLimit": 2, "targetOffset": 5})
+    assert len(window["targets"]) == 1 and not window["capped"]
+    with pytest.raises(ValueError, match="window"):
+        edit_copy_targets({"path": str(source), "pageIndex": 0, "targetOffset": 7})
+
+
+# Opt-in two-run whole-line choice for one embedded regular LiberationSans subset.
+
+SPLIT_ROWS = ((48, 152), (72, 72))
+SUBSTITUTE = "substitute-vera"
+
+
+def _register_split_fonts() -> None:
+    liberation = Path(__file__).resolve().parents[2] / "app/node_modules/pdfjs-dist/standard_fonts/LiberationSans-Regular.ttf"
+    if not liberation.exists():
+        pytest.skip("The existing pdfjs standard font package is not installed")
+    pdfmetrics.registerFont(TTFont("LedgerSplitLiberation", str(liberation)))
+    pdfmetrics.registerFont(TTFont("LedgerSplitVera", str(Path(reportlab.__file__).parent / "fonts" / "Vera.ttf")))
+
+
+def _split_page(canvas, font, rows=SPLIT_ROWS, *, first="Draft ", second="copy", second_font=None,
+                second_dx=0.0, second_dy=0.0, second_size=None, third_gap=None,
+                before=None, after=None) -> None:
+    """Rows of drawString(first) then an adjacent drawString(second) at the source font's own advance."""
+    if before is not None:
+        before(canvas)
+    for x, y in rows:
+        canvas.setFont(font, 14)
+        canvas.drawString(x, y, first)
+        start = x + pdfmetrics.stringWidth(first, font, 14) + second_dx
+        canvas.setFont(second_font or font, second_size or 14)
+        canvas.drawString(start, y + second_dy, second)
+        if third_gap is not None:
+            end = start + pdfmetrics.stringWidth(second, second_font or font, second_size or 14)
+            canvas.setFont(font, 14)
+            canvas.drawString(end + third_gap, y, "!")
+    if after is not None:
+        after(canvas)
+
+
+def _split_two_page(path: Path) -> None:
+    _register_split_fonts()
+    canvas = Canvas(str(path), pagesize=(320, 220), invariant=1)
+    _split_page(canvas, "Helvetica")
+    canvas.showPage()
+    _split_page(canvas, "LedgerSplitLiberation")
+    canvas.save()
+
+
+def _split_one_page(path: Path, rows=SPLIT_ROWS, font="LedgerSplitLiberation", **kwargs) -> None:
+    _register_split_fonts()
+    canvas = Canvas(str(path), pagesize=(320, 220), invariant=1)
+    _split_page(canvas, font, rows, **kwargs)
+    canvas.save()
+
+
+def _substituted(path: Path, index: int, **extra) -> dict:
+    return edit_copy_targets({"path": str(path), "pageIndex": index, "fontStrategy": SUBSTITUTE, **extra})
+
+
+def _split_request(path: Path, listing: dict, target: dict, replacement: str = "Final page",
+                   index: int = 1) -> dict:
+    return {"path": str(path), "pageIndex": index, "expectedSha256": listing["sha256"],
+            "targetId": target["id"], "replacement": replacement, "fontStrategy": SUBSTITUTE}
+
+
+def _fill(obj) -> tuple[int, ...]:
+    color = (ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint())
+    assert raw.FPDFPageObj_GetFillColor(obj, *[ctypes.byref(c) for c in color])
+    return tuple(c.value for c in color)
+
+
+def _page_text_objects(path, index: int) -> list[dict]:
+    from workpaper_engine import edit_copy
+    found = []
+    with pdfium.PdfDocument(path) as document:
+        page = document[index]
+        textpage = page.get_textpage()
+        try:
+            for obj in page.get_objects(filter=[raw.FPDF_PAGEOBJ_TEXT], max_depth=1):
+                matrix = obj.get_matrix()
+                font = obj.get_font()
+                found.append({"text": " ".join(_text_value(obj, textpage).split()),
+                              "digest": edit_copy._pdfium_font_digest(font, {}),
+                              "embedded": bool(font.is_embedded), "size": obj.get_font_size(),
+                              "e": matrix.e, "f": matrix.f, "color": _fill(obj)})
+        finally:
+            textpage.close()
+    return found
+
+
+def _outside_is_identical(before: Image.Image, after: Image.Image, rect: list[float]) -> None:
+    assert before.size == after.size
+    assert ImageChops.difference(before, after).getbbox() is not None
+    box = (max(0, int(rect[0] * before.width) - 12), max(0, int(rect[1] * before.height) - 12),
+           min(before.width, int(rect[2] * before.width) + 60),
+           min(before.height, int(rect[3] * before.height) + 12))
+    before, after = before.copy(), after.copy()
+    before.paste((255, 255, 255), box)
+    after.paste((255, 255, 255), box)
+    assert ImageChops.difference(before, after).getbbox() is None
+
+
+def test_split_liberation_lines_are_offered_only_after_opt_in_and_keep_listing_contracts(tmp_path, monkeypatch):
+    from workpaper_engine import edit_copy
+    source = tmp_path / "source.pdf"
+    _split_two_page(source)
+    # Ordinary listing: the embedded page offers nothing; the Helvetica page keeps its standard groups.
+    plain = edit_copy_targets({"path": str(source), "pageIndex": 1})
+    assert plain["targets"] == [] and plain["targetCount"] == 0
+    standard = edit_copy_targets({"path": str(source), "pageIndex": 0})
+    assert [g["text"] for g in _groups(standard)] == ["Draft copy", "Draft copy"]
+    assert standard["targetCount"] == 6
+    # Opt-in does not turn standard singles into groups on the Helvetica page.
+    helvetica = _substituted(source, 0)
+    assert _groups(helvetica) == [] and helvetica["targetCount"] == 4
+    assert not any("fontStrategy" in t for t in helvetica["targets"])
+
+    listing = _substituted(source, 1)
+    singles = _singles(listing)
+    assert sorted(t["text"] for t in singles) == ["Draft ", "Draft ", "copy", "copy"]
+    assert listing["targetCount"] == 6 and not listing["capped"]
+    assert [bool(t.get("group")) for t in listing["targets"]] == [False] * 4 + [True] * 2
+    upper, lower = _groups(listing)
+    assert [g["text"] for g in (upper, lower)] == ["Draft copy", "Draft copy"]
+    assert upper["id"] != lower["id"] and len({t["id"] for t in listing["targets"]}) == 6
+    assert lower["rect"][1] > upper["rect"][1]
+    for line in (upper, lower):
+        assert line["replaceOnly"] is True and line["memberCount"] == 2
+        assert "".join(line["memberTexts"]) == "Draft copy"
+        assert line["fontStrategy"] == SUBSTITUTE and line["replacementFont"] == "Bitstream Vera Sans"
+        assert line["sourceFont"].endswith("+LiberationSans")
+        assert line["sourceFont"] == singles[0]["sourceFont"]
+    again = _substituted(source, 1)
+    assert [t["id"] for t in again["targets"]] == [t["id"] for t in listing["targets"]]
+
+    # Adding the whole-line choices leaves every single run's id, text and place unchanged.
+    monkeypatch.setattr(edit_copy, "_subset_group_targets", lambda *args, **kwargs: [])
+    without_groups = _substituted(source, 1)
+    monkeypatch.undo()
+    assert without_groups["targets"] == singles
+
+    # Every entry is reachable one at a time, groups last.
+    ids, offset = [], 0
+    while True:
+        page = _substituted(source, 1, targetLimit=1, targetOffset=offset)
+        assert len(page["targets"]) == 1 and page["targetCount"] == 6
+        ids.append(page["targets"][0]["id"])
+        if not page["capped"]:
+            break
+        offset = page["nextOffset"]
+    assert ids == [t["id"] for t in listing["targets"]]
+
+
+def test_split_liberation_lower_line_replaces_with_exact_font_geometry_and_restore(tmp_path):
+    from workpaper_engine import edit_copy
+    source, output, restored = (tmp_path / name for name in ("source.pdf", "edited.pdf", "restored.pdf"))
+    _split_two_page(source)
+    original = source.read_bytes()
+    listing = _substituted(source, 1)
+    upper, lower = _groups(listing)
+    spec = _split_request(source, listing, lower)
+
+    with pytest.raises(ValueError, match="not editable"):
+        edit_copy_preview({k: v for k, v in spec.items() if k != "fontStrategy"})
+    with pytest.raises(ValueError, match="only for replacement"):
+        edit_copy_preview({**{k: v for k, v in spec.items() if k != "replacement"}, "operation": "remove"})
+    with pytest.raises(ValueError, match="strategy"):
+        edit_copy_preview({**spec, "fontStrategy": "auto"})
+
+    preview = edit_copy_preview(spec)
+    assert preview["before"] == "Draft copy" and preview["after"] == "Final page"
+    assert preview["group"] is True and preview["memberCount"] == 2
+    for key in ("fontStrategy", "sourceFont", "replacementFont"):
+        assert preview[key] == lower[key]
+    assert preview["beforeImage"] != preview["afterImage"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["source.pdf"]
+
+    # Tokens bind the occurrence, the replacement text and the one chosen strategy.
+    other = edit_copy_preview(_split_request(source, listing, upper))
+    assert other["previewId"] != preview["previewId"]
+    for wrong in ({"targetId": upper["id"]}, {"replacement": "Final plan"}):
+        with pytest.raises(ValueError, match="preview changed"):
+            edit_copy_apply({**spec, **wrong, "previewId": preview["previewId"],
+                             "output": str(tmp_path / "wrong.pdf")})
+    assert not (tmp_path / "wrong.pdf").exists()
+
+    applied = edit_copy_apply({**spec, "previewId": preview["previewId"], "output": str(output),
+                               "actor": "agent"})
+    assert applied["previewId"] == preview["previewId"] and applied["group"] is True
+    assert applied["outputSha256"] == sha256(output.read_bytes()).hexdigest()
+    assert source.read_bytes() == original
+    with pytest.raises(FileExistsError, match="new filename"):
+        edit_copy_apply({**spec, "previewId": preview["previewId"], "output": str(output)})
+
+    # Page one is untouched, byte for byte in its drawing and pixel for pixel.
+    assert _pixels(output, 0) == _pixels(source, 0)
+    assert _page_stream(output, 0) == _page_stream(source, 0)
+    with pikepdf.open(output) as pdf:
+        assert len(pdf.pages) == 2
+
+    # Extracts by position: the upper line stays where it was, the lower line is one new run.
+    before_objects = edit_copy._final_text_objects(original, 1)
+    after_objects = edit_copy._final_text_objects(output.read_bytes(), 1)
+    upper_before = [item for item in before_objects if item[1][1] < .5]
+    upper_after = [item for item in after_objects if item[1][1] < .5]
+    assert len(upper_before) == 2 and len(upper_after) == 2
+    for (old_text, old_rect), (new_text, new_rect) in zip(upper_before, upper_after):
+        assert old_text == new_text and max(abs(a - b) for a, b in zip(old_rect, new_rect)) <= .0001
+    lower_after = [item for item in after_objects if item[1][1] >= .5]
+    assert [text for text, _ in lower_after] == ["Final page"]
+    new_rect = lower_after[0][1]
+    words = _words(output, 1)
+    assert words.count("Final page") == 1 and words.count("Draft copy") == 1
+    assert _words(source, 1).count("Draft copy") == 2
+
+    # Pixels outside the mutated line are the source's, including the whole upper line.
+    with pdfium.PdfDocument(source) as before_pdf, pdfium.PdfDocument(output) as after_pdf:
+        before_image = before_pdf[1].render(scale=2).to_pil().convert("RGB")
+        after_image = after_pdf[1].render(scale=2).to_pil().convert("RGB")
+    _outside_is_identical(before_image, after_image, lower["rect"])
+
+    # The source resource's own program stays bound to the upper line; the new run is exact Vera.
+    with pikepdf.open(source) as pdf:
+        programs = [sha256(font.FontDescriptor.FontFile2.read_bytes()).hexdigest()
+                    for font in pdf.pages[1].obj.Resources.Font.values()
+                    if "LiberationSans" in str(font.get(Name("/BaseFont"), ""))]
+    assert len(programs) == 1
+    vera = sha256((Path(reportlab.__file__).parent / "fonts" / "Vera.ttf").read_bytes()).hexdigest()
+    src_objects = _page_text_objects(source, 1)
+    out_objects = _page_text_objects(output, 1)
+    assert len(src_objects) == 4 and len(out_objects) == 3
+    assert {o["digest"] for o in src_objects} == {programs[0]}
+    kept = sorted((o for o in out_objects if o["text"] != "Final page"), key=lambda o: o["e"])
+    expected_kept = sorted((o for o in src_objects if o["f"] > 100), key=lambda o: o["e"])
+    assert len(kept) == 2
+    for now, then in zip(kept, expected_kept):
+        assert now["digest"] == programs[0] and now["embedded"] and now["text"] == then["text"]
+        assert abs(now["e"] - then["e"]) < .01 and abs(now["f"] - then["f"]) < .01
+        assert abs(now["size"] - then["size"]) < .01 and now["color"] == then["color"]
+    lower_source = sorted((o for o in src_objects if o["f"] < 100), key=lambda o: o["e"])
+    new = [o for o in out_objects if o["text"] == "Final page"]
+    assert len(new) == 1 and new[0]["embedded"] and new[0]["digest"] == vera
+    assert abs(new[0]["size"] - 14) < .01 and abs(new[0]["e"] - 72) < .01 and abs(new[0]["f"] - 72) < .01
+    assert new[0]["color"] == lower_source[0]["color"] == lower_source[1]["color"]
+    with pikepdf.open(output) as pdf:
+        record = read_edit_provenance(pdf)
+        assert record["before"] == "Draft copy" and record["after"] == "Final page"
+        assert record["targetId"] == lower["id"] and record["pageIndex"] == 1
+        assert record["parentSha256"] == listing["sha256"] and record["actor"] == "agent"
+        descendants = [sha256(desc.FontDescriptor.FontFile2.read_bytes()).hexdigest()
+                       for font in pdf.pages[1].obj.Resources.Font.values()
+                       for desc in font.get(Name("/DescendantFonts"), [])
+                       if Name("/FontFile2") in desc.FontDescriptor]
+        assert vera in descendants
+
+    # The adapted group verifier proves the bundled program, size, origin and color; it also
+    # still refuses an embedded replacement on the standard (original font) path.
+    final = output.read_bytes()
+    expected = {"font": "BitstreamVeraSans-Roman", "size": 14, "origin": (72, 72),
+                "color": lower_source[0]["color"]}
+    edit_copy._verify_group_output(final, 1, "Final page", new_rect, expected, vera)
+    for wrong in ({}, {"origin": (73, 72)}, {"size": 13}, {"color": (255, 0, 0, 255)}):
+        with pytest.raises(ValueError, match="bundled Vera"):
+            edit_copy._verify_group_output(final, 1, "Final page", new_rect, {**expected, **wrong},
+                                           "0" * 64 if not wrong else vera)
+    with pytest.raises(ValueError, match="keep the original font"):
+        edit_copy._verify_group_output(final, 1, "Final page", new_rect, expected)
+
+    derived = edit_copy_targets({"path": str(output), "pageIndex": 1})
+    assert any(t["text"].strip() == "Final page" for t in derived["targets"])
+    result = restore_edit_copy({"path": str(output), "expectedSha256": applied["outputSha256"],
+                                "originalPath": str(source), "output": str(restored)})
+    assert restored.read_bytes() == original and result["outputSha256"] == listing["sha256"]
+    if shutil.which("pdftotext"):
+        extracted = subprocess.check_output(["pdftotext", "-f", "2", "-l", "2", "-layout",
+                                             str(output), "-"]).decode()
+        assert extracted.count("Final page") == 1 and extracted.count("Draft copy") == 1
+    if shutil.which("pdftoppm"):
+        assert ImageChops.difference(_poppler_page_image(output, 0, tmp_path / "out0"),
+                                     _poppler_page_image(source, 0, tmp_path / "src0")).getbbox() is None
+        _outside_is_identical(_poppler_page_image(source, 1, tmp_path / "src1"),
+                              _poppler_page_image(output, 1, tmp_path / "out1"), lower["rect"])
+
+
+def test_split_liberation_refuses_stale_mismatched_and_clobbering_requests(tmp_path, monkeypatch):
+    from workpaper_engine import edit_copy
+    source = tmp_path / "source.pdf"
+    _split_two_page(source)
+    listing = _substituted(source, 1)
+    lower = _groups(listing)[1]
+    spec = _split_request(source, listing, lower)
+    with pytest.raises(ValueError, match="Open this source revision"):
+        edit_copy_preview({k: v for k, v in spec.items() if k != "expectedSha256"})
+    with pytest.raises(ValueError, match="source changed"):
+        edit_copy_preview({**spec, "expectedSha256": "0" * 64})
+    with pytest.raises(ValueError, match="not editable"):
+        edit_copy_preview({**spec, "targetId": "0" * 32})
+    # A standard group id from the Helvetica page is not an option on the embedded page.
+    standard = _groups(edit_copy_targets({"path": str(source), "pageIndex": 0}))[1]
+    with pytest.raises(ValueError, match="not editable"):
+        edit_copy_preview({**spec, "targetId": standard["id"]})
+    preview = edit_copy_preview(spec)
+
+    existing = tmp_path / "existing.pdf"
+    existing.write_bytes(b"keep me")
+    with pytest.raises(FileExistsError, match="new filename"):
+        edit_copy_apply({**spec, "previewId": preview["previewId"], "output": str(existing)})
+    assert existing.read_bytes() == b"keep me"
+
+    def changed(*_):
+        raise ValueError("The source changed while applying. Preview again.")
+
+    monkeypatch.setattr(edit_copy, "require_current_snapshot", changed)
+    with pytest.raises(ValueError, match="source changed"):
+        edit_copy_apply({**spec, "previewId": preview["previewId"], "output": str(tmp_path / "late.pdf")})
+    monkeypatch.undo()
+    assert not (tmp_path / "late.pdf").exists()
+
+    # A font program PDFium cannot tie to the resource offers neither singles nor lines.
+    monkeypatch.setattr(edit_copy, "_pdfium_font_digest", lambda font, cache: "0" * 64)
+    assert _substituted(source, 1)["targets"] == []
+    monkeypatch.undo()
+    # Advances that cannot be validated offer the singles, never a guessed line.
+    for widths in (None, {char: 1000.0 for char in "Draft copy"}):
+        monkeypatch.setattr(edit_copy, "_subset_char_widths", lambda data, index, full, widths=widths: widths)
+        stale = _substituted(source, 1)
+        monkeypatch.undo()
+        assert _groups(stale) == [] and len(_singles(stale)) == 4
+
+    # The source file changing after listing is refused before anything is read.
+    _split_one_page(source, rows=((20, 100),))
+    with pytest.raises(ValueError, match="source changed"):
+        edit_copy_preview(spec)
+
+
+def test_split_liberation_group_uses_the_resource_own_widths_and_fails_closed(tmp_path):
+    from workpaper_engine import edit_copy
+    source, tampered = tmp_path / "source.pdf", tmp_path / "tampered.pdf"
+    _split_one_page(source, rows=((48, 152),))
+    group = _groups(_substituted(source, 0))
+    assert len(group) == 1
+    widths = edit_copy._subset_char_widths(source.read_bytes(), 0, group[0]["sourceFont"])
+    assert widths is not None
+    for char in "Draft copy":
+        assert abs(widths[char] - pdfmetrics.stringWidth(char, "LedgerSplitLiberation", 1000)) < .6
+    # The replacement font is a different face and is never what advances are read from.
+    assert any(abs(widths[char] - pdfmetrics.stringWidth(char, "LedgerSplitVera", 1000)) > 5
+               for char in "Draft copy")
+    # Doubling the PDF's own advances makes the placed runs no longer adjacent.
+    with pikepdf.open(source) as pdf:
+        font = next(font for font in pdf.pages[0].obj.Resources.Font.values()
+                    if "LiberationSans" in str(font.get(Name("/BaseFont"), "")))
+        font.Widths = Array([int(width) * 2 for width in font.Widths])
+        pdf.save(tampered)
+    assert _groups(_substituted(tampered, 0)) == []
+
+
+def test_to_unicode_parser_fails_closed():
+    from workpaper_engine import edit_copy
+    good = ("1 begincodespacerange\n<00> <FF>\nendcodespacerange\n2 beginbfchar\n"
+            "<01> <0044>\n<20> <0020>\nendbfchar\n")
+    assert edit_copy._simple_to_unicode(good) == {1: "D", 0x20: " "}
+    # Genuine comments, anywhere outside a literal string, are ignored.
+    commented = ("%!PS-Adobe-3.0 Resource-CMap\n% beginbfrange begincidrange /Base usecmap\n" +
+                 good.replace("2 beginbfchar", "2 beginbfchar % beginbfchar usecmap").replace(
+                     "<01> <0044>\n", "<01> <0044>\n% endbfchar <02> <0045>\n"))
+    assert edit_copy._simple_to_unicode(commented) == {1: "D", 0x20: " "}
+    assert edit_copy._simple_to_unicode("/Registry (Ado%be) def\n" + good) == {1: "D", 0x20: " "}
+    for bad in ("", good.replace("2 beginbfchar", "3 beginbfchar"),
+                "/Base usecmap\n" + good,                       # inherited map
+                good + "/UseCMap /Base def\n",
+                good + "1 begincidchar\n<01> 1\nendcidchar\n",  # unsupported mapping operators
+                good + "1 beginnotdefrange\n<00> <1F> 1\nendnotdefrange\n",
+                good + "1 beginnotdefchar\n<00> 1\nendnotdefchar\n",
+                good + "1 begincidrange\n<00> <01> 1\nendcidrange\n",
+                "/Registry (Adobe\n" + good,                    # unbalanced literal string
+                good + " " * edit_copy.MAX_TO_UNICODE_BYTES,    # decoded size cap
+                good.replace("<01> <0044>\n", "<01> <0044>\n% a comment\n<02> <0046>\n"),  # pair count still checked
+                good.replace("<20> <0020>", "<01> <0020>"),
+                good + "1 beginbfrange\n<00> <01> <0041>\nendbfrange\n",
+                good.replace("1 begincodespacerange", "2 begincodespacerange"),
+                good.replace("<00> <FF>", "<00> <FF>\nendcodespacerange\n1 begincodespacerange\n<00> <01>")):
+        assert edit_copy._simple_to_unicode(bad) is None
+
+
+@pytest.mark.parametrize("fixture", [
+    {"second_dx": 19.0},                              # column gap
+    {"second_dx": 1.95},                              # half a word space
+    {"second_dx": -6.0},                              # overlapping runs
+    {"second_dy": 1.5},                               # different baseline
+    {"second_size": 13.0},                            # different point size
+    {"second_font": "Helvetica"},                     # unsupported neighbor font
+    {"second_font": "Courier"},
+    {"second_font": "LedgerSplitVera"},               # different embedded program
+    {"first": "Draft", "second_dx": 1.95},            # half a space, nothing typed: never guessed
+    {"third_gap": 0.0},                               # a third adjacent run is never half-selected
+    {"third_gap": 6.0},                               # a third run closer than one point size
+])
+def test_split_liberation_runs_without_proof_offer_no_line(tmp_path, fixture):
+    source = tmp_path / "unproven.pdf"
+    _split_one_page(source, rows=((48, 152),), **fixture)
+    assert _groups(_substituted(source, 0)) == []
+
+
+def test_far_third_run_leaves_the_pair_selectable_and_neighbor_untouched(tmp_path):
+    source, output = tmp_path / "source.pdf", tmp_path / "edited.pdf"
+    _split_one_page(source, rows=((48, 152),), third_gap=60.0)
+    listing = _substituted(source, 0)
+    groups = _groups(listing)
+    # Physical runs are "Draft " and "copy"; the generated unowned space PDFium places
+    # before the distant "!" is never part of the line, its members or its tokens.
+    assert [g["text"] for g in groups] == ["Draft copy"] and groups[0]["memberCount"] == 2
+    assert groups[0]["memberTexts"] == ["Draft ", "copy"]
+    assert len(_singles(listing)) == 3
+    spec = _split_request(source, listing, groups[0], "Final page", 0)
+    preview = edit_copy_preview(spec)
+    assert preview["before"] == "Draft copy" and preview["previewId"] == edit_copy_preview(spec)["previewId"]
+    applied = edit_copy_apply({**spec, "previewId": preview["previewId"], "output": str(output)})
+    assert applied["before"] == "Draft copy" and applied["previewId"] == preview["previewId"]
+    with pikepdf.open(output) as pdf:
+        assert read_edit_provenance(pdf)["before"] == "Draft copy"
+    words = _words(output, 0)
+    assert words.count("Final page") == 1 and words.count("!") == 1 and words.count("Draft") == 0
+    # The far neighbor is the same object at the same place, with the same program, and pixels.
+    before = [o for o in _page_text_objects(source, 0) if o["text"] == "!"]
+    after = [o for o in _page_text_objects(output, 0) if o["text"] == "!"]
+    assert len(before) == len(after) == 1
+    assert before[0]["digest"] == after[0]["digest"] and after[0]["embedded"]
+    assert all(abs(before[0][k] - after[0][k]) < .01 for k in ("e", "f", "size"))
+    assert before[0]["color"] == after[0]["color"]
+    with pdfium.PdfDocument(source) as before_pdf, pdfium.PdfDocument(output) as after_pdf:
+        _outside_is_identical(before_pdf[0].render(scale=2).to_pil().convert("RGB"),
+                              after_pdf[0].render(scale=2).to_pil().convert("RGB"), groups[0]["rect"])
+
+
+class _TextPage:
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    def get_text_range(self, index: int, count: int) -> str:
+        return self.text[index:index + count]
+
+
+def test_group_member_ends_at_its_final_owned_character_and_fails_closed():
+    from workpaper_engine import edit_copy
+    page = _TextPage("Draft copy !")                       # indexes: copy 6-9, 10 is the gap, "!" is 11
+    member = {"ptr": 1, "value": "copy "}
+
+    def trimmed(owned, spaces, value="copy "):
+        found = edit_copy._through_final_owned(page, {**member, "value": value}, {1: owned}, spaces)
+        return None if found is None else found["value"]
+
+    assert trimmed([6, 7, 8, 9], {10}) == "copy"             # generated, unowned suffix only
+    assert trimmed([6, 7, 8, 9, 10], set()) == "copy "       # an owned trailing space is kept
+    assert trimmed([6, 7, 8, 9, 10], {10}) == "copy "        # owned wins over a generated look-alike
+    assert trimmed([6, 7, 8, 9], {10}, "copy") == "copy"
+    assert edit_copy._through_final_owned(_TextPage("Draft co y !"), {**member, "value": "co y "},
+                                          {1: [6, 7, 9]}, {8, 10})["value"] == "co y"   # verified separator inside
+    assert trimmed([6, 7, 8, 9], set()) is None              # suffix not shown to be generated
+    assert trimmed([6, 7, 9], set(), "copy") is None         # unowned gap that is not a generated space
+    assert trimmed([6, 7, 8, 9], {10}, "copy!") is None      # suffix is not a space
+    assert trimmed([6, 7, 8, 9], {10}, "cxpy ") is None      # owned text disagrees with the run's value
+    assert trimmed([], {10}) is None and trimmed([9, 8, 7, 6], {10}) is None
+    assert trimmed([10], {9}, " ") is None                   # nothing printed
+
+
+def _fonts_used_by_each_run(path: Path) -> list[str]:
+    with pikepdf.open(path) as pdf:
+        page, current, used = pdf.pages[0], None, []
+        for operands, operator in pikepdf.parse_content_stream(page):
+            if str(operator) == "Tf":
+                current = str(operands[0])
+            elif str(operator) in ("Tj", "TJ"):
+                used.append(current)
+        return used
+
+
+def _liberation_resources(path: Path) -> dict[str, tuple[int, int]]:
+    with pikepdf.open(path) as pdf:
+        return {name: font.objgen for name, font in pdf.pages[0].obj.Resources.Font.items()
+                if "LiberationSans" in str(font.get(Name("/BaseFont"), ""))}
+
+
+def _second_run_resource(source: Path, output: Path, *, twin: bool) -> None:
+    """Point the line's second text use at its own copy of the font dictionary, or at the first's."""
+    with pikepdf.open(source) as pdf:
+        page = pdf.pages[0]
+        fonts = page.obj.Resources.Font
+        first = next(name for name, font in fonts.items() if "LiberationSans" in str(font.get(Name("/BaseFont"), "")))
+        key = "/LiberationSecondRun" if twin else first
+        if twin:
+            fonts[key] = pdf.make_indirect(Dictionary({name: value for name, value in fonts[first].items()}))
+        rewritten, size, shows = [], None, 0
+        for operands, operator in pikepdf.parse_content_stream(page):
+            if str(operator) == "Tf":
+                size = operands[1]
+            if str(operator) in ("Tj", "TJ"):
+                shows += 1
+                if shows == 2:
+                    make = getattr(pikepdf, "ContentStreamInstruction", lambda *pair: tuple(pair))
+                    rewritten.append(make([Name(key), size], pikepdf.Operator("Tf")))
+            rewritten.append((operands, operator))
+        page.obj.Contents = pdf.make_stream(pikepdf.unparse_content_stream(rewritten))
+        pdf.save(output)
+
+
+def test_two_distinct_font_resources_for_the_runs_offer_no_line(tmp_path):
+    base, same, twin = (tmp_path / name for name in ("base.pdf", "same.pdf", "twin.pdf"))
+    _split_one_page(base, rows=((48, 152),))
+    # ReportLab aliases equal font names to one resource, so this is the ordinary success.
+    assert len(_liberation_resources(base)) == 1
+    assert [g["text"] for g in _groups(_substituted(base, 0))] == ["Draft copy"]
+
+    # Control: the same rewrite of the second text use, still on the one resource, keeps the line.
+    _second_run_resource(base, same, twin=False)
+    resources = _liberation_resources(same)
+    assert len(resources) == 1 and set(_fonts_used_by_each_run(same)) == set(resources)
+    assert [g["text"] for g in _groups(_substituted(same, 0))] == ["Draft copy"]
+
+    # The fixture itself uses two resources: two font dictionaries, each drawing one run.
+    _second_run_resource(base, twin, twin=True)
+    resources = _liberation_resources(twin)
+    used = _fonts_used_by_each_run(twin)
+    assert len(resources) == 2 and len({objgen for objgen in resources.values()}) == 2
+    assert all(objgen[0] > 0 for objgen in resources.values())
+    assert len(used) == 2 and used[0] != used[1] and set(used) == set(resources)
+    assert _groups(_substituted(twin, 0)) == []
+
+
+def _without_name_table(source: Path, output: Path) -> None:
+    with pikepdf.open(source) as pdf:
+        targets = [font for font in pdf.pages[0].obj.Resources.Font.values()
+                   if "LiberationSans" in str(font.get(Name("/BaseFont"), "")) and
+                   Name("/FontDescriptor") in font and Name("/FontFile2") in font.FontDescriptor]
+        assert len(targets) == 1
+        stream = targets[0].FontDescriptor.FontFile2
+        program = bytearray(stream.read_bytes())
+        for index in range(struct.unpack_from(">H", program, 4)[0]):
+            at = 12 + 16 * index
+            if bytes(program[at:at + 4]) == b"name":
+                program[at:at + 4] = b"nam_"
+        stream.write(bytes(program))
+        stream.Length1 = len(program)
+        pdf.save(output)
+
+
+def test_group_needs_the_programs_own_liberation_name_but_singles_keep_generic_support(tmp_path):
+    from workpaper_engine import edit_copy
+    base, anonymous = tmp_path / "base.pdf", tmp_path / "anonymous.pdf"
+    _split_one_page(base, rows=((48, 152),))
+    assert edit_copy._substitution_fonts(base.read_bytes(), 0)["LiberationSans"][3] == "LiberationSans"
+    assert len(_groups(_substituted(base, 0))) == 1
+
+    _without_name_table(base, anonymous)
+    admitted = edit_copy._substitution_fonts(anonymous.read_bytes(), 0)
+    assert admitted["LiberationSans"][2] == "regular" and admitted["LiberationSans"][3] is None
+    listing = _substituted(anonymous, 0)
+    assert len(_singles(listing)) == 2 and _groups(listing) == []
+
+
+def test_to_unicode_stream_dictionary_inheritance_refuses_the_group(tmp_path):
+    base, inherited = tmp_path / "base.pdf", tmp_path / "inherited.pdf"
+    _split_one_page(base, rows=((48, 152),))
+    assert len(_groups(_substituted(base, 0))) == 1
+    with pikepdf.open(base) as pdf:
+        targets = [font for font in pdf.pages[0].obj.Resources.Font.values()
+                   if "LiberationSans" in str(font.get(Name("/BaseFont"), "")) and
+                   isinstance(font.get(Name("/ToUnicode")), pikepdf.Stream)]
+        assert len(targets) == 1
+        targets[0].ToUnicode.UseCMap = Name("/Identity-H")
+        pdf.save(inherited)
+    with pikepdf.open(inherited) as pdf:
+        assert any(Name("/UseCMap") in font.ToUnicode for font in pdf.pages[0].obj.Resources.Font.values()
+                   if Name("/ToUnicode") in font)
+    listing = _substituted(inherited, 0)
+    assert len(_singles(listing)) == 2 and _groups(listing) == []
+
+
+def _fake_stream(entries: dict, payload: bytes):
+    class Stream:
+        reads = 0
+
+        def get(self, key, default=None):
+            return entries.get(str(key), default)
+
+        def __contains__(self, key):
+            return str(key) in entries
+
+        def read_raw_bytes(self):
+            Stream.reads += 1
+            return payload
+    return Stream
+
+
+def test_encoded_to_unicode_bytes_are_bounded_before_any_raw_read():
+    from workpaper_engine import edit_copy
+    limit = edit_copy.MAX_TO_UNICODE_BYTES
+    assert limit <= 16_384
+    stream = _fake_stream({"/Length": 128 * 1024 * 1024}, b"tiny")
+    assert edit_copy._bounded_stream_bytes(stream(), limit) is None and stream.reads == 0
+    for length in (limit + 1, 0, -1):
+        stream = _fake_stream({"/Length": length}, b"tiny")
+        assert edit_copy._bounded_stream_bytes(stream(), limit) is None and stream.reads == 0
+    stream = _fake_stream({}, b"tiny")                         # undeclared length is never trusted
+    assert edit_copy._bounded_stream_bytes(stream(), limit) is None and stream.reads == 0
+    stream = _fake_stream({"/Length": 4, "/Filter": Name("/LZWDecode")}, b"tiny")
+    assert edit_copy._bounded_stream_bytes(stream(), limit) is None and stream.reads == 0
+    stream = _fake_stream({"/Length": 3}, b"tiny")             # read size must equal the declared size
+    assert edit_copy._bounded_stream_bytes(stream(), limit) is None and stream.reads == 1
+    stream = _fake_stream({"/Length": 4}, b"tiny")
+    assert edit_copy._bounded_stream_bytes(stream(), limit) == b"tiny" and stream.reads == 1
+
+
+def test_real_to_unicode_streams_are_bounded_when_encoded_and_decoded():
+    from workpaper_engine import edit_copy
+    limit = edit_copy.MAX_TO_UNICODE_BYTES
+
+    def saved(payload: bytes, flate: bool) -> pikepdf.Pdf:
+        pdf = pikepdf.new()
+        stream = pikepdf.Stream(pdf, payload)
+        if flate:
+            stream.write(zlib.compress(payload), filter=Name.FlateDecode)
+        pdf.Root.Probe = stream
+        buffer = BytesIO()
+        pdf.save(buffer)
+        return pikepdf.open(BytesIO(buffer.getvalue()))
+
+    small = b"1 begincodespacerange\n<00> <FF>\nendcodespacerange\n"
+    for flate in (False, True):
+        with saved(small, flate) as pdf:
+            assert edit_copy._bounded_stream_bytes(pdf.Root.Probe, limit) == small
+    with saved(b"a" * (limit + 1), False) as pdf:
+        assert edit_copy._bounded_stream_bytes(pdf.Root.Probe, limit) is None
+    with saved(b"a" * (limit + 1), True) as pdf:            # tiny when encoded, too big when decoded
+        assert int(pdf.Root.Probe.get(Name("/Length"))) < limit
+        assert edit_copy._bounded_stream_bytes(pdf.Root.Probe, limit) is None
+
+
+def test_split_liberation_group_refuses_unsupported_drawing_state(tmp_path):
+    base = tmp_path / "base.pdf"
+    _split_one_page(base, rows=((48, 152),))
+    for name, prefix, error in (("clip", b"0 0 320 220 re W n", "clipping"),
+                                ("color", b"0 0.5 0.7 0 k", "color space"),
+                                ("marked", b"/Span << /ActualText (x) >> BDC EMC", "marked or layered")):
+        marked = tmp_path / f"{name}.pdf"
+        with pikepdf.open(base) as pdf:
+            pdf.pages[0].contents_add(prefix + b"\n", prepend=True)
+            pdf.save(marked)
+        listing = _substituted(marked, 0)
+        groups = _groups(listing)
+        assert len(groups) == 1
+        with pytest.raises(ValueError, match=error):
+            edit_copy_preview(_split_request(marked, listing, groups[0], index=0))
+    # Custom character spacing either removes the line choice or is refused at preview.
+    spaced = tmp_path / "spaced.pdf"
+    with pikepdf.open(base) as pdf:
+        pdf.pages[0].contents_add(b"BT 1.5 Tc ET\n", prepend=True)
+        pdf.save(spaced)
+    listing = _substituted(spaced, 0)
+    for group in _groups(listing):
+        with pytest.raises(ValueError, match="spacing"):
+            edit_copy_preview(_split_request(spaced, listing, group, index=0))
+
+
+def test_split_liberation_group_keeps_underlay_and_refuses_hidden_member_or_later_cover(tmp_path):
+    underlay, output = tmp_path / "underlay.pdf", tmp_path / "out.pdf"
+
+    def blue_panel(canvas):
+        canvas.setFillColorRGB(.8, .9, 1)
+        canvas.rect(40, 135, 200, 40, stroke=0, fill=1)
+        canvas.setFillColorRGB(0, 0, 0)
+
+    _split_one_page(underlay, rows=((48, 152),), before=blue_panel)
+    listing = _substituted(underlay, 0)
+    spec = _split_request(underlay, listing, _groups(listing)[0], index=0)
+    preview = edit_copy_preview(spec)
+    edit_copy_apply({**spec, "previewId": preview["previewId"], "output": str(output)})
+    with pdfium.PdfDocument(underlay) as prior, pdfium.PdfDocument(output) as edited:
+        before = prior[0].render(scale=2).to_pil().convert("RGB")
+        after = edited[0].render(scale=2).to_pil().convert("RGB")
+    for point in ((400, 150), (200, 164), (200, 100)):
+        assert after.getpixel(point) == before.getpixel(point) != (255, 255, 255)
+
+    def black_behind_first_member(canvas):
+        canvas.setFillColorRGB(0, 0, 0)
+        canvas.rect(46, 148, 34, 20, stroke=0, fill=1)
+
+    hidden = tmp_path / "hidden.pdf"
+    _split_one_page(hidden, rows=((48, 152),), before=black_behind_first_member)
+    listing = _substituted(hidden, 0)
+    assert len(_groups(listing)) == 1
+    with pytest.raises(ValueError, match="not visibly printed"):
+        edit_copy_preview(_split_request(hidden, listing, _groups(listing)[0], index=0))
+
+    def white_cover(canvas):
+        canvas.setFillColorRGB(1, 1, 1)
+        canvas.rect(40, 140, 120, 28, stroke=0, fill=1)
+
+    covered = tmp_path / "covered.pdf"
+    _split_one_page(covered, rows=((48, 152),), after=white_cover)
+    listing = _substituted(covered, 0)
+    assert len(_groups(listing)) == 1
+    with pytest.raises(ValueError, match="later drawing object"):
+        edit_copy_preview(_split_request(covered, listing, _groups(listing)[0], index=0))

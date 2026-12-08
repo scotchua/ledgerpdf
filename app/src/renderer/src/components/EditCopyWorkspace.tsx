@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { isFinalDigitReplacement, isFinalWordReplacement } from '../../../shared/edit-copy'
 import type { EditCopyEdit, EditCopyPreview, EditCopyTargets, ImageCopyEdit,
   ImageCopyPreview, ImageCopyReplacement, ImageCopyTargets } from '../../../shared/edit-copy'
 
@@ -8,7 +9,9 @@ type Target = EditCopyTargets['targets'][number]
 type ImageTarget = ImageCopyTargets['targets'][number]
 
 function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : 'The PDF could not be read. Choose it again.'
+  return error instanceof Error
+    ? error.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '')
+    : 'The PDF could not be read. Choose it again.'
 }
 
 function imageUrl(base64: string): string {
@@ -21,7 +24,10 @@ function position(rect: [number, number, number, number]): string {
 
 function targetLabel(target: Target): string {
   return `${target.text}, ${position(target.rect)}${target.row && target.row !== target.text ? `, ${target.row}` : ''}` +
-    (target.fontStrategy === 'substitute-vera' ? `, optional ${target.replacementFont} substitution` : '')
+    (target.fontStrategy === 'substitute-vera' ? `, optional ${target.replacementFont} substitution` : '') +
+    (target.originalFontDigit ? ', original font, final digit only' : '') +
+    (target.originalFontWord ? ', original font, final word only' : '') +
+    (target.fitQualified ? ', width change checked against the neighbor' : '')
 }
 
 /** Resolve a touch against the actual target rectangle, then a 44px minimum area. */
@@ -56,6 +62,7 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
   const pageImage = useRef<HTMLImageElement>(null)
   const restoreButton = useRef<HTMLButtonElement>(null)
   const doneButton = useRef<HTMLButtonElement>(null)
+  const continueButton = useRef<HTMLButtonElement>(null)
   const previewSection = useRef<HTMLElement>(null)
   const generation = useRef(0)
   const saveInFlight = useRef(false)
@@ -85,8 +92,9 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
   const [saving, setSaving] = useState(false)
   const [restoring, setRestoring] = useState(false)
   const [restoreConfirm, setRestoreConfirm] = useState(false)
+  const [continuing, setContinuing] = useState(false)
   const [error, setError] = useState('')
-  const [saved, setSaved] = useState<{ output: string; outputSha256: string; kind: 'edit' | 'image' | 'restore' } | null>(null)
+  const [saved, setSaved] = useState<{ output: string; outputSha256: string; continueId?: string; kind: 'edit' | 'image' | 'restore' } | null>(null)
 
   const selected = mode === 'text' ? targets?.targets.find((item) => item.id === targetId) ?? null : null
   const selectedImage = mode === 'image' ? imageTargets?.targets.find((item) => item.id === imageTargetId) ?? null : null
@@ -94,7 +102,7 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
   const validImageTargets = mode === 'image' && imageTargets?.pageIndex === pageIndex ? imageTargets : null
   // Preview is cancellable: changing the page, run, or replacement invalidates
   // its token and the late response is discarded. File dialogs/save stay locked.
-  const working = choosing || choosingPng || loading || loadingMore || saving || restoring
+  const working = choosing || choosingPng || loading || loadingMore || saving || restoring || continuing
 
   useEffect(() => {
     const prior = document.activeElement instanceof HTMLElement ? document.activeElement : null
@@ -135,7 +143,7 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
   useEffect(() => {
     if (dialog.current && !dialog.current.contains(document.activeElement))
       dialog.current.focus({ preventScroll: true })
-  }, [choosing, choosingPng, loading, loadingMore, previewing, saving, restoring, targets, imageTargets, saved])
+  }, [choosing, choosingPng, loading, loadingMore, previewing, saving, restoring, continuing, targets, imageTargets, saved])
 
   useEffect(() => {
     if (!source) return
@@ -177,11 +185,33 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
   }
 
   const close = (): void => {
-    if (saving || restoring || saveInFlight.current) return
+    if (saving || restoring || continuing || saveInFlight.current) return
     ++generation.current
     onClose()
   }
   closeRef.current = close
+
+  /** Make `chosen` the one loaded PDF. The load effect then reads fresh targets; nothing carries over. */
+  const activate = (chosen: Source, digest: string | null): void => {
+    expectedSha.current = digest
+    setSource(chosen)
+    setPageIndex(0)
+    setPageDraft('1')
+    setTargets(null)
+    setShowSubstitution(false)
+    setAcceptSubstitution(false)
+    setImageTargets(null)
+    setDocumentInfo(null)
+    setTargetId(null)
+    setImageTargetId(null)
+    setNearbyIds([])
+    setReplacement('')
+    setReplacementImage(null)
+    setPreview(null)
+    setImagePreview(null)
+    setRestoreConfirm(false)
+    setSaved(null)
+  }
 
   const choose = async (): Promise<void> => {
     if (working) return
@@ -192,26 +222,35 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
     try {
       const chosen = await window.wpt.editCopyOpen()
       if (run !== generation.current || !chosen) return
-      expectedSha.current = null
-      setSource(chosen)
-      setPageIndex(0)
-      setPageDraft('1')
-      setTargets(null)
-      setShowSubstitution(false)
-      setAcceptSubstitution(false)
-      setImageTargets(null)
-      setDocumentInfo(null)
-      setTargetId(null)
-      setImageTargetId(null)
-      setReplacement('')
-      setReplacementImage(null)
-      setPreview(null)
-      setRestoreConfirm(false)
-      setSaved(null)
+      activate(chosen, null)
     } catch (reason) {
       if (run === generation.current) setError(errorText(reason))
     } finally {
       if (run === generation.current) setChoosing(false)
+    }
+  }
+
+  // Main re-verifies the exact saved file; this window only holds two opaque ids.
+  const continueEditing = async (): Promise<void> => {
+    const current = saved
+    if (!source || !current?.continueId || working || saveInFlight.current) return
+    saveInFlight.current = true
+    const run = ++generation.current
+    setContinuing(true)
+    setError('')
+    try {
+      const next = await window.wpt.editCopyContinue(source.sourceId, current.continueId)
+      if (run !== generation.current) return
+      if (next.sha256 !== current.outputSha256) throw new Error('The saved copy changed. Choose the PDF again to edit it.')
+      activate({ sourceId: next.sourceId, name: next.name }, next.sha256)
+    } catch (reason) {
+      if (run === generation.current) {
+        setError(errorText(reason))
+        requestAnimationFrame(() => continueButton.current?.focus())
+      }
+    } finally {
+      saveInFlight.current = false
+      if (run === generation.current) setContinuing(false)
     }
   }
 
@@ -341,8 +380,15 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
   }
 
   const substitute = selected?.fontStrategy === 'substitute-vera'
+  const digitOnly = selected?.originalFontDigit === true
+  const wordOnly = selected?.originalFontWord === true
   const edit: EditCopyEdit | null = source && validTargets && selected &&
     (!substitute || (showSubstitution && acceptSubstitution && textAction === 'replace')) &&
+    (!digitOnly || (textAction === 'replace' &&
+      isFinalDigitReplacement(selected.text, selected.replacementDigits, replacement))) &&
+    (!wordOnly || (textAction === 'replace' &&
+      isFinalWordReplacement(selected.text, selected.replacementLetters, replacement, selected.fitLetters,
+        selected.lengthChange))) &&
     (textAction === 'remove' || (replacement.trim() && replacement !== selected.text))
     ? { pageIndex, targetId: selected.id, expectedSha256: validTargets.sha256,
       ...(textAction === 'remove' ? { operation: 'remove' as const } : { replacement }),
@@ -463,7 +509,7 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
     try {
       const result = await window.wpt.editCopyRestore(source.sourceId, documentInfo.sha256)
       if (run !== generation.current) return
-      if (result) setSaved({ ...result, kind: 'restore' })
+      if (result) setSaved({ output: result.output, outputSha256: result.outputSha256, kind: 'restore' })
     } catch (reason) {
       if (run === generation.current) setError(errorText(reason))
     } finally {
@@ -493,14 +539,23 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
       onKeyDown={trapKeys}>
       <header className="edit-copy-head">
         <div><h2>Edit a copy of a PDF</h2><p>Choose a saved PDF on disk. Unsaved binder changes are not included. The open binder stays as is.</p></div>
-        <button type="button" aria-label="Close Edit a copy" onClick={close} disabled={saving || restoring}>Close</button>
+        <button type="button" aria-label="Close Edit a copy" onClick={close} disabled={saving || restoring || continuing}>Close</button>
       </header>
-      {saved ? <div className="edit-copy-saved" role="status">
-        <h3>{saved.kind === 'restore' ? 'Original restored as a new copy' :
-          saved.kind === 'image' ? 'Image edited copy saved' : 'Edited copy saved'}</h3>
-        <p>{saved.output}</p>
-        <button ref={doneButton} type="button" onClick={close}>Done</button>
-      </div> : <>
+      {saved ? <>
+        <div className="edit-copy-saved" role="status">
+          <h3>{saved.kind === 'restore' ? 'Original restored as a new copy' :
+            saved.kind === 'image' ? 'Image edited copy saved' : 'Edited copy saved'}</h3>
+          <p>{saved.output}</p>
+          {saved.continueId && <p>Continue to make another correction in this saved copy. The first PDF and this copy stay as they are; the next save is another new file.</p>}
+          {continuing && <p>Opening the saved copy…</p>}
+          <div className="edit-copy-saved-actions">
+            {saved.continueId && <button ref={continueButton} type="button" className="edit-copy-primary"
+              onClick={() => void continueEditing()} disabled={working}>Continue editing this copy</button>}
+            <button ref={doneButton} type="button" onClick={close} disabled={continuing}>Done</button>
+          </div>
+        </div>
+        {error && <p className="edit-copy-error" role="alert">{error}</p>}
+      </> : <>
         <div className="edit-copy-source">
           <button ref={chooseButton} type="button" onClick={() => void choose()} disabled={working}>
             {source ? 'Choose a different PDF…' : 'Choose a PDF…'}
@@ -559,7 +614,10 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
                     aria-pressed={target.id === targetId} aria-label={`Run ${index + 1}: ${targetLabel(target)}`}
                     disabled={working} onClick={() => select(target)}>
                     <strong>{target.text}</strong><small>Run {index + 1} · {target.row && target.row !== target.text ? `${target.row} · ` : ''}{position(target.rect)}
-                      {target.fontStrategy === 'substitute-vera' && ' · Font substitution available'}</small>
+                      {target.fontStrategy === 'substitute-vera' && ' · Font substitution available'}
+                      {target.originalFontDigit && ' · Original font, final digit only'}
+                      {target.originalFontWord && ' · Original font, final word only'}
+                      {target.fitQualified && ' · Width change available'}</small>
                   </button>) : <p>No editable native text runs on this page.</p>}
               </div>
               <p className="edit-copy-target-count" role="status">
@@ -578,10 +636,39 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
                     onChange={(event) => { invalidate(); setAcceptSubstitution(event.target.checked) }} />
                     Use {selected.replacementFont} for this run</label>
                 </section>}
+                {digitOnly && <section className="edit-copy-font-choice" aria-label="Original font final digit">
+                  <p>Original font: <bdi>{selected.originalFont}</bdi>. The font, spacing and layout do not change.</p>
+                  <p>Replace-only. You can change just the final digit of this run, to one of:
+                    {' '}<strong>{(selected.replacementDigits ?? []).join(', ')}</strong>.
+                    Other characters, removal and font substitution are unavailable for this run.</p>
+                </section>}
+                {wordOnly && <section className="edit-copy-font-choice" aria-label="Original font final word">
+                  <p>Original font: <bdi>{selected.originalFont}</bdi>.
+                    {selected.fitQualified ? ' The font does not change. Equal-width letters keep the spacing exactly.'
+                      : ' The font, spacing and layout do not change.'}</p>
+                  <p>Replace-only. You can respell just the final lowercase word of this run, with the same number
+                    of letters{selected.lengthChange ? ' (a length change is described below)' : ''}. Each letter can become one of:
+                    {' '}<strong>{Object.entries(selected.replacementLetters ?? {})
+                      .map(([letter, options]) => `${letter}: ${options.join(' ')}`).join('; ')}</strong>.
+                    Other characters, removal and font substitution are unavailable for this run.</p>
+                  {selected.fitQualified && selected.fitLetters !== undefined && <p>Width change available. This line has measured clear space to the
+                    neighbor on its right, so letters of a different width are also offered:
+                    {' '}<strong>{Object.entries(selected.fitLetters)
+                      .map(([letter, options]) => `${letter}: ${options.join(' ')}`).join('; ')}</strong>.
+                    Using one changes the word’s width and moves the letters after it by the font’s own
+                    advances. The preview re-measures the space to the neighbor and the page edge, and
+                    refuses the change if it is too small or anything else is in the way.</p>}
+                  {selected.lengthChange && <p>Length change available. The word may also gain letters at its end
+                    ({selected.lengthChange.letters.join(' ')}) or lose trailing letters, keeping at least
+                    {' '}{selected.lengthChange.minLength} and at most {selected.lengthChange.maxLength} letters.
+                    The letters it keeps and the text before it do not change. The maximum is a ceiling:
+                    the preview re-measures the space to the neighbor and the page edge, and refuses the change
+                    if it is too small or anything else is in the way.</p>}
+                </section>}
                 <div className="edit-copy-actions" role="group" aria-label="Text edit">
                   <button type="button" aria-pressed={textAction === 'replace'} disabled={working}
                     onClick={() => { invalidate(); setTextAction('replace') }}>Replace text</button>
-                  <button type="button" aria-pressed={textAction === 'remove'} disabled={working || substitute}
+                  <button type="button" aria-pressed={textAction === 'remove'} disabled={working || substitute || digitOnly || wordOnly}
                     onClick={() => { invalidate(); setTextAction('remove') }}>Remove text run</button>
                 </div>
                 {textAction === 'remove'
