@@ -19,6 +19,9 @@ import { binderFindHitKey, useBinderFind, type BinderFindHit } from './useBinder
 import { resolveHandoffItem } from './handoff'
 import { filingSections, recordReviewerFiling } from './review-filing'
 import { SendOutPreflight } from './components/SendOutPreflight'
+import { LocateOriginalDialog } from './components/LocateOriginalDialog'
+import { commitRelocation, locatableSources, locateRefusalFor, locateRefusalMessage, relocateSource,
+  settleCommittedRelocation, type LocatableSource, type LocateTicket } from './locate-original'
 import type { BookmarkIndexPreview } from '../../shared/bookmark-index'
 import type { RecipientPreviewSource } from './recipient-preview'
 import { MarkInspector } from './components/MarkInspector'
@@ -31,9 +34,13 @@ import {
   beginGesture, finishGesture, isLive, stepGesture,
   type HistoryStacks, type HistoryTransition, type TapeGesture
 } from './tape-history'
+import { placementPercent, placeTapeOnce, type TapePlacementOutcome } from './tape-placement'
+import { commitTapePaste, pasteOutcomeMessage, type TapePasteOutcome, type TapePastePreview } from './tape-paste'
+import { commitTapeInsert, insertOutcomeMessage, type TapeInsertOutcome, type TapeInsertPreview } from './tape-insert'
 import { FIND_TAPE_LINE_LIMIT, sourceWordContext, sourceWordPresent, verifiedFindFigure, type TapeSourceCandidate } from './printed-figures'
-import { keypadButtonKeepsNativeKey, printedOperandMatchesOp, sourceHighlightForPage } from './tape-ui-routing'
+import { activeTapeKeyRoute, keypadButtonKeepsNativeKey, printedOperandMatchesOp, sourceHighlightForPage } from './tape-ui-routing'
 import { StatusMenu } from './components/StatusMenu'
+import { isChangedSourceStatus, isMissingSourceStatus, writeFailureStatus } from './write-status'
 import { ColorMenu } from './components/ColorMenu'
 import { ExportMenu } from './components/ExportMenu'
 import { LegendMenu } from './components/LegendMenu'
@@ -350,6 +357,8 @@ export default function App(): React.JSX.Element {
   const [touchOutlineOpen, setTouchOutlineOpen] = useState(false)
   const [touchPagesOpen, setTouchPagesOpen] = useState(false)
   const [touchToolsOpen, setTouchToolsOpen] = useState(false)
+  const [locateChoices, setLocateChoices] = useState<LocatableSource[] | null>(null)
+  const locating = useRef(false)
   const [reviewTab, setReviewTab] = useState<ReviewTab>('attention')
   const [sendPreflightOpen, setSendPreflightOpen] = useState(false)
   const [sendAnywayArmed, setSendAnywayArmed] = useState(false)
@@ -489,6 +498,33 @@ export default function App(): React.JSX.Element {
    * when the person actually replaces the binder.
    */
   const liveDocumentId = useRef(crypto.randomUUID())
+  /**
+   * Locate original's commit boundary. `locateTicket` is owned by
+   * `locateOriginal`, which sets it before a synchronous commit and clears it
+   * after. This layout effect is the only other writer, and the only place that
+   * rewrites the undo and redo stacks for a locate: it runs once per committed
+   * session, sees the state React really committed, and consumes the ticket
+   * only when that state is this ticket's relocation. The queued updater itself
+   * stays pure, so a replay or a refusal can never touch history.
+   */
+  const locateTicket = useRef<LocateTicket | null>(null)
+  /** Set by the commit effect when a locate really committed; read by its owner. */
+  const locateSettled = useRef<LocateTicket | null>(null)
+  const locateCommitted = useRef(session)
+  useLayoutEffect(() => {
+    const committedBefore = locateCommitted.current
+    locateCommitted.current = session
+    const ticket = locateTicket.current
+    if (!ticket) return
+    const settled = settleCommittedRelocation(committedBefore, session, ticket, liveDocumentId.current,
+      { past: past.current, future: future.current })
+    if (!settled) return
+    locateTicket.current = null
+    tapeGesture.current = null
+    past.current = settled.past
+    future.current = settled.future
+    locateSettled.current = ticket
+  }, [session])
   const { state: findState, searchable: findSearchable, unsearchable: findUnsearchable,
     imageNeedsOcr: findImageNeedsOcr, snapshotKey: findSnapshotKey, stop: stopFind } = useBinderFind(session, binderPath, liveDocumentId.current,
     findOpen && !findInvalidated, findQuery, findOcr)
@@ -1918,6 +1954,91 @@ export default function App(): React.JSX.Element {
       : { session: cur, stacks, gesture })
   }, [runTapeGesture])
 
+  /**
+   * Typed placement from the keypad: both axes are one undoable move. Bound to
+   * the selected tape and the coordinates the entry was opened on; if either has
+   * changed since, nothing is applied. The check runs on the session React holds
+   * at commit time, so an agent push or a drag in between cannot slip past it.
+   */
+  const placeActiveTape = useCallback((
+    expected: { tapeId: string; nx: number; ny: number },
+    target: { nx: number; ny: number }
+  ): TapePlacementOutcome => {
+    if (expected.tapeId !== activeTapeId) {
+      setStatus('The selected tape changed. Position was not applied.')
+      return 'stale'
+    }
+    let outcome = 'stale' as TapePlacementOutcome
+    flushSync(() => setSession((cur) => {
+      const result = placeTapeOnce({ past: past.current, future: future.current }, cur, expected, target)
+      outcome = result.outcome
+      if (result.outcome !== 'moved') return cur
+      tapeGesture.current = null
+      past.current = result.stacks.past
+      future.current = result.stacks.future
+      return result.session
+    }))
+    setStatus(outcome === 'moved'
+      ? `Tape moved to ${placementPercent(target.nx)}% across, ${placementPercent(target.ny)}% down. ${MOD}Z to undo.`
+      : outcome === 'unchanged' ? 'Tape position unchanged.'
+      : 'The tape moved or changed. Position was not applied.')
+    return outcome
+  }, [activeTapeId])
+
+  /**
+   * Reviewed paste from the keypad: the whole preview is one undoable append.
+   * Like placement, the check runs on the session React holds at commit time, so
+   * an agent push or edit between preview and confirm cannot slip past it. The
+   * keypad buffer and operator are read, never changed.
+   */
+  const appendPastedAmounts = useCallback((preview: TapePastePreview): TapePasteOutcome => {
+    if (preview.tapeId !== activeTapeId) {
+      setStatus('The selected tape changed. Nothing was added.')
+      return 'stale'
+    }
+    let outcome = 'stale' as TapePasteOutcome
+    flushSync(() => setSession((cur) => {
+      const result = commitTapePaste({ past: past.current, future: future.current }, cur, preview,
+        { buffer: tapeBuffer, op: tapeOp })
+      outcome = result.outcome
+      if (result.outcome !== 'appended') return cur
+      tapeGesture.current = null
+      past.current = result.stacks.past
+      future.current = result.stacks.future
+      return result.session
+    }))
+    const count = preview.rows.length
+    setStatus(outcome === 'appended'
+      ? `Added ${count} pasted amount${count === 1 ? '' : 's'}. Total ${preview.totalText}. ${MOD}Z undoes them all.`
+      : pasteOutcomeMessage(outcome))
+    return outcome
+  }, [activeTapeId, tapeBuffer, tapeOp])
+
+  /** Insert one reviewed manual operand before a chosen row as one undoable step. */
+  const insertTapeAmount = useCallback((preview: TapeInsertPreview): TapeInsertOutcome => {
+    if (preview.tapeId !== activeTapeId) {
+      setStatus('The selected tape changed. Nothing was added.')
+      return 'stale'
+    }
+    let outcome = 'stale' as TapeInsertOutcome
+    flushSync(() => setSession((cur) => {
+      // Compare with live state, not the rendered props: the updater may be handed a
+      // newer session than the one the draft's revision was rendered from.
+      const result = commitTapeInsert({ past: past.current, future: future.current }, cur, preview,
+        { revision: liveRevision.current, session: liveRefs.current.session })
+      outcome = result.outcome
+      if (result.outcome !== 'inserted') return cur
+      tapeGesture.current = null
+      past.current = result.stacks.past
+      future.current = result.stacks.future
+      return result.session
+    }))
+    setStatus(outcome === 'inserted'
+      ? `Inserted ${preview.text.trim()} before line ${preview.index + 1}. Total ${preview.totalText}. ${MOD}Z undoes it.`
+      : insertOutcomeMessage(outcome))
+    return outcome
+  }, [activeTapeId])
+
   const deleteTape = useCallback(
     (id: string) => {
       apply(removeTapes(session, [id]), `Tape deleted. ${MOD}Z to undo.`)
@@ -2211,7 +2332,13 @@ export default function App(): React.JSX.Element {
           )
           if (reveal) await window.wpt.reveal(out)
         } else {
-          setStatus(`${flatten ? 'Copy' : 'Save'} failed — ${res.error}`)
+          setStatus(writeFailureStatus(flatten, res.error, {
+            destination: out,
+            sources: locatableSources(target).flatMap((entry) => {
+              const held = target.sources.find((candidate) => candidate.id === entry.id)
+              return held ? [{ path: held.path, canLocate: entry.canLocate }] : []
+            })
+          }))
         }
         return res
       } finally {
@@ -2315,6 +2442,7 @@ export default function App(): React.JSX.Element {
       lastSaved.current = clean ? JSON.stringify(next) : `${JSON.stringify(next)} `
       setSession(next)
       setArmed(null)
+      setLocateChoices(null)
       setBinderPath(path)
       setSelected(new Set())
       setCurrentId(next.pages[0]?.id ?? null)
@@ -2322,6 +2450,77 @@ export default function App(): React.JSX.Element {
     },
     [cancelFindSelection]
   )
+
+  /**
+   * Locate original: a person points a reviewed source at the file that was
+   * moved or renamed.
+   *
+   * Reachable from a control that is always on screen, never from a Save error,
+   * because a missing source can make Save throw before the engine returns any
+   * message to hang a button on. It reuses the relink chooser (which grants read
+   * access to exactly the file the person picks) and the engine probe, then lets
+   * locate-original.ts decide. A refusal of any kind (cancel, unreadable file,
+   * wrong document, a binder that changed meanwhile) leaves the session, the undo
+   * stack and the redo stack untouched. The change itself is committed with a
+   * synchronous flush of a pure updater that revalidates against the newest state,
+   * and success is announced only after the commit effect confirms it. Success
+   * changes one source path, is not written to disk, and adds no undo entry of its
+   * own; earlier undo and redo snapshots are carried onto the new path instead.
+   */
+  const locateOriginal = useCallback(async (sourceId: string) => {
+    if (locating.current) return
+    locating.current = true
+    try {
+      const documentId = liveDocumentId.current
+      const started = liveRefs.current.session
+      const before = started.sources.find((source) => source.id === sourceId)
+      const early = locateRefusalFor(started, sourceId)
+      if (!before || early) {
+        return setStatus(locateRefusalMessage(early ?? 'unknown-source', before?.name ?? 'This source'))
+      }
+      const chosen = await window.wpt.relinkSource(before.name)
+      if (!chosen) return setStatus('Locate cancelled. The binder was not changed.')
+      const checked = await window.wpt.probe(chosen)
+      const probe = checked.ok && checked.probe ? (checked.probe as ProbeWire) : null
+      const stale = 'The binder changed while you were choosing a file. Nothing was changed. Choose Locate original again.'
+      // Early, friendly refusal against what is on screen. It is only a fast
+      // path: the commit below decides again against the newest state.
+      const live = liveRefs.current.session
+      if (liveDocumentId.current !== documentId) return setStatus(stale)
+      const precheck = relocateSource(live, sourceId, probe)
+      if (!precheck.ok) return setStatus(locateRefusalMessage(precheck.reason, before.name))
+      if (!probe) return setStatus(locateRefusalMessage('unreadable-candidate', before.name))
+      // Commit synchronously so the result is known before anything is said.
+      // The updater is pure and revalidates generation, source identity and
+      // original path, eligibility and the exact candidate against the state
+      // React holds right now. The commit effect rewrites undo and redo only if
+      // this very relocation committed. Otherwise the ticket stays unconsumed.
+      const ticket: LocateTicket = { documentId, sourceId, before, probe }
+      locateTicket.current = ticket
+      locateSettled.current = null
+      try {
+        flushSync(() => setSession((prev) => commitRelocation(prev, ticket, liveDocumentId.current)))
+      } finally {
+        locateTicket.current = null
+      }
+      const committed = locateSettled.current === ticket
+      locateSettled.current = null
+      if (!committed) return setStatus(stale)
+      setStatus(`Located the original ${before.name}. Nothing is saved yet. Save to keep the new location.`)
+    } catch {
+      setStatus('Locate original could not finish. The binder was not changed.')
+    } finally {
+      locating.current = false
+    }
+  }, [])
+
+  /** One source goes straight to the chooser; several ask which one was moved. */
+  const startLocateOriginal = useCallback(() => {
+    const choices = locatableSources(liveRefs.current.session)
+    if (choices.length === 0) return setStatus(locateRefusalMessage('working-copy', ''))
+    if (choices.length === 1) return void locateOriginal(choices[0].id)
+    setLocateChoices(choices)
+  }, [locateOriginal])
 
   /**
    * `fromDevSeam` skips the unsaved-changes question, and ONLY the dev seam may.
@@ -3338,6 +3537,9 @@ export default function App(): React.JSX.Element {
       // agent push removes the tape, the id lingers and every plain key
       // (Esc, Delete, arrows, tool letters) was swallowed by a tape that no
       // longer existed.
+      // Tab and Shift-Tab are left alone (no preventDefault) so focus can leave
+      // the card for the keypad and its Position control.
+      if (activeTape && activeTapeKeyRoute(e) === 'native') return
       if (activeTape && !mod) {
         e.preventDefault()
         return tapeKey(e.key)
@@ -3790,6 +3992,8 @@ export default function App(): React.JSX.Element {
         <button type="button" className="touch-redact-menu" onClick={() => openExtract('redact')}>Redact a copy…</button>
         <button type="button" className="touch-grand-total-menu" onClick={openGrandTotal}
           disabled={!session.tapes?.length}>Grand total…</button>
+        <button type="button" className="touch-locate-original-menu" data-locate-original-trigger=""
+          onClick={startLocateOriginal}>Locate original…</button>
       </header>
 
       {pages.length > 0 && (
@@ -3808,6 +4012,9 @@ export default function App(): React.JSX.Element {
           <button className="searchable-copy-trigger" type="button" onClick={() => openExtract('searchable')}
             title="Make one scanned PDF page searchable in a new copy">OCR copy…</button>
           <button className="redaction-copy-trigger" type="button" onClick={() => openExtract('redact')}>Redact a copy…</button>
+          <button className="locate-original-trigger" type="button" data-locate-original-trigger=""
+            onClick={startLocateOriginal}
+            title="Point a moved or renamed source at its file, after checking it is the same document">Locate original…</button>
           <button
             className={openReviewCount ? 'has-open' : ''}
             aria-haspopup="dialog"
@@ -4292,11 +4499,16 @@ export default function App(): React.JSX.Element {
             )
           }
           onNewTape={() => setArmed({ kind: 'tape' })}
+          onPlace={placeActiveTape}
+          onPasteAmounts={appendPastedAmounts}
+          onInsertAmount={insertTapeAmount}
         />
       )}
 
       <footer className="statusbar">
-        <span className={busy ? 'working' : ''}>{busy ? 'Working…' : status}</span>
+        <span
+          className={`status-text${busy ? ' working' : ''}${!busy && (isChangedSourceStatus(status) || isMissingSourceStatus(status)) ? ' status-recovery' : ''}`}
+        >{busy ? 'Working…' : status}</span>
         {/* Counts are readouts, not controls — the status bar is where a reader
             looks for them, and it keeps the side pane to bookmarks. */}
         <span className="counts">
@@ -4386,6 +4598,9 @@ export default function App(): React.JSX.Element {
           ⌫ delete · {MOD}Z undo
         </span>
       </footer>
+      {locateChoices && <LocateOriginalDialog sources={locateChoices}
+        onChoose={(id) => { setLocateChoices(null); void locateOriginal(id) }}
+        onClose={() => setLocateChoices(null)} />}
       {editCopyOpen && <EditCopyWorkspace onClose={() => setEditCopyOpen(false)} />}
       {formCopyOpen && <FormCopyWorkspace onClose={() => setFormCopyOpen(false)} />}
       {extractOpen && (extractMode === 'redact'

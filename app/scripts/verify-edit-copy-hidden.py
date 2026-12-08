@@ -5,6 +5,7 @@ disposable; the only outputs are new PDFs and screenshots in spike/out/edit-copy
 """
 
 from hashlib import sha256
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -478,6 +479,74 @@ def check_restore(page, source, edited, restored):
     workspace.get_by_role('button', name='Done').click()
 
 
+def edit_run(page, workspace, text, replacement, save_name='Save edited copy…'):
+    """Select the single run reading `text`, replace it, preview, and save through the workspace."""
+    run = workspace.locator('.edit-copy-target-list button').filter(
+        has=page.locator('strong', has_text=text)).first
+    run.wait_for(timeout=30000)
+    run.click()
+    field = workspace.locator('#edit-copy-replacement')
+    field.wait_for()
+    field.fill(replacement)
+    workspace.get_by_role('button', name='Preview edit').click()
+    preview = wait_preview(workspace)
+    preview.get_by_role('button', name=save_name).click()
+    workspace.get_by_text('Edited copy saved').wait_for(timeout=30000)
+
+
+def check_continue(page, binder, source, first, second):
+    """Two edits in one window: Continue starts from the exact first output, with no chooser."""
+    source_hash = digest(source)
+    page.locator('.edit-copy-trigger').wait_for(timeout=30000)
+    workspace = open_workspace(page, '.edit-copy-trigger')
+    edit_run(page, workspace, '8,175.00', '8,125.00')
+    assert first.is_file() and not second.exists()
+    first_hash = digest(first)
+    continue_button = workspace.get_by_role('button', name='Continue editing this copy')
+    assert continue_button.is_visible() and workspace.get_by_role('button', name='Done').is_visible()
+    assert workspace.get_by_role('button', name='Choose a PDF…').count() == 0, 'chooser shown on the saved screen'
+    workspace.screenshot(path=str(SCREENSHOTS / 'desktop-continue-saved.png'))
+    continue_button.focus()
+    page.keyboard.press('Enter')
+    workspace.locator('.edit-copy-target-list button').first.wait_for(timeout=30000)
+    assert first.name in workspace.locator('.edit-copy-source').inner_text(), 'did not continue from the first output'
+    assert workspace.locator('.edit-copy-preview').count() == 0 and workspace.locator('#edit-copy-replacement').count() == 0
+    assert workspace.get_by_text('Edited copy saved').count() == 0
+    assert workspace.get_by_role('button', name='Restore original as a new copy…').is_visible(), 'edited copy lost its parent link'
+    assert workspace.get_by_role('button', name='Save edited copy…').count() == 0, 'old save carried over'
+    edit_run(page, workspace, '8,175.00', '8,100.00')
+    assert second.is_file() and digest(second) not in (first_hash, source_hash)
+    assert digest(first) == first_hash and digest(source) == source_hash, 'a saved copy or the original changed'
+    text = _pdfium_text(second)
+    assert '8,125.00' in text and '8,100.00' in text and '8,175.00' not in text, text
+    assert '8,125.00' in _pdfium_text(first) and '8,100.00' not in _pdfium_text(first)
+    workspace.get_by_role('button', name='Done').click()
+    workspace.wait_for(state='hidden')
+    assert not page.locator('.app').evaluate('node => node.inert')
+
+
+def check_continue_refused(page, source, saved):
+    """A changed saved copy is refused on the saved screen; Done still works and nothing is rewritten."""
+    workspace = open_workspace(page, '.edit-copy-trigger')
+    edit_run(page, workspace, '8,175.00', '8,125.00')
+    with saved.open('r+b') as output:
+        output.seek(-8, 2)
+        data = output.read(1)
+        output.seek(-8, 2)
+        output.write(bytes([data[0] ^ 1]))
+    tampered = digest(saved)
+    workspace.get_by_role('button', name='Continue editing this copy').click()
+    alert = workspace.locator('.edit-copy-error')
+    alert.wait_for(timeout=30000)
+    assert 'changed' in alert.inner_text(), alert.inner_text()
+    assert workspace.get_by_text('Edited copy saved').is_visible(), 'saved screen was lost after a refusal'
+    assert workspace.get_by_role('button', name='Continue editing this copy').is_enabled()
+    assert digest(saved) == tampered, 'a refusal rewrote the saved copy'
+    workspace.get_by_role('button', name='Done').click()
+    workspace.wait_for(state='hidden')
+    assert not page.locator('.app').evaluate('node => node.inert')
+
+
 def check_failed_page_read(page, source):
     workspace = open_workspace(page, '.edit-copy-trigger')
     # Invalid typed pages are rejected without lying about the page displayed.
@@ -543,6 +612,18 @@ def main():
         }) as page:
             check_empty_binder_entry(page)
         if not ui_only:
+            continued_first = root / 'continue-first.pdf'
+            continued_second = root / 'continue-second.pdf'
+            with hidden_electron(APP, binder, root / 'profile-continue', {
+                'WPT_DEV_EDIT_COPY_SOURCE': str(source),
+                'WPT_DEV_EDIT_COPY_SAVE_SEQUENCE': json.dumps([str(continued_first), str(continued_second)])
+            }) as page:
+                check_continue(page, binder, source, continued_first, continued_second)
+            refused = root / 'continue-refused.pdf'
+            with hidden_electron(APP, binder, root / 'profile-continue-refused', {
+                'WPT_DEV_EDIT_COPY_SOURCE': str(source), 'WPT_DEV_EDIT_COPY_SAVE': str(refused)
+            }) as page:
+                check_continue_refused(page, source, refused)
             with hidden_electron(APP, binder, root / 'profile-restore', {
                 'WPT_DEV_EDIT_COPY_SOURCE': str(edited), 'WPT_DEV_EDIT_COPY_ORIGINAL': str(source),
                 'WPT_DEV_EDIT_COPY_RESTORE': str(restored)

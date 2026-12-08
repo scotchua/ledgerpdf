@@ -2,7 +2,7 @@
  * The engine may include preview PNGs; those bytes stay out of tool text.
  */
 import { z } from 'zod'
-import { fontDetailsMatch, REPLACEMENT_FONTS, type EditFontStrategy } from '../shared/edit-copy'
+import { fontDetailsMatch, originalDigitDetailsMatch, REPLACEMENT_FONTS, type EditFontStrategy } from '../shared/edit-copy'
 
 export const sha256Schema = z.string().regex(/^[a-f0-9]{64}$/i)
 export const pageNumberSchema = z.number().int().min(1).max(1_000_000)
@@ -14,6 +14,46 @@ const fontFields = {
   sourceFont: z.string().max(104).optional(),
   replacementFont: z.enum(REPLACEMENT_FONTS).optional()
 }
+// Ordinary discovery's same-font option: replace-only, one final digit, no substitution.
+const originalDigitFields = {
+  originalFontDigit: z.literal(true).optional(),
+  replaceOnly: z.boolean().optional(),
+  replacementDigits: z.array(z.string().regex(/^[0-9]$/)).max(9).optional(),
+  originalFont: z.string().max(104).optional()
+}
+// Ordinary discovery's other same-font option: replace-only, the final lowercase word, no substitution.
+const originalWordFields = {
+  originalFontWord: z.literal(true).optional(),
+  replacementLetters: z.record(z.string().regex(/^[a-z]$/), z.array(z.string().regex(/^[a-z]$/)).max(25)).optional(),
+  // Fit-qualified width change: on a target, the proven letters of a different advance; on a preview or
+  // saved result, only the flag.
+  fitQualified: z.literal(true).optional(),
+  fitLetters: z.record(z.string().regex(/^[a-z]$/), z.array(z.string().regex(/^[a-z]$/)).max(25)).optional(),
+  // Suffix-only length change: on a target, the letters that may be appended and the word-length limits
+  // (a ceiling; the preview re-measures); on a preview or saved result, only the flag.
+  lengthChange: z.object({
+    letters: z.array(z.string().regex(/^[a-z]$/)).min(1).max(26),
+    minLength: z.number().int().min(1).max(32),
+    maxLength: z.number().int().min(1).max(32)
+  }).optional(),
+  lengthChanged: z.literal(true).optional()
+}
+export const ORIGINAL_DIGIT_NOTICE =
+  'Original-font option: replace only this run’s final digit with a different digit the font already encodes at the same width. The replacement text is the whole run with just that digit changed. Remove, other characters and font substitution are unavailable for it.'
+export const ORIGINAL_WORD_NOTICE =
+  'Original-font option: replace only this run’s final lowercase word, with the same number of letters, using letters the font already embeds at exactly the same width. The replacement text is the whole run with just that word changed. Remove, other characters and font substitution are unavailable for it.'
+export const ORIGINAL_WORD_FIT_NOTICE =
+  'Original-font option with a width change: this line has a right neighbor with measured clear space, so the final lowercase word may also use embedded letters of a different width. The word and the rest of this run after the first changed letter then move by the font’s own advances. The preview re-measures the space to the neighbor and the page edge and refuses if it is too small or anything else lies in the way. The replacement text is the whole run with just that word changed. Remove, other characters and font substitution are unavailable for it.'
+export const ORIGINAL_WORD_LENGTH_NOTICE =
+  'Original-font option with a length change: this line has a right neighbor with measured clear space and its final lowercase word ends the run, so the word may also gain embedded letters at its end or lose trailing letters (keeping at least one). Every other letter, the spacing before the word and the text before it stay exactly as they are. The preview re-measures the space to the neighbor and the page edge, and the saved page must show the new word at the font’s own advances; it refuses if anything is too close or in the way. The replacement text is the whole run with just that word changed. Remove, other characters and font substitution are unavailable for it.'
+function digitNotice(details: {
+  originalFontDigit?: true, originalFontWord?: true, fitQualified?: true, lengthChange?: unknown, lengthChanged?: true
+}): { originalFontNotice?: string } {
+  if (details.originalFontDigit) return { originalFontNotice: ORIGINAL_DIGIT_NOTICE }
+  if (!details.originalFontWord) return {}
+  if (details.lengthChange !== undefined || details.lengthChanged) return { originalFontNotice: ORIGINAL_WORD_LENGTH_NOTICE }
+  return { originalFontNotice: details.fitQualified ? ORIGINAL_WORD_FIT_NOTICE : ORIGINAL_WORD_NOTICE }
+}
 function fontNotice(font?: (typeof REPLACEMENT_FONTS)[number]): { appearanceNotice?: string } {
   return font ? { appearanceNotice: `This edit uses ${font} in place of the original embedded font. Letter shapes, weight and spacing may change.` } : {}
 }
@@ -23,6 +63,8 @@ const rectSchema = z.tuple([z.number(), z.number(), z.number(), z.number()])
 
 const targetSchema = z.object({
   ...fontFields,
+  ...originalDigitFields,
+  ...originalWordFields,
   id: editCopyIdSchema,
   text: z.string(),
   row: z.string().optional(),
@@ -42,6 +84,8 @@ export const targetsSchema = z.object({
 
 export const previewSchema = z.object({
   ...fontFields,
+  ...originalDigitFields,
+  ...originalWordFields,
   sha256: sha256Schema,
   pageIndex: z.number().int().min(0),
   targetId: editCopyIdSchema,
@@ -54,6 +98,8 @@ export const previewSchema = z.object({
 
 export const applySchema = z.object({
   ...fontFields,
+  ...originalDigitFields,
+  ...originalWordFields,
   sha256: sha256Schema,
   outputSha256: sha256Schema,
   output: z.string(),
@@ -86,29 +132,34 @@ export function editCopySuccess(result: unknown, cleaned: boolean): {
 export function publicTargets(value: unknown, strategy?: EditFontStrategy) {
   const result = targetsSchema.parse(value)
   if (!result.targets.every(target => (!target.fontStrategy || strategy === target.fontStrategy) &&
-      fontDetailsMatch(target, target.fontStrategy)))
+      fontDetailsMatch(target, target.fontStrategy) && originalDigitDetailsMatch(target, strategy)))
     throw new Error('The listed targets do not match the requested font choice.')
   return { ...result, pageNumber: result.pageIndex + 1,
     targets: result.targets.map((target) => ({ ...target,
       ...fontNotice(target.replacementFont),
+      ...digitNotice(target),
       center: { nx: (target.rect[0] + target.rect[2]) / 2,
         ny: (target.rect[1] + target.rect[3]) / 2 } })) }
 }
 
 export function publicPreview(value: unknown, strategy?: EditFontStrategy) {
   const result = previewSchema.parse(value)
-  if (!fontDetailsMatch(result, strategy)) throw new Error('The edit does not match the requested font choice.')
+  if (!fontDetailsMatch(result, strategy) || !originalDigitDetailsMatch(result, strategy))
+    throw new Error('The edit does not match the requested font choice.')
   const operation = result.after === '' ? 'remove' : 'replace'
   return { ...result, pageNumber: result.pageIndex + 1, operation,
     ...fontNotice(result.replacementFont),
+    ...digitNotice(result),
     ...(operation === 'remove' ? { removalNotice: EDIT_COPY_REMOVAL_NOTICE } : {}) }
 }
 
 export function publicApply(value: unknown, strategy?: EditFontStrategy) {
   const result = applySchema.parse(value)
-  if (!fontDetailsMatch(result, strategy)) throw new Error('The edit does not match the requested font choice.')
+  if (!fontDetailsMatch(result, strategy) || !originalDigitDetailsMatch(result, strategy))
+    throw new Error('The edit does not match the requested font choice.')
   const operation = result.after === '' ? 'remove' : 'replace'
   return { ...result, pageNumber: result.pageIndex + 1, operation,
     ...fontNotice(result.replacementFont),
+    ...digitNotice(result),
     ...(operation === 'remove' ? { removalNotice: EDIT_COPY_REMOVAL_NOTICE } : {}) }
 }
