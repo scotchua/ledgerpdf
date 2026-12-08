@@ -276,7 +276,7 @@ export function Keypad({
   }
   const varianceCents = tape.footing ? Math.round(tapeTotal(tape.entries) * 100) - tape.footing.expectedCents : null
   const outstandingException = session.footingExceptions?.find((item) =>
-    item.tapeId === tape.id && item.page === tape.page)
+    item.tapeId === tape.id && item.page === tape.page && !item.disposition)
 
   // Reviewed paste. The draft is bound to this tape and the exact lines it was
   // opened on; nothing is added until the separate confirm button is used.

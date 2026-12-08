@@ -62,7 +62,7 @@ import { previewFindTapeComparison, saveFindTapeComparison, type FindTapeCompari
 import { MovePagesTo } from './components/MovePagesTo'
 import { MARK_COLOR } from './components/MarkLayer'
 import { forgetDoc } from './pdf'
-import { followUpFootingException } from './footing-exceptions'
+import { commitHumanFootingDecision, followUpFootingException } from './footing-exceptions'
 import {
   MARK_SIZE_DEFAULT,
   addBookmark,
@@ -690,6 +690,23 @@ export default function App(): React.JSX.Element {
     revision: liveRevision.current,
     documentId: liveDocumentId.current
   }
+  /**
+   * Compare-and-set store for a person's footing decision. The decision is computed
+   * once from the live session; the updater only swaps `base` for `next` and has no
+   * side effects. History is recorded after the write is confirmed to have landed,
+   * so a binder that moved in between is reported as refused instead of resolved.
+   */
+  const footingStore = useMemo(() => ({
+    read: () => liveRefs.current.session,
+    commit: (base: Session, next: Session): boolean => {
+      flushSync(() => setSession((prev) => (prev === base ? next : prev)))
+      if (liveRefs.current.session !== next) return false
+      tapeGesture.current = null
+      past.current = [...past.current.slice(-49), base]
+      future.current = []
+      return true
+    }
+  }), [])
   /**
    * When the person last touched the app, for follow-the-agent. A live agent's
    * change carries the page it acted on, and the view follows it there — that
@@ -4031,7 +4048,8 @@ export default function App(): React.JSX.Element {
               ? `${review.active.length} page${review.active.length === 1 ? '' : 's'} need${review.active.length === 1 ? 's' : ''} attention`
               : review.handoffPending.length ? 'Compilation needs review' : review.footingExceptions.length ? 'Footing needs review' : 'No flagged findings'}
             {review.handoffPending.length > 0 && ` · ${review.handoffPending.length} compilation item(s)`}
-            {review.footingExceptions.length > 0 && ` · ${review.footingExceptions.length} footing exception(s)`}
+            {review.footingExceptions.length > 0 && ` · ${review.footingExceptions.length} open footing exception(s)`}
+            {review.dispositionedFootingExceptions.length > 0 && ` · ${review.dispositionedFootingExceptions.length} footing exception(s) decided`}
             {' · '}{review.statuses.unset} page{review.statuses.unset === 1 ? '' : 's'} without review status
           </span>
         </div>
@@ -4306,6 +4324,13 @@ export default function App(): React.JSX.Element {
             const result = followUpFootingException(session, id, reason, by)
             if ('error' in result) return setStatus(result.error)
             apply(result.session, 'Footing exception follow-up saved; the finding remains open.')
+          }}
+          onDispositionFooting={(id, decision, reason, by, seenFollowUps, seenProposals) => {
+            // Success and the panel closing follow only a committed decision (undefined).
+            const outcome = commitHumanFootingDecision(footingStore, id,
+              { decision, reason, by, seenFollowUps, seenProposals })
+            setStatus(outcome.ok ? outcome.message : outcome.error)
+            return outcome.ok ? undefined : outcome.error
           }}
           onResolveHandoff={(id) => apply(resolveHandoffItem(session, id, reviewerInitials), 'Compilation item resolved by reviewer.')}
           filingSections={filingSections(session)}

@@ -41,8 +41,11 @@ from .graphic_stamps import normalized_graphic_state
 
 PAYLOAD_NAME = "workpaper.session.json"
 SESSION_ENVELOPE_VERSION = 1
-MAX_SESSION_FORMAT_VERSION = 13
+MAX_SESSION_FORMAT_VERSION = 14
 DETACHED_FINDING_FORMAT_VERSION = 11
+#: Resolve/Waive decisions and agent proposals on footing findings.
+DISPOSITION_FORMAT_VERSION = 14
+_ATTRIBUTION_KEYS = {"actor", "run"}
 
 #: Annotations generated from the editable session carry `/WPT_Data`.
 WPT_DATA = Name("/WPT_Data")
@@ -149,6 +152,63 @@ def _same_source_occurrence(first: dict, second: dict) -> bool:
                                         (y0, 1-x1, y1, 1-x0)))
 
 
+_ISO_UTC = re.compile(
+    r"([0-9]{4})-([0-9]{2})-([0-9]{2})T(?:[01][0-9]|2[0-3]):[0-5][0-9]"
+    r"(?::[0-5][0-9](?:\.[0-9]+)?)?Z"
+)
+
+
+def _iso_utc(value: object) -> bool:
+    """The renderer's `z.iso.datetime()`: a real calendar date, UTC `Z`, no offset."""
+    if not isinstance(value, str):
+        return False
+    matched = _ISO_UTC.fullmatch(value)
+    if matched is None:
+        return False
+    year, month, day = (int(part) for part in matched.groups())
+    if not 1 <= month <= 12:
+        return False
+    leap = year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+    days = (31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)[month - 1]
+    return 1 <= day <= days
+
+
+def _valid_disposition(record: object, actor: str) -> bool:
+    """One Resolve/Waive decision (human) or proposal (agent), strictly shaped."""
+    if not isinstance(record, dict):
+        return False
+    if set(record) - {"decision", "reason", "by", "at"} - _ATTRIBUTION_KEYS:
+        return False
+    if record.get("decision") not in ("resolved", "waived"):
+        return False
+    for key in ("reason", "by"):
+        if not isinstance(record.get(key), str) or not record[key].strip():
+            return False
+    if not _iso_utc(record.get("at")):
+        return False
+    if record.get("actor") != actor:
+        return False
+    run = record.get("run")
+    return (isinstance(run, str) and bool(run)) if actor == "agent" else run is None
+
+
+def _validate_dispositions(item: dict, version: int) -> None:
+    """A decision needs a v14 label and a human author; a proposal an agent run."""
+    disposition = item.get("disposition")
+    proposals = item.get("proposals")
+    if disposition is None and proposals is None:
+        return
+    if version < DISPOSITION_FORMAT_VERSION:
+        raise ValueError("A footing disposition requires editable session format 14.")
+    if disposition is not None and not _valid_disposition(disposition, "human"):
+        raise ValueError("Invalid saved footing disposition.")
+    # An empty proposal list is not a record; the renderer treats it as damaged too.
+    if proposals is not None and (
+            not isinstance(proposals, list) or not proposals or
+            any(not _valid_disposition(proposal, "agent") for proposal in proposals)):
+        raise ValueError("Invalid saved footing disposition proposal.")
+
+
 def _validate_saved_findings(session: dict) -> None:
     """Keep page-removed findings intact and refuse unreadable future models."""
     if not isinstance(session, dict):
@@ -204,6 +264,7 @@ def _validate_saved_findings(session: dict) -> None:
     for item in findings:
         if not isinstance(item, dict) or not isinstance(item.get("page"), str) or not item["page"]:
             raise ValueError("Invalid saved footing finding page.")
+        _validate_dispositions(item, version)
         removed = item.get("removedPage")
         if removed is None:
             if item["page"] not in live:

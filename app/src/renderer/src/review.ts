@@ -24,7 +24,7 @@ import {
   type StatusDef
 } from './session'
 import { handoffItems, type HandoffItem, type CompilationHandoff } from './handoff'
-import { footingExceptions, type FootingException } from './footing-exceptions'
+import { footingExceptions, isFootingOpen, type FootingException } from './footing-exceptions'
 
 export type ReviewFindingKind = 'note' | 'cross'
 
@@ -68,7 +68,7 @@ export function footingPageRemoval(session: Session, ids: string[]): { blocked: 
   if (session.pages.length && session.pages.every((page) => removed.has(page.id))) {
     return { blocked: true, notice: 'Add a replacement page before removing every page. The binder needs a page to save its open footing exceptions.' }
   }
-  const count = findings.filter((item) => !item.removedPage && removed.has(item.page)).length
+  const count = findings.filter((item) => isFootingOpen(item) && !item.removedPage && removed.has(item.page)).length
   return { blocked: false, notice: count ? `${plural(count, 'footing exception')} will remain open in the Review center.` : '' }
 }
 
@@ -129,7 +129,10 @@ export interface ReviewSnapshot {
   agentStatuses: Record<string, number>
   active: ReviewPage[]
   resolved: ReviewPage[]
+  /** Findings still needing a human decision. Never includes a dispositioned one. */
   footingExceptions: ReviewFootingException[]
+  /** Findings a human resolved or waived. Original evidence and history are retained. */
+  dispositionedFootingExceptions: ReviewFootingException[]
   sources: SourceCoverage[]
   connectorIssues: ConnectorIssue[]
   coverStale: boolean
@@ -368,7 +371,9 @@ export function reviewFootingExceptions(session: Session): ReviewFootingExceptio
 
 export function reviewSnapshot(session: Session): ReviewSnapshot {
   const pages = reviewPages(session)
-  const exceptions = reviewFootingExceptions(session)
+  const allExceptions = reviewFootingExceptions(session)
+  const exceptions = allExceptions.filter(isFootingOpen)
+  const dispositioned = allExceptions.filter((item) => !isFootingOpen(item))
   const sources = sourceCoverage(session)
   const connectors = connectorIssues(session)
   const stale = coverIsStale(session)
@@ -409,7 +414,8 @@ export function reviewSnapshot(session: Session): ReviewSnapshot {
     kind: 'footing-exceptions',
     level: 'attention',
     count: exceptions.length,
-    message: `${plural(exceptions.length, 'footing exception')} still open${exceptions.some((item) => item.followUps.length) ? ' (follow-up recorded)' : ''}`,
+    message: `${plural(exceptions.length, 'footing exception')} still open${exceptions.some((item) => item.followUps.length) ? ' (follow-up recorded)' : ''}` +
+      (exceptions.some((item) => item.proposals?.length) ? ' (AI proposal awaiting human decision)' : ''),
     pageIds: [...new Set(exceptions.filter((item) => item.pageNumber !== null).map((item) => item.page))]
   })
   if (connectors.length) {
@@ -475,6 +481,7 @@ export function reviewSnapshot(session: Session): ReviewSnapshot {
     active: pages.active,
     resolved: pages.resolved,
     footingExceptions: exceptions,
+    dispositionedFootingExceptions: dispositioned,
     sources,
     connectorIssues: connectors,
     coverStale: stale,

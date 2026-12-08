@@ -26,8 +26,11 @@ import { checkGraphicState, usedGraphicAssets, type GraphicAsset, type GraphicSt
 // v8 preserves figure destinations and independent footing exceptions.
 // v9 adds graphic artwork; v10 protects the saved calculator register;
 // v12 preserves exact connector endpoint identities across saved copies;
-// v13 records an independently linked printed stated-total occurrence.
-export const SESSION_FORMAT_VERSION = 13
+// v13 records an independently linked printed stated-total occurrence;
+// v14 records a reviewer's Resolve/Waive decision (or an agent proposal) on a
+// footing finding. An older reader must refuse it rather than drop the decision.
+export const SESSION_FORMAT_VERSION = 14
+const DISPOSITION_SESSION_VERSION = 14
 const STATED_SOURCE_SESSION_VERSION = 13
 const PAIRED_CONNECTOR_SESSION_VERSION = 12
 const MEMORY_SESSION_VERSION = 10
@@ -957,6 +960,8 @@ function sequenceHighWater(session: Partial<Session>): number {
     see(finding.tapeId)
     see(finding.run)
     for (const followUp of finding.followUps ?? []) see(followUp.run)
+    see(finding.disposition?.run)
+    for (const proposal of finding.proposals ?? []) see(proposal.run)
   }
   see(session.activeRun)
   return maximum
@@ -1424,7 +1429,8 @@ export function toSaved(session: Session): Session {
     !!saved.marks?.some(mark => mark.kind === 'graphic')
   const exactConnectors = usesExactConnectorPairs(saved)
   const hasStatedSource = saved.tapes?.some((tape) => !!tape.footing?.statedSource) ?? false
-  const formatVersion = hasStatedSource ? STATED_SOURCE_SESSION_VERSION
+  const formatVersion = exceptions.data.some(hasDispositionRecord) ? DISPOSITION_SESSION_VERSION
+    : hasStatedSource ? STATED_SOURCE_SESSION_VERSION
     : exactConnectors || saved.formatVersion >= PAIRED_CONNECTOR_SESSION_VERSION
     ? PAIRED_CONNECTOR_SESSION_VERSION
     : exceptions.data.some((item) => item.removedPage)
@@ -1438,6 +1444,10 @@ export function toSaved(session: Session): Session {
     return { ...textOnly, formatVersion }
   }
   return { ...saved, graphicAssets, formatVersion }
+}
+
+function hasDispositionRecord(item: FootingException): boolean {
+  return item.disposition !== undefined || (item.proposals?.length ?? 0) > 0
 }
 
 function usesExactConnectorPairs(s: Partial<Session>): boolean {
@@ -3708,6 +3718,10 @@ export function parseSession(raw: unknown): { session: Session } | { error: stri
       : !pageIds.has(item.page)))) {
     return { error: 'The saved footing exceptions are damaged. No changes were made.' }
   }
+  if (exceptions?.success && exceptions.data.some(hasDispositionRecord) &&
+      s.formatVersion < DISPOSITION_SESSION_VERSION) {
+    return { error: 'A saved footing disposition requires binder format 14. No changes were made.' }
+  }
   if (s.pages.length === 0 && exceptions?.success && exceptions.data.length > 0) {
     return { error: 'The saved footing exceptions have no physical page to carry the binder. No changes were made.' }
   }
@@ -3739,7 +3753,9 @@ export function parseSession(raw: unknown): { session: Session } | { error: stri
   if (handoff && !handoff.success) return { error: 'The compilation handoff is damaged or unsupported; it was not discarded.' }
   const seq = sequenceHighWater(s)
   const parsed: Session = {
-      formatVersion: s.formatVersion >= STATED_SOURCE_SESSION_VERSION &&
+      formatVersion: exceptions?.success && exceptions.data.some(hasDispositionRecord)
+        ? DISPOSITION_SESSION_VERSION
+        : s.formatVersion >= STATED_SOURCE_SESSION_VERSION &&
         s.tapes?.some((tape) => !!tape.footing?.statedSource)
         ? STATED_SOURCE_SESSION_VERSION
         : s.formatVersion >= PAIRED_CONNECTOR_SESSION_VERSION

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { SHAPE_COLORS } from '../session'
-import { footingPageLocation, type ReviewSnapshot } from '../review'
+import { footingPageLocation, type ReviewFootingException, type ReviewSnapshot } from '../review'
+import { footingDecisionLabel, type FootingDecision } from '../footing-exceptions'
 import { evidenceLocation } from '../handoff'
 import type { FilingSection } from '../review-filing'
 
@@ -31,6 +32,7 @@ export function ReviewCenter({
   onJump,
   onResolve,
   onFollowUpFooting,
+  onDispositionFooting,
   onOpenRegister,
   registerError,
   onRevert,
@@ -46,6 +48,10 @@ export function ReviewCenter({
   onJump: (pageId: string) => void
   onResolve: (pageId: string, status: 'reviewed' | 'na') => void
   onFollowUpFooting: (id: string, reason: string, by: string) => void
+  /** Returns an error message when the decision was refused; the panel then stays open. */
+  onDispositionFooting?: (
+    id: string, decision: FootingDecision, reason: string, by: string, seenFollowUps: number, seenProposals: number
+  ) => string | undefined
   onOpenRegister: () => void
   registerError: string
   onRevert: (run: string) => void
@@ -62,6 +68,75 @@ export function ReviewCenter({
   const [filingDraft, setFilingDraft] = useState({ id: '', section: '', reason: '', by: reviewerInitials })
   const [footingDraft, setFootingDraft] = useState({ id: '', reason: '', by: reviewerInitials })
   const openCount = snapshot.active.length + snapshot.footingExceptions.length + snapshot.handoffPending.length
+  const dispositioned = snapshot.dispositionedFootingExceptions ?? []
+  const [decisionDraft, setDecisionDraft] = useState<{
+    id: string; decision: FootingDecision; reason: string; by: string; seen: number; seenProposals: number
+  } | null>(null)
+  const [decisionError, setDecisionError] = useState('')
+  const decisionReason = useRef<HTMLTextAreaElement>(null)
+  const dispositionedSection = useRef<HTMLElement>(null)
+  const decisionKey = decisionDraft ? `${decisionDraft.id}:${decisionDraft.decision}` : ''
+
+  useEffect(() => {
+    if (decisionKey) decisionReason.current?.focus()
+  }, [decisionKey])
+
+  const openDecision = (item: ReviewFootingException, decision: FootingDecision): void => {
+    setDecisionError('')
+    setDecisionDraft({
+      id: item.id, decision, reason: '', by: reviewerInitials,
+      seen: item.followUps.length, seenProposals: item.proposals?.length ?? 0
+    })
+  }
+  /**
+   * The trigger button unmounts while its confirmation is open, so a saved
+   * element reference goes stale. Find the mounted trigger by exact decision and
+   * finding ID once the buttons have rendered again.
+   */
+  const focusDecisionTrigger = (id: string, decision: FootingDecision): void => {
+    requestAnimationFrame(() => {
+      const buttons = drawer.current?.querySelectorAll<HTMLButtonElement>('button[data-footing-decision]') ?? []
+      for (const button of buttons) {
+        if (button.dataset.footingId === id && button.dataset.footingDecision === decision) {
+          button.focus()
+          return
+        }
+      }
+    })
+  }
+  const closeDecision = (): void => {
+    const target = decisionDraft
+    setDecisionDraft(null)
+    setDecisionError('')
+    if (target) focusDecisionTrigger(target.id, target.decision)
+  }
+  // A follow-up or AI proposal that lands after the draft opened invalidates it: the
+  // reviewer must see the new record before the decision can be confirmed.
+  const draftItem = decisionDraft ? snapshot.footingExceptions.find((item) => item.id === decisionDraft.id) : undefined
+  const draftStale = !!decisionDraft && !!draftItem &&
+    (draftItem.followUps.length !== decisionDraft.seen || (draftItem.proposals?.length ?? 0) !== decisionDraft.seenProposals)
+  const draftGone = !!decisionDraft && !draftItem
+  useEffect(() => {
+    // The finding was decided elsewhere or removed: nothing is left to confirm.
+    if (draftGone) { setDecisionDraft(null); setDecisionError('') }
+  }, [draftGone])
+  const acknowledgeUpdate = (): void => {
+    if (!decisionDraft || !draftItem) return
+    setDecisionError('')
+    setDecisionDraft({ ...decisionDraft, seen: draftItem.followUps.length, seenProposals: draftItem.proposals?.length ?? 0 })
+  }
+  const confirmDecision = (): void => {
+    if (!decisionDraft || !decisionDraft.reason.trim() || !decisionDraft.by.trim() || draftStale) return
+    const error = onDispositionFooting?.(
+      decisionDraft.id, decisionDraft.decision, decisionDraft.reason, decisionDraft.by,
+      decisionDraft.seen, decisionDraft.seenProposals
+    )
+    if (error) return setDecisionError(error)
+    setDecisionDraft(null)
+    setDecisionError('')
+    // The finding has moved to the decided list; keep keyboard focus in the drawer.
+    requestAnimationFrame(() => dispositionedSection.current?.focus())
+  }
 
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null
@@ -116,6 +191,7 @@ export function ReviewCenter({
           </div>
           <div><b>{snapshot.resolved.length + Object.keys(snapshot.handoff?.resolutions ?? {}).length +
             Object.keys(snapshot.handoff?.filingDecisions ?? {}).length}</b><span>resolved</span></div>
+          <div><b>{dispositioned.length}</b><span>footing decided</span></div>
           <div><b>{snapshot.statuses.unset}</b><span>without status</span></div>
         </div>
 
@@ -226,8 +302,122 @@ export function ReviewCenter({
                     >Save follow-up</button>
                     <p>Follow-up is recorded. The footing exception stays open.</p>
                   </div>
+                  {item.proposals?.map((proposal, index) => (
+                    <div className="review-note" key={`${item.id}:proposal:${index}`}>
+                      <p>AI proposed {footingDecisionLabel(proposal.decision)}: {proposal.reason}</p>
+                      <span>{proposal.by} · AI · Saved {shortTime(proposal.at)} · A human reviewer must decide; the exception stays open.</span>
+                    </div>
+                  ))}
+                  {decisionDraft?.id === item.id ? (
+                    <div
+                      className="review-filing footing-decision"
+                      role="group"
+                      aria-label={`${footingDecisionLabel(decisionDraft.decision)} ${item.id}`}
+                      onKeyDown={(event) => {
+                        if (event.key !== 'Escape') return
+                        event.preventDefault()
+                        event.stopPropagation()
+                        closeDecision()
+                      }}
+                    >
+                      <p>
+                        <b>{decisionDraft.decision === 'resolved' ? 'Resolve' : 'Waive'} footing exception {item.id}?</b>
+                        {' '}This records your decision with your initials and the time. It is kept with the finding and cannot be changed here.
+                        The original difference, tape and source evidence stay in the binder.
+                      </p>
+                      <label>
+                        {decisionDraft.decision === 'resolved' ? 'Why it is resolved' : 'Why it is waived'} (required)
+                        <textarea
+                          ref={decisionReason}
+                          aria-label={`Reason to ${decisionDraft.decision === 'resolved' ? 'resolve' : 'waive'} ${item.id}`}
+                          aria-required="true"
+                          value={decisionDraft.reason}
+                          onChange={(event) => setDecisionDraft({ ...decisionDraft, reason: event.target.value })}
+                        />
+                      </label>
+                      <label>
+                        Your initials (required)
+                        <input
+                          aria-label={`Initials to ${decisionDraft.decision === 'resolved' ? 'resolve' : 'waive'} ${item.id}`}
+                          aria-required="true"
+                          value={decisionDraft.by}
+                          onChange={(event) => setDecisionDraft({ ...decisionDraft, by: event.target.value })}
+                          onKeyDown={(event) => {
+                            if (event.key === 'Enter') { event.preventDefault(); confirmDecision() }
+                          }}
+                        />
+                      </label>
+                      <div className="review-actions">
+                        <button
+                          type="button"
+                          disabled={!decisionDraft.reason.trim() || !decisionDraft.by.trim() || draftStale}
+                          onClick={confirmDecision}
+                        >Confirm {decisionDraft.decision === 'resolved' ? 'Resolve' : 'Waive'}</button>
+                        {draftStale && (
+                          <button type="button" onClick={acknowledgeUpdate}>I have reviewed the update</button>
+                        )}
+                        <button type="button" onClick={closeDecision}>Cancel</button>
+                      </div>
+                      {draftStale && (
+                        <p role="alert">
+                          {item.id} changed after you opened this decision. A follow-up or AI proposal was added above.
+                          Review it, then confirm you have seen it, or cancel. Nothing was saved.
+                        </p>
+                      )}
+                      {!draftStale && decisionError && <p role="alert">{decisionError}</p>}
+                    </div>
+                  ) : (
+                    <div className="review-actions">
+                      <button type="button" aria-label={`Resolve ${item.id}`}
+                        data-footing-id={item.id} data-footing-decision="resolved"
+                        onClick={() => openDecision(item, 'resolved')}>Resolve…</button>
+                      <button type="button" aria-label={`Waive ${item.id}`}
+                        data-footing-id={item.id} data-footing-decision="waived"
+                        onClick={() => openDecision(item, 'waived')}>Waive…</button>
+                    </div>
+                  )}
                 </article>
               ))}
+
+              {dispositioned.length > 0 && (
+                <section
+                  ref={dispositionedSection}
+                  tabIndex={-1}
+                  className="review-resolved footing-dispositioned"
+                  aria-label="Resolved and waived footing exceptions"
+                >
+                  <h3>{plural(dispositioned.length, 'resolved or waived footing exception')}</h3>
+                  <p className="review-no-note">Decided by a reviewer. Not counted as open. The original finding and history are retained.</p>
+                  {dispositioned.map((item) => (
+                    <article className="review-item footing-exception footing-decided" key={item.id}>
+                      <div className="review-item-head">
+                        {item.pageNumber !== null
+                          ? <button className="review-page-link" onClick={() => onJump(item.page)}>{footingPageLocation(item)}</button>
+                          : <span>{footingPageLocation(item)}</span>}
+                        <b>Footing exception {item.id} · {footingDecisionLabel(item.disposition!.decision)}</b>
+                      </div>
+                      <p>{item.detail}</p>
+                      <p className="review-no-note">Originally recorded by {item.author || 'No initials'}{item.actor === 'agent' ? ' · AI' : ''} · {shortTime(item.created)}</p>
+                      {item.followUps.map((followUp, index) => (
+                        <div className="review-note" key={`${item.id}:decided-follow-up:${index}`}>
+                          <p>Follow-up: {followUp.reason}</p>
+                          <span>{followUp.by}{followUp.actor === 'agent' ? ' · AI' : ''} · Saved {shortTime(followUp.at)}</span>
+                        </div>
+                      ))}
+                      {item.proposals?.map((proposal, index) => (
+                        <div className="review-note" key={`${item.id}:decided-proposal:${index}`}>
+                          <p>AI proposed {footingDecisionLabel(proposal.decision)}: {proposal.reason}</p>
+                          <span>{proposal.by} · AI · Saved {shortTime(proposal.at)}</span>
+                        </div>
+                      ))}
+                      <div className="review-note">
+                        <p>{footingDecisionLabel(item.disposition!.decision)}: {item.disposition!.reason}</p>
+                        <span>{item.disposition!.by} · Decided {shortTime(item.disposition!.at)}</span>
+                      </div>
+                    </article>
+                  ))}
+                </section>
+              )}
 
               {snapshot.handoffPending.map((item) => (
                 <article className="review-item handoff-item" key={item.id}>
