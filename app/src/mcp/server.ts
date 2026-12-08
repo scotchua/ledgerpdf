@@ -3847,41 +3847,57 @@ function boxesIntersect(first: Word['box'], second: Word['box']): boolean {
  * label exactly as before.
  */
 function verifyFootingColumn(choice: ChosenOccurrence, selected: Word, raw: Word, candidates: Word[],
-  painted: Word[]): void {
+  painted: Word[], bareOf: (w: Word) => Word | undefined): void {
   const column = choice.columnNx
   if (column === undefined) return
-  const required = choice.context?.trim().toLowerCase()
   if (typeof column !== 'number' || !Number.isFinite(column) || column < 0 || column > 1) {
     throw new Error('The column position must be the printed nx from binder_find.')
   }
+  const required = choice.context ? normalizeRowContext(choice.context) : ''
   if (!required) throw new Error('A column position also needs the selected occurrence’s row label in its context field.')
-  if (!(selected.row || selected.t).toLowerCase().includes(required)) {
+  if (!normalizeRowContext(selected.row || selected.t).includes(required)) {
     throw new Error('The row context does not match the selected occurrence.')
   }
-  if (!sameColumn(column, selected.nx) || !sameColumn(column, raw.nx) ||
-      column < selected.box[0] || column > selected.box[2]) {
+  // The public column is the bare amount's nx, the one binder_find reports. A
+  // signed figure's own rectangle is wider, so its centre is never the column.
+  if (!sameColumn(column, raw.nx) || column < raw.box[0] || column > raw.box[2] ||
+      (!selected.amount && !sameColumn(column, selected.nx))) {
     throw new Error('The column position does not match the selected occurrence.')
   }
   if (painted.some((w) => w !== selected && boxesIntersect(w.box, selected.box))) {
     throw new Error('The selected figure overlaps other page text, so its column is ambiguous.')
   }
-  const sameRow = candidates.filter((w) => (w.row || w.t).toLowerCase().includes(required))
+  const sameRow = candidates.filter((w) => normalizeRowContext(w.row || w.t).includes(required))
   if (sameRow.length <= 1) return
   // Equal amounts share this row label. Accept only one physical printed row
   // whose figures sit in distinct, non-overlapping columns.
-  if (painted.some((w) => (w.row || w.t).toLowerCase().includes(required) && !sameLine(w, selected))) {
+  if (painted.some((w) => normalizeRowContext(w.row || w.t).includes(required) && !sameLine(w, selected))) {
     throw new Error('This row label appears on more than one printed row. Supply a unique row label.')
   }
+  const bares = sameRow.map((w) => bareOf(w))
+  if (bares.some((w) => !w)) throw new Error('The column position does not uniquely identify the selected occurrence.')
+  const columns = bares as Word[]
   for (const [index, first] of sameRow.entries()) {
-    for (const second of sameRow.slice(index + 1)) {
-      if (!(first.box[2] < second.box[0] || second.box[2] < first.box[0]) || sameColumn(first.nx, second.nx)) {
+    for (const [offset, second] of sameRow.slice(index + 1).entries()) {
+      if (!(first.box[2] < second.box[0] || second.box[2] < first.box[0]) ||
+          sameColumn(columns[index].nx, columns[index + 1 + offset].nx)) {
         throw new Error('The equal figures on this row are not in distinct columns.')
       }
     }
   }
-  if (sameRow.filter((w) => sameColumn(w.nx, column)).length !== 1) {
+  if (columns.filter((w) => sameColumn(w.nx, column)).length !== 1) {
     throw new Error('The column position does not uniquely identify the selected occurrence.')
   }
+}
+
+/**
+ * Row text as ink-verified rows print it. binder_find shows separated signs
+ * spaced ("( 60.00 )", "45.50 -") while the validated row keeps them compact,
+ * so close the space around a sign on both sides before comparing.
+ */
+function normalizeRowContext(value: string): string {
+  return value.toLowerCase().replace(/\s+/g, ' ').trim()
+    .replace(/\(\s+/g, '(').replace(/\s+\)/g, ')').replace(/(\d)\s+-(?=\s|$)/g, '$1-')
 }
 
 async function footingSources(choices: ChosenOccurrence[], cents: number[]): Promise<TapeSource[]> {
@@ -3943,20 +3959,20 @@ async function footingSources(choices: ChosenOccurrence[], cents: number[]): Pro
       throw new Error('A source occurrence changed, is invisible, or disagrees with the tape amount. Run binder_find again.')
     }
     if (candidates.length > 1) {
-      // Only the ink-validated row disambiguates. binder_find shows separated
-      // signs spaced ("( 60.00 )") while the validated row keeps them compact,
-      // so close the space around a sign on both sides before comparing.
-      const closeSigns = (value: string): string => value.toLowerCase().replace(/\s+/g, ' ').trim()
-        .replace(/\(\s+/g, '(').replace(/\s+\)/g, ')').replace(/(\d)\s+-(?=\s|$)/g, '$1-')
-      const required = choice.context ? closeSigns(choice.context) : ''
+      // Only the ink-validated row disambiguates.
+      const required = choice.context ? normalizeRowContext(choice.context) : ''
       const matchingRows = required ? candidates.filter((w) =>
-        closeSigns(w.row || w.t).includes(required)) : []
+        normalizeRowContext(w.row || w.t).includes(required)) : []
       const columnTie = choice.columnNx !== undefined && matchingRows.length > 1 && matchingRows.includes(selected[0])
       if (!columnTie && (matchingRows.length !== 1 || matchingRows[0] !== selected[0])) {
         throw new Error('This amount repeats. Supply the selected occurrence’s unique row label in its context field.')
       }
     }
-    verifyFootingColumn(choice, selected[0], rawMatches[0], candidates, words.painted)
+    const bareOf = (w: Word): Word | undefined => {
+      const found = words!.rawById.get(occurrenceId(page, amountOf(w)))
+      return found?.length === 1 ? found[0] : undefined
+    }
+    verifyFootingColumn(choice, selected[0], rawMatches[0], candidates, words.painted, bareOf)
     const identity = tapeSourceIdentity(session, page)
     if (!identity.fingerprint) throw new Error('Unknown source revision.')
     const source = { page: page.id, rect: selected[0].box, text: selected[0].t,
