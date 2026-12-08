@@ -335,7 +335,12 @@ support for anything.
 - **`binder_foot`** adds a column and checks it against the stated total. **The
   tape it leaves IS the evidence** — it shows every addend, so a reviewer sees
   what was added rather than taking the sum on trust. Stamps `F` when it foots,
-  notes and flags when it does not.
+  notes and flags when it does not. When equal amounts sit in separate columns
+  of one printed row, each `sources` entry (and `statedSource`) may carry an
+  optional `columnNx`: the exact `nx` that `binder_find` printed for that hit,
+  beside its row `context`. It is checked against the verified figure, the chosen
+  hit and its row, and breaks a tie only for non-overlapping columns on a single
+  printed row. Without it, every earlier success and refusal is unchanged.
 - Both take a `toleranceCents`, defaulting to **0 — exact**. What is material is
   the reviewer's call, not the tool's.
 

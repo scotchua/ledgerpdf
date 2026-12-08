@@ -3820,7 +3820,69 @@ function occurrenceId(page: BinderPage, word: Word): string {
   return createHash('sha256').update(JSON.stringify(identity)).digest('hex')
 }
 
-type ChosenOccurrence = { pageId: string; hitId: string; context?: string }
+type ChosenOccurrence = { pageId: string; hitId: string; context?: string; columnNx?: number }
+
+/** Extracted nx is already rounded to five decimals, so a supplied column must equal it exactly. */
+function sameColumn(first: number, second: number): boolean {
+  return first === second
+}
+
+/** Two words sit on one physical line when they print the same row text and their heights mostly overlap. */
+function sameLine(first: Word, second: Word): boolean {
+  if ((first.row || first.t) !== (second.row || second.t)) return false
+  const overlap = Math.min(first.box[3], second.box[3]) - Math.max(first.box[1], second.box[1])
+  const shorter = Math.min(first.box[3] - first.box[1], second.box[3] - second.box[1])
+  return shorter > 0 && overlap > shorter / 2
+}
+
+function boxesIntersect(first: Word['box'], second: Word['box']): boolean {
+  return first[0] < second[2] && second[0] < first[2] && first[1] < second[3] && second[1] < first[3]
+}
+
+/**
+ * Optional corroboration of a chosen occurrence by its printed column (the
+ * binder_find `nx`). It can only add refusals, except for one case: equal
+ * amounts side by side on a single printed row, where the row label alone
+ * cannot tell the columns apart. Every other repeat still needs a unique row
+ * label exactly as before.
+ */
+function verifyFootingColumn(choice: ChosenOccurrence, selected: Word, raw: Word, candidates: Word[],
+  painted: Word[]): void {
+  const column = choice.columnNx
+  if (column === undefined) return
+  const required = choice.context?.trim().toLowerCase()
+  if (typeof column !== 'number' || !Number.isFinite(column) || column < 0 || column > 1) {
+    throw new Error('The column position must be the printed nx from binder_find.')
+  }
+  if (!required) throw new Error('A column position also needs the selected occurrence’s row label in its context field.')
+  if (!(selected.row || selected.t).toLowerCase().includes(required)) {
+    throw new Error('The row context does not match the selected occurrence.')
+  }
+  if (!sameColumn(column, selected.nx) || !sameColumn(column, raw.nx) ||
+      column < selected.box[0] || column > selected.box[2]) {
+    throw new Error('The column position does not match the selected occurrence.')
+  }
+  if (painted.some((w) => w !== selected && boxesIntersect(w.box, selected.box))) {
+    throw new Error('The selected figure overlaps other page text, so its column is ambiguous.')
+  }
+  const sameRow = candidates.filter((w) => (w.row || w.t).toLowerCase().includes(required))
+  if (sameRow.length <= 1) return
+  // Equal amounts share this row label. Accept only one physical printed row
+  // whose figures sit in distinct, non-overlapping columns.
+  if (painted.some((w) => (w.row || w.t).toLowerCase().includes(required) && !sameLine(w, selected))) {
+    throw new Error('This row label appears on more than one printed row. Supply a unique row label.')
+  }
+  for (const [index, first] of sameRow.entries()) {
+    for (const second of sameRow.slice(index + 1)) {
+      if (!(first.box[2] < second.box[0] || second.box[2] < first.box[0]) || sameColumn(first.nx, second.nx)) {
+        throw new Error('The equal figures on this row are not in distinct columns.')
+      }
+    }
+  }
+  if (sameRow.filter((w) => sameColumn(w.nx, column)).length !== 1) {
+    throw new Error('The column position does not uniquely identify the selected occurrence.')
+  }
+}
 
 async function footingSources(choices: ChosenOccurrence[], cents: number[]): Promise<TapeSource[]> {
   if (choices.length !== cents.length) throw new Error('Choose one source occurrence for each tape line.')
@@ -3889,10 +3951,12 @@ async function footingSources(choices: ChosenOccurrence[], cents: number[]): Pro
       const required = choice.context ? closeSigns(choice.context) : ''
       const matchingRows = required ? candidates.filter((w) =>
         closeSigns(w.row || w.t).includes(required)) : []
-      if (matchingRows.length !== 1 || matchingRows[0] !== selected[0]) {
+      const columnTie = choice.columnNx !== undefined && matchingRows.length > 1 && matchingRows.includes(selected[0])
+      if (!columnTie && (matchingRows.length !== 1 || matchingRows[0] !== selected[0])) {
         throw new Error('This amount repeats. Supply the selected occurrence’s unique row label in its context field.')
       }
     }
+    verifyFootingColumn(choice, selected[0], rawMatches[0], candidates, words.painted)
     const identity = tapeSourceIdentity(session, page)
     if (!identity.fingerprint) throw new Error('Unknown source revision.')
     const source = { page: page.id, rect: selected[0].box, text: selected[0].t,
@@ -4514,23 +4578,30 @@ registerTool(
   }
 )
 
+const COLUMN_NX_HELP =
+  'Optional. The exact "nx" printed for this hit by binder_find (five decimals). Requires context. ' +
+  'It is checked against the verified figure, the chosen hit and its row, and lets equal amounts in separate ' +
+  'columns of one printed row be told apart. Omit it for every other figure.'
+
 registerTool(
   'binder_foot',
   {
     title: 'Foot a column and check its total',
     description:
-      "Add a column of figures and compare it with a stated total. A one-figure comparison requires one verified `sources` occurrence, a distinct verified `statedSource` occurrence, and zero tolerance; two or more addends retain the manual and tolerance options. `expectedTotal` must match a chosen stated source. The tape shows every addend, and a linked stated total prints its own clickable row when numeric variance is included. Arithmetic is exact integer cents; never do it yourself. A discrepancy remains an open finding until explicitly resolved, even if the page is later reviewed or its source removed.",
+      "Add a column of figures and compare it with a stated total. A one-figure comparison requires one verified `sources` occurrence, a distinct verified `statedSource` occurrence, and zero tolerance; two or more addends retain the manual and tolerance options. `expectedTotal` must match a chosen stated source. When equal figures sit in separate columns of one printed row, add each choice's optional `columnNx` (the hit's printed nx) beside its row `context`. The tape shows every addend, and a linked stated total prints its own clickable row when numeric variance is included. Arithmetic is exact integer cents; never do it yourself. A discrepancy remains an open finding until explicitly resolved, even if the page is later reviewed or its source removed.",
     inputSchema: {
       pageId: z.string(),
       label: z.string().describe('What is being footed, e.g. "Total expenses"'),
       amounts: z.array(z.string()).min(1).describe('The column, as the figures appear. One figure requires both a verified addend source and a distinct verified stated source.'),
       sources: z.array(z.object({
         pageId: z.string(), hitId: z.string().regex(/^[a-f0-9]{64}$/),
-        context: z.string().optional().describe('Unique row label for a repeated figure')
+        context: z.string().optional().describe('Unique row label for a repeated figure'),
+        columnNx: z.number().min(0).max(1).optional().describe(COLUMN_NX_HELP)
       })).optional().describe('One printed occurrence from binder_find per amount. Omit or pass [] for manually entered addends.'),
       statedSource: z.object({
         pageId: z.string(), hitId: z.string().regex(/^[a-f0-9]{64}$/),
-        context: z.string().optional().describe('Unique row label when the stated figure repeats')
+        context: z.string().optional().describe('Unique row label when the stated figure repeats'),
+        columnNx: z.number().min(0).max(1).optional().describe(COLUMN_NX_HELP)
       }).optional().describe('Verified printed occurrence of the stated total from binder_find. Omit for a manually entered stated total.'),
       requestId: z.string().min(1).max(120).optional().describe('Reuse this ID when retrying the same footing.'),
       expectedTotal: z.string().describe('The stated total on the page'),
