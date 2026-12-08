@@ -152,6 +152,16 @@ export function SendOutPreflight({
             </section>
           )}
 
+          {(snapshot.dispositionedFootingExceptions?.length ?? 0) > 0 && (
+            <section className="preflight-group">
+              <h3>Reviewer decisions</h3>
+              <div className="preflight-row">
+                <span>i</span>
+                <p>{snapshot.dispositionedFootingExceptions.length} footing exception{snapshot.dispositionedFootingExceptions.length === 1 ? '' : 's'} resolved or waived by a reviewer. The reasons stay in your working binder and are not printed.</p>
+              </div>
+            </section>
+          )}
+
           {advisories.length > 0 && (
             <section className="preflight-group">
               <h3>Advisories</h3>

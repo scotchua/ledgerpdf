@@ -169,7 +169,9 @@ import {
 import { FIND_TAPE_LINE_LIMIT, printedFigureCents } from '../renderer/src/printed-figures'
 import { footingPageLocation, footingPageRemoval, reviewSnapshot } from '../renderer/src/review'
 import { markLocations } from '../renderer/src/mark-navigation'
-import { followUpFootingException, footingExceptionCoverSnapshot } from '../renderer/src/footing-exceptions'
+import {
+  dispositionFootingException, followUpFootingException, footingExceptionCoverSnapshot
+} from '../renderer/src/footing-exceptions'
 import { evidenceLocation, handoffDraftShape, handoffSchema } from '../renderer/src/handoff'
 import {
   applyVerifiedStampLibraryImport,
@@ -3270,7 +3272,10 @@ registerTool(
     const footing = tape.footing
     const varianceCents = footing ? Math.round(Number(exported.total) * 100) - footing.expectedCents : 0
     const outstandingExceptionId = session.footingExceptions?.find((item) =>
-      item.tapeId === tape.id && item.page === tape.page)?.id
+      item.tapeId === tape.id && item.page === tape.page && !item.disposition)?.id
+    const dispositionedExceptions = (session.footingExceptions ?? []).filter((item) =>
+      item.tapeId === tape.id && item.page === tape.page && item.disposition)
+      .map((item) => ({ id: item.id, decision: item.disposition!.decision, by: item.disposition!.by, at: item.disposition!.at }))
     return text(JSON.stringify({
       tapeId: tape.id,
       pageId: tape.page,
@@ -3291,7 +3296,8 @@ registerTool(
         variance: `${varianceCents < 0 ? '-' : '+'}${(Math.abs(varianceCents) / 100).toFixed(2)}`,
         foots: Math.abs(varianceCents) <= footing.toleranceCents
       } : {}),
-      ...(outstandingExceptionId ? { outstandingExceptionId } : {})
+      ...(outstandingExceptionId ? { outstandingExceptionId } : {}),
+      ...(dispositionedExceptions.length ? { dispositionedExceptions } : {})
     }))
   }
 )
@@ -4127,6 +4133,11 @@ function summaryMarkdown(narrative?: string, coverPages = 0, printedCover = fals
       (item.followUps.length ? ' Follow-up recorded; still open.' : '')
   })
   if (retainedPrivately) exceptionLines.push(`- ${retainedPrivately} open footing ${retainedPrivately === 1 ? 'exception requires' : 'exceptions require'} review in the editable binder.`)
+  // Client-facing: a count only. Decision reasons, initials and AI proposals stay private.
+  const decidedCount = review.dispositionedFootingExceptions.length
+  const decidedLines = decidedCount
+    ? [`- ${decidedCount} footing ${decidedCount === 1 ? 'exception was' : 'exceptions were'} resolved or waived by a reviewer; the reasons are kept in the editable binder.`]
+    : []
   if (session.handoff) {
     const h = session.handoff
     const cell = (value: string): string => value.replace(/[|\r\n]/g, ' ')
@@ -4142,7 +4153,7 @@ function summaryMarkdown(narrative?: string, coverPages = 0, printedCover = fals
       ...(review.handoffPending.length ? review.handoffPending.map((item) =>
         `- **${item.label}** (${at(item.pageIds)}): ${item.detail}`
       ) : ['No unresolved compilation items. Page review status is recorded separately.']),
-      ...exceptionLines, '',
+      ...exceptionLines, ...decidedLines, '',
       ...(review.active.length ? [`Page review flags: ${at(review.active.map((page) => page.pageId))}. Open those pages or Review for their notes.`, ''] : []),
       '## Input dispositions', '', '| Input | Disposition | Filing | Location |', '| --- | --- | --- | --- |',
       ...h.inputs.map((input, index) => `| ${cell(baseName(input.path))} | ${input.disposition} | ${cell(h.filingDecisions?.[String(index)]?.section ?? input.filing?.section ?? (input.pageIds.length ? 'Not recorded' : 'Not included'))} | ${at(input.pageIds)} |`), '',
@@ -4261,6 +4272,7 @@ function summaryMarkdown(narrative?: string, coverPages = 0, printedCover = fals
     `## Still needs you`,
     ``,
     ...(outstanding.length || exceptionLines.length ? [...outstanding, ...exceptionLines] : ['- Nothing outstanding.']),
+    ...decidedLines,
     ``,
     `## What the agent did`,
     ``,
@@ -5043,7 +5055,10 @@ registerTool(
         `${item.tapeId ? ` [${historical}tape ${item.tapeId}]` : ''}${item.markId ? ` [${historical}mark ${item.markId}]` : ''}` +
         (latest
           ? `\n      follow-up: ${latest.reason} · ${latest.by} · ${latest.at}${latest.actor === 'agent' ? ' (AI)' : ''}; exception remains open`
-          : '\n      no follow-up recorded; exception remains open')
+          : '\n      no follow-up recorded; exception remains open') +
+        (item.proposals?.length
+          ? `\n      AI proposal: ${item.proposals.at(-1)!.decision} · ${item.proposals.at(-1)!.reason} · ${item.proposals.at(-1)!.by} · ${item.proposals.at(-1)!.at}; human decision required`
+          : '')
     }))
     rows.sort((a, b) => {
       const page = (row: string): number => Number(/^p\.(\d+)/.exec(row)?.[1] ?? Number.MAX_SAFE_INTEGER)
@@ -5051,10 +5066,20 @@ registerTool(
     })
     const legend = `statuses in this binder: ${review.statusDefs.map((d) => `${d.id} (${d.label})`).join(', ')}`
     rows.push(...review.handoffPending.map((item) => `Compilation ${item.id}: ${item.label}\n      ${item.detail}`))
+    // Decided findings are not outstanding. They are listed apart, never in the count.
+    const decided = review.dispositionedFootingExceptions.length
+      ? `\n\n${review.dispositionedFootingExceptions.length} footing exception(s) resolved or waived by a human (not outstanding; original finding retained):\n` +
+        review.dispositionedFootingExceptions.map((item) => {
+          const d = item.disposition!
+          return `${footingPageLocation(item)}  ${item.page}  footing exception ${item.id}: ${item.detail}` +
+            `${item.tapeId ? ` [tape ${item.tapeId}]` : ''}${item.markId ? ` [mark ${item.markId}]` : ''}` +
+            `\n      ${d.decision}: ${d.reason} · ${d.by} · ${d.at} · ${item.followUps.length} follow-up(s) retained`
+        }).join('\n')
+      : ''
     return text(
       rows.length
-        ? `${rows.length} review item(s) need attention:\n\n${rows.join('\n')}\n\n${legend}`
-        : `Nothing flagged. ${legend}`
+        ? `${rows.length} review item(s) need attention:\n\n${rows.join('\n')}${decided}\n\n${legend}`
+        : `Nothing flagged.${decided} ${legend}`
     )
   }
 )
@@ -5071,7 +5096,9 @@ registerTool(
     }
   },
   async ({ exceptionId, reason, by }) => {
-    if (!session.footingExceptions?.some((item) => item.id === exceptionId)) return fail(`unknown footing exception: ${exceptionId}`)
+    const target = session.footingExceptions?.find((item) => item.id === exceptionId)
+    if (!target) return fail(`unknown footing exception: ${exceptionId}`)
+    if (target.disposition) return fail(`${exceptionId} is already ${target.disposition.decision}; its record is closed to new follow-ups`)
     mutating('follow_up_footing_exception', `Followed up footing exception ${exceptionId}`, true)
     const result = followUpFootingException(session, exceptionId, reason, by)
     if ('error' in result) return fail(result.error)
@@ -5080,6 +5107,37 @@ registerTool(
     if (!item.removedPage) focus(item.page)
     const saved = item.followUps.at(-1)!
     return text(`${exceptionId}: follow-up saved by ${saved.by} at ${saved.at} (AI). The footing exception remains open.`)
+  }
+)
+
+registerTool(
+  'binder_disposition_footing_exception',
+  {
+    title: 'Propose resolving or waiving a footing exception',
+    description: 'Record an AI-attributed Resolve or Waive proposal with a reason and initials against one footing exception. This never closes the finding: only a human reviewer can resolve or waive it in the Review center, so it stays in the open list marked as an AI proposal. The original variance, tape and source evidence are not changed. Repeating the identical proposal is a safe no-op. A finding a human already decided cannot be changed. Pass seenFollowUps (the follow-up count you read) to refuse a proposal made against an outdated record.',
+    inputSchema: {
+      exceptionId: z.string().min(1).describe('Exact exception id from binder_review_queue'),
+      decision: z.enum(['resolved', 'waived']).describe('resolved: the variance is explained or corrected. waived: it is accepted without correction.'),
+      reason: z.string().trim().min(1).describe('Why a human should accept this decision'),
+      by: z.string().trim().min(1).describe('Initials of the agent or preparer recording this proposal'),
+      seenFollowUps: z.number().int().min(0).optional().describe('Number of follow-ups you read on this exception')
+    }
+  },
+  async ({ exceptionId, decision, reason, by, seenFollowUps }) => {
+    const input = { decision, reason, by, ...(seenFollowUps !== undefined ? { seenFollowUps } : {}) }
+    // Validate against an agent-attributed copy first so a refused or repeated
+    // call leaves no journal entry, run or push behind.
+    const probe = dispositionFootingException({ ...session, activeRun: session.activeRun ?? 'probe' }, exceptionId, input)
+    if ('error' in probe) return fail(probe.error)
+    if (probe.unchanged) return text(`${exceptionId}: this proposal is already recorded. No change.`)
+    mutating('disposition_footing_exception', `Proposed ${decision} for footing exception ${exceptionId}; human decision required`, true)
+    const result = dispositionFootingException(session, exceptionId, input)
+    if ('error' in result) return fail(result.error)
+    session = result.session
+    const item = session.footingExceptions!.find((candidate) => candidate.id === exceptionId)!
+    if (!item.removedPage) focus(item.page)
+    const saved = item.proposals!.at(-1)!
+    return text(`${exceptionId}: ${decision} proposal saved by ${saved.by} at ${saved.at} (AI). The footing exception remains open until a human reviewer decides.`)
   }
 )
 

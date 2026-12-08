@@ -452,6 +452,18 @@ otherwise the finding dies in a chat log.
   human confirms it. Human-applied Reviewed/N/A resolves findings that existed
   when the status was applied; a later note or cross reopens the page, so a new
   agent finding cannot hide behind an older reviewer decision.
+- **`binder_disposition_footing_exception`** records an AI-attributed Resolve or
+  Waive *proposal* on one footing exception. Only a person can close a finding,
+  with Resolve or Waive, a required reason and initials, and a confirmation in
+  the Review center. The proposal leaves the finding open and marked "AI
+  proposal"; a decided finding is listed apart from the open ones in
+  `binder_review_queue`, `binder_tape_rows` and the exception count, and its
+  original variance, tape, source anchors and follow-ups are unchanged. Repeating
+  the identical call is a no-op; a stale (`seenFollowUps`), unknown or
+  conflicting call is refused. Decision notes are private: the generated cover,
+  send-out preview and internal workbook carry a count or only open findings.
+  A saved decision needs binder format 14, so older builds refuse the file
+  rather than drop the decision.
 
 Notes carry attribution like every other agent artifact, so the exported
 annotation reads `ABC (AI)`.

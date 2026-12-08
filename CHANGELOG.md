@@ -7,6 +7,12 @@ Versioning once a stable compatibility promise is published.
 
 ### Added
 
+- Added a per-finding Resolve or Waive decision for footing exceptions in the
+  Review center (confirmation, required reason and initials, retained time and
+  attribution). Open and decided findings are counted and read separately; the
+  original variance, tape, source anchors and follow-ups are preserved. MCP can
+  record only an AI-attributed proposal with `binder_disposition_footing_exception`.
+  Saved decisions use binder format 14, so older builds refuse the file.
 - Edit a copy's saved screen now offers **Continue editing this copy** after a text
   or image edit, next to **Done**. It starts a fresh selection from the exact saved
   output without a chooser. The app verifies the file's identity and digest when it

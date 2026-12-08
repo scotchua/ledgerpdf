@@ -23,6 +23,8 @@ export interface GrandTotalResult {
      * the tape moves or its current arithmetic later changes. Follow-ups do
      * not close a footing exception. Source pixels are not rechecked here. */
     openFindings: Array<{ id: string; pageId: string; detail: string }>
+    /** Findings a human resolved or waived. Listed apart from open ones, only when present. */
+    dispositionedFindings?: Array<{ id: string; pageId: string; detail: string; decision: 'resolved' | 'waived' }>
   }>
 }
 
@@ -161,6 +163,7 @@ export function grandTotal(session: BinderSession, tapeIds: string[]): GrandTota
   const usedSources = new Map<string, SourceBuckets>()
   const tapesById = new Map<string, Tape[]>()
   const findingsByTape = new Map<string, GrandTotalResult['rows'][number]['openFindings']>()
+  const dispositionedByTape = new Map<string, NonNullable<GrandTotalResult['rows'][number]['dispositionedFindings']>>()
   for (const tape of session.tapes ?? []) {
     const list = tapesById.get(tape.id) ?? []
     list.push(tape)
@@ -168,6 +171,12 @@ export function grandTotal(session: BinderSession, tapeIds: string[]): GrandTota
   }
   for (const finding of session.footingExceptions ?? []) {
     if (!finding.tapeId) continue
+    if (finding.disposition) {
+      const closed = dispositionedByTape.get(finding.tapeId) ?? []
+      closed.push({ id: finding.id, pageId: finding.page, detail: finding.detail, decision: finding.disposition.decision })
+      dispositionedByTape.set(finding.tapeId, closed)
+      continue
+    }
     const list = findingsByTape.get(finding.tapeId) ?? []
     list.push({ id: finding.id, pageId: finding.page, detail: finding.detail })
     findingsByTape.set(finding.tapeId, list)
@@ -208,7 +217,8 @@ export function grandTotal(session: BinderSession, tapeIds: string[]): GrandTota
     rows.push({ tapeId: id, pageId: tape.page, pageNumber: pageIndex + 1,
       pageLabel: formatBinderPageLabel(session, pageIndex),
       title: tape.title?.trim() || 'Calculator tape', cents, decimal: decimalFromCents(cents),
-      currentDifferenceCents, openFindings: findingsByTape.get(id) ?? [] })
+      currentDifferenceCents, openFindings: findingsByTape.get(id) ?? [],
+      ...(dispositionedByTape.has(id) ? { dispositionedFindings: dispositionedByTape.get(id) } : {}) })
   }
   if (sum > BigInt(Number.MAX_SAFE_INTEGER) || sum < -BigInt(Number.MAX_SAFE_INTEGER)) {
     throw new Error('Grand total exceeds the exact cent range.')
