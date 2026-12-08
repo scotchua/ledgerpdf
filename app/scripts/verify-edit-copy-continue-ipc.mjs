@@ -10,6 +10,7 @@ import { copyFile, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } fro
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { createRequire } from 'node:module'
+import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
 
 const require = createRequire(import.meta.url)
@@ -119,7 +120,7 @@ try {
   const sourceSha = await sha(source)
 
   const mainBundle = path.join(root, 'main.cjs')
-  await build({ entryPoints: [new URL('../src/main/edit-copy.ts', import.meta.url).pathname],
+  await build({ entryPoints: [fileURLToPath(new URL('../src/main/edit-copy.ts', import.meta.url))],
     bundle: true, platform: 'node', format: 'cjs', outfile: mainBundle,
     external: ['electron'], logLevel: 'silent' })
   const Module = require('node:module')
