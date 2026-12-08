@@ -15,7 +15,10 @@ import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
 
 const require = createRequire(import.meta.url)
-const root = realpathSync(await mkdtemp(path.join(tmpdir(), 'wpt-edit-original-')))
+// Deliberately not canonicalized: the ordinary (possibly aliased) temp root is the chosen
+// spelling, so the engine's native canonical path can differ from every path chosen below.
+const root = await mkdtemp(path.join(tmpdir(), 'wpt-edit-original-'))
+const native = (file) => realpathSync.native(file)
 const handlers = new Map()
 const sender = Object.assign(new EventEmitter(), { id: 1 })
 const event = { sender }
@@ -42,7 +45,8 @@ try {
     if (name === 'electron') return { ipcMain: { handle: (channel, fn) => handlers.set(channel, fn) } }
     return originalLoad.call(this, name, parent, isMain)
   }
-  const { registerEditCopyIpc } = require(mainBundle)
+  // The exact boundary the app uses, not a copy of it.
+  const { registerEditCopyIpc, authorizeNativeOriginal } = require(mainBundle)
   const { authorizeBinderFindSource } = require(findBundle)
   Module._load = originalLoad
 
@@ -73,6 +77,25 @@ try {
   const manual = path.join(folderA, 'Manual.pdf')
   await writeFile(manual, pdfBytes('M'))
 
+  // The shared grant check returns the grant's own (legacy) spelling. Where a symlink can be
+  // made, hand the boundary a different spelling of the same file, as a Windows short path
+  // would be, so the engine must still receive the native canonical path.
+  const nativeRoot = native(root)
+  const legacyLink = path.join(root, 'legacy-spelling')
+  let legacySpelling = false
+  try {
+    await symlink(nativeRoot, legacyLink, 'dir')
+    legacySpelling = true
+  } catch (error) {
+    if (!(process.platform === 'win32' && error && error.code === 'EPERM')) throw error
+    console.log('verify-edit-copy-original-ipc: legacy spelling case unavailable (symlink creation not permitted on this Windows account)')
+  }
+  const legacyOf = (file) => legacySpelling && file.startsWith(nativeRoot + path.sep)
+    ? path.join(legacyLink, file.slice(nativeRoot.length + 1)) : file
+  const authorize = (candidate) => legacyOf(authorizeBinderFindSource(candidate, {
+    allowedInputs, openedInputCanonical, agentSessionCanonical: new Map(), currentAgentRoots: []
+  }))
+
   registerEditCopyIpc({
     assertTrusted: () => {}, hiddenDevTest: true, defaultDir: async () => root,
     // A native dialog opens only when a test scripted the person's choice for it.
@@ -84,9 +107,7 @@ try {
       if (!scripted) throw Error('unexpected dialog')
       return scripted
     }, showSaveDialog: async () => { throw Error('unexpected dialog') } },
-    authorizeOriginal: (candidate) => authorizeBinderFindSource(candidate, {
-      allowedInputs, openedInputCanonical, agentSessionCanonical: new Map(), currentAgentRoots: []
-    }),
+    authorizeOriginal: authorize,
     isActiveWorkingCopy: (canonical) => workingCopies.has(canonical),
     runEngine: async (command) => {
       engineCalls.push(command)
@@ -136,7 +157,8 @@ try {
   await refuses(claim(fileB, 1, shaB), /not opened from your computer/, 'agent-only grant accepted')
   allowedInputs.delete(fileB)
   agentSessionCanonical.clear()
-  assert.equal(engineCalls.filter((c) => c.path === fileB).length, 0, 'engine read an ungranted original')
+  assert.equal(engineCalls.filter((c) => c.path === fileB || c.path === native(fileB)).length, 0,
+    'engine read an ungranted original')
   // The earlier manual selection survived every refusal.
   assert.equal((await call('targets', chosen.sourceId, 0)).targets[0].id, 'M-0')
 
@@ -145,13 +167,18 @@ try {
   grant(fileB)
   const second = await call('openOriginal', claim(fileB, 1, shaB))
   assert.equal(second.name, 'Statement.pdf')
-  assert.equal(second.folder, folderB)
+  assert.equal(second.folder, folderB, 'display folder must keep the chosen spelling')
   assert.equal(second.pageIndex, 1)
   assert.equal(second.pageCount, 3)
   assert.equal(second.sha256, shaB)
   const secondTargets = await call('targets', second.sourceId, second.pageIndex, second.sha256)
   assert.equal(secondTargets.targets[0].id, 'B-1', 'edited source is not the second same-named file at page two')
-  assert.equal(engineCalls.at(-1).path, fileB)
+  // The engine reads the native canonical path of the granted file, never the legacy grant spelling.
+  assert.equal(engineCalls.at(-1).path, native(fileB))
+  if (legacySpelling) {
+    assert.notEqual(legacyOf(native(fileB)), native(fileB), 'the legacy spelling did not differ')
+    assert.notEqual(engineCalls.at(-1).path, legacyOf(native(fileB)), 'engine received the legacy grant spelling')
+  }
   assert.equal(engineCalls.at(-1).pageIndex, 1)
   // The prior manual id is gone; a stale id cannot reach the new original.
   await assert.rejects(() => call('targets', chosen.sourceId, 0), /Select the saved PDF again/)
@@ -194,7 +221,7 @@ try {
   const working = path.join(folderA, 'binder-working.pdf')
   await writeFile(working, pdfBytes('A'))
   grant(working)
-  workingCopies.add(realpathSync(working))
+  workingCopies.add(native(working))
   await refuses(claim(working, 1, shaA), /binder’s own working PDF/)
   const stageDir = path.join(root, '.ledgerpdf-edit-copy-test')
   await mkdir(stageDir)
@@ -251,15 +278,20 @@ try {
   await writeFile(racing, pdfBytes('B'))
   grant(racing)
   const racingSha = sha(pdfBytes('B'))
+  // The engine is handed the native canonical path, which may be spelled unlike `racing`.
+  const racingNative = native(racing)
+  let replaced = 0
   engineHook = async (command) => {
-    if (command.path === racing) {
+    if (command.path === racingNative) {
       const replacement = path.join(folderB, 'Racing.new')
       await writeFile(replacement, pdfBytes('B'))
       await rename(replacement, racing)
+      ++replaced
     }
   }
   await refuses(claim(racing, 1, racingSha), /moved or was replaced/, 'late replacement accepted')
   engineHook = null
+  assert.equal(replaced, 1, 'the racing replacement never ran, so the late-replacement refusal proved nothing')
   // Selection from before the failure is untouched and usable.
   assert.equal((await call('targets', firstPage.sourceId, 0)).targets[0].id, 'B-0')
 
@@ -295,11 +327,11 @@ try {
   pick(fileB)
   const chosenB = await call('chooseOriginal', record(shaB, 1))
   assert.equal(chosenB.name, 'Statement.pdf')
-  assert.equal(chosenB.folder, folderB)
+  assert.equal(chosenB.folder, folderB, 'display folder must keep the chosen spelling')
   assert.equal(chosenB.sha256, shaB)
   assert.equal(chosenB.pageIndex, 1, 'recorded physical page two is index 1, not binder position')
   assert.equal(chosenB.pageCount, 3)
-  assert.equal(engineCalls.at(-1).path, fileB)
+  assert.equal(engineCalls.at(-1).path, native(fileB))
   assert.equal(engineCalls.at(-1).pageIndex, 1)
   assert.equal(engineCalls.at(-1).expectedSha256, shaB)
   assert.equal((await call('targets', chosenB.sourceId, chosenB.pageIndex, chosenB.sha256)).targets[0].id, 'B-1')
@@ -318,12 +350,14 @@ try {
   const lastPage = await call('chooseOriginal', record(shaB, 2))
   assert.equal(lastPage.pageIndex, 2)
   assert.equal(engineCalls.at(-1).pageIndex, 2)
+  assert.equal(engineCalls.at(-1).path, native(fileB))
   assert.equal((await call('targets', lastPage.sourceId, 2)).targets[0].id, 'B-2')
 
   // A path in the request is ignored: the renderer cannot nominate a file, and the dialog is used every time.
   pick(fileB)
   const ignoredPath = await call('chooseOriginal', { ...record(shaB, 1), path: fileA })
   assert.equal(ignoredPath.folder, folderB, 'a path in the request chose the file')
+  assert.equal(engineCalls.at(-1).path, native(fileB), 'a path in the request chose the file')
   pick(null)
   const beforeIgnored = engineCalls.length
   assert.equal(await call('chooseOriginal', { ...record(shaA, 1), path: fileA }), null)
@@ -342,7 +376,8 @@ try {
   await writeFile(edited, Buffer.concat([pdfBytes('B'), Buffer.from('%edited\n')]))
   await pickRefused(edited, record(shaB, 1), /not the original recorded for this page/, 'edited file accepted')
   // The rejected file is never used afterwards, and the earlier selection is untouched.
-  assert.equal(engineCalls.filter((c) => [lookalike, edited, manual].includes(c.path) && c.cmd === 'edit_copy_targets' &&
+  const rejected = [lookalike, edited, manual].flatMap((file) => [file, native(file)])
+  assert.equal(engineCalls.filter((c) => rejected.includes(c.path) && c.cmd === 'edit_copy_targets' &&
     c.expectedSha256 === shaB).length, 0)
   await stillSelected(ignoredPath, 'B-1', 1)
 
@@ -420,13 +455,45 @@ try {
   process.env.WPT_DEV_EDIT_COPY_SOURCE = manual
   assert.equal((await call('open')).name, 'Manual.pdf')
 
+  // The boundary itself, with differing legacy and native spellings (a Windows 8.3 short path
+  // against its long name). The grant check keeps deciding authorization; the result is native.
+  const shortPath = path.join(path.parse(fileB).root, 'LEGACY~1', 'STATEM~1.PDF')
+  const longPath = path.join(path.parse(fileB).root, 'Legacy Folder', 'Statement.pdf')
+  const otherPath = path.join(path.parse(fileB).root, 'Legacy Folder', 'Other.pdf')
+  const spelled = (file) => ({ [shortPath]: longPath, [longPath]: longPath, [otherPath]: otherPath })[file] ??
+    (() => { throw Error('ENOENT') })()
+  assert.equal(authorizeNativeOriginal(longPath, () => shortPath, spelled), longPath)
+  assert.equal(authorizeNativeOriginal(shortPath, () => shortPath, spelled), longPath)
+  // A denied grant stays denied, and a grant spelled for another file is refused.
+  assert.throws(() => authorizeNativeOriginal(longPath, () => { throw Error('refused') }, spelled), /refused/)
+  assert.throws(() => authorizeNativeOriginal(longPath, () => otherPath, spelled), /has changed/)
+  assert.throws(() => authorizeNativeOriginal(longPath, () => path.join(path.parse(fileB).root, 'Gone.pdf'), spelled), /ENOENT/)
+
+  // Wrong file at the real boundary: a grant that names a different file than the one chosen.
+  const wrongGrant = new Map()
+  Module._load = function (name, parent, isMain) {
+    if (name === 'electron') return { ipcMain: { handle: (channel, fn) => wrongGrant.set(channel, fn) } }
+    return originalLoad.call(this, name, parent, isMain)
+  }
+  delete require.cache[require.resolve(mainBundle)]
+  const wrong = require(mainBundle)
+  Module._load = originalLoad
+  const callsBeforeWrong = engineCalls.length
+  wrong.registerEditCopyIpc({ assertTrusted: () => {}, hiddenDevTest: true, defaultDir: async () => root,
+    dialog: { showOpenDialog: async () => { throw Error('unexpected dialog') }, showSaveDialog: async () => { throw Error('unexpected') } },
+    authorizeOriginal: () => native(fileA),
+    runEngine: async (command) => { engineCalls.push(command); throw Error('engine must not run') } })
+  await assert.rejects(() => wrongGrant.get('editCopy:openOriginal')(event, claim(fileB, 1, shaB)),
+    /not opened from your computer/, 'a grant for another file was accepted')
+  assert.equal(engineCalls.length, callsBeforeWrong, 'engine ran for a grant naming another file')
+
   // Without a main-process grant checker the action refuses but the chooser is unaffected.
   const bare = new Map()
   Module._load = function (name, parent, isMain) {
     if (name === 'electron') return { ipcMain: { handle: (channel, fn) => bare.set(channel, fn) } }
     return originalLoad.call(this, name, parent, isMain)
   }
-  delete require.cache[mainBundle]
+  delete require.cache[require.resolve(mainBundle)]
   const fresh = require(mainBundle)
   Module._load = originalLoad
   fresh.registerEditCopyIpc({ assertTrusted: () => {}, hiddenDevTest: true, defaultDir: async () => root,

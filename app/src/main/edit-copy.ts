@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { createReadStream } from 'node:fs'
+import { createReadStream, realpathSync } from 'node:fs'
 import { realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { ipcMain, type Dialog, type IpcMainInvokeEvent, type WebContents } from 'electron'
@@ -65,6 +65,26 @@ interface Dependencies {
 }
 
 const ORIGINAL_UNAVAILABLE = 'This binder page has no verified original PDF. Choose the PDF yourself.'
+
+/**
+ * The Edit a copy boundary for a binder page's original. `authorize` keeps its existing
+ * semantics (shared Binder Find check, grant spelling from the open-time realpath) and
+ * still decides whether this exact path may be used at all. Its result may be spelled
+ * differently from the native identity of the file (Windows 8.3 short names, an aliased
+ * temp folder). Once it has authorized the path, return the native canonical path of
+ * that same file, the spelling every native picked-file check uses, and refuse if the
+ * granted spelling names any other file. Both the first authorization and the regrant
+ * after the engine read go through here.
+ */
+export function authorizeNativeOriginal(
+  chosen: string, authorize: (path: string) => string,
+  native: (path: string) => string = realpathSync.native
+): string {
+  const granted = authorize(chosen)
+  const canonical = native(chosen)
+  if (native(granted) !== canonical) throw new Error('refused: opened source path has changed')
+  return canonical
+}
 
 function originalRequest(raw: unknown): EditCopyOriginalRequest {
   if (typeof raw !== 'object' || !raw) throw new Error(ORIGINAL_UNAVAILABLE)
@@ -349,7 +369,7 @@ export function registerEditCopyIpc({ assertTrusted, runEngine, dialog, defaultD
     if (!authorizeOriginal) throw refuse(ORIGINAL_UNAVAILABLE)
     const chosen = path.resolve(request.path)
     let canonical: string
-    try { canonical = authorizeOriginal(chosen) }
+    try { canonical = authorizeNativeOriginal(chosen, authorizeOriginal) }
     catch { throw refuse('This binder page’s original PDF was not opened from your computer in this session. Choose the PDF yourself.') }
     if (path.extname(chosen).toLowerCase() !== '.pdf' || path.extname(canonical).toLowerCase() !== '.pdf')
       throw refuse('This binder page does not come from a PDF. Choose the PDF yourself.')
@@ -374,7 +394,7 @@ export function registerEditCopyIpc({ assertTrusted, runEngine, dialog, defaultD
       throw refuse('The original PDF no longer matches the binder’s record. Choose the PDF yourself.')
     current()
     let regranted = false
-    try { regranted = authorizeOriginal(chosen) === canonical } catch { /* grant withdrawn or file moved */ }
+    try { regranted = authorizeNativeOriginal(chosen, authorizeOriginal) === canonical } catch { /* grant withdrawn or file moved */ }
     if (!regranted || !await stillPicked(picked))
       throw refuse('The original PDF moved or was replaced. Choose the PDF yourself.')
     current()
