@@ -27,6 +27,7 @@ import base64
 from collections import Counter
 import ctypes
 from datetime import datetime, timezone
+from decimal import Decimal
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -1486,12 +1487,51 @@ def _assert_no_annotation_over_target(source: bytes, index: int, bounds) -> None
                 raise ValueError("An annotation overlaps the selected or replacement text; edit refused.")
 
 
+_OPAQUE_NORMAL_KEYS = {"/BM", "/CA", "/ca"}
+
+
+def _is_exact_one(value) -> bool:
+    return (isinstance(value, (int, float, Decimal)) and not isinstance(value, bool)
+            and math.isfinite(value) and value == 1)
+
+
+def _is_opaque_normal_state(page_obj, operands) -> bool:
+    """True only when a gs names a resource that is exactly Normal blend at full opacity.
+
+    The decision rests on the resource dictionary's own keys, types and values.
+    Any other key (soft mask, line or font settings, overprint, AIS and so on),
+    a missing or unknown entry, or a nonopaque or non-Normal value is unsupported.
+    """
+    if len(operands) != 1 or not isinstance(operands[0], Name):
+        return False
+    resources = _effective_resources(page_obj)
+    if not isinstance(resources, Dictionary):
+        return False
+    states = resources.get(Name("/ExtGState"))
+    if not isinstance(states, Dictionary):
+        return False
+    state = states.get(str(operands[0]))
+    if not isinstance(state, Dictionary):
+        return False
+    keys = {str(key) for key in state.keys()}
+    if not _OPAQUE_NORMAL_KEYS <= keys or not keys <= _OPAQUE_NORMAL_KEYS | {"/Type"}:
+        return False
+    kind = state.get(Name("/Type"))
+    if kind is not None and kind != Name("/ExtGState"):
+        return False
+    blend = state.get(Name("/BM"))
+    return (isinstance(blend, Name) and blend == Name("/Normal")
+            and _is_exact_one(state.get(Name("/CA"))) and _is_exact_one(state.get(Name("/ca"))))
+
+
 def _assert_no_page_clipping(source: bytes, index: int) -> None:
     with pikepdf.open(BytesIO(source)) as pdf:
         try:
             operators = pikepdf.parse_content_stream(pdf.pages[index])
             for operands, operator in operators:
                 name = str(operator)
+                if name == "gs" and _is_opaque_normal_state(pdf.pages[index].obj, operands):
+                    continue
                 if name in ("W", "W*") or (name == "Tr" and int(operands[0]) in (4, 5, 6, 7)):
                     raise ValueError("Page clipping could change this text's appearance; edit refused.")
                 if name in ("BMC", "BDC", "DP", "MP"):

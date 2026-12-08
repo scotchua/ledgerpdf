@@ -368,6 +368,70 @@ def test_refuses_page_features_lost_by_replacing_an_object(tmp_path, prefix, err
                            "expectedSha256": listing["sha256"], "replacement": "8,275.00"})
 
 
+def _with_graphics_state(tmp_path: Path, state, *, resource: str = "GS7", operator: str = "GS7") -> Path:
+    base, source = tmp_path / "plain.pdf", tmp_path / "state.pdf"
+    _source(base)
+    with pikepdf.open(base) as pdf:
+        page = pdf.pages[0].obj
+        if state is not None:
+            page.Resources.ExtGState = Dictionary({f"/{resource}": state})
+        page.Contents = pdf.make_stream(f"/{operator} gs\n".encode() + page.Contents.read_bytes())
+        pdf.save(source)
+    return source
+
+
+def _preview_second_amount(source: Path) -> dict:
+    listing = edit_copy_targets({"path": str(source), "pageIndex": 0})
+    chosen = _amount_target(listing, "February")
+    return {"path": str(source), "pageIndex": 0, "targetId": chosen["id"],
+            "expectedSha256": listing["sha256"], "replacement": "8,275.00"}
+
+
+def test_same_page_continue_admits_opaque_normal_graphics_state_by_content(tmp_path):
+    # The state's name and origin are arbitrary; only its dictionary content is proven.
+    state = Dictionary(Type=Name.ExtGState, BM=Name.Normal, CA=1, ca=1.0)
+    source = _with_graphics_state(tmp_path, state, resource="Arbitrary", operator="Arbitrary")
+    spec = _preview_second_amount(source)
+    preview = edit_copy_preview(spec)
+    first = tmp_path / "first.pdf"
+    edit_copy_apply({**spec, "previewId": preview["previewId"], "output": str(first)})
+    # The next edit on the same page proceeds past the page's graphics state.
+    listing = edit_copy_targets({"path": str(first), "pageIndex": 0})
+    other = next(t for t in listing["targets"] if t["text"] == "8,175.00" and "January" in t["row"])
+    second = {"path": str(first), "pageIndex": 0, "targetId": other["id"],
+              "expectedSha256": listing["sha256"], "replacement": "8,375.00"}
+    final = tmp_path / "second.pdf"
+    again = edit_copy_preview(second)
+    edit_copy_apply({**second, "previewId": again["previewId"], "output": str(final)})
+    assert {"8,275.00", "8,375.00"} <= {t["text"] for t in
+                                        edit_copy_targets({"path": str(final), "pageIndex": 0})["targets"]}
+
+
+@pytest.mark.parametrize("name, state, kwargs", [
+    ("multiply", Dictionary(Type=Name.ExtGState, BM=Name.Multiply, CA=1, ca=1), {}),
+    ("unknown-blend", Dictionary(BM=Name.Bogus, CA=1, ca=1), {}),
+    ("blend-array", Dictionary(BM=Array([Name.Normal]), CA=1, ca=1), {}),
+    ("blend-string", Dictionary(BM=String("Normal"), CA=1, ca=1), {}),
+    ("blend-missing", Dictionary(CA=1, ca=1), {}),
+    ("fill-translucent", Dictionary(BM=Name.Normal, CA=1, ca=0.5), {}),
+    ("stroke-translucent", Dictionary(BM=Name.Normal, CA=0.99, ca=1), {}),
+    ("fill-missing", Dictionary(BM=Name.Normal, CA=1), {}),
+    ("stroke-missing", Dictionary(BM=Name.Normal, ca=1), {}),
+    ("opacity-wrong-type", Dictionary(BM=Name.Normal, CA=1, ca=Name.One), {}),
+    ("opacity-boolean", Dictionary(BM=Name.Normal, CA=True, ca=1), {}),
+    ("soft-mask", Dictionary(BM=Name.Normal, CA=1, ca=1, SMask=Name("/None")), {}),
+    ("extra-state", Dictionary(BM=Name.Normal, CA=1, ca=1, LW=3), {}),
+    ("wrong-type", Dictionary(Type=Name.Font, BM=Name.Normal, CA=1, ca=1), {}),
+    ("not-a-dictionary", Name.Normal, {}),
+    ("unknown-resource", Dictionary(BM=Name.Normal, CA=1, ca=1), {"operator": "Elsewhere"}),
+    ("no-resource-table", None, {}),
+])
+def test_same_page_graphics_state_other_than_opaque_normal_still_refuses(tmp_path, name, state, kwargs):
+    source = _with_graphics_state(tmp_path, state, **kwargs)
+    with pytest.raises(ValueError, match="graphics state"):
+        edit_copy_preview(_preview_second_amount(source))
+
+
 def test_expansion_into_reversed_annotation_rectangle_is_refused(tmp_path):
     base, covered = tmp_path / "plain.pdf", tmp_path / "edge.pdf"
     canvas = Canvas(str(base), pagesize=(500, 400), invariant=1)
