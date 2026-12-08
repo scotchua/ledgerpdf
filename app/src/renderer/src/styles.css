@@ -4933,6 +4933,7 @@ button.preflight-anyway.armed:hover:not(:disabled) {
 .edit-copy-head p, .edit-copy-detail > p, .edit-copy-foot { color: var(--muted); }
 .edit-copy-source { flex-wrap: wrap; }
 .edit-copy-source span { font-weight: 600; overflow-wrap: anywhere; }
+.edit-copy-original-note { margin: 0; color: var(--muted); overflow-wrap: anywhere; user-select: text; }
 .edit-copy-mode { display: flex; gap: 6px; border-bottom: 1px solid var(--border); padding-bottom: 10px; }
 .edit-copy-mode button[aria-pressed="true"] { border-color: var(--primary); background: var(--primary); color: white; }
 .edit-copy-image-replacement { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }

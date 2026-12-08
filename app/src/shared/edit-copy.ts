@@ -190,6 +190,38 @@ export interface EditCopyTargets {
   parentSha256?: string
 }
 
+/**
+ * A binder page's claim about its original PDF. Main treats every field as a
+ * claim to verify against its own input grants and the file's current bytes.
+ */
+export interface EditCopyOriginalRequest {
+  path: string
+  sha256: string
+  pageCount: number
+  /** 0-based physical page in the original PDF. */
+  sourceIndex: number
+}
+
+/**
+ * What a reopened binder page still records about its original PDF: the exact
+ * bytes (SHA-256) and the 0-based physical page. It carries no path. Only the
+ * person's native file choice can nominate a PDF to check against it.
+ */
+export interface EditCopyRecordedOrigin {
+  sha256: string
+  /** 0-based physical page in the original PDF. */
+  sourceIndex: number
+}
+
+export interface EditCopyOriginalSelection {
+  sourceId: string
+  name: string
+  folder: string
+  sha256: string
+  pageIndex: number
+  pageCount: number
+}
+
 export type EditCopyEdit = {
   expectedSha256: string
   pageIndex: number

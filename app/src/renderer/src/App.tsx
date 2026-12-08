@@ -9,6 +9,7 @@ import { exceptionRegister } from './exception-register'
 import { parseRegister, type ExceptionRegister } from '../../shared/exception-register'
 import { BinderFindPanel } from './components/BinderFindPanel'
 import { EditCopyWorkspace } from './components/EditCopyWorkspace'
+import { binderPageOriginal, reboundPageChoice } from './edit-copy-original'
 import { ComparePagesWorkspace } from './components/ComparePagesWorkspace'
 import { PdfAccessibilityWorkspace } from './components/PdfAccessibilityWorkspace'
 import { DocumentPropertiesWorkspace } from './components/DocumentPropertiesWorkspace'
@@ -4078,7 +4079,7 @@ export default function App(): React.JSX.Element {
               <p className="dz-sub">Check a saved PDF? <button className="link pdf-accessibility-empty-trigger" onClick={openAccessibility}>
                 Inspect accessibility signals…</button></p>
               <p className="dz-sub">Correct a saved PDF's title or language? <button className="link document-properties-empty-trigger"
-                onClick={openDocumentProperties}>Edit a copy…</button></p>
+                onClick={openDocumentProperties}>PDF title/language…</button></p>
               <p className="dz-sub">Have a saved PDF form? <button className="link form-copy-empty-trigger" onClick={openFormCopy}>
                 Fill a copy…</button></p>
               <p className="dz-sub">Working with saved PDF pages? <button className="link extract-pages-empty-trigger" onClick={() => openExtract('extract')}>
@@ -4601,7 +4602,9 @@ export default function App(): React.JSX.Element {
       {locateChoices && <LocateOriginalDialog sources={locateChoices}
         onChoose={(id) => { setLocateChoices(null); void locateOriginal(id) }}
         onClose={() => setLocateChoices(null)} />}
-      {editCopyOpen && <EditCopyWorkspace onClose={() => setEditCopyOpen(false)} />}
+      {editCopyOpen && <EditCopyWorkspace onClose={() => setEditCopyOpen(false)}
+        binderPage={binderPageOriginal(session, current?.id)}
+        reboundPage={reboundPageChoice(session, current?.id)} />}
       {formCopyOpen && <FormCopyWorkspace onClose={() => setFormCopyOpen(false)} />}
       {extractOpen && (extractMode === 'redact'
         ? <RedactionCopyWorkspace onClose={() => setExtractOpen(false)} />

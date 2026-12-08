@@ -956,12 +956,19 @@ function registerIpc(): void {
     if (pinned) console.log(`[dev] file dialogs default to ${pinned}`)
   }
 
-  registerEditCopyIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, defaultDir: defaultSaveDir, hiddenDevTest: isDev && backgroundTest })
-  registerExceptionWorkbookIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, defaultDir: defaultSaveDir, hiddenDevTest: isDev && backgroundTest })
-  registerFormCopyIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest })
   const isActiveWorkingCopy = (canonical: string): boolean => [...openWorkingCopies.values()].some(working => {
     try { return realpathSync.native(working) === canonical } catch { return false }
   })
+  registerEditCopyIpc({
+    assertTrusted: assertTrustedIpc, runEngine, dialog, defaultDir: defaultSaveDir, hiddenDevTest: isDev && backgroundTest,
+    // Person-opened inputs only. An agent-pushed source never feeds Edit a copy.
+    authorizeOriginal: (candidate) => authorizeBinderFindSource(candidate, {
+      allowedInputs, openedInputCanonical, agentSessionCanonical: new Map(), currentAgentRoots: []
+    }),
+    isActiveWorkingCopy
+  })
+  registerExceptionWorkbookIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, defaultDir: defaultSaveDir, hiddenDevTest: isDev && backgroundTest })
+  registerFormCopyIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest })
   registerExtractPagesIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest, isActiveWorkingCopy })
   registerPdfAccessibilityIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest, isActiveWorkingCopy })
   registerDocumentPropertiesIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest, isActiveWorkingCopy })

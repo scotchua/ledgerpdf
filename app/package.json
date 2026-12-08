@@ -77,6 +77,7 @@
     "verify:repagination": "esbuild scripts/verify-repagination.ts --bundle --platform=node --format=cjs --outfile=out/verify-repagination.cjs --log-level=warning && node out/verify-repagination.cjs",
     "verify:repagination-mcp": "npm run build:mcp && node scripts/verify-repagination-mcp.mjs",
     "verify:find-compare": "esbuild scripts/verify-find-tape-comparison.ts --bundle --platform=node --format=cjs --outfile=out/verify-find-tape-comparison.cjs --log-level=warning && node out/verify-find-tape-comparison.cjs",
+    "verify:edit-copy-original": "esbuild scripts/verify-edit-copy-original-model.ts --bundle --platform=node --format=cjs --outfile=out/verify-edit-copy-original-model.cjs --log-level=warning && node out/verify-edit-copy-original-model.cjs && node scripts/verify-edit-copy-original-ipc.mjs",
     "verify:binder-find": "esbuild scripts/verify-binder-find.ts --bundle --packages=external --platform=node --format=cjs --outfile=out/verify-binder-find.cjs --log-level=warning && npm run build:mcp && node out/verify-binder-find.cjs",
     "verify:recipient-preview": "esbuild scripts/verify-recipient-page-preview.mjs --bundle --packages=external --platform=node --format=esm --jsx=automatic --outfile=out/verify-recipient-page-preview.mjs --log-level=warning && node out/verify-recipient-page-preview.mjs",
     "verify:mcp-pagination":"npm run build:mcp && node scripts/verify-mcp-pagination.mjs",
