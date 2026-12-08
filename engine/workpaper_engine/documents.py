@@ -60,7 +60,8 @@ def is_doc(path: str | Path) -> bool:
 # Both formats reduce to the same short list of blocks, so there is one
 # renderer rather than one per input format.
 #   ("h", level, text) ("p", text) ("li", level, ordered, text)
-#   ("code", text) ("quote", text) ("rule",) ("table", rows)
+#   ("code", text) ("quote", text) ("rule",) ("table", rows, header_rows)
+# header_rows is how many leading rows repeat on continuation pages.
 
 
 # ------------------------------------------------------------ glyph safety
@@ -292,7 +293,8 @@ def _blocks_from_markdown(text: str) -> list[tuple]:
             table = []
         elif t.type == "table_close":
             if table:
-                blocks.append(("table", table))
+                # Markdown's header row is the labels row by definition.
+                blocks.append(("table", table, 1))
             table = None
         elif t.type == "tr_open":
             row = []
@@ -353,8 +355,39 @@ def _blocks_from_docx(path: str | Path) -> list[tuple]:
             table = Table(child, document)
             rows = [[_escape(cell.text) for cell in r.cells] for r in table.rows]
             if rows:
-                blocks.append(("table", rows))
+                blocks.append(("table", rows, _docx_header_rows(table)))
     return blocks
+
+
+#: ST_OnOff values that switch a property on. A bare element counts too.
+#: Anything else (false, 0, off, or an unrecognised value) leaves it off.
+_ON_VALUES = frozenset({"true", "1", "on"})
+
+
+def _row_is_header(row) -> bool:
+    """True only if the row explicitly carries w:trPr/w:tblHeader enabled."""
+    from docx.oxml.ns import qn
+
+    trpr = row._tr.trPr
+    if trpr is None:
+        return False
+    flag = trpr.find(qn("w:tblHeader"))
+    if flag is None:
+        return False
+    val = flag.get(qn("w:val"))
+    if val is None:
+        return True
+    return val.strip() in _ON_VALUES
+
+
+def _docx_header_rows(table) -> int:
+    """Count of contiguous leading rows explicitly marked as repeating headers."""
+    n = 0
+    for row in table.rows:
+        if not _row_is_header(row):
+            break
+        n += 1
+    return n
 
 
 def read_blocks(path: str | Path) -> list[tuple]:
@@ -370,7 +403,9 @@ def read_blocks(path: str | Path) -> list[tuple]:
 def _story(blocks: list[tuple], title: str):
     from reportlab.lib import colors
     from reportlab.lib.styles import ParagraphStyle
-    from reportlab.platypus import HRFlowable, Paragraph, Spacer, Table, TableStyle
+    from reportlab.platypus import (
+        CondPageBreak, HRFlowable, Paragraph, Spacer, Table, TableStyle,
+    )
 
     body = ParagraphStyle(
         "body", fontName="Times-Roman", fontSize=BODY, leading=LEAD, spaceAfter=7
@@ -395,6 +430,7 @@ def _story(blocks: list[tuple], title: str):
     if not (blocks and blocks[0][0] == "h" and int(blocks[0][1]) == 1):
         flow.extend([Paragraph(_escape(title), heads[1]), Spacer(1, 4)])
     counters: dict[int, int] = {}
+    prev_kind = None
     for block in blocks:
         kind = block[0]
         if kind == "h":
@@ -428,27 +464,64 @@ def _story(blocks: list[tuple], title: str):
             rows = block[1]
             cell = ParagraphStyle("cell", parent=body, fontSize=9.5, leading=12, spaceAfter=0)
             head = ParagraphStyle("cellh", parent=cell, fontName="Times-Bold")
-            data = [
-                [Paragraph(c, head if r == 0 else cell) for c in row]
-                for r, row in enumerate(rows)
-            ]
             usable = PAGE[0] - 2 * MARGIN
-            width = usable / max(1, max(len(r) for r in rows))
-            table = Table(data, colWidths=[width] * max(len(r) for r in rows), hAlign="LEFT")
-            table.setStyle(
-                TableStyle(
-                    [
-                        ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#d4d1ca")),
-                        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#f1efe9")),
-                        ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                        ("LEFTPADDING", (0, 0), (-1, -1), 5),
-                        ("RIGHTPADDING", (0, 0), (-1, -1), 5),
-                        ("TOPPADDING", (0, 0), (-1, -1), 3),
-                        ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
-                    ]
+            ncols = max(1, max(len(r) for r in rows))
+            width = usable / ncols
+
+            # Only explicitly marked leading rows repeat. The first row keeps its
+            # bold/background look on its original occurrence either way. Capped
+            # so at least one row is left to flow (an all-header table has
+            # nothing to continue).
+            repeat = int(block[2]) if len(block) > 2 else 1
+            repeat = max(0, min(repeat, len(rows) - 1))
+
+            def make(subset):
+                data = [
+                    [Paragraph(c, head if r == 0 else cell) for c in row]
+                    for r, row in enumerate(subset)
+                ]
+                t = Table(data, colWidths=[width] * ncols, hAlign="LEFT",
+                          repeatRows=min(repeat, max(0, len(subset) - 1)))
+                t.setStyle(
+                    TableStyle(
+                        [
+                            ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#d4d1ca")),
+                            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#f1efe9")),
+                            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                            ("LEFTPADDING", (0, 0), (-1, -1), 5),
+                            ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+                            ("TOPPADDING", (0, 0), (-1, -1), 3),
+                            ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+                        ]
+                    )
                 )
-            )
+                return t
+
+            table = make(rows)
+            # Reserve room for ONLY the heading, the column labels and the first
+            # data row, measured at the real frame width (page less margins and
+            # the frame's 6pt padding each side), wrapped cells included. The
+            # table itself is never kept whole, so it flows across pages with
+            # its labels repeated and earlier pages stay full of data.
+            avail = usable - 12
+            need = 4.0
+            # Repeated labels plus the first data row (for an unmarked table the
+            # first row is itself the first data row, so the lead is two rows as
+            # before).
+            _, lead_h = make(rows[: max(repeat + 1, 2)]).wrap(avail, 10**6)
+            need += lead_h
+            heading_at = None
+            if prev_kind == "h" and flow:
+                heading = flow[-1]
+                _, hh = heading.wrap(avail, 10**6)
+                need += hh + heading.style.spaceBefore + heading.style.spaceAfter
+                heading_at = len(flow) - 1
+            if heading_at is not None:
+                flow.insert(heading_at, CondPageBreak(need))
+            else:
+                flow.append(CondPageBreak(need))
             flow.extend([Spacer(1, 4), table, Spacer(1, 10)])
+        prev_kind = kind
     return flow
 
 
