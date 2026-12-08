@@ -62,9 +62,11 @@ export function originalDigitDetailsMatch(
  * the word's width. Lines without that evidence carry neither field.
  *
  * A fit-qualified line whose final word is wholly inside the run's last string may also carry
- * `lengthChange`: the word may gain letters at its end (only `letters`, each already embedded and
- * proven) or lose trailing letters, always keeping at least `minLength` letters and never more than
- * `maxLength`. `maxLength` is a ceiling; the preview re-measures the real space and may refuse sooner.
+ * `lengthChange`: the word may be respelled with a different number of letters. Every letter after the
+ * leading letters the old and new words share must be one of `letters` (each already embedded and
+ * proven), so the whole word may be replaced when no leading letter survives. The new word has at least
+ * `minLength` letters and never more than `maxLength`. `maxLength` is a ceiling; the preview re-measures
+ * the real space and may refuse sooner.
  * A preview or saved result carries `lengthChanged` (and `fitQualified`) only when the letter count
  * changed.
  */
@@ -121,8 +123,9 @@ function originalWordDetailsMatch(
 /**
  * True only when `replacement` is `text` with just letters of its final lowercase word changed to offered
  * letters: `letters` (same advance) or, on a fit-qualified line, `fitLetters` (different advance). With
- * `lengthChange`, the word may instead gain offered letters at its end or lose trailing letters (keeping
- * at least `minLength` and at most `maxLength` letters) with every other letter unchanged.
+ * `lengthChange`, the word may instead be respelled with a different number of offered letters (at least
+ * `minLength` and at most `maxLength`), with the text before the word unchanged. Leading letters it
+ * shares with the old word need no offer, and none has to be shared.
  */
 export function isFinalWordReplacement(
   text: string, letters: Readonly<Record<string, readonly string[]>> | undefined, replacement: string,
@@ -137,12 +140,15 @@ export function isFinalWordReplacement(
   if (before.length !== after.length) {
     if (lengthChange === undefined || !lengthChangeMatches(lengthChange)) return false
     if (before.slice(0, start).some((character, index) => character !== after[index])) return false
-    const word = before.slice(start).join('')
-    const next = after.slice(start).join('')
+    const word = before.slice(start)
+    const next = after.slice(start)
     if (next.length < lengthChange.minLength || next.length > lengthChange.maxLength ||
-        !/^[a-z]+$/.test(next)) return false
-    if (next.startsWith(word)) return Array.from(next.slice(word.length)).every(letter => lengthChange.letters.includes(letter))
-    return word.startsWith(next)
+        !next.every(letter => /^[a-z]$/.test(letter))) return false
+    // Leading letters both spellings share stay as they are; every other new letter must be an offered
+    // one. No leading letter has to survive: the whole word may be replaced.
+    let keep = 0
+    while (keep < word.length && keep < next.length && word[keep] === next[keep]) keep++
+    return next.slice(keep).every(letter => lengthChange.letters.includes(letter))
   }
   let changed = false
   for (let index = 0; index < before.length; index++) {

@@ -142,6 +142,7 @@ import {
   coverIsStale,
   statusDefs,
   statusOf,
+  statedPrintedFigureCents,
   tapeTotal,
   tapeRunningCents,
   tapeSize,
@@ -3378,7 +3379,7 @@ registerTool(
       tapeId: z.string().min(1).max(120).describe('Existing tp_* tape ID from binder_annotations'),
       pageId: z.string().min(1).max(120).describe('Page ID from binder_find'),
       hitId: z.string().regex(/^[a-f0-9]{64}$/).describe('Exact occurrence ID from binder_find'),
-      amount: z.string().trim().min(1).max(40).describe('Signed amount, e.g. 8,175.00 or (125.00)'),
+      amount: z.string().trim().min(1).max(40).describe('Signed amount as printed, e.g. 8,175.00, (125.00), ( 125.00 ) or 125.00-. A bare amount never matches a figure printed with a sign.'),
       context: z.string().trim().min(1).max(160).optional().describe('Unique printed row label when the amount repeats')
     }
   },
@@ -3390,7 +3391,7 @@ registerTool(
     const page = session.pages.find((item) => item.id === pageId)
     const src = page && session.sources.find((item) => item.id === page.source)
     if (!page || !src || src.kind !== 'pdf') return fail('Choose a native PDF page from this binder.')
-    const cents = printedFigureCents(amount)
+    const cents = statedPrintedFigureCents(amount)
     if (cents === null) {
       return fail('Enter one exact printed amount in whole cents, including its printed sign.')
     }
@@ -3817,7 +3818,8 @@ type ChosenOccurrence = { pageId: string; hitId: string; context?: string }
 
 async function footingSources(choices: ChosenOccurrence[], cents: number[]): Promise<TapeSource[]> {
   if (choices.length !== cents.length) throw new Error('Choose one source occurrence for each tape line.')
-  const pages = new Map<string, { raw: Word[]; painted: Word[] }>()
+  // The raw page is hashed once per page, not once per candidate.
+  const pages = new Map<string, { rawById: Map<string, Word[]>; painted: Word[] }>()
   const bound: TapeSource[] = []
   const used = new Set<string>()
   for (const [index, choice] of choices.entries()) {
@@ -3843,27 +3845,44 @@ async function footingSources(choices: ChosenOccurrence[], cents: number[]): Pro
       if (resolveAllowedPath(src.path, { mustExist: true, purpose: 'checking footing evidence' }) !== path) {
         throw new Error('The source approval changed during verification.')
       }
-      words = { raw: raw.words, painted: painted.words }
+      const rawById = new Map<string, Word[]>()
+      for (const w of raw.words) {
+        const id = occurrenceId(page, w)
+        const same = rawById.get(id)
+        if (same) same.push(w)
+        else rawById.set(id, [w])
+      }
+      words = { rawById, painted: painted.words }
       pages.set(page.id, words)
     }
     // IDs are intentionally unchanged from binder_find. If two overlaid text
     // objects have identical text and bounds, their public IDs collide; the
     // caller cannot distinguish them, so even one painted survivor is unsafe.
-    const rawMatches = words.raw.filter((w) => occurrenceId(page, w) === choice.hitId)
+    const rawMatches = words.rawById.get(choice.hitId) ?? []
     if (rawMatches.length !== 1) throw new Error('The source occurrence is ambiguous or changed. Run binder_find again.')
     const sameSignedCents = (value: number | null): boolean => value !== null && value === cents[index] &&
       Object.is(value, -0) === Object.is(cents[index], -0)
+    // A figure with separate, ink-verified sign tokens is one painted word that
+    // spans sign and amount. Its public occurrence is still the bare amount's,
+    // because that is the raw word binder_find reports.
+    const amountOf = (w: Word): Word => w.amount ? { ...w, t: w.amount.t, box: w.amount.box } : w
     const candidates = words.painted.filter((w) => sameSignedCents(printedFigureCents(w.t)))
-    const selected = candidates.filter((w) => occurrenceId(page, w) === choice.hitId)
-    if (selected.length !== 1 || rawMatches[0].t !== selected[0].t ||
-        rawMatches[0].box.some((edge, i) => edge !== selected[0].box[i]) ||
-        selected[0].rawOccurrenceCount !== 1) {
+    const selected = candidates.filter((w) => occurrenceId(page, amountOf(w)) === choice.hitId)
+    if (selected.length !== 1 || rawMatches[0].t !== amountOf(selected[0]).t ||
+        rawMatches[0].box.some((edge, i) => edge !== amountOf(selected[0]).box[i]) ||
+        selected[0].rawOccurrenceCount !== 1 ||
+        (selected[0].amount && !(cents[index] < 0 || Object.is(cents[index], -0)))) {
       throw new Error('A source occurrence changed, is invisible, or disagrees with the tape amount. Run binder_find again.')
     }
     if (candidates.length > 1) {
-      const required = choice.context?.trim().toLowerCase()
+      // Only the ink-validated row disambiguates. binder_find shows separated
+      // signs spaced ("( 60.00 )") while the validated row keeps them compact,
+      // so close the space around a sign on both sides before comparing.
+      const closeSigns = (value: string): string => value.toLowerCase().replace(/\s+/g, ' ').trim()
+        .replace(/\(\s+/g, '(').replace(/\s+\)/g, ')').replace(/(\d)\s+-(?=\s|$)/g, '$1-')
+      const required = choice.context ? closeSigns(choice.context) : ''
       const matchingRows = required ? candidates.filter((w) =>
-        (w.row || w.t).toLowerCase().includes(required)) : []
+        closeSigns(w.row || w.t).includes(required)) : []
       if (matchingRows.length !== 1 || matchingRows[0] !== selected[0]) {
         throw new Error('This amount repeats. Supply the selected occurrence’s unique row label in its context field.')
       }
@@ -3905,10 +3924,8 @@ async function pageText(page: TextPageRef, useOcr = false, validatedPdfWords = f
 
 function pageTextResult(page: TextPageRef, wire?: TextWirePage): PageTextResult {
   if (!wire) return { text: '', words: [], hasText: false, source: 'none' }
-  const turn = (w: Word): Word => {
-    if (!page.rotate) return w
-    const c = rotateVisual(w.nx, w.ny, page.rotate)
-    const [x0, y0, x1, y1] = w.box
+  const turnBox = (box: [number, number, number, number]): [number, number, number, number] => {
+    const [x0, y0, x1, y1] = box
     const corners = [
       rotateVisual(x0, y0, page.rotate),
       rotateVisual(x1, y0, page.rotate),
@@ -3917,13 +3934,19 @@ function pageTextResult(page: TextPageRef, wire?: TextWirePage): PageTextResult 
     ]
     const xs = corners.map((p) => p.nx)
     const ys = corners.map((p) => p.ny)
+    return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)].map((v) =>
+      Number(v.toFixed(5))
+    ) as [number, number, number, number]
+  }
+  const turn = (w: Word): Word => {
+    if (!page.rotate) return w
+    const c = rotateVisual(w.nx, w.ny, page.rotate)
     return {
       ...w,
       nx: Number(c.nx.toFixed(5)),
       ny: Number(c.ny.toFixed(5)),
-      box: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)].map((v) =>
-        Number(v.toFixed(5))
-      ) as [number, number, number, number]
+      box: turnBox(w.box),
+      ...(w.amount ? { amount: { t: w.amount.t, box: turnBox(w.amount.box) } } : {})
     }
   }
   return {

@@ -28,6 +28,7 @@ import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
 
 import io
+import re
 from bisect import bisect_left
 from collections import Counter
 from ctypes import byref, c_uint
@@ -177,12 +178,49 @@ def _page_words(text_page, geom, limit: int, *, painted_only: bool = False,
     return words, truncated
 
 
-def _ambiguous_split_figures(words: list[dict]) -> set[int]:
-    """Decline a numeric token with a nearby separate sign or number fragment.
+_AMOUNT = r"[£€$]?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]{1,2})?"
+_PLAIN_AMOUNT = re.compile(_AMOUNT)
+_AMOUNT_THEN_CLOSE = re.compile(_AMOUNT + r"\)")
+_OPEN_THEN_AMOUNT = re.compile(r"\(" + _AMOUNT)
+
+
+def _signed_text(text: str, left: dict | None, right: dict | None) -> str | None:
+    """The compact printed layout for a figure plus its separate sign tokens.
+
+    Only the picker grammar's own negative layouts qualify: (amount) and
+    amount-. Anything else, including a leading detached minus, a doubled sign,
+    credit/debit words or a mismatched parenthesis, returns None.
+    """
+    opening = left["t"].strip() if left else None
+    closing = right["t"].strip() if right else None
+    if opening == "(" and closing == ")":
+        return f"({text})" if _PLAIN_AMOUNT.fullmatch(text) else None
+    if opening == "(" and closing is None:
+        return f"({text}" if _AMOUNT_THEN_CLOSE.fullmatch(text) else None
+    if opening is None and closing == ")":
+        return f"{text})" if _OPEN_THEN_AMOUNT.fullmatch(text) else None
+    if opening is None and closing == "-":
+        return f"{text}-" if _PLAIN_AMOUNT.fullmatch(text) else None
+    return None
+
+
+def _figure_links(words: list[dict]) -> tuple[set[int], dict[int, tuple[str, list[dict]]]]:
+    """Decide which numeric tokens are whole figures, and which signs are theirs.
 
     Search every raw word, including nonpainting neighbors, in original PDF
     coordinates. Horizontal indexing and a per-word cap keep dense pages
     bounded; an overfull neighborhood is ineligible rather than guessed.
+
+    A separate sign is attached only when it is the nearest word on its side of
+    exactly one figure, within one and a half text heights, and forms a supported negative
+    layout: "(" before and/or ")" after, or a trailing "-". A sign claimed by
+    two figures, a leading detached minus, CR/DR or any other sign-like word,
+    a trailing minus with a word crowding its far side, and any sign-like word
+    near a figure that belongs to no figure are all declined. A sign beside a
+    different figure farther along the row is left to that figure.
+
+    Returns the ineligible figures and, for each accepted separated figure, its
+    compact signed text with the sign tokens that must also be proven as ink.
     """
     indexed = sorted(words, key=lambda word: word["_u"][0])
     lefts = [word["_u"][0] for word in indexed]
@@ -193,16 +231,20 @@ def _ambiguous_split_figures(words: list[dict]) -> set[int]:
         return any(char.isdigit() for char in token) and all(
             char.isdigit() or char in ",.$£€¥()+-−" for char in token)
 
-    for word in words:
-        if not any(char.isdigit() for char in word["t"]):
-            continue
+    figures = [word for word in words if any(char.isdigit() for char in word["t"])]
+    near: dict[int, list[tuple[dict, float, str]]] = {}
+    reach_of: dict[int, float] = {}
+    nearest: dict[tuple[int, str], tuple[dict, float]] = {}
+    for word in figures:
         x0, y0, x1, y1 = word["_u"]
         height = max(y1 - y0, 1)
         radius = max(32, height * 3)
+        reach_of[id(word)] = max(6.0, 1.5 * height)
         # Indexing by left edge alone misses a long prior token whose right
         # edge sits immediately beside this figure's first glyph.
         start = bisect_left(lefts, x0 - radius - widest)
         inspected = 0
+        neighbors: list[tuple[dict, float, str]] = []
         for index in range(start, len(indexed)):
             other = indexed[index]
             if other["_u"][0] > x1 + radius:
@@ -220,14 +262,108 @@ def _ambiguous_split_figures(words: list[dict]) -> set[int]:
             gap = max(ox0 - x1, x0 - ox1)
             if gap < 0:
                 continue
-            if _sign_word(other["t"]) and gap <= radius:
-                bad.add(id(word))
-                break
             if figure_fragment(word["t"]) and figure_fragment(other["t"]) and \
                     gap <= max(2, 1.5 * max(height, other_height)):
                 bad.add(id(word))
+            if gap <= radius:
+                neighbors.append((other, gap, "L" if ox1 <= x0 else "R"))
+        near[id(word)] = neighbors
+        for side in "LR":
+            ranked = sorted((gap, index) for index, (_, gap, where) in enumerate(neighbors) if where == side)
+            if ranked:
+                nearest[id(word), side] = (neighbors[ranked[0][1]][0], ranked[0][0])
+                if len(ranked) > 1 and ranked[1][0] - ranked[0][0] < 0.01:
+                    bad.add(id(word))  # two words equally beside it
+
+    # A sign token is "owned" by each figure it is the nearest word to, within
+    # reach, and in a position that sign could play for that figure.
+    owners: dict[int, set[int]] = {}
+    for word in figures:
+        for side in "LR":
+            found = nearest.get((id(word), side))
+            if not found or found[1] > reach_of[id(word)] or not _sign_word(found[0]["t"]):
+                continue
+            token = found[0]["t"].strip()
+            if (side == "L" and token == ")") or (side == "R" and token == "("):
+                continue  # the far partner of another figure's parentheses
+            owners.setdefault(id(found[0]), set()).add(id(word))
+
+    def crowded_beyond(sign: dict, reach: float) -> bool:
+        x0, y0, x1, y1 = sign["_u"]
+        height = max(y1 - y0, 1)
+        for index in range(bisect_left(lefts, x0), len(indexed)):
+            other = indexed[index]
+            if other["_u"][0] > x1 + reach:
                 break
-    return bad
+            if other is sign:
+                continue
+            ox0, oy0, ox1, oy1 = other["_u"]
+            if min(y1, oy1) - max(y0, oy0) < 0.4 * min(height, max(oy1 - oy0, 1)):
+                continue
+            if ox0 - x1 <= reach:
+                return True
+        return False
+
+    links: dict[int, tuple[str, list[dict]]] = {}
+    for word in figures:
+        if id(word) in bad:
+            continue
+        claims: dict[str, dict] = {}
+        declined = False
+        for other, _gap, side in near[id(word)]:
+            if not _sign_word(other["t"]):
+                continue
+            token = other["t"].strip()
+            sign_owners = owners.get(id(other), set())
+            if id(word) in sign_owners:
+                if len(sign_owners) > 1:
+                    declined = True
+                elif side == "L" and token == "(":
+                    claims["L"] = other
+                elif side == "R" and token in (")", "-"):
+                    claims["R"] = other
+                else:
+                    declined = True
+            elif not sign_owners:
+                declined = True  # a sign-like word that belongs to no figure
+            if declined:
+                break
+        if not declined and claims:
+            composed = _signed_text(word["t"], claims.get("L"), claims.get("R"))
+            right = claims.get("R")
+            if composed is None or (right is not None and right["t"].strip() == "-" and
+                                    crowded_beyond(right, reach_of[id(word)])):
+                declined = True
+            else:
+                links[id(word)] = (composed, [claims[side] for side in "LR" if side in claims])
+        if declined:
+            bad.add(id(word))
+    return bad, links
+
+
+def _signed_figure(word: dict, link: tuple[str, list[dict]], counts: Counter) -> dict:
+    """One word spanning only the printed sign tokens and the amount.
+
+    `t` is the compact layout of exactly those verified tokens. `amount` keeps
+    the bare amount's own text and box, which is what a plain search hit names.
+    """
+    text, signs = link
+    parts = [*signs, word]
+    box = [min(p["box"][0] for p in parts), min(p["box"][1] for p in parts),
+           max(p["box"][2] for p in parts), max(p["box"][3] for p in parts)]
+    user = [min(p["_u"][0] for p in parts), min(p["_u"][1] for p in parts),
+            max(p["_u"][2] for p in parts), max(p["_u"][3] for p in parts)]
+    figure = dict(word)
+    figure.update({
+        "t": text,
+        "nx": round((box[0] + box[2]) / 2, 5),
+        "ny": round((box[1] + box[3]) / 2, 5),
+        "box": box,
+        "_u": user,
+        "amount": {"t": word["t"], "box": list(word["box"])},
+        "rawOccurrenceCount": max(counts[p["t"], tuple(p["box"])] for p in parts),
+    })
+    return figure
 
 
 def _validated_words(page, words: list[dict]) -> list[dict]:
@@ -238,22 +374,33 @@ def _validated_words(page, words: list[dict]) -> list[dict]:
     mixed "345" (hidden 3, painted 45). Neither is a whole printed figure.
     Overlapping physical text objects are declined even if PDFium collapsed
     multiple native glyphs into one raw extraction occurrence.
+
+    A figure with separate, unambiguous parenthesis or trailing-minus tokens is
+    returned as one signed word, but only when those tokens are painted ink too.
     """
     mixed = [w for w in words if w["_mixed"] and any(c.isdigit() for c in w["t"])]
-    split = _ambiguous_split_figures(words)
+    declined, links = _figure_links(words)
     counts = Counter((w["t"], tuple(w["box"])) for w in words)
-    verified = numbers_with_ink(page, [w for w in words if w["_painted"]])
+    painted = {id(w) for w in words if w["_painted"]}
+    claimed = {id(sign) for _, signs in links.values() for sign in signs}
+    verified = numbers_with_ink(page, [w for w in words if w["_painted"] and id(w) not in declined],
+                                signs_vetted=True, sign_ids=claimed)
     kept = []
+    consumed: set[int] = set()
     for word in words:
         if not word["_painted"]:
             continue
         ux0, uy0, ux1, uy1 = word["_u"]
         height = max(uy1 - uy0, 1)
         touches_mixed = False
+        link = None
         if any(c.isdigit() for c in word["t"]):
-            if id(word) in split:
+            if id(word) in declined:
                 continue
             if id(word) not in verified:
+                continue
+            link = links.get(id(word))
+            if link and not all(id(sign) in painted and id(sign) in verified for sign in link[1]):
                 continue
             for other in mixed:
                 ox0, oy0, ox1, oy1 = other["_u"]
@@ -267,8 +414,11 @@ def _validated_words(page, words: list[dict]) -> list[dict]:
             word.pop("_mixed", None)
             word.pop("_glyphs", None)
             word["rawOccurrenceCount"] = counts[word["t"], tuple(word["box"])]
+            if link:
+                consumed.update(id(sign) for sign in link[1])
+                word = _signed_figure(word, link, counts)
             kept.append(word)
-    return kept
+    return [word for word in kept if id(word) not in consumed]
 
 
 def _lines_from_words(words: list[dict]) -> str:

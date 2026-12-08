@@ -1,4 +1,4 @@
-"""Synthetic native PDF proof that separated signs never become linkable amounts."""
+"""Synthetic native PDF proof of which separated signs become linkable amounts."""
 from __future__ import annotations
 
 import sys
@@ -26,7 +26,7 @@ def check(rotation: int) -> None:
         )
         for y, before, number, after in figures:
             if before:
-                pdf.drawString(25, y, before)
+                pdf.drawString(32 if before == "(" else 25, y, before)
             pdf.drawString(40, y, number)
             if after:
                 pdf.drawString(40 + pdf.stringWidth(number, "Helvetica", 14) + 5, y, after)
@@ -44,9 +44,12 @@ def check(rotation: int) -> None:
                       for text in ("1,234.00", "2,345.00", "3,456.00", "4,567.00")}
         assert all(count == 1 for count in raw_counts.values()), raw_counts
         retained = {word["t"] for word in checked if any(char.isdigit() for char in word["t"])}
-        assert retained == {"321.00", "654.00"}, (rotation, retained)
+        # Parentheses and a trailing minus that belong unambiguously to one amount
+        # make it one signed figure. A leading detached minus and CR stay refused,
+        # and a bare amount is never returned in place of a signed one.
+        assert retained == {"(1,234.00)", "2,345.00-", "321.00", "654.00"}, (rotation, retained)
 
 
 for turn in (0, 90):
     check(turn)
-print("PASS separated native signs: parentheses, trailing/leading minus, CR; clean columns retained")
+print("PASS separated native signs: parentheses and trailing minus signed; leading minus and CR refused; clean columns retained")

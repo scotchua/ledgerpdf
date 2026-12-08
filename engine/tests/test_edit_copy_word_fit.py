@@ -643,7 +643,8 @@ def test_new_codes_only_allows_a_width_change_that_the_line_offered():
 
 
 # ---------------------------------------------------------------------------------------------
-# Suffix-only length change of the final word (the lower "rate" gains a "d" or loses its "e").
+# Length change of the final word that keeps its leading letters (the lower "rate" gains a "d" or
+# loses its "e"). The whole-word cases, where no leading letter survives, follow further below.
 # Every reference below is a second Writer-style page built from scratch with the corrected word,
 # never derived from the code under test. Fonts are the repo's bundled LiberationSans files.
 # ---------------------------------------------------------------------------------------------
@@ -787,16 +788,243 @@ def test_a_length_change_by_several_letters_keeps_the_retained_letters_and_spaci
     assert ImageChops.difference(_render(short, 0), _render(reference.with_name("one.pdf"), 0)).getbbox() is None
 
 
+# ---------------------------------------------------------------------------------------------
+# Whole-word length change: no leading letter of the old word has to survive ("rate" becomes
+# "draft"). The reference is again a Writer-style page built from scratch with the corrected word.
+# ---------------------------------------------------------------------------------------------
+
+def _chars_text(chars: list) -> str:
+    return "".join(chr(code) for code, _ in chars)
+
+
+def _lower_run_start(chars: list) -> int:
+    """Index of the lower line's "Invoice " in a page's extracted characters (the second occurrence)."""
+    text = _chars_text(chars)
+    upper = text.find("Invoice ")
+    lower = text.find("Invoice ", upper + 1)
+    assert 0 <= upper < lower
+    return lower
+
+
+def _ink_right_edge(path: Path, scale: int) -> float:
+    """Right edge in points of the lower line's ink between x=100 and x=200 pt, measured from pixels."""
+    image = _render(path, 0, scale).convert("L")
+    band = image.crop((100 * scale, 140 * scale, 200 * scale, 170 * scale))
+    box = ImageChops.invert(band).getbbox()
+    assert box is not None
+    return 100 + box[2] / scale
+
+
+def test_the_whole_final_word_can_be_replaced_when_no_leading_letter_survives(tmp_path, monkeypatch):
+    source, output, restored = (tmp_path / name for name in ("source.pdf", "edited.pdf", "restored.pdf"))
+    reference = tmp_path / "reference.pdf"
+    replacement = "Invoice draft"
+    _fit_page(source)
+    _fit_page(reference, lower=replacement)
+    original = source.read_bytes()
+    codes = _regular_codes(source)
+    # Every letter of the new word is a glyph the source's own font already embeds.
+    assert all(letter in codes for letter in "draft") and "k" not in codes
+
+    listing = _list(source)
+    upper, lower = _phrase(listing, "Invoice rate")
+    for target in (upper, lower):
+        limits = target["lengthChange"]
+        assert target["fitQualified"] is True and set("draft") <= set(limits["letters"])
+        assert limits["minLength"] == 1 and 5 <= limits["maxLength"] <= edit_copy_word.MAX_WORD
+
+    # Spy on the per-letter ink proof: the original proves every letter it removes, the saved page
+    # proves every letter it inserted (all five, since none is retained).
+    proofs = []
+    real_ink = edit_copy_word._verify_ink
+
+    def spy(*args, **kwargs):
+        proofs.append((args[8], list(args[9])))
+        return real_ink(*args, **kwargs)
+
+    monkeypatch.setattr(edit_copy_word, "_verify_ink", spy)
+    spec = _spec(source, listing, lower, replacement)
+    preview = edit_copy_preview(spec)
+    monkeypatch.undo()
+    assert proofs == [("original", [0, 1, 2, 3]), ("edited", [0, 1, 2, 3, 4])]
+    assert preview["before"] == "Invoice rate" and preview["after"] == replacement
+    assert preview["lengthChanged"] is True and preview["fitQualified"] is True
+    assert "lengthChange" not in preview and preview["beforeImage"] != preview["afterImage"]
+
+    applied = edit_copy_apply({**spec, "previewId": preview["previewId"], "output": str(output),
+                               "actor": "agent"})
+    assert applied["previewId"] == preview["previewId"] and applied["lengthChanged"] is True
+    assert applied["outputSha256"] == sha256(output.read_bytes()).hexdigest()
+    assert source.read_bytes() == original
+
+    # One drawing instruction differs, and only by the bytes of its last string's word. The "I" string,
+    # the prefix adjustment of 2 and the bytes of "nvoice " are exactly as they were.
+    before_ops, after_ops = _instructions(source), _instructions(output)
+    differing = [i for i, (a, b) in enumerate(zip(before_ops, after_ops)) if a != b]
+    assert len(before_ops) == len(after_ops) and len(differing) == 1
+    old, new = _items(source, differing[0]), _items(output, differing[0])
+    assert [kind for kind, _ in old] == [kind for kind, _ in new] == ["s", "n", "s"]
+    assert [v for k, v in old if k == "n"] == [v for k, v in new if k == "n"] == [float(PREFIX_ADJUSTMENT)]
+    assert old[0] == new[0] and old[2][1][:7] == new[2][1][:7] == bytes(codes[c] for c in "nvoice ")
+    assert old[2][1][7:] == bytes(codes[c] for c in "rate")
+    assert new[2][1][7:] == bytes(codes[c] for c in "draft")
+    assert _font_digests(output) == _font_digests(source)
+
+    # Pixel for pixel the page Writer itself writes for the corrected line, at 144 and 216 dpi in
+    # PDFium and, where it is installed, Poppler. The other page and every control are untouched.
+    for scale in DPI_SCALES:
+        assert ImageChops.difference(_render(output, 0, scale), _render(reference, 0, scale)).getbbox() is None
+        assert ImageChops.difference(_render(output, 1, scale), _render(source, 1, scale)).getbbox() is None
+    after_page, before_page = _render(output, 0), _render(source, 0)
+    delta = ImageChops.difference(after_page, before_page).getbbox()
+    assert delta is not None
+    assert (delta[0] >= LOWER_WORD[0] and delta[2] <= LOWER_WORD[2] and
+            delta[1] >= LOWER_WORD[1] and delta[3] <= LOWER_WORD[3])
+    for box in (LOWER_NEIGHBOR, UPPER_LINE):
+        assert ImageChops.difference(_crop(after_page, box), _crop(before_page, box)).getbbox() is None
+        assert ImageChops.invert(_crop(before_page, box)).getbbox() is not None
+    # The prefix "Invoice " of the lower line is pixel-identical on its own.
+    prefix = (2 * 56, 280, 2 * 111, 335)
+    assert ImageChops.difference(_crop(after_page, prefix), _crop(before_page, prefix)).getbbox() is None
+    assert ImageChops.invert(_crop(before_page, prefix)).getbbox() is not None
+    # The new word's ink ends at 143.76 pt, measured from rendered pixels and not from the engine.
+    assert abs(_ink_right_edge(output, 4) - 143.76) < .5
+    assert _ink_right_edge(source, 4) < 139.6
+    if shutil.which("pdftoppm"):
+        for dpi in (144, 216):
+            assert ImageChops.difference(_poppler(output, 1, tmp_path / f"po{dpi}", dpi),
+                                         _poppler(reference, 1, tmp_path / f"pr{dpi}", dpi)).getbbox() is None
+
+    # Extraction: the same characters at the same origins as Writer's own page, one index further for
+    # everything after the run, and each new letter at the origin its own advance predicts.
+    edited_chars = edit_copy_word._page_chars(output.read_bytes(), 0)
+    reference_chars = edit_copy_word._page_chars(reference.read_bytes(), 0)
+    source_chars = edit_copy_word._page_chars(original, 0)
+    assert len(edited_chars) == len(reference_chars) == len(source_chars) + 1
+    assert _same_chars(edited_chars, reference_chars)
+    run = _lower_run_start(source_chars)
+    assert _lower_run_start(edited_chars) == run
+    word_at = run + 8
+    assert _chars_text(source_chars[run:word_at + 4]) == "Invoice rate"
+    assert _chars_text(edited_chars[run:word_at + 5]) == replacement
+    assert _same_chars(edited_chars[:word_at], source_chars[:word_at])
+    assert _same_chars(edited_chars[word_at + 5:], source_chars[word_at + 4:])
+    assert len(edited_chars[word_at + 5:]) >= AFTER_RUN
+    x = 56.8 + (WIDTHS["I"] - PREFIX_ADJUSTMENT + sum(WIDTHS[c] for c in "nvoice ")) * .016
+    for number, letter in enumerate("draft"):
+        code, origin = edited_chars[word_at + number]
+        assert code == ord(letter) and origin is not None
+        assert abs(origin[0] - x) < .01 and abs(origin[1] - LOWER_Y) < .01
+        x += WIDTHS[letter] * .016
+
+    # Occurrence: the lower line changed, the upper one did not.
+    placed = _placement(output)
+    assert len(placed.get(replacement, [])) == 1 and len(placed.get("Invoice rate", [])) == 1
+    assert abs(placed["Invoice rate"][0] - upper["rect"][1]) < 2e-3
+    assert abs(placed[replacement][0] - lower["rect"][1]) < 2e-3
+
+    # The saved run is discoverable and editable again, on the same terms.
+    again = _list(output)
+    drafted = _phrase(again, replacement)
+    assert len(drafted) == 1 and drafted[0]["fitQualified"] is True and "lengthChange" in drafted[0]
+    assert edit_copy_preview(_spec(output, again, drafted[0], "Invoice rate"))["lengthChanged"] is True
+
+    with pikepdf.open(output) as pdf:
+        record = read_edit_provenance(pdf)
+        assert record["before"] == "Invoice rate" and record["after"] == replacement
+        assert record["targetId"] == lower["id"] and record["parentSha256"] == listing["sha256"]
+    result = restore_edit_copy({"path": str(output), "expectedSha256": applied["outputSha256"],
+                                "originalPath": str(source), "output": str(restored)})
+    assert restored.read_bytes() == original and result["outputSha256"] == listing["sha256"]
+
+
+@pytest.mark.parametrize("replacement, change", [
+    ("Invoice ate", -1), ("Invoice dat", -1), ("Invoice at", -2), ("Invoice fired", 1), ("Invoice d", -3)])
+def test_other_whole_word_length_changes_match_writers_own_corrected_line(tmp_path, replacement, change):
+    source, output, reference = (tmp_path / name for name in ("source.pdf", "edited.pdf", "reference.pdf"))
+    _fit_page(source)
+    _fit_page(reference, lower=replacement)
+    original = source.read_bytes()
+    listing = _list(source)
+    upper, lower = _phrase(listing, "Invoice rate")
+    spec = _spec(source, listing, lower, replacement)
+    preview = edit_copy_preview(spec)
+    assert preview["lengthChanged"] is True and preview["after"] == replacement
+    edit_copy_apply({**spec, "previewId": preview["previewId"], "output": str(output)})
+    assert source.read_bytes() == original
+    for scale in DPI_SCALES:
+        assert ImageChops.difference(_render(output, 0, scale), _render(reference, 0, scale)).getbbox() is None
+        assert ImageChops.difference(_render(output, 1, scale), _render(source, 1, scale)).getbbox() is None
+    after_page, before_page = _render(output, 0), _render(source, 0)
+    for box in (LOWER_NEIGHBOR, UPPER_LINE):
+        assert ImageChops.difference(_crop(after_page, box), _crop(before_page, box)).getbbox() is None
+    edited_chars = edit_copy_word._page_chars(output.read_bytes(), 0)
+    reference_chars = edit_copy_word._page_chars(reference.read_bytes(), 0)
+    source_chars = edit_copy_word._page_chars(original, 0)
+    assert len(edited_chars) == len(reference_chars) == len(source_chars) + change
+    assert _same_chars(edited_chars, reference_chars)
+    word_at = _lower_run_start(source_chars) + 8
+    new_word = replacement[8:]
+    assert _same_chars(edited_chars[:word_at], source_chars[:word_at])
+    assert _same_chars(edited_chars[word_at + len(new_word):], source_chars[word_at + 4:])
+    assert _chars_text(edited_chars[word_at:word_at + len(new_word)]) == new_word
+    placed = _placement(output)
+    assert len(placed.get(replacement, [])) == 1 and len(placed.get("Invoice rate", [])) == 1
+
+
+@pytest.mark.parametrize("name, options", [
+    ("alone", {"neighbor": False}), ("close", {"neighbor_x": 142.0}),
+    ("spacing-inside-the-word", {"word_gap": 15}), ("spacing-after-the-word", {"tail_gap": 5})])
+def test_the_whole_word_option_stays_off_for_unqualified_lines(tmp_path, name, options):
+    source = tmp_path / f"{name}.pdf"
+    _fit_page(source, **options)
+    listing = _list(source)
+    lower = _phrase(listing, "Invoice rate")[1]
+    assert "lengthChange" not in lower
+    for wrong in ("Invoice draft", "Invoice ate", "Invoice dat"):
+        with pytest.raises(ValueError, match="same number of letters"):
+            edit_copy_preview(_spec(source, listing, lower, wrong))
+        with pytest.raises(ValueError, match="same number of letters"):
+            edit_copy_apply({**_spec(source, listing, lower, wrong), "previewId": "0" * 64,
+                             "output": str(tmp_path / "never.pdf")})
+    assert not (tmp_path / "never.pdf").exists()
+
+
+def test_a_whole_word_needs_every_letter_proven_and_the_old_word_proven_too(tmp_path):
+    swapped = tmp_path / "swapped.pdf"
+    # The code that draws a d is labeled f and the code that draws an f is labeled d, so neither is proven.
+    _fit_page(swapped, mutate=_swap_labels("d", "f"))
+    listing = _list(swapped)
+    lower = _phrase(listing, "Invoice rate")[1]
+    assert not {"d", "f"} & set(lower["lengthChange"]["letters"])
+    for wrong in ("Invoice draft", "Invoice dat", "Invoice fired"):
+        with pytest.raises(ValueError, match="no verified"):
+            edit_copy_preview(_spec(swapped, listing, lower, wrong))
+    # Letters that are proven still make a whole-word change on this very page.
+    assert edit_copy_preview(_spec(swapped, listing, lower, "Invoice ate"))["lengthChanged"] is True
+    # A word whose own letters are not proven offers no length change at all. The swapped labels make
+    # the page's text read "Invoice tare" there, and the unproven r and t cannot be taken out.
+    broken = tmp_path / "broken.pdf"
+    _fit_page(broken, mutate=_swap_labels("r", "t"))
+    listing = _list(broken)
+    runs = [t for t in _word_targets(listing) if t["text"].startswith("Invoice ")]
+    assert runs and all("lengthChange" not in target for target in runs)
+
+
 @pytest.mark.parametrize("replacement, message", [
-    ("Invoice dat", "final lowercase word"),
-    ("Invoice ate", "final lowercase word"),
-    ("Invoice rax", "final lowercase word"),
+    ("Invoice rax", "no verified"),
+    ("Invoice xate", "no verified"),
+    ("Invoice drakt", "no verified"),
     ("Invoice", "final lowercase word"),
+    ("Invoice ", "Replacement must be 1.160 printable BMP characters on one line"),
+    ("Invoice draFt", "final lowercase word"),
     ("Invoice rateD", "final lowercase word"),
     ("Invoice rated!", "final lowercase word"),
     ("Invoicf rated", "final lowercase word"),
     ("Invoice rate" + "i" * 29, "at most 32"),
     ("Invoice rate" + "o" * 12, "too small"),
+    ("Invoice " + "o" * 16, "too small"),
+    ("Invoice " + "i" * 33, "at most 32"),
     ("Invoice ratek", "no verified"),
 ])
 def test_length_requests_that_are_not_proven_are_refused(tmp_path, replacement, message):
@@ -826,6 +1054,9 @@ def test_an_object_where_a_longer_word_would_sweep_refuses_the_length_change(tmp
     assert lower["lengthChange"]["letters"]
     with pytest.raises(ValueError, match="lies where"):
         edit_copy_preview(_spec(source, listing, lower, "Invoice rated"))
+    # The same holds when no leading letter survives: the replaced word sweeps out to the object too.
+    with pytest.raises(ValueError, match="lies where"):
+        edit_copy_preview(_spec(source, listing, lower, "Invoice draft"))
     assert "fitQualified" not in edit_copy_preview(_spec(source, listing, lower, "Invoice rete"))
 
 
@@ -835,11 +1066,17 @@ def test_a_neighbor_too_close_for_a_longer_word_still_allows_the_shorter_one(tmp
     _fit_page(source, neighbor_x=147.0)
     listing = _list(source)
     lower = _phrase(listing, "Invoice rate")[1]
-    assert lower["lengthChange"]["maxLength"] == 4
-    with pytest.raises(ValueError, match="too small"):
-        edit_copy_preview(_spec(source, listing, lower, "Invoice rated"))
+    # The word may now be replaced whole, so the ceiling counts from where it starts (111.9 pt): at
+    # most eight of the narrowest letter, i, keep 6 pt clear of the neighbor at 147.
+    assert lower["lengthChange"]["maxLength"] == 8
+    for too_long in ("Invoice rated", "Invoice draft"):
+        with pytest.raises(ValueError, match="too small"):
+            edit_copy_preview(_spec(source, listing, lower, too_long))
     shorter = edit_copy_preview(_spec(source, listing, lower, "Invoice rat"))
     assert shorter["after"] == "Invoice rat" and shorter["lengthChanged"] is True
+    # A different, shorter word that shares no leading letter fits in the same room.
+    other = edit_copy_preview(_spec(source, listing, lower, "Invoice dat"))
+    assert other["after"] == "Invoice dat" and other["lengthChanged"] is True
 
 
 @pytest.mark.parametrize("name, options", [("alone", {"neighbor": False}), ("close", {"neighbor_x": 142.0})])
@@ -851,7 +1088,7 @@ def test_lines_without_fit_evidence_offer_no_length_change(tmp_path, name, optio
     assert len(targets) == 2
     assert all("lengthChange" not in target and "fitQualified" not in target for target in targets)
     spec = _spec(source, listing, targets[1])
-    for wrong in ("Invoice rated", "Invoice rat"):
+    for wrong in ("Invoice rated", "Invoice rat", "Invoice draft", "Invoice ate"):
         with pytest.raises(ValueError, match="same number of letters"):
             edit_copy_preview({**spec, "replacement": wrong})
     assert edit_copy_preview({**spec, "replacement": "Invoice rete"})["after"] == "Invoice rete"
@@ -869,7 +1106,7 @@ def test_runs_with_spacing_inside_or_after_the_word_offer_no_length_change(tmp_p
     assert len(targets) == 2
     assert all("lengthChange" not in target for target in targets)
     lower = targets[1]
-    for wrong in ("Invoice rated", "Invoice rat"):
+    for wrong in ("Invoice rated", "Invoice rat", "Invoice draft", "Invoice ate"):
         with pytest.raises(ValueError, match="same number of letters"):
             edit_copy_preview(_spec(source, listing, lower, wrong))
 
@@ -883,10 +1120,13 @@ def test_length_preview_token_binds_occurrence_replacement_and_path(tmp_path, mo
     shorter = edit_copy_preview(_spec(source, listing, lower, "Invoice rat"))
     wider = edit_copy_preview(_spec(source, listing, lower, "Invoice date"))
     upper_longer = edit_copy_preview(_spec(source, listing, upper, "Invoice rated"))
-    assert len({longer["previewId"], shorter["previewId"], wider["previewId"], upper_longer["previewId"]}) == 4
+    whole = edit_copy_preview(_spec(source, listing, lower, "Invoice draft"))
+    upper_whole = edit_copy_preview(_spec(source, listing, upper, "Invoice draft"))
+    assert len({longer["previewId"], shorter["previewId"], wider["previewId"], upper_longer["previewId"],
+                whole["previewId"], upper_whole["previewId"]}) == 6
     spec = _spec(source, listing, lower, "Invoice rated")
     for wrong in ({**spec, "replacement": "Invoice rat"}, {**spec, "replacement": "Invoice date"},
-                  {**_spec(source, listing, upper, "Invoice rated")}):
+                  {**spec, "replacement": "Invoice draft"}, {**_spec(source, listing, upper, "Invoice rated")}):
         with pytest.raises(ValueError, match="preview changed"):
             edit_copy_apply({**wrong, "previewId": longer["previewId"], "output": str(tmp_path / "wrong.pdf")})
     assert not (tmp_path / "wrong.pdf").exists()
@@ -914,6 +1154,16 @@ def test_length_preview_token_binds_occurrence_replacement_and_path(tmp_path, mo
     with pytest.raises(ValueError, match="source changed"):
         edit_copy_apply({**spec, "previewId": longer["previewId"], "output": str(tmp_path / "stale.pdf")})
     assert not (tmp_path / "stale.pdf").exists()
+    # The replaced-whole-word preview is stale on the same terms: the source no longer has its word.
+    _fit_page(source)
+    stale_listing = _list(source)
+    stale_lower = _phrase(stale_listing, "Invoice rate")[1]
+    stale_spec = _spec(source, stale_listing, stale_lower, "Invoice draft")
+    stale_preview = edit_copy_preview(stale_spec)["previewId"]
+    _fit_page(source, lower="Invoice rote")
+    with pytest.raises(ValueError, match="source changed"):
+        edit_copy_apply({**stale_spec, "previewId": stale_preview, "output": str(tmp_path / "stale2.pdf")})
+    assert not (tmp_path / "stale2.pdf").exists()
 
 
 def _resizable(**options) -> dict:
@@ -930,8 +1180,18 @@ def _resizable(**options) -> dict:
     return detail
 
 
-def test_resize_plans_only_suffix_changes_of_a_line_that_offered_them():
+def test_resize_plans_a_length_change_of_a_line_that_offered_it():
     detail = _resizable()
+    # No leading letter has to survive: the whole word is taken out and the new one put in.
+    whole = edit_copy_word._resize(detail, "Invoice rate", "Invoice draft")
+    assert whole["keep"] == 0 and whole["tail"] == [ord(char) for char in "draft"]
+    assert whole["word_codes"] == whole["tail"] and whole["shape"] == (b"I", 2.0, b"nvoice draft")
+    # Letters both spellings share from the start are kept, wherever the rest differs.
+    assert edit_copy_word._resize(detail, "Invoice rate", "Invoice ratifd")["keep"] == 3
+    assert edit_copy_word._resize(detail, "Invoice rate", "Invoice ate")["keep"] == 0
+    shifted = edit_copy_word._resize(detail, "Invoice rate", "Invoice dat")
+    assert shifted["keep"] == 0 and shifted["shape"] == (b"I", 2.0, b"nvoice dat")
+    assert edit_copy_word._resize(detail, "Invoice rate", "Invoice rd")["keep"] == 1
     longer = edit_copy_word._resize(detail, "Invoice rate", "Invoice rated")
     assert longer["keep"] == 4 and longer["tail"] == [ord("d")]
     assert longer["word_codes"] == [ord(char) for char in "rated"]
@@ -941,9 +1201,16 @@ def test_resize_plans_only_suffix_changes_of_a_line_that_offered_them():
     several = edit_copy_word._resize(detail, "Invoice rate", "Invoice rateid")
     assert several["tail"] == [ord("i"), ord("d")] and several["shape"][-1] == b"nvoice rateid"
     assert edit_copy_word._resize(detail, "Invoice rate", "Invoice r")["word_codes"] == [ord("r")]
-    for wrong in ("Invoice dat", "Invoice ate", "Invoice", "Invoice rateD", "Invoicf rated", "Invoice ra5"):
+    for wrong in ("Invoice", "Invoice rateD", "Invoicf rated", "Invoice ra5", "Invoice ", "Invoice draFt"):
         with pytest.raises(ValueError, match="final lowercase word"):
             edit_copy_word._resize(detail, "Invoice rate", wrong)
+    # A letter the font lacks is refused wherever it sits in the new word, even with no letter kept.
+    for wrong in ("Invoice rax", "Invoice xrate", "Invoice drakt"):
+        with pytest.raises(ValueError, match="no verified"):
+            edit_copy_word._resize({**detail, "length": {**detail["length"],
+                                                         "letters": [c for c in detail["length"]["letters"]
+                                                                     if c not in "xk"]}},
+                                   "Invoice rate", wrong)
     with pytest.raises(ValueError, match="at most 32"):
         edit_copy_word._resize(detail, "Invoice rate", "Invoice " + "a" * 33)
     # A letter the line did not offer (or one the font lacks) is never added.
@@ -975,6 +1242,18 @@ def test_resized_motion_predicts_the_tail_and_proves_the_room():
     assert len(cut["new_origins"]) == 11 and cut["new_end"] == pytest.approx(end - 8.896)
     assert set(cut["old_extents"]) == {"word", 3} and set(cut["new_extents"]) == {"word"}
     assert cut["rect_shift"] < -7 and cut["new_extents"]["word"][2] < grown["old_extents"]["word"][2]
+    # The whole word replaced: nothing of it is retained, the prefix keeps every origin, and each
+    # removed and each inserted letter carries its own predicted extent.
+    whole = edit_copy_word._resize(detail, "Invoice rate", "Invoice draft")
+    swapped = edit_copy_word._motion(detail, {}, PAGE, whole)
+    assert len(swapped["new_origins"]) == 13 and swapped["shifts"] == []
+    assert swapped["new_origins"][:8] == pytest.approx(origins[:8])
+    assert swapped["new_origins"][8] == pytest.approx(origins[8])
+    assert swapped["new_end"] == pytest.approx(end + 278 * .016) and swapped["rect_shift"] > 4
+    assert set(swapped["old_extents"]) == {"word", 0, 1, 2, 3}
+    assert set(swapped["new_extents"]) == {"word", 0, 1, 2, 3, 4}
+    # "draft" is d r a f t: the t starts after 556 + 333 + 556 + 278 units from the word's start.
+    assert swapped["new_extents"][4][0] == pytest.approx(origins[8] + (556 + 333 + 556 + 278 + 20) * .016)
     # Each proof refuses on its own for a longer word.
     with pytest.raises(ValueError, match="too small"):
         edit_copy_word._motion(_resizable(neighbor_left=145.0), {}, PAGE,
@@ -1020,6 +1299,12 @@ def test_resized_instruction_changes_only_the_last_strings_trailing_word():
     items = list(edit_copy_word._resize_instruction(source, detail, shorter).operands[0])
     assert (bytes(items[0]), float(items[1]), bytes(items[2])) == (b"I", 2.0, b"nvoice rat")
     assert bytes(list(source.operands[0])[2]) == b"nvoice rate"
+    # The whole word replaced: only its bytes change, the "I", the number and "nvoice " are carried over.
+    for replacement, expected in (("Invoice draft", b"nvoice draft"), ("Invoice ate", b"nvoice ate"),
+                                  ("Invoice d", b"nvoice d")):
+        plan = edit_copy_word._resize(detail, "Invoice rate", replacement)
+        items = list(edit_copy_word._resize_instruction(source, detail, plan).operands[0])
+        assert len(items) == 3 and (bytes(items[0]), float(items[1]), bytes(items[2])) == (b"I", 2.0, expected)
     for items in ([String(b"I"), 2, String(b"nvoice rite")],       # not the word the listing saw
                   [String(b"I"), 2, String(b"nvoice rate"), 3],    # a number after the word
                   [String(b"I"), 2, String(b"nvoice rate"), String(b"")]):  # another string after it
@@ -1068,13 +1353,21 @@ def test_advertised_length_limits_are_a_ceiling_from_the_real_room():
     def fit(left):
         return {"neighbor": {"bounds": (left, 679.0, left + 75.0, 694.0)}, "end": 139.472}
 
-    # The narrowest letter, i, is 222 units (3.552 pt): (244 - 6 - 139.472) / 3.552 allows 27 more.
+    # The narrowest letter, i, is 222 units (3.552 pt). The word starts at 111.904 pt and no new word
+    # may end within 6 pt of the neighbor, so (244 - 6 - 111.904) / 3.552 allows 35 letters, which the
+    # word-size limit of 32 caps.
     wide = edit_copy_word._length_option(entry, info, decoded, fit(244.0), PAGE)
-    assert wide == {"letters": detail["length"]["letters"], "min": 1, "max": 31}
-    # With no room to grow, shortening is still offered for a word of two letters or more.
-    assert edit_copy_word._length_option(entry, info, decoded, fit(147.0), PAGE)["max"] == 4
+    assert wide == {"letters": detail["length"]["letters"], "min": 1, "max": edit_copy_word.MAX_WORD}
+    # The whole word may be replaced, so the ceiling counts from where the word starts: with the
+    # neighbor at 147, (147 - 6 - 111.904) / 3.552 allows 8 letters, the old four plus four more i.
+    assert edit_copy_word._length_option(entry, info, decoded, fit(147.0), PAGE)["max"] == 8
+    assert edit_copy_word._length_option(entry, info, decoded, fit(145.5), PAGE)["max"] == 7
+    # A one-letter word can only become a longer one: it starts at 130.576 pt, and (147 - 6 - 130.576)
+    # / 3.552 allows two letters, but when there is not room for two even of the narrowest letter,
+    # nothing is offered.
     one = {**decoded, "word": "e"}
-    assert edit_copy_word._length_option(entry, info, one, fit(147.0), PAGE) is None
+    assert edit_copy_word._length_option(entry, info, one, fit(147.0), PAGE)["max"] == 2
+    assert edit_copy_word._length_option(entry, info, one, fit(143.0), PAGE) is None
     assert edit_copy_word._length_option(entry, info, {**decoded, "appendable": []}, fit(244.0), PAGE) is None
 
 
@@ -1101,6 +1394,10 @@ def test_resized_extraction_expects_every_later_character_shifted_by_the_count_c
     grown = lambda motion: _fake_page(detail, motion["new_origins"], "Invoice rated")
     check("Invoice rated", grown, [8, 9, 10, 11, 12])
     check("Invoice rat", lambda m: _fake_page(detail, m["new_origins"], "Invoice rat"), [8, 9, 10])
+    # No letter kept: every index of the word is the new word's, and the characters after the run
+    # sit one index further on at the same origins.
+    check("Invoice draft", lambda m: _fake_page(detail, m["new_origins"], "Invoice draft"), [8, 9, 10, 11, 12])
+    check("Invoice ate", lambda m: _fake_page(detail, m["new_origins"], "Invoice ate"), [8, 9, 10])
 
     def refused(replacement, final_chars, indexes, message):
         with pytest.raises(ValueError, match=message):
@@ -1144,6 +1441,19 @@ def test_resized_extraction_expects_every_later_character_shifted_by_the_count_c
     # The saved run must start where the source's did and be contiguous.
     refused("Invoice rated", grown, [9, 10, 11, 12, 13], "not where")
     refused("Invoice rated", grown, [8, 9, 10, 11], "not where")
+    # A replaced word whose old letters are still extracted, or one that shows a letter other than the
+    # requested one, is refused.
+    refused("Invoice draft", lambda m: _fake_page(detail, old_origins, "Invoice rate"), [8, 9, 10, 11, 12],
+            "lost or gained")
+
+    def stayed(motion):
+        chars = _fake_page(detail, motion["new_origins"], "Invoice draft")
+        chars[8] = (ord("d"), (old_origins[8], chars[8][1][1]))
+        chars[9] = (ord("r"), chars[9][1])
+        chars[10] = (ord("x"), chars[10][1])
+        return chars
+
+    refused("Invoice draft", stayed, [8, 9, 10, 11, 12], "predict")
     # A deleted tail that is somehow still extracted leaves one character too many.
     refused("Invoice rat", lambda m: _fake_page(detail, old_origins, "Invoice rate"), [8, 9, 10],
             "lost or gained")

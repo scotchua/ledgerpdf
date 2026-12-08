@@ -682,6 +682,21 @@ export function printedFigureCents(text: string): number | null {
   return negative ? -amount : amount
 }
 
+/**
+ * An amount a person or agent states for a printed figure. A figure printed as
+ * "( 123.45 )" or "123.45 -" is read like its compact layout; every other shape
+ * (a leading space, a gap inside the digits, a spaced leading minus) keeps the
+ * exact picker grammar of printedFigureCents.
+ */
+export function statedPrintedFigureCents(text: string): number | null {
+  if (typeof text !== 'string') return null
+  const parenthesized = /^\([ \t]{0,4}([^\s()]+)[ \t]{0,4}\)$/.exec(text)
+  if (parenthesized) return printedFigureCents(`(${parenthesized[1]})`)
+  const trailing = /^([^\s()-]+)[ \t]{1,4}-$/.exec(text)
+  if (trailing) return printedFigureCents(`${trailing[1]}-`)
+  return printedFigureCents(text)
+}
+
 /** A saved stated total must use the same printed token and an unambiguous sign. */
 export function statedSourceCents(source: TapeSource): number | null {
   if (!tapeSourceSchema.safeParse(source).success) return null

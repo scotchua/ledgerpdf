@@ -104,8 +104,12 @@ function candidateRows(words: unknown[], page: BinderPage, source: TapeSource): 
 
 function verified(source: TapeSource, candidates: CandidateRow[], at: ReturnType<typeof location>):
   VerifiedComparisonFigure {
-  const matches = candidates.filter(({ figure }) => figure.source.text === source.text &&
-    sameRect(figure.source.rect, source.rect))
+  // A Find hit highlights a bare amount. If that amount carries separate sign
+  // tokens, the signed figure (sign and amount only) is the evidence instead.
+  const viaAmount = (figure: TapeSourceCandidate): boolean => !!figure.anchor &&
+    figure.anchor.text === source.text && sameRect(figure.anchor.rect, source.rect)
+  const matches = candidates.filter(({ figure }) => (figure.source.text === source.text &&
+    sameRect(figure.source.rect, source.rect)) || viaAmount(figure))
   if (matches.length !== 1) failure('A printed figure is missing or ambiguous. Select it again on the page.')
   const { figure, row } = matches[0]
   // Prior picker rows can be 150 characters; Find rows can be 512. Check every
@@ -118,7 +122,7 @@ function verified(source: TapeSource, candidates: CandidateRow[], at: ReturnType
   if (cents === null || Object.is(cents, -0)) failure('A printed sign or amount is ambiguous.')
   return { pageId: source.page, pageNumber: at.pageNumber, pageLabel: at.pageLabel,
     text: figure.source.text, row, cents,
-    source: { ...source, context: row } }
+    source: { ...(viaAmount(figure) ? figure.source : source), context: row } }
 }
 
 async function check(session: Session, tapeId: string, statedSource: TapeSource,

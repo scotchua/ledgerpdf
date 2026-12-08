@@ -1249,8 +1249,22 @@ linked. Inspect the original page before adding it: the value and sign come
 from the PDF's character mapping, not an independent visual reading of its
 digits. Hidden, faint, covered or marked text is refused; overlapping text,
 patterned backgrounds, forms and scans may also be refused conservatively.
-OCR hits remain read-only and their correctness is not guaranteed. A checked
-tape or one with 1,000 lines cannot accept another figure. Adding a line to an
+Signs follow the printed page. Parentheses mean negative, including modest
+spacing such as `( 123.45 )`, and so does a trailing minus, attached
+(`123.45-`) or separated by a small gap (`123.45 -`). A separated sign becomes
+part of the figure only when it is the nearest word to exactly one amount,
+forms one of those layouts, and has its own verified ink. The saved source
+text is the compact layout (`(123.45)`, `123.45-`) and its rectangle covers
+just those sign tokens and the amount. A figure with a sign token that is
+ambiguous, contradictory, hidden, clipped, drawn as a graphic, overlapping,
+too far to attribute, or shared with a tightly adjacent column is refused, and
+a bare amount is never linked in its place. A detached leading minus, and a
+`CR` or `DR` marker, are refused: whether a credit is negative depends on the
+schedule and LedgerPDF has no sign-convention evidence to apply, so neither a
+row label nor a matching amount elsewhere can choose a polarity. State the
+amount with its sign as printed, for example `(125.00)`, `( 125.00 )` or
+`125.00 -`. OCR hits remain read-only and their correctness is not guaranteed.
+A checked tape or one with 1,000 lines cannot accept another figure. Adding a line to an
 existing tape is recorded with its source tuple in the agent journal as an
 in-place change. Run reversal does not remove that line.
 

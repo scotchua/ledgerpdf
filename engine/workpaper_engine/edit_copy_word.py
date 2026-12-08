@@ -37,16 +37,17 @@ first changed letter stays put, every later glyph of the run moves by exactly th
 amount, and every other pixel of the page, including the neighbor and any duplicate line, is
 identical. Lines without that evidence keep only the equal-advance option above.
 
-Suffix-only length change. On a fit-qualified line whose final word sits wholly inside the run's
-last string (no TJ number inside the word or after it), the word may also gain or lose letters at
-its end: the new word is the old one with proven letters appended, or with trailing letters taken
-away, always leaving at least one letter. Every retained letter, every earlier byte and every TJ
-number stays exactly as it was, so the prefix and its spacing are intact. Appended letters are
-proven, single-code letters of the very same subset with a known outline box; a deleted letter must
-have painted ink of its own. The predicted pen end and ink extent, the clear space to the neighbor
-and the page edge, the sweep band and the clip are re-proven as for a width change, and the saved
-page must show the new word at the predicted origins, the old tail gone, the characters after the
-run shifted by exactly the change in count and unmoved, and every pixel outside the new word equal
+Length change. On a fit-qualified line whose final word sits wholly inside the run's last string
+(no TJ number inside the word or after it), the word may also be respelled with a different number
+of letters: any lowercase word of at least one letter. The leading letters the old and new words
+share stay byte for byte, and when none is shared the whole word is replaced. Everything before the
+word (every earlier byte and every TJ number) stays exactly as it was, so the prefix and its spacing
+are intact. Every inserted letter is a proven, single-code letter of the very same subset with a known
+outline box, taken from the subset's own embedded glyphs; every removed letter, and every letter that
+is inserted, must have painted ink of its own. The predicted pen end and ink extent, the clear space to
+the neighbor and the page edge, the sweep band and the clip are re-proven as for a width change, and
+the saved page must show the new word at the predicted origins, the old tail gone, the characters after
+the run shifted by exactly the change in count and unmoved, and every pixel outside the new word equal
 to the source page drawn without the word. Any run that does not meet every condition keeps the
 same-length options and the old refusal.
 
@@ -514,10 +515,12 @@ def _fit_evidence_checked(entry, info, decoded, ordinal, entries, texts, bounds_
 
 
 def _length_option(entry: dict, info: dict, decoded: dict, fit: dict, geom) -> dict | None:
-    """The advertised limits of the suffix-only length change on a fit-qualified line, or None.
+    """The advertised limits of the length change on a fit-qualified line, or None.
 
-    `max` is a ceiling, not a promise: no request longer than it can keep the required clear space
-    even with the narrowest appendable letter, but the preview still re-proves the exact geometry.
+    The new word may be any word of `letters` (its leading letters shared with the old word need
+    no offer). `max` is a ceiling, not a promise: the word starts where the old one does, so no word
+    longer than it can keep the required clear space even with the narrowest offered letter, but the
+    preview still re-proves the exact geometry.
     """
     letters = decoded["appendable"]
     if not letters:
@@ -525,11 +528,14 @@ def _length_option(entry: dict, info: dict, decoded: dict, fit: dict, geom) -> d
     count = len(decoded["word"])
     narrowest = min(info["letters"][letter][1] for letter in letters)
     step = narrowest * entry["size"] / 1000.0
-    limit = min(fit["neighbor"]["bounds"][0], geom.crop[2]) - MIN_CLEAR - fit["end"]
+    # The whole word is the end of the run's last string, with no TJ number inside it or after it, so
+    # the pen end less the word's own advances is exactly where the word starts.
+    word_width = sum(info["letters"][letter][1] for letter in decoded["word"]) * entry["size"] / 1000.0
+    limit = min(fit["neighbor"]["bounds"][0], geom.crop[2]) - MIN_CLEAR - (fit["end"] - word_width)
     if not (math.isfinite(step) and math.isfinite(limit)) or step <= 0:
         return None
-    longest = min(MAX_WORD, core.MAX_REPLACEMENT - decoded["start"], count + max(0, math.floor(limit / step)))
-    # Something must be offered: one more letter, or fewer letters with at least one kept.
+    longest = min(MAX_WORD, core.MAX_REPLACEMENT - decoded["start"], max(count, math.floor(limit / step)))
+    # Something must be offered: a longer word, or a shorter one of at least one letter.
     if longest <= count and count < 2:
         return None
     return {"letters": list(letters), "min": 1, "max": max(longest, 1)}
@@ -849,7 +855,8 @@ def _final_boxes(final: bytes, index: int, ordinal: int, text: str, count: int) 
 
 def _verify_resized_extraction(source: bytes, final: bytes, index: int, detail: dict, resize: dict,
                                motion: dict, indexes: list[int]) -> None:
-    """After a suffix-only length change, the page text differs only by the word's tail.
+    """After a length change, the page text differs only by the word's tail (all of it, when no leading
+    letter is kept).
 
     PDFium numbers every extracted character of the page, so the characters after the run move by
     exactly the change in the word's letter count. The characters before the tail and all those after
@@ -1225,12 +1232,14 @@ _SAME_COUNT = ("Replace only the final lowercase word of this run, with the same
 
 
 def _resize(detail: dict, before: str, replacement: str) -> dict:
-    """Plan of a suffix-only length change of the final word, only when every part is proven.
+    """Plan of a length change of the final word, only when every part is proven.
 
-    The new word is the old word with letters appended or with trailing letters removed, leaving
-    at least one letter. Appended letters must be ones the line offered (proven single-code letters
-    of this font with a known outline box). A line that offered no length change keeps the old,
-    same-count refusal. The geometry (room, edge, clip, obstruction) is proven afterwards by _motion.
+    The new word is any lowercase word of at least one letter. Its leading letters shared with the old
+    word are kept byte for byte; the old tail after them is taken out and the new tail put in, so the
+    whole word is replaced when no leading letter is shared. Every new tail letter must be one the line
+    offered (a proven single-code letter of this font with a known outline box). A line that offered no
+    length change keeps the old, same-count refusal. The geometry (room, edge, clip, obstruction) is
+    proven afterwards by _motion.
     """
     length = detail.get("length")
     if length is None or detail.get("fit") is None:
@@ -1241,18 +1250,16 @@ def _resize(detail: dict, before: str, replacement: str) -> dict:
         raise ValueError(_STALE)
     word = replacement[start:]
     if replacement[:start] != before[:start] or re.fullmatch(r"[a-z]+", word) is None:
-        raise ValueError("Replace only the final lowercase word of this run. A different length may only add "
-                         "letters to its end or remove letters from its end, keeping at least one letter; "
-                         "no other character can change.")
+        raise ValueError("Replace only the final lowercase word of this run, with at least one lowercase "
+                         "letter; no other character can change.")
     if len(word) > MAX_WORD or len(replacement) > core.MAX_REPLACEMENT:
         raise ValueError(f"The final lowercase word may have at most {MAX_WORD} letters.")
-    if word.startswith(old_word):
-        keep = len(old_word)
-    elif old_word.startswith(word):
-        keep = len(word)
-    else:
-        raise ValueError("Replace only the final lowercase word of this run. A different length may only add "
-                         "letters to its end or remove letters from its end; the letters it keeps cannot change.")
+    # The letters both spellings share from the start stay exactly as they are (their bytes, origins
+    # and spacing are untouched). Everything after them is the old tail taken out and the new tail put
+    # in, which may be the whole word when no leading letter survives. The word begins where it began.
+    keep = 0
+    while keep < min(len(word), len(old_word)) and word[keep] == old_word[keep]:
+        keep += 1
     letters = detail["letters"]
     boxes = detail["glyph_boxes"]
     for letter in word[keep:]:
@@ -1300,8 +1307,9 @@ def _motion(detail: dict, new_codes: dict[int, int], geom, resize: dict | None =
     required clear space up to the right neighbor and the page edge, stays inside the clip, and
     nothing else on the page (earlier or later in paint order) lies where the word would sweep.
 
-    With `resize` (a suffix-only length change) the new run is the old one with its last string's
-    trailing word bytes replaced, so the retained letters keep their origins and only the tail differs.
+    With `resize` (a length change) the new run is the old one with its last string's trailing word
+    bytes replaced, so every retained letter keeps its origin and only the tail differs (the whole
+    word, when no leading letter is shared).
     """
     fit = detail.get("fit")
     if fit is None:
@@ -1377,7 +1385,7 @@ def edit(command: dict, apply: bool, source: bytes, digest: str, index: int, tar
         raise ValueError("Choose a replacement that changes the selected text.")
     resize = None
     if len(replacement) != len(before):
-        # A different letter count is only the suffix-only length change of a line that proved it.
+        # A different letter count is only the length change of a line that proved it.
         resize = _resize(detail, before, replacement)
         new_codes, wider = {}, True
     else:

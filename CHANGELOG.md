@@ -36,14 +36,16 @@ Versioning once a stable compatibility promise is published.
   `recipient_page_preview` and the MCP tool `binder_recipient_page_preview`
   render one physical page of the real flattened export, including any printable
   index pages, as a bounded PNG without writing a PDF or changing the binder.
-- Edit a copy's original-font final word may now gain or lose letters at its end on
-  a line that already qualified for a width change, when the whole word sits in the
-  run's last string with no spacing number inside or after it. Appended letters are
-  proven letters the font already embeds, at least one letter stays, and the preview
-  re-proves the room to the neighbor and page edge, the retained letters and spacing,
-  the shifted text positions after the run, and every pixel outside the new word.
-  Targets advertise the offered letters and length limits; other runs keep the
-  same-length options and refusals.
+- Edit a copy's original-font final word may now be respelled with a different number
+  of letters on a line that already qualified for a width change, when the whole word
+  sits in the run's last string with no spacing number inside or after it. No leading
+  letter of the old word has to survive (for example "rate" to "draft"). Every new
+  letter is a proven letter the font already embeds, at least one letter remains, and
+  the preview re-proves the room to the neighbor and page edge, the unchanged text and
+  spacing before the word, the shifted text positions after the run, the visible ink of
+  every removed and inserted letter, and every pixel outside the new word. Targets
+  advertise the offered letters and length limits; other runs keep the same-length
+  options and refusals.
 - Added a binder-owned compilation handoff with input hashes/dispositions,
   agent-reported checks and source references, and findings without page targets.
   These findings appear in Review, MCP queues and send-out preflight; humans can
@@ -60,6 +62,12 @@ Versioning once a stable compatibility promise is published.
   previewing a file replaced since the plan was made. Direct callers should probe
   each source, keep the fingerprints in the plan and export that same plan. The
   MCP tool and the desktop app already supply them; ordinary export is unchanged.
+- Printed-figure selection and `binder_append_found_figure` now keep the sign of
+  accounting-style PDF figures whose parentheses or trailing minus are separate
+  text: `( 123.45 )` and `123.45 -` link as negative amounts with a source
+  rectangle on just the sign and amount. Ambiguous, contradictory, hidden,
+  clipped, graphic-only, overlapping or disjoint signs, a detached leading minus
+  and `CR`/`DR` markers are refused rather than read as a positive amount.
 - Footed calculator tapes on touch and narrow windows keep every evidence row
   reachable: the keypad is the single scroller, the title and memory controls
   stay pinned (memory scrolls on short screens), and rows keep 44px targets.
