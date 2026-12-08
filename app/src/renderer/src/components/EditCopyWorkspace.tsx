@@ -658,10 +658,11 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
                     Using one changes the word’s width and moves the letters after it by the font’s own
                     advances. The preview re-measures the space to the neighbor and the page edge, and
                     refuses the change if it is too small or anything else is in the way.</p>}
-                  {selected.lengthChange && <p>Length change available. The word may also gain letters at its end
-                    ({selected.lengthChange.letters.join(' ')}) or lose trailing letters, keeping at least
-                    {' '}{selected.lengthChange.minLength} and at most {selected.lengthChange.maxLength} letters.
-                    The letters it keeps and the text before it do not change. The maximum is a ceiling:
+                  {selected.lengthChange && <p>Length change available. The word may also be respelled with a
+                    different number of letters, from {selected.lengthChange.minLength} to {selected.lengthChange.maxLength},
+                    using only these embedded letters: {selected.lengthChange.letters.join(' ')}. Letters it shares with
+                    the old word from its start stay as they are, and none has to be kept. The text before the word
+                    does not change. The maximum is a ceiling:
                     the preview re-measures the space to the neighbor and the page edge, and refuses the change
                     if it is too small or anything else is in the way.</p>}
                 </section>}

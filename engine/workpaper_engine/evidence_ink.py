@@ -144,11 +144,17 @@ def _nearby_sign(word, signs):
     return False
 
 
-def numbers_with_ink(page, words):
-    """Return identities of numeric words with a rendered mark in every glyph."""
+def numbers_with_ink(page, words, *, signs_vetted=False, sign_ids=frozenset()):
+    """Return identities of numeric words with a rendered mark in every glyph.
+
+    `signs_vetted` means the caller already decided, word by word, which nearby
+    sign tokens belong to a figure and declined every other. `sign_ids` names
+    claimed sign tokens (digit-free) whose own ink must be proven as well; they
+    are held to the same overlap, covering, clipping, colour and per-glyph tests.
+    """
     wanted = {}
     for word in words:
-        if not any(c.isdigit() for c in word["t"]):
+        if not (any(c.isdigit() for c in word["t"]) or id(word) in sign_ids):
             continue
         glyphs = word["_glyphs"]
         if not glyphs or len(glyphs) > 64:
@@ -210,7 +216,7 @@ def numbers_with_ink(page, words):
 
     def unique(word, owner):
         x0, y0, x1, y1 = word["_u"]
-        if owner not in order_by_key or _nearby_sign(word, signs):
+        if owner not in order_by_key or (not signs_vetted and _nearby_sign(word, signs)):
             return False
         for i in range(band(y0), band(y1) + 1):
             for other, bounds in bands[i]:

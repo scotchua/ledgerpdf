@@ -10,7 +10,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { authorizeBinderFindSource, findBinderBatch } from '../src/main/binder-find'
 import { runEngine } from '../src/mcp/engine'
 import { canAppendFoundFigure, isPrintedAmount, printedFigureCents, printedFigures, verifiedFindFigure } from '../src/renderer/src/printed-figures'
-import { samePrintedOccurrence } from '../src/renderer/src/session'
+import { samePrintedOccurrence, statedPrintedFigureCents } from '../src/renderer/src/session'
 import { verifyBinderFindEdges } from './verify-binder-find-defensive'
 // @ts-expect-error The shared test-only JavaScript helper has no declaration file.
 import { isolatedAgentAccess } from './lib/isolated-agent-access.mjs'
@@ -190,6 +190,25 @@ async function main() {
   assert.equal(Object.is(printedFigureCents('(0.00)'), -0), true)
   assert.equal(printedFigures([{ ...nativeWords[0] as object, t: '(0.00)', rawOccurrenceCount: 1 }],
     sourcePage, sha256, 1)[0]?.negative, true)
+  // A figure the engine assembled from separate sign tokens is only ever negative,
+  // is found through its bare amount, and never falls back to that amount.
+  const signed = { t: '(125.00)', box: [0.2, 0.3, 0.4, 0.32], rawOccurrenceCount: 1,
+    amount: { t: '125.00', box: [0.25, 0.3, 0.4, 0.32] } }
+  const signedFigure = printedFigures([signed], sourcePage, sha256, 1)[0]
+  assert.ok(signedFigure && signedFigure.negative && signedFigure.value === 125 && signedFigure.anchor?.text === '125.00')
+  assert.equal(verifiedFindFigure([signed], sourcePage, sha256, 1,
+    { text: '125.00', rect: signedFigure.anchor!.rect, source: 'native' })?.source.text, '(125.00)')
+  assert.equal(verifiedFindFigure([signed], sourcePage, sha256, 1,
+    { text: '125.00', rect: signedFigure.anchor!.rect, source: 'ocr' }), null)
+  assert.equal(printedFigures([{ ...signed, t: '125.00' }], sourcePage, sha256, 1).length, 0)
+  assert.equal(printedFigures([{ ...signed, amount: { t: '125.00', box: [0.5, 0.3, 0.6, 0.32] } }],
+    sourcePage, sha256, 1).length, 0)
+  assert.equal(printedFigures([{ ...signed, rawOccurrenceCount: 2 }], sourcePage, sha256, 1).length, 0)
+  assert.equal(statedPrintedFigureCents('( 125.00 )'), -12500)
+  assert.equal(statedPrintedFigureCents('125.00 -'), -12500)
+  assert.equal(Object.is(statedPrintedFigureCents('( 0.00 )'), -0), true)
+  for (const invalid of ['125.00 CR', '- 125.00', '( 125.00', '1 25.00', '(  - 125.00 )', '125.00 --'])
+    assert.equal(statedPrintedFigureCents(invalid), null, invalid)
   const lines = Array.from({ length: 999 }, () => ({ value: 1, op: '+' as const }))
   assert.equal(canAppendFoundFigure({ entries: lines }), true)
   assert.equal(canAppendFoundFigure({ entries: [...lines, { value: 1, op: '+' }] }), false)

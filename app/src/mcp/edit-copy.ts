@@ -29,8 +29,8 @@ const originalWordFields = {
   // saved result, only the flag.
   fitQualified: z.literal(true).optional(),
   fitLetters: z.record(z.string().regex(/^[a-z]$/), z.array(z.string().regex(/^[a-z]$/)).max(25)).optional(),
-  // Suffix-only length change: on a target, the letters that may be appended and the word-length limits
-  // (a ceiling; the preview re-measures); on a preview or saved result, only the flag.
+  // Length change: on a target, the letters the respelled word may use after its shared leading letters
+  // and the word-length limits (a ceiling; the preview re-measures); on a preview or saved result, only the flag.
   lengthChange: z.object({
     letters: z.array(z.string().regex(/^[a-z]$/)).min(1).max(26),
     minLength: z.number().int().min(1).max(32),
@@ -45,7 +45,7 @@ export const ORIGINAL_WORD_NOTICE =
 export const ORIGINAL_WORD_FIT_NOTICE =
   'Original-font option with a width change: this line has a right neighbor with measured clear space, so the final lowercase word may also use embedded letters of a different width. The word and the rest of this run after the first changed letter then move by the font’s own advances. The preview re-measures the space to the neighbor and the page edge and refuses if it is too small or anything else lies in the way. The replacement text is the whole run with just that word changed. Remove, other characters and font substitution are unavailable for it.'
 export const ORIGINAL_WORD_LENGTH_NOTICE =
-  'Original-font option with a length change: this line has a right neighbor with measured clear space and its final lowercase word ends the run, so the word may also gain embedded letters at its end or lose trailing letters (keeping at least one). Every other letter, the spacing before the word and the text before it stay exactly as they are. The preview re-measures the space to the neighbor and the page edge, and the saved page must show the new word at the font’s own advances; it refuses if anything is too close or in the way. The replacement text is the whole run with just that word changed. Remove, other characters and font substitution are unavailable for it.'
+  'Original-font option with a length change: this line has a right neighbor with measured clear space and its final lowercase word ends the run, so the word may also be respelled with a different number of letters, using embedded letters only (at least one letter, and none of the old word has to survive). The spacing before the word and the text before it stay exactly as they are. The preview re-measures the space to the neighbor and the page edge, and the saved page must show the new word at the font’s own advances; it refuses if anything is too close or in the way. The replacement text is the whole run with just that word changed. Remove, other characters and font substitution are unavailable for it.'
 function digitNotice(details: {
   originalFontDigit?: true, originalFontWord?: true, fitQualified?: true, lengthChange?: unknown, lengthChanged?: true
 }): { originalFontNotice?: string } {

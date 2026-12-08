@@ -81,6 +81,8 @@ export interface BinderFindWord {
   row?: string
   /** Private validated extraction only: raw words with identical text and box. */
   rawOccurrenceCount?: number
+  /** Private validated extraction only: the bare amount inside a signed figure `t` spans. */
+  amount?: { t: string; box: [number, number, number, number] }
   nx: number
   ny: number
   box: [number, number, number, number]

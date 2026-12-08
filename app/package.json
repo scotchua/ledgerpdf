@@ -79,6 +79,7 @@
     "verify:binder-find": "esbuild scripts/verify-binder-find.ts --bundle --packages=external --platform=node --format=cjs --outfile=out/verify-binder-find.cjs --log-level=warning && npm run build:mcp && node out/verify-binder-find.cjs",
     "verify:recipient-preview": "esbuild scripts/verify-recipient-page-preview.mjs --bundle --packages=external --platform=node --format=esm --jsx=automatic --outfile=out/verify-recipient-page-preview.mjs --log-level=warning && node out/verify-recipient-page-preview.mjs",
     "verify:mcp-pagination":"npm run build:mcp && node scripts/verify-mcp-pagination.mjs",
+    "verify:signed-figures": "npm run build:mcp && node scripts/verify-signed-figures-mcp.mjs",
     "verify:compare-overview": "esbuild scripts/verify-compare-overview.ts --bundle --platform=node --format=cjs --outfile=out/verify-compare-overview.cjs --log-level=warning && node out/verify-compare-overview.cjs",
     "verify:thumbnails": "esbuild scripts/verify-thumbnail-renderer.ts --bundle --platform=node --format=cjs --outfile=out/verify-thumbnail-renderer.cjs --log-level=warning && node out/verify-thumbnail-renderer.cjs && esbuild scripts/verify-thumbnail-window.ts --bundle --platform=node --format=cjs --outfile=out/verify-thumbnail-window.cjs --log-level=warning && node out/verify-thumbnail-window.cjs"
   },
