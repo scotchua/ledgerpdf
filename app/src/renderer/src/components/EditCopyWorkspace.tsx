@@ -3,8 +3,11 @@ import { createPortal } from 'react-dom'
 import { isFinalDigitReplacement, isFinalWordReplacement } from '../../../shared/edit-copy'
 import type { EditCopyEdit, EditCopyPreview, EditCopyTargets, ImageCopyEdit,
   ImageCopyPreview, ImageCopyReplacement, ImageCopyTargets } from '../../../shared/edit-copy'
+import { chooseOriginalOutcome, type BinderPageOriginal, type ReboundPageChoice } from '../edit-copy-original'
 
 type Source = { sourceId: string; name: string }
+/** The verified original behind the current source, when it came from a binder page. */
+type Origin = { pageNumber: number; folder: string; sourcePage: number; sourcePages: number }
 type Target = EditCopyTargets['targets'][number]
 type ImageTarget = ImageCopyTargets['targets'][number]
 
@@ -12,6 +15,13 @@ function errorText(error: unknown): string {
   return error instanceof Error
     ? error.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '')
     : 'The PDF could not be read. Choose it again.'
+}
+
+/** Drop Electron's IPC wrapper so the person reads only the explanation. */
+function originalErrorText(error: unknown): string {
+  const message = error instanceof Error ? error.message : ''
+  const text = message.replace(/^Error invoking remote method '[^']*': (?:Error: )?/, '').trim()
+  return text || 'This binder page’s original PDF could not be verified. Choose the PDF yourself.'
 }
 
 function imageUrl(base64: string): string {
@@ -53,10 +63,17 @@ function targetAtPoint<T extends { id: string; rect: [number, number, number, nu
   return { nearby: nearby.filter((item) => item.distance - nearby[0].distance <= 3).map((item) => item.target) }
 }
 
-export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.JSX.Element {
+export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = null }: {
+  onClose: () => void
+  /** The binder page being viewed, resolved from the saved record. Absent with no binder open. */
+  binderPage?: BinderPageOriginal | null
+  /** The same page when the binder was reopened: only a fingerprint and physical page survive. */
+  reboundPage?: ReboundPageChoice | null
+}): React.JSX.Element {
   const dialog = useRef<HTMLElement>(null)
   const closeRef = useRef<() => void>(() => {})
   const chooseButton = useRef<HTMLButtonElement>(null)
+  const chooseOriginalButton = useRef<HTMLButtonElement>(null)
   const replacementInput = useRef<HTMLInputElement>(null)
   const replacementButton = useRef<HTMLButtonElement>(null)
   const pageImage = useRef<HTMLImageElement>(null)
@@ -67,7 +84,9 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
   const generation = useRef(0)
   const saveInFlight = useRef(false)
   const expectedSha = useRef<string | null>(null)
+  const originalFocusHandled = useRef(0)
   const [source, setSource] = useState<Source | null>(null)
+  const [origin, setOrigin] = useState<Origin | null>(null)
   const [mode, setMode] = useState<'text' | 'image'>('text')
   const [pageIndex, setPageIndex] = useState(0)
   const [pageDraft, setPageDraft] = useState('1')
@@ -93,6 +112,7 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
   const [restoring, setRestoring] = useState(false)
   const [restoreConfirm, setRestoreConfirm] = useState(false)
   const [continuing, setContinuing] = useState(false)
+  const [originalFocusRequest, setOriginalFocusRequest] = useState(0)
   const [error, setError] = useState('')
   const [saved, setSaved] = useState<{ output: string; outputSha256: string; continueId?: string; kind: 'edit' | 'image' | 'restore' } | null>(null)
 
@@ -144,6 +164,14 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
     if (dialog.current && !dialog.current.contains(document.activeElement))
       dialog.current.focus({ preventScroll: true })
   }, [choosing, choosingPng, loading, loadingMore, previewing, saving, restoring, continuing, targets, imageTargets, saved])
+  // Declared after the focus-recovery effect above so it wins when both run in one commit.
+  useEffect(() => {
+    if (originalFocusRequest === originalFocusHandled.current || working) return
+    const button = chooseOriginalButton.current
+    if (!button || button.disabled) return
+    originalFocusHandled.current = originalFocusRequest
+    button.focus({ preventScroll: true })
+  }, [originalFocusRequest, working, saved, source])
 
   useEffect(() => {
     if (!source) return
@@ -191,12 +219,17 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
   }
   closeRef.current = close
 
-  /** Make `chosen` the one loaded PDF. The load effect then reads fresh targets; nothing carries over. */
-  const activate = (chosen: Source, digest: string | null): void => {
-    expectedSha.current = digest
-    setSource(chosen)
-    setPageIndex(0)
-    setPageDraft('1')
+  /**
+   * Make `next` the one loaded PDF. The load effect then reads fresh targets; nothing carries over.
+   * Only a verified original or a continued saved copy pins a revision, and only a verified
+   * original sets `from` (its source identity) or a start page. A saved copy has neither.
+   */
+  const startSource = (next: Source, startIndex: number, sha256: string | null, from: Origin | null): void => {
+    expectedSha.current = sha256
+    setSource(next)
+    setOrigin(from)
+    setPageIndex(startIndex)
+    setPageDraft(String(startIndex + 1))
     setTargets(null)
     setShowSubstitution(false)
     setAcceptSubstitution(false)
@@ -204,11 +237,12 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
     setDocumentInfo(null)
     setTargetId(null)
     setImageTargetId(null)
-    setNearbyIds([])
     setReplacement('')
     setReplacementImage(null)
     setPreview(null)
     setImagePreview(null)
+    setPreviewing(false)
+    setNearbyIds([])
     setRestoreConfirm(false)
     setSaved(null)
   }
@@ -222,7 +256,7 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
     try {
       const chosen = await window.wpt.editCopyOpen()
       if (run !== generation.current || !chosen) return
-      activate(chosen, null)
+      startSource(chosen, 0, null, null)
     } catch (reason) {
       if (run === generation.current) setError(errorText(reason))
     } finally {
@@ -242,7 +276,8 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
       const next = await window.wpt.editCopyContinue(source.sourceId, current.continueId)
       if (run !== generation.current) return
       if (next.sha256 !== current.outputSha256) throw new Error('The saved copy changed. Choose the PDF again to edit it.')
-      activate({ sourceId: next.sourceId, name: next.name }, next.sha256)
+      // The saved copy is its own source: no original identity, page 1, pinned to the saved digest.
+      startSource({ sourceId: next.sourceId, name: next.name }, 0, next.sha256, null)
     } catch (reason) {
       if (run === generation.current) {
         setError(errorText(reason))
@@ -251,6 +286,71 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
     } finally {
       saveInFlight.current = false
       if (run === generation.current) setContinuing(false)
+    }
+  }
+
+  /**
+   * Main verifies the claim (its own grant, the file's bytes, the page count)
+   * and returns the physical page it opened. Any mismatch leaves the current
+   * choice alone, so the file chooser stays usable.
+   */
+  const useBinderOriginal = async (): Promise<void> => {
+    const claim = binderPage?.available ? binderPage : null
+    if (working || !claim) return
+    invalidate()
+    const run = ++generation.current
+    setChoosing(true)
+    setError('')
+    try {
+      const chosen = await window.wpt.editCopyOpenOriginal(claim.request)
+      if (run !== generation.current) return
+      if (chosen.sha256 !== claim.request.sha256 || chosen.pageIndex !== claim.request.sourceIndex ||
+          chosen.pageCount !== claim.request.pageCount)
+        throw new Error('The original PDF no longer matches this binder page. Choose the PDF yourself.')
+      startSource({ sourceId: chosen.sourceId, name: chosen.name }, chosen.pageIndex, chosen.sha256,
+        { pageNumber: claim.pageNumber, folder: chosen.folder, sourcePage: chosen.pageIndex + 1, sourcePages: chosen.pageCount })
+    } catch (reason) {
+      if (run === generation.current) setError(originalErrorText(reason))
+    } finally {
+      if (run === generation.current) setChoosing(false)
+    }
+  }
+
+  /**
+   * A reopened binder records only a fingerprint and a physical page. The person
+   * picks the file natively; main checks its bytes and that page. Cancel and every
+   * refusal leave the current choice alone, and the rejected file is never used.
+   * The ordinary chooser above still starts at page 1.
+   */
+  const chooseBinderOriginal = async (): Promise<void> => {
+    const claim = reboundPage?.available ? reboundPage : null
+    if (working || !claim) return
+    // Nothing is invalidated yet: cancel or refusal must keep the preview and Save.
+    // Work already in flight is left alone and is only discarded on a real switch.
+    const run = generation.current
+    setChoosing(true)
+    setError('')
+    let settled = false
+    try {
+      const chosen = await window.wpt.editCopyChooseOriginal(claim.recorded)
+      if (run !== generation.current) return
+      const outcome = chooseOriginalOutcome(chosen, claim.recorded)
+      if (outcome === 'keep' || !chosen) return
+      if (outcome === 'reject')
+        throw new Error('The chosen PDF does not match this binder page. Choose the PDF yourself.')
+      // Successful switch: the old preview and any in-flight work are stale right now.
+      invalidate()
+      startSource({ sourceId: chosen.sourceId, name: chosen.name }, chosen.pageIndex, chosen.sha256,
+        { pageNumber: claim.pageNumber, folder: chosen.folder, sourcePage: chosen.pageIndex + 1, sourcePages: chosen.pageCount })
+      settled = true
+    } catch (reason) {
+      if (run === generation.current) setError(originalErrorText(reason))
+    } finally {
+      // The generation only moves on close or a switch; both make this call's state moot.
+      if (settled || run === generation.current) setChoosing(false)
+      // Cancel or refusal: ask for focus back on the action the person just used. The effect
+      // below applies it only once that button has re-enabled in the committed DOM.
+      if (!settled && run === generation.current) setOriginalFocusRequest((count) => count + 1)
     }
   }
 
@@ -560,8 +660,31 @@ export function EditCopyWorkspace({ onClose }: { onClose: () => void }): React.J
           <button ref={chooseButton} type="button" onClick={() => void choose()} disabled={working}>
             {source ? 'Choose a different PDF…' : 'Choose a PDF…'}
           </button>
+          {binderPage?.available && <button type="button" className="edit-copy-use-original" onClick={() => void useBinderOriginal()}
+            disabled={working} aria-describedby="edit-copy-original-note">
+            Use binder page {binderPage.pageNumber}’s original PDF
+          </button>}
+          {reboundPage?.available && <button ref={chooseOriginalButton} type="button" className="edit-copy-use-original"
+            onClick={() => void chooseBinderOriginal()} disabled={working} aria-describedby="edit-copy-original-note">
+            Choose original for this page…
+          </button>}
           <span>{source?.name ?? 'Select an on-disk PDF to begin.'}</span>
         </div>
+        {origin ? <p id="edit-copy-original-note" className="edit-copy-original-note" role="status">
+          Original PDF: <bdi>{source?.name}</bdi> in <bdi>{origin.folder}</bdi>. Opened at its source page {origin.sourcePage} of {origin.sourcePages},
+          the page behind binder page {origin.pageNumber}. Page numbers below count the original PDF, not the binder.
+        </p> : binderPage?.available ? <p id="edit-copy-original-note" className="edit-copy-original-note">
+          Binder page {binderPage.pageNumber} comes from <bdi>{binderPage.name}</bdi>, source page {binderPage.sourcePage} of {binderPage.sourcePages}.
+          The action above opens that exact verified original at that page. Choosing a PDF yourself still starts at page 1.
+        </p> : reboundPage?.available ? <p id="edit-copy-original-note" className="edit-copy-original-note">
+          Binder page {reboundPage.pageNumber} was saved from source page {reboundPage.sourcePage} of an original PDF, but the file’s location was not kept.
+          Choose original for this page, then pick that PDF yourself. It opens only if its contents match the saved fingerprint and it has that page.
+          A different file is rejected and not used. Choosing a PDF with the button above still starts at page 1.
+        </p> : reboundPage && !reboundPage.available ? <p id="edit-copy-original-note" className="edit-copy-original-note">
+          Automatic page matching is unavailable for binder page {reboundPage.pageNumber}. {reboundPage.reason} Choose the PDF yourself, and it starts at page 1.
+        </p> : binderPage && !binderPage.available ?<p id="edit-copy-original-note" className="edit-copy-original-note">
+          Binder page {binderPage.pageNumber} cannot open its original automatically. {binderPage.reason} Choose the PDF yourself.
+        </p> : null}
         {source && <>
           <div className="edit-copy-mode" role="group" aria-label="Edit copy target type">
             <button type="button" aria-pressed={mode === 'text'} onClick={() => switchMode('text')} disabled={working}>Text</button>

@@ -1,11 +1,15 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { createReadStream } from 'node:fs'
+import { createReadStream, realpathSync } from 'node:fs'
 import { realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { ipcMain, type Dialog, type IpcMainInvokeEvent, type WebContents } from 'electron'
 import { fontDetailsMatch, originalDigitDetailsMatch, type EditFontStrategy } from '../shared/edit-copy'
-import type { EditCopyContinued, EditCopyEdit, EditCopyPreview, EditCopySaved, EditCopyTargets,
-  ImageCopyEdit, ImageCopyPreview, ImageCopyReplacement, ImageCopyTargets } from '../shared/edit-copy'
+import type { EditCopyContinued, EditCopyEdit, EditCopyOriginalRequest, EditCopyOriginalSelection,
+  EditCopyPreview, EditCopyRecordedOrigin, EditCopySaved, EditCopyTargets, ImageCopyEdit, ImageCopyPreview,
+  ImageCopyReplacement, ImageCopyTargets } from '../shared/edit-copy'
+import { isEditCopyStagePath, sha256FileSync } from '../mcp/edit-copy-file'
+
+const MAX_ORIGINAL_BYTES = 128 * 1024 * 1024
 
 interface PickedFile { chosen: string; canonical: string; dev: number; ino: number }
 interface ReplacementSelection extends PickedFile { id: string; sha256: string }
@@ -49,6 +53,59 @@ interface Dependencies {
   dialog: Pick<Dialog, 'showOpenDialog' | 'showSaveDialog'>
   defaultDir: () => Promise<string | undefined>
   hiddenDevTest: boolean
+  /**
+   * Main-process grant check for a binder page's original file. It must accept
+   * only a path the person opened in this session (never an agent-pushed one),
+   * confirm it still resolves to the granted file, and return that canonical path.
+   * Without it the binder-page action refuses and manual choosing is unaffected.
+   */
+  authorizeOriginal?: (path: string) => string
+  /** The open binder's private de-marked sibling, held by the main process. */
+  isActiveWorkingCopy?: (canonical: string) => boolean
+}
+
+const ORIGINAL_UNAVAILABLE = 'This binder page has no verified original PDF. Choose the PDF yourself.'
+
+/**
+ * The Edit a copy boundary for a binder page's original. `authorize` keeps its existing
+ * semantics (shared Binder Find check, grant spelling from the open-time realpath) and
+ * still decides whether this exact path may be used at all. Its result may be spelled
+ * differently from the native identity of the file (Windows 8.3 short names, an aliased
+ * temp folder). Once it has authorized the path, return the native canonical path of
+ * that same file, the spelling every native picked-file check uses, and refuse if the
+ * granted spelling names any other file. Both the first authorization and the regrant
+ * after the engine read go through here.
+ */
+export function authorizeNativeOriginal(
+  chosen: string, authorize: (path: string) => string,
+  native: (path: string) => string = realpathSync.native
+): string {
+  const granted = authorize(chosen)
+  const canonical = native(chosen)
+  if (native(granted) !== canonical) throw new Error('refused: opened source path has changed')
+  return canonical
+}
+
+function originalRequest(raw: unknown): EditCopyOriginalRequest {
+  if (typeof raw !== 'object' || !raw) throw new Error(ORIGINAL_UNAVAILABLE)
+  const { path: file, sha256, pageCount, sourceIndex } = raw as Partial<EditCopyOriginalRequest>
+  if (typeof file !== 'string' || !file || file.length > 4096 || file.includes('\0') || !path.isAbsolute(file) ||
+      typeof sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(sha256) ||
+      typeof pageCount !== 'number' || !Number.isSafeInteger(pageCount) || pageCount < 1 ||
+      typeof sourceIndex !== 'number' || !Number.isSafeInteger(sourceIndex) || sourceIndex < 0 || sourceIndex >= pageCount)
+    throw new Error(ORIGINAL_UNAVAILABLE)
+  return { path: file, sha256, pageCount, sourceIndex }
+}
+
+const NO_RECORDED_ORIGIN = 'This binder page has no usable recorded original, so its page cannot be matched automatically. Choose the PDF yourself.'
+
+function recordedOrigin(raw: unknown): EditCopyRecordedOrigin {
+  if (typeof raw !== 'object' || !raw) throw new Error(NO_RECORDED_ORIGIN)
+  const { sha256, sourceIndex } = raw as Partial<EditCopyRecordedOrigin>
+  if (typeof sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(sha256) ||
+      typeof sourceIndex !== 'number' || !Number.isSafeInteger(sourceIndex) || sourceIndex < 0)
+    throw new Error(NO_RECORDED_ORIGIN)
+  return { sha256, sourceIndex }
 }
 
 function revision(hash: unknown): string {
@@ -163,9 +220,12 @@ function assertPinned(source: SourceSelection, hash: string): void {
 }
 
 /** Separate from binder import and Save As grants. The original binder stays open. */
-export function registerEditCopyIpc({ assertTrusted, runEngine, dialog, defaultDir, hiddenDevTest }: Dependencies): void {
+export function registerEditCopyIpc({ assertTrusted, runEngine, dialog, defaultDir, hiddenDevTest,
+  authorizeOriginal, isActiveWorkingCopy }: Dependencies): void {
   const selections = new WeakMap<WebContents, SourceSelection>()
   let scriptedSaves: { raw: string; paths: string[]; used: number } | null = null
+  /** Latest source choice per window, so a slow earlier choice cannot replace a later one. */
+  const choices = new WeakMap<WebContents, number>()
   const filters = [{ name: 'PDF document', extensions: ['pdf'] }]
   const pngFilters = [{ name: 'PNG image', extensions: ['png'] }]
 
@@ -270,16 +330,149 @@ export function registerEditCopyIpc({ assertTrusted, runEngine, dialog, defaultD
   ipcMain.handle('editCopy:open', async (event) => {
     assertTrusted(event)
     if (selections.get(event.sender)?.saving) throw new Error('Finish saving the current copy first.')
+    const choice = (choices.get(event.sender) ?? 0) + 1
+    choices.set(event.sender, choice)
     const chosen = await pickPdf('Choose a saved PDF to edit as a copy', 'WPT_DEV_EDIT_COPY_SOURCE')
     if (!chosen) return null
     assertTrusted(event)
     if (selections.get(event.sender)?.saving) throw new Error('Finish saving the current copy first.')
+    if (choices.get(event.sender) !== choice) throw new Error('The PDF selection changed. Choose it again.')
     let picked: PickedFile
     try { picked = await pickedFile(chosen) }
     catch { throw new Error('Choose a saved PDF that is still available.') }
+    if (choices.get(event.sender) !== choice) throw new Error('The PDF selection changed. Choose it again.')
     const source = { id: randomUUID(), ...picked, previewGeneration: 0 }
     selections.set(event.sender, source)
     return { sourceId: source.id, name: path.basename(chosen) }
+  })
+
+  /**
+   * Open the exact original PDF behind one binder page at its physical page.
+   * The renderer's record is only a claim. Identity here rests on the person's
+   * own input grant for that exact path, the same file on disk, the recorded
+   * SHA-256 of its bytes, and the PDF's own page count. A basename, a label or a
+   * binder position never selects a file. Any doubt refuses without touching
+   * the current selection, so choosing a PDF by hand always remains available.
+   */
+  ipcMain.handle('editCopy:openOriginal', async (event, raw: unknown): Promise<EditCopyOriginalSelection> => {
+    assertTrusted(event)
+    if (selections.get(event.sender)?.saving) throw new Error('Finish saving the current copy first.')
+    const request = originalRequest(raw)
+    const choice = (choices.get(event.sender) ?? 0) + 1
+    choices.set(event.sender, choice)
+    const refuse = (message: string): Error => new Error(message)
+    const current = (): void => {
+      assertTrusted(event)
+      if (choices.get(event.sender) !== choice || selections.get(event.sender)?.saving)
+        throw refuse('The PDF selection changed. Choose it again.')
+    }
+    if (!authorizeOriginal) throw refuse(ORIGINAL_UNAVAILABLE)
+    const chosen = path.resolve(request.path)
+    let canonical: string
+    try { canonical = authorizeNativeOriginal(chosen, authorizeOriginal) }
+    catch { throw refuse('This binder page’s original PDF was not opened from your computer in this session. Choose the PDF yourself.') }
+    if (path.extname(chosen).toLowerCase() !== '.pdf' || path.extname(canonical).toLowerCase() !== '.pdf')
+      throw refuse('This binder page does not come from a PDF. Choose the PDF yourself.')
+    if (isActiveWorkingCopy?.(canonical) || [chosen, canonical].some(isEditCopyStagePath))
+      throw refuse('This page is stored in the binder’s own working PDF, not an original. Choose the original PDF yourself.')
+    let picked: PickedFile
+    try { picked = await pickedFile(chosen) }
+    catch { throw refuse('The original PDF is no longer available. Choose the PDF yourself.') }
+    if (picked.canonical !== canonical) throw refuse('The original PDF moved or was replaced. Choose the PDF yourself.')
+    try {
+      if (sha256FileSync(canonical, MAX_ORIGINAL_BYTES) !== request.sha256) throw new Error('changed')
+    } catch { throw refuse('The original PDF has changed since it was added to the binder. Choose the PDF yourself.') }
+    current()
+    // The engine pins the same bytes again, checks the physical page exists and
+    // refuses unsupported PDFs with the usual explanation.
+    const result = await engine<EditCopyTargets>({
+      cmd: 'edit_copy_targets', path: canonical, pageIndex: request.sourceIndex,
+      expectedSha256: request.sha256, targetOffset: 0, targetLimit: 1, includePageImage: false
+    })
+    if (result.sha256 !== request.sha256 || result.pageIndex !== request.sourceIndex ||
+        result.pageCount !== request.pageCount)
+      throw refuse('The original PDF no longer matches the binder’s record. Choose the PDF yourself.')
+    current()
+    let regranted = false
+    try { regranted = authorizeNativeOriginal(chosen, authorizeOriginal) === canonical } catch { /* grant withdrawn or file moved */ }
+    if (!regranted || !await stillPicked(picked))
+      throw refuse('The original PDF moved or was replaced. Choose the PDF yourself.')
+    current()
+    const source: SourceSelection = { id: randomUUID(), ...picked, previewGeneration: 0 }
+    selections.set(event.sender, source)
+    return { sourceId: source.id, name: path.basename(chosen), folder: path.dirname(chosen),
+      sha256: result.sha256, pageIndex: result.pageIndex, pageCount: result.pageCount }
+  })
+
+  /**
+   * Check a PDF the person picks natively against what a reopened binder page
+   * recorded: the original's SHA-256 and its 0-based physical page. The renderer
+   * sends no path, so only this dialog can nominate a file. A name, a binder
+   * number, a saved path or a nearby file never selects anything. Cancel returns
+   * null. Any refusal leaves the current selection alone and never reuses the
+   * rejected file, so the ordinary chooser stays available.
+   */
+  ipcMain.handle('editCopy:chooseOriginal', async (event, raw: unknown): Promise<EditCopyOriginalSelection | null> => {
+    assertTrusted(event)
+    if (selections.get(event.sender)?.saving) throw new Error('Finish saving the current copy first.')
+    const recorded = recordedOrigin(raw)
+    const choice = (choices.get(event.sender) ?? 0) + 1
+    choices.set(event.sender, choice)
+    const current = (): void => {
+      assertTrusted(event)
+      if (choices.get(event.sender) !== choice || selections.get(event.sender)?.saving)
+        throw new Error('The PDF selection changed. Choose it again.')
+    }
+    let chosen: string | null
+    try {
+      // Hidden development only, and only for this picker: a deterministic cancel.
+      chosen = hiddenDevTest && process.env.WPT_DEV_EDIT_COPY_PAGE_ORIGINAL_CANCEL === '1'
+        ? null : await pickPdf('Choose the original PDF for this binder page', 'WPT_DEV_EDIT_COPY_PAGE_ORIGINAL')
+    }
+    catch { throw new Error('The PDF picker could not open. Try again.') }
+    if (!chosen) return null
+    current()
+    if (path.extname(chosen).toLowerCase() !== '.pdf')
+      throw new Error('That file is not a PDF, so it cannot be this page’s original. Your previous choice is unchanged.')
+    let picked: PickedFile
+    try { picked = await pickedFile(chosen) }
+    catch { throw new Error('The chosen PDF is no longer available. Your previous choice is unchanged.') }
+    if (path.extname(picked.canonical).toLowerCase() !== '.pdf')
+      throw new Error('That file is not a PDF, so it cannot be this page’s original. Your previous choice is unchanged.')
+    if (isActiveWorkingCopy?.(picked.canonical) || [chosen, picked.canonical].some(isEditCopyStagePath))
+      throw new Error('That is the binder’s own working PDF, not the original. Choose the original PDF. Your previous choice is unchanged.')
+    let digest: string
+    try { digest = sha256FileSync(picked.canonical, MAX_ORIGINAL_BYTES) }
+    catch { throw new Error('The chosen PDF could not be read to verify it. Your previous choice is unchanged.') }
+    if (digest !== recorded.sha256)
+      throw new Error('That PDF is not the original recorded for this page: its contents differ from the fingerprint saved in the binder. ' +
+        'It was not used. Choose the original file, or choose a PDF to edit from page 1.')
+    current()
+    // The engine pins the same bytes again, requires the recorded physical page to
+    // exist and refuses unsupported PDFs with the editor's usual explanation.
+    let result: EditCopyTargets
+    try {
+      result = await engine<EditCopyTargets>({
+        cmd: 'edit_copy_targets', path: picked.canonical, pageIndex: recorded.sourceIndex,
+        expectedSha256: recorded.sha256, targetOffset: 0, targetLimit: 1, includePageImage: false
+      })
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : ''
+      if (/existing source page/i.test(reason))
+        throw new Error(`That PDF matches the recorded original but has no page ${recorded.sourceIndex + 1}, ` +
+          'the physical page this binder page came from. It was not used.')
+      throw error
+    }
+    if (result.sha256 !== recorded.sha256 || result.pageIndex !== recorded.sourceIndex ||
+        !Number.isSafeInteger(result.pageCount) || result.pageCount <= recorded.sourceIndex)
+      throw new Error('The chosen PDF no longer matches the binder’s record. It was not used.')
+    current()
+    if (!await stillPicked(picked)) throw new Error('The chosen PDF moved or was replaced. Choose it again.')
+    current()
+    const source: SourceSelection = { id: randomUUID(), ...picked, previewGeneration: 0 }
+    selections.set(event.sender, source)
+    return { sourceId: source.id, name: path.basename(chosen), folder: path.dirname(chosen),
+      sha256: result.sha256, pageIndex: result.pageIndex, pageCount: result.pageCount }
   })
 
   ipcMain.handle('editCopy:targets', async (event, id: unknown, index: unknown, hash: unknown, offset: unknown, font: unknown) => {
@@ -460,6 +653,8 @@ export function registerEditCopyIpc({ assertTrusted, runEngine, dialog, defaultD
       throw new Error(STALE_COPY)
     // A new selection: no preview, replacement PNG, saving state or saved copy carries over.
     const next: SourceSelection = { id: randomUUID(), ...verified, previewGeneration: 0, pinnedSha256: produced.sha256 }
+    // A chooser still waiting on the person must not replace this newer selection.
+    choices.set(event.sender, (choices.get(event.sender) ?? 0) + 1)
     selections.set(event.sender, next)
     return { sourceId: next.id, name: path.basename(next.chosen), sha256: produced.sha256 }
   })

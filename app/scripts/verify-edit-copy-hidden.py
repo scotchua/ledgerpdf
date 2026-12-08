@@ -572,9 +572,24 @@ def check_failed_page_read(page, source):
 
 def check_empty_binder_entry(page):
     assert page.locator('.page-slot').count() == 0
-    page.locator('.edit-copy-empty-trigger').click()
+    # Each empty-window action has its own name and opens its own dialog.
+    edit_button = page.locator('.edit-copy-empty-trigger')
+    properties_button = page.locator('.document-properties-empty-trigger')
+    names = [edit_button.inner_text().strip(), properties_button.inner_text().strip()]
+    assert names == ['Edit a copy…', 'PDF title/language…'], f'unexpected empty-window names: {names}'
+    assert page.get_by_role('button', name='Edit a copy…').count() == 1, 'Edit a copy name is not unique'
+    assert page.get_by_role('button', name='PDF title/language…').count() == 1, 'PDF title/language name is not unique'
+    page.get_by_role('button', name='PDF title/language…').click()
+    properties = page.locator('.document-properties-workspace')
+    properties.wait_for()
+    assert 'Edit PDF title and language in a copy' in properties.inner_text()
+    assert page.locator('.edit-copy-workspace').count() == 0
+    page.keyboard.press('Escape')
+    properties.wait_for(state='hidden')
+    page.get_by_role('button', name='Edit a copy…').click()
     workspace = page.locator('.edit-copy-workspace')
     workspace.wait_for()
+    assert page.locator('.document-properties-workspace').count() == 0
     workspace.get_by_role('button', name='Choose a PDF…').click()
     workspace.locator('.edit-copy-target-list button').first.wait_for(timeout=30000)
     page.keyboard.press('Escape')
