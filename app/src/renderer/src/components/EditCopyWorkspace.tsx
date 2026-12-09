@@ -488,7 +488,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
       isFinalDigitReplacement(selected.text, selected.replacementDigits, replacement))) &&
     (!wordOnly || (textAction === 'replace' &&
       isFinalWordReplacement(selected.text, selected.replacementLetters, replacement, selected.fitLetters,
-        selected.lengthChange))) &&
+        selected.lengthChange, selected.initialCapital))) &&
     (textAction === 'remove' || (replacement.trim() && replacement !== selected.text))
     ? { pageIndex, targetId: selected.id, expectedSha256: validTargets.sha256,
       ...(textAction === 'remove' ? { operation: 'remove' as const } : { replacement }),
@@ -781,6 +781,11 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
                     Using one changes the word’s width and moves the letters after it by the font’s own
                     advances. The preview re-measures the space to the neighbor and the page edge, and
                     refuses the change if it is too small or anything else is in the way.</p>}
+                  {selected.fitQualified && selected.initialCapital !== undefined && <p>Capital available. The first
+                    letter of the final word may become the capital <strong>{selected.initialCapital}</strong>, which
+                    this font already embeds. Nothing else in the word may change with it. The capital is wider, so
+                    the preview re-measures the space to the neighbor and the page edge, and refuses the change
+                    if it is too small or anything else is in the way.</p>}
                   {selected.lengthChange && <p>Length change available. The word may also be respelled with a
                     different number of letters, from {selected.lengthChange.minLength} to {selected.lengthChange.maxLength},
                     using only these embedded letters: {selected.lengthChange.letters.join(' ')}. Letters it shares with

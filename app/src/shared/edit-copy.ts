@@ -36,11 +36,12 @@ export function originalDigitDetailsMatch(
     return details.replacementDigits === undefined && details.replacementLetters === undefined &&
       details.fitQualified === undefined && details.fitLetters === undefined &&
       details.lengthChange === undefined && details.lengthChanged === undefined &&
-      details.originalFont === undefined
+      details.initialCapital === undefined && details.originalFont === undefined
   return strategy === undefined && details.originalFontDigit === true &&
     details.replacementLetters === undefined &&
     details.fitQualified === undefined && details.fitLetters === undefined &&
     details.lengthChange === undefined && details.lengthChanged === undefined &&
+    details.initialCapital === undefined &&
     typeof details.originalFont === 'string' && /^[A-Z]{6}\+[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$/.test(details.originalFont) &&
     (details.replacementDigits === undefined ||
       (Array.isArray(details.replacementDigits) && details.replacementDigits.length <= 9 &&
@@ -69,6 +70,12 @@ export function originalDigitDetailsMatch(
  * the real space and may refuse sooner.
  * A preview or saved result carries `lengthChanged` (and `fitQualified`) only when the letter count
  * changed.
+ *
+ * A fit-qualified line may also carry `initialCapital`: one capital letter the font provably embeds
+ * exactly once, which the word's first letter may become (rate to Rate) with every other character
+ * unchanged. It never appears in `replacementLetters`, `fitLetters` or `lengthChange`, so no other case
+ * change, letter or length is implied by it. The engine re-proves the glyph, the width change and the
+ * space around it at preview, and a result carries only `fitQualified`.
  */
 export interface LengthChange {
   letters: string[]
@@ -83,6 +90,7 @@ export interface OriginalFontWordDetails {
   fitLetters?: Record<string, string[]>
   lengthChange?: LengthChange
   lengthChanged?: true
+  initialCapital?: string
 }
 
 export function lengthChangeMatches(value: unknown): boolean {
@@ -114,6 +122,9 @@ function originalWordDetailsMatch(
     (letters === undefined || letterMapMatches(letters)) &&
     (details.fitQualified === undefined || details.fitQualified === true) &&
     (fit === undefined || (details.fitQualified === true && letterMapMatches(fit))) &&
+    (details.initialCapital === undefined ||
+      (details.fitQualified === true && details.lengthChanged === undefined &&
+        typeof details.initialCapital === 'string' && /^[A-Z]$/.test(details.initialCapital))) &&
     (details.lengthChange === undefined ||
       (details.fitQualified === true && lengthChangeMatches(details.lengthChange))) &&
     (details.lengthChanged === undefined ||
@@ -126,10 +137,14 @@ function originalWordDetailsMatch(
  * `lengthChange`, the word may instead be respelled with a different number of offered letters (at least
  * `minLength` and at most `maxLength`), with the text before the word unchanged. Leading letters it
  * shares with the old word need no offer, and none has to be shared.
+ *
+ * With `initialCapital`, the same-length word may instead be exactly the old word with only its first
+ * letter capitalized to that offered capital: nothing else changes, in either case or letter.
  */
 export function isFinalWordReplacement(
   text: string, letters: Readonly<Record<string, readonly string[]>> | undefined, replacement: string,
-  fitLetters?: Readonly<Record<string, readonly string[]>>, lengthChange?: LengthChange
+  fitLetters?: Readonly<Record<string, readonly string[]>>, lengthChange?: LengthChange,
+  initialCapital?: string
 ): boolean {
   const before = Array.from(text)
   const after = Array.from(replacement)
@@ -150,10 +165,13 @@ export function isFinalWordReplacement(
     while (keep < word.length && keep < next.length && word[keep] === next[keep]) keep++
     return next.slice(keep).every(letter => lengthChange.letters.includes(letter))
   }
+  if (initialCapital !== undefined && /^[A-Z]$/.test(initialCapital) && after[start] === initialCapital &&
+      before[start].toUpperCase() === initialCapital)
+    return before.every((character, index) => index === start || character === after[index])
   let changed = false
   for (let index = 0; index < before.length; index++) {
     if (before[index] === after[index]) continue
-    if (index < start || !((letters?.[before[index]] ?? []).includes(after[index]) ||
+    if (index < start ||!((letters?.[before[index]] ?? []).includes(after[index]) ||
         (fitLetters?.[before[index]] ?? []).includes(after[index]))) return false
     changed = true
   }

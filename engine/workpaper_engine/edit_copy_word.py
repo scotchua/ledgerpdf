@@ -51,6 +51,16 @@ the run shifted by exactly the change in count and unmoved, and every pixel outs
 to the source page drawn without the word. Any run that does not meet every condition keeps the
 same-length options and the old refusal.
 
+Initial capital. On a fit-qualified line, and only there, the final word may also have just its
+initial letter capitalized (rate to Rate) when the font's own subset provably embeds that one
+capital: exactly one code is labeled with it, and its outline, advance and /Widths entry equal the
+same capital of the trusted local reference, with a known outline box. The rest of the word is
+byte for byte the same and no other case, letter or length changes. The capital's width differs from
+the lowercase letter's, so it takes the whole fit proof above (predicted origins, ink extents, clear
+space, sweep band, pixel-identical neighbor and duplicates, own ink); a missing or ambiguous capital,
+any other case change and any unsafe spacing keep the refusal. The edited run's word is no longer
+all lowercase, so it is not offered again; exact restore is the way back.
+
 Font substitution stays the separate, explicit choice. Digits stay in edit_copy_digit.
 """
 from __future__ import annotations
@@ -91,6 +101,7 @@ PAIR_BUDGET = 4_000_000
 INK_MARGIN = 4.0
 ORIGIN_TOLERANCE = .01
 LOWER = glyphs.LETTERS
+UPPER = glyphs.CAPITALS
 _FINAL_WORD = re.compile(r"(?:^|(?<= ))[a-z]+$")
 _STALE = "The source drawing instruction changed. List targets again."
 
@@ -111,6 +122,47 @@ def _letters(info: dict, verified: dict[int, int]) -> dict[str, tuple[int, float
             continue
         found[letter] = (code, width, verified[code])
     return found
+
+
+def _capitals(info: dict, verified: dict[int, int]) -> dict[str, tuple[int, float, int]]:
+    """Each capital with exactly one labeled code that is proven: (code, /Widths advance, hmtx advance).
+
+    Kept apart from the lowercase letters, so no same-advance or length option can ever use one.
+    """
+    found = {}
+    first, last = info["first"], info["last"]
+    for capital in UPPER:
+        codes = info["by_char"].get(capital)
+        if not codes or len(codes) != 1:
+            continue
+        code = codes[0]
+        if code not in verified or not first <= code <= last:
+            continue
+        width = info["widths"][code - first]
+        if width <= 0:
+            continue
+        found[capital] = (code, width, verified[code])
+    return found
+
+
+def _initial_capital(info: dict, slots: list[dict]) -> str | None:
+    """The capital the word's first letter may become, or None.
+
+    The first letter must be its own proven lowercase letter, and its capital must be proven, unique and
+    have a known outline box. Whether the line can absorb the wider glyph is decided by the fit proof.
+    """
+    boxes = info.get("boxes") or {}
+    if not slots or not boxes:
+        return None
+    first = slots[0]
+    known = info["letters"].get(first["letter"])
+    if known is None or known[0] != first["code"] or first["code"] not in boxes:
+        return None
+    capital = first["letter"].upper()
+    entry = (info.get("capitals") or {}).get(capital)
+    if entry is None or entry[0] not in boxes or entry[0] == first["code"]:
+        return None
+    return capital
 
 
 def _alternatives(letters: dict, letter: str) -> list[str]:
@@ -175,9 +227,15 @@ def _plan(data: bytes, page_index: int) -> dict | None:
             verified = glyphs.verified_letter_codes(program, letter_codes, info["first"], info["widths"])
             letters = _letters(info, verified)
             if letters:
+                # A capital is proven the same way, from its own reference table, for the initial letter only.
+                capital_codes = {code: char for code, char in info["codes"].items() if char in UPPER}
+                capitals = _capitals(info, glyphs.verified_capital_codes(
+                    program, capital_codes, info["first"], info["widths"]))
                 # Outline boxes come from the same proven glyphs, for the fit-qualified option only.
-                boxes = glyphs.glyph_boxes(program, [code for code, _, _ in letters.values()])
-                usable[name] = {**info, "digest": entry[1], "letters": letters, "boxes": boxes}
+                boxes = glyphs.glyph_boxes(program, [code for code, _, _ in letters.values()] +
+                                           [code for code, _, _ in capitals.values()])
+                usable[name] = {**info, "digest": entry[1], "letters": letters, "boxes": boxes,
+                                "capitals": capitals}
     return {"entries": scanned["entries"], "clip": scanned["clip"], "fonts": usable, "admitted": admitted}
 
 
@@ -222,10 +280,11 @@ def _decode(entry: dict, info: dict) -> dict | None:
         if other:
             different[letter] = other
     appendable = _appendable(entry, info, slots)
-    if not alternatives and not different and not appendable:
+    capital = _initial_capital(info, slots)
+    if not alternatives and not different and not appendable and capital is None:
         return None
     return {"text": text, "word": word, "start": start, "slots": slots, "alternatives": alternatives,
-            "different": different, "appendable": appendable}
+            "different": different, "appendable": appendable, "capital": capital}
 
 
 def _appendable(entry: dict, info: dict, slots: list[dict]) -> list[str]:
@@ -372,10 +431,12 @@ def _discover(data, page_index, source_hash, page, textpage, geom) -> list[tuple
         # only the equal-advance option, exactly as before.
         fit = (_fit_evidence(entry, info, decoded, ordinal, entries, texts, bounds_of, bounds, box,
                              textpage, indexes, kinds, all_bounds, text_positions, own, geom, plan["clip"])
-               if decoded["different"] or decoded["appendable"] else None)
+               if decoded["different"] or decoded["appendable"] or decoded["capital"] else None)
         # The length option rides on the same fit evidence and states its own limits.
         length = _length_option(entry, info, decoded, fit, geom) if fit is not None else None
-        if fit is not None and not decoded["different"] and length is None:
+        # The initial capital is a width change, so it is offered only with the fit evidence.
+        capital = decoded["capital"] if fit is not None else None
+        if fit is not None and not decoded["different"] and length is None and capital is None:
             fit = None
         if not decoded["alternatives"] and fit is None:
             continue
@@ -395,6 +456,8 @@ def _discover(data, page_index, source_hash, page, textpage, geom) -> list[tuple
             if length is not None:
                 item["lengthChange"] = {"letters": list(length["letters"]), "minLength": length["min"],
                                         "maxLength": length["max"]}
+            if capital is not None:
+                item["initialCapital"] = capital
         detail = {"word": True, "ordinal": ordinal, "op_index": entry["index"], "text": text,
                   "word_text": word, "start": start, "slots": decoded["slots"],
                   "letters": dict(info["letters"]), "word_indexes": word_indexes,
@@ -402,6 +465,8 @@ def _discover(data, page_index, source_hash, page, textpage, geom) -> list[tuple
                   "font": entry["font"], "info": {"full": info["full"], "digest": info["digest"]},
                   "fit": fit, "fit_letters": dict(decoded["different"]) if fit is not None else {},
                   "length": length if fit is not None else None,
+                  "capital": capital if fit is not None else None,
+                  "capitals": dict(info.get("capitals") or {}),
                   "shape": entry["shape"], "widths": list(info["widths"]), "first": info["first"],
                   "size": entry["size"], "x": entry["x"], "y": entry["y"],
                   "glyph_boxes": dict(info.get("boxes") or {}), "clip": plan["clip"]}
@@ -457,7 +522,7 @@ def _fit_evidence_checked(entry, info, decoded, ordinal, entries, texts, bounds_
                           indexes, kinds, all_bounds, text_positions, own, geom, clip) -> dict | None:
     shape = entry["shape"]
     boxes = info.get("boxes") or {}
-    if (not (decoded["different"] or decoded["appendable"]) or not shape or
+    if (not (decoded["different"] or decoded["appendable"] or decoded.get("capital")) or not shape or
             not isinstance(shape[0], bytes) or not boxes):
         return None
     # Every letter of the word is a proven letter whose outline box is known.
@@ -931,7 +996,7 @@ def _letter_region(box, geom, image):
 
 def _advance_of(detail: dict, code: int, label: str) -> float:
     """The /Widths advance of the proven letter that `code` draws in this font."""
-    for known in detail["letters"].values():
+    for known in (*detail["letters"].values(), *(detail.get("capitals") or {}).values()):
         if known[0] == code:
             return known[1]
     raise ValueError(f"A {label} changed letter has no proven advance, so its ink cannot be proven.")
@@ -1190,6 +1255,31 @@ def _verify_original_ink(source: bytes, index: int, geom, detail: dict, new_code
                        motion["old_extents"] if motion is not None else None)
 
 
+_SAME_COUNT = ("Replace only the final lowercase word of this run, with the same number of "
+               "letters; no other character can change.")
+_CASE_ONLY = ("Replace only the final lowercase word of this run. Besides lowercase letters, only its "
+              "initial letter may be capitalized, with nothing else changed.")
+
+
+def _requested_capital(detail: dict, old_word: str, word: str) -> str:
+    """The capital a request asks for, only when it is exactly the old word with its initial letter
+    capitalized and this line offered that capital (a fit-qualified line with a proven, unique one)."""
+    if (not old_word or len(word) != len(old_word) or word[1:] != old_word[1:] or
+            old_word[0] not in LOWER or word[0] != old_word[0].upper()):
+        raise ValueError(_CASE_ONLY)
+    capital = word[0]
+    slots = detail["slots"]
+    entry = (detail.get("capitals") or {}).get(capital)
+    known = detail["letters"].get(old_word[0]) if slots else None
+    if (detail.get("capital") != capital or detail.get("fit") is None or entry is None or known is None or
+            known[0] != slots[0]["code"] or entry[0] not in detail["glyph_boxes"] or
+            entry[0] == slots[0]["code"]):
+        raise ValueError(f"This line has no verified, unambiguous capital '{capital}' already embedded "
+                         "(a missing capital cannot be added) with measured clear space to its neighbor, "
+                         "so the initial letter cannot be capitalized.")
+    return capital
+
+
 def _new_codes(detail: dict, before: str, replacement: str) -> tuple[dict[int, int], bool]:
     """Slot number -> new byte, only when every changed letter is proven in every respect.
 
@@ -1197,16 +1287,24 @@ def _new_codes(detail: dict, before: str, replacement: str) -> tuple[dict[int, i
     line with fit evidence and then changes the word's width (see _motion).
     """
     start, count = detail["start"], len(detail["slots"])
-    if (len(replacement) != len(before) or replacement[:start] != before[:start] or
-            re.fullmatch(r"[a-z]+", replacement[start:]) is None):
-        raise ValueError("Replace only the final lowercase word of this run, with the same number of "
-                         "letters; no other character can change.")
+    if len(replacement) != len(before) or replacement[:start] != before[:start]:
+        raise ValueError(_SAME_COUNT)
+    capital = None
+    if re.fullmatch(r"[a-z]+", replacement[start:]) is None:
+        # The one other spelling: the same word with only its initial letter capitalized.
+        capital = _requested_capital(detail, before[start:], replacement[start:])
     letters = detail["letters"]
     found: dict[int, int] = {}
     wider = False
     for number, (slot, new) in enumerate(zip(detail["slots"], replacement[start:])):
         old = slot["letter"]
         if old == new:
+            continue
+        if capital is not None:
+            # _requested_capital proved this is the first letter, its own proven code and the one
+            # proven capital; a capital is always wider or narrower, so it takes the whole fit proof.
+            found[number] = detail["capitals"][capital][0]
+            wider = True
             continue
         if old not in letters or letters[old][0] != slot["code"]:
             raise ValueError(f"The letter '{old}' has no unique, verified single-byte code in this font, "
@@ -1225,10 +1323,6 @@ def _new_codes(detail: dict, before: str, replacement: str) -> tuple[dict[int, i
     if not found or count != len(replacement) - start:
         raise ValueError("Choose a replacement that changes the selected text.")
     return found, wider
-
-
-_SAME_COUNT = ("Replace only the final lowercase word of this run, with the same number of "
-               "letters; no other character can change.")
 
 
 def _resize(detail: dict, before: str, replacement: str) -> dict:

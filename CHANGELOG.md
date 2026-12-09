@@ -52,6 +52,16 @@ Versioning once a stable compatibility promise is published.
   every removed and inserted letter, and every pixel outside the new word. Targets
   advertise the offered letters and length limits; other runs keep the same-length
   options and refusals.
+- Edit a copy's original-font final word may now have just its initial letter
+  capitalized (for example "rate" to "Rate") on a line that qualified for a width
+  change, when the font's own subset provably embeds that capital exactly once, as the
+  same glyph and advance as the trusted LiberationSans reference. Targets advertise the
+  one offered capital. The preview runs the full width-change proof (predicted origins
+  and ink, clear space to the neighbor and page edge, objects in the swept band, the
+  letter's own ink, and every pixel and glyph outside the word), still writes only a
+  separate new output, and keeps exact restore. A missing, ambiguous or unproven
+  capital, any other case or letter change, a length change with a capital, and
+  unsafe spacing keep the refusal.
 - Added a binder-owned compilation handoff with input hashes/dispositions,
   agent-reported checks and source references, and findings without page targets.
   These findings appear in Review, MCP queues and send-out preflight; humans can
