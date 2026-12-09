@@ -156,6 +156,7 @@ const STYLES = `
 .form-author-box.is-selected { border: 2px solid #b84e00; background: rgb(255 172 55 / 0.26); }
 .form-author-box:focus-visible { outline: 3px solid #1a1a1a; outline-offset: 1px; }
 .form-author-box > span { display: block; padding: 1px 3px; pointer-events: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.form-author-box > span.form-author-handle { pointer-events: auto; }
 .form-author-handle { position: absolute; right: 0; bottom: 0; width: 14px; height: 14px; cursor: nwse-resize; touch-action: none; background: #b84e00; }
 .form-author-detail { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .form-author-add { display: flex; flex-wrap: wrap; gap: 8px; }
