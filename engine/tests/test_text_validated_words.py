@@ -379,3 +379,13 @@ def test_page_template_signs_are_checked_in_the_rendered_gutter(tmp_path, rotati
         pdf.save(path)
     words = extract_text({"path": str(path), "validated_pdf_words": True})["pages"][0]["words"]
     assert [w["t"] for w in words] == ["825.00"]
+
+
+@pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+def test_text_reports_the_source_rotation_that_word_coordinates_already_include(tmp_path, rotation):
+    """A caller recovers the printed row frame from this value and the binder turn."""
+    path = tmp_path / f"turn-{rotation}.pdf"
+    _fixture(path, rotation)
+    for extra in ({}, {"validated_pdf_words": True}):
+        page = extract_text({"path": str(path), "pages": [0], "words": True, **extra})["pages"][0]
+        assert page["source_rotate"] == rotation

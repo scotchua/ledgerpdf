@@ -5,6 +5,18 @@ Versioning once a stable compatibility promise is published.
 
 ## [Unreleased]
 
+### Fixed
+
+- `binder_foot` now decides equal-figure rows and columns in the printed source
+  frame, combining the source PDF's `/Rotate` (read by the engine as
+  `source_rotate`) with the binder rotation. Physically stacked equal amounts
+  refuse at every turn; distinct equal amounts on one printed row foot at 0, 90,
+  180 and 270. `binder_find` prints `px` (printed-row position) beside each
+  selectable figure, and quarter turns require it as `columnPx` beside
+  `columnNx`. Existing `columnNx` meaning and legacy callers are unchanged.
+  `verify:foot-rotation` covers the public path, save and reopen, a changed
+  source PDF and the overlapping-figure refusal.
+
 ### Added
 
 - Added a per-finding Resolve or Waive decision for footing exceptions in the

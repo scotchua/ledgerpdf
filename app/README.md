@@ -337,10 +337,28 @@ support for anything.
   what was added rather than taking the sum on trust. Stamps `F` when it foots,
   notes and flags when it does not. When equal amounts sit in separate columns
   of one printed row, each `sources` entry (and `statedSource`) may carry an
-  optional `columnNx`: the exact `nx` that `binder_find` printed for that hit,
-  beside its row `context`. It is checked against the verified figure, the chosen
-  hit and its row, and breaks a tie only for non-overlapping columns on a single
-  printed row. Without it, every earlier success and refusal is unchanged.
+  optional `columnNx`: the exact display `nx` that `binder_find` printed for that
+  hit, beside its row `context`. It is checked against the verified figure, the
+  chosen hit and its row, and breaks a tie only for non-overlapping columns on a
+  single printed row. Without it, every earlier success and refusal is unchanged.
+  - **The row is the printed row.** Row and column decisions use the source
+    page's upright frame (the frame the engine groups rows in), recovered from the
+    source PDF's `/Rotate`, which the engine reads from the verified bytes, plus
+    the binder rotation. The two turns combine, so turns that cancel (source 90,
+    binder 270) behave as upright. Physical geometry is never inferred from where
+    candidates happen to sit.
+  - **Quarter turns need `columnPx`.** When the combined turn is 90 or 270, every
+    figure on a printed row shares one display `nx`, so `nx` alone confirms
+    nothing. `binder_find` prints `px` beside each selectable figure (its centre
+    along the printed row, five decimals); pass it as `columnPx` together with
+    `columnNx`. It is checked exactly against the raw bare amount and must pick
+    exactly one of the distinct, ink-validated columns. Swapped, wrong or missing
+    coordinates refuse. At 0 and 180 degrees `columnNx` alone still suffices.
+  - **Stacked equal figures never foot.** Equal amounts on separate printed rows
+    (including standalone lines with the same Find row and the same x) always
+    refuse and write nothing, at every turn.
+  - `columnPx` takes part in the request digest, so a retry with the same
+    `requestId` is idempotent only for the same choices.
 - Both take a `toleranceCents`, defaulting to **0 — exact**. What is material is
   the reviewer's call, not the tool's.
 
