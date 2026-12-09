@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import { BookmarkPanel } from './components/BookmarkPanel'
+import { CommentsPanel } from './components/CommentsPanel'
 import { applyRepagination, createRepaginationTemplate, parseRepaginationTemplate,
   type RepaginationPreview, type RepaginationTemplate } from './repagination'
 import { ReviewCenter, type ReviewTab } from './components/ReviewCenter'
@@ -17,6 +18,7 @@ import { FormCopyWorkspace } from './components/FormCopyWorkspace'
 import { ExtractPagesWorkspace } from './components/ExtractPagesWorkspace'
 import { RedactionCopyWorkspace } from './components/RedactionCopyWorkspace'
 import { binderFindHitKey, useBinderFind, type BinderFindHit } from './useBinderFind'
+import { makeCommentsPlan, type BinderComment } from './useBinderComments'
 import { resolveHandoffItem } from './handoff'
 import { filingSections, recordReviewerFiling } from './review-filing'
 import { SendOutPreflight } from './components/SendOutPreflight'
@@ -326,6 +328,9 @@ export default function App(): React.JSX.Element {
   }>('')
   const [findHighlight, setFindHighlight] = useState<{ hit: BinderFindHit; contextKey: string } | null>(null)
   const [findJumpSeq, setFindJumpSeq] = useState(0)
+  /** A native PDF comment chosen in the sidebar Comments panel; read-only and temporary. */
+  const [commentHighlight, setCommentHighlight] = useState<{ comment: BinderComment; contextKey: string } | null>(null)
+  const [commentJumpSeq, setCommentJumpSeq] = useState(0)
   const findTapeMessage = typeof findTapeNotice === 'string' ? findTapeNotice :
     samePrintedOccurrence(session.tapes?.find(t => t.id === findTapeNotice.tape)?.entries[findTapeNotice.line]?.source,
       findTapeNotice.source) ? findTapeNotice.message : 'The tape changed. Select the figure again.'
@@ -542,6 +547,34 @@ export default function App(): React.JSX.Element {
     setFindSelectedKey(null)
     setFindHighlight(null)
   }, [findSnapshotKey, findQuery, findOcr, findOpen, findInvalidated])
+  // Native PDF comments: the listing is keyed by the binder's pages, order, rotation and source
+  // revisions, so a reorder, rotation or changed source discards any location indicator.
+  const commentsPlan = useMemo(() => makeCommentsPlan(session, binderPath, liveDocumentId.current),
+    [session.pages, session.sources, binderPath])
+  const commentsContextKey = commentsPlan.key
+  const displayedCommentHighlight = commentHighlight?.contextKey === commentsContextKey &&
+    commentHighlight.comment.pageId === currentId ? commentHighlight.comment : null
+  useEffect(() => { setCommentHighlight(null) }, [commentsContextKey])
+  useEffect(() => {
+    if (commentHighlight && commentHighlight.comment.pageId !== currentId) setCommentHighlight(null)
+  }, [commentHighlight, currentId])
+  // The indicator is temporary: it also ends on its own.
+  useEffect(() => {
+    if (!commentHighlight) return
+    const timer = window.setTimeout(() => setCommentHighlight(null), 10_000)
+    return () => window.clearTimeout(timer)
+  }, [commentHighlight])
+  const revealComment = useCallback((comment: BinderComment) => {
+    // Navigation only: no mark, binder, undo or audit state is touched.
+    cancelFindSelection()
+    sourceJumpRequest.current += 1
+    setSourceHighlight(null)
+    setCurrentId(comment.pageId)
+    setSelected(new Set([comment.pageId]))
+    setCommentHighlight({ comment, contextKey: commentsContextKey })
+    setCommentJumpSeq((number) => number + 1)
+  }, [cancelFindSelection, commentsContextKey])
+  const clearCommentHighlight = useCallback(() => setCommentHighlight(null), [])
   const liveRevisionSession = useRef(serializedSession)
   if (liveRevisionSession.current !== serializedSession) {
     liveRevisionSession.current = serializedSession
@@ -4207,6 +4240,10 @@ export default function App(): React.JSX.Element {
                   setTouchOutlineOpen(false)
                 }}
               />
+              <CommentsPanel session={session} plan={commentsPlan} currentId={currentId}
+                activeId={displayedCommentHighlight?.id ?? null}
+                onReveal={(comment) => { revealComment(comment); setTouchOutlineOpen(false) }}
+                onClear={clearCommentHighlight} />
               {selectedMark && (
                 <MarkInspector key={selectedMark.id} mark={selectedMark}
                   asset={selectedMark.assetId ? session.graphicAssets?.[selectedMark.assetId] : undefined}
@@ -4232,6 +4269,8 @@ export default function App(): React.JSX.Element {
               sourceJumpSeq={sourceJumpSeq}
               findHighlight={displayedFindHighlight}
               findJumpSeq={findJumpSeq}
+              commentHighlight={displayedCommentHighlight}
+              commentJumpSeq={commentJumpSeq}
               backToTapeSeq={backToTapeSeq}
               page={current}
               pageIndex={currentIndex}

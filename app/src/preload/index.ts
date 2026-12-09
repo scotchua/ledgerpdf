@@ -6,6 +6,7 @@ import type { DocumentPropertiesSelection, DocumentPropertiesChanges, DocumentPr
 import type { StampLibrary } from '../shared/stamp-library'
 import type { GraphicAsset } from '../shared/graphic-stamps'
 import type { BinderFindBatchRequest, BinderFindBatchResult } from '../shared/binder-find'
+import type { BinderCommentsRequest, BinderCommentsResult } from '../shared/source-comments'
 import type { EditFontStrategy, EditCopyTargets, EditCopyEdit, EditCopyPreview, EditCopySaved, EditCopyContinued,
   EditCopyOriginalRequest, EditCopyOriginalSelection, EditCopyRecordedOrigin, ImageCopyEdit, ImageCopyPreview,
   ImageCopyReplacement, ImageCopyTargets } from '../shared/edit-copy'
@@ -84,6 +85,10 @@ const api = {
   /** Search at most 16 pages of one source opened by the person. */
   findBinderBatch: (request: BinderFindBatchRequest): Promise<BinderFindBatchResult> =>
     ipcRenderer.invoke('binder:findBatch', request),
+
+  /** Read-only native PDF comments of sources the person opened, one bounded page of rows. */
+  listBinderComments: (request: BinderCommentsRequest): Promise<BinderCommentsResult> =>
+    ipcRenderer.invoke('binder:comments', request),
 
   editCopyOpen: (): Promise<{ sourceId: string; name: string } | null> =>
     ipcRenderer.invoke('editCopy:open'),

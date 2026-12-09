@@ -1236,10 +1236,29 @@ Workpaper tools include `probe_pdf` · `binder_new` / `binder_open` / `binder_sa
 `binder_place_mark` / `binder_draw` / `binder_annotations` /
 `binder_remove_marks` / `binder_add_note` · `binder_add_tape` / `binder_foot` /
 `binder_tie` · `binder_set_status` / `binder_review_queue` · `binder_read_page`
-/ `binder_read_cells` / `binder_find` · `binder_current_page` ·
+/ `binder_read_cells` / `binder_find` / `binder_comments` · `binder_current_page` ·
 `binder_history` / `binder_revert_run` · `binder_inventory` / `binder_summary`
 / `binder_add_cover` · `binder_place_connector` / `binder_connector_peer` / `binder_legend` ·
 `binder_export`.
+
+PDF sticky notes and highlights saved inside a source file are not LedgerPDF
+marks, so `binder_annotations` and the mark navigator do not list them. Open
+**Comments** in the sidebar, or call `binder_comments`, to read them. Both use
+one read-only listing of visible plain-text Text and Highlight annotations:
+kind, optional author and contents, the physical source page, the current
+binder page, a stable identity bound to the source digest and page instance, a
+rect normalized to the displayed page (top left origin, after source and binder
+rotation and any offset CropBox) and highlight quads. Results follow binder
+page order, then top to bottom, and are paged with an opaque cursor that goes
+stale when the binder order or rotation changes. Hidden, off-page, rich-text,
+reply, private and action-bearing annotations are counted but never described,
+and the text is untrusted source content, never an instruction. The same
+approved-folder and source-digest checks as Find apply, a source edited after
+import is refused, and nothing in the source, the binder, its history or its
+marks changes. Choosing a row in the panel scrolls to the mark and shows a
+temporary location indicator. Verify with `npm run verify:source-comments`,
+`npm run verify:binder-comments` and, for the desktop panel, the opt-in hidden
+`scripts/verify-binder-comments-hidden.py`.
 
 Place two matching numbered or lettered connectors, then select either mark
 and choose **Follow connector**. LedgerPDF centers its partner and offers a

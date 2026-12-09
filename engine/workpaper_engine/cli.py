@@ -58,6 +58,9 @@ def handle(command: dict) -> dict:
         return {"ok": True, "probe": probe_pdf(command["path"])}
     if cmd == "text":
         return {"ok": True, "text": extract_text(command)}
+    if cmd == "source_comments":
+        from .source_comments import source_comments
+        return {"ok": True, "result": source_comments(command)}
     if cmd == "extract_info":
         from .extract_pages import extract_info
         return {"ok": True, "result": extract_info(command)}
@@ -234,6 +237,13 @@ def main() -> int:
             result = {"ok": False, "error": (
                 "ACCESSIBILITY_SOURCE_CHANGED" if isinstance(exc, AccessibilitySourceChanged)
                 else "ACCESSIBILITY_OPERATION_REFUSED")}
+        elif isinstance(command, dict) and command.get("cmd") == "source_comments":
+            # Paths, parser diagnostics and annotation text never travel in an
+            # error. Only the two fixed, path-free refusals can leave.
+            from .source_comments import REFUSED, CommentsRefusal, CommentsSourceChanged
+            result = {"ok": False,
+                      "error": str(exc) if isinstance(exc, (CommentsRefusal, CommentsSourceChanged))
+                      else REFUSED}
         elif isinstance(command, dict) and command.get("cmd") == "recipient_page_preview":
             # Source paths and parser diagnostics can contain client text. The
             # preview operation reports only its fixed refusal messages, never

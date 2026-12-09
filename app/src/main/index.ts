@@ -44,6 +44,7 @@ import { checkGraphicAsset, type GraphicAsset } from '../shared/graphic-stamps'
 import { argvOpenTarget } from '../shared/argv-open'
 import { acquireBinderLock, type BinderLease } from '../shared/binder-lock'
 import { authorizeBinderFindSource, findBinderBatch } from './binder-find'
+import { listBinderComments, safeCommentsError } from './source-comments'
 import { registerEditCopyIpc } from './edit-copy'
 import { registerExceptionWorkbookIpc } from './exception-register'
 import { registerFormCopyIpc } from './form-copy'
@@ -910,6 +911,16 @@ function registerIpc(): void {
   ipcMain.handle('binder:findBatch', async (event, request: unknown) => {
     assertTrustedIpc(event)
     const result = await findBinderBatch(request, { authorizePath: openedSearchSource, runEngine })
+    assertTrustedIpc(event)
+    return result
+  })
+
+  // Same person-opened / live-granted source gate as Find; read-only, no binder state.
+  ipcMain.handle('binder:comments', async (event, request: unknown) => {
+    assertTrustedIpc(event)
+    // Errors can carry file paths; only fixed text crosses to the renderer.
+    const result = await listBinderComments(request, { authorizePath: openedSearchSource, runEngine })
+      .catch((error: unknown) => { throw new Error(safeCommentsError(error)) })
     assertTrustedIpc(event)
     return result
   })

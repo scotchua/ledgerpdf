@@ -7,6 +7,16 @@ Versioning once a stable compatibility promise is published.
 
 ### Added
 
+- Added read-only review of native PDF sticky notes and highlights. A
+  **Comments** panel in the desktop sidebar and the public `binder_comments`
+  MCP tool share one source-based listing (kind, author, contents, source and
+  binder page, a digest-bound identity per page instance, a displayed top-left
+  rect and highlight quads) that respects source and binder rotation and an
+  offset CropBox. Choosing a row scrolls to the mark and shows a temporary
+  location indicator. Hidden, off-page, private and action-bearing annotations
+  are never described, listings are bounded and cursor-paged, a source changed
+  after import is refused, and no source, binder, history or LedgerPDF mark is
+  modified.
 - Added a per-finding Resolve or Waive decision for footing exceptions in the
   Review center (confirmation, required reason and initials, retained time and
   attribution). Open and decided findings are counted and read separately; the
