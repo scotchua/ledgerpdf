@@ -586,6 +586,65 @@ def make_native_note(
     return pdf.make_indirect(annot)
 
 
+#: Marker colors of a standard text Highlight. They are annotation CONTENT (the same
+#: values go into /C and into the appearance), not UI theme.
+TEXT_HIGHLIGHT_COLORS: dict[str, tuple[float, float, float]] = {
+    "yellow": (1.0, 0.92, 0.23),
+    "green": (0.55, 0.9, 0.45),
+    "blue": (0.55, 0.8, 1.0),
+    "pink": (1.0, 0.6, 0.8),
+}
+
+
+def make_text_highlight(
+    pdf: pikepdf.Pdf,
+    spec: dict,
+    nm: str,
+) -> pikepdf.Object:
+    """A standard /Highlight annotation over USER-SPACE line boxes.
+
+    `spec` carries {quads: [(x0, y0, x1, y1), ...] in page user space, one per selected line,
+    color, author, by?, contents?}. Each box becomes one QuadPoints entry in the order every
+    reader expects (upper-left, upper-right, lower-left, lower-right) and one filled polygon
+    in the appearance. The appearance lives in the same user space as /Rect, so it needs no
+    /Matrix, whatever the page's own /Rotate. Multiply blending keeps the printed words
+    legible. A plain PDF comment: no /WPT_Kind, no /WPT_Data, no private binder payload.
+    The caller attaches /P and appends it to the page.
+    """
+    boxes = [tuple(float(v) for v in box) for box in spec["quads"]]
+    if not boxes:
+        raise ValueError("a highlight needs at least one line box")
+    red, green, blue = TEXT_HIGHLIGHT_COLORS[spec.get("color", "yellow")]
+    rect = (min(b[0] for b in boxes), min(b[1] for b in boxes),
+            max(b[2] for b in boxes), max(b[3] for b in boxes))
+    quad_points: list[float] = []
+    ops = ["q", "/GS0 gs", f"{red:.4f} {green:.4f} {blue:.4f} rg"]
+    for x0, y0, x1, y1 in boxes:
+        quad_points += [x0, y1, x1, y1, x0, y0, x1, y0]
+        ops.append(f"{x0:.4f} {y0:.4f} m {x1:.4f} {y0:.4f} l {x1:.4f} {y1:.4f} l {x0:.4f} {y1:.4f} l h f")
+    ops.append("Q")
+    form = pdf.make_stream(" ".join(ops).encode("ascii"))
+    form.Type = Name.XObject
+    form.Subtype = Name.Form
+    form.BBox = Array(list(rect))
+    form.Resources = Dictionary(ExtGState=Dictionary(GS0=Dictionary(
+        Type=Name.ExtGState, ca=1.0, CA=1.0, BM=Name.Multiply)))
+    annot = Dictionary(
+        Type=Name.Annot,
+        Subtype=Name.Highlight,
+        Rect=Array(list(rect)),
+        QuadPoints=Array(quad_points),
+        C=Array([red, green, blue]),
+        AP=Dictionary(N=form),
+        NM=String(nm),
+        T=String(_display_author(spec)),
+        F=4,  # Print flag, like every other mark this engine writes
+    )
+    if spec.get("contents"):
+        annot[Name("/Contents")] = String(str(spec["contents"]))
+    return pdf.make_indirect(annot)
+
+
 def graphic_image(pdf: pikepdf.Pdf, pixels: Image.Image) -> pikepdf.Stream:
     """One reusable RGB image resource, with a shared alpha mask if needed."""
     if pixels.mode != "RGBA":

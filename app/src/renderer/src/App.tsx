@@ -12,6 +12,7 @@ import { BinderFindPanel } from './components/BinderFindPanel'
 import { EditCopyWorkspace } from './components/EditCopyWorkspace'
 import { binderPageOriginal, reboundPageChoice } from './edit-copy-original'
 import { NativeNoteWorkspace } from './components/NativeNoteWorkspace'
+import { TextHighlightWorkspace } from './components/TextHighlightWorkspace'
 import { nativeNotePage, type NativeNotePage } from './native-note-page'
 import { ComparePagesWorkspace } from './components/ComparePagesWorkspace'
 import { PdfAccessibilityWorkspace } from './components/PdfAccessibilityWorkspace'
@@ -309,6 +310,8 @@ export default function App(): React.JSX.Element {
   /** The page a sticky-note copy was opened on, fixed at open so a later page change cannot retarget it. */
   const [noteCopyPage, setNoteCopyPage] = useState<NativeNotePage | null>(null)
   const noteCopyOpen = noteCopyPage !== null
+  const [highlightCopyPage, setHighlightCopyPage] = useState<NativeNotePage | null>(null)
+  const highlightCopyOpen = highlightCopyPage !== null
   const [compareOpen, setCompareOpen] = useState(false)
   const [accessibilityOpen, setAccessibilityOpen] = useState(false)
   const [documentPropertiesOpen, setDocumentPropertiesOpen] = useState(false)
@@ -3489,7 +3492,7 @@ export default function App(): React.JSX.Element {
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
       if (registerSnapshot) return
-      if (editCopyOpen || noteCopyOpen || compareOpen || accessibilityOpen || documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen) return
+      if (editCopyOpen || noteCopyOpen || highlightCopyOpen || compareOpen || accessibilityOpen || documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen) return
       // The send-out dialog owns the keyboard (Tab, Escape and every other key),
       // so no binder shortcut or typed letter acts through it, whatever has focus.
       if (sendPreflightOpen) return
@@ -3682,6 +3685,7 @@ export default function App(): React.JSX.Element {
     editCopyOpen,
     openEditCopy,
     noteCopyOpen,
+    highlightCopyOpen,
     compareOpen,
     accessibilityOpen,
     documentPropertiesOpen,
@@ -4252,11 +4256,18 @@ export default function App(): React.JSX.Element {
                 onClear={clearCommentHighlight}
                 notePage={nativeNotePage(session, current?.id)}
                 onAddNote={() => {
-                  if (noteCopyOpen || editCopyOpen || compareOpen || accessibilityOpen || documentPropertiesOpen ||
-                      formCopyOpen || extractOpen || grandTotalOpen || initialsPrompt || reviewOpen ||
-                      sendPreflightOpen || agentPanelOpen) return
+                  if (noteCopyOpen || highlightCopyOpen || editCopyOpen || compareOpen || accessibilityOpen ||
+                      documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen || initialsPrompt ||
+                      reviewOpen || sendPreflightOpen || agentPanelOpen) return
                   const target = nativeNotePage(session, current?.id)
                   if (target) setNoteCopyPage(target)
+                }}
+                onAddHighlight={() => {
+                  if (noteCopyOpen || highlightCopyOpen || editCopyOpen || compareOpen || accessibilityOpen ||
+                      documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen || initialsPrompt ||
+                      reviewOpen || sendPreflightOpen || agentPanelOpen) return
+                  const target = nativeNotePage(session, current?.id)
+                  if (target) setHighlightCopyPage(target)
                 }} />
               {selectedMark && (
                 <MarkInspector key={selectedMark.id} mark={selectedMark}
@@ -4684,6 +4695,7 @@ export default function App(): React.JSX.Element {
         binderPage={binderPageOriginal(session, current?.id)}
         reboundPage={reboundPageChoice(session, current?.id)} />}
       {noteCopyPage && <NativeNoteWorkspace page={noteCopyPage} onClose={() => setNoteCopyPage(null)} />}
+      {highlightCopyPage && <TextHighlightWorkspace page={highlightCopyPage} onClose={() => setHighlightCopyPage(null)} />}
       {formCopyOpen && <FormCopyWorkspace onClose={() => setFormCopyOpen(false)} />}
       {extractOpen && (extractMode === 'redact'
         ? <RedactionCopyWorkspace onClose={() => setExtractOpen(false)} />

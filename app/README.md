@@ -1426,6 +1426,53 @@ Check it with `npm run verify:native-note` (public MCP), `pytest
 tests/test_native_note_copy.py` in `engine/` (engine), and, on a machine that
 allows a hidden desktop, `scripts/verify-native-note-hidden.py` (real window).
 
+Choose **Highlight text…** in the **Comments** panel to put a standard PDF
+highlight on the printed words you choose, in a separate copy of the page you
+are viewing. Enter the full author name (and an optional comment), then click
+the first word on the rendered page and the last one. The range may cross a
+line break: one highlight rectangle is drawn per line, never one stretched over
+several. To pick one occurrence of a repeated word, type it under **Find
+repeated words**; each occurrence is listed with its line and the words around
+it. Check the preview, which is drawn from the new copy, and save to a new
+file. Words that are hidden, covered by other content, rotated, overlapping or
+off the visible page are dimmed and cannot be chosen, and a scan with no
+printed text cannot be highlighted. Page rotation, an offset CropBox and a
+binder rotation are applied for you. Cancel, a destination that already
+exists, or a source that changed after the preview leaves every file
+unchanged. The original PDF and the open binder are never edited, earlier
+annotations and page content are kept, and `binder_comments` lists the
+highlight, with its quads, once the copy is added to a binder. It is not a
+LedgerPDF review mark and not the drawn highlighter (`H`), which is unchanged.
+
+The renderer only sends word positions and the text it expects. The engine reads
+the page text from the exact bytes whose SHA-256 you opened, derives each line's
+quadrilateral from pdfium's character geometry through the same CropBox and
+rotation mapping the marks use, and checks the saved copy three ways: the
+earlier annotations and page content serialize unchanged, the comment reader
+returns exactly one new Highlight with the planned quads, and an independent
+render changes only inside the chosen lines.
+
+The corresponding agent tools are `text_highlight_find`,
+`text_highlight_preview` and `text_highlight_apply`. `text_highlight_find` takes
+a 1-based physical page and 1 to 32 words, and returns at most 25 matches per
+call (`offset` continues), each with `start_word` and `end_word` (positions in
+the page's word sequence, so repeated words are different matches), its
+occurrence N of M, line, the words around it, a displayed rect and whether it is
+selectable. Preview and apply take the source SHA-256, the page, `startWord`,
+`endWord`, the `expectedText` of that range, an author of 1 to 120 characters,
+an optional comment and a color; apply also needs the preview ID and a new
+`output` path, and it is unavailable during live access. To highlight from one
+occurrence to another, use the first match's `start_word` and the second's
+`end_word`. Callers never supply coordinates. An agent's author is always shown
+with "(AI)". Results contain no page image. Documents with scripts, signatures,
+layers or attachments are refused.
+
+Check it with `npm run verify:text-highlight` (public MCP), `pytest
+tests/test_text_highlight_copy.py` in `engine/` (engine), and, on a machine
+that allows a hidden desktop, `scripts/verify-text-highlight-hidden.py` (real
+window). Text drawn rotated in the page's own coordinate space is not supported
+yet and is reported as not selectable.
+
 **Redact a PDF copy** is available in the desktop and touch tools. Choose a
 saved PDF and physical page, then drag across the page or enter the four
 edges as percentages from its top left. Inspect the black rectangle in

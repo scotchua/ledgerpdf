@@ -7,6 +7,23 @@ Versioning once a stable compatibility promise is published.
 
 ### Added
 
+- Added a standard PDF text highlight on selected printed words, written to a
+  separate copy of a PDF. **Highlight text…** in the desktop **Comments** panel
+  opens a native-dialog workspace for the current physical page: click the first
+  and last word on the rendered page (a range may cross a line break), or find a
+  repeated word and choose one occurrence, preview, and save to a new file.
+  The public `text_highlight_find`, `text_highlight_preview` and
+  `text_highlight_apply` MCP tools give bounded discovery (25 matches per call,
+  occurrence N of M, line and surrounding words), then bind the source SHA-256,
+  physical page, exact word range, expected text, author and preview ID. The
+  engine derives one quadrilateral per selected line from the PDF's own text and
+  page geometry (rotation, offset CropBox and binder rotation included), never
+  from caller geometry, and refuses stale, hidden, covered, rotated, overlapping
+  or off-page text, changed sources, existing destinations and unsafe documents.
+  The result is a plain /Highlight annotation (QuadPoints, appearance, author,
+  "(AI)" for an agent) that `binder_comments` lists with its quads; earlier
+  annotations, page content, the source and the binder are unchanged. The
+  binder's drawn highlighter (`binder_draw`) is unchanged.
 - Added an ordinary native sticky note written to a separate copy of a PDF.
   **Add note…** in the desktop **Comments** panel opens a native-dialog
   workspace for the current physical page: enter the author and text, click the

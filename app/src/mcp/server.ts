@@ -87,6 +87,11 @@ import { noteApplySchema, noteAuthorSchema, noteContentsSchema, noteCoordinateSc
   noteInfoSchema, notePageNumberSchema, notePreviewSchema, noteShaSchema, publicNoteResult,
   safeNoteError, visibleNoteAuthor } from './native-note'
 import { normalizeNoteAuthor, normalizeNoteContents } from '../shared/native-note'
+import { highlightApplySchema, highlightAuthorSchema, highlightColorSchema, highlightContentsSchema,
+  highlightExpectedTextSchema, highlightFindSchema, highlightLimitSchema, highlightPageNumberSchema,
+  highlightPreviewSchema, highlightQuerySchema, highlightShaSchema, highlightWordSchema,
+  normalizeExpectedText, normalizeHighlightContents, publicHighlightResult, safeHighlightError,
+  visibleHighlightAuthor } from './text-highlight'
 import { searchableCopyBackendSchema, searchableCopyApplySchema,
   searchableCopyInfoSchema, searchableCopyPreviewSchema } from '../shared/searchable-copy'
 import { publicSearchableApply, publicSearchableInfo, publicSearchablePreview,
@@ -1490,6 +1495,186 @@ registerTool(
       return text(JSON.stringify(editCopySuccess(publicResult, cleaned), null, 2))
     } catch (error) {
       return fail(noteFailure(error) + (cleaned ? '' : ' Private temporary copy cleanup was incomplete.'))
+    }
+  }
+)
+
+// A standard PDF text Highlight on selected printed words, in a NEW copy of an explicit source PDF.
+// Not a workpaper mark and not binder_draw's highlighter (a Square): both keep their own export paths.
+// A caller names a physical page and a contiguous word range from text_highlight_find; every
+// quadrilateral is derived by the engine from the verified source text, never supplied.
+const highlightLiveRefusal = 'HIGHLIGHT_OPERATION_REFUSED: Text-highlight apply is unavailable during live access.'
+const highlightFailure = (error: unknown): string => {
+  const message = typeof error === 'string' ? error : error instanceof Error ? error.message : ''
+  if (message === highlightLiveRefusal) return highlightLiveRefusal
+  if (message.startsWith('Refusing to overwrite an existing destination')) return 'HIGHLIGHT_OUTPUT_EXISTS'
+  return safeHighlightError(error)
+}
+const highlightSourceSize = (size: number): void => {
+  if (!Number.isSafeInteger(size) || size < 0 || size > 128 * 1024 * 1024) throw new Error('HIGHLIGHT_UNSUPPORTED_PDF')
+}
+type HighlightDraft = { startWord: number; endWord: number; expectedText: string; author: string; contents?: string;
+  color: 'yellow' | 'green' | 'blue' | 'pink' }
+/** The engine's own words and range, echoed: a reply that disagrees with the request is not trusted. */
+const highlightEchoMatches = (parsed: { start_word: number; end_word: number; text: string; color: string;
+  author: string; attribution: string; contents?: string }, draft: HighlightDraft): boolean =>
+  parsed.start_word === draft.startWord && parsed.end_word === draft.endWord &&
+  parsed.text === normalizeExpectedText(draft.expectedText) && parsed.color === draft.color &&
+  parsed.attribution === 'agent' && parsed.author === visibleHighlightAuthor(draft.author, 'agent') &&
+  parsed.contents === normalizeHighlightContents(draft.contents)
+const highlightCommand = (digest: string, pageNumber: number, draft: HighlightDraft): object => {
+  const contents = normalizeHighlightContents(draft.contents)
+  return {
+    source_sha256: digest, page_index: pageNumber - 1, binder_rotate: 0, start_word: draft.startWord,
+    end_word: draft.endWord, expected_text: draft.expectedText, author: normalizeNoteAuthor(draft.author),
+    ...(contents === undefined ? {} : { contents }), color: draft.color, by: 'agent', include_images: false
+  }
+}
+
+registerTool(
+  'text_highlight_find',
+  {
+    title: 'Find printed words on one PDF page to highlight',
+    description: 'Search the printed words of a 1-based physical PDF page in an approved folder, before adding a standard PDF highlight to a new copy. Whole words, any case, edge punctuation ignored; a phrase may wrap across a line break. Every match returns start_word and end_word (positions in the page’s word sequence, so repeated words are different matches), occurrence N of M, its line, the words before and after, a displayed rect (nx/ny from the top-left, 0 to 1, after the page’s rotation and CropBox) and whether it is selectable (hidden, covered, rotated, overlapping or off-page text is not). At most 25 matches per call; pass offset to continue. To highlight from one occurrence to another, take start_word from the first match and end_word from the second. No file or binder is changed.',
+    inputSchema: {
+      path: editCopyPathSchema.describe('Existing regular PDF in an approved folder'),
+      pageNumber: highlightPageNumberSchema,
+      sourceSha256: highlightShaSchema.optional(),
+      query: highlightQuerySchema.describe('1 to 32 words, e.g. "Total" or "that the closing balance"'),
+      offset: z.number().int().min(0).max(100_000).default(0),
+      limit: highlightLimitSchema.default(10)
+    }
+  },
+  async ({ path: requested, pageNumber, sourceSha256, query, offset, limit }) => {
+    try {
+      const source = resolveEditCopyPdf(requested, 'finding words on a PDF page to highlight')
+      const info = statSync(source)
+      highlightSourceSize(info.size)
+      const digest = sha256FileSync(source)
+      if (sourceSha256 && sourceSha256.toLowerCase() !== digest) return fail('HIGHLIGHT_SOURCE_CHANGED')
+      const res = await runEngine({ cmd: 'text_highlight_find', path: source, page_index: pageNumber - 1,
+        binder_rotate: 0, query, offset, limit, ...(sourceSha256 ? { source_sha256: digest } : {}),
+        include_images: false })
+      if (!res.ok) return fail(safeHighlightError(res.error))
+      const parsed = highlightFindSchema.parse(res.result)
+      if (parsed.source_sha256 !== digest || parsed.page_index !== pageNumber - 1 || parsed.binder_rotation !== 0 ||
+          parsed.offset !== offset || parsed.matches.length > limit ||
+          parsed.query !== query.split(/\s+/).filter(Boolean).join(' ') ||
+          resolveEditCopyPdf(requested, 'finding words on a PDF page to highlight') !== source ||
+          !sameEditCopyFile(source, info.dev, info.ino) || sha256FileSync(source) !== digest) {
+        return fail('HIGHLIGHT_SOURCE_CHANGED')
+      }
+      return text(JSON.stringify({ ok: true, result: publicHighlightResult(parsed, 'find') }, null, 2))
+    } catch (error) {
+      return fail(highlightFailure(error))
+    }
+  }
+)
+
+registerTool(
+  'text_highlight_preview',
+  {
+    title: 'Preview a standard text highlight on a PDF page',
+    description: 'Validate one highlight: source SHA-256, 1-based physical page, a CONTIGUOUS word range from text_highlight_find (startWord to endWord, at most 400 words) and the exact text you expect that range to read, a full author (1 to 120 characters), an optional comment and a color. The engine derives one quadrilateral per selected line from the PDF’s own text; you never supply geometry. Refused if the text no longer matches the range (stale), or the range includes hidden, covered, rotated, overlapping or off-page text. Returns the text, occurrence N of M, line, context, one displayed rect per line, the author as a PDF reader will show it (an agent’s name is always shown with “(AI)”) and a preview ID. No file or binder is changed.',
+    inputSchema: {
+      path: editCopyPathSchema,
+      pageNumber: highlightPageNumberSchema,
+      sourceSha256: highlightShaSchema,
+      startWord: highlightWordSchema.describe('start_word of the first word, from text_highlight_find'),
+      endWord: highlightWordSchema.describe('end_word of the last word, from text_highlight_find'),
+      expectedText: highlightExpectedTextSchema.describe('The words of the range, exactly as text_highlight_find returned them'),
+      author: highlightAuthorSchema,
+      contents: highlightContentsSchema.optional(),
+      color: highlightColorSchema.default('yellow')
+    }
+  },
+  async ({ path: requested, pageNumber, sourceSha256, startWord, endWord, expectedText, author, contents, color }) => {
+    try {
+      const source = resolveEditCopyPdf(requested, 'previewing a PDF text highlight')
+      const info = statSync(source)
+      highlightSourceSize(info.size)
+      const digest = sourceSha256.toLowerCase()
+      if (sha256FileSync(source) !== digest) return fail('HIGHLIGHT_SOURCE_CHANGED')
+      const draft: HighlightDraft = { startWord, endWord, expectedText, author, contents, color }
+      const res = await runEngine({ cmd: 'text_highlight_preview', path: source, ...highlightCommand(digest, pageNumber, draft) })
+      if (!res.ok) return fail(safeHighlightError(res.error))
+      const parsed = highlightPreviewSchema.parse(res.result)
+      if (parsed.source_sha256 !== digest || parsed.page_index !== pageNumber - 1 ||
+          parsed.binder_rotation !== 0 || !highlightEchoMatches(parsed, draft) ||
+          resolveEditCopyPdf(requested, 'previewing a PDF text highlight') !== source ||
+          !sameEditCopyFile(source, info.dev, info.ino) || sha256FileSync(source) !== digest) {
+        return fail('HIGHLIGHT_SOURCE_CHANGED')
+      }
+      return text(JSON.stringify({ ok: true, result: publicHighlightResult(parsed, 'preview') }, null, 2))
+    } catch (error) {
+      return fail(highlightFailure(error))
+    }
+  }
+)
+
+registerTool(
+  'text_highlight_apply',
+  {
+    title: 'Create a new PDF copy with one standard text highlight',
+    description: 'Write the exact previewed standard PDF Highlight (one QuadPoints quadrilateral per selected line) to a new, absent PDF in an approved folder. Requires the source SHA-256, the same page, word range, expected text, author, comment and color, and the preview ID. The highlight is a plain visible PDF comment (author shown with “(AI)”) that binder_comments lists once the copy is in a binder; the source and the working binder stay unchanged and every earlier annotation and page is kept. Refuses if the source changed, the range is stale or the destination exists. Unavailable during live access.',
+    inputSchema: {
+      path: editCopyPathSchema,
+      pageNumber: highlightPageNumberSchema,
+      sourceSha256: highlightShaSchema,
+      startWord: highlightWordSchema,
+      endWord: highlightWordSchema,
+      expectedText: highlightExpectedTextSchema,
+      author: highlightAuthorSchema,
+      contents: highlightContentsSchema.optional(),
+      color: highlightColorSchema.default('yellow'),
+      previewId: highlightShaSchema,
+      output: editCopyPathSchema
+    }
+  },
+  async ({ path: requested, pageNumber, sourceSha256, startWord, endWord, expectedText, author, contents, color,
+    previewId, output }) => {
+    if (owner) return fail(highlightLiveRefusal)
+    let cleaned = true
+    try {
+      const source = resolveEditCopyPdf(requested, 'reading a PDF for a text highlight')
+      const destination = resolveNewEditCopyPdf(output, source)
+      const info = statSync(source)
+      highlightSourceSize(info.size)
+      const digest = sourceSha256.toLowerCase()
+      if (sha256FileSync(source) !== digest) return fail('HIGHLIGHT_SOURCE_CHANGED')
+      await assertNoActiveLiveEndpoint()
+      const draft: HighlightDraft = { startWord, endWord, expectedText, author, contents, color }
+      const stage = createEditCopyStage(destination)
+      let publicResult: unknown
+      try {
+        const res = await runEngine({ cmd: 'text_highlight_apply', path: source,
+          ...highlightCommand(digest, pageNumber, draft), preview_id: previewId.toLowerCase(),
+          output_path: stage.file })
+        if (!res.ok) throw new Error(safeHighlightError(res.error))
+        const prepared = highlightApplySchema.parse(res.result)
+        if (prepared.output_path !== stage.file || prepared.source_sha256 !== digest ||
+            prepared.page_index !== pageNumber - 1 || prepared.preview_id !== previewId.toLowerCase() ||
+            prepared.binder_rotation !== 0 || !highlightEchoMatches(prepared, draft)) {
+          throw new Error('HIGHLIGHT_VERIFY_FAILED')
+        }
+        publicResult = publicHighlightResult({ ...prepared, output_path: destination }, 'apply')
+        const liveSnapshot = await assertNoActiveLiveEndpoint()
+        publishEditCopyStage(stage, destination, prepared.output_sha256, () => {
+          if (owner) throw new Error(highlightLiveRefusal)
+          if (resolveEditCopyPdf(requested, 'reading a PDF for a text highlight') !== source ||
+              !sameEditCopyFile(source, info.dev, info.ino) || sha256FileSync(source) !== digest ||
+              resolveNewEditCopyPdf(output, source) !== destination) {
+            throw new Error('HIGHLIGHT_SOURCE_CHANGED')
+          }
+          assertLiveEndpointUnchanged(liveSnapshot)
+          if (owner) throw new Error(highlightLiveRefusal)
+        })
+      } finally {
+        cleaned = cleanupEditCopyStage(stage)
+      }
+      return text(JSON.stringify(editCopySuccess(publicResult, cleaned), null, 2))
+    } catch (error) {
+      return fail(highlightFailure(error) + (cleaned ? '' : ' Private temporary copy cleanup was incomplete.'))
     }
   }
 )

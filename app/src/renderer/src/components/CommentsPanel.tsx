@@ -15,7 +15,7 @@ const KIND_NAME: Record<CommentKind, string> = { Text: 'Note', Highlight: 'Highl
  * draws a temporary location indicator. It never edits a source, a LedgerPDF
  * review mark, the undo history or the saved binder.
  */
-export function CommentsPanel({ session, plan, currentId, activeId, onReveal, onClear, onAddNote, notePage }: {
+export function CommentsPanel({ session, plan, currentId, activeId, onReveal, onClear, onAddNote, onAddHighlight, notePage }: {
   session: Session
   plan: CommentsPlan
   /** The page the viewer is on. A late source check never overrides a newer move to another page. */
@@ -26,7 +26,9 @@ export function CommentsPanel({ session, plan, currentId, activeId, onReveal, on
   onClear: () => void
   /** Opens the separate-copy sticky note workflow for the page being viewed. */
   onAddNote?: () => void
-  /** What the current page offers that workflow; its reason is shown when unavailable. */
+  /** Opens the separate-copy text highlight workflow for the page being viewed. */
+  onAddHighlight?: () => void
+  /** What the current page offers those workflows; its reason is shown when unavailable. */
   notePage?: NativeNotePage | null
 }): React.JSX.Element {
   const [open, setOpen] = useState(false)
@@ -96,9 +98,14 @@ export function CommentsPanel({ session, plan, currentId, activeId, onReveal, on
         aria-label="Add a sticky note to a copy of the current page"
         title={notePage?.available ? 'Add an ordinary PDF sticky note to a new copy of this page’s PDF'
           : notePage ? notePage.reason : 'Select a page first'}>Add note…</button>}
+      {onAddHighlight && <button type="button" className="comments-add-highlight" onClick={onAddHighlight}
+        disabled={!notePage?.available}
+        aria-label="Highlight printed text on a copy of the current page"
+        title={notePage?.available ? 'Highlight printed words with a standard PDF highlight in a new copy of this page’s PDF'
+          : notePage ? notePage.reason : 'Select a page first'}>Highlight text…</button>}
     </div>
-    {onAddNote && notePage && !notePage.available && open &&
-      <p className="comments-note-reason" role="status">Sticky note copy unavailable: {notePage.reason}</p>}
+    {(onAddNote || onAddHighlight) && notePage && !notePage.available && open &&
+      <p className="comments-note-reason" role="status">Sticky note and highlight copies unavailable: {notePage.reason}</p>}
     {open && <div id={bodyId} className="comments-body"
       onKeyDown={(event) => {
         if (event.key === 'Escape') { event.stopPropagation(); clear.current(); return }

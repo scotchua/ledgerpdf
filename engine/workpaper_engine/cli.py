@@ -94,6 +94,9 @@ def handle(command: dict) -> dict:
     if cmd in ("native_note_info", "native_note_preview", "native_note_apply"):
         from .native_note_copy import native_note
         return {"ok": True, "result": native_note(command, cmd.removeprefix("native_note_"))}
+    if cmd in ("text_highlight_info", "text_highlight_find", "text_highlight_preview", "text_highlight_apply"):
+        from .text_highlight_copy import text_highlight
+        return {"ok": True, "result": text_highlight(command, cmd.removeprefix("text_highlight_"))}
     if cmd in ("extract_preview", "extract_apply"):
         from .extract_pages import extract_selection
         return {"ok": True, "result": extract_selection(command, apply=cmd == "extract_apply")}
@@ -256,6 +259,15 @@ def main() -> int:
             result = {"ok": False,
                       "error": str(exc) if isinstance(exc, NoteRefusal)
                       else "NOTE_OPERATION_REFUSED: The PDF note copy could not be prepared."}
+        elif isinstance(command, dict) and command.get("cmd") in {
+            "text_highlight_info", "text_highlight_find", "text_highlight_preview", "text_highlight_apply"
+        }:
+            # Document text and paths never leave in an error: only the fixed,
+            # path-free HIGHLIGHT_* refusal text does.
+            from .text_highlight_copy import HighlightRefusal
+            result = {"ok": False,
+                      "error": str(exc) if isinstance(exc, HighlightRefusal)
+                      else "HIGHLIGHT_OPERATION_REFUSED: The PDF highlight copy could not be prepared."}
         elif isinstance(command, dict) and command.get("cmd") == "recipient_page_preview":
             # Source paths and parser diagnostics can contain client text. The
             # preview operation reports only its fixed refusal messages, never

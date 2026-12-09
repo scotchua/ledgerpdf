@@ -51,6 +51,7 @@ import { registerFormCopyIpc } from './form-copy'
 import { registerDocumentPropertiesIpc } from './document-properties'
 import { registerExtractPagesIpc } from './extract-pages'
 import { registerNativeNoteIpc } from './native-note'
+import { registerTextHighlightIpc } from './text-highlight'
 import { registerComparePagesIpc } from './compare-pages'
 import { registerPdfAccessibilityIpc } from './pdf-accessibility'
 import { registerRecipientPagePreviewIpc } from './recipient-page-preview'
@@ -985,6 +986,14 @@ function registerIpc(): void {
   registerNativeNoteIpc({
     assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest,
     // Person-opened inputs only, like Edit a copy. An agent-pushed source never receives a note copy.
+    authorizeOriginal: (candidate) => authorizeBinderFindSource(candidate, {
+      allowedInputs, openedInputCanonical, agentSessionCanonical: new Map(), currentAgentRoots: []
+    }),
+    isActiveWorkingCopy
+  })
+  registerTextHighlightIpc({
+    assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest,
+    // Person-opened inputs only, like the sticky note copy. An agent-pushed source never receives a highlight copy.
     authorizeOriginal: (candidate) => authorizeBinderFindSource(candidate, {
       allowedInputs, openedInputCanonical, agentSessionCanonical: new Map(), currentAgentRoots: []
     }),

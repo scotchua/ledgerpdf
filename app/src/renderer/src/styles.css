@@ -4648,6 +4648,29 @@ button.preflight-anyway.armed:hover:not(:disabled) {
 .note-copy-marker { position: absolute; transform: translate(-50%, -50%); box-sizing: border-box; min-width: 8px; min-height: 8px;
   border: 2px dashed #b42318; background: rgb(255 211 67 / 0.35); pointer-events: none; }
 
+/* Text highlight copy: every printed word of the page is a button laid over the rendered page. */
+.comments-add-highlight { min-height: 28px; }
+.comments-panel .panel-head { flex-wrap: wrap; gap: 4px; }
+.text-highlight-stage { cursor: default; }
+/* Selectors are deliberately more specific than the global button hover and disabled rules, which
+   would otherwise paint an opaque fill over, or fade, the printed word underneath. */
+.text-highlight-stage button.text-highlight-word { position: absolute; box-sizing: border-box; margin: 0; padding: 0;
+  min-height: 0; min-width: 0; border: 1px solid transparent; border-radius: 2px; background: transparent; cursor: pointer; opacity: 1; }
+.text-highlight-stage button.text-highlight-word:hover:not(:disabled):not(.primary) {
+  background: rgb(255 211 67 / 0.25); border-color: rgb(180 35 24 / 0.45); }
+.text-highlight-stage button.text-highlight-word:active:not(:disabled):not(.primary) { background: rgb(255 211 67 / 0.4); }
+.text-highlight-stage button.text-highlight-word:focus-visible { outline: 2px solid #1d4ed8; outline-offset: 1px; z-index: 2; }
+.text-highlight-stage button.text-highlight-word.is-chosen,
+.text-highlight-stage button.text-highlight-word.is-chosen:hover:not(:disabled):not(.primary) {
+  background: rgb(255 211 67 / 0.5); border-color: #b42318; }
+.text-highlight-stage button.text-highlight-word:disabled { opacity: 1; }
+.text-highlight-stage button.text-highlight-word.is-unavailable { cursor: not-allowed; background: rgb(120 120 120 / 0.22); }
+.text-highlight-matches { display: grid; gap: 4px; max-height: 22dvh; overflow: auto; }
+.text-highlight-match { display: grid; gap: 2px; text-align: left; padding: 6px 8px; min-height: 36px; font-size: 13px; }
+.text-highlight-match[aria-pressed='true'] { border-color: #b42318; box-shadow: inset 3px 0 0 #b42318; }
+.text-highlight-match-where { font-size: 11px; font-weight: 600; color: var(--muted); }
+.text-highlight-match mark { background: rgb(255 211 67 / 0.6); color: inherit; }
+
 .grand-total-backdrop {
   position: fixed; inset: 0; z-index: 500; padding: 16px;
   display: grid; place-items: center; background: rgb(17 30 34 / 0.55);

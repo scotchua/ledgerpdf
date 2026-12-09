@@ -9,6 +9,8 @@ import type { BinderFindBatchRequest, BinderFindBatchResult } from '../shared/bi
 import type { BinderCommentsRequest, BinderCommentsResult } from '../shared/source-comments'
 import type { NativeNoteDraft, NativeNoteOpenRequest, NativeNotePreview, NativeNoteSaved,
   NativeNoteSelection } from '../shared/native-note'
+import type { TextHighlightDraft, TextHighlightOpenRequest, TextHighlightPreview, TextHighlightSaved,
+  TextHighlightSelection } from '../shared/text-highlight'
 import type { EditFontStrategy, EditCopyTargets, EditCopyEdit, EditCopyPreview, EditCopySaved, EditCopyContinued,
   EditCopyOriginalRequest, EditCopyOriginalSelection, EditCopyRecordedOrigin, ImageCopyEdit, ImageCopyPreview,
   ImageCopyReplacement, ImageCopyTargets } from '../shared/edit-copy'
@@ -100,6 +102,15 @@ const api = {
   nativeNoteSave: (noteId: string, draft: NativeNoteDraft, previewId: string): Promise<NativeNoteSaved | null> =>
     ipcRenderer.invoke('nativeNote:save', noteId, draft, previewId),
   nativeNoteClose: (noteId: string): Promise<void> => ipcRenderer.invoke('nativeNote:close', noteId),
+
+  /** A standard text highlight on chosen printed words in a separate copy of the page being viewed; main re-verifies the source. */
+  textHighlightOpen: (request: TextHighlightOpenRequest): Promise<TextHighlightSelection> =>
+    ipcRenderer.invoke('textHighlight:open', request),
+  textHighlightPreview: (highlightId: string, draft: TextHighlightDraft): Promise<TextHighlightPreview> =>
+    ipcRenderer.invoke('textHighlight:preview', highlightId, draft),
+  textHighlightSave: (highlightId: string, draft: TextHighlightDraft, previewId: string): Promise<TextHighlightSaved | null> =>
+    ipcRenderer.invoke('textHighlight:save', highlightId, draft, previewId),
+  textHighlightClose: (highlightId: string): Promise<void> => ipcRenderer.invoke('textHighlight:close', highlightId),
 
   editCopyOpen: (): Promise<{ sourceId: string; name: string } | null> =>
     ipcRenderer.invoke('editCopy:open'),
