@@ -189,7 +189,7 @@ with pikepdf.open(sys.argv[1]) as before, pikepdf.open(sys.argv[2]) as after:
   const added = inspected[2]
   assert.equal(added.subtype, '/Text')
   assert.equal(added.author, 'Review Agent (AI)')
-  assert(Math.abs((added.rect[2] - added.rect[0]) - 20) < 0.02 && Math.abs((added.rect[3] - added.rect[1]) - 20) < 0.02)
+  assert(Math.abs((added.rect[2] - added.rect[0]) - 24) < 0.02 && Math.abs((added.rect[3] - added.rect[1]) - 24) < 0.02)
   // For /Rotate 90 the displayed right edge is user up and displayed down is user right:
   // user x = CropBox left + ny * 450, user y = CropBox bottom + nx * 600.
   const cx = (added.rect[0] + added.rect[2]) / 2
