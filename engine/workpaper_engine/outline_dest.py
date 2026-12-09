@@ -25,7 +25,6 @@ VIEW_ARGS = {"Fit": 0, "FitB": 0, "FitH": 1, "FitV": 1, "FitBH": 1, "FitBV": 1,
 _MAX_ABS = 1e9
 _NAME_TREE_LIMIT = 20000
 _NAME_TREE_DEPTH = 32
-_SIX_PLACES = Decimal("0.000001")
 
 
 def _finite(value) -> int | float | None:
@@ -37,7 +36,18 @@ def _finite(value) -> int | float | None:
         return None
     if not math.isfinite(number) or abs(number) > _MAX_ABS:
         return None
-    return int(value) if isinstance(value, int) else number
+    if isinstance(value, int):
+        return int(value)
+    if isinstance(value, Decimal):
+        # The model and wire carry binary floats. A decimal operand is
+        # supported only when its shortest float spelling is the same value;
+        # otherwise it is unrepresentable and the view is reported, not rounded.
+        try:
+            if Decimal(repr(number)) != value:
+                return None
+        except ArithmeticError:
+            return None
+    return number
 
 
 def checked_view(mode, args) -> tuple[str, list[int | float | None]] | None:
@@ -74,7 +84,8 @@ def _operand(number: int | float | None):
         return None
     if isinstance(number, int) or float(number).is_integer():
         return int(number)
-    text = format(Decimal(repr(float(number))).quantize(_SIX_PLACES), "f")
+    # Exact shortest decimal of the value; no quantizing, no exponent form.
+    text = format(Decimal(repr(float(number))), "f")
     if "." in text:
         text = text.rstrip("0").rstrip(".")
     return Decimal(text or "0")

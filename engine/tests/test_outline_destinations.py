@@ -237,6 +237,33 @@ def test_legacy_bookmarks_without_a_view_still_export_fit(tmp_path):
         assert child.Dest[0].objgen == pdf.pages[0].obj.objgen and child.Dest[1] == Name.Fit
 
 
+def test_small_decimal_operands_survive_probe_save_reopen_and_export(tmp_path):
+    from decimal import Decimal
+    source = tmp_path / "source.pdf"
+    with pikepdf.new() as pdf:
+        pdf.add_blank_page(page_size=(612, 792))
+        page = pdf.pages[0].obj
+        _write_outline(pdf, [
+            ("tiny", {"Dest": Array([page, Name("/XYZ"), Decimal("0.0000004"),
+                                     Decimal("12.1234567"), Decimal("0.0000001")])}),
+            ("long", {"Dest": Array([page, Name("/XYZ"), 1, 2,
+                                     Decimal("0.12345678901234567890")])}),
+        ])
+        pdf.save(source)
+    info = probe_pdf(str(source))
+    nodes = _by_title(info)
+    assert nodes["tiny"]["dest"]["args"] == [4e-07, 12.1234567, 1e-07]
+    # Unrepresentable operand: page kept, view reported, never rounded.
+    assert "dest" not in nodes["long"] and nodes["long"]["dest_page"] == 0
+    output = tmp_path / "out.pdf"
+    _export(source, output, [(0, False)], _bookmarks(info))
+    with pikepdf.open(output) as pdf:
+        dest = list(pdf.Root.Outlines.First.Dest)
+        assert [Decimal(str(v)) for v in dest[2:]] == [
+            Decimal("0.0000004"), Decimal("12.1234567"), Decimal("0.0000001")]
+        assert Decimal(str(dest[4])) != 0
+
+
 @pytest.mark.parametrize("mode,args,ok", [
     ("XYZ", [None, None, None], True), ("XYZ", [0, 0, 0], True), ("FitH", [None], True),
     ("FitV", [1.5], True), ("FitR", [0, 0, 1, 1], True), ("Fit", [], True),
