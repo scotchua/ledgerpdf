@@ -11,6 +11,8 @@ import type { EditFontStrategy, EditCopyTargets, EditCopyEdit, EditCopyPreview, 
   ImageCopyReplacement, ImageCopyTargets } from '../shared/edit-copy'
 import type { FormCopyChange, FormCopyFields, FormCopyPreview, FormCopySaved, FormCopySelection,
   FormBatchPlan, FormBatchPreview } from '../shared/form-copy'
+import type { FormAuthorInspection, FormAuthorPlan, FormAuthorPreview, FormAuthorSaved,
+  FormAuthorSelection } from '../shared/form-author'
 import type { ExtractInfo, ExtractPlan, ExtractPreview, ExtractSaved, ExtractSelection } from '../shared/extract-pages'
 import type { CropPageInfo, CropPagePlan, CropPagePreview } from '../shared/crop-page'
 import type { SearchableCopyBackend, SearchableCopyPreview } from '../shared/searchable-copy'
@@ -123,6 +125,18 @@ const api = {
     ipcRenderer.invoke('formCopy:batchPreview', sourceId, plan),
   formCopyBatchSave: (sourceId: string, plan: FormBatchPlan, previewId: string): Promise<FormCopySaved | null> =>
     ipcRenderer.invoke('formCopy:batchSave', sourceId, plan, previewId),
+
+  /** Author a fillable PDF. Main picks the source and the output; the renderer holds opaque handles only. */
+  formAuthorChoose: (): Promise<FormAuthorSelection | null> => ipcRenderer.invoke('formAuthor:choose'),
+  /** One-based physical page: bounded raster, displayed size and document digest. */
+  formAuthorInspect: (sourceId: string, pageNumber: number): Promise<FormAuthorInspection> =>
+    ipcRenderer.invoke('formAuthor:inspect', sourceId, pageNumber),
+  formAuthorPreview: (sourceId: string, plan: FormAuthorPlan): Promise<FormAuthorPreview> =>
+    ipcRenderer.invoke('formAuthor:preview', sourceId, plan),
+  /** Resolves null when the save dialog is cancelled; the preview stays valid. */
+  formAuthorApply: (sourceId: string, plan: FormAuthorPlan, previewId: string): Promise<FormAuthorSaved | null> =>
+    ipcRenderer.invoke('formAuthor:apply', sourceId, plan, previewId),
+  formAuthorClose: (sourceId: string): Promise<void> => ipcRenderer.invoke('formAuthor:close', sourceId),
 
   extractPagesOpen: (mode?: 'extract' | 'crop' | 'searchable' | 'redact'): Promise<ExtractSelection | null> => ipcRenderer.invoke('extractPages:open', mode),
   extractPagesInfo: (sourceId: string): Promise<ExtractInfo> => ipcRenderer.invoke('extractPages:info', sourceId),
