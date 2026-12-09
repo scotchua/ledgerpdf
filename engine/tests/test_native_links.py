@@ -1,0 +1,237 @@
+"""Native named and explicit link destinations across binder assembly."""
+
+from __future__ import annotations
+
+import pikepdf
+import pytest
+from pikepdf import Array, Dictionary, Name, String
+
+from workpaper_engine import binder, session_store
+
+NAME = "review-point"
+RECT = [72, 700, 200, 720]
+
+
+def _pages(pdf, count: int, prefix: str) -> None:
+    for number in range(count):
+        page = pdf.add_blank_page(page_size=(612, 792))
+        page.obj[Name("/TestId")] = String(f"{prefix}{number}")
+
+
+def _link(value, *, kind: str) -> pikepdf.Object:
+    annot = Dictionary(Type=Name.Annot, Subtype=Name.Link, Rect=Array(RECT),
+                       Border=Array([0, 0, 0]))
+    if kind == "dest":
+        annot[Name("/Dest")] = value
+    else:
+        annot[Name("/A")] = Dictionary(S=Name.GoTo, D=value)
+    return annot
+
+
+def _add_tree(pdf, entries: list[tuple[str, object]]) -> None:
+    """A two-level name tree; unrelated entries sit in a separate leaf."""
+    decoy = pdf.make_indirect(Dictionary(
+        Limits=Array([String("alpha"), String("alpha")]),
+        Names=Array([String("alpha"), Array([pdf.pages[0].obj, Name.Fit])])))
+    flat = []
+    for key, value in entries:
+        flat.extend([String(key), value])
+    leaf = pdf.make_indirect(Dictionary(Names=Array(flat)))
+    pdf.Root[Name("/Names")] = Dictionary(Dests=pdf.make_indirect(
+        Dictionary(Kids=Array([decoy, leaf]))))
+
+
+def _source(path, prefix: str, *, store: str, kind: str, target: int, anchor: list) -> None:
+    with pikepdf.new() as pdf:
+        _pages(pdf, 3, prefix)
+        dest = Array([pdf.pages[target].obj, *anchor])
+        if store in ("tree", "both"):
+            _add_tree(pdf, [(NAME, dest)])
+        if store in ("legacy", "both"):
+            legacy = Dictionary()
+            legacy[f"/{NAME}"] = dest
+            pdf.Root[Name("/Dests")] = legacy
+        value = Name(f"/{NAME}") if store == "legacy" else String(NAME)
+        pdf.pages[0].obj[Name("/Annots")] = Array([pdf.make_indirect(_link(value, kind=kind))])
+        pdf.save(path)
+
+
+def _export(tmp_path, sources: dict, order: list[tuple[str, int]], *, flatten: bool,
+            name: str = "out.pdf") -> dict:
+    spec = {
+        "sources": {key: str(path) for key, path in sources.items()},
+        "pages": [{"id": f"p{n}", "source": key, "index": index}
+                  for n, (key, index) in enumerate(order)],
+        "flatten": flatten,
+        "output": str(tmp_path / name),
+    }
+    if not flatten:
+        spec["session"] = {"formatVersion": 7, "pages": []}
+    result = binder.export_binder(spec)
+    result["spec"] = spec
+    return result
+
+
+def _test_id(page) -> str:
+    return str(page.obj.get(Name("/TestId")))
+
+
+def _destinations(pdf) -> dict[str, tuple]:
+    """Link-bearing page id -> (target page id, mode, numeric arguments)."""
+    found = {}
+    for page in pdf.pages:
+        for annot in page.obj.get(Name.Annots, []):
+            if annot.get(Name.Subtype) != Name.Link:
+                continue
+            dest = annot.get(Name("/Dest"))
+            if dest is None:
+                dest = annot[Name("/A")][Name("/D")]
+            assert isinstance(dest, Array)
+            owners = [p for p in pdf.pages if p.obj.objgen == dest[0].objgen]
+            assert len(owners) == 1
+            found[_test_id(page)] = (
+                _test_id(owners[0]), str(dest[1]),
+                [None if v is None else float(v) for v in list(dest)[2:]])
+    return found
+
+
+EXPECTED = {
+    "A0": ("A2", "/XYZ", [72.0, 600.0, 0.0]),
+    "B0": ("B1", "/FitH", [500.0]),
+}
+INTERLEAVED = [("b", 2), ("a", 0), ("b", 1), ("a", 2), ("b", 0), ("a", 1)]
+
+
+def _two_sources(tmp_path, *, store: str, kind: str) -> dict:
+    a, b = tmp_path / "a.pdf", tmp_path / "b.pdf"
+    _source(a, "A", store=store, kind=kind, target=2, anchor=[Name.XYZ, 72, 600, 0])
+    _source(b, "B", store=store, kind=kind, target=1, anchor=[Name.FitH, 500])
+    return {"a": a, "b": b}
+
+
+@pytest.mark.parametrize("flatten", [False, True])
+@pytest.mark.parametrize("store,kind", [
+    ("tree", "dest"), ("tree", "goto"), ("legacy", "dest"), ("legacy", "goto"),
+    ("both", "dest"),
+])
+def test_same_name_in_two_sources_keeps_each_own_target(tmp_path, store, kind, flatten) -> None:
+    sources = _two_sources(tmp_path, store=store, kind=kind)
+    before = {key: path.read_bytes() for key, path in sources.items()}
+    result = _export(tmp_path, sources, INTERLEAVED, flatten=flatten)
+    assert result["link_warnings"] == []
+    with pikepdf.open(tmp_path / "out.pdf") as pdf:
+        assert [_test_id(p) for p in pdf.pages] == ["B2", "A0", "B1", "A2", "B0", "A1"]
+        assert _destinations(pdf) == EXPECTED
+        assert Name("/Names") not in pdf.Root and Name("/Dests") not in pdf.Root
+    assert {key: path.read_bytes() for key, path in sources.items()} == before
+
+
+@pytest.mark.parametrize("store,kind", [("tree", "dest"), ("legacy", "goto")])
+def test_links_survive_editable_reopen_and_reexport(tmp_path, store, kind) -> None:
+    sources = _two_sources(tmp_path, store=store, kind=kind)
+    _export(tmp_path, sources, INTERLEAVED, flatten=False, name="first.pdf")
+    first = tmp_path / "first.pdf"
+    clean = tmp_path / "clean.pdf"
+    session_store.clean_copy(str(first), str(clean))
+    with pikepdf.open(clean) as pdf:
+        assert _destinations(pdf) == EXPECTED
+        ids = [_test_id(p) for p in pdf.pages]
+    reordered = [("a", ids.index(page_id)) for page_id in
+                 ["A1", "B0", "A2", "B2", "A0", "B1"]]
+    for flatten in (False, True):
+        _export(tmp_path, {"a": clean}, reordered, flatten=flatten, name=f"second-{flatten}.pdf")
+        with pikepdf.open(tmp_path / f"second-{flatten}.pdf") as pdf:
+            assert [_test_id(p) for p in pdf.pages] == ["A1", "B0", "A2", "B2", "A0", "B1"]
+            assert _destinations(pdf) == EXPECTED
+
+
+def test_omitted_target_removes_only_the_named_link(tmp_path) -> None:
+    sources = _two_sources(tmp_path, store="tree", kind="dest")
+    result = _export(tmp_path, sources, [("a", 0), ("a", 1), ("b", 0), ("b", 1)], flatten=False)
+    assert any("named link" in warning for warning in result["link_warnings"])
+    with pikepdf.open(tmp_path / "out.pdf") as pdf:
+        assert _destinations(pdf) == {"B0": ("B1", "/FitH", [500.0])}
+        assert Name.Annots not in pdf.pages[0].obj
+
+
+@pytest.mark.parametrize("case", [
+    "undefined", "duplicate", "bad_mode", "bad_arg_count", "bad_rect",
+    "bad_number", "integer_page", "non_page", "dest_and_action",
+])
+def test_malformed_or_ambiguous_names_never_redirect(tmp_path, case) -> None:
+    path = tmp_path / "bad.pdf"
+    with pikepdf.new() as pdf:
+        _pages(pdf, 3, "A")
+        page = lambda n: pdf.pages[n].obj  # noqa: E731
+        entries = [(NAME, Array([page(1), Name.Fit]))]
+        link = _link(String(NAME), kind="dest")
+        if case == "undefined":
+            entries = [("other", Array([page(1), Name.Fit]))]
+        elif case == "duplicate":
+            entries = [(NAME, Array([page(1), Name.Fit])), (NAME, Array([page(2), Name.Fit]))]
+        elif case == "bad_mode":
+            entries = [(NAME, Array([page(1), Name("/Bogus")]))]
+        elif case == "bad_arg_count":
+            entries = [(NAME, Array([page(1), Name.XYZ, 1]))]
+        elif case == "bad_rect":
+            entries = [(NAME, Array([page(1), Name.FitR, 100, 100, 50, 50]))]
+        elif case == "bad_number":
+            entries = [(NAME, Array([page(1), Name.XYZ, String("x"), 0, 0]))]
+        elif case == "integer_page":
+            entries = [(NAME, Array([1, Name.Fit]))]
+        elif case == "non_page":
+            entries = [(NAME, Array([pdf.make_indirect(Dictionary(Foo=1)), Name.Fit]))]
+        elif case == "dest_and_action":
+            link[Name("/A")] = Dictionary(S=Name.GoTo, D=Array([page(2), Name.Fit]))
+        _add_tree(pdf, entries)
+        note = Dictionary(Type=Name.Annot, Subtype=Name.Text, Rect=Array([10, 10, 30, 30]),
+                          Contents=String("keep me"))
+        page(0)[Name("/Annots")] = Array([pdf.make_indirect(link), pdf.make_indirect(note)])
+        pdf.save(path)
+    result = _export(tmp_path, {"a": path}, [("a", 0), ("a", 1), ("a", 2)], flatten=False)
+    assert any("link was removed" in w or "named link" in w for w in result["link_warnings"])
+    with pikepdf.open(tmp_path / "out.pdf") as pdf:
+        assert _destinations(pdf) == {}
+        annots = list(pdf.pages[0].obj.Annots)
+        assert [str(a.Subtype) for a in annots] == ["/Text"]
+        assert str(annots[0].Contents) == "keep me"
+
+
+def test_nonlocal_actions_stay_untouched_and_explicit_links_follow_their_page(tmp_path) -> None:
+    path = tmp_path / "mixed.pdf"
+    with pikepdf.new() as pdf:
+        _pages(pdf, 3, "A")
+        _add_tree(pdf, [(NAME, Array([pdf.pages[2].obj, Name.Fit]))])
+        remote = Dictionary(Type=Name.Annot, Subtype=Name.Link, Rect=Array(RECT),
+                            A=Dictionary(S=Name("/GoToR"), F=String("other.pdf"), D=String(NAME)))
+        web = Dictionary(Type=Name.Annot, Subtype=Name.Link, Rect=Array(RECT),
+                         A=Dictionary(S=Name("/URI"), URI=String("https://example.com/x")))
+        explicit = _link(Array([pdf.pages[1].obj, Name.FitV, 40]), kind="dest")
+        pdf.pages[0].obj[Name("/Annots")] = Array(
+            [pdf.make_indirect(item) for item in (remote, web, explicit)])
+        pdf.save(path)
+    _export(tmp_path, {"a": path}, [("a", 2), ("a", 0), ("a", 1)], flatten=True)
+    with pikepdf.open(tmp_path / "out.pdf") as pdf:
+        remote, web, explicit = list(pdf.pages[1].obj.Annots)
+        assert str(remote.A.S) == "/GoToR" and str(remote.A.F) == "other.pdf"
+        assert isinstance(remote.A.D, String) and str(remote.A.D) == NAME
+        assert str(web.A.URI) == "https://example.com/x"
+        assert explicit.Dest[0].objgen == pdf.pages[2].obj.objgen
+        assert str(explicit.Dest[1]) == "/FitV" and float(explicit.Dest[2]) == 40.0
+
+
+def test_duplicate_source_page_and_cyclic_tree(tmp_path) -> None:
+    path = tmp_path / "loop.pdf"
+    with pikepdf.new() as pdf:
+        _pages(pdf, 3, "A")
+        _add_tree(pdf, [(NAME, Array([pdf.pages[2].obj, Name.Fit]))])
+        tree = pdf.Root.Names.Dests
+        tree.Kids.append(tree)  # a cycle must neither hang nor hide the entry
+        pdf.pages[0].obj[Name("/Annots")] = Array(
+            [pdf.make_indirect(_link(String(NAME), kind="goto"))])
+        pdf.save(path)
+    _export(tmp_path, {"a": path}, [("a", 0), ("a", 2), ("a", 0)], flatten=False)
+    with pikepdf.open(tmp_path / "out.pdf") as pdf:
+        for number in (0, 2):
+            annot = list(pdf.pages[number].obj.Annots)[0]
+            assert annot.A.D[0].objgen == pdf.pages[1].obj.objgen

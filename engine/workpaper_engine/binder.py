@@ -36,7 +36,7 @@ from uuid import uuid4
 import pikepdf
 from pikepdf import Array, Name, OutlineItem
 
-from . import appearance, documents, graphic_stamps, images, session_store, sheets, shapes, status
+from . import appearance, documents, graphic_stamps, images, native_links, session_store, sheets, shapes, status
 from .bookmark_index import append_bookmark_index, plan_index
 from .page_labels import write_page_labels
 from .geometry import PageGeom, page_geom, visual_to_user
@@ -309,6 +309,11 @@ def export_binder(spec: dict) -> dict:
                             and annot.get(Name.Type, None) == Name.Annot
                         ):
                             annot[Name("/P")] = page.obj
+
+            # 2c. Native named and explicit local links keep their own target
+            #     page in the final order. Each name resolves in its own source.
+            link_warnings.extend(
+                native_links.remap_native_links(out, sources, spec["pages"]))
 
             def _annots_array(page_obj: pikepdf.Object) -> pikepdf.Object:
                 if Name.Annots not in page_obj:
