@@ -379,3 +379,42 @@ def test_page_template_signs_are_checked_in_the_rendered_gutter(tmp_path, rotati
         pdf.save(path)
     words = extract_text({"path": str(path), "validated_pdf_words": True})["pages"][0]["words"]
     assert [w["t"] for w in words] == ["825.00"]
+
+
+@pytest.mark.parametrize("stored,inherited", [(0, False), (90, False), (180, False),
+                                             (270, False), (90, True), (450, False), (-90, False)])
+def test_text_reports_the_source_rotation_that_word_coordinates_already_include(tmp_path, stored, inherited):
+    path = tmp_path / "turn.pdf"
+    sheet = canvas.Canvas(str(path), pagesize=(612, 792))
+    for label in ("Control", "Selected"):
+        sheet.drawString(90, 610, label)
+        sheet.showPage()
+    sheet.save()
+    rotated = tmp_path / "rotated.pdf"
+    with pikepdf.open(path, inherit_page_attributes=False) as pdf:
+        leaf = pdf.pages[1].obj
+        if inherited:
+            del leaf["/Rotate"]
+            leaf.Parent.Rotate = stored
+        else:
+            leaf.Rotate = stored
+        pdf.save(rotated)
+    with pikepdf.open(rotated, inherit_page_attributes=False) as pdf:
+        leaf = pdf.pages[1].obj
+        if inherited:
+            assert "/Rotate" not in leaf and leaf.Parent.Rotate == stored
+        else:
+            assert leaf.Rotate == stored
+    rotation = stored % 360
+    for extra in ({}, {"validated_pdf_words": True}):
+        spec = {"pages": [1], "words": True, **extra}
+        upright, = extract_text({"path": str(path), **spec})["pages"]
+        page, = extract_text({"path": str(rotated), **spec})["pages"]
+        assert page["index"] == 1 and page["source_rotate"] == rotation
+        word, = page["words"]
+        original, = upright["words"]
+        assert original["t"] == word["t"] == "Selected"
+        a, b, c, d = original["box"]
+        expected = {0: [a,b,c,d], 90: [1-d,a,1-b,c], 180: [1-c,1-d,1-a,1-b],
+                    270: [b,1-c,d,1-a]}[rotation]
+        assert word["box"] == pytest.approx(expected, abs=0.000011)

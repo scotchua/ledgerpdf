@@ -31,6 +31,8 @@ export type BinderFindBatchResult = {
 
 export type BinderFindWirePage = {
   index: number
+  /** The source page's own /Rotate, read by the engine from the verified bytes. */
+  source_rotate?: number
   text: string
   has_text: boolean
   words_truncated?: boolean
@@ -156,6 +158,53 @@ export function matchingWords(words: BinderFindWord[], text: string, needle: str
   return needle.includes(' ')
     ? phraseWords(words, text, needle, vertical)
     : words.filter((word) => word.t.toLowerCase().includes(needle))
+}
+
+/** A whole quarter turn normalised to 0, 90, 180 or 270; null for anything else. */
+export function quarterTurn(degrees: unknown): 0 | 90 | 180 | 270 | null {
+  if (typeof degrees !== 'number' || !Number.isInteger(degrees)) return null
+  const turn = ((degrees % 360) + 360) % 360
+  return turn % 90 === 0 ? (turn as 0 | 90 | 180 | 270) : null
+}
+
+/**
+ * The total clockwise turn between a source page's printed (upright user-space)
+ * frame and the binder's display: the source /Rotate plus the binder's own delta.
+ * Turns that cancel (source 90 with binder 270) give 0. Null if either is not a
+ * quarter turn.
+ */
+export function printedFrameTurn(sourceRotate: unknown, binderRotate: unknown): 0 | 90 | 180 | 270 | null {
+  const source = quarterTurn(sourceRotate)
+  const binder = quarterTurn(binderRotate)
+  return source === null || binder === null ? null : quarterTurn(source + binder)
+}
+
+function turnPoint(x: number, y: number, deg: number): [number, number] {
+  if (deg === 90) return [1 - y, x]
+  if (deg === 180) return [1 - x, 1 - y]
+  if (deg === 270) return [y, 1 - x]
+  return [x, y]
+}
+
+/**
+ * A display-space box in the printed frame, given the total turn from
+ * `printedFrameTurn`. Printed rows run along the printed x axis whatever the
+ * display orientation, so row and column decisions must use this frame.
+ */
+export function printedBox(box: BinderFindWord['box'], totalTurn: number): BinderFindWord['box'] {
+  const back = (360 - totalTurn) % 360
+  const [x0, y0, x1, y1] = box
+  const corners = [turnPoint(x0, y0, back), turnPoint(x1, y0, back), turnPoint(x1, y1, back), turnPoint(x0, y1, back)]
+  const xs = corners.map(([x]) => x)
+  const ys = corners.map(([, y]) => y)
+  return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]
+    .map((v) => Number(v.toFixed(5))) as BinderFindWord['box']
+}
+
+/** Centre of a word along the printed row (printed x), five decimals. This is the `px` binder_find prints. */
+export function printedColumn(box: BinderFindWord['box'], totalTurn: number): number {
+  const printed = printedBox(box, totalTurn)
+  return Number(((printed[0] + printed[2]) / 2).toFixed(5))
 }
 
 /** Engine coordinates already include PDF /Rotate; this applies the binder's additional turn. */

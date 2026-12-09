@@ -335,7 +335,34 @@ support for anything.
 - **`binder_foot`** adds a column and checks it against the stated total. **The
   tape it leaves IS the evidence** — it shows every addend, so a reviewer sees
   what was added rather than taking the sum on trust. Stamps `F` when it foots,
-  notes and flags when it does not.
+  notes and flags when it does not. When equal amounts sit in separate columns
+  of one printed row, each `sources` entry (and `statedSource`) may carry an
+  optional `columnNx`: the exact display `nx` that `binder_find` printed for that
+  hit, beside its row `context`. It is checked against the verified figure, the
+  chosen hit and its row, and breaks a tie only for non-overlapping columns on a
+  single printed row. Without it, every earlier success and refusal is unchanged.
+  - **The row is the printed row.** Row and column decisions use the source
+    page's upright frame (the frame the engine groups rows in), recovered from the
+    source PDF's `/Rotate`, which the engine reads from the verified bytes, plus
+    the binder rotation. The two turns combine, so turns that cancel (source 90,
+    binder 270) behave as upright. Physical geometry is never inferred from where
+    candidates happen to sit.
+  - **Breaking a tie at a quarter turn requires `columnPx`.** At 90 or 270
+    degrees, figures on the same printed row can share a display `nx`.
+    A unique row label still works at these turns. `binder_find` prints
+    `px` beside each selectable figure (its centre
+    along the printed row, five decimals); pass it as `columnPx` together with
+    `columnNx`. It is checked exactly against the raw bare amount and must pick
+    exactly one of the distinct, ink-validated columns. Swapped, wrong or missing
+    coordinates refuse. At 0 and 180 degrees `columnNx` alone still suffices
+    for a tie. At any turn a tie requires a verified source rotation in both
+    native text reads. An older engine response missing that field refuses the tie.
+  - **A column can break a tie only within one printed row.** When the same
+    context matches equal amounts on separate rows, the request is refused
+    even if their printed column positions differ. A unique row label can
+    still identify an occurrence.
+  - `columnPx` takes part in the request digest, so a retry with the same
+    `requestId` is idempotent only for the same choices.
 - Both take a `toleranceCents`, defaulting to **0 — exact**. What is material is
   the reviewer's call, not the tool's.
 

@@ -110,7 +110,7 @@ def _block(font: str, size, x, y, body: str, inside: str = "") -> str:
 
 def _fit_page(path: Path, *, upper="Invoice rate", lower="Invoice rate", neighbor=True,
               neighbor_x=NEIGHBOR_X, word_gap=None, clip=CLIP, prelude="", extra=None, mutate=None,
-              inside="", tail_gap=None) -> None:
+              inside="", tail_gap=None, base_text=BASE_TEXT, note="Paid draft note") -> None:
     _need_fonts()
     base = path.with_name(path.stem + "-base.pdf")
     canvas = Canvas(str(base), pagesize=(595.247, 841.861), invariant=1)
@@ -119,7 +119,7 @@ def _fit_page(path: Path, *, upper="Invoice rate", lower="Invoice rate", neighbo
     for face in ("LedgerFitRegular", "LedgerFitBold"):
         pdfmetrics.getFont(face)._assignState(canvas._doc, asciiReadable=False)
     canvas.setFont("LedgerFitRegular", 16)
-    canvas.drawString(40, 700, BASE_TEXT)
+    canvas.drawString(40, 700, base_text)
     canvas.setFont("LedgerFitBold", 16)
     canvas.drawString(40, 650, "Approved")
     canvas.showPage()
@@ -142,7 +142,7 @@ def _fit_page(path: Path, *, upper="Invoice rate", lower="Invoice rate", neighbo
             content += _block(r, 16, 56.8, y, _line(rc, text, word_gap, tail_gap), inside)
             if neighbor:
                 content += _block(b, 16, neighbor_x, y, f"[{_hex(bc, 'Approved')}]")
-        content += _block(r, 16, 56.8, NOTE_Y, f"[{_hex(rc, 'Paid draft note')}]")
+        content += _block(r, 16, 56.8, NOTE_Y, f"[{_hex(rc, note)}]")
         if extra is not None:
             content += extra(r, b, rc, bc)
         content += "Q\n"
@@ -1457,3 +1457,330 @@ def test_resized_extraction_expects_every_later_character_shifted_by_the_count_c
     # A deleted tail that is somehow still extracted leaves one character too many.
     refused("Invoice rat", lambda m: _fake_page(detail, old_origins, "Invoice rate"), [8, 9, 10],
             "lost or gained")
+
+
+# ---------------------------------------------------------------------------------------------
+# Initial capital of the final word (rate to Rate). The page is the Writer-style fixture above,
+# plus an unrelated same-font note "Paid Rate note" that is the only place the capital R is
+# embedded. The reference page is a second Writer-style page built from scratch with the
+# corrected word, never derived from the code under test. No client file is used.
+# ---------------------------------------------------------------------------------------------
+
+CAPITAL_BASE = BASE_TEXT + " Rate"
+CAPITAL_NOTE = "Paid Rate note"
+# R (722) replaces r (333): a, t and e move right by 389 units at 16 pt.
+CAPITAL_SHIFT = 389 * .016
+
+
+def _capital_page(path: Path, **options) -> None:
+    _fit_page(path, **{"base_text": CAPITAL_BASE, "note": CAPITAL_NOTE, **options})
+
+
+def _ambiguous_label(letter: str):
+    """A second code that /ToUnicode also labels with this letter."""
+    def mutate(pdf, font, codes) -> None:
+        _write_labels(font, {**_read_labels(font), 0xfe: letter})
+    return mutate
+
+
+def _offered_lowercase(target: dict) -> set[str]:
+    found = _fit_offered(target) | {x for options in target.get("replacementLetters", {}).values()
+                                    for x in options}
+    return found | set(target.get("lengthChange", {}).get("letters", []))
+
+
+def test_initial_capital_matches_writers_own_corrected_line(tmp_path):
+    source, output, restored = (tmp_path / name for name in ("source.pdf", "edited.pdf", "restored.pdf"))
+    reference = tmp_path / "reference.pdf"
+    _capital_page(source)
+    _capital_page(reference, lower="Invoice Rate")
+    original = source.read_bytes()
+
+    listing = _list(source)
+    upper, lower = _phrase(listing, "Invoice rate")
+    assert upper["id"] != lower["id"] and lower["rect"][1] > upper["rect"][1]
+    for target in (upper, lower):
+        assert target["fitQualified"] is True and target["initialCapital"] == "R"
+        assert target["replaceOnly"] is True and target["originalFont"].endswith("+LiberationSans")
+        # The capital is its own offer: no lowercase option can ever carry it.
+        assert not {letter for letter in _offered_lowercase(target) if letter != letter.lower()}
+        # The lowercase workflows are exactly as they were.
+        assert "d" in target["fitLetters"]["r"] and "e" in target["replacementLetters"]["a"]
+        assert "lengthChange" in target
+        for forbidden in ("fontStrategy", "sourceFont", "replacementFont", "originalFontDigit"):
+            assert forbidden not in target
+    # The explicit substitution listing is a separate choice and never offers it.
+    assert _word_targets(_list(source, fontStrategy="substitute-vera")) == []
+
+    # The default original-font preview of the lower row's capital.
+    spec = _spec(source, listing, lower, "Invoice Rate")
+    preview = edit_copy_preview(spec)
+    assert preview["before"] == "Invoice rate" and preview["after"] == "Invoice Rate"
+    assert preview["originalFontWord"] is True and preview["fitQualified"] is True
+    for absent in ("fontStrategy", "initialCapital", "lengthChanged"):
+        assert absent not in preview
+    assert preview["beforeImage"] != preview["afterImage"]
+    # A lowercase preview of the same row is a different, still available edit.
+    lowercase = edit_copy_preview(_spec(source, listing, lower, "Invoice date"))
+    assert lowercase["after"] == "Invoice date" and lowercase["previewId"] != preview["previewId"]
+    assert sorted(p.name for p in tmp_path.iterdir() if p.suffix == ".pdf" and "-base" not in p.name) == [
+        "reference.pdf", "source.pdf"]
+
+    applied = edit_copy_apply({**spec, "previewId": preview["previewId"], "output": str(output),
+                               "actor": "agent"})
+    assert applied["previewId"] == preview["previewId"] and applied["fitQualified"] is True
+    assert applied["outputSha256"] == sha256(output.read_bytes()).hexdigest()
+    assert output != source and source.read_bytes() == original
+
+    # One drawing instruction differs: the first word byte only; every TJ number is intact.
+    before_ops, after_ops = _instructions(source), _instructions(output)
+    differing = [i for i, (a, b) in enumerate(zip(before_ops, after_ops)) if a != b]
+    assert len(before_ops) == len(after_ops) and len(differing) == 1
+    old, new = _items(source, differing[0]), _items(output, differing[0])
+    assert [kind for kind, _ in old] == [kind for kind, _ in new]
+    assert [v for k, v in old if k == "n"] == [v for k, v in new if k == "n"] == [float(PREFIX_ADJUSTMENT)]
+    old_bytes = b"".join(v for k, v in old if k == "s")
+    new_bytes = b"".join(v for k, v in new if k == "s")
+    assert [i for i, (a, b) in enumerate(zip(old_bytes, new_bytes)) if a != b] == [8]
+    codes = _regular_codes(source)
+    assert new_bytes[8] == codes["R"] and old_bytes[8] == codes["r"]
+    assert _font_digests(output) == _font_digests(source)
+
+    # Pixel for pixel the page Writer itself writes for the corrected line, and nothing else moved.
+    assert ImageChops.difference(_render(output, 0), _render(reference, 0)).getbbox() is None
+    assert ImageChops.difference(_render(output, 1), _render(source, 1)).getbbox() is None
+    after_page, before_page = _render(output, 0), _render(source, 0)
+    delta = ImageChops.difference(after_page, before_page).getbbox()
+    assert delta is not None
+    assert (delta[0] >= LOWER_WORD[0] and delta[2] <= LOWER_WORD[2] + 20 and
+            delta[1] >= LOWER_WORD[1] and delta[3] <= LOWER_WORD[3])
+    for box in (LOWER_NEIGHBOR, UPPER_LINE):
+        assert ImageChops.difference(_crop(after_page, box), _crop(before_page, box)).getbbox() is None
+        assert ImageChops.invert(_crop(before_page, box)).getbbox() is not None
+
+    # Same extracted characters at the same origins as Writer's own page; only the glyphs after the
+    # capital move, each by the advance difference, and the baseline never moves.
+    edited_chars = edit_copy_word._page_chars(output.read_bytes(), 0)
+    reference_chars = edit_copy_word._page_chars(reference.read_bytes(), 0)
+    source_chars = edit_copy_word._page_chars(original, 0)
+    assert len(edited_chars) == len(reference_chars) == len(source_chars)
+    assert [c for c, _ in edited_chars] == [c for c, _ in reference_chars] != [c for c, _ in source_chars]
+    for (_, here), (_, there) in zip(edited_chars, reference_chars):
+        assert (here is None) == (there is None)
+        assert here is None or (abs(here[0] - there[0]) < .01 and abs(here[1] - there[1]) < .01)
+    for (_, here), (_, there) in zip(edited_chars, source_chars):
+        assert here is None or abs(here[1] - there[1]) < .01
+    moved = [here[0] - there[0] for (_, here), (_, there) in zip(edited_chars, source_chars)
+             if here is not None and abs(here[0] - there[0]) >= .01]
+    assert moved == pytest.approx([CAPITAL_SHIFT] * 3, abs=.01)
+    if shutil.which("pdftoppm"):
+        assert ImageChops.difference(_poppler(output, 1, tmp_path / "po"),
+                                     _poppler(reference, 1, tmp_path / "pr")).getbbox() is None
+
+    # Occurrence: the lower row changed, the upper one did not, and the unrelated note is untouched.
+    placed = _placement(output)
+    assert len(placed.get("Invoice Rate", [])) == 1 and len(placed.get("Invoice rate", [])) == 1
+    assert abs(placed["Invoice rate"][0] - upper["rect"][1]) < 2e-3
+    assert abs(placed["Invoice Rate"][0] - lower["rect"][1]) < 2e-3
+    assert len(placed.get(CAPITAL_NOTE, [])) == 1
+
+    # The saved copy no longer ends in a lowercase word, so it offers no new edit of that run.
+    again = _list(output)
+    assert _phrase(again, "Invoice Rate") == [] and len(_phrase(again, "Invoice rate")) == 1
+
+    with pikepdf.open(output) as pdf:
+        record = read_edit_provenance(pdf)
+        assert record["before"] == "Invoice rate" and record["after"] == "Invoice Rate"
+        assert record["targetId"] == lower["id"] and record["parentSha256"] == listing["sha256"]
+    result = restore_edit_copy({"path": str(output), "expectedSha256": applied["outputSha256"],
+                                "originalPath": str(source), "output": str(restored)})
+    assert restored.read_bytes() == original and result["outputSha256"] == listing["sha256"]
+
+
+@pytest.mark.parametrize("name, options", [
+    ("missing", {"base_text": BASE_TEXT, "note": "Paid draft note"}),
+    ("ambiguous", {"mutate": _ambiguous_label("R")}),
+    ("mislabeled", {"mutate": _swap_labels("R", "P")}),
+    ("no-neighbor", {"neighbor": False}),
+    ("close-neighbor", {"neighbor_x": 142.0}),
+])
+def test_a_missing_ambiguous_or_unqualified_capital_is_never_offered_and_is_refused(tmp_path, name, options):
+    source = tmp_path / f"{name}.pdf"
+    _capital_page(source, **options)
+    if name == "missing":
+        assert "R" not in _regular_codes(source)
+    listing = _list(source)
+    upper, lower = _phrase(listing, "Invoice rate")
+    for target in (upper, lower):
+        assert "initialCapital" not in target
+    spec = _spec(source, listing, lower, "Invoice Rate")
+    for call in (edit_copy_preview, edit_copy_apply):
+        extra = {} if call is edit_copy_preview else {"previewId": "0" * 64, "output": str(tmp_path / "never.pdf")}
+        with pytest.raises(ValueError, match="no verified"):
+            call({**spec, **extra})
+    assert not (tmp_path / "never.pdf").exists()
+    # The lowercase, equal-width option beside it is untouched.
+    assert edit_copy_preview({**spec, "replacement": "Invoice rete"})["after"] == "Invoice rete"
+
+
+@pytest.mark.parametrize("replacement, message", [
+    ("Invoice RATE", "final lowercase word"),
+    ("Invoice RAte", "final lowercase word"),
+    ("Invoice rAte", "final lowercase word"),
+    ("Invoice raTe", "final lowercase word"),
+    ("Invoice Rete", "final lowercase word"),
+    ("Invoice Date", "final lowercase word"),
+    ("Invoice Pate", "final lowercase word"),
+    ("invoice Rate", "final lowercase word"),
+    ("INVOICE Rate", "final lowercase word"),
+    ("Invoice Rates", "final lowercase word"),
+    ("Invoice Rat", "final lowercase word"),
+    ("Invoice  Rate", "final lowercase word"),
+    ("Invoice R", "final lowercase word"),
+])
+def test_only_the_initial_capital_alone_is_ever_accepted(tmp_path, replacement, message):
+    source = tmp_path / "source.pdf"
+    _capital_page(source)
+    listing = _list(source)
+    lower = _phrase(listing, "Invoice rate")[1]
+    assert lower["initialCapital"] == "R"
+    spec = _spec(source, listing, lower, replacement)
+    with pytest.raises(ValueError, match=message):
+        edit_copy_preview(spec)
+    with pytest.raises(ValueError, match=message):
+        edit_copy_apply({**spec, "previewId": "0" * 64, "output": str(tmp_path / "never.pdf")})
+    assert not (tmp_path / "never.pdf").exists()
+    # The accepted capital is still available beside the refusal.
+    assert edit_copy_preview({**spec, "replacement": "Invoice Rate"})["after"] == "Invoice Rate"
+
+
+def test_a_capital_that_leaves_too_little_clear_space_is_refused(tmp_path):
+    source = tmp_path / "tight.pdf"
+    # About 7.5 pt of clear space: enough to qualify the line, not to absorb 6.2 pt of widening.
+    _capital_page(source, neighbor_x=147.0)
+    listing = _list(source)
+    lower = _phrase(listing, "Invoice rate")[1]
+    assert lower["fitQualified"] is True and lower["initialCapital"] == "R"
+    spec = _spec(source, listing, lower, "Invoice Rate")
+    with pytest.raises(ValueError, match="too small"):
+        edit_copy_preview(spec)
+    with pytest.raises(ValueError, match="too small"):
+        edit_copy_apply({**spec, "previewId": "0" * 64, "output": str(tmp_path / "never.pdf")})
+    assert not (tmp_path / "never.pdf").exists()
+    assert edit_copy_preview({**spec, "replacement": "Invoice rete"})["after"] == "Invoice rete"
+
+
+@pytest.mark.parametrize("name, options", [
+    ("later-right", {"extra": lambda r, b, rc, bc: "q\n0 g\n146 676 20 14 re f\nQ\n"}),
+    ("earlier-right", {"prelude": "q\n0.9 g\n146 676 20 14 re f\nQ\n"}),
+    ("earlier-left", {"prelude": "q\n0.9 g\n100 676 14 14 re f\nQ\n"}),
+])
+def test_objects_in_the_swept_band_refuse_a_capital_in_either_paint_order(tmp_path, name, options):
+    source = tmp_path / f"{name}.pdf"
+    _capital_page(source, **options)
+    listing = _list(source)
+    upper, lower = _phrase(listing, "Invoice rate")
+    spec = _spec(source, listing, lower, "Invoice Rate")
+    with pytest.raises(ValueError, match="lies where"):
+        edit_copy_preview(spec)
+    # The upper row has nothing in its band, and the lowercase option stays available beside it.
+    assert edit_copy_preview(_spec(source, listing, upper, "Invoice Rate"))["fitQualified"] is True
+    assert "fitQualified" not in edit_copy_preview({**spec, "replacement": "Invoice rete"})
+
+
+def test_capital_preview_token_binds_occurrence_replacement_and_output(tmp_path):
+    source = tmp_path / "source.pdf"
+    _capital_page(source)
+    listing = _list(source)
+    upper, lower = _phrase(listing, "Invoice rate")
+    spec = _spec(source, listing, lower, "Invoice Rate")
+    preview = edit_copy_preview(spec)
+    assert edit_copy_preview(_spec(source, listing, upper, "Invoice Rate"))["previewId"] != preview["previewId"]
+    assert edit_copy_preview({**spec, "replacement": "Invoice date"})["previewId"] != preview["previewId"]
+    with pytest.raises(ValueError, match="preview changed"):
+        edit_copy_apply({**_spec(source, listing, upper, "Invoice Rate"), "previewId": preview["previewId"],
+                         "output": str(tmp_path / "wrong.pdf")})
+    with pytest.raises(ValueError, match="preview changed"):
+        edit_copy_apply({**spec, "replacement": "Invoice date", "previewId": preview["previewId"],
+                         "output": str(tmp_path / "wrong.pdf")})
+    assert not (tmp_path / "wrong.pdf").exists()
+    original = source.read_bytes()
+    with pytest.raises(FileExistsError, match="new filename"):
+        edit_copy_apply({**spec, "previewId": preview["previewId"], "output": str(source)})
+    assert source.read_bytes() == original
+
+
+def test_capital_proof_has_its_own_reference_table_and_never_proves_lowercase(tmp_path):
+    _need_fonts()
+    reference = edit_copy_glyphs._load_letter_reference(REGULAR)
+    assert reference is not None and "R" in reference.capitals
+    assert set(reference.capitals) <= set(edit_copy_glyphs.CAPITALS)
+    assert not set(reference.letters) & set(reference.capitals)
+    assert reference.capitals["R"][1] != reference.letters["r"][1]
+    assert len({outline for outline, _ in reference.capitals.values()}) == len(reference.capitals)
+
+    source = tmp_path / "source.pdf"
+    _capital_page(source)
+    with pikepdf.open(source) as pdf:
+        fonts = pdf.pages[0].obj.Resources.Font
+        regular = next(f for _, f in fonts.items() if str(f.BaseFont).endswith("+LiberationSans"))
+        program = regular.FontDescriptor.FontFile2.read_bytes()
+        labels = _read_labels(regular)
+        first = int(regular.FirstChar)
+        widths = [float(width) for width in regular.Widths]
+    codes = {char: code for code, char in labels.items()}
+    capital_codes = {code: char for code, char in labels.items() if char.isupper()}
+    lower_codes = {code: char for code, char in labels.items() if char.islower()}
+    assert {"I", "P", "R"} <= set(capital_codes.values())
+    proven = edit_copy_glyphs.verified_capital_codes(program, capital_codes, first, widths)
+    assert set(proven) == set(capital_codes) and proven[codes["R"]] == reference.capitals["R"][1]
+    # Each proof is its own: lowercase codes never prove as capitals, nor capitals as lowercase.
+    assert edit_copy_glyphs.verified_capital_codes(program, lower_codes, first, widths) == {}
+    assert edit_copy_glyphs.verified_letter_codes(program, capital_codes, first, widths) == {}
+    assert codes["r"] in edit_copy_glyphs.verified_letter_codes(program, lower_codes, first, widths)
+    # A label that names another capital's glyph, or a /Widths entry that disagrees, proves nothing.
+    assert edit_copy_glyphs.verified_capital_codes(program, {codes["R"]: "P"}, first, widths) == {}
+    wrong = list(widths)
+    wrong[codes["R"] - first] += 5
+    assert codes["R"] not in edit_copy_glyphs.verified_capital_codes(program, capital_codes, first, wrong)
+    boxes = edit_copy_glyphs.glyph_boxes(program, [codes["R"], codes["r"]])
+    assert boxes[codes["R"]][3] > boxes[codes["r"]][3] > 0 and boxes[codes["R"]][2] > boxes[codes["r"]][2]
+
+
+def _capital_detail() -> dict:
+    detail = _synthetic()
+    detail["letters"] = {char: (ord(char), float(width), width * 2) for char, width in WIDTHS.items()}
+    detail["slots"] = [{"code": ord(char), "letter": char} for char in "rate"]
+    detail["fit_letters"] = {}
+    detail["capital"] = "R"
+    detail["capitals"] = {"R": (ord("R"), 722.0, 1444)}
+    detail["widths"][ord("R") - detail["first"]] = 722.0
+    detail["glyph_boxes"][ord("R")] = (20.0, 0.0, 700.0, 700.0)
+    return detail
+
+
+def test_requested_capital_must_be_the_offered_initial_letter_with_the_whole_fit_proof():
+    detail = _capital_detail()
+    codes, wider = edit_copy_word._new_codes(detail, "Invoice rate", "Invoice Rate")
+    assert codes == {0: ord("R")} and wider is True
+    origins, end = edit_copy_word._pen(detail)
+    widened = edit_copy_word._motion(detail, codes, PAGE)
+    assert widened["shifts"] == pytest.approx([0.0] + [CAPITAL_SHIFT] * 3)
+    assert widened["new_end"] == pytest.approx(end + CAPITAL_SHIFT) and widened["rect_shift"] > 0
+    assert widened["new_extents"][0][0] == pytest.approx(origins[8] + 20 * .016)
+    with pytest.raises(ValueError, match="too small"):
+        edit_copy_word._motion({**_capital_detail(), **{"fit": _synthetic(neighbor_left=145.0)["fit"]}},
+                               codes, PAGE)
+    # Anything but the offered capital alone is the old refusal.
+    for wrong in ("Invoice RATE", "Invoice Rete", "Invoice Date", "Invoice rAte", "Invoice rate"):
+        with pytest.raises(ValueError, match="final lowercase word|advance|changes the selected"):
+            edit_copy_word._new_codes(detail, "Invoice rate", wrong)
+    # Not offered, offered for another letter, no fit evidence, or no proven capital or box: refused.
+    for name, change in (("not offered", {"capital": None}), ("another", {"capital": "D"}),
+                         ("no fit", {"fit": None}), ("no capital", {"capitals": {}}),
+                         ("no box", {"glyph_boxes": {k: v for k, v in detail["glyph_boxes"].items()
+                                                     if k != ord("R")}}),
+                         ("same code", {"capitals": {"R": (ord("r"), 722.0, 1444)}}),
+                         ("unproven lowercase", {"letters": {}})):
+        with pytest.raises(ValueError, match="no verified|advance"):
+            edit_copy_word._new_codes({**detail, **change}, "Invoice rate", "Invoice Rate")
