@@ -413,7 +413,7 @@ def check(page, binder, original_hash):
     drawer.wait_for()
     assert '250.00' in drawer.locator('.footing-exception').inner_text()
     assert '2\nOPEN ITEMS' in drawer.locator('.review-overview').inner_text()
-    tap(page, '.review-actions button', 1)  # Reviewed on flagged summary
+    tap(page, '.review-drawer button:text-is("Reviewed")')  # Reviewed on flagged summary
     assert '1\nOPEN ITEMS' in drawer.locator('.review-overview').inner_text()
     assert '250.00' in drawer.locator('.footing-exception').inner_text()
     assert page.locator('.touch-review-nav button[aria-haspopup="dialog"]').inner_text() == 'Review · 1 open'
