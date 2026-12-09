@@ -137,6 +137,12 @@ with pikepdf.open(sys.argv[1]) as pdf:
 
   const wrapped = (await success('text_highlight_find', { path: source, pageNumber: 2, query: 'that the closing balance' })).matches[0]
   assert.equal(wrapped.lines, 2)
+  const phrase = await success('text_highlight_find', { path: source, pageNumber: 2, query: 'confirm that the closing balance' })
+  assert.equal(phrase.total, 1)
+  assert.equal(phrase.matches[0].text, 'confirm that the closing balance')
+  assert.equal(phrase.matches[0].end_word - phrase.matches[0].start_word, 4, 'the phrase is not exactly five words')
+  assert.equal(phrase.matches[0].lines, 2)
+  assert.equal(phrase.matches[0].start_word, wrapped.start_word - 1)
   const base = { path: source, pageNumber: 2, sourceSha256: found.source_sha256 }
   const draft = { startWord: wrapped.start_word, endWord: wrapped.end_word, expectedText: wrapped.text,
     author: 'Review Agent', contents: 'Agrees to the ledger.', color: 'green' }

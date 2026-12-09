@@ -301,6 +301,47 @@ def test_rotated_offset_crop_page_places_the_quads_on_the_printed_words(tmp_path
     assert new["quads"][0] == pytest.approx([v for point in visual for v in point], abs=3e-4)
 
 
+PHRASE = "confirm that the closing balance"
+
+
+@pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+@pytest.mark.parametrize("binder", [0, 90, 180, 270])
+def test_wrapped_phrase_is_exactly_five_words_on_two_lines_on_every_turned_page(tmp_path, rotation, binder):
+    source, target = tmp_path / "source.pdf", tmp_path / "turned.pdf"
+    document(source, rotation)
+    info = text_highlight({"path": str(source), "page_index": 0, "binder_rotate": binder}, "info")
+    texts = [entry["t"] for entry in info["words"]]
+    at = texts.index("confirm")
+    assert texts[at:at + 5] == PHRASE.split()
+    assert texts.index("Summary") < texts.index("Total") < at < texts.index("ledger")
+    found = find(source, PHRASE, binder_rotate=binder)
+    assert found["total"] == 1
+    match = found["matches"][0]
+    assert (match["start_word"], match["end_word"], match["text"], match["lines"]) == (at, at + 4, PHRASE, 2)
+    # Repeated words stay distinct and in printed order on the same page.
+    totals = find(source, "total", binder_rotate=binder)
+    assert [m["line"] for m in totals["matches"]] == [2, 3, 4]
+    assert [m["start_word"] for m in totals["matches"]] == sorted(m["start_word"] for m in totals["matches"])
+
+    cmd = ask(source, at, at + 4, PHRASE, binder_rotate=binder)
+    preview, _ = run(cmd, target)
+    assert preview["text"] == PHRASE and preview["line_count"] == 2
+    _, added = fresh(target)
+    first, second = added[0]["quads"]
+    assert first[0] == pytest.approx(LEFT + width("The reviewer must "), abs=1.5)
+    assert first[2] == pytest.approx(LEFT + width("The reviewer must confirm that the"), abs=1.5)
+    assert second[0] == pytest.approx(LEFT, abs=1.5)
+    assert second[2] == pytest.approx(LEFT + width("closing balance"), abs=1.5)
+    assert first[5] > second[1]
+    for rect, quad in zip(preview["rects"], (first, second)):
+        assert rect == pytest.approx(shown_box(rotation, binder, (quad[0], quad[5], quad[2], quad[1])), abs=2e-3)
+    # Dropping the last word, or one extra word, is a stale range, not a looser match.
+    for bad in ({"end_word": at + 3}, {"end_word": at + 5}):
+        with pytest.raises(HighlightRefusal) as stale:
+            text_highlight({**cmd, **bad}, "preview")
+        assert str(stale.value).startswith("HIGHLIGHT_STALE_SELECTION")
+
+
 # ------------------------------------------------------------ prior annotations, source, standard form
 
 

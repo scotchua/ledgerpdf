@@ -38,8 +38,14 @@ export function safeHighlightError(error: unknown): string {
 
 /** The engine joins a range with single spaces; a request's expected text is compared the same way. */
 export function normalizeExpectedText(value: string): string {
-  return value.replace(/[\r\n\t  ]/g, ' ').replace(/[\u0000-\u001f\u007f-\u009f]/g, '')
-    .split(/\s+/).filter(Boolean).join(' ')
+  let flattened = ''
+  for (const char of value) {
+    const code = char.codePointAt(0) ?? 0
+    if (code === 13 || code === 10 || code === 9 || code === 0x2028 || code === 0x2029) flattened += ' '
+    else if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) continue
+    else flattened += char
+  }
+  return flattened.split(/\s+/).filter(Boolean).join(' ')
 }
 
 export function normalizeHighlightContents(value: string | undefined): string | undefined {

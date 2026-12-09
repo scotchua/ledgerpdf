@@ -31,9 +31,11 @@ import re
 import pikepdf
 from pikepdf import Array, Name
 import pypdfium2 as pdfium
+import pypdfium2.raw as pdfium_c
 from PIL import ImageChops
 
 from . import appearance
+from .evidence_ink import object_id
 from .appearance import TEXT_HIGHLIGHT_COLORS, _display_author
 from .edit_copy_io import publish_new_pdf
 from .geometry import user_to_visual
@@ -111,6 +113,30 @@ def _same_line(a, b) -> bool:
     return overlap >= 0.6 * min(ha, hb) and b[0] >= a[0] - 0.5
 
 
+def _source_order(page, words):
+    """Words in the order the producer wrote their text objects, never pdfium's own line order.
+
+    Characters of one text object keep pdfium's order. Objects follow the page's object list, so a
+    wrapped phrase stays consecutive whatever /Rotate the page carries. Anything not provably a
+    top-level text object (a form, a missing glyph) leaves pdfium's order untouched.
+    """
+    count = pdfium_c.FPDFPage_CountObjects(page.raw)
+    if count < 0 or count > 5000:
+        return words
+    rank = {}
+    for at in range(count):
+        key = object_id(pdfium_c.FPDFPage_GetObject(page.raw, at))
+        if key:
+            rank[key] = at
+    keyed = []
+    for position, word in enumerate(words):
+        glyphs = word.get("_glyphs") or ()
+        if not glyphs or glyphs[0][0] not in rank:
+            return words
+        keyed.append((rank[glyphs[0][0]], position))
+    return [words[position] for _, position in sorted(keyed)]
+
+
 def _read_words(data, index, geom):
     with pdfium.PdfDocument(data) as document:
         page = document[index]
@@ -119,8 +145,9 @@ def _read_words(data, index, geom):
             try:
                 if text_page.count_chars() > MAX_CHARS_PER_PAGE:
                     _unsupported("The page has too much text to select from safely.")
-                return _page_words(text_page, geom, MAX_WORDS_PER_PAGE, painted_only=True,
-                                   include_angle=True, loose=True)
+                found, clipped = _page_words(text_page, geom, MAX_WORDS_PER_PAGE, painted_only=True,
+                                             include_angle=True, loose=True)
+                return _source_order(page, found), clipped
             finally:
                 text_page.close()
         finally:
