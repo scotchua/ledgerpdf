@@ -2,8 +2,8 @@
  * Desktop binder review row, headless. Synthetic source inspection only.
  *
  * Guards the structure that the hidden Electron checks measure: the row holds
- * Find, Edit a copy, PDF tools and Review binder; every other command is an
- * item inside PDF tools; the count lives inside the Review binder button and is
+ * Find, Edit a copy, PDF tools and Review binder; every other command (nine,
+ * including Create a fillable PDF) is an item inside PDF tools; the count lives inside the Review binder button and is
  * described for zero, one and many; the long status line is gone; and no
  * narrow-window rule hides the row's controls on a fine pointer.
  *
@@ -35,12 +35,13 @@ check('the row renders PDF tools and the Review binder group',
   bar.includes('<PdfToolsMenu') && bar.includes('className="review-binder-group"'))
 const direct = bar.replace(/<PdfToolsMenu[\s\S]*?\n          \/>/, '')
 check('no other PDF command is a direct button in the row',
-  !/compare-trigger|pdf-accessibility-trigger|document-properties-trigger|form-copy-trigger|extract-pages-trigger|searchable-copy-trigger|redaction-copy-trigger|locate-original-trigger/.test(direct))
+  !/compare-trigger|pdf-accessibility-trigger|document-properties-trigger|form-copy-trigger|form-author-trigger|extract-pages-trigger|searchable-copy-trigger|redaction-copy-trigger|locate-original-trigger/.test(direct))
 
 // ---- every moved command keeps its class and action inside PDF tools
 const moved: Array<[string, string]> = [
   ['compare-trigger', 'openCompare'], ['pdf-accessibility-trigger', 'openAccessibility'],
   ['document-properties-trigger', 'openDocumentProperties'], ['form-copy-trigger', 'openFormCopy'],
+  ['form-author-trigger', 'openFormAuthor'],
   ['extract-pages-trigger', "() => openExtract('extract')"], ['searchable-copy-trigger', "() => openExtract('searchable')"],
   ['redaction-copy-trigger', "() => openExtract('redact')"], ['locate-original-trigger', 'startLocateOriginal']
 ]
@@ -57,6 +58,16 @@ check('the keyboard shortcuts still call the same handlers',
   /shortcut && e\.shiftKey && e\.key\.toLowerCase\(\) === 'u'[\s\S]{0,200}openFormCopy\(\)/.test(app) &&
   /shortcut && e\.shiftKey && e\.key\.toLowerCase\(\) === 'e'[\s\S]{0,200}openEditCopy\(\)/.test(app) &&
   /shortcut && e\.key\.toLowerCase\(\) === 'f'[\s\S]{0,600}openFind\(\)/.test(app))
+
+const labels = [...tools.matchAll(/label: '([^']+)'/g)].map((m) => m[1])
+check('PDF tools lists exactly nine commands, with Create a fillable PDF immediately after Fill a form',
+  labels.length === 9 && labels.indexOf('Fill a form…') >= 0 &&
+  labels.indexOf('Create a fillable PDF…') === labels.indexOf('Fill a form…') + 1)
+check('Create a fillable PDF has no shortcut of its own and the touch and empty-window entries stay distinct',
+  !/form-author-trigger[\s\S]{0,300}?shortcut/.test(tools.slice(tools.indexOf("className: 'form-author-trigger'"), tools.indexOf("className: 'extract-pages-trigger'"))) &&
+  app.includes('className="touch-form-author-menu"') && app.includes('className="link form-author-empty-trigger"'))
+check('the form author workspace is mounted once',
+  (app.match(/<FormAuthorWorkspace\b/g) ?? []).length === 1)
 
 // ---- the count
 check('the badge shows the existing openReviewCount and nothing else',
