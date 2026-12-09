@@ -257,6 +257,9 @@ def export_binder(spec: dict) -> dict:
             #    /Rotate, applied here so annotation geometry (step 3) sees the
             #    final displayed orientation.
             final_index: dict[str, int] = {}
+            # Record link lookups first: add_pages_from rewrites the in-memory
+            # source catalog (name trees), so names must be read before it.
+            link_facts = native_links.preserve_native_links(sources, spec["pages"])
             for i, entry in enumerate(spec["pages"]):
                 src = sources[entry["source"]]
                 # add_pages_from, not pages.append: append alone drops the
@@ -313,7 +316,7 @@ def export_binder(spec: dict) -> dict:
             # 2c. Native named and explicit local links keep their own target
             #     page in the final order. Each name resolves in its own source.
             link_warnings.extend(
-                native_links.remap_native_links(out, sources, spec["pages"]))
+                native_links.remap_native_links(out, link_facts, spec["pages"]))
 
             def _annots_array(page_obj: pikepdf.Object) -> pikepdf.Object:
                 if Name.Annots not in page_obj:

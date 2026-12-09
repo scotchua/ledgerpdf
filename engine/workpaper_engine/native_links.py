@@ -95,7 +95,9 @@ class _Source:
 
     # ------------------------------------------------------------ name tables
 
-    def _load_tree(self) -> None:
+    def _load_tree(self, wanted: set | None = None) -> None:
+        # ``wanted`` keeps only those raw keys (every entry is still counted
+        # against the bound and every node still visited).
         if self._tree is not None:
             return
         entries: dict[bytes, list] = {}
@@ -106,7 +108,8 @@ class _Source:
             count += 1
             if count > MAX_ENTRIES:
                 raise _Unusable("the destination table is too large")
-            entries.setdefault(key, []).append(value)
+            if wanted is None or key in wanted:
+                entries.setdefault(key, []).append(value)
 
         try:
             names = self.pdf.Root.get(Name("/Names"))
@@ -238,17 +241,104 @@ def _rect(annot):
         return None
 
 
-def _pair(source_annots, annots, position):
-    """The source annotation that produced output annotation ``position``."""
-    if source_annots is None or len(source_annots) != len(annots):
-        return None
-    original = source_annots[position]
-    current = annots[position]
-    if not isinstance(original, Dictionary) or not isinstance(current, Dictionary):
-        return None
-    if original.get(Name.Subtype) != current.get(Name.Subtype) or _rect(original) != _rect(current):
-        return None
-    return original
+def _subtype(annot):
+    value = annot.get(Name.Subtype)
+    return str(value) if isinstance(value, Name) else None
+
+
+def _name_key(value) -> tuple:
+    """Namespace-qualified lookup key: a Name and a String never share one."""
+    if isinstance(value, Name):
+        return "name", str(value)
+    return "string", bytes(value)
+
+
+class _Frozen:
+    """Plain-Python link facts for one source, taken before any page copy.
+
+    ``pikepdf.Pdf.add_pages_from`` rewrites the in-memory source catalog (name
+    trees are collapsed), so nothing here may be looked up from the live source
+    afterwards. Holds no pikepdf objects.
+    """
+
+    def __init__(self) -> None:
+        # source page index -> per annotation (subtype, rect, explicit target)
+        self.annots: dict[int, list | None] = {}
+        # (namespace, key) -> ("ok", target) or ("err", message)
+        self.names: dict[tuple, tuple] = {}
+
+    def resolve(self, value) -> tuple:
+        state = self.names.get(_name_key(value))
+        if state is None:
+            raise _Unusable("the named destination is not defined")
+        if state[0] == "err":
+            raise _Unusable(state[1])
+        return state[1]
+
+    def original(self, index, annots, position):
+        """Explicit target of the source annotation that produced ``position``."""
+        records = self.annots.get(index)
+        if records is None or len(records) != len(annots):
+            return None
+        record = records[position]
+        current = annots[position]
+        if record is None or not isinstance(current, Dictionary):
+            return None
+        if record[0] != _subtype(current) or record[1] != _rect(current):
+            return None
+        return record[2]
+
+
+def preserve_native_links(sources: dict, entries: list[dict]) -> dict[str, _Frozen]:
+    """Record link lookup facts for the included pages of each source.
+
+    Call before the first ``add_pages_from``. Only links on included pages are
+    read, and a name table is walked only when such a page has a named link.
+    """
+    wanted_pages: dict[str, set[int]] = {}
+    for entry in entries:
+        wanted_pages.setdefault(entry["source"], set()).add(entry["index"])
+
+    frozen: dict[str, _Frozen] = {}
+    for key, indices in wanted_pages.items():
+        source = _Source(sources[key])
+        result = frozen[key] = _Frozen()
+        named: dict[tuple, object] = {}
+        for index in sorted(indices):
+            annots = source.annots(index)
+            if annots is None:
+                result.annots[index] = None
+                continue
+            records: list = []
+            for annot in annots:
+                if not isinstance(annot, Dictionary):
+                    records.append(None)
+                    continue
+                explicit = None
+                try:
+                    reference = _reference(annot)
+                except _Unusable:
+                    reference = None
+                if reference is not None:
+                    if reference[2]:
+                        named.setdefault(_name_key(reference[1]), reference[1])
+                    else:
+                        try:
+                            explicit = source.parse(reference[1])
+                        except _Unusable:
+                            explicit = None
+                records.append((_subtype(annot), _rect(annot), explicit))
+            result.annots[index] = records
+
+        strings = {k[1] for k in named if k[0] == "string"}
+        if strings:
+            source._load_tree(strings)
+        for name_key, value in named.items():
+            try:
+                result.names[name_key] = ("ok", source.resolve(value))
+            except _Unusable as exc:
+                result.names[name_key] = ("err", str(exc))
+    return frozen
 
 
 def _already(existing, new: Array) -> bool:
@@ -279,12 +369,14 @@ def _retarget(out: pikepdf.Pdf, annot, where: str, dest: Array, page_obj) -> pik
     return out.make_indirect(new)
 
 
-def remap_native_links(out: pikepdf.Pdf, sources: dict, entries: list[dict]) -> list[str]:
+def remap_native_links(out: pikepdf.Pdf, frozen: dict[str, _Frozen],
+                       entries: list[dict]) -> list[str]:
     """Repair local link destinations on assembled output pages.
 
-    ``entries`` is the binder's final page list (``source`` and ``index`` per
-    output page, in order). Returns human-readable warnings for links removed
-    because their named target could not be trusted.
+    ``frozen`` comes from :func:`preserve_native_links`, called before pages
+    were copied. ``entries`` is the binder's final page list (``source`` and
+    ``index`` per output page, in order). Returns human-readable warnings for
+    links removed because their named target could not be trusted.
     """
     warnings: list[str] = []
     occurrences: dict[tuple, list[int]] = {}
@@ -294,17 +386,13 @@ def remap_native_links(out: pikepdf.Pdf, sources: dict, entries: list[dict]) -> 
         ordinals.append(len(seen))
         seen.append(position)
 
-    lookups: dict[str, _Source] = {}
     for position, entry in enumerate(entries):
         page_obj = out.pages[position].obj
         annots = page_obj.get(Name.Annots)
         if not isinstance(annots, Array) or not len(annots):
             continue
         key = entry["source"]
-        if key not in lookups:
-            lookups[key] = _Source(sources[key])
-        source = lookups[key]
-        source_annots = source.annots(entry["index"])
+        source = frozen[key]
 
         rebuilt = []
         changed = False
@@ -323,11 +411,9 @@ def remap_native_links(out: pikepdf.Pdf, sources: dict, entries: list[dict]) -> 
                 if named:
                     target = source.resolve(value)
                 else:
-                    original = _pair(source_annots, annots, slot)
-                    original_reference = _reference(original) if original is not None else None
-                    if original_reference is None or original_reference[2]:
+                    target = source.original(entry["index"], annots, slot)
+                    if target is None:
                         raise _Unusable("the source link cannot be matched")
-                    target = source.parse(original_reference[1])
                 candidates = occurrences.get((key, target[0]))
                 if not candidates:
                     raise _Unusable("the target page is not in the binder")
