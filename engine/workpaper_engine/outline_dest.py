@@ -105,10 +105,12 @@ class Resolved:
     problem: str | None = None
 
 
-def _name_tree_get(node, key: str):
+def _name_tree_get(node, key: bytes):
+    """Value for the raw PDF string key, or None when absent or ambiguous."""
     stack = [(node, 0)]
     seen: set = set()
     visited = 0
+    found = []
     while stack:
         current, depth = stack.pop()
         if not isinstance(current, Dictionary) or depth > _NAME_TREE_DEPTH:
@@ -126,38 +128,35 @@ def _name_tree_get(node, key: str):
                 label = names[i]
                 if isinstance(label, String):
                     try:
-                        if str(label) == key:
-                            return names[i + 1]
-                    except (UnicodeDecodeError, ValueError):
+                        matched = bytes(label) == key
+                    except (TypeError, ValueError, pikepdf.PdfError):
                         continue
+                    if matched:
+                        found.append(names[i + 1])
+                        if len(found) > 1:
+                            return None
         kids = current.get("/Kids")
         if isinstance(kids, Array):
             stack.extend((kid, depth + 1) for kid in kids)
-    return None
+    return found[0] if found else None
 
 
 def lookup_named(pdf: pikepdf.Pdf, name):
     """Find a named destination's explicit array in this document, or None."""
     try:
         root = pdf.Root
-        text = str(name)
-        key = text[1:] if isinstance(name, Name) else text
-        names = root.get("/Names")
-        legacy = root.get("/Dests")
-        tree = names.get("/Dests") if isinstance(names, Dictionary) else None
-        # A Name belongs to the legacy /Dests dictionary and a String to the
-        # name tree. Some writers mix them up, so each is tried second too.
-        lookups = [
-            lambda: legacy.get("/" + key) if isinstance(legacy, Dictionary) else None,
-            lambda: _name_tree_get(tree, key) if isinstance(tree, Dictionary) else None,
-        ]
-        if isinstance(name, String):
-            lookups.reverse()
-        found = None
-        for lookup in lookups:
-            found = lookup()
-            if found is not None:
-                break
+        # A Name belongs to the legacy /Dests dictionary (by its actual PDF
+        # name) and a String to the name tree (by its raw bytes). No
+        # cross-catalog guessing.
+        if isinstance(name, Name):
+            legacy = root.get("/Dests")
+            found = legacy.get(str(name)) if isinstance(legacy, Dictionary) else None
+        elif isinstance(name, String):
+            names = root.get("/Names")
+            tree = names.get("/Dests") if isinstance(names, Dictionary) else None
+            found = _name_tree_get(tree, bytes(name)) if isinstance(tree, Dictionary) else None
+        else:
+            return None
         if isinstance(found, Dictionary):
             found = found.get("/D")
         return found if isinstance(found, Array) else None
