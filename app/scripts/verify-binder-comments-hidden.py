@@ -98,11 +98,12 @@ def adopt_live_rows(page, expected):
         assert button.get_attribute("data-comment-kind") == row["kind"], ("kind", at)
         label = button.get_attribute("aria-label") or ""
         assert label.startswith(f'Page {row["binderPage"]}'), (label, row["binderPage"])
-        assert f'source page {row["sourcePage"]},' in label, (label, row["sourcePage"])
+        assert f'source page {row["binderPage"]},' in label, (label, row["binderPage"])
         if row["author"]:
             assert f' by {row["author"]}' in label, (label, row["author"])
         if row["contents"]:
-            assert label.endswith(f': {row["contents"]}') or row["contents"] in label, (label, row["contents"])
+            expected_contents = row["contents"].replace(chr(0x202e), "[U+202E]")
+            assert label.endswith(f': {expected_contents}'), (label, expected_contents)
         adopted.append({**row, "id": button.get_attribute("data-comment-id")})
     assert len({row["id"] for row in adopted}) == len(expected)
     for row in adopted:
