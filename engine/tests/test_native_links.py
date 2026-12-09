@@ -6,7 +6,7 @@ import pikepdf
 import pytest
 from pikepdf import Array, Dictionary, Name, String
 
-from workpaper_engine import binder, session_store
+from workpaper_engine import binder, native_links, session_store
 
 NAME = "review-point"
 RECT = [72, 700, 200, 720]
@@ -95,6 +95,14 @@ def _destinations(pdf) -> dict[str, tuple]:
     return found
 
 
+def _assert_no_destination_trees(pdf) -> None:
+    """No source destination table was copied. An editable save legitimately
+    carries Names/EmbeddedFiles (its session), so only /Dests is checked."""
+    assert Name("/Dests") not in pdf.Root
+    names = pdf.Root.get(Name("/Names"))
+    assert names is None or Name("/Dests") not in names
+
+
 EXPECTED = {
     "A0": ("A2", "/XYZ", [72.0, 600.0, 0.0]),
     "B0": ("B1", "/FitH", [500.0]),
@@ -122,7 +130,7 @@ def test_same_name_in_two_sources_keeps_each_own_target(tmp_path, store, kind, f
     with pikepdf.open(tmp_path / "out.pdf") as pdf:
         assert [_test_id(p) for p in pdf.pages] == ["B2", "A0", "B1", "A2", "B0", "A1"]
         assert _destinations(pdf) == EXPECTED
-        assert Name("/Names") not in pdf.Root and Name("/Dests") not in pdf.Root
+        _assert_no_destination_trees(pdf)
     assert {key: path.read_bytes() for key, path in sources.items()} == before
 
 
@@ -235,3 +243,151 @@ def test_duplicate_source_page_and_cyclic_tree(tmp_path) -> None:
         for number in (0, 2):
             annot = list(pdf.pages[number].obj.Annots)[0]
             assert annot.A.D[0].objgen == pdf.pages[1].obj.objgen
+
+
+# ----------------------------------------------------------------- raw keys
+
+ASCII_KEY = b"North"
+UTF16_KEY = b"\xfe\xff" + "North".encode("utf-16-be")
+
+
+def _raw_tree(pdf, pairs: list[tuple[bytes, object]], *, split: bool = False) -> None:
+    """A name tree whose keys are exact byte strings, optionally one pair per leaf."""
+    if split:
+        leaves = [pdf.make_indirect(Dictionary(Names=Array([String(key), value])))
+                  for key, value in pairs]
+        tree = pdf.make_indirect(Dictionary(Kids=Array(leaves)))
+    else:
+        flat = []
+        for key, value in pairs:
+            flat.extend([String(key), value])
+        tree = pdf.make_indirect(Dictionary(Names=Array(flat)))
+    pdf.Root[Name("/Names")] = Dictionary(Dests=tree)
+
+
+def _save_plain(pdf, path) -> None:
+    pdf.save(path, object_stream_mode=pikepdf.ObjectStreamMode.disable)
+
+
+@pytest.mark.parametrize("flatten", [False, True])
+@pytest.mark.parametrize("kind", ["dest", "goto"])
+@pytest.mark.parametrize("split", [False, True])
+def test_ascii_and_utf16_keys_stay_distinct(tmp_path, kind, flatten, split) -> None:
+    path = tmp_path / "keys.pdf"
+    with pikepdf.new() as pdf:
+        _pages(pdf, 3, "A")
+        _raw_tree(pdf, [
+            (ASCII_KEY, Array([pdf.pages[1].obj, Name.FitH, 190])),
+            (UTF16_KEY, Array([pdf.pages[2].obj, Name.FitH, 380])),
+        ], split=split)
+        for number, key in ((0, ASCII_KEY), (1, UTF16_KEY)):
+            pdf.pages[number].obj[Name("/Annots")] = Array(
+                [pdf.make_indirect(_link(String(key), kind=kind))])
+        _save_plain(pdf, path)
+    before = path.read_bytes()
+    result = _export(tmp_path, {"a": path}, [("a", 0), ("a", 1), ("a", 2)], flatten=flatten)
+    assert result["link_warnings"] == []
+    with pikepdf.open(tmp_path / "out.pdf") as pdf:
+        assert _destinations(pdf) == {"A0": ("A1", "/FitH", [190.0]),
+                                      "A1": ("A2", "/FitH", [380.0])}
+        _assert_no_destination_trees(pdf)
+    assert path.read_bytes() == before
+
+
+def test_literal_coordinate_precision_is_kept(tmp_path) -> None:
+    path = tmp_path / "precision.pdf"
+    with pikepdf.new() as pdf:
+        _pages(pdf, 2, "A")
+        _raw_tree(pdf, [(ASCII_KEY, Array([pdf.pages[1].obj, Name.XYZ, 72.25, 190.125, 0]))])
+        pdf.pages[0].obj[Name("/Annots")] = Array(
+            [pdf.make_indirect(_link(String(ASCII_KEY), kind="dest"))])
+        _save_plain(pdf, path)
+    _export(tmp_path, {"a": path}, [("a", 0), ("a", 1)], flatten=True)
+    with pikepdf.open(tmp_path / "out.pdf") as pdf:
+        assert _destinations(pdf) == {"A0": ("A1", "/XYZ", [72.25, 190.125, 0.0])}
+
+
+def test_name_and_string_namespaces_are_separate(tmp_path) -> None:
+    path = tmp_path / "spaces.pdf"
+    with pikepdf.new() as pdf:
+        _pages(pdf, 4, "A")
+        # String "same" -> page 1 (tree only). Name /same -> page 2 (legacy only).
+        _raw_tree(pdf, [(b"same", Array([pdf.pages[1].obj, Name.Fit])),
+                        (b"treeonly", Array([pdf.pages[1].obj, Name.Fit]))])
+        legacy = Dictionary()
+        legacy["/same"] = Array([pdf.pages[2].obj, Name.Fit])
+        legacy["/legacyonly"] = Array([pdf.pages[2].obj, Name.Fit])
+        pdf.Root[Name("/Dests")] = legacy
+        links = [String(b"same"), Name("/same"), Name("/treeonly"), String(b"legacyonly")]
+        pdf.pages[0].obj[Name("/Annots")] = Array(
+            [pdf.make_indirect(_link(value, kind="dest")) for value in links])
+        _save_plain(pdf, path)
+    result = _export(tmp_path, {"a": path}, [("a", n) for n in range(4)], flatten=True)
+    assert len(result["link_warnings"]) == 2
+    with pikepdf.open(tmp_path / "out.pdf") as pdf:
+        targets = [list(a.Dest)[0].objgen for a in pdf.pages[0].obj.Annots]
+        assert targets == [pdf.pages[1].obj.objgen, pdf.pages[2].obj.objgen]
+
+
+def _duplicate_source(path, second_page: int, *, split: bool) -> None:
+    with pikepdf.new() as pdf:
+        _pages(pdf, 3, "A")
+        _raw_tree(pdf, [(ASCII_KEY, Array([pdf.pages[1].obj, Name.FitH, 190])),
+                        (ASCII_KEY, Array([pdf.pages[second_page].obj, Name.FitH, 190]))],
+                  split=split)
+        pdf.pages[0].obj[Name("/Annots")] = Array(
+            [pdf.make_indirect(_link(String(ASCII_KEY), kind="dest"))])
+        _save_plain(pdf, path)
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_conflicting_duplicate_byte_key_is_serialized_and_refused(tmp_path, split) -> None:
+    path = tmp_path / "dup.pdf"
+    _duplicate_source(path, 2, split=split)
+    # The duplicate really is in the file (two key literals plus the link's),
+    # and a raw walk of the reopened source finds both entries: nothing
+    # recovered or merged them before lookup.
+    assert path.read_bytes().count(b"(North)") == 3
+    with pikepdf.open(path) as source:
+        found = native_links._Source(source)
+        found._load_tree()
+        assert len(found._tree[ASCII_KEY]) == 2
+    result = _export(tmp_path, {"a": path}, [("a", 0), ("a", 1), ("a", 2)], flatten=False)
+    assert any("named link" in warning for warning in result["link_warnings"])
+    with pikepdf.open(tmp_path / "out.pdf") as pdf:
+        assert _destinations(pdf) == {}
+        assert Name.Annots not in pdf.pages[0].obj
+
+
+def test_identical_duplicate_byte_key_resolves(tmp_path) -> None:
+    path = tmp_path / "same.pdf"
+    _duplicate_source(path, 1, split=True)
+    result = _export(tmp_path, {"a": path}, [("a", 0), ("a", 1)], flatten=True)
+    assert result["link_warnings"] == []
+    with pikepdf.open(tmp_path / "out.pdf") as pdf:
+        assert _destinations(pdf) == {"A0": ("A1", "/FitH", [190.0])}
+
+
+@pytest.mark.parametrize("depth,found", [(native_links.MAX_DEPTH - 2, True),
+                                         (native_links.MAX_DEPTH + 10, False)])
+def test_tree_depth_is_bounded_and_overdeep_tree_is_refused(tmp_path, depth, found) -> None:
+    path = tmp_path / "deep.pdf"
+    with pikepdf.new() as pdf:
+        _pages(pdf, 2, "A")
+        node = pdf.make_indirect(Dictionary(Names=Array(
+            [String(ASCII_KEY), Array([pdf.pages[1].obj, Name.Fit])])))
+        for _ in range(depth):
+            node = pdf.make_indirect(Dictionary(Kids=Array([node]),
+                                                Limits=Array([String("z"), String("a")])))
+        pdf.Root[Name("/Names")] = Dictionary(Dests=node)
+        pdf.pages[0].obj[Name("/Annots")] = Array(
+            [pdf.make_indirect(_link(String(ASCII_KEY), kind="dest"))])
+        _save_plain(pdf, path)
+    result = _export(tmp_path, {"a": path}, [("a", 0), ("a", 1)], flatten=True)
+    with pikepdf.open(tmp_path / "out.pdf") as pdf:
+        if found:
+            assert result["link_warnings"] == []
+            assert _destinations(pdf) == {"A0": ("A1", "/Fit", [])}
+        else:
+            assert any("named link" in w for w in result["link_warnings"])
+            assert _destinations(pdf) == {}

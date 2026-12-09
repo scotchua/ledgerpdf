@@ -11,7 +11,9 @@ This module repairs those links on the assembled output pages:
 
 * A named local link is resolved inside the PDF it came from, never against any
   other source, so two sources may both define the same name for different
-  pages. The resolved source page is mapped to that page's actual output page
+  pages. A String name is looked up by its raw bytes in the ``/Names /Dests``
+  tree only; a Name object is looked up in the legacy ``/Dests`` dictionary
+  only. Coordinates are copied as written. The resolved source page is mapped to that page's actual output page
   and the validated fit mode and coordinates are kept.
 * An explicit local destination is re-pointed from the matching source link
   annotation at its page's output position. A link that cannot be paired with
@@ -79,8 +81,10 @@ class _Source:
                 continue
             # One page object listed twice cannot identify a single page.
             self._pages[objgen] = -1 if objgen in self._pages else index
-        self._entries: dict[str, list] | None = None
-        self._overflow = False
+        # Name-tree keys are PDF strings and are compared as raw bytes, never
+        # as decoded text (ASCII "North" and UTF-16BE BOM + "North" differ).
+        self._tree: dict[bytes, list] | None = None
+        self._tree_unusable = False
 
     def annots(self, index) -> Array | None:
         try:
@@ -91,13 +95,13 @@ class _Source:
 
     # ------------------------------------------------------------ name tables
 
-    def _load(self) -> None:
-        if self._entries is not None:
+    def _load_tree(self) -> None:
+        if self._tree is not None:
             return
-        entries: dict[str, list] = {}
+        entries: dict[bytes, list] = {}
         count = 0
 
-        def add(key: str, value) -> None:
+        def add(key: bytes, value) -> None:
             nonlocal count
             count += 1
             if count > MAX_ENTRIES:
@@ -105,31 +109,30 @@ class _Source:
             entries.setdefault(key, []).append(value)
 
         try:
-            root = self.pdf.Root
-            names = root.get(Name("/Names"))
+            names = self.pdf.Root.get(Name("/Names"))
             tree = names.get(Name("/Dests")) if isinstance(names, Dictionary) else None
             if tree is not None:
                 self._walk_tree(tree, add)
-            legacy = root.get(Name("/Dests"))
-            if isinstance(legacy, Dictionary):
-                for key in legacy.keys():
-                    add(key[1:] if key.startswith("/") else key, legacy[key])
         except _Unusable:
-            self._overflow = True
-        self._entries = entries
+            self._tree_unusable = True
+        self._tree = entries
 
     @staticmethod
     def _walk_tree(tree, add) -> None:
-        # Iterative and cycle-safe. Every node is visited, so an unsorted or
-        # badly limited tree still yields all of its entries and a duplicate
-        # key can never hide behind a binary search.
+        # Iterative, cycle-safe and bounded. Every node is visited and /Limits
+        # is never trusted, so an unsorted or badly limited tree still yields
+        # all of its entries and a duplicate key cannot hide behind a binary
+        # search. Exceeding a bound makes the whole tree unusable: a partial
+        # walk could miss a conflicting duplicate.
         stack = [(tree, 0)]
         seen: set[tuple[int, int]] = set()
         nodes = 0
         while stack:
             node, depth = stack.pop()
-            if not isinstance(node, Dictionary) or depth > MAX_DEPTH:
+            if not isinstance(node, Dictionary):
                 continue
+            if depth > MAX_DEPTH:
+                raise _Unusable("the destination table is too deep")
             objgen = node.objgen
             if objgen != (0, 0):
                 if objgen in seen:
@@ -143,9 +146,11 @@ class _Source:
                 for position in range(0, len(leaf) - 1, 2):
                     key = leaf[position]
                     if isinstance(key, String):
-                        add(str(key), leaf[position + 1])
+                        add(bytes(key), leaf[position + 1])
             kids = node.get(Name("/Kids"))
             if isinstance(kids, Array):
+                if len(stack) + len(kids) > MAX_NODES:
+                    raise _Unusable("the destination table is too large")
                 for kid in kids:
                     stack.append((kid, depth + 1))
 
@@ -174,18 +179,28 @@ class _Source:
         return index, mode, args
 
     def resolve(self, value) -> tuple:
-        """Resolve a name (Name or String) within this source only."""
-        key = str(value)[1:] if isinstance(value, Name) else str(value)
-        self._load()
-        if self._overflow:
-            raise _Unusable("the destination table is too large")
-        raw = (self._entries or {}).get(key)
+        """Resolve a name within this source only.
+
+        A Name looks only in the legacy catalog ``/Dests`` dictionary. A String
+        looks only in the ``/Names /Dests`` tree, by raw key bytes.
+        """
+        if isinstance(value, Name):
+            legacy = self.pdf.Root.get(Name("/Dests"))
+            raw = [legacy.get(str(value))] if isinstance(legacy, Dictionary) \
+                and str(value) in legacy else []
+        else:
+            self._load_tree()
+            if self._tree_unusable:
+                raise _Unusable("the destination table is too large")
+            raw = (self._tree or {}).get(bytes(value), [])
         if not raw:
             raise _Unusable("the named destination is not defined")
-        targets = {self.parse(item, wrapped=True) for item in raw}
-        if len(targets) != 1:
+        # Every definition must be valid; the first one's literal coordinates
+        # are kept only when all of them agree. Otherwise nothing is chosen.
+        targets = [self.parse(item, wrapped=True) for item in raw]
+        if any(target != targets[0] for target in targets[1:]):
             raise _Unusable("the named destination is ambiguous")
-        return next(iter(targets))
+        return targets[0]
 
 
 def _reference(annot):
