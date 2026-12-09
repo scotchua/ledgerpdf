@@ -84,10 +84,15 @@ async function runEngine(command) {
         source_sha256: sha, preview_page_number: command.preview_page_number, fields: command.fields,
         page_png: png, privatePath: '/secret/source.pdf' }) }
     case 'form_author_apply':
-      await writeFile(command.output, staged)
+      await writeFile(command.output_path, staged)
       if (pause) { pause.started(); await pause.releasedPromise }
+      let reported = command.output_path
+      if (state.mode === 'alias_output') { // same file by another name; native realpath must equate them
+        reported = `${command.output_path}.alias.pdf`
+        await symlink(command.output_path, reported)
+      }
       return { ok: true, result: patched('form_author_apply', { preview_id: command.preview_id, page_count: 3,
-        source_sha256: sha, fields: command.fields, output: command.output,
+        source_sha256: sha, preview_page_number: command.preview_page_number, fields: command.fields, output_path: reported,
         output_sha256: state.mode === 'bad_digest' ? 'b'.repeat(64) : stagedSha }) }
     default: throw Error(`unexpected ${command.cmd}`)
   }
@@ -122,9 +127,13 @@ try {
     ['no fields', withFields([])],
     ['101 fields', withFields(Array.from({ length: 101 }, (_, i) => ({ ...field, name: `f${i}` })))],
     ['duplicate name', withFields([field, { ...field }])],
-    ['case-folded duplicate', withFields([field, { ...fields[1], name: 'TAXPAYER_NAME' }])],
     ['dotted name', withFields([{ ...field, name: 'a.b' }])],
-    ['name starting with digit', withFields([{ ...field, name: '1a' }])],
+    ['empty name', withFields([{ ...field, name: '' }])],
+    ['121-character name', withFields([{ ...field, name: 'a'.repeat(121) }])],
+    ['leading space', withFields([{ ...field, name: ' a' }])],
+    ['trailing space', withFields([{ ...field, name: 'a ' }])],
+    ['non-ASCII name', withFields([{ ...field, name: 'café' }])],
+    ['control character name', withFields([{ ...field, name: 'a\tb' }])],
     ['radio kind', withFields([{ ...field, kind: 'radio' }])],
     ['page zero', withFields([{ ...field, page_number: 0 }])],
     ['zero-based fraction page', withFields([{ ...field, page_number: 1.5 }])],
@@ -134,6 +143,28 @@ try {
     ['rect length', withFields([{ ...field, rect: [0.1, 0.1, 0.5] }])],
     ['bad sha', { ...plan, source_sha256: 'A'.repeat(64) }]
   ]) assert(!shared.formAuthorPlanSchema.safeParse(bad).success, `${label} passed the plan contract`)
+  // Engine-accepted names: digits first, spaces inside, 120 characters, and case-sensitive uniqueness.
+  for (const name of ['1a', 'Client name', '#1 (A/B)', 'a'.repeat(120)])
+    assert(shared.formAuthorPlanSchema.safeParse(withFields([{ ...field, name }])).success, `name ${name} refused`)
+  assert(shared.formAuthorPlanSchema.safeParse(withFields([field, { ...fields[1], name: 'TAXPAYER_NAME' }])).success,
+    'names that differ only by case must be distinct')
+  const nativeApply = { preview_id: PREVIEW_ID, page_count: 3, source_sha256: sha, preview_page_number: 1,
+    fields, output_path: '/x/y.pdf', output_sha256: stagedSha }
+  assert(shared.formAuthorNativeApplySchema.safeParse(nativeApply).success)
+  for (const key of ['preview_id', 'page_count', 'source_sha256', 'preview_page_number', 'output_path', 'output_sha256'])
+    assert(!shared.formAuthorNativeApplySchema.safeParse({ ...nativeApply, [key]: undefined }).success, `apply without ${key}`)
+  assert(!shared.formAuthorNativeApplySchema.safeParse({ ...nativeApply, output_path: undefined, output: '/x/y.pdf' }).success,
+    'apply accepted the non-engine output key')
+  // Preview PNG is capped at the engine's 1,500,000 decoded bytes; inspection keeps its larger ceiling.
+  const nativePreview = { preview_id: PREVIEW_ID, page_count: 3, source_sha256: sha, preview_page_number: 1, fields, page_png: png }
+  const padded = bytesLength => 'iVBORw0KGgo' + 'A'.repeat(Math.ceil(bytesLength / 3) * 4 - 11)
+  assert(shared.formAuthorNativePreviewSchema.safeParse({ ...nativePreview, page_png: padded(1_500_000) }).success,
+    'preview at the engine cap refused')
+  assert(!shared.formAuthorNativePreviewSchema.safeParse({ ...nativePreview, page_png: padded(1_500_003) }).success,
+    'preview above the engine cap passed')
+  for (const key of ['preview_id', 'source_sha256', 'preview_page_number', 'page_png'])
+    assert(!shared.formAuthorNativePreviewSchema.safeParse({ ...nativePreview, [key]: undefined }).success, `preview without ${key}`)
+  assert(shared.pngPixelSize(png) !== null)
   assert.deepEqual(shared.pngPixelSize(png), [40, 60])
   assert.equal(shared.pngPixelSize('iVBORw0KGgo'), null)
   assert.equal(shared.rasterMatchesDisplay(pngOf(4097, 6), [4097, 6]), null, 'oversize raster passed')
@@ -357,7 +388,9 @@ try {
     ['changed kind', { fields: [{ ...field, kind: 'checkbox' }, fields[1]] }],
     ['dropped field', { fields: [field] }],
     ['page count', { page_count: 4 }], ['wrong digest echo', { source_sha256: 'c'.repeat(64) }],
-    ['wrong page echo', { preview_page_number: 2 }], ['no raster', { page_png: undefined }],
+    ['wrong page echo', { preview_page_number: 2 }], ['no page echo', { preview_page_number: undefined }],
+    ['no digest echo', { source_sha256: undefined }], ['no raster', { page_png: undefined }],
+    ['raster above engine cap', { page_png: 'iVBORw0KGgo' + 'A'.repeat(2_000_004 - 11) }],
     ['oversize raster', { page_png: pngOf(4097, 6) }], ['wrong proportions', { page_png: pngOf(40, 40) }],
     ['no preview id', { preview_id: '' }]]) {
     state.patch = { form_author_preview: patch }
@@ -429,15 +462,16 @@ try {
   await mkdir(out('.ledgerpdf-edit-copy-x'))
   await refuseAt('private stage folder', path.join(root, '.ledgerpdf-edit-copy-x', 'copy.pdf'), /outside the private/)
   await rm(out('.ledgerpdf-edit-copy-x'), { recursive: true })
-  await link(source, out('hard.pdf'))
-  await refuseAt('hard link to source', out('hard.pdf'), sameAsSource)
+  let hardLinks = true
+  try { await link(source, out('hard.pdf')) } catch { hardLinks = false }
+  if (hardLinks) await refuseAt('hard link to source', out('hard.pdf'), sameAsSource)
   if (symlinks) {
     await symlink(source, out('soft.pdf'))
     await refuseAt('symlink to source', out('soft.pdf'), sameAsSource)
     await symlink(out('nowhere.pdf'), out('dangling.pdf'))
     await refuseAt('dangling symlink', out('dangling.pdf'), /already exists/)
     const folderAlias = out('folder-alias')
-    await symlink(root, folderAlias, 'junction')
+    await symlink(root, folderAlias, process.platform === 'win32' ? 'junction' : 'dir')
     await refuseAt('folder alias of the source folder', path.join(folderAlias, 'source.pdf'), sameAsSource)
   }
   await writeFile(out('CaseProbe.tmp'), 'x')
@@ -462,13 +496,13 @@ try {
   assert.deepEqual(await stageNames(), [], 'success left a private stage')
   const applyCall = engineCalls('form_author_apply')[0]
   assert.deepEqual(Object.keys(applyCall).sort(),
-    ['cmd', 'expected_sha256', 'fields', 'output', 'path', 'preview_id', 'preview_page_number'])
+    ['cmd', 'expected_sha256', 'fields', 'output_path', 'path', 'preview_id', 'preview_page_number'])
   assert.equal(applyCall.path, sourceReal)
   assert.equal(applyCall.expected_sha256, sha)
   assert.equal(applyCall.preview_id, PREVIEW_ID)
   assert.deepEqual(applyCall.fields, fields)
-  assert.notEqual(path.resolve(applyCall.output), out('authored.pdf'), 'engine wrote the final name directly')
-  assert(path.basename(path.dirname(applyCall.output)).startsWith('.ledgerpdf-edit-copy-'))
+  assert.notEqual(path.resolve(applyCall.output_path), out('authored.pdf'), 'engine wrote the final name directly')
+  assert(path.basename(path.dirname(applyCall.output_path)).startsWith('.ledgerpdf-edit-copy-'))
   await rejects(applied(id), /Preview this exact/, 'preview reused after a save')
   assert.equal(applies(), 1)
   await rm(out('authored.pdf'))
@@ -479,8 +513,13 @@ try {
     ['bad digest', () => { state.mode = 'bad_digest' }, /prepared PDF changed/],
     ['wrong preview id', () => { state.patch = { form_author_apply: { preview_id: 'e'.repeat(64) } } }, /could not be verified/],
     ['changed fields', () => { state.patch = { form_author_apply: { fields: [fields[1], field] } } }, /could not be verified/],
-    ['other output path', () => { state.patch = { form_author_apply: { output: out('elsewhere.pdf') } } }, /could not be verified/],
+    ['other output path', () => { state.patch = { form_author_apply: { output_path: out('elsewhere.pdf') } } }, /could not be verified/],
+    ['non-engine output key', () => { state.patch = { form_author_apply: { output_path: undefined, output: out('elsewhere.pdf') } } }, /could not be verified/],
     ['other page count', () => { state.patch = { form_author_apply: { page_count: 9 } } }, /could not be verified/],
+    ['other digest echo', () => { state.patch = { form_author_apply: { source_sha256: 'c'.repeat(64) } } }, /could not be verified/],
+    ['no digest echo', () => { state.patch = { form_author_apply: { source_sha256: undefined } } }, /could not be verified/],
+    ['other preview page', () => { state.patch = { form_author_apply: { preview_page_number: 2 } } }, /could not be verified/],
+    ['no preview page', () => { state.patch = { form_author_apply: { preview_page_number: undefined } } }, /could not be verified/],
     ['no digest', () => { state.patch = { form_author_apply: { output_sha256: undefined } } }, /could not be verified/],
     ['raw engine error', () => { state.mode = 'raw_error' }, /could not be prepared safely/]]
   for (const [label, arm, pattern] of failures) {
@@ -493,6 +532,14 @@ try {
     if (label !== 'raw engine error') // the pin survives a failed engine result so the person can retry
       assert.equal((await applied(id)).outputName, 'authored.pdf', `${label}: retry`)
     await rm(out('authored.pdf'), { force: true })
+  }
+  if (symlinks) { // the engine may report the staged file under another name for the same real file
+    ;({ id } = await fresh({ preview: true }))
+    state.mode = 'alias_output'
+    assert.equal((await applied(id)).outputName, 'authored.pdf', 'aliased staged path was refused')
+    assert.deepEqual(await readFile(out('authored.pdf')), staged)
+    await rm(out('authored.pdf'))
+    state.mode = ''
   }
   ;({ id } = await fresh({ preview: true }))
   state.failRemove = true

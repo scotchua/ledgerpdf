@@ -70,20 +70,21 @@ function isApplicationPrivatePdf(file: PickedPdf, isActiveWorkingCopy?: (canonic
 }
 
 /** Engine failures are reduced to a code; raw text may contain a client path. */
-function engineError(reason: unknown, family: 'FORM_AUTHOR' | 'CROP' | 'EXTRACT'): FormAuthorError {
+function engineError(reason: unknown, family: 'FORM' | 'CROP' | 'EXTRACT'): FormAuthorError {
   const code = typeof reason === 'string' ? new RegExp(`\\b${family}_[A-Z_]+\\b`).exec(reason)?.[0] : undefined
   switch (code) {
-    case 'FORM_AUTHOR_SOURCE_CHANGED': case 'CROP_SOURCE_CHANGED': case 'EXTRACT_SOURCE_CHANGED':
+    case 'FORM_SOURCE_CHANGED': case 'CROP_SOURCE_CHANGED': case 'EXTRACT_SOURCE_CHANGED':
       return refuse('The selected PDF changed. Choose it again before authoring a form.', true)
-    case 'FORM_AUTHOR_OUTPUT_EXISTS':
+    case 'FORM_OUTPUT_EXISTS':
       return refuse('That destination already exists. Choose a new PDF filename.')
-    case 'FORM_AUTHOR_INVALID_FIELD':
+    case 'FORM_INVALID_VALUE': case 'FORM_NAME_CONFLICT':
       return refuse('A field name, type, page or position is not valid. Review the fields and preview again.')
-    case 'FORM_AUTHOR_UNSUPPORTED_PDF': case 'CROP_UNSUPPORTED_PDF': case 'EXTRACT_UNSUPPORTED_PDF':
+    case 'FORM_UNSAFE_DOCUMENT': case 'FORM_UNSUPPORTED_FIELD': case 'FORM_UNSUPPORTED_PAGE':
+    case 'CROP_UNSUPPORTED_PDF': case 'EXTRACT_UNSUPPORTED_PDF':
       return refuse('This PDF cannot safely receive form fields. Choose an ordinary static PDF without signatures, forms or attachments.')
-    case 'FORM_AUTHOR_VERIFY_FAILED':
+    case 'FORM_RENDER_MISMATCH':
       return refuse('The fillable copy could not be verified. The source PDF was not modified.')
-    case 'FORM_AUTHOR_WRITE_FAILED':
+    case 'FORM_WRITE_FAILED':
       return refuse('The fillable PDF could not be saved at that destination. Choose another filename or folder.')
     default:
       return refuse('The fillable form could not be prepared safely. The source PDF was not modified.')
@@ -145,8 +146,8 @@ function matchesPreview(raw: unknown, source: SourceGrant, plan: FormAuthorPlan)
   const parsed = formAuthorNativePreviewSchema.safeParse(raw)
   const inspected = source.inspections.get(plan.preview_page_number)
   if (!parsed.success || !inspected || parsed.data.page_count !== source.pageCount ||
-      (parsed.data.source_sha256 !== undefined && parsed.data.source_sha256 !== source.sha256) ||
-      (parsed.data.preview_page_number !== undefined && parsed.data.preview_page_number !== plan.preview_page_number) ||
+      parsed.data.source_sha256 !== source.sha256 ||
+      parsed.data.preview_page_number !== plan.preview_page_number ||
       !sameFields(parsed.data.fields, plan.fields))
     throw refuse('The form preview does not match these fields. Preview again.', true)
   const size = rasterMatchesDisplay(parsed.data.page_png, inspected.info.display_size)
@@ -159,10 +160,16 @@ function matchesPreview(raw: unknown, source: SourceGrant, plan: FormAuthorPlan)
 
 function matchesApply(raw: unknown, source: SourceGrant, pin: NonNullable<SourceGrant['preview']>, staged: string): string {
   const parsed = formAuthorNativeApplySchema.safeParse(raw)
-  const reported = parsed.success ? parsed.data.output ?? parsed.data.output_path : undefined
-  if (!parsed.success || !reported || path.resolve(reported) !== path.resolve(staged) ||
+  // Native realpath on both sides, so Windows 8.3 names and junctions compare equal.
+  let sameOutput = false
+  if (parsed.success) {
+    try { sameOutput = realpathSync.native(parsed.data.output_path) === realpathSync.native(staged) }
+    catch { sameOutput = false }
+  }
+  if (!parsed.success || !sameOutput ||
       parsed.data.preview_id !== pin.result.preview_id || parsed.data.page_count !== source.pageCount ||
-      (parsed.data.source_sha256 !== undefined && parsed.data.source_sha256 !== source.sha256) ||
+      parsed.data.source_sha256 !== source.sha256 ||
+      parsed.data.preview_page_number !== pin.plan.preview_page_number ||
       !sameFields(parsed.data.fields, pin.plan.fields))
     throw refuse('The engine reported a save, but the fillable PDF could not be verified. Check the destination before trying again.')
   return parsed.data.output_sha256
@@ -256,7 +263,7 @@ export function registerFormAuthorIpc({ assertTrusted, runEngine, dialog, hidden
     } catch (error) { throw boundaryError(error) }
   }
 
-  async function engine(command: object, family: 'FORM_AUTHOR' | 'CROP' | 'EXTRACT'): Promise<unknown> {
+  async function engine(command: object, family: 'FORM' | 'CROP' | 'EXTRACT'): Promise<unknown> {
     try {
       const reply = await runEngine(command)
       if (!reply.ok || !reply.result) throw engineError(reply.error, family)
@@ -363,7 +370,7 @@ export function registerFormAuthorIpc({ assertTrusted, runEngine, dialog, hidden
     delete source.preview
     const native = await engine({ cmd: 'form_author_preview', path: source.canonical,
       expected_sha256: source.sha256, fields: plan.fields, preview_page_number: plan.preview_page_number },
-    'FORM_AUTHOR')
+    'FORM')
     if (await sourceFor(event, id) !== source || source.generation !== generation)
       throw refuse('The form preview changed while it was being prepared. Preview again.', true)
     const result = matchesPreview(native, source, plan)
@@ -408,7 +415,7 @@ export function registerFormAuthorIpc({ assertTrusted, runEngine, dialog, hidden
         const native = await engine({ cmd: 'form_author_apply', path: source.canonical,
           expected_sha256: source.sha256, fields: pin.plan.fields,
           preview_page_number: pin.plan.preview_page_number, preview_id: pin.result.preview_id,
-          output: stage.file }, 'FORM_AUTHOR')
+          output_path: stage.file }, 'FORM')
         const outputSha256 = matchesApply(native, source, pin, stage.file)
         currentSync(event, source, generation, pin)
         // Hashes the staged bytes and links them into an absent final name. The

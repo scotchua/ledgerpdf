@@ -9,10 +9,13 @@ import { EXTRACT_MAX_SOURCE_PAGES } from './extract-pages'
  * Page numbers are one-based physical pages. The renderer never supplies a path.
  */
 export const FORM_AUTHOR_MAX_FIELDS = 100
-export const FORM_AUTHOR_MAX_NAME = 64
-/** Base64 characters, not bytes. Same ceiling the crop-page raster already uses. */
+export const FORM_AUTHOR_MAX_NAME = 120
+/** Base64 characters, not bytes. Same ceiling the crop-page raster already uses (inspection). */
 export const FORM_AUTHOR_MAX_RASTER_CHARS = 8 * 1024 * 1024
 export const FORM_AUTHOR_MAX_RASTER_PIXELS = 4096
+/** The engine's MAX_IMAGE_BYTES for the placement preview PNG (decoded bytes). */
+export const FORM_AUTHOR_MAX_PREVIEW_PNG_BYTES = 1_500_000
+const PREVIEW_MAX_CHARS = Math.ceil(FORM_AUTHOR_MAX_PREVIEW_PNG_BYTES / 3) * 4
 
 export type FormAuthorKind = 'text' | 'checkbox'
 export type FormAuthorRect = [number, number, number, number]
@@ -20,17 +23,22 @@ export type FormAuthorRect = [number, number, number, number]
 const shaSchema = z.string().regex(/^[0-9a-f]{64}$/)
 const pageNumberSchema = z.number().int().min(1).max(EXTRACT_MAX_SOURCE_PAGES)
 const pageCountSchema = z.number().int().min(1).max(EXTRACT_MAX_SOURCE_PAGES)
-const previewIdSchema = z.string().min(1).max(256)
-// No dots: a dot would create a hierarchical AcroForm name the person did not type.
-const nameSchema = z.string().min(1).max(FORM_AUTHOR_MAX_NAME).regex(/^[A-Za-z][A-Za-z0-9_-]*$/)
+// Printable ASCII, no periods (a dot would create a hierarchical AcroForm name), no edge spaces.
+const nameSchema = z.string().max(FORM_AUTHOR_MAX_NAME)
+  .regex(/^[\x21-\x2d\x2f-\x7e](?:[\x20-\x2d\x2f-\x7e]*[\x21-\x2d\x2f-\x7e])?$/)
 const rectSchema = z.tuple([z.number().finite(), z.number().finite(), z.number().finite(), z.number().finite()])
   .refine(([left, top, width, height]) => left >= 0 && top >= 0 && width > 0 && height > 0 &&
-    left + width <= 1.00001 && top + height <= 1.00001)
+    left + width <= 1 + 1e-9 && top + height <= 1 + 1e-9)
 const fieldShape = { kind: z.enum(['text', 'checkbox']), name: nameSchema, page_number: pageNumberSchema, rect: rectSchema }
+// Case-sensitive, as the engine's field names are.
 const distinctNames = (fields: { name: string }[]): boolean =>
-  new Set(fields.map(field => field.name.toLowerCase())).size === fields.length
-const rasterBase64 = z.string().min(32).max(FORM_AUTHOR_MAX_RASTER_CHARS)
-  .refine(value => /^iVBORw0KGgo[A-Za-z0-9+/]*={0,2}$/.test(value))
+  new Set(fields.map(field => field.name)).size === fields.length
+const PNG_PATTERN = /^iVBORw0KGgo[A-Za-z0-9+/]*={0,2}$/
+const rasterBase64 = z.string().min(32).max(FORM_AUTHOR_MAX_RASTER_CHARS).refine(value => PNG_PATTERN.test(value))
+/** Preview PNG: bounded to the engine's byte cap, measured on the decoded bytes. */
+const previewRaster = z.string().min(32).max(PREVIEW_MAX_CHARS).refine(value => PNG_PATTERN.test(value) &&
+  value.length % 4 === 0 &&
+  value.length / 4 * 3 - (value.endsWith('==') ? 2 : value.endsWith('=') ? 1 : 0) <= FORM_AUTHOR_MAX_PREVIEW_PNG_BYTES)
 
 /** Pixel size from the PNG header only. Null unless the bytes start as a PNG. */
 export function pngPixelSize(base64: string): [number, number] | null {
@@ -70,27 +78,28 @@ export type FormAuthorField = z.infer<typeof formAuthorFieldSchema>
 export type FormAuthorPlan = z.infer<typeof formAuthorPlanSchema>
 
 // ---- engine to main (never forwarded as-is) ---------------------------------
-// ASSUMPTION, reconcile with the engine owner: raster key `page_png`, optional
-// `source_sha256` / `preview_page_number` echoes, and `output` or `output_path`.
+// Mirrors engine/workpaper_engine/form_author.py: preview returns source_sha256, page_count,
+// preview_id, preview_page_number, fields and page_png; apply returns the same without the
+// raster plus output_path and output_sha256.
 
 export const formAuthorNativePreviewSchema = z.object({
-  preview_id: previewIdSchema,
+  preview_id: shaSchema,
   page_count: pageCountSchema,
-  source_sha256: shaSchema.optional(),
-  preview_page_number: pageNumberSchema.optional(),
+  source_sha256: shaSchema,
+  preview_page_number: pageNumberSchema,
   fields: z.array(z.object(fieldShape)).min(1).max(FORM_AUTHOR_MAX_FIELDS).refine(distinctNames),
-  page_png: rasterBase64
+  page_png: previewRaster
 })
 
 export const formAuthorNativeApplySchema = z.object({
-  preview_id: previewIdSchema,
+  preview_id: shaSchema,
   page_count: pageCountSchema,
-  source_sha256: shaSchema.optional(),
+  source_sha256: shaSchema,
+  preview_page_number: pageNumberSchema,
   fields: z.array(z.object(fieldShape)).min(1).max(FORM_AUTHOR_MAX_FIELDS).refine(distinctNames),
-  output: z.string().min(1).optional(),
-  output_path: z.string().min(1).optional(),
+  output_path: z.string().min(1),
   output_sha256: shaSchema
-}).refine(result => (result.output ?? result.output_path) !== undefined)
+})
 
 export type FormAuthorNativePreview = z.infer<typeof formAuthorNativePreviewSchema>
 export type FormAuthorNativeApply = z.infer<typeof formAuthorNativeApplySchema>
