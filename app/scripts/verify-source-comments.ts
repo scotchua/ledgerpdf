@@ -155,7 +155,77 @@ async function main(): Promise<void> {
 
   // Control and bidi characters are shown, never obeyed.
   assert.equal(displayCommentText('Résumé 同 ₹‮AB\u0007\nok'), 'Résumé 同 ₹[U+202E]AB[U+0007]\nok')
-  console.log('PASS source comments model: rotation, repeated pages, reading order, cursors, stale refusal, redaction, bounds')
+
+  // Plain-text replies stay grouped under their parent, are never rows of their own, keep a flat
+  // listing identical for parents without replies, and bind per page instance like their parent.
+  const threaded = async (command: unknown) => {
+    const { pages, expected_sha256 } = command as { pages: number[]; expected_sha256: string }
+    return { ok: true, result: { sha256: expected_sha256, page_count: 1, pending: [],
+      pages: pages.map((index) => ({ index, status: 'ok', omitted: { ...omitted, unsupported: 2 },
+        rows: [{ ...note(1, [0.1, 0.5, 0.2, 0.6], 0), replies: [
+          { id: hex(11), slot: 3, author: 'Sam', contents: 'First <b>reply</b>', depth: 1, replyTo: hex(1) },
+          { id: hex(12), slot: 4, contents: 'Nested', depth: 2, replyTo: hex(11) }] },
+        note(2, [0.1, 0.2, 0.2, 0.3], 1)] })) } }
+  }
+  const twice = await listBinderComments({ pages: [page(1, 0), page(2, 0)], limit: 10 }, { ...deps, runEngine: threaded })
+  assert.equal(twice.comments.length, 4, 'replies are never rows')
+  const [flat, parent, flatAgain, parentAgain] = twice.comments
+  assert.equal(flat.replies, undefined, 'a parent without replies keeps the flat shape')
+  assert.equal(flat.ordinal, 2)
+  assert.equal(parent.ordinal, 1)
+  assert.deepEqual(parent.replies?.map((reply) => [reply.contents, reply.author ?? null, reply.depth]),
+    [['First <b>reply</b>', 'Sam', 1], ['Nested', null, 2]], 'reply text is kept literally for the view to escape')
+  assert.equal(parent.replies?.[0].replyTo, hex(1))
+  assert.equal(parent.replies?.[1].replyTo, hex(11))
+  assert.equal(parent.replies?.[0].sourceReplyId, hex(11))
+  assert.notEqual(parent.replies?.[0].id, parentAgain.replies?.[0].id, 'a repeated page instance reuses no reply identity')
+  assert.equal(parent.replies?.[0].sourceReplyId, parentAgain.replies?.[0].sourceReplyId)
+  assert.equal(flatAgain.replies, undefined)
+  assert.equal(twice.unlisted, 4, 'omissions are counted per page instance, replies shown are not omissions')
+  assert.ok(twice.comments.every((row) => validBinderComment(row, new Set(['pg_1', 'pg_2']))))
+  assert.equal(validBinderComment({ ...parent, replies: [{ ...parent.replies![0], depth: 9 }] }, new Set(['pg_1'])), false)
+  const filtered = await listBinderComments({ pages: [page(1, 0)], limit: 10, kind: 'Highlight' }, { ...deps, runEngine: threaded })
+  assert.deepEqual(filtered.comments, [], 'the kind filter applies to parents')
+
+  // A response stays bounded by replies too: heavy parents continue through the cursor, and the
+  // omissions of a page are counted exactly once however the listing is split.
+  const heavy = (start: number, parents: number, replies: number): object[] => Array.from({ length: parents }, (_, p) => ({
+    ...note(start + p, [0.1, 0.01 + p * 0.03, 0.2, 0.02 + p * 0.03], p),
+    replies: Array.from({ length: replies }, (_, r) => ({ id: hex(100_000 + (start + p) * 100 + r), slot: parents + p * replies + r,
+      contents: `Reply ${r}`, depth: 1, replyTo: hex(start + p) })) }))
+  const heavyEngine = async (command: unknown) => {
+    const { path, pages, expected_sha256 } = command as { path: string; pages: number[]; expected_sha256: string }
+    const first = path.endsWith('a.pdf')
+    return { ok: true, result: { sha256: expected_sha256, page_count: 1, pending: [],
+      pages: pages.map((index) => ({ index, status: 'ok', rows: first ? heavy(1, 20, 20) : heavy(100, 1, 1),
+        omitted: { ...omitted, unsupported: first ? 3 : 5 } })) } }
+  }
+  const bigPlan = [page(1, 0, 0, '/approved/a.pdf'), page(2, 0, 0, '/approved/b.pdf')]
+  const big = { ...deps, runEngine: heavyEngine }
+  const head = await listBinderComments({ pages: bigPlan, limit: 100 }, big)
+  assert.equal(head.comments.length, 20)
+  assert.equal(head.comments.reduce((sum, row) => sum + (row.replies?.length ?? 0), 0), 400)
+  assert.ok(head.nextCursor, 'the reply budget ends the response with a cursor')
+  assert.equal(head.scannedPages, 1)
+  assert.equal(head.unlisted, 3)
+  const tail = await listBinderComments({ pages: bigPlan, limit: 100, cursor: head.nextCursor }, big)
+  assert.equal(tail.comments.length, 1)
+  assert.equal(tail.unlisted, 5)
+  assert.equal(head.unlisted + tail.unlisted, 8, 'no omission is counted twice or lost across a split')
+
+  // Replies in an engine reply are data too.
+  const replyWire = (replies: unknown): unknown => wire({ pages: [{ index: 0, status: 'ok', omitted,
+    rows: [{ ...note(1, [0.1, 0.1, 0.2, 0.2], 0), replies }] }] })
+  const reply = { id: hex(9), slot: 1, contents: 'ok', depth: 1, replyTo: hex(1) }
+  assert.equal(parseSourceCommentsWire(replyWire([reply]), SHA, requested).pages[0].rows[0].replies?.length, 1)
+  for (const bad of [
+    replyWire([]), replyWire('nope'), replyWire([{ ...reply, replyTo: hex(77) }]), replyWire([{ ...reply, depth: 4 }]),
+    replyWire([{ ...reply, depth: 0 }]), replyWire([{ ...reply, id: hex(1) }]), replyWire([{ ...reply, id: 'not-hex' }]),
+    replyWire([{ ...reply, contents: undefined }]), replyWire([{ ...reply, contents: 'x'.repeat(4_097) }]),
+    replyWire([reply, reply]), replyWire([{ ...reply, replyTo: hex(10) }, { ...reply, id: hex(10) }]),
+    replyWire(Array.from({ length: 21 }, (_, n) => ({ ...reply, id: hex(50 + n) })))
+  ]) assert.throws(() => parseSourceCommentsWire(bad, SHA, requested), /invalid source comments response/)
+  console.log('PASS source comments model: rotation, repeated pages, reading order, cursors, stale refusal, redaction, bounds, replies')
 }
 
 main().catch((error) => { console.error(error); process.exit(1) })

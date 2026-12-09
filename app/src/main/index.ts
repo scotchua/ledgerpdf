@@ -52,6 +52,7 @@ import { registerDocumentPropertiesIpc } from './document-properties'
 import { registerExtractPagesIpc } from './extract-pages'
 import { registerNativeNoteIpc } from './native-note'
 import { registerTextHighlightIpc } from './text-highlight'
+import { registerCommentReplyIpc } from './comment-reply'
 import { registerComparePagesIpc } from './compare-pages'
 import { registerPdfAccessibilityIpc } from './pdf-accessibility'
 import { registerRecipientPagePreviewIpc } from './recipient-page-preview'
@@ -994,6 +995,14 @@ function registerIpc(): void {
   registerTextHighlightIpc({
     assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest,
     // Person-opened inputs only, like the sticky note copy. An agent-pushed source never receives a highlight copy.
+    authorizeOriginal: (candidate) => authorizeBinderFindSource(candidate, {
+      allowedInputs, openedInputCanonical, agentSessionCanonical: new Map(), currentAgentRoots: []
+    }),
+    isActiveWorkingCopy
+  })
+  registerCommentReplyIpc({
+    assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest,
+    // Person-opened inputs only, like the sticky note copy. An agent-pushed source never receives a reply copy.
     authorizeOriginal: (candidate) => authorizeBinderFindSource(candidate, {
       allowedInputs, openedInputCanonical, agentSessionCanonical: new Map(), currentAgentRoots: []
     }),

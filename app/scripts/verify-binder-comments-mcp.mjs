@@ -79,6 +79,7 @@ try {
   assert(tool, 'binder_comments is not public')
   assert.match(tool.description, /read-only/i)
   assert.match(tool.description, /untrusted/i)
+  assert.match(tool.description, /replies/i)
 
   await ok('binder_new')
   await ok('binder_add_pdfs', { paths: [comments, geometry] })
@@ -124,9 +125,17 @@ try {
   const quadY = tall.quads[0].filter((_, at) => at % 2 === 1)
   near([Math.min(...quadX), Math.max(...quadX), Math.min(...quadY), Math.max(...quadY)],
     [20 / 600, 40 / 600, 10 / 450, 110 / 450], 'rotated highlight quad')
-  // Never disclosed: hidden, rich, reply, action, off-page, wrong page, attachment, blank, unsupported markup.
+  // Flat callers still get one row per parent; the outside reader's ordinary /IRT reply is grouped under
+  // the first note it names and is never a row. The equal second note has none, and its annotation
+  // number tells the two apart.
+  assert.deepEqual([first.ordinal, second.ordinal, cross.ordinal], [1, 2, 1])
+  assert.deepEqual(first.replies.map((reply) => [reply.contents, reply.author, reply.depth]), [['Reply not listed', 'Pat', 1]])
+  assert.equal(first.replies[0].replyTo, first.sourceCommentId)
+  assert.equal(second.replies, undefined)
+  assert(all.comments.every((row) => row.contents !== 'Reply not listed'), 'a reply became a row')
+  // Never disclosed: hidden, rich, action, off-page, wrong page, attachment, blank, unsupported markup.
   const body = JSON.stringify(all)
-  for (const secret of ['Hidden comment', 'Ambiguous rich comment', 'Rich content', 'Reply not listed',
+  for (const secret of ['Hidden comment', 'Ambiguous rich comment', 'Rich content',
     'Action not listed', 'never-open', 'example.invalid', 'Off page', 'Wrong physical page', 'File action',
     'Strike this', 'Rotated underline', 'Rotated squiggly', 'Wide mismatch']) {
     assert(!body.includes(secret), `${secret} was disclosed`)

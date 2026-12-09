@@ -9,6 +9,8 @@ import type { BinderFindBatchRequest, BinderFindBatchResult } from '../shared/bi
 import type { BinderCommentsRequest, BinderCommentsResult } from '../shared/source-comments'
 import type { NativeNoteDraft, NativeNoteOpenRequest, NativeNotePreview, NativeNoteSaved,
   NativeNoteSelection } from '../shared/native-note'
+import type { CommentReplyDraft, CommentReplyOpenRequest, CommentReplyPreview, CommentReplySaved,
+  CommentReplySelection } from '../shared/comment-reply'
 import type { TextHighlightDraft, TextHighlightOpenRequest, TextHighlightPreview, TextHighlightSaved,
   TextHighlightSelection } from '../shared/text-highlight'
 import type { EditFontStrategy, EditCopyTargets, EditCopyEdit, EditCopyPreview, EditCopySaved, EditCopyContinued,
@@ -111,6 +113,15 @@ const api = {
   textHighlightSave: (highlightId: string, draft: TextHighlightDraft, previewId: string): Promise<TextHighlightSaved | null> =>
     ipcRenderer.invoke('textHighlight:save', highlightId, draft, previewId),
   textHighlightClose: (highlightId: string): Promise<void> => ipcRenderer.invoke('textHighlight:close', highlightId),
+
+  /** A plain-text reply to one listed comment in a separate copy of its PDF; main re-verifies the source and the parent. */
+  commentReplyOpen: (request: CommentReplyOpenRequest): Promise<CommentReplySelection> =>
+    ipcRenderer.invoke('commentReply:open', request),
+  commentReplyPreview: (replyId: string, draft: CommentReplyDraft): Promise<CommentReplyPreview> =>
+    ipcRenderer.invoke('commentReply:preview', replyId, draft),
+  commentReplySave: (replyId: string, draft: CommentReplyDraft, previewId: string): Promise<CommentReplySaved | null> =>
+    ipcRenderer.invoke('commentReply:save', replyId, draft, previewId),
+  commentReplyClose: (replyId: string): Promise<void> => ipcRenderer.invoke('commentReply:close', replyId),
 
   editCopyOpen: (): Promise<{ sourceId: string; name: string } | null> =>
     ipcRenderer.invoke('editCopy:open'),

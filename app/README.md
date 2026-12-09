@@ -1473,6 +1473,45 @@ that allows a hidden desktop, `scripts/verify-text-highlight-hidden.py` (real
 window). Text drawn rotated in the page's own coordinate space is not supported
 yet and is reported as not selectable.
 
+The **Comments** panel and `binder_comments` also show plain-text replies, grouped
+under the note or highlight they answer. A reply is a visible /Text annotation
+whose /IRT is an indirect reference to a listed parent on the same page and whose
+/RT is absent (the default reply) or /R. Review status (/State, /StateModel) and
+/RT /Group entries are never replies. A target that is missing, shared, unlisted,
+on another page or part of a reference cycle is not followed, nesting stops at
+three levels, at most 20 replies are shown per parent, and every omission is
+counted in `unlisted`. A parent without replies has exactly the flat shape it
+always had. Each row carries its annotation number on the source page and a short
+reference, so two notes with the same author, text and place stay distinguishable.
+
+Choose **Reply…** under a note or highlight in the **Comments** panel to add a
+plain-text reply in a separate copy of its PDF. Enter the full author name and the
+reply, check the preview (drawn from the new copy), and save to a new file. The
+original PDF and the open binder are never edited, earlier annotations (status
+entries included) and page content are kept, and cancel, a destination that
+already exists, or a source that changed after the preview leaves every file
+unchanged. The parent is the exact comment you chose: the renderer sends only the
+opaque comment ID the listing returned for that source revision, and the engine
+re-reads the page, recomputes that identity from the page, slot and object number,
+and writes the reply's /IRT as a reference to that parent's own object. The reply
+is an ordinary comment in any PDF reader, not a LedgerPDF review mark.
+
+The corresponding agent tools are `comment_reply_info`, `comment_reply_preview`
+and `comment_reply_apply`. They take the source path, the 1-based physical page,
+the `sourceCommentId` of a Text or Highlight row from `binder_comments`, the
+source SHA-256, an author of 1 to 120 characters and reply text of 1 to 2,000
+characters. Apply also needs the preview ID and a new `output` path, and it is
+unavailable during live access. An agent's author is always shown with "(AI)".
+Results contain no page image, and the parent's author and text are untrusted
+document content. Documents with scripts, signatures, layers or attachments are
+refused.
+
+Check it with `npm run verify:comment-reply` (public MCP), `pytest
+tests/test_comment_replies.py tests/test_comment_reply_copy.py` in `engine/`
+(engine), `npm run verify:source-comments` (shared listing model) and, on a
+machine that allows a hidden desktop, `scripts/verify-comment-reply-hidden.py`
+(real window).
+
 **Redact a PDF copy** is available in the desktop and touch tools. Choose a
 saved PDF and physical page, then drag across the page or enter the four
 edges as percentages from its top left. Inspect the black rectangle in

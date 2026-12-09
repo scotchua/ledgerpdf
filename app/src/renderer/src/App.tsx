@@ -12,6 +12,8 @@ import { BinderFindPanel } from './components/BinderFindPanel'
 import { EditCopyWorkspace } from './components/EditCopyWorkspace'
 import { binderPageOriginal, reboundPageChoice } from './edit-copy-original'
 import { NativeNoteWorkspace } from './components/NativeNoteWorkspace'
+import { CommentReplyWorkspace } from './components/CommentReplyWorkspace'
+import { commentReplyTarget, type CommentReplyTarget } from './comment-reply-target'
 import { TextHighlightWorkspace } from './components/TextHighlightWorkspace'
 import { nativeNotePage, type NativeNotePage } from './native-note-page'
 import { ComparePagesWorkspace } from './components/ComparePagesWorkspace'
@@ -312,6 +314,9 @@ export default function App(): React.JSX.Element {
   const noteCopyOpen = noteCopyPage !== null
   const [highlightCopyPage, setHighlightCopyPage] = useState<NativeNotePage | null>(null)
   const highlightCopyOpen = highlightCopyPage !== null
+  /** The exact listed comment a reply copy was opened for, fixed at open so a later list refresh cannot retarget it. */
+  const [replyCopyTarget, setReplyCopyTarget] = useState<CommentReplyTarget | null>(null)
+  const replyCopyOpen = replyCopyTarget !== null
   const [compareOpen, setCompareOpen] = useState(false)
   const [accessibilityOpen, setAccessibilityOpen] = useState(false)
   const [documentPropertiesOpen, setDocumentPropertiesOpen] = useState(false)
@@ -3492,7 +3497,7 @@ export default function App(): React.JSX.Element {
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
       if (registerSnapshot) return
-      if (editCopyOpen || noteCopyOpen || highlightCopyOpen || compareOpen || accessibilityOpen || documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen) return
+      if (editCopyOpen || noteCopyOpen || highlightCopyOpen || replyCopyOpen || compareOpen || accessibilityOpen || documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen) return
       // The send-out dialog owns the keyboard (Tab, Escape and every other key),
       // so no binder shortcut or typed letter acts through it, whatever has focus.
       if (sendPreflightOpen) return
@@ -3686,6 +3691,7 @@ export default function App(): React.JSX.Element {
     openEditCopy,
     noteCopyOpen,
     highlightCopyOpen,
+    replyCopyOpen,
     compareOpen,
     accessibilityOpen,
     documentPropertiesOpen,
@@ -4256,18 +4262,25 @@ export default function App(): React.JSX.Element {
                 onClear={clearCommentHighlight}
                 notePage={nativeNotePage(session, current?.id)}
                 onAddNote={() => {
-                  if (noteCopyOpen || highlightCopyOpen || editCopyOpen || compareOpen || accessibilityOpen ||
+                  if (noteCopyOpen || highlightCopyOpen || replyCopyOpen || editCopyOpen || compareOpen || accessibilityOpen ||
                       documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen || initialsPrompt ||
                       reviewOpen || sendPreflightOpen || agentPanelOpen) return
                   const target = nativeNotePage(session, current?.id)
                   if (target) setNoteCopyPage(target)
                 }}
                 onAddHighlight={() => {
-                  if (noteCopyOpen || highlightCopyOpen || editCopyOpen || compareOpen || accessibilityOpen ||
+                  if (noteCopyOpen || highlightCopyOpen || replyCopyOpen || editCopyOpen || compareOpen || accessibilityOpen ||
                       documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen || initialsPrompt ||
                       reviewOpen || sendPreflightOpen || agentPanelOpen) return
                   const target = nativeNotePage(session, current?.id)
                   if (target) setHighlightCopyPage(target)
+                }}
+                onReply={(comment) => {
+                  if (noteCopyOpen || highlightCopyOpen || replyCopyOpen || editCopyOpen || compareOpen || accessibilityOpen ||
+                      documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen || initialsPrompt ||
+                      reviewOpen || sendPreflightOpen || agentPanelOpen) return
+                  const target = commentReplyTarget(session, comment)
+                  if (target) setReplyCopyTarget(target)
                 }} />
               {selectedMark && (
                 <MarkInspector key={selectedMark.id} mark={selectedMark}
@@ -4696,6 +4709,7 @@ export default function App(): React.JSX.Element {
         reboundPage={reboundPageChoice(session, current?.id)} />}
       {noteCopyPage && <NativeNoteWorkspace page={noteCopyPage} onClose={() => setNoteCopyPage(null)} />}
       {highlightCopyPage && <TextHighlightWorkspace page={highlightCopyPage} onClose={() => setHighlightCopyPage(null)} />}
+      {replyCopyTarget && <CommentReplyWorkspace target={replyCopyTarget} onClose={() => setReplyCopyTarget(null)} />}
       {formCopyOpen && <FormCopyWorkspace onClose={() => setFormCopyOpen(false)} />}
       {extractOpen && (extractMode === 'redact'
         ? <RedactionCopyWorkspace onClose={() => setExtractOpen(false)} />

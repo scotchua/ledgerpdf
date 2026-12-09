@@ -14,6 +14,13 @@ page instance, not to the source page.
 Row identity is a digest over the source SHA-256, the physical page, the slot in
 that page's /Annots array and the annotation's object number. Two equal notes on
 one page, or on different pages, therefore stay two distinct rows.
+
+Plain-text replies are grouped under their parent in `row["replies"]` (absent when
+a parent has none, so a flat caller sees exactly the rows it always saw). A reply
+is a visible /Text annotation whose /IRT is an indirect reference to a listed
+parent on the SAME page and whose /RT is absent (the default) or /R. Review status
+(/State, /StateModel) and /RT /Group entries are never replies. A target that is
+missing, direct, on another page, unlisted, shared or cyclic is never followed.
 """
 
 from __future__ import annotations
@@ -40,9 +47,18 @@ MAX_QUAD_NUMBERS = 256
 SHA256 = re.compile(r"[0-9a-fA-F]{64}\Z")
 
 KINDS = {"/Text": "Text", "/Highlight": "Highlight"}
-# Replies, review state, rich text, actions and embedded files are outside a
-# plain-text comment browser. Their payloads are never read.
-UNSUPPORTED_KEYS = ("/IRT", "/RT", "/State", "/StateModel", "/RC", "/A", "/AA", "/FS")
+# Rich text, actions and embedded files are outside a plain-text comment browser.
+# Their payloads are never read.
+UNSUPPORTED_KEYS = ("/RC", "/A", "/AA", "/FS")
+# Review status (accepted, rejected, marked...) is a state of its parent, never a
+# conversational reply, whatever else the entry carries.
+STATUS_KEYS = ("/State", "/StateModel")
+# A plain /Text annotation whose /IRT names a listed parent is that parent's
+# reply. /RT absent means the default, /R. Any other relationship (/Group) is
+# not a reply. Replies are bounded in depth, count and size.
+MAX_REPLY_DEPTH = 3
+MAX_REPLIES_PER_PARENT = 20
+MAX_REPLIES_PER_PAGE = 500
 # LedgerPDF's own exported workpaper marks carry private structured metadata.
 PRIVATE_KEYS = ("/WPT_Kind", "/WPT_Data")
 HIDDEN_FLAGS = 1 | 2 | 32  # Invisible, Hidden, NoView
@@ -245,6 +261,21 @@ def _comment(annotation: object, page_obj: pikepdf.Object, geom: PageGeom, diges
     if any(key in annotation for key in PRIVATE_KEYS):
         omitted["private"] += 1
         return None
+    reply_to: tuple[int, int] | None = None
+    if "/IRT" in annotation:
+        relation = annotation.get("/RT") if "/RT" in annotation else None
+        if (kind != "Text" or any(key in annotation for key in STATUS_KEYS) or
+                (relation is not None and (not isinstance(relation, pikepdf.Name) or str(relation) != "/R"))):
+            omitted["unsupported"] += 1
+            return None
+        target = annotation.get("/IRT")
+        if not isinstance(target, pikepdf.Dictionary) or target.objgen == (0, 0):
+            omitted["invalid"] += 1  # A reply names its parent by indirect reference only.
+            return None
+        reply_to = target.objgen
+    elif "/RT" in annotation or any(key in annotation for key in STATUS_KEYS):
+        omitted["unsupported"] += 1
+        return None
     if any(key in annotation for key in UNSUPPORTED_KEYS):
         omitted["unsupported"] += 1
         return None
@@ -267,7 +298,9 @@ def _comment(annotation: object, page_obj: pikepdf.Object, geom: PageGeom, diges
 
     rect = _box(annotation.get("/Rect"))
     crop = geom.crop
-    if (rect is None or rect[0] < crop[0] - 0.5 or rect[1] < crop[1] - 0.5 or
+    # A reply's place on the page is its parent's; only a parent needs a visible rectangle.
+    if reply_to is None and (
+            rect is None or rect[0] < crop[0] - 0.5 or rect[1] < crop[1] - 0.5 or
             rect[2] > crop[2] + 0.5 or rect[3] > crop[3] + 0.5):
         omitted["invalid"] += 1
         return None
@@ -299,6 +332,13 @@ def _comment(annotation: object, page_obj: pikepdf.Object, geom: PageGeom, diges
             omitted["ambiguous"] += 1
             return None
 
+    if reply_to is not None:
+        reply: dict = {"id": _identity(digest, page, slot, objgen), "slot": slot,
+                       "contents": contents, "_irt": reply_to, "_objgen": objgen}
+        if author is not None:
+            reply["author"] = author
+        return reply
+
     corners = [_visual(geom, x, y) for x in (rect[0], rect[2]) for y in (rect[1], rect[3])]
     shown = [min(c[0] for c in corners), min(c[1] for c in corners),
              max(c[0] for c in corners), max(c[1] for c in corners)]
@@ -306,7 +346,7 @@ def _comment(annotation: object, page_obj: pikepdf.Object, geom: PageGeom, diges
         omitted["invalid"] += 1
         return None
     row: dict = {"id": _identity(digest, page, slot, objgen), "slot": slot, "kind": kind,
-                 "rect": shown}
+                 "rect": shown, "_objgen": objgen}
     if author is not None:
         row["author"] = author
     if contents is not None:
@@ -316,6 +356,75 @@ def _comment(annotation: object, page_obj: pikepdf.Object, geom: PageGeom, diges
                          for value in _visual(geom, quads[point], quads[point + 1])]
                         for start in range(0, len(quads), 8)]
     return row
+
+
+def _attach_replies(parents: list[dict], replies: list[dict], present: set[tuple[int, int]],
+                    omitted: dict[str, int]) -> int:
+    """Group listed replies under the parent their /IRT really names, on this page only.
+
+    A reply is attached only when its /IRT chain, followed through at most
+    MAX_REPLY_DEPTH replies, ends at a listed parent of the same page. A target
+    that is missing, on another page, unlisted, shared or part of a cycle is never
+    followed: the reply is counted as omitted and its text is dropped. Returns the
+    number of replies attached. Internal bookkeeping keys never leave this function.
+    """
+    by_parent = {row["_objgen"]: row for row in parents if row["_objgen"] != (0, 0)}
+    by_reply = {row["_objgen"]: row for row in replies if row["_objgen"] != (0, 0)}
+    resolved: list[tuple[int, int, dict, dict, dict]] = []  # depth, slot, reply, root, immediate target
+    for reply in replies:
+        seen = {reply["_objgen"]} if reply["_objgen"] != (0, 0) else set()
+        node, depth, verdict, root = reply, 1, None, None
+        while True:
+            target = node["_irt"]
+            if target in by_parent:
+                root = by_parent[target]
+                break
+            if target in by_reply:
+                if target in seen:
+                    verdict = "ambiguous"  # A cycle, or a reply to itself.
+                    break
+                seen.add(target)
+                node, depth = by_reply[target], depth + 1
+                if depth > MAX_REPLY_DEPTH:
+                    verdict = "overLimit"
+                    break
+                continue
+            verdict = "unsupported" if target in present else "invalid"
+            break
+        if root is None:
+            omitted[verdict or "invalid"] += 1
+            continue
+        # The immediate target is a parent or an earlier reply; the walk above proved it exists.
+        immediate = by_parent.get(reply["_irt"]) or by_reply[reply["_irt"]]
+        resolved.append((depth, reply["slot"], reply, root, immediate))
+
+    attached: set[str] = set()
+    counts: dict[str, int] = {}
+    children: dict[str, list[dict]] = {}
+    total = 0
+    for depth, _slot, reply, root, target in sorted(resolved, key=lambda item: (item[0], item[1])):
+        if (counts.get(root["id"], 0) >= MAX_REPLIES_PER_PARENT or total >= MAX_REPLIES_PER_PAGE or
+                (depth > 1 and target["id"] not in attached)):
+            omitted["overLimit"] += 1
+            continue
+        public = {"id": reply["id"], "slot": reply["slot"], "contents": reply["contents"],
+                  "depth": depth, "replyTo": target["id"]}
+        if "author" in reply:
+            public["author"] = reply["author"]
+        attached.add(reply["id"])
+        counts[root["id"]] = counts.get(root["id"], 0) + 1
+        total += 1
+        children.setdefault(target["id"], []).append(public)
+    for row in parents:
+        ordered: list[dict] = []
+        stack = sorted(children.get(row["id"], []), key=lambda item: item["slot"], reverse=True)
+        while stack:
+            reply = stack.pop()
+            ordered.append(reply)
+            stack.extend(sorted(children.get(reply["id"], []), key=lambda item: item["slot"], reverse=True))
+        if ordered:
+            row["replies"] = ordered
+    return total
 
 
 def _snapshot(path: object) -> tuple[bytes, str]:
@@ -409,14 +518,25 @@ def _read(data: bytes, digest: str, wanted: list[int]) -> dict:
                     visit = min(len(annotations), MAX_ANNOTATIONS_PER_PAGE)
                     omitted["overLimit"] += len(annotations) - visit
                     scanned += visit
+                    attached = 0
                     if geom is None:
                         omitted["invalid"] += visit
                     else:
+                        replies: list[dict] = []
+                        present: set[tuple[int, int]] = set()
                         for slot in range(visit):
-                            row = _comment(annotations[slot], page_obj, geom, digest, index,
+                            candidate = annotations[slot]
+                            if isinstance(candidate, pikepdf.Dictionary) and candidate.objgen != (0, 0):
+                                present.add(candidate.objgen)
+                            row = _comment(candidate, page_obj, geom, digest, index,
                                            slot, occurrences, omitted)
-                            if row is not None:
-                                entry["rows"].append(row)
-                    rows_total += len(entry["rows"])
+                            if row is None:
+                                continue
+                            (replies if "_irt" in row else entry["rows"]).append(row)
+                        if replies:
+                            attached = _attach_replies(entry["rows"], replies, present, omitted)
+                        for row in entry["rows"]:
+                            del row["_objgen"]
+                    rows_total += len(entry["rows"]) + attached
             pages.append(entry)
         return {"sha256": digest, "page_count": count, "pages": pages, "pending": pending}

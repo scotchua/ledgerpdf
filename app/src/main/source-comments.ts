@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import {
-  COMMENTS_MAX_LIMIT, COMMENTS_MAX_PLAN_PAGES, COMMENT_KINDS,
+  COMMENTS_MAX_LIMIT, COMMENTS_MAX_PLAN_PAGES, COMMENTS_MAX_REPLIES_PER_RESPONSE, COMMENT_KINDS,
   compareCommentsInPage, parseSourceCommentsWire, turnQuad, turnRect,
   type BinderComment, type BinderCommentsRequest, type BinderCommentsResult,
   type CommentPlanPage, type SourceCommentPage
@@ -154,7 +154,10 @@ export async function listBinderComments(raw: unknown, deps: SourceCommentsDepen
     return store.get(first.index)!
   }
 
+  const bindingId = (sourceId: string, pageId: string): string =>
+    createHash('sha256').update(JSON.stringify(['wpt-binder-comment-v1', sourceId, pageId])).digest('hex')
   const comments: BinderComment[] = []
+  let replyTotal = 0
   let position = resume.p
   let skip = resume.s
   let scanned = 0
@@ -187,17 +190,31 @@ export async function listBinderComments(raw: unknown, deps: SourceCommentsDepen
     for (; index < rows.length; index++) {
       if (comments.length >= request.limit) break
       const row = rows[index]
+      const replies = row.replies ?? []
+      // A response stays bounded: parents that would push it past the reply budget wait for the next call.
+      if (comments.length > 0 && replyTotal + replies.length > COMMENTS_MAX_REPLIES_PER_RESPONSE) break
+      replyTotal += replies.length
       comments.push({
-        id: createHash('sha256').update(JSON.stringify(['wpt-binder-comment-v1', row.id, page.pageId])).digest('hex'),
-        sourceCommentId: row.id, kind: row.kind, pageId: page.pageId, binderPage: page.binderPage,
-        sourcePage: page.index + 1,
+        id: bindingId(row.id, page.pageId),
+        sourceCommentId: row.id, ordinal: row.slot + 1, kind: row.kind, pageId: page.pageId,
+        binderPage: page.binderPage, sourcePage: page.index + 1,
         ...(row.author !== undefined ? { author: row.author } : {}),
         ...(row.contents !== undefined ? { contents: row.contents } : {}),
         rect: row.rect,
-        ...(row.quads ? { quads: row.quads.map((quad) => turnQuad(quad, turn)) } : {})
+        ...(row.quads ? { quads: row.quads.map((quad) => turnQuad(quad, turn)) } : {}),
+        ...(replies.length ? { replies: replies.map((reply) => ({
+          id: bindingId(reply.id, page.pageId), sourceReplyId: reply.id,
+          ...(reply.author !== undefined ? { author: reply.author } : {}),
+          contents: reply.contents, depth: reply.depth, replyTo: reply.replyTo
+        })) } : {})
       })
     }
     if (index < rows.length) {
+      // Nothing of this page was listed by this call: it is read again, and counted once, by the next.
+      if (index === skip) {
+        scanned -= 1
+        if (skip === 0) unlisted -= result.unlisted
+      }
       next = cursorAt(position, index)
       break
     }

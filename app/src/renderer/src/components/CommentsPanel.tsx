@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react'
 import { displayCommentText } from '../../../shared/source-comments'
 import { formatBinderPageLabel, sourceOf, type Session } from '../session'
 import type { NativeNotePage } from '../native-note-page'
+import { commentReplyTarget } from '../comment-reply-target'
 import {
   commentsErrorText, useBinderComments,
   type BinderComment, type CommentKind, type CommentsPlan
@@ -15,7 +16,7 @@ const KIND_NAME: Record<CommentKind, string> = { Text: 'Note', Highlight: 'Highl
  * draws a temporary location indicator. It never edits a source, a LedgerPDF
  * review mark, the undo history or the saved binder.
  */
-export function CommentsPanel({ session, plan, currentId, activeId, onReveal, onClear, onAddNote, onAddHighlight, notePage }: {
+export function CommentsPanel({ session, plan, currentId, activeId, onReveal, onClear, onAddNote, onAddHighlight, onReply, notePage }: {
   session: Session
   plan: CommentsPlan
   /** The page the viewer is on. A late source check never overrides a newer move to another page. */
@@ -28,6 +29,8 @@ export function CommentsPanel({ session, plan, currentId, activeId, onReveal, on
   onAddNote?: () => void
   /** Opens the separate-copy text highlight workflow for the page being viewed. */
   onAddHighlight?: () => void
+  /** Opens the separate-copy plain-text reply workflow for exactly this listed note or highlight. */
+  onReply?: (comment: BinderComment) => void
   /** What the current page offers those workflows; its reason is shown when unavailable. */
   notePage?: NativeNotePage | null
 }): React.JSX.Element {
@@ -140,15 +143,38 @@ export function CommentsPanel({ session, plan, currentId, activeId, onReveal, on
           const sourceName = page ? sourceOf(session, page)?.name ?? 'Unknown source' : 'Unknown source'
           const contents = comment.contents === undefined ? '' : displayCommentText(comment.contents)
           const author = comment.author === undefined ? '' : displayCommentText(comment.author)
-          return <button type="button" key={comment.id} className="comments-row" data-comment-id={comment.id}
-            data-comment-kind={comment.kind} data-page-id={comment.pageId}
-            aria-current={comment.id === activeId ? 'true' : undefined}
-            aria-label={`${where}, source page ${comment.sourcePage}, ${KIND_NAME[comment.kind]}${author ? ` by ${author}` : ''}${contents ? `: ${contents}` : ''}`}
-            onClick={() => void choose(comment)}>
-            <span className="comments-row-where">{where} · {KIND_NAME[comment.kind]}{author ? <> · <bdi>{author}</bdi></> : null}</span>
-            {contents && <span className="comments-row-text"><bdi>{contents}</bdi></span>}
-            <span className="comments-row-origin">{sourceName} · source page {comment.sourcePage}</span>
-          </button>
+          const replies = comment.replies ?? []
+          // Two parents with equal text, author and place differ by their position in the page's annotation list.
+          const which = `annotation ${comment.ordinal}`
+          const reference = comment.sourceCommentId.slice(0, 8)
+          const replyTarget = onReply ? commentReplyTarget(session, comment) : null
+          return <div key={comment.id} className="comments-item" data-comment-item={comment.id}>
+            <button type="button" className="comments-row" data-comment-id={comment.id}
+              data-comment-kind={comment.kind} data-page-id={comment.pageId}
+              aria-current={comment.id === activeId ? 'true' : undefined}
+              aria-label={`${where}, source page ${comment.sourcePage}, ${which}, ${KIND_NAME[comment.kind]}${author ? ` by ${author}` : ''}${contents ? `: ${contents}` : ''}`}
+              onClick={() => void choose(comment)}>
+              <span className="comments-row-where">{where} · {KIND_NAME[comment.kind]}{author ? <> · <bdi>{author}</bdi></> : null}</span>
+              {contents && <span className="comments-row-text"><bdi>{contents}</bdi></span>}
+              <span className="comments-row-origin">{sourceName} · source page {comment.sourcePage} · {which} · ref {reference}</span>
+            </button>
+            {replies.length > 0 && <ul className="comments-replies" aria-label={`Replies to ${KIND_NAME[comment.kind]} ${comment.ordinal} on page ${comment.binderPage}`}>
+              {replies.map((reply) => {
+                const replyAuthor = reply.author === undefined ? '' : displayCommentText(reply.author)
+                return <li key={reply.id} className="comments-reply" data-reply-id={reply.id} data-reply-depth={reply.depth}
+                  style={{ marginInlineStart: `${(reply.depth - 1) * 12}px` }}>
+                  <span className="comments-reply-author">Reply{replyAuthor ? <> by <bdi>{replyAuthor}</bdi></> : null}</span>
+                  <span className="comments-reply-text"><bdi>{displayCommentText(reply.contents)}</bdi></span>
+                </li>
+              })}
+            </ul>}
+            {onReply && <button type="button" className="comments-reply-button" data-reply-for={comment.id}
+              disabled={!replyTarget?.page.available}
+              aria-label={`Reply to ${KIND_NAME[comment.kind]} ${comment.ordinal} on page ${comment.binderPage}${author ? ` by ${author}` : ''}${contents ? `: ${contents}` : ''}`}
+              title={replyTarget?.page.available ? 'Add a plain-text reply to this exact comment in a new copy of its PDF'
+                : replyTarget ? replyTarget.page.reason : 'This comment’s page has no verified original PDF'}
+              onClick={() => onReply(comment)}>Reply…</button>}
+          </div>
         })}
       </div>
       {state.nextCursor && <button type="button" className="comments-more" disabled={state.loading} onClick={more}>

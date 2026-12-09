@@ -62,14 +62,18 @@ def test_reference_fixture_lists_only_visible_text_and_highlights(ipad_fixture):
     assert highlight["contents"] == "Résumé 同 ₹‮AB"
     assert len(highlight["quads"]) == 1 and len(highlight["quads"][0]) == 8
     assert highlight["quads"][0][:2] == pytest.approx([200 / 612, 1 - 420 / 792], abs=1e-5)
-    # Hidden, rich text, reply, action, off-page, wrong-page, attachment, blank,
+    # Hidden, rich text, action, off-page, wrong-page, attachment, blank,
     # strike-out/underline/squiggly and a mismatched highlight are never rows.
     assert len(pages[0]["rows"]) == 2 and len(pages[1]["rows"]) == 2 and pages[2]["rows"] == []
     omitted = pages[0]["omitted"]
-    assert omitted["hidden"] == 1 and omitted["unsupported"] == 4 and omitted["invalid"] == 2
+    assert omitted["hidden"] == 1 and omitted["unsupported"] == 3 and omitted["invalid"] == 2
     assert omitted["empty"] == 1
+    # The ordinary /IRT reply (no /RT) is not a row; it is grouped under the first note it names,
+    # and the second note, equal in every visible way, has none.
+    assert [(reply["contents"], reply["author"]) for reply in first["replies"]] == [("Reply not listed", "Pat")]
+    assert first["replies"][0]["replyTo"] == first["id"] and "replies" not in second
     encoded = json.dumps(result)
-    for secret in ("Hidden comment", "Ambiguous rich comment", "Reply not listed",
+    for secret in ("Hidden comment", "Ambiguous rich comment",
                    "Action not listed", "never-open", "Wrong physical page", "Off page",
                    "Rich content", "File action", "Strike this", "Rotated underline"):
         assert secret not in encoded

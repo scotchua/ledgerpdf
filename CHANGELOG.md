@@ -7,6 +7,19 @@ Versioning once a stable compatibility promise is published.
 
 ### Added
 
+- Added plain-text replies to native PDF comments. The desktop **Comments**
+  panel and `binder_comments` now group replies under the note or highlight
+  their /IRT really names (default reply or /RT /R; review status and /RT
+  /Group are never replies; missing, shared, unlisted, cross-page and cyclic
+  targets are not followed; nesting, count and size are bounded; every omission
+  is counted) and give each row an annotation number so equal notes stay
+  distinguishable. Flat parents keep their earlier shape. **Reply…** in the
+  panel and the public `comment_reply_info`, `comment_reply_preview` and
+  `comment_reply_apply` MCP tools write a reply to a new PDF copy. The parent is
+  the opaque comment ID of one source revision, resolved by the engine to the real
+  parent object; the reply's /IRT is a reference to it, the source, the binder
+  and every earlier object are unchanged, agent authors carry "(AI)", and stale
+  sources, existing destinations and unsafe documents are refused.
 - Added a standard PDF text highlight on selected printed words, written to a
   separate copy of a PDF. **Highlight text…** in the desktop **Comments** panel
   opens a native-dialog workspace for the current physical page: click the first

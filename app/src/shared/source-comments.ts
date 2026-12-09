@@ -11,6 +11,10 @@ export const COMMENTS_DEFAULT_LIMIT = 25
 export const COMMENTS_MAX_LIMIT = 100
 export const COMMENTS_MAX_PLAN_PAGES = 10_000
 export const COMMENTS_MAX_TEXT = 4_096
+/** Replies shown under one parent, and across one listing response. The engine enforces the same per-parent bound. */
+export const COMMENTS_MAX_REPLIES = 20
+export const COMMENTS_MAX_REPLIES_PER_RESPONSE = 400
+export const COMMENTS_MAX_REPLY_DEPTH = 3
 
 export type CommentKind = 'Text' | 'Highlight'
 export const COMMENT_KINDS: readonly CommentKind[] = ['Text', 'Highlight']
@@ -37,11 +41,27 @@ export type BinderCommentsRequest = {
   cursor?: string
 }
 
+/** A plain-text reply, grouped under the parent its /IRT really names. */
+export type BinderReply = {
+  /** Distinct per binder page instance, like the parent's id. */
+  id: string
+  /** Identity of the reply inside its source revision. */
+  sourceReplyId: string
+  author?: string
+  contents: string
+  /** 1 for a direct reply to the parent, up to COMMENTS_MAX_REPLY_DEPTH for a reply to a reply. */
+  depth: number
+  /** Source identity of the parent or reply this one answers. */
+  replyTo: string
+}
+
 export type BinderComment = {
   /** Distinct per binder page instance and bound to the source digest. */
   id: string
   /** Identity of the annotation inside its source revision; shared by repeated page instances. */
   sourceCommentId: string
+  /** 1-based position in the source page's annotation list. Tells apart parents with equal text, author and place. */
+  ordinal: number
   kind: CommentKind
   pageId: string
   /** 1-based current binder page. */
@@ -54,6 +74,8 @@ export type BinderComment = {
   rect: [number, number, number, number]
   /** Highlight quads in the same space, 8 numbers (x,y per corner) each, in PDF corner order. */
   quads?: number[][]
+  /** Plain-text replies in thread order; absent when the parent has none. */
+  replies?: BinderReply[]
 }
 
 export type BinderCommentsResult = {
@@ -68,6 +90,15 @@ export type BinderCommentsResult = {
   unlisted: number
 }
 
+export type SourceReplyRow = {
+  id: string
+  slot: number
+  author?: string
+  contents: string
+  depth: number
+  replyTo: string
+}
+
 /** The engine's per-page reply, before binder rotation. */
 export type SourceCommentRow = {
   id: string
@@ -77,6 +108,7 @@ export type SourceCommentRow = {
   author?: string
   contents?: string
   quads?: number[][]
+  replies?: SourceReplyRow[]
 }
 
 export type SourceCommentPage = {
@@ -141,11 +173,32 @@ export function parseSourceCommentsWire(raw: unknown, expectedSha256: string,
             !row.quads.every((quad) => Array.isArray(quad) && quad.length === 8 && quad.every(unit))) return bad()
         quads = row.quads as number[][]
       } else if (row.kind === 'Highlight') return bad()
+      let replies: SourceReplyRow[] | undefined
+      if (row.replies !== undefined) {
+        if (!Array.isArray(row.replies) || row.replies.length < 1 || row.replies.length > COMMENTS_MAX_REPLIES) return bad()
+        // Thread order: a reply may only answer its parent or a reply listed before it.
+        const known = new Set<string>([row.id])
+        replies = []
+        for (const reply of row.replies as Array<Record<string, unknown>>) {
+          if (!reply || typeof reply.id !== 'string' || !HEX64.test(reply.id) || known.has(reply.id as string) ||
+              !Number.isSafeInteger(reply.slot) || (reply.slot as number) < 0 ||
+              typeof reply.contents !== 'string' || !text(reply.contents) ||
+              (reply.author !== undefined && !text(reply.author)) ||
+              !Number.isSafeInteger(reply.depth) || (reply.depth as number) < 1 ||
+              (reply.depth as number) > COMMENTS_MAX_REPLY_DEPTH ||
+              typeof reply.replyTo !== 'string' || !known.has(reply.replyTo as string)) return bad()
+          known.add(reply.id as string)
+          replies.push({ id: reply.id as string, slot: reply.slot as number, contents: reply.contents as string,
+            depth: reply.depth as number, replyTo: reply.replyTo as string,
+            ...(reply.author !== undefined ? { author: reply.author as string } : {}) })
+        }
+      }
       rows.push({ id: row.id, slot: row.slot as number, kind: row.kind,
         rect: rect as SourceCommentRow['rect'],
         ...(row.author !== undefined ? { author: row.author as string } : {}),
         ...(row.contents !== undefined ? { contents: row.contents as string } : {}),
-        ...(quads ? { quads } : {}) })
+        ...(quads ? { quads } : {}),
+        ...(replies ? { replies } : {}) })
     }
     pages.push({ index, status: item.status as SourceCommentPage['status'], rows,
       unlisted: omitted.reduce<number>((sum, count) => sum + (count as number), 0) })
@@ -189,12 +242,25 @@ export function compareCommentsInPage(
     (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
 }
 
+function validReplies(value: unknown): boolean {
+  if (!Array.isArray(value) || value.length < 1 || value.length > COMMENTS_MAX_REPLIES) return false
+  return value.every((reply: Partial<BinderReply> | null) => !!reply && typeof reply === 'object' &&
+    typeof reply.id === 'string' && HEX64.test(reply.id) &&
+    typeof reply.sourceReplyId === 'string' && HEX64.test(reply.sourceReplyId) &&
+    typeof reply.contents === 'string' && text(reply.contents) &&
+    (reply.author === undefined || text(reply.author)) &&
+    Number.isSafeInteger(reply.depth) && reply.depth! >= 1 && reply.depth! <= COMMENTS_MAX_REPLY_DEPTH &&
+    typeof reply.replyTo === 'string' && HEX64.test(reply.replyTo))
+}
+
 /** Check a listing arriving over IPC before the renderer trusts any of it. */
 export function validBinderComment(value: unknown, pageIds: ReadonlySet<string>): value is BinderComment {
   if (!value || typeof value !== 'object') return false
   const row = value as Partial<BinderComment>
   return typeof row.id === 'string' && HEX64.test(row.id) &&
     typeof row.sourceCommentId === 'string' && HEX64.test(row.sourceCommentId) &&
+    (row.ordinal === undefined || (Number.isSafeInteger(row.ordinal) && row.ordinal >= 1)) &&
+    (row.replies === undefined || validReplies(row.replies)) &&
     (row.kind === 'Text' || row.kind === 'Highlight') &&
     typeof row.pageId === 'string' && pageIds.has(row.pageId) &&
     Number.isSafeInteger(row.binderPage) && Number.isSafeInteger(row.sourcePage) &&

@@ -1832,6 +1832,14 @@ button.link {
   overflow: hidden;
 }
 .comments-row-origin { font-size: 10px; color: var(--muted); overflow-wrap: anywhere; }
+.comments-item { display: grid; gap: 2px; min-width: 0; }
+.comments-replies { list-style: none; margin: 0; padding: 0 0 0 10px; display: grid; gap: 2px; border-inline-start: 2px solid var(--border); }
+.comments-reply { display: grid; gap: 1px; min-width: 0; padding: 3px 6px; font-size: 11px; }
+.comments-reply-author { font-weight: 600; color: var(--muted); overflow-wrap: anywhere; }
+.comments-reply-text { overflow-wrap: anywhere; white-space: pre-line; }
+.comments-reply-button { justify-self: start; min-height: 24px; font-size: 11px; }
+.reply-copy-parent-text { margin: 4px 0 0; padding: 4px 8px; border-inline-start: 3px solid var(--border); font-size: 12px; white-space: pre-line; overflow-wrap: anywhere; max-height: 96px; overflow: auto; }
+.reply-copy-page { cursor: default; }
 .comments-more, .comments-reload, .comments-add-note { min-height: 28px; }
 .comments-note-reason { margin: 4px var(--md) 0; font-size: 11px; color: var(--muted); line-height: 1.4; }
 

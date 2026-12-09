@@ -97,6 +97,9 @@ def handle(command: dict) -> dict:
     if cmd in ("text_highlight_info", "text_highlight_find", "text_highlight_preview", "text_highlight_apply"):
         from .text_highlight_copy import text_highlight
         return {"ok": True, "result": text_highlight(command, cmd.removeprefix("text_highlight_"))}
+    if cmd in ("comment_reply_info", "comment_reply_preview", "comment_reply_apply"):
+        from .comment_reply_copy import comment_reply
+        return {"ok": True, "result": comment_reply(command, cmd.removeprefix("comment_reply_"))}
     if cmd in ("extract_preview", "extract_apply"):
         from .extract_pages import extract_selection
         return {"ok": True, "result": extract_selection(command, apply=cmd == "extract_apply")}
@@ -268,6 +271,15 @@ def main() -> int:
             result = {"ok": False,
                       "error": str(exc) if isinstance(exc, HighlightRefusal)
                       else "HIGHLIGHT_OPERATION_REFUSED: The PDF highlight copy could not be prepared."}
+        elif isinstance(command, dict) and command.get("cmd") in {
+            "comment_reply_info", "comment_reply_preview", "comment_reply_apply"
+        }:
+            # Comment text and paths never leave in an error: only the fixed,
+            # path-free REPLY_* refusal text does.
+            from .comment_reply_copy import ReplyRefusal
+            result = {"ok": False,
+                      "error": str(exc) if isinstance(exc, ReplyRefusal)
+                      else "REPLY_OPERATION_REFUSED: The PDF reply copy could not be prepared."}
         elif isinstance(command, dict) and command.get("cmd") == "recipient_page_preview":
             # Source paths and parser diagnostics can contain client text. The
             # preview operation reports only its fixed refusal messages, never
