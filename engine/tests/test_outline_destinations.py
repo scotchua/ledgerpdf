@@ -238,18 +238,40 @@ def test_legacy_bookmarks_without_a_view_still_export_fit(tmp_path):
 
 
 def test_small_decimal_operands_survive_probe_save_reopen_and_export(tmp_path):
-    from decimal import Decimal
     source = tmp_path / "source.pdf"
+    tiny_literals = [b"0.0000004", b"12.1234567", b"0.0000001"]
+    long_literal = b"0.12345678901234567890"
+
+    def literal_dest(page, *tokens):
+        # Independent literal PDF array source, not the Python Decimal conversion.
+        dest = pikepdf.Object.parse(b"[0 /XYZ " + b" ".join(tokens) + b"]")
+        dest[0] = page
+        return dest
+
     with pikepdf.new() as pdf:
         pdf.add_blank_page(page_size=(612, 792))
         page = pdf.pages[0].obj
         _write_outline(pdf, [
-            ("tiny", {"Dest": Array([page, Name("/XYZ"), Decimal("0.0000004"),
-                                     Decimal("12.1234567"), Decimal("0.0000001")])}),
-            ("long", {"Dest": Array([page, Name("/XYZ"), 1, 2,
-                                     Decimal("0.12345678901234567890")])}),
+            ("tiny", {"Dest": literal_dest(page, *tiny_literals)}),
+            ("long", {"Dest": literal_dest(page, b"1", b"2", long_literal)}),
         ])
-        pdf.save(source)
+        pdf.save(source, object_stream_mode=pikepdf.ObjectStreamMode.disable)
+
+    def operands(path, title):
+        with pikepdf.open(path) as pdf:
+            node = pdf.Root.Outlines.get("/First")
+            while node is not None:
+                if str(node.Title) == title:
+                    return [value.unparse() for value in list(node.Dest)[2:]]
+                node = node.get("/Next")
+        raise AssertionError(title)
+
+    # The on-disk source really carries the literals, before any export.
+    raw = source.read_bytes()
+    assert b"0.0000004 12.1234567 0.0000001" in raw
+    assert long_literal in raw
+    assert operands(source, "tiny") == tiny_literals
+    assert operands(source, "long")[2] == long_literal
     info = probe_pdf(str(source))
     nodes = _by_title(info)
     assert nodes["tiny"]["dest"]["args"] == [4e-07, 12.1234567, 1e-07]
@@ -257,11 +279,9 @@ def test_small_decimal_operands_survive_probe_save_reopen_and_export(tmp_path):
     assert "dest" not in nodes["long"] and nodes["long"]["dest_page"] == 0
     output = tmp_path / "out.pdf"
     _export(source, output, [(0, False)], _bookmarks(info))
-    with pikepdf.open(output) as pdf:
-        dest = list(pdf.Root.Outlines.First.Dest)
-        assert [Decimal(str(v)) for v in dest[2:]] == [
-            Decimal("0.0000004"), Decimal("12.1234567"), Decimal("0.0000001")]
-        assert Decimal(str(dest[4])) != 0
+    # Saved and reopened operands keep the tiny nonzero zoom exactly.
+    assert operands(output, "tiny") == tiny_literals
+    assert float(operands(output, "tiny")[2]) != 0
 
 
 @pytest.mark.parametrize("mode,args,ok", [

@@ -13,6 +13,7 @@ of the view: it is remapped to the output page at export.
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from decimal import Decimal
 
@@ -79,21 +80,41 @@ def view_from_wire(view) -> tuple[str, list[int | float | None]] | None:
     return checked_view(view.get("mode"), view.get("args"))
 
 
-def _operand(number: int | float | None):
+_NUMBER_TOKEN = re.compile(r"-?[0-9]+(?:\.[0-9]+)?")
+
+
+def _operand_token(number: int | float | None) -> str:
+    """A validated fixed-point PDF numeric token, or the literal null."""
     if number is None:
-        return None
+        return "null"
     if isinstance(number, int) or float(number).is_integer():
-        return int(number)
-    # Exact shortest decimal of the value; no quantizing, no exponent form.
-    text = format(Decimal(repr(float(number))), "f")
-    if "." in text:
-        text = text.rstrip("0").rstrip(".")
-    return Decimal(text or "0")
+        text = str(int(number))
+    else:
+        # Exact shortest decimal of the value; no quantizing, no exponent form.
+        text = format(Decimal(repr(float(number))), "f")
+        if "." in text:
+            text = text.rstrip("0").rstrip(".")
+    if not _NUMBER_TOKEN.fullmatch(text):
+        raise ValueError("unsupported destination operand")
+    return text
 
 
 def build_dest(page_obj: pikepdf.Object, mode: str, args: list) -> Array:
-    """Explicit destination array for a page object in the output document."""
-    return Array([page_obj, Name("/" + mode), *(_operand(arg) for arg in args)])
+    """Explicit destination array for a page object in the output document.
+
+    pikepdf turns a tiny nonzero Decimal into zero when it is placed in a
+    Python-built Array, so the array is parsed from one bounded PDF array
+    made only of the verified mode, nulls and fixed-point numeric tokens.
+    The page slot holds a placeholder until the real page object is assigned.
+    """
+    checked = checked_view(mode, args)
+    if checked is None:
+        raise ValueError("unsafe destination view")
+    mode, numbers = checked
+    tokens = " ".join(["0", "/" + mode, *(_operand_token(n) for n in numbers)])
+    dest = pikepdf.Object.parse(f"[{tokens}]".encode("ascii"))
+    dest[0] = page_obj
+    return dest
 
 
 @dataclass(frozen=True)
