@@ -60,15 +60,20 @@ interface DragState {
   mode: 'move' | 'resize'; id: string; pointerId: number; sx: number; sy: number; start: FormAuthorRect
 }
 
-/** Smallest field edge, in points (assumption; the engine remains the authority). */
-const MIN_PT = 4
-const NAME_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/
+/** Limits mirrored from engine form_author.py (the engine remains the authority). */
+const MIN_SIZE: Record<FormAuthorFieldKind, [number, number]> = { text: [24, 12], checkbox: [8, 8] }
+const MAX_FIELDS = 100
+const MAX_NAME_CHARS = 120
+/** Printable ASCII, no period, no leading or trailing space. */
+const NAME_RE = /^[\x21-\x2d\x2f-\x7e](?:[\x20-\x2d\x2f-\x7e]*[\x21-\x2d\x2f-\x7e])?$/
+const validName = (name: string): boolean => name.length <= MAX_NAME_CHARS && NAME_RE.test(name)
 const kindLabel: Record<FormAuthorFieldKind, string> = { text: 'Text field', checkbox: 'Checkbox' }
 const FOCUSABLE = 'button:not(:disabled), input:not(:disabled), select:not(:disabled), [tabindex="0"]'
 
 const clamp = (n: number, lo: number, hi: number): number => Math.min(Math.max(n, lo), Math.max(lo, hi))
 const round6 = (n: number): number => Math.round(n * 1e6) / 1e6
 const fmt = (n: number): string => String(Math.round(n * 10) / 10)
+const fmtInput = (n: number): string => String(Math.round(n * 100) / 100)
 const pct = (n: number): string => `${Math.round(n * 1000) / 10}%`
 function message(error: unknown): string {
   return error instanceof Error && error.message ? error.message : 'This request could not be completed. Try again.'
@@ -89,13 +94,15 @@ function validPage(page: FormAuthorPage, requested: number): boolean {
 }
 
 /** Candidate rect from a numeric edit in points; null when the value is not acceptable. */
-function rectFromPoints(rect: FormAuthorRect, page: FormAuthorPage, axis: Axis, value: number): FormAuthorRect | null {
+function rectFromPoints(rect: FormAuthorRect, page: FormAuthorPage, axis: Axis, value: number,
+  kind: FormAuthorFieldKind): FormAuthorRect | null {
   const W = page.width_pt, H = page.height_pt
+  const [minW, minH] = MIN_SIZE[kind]
   let x = rect[0] * W, y = rect[1] * H, w = rect[2] * W, h = rect[3] * H
   if (axis === 'x') x = value; else if (axis === 'y') y = value
   else if (axis === 'w') w = value; else h = value
   const eps = 0.05
-  if (!Number.isFinite(value) || x < -eps || y < -eps || w < MIN_PT - eps || h < MIN_PT - eps ||
+  if (!Number.isFinite(value) || x < -eps || y < -eps || w < minW - eps || h < minH - eps ||
     x + w > W + eps || y + h > H + eps) return null
   const nx = clamp(x / W, 0, 1), ny = clamp(y / H, 0, 1)
   return [round6(nx), round6(ny), round6(clamp(w / W, 0, 1 - nx)), round6(clamp(h / H, 0, 1 - ny))]
@@ -105,19 +112,22 @@ function NumberField({ label, unit, value, min, max, disabled, onCommit }: {
   label: string; unit: string; value: number; min: number; max: number; disabled: boolean
   onCommit: (value: number) => void
 }): React.JSX.Element {
-  const [text, setText] = useState(fmt(value))
-  useEffect(() => { setText(fmt(value)) }, [value])
+  const [text, setText] = useState(fmtInput(value))
+  const focused = useRef(false)
+  // Never reformat a partial entry the user is still typing.
+  useEffect(() => { if (!focused.current) setText(fmtInput(value)) }, [value])
   const lo = Math.ceil(min * 10) / 10, hi = Math.floor(max * 10) / 10
   return <label className="form-author-number">
     <span>{label} ({unit})</span>
-    <input type="number" inputMode="decimal" step={1} min={lo} max={hi} value={text} disabled={disabled}
+    <input type="number" inputMode="decimal" step="any" min={lo} max={hi} value={text} disabled={disabled}
+      onFocus={() => { focused.current = true }}
       aria-label={`${label}, ${unit}, range ${fmt(lo)} to ${fmt(hi)}`}
       onChange={(event) => {
         setText(event.target.value)
         const n = Number(event.target.value)
         if (event.target.value.trim() !== '' && Number.isFinite(n) && n >= lo - 1e-9 && n <= hi + 1e-9) onCommit(n)
       }}
-      onBlur={() => setText(fmt(value))} />
+      onBlur={() => { focused.current = false; setText(fmtInput(value)) }} />
   </label>
 }
 
@@ -201,6 +211,9 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
   const previewRef = useRef<PreviewState | null>(null)
   const drag = useRef<DragState | null>(null)
   const counter = useRef(0)
+  const pageSizes = useRef(new Map<number, [number, number]>())
+  /** Name-input focus owed to a draft once its editor has committed to the DOM. */
+  const pendingFocus = useRef<{ id: string; select: boolean } | null>(null)
   const [source, setSource] = useState<FormAuthorSource | null>(null)
   const [pageIndex, setPageIndex] = useState(0)
   const [pageDraft, setPageDraft] = useState('1')
@@ -227,20 +240,43 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
   const locked = saving || choosing
 
   const names = new Map<string, number>()
-  for (const item of drafts) {
-    const key = item.name.trim().toLowerCase()
-    names.set(key, (names.get(key) ?? 0) + 1)
+  for (const item of drafts) names.set(item.name, (names.get(item.name) ?? 0) + 1)
+  const nameMessage = (name: string): string =>
+    !name ? 'Enter a field name.'
+      : !validName(name) ? `Use 1 to ${MAX_NAME_CHARS} printable ASCII characters, no periods, and no spaces at the start or end.`
+      : (names.get(name) ?? 0) > 1 ? 'Another field already uses this name (names are case-sensitive).' : ''
+  const sizeMessage = (item: FormAuthorDraft): string => {
+    const dims = pageSizes.current.get(item.page_index)
+    if (!dims) return ''
+    const [minW, minH] = MIN_SIZE[item.kind]
+    const w = item.rect[2] * dims[0], h = item.rect[3] * dims[1]
+    return w < minW - 0.05 || h < minH - 0.05
+      ? `${kindLabel[item.kind]} must be at least ${minW} by ${minH} points (now ${fmt(w)} by ${fmt(h)}).` : ''
   }
   const problems: string[] = []
+  if (drafts.length > MAX_FIELDS) problems.push(`A form can hold at most ${MAX_FIELDS} new fields. Remove ${drafts.length - MAX_FIELDS}.`)
   drafts.forEach((item, index) => {
-    if (!item.name.trim()) problems.push(`Field ${index + 1} on page ${item.page_index + 1} needs a name.`)
-    else if (!NAME_RE.test(item.name.trim()))
-      problems.push(`The name "${item.name.trim()}" must start with a letter and use only letters, numbers, underscores or hyphens (up to 64).`)
-    else if ((names.get(item.name.trim().toLowerCase()) ?? 0) > 1)
-      problems.push(`The name "${item.name.trim()}" is used more than once. Field names must be unique.`)
+    const label = `Field ${index + 1} on page ${item.page_index + 1}`
+    const name = nameMessage(item.name)
+    if (name) problems.push(`${label}${item.name ? ` ("${item.name}")` : ''}: ${name}`)
+    const size = sizeMessage(item)
+    if (size) problems.push(`${label}: ${size}`)
   })
   const canPreview = !!source && !!tokenRef.current && !stale && drafts.length > 0 && problems.length === 0 &&
     !saving && !choosing && !previewing
+
+  // Runs after every commit, before the browser can deliver further input, so focus and
+  // selection land deterministically and never after the user has started typing.
+  useEffect(() => {
+    const owed = pendingFocus.current
+    if (!owed) return
+    if (selectedId !== owed.id) { pendingFocus.current = null; return }
+    const input = nameInput.current
+    if (!editing || editing.id !== owed.id || !input) return
+    pendingFocus.current = null
+    input.focus({ preventScroll: true })
+    if (owed.select) input.select()
+  })
 
   const restoreFocus = (element: HTMLElement | null): void => {
     requestAnimationFrame(() => {
@@ -334,6 +370,7 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
           throw new Error('The saved PDF changed. Choose it again.')
         }
         tokenRef.current = result.source_token
+        pageSizes.current.set(pageIndex, [result.width_pt, result.height_pt])
         setPageCount(result.page_count)
         setPage(result)
         setPageDraft(String(pageIndex + 1))
@@ -362,6 +399,8 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
       discard()
       ++inspectGen.current
       tokenRef.current = null
+      pageSizes.current.clear()
+      pendingFocus.current = null
       setSource(picked)
       setPageIndex(0)
       setPageDraft('1')
@@ -404,13 +443,12 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
     mutate(rows => rows.map(row => row.id === id ? { ...row, ...patch } : row))
 
   const addDraft = (kind: FormAuthorFieldKind): void => {
-    if (!current || saving || choosing || stale) return
+    if (!current || saving || choosing || stale || drafts.length >= MAX_FIELDS) return
     const W = current.width_pt, H = current.height_pt
-    // Names must start with a letter and use only letters, digits, underscores and hyphens.
     const base = kind === 'text' ? 'Text_field' : 'Checkbox'
-    const taken = new Set(drafts.map(item => item.name.trim().toLowerCase()))
+    const taken = new Set(drafts.map(item => item.name))
     let n = 1
-    while (taken.has(`${base}_${n}`.toLowerCase())) ++n
+    while (taken.has(`${base}_${n}`)) ++n
     const w = Math.min(kind === 'text' ? 144 : 14, W), h = Math.min(kind === 'text' ? 24 : 14, H)
     const offset = (drafts.filter(item => item.page_index === pageIndex).length % 8) * 0.025
     const nx = clamp(0.1 + offset, 0, 1 - w / W), ny = clamp(0.1 + offset, 0, 1 - h / H)
@@ -418,21 +456,26 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
       id: `draft-${++counter.current}`, kind, name: `${base}_${n}`, page_index: pageIndex,
       rect: [round6(nx), round6(ny), round6(w / W), round6(h / H)]
     }
+    pageSizes.current.set(pageIndex, [W, H])
+    pendingFocus.current = { id: draft.id, select: true }
     mutate(rows => [...rows, draft])
     setSelectedId(draft.id)
     setNotice(`${draft.name} added on page ${pageIndex + 1}. Place it with the pointer or the position controls.`)
-    requestAnimationFrame(() => { nameInput.current?.focus(); nameInput.current?.select() })
   }
 
   const selectDraft = (item: FormAuthorDraft): void => {
     if (saving || choosing) return
+    if (selectedId === item.id && item.page_index === pageIndex && nameInput.current) {
+      nameInput.current.focus({ preventScroll: true })
+      return
+    }
     setSelectedId(item.id)
     if (item.page_index !== pageIndex) {
       if (loading) return
       setPageIndex(item.page_index)
       setPageDraft(String(item.page_index + 1))
     }
-    requestAnimationFrame(() => nameInput.current?.focus())
+    pendingFocus.current = { id: item.id, select: false }
   }
 
   const removeDraft = (item: FormAuthorDraft): void => {
@@ -467,10 +510,11 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
     if (!box.width || !box.height) return
     const dx = (event.clientX - active.sx) / box.width, dy = (event.clientY - active.sy) / box.height
     const [x, y, w, h] = active.start
+    const row = drafts.find(item => item.id === active.id)
+    const [minW, minH] = MIN_SIZE[row?.kind ?? 'text']
     const next: FormAuthorRect = active.mode === 'move'
       ? [round6(clamp(x + dx, 0, 1 - w)), round6(clamp(y + dy, 0, 1 - h)), w, h]
-      : [x, y, round6(clamp(w + dx, MIN_PT / current.width_pt, 1 - x)), round6(clamp(h + dy, MIN_PT / current.height_pt, 1 - y))]
-    const row = drafts.find(item => item.id === active.id)
+      : [x, y, round6(clamp(w + dx, minW / current.width_pt, 1 - x)), round6(clamp(h + dy, minH / current.height_pt, 1 - y))]
     if (row && !sameRect(row.rect, next)) updateDraft(active.id, { rect: next })
   }
   const endDrag = (event: React.PointerEvent<HTMLElement>): void => {
@@ -484,15 +528,16 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
     const amount = event.altKey ? 10 : 1
     const [x, y, w, h] = item.rect
     const dx = step[0] * amount / current.width_pt, dy = step[1] * amount / current.height_pt
+    const [minW, minH] = MIN_SIZE[item.kind]
     const next: FormAuthorRect = event.shiftKey
-      ? [x, y, round6(clamp(w + dx, MIN_PT / current.width_pt, 1 - x)), round6(clamp(h + dy, MIN_PT / current.height_pt, 1 - y))]
+      ? [x, y, round6(clamp(w + dx, minW / current.width_pt, 1 - x)), round6(clamp(h + dy, minH / current.height_pt, 1 - y))]
       : [round6(clamp(x + dx, 0, 1 - w)), round6(clamp(y + dy, 0, 1 - h)), w, h]
     if (!sameRect(item.rect, next)) updateDraft(item.id, { rect: next })
   }
 
   const planFrom = (rows: FormAuthorDraft[], token: string): FormAuthorPlan => ({
     source_token: token,
-    fields: rows.map(({ name, kind, page_index, rect }) => ({ name: name.trim(), kind, page_index, rect: [...rect] as FormAuthorRect }))
+    fields: rows.map(({ name, kind, page_index, rect }) => ({ name, kind, page_index, rect: [...rect] as FormAuthorRect }))
   })
 
   const makePreview = async (): Promise<void> => {
@@ -584,14 +629,11 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
   } : null
   const commit = (axis: Axis) => (value: number): void => {
     if (!editing || !current) return
-    const next = rectFromPoints(editing.rect, current, axis, value)
+    const next = rectFromPoints(editing.rect, current, axis, value, editing.kind)
     if (next && !sameRect(next, editing.rect)) updateDraft(editing.id, { rect: next })
   }
-  const nameProblem = editing
-    ? !editing.name.trim() ? 'Enter a field name.'
-      : !NAME_RE.test(editing.name.trim()) ? 'Start with a letter; use only letters, numbers, underscores or hyphens.'
-      : (names.get(editing.name.trim().toLowerCase()) ?? 0) > 1 ? 'Another field already uses this name.' : ''
-    : ''
+  const nameProblem = editing ? nameMessage(editing.name) : ''
+  const sizeProblem = editing ? sizeMessage(editing) : ''
   const here = current ? drafts.filter(item => item.page_index === pageIndex) : []
 
   return createPortal(<div className="form-author-backdrop" data-testid="form-author-backdrop">
@@ -656,9 +698,9 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
               <h3>Fields</h3>
               <div className="form-author-add">
                 <button ref={addText} type="button" id="form-author-add-text" onClick={() => addDraft('text')}
-                  disabled={locked || stale}>Add text field</button>
+                  disabled={locked || stale || drafts.length >= MAX_FIELDS}>Add text field</button>
                 <button type="button" id="form-author-add-checkbox" onClick={() => addDraft('checkbox')}
-                  disabled={locked || stale}>Add checkbox</button>
+                  disabled={locked || stale || drafts.length >= MAX_FIELDS}>Add checkbox</button>
               </div>
               <div className="form-author-list" aria-label="Drafted fields" id="form-author-field-list">
                 {drafts.length ? drafts.map((item, index) => <div className="form-author-row" key={item.id}>
@@ -678,7 +720,8 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
                 <label>Field name
                   <input ref={nameInput} type="text" id="form-author-field-name" aria-label="Field name" value={editing.name}
                     disabled={locked} aria-invalid={!!nameProblem} aria-describedby={nameProblem ? 'form-author-name-problem' : undefined}
-                    onChange={(event) => updateDraft(editing.id, { name: event.target.value })} />
+                    onFocus={() => { pendingFocus.current = null }}
+                    onChange={(event) => { pendingFocus.current = null; updateDraft(editing.id, { name: event.target.value }) }} />
                   {nameProblem && <small id="form-author-name-problem" className="form-author-warn" role="alert">{nameProblem}</small>}
                 </label>
                 <label>Field type
@@ -693,11 +736,12 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
                     max={current.width_pt - rectPt.w} disabled={locked} onCommit={commit('x')} />
                   <NumberField label="Top edge" unit="points from top" value={rectPt.y} min={0}
                     max={current.height_pt - rectPt.h} disabled={locked} onCommit={commit('y')} />
-                  <NumberField label="Width" unit="points" value={rectPt.w} min={MIN_PT}
+                  <NumberField label="Width" unit="points" value={rectPt.w} min={MIN_SIZE[editing.kind][0]}
                     max={current.width_pt - rectPt.x} disabled={locked} onCommit={commit('w')} />
-                  <NumberField label="Height" unit="points" value={rectPt.h} min={MIN_PT}
+                  <NumberField label="Height" unit="points" value={rectPt.h} min={MIN_SIZE[editing.kind][1]}
                     max={current.height_pt - rectPt.y} disabled={locked} onCommit={commit('h')} />
                 </div>
+                {sizeProblem && <small className="form-author-warn" role="alert">{sizeProblem}</small>}
                 <div className="form-author-actions">
                   <button type="button" onClick={() => removeDraft(editing)} disabled={locked}>Remove field</button>
                   <button type="button" onClick={() => { setSelectedId(null); restoreFocus(addText.current) }} disabled={locked}>Done editing</button>

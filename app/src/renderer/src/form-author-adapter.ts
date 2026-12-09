@@ -3,15 +3,21 @@ import type {
   FormAuthorAdapter, FormAuthorFieldDefinition, FormAuthorPlan, FormAuthorRect
 } from './components/FormAuthorWorkspace'
 
+/** Per open source: the newest inspect request, its page, and at most one preview binding. */
+interface SourceState {
+  seq: number
+  /** One-based page last read and still current: the page shown, hence the preview page. */
+  page: number | null
+  /** One-based preview page the held preview was made for, so apply forwards the same plan. */
+  preview: { id: string; page: number } | null
+}
+
 /**
  * Adapts window.wpt.formAuthor* (one-based pages, source_sha256, opaque handles)
  * to the workspace contract (zero-based pages, source_token).
  */
 export function createFormAuthorAdapter(): FormAuthorAdapter {
-  /** One-based page last read for each source: the page shown, hence the preview page. */
-  const activePage = new Map<string, number>()
-  /** One-based preview page each preview was made for, so apply forwards the same plan. */
-  const previewPage = new Map<string, number>()
+  const sources = new Map<string, SourceState>()
 
   const toWire = (plan: FormAuthorPlan, pageNumber: number): WirePlan => ({
     source_sha256: plan.source_token,
@@ -29,9 +35,15 @@ export function createFormAuthorAdapter(): FormAuthorAdapter {
       return { sourceId: picked.sourceId, name: picked.name }
     },
     async inspectPage(sourceId, pageIndex) {
-      const pageNumber = pageIndex + 1
-      const info = await window.wpt.formAuthorInspect(sourceId, pageNumber)
-      activePage.set(sourceId, info.page_number)
+      let state = sources.get(sourceId)
+      if (!state) { state = { seq: 0, page: null, preview: null }; sources.set(sourceId, state) }
+      const seq = ++state.seq
+      const info = await window.wpt.formAuthorInspect(sourceId, pageIndex + 1)
+      // Only the newest request on a still-open source may set the active page.
+      const live = sources.get(sourceId)
+      if (live === state && state.seq === seq) {
+        state.page = info.page_number
+      }
       return {
         source_token: info.source_sha256,
         page_index: info.page_number - 1,
@@ -42,9 +54,11 @@ export function createFormAuthorAdapter(): FormAuthorAdapter {
       }
     },
     async preview(sourceId, plan) {
-      const pageNumber = activePage.get(sourceId) ?? 1
+      const state = sources.get(sourceId)
+      const pageNumber = state?.page ?? 1
       const result = await window.wpt.formAuthorPreview(sourceId, toWire(plan, pageNumber))
-      previewPage.set(result.preview_id, result.preview_page_number)
+      const live = sources.get(sourceId)
+      if (live && live === state) live.preview = { id: result.preview_id, page: result.preview_page_number }
       const fields: FormAuthorFieldDefinition[] = result.fields.map(field => ({
         name: field.name, kind: field.kind, page_index: field.page_number - 1,
         rect: [...field.rect] as FormAuthorRect
@@ -58,12 +72,18 @@ export function createFormAuthorAdapter(): FormAuthorAdapter {
       }
     },
     async save(sourceId, plan, previewId) {
-      const pageNumber = previewPage.get(previewId) ?? activePage.get(sourceId) ?? 1
+      const state = sources.get(sourceId)
+      const bound = state?.preview?.id === previewId ? state.preview.page : null
+      const pageNumber = bound ?? state?.page ?? 1
       const saved = await window.wpt.formAuthorApply(sourceId, toWire(plan, pageNumber), previewId)
       return saved ? { output: saved.outputName } : null
     },
+    discardPreview(sourceId, previewId) {
+      const state = sources.get(sourceId)
+      if (state?.preview?.id === previewId) state.preview = null
+    },
     async closeSource(sourceId) {
-      activePage.delete(sourceId)
+      sources.delete(sourceId)
       await window.wpt.formAuthorClose(sourceId)
     }
   }
