@@ -1358,7 +1358,7 @@ with file access to the source PDF and the replacement PNG. The preview returns
 the selected occurrence and file revisions as text. The image stays on the
 machine. Use `edit_copy_restore` with the exact parent PDF to undo the edit.
 
-**Fill a form** opens a saved interactive PDF on desktop or from the touch
+**Fill a form** opens a saved interactive PDF from **PDF tools** on desktop or from the touch
 Tools menu. Choose a field on the page, type a value, select a dropdown or radio option, or change a checkbox,
 then add it to the queue. You can change up to 24 distinct fields across pages.
 Review the old and new values together, open a before-and-after crop for any
@@ -1535,7 +1535,7 @@ you point at it chooses to send to its own model.
 
 ## Inspect PDF accessibility
 
-Choose **Inspect PDF…** in the desktop file tools or **Inspect PDF accessibility…** in the touch Tools menu. Select a saved PDF to see four document signals and the first ten physical pages. Use **Next** and **Previous** to inspect the rest. The inspection reads the selected file locally and leaves the PDF and the open binder unchanged.
+Choose **PDF tools**, then **Inspect PDF…**, on desktop or **Inspect PDF accessibility…** in the touch Tools menu. Select a saved PDF to see four document signals and the first ten physical pages. Use **Next** and **Previous** to inspect the rest. The inspection reads the selected file locally and leaves the PDF and the open binder unchanged.
 
 The document signals describe a nonblank document-information title, a catalog language entry, the marked-content declaration, and the immediate children of the structure tree. The report displays the state of each entry. It does not read XMP titles or judge whether a title is descriptive, a language is correct, or tags express the reading order. W3C describes how authors and reviewers can check the title and language in context. [Document language](https://www.w3.org/WAI/WCAG21/Techniques/pdf/PDF16) · [Document title](https://www.w3.org/WAI/WCAG21/Techniques/pdf/PDF18)
 
@@ -1545,7 +1545,7 @@ Agents can call `inspect_pdf_accessibility` with a PDF in an approved folder. Th
 
 ## Correct a PDF title or language
 
-Choose **PDF title/language…** in the desktop file tools or **Edit PDF title/language…** in the touch Tools menu. Select a saved PDF and choose the properties to change. **Preview changes** shows the current and proposed values. **Save edited copy…** creates a new file at an unused filename. The original PDF and the open binder stay as they were.
+Choose **PDF tools**, then **PDF title/language…**, on desktop or **Edit PDF title/language…** in the touch Tools menu. Select a saved PDF and choose the properties to change. **Preview changes** shows the current and proposed values. **Save edited copy…** creates a new file at an unused filename. The original PDF and the open binder stay as they were.
 
 The editor updates the document-information title and the catalog default language. The viewer preference for displaying a document title carries over. Language entries accept a two- or three-letter lowercase language code, an optional title-case script, and an optional uppercase region or three-digit region, such as `fr`, `en-US`, or `zh-Hant-TW`. The editor checks this format. It does not determine the language of the page contents.
 

@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import subprocess
 
+from lib.binder_toolbar import focus_pdf_tool
 from lib.hidden_cdp import hidden_electron, hidden_test_directory
 
 APP = Path(__file__).resolve().parents[1]
@@ -74,8 +75,7 @@ def open_searchable(page, touch, backend='automatic'):
         page.get_by_role('button', name='Tools', exact=True).click()
         page.locator('.touch-searchable-copy-menu').click()
     else:
-        trigger = page.locator('.searchable-copy-trigger')
-        trigger.focus()
+        focus_pdf_tool(page, '.searchable-copy-trigger')
         page.keyboard.press('Enter')
     panel = page.locator('.extract-pages-workspace')
     panel.wait_for(timeout=30000)

@@ -400,7 +400,8 @@ const read = (...parts: string[]): string => readFileSync(path.join(appRoot, ...
 const appSource = read('src', 'renderer', 'src', 'App.tsx')
 const mainSource = read('src', 'main', 'index.ts')
 check('Locate original is a real button on screen with pages, for keyboard, mouse and touch, not tied to a Save error',
-  /<button className="locate-original-trigger"[^>]*onClick=\{startLocateOriginal\}/.test(appSource) &&
+  /className: 'locate-original-trigger',[\s\S]*?attributes: \{ 'data-locate-original-trigger': '' \},\s*onSelect: startLocateOriginal/.test(appSource) &&
+  /<PdfToolsMenu\s+triggerAttributes=\{\{ 'data-locate-original-trigger': '' \}\}/.test(appSource) &&
   /<button type="button" className="touch-locate-original-menu"[^>]*onClick=\{startLocateOriginal\}/.test(appSource) &&
   !/isChangedSourceStatus\(status\)[^\n]*startLocateOriginal/.test(appSource))
 const locateBody = appSource.split('const locateOriginal = useCallback')[1]?.split('const startLocateOriginal')[0] ?? ''

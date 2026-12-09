@@ -14,6 +14,7 @@ from pikepdf import Dictionary, Name
 from playwright.sync_api import expect
 from reportlab.pdfgen.canvas import Canvas
 
+from lib.binder_toolbar import click_command
 from lib.hidden_cdp import hidden_electron, hidden_test_directory
 
 
@@ -97,7 +98,7 @@ def prepare(workspace, title='Corrected report', language='en-US') -> None:
 
 
 def open_workspace(page, trigger: str):
-    page.locator(trigger).click()
+    click_command(page, trigger)
     workspace = page.locator('.document-properties-workspace')
     workspace.wait_for()
     assert page.locator('.app').evaluate('node => node.inert')
@@ -109,7 +110,7 @@ def check_desktop(page, source: Path, output: Path, binder: Path) -> None:
     page.set_viewport_size({'width': 1280, 'height': 800})
     page.wait_for_function("() => document.querySelectorAll('.page-slot').length === 1", timeout=30000)
     old_hash, binder_hash = digest(source), digest(binder)
-    trigger = page.locator('.document-properties-trigger')
+    trigger = page.locator('.binder-review-bar .pdf-tools-trigger')  # focus returns here, not to the removed menu item
     review = page.get_by_role('button', name='Review binder')
     assert review.bounding_box()['x'] + review.bounding_box()['width'] <= 1280, 'Review control is clipped'
     toolbar_height = page.locator('.toolbar-row').bounding_box()['height']

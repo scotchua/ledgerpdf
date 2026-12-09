@@ -10,6 +10,7 @@ from pathlib import Path
 from playwright.sync_api import expect
 from reportlab.pdfgen.canvas import Canvas
 
+from lib.binder_toolbar import click_command
 from lib.hidden_cdp import hidden_electron, hidden_test_directory
 
 
@@ -42,7 +43,7 @@ def chosen(workspace, side, name):
 
 
 def open_workspace(page, trigger):
-    page.locator(trigger).click()
+    click_command(page, trigger)
     workspace = page.locator('.compare-workspace')
     workspace.wait_for()
     chosen(workspace, 'before', 'before.pdf')

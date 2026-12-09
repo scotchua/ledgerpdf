@@ -4,6 +4,7 @@ from hashlib import sha256
 from pathlib import Path
 import subprocess
 
+from lib.binder_toolbar import click_pdf_tool, focus_pdf_tool
 from lib.hidden_cdp import hidden_electron, hidden_test_directory
 
 APP = Path(__file__).resolve().parents[1]
@@ -75,8 +76,7 @@ def open_crop(page, touch):
         page.get_by_role('button', name='Tools', exact=True).click()
         page.locator('.touch-extract-pages-menu').click()
     else:
-        trigger = page.locator('.extract-pages-trigger')
-        trigger.focus()
+        focus_pdf_tool(page, '.extract-pages-trigger')
         page.keyboard.press('Enter')
     panel = page.locator('.extract-pages-workspace')
     panel.wait_for(timeout=30000)
@@ -139,7 +139,7 @@ def check_stale(page, source, output):
 
 
 def check_retry_and_focus(page):
-    page.locator('.extract-pages-trigger').click()
+    click_pdf_tool(page, '.extract-pages-trigger')
     panel = page.locator('.extract-pages-workspace')
     panel.wait_for(timeout=30000)
     panel.get_by_role('button', name='Crop a page').click()

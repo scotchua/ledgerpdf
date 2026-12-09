@@ -131,34 +131,135 @@ body {
   flex: 1;
 }
 
+/* Find, Edit a copy, PDF tools and Review binder (with its count). The row
+   wraps whole controls onto a second line when the window is narrow; it never
+   scrolls sideways and never clips a label. */
 .binder-review-bar {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
   padding: 6px 10px;
   border-bottom: 1px solid var(--border);
   background: var(--surface);
   flex-shrink: 0;
   min-width: 0;
-  overflow-x: auto;
-}
-
-.binder-review-bar > span {
-  font-size: 13px;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .binder-review-bar button {
   font-weight: 600;
   flex-shrink: 0;
   padding-inline: 8px;
+  white-space: nowrap;
 }
 
 .binder-review-bar button.has-open {
   color: var(--warning);
+}
+
+/* The button and its number are one unit. The number sits inside the button
+   and the group is nowrap, so no layout can leave a count alone on a row. */
+.review-binder-group {
+  display: inline-flex;
+  flex-flow: row nowrap;
+  align-items: center;
+  flex: none;
+  white-space: nowrap;
+}
+
+.review-binder-button {
+  display: inline-flex;
+  flex-flow: row nowrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.review-binder-count {
+  display: inline-block;
+  min-width: 1.6em;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: #ece9e1;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.6;
+  text-align: center;
+}
+
+.review-binder-button.has-open .review-binder-count {
+  background: var(--warning);
+  color: #fff;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.pdf-tools {
+  display: inline-flex;
+  flex: none;
+}
+
+/* Fixed, and placed from the trigger by PdfToolsMenu, so the row cannot clip
+   it and a wrapped or narrow row cannot push it off screen. The inline left,
+   top, width and max-height set the final box; these are the fallbacks. */
+.pdf-tools-menu {
+  position: fixed;
+  left: 8px;
+  top: 8px;
+  z-index: 70;
+  box-sizing: border-box;
+  width: min(300px, calc(100vw - 16px));
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+  padding: var(--xs);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  box-shadow: 0 8px 30px rgb(0 0 0 / 0.18);
+}
+
+.pdf-tools-menu .pdf-tools-item {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  box-sizing: border-box;
+  text-align: left;
+  border: 0;
+  background: none;
+  padding: var(--sm);
+  border-radius: var(--r-sm);
+  font-weight: 500;
+  white-space: normal;
+}
+
+.pdf-tools-menu .pdf-tools-item:hover:not(:disabled),
+.pdf-tools-menu .pdf-tools-item:focus-visible {
+  background: #f1efe9;
+}
+
+.pdf-tools-menu .pdf-tools-item:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: -2px;
+}
+
+.pdf-tools-item-key {
+  color: var(--muted);
+  font-size: 11.5px;
+  white-space: nowrap;
 }
 
 .handoff-hash {
@@ -4199,9 +4300,12 @@ button.preflight-anyway.armed:hover:not(:disabled) {
     padding: 3px 8px;
     gap: 8px;
   }
+  /* A narrow desktop window keeps every review-row control visible, wrapping
+     onto further lines rather than hiding or clipping anything. Only a
+     coarse-pointer device hides the row, below, because the touch navigation
+     carries Find, Edit copy and Review and the Tools sheet carries the PDF
+     commands. */
   .binder-review-bar button { min-height: 44px; flex: none; }
-  .app:has(.touch-review-nav) .binder-review-bar button { display: none; }
-  .binder-review-bar > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .app:has(.touch-review-nav) .body {
     flex: 1;
     min-height: 0;
@@ -4411,6 +4515,12 @@ button.preflight-anyway.armed:hover:not(:disabled) {
    the rest of the controls so the evidence rows keep the room. */
 @media (max-width: 820px) and (max-height: 640px), (pointer: coarse) and (orientation: portrait) and (max-height: 640px) {
   .keypad.is-footed .kp-memory { position: static; box-shadow: none; }
+}
+
+/* Touch entry paths are the touch navigation and the Tools sheet, so the
+   desktop review row would only duplicate them on a coarse pointer. */
+@media (pointer: coarse) {
+  .app:has(.touch-review-nav) .binder-review-bar { display: none; }
 }
 
 /* PDF utility workspaces stay outside the binder's editing canvas. */

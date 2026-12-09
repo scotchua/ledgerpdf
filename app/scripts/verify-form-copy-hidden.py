@@ -10,6 +10,7 @@ import json
 import shutil
 import subprocess
 
+from lib.binder_toolbar import click_pdf_tool
 from lib.hidden_cdp import hidden_electron, hidden_test_directory
 
 
@@ -78,7 +79,7 @@ def open_workspace(page, touch=False):
         page.get_by_role('button', name='Tools', exact=True).click()
         page.locator('.touch-form-copy-menu').click()
     else:
-        page.locator('.form-copy-trigger').click()
+        click_pdf_tool(page, '.form-copy-trigger')
     panel = page.locator('.form-copy-workspace')
     panel.wait_for()
     assert page.locator('.app').evaluate('node => node.inert')
@@ -238,7 +239,7 @@ def check_changed_source(page, source, output):
 
 
 def check_protected(page, output):
-    page.locator('.form-copy-trigger').click()
+    click_pdf_tool(page, '.form-copy-trigger')
     panel = page.locator('.form-copy-workspace')
     panel.get_by_role('button', name='Choose a PDF form…').click()
     panel.locator('.form-copy-error').filter(has_text='encrypted').wait_for(timeout=30000)

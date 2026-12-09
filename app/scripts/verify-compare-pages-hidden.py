@@ -10,6 +10,7 @@ from pathlib import Path
 from reportlab.pdfgen.canvas import Canvas
 from playwright.sync_api import expect
 
+from lib.binder_toolbar import click_command
 from lib.hidden_cdp import hidden_electron, hidden_test_directory
 
 
@@ -39,7 +40,7 @@ def make_pdf(path, pages):
 
 
 def open_compare(page, trigger):
-    page.locator(trigger).click()
+    click_command(page, trigger)
     workspace = page.locator('.compare-workspace')
     workspace.wait_for()
     assert page.locator('.app').evaluate('node => node.inert'), 'open binder was not inert'
@@ -169,7 +170,8 @@ def check_desktop(page, before, after):
     page.keyboard.press('Escape')
     workspace.wait_for(state='hidden')
     assert not page.locator('.app').evaluate('node => node.inert')
-    assert page.locator('.compare-trigger').evaluate('node => document.activeElement === node'), 'focus did not return to entry control'
+    assert page.locator('.binder-review-bar .pdf-tools-trigger').evaluate('node => document.activeElement === node'), 'focus did not return to the PDF tools control'
+    assert page.locator('.pdf-tools-menu').count() == 0, 'PDF tools menu stayed open'
 
 
 def touch_at(cdp, bounds):

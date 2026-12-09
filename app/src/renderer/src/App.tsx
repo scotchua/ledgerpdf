@@ -55,6 +55,8 @@ import {
 } from '../../shared/stamp-library'
 import { ConnectorMenu } from './components/ConnectorMenu'
 import { SaveMenu } from './components/SaveMenu'
+import { PdfToolsMenu } from './components/PdfToolsMenu'
+import { reviewCountDescription } from './review-count'
 import { AgentAccessPanel } from './components/AgentAccessPanel'
 import { PageView } from './components/PageView'
 import { ThumbnailRail } from './components/ThumbnailRail'
@@ -4020,37 +4022,62 @@ export default function App(): React.JSX.Element {
             title={`Find in binder  ${MOD}F`}>Find</button>
           <button type="button" className="edit-copy-trigger" onClick={openEditCopy}
             title={`Edit a separate PDF copy  ${MOD}⇧E`}>Edit a copy…</button>
-          <button className="compare-trigger" type="button" onClick={openCompare}>Compare pages…</button>
-          <button className="pdf-accessibility-trigger" type="button" onClick={openAccessibility}>Inspect PDF…</button>
-          <button className="document-properties-trigger" type="button" onClick={openDocumentProperties}>PDF title/language…</button>
-          <button className="form-copy-trigger" type="button" onClick={openFormCopy}
-            title={`Fill a native PDF form in a new copy  ${MOD}⇧U`}>Fill a form…</button>
-          <button className="extract-pages-trigger" type="button" onClick={() => openExtract('extract')}
-            title="Extract pages or crop one page into a new PDF">Extract / crop…</button>
-          <button className="searchable-copy-trigger" type="button" onClick={() => openExtract('searchable')}
-            title="Make one scanned PDF page searchable in a new copy">OCR copy…</button>
-          <button className="redaction-copy-trigger" type="button" onClick={() => openExtract('redact')}>Redact a copy…</button>
-          <button className="locate-original-trigger" type="button" data-locate-original-trigger=""
-            onClick={startLocateOriginal}
-            title="Point a moved or renamed source at its file, after checking it is the same document">Locate original…</button>
-          <button
-            className={openReviewCount ? 'has-open' : ''}
-            aria-haspopup="dialog"
-            onClick={() => {
-              setReviewTab('attention')
-              setReviewOpen(true)
-            }}
-          >
-            Review binder
-          </button>
-          <span>
-            {review.active.length
-              ? `${review.active.length} page${review.active.length === 1 ? '' : 's'} need${review.active.length === 1 ? 's' : ''} attention`
-              : review.handoffPending.length ? 'Compilation needs review' : review.footingExceptions.length ? 'Footing needs review' : 'No flagged findings'}
-            {review.handoffPending.length > 0 && ` · ${review.handoffPending.length} compilation item(s)`}
-            {review.footingExceptions.length > 0 && ` · ${review.footingExceptions.length} open footing exception(s)`}
-            {review.dispositionedFootingExceptions.length > 0 && ` · ${review.dispositionedFootingExceptions.length} footing exception(s) decided`}
-            {' · '}{review.statuses.unset} page{review.statuses.unset === 1 ? '' : 's'} without review status
+          <PdfToolsMenu
+            triggerAttributes={{ 'data-locate-original-trigger': '' }}
+            items={[
+              { className: 'compare-trigger', label: 'Compare pages…', onSelect: openCompare },
+              { className: 'pdf-accessibility-trigger', label: 'Inspect PDF…', onSelect: openAccessibility },
+              { className: 'document-properties-trigger', label: 'PDF title/language…', onSelect: openDocumentProperties },
+              {
+                className: 'form-copy-trigger',
+                label: 'Fill a form…',
+                title: `Fill a native PDF form in a new copy  ${MOD}⇧U`,
+                shortcut: `${MOD}⇧U`,
+                keyShortcuts: 'Control+Shift+U Meta+Shift+U',
+                onSelect: openFormCopy
+              },
+              {
+                className: 'extract-pages-trigger',
+                label: 'Extract / crop…',
+                title: 'Extract pages or crop one page into a new PDF',
+                onSelect: () => openExtract('extract')
+              },
+              {
+                className: 'searchable-copy-trigger',
+                label: 'OCR copy…',
+                title: 'Make one scanned PDF page searchable in a new copy',
+                onSelect: () => openExtract('searchable')
+              },
+              { className: 'redaction-copy-trigger', label: 'Redact a copy…', onSelect: () => openExtract('redact') },
+              {
+                className: 'locate-original-trigger',
+                label: 'Locate original…',
+                title: 'Point a moved or renamed source at its file, after checking it is the same document',
+                attributes: { 'data-locate-original-trigger': '' },
+                onSelect: startLocateOriginal
+              }
+            ]}
+          />
+          <span className="review-binder-group">
+            <button
+              type="button"
+              className={`review-binder-button${openReviewCount ? ' has-open' : ''}`}
+              aria-haspopup="dialog"
+              aria-describedby="review-binder-count-description"
+              title={reviewCountDescription(openReviewCount)}
+              onClick={() => {
+                setReviewTab('attention')
+                setReviewOpen(true)
+              }}
+            >
+              Review binder
+              {/* The number is inside the button, so no wrap can separate it
+                  from its label. Its meaning is the description below. */}
+              <span className="review-binder-count" aria-hidden="true">{openReviewCount}</span>
+            </button>
+            <span id="review-binder-count-description" className="sr-only">
+              {reviewCountDescription(openReviewCount)}
+            </span>
           </span>
         </div>
       )}
