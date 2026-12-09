@@ -192,6 +192,121 @@ def touch_mode(page, width, height, cdp):
     return layout
 
 
+PDF_TOOL_ITEMS = [
+    ('.compare-trigger', 'Compare pages…'), ('.pdf-accessibility-trigger', 'Inspect PDF…'),
+    ('.document-properties-trigger', 'PDF title/language…'), ('.form-copy-trigger', 'Fill a form…'),
+    ('.extract-pages-trigger', 'Extract / crop…'), ('.searchable-copy-trigger', 'OCR copy…'),
+    ('.redaction-copy-trigger', 'Redact a copy…'), ('.locate-original-trigger', 'Locate original…'),
+]
+
+
+def check_review_row(page, width):
+    """Find, Edit a copy, PDF tools and Review binder (with its count) stay visible and whole."""
+    row = page.locator('.binder-review-bar')
+    assert row.is_visible(), width
+    names = page.evaluate('''() => [...document.querySelectorAll('.binder-review-bar > *')].map(
+      node => node.matches('.pdf-tools') ? 'PDF tools' : node.matches('.review-binder-group') ? 'Review binder'
+        : node.textContent.trim())''')
+    assert names == ['Find', 'Edit a copy…', 'PDF tools', 'Review binder'], (width, names)
+    fits = page.evaluate('''() => {
+      const bounds = el => el.getBoundingClientRect();
+      const bar = document.querySelector('.binder-review-bar');
+      const controls = ['.binder-find-trigger', '.edit-copy-trigger', '.pdf-tools-trigger', '.review-binder-button']
+        .map(selector => document.querySelector(selector));
+      const group = bounds(document.querySelector('.review-binder-group'));
+      const button = bounds(document.querySelector('.review-binder-button'));
+      const count = bounds(document.querySelector('.review-binder-count'));
+      return {
+        visible: controls.every(el => el && getComputedStyle(el).display !== 'none' && el.offsetWidth > 0 && el.offsetHeight > 0),
+        inside: controls.every(el => { const r = bounds(el); return r.left >= -0.5 && r.right <= innerWidth + 0.5; }),
+        noSideScroll: bar.scrollWidth <= bar.clientWidth + 1,
+        unclipped: controls.every(el => el.scrollWidth <= el.clientWidth + 1),
+        countInButton: count.left >= button.left - 0.5 && count.right <= button.right + 0.5 &&
+          count.top >= button.top - 0.5 && count.bottom <= button.bottom + 0.5 &&
+          count.top >= group.top - 0.5 && count.bottom <= group.bottom + 0.5,
+        oneLine: Math.abs(group.height - button.height) <= 1,
+      };
+    }''')
+    assert all(fits.values()), (width, fits)
+    expected = re.search(r'(\d+) open', page.locator('.touch-review-nav button[aria-haspopup="dialog"]').inner_text())
+    count = int(expected.group(1)) if expected else 0
+    assert page.locator('.review-binder-count').inner_text() == str(count), (width, count)
+    description = page.evaluate('''() => document.getElementById(
+      document.querySelector('.review-binder-button').getAttribute('aria-describedby'))?.textContent || ""''')
+    wanted = ('No open review items' if count == 0 else '1 open review item.' if count == 1 else f'{count} open review items.')
+    assert description.startswith(wanted), (width, description)
+    assert page.get_by_role('button', name='Review binder', exact=True).count() == 1, width
+    assert 'without review status' not in row.inner_text() and 'attention' not in row.inner_text(), row.inner_text()
+
+
+def box_on_screen(page, selector, label):
+    ok = page.locator(selector).evaluate('''node => { const r = node.getBoundingClientRect();
+      return r.left >= 0 && r.top >= 0 && r.right <= innerWidth + 0.5 && r.bottom <= innerHeight + 0.5; }''')
+    assert ok, (label, page.locator(selector).bounding_box(), page.viewport_size)
+
+
+def check_pdf_tools_menu(page, cdp):
+    """Every moved command is a PDF tools menu item, reachable by mouse and keyboard, on screen at any width."""
+    trigger = page.locator('.binder-review-bar .pdf-tools-trigger')
+    menu = page.locator('.pdf-tools-menu')
+    for width, height in ((1099, 700), (820, 700), (600, 700), (480, 700), (320, 700), (600, 260)):
+        page.set_viewport_size({'width': width, 'height': height})
+        cdp.send('Emulation.setDeviceMetricsOverride', {'width': width, 'height': height,
+            'deviceScaleFactor': 1, 'mobile': False})
+        page.wait_for_timeout(100)
+        if height == 700:
+            check_review_row(page, width)
+        trigger.click()
+        menu.wait_for()
+        assert trigger.get_attribute('aria-expanded') == 'true' and trigger.get_attribute('aria-haspopup') == 'menu'
+        box_on_screen(page, '.pdf-tools-menu', (width, height))
+        items = menu.get_by_role('menuitem')
+        assert items.count() == len(PDF_TOOL_ITEMS), items.all_text_contents()
+        assert items.first.evaluate('node => document.activeElement === node'), 'opening did not focus the first item'
+        for selector, label in PDF_TOOL_ITEMS:
+            item = menu.locator(selector)
+            assert item.count() == 1 and label in item.inner_text(), (selector, label)
+            if height == 700:
+                box_on_screen(page, f'.pdf-tools-menu {selector}', selector)
+        assert menu.locator('.form-copy-trigger').get_attribute('aria-keyshortcuts') == 'Control+Shift+U Meta+Shift+U'
+        page.keyboard.press('ArrowDown')
+        assert menu.locator('.pdf-accessibility-trigger').evaluate('node => document.activeElement === node')
+        page.keyboard.press('End')
+        assert menu.locator('.locate-original-trigger').evaluate('node => document.activeElement === node')
+        box_on_screen(page, '.pdf-tools-menu', ('after End', width, height))
+        page.keyboard.press('ArrowDown')
+        assert menu.locator('.compare-trigger').evaluate('node => document.activeElement === node'), 'ArrowDown did not wrap'
+        page.keyboard.press('ArrowUp')
+        assert menu.locator('.locate-original-trigger').evaluate('node => document.activeElement === node'), 'ArrowUp did not wrap'
+        page.keyboard.press('Home')
+        assert menu.locator('.compare-trigger').evaluate('node => document.activeElement === node')
+        page.keyboard.press('Escape')
+        menu.wait_for(state='hidden')
+        assert trigger.evaluate('node => document.activeElement === node'), 'Escape did not return focus to PDF tools'
+        page.keyboard.press('ArrowUp')
+        menu.wait_for()
+        assert menu.locator('.locate-original-trigger').evaluate('node => document.activeElement === node'), 'ArrowUp on the trigger should open on the last item'
+        page.keyboard.press('Tab')
+        menu.wait_for(state='hidden')
+        assert page.evaluate("() => !!document.activeElement?.closest('.binder-review-bar')"), 'Tab dropped focus out of the row'
+    page.set_viewport_size({'width': 1000, 'height': 700})
+    cdp.send('Emulation.setDeviceMetricsOverride', {'width': 1000, 'height': 700, 'deviceScaleFactor': 1, 'mobile': False})
+    page.wait_for_timeout(100)
+    # A chosen item still runs its action, and focus returns to PDF tools when it closes.
+    trigger.click()
+    menu.locator('.compare-trigger').click()
+    page.locator('.compare-workspace').wait_for()
+    assert menu.count() == 0, 'choosing an item left the menu open'
+    page.keyboard.press('Escape')
+    page.locator('.compare-workspace').wait_for(state='hidden')
+    assert trigger.evaluate('node => document.activeElement === node'), 'dialog did not return focus to PDF tools'
+    # The Fill a form shortcut works without opening the menu.
+    page.keyboard.press('ControlOrMeta+Shift+u')
+    page.locator('.form-copy-workspace').wait_for()
+    page.keyboard.press('Escape')
+    page.locator('.form-copy-workspace').wait_for(state='hidden')
+
+
 def check(page, binder, original_hash):
     global TAP_CDP
     wait_saved(page)
@@ -288,6 +403,19 @@ def check(page, binder, original_hash):
         else:
             assert layout['pdf']['bottom'] <= layout['keypad']['y'] + 2, layout
         measurements[f'fine-{width}x700'] = {'pdf':layout['pdf'], 'keypad':layout['keypad']}
+        check_review_row(page, width)
+    check_pdf_tools_menu(page, cdp)
+    cdp.send('Emulation.setTouchEmulationEnabled', {'enabled': True, 'maxTouchPoints': 1})
+    cdp.send('Emulation.setEmulatedMedia', {'features': [
+        {'name': 'pointer', 'value': 'coarse'}, {'name': 'hover', 'value': 'none'}]})
+    page.wait_for_timeout(100)
+    assert page.locator('.binder-review-bar').is_hidden(), 'coarse pointer should use the touch navigation, not the desktop row'
+    assert page.locator('.touch-review-nav').is_visible()
+    for selector in ('.touch-find-trigger', '.touch-edit-copy-trigger', '.touch-review-nav button[aria-haspopup="dialog"]'):
+        assert page.locator(selector).is_visible(), selector
+    cdp.send('Emulation.setTouchEmulationEnabled', {'enabled': False})
+    cdp.send('Emulation.setEmulatedMedia', {'features': []})
+    page.wait_for_timeout(100)
     page.set_viewport_size({'width': 1000, 'height': 700})
     cdp.send('Emulation.setDeviceMetricsOverride', {'width': 1000, 'height': 700,
         'deviceScaleFactor': 1, 'mobile': False})

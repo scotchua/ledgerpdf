@@ -5,6 +5,19 @@ Versioning once a stable compatibility promise is published.
 
 ## [Unreleased]
 
+### Changed
+
+- The desktop binder review row now holds Find, Edit a copy, **PDF tools** and
+  **Review binder**. Compare pages, Inspect PDF, PDF title/language, Fill a form,
+  Extract / crop, OCR copy, Redact a copy and Locate original moved, unchanged,
+  into the PDF tools menu (arrow keys, Home, End, Escape and Tab work; Fill a form
+  keeps its shortcut). The menu opens on screen at any window width. Review binder
+  carries its open-item count inside the button, with a spoken description for
+  none, one or several. The long review status line is gone; the Review dialog
+  has that detail. At narrow desktop widths and under 820 px the row wraps instead
+  of hiding or clipping controls. Touch devices keep the touch navigation and
+  Tools sheet.
+
 ### Added
 
 - Added a per-finding Resolve or Waive decision for footing exceptions in the

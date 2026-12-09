@@ -12,6 +12,7 @@ from pikepdf import Dictionary, Name, String
 from playwright.sync_api import expect
 from reportlab.pdfgen.canvas import Canvas
 
+from lib.binder_toolbar import click_pdf_tool
 from lib.hidden_cdp import hidden_electron, hidden_test_directory
 
 
@@ -86,8 +87,8 @@ def check_desktop(page, binder: Path, source: Path) -> None:
     assert review.bounding_box()['x'] + review.bounding_box()['width'] <= 1280
     toolbar = page.locator('.toolbar-row').bounding_box()
     assert toolbar, 'desktop toolbar missing'
-    trigger = page.locator('.pdf-accessibility-trigger')
-    trigger.click()
+    tools = page.locator('.binder-review-bar .pdf-tools-trigger')  # focus returns here, not to the menu item
+    click_pdf_tool(page, '.pdf-accessibility-trigger')
     workspace = page.locator('.pdf-accessibility-workspace')
     workspace.wait_for()
     assert page.locator('.toolbar-row').bounding_box()['height'] == toolbar['height'], 'inspection changed desktop toolbar layout'
@@ -118,10 +119,10 @@ def check_desktop(page, binder: Path, source: Path) -> None:
     page.keyboard.press('Escape')
     workspace.wait_for(state='hidden')
     assert not page.locator('.app').evaluate('node => node.inert')
-    expect(trigger).to_be_focused(timeout=5000)
+    expect(tools).to_be_focused(timeout=5000)
 
     # An on-disk source revision must invalidate the displayed report.
-    trigger.click()
+    click_pdf_tool(page, '.pdf-accessibility-trigger')
     workspace.wait_for()
     choose(workspace)
     source.write_bytes(source.read_bytes() + b' ')

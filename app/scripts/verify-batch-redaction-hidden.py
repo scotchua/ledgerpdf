@@ -9,6 +9,7 @@ import subprocess
 
 from PIL import Image
 from playwright.sync_api import expect
+from lib.binder_toolbar import click_pdf_tool
 from lib.hidden_cdp import hidden_electron, hidden_test_directory
 
 
@@ -100,9 +101,13 @@ def center(box):
 
 
 def open_panel(page, binder_open):
-    trigger = page.locator('.redaction-copy-trigger' if binder_open else '.redaction-copy-empty-trigger')
-    trigger.wait_for(timeout=30000)
-    trigger.click()
+    if binder_open:
+        page.locator('.pdf-tools-trigger').wait_for(timeout=30000)
+        click_pdf_tool(page, '.redaction-copy-trigger')
+    else:
+        trigger = page.locator('.redaction-copy-empty-trigger')
+        trigger.wait_for(timeout=30000)
+        trigger.click()
     panel = page.locator('.redaction-workspace')
     panel.wait_for(timeout=30000)
     panel.get_by_role('button', name='Choose source PDF…').click()
