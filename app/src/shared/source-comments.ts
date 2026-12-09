@@ -212,6 +212,6 @@ export function validBinderComment(value: unknown, pageIds: ReadonlySet<string>)
  * shown as its code point, like the iPad reader does.
  */
 export function displayCommentText(value: string): string {
-  return value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f؜‎‏  ‪-‮⁦-⁩]/g,
+  return value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u{61c}\u{200e}\u{200f}\u{2028}\u{2029}\u{202a}-\u{202e}\u{2066}-\u{2069}]/gu,
     (character) => `[U+${character.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}]`)
 }
