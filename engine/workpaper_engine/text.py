@@ -544,6 +544,10 @@ def extract_text(spec: dict) -> dict:
                 clipped = len(body) > MAX_CHARS_PER_PAGE
                 entry: dict = {
                     "index": i,
+                    # The source page's own /Rotate (0/90/180/270), read from the
+                    # same bytes as the words. Word coordinates already include it;
+                    # a caller needs it to recover the printed row/column frame.
+                    "source_rotate": geoms[i].rotate,
                     "text": body[:MAX_CHARS_PER_PAGE],
                     "has_text": bool(body.strip()) or (not words and truncated),
                     # Where the reading came from. "pdf" is the document's own

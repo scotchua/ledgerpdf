@@ -248,6 +248,97 @@ try {
   assert.deepEqual(byText.get('(125.00)').rect, expectedUnion['(125.00)'], 'agent source spans sign and amount only')
   assert.deepEqual(byText.get('45.50-').rect, expectedUnion['45.50-'])
 
+  // ---- binder_foot with the optional printed column (public nx) on signed figures.
+  const foundLine = async (query, label) => {
+    const body = await call('binder_find', { query, pageId: first })
+    const found = body.split('\n').find((part) => part.includes(label) && /hitId [a-f0-9]{64}/.test(part))
+    assert.ok(found, `missing ${label}: ${body}`)
+    return { hitId: found.match(/hitId ([a-f0-9]{64})/)[1], nx: Number(found.match(/ nx (\d+(?:\.\d+)?)/)[1]),
+      row: found.split('  row ')[1] }
+  }
+  const sixty = await foundLine('60.00', 'Vendor B')
+  const sixtyA = await foundLine('60.00', 'Vendor A')
+  const feeHit = await foundLine('45.50', 'Bank fee')
+  const refundHit = await foundLine('125.00', 'Utilities refund')
+  assert.ok(sixty.row.includes('( 60.00 )'), `public row keeps spaced signs: ${sixty.row}`)
+  const src = (hit, context, columnNx) => ({ pageId: first, hitId: hit.hitId,
+    ...(context ? { context } : {}), ...(columnNx !== undefined ? { columnNx } : {}) })
+  const footArgs = (extra) => ({ pageId: second, label: 'Signed column', amounts: ['(60.00)'],
+    expectedTotal: '(60.00)', nx: 0.5, ny: 0.5, ...extra })
+  const vendorAStated = src(sixtyA, 'Vendor A ( 60.00 )')
+  const beforeFoot = await call('binder_status')
+
+  // Vendor B: the raw public row (spaced parentheses) plus its exact public nx.
+  const bColumn = { sources: [src(sixty, sixty.row, sixty.nx)], statedSource: vendorAStated }
+  assert.match(await call('binder_foot', footArgs({ ...bColumn, requestId: 'vb-legacy',
+    sources: [src(sixty, sixty.row)] })), /^FOOTS/)
+  const vendorFoot = await call('binder_foot', footArgs({ ...bColumn, requestId: 'vb-column' }))
+  assert.match(vendorFoot, /^FOOTS/)
+  const vendorRows = JSON.parse(await call('binder_tape_rows', { tapeId: vendorFoot.match(/Tape (tp_\d+)/)[1] }))
+  assert.equal(vendorRows.rows[0].sourceAvailable, true)
+  const afterPositive = await call('binder_status')
+  const refuse = async (args, pattern) => {
+    assert.match(await call('binder_foot', args, true), pattern)
+    assert.equal(await call('binder_status'), afterPositive)
+  }
+  // A column off by a hair, the wrong printed column, or outside the amount.
+  for (const wrong of [sixty.nx + 0.00001, sixty.nx - 0.00001, sixty.nx + 0.1, 0.9]) {
+    await refuse(footArgs({ ...bColumn, requestId: `vb-wrong-${wrong}`,
+      sources: [src(sixty, sixty.row, wrong)] }), /column/i)
+  }
+  // The other physical row's label, invisible text, a bare sign-less context,
+  // and a label shared by both rows never select this occurrence.
+  await refuse(footArgs({ ...bColumn, requestId: 'vb-other-row',
+    sources: [src(sixty, 'Vendor A ( 60.00 )', sixty.nx)] }), /context|row|repeats/i)
+  await refuse(footArgs({ ...bColumn, requestId: 'vb-ghost',
+    sources: [src(sixty, 'Ghost', sixty.nx)] }), /context|row|repeats/i)
+  await refuse(footArgs({ ...bColumn, requestId: 'vb-shared',
+    sources: [src(sixty, '( 60.00 )', sixty.nx)] }), /row|column|unique|repeats/i)
+  await refuse(footArgs({ ...bColumn, requestId: 'vb-no-context',
+    sources: [src(sixty, undefined, sixty.nx)] }), /context|row label/i)
+  // A changed amount or sign, and a made-up occurrence, still refuse.
+  await refuse(footArgs({ ...bColumn, requestId: 'vb-amount', amounts: ['(61.00)'] }), /disagrees|changed/i)
+  await refuse(footArgs({ ...bColumn, requestId: 'vb-sign', amounts: ['60.00'] }), /disagrees|changed/i)
+  await refuse(footArgs({ ...bColumn, requestId: 'vb-invented',
+    sources: [{ pageId: first, hitId: 'a'.repeat(64), context: sixty.row, columnNx: sixty.nx }] }),
+  /ambiguous|changed|find/i)
+  // Vendor A's own column and the stated total are verified the same way.
+  await refuse(footArgs({ ...bColumn, requestId: 'vb-stated-column',
+    statedSource: src(sixtyA, 'Vendor A ( 60.00 )', sixtyA.nx + 0.0001) }), /column/i)
+  assert.match(await call('binder_foot', footArgs({ ...bColumn, requestId: 'vb-stated-ok',
+    statedSource: src(sixtyA, 'Vendor A ( 60.00 )', sixtyA.nx) })), /^FOOTS/)
+
+  // Bank fee: a separate trailing minus, just the verified label, bare-amount nx.
+  const feeArgs = (extra) => ({ pageId: second, label: 'Fee column', amounts: ['45.50 -'],
+    expectedTotal: '( 125.00 )', nx: 0.5, ny: 0.3, statedSource: src(refundHit, 'Utilities refund'), ...extra })
+  assert.match(await call('binder_foot', feeArgs({ requestId: 'fee-legacy',
+    sources: [src(feeHit, 'Bank fee')] })), /^(FOOTS|DOES NOT FOOT)/)
+  const feeFoot = await call('binder_foot', feeArgs({ requestId: 'fee-column',
+    sources: [src(feeHit, 'Bank fee', feeHit.nx)] }))
+  assert.match(feeFoot, /^(FOOTS|DOES NOT FOOT)/)
+  const feeRows = JSON.parse(await call('binder_tape_rows', { tapeId: feeFoot.match(/Tape (tp_\d+)/)[1] }))
+  assert.equal(feeRows.rows[0].sourceAvailable, true)
+  assert.equal(Number(feeRows.rows[0].amount), 45.5)
+  assert.equal(feeRows.rows[0].operation, '-')
+  const afterFee = await call('binder_status')
+  const refuseFee = async (args, pattern) => {
+    assert.match(await call('binder_foot', args, true), pattern)
+    assert.equal(await call('binder_status'), afterFee)
+  }
+  for (const wrong of [feeHit.nx + 0.00001, feeHit.nx - 0.00001, 0.9]) {
+    await refuseFee(feeArgs({ requestId: `fee-wrong-${wrong}`,
+      sources: [src(feeHit, 'Bank fee', wrong)] }), /column/i)
+  }
+  await refuseFee(feeArgs({ requestId: 'fee-no-context', sources: [src(feeHit, undefined, feeHit.nx)] }),
+    /context|row label/i)
+  await refuseFee(feeArgs({ requestId: 'fee-other-row', sources: [src(feeHit, 'Vendor B', feeHit.nx)] }),
+    /context|row/i)
+  await refuseFee(feeArgs({ requestId: 'fee-unsigned', amounts: ['45.50'],
+    sources: [src(feeHit, 'Bank fee', feeHit.nx)] }), /disagrees|changed/i)
+  await refuseFee(feeArgs({ requestId: 'fee-amount', amounts: ['45.51 -'],
+    sources: [src(feeHit, 'Bank fee', feeHit.nx)] }), /disagrees|changed/i)
+  assert.notEqual(beforeFoot, afterPositive)
+
   const saved = path.join(root, 'signed-binder.pdf')
   await call('binder_save', { path: saved })
   await call('binder_open', { path: saved })

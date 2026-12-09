@@ -93,7 +93,10 @@ import { redactionCopyApplySchema, redactionCopyInfoSchema, redactionCopyPreview
   redactionCopyShaSchema, publicRedactionApply, publicRedactionInfo,
   publicRedactionPreview, safeRedactionCopyError } from './redaction-copy'
 import { grandTotal } from '../renderer/src/tape-grand-total'
-import { matchingWords, readTextWindow, type BinderFindWord, type BinderFindWirePage } from '../shared/binder-find'
+import {
+  matchingWords, printedBox, printedColumn, printedFrameTurn, quarterTurn, readTextWindow,
+  type BinderFindWord, type BinderFindWirePage
+} from '../shared/binder-find'
 import { besideText } from './mark-position'
 import { recordFiling, routeUnfiled } from './filing'
 import { isPrivateWorkingPdf, workingCopyPathFor } from '../main/persistence'
@@ -3820,15 +3823,144 @@ function occurrenceId(page: BinderPage, word: Word): string {
   return createHash('sha256').update(JSON.stringify(identity)).digest('hex')
 }
 
-type ChosenOccurrence = { pageId: string; hitId: string; context?: string }
+type ChosenOccurrence = { pageId: string; hitId: string; context?: string; columnNx?: number; columnPx?: number }
+
+/** Extracted nx is already rounded to five decimals, so a supplied column must equal it exactly. */
+function sameColumn(first: number, second: number): boolean {
+  return first === second
+}
+
+/**
+ * Two words sit on one physical printed line when they print the same row text,
+ * belong to the same engine row, and their printed-frame heights mostly overlap.
+ * The frame is the source page's upright user space (source /Rotate and binder
+ * rotation undone together), never the display, so a quarter turn cannot make
+ * physically stacked figures look like one row.
+ */
+function samePrintedLine(first: Word, second: Word, totalTurn: number): boolean {
+  if ((first.row || first.t) !== (second.row || second.t)) return false
+  if (first.r !== undefined && second.r !== undefined && first.r !== second.r) return false
+  const a = printedBox(first.box, totalTurn)
+  const b = printedBox(second.box, totalTurn)
+  const overlap = Math.min(a[3], b[3]) - Math.max(a[1], b[1])
+  const shorter = Math.min(a[3] - a[1], b[3] - b[1])
+  return shorter > 0 && overlap > shorter / 2
+}
+
+/** Printed-frame columns of two figures on one row must not touch. */
+function distinctPrintedColumns(first: Word, second: Word, totalTurn: number): boolean {
+  const a = printedBox(first.box, totalTurn)
+  const b = printedBox(second.box, totalTurn)
+  return a[2] < b[0] || b[2] < a[0]
+}
+
+function boxesIntersect(first: Word['box'], second: Word['box']): boolean {
+  return first[0] < second[2] && second[0] < first[2] && first[1] < second[3] && second[1] < first[3]
+}
+
+/**
+ * Optional corroboration of a chosen occurrence by its printed column. It can
+ * only add refusals, except for one case: equal amounts side by side on a
+ * single printed row, where the row label alone cannot tell the columns apart.
+ * Every other repeat still needs a unique row label exactly as before.
+ *
+ * `columnNx` is the display x binder_find prints. `columnPx` is the printed x:
+ * the position along the printed row, in the source page's upright frame. The
+ * printed frame comes from `totalTurn`, the engine-verified source /Rotate plus
+ * the binder rotation (null when unverified). At a quarter turn the printed row
+ * runs vertically on screen, so every figure on it shares one display x and
+ * `columnNx` alone proves nothing: `columnPx` is then required. Row identity
+ * and column separation are always decided in the printed frame.
+ */
+function verifyFootingColumn(choice: ChosenOccurrence, selected: Word, raw: Word, candidates: Word[],
+  painted: Word[], bareOf: (w: Word) => Word | undefined, totalTurn: number | null): void {
+  const column = choice.columnNx
+  const printed = choice.columnPx
+  if (column === undefined) return
+  if (typeof column !== 'number' || !Number.isFinite(column) || column < 0 || column > 1) {
+    throw new Error('The column position must be the printed nx from binder_find.')
+  }
+  if (printed !== undefined && (typeof printed !== 'number' || !Number.isFinite(printed) || printed < 0 || printed > 1)) {
+    throw new Error('The printed column position must be the px from binder_find.')
+  }
+  const required = choice.context ? normalizeRowContext(choice.context) : ''
+  if (!required) throw new Error('A column position also needs the selected occurrence’s row label in its context field.')
+  if (!normalizeRowContext(selected.row || selected.t).includes(required)) {
+    throw new Error('The row context does not match the selected occurrence.')
+  }
+  // The public column is the bare amount's nx, the one binder_find reports. A
+  // signed figure's own rectangle is wider, so its centre is never the column.
+  if (!sameColumn(column, raw.nx) || column < raw.box[0] || column > raw.box[2] ||
+      (!selected.amount && !sameColumn(column, selected.nx))) {
+    throw new Error('The column position does not match the selected occurrence.')
+  }
+  // A supplied printed position is verified against the same bare amount, in the
+  // frame the verified source geometry defines. Unverified geometry cannot confirm it.
+  const printedOf = (w: Word): number => printedColumn(w.box, totalTurn!)
+  if (printed !== undefined) {
+    if (totalTurn === null) throw new Error('The source page rotation could not be verified, so the printed column position cannot be confirmed.')
+    const rawBox = printedBox(raw.box, totalTurn)
+    if (!sameColumn(printed, printedOf(raw)) || printed < rawBox[0] || printed > rawBox[2]) {
+      throw new Error('The printed column position (columnPx) does not match the selected occurrence.')
+    }
+  }
+  if (painted.some((w) => w !== selected && boxesIntersect(w.box, selected.box))) {
+    throw new Error('The selected figure overlaps other page text, so its column is ambiguous.')
+  }
+  const sameRow = candidates.filter((w) => normalizeRowContext(w.row || w.t).includes(required))
+  if (sameRow.length <= 1) return
+  // Equal amounts share this row label. Accept only one physical printed row
+  // whose figures sit in distinct, non-overlapping printed columns.
+  if (totalTurn === null) {
+    throw new Error('The source page rotation could not be verified, so equal figures cannot be separated by column.')
+  }
+  const quarter = totalTurn % 180 !== 0
+  if (quarter && printed === undefined) {
+    throw new Error('At a quarter turn the display column alone cannot confirm an equal figure. Supply columnPx, the printed position binder_find shows beside the hit, together with columnNx.')
+  }
+  if (painted.some((w) => normalizeRowContext(w.row || w.t).includes(required) && !samePrintedLine(w, selected, totalTurn))) {
+    throw new Error('This row label appears on more than one printed row. Supply a unique row label.')
+  }
+  const bares = sameRow.map((w) => bareOf(w))
+  if (bares.some((w) => !w)) throw new Error('The column position does not uniquely identify the selected occurrence.')
+  const columns = bares as Word[]
+  for (const [index, first] of sameRow.entries()) {
+    for (const [offset, second] of sameRow.slice(index + 1).entries()) {
+      if (!distinctPrintedColumns(first, second, totalTurn) ||
+          sameColumn(printedOf(columns[index]), printedOf(columns[index + 1 + offset]))) {
+        throw new Error('The equal figures on this row are not in distinct columns.')
+      }
+    }
+  }
+  // Without a quarter turn the display column is itself a printed-axis position.
+  if (!quarter && columns.filter((w) => sameColumn(w.nx, column)).length !== 1) {
+    throw new Error('The column position does not uniquely identify the selected occurrence.')
+  }
+  if (printed !== undefined && columns.filter((w) => sameColumn(printedOf(w), printed)).length !== 1) {
+    throw new Error('The printed column position does not uniquely identify the selected occurrence.')
+  }
+}
+
+/**
+ * Row text as ink-verified rows print it. binder_find shows separated signs
+ * spaced ("( 60.00 )", "45.50 -") while the validated row keeps them compact,
+ * so close the space around a sign on both sides before comparing.
+ */
+function normalizeRowContext(value: string): string {
+  return value.toLowerCase().replace(/\s+/g, ' ').trim()
+    .replace(/\(\s+/g, '(').replace(/\s+\)/g, ')').replace(/(\d)\s+-(?=\s|$)/g, '$1-')
+}
 
 async function footingSources(choices: ChosenOccurrence[], cents: number[]): Promise<TapeSource[]> {
   if (choices.length !== cents.length) throw new Error('Choose one source occurrence for each tape line.')
   // The raw page is hashed once per page, not once per candidate.
-  const pages = new Map<string, { rawById: Map<string, Word[]>; painted: Word[] }>()
+  const pages = new Map<string, { rawById: Map<string, Word[]>; painted: Word[]; totalTurn: number | null }>()
   const bound: TapeSource[] = []
   const used = new Set<string>()
   for (const [index, choice] of choices.entries()) {
+    if (choice.columnPx !== undefined && choice.columnNx === undefined) {
+      throw new Error('A printed column position (columnPx) also needs columnNx from the same binder_find hit.')
+    }
     if (used.has(choice.hitId)) throw new Error('Choose distinct printed occurrences. This source figure was counted twice.')
     used.add(choice.hitId)
     const page = session.pages.find((p) => p.id === choice.pageId)
@@ -3858,7 +3990,12 @@ async function footingSources(choices: ChosenOccurrence[], cents: number[]): Pro
         if (same) same.push(w)
         else rawById.set(id, [w])
       }
-      words = { rawById, painted: painted.words }
+      // The printed frame is the source /Rotate the engine read from the hashed
+      // bytes (both reads must agree) plus the binder rotation. Never inferred
+      // from where candidates happen to sit.
+      const totalTurn = raw.sourceRotate !== undefined && raw.sourceRotate === painted.sourceRotate
+        ? printedFrameTurn(raw.sourceRotate, page.rotate) : null
+      words = { rawById, painted: painted.words, totalTurn }
       pages.set(page.id, words)
     }
     // IDs are intentionally unchanged from binder_find. If two overlaid text
@@ -3881,18 +4018,20 @@ async function footingSources(choices: ChosenOccurrence[], cents: number[]): Pro
       throw new Error('A source occurrence changed, is invisible, or disagrees with the tape amount. Run binder_find again.')
     }
     if (candidates.length > 1) {
-      // Only the ink-validated row disambiguates. binder_find shows separated
-      // signs spaced ("( 60.00 )") while the validated row keeps them compact,
-      // so close the space around a sign on both sides before comparing.
-      const closeSigns = (value: string): string => value.toLowerCase().replace(/\s+/g, ' ').trim()
-        .replace(/\(\s+/g, '(').replace(/\s+\)/g, ')').replace(/(\d)\s+-(?=\s|$)/g, '$1-')
-      const required = choice.context ? closeSigns(choice.context) : ''
+      // Only the ink-validated row disambiguates.
+      const required = choice.context ? normalizeRowContext(choice.context) : ''
       const matchingRows = required ? candidates.filter((w) =>
-        closeSigns(w.row || w.t).includes(required)) : []
-      if (matchingRows.length !== 1 || matchingRows[0] !== selected[0]) {
+        normalizeRowContext(w.row || w.t).includes(required)) : []
+      const columnTie = choice.columnNx !== undefined && matchingRows.length > 1 && matchingRows.includes(selected[0])
+      if (!columnTie && (matchingRows.length !== 1 || matchingRows[0] !== selected[0])) {
         throw new Error('This amount repeats. Supply the selected occurrence’s unique row label in its context field.')
       }
     }
+    const bareOf = (w: Word): Word | undefined => {
+      const found = words!.rawById.get(occurrenceId(page, amountOf(w)))
+      return found?.length === 1 ? found[0] : undefined
+    }
+    verifyFootingColumn(choice, selected[0], rawMatches[0], candidates, words.painted, bareOf, words.totalTurn)
     const identity = tapeSourceIdentity(session, page)
     if (!identity.fingerprint) throw new Error('Unknown source revision.')
     const source = { page: page.id, rect: selected[0].box, text: selected[0].t,
@@ -3917,6 +4056,8 @@ type PageTextResult = {
   words: Word[]
   hasText: boolean
   truncated?: boolean
+  /** The source page's own /Rotate as read by the engine from the verified bytes. */
+  sourceRotate?: number
   source: string
   engine?: string
   error?: string
@@ -3960,6 +4101,7 @@ function pageTextResult(page: TextPageRef, wire?: TextWirePage): PageTextResult 
     words: (wire.words ?? []).map(turn),
     hasText: wire.has_text === true,
     truncated: wire.words_truncated,
+    ...(quarterTurn(wire.source_rotate) !== null ? { sourceRotate: quarterTurn(wire.source_rotate)! } : {}),
     source: wire.source ?? 'none',
     ...(wire.ocr_engine ? { engine: wire.ocr_engine } : {}),
     ...(wire.ocr_error ? { error: wire.ocr_error } : {})
@@ -4514,23 +4656,40 @@ registerTool(
   }
 )
 
+const COLUMN_NX_HELP =
+  'Optional. The exact display "nx" printed for this hit by binder_find (five decimals). Requires context. ' +
+  'It is checked against the verified figure, the chosen hit and its row, and lets equal amounts in separate ' +
+  'columns of one printed row be told apart when the page is upright or turned 180 degrees. ' +
+  'When the source /Rotate and binder rotation together make a quarter turn, add columnPx as well. Omit it for every other figure.'
+
+const COLUMN_PX_HELP =
+  'Optional. The exact "px" printed for this hit by binder_find (five decimals): its position along the printed row, ' +
+  'measured in the source page\'s upright frame whatever the display rotation. Requires columnNx and context. ' +
+  'Required to separate equal figures of one printed row when the combined source /Rotate and binder rotation is 90 or 270 degrees, ' +
+  'where every figure on the row shares one display nx. Checked against the verified bare amount and the engine-read source rotation. ' +
+  'Physically stacked equal figures are always refused.'
+
 registerTool(
   'binder_foot',
   {
     title: 'Foot a column and check its total',
     description:
-      "Add a column of figures and compare it with a stated total. A one-figure comparison requires one verified `sources` occurrence, a distinct verified `statedSource` occurrence, and zero tolerance; two or more addends retain the manual and tolerance options. `expectedTotal` must match a chosen stated source. The tape shows every addend, and a linked stated total prints its own clickable row when numeric variance is included. Arithmetic is exact integer cents; never do it yourself. A discrepancy remains an open finding until explicitly resolved, even if the page is later reviewed or its source removed.",
+      "Add a column of figures and compare it with a stated total. A one-figure comparison requires one verified `sources` occurrence, a distinct verified `statedSource` occurrence, and zero tolerance; two or more addends retain the manual and tolerance options. `expectedTotal` must match a chosen stated source. When equal figures sit in separate columns of one printed row, add each choice's optional `columnNx` (the hit's display nx) beside its row `context`; when the source /Rotate and binder rotation together make a quarter turn, also add `columnPx` (the hit's printed px). Equal figures stacked on separate printed rows are always refused. The tape shows every addend, and a linked stated total prints its own clickable row when numeric variance is included. Arithmetic is exact integer cents; never do it yourself. A discrepancy remains an open finding until explicitly resolved, even if the page is later reviewed or its source removed.",
     inputSchema: {
       pageId: z.string(),
       label: z.string().describe('What is being footed, e.g. "Total expenses"'),
       amounts: z.array(z.string()).min(1).describe('The column, as the figures appear. One figure requires both a verified addend source and a distinct verified stated source.'),
       sources: z.array(z.object({
         pageId: z.string(), hitId: z.string().regex(/^[a-f0-9]{64}$/),
-        context: z.string().optional().describe('Unique row label for a repeated figure')
+        context: z.string().optional().describe('Unique row label for a repeated figure'),
+        columnNx: z.number().min(0).max(1).optional().describe(COLUMN_NX_HELP),
+        columnPx: z.number().min(0).max(1).optional().describe(COLUMN_PX_HELP)
       })).optional().describe('One printed occurrence from binder_find per amount. Omit or pass [] for manually entered addends.'),
       statedSource: z.object({
         pageId: z.string(), hitId: z.string().regex(/^[a-f0-9]{64}$/),
-        context: z.string().optional().describe('Unique row label when the stated figure repeats')
+        context: z.string().optional().describe('Unique row label when the stated figure repeats'),
+        columnNx: z.number().min(0).max(1).optional().describe(COLUMN_NX_HELP),
+        columnPx: z.number().min(0).max(1).optional().describe(COLUMN_PX_HELP)
       }).optional().describe('Verified printed occurrence of the stated total from binder_find. Omit for a manually entered stated total.'),
       requestId: z.string().min(1).max(120).optional().describe('Reuse this ID when retrying the same footing.'),
       expectedTotal: z.string().describe('The stated total on the page'),
@@ -5207,7 +5366,7 @@ registerTool(
   {
     title: 'Find text in the binder',
     description:
-      'Search the binder for a figure or phrase on one printed row and get back each hit WITH coordinates. Use "beside nx" with the hit ny to place a mark clear of extracted text. Raw nx/ny is the text center and would cover the figure. Beside is unavailable if a mark will not fit nearby; do not guess then. Clearance checks text boxes, not image content. Searches every page unless pageId is given. Case-insensitive substring match.',
+      'Search the binder for a figure or phrase on one printed row and get back each hit WITH coordinates. Use "beside nx" with the hit ny to place a mark clear of extracted text. A selectable printed figure also shows "px", its position along the printed row in the upright source frame (nx is the display position). Raw nx/ny is the text center and would cover the figure. Beside is unavailable if a mark will not fit nearby; do not guess then. Clearance checks text boxes, not image content. Searches every page unless pageId is given. Case-insensitive substring match.',
     inputSchema: {
       query: z.string().trim().min(1).max(200).describe('e.g. "84,200.00" or "Taxable interest"'),
       pageId: z.string().optional().describe('Restrict to one page'),
@@ -5260,8 +5419,12 @@ registerTool(
             const read = got.source === 'ocr' ? `  OCR ${w.conf !== undefined ? `${w.conf}%` : ''}`
               : got.source === 'unverified' ? '  Unverified text layer' : ''
             const beside = besideText(w, got.words, pageSize(page), markSize ?? 24)
+            // px is the figure's centre along the printed row (the source page's
+            // upright frame, source /Rotate and binder rotation undone together).
+            // Unlike nx it still separates columns when the page is turned a quarter.
+            const turn = printedFrameTurn(got.sourceRotate, page.rotate)
             const evidence = !needle.includes(' ') && got.source === 'pdf' && parseMoney(w.t) !== null
-              ? `  hitId ${occurrenceId(page, w)}  row ${w.row || w.t}` : ''
+              ? `${turn === null ? '' : `  px ${printedColumn(w.box, turn)}`}  hitId ${occurrenceId(page, w)}  row ${w.row || w.t}` : ''
             hits.push(
               `${w.t}   [page ${page.id}  nx ${w.nx}  ny ${w.ny}  ${beside === null ? 'beside unavailable' : `beside nx ${beside}`}]${read}${evidence}`
             )
