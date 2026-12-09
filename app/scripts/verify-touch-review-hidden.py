@@ -245,10 +245,49 @@ def box_on_screen(page, selector, label):
     assert ok, (label, page.locator(selector).bounding_box(), page.viewport_size)
 
 
+def check_short_menu_focus(page):
+    """Navigate every command in the clipped menu without moving the document."""
+    trigger = page.locator('.binder-review-bar .pdf-tools-trigger')
+    menu = page.locator('.pdf-tools-menu')
+    page.set_viewport_size({'width': 660, 'height': 300})
+    page.locator('.sheet-scroll').evaluate('el => { el.scrollTop = 90 }')
+
+    def document_position():
+        return page.locator('.sheet-scroll').evaluate("""el => [
+          el.scrollTop, el.scrollLeft, window.scrollY, window.scrollX,
+          document.querySelector('.zoom-pct').textContent, window.visualViewport.scale
+        ]""")
+
+    trigger.focus()
+    initial = document_position()
+    last = len(PDF_TOOL_ITEMS) - 1
+    for opening, start in [('ArrowUp', last), ('ArrowDown', 0)]:
+        steps = [(opening, start), ('End', last), ('Home', 0), ('ArrowUp', last)]
+        steps += [('ArrowUp', i) for i in range(last - 1, -1, -1)]
+        steps += [('ArrowDown', i) for i in range(1, last + 1)] + [('ArrowDown', 0)]
+        for key, index in steps:
+            page.keyboard.press(key)
+            menu.wait_for()
+            expected = menu.get_by_role('menuitem').nth(index)
+            page.wait_for_function("""i => {
+              const m = document.querySelector('.pdf-tools-menu')
+              const el = m?.querySelectorAll('[role=menuitem]')[i]
+              if (!el || document.activeElement !== el) return false
+              const rect = el.getBoundingClientRect(), top = m.getBoundingClientRect().top + m.clientTop
+              return rect.top >= top - 1 && rect.bottom <= top + m.clientHeight + 1
+            }""", arg=index, timeout=3000)
+            observed = document_position()
+            assert expected.is_visible() and observed == initial, (key, index, initial, observed)
+        assert menu.evaluate("el => el.scrollHeight > el.clientHeight")
+        page.keyboard.press('Escape')
+        assert trigger.evaluate('el => el === document.activeElement')
+
+
 def check_pdf_tools_menu(page, cdp):
     """Every moved command is a PDF tools menu item, reachable by mouse and keyboard, on screen at any width."""
     trigger = page.locator('.binder-review-bar .pdf-tools-trigger')
     menu = page.locator('.pdf-tools-menu')
+    check_short_menu_focus(page)
     for width, height in ((1099, 700), (820, 700), (600, 700), (480, 700), (320, 700), (600, 260)):
         page.set_viewport_size({'width': width, 'height': height})
         cdp.send('Emulation.setDeviceMetricsOverride', {'width': width, 'height': height,

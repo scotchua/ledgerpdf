@@ -25,6 +25,15 @@ const GAP = 4
 const EDGE = 8
 const WIDTH = 300
 
+function focusMenuItem(menu: HTMLElement, item: HTMLElement): void {
+  item.focus({ preventScroll: true })
+  const bounds = item.getBoundingClientRect()
+  const top = menu.getBoundingClientRect().top + menu.clientTop
+  const bottom = top + menu.clientHeight
+  if (bounds.top < top) menu.scrollTop += Math.floor(bounds.top - top)
+  else if (bounds.bottom > bottom) menu.scrollTop += Math.ceil(bounds.bottom - bottom)
+}
+
 /**
  * PDF tools: every PDF utility command that used to be its own button in the
  * binder review row.
@@ -127,14 +136,14 @@ export function PdfToolsMenu({
   useEffect(() => {
     if (!open || !placement) return
     const list = panel.current?.querySelectorAll<HTMLElement>('[role="menuitem"]')
-    if (!list?.length) return
+    if (!list?.length || !panel.current) return
     if (panel.current?.contains(document.activeElement)) return
-    ;(focusOnOpen.current === 'last' ? list[list.length - 1] : list[0]).focus({ preventScroll: true })
+    focusMenuItem(panel.current, focusOnOpen.current === 'last' ? list[list.length - 1] : list[0])
   }, [open, placement])
 
   const moveFocus = (e: React.KeyboardEvent): void => {
     const list = Array.from(panel.current?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? [])
-    if (!list.length) return
+    if (!list.length || !panel.current) return
     const at = list.indexOf(document.activeElement as HTMLElement)
     let next: number | null = null
     if (e.key === 'ArrowDown') next = at < 0 ? 0 : (at + 1) % list.length
@@ -143,7 +152,8 @@ export function PdfToolsMenu({
     else if (e.key === 'End') next = list.length - 1
     if (next !== null) {
       e.preventDefault()
-      list[next].focus({ preventScroll: true })
+      e.stopPropagation()
+      focusMenuItem(panel.current, list[next])
       return
     }
     if (e.key === 'Tab') {
@@ -172,9 +182,11 @@ export function PdfToolsMenu({
         onKeyDown={(e) => {
           if (e.key === 'ArrowDown') {
             e.preventDefault()
+            e.stopPropagation()
             openFrom('first')
           } else if (e.key === 'ArrowUp') {
             e.preventDefault()
+            e.stopPropagation()
             openFrom('last')
           }
         }}
