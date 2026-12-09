@@ -54,10 +54,10 @@ with pikepdf.open(sys.argv[1]) as pdf:
   assert.equal(read.status, 0, `${read.stderr}\n${read.stdout}`)
   return JSON.parse(read.stdout)
 }
-async function connect() {
+async function connect(overrides = {}) {
   const peer = new Client({ name: 'foot-rotation-acceptance', version: '1' })
   await peer.connect(new StdioClientTransport({ command: process.execPath,
-    args: [path.join(APP, 'out/mcp-server.cjs')], env }))
+    args: [path.join(APP, 'out/mcp-server.cjs')], env: { ...env, ...overrides } }))
   return peer
 }
 async function call(name, args = {}, error = false) {
@@ -106,12 +106,13 @@ def rows(c):
     c.drawString(40, 600, 'Control stated')
     c.drawRightString(400, 600, '125.00')
 
-def stack(c):
+def stack(c, diagonal=False, signed=False):
     # Two standalone lines: identical Find row text and the same x, physically stacked.
-    c.drawRightString(300, 600, '500.00')
-    c.drawRightString(300, 560, '500.00')
+    amount = '(500.00)' if signed else '500.00'
+    c.drawRightString(300, 600, amount)
+    c.drawRightString(400 if diagonal else 300, 560, amount)
     c.drawString(40, 500, 'Stack total')
-    c.drawRightString(300, 500, '1,000.00')
+    c.drawRightString(300, 500, '(1,000.00)' if signed else '1,000.00')
 
 def signed(c):
     c.drawString(40, 700, 'Refund pair')
@@ -127,6 +128,8 @@ def signed(c):
 sheet('rows.pdf', [rows] * 4, (0, 90, 180, 270))
 sheet('stack.pdf', [stack] * 4, (0, 90, 180, 270))
 sheet('signed.pdf', [signed] * 2, (0, 90))
+sheet('diagonal.pdf', [lambda c: stack(c, diagonal=True)], [0])
+sheet('signed-stack.pdf', [lambda c: stack(c, signed=True)], [0])
 
 # A faint printed watermark lives in a page template Form drawn before the figure.
 # It paints ink in the figure's own area (so the figure still validates as printed
@@ -223,8 +226,8 @@ async function sameRow(kind, pageId, sourceTurn, binderTurn) {
     const before = await snapshot()
     assert.match(await call('binder_foot', { pageId: workPage, label: 'Stale', amounts: kind.amounts,
       expectedTotal: kind.total, ...place(), statedSource: plain(prior.stated, kind.totalLabel),
-      sources: [plain(prior.left, kind.label), plain(prior.right, kind.label)] }, true),
-    /ambiguous|changed|find again/i)
+      sources: [withBoth(prior.left, kind.label), withBoth(prior.right, kind.label)] }, true),
+    /source occurrence is ambiguous or changed/i)
     assert.equal(await snapshot(), before)
   }
   const total = (sourceTurn + binderTurn) % 360
@@ -270,6 +273,8 @@ async function sameRow(kind, pageId, sourceTurn, binderTurn) {
   assert.match(await call('binder_foot', request('stated-px', { statedSource:
     { ...withBoth(stated, kind.totalLabel), columnPx: left.px } }), true), /printed column|columnPx/i)
   if (quarter) {
+    assert.match(await call('binder_foot', request('wrong-nx', { sources: [
+      { ...withBoth(left, row), columnNx: left.nx + 0.001 }, withBoth(right, row)] }), true), /column position/i)
     // Equal display x alone cannot confirm a column at a quarter turn.
     assert.match(await call('binder_foot', request('nx-only', { sources: [
       withNx(left, row), withNx(right, row)] }), true), /columnPx|quarter turn/i)
@@ -288,13 +293,15 @@ async function sameRow(kind, pageId, sourceTurn, binderTurn) {
   assert.match(await call('binder_foot', { ...good, sources: [good.sources[1], good.sources[0]] }, true),
     /already used|different/i)
   const rows = JSON.parse(await call('binder_tape_rows', { tapeId }))
+  assert.match(await call('binder_foot', { ...good, sources: [
+    { ...good.sources[0], columnPx: right.px }, good.sources[1]] }, true), /already used for a different footing/i)
   assert.deepEqual([rows.statedTotalSource, rows.statedSourceAvailable, rows.foots], ['linked', true, true], tag)
   assert.deepEqual(rows.rows.map((item) => item.sourceAvailable), [true, true], tag)
   return { tapeId, request: good, left, right, stated }
 }
 
 /** Equal figures stacked on separate printed rows: never footed. */
-async function stacked(pageId, sourceTurn, binderTurn) {
+async function stacked(pageId, sourceTurn, binderTurn, variant = 'aligned') {
   await rotateTo(pageId, binderTurn)
   const total = (sourceTurn + binderTurn) % 360
   const tag = `stack source ${sourceTurn} binder ${binderTurn}`
@@ -303,14 +310,17 @@ async function stacked(pageId, sourceTurn, binderTurn) {
   const [first, second] = found
   assert.notEqual(first.hitId, second.hitId)
   assert.equal(first.row, second.row, `${tag}: identical supplied Find row`)
-  assert.equal(first.row, '500.00', tag)
-  assert.equal(first.px, second.px, `${tag}: same source x`)
-  if (total % 180 === 0) assert.equal(first.nx, second.nx, tag)
+  const signed = variant === 'signed'
+  assert.equal(first.row, signed ? '(500.00)' : '500.00', tag)
+  assert.ok(Number.isFinite(first.px) && Number.isFinite(second.px), tag)
+  if (variant === 'diagonal') assert.notEqual(first.px, second.px, tag)
+  else assert.equal(first.px, second.px, tag)
+  if (total % 180 === 0 && variant !== 'diagonal') assert.equal(first.nx, second.nx, tag)
   else assert.notEqual(first.nx, second.nx, `${tag}: display x differs, but the printed row does not`)
   const stated = pick(await hits(pageId, '1,000.00'), 'Stack total')
   const row = first.row
-  const ask = (sources) => call('binder_foot', { pageId: workPage, label: 'Stacked', amounts: ['500.00', '500.00'],
-    expectedTotal: '1,000.00', ...place(), requestId: `${tag}-${slot}`, sources,
+  const ask = (sources) => call('binder_foot', { pageId: workPage, label: 'Stacked', amounts: Array(2).fill(signed ? '-500.00' : '500.00'),
+    expectedTotal: signed ? '-1,000.00' : '1,000.00', ...place(), requestId: `${tag}-${slot}`, sources,
     statedSource: plain(stated, 'Stack total') }, true)
   const before = await snapshot()
   assert.match(await ask([plain(first, row), plain(second, row)]), /repeats|row label/i)
@@ -333,6 +343,54 @@ async function legacy(pageId, { amount, label, labelStated }, withColumn) {
     sources: [choose(chosen, label)], statedSource: choose(stated, labelStated) }
   // A unique row label breaks the tie with or without the optional display column.
   assert.match(await call('binder_foot', request), /^FOOTS/, `${label} ${withColumn}`)
+}
+
+// Use the unturned template as the independent geometric reference. Each page
+// in a fixture has the same content; only its PDF rotation differs.
+async function rightFirst(kind, pages, name, sourceTurn, binderTurn) {
+  const index = sourceTurn / 90
+  const page = pages[index]
+  await rotateTo(page, binderTurn)
+  const pair = (await hits(page, kind.query)).filter(hit => hit.row.includes(kind.label))
+    .sort((a, b) => b.px - a.px)
+  assert.equal(pair.length, 2)
+  assert.ok(pair[0].px > pair[1].px)
+  const stated = pick(await hits(page, kind.totalQuery), kind.totalLabel)
+  const reply = await call('binder_foot', { pageId: workPage, ...place(), label: 'Right first',
+    amounts: kind.amounts, expectedTotal: kind.total, sources: pair.map(h => withBoth(h, kind.label)),
+    statedSource: withBoth(stated, kind.totalLabel) })
+  const tapeId = reply.match(/Tape (tp_\d+)/)[1]
+  // Reverse the comparison: the selected right-hand duplicate is the stated
+  // total, and the unique printed total is now the single operand.
+  const reversal = { pageId: workPage, ...place(), label: 'Duplicate stated source',
+    amounts: [kind.total], expectedTotal: kind.amounts[0], sources: [plain(stated, kind.totalLabel)],
+    statedSource: withBoth(pair[0], kind.label) }
+  const before = await snapshot()
+  assert.match(await call('binder_foot', { ...reversal, statedSource: {
+    ...reversal.statedSource, columnPx: pair[1].px } }, true), /printed column/i)
+  assert.equal(await snapshot(), before)
+  const reversed = await call('binder_foot', reversal)
+  assert.match(reversed, /^DOES NOT FOOT/)
+  const reversedId = reversed.match(/Tape (tp_\d+)/)[1]
+  const upright = expectedWords(name, 0, kind)
+  const turn = (sourceTurn + binderTurn) % 360
+  assert.ok(turn === 90 || turn === 270)
+  const rotated = word => {
+    const [a, b, c, d] = word.box
+    const box = (turn === 90 ? [1-d, a, 1-b, c] : [b, 1-c, d, 1-a]).map(v => Number(v.toFixed(5)))
+    return { ...word, box }
+  }
+  const expected = [upright.addends[1], upright.addends[0], upright.stated].map(rotated)
+  return { tapeId, check(session) {
+    const tape = session.tapes.find(t => t.id === tapeId)
+    assert.equal(tape.entries.length, 2)
+    const linked = [...tape.entries.map(e => e.source), tape.footing.statedSource]
+    linked.forEach((actual, i) => source(actual, page, index, sha(name), expected[i]))
+    const comparison = session.tapes.find(t => t.id === reversedId)
+    assert.equal(comparison.entries.length, 1)
+    source(comparison.entries[0].source, page, index, sha(name), expected[2])
+    source(comparison.footing.statedSource, page, index, sha(name), expected[0])
+  } }
 }
 const unsignedLegacy = { amount: '125.00', label: 'Unique item', labelStated: 'Control stated' }
 const signedLegacy = { amount: '(125.00)', label: 'Legacy signed', labelStated: 'Legacy control' }
@@ -369,14 +427,18 @@ function verifySaved(savedFile, record, pageId, name, pageIndex, kind) {
 
 try {
   client = await connect()
-  await call('binder_add_pdfs', { paths: ['rows', 'stack', 'signed', 'overlap', 'work'].map((name) => file(`${name}.pdf`)) })
+  await call('binder_add_pdfs', { paths: ['rows', 'stack', 'signed', 'overlap', 'work', 'diagonal', 'signed-stack'].map((name) => file(`${name}.pdf`)) })
   const ids = [...(await call('binder_status')).matchAll(/^\d+\s+(pg_\d+)\b/gm)].map((found) => found[1])
-  assert.equal(ids.length, 12)
+  assert.equal(ids.length, 14)
   const rowsPages = ids.slice(0, 4)
   const stackPages = ids.slice(4, 8)
   const signedPages = ids.slice(8, 10)
   const overlapPage = ids[10]
   workPage = ids[11]
+  for (const turn of [0, 90, 270]) {
+    await stacked(ids[12], 0, turn, 'diagonal')
+    await stacked(ids[13], 0, turn, 'signed')
+  }
 
   // ---- baseline at no turn: equal unsigned and equal signed figures, then legacy callers.
   const rowsBase = await sameRow(kinds.rows, rowsPages[0], 0, 0)
@@ -390,8 +452,8 @@ try {
   // ---- LPDF-CF-3: save, then verify every operand and the stated total exactly.
   const saved = file('cross-foot.pdf')
   await call('binder_save', { path: saved })
-  const savedRows = verifySaved(saved, rowsBase, rowsPages[0], 'rows.pdf', 0, kinds.rows)
-  const savedSigned = verifySaved(saved, signedBase, signedPages[0], 'signed.pdf', 0, kinds.signed)
+  verifySaved(saved, rowsBase, rowsPages[0], 'rows.pdf', 0, kinds.rows)
+  verifySaved(saved, signedBase, signedPages[0], 'signed.pdf', 0, kinds.signed)
   // Signed operands span their sign tokens: the rectangle is wider than the bare amount.
   const signedSession = publishedSession(saved).tapes.find((item) => item.id === signedBase.tapeId)
   assert.deepEqual(signedSession.entries.map((entry) => [entry.source.text, entry.op, entry.value]),
@@ -413,54 +475,109 @@ try {
     await stacked(stackPages[sourceTurn / 90], sourceTurn, binderTurn)
   }
   // ---- LPDF-CF-4: equal signed amounts on one row, distinct sources, turned pages.
-  for (const [sourceTurn, binderTurn] of [[0, 90], [90, 0], [90, 270]]) {
+  for (const [sourceTurn, binderTurn] of [[0, 90], [90, 0], [90, 270], [0, 180], [0, 270]]) {
     await sameRow(kinds.signed, signedPages[sourceTurn / 90], sourceTurn, binderTurn)
   }
   await legacy(signedPages[0], signedLegacy, true)
 
   // ---- LPDF-CF-6: the overlap fixture reaches the overlapping-figure refusal itself.
-  const stamped = pick(await hits(overlapPage, '310.00'), 'Stamped item')
-  const plainItem = pick(await hits(overlapPage, '190.00'), 'Plain item')
-  const control = pick(await hits(overlapPage, '500.00'), 'Overlap control')
-  const overlapRequest = (extra) => ({ pageId: workPage, label: 'Overlap', amounts: ['310.00', '190.00'],
-    expectedTotal: '500.00', ...place(), statedSource: plain(control), ...extra })
-  const beforeOverlap = await snapshot()
-  assert.match(await call('binder_foot', overlapRequest({ requestId: 'overlap-column',
-    sources: [withNx(stamped, 'Stamped item'), plain(plainItem)] }), true),
-  /overlaps other page text/i)
-  assert.equal(await snapshot(), beforeOverlap)
-  // The same figure, without the optional column, is a validated printed figure
-  // and foots: the refusal above is about the overlap, not a bad fixture.
-  assert.match(await call('binder_foot', overlapRequest({ requestId: 'overlap-control',
-    sources: [plain(stamped), plain(plainItem)] })), /^FOOTS/)
+  for (const turn of [0, 90]) {
+    await rotateTo(overlapPage, turn)
+    const stamped = pick(await hits(overlapPage, '310.00'), 'Stamped item')
+    const plainItem = pick(await hits(overlapPage, '190.00'), 'Plain item')
+    const control = pick(await hits(overlapPage, '500.00'), 'Overlap control')
+    const overlapRequest = (extra) => ({ pageId: workPage, label: 'Overlap', amounts: ['310.00', '190.00'],
+      expectedTotal: '500.00', ...place(), statedSource: plain(control), ...extra })
+    const beforeOverlap = await snapshot()
+    assert.match(await call('binder_foot', overlapRequest({ requestId: 'overlap-column-' + turn,
+      sources: [withBoth(stamped, 'Stamped item'), plain(plainItem)] }), true),
+    /overlaps other page text/i)
+    assert.equal(await snapshot(), beforeOverlap)
+    // The same figure, without the optional column, is a validated printed figure
+    // and foots: the refusal above is about the overlap, not a bad fixture.
+    assert.match(await call('binder_foot', overlapRequest({ requestId: 'overlap-control-' + turn,
+      sources: [plain(stamped), plain(plainItem)] })), /^FOOTS/)
+  }
+
+  const rotatedRecords = []
+  for (const [kind, pages, name] of [[kinds.rows, rowsPages, 'rows.pdf'], [kinds.signed, signedPages, 'signed.pdf']]) {
+    rotatedRecords.push(await rightFirst(kind, pages, name, 90, 0), await rightFirst(kind, pages, name, 0, 270))
+  }
+  const rotatedSave = file('quarter-turned-evidence.pdf')
+  await call('binder_save', { path: rotatedSave })
+  const rotatedSession = publishedSession(rotatedSave)
+  rotatedRecords.forEach(record => record.check(rotatedSession))
 
   // ---- LPDF-CF-5: a changed source PDF fails without any mutation.
   await call('binder_add_pdfs', { paths: [file('changed.pdf')] })
   const changedPage = [...(await call('binder_status')).matchAll(/^\d+\s+(pg_\d+)\b/gm)].map((found) => found[1]).pop()
+  await rotateTo(changedPage, 90)
   const receipts = pick(await hits(changedPage, '100.00'), 'Receipts')
   const payments = pick(await hits(changedPage, '50.00'), 'Payments')
   const net = pick(await hits(changedPage, '150.00'), 'Net')
   const changedRequest = { pageId: workPage, label: 'Changed source', amounts: ['100.00', '50.00'],
     expectedTotal: '150.00', ...place(), requestId: 'changed-source',
-    sources: [plain(receipts), plain(payments)], statedSource: plain(net) }
-  changedFixture('151.00')
+    sources: [withBoth(receipts, 'Receipts'), withBoth(payments, 'Payments')], statedSource: withBoth(net, 'Net') }
+  python(`
+import pikepdf, sys
+from pathlib import Path
+path = Path(sys.argv[1]) / 'changed.pdf'
+with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+    pdf.pages[0].Rotate = 90
+    pdf.save(path)
+`)
   const beforeChanged = await snapshot()
   assert.match(await call('binder_foot', changedRequest, true), /source file changed|reimport/i)
   assert.equal(await snapshot(), beforeChanged)
+  changedFixture('151.00')
+  assert.match(await call('binder_foot', changedRequest, true), /source file changed|reimport/i)
+  assert.equal(await snapshot(), beforeChanged)
 
-  // ---- save the finished binder and reopen it in a new process.
+  // Reopen the snapshot taken after both signed and unsigned rotated tapes were made.
   const resaved = file('cross-foot-reopened.pdf')
   await client.close()
   client = await connect()
-  await call('binder_open', { path: saved })
-  for (const [record, kind] of [[rowsBase, kinds.rows], [signedBase, kinds.signed]]) {
+  await call('binder_open', { path: rotatedSave })
+  for (const record of rotatedRecords) {
     const read = JSON.parse(await call('binder_tape_rows', { tapeId: record.tapeId }))
-    assert.deepEqual([read.statedTotalSource, read.statedSourceAvailable, read.foots], ['linked', true, true], kind.name)
-    assert.deepEqual(read.rows.map((item) => item.sourceAvailable), [true, true], kind.name)
+    assert.deepEqual([read.statedTotalSource, read.statedSourceAvailable, read.foots], ['linked', true, true])
+    assert.deepEqual(read.rows.map((item) => item.sourceAvailable), [true, true])
   }
   await call('binder_save', { path: resaved })
-  assert.equal(verifySaved(resaved, rowsBase, rowsPages[0], 'rows.pdf', 0, kinds.rows), savedRows)
-  assert.equal(verifySaved(resaved, signedBase, signedPages[0], 'signed.pdf', 0, kinds.signed), savedSigned)
+  const reopened = publishedSession(resaved)
+  rotatedRecords.forEach(record => record.check(reopened))
+  // Exercise an older sidecar wire response. Find uses the current response;
+  // only the digest-bound evidence reads lose their source rotation.
+  if (process.platform !== 'win32') {
+    python(`
+import os, sys
+from pathlib import Path
+proxy = Path(sys.argv[1]) / 'legacy-engine'
+proxy.write_text('#!' + sys.executable + '\\n' + """import json, subprocess, sys
+request = json.load(sys.stdin)
+result = subprocess.run([sys.executable, *sys.argv[1:]], input=json.dumps(request),
+                        capture_output=True, text=True, check=True)
+reply = json.loads(result.stdout)
+if request.get('cmd') == 'text' and request.get('expected_sha256'):
+    for page in reply['text']['pages']:
+        page.pop('source_rotate', None)
+print(json.dumps(reply))
+""")
+os.chmod(proxy, 0o700)
+`)
+    await client.close()
+    client = await connect({ WPT_ENGINE_PYTHON: file('legacy-engine') })
+    await call('binder_add_pdfs', { paths: [file('rows.pdf')] })
+    const pg = (await call('binder_status')).match(/^\d+\s+(pg_\d+)\b/m)[1]
+    const pair = await hits(pg, '500.00')
+    assert.equal(pair.length, 2)
+    assert.ok(pair.every(h => Number.isFinite(h.px)))
+    const before = await snapshot()
+    assert.match(await call('binder_foot', { pageId: pg, label: 'No verified rotation',
+      amounts: ['500.00', '500.00'], expectedTotal: '1000.00', ...place(),
+      sources: pair.map(h => withNx(h, 'Cash on hand')) }, true), /rotation could not be verified/i)
+    assert.equal(await snapshot(), before)
+  }
   console.log('binder_foot printed row and column acceptance: PASS')
 } finally {
   if (client) await client.close().catch(() => {})

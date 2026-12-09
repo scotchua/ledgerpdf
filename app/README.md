@@ -347,16 +347,20 @@ support for anything.
     the binder rotation. The two turns combine, so turns that cancel (source 90,
     binder 270) behave as upright. Physical geometry is never inferred from where
     candidates happen to sit.
-  - **Quarter turns need `columnPx`.** When the combined turn is 90 or 270, every
-    figure on a printed row shares one display `nx`, so `nx` alone confirms
-    nothing. `binder_find` prints `px` beside each selectable figure (its centre
+  - **Breaking a tie at a quarter turn requires `columnPx`.** At 90 or 270
+    degrees, figures on the same printed row can share a display `nx`.
+    A unique row label still works at these turns. `binder_find` prints
+    `px` beside each selectable figure (its centre
     along the printed row, five decimals); pass it as `columnPx` together with
     `columnNx`. It is checked exactly against the raw bare amount and must pick
     exactly one of the distinct, ink-validated columns. Swapped, wrong or missing
-    coordinates refuse. At 0 and 180 degrees `columnNx` alone still suffices.
-  - **Stacked equal figures never foot.** Equal amounts on separate printed rows
-    (including standalone lines with the same Find row and the same x) always
-    refuse and write nothing, at every turn.
+    coordinates refuse. At 0 and 180 degrees `columnNx` alone still suffices
+    for a tie. At any turn a tie requires a verified source rotation in both
+    native text reads. An older engine response missing that field refuses the tie.
+  - **A column can break a tie only within one printed row.** When the same
+    context matches equal amounts on separate rows, the request is refused
+    even if their printed column positions differ. A unique row label can
+    still identify an occurrence.
   - `columnPx` takes part in the request digest, so a retry with the same
     `requestId` is idempotent only for the same choices.
 - Both take a `toleranceCents`, defaulting to **0 — exact**. What is material is
