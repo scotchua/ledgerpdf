@@ -1361,7 +1361,7 @@ registerTool(
   'native_note_info',
   {
     title: 'Inspect one PDF page for a native sticky note',
-    description: 'Read the displayed size, rotation and SHA-256 of a 1-based physical PDF page in an approved folder, before adding an ordinary native sticky note to a new copy. Normalized coordinates are for the page as displayed: nx 0 to 1 left to right, ny 0 to 1 TOP TO BOTTOM, after the page’s own rotation and CropBox. The note is 20 points square and its center is the point you choose. No file or binder is changed.',
+    description: 'Read the displayed size, rotation and SHA-256 of a 1-based physical PDF page in an approved folder, before adding an ordinary native sticky note to a new copy. Normalized coordinates are for the page as displayed: nx 0 to 1 left to right, ny 0 to 1 TOP TO BOTTOM, after the page’s own rotation and CropBox. The note is 24 points square and its center is the point you choose. No file or binder is changed.',
     inputSchema: {
       path: editCopyPathSchema.describe('Existing regular PDF in an approved folder'),
       pageNumber: notePageNumberSchema,

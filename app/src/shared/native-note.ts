@@ -16,8 +16,8 @@ import { z } from 'zod'
 
 export const NATIVE_NOTE_AUTHOR_MAX = 120
 export const NATIVE_NOTE_CONTENTS_MAX = 2_000
-/** Displayed side of the note, in points. */
-export const NATIVE_NOTE_SIZE = 20
+/** Displayed side of the note, in points: the 24 pt rectangle native PDFKit reports. */
+export const NATIVE_NOTE_SIZE = 24
 export const NATIVE_NOTE_MAX_PAGES = 5_000
 export const NATIVE_NOTE_AI_SUFFIX = ' (AI)'
 

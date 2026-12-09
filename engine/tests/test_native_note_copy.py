@@ -108,7 +108,7 @@ def test_selected_point_is_note_center_through_rotation_crop_and_binder_turn(tmp
     found = fresh_note(target)
     sx, sy = turn(0.3, 0.6, 360 - binder)
     assert found["center"] == pytest.approx(expected_user_center(rotation, sx, sy), abs=1e-2)
-    assert found["size"] == pytest.approx((20, 20), abs=1e-2)
+    assert found["size"] == pytest.approx((24, 24), abs=1e-2)
     assert found["subtype"] == "/Text" and found["author"] == AUTHOR and found["contents"] == CONTENTS
     assert found["total"] == 3
     # Ordinary: no private binder payload of any kind.
@@ -142,7 +142,7 @@ def test_page_without_annotations_gains_exactly_one(tmp_path):
         assert "/Annots" not in after.pages[1].obj
 
 
-@pytest.mark.parametrize(("nx", "ny", "expected"), [(0, 0, (10, 10)), (1, 1, (390, 590)), (0.001, 0.5, (10, 300))])
+@pytest.mark.parametrize(("nx", "ny", "expected"), [(0, 0, (12, 12)), (1, 1, (388, 588)), (0.001, 0.5, (12, 300))])
 def test_edge_placement_is_clamped_and_reported_never_cut_off(tmp_path, nx, ny, expected):
     source, target = tmp_path / "source.pdf", tmp_path / "noted.pdf"
     document(source, 0)
@@ -319,7 +319,26 @@ def attached(pdf):
         Type=Name.Annot, Subtype=Name("/FileAttachment"), Rect=[0, 0, 5, 5], FS=spec))])
 
 
-@pytest.mark.parametrize("make", [javascript, signed, layered, attached])
+def nested_in_array(pdf):
+    action = Dictionary(S=Name.Launch, F=String("x.exe"))
+    pdf.pages[1].obj.Annots = Array([pdf.make_indirect(Dictionary(
+        Type=Name.Annot, Subtype=Name.Link, Rect=[0, 0, 5, 5], Extra=Array([Array([action])])))])
+
+
+def nested_in_stream(pdf):
+    stream = pdf.make_stream(b"unrelated")
+    stream.Meta = Dictionary(Inner=Array([Dictionary(JS=String("app.alert(1)"))]))
+    pdf.Root.Extra = stream
+
+
+def cyclic_but_safe(pdf):
+    first = pdf.make_indirect(Dictionary(Name="first"))
+    second = pdf.make_indirect(Dictionary(Other=first))
+    first.Other = second
+    pdf.Root.Extra = Array([first, second, first])
+
+
+@pytest.mark.parametrize("make", [javascript, signed, layered, attached, nested_in_array, nested_in_stream])
 def test_unsafe_or_hidden_documents_are_refused(tmp_path, make):
     source = tmp_path / "unsafe.pdf"
     document(source, extra=make)
@@ -327,6 +346,20 @@ def test_unsafe_or_hidden_documents_are_refused(tmp_path, make):
         native_note({"path": str(source), "page_index": 0}, "info")
     with pytest.raises(NoteRefusal, match="NOTE_UNSUPPORTED_PDF"):
         native_note(request(source), "preview")
+
+
+def test_reference_cycles_and_repeats_are_scanned_once_and_allowed(tmp_path):
+    source = tmp_path / "cyclic.pdf"
+    document(source, extra=cyclic_but_safe)
+    assert native_note({"path": str(source), "page_index": 0}, "info")["page_count"] == 2
+
+
+def test_scan_work_is_bounded(tmp_path, monkeypatch):
+    source = tmp_path / "plain.pdf"
+    document(source)
+    monkeypatch.setattr(native_note_copy, "MAX_SCAN_WORK", 5)
+    with pytest.raises(NoteRefusal, match="NOTE_UNSUPPORTED_PDF"):
+        native_note({"path": str(source), "page_index": 0}, "info")
 
 
 def test_encrypted_and_non_pdf_sources_are_refused(tmp_path):

@@ -545,8 +545,11 @@ def make_mark(
     return annot
 
 
-#: Displayed side of a native sticky note, in points. Same as `binder_add_note`.
-NATIVE_NOTE_SIZE = 20.0
+#: Displayed side of an ordinary native sticky note, in points. Native macOS PDFKit
+#: always reports a 24 pt rectangle anchored at the stored upper-left, so only a
+#: stored 24 pt rectangle has the same center in PDFKit and in the file. Workpaper
+#: notes (`make_mark` kind "note") keep their own size.
+NATIVE_NOTE_SIZE = 24.0
 
 
 def make_native_note(

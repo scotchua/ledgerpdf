@@ -101,7 +101,7 @@ with pikepdf.open(sys.argv[1]) as pdf:
   assert.equal(info.page_index, 1)
   assert.equal(info.rotation, 90)
   assert.deepEqual(info.display_size, [600, 450])
-  assert.equal(info.note_size, 20)
+  assert.equal(info.note_size, 24)
   await denied('native_note_info', { path: source, pageNumber: 2, sourceSha256: '0'.repeat(64) },
     'stale optional info hash', 'NOTE_SOURCE_CHANGED')
   await denied('native_note_info', { path: unsafe, pageNumber: 2 }, 'an unsafe document',
@@ -131,7 +131,7 @@ with pikepdf.open(sys.argv[1]) as pdf:
 
   const edge = await success('native_note_preview', { ...request, nx: 0, ny: 0 })
   assert.equal(edge.clamped, true)
-  assert(Math.abs(edge.center_nx - 10 / 600) < 1e-4 && Math.abs(edge.center_ny - 10 / 450) < 1e-4,
+  assert(Math.abs(edge.center_nx - 12 / 600) < 1e-4 && Math.abs(edge.center_ny - 12 / 450) < 1e-4,
     `edge note was not moved inward: ${edge.center_nx}, ${edge.center_ny}`)
   assert(readFileSync(source).equals(original) && !existsSync(output))
 

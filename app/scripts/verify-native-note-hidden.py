@@ -157,7 +157,7 @@ def check_saved(source, output, source_hash):
     assert found['content_same'] == [True, True], found
     assert found['rotate'] == 90 and found['crop'] == [10, 20, 410, 620], found
     assert all(abs(a - b) < 2.5 for a, b in zip(found['center'], EXPECTED_CENTER)), found['center']
-    assert all(abs(size - 20) < 0.01 for size in found['size']), found['size']
+    assert all(abs(size - 24) < 0.01 for size in found['size']), found['size']
     # The same reader that backs binder_comments lists the original rows and the new note.
     assert sorted(map(tuple, found['rows'])) == sorted([
         ('Text', 'Pat', 'Existing note'), ('Highlight', 'Zoe', 'Existing highlight'),

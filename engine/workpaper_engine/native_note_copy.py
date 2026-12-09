@@ -14,7 +14,8 @@ candidate from the same pinned source bytes; `apply` then publishes it to a new
 file. Coordinates are normalized to the page as displayed: x right, y DOWN, 0..1,
 after the page's own /Rotate and CropBox, plus an optional extra clockwise
 `binder_rotate` that a binder page instance adds on top. The selected point is
-the center of the 20 pt note; a note that would overhang the page is moved
+the center of the 24 pt note (the size native PDFKit reports, so its center and the
+stored center agree); a note that would overhang the page is moved
 inward (reported as `clamped`), never cut off.
 """
 from __future__ import annotations
@@ -23,6 +24,7 @@ from base64 import b64encode
 from collections import Counter
 from hashlib import sha256
 from io import BytesIO
+import itertools
 import json
 import math
 import re
@@ -57,6 +59,9 @@ UNSAFE_ACTIONS = {"/JavaScript", "/Launch", "/SubmitForm", "/ImportData", "/Rend
                   "/Sound", "/SetOCGState"}
 UNSAFE_KEYS = ("/JS", "/JavaScript", "/ByteRange", "/EF", "/AA", "/OC", "/XFA", "/SigFlags")
 UNSAFE_TYPES = {"/Sig", "/DocTimeStamp", "/EmbeddedFile", "/Filespec", "/OCG", "/OCMD"}
+# Eligibility scan bounds: direct-container nesting depth and total children examined.
+MAX_SCAN_DEPTH = 64
+MAX_SCAN_WORK = 5_000_000
 
 
 class NoteRefusal(ValueError):
@@ -106,13 +111,47 @@ def _eligible(pdf):
         _unsupported("Signed, layered or private PDFs cannot receive a note copy.")
     if len({page.obj.objgen for page in pdf.pages}) != len(pdf.pages):
         _unsupported("The PDF reuses a page object and cannot be changed reliably.")
-    for obj in pdf.objects:
-        if not isinstance(obj, (pikepdf.Dictionary, pikepdf.Stream)):
+    _scan_unsafe(pdf)
+
+
+def _is_unsafe(obj):
+    return (any(key in obj for key in UNSAFE_KEYS) or _name(obj.get("/Type")) in UNSAFE_TYPES or
+            _name(obj.get("/S")) in UNSAFE_ACTIONS or _name(obj.get("/FT")) == "/Sig" or
+            _name(obj.get("/Subtype")) in UNSAFE_ANNOTATIONS)
+
+
+def _scan_unsafe(pdf):
+    """Inspect the trailer and every indirect object, plus every direct dictionary and array nested in them.
+
+    Direct containers (an action under /OpenAction or /A, an /AcroForm with /SigFlags) are reached from
+    dictionaries, stream dictionaries and arrays alike. Indirect children are not followed from their
+    referrers: each is scanned once, as its own top-level entry, so repeats and reference cycles cost
+    nothing. Work is bounded; a stream's data is never read or decoded.
+    """
+    containers = (pikepdf.Dictionary, pikepdf.Stream, pikepdf.Array)
+    seen = set()
+    work = 0
+    tops = itertools.chain([pdf.trailer], pdf.objects)
+    for top in tops:
+        if not isinstance(top, containers):
             continue
-        if (any(key in obj for key in UNSAFE_KEYS) or _name(obj.get("/Type")) in UNSAFE_TYPES or
-                _name(obj.get("/S")) in UNSAFE_ACTIONS or _name(obj.get("/FT")) == "/Sig" or
-                _name(obj.get("/Subtype")) in UNSAFE_ANNOTATIONS):
-            _unsupported("The PDF contains signatures, scripts, attachments, media or hidden layers.")
+        if top.objgen != (0, 0):
+            if top.objgen in seen:
+                continue
+            seen.add(top.objgen)
+        stack = [(top, 0)]
+        while stack:
+            obj, depth = stack.pop()
+            if depth > MAX_SCAN_DEPTH:
+                _unsupported("The PDF nests its objects too deeply to inspect.")
+            if not isinstance(obj, pikepdf.Array) and _is_unsafe(obj):
+                _unsupported("The PDF contains signatures, scripts, attachments, media or hidden layers.")
+            for child in (obj if isinstance(obj, pikepdf.Array) else obj.values()):
+                work += 1
+                if work > MAX_SCAN_WORK:
+                    _unsupported("The PDF is too large to inspect for notes.")
+                if isinstance(child, containers) and child.objgen == (0, 0):
+                    stack.append((child, depth + 1))
 
 
 def _content_digests(page_obj):
