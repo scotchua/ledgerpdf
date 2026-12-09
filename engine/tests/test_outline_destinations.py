@@ -262,7 +262,10 @@ def test_small_decimal_operands_survive_probe_save_reopen_and_export(tmp_path):
             node = pdf.Root.Outlines.get("/First")
             while node is not None:
                 if str(node.Title) == title:
-                    return [value.unparse() for value in list(node.Dest)[2:]]
+                    # Indexing yields Decimal; the whole array keeps exact literals.
+                    text = node.Dest.unparse()
+                    tail = text.split(b"/XYZ", 1)[1]
+                    return tail.split(b"]", 1)[0].split()
                 node = node.get("/Next")
         raise AssertionError(title)
 
