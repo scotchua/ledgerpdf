@@ -36,7 +36,10 @@ const originalWordFields = {
     minLength: z.number().int().min(1).max(32),
     maxLength: z.number().int().min(1).max(32)
   }).optional(),
-  lengthChanged: z.literal(true).optional()
+  lengthChanged: z.literal(true).optional(),
+  // Initial capital: on a target of a fit-qualified line, the one proven capital the final word's first letter
+  // may become; never on a preview or saved result.
+  initialCapital: z.string().regex(/^[A-Z]$/).optional()
 }
 export const ORIGINAL_DIGIT_NOTICE =
   'Original-font option: replace only this run’s final digit with a different digit the font already encodes at the same width. The replacement text is the whole run with just that digit changed. Remove, other characters and font substitution are unavailable for it.'
@@ -46,13 +49,17 @@ export const ORIGINAL_WORD_FIT_NOTICE =
   'Original-font option with a width change: this line has a right neighbor with measured clear space, so the final lowercase word may also use embedded letters of a different width. The word and the rest of this run after the first changed letter then move by the font’s own advances. The preview re-measures the space to the neighbor and the page edge and refuses if it is too small or anything else lies in the way. The replacement text is the whole run with just that word changed. Remove, other characters and font substitution are unavailable for it.'
 export const ORIGINAL_WORD_LENGTH_NOTICE =
   'Original-font option with a length change: this line has a right neighbor with measured clear space and its final lowercase word ends the run, so the word may also be respelled with a different number of letters, using embedded letters only (at least one letter, and none of the old word has to survive). The spacing before the word and the text before it stay exactly as they are. The preview re-measures the space to the neighbor and the page edge, and the saved page must show the new word at the font’s own advances; it refuses if anything is too close or in the way. The replacement text is the whole run with just that word changed. Remove, other characters and font substitution are unavailable for it.'
+export const ORIGINAL_WORD_CAPITAL_NOTICE =
+  'The first letter of the final word may also become the capital the font already embeds (only that letter, nothing else in the word). Preview checks the edited word for clearance from neighboring content and the page edge.'
 function digitNotice(details: {
-  originalFontDigit?: true, originalFontWord?: true, fitQualified?: true, lengthChange?: unknown, lengthChanged?: true
+  originalFontDigit?: true, originalFontWord?: true, fitQualified?: true, lengthChange?: unknown, lengthChanged?: true,
+  initialCapital?: string
 }): { originalFontNotice?: string } {
   if (details.originalFontDigit) return { originalFontNotice: ORIGINAL_DIGIT_NOTICE }
   if (!details.originalFontWord) return {}
-  if (details.lengthChange !== undefined || details.lengthChanged) return { originalFontNotice: ORIGINAL_WORD_LENGTH_NOTICE }
-  return { originalFontNotice: details.fitQualified ? ORIGINAL_WORD_FIT_NOTICE : ORIGINAL_WORD_NOTICE }
+  const base = details.lengthChange !== undefined || details.lengthChanged ? ORIGINAL_WORD_LENGTH_NOTICE
+    : details.fitQualified ? ORIGINAL_WORD_FIT_NOTICE : ORIGINAL_WORD_NOTICE
+  return { originalFontNotice: details.initialCapital !== undefined ? `${base} ${ORIGINAL_WORD_CAPITAL_NOTICE}` : base }
 }
 function fontNotice(font?: (typeof REPLACEMENT_FONTS)[number]): { appearanceNotice?: string } {
   return font ? { appearanceNotice: `This edit uses ${font} in place of the original embedded font. Letter shapes, weight and spacing may change.` } : {}

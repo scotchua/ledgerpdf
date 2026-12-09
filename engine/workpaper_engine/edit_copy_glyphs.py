@@ -435,13 +435,18 @@ def verified_digit_codes(program: bytes, digit_codes: dict[int, str], first: int
 # separate path from the digit proof above: the digit reference and its cache are untouched.
 LETTERS = "abcdefghijklmnopqrstuvwxyz"
 MIN_REFERENCE_LETTERS = 20
+# Capitals are proven the same way, from their own table, only for capitalizing the initial letter of
+# the final word. They never enter `letters`, so no lowercase path can ever see or offer one.
+CAPITALS = LETTERS.upper()
 
 
 class _LetterReference:
-    __slots__ = ("path", "upem", "letters", "digest")
+    __slots__ = ("path", "upem", "letters", "digest", "capitals")
 
-    def __init__(self, path: str, upem: int, letters: dict[str, tuple[bytes, int]], digest: bytes) -> None:
+    def __init__(self, path: str, upem: int, letters: dict[str, tuple[bytes, int]], digest: bytes,
+                 capitals: dict[str, tuple[bytes, int]] | None = None) -> None:
         self.path, self.upem, self.letters, self.digest = path, upem, letters, digest
+        self.capitals = capitals or {}
 
 
 _LETTER_REFERENCES: dict[str, tuple[tuple[int, int], _LetterReference | None]] = {}
@@ -485,21 +490,32 @@ def _load_letter_reference(path: Path) -> _LetterReference | None:
         maps = [table for table in (unicode_map, mac_map) if table is not None]
         if not maps:
             return None
-        letters: dict[str, tuple[bytes, int]] = {}
-        for letter in LETTERS:
-            resolved = {_lookup(content, start, available, ord(letter)) for start, available in maps}
-            if len(resolved) != 1:
-                continue
-            glyph = next(iter(resolved))
-            outline = face.outline(glyph) if glyph else None
-            advance = face.advance(glyph) if glyph else None
-            if outline is None or not advance:
-                continue
-            letters[letter] = outline, advance
+
+        def resolve(alphabet: str) -> dict[str, tuple[bytes, int]]:
+            found: dict[str, tuple[bytes, int]] = {}
+            for letter in alphabet:
+                resolved = {_lookup(content, start, available, ord(letter)) for start, available in maps}
+                if len(resolved) != 1:
+                    continue
+                glyph = next(iter(resolved))
+                outline = face.outline(glyph) if glyph else None
+                advance = face.advance(glyph) if glyph else None
+                if outline is None or not advance:
+                    continue
+                found[letter] = outline, advance
+            return found
+
+        letters = resolve(LETTERS)
         if (len(letters) < MIN_REFERENCE_LETTERS or
                 len({outline for outline, _ in letters.values()}) != len(letters)):
             return None
-        return _LetterReference(str(path), face.upem, letters, sha256(content).digest())
+        # Capitals are optional evidence: a reference whose capitals are incomplete or not all distinct
+        # simply proves none, and its lowercase proof is unaffected.
+        capitals = resolve(CAPITALS)
+        if (len(capitals) < MIN_REFERENCE_LETTERS or
+                len({outline for outline, _ in capitals.values()}) != len(capitals)):
+            capitals = {}
+        return _LetterReference(str(path), face.upem, letters, sha256(content).digest(), capitals)
     except (struct.error, ValueError, IndexError, OverflowError):
         return None
 
@@ -523,14 +539,15 @@ def letter_references() -> list[_LetterReference]:
 
 
 def _verified_letters(program: bytes, available: list[_LetterReference], letter_codes: dict[int, str],
-                      first: int, widths: list[float]) -> dict[int, int]:
+                      first: int, widths: list[float], capitals: bool = False) -> dict[int, int]:
     face = _face(program)
     cmap = _source_cmap(face) if face is not None else None
     if not available or face is None or cmap is None:
         return {}
+    alphabet = CAPITALS if capitals else LETTERS
     local: dict[int, tuple[str, bytes, int]] = {}
     for code, letter in letter_codes.items():
-        if letter not in LETTERS or not 0 <= code <= 255 or not 0 <= code - first < len(widths):
+        if letter not in alphabet or not 0 <= code <= 255 or not 0 <= code - first < len(widths):
             continue
         glyph = _lookup(program, cmap[0], cmap[1], code)
         outline = face.outline(glyph) if glyph else None
@@ -543,8 +560,9 @@ def _verified_letters(program: bytes, available: list[_LetterReference], letter_
         if reference.upem != face.upem:
             continue
         # One reference must vouch for every code it is credited with.
+        table = reference.capitals if capitals else reference.letters
         matched = {code: advance for code, (letter, outline, advance) in local.items()
-                   if reference.letters.get(letter) == (outline, advance)}
+                   if table.get(letter) == (outline, advance)}
         if len(matched) > len(best):
             best = matched
     return best
@@ -594,18 +612,38 @@ def verified_letter_codes(program: bytes, letter_codes: dict[int, str], first: i
     cmap, an empty or composite glyph, a different outline or advance, or a /Widths entry
     that disagrees beyond rounding) is left out.
     """
-    if not letter_codes or not MIN_FONT_BYTES <= len(program) <= MAX_FONT_BYTES:
+    return _prove(program, letter_codes, first, widths, False)
+
+
+def verified_capital_codes(program: bytes, capital_codes: dict[int, str], first: int,
+                           widths: list[float]) -> dict[int, int]:
+    """Code to hmtx advance for each code whose glyph is exactly its labeled capital letter.
+
+    The same proof as verified_letter_codes, against the reference's own capital table: the code is
+    resolved through the subset's validated cmap, and its glyph data, unitsPerEm and advance must equal
+    the capital found from its ASCII value in a trusted local LiberationSans reference, with a
+    /Widths entry that agrees beyond rounding. A reference whose capitals are incomplete or not all
+    distinct proves none. Lowercase codes passed here are never verified.
+    """
+    return _prove(program, capital_codes, first, widths, True)
+
+
+def _prove(program: bytes, codes: dict[int, str], first: int, widths: list[float],
+           capitals: bool) -> dict[int, int]:
+    if not codes or not MIN_FONT_BYTES <= len(program) <= MAX_FONT_BYTES:
         return {}
     available = letter_references()
     if not available:
         return {}
-    key = (sha256(program).digest(), tuple(sorted(letter_codes.items())), first, tuple(widths),
+    key = (sha256(program).digest(), tuple(sorted(codes.items())), first, tuple(widths),
            tuple(reference.digest for reference in available))
+    if capitals:
+        key = ("capitals", *key)
     cached = _VERIFIED_LETTERS.get(key)
     if cached is not None:
         return dict(cached)
     try:
-        result = _verified_letters(program, available, letter_codes, first, widths)
+        result = _verified_letters(program, available, codes, first, widths, capitals)
     except (struct.error, ValueError, IndexError, OverflowError):
         result = {}
     _remember(_VERIFIED_LETTERS, key, result)
