@@ -1402,6 +1402,30 @@ The corresponding agent tools are `crop_page_info`, `crop_page_preview` and
 `crop_page_apply`. They return physical dimensions, native page boxes and the
 chosen margins. The agent's preview contains no page image.
 
+Choose **Add note…** in the **Comments** panel to put an ordinary sticky note
+on a separate copy of the page you are viewing. Enter the full author name and
+the note text, click the rendered page where the note should sit (the click is
+the note center, and a note near an edge is moved inward), check the preview,
+and save to a new file. Page rotation, an offset CropBox and a binder rotation
+are applied for you. Cancel, or a destination that already exists, leaves
+every file unchanged. The original PDF and the open binder are never edited.
+The copy shows the note in any PDF reader. It is not a LedgerPDF review mark,
+so it carries no private binder data, and `binder_comments` lists it once the
+copy is added to a binder. Prior annotations and page content are kept.
+
+The corresponding agent tools are `native_note_info`, `native_note_preview` and
+`native_note_apply`. They take the source SHA-256, a 1-based physical page, the
+note center as normalized displayed coordinates (`nx` left to right, `ny` top
+to bottom), an author of 1 to 120 characters and note text of 1 to 2,000
+characters. Apply also needs the preview ID and a new `output` path, and it is
+unavailable during live access. An agent's author is always shown with
+"(AI)". Their results contain no page image. Documents with scripts,
+signatures, layers or attachments are refused.
+
+Check it with `npm run verify:native-note` (public MCP), `pytest
+tests/test_native_note_copy.py` in `engine/` (engine), and, on a machine that
+allows a hidden desktop, `scripts/verify-native-note-hidden.py` (real window).
+
 **Redact a PDF copy** is available in the desktop and touch tools. Choose a
 saved PDF and physical page, then drag across the page or enter the four
 edges as percentages from its top left. Inspect the black rectangle in

@@ -7,6 +7,8 @@ import type { StampLibrary } from '../shared/stamp-library'
 import type { GraphicAsset } from '../shared/graphic-stamps'
 import type { BinderFindBatchRequest, BinderFindBatchResult } from '../shared/binder-find'
 import type { BinderCommentsRequest, BinderCommentsResult } from '../shared/source-comments'
+import type { NativeNoteDraft, NativeNoteOpenRequest, NativeNotePreview, NativeNoteSaved,
+  NativeNoteSelection } from '../shared/native-note'
 import type { EditFontStrategy, EditCopyTargets, EditCopyEdit, EditCopyPreview, EditCopySaved, EditCopyContinued,
   EditCopyOriginalRequest, EditCopyOriginalSelection, EditCopyRecordedOrigin, ImageCopyEdit, ImageCopyPreview,
   ImageCopyReplacement, ImageCopyTargets } from '../shared/edit-copy'
@@ -89,6 +91,15 @@ const api = {
   /** Read-only native PDF comments of sources the person opened, one bounded page of rows. */
   listBinderComments: (request: BinderCommentsRequest): Promise<BinderCommentsResult> =>
     ipcRenderer.invoke('binder:comments', request),
+
+  /** An ordinary native sticky note in a separate copy of the page being viewed; main re-verifies the source. */
+  nativeNoteOpen: (request: NativeNoteOpenRequest): Promise<NativeNoteSelection> =>
+    ipcRenderer.invoke('nativeNote:open', request),
+  nativeNotePreview: (noteId: string, draft: NativeNoteDraft): Promise<NativeNotePreview> =>
+    ipcRenderer.invoke('nativeNote:preview', noteId, draft),
+  nativeNoteSave: (noteId: string, draft: NativeNoteDraft, previewId: string): Promise<NativeNoteSaved | null> =>
+    ipcRenderer.invoke('nativeNote:save', noteId, draft, previewId),
+  nativeNoteClose: (noteId: string): Promise<void> => ipcRenderer.invoke('nativeNote:close', noteId),
 
   editCopyOpen: (): Promise<{ sourceId: string; name: string } | null> =>
     ipcRenderer.invoke('editCopy:open'),

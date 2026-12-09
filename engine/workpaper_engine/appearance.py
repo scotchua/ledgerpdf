@@ -545,6 +545,44 @@ def make_mark(
     return annot
 
 
+#: Displayed side of a native sticky note, in points. Same as `binder_add_note`.
+NATIVE_NOTE_SIZE = 20.0
+
+
+def make_native_note(
+    pdf: pikepdf.Pdf,
+    geom: PageGeom,
+    spec: dict,
+    nm: str,
+) -> pikepdf.Object:
+    """An ordinary visible /Text sticky note, centered at visual (nx, ny).
+
+    Same appearance, rotation compensation and placement geometry as a workpaper
+    note (`make_mark` kind "note"), but a plain PDF comment: no /WPT_Kind, no
+    /WPT_Data and no other private binder payload, so any reader, and
+    `source_comments`, treat it as a note somebody typed. `spec` carries
+    {nx, ny, author, contents, by?, size?}; an agent's visible author is
+    qualified through the same `_display_author` the workpaper marks use.
+    """
+    size = float(spec.get("size", NATIVE_NOTE_SIZE))
+    agent = spec.get("by") == "agent"
+    form = note_appearance(pdf, geom.rotate, size, agent=agent)
+    rect = visual_rect_to_user_rect(geom, float(spec["nx"]), float(spec["ny"]), size, size)
+    annot = Dictionary(
+        Type=Name.Annot,
+        Subtype=Name.Text,
+        Rect=Array(list(rect)),
+        AP=Dictionary(N=form),
+        NM=String(nm),
+        T=String(_display_author(spec)),
+        Contents=String(str(spec["contents"])),
+        F=4,  # Print flag, like every other mark this engine writes
+    )
+    annot[Name("/Name")] = Name("/Comment")
+    annot[Name("/Open")] = False
+    return pdf.make_indirect(annot)
+
+
 def graphic_image(pdf: pikepdf.Pdf, pixels: Image.Image) -> pikepdf.Stream:
     """One reusable RGB image resource, with a shared alpha mask if needed."""
     if pixels.mode != "RGBA":

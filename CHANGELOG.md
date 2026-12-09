@@ -7,6 +7,18 @@ Versioning once a stable compatibility promise is published.
 
 ### Added
 
+- Added an ordinary native sticky note written to a separate copy of a PDF.
+  **Add note…** in the desktop **Comments** panel opens a native-dialog
+  workspace for the current physical page: enter the author and text, click the
+  rendered page to place the note center (rotation, offset CropBox and binder
+  rotation are projected, edges are clamped), preview, and save to a new file.
+  The public `native_note_info`, `native_note_preview` and `native_note_apply`
+  MCP tools bind the source SHA-256, page, coordinates, author, text and preview
+  ID, mark agent authors with "(AI)", refuse changed sources, existing
+  destinations and unsafe documents, and publish exclusively. The note is a
+  plain /Text annotation with no private binder payload that `binder_comments`
+  lists; earlier annotations, page content, the source and the binder are
+  unchanged.
 - Added read-only review of native PDF sticky notes and highlights. A
   **Comments** panel in the desktop sidebar and the public `binder_comments`
   MCP tool share one source-based listing (kind, author, contents, source and

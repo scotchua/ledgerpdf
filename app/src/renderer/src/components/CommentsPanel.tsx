@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { displayCommentText } from '../../../shared/source-comments'
 import { formatBinderPageLabel, sourceOf, type Session } from '../session'
+import type { NativeNotePage } from '../native-note-page'
 import {
   commentsErrorText, useBinderComments,
   type BinderComment, type CommentKind, type CommentsPlan
@@ -14,7 +15,7 @@ const KIND_NAME: Record<CommentKind, string> = { Text: 'Note', Highlight: 'Highl
  * draws a temporary location indicator. It never edits a source, a LedgerPDF
  * review mark, the undo history or the saved binder.
  */
-export function CommentsPanel({ session, plan, currentId, activeId, onReveal, onClear }: {
+export function CommentsPanel({ session, plan, currentId, activeId, onReveal, onClear, onAddNote, notePage }: {
   session: Session
   plan: CommentsPlan
   /** The page the viewer is on. A late source check never overrides a newer move to another page. */
@@ -23,6 +24,10 @@ export function CommentsPanel({ session, plan, currentId, activeId, onReveal, on
   activeId: string | null
   onReveal: (comment: BinderComment) => void
   onClear: () => void
+  /** Opens the separate-copy sticky note workflow for the page being viewed. */
+  onAddNote?: () => void
+  /** What the current page offers that workflow; its reason is shown when unavailable. */
+  notePage?: NativeNotePage | null
 }): React.JSX.Element {
   const [open, setOpen] = useState(false)
   const [kind, setKind] = useState<CommentKind | ''>('')
@@ -86,7 +91,14 @@ export function CommentsPanel({ session, plan, currentId, activeId, onReveal, on
       </button>
       {open && !unavailable && <button type="button" className="comments-reload" onClick={reload}
         aria-label="Reload PDF comments">Reload</button>}
+      {onAddNote && <button type="button" className="comments-add-note" onClick={onAddNote}
+        disabled={!notePage?.available}
+        aria-label="Add a sticky note to a copy of the current page"
+        title={notePage?.available ? 'Add an ordinary PDF sticky note to a new copy of this page’s PDF'
+          : notePage ? notePage.reason : 'Select a page first'}>Add note…</button>}
     </div>
+    {onAddNote && notePage && !notePage.available && open &&
+      <p className="comments-note-reason" role="status">Sticky note copy unavailable: {notePage.reason}</p>}
     {open && <div id={bodyId} className="comments-body"
       onKeyDown={(event) => {
         if (event.key === 'Escape') { event.stopPropagation(); clear.current(); return }

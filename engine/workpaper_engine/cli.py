@@ -91,6 +91,9 @@ def handle(command: dict) -> dict:
     if cmd in ("crop_page_info", "crop_page_preview", "crop_page_apply"):
         from .crop_page import crop_page
         return {"ok": True, "result": crop_page(command, cmd.removeprefix("crop_page_"))}
+    if cmd in ("native_note_info", "native_note_preview", "native_note_apply"):
+        from .native_note_copy import native_note
+        return {"ok": True, "result": native_note(command, cmd.removeprefix("native_note_"))}
     if cmd in ("extract_preview", "extract_apply"):
         from .extract_pages import extract_selection
         return {"ok": True, "result": extract_selection(command, apply=cmd == "extract_apply")}
@@ -244,6 +247,15 @@ def main() -> int:
             result = {"ok": False,
                       "error": str(exc) if isinstance(exc, (CommentsRefusal, CommentsSourceChanged))
                       else REFUSED}
+        elif isinstance(command, dict) and command.get("cmd") in {
+            "native_note_info", "native_note_preview", "native_note_apply"
+        }:
+            # Client text and paths never leave in an error: only the fixed,
+            # path-free NOTE_* refusal text does.
+            from .native_note_copy import NoteRefusal
+            result = {"ok": False,
+                      "error": str(exc) if isinstance(exc, NoteRefusal)
+                      else "NOTE_OPERATION_REFUSED: The PDF note copy could not be prepared."}
         elif isinstance(command, dict) and command.get("cmd") == "recipient_page_preview":
             # Source paths and parser diagnostics can contain client text. The
             # preview operation reports only its fixed refusal messages, never

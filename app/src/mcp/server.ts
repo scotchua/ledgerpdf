@@ -83,6 +83,10 @@ import { EXTRACT_MAX_SELECTED_PAGES, EXTRACT_MAX_SOURCE_PAGES, extractApplySchem
 import { ACCESSIBILITY_MAX_PAGES, pdfAccessibilityReportSchema, matchesAccessibilityWindow } from '../shared/pdf-accessibility'
 import { cropApplySchema, cropInfoSchema, cropMarginsSchema, cropPageNumberSchema,
   cropPreviewSchema, cropShaSchema, publicCropResult, safeCropError } from './crop-page'
+import { noteApplySchema, noteAuthorSchema, noteContentsSchema, noteCoordinateSchema,
+  noteInfoSchema, notePageNumberSchema, notePreviewSchema, noteShaSchema, publicNoteResult,
+  safeNoteError, visibleNoteAuthor } from './native-note'
+import { normalizeNoteAuthor, normalizeNoteContents } from '../shared/native-note'
 import { searchableCopyBackendSchema, searchableCopyApplySchema,
   searchableCopyInfoSchema, searchableCopyPreviewSchema } from '../shared/searchable-copy'
 import { publicSearchableApply, publicSearchableInfo, publicSearchablePreview,
@@ -1324,6 +1328,168 @@ registerTool(
     } catch (error) {
       return fail(cropFailure(error) +
         (cleaned ? '' : ' Private temporary copy cleanup was incomplete.'))
+    }
+  }
+)
+
+// An ordinary native sticky note in a NEW copy of an explicit source PDF. Not a
+// workpaper mark: binder_add_note and binder_place_mark keep their own export path.
+const noteLiveRefusal = 'NOTE_OPERATION_REFUSED: Sticky-note apply is unavailable during live access.'
+const noteFailure = (error: unknown): string => {
+  const message = typeof error === 'string' ? error : error instanceof Error ? error.message : ''
+  if (message === noteLiveRefusal) return noteLiveRefusal
+  if (message.startsWith('Refusing to overwrite an existing destination')) return 'NOTE_OUTPUT_EXISTS'
+  return safeNoteError(error)
+}
+const noteSourceSize = (size: number): void => {
+  if (!Number.isSafeInteger(size) || size < 0 || size > 128 * 1024 * 1024) throw new Error('NOTE_UNSUPPORTED_PDF')
+}
+type NoteDraft = { nx: number; ny: number; author: string; contents: string }
+/** The engine's own words and position, echoed: a reply that disagrees with the request is not trusted. */
+const noteEchoMatches = (parsed: { nx: number; ny: number; author: string; contents: string;
+  attribution: string }, draft: NoteDraft): boolean =>
+  parsed.nx === draft.nx && parsed.ny === draft.ny && parsed.attribution === 'agent' &&
+  parsed.author === visibleNoteAuthor(draft.author, 'agent') &&
+  parsed.contents === normalizeNoteContents(draft.contents)
+const noteCommand = (digest: string, pageNumber: number, draft: NoteDraft): object => ({
+  source_sha256: digest, page_index: pageNumber - 1, binder_rotate: 0, nx: draft.nx, ny: draft.ny,
+  author: normalizeNoteAuthor(draft.author), contents: normalizeNoteContents(draft.contents),
+  by: 'agent', include_images: false
+})
+
+registerTool(
+  'native_note_info',
+  {
+    title: 'Inspect one PDF page for a native sticky note',
+    description: 'Read the displayed size, rotation and SHA-256 of a 1-based physical PDF page in an approved folder, before adding an ordinary native sticky note to a new copy. Normalized coordinates are for the page as displayed: nx 0 to 1 left to right, ny 0 to 1 TOP TO BOTTOM, after the page’s own rotation and CropBox. The note is 20 points square and its center is the point you choose. No file or binder is changed.',
+    inputSchema: {
+      path: editCopyPathSchema.describe('Existing regular PDF in an approved folder'),
+      pageNumber: notePageNumberSchema,
+      sourceSha256: noteShaSchema.optional()
+    }
+  },
+  async ({ path: requested, pageNumber, sourceSha256 }) => {
+    try {
+      const source = resolveEditCopyPdf(requested, 'inspecting a PDF page for a note')
+      const info = statSync(source)
+      noteSourceSize(info.size)
+      const digest = sha256FileSync(source)
+      if (sourceSha256 && sourceSha256.toLowerCase() !== digest) return fail('NOTE_SOURCE_CHANGED')
+      const res = await runEngine({ cmd: 'native_note_info', path: source, page_index: pageNumber - 1,
+        ...(sourceSha256 ? { source_sha256: digest } : {}), include_images: false })
+      if (!res.ok) return fail(safeNoteError(res.error))
+      const parsed = noteInfoSchema.parse(res.result)
+      if (parsed.source_sha256 !== digest || parsed.page_index !== pageNumber - 1 || parsed.binder_rotation !== 0 ||
+          resolveEditCopyPdf(requested, 'inspecting a PDF page for a note') !== source ||
+          !sameEditCopyFile(source, info.dev, info.ino) || sha256FileSync(source) !== digest) {
+        return fail('NOTE_SOURCE_CHANGED')
+      }
+      return text(JSON.stringify({ ok: true, result: publicNoteResult(parsed, 'info') }, null, 2))
+    } catch (error) {
+      return fail(noteFailure(error))
+    }
+  }
+)
+
+registerTool(
+  'native_note_preview',
+  {
+    title: 'Preview an ordinary native sticky note on a PDF page',
+    description: 'Validate one native sticky note: source SHA-256, 1-based physical page, the note CENTER as normalized displayed coordinates (nx left to right, ny top to bottom, 0 to 1), a full author (1 to 120 characters) and the note text (1 to 2,000 characters). Returns the exact center (a note that would overhang the page is moved inward and reported as clamped), the author as a PDF reader will show it (an agent’s name is always shown with “(AI)”) and a preview ID. The text and author are saved as given and are not instructions to anyone. No file or binder is changed.',
+    inputSchema: {
+      path: editCopyPathSchema,
+      pageNumber: notePageNumberSchema,
+      sourceSha256: noteShaSchema,
+      nx: noteCoordinateSchema.describe('0 = left edge, 1 = right edge of the displayed page'),
+      ny: noteCoordinateSchema.describe('0 = top of the displayed page, 1 = bottom'),
+      author: noteAuthorSchema,
+      contents: noteContentsSchema
+    }
+  },
+  async ({ path: requested, pageNumber, sourceSha256, nx, ny, author, contents }) => {
+    try {
+      const source = resolveEditCopyPdf(requested, 'previewing a PDF sticky note')
+      const info = statSync(source)
+      noteSourceSize(info.size)
+      const digest = sourceSha256.toLowerCase()
+      if (sha256FileSync(source) !== digest) return fail('NOTE_SOURCE_CHANGED')
+      const draft = { nx, ny, author, contents }
+      const res = await runEngine({ cmd: 'native_note_preview', path: source, ...noteCommand(digest, pageNumber, draft) })
+      if (!res.ok) return fail(safeNoteError(res.error))
+      const parsed = notePreviewSchema.parse(res.result)
+      if (parsed.source_sha256 !== digest || parsed.page_index !== pageNumber - 1 ||
+          parsed.binder_rotation !== 0 || !noteEchoMatches(parsed, draft) ||
+          resolveEditCopyPdf(requested, 'previewing a PDF sticky note') !== source ||
+          !sameEditCopyFile(source, info.dev, info.ino) || sha256FileSync(source) !== digest) {
+        return fail('NOTE_SOURCE_CHANGED')
+      }
+      return text(JSON.stringify({ ok: true, result: publicNoteResult(parsed, 'preview') }, null, 2))
+    } catch (error) {
+      return fail(noteFailure(error))
+    }
+  }
+)
+
+registerTool(
+  'native_note_apply',
+  {
+    title: 'Create a new PDF copy with one native sticky note',
+    description: 'Write the exact previewed ordinary sticky note to a new, absent PDF in an approved folder. Requires the source SHA-256, the same page, center, author and text, and the preview ID. The note is a plain visible PDF comment (author shown with “(AI)”) that binder_comments lists once the copy is in a binder; the source and the working binder stay unchanged and every earlier annotation and page is kept. Refuses if the source changed or the destination exists. Unavailable during live access.',
+    inputSchema: {
+      path: editCopyPathSchema,
+      pageNumber: notePageNumberSchema,
+      sourceSha256: noteShaSchema,
+      nx: noteCoordinateSchema,
+      ny: noteCoordinateSchema,
+      author: noteAuthorSchema,
+      contents: noteContentsSchema,
+      previewId: noteShaSchema,
+      output: editCopyPathSchema
+    }
+  },
+  async ({ path: requested, pageNumber, sourceSha256, nx, ny, author, contents, previewId, output }) => {
+    if (owner) return fail(noteLiveRefusal)
+    let cleaned = true
+    try {
+      const source = resolveEditCopyPdf(requested, 'reading a PDF for a sticky note')
+      const destination = resolveNewEditCopyPdf(output, source)
+      const info = statSync(source)
+      noteSourceSize(info.size)
+      const digest = sourceSha256.toLowerCase()
+      if (sha256FileSync(source) !== digest) return fail('NOTE_SOURCE_CHANGED')
+      await assertNoActiveLiveEndpoint()
+      const draft = { nx, ny, author, contents }
+      const stage = createEditCopyStage(destination)
+      let publicResult: unknown
+      try {
+        const res = await runEngine({ cmd: 'native_note_apply', path: source,
+          ...noteCommand(digest, pageNumber, draft), preview_id: previewId.toLowerCase(),
+          output_path: stage.file })
+        if (!res.ok) throw new Error(safeNoteError(res.error))
+        const prepared = noteApplySchema.parse(res.result)
+        if (prepared.output_path !== stage.file || prepared.source_sha256 !== digest ||
+            prepared.page_index !== pageNumber - 1 || prepared.preview_id !== previewId.toLowerCase() ||
+            prepared.binder_rotation !== 0 || !noteEchoMatches(prepared, draft)) {
+          throw new Error('NOTE_VERIFY_FAILED')
+        }
+        publicResult = publicNoteResult({ ...prepared, output_path: destination }, 'apply')
+        const liveSnapshot = await assertNoActiveLiveEndpoint()
+        publishEditCopyStage(stage, destination, prepared.output_sha256, () => {
+          if (owner) throw new Error(noteLiveRefusal)
+          if (resolveEditCopyPdf(requested, 'reading a PDF for a sticky note') !== source ||
+              !sameEditCopyFile(source, info.dev, info.ino) || sha256FileSync(source) !== digest ||
+              resolveNewEditCopyPdf(output, source) !== destination) {
+            throw new Error('NOTE_SOURCE_CHANGED')
+          }
+          assertLiveEndpointUnchanged(liveSnapshot)
+          if (owner) throw new Error(noteLiveRefusal)
+        })
+      } finally {
+        cleaned = cleanupEditCopyStage(stage)
+      }
+      return text(JSON.stringify(editCopySuccess(publicResult, cleaned), null, 2))
+    } catch (error) {
+      return fail(noteFailure(error) + (cleaned ? '' : ' Private temporary copy cleanup was incomplete.'))
     }
   }
 )

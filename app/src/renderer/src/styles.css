@@ -1832,7 +1832,8 @@ button.link {
   overflow: hidden;
 }
 .comments-row-origin { font-size: 10px; color: var(--muted); overflow-wrap: anywhere; }
-.comments-more, .comments-reload { min-height: 28px; }
+.comments-more, .comments-reload, .comments-add-note { min-height: 28px; }
+.comments-note-reason { margin: 4px var(--md) 0; font-size: 11px; color: var(--muted); line-height: 1.4; }
 
 .bm-repagination { border-top: 1px solid var(--border); padding: 8px; font-size: 11px; }
 .bm-repagination-toggle { width: 100%; text-align: left; }
@@ -4632,6 +4633,20 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   .searchable-copy-words button { grid-template-columns: minmax(0, 1fr) auto; }
   .searchable-copy-words button span:last-child { grid-column: 1 / -1; }
 }
+
+/* Native sticky note copy: author, text, and a page the person clicks to place the note center. */
+.note-copy-workspace { width: min(860px, 100%); }
+.note-copy-source, .note-copy-bounds, .note-copy-status { color: var(--muted); font-size: 13px; line-height: 1.4; }
+.note-copy-field { display: grid; gap: 5px; font-size: 13px; font-weight: 600; }
+.note-copy-field input, .note-copy-field textarea { width: 100%; box-sizing: border-box; padding: 8px; font: 16px var(--ui); }
+.note-copy-field textarea { resize: vertical; min-height: 84px; }
+.note-copy-field [aria-invalid='true'] { border-color: var(--warning); }
+.note-copy-stage-wrap { overflow: auto; max-height: 52dvh; border: 1px solid var(--border); border-radius: 6px; padding: 8px; background: #f4f6f7; }
+.note-copy-stage { position: relative; display: table; margin-inline: auto; cursor: crosshair; outline-offset: 3px; }
+.note-copy-stage img { display: block; width: auto; max-width: 100%; max-height: 46dvh; background: white;
+  border: 1px solid var(--border); user-select: none; -webkit-user-drag: none; }
+.note-copy-marker { position: absolute; transform: translate(-50%, -50%); box-sizing: border-box; min-width: 8px; min-height: 8px;
+  border: 2px dashed #b42318; background: rgb(255 211 67 / 0.35); pointer-events: none; }
 
 .grand-total-backdrop {
   position: fixed; inset: 0; z-index: 500; padding: 16px;
