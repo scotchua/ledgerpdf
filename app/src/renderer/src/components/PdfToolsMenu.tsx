@@ -144,6 +144,13 @@ export function PdfToolsMenu({
   const moveFocus = (e: React.KeyboardEvent): void => {
     const list = Array.from(panel.current?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? [])
     if (!list.length || !panel.current) return
+    // Keep binder shortcuts available while the menu owns typing and navigation.
+    if (!e.metaKey && !e.ctrlKey && !e.altKey) e.stopPropagation()
+    if (['ArrowLeft', 'ArrowRight', 'PageUp', 'PageDown'].includes(e.key)) {
+      e.stopPropagation()
+      e.preventDefault()
+      return
+    }
     const at = list.indexOf(document.activeElement as HTMLElement)
     let next: number | null = null
     if (e.key === 'ArrowDown') next = at < 0 ? 0 : (at + 1) % list.length
@@ -151,8 +158,8 @@ export function PdfToolsMenu({
     else if (e.key === 'Home') next = 0
     else if (e.key === 'End') next = list.length - 1
     if (next !== null) {
-      e.preventDefault()
       e.stopPropagation()
+      e.preventDefault()
       focusMenuItem(panel.current, list[next])
       return
     }

@@ -255,14 +255,16 @@ def check_short_menu_focus(page):
     def document_position():
         return page.locator('.sheet-scroll').evaluate("""el => [
           el.scrollTop, el.scrollLeft, window.scrollY, window.scrollX,
-          document.querySelector('.zoom-pct').textContent, window.visualViewport.scale
+          document.querySelector('.zoom-pct').textContent, window.visualViewport.scale,
+          document.querySelector('.pagenum').value
         ]""")
 
     trigger.focus()
     initial = document_position()
     last = len(PDF_TOOL_ITEMS) - 1
     for opening, start in [('ArrowUp', last), ('ArrowDown', 0)]:
-        steps = [(opening, start), ('End', last), ('Home', 0), ('ArrowUp', last)]
+        steps = [(opening, start), ('ArrowRight', start), ('ArrowLeft', start),
+                 ('PageDown', start), ('PageUp', start), ('End', last), ('Home', 0), ('ArrowUp', last)]
         steps += [('ArrowUp', i) for i in range(last - 1, -1, -1)]
         steps += [('ArrowDown', i) for i in range(1, last + 1)] + [('ArrowDown', 0)]
         for key, index in steps:
