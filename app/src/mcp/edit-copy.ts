@@ -50,7 +50,7 @@ export const ORIGINAL_WORD_FIT_NOTICE =
 export const ORIGINAL_WORD_LENGTH_NOTICE =
   'Original-font option with a length change: this line has a right neighbor with measured clear space and its final lowercase word ends the run, so the word may also be respelled with a different number of letters, using embedded letters only (at least one letter, and none of the old word has to survive). The spacing before the word and the text before it stay exactly as they are. The preview re-measures the space to the neighbor and the page edge, and the saved page must show the new word at the font’s own advances; it refuses if anything is too close or in the way. The replacement text is the whole run with just that word changed. Remove, other characters and font substitution are unavailable for it.'
 export const ORIGINAL_WORD_CAPITAL_NOTICE =
-  'The first letter of the final word may also become the capital the font already embeds (only that letter, nothing else in the word). The capital is wider, so the preview re-measures the space to the neighbor and the page edge and refuses if it is too small or anything else lies in the way.'
+  'The first letter of the final word may also become the capital the font already embeds (only that letter, nothing else in the word). Preview checks the edited word for clearance from neighboring content and the page edge.'
 function digitNotice(details: {
   originalFontDigit?: true, originalFontWord?: true, fitQualified?: true, lengthChange?: unknown, lengthChanged?: true,
   initialCapital?: string

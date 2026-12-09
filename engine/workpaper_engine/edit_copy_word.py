@@ -1302,7 +1302,7 @@ def _new_codes(detail: dict, before: str, replacement: str) -> tuple[dict[int, i
             continue
         if capital is not None:
             # _requested_capital proved this is the first letter, its own proven code and the one
-            # proven capital; a capital is always wider or narrower, so it takes the whole fit proof.
+            # proven capital. Check its fit even when both glyphs have the same advance.
             found[number] = detail["capitals"][capital][0]
             wider = True
             continue
