@@ -171,8 +171,9 @@ export function CommentsPanel({ session, plan, currentId, activeId, onReveal, on
             {onReply && <button type="button" className="comments-reply-button" data-reply-for={comment.id}
               disabled={!replyTarget?.page.available}
               aria-label={`Reply to ${KIND_NAME[comment.kind]} ${comment.ordinal} on page ${comment.binderPage}${author ? ` by ${author}` : ''}${contents ? `: ${contents}` : ''}`}
-              title={replyTarget?.page.available ? 'Add a plain-text reply to this exact comment in a new copy of its PDF'
-                : replyTarget ? replyTarget.page.reason : 'This comment’s page has no verified original PDF'}
+              title={!replyTarget ? 'This comment’s page has no verified original PDF'
+                : replyTarget.page.available ? 'Add a plain-text reply to this exact comment in a new copy of its PDF'
+                : replyTarget.page.reason}
               onClick={() => onReply(comment)}>Reply…</button>}
           </div>
         })}

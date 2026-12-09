@@ -102,6 +102,8 @@ with pikepdf.open(src) as a, pikepdf.open(out) as b:
 
 
 def open_panel(page):
+    # The document must really be open (page controls present) before the sidebar state is judged.
+    page.locator('.pagenum').wait_for(timeout=30000)
     toggle = page.locator('.comments-toggle')
     if not toggle.is_visible():
         page.get_by_role('button', name='Outline', exact=True).click()
