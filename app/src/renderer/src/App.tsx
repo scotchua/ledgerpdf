@@ -2584,14 +2584,19 @@ export default function App(): React.JSX.Element {
       // A fresh binder, not appended to whatever was open: "Open" replaces, and
       // the unsaved-changes guard at the top of this function already protected
       // anything the person had not saved.
-      const fresh = addSource(newSession(), probed.probe as ProbeWire)
+      const plainProbe = probed.probe as ProbeWire
+      const fresh = addSource(newSession(), plainProbe)
+      // Import caveats (for example bookmarks that could not be kept exactly)
+      // must not vanish just because the file was opened rather than added.
+      const caveats = [...(plainProbe.warnings ?? []), ...(plainProbe.sheet?.warnings ?? [])]
       await releasePrevious(null)
       adoptSession(
         fresh,
         null,
-        res.flattened
+        (res.flattened
           ? `Opened flattened copy as a new binder — its existing marks are permanent ink and cannot be clicked. New marks you add will be editable.`
-          : `Opened ${baseName(res.path)} — a new binder from this PDF. Add more, mark it up, then Save.`,
+          : `Opened ${baseName(res.path)} — a new binder from this PDF. Add more, mark it up, then Save.`) +
+          (caveats.length ? ` ${caveats.join(' · ')}` : ''),
         true
       )
       return true
