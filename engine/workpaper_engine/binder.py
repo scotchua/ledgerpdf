@@ -17,7 +17,8 @@ Binder spec (JSON-friendly dict):
   ],
   "links":    [{"page": "pg1", "rect_n": [x0,y0,x1,y1], "target_page": "pg3",
                 "target_point_n": [nx,ny]}],  # optional exact visual target; absent => /Fit
-  "bookmarks":[{"title": "...", "page": "pg1", "children": [...]}],
+  "bookmarks":[{"title": "...", "page": "pg1", "children": [...],
+                "dest": {"mode": "XYZ", "args": [72, null, null]}}],  # optional native view; absent => /Fit
   "flatten":  false,   # true = paint marks into page content, not annotations
   "session":  {...},   # the editable session, embedded in the binder (issue #3).
                        #   Ignored when flatten is true — see step 6.
@@ -36,7 +37,7 @@ from uuid import uuid4
 import pikepdf
 from pikepdf import Array, Name, OutlineItem
 
-from . import appearance, documents, graphic_stamps, images, session_store, sheets, shapes, status
+from . import appearance, documents, graphic_stamps, images, outline_dest, session_store, sheets, shapes, status
 from .bookmark_index import append_bookmark_index, plan_index
 from .page_labels import write_page_labels
 from .geometry import PageGeom, page_geom, visual_to_user
@@ -166,14 +167,32 @@ def _flatten_op(page: pikepdf.Page, annot: pikepdf.Object) -> bytes:
     return f"q {m} cm {name} Do Q".encode("ascii")
 
 
+def _outline_dest(out: pikepdf.Pdf, node: dict, idx: int, warnings: list[str]) -> Array:
+    """The bookmark's native view on its output page; /Fit when it has none.
+
+    The page reference always comes from the final page order. A saved view
+    that is not valid is replaced by /Fit and reported, never written as-is.
+    """
+    if node.get("dest") is None:
+        return _fit_dest(out, idx)
+    checked = outline_dest.view_from_wire(node["dest"])
+    if checked is None:
+        warnings.append(f"Bookmark \"{sanitize_text(str(node['title']))}\" has an invalid "
+                        "saved destination; it opens the page fit to the window.")
+        return _fit_dest(out, idx)
+    return outline_dest.build_dest(out.pages[idx].obj, *checked)
+
+
 def _build_outline_items(
-    out: pikepdf.Pdf, nodes: list[dict], final_index: dict[str, int]
+    out: pikepdf.Pdf, nodes: list[dict], final_index: dict[str, int],
+    warnings: list[str] | None = None,
 ) -> list[OutlineItem]:
+    warnings = [] if warnings is None else warnings
     items: list[OutlineItem] = []
     for node in nodes:
         idx = final_index[node["page"]]
-        item = OutlineItem(sanitize_text(str(node["title"])), _fit_dest(out, idx))
-        for child in _build_outline_items(out, node.get("children", []), final_index):
+        item = OutlineItem(sanitize_text(str(node["title"])), _outline_dest(out, node, idx, warnings))
+        for child in _build_outline_items(out, node.get("children", []), final_index, warnings):
             item.children.append(child)
         items.append(item)
     return items
@@ -439,7 +458,8 @@ def export_binder(spec: dict) -> dict:
             if index_plan is not None:
                 append_bookmark_index(out, index_plan)
             with out.open_outline() as outline:
-                for item in _build_outline_items(out, spec.get("bookmarks", []), final_index):
+                for item in _build_outline_items(out, spec.get("bookmarks", []), final_index,
+                                                 link_warnings):
                     outline.root.append(item)
                 if index_plan is not None:
                     outline.root.append(OutlineItem(index_plan.outline_title,

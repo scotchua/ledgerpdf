@@ -1,0 +1,178 @@
+"""Native bookmark destinations: read them safely at import, rebuild at export.
+
+An outline entry is imported as a page plus an optional *view* (how the viewer
+frames that page). Only internal go-to destinations are represented. Anything
+else (web links, launch/script/remote actions, chained actions) is never read
+into the model, so it cannot be written to a binder.
+
+A view is `{"mode": "XYZ", "args": [left, top, zoom]}` where a null operand
+means "leave that axis unchanged". The page reference is deliberately not part
+of the view: it is remapped to the output page at export.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from decimal import Decimal
+
+import pikepdf
+from pikepdf import Array, Dictionary, Name, String
+
+# Operand count after the page reference, per PDF 32000-1 table 151.
+VIEW_ARGS = {"Fit": 0, "FitB": 0, "FitH": 1, "FitV": 1, "FitBH": 1, "FitBV": 1,
+             "XYZ": 3, "FitR": 4}
+_MAX_ABS = 1e9
+_NAME_TREE_LIMIT = 20000
+_NAME_TREE_DEPTH = 32
+_SIX_PLACES = Decimal("0.000001")
+
+
+def _finite(value) -> int | float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        return None
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        return None
+    if not math.isfinite(number) or abs(number) > _MAX_ABS:
+        return None
+    return int(value) if isinstance(value, int) else number
+
+
+def checked_view(mode, args) -> tuple[str, list[int | float | None]] | None:
+    """Return a normalized (mode, operands) pair, or None when it is unsafe."""
+    if not isinstance(mode, str) or mode not in VIEW_ARGS:
+        return None
+    if not isinstance(args, (list, tuple)) or len(args) != VIEW_ARGS[mode]:
+        return None
+    numbers: list[int | float | None] = []
+    for arg in args:
+        if arg is None:
+            numbers.append(None)
+            continue
+        number = _finite(arg)
+        if number is None:
+            return None
+        numbers.append(number)
+    if mode == "FitR" and (any(n is None for n in numbers) or
+                           numbers[0] >= numbers[2] or numbers[1] >= numbers[3]):
+        return None
+    if mode == "XYZ" and numbers[2] is not None and numbers[2] < 0:
+        return None
+    return mode, numbers
+
+
+def view_from_wire(view) -> tuple[str, list[int | float | None]] | None:
+    if not isinstance(view, dict):
+        return None
+    return checked_view(view.get("mode"), view.get("args"))
+
+
+def _operand(number: int | float | None):
+    if number is None:
+        return None
+    if isinstance(number, int) or float(number).is_integer():
+        return int(number)
+    text = format(Decimal(repr(float(number))).quantize(_SIX_PLACES), "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return Decimal(text or "0")
+
+
+def build_dest(page_obj: pikepdf.Object, mode: str, args: list) -> Array:
+    """Explicit destination array for a page object in the output document."""
+    return Array([page_obj, Name("/" + mode), *(_operand(arg) for arg in args)])
+
+
+@dataclass(frozen=True)
+class Resolved:
+    page: int | None
+    view: dict | None
+    # None when page and view were both preserved. Otherwise: missing,
+    # unresolved, action or view (page kept, exact view dropped).
+    problem: str | None = None
+
+
+def _name_tree_get(node, key: str):
+    stack = [(node, 0)]
+    seen: set = set()
+    visited = 0
+    while stack:
+        current, depth = stack.pop()
+        if not isinstance(current, Dictionary) or depth > _NAME_TREE_DEPTH:
+            continue
+        if current.is_indirect:
+            if current.objgen in seen:
+                continue
+            seen.add(current.objgen)
+        visited += 1
+        if visited > _NAME_TREE_LIMIT:
+            return None
+        names = current.get("/Names")
+        if isinstance(names, Array):
+            for i in range(0, len(names) - 1, 2):
+                label = names[i]
+                if isinstance(label, String):
+                    try:
+                        if str(label) == key:
+                            return names[i + 1]
+                    except (UnicodeDecodeError, ValueError):
+                        continue
+        kids = current.get("/Kids")
+        if isinstance(kids, Array):
+            stack.extend((kid, depth + 1) for kid in kids)
+    return None
+
+
+def lookup_named(pdf: pikepdf.Pdf, name):
+    """Find a named destination's explicit array in this document, or None."""
+    try:
+        root = pdf.Root
+        text = str(name)
+        key = text[1:] if isinstance(name, Name) else text
+        names = root.get("/Names")
+        legacy = root.get("/Dests")
+        tree = names.get("/Dests") if isinstance(names, Dictionary) else None
+        # A Name belongs to the legacy /Dests dictionary and a String to the
+        # name tree. Some writers mix them up, so each is tried second too.
+        lookups = [
+            lambda: legacy.get("/" + key) if isinstance(legacy, Dictionary) else None,
+            lambda: _name_tree_get(tree, key) if isinstance(tree, Dictionary) else None,
+        ]
+        if isinstance(name, String):
+            lookups.reverse()
+        found = None
+        for lookup in lookups:
+            found = lookup()
+            if found is not None:
+                break
+        if isinstance(found, Dictionary):
+            found = found.get("/D")
+        return found if isinstance(found, Array) else None
+    except (pikepdf.PdfError, UnicodeDecodeError, ValueError, TypeError):
+        return None
+
+
+def resolve_destination(pdf: pikepdf.Pdf, value, page_map: dict) -> Resolved:
+    """Resolve an outline /Dest value (explicit array or named) to page + view."""
+    if value is None:
+        return Resolved(None, None, "missing")
+    if isinstance(value, (Name, String)):
+        value = lookup_named(pdf, value)
+        if value is None:
+            return Resolved(None, None, "unresolved")
+    if not isinstance(value, Array) or len(value) < 1:
+        return Resolved(None, None, "unresolved")
+    first = value[0]
+    if isinstance(first, int) and not isinstance(first, bool):
+        # Historical behaviour: a bare index is a page number, never a view.
+        return Resolved(first, None, "view")
+    page = page_map.get(getattr(first, "objgen", None))
+    if page is None:
+        return Resolved(None, None, "unresolved")
+    mode = value[1] if len(value) > 1 else None
+    checked = checked_view(str(mode)[1:], list(value)[2:]) if isinstance(mode, Name) else None
+    if checked is None:
+        return Resolved(page, None, "view")
+    return Resolved(page, {"mode": checked[0], "args": checked[1]})

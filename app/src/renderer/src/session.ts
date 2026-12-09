@@ -40,10 +40,43 @@ const TEXT_SESSION_VERSION = 8
 
 // ------------------------------------------------------------------- types
 
+/**
+ * How a viewer frames a bookmark's page (PDF destination type + operands).
+ * The page itself is not part of it: it is resolved from the page id at export.
+ * `null` operands leave that axis unchanged (XYZ, FitH, FitV and the B variants).
+ */
+export type OutlineViewMode = 'XYZ' | 'Fit' | 'FitB' | 'FitH' | 'FitV' | 'FitBH' | 'FitBV' | 'FitR'
+export interface OutlineView {
+  mode: OutlineViewMode
+  args: Array<number | null>
+}
+
+const OUTLINE_VIEW_ARGS: Record<OutlineViewMode, number> = {
+  Fit: 0, FitB: 0, FitH: 1, FitV: 1, FitBH: 1, FitBV: 1, XYZ: 3, FitR: 4
+}
+
+/** The same rules the engine applies; anything else falls back to a page-level Fit. */
+function normalizeOutlineView(raw: unknown): OutlineView | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const { mode, args } = raw as { mode?: unknown; args?: unknown }
+  if (typeof mode !== 'string' || !Object.prototype.hasOwnProperty.call(OUTLINE_VIEW_ARGS, mode)) {
+    return undefined
+  }
+  if (!Array.isArray(args) || args.length !== OUTLINE_VIEW_ARGS[mode as OutlineViewMode]) return undefined
+  if (args.some((a) => a !== null && (typeof a !== 'number' || !Number.isFinite(a)))) return undefined
+  const n = args as Array<number | null>
+  if (mode === 'FitR' && (n.some((a) => a === null) || n[0]! >= n[2]! || n[1]! >= n[3]!)) return undefined
+  const zoom = n[2]
+  if (mode === 'XYZ' && zoom !== null && zoom !== undefined && zoom < 0) return undefined
+  return { mode: mode as OutlineViewMode, args: [...n] }
+}
+
 export interface OutlineNode {
   title: string
   /** 0-based page index within the source document, or null if unresolved. */
   destPage: number | null
+  /** Native view on that page. Absent means a whole-page Fit. */
+  dest?: OutlineView
   children: OutlineNode[]
 }
 
@@ -865,6 +898,8 @@ export interface BookmarkNode {
   key: string
   title: string
   page: string
+  /** Native view carried from the imported destination. Absent means /Fit. */
+  dest?: OutlineView
   children: BookmarkNode[]
 }
 
@@ -909,7 +944,7 @@ export interface ProbeWire {
   pages: Array<{ index: number; rotate: number; mediabox: number[]; cropbox: number[] | null; source_label?: string }>
   /** Optional metadata issues do not stop page import. */
   warnings?: string[]
-  outline: Array<{ title: string; dest_page: number | null; children: unknown[] }>
+  outline: Array<{ title: string; dest_page: number | null; dest?: OutlineView; children: unknown[] }>
   image?: { pixels: number[]; lossless: boolean; reason: string }
   /**
    * Present when the source was a spreadsheet. `warnings` is how the engine
@@ -982,11 +1017,16 @@ export function sanitizeTitle(raw: string): string {
 }
 
 function normalizeOutline(nodes: ProbeWire['outline']): OutlineNode[] {
-  return (nodes ?? []).map((n) => ({
-    title: sanitizeTitle(String(n.title ?? '')) || 'Untitled',
-    destPage: typeof n.dest_page === 'number' ? n.dest_page : null,
-    children: normalizeOutline((n.children ?? []) as ProbeWire['outline'])
-  }))
+  return (nodes ?? []).map((n) => {
+    const destPage = typeof n.dest_page === 'number' ? n.dest_page : null
+    const dest = destPage === null ? undefined : normalizeOutlineView(n.dest)
+    return {
+      title: sanitizeTitle(String(n.title ?? '')) || 'Untitled',
+      destPage,
+      ...(dest ? { dest } : {}),
+      children: normalizeOutline((n.children ?? []) as ProbeWire['outline'])
+    }
+  })
 }
 
 export function baseName(p: string): string {
@@ -3226,16 +3266,18 @@ export function buildBookmarks(session: Session, opts: BookmarkOptions = {}): Bo
       // A re-target wins over the imported destination, provided its page is
       // still in the binder.
       const override = session.bookmarkPages?.[key]
-      const target =
-        override && session.pages.some((p) => p.id === override)
-          ? override
-          : n.destPage === null
-            ? null
-            : pageIdFor(sourceId, n.destPage)
+      const native = n.destPage === null ? null : pageIdFor(sourceId, n.destPage)
+      const target = override && session.pages.some((p) => p.id === override) ? override : native
       // Target page deleted: drop this bookmark but keep its children (which
       // retain their own keys, so their renames survive too).
       if (!target) return children
-      return [{ key, title: titled(key, n.title), page: target, children }]
+      // The imported view belongs to the imported page. A re-target to another
+      // page gets a page-level Fit, never coordinates from the old page.
+      return [{
+        key, title: titled(key, n.title), page: target,
+        ...(n.dest && target === native ? { dest: n.dest } : {}),
+        children
+      }]
     })
 
   // Order sources by where they first appear in the binder.
@@ -3323,12 +3365,13 @@ interface FlatEntry {
   key: string
   title: string
   page: string
+  dest?: OutlineView
   depth: number
 }
 
 function flattenTree(nodes: BookmarkNode[], depth = 0): FlatEntry[] {
   return nodes.flatMap((n) => [
-    { key: n.key, title: n.title, page: n.page, depth },
+    { key: n.key, title: n.title, page: n.page, ...(n.dest ? { dest: n.dest } : {}), depth },
     ...flattenTree(n.children, depth + 1)
   ])
 }
@@ -3339,7 +3382,9 @@ function rebuildTree(entries: FlatEntry[]): BookmarkNode[] {
   const stack: BookmarkNode[][] = [root]
   for (const e of entries) {
     const depth = Math.min(e.depth, stack.length - 1)
-    const node: BookmarkNode = { key: e.key, title: e.title, page: e.page, children: [] }
+    const node: BookmarkNode = {
+      key: e.key, title: e.title, page: e.page, ...(e.dest ? { dest: e.dest } : {}), children: []
+    }
     stack[depth].push(node)
     stack.length = depth + 1
     stack.push(node.children)
