@@ -33,6 +33,10 @@ export interface FormAuthorPreview {
   source_token: string
   /** The complete list of new field definitions the engine will write, in order. */
   fields: FormAuthorFieldDefinition[]
+  /** Zero-based page the returned raster shows. */
+  preview_page_index?: number
+  /** The actual raster returned for the preview page. */
+  raster?: { png: string; width: number; height: number }
 }
 
 export interface FormAuthorSaveResult { output: string }
@@ -58,6 +62,7 @@ interface DragState {
 
 /** Smallest field edge, in points (assumption; the engine remains the authority). */
 const MIN_PT = 4
+const NAME_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/
 const kindLabel: Record<FormAuthorFieldKind, string> = { text: 'Text field', checkbox: 'Checkbox' }
 const FOCUSABLE = 'button:not(:disabled), input:not(:disabled), select:not(:disabled), [tabindex="0"]'
 
@@ -229,6 +234,8 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
   const problems: string[] = []
   drafts.forEach((item, index) => {
     if (!item.name.trim()) problems.push(`Field ${index + 1} on page ${item.page_index + 1} needs a name.`)
+    else if (!NAME_RE.test(item.name.trim()))
+      problems.push(`The name "${item.name.trim()}" must start with a letter and use only letters, numbers, underscores or hyphens (up to 64).`)
     else if ((names.get(item.name.trim().toLowerCase()) ?? 0) > 1)
       problems.push(`The name "${item.name.trim()}" is used more than once. Field names must be unique.`)
   })
@@ -399,15 +406,16 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
   const addDraft = (kind: FormAuthorFieldKind): void => {
     if (!current || saving || choosing || stale) return
     const W = current.width_pt, H = current.height_pt
-    const base = kind === 'text' ? 'Text field' : 'Checkbox'
+    // Names must start with a letter and use only letters, digits, underscores and hyphens.
+    const base = kind === 'text' ? 'Text_field' : 'Checkbox'
     const taken = new Set(drafts.map(item => item.name.trim().toLowerCase()))
     let n = 1
-    while (taken.has(`${base} ${n}`.toLowerCase())) ++n
+    while (taken.has(`${base}_${n}`.toLowerCase())) ++n
     const w = Math.min(kind === 'text' ? 144 : 14, W), h = Math.min(kind === 'text' ? 24 : 14, H)
     const offset = (drafts.filter(item => item.page_index === pageIndex).length % 8) * 0.025
     const nx = clamp(0.1 + offset, 0, 1 - w / W), ny = clamp(0.1 + offset, 0, 1 - h / H)
     const draft: FormAuthorDraft = {
-      id: `draft-${++counter.current}`, kind, name: `${base} ${n}`, page_index: pageIndex,
+      id: `draft-${++counter.current}`, kind, name: `${base}_${n}`, page_index: pageIndex,
       rect: [round6(nx), round6(ny), round6(w / W), round6(h / H)]
     }
     mutate(rows => [...rows, draft])
@@ -581,6 +589,7 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
   }
   const nameProblem = editing
     ? !editing.name.trim() ? 'Enter a field name.'
+      : !NAME_RE.test(editing.name.trim()) ? 'Start with a letter; use only letters, numbers, underscores or hyphens.'
       : (names.get(editing.name.trim().toLowerCase()) ?? 0) > 1 ? 'Another field already uses this name.' : ''
     : ''
   const here = current ? drafts.filter(item => item.page_index === pageIndex) : []
@@ -710,6 +719,9 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
               <li key={`${index}:${field.name}`}>
                 <strong>{field.name}</strong>, {kindLabel[field.kind].toLowerCase()}, page {field.page_index + 1}, {describe(field.rect)}
               </li>)}</ol>
+            {preview.result.raster?.png && <img src={imageUrl(preview.result.raster.png)} data-testid="form-author-preview-image"
+              id="form-author-preview-image" style={{ maxWidth: '100%', maxHeight: '60dvh', objectFit: 'contain', justifySelf: 'center', border: '1px solid var(--border)' }}
+              alt={`Preview of page ${(preview.result.preview_page_index ?? pageIndex) + 1} with the new fields`} />}
             <p className="form-author-hint">Saving writes these fields into a separate PDF. You choose its name and location next.</p>
             <div className="form-author-actions">
               <button type="button" id="form-author-change" onClick={() => { invalidate(); restoreFocus(addText.current) }}

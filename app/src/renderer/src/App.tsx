@@ -14,6 +14,8 @@ import { ComparePagesWorkspace } from './components/ComparePagesWorkspace'
 import { PdfAccessibilityWorkspace } from './components/PdfAccessibilityWorkspace'
 import { DocumentPropertiesWorkspace } from './components/DocumentPropertiesWorkspace'
 import { FormCopyWorkspace } from './components/FormCopyWorkspace'
+import { FormAuthorWorkspace } from './components/FormAuthorWorkspace'
+import { createFormAuthorAdapter } from './form-author-adapter'
 import { ExtractPagesWorkspace } from './components/ExtractPagesWorkspace'
 import { RedactionCopyWorkspace } from './components/RedactionCopyWorkspace'
 import { binderFindHitKey, useBinderFind, type BinderFindHit } from './useBinderFind'
@@ -305,7 +307,11 @@ export default function App(): React.JSX.Element {
   const [compareOpen, setCompareOpen] = useState(false)
   const [accessibilityOpen, setAccessibilityOpen] = useState(false)
   const [documentPropertiesOpen, setDocumentPropertiesOpen] = useState(false)
-  const [formCopyOpen, setFormCopyOpen] = useState(false)
+  const [formCopyShown, setFormCopyOpen] = useState(false)
+  const [formAuthorShown, setFormAuthorOpen] = useState(false)
+  // Both form workspaces share one exclusivity flag, so every existing guard covers the new one.
+  const formCopyOpen = formCopyShown || formAuthorShown
+  const formAuthorAdapter = useMemo(() => createFormAuthorAdapter(), [])
   const [extractOpen, setExtractOpen] = useState(false)
   const [extractMode, setExtractMode] = useState<'extract' | 'crop' | 'searchable' | 'redact'>('extract')
   const [grandTotalOpen, setGrandTotalOpen] = useState(false)
@@ -1136,6 +1142,12 @@ export default function App(): React.JSX.Element {
     if (formCopyOpen || editCopyOpen || compareOpen || accessibilityOpen || documentPropertiesOpen || extractOpen || grandTotalOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
     setTouchToolsOpen(false)
     setFormCopyOpen(true)
+  }, [formCopyOpen, editCopyOpen, compareOpen, accessibilityOpen, documentPropertiesOpen, extractOpen, grandTotalOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
+
+  const openFormAuthor = useCallback(() => {
+    if (formCopyOpen || editCopyOpen || compareOpen || accessibilityOpen || documentPropertiesOpen || extractOpen || grandTotalOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+    setTouchToolsOpen(false)
+    setFormAuthorOpen(true)
   }, [formCopyOpen, editCopyOpen, compareOpen, accessibilityOpen, documentPropertiesOpen, extractOpen, grandTotalOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
 
   const openExtract = useCallback((mode: 'extract' | 'crop' | 'searchable' | 'redact' = 'extract') => {
@@ -4005,6 +4017,7 @@ export default function App(): React.JSX.Element {
         <button type="button" className="touch-pdf-accessibility-menu" onClick={openAccessibility}>Inspect PDF accessibility…</button>
         <button type="button" className="touch-document-properties-menu" onClick={openDocumentProperties}>Edit PDF title/language…</button>
         <button type="button" className="touch-form-copy-menu" onClick={openFormCopy}>Fill a PDF form…</button>
+        <button type="button" className="touch-form-author-menu" onClick={openFormAuthor}>Create a fillable PDF…</button>
         <button type="button" className="touch-extract-pages-menu" onClick={() => openExtract('extract')}>Extract / crop…</button>
         <button type="button" className="touch-searchable-copy-menu" onClick={() => openExtract('searchable')}>Make searchable copy…</button>
         <button type="button" className="touch-redact-menu" onClick={() => openExtract('redact')}>Redact a copy…</button>
@@ -4025,6 +4038,8 @@ export default function App(): React.JSX.Element {
           <button className="document-properties-trigger" type="button" onClick={openDocumentProperties}>PDF title/language…</button>
           <button className="form-copy-trigger" type="button" onClick={openFormCopy}
             title={`Fill a native PDF form in a new copy  ${MOD}⇧U`}>Fill a form…</button>
+          <button className="form-author-trigger" type="button" onClick={openFormAuthor}
+            title="Add fillable fields to a saved PDF in a separate copy">Create a fillable PDF…</button>
           <button className="extract-pages-trigger" type="button" onClick={() => openExtract('extract')}
             title="Extract pages or crop one page into a new PDF">Extract / crop…</button>
           <button className="searchable-copy-trigger" type="button" onClick={() => openExtract('searchable')}
@@ -4100,6 +4115,8 @@ export default function App(): React.JSX.Element {
                 onClick={openDocumentProperties}>PDF title/language…</button></p>
               <p className="dz-sub">Have a saved PDF form? <button className="link form-copy-empty-trigger" onClick={openFormCopy}>
                 Fill a copy…</button></p>
+              <p className="dz-sub">Need a fillable form? <button className="link form-author-empty-trigger" onClick={openFormAuthor}>
+                Create a fillable PDF…</button></p>
               <p className="dz-sub">Working with saved PDF pages? <button className="link extract-pages-empty-trigger" onClick={() => openExtract('extract')}>
                 Extract or crop pages…</button></p>
               <p className="dz-sub">Have a scanned PDF page? <button className="link searchable-copy-empty-trigger" onClick={() => openExtract('searchable')}>
@@ -4630,7 +4647,8 @@ export default function App(): React.JSX.Element {
       {editCopyOpen && <EditCopyWorkspace onClose={() => setEditCopyOpen(false)}
         binderPage={binderPageOriginal(session, current?.id)}
         reboundPage={reboundPageChoice(session, current?.id)} />}
-      {formCopyOpen && <FormCopyWorkspace onClose={() => setFormCopyOpen(false)} />}
+      {formCopyShown && <FormCopyWorkspace onClose={() => setFormCopyOpen(false)} />}
+      {formAuthorShown && <FormAuthorWorkspace adapter={formAuthorAdapter} onClose={() => setFormAuthorOpen(false)} />}
       {extractOpen && (extractMode === 'redact'
         ? <RedactionCopyWorkspace onClose={() => setExtractOpen(false)} />
         : <ExtractPagesWorkspace initialMode={extractMode} onClose={() => setExtractOpen(false)} />)}
