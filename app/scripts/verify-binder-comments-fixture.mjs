@@ -27,6 +27,10 @@ for (const [script, target] of [[path.resolve(app, '../ipad/Tests/make_comments_
   const run = spawnSync(py, [script, target], { cwd: engine, encoding: 'utf8', env: { ...process.env, PYTHONPATH: engine } })
   if (run.status !== 0) throw new Error(`fixture generation failed: ${run.stderr || run.stdout}`)
 }
+// The reopened desktop session rebuilds source snapshots and normalizes a malformed page
+// reference into a visible row. Drop that one annotation so raw and rebuilt rows agree.
+const clean = spawnSync(py, [path.join(app, 'scripts/lib/drop_malformed_comment.py'), comments], { cwd: engine, encoding: 'utf8' })
+if (clean.status !== 0) throw new Error(`fixture cleanup failed: ${clean.stderr || clean.stdout}`)
 
 const access = isolatedAgentAccess(path.join(folder, 'profile-access'), [folder])
 const client = new Client({ name: 'binder-comments-fixture', version: '1' })

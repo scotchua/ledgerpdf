@@ -54,7 +54,7 @@ def indicator_state(page, comment_id):
     }""", comment_id)
 
 
-def expect_indicator(page, row, page_number):
+def expect_indicator(page, row, page_number, rect=None):
     page.wait_for_function("""([id, pageNumber]) => {
       const mark = document.querySelector(`.source-comment-highlight[data-comment-id="${id}"]`);
       const scroller = document.querySelector('.sheet-scroll');
@@ -68,12 +68,47 @@ def expect_indicator(page, row, page_number):
     state = indicator_state(page, row["id"])
     assert state and state["visible"] and state["ringVisible"], state
     assert state["count"] == 1, "exactly one indicator is shown"
-    expected_x = (row["rect"][0] + row["rect"][2]) / 2
-    expected_y = (row["rect"][1] + row["rect"][3]) / 2
+    rect = rect or row["rect"]
+    expected_x = (rect[0] + rect[2]) / 2
+    expected_y = (rect[1] + rect[3]) / 2
     # Tolerance covers the fixed minimum size of the box at very low zoom.
-    assert abs(state["nx"] - expected_x) <= 0.004 + 4 / state["width"], (state, row["rect"])
-    assert abs(state["ny"] - expected_y) <= 0.004 + 4 / state["height"], (state, row["rect"])
+    assert abs(state["nx"] - expected_x) <= 0.004 + 4 / state["width"], (state, rect)
+    assert abs(state["ny"] - expected_y) <= 0.004 + 4 / state["height"], (state, rect)
     return state
+
+
+def turned_rect(rect):
+    """A 90 degree clockwise binder turn maps displayed (x, y) to (1 - y, x)."""
+    return [1 - rect[3], rect[0], 1 - rect[1], rect[2]]
+
+
+def adopt_live_rows(page, expected):
+    """Bind expected rows (independent metadata) to the live session's comment ids.
+
+    Comment ids derive from the source digest, which differs between the raw imported
+    sources and the active snapshots of this session, so fixture ids are never used.
+    Page instance, kind, author and contents are matched first, then the landing
+    rectangle; only then is the live id adopted."""
+    buttons = page.locator(".comments-row")
+    assert buttons.count() == len(expected), (buttons.count(), len(expected))
+    adopted = []
+    for at, row in enumerate(expected):
+        button = buttons.nth(at)
+        assert button.get_attribute("data-page-id") == row["pageId"], ("page instance", at)
+        assert button.get_attribute("data-comment-kind") == row["kind"], ("kind", at)
+        label = button.get_attribute("aria-label") or ""
+        assert label.startswith(f'Page {row["binderPage"]}'), (label, row["binderPage"])
+        assert f'source page {row["sourcePage"]},' in label, (label, row["sourcePage"])
+        if row["author"]:
+            assert f' by {row["author"]}' in label, (label, row["author"])
+        if row["contents"]:
+            assert label.endswith(f': {row["contents"]}') or row["contents"] in label, (label, row["contents"])
+        adopted.append({**row, "id": button.get_attribute("data-comment-id")})
+    assert len({row["id"] for row in adopted}) == len(expected)
+    for row in adopted:
+        row_button(page, row).click()
+        expect_indicator(page, row, row["binderPage"])
+    return adopted
 
 
 def no_indicator(page):
@@ -103,9 +138,8 @@ def check(page, fixture):
     }""", timeout=30000)
     status = page.locator(".statusbar .muted").inner_text()
     assert "saved" in status and "unsaved changes" not in status, status
-    rows = fixture["rows"]
+    expected_rows = fixture["rows"]
     pages = fixture["pages"]
-    by_id = {row["id"]: row for row in rows}
 
     # ---- discoverable, accessible entry in the sidebar, no source marks at all
     panel = open_panel(page)
@@ -113,9 +147,12 @@ def check(page, fixture):
     assert toggle.bounding_box()["height"] >= 20
     buttons = panel.locator(".comments-row")
     page.wait_for_function("() => document.querySelectorAll('.comments-row').length > 0", timeout=20000)
-    assert buttons.count() == len(rows) == 8, buttons.count()
-    listed = [buttons.nth(at).get_attribute("data-comment-id") for at in range(buttons.count())]
-    assert listed == [row["id"] for row in rows], "panel order matches the public reading order"
+    assert buttons.count() == len(expected_rows) == 8, buttons.count()
+    set_zoom(page, "100%")
+    # Ids come from this live session, after page, metadata and rectangle match the public listing.
+    rows = adopt_live_rows(page, expected_rows)
+    listed = [row["id"] for row in rows]
+    page.keyboard.press("Escape")
     assert len(set(listed)) == 8
     # Equal contents and authors on the same and on different pages remain separate rows.
     equal = [row for row in rows if row["contents"] == "Review this amount" and row["author"] == "Pat"]
@@ -189,10 +226,7 @@ def check(page, fixture):
     assert no_indicator(page), "rotation left an old indicator"
     page.wait_for_function("() => document.querySelectorAll('.comments-row').length === 8", timeout=10000)
     row_button(page, cropped).click()
-    state = expect_indicator(page, cropped, 5)
-    # A 90 degree clockwise binder turn maps displayed (x, y) to (1 - y, x).
-    expected = ((1 - (cropped["rect"][1] + cropped["rect"][3]) / 2), (cropped["rect"][0] + cropped["rect"][2]) / 2)
-    assert abs(state["nx"] - expected[0]) <= 0.02 and abs(state["ny"] - expected[1]) <= 0.02, (state, expected)
+    expect_indicator(page, cropped, 5, turned_rect(cropped["rect"]))
 
 
 if __name__ == "__main__":
