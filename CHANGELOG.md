@@ -7,6 +7,12 @@ Versioning once a stable compatibility promise is published.
 
 ### Added
 
+- Added `form_author_preview` and `form_author_apply` (engine and MCP) to author
+  blank, named single-line text and unchecked checkbox fields on an ordinary static
+  PDF copy. The preview returns a plan-bound `previewId` and one PNG of the chosen
+  page; apply re-verifies the source, the saved fields and every page before an
+  exclusive publish. The source is never changed, and the new fields fill and save
+  with the existing form tools.
 - Added a per-finding Resolve or Waive decision for footing exceptions in the
   Review center (confirmation, required reason and initials, retained time and
   attribution). Open and decided findings are counted and read separately; the
