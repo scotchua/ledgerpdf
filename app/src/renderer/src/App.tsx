@@ -1233,6 +1233,19 @@ export default function App(): React.JSX.Element {
     setFormAuthorOpen(true)
   }, [formCopyOpen, editCopyOpen, compareOpen, accessibilityOpen, documentPropertiesOpen, extractOpen, grandTotalOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
 
+  const runPdfTool = useCallback(async (kind: 'sanitize' | 'compress' | 'pages') => {
+    try {
+      const res = await window.wpt.pdfToolsRun(kind)
+      if (!res) return
+      const { output } = res
+      if (kind === 'sanitize') setStatus(`Saved a safe copy to ${baseName(output)}.`)
+      else if (kind === 'compress') setStatus(`Saved a smaller copy to ${baseName(output)}.`)
+      else setStatus(`Saved page images to ${output}.`)
+    } catch (e) {
+      setStatus(`PDF tool stopped: ${(e as Error).message}`)
+    }
+  }, [])
+
   const openExtract = useCallback((mode: 'extract' | 'crop' | 'searchable' | 'redact' = 'extract') => {
     if (extractOpen || grandTotalOpen || formCopyOpen || editCopyOpen || compareOpen || accessibilityOpen || documentPropertiesOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
     setTouchToolsOpen(false)
@@ -4146,6 +4159,24 @@ export default function App(): React.JSX.Element {
                 label: 'Create a fillable PDF…',
                 title: 'Add fillable fields to a saved PDF in a separate copy',
                 onSelect: openFormAuthor
+              },
+              {
+                className: 'pdf-sanitize-trigger',
+                label: 'Save a safe copy…',
+                title: 'Remove metadata, scripts, attachments and hidden content in a new copy',
+                onSelect: () => void runPdfTool('sanitize')
+              },
+              {
+                className: 'pdf-compress-trigger',
+                label: 'Save a smaller copy…',
+                title: 'Downsample large images in a new copy',
+                onSelect: () => void runPdfTool('compress')
+              },
+              {
+                className: 'pdf-pages-trigger',
+                label: 'Export pages as images…',
+                title: 'Save every page of a PDF as a PNG image',
+                onSelect: () => void runPdfTool('pages')
               },
               {
                 className: 'extract-pages-trigger',
