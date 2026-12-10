@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import { BookmarkPanel } from './components/BookmarkPanel'
+import { CommentsPanel } from './components/CommentsPanel'
 import { applyRepagination, createRepaginationTemplate, parseRepaginationTemplate,
   type RepaginationPreview, type RepaginationTemplate } from './repagination'
 import { ReviewCenter, type ReviewTab } from './components/ReviewCenter'
@@ -10,6 +11,11 @@ import { parseRegister, type ExceptionRegister } from '../../shared/exception-re
 import { BinderFindPanel } from './components/BinderFindPanel'
 import { EditCopyWorkspace } from './components/EditCopyWorkspace'
 import { binderPageOriginal, reboundPageChoice } from './edit-copy-original'
+import { NativeNoteWorkspace } from './components/NativeNoteWorkspace'
+import { CommentReplyWorkspace } from './components/CommentReplyWorkspace'
+import { commentReplyTarget, type CommentReplyTarget } from './comment-reply-target'
+import { TextHighlightWorkspace } from './components/TextHighlightWorkspace'
+import { nativeNotePage, type NativeNotePage } from './native-note-page'
 import { ComparePagesWorkspace } from './components/ComparePagesWorkspace'
 import { PdfAccessibilityWorkspace } from './components/PdfAccessibilityWorkspace'
 import { DocumentPropertiesWorkspace } from './components/DocumentPropertiesWorkspace'
@@ -17,6 +23,7 @@ import { FormCopyWorkspace } from './components/FormCopyWorkspace'
 import { ExtractPagesWorkspace } from './components/ExtractPagesWorkspace'
 import { RedactionCopyWorkspace } from './components/RedactionCopyWorkspace'
 import { binderFindHitKey, useBinderFind, type BinderFindHit } from './useBinderFind'
+import { makeCommentsPlan, type BinderComment } from './useBinderComments'
 import { resolveHandoffItem } from './handoff'
 import { filingSections, recordReviewerFiling } from './review-filing'
 import { SendOutPreflight } from './components/SendOutPreflight'
@@ -304,6 +311,14 @@ export default function App(): React.JSX.Element {
   const [backToTapeSeq, setBackToTapeSeq] = useState(0)
   const [findOpen, setFindOpen] = useState(false)
   const [editCopyOpen, setEditCopyOpen] = useState(false)
+  /** The page a sticky-note copy was opened on, fixed at open so a later page change cannot retarget it. */
+  const [noteCopyPage, setNoteCopyPage] = useState<NativeNotePage | null>(null)
+  const noteCopyOpen = noteCopyPage !== null
+  const [highlightCopyPage, setHighlightCopyPage] = useState<NativeNotePage | null>(null)
+  const highlightCopyOpen = highlightCopyPage !== null
+  /** The exact listed comment a reply copy was opened for, fixed at open so a later list refresh cannot retarget it. */
+  const [replyCopyTarget, setReplyCopyTarget] = useState<CommentReplyTarget | null>(null)
+  const replyCopyOpen = replyCopyTarget !== null
   const [compareOpen, setCompareOpen] = useState(false)
   const [accessibilityOpen, setAccessibilityOpen] = useState(false)
   const [documentPropertiesOpen, setDocumentPropertiesOpen] = useState(false)
@@ -328,6 +343,9 @@ export default function App(): React.JSX.Element {
   }>('')
   const [findHighlight, setFindHighlight] = useState<{ hit: BinderFindHit; contextKey: string } | null>(null)
   const [findJumpSeq, setFindJumpSeq] = useState(0)
+  /** A native PDF comment chosen in the sidebar Comments panel; read-only and temporary. */
+  const [commentHighlight, setCommentHighlight] = useState<{ comment: BinderComment; contextKey: string } | null>(null)
+  const [commentJumpSeq, setCommentJumpSeq] = useState(0)
   const findTapeMessage = typeof findTapeNotice === 'string' ? findTapeNotice :
     samePrintedOccurrence(session.tapes?.find(t => t.id === findTapeNotice.tape)?.entries[findTapeNotice.line]?.source,
       findTapeNotice.source) ? findTapeNotice.message : 'The tape changed. Select the figure again.'
@@ -544,6 +562,34 @@ export default function App(): React.JSX.Element {
     setFindSelectedKey(null)
     setFindHighlight(null)
   }, [findSnapshotKey, findQuery, findOcr, findOpen, findInvalidated])
+  // Native PDF comments: the listing is keyed by the binder's pages, order, rotation and source
+  // revisions, so a reorder, rotation or changed source discards any location indicator.
+  const commentsPlan = useMemo(() => makeCommentsPlan(session, binderPath, liveDocumentId.current),
+    [session.pages, session.sources, binderPath])
+  const commentsContextKey = commentsPlan.key
+  const displayedCommentHighlight = commentHighlight?.contextKey === commentsContextKey &&
+    commentHighlight.comment.pageId === currentId ? commentHighlight.comment : null
+  useEffect(() => { setCommentHighlight(null) }, [commentsContextKey])
+  useEffect(() => {
+    if (commentHighlight && commentHighlight.comment.pageId !== currentId) setCommentHighlight(null)
+  }, [commentHighlight, currentId])
+  // The indicator is temporary: it also ends on its own.
+  useEffect(() => {
+    if (!commentHighlight) return
+    const timer = window.setTimeout(() => setCommentHighlight(null), 10_000)
+    return () => window.clearTimeout(timer)
+  }, [commentHighlight])
+  const revealComment = useCallback((comment: BinderComment) => {
+    // Navigation only: no mark, binder, undo or audit state is touched.
+    cancelFindSelection()
+    sourceJumpRequest.current += 1
+    setSourceHighlight(null)
+    setCurrentId(comment.pageId)
+    setSelected(new Set([comment.pageId]))
+    setCommentHighlight({ comment, contextKey: commentsContextKey })
+    setCommentJumpSeq((number) => number + 1)
+  }, [cancelFindSelection, commentsContextKey])
+  const clearCommentHighlight = useCallback(() => setCommentHighlight(null), [])
   const liveRevisionSession = useRef(serializedSession)
   if (liveRevisionSession.current !== serializedSession) {
     liveRevisionSession.current = serializedSession
@@ -3453,7 +3499,7 @@ export default function App(): React.JSX.Element {
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
       if (registerSnapshot) return
-      if (editCopyOpen || compareOpen || accessibilityOpen || documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen) return
+      if (editCopyOpen || noteCopyOpen || highlightCopyOpen || replyCopyOpen || compareOpen || accessibilityOpen || documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen) return
       // The send-out dialog owns the keyboard (Tab, Escape and every other key),
       // so no binder shortcut or typed letter acts through it, whatever has focus.
       if (sendPreflightOpen) return
@@ -3645,6 +3691,9 @@ export default function App(): React.JSX.Element {
     agentPanelOpen,
     editCopyOpen,
     openEditCopy,
+    noteCopyOpen,
+    highlightCopyOpen,
+    replyCopyOpen,
     compareOpen,
     accessibilityOpen,
     documentPropertiesOpen,
@@ -4234,6 +4283,32 @@ export default function App(): React.JSX.Element {
                   setTouchOutlineOpen(false)
                 }}
               />
+              <CommentsPanel session={session} plan={commentsPlan} currentId={currentId}
+                activeId={displayedCommentHighlight?.id ?? null}
+                onReveal={(comment) => { revealComment(comment); setTouchOutlineOpen(false) }}
+                onClear={clearCommentHighlight}
+                notePage={nativeNotePage(session, current?.id)}
+                onAddNote={() => {
+                  if (noteCopyOpen || highlightCopyOpen || replyCopyOpen || editCopyOpen || compareOpen || accessibilityOpen ||
+                      documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen || initialsPrompt ||
+                      reviewOpen || sendPreflightOpen || agentPanelOpen) return
+                  const target = nativeNotePage(session, current?.id)
+                  if (target) setNoteCopyPage(target)
+                }}
+                onAddHighlight={() => {
+                  if (noteCopyOpen || highlightCopyOpen || replyCopyOpen || editCopyOpen || compareOpen || accessibilityOpen ||
+                      documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen || initialsPrompt ||
+                      reviewOpen || sendPreflightOpen || agentPanelOpen) return
+                  const target = nativeNotePage(session, current?.id)
+                  if (target) setHighlightCopyPage(target)
+                }}
+                onReply={(comment) => {
+                  if (noteCopyOpen || highlightCopyOpen || replyCopyOpen || editCopyOpen || compareOpen || accessibilityOpen ||
+                      documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen || initialsPrompt ||
+                      reviewOpen || sendPreflightOpen || agentPanelOpen) return
+                  const target = commentReplyTarget(session, comment)
+                  if (target) setReplyCopyTarget(target)
+                }} />
               {selectedMark && (
                 <MarkInspector key={selectedMark.id} mark={selectedMark}
                   asset={selectedMark.assetId ? session.graphicAssets?.[selectedMark.assetId] : undefined}
@@ -4259,6 +4334,8 @@ export default function App(): React.JSX.Element {
               sourceJumpSeq={sourceJumpSeq}
               findHighlight={displayedFindHighlight}
               findJumpSeq={findJumpSeq}
+              commentHighlight={displayedCommentHighlight}
+              commentJumpSeq={commentJumpSeq}
               backToTapeSeq={backToTapeSeq}
               page={current}
               pageIndex={currentIndex}
@@ -4657,6 +4734,9 @@ export default function App(): React.JSX.Element {
       {editCopyOpen && <EditCopyWorkspace onClose={() => setEditCopyOpen(false)}
         binderPage={binderPageOriginal(session, current?.id)}
         reboundPage={reboundPageChoice(session, current?.id)} />}
+      {noteCopyPage && <NativeNoteWorkspace page={noteCopyPage} onClose={() => setNoteCopyPage(null)} />}
+      {highlightCopyPage && <TextHighlightWorkspace page={highlightCopyPage} onClose={() => setHighlightCopyPage(null)} />}
+      {replyCopyTarget && <CommentReplyWorkspace target={replyCopyTarget} onClose={() => setReplyCopyTarget(null)} />}
       {formCopyOpen && <FormCopyWorkspace onClose={() => setFormCopyOpen(false)} />}
       {extractOpen && (extractMode === 'redact'
         ? <RedactionCopyWorkspace onClose={() => setExtractOpen(false)} />

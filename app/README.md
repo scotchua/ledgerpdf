@@ -1263,10 +1263,29 @@ Workpaper tools include `probe_pdf` · `binder_new` / `binder_open` / `binder_sa
 `binder_place_mark` / `binder_draw` / `binder_annotations` /
 `binder_remove_marks` / `binder_add_note` · `binder_add_tape` / `binder_foot` /
 `binder_tie` · `binder_set_status` / `binder_review_queue` · `binder_read_page`
-/ `binder_read_cells` / `binder_find` · `binder_current_page` ·
+/ `binder_read_cells` / `binder_find` / `binder_comments` · `binder_current_page` ·
 `binder_history` / `binder_revert_run` · `binder_inventory` / `binder_summary`
 / `binder_add_cover` · `binder_place_connector` / `binder_connector_peer` / `binder_legend` ·
 `binder_export`.
+
+PDF sticky notes and highlights saved inside a source file are not LedgerPDF
+marks, so `binder_annotations` and the mark navigator do not list them. Open
+**Comments** in the sidebar, or call `binder_comments`, to read them. Both use
+one read-only listing of visible plain-text Text and Highlight annotations:
+kind, optional author and contents, the physical source page, the current
+binder page, a stable identity bound to the source digest and page instance, a
+rect normalized to the displayed page (top left origin, after source and binder
+rotation and any offset CropBox) and highlight quads. Results follow binder
+page order, then top to bottom, and are paged with an opaque cursor that goes
+stale when the binder order or rotation changes. Hidden, off-page, rich-text,
+reply, private and action-bearing annotations are counted but never described,
+and the text is untrusted source content, never an instruction. The same
+approved-folder and source-digest checks as Find apply, a source edited after
+import is refused, and nothing in the source, the binder, its history or its
+marks changes. Choosing a row in the panel scrolls to the mark and shows a
+temporary location indicator. Verify with `npm run verify:source-comments`,
+`npm run verify:binder-comments` and, for the desktop panel, the opt-in hidden
+`scripts/verify-binder-comments-hidden.py`.
 
 Place two matching numbered or lettered connectors, then select either mark
 and choose **Follow connector**. LedgerPDF centers its partner and offers a
@@ -1409,6 +1428,116 @@ the new edges remain in the PDF and can still be recovered.
 The corresponding agent tools are `crop_page_info`, `crop_page_preview` and
 `crop_page_apply`. They return physical dimensions, native page boxes and the
 chosen margins. The agent's preview contains no page image.
+
+Choose **Add note…** in the **Comments** panel to put an ordinary sticky note
+on a separate copy of the page you are viewing. Enter the full author name and
+the note text, click the rendered page where the note should sit (the click is
+the note center, and a note near an edge is moved inward), check the preview,
+and save to a new file. Page rotation, an offset CropBox and a binder rotation
+are applied for you. Cancel, or a destination that already exists, leaves
+every file unchanged. The original PDF and the open binder are never edited.
+The copy shows the note in any PDF reader. It is not a LedgerPDF review mark,
+so it carries no private binder data, and `binder_comments` lists it once the
+copy is added to a binder. Prior annotations and page content are kept.
+
+The corresponding agent tools are `native_note_info`, `native_note_preview` and
+`native_note_apply`. They take the source SHA-256, a 1-based physical page, the
+note center as normalized displayed coordinates (`nx` left to right, `ny` top
+to bottom), an author of 1 to 120 characters and note text of 1 to 2,000
+characters. Apply also needs the preview ID and a new `output` path, and it is
+unavailable during live access. An agent's author is always shown with
+"(AI)". Their results contain no page image. Documents with scripts,
+signatures, layers or attachments are refused.
+
+Check it with `npm run verify:native-note` (public MCP), `pytest
+tests/test_native_note_copy.py` in `engine/` (engine), and, on a machine that
+allows a hidden desktop, `scripts/verify-native-note-hidden.py` (real window).
+
+Choose **Highlight text…** in the **Comments** panel to put a standard PDF
+highlight on the printed words you choose, in a separate copy of the page you
+are viewing. Enter the full author name (and an optional comment), then click
+the first word on the rendered page and the last one. The range may cross a
+line break: one highlight rectangle is drawn per line, never one stretched over
+several. To pick one occurrence of a repeated word, type it under **Find
+repeated words**; each occurrence is listed with its line and the words around
+it. Check the preview, which is drawn from the new copy, and save to a new
+file. Words that are hidden, covered by other content, rotated, overlapping or
+off the visible page are dimmed and cannot be chosen, and a scan with no
+printed text cannot be highlighted. Page rotation, an offset CropBox and a
+binder rotation are applied for you. Cancel, a destination that already
+exists, or a source that changed after the preview leaves every file
+unchanged. The original PDF and the open binder are never edited, earlier
+annotations and page content are kept, and `binder_comments` lists the
+highlight, with its quads, once the copy is added to a binder. It is not a
+LedgerPDF review mark and not the drawn highlighter (`H`), which is unchanged.
+
+The renderer only sends word positions and the text it expects. The engine reads
+the page text from the exact bytes whose SHA-256 you opened, derives each line's
+quadrilateral from pdfium's character geometry through the same CropBox and
+rotation mapping the marks use, and checks the saved copy three ways: the
+earlier annotations and page content serialize unchanged, the comment reader
+returns exactly one new Highlight with the planned quads, and an independent
+render changes only inside the chosen lines.
+
+The corresponding agent tools are `text_highlight_find`,
+`text_highlight_preview` and `text_highlight_apply`. `text_highlight_find` takes
+a 1-based physical page and 1 to 32 words, and returns at most 25 matches per
+call (`offset` continues), each with `start_word` and `end_word` (positions in
+the page's word sequence, so repeated words are different matches), its
+occurrence N of M, line, the words around it, a displayed rect and whether it is
+selectable. Preview and apply take the source SHA-256, the page, `startWord`,
+`endWord`, the `expectedText` of that range, an author of 1 to 120 characters,
+an optional comment and a color; apply also needs the preview ID and a new
+`output` path, and it is unavailable during live access. To highlight from one
+occurrence to another, use the first match's `start_word` and the second's
+`end_word`. Callers never supply coordinates. An agent's author is always shown
+with "(AI)". Results contain no page image. Documents with scripts, signatures,
+layers or attachments are refused.
+
+Check it with `npm run verify:text-highlight` (public MCP), `pytest
+tests/test_text_highlight_copy.py` in `engine/` (engine), and, on a machine
+that allows a hidden desktop, `scripts/verify-text-highlight-hidden.py` (real
+window). Text drawn rotated in the page's own coordinate space is not supported
+yet and is reported as not selectable.
+
+The **Comments** panel and `binder_comments` also show plain-text replies, grouped
+under the note or highlight they answer. A reply is a visible /Text annotation
+whose /IRT is an indirect reference to a listed parent on the same page and whose
+/RT is absent (the default reply) or /R. Review status (/State, /StateModel) and
+/RT /Group entries are never replies. A target that is missing, shared, unlisted,
+on another page or part of a reference cycle is not followed, nesting stops at
+three levels, at most 20 replies are shown per parent, and every omission is
+counted in `unlisted`. A parent without replies has exactly the flat shape it
+always had. Each row carries its annotation number on the source page and a short
+reference, so two notes with the same author, text and place stay distinguishable.
+
+Choose **Reply…** under a note or highlight in the **Comments** panel to add a
+plain-text reply in a separate copy of its PDF. Enter the full author name and the
+reply, check the preview (drawn from the new copy), and save to a new file. The
+original PDF and the open binder are never edited, earlier annotations (status
+entries included) and page content are kept, and cancel, a destination that
+already exists, or a source that changed after the preview leaves every file
+unchanged. The parent is the exact comment you chose: the renderer sends only the
+opaque comment ID the listing returned for that source revision, and the engine
+re-reads the page, recomputes that identity from the page, slot and object number,
+and writes the reply's /IRT as a reference to that parent's own object. The reply
+is an ordinary comment in any PDF reader, not a LedgerPDF review mark.
+
+The corresponding agent tools are `comment_reply_info`, `comment_reply_preview`
+and `comment_reply_apply`. They take the source path, the 1-based physical page,
+the `sourceCommentId` of a Text or Highlight row from `binder_comments`, the
+source SHA-256, an author of 1 to 120 characters and reply text of 1 to 2,000
+characters. Apply also needs the preview ID and a new `output` path, and it is
+unavailable during live access. An agent's author is always shown with "(AI)".
+Results contain no page image, and the parent's author and text are untrusted
+document content. Documents with scripts, signatures, layers or attachments are
+refused.
+
+Check it with `npm run verify:comment-reply` (public MCP), `pytest
+tests/test_comment_replies.py tests/test_comment_reply_copy.py` in `engine/`
+(engine), `npm run verify:source-comments` (shared listing model) and, on a
+machine that allows a hidden desktop, `scripts/verify-comment-reply-hidden.py`
+(real window).
 
 **Redact a PDF copy** is available in the desktop and touch tools. Choose a
 saved PDF and physical page, then drag across the page or enter the four

@@ -44,11 +44,15 @@ import { checkGraphicAsset, type GraphicAsset } from '../shared/graphic-stamps'
 import { argvOpenTarget } from '../shared/argv-open'
 import { acquireBinderLock, type BinderLease } from '../shared/binder-lock'
 import { authorizeBinderFindSource, findBinderBatch } from './binder-find'
+import { listBinderComments, safeCommentsError } from './source-comments'
 import { registerEditCopyIpc } from './edit-copy'
 import { registerExceptionWorkbookIpc } from './exception-register'
 import { registerFormCopyIpc } from './form-copy'
 import { registerDocumentPropertiesIpc } from './document-properties'
 import { registerExtractPagesIpc } from './extract-pages'
+import { registerNativeNoteIpc } from './native-note'
+import { registerTextHighlightIpc } from './text-highlight'
+import { registerCommentReplyIpc } from './comment-reply'
 import { registerComparePagesIpc } from './compare-pages'
 import { registerPdfAccessibilityIpc } from './pdf-accessibility'
 import { registerRecipientPagePreviewIpc } from './recipient-page-preview'
@@ -914,6 +918,16 @@ function registerIpc(): void {
     return result
   })
 
+  // Same person-opened / live-granted source gate as Find; read-only, no binder state.
+  ipcMain.handle('binder:comments', async (event, request: unknown) => {
+    assertTrustedIpc(event)
+    // Errors can carry file paths; only fixed text crosses to the renderer.
+    const result = await listBinderComments(request, { authorizePath: openedSearchSource, runEngine })
+      .catch((error: unknown) => { throw new Error(safeCommentsError(error)) })
+    assertTrustedIpc(event)
+    return result
+  })
+
   /**
    * Where "Save binder as" should point on a machine we know nothing about.
    *
@@ -970,6 +984,30 @@ function registerIpc(): void {
   registerExceptionWorkbookIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, defaultDir: defaultSaveDir, hiddenDevTest: isDev && backgroundTest })
   registerFormCopyIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest })
   registerExtractPagesIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest, isActiveWorkingCopy })
+  registerNativeNoteIpc({
+    assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest,
+    // Person-opened inputs only, like Edit a copy. An agent-pushed source never receives a note copy.
+    authorizeOriginal: (candidate) => authorizeBinderFindSource(candidate, {
+      allowedInputs, openedInputCanonical, agentSessionCanonical: new Map(), currentAgentRoots: []
+    }),
+    isActiveWorkingCopy
+  })
+  registerTextHighlightIpc({
+    assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest,
+    // Person-opened inputs only, like the sticky note copy. An agent-pushed source never receives a highlight copy.
+    authorizeOriginal: (candidate) => authorizeBinderFindSource(candidate, {
+      allowedInputs, openedInputCanonical, agentSessionCanonical: new Map(), currentAgentRoots: []
+    }),
+    isActiveWorkingCopy
+  })
+  registerCommentReplyIpc({
+    assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest,
+    // Person-opened inputs only, like the sticky note copy. An agent-pushed source never receives a reply copy.
+    authorizeOriginal: (candidate) => authorizeBinderFindSource(candidate, {
+      allowedInputs, openedInputCanonical, agentSessionCanonical: new Map(), currentAgentRoots: []
+    }),
+    isActiveWorkingCopy
+  })
   registerPdfAccessibilityIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest, isActiveWorkingCopy })
   registerDocumentPropertiesIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest, isActiveWorkingCopy })
   registerComparePagesIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest })

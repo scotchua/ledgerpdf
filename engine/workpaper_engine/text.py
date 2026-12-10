@@ -92,8 +92,13 @@ def _painted_pdf_char(text_page, index: int, obj) -> bool:
 
 
 def _page_words(text_page, geom, limit: int, *, painted_only: bool = False,
-                include_angle: bool = False) -> tuple[list[dict], bool]:
-    """Group pdfium's characters into words carrying normalized visual boxes."""
+                include_angle: bool = False, loose: bool = False) -> tuple[list[dict], bool]:
+    """Group pdfium's characters into words carrying normalized visual boxes.
+
+    `loose` asks pdfium for each font's line box (ascent to descent) instead of the glyph's own
+    ink box, so every word of a line shares one height. Text highlights use it; the default is
+    unchanged for every other caller.
+    """
     words: list[dict] = []
     n = text_page.count_chars()
     if limit <= 0:
@@ -148,7 +153,7 @@ def _page_words(text_page, geom, limit: int, *, painted_only: bool = False,
             if not flush():
                 return words, True
             continue
-        left, bottom, right, top = text_page.get_charbox(i)
+        left, bottom, right, top = text_page.get_charbox(i, loose=True) if loose else text_page.get_charbox(i)
         # All four corners: at /Rotate 90/270 the axes swap, so transforming
         # only two corners would not bound the word.
         xs, ys = [], []
