@@ -34,6 +34,7 @@ from .probe import probe_pdf
 from .sheets import read_cells
 from .sources import materialize_source
 from .text import extract_text
+from .page_export import export_pages
 
 
 def _open_binder(path: str) -> dict:
@@ -162,6 +163,8 @@ def handle(command: dict) -> dict:
         return {"ok": True, "result": recipient_page_preview(command)}
     if cmd == "export":
         return {"ok": True, "result": export_binder(command["binder"])}
+    if cmd == "page_export":
+        return {"ok": True, "result": export_pages(command)}
     if cmd == "open_binder":
         return {"ok": True, "binder": _open_binder(command["path"])}
     if cmd == "clean_copy":

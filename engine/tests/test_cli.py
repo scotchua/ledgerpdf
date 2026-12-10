@@ -27,6 +27,11 @@ install("workpaper_engine.probe", probe_pdf=lambda path: {"path": path})
 install("workpaper_engine.sheets", read_cells=lambda path: {"path": path})
 install("workpaper_engine.sources", materialize_source=lambda path: path)
 install("workpaper_engine.text", extract_text=lambda spec: spec)
+install("workpaper_engine.graphic_stamps",
+        canonicalize_stamp=lambda cmd: {},
+        normalized_asset=lambda asset: asset)
+install("workpaper_engine.page_export",
+        export_pages=lambda cmd: {"files": [], "pages": 0, "format": "png"})
 runpy.run_module("workpaper_engine.cli", run_name="__main__")
 """
 
