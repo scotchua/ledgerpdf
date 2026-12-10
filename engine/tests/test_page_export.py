@@ -9,6 +9,7 @@ from reportlab.pdfgen.canvas import Canvas
 
 from workpaper_engine.page_export import export_pages
 from workpaper_engine.extract_pages import ExtractRefusal
+from workpaper_engine.pdf_snapshot import read_pdf_snapshot
 
 
 def make_pdf(path, pages=3, text="Hello World", pagesize=(400, 300)):
@@ -341,3 +342,95 @@ def test_export_jpeg_format_and_size(tmp_path):
     img = Image.open(res["files"][0])
     assert img.format == "JPEG"
     assert img.size == (200, 100)
+
+
+def test_partial_write_rollback(tmp_path, monkeypatch):
+    source = tmp_path / "doc.pdf"
+    make_pdf(source, pages=2)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    call_count = 0
+    original_save = Image.Image.save
+    def fake_save(self, fp, format=None, **params):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 2:
+            raise RuntimeError("simulated save failure")
+        return original_save(self, fp, format=format, **params)
+    monkeypatch.setattr(Image.Image, "save", fake_save)
+    with pytest.raises(RuntimeError, match="simulated save failure"):
+        export_pages({
+            "path": str(source),
+            "pages": [1, 2],
+            "format": "png",
+            "output_dir": str(out_dir),
+        })
+    assert len(list(out_dir.iterdir())) == 0
+
+
+def test_source_hash_change_rollback(tmp_path, monkeypatch):
+    source = tmp_path / "doc.pdf"
+    make_pdf(source, pages=1)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    original = read_pdf_snapshot
+    call_count = 0
+    def fake_read_snapshot(path, operation):
+        nonlocal call_count
+        call_count += 1
+        data, digest = original(path, operation=operation)
+        if call_count == 2:
+            return data, "differentdigest"
+        return data, digest
+    monkeypatch.setattr("workpaper_engine.page_export.read_pdf_snapshot", fake_read_snapshot)
+    with pytest.raises(ExtractRefusal, match="PAGE_EXPORT_SOURCE_CHANGED"):
+        export_pages({
+            "path": str(source),
+            "pages": [1],
+            "format": "png",
+            "output_dir": str(out_dir),
+        })
+    assert len(list(out_dir.iterdir())) == 0
+
+
+def test_bool_page_refused(tmp_path):
+    source = tmp_path / "doc.pdf"
+    make_pdf(source, pages=1)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    with pytest.raises(ExtractRefusal, match="PAGE_EXPORT_INVALID_PAGES"):
+        export_pages({
+            "path": str(source),
+            "pages": [True],
+            "format": "png",
+            "output_dir": str(out_dir),
+        })
+
+
+def test_bool_scale_refused(tmp_path):
+    source = tmp_path / "doc.pdf"
+    make_pdf(source, pages=1)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    with pytest.raises(ExtractRefusal, match="PAGE_EXPORT_INVALID_SCALE"):
+        export_pages({
+            "path": str(source),
+            "pages": [1],
+            "format": "png",
+            "scale": True,
+            "output_dir": str(out_dir),
+        })
+
+
+def test_list_page_refused(tmp_path):
+    source = tmp_path / "doc.pdf"
+    make_pdf(source, pages=1)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    with pytest.raises(ExtractRefusal, match="PAGE_EXPORT_INVALID_PAGES"):
+        export_pages({
+            "path": str(source),
+            "pages": [[1]],
+            "format": "png",
+            "output_dir": str(out_dir),
+        })

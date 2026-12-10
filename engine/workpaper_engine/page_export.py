@@ -31,6 +31,10 @@ def export_pages(command: dict) -> dict:
     pages = command.get("pages")
     if not isinstance(pages, list) or not 1 <= len(pages) <= MAX_PAGES:
         _refuse("PAGE_EXPORT_INVALID_PAGES", "Choose 1 to 500 pages.")
+    # Validate each entry is an integer (not bool, not list, etc.)
+    for p in pages:
+        if type(p) is not int:
+            _refuse("PAGE_EXPORT_INVALID_PAGES", f"Invalid page number: {p}")
     # Reject duplicate page numbers early
     if len(set(pages)) != len(pages):
         _refuse("PAGE_EXPORT_INVALID_PAGES", "Duplicate page numbers are not allowed.")
@@ -61,10 +65,13 @@ def export_pages(command: dict) -> dict:
             # Collect page dimensions (width, height in points)
             page_dims = {}
             for i, page in enumerate(pdf.pages, start=1):
-                mb = page.MediaBox
-                w = float(mb[2] - mb[0])
-                h = float(mb[3] - mb[1])
-                page_dims[i] = (w, h)
+                try:
+                    mb = page.MediaBox
+                    w = float(mb[2] - mb[0])
+                    h = float(mb[3] - mb[1])
+                    page_dims[i] = (w, h)
+                except Exception:
+                    _refuse("PAGE_EXPORT_UNSUPPORTED_PDF", "The PDF contains a page with a missing or malformed MediaBox.")
     except pikepdf.PdfError:
         _refuse("PAGE_EXPORT_UNSUPPORTED_PDF", "The file is not a readable PDF.")
 
@@ -113,6 +120,7 @@ def export_pages(command: dict) -> dict:
                         finally:
                             textpage.close()
                         with open(output_paths[idx], "x", encoding="utf-8") as f:
+                            created.append(output_paths[idx])
                             f.write(text)
                     else:
                         try:
@@ -124,11 +132,11 @@ def export_pages(command: dict) -> dict:
                         finally:
                             bitmap.close()
                         with open(output_paths[idx], "xb") as f:
+                            created.append(output_paths[idx])
                             if fmt == "jpeg":
                                 pil_image.save(f, "JPEG", quality=JPEG_QUALITY)
                             else:
                                 pil_image.save(f, "PNG")
-                    created.append(output_paths[idx])
                 finally:
                     page.close()
         finally:
