@@ -134,8 +134,10 @@ def _name_tree_get(node, key: bytes):
     found = []
     while stack:
         current, depth = stack.pop()
-        if not isinstance(current, Dictionary) or depth > _NAME_TREE_DEPTH:
+        if not isinstance(current, Dictionary):
             continue
+        if depth > _NAME_TREE_DEPTH:
+            return None
         if current.is_indirect:
             if current.objgen in seen:
                 continue

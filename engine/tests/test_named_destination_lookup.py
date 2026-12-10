@@ -96,3 +96,17 @@ def test_unsupported_destination_value_still_warns():
     pdf, p = _pdf()
     _tree(pdf, [(b"bad", Dictionary(S=Name("/URI")))])
     assert resolve_destination(pdf, String(b"bad"), {}).problem == "unresolved"
+
+
+def test_exceeding_depth_limit_returns_none():
+    pdf, p = _pdf()
+    key = b"dup"
+    # Build a chain of Kids deeper than _NAME_TREE_DEPTH (32).
+    leaf = Dictionary(Names=Array([String(key), _dest(p[0])]))
+    node = leaf
+    for _ in range(33):
+        node = Dictionary(Kids=Array([node]))
+    shallow = Dictionary(Names=Array([String(key), _dest(p[1])]))
+    root_dests = Dictionary(Kids=Array([shallow, node]))
+    pdf.Root.Names = pdf.make_indirect(Dictionary(Dests=root_dests))
+    assert lookup_named(pdf, String(key)) is None
