@@ -296,3 +296,19 @@ def test_small_decimal_operands_survive_probe_save_reopen_and_export(tmp_path):
 ])
 def test_checked_view_rules(mode, args, ok):
     assert (checked_view(mode, args) is not None) is ok
+
+
+def test_bare_integer_out_of_range_is_unresolved(tmp_path):
+    source = tmp_path / "source.pdf"
+    with pikepdf.new() as pdf:
+        pdf.add_blank_page(page_size=(612, 792))
+        _write_outline(pdf, [
+            ("out-of-range", {"Dest": Array([5])}),
+        ])
+        pdf.save(source)
+    info = probe_pdf(str(source))
+    nodes = _by_title(info)
+    assert nodes["out-of-range"]["dest_page"] is None
+    assert "dest" not in nodes["out-of-range"]
+    warnings = " ".join(info["warnings"])
+    assert "does not resolve to a page" in warnings

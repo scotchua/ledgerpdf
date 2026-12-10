@@ -134,8 +134,10 @@ def _name_tree_get(node, key: bytes):
     found = []
     while stack:
         current, depth = stack.pop()
-        if not isinstance(current, Dictionary) or depth > _NAME_TREE_DEPTH:
+        if not isinstance(current, Dictionary):
             continue
+        if depth > _NAME_TREE_DEPTH:
+            return None
         if current.is_indirect:
             if current.objgen in seen:
                 continue
@@ -198,6 +200,8 @@ def resolve_destination(pdf: pikepdf.Pdf, value, page_map: dict) -> Resolved:
     first = value[0]
     if isinstance(first, int) and not isinstance(first, bool):
         # Historical behaviour: a bare index is a page number, never a view.
+        if first < 0 or first >= len(page_map):
+            return Resolved(None, None, "unresolved")
         return Resolved(first, None, "view")
     page = page_map.get(getattr(first, "objgen", None))
     if page is None:
