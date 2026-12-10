@@ -3220,6 +3220,83 @@ registerTool(
 )
 
 registerTool(
+  'pdf_page_export',
+  {
+    title: 'Export PDF pages as PNG images',
+    description: 'Export chosen pages of a PDF as PNG images. The source PDF is never changed and existing files are never overwritten.',
+    inputSchema: {
+      path: z.string().describe('Source .pdf path in an approved folder'),
+      pages: z.array(z.number().int().positive()).min(1).describe('1‑based page numbers to export'),
+      format: z.enum(['png']).default('png').describe('Image format (only png)'),
+      scale: z.number().positive().max(8).optional().describe('Scale factor (1 = original resolution, max 8)'),
+      output_dir: z.string().describe('Existing folder in an approved folder to write the images')
+    }
+  },
+  async ({ path: p, pages, format, scale, output_dir }) => {
+    try {
+      const source = resolveAllowedPath(p, { mustExist: true, purpose: 'exporting pages' })
+      const outputDir = resolveAllowedPath(output_dir, { mustExist: true, purpose: 'writing exported page images' })
+      const cmd: Record<string, unknown> = { cmd: 'page_export', path: source, pages, format, output_dir: outputDir }
+      if (scale !== undefined) cmd.scale = scale
+      const r = await runEngine(cmd)
+      if (!r.ok) return fail(`page export refused: ${r.error}`)
+      return text(JSON.stringify(r.result, null, 2))
+    } catch (error) {
+      return fail(`page export refused: ${(error as Error).message}`)
+    }
+  }
+)
+
+registerTool(
+  'pdf_sanitize_copy',
+  {
+    title: 'Create a sanitized PDF copy',
+    description: 'Write a sanitized copy of a PDF (metadata, scripts, attachments, hidden content removed) to a new file. The source is never changed and existing files are never overwritten.',
+    inputSchema: {
+      path: z.string().describe('Source .pdf path in an approved folder'),
+      output: z.string().describe('New .pdf path in an approved folder')
+    }
+  },
+  async ({ path: p, output }) => {
+    try {
+      const source = resolveAllowedPath(p, { mustExist: true, purpose: 'sanitizing a PDF' })
+      const target = resolveNewEditCopyPdf(output, source)
+      const r = await runEngine({ cmd: 'sanitize_copy', path: source, output_path: target })
+      if (!r.ok) return fail(`sanitize refused: ${r.error}`)
+      return text(JSON.stringify(r.result, null, 2))
+    } catch (error) {
+      return fail(`sanitize refused: ${(error as Error).message}`)
+    }
+  }
+)
+
+registerTool(
+  'pdf_compress_copy',
+  {
+    title: 'Create a compressed PDF copy',
+    description: 'Write a smaller copy of a PDF by downsampling images. The source is never changed and existing files are never overwritten.',
+    inputSchema: {
+      path: z.string().describe('Source .pdf path in an approved folder'),
+      output: z.string().describe('New .pdf path in an approved folder'),
+      max_image_dpi: z.number().int().min(72).max(600).optional().describe('Maximum image DPI (72–600)')
+    }
+  },
+  async ({ path: p, output, max_image_dpi }) => {
+    try {
+      const source = resolveAllowedPath(p, { mustExist: true, purpose: 'compressing a PDF' })
+      const target = resolveNewEditCopyPdf(output, source)
+      const cmd: Record<string, unknown> = { cmd: 'compress_copy', path: source, output_path: target }
+      if (max_image_dpi !== undefined) cmd.max_image_dpi = max_image_dpi
+      const r = await runEngine(cmd)
+      if (!r.ok) return fail(`compress refused: ${r.error}`)
+      return text(JSON.stringify(r.result, null, 2))
+    } catch (error) {
+      return fail(`compress refused: ${(error as Error).message}`)
+    }
+  }
+)
+
+registerTool(
   'binder_import_bookmark_template',
   {
     title: 'Read reusable bookmark template',
