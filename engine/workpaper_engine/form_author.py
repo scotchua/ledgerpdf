@@ -49,6 +49,7 @@ _ROW_KEYS = {"kind", "name", "page_number", "rect"}
 # leading or trailing space.
 _NAME = re.compile(r"[\x21-\x2d\x2f-\x7e](?:[\x20-\x2d\x2f-\x7e]*[\x21-\x2d\x2f-\x7e])?")
 _ASCENT = 0.75  # a little above Helvetica's 0.718 so saved text always fits
+MAX_SCAN_OBJECTS = 200_000
 
 
 class FormAuthorRefusal(FormCopyRefusal):
@@ -162,7 +163,11 @@ def _scan(pdf):
     for page in pdf.pages:
         if Name("/AA") in page.obj:
             _refuse("FORM_UNSAFE_DOCUMENT", "Scripted PDFs are not supported.")
+    scanned = 0
     for obj in pdf.objects:
+        scanned += 1
+        if scanned > MAX_SCAN_OBJECTS:
+            _refuse("FORM_UNSAFE_DOCUMENT", "This PDF is too large to check safely.")
         if isinstance(obj, (Dictionary, Stream)) and (
                 Name("/ByteRange") in obj or obj.get(Name("/Type")) == Name("/Sig") or
                 Name("/JS") in obj or Name("/JavaScript") in obj or Name("/OC") in obj):
