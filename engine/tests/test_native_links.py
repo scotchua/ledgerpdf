@@ -5,6 +5,7 @@ from __future__ import annotations
 import pikepdf
 import pytest
 from pikepdf import Array, Dictionary, Name, String
+from decimal import Decimal
 
 from workpaper_engine import binder, native_links, session_store
 
@@ -41,10 +42,15 @@ def _add_tree(pdf, entries: list[tuple[str, object]]) -> None:
         Dictionary(Kids=Array([decoy, leaf]))))
 
 
-def _source(path, prefix: str, *, store: str, kind: str, target: int, anchor: list) -> None:
+def _source(path, prefix: str, *, store: str, kind: str, target: int, anchor: list | bytes) -> None:
     with pikepdf.new() as pdf:
         _pages(pdf, 3, prefix)
-        dest = Array([pdf.pages[target].obj, *anchor])
+        if isinstance(anchor, bytes):
+            # Parsed whole: pikepdf zeroes tiny reals placed in a Python-built Array.
+            dest = pikepdf.Object.parse(b"[0 " + anchor + b"]")
+            dest[0] = pdf.pages[target].obj
+        else:
+            dest = Array([pdf.pages[target].obj, *anchor])
         if store in ("tree", "both"):
             _add_tree(pdf, [(NAME, dest)])
         if store in ("legacy", "both"):
@@ -391,3 +397,16 @@ def test_tree_depth_is_bounded_and_overdeep_tree_is_refused(tmp_path, depth, fou
         else:
             assert any("named link" in w for w in result["link_warnings"])
             assert _destinations(pdf) == {}
+
+
+def test_tiny_nonzero_coordinate_is_preserved(tmp_path) -> None:
+    path = tmp_path / "tiny.pdf"
+    _source(path, "A", store="tree", kind="dest", target=1,
+            anchor=b"/XYZ 72 600 0.0000001")
+    result = _export(tmp_path, {"a": path}, [("a", 0), ("a", 1)], flatten=True)
+    assert result["link_warnings"] == []
+    with pikepdf.open(tmp_path / "out.pdf") as pdf:
+        dests = _destinations(pdf)
+        assert "A0" in dests
+        _, _, args = dests["A0"]
+        assert args[2] != 0.0

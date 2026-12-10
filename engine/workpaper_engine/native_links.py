@@ -37,6 +37,7 @@ from decimal import Decimal
 
 import pikepdf
 from pikepdf import Array, Dictionary, Name, String
+from .outline_dest import build_dest
 
 MAX_ENTRIES = 200_000
 MAX_NODES = 100_000
@@ -418,7 +419,10 @@ def remap_native_links(out: pikepdf.Pdf, frozen: dict[str, _Frozen],
                 if not candidates:
                     raise _Unusable("the target page is not in the binder")
                 destination = candidates[min(ordinals[position], len(candidates) - 1)]
-                dest = Array([out.pages[destination].obj, Name(target[1]), *target[2]])
+                try:
+                    dest = build_dest(out.pages[destination].obj, target[1][1:], list(target[2]))
+                except ValueError:
+                    raise _Unusable("the target view is unsupported")
             except _Unusable as exc:
                 if named:
                     warnings.append(f"Page {position + 1}: a named link was removed ({exc}).")
