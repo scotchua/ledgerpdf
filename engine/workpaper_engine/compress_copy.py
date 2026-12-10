@@ -50,8 +50,11 @@ def _open(data):
 
 def _preflight(pdf):
     root = pdf.Root
-    if any(key in root for key in ("/AcroForm", "/Perms", "/SigFlags", "/OpenAction", "/AA", "/JavaScript", "/JS")):
-        _unsupported("Interactive or signed PDFs are unsupported.")
+    if "/Perms" in root:
+        _unsupported("The PDF contains digital signatures.")
+    acroform = root.get("/AcroForm")
+    if isinstance(acroform, Dictionary) and "/SigFlags" in acroform:
+        _unsupported("The PDF contains digital signatures.")
     for obj in pdf.objects:
         if isinstance(obj, Dictionary) and obj.get("/Type") == Name.Sig:
             _unsupported("The PDF contains digital signatures.")
@@ -74,6 +77,8 @@ def _image_info(xobj):
         return None
     bpc = xobj.get("/BitsPerComponent", 8)
     if bpc != 8:
+        return None
+    if xobj.get("/ImageMask", False):
         return None
     cs = xobj.get("/ColorSpace")
     if isinstance(cs, Name):
@@ -109,9 +114,8 @@ def _downsample_image(xobj, max_dpi, page_mediabox_width_pt):
     dpi = _effective_dpi(width, page_mediabox_width_pt)
     if dpi is None or dpi <= max_dpi:
         return False, "dpi_ok"
-    raw = xobj.read_raw_bytes()
     try:
-        img = Image.open(BytesIO(raw))
+        img = pikepdf.PdfImage(xobj).as_pil_image()
     except Exception:
         return False, "decode_error"
     if img.mode not in ("RGB", "L"):
@@ -179,7 +183,9 @@ def compress_copy(command: dict) -> dict:
                     obj = ref
                     if not isinstance(obj, Stream):
                         continue
-                    if _image_info(obj) is None:
+                    info = _image_info(obj)
+                    if info is None:
+                        images_skipped += 1
                         continue
                     success, reason = _downsample_image(obj, max_dpi, width_pt)
                     if success:
@@ -193,14 +199,14 @@ def compress_copy(command: dict) -> dict:
         output_data = buffer.getvalue()
         if len(output_data) > MAX_SOURCE_BYTES:
             _unsupported("The compressed copy exceeds 128 MiB.")
+    with _open(output_data) as verify_pdf:
+        if len(verify_pdf.pages) != page_count:
+            raise CompressRefusal("COMPRESS_VERIFY_FAILED", "The compressed copy has a different page count.")
     try:
         result_path = publish_new_pdf(output_path, output_data,
                                       before_publish=lambda: _snapshot(path, source_digest))
     except FileExistsError:
         raise CompressRefusal("COMPRESS_OUTPUT_EXISTS", "Choose a new destination filename.") from None
-    with _open(output_data) as verify_pdf:
-        if len(verify_pdf.pages) != page_count:
-            raise CompressRefusal("COMPRESS_VERIFY_FAILED", "The compressed copy has a different page count.")
     bytes_after = len(output_data)
     return {
         "output_path": result_path,
