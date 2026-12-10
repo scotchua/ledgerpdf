@@ -47,6 +47,8 @@ def sanitize_copy(command: dict) -> dict:
         pdf = pikepdf.open(BytesIO(data), attempt_recovery=False, inherit_page_attributes=True)
     except PasswordError:
         raise SanitizeRefusal("SANITIZE_ENCRYPTED", "Encrypted PDFs cannot be sanitized.") from None
+    except pikepdf.PdfError as exc:
+        raise SanitizeRefusal("SANITIZE_UNSUPPORTED_PDF", str(exc)) from exc
     try:
         if pdf.is_encrypted:
             raise SanitizeRefusal("SANITIZE_ENCRYPTED", "Encrypted PDFs cannot be sanitized.")
@@ -157,11 +159,16 @@ def sanitize_copy(command: dict) -> dict:
         pdf.save(buffer, deterministic_id=True)
         out_data = buffer.getvalue()
 
-        if sha256(data).hexdigest() != original_hash:
-            raise SanitizeRefusal("SANITIZE_SOURCE_MODIFIED", "Source was modified during sanitization.")
+        def _check_source_unchanged():
+            try:
+                current_data = Path(path).read_bytes()
+            except OSError:
+                raise SanitizeRefusal("SANITIZE_SOURCE_CHANGED", "The saved source is no longer available.") from None
+            if sha256(current_data).hexdigest() != original_hash:
+                raise SanitizeRefusal("SANITIZE_SOURCE_MODIFIED", "Source was modified during sanitization.")
 
         try:
-            published = publish_new_pdf(str(output), out_data)
+            published = publish_new_pdf(str(output), out_data, before_publish=_check_source_unchanged)
         except FileExistsError:
             raise SanitizeRefusal("SANITIZE_OUTPUT_EXISTS", "Output file already exists.") from None
 
