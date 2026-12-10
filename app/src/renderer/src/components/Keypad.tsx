@@ -26,6 +26,7 @@ import {
   type TapeInsertPreview
 } from '../tape-insert'
 import { placementFieldKey } from '../tape-ui-routing'
+import type { TapeEvidenceOrigin } from '../tape-evidence-origin'
 import { formatCalculatorMemoryCents, readCalculatorMemory } from '../calculator-memory'
 import {
   TAPE_OPS,
@@ -151,7 +152,7 @@ export function Keypad({
   /** Inserts one reviewed amount before a row as one undoable step, only if the live tape still matches. */
   onInsertAmount: (preview: TapeInsertPreview) => TapeInsertOutcome
   onPickSource: (index: number | null, candidate: TapeSourceCandidate) => void
-  onJumpSource: (source: TapeSource) => void
+  onJumpSource: (source: TapeSource, origin?: TapeEvidenceOrigin) => void
   onCompareStated: (raw: string, choice: TapeSourceCandidate | undefined, chosenRevision: number | undefined,
     signal: AbortSignal) => Promise<void>
   onBackToTape: () => void
@@ -573,7 +574,8 @@ export function Keypad({
           const pageNumber = entry.source ? session.pages.findIndex((page) => page.id === entry.source?.page) + 1 : 0
           const label = entry.source?.context?.trim() || (pageNumber ? `Printed figure on page ${pageNumber}` : 'Manual line')
           return <button key={index} type="button" className="kp-review-source"
-            onClick={() => entry.source ? onJumpSource(entry.source) : openRowSource(index)}
+            data-origin-tape={tape.id} data-origin-line={index} data-origin-surface="review"
+            onClick={() => entry.source ? onJumpSource(entry.source, { tapeId: tape.id, index, entry, surface: 'review' }) : openRowSource(index)}
             aria-label={`Line ${index + 1}, ${label}, ${entry.op} ${formatAmount(entry.value)}, ${entry.source ? 'view printed figure' : 'link source'}`}>
             <span className="kp-review-name">Line {index + 1} · {label}{entry.addedBy === 'agent' &&
               <span className="kp-agent-attribution" aria-label="Added by agent"> · AI added</span>}</span>
@@ -623,7 +625,8 @@ export function Keypad({
             <span className="kp-res">{formatAmount(running[i])}</span>
             <span className="kp-source-controls">
               <button className={`kp-source-button${e.source ? ' is-linked' : ''}`} title={e.source ? 'Jump to printed figure' : 'Link this line to a printed figure'}
-                onClick={() => e.source ? onJumpSource(e.source) : openRowSource(i)}>{e.source ? 'View' : 'Link'}</button>
+                data-origin-tape={tape.id} data-origin-line={i} data-origin-surface="row"
+                onClick={() => e.source ? onJumpSource(e.source, { tapeId: tape.id, index: i, entry: e, surface: 'row' }) : openRowSource(i)}>{e.source ? 'View' : 'Link'}</button>
               {e.source && <><button title="Relink printed figure" onClick={() => openRowSource(i)}>↻</button>
                 <button title="Unlink this line" onClick={() => onEditEntry(i, { source: undefined })}>×</button></>}
             </span>

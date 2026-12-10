@@ -44,6 +44,7 @@ import {
   beginGesture, finishGesture, isLive, stepGesture,
   type HistoryStacks, type HistoryTransition, type TapeGesture
 } from './tape-history'
+import { evidenceOriginCurrent, resolveOriginFocus, type TapeEvidenceOrigin } from './tape-evidence-origin'
 import { placementPercent, placeTapeOnce, type TapePlacementOutcome } from './tape-placement'
 import { commitTapePaste, pasteOutcomeMessage, type TapePasteOutcome, type TapePastePreview } from './tape-paste'
 import { commitTapeInsert, insertOutcomeMessage, type TapeInsertOutcome, type TapeInsertPreview } from './tape-insert'
@@ -311,6 +312,10 @@ export default function App(): React.JSX.Element {
   const [sourceJumpSeq, setSourceJumpSeq] = useState(0)
   const sourceJumpRequest = useRef(0)
   const [backToTapeSeq, setBackToTapeSeq] = useState(0)
+  const evidenceOrigin = useRef<TapeEvidenceOrigin | null>(null)
+  const pendingOriginFocus = useRef<TapeEvidenceOrigin | null>(null)
+  const latestSession = useRef(session)
+  latestSession.current = session
   const [findOpen, setFindOpen] = useState(false)
   const [editCopyOpen, setEditCopyOpen] = useState(false)
   /** The page a sticky-note copy was opened on, fixed at open so a later page change cannot retarget it. */
@@ -493,6 +498,36 @@ export default function App(): React.JSX.Element {
       holdsHighlight(tape.footing?.statedSource) || tape.entries.some((entry) => holdsHighlight(entry.source)))
     if (!displayedSourceHighlight || !stillLinked || !tapeSourceAvailable(session, sourceHighlight)) setSourceHighlight(null)
   }, [session, sourceHighlight, displayedSourceHighlight])
+  // Explicit Back only: return focus to the exact control that opened the
+  // evidence. The card or tape slot may mount a frame later, so retry briefly;
+  // a newer jump/back clears the pending origin and ends the retries.
+  useEffect(() => {
+    const origin = pendingOriginFocus.current
+    if (!backToTapeSeq || !origin) return
+    let frame = 0
+    let tries = 0
+    const attempt = (): void => {
+      if (pendingOriginFocus.current !== origin) return
+      const { stale, control } = resolveOriginFocus(
+        latestSession.current.tapes, origin, document.querySelectorAll<HTMLElement>('[data-origin-tape]'))
+      if (stale) {
+        pendingOriginFocus.current = null
+        return
+      }
+      if (control) {
+        pendingOriginFocus.current = null
+        if (control.closest('.keypad')) {
+          control.focus()
+          control.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+        } else control.focus({ preventScroll: true })
+        return
+      }
+      if (++tries < 12) frame = requestAnimationFrame(attempt)
+      else pendingOriginFocus.current = null
+    }
+    frame = requestAnimationFrame(attempt)
+    return () => cancelAnimationFrame(frame)
+  }, [backToTapeSeq])
   // The binder's own attribution wins; the machine's stored initials are the
   // default a fresh session starts from. Falling back here is what keeps the
   // palette's initials button live on a new binder instead of a dead dash.
@@ -1904,9 +1939,12 @@ export default function App(): React.JSX.Element {
     apply(next, `Linked ${formatAmount(candidate.value)} to a printed figure.`)
   }, [activeTapeId, session, apply])
 
-  const jumpTapeSource = useCallback(async (target: TapeSource) => {
+  const jumpTapeSource = useCallback(async (target: TapeSource, origin?: TapeEvidenceOrigin) => {
     cancelFindSelection()
     const request = ++sourceJumpRequest.current
+    // Remember the exact control (tape + line), or forget any earlier one.
+    evidenceOrigin.current = origin ?? null
+    pendingOriginFocus.current = null
     const page = session.pages.find((item) => item.id === target.page)
     const container = page ? sourceOf(session, page) : undefined
     if (!page || !container?.fingerprint?.sha256 || !tapeSourceAvailable(session, target)) {
@@ -4634,6 +4672,10 @@ export default function App(): React.JSX.Element {
             // quick tap. Back wins over every earlier source jump.
             cancelFindSelection()
             sourceJumpRequest.current += 1
+            // Only a still-identical line gets its control back; otherwise the
+            // existing tape fallback stands.
+            pendingOriginFocus.current = evidenceOriginCurrent(activeTape, evidenceOrigin.current)
+              ? evidenceOrigin.current : null
             setSourceHighlight(null)
             setCurrentId(activeTape.page)
             setSelected(new Set([activeTape.page]))
