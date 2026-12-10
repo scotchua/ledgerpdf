@@ -188,6 +188,14 @@ Versioning once a stable compatibility promise is published.
 
 ### Fixed
 
+- Imported bookmarks keep their native destination view (XYZ with empty axes and
+  zoom, Fit, FitB, FitH, FitBH, FitV, FitBV, FitR) instead of always opening as
+  Fit. Internal named destinations are resolved to explicit ones. The page is
+  remapped through reorder, insert, delete, repeat, save and reopen; a re-targeted
+  or newly authored bookmark stays page-level. Web, launch, script, remote and
+  chained actions are never carried into a binder, and import (desktop and
+  agent) reports bookmarks that could not be kept exactly. No format change:
+  older binders still open with page-level destinations.
 - Calculator tape captions and drags are now undoable. A focused caption edit
   and a drag each make one undo step while the binder updates live. A tap, an
   unchanged caption, a drag back to the start, or a cancelled drag adds no step

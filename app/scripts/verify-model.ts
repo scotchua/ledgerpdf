@@ -797,6 +797,56 @@ async function main(): Promise<number> {
     nulTree.map((b) => b.title).join(' | ')
   )
 
+  // --- native bookmark views ride with the imported page, not the position.
+  {
+    const view = { mode: 'XYZ', args: [72, null, 1.5] }
+    const destProbe: ProbeWire = {
+      path: '/synthetic/dest.pdf', n_pages: 3, kind: 'pdf',
+      pages: [0, 1, 2].map((index) => ({ index, rotate: 0, mediabox: [0, 0, 612, 792], cropbox: null })),
+      outline: [
+        { title: 'Native', dest_page: 1, dest: view as never, children: [] },
+        // FitR inverted, extra operand and a non-finite operand are not safe views.
+        { title: 'Inverted', dest_page: 0, dest: { mode: 'FitR', args: [9, 9, 1, 1] } as never, children: [] },
+        { title: 'Wrong count', dest_page: 0, dest: { mode: 'XYZ', args: [1, 2] } as never, children: [] },
+        { title: 'Not finite', dest_page: 0, dest: { mode: 'FitH', args: [Infinity] } as never, children: [] },
+        { title: 'Unresolved', dest_page: null, dest: view as never, children: [] }
+      ]
+    }
+    const withDest = addSource(newSession(), destProbe)
+    const nodes = (s: Session) => buildBookmarks(s, { collapseSingleSource: true })
+    const native = (s: Session) => nodes(s).find((n) => n.title === 'Native')
+    check(
+      'imported native view is kept on the bookmark; unsafe views fall back to page-level',
+      JSON.stringify(native(withDest)?.dest) === JSON.stringify(view) &&
+        nodes(withDest).filter((n) => ['Inverted', 'Wrong count', 'Not finite'].includes(n.title))
+          .every((n) => n.dest === undefined && n.page === withDest.pages[0].id) &&
+        !nodes(withDest).some((n) => n.title === 'Unresolved'),
+      JSON.stringify(nodes(withDest))
+    )
+    const moved = movePages(withDest, [withDest.pages[1].id], 0)
+    check(
+      'native view follows its page through a reorder and a save/reopen',
+      native(moved)?.page === withDest.pages[1].id &&
+        (() => {
+          const again = parseSession(JSON.parse(JSON.stringify(moved)))
+          return 'session' in again && JSON.stringify(native(again.session)?.dest) === JSON.stringify(view)
+        })() &&
+        JSON.stringify(toExportSpec(moved, '/tmp/out.pdf').bookmarks.find((n) => n.title === 'Native')?.dest) ===
+          JSON.stringify(view)
+    )
+    check(
+      'deleting the target page drops the bookmark; re-targeting drops the old view',
+      !nodes(deletePages(withDest, [withDest.pages[1].id])).some((n) => n.title === 'Native') &&
+        native(assignBookmarkPage(withDest, native(withDest)!.key, withDest.pages[2].id))?.dest === undefined &&
+        native(assignBookmarkPage(withDest, native(withDest)!.key, withDest.pages[1].id))?.dest !== undefined
+    )
+    const authored = addBookmark(withDest, withDest.pages[1].id, 'Mine')
+    check(
+      'newly authored bookmarks stay page-level',
+      nodes(authored.session).find((n) => n.title === 'Mine')?.dest === undefined
+    )
+  }
+
   // --- page-count stripping has to survive whatever a human typed in Acrobat
   const nasty: Array<[string, string]> = [
     ['General_Ledger (2 pages)', 'General_Ledger'],

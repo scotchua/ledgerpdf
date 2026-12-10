@@ -19,6 +19,7 @@ from .images import is_image, probe_image
 from .documents import is_doc, probe_doc
 from .sheets import is_sheet, probe_sheet
 from .page_labels import explicit_page_labels
+from .outline_dest import resolve_destination
 
 
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
@@ -77,19 +78,52 @@ def _resolve_dest_page(dest, page_map: dict[tuple[int, int], int]) -> int | None
         return None
 
 
-def _outline_to_dicts(items, page_map) -> list[dict]:
+_OUTLINE_NOTICES = (
+    ("missing", "{n} bookmark(s) have no destination and were not imported."),
+    ("unresolved", "{n} bookmark(s) point at a destination that does not resolve to a page in "
+                   "this file (missing named destination or page) and were not imported."),
+    ("action", "{n} bookmark(s) run an action other than going to a page in this file "
+               "(web link, launch, script or another file) and were not imported."),
+    ("view", "{n} bookmark(s) kept their page but not their exact view position "
+             "(unsupported or invalid destination values); they open the page fit to the window."),
+    ("extra", "{n} bookmark(s) had extra actions that were not carried over."),
+)
+
+
+def _outline_destination(pdf, item, page_map, report: dict[str, int]) -> tuple[int | None, dict | None]:
+    """Page and view of an outline entry. Only internal GoTo is ever read."""
+    raw = item.obj
+    if not isinstance(raw, pikepdf.Dictionary):
+        resolved = resolve_destination(pdf, item.destination, page_map)
+    else:
+        action = raw.get("/A")
+        value = raw.get("/Dest")
+        is_dict = isinstance(action, pikepdf.Dictionary)
+        if value is None and action is not None:
+            if not is_dict or action.get("/S") != Name("/GoTo") or Name("/F") in action:
+                report["action"] = report.get("action", 0) + 1
+                return None, None
+            value = action.get("/D")
+        if action is not None and (raw.get("/Dest") is not None or
+                                   (is_dict and Name("/Next") in action)):
+            # Never carried: the output is rebuilt from page and view alone.
+            report["extra"] = report.get("extra", 0) + 1
+        resolved = resolve_destination(pdf, value, page_map)
+    if resolved.problem:
+        report[resolved.problem] = report.get(resolved.problem, 0) + 1
+    return resolved.page, resolved.view
+
+
+def _outline_to_dicts(pdf, items, page_map, report: dict[str, int]) -> list[dict]:
     result = []
     for item in items:
-        dest = item.destination
-        if dest is None and item.obj is not None:
-            action = item.obj.get(Name("/A"), None)
-            if action is not None and action.get(Name("/S"), None) == Name("/GoTo"):
-                dest = action.get(Name("/D"), None)
+        page, view = _outline_destination(pdf, item, page_map, report)
         result.append(
             {
                 "title": sanitize_text(str(item.title)),
-                "dest_page": _resolve_dest_page(dest, page_map),
-                "children": _outline_to_dicts(item.children, page_map),
+                "dest_page": page,
+                **({"dest": view} if view else {}),
+                "children": _outline_to_dicts(pdf, item.children, page_map, report),
             }
         )
     return result
@@ -167,13 +201,16 @@ def probe_pdf(path: str) -> dict:
                     "annotations": annots,
                 }
             )
+        outline_report: dict[str, int] = {}
         with pdf.open_outline() as outline:
-            outline_dicts = _outline_to_dicts(outline.root, page_map)
+            outline_dicts = _outline_to_dicts(pdf, outline.root, page_map, outline_report)
+        warnings = label_warnings + [text.format(n=outline_report[key])
+                                     for key, text in _OUTLINE_NOTICES if outline_report.get(key)]
         return {
             "path": path,
             "n_pages": len(pages),
             "pages": pages,
             "outline": outline_dicts,
-            **({"warnings": label_warnings} if label_warnings else {}),
+            **({"warnings": warnings} if warnings else {}),
             "fingerprint": fingerprint_file(path),
         }

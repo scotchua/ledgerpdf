@@ -649,7 +649,13 @@ registerTool(
       if (!res.ok) return fail(`probe failed: ${res.error}`)
       const probe = res.probe as ProbeWire
       const outline = probe.outline?.length
-        ? `\noutline:\n${probe.outline.map((n) => `  ${n.title} → p.${(n.dest_page ?? 0) + 1}`).join('\n')}`
+        ? `\noutline:\n${probe.outline.map((n) => {
+            if (typeof n.dest_page !== 'number') return `  ${n.title} → no page destination (not imported)`
+            const view = n.dest && n.dest.mode !== 'Fit'
+              ? ` (${n.dest.mode}${n.dest.args.length ? ' ' + n.dest.args.map((a) => a ?? 'null').join(' ') : ''})`
+              : ''
+            return `  ${n.title} → p.${n.dest_page + 1}${view}`
+          }).join('\n')}`
         : '\noutline: none'
       const warnings = probe.warnings?.length ? `\nWarnings: ${probe.warnings.join('; ')}` : ''
       return text(`${baseName(probe.path)} — ${probe.n_pages} page(s)${outline}${warnings}`)
@@ -5382,6 +5388,7 @@ registerTool(
 
       mutating('add_folder', `Imported ${found.length} file(s) from ${baseName(root)}`, true)
       const failed: string[] = []
+      const warnings: string[] = []
       let added = 0
       for (const f of found) {
         const probe = await runEngine({ cmd: 'probe', path: f.path })
@@ -5390,6 +5397,7 @@ registerTool(
           continue
         }
         session = addSource(session, probe.probe as ProbeWire)
+        warnings.push(...((probe.probe as ProbeWire).warnings ?? []).map((w) => `${f.rel}: ${w}`))
         added += 1
       }
 
@@ -5403,6 +5411,7 @@ registerTool(
               '\n'
             : '') +
           (failed.length ? `\nCould not read:\n${failed.map((x) => `  ${x}`).join('\n')}\n` : '') +
+          (warnings.length ? `\nWarnings:\n${warnings.map((x) => `  ${x}`).join('\n')}\n` : '') +
           (skipped.length ? `\nSkipped:\n${skipped.map((x) => `  ${x}`).join('\n')}\n` : '') +
           `\nbinder_inventory will show where each one ended up.`
       )
