@@ -1400,6 +1400,17 @@ For dropdowns and radio groups, supply the listed option's `value`. The new PDF 
 value and displays its label. Authorized agents can read field values and
 dropdown choices and radio option locations. Page images stay in the desktop app.
 
+Agents can add blank fields to an ordinary static PDF with `form_author_preview`
+and `form_author_apply`. A plan lists up to 100 `text` (single-line) or
+`checkbox` fields, each with a unique printable-ASCII `name` (no periods),
+a 1-based `pageNumber` and a `rect` of `[left, top, width, height]` as
+fractions of the displayed page, the same coordinates `form_fields` reports.
+`previewPageNumber` picks the page drawn in the returned PNG. Apply takes the
+same plan, the returned `previewId` and a new `output` path, and returns
+`outputPath`, `outputSha256`, `pageCount` and `fields`. Encrypted, signed,
+scripted, layered and private-binder PDFs are refused, as are text fields on
+rotated pages. Fill the new fields with the form fill tools above.
+
 **Extract pages** creates a separate PDF from a saved ordinary document. Enter
 physical pages in output order, such as `5, 2-3`, then review their original
 labels. The preview reports how many bookmarks and links lose their targets.

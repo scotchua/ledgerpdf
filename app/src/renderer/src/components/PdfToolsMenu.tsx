@@ -39,7 +39,7 @@ function focusMenuItem(menu: HTMLElement, item: HTMLElement): void {
  * binder review row.
  *
  * The row has to keep Find, Edit a copy and Review binder (with its count)
- * visible at narrow desktop widths, so the other eight commands live behind
+ * visible at narrow desktop widths, so the other nine commands live behind
  * one menu button. Nothing was removed: each item runs the same handler the
  * old button ran, and the keyboard shortcuts are handled by App as before.
  *
@@ -183,7 +183,7 @@ export function PdfToolsMenu({
         aria-haspopup="menu"
         aria-expanded={open}
         aria-controls={open ? menuId : undefined}
-        title="Compare, inspect, fill, extract, make searchable, redact or locate an original"
+        title="Compare, inspect, fill, create a fillable PDF, extract, make searchable, redact or locate an original"
         {...triggerAttributes}
         onClick={() => (open ? close(false) : openFrom('first'))}
         onKeyDown={(e) => {

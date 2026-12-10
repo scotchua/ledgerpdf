@@ -195,6 +195,7 @@ def touch_mode(page, width, height, cdp):
 PDF_TOOL_ITEMS = [
     ('.compare-trigger', 'Compare pages…'), ('.pdf-accessibility-trigger', 'Inspect PDF…'),
     ('.document-properties-trigger', 'PDF title/language…'), ('.form-copy-trigger', 'Fill a form…'),
+    ('.form-author-trigger', 'Create a fillable PDF…'),
     ('.extract-pages-trigger', 'Extract / crop…'), ('.searchable-copy-trigger', 'OCR copy…'),
     ('.redaction-copy-trigger', 'Redact a copy…'), ('.locate-original-trigger', 'Locate original…'),
 ]

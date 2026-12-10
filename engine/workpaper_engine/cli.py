@@ -136,6 +136,12 @@ def handle(command: dict) -> dict:
     if cmd == "form_batch_apply":
         from .form_copy import form_batch_apply
         return {"ok": True, "result": form_batch_apply(command)}
+    if cmd == "form_author_preview":
+        from .form_author import form_author_preview
+        return {"ok": True, "result": form_author_preview(command)}
+    if cmd == "form_author_apply":
+        from .form_author import form_author_apply
+        return {"ok": True, "result": form_author_apply(command)}
     if cmd == "compare_pdf_info":
         from .compare_pages import compare_pdf_info
         return {"ok": True, "result": compare_pdf_info(command)}
@@ -294,6 +300,12 @@ def main() -> int:
             result = {"ok": False,
                       "error": str(exc) if isinstance(exc, DocumentPropertiesRefusal)
                       else "DOC_PROPERTIES_OPERATION_REFUSED: The PDF could not be inspected or copied."}
+        elif isinstance(command, dict) and command.get("cmd") in {"form_author_preview", "form_author_apply"}:
+            # Client PDF paths and parser diagnostics stay out of the reply.
+            from .form_author import FormAuthorRefusal
+            result = {"ok": False,
+                      "error": str(exc) if isinstance(exc, FormAuthorRefusal)
+                      else "FORM_UNSAFE_DOCUMENT: The PDF could not be inspected or authored."}
         else:
             result = {
                 "ok": False,

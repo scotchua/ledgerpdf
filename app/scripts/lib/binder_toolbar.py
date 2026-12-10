@@ -2,7 +2,7 @@
 
 Find, Edit a copy, PDF tools and Review binder sit directly in the row. Every
 other PDF command (Compare pages, Inspect PDF, PDF title/language, Fill a form,
-Extract / crop, OCR copy, Redact a copy, Locate original) is a menu item inside
+Create a fillable PDF, Extract / crop, OCR copy, Redact a copy, Locate original) is a menu item inside
 PDF tools and keeps its old class name, so scripts find it by the same selector
 once the menu is open. Touch paths (the Tools sheet and the touch navigation)
 are unchanged.
@@ -33,7 +33,7 @@ def click_pdf_tool(page, selector):
 
 MOVED_COMMANDS = {
     '.compare-trigger', '.pdf-accessibility-trigger', '.document-properties-trigger',
-    '.form-copy-trigger', '.extract-pages-trigger', '.searchable-copy-trigger',
+    '.form-copy-trigger', '.form-author-trigger', '.extract-pages-trigger', '.searchable-copy-trigger',
     '.redaction-copy-trigger', '.locate-original-trigger',
 }
 

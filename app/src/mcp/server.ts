@@ -60,6 +60,9 @@ import { formApplySchema, formBatchApplySchema, formBatchChangesSchema,
   formPageNumberSchema, formPreviewSchema, formShaSchema, formValueSchema,
   publicFormApply, publicFormBatchApply, publicFormBatchPreview,
   publicFormFields, publicFormPreview, safeFormError } from './form-copy'
+import { formAuthorFieldsSchema, formAuthorPageSchema, formAuthorShaSchema,
+  parseFormAuthorApply, parseFormAuthorPreview, publicFormAuthorApply,
+  safeFormAuthorError, type FormAuthorFields } from './form-author'
 import { assertLiveEndpointUnchanged, assertNoActiveLiveEndpoint,
   cleanupEditCopyStage, createEditCopyStage, publishEditCopyStage,
   isEditCopyStagePath, sha256FileSync } from './edit-copy-file'
@@ -2496,6 +2499,108 @@ registerTool(
     } catch (error) {
       const message = (error as Error).message
       return fail((message === editCopyLiveRefusal ? message : safeFormError(message)) +
+        (cleaned ? '' : ' Private temporary copy cleanup was incomplete.'))
+    }
+  }
+)
+
+const formAuthorEngineFields = (fields: FormAuthorFields) => fields.map(
+  ({ kind, name, pageNumber, rect }) => ({ kind, name, page_number: pageNumber, rect }))
+
+registerTool(
+  'form_author_preview',
+  {
+    title: 'Preview new blank PDF form fields',
+    description: 'Preview an ordered plan of up to 100 new blank single-line text and unchecked checkbox fields on an ordinary static PDF in an approved folder. Each field has kind (text or checkbox), a unique name (printable ASCII, no periods), a 1-based pageNumber and rect [left, top, width, height] as fractions of the displayed page (the same normalized, top-left coordinates form_fields reports). previewPageNumber selects the 1-based physical page to render, so the plan can be checked visually. Requires the PDF SHA-256. Returns a previewId bound to the exact PDF bytes and ordered plan, plus one PNG of the selected page with the new fields drawn. Encrypted, signed, scripted, layered, private-binder and rotated-text pages are refused. No file or binder is changed.',
+    inputSchema: {
+      path: editCopyPathSchema.describe('Existing static PDF in an approved folder'),
+      expectedSha256: formAuthorShaSchema.describe('Current PDF SHA-256'),
+      fields: formAuthorFieldsSchema,
+      previewPageNumber: formAuthorPageSchema.describe('1-based physical page to render')
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false }
+  },
+  async ({ path: requested, expectedSha256, fields, previewPageNumber }) => {
+    try {
+      const source = resolveEditCopyPdf(requested, 'previewing new PDF form fields')
+      const info = statSync(source)
+      assertFormSourceSize(info.size)
+      const expected = expectedSha256.toLowerCase()
+      if (sha256FileSync(source) !== expected) return fail('FORM_SOURCE_CHANGED')
+      const res = await runEngine({ cmd: 'form_author_preview', path: source,
+        expected_sha256: expected, fields: formAuthorEngineFields(fields),
+        preview_page_number: previewPageNumber })
+      if (!res.ok) return fail(safeFormAuthorError(res.error))
+      const parsed = parseFormAuthorPreview(res.result, fields, previewPageNumber, expected)
+      if (resolveEditCopyPdf(requested, 'previewing new PDF form fields') !== source ||
+          !sameEditCopyFile(source, info.dev, info.ino) || sha256FileSync(source) !== expected) {
+        return fail('FORM_SOURCE_CHANGED')
+      }
+      return {
+        content: [
+          { type: 'text' as const, text: JSON.stringify({ ok: true, result: parsed.metadata }, null, 2) },
+          { type: 'image' as const, mimeType: 'image/png', data: parsed.pngBase64 }
+        ]
+      }
+    } catch (error) {
+      return fail(safeFormAuthorError((error as Error).message))
+    }
+  }
+)
+
+registerTool(
+  'form_author_apply',
+  {
+    title: 'Create a new PDF copy with new blank form fields',
+    description: 'Apply the exact form_author_preview plan to a new, absent PDF in an approved folder. Requires the same path, expectedSha256, fields and previewPageNumber, plus the previewId and an output path. The engine re-reads and re-verifies the source, then publishes the copy exclusively; the source and any open binder remain unchanged. Returns outputPath, outputSha256, pageCount and the fields. Fill the new fields afterwards with form_fields, form_fill_preview and form_fill_apply. Unavailable during live access.',
+    inputSchema: {
+      path: editCopyPathSchema.describe('Existing static PDF in an approved folder'),
+      expectedSha256: formAuthorShaSchema.describe('Current PDF SHA-256'),
+      fields: formAuthorFieldsSchema,
+      previewPageNumber: formAuthorPageSchema.describe('1-based physical page that was previewed'),
+      previewId: z.string().min(1).max(256),
+      output: editCopyPathSchema.describe('New PDF path in an approved folder')
+    }
+  },
+  async ({ path: requested, expectedSha256, fields, previewPageNumber, previewId, output }) => {
+    if (owner) return fail(editCopyLiveRefusal)
+    let cleaned = true
+    try {
+      const source = resolveEditCopyPdf(requested, 'reading a PDF to add form fields')
+      const destination = resolveNewEditCopyPdf(output, source)
+      const info = statSync(source)
+      assertFormSourceSize(info.size)
+      const expected = expectedSha256.toLowerCase()
+      if (sha256FileSync(source) !== expected) return fail('FORM_SOURCE_CHANGED')
+      await assertNoActiveLiveEndpoint()
+      const stage = createEditCopyStage(destination)
+      let publicResult: unknown
+      try {
+        const res = await runEngine({ cmd: 'form_author_apply', path: source,
+          expected_sha256: expected, fields: formAuthorEngineFields(fields),
+          preview_page_number: previewPageNumber, preview_id: previewId, output_path: stage.file })
+        if (!res.ok) throw new Error(safeFormAuthorError(res.error))
+        const prepared = parseFormAuthorApply(res.result, fields, previewPageNumber, expected, previewId)
+        if (prepared.output_path !== stage.file) throw new Error('FORM_SOURCE_CHANGED')
+        publicResult = publicFormAuthorApply(prepared, destination)
+        const liveSnapshot = await assertNoActiveLiveEndpoint()
+        publishEditCopyStage(stage, destination, prepared.output_sha256, () => {
+          if (owner) throw new Error(editCopyLiveRefusal)
+          if (resolveEditCopyPdf(requested, 'reading a PDF to add form fields') !== source ||
+              !sameEditCopyFile(source, info.dev, info.ino) || sha256FileSync(source) !== expected ||
+              resolveNewEditCopyPdf(output, source) !== destination) {
+            throw new Error('FORM_SOURCE_CHANGED')
+          }
+          assertLiveEndpointUnchanged(liveSnapshot)
+          if (owner) throw new Error(editCopyLiveRefusal)
+        })
+      } finally {
+        cleaned = cleanupEditCopyStage(stage)
+      }
+      return text(JSON.stringify(editCopySuccess(publicResult, cleaned), null, 2))
+    } catch (error) {
+      const message = (error as Error).message
+      return fail((message === editCopyLiveRefusal ? message : safeFormAuthorError(message)) +
         (cleaned ? '' : ' Private temporary copy cleanup was incomplete.'))
     }
   }
