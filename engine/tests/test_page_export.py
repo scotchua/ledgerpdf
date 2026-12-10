@@ -4,14 +4,15 @@ from hashlib import sha256
 from pathlib import Path
 
 import pytest
+from PIL import Image
 from reportlab.pdfgen.canvas import Canvas
 
 from workpaper_engine.page_export import export_pages
 from workpaper_engine.extract_pages import ExtractRefusal
 
 
-def make_pdf(path, pages=3, text="Hello World"):
-    c = Canvas(str(path), invariant=1, pagesize=(400, 300))
+def make_pdf(path, pages=3, text="Hello World", pagesize=(400, 300)):
+    c = Canvas(str(path), invariant=1, pagesize=pagesize)
     for i in range(pages):
         c.drawString(50, 150, f"{text} page {i+1}")
         c.showPage()
@@ -126,7 +127,7 @@ def test_refuse_bad_scale(tmp_path):
             "path": str(source),
             "pages": [1],
             "format": "png",
-            "scale": 0.1,
+            "scale": 0.49,
             "output_dir": str(out_dir),
         })
     with pytest.raises(ExtractRefusal, match="PAGE_EXPORT_INVALID_SCALE"):
@@ -134,9 +135,36 @@ def test_refuse_bad_scale(tmp_path):
             "path": str(source),
             "pages": [1],
             "format": "png",
-            "scale": 5.0,
+            "scale": 4.01,
             "output_dir": str(out_dir),
         })
+
+
+def test_scale_boundaries_accepted(tmp_path):
+    source = tmp_path / "doc.pdf"
+    make_pdf(source, pages=1)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    # scale 0.5 should be accepted
+    result = export_pages({
+        "path": str(source),
+        "pages": [1],
+        "format": "png",
+        "scale": 0.5,
+        "output_dir": str(out_dir),
+    })
+    assert result["files"]
+    # scale 4.0 should be accepted
+    out_dir2 = tmp_path / "out2"
+    out_dir2.mkdir()
+    result2 = export_pages({
+        "path": str(source),
+        "pages": [1],
+        "format": "png",
+        "scale": 4.0,
+        "output_dir": str(out_dir2),
+    })
+    assert result2["files"]
 
 
 def test_source_hash_unchanged(tmp_path):
@@ -179,3 +207,137 @@ def test_invalid_output_dir(tmp_path):
             "format": "png",
             "output_dir": str(tmp_path / "nonexistent"),
         })
+
+
+def test_duplicate_pages_refused(tmp_path):
+    source = tmp_path / "doc.pdf"
+    make_pdf(source, pages=2)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    with pytest.raises(ExtractRefusal, match="PAGE_EXPORT_INVALID_PAGES"):
+        export_pages({
+            "path": str(source),
+            "pages": [1, 1],
+            "format": "png",
+            "output_dir": str(out_dir),
+        })
+
+
+def test_too_many_pages_refused(tmp_path):
+    source = tmp_path / "doc.pdf"
+    make_pdf(source, pages=1)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    with pytest.raises(ExtractRefusal, match="PAGE_EXPORT_INVALID_PAGES"):
+        export_pages({
+            "path": str(source),
+            "pages": [1] * 501,
+            "format": "png",
+            "output_dir": str(out_dir),
+        })
+
+
+def test_multi_page_second_target_exists_writes_nothing(tmp_path):
+    source = tmp_path / "doc.pdf"
+    make_pdf(source, pages=2)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    # Pre-create the second output file
+    second = out_dir / "doc-p0002.png"
+    second.write_text("existing")
+    with pytest.raises(ExtractRefusal, match="PAGE_EXPORT_OUTPUT_EXISTS"):
+        export_pages({
+            "path": str(source),
+            "pages": [1, 2],
+            "format": "png",
+            "output_dir": str(out_dir),
+        })
+    # Directory should contain only the pre-created file
+    contents = list(out_dir.iterdir())
+    assert len(contents) == 1
+    assert contents[0].name == "doc-p0002.png"
+    # The first output file must not exist
+    first = out_dir / "doc-p0001.png"
+    assert not first.exists()
+
+
+def test_refusal_leaves_directory_unchanged(tmp_path):
+    source = tmp_path / "doc.pdf"
+    make_pdf(source, pages=1)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    # Attempt an invalid export
+    with pytest.raises(ExtractRefusal):
+        export_pages({
+            "path": str(source),
+            "pages": [0],
+            "format": "png",
+            "output_dir": str(out_dir),
+        })
+    # Directory should still be empty
+    assert len(list(out_dir.iterdir())) == 0
+
+
+def test_oversize_page_refused(tmp_path):
+    source = tmp_path / "large.pdf"
+    # Create a PDF with a very large page
+    make_pdf(source, pages=1, pagesize=(10000, 10000))
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    with pytest.raises(ExtractRefusal, match="PAGE_EXPORT_PAGE_TOO_LARGE"):
+        export_pages({
+            "path": str(source),
+            "pages": [1],
+            "format": "png",
+            "scale": 4.0,
+            "output_dir": str(out_dir),
+        })
+    # Directory should remain empty
+    assert len(list(out_dir.iterdir())) == 0
+
+
+def test_export_png_pixel_size_doubles(tmp_path):
+    source = tmp_path / "doc.pdf"
+    # Use a known page size
+    make_pdf(source, pages=1, pagesize=(200, 100))
+    out1 = tmp_path / "out1"
+    out1.mkdir()
+    out2 = tmp_path / "out2"
+    out2.mkdir()
+    res1 = export_pages({
+        "path": str(source),
+        "pages": [1],
+        "format": "png",
+        "scale": 1.0,
+        "output_dir": str(out1),
+    })
+    res2 = export_pages({
+        "path": str(source),
+        "pages": [1],
+        "format": "png",
+        "scale": 2.0,
+        "output_dir": str(out2),
+    })
+    img1 = Image.open(res1["files"][0])
+    img2 = Image.open(res2["files"][0])
+    assert img1.size == (200, 100)
+    assert img2.size == (400, 200)
+    assert img1.format == "PNG"
+    assert img2.format == "PNG"
+
+
+def test_export_jpeg_format_and_size(tmp_path):
+    source = tmp_path / "doc.pdf"
+    make_pdf(source, pages=1, pagesize=(200, 100))
+    out = tmp_path / "out"
+    out.mkdir()
+    res = export_pages({
+        "path": str(source),
+        "pages": [1],
+        "format": "jpeg",
+        "scale": 1.0,
+        "output_dir": str(out),
+    })
+    img = Image.open(res["files"][0])
+    assert img.format == "JPEG"
+    assert img.size == (200, 100)
