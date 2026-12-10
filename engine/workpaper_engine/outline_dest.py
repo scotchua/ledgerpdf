@@ -200,6 +200,8 @@ def resolve_destination(pdf: pikepdf.Pdf, value, page_map: dict) -> Resolved:
     first = value[0]
     if isinstance(first, int) and not isinstance(first, bool):
         # Historical behaviour: a bare index is a page number, never a view.
+        if first < 0 or first >= len(page_map):
+            return Resolved(None, None, "unresolved")
         return Resolved(first, None, "view")
     page = page_map.get(getattr(first, "objgen", None))
     if page is None:
