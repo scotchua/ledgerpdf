@@ -81,7 +81,7 @@ function engineError(reason: unknown, family: 'FORM' | 'CROP' | 'EXTRACT'): Form
       return refuse('A field name, type, page or position is not valid. Review the fields and preview again.')
     case 'FORM_UNSAFE_DOCUMENT': case 'FORM_UNSUPPORTED_FIELD': case 'FORM_UNSUPPORTED_PAGE':
     case 'CROP_UNSUPPORTED_PDF': case 'EXTRACT_UNSUPPORTED_PDF':
-      return refuse('This PDF cannot safely receive form fields. Choose an ordinary static PDF without signatures, forms or attachments.')
+      return refuse('This PDF cannot safely receive form fields. Choose an ordinary static PDF without signatures, scripts or dynamic forms.')
     case 'FORM_RENDER_MISMATCH':
       return refuse('The fillable copy could not be verified. The source PDF was not modified.')
     case 'FORM_WRITE_FAILED':

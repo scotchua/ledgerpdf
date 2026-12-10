@@ -435,3 +435,11 @@ def test_cli_dispatch_and_refusal_shape(tmp_path):
     with pytest.raises(FormAuthorRefusal, match="FORM_INVALID_VALUE"):
         cli.handle({"cmd": "form_author_apply", **request(source, []), "preview_id": "0" * 64,
                     "output_path": str(tmp_path / "x.pdf")})
+
+
+def test_scan_object_cap_is_enforced(tmp_path, monkeypatch):
+    monkeypatch.setattr(form_author, "MAX_SCAN_OBJECTS", 0)
+    source = tmp_path / "source.pdf"
+    make_pdf(source, pages=1)
+    with pytest.raises(FormAuthorRefusal, match="FORM_UNSAFE_DOCUMENT"):
+        form_author_preview(request(source, [TEXT]))
