@@ -104,6 +104,9 @@ def handle(command: dict) -> dict:
     if cmd in ("extract_preview", "extract_apply"):
         from .extract_pages import extract_selection
         return {"ok": True, "result": extract_selection(command, apply=cmd == "extract_apply")}
+    if cmd == "sanitize_copy":
+        from .sanitize_copy import sanitize_copy
+        return {"ok": True, "result": sanitize_copy(command)}
     if cmd == "edit_copy_targets":
         from .edit_copy import edit_copy_targets
         return {"ok": True, "result": edit_copy_targets(command)}
