@@ -140,6 +140,9 @@ def _scan_unsafe(pdf):
                 continue
             seen.add(top.objgen)
         stack = [(top, 0)]
+        work += 1
+        if work > MAX_SCAN_WORK:
+            _unsupported("The PDF is too large to inspect for notes.")
         while stack:
             obj, depth = stack.pop()
             if depth > MAX_SCAN_DEPTH:
