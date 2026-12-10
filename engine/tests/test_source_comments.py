@@ -14,7 +14,7 @@ import pytest
 from pikepdf import Array, Dictionary, Name, String
 
 from workpaper_engine.source_comments import (
-    CommentsRefusal, CommentsSourceChanged, source_comments,
+    CommentsRefusal, CommentsSourceChanged, MAX_TEXT_BYTES, source_comments,
 )
 
 ENGINE = Path(__file__).resolve().parents[1]
@@ -213,3 +213,22 @@ def test_cli_returns_only_fixed_path_free_errors(ipad_fixture):
     assert run.returncode == 1 and reply["ok"] is False
     assert reply["error"].startswith("COMMENTS_SOURCE_CHANGED") and "trace" not in reply
     assert str(ipad_fixture) not in run.stdout
+
+
+def test_oversized_author_is_omitted_like_oversized_contents(tmp_path):
+    path = tmp_path / "long_author.pdf"
+    with pikepdf.new() as pdf:
+        pdf.add_blank_page(page_size=(612, 792))
+        long_author = "A" * (MAX_TEXT_BYTES + 1)
+        note = pdf.make_indirect(Dictionary(
+            Type=Name.Annot, Subtype=Name.Text,
+            Rect=Array([10, 10, 34, 34]),
+            Contents=String("hello"),
+            T=String(long_author),
+            P=pdf.pages[0].obj, F=4))
+        pdf.pages[0].obj.Annots = Array([note])
+        pdf.save(path)
+    result = read(path, [0])
+    page = result["pages"][0]
+    assert page["rows"] == []
+    assert page["omitted"]["overLimit"] == 1

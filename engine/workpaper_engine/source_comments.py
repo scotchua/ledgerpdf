@@ -319,7 +319,11 @@ def _comment(annotation: object, page_obj: pikepdf.Object, geom: PageGeom, diges
 
     author: str | None = None
     if "/T" in annotation:
-        author = _plain(annotation.get("/T"))
+        raw = annotation.get("/T")
+        if isinstance(raw, pikepdf.String) and _raw_length(raw) > MAX_TEXT_BYTES:
+            omitted["overLimit"] += 1
+            return None
+        author = _plain(raw)
         if author is None:
             omitted["invalid"] += 1
             return None
