@@ -6,11 +6,20 @@ import type { DocumentPropertiesSelection, DocumentPropertiesChanges, DocumentPr
 import type { StampLibrary } from '../shared/stamp-library'
 import type { GraphicAsset } from '../shared/graphic-stamps'
 import type { BinderFindBatchRequest, BinderFindBatchResult } from '../shared/binder-find'
+import type { BinderCommentsRequest, BinderCommentsResult } from '../shared/source-comments'
+import type { NativeNoteDraft, NativeNoteOpenRequest, NativeNotePreview, NativeNoteSaved,
+  NativeNoteSelection } from '../shared/native-note'
+import type { CommentReplyDraft, CommentReplyOpenRequest, CommentReplyPreview, CommentReplySaved,
+  CommentReplySelection } from '../shared/comment-reply'
+import type { TextHighlightDraft, TextHighlightOpenRequest, TextHighlightPreview, TextHighlightSaved,
+  TextHighlightSelection } from '../shared/text-highlight'
 import type { EditFontStrategy, EditCopyTargets, EditCopyEdit, EditCopyPreview, EditCopySaved, EditCopyContinued,
   EditCopyOriginalRequest, EditCopyOriginalSelection, EditCopyRecordedOrigin, ImageCopyEdit, ImageCopyPreview,
   ImageCopyReplacement, ImageCopyTargets } from '../shared/edit-copy'
 import type { FormCopyChange, FormCopyFields, FormCopyPreview, FormCopySaved, FormCopySelection,
   FormBatchPlan, FormBatchPreview } from '../shared/form-copy'
+import type { FormAuthorInspection, FormAuthorPlan, FormAuthorPreview, FormAuthorSaved,
+  FormAuthorSelection } from '../shared/form-author'
 import type { ExtractInfo, ExtractPlan, ExtractPreview, ExtractSaved, ExtractSelection } from '../shared/extract-pages'
 import type { CropPageInfo, CropPagePlan, CropPagePreview } from '../shared/crop-page'
 import type { SearchableCopyBackend, SearchableCopyPreview } from '../shared/searchable-copy'
@@ -85,6 +94,37 @@ const api = {
   findBinderBatch: (request: BinderFindBatchRequest): Promise<BinderFindBatchResult> =>
     ipcRenderer.invoke('binder:findBatch', request),
 
+  /** Read-only native PDF comments of sources the person opened, one bounded page of rows. */
+  listBinderComments: (request: BinderCommentsRequest): Promise<BinderCommentsResult> =>
+    ipcRenderer.invoke('binder:comments', request),
+
+  /** An ordinary native sticky note in a separate copy of the page being viewed; main re-verifies the source. */
+  nativeNoteOpen: (request: NativeNoteOpenRequest): Promise<NativeNoteSelection> =>
+    ipcRenderer.invoke('nativeNote:open', request),
+  nativeNotePreview: (noteId: string, draft: NativeNoteDraft): Promise<NativeNotePreview> =>
+    ipcRenderer.invoke('nativeNote:preview', noteId, draft),
+  nativeNoteSave: (noteId: string, draft: NativeNoteDraft, previewId: string): Promise<NativeNoteSaved | null> =>
+    ipcRenderer.invoke('nativeNote:save', noteId, draft, previewId),
+  nativeNoteClose: (noteId: string): Promise<void> => ipcRenderer.invoke('nativeNote:close', noteId),
+
+  /** A standard text highlight on chosen printed words in a separate copy of the page being viewed; main re-verifies the source. */
+  textHighlightOpen: (request: TextHighlightOpenRequest): Promise<TextHighlightSelection> =>
+    ipcRenderer.invoke('textHighlight:open', request),
+  textHighlightPreview: (highlightId: string, draft: TextHighlightDraft): Promise<TextHighlightPreview> =>
+    ipcRenderer.invoke('textHighlight:preview', highlightId, draft),
+  textHighlightSave: (highlightId: string, draft: TextHighlightDraft, previewId: string): Promise<TextHighlightSaved | null> =>
+    ipcRenderer.invoke('textHighlight:save', highlightId, draft, previewId),
+  textHighlightClose: (highlightId: string): Promise<void> => ipcRenderer.invoke('textHighlight:close', highlightId),
+
+  /** A plain-text reply to one listed comment in a separate copy of its PDF; main re-verifies the source and the parent. */
+  commentReplyOpen: (request: CommentReplyOpenRequest): Promise<CommentReplySelection> =>
+    ipcRenderer.invoke('commentReply:open', request),
+  commentReplyPreview: (replyId: string, draft: CommentReplyDraft): Promise<CommentReplyPreview> =>
+    ipcRenderer.invoke('commentReply:preview', replyId, draft),
+  commentReplySave: (replyId: string, draft: CommentReplyDraft, previewId: string): Promise<CommentReplySaved | null> =>
+    ipcRenderer.invoke('commentReply:save', replyId, draft, previewId),
+  commentReplyClose: (replyId: string): Promise<void> => ipcRenderer.invoke('commentReply:close', replyId),
+
   editCopyOpen: (): Promise<{ sourceId: string; name: string } | null> =>
     ipcRenderer.invoke('editCopy:open'),
   editCopyOpenOriginal: (request: EditCopyOriginalRequest): Promise<EditCopyOriginalSelection> =>
@@ -123,6 +163,18 @@ const api = {
     ipcRenderer.invoke('formCopy:batchPreview', sourceId, plan),
   formCopyBatchSave: (sourceId: string, plan: FormBatchPlan, previewId: string): Promise<FormCopySaved | null> =>
     ipcRenderer.invoke('formCopy:batchSave', sourceId, plan, previewId),
+
+  /** Author a fillable PDF. Main picks the source and the output; the renderer holds opaque handles only. */
+  formAuthorChoose: (): Promise<FormAuthorSelection | null> => ipcRenderer.invoke('formAuthor:choose'),
+  /** One-based physical page: bounded raster, displayed size and document digest. */
+  formAuthorInspect: (sourceId: string, pageNumber: number): Promise<FormAuthorInspection> =>
+    ipcRenderer.invoke('formAuthor:inspect', sourceId, pageNumber),
+  formAuthorPreview: (sourceId: string, plan: FormAuthorPlan): Promise<FormAuthorPreview> =>
+    ipcRenderer.invoke('formAuthor:preview', sourceId, plan),
+  /** Resolves null when the save dialog is cancelled; the preview stays valid. */
+  formAuthorApply: (sourceId: string, plan: FormAuthorPlan, previewId: string): Promise<FormAuthorSaved | null> =>
+    ipcRenderer.invoke('formAuthor:apply', sourceId, plan, previewId),
+  formAuthorClose: (sourceId: string): Promise<void> => ipcRenderer.invoke('formAuthor:close', sourceId),
 
   extractPagesOpen: (mode?: 'extract' | 'crop' | 'searchable' | 'redact'): Promise<ExtractSelection | null> => ipcRenderer.invoke('extractPages:open', mode),
   extractPagesInfo: (sourceId: string): Promise<ExtractInfo> => ipcRenderer.invoke('extractPages:info', sourceId),

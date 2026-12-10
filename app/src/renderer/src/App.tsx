@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import { BookmarkPanel } from './components/BookmarkPanel'
+import { CommentsPanel } from './components/CommentsPanel'
 import { applyRepagination, createRepaginationTemplate, parseRepaginationTemplate,
   type RepaginationPreview, type RepaginationTemplate } from './repagination'
 import { ReviewCenter, type ReviewTab } from './components/ReviewCenter'
@@ -10,13 +11,21 @@ import { parseRegister, type ExceptionRegister } from '../../shared/exception-re
 import { BinderFindPanel } from './components/BinderFindPanel'
 import { EditCopyWorkspace } from './components/EditCopyWorkspace'
 import { binderPageOriginal, reboundPageChoice } from './edit-copy-original'
+import { NativeNoteWorkspace } from './components/NativeNoteWorkspace'
+import { CommentReplyWorkspace } from './components/CommentReplyWorkspace'
+import { commentReplyTarget, type CommentReplyTarget } from './comment-reply-target'
+import { TextHighlightWorkspace } from './components/TextHighlightWorkspace'
+import { nativeNotePage, type NativeNotePage } from './native-note-page'
 import { ComparePagesWorkspace } from './components/ComparePagesWorkspace'
 import { PdfAccessibilityWorkspace } from './components/PdfAccessibilityWorkspace'
 import { DocumentPropertiesWorkspace } from './components/DocumentPropertiesWorkspace'
 import { FormCopyWorkspace } from './components/FormCopyWorkspace'
+import { FormAuthorWorkspace } from './components/FormAuthorWorkspace'
+import { createFormAuthorAdapter } from './form-author-adapter'
 import { ExtractPagesWorkspace } from './components/ExtractPagesWorkspace'
 import { RedactionCopyWorkspace } from './components/RedactionCopyWorkspace'
 import { binderFindHitKey, useBinderFind, type BinderFindHit } from './useBinderFind'
+import { makeCommentsPlan, type BinderComment } from './useBinderComments'
 import { resolveHandoffItem } from './handoff'
 import { filingSections, recordReviewerFiling } from './review-filing'
 import { SendOutPreflight } from './components/SendOutPreflight'
@@ -35,6 +44,7 @@ import {
   beginGesture, finishGesture, isLive, stepGesture,
   type HistoryStacks, type HistoryTransition, type TapeGesture
 } from './tape-history'
+import { evidenceOriginCurrent, resolveOriginFocus, type TapeEvidenceOrigin } from './tape-evidence-origin'
 import { placementPercent, placeTapeOnce, type TapePlacementOutcome } from './tape-placement'
 import { commitTapePaste, pasteOutcomeMessage, type TapePasteOutcome, type TapePastePreview } from './tape-paste'
 import { commitTapeInsert, insertOutcomeMessage, type TapeInsertOutcome, type TapeInsertPreview } from './tape-insert'
@@ -302,12 +312,28 @@ export default function App(): React.JSX.Element {
   const [sourceJumpSeq, setSourceJumpSeq] = useState(0)
   const sourceJumpRequest = useRef(0)
   const [backToTapeSeq, setBackToTapeSeq] = useState(0)
+  const evidenceOrigin = useRef<TapeEvidenceOrigin | null>(null)
+  const pendingOriginFocus = useRef<TapeEvidenceOrigin | null>(null)
+  const latestSession = useRef(session)
+  latestSession.current = session
   const [findOpen, setFindOpen] = useState(false)
   const [editCopyOpen, setEditCopyOpen] = useState(false)
+  /** The page a sticky-note copy was opened on, fixed at open so a later page change cannot retarget it. */
+  const [noteCopyPage, setNoteCopyPage] = useState<NativeNotePage | null>(null)
+  const noteCopyOpen = noteCopyPage !== null
+  const [highlightCopyPage, setHighlightCopyPage] = useState<NativeNotePage | null>(null)
+  const highlightCopyOpen = highlightCopyPage !== null
+  /** The exact listed comment a reply copy was opened for, fixed at open so a later list refresh cannot retarget it. */
+  const [replyCopyTarget, setReplyCopyTarget] = useState<CommentReplyTarget | null>(null)
+  const replyCopyOpen = replyCopyTarget !== null
   const [compareOpen, setCompareOpen] = useState(false)
   const [accessibilityOpen, setAccessibilityOpen] = useState(false)
   const [documentPropertiesOpen, setDocumentPropertiesOpen] = useState(false)
-  const [formCopyOpen, setFormCopyOpen] = useState(false)
+  const [formCopyShown, setFormCopyOpen] = useState(false)
+  const [formAuthorShown, setFormAuthorOpen] = useState(false)
+  // Both form workspaces share one exclusivity flag, so every existing guard covers the new one.
+  const formCopyOpen = formCopyShown || formAuthorShown
+  const formAuthorAdapter = useMemo(() => createFormAuthorAdapter(), [])
   const [extractOpen, setExtractOpen] = useState(false)
   const [extractMode, setExtractMode] = useState<'extract' | 'crop' | 'searchable' | 'redact'>('extract')
   const [grandTotalOpen, setGrandTotalOpen] = useState(false)
@@ -328,6 +354,9 @@ export default function App(): React.JSX.Element {
   }>('')
   const [findHighlight, setFindHighlight] = useState<{ hit: BinderFindHit; contextKey: string } | null>(null)
   const [findJumpSeq, setFindJumpSeq] = useState(0)
+  /** A native PDF comment chosen in the sidebar Comments panel; read-only and temporary. */
+  const [commentHighlight, setCommentHighlight] = useState<{ comment: BinderComment; contextKey: string } | null>(null)
+  const [commentJumpSeq, setCommentJumpSeq] = useState(0)
   const findTapeMessage = typeof findTapeNotice === 'string' ? findTapeNotice :
     samePrintedOccurrence(session.tapes?.find(t => t.id === findTapeNotice.tape)?.entries[findTapeNotice.line]?.source,
       findTapeNotice.source) ? findTapeNotice.message : 'The tape changed. Select the figure again.'
@@ -469,6 +498,36 @@ export default function App(): React.JSX.Element {
       holdsHighlight(tape.footing?.statedSource) || tape.entries.some((entry) => holdsHighlight(entry.source)))
     if (!displayedSourceHighlight || !stillLinked || !tapeSourceAvailable(session, sourceHighlight)) setSourceHighlight(null)
   }, [session, sourceHighlight, displayedSourceHighlight])
+  // Explicit Back only: return focus to the exact control that opened the
+  // evidence. The card or tape slot may mount a frame later, so retry briefly;
+  // a newer jump/back clears the pending origin and ends the retries.
+  useEffect(() => {
+    const origin = pendingOriginFocus.current
+    if (!backToTapeSeq || !origin) return
+    let frame = 0
+    let tries = 0
+    const attempt = (): void => {
+      if (pendingOriginFocus.current !== origin) return
+      const { stale, control } = resolveOriginFocus(
+        latestSession.current.tapes, origin, document.querySelectorAll<HTMLElement>('[data-origin-tape]'))
+      if (stale) {
+        pendingOriginFocus.current = null
+        return
+      }
+      if (control) {
+        pendingOriginFocus.current = null
+        if (control.closest('.keypad')) {
+          control.focus()
+          control.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+        } else control.focus({ preventScroll: true })
+        return
+      }
+      if (++tries < 12) frame = requestAnimationFrame(attempt)
+      else pendingOriginFocus.current = null
+    }
+    frame = requestAnimationFrame(attempt)
+    return () => cancelAnimationFrame(frame)
+  }, [backToTapeSeq])
   // The binder's own attribution wins; the machine's stored initials are the
   // default a fresh session starts from. Falling back here is what keeps the
   // palette's initials button live on a new binder instead of a dead dash.
@@ -544,6 +603,34 @@ export default function App(): React.JSX.Element {
     setFindSelectedKey(null)
     setFindHighlight(null)
   }, [findSnapshotKey, findQuery, findOcr, findOpen, findInvalidated])
+  // Native PDF comments: the listing is keyed by the binder's pages, order, rotation and source
+  // revisions, so a reorder, rotation or changed source discards any location indicator.
+  const commentsPlan = useMemo(() => makeCommentsPlan(session, binderPath, liveDocumentId.current),
+    [session.pages, session.sources, binderPath])
+  const commentsContextKey = commentsPlan.key
+  const displayedCommentHighlight = commentHighlight?.contextKey === commentsContextKey &&
+    commentHighlight.comment.pageId === currentId ? commentHighlight.comment : null
+  useEffect(() => { setCommentHighlight(null) }, [commentsContextKey])
+  useEffect(() => {
+    if (commentHighlight && commentHighlight.comment.pageId !== currentId) setCommentHighlight(null)
+  }, [commentHighlight, currentId])
+  // The indicator is temporary: it also ends on its own.
+  useEffect(() => {
+    if (!commentHighlight) return
+    const timer = window.setTimeout(() => setCommentHighlight(null), 10_000)
+    return () => window.clearTimeout(timer)
+  }, [commentHighlight])
+  const revealComment = useCallback((comment: BinderComment) => {
+    // Navigation only: no mark, binder, undo or audit state is touched.
+    cancelFindSelection()
+    sourceJumpRequest.current += 1
+    setSourceHighlight(null)
+    setCurrentId(comment.pageId)
+    setSelected(new Set([comment.pageId]))
+    setCommentHighlight({ comment, contextKey: commentsContextKey })
+    setCommentJumpSeq((number) => number + 1)
+  }, [cancelFindSelection, commentsContextKey])
+  const clearCommentHighlight = useCallback(() => setCommentHighlight(null), [])
   const liveRevisionSession = useRef(serializedSession)
   if (liveRevisionSession.current !== serializedSession) {
     liveRevisionSession.current = serializedSession
@@ -1138,6 +1225,12 @@ export default function App(): React.JSX.Element {
     if (formCopyOpen || editCopyOpen || compareOpen || accessibilityOpen || documentPropertiesOpen || extractOpen || grandTotalOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
     setTouchToolsOpen(false)
     setFormCopyOpen(true)
+  }, [formCopyOpen, editCopyOpen, compareOpen, accessibilityOpen, documentPropertiesOpen, extractOpen, grandTotalOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
+
+  const openFormAuthor = useCallback(() => {
+    if (formCopyOpen || editCopyOpen || compareOpen || accessibilityOpen || documentPropertiesOpen || extractOpen || grandTotalOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+    setTouchToolsOpen(false)
+    setFormAuthorOpen(true)
   }, [formCopyOpen, editCopyOpen, compareOpen, accessibilityOpen, documentPropertiesOpen, extractOpen, grandTotalOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
 
   const openExtract = useCallback((mode: 'extract' | 'crop' | 'searchable' | 'redact' = 'extract') => {
@@ -1846,9 +1939,12 @@ export default function App(): React.JSX.Element {
     apply(next, `Linked ${formatAmount(candidate.value)} to a printed figure.`)
   }, [activeTapeId, session, apply])
 
-  const jumpTapeSource = useCallback(async (target: TapeSource) => {
+  const jumpTapeSource = useCallback(async (target: TapeSource, origin?: TapeEvidenceOrigin) => {
     cancelFindSelection()
     const request = ++sourceJumpRequest.current
+    // Remember the exact control (tape + line), or forget any earlier one.
+    evidenceOrigin.current = origin ?? null
+    pendingOriginFocus.current = null
     const page = session.pages.find((item) => item.id === target.page)
     const container = page ? sourceOf(session, page) : undefined
     if (!page || !container?.fingerprint?.sha256 || !tapeSourceAvailable(session, target)) {
@@ -2586,14 +2682,19 @@ export default function App(): React.JSX.Element {
       // A fresh binder, not appended to whatever was open: "Open" replaces, and
       // the unsaved-changes guard at the top of this function already protected
       // anything the person had not saved.
-      const fresh = addSource(newSession(), probed.probe as ProbeWire)
+      const plainProbe = probed.probe as ProbeWire
+      const fresh = addSource(newSession(), plainProbe)
+      // Import caveats (for example bookmarks that could not be kept exactly)
+      // must not vanish just because the file was opened rather than added.
+      const caveats = [...(plainProbe.warnings ?? []), ...(plainProbe.sheet?.warnings ?? [])]
       await releasePrevious(null)
       adoptSession(
         fresh,
         null,
-        res.flattened
+        (res.flattened
           ? `Opened flattened copy as a new binder — its existing marks are permanent ink and cannot be clicked. New marks you add will be editable.`
-          : `Opened ${baseName(res.path)} — a new binder from this PDF. Add more, mark it up, then Save.`,
+          : `Opened ${baseName(res.path)} — a new binder from this PDF. Add more, mark it up, then Save.`) +
+          (caveats.length ? ` ${caveats.join(' · ')}` : ''),
         true
       )
       return true
@@ -3453,7 +3554,7 @@ export default function App(): React.JSX.Element {
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
       if (registerSnapshot) return
-      if (editCopyOpen || compareOpen || accessibilityOpen || documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen) return
+      if (editCopyOpen || noteCopyOpen || highlightCopyOpen || replyCopyOpen || compareOpen || accessibilityOpen || documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen) return
       // The send-out dialog owns the keyboard (Tab, Escape and every other key),
       // so no binder shortcut or typed letter acts through it, whatever has focus.
       if (sendPreflightOpen) return
@@ -3645,6 +3746,9 @@ export default function App(): React.JSX.Element {
     agentPanelOpen,
     editCopyOpen,
     openEditCopy,
+    noteCopyOpen,
+    highlightCopyOpen,
+    replyCopyOpen,
     compareOpen,
     accessibilityOpen,
     documentPropertiesOpen,
@@ -4007,6 +4111,7 @@ export default function App(): React.JSX.Element {
         <button type="button" className="touch-pdf-accessibility-menu" onClick={openAccessibility}>Inspect PDF accessibility…</button>
         <button type="button" className="touch-document-properties-menu" onClick={openDocumentProperties}>Edit PDF title/language…</button>
         <button type="button" className="touch-form-copy-menu" onClick={openFormCopy}>Fill a PDF form…</button>
+        <button type="button" className="touch-form-author-menu" onClick={openFormAuthor}>Create a fillable PDF…</button>
         <button type="button" className="touch-extract-pages-menu" onClick={() => openExtract('extract')}>Extract / crop…</button>
         <button type="button" className="touch-searchable-copy-menu" onClick={() => openExtract('searchable')}>Make searchable copy…</button>
         <button type="button" className="touch-redact-menu" onClick={() => openExtract('redact')}>Redact a copy…</button>
@@ -4035,6 +4140,12 @@ export default function App(): React.JSX.Element {
                 shortcut: `${MOD}⇧U`,
                 keyShortcuts: 'Control+Shift+U Meta+Shift+U',
                 onSelect: openFormCopy
+              },
+              {
+                className: 'form-author-trigger',
+                label: 'Create a fillable PDF…',
+                title: 'Add fillable fields to a saved PDF in a separate copy',
+                onSelect: openFormAuthor
               },
               {
                 className: 'extract-pages-trigger',
@@ -4127,6 +4238,8 @@ export default function App(): React.JSX.Element {
                 onClick={openDocumentProperties}>PDF title/language…</button></p>
               <p className="dz-sub">Have a saved PDF form? <button className="link form-copy-empty-trigger" onClick={openFormCopy}>
                 Fill a copy…</button></p>
+              <p className="dz-sub">Need a fillable form? <button className="link form-author-empty-trigger" onClick={openFormAuthor}>
+                Create a fillable PDF…</button></p>
               <p className="dz-sub">Working with saved PDF pages? <button className="link extract-pages-empty-trigger" onClick={() => openExtract('extract')}>
                 Extract or crop pages…</button></p>
               <p className="dz-sub">Have a scanned PDF page? <button className="link searchable-copy-empty-trigger" onClick={() => openExtract('searchable')}>
@@ -4234,6 +4347,32 @@ export default function App(): React.JSX.Element {
                   setTouchOutlineOpen(false)
                 }}
               />
+              <CommentsPanel session={session} plan={commentsPlan} currentId={currentId}
+                activeId={displayedCommentHighlight?.id ?? null}
+                onReveal={(comment) => { revealComment(comment); setTouchOutlineOpen(false) }}
+                onClear={clearCommentHighlight}
+                notePage={nativeNotePage(session, current?.id)}
+                onAddNote={() => {
+                  if (noteCopyOpen || highlightCopyOpen || replyCopyOpen || editCopyOpen || compareOpen || accessibilityOpen ||
+                      documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen || initialsPrompt ||
+                      reviewOpen || sendPreflightOpen || agentPanelOpen) return
+                  const target = nativeNotePage(session, current?.id)
+                  if (target) setNoteCopyPage(target)
+                }}
+                onAddHighlight={() => {
+                  if (noteCopyOpen || highlightCopyOpen || replyCopyOpen || editCopyOpen || compareOpen || accessibilityOpen ||
+                      documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen || initialsPrompt ||
+                      reviewOpen || sendPreflightOpen || agentPanelOpen) return
+                  const target = nativeNotePage(session, current?.id)
+                  if (target) setHighlightCopyPage(target)
+                }}
+                onReply={(comment) => {
+                  if (noteCopyOpen || highlightCopyOpen || replyCopyOpen || editCopyOpen || compareOpen || accessibilityOpen ||
+                      documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen || initialsPrompt ||
+                      reviewOpen || sendPreflightOpen || agentPanelOpen) return
+                  const target = commentReplyTarget(session, comment)
+                  if (target) setReplyCopyTarget(target)
+                }} />
               {selectedMark && (
                 <MarkInspector key={selectedMark.id} mark={selectedMark}
                   asset={selectedMark.assetId ? session.graphicAssets?.[selectedMark.assetId] : undefined}
@@ -4259,6 +4398,8 @@ export default function App(): React.JSX.Element {
               sourceJumpSeq={sourceJumpSeq}
               findHighlight={displayedFindHighlight}
               findJumpSeq={findJumpSeq}
+              commentHighlight={displayedCommentHighlight}
+              commentJumpSeq={commentJumpSeq}
               backToTapeSeq={backToTapeSeq}
               page={current}
               pageIndex={currentIndex}
@@ -4531,6 +4672,10 @@ export default function App(): React.JSX.Element {
             // quick tap. Back wins over every earlier source jump.
             cancelFindSelection()
             sourceJumpRequest.current += 1
+            // Only a still-identical line gets its control back; otherwise the
+            // existing tape fallback stands.
+            pendingOriginFocus.current = evidenceOriginCurrent(activeTape, evidenceOrigin.current)
+              ? evidenceOrigin.current : null
             setSourceHighlight(null)
             setCurrentId(activeTape.page)
             setSelected(new Set([activeTape.page]))
@@ -4657,7 +4802,11 @@ export default function App(): React.JSX.Element {
       {editCopyOpen && <EditCopyWorkspace onClose={() => setEditCopyOpen(false)}
         binderPage={binderPageOriginal(session, current?.id)}
         reboundPage={reboundPageChoice(session, current?.id)} />}
-      {formCopyOpen && <FormCopyWorkspace onClose={() => setFormCopyOpen(false)} />}
+      {noteCopyPage && <NativeNoteWorkspace page={noteCopyPage} onClose={() => setNoteCopyPage(null)} />}
+      {highlightCopyPage && <TextHighlightWorkspace page={highlightCopyPage} onClose={() => setHighlightCopyPage(null)} />}
+      {replyCopyTarget && <CommentReplyWorkspace target={replyCopyTarget} onClose={() => setReplyCopyTarget(null)} />}
+      {formCopyShown && <FormCopyWorkspace onClose={() => setFormCopyOpen(false)} />}
+      {formAuthorShown && <FormAuthorWorkspace adapter={formAuthorAdapter} onClose={() => setFormAuthorOpen(false)} />}
       {extractOpen && (extractMode === 'redact'
         ? <RedactionCopyWorkspace onClose={() => setExtractOpen(false)} />
         : <ExtractPagesWorkspace initialMode={extractMode} onClose={() => setExtractOpen(false)} />)}

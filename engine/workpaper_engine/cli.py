@@ -58,6 +58,9 @@ def handle(command: dict) -> dict:
         return {"ok": True, "probe": probe_pdf(command["path"])}
     if cmd == "text":
         return {"ok": True, "text": extract_text(command)}
+    if cmd == "source_comments":
+        from .source_comments import source_comments
+        return {"ok": True, "result": source_comments(command)}
     if cmd == "extract_info":
         from .extract_pages import extract_info
         return {"ok": True, "result": extract_info(command)}
@@ -88,6 +91,15 @@ def handle(command: dict) -> dict:
     if cmd in ("crop_page_info", "crop_page_preview", "crop_page_apply"):
         from .crop_page import crop_page
         return {"ok": True, "result": crop_page(command, cmd.removeprefix("crop_page_"))}
+    if cmd in ("native_note_info", "native_note_preview", "native_note_apply"):
+        from .native_note_copy import native_note
+        return {"ok": True, "result": native_note(command, cmd.removeprefix("native_note_"))}
+    if cmd in ("text_highlight_info", "text_highlight_find", "text_highlight_preview", "text_highlight_apply"):
+        from .text_highlight_copy import text_highlight
+        return {"ok": True, "result": text_highlight(command, cmd.removeprefix("text_highlight_"))}
+    if cmd in ("comment_reply_info", "comment_reply_preview", "comment_reply_apply"):
+        from .comment_reply_copy import comment_reply
+        return {"ok": True, "result": comment_reply(command, cmd.removeprefix("comment_reply_"))}
     if cmd in ("extract_preview", "extract_apply"):
         from .extract_pages import extract_selection
         return {"ok": True, "result": extract_selection(command, apply=cmd == "extract_apply")}
@@ -124,6 +136,12 @@ def handle(command: dict) -> dict:
     if cmd == "form_batch_apply":
         from .form_copy import form_batch_apply
         return {"ok": True, "result": form_batch_apply(command)}
+    if cmd == "form_author_preview":
+        from .form_author import form_author_preview
+        return {"ok": True, "result": form_author_preview(command)}
+    if cmd == "form_author_apply":
+        from .form_author import form_author_apply
+        return {"ok": True, "result": form_author_apply(command)}
     if cmd == "compare_pdf_info":
         from .compare_pages import compare_pdf_info
         return {"ok": True, "result": compare_pdf_info(command)}
@@ -234,6 +252,40 @@ def main() -> int:
             result = {"ok": False, "error": (
                 "ACCESSIBILITY_SOURCE_CHANGED" if isinstance(exc, AccessibilitySourceChanged)
                 else "ACCESSIBILITY_OPERATION_REFUSED")}
+        elif isinstance(command, dict) and command.get("cmd") == "source_comments":
+            # Paths, parser diagnostics and annotation text never travel in an
+            # error. Only the two fixed, path-free refusals can leave.
+            from .source_comments import REFUSED, CommentsRefusal, CommentsSourceChanged
+            result = {"ok": False,
+                      "error": str(exc) if isinstance(exc, (CommentsRefusal, CommentsSourceChanged))
+                      else REFUSED}
+        elif isinstance(command, dict) and command.get("cmd") in {
+            "native_note_info", "native_note_preview", "native_note_apply"
+        }:
+            # Client text and paths never leave in an error: only the fixed,
+            # path-free NOTE_* refusal text does.
+            from .native_note_copy import NoteRefusal
+            result = {"ok": False,
+                      "error": str(exc) if isinstance(exc, NoteRefusal)
+                      else "NOTE_OPERATION_REFUSED: The PDF note copy could not be prepared."}
+        elif isinstance(command, dict) and command.get("cmd") in {
+            "text_highlight_info", "text_highlight_find", "text_highlight_preview", "text_highlight_apply"
+        }:
+            # Document text and paths never leave in an error: only the fixed,
+            # path-free HIGHLIGHT_* refusal text does.
+            from .text_highlight_copy import HighlightRefusal
+            result = {"ok": False,
+                      "error": str(exc) if isinstance(exc, HighlightRefusal)
+                      else "HIGHLIGHT_OPERATION_REFUSED: The PDF highlight copy could not be prepared."}
+        elif isinstance(command, dict) and command.get("cmd") in {
+            "comment_reply_info", "comment_reply_preview", "comment_reply_apply"
+        }:
+            # Comment text and paths never leave in an error: only the fixed,
+            # path-free REPLY_* refusal text does.
+            from .comment_reply_copy import ReplyRefusal
+            result = {"ok": False,
+                      "error": str(exc) if isinstance(exc, ReplyRefusal)
+                      else "REPLY_OPERATION_REFUSED: The PDF reply copy could not be prepared."}
         elif isinstance(command, dict) and command.get("cmd") == "recipient_page_preview":
             # Source paths and parser diagnostics can contain client text. The
             # preview operation reports only its fixed refusal messages, never
@@ -248,6 +300,12 @@ def main() -> int:
             result = {"ok": False,
                       "error": str(exc) if isinstance(exc, DocumentPropertiesRefusal)
                       else "DOC_PROPERTIES_OPERATION_REFUSED: The PDF could not be inspected or copied."}
+        elif isinstance(command, dict) and command.get("cmd") in {"form_author_preview", "form_author_apply"}:
+            # Client PDF paths and parser diagnostics stay out of the reply.
+            from .form_author import FormAuthorRefusal
+            result = {"ok": False,
+                      "error": str(exc) if isinstance(exc, FormAuthorRefusal)
+                      else "FORM_UNSAFE_DOCUMENT: The PDF could not be inspected or authored."}
         else:
             result = {
                 "ok": False,

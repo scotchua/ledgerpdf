@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react'
 import { trackTapeDrag, type DragHost } from '../tape-drag'
+import type { TapeEvidenceOrigin } from '../tape-evidence-origin'
 import {
   TAPE_CHAR_W,
   TAPE_FONT_SIZE,
@@ -100,7 +101,7 @@ export function TapeLayer({
   onTitle: (id: string, title: string) => void
   onEndTitle: (id: string) => void
   onDelete: (id: string) => void
-  onJumpSource: (source: TapeSource) => void
+  onJumpSource: (source: TapeSource, origin?: TapeEvidenceOrigin) => void
 }): React.JSX.Element {
   const box = useRef<HTMLDivElement>(null)
   const cardRef = useRef<HTMLDivElement>(null)
@@ -339,8 +340,12 @@ export function TapeLayer({
               const source = i > 0 ? tape.entries[i - 1]?.source : undefined
               return source ? <button key={i} type="button" className="tape-line tape-linked-line"
                 title={`Show printed figure ${source.text}`} aria-label={`Line ${i}, show printed figure ${source.text}`}
+                data-origin-tape={tape.id} data-origin-line={i - 1} data-origin-surface="card"
                 onPointerDown={(event) => event.stopPropagation()}
-                onClick={(event) => { event.stopPropagation(); onJumpSource(source) }}>{r}</button>
+                onClick={(event) => {
+                  event.stopPropagation()
+                  onJumpSource(source, { tapeId: tape.id, index: i - 1, entry: tape.entries[i - 1], surface: 'card' })
+                }}>{r}</button>
                 : <div key={i} className="tape-line">{r}</div>
             })}
             {pending && (

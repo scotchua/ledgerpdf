@@ -31,6 +31,64 @@ Versioning once a stable compatibility promise is published.
 
 ### Added
 
+- Added plain-text replies to native PDF comments. The desktop **Comments**
+  panel and `binder_comments` now group replies under the note or highlight
+  their /IRT really names (default reply or /RT /R; review status and /RT
+  /Group are never replies; missing, shared, unlisted, cross-page and cyclic
+  targets are not followed; nesting, count and size are bounded; every omission
+  is counted) and give each row an annotation number so equal notes stay
+  distinguishable. Flat parents keep their earlier shape. **Reply…** in the
+  panel and the public `comment_reply_info`, `comment_reply_preview` and
+  `comment_reply_apply` MCP tools write a reply to a new PDF copy. The parent is
+  the opaque comment ID of one source revision, resolved by the engine to the real
+  parent object; the reply's /IRT is a reference to it, the source, the binder
+  and every earlier object are unchanged, agent authors carry "(AI)", and stale
+  sources, existing destinations and unsafe documents are refused.
+- Added a standard PDF text highlight on selected printed words, written to a
+  separate copy of a PDF. **Highlight text…** in the desktop **Comments** panel
+  opens a native-dialog workspace for the current physical page: click the first
+  and last word on the rendered page (a range may cross a line break), or find a
+  repeated word and choose one occurrence, preview, and save to a new file.
+  The public `text_highlight_find`, `text_highlight_preview` and
+  `text_highlight_apply` MCP tools give bounded discovery (25 matches per call,
+  occurrence N of M, line and surrounding words), then bind the source SHA-256,
+  physical page, exact word range, expected text, author and preview ID. The
+  engine derives one quadrilateral per selected line from the PDF's own text and
+  page geometry (rotation, offset CropBox and binder rotation included), never
+  from caller geometry, and refuses stale, hidden, covered, rotated, overlapping
+  or off-page text, changed sources, existing destinations and unsafe documents.
+  The result is a plain /Highlight annotation (QuadPoints, appearance, author,
+  "(AI)" for an agent) that `binder_comments` lists with its quads; earlier
+  annotations, page content, the source and the binder are unchanged. The
+  binder's drawn highlighter (`binder_draw`) is unchanged.
+- Added an ordinary native sticky note written to a separate copy of a PDF.
+  **Add note…** in the desktop **Comments** panel opens a native-dialog
+  workspace for the current physical page: enter the author and text, click the
+  rendered page to place the note center (rotation, offset CropBox and binder
+  rotation are projected, edges are clamped), preview, and save to a new file.
+  The public `native_note_info`, `native_note_preview` and `native_note_apply`
+  MCP tools bind the source SHA-256, page, coordinates, author, text and preview
+  ID, mark agent authors with "(AI)", refuse changed sources, existing
+  destinations and unsafe documents, and publish exclusively. The note is a
+  plain /Text annotation with no private binder payload that `binder_comments`
+  lists; earlier annotations, page content, the source and the binder are
+  unchanged.
+- Added read-only review of native PDF sticky notes and highlights. A
+  **Comments** panel in the desktop sidebar and the public `binder_comments`
+  MCP tool share one source-based listing (kind, author, contents, source and
+  binder page, a digest-bound identity per page instance, a displayed top-left
+  rect and highlight quads) that respects source and binder rotation and an
+  offset CropBox. Choosing a row scrolls to the mark and shows a temporary
+  location indicator. Hidden, off-page, private and action-bearing annotations
+  are never described, listings are bounded and cursor-paged, a source changed
+  after import is refused, and no source, binder, history or LedgerPDF mark is
+  modified.
+- Added `form_author_preview` and `form_author_apply` (engine and MCP) to author
+  blank, named single-line text and unchecked checkbox fields on an ordinary static
+  PDF copy. The preview returns a plan-bound `previewId` and one PNG of the chosen
+  page; apply re-verifies the source, the saved fields and every page before an
+  exclusive publish. The source is never changed, and the new fields fill and save
+  with the existing form tools.
 - Added a per-finding Resolve or Waive decision for footing exceptions in the
   Review center (confirmation, required reason and initials, retained time and
   attribution). Open and decided findings are counted and read separately; the
@@ -136,6 +194,14 @@ Versioning once a stable compatibility promise is published.
 
 ### Fixed
 
+- Imported bookmarks keep their native destination view (XYZ with empty axes and
+  zoom, Fit, FitB, FitH, FitBH, FitV, FitBV, FitR) instead of always opening as
+  Fit. Internal named destinations are resolved to explicit ones. The page is
+  remapped through reorder, insert, delete, repeat, save and reopen; a re-targeted
+  or newly authored bookmark stays page-level. Web, launch, script, remote and
+  chained actions are never carried into a binder, and import (desktop and
+  agent) reports bookmarks that could not be kept exactly. No format change:
+  older binders still open with page-level destinations.
 - Calculator tape captions and drags are now undoable. A focused caption edit
   and a drag each make one undo step while the binder updates live. A tap, an
   unchanged caption, a drag back to the start, or a cancelled drag adds no step

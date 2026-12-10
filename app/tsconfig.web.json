@@ -12,5 +12,5 @@
     "noEmit": true,
     "types": ["vite/client"]
   },
-  "include": ["src/renderer/src/**/*.ts", "src/renderer/src/**/*.tsx", "src/shared/stamp-library.ts", "src/shared/graphic-stamps.ts", "src/shared/binder-find.ts", "src/shared/edit-copy.ts", "src/shared/compare-pages.ts", "src/shared/pdf-accessibility.ts", "src/shared/document-properties.ts", "src/shared/form-copy.ts", "src/shared/extract-pages.ts", "src/shared/crop-page.ts", "src/shared/searchable-copy.ts", "src/shared/redaction-copy.ts", "src/shared/exception-register.ts", "src/shared/bookmark-index.ts", "src/shared/recipient-page-preview-desktop.ts","src/preload/api.d.ts"]
+  "include": ["src/renderer/src/**/*.ts", "src/renderer/src/**/*.tsx", "src/shared/stamp-library.ts", "src/shared/graphic-stamps.ts", "src/shared/binder-find.ts", "src/shared/source-comments.ts", "src/shared/edit-copy.ts", "src/shared/compare-pages.ts", "src/shared/pdf-accessibility.ts", "src/shared/document-properties.ts", "src/shared/form-copy.ts", "src/shared/form-author.ts","src/shared/extract-pages.ts", "src/shared/crop-page.ts", "src/shared/native-note.ts","src/shared/comment-reply.ts","src/shared/text-highlight.ts","src/shared/searchable-copy.ts", "src/shared/redaction-copy.ts", "src/shared/exception-register.ts", "src/shared/bookmark-index.ts", "src/shared/recipient-page-preview-desktop.ts","src/preload/api.d.ts"]
 }

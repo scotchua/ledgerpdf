@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import type { TapeEvidenceOrigin } from '../tape-evidence-origin'
 import type { MarkLocation } from '../mark-navigation'
 import { markRevealTarget } from '../mark-navigation'
 import type { BinderFindHit } from '../useBinderFind'
+import type { BinderComment } from '../useBinderComments'
 import {
   formatBinderPageLabel,
   marksOnPage,
@@ -133,6 +135,8 @@ export function PageView({
   sourceJumpSeq,
   findHighlight,
   findJumpSeq,
+  commentHighlight,
+  commentJumpSeq,
   backToTapeSeq,
   markReveal,
   page,
@@ -173,6 +177,9 @@ export function PageView({
   sourceJumpSeq: number
   findHighlight: BinderFindHit | null
   findJumpSeq: number
+  /** A native PDF comment chosen in the Comments panel; shown only on its own binder page. */
+  commentHighlight: BinderComment | null
+  commentJumpSeq: number
   backToTapeSeq: number
   markReveal: { location: MarkLocation; seq: number } | null
   page: BinderPage | null
@@ -199,7 +206,7 @@ export function PageView({
   onTitleTape: (id: string, title: string) => void
   onEndTitleTape: (id: string) => void
   onDeleteTape: (id: string) => void
-  onJumpTapeSource: (source: TapeSource) => void
+  onJumpTapeSource: (source: TapeSource, origin?: TapeEvidenceOrigin) => void
   shapeColor: string
   selectedShapeId: string | null
   onDrawShape: (pageId: string, nx: number, ny: number, nx2: number, ny2: number) => void
@@ -230,6 +237,7 @@ export function PageView({
   const consumedMarkReveal = useRef<number | null>(null)
   const consumedSourceJump = useRef<number | null>(null)
   const consumedFindJump = useRef<{ seq: number; geometry: string } | null>(null)
+  const consumedCommentJump = useRef<{ seq: number; geometry: string } | null>(null)
   const consumedBackToTape = useRef(backToTapeSeq)
 
   const pages = session.pages
@@ -344,7 +352,7 @@ export function PageView({
   // made following an agent look intermittent: it was not the follow failing,
   // it was the scroll never happening and the page tracker overwriting it.
   useLayoutEffect(() => {
-    if (sourceHighlight || findHighlight) {
+    if (sourceHighlight || findHighlight || commentHighlight) {
       pendingPinnedGo.current = null
       return
     }
@@ -374,7 +382,7 @@ export function PageView({
     // `topsKey` rather than `tops` on purpose — it is the same geometry by
     // value, and the array's identity changes every render. Keep it that way if
     // a dependency linter is ever added here.
-  }, [pageIndex, topsKey, sourceHighlight, findHighlight])
+  }, [pageIndex, topsKey, sourceHighlight, findHighlight, commentHighlight])
 
   /** Figure jumps target the ink in both axes, including on rotated pages. */
   useLayoutEffect(() => {
@@ -444,6 +452,40 @@ export function PageView({
       settleTimer.current = 0
     }, 1200)
   }, [findHighlight, findJumpSeq, page?.id, findGeometryKey])
+
+  /** A native PDF comment lands the same way, at whatever zoom, from the measured page slot. */
+  useLayoutEffect(() => {
+    if (!commentHighlight) return
+    const el = scroller.current
+    if (!el || page?.id !== commentHighlight.pageId ||
+      (consumedCommentJump.current?.seq === commentJumpSeq && consumedCommentJump.current.geometry === findGeometryKey)) return
+    const slot = Array.from(el.querySelectorAll<HTMLElement>('.page-slot'))
+      .find((item) => item.dataset.pageId === commentHighlight.pageId)
+    if (!slot) return
+    const slotRect = slot.getBoundingClientRect()
+    const scrollerRect = el.getBoundingClientRect()
+    const target = markRevealTarget({
+      pageTop: el.scrollTop + slotRect.top - scrollerRect.top,
+      pageHeight: slotRect.height,
+      pageLeft: el.scrollLeft + slotRect.left - scrollerRect.left,
+      pageWidth: slotRect.width,
+      nx: (commentHighlight.rect[0] + commentHighlight.rect[2]) / 2,
+      ny: (commentHighlight.rect[1] + commentHighlight.rect[3]) / 2,
+      viewportWidth: el.clientWidth, viewportHeight: el.clientHeight,
+      contentWidth: el.scrollWidth, contentHeight: el.scrollHeight
+    })
+    consumedCommentJump.current = { seq: commentJumpSeq, geometry: findGeometryKey }
+    programmatic.current = true
+    programmaticTarget.current = target.top
+    el.scrollTo({ ...target, behavior: 'auto' })
+    setScrollTop(target.top)
+    if (settleTimer.current) window.clearTimeout(settleTimer.current)
+    settleTimer.current = window.setTimeout(() => {
+      programmatic.current = false
+      programmaticTarget.current = null
+      settleTimer.current = 0
+    }, 1200)
+  }, [commentHighlight, commentJumpSeq, page?.id, findGeometryKey])
 
   /** Only the explicit Back command restores tape context. Other clears leave the viewport alone. */
   useLayoutEffect(() => {
@@ -810,6 +852,28 @@ export function PageView({
                                 width: `${(findHighlight.rect[2] - findHighlight.rect[0]) * 100}%`,
                                 height: `${(findHighlight.rect[3] - findHighlight.rect[1]) * 100}%` }} />
                           )}
+                          {commentHighlight?.pageId === p.id && (() => {
+                            const [left, top, right, bottom] = commentHighlight.rect
+                            const label = `Comment location: ${commentHighlight.kind === 'Text' ? 'note' : 'highlight'} on page ${commentHighlight.binderPage}`
+                            return <>
+                              {(commentHighlight.quads ?? []).map((quad, at) => {
+                                const xs = [quad[0], quad[2], quad[4], quad[6]]
+                                const ys = [quad[1], quad[3], quad[5], quad[7]]
+                                return <div key={at} className="source-comment-quad" data-comment-quad={at} aria-hidden="true"
+                                  style={{ left: `${Math.min(...xs) * 100}%`, top: `${Math.min(...ys) * 100}%`,
+                                    width: `${(Math.max(...xs) - Math.min(...xs)) * 100}%`,
+                                    height: `${(Math.max(...ys) - Math.min(...ys)) * 100}%` }} />
+                              })}
+                              <div className="source-comment-highlight" data-comment-highlight="true"
+                                data-comment-id={commentHighlight.id} data-comment-kind={commentHighlight.kind}
+                                tabIndex={-1} role="note" aria-label={label}
+                                style={{ left: `${left * 100}%`, top: `${top * 100}%`,
+                                  width: `${(right - left) * 100}%`, height: `${(bottom - top) * 100}%` }} />
+                              {/* A fixed-size ring keeps a 24-point note findable at 25% zoom. */}
+                              <div className="source-comment-ring" data-comment-ring="true" aria-hidden="true"
+                                style={{ left: `${(left + right) * 50}%`, top: `${(top + bottom) * 50}%` }} />
+                            </>
+                          })()}
                         </div>
                       ) : (
                         // A placeholder holds the slot's height, so scrolling
