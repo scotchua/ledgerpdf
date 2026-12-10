@@ -193,6 +193,9 @@ def handle(command: dict) -> dict:
             "ok": True,
             "result": session_store.clean_copy(command["path"], command["output"]),
         }
+    if cmd == "compress_copy":
+        from .compress_copy import compress_copy
+        return {"ok": True, "result": compress_copy(command)}
     return {"ok": False, "error": f"unknown cmd: {cmd!r}"}
 
 
