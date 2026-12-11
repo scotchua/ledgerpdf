@@ -50,6 +50,7 @@ import { registerExceptionWorkbookIpc } from './exception-register'
 import { registerFormCopyIpc } from './form-copy'
 import { registerPdfToolsIpc } from './pdf-tools'
 import { registerClipboardPasteIpc } from './clipboard-paste'
+import { registerPrintIpc } from './print'
 import { registerFormAuthorIpc } from './form-author'
 import { registerDocumentPropertiesIpc } from './document-properties'
 import { registerExtractPagesIpc } from './extract-pages'
@@ -988,6 +989,14 @@ function registerIpc(): void {
   registerFormCopyIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest })
   registerPdfToolsIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest })
   registerClipboardPasteIpc({ assertTrusted: assertTrustedIpc, authorize: authorizeOpenedInput })
+  registerPrintIpc({
+    assertTrusted: assertTrustedIpc,
+    runEngine,
+    assertSourcesAllowed: (spec) => {
+      const sources = (spec.sources ?? {}) as Record<string, unknown>
+      for (const v of Object.values(sources)) assertAllowed(allowedInputs, v, 'source file')
+    }
+  })
   registerFormAuthorIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest, isActiveWorkingCopy })
   registerExtractPagesIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest, isActiveWorkingCopy })
   registerNativeNoteIpc({

@@ -152,6 +152,7 @@ const api = {
 
   formCopyOpen: (): Promise<FormCopySelection | null> => ipcRenderer.invoke('formCopy:open'),
   pasteSources: (): Promise<string[]> => ipcRenderer.invoke('clipboard:pasteSources'),
+  printBinder: (spec: unknown): Promise<{ printed: boolean; pages: number }> => ipcRenderer.invoke('print:binder', spec),
   pdfToolsRun: (kind: 'sanitize' | 'compress' | 'ocr' | 'pages'): Promise<{ kind: string; output: string; result: unknown } | null> =>
     ipcRenderer.invoke('pdfTools:run', kind),
   formCopyClose: (sourceId: string): Promise<void> => ipcRenderer.invoke('formCopy:close', sourceId),

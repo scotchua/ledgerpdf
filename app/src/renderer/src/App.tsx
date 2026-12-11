@@ -3797,6 +3797,22 @@ export default function App(): React.JSX.Element {
 
   // ---------------------------------------------------------------- drag-drop
 
+  const printBinder = useCallback(async () => {
+    if (!session.pages.length) return setStatus('Add pages before printing.')
+    setBusy(true)
+    setStatus('Preparing pages for printing…')
+    try {
+      const spec = toExportSpec(session, 'print.pdf', { pageCounts, flatten: true, embedSession: false,
+        includeVariance: includeTapeVariance })
+      const res = await window.wpt.printBinder(spec)
+      setStatus(res.printed ? `Sent ${res.pages} page(s) to the printer, marks printed as on the copy for sending.` : 'Printing cancelled.')
+    } catch (e) {
+      setStatus(`Print stopped: ${(e as Error).message}`)
+    } finally {
+      setBusy(false)
+    }
+  }, [session, pageCounts, includeTapeVariance])
+
   const pasteAsPage = useCallback(async () => {
     try {
       const allowed = await window.wpt.pasteSources()
@@ -4202,6 +4218,12 @@ export default function App(): React.JSX.Element {
                 label: 'Paste as a new page',
                 title: 'Add the copied PDF, image or picture to the binder',
                 onSelect: () => void pasteAsPage()
+              },
+              {
+                className: 'print-binder-trigger',
+                label: 'Print…',
+                title: 'Print the binder as the copy for sending, marks included',
+                onSelect: () => void printBinder()
               },
               {
                 className: 'extract-pages-trigger',
