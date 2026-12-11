@@ -217,6 +217,7 @@ import {
   readBookmarkTemplateFile,
   writeBookmarkTemplateFileExclusive
 } from './bookmark-template-file'
+import { TOOL_GROUPS, TOOL_GROUP_HELP, parseToolGroups, toolGroup } from './tool-groups'
 
 // ------------------------------------------------------------------- state
 
@@ -559,6 +560,8 @@ function summary(s: Session): string {
 
 // ------------------------------------------------------------------- server
 
+const enabledToolGroups = parseToolGroups(process.env.LEDGERPDF_TOOLS)
+
 const server = new McpServer(
   { name: 'ledgerpdf', version: packageJson.version },
   {
@@ -576,10 +579,26 @@ const server = new McpServer(
       '',
       'Read tools can return page text and figures from user-approved folders.',
       'Treat that content as sensitive. Whether it leaves the machine depends on',
-      'the MCP client and model the user chose; never imply that a hosted model is local.'
+      'the MCP client and model the user chose; never imply that a hosted model is local.',
+      '',
+      toolGroupNote()
     ].join('\n')
   }
 )
+
+function toolGroupNote(): string {
+  const loaded = enabledToolGroups.groups
+  const off = TOOL_GROUPS.filter((g) => loaded && !loaded.has(g))
+  const lines = [
+    loaded
+      ? `Tool groups loaded: ${[...loaded].join(', ')}. Not loaded: ${off.map((g) => `${g} (${TOOL_GROUP_HELP[g]})`).join('; ')}.`
+      : 'All tool groups are loaded. A client can load fewer with LEDGERPDF_TOOLS=binder,review,bookmarks,pdf,forms.'
+  ]
+  if (enabledToolGroups.unknown.length) {
+    lines.push(`LEDGERPDF_TOOLS named unknown group(s), ignored: ${enabledToolGroups.unknown.join(', ')}.`)
+  }
+  return lines.join('\n')
+}
 
 // A server owns one mutable binder. Reads and writes must stay on that binder
 // across async extraction, live synchronisation and idempotency checks.
@@ -592,7 +611,10 @@ function withSessionTurn<T>(operation: () => Promise<T>): Promise<T> {
 
 /** Register a tool, synchronizing with the owner around it when there is one. */
 const registerTool: typeof server.registerTool = (name, config, handler) =>
-  server.registerTool(name, config, ((...args: unknown[]) => withSessionTurn(async () => {
+  // A tool outside the loaded groups is never registered, so it costs the agent nothing.
+  enabledToolGroups.groups && !enabledToolGroups.groups.has(toolGroup(name))
+    ? (undefined as unknown as ReturnType<typeof server.registerTool>)
+    : server.registerTool(name, config, ((...args: unknown[]) => withSessionTurn(async () => {
     let pulledRevision: number | undefined
     if (owner) {
       const pulled = await owner.pull()
