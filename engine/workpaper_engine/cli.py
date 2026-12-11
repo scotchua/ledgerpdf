@@ -110,6 +110,9 @@ def handle(command: dict) -> dict:
     if cmd == "sanitize_copy":
         from .sanitize_copy import sanitize_copy
         return {"ok": True, "result": sanitize_copy(command)}
+    if cmd == "stamp_copy":
+        from .stamp_copy import stamp_copy
+        return {"ok": True, "result": stamp_copy(command)}
     if cmd == "edit_copy_targets":
         from .edit_copy import edit_copy_targets
         return {"ok": True, "result": edit_copy_targets(command)}
