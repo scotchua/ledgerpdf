@@ -14,7 +14,7 @@ export function registerPdfToolsIpc({ assertTrusted, runEngine, dialog, hiddenDe
 
   ipcMain.handle('pdfTools:run', async (event, kind: unknown) => {
     assertTrusted(event)
-    if (kind !== 'sanitize' && kind !== 'compress' && kind !== 'pages') {
+    if (kind !== 'sanitize' && kind !== 'compress' && kind !== 'ocr' && kind !== 'pages') {
       throw new Error('Unknown PDF tool.')
     }
     const parent = BrowserWindow.fromWebContents(event.sender)
@@ -31,17 +31,18 @@ export function registerPdfToolsIpc({ assertTrusted, runEngine, dialog, hiddenDe
     }
     if (!source) return null
 
-    if (kind === 'sanitize' || kind === 'compress') {
+    if (kind === 'sanitize' || kind === 'compress' || kind === 'ocr') {
       const { dir, name } = path.parse(source)
-      const suffix = kind === 'sanitize' ? '-safe.pdf' : '-small.pdf'
+      const suffix = { sanitize: '-safe.pdf', compress: '-small.pdf', ocr: '-searchable.pdf' }[kind]
+      const title = { sanitize: 'Save safe copy', compress: 'Save smaller copy', ocr: 'Save searchable copy' }[kind]
       const defaultPath = path.join(dir, name + suffix)
       let output: string | null = null
       if (hiddenDevTest && process.env.WPT_DEV_PDF_TOOLS_SAVE) {
         output = path.resolve(process.env.WPT_DEV_PDF_TOOLS_SAVE)
       } else {
         const saveResult = parent
-          ? await dialog.showSaveDialog(parent, { title: kind === 'sanitize' ? 'Save safe copy' : 'Save smaller copy', defaultPath, filters: pdfFilter })
-          : await dialog.showSaveDialog({ title: kind === 'sanitize' ? 'Save safe copy' : 'Save smaller copy', defaultPath, filters: pdfFilter })
+          ? await dialog.showSaveDialog(parent, { title, defaultPath, filters: pdfFilter })
+          : await dialog.showSaveDialog({ title, defaultPath, filters: pdfFilter })
         if (saveResult.canceled || !saveResult.filePath) return null
         output = path.resolve(saveResult.filePath)
       }
@@ -58,7 +59,7 @@ export function registerPdfToolsIpc({ assertTrusted, runEngine, dialog, hiddenDe
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
       }
-      const cmd = kind === 'sanitize' ? 'sanitize_copy' : 'compress_copy'
+      const cmd = { sanitize: 'sanitize_copy', compress: 'compress_copy', ocr: 'searchable_copy_batch' }[kind]
       const result = await runEngine({ cmd, path: source, output_path: output })
       if (!result.ok) throw new Error(result.error ?? 'The PDF tool failed.')
       return { kind, output, result: result.result }

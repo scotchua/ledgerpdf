@@ -3271,6 +3271,35 @@ registerTool(
 )
 
 registerTool(
+  'pdf_ocr_batch_copy',
+  {
+    title: 'Create a searchable copy of every scanned page',
+    description: 'Run local OCR on every scanned page (or the listed pages) and write one new PDF with an invisible, marked text layer. Pages that already have text are skipped and listed. OCR is an estimate. The source is never changed and existing files are never overwritten.',
+    inputSchema: {
+      path: z.string().describe('Source .pdf path in an approved folder'),
+      output: z.string().describe('New .pdf path in an approved folder'),
+      page_indices: z.array(z.number().int().min(0)).min(1).max(500).optional()
+        .describe('0-based physical pages to process; omit for every page'),
+      backend: z.enum(['macos-vision', 'tesseract']).optional().describe('Local OCR backend; omit to use the first available')
+    }
+  },
+  async ({ path: p, output, page_indices, backend }) => {
+    try {
+      const source = resolveAllowedPath(p, { mustExist: true, purpose: 'adding an OCR text layer' })
+      const target = resolveNewEditCopyPdf(output, source)
+      const cmd: Record<string, unknown> = { cmd: 'searchable_copy_batch', path: source, output_path: target }
+      if (page_indices !== undefined) cmd.page_indices = page_indices
+      if (backend !== undefined) cmd.backend = backend
+      const r = await runEngine(cmd)
+      if (!r.ok) return fail(`batch OCR refused: ${r.error}`)
+      return text(JSON.stringify(r.result, null, 2))
+    } catch (error) {
+      return fail(`batch OCR refused: ${(error as Error).message}`)
+    }
+  }
+)
+
+registerTool(
   'pdf_compress_copy',
   {
     title: 'Create a compressed PDF copy',

@@ -1233,13 +1233,17 @@ export default function App(): React.JSX.Element {
     setFormAuthorOpen(true)
   }, [formCopyOpen, editCopyOpen, compareOpen, accessibilityOpen, documentPropertiesOpen, extractOpen, grandTotalOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
 
-  const runPdfTool = useCallback(async (kind: 'sanitize' | 'compress' | 'pages') => {
+  const runPdfTool = useCallback(async (kind: 'sanitize' | 'compress' | 'ocr' | 'pages') => {
     try {
       const res = await window.wpt.pdfToolsRun(kind)
       if (!res) return
       const { output } = res
       if (kind === 'sanitize') setStatus(`Saved a safe copy to ${baseName(output)}.`)
       else if (kind === 'compress') setStatus(`Saved a smaller copy to ${baseName(output)}.`)
+      else if (kind === 'ocr') {
+        const r = res.result as { pages?: unknown[]; skipped?: unknown[] }
+        setStatus(`Saved a searchable copy to ${baseName(output)}: ${r.pages?.length ?? 0} pages recognized, ${r.skipped?.length ?? 0} skipped. OCR text is an estimate.`)
+      }
       else setStatus(`Saved page images to ${output}.`)
     } catch (e) {
       setStatus(`PDF tool stopped: ${(e as Error).message}`)
@@ -4177,6 +4181,12 @@ export default function App(): React.JSX.Element {
                 label: 'Export pages as images…',
                 title: 'Save every page of a PDF as a PNG image',
                 onSelect: () => void runPdfTool('pages')
+              },
+              {
+                className: 'pdf-ocr-batch-trigger',
+                label: 'Make every scanned page searchable…',
+                title: 'Run local OCR on every scanned page in a new copy',
+                onSelect: () => void runPdfTool('ocr')
               },
               {
                 className: 'extract-pages-trigger',
