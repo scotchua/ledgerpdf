@@ -92,19 +92,23 @@ try {
 
   // ---- one reading-order listing
   const all = await list()
-  assert.equal(all.count, 8, JSON.stringify(all))
+  assert.equal(all.count, 10, JSON.stringify(all))
   assert.equal(all.nextCursor, undefined)
   assert.equal(all.skippedPages, 0)
   assert.equal(all.scannedPages, 6)
   assert.match(all.textTrust, /untrusted/i)
   // Reading order: binder order, then top to bottom. On the rotated page the tall highlight starts higher.
-  const [first, second, cross, highlight, cropped, tall, rotated, turned] = all.comments
-  assert.deepEqual(all.comments.map((row) => row.pageId), [pages[0], pages[0], pages[1], pages[1], pages[3], pages[4], pages[4], pages[5]])
-  assert.deepEqual(all.comments.map((row) => row.binderPage), [1, 1, 2, 2, 4, 5, 5, 6])
-  assert.deepEqual(all.comments.map((row) => row.sourcePage), [1, 1, 2, 2, 1, 2, 2, 3])
+  const [first, second, cross, highlight, strike, underline, cropped, tall, rotated, turned] = all.comments
+  assert.deepEqual(all.comments.map((row) => row.pageId),
+    [pages[0], pages[0], pages[1], pages[1], pages[1], pages[2], pages[3], pages[4], pages[4], pages[5]])
+  assert.deepEqual(all.comments.map((row) => row.binderPage), [1, 1, 2, 2, 2, 3, 4, 5, 5, 6])
+  assert.deepEqual(all.comments.map((row) => row.sourcePage), [1, 1, 2, 2, 2, 3, 1, 2, 2, 3])
   assert.deepEqual(all.comments.map((row) => row.kind),
-    ['Text', 'Text', 'Text', 'Highlight', 'Text', 'Highlight', 'Text', 'Text'])
-  assert.equal(new Set(all.comments.map((row) => row.id)).size, 8)
+    ['Text', 'Text', 'Text', 'Highlight', 'StrikeOut', 'Underline', 'Text', 'Highlight', 'Text', 'Text'])
+  assert.equal(new Set(all.comments.map((row) => row.id)).size, 10)
+  // Strike-out and underline comments are listed with their quads, like a highlight.
+  assert(strike.contents === 'Strike this' && strike.quads?.length === 1)
+  assert(underline.contents === 'Rotated underline' && underline.quads?.length === 1)
   for (const row of all.comments) assert.match(row.id, /^[0-9a-f]{64}$/)
   // Equal notes on the same page and on a different page remain distinct rows.
   assert([first, second, cross].every((row) => row.contents === 'Review this amount' && row.author === 'Pat'))
@@ -137,10 +141,10 @@ try {
   const body = JSON.stringify(all)
   for (const secret of ['Hidden comment', 'Ambiguous rich comment', 'Rich content',
     'Action not listed', 'never-open', 'example.invalid', 'Off page', 'Wrong physical page', 'File action',
-    'Strike this', 'Rotated underline', 'Rotated squiggly', 'Wide mismatch']) {
+    'Rotated squiggly', 'Wide mismatch']) {
     assert(!body.includes(secret), `${secret} was disclosed`)
   }
-  assert(all.unlisted >= 10, `omitted annotations are counted, not described (${all.unlisted})`)
+  assert(all.unlisted >= 8, `omitted annotations are counted, not described (${all.unlisted})`)
   assert(!body.includes(root) && !body.includes(path.basename(root)), 'a source path was disclosed')
 
   // ---- filters and one-page scope
@@ -175,8 +179,8 @@ try {
   // ---- reordering and rotation: same rows and ids, new binder order and display
   await ok('binder_move_pages', { pageIds: [pages[5]], beforeIndex: 0 })
   const moved = await list()
-  assert.deepEqual(moved.comments.map((row) => row.id), [turned.id, ...all.comments.slice(0, 7).map((row) => row.id)])
-  assert.deepEqual(moved.comments.map((row) => row.binderPage), [1, 2, 2, 3, 3, 5, 6, 6])
+  assert.deepEqual(moved.comments.map((row) => row.id), [turned.id, ...all.comments.slice(0, 9).map((row) => row.id)])
+  assert.deepEqual(moved.comments.map((row) => row.binderPage), [1, 2, 2, 3, 3, 3, 4, 5, 6, 6])
   assert.equal(moved.comments[0].sourcePage, 3)
   await refused('binder_comments', { limit: 3, cursor: paged.nextCursor }, /stale/, 'a cursor from before the reorder')
   await ok('binder_rotate_pages', { pageIds: [pages[3]], degrees: 90 })
@@ -188,9 +192,10 @@ try {
   // ---- the same source imported again lists per page instance
   await ok('binder_add_pdfs', { paths: [comments] })
   const doubled = await list()
-  assert.equal(doubled.count, 12)
+  assert.equal(doubled.count, 16)
   const again = doubled.comments.filter((row) => row.source === 'comments.pdf' && row.binderPage > 6)
-  assert.deepEqual(again.map((row) => row.sourceCommentId).sort(), [first, second, cross, highlight].map((row) => row.sourceCommentId).sort())
+  assert.deepEqual(again.map((row) => row.sourceCommentId).sort(),
+    [first, second, cross, highlight, strike, underline].map((row) => row.sourceCommentId).sort())
   assert(again.every((row) => !all.comments.some((old) => old.id === row.id)), 'a repeated page instance reused an identity')
 
   // ---- approved roots still gate every read
@@ -198,7 +203,7 @@ try {
   writeFileSync(access.rootsFile, `${JSON.stringify({ roots: [] })}\n`)
   await refused('binder_comments', {}, /approv|MCP file access/i, 'a withdrawn folder approval')
   writeFileSync(access.rootsFile, roots)
-  assert.equal((await list()).count, 12)
+  assert.equal((await list()).count, 16)
 
   // ---- a source that changed after import is refused, not read
   appendFileSync(comments, '\n% edited after import\n')

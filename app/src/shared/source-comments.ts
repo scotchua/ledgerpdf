@@ -16,8 +16,11 @@ export const COMMENTS_MAX_REPLIES = 20
 export const COMMENTS_MAX_REPLIES_PER_RESPONSE = 400
 export const COMMENTS_MAX_REPLY_DEPTH = 3
 
-export type CommentKind = 'Text' | 'Highlight'
-export const COMMENT_KINDS: readonly CommentKind[] = ['Text', 'Highlight']
+export type CommentKind = 'Text' | 'Highlight' | 'Underline' | 'StrikeOut'
+export const COMMENT_KINDS: readonly CommentKind[] = ['Text', 'Highlight', 'Underline', 'StrikeOut']
+/** Text markup kinds: each carries quads over the marked words. */
+export const isMarkupKind = (kind: unknown): kind is 'Highlight' | 'Underline' | 'StrikeOut' =>
+  kind === 'Highlight' || kind === 'Underline' || kind === 'StrikeOut'
 
 /** One binder page instance. The same source page can appear several times. */
 export type CommentPlanPage = {
@@ -160,7 +163,7 @@ export function parseSourceCommentsWire(raw: unknown, expectedSha256: string,
       const rect = row?.rect
       if (!row || typeof row.id !== 'string' || !HEX64.test(row.id) ||
           !Number.isSafeInteger(row.slot) || (row.slot as number) < 0 ||
-          (row.kind !== 'Text' && row.kind !== 'Highlight') ||
+          (row.kind !== 'Text' && !isMarkupKind(row.kind)) ||
           !Array.isArray(rect) || rect.length !== 4 || !rect.every(unit) ||
           rect[0] >= rect[2] || rect[1] >= rect[3] ||
           (row.author !== undefined && !text(row.author)) ||
@@ -168,11 +171,11 @@ export function parseSourceCommentsWire(raw: unknown, expectedSha256: string,
           (row.kind === 'Text' && typeof row.contents !== 'string')) return bad()
       let quads: number[][] | undefined
       if (row.quads !== undefined) {
-        if (row.kind !== 'Highlight' || !Array.isArray(row.quads) || row.quads.length < 1 ||
+        if (!isMarkupKind(row.kind) || !Array.isArray(row.quads) || row.quads.length < 1 ||
             row.quads.length > 32 ||
             !row.quads.every((quad) => Array.isArray(quad) && quad.length === 8 && quad.every(unit))) return bad()
         quads = row.quads as number[][]
-      } else if (row.kind === 'Highlight') return bad()
+      } else if (isMarkupKind(row.kind)) return bad()
       let replies: SourceReplyRow[] | undefined
       if (row.replies !== undefined) {
         if (!Array.isArray(row.replies) || row.replies.length < 1 || row.replies.length > COMMENTS_MAX_REPLIES) return bad()
@@ -261,7 +264,7 @@ export function validBinderComment(value: unknown, pageIds: ReadonlySet<string>)
     typeof row.sourceCommentId === 'string' && HEX64.test(row.sourceCommentId) &&
     (row.ordinal === undefined || (Number.isSafeInteger(row.ordinal) && row.ordinal >= 1)) &&
     (row.replies === undefined || validReplies(row.replies)) &&
-    (row.kind === 'Text' || row.kind === 'Highlight') &&
+    (row.kind === 'Text' || isMarkupKind(row.kind)) &&
     typeof row.pageId === 'string' && pageIds.has(row.pageId) &&
     Number.isSafeInteger(row.binderPage) && Number.isSafeInteger(row.sourcePage) &&
     (row.author === undefined || text(row.author)) &&

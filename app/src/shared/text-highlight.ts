@@ -155,6 +155,8 @@ const previewShape = {
   occurrence: z.number().int().min(1),
   occurrences: z.number().int().min(1),
   color,
+  /** Highlight fill, underline or strike-through; an older engine omits it for a highlight. */
+  style: z.enum(['highlight', 'underline', 'strikeout']).default('highlight'),
   /** The author exactly as a PDF reader shows it, "(AI)" included for an agent. */
   author: z.string().min(1).max(NATIVE_NOTE_AUTHOR_MAX + NATIVE_NOTE_AI_SUFFIX.length),
   contents: z.string().refine(validNoteContents).optional(),

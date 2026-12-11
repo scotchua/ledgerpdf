@@ -14,7 +14,7 @@ function message(error: unknown): string {
   return (at >= 0 ? raw.slice(at + 7) : raw) || 'The reply copy could not be prepared safely.'
 }
 
-const KIND_NAME = { Text: 'Note', Highlight: 'Highlight' } as const
+const KIND_NAME = { Text: 'Note', Highlight: 'Highlight', Underline: 'Underline', StrikeOut: 'Strikethrough' } as const
 
 /**
  * Reply to one listed note or highlight in a separate copy of its PDF. The person
