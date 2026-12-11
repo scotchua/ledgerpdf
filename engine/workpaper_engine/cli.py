@@ -199,6 +199,9 @@ def handle(command: dict) -> dict:
     if cmd == "compress_copy":
         from .compress_copy import compress_copy
         return {"ok": True, "result": compress_copy(command)}
+    if cmd == "table_export":
+        from .table_export import table_export
+        return {"ok": True, "result": table_export(command)}
     return {"ok": False, "error": f"unknown cmd: {cmd!r}"}
 
 
