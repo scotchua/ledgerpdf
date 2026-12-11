@@ -9,14 +9,46 @@ interface Dependencies {
   hiddenDevTest: boolean
 }
 
+type Slots = { left?: string; center?: string; right?: string }
+
+function pickSlots(value: unknown): Slots | undefined {
+  if (!value || typeof value !== 'object') return undefined
+  const out: Slots = {}
+  for (const key of ['left', 'center', 'right'] as const) {
+    const text = (value as Record<string, unknown>)[key]
+    if (typeof text === 'string' && text.trim()) out[key] = text.slice(0, 200)
+  }
+  return Object.keys(out).length ? out : undefined
+}
+
+/** Copy only the stamp fields the engine knows, with the right types. */
+function pickStampOptions(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== 'object') throw new Error('Stamp options are missing.')
+  const v = value as Record<string, unknown>
+  const out: Record<string, unknown> = {}
+  const header = pickSlots(v.header)
+  const footer = pickSlots(v.footer)
+  if (header) out.header = header
+  if (footer) out.footer = footer
+  if (typeof v.watermark === 'string' && v.watermark.trim()) out.watermark = v.watermark.slice(0, 60)
+  if (typeof v.bates_prefix === 'string' && v.bates_prefix.trim()) {
+    out.bates_prefix = v.bates_prefix.trim().slice(0, 20)
+    if (Number.isInteger(v.bates_start)) out.bates_start = v.bates_start
+  }
+  return out
+}
+
 export function registerPdfToolsIpc({ assertTrusted, runEngine, dialog, hiddenDevTest }: Dependencies): void {
   const pdfFilter = [{ name: 'PDF document', extensions: ['pdf'] }]
 
-  ipcMain.handle('pdfTools:run', async (event, kind: unknown) => {
+  ipcMain.handle('pdfTools:run', async (event, kind: unknown, options?: unknown) => {
     assertTrusted(event)
-    if (kind !== 'sanitize' && kind !== 'compress' && kind !== 'ocr' && kind !== 'pages') {
+    if (kind !== 'sanitize' && kind !== 'compress' && kind !== 'ocr' && kind !== 'pages' && kind !== 'stamp') {
       throw new Error('Unknown PDF tool.')
     }
+    // Header, footer, Bates and watermark text. Only known keys pass; the
+    // engine validates every value and refuses an empty stamp.
+    const stampOptions = kind === 'stamp' ? pickStampOptions(options) : {}
     const parent = BrowserWindow.fromWebContents(event.sender)
 
     let source: string | null = null
@@ -31,10 +63,12 @@ export function registerPdfToolsIpc({ assertTrusted, runEngine, dialog, hiddenDe
     }
     if (!source) return null
 
-    if (kind === 'sanitize' || kind === 'compress' || kind === 'ocr') {
+    if (kind === 'sanitize' || kind === 'compress' || kind === 'ocr' || kind === 'stamp') {
       const { dir, name } = path.parse(source)
-      const suffix = { sanitize: '-safe.pdf', compress: '-small.pdf', ocr: '-searchable.pdf' }[kind]
-      const title = { sanitize: 'Save safe copy', compress: 'Save smaller copy', ocr: 'Save searchable copy' }[kind]
+      const suffix = { sanitize: '-safe.pdf', compress: '-small.pdf', ocr: '-searchable.pdf', stamp: '-stamped.pdf' }[kind]
+      const title = {
+        sanitize: 'Save safe copy', compress: 'Save smaller copy', ocr: 'Save searchable copy', stamp: 'Save stamped copy'
+      }[kind]
       const defaultPath = path.join(dir, name + suffix)
       let output: string | null = null
       if (hiddenDevTest && process.env.WPT_DEV_PDF_TOOLS_SAVE) {
@@ -59,8 +93,8 @@ export function registerPdfToolsIpc({ assertTrusted, runEngine, dialog, hiddenDe
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
       }
-      const cmd = { sanitize: 'sanitize_copy', compress: 'compress_copy', ocr: 'searchable_copy_batch' }[kind]
-      const result = await runEngine({ cmd, path: source, output_path: output })
+      const cmd = { sanitize: 'sanitize_copy', compress: 'compress_copy', ocr: 'searchable_copy_batch', stamp: 'stamp_copy' }[kind]
+      const result = await runEngine({ ...stampOptions, cmd, path: source, output_path: output })
       if (!result.ok) throw new Error(result.error ?? 'The PDF tool failed.')
       return { kind, output, result: result.result }
     }

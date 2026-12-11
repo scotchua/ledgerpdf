@@ -30,6 +30,7 @@ import { resolveHandoffItem } from './handoff'
 import { filingSections, recordReviewerFiling } from './review-filing'
 import { SendOutPreflight } from './components/SendOutPreflight'
 import { LocateOriginalDialog } from './components/LocateOriginalDialog'
+import StampCopyDialog, { type StampCopyOptions } from './components/StampCopyDialog'
 import { commitRelocation, locatableSources, locateRefusalFor, locateRefusalMessage, relocateSource,
   settleCommittedRelocation, type LocatableSource, type LocateTicket } from './locate-original'
 import type { BookmarkIndexPreview } from '../../shared/bookmark-index'
@@ -390,6 +391,7 @@ export default function App(): React.JSX.Element {
   const [touchPagesOpen, setTouchPagesOpen] = useState(false)
   const [touchToolsOpen, setTouchToolsOpen] = useState(false)
   const [locateChoices, setLocateChoices] = useState<LocatableSource[] | null>(null)
+  const [stampCopyOpen, setStampCopyOpen] = useState(false)
   const locating = useRef(false)
   const [reviewTab, setReviewTab] = useState<ReviewTab>('attention')
   const [sendPreflightOpen, setSendPreflightOpen] = useState(false)
@@ -1234,12 +1236,13 @@ export default function App(): React.JSX.Element {
     setFormAuthorOpen(true)
   }, [formCopyOpen, editCopyOpen, compareOpen, accessibilityOpen, documentPropertiesOpen, extractOpen, grandTotalOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
 
-  const runPdfTool = useCallback(async (kind: 'sanitize' | 'compress' | 'ocr' | 'pages') => {
+  const runPdfTool = useCallback(async (kind: 'sanitize' | 'compress' | 'ocr' | 'pages' | 'stamp', options?: StampCopyOptions) => {
     try {
-      const res = await window.wpt.pdfToolsRun(kind)
+      const res = await window.wpt.pdfToolsRun(kind, options)
       if (!res) return
       const { output } = res
       if (kind === 'sanitize') setStatus(`Saved a safe copy to ${baseName(output)}.`)
+      else if (kind === 'stamp') setStatus(`Saved a stamped copy to ${baseName(output)}.`)
       else if (kind === 'compress') setStatus(`Saved a smaller copy to ${baseName(output)}.`)
       else if (kind === 'ocr') {
         const r = res.result as { pages?: unknown[]; skipped?: unknown[] }
@@ -4232,6 +4235,12 @@ export default function App(): React.JSX.Element {
                 onSelect: () => void printBinder()
               },
               {
+                className: 'stamp-copy-trigger',
+                label: 'Header, footer and watermark…',
+                title: 'Add page numbers, Bates numbers, a header or a DRAFT watermark to a new copy of a PDF',
+                onSelect: () => setStampCopyOpen(true)
+              },
+              {
                 className: 'extract-pages-trigger',
                 label: 'Extract / crop…',
                 title: 'Extract pages or crop one page into a new PDF',
@@ -4880,6 +4889,8 @@ export default function App(): React.JSX.Element {
           ⌫ delete · {MOD}Z undo
         </span>
       </footer>
+      {stampCopyOpen && <StampCopyDialog onClose={() => setStampCopyOpen(false)}
+        onRun={(options: StampCopyOptions) => { setStampCopyOpen(false); void runPdfTool('stamp', options) }} />}
       {locateChoices && <LocateOriginalDialog sources={locateChoices}
         onChoose={(id) => { setLocateChoices(null); void locateOriginal(id) }}
         onClose={() => setLocateChoices(null)} />}
