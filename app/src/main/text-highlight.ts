@@ -92,7 +92,7 @@ function openRequest(raw: unknown): NativeNoteOpenRequest {
  * engine itself reported for this page, and the engine checks it again against the page text.
  */
 function planFor(raw: unknown, grant: HighlightGrant): TextHighlightPlan {
-  const { startWord, endWord, text, author, contents, color } =
+  const { startWord, endWord, text, author, contents, color, style } =
     (typeof raw === 'object' && raw ? raw : {}) as Record<string, unknown>
   const words = grant.info.words
   const problem = typeof startWord === 'number' && typeof endWord === 'number'
@@ -106,7 +106,8 @@ function planFor(raw: unknown, grant: HighlightGrant): TextHighlightPlan {
     start_word: startWord, end_word: endWord, expected_text: range,
     author: typeof author === 'string' ? normalizeNoteAuthor(author) : author,
     ...(note === '' || note === undefined ? {} : { contents: note }),
-    color: (TEXT_HIGHLIGHT_COLORS as readonly unknown[]).includes(color) ? color : undefined, by: 'user'
+    color: (TEXT_HIGHLIGHT_COLORS as readonly unknown[]).includes(color) ? color : undefined,
+    ...(style === undefined || style === 'highlight' ? {} : { style }), by: 'user'
   })
   if (!parsed.success) throw refuse('Choose the words and enter an author, a color and an optional comment within the limits.')
   return parsed.data
@@ -115,7 +116,7 @@ function planFor(raw: unknown, grant: HighlightGrant): TextHighlightPlan {
 const samePlan = (a: TextHighlightPlan, b: TextHighlightPlan): boolean =>
   a.source_sha256 === b.source_sha256 && a.page_index === b.page_index && a.binder_rotate === b.binder_rotate &&
   a.start_word === b.start_word && a.end_word === b.end_word && a.expected_text === b.expected_text &&
-  a.author === b.author && a.contents === b.contents && a.color === b.color && a.by === b.by
+  a.author === b.author && a.contents === b.contents && a.color === b.color && a.style === b.style && a.by === b.by
 
 const sameBox = (a: readonly number[], b: readonly number[]): boolean =>
   a.length === b.length && a.every((value, index) => value === b[index])
@@ -139,6 +140,7 @@ function matchesPreview(raw: unknown, grant: HighlightGrant, plan: TextHighlight
       !sameBox(parsed.data.display_size, info.display_size) ||
       parsed.data.start_word !== plan.start_word || parsed.data.end_word !== plan.end_word ||
       parsed.data.text !== plan.expected_text || parsed.data.color !== plan.color ||
+      parsed.data.style !== (plan.style ?? 'highlight') ||
       parsed.data.attribution !== 'user' ||
       parsed.data.author !== visibleHighlightAuthor(plan.author, 'user') || parsed.data.contents !== plan.contents)
     throw refuse('The highlight preview does not match this page and selection. Preview again.')
@@ -155,7 +157,8 @@ function matchesApply(raw: unknown, pin: NonNullable<HighlightGrant['preview']>,
       parsed.data.text !== preview.text || parsed.data.line_count !== preview.line_count ||
       parsed.data.rects.length !== preview.rects.length ||
       parsed.data.rects.some((rect, at) => !sameBox(rect, preview.rects[at])) ||
-      parsed.data.color !== preview.color || parsed.data.author !== preview.author ||
+      parsed.data.color !== preview.color || parsed.data.style !== preview.style ||
+      parsed.data.author !== preview.author ||
       parsed.data.contents !== preview.contents || parsed.data.attribution !== preview.attribution)
     throw refuse('The engine reported a save, but the highlight copy could not be verified. Check the destination before trying again.')
   return parsed.data.output_sha256

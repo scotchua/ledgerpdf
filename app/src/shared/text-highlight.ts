@@ -134,6 +134,8 @@ export const textHighlightPlanSchema = z.object({
   author: z.string().refine(validNoteAuthor),
   contents: z.string().refine(validNoteContents).optional(),
   color,
+  /** Left out for a plain highlight, so its request is unchanged. */
+  style: z.enum(['underline', 'strikeout']).optional(),
   by: z.enum(['user', 'agent'])
 }).refine(plan => plan.end_word >= plan.start_word && plan.end_word - plan.start_word < TEXT_HIGHLIGHT_MAX_WORDS)
 
@@ -200,7 +202,13 @@ export type TextHighlightDraft = {
   author: string
   contents: string
   color: TextHighlightColor
+  style: TextHighlightStyle
 }
+
+export const TEXT_HIGHLIGHT_STYLES = ['highlight', 'underline', 'strikeout'] as const
+export type TextHighlightStyle = typeof TEXT_HIGHLIGHT_STYLES[number]
+export const TEXT_HIGHLIGHT_STYLE_NAMES: Record<TextHighlightStyle, string> =
+  { highlight: 'Highlight', underline: 'Underline', strikeout: 'Strikethrough' }
 
 export type TextHighlightSaved = { output: string; outputSha256: string; cleanupIncomplete?: boolean }
 

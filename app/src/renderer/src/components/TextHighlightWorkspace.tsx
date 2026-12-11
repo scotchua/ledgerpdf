@@ -2,7 +2,8 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { NATIVE_NOTE_AUTHOR_MAX, NATIVE_NOTE_CONTENTS_MAX, normalizeNoteAuthor, normalizeNoteContents,
   validNoteAuthor, validNoteContents } from '../../../shared/native-note'
-import { TEXT_HIGHLIGHT_COLORS, TEXT_HIGHLIGHT_MAX_MATCHES, rangeLines, rangeProblem, rangeText, visibleHighlightAuthor,
+import { TEXT_HIGHLIGHT_COLORS, TEXT_HIGHLIGHT_MAX_MATCHES, TEXT_HIGHLIGHT_STYLES, TEXT_HIGHLIGHT_STYLE_NAMES,
+  type TextHighlightStyle, rangeLines, rangeProblem, rangeText, visibleHighlightAuthor,
   wordRange, type TextHighlightColor, type TextHighlightDraft, type TextHighlightPreview, type TextHighlightSaved,
   type TextHighlightSelection } from '../../../shared/text-highlight'
 import type { NativeNotePage } from '../native-note-page'
@@ -43,6 +44,7 @@ export function TextHighlightWorkspace({ page, onClose }: { page: NativeNotePage
   const [author, setAuthor] = useState('')
   const [contents, setContents] = useState('')
   const [color, setColor] = useState<TextHighlightColor>('yellow')
+  const [style, setStyle] = useState<TextHighlightStyle>('highlight')
   const [query, setQuery] = useState('')
   const [anchor, setAnchor] = useState<number | null>(null)
   const [range, setRange] = useState<{ start: number; end: number } | null>(null)
@@ -63,11 +65,11 @@ export function TextHighlightWorkspace({ page, onClose }: { page: NativeNotePage
   const problem = range ? rangeProblem(words, range.start, range.end) : 'Choose the first and last word.'
   const draft = useMemo((): TextHighlightDraft | null => range && !problem && authorOk && contentsOk
     ? { startWord: range.start, endWord: range.end, text: rangeText(words, range.start, range.end),
-      author: normalizeNoteAuthor(author), contents: normalizeNoteContents(contents), color }
-    : null, [range, problem, authorOk, contentsOk, words, author, contents, color])
+      author: normalizeNoteAuthor(author), contents: normalizeNoteContents(contents), color, style }
+    : null, [range, problem, authorOk, contentsOk, words, author, contents, color, style])
   const current = preview && draft && preview.draft.startWord === draft.startWord && preview.draft.endWord === draft.endWord &&
     preview.draft.text === draft.text && preview.draft.author === draft.author &&
-    preview.draft.contents === draft.contents && preview.draft.color === draft.color ? preview.result : null
+    preview.draft.contents === draft.contents && preview.draft.color === draft.color && preview.draft.style === draft.style ? preview.result : null
 
   const matches = useMemo(() => {
     const tokens = query.split(/\s+/).filter(Boolean).map(keyOf)
@@ -202,7 +204,7 @@ export function TextHighlightWorkspace({ page, onClose }: { page: NativeNotePage
       if (run !== generation.current) return
       if (result.source_sha256 !== selection.source_sha256 || result.page_index !== selection.page_index ||
           result.start_word !== asked.startWord || result.end_word !== asked.endWord || result.text !== asked.text ||
-          result.color !== asked.color || result.author !== visibleHighlightAuthor(asked.author, 'user'))
+          result.color !== asked.color || result.style !== asked.style || result.author !== visibleHighlightAuthor(asked.author, 'user'))
         throw new Error('The preview no longer matches this selection. Preview again.')
       setPreview({ result, draft: asked })
     } catch (cause) { if (run === generation.current) setError(message(cause)) }
@@ -269,6 +271,12 @@ export function TextHighlightWorkspace({ page, onClose }: { page: NativeNotePage
           <textarea aria-label="Highlight comment" rows={2} value={contents} disabled={busy}
             aria-invalid={contents !== '' && !contentsOk}
             onChange={event => { invalidate(); setContents(event.target.value) }} />
+        </label>
+        <label className="note-copy-field">Mark
+          <select aria-label="Mark style" value={style} disabled={busy}
+            onChange={event => { invalidate(); setStyle(event.target.value as TextHighlightStyle) }}>
+            {TEXT_HIGHLIGHT_STYLES.map(name => <option key={name} value={name}>{TEXT_HIGHLIGHT_STYLE_NAMES[name]}</option>)}
+          </select>
         </label>
         <label className="note-copy-field">Color
           <select aria-label="Highlight color" value={color} disabled={busy}
