@@ -63,8 +63,12 @@ def test_reference_fixture_lists_only_visible_text_and_highlights(ipad_fixture):
     assert len(highlight["quads"]) == 1 and len(highlight["quads"][0]) == 8
     assert highlight["quads"][0][:2] == pytest.approx([200 / 612, 1 - 420 / 792], abs=1e-5)
     # Hidden, rich text, action, off-page, wrong-page, attachment, blank,
-    # strike-out/underline/squiggly and a mismatched highlight are never rows.
-    assert len(pages[0]["rows"]) == 2 and len(pages[1]["rows"]) == 2 and pages[2]["rows"] == []
+    # squiggly and a mismatched highlight are never rows. A valid strike-out is
+    # listed, like a highlight, since underline and strike-out comments exist.
+    assert len(pages[0]["rows"]) == 2 and len(pages[1]["rows"]) == 3
+    assert pages[1]["rows"][2]["kind"] == "StrikeOut" and len(pages[1]["rows"][2]["quads"]) >= 1
+    assert [row["kind"] for row in pages[2]["rows"]] in (["Underline"], ["StrikeOut"]), \
+        [row["kind"] for row in pages[2]["rows"]]
     omitted = pages[0]["omitted"]
     assert omitted["hidden"] == 1 and omitted["unsupported"] == 3 and omitted["invalid"] == 2
     assert omitted["empty"] == 1
@@ -75,8 +79,11 @@ def test_reference_fixture_lists_only_visible_text_and_highlights(ipad_fixture):
     encoded = json.dumps(result)
     for secret in ("Hidden comment", "Ambiguous rich comment",
                    "Action not listed", "never-open", "Wrong physical page", "Off page",
-                   "Rich content", "File action", "Strike this", "Rotated underline"):
+                   "Rich content", "File action"):
         assert secret not in encoded
+    # Strike-out and underline comments are listed now, each as its own kind.
+    listed = {row.get("contents"): row["kind"] for page in pages.values() for row in page["rows"]}
+    assert listed.get("Strike this") == "StrikeOut" and listed.get("Rotated underline") == "Underline", listed
 
 
 def test_stale_revision_is_refused_before_parsing(ipad_fixture):

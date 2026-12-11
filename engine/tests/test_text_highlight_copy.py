@@ -372,6 +372,58 @@ def test_standard_highlight_keeps_prior_annotations_and_the_source(tmp_path):
         ("Highlight", AUTHOR, "Agrees to the ledger.")])
 
 
+def _pinkish(pixel):
+    red, green, blue = pixel
+    return red - green > 25 and red > 90 and blue > green and red < 230
+
+
+@pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+@pytest.mark.parametrize("style,subtype,kind", [("underline", "/Underline", "Underline"),
+                                                 ("strikeout", "/StrikeOut", "StrikeOut")])
+def test_underline_and_strikeout_mark_the_words_on_every_rotation(tmp_path, rotation, style, subtype, kind):
+    source, target = tmp_path / "source.pdf", tmp_path / "marked.pdf"
+    document(source, rotation)
+    cmd, _ = choose(source, "closing balance", color="pink", style=style)
+    preview, result = run(cmd, target)
+    assert preview["style"] == style and result["style"] == style
+    _, added = fresh(target)
+    assert len(added) == 1 and added[0]["subtype"] == subtype
+    quad = added[0]["quads"][0]
+    x0, y0, x1, y1 = quad[0], quad[5], quad[2], quad[1]
+    # The appearance is one thin bar along the user-space baseline side, or through the middle.
+    with pikepdf.open(target) as saved:
+        ops = saved.pages[0].Annots[2].AP.N.read_bytes().decode("ascii").split()
+    numbers = [float(v) for v in ops[ops.index("m") - 2:ops.index("m")]] + \
+        [float(v) for v in ops[ops.index("m") + 4:ops.index("m") + 6]]
+    bar_y0, bar_y1 = numbers[1], numbers[3]
+    thickness = bar_y1 - bar_y0
+    assert 0.5 <= thickness <= 0.1 * (y1 - y0) + 0.01
+    if style == "underline":
+        assert bar_y0 == pytest.approx(y0, abs=1e-3)
+    else:
+        assert (bar_y0 + bar_y1) / 2 == pytest.approx((y0 + y1) / 2, abs=1e-3)
+    # It is drawn where the words are, and the reader lists it as the chosen kind.
+    image = render(target, 0)
+    box = shown_box(rotation, 0, (x0, y0, x1, y1))
+    left, top = int(box[0] * image.width), int(box[1] * image.height)
+    right, bottom = int(box[2] * image.width) + 1, int(box[3] * image.height) + 1
+    assert any(_pinkish(image.getpixel((x, y))) for x in range(left, right) for y in range(top, bottom))
+    listed = [row for row in rows(target) if row["kind"] == kind and row.get("author") == AUTHOR]
+    assert len(listed) == 1 and len(listed[0]["quads"]) == 1
+
+
+def test_plain_highlight_token_is_unchanged_by_the_style_option(tmp_path):
+    source = tmp_path / "source.pdf"
+    document(source)
+    cmd, _ = choose(source, "ledger")
+    assert text_highlight(cmd, "preview")["preview_id"] == \
+        text_highlight({**cmd, "style": "highlight"}, "preview")["preview_id"]
+    assert text_highlight({**cmd, "style": "underline"}, "preview")["preview_id"] != \
+        text_highlight(cmd, "preview")["preview_id"]
+    with pytest.raises(HighlightRefusal):
+        text_highlight({**cmd, "style": "squiggly"}, "preview")
+
+
 def test_page_without_annotations_gains_exactly_one(tmp_path):
     source, target = tmp_path / "plain.pdf", tmp_path / "marked.pdf"
     document(source, annotations=False)

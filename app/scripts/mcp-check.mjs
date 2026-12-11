@@ -102,7 +102,8 @@ const transport = new StdioClientTransport({
   env: {
     ...process.env,
     ...MAIN_ACCESS.env,
-    WPT_NO_LIVE: '1'
+    WPT_NO_LIVE: '1',
+    LEDGERPDF_TOOLS: ''
   }
 })
 const client = new Client({ name: 'wpt-mcp-check', version: '1.0.0' })
@@ -135,6 +136,26 @@ async function call(name, args = {}) {
 const { tools } = await client.listTools()
 const names = tools.map((t) => t.name).sort()
 check('server advertises its tools', tools.length >= 15, `${tools.length}: ${names.join(', ')}`)
+
+// LEDGERPDF_TOOLS loads only the named groups (plus the binder basics they need).
+{
+  const grouped = new Client({ name: 'wpt-mcp-check-groups', version: '1.0.0' })
+  await grouped.connect(new StdioClientTransport({
+    command: process.execPath,
+    args: [SERVER],
+    env: { ...process.env, ...MAIN_ACCESS.env, WPT_NO_LIVE: '1', LEDGERPDF_TOOLS: 'review,nonsense' }
+  }))
+  const some = (await grouped.listTools()).tools.map((t) => t.name)
+  const note = grouped.getInstructions() ?? ''
+  await grouped.close()
+  check(
+    'LEDGERPDF_TOOLS=review loads review and binder tools only, and says what is off',
+    some.includes('binder_place_mark') && some.includes('binder_status') &&
+      !some.some((n) => n.startsWith('form_') || n.startsWith('pdf_') || n === 'binder_add_bookmark') &&
+      some.length < tools.length && /Not loaded: .*forms/.test(note) && /unknown group\(s\), ignored: nonsense/.test(note),
+    `${some.length} of ${tools.length} tools; ${note.split('\n').slice(-2).join(' | ')}`
+  )
+}
 check(
   'the tools an agent needs to build a binder are all present',
   [
@@ -1098,8 +1119,10 @@ check(
   reverted.text.split('\n')[0]
 )
 check(
-  'binder_revert_run says plainly what it could not undo',
-  reverted.text.includes('could NOT be undone') && reverted.text.includes('Rotated'),
+  'binder_revert_run reverses the rotation and says plainly what it could not undo',
+  reverted.text.includes('Reversed 1 page move or rotation change(s)') &&
+    reverted.text.includes('could NOT be undone') && reverted.text.includes('Set reviewer initials') &&
+    !reverted.text.includes('  Rotated'),
   reverted.text.split('\n').slice(-3).join(' | ')
 )
 check(

@@ -150,7 +150,7 @@ async function main(): Promise<void> {
     { pages: plan, limit: 101 }, { pages: plan, limit: 0 }, { pages: [], limit: 5 },
     { pages: [{ ...plan[0], path: '/approved/notes.txt' }], limit: 5 },
     { pages: [plan[0], plan[0]], limit: 5 }, { pages: [{ ...plan[0], rotate: 45 }], limit: 5 },
-    { pages: [{ ...plan[0], sha256: 'short' }], limit: 5 }, { pages: plan, limit: 5, kind: 'Underline' }
+    { pages: [{ ...plan[0], sha256: 'short' }], limit: 5 }, { pages: plan, limit: 5, kind: 'Squiggly' }
   ]) assert.throws(() => validCommentsRequest(bad), /invalid comments request/)
 
   // Control and bidi characters are shown, never obeyed.

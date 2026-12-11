@@ -101,6 +101,83 @@ export function StampLibraryImportPreview({
 }
 
 /**
+ * Draw a signature or initials with the mouse, pen or a finger. The result is
+ * a transparent PNG that goes through the same canonical check as a chosen
+ * PNG, then becomes an ordinary graphic stamp. Not a certificate signature.
+ */
+function SignaturePad({ busy, onUse }: { busy: boolean; onUse: (pngBase64: string) => void }): React.JSX.Element {
+  const canvas = useRef<HTMLCanvasElement>(null)
+  const drawing = useRef(false)
+  const [inked, setInked] = useState(false)
+  const point = (e: React.PointerEvent<HTMLCanvasElement>): [number, number] => {
+    const box = e.currentTarget.getBoundingClientRect()
+    return [(e.clientX - box.left) * (e.currentTarget.width / box.width),
+      (e.clientY - box.top) * (e.currentTarget.height / box.height)]
+  }
+  const [typed, setTyped] = useState('')
+  const clear = (): void => {
+    const c = canvas.current
+    c?.getContext('2d')?.clearRect(0, 0, c.width, c.height)
+    setInked(false)
+  }
+  /** Typing a name draws it in a script face instead; drawing over it still works. */
+  const type = (name: string): void => {
+    setTyped(name)
+    const c = canvas.current
+    const ctx = c?.getContext('2d')
+    if (!c || !ctx) return
+    ctx.clearRect(0, 0, c.width, c.height)
+    const text = name.trim()
+    if (!text) { setInked(false); return }
+    let size = 96
+    ctx.font = `italic ${size}px "Snell Roundhand", "Segoe Script", "Brush Script MT", cursive`
+    while (size > 24 && ctx.measureText(text).width > c.width - 40) {
+      size -= 4
+      ctx.font = `italic ${size}px "Snell Roundhand", "Segoe Script", "Brush Script MT", cursive`
+    }
+    ctx.fillStyle = '#1a1a1a'
+    ctx.textBaseline = 'middle'
+    ctx.fillText(text, 20, c.height / 2)
+    setInked(true)
+  }
+  return <div className="stamp-signature-pad">
+    <label>Type a name <input value={typed} maxLength={60} disabled={busy}
+      onChange={(e) => type(e.target.value)} placeholder="or draw below" /></label>
+    <canvas ref={canvas} width={600} height={200} aria-label="Signature drawing area"
+      style={{ width: 300, height: 100, border: '1px solid currentColor', touchAction: 'none', background: 'white' }}
+      onPointerDown={(e) => {
+        const ctx = e.currentTarget.getContext('2d')
+        if (!ctx) return
+        e.currentTarget.setPointerCapture(e.pointerId)
+        drawing.current = true
+        ctx.lineWidth = 4
+        ctx.lineCap = 'round'
+        ctx.lineJoin = 'round'
+        ctx.strokeStyle = '#1a1a1a'
+        ctx.beginPath()
+        ctx.moveTo(...point(e))
+      }}
+      onPointerMove={(e) => {
+        if (!drawing.current) return
+        const ctx = e.currentTarget.getContext('2d')
+        if (!ctx) return
+        ctx.lineTo(...point(e))
+        ctx.stroke()
+        setInked(true)
+      }}
+      onPointerUp={() => { drawing.current = false }}
+      onPointerCancel={() => { drawing.current = false }} />
+    <div>
+      <button onClick={() => { setTyped(''); clear() }} disabled={busy}>Clear</button>
+      <button disabled={busy || !inked} onClick={() => {
+        const data = canvas.current?.toDataURL('image/png') ?? ''
+        onUse(data.replace(/^data:image\/png;base64,/, ''))
+      }}>Use this signature</button>
+    </div>
+  </div>
+}
+
+/**
  * The firm's own tickmarks, grouped behind one control.
  *
  * They used to sit loose in the toolbar, one arm button and one × per stamp.
@@ -134,6 +211,7 @@ export function StampMenu({
   onAdd,
   onRemove,
   onChooseGraphic,
+  onDrawnGraphic,
   onAddGraphic,
   onRemoveGraphic,
   onExportLibrary,
@@ -151,6 +229,8 @@ export function StampMenu({
   onAdd: (text: string, meaning: string) => void
   onRemove: (text: string) => void
   onChooseGraphic: () => Promise<GraphicAsset | null>
+  /** Turn a drawn signature (PNG, base64) into canonical stamp artwork. */
+  onDrawnGraphic?: (pngBase64: string) => Promise<GraphicAsset>
   onAddGraphic: (stamp: GraphicStamp, asset: GraphicAsset,
     decision?: 'keep-existing' | 'use-imported') => void
   onRemoveGraphic: (label: string) => void
@@ -160,6 +240,7 @@ export function StampMenu({
     isActive: () => boolean) => Promise<void> | void
 }): React.JSX.Element {
   const [open, setOpen] = useState(false)
+  const [signaturePad, setSignaturePad] = useState(false)
   const [draft, setDraft] = useState('')
   const [meaningDraft, setMeaningDraft] = useState('')
   const [libraryPlan, setLibraryPlan] = useState<StampLibraryImportPlan | null>(null)
@@ -437,6 +518,22 @@ export function StampMenu({
             </div>}
           <div className="stamp-graphic-add">
             <button disabled={graphicBusy} onClick={() => void chooseGraphic()}>Choose PNG…</button>
+            {onDrawnGraphic && <button disabled={graphicBusy} className="stamp-signature-draw"
+              onClick={() => setSignaturePad((v) => !v)}>Draw or type a signature…</button>}
+            {signaturePad && onDrawnGraphic && <SignaturePad busy={graphicBusy} onUse={async (png) => {
+              setGraphicBusy(true)
+              setGraphicError('')
+              try {
+                const asset = await onDrawnGraphic(png)
+                setGraphicAsset(asset)
+                setGraphicDecision(null)
+                setSignaturePad(false)
+              } catch (error) {
+                setGraphicError((error as Error).message)
+              } finally {
+                setGraphicBusy(false)
+              }
+            }} />}
             {graphicAsset && <>
               <div className="stamp-graphic-preview">
                 <img src={`data:image/png;base64,${graphicAsset.pngBase64}`} alt="Selected graphic stamp artwork" />

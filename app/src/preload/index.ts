@@ -152,8 +152,9 @@ const api = {
 
   formCopyOpen: (): Promise<FormCopySelection | null> => ipcRenderer.invoke('formCopy:open'),
   pasteSources: (): Promise<string[]> => ipcRenderer.invoke('clipboard:pasteSources'),
-  pdfToolsRun: (kind: 'sanitize' | 'compress' | 'ocr' | 'pages'): Promise<{ kind: string; output: string; result: unknown } | null> =>
-    ipcRenderer.invoke('pdfTools:run', kind),
+  printBinder: (spec: unknown): Promise<{ printed: boolean; pages: number }> => ipcRenderer.invoke('print:binder', spec),
+  pdfToolsRun: (kind: 'sanitize' | 'compress' | 'ocr' | 'pages' | 'stamp', options?: unknown): Promise<{ kind: string; output: string; result: unknown } | null> =>
+    ipcRenderer.invoke('pdfTools:run', kind, options),
   formCopyClose: (sourceId: string): Promise<void> => ipcRenderer.invoke('formCopy:close', sourceId),
   formCopyInvalidate: (sourceId: string): Promise<void> => ipcRenderer.invoke('formCopy:invalidate', sourceId),
   formCopyFields: (sourceId: string, pageIndex: number, expectedSha256?: string): Promise<FormCopyFields> =>
@@ -288,6 +289,10 @@ const api = {
   /** Choose one PNG in a native dialog; main returns canonical, bounded artwork. */
   chooseGraphicStamp: (): Promise<{ ok: true; asset: GraphicAsset } | { ok: false; error: string } | null> =>
     ipcRenderer.invoke('graphicStamp:choose'),
+
+  /** A signature drawn in the stamp menu, checked and canonicalized like a chosen PNG. */
+  graphicStampFromDrawing: (pngBase64: string): Promise<{ ok: true; asset: GraphicAsset } | { ok: false; error: string }> =>
+    ipcRenderer.invoke('graphicStamp:fromDrawing', pngBase64),
 
   /** Recheck a library asset against decoded pixels before adding it to a binder. */
   verifyGraphicStamp: (asset: GraphicAsset): Promise<GraphicAsset> =>

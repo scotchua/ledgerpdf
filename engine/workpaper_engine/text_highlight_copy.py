@@ -227,6 +227,9 @@ def _shown(geom, turn, x0, y0, x1, y1):
             round(_clamp(max(xs)), 6), round(_clamp(max(ys)), 6)]
 
 
+STYLE_SUBTYPES = {"highlight": "/Highlight", "underline": "/Underline", "strikeout": "/StrikeOut"}
+
+
 def _turned_box(box, turn):
     corners = [_turn(x, y, turn) for x, y in ((box[0], box[1]), (box[2], box[1]), (box[2], box[3]), (box[0], box[3]))]
     xs, ys = [c[0] for c in corners], [c[1] for c in corners]
@@ -350,6 +353,12 @@ def _plan(cmd, words, geom, turn, digest, index, source):
     color = cmd.get("color", "yellow")
     if color not in TEXT_HIGHLIGHT_COLORS:
         raise HighlightRefusal("INVALID_SELECTION", "Choose yellow, green, blue or pink.")
+    style = cmd.get("style", "highlight")
+    if style not in STYLE_SUBTYPES:
+        raise HighlightRefusal("INVALID_SELECTION", "Choose highlight, underline or strikeout.")
+    # Selectable words run left to right along user-space x (rotated text is refused),
+    # so the baseline side of every line box is its user-space bottom, whatever the page /Rotate.
+    bottom = "y0"
     author = _text(cmd.get("author"), "author", MAX_AUTHOR_CHARS, multiline=False)
     raw_contents = cmd.get("contents")
     contents = None if raw_contents in (None, "") else _text(raw_contents, "comment", MAX_CONTENTS_CHARS, multiline=True)
@@ -362,9 +371,13 @@ def _plan(cmd, words, geom, turn, digest, index, source):
         raise HighlightRefusal("INVALID_TEXT", "The author or comment is too long to save as a PDF comment.") from None
     before, after = _context(words, start, end)
     matches = _occurrences(words, [_key(word["t"]) for word in selected])
-    token = sha256(json.dumps(["text-highlight-v1", digest, index, turn, start, end, text, boxes, color, author,
-                               contents, by], separators=(",", ":")).encode("utf-8")).hexdigest()
-    return dict(start=start, end=end, text=text, runs=runs, boxes=boxes, color=color, author=author,
+    # A plain highlight keeps its original token, so previews made before styles existed still apply.
+    parts = ["text-highlight-v1", digest, index, turn, start, end, text, boxes, color, author, contents, by]
+    if style != "highlight":
+        parts.append(style)
+    token = sha256(json.dumps(parts, separators=(",", ":")).encode("utf-8")).hexdigest()
+    return dict(start=start, end=end, text=text, runs=runs, boxes=boxes, color=color, style=style, bottom=bottom,
+                author=author,
                 contents=contents, by=by, visible=visible, token=token, line=words[start]["line"] + 1,
                 context_before=before, context_after=after,
                 occurrence=matches.index(start) + 1 if start in matches else 1, occurrences=max(1, len(matches)))
@@ -398,7 +411,8 @@ def _verify(source, digest, candidate, baseline, index, geom, plan, before, scal
                 raise verify()
             slot = len(annots) - 1
             added = annots[slot]
-            if (not isinstance(added, pikepdf.Dictionary) or _name(added.get("/Subtype")) != "/Highlight" or
+            if (not isinstance(added, pikepdf.Dictionary) or
+                    _name(added.get("/Subtype")) != STYLE_SUBTYPES[plan["style"]] or
                     any(str(key).startswith("/WPT") for key in added.keys()) or "/AP" not in added or
                     str(added.get("/T")) != plan["visible"] or int(added.get("/F", 0)) & (1 | 2 | 32) or
                     "/OC" in added or "/A" in added or "/IRT" in added or "/P" not in added or
@@ -439,7 +453,7 @@ def _verify(source, digest, candidate, baseline, index, geom, plan, before, scal
     expected = [[value for x, y in ((x0, y1), (x1, y1), (x0, y0), (x1, y0)) for value in _vis(geom, x, y)]
                 for x0, y0, x1, y1 in plan["boxes"]]
     got = row.get("quads")
-    if (row["kind"] != "Highlight" or row.get("author") != plan["visible"] or
+    if (row["kind"] != STYLE_SUBTYPES[plan["style"]][1:] or row.get("author") != plan["visible"] or
             row.get("contents") != plan["contents"] or not isinstance(got, list) or len(got) != len(expected) or
             any(len(a) != len(b) or any(abs(x - y) > 3e-4 for x, y in zip(a, b)) for a, b in zip(got, expected))):
         raise verify()
@@ -535,7 +549,8 @@ def _run(cmd, mode):
         had_file_id = "/ID" in pdf.trailer
         baseline = _serialized(pdf, comparison=True)
         note = appearance.make_text_highlight(
-            pdf, {"quads": plan["boxes"], "color": plan["color"], "author": plan["author"], "by": plan["by"],
+            pdf, {"quads": plan["boxes"], "color": plan["color"], "style": plan["style"], "bottom": plan["bottom"],
+                  "author": plan["author"], "by": plan["by"],
                   "contents": plan["contents"]}, "highlight-" + plan["token"][:32])
         note[Name("/P")] = page.obj
         if annots is None:
@@ -551,7 +566,7 @@ def _run(cmd, mode):
                   line_count=len(plan["runs"]), rects=[_shown(geom, turn, *box) for box in plan["boxes"]],
                   context_before=plan["context_before"], context_after=plan["context_after"],
                   occurrence=plan["occurrence"], occurrences=plan["occurrences"], color=plan["color"],
-                  author=plan["visible"], attribution=plan["by"], preview_id=plan["token"])
+                  style=plan["style"], author=plan["visible"], attribution=plan["by"], preview_id=plan["token"])
     if plan["contents"] is not None:
         result["contents"] = plan["contents"]
     if mode == "apply":

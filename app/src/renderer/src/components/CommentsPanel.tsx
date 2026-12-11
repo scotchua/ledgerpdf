@@ -8,7 +8,7 @@ import {
   type BinderComment, type CommentKind, type CommentsPlan
 } from '../useBinderComments'
 
-const KIND_NAME: Record<CommentKind, string> = { Text: 'Note', Highlight: 'Highlight' }
+const KIND_NAME: Record<CommentKind, string> = { Text: 'Note', Highlight: 'Highlight', Underline: 'Underline', StrikeOut: 'Strikethrough' }
 
 /**
  * The native PDF notes and highlights saved inside the binder's source files, in

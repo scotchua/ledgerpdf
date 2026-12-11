@@ -33,7 +33,7 @@ const contentsField = z.string().refine(validNoteContents)
 /** The parent exactly as the engine found it on the pinned source revision. */
 export const commentReplyParentSchema = z.object({
   id: sha,
-  kind: z.enum(['Text', 'Highlight']),
+  kind: z.enum(['Text', 'Highlight', 'Underline', 'StrikeOut']),
   /** 1-based position in the source page's annotation list; tells apart parents with equal text. */
   ordinal: z.number().int().min(1).max(1_000),
   reply_count: z.number().int().min(0).max(COMMENTS_MAX_REPLIES),

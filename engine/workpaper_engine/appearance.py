@@ -615,12 +615,41 @@ def make_text_highlight(
     if not boxes:
         raise ValueError("a highlight needs at least one line box")
     red, green, blue = TEXT_HIGHLIGHT_COLORS[spec.get("color", "yellow")]
+    style = spec.get("style", "highlight")
+    if style not in ("highlight", "underline", "strikeout"):
+        raise ValueError("unknown text markup style")
+    if style != "highlight":
+        # A thin line must read on white paper, so it is drawn darker than a fill.
+        red, green, blue = red * 0.55, green * 0.55, blue * 0.55
+    # The user-space edge that sits under the text as displayed: y0, y1, x0 or x1.
+    bottom = spec.get("bottom", "y0")
+    if bottom not in ("y0", "y1", "x0", "x1"):
+        raise ValueError("unknown text baseline edge")
     rect = (min(b[0] for b in boxes), min(b[1] for b in boxes),
             max(b[2] for b in boxes), max(b[3] for b in boxes))
     quad_points: list[float] = []
     ops = ["q", "/GS0 gs", f"{red:.4f} {green:.4f} {blue:.4f} rg"]
     for x0, y0, x1, y1 in boxes:
         quad_points += [x0, y1, x1, y1, x0, y0, x1, y0]
+        if style != "highlight":
+            across = (y1 - y0) if bottom in ("y0", "y1") else (x1 - x0)
+            t = max(0.5, 0.07 * across)
+            if bottom in ("y0", "y1"):
+                if style == "strikeout":
+                    mid = (y0 + y1) / 2
+                    y0, y1 = mid - t / 2, mid + t / 2
+                elif bottom == "y0":
+                    y1 = y0 + t
+                else:
+                    y0 = y1 - t
+            else:
+                if style == "strikeout":
+                    mid = (x0 + x1) / 2
+                    x0, x1 = mid - t / 2, mid + t / 2
+                elif bottom == "x0":
+                    x1 = x0 + t
+                else:
+                    x0 = x1 - t
         ops.append(f"{x0:.4f} {y0:.4f} m {x1:.4f} {y0:.4f} l {x1:.4f} {y1:.4f} l {x0:.4f} {y1:.4f} l h f")
     ops.append("Q")
     form = pdf.make_stream(" ".join(ops).encode("ascii"))
@@ -631,7 +660,7 @@ def make_text_highlight(
         Type=Name.ExtGState, ca=1.0, CA=1.0, BM=Name.Multiply)))
     annot = Dictionary(
         Type=Name.Annot,
-        Subtype=Name.Highlight,
+        Subtype={"highlight": Name.Highlight, "underline": Name.Underline, "strikeout": Name.StrikeOut}[style],
         Rect=Array(list(rect)),
         QuadPoints=Array(quad_points),
         C=Array([red, green, blue]),

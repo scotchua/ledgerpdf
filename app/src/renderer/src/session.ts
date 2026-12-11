@@ -194,9 +194,19 @@ export interface JournalEntry {
    * so revert reports them instead of pretending.
    */
   structural?: boolean
+  /**
+   * How to reverse a structural change, when that can be done without a
+   * snapshot. An order change is reversed only if the page order is still
+   * exactly what the change left; a rotation is reversed by the opposite turn.
+   */
+  undo?: StructuralUndo
   /** Present for a file-producing action whose exact bytes matter later. */
   artifact?: JournalArtifact
 }
+
+export type StructuralUndo =
+  | { kind: 'order'; before: string[]; after: string[] }
+  | { kind: 'rotate'; pageIds: string[]; degrees: number }
 
 export interface UserBookmark extends Provenance {
   id: string
@@ -1591,7 +1601,7 @@ function usesGraphicStamps(s: Partial<Session>): boolean {
 /** Append to the record. No-op for human actions — see JournalEntry. */
 export function record(
   session: Session,
-  entry: { action: string; what: string; structural?: boolean; artifact?: JournalArtifact }
+  entry: { action: string; what: string; structural?: boolean; artifact?: JournalArtifact; undo?: StructuralUndo }
 ): Session {
   if (!session.activeRun) return session
   const seq = session.seq + 1
@@ -1603,6 +1613,7 @@ export function record(
     action: entry.action,
     what: entry.what,
     ...(entry.structural ? { structural: true } : {}),
+    ...(entry.structural && entry.undo ? { undo: entry.undo } : {}),
     ...(entry.artifact ? { artifact: entry.artifact } : {})
   }
   return { ...session, seq, journal: [...(session.journal ?? []), next] }
@@ -1616,26 +1627,59 @@ export function record(
  * would mean storing a copy of the engagement record inside itself. Removing
  * stamped artifacts touches only the agent's own work.
  *
- * The honest cost: reordering, rotation and deletion changed the binder rather
- * than adding something removable, so they survive. They are reported instead
- * of being silently left behind.
+ * Structural changes that carry an `undo` are reversed newest first: a
+ * rotation by the opposite turn, a reorder only while the page order is still
+ * exactly what the agent left (a person's later reordering wins). Deletion and
+ * the rest changed the binder rather than adding something removable, so they
+ * survive and are reported instead of being silently left behind.
+ *
+ * `structural` in the result lists only the changes that were NOT undone.
  */
 export function revertRun(
   session: Session,
   run: string
-): { session: Session; removed: number; structural: JournalEntry[] } {
+): { session: Session; removed: number; reversed: number; structural: JournalEntry[] } {
   const removed = revertibleRunItems(session, run)
   const drop = <T extends Provenance>(xs: T[] | undefined): T[] | undefined =>
     xs ? xs.filter((x) => x.run !== run) : xs
-  const structural = (session.journal ?? []).filter((e) => e.run === run && e.structural)
+  const runStructural = (session.journal ?? []).filter((e) => e.run === run && e.structural)
+  const structural: JournalEntry[] = []
+  let reversed = 0
+  let pagesNow = session
+  for (const entry of [...runStructural].reverse()) {
+    const undo = entry.undo
+    // A saved binder is untrusted input: check the recorded inverse's shape.
+    if (undo?.kind === 'rotate' && Array.isArray(undo.pageIds) &&
+        Number.isInteger(undo.degrees) && undo.degrees % 90 === 0) {
+      const present = new Set(pagesNow.pages.map((p) => p.id))
+      const ids = undo.pageIds.filter((id) => present.has(id))
+      if (ids.length) {
+        pagesNow = rotatePages(pagesNow, ids, -undo.degrees)
+        reversed++
+        continue
+      }
+    } else if (undo?.kind === 'order' && Array.isArray(undo.before) && Array.isArray(undo.after) &&
+        new Set(undo.before).size === undo.before.length) {
+      const current = pagesNow.pages.map((p) => p.id)
+      const unchanged = current.length === undo.after.length && current.every((id, i) => id === undo.after[i])
+      const byId = new Map(pagesNow.pages.map((p) => [p.id, p]))
+      if (unchanged && undo.before.length === current.length && undo.before.every((id) => byId.has(id))) {
+        pagesNow = { ...pagesNow, pages: undo.before.map((id) => byId.get(id)!) }
+        reversed++
+        continue
+      }
+    }
+    structural.unshift(entry)
+  }
 
   let next: Session = {
-    ...session,
-    ...(session.marks ? { marks: drop(session.marks)! } : {}),
-    ...(session.links ? { links: drop(session.links)! } : {}),
-    ...(session.tapes ? { tapes: drop(session.tapes)! } : {}),
-    ...(session.shapes ? { shapes: drop(session.shapes)! } : {}),
-    ...(session.bookmarks ? { bookmarks: drop(session.bookmarks)! } : {})
+    // Built on the reversed state, so turned marks and restored order survive.
+    ...pagesNow,
+    ...(pagesNow.marks ? { marks: drop(pagesNow.marks)! } : {}),
+    ...(pagesNow.links ? { links: drop(pagesNow.links)! } : {}),
+    ...(pagesNow.tapes ? { tapes: drop(pagesNow.tapes)! } : {}),
+    ...(pagesNow.shapes ? { shapes: drop(pagesNow.shapes)! } : {}),
+    ...(pagesNow.bookmarks ? { bookmarks: drop(pagesNow.bookmarks)! } : {})
   }
   // The revert is itself part of the record — including what it could not undo.
   const seq = next.seq + 1
@@ -1651,13 +1695,14 @@ export function revertRun(
         action: 'revert_run',
         what:
           `Reverted ${run}: removed ${removed} agent item(s)` +
+          (reversed ? `; reversed ${reversed} page order or rotation change(s)` : '') +
           (structural.length
             ? `; ${structural.length} structural change(s) could not be undone`
             : '')
       }
     ]
   }
-  return { session: next, removed, structural }
+  return { session: next, removed, reversed, structural }
 }
 
 /**

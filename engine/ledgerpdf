@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""ledgerpdf: run one LedgerPDF engine command from a shell, script or agent.
+
+    ledgerpdf <command> [key=value ...] [--json '{...}'] [--debug]
+    ledgerpdf --list
+
+Values are parsed as JSON when they can be (pages=[1,2], scale=2, flag=true),
+otherwise kept as strings (path=/x/y.pdf). --json merges a whole object.
+The command runs through the same engine entry point the app and the MCP tools
+use, so refusals and results are identical. Output is one JSON object on
+stdout; the exit code is 0 when ok is true, 1 when the engine refused, 2 for
+bad arguments. The engine's traceback is dropped unless --debug is given.
+
+There is no folder allowlist here: this is a local tool for the person at the
+keyboard. Agents working on client files should use the MCP server, which
+limits them to approved folders.
+"""
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+CLI = HERE / "workpaper_engine" / "cli.py"
+
+
+def _commands() -> list[str]:
+    text = CLI.read_text(encoding="utf-8")
+    found = set(re.findall(r'cmd == "([a-z0-9_]+)"', text))
+    for group in re.findall(r'cmd in \(([^)]*)\)', text):
+        found.update(re.findall(r'"([a-z0-9_]+)"', group))
+    return sorted(found)
+
+
+def _usage(message: str) -> int:
+    print(json.dumps({"ok": False, "error": message}), file=sys.stdout)
+    return 2
+
+
+def main(argv: list[str]) -> int:
+    debug = "--debug" in argv
+    args = [a for a in argv if a != "--debug"]
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0 if args else 2
+    if args[0] == "--list":
+        print(json.dumps({"ok": True, "commands": _commands()}))
+        return 0
+    command: dict = {"cmd": args[0]}
+    rest = args[1:]
+    i = 0
+    while i < len(rest):
+        item = rest[i]
+        if item == "--json":
+            if i + 1 >= len(rest):
+                return _usage("--json needs a JSON object")
+            try:
+                extra = json.loads(rest[i + 1])
+            except json.JSONDecodeError as exc:
+                return _usage(f"--json is not valid JSON: {exc.msg}")
+            if not isinstance(extra, dict):
+                return _usage("--json must be a JSON object")
+            command.update(extra)
+            i += 2
+            continue
+        key, sep, raw = item.partition("=")
+        if not sep or not key:
+            return _usage(f"expected key=value, got {item!r}")
+        try:
+            command[key] = json.loads(raw)
+        except json.JSONDecodeError:
+            command[key] = raw
+        i += 1
+    command["cmd"] = args[0]
+    # Run the engine with its own environment when there is one: the shell's
+    # python3 usually lacks pikepdf and the other engine packages.
+    venv = HERE / ".venv" / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    python = str(venv) if venv.exists() else sys.executable
+    proc = subprocess.run(
+        [python, "-m", "workpaper_engine.cli"],
+        # The engine reads and writes UTF-8 whatever the locale (see cli._read_command).
+        input=json.dumps(command), capture_output=True, encoding="utf-8", cwd=HERE,
+    )
+    line = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else ""
+    try:
+        reply = json.loads(line)
+    except json.JSONDecodeError:
+        reply = {"ok": False, "error": "the engine gave no JSON reply"}
+        if debug:
+            reply["stderr"] = proc.stderr[-2000:]
+    if not debug and isinstance(reply, dict):
+        reply.pop("trace", None)
+    print(json.dumps(reply, indent=2))
+    return 0 if isinstance(reply, dict) and reply.get("ok") is True else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

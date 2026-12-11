@@ -334,8 +334,11 @@ export function reviewRuns(session: Session): ReviewRun[] {
         run,
         entries,
         pageIds: session.pages.filter((page) => pages.has(page.id)).map((page) => page.id),
-        remainingItems: run === 'you' ? 0 : revertibleRunItems(session, run),
-        structural: entries.filter((entry) => entry.structural),
+        // A page move or rotation with a recorded inverse counts as undoable;
+        // revert still declines a reorder a person has since overtaken.
+        remainingItems: run === 'you' ? 0
+          : revertibleRunItems(session, run) + entries.filter((entry) => entry.structural && entry.undo).length,
+        structural: entries.filter((entry) => entry.structural && !entry.undo),
         ...(entries[0]?.at ? { firstAt: entries[0].at } : {}),
         ...(entries.at(-1)?.at ? { lastAt: entries.at(-1)!.at } : {})
       }

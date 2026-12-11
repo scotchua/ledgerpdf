@@ -46,7 +46,9 @@ MAX_TEXT_BYTES = 4_096
 MAX_QUAD_NUMBERS = 256
 SHA256 = re.compile(r"[0-9a-fA-F]{64}\Z")
 
-KINDS = {"/Text": "Text", "/Highlight": "Highlight"}
+KINDS = {"/Text": "Text", "/Highlight": "Highlight", "/Underline": "Underline", "/StrikeOut": "StrikeOut"}
+# Text markup comments: each carries QuadPoints over the marked words.
+MARKUP_KINDS = ("Highlight", "Underline", "StrikeOut")
 # Rich text, actions and embedded files are outside a plain-text comment browser.
 # Their payloads are never read.
 UNSUPPORTED_KEYS = ("/RC", "/A", "/AA", "/FS")
@@ -311,7 +313,7 @@ def _comment(annotation: object, page_obj: pikepdf.Object, geom: PageGeom, diges
             omitted["invalid"] += 1
             return None
     quads: list[float] | None = None
-    if kind == "Highlight":
+    if kind in MARKUP_KINDS:
         quads = _numbers(annotation.get("/QuadPoints"), 8, MAX_QUAD_NUMBERS, 8)
         if quads is None or not _quads_match(quads, rect, crop):
             omitted["invalid"] += 1

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { existsSync, realpathSync } from 'node:fs'
-import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
@@ -50,6 +50,7 @@ import { registerExceptionWorkbookIpc } from './exception-register'
 import { registerFormCopyIpc } from './form-copy'
 import { registerPdfToolsIpc } from './pdf-tools'
 import { registerClipboardPasteIpc } from './clipboard-paste'
+import { registerPrintIpc } from './print'
 import { registerFormAuthorIpc } from './form-author'
 import { registerDocumentPropertiesIpc } from './document-properties'
 import { registerExtractPagesIpc } from './extract-pages'
@@ -988,6 +989,14 @@ function registerIpc(): void {
   registerFormCopyIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest })
   registerPdfToolsIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest })
   registerClipboardPasteIpc({ assertTrusted: assertTrustedIpc, authorize: authorizeOpenedInput })
+  registerPrintIpc({
+    assertTrusted: assertTrustedIpc,
+    runEngine,
+    assertSourcesAllowed: (spec) => {
+      const sources = (spec.sources ?? {}) as Record<string, unknown>
+      for (const v of Object.values(sources)) assertAllowed(allowedInputs, v, 'source file')
+    }
+  })
   registerFormAuthorIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest, isActiveWorkingCopy })
   registerExtractPagesIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest, isActiveWorkingCopy })
   registerNativeNoteIpc({
@@ -1304,6 +1313,29 @@ function registerIpc(): void {
     const asset = result.asset as GraphicAsset
     checkGraphicAsset(asset.id, asset)
     return { ok: true, asset }
+  })
+
+  ipcMain.handle('graphicStamp:fromDrawing', async (event, pngBase64: unknown) => {
+    assertTrustedIpc(event)
+    if (typeof pngBase64 !== 'string' || !/^[A-Za-z0-9+/]+=*$/.test(pngBase64)) {
+      return { ok: false, error: 'The drawing could not be read.' }
+    }
+    const bytes = Buffer.from(pngBase64, 'base64')
+    if (bytes.length === 0 || bytes.length > 1024 * 1024) {
+      return { ok: false, error: 'Graphic stamp must be a PNG of at most 1 MiB.' }
+    }
+    const folder = await mkdtemp(path.join(app.getPath('temp'), 'ledgerpdf-signature-'))
+    try {
+      const drawn = path.join(folder, 'signature.png')
+      await writeFile(drawn, bytes, { flag: 'wx' })
+      const result = await runEngine({ cmd: 'canonicalize_stamp', path: drawn })
+      if (!result.ok) return { ok: false, error: result.error }
+      const asset = result.asset as GraphicAsset
+      checkGraphicAsset(asset.id, asset)
+      return { ok: true, asset }
+    } finally {
+      await rm(folder, { recursive: true, force: true })
+    }
   })
 
   ipcMain.handle('graphicStamp:verify', async (event, asset: unknown) => {

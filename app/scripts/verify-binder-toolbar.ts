@@ -60,15 +60,16 @@ check('the keyboard shortcuts still call the same handlers',
   /shortcut && e\.key\.toLowerCase\(\) === 'f'[\s\S]{0,600}openFind\(\)/.test(app))
 
 const labels = [...tools.matchAll(/label: '([^']+)'/g)].map((m) => m[1])
-check('PDF tools lists exactly fourteen commands, with Create a fillable PDF immediately after Fill a form',
-  labels.length === 14 && labels.indexOf('Fill a form…') >= 0 &&
+check('PDF tools lists exactly sixteen commands, with Create a fillable PDF immediately after Fill a form',
+  labels.length === 16 && labels.indexOf('Fill a form…') >= 0 &&
   labels.indexOf('Create a fillable PDF…') === labels.indexOf('Fill a form…') + 1)
 const author = labels.indexOf('Create a fillable PDF…')
 check('safe copy, smaller copy, page images, batch OCR and paste follow Create a fillable PDF in that order',
   labels[author + 1] === 'Save a safe copy…' && labels[author + 2] === 'Save a smaller copy…' &&
   labels[author + 3] === 'Export pages as images…' &&
   labels[author + 4] === 'Make every scanned page searchable…' &&
-  labels[author + 5] === 'Paste as a new page')
+  labels[author + 5] === 'Paste as a new page' && labels[author + 6] === 'Print…' &&
+  labels[author + 7] === 'Header, footer and watermark…')
 check('Create a fillable PDF has no shortcut of its own and the touch and empty-window entries stay distinct',
   !/form-author-trigger[\s\S]{0,300}?shortcut/.test(tools.slice(tools.indexOf("className: 'form-author-trigger'"), tools.indexOf("className: 'extract-pages-trigger'"))) &&
   app.includes('className="touch-form-author-menu"') && app.includes('className="link form-author-empty-trigger"'))

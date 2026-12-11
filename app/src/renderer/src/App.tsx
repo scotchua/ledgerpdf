@@ -30,6 +30,7 @@ import { resolveHandoffItem } from './handoff'
 import { filingSections, recordReviewerFiling } from './review-filing'
 import { SendOutPreflight } from './components/SendOutPreflight'
 import { LocateOriginalDialog } from './components/LocateOriginalDialog'
+import StampCopyDialog, { type StampCopyOptions } from './components/StampCopyDialog'
 import { commitRelocation, locatableSources, locateRefusalFor, locateRefusalMessage, relocateSource,
   settleCommittedRelocation, type LocatableSource, type LocateTicket } from './locate-original'
 import type { BookmarkIndexPreview } from '../../shared/bookmark-index'
@@ -390,6 +391,7 @@ export default function App(): React.JSX.Element {
   const [touchPagesOpen, setTouchPagesOpen] = useState(false)
   const [touchToolsOpen, setTouchToolsOpen] = useState(false)
   const [locateChoices, setLocateChoices] = useState<LocatableSource[] | null>(null)
+  const [stampCopyOpen, setStampCopyOpen] = useState(false)
   const locating = useRef(false)
   const [reviewTab, setReviewTab] = useState<ReviewTab>('attention')
   const [sendPreflightOpen, setSendPreflightOpen] = useState(false)
@@ -747,8 +749,9 @@ export default function App(): React.JSX.Element {
       const res = revertRun(session, run)
       const note =
         `Removed ${res.removed} annotation(s) the AI added.` +
+        (res.reversed ? ` Reversed ${res.reversed} page move or rotation change(s).` : '') +
         (res.structural.length
-          ? ` ${res.structural.length} change(s) to page order or rotation could not be undone.`
+          ? ` ${res.structural.length} structural change(s) could not be undone.`
           : '')
       apply(res.session, note)
     },
@@ -1233,12 +1236,13 @@ export default function App(): React.JSX.Element {
     setFormAuthorOpen(true)
   }, [formCopyOpen, editCopyOpen, compareOpen, accessibilityOpen, documentPropertiesOpen, extractOpen, grandTotalOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
 
-  const runPdfTool = useCallback(async (kind: 'sanitize' | 'compress' | 'ocr' | 'pages') => {
+  const runPdfTool = useCallback(async (kind: 'sanitize' | 'compress' | 'ocr' | 'pages' | 'stamp', options?: StampCopyOptions) => {
     try {
-      const res = await window.wpt.pdfToolsRun(kind)
+      const res = await window.wpt.pdfToolsRun(kind, options)
       if (!res) return
       const { output } = res
       if (kind === 'sanitize') setStatus(`Saved a safe copy to ${baseName(output)}.`)
+      else if (kind === 'stamp') setStatus(`Saved a stamped copy to ${baseName(output)}.`)
       else if (kind === 'compress') setStatus(`Saved a smaller copy to ${baseName(output)}.`)
       else if (kind === 'ocr') {
         const r = res.result as { pages?: unknown[]; skipped?: unknown[] }
@@ -3797,6 +3801,22 @@ export default function App(): React.JSX.Element {
 
   // ---------------------------------------------------------------- drag-drop
 
+  const printBinder = useCallback(async () => {
+    if (!session.pages.length) return setStatus('Add pages before printing.')
+    setBusy(true)
+    setStatus('Preparing pages for printing…')
+    try {
+      const spec = toExportSpec(session, 'print.pdf', { pageCounts, flatten: true, embedSession: false,
+        includeVariance: includeTapeVariance })
+      const res = await window.wpt.printBinder(spec)
+      setStatus(res.printed ? `Sent ${res.pages} page(s) to the printer, marks printed as on the copy for sending.` : 'Printing cancelled.')
+    } catch (e) {
+      setStatus(`Print stopped: ${(e as Error).message}`)
+    } finally {
+      setBusy(false)
+    }
+  }, [session, pageCounts, includeTapeVariance])
+
   const pasteAsPage = useCallback(async () => {
     try {
       const allowed = await window.wpt.pasteSources()
@@ -4014,6 +4034,11 @@ export default function App(): React.JSX.Element {
               if (!result.ok) throw new Error(result.error)
               return result.asset
             }}
+            onDrawnGraphic={async (pngBase64) => {
+              const result = await window.wpt.graphicStampFromDrawing(pngBase64)
+              if (!result.ok) throw new Error(result.error)
+              return result.asset
+            }}
             onAddGraphic={addGraphicNamed}
             onRemoveGraphic={dropGraphic}
             onExportLibrary={async () => {
@@ -4202,6 +4227,18 @@ export default function App(): React.JSX.Element {
                 label: 'Paste as a new page',
                 title: 'Add the copied PDF, image or picture to the binder',
                 onSelect: () => void pasteAsPage()
+              },
+              {
+                className: 'print-binder-trigger',
+                label: 'Print…',
+                title: 'Print the binder as the copy for sending, marks included',
+                onSelect: () => void printBinder()
+              },
+              {
+                className: 'stamp-copy-trigger',
+                label: 'Header, footer and watermark…',
+                title: 'Add page numbers, Bates numbers, a header or a DRAFT watermark to a new copy of a PDF',
+                onSelect: () => setStampCopyOpen(true)
               },
               {
                 className: 'extract-pages-trigger',
@@ -4852,6 +4889,8 @@ export default function App(): React.JSX.Element {
           ⌫ delete · {MOD}Z undo
         </span>
       </footer>
+      {stampCopyOpen && <StampCopyDialog onClose={() => setStampCopyOpen(false)}
+        onRun={(options: StampCopyOptions) => { setStampCopyOpen(false); void runPdfTool('stamp', options) }} />}
       {locateChoices && <LocateOriginalDialog sources={locateChoices}
         onChoose={(id) => { setLocateChoices(null); void locateOriginal(id) }}
         onClose={() => setLocateChoices(null)} />}
