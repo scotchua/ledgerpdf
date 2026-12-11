@@ -3327,6 +3327,45 @@ registerTool(
   }
 )
 
+const stampSlots = z.object({
+  left: z.string().max(200).optional(),
+  center: z.string().max(200).optional(),
+  right: z.string().max(200).optional()
+}).optional()
+
+registerTool(
+  'pdf_stamp_copy',
+  {
+    title: 'Add headers, footers, Bates numbers or a watermark in a new PDF copy',
+    description: 'Write a new PDF with header and footer text, Bates numbers and an optional diagonal watermark on every page. Text fields: {page}, {pages}, {date}, {bates}. With bates_prefix and no {bates} field, the Bates number goes at footer right. Give at least one of header, footer, bates_prefix or watermark. The source is never changed and existing files are never overwritten.',
+    inputSchema: {
+      path: z.string().describe('Source .pdf path in an approved folder'),
+      output: z.string().describe('New .pdf path in an approved folder'),
+      header: stampSlots.describe('Header text by position'),
+      footer: stampSlots.describe('Footer text by position'),
+      bates_prefix: z.string().max(20).regex(/^[A-Za-z0-9_-]*$/).optional().describe('Bates prefix, letters, digits, dash or underscore'),
+      bates_start: z.number().int().min(1).optional().describe('First Bates number (default 1)'),
+      bates_digits: z.number().int().min(1).max(10).optional().describe('Zero-padded width (default 6)'),
+      watermark: z.string().max(40).optional().describe('Diagonal watermark text such as DRAFT'),
+      font_size: z.number().min(6).max(24).optional().describe('Header and footer size in points (default 9)'),
+      date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe('Date for {date}; default today')
+    }
+  },
+  async ({ path: p, output, ...options }) => {
+    try {
+      const source = resolveAllowedPath(p, { mustExist: true, purpose: 'stamping a PDF copy' })
+      const target = resolveNewEditCopyPdf(output, source)
+      const cmd: Record<string, unknown> = { cmd: 'stamp_copy', path: source, output_path: target }
+      for (const [key, value] of Object.entries(options)) if (value !== undefined) cmd[key] = value
+      const r = await runEngine(cmd)
+      if (!r.ok) return fail(`stamp refused: ${r.error}`)
+      return text(JSON.stringify(r.result, null, 2))
+    } catch (error) {
+      return fail(`stamp refused: ${(error as Error).message}`)
+    }
+  }
+)
+
 registerTool(
   'pdf_compress_copy',
   {
