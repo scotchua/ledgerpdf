@@ -221,6 +221,8 @@ export function PageView({
   const scroller = useRef<HTMLDivElement>(null)
   const [box, setBox] = useState({ w: 800, h: 900 })
   const [zoom, setZoom] = useState<Zoom>({ mode: 'fitWidth' })
+  /** Two pages side by side (1-2, 3-4, ...), like a printed spread. */
+  const [spread, setSpread] = useState(false)
   const [scrollTop, setScrollTop] = useState(0)
   const [rulerVisible, setRulerVisible] = useState(false)
   const [rulerPin, setRulerPin] = useState<RulerPin | null>(null)
@@ -276,23 +278,48 @@ export function PageView({
   // fitting to the widest would shrink every other page to suit one outlier.
   const fitRef = page ?? pages[0] ?? null
   const fitSize = fitRef ? pageSize(fitRef) : { w: 612, h: 792 }
+  const across = spread && pages.length > 1 ? 2 : 1
+  const fitW = Math.max(1, box.w - (across - 1) * GAP) / (fitSize.w * across)
   const effective =
     zoom.mode === 'scale'
       ? zoom.factor
       : zoom.mode === 'fitWidth'
-        ? box.w / fitSize.w
-        : Math.min(box.w / fitSize.w, box.h / fitSize.h)
+        ? fitW
+        : Math.min(fitW, box.h / fitSize.h)
 
   /** Slot offsets, so a page can be scrolled to without measuring the DOM. */
   let y = 0
   const tops: number[] = []
   const heights: number[] = []
-  for (const p of pages) {
-    const s = pageSize(p)
-    const h = Math.ceil(s.h * effective)
-    tops.push(y)
-    heights.push(h)
-    y += h + GAP
+  /** Horizontal offset from the column centre in a spread; null when centred. */
+  const lefts: (number | null)[] = []
+  if (across === 2) {
+    for (let i = 0; i < pages.length; i += 2) {
+      const a = pageSize(pages[i])
+      const b = i + 1 < pages.length ? pageSize(pages[i + 1]) : null
+      const ha = Math.ceil(a.h * effective)
+      const hb = b ? Math.ceil(b.h * effective) : 0
+      tops.push(y)
+      heights.push(ha)
+      if (b) {
+        lefts.push(-Math.ceil(a.w * effective) - GAP / 2)
+        tops.push(y)
+        heights.push(hb)
+        lefts.push(GAP / 2)
+      } else {
+        lefts.push(null)
+      }
+      y += Math.max(ha, hb) + GAP
+    }
+  } else {
+    for (const p of pages) {
+      const s = pageSize(p)
+      const h = Math.ceil(s.h * effective)
+      tops.push(y)
+      heights.push(h)
+      lefts.push(null)
+      y += h + GAP
+    }
   }
   const totalHeight = Math.max(0, y - GAP)
   /**
@@ -739,6 +766,14 @@ export function PageView({
                 Fit P
               </button>
               <button
+                className={`two-page-toggle${spread ? ' on' : ''}`}
+                aria-pressed={spread}
+                onClick={() => setSpread((on) => !on)}
+                title="Two pages side by side"
+              >
+                2-up
+              </button>
+              <button
                 className={zoom.mode === 'scale' && Math.abs(zoom.factor - 1) < 0.01 ? 'on' : ''}
                 onClick={() => setZoom({ mode: 'scale', factor: 1 })}
                 title="Actual size"
@@ -766,7 +801,8 @@ export function PageView({
             notice={rulerNotice} />
           <div className="sheet-scroll" ref={scroller} onScroll={onScroll}>
             <div className="sheet-column" style={{ height: totalHeight,
-              minWidth: Math.max(0, ...pages.map((item) => Math.ceil(pageSize(item).w * effective))) }}>
+              minWidth: across * Math.max(0, ...pages.map((item) => Math.ceil(pageSize(item).w * effective))) +
+                (across - 1) * GAP }}>
                 {pages.map((p, i) => {
                   const top = tops[i]
                   const h = heights[i]
@@ -777,7 +813,8 @@ export function PageView({
                       key={p.id}
                       className={`page-slot${page?.id === p.id ? ' is-current' : ''}`}
                       data-page-id={p.id}
-                      style={{ top, height: h, width: w }}
+                      style={lefts[i] === null ? { top, height: h, width: w }
+                        : { top, height: h, width: w, left: `calc(50% + ${lefts[i]}px)`, transform: 'none' }}
                     >
                       {near ? (
                         <div className="sheet-stack">
