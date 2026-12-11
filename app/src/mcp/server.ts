@@ -3300,6 +3300,34 @@ registerTool(
 )
 
 registerTool(
+  'pdf_table_to_excel',
+  {
+    title: 'Export a table on a PDF page to Excel',
+    description: 'Group the native text on one page (or inside rect) into rows and columns and write a new single-sheet .xlsx. Amounts become numbers: $ and commas are stripped, (1,234.50) is negative, 12.5% is 0.125. A first row with text is kept as a header. Scanned pages need OCR first (pdf_ocr_batch_copy). The source is never changed and existing files are never overwritten.',
+    inputSchema: {
+      path: z.string().describe('Source .pdf path in an approved folder'),
+      page: z.number().int().min(1).describe('1-based page number'),
+      rect: z.array(z.number().min(0).max(1)).length(4).optional()
+        .describe('[x0, y0, x1, y1] in 0..1 of the displayed page, measured from the top left; omit for the whole page'),
+      output: z.string().describe('New .xlsx path in an approved folder')
+    }
+  },
+  async ({ path: p, page, rect, output }) => {
+    try {
+      const source = resolveAllowedPath(p, { mustExist: true, purpose: 'exporting a table' })
+      const target = resolveNewRegisterWorkbook(output)
+      const cmd: Record<string, unknown> = { cmd: 'table_export', path: source, page, output_path: target }
+      if (rect !== undefined) cmd.rect = rect
+      const r = await runEngine(cmd)
+      if (!r.ok) return fail(`table export refused: ${r.error}`)
+      return text(JSON.stringify(r.result, null, 2))
+    } catch (error) {
+      return fail(`table export refused: ${(error as Error).message}`)
+    }
+  }
+)
+
+registerTool(
   'pdf_compress_copy',
   {
     title: 'Create a compressed PDF copy',
