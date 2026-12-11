@@ -290,6 +290,10 @@ const api = {
   chooseGraphicStamp: (): Promise<{ ok: true; asset: GraphicAsset } | { ok: false; error: string } | null> =>
     ipcRenderer.invoke('graphicStamp:choose'),
 
+  /** A signature drawn in the stamp menu, checked and canonicalized like a chosen PNG. */
+  graphicStampFromDrawing: (pngBase64: string): Promise<{ ok: true; asset: GraphicAsset } | { ok: false; error: string }> =>
+    ipcRenderer.invoke('graphicStamp:fromDrawing', pngBase64),
+
   /** Recheck a library asset against decoded pixels before adding it to a binder. */
   verifyGraphicStamp: (asset: GraphicAsset): Promise<GraphicAsset> =>
     ipcRenderer.invoke('graphicStamp:verify', asset),

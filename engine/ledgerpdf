@@ -75,8 +75,12 @@ def main(argv: list[str]) -> int:
             command[key] = raw
         i += 1
     command["cmd"] = args[0]
+    # Run the engine with its own environment when there is one: the shell's
+    # python3 usually lacks pikepdf and the other engine packages.
+    venv = HERE / ".venv" / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    python = str(venv) if venv.exists() else sys.executable
     proc = subprocess.run(
-        [sys.executable, "-m", "workpaper_engine.cli"],
+        [python, "-m", "workpaper_engine.cli"],
         # The engine reads and writes UTF-8 whatever the locale (see cli._read_command).
         input=json.dumps(command), capture_output=True, encoding="utf-8", cwd=HERE,
     )

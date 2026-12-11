@@ -4030,6 +4030,11 @@ export default function App(): React.JSX.Element {
               if (!result.ok) throw new Error(result.error)
               return result.asset
             }}
+            onDrawnGraphic={async (pngBase64) => {
+              const result = await window.wpt.graphicStampFromDrawing(pngBase64)
+              if (!result.ok) throw new Error(result.error)
+              return result.asset
+            }}
             onAddGraphic={addGraphicNamed}
             onRemoveGraphic={dropGraphic}
             onExportLibrary={async () => {
