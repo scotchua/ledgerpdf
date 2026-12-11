@@ -114,12 +114,35 @@ function SignaturePad({ busy, onUse }: { busy: boolean; onUse: (pngBase64: strin
     return [(e.clientX - box.left) * (e.currentTarget.width / box.width),
       (e.clientY - box.top) * (e.currentTarget.height / box.height)]
   }
+  const [typed, setTyped] = useState('')
   const clear = (): void => {
     const c = canvas.current
     c?.getContext('2d')?.clearRect(0, 0, c.width, c.height)
     setInked(false)
   }
+  /** Typing a name draws it in a script face instead; drawing over it still works. */
+  const type = (name: string): void => {
+    setTyped(name)
+    const c = canvas.current
+    const ctx = c?.getContext('2d')
+    if (!c || !ctx) return
+    ctx.clearRect(0, 0, c.width, c.height)
+    const text = name.trim()
+    if (!text) { setInked(false); return }
+    let size = 96
+    ctx.font = `italic ${size}px "Snell Roundhand", "Segoe Script", "Brush Script MT", cursive`
+    while (size > 24 && ctx.measureText(text).width > c.width - 40) {
+      size -= 4
+      ctx.font = `italic ${size}px "Snell Roundhand", "Segoe Script", "Brush Script MT", cursive`
+    }
+    ctx.fillStyle = '#1a1a1a'
+    ctx.textBaseline = 'middle'
+    ctx.fillText(text, 20, c.height / 2)
+    setInked(true)
+  }
   return <div className="stamp-signature-pad">
+    <label>Type a name <input value={typed} maxLength={60} disabled={busy}
+      onChange={(e) => type(e.target.value)} placeholder="or draw below" /></label>
     <canvas ref={canvas} width={600} height={200} aria-label="Signature drawing area"
       style={{ width: 300, height: 100, border: '1px solid currentColor', touchAction: 'none', background: 'white' }}
       onPointerDown={(e) => {
@@ -145,7 +168,7 @@ function SignaturePad({ busy, onUse }: { busy: boolean; onUse: (pngBase64: strin
       onPointerUp={() => { drawing.current = false }}
       onPointerCancel={() => { drawing.current = false }} />
     <div>
-      <button onClick={clear} disabled={busy}>Clear</button>
+      <button onClick={() => { setTyped(''); clear() }} disabled={busy}>Clear</button>
       <button disabled={busy || !inked} onClick={() => {
         const data = canvas.current?.toDataURL('image/png') ?? ''
         onUse(data.replace(/^data:image\/png;base64,/, ''))
@@ -496,7 +519,7 @@ export function StampMenu({
           <div className="stamp-graphic-add">
             <button disabled={graphicBusy} onClick={() => void chooseGraphic()}>Choose PNG…</button>
             {onDrawnGraphic && <button disabled={graphicBusy} className="stamp-signature-draw"
-              onClick={() => setSignaturePad((v) => !v)}>Draw a signature…</button>}
+              onClick={() => setSignaturePad((v) => !v)}>Draw or type a signature…</button>}
             {signaturePad && onDrawnGraphic && <SignaturePad busy={graphicBusy} onUse={async (png) => {
               setGraphicBusy(true)
               setGraphicError('')
