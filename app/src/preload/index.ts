@@ -151,6 +151,7 @@ const api = {
     ipcRenderer.invoke('imageCopy:save', sourceId, request, previewId),
 
   formCopyOpen: (): Promise<FormCopySelection | null> => ipcRenderer.invoke('formCopy:open'),
+  pasteSources: (): Promise<string[]> => ipcRenderer.invoke('clipboard:pasteSources'),
   pdfToolsRun: (kind: 'sanitize' | 'compress' | 'ocr' | 'pages'): Promise<{ kind: string; output: string; result: unknown } | null> =>
     ipcRenderer.invoke('pdfTools:run', kind),
   formCopyClose: (sourceId: string): Promise<void> => ipcRenderer.invoke('formCopy:close', sourceId),

@@ -3797,6 +3797,15 @@ export default function App(): React.JSX.Element {
 
   // ---------------------------------------------------------------- drag-drop
 
+  const pasteAsPage = useCallback(async () => {
+    try {
+      const allowed = await window.wpt.pasteSources()
+      if (allowed.length) await importPaths(allowed)
+    } catch (e) {
+      setStatus(`Paste stopped: ${(e as Error).message}`)
+    }
+  }, [importPaths])
+
   const onDrop = useCallback(
     async (e: React.DragEvent) => {
       e.preventDefault()
@@ -4187,6 +4196,12 @@ export default function App(): React.JSX.Element {
                 label: 'Make every scanned page searchable…',
                 title: 'Run local OCR on every scanned page in a new copy',
                 onSelect: () => void runPdfTool('ocr')
+              },
+              {
+                className: 'paste-page-trigger',
+                label: 'Paste as a new page',
+                title: 'Add the copied PDF, image or picture to the binder',
+                onSelect: () => void pasteAsPage()
               },
               {
                 className: 'extract-pages-trigger',
