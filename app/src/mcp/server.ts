@@ -3220,6 +3220,179 @@ registerTool(
 )
 
 registerTool(
+  'pdf_page_export',
+  {
+    title: 'Export PDF pages as PNG images',
+    description: 'Export chosen pages of a PDF as PNG images. The source PDF is never changed and existing files are never overwritten.',
+    inputSchema: {
+      path: z.string().describe('Source .pdf path in an approved folder'),
+      pages: z.array(z.number().int().positive()).min(1).describe('1‑based page numbers to export'),
+      format: z.enum(['png']).default('png').describe('Image format (only png)'),
+      scale: z.number().positive().max(8).optional().describe('Scale factor (1 = original resolution, max 8)'),
+      output_dir: z.string().describe('Existing folder in an approved folder to write the images')
+    }
+  },
+  async ({ path: p, pages, format, scale, output_dir }) => {
+    try {
+      const source = resolveAllowedPath(p, { mustExist: true, purpose: 'exporting pages' })
+      const outputDir = resolveAllowedPath(output_dir, { mustExist: true, purpose: 'writing exported page images' })
+      const cmd: Record<string, unknown> = { cmd: 'page_export', path: source, pages, format, output_dir: outputDir }
+      if (scale !== undefined) cmd.scale = scale
+      const r = await runEngine(cmd)
+      if (!r.ok) return fail(`page export refused: ${r.error}`)
+      return text(JSON.stringify(r.result, null, 2))
+    } catch (error) {
+      return fail(`page export refused: ${(error as Error).message}`)
+    }
+  }
+)
+
+registerTool(
+  'pdf_sanitize_copy',
+  {
+    title: 'Create a sanitized PDF copy',
+    description: 'Write a sanitized copy of a PDF (metadata, scripts, attachments, hidden content removed) to a new file. The source is never changed and existing files are never overwritten.',
+    inputSchema: {
+      path: z.string().describe('Source .pdf path in an approved folder'),
+      output: z.string().describe('New .pdf path in an approved folder')
+    }
+  },
+  async ({ path: p, output }) => {
+    try {
+      const source = resolveAllowedPath(p, { mustExist: true, purpose: 'sanitizing a PDF' })
+      const target = resolveNewEditCopyPdf(output, source)
+      const r = await runEngine({ cmd: 'sanitize_copy', path: source, output_path: target })
+      if (!r.ok) return fail(`sanitize refused: ${r.error}`)
+      return text(JSON.stringify(r.result, null, 2))
+    } catch (error) {
+      return fail(`sanitize refused: ${(error as Error).message}`)
+    }
+  }
+)
+
+registerTool(
+  'pdf_ocr_batch_copy',
+  {
+    title: 'Create a searchable copy of every scanned page',
+    description: 'Run local OCR on every scanned page (or the listed pages) and write one new PDF with an invisible, marked text layer. Pages that already have text are skipped and listed. OCR is an estimate. The source is never changed and existing files are never overwritten.',
+    inputSchema: {
+      path: z.string().describe('Source .pdf path in an approved folder'),
+      output: z.string().describe('New .pdf path in an approved folder'),
+      page_indices: z.array(z.number().int().min(0)).min(1).max(500).optional()
+        .describe('0-based physical pages to process; omit for every page'),
+      backend: z.enum(['macos-vision', 'tesseract']).optional().describe('Local OCR backend; omit to use the first available')
+    }
+  },
+  async ({ path: p, output, page_indices, backend }) => {
+    try {
+      const source = resolveAllowedPath(p, { mustExist: true, purpose: 'adding an OCR text layer' })
+      const target = resolveNewEditCopyPdf(output, source)
+      const cmd: Record<string, unknown> = { cmd: 'searchable_copy_batch', path: source, output_path: target }
+      if (page_indices !== undefined) cmd.page_indices = page_indices
+      if (backend !== undefined) cmd.backend = backend
+      const r = await runEngine(cmd)
+      if (!r.ok) return fail(`batch OCR refused: ${r.error}`)
+      return text(JSON.stringify(r.result, null, 2))
+    } catch (error) {
+      return fail(`batch OCR refused: ${(error as Error).message}`)
+    }
+  }
+)
+
+registerTool(
+  'pdf_table_to_excel',
+  {
+    title: 'Export a table on a PDF page to Excel',
+    description: 'Group the native text on one page (or inside rect) into rows and columns and write a new single-sheet .xlsx. Amounts become numbers: $ and commas are stripped, (1,234.50) is negative, 12.5% is 0.125. A first row with text is kept as a header. Scanned pages need OCR first (pdf_ocr_batch_copy). The source is never changed and existing files are never overwritten.',
+    inputSchema: {
+      path: z.string().describe('Source .pdf path in an approved folder'),
+      page: z.number().int().min(1).describe('1-based page number'),
+      rect: z.array(z.number().min(0).max(1)).length(4).optional()
+        .describe('[x0, y0, x1, y1] in 0..1 of the displayed page, measured from the top left; omit for the whole page'),
+      output: z.string().describe('New .xlsx path in an approved folder')
+    }
+  },
+  async ({ path: p, page, rect, output }) => {
+    try {
+      const source = resolveAllowedPath(p, { mustExist: true, purpose: 'exporting a table' })
+      const target = resolveNewRegisterWorkbook(output)
+      const cmd: Record<string, unknown> = { cmd: 'table_export', path: source, page, output_path: target }
+      if (rect !== undefined) cmd.rect = rect
+      const r = await runEngine(cmd)
+      if (!r.ok) return fail(`table export refused: ${r.error}`)
+      return text(JSON.stringify(r.result, null, 2))
+    } catch (error) {
+      return fail(`table export refused: ${(error as Error).message}`)
+    }
+  }
+)
+
+const stampSlots = z.object({
+  left: z.string().max(200).optional(),
+  center: z.string().max(200).optional(),
+  right: z.string().max(200).optional()
+}).optional()
+
+registerTool(
+  'pdf_stamp_copy',
+  {
+    title: 'Add headers, footers, Bates numbers or a watermark in a new PDF copy',
+    description: 'Write a new PDF with header and footer text, Bates numbers and an optional diagonal watermark on every page. Text fields: {page}, {pages}, {date}, {bates}. With bates_prefix and no {bates} field, the Bates number goes at footer right. Give at least one of header, footer, bates_prefix or watermark. The source is never changed and existing files are never overwritten.',
+    inputSchema: {
+      path: z.string().describe('Source .pdf path in an approved folder'),
+      output: z.string().describe('New .pdf path in an approved folder'),
+      header: stampSlots.describe('Header text by position'),
+      footer: stampSlots.describe('Footer text by position'),
+      bates_prefix: z.string().max(20).regex(/^[A-Za-z0-9_-]*$/).optional().describe('Bates prefix, letters, digits, dash or underscore'),
+      bates_start: z.number().int().min(1).optional().describe('First Bates number (default 1)'),
+      bates_digits: z.number().int().min(1).max(10).optional().describe('Zero-padded width (default 6)'),
+      watermark: z.string().max(40).optional().describe('Diagonal watermark text such as DRAFT'),
+      font_size: z.number().min(6).max(24).optional().describe('Header and footer size in points (default 9)'),
+      date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe('Date for {date}; default today')
+    }
+  },
+  async ({ path: p, output, ...options }) => {
+    try {
+      const source = resolveAllowedPath(p, { mustExist: true, purpose: 'stamping a PDF copy' })
+      const target = resolveNewEditCopyPdf(output, source)
+      const cmd: Record<string, unknown> = { cmd: 'stamp_copy', path: source, output_path: target }
+      for (const [key, value] of Object.entries(options)) if (value !== undefined) cmd[key] = value
+      const r = await runEngine(cmd)
+      if (!r.ok) return fail(`stamp refused: ${r.error}`)
+      return text(JSON.stringify(r.result, null, 2))
+    } catch (error) {
+      return fail(`stamp refused: ${(error as Error).message}`)
+    }
+  }
+)
+
+registerTool(
+  'pdf_compress_copy',
+  {
+    title: 'Create a compressed PDF copy',
+    description: 'Write a smaller copy of a PDF by downsampling images. The source is never changed and existing files are never overwritten.',
+    inputSchema: {
+      path: z.string().describe('Source .pdf path in an approved folder'),
+      output: z.string().describe('New .pdf path in an approved folder'),
+      max_image_dpi: z.number().int().min(72).max(600).optional().describe('Maximum image DPI (72–600)')
+    }
+  },
+  async ({ path: p, output, max_image_dpi }) => {
+    try {
+      const source = resolveAllowedPath(p, { mustExist: true, purpose: 'compressing a PDF' })
+      const target = resolveNewEditCopyPdf(output, source)
+      const cmd: Record<string, unknown> = { cmd: 'compress_copy', path: source, output_path: target }
+      if (max_image_dpi !== undefined) cmd.max_image_dpi = max_image_dpi
+      const r = await runEngine(cmd)
+      if (!r.ok) return fail(`compress refused: ${r.error}`)
+      return text(JSON.stringify(r.result, null, 2))
+    } catch (error) {
+      return fail(`compress refused: ${(error as Error).message}`)
+    }
+  }
+)
+
+registerTool(
   'binder_import_bookmark_template',
   {
     title: 'Read reusable bookmark template',

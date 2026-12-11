@@ -48,6 +48,8 @@ import { listBinderComments, safeCommentsError } from './source-comments'
 import { registerEditCopyIpc } from './edit-copy'
 import { registerExceptionWorkbookIpc } from './exception-register'
 import { registerFormCopyIpc } from './form-copy'
+import { registerPdfToolsIpc } from './pdf-tools'
+import { registerClipboardPasteIpc } from './clipboard-paste'
 import { registerFormAuthorIpc } from './form-author'
 import { registerDocumentPropertiesIpc } from './document-properties'
 import { registerExtractPagesIpc } from './extract-pages'
@@ -984,6 +986,8 @@ function registerIpc(): void {
   })
   registerExceptionWorkbookIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, defaultDir: defaultSaveDir, hiddenDevTest: isDev && backgroundTest })
   registerFormCopyIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest })
+  registerPdfToolsIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest })
+  registerClipboardPasteIpc({ assertTrusted: assertTrustedIpc, authorize: authorizeOpenedInput })
   registerFormAuthorIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest, isActiveWorkingCopy })
   registerExtractPagesIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest, isActiveWorkingCopy })
   registerNativeNoteIpc({

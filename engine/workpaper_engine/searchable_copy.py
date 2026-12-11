@@ -459,3 +459,106 @@ def searchable_copy_preview(command):
 
 def searchable_copy_apply(command):
     return _copy(command, apply=True)
+
+
+def searchable_copy_batch(command):
+    """Add an invisible OCR layer to multiple pages of a scanned PDF in one new copy."""
+    target = command.get('output_path')
+    if not isinstance(target, str):
+        _refuse('WRITE_FAILED', 'Choose a new output PDF path.')
+    data, digest = _snapshot(command.get('path'))
+    with _open_pdf(data) as pdf:
+        labels = _labels(pdf)
+        page_count = len(labels)
+        raw_indices = command.get('page_indices')
+        if raw_indices is None:
+            indices = list(range(page_count))
+        else:
+            if not isinstance(raw_indices, list) or len(raw_indices) > MAX_PAGES:
+                _refuse('UNSUPPORTED_PDF', 'Choose existing physical pages.')
+            seen = set()
+            for i in raw_indices:
+                if type(i) is not int or i < 0 or i >= page_count:
+                    _refuse('UNSUPPORTED_PDF', 'Choose existing physical pages.')
+                if i in seen:
+                    _refuse('UNSUPPORTED_PDF', 'Choose existing physical pages.')
+                seen.add(i)
+            indices = sorted(raw_indices)
+        recognized = []
+        skipped = []
+        pinned_backend = None
+        pinned_reader = None
+        for idx in indices:
+            label = labels[idx]
+            try:
+                geom, doc, rendered_page = _page_preflight(pdf, data, idx, page_count)
+            except SearchableRefusal as exc:
+                code = str(exc).split(':')[0].replace('SEARCHABLE_', '', 1)
+                if code in ('ALREADY_SEARCHABLE', 'UNSUPPORTED_PDF'):
+                    skipped.append({'page_index': idx, 'label': label, 'code': code})
+                    continue
+                raise
+            try:
+                if pinned_backend is None:
+                    problems = []
+                    words = None
+                    for backend, reader in _backends(command):
+                        try:
+                            words = _recognize(rendered_page, backend, reader)
+                            pinned_backend = backend
+                            pinned_reader = reader
+                            break
+                        except SearchableRefusal as exc2:
+                            if command.get('backend') is not None or not str(exc2).startswith(
+                                    ('SEARCHABLE_NO_BACKEND:', 'SEARCHABLE_NO_TEXT:')):
+                                raise
+                            problems.append(str(exc2))
+                    if words is None:
+                        code = 'NO_BACKEND' if all(p.startswith('SEARCHABLE_NO_BACKEND:') for p in problems) else 'NO_TEXT'
+                        skipped.append({'page_index': idx, 'label': label, 'code': code})
+                        continue
+                else:
+                    try:
+                        words = _recognize(rendered_page, pinned_backend, pinned_reader)
+                    except SearchableRefusal as exc2:
+                        code = str(exc2).split(':')[0].replace('SEARCHABLE_', '', 1)
+                        skipped.append({'page_index': idx, 'label': label, 'code': code})
+                        continue
+                token = _preview_id(digest, idx, pinned_backend, words)
+                _append(pdf, idx, geom, words, digest, pinned_backend, token)
+                recognized.append((idx, words, geom))
+            finally:
+                rendered_page.close()
+                doc.close()
+        if not recognized:
+            _refuse('NO_TEXT', 'No selected page needed or produced an OCR layer.')
+        stream = BytesIO()
+        pdf.save(stream, object_stream_mode=pikepdf.ObjectStreamMode.disable)
+        output = stream.getvalue()
+    if len(output) > MAX_SOURCE_BYTES:
+        _refuse('UNSUPPORTED_PDF', 'The completed copy exceeds 128 MiB.')
+    for idx, words, geom in recognized:
+        _verify(data, output, idx, words, geom, images=False)
+    try:
+        def recheck():
+            if _snapshot(command['path'])[1] != digest:
+                _refuse('SOURCE_CHANGED', 'The source changed before the new copy was saved.')
+        published = publish_new_pdf(target, output, before_publish=recheck)
+    except FileExistsError:
+        _refuse('OUTPUT_EXISTS', 'Choose a new filename; the destination exists.')
+    except SearchableRefusal:
+        raise
+    except (OSError, ValueError):
+        _refuse('WRITE_FAILED', 'The new PDF could not be published safely.')
+    pages_result = [{'page_index': idx, 'label': labels[idx], 'word_count': len(words)}
+                    for idx, words, _ in recognized]
+    return {
+        'source_sha256': digest,
+        'page_count': page_count,
+        'backend': pinned_backend,
+        'confidence_floor': ocr.MIN_CONFIDENCE,
+        'pages': pages_result,
+        'skipped': skipped,
+        'output_path': published,
+        'output_sha256': sha256(output).hexdigest(),
+    }

@@ -1233,6 +1233,23 @@ export default function App(): React.JSX.Element {
     setFormAuthorOpen(true)
   }, [formCopyOpen, editCopyOpen, compareOpen, accessibilityOpen, documentPropertiesOpen, extractOpen, grandTotalOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
 
+  const runPdfTool = useCallback(async (kind: 'sanitize' | 'compress' | 'ocr' | 'pages') => {
+    try {
+      const res = await window.wpt.pdfToolsRun(kind)
+      if (!res) return
+      const { output } = res
+      if (kind === 'sanitize') setStatus(`Saved a safe copy to ${baseName(output)}.`)
+      else if (kind === 'compress') setStatus(`Saved a smaller copy to ${baseName(output)}.`)
+      else if (kind === 'ocr') {
+        const r = res.result as { pages?: unknown[]; skipped?: unknown[] }
+        setStatus(`Saved a searchable copy to ${baseName(output)}: ${r.pages?.length ?? 0} pages recognized, ${r.skipped?.length ?? 0} skipped. OCR text is an estimate.`)
+      }
+      else setStatus(`Saved page images to ${output}.`)
+    } catch (e) {
+      setStatus(`PDF tool stopped: ${(e as Error).message}`)
+    }
+  }, [])
+
   const openExtract = useCallback((mode: 'extract' | 'crop' | 'searchable' | 'redact' = 'extract') => {
     if (extractOpen || grandTotalOpen || formCopyOpen || editCopyOpen || compareOpen || accessibilityOpen || documentPropertiesOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
     setTouchToolsOpen(false)
@@ -3780,6 +3797,15 @@ export default function App(): React.JSX.Element {
 
   // ---------------------------------------------------------------- drag-drop
 
+  const pasteAsPage = useCallback(async () => {
+    try {
+      const allowed = await window.wpt.pasteSources()
+      if (allowed.length) await importPaths(allowed)
+    } catch (e) {
+      setStatus(`Paste stopped: ${(e as Error).message}`)
+    }
+  }, [importPaths])
+
   const onDrop = useCallback(
     async (e: React.DragEvent) => {
       e.preventDefault()
@@ -4146,6 +4172,36 @@ export default function App(): React.JSX.Element {
                 label: 'Create a fillable PDF…',
                 title: 'Add fillable fields to a saved PDF in a separate copy',
                 onSelect: openFormAuthor
+              },
+              {
+                className: 'pdf-sanitize-trigger',
+                label: 'Save a safe copy…',
+                title: 'Remove metadata, scripts, attachments and hidden content in a new copy',
+                onSelect: () => void runPdfTool('sanitize')
+              },
+              {
+                className: 'pdf-compress-trigger',
+                label: 'Save a smaller copy…',
+                title: 'Downsample large images in a new copy',
+                onSelect: () => void runPdfTool('compress')
+              },
+              {
+                className: 'pdf-pages-trigger',
+                label: 'Export pages as images…',
+                title: 'Save every page of a PDF as a PNG image',
+                onSelect: () => void runPdfTool('pages')
+              },
+              {
+                className: 'pdf-ocr-batch-trigger',
+                label: 'Make every scanned page searchable…',
+                title: 'Run local OCR on every scanned page in a new copy',
+                onSelect: () => void runPdfTool('ocr')
+              },
+              {
+                className: 'paste-page-trigger',
+                label: 'Paste as a new page',
+                title: 'Add the copied PDF, image or picture to the binder',
+                onSelect: () => void pasteAsPage()
               },
               {
                 className: 'extract-pages-trigger',

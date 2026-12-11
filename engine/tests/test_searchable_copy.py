@@ -54,6 +54,21 @@ def _fixture(path, *, two_pages=True, rotate=0, crop=False):
         pdf.save(path)
 
 
+def _multi_fixture(path, count, *, rotate=0, crop=False):
+    canvas = Canvas(str(path), pagesize=(612, 792), invariant=1)
+    for _ in range(count):
+        canvas.drawImage(ImageReader(_image()), 0, 0, 612, 792)
+        canvas.showPage()
+    canvas.save()
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        if crop:
+            pdf.pages[0].CropBox = [40, 50, 580, 740]
+        if rotate:
+            pdf.pages[0].Rotate = rotate
+        write_page_labels(pdf, [f'SCAN-{i+1}' for i in range(count)])
+        pdf.save(path)
+
+
 def _command(path, index=0, backend='tesseract'):
     info = target.searchable_copy_info({'path': str(path)})
     return {'path': str(path), 'page_index': index, 'source_sha256': info['source_sha256'],
@@ -345,3 +360,114 @@ def test_cli_envelope_and_source_publish_recheck(tmp_path, monkeypatch):
         target.searchable_copy_apply({**cmd, 'preview_id': preview['result']['preview_id'],
                                       'output_path': str(output)})
     assert not output.exists()
+
+
+def test_batch_two_scanned_pages_both_get_layers(tmp_path, monkeypatch):
+    source, output = tmp_path/'scan.pdf', tmp_path/'out.pdf'
+    _fixture(source, two_pages=True)
+    original = source.read_bytes()
+    word = {'text': 'SCAN', 'confidence': 90.0, 'rect': [0.2, 0.2, 0.3, 0.23]}
+    monkeypatch.setattr(target, '_backends', lambda *_: [('tesseract', lambda png: ([], None))])
+    monkeypatch.setattr(target, '_recognize', lambda *_: [word])
+    result = target.searchable_copy_batch({'path': str(source), 'output_path': str(output)})
+    assert source.read_bytes() == original
+    assert result['source_sha256'] == sha256(original).hexdigest()
+    assert result['page_count'] == 2
+    assert result['backend'] == 'tesseract'
+    assert len(result['pages']) == 2
+    assert result['pages'][0]['page_index'] == 0
+    assert result['pages'][0]['label'] == 'SCAN-α'
+    assert result['pages'][0]['word_count'] == 1
+    assert result['pages'][1]['page_index'] == 1
+    assert result['skipped'] == []
+    assert output.exists()
+    with pikepdf.open(output) as new:
+        assert target.MARKER in new.pages[0].obj
+        assert target.MARKER in new.pages[1].obj
+
+
+def test_batch_mix_one_native_text_skipped(tmp_path, monkeypatch):
+    source, output = tmp_path/'scan.pdf', tmp_path/'out.pdf'
+    _fixture(source, two_pages=True)
+    with pikepdf.open(source, allow_overwriting_input=True) as pdf:
+        page = pdf.pages[0].obj
+        page.Contents = pikepdf.Array([page.Contents, pdf.make_stream(b'BT /F1 12 Tf 20 20 Td (native) Tj ET')])
+        page.Resources.Font['/F1'] = pdf.make_indirect(pikepdf.Dictionary(
+            Type=pikepdf.Name.Font, Subtype=pikepdf.Name.Type1, BaseFont=pikepdf.Name.Helvetica))
+        pdf.save(source)
+    original = source.read_bytes()
+    word = {'text': 'SCAN', 'confidence': 90.0, 'rect': [0.2, 0.2, 0.3, 0.23]}
+    monkeypatch.setattr(target, '_backends', lambda *_: [('tesseract', lambda png: ([], None))])
+    monkeypatch.setattr(target, '_recognize', lambda *_: [word])
+    result = target.searchable_copy_batch({'path': str(source), 'output_path': str(output)})
+    assert source.read_bytes() == original
+    assert len(result['pages']) == 1
+    assert result['pages'][0]['page_index'] == 1
+    assert len(result['skipped']) == 1
+    assert result['skipped'][0]['page_index'] == 0
+    assert result['skipped'][0]['code'] == 'ALREADY_SEARCHABLE'
+    assert output.exists()
+    with pikepdf.open(output) as new:
+        assert target.MARKER not in new.pages[0].obj
+        assert target.MARKER in new.pages[1].obj
+
+
+def test_batch_page_indices_limits(tmp_path, monkeypatch):
+    source, output = tmp_path/'scan.pdf', tmp_path/'out.pdf'
+    _multi_fixture(source, 3)
+    original = source.read_bytes()
+    word = {'text': 'SCAN', 'confidence': 90.0, 'rect': [0.2, 0.2, 0.3, 0.23]}
+    monkeypatch.setattr(target, '_backends', lambda *_: [('tesseract', lambda png: ([], None))])
+    monkeypatch.setattr(target, '_recognize', lambda *_: [word])
+    result = target.searchable_copy_batch({'path': str(source), 'output_path': str(output),
+                                           'page_indices': [0, 2]})
+    assert len(result['pages']) == 2
+    assert [p['page_index'] for p in result['pages']] == [0, 2]
+    assert result['skipped'] == []
+    with pikepdf.open(output) as new:
+        assert target.MARKER in new.pages[0].obj
+        assert target.MARKER not in new.pages[1].obj
+        assert target.MARKER in new.pages[2].obj
+
+
+@pytest.mark.parametrize('bad_indices', [
+    [0, 0],
+    [0, 2],
+    [0, 'a'],
+])
+def test_batch_bad_page_indices_refuse(tmp_path, monkeypatch, bad_indices):
+    source = tmp_path/'scan.pdf'
+    _fixture(source, two_pages=True)
+    monkeypatch.setattr(target, '_backends', lambda *_: [('tesseract', lambda png: ([], None))])
+    monkeypatch.setattr(target, '_recognize', lambda *_: [{'text': 'SCAN', 'confidence': 90.0, 'rect': [0.2, 0.2, 0.3, 0.23]}])
+    with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_UNSUPPORTED_PDF'):
+        target.searchable_copy_batch({'path': str(source), 'output_path': str(tmp_path/'out.pdf'),
+                                      'page_indices': bad_indices})
+
+
+def test_batch_all_already_searchable_refuses_no_text(tmp_path, monkeypatch):
+    source, output = tmp_path/'scan.pdf', tmp_path/'out.pdf'
+    _fixture(source, two_pages=True)
+    with pikepdf.open(source, allow_overwriting_input=True) as pdf:
+        for page_obj in pdf.pages:
+            page = page_obj.obj
+            page.Contents = pikepdf.Array([page.Contents, pdf.make_stream(b'BT /F1 12 Tf 20 20 Td (native) Tj ET')])
+            page.Resources.Font['/F1'] = pdf.make_indirect(pikepdf.Dictionary(
+                Type=pikepdf.Name.Font, Subtype=pikepdf.Name.Type1, BaseFont=pikepdf.Name.Helvetica))
+        pdf.save(source)
+    monkeypatch.setattr(target, '_backends', lambda *_: [('tesseract', lambda png: ([], None))])
+    monkeypatch.setattr(target, '_recognize', lambda *_: [{'text': 'SCAN', 'confidence': 90.0, 'rect': [0.2, 0.2, 0.3, 0.23]}])
+    with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_NO_TEXT'):
+        target.searchable_copy_batch({'path': str(source), 'output_path': str(output)})
+    assert not output.exists()
+
+
+def test_batch_existing_output_refuses(tmp_path, monkeypatch):
+    source, output = tmp_path/'scan.pdf', tmp_path/'out.pdf'
+    _fixture(source, two_pages=True)
+    output.write_bytes(b'keep')
+    monkeypatch.setattr(target, '_backends', lambda *_: [('tesseract', lambda png: ([], None))])
+    monkeypatch.setattr(target, '_recognize', lambda *_: [{'text': 'SCAN', 'confidence': 90.0, 'rect': [0.2, 0.2, 0.3, 0.23]}])
+    with pytest.raises(target.SearchableRefusal, match='SEARCHABLE_OUTPUT_EXISTS'):
+        target.searchable_copy_batch({'path': str(source), 'output_path': str(output)})
+    assert output.read_bytes() == b'keep'

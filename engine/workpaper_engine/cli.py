@@ -34,6 +34,7 @@ from .probe import probe_pdf
 from .sheets import read_cells
 from .sources import materialize_source
 from .text import extract_text
+from .page_export import export_pages
 
 
 def _open_binder(path: str) -> dict:
@@ -88,6 +89,9 @@ def handle(command: dict) -> dict:
     if cmd == "searchable_copy_apply":
         from .searchable_copy import searchable_copy_apply
         return {"ok": True, "result": searchable_copy_apply(command)}
+    if cmd == "searchable_copy_batch":
+        from .searchable_copy import searchable_copy_batch
+        return {"ok": True, "result": searchable_copy_batch(command)}
     if cmd in ("crop_page_info", "crop_page_preview", "crop_page_apply"):
         from .crop_page import crop_page
         return {"ok": True, "result": crop_page(command, cmd.removeprefix("crop_page_"))}
@@ -103,6 +107,12 @@ def handle(command: dict) -> dict:
     if cmd in ("extract_preview", "extract_apply"):
         from .extract_pages import extract_selection
         return {"ok": True, "result": extract_selection(command, apply=cmd == "extract_apply")}
+    if cmd == "sanitize_copy":
+        from .sanitize_copy import sanitize_copy
+        return {"ok": True, "result": sanitize_copy(command)}
+    if cmd == "stamp_copy":
+        from .stamp_copy import stamp_copy
+        return {"ok": True, "result": stamp_copy(command)}
     if cmd == "edit_copy_targets":
         from .edit_copy import edit_copy_targets
         return {"ok": True, "result": edit_copy_targets(command)}
@@ -180,6 +190,8 @@ def handle(command: dict) -> dict:
         return {"ok": True, "result": recipient_page_preview(command)}
     if cmd == "export":
         return {"ok": True, "result": export_binder(command["binder"])}
+    if cmd == "page_export":
+        return {"ok": True, "result": export_pages(command)}
     if cmd == "open_binder":
         return {"ok": True, "binder": _open_binder(command["path"])}
     if cmd == "clean_copy":
@@ -187,6 +199,12 @@ def handle(command: dict) -> dict:
             "ok": True,
             "result": session_store.clean_copy(command["path"], command["output"]),
         }
+    if cmd == "compress_copy":
+        from .compress_copy import compress_copy
+        return {"ok": True, "result": compress_copy(command)}
+    if cmd == "table_export":
+        from .table_export import table_export
+        return {"ok": True, "result": table_export(command)}
     return {"ok": False, "error": f"unknown cmd: {cmd!r}"}
 
 
