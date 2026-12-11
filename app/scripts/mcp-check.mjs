@@ -1098,8 +1098,10 @@ check(
   reverted.text.split('\n')[0]
 )
 check(
-  'binder_revert_run says plainly what it could not undo',
-  reverted.text.includes('could NOT be undone') && reverted.text.includes('Rotated'),
+  'binder_revert_run reverses the rotation and says plainly what it could not undo',
+  reverted.text.includes('Reversed 1 page move or rotation change(s)') &&
+    reverted.text.includes('could NOT be undone') && reverted.text.includes('Set reviewer initials') &&
+    !reverted.text.includes('  Rotated'),
   reverted.text.split('\n').slice(-3).join(' | ')
 )
 check(

@@ -692,7 +692,7 @@ export function ReviewCenter({
                     </div>
                     {run.entries.length ? run.entries.map((entry) => (
                       <p className="review-run-entry" key={entry.id}>
-                        {entry.what}{entry.structural ? <em> · not undoable</em> : null}
+                        {entry.what}{entry.structural && !entry.undo ? <em> · not undoable</em> : null}
                       </p>
                     )) : (
                       <p className="review-run-entry">No action log; surviving items can still be removed.</p>

@@ -579,6 +579,38 @@ async function main(): Promise<number> {
     )
     check('endRun clears the active run', !endRun(w).activeRun)
 
+    // A page move and a rotation that carry their inverse are reversed, newest first.
+    {
+      const ids = w.pages.map((p) => p.id)
+      if (ids.length >= 2) {
+        const rot0 = w.pages[0].rotate ?? 0
+        let u = rotatePages(w, [ids[0]], 90)
+        u = record(u, { action: 'rotate_pages', what: 'Rotated 1 page(s) by 90°', structural: true,
+          undo: { kind: 'rotate', pageIds: [ids[0]], degrees: 90 } })
+        const orderBefore = u.pages.map((p) => p.id)
+        u = movePages(u, [ids[0]], u.pages.length)
+        u = record(u, { action: 'move_pages', what: 'Moved 1 page(s)', structural: true,
+          undo: { kind: 'order', before: orderBefore, after: u.pages.map((p) => p.id) } })
+        const back = revertRun(u, begun.run)
+        check(
+          'reverting a run reverses its recorded page move and rotation',
+          back.reversed === 2 && back.session.pages.map((p) => p.id).join() === ids.join() &&
+            ((back.session.pages[0].rotate ?? 0) % 360 + 360) % 360 === ((rot0 % 360) + 360) % 360 &&
+            back.structural.length === 1,
+          `reversed ${back.reversed}, order ${back.session.pages.map((p) => p.id).join()} vs ${ids.join()}, ` +
+            `rotate ${back.session.pages[0].rotate} vs ${rot0}, left ${back.structural.length}`
+        )
+        // A person's later reorder wins: the agent's move is reported, not forced back.
+        const later = movePages(u, [u.pages.at(-1)!.id], 0)
+        const kept = revertRun(later, begun.run)
+        check(
+          'a reorder a person has since overtaken is reported, not forced back',
+          kept.reversed === 1 && kept.structural.some((e) => e.action === 'move_pages'),
+          `reversed ${kept.reversed}, left ${kept.structural.map((e) => e.action).join()}`
+        )
+      }
+    }
+
     // The audit trail must survive a save/reopen round trip; the active run
     // must NOT, or a person's later edits get stamped as the agent's.
     const round = parseSession(JSON.parse(JSON.stringify(w)))

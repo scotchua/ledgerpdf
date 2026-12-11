@@ -278,10 +278,14 @@ try {
   const beforeUndo = pageIds(await requireOk('binder_status'))
   const undo = await call('binder_revert_run', { run })
   const afterUndo = pageIds(await requireOk('binder_status'))
-  if (undo.isError || !/could NOT be undone/.test(undo.text) ||
-      !undo.text.includes('Repaginated 6 page(s) from a bookmark template') ||
+  // Repagination records its inverse, so reverting the run walks the page
+  // order back, newest first, without dropping or duplicating a page.
+  if (undo.isError || !/Reversed \d+ page move or rotation change/.test(undo.text) ||
       beforeUndo.join(',') !== otherOrder.join(',') ||
-      afterUndo.join(',') !== beforeUndo.join(',')) {
+      afterUndo.length !== beforeUndo.length ||
+      [...afterUndo].sort().join(',') !== [...beforeUndo].sort().join(',') ||
+      // Back to the order the earlier move left, just before the repagination.
+      afterUndo.join(',') !== [...otherOrder.slice(3), ...otherOrder.slice(0, 3)].join(',')) {
     throw new Error(`undo failed to report and preserve structural repagination: ${undo.text}`)
   }
   console.log('Repagination MCP template round-trip, stale refusal, PDF render/reopen, annotations, links and portable replay passed.')

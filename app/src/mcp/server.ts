@@ -176,6 +176,7 @@ import {
   type ExportSpec,
   type JournalArtifact,
   type JournalEntry,
+  type StructuralUndo,
   type ProbeWire,
   type Session
 } from '../renderer/src/session'
@@ -308,7 +309,8 @@ function mutating(
   action: string,
   what: string,
   structural = false,
-  artifact?: JournalArtifact
+  artifact?: JournalArtifact,
+  undo?: StructuralUndo
 ): void {
   if (!currentRun) {
     const begun = beginRun(session)
@@ -317,7 +319,7 @@ function mutating(
   } else if (session.activeRun !== currentRun) {
     session = { ...session, activeRun: currentRun }
   }
-  session = record(session, { action, what, structural, ...(artifact ? { artifact } : {}) })
+  session = record(session, { action, what, structural, ...(artifact ? { artifact } : {}), ...(undo ? { undo } : {}) })
 }
 
 async function liveTurnStillCurrent(): Promise<boolean> {
@@ -3100,8 +3102,10 @@ registerTool(
     const known = new Set(session.pages.map((p) => p.id))
     const unknown = pageIds.filter((id) => !known.has(id))
     if (unknown.length) return fail(`unknown page id(s): ${unknown.join(', ')}`)
+    const orderBefore = session.pages.map((p) => p.id)
     session = movePages(session, pageIds, beforeIndex)
-    mutating('move_pages', `Moved ${pageIds.length} page(s) to position ${beforeIndex + 1}`, true)
+    mutating('move_pages', `Moved ${pageIds.length} page(s) to position ${beforeIndex + 1}`, true, undefined,
+      { kind: 'order', before: orderBefore, after: session.pages.map((p) => p.id) })
     return text(`Moved ${pageIds.length} page(s).\n\n${pageTable(session)}`)
   }
 )
@@ -3119,8 +3123,10 @@ registerTool(
   },
   async ({ pageIds, degrees }) => {
     if (degrees % 90 !== 0) return fail('degrees must be a multiple of 90')
+    const present = new Set(session.pages.map((p) => p.id))
     session = rotatePages(session, pageIds, degrees)
-    mutating('rotate_pages', `Rotated ${pageIds.length} page(s) by ${degrees}°`, true)
+    mutating('rotate_pages', `Rotated ${pageIds.length} page(s) by ${degrees}°`, true, undefined,
+      { kind: 'rotate', pageIds: pageIds.filter((id) => present.has(id)), degrees })
     return text(`Rotated ${pageIds.length} page(s) by ${degrees}°.`)
   }
 )
@@ -3444,7 +3450,7 @@ registerTool(
   {
     title: 'Apply previewed physical repagination',
     description:
-      'Apply the last successful bookmark order preview by its previewId. Refuses stale previews and never drops or duplicates pages. Reordering is a structural journal event; undoing an agent run cannot reverse it.',
+      'Apply the last successful bookmark order preview by its previewId. Refuses stale previews and never drops or duplicates pages. Reordering is a structural journal event; undoing the agent run reverses it only while the page order is still exactly what this left.',
     inputSchema: { previewId: z.string().uuid() }
   },
   async ({ previewId }) => {
@@ -3464,7 +3470,8 @@ registerTool(
       return text('Already in the previewed page order; no structural change recorded.')
     }
     session = applied.session
-    mutating('repaginate_pages', `Repaginated ${after.length} page(s) from a bookmark template`, true)
+    mutating('repaginate_pages', `Repaginated ${after.length} page(s) from a bookmark template`, true, undefined,
+      { kind: 'order', before, after })
     return text(`Repaginated ${after.length} page(s).\n\n${pageTable(session)}`)
   }
 )
@@ -4563,7 +4570,7 @@ function journalLines(entries: JournalEntry[]): string {
     .map(
       (e) =>
         `${e.at.slice(0, 19).replace('T', ' ')}  ${e.by === 'agent' ? 'AI ' : 'you'}  ` +
-        `${e.what}${e.structural ? '   [structural — revert cannot undo this]' : ''}` +
+        `${e.what}${e.structural && !e.undo ? '   [structural — revert cannot undo this]' : ''}` +
         `${e.run ? `   (${e.run})` : ''}`
     )
     .join('\n')
@@ -4612,7 +4619,8 @@ registerTool(
       ? `\n\n${res.structural.length} change(s) could NOT be undone, because they altered the binder rather than adding something removable:\n` +
         res.structural.map((e) => `  ${e.what}`).join('\n')
       : ''
-    return text(`Reverted ${run}: removed ${res.removed} agent item(s).${tail}\n\n${summary(session)}`)
+    const turned = res.reversed ? ` Reversed ${res.reversed} page move or rotation change(s).` : ''
+    return text(`Reverted ${run}: removed ${res.removed} agent item(s).${turned}${tail}\n\n${summary(session)}`)
   }
 )
 
@@ -5153,7 +5161,7 @@ function summaryMarkdown(narrative?: string, coverPages = 0, printedCover = fals
     return (
       `**Run ${index + 1}** — ${first}${last ? `–${last}` : ''}, ${item.entries.length} action(s)\n` +
       (item.entries.length
-        ? item.entries.map((entry) => `- ${entry.what}${entry.structural ? ' *(not undoable)*' : ''}`).join('\n')
+        ? item.entries.map((entry) => `- ${entry.what}${entry.structural && !entry.undo ? ' *(not undoable)*' : ''}`).join('\n')
         : `- ${item.remainingItems} surviving item(s), no action log`)
     )
   })

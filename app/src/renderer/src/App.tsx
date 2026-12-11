@@ -747,8 +747,9 @@ export default function App(): React.JSX.Element {
       const res = revertRun(session, run)
       const note =
         `Removed ${res.removed} annotation(s) the AI added.` +
+        (res.reversed ? ` Reversed ${res.reversed} page move or rotation change(s).` : '') +
         (res.structural.length
-          ? ` ${res.structural.length} change(s) to page order or rotation could not be undone.`
+          ? ` ${res.structural.length} structural change(s) could not be undone.`
           : '')
       apply(res.session, note)
     },
