@@ -144,8 +144,9 @@ for (const platform of ['darwin', 'win32'] as const) {
   )
   const customWithAccel = prodFlat.filter((i) => typeof i.click === 'function' && i.accelerator)
   check(
-    `${platform} custom menu actions use registerAccelerator: false so input/modal guards stay authoritative`,
-    customWithAccel.length > 0 && customWithAccel.every((i) => i.registerAccelerator === false)
+    `${platform} custom menu items cannot register keyboard accelerators`,
+    platform === 'darwin' ? customWithAccel.length === 0 :
+      customWithAccel.length > 0 && customWithAccel.every((i) => i.registerAccelerator === false)
   )
   for (const entry of prodFlat) {
     if (typeof entry.click === 'function') {

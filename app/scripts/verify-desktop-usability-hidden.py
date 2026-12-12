@@ -19,14 +19,26 @@ def check(page):
 
     count = int(thumbs.first.get_attribute('aria-setsize'))
     ids = first_ids(4)
-    for trigger, panel in [('.shortcuts-trigger', '.shortcuts-dialog'),
-                           ('.review-binder-button', '.review-drawer')]:
+    for trigger, panel, item in [
+        ('.shortcuts-trigger', '.shortcuts-dialog', None),
+        ('.review-binder-button', '.review-drawer', None),
+        ('[data-agent-access-trigger]', '.agent-panel', None),
+        ('.pdf-tools-trigger', '.stamp-copy-dialog', '.stamp-copy-trigger'),
+        ('.pdf-tools-trigger', '.table-export-dialog', '.table-export-trigger'),
+    ]:
         page.locator(trigger).click()
+        if item:
+            page.locator(item).click()
         page.locator(panel).wait_for()
+        page.wait_for_function('s => !!document.activeElement.closest(s)', arg=panel)
+        for key in ['Tab', 'Shift+Tab', 'Shift+Tab', 'Tab']:
+            page.keyboard.press(key)
+            assert page.locator(panel).evaluate('el => el.contains(document.activeElement)')
         for key in ['Delete', 'Backspace', '[', ']', 'v', 'ControlOrMeta+z']:
             page.keyboard.press(key)
         page.keyboard.press('Escape')
         page.locator(panel).wait_for(state='hidden')
+        page.wait_for_function('s => document.activeElement.matches(s)', arg=trigger)
         assert int(thumbs.first.get_attribute('aria-setsize')) == count
         assert first_ids(4) == ids
         assert not page.locator('.thumb-badge').count()

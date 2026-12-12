@@ -7,6 +7,7 @@ export const APP_MENU_ACTIONS = [
   'open',
   'add-files',
   'save',
+  'save-as',
   'send-out',
   'print',
   'find',

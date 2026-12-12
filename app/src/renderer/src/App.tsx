@@ -1312,6 +1312,10 @@ export default function App(): React.JSX.Element {
     setFindInvalidated(false)
     const restore = findReturnFocus.current
     requestAnimationFrame(() => {
+      // A newer command may already own focus, including a newly opened dialog.
+      const active = document.activeElement
+      if (active && active !== document.body && active.isConnected &&
+        !active.closest('.binder-find-panel')) return
       if (restore?.isConnected && restore !== document.body) restore.focus()
       else document.querySelector<HTMLInputElement>('.pagenum')?.focus()
     })
@@ -3764,7 +3768,9 @@ export default function App(): React.JSX.Element {
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
       const shortcut = e.metaKey || e.ctrlKey
-      if (e.key === 'Escape' && !shortcut && reviewOpen) {
+      if (e.defaultPrevented || e.isComposing) return
+      if (e.key === 'Escape' && !shortcut && reviewOpen &&
+        !isBinderModalOpen({ ...modalState, reviewOpen: false })) {
         e.preventDefault()
         setReviewOpen(false)
         return
@@ -3772,6 +3778,10 @@ export default function App(): React.JSX.Element {
       // Any modal dialog, workspace or review drawer owns the keyboard:
       // Backspace/Delete, [ ], tool letters and undo must never act behind it.
       if (isBinderModalOpen(modalState)) return
+      if (shortcut && e.repeat && ['p', 's'].includes(e.key.toLowerCase())) {
+        e.preventDefault()
+        return
+      }
       if (shortcut && e.shiftKey && e.key.toLowerCase() === 'u') {
         e.preventDefault()
         openFormCopy()
@@ -3905,8 +3915,10 @@ export default function App(): React.JSX.Element {
       // Held keys must not cascade: auto-repeat on Delete removed page after
       // page, and on [ ] spun the page.
       if (e.repeat) return
-      if (e.key === '[') return rotate(-90)
-      if (e.key === ']') return rotate(90)
+      if (!mod && !e.altKey && (e.key === '[' || e.key === ']')) {
+        e.preventDefault()
+        return rotate(e.key === '[' ? -90 : 90)
+      }
       if (e.key === 'Backspace' || e.key === 'Delete') {
         e.preventDefault()
         // The most specific selection wins; fall through to pages.
@@ -3967,6 +3979,13 @@ export default function App(): React.JSX.Element {
   useEffect(() => {
     if (typeof window.wpt.onMenuAction !== 'function') return
     return window.wpt.onMenuAction((action) => {
+      const focused = document.activeElement
+      if ((action === 'undo' || action === 'redo') && focused instanceof HTMLElement &&
+        (focused.isContentEditable || focused.matches('input, textarea, select'))) {
+        // Use Chromium's field history, even when a dialog owns the keyboard.
+        document.execCommand(action)
+        return
+      }
       if (action === 'shortcuts') {
         if (!isBinderModalOpen(modalState) || shortcutsOpen) setShortcutsOpen((open) => !open)
         return
@@ -3974,7 +3993,7 @@ export default function App(): React.JSX.Element {
       if (isBinderModalOpen(modalState)) return
       if (action === 'open') void openBinder()
       else if (action === 'add-files') void addViaDialog()
-      else if (action === 'save') void saveBinder(false)
+      else if (action === 'save' || action === 'save-as') void saveBinder(action === 'save-as')
       else if (action === 'send-out') void saveCopyToSendOut()
       else if (action === 'print') void printBinder()
       else if (action === 'find') openFind()

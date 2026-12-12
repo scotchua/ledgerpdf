@@ -10,10 +10,9 @@ export interface AppMenuOptions {
 /**
  * Build the platform-native application menu bar for macOS and Windows.
  *
- * Custom binder items use `registerAccelerator: false`: the native OS menu
- * displays the exact platform shortcut for discoverability and remains
- * clickable, while keyboard dispatch stays centralized in the renderer's
- * modal- and input-aware `keydown` handler.
+ * Only Windows/Linux have display-only accelerators. On macOS omit custom
+ * accelerators so text editing, modals and binder actions never compete for
+ * the same key equivalent. The Shortcuts dialog lists all bindings.
  *
  * Packaged builds intentionally omit Electron's default `reload` and
  * `forceReload` items so pressing Ctrl/Cmd+R cannot reload the renderer and
@@ -31,7 +30,7 @@ export function buildAppMenuTemplate({
     accelerator?: string
   ): MenuItemConstructorOptions => ({
     label,
-    ...(accelerator ? { accelerator, registerAccelerator: false } : {}),
+    ...(!isMac && accelerator ? { accelerator, registerAccelerator: false } : {}),
     click: () => onAction(action)
   })
 
@@ -61,6 +60,7 @@ export function buildAppMenuTemplate({
       item('Add Files to Binder…', 'add-files', 'CmdOrCtrl+I'),
       { type: 'separator' },
       item('Save', 'save', 'CmdOrCtrl+S'),
+      item('Save Binder As…', 'save-as', 'CmdOrCtrl+Shift+S'),
       item('Save a Copy to Send Out…', 'send-out', 'CmdOrCtrl+E'),
       { type: 'separator' },
       item('Print…', 'print', 'CmdOrCtrl+P'),

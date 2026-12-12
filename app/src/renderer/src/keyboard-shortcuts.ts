@@ -148,6 +148,7 @@ export function desktopShortcutGroups(isMac: boolean): ShortcutGroup[] {
         { keys: `${mod}O`, action: 'Open a saved binder' },
         { keys: `${mod}I`, action: 'Add PDFs, spreadsheets, docs or images' },
         { keys: `${mod}S`, action: 'Save binder' },
+        { keys: `${mod}${shift}S`, action: 'Save editable binder as…' },
         { keys: `${mod}E`, action: 'Save a copy to send out (preflight)' },
         { keys: `${mod}P`, action: 'Print binder' }
       ]
