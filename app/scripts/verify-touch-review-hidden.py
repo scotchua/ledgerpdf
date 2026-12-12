@@ -196,6 +196,14 @@ PDF_TOOL_ITEMS = [
     ('.compare-trigger', 'Compare pages…'), ('.pdf-accessibility-trigger', 'Inspect PDF…'),
     ('.document-properties-trigger', 'PDF title/language…'), ('.form-copy-trigger', 'Fill a form…'),
     ('.form-author-trigger', 'Create a fillable PDF…'),
+    ('.pdf-sanitize-trigger', 'Save a safe copy…'),
+    ('.pdf-compress-trigger', 'Save a smaller copy…'),
+    ('.pdf-pages-trigger', 'Export pages as images…'),
+    ('.pdf-ocr-batch-trigger', 'Make every scanned page searchable…'),
+    ('.paste-page-trigger', 'Paste as a new page'),
+    ('.print-binder-trigger', 'Print…'),
+    ('.stamp-copy-trigger', 'Header, footer and watermark…'),
+    ('.table-export-trigger', 'Table to Excel…'),
     ('.extract-pages-trigger', 'Extract / crop…'), ('.searchable-copy-trigger', 'OCR copy…'),
     ('.redaction-copy-trigger', 'Redact a copy…'), ('.locate-original-trigger', 'Locate original…'),
 ]
@@ -251,7 +259,19 @@ def check_short_menu_focus(page):
     trigger = page.locator('.binder-review-bar .pdf-tools-trigger')
     menu = page.locator('.pdf-tools-menu')
     page.set_viewport_size({'width': 660, 'height': 300})
-    page.locator('.sheet-scroll').evaluate('el => { el.scrollTop = 90 }')
+    # Keep the selected page. Absolute scrollTop=90 starts a jump to page 1
+    # whose delayed scroll event races the first key on a short viewport.
+    selected = page.locator('.pagenum').input_value()
+    page.locator('.sheet-scroll').evaluate("""async el => {
+        const frame = () => new Promise(resolve => requestAnimationFrame(resolve))
+        await frame()
+        await frame()
+        const slot = el.querySelector('.page-slot.is-current')
+        const y = slot.getBoundingClientRect().top - el.getBoundingClientRect().top
+        el.scrollTop += y + 90
+        await frame()
+        await frame()
+    }""")
 
     def document_position():
         return page.locator('.sheet-scroll').evaluate("""el => [
@@ -262,6 +282,7 @@ def check_short_menu_focus(page):
 
     trigger.focus()
     initial = document_position()
+    assert initial[0] > 0 and initial[-1] == selected, (selected, initial)
     last = len(PDF_TOOL_ITEMS) - 1
     for opening, start in [('ArrowUp', last), ('ArrowDown', 0)]:
         steps = [(opening, start), ('ArrowRight', start), ('ArrowLeft', start),
@@ -308,8 +329,14 @@ def check_pdf_tools_menu(page, cdp):
         for selector, label in PDF_TOOL_ITEMS:
             item = menu.locator(selector)
             assert item.count() == 1 and label in item.inner_text(), (selector, label)
-            if height == 700:
-                box_on_screen(page, f'.pdf-tools-menu {selector}', selector)
+            # A tall menu scrolls inside its panel. Every item must be reachable.
+            item.evaluate("el => el.scrollIntoView({block: 'nearest'})")
+            box_on_screen(page, f'.pdf-tools-menu {selector}', selector)
+            assert item.evaluate("""el => {
+                const r = el.getBoundingClientRect()
+                return el.contains(document.elementFromPoint(r.x + r.width/2, r.y + r.height/2))
+            }"""), (width, height, selector)
+        items.first.evaluate("el => el.scrollIntoView({block: 'nearest'})")
         assert menu.locator('.form-copy-trigger').get_attribute('aria-keyshortcuts') == 'Control+Shift+U Meta+Shift+U'
         page.keyboard.press('ArrowDown')
         assert menu.locator('.pdf-accessibility-trigger').evaluate('node => document.activeElement === node')
