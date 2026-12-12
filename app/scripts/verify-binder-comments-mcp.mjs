@@ -7,7 +7,9 @@
  */
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { build } from 'esbuild'
+import { appendFileSync, copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
@@ -41,6 +43,82 @@ const digest = (file) => createHash('sha256').update(readFileSync(file)).digest(
 function fixtures() {
   python([FIXTURE, comments])
   python([GEOMETRY_FIXTURE, geometry])
+}
+
+async function checkLiveReports(fixture) {
+  const readDir = mkdtempSync(path.join(root, 'inputs-'))
+  const writeDir = mkdtempSync(path.join(root, 'reports-'))
+  const source = path.join(readDir, 'live.pdf')
+  copyFileSync(fixture, source)
+  const load = async (entry, name) => {
+    const outfile = path.join(root, name + '.cjs')
+    await build({ entryPoints: [path.join(APP, entry)], outfile, bundle: true, platform: 'node', format: 'cjs' })
+    return createRequire(import.meta.url)(outfile)
+  }
+  const model = await load('src/renderer/src/session.ts', 'model')
+  const host = await load('src/main/live-host.ts', 'host')
+  const result = spawnSync(PY, ['-m', 'workpaper_engine.cli'], { cwd: ENGINE, encoding: 'utf8',
+    input: JSON.stringify({ cmd: 'probe', path: source }) })
+  assert.equal(result.status, 0, result.stderr)
+  const session = model.addSource(model.newSession(), JSON.parse(result.stdout).probe)
+  const env = { ...access.env, WPT_LIVE_ENDPOINT: path.join(root, 'live-endpoint.json') }
+  const prior = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]))
+  Object.assign(process.env, env)
+  let change, keepOnly, revision = 1, documentId = 'original', pushes = 0
+  try {
+    const handle = await host.startLive({
+      pull: async () => {
+        const snapshot = { session: structuredClone(session), path: null, revision, documentId }
+        // Change the owner immediately after capturing this turn's initial state.
+        if (change === 'revision') revision++
+        if (change === 'document') documentId += '-next'
+        // Withdraw just one grant during the final live check.
+        if (keepOnly) {
+          writeFileSync(access.rootsFile, JSON.stringify({ roots: [keepOnly] }))
+          keepOnly = undefined
+        }
+        if (change === 'source') keepOnly = writeDir
+        if (change === 'destination') keepOnly = readDir
+        change = null
+        return snapshot
+      },
+      push: async () => { pushes++; throw Error('Unexpected report write to binder') }
+    })
+    const child = { ...process.env, WPT_LIVE_ENDPOINT: handle.endpointFile, WPT_ENGINE_PYTHON: PY }
+    delete child.WPT_NO_LIVE
+    client = new Client({ name: 'live-comment-export', version: '1' })
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [SERVER], env: child }))
+    const count = (await list()).count
+    assert(count > 0)
+    const originalRoots = readFileSync(access.rootsFile)
+    try {
+      for (const cause of ['revision', 'document', 'source', 'destination', 'stable']) {
+        const output = path.join(writeDir, 'live-' + cause + '.csv')
+        change = cause
+        if (cause === 'stable') {
+          assert.equal(JSON.parse(await ok('binder_comments_export', { output })).count, count)
+          assert(existsSync(output))
+        } else {
+          const message = cause === 'source' ? /source.*approved/i :
+            cause === 'destination' ? /destination.*approved/i : /live binder changed/i
+          await refused('binder_comments_export', { output }, message, cause)
+          writeFileSync(access.rootsFile, originalRoots)
+          assert(!existsSync(output))
+        }
+        assert.equal(change, null)
+        assert.equal(keepOnly, undefined)
+        assert.equal(pushes, 0)
+      }
+    } finally { writeFileSync(access.rootsFile, originalRoots) }
+    assert.deepEqual(readFileSync(source), readFileSync(fixture))
+    console.log('PASS live CSV revision, document and both permission changes followed by a fresh export')
+  } finally {
+    await host.stopLive()
+    for (const [key, value] of Object.entries(prior)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
 }
 
 async function call(name, args = {}) {
@@ -221,6 +299,9 @@ try {
   // ---- a source that changed after import is refused, not read
   appendFileSync(comments, '\n% edited after import\n')
   await refused('binder_comments', {}, /changed/, 'a source edited after import')
+  await client.close()
+  client = null
+  await checkLiveReports(geometry)
   console.log('PASS public binder_comments: visible Text/Highlight only, distinct equal notes, rotated and cropped geometry, reorder and repeated pages, cursors, approved roots, stale source refusal, read-only')
 } finally {
   if (client) await client.close()
