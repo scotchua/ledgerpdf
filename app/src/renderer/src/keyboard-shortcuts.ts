@@ -185,3 +185,19 @@ export function desktopShortcutGroups(isMac: boolean): ShortcutGroup[] {
     }
   ]
 }
+
+/**
+ * Find the next menu item whose label starts with the typed character,
+ * wrapping around from the currently focused item (WAI-ARIA menu type-ahead).
+ */
+export function findTypeaheadItem(labels: readonly string[], currentIndex: number, key: string): number | null {
+  if (key.length !== 1 || !key.trim()) return null
+  const needle = key.toLowerCase()
+  const count = labels.length
+  if (!count) return null
+  for (let step = 1; step <= count; step++) {
+    const idx = ((currentIndex < 0 ? -1 : currentIndex) + step) % count
+    if (labels[idx].trim().toLowerCase().startsWith(needle)) return idx
+  }
+  return null
+}

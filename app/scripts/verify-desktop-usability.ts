@@ -14,6 +14,7 @@ import { APP_MENU_ACTIONS, isAppMenuAction, type AppMenuAction } from '../src/sh
 import { dialogKeyHandler } from '../src/renderer/src/dialog-focus'
 import {
   desktopShortcutGroups,
+  findTypeaheadItem,
   isBinderModalOpen,
   isPrintShortcut,
   isRedoShortcut,
@@ -24,7 +25,6 @@ import {
   type BinderModalState,
   type KeyEventLike
 } from '../src/renderer/src/keyboard-shortcuts'
-import { findTypeaheadItem } from '../src/renderer/src/components/PdfToolsMenu'
 
 const results: Array<[string, boolean]> = []
 const check = (name: string, ok: boolean): void => {
