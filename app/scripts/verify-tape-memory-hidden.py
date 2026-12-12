@@ -9,6 +9,7 @@ from pathlib import Path
 import json
 import os
 import re
+import runpy
 import shutil
 import subprocess
 
@@ -219,9 +220,11 @@ def check_reopen(page):
 
 
 def check_live_memory(root, binder):
+    destination = root / 'pending-recipient.pdf'
     client = ['node', 'scripts/lib/memory-live-client.mjs']
     profile = subprocess.check_output([*client, 'profile', str(root)], cwd=APP, text=True)
     live_env = {**json.loads(profile), 'WPT_LIVE_ENDPOINT': str(root / 'memory-endpoint.json'),
+                'WPT_DEV_BOOKMARK_INDEX_SAVE': str(destination), 'WPT_DEV_BOOKMARK_INDEX_SAVE_DELAY_MS': '2000',
                 'WPT_DEV_LIVE': '1', 'WPT_NO_LIVE': '0', 'WPT_DEV_OPEN': str(root / 'synthetic-input.pdf')}
 
     def memory(args, error=False):
@@ -261,6 +264,32 @@ def check_live_memory(root, binder):
         page.wait_for_function('document.querySelector(".kp-memory-value")?.textContent === "Memory 10.90"')
         page.set_viewport_size({'width': 1440, 'height': 900})
         assert entry_count(keypad) == 4
+        keypad.locator('.kp-close').click()
+        send = runpy.run_path(str(APP / 'scripts/verify-printable-index-hidden.py'))
+        prior = binder.read_bytes()
+        dialog = send['open_preflight'](page)
+        arm = dialog.get_by_role('button', name='Send anyway…')
+        choose = dialog.get_by_role('button', name='Send anyway — choose file')
+        arm.click()
+        choose.wait_for()
+        # The same exception is still open, but this is a different revision.
+        assert memory({'action': 'add', 'amount': '1.00', 'expected': '10.90'})['decimal'] == '11.90'
+        arm.wait_for(timeout=5000)
+        assert not choose.count() and not destination.exists()
+        arm.click()
+        choose.click()
+        dialog.wait_for(state='hidden')
+        status = page.locator('.statusbar > span').first
+        page.keyboard.press('ControlOrMeta+s')
+        status.filter(has_text='Wait for the current').wait_for(timeout=1500)
+        assert memory({'action': 'subtract', 'amount': '1.00', 'expected': '11.90'})['decimal'] == '10.90'
+        status.filter(has_text='binder changed while choosing').wait_for(timeout=8000)
+        assert binder.read_bytes() == prior and not destination.exists()
+        send['continue_to_save'](send['open_preflight'](page))
+        status.filter(has_text='Copy for sending saved').wait_for(timeout=20000)
+        assert destination.read_bytes().startswith(b'%PDF') and b'WPTSession' not in destination.read_bytes()
+        assert binder.read_bytes() == prior
+        print('PASS fresh confirmation after live edit, stale picker refused, new recipient saved', flush=True)
         save(page)
     saved = saved_session(binder)
     assert saved['calculatorMemoryCents'] == 1090
