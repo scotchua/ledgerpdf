@@ -312,6 +312,7 @@ const api = {
   relinkSource: (sourceName: string): Promise<string | null> =>
     ipcRenderer.invoke('dialog:relinkSource', sourceName),
 
+  documentReplaced: (): void => ipcRenderer.send('session:documentReplaced'),
   setDirty: (dirty: boolean): void => ipcRenderer.send('session:setDirty', dirty),
 
   reveal: (filePath: string): Promise<void> => ipcRenderer.invoke('shell:reveal', filePath),

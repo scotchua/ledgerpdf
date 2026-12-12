@@ -9,8 +9,10 @@ from pathlib import Path
 import json
 import os
 import re
+import runpy
 import shutil
 import subprocess
+import time
 
 from lib.hidden_cdp import hidden_electron, hidden_test_directory
 
@@ -219,9 +221,17 @@ def check_reopen(page):
 
 
 def check_live_memory(root, binder):
+    other = root / 'incoming.pdf'
+    shutil.copyfile(binder, other)
+    untouched = other.read_bytes()
+    incoming_memory = saved_session(other).get('calculatorMemoryCents')
+    assert incoming_memory != 1190
+    destination = root / 'pending-recipient.pdf'
     client = ['node', 'scripts/lib/memory-live-client.mjs']
     profile = subprocess.check_output([*client, 'profile', str(root)], cwd=APP, text=True)
     live_env = {**json.loads(profile), 'WPT_LIVE_ENDPOINT': str(root / 'memory-endpoint.json'),
+                'WPT_DEV_BINDER_PICK': str(other),
+                'WPT_DEV_BOOKMARK_INDEX_SAVE': str(destination), 'WPT_DEV_BOOKMARK_INDEX_SAVE_DELAY_MS': '2000',
                 'WPT_DEV_LIVE': '1', 'WPT_NO_LIVE': '0', 'WPT_DEV_OPEN': str(root / 'synthetic-input.pdf')}
 
     def memory(args, error=False):
@@ -261,9 +271,84 @@ def check_live_memory(root, binder):
         page.wait_for_function('document.querySelector(".kp-memory-value")?.textContent === "Memory 10.90"')
         page.set_viewport_size({'width': 1440, 'height': 900})
         assert entry_count(keypad) == 4
+        keypad.locator('.kp-close').click()
+        send = runpy.run_path(str(APP / 'scripts/verify-printable-index-hidden.py'))
+        prior = binder.read_bytes()
+        dialog = send['open_preflight'](page)
+        arm = dialog.get_by_role('button', name='Send anyway…')
+        choose = dialog.get_by_role('button', name='Send anyway — choose file')
+        arm.click()
+        choose.wait_for()
+        # The same exception is still open, but this is a different revision.
+        assert memory({'action': 'add', 'amount': '1.00', 'expected': '10.90'})['decimal'] == '11.90'
+        arm.wait_for(timeout=5000)
+        assert not choose.count() and not destination.exists()
+        arm.click()
+        choose.click()
+        dialog.wait_for(state='hidden')
+        status = page.locator('.statusbar > span').first
+        page.keyboard.press('ControlOrMeta+s')
+        status.filter(has_text='Wait for the current').wait_for(timeout=1500)
+        assert memory({'action': 'subtract', 'amount': '1.00', 'expected': '11.90'})['decimal'] == '10.90'
+        status.filter(has_text='binder changed while choosing').wait_for(timeout=8000)
+        assert binder.read_bytes() == prior and not destination.exists()
+        send['continue_to_save'](send['open_preflight'](page))
+        status.filter(has_text='Copy for sending saved').wait_for(timeout=20000)
+        assert destination.read_bytes().startswith(b'%PDF') and b'WPTSession' not in destination.read_bytes()
+        assert binder.read_bytes() == prior
+        print('PASS fresh confirmation after live edit, stale picker refused, new recipient saved', flush=True)
         save(page)
+        # Only the agent has added this source. A cancelled switch must
+        # preserve its Find grant, and a completed switch must revoke it.
+        from reportlab.pdfgen.canvas import Canvas
+        extra = (root / 'agent-only.pdf').resolve()
+        pdf = Canvas(str(extra))
+        pdf.drawString(30, 300, 'Center')
+        pdf.save()
+        answer = json.loads(subprocess.check_output([*client, 'add', str(root),
+            json.dumps({'paths': [str(extra)]})], cwd=APP, env={**os.environ, **live_env}, text=True))
+        assert not answer['error'], answer
+        extra_id = re.findall(r'\bpg_\d+\b', answer['text'])[-1]
+        request = {'path': str(extra), 'sha256': sha256(extra.read_bytes()).hexdigest(),
+                   'pages': [{'pageId': extra_id, 'index': 0, 'rotate': 0}],
+                   'query': 'Center', 'ocr': False, 'limit': 10}
+
+        def find_extra():
+            return page.evaluate('request => window.wpt.findBinderBatch(request)', request)
+
+        hits = find_extra()['hits']
+        assert len(hits) == 1 and hits[0]['pageId'] == extra_id
+        save(page)
+        page.keyboard.press('ControlOrMeta+o')
+        incoming_lock = root / '.incoming.wpt-lock'
+        deadline = time.monotonic() + 5
+        while not incoming_lock.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert incoming_lock.exists()
+        assert memory({'action': 'add', 'amount': '1.00', 'expected': '10.90'})['decimal'] == '11.90'
+        status = page.locator('.statusbar > span').first
+        status.filter(has_text=re.compile('Open cancelled|Opened incoming')).wait_for(timeout=15000)
+        amount = memory({})
+        assert amount['cents'] == 1190, (status.inner_text(), amount)
+        assert 'Open cancelled' in status.inner_text()
+        assert not incoming_lock.exists() and not (root / '.incoming.wpt-working.pdf').exists()
+        after_cancel = find_extra()
+        assert after_cancel.get('hits') == hits, after_cancel
+        assert other.read_bytes() == untouched
+        save(page)
+        page.keyboard.press('ControlOrMeta+o')
+        status.filter(has_text='Opened incoming.pdf').wait_for(timeout=15000)
+        assert memory({})['cents'] == incoming_memory
+        denial = page.evaluate("""async request => {
+            try { await window.wpt.findBinderBatch(request); return 'unexpected access' }
+            catch (error) { return String(error) }
+        }""", request)
+        assert 'source was not admitted to this binder' in denial, denial
+        print('PASS agent Find access survives cancellation and ends on switch', flush=True)
+        assert other.read_bytes() == untouched
+        print('PASS live change during Open, saved original and clean binder switch on retry', flush=True)
     saved = saved_session(binder)
-    assert saved['calculatorMemoryCents'] == 1090
+    assert saved['calculatorMemoryCents'] == 1190
     assert saved['tapes'] == before['tapes'] and saved['footingExceptions'] == before['footingExceptions']
 
 

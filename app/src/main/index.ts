@@ -359,7 +359,6 @@ async function releaseBinder(binder: string, preserveAutosave = false): Promise<
   // to release. A trusted-but-compromised renderer must not turn this into a
   // generic "delete the recovery-shaped sibling of any path" capability.
   if (!openWorkingCopies.has(absolute) && !binderLocks.has(absolute)) return
-  agentSessionCanonical.clear()
   const working = openWorkingCopies.get(absolute)
   openWorkingCopies.delete(absolute)
   await Promise.all([
@@ -1476,6 +1475,10 @@ function registerIpc(): void {
     if (isDev && asked) {
       return openBinderAt(asked)
     }
+    // Exercise the normal Open command without displaying a native picker.
+    if (!asked && isDev && backgroundTest && process.env.WPT_DEV_BINDER_PICK) {
+      return openBinderAt(path.resolve(process.env.WPT_DEV_BINDER_PICK))
+    }
     const res = await dialog.showOpenDialog({
       title: 'Open binder',
       defaultPath: configuredDocumentsDir(),
@@ -1602,6 +1605,13 @@ function registerIpc(): void {
       return result.response === 0 ? 'recover' : result.response === 1 ? 'saved' : 'cancel'
     }
   )
+
+  // Releasing a rejected incoming binder must not revoke access to the
+  // live sources still in the active document. Only a real switch does.
+  ipcMain.on('session:documentReplaced', (event) => {
+    assertTrustedIpc(event)
+    agentSessionCanonical.clear()
+  })
 
   ipcMain.on('session:setDirty', (_e, dirty: unknown) => {
     assertTrustedIpc(_e)

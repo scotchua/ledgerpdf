@@ -9,7 +9,7 @@ const [command, root, json] = process.argv.slice(2)
 if (command === 'profile') {
   console.log(JSON.stringify(isolatedAgentAccess(root, [root]).env))
 } else {
-  assert.equal(command, 'memory')
+  assert(command === 'memory' || command === 'add')
   const client = new Client({ name: 'live-memory-verification', version: '1' })
   try {
     await client.connect(new StdioClientTransport({
@@ -17,7 +17,8 @@ if (command === 'profile') {
     }))
     const status = await client.callTool({ name: 'binder_status', arguments: {} })
     assert(status.content.some((part) => part.text?.includes('LIVE')), 'test must use the real desktop owner')
-    const result = await client.callTool({ name: 'binder_calculator_memory', arguments: JSON.parse(json) })
+    const name = command === 'add' ? 'binder_add_pdfs' : 'binder_calculator_memory'
+    const result = await client.callTool({ name, arguments: JSON.parse(json) })
     console.log(JSON.stringify({ error: !!result.isError, text: result.content.map((part) => part.text).join('\n') }))
   } finally {
     await client.close()

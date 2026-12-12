@@ -397,7 +397,7 @@ export default function App(): React.JSX.Element {
   const locating = useRef(false)
   const [reviewTab, setReviewTab] = useState<ReviewTab>('attention')
   const [sendPreflightOpen, setSendPreflightOpen] = useState(false)
-  const [sendAnywayArmed, setSendAnywayArmed] = useState(false)
+  const [confirmedSend, setConfirmedSend] = useState<symbol | null>(null)
   const [indexPreview, setIndexPreview] = useState<{ key: string; value: BookmarkIndexPreview } | null>(null)
   const [indexIncluded, setIndexIncluded] = useState(false)
   const [indexPreviewBusy, setIndexPreviewBusy] = useState(false)
@@ -543,6 +543,7 @@ export default function App(): React.JSX.Element {
   const tapeGesture = useRef<TapeGesture | null>(null)
   const lastSaved = useRef(JSON.stringify(newSession()))
   const saving = useRef(false)
+  const opening = useRef(false)
 
   useEffect(() => {
     try { window.localStorage.setItem(REPAGINATION_TEMPLATES_KEY, JSON.stringify(repaginationTemplates)) }
@@ -2497,7 +2498,7 @@ export default function App(): React.JSX.Element {
   const saveBinder = useCallback(
     async (forceDialog = false) => {
       if (!pages.length) return setStatus('Nothing to save yet — add some pages.')
-      if (saving.current) return
+      if (saving.current || opening.current) return setStatus('Wait for the current open or save to finish, then try again.')
       saving.current = true
       try {
         let out = forceDialog ? null : binderPath
@@ -2523,12 +2524,20 @@ export default function App(): React.JSX.Element {
    * no editable session inside. Deliberately a separate destination — it must
    * never overwrite the working binder.
    */
-  const writeCopyToSendOut = useCallback(async (indexChoice?: { key: string; previewId: string }) => {
+  // The first click approves only the displayed revision and export options.
+  // Returning to the same values after an edit must still require a new click.
+  const sendRevision = liveRevision.current
+  const sendDocument = liveDocumentId.current
+  const sendToken = useMemo(() => Symbol(), [
+    session, sendRevision, sendDocument, binderPath, pageCounts, includeTapeVariance, indexIncluded, activeIndexPreview
+  ])
+  const sendAnywayArmed = confirmedSend === sendToken
+  const chooseAndWriteRecipient = useCallback(async (indexChoice?: { key: string; previewId: string }) => {
     if (!liveRefs.current.session.pages.length) return setStatus('Nothing to send yet — add some pages.')
-    const reviewedSession = liveRefs.current.session
-    const reviewedBinderPath = liveRefs.current.binderPath
-    const reviewedPageCounts = pageCountsRef.current
-    const reviewedVarianceSetting = includeTapeVarianceRef.current
+    const stillReviewed = () => sendRevision === liveRevision.current && sendDocument === liveDocumentId.current &&
+      liveRefs.current.session === session && liveRefs.current.binderPath === binderPath &&
+      pageCountsRef.current === pageCounts && includeTapeVarianceRef.current === includeTapeVariance
+    if (!stillReviewed()) return setStatus('The binder changed. Review it again before sending.')
     const indexStillCurrent = (): boolean => {
       if (!indexChoice) return true
       try { return JSON.stringify(bookmarkIndexPlan(liveRefs.current.session, { pageCounts: pageCountsRef.current })) === indexChoice.key }
@@ -2537,16 +2546,13 @@ export default function App(): React.JSX.Element {
     if (!indexStillCurrent()) return setStatus('The binder changed after the index preview. Review its index again before saving.')
     const out = await window.wpt.chooseBinderOutput(`${binderStem} (copy to send).pdf`)
     if (!out) return
-    if (liveRefs.current.session !== reviewedSession ||
-        liveRefs.current.binderPath !== reviewedBinderPath ||
-        pageCountsRef.current !== reviewedPageCounts ||
-        includeTapeVarianceRef.current !== reviewedVarianceSetting || !indexStillCurrent()) {
+    if (!stillReviewed() || !indexStillCurrent()) {
       setStatus(indexChoice
         ? 'The binder changed while choosing a destination. Review its index again before saving.'
         : 'The binder changed while choosing a destination. Review it again before saving.')
       return
     }
-    const target = reviewedSession
+    const target = session
     // A refusal, not a warning. Writing a flattened copy over the binder you
     // have open destroys the editable session inside it — the marks stop being
     // marks and become ink, and there is no saving again to undo it. That is
@@ -2564,13 +2570,26 @@ export default function App(): React.JSX.Element {
     } catch {
       setStatus('Copy failed. The working binder and any earlier recipient copy are unchanged.')
     }
-  }, [binderStem, writeBinder])
+  }, [binderStem, writeBinder, sendRevision, sendDocument, session, binderPath, pageCounts, includeTapeVariance])
+
+  const writeCopyToSendOut = useCallback(async (choice?: { key: string; previewId: string }) => {
+    if (saving.current || opening.current) return setStatus('Wait for the current open or save to finish, then try again.')
+    saving.current = true
+    try {
+      await chooseAndWriteRecipient(choice)
+    } catch {
+      setStatus('Could not prepare the copy. Check the destination and try again.')
+    } finally {
+      saving.current = false
+    }
+  }, [chooseAndWriteRecipient])
 
   /** Show what the binder itself can prove before making the permanent copy. */
   const saveCopyToSendOut = useCallback(() => {
+    if (saving.current || opening.current) return setStatus('Wait for the current open or save to finish, then try again.')
     if (!pages.length) return setStatus('Nothing to send yet — add some pages.')
     clearIndexChoice()
-    setSendAnywayArmed(false)
+    setConfirmedSend(null)
     setSendPreflightOpen(true)
   }, [pages.length, clearIndexChoice])
 
@@ -2581,6 +2600,7 @@ export default function App(): React.JSX.Element {
       const sourceIds = new Set([...liveRefs.current.session.sources, ...next.sources].map(source => source.id))
       for (const id of sourceIds) forgetDoc(id)
       liveDocumentId.current = crypto.randomUUID()
+      window.wpt.documentReplaced()
       liveRefs.current.documentId = liveDocumentId.current
       past.current = []
       future.current = []
@@ -2677,8 +2697,14 @@ export default function App(): React.JSX.Element {
    * loss on a workpaper. A path from the OS is a person choosing a file, and a
    * person gets asked.
    */
-  const openBinder = useCallback(async (target?: string, fromDevSeam = false) => {
+  const loadBinder = useCallback(async (target?: string, fromDevSeam = false) => {
+    const revision = liveRevision.current
+    const documentId = liveDocumentId.current
+    const unchanged = () => revision === liveRevision.current && documentId === liveDocumentId.current &&
+      binderPath === liveRefs.current.binderPath
+    const changedMessage = 'Open cancelled — the current binder changed. Review your changes and open the file again.'
     if (!fromDevSeam && dirty && !(await window.wpt.confirmDiscard())) return
+    if (!unchanged()) return setStatus(changedMessage)
 
     const previousBinder = binderPath
     const releasePrevious = async (next: string | null): Promise<void> => {
@@ -2688,8 +2714,22 @@ export default function App(): React.JSX.Element {
       if (previousBinder !== next) await window.wpt.releaseBinderPreservingAutosave(next)
     }
 
+    const cancelChanged = async (next: string | null) => {
+      if (next) await releaseFailedNext(next)
+      setStatus(changedMessage)
+    }
+    const commitOpen = async (next: Session, path: string | null, note: string, clean: boolean): Promise<true | void> => {
+      if (!unchanged()) return cancelChanged(path)
+      // No await between checking the outgoing revision and publishing the new
+      // live target. Releasing the old files first would leave a lost-edit gap.
+      flushSync(() => adoptSession(next, path, note, clean))
+      await releasePrevious(path)
+      return true
+    }
+
     const res = await window.wpt.openBinder(target)
     if (!res) return
+    if (!unchanged()) return cancelChanged(res.kind === 'binder' ? res.path : null)
 
     if (res.kind === 'error') {
       return setStatus(`Cannot open ${baseName(res.path)} — ${res.error}`)
@@ -2716,8 +2756,7 @@ export default function App(): React.JSX.Element {
       // Import caveats (for example bookmarks that could not be kept exactly)
       // must not vanish just because the file was opened rather than added.
       const caveats = [...(plainProbe.warnings ?? []), ...(plainProbe.sheet?.warnings ?? [])]
-      await releasePrevious(null)
-      adoptSession(
+      return commitOpen(
         fresh,
         null,
         (res.flattened
@@ -2726,7 +2765,6 @@ export default function App(): React.JSX.Element {
           (caveats.length ? ` ${caveats.join(' · ')}` : ''),
         true
       )
-      return true
     }
 
     // ---- a saved binder
@@ -2763,6 +2801,7 @@ export default function App(): React.JSX.Element {
       let recoveredAutosave = false
 
       if (res.pendingAutosave !== undefined) {
+        if (!unchanged()) return cancelChanged(res.path)
         const recovery = recoverBinderAutosave(
           res.pendingAutosave,
           parsed.session,
@@ -2777,6 +2816,7 @@ export default function App(): React.JSX.Element {
           recovery.savedAt,
           !('error' in recovery)
         )
+        if (!unchanged()) return cancelChanged(res.path)
         if (choice === 'cancel') {
           await releaseFailedNext(res.path)
           return setStatus(
@@ -2806,8 +2846,7 @@ export default function App(): React.JSX.Element {
       const moved = !res.geometryMatches
       const changedEvidenceCount = res.changedEvidencePageIds.length
 
-      await releasePrevious(res.path)
-      adoptSession(
+      return commitOpen(
         nextSession,
         res.path,
         moved
@@ -2817,7 +2856,6 @@ export default function App(): React.JSX.Element {
             : `Opened ${baseName(res.path)} — ${nextSession.pages.length} pages.${changedEvidenceCount ? ` ${changedEvidenceCount} affected source jump(s) are disabled until relinked; footing exceptions remain open.` : ''}`,
         !moved && !recoveredAutosave
       )
-      return true
     }
 
     // ---- the older two-file format, opened once so it can be converted
@@ -2877,8 +2915,7 @@ export default function App(): React.JSX.Element {
     const openedSession = { ...parsed.session, sources: resolvedSources }
     // Converting: the old file stays exactly where it is and is never written
     // to again. There is no binder yet, so the next Save asks where to put one.
-    await releasePrevious(null)
-    adoptSession(
+    return commitOpen(
       openedSession,
       null,
       recovered
@@ -2886,8 +2923,16 @@ export default function App(): React.JSX.Element {
         : `Opened ${baseName(res.path)} — ${openedSession.pages.length} pages, source identity verified. This is the older two-file format — Save will convert it to a single binder.`,
       false
     )
-    return true
   }, [dirty, binderPath, adoptSession])
+  const openBinder = useCallback(async (target?: string, fromDevSeam = false) => {
+    if (saving.current || opening.current) return setStatus('Wait for the current open or save to finish, then try again.')
+    opening.current = true
+    try {
+      return await loadBinder(target, fromDevSeam)
+    } finally {
+      opening.current = false
+    }
+  }, [loadBinder])
   openRef.current = openBinder
 
   // Dev seam (WPT_DEV_OPEN / WPT_DEV_EXPORT): drive the whole Phase 1 flow —
@@ -2943,6 +2988,15 @@ export default function App(): React.JSX.Element {
   useEffect(() => {
     window.wpt.onDevOpen(async ({ paths, exportTo, seedMarks, preflight, reopen, place, openRecent }) => {
       let imported = await devRefs.current.importPaths(paths)
+      // importPaths returns a preview before React publishes the new revision.
+      // A scripted Open must start from the rendered binder, just like a click.
+      if (imported && (reopen || openRecent)) {
+        const count = imported.pages.length
+        for (let i = 0; i < 200 && devPlay.current.session.pages.length < count; i++) {
+          await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 5)))
+        }
+        if (devPlay.current.session.pages.length < count) throw new Error('Import did not settle before Open')
+      }
       // A scripted run through the REAL placement path. `seedMarks` above calls
       // addMark directly, which is exactly why placeTool went uncovered and
       // collected three defects in two days. Steps are replayed one render
@@ -4668,17 +4722,17 @@ export default function App(): React.JSX.Element {
           onPreviewIndex={() => { void previewBookmarkIndex() }}
           onIncludeIndex={(included) => setIndexIncluded(included && !!activeIndexPreview)}
           onArmAnyway={() => {
-            if (!sendAnywayArmed) return setSendAnywayArmed(true)
+            if (!sendAnywayArmed) return setConfirmedSend(sendToken)
             const choice = indexIncluded && activeIndexPreview
               ? { key: indexPlanKey, previewId: activeIndexPreview.preview_id } : undefined
             setSendPreflightOpen(false)
-            setSendAnywayArmed(false)
+            setConfirmedSend(null)
             clearIndexChoice()
             void writeCopyToSendOut(choice)
           }}
           onReview={() => {
             setSendPreflightOpen(false)
-            setSendAnywayArmed(false)
+            setConfirmedSend(null)
             clearIndexChoice()
             setReviewTab('attention')
             setReviewOpen(true)
@@ -4692,7 +4746,7 @@ export default function App(): React.JSX.Element {
           }}
           onClose={() => {
             setSendPreflightOpen(false)
-            setSendAnywayArmed(false)
+            setConfirmedSend(null)
             clearIndexChoice()
           }}
         />
