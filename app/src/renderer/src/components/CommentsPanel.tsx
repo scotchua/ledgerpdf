@@ -38,6 +38,17 @@ export function CommentsPanel({ session, plan, currentId, activeId, onReveal, on
   const [kind, setKind] = useState<CommentKind | ''>('')
   const [notice, setNotice] = useState('')
   const [checking, setChecking] = useState(false)
+  const [exporting, setExporting] = useState(false)
+  const exportSummary = async (): Promise<void> => {
+    setExporting(true)
+    setNotice('')
+    try {
+      const saved = await window.wpt.exportBinderComments(plan.pages)
+      if (saved) setNotice(`Exported ${saved.count} comment${saved.count === 1 ? '' : 's'} to ${saved.output.split(/[\\/]/).pop()}.`)
+    } catch (error) {
+      setNotice(commentsErrorText(error))
+    } finally { setExporting(false) }
+  }
   const { state, more, reload, confirm } = useBinderComments(plan, open, kind)
   const bodyId = useId()
   const list = useRef<HTMLDivElement>(null)
@@ -96,6 +107,9 @@ export function CommentsPanel({ session, plan, currentId, activeId, onReveal, on
       </button>
       {open && !unavailable && <button type="button" className="comments-reload" onClick={reload}
         aria-label="Reload PDF comments">Reload</button>}
+      {open && !unavailable && <button type="button" className="comments-export" onClick={() => { void exportSummary() }}
+        disabled={exporting} aria-label="Export a comment summary as a CSV file"
+        title="Save every listed comment, with its page, author and replies, as a CSV file">Export…</button>}
       {onAddNote && <button type="button" className="comments-add-note" onClick={onAddNote}
         disabled={!notePage?.available}
         aria-label="Add a sticky note to a copy of the current page"

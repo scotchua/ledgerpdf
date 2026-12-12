@@ -5,6 +5,7 @@ import {
   displayCommentText, parseSourceCommentsWire, turnQuad, turnRect, validBinderComment,
   type CommentPlanPage
 } from '../src/shared/source-comments'
+import { COMMENT_SUMMARY_MAX_ROWS, commentSummaryCsv, safeCell } from '../src/shared/comment-summary'
 
 const SHA = 'a'.repeat(64)
 const hex = (n: number): string => n.toString(16).padStart(64, '0')
@@ -226,6 +227,25 @@ async function main(): Promise<void> {
     replyWire(Array.from({ length: 21 }, (_, n) => ({ ...reply, id: hex(50 + n) })))
   ]) assert.throws(() => parseSourceCommentsWire(bad, SHA, requested), /invalid source comments response/)
   console.log('PASS source comments model: rotation, repeated pages, reading order, cursors, stale refusal, redaction, bounds, replies')
+
+  // ---- comment summary CSV: formula cells neutralized, quoting, replies folded, BOM, row cap
+  for (const [raw, want] of [['=SUM(A1)', "'=SUM(A1)"], ['+1', "'+1"], ['-2', "'-2"], ['@x', "'@x"],
+    ['plain', 'plain'], ['a,b', '"a,b"'], ['say "hi"', '"say ""hi"""'], ['line\nbreak', '"line\nbreak"'],
+    ['bell\u0007', 'bell'], ['\u0007=hidden', "'=hidden"]] as const)
+    assert.equal(safeCell(raw), want, raw)
+  const base = { id: hex(1), sourceCommentId: hex(2), ordinal: 1, pageId: 'pg_1', binderPage: 3, sourcePage: 2,
+    rect: [0, 0, 1, 1] as [number, number, number, number] }
+  const csv = commentSummaryCsv([
+    { ...base, kind: 'Text', author: 'Pat', contents: '=HYPERLINK("x")',
+      replies: [{ id: hex(3), sourceReplyId: hex(4), author: 'Quinn', contents: 'ok', depth: 1, replyTo: hex(2) }] },
+    { ...base, kind: 'StrikeOut', contents: 'Strike this' }
+  ], () => 'source.pdf')
+  assert(csv.startsWith('﻿Binder page,Source,Source page,Type,Author,Comment,Replies\r\n'))
+  assert(csv.includes('3,source.pdf,2,Note,Pat,"\'=HYPERLINK(""x"")",Quinn: ok\r\n'), csv)
+  assert(csv.includes('3,source.pdf,2,Strikethrough,,Strike this,\r\n'), csv)
+  assert.throws(() => commentSummaryCsv(Array.from({ length: COMMENT_SUMMARY_MAX_ROWS + 1 },
+    () => ({ ...base, kind: 'Text' as const })), () => ''), /more than/)
+  console.log('PASS comment summary CSV: formula guard, quoting, replies, byte-order mark, row cap')
 }
 
 main().catch((error) => { console.error(error); process.exit(1) })
