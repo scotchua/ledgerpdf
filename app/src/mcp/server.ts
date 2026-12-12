@@ -6369,8 +6369,24 @@ registerTool(
   },
   async ({ output }) => {
     try {
-      const target = resolveAllowedPath(output, { mustExist: false, purpose: 'writing a comment summary' })
+      const turn = session
+      const destination = (): string => {
+        try {
+          return resolveAllowedPath(output, { mustExist: false, purpose: 'writing a comment summary' })
+        } catch {
+          throw new Error('refused: choose a destination in an approved folder')
+        }
+      }
+      const target = destination()
       if (!/\.csv$/i.test(target) || isEditCopyStagePath(target)) return fail('Choose a new .csv destination.')
+      const inputs = new Map<string, string>()
+      const authorizePath = (candidate: string): string => {
+        const file = resolveAllowedPath(candidate, { mustExist: true, purpose: 'reading comments' })
+        if (inputs.has(candidate) && inputs.get(candidate) !== file)
+          throw new Error('refused: the comment source changed during export')
+        if (!inputs.has(candidate)) inputs.set(candidate, file)
+        return file
+      }
       const sources = new Map(session.sources.map((source) => [source.id, source]))
       const pages: CommentPlanPage[] = []
       const names = new Map<string, string>()
@@ -6387,8 +6403,7 @@ registerTool(
       for (let hop = 0; hop < 1000; hop += 1) {
         const listing = await listBinderComments(
           { pages, limit: COMMENTS_MAX_LIMIT, ...(cursor ? { cursor } : {}) },
-          { authorizePath: (candidate) => resolveAllowedPath(candidate, { mustExist: true, purpose: 'reading comments' }),
-            runEngine })
+          { authorizePath, runEngine })
         rows.push(...listing.comments)
         if (rows.length > COMMENT_SUMMARY_MAX_ROWS) return fail(`More than ${COMMENT_SUMMARY_MAX_ROWS} comments; too many to export.`)
         cursor = listing.nextCursor
@@ -6396,6 +6411,12 @@ registerTool(
       }
       if (cursor) return fail('The comment listing did not finish; try again.')
       const csv = commentSummaryCsv(rows, (row) => names.get(row.pageId) ?? '')
+      // Reading many pages can outlive a desktop edit or a folder approval.
+      // Check the owner first so no further await separates grant checks and creation.
+      if (!(await liveTurnStillCurrent()) || session !== turn)
+        return fail('The live binder changed during comment export. Run the report again.')
+      for (const candidate of inputs.keys()) authorizePath(candidate)
+      if (destination() !== target) return fail('The comment export destination changed. Choose a new file.')
       // 'wx' refuses an existing file, including one created since the path was checked.
       await writeFile(target, csv, { encoding: 'utf8', flag: 'wx' })
       return text(JSON.stringify({ count: rows.length, output: target }))
