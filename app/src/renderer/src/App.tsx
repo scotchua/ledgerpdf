@@ -2431,7 +2431,7 @@ export default function App(): React.JSX.Element {
    * clean close, so its presence at open time means the app did not close
    * cleanly. This is the invisible scratch file, not a second document.
    */
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!binderPath || !dirty) return
     const timer = window.setTimeout(() => {
       void window.wpt.autosaveBinder(binderPath, session).catch(() => {
@@ -2524,7 +2524,9 @@ export default function App(): React.JSX.Element {
         if (!res.ok) return
         // Only now is the file on disk the thing on screen.
         lastSaved.current = JSON.stringify(session)
-        setBinderPath(out)
+        // Cancel any pending old-path autosave timer before discarding the
+        // old recovery file. Main serializes writes that already started.
+        flushSync(() => setBinderPath(out))
         if (binderPath && binderPath !== out) {
           if (binderPath === workingSourceOwner.current) {
             await window.wpt.discardBinderAutosave(binderPath).catch(() => {
