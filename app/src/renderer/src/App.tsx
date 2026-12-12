@@ -544,6 +544,9 @@ export default function App(): React.JSX.Element {
   const lastSaved = useRef(JSON.stringify(newSession()))
   const saving = useRef(false)
   const opening = useRef(false)
+  // Save As changes the destination. Pages and Undo still read the original
+  // binder's working PDF until the whole document is replaced.
+  const workingSourceOwner = useRef<string | null>(null)
 
   useEffect(() => {
     try { window.localStorage.setItem(REPAGINATION_TEMPLATES_KEY, JSON.stringify(repaginationTemplates)) }
@@ -2503,20 +2506,39 @@ export default function App(): React.JSX.Element {
       try {
         let out = forceDialog ? null : binderPath
         if (!out) {
-          out = await window.wpt.chooseBinderOutput(`${binderStem}.pdf`)
+          const revision = liveRevision.current
+          const documentId = liveDocumentId.current
+          const stem = binderPath ? baseName(binderPath).replace(/\.pdf$/i, '') : binderStem
+          out = await window.wpt.chooseBinderOutput(binderPath ? `${stem} (editable copy).pdf` : `${stem}.pdf`)
           if (!out) return
+          if (revision !== liveRevision.current || documentId !== liveDocumentId.current ||
+              session !== liveRefs.current.session || binderPath !== liveRefs.current.binderPath ||
+              pageCounts !== pageCountsRef.current || includeTapeVariance !== includeTapeVarianceRef.current) {
+            return setStatus('The binder changed while choosing a destination. Review it and save again.')
+          }
+          if (out === workingSourceOwner.current && out !== binderPath) {
+            return setStatus('This file is still the source of the active binder. Choose a different name.')
+          }
         }
         const res = await writeBinder(session, out)
         if (!res.ok) return
         // Only now is the file on disk the thing on screen.
         lastSaved.current = JSON.stringify(session)
-        if (binderPath && binderPath !== out) await window.wpt.releaseBinder(binderPath)
         setBinderPath(out)
+        if (binderPath && binderPath !== out) {
+          if (binderPath === workingSourceOwner.current) {
+            await window.wpt.discardBinderAutosave(binderPath).catch(() => {
+              setStatus(`Saved ${baseName(out)}. The previous binder’s recovery file could not be removed.`)
+            })
+          } else {
+            await window.wpt.releaseBinder(binderPath)
+          }
+        }
       } finally {
         saving.current = false
       }
     },
-    [session, pages.length, binderPath, binderStem, writeBinder]
+    [session, pages.length, binderPath, binderStem, writeBinder, pageCounts, includeTapeVariance]
   )
 
   /**
@@ -2605,6 +2627,7 @@ export default function App(): React.JSX.Element {
       past.current = []
       future.current = []
       lastSaved.current = clean ? JSON.stringify(next) : `${JSON.stringify(next)} `
+      workingSourceOwner.current = path
       setSession(next)
       setArmed(null)
       setLocateChoices(null)
@@ -2707,11 +2730,15 @@ export default function App(): React.JSX.Element {
     if (!unchanged()) return setStatus(changedMessage)
 
     const previousBinder = binderPath
+    const sourceOwner = workingSourceOwner.current
     const releasePrevious = async (next: string | null): Promise<void> => {
       if (previousBinder && previousBinder !== next) await window.wpt.releaseBinder(previousBinder)
+      if (sourceOwner && sourceOwner !== previousBinder && sourceOwner !== next) {
+        await window.wpt.releaseBinder(sourceOwner)
+      }
     }
     const releaseFailedNext = async (next: string): Promise<void> => {
-      if (previousBinder !== next) await window.wpt.releaseBinderPreservingAutosave(next)
+      if (previousBinder !== next && sourceOwner !== next) await window.wpt.releaseBinderPreservingAutosave(next)
     }
 
     const cancelChanged = async (next: string | null) => {
@@ -4205,15 +4232,10 @@ export default function App(): React.JSX.Element {
         <button onClick={() => void openBinder()} title={`Open a binder  ${MOD}O`}>
           Open
         </button>
-        {/* One Save in the row. The send-out copy used to sit beside it as a
-            second button, and both starting with "Save" made them read as two
-            flavours of one action when they are two destinations — the second
-            produces a file with the marks printed on permanently and the
-            editable session removed. It is on the caret now: clicking Save
-            still saves, because that happens once a minute and should cost
-            nothing, and the other destination happens once an engagement. */}
+        {/* Save updates this binder. The menu separates editable and permanent copies. */}
         <SaveMenu
           onSave={() => void saveBinder(false)}
+          onSaveAs={() => void saveBinder(true)}
           onSendOut={() => void saveCopyToSendOut()}
           disabled={busy || !pages.length}
           saveHint={`Save this binder  ${MOD}S    (${MOD}⇧S to save it under a new name)`}

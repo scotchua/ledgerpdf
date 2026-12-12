@@ -328,6 +328,33 @@ const openWorkingCopies = new Map<string, string>()
 /** binder path -> the cross-process lease held for as long as it is open. */
 const binderLocks = new Map<string, BinderLease>()
 
+// Only an editable Save to the exact leased path can reuse its lease.
+// A different name for that file would acquire an independent lock.
+async function assertBinderDestination(output: string, editable: boolean): Promise<void> {
+  const protectedPaths = new Set(openWorkingCopies.values())
+  for (const file of new Set([...binderLocks.keys(), ...openWorkingCopies.keys()])) {
+    if (editable && file === output && binderLocks.has(file)) continue
+    protectedPaths.add(file)
+  }
+  if (!protectedPaths.size) return
+  const collision = new Error('This file belongs to an open binder. Choose a different name.')
+  if (protectedPaths.has(output)) throw collision
+  const identity = async (file: string) => {
+    try { return await stat(file, { bigint: true }) }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+      throw new Error('Could not verify the destination. Choose a new file name.')
+    }
+  }
+  const target = await identity(output)
+  if (!target) return
+  for (const file of protectedPaths) {
+    const active = await identity(file)
+    if (!active) continue
+    if (target.dev === active.dev && target.ino === active.ino) throw collision
+  }
+}
+
 async function claimBinder(binder: string): Promise<{ lease: BinderLease; acquired: boolean }> {
   const absolute = path.resolve(binder)
   const existing = binderLocks.get(absolute)
@@ -1077,8 +1104,17 @@ function registerIpc(): void {
     authorizeSource: (candidate) => assertAllowed(allowedInputs, candidate, 'source file')
   })
 
+  let testSaveIndex = 0
   ipcMain.handle('dialog:saveBinderAs', async (_e, suggested: unknown) => {
     assertTrustedIpc(_e)
+    if (isDev && backgroundTest && process.env.WPT_DEV_BINDER_SAVE_SEQUENCE) {
+      const choices: unknown = JSON.parse(process.env.WPT_DEV_BINDER_SAVE_SEQUENCE)
+      const next = Array.isArray(choices) ? choices[testSaveIndex++] : null
+      if (typeof next !== 'string' || !next) return null
+      const target = path.resolve(next)
+      allowedOutputs.add(target)
+      return target
+    }
     if (isDev && backgroundTest && process.env.WPT_DEV_BOOKMARK_INDEX_SAVE) {
       const scripted = path.resolve(process.env.WPT_DEV_BOOKMARK_INDEX_SAVE)
       const delay = Number(process.env.WPT_DEV_BOOKMARK_INDEX_SAVE_DELAY_MS)
@@ -1115,13 +1151,18 @@ function registerIpc(): void {
     // Sources must all be user-authorized inputs.
     const sources = (s.sources ?? {}) as Record<string, unknown>
     for (const v of Object.values(sources)) assertAllowed(allowedInputs, v, 'source file')
+    // The engine interprets any nonempty string as true, even "false".
+    if (s.flatten !== undefined && typeof s.flatten !== 'boolean') {
+      return { ok: false, error: 'Invalid flatten setting.' }
+    }
+    const retain = s.session != null && !s.flatten
     let claimed: { lease: BinderLease; acquired: boolean }
     try {
+      await assertBinderDestination(output, retain)
       claimed = await claimBinder(output)
     } catch (error) {
       return { ok: false, error: String((error as Error).message) }
     }
-    const retain = s.session !== undefined && s.flatten !== true
     let result: Awaited<ReturnType<typeof runEngine>>
     let succeeded = false
     try {
@@ -1135,7 +1176,7 @@ function registerIpc(): void {
     // A binder you just saved is one you will want back. A flattened copy is
     // not — it cannot be reopened for editing, so offering it later would be
     // offering a dead end.
-    if (result.ok && s.session !== undefined && s.flatten !== true) {
+    if (result.ok && retain) {
       void rememberBinder(app.getPath('userData'), output).catch(() => {})
     }
     return result
