@@ -47,6 +47,10 @@ tapes that show their addends, and link a figure to the page that supports it.
   text, markings, forms and scans may be refused; OCR results can help locate a
   page but cannot substantiate a linked tape line, and OCR correctness is never
   guaranteed. A tape with a recorded comparison keeps its original entries.
+- **Save As.** Open the arrow beside Save and choose **Save As…** (Shift+Command+S
+  on Mac or Ctrl+Shift+S on Windows). Choose a new name to keep the binder
+  editable. Further saves update the new copy. For a permanent copy without
+  the editable session, choose **Save a copy to send out…** instead.
 - **Edit a copy.** Choose a saved PDF, select a printed text run or a single
   image by its position, and preview the change before saving a new PDF.
   Eligible regular, bold, italic and bold italic embedded text can be replaced with the corresponding bundled Bitstream Vera Sans face.
