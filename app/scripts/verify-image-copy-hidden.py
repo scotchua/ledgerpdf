@@ -238,6 +238,42 @@ def check_restore(page, source, restored):
     panel.get_by_role('button', name='Done').click()
 
 
+def check_continue_image(root, binder, source, png):
+    later, output = root / 'later.pdf', root / 'later-edited.pdf'
+    subprocess.run([str(ENGINE_PY), '-c', '''
+import sys, pikepdf
+with pikepdf.open(sys.argv[1]) as pdf:
+    pdf.pages.reverse()
+    pdf.save(sys.argv[2])
+''', str(source), str(later)], check=True)
+    original = digest(later)
+    with hidden_electron(APP, binder, root / 'profile-later', {
+        'WPT_DEV_EDIT_COPY_SOURCE': str(later), 'WPT_DEV_IMAGE_COPY_PNG': str(png),
+        'WPT_DEV_IMAGE_COPY_SAVE': str(output)
+    }) as page:
+        page.locator('.edit-copy-trigger').click()
+        panel = page.locator('.edit-copy-workspace')
+        panel.get_by_role('button', name='Choose a PDF…').click()
+        panel.get_by_role('button', name='Next page').click()
+        panel.get_by_role('button', name='Image', exact=True).click()
+        uses = panel.locator('.edit-copy-image-target-list button')
+        uses.nth(2).wait_for(timeout=30000)
+        choose_second(page, panel)
+        panel.get_by_role('button', name='Choose replacement PNG…').click()
+        panel.get_by_role('button', name='Preview image replacement').click()
+        panel.get_by_role('button', name='Save image edited copy…').click()
+        panel.get_by_role('button', name='Continue editing this copy').press('Enter')
+        panel.get_by_label('Edit copy page number').wait_for(timeout=30000)
+        assert panel.get_by_label('Edit copy page number').input_value() == '2'
+        uses.nth(2).wait_for(timeout=30000)
+        assert output.name in panel.locator('.edit-copy-source').inner_text()
+        assert not panel.locator('.edit-copy-image-target-list button[aria-pressed=true]').count()
+        assert not panel.get_by_role('button', name='Preview image replacement').count()
+        assert uses.first.evaluate('el => el === document.activeElement')
+        assert digest(later) == original and digest(output) != original
+        print('PASS continue image edit on saved page 2 with fresh image targets', flush=True)
+
+
 def main():
     with hidden_test_directory('wpt-image-copy-') as root:
         binder, source, png = fixtures(root)
@@ -249,6 +285,7 @@ def main():
                 check_refusals(page, png, root / 'destination-exists.pdf')
             print('PASS image copy refusal messages')
             return
+        check_continue_image(root, binder, source, png)
         with hidden_electron(APP, binder, root / 'profile-desktop', {
             'WPT_DEV_EDIT_COPY_SOURCE': str(source), 'WPT_DEV_IMAGE_COPY_PNG': str(png),
             'WPT_DEV_IMAGE_COPY_SAVE': str(root / 'image-edited.pdf')

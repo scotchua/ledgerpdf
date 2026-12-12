@@ -1358,8 +1358,9 @@ Review any calculator evidence on the changed page before linking it again.
 Use **Redact a PDF copy** to mask a selected area in a separate image-only PDF.
 
 After a text or image edit is saved, **Continue editing this copy** (next to
-**Done**) starts a fresh selection from that exact saved PDF in the same window,
-with no file chooser. Main recorded the file's identity and SHA-256 at save time and
+**Done**) reopens the saved PDF on the page you just edited, without a file
+chooser. Keyboard focus moves to the first available text run or image on that
+page unless you already moved it elsewhere. Main recorded the file's identity and SHA-256 at save time and
 proves both again before opening it, then keeps every read, preview and save pinned
 to that digest. The window only holds opaque ids, never a path. A changed, missing,
 replaced or superseded copy is refused with a message and nothing is written. Each

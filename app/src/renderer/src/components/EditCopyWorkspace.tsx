@@ -114,7 +114,11 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
   const [continuing, setContinuing] = useState(false)
   const [originalFocusRequest, setOriginalFocusRequest] = useState(0)
   const [error, setError] = useState('')
-  const [saved, setSaved] = useState<{ output: string; outputSha256: string; continueId?: string; kind: 'edit' | 'image' | 'restore' } | null>(null)
+  const [saved, setSaved] = useState<({ output: string; outputSha256: string } & (
+    { kind: 'edit' | 'image'; pageIndex: number; continueId?: string } |
+    { kind: 'restore'; continueId?: never }
+  )) | null>(null)
+  const resumeFocus = useRef<string | null>(null)
 
   const selected = mode === 'text' ? targets?.targets.find((item) => item.id === targetId) ?? null : null
   const selectedImage = mode === 'image' ? imageTargets?.targets.find((item) => item.id === imageTargetId) ?? null : null
@@ -174,6 +178,18 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
   }, [originalFocusRequest, working, saved, source])
 
   useEffect(() => {
+    if (!source || resumeFocus.current !== source.sourceId || working) return
+    if (!validTargets && !validImageTargets && !error) return
+    resumeFocus.current = null
+    // Respect any keyboard navigation that happened while the page loaded.
+    if (document.activeElement !== dialog.current && document.activeElement !== document.body) return
+    const first = dialog.current?.querySelector<HTMLButtonElement>(mode === 'text'
+      ? '.edit-copy-target-list button' : '.edit-copy-image-target-list button')
+    const control = first ?? chooseButton.current
+    control?.focus()
+  }, [source, working, validTargets, validImageTargets, mode, error])
+
+  useEffect(() => {
     if (!source) return
     const run = ++generation.current
     setLoading(true)
@@ -220,9 +236,8 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
   closeRef.current = close
 
   /**
-   * Make `next` the one loaded PDF. The load effect then reads fresh targets; nothing carries over.
-   * Only a verified original or a continued saved copy pins a revision, and only a verified
-   * original sets `from` (its source identity) or a start page. A saved copy has neither.
+   * Read fresh targets on the chosen page. Only a verified original carries binder identity.
+   * A continued copy starts on the edited page with its own pinned revision.
    */
   const startSource = (next: Source, startIndex: number, sha256: string | null, from: Origin | null): void => {
     expectedSha.current = sha256
@@ -276,8 +291,8 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
       const next = await window.wpt.editCopyContinue(source.sourceId, current.continueId)
       if (run !== generation.current) return
       if (next.sha256 !== current.outputSha256) throw new Error('The saved copy changed. Choose the PDF again to edit it.')
-      // The saved copy is its own source: no original identity, page 1, pinned to the saved digest.
-      startSource({ sourceId: next.sourceId, name: next.name }, 0, next.sha256, null)
+      resumeFocus.current = next.sourceId
+      startSource({ sourceId: next.sourceId, name: next.name }, current.pageIndex, next.sha256, null)
     } catch (reason) {
       if (run === generation.current) {
         setError(errorText(reason))
@@ -573,7 +588,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     try {
       const result = await window.wpt.editCopySave(source.sourceId, request, previewId)
       if (run !== generation.current) return
-      if (result) setSaved({ ...result, kind: 'edit' })
+      if (result) setSaved({ ...result, kind: 'edit', pageIndex: request.pageIndex })
     } catch (reason) {
       if (run === generation.current) setError(errorText(reason))
     } finally {
@@ -591,7 +606,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     setError('')
     try {
       const result = await window.wpt.imageCopySave(source.sourceId, request, imagePreview.previewId)
-      if (run === generation.current && result) setSaved({ ...result, kind: 'image' })
+      if (run === generation.current && result) setSaved({ ...result, kind: 'image', pageIndex: request.pageIndex })
     } catch (reason) {
       if (run === generation.current) setError(errorText(reason))
     } finally {
@@ -646,7 +661,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
           <h3>{saved.kind === 'restore' ? 'Original restored as a new copy' :
             saved.kind === 'image' ? 'Image edited copy saved' : 'Edited copy saved'}</h3>
           <p>{saved.output}</p>
-          {saved.continueId && <p>Continue to make another correction in this saved copy. The first PDF and this copy stay as they are; the next save is another new file.</p>}
+          {saved.continueId && <p>Continue on page {saved.pageIndex + 1} of this saved copy. Your next edit saves to a new file.</p>}
           {continuing && <p>Opening the saved copy…</p>}
           <div className="edit-copy-saved-actions">
             {saved.continueId && <button ref={continueButton} type="button" className="edit-copy-primary"
