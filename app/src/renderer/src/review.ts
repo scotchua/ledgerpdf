@@ -13,6 +13,7 @@ import {
   resolvedConnectorPeers,
   coverIsStale,
   revertibleRunItems,
+  reversedEntryIds,
   statusCounts,
   statusDefs,
   statusOf,
@@ -293,6 +294,7 @@ export function connectorIssues(session: Session): ConnectorIssue[] {
 
 export function reviewRuns(session: Session): ReviewRun[] {
   const journal = session.journal ?? []
+  const spent = reversedEntryIds(session)
   const runOrder: string[] = []
   const seen = new Set<string>()
   const notice = (run?: string): void => {
@@ -335,9 +337,11 @@ export function reviewRuns(session: Session): ReviewRun[] {
         entries,
         pageIds: session.pages.filter((page) => pages.has(page.id)).map((page) => page.id),
         // A page move or rotation with a recorded inverse counts as undoable;
-        // revert still declines a reorder a person has since overtaken.
+        // revert still declines a reorder a person has since overtaken. An
+        // inverse an earlier revert already applied no longer counts.
         remainingItems: run === 'you' ? 0
-          : revertibleRunItems(session, run) + entries.filter((entry) => entry.structural && entry.undo).length,
+          : revertibleRunItems(session, run) +
+            entries.filter((entry) => entry.structural && entry.undo && !spent.has(entry.id)).length,
         structural: entries.filter((entry) => entry.structural && !entry.undo),
         ...(entries[0]?.at ? { firstAt: entries[0].at } : {}),
         ...(entries.at(-1)?.at ? { lastAt: entries.at(-1)!.at } : {})

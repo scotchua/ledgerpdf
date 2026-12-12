@@ -25,6 +25,7 @@ import { TapeLayer } from './TapeLayer'
 import { ShapeLayer } from './ShapeLayer'
 import { LinkLayer } from './LinkLayer'
 import { ReadingRuler } from './ReadingRuler'
+import { pickSpreadPage } from '../spread-current'
 
 /**
  * The binder, as one continuously scrolling column of pages.
@@ -365,9 +366,22 @@ export function PageView({
       if (tops[i] <= probe) idx = i
       else break
     }
+    // A spread row's two pages share one top; choose by how much of each is
+    // visible across the viewport, so horizontal scrolling counts too.
+    if (across === 2 && idx > 0 && tops[idx - 1] === tops[idx]) {
+      const view = el.getBoundingClientRect()
+      const width = (i: number): number => {
+        const slot = el.querySelector<HTMLElement>(`.page-slot[data-page-id="${CSS.escape(pages[i]?.id ?? '')}"]`)
+        if (!slot) return 0
+        const r = slot.getBoundingClientRect()
+        return Math.max(0, Math.min(r.right, view.right) - Math.max(r.left, view.left))
+      }
+      const current = page?.id === pages[idx - 1]?.id ? 'left' : page?.id === pages[idx]?.id ? 'right' : null
+      if (pickSpreadPage([width(idx - 1), width(idx)], current) === 'left') idx -= 1
+    }
     const id = pages[idx]?.id
     if (id && id !== page?.id) onCurrentPage(id)
-  }, [tops, pages, page?.id, onCurrentPage])
+  }, [tops, pages, page?.id, onCurrentPage, across])
 
   /** Bring a page into view when NAVIGATION changed it, not scrolling. */
   // Depends on `tops`, not on pageIndex alone. The geometry is recomputed

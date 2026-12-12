@@ -43,8 +43,10 @@ export function CommentsPanel({ session, plan, currentId, activeId, onReveal, on
     setExporting(true)
     setNotice('')
     try {
-      const saved = await window.wpt.exportBinderComments(plan.pages)
-      if (saved) setNotice(`Exported ${saved.count} comment${saved.count === 1 ? '' : 's'} to ${saved.output.split(/[\\/]/).pop()}.`)
+      // The export covers what the filter shows, and the notice says so.
+      const saved = await window.wpt.exportBinderComments(plan.pages, kind || undefined)
+      const scope = kind ? ` (${({ Text: 'notes', Highlight: 'highlights', Underline: 'underlines', StrikeOut: 'strikethroughs' })[kind]} only)` : ''
+      if (saved) setNotice(`Exported ${saved.count} comment${saved.count === 1 ? '' : 's'}${scope} to ${saved.output.split(/[\\/]/).pop()}.`)
     } catch (error) {
       setNotice(commentsErrorText(error))
     } finally { setExporting(false) }
@@ -96,7 +98,7 @@ export function CommentsPanel({ session, plan, currentId, activeId, onReveal, on
     unavailable ? 'No page has a verified PDF source to read comments from.' :
     state.error ? state.error :
     state.loading && !rows.length ? 'Reading comments…' :
-    !rows.length ? 'No visible PDF notes or highlights.' :
+    !rows.length ? 'No visible PDF comments.' :
     `${rows.length} comment${rows.length === 1 ? '' : 's'}${state.nextCursor ? ' so far' : ''}.`
 
   return <section className="panel comments-panel" aria-label="PDF comments">
@@ -108,8 +110,8 @@ export function CommentsPanel({ session, plan, currentId, activeId, onReveal, on
       {open && !unavailable && <button type="button" className="comments-reload" onClick={reload}
         aria-label="Reload PDF comments">Reload</button>}
       {open && !unavailable && <button type="button" className="comments-export" onClick={() => { void exportSummary() }}
-        disabled={exporting} aria-label="Export a comment summary as a CSV file"
-        title="Save every listed comment, with its page, author and replies, as a CSV file">Export…</button>}
+        disabled={exporting} aria-label={kind ? `Export the ${KIND_NAME[kind].toLowerCase()} comments as a CSV file` : 'Export all comments as a CSV file'}
+        title="Save the comments the filter shows, with their page, author and replies, as a CSV file">Export…</button>}
       {onAddNote && <button type="button" className="comments-add-note" onClick={onAddNote}
         disabled={!notePage?.available}
         aria-label="Add a sticky note to a copy of the current page"
@@ -135,9 +137,11 @@ export function CommentsPanel({ session, plan, currentId, activeId, onReveal, on
       }}>
       <label className="comments-filter">Show
         <select aria-label="Comment kind" value={kind} onChange={(event) => setKind(event.target.value as CommentKind | '')}>
-          <option value="">Notes and highlights</option>
+          <option value="">All comments</option>
           <option value="Text">Notes</option>
           <option value="Highlight">Highlights</option>
+          <option value="Underline">Underlines</option>
+          <option value="StrikeOut">Strikethroughs</option>
         </select>
       </label>
       <div className="comments-status" role="status" aria-live="polite">

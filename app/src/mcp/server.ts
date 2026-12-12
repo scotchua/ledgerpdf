@@ -4634,7 +4634,7 @@ registerTool(
   {
     title: 'Undo an agent run',
     description:
-      "Remove everything an agent run added — its marks, tapes, shapes and bookmarks. Deliberately does NOT roll the binder back to a snapshot, so anything a person did alongside the agent is untouched. Page order, rotation and deletions are NOT undone; the result says exactly which ones survived.",
+      "Remove everything an agent run added (its marks, tapes, shapes, links and bookmarks) and reverse its page moves and rotations where that is safe. Deliberately does NOT roll the binder back to a snapshot, so a person's own work alongside the agent stays. A rotation is reversed by the opposite turn on pages still in the binder. A page reorder is reversed only while the page order is still exactly what the run left; a person's later reorder wins. Deleted pages are NOT restored. Each reversal is applied once: reverting the same run again changes no page order or rotation. The result says what was reversed and what could not be undone.",
     inputSchema: { run: z.string().describe('Run id, from binder_history') }
   },
   async ({ run }) => {

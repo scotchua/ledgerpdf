@@ -937,23 +937,28 @@ function registerIpc(): void {
   // Comment summary: re-reads every listed comment through the same gate, then saves a CSV.
   ipcMain.handle('binder:commentsExport', async (event, request: unknown) => {
     assertTrustedIpc(event)
+    // Every refusal starts with "refused: " and names no path, so the panel can show it as is.
     const pages = (typeof request === 'object' && request ? (request as { pages?: unknown }).pages : undefined)
-    if (!Array.isArray(pages) || pages.length === 0) throw new Error('Open a binder with PDF pages first.')
+    if (!Array.isArray(pages) || pages.length === 0) throw new Error('refused: Open a binder with PDF pages first.')
+    // The export covers exactly what the panel's kind filter shows; no kind means every listed comment.
+    const kind = (request as { kind?: unknown }).kind
+    if (kind !== undefined && kind !== 'Text' && kind !== 'Highlight' && kind !== 'Underline' && kind !== 'StrikeOut')
+      throw new Error('refused: Unknown comment type.')
     const rows: BinderComment[] = []
     let cursor: string | undefined
     for (let hop = 0; hop < 1000; hop += 1) {
       const result = await listBinderComments(
-        { pages, limit: COMMENTS_MAX_LIMIT, ...(cursor ? { cursor } : {}) },
+        { pages, limit: COMMENTS_MAX_LIMIT, ...(kind ? { kind } : {}), ...(cursor ? { cursor } : {}) },
         { authorizePath: openedSearchSource, runEngine })
         .catch((error: unknown) => { throw new Error(safeCommentsError(error)) })
       rows.push(...result.comments)
       if (rows.length > COMMENT_SUMMARY_MAX_ROWS)
-        throw new Error(`The binder lists more than ${COMMENT_SUMMARY_MAX_ROWS} comments; too many to export.`)
+        throw new Error(`refused: More than ${COMMENT_SUMMARY_MAX_ROWS} comments are listed; too many to export.`)
       cursor = result.nextCursor
       if (!cursor) break
     }
-    if (cursor) throw new Error('The comment listing did not finish. Try again.')
-    if (rows.length === 0) throw new Error('The binder has no listed comments to export.')
+    if (cursor) throw new Error('refused: The comment listing did not finish. Try again.')
+    if (rows.length === 0) throw new Error('refused: No listed comments to export.')
     const names = new Map<string, string>()
     for (const page of pages as Array<{ pageId?: unknown; path?: unknown }>)
       if (typeof page.pageId === 'string' && typeof page.path === 'string') names.set(page.pageId, path.basename(page.path))
@@ -971,8 +976,15 @@ function registerIpc(): void {
       if (chosen.canceled || !chosen.filePath) return null
       file = path.resolve(chosen.filePath)
     }
-    if (path.extname(file).toLowerCase() !== '.csv') throw new Error('Choose a .csv file name.')
-    await writeFile(file, csv, 'utf8')
+    if (path.extname(file).toLowerCase() !== '.csv') throw new Error('refused: Choose a file name ending in .csv.')
+    // Exclusive create: a file at that name, even one made after the save dialog closed, is never replaced.
+    try {
+      await writeFile(file, csv, { encoding: 'utf8', flag: 'wx' })
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST')
+        throw new Error('refused: That file already exists. Choose a new file name; existing files are never replaced.')
+      throw new Error('refused: The comment summary could not be saved there.')
+    }
     return { output: file, count: rows.length }
   })
 

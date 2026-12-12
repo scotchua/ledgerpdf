@@ -121,6 +121,7 @@ import {
 } from '../src/renderer/src/review'
 import { evidenceLocation, handoffItems, handoffSchema, resolveHandoffItem } from '../src/renderer/src/handoff'
 import { filingSections, recordReviewerFiling } from '../src/renderer/src/review-filing'
+import { pickSpreadPage } from '../src/renderer/src/spread-current'
 import {
   markSizePreferenceKey,
   preferredMarkSize
@@ -608,6 +609,35 @@ async function main(): Promise<number> {
           kept.reversed === 1 && kept.structural.some((e) => e.action === 'move_pages'),
           `reversed ${kept.reversed}, left ${kept.structural.map((e) => e.action).join()}`
         )
+        // An inverse is spent once applied: a second revert, before or after a
+        // save and reopen, must not turn the page again or replay the reorder.
+        const turn = (x: Session): number => (((x.pages.find((p) => p.id === ids[0])!.rotate ?? 0) % 360) + 360) % 360
+        const again = revertRun(back.session, begun.run)
+        const reopened = parseSession(JSON.parse(JSON.stringify(toSaved(back.session))))
+        const reopenedAgain = 'session' in reopened ? revertRun(reopened.session, begun.run) : null
+        check(
+          'reverting the same run again reverses nothing twice, also after reopen',
+          again.reversed === 0 && turn(again.session) === turn(back.session) &&
+            again.session.pages.map((p) => p.id).join() === ids.join() &&
+            !!reopenedAgain && reopenedAgain.reversed === 0 && turn(reopenedAgain.session) === turn(back.session),
+          `again ${again.reversed} turn ${turn(again.session)} vs ${turn(back.session)}, ` +
+            `reopened ${reopenedAgain?.reversed} turn ${reopenedAgain ? turn(reopenedAgain.session) : 'n/a'}`
+        )
+        const left = (x: Session): number => reviewRuns(x).find((r) => r.run === begun.run)?.remainingItems ?? -1
+        check(
+          'the review count drops the inverses a revert already applied',
+          left(u) >= 2 && left(back.session) === 0,
+          `before ${left(u)}, after ${left(back.session)}`
+        )
+        // Mixed: the overtaken reorder stays eligible, the applied rotation is spent.
+        const mixedAgain = revertRun(kept.session, begun.run)
+        check(
+          'after a partial revert only the skipped change remains eligible',
+          mixedAgain.reversed === 0 && turn(mixedAgain.session) === turn(kept.session) &&
+            mixedAgain.structural.some((e) => e.action === 'move_pages') &&
+            !mixedAgain.structural.some((e) => e.action === 'rotate_pages'),
+          `reversed ${mixedAgain.reversed}, left ${mixedAgain.structural.map((e) => e.action).join()}`
+        )
       }
     }
 
@@ -700,6 +730,17 @@ async function main(): Promise<number> {
       )
     }
   }
+
+  // --- two-page spread: the visible page of a row wins, not the last index
+  check('a zoomed-in spread with only the left page visible names the left page',
+    pickSpreadPage([800, 0], null) === 'left' && pickSpreadPage([800, 0], 'right') === 'left')
+  check('scrolling right until the right page fills the view names the right page',
+    pickSpreadPage([120, 680], 'left') === 'right')
+  check('scrolling back left names the left page again', pickSpreadPage([600, 200], 'right') === 'left')
+  check('a tie keeps the page already chosen',
+    pickSpreadPage([400, 400], 'right') === 'right' && pickSpreadPage([400, 400], 'left') === 'left' &&
+      pickSpreadPage([0, 0], null) === 'left')
+  check('bad widths count as nothing visible', pickSpreadPage([Number.NaN, 5], null) === 'right')
 
   // --- rotateVisual: turns extracted text coordinates into the binder's own
   // display space. A wrong quadrant here puts an agent's tick on the wrong

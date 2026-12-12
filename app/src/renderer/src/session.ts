@@ -200,6 +200,11 @@ export interface JournalEntry {
    * exactly what the change left; a rotation is reversed by the opposite turn.
    */
   undo?: StructuralUndo
+  /**
+   * On a `revert_run` entry: the ids of the structural entries it reversed.
+   * Those inverses are spent; reverting the run again must not apply them twice.
+   */
+  reversed?: string[]
   /** Present for a file-producing action whose exact bytes matter later. */
   artifact?: JournalArtifact
 }
@@ -1642,8 +1647,11 @@ export function revertRun(
   const removed = revertibleRunItems(session, run)
   const drop = <T extends Provenance>(xs: T[] | undefined): T[] | undefined =>
     xs ? xs.filter((x) => x.run !== run) : xs
-  const runStructural = (session.journal ?? []).filter((e) => e.run === run && e.structural)
+  // An inverse an earlier revert already applied stays in the record but is never applied again.
+  const spent = reversedEntryIds(session)
+  const runStructural = (session.journal ?? []).filter((e) => e.run === run && e.structural && !spent.has(e.id))
   const structural: JournalEntry[] = []
+  const reversedIds: string[] = []
   let reversed = 0
   let pagesNow = session
   for (const entry of [...runStructural].reverse()) {
@@ -1656,6 +1664,7 @@ export function revertRun(
       if (ids.length) {
         pagesNow = rotatePages(pagesNow, ids, -undo.degrees)
         reversed++
+        reversedIds.push(entry.id)
         continue
       }
     } else if (undo?.kind === 'order' && Array.isArray(undo.before) && Array.isArray(undo.after) &&
@@ -1666,6 +1675,7 @@ export function revertRun(
       if (unchanged && undo.before.length === current.length && undo.before.every((id) => byId.has(id))) {
         pagesNow = { ...pagesNow, pages: undo.before.map((id) => byId.get(id)!) }
         reversed++
+        reversedIds.push(entry.id)
         continue
       }
     }
@@ -1693,6 +1703,7 @@ export function revertRun(
         at: new Date().toISOString(),
         by: 'human',
         action: 'revert_run',
+        ...(reversedIds.length ? { reversed: reversedIds } : {}),
         what:
           `Reverted ${run}: removed ${removed} agent item(s)` +
           (reversed ? `; reversed ${reversed} page order or rotation change(s)` : '') +
@@ -1703,6 +1714,21 @@ export function revertRun(
     ]
   }
   return { session: next, removed, reversed, structural }
+}
+
+/**
+ * Structural entries whose inverse a `revert_run` already applied. Read from the
+ * journal, so it is saved with the binder and an app undo of the revert restores
+ * the inverse along with the journal. A saved binder is untrusted: only string
+ * ids on `revert_run` entries count.
+ */
+export function reversedEntryIds(session: Session): Set<string> {
+  const spent = new Set<string>()
+  for (const entry of session.journal ?? []) {
+    if (entry.action !== 'revert_run' || !Array.isArray(entry.reversed)) continue
+    for (const id of entry.reversed) if (typeof id === 'string') spent.add(id)
+  }
+  return spent
 }
 
 /**

@@ -97,8 +97,8 @@ const api = {
   /** Read-only native PDF comments of sources the person opened, one bounded page of rows. */
   listBinderComments: (request: BinderCommentsRequest): Promise<BinderCommentsResult> =>
     ipcRenderer.invoke('binder:comments', request),
-  exportBinderComments: (pages: BinderCommentsRequest['pages']): Promise<{ output: string; count: number } | null> =>
-    ipcRenderer.invoke('binder:commentsExport', { pages }),
+  exportBinderComments: (pages: BinderCommentsRequest['pages'], kind?: BinderCommentsRequest['kind']): Promise<{ output: string; count: number } | null> =>
+    ipcRenderer.invoke('binder:commentsExport', kind ? { pages, kind } : { pages }),
 
   /** An ordinary native sticky note in a separate copy of the page being viewed; main re-verifies the source. */
   nativeNoteOpen: (request: NativeNoteOpenRequest): Promise<NativeNoteSelection> =>
