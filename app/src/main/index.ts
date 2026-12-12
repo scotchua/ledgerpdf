@@ -1476,6 +1476,10 @@ function registerIpc(): void {
     if (isDev && asked) {
       return openBinderAt(asked)
     }
+    // Exercise the normal Open command without displaying a native picker.
+    if (!asked && isDev && backgroundTest && process.env.WPT_DEV_BINDER_PICK) {
+      return openBinderAt(path.resolve(process.env.WPT_DEV_BINDER_PICK))
+    }
     const res = await dialog.showOpenDialog({
       title: 'Open binder',
       defaultPath: configuredDocumentsDir(),

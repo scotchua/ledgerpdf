@@ -12,6 +12,7 @@ import re
 import runpy
 import shutil
 import subprocess
+import time
 
 from lib.hidden_cdp import hidden_electron, hidden_test_directory
 
@@ -220,10 +221,16 @@ def check_reopen(page):
 
 
 def check_live_memory(root, binder):
+    other = root / 'incoming.pdf'
+    shutil.copyfile(binder, other)
+    untouched = other.read_bytes()
+    incoming_memory = saved_session(other).get('calculatorMemoryCents')
+    assert incoming_memory != 1190
     destination = root / 'pending-recipient.pdf'
     client = ['node', 'scripts/lib/memory-live-client.mjs']
     profile = subprocess.check_output([*client, 'profile', str(root)], cwd=APP, text=True)
     live_env = {**json.loads(profile), 'WPT_LIVE_ENDPOINT': str(root / 'memory-endpoint.json'),
+                'WPT_DEV_BINDER_PICK': str(other),
                 'WPT_DEV_BOOKMARK_INDEX_SAVE': str(destination), 'WPT_DEV_BOOKMARK_INDEX_SAVE_DELAY_MS': '2000',
                 'WPT_DEV_LIVE': '1', 'WPT_NO_LIVE': '0', 'WPT_DEV_OPEN': str(root / 'synthetic-input.pdf')}
 
@@ -291,8 +298,29 @@ def check_live_memory(root, binder):
         assert binder.read_bytes() == prior
         print('PASS fresh confirmation after live edit, stale picker refused, new recipient saved', flush=True)
         save(page)
+        # The picker is done, but the engine is still opening the other PDF.
+        page.keyboard.press('ControlOrMeta+o')
+        incoming_lock = root / '.incoming.wpt-lock'
+        deadline = time.monotonic() + 5
+        while not incoming_lock.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert incoming_lock.exists()
+        assert memory({'action': 'add', 'amount': '1.00', 'expected': '10.90'})['decimal'] == '11.90'
+        status = page.locator('.statusbar > span').first
+        status.filter(has_text=re.compile('Open cancelled|Opened incoming')).wait_for(timeout=15000)
+        amount = memory({})
+        assert amount['cents'] == 1190, (status.inner_text(), amount)
+        assert 'Open cancelled' in status.inner_text()
+        assert not incoming_lock.exists() and not (root / '.incoming.wpt-working.pdf').exists()
+        assert other.read_bytes() == untouched
+        save(page)
+        page.keyboard.press('ControlOrMeta+o')
+        status.filter(has_text='Opened incoming.pdf').wait_for(timeout=15000)
+        assert memory({})['cents'] == incoming_memory
+        assert other.read_bytes() == untouched
+        print('PASS live change during Open, saved original and clean binder switch on retry', flush=True)
     saved = saved_session(binder)
-    assert saved['calculatorMemoryCents'] == 1090
+    assert saved['calculatorMemoryCents'] == 1190
     assert saved['tapes'] == before['tapes'] and saved['footingExceptions'] == before['footingExceptions']
 
 
