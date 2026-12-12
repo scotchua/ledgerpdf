@@ -379,7 +379,7 @@ def check_editable_copy(root, binder):
         assert working.exists(), 'Save As removed the PDF still backing the active pages'
         destination = page.get_by_role('button', name='Other save destinations')
         destination.press('ArrowDown')
-        page.wait_for_function("document.activeElement.classList.contains('sm-editable')")
+        page.locator('.sm-editable:focus').wait_for()
         page.keyboard.press('Enter')
         status = page.locator('.statusbar > span').first
         status.filter(has_text='belongs to an open binder').wait_for(timeout=15000)
@@ -403,9 +403,32 @@ def check_editable_copy(root, binder):
     assert not working.exists() and not (root / '.source-binder.wpt-lock').exists()
 
 
+def check_source_destinations(root):
+    source = root / 'synthetic-input.pdf'
+    alias = root / 'source-alias.pdf'
+    os.link(source, alias)
+    prior = source.read_bytes()
+    send = runpy.run_path(str(APP / 'scripts/verify-printable-index-hidden.py'))
+    env = {'WPT_DEV_OPEN': str(source),
+           'WPT_DEV_BINDER_SAVE_SEQUENCE': json.dumps([str(alias), str(source)])}
+    with hidden_electron(APP, None, root / 'profile-source-destinations', env) as page:
+        page.locator('.sm-caret:enabled').wait_for()
+        send['continue_to_save'](send['open_preflight'](page))
+        status = page.locator('.statusbar > span').first
+        status.filter(has_text=re.compile('Copy failed|Copy for sending saved')).wait_for(timeout=15000)
+        assert alias.samefile(source) and alias.read_bytes() == prior, status.inner_text()
+        assert 'belongs to an open binder' in status.inner_text()
+        page.keyboard.press('ControlOrMeta+Shift+s')
+        status.filter(has_text='Save failed').wait_for(timeout=15000)
+        assert 'belongs to an open binder' in status.inner_text()
+        assert source.read_bytes() == prior
+        print('PASS imported PDF and its hard link refused as save destinations', flush=True)
+
+
 def main():
     with hidden_test_directory('wpt-tape-memory-') as root:
         binder = fixture(root)
+        check_source_destinations(root)
         check_editable_copy(root, binder)
         other_binder = root / 'other-binder.pdf'
         shutil.copyfile(binder, other_binder)

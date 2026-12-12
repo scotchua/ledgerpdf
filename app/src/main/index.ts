@@ -330,8 +330,8 @@ const binderLocks = new Map<string, BinderLease>()
 
 // Only an editable Save to the exact leased path can reuse its lease.
 // A different name for that file would acquire an independent lock.
-async function assertBinderDestination(output: string, editable: boolean): Promise<void> {
-  const protectedPaths = new Set(openWorkingCopies.values())
+async function assertBinderDestination(output: string, editable: boolean, sources: string[]): Promise<void> {
+  const protectedPaths = new Set([...openWorkingCopies.values(), ...sources])
   for (const file of new Set([...binderLocks.keys(), ...openWorkingCopies.keys()])) {
     if (editable && file === output && binderLocks.has(file)) continue
     protectedPaths.add(file)
@@ -1150,7 +1150,7 @@ function registerIpc(): void {
     const output = assertAllowed(allowedOutputs, s.output, 'output path')
     // Sources must all be user-authorized inputs.
     const sources = (s.sources ?? {}) as Record<string, unknown>
-    for (const v of Object.values(sources)) assertAllowed(allowedInputs, v, 'source file')
+    const sourcePaths = Object.values(sources).map(v => assertAllowed(allowedInputs, v, 'source file'))
     // The engine interprets any nonempty string as true, even "false".
     if (s.flatten !== undefined && typeof s.flatten !== 'boolean') {
       return { ok: false, error: 'Invalid flatten setting.' }
@@ -1158,7 +1158,7 @@ function registerIpc(): void {
     const retain = s.session != null && !s.flatten
     let claimed: { lease: BinderLease; acquired: boolean }
     try {
-      await assertBinderDestination(output, retain)
+      await assertBinderDestination(output, retain, sourcePaths)
       claimed = await claimBinder(output)
     } catch (error) {
       return { ok: false, error: String((error as Error).message) }
