@@ -1,12 +1,10 @@
 /**
  * Desktop usability, keyboard access, modal isolation and native menu checks.
- * Headless verification using synthetic PDFs and pure modules only.
+ * Pure helpers and wiring. The hidden Electron companion tests a real binder.
  *
  *   npm run verify:desktop-usability
  */
-import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import os from 'node:os'
+import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import type { MenuItemConstructorOptions } from 'electron'
 import { buildAppMenuTemplate } from '../src/main/app-menu'
@@ -234,42 +232,22 @@ check(
     leaks.length === 0 && escaped === 1 && escStopped)
 }
 
-// ---- 6. Synthetic 3-page PDF fixture + ThumbnailRail context-menu target resolution
+// ---- 6. ThumbnailRail context-menu target resolution
 {
-  const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'ledgerpdf-usability-synth-'))
-  try {
-    const synthPdfPath = path.join(tmpDir, 'synthetic-3page.pdf')
-    const synthPdf = [
-      '%PDF-1.4',
-      '1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj',
-      '2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >> endobj',
-      '3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >> endobj',
-      '4 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >> endobj',
-      '5 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >> endobj',
-      '%%EOF'
-    ].join('\n')
-    writeFileSync(synthPdfPath, synthPdf, 'utf8')
-    const raw = readFileSync(synthPdfPath, 'utf8')
-    const pageMatches = raw.match(/\/Type \/Page\b/g) ?? []
-    assert.equal(pageMatches.length, 3)
-
-    const pageIds = ['pg_1', 'pg_2', 'pg_3']
-    const multi = new Set(['pg_1', 'pg_3'])
-    check(
-      'thumbnail context menu acts on full multi-selection when right-clicking a selected page',
-      JSON.stringify(thumbnailContextTargetIds(pageIds, multi, 'pg_3')) === JSON.stringify(['pg_1', 'pg_3'])
-    )
-    check(
-      'thumbnail context menu acts on single page when right-clicking an unselected page',
-      JSON.stringify(thumbnailContextTargetIds(pageIds, multi, 'pg_2')) === JSON.stringify(['pg_2'])
-    )
-    check(
-      'thumbnail context menu returns empty list for unknown page id',
-      thumbnailContextTargetIds(pageIds, multi, 'pg_missing').length === 0
-    )
-  } finally {
-    rmSync(tmpDir, { recursive: true, force: true })
-  }
+  const pageIds = ['pg_1', 'pg_2', 'pg_3']
+  const multi = new Set(['pg_1', 'pg_3'])
+  check(
+    'thumbnail context menu acts on full multi-selection when right-clicking a selected page',
+    JSON.stringify(thumbnailContextTargetIds(pageIds, multi, 'pg_3')) === JSON.stringify(['pg_1', 'pg_3'])
+  )
+  check(
+    'thumbnail context menu acts on single page when right-clicking an unselected page',
+    JSON.stringify(thumbnailContextTargetIds(pageIds, multi, 'pg_2')) === JSON.stringify(['pg_2'])
+  )
+  check(
+    'thumbnail context menu returns empty list for unknown page id',
+    thumbnailContextTargetIds(pageIds, multi, 'pg_missing').length === 0
+  )
 }
 
 // ---- 7. Source wiring assertions across main, preload and renderer
