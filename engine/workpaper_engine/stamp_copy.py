@@ -132,6 +132,8 @@ def _build_overlay(
         ny: float,
         align: str,  # "left", "center", "right"
         extra_rotation: float = 0.0,
+        size: float | None = None,
+        middle: bool = False,
     ) -> None:
         if not text:
             return
@@ -141,13 +143,16 @@ def _build_overlay(
         # CropBox, so draw relative to the CropBox origin, not absolute user space.
         c.translate(ux - geom.crop[0], uy - geom.crop[1])
         c.rotate(rotate + extra_rotation)
-        width = c.stringWidth(text, "Helvetica", font_size)
+        # Measure at the size actually set on the canvas, or centering is off.
+        width = c.stringWidth(text, "Helvetica", size or font_size)
+        # middle: put the middle of the capitals (about 0.36 em up) on the point, not the baseline.
+        baseline = -0.36 * (size or font_size) if middle else 0
         if align == "center":
-            c.drawString(-width / 2, 0, text)
+            c.drawString(-width / 2, baseline, text)
         elif align == "right":
-            c.drawString(-width, 0, text)
+            c.drawString(-width, baseline, text)
         else:
-            c.drawString(0, 0, text)
+            c.drawString(0, baseline, text)
         c.restoreState()
 
     # Header
@@ -187,7 +192,7 @@ def _build_overlay(
         w_per_pt = c.stringWidth(watermark, "Helvetica", 1)
         wm_font_size = target_width / w_per_pt if w_per_pt > 0 else 12
         c.setFont("Helvetica", wm_font_size)
-        _draw_text(watermark, 0.5, 0.5, "center", extra_rotation=45.0)
+        _draw_text(watermark, 0.5, 0.5, "center", extra_rotation=45.0, size=wm_font_size, middle=True)
         # reset colour
         c.setFillColorRGB(0, 0, 0)
 
