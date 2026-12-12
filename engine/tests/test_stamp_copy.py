@@ -100,6 +100,33 @@ class TestStampCopy:
         for text in texts:
             assert "DRAFT" in text
 
+    @pytest.mark.parametrize("rotate", [0, 90])
+    def test_watermark_is_centered(self, tmp_path: Path, rotate: int) -> None:
+        source = tmp_path / "source.pdf"
+        source.write_bytes(_make_pdf(1, rotate=rotate))
+        result = stamp_copy({"path": str(source), "output_path": str(tmp_path / "out.pdf"), "watermark": "DRAFT"})
+        def render(path: str):
+            pdf = pdfium.PdfDocument(path)
+            try:
+                return pdf[0].render(scale=0.5).to_pil().convert("L")
+            finally:
+                pdf.close()
+
+        before, after = render(str(source)), render(result["output_path"])
+        width, height = after.size
+        old, new = before.load(), after.load()
+        # Only the pixels the watermark changed; the page's own text is left out.
+        xs, ys = [], []
+        for y in range(height):
+            for x in range(width):
+                if abs(old[x, y] - new[x, y]) > 3:
+                    xs.append(x)
+                    ys.append(y)
+        assert xs, "no watermark pixels"
+        cx = (min(xs) + max(xs)) / 2 / width
+        cy = (min(ys) + max(ys)) / 2 / height
+        assert abs(cx - 0.5) < 0.05 and abs(cy - 0.5) < 0.05, (cx, cy)
+
     def test_rotated_page_footer(self, tmp_path: Path) -> None:
         source = tmp_path / "source.pdf"
         source.write_bytes(_make_pdf(1, rotate=90))

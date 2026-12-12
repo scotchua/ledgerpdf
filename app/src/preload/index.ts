@@ -97,6 +97,8 @@ const api = {
   /** Read-only native PDF comments of sources the person opened, one bounded page of rows. */
   listBinderComments: (request: BinderCommentsRequest): Promise<BinderCommentsResult> =>
     ipcRenderer.invoke('binder:comments', request),
+  exportBinderComments: (pages: BinderCommentsRequest['pages']): Promise<{ output: string; count: number } | null> =>
+    ipcRenderer.invoke('binder:commentsExport', { pages }),
 
   /** An ordinary native sticky note in a separate copy of the page being viewed; main re-verifies the source. */
   nativeNoteOpen: (request: NativeNoteOpenRequest): Promise<NativeNoteSelection> =>
@@ -153,7 +155,7 @@ const api = {
   formCopyOpen: (): Promise<FormCopySelection | null> => ipcRenderer.invoke('formCopy:open'),
   pasteSources: (): Promise<string[]> => ipcRenderer.invoke('clipboard:pasteSources'),
   printBinder: (spec: unknown): Promise<{ printed: boolean; pages: number }> => ipcRenderer.invoke('print:binder', spec),
-  pdfToolsRun: (kind: 'sanitize' | 'compress' | 'ocr' | 'pages' | 'stamp', options?: unknown): Promise<{ kind: string; output: string; result: unknown } | null> =>
+  pdfToolsRun: (kind: 'sanitize' | 'compress' | 'ocr' | 'pages' | 'stamp' | 'table', options?: unknown): Promise<{ kind: string; output: string; result: unknown } | null> =>
     ipcRenderer.invoke('pdfTools:run', kind, options),
   formCopyClose: (sourceId: string): Promise<void> => ipcRenderer.invoke('formCopy:close', sourceId),
   formCopyInvalidate: (sourceId: string): Promise<void> => ipcRenderer.invoke('formCopy:invalidate', sourceId),

@@ -45,6 +45,8 @@ import { argvOpenTarget } from '../shared/argv-open'
 import { acquireBinderLock, type BinderLease } from '../shared/binder-lock'
 import { authorizeBinderFindSource, findBinderBatch } from './binder-find'
 import { listBinderComments, safeCommentsError } from './source-comments'
+import { COMMENTS_MAX_LIMIT, type BinderComment } from '../shared/source-comments'
+import { COMMENT_SUMMARY_MAX_ROWS, commentSummaryCsv } from '../shared/comment-summary'
 import { registerEditCopyIpc } from './edit-copy'
 import { registerExceptionWorkbookIpc } from './exception-register'
 import { registerFormCopyIpc } from './form-copy'
@@ -930,6 +932,48 @@ function registerIpc(): void {
       .catch((error: unknown) => { throw new Error(safeCommentsError(error)) })
     assertTrustedIpc(event)
     return result
+  })
+
+  // Comment summary: re-reads every listed comment through the same gate, then saves a CSV.
+  ipcMain.handle('binder:commentsExport', async (event, request: unknown) => {
+    assertTrustedIpc(event)
+    const pages = (typeof request === 'object' && request ? (request as { pages?: unknown }).pages : undefined)
+    if (!Array.isArray(pages) || pages.length === 0) throw new Error('Open a binder with PDF pages first.')
+    const rows: BinderComment[] = []
+    let cursor: string | undefined
+    for (let hop = 0; hop < 1000; hop += 1) {
+      const result = await listBinderComments(
+        { pages, limit: COMMENTS_MAX_LIMIT, ...(cursor ? { cursor } : {}) },
+        { authorizePath: openedSearchSource, runEngine })
+        .catch((error: unknown) => { throw new Error(safeCommentsError(error)) })
+      rows.push(...result.comments)
+      if (rows.length > COMMENT_SUMMARY_MAX_ROWS)
+        throw new Error(`The binder lists more than ${COMMENT_SUMMARY_MAX_ROWS} comments; too many to export.`)
+      cursor = result.nextCursor
+      if (!cursor) break
+    }
+    if (cursor) throw new Error('The comment listing did not finish. Try again.')
+    if (rows.length === 0) throw new Error('The binder has no listed comments to export.')
+    const names = new Map<string, string>()
+    for (const page of pages as Array<{ pageId?: unknown; path?: unknown }>)
+      if (typeof page.pageId === 'string' && typeof page.path === 'string') names.set(page.pageId, path.basename(page.path))
+    const csv = commentSummaryCsv(rows, row => names.get(row.pageId) ?? '')
+    assertTrustedIpc(event)
+    let file: string
+    if (isDev && backgroundTest && process.env.WPT_DEV_COMMENTS_EXPORT_SAVE) {
+      file = path.resolve(process.env.WPT_DEV_COMMENTS_EXPORT_SAVE)
+    } else {
+      const chosen = await dialog.showSaveDialog({
+        title: 'Export comment summary',
+        defaultPath: path.join((await defaultSaveDir()) ?? '', 'Comment summary.csv'),
+        filters: [{ name: 'CSV', extensions: ['csv'] }]
+      })
+      if (chosen.canceled || !chosen.filePath) return null
+      file = path.resolve(chosen.filePath)
+    }
+    if (path.extname(file).toLowerCase() !== '.csv') throw new Error('Choose a .csv file name.')
+    await writeFile(file, csv, 'utf8')
+    return { output: file, count: rows.length }
   })
 
   /**

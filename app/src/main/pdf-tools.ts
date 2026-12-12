@@ -43,9 +43,14 @@ export function registerPdfToolsIpc({ assertTrusted, runEngine, dialog, hiddenDe
 
   ipcMain.handle('pdfTools:run', async (event, kind: unknown, options?: unknown) => {
     assertTrusted(event)
-    if (kind !== 'sanitize' && kind !== 'compress' && kind !== 'ocr' && kind !== 'pages' && kind !== 'stamp') {
+    if (kind !== 'sanitize' && kind !== 'compress' && kind !== 'ocr' && kind !== 'pages' && kind !== 'stamp' &&
+        kind !== 'table') {
       throw new Error('Unknown PDF tool.')
     }
+    // Table to Excel: one 1-based page number, checked again by the engine against the page count.
+    const tablePage = kind === 'table' ? (options as { page?: unknown } | undefined)?.page : undefined
+    if (kind === 'table' && (!Number.isInteger(tablePage) || (tablePage as number) < 1 || (tablePage as number) > 100_000))
+      throw new Error('Enter the page number of the table.')
     // Header, footer, Bates and watermark text. Only known keys pass; the
     // engine validates every value and refuses an empty stamp.
     const stampOptions = kind === 'stamp' ? pickStampOptions(options) : {}
@@ -96,6 +101,30 @@ export function registerPdfToolsIpc({ assertTrusted, runEngine, dialog, hiddenDe
       const cmd = { sanitize: 'sanitize_copy', compress: 'compress_copy', ocr: 'searchable_copy_batch', stamp: 'stamp_copy' }[kind]
       const result = await runEngine({ ...stampOptions, cmd, path: source, output_path: output })
       if (!result.ok) throw new Error(result.error ?? 'The PDF tool failed.')
+      return { kind, output, result: result.result }
+    }
+
+    if (kind === 'table') {
+      const { dir, name } = path.parse(source)
+      const xlsxFilter = [{ name: 'Excel workbook', extensions: ['xlsx'] }]
+      const options = { title: 'Save table as Excel', defaultPath: path.join(dir, `${name}-page${tablePage}.xlsx`), filters: xlsxFilter }
+      let output: string | null = null
+      if (hiddenDevTest && process.env.WPT_DEV_PDF_TOOLS_SAVE) {
+        output = path.resolve(process.env.WPT_DEV_PDF_TOOLS_SAVE)
+      } else {
+        const saveResult = parent ? await dialog.showSaveDialog(parent, options) : await dialog.showSaveDialog(options)
+        if (saveResult.canceled || !saveResult.filePath) return null
+        output = path.resolve(saveResult.filePath)
+      }
+      if (path.extname(output).toLowerCase() !== '.xlsx') throw new Error('Choose a new file name ending in .xlsx.')
+      try {
+        await lstat(output)
+        throw new Error('Choose a new file name; existing files are never replaced.')
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
+      }
+      const result = await runEngine({ cmd: 'table_export', path: source, page: tablePage, output_path: output })
+      if (!result.ok) throw new Error(result.error ?? 'The table could not be exported.')
       return { kind, output, result: result.result }
     }
 
