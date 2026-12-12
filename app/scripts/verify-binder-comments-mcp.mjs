@@ -198,6 +198,19 @@ try {
     [first, second, cross, highlight, strike, underline].map((row) => row.sourceCommentId).sort())
   assert(again.every((row) => !all.comments.some((old) => old.id === row.id)), 'a repeated page instance reused an identity')
 
+  // ---- comment summary CSV: every listed row, new file only, .csv only, no comment text in the reply
+  const summary = path.join(root, 'summary.csv')
+  const exported = JSON.parse(await ok('binder_comments_export', { output: summary }))
+  assert.equal(exported.count, 16)
+  assert(!JSON.stringify(exported).includes('Review this amount'), 'the reply carried comment text')
+  const csv = readFileSync(summary, 'utf8')
+  assert(csv.startsWith('﻿Binder page,Source,Source page,Type,Author,Comment,Replies\r\n'))
+  assert.equal(csv.trimEnd().split('\r\n').length, 17)
+  assert(csv.includes(',comments.pdf,2,Strikethrough,Pat,Strike this,'), 'strike-out row missing')
+  assert(!csv.includes('Hidden comment'), 'an unlisted comment was exported')
+  await refused('binder_comments_export', { output: summary }, /overwrite/i, 'an existing summary')
+  await refused('binder_comments_export', { output: path.join(root, 'summary.txt') }, /\.csv/, 'a non-CSV name')
+
   // ---- approved roots still gate every read
   const roots = readFileSync(access.rootsFile, 'utf8')
   writeFileSync(access.rootsFile, `${JSON.stringify({ roots: [] })}\n`)
