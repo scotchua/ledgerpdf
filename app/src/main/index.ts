@@ -19,6 +19,7 @@ import { buildAppMenuTemplate } from './app-menu'
 import {
   atomicWriteJson,
   binderRecoveryPathFor,
+  orderRecovery,
   hideFromUser,
   readSessionWithRecovery,
   workingCopyPathFor
@@ -329,9 +330,39 @@ const allowedSessions = new Set<string>()
 const openWorkingCopies = new Map<string, string>()
 /** binder path -> the cross-process lease held for as long as it is open. */
 const binderLocks = new Map<string, BinderLease>()
+const closingBinders = new Map<string, Promise<void>>()
+
+// Only an editable Save to the exact leased path can reuse its lease.
+// A different name for that file would acquire an independent lock.
+async function assertBinderDestination(output: string, editable: boolean, sources: string[]): Promise<void> {
+  const protectedPaths = new Set([...openWorkingCopies.values(), ...sources])
+  for (const file of new Set([...binderLocks.keys(), ...openWorkingCopies.keys()])) {
+    if (editable && file === output && binderLocks.has(file)) continue
+    protectedPaths.add(file)
+  }
+  if (!protectedPaths.size) return
+  const collision = new Error('This file belongs to an open binder. Choose a different name.')
+  if (protectedPaths.has(output)) throw collision
+  const identity = async (file: string) => {
+    try { return await stat(file, { bigint: true }) }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+      throw new Error('Could not verify the destination. Choose a new file name.')
+    }
+  }
+  const target = await identity(output)
+  if (!target) return
+  for (const file of protectedPaths) {
+    const active = await identity(file)
+    if (!active) continue
+    if (target.dev === active.dev && target.ino === active.ino) throw collision
+  }
+}
 
 async function claimBinder(binder: string): Promise<{ lease: BinderLease; acquired: boolean }> {
   const absolute = path.resolve(binder)
+  const closing = closingBinders.get(absolute)
+  if (closing) await closing
   const existing = binderLocks.get(absolute)
   if (existing) return { lease: existing, acquired: false }
   const lease = await acquireBinderLock(absolute)
@@ -357,25 +388,32 @@ async function releaseBinderLease(binder: string): Promise<void> {
  */
 async function releaseBinder(binder: string, preserveAutosave = false): Promise<void> {
   const absolute = path.resolve(binder)
+  const closing = closingBinders.get(absolute)
+  if (closing) return closing
   // Only a binder opened or saved by this main process has siblings or a lease
   // to release. A trusted-but-compromised renderer must not turn this into a
   // generic "delete the recovery-shaped sibling of any path" capability.
   if (!openWorkingCopies.has(absolute) && !binderLocks.has(absolute)) return
   const working = openWorkingCopies.get(absolute)
   openWorkingCopies.delete(absolute)
-  await Promise.all([
+  const cleanup = Promise.all([
     working ? rm(working, { force: true }).catch(() => {}) : Promise.resolve(),
-    preserveAutosave
-      ? Promise.resolve()
-      : rm(binderRecoveryPathFor(absolute), { force: true }).catch(() => {}),
-    releaseBinderLease(absolute)
-  ])
+    orderRecovery(absolute, async () => {
+      if (!preserveAutosave) await rm(binderRecoveryPathFor(absolute), { force: true }).catch(() => {})
+    })
+  ]).then(() => releaseBinderLease(absolute))
+  closingBinders.set(absolute, cleanup)
+  try {
+    await cleanup
+  } finally {
+    closingBinders.delete(absolute)
+  }
 }
 
 function openedBinderPath(binder: unknown): string {
   if (typeof binder !== 'string') throw new Error('refused: invalid binder path')
   const absolute = path.resolve(binder)
-  if (!openWorkingCopies.has(absolute) && !binderLocks.has(absolute)) {
+  if (closingBinders.has(absolute) || (!openWorkingCopies.has(absolute) && !binderLocks.has(absolute))) {
     throw new Error('refused: binder is not open in this process')
   }
   return absolute
@@ -748,23 +786,25 @@ async function openBinderAt(target: string): Promise<unknown> {
     // An autosave sibling newer than the binder means the app closed without a
     // save. Hand both to the renderer and let the user choose; never silently
     // prefer one over the other.
-    let pendingAutosave: unknown
-    try {
-      const recoveryPath = binderRecoveryPathFor(target)
-      const [recoveryStat, binderStat] = await Promise.all([stat(recoveryPath), stat(target)])
-      if (recoveryStat.mtimeMs > binderStat.mtimeMs) {
-        try {
-          pendingAutosave = JSON.parse(await readFile(recoveryPath, 'utf8'))
-        } catch {
-          // A corrupt recovery is still recovery evidence. Hand a deliberately
-          // invalid wrapper to the renderer so it stops and offers Preserve or
-          // explicit Discard instead of opening normally and deleting it later.
-          pendingAutosave = { error: 'recovery file is not valid JSON' }
+    const pendingAutosave = await orderRecovery(target, async () => {
+      try {
+        const recoveryPath = binderRecoveryPathFor(target)
+        const [recoveryStat, binderStat] = await Promise.all([stat(recoveryPath), stat(target)])
+        if (recoveryStat.mtimeMs > binderStat.mtimeMs) {
+          try {
+            return JSON.parse(await readFile(recoveryPath, 'utf8'))
+          } catch {
+            // A corrupt recovery is still recovery evidence. Hand a deliberately
+            // invalid wrapper to the renderer so it stops and offers Preserve or
+            // explicit Discard instead of opening normally and deleting it later.
+            return { error: 'recovery file is not valid JSON' }
+          }
         }
+      } catch {
+        // No autosave sibling is the normal case.
       }
-    } catch {
-      // No autosave sibling is the normal case.
-    }
+      return undefined
+    })
 
     return {
       kind: 'binder' as const,
@@ -1079,8 +1119,17 @@ function registerIpc(): void {
     authorizeSource: (candidate) => assertAllowed(allowedInputs, candidate, 'source file')
   })
 
+  let testSaveIndex = 0
   ipcMain.handle('dialog:saveBinderAs', async (_e, suggested: unknown) => {
     assertTrustedIpc(_e)
+    if (isDev && backgroundTest && process.env.WPT_DEV_BINDER_SAVE_SEQUENCE) {
+      const choices: unknown = JSON.parse(process.env.WPT_DEV_BINDER_SAVE_SEQUENCE)
+      const next = Array.isArray(choices) ? choices[testSaveIndex++] : null
+      if (typeof next !== 'string' || !next) return null
+      const target = path.resolve(next)
+      allowedOutputs.add(target)
+      return target
+    }
     if (isDev && backgroundTest && process.env.WPT_DEV_BOOKMARK_INDEX_SAVE) {
       const scripted = path.resolve(process.env.WPT_DEV_BOOKMARK_INDEX_SAVE)
       const delay = Number(process.env.WPT_DEV_BOOKMARK_INDEX_SAVE_DELAY_MS)
@@ -1116,14 +1165,19 @@ function registerIpc(): void {
     const output = assertAllowed(allowedOutputs, s.output, 'output path')
     // Sources must all be user-authorized inputs.
     const sources = (s.sources ?? {}) as Record<string, unknown>
-    for (const v of Object.values(sources)) assertAllowed(allowedInputs, v, 'source file')
+    const sourcePaths = Object.values(sources).map(v => assertAllowed(allowedInputs, v, 'source file'))
+    // The engine interprets any nonempty string as true, even "false".
+    if (s.flatten !== undefined && typeof s.flatten !== 'boolean') {
+      return { ok: false, error: 'Invalid flatten setting.' }
+    }
+    const retain = s.session != null && !s.flatten
     let claimed: { lease: BinderLease; acquired: boolean }
     try {
+      await assertBinderDestination(output, retain, sourcePaths)
       claimed = await claimBinder(output)
     } catch (error) {
       return { ok: false, error: String((error as Error).message) }
     }
-    const retain = s.session !== undefined && s.flatten !== true
     let result: Awaited<ReturnType<typeof runEngine>>
     let succeeded = false
     try {
@@ -1137,7 +1191,7 @@ function registerIpc(): void {
     // A binder you just saved is one you will want back. A flattened copy is
     // not — it cannot be reopened for editing, so offering it later would be
     // offering a dead end.
-    if (result.ok && s.session !== undefined && s.flatten !== true) {
+    if (result.ok && retain) {
       void rememberBinder(app.getPath('userData'), output).catch(() => {})
     }
     return result
@@ -1256,16 +1310,15 @@ function registerIpc(): void {
 
   ipcMain.handle('binder:autosave', async (_e, binder: unknown, session: unknown) => {
     assertTrustedIpc(_e)
-    const target = assertAllowed(allowedOutputs, binder, 'binder path')
+    const target = openedBinderPath(assertAllowed(allowedOutputs, binder, 'binder path'))
     const recovery = binderRecoveryPathFor(target)
-    await atomicWriteJson(
-      recovery,
-      { binder: target, savedAt: new Date().toISOString(), session: toSaved(session as Session) },
-      { keepRecovery: false }
-    )
-    // A dot prefix hides this on macOS and does nothing on Windows.
-    await hideFromUser(recovery)
-    return recovery
+    const snapshot = { binder: target, savedAt: new Date().toISOString(), session: toSaved(session as Session) }
+    return orderRecovery(target, async () => {
+      await atomicWriteJson(recovery, snapshot, { keepRecovery: false })
+      // A dot prefix hides this on macOS and does nothing on Windows.
+      await hideFromUser(recovery)
+      return recovery
+    })
   })
 
   /**
@@ -1405,7 +1458,7 @@ function registerIpc(): void {
   ipcMain.handle('binder:discardAutosave', async (event, binder: unknown) => {
     assertTrustedIpc(event)
     const target = openedBinderPath(binder)
-    await rm(binderRecoveryPathFor(target), { force: true })
+    await orderRecovery(target, () => rm(binderRecoveryPathFor(target), { force: true }))
   })
 
   /**

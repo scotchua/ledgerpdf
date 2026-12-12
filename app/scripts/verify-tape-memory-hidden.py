@@ -274,6 +274,12 @@ def check_live_memory(root, binder):
         keypad.locator('.kp-close').click()
         send = runpy.run_path(str(APP / 'scripts/verify-printable-index-hidden.py'))
         prior = binder.read_bytes()
+        page.keyboard.press('ControlOrMeta+Shift+s')
+        assert memory({'action': 'add', 'amount': '1.00', 'expected': '10.90'})['decimal'] == '11.90'
+        page.locator('.statusbar > span').first.filter(has_text='Review it and save again').wait_for(timeout=8000)
+        assert not destination.exists() and binder.read_bytes() == prior
+        assert memory({'action': 'subtract', 'amount': '1.00', 'expected': '11.90'})['decimal'] == '10.90'
+        print('PASS stale editable Save As refused without output', flush=True)
         dialog = send['open_preflight'](page)
         arm = dialog.get_by_role('button', name='Send anyway…')
         choose = dialog.get_by_role('button', name='Send anyway — choose file')
@@ -352,9 +358,78 @@ def check_live_memory(root, binder):
     assert saved['tapes'] == before['tapes'] and saved['footingExceptions'] == before['footingExceptions']
 
 
+def check_editable_copy(root, binder):
+    original = root / 'source-binder.pdf'
+    shutil.copyfile(binder, original)
+    prior = original.read_bytes()
+    editable = root / 'editable.pdf'
+    working = root / '.source-binder.wpt-working.pdf'
+    alias = root / 'alias-to-source.pdf'
+    os.link(original, alias)
+    recipient = root / 'recipient.pdf'
+    choices = [editable, alias, original, working, recipient]
+    env = {'WPT_DEV_BINDER_SAVE_SEQUENCE': json.dumps([str(item) for item in choices])}
+    with hidden_electron(APP, original, root / 'profile-as', env) as page:
+        tape = page.get_by_role('group', name='Calculator tape, total 11.00')
+        tape.wait_for()
+        assert working.exists()
+        page.keyboard.press('ControlOrMeta+Shift+s')
+        page.locator('.statusbar').filter(has_text='editable.pdf · saved').wait_for(timeout=15000)
+        assert original.read_bytes() == prior
+        assert working.exists(), 'Save As removed the PDF still backing the active pages'
+        destination = page.get_by_role('button', name='Other save destinations')
+        destination.press('ArrowDown')
+        page.locator('.sm-editable:focus').wait_for()
+        page.keyboard.press('Enter')
+        status = page.locator('.statusbar > span').first
+        status.filter(has_text='belongs to an open binder').wait_for(timeout=15000)
+        destination.click()
+        page.get_by_text('Save As…', exact=True).click()
+        status.filter(has_text='still the source').wait_for(timeout=15000)
+        send = runpy.run_path(str(APP / 'scripts/verify-printable-index-hidden.py'))
+        for expected in ('belongs to an open binder', 'Copy for sending saved to recipient.pdf'):
+            send['continue_to_save'](send['open_preflight'](page))
+            status.filter(has_text=expected).wait_for(timeout=15000)
+        assert original.read_bytes() == alias.read_bytes() == prior
+        assert b'WPTSession' not in recipient.read_bytes()
+        tape.click()
+        keypad = page.locator('.keypad')
+        button(keypad, 'M+').click()
+        keypad.locator('.kp-close').click()
+        save(page)
+        assert saved_session(editable)['calculatorMemoryCents'] == 1100
+        assert original.read_bytes() == prior
+        print('PASS editable Save As keeps the working PDF and subsequent Save updates only the copy', flush=True)
+    assert not working.exists() and not (root / '.source-binder.wpt-lock').exists()
+
+
+def check_source_destinations(root):
+    source = root / 'synthetic-input.pdf'
+    alias = root / 'source-alias.pdf'
+    os.link(source, alias)
+    prior = source.read_bytes()
+    send = runpy.run_path(str(APP / 'scripts/verify-printable-index-hidden.py'))
+    env = {'WPT_DEV_OPEN': str(source),
+           'WPT_DEV_BINDER_SAVE_SEQUENCE': json.dumps([str(alias), str(source)])}
+    with hidden_electron(APP, None, root / 'profile-source-destinations', env) as page:
+        page.locator('.sm-caret:enabled').wait_for()
+        send['continue_to_save'](send['open_preflight'](page))
+        status = page.locator('.statusbar > span').first
+        status.filter(has_text=re.compile('Copy failed|Copy for sending saved')).wait_for(timeout=15000)
+        assert alias.samefile(source) and alias.read_bytes() == prior, status.inner_text()
+        assert 'belongs to an open binder' in status.inner_text()
+        page.keyboard.press('ControlOrMeta+Shift+s')
+        status.filter(has_text='Save failed').wait_for(timeout=15000)
+        assert 'belongs to an open binder' in status.inner_text()
+        assert source.read_bytes() == prior
+        print('PASS imported PDF and its hard link refused as save destinations', flush=True)
+
+
 def main():
     with hidden_test_directory('wpt-tape-memory-') as root:
         binder = fixture(root)
+        check_source_destinations(root)
+        check_editable_copy(root, binder)
         other_binder = root / 'other-binder.pdf'
         shutil.copyfile(binder, other_binder)
         before = saved_session(binder)

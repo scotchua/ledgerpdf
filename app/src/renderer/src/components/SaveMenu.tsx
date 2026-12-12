@@ -1,40 +1,24 @@
 import { useEffect, useRef, useState } from 'react'
 
-/**
- * Save, and the other place a binder can go.
- *
- * These were two toolbar buttons — "Save" and "Save a copy to send out" — and
- * both starting with the same verb made them read as two flavours of one
- * action. They are not. Save updates THIS document. The send-out copy is a
- * different file, with the marks printed on permanently and the editable
- * session stripped out, which can never be reopened for editing.
- *
- * A SPLIT button rather than a menu you must open: clicking Save still saves,
- * because that happens once a minute and should cost nothing. The caret opens
- * the one other destination, which happens once an engagement.
- *
- * Deliberately NOT a "flatten" checkbox inside the save dialog, which is the
- * obvious alternative and the dangerous one. That would put the file picker and
- * the flatten toggle in the same place, so choosing the binder you have open
- * while the toggle is on would write a flattened file over your own working
- * copy and take the session with it. Two named commands cannot be got into by
- * accident; a mode can.
- */
+/** Save updates the current binder. Keep editable copies and permanent
+ * send-out copies separate so their consequences are visible before picking a file. */
 export function SaveMenu({
   onSave,
+  onSaveAs,
   onSendOut,
   disabled,
   saveHint,
   sendHint
 }: {
   onSave: () => void
+  onSaveAs: () => void
   onSendOut: () => void
   disabled: boolean
   saveHint: string
   sendHint: string
 }): React.JSX.Element {
   const [open, setOpen] = useState(false)
-  const wrap = useRef<HTMLDivElement>(null)
+  const wrap = useRef<HTMLSpanElement>(null)
   const caret = useRef<HTMLButtonElement>(null)
 
   useEffect(() => {
@@ -45,6 +29,7 @@ export function SaveMenu({
     const esc = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') {
         e.stopPropagation()
+        caret.current?.focus()
         setOpen(false)
       }
     }
@@ -69,13 +54,39 @@ export function SaveMenu({
         disabled={disabled}
         aria-label="Other save destinations"
         aria-expanded={open}
-        title="Other places this binder can go"
+        title="Save As or send out a permanent copy"
+        onKeyDown={(event) => {
+          if (event.key !== 'ArrowDown') return
+          event.preventDefault()
+          event.stopPropagation()
+          setOpen(true)
+          requestAnimationFrame(() => wrap.current?.querySelector<HTMLButtonElement>('.sm-editable')?.focus())
+        }}
       >
         ▾
       </button>
 
       {open && (
-        <div className="sm-menu">
+        <div className="sm-menu" onKeyDown={(event) => {
+          if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+          event.preventDefault()
+          event.stopPropagation()
+          const items = event.currentTarget.querySelectorAll('button')
+          const index = Array.from(items).findIndex(item => item === document.activeElement)
+          items[(index + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length]?.focus()
+        }}>
+          <button
+            className="sm-item sm-editable"
+            aria-keyshortcuts="Control+Shift+S Meta+Shift+S"
+            onClick={() => {
+              setOpen(false)
+              caret.current?.focus()
+              onSaveAs()
+            }}
+          >
+            <span className="sm-item-name">Save As…</span>
+            <span className="sm-item-why">Keep marks and tapes editable. Continue working in the new binder.</span>
+          </button>
           <button
             className="sm-item"
             onClick={() => {

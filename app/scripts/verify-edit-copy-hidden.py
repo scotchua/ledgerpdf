@@ -18,6 +18,7 @@ from PIL import Image, ImageChops
 from reportlab.pdfgen.canvas import Canvas
 from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
+from lib.edit_copy_fixture import make_edit_binder
 from lib.hidden_cdp import hidden_electron, hidden_test_directory
 
 
@@ -307,10 +308,10 @@ def check_removal_desktop(page, binder, source, removed, root, ui_only=False):
           f'target={second["id"]} rect={second_rect}', flush=True)
 
 
-def _pdfium_text(path):
+def _pdfium_text(path, index=0):
     document = pdfium.PdfDocument(str(path))
     try:
-        page = document[0]
+        page = document[index]
         try:
             textpage = page.get_textpage()
             try:
@@ -525,6 +526,30 @@ def check_continue(page, binder, source, first, second):
     assert not page.locator('.app').evaluate('node => node.inert')
 
 
+def check_continue_later(page, source, saved):
+    original = digest(source)
+    workspace = open_workspace(page, '.edit-copy-trigger')
+    workspace.get_by_role('button', name='Next page').click()
+    edit_run(page, workspace, '42.00', '41.00')
+    saved_hash = digest(saved)
+    workspace.get_by_role('button', name='Continue editing this copy').press('Enter')
+    workspace.locator('.edit-copy-source').filter(has_text=saved.name).wait_for(timeout=30000)
+    targets = workspace.locator('.edit-copy-target-list button')
+    targets.first.wait_for(timeout=30000)
+    number = workspace.get_by_label('Edit copy page number').input_value()
+    assert number == '2', f'Continuing on page 2 opened page {number}'
+    assert workspace.get_by_text('Native text on page 2').is_visible()
+    assert not workspace.locator('#edit-copy-replacement').count()
+    assert targets.first.evaluate('el => el === document.activeElement')
+    targets.filter(has=page.locator('strong', has_text='41.00')).first.press('Enter')
+    assert workspace.locator('#edit-copy-replacement').input_value() == '41.00'
+    assert _pdfium_text(source) == _pdfium_text(saved)
+    assert ImageChops.difference(_render_pdfium(source), _render_pdfium(saved)).getbbox() is None
+    assert '41.00' in _pdfium_text(saved, 1) and '42.00' not in _pdfium_text(saved, 1)
+    assert digest(source) == original and digest(saved) == saved_hash
+    print('PASS Continue on page 2 reads the corrected amount and resets selection', flush=True)
+
+
 def check_continue_refused(page, source, saved):
     """A changed saved copy is refused on the saved screen; Done still works and nothing is rewritten."""
     workspace = open_workspace(page, '.edit-copy-trigger')
@@ -603,16 +628,25 @@ def main():
     ui_only = '--ui-only' in sys.argv[1:]
     SCREENSHOTS.mkdir(parents=True, exist_ok=True)
     fixture = REPO / 'spike/out/workpaper-review-demo.pdf'
-    assert fixture.is_file(), f'Missing repo-local binder fixture: {fixture}'
     with hidden_test_directory('wpt-edit-copy-') as root:
-        binder = root / 'open-binder.pdf'
-        shutil.copy2(fixture, binder)
+        if fixture.is_file():
+            print('Using workpaper-review-demo.pdf', flush=True)
+            binder = root / 'open-binder.pdf'
+            shutil.copy2(fixture, binder)
+        else:
+            binder = make_edit_binder(APP, root)
         source = root / 'duplicate-receipts.pdf'
         edited = root / 'duplicate-receipts-edited.pdf'
         removed = root / 'duplicate-receipts-removed.pdf'
         restored = root / 'duplicate-receipts-restored.pdf'
         removed_restored = root / 'duplicate-receipts-removed-restored.pdf'
         make_source(source)
+        if not ui_only:
+            later = root / 'later.pdf'
+            with hidden_electron(APP, binder, root / 'profile-later', {
+                'WPT_DEV_EDIT_COPY_SOURCE': str(source), 'WPT_DEV_EDIT_COPY_SAVE': str(later)
+            }) as page:
+                check_continue_later(page, source, later)
         with hidden_electron(APP, binder, root / 'profile-edit', {
             'WPT_DEV_EDIT_COPY_SOURCE': str(source), 'WPT_DEV_EDIT_COPY_SAVE': str(edited)
         }) as page:

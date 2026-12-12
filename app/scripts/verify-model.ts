@@ -13,6 +13,7 @@ import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { readFile, readdir, stat as statFile } from 'node:fs/promises'
 import path from 'node:path'
+import { orderRecovery } from '../src/main/persistence'
 import { besideText } from '../src/mcp/mark-position'
 import { recordFiling, routeUnfiled } from '../src/mcp/filing'
 import {
@@ -1064,6 +1065,26 @@ async function main(): Promise<number> {
   check('dangling source rejected', 'error' in dangling)
 
   // --- crash recovery: restore review work only when page identity is provable
+  {
+    const events: string[] = []
+    let unblock!: () => void
+    const gate = new Promise<void>(resolve => { unblock = resolve })
+    const earlier = orderRecovery('slow.pdf', async () => {
+      await gate
+      events.push('write')
+    })
+    const later = orderRecovery('./slow.pdf', async () => { events.push('discard') })
+    const other = orderRecovery('other.pdf', async () => { events.push('other') })
+    await new Promise<void>(resolve => setImmediate(resolve))
+    check('slow autosave blocks only its own cleanup', events.join() === 'other')
+    unblock()
+    await Promise.all([earlier, later, other])
+    check('discard follows the pending write on the same recovery path', events.join() === 'other,write,discard')
+    const failed = orderRecovery('slow.pdf', async () => { throw new Error('synthetic write failure') })
+    const retry = orderRecovery('slow.pdf', async () => 'recovered')
+    check('autosave errors reach the caller', await failed.catch(error => error.message) === 'synthetic write failure')
+    check('a failed autosave does not stop later recovery work', await retry === 'recovered')
+  }
   const recoveryProbe: ProbeWire = {
     path: '/engagement/.binder-working.pdf',
     n_pages: s.pages.length,

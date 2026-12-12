@@ -78,6 +78,22 @@ export function binderRecoveryPathFor(binder: string): string {
   return path.join(dir, `.${path.basename(binder, path.extname(binder))}.wpt-recovery.json`)
 }
 
+const pendingRecovery = new Map<string, Promise<void>>()
+
+// Atomic renames protect a single write, but two writes can finish in reverse
+// order. Discard and release must also wait for earlier writes to this file.
+export function orderRecovery<T>(binder: string, operation: () => Promise<T>): Promise<T> {
+  const file = binderRecoveryPathFor(binder)
+  const result = (pendingRecovery.get(file) ?? Promise.resolve()).then(operation)
+  // Report errors to this caller without poisoning future saves or cleanup.
+  const tail = result.then(() => {}, () => {})
+  pendingRecovery.set(file, tail)
+  void tail.then(() => {
+    if (pendingRecovery.get(file) === tail) pendingRecovery.delete(file)
+  })
+  return result
+}
+
 async function syncDirectory(dir: string): Promise<void> {
   // Directory fsync makes the rename durable on POSIX. Windows does not allow
   // directories to be opened this way, so the file fsync + atomic rename is
