@@ -5,6 +5,7 @@ import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
   BrowserWindow,
+  Menu,
   app,
   dialog as electronDialog,
   ipcMain,
@@ -14,6 +15,7 @@ import {
   type IpcMainEvent,
   type IpcMainInvokeEvent
 } from 'electron'
+import { buildAppMenuTemplate } from './app-menu'
 import {
   atomicWriteJson,
   binderRecoveryPathFor,
@@ -1980,6 +1982,20 @@ app.whenReady().then(async () => {
     if (icon) app.dock.setIcon(icon)
   }
   if (!isDev) registerRendererProtocol()
+  Menu.setApplicationMenu(
+    Menu.buildFromTemplate(
+      buildAppMenuTemplate({
+        platform: process.platform,
+        isDev,
+        onAction: (action) => {
+          const target = BrowserWindow.getFocusedWindow() ?? liveWindow
+          if (target && !target.isDestroyed()) {
+            target.webContents.send('menu:action', action)
+          }
+        }
+      })
+    )
+  )
   registerIpc()
   createWindow()
   // Dev seam, empty-start case: WPT_DEV_LIVE with nothing preloading brings

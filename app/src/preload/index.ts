@@ -375,6 +375,15 @@ const api = {
     needsElectronRunAsNode: boolean
     unstableReason?: string
   }> => ipcRenderer.invoke('agent:connect-command'),
+  /** Native OS application menu bar commands routed to the renderer. */
+  onMenuAction: (cb: (action: import('../shared/menu-actions').AppMenuAction) => void): (() => void) => {
+    const listener = (_e: Electron.IpcRendererEvent, action: import('../shared/menu-actions').AppMenuAction): void => {
+      cb(action)
+    }
+    ipcRenderer.on('menu:action', listener)
+    return () => ipcRenderer.removeListener('menu:action', listener)
+  },
+
   /** A binder opened from Finder/Explorer while the app is ALREADY running. */
   onOpenPath: (cb: (target: string) => void): void => {
     ipcRenderer.on('binder:openPath', (_e, target) => cb(target))

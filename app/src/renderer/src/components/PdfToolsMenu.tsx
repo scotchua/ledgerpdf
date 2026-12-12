@@ -25,6 +25,22 @@ const GAP = 4
 const EDGE = 8
 const WIDTH = 300
 
+/**
+ * Find the next menu item whose label starts with the typed character,
+ * wrapping around from the currently focused item (WAI-ARIA menu type-ahead).
+ */
+export function findTypeaheadItem(labels: readonly string[], currentIndex: number, key: string): number | null {
+  if (key.length !== 1 || !key.trim()) return null
+  const needle = key.toLowerCase()
+  const count = labels.length
+  if (!count) return null
+  for (let step = 1; step <= count; step++) {
+    const idx = ((currentIndex < 0 ? -1 : currentIndex) + step) % count
+    if (labels[idx].trim().toLowerCase().startsWith(needle)) return idx
+  }
+  return null
+}
+
 function focusMenuItem(menu: HTMLElement, item: HTMLElement): void {
   item.focus({ preventScroll: true })
   const bounds = item.getBoundingClientRect()
@@ -39,9 +55,9 @@ function focusMenuItem(menu: HTMLElement, item: HTMLElement): void {
  * binder review row.
  *
  * The row has to keep Find, Edit a copy and Review binder (with its count)
- * visible at narrow desktop widths, so the other nine commands live behind
- * one menu button. Nothing was removed: each item runs the same handler the
- * old button ran, and the keyboard shortcuts are handled by App as before.
+ * visible at narrow desktop widths, so the other commands live behind one menu
+ * button. Nothing was removed: each item runs the same handler the old button
+ * ran, and the keyboard shortcuts are handled by App as before.
  *
  * The panel is `position: fixed` and placed from the trigger's rectangle, then
  * clamped to the viewport. A fixed panel cannot be clipped by the row, cannot
@@ -157,6 +173,9 @@ export function PdfToolsMenu({
     else if (e.key === 'ArrowUp') next = at <= 0 ? list.length - 1 : at - 1
     else if (e.key === 'Home') next = 0
     else if (e.key === 'End') next = list.length - 1
+    else if (!e.metaKey && !e.ctrlKey && !e.altKey) {
+      next = findTypeaheadItem(items.map((item) => item.label), at, e.key)
+    }
     if (next !== null) {
       e.stopPropagation()
       e.preventDefault()

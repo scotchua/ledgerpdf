@@ -154,7 +154,16 @@ export function ReviewCenter({
         aria-label="Review center"
         onMouseDown={(event) => event.stopPropagation()}
         onKeyDown={(event) => {
-          if (event.key !== 'Tab') return
+          if (event.key === 'Escape' && !event.metaKey && !event.ctrlKey && !event.altKey) {
+            event.preventDefault()
+            event.stopPropagation()
+            onClose()
+            return
+          }
+          if (event.key !== 'Tab') {
+            event.stopPropagation()
+            return
+          }
           const controls = [...event.currentTarget.querySelectorAll<HTMLElement>(
             'button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), summary, [tabindex="0"]'
           )]
