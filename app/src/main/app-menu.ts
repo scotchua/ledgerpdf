@@ -10,9 +10,9 @@ export interface AppMenuOptions {
 /**
  * Build the platform-native application menu bar for macOS and Windows.
  *
- * Only Windows/Linux have display-only accelerators. On macOS omit custom
- * accelerators so text editing, modals and binder actions never compete for
- * the same key equivalent. The Shortcuts dialog lists all bindings.
+ * Windows/Linux support display-only accelerators. On macOS register just
+ * the field-aware history commands. Binder keydown prevents their default
+ * action while native text editing can still reach the Edit menu.
  *
  * Packaged builds intentionally omit Electron's default `reload` and
  * `forceReload` items so pressing Ctrl/Cmd+R cannot reload the renderer and
@@ -30,7 +30,10 @@ export function buildAppMenuTemplate({
     accelerator?: string
   ): MenuItemConstructorOptions => ({
     label,
-    ...(!isMac && accelerator ? { accelerator, registerAccelerator: false } : {}),
+    ...(isMac
+      ? action === 'undo' ? { accelerator: 'Cmd+Z' }
+        : action === 'redo' ? { accelerator: 'Shift+Cmd+Z' } : {}
+      : accelerator ? { accelerator, registerAccelerator: false } : {}),
     click: () => onAction(action)
   })
 

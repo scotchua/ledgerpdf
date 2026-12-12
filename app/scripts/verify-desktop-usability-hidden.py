@@ -44,7 +44,35 @@ def check(page):
         assert not page.locator('.thumb-badge').count()
         print('PASS overlay isolation', panel)
 
+    # Keep a real binder edit pending while exercising keyboard field history.
     thumbs.first.click()
+    page.keyboard.press(']')
+    badge = thumbs.first.locator('.thumb-badge')
+    assert badge.inner_text() == '90°'
+    for trigger, field in [
+        ('.binder-find-trigger', '.binder-find-panel input[type=search]'),
+        ('.stamp-copy-trigger', '.stamp-copy-dialog input'),
+    ]:
+        if trigger == '.stamp-copy-trigger':
+            page.locator('.pdf-tools-trigger').click()
+        page.locator(trigger).click()
+        target = page.locator(field).first
+        target.focus()
+        initial = target.input_value()
+        page.keyboard.press('ControlOrMeta+a')
+        page.keyboard.insert_text('ledger[]')
+        assert target.input_value() == 'ledger[]'
+        page.keyboard.press('ControlOrMeta+z')
+        assert target.input_value() == initial, (field, target.input_value())
+        page.keyboard.press('ControlOrMeta+Shift+z')
+        assert target.input_value() == 'ledger[]'
+        assert badge.inner_text() == '90°'
+        page.keyboard.press('Escape')
+        target.wait_for(state='hidden')
+        print('PASS keyboard text undo and redo', field)
+    thumbs.first.click()
+    page.keyboard.press('ControlOrMeta+z')
+    badge.wait_for(state='hidden')
     thumbs.nth(1).click(modifiers=['Shift'])
     thumbs.nth(1).click(button='right')
     menu = page.locator('.thumb-context-menu')

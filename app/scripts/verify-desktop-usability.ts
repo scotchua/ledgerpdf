@@ -144,9 +144,11 @@ for (const platform of ['darwin', 'win32'] as const) {
   )
   const customWithAccel = prodFlat.filter((i) => typeof i.click === 'function' && i.accelerator)
   check(
-    `${platform} custom menu items cannot register keyboard accelerators`,
-    platform === 'darwin' ? customWithAccel.length === 0 :
-      customWithAccel.length > 0 && customWithAccel.every((i) => i.registerAccelerator === false)
+    `${platform} only macOS field-aware history may register custom accelerators`,
+    platform === 'darwin'
+      ? JSON.stringify(customWithAccel.map(i => [i.label, i.accelerator])) ===
+        JSON.stringify([['Undo', 'Cmd+Z'], ['Redo', 'Shift+Cmd+Z']])
+      : customWithAccel.length > 0 && customWithAccel.every((i) => i.registerAccelerator === false)
   )
   for (const entry of prodFlat) {
     if (typeof entry.click === 'function') {
