@@ -6,7 +6,6 @@ disposable; the only outputs are new PDFs and screenshots in spike/out/edit-copy
 
 from hashlib import sha256
 import json
-import runpy
 from pathlib import Path
 import shutil
 import subprocess
@@ -19,6 +18,7 @@ from PIL import Image, ImageChops
 from reportlab.pdfgen.canvas import Canvas
 from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
+from lib.edit_copy_fixture import make_edit_binder
 from lib.hidden_cdp import hidden_electron, hidden_test_directory
 
 
@@ -533,6 +533,7 @@ def check_continue_later(page, source, saved):
     edit_run(page, workspace, '42.00', '41.00')
     saved_hash = digest(saved)
     workspace.get_by_role('button', name='Continue editing this copy').press('Enter')
+    workspace.locator('.edit-copy-source').filter(has_text=saved.name).wait_for(timeout=30000)
     targets = workspace.locator('.edit-copy-target-list button')
     targets.first.wait_for(timeout=30000)
     number = workspace.get_by_label('Edit copy page number').input_value()
@@ -542,6 +543,8 @@ def check_continue_later(page, source, saved):
     assert targets.first.evaluate('el => el === document.activeElement')
     targets.filter(has=page.locator('strong', has_text='41.00')).first.press('Enter')
     assert workspace.locator('#edit-copy-replacement').input_value() == '41.00'
+    assert _pdfium_text(source) == _pdfium_text(saved)
+    assert ImageChops.difference(_render_pdfium(source), _render_pdfium(saved)).getbbox() is None
     assert '41.00' in _pdfium_text(saved, 1) and '42.00' not in _pdfium_text(saved, 1)
     assert digest(source) == original and digest(saved) == saved_hash
     print('PASS Continue on page 2 reads the corrected amount and resets selection', flush=True)
@@ -626,10 +629,12 @@ def main():
     SCREENSHOTS.mkdir(parents=True, exist_ok=True)
     fixture = REPO / 'spike/out/workpaper-review-demo.pdf'
     with hidden_test_directory('wpt-edit-copy-') as root:
-        if not fixture.is_file():
-            fixture = runpy.run_path(str(APP / 'scripts/verify-tape-memory-hidden.py'))['fixture'](root)
-        binder = root / 'open-binder.pdf'
-        shutil.copy2(fixture, binder)
+        if fixture.is_file():
+            print('Using workpaper-review-demo.pdf', flush=True)
+            binder = root / 'open-binder.pdf'
+            shutil.copy2(fixture, binder)
+        else:
+            binder = make_edit_binder(APP, root)
         source = root / 'duplicate-receipts.pdf'
         edited = root / 'duplicate-receipts-edited.pdf'
         removed = root / 'duplicate-receipts-removed.pdf'

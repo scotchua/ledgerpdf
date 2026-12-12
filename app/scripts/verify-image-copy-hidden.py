@@ -7,13 +7,13 @@ are disposable. The test never opens a native dialog or activates a window.
 from hashlib import sha256
 from pathlib import Path
 import json
-import re
 import shutil
 import subprocess
 import sys
 
 from PIL import Image
 from playwright.sync_api import TimeoutError as PlaywrightTimeout
+from lib.edit_copy_fixture import make_edit_binder
 from lib.hidden_cdp import hidden_electron, hidden_test_directory
 
 
@@ -28,15 +28,7 @@ def digest(path):
 
 
 def fixtures(root):
-    built = subprocess.run(['npm', 'run', 'build:mcp'], cwd=APP, text=True, capture_output=True, timeout=60)
-    assert built.returncode == 0, built.stderr or built.stdout
-    made = subprocess.run(['node', 'scripts/verify-tape-clipboard.mjs'], cwd=APP,
-                          text=True, capture_output=True, timeout=120)
-    assert made.returncode == 0, made.stderr or made.stdout
-    match = re.search(r'PASS tape clipboard MCP: (.+)', made.stdout)
-    assert match, made.stdout
-    binder = root / 'open-binder.pdf'
-    shutil.copyfile(Path(match.group(1).strip()) / 'editable.pdf', binder)
+    binder = make_edit_binder(APP, root)
     source = root / 'three-image-uses.pdf'
     created = subprocess.run([str(ENGINE_PY), '-c', '''
 import sys
@@ -97,16 +89,16 @@ def choose_second(page, panel, touch=False):
     assert panel.locator('.edit-copy-image-target-list button[aria-pressed="true"]').get_attribute('data-target-id') == target.get_attribute('data-target-id')
 
 
-def edited_pixels(source, edited):
+def edited_pixels(source, edited, index=0):
     checked = subprocess.run([str(ENGINE_PY), '-c', '''
 import json, sys
 import pypdfium2 as pdfium
 def pixels(name):
     with pdfium.PdfDocument(name) as doc:
-        image = doc[0].render(scale=2).to_pil().convert('RGB')
+        image = doc[int(sys.argv[3])].render(scale=2).to_pil().convert('RGB')
         return [image.getpixel((2*x, 250)) for x in (90, 250, 410)]
 print(json.dumps({'before': pixels(sys.argv[1]), 'after': pixels(sys.argv[2])}))
-''', str(source), str(edited)], cwd=REPO / 'engine', text=True, capture_output=True, timeout=30)
+''', str(source), str(edited), str(index)], cwd=REPO / 'engine', text=True, capture_output=True, timeout=30)
     assert checked.returncode == 0, checked.stderr or checked.stdout
     result = json.loads(checked.stdout)
     assert result['before'][0] == result['after'][0]
@@ -263,10 +255,12 @@ with pikepdf.open(sys.argv[1]) as pdf:
         panel.get_by_role('button', name='Preview image replacement').click()
         panel.get_by_role('button', name='Save image edited copy…').click()
         panel.get_by_role('button', name='Continue editing this copy').press('Enter')
-        panel.get_by_label('Edit copy page number').wait_for(timeout=30000)
-        assert panel.get_by_label('Edit copy page number').input_value() == '2'
+        panel.locator('.edit-copy-source').filter(has_text=output.name).wait_for(timeout=30000)
         uses.nth(2).wait_for(timeout=30000)
-        assert output.name in panel.locator('.edit-copy-source').inner_text()
+        assert panel.get_by_label('Edit copy page number').input_value() == '2'
+        for i, size in enumerate(['100 by 50', '200 by 100', '100 by 50']):
+            assert size in uses.nth(i).get_attribute('aria-label')
+        edited_pixels(later, output, index=1)
         assert not panel.locator('.edit-copy-image-target-list button[aria-pressed=true]').count()
         assert not panel.get_by_role('button', name='Preview image replacement').count()
         assert uses.first.evaluate('el => el === document.activeElement')
