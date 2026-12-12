@@ -2600,6 +2600,7 @@ export default function App(): React.JSX.Element {
       const sourceIds = new Set([...liveRefs.current.session.sources, ...next.sources].map(source => source.id))
       for (const id of sourceIds) forgetDoc(id)
       liveDocumentId.current = crypto.randomUUID()
+      window.wpt.documentReplaced()
       liveRefs.current.documentId = liveDocumentId.current
       past.current = []
       future.current = []

@@ -298,7 +298,27 @@ def check_live_memory(root, binder):
         assert binder.read_bytes() == prior
         print('PASS fresh confirmation after live edit, stale picker refused, new recipient saved', flush=True)
         save(page)
-        # The picker is done, but the engine is still opening the other PDF.
+        # Only the agent has added this source. A cancelled switch must
+        # preserve its Find grant, and a completed switch must revoke it.
+        from reportlab.pdfgen.canvas import Canvas
+        extra = (root / 'agent-only.pdf').resolve()
+        pdf = Canvas(str(extra))
+        pdf.drawString(30, 300, 'Center')
+        pdf.save()
+        answer = json.loads(subprocess.check_output([*client, 'add', str(root),
+            json.dumps({'paths': [str(extra)]})], cwd=APP, env={**os.environ, **live_env}, text=True))
+        assert not answer['error'], answer
+        extra_id = re.findall(r'\bpg_\d+\b', answer['text'])[-1]
+        request = {'path': str(extra), 'sha256': sha256(extra.read_bytes()).hexdigest(),
+                   'pages': [{'pageId': extra_id, 'index': 0, 'rotate': 0}],
+                   'query': 'Center', 'ocr': False, 'limit': 10}
+
+        def find_extra():
+            return page.evaluate('request => window.wpt.findBinderBatch(request)', request)
+
+        hits = find_extra()['hits']
+        assert len(hits) == 1 and hits[0]['pageId'] == extra_id
+        save(page)
         page.keyboard.press('ControlOrMeta+o')
         incoming_lock = root / '.incoming.wpt-lock'
         deadline = time.monotonic() + 5
@@ -312,11 +332,19 @@ def check_live_memory(root, binder):
         assert amount['cents'] == 1190, (status.inner_text(), amount)
         assert 'Open cancelled' in status.inner_text()
         assert not incoming_lock.exists() and not (root / '.incoming.wpt-working.pdf').exists()
+        after_cancel = find_extra()
+        assert after_cancel.get('hits') == hits, after_cancel
         assert other.read_bytes() == untouched
         save(page)
         page.keyboard.press('ControlOrMeta+o')
         status.filter(has_text='Opened incoming.pdf').wait_for(timeout=15000)
         assert memory({})['cents'] == incoming_memory
+        denial = page.evaluate("""async request => {
+            try { await window.wpt.findBinderBatch(request); return 'unexpected access' }
+            catch (error) { return String(error) }
+        }""", request)
+        assert 'source was not admitted to this binder' in denial, denial
+        print('PASS agent Find access survives cancellation and ends on switch', flush=True)
         assert other.read_bytes() == untouched
         print('PASS live change during Open, saved original and clean binder switch on retry', flush=True)
     saved = saved_session(binder)
