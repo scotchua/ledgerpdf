@@ -1,0 +1,4 @@
+# Only for synthetic validation and independent RTF readback. Keep outside packaging environments.
+fpdf2>=2.8
+striprtf>=0.0.26
+opencv-python-headless>=4.10

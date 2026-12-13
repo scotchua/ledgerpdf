@@ -1,0 +1,271 @@
+/**
+ * Milestones 28, 50, 51 & 67 (DI-001, DI-002, DI-018):
+ * Production Electron Main-Process IPC Module for Document Intelligence.
+ *
+ * Security & authorization invariants:
+ * - Every IPC handler verifies `assertTrusted(event)` (`assertTrustedIpc`).
+ * - Selecting a single file via `documentIntelligence:chooseFile` authorizes ONLY
+ *   that exact canonical file (`selectedFiles` with `(dev, ino)` identity check).
+ *   It NEVER expands authorization to the parent folder or sibling documents (fixes DI-018).
+ * - Choosing an export destination via `documentIntelligence:chooseSave` authorizes
+ *   ONLY that exact canonical destination (`selectedOutputs`) and refuses to target
+ *   any open input document in place.
+ * - Approved folders come strictly from LedgerPDF's `readApprovedRoots` (`readAgentRoots`).
+ * - Supports background hidden-dev test automation (`hiddenDevTest`) via env overrides
+ *   matching LedgerPDF's existing IPC modules (`compare-pages.ts`, `edit-copy.ts`).
+ */
+
+import { existsSync } from 'node:fs'
+import { realpath, stat } from 'node:fs/promises'
+import path from 'node:path'
+import {
+  BrowserWindow,
+  ipcMain,
+  shell,
+  type Dialog,
+  type IpcMainInvokeEvent,
+  type OpenDialogOptions,
+  type SaveDialogOptions,
+  type WebContents
+} from 'electron'
+import {
+  DOCUMENT_INTELLIGENCE_MCP_TOOLS,
+  MCP_TOOL_INPUT_SCHEMAS,
+  type DocumentIntelligenceToolName
+} from '../shared/document-intelligence/mcp-contracts'
+
+export interface DocIntelMainDependencies {
+  assertTrusted: (event: IpcMainInvokeEvent) => void
+  runEngine: (command: unknown) => Promise<{ ok: boolean; error?: string; result?: unknown }>
+  dialog: Pick<Dialog, 'showOpenDialog' | 'showSaveDialog'>
+  readApprovedRoots: () => Promise<string[]>
+  /** Matches the main process `defaultSaveDir`, which resolves undefined when no folder applies. */
+  defaultDir?: () => Promise<string | undefined>
+  hiddenDevTest?: boolean
+  revealPath?: (target: string) => void
+}
+
+interface FileIdentity {
+  canonical: string
+  dev: bigint
+  ino: bigint
+}
+
+interface WindowGrants {
+  /** Exact canonical files selected by the user via native open dialog (NO folder expansion). */
+  selectedFiles: Map<string, FileIdentity>
+  /** Exact canonical destinations selected by the user via native save dialog. */
+  selectedOutputs: Set<string>
+}
+
+export function registerDocumentIntelligenceIpc({
+  assertTrusted,
+  runEngine,
+  dialog,
+  readApprovedRoots,
+  defaultDir,
+  hiddenDevTest = false,
+  revealPath = (target: string) => { shell.showItemInFolder(target) }
+}: DocIntelMainDependencies): void {
+  const grantsByWindow = new WeakMap<WebContents, WindowGrants>()
+
+  function getGrants(sender: WebContents): WindowGrants {
+    let g = grantsByWindow.get(sender)
+    if (!g) {
+      g = { selectedFiles: new Map(), selectedOutputs: new Set() }
+      grantsByWindow.set(sender, g)
+    }
+    return g
+  }
+
+  /** Re-verify `(dev, ino)` identity of granted single files before each engine invocation. */
+  async function verifiedSelectedFiles(sender: WebContents): Promise<string[]> {
+    const g = getGrants(sender)
+    const valid: string[] = []
+    for (const [key, ident] of g.selectedFiles.entries()) {
+      try {
+        const liveCanon = await realpath(ident.canonical)
+        const liveStat = await stat(liveCanon, { bigint: true })
+        if (liveCanon === ident.canonical && liveStat.isFile() && liveStat.dev === ident.dev && liveStat.ino === ident.ino) {
+          valid.push(ident.canonical)
+        } else {
+          g.selectedFiles.delete(key)
+        }
+      } catch {
+        g.selectedFiles.delete(key)
+      }
+    }
+    return valid
+  }
+
+  async function canonicalizeTarget(rawTarget: string): Promise<string> {
+    const resolved = path.resolve(rawTarget)
+    const parentCanon = await realpath(path.dirname(resolved))
+    return path.join(parentCanon, path.basename(resolved))
+  }
+
+  ipcMain.handle('documentIntelligence:listTools', async (event) => {
+    assertTrusted(event)
+    return { ok: true, tools: [...DOCUMENT_INTELLIGENCE_MCP_TOOLS] }
+  })
+
+  ipcMain.handle('documentIntelligence:chooseFile', async (event) => {
+    assertTrusted(event)
+    let chosenRaw: string | null = null
+    if (hiddenDevTest && process.env.WPT_DEV_DOCINTEL_FILE) {
+      chosenRaw = process.env.WPT_DEV_DOCINTEL_FILE
+    } else {
+      const startDir: string | undefined = defaultDir ? await defaultDir() : undefined
+      const options: OpenDialogOptions = {
+        title: 'Choose a PDF or Office document for Document Intelligence',
+        ...(startDir ? { defaultPath: startDir } : {}),
+        properties: ['openFile'],
+        filters: [
+          {
+            name: 'Supported Documents',
+            extensions: ['pdf', 'docx', 'xlsx', 'pptx', 'csv', 'md', 'html', 'txt', 'png', 'jpg', 'jpeg', 'tif', 'tiff', 'webp']
+          }
+        ]
+      }
+      const parent = BrowserWindow.fromWebContents(event.sender)
+      const picked = parent ? await dialog.showOpenDialog(parent, options) : await dialog.showOpenDialog(options)
+      if (picked.canceled || !picked.filePaths[0]) return null
+      chosenRaw = picked.filePaths[0]
+    }
+    const chosen = path.resolve(chosenRaw)
+    const canonical = await realpath(chosen)
+    const info = await stat(canonical, { bigint: true })
+    if (!info.isFile()) throw new Error('Choose a readable regular file.')
+    const g = getGrants(event.sender)
+    // DI-018 FIX: Authorize ONLY the exact chosen file — NEVER add path.dirname(canonical)!
+    g.selectedFiles.set(canonical, { canonical, dev: info.dev, ino: info.ino })
+    return { path: canonical, name: path.basename(canonical) }
+  })
+
+  ipcMain.handle('documentIntelligence:chooseSave', async (event, payload: unknown) => {
+    assertTrusted(event)
+    const req = (payload ?? {}) as { suggestedName?: unknown; format?: unknown; sourcePath?: unknown }
+    const fmt = typeof req.format === 'string' && /^[a-z0-9]{1,8}$/i.test(req.format) ? req.format.toLowerCase() : 'xlsx'
+    const baseSuggested =
+      typeof req.suggestedName === 'string' && req.suggestedName.trim()
+        ? path.basename(req.suggestedName.trim())
+        : `document-intelligence-export.${fmt}`
+
+    let targetRaw: string | null = null
+    if (hiddenDevTest && process.env.WPT_DEV_DOCINTEL_SAVE) {
+      targetRaw = process.env.WPT_DEV_DOCINTEL_SAVE
+    } else {
+      const baseDir: string | undefined =
+        typeof req.sourcePath === 'string' && req.sourcePath.trim()
+          ? path.dirname(path.resolve(req.sourcePath))
+          : (defaultDir ? await defaultDir() : undefined)
+      const options: SaveDialogOptions = {
+        title: `Save Document Intelligence export (${fmt.toUpperCase()})`,
+        defaultPath: baseDir ? path.join(baseDir, baseSuggested) : baseSuggested,
+        filters: [{ name: `${fmt.toUpperCase()} Export`, extensions: [fmt] }]
+      }
+      const parent = BrowserWindow.fromWebContents(event.sender)
+      const picked = parent ? await dialog.showSaveDialog(parent, options) : await dialog.showSaveDialog(options)
+      if (picked.canceled || !picked.filePath) return null
+      targetRaw = picked.filePath
+    }
+
+    const canonicalTarget = await canonicalizeTarget(targetRaw)
+    const g = getGrants(event.sender)
+    if (g.selectedFiles.has(canonicalTarget)) {
+      throw new Error('Choose a new destination file; original source documents cannot be overwritten in place.')
+    }
+    g.selectedOutputs.add(canonicalTarget)
+    return {
+      path: canonicalTarget,
+      name: path.basename(canonicalTarget),
+      exists: existsSync(canonicalTarget)
+    }
+  })
+
+  ipcMain.handle('documentIntelligence:revealFile', async (event, payload: unknown) => {
+    assertTrusted(event)
+    const raw = typeof payload === 'string' ? payload : (payload as { path?: unknown } | null)?.path
+    if (typeof raw !== 'string' || !raw.trim()) return { ok: false }
+    const canonical = await realpath(path.resolve(raw))
+    const g = getGrants(event.sender)
+    const roots = await readApprovedRoots()
+    const inOutput = g.selectedOutputs.has(canonical) || g.selectedFiles.has(canonical)
+    const inRoot = roots.some((r) => {
+      try {
+        const rel = path.relative(path.resolve(r), canonical)
+        return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel)
+      } catch {
+        return false
+      }
+    })
+    if (!inOutput && !inRoot) {
+      return { ok: false, error: 'PATH_OUTSIDE_APPROVED_ROOTS' }
+    }
+    revealPath(canonical)
+    return { ok: true, path: canonical }
+  })
+
+  ipcMain.handle('documentIntelligence:invoke', async (event, payload: unknown) => {
+    assertTrusted(event)
+    if (!payload || typeof payload !== 'object') {
+      return { ok: false, error: { code: 'INVALID_REQUEST', message: 'Expected { tool, args }.' } }
+    }
+    const { tool, args } = payload as { tool?: unknown; args?: unknown }
+    if (typeof tool !== 'string' || !(DOCUMENT_INTELLIGENCE_MCP_TOOLS as readonly string[]).includes(tool)) {
+      return { ok: false, error: { code: 'UNKNOWN_TOOL', message: `Unknown Document Intelligence tool '${String(tool)}'.` } }
+    }
+    const toolName = tool as DocumentIntelligenceToolName
+    const parsed = MCP_TOOL_INPUT_SCHEMAS[toolName].safeParse(args ?? {})
+    if (!parsed.success) {
+      return {
+        ok: false,
+        error: {
+          code: 'INVALID_ARGUMENTS',
+          message: parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')
+        }
+      }
+    }
+    const approvedRoots = await readApprovedRoots()
+    const approvedFiles = await verifiedSelectedFiles(event.sender)
+    const approvedOutputs = Array.from(getGrants(event.sender).selectedOutputs)
+    if (approvedRoots.length === 0 && approvedFiles.length === 0) {
+      return {
+        ok: false,
+        error: {
+          code: 'NO_APPROVED_ROOTS',
+          message: 'Approve a folder in Agent Access or choose a document first.'
+        }
+      }
+    }
+    const response = await runEngine({
+      cmd: 'docintel_invoke',
+      tool: toolName,
+      args: parsed.data,
+      approved_roots: approvedRoots,
+      approved_files: approvedFiles,
+      approved_outputs: approvedOutputs
+    })
+    return response.result ?? response
+  })
+
+  ipcMain.handle('documentIntelligence:renderPage', async (event, payload: unknown) => {
+    assertTrusted(event)
+    const { path: filePath, pageIndex } = (payload ?? {}) as { path?: unknown; pageIndex?: unknown }
+    if (typeof filePath !== 'string' || !filePath.trim()) {
+      return { ok: false, error: { code: 'INVALID_PATH', message: 'Provide a PDF path.' } }
+    }
+    const approvedRoots = await readApprovedRoots()
+    const approvedFiles = await verifiedSelectedFiles(event.sender)
+    const approvedOutputs = Array.from(getGrants(event.sender).selectedOutputs)
+    const response = await runEngine({
+      cmd: 'docintel_render_page',
+      path: filePath,
+      page_index: typeof pageIndex === 'number' && Number.isInteger(pageIndex) && pageIndex >= 0 ? pageIndex : 0,
+      approved_roots: approvedRoots,
+      approved_files: approvedFiles,
+      approved_outputs: approvedOutputs
+    })
+    return response.result ?? response
+  })
+}

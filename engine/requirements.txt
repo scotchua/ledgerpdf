@@ -15,7 +15,17 @@ reportlab>=4         # BSD-3 - typesets Markdown/Word into readable pages.
                       #   renderer dodges that with monospace, which is right
                       #   for figures and wrong for a paragraph.
 markdown-it-py>=3    # MIT - CommonMark parsing
-python-docx>=1.1     # MIT - reads .docx paragraphs, styles and tables
+python-docx>=1.1     # MIT - reads & writes .docx paragraphs, styles and tables
+pdfplumber>=0.11     # MIT - layout-aware PDF word/vector/character inspection (pulls pdfminer.six, MIT)
+pypdf>=4             # BSD-3-Clause - pure-Python PDF structure, bookmark, form & page-split engine
+python-pptx>=0.6.23  # MIT - editable PowerPoint (.pptx) reconstruction & round-trip verification
+lxml>=5              # BSD-3-Clause - XML/XHTML validation and OOXML inspection
+beautifulsoup4>=4.12 # MIT - HTML-to-PDF structured parsing
+# Optional local accelerators (NOT required; pure PIL/NumPy fallback verified without cv2 via --no-opencv):
+#   opencv-python-headless (Apache-2.0 wrapper; wheels bundle LGPL FFmpeg -> excluded in permissive --no-opencv builds)
+#   onnxruntime (MIT; optional local ONNX OCR backend)
+# NOTE: Regenerate engine/requirements.lock on a connected build host via:
+#   uv pip compile engine/requirements.txt --universal --python-version 3.12 --generate-hashes --output-file engine/requirements.lock
 pyobjc-framework-Vision>=10; sys_platform == "darwin"
                       # macOS on-device OCR for scanned pages. Preferred over
                       #   tesseract on a Mac: better accuracy, ~5x faster, and
@@ -23,9 +33,7 @@ pyobjc-framework-Vision>=10; sys_platform == "darwin"
                       #   marker so a Windows/Linux install is unaffected.
 # Spike / test harness only (not shipped in the sidecar)
 pytest>=8.4,<10       # MIT — Python engine regression tests
-numpy>=1.26           # BSD — pixel comparison of rendered pages. Was always
-                      #   imported by the render checks and never declared; a
-                      #   Mac with Anaconda supplied it, a clean venv does not.
+numpy>=1.26           # BSD — pixel comparison of rendered pages & Document Intelligence image preprocessing.
 # LICENSE GUARD: never add MuPDF/mutool/PyMuPDF without an explicit project-wide
 # licensing decision. Its AGPL terms would change LedgerPDF's distribution
 # obligations; pikepdf and pypdfium2 are the approved PDF dependencies here.

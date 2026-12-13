@@ -116,6 +116,7 @@ jobs:
           python -m venv engine\.venv
           engine\.venv\Scripts\python -m pip install --upgrade pip
           engine\.venv\Scripts\pip install --require-hashes -r engine\requirements.lock
+          engine\.venv\Scripts\pip install --require-hashes --target engine/.venv/validation -r engine/requirements-validation.lock
           engine\.venv\Scripts\pip install --require-hashes -r engine\requirements-build.lock
 
       # Fixtures are deliberately gitignored — synthetic, never committed — so
@@ -150,6 +151,15 @@ jobs:
       # Cross-engine agreement still needs poppler and still runs on macOS.
       - name: Viewer conformance (pdfium half — cross-engine needs poppler, macOS)
         run: engine\.venv\Scripts\python spike\verify_viewers.py --engines pdfium
+
+      - name: Document Intelligence engine & MCP acceptance
+        shell: pwsh
+        run: |
+          $env:PYTHONPATH = "engine"
+          engine\.venv\Scripts\python -m pytest -v engine\tests\document_intelligence\
+          node tools\document-intelligence\verify_phase1_production_integration.mjs
+          node tools\document-intelligence\verify_phase3_table_editor_dom.mjs
+          node app\scripts\verify-document-intelligence-mcp.mjs
 
       # `npm run dist` deliberately refuses to build without signing
       # credentials, which is the right default. This is explicitly a TEST

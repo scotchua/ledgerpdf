@@ -1,0 +1,147 @@
+{
+  "schemaVersion": "LedgerPDF-M96-Dependency-Closure-1.0",
+  "generatedAtUtc": "2026-12-13T14:37:42.840754+00:00",
+  "elapsedSeconds": 6.82,
+  "allSevenModesPassed": true,
+  "modes": {
+    "1_opencv_installed": {
+      "passed": true,
+      "cv2Installed": true,
+      "outputSize": [
+        1224,
+        1584
+      ]
+    },
+    "2_opencv_absent": {
+      "passed": true,
+      "gracefulFallback": true,
+      "tablesExtractedWithoutCv2": 1
+    },
+    "3_onnxruntime_absent": {
+      "passed": true,
+      "selectedBackend": "tesseract"
+    },
+    "4_onnx_without_weights": {
+      "passed": true,
+      "errorCode": "OCR_BACKEND_UNAVAILABLE"
+    },
+    "5_tesseract_absent": {
+      "passed": true,
+      "errorCode": "OCR_BACKEND_UNAVAILABLE",
+      "actionableMessage": "Requested OCR backend 'tesseract' is unavailable: OCR backend 'tesseract' is not available on this host. Refusing silent fallback."
+    },
+    "6_libreoffice_absent": {
+      "passed": true,
+      "docxCreated": true,
+      "pptxCreated": true
+    },
+    "7_offline_zero_network": {
+      "passed": true,
+      "networkAttempts": []
+    }
+  },
+  "pythonDependencies": [
+    {
+      "package": "pypdfium2",
+      "installed": true,
+      "version": "5.15.2",
+      "tier": "mandatory",
+      "license": "BSD-3-Clause, Apache-2.0, dependency licenses",
+      "recordSha256Prefix": "502ae683d14e1399"
+    },
+    {
+      "package": "pypdf",
+      "installed": true,
+      "version": "7.1.1",
+      "tier": "mandatory",
+      "license": "BSD-3-Clause",
+      "recordSha256Prefix": "d9fbfffc1c114f31"
+    },
+    {
+      "package": "pillow",
+      "installed": true,
+      "version": "13.0.0",
+      "tier": "mandatory",
+      "license": "MIT-CMU",
+      "recordSha256Prefix": "8bcb594e3b3b8cd1"
+    },
+    {
+      "package": "numpy",
+      "installed": true,
+      "version": "2.1.3",
+      "tier": "mandatory",
+      "license": "Copyright (c) 2005-2024, NumPy Developers.\n All rights reserved.\n\n Redistribu...",
+      "recordSha256Prefix": "781e986c1128cc2d"
+    },
+    {
+      "package": "openpyxl",
+      "installed": true,
+      "version": "3.1.5",
+      "tier": "mandatory",
+      "license": "MIT",
+      "recordSha256Prefix": "2d72151aa1e8dfbf"
+    },
+    {
+      "package": "python-docx",
+      "installed": true,
+      "version": "1.1.2",
+      "tier": "mandatory",
+      "license": "MIT",
+      "recordSha256Prefix": "3ad5b8af3fa4b844"
+    },
+    {
+      "package": "python-pptx",
+      "installed": true,
+      "version": "1.0.2",
+      "tier": "mandatory",
+      "license": "MIT",
+      "recordSha256Prefix": "f56032bdf8994ad9"
+    },
+    {
+      "package": "lxml",
+      "installed": true,
+      "version": "6.1.0",
+      "tier": "mandatory",
+      "license": "BSD-3-Clause",
+      "recordSha256Prefix": "f7b98ad6b31a43b1"
+    },
+    {
+      "package": "opencv-python-headless",
+      "installed": true,
+      "version": "4.11.0.86",
+      "tier": "optional_recommended",
+      "license": "Apache 2.0",
+      "recordSha256Prefix": "7546e0c8f0d213e1"
+    },
+    {
+      "package": "onnxruntime",
+      "installed": true,
+      "version": "1.32.0",
+      "tier": "optional",
+      "license": "MIT License",
+      "recordSha256Prefix": "f8a4a69dae666427"
+    },
+    {
+      "package": "reportlab",
+      "installed": true,
+      "version": "4.3.1",
+      "tier": "dev_test_and_fixture_generation",
+      "license": "BSD license (see license.txt for details), Copyright (c) 2000-2025, ReportLab...",
+      "recordSha256Prefix": "7a8c60a982866d7a"
+    },
+    {
+      "package": "fpdf2",
+      "installed": true,
+      "version": "2.9.0",
+      "tier": "dev_test_and_fixture_generation",
+      "license": "LGPL-3.0-only",
+      "recordSha256Prefix": "b590d9c3675f6bfc"
+    }
+  ],
+  "deterministicLockfileProcedureForCodex": {
+    "tool": "uv pip compile (or pip-tools pip-compile)",
+    "command": "uv pip compile engine/pyproject.toml --generate-hashes --output-file engine/requirements.lock.txt",
+    "offlineInstallCommand": "uv pip sync --offline --require-hashes engine/requirements.lock.txt",
+    "note": "Sandbox has no outbound internet/PyPI egress by design; Codex runs uv pip compile on build host to pin full SHA-256 wheel hashes per target platform (darwin-arm64, win32-amd64, linux-x86_64)."
+  }
+}

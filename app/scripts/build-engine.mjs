@@ -1,9 +1,10 @@
-import { access, mkdir } from 'node:fs/promises'
+import { access, mkdir, readdir } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
+const noOpenCv = process.argv.includes('--no-opencv') || process.env.WPT_NO_OPENCV === '1'
 const appDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const repoDir = path.resolve(appDir, '..')
 const engineDir = path.join(repoDir, 'engine')
@@ -15,6 +16,17 @@ const python =
   (process.platform === 'win32'
     ? path.join(engineDir, '.venv', 'Scripts', 'python.exe')
     : path.join(engineDir, '.venv', 'bin', 'python'))
+
+async function walkFiles(dir) {
+  const out = []
+  const entries = await readdir(dir, { withFileTypes: true })
+  for (const ent of entries) {
+    const full = path.join(dir, ent.name)
+    if (ent.isDirectory()) out.push(...(await walkFiles(full)))
+    else out.push(full)
+  }
+  return out
+}
 
 function run(executable, args, options = {}) {
   return new Promise((resolve, reject) => {
@@ -74,7 +86,7 @@ await access(veraObliqueFont, constants.R_OK)
 await access(veraBoldObliqueFont, constants.R_OK)
 await access(veraLicense, constants.R_OK)
 console.log(
-  `Packaging Python ${pythonInfo.version}: ${pythonInfo.executable} (base ${pythonInfo.base_prefix})`
+  `Packaging Python ${pythonInfo.version}: ${pythonInfo.executable} (base ${pythonInfo.base_prefix})${noOpenCv ? ' [--no-opencv permissive build]' : ''}`
 )
 if (
   process.env.WPT_SIGNED_RELEASE === 'true' &&
@@ -87,51 +99,60 @@ if (
 await mkdir(buildRoot, { recursive: true })
 await mkdir(distRoot, { recursive: true })
 
-await run(
-  python,
-  [
-    '-m',
-    'PyInstaller',
-    '--noconfirm',
-    '--clean',
-    '--onedir',
-    '--noupx',
-    '--name',
-    'workpaper-engine',
-    '--add-data',
-    `${veraFont}${path.delimiter}reportlab/fonts`,
-    '--add-data',
-    `${veraBoldFont}${path.delimiter}reportlab/fonts`,
-    '--add-data',
-    `${veraObliqueFont}${path.delimiter}reportlab/fonts`,
-    '--add-data',
-    `${veraBoldObliqueFont}${path.delimiter}reportlab/fonts`,
-    '--add-data',
-    `${veraLicense}${path.delimiter}reportlab/fonts`,
-    '--paths',
-    engineDir,
-    '--distpath',
-    distRoot,
-    '--workpath',
-    buildRoot,
-    '--specpath',
-    buildRoot,
-    entry
-  ],
-  {
-    cwd: engineDir,
-    env: {
-      ...process.env,
-      // PyInstaller otherwise writes to ~/Library/Application Support on macOS,
-      // making builds depend on mutable user state and awkward to sandbox in CI.
-      PYINSTALLER_CONFIG_DIR: path.join(appDir, 'build', 'pyinstaller-cache')
-    }
+const pyInstallerArgs = [
+  '-m',
+  'PyInstaller',
+  '--noconfirm',
+  '--clean',
+  '--onedir',
+  '--noupx',
+  '--name',
+  'workpaper-engine',
+  '--add-data',
+  `${veraFont}${path.delimiter}reportlab/fonts`,
+  '--add-data',
+  `${veraBoldFont}${path.delimiter}reportlab/fonts`,
+  '--add-data',
+  `${veraObliqueFont}${path.delimiter}reportlab/fonts`,
+  '--add-data',
+  `${veraBoldObliqueFont}${path.delimiter}reportlab/fonts`,
+  '--add-data',
+  `${veraLicense}${path.delimiter}reportlab/fonts`,
+  ...(noOpenCv ? ['--exclude-module', 'cv2', '--exclude-module', 'opencv_python_headless'] : []),
+  '--paths',
+  engineDir,
+  '--distpath',
+  distRoot,
+  '--workpath',
+  buildRoot,
+  '--specpath',
+  buildRoot,
+  entry
+]
+
+await run(python, pyInstallerArgs, {
+  cwd: engineDir,
+  env: {
+    ...process.env,
+    // PyInstaller otherwise writes to ~/Library/Application Support on macOS,
+    // making builds depend on mutable user state and awkward to sandbox in CI.
+    PYINSTALLER_CONFIG_DIR: path.join(appDir, 'build', 'pyinstaller-cache')
   }
-)
+})
+
+const sidecarDir = path.join(distRoot, 'workpaper-engine')
+if (noOpenCv) {
+  const forbidden = /(?:^|[\\/])(?:cv2|opencv|libavcodec|libavformat|libavutil|libswscale|libswresample)/i
+  const bundled = await walkFiles(sidecarDir)
+  const hits = bundled.filter((f) => forbidden.test(path.relative(sidecarDir, f)))
+  if (hits.length > 0) {
+    throw new Error(`--no-opencv build leaked OpenCV/FFmpeg binaries: ${hits.slice(0, 5).join(', ')}`)
+  }
+  console.log(`Verified --no-opencv sidecar contains zero OpenCV/FFmpeg binaries (${bundled.length} files scanned).`)
+}
 
 const executable = path.join(
-  distRoot,
-  'workpaper-engine',
+  sidecarDir,
   process.platform === 'win32' ? 'workpaper-engine.exe' : 'workpaper-engine'
 )
 await access(executable, constants.X_OK)

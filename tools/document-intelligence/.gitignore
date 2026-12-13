@@ -1,0 +1,13 @@
+out/
+*.pdf
+*.png
+*.xlsx
+*.docx
+*.pptx
+harness/dist/
+DELIVERY/
+harness/dist/
+harness/demo_data/
+*.db
+*.db-wal
+*.db-shm

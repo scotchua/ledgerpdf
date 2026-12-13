@@ -1,0 +1,98 @@
+{
+  "schemaVersion": "LedgerPDF-M94-Office-Reconstruction-Audit-1.0",
+  "generatedAtUtc": "2026-12-13T14:24:57.837892+00:00",
+  "elapsedSeconds": 57.56,
+  "libreofficeAvailable": true,
+  "documentClasses": [
+    {
+      "documentClass": "financial_statement",
+      "sourcePages": 1,
+      "word": {
+        "reconstructionMode": "native_editable",
+        "textPreservationRate": 1.0,
+        "paragraphCount": 1,
+        "tableCount": 1,
+        "nativeEditable": true,
+        "roundTripEditVerified": true,
+        "libreofficeLayoutSimilarity": 0.9754
+      },
+      "pptx": {
+        "reconstructionMode": "native_editable",
+        "slideCount": 1,
+        "pageCountFidelity": true,
+        "textPreservationRate": 1.0,
+        "editableTextShapes": 1,
+        "editableTableShapes": 1,
+        "reopenAndEditVerified": true
+      }
+    },
+    {
+      "documentClass": "management_letter",
+      "sourcePages": 1,
+      "word": {
+        "reconstructionMode": "native_editable",
+        "textPreservationRate": 1.0,
+        "paragraphCount": 1,
+        "tableCount": 0,
+        "nativeEditable": true,
+        "roundTripEditVerified": true,
+        "libreofficeLayoutSimilarity": 0.9904
+      },
+      "pptx": {
+        "reconstructionMode": "native_editable",
+        "slideCount": 1,
+        "pageCountFidelity": true,
+        "textPreservationRate": 1.0,
+        "editableTextShapes": 2,
+        "editableTableShapes": 0,
+        "reopenAndEditVerified": true
+      }
+    },
+    {
+      "documentClass": "tax_correspondence",
+      "sourcePages": 1,
+      "word": {
+        "reconstructionMode": "native_editable",
+        "textPreservationRate": 1.0,
+        "paragraphCount": 1,
+        "tableCount": 0,
+        "nativeEditable": true,
+        "roundTripEditVerified": true,
+        "libreofficeLayoutSimilarity": 0.9944
+      },
+      "pptx": {
+        "reconstructionMode": "native_editable",
+        "slideCount": 1,
+        "pageCountFidelity": true,
+        "textPreservationRate": 1.0,
+        "editableTextShapes": 2,
+        "editableTableShapes": 0,
+        "reopenAndEditVerified": true
+      }
+    },
+    {
+      "documentClass": "board_presentation",
+      "sourcePages": 1,
+      "word": {
+        "reconstructionMode": "native_editable",
+        "textPreservationRate": 1.0,
+        "paragraphCount": 3,
+        "tableCount": 0,
+        "nativeEditable": true,
+        "roundTripEditVerified": true,
+        "libreofficeLayoutSimilarity": 0.9881
+      },
+      "pptx": {
+        "reconstructionMode": "native_editable",
+        "slideCount": 1,
+        "pageCountFidelity": true,
+        "textPreservationRate": 1.0,
+        "editableTextShapes": 3,
+        "editableTableShapes": 0,
+        "reopenAndEditVerified": true
+      }
+    }
+  ],
+  "allWordEditableAndVerified": true,
+  "allPptxEditableAndVerified": true
+}

@@ -1,0 +1,27 @@
+{
+  "distinctWorkbooks": 500,
+  "failedWorkbooksCount": 0,
+  "independentlyExpectedCells": 105000,
+  "independentlyVerifiedCells": 105000,
+  "cellAccuracy": 1.0,
+  "totalAssertionsExecuted": 108500,
+  "corruptionMutationsTotal": 12,
+  "corruptionMutationsCaught": 12,
+  "corruptionMutationDetails": {
+    "swap_adjacent_years": true,
+    "swap_adjacent_rows": true,
+    "reverse_signs": true,
+    "change_decimal_positions": true,
+    "move_values": true,
+    "replace_formulas": true,
+    "remove_evidence": true,
+    "duplicate_rows": true,
+    "change_source_page_references": true,
+    "change_account_names": true,
+    "mismatch_reporting_currencies": true,
+    "replace_numbers_with_text": true
+  },
+  "libreOfficeSecondEngineSample": 3,
+  "libreOfficeFormulaRecalcVerified": 3,
+  "elapsedSeconds": 126.29
+}

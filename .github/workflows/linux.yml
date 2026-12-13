@@ -52,6 +52,7 @@ jobs:
         run: |
           python3 -m venv engine/.venv
           engine/.venv/bin/pip install --require-hashes -r engine/requirements.lock
+          engine/.venv/bin/pip install --require-hashes --target engine/.venv/validation -r engine/requirements-validation.lock
 
       - name: Generate synthetic fixtures
         run: engine/.venv/bin/python spike/run_spike.py
@@ -77,6 +78,13 @@ jobs:
       - name: Cross-viewer conformance
         working-directory: app
         run: npm run verify:viewers
+
+      - name: Document Intelligence engine & MCP acceptance
+        run: |
+          PYTHONPATH=engine engine/.venv/bin/python -m pytest -v engine/tests/document_intelligence/
+          node tools/document-intelligence/verify_phase1_production_integration.mjs
+          node tools/document-intelligence/verify_phase3_table_editor_dom.mjs
+          node app/scripts/verify-document-intelligence-mcp.mjs
 
       - name: Build and verify the unpacked Linux app
         if: env.PACKAGE == 'true'

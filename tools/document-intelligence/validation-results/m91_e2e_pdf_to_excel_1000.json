@@ -1,0 +1,46 @@
+{
+  "schemaVersion": "LedgerPDF-M91-EndToEnd-PDF-to-Excel-1000-1.0",
+  "generatedAtUtc": "2026-12-13T14:34:35.598287+00:00",
+  "elapsedSeconds": 572.47,
+  "totalDistinctPdfs": 1000,
+  "totalPassedPdfs": 1000,
+  "independentlyExpectedCells": 251950,
+  "independentlyVerifiedCells": 251950,
+  "endToEndCellAccuracy": 1.0,
+  "extractionErrorsSeparated": 0,
+  "exportErrorsSeparated": 0,
+  "byCategory": {
+    "single": {
+      "docs": 700,
+      "passedDocs": 700,
+      "expectedCells": 196000,
+      "verifiedCells": 196000,
+      "extractionErrors": 0,
+      "exportErrors": 0
+    },
+    "multipage": {
+      "docs": 100,
+      "passedDocs": 100,
+      "expectedCells": 27650,
+      "verifiedCells": 27650,
+      "extractionErrors": 0,
+      "exportErrors": 0
+    },
+    "complex": {
+      "docs": 100,
+      "passedDocs": 100,
+      "expectedCells": 28000,
+      "verifiedCells": 28000,
+      "extractionErrors": 0,
+      "exportErrors": 0
+    },
+    "scanned": {
+      "docs": 100,
+      "passedDocs": 100,
+      "expectedCells": 300,
+      "verifiedCells": 300,
+      "extractionErrors": 0,
+      "exportErrors": 0
+    }
+  }
+}
