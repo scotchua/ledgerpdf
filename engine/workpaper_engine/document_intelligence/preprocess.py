@@ -235,6 +235,173 @@ def _dewarp_book_curve(gray: np.ndarray) -> tuple[np.ndarray, bool]:
     return dewarped, True
 
 
+# --- Pillow + NumPy fallback (no OpenCV) ------------------------------------------------------
+# Clean, high-contrast scans must reach OCR byte-for-byte. Unconditional autocontrast (cutoff=1)
+# and a 3x3 median filter erode narrow monetary glyphs ("$" -> "5", cents digits, decimal points),
+# so the fallback measures the page first and only applies invasive filters when it is actually
+# low contrast or noisy, and only when the caller requested that filter.
+
+# Minimum paper-to-ink separation (grey levels) treated as already high contrast. Kept modest so
+# thin anti-aliased monospace strokes on clean scans are never mistaken for faded print.
+_PIL_HIGH_CONTRAST_SPAN = 100.0
+# Minimum separation from paper for a pixel to count as ink (raised further on grainy paper).
+_PIL_MIN_INK_MARGIN = 24.0
+# Above this robust paper grain sigma the page is considered grainy.
+_PIL_GRAIN_SIGMA_NOISY = 10.0
+# Isolated single dark pixels (pepper). Tiny decimal points and commas are also single pixels, so
+# speckle must be numerous AND either dominate the dark pixels or cover a large share of the page.
+_PIL_SPECKLE_MIN_COUNT = 16
+_PIL_SPECKLE_RATIO_MIN = 2e-4
+_PIL_SPECKLE_SHARE_OF_INK = 0.15
+_PIL_SPECKLE_RATIO_HEAVY = 5e-3
+# Upper bound on the linear stretch gain so faint pages do not turn grain into static.
+_PIL_MAX_STRETCH_GAIN = 8.0
+
+
+@dataclass(frozen=True)
+class _PilScanStats:
+    paper_level: float
+    ink_level: float
+    ink_pixels: int
+    grain_sigma: float
+    speckle_count: int
+    speckle_ratio: float
+    speckle_share_of_ink: float
+
+    @property
+    def has_ink(self) -> bool:
+        return self.ink_pixels > 0
+
+    @property
+    def contrast_span(self) -> float:
+        return max(0.0, self.paper_level - self.ink_level) if self.has_ink else 0.0
+
+    @property
+    def is_low_contrast(self) -> bool:
+        return self.has_ink and self.contrast_span < _PIL_HIGH_CONTRAST_SPAN
+
+    @property
+    def is_noisy(self) -> bool:
+        if self.grain_sigma > _PIL_GRAIN_SIGMA_NOISY:
+            return True
+        if self.speckle_count < _PIL_SPECKLE_MIN_COUNT:
+            return False
+        if self.speckle_ratio > _PIL_SPECKLE_RATIO_HEAVY:
+            return True
+        return self.speckle_ratio > _PIL_SPECKLE_RATIO_MIN and self.speckle_share_of_ink > _PIL_SPECKLE_SHARE_OF_INK
+
+
+def _pil_grain_sigma(arr: np.ndarray) -> float:
+    """Robust grain sigma from neighbouring-pixel differences (flat regions dominate the median)."""
+    if arr.shape[1] < 2:
+        return 0.0
+    diffs = np.abs(np.diff(arr.astype(np.int16), axis=1))
+    return float(np.median(diffs)) / (0.6745 * math.sqrt(2.0))
+
+
+def _pil_isolated_pixels(mask: np.ndarray) -> int:
+    """Count True pixels with no True 8-neighbour (single-pixel specks)."""
+    h, w = mask.shape
+    if h < 3 or w < 3:
+        return 0
+    padded = np.pad(mask, 1, mode="constant", constant_values=False).astype(np.uint8)
+    neighbours = np.zeros((h, w), dtype=np.uint8)
+    for dy in (0, 1, 2):
+        for dx in (0, 1, 2):
+            if dy == 1 and dx == 1:
+                continue
+            neighbours += padded[dy : dy + h, dx : dx + w]
+    return int(np.count_nonzero(mask & (neighbours == 0)))
+
+
+def _measure_pil_scan(arr: np.ndarray) -> _PilScanStats:
+    """Measure paper level, ink level, grain and speckle on a dark-ink-on-light grayscale page."""
+    total = int(arr.size)
+    if total == 0:
+        return _PilScanStats(255.0, 255.0, 0, 0.0, 0, 0.0, 0.0)
+    # Paper = 90th percentile, robust to sparse pages (ink << 1%) and to dense crops (ink up to ~90%).
+    paper = float(np.percentile(arr, 90))
+    sigma = _pil_grain_sigma(arr)
+    margin = max(_PIL_MIN_INK_MARGIN, 4.0 * sigma)
+    ink_mask = arr < (paper - margin)
+    ink_pixels = int(np.count_nonzero(ink_mask))
+    # A handful of stray pixels is not measurable ink (blank page with scanner dust).
+    if ink_pixels < max(4, int(total * 1e-5)):
+        return _PilScanStats(paper, paper, 0, sigma, 0, 0.0, 0.0)
+    # Ink level from the ink pixels themselves, never from whole-page percentiles, so sparse
+    # text on a bright background cannot pull the black point onto the paper.
+    ink = float(np.percentile(arr[ink_mask], 5))
+    mid = (paper + ink) * 0.5
+    dark = arr < mid
+    # Only dark specks count. Single light pixels inside ink are often the counters of small
+    # digits ("0", "8", "$"), which a median filter would erase.
+    isolated = _pil_isolated_pixels(dark)
+    dark_count = max(1, int(np.count_nonzero(dark)))
+    return _PilScanStats(
+        paper_level=paper,
+        ink_level=ink,
+        ink_pixels=ink_pixels,
+        grain_sigma=sigma,
+        speckle_count=isolated,
+        speckle_ratio=isolated / total,
+        speckle_share_of_ink=isolated / dark_count,
+    )
+
+
+def _pil_linear_stretch(work: Image.Image, stats: _PilScanStats) -> Image.Image:
+    """Map measured ink to black and measured paper to white without percentile clipping."""
+    hi = stats.paper_level
+    lo = min(stats.ink_level, hi - 255.0 / _PIL_MAX_STRETCH_GAIN)
+    span = max(hi - lo, 1.0)
+    lut = [int(max(0.0, min(255.0, round((i - lo) * 255.0 / span)))) for i in range(256)]
+    return work.point(lut)
+
+
+def _preprocess_pil_fallback(display_img: Image.Image, opts: PreprocessOptions) -> PreprocessResult:
+    """Pure-permissive Pillow + NumPy preprocessing (zero LGPL/OpenCV dependency).
+
+    Clean high-contrast grayscale is returned unchanged as the primary OCR input. Median
+    denoising and contrast stretching run only when requested *and* measured as needed.
+    """
+    steps: list[str] = []
+    work = display_img.convert("L")
+    inverted = False
+    if opts.handle_inverted and float(np.mean(np.asarray(work, dtype=np.float32))) < 95.0:
+        work = ImageOps.invert(work)
+        inverted = True
+        steps.append("inverted_polarity_flipped_pil")
+
+    stats = _measure_pil_scan(np.asarray(work, dtype=np.uint8))
+    filtered = False
+
+    if opts.denoise and stats.is_noisy:
+        work = work.filter(ImageFilter.MedianFilter(size=3))
+        steps.append("denoised_median_pil")
+        filtered = True
+        stats = _measure_pil_scan(np.asarray(work, dtype=np.uint8))
+
+    if opts.enhance_contrast and stats.is_low_contrast:
+        work = _pil_linear_stretch(work, stats)
+        steps.append("contrast_measured_stretch_pil")
+        filtered = True
+
+    if not filtered:
+        if not stats.has_ink:
+            steps.append("blank_page_preserved_pil")
+        elif stats.is_low_contrast or stats.is_noisy:
+            steps.append("unfiltered_by_request_pil")
+        else:
+            steps.append("clean_high_contrast_preserved_pil")
+
+    return PreprocessResult(
+        ocr_image=work,
+        display_image=display_img,
+        inverted_detected=inverted,
+        scale_factor=1.0,
+        steps=steps + ["permissive_pil_mode"],
+    )
+
+
 def preprocess_for_ocr(image: Image.Image, options: PreprocessOptions | None = None) -> PreprocessResult:
     """Run the configurable local OpenCV preprocessing pipeline on a PIL page image."""
     opts = options or PreprocessOptions()
@@ -242,23 +409,7 @@ def preprocess_for_ocr(image: Image.Image, options: PreprocessOptions | None = N
     rgb = image.convert("RGB")
     display_img = rgb.copy() if opts.preserve_color else rgb.convert("L")
     if cv2 is None:
-        # Pure-permissive Pillow + NumPy preprocessing mode (zero LGPL/OpenCV dependency!)
-        work = display_img.convert("L")
-        if opts.handle_inverted and float(np.mean(np.asarray(work, dtype=np.float32))) < 95.0:
-            work = ImageOps.invert(work)
-            steps.append("inverted_polarity_flipped_pil")
-        if opts.enhance_contrast:
-            work = ImageOps.autocontrast(work, cutoff=1)
-            steps.append("contrast_autocontrast_pil")
-        if opts.denoise:
-            work = work.filter(ImageFilter.MedianFilter(size=3))
-            steps.append("denoised_median_pil")
-        return PreprocessResult(
-            ocr_image=work,
-            display_image=display_img,
-            scale_factor=1.0,
-            steps=steps + ["permissive_pil_mode"],
-        )
+        return _preprocess_pil_fallback(display_img, opts)
 
     gray = np.asarray(rgb.convert("L"), dtype=np.uint8)
 
