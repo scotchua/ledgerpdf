@@ -256,6 +256,36 @@ _PIL_SPECKLE_SHARE_OF_INK = 0.15
 _PIL_SPECKLE_RATIO_HEAVY = 5e-3
 # Upper bound on the linear stretch gain so faint pages do not turn grain into static.
 _PIL_MAX_STRETCH_GAIN = 8.0
+# Resampled or JPEG-smoothed grain is spatially correlated, so adjacent-pixel differences
+# under-read it. Grain is also measured at these pixel lags, on paper-only pairs (pixels within
+# this many grey levels of paper), so dark ink edges cannot inflate the estimate on dense crops.
+_PIL_GRAIN_LAGS = (2, 3, 4)
+_PIL_GRAIN_PAPER_BAND = 96.0
+
+# Directional (left-right) shadow: per-column paper level is the 80th percentile of the column.
+# Applied only when nearly every column is dominated by paper near that level, the paper level
+# falls off by a measurable amount and the fall-off is gradual (a hard step is a shaded table
+# column or a scanner edge, not illumination).
+_PIL_SHADOW_PAPER_PERCENTILE = 80.0
+_PIL_SHADOW_MIN_SUPPORT = 0.5
+_PIL_SHADOW_SUPPORTED_COLUMNS = 0.9
+_PIL_SHADOW_MIN_PAPER = 140.0
+_PIL_SHADOW_MAX_JUMP_SHARE = 0.5
+_PIL_SHADOW_MAX_GAIN = 4.0
+
+# Fold creases: long, narrow, shallow-sloped grey lines on bright paper. Exactly axis-aligned
+# lines are treated as rulings and never touched; detected creases are suppressed only in the
+# runs where they touch ink, and only pixels no darker than the crease itself are changed.
+_PIL_CREASE_MIN_PAPER = 160.0
+_PIL_CREASE_DARK_FRACTION = 0.35
+_PIL_CREASE_MAX_SLOPE = 0.07
+_PIL_CREASE_MIN_LENGTH_SHARE = 0.25
+_PIL_CREASE_MIN_EXTENT_SHARE = 0.4
+_PIL_CREASE_MAX_GAP_SHARE = 0.15
+_PIL_CREASE_MIN_DRIFT_PX = 2.0
+_PIL_CREASE_MAX_RIDGE_SHARE = 0.02
+_PIL_CREASE_MAX_LINES = 3
+_PIL_CREASE_MAX_CANDIDATES = 5
 
 
 @dataclass(frozen=True)
@@ -292,11 +322,36 @@ class _PilScanStats:
 
 
 def _pil_grain_sigma(arr: np.ndarray) -> float:
-    """Robust grain sigma from neighbouring-pixel differences (flat regions dominate the median)."""
+    """Robust grain sigma from pixel differences (flat regions dominate the median).
+
+    The adjacent-pixel estimate is kept, and the result is the maximum of it and paper-only
+    estimates at a few larger lags, which see correlated (resampled / JPEG) grain that adjacent
+    differences miss. Flat clean paper gives zero at every lag.
+    """
     if arr.shape[1] < 2:
         return 0.0
-    diffs = np.abs(np.diff(arr.astype(np.int16), axis=1))
-    return float(np.median(diffs)) / (0.6745 * math.sqrt(2.0))
+    a = arr.astype(np.int16)
+    norm = 0.6745 * math.sqrt(2.0)
+    best = float(np.median(np.abs(np.diff(a, axis=1)))) / norm
+    h, w = a.shape
+    paper = float(np.percentile(a, 90))
+    ok = a >= paper - max(_PIL_GRAIN_PAPER_BAND, 6.0 * best)
+    min_pairs = max(64, int(a.size * 0.05))
+    for lag in _PIL_GRAIN_LAGS:
+        parts: list[np.ndarray] = []
+        if w > lag:
+            pair_ok = ok[:, lag:] & ok[:, :-lag]
+            parts.append(np.abs(a[:, lag:] - a[:, :-lag])[pair_ok])
+        if h > lag:
+            pair_ok = ok[lag:, :] & ok[:-lag, :]
+            parts.append(np.abs(a[lag:, :] - a[:-lag, :])[pair_ok])
+        if not parts:
+            continue
+        d = np.concatenate(parts)
+        if d.size < min_pairs:
+            continue
+        best = max(best, float(np.median(d)) / norm)
+    return best
 
 
 def _pil_isolated_pixels(mask: np.ndarray) -> int:
@@ -357,11 +412,229 @@ def _pil_linear_stretch(work: Image.Image, stats: _PilScanStats) -> Image.Image:
     return work.point(lut)
 
 
+def _pil_running_median(values: np.ndarray, win: int) -> np.ndarray:
+    """Edge-padded running median (same length as ``values``)."""
+    from numpy.lib.stride_tricks import sliding_window_view
+
+    half = max(0, win // 2)
+    padded = np.pad(values, half, mode="edge")
+    return np.median(sliding_window_view(padded, 2 * half + 1), axis=1)
+
+
+def _pil_column_shadow_gain(arr: np.ndarray, stats: _PilScanStats) -> np.ndarray | None:
+    """Per-column multiplicative gain that lifts a measured left-right shadow back to paper.
+
+    Returns None unless the page shows a gradual paper fall-off with a strong paper signal in
+    nearly every column. Flat (clean) paper always returns None.
+    """
+    h, w = arr.shape
+    if h < 32 or w < 32:
+        return None
+    a = arr.astype(np.float32)
+    col = np.percentile(a, _PIL_SHADOW_PAPER_PERCENTILE, axis=0).astype(np.float32)
+    band = max(12.0, 3.0 * stats.grain_sigma)
+    support = np.mean(np.abs(a - col[None, :]) <= band, axis=0)
+    if float(np.mean(support >= _PIL_SHADOW_MIN_SUPPORT)) < _PIL_SHADOW_SUPPORTED_COLUMNS:
+        return None
+    # Running median removes narrow dips (vertical rulings, dense digit columns).
+    profile = _pil_running_median(col, max(9, (w // 40) | 1))
+    target = float(np.max(profile))
+    drop = target - float(np.min(profile))
+    if target < _PIL_SHADOW_MIN_PAPER or drop < max(_PIL_MIN_INK_MARGIN, 3.0 * stats.grain_sigma):
+        return None
+    lag = max(4, w // 40)
+    jump = float(np.max(np.abs(profile[lag:] - profile[:-lag])))
+    if jump > _PIL_SHADOW_MAX_JUMP_SHARE * drop:
+        return None
+    return np.clip(target / np.maximum(profile, 1.0), 1.0, _PIL_SHADOW_MAX_GAIN).astype(np.float32)
+
+
+def _pil_apply_column_gain(arr: np.ndarray, gain: np.ndarray) -> np.ndarray:
+    scaled = arr.astype(np.float32) * gain[None, :]
+    return np.clip(np.rint(scaled), 0, 255).astype(np.uint8)
+
+
+def _pil_crease_ridges(a: np.ndarray, paper_floor: float, dark_cut: float) -> np.ndarray:
+    """Pale pixels on a thin horizontal-ish ridge: paper within 2-4 rows above and below, no ink adjacent."""
+    h = a.shape[0]
+    pale = (a <= paper_floor) & (a > dark_cut)
+    if not pale.any():
+        return pale
+    p = np.pad(a, ((4, 4), (0, 0)), mode="edge")
+
+    def row(offset: int) -> np.ndarray:
+        return p[4 + offset : 4 + offset + h]
+
+    up_paper = (row(-2) > paper_floor) | (row(-3) > paper_floor) | (row(-4) > paper_floor)
+    down_paper = (row(2) > paper_floor) | (row(3) > paper_floor) | (row(4) > paper_floor)
+    return pale & (row(-1) > dark_cut) & (row(1) > dark_cut) & up_paper & down_paper
+
+
+def _pil_clean_crease_line(
+    a: np.ndarray,
+    out: np.ndarray,
+    ridge: np.ndarray,
+    slope: float,
+    intercept: float,
+    cx: float,
+    paper: float,
+    paper_floor: float,
+    dark_cut: float,
+    min_len: int,
+) -> bool:
+    """Validate one candidate line ``y = intercept + slope * (x - cx)`` and suppress it near ink.
+
+    Reads the unmodified page ``a`` and writes only to ``out``. Returns True if pixels changed.
+    """
+    h, w = a.shape
+    k = 7
+    xs_all = np.arange(w)
+    yc = np.rint(intercept + slope * (xs_all - cx)).astype(np.int64)
+    inb = (yc - k >= 0) & (yc + k < h)
+    cols = xs_all[inb]
+    if cols.size < min_len:
+        return False
+    rows = yc[inb][None, :] + np.arange(-k, k + 1)[:, None]
+    colgrid = np.broadcast_to(cols[None, :], rows.shape)
+    vals = a[rows, colgrid]
+    ridge_col = ridge[rows[k - 1 : k + 2], colgrid[k - 1 : k + 2]].any(axis=0)
+    n_ridge = int(np.count_nonzero(ridge_col))
+    if n_ridge < min_len:
+        return False
+
+    # Crease band: contiguous rows around the centre that are pale on most ridge columns.
+    frac = np.mean(vals[:, ridge_col] <= paper_floor, axis=1)
+    c0 = k - 1 + int(np.argmax(frac[k - 1 : k + 2]))
+    lo = hi = c0
+    while lo - 1 >= k - 4 and frac[lo - 1] >= 0.35:
+        lo -= 1
+    while hi + 1 <= k + 4 and frac[hi + 1] >= 0.35:
+        hi += 1
+    band_min = vals[lo : hi + 1].min(axis=0)
+    core = float(np.median(band_min[ridge_col]))
+    if not (dark_cut < core <= paper_floor):
+        return False  # not a pale grey line
+
+    ridge_pos = np.nonzero(ridge_col)[0]
+    first, last = int(ridge_pos[0]), int(ridge_pos[-1])
+    extent = int(cols[last] - cols[first]) + 1
+    if extent < _PIL_CREASE_MIN_EXTENT_SHARE * w:
+        return False  # not long
+    if abs(slope) * extent < _PIL_CREASE_MIN_DRIFT_PX:
+        return False  # axis-aligned: an ordinary ruling, never altered
+    seg = slice(first, last + 1)
+    if float(np.mean(band_min[seg] > paper_floor)) > _PIL_CREASE_MAX_GAP_SHARE:
+        return False  # dashed or dotted (leaders, dashed rules), not a continuous fold
+    # A thin dark line with paper on both sides along most of its course is an anti-aliased rule.
+    dark_thin = (band_min <= dark_cut) & (vals[lo - 3] > paper_floor) & (vals[hi + 3] > paper_floor)
+    if int(np.count_nonzero(dark_thin[seg])) > 0.5 * n_ridge:
+        return False
+
+    # Pixels darker than this are ink (or ink crossing the crease) and are never touched.
+    threshold = max(dark_cut + 1.0, core - max(8.0, 0.5 * (paper - core)))
+    window = vals[lo - 1 : hi + 2]
+    band_h = hi - lo + 1
+    pad = max(3, band_h + 1)
+    merge_gap = max(6, 3 * band_h + 2)
+    lo_lim = max(0, first - pad)
+    hi_lim = min(cols.size - 1, last + pad)
+    ink_col = (window < threshold).any(axis=0)
+    ink_col[:lo_lim] = False
+    ink_col[hi_lim + 1 :] = False
+    ink_pos = np.nonzero(ink_col)[0]
+    if ink_pos.size == 0:
+        return False  # crease never touches ink: leave it as scanned
+    breaks = np.nonzero(np.diff(ink_pos) > merge_gap)[0]
+    starts = np.concatenate(([ink_pos[0]], ink_pos[breaks + 1]))
+    ends = np.concatenate((ink_pos[breaks], [ink_pos[-1]]))
+    affected = np.zeros(cols.size, dtype=bool)
+    for s, e in zip(starts, ends):
+        affected[max(lo_lim, int(s) - pad) : min(hi_lim, int(e) + pad) + 1] = True
+
+    paper_fill = int(round(min(255.0, paper)))
+    mask = (window >= threshold) & (window < paper_fill) & affected[None, :]
+    if not mask.any():
+        return False
+    out[rows[lo - 1 : hi + 2][mask], colgrid[lo - 1 : hi + 2][mask]] = paper_fill
+    return True
+
+
+def _pil_suppress_fold_creases(arr: np.ndarray, stats: _PilScanStats) -> tuple[np.ndarray, int]:
+    """Find long shallow-sloped pale grey lines on bright paper and whiten them where they touch ink.
+
+    Returns the (possibly unchanged) page and the number of creases suppressed. Darker ink,
+    axis-aligned rulings and crease segments away from ink are left exactly as scanned.
+    """
+    h, w = arr.shape
+    if h < 24 or w < 64 or not stats.has_ink:
+        return arr, 0
+    paper = stats.paper_level
+    span = stats.contrast_span
+    if paper < _PIL_CREASE_MIN_PAPER or span < 3.0 * _PIL_MIN_INK_MARGIN:
+        return arr, 0
+    paper_floor = paper - max(12.0, 3.0 * stats.grain_sigma)
+    dark_cut = stats.ink_level + _PIL_CREASE_DARK_FRACTION * span
+    if paper_floor <= dark_cut:
+        return arr, 0
+    a = arr.astype(np.int16)
+    ridge = _pil_crease_ridges(a, paper_floor, dark_cut)
+    ys, xs = np.nonzero(ridge)
+    min_len = max(48, int(math.ceil(_PIL_CREASE_MIN_LENGTH_SHARE * w)))
+    if ys.size < min_len or ys.size > _PIL_CREASE_MAX_RIDGE_SHARE * h * w:
+        return arr, 0
+
+    cx = (w - 1) * 0.5
+    xc_all = xs.astype(np.float64) - cx
+    # Slope step keeps end-to-end drift resolution under one pixel; search smallest |slope| first
+    # so ties resolve toward axis-aligned (and are then rejected as rulings).
+    n_half = int(math.ceil(_PIL_CREASE_MAX_SLOPE * w / 0.75))
+    slopes = np.linspace(-_PIL_CREASE_MAX_SLOPE, _PIL_CREASE_MAX_SLOPE, 2 * n_half + 1)
+    slopes = slopes[np.argsort(np.abs(slopes), kind="stable")]
+    off = int(math.ceil(_PIL_CREASE_MAX_SLOPE * cx)) + 2
+
+    out = a.copy()
+    remaining = np.ones(ys.size, dtype=bool)
+    suppressed = 0
+    for _ in range(_PIL_CREASE_MAX_CANDIDATES):
+        idx = np.nonzero(remaining)[0]
+        if idx.size < min_len:
+            break
+        sy = ys[idx]
+        sxc = xc_all[idx]
+        best_count, best_s, best_r = 0, 0.0, 0
+        for s in slopes:
+            r = sy - np.rint(s * sxc).astype(np.int64) + off
+            counts = np.bincount(r, minlength=h + 2 * off)
+            i = int(np.argmax(counts))
+            if counts[i] > best_count:
+                best_count, best_s, best_r = int(counts[i]), float(s), i - off
+        if best_count < min_len // 2:
+            break
+        near = np.abs(sy - (best_r + np.rint(best_s * sxc))) <= 3
+        if np.count_nonzero(near) >= 2 and float(np.ptp(sxc[near])) >= min_len * 0.5:
+            # Least-squares refinement on the supporting ridge pixels gives the true centre line
+            # and an exact zero slope for axis-aligned rulings.
+            fit_slope, fit_intercept = np.polyfit(sxc[near], sy[near].astype(np.float64), 1)
+            slope = float(np.clip(fit_slope, -_PIL_CREASE_MAX_SLOPE, _PIL_CREASE_MAX_SLOPE))
+            intercept = float(fit_intercept)
+            if _pil_clean_crease_line(a, out, ridge, slope, intercept, cx, paper, paper_floor, dark_cut, min_len):
+                suppressed += 1
+            near |= np.abs(sy - (intercept + slope * sxc)) <= 4
+        remaining[idx[near]] = False
+        if suppressed >= _PIL_CREASE_MAX_LINES:
+            break
+    if suppressed == 0:
+        return arr, 0
+    return out.astype(np.uint8), suppressed
+
+
 def _preprocess_pil_fallback(display_img: Image.Image, opts: PreprocessOptions) -> PreprocessResult:
     """Pure-permissive Pillow + NumPy preprocessing (zero LGPL/OpenCV dependency).
 
     Clean high-contrast grayscale is returned unchanged as the primary OCR input. Median
-    denoising and contrast stretching run only when requested *and* measured as needed.
+    denoising, column shadow normalization, fold-crease suppression and contrast stretching run
+    only when requested *and* measured as needed. No step moves, crops or rescales pixels, so
+    OCR boxes keep the identity mapping to the original page.
     """
     steps: list[str] = []
     work = display_img.convert("L")
@@ -379,6 +652,23 @@ def _preprocess_pil_fallback(display_img: Image.Image, opts: PreprocessOptions) 
         steps.append("denoised_median_pil")
         filtered = True
         stats = _measure_pil_scan(np.asarray(work, dtype=np.uint8))
+
+    if opts.reduce_shadows:
+        arr = np.asarray(work, dtype=np.uint8)
+        gain = _pil_column_shadow_gain(arr, stats)
+        if gain is not None:
+            work = Image.fromarray(_pil_apply_column_gain(arr, gain))
+            steps.append("shadow_columns_normalized_pil")
+            filtered = True
+            stats = _measure_pil_scan(np.asarray(work, dtype=np.uint8))
+
+    if opts.denoise:
+        cleaned, n_creases = _pil_suppress_fold_creases(np.asarray(work, dtype=np.uint8), stats)
+        if n_creases:
+            work = Image.fromarray(cleaned)
+            steps.append(f"fold_creases_suppressed_pil:{n_creases}")
+            filtered = True
+            stats = _measure_pil_scan(np.asarray(work, dtype=np.uint8))
 
     if opts.enhance_contrast and stats.is_low_contrast:
         work = _pil_linear_stretch(work, stats)
