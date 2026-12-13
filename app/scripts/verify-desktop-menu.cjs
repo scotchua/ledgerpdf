@@ -70,6 +70,12 @@ async function run(win) {
     }
     throw new Error('Thumbnail rail did not settle')
   }
+  // Desktop menu shortcuts require the visible rail. Small CI displays can
+  // clamp even a hidden 1440px window to the compact layout (<= 1100px).
+  const width = await evaluate('window.innerWidth')
+  if (width <= 1100) win.webContents.setZoomFactor(win.webContents.getZoomFactor() * width / 1440)
+  await until('document.querySelector(".thumb")?.getBoundingClientRect().width > 0')
+  await settleRail()
   await click('.thumb')
   invoke('Pages', 'Rotate Right')
   await until(rotated)
