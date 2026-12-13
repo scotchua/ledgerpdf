@@ -320,8 +320,12 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     if (!binderPage?.available) return null
     const chosen = await window.wpt.editCopyOpenOriginal(binderPage.request)
     if (chosen.sha256 !== binderPage.request.sha256 || chosen.pageIndex !== binderPage.request.sourceIndex ||
-        chosen.pageCount !== binderPage.request.pageCount)
+        chosen.pageCount !== binderPage.request.pageCount) {
+      // A returned selection means main has switched. Do not keep a stale Save
+      // action even if a malformed IPC reply contradicts the verified claim.
+      invalidate()
       throw new Error('The original PDF no longer matches this binder page. Choose the PDF yourself.')
+    }
     return () => startSource({ sourceId: chosen.sourceId, name: chosen.name }, chosen.pageIndex, chosen.sha256,
       { pageNumber: binderPage.pageNumber, folder: chosen.folder, sourcePage: chosen.pageIndex + 1, sourcePages: chosen.pageCount })
   }, originalErrorText)
@@ -331,8 +335,10 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     const chosen = await window.wpt.editCopyChooseOriginal(reboundPage.recorded)
     const outcome = chooseOriginalOutcome(chosen, reboundPage.recorded)
     if (outcome === 'keep' || !chosen) return null
-    if (outcome === 'reject')
+    if (outcome === 'reject') {
+      invalidate()
       throw new Error('The chosen PDF does not match this binder page. Choose the PDF yourself.')
+    }
     return () => startSource({ sourceId: chosen.sourceId, name: chosen.name }, chosen.pageIndex, chosen.sha256,
       { pageNumber: reboundPage.pageNumber, folder: chosen.folder, sourcePage: chosen.pageIndex + 1, sourcePages: chosen.pageCount })
   }, originalErrorText)

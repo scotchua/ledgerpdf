@@ -369,6 +369,26 @@ try {
   assert.equal(savedDuringPick.output, raceOutput)
   assert.ok((await call('editCopy:continue', id, savedDuringPick.continueId)).sourceId)
 
+  // A successful switch, even to identical bytes, revokes the old preview.
+  id = await open()
+  const oldText = await call('editCopy:preview', id, pendingEdit)
+  const unused = out('stale-preview.pdf')
+  sequence(unused)
+  const switched = await open()
+  assert.notEqual(switched, id)
+  assert.equal(commands.at(-1).includePageImage, false)
+  assert.equal(commands.at(-1).targetLimit, 1)
+  await assert.rejects(call('editCopy:save', id, pendingEdit, oldText.previewId), /Select the saved PDF/)
+  await assert.rejects(call('editCopy:save', switched, pendingEdit, oldText.previewId), /Preview/)
+  const originalPng = await call('imageCopy:choose', switched)
+  const stalePngEdit = { pageIndex: 0, targetId: 'image-1', expectedSha256: sourceSha,
+    replacementId: originalPng.replacementId, expectedReplacementSha256: originalPng.sha256 }
+  const oldImage = await call('imageCopy:preview', switched, stalePngEdit)
+  const nextPng = await call('imageCopy:choose', switched, oldImage.previewId)
+  assert.notEqual(originalPng.replacementId, nextPng.replacementId)
+  await assert.rejects(call('imageCopy:save', switched, stalePngEdit, oldImage.previewId), /Preview/)
+  assert.equal(await exists(unused), false)
+
   // 5. Outside the hidden development build the scripted variables are ignored: the real dialogs run.
   register(registerEditCopyIpc, false)
   sequence(out('ignored-a.pdf'), out('ignored-b.pdf'))

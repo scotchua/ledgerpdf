@@ -347,8 +347,10 @@ export function registerEditCopyIpc({ assertTrusted, runEngine, dialog, defaultD
     if (choices.get(event.sender) !== choice) throw new Error('The PDF selection changed. Choose it again.')
     // Leave an existing choice usable until the engine can actually read the new PDF.
     const source: SourceSelection = { id: randomUUID(), ...picked, previewGeneration: 0 }
-    if (previous) {
-      const args = { path: picked.canonical, pageIndex: 0, targetOffset: 0, includePageImage: true }
+    // Only protect a reviewed edit. Ordinary first picks and unreviewed switches
+    // keep the normal lazy read. Probe the active editor without rendering twice.
+    if (previous?.preview) {
+      const args = { path: picked.canonical, pageIndex: 0, targetOffset: 0, targetLimit: 1, includePageImage: false }
       const result = mode === 'image'
         ? await imageEngine<ImageCopyTargets>({ cmd: 'image_copy_targets', ...args })
         : await engine<EditCopyTargets>({ cmd: 'edit_copy_targets', ...args })
