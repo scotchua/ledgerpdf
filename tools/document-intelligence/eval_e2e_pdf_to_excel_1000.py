@@ -241,7 +241,7 @@ def _run_scanned_e2e_doc(doc_idx: int, root: Path) -> dict[str, Any]:
     expected_cells = sum(1 + len(r.values) for r in expected_rows)
     if tbl_sheets:
         # The source schedule has no column-heading row, so the intended rows are 1..N.
-        ver = verify_reopened_schedule(wb[tbl_sheets[0]], expected_rows, first_row=1)
+        ver = verify_reopened_schedule(wb[tbl_sheets[0]], expected_rows, first_row=1, scanned_labels=True)
         verified = ver.verified_cells
         mismatches = list(ver.mismatches)
     else:

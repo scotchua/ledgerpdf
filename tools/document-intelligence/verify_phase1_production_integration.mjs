@@ -1,8 +1,10 @@
 /**
  * Phase 1 Production Integration Verification (Milestones 50, 52, 53 — DI-001, DI-006, DI-015):
  * 1. Verifies production MCP tool registration (`registerDocumentIntelligenceMcpTools` + `tool-groups.ts`)
- *    dispatching real protocol calls to `python3 -m workpaper_engine.cli` (32 tools, Zod schema check,
- *    approved roots, preview -> confirm -> reopen, sibling denial, audit trail).
+ *    dispatching real protocol calls to `<engine/.venv interpreter> -m workpaper_engine.cli` (32 tools,
+ *    Zod schema check, approved roots, preview -> confirm -> reopen, sibling denial, audit trail).
+ *    App dependencies and esbuild resolve only from this repository's app/node_modules, and the
+ *    temporary bundle is written under app/build so it never resolves modules from elsewhere.
  * 2. Verifies genuine native calculator tape integration (`tape-bridge.ts` -> LedgerPDF's real `session.ts`)
  *    including the MANDATORY $250 UNRESOLVED DISCREPANCY REGRESSION across all 6 required operations:
  *    - Mark page Reviewed
@@ -16,52 +18,80 @@
 
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { execFileSync, spawnSync } from 'node:child_process'
+import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
+import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(__dirname, '../..')
+const APP_DIR = path.join(REPO_ROOT, 'app')
 const ENGINE_DIR = path.join(REPO_ROOT, 'engine')
-const TMP_BUILD = fs.mkdtempSync(path.join(os.tmpdir(), 'ledgerpdf-phase1-verify-'))
+const NODE_MODULES_ROOT = path.join(REPO_ROOT, 'app/node_modules')
+const ENGINE_PYTHON = process.platform === 'win32'
+  ? path.join(ENGINE_DIR, '.venv', 'Scripts', 'python.exe')
+  : path.join(ENGINE_DIR, '.venv', 'bin', 'python')
+// Same shape as the app's dev engine spawn: cwd and PYTHONPATH are the engine directory only.
+const ENGINE_ENV = { ...process.env, PYTHONPATH: ENGINE_DIR }
 
-function resolveNodeModulesRoot() {
-  const candidates = [
-    path.join(REPO_ROOT, 'app/node_modules'),
-    ...(process.env.NODE_PATH ? process.env.NODE_PATH.split(path.delimiter).filter(Boolean) : []),
-    '/app/node_modules',
-  ]
-  for (const dir of candidates) {
-    if (fs.existsSync(dir)) return dir
+if (!fs.existsSync(NODE_MODULES_ROOT)) {
+  throw new Error(`App dependencies are not installed at ${NODE_MODULES_ROOT}. Run \`npm ci\` in app/ first.`)
+}
+if (!fs.existsSync(ENGINE_PYTHON)) {
+  throw new Error(
+    `Engine interpreter is missing at ${ENGINE_PYTHON}. Create engine/.venv and install engine/requirements.lock with --require-hashes.`
+  )
+}
+
+function assertInside(root, target, label) {
+  const rel = path.relative(fs.realpathSync(root), fs.realpathSync(target))
+  if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error(`${label} resolved outside ${root}: ${target}`)
   }
-  throw new Error(`Could not locate node_modules in: ${candidates.join(', ')}`)
 }
 
-function resolveEsbuildBin(nmRoot) {
-  const binName = process.platform === 'win32' ? 'esbuild.cmd' : 'esbuild'
-  const localBin = path.join(nmRoot, '.bin', binName)
-  return fs.existsSync(localBin) ? localBin : binName
-}
+// The bundle lives under app/build (gitignored, not packaged) so any runtime resolution walks up to
+// this repository's app/node_modules, never a global or container-specific location.
+const BUILD_PARENT = path.join(APP_DIR, 'build')
+fs.mkdirSync(BUILD_PARENT, { recursive: true })
+const TMP_BUILD = fs.mkdtempSync(path.join(BUILD_PARENT, 'phase1-verify-'))
+process.on('exit', () => fs.rmSync(TMP_BUILD, { recursive: true, force: true }))
 
-const NODE_MODULES_ROOT = resolveNodeModulesRoot()
-const ESBUILD_BIN = resolveEsbuildBin(NODE_MODULES_ROOT)
+// esbuild through its JS API from app/node_modules: no PATH lookup, no `.cmd` shim (Node refuses to
+// spawn those without a shell on Windows), and no quoting issues with spaces in the checkout path.
+const appRequire = createRequire(path.join(APP_DIR, 'package.json'))
+const esbuildEntry = appRequire.resolve('esbuild')
+assertInside(NODE_MODULES_ROOT, esbuildEntry, 'esbuild')
+const esbuild = appRequire(esbuildEntry)
 
 // Compile real TS modules with esbuild so Node executes the EXACT production TypeScript sources
-execFileSync(ESBUILD_BIN, [
-  path.join(REPO_ROOT, 'app/src/mcp/document-intelligence.ts'),
-  path.join(REPO_ROOT, 'app/src/mcp/tool-groups.ts'),
-  path.join(REPO_ROOT, 'app/src/renderer/src/session.ts'),
-  path.join(REPO_ROOT, 'app/src/renderer/src/footing-exceptions.ts'),
-  path.join(REPO_ROOT, 'app/src/renderer/src/components/DocumentIntelligence/tape-bridge.ts'),
-  '--bundle',
-  '--platform=node',
-  '--format=cjs',
-  `--outdir=${TMP_BUILD}`
-], { env: { ...process.env, NODE_PATH: NODE_MODULES_ROOT }, stdio: 'pipe' })
+const built = esbuild.buildSync({
+  entryPoints: [
+    path.join(REPO_ROOT, 'app/src/mcp/document-intelligence.ts'),
+    path.join(REPO_ROOT, 'app/src/mcp/tool-groups.ts'),
+    path.join(REPO_ROOT, 'app/src/renderer/src/session.ts'),
+    path.join(REPO_ROOT, 'app/src/renderer/src/footing-exceptions.ts'),
+    path.join(REPO_ROOT, 'app/src/renderer/src/components/DocumentIntelligence/tape-bridge.ts')
+  ],
+  absWorkingDir: APP_DIR,
+  outbase: path.join(APP_DIR, 'src'),
+  bundle: true,
+  platform: 'node',
+  format: 'cjs',
+  outdir: TMP_BUILD,
+  nodePaths: [],
+  metafile: true,
+  logLevel: 'warning'
+})
+// Every bundled package must come from this repository's app/node_modules.
+for (const input of Object.keys(built.metafile.inputs)) {
+  if (input.split(/[\\/]/).includes('node_modules')) {
+    assertInside(NODE_MODULES_ROOT, path.resolve(APP_DIR, input), `Bundled dependency ${input}`)
+  }
+}
 
-const { createRequire } = await import('node:module')
 const require = createRequire(import.meta.url)
 
 const { registerDocumentIntelligenceMcpTools } = require(path.join(TMP_BUILD, 'mcp/document-intelligence.js'))
@@ -70,16 +100,37 @@ const sessionMod = require(path.join(TMP_BUILD, 'renderer/src/session.js'))
 const footingMod = require(path.join(TMP_BUILD, 'renderer/src/footing-exceptions.js'))
 const tapeBridge = require(path.join(TMP_BUILD, 'renderer/src/components/DocumentIntelligence/tape-bridge.js'))
 
-function runPythonEngine(command) {
-  const res = spawnSync('python3', ['-m', 'workpaper_engine.cli'], {
-    input: JSON.stringify(command),
+function runEnginePython(args, input) {
+  const res = spawnSync(ENGINE_PYTHON, args, {
+    input,
     cwd: ENGINE_DIR,
-    encoding: 'utf-8'
+    env: ENGINE_ENV,
+    encoding: 'utf-8',
+    maxBuffer: 64 * 1024 * 1024,
+    windowsHide: true
   })
-  if (!res.stdout.trim()) {
+  if (res.error) throw new Error(`Could not run ${ENGINE_PYTHON}: ${res.error.message}`)
+  if (res.signal) throw new Error(`${ENGINE_PYTHON} was killed by ${res.signal}: ${res.stderr}`)
+  return res
+}
+
+function runPythonEngine(command) {
+  const res = runEnginePython(['-m', 'workpaper_engine.cli'], JSON.stringify(command))
+  const stdout = res.stdout.trim()
+  if (!stdout) {
     throw new Error(`Engine returned empty stdout (rc=${res.status}): ${res.stderr}`)
   }
-  return JSON.parse(res.stdout)
+  let reply
+  try {
+    reply = JSON.parse(stdout)
+  } catch (err) {
+    throw new Error(`Engine returned non-JSON stdout (rc=${res.status}): ${stdout.slice(0, 500)}\n${res.stderr}`, { cause: err })
+  }
+  // The CLI exits 0 exactly when it reports ok; anything else is a crash, not a protocol reply.
+  if ((res.status === 0) !== (reply.ok === true)) {
+    throw new Error(`Engine exit code ${res.status} disagrees with ok=${reply.ok}: ${res.stderr}`)
+  }
+  return reply
 }
 
 // Create a real synthetic accounting PDF in an approved temp folder
@@ -88,10 +139,11 @@ const samplePdf = path.join(workDir, 'trial_balance.pdf')
 const siblingDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ledgerpdf-outside-'))
 const outsidePdf = path.join(siblingDir, 'outside.pdf')
 
-execFileSync('python3', ['-c', `
+const fixtureRun = runEnginePython(['-c', `
+import sys
 from reportlab.pdfgen import canvas
 from reportlab.lib.pagesizes import letter
-for p in [${JSON.stringify(samplePdf)}, ${JSON.stringify(outsidePdf)}]:
+for p in sys.argv[1:]:
     c = canvas.Canvas(p, pagesize=letter)
     c.setFont("Helvetica-Bold", 12)
     c.drawString(72, 740, "Trial Balance FY2025")
@@ -110,7 +162,8 @@ for p in [${JSON.stringify(samplePdf)}, ${JSON.stringify(outsidePdf)}]:
         y -= 20
     c.showPage()
     c.save()
-`], { stdio: 'pipe' })
+`, samplePdf, outsidePdf])
+assert.equal(fixtureRun.status, 0, `Fixture PDF generation failed (rc=${fixtureRun.status}): ${fixtureRun.stderr}`)
 
 const pdfSha = createHash('sha256').update(fs.readFileSync(samplePdf)).digest('hex')
 
@@ -191,6 +244,7 @@ sess = {
   sources: [
     {
       id: 'src_1',
+      kind: 'pdf',
       name: 'trial_balance.pdf',
       path: samplePdf,
       pageCount: 3,
@@ -198,9 +252,9 @@ sess = {
     }
   ],
   pages: [
-    { id: 'pg_1', source: 'src_1', index: 0, rotation: 0 },
-    { id: 'pg_2', source: 'src_1', index: 1, rotation: 0 },
-    { id: 'pg_3', source: 'src_1', index: 2, rotation: 0 }
+    { id: 'pg_1', source: 'src_1', index: 0, rotate: 0 },
+    { id: 'pg_2', source: 'src_1', index: 1, rotate: 0 },
+    { id: 'pg_3', source: 'src_1', index: 2, rotate: 0 }
   ],
   seq: 3
 }

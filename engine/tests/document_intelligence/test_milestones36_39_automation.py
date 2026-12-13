@@ -6,6 +6,7 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 from reportlab.lib.pagesizes import letter
@@ -220,7 +221,7 @@ class Milestones36to39AutomationTests(unittest.TestCase):
             runner1 = BatchQueueRunner(db, max_workers=2)
             runner1.enqueue(pdfs)
             # Simulate partial crash state directly in SQLite WAL
-            with sqlite3.connect(str(db)) as conn:
+            with closing(sqlite3.connect(str(db))) as conn:
                 rows = conn.execute("SELECT item_id FROM batch_items ORDER BY item_id").fetchall()
                 conn.execute("UPDATE batch_items SET status = 'completed', result_json = '{\"pre\": 1}' WHERE item_id IN (?, ?)", (rows[0][0], rows[1][0]))
                 conn.execute("UPDATE batch_items SET status = 'running', attempts = 1 WHERE item_id = ?", (rows[2][0],))

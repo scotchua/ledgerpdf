@@ -25,6 +25,8 @@ import os
 import secrets
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -102,34 +104,44 @@ class WriteAuthorizationManager:
         self._grants: dict[str, WriteAuthorizationGrant] = {}
         self._state_file: Path | None = Path(state_file) if state_file is not None else None
 
-    def _connect_db(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect_db(self) -> Iterator[sqlite3.Connection]:
+        """Yield a WAL connection that commits on success, rolls back on error, and always closes.
+
+        The connection is closed even when setup (chmod, PRAGMA, schema) fails, so the
+        grant store never stays locked on Windows waiting for garbage collection.
+        """
         assert self._state_file is not None
         self._state_file.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self._state_file), timeout=10.0)
         try:
-            os.chmod(self._state_file, 0o600)
-        except OSError:
-            pass
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS write_grants (
-                token TEXT PRIMARY KEY,
-                operation TEXT NOT NULL,
-                input_paths_json TEXT NOT NULL,
-                input_hashes_json TEXT NOT NULL,
-                output_path TEXT NOT NULL,
-                output_format TEXT NOT NULL,
-                overwrite INTEGER NOT NULL,
-                config_digest TEXT NOT NULL,
-                document_revision TEXT NOT NULL,
-                issued_at_utc TEXT NOT NULL,
-                expires_at_utc TEXT NOT NULL,
-                consumed INTEGER NOT NULL DEFAULT 0
+            try:
+                os.chmod(self._state_file, 0o600)
+            except OSError:
+                pass
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS write_grants (
+                    token TEXT PRIMARY KEY,
+                    operation TEXT NOT NULL,
+                    input_paths_json TEXT NOT NULL,
+                    input_hashes_json TEXT NOT NULL,
+                    output_path TEXT NOT NULL,
+                    output_format TEXT NOT NULL,
+                    overwrite INTEGER NOT NULL,
+                    config_digest TEXT NOT NULL,
+                    document_revision TEXT NOT NULL,
+                    issued_at_utc TEXT NOT NULL,
+                    expires_at_utc TEXT NOT NULL,
+                    consumed INTEGER NOT NULL DEFAULT 0
+                )
+                """
             )
-            """
-        )
-        return conn
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _save_grant_to_db(self, grant: WriteAuthorizationGrant) -> None:
         if self._state_file is None:

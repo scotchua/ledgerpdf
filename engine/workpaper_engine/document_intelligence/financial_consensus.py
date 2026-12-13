@@ -15,6 +15,8 @@ NONNEGOTIABLE RULES:
 - Never automatically replace a number solely because another number makes a
   statement balance (arithmetic is supporting evidence ONLY).
 - Never coerce an UNREADABLE token to Decimal("0").
+- Never emit a trusted exact Decimal from partial or malformed AMBIGUOUS evidence: the value is
+  withheld (exact_decimal=None) while raw observations and alternatives stay available for audit.
 """
 
 from __future__ import annotations
@@ -65,6 +67,42 @@ STATE_QUALIFICATION_RULES: dict[str, str] = {
         "Explicitly edited or confirmed by an authenticated human reviewer; original raw OCR evidence remains preserved."
     ),
 }
+
+# Reason attached whenever a parseable value exists in the evidence but is NOT emitted as exactDecimal.
+EXACT_DECIMAL_WITHHELD_REASON = "exact_decimal_withheld:partial_or_malformed_ambiguous_evidence"
+_WITHHELD_CONFIDENCE_CAP = 35.0
+
+
+def _digits(text: str) -> str:
+    return "".join(ch for ch in text if ch.isdigit())
+
+
+def _value_digits(value: Decimal) -> str:
+    return _digits(format(abs(value), "f"))
+
+
+def _malformed_evidence_truncates(value: Decimal, diag: FinancialSyntaxDiagnosis) -> bool:
+    """True when a malformed observation shows `value` is only a partial reading of a longer amount.
+
+    The malformed observation must not itself support `value` (neither its lenient parse nor any
+    reconstruction candidate equals it), and its raw or reconstructed digit sequence must strictly
+    extend the digits of `value` on either side (e.g. `$66.56` read from `$66,56/./5`).
+    Generic: no fixture values, no guessing of the "real" amount.
+    """
+    if diag.is_valid_strict:
+        return False
+    if diag.parsed_decimal is not None and diag.parsed_decimal == value:
+        return False
+    if any(c.value is not None and c.value == value for c in diag.candidates):
+        return False
+    vd = _value_digits(value)
+    if not vd:
+        return False
+    for text in (diag.raw_text, *(c.text for c in diag.candidates)):
+        td = _digits(text)
+        if len(td) > len(vd) and (td.startswith(vd) or td.endswith(vd)):
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -248,9 +286,34 @@ def compute_financial_consensus(
         any_parsed = [(o, d) for o, d in diagnosed if d.parsed_decimal is not None]
         if any_parsed:
             o0, d0 = any_parsed[0]
+            assert d0.parsed_decimal is not None
             cal_conf = min(78.0, round(o0.raw_confidence * 0.78, 2))
-            status = "AMBIGUOUS" if len(alternatives) >= 2 or d0.requires_second_pass else "REVIEW_RECOMMENDED"
+            truncated_by = sorted({o.backend for o, d in diagnosed if d is not d0 and _malformed_evidence_truncates(d0.parsed_decimal, d)})
+            status = "AMBIGUOUS" if len(alternatives) >= 2 or d0.requires_second_pass or truncated_by else "REVIEW_RECOMMENDED"
             reasons.extend(d0.anomalies)
+            if truncated_by:
+                reasons.append(f"partial_reading_truncates_peer:{truncated_by}")
+            if status == "AMBIGUOUS":
+                # The only parseable value comes from a malformed, partial or contested observation.
+                # Keep raw text and alternatives for audit, but never emit it as a trusted exact amount.
+                reasons.append(EXACT_DECIMAL_WITHHELD_REASON)
+                return FinancialConsensusRecord(
+                    field_id=field_id,
+                    page_index=page_index,
+                    box=box,
+                    native_text=native_text,
+                    observations=list(observations),
+                    selected_text=observations[0].raw_text,
+                    exact_decimal=None,
+                    sign="unknown",
+                    currency=d0.currency,
+                    calibrated_confidence=min(cal_conf, _WITHHELD_CONFIDENCE_CAP),
+                    review_status=status,
+                    requires_human_review=True,
+                    arithmetic_support="contradicts" if arithmetic_contradiction else "not_evaluated",
+                    alternative_interpretations=alternatives,
+                    reasons=reasons,
+                )
             return FinancialConsensusRecord(
                 field_id=field_id,
                 page_index=page_index,
@@ -332,6 +395,33 @@ def compute_financial_consensus(
         status = "REVIEW_RECOMMENDED"
     else:
         status = "AMBIGUOUS"
+
+    # A strictly valid reading that a malformed peer shows to be partial (truncated) is not backed.
+    truncated_by = sorted({o.backend for o, d in diagnosed if _malformed_evidence_truncates(agreed_val, d)})
+    if truncated_by:
+        reasons.append(f"partial_reading_truncates_malformed_peer:{truncated_by}")
+        status = "AMBIGUOUS"
+    if status == "AMBIGUOUS" and had_malformed_peer:
+        # Malformed/partial ambiguous evidence: preserve raw observations and alternatives for audit,
+        # but never emit a trusted exact amount and never guess a repaired one.
+        reasons.append(EXACT_DECIMAL_WITHHELD_REASON)
+        return FinancialConsensusRecord(
+            field_id=field_id,
+            page_index=page_index,
+            box=box,
+            native_text=native_text,
+            observations=list(observations),
+            selected_text=observations[0].raw_text,
+            exact_decimal=None,
+            sign="unknown",
+            currency=lead_diag.currency,
+            calibrated_confidence=min(cal_conf, _WITHHELD_CONFIDENCE_CAP),
+            review_status=status,
+            requires_human_review=True,
+            arithmetic_support="contradicts" if arithmetic_contradiction else "not_evaluated",
+            alternative_interpretations=alternatives,
+            reasons=reasons,
+        )
 
     return FinancialConsensusRecord(
         field_id=field_id,

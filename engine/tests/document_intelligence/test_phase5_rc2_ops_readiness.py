@@ -284,7 +284,8 @@ def test_m98_all_15_defensive_fault_tolerance_and_privacy_scenarios(tmp_path: Pa
 
     # Re-open same SQLite DB after crash, reset failed item to pending, and resume without re-running completed item!
     import sqlite3
-    with sqlite3.connect(str(db_path)) as conn:
+    from contextlib import closing
+    with closing(sqlite3.connect(str(db_path))) as conn:
         conn.execute("UPDATE batch_items SET status='pending', attempts=0 WHERE status='failed'")
         conn.commit()
     runner2 = BatchQueueRunner(checkpoint_db=db_path, max_workers=1, max_retries=0)

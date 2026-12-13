@@ -9,6 +9,11 @@ Rules:
 - Positional: every expected row must appear in its intended worksheet row with the exact
   label and every expected value. Extra, duplicated, swapped or missing rows fail.
 - Text in a value cell is never accepted as a number.
+- Labels are compared exactly by default. Callers verifying OCR output from a scanned source
+  may opt in to `scanned_labels=True`, which additionally accepts a row label that differs from
+  the expected label by letter case alone, but only when no other expected label is a case-only
+  variant of it (rows distinguished by case alone stay strict). Every case-only acceptance is
+  counted separately and recorded for audit. Headers and amounts are always exact.
 """
 
 from __future__ import annotations
@@ -19,6 +24,9 @@ import math
 from typing import Any, Sequence
 
 from .export_excel import sanitize_excel_text
+
+LABEL_COMPARISON_STRICT = "strict"
+LABEL_COMPARISON_SCANNED_CASE = "scanned_case_only"
 
 
 def exact_cell_decimal(value: Any) -> Decimal | None:
@@ -65,18 +73,34 @@ class ScheduleVerification:
     expected_cells: int = 0
     verified_cells: int = 0
     mismatches: list[dict[str, Any]] = field(default_factory=list)
+    # Opt-in scanned-label audit trail. Stays at defaults under strict comparison.
+    label_comparison: str = LABEL_COMPARISON_STRICT
+    case_only_label_cells: int = 0
+    case_only_label_differences: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def passed(self) -> bool:
         return not self.mismatches and self.verified_cells == self.expected_cells
 
+    @property
+    def exact_verified_cells(self) -> int:
+        """Verified cells that matched exactly (excludes labels accepted on case alone)."""
+        return self.verified_cells - self.case_only_label_cells
+
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "expectedCells": self.expected_cells,
             "verifiedCells": self.verified_cells,
             "passed": self.passed,
             "mismatches": list(self.mismatches),
         }
+        # Strict output is unchanged; the audit keys appear only when the caller opted in.
+        if self.label_comparison != LABEL_COMPARISON_STRICT:
+            out["labelComparison"] = self.label_comparison
+            out["exactVerifiedCells"] = self.exact_verified_cells
+            out["caseOnlyLabelCells"] = self.case_only_label_cells
+            out["caseOnlyLabelDifferences"] = list(self.case_only_label_differences)
+        return out
 
 
 def _cell_is_empty(value: Any) -> bool:
@@ -91,6 +115,44 @@ def _label_matches(observed: Any, expected: str) -> bool:
     return obs == exp or obs == sanitize_excel_text(exp)
 
 
+def _differs_by_case_only(a: str, b: str) -> bool:
+    """True when `a` and `b` are not identical but every character pair is equal or a pure case swap.
+
+    Character-by-character and length-preserving: spacing, punctuation, digits, accents and
+    multi-character folds (e.g. `ß` vs `SS`) are meaningful differences, not case.
+    """
+    if a == b or len(a) != len(b):
+        return False
+    for x, y in zip(a, b):
+        if x == y:
+            continue
+        if not (x.isalpha() and y.isalpha()):
+            return False
+        if x.lower() != y and x.upper() != y:
+            return False
+    return True
+
+
+def _case_only_label_match(observed: Any, expected: str) -> bool:
+    if not isinstance(observed, str):
+        return False
+    obs = observed.strip()
+    exp = expected.strip()
+    return _differs_by_case_only(obs, exp) or _differs_by_case_only(obs, sanitize_excel_text(exp))
+
+
+def _case_ambiguous_rows(expected_rows: Sequence[ExpectedScheduleRow]) -> set[int]:
+    """Indexes of expected rows whose label has a case-only twin among the other expected labels."""
+    labels = [r.label.strip() for r in expected_rows]
+    ambiguous: set[int] = set()
+    for i, li in enumerate(labels):
+        for j in range(i + 1, len(labels)):
+            if _differs_by_case_only(li, labels[j]):
+                ambiguous.add(i)
+                ambiguous.add(j)
+    return ambiguous
+
+
 def verify_reopened_schedule(
     ws: Any,
     expected_rows: Sequence[ExpectedScheduleRow],
@@ -99,6 +161,7 @@ def verify_reopened_schedule(
     label_col: int = 1,
     expected_header: Sequence[str] | None = None,
     header_row: int | None = None,
+    scanned_labels: bool = False,
 ) -> ScheduleVerification:
     """Verify a reopened worksheet holds exactly `expected_rows` starting at `first_row`.
 
@@ -109,8 +172,15 @@ def verify_reopened_schedule(
       duplicated rows. Rows above `first_row` (other than `header_row`) must be empty.
     - `expected_header`, when given, must match `header_row` exactly. When only `header_row` is
       given, that row is allowed but must not hold any numeric cell (a swallowed data row would).
+    - `scanned_labels` (opt-in, default off): for OCR output of a scanned source, a row label that
+      differs from its expected label by letter case alone is accepted, unless another expected
+      label is a case-only variant of it. Each acceptance is counted in `case_only_label_cells`
+      and recorded in `case_only_label_differences`. Headers and amounts remain exact.
     """
     result = ScheduleVerification()
+    if scanned_labels:
+        result.label_comparison = LABEL_COMPARISON_SCANNED_CASE
+    case_ambiguous = _case_ambiguous_rows(expected_rows) if scanned_labels else set()
     width = 1 + max((len(r.values) for r in expected_rows), default=0)
     if expected_header is not None:
         width = max(width, len(expected_header))
@@ -152,6 +222,16 @@ def verify_reopened_schedule(
         obs_lbl = _val(r, label_col)
         if _label_matches(obs_lbl, exp.label):
             result.verified_cells += 1
+        elif scanned_labels and i not in case_ambiguous and _case_only_label_match(obs_lbl, exp.label):
+            result.verified_cells += 1
+            result.case_only_label_cells += 1
+            result.case_only_label_differences.append({
+                "kind": "label_case_only",
+                "row": r,
+                "col": label_col,
+                "expected": exp.label,
+                "observed": obs_lbl,
+            })
         else:
             result.mismatches.append({"kind": "label_mismatch", "row": r, "col": label_col, "expected": exp.label, "observed": obs_lbl})
         for j, exp_v in enumerate(exp.values):

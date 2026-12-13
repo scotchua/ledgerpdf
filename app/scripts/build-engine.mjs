@@ -4,7 +4,9 @@ import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
-const noOpenCv = process.argv.includes('--no-opencv') || process.env.WPT_NO_OPENCV === '1'
+// The standard release never ships OpenCV: its wheels bundle LGPL FFmpeg. Exclusion and the
+// post-build scan are unconditional; `--no-opencv` / WPT_NO_OPENCV=1 are still accepted from
+// older scripts but no longer change anything.
 const appDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const repoDir = path.resolve(appDir, '..')
 const engineDir = path.join(repoDir, 'engine')
@@ -86,7 +88,7 @@ await access(veraObliqueFont, constants.R_OK)
 await access(veraBoldObliqueFont, constants.R_OK)
 await access(veraLicense, constants.R_OK)
 console.log(
-  `Packaging Python ${pythonInfo.version}: ${pythonInfo.executable} (base ${pythonInfo.base_prefix})${noOpenCv ? ' [--no-opencv permissive build]' : ''}`
+  `Packaging Python ${pythonInfo.version}: ${pythonInfo.executable} (base ${pythonInfo.base_prefix}) [OpenCV/FFmpeg excluded]`
 )
 if (
   process.env.WPT_SIGNED_RELEASE === 'true' &&
@@ -118,7 +120,15 @@ const pyInstallerArgs = [
   `${veraBoldObliqueFont}${path.delimiter}reportlab/fonts`,
   '--add-data',
   `${veraLicense}${path.delimiter}reportlab/fonts`,
-  ...(noOpenCv ? ['--exclude-module', 'cv2', '--exclude-module', 'opencv_python_headless'] : []),
+  // Document Intelligence reads these packages' bundled data at runtime: the python-docx and
+  // python-pptx default templates and pdfminer's CMaps (used by pdfplumber).
+  '--collect-data',
+  'docx',
+  '--collect-data',
+  'pptx',
+  '--collect-data',
+  'pdfminer',
+  '--exclude-module', 'cv2', '--exclude-module', 'opencv_python_headless',
   '--paths',
   engineDir,
   '--distpath',
@@ -141,14 +151,23 @@ await run(python, pyInstallerArgs, {
 })
 
 const sidecarDir = path.join(distRoot, 'workpaper-engine')
-if (noOpenCv) {
-  const forbidden = /(?:^|[\\/])(?:cv2|opencv|libavcodec|libavformat|libavutil|libswscale|libswresample)/i
-  const bundled = await walkFiles(sidecarDir)
-  const hits = bundled.filter((f) => forbidden.test(path.relative(sidecarDir, f)))
-  if (hits.length > 0) {
-    throw new Error(`--no-opencv build leaked OpenCV/FFmpeg binaries: ${hits.slice(0, 5).join(', ')}`)
-  }
-  console.log(`Verified --no-opencv sidecar contains zero OpenCV/FFmpeg binaries (${bundled.length} files scanned).`)
+const bundled = (await walkFiles(sidecarDir)).map((f) => path.relative(sidecarDir, f))
+const forbidden = /(?:^|[\\/])(?:cv2|opencv|libavcodec|libavformat|libavutil|libswscale|libswresample)/i
+const hits = bundled.filter((f) => forbidden.test(f))
+if (hits.length > 0) {
+  throw new Error(`Release sidecar leaked OpenCV/FFmpeg binaries: ${hits.slice(0, 5).join(', ')}`)
+}
+console.log(`Verified sidecar contains zero OpenCV/FFmpeg binaries (${bundled.length} files scanned).`)
+
+const requiredData = [
+  ['reportlab Vera font', /(?:^|[\\/])reportlab[\\/]fonts[\\/]Vera\.ttf$/],
+  ['python-docx default template', /(?:^|[\\/])docx[\\/]templates[\\/]default\.docx$/],
+  ['python-pptx default template', /(?:^|[\\/])pptx[\\/]templates[\\/]default\.pptx$/],
+  ['pdfminer CMaps', /(?:^|[\\/])pdfminer[\\/]cmap[\\/][^\\/]+$/]
+]
+const missingData = requiredData.filter(([, pattern]) => !bundled.some((f) => pattern.test(f))).map(([label]) => label)
+if (missingData.length > 0) {
+  throw new Error(`Frozen sidecar is missing production engine data: ${missingData.join(', ')}`)
 }
 
 const executable = path.join(
@@ -160,5 +179,12 @@ const ping = await run(executable, [], { input: `${JSON.stringify({ cmd: 'ping' 
 const result = JSON.parse(ping.stdout)
 if (result.ok !== true || result.engine !== 'workpaper_engine') {
   throw new Error(`Frozen sidecar failed its protocol check: ${ping.stdout.trim()}`)
+}
+// Importing the Document Intelligence tool table loads every production DI module and its
+// third-party dependencies, so a module PyInstaller missed fails here rather than in the field.
+const listed = await run(executable, [], { input: `${JSON.stringify({ cmd: 'docintel_list_tools' })}\n` })
+const tools = JSON.parse(listed.stdout)
+if (tools.ok !== true || !Array.isArray(tools.result?.tools) || tools.result.tools.length === 0) {
+  throw new Error(`Frozen sidecar failed its Document Intelligence check: ${listed.stdout.trim().slice(0, 500)}`)
 }
 console.log(`Frozen engine ready: ${executable} (${result.version})`)
