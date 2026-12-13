@@ -127,8 +127,8 @@ const api = {
     ipcRenderer.invoke('commentReply:save', replyId, draft, previewId),
   commentReplyClose: (replyId: string): Promise<void> => ipcRenderer.invoke('commentReply:close', replyId),
 
-  editCopyOpen: (): Promise<{ sourceId: string; name: string } | null> =>
-    ipcRenderer.invoke('editCopy:open'),
+  editCopyOpen: (mode: 'text' | 'image' = 'text'): Promise<{ sourceId: string; name: string } | null> =>
+    ipcRenderer.invoke('editCopy:open', mode),
   editCopyOpenOriginal: (request: EditCopyOriginalRequest): Promise<EditCopyOriginalSelection> =>
     ipcRenderer.invoke('editCopy:openOriginal', request),
   editCopyChooseOriginal: (recorded: EditCopyRecordedOrigin): Promise<EditCopyOriginalSelection | null> =>
@@ -143,8 +143,8 @@ const api = {
     ipcRenderer.invoke('editCopy:restore', sourceId, expectedSha256),
   editCopyContinue: (sourceId: string, continueId: string): Promise<EditCopyContinued> =>
     ipcRenderer.invoke('editCopy:continue', sourceId, continueId),
-  imageCopyChoose: (sourceId: string): Promise<ImageCopyReplacement | null> =>
-    ipcRenderer.invoke('imageCopy:choose', sourceId),
+  imageCopyChoose: (sourceId: string, previewId?: string): Promise<ImageCopyReplacement | null> =>
+    ipcRenderer.invoke('imageCopy:choose', sourceId, previewId),
   imageCopyTargets: (sourceId: string, pageIndex: number, expectedSha256?: string, targetOffset?: number): Promise<ImageCopyTargets> =>
     ipcRenderer.invoke('imageCopy:targets', sourceId, pageIndex, expectedSha256, targetOffset),
   imageCopyPreview: (sourceId: string, request: ImageCopyEdit): Promise<ImageCopyPreview> =>

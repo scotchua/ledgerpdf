@@ -25,7 +25,7 @@ interface SourceSelection extends PickedFile {
   previewGeneration: number
   replacement?: ReplacementSelection
   saving?: boolean
-  /** Set only on a selection made by `editCopy:continue`: every read must see this digest. */
+  /** Set on a continued copy or a validated replacement PDF: every read must see this digest. */
   pinnedSha256?: string
   produced?: ProducedCopy
 }
@@ -264,7 +264,7 @@ export function registerEditCopyIpc({ assertTrusted, runEngine, dialog, defaultD
   async function sourceFor(event: IpcMainInvokeEvent, id: unknown): Promise<SourceSelection> {
     assertTrusted(event)
     const source = selections.get(event.sender)
-    if (!source || id !== source.id || !await stillPicked(source)) {
+    if (!source || id !== source.id || !await stillPicked(source) || selections.get(event.sender) !== source) {
       throw new Error('Select the saved PDF again.')
     }
     return source
@@ -327,12 +327,16 @@ export function registerEditCopyIpc({ assertTrusted, runEngine, dialog, defaultD
     } catch { return undefined }
   }
 
-  ipcMain.handle('editCopy:open', async (event) => {
+  ipcMain.handle('editCopy:open', async (event, mode: unknown = 'text') => {
+    const previous = selections.get(event.sender)
     assertTrusted(event)
     if (selections.get(event.sender)?.saving) throw new Error('Finish saving the current copy first.')
     const choice = (choices.get(event.sender) ?? 0) + 1
     choices.set(event.sender, choice)
-    const chosen = await pickPdf('Choose a saved PDF to edit as a copy', 'WPT_DEV_EDIT_COPY_SOURCE')
+    const repick = hiddenDevTest && selections.has(event.sender) && process.env.WPT_DEV_EDIT_COPY_REPICK
+    if (repick === 'cancel') return null
+    const chosen = repick ? path.resolve(repick) :
+      await pickPdf('Choose a saved PDF to edit as a copy', 'WPT_DEV_EDIT_COPY_SOURCE')
     if (!chosen) return null
     assertTrusted(event)
     if (selections.get(event.sender)?.saving) throw new Error('Finish saving the current copy first.')
@@ -341,7 +345,21 @@ export function registerEditCopyIpc({ assertTrusted, runEngine, dialog, defaultD
     try { picked = await pickedFile(chosen) }
     catch { throw new Error('Choose a saved PDF that is still available.') }
     if (choices.get(event.sender) !== choice) throw new Error('The PDF selection changed. Choose it again.')
-    const source = { id: randomUUID(), ...picked, previewGeneration: 0 }
+    // Leave an existing choice usable until the engine can actually read the new PDF.
+    const source: SourceSelection = { id: randomUUID(), ...picked, previewGeneration: 0 }
+    if (previous) {
+      const args = { path: picked.canonical, pageIndex: 0, targetOffset: 0, includePageImage: true }
+      const result = mode === 'image'
+        ? await imageEngine<ImageCopyTargets>({ cmd: 'image_copy_targets', ...args })
+        : await engine<EditCopyTargets>({ cmd: 'edit_copy_targets', ...args })
+      source.pinnedSha256 = revision(result.sha256)
+      if (await fileSha256(picked) !== source.pinnedSha256)
+        throw new Error('The PDF changed. Choose it again.')
+    }
+    assertTrusted(event)
+    if (previous?.saving) throw new Error('Finish saving the current copy first.')
+    if (choices.get(event.sender) !== choice || selections.get(event.sender) !== previous)
+      throw new Error('The PDF selection changed. Choose it again.')
     selections.set(event.sender, source)
     return { sourceId: source.id, name: path.basename(chosen) }
   })
@@ -546,13 +564,16 @@ export function registerEditCopyIpc({ assertTrusted, runEngine, dialog, defaultD
     } finally { source.saving = false }
   })
 
-  ipcMain.handle('imageCopy:choose', async (event, id: unknown): Promise<ImageCopyReplacement | null> => {
+  ipcMain.handle('imageCopy:choose', async (event, id: unknown, previewId?: unknown): Promise<ImageCopyReplacement | null> => {
     const source = await sourceFor(event, id)
     if (source.saving) throw new Error('Finish saving the current copy first.')
     const generation = ++source.previewGeneration
-    delete source.preview
-    delete source.replacement
-    const scripted = hiddenDevTest && process.env.WPT_DEV_IMAGE_COPY_PNG
+    const pin = source.preview
+    if (previewId !== undefined && (pin?.kind !== 'image' || pin.previewId !== previewId))
+      throw new Error('The preview changed. Preview it again.')
+    const repick = hiddenDevTest && source.replacement && process.env.WPT_DEV_IMAGE_COPY_REPICK
+    if (repick === 'cancel') return null
+    const scripted = repick || (hiddenDevTest && process.env.WPT_DEV_IMAGE_COPY_PNG)
     let chosen: string | null
     try {
       chosen = scripted ? path.resolve(scripted) : await dialog.showOpenDialog({
@@ -571,6 +592,20 @@ export function registerEditCopyIpc({ assertTrusted, runEngine, dialog, defaultD
     } catch { throw new Error('Choose an unchanged PNG smaller than 16 MiB.') }
     if (await sourceFor(event, id) !== source || source.saving || source.previewGeneration !== generation)
       throw new Error('Select the PDF and PNG again.')
+    if (previewId !== undefined && pin?.kind === 'image') {
+      // Validate the candidate against the reviewed occurrence without consuming its Save pin.
+      const edit = pin.edit
+      const result = await imageEngine<ImageCopyPreview>({ cmd: 'image_copy_preview', path: source.canonical,
+        pageIndex: edit.pageIndex, targetId: edit.targetId, expectedSha256: edit.expectedSha256,
+        replacementPath: replacement.canonical, expectedReplacementSha256: replacement.sha256, includeImages: false })
+      if (result.sha256 !== edit.expectedSha256 || result.targetId !== edit.targetId ||
+          result.pageIndex !== edit.pageIndex || result.replacementSha256 !== replacement.sha256 ||
+          await pngSha256(replacement) !== replacement.sha256)
+        throw new Error('The selected PDF or PNG changed. Preview it again.')
+    }
+    if (await sourceFor(event, id) !== source || source.saving || source.previewGeneration !== generation ||
+        source.preview !== pin) throw new Error('Select the PDF and PNG again.')
+    delete source.preview
     source.replacement = replacement
     return { replacementId: replacement.id, name: path.basename(chosen), sha256: replacement.sha256 }
   })
