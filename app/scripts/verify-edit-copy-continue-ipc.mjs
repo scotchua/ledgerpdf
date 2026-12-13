@@ -32,7 +32,20 @@ const exists = file => stat(file).then(() => true, () => false)
 const names = async () => (await readdir(root)).sort()
 const id64 = value => createHash('sha256').update(value).digest('hex')
 
+const pauses = new Map()
+function pauseNext(cmd) {
+  const entered = Promise.withResolvers()
+  const blocked = Promise.withResolvers()
+  pauses.set(cmd, () => { entered.resolve(); return blocked.promise })
+  return { entered: entered.promise, release: blocked.resolve }
+}
+
 async function fakeEngine(command) {
+  const pause = pauses.get(command.cmd)
+  if (pause) {
+    pauses.delete(command.cmd)
+    await pause()
+  }
   commands.push(command)
   const fail = error => ({ ok: false, error })
   if (command.cmd === 'edit_copy_targets' || command.cmd === 'image_copy_targets') {
@@ -328,6 +341,53 @@ try {
   assert.equal(s.saved.output, single)
   assert.ok(s.saved.continueId)
   assert.ok((await call('editCopy:continue', id, s.saved.continueId)).sourceId)
+
+  // Cancel a repick, then start Save while a second pick is reading targets.
+  // Neither picker may consume the preview or supersede an active save.
+  id = await open()
+  const pendingEdit = textEdit(sourceSha, '7.00')
+  const reviewed = await call('editCopy:preview', id, pendingEdit)
+  process.env.WPT_DEV_EDIT_COPY_REPICK = 'cancel'
+  assert.equal(await call('editCopy:open'), null)
+  delete process.env.WPT_DEV_EDIT_COPY_REPICK
+  const raceOutput = out('save-during-pick.pdf')
+  sequence(raceOutput)
+  const lookup = pauseNext('edit_copy_targets')
+  const apply = pauseNext('edit_copy_apply')
+  const picking = open()
+  await Promise.race([lookup.entered, picking.then(() => assert.fail('repick skipped target validation'))])
+  const saving = call('editCopy:save', id, pendingEdit, reviewed.previewId)
+  try {
+    await Promise.race([apply.entered, saving.then(() => assert.fail('save skipped apply'))])
+    lookup.release()
+    await assert.rejects(picking, /Finish saving/)
+  } finally {
+    lookup.release()
+    apply.release()
+  }
+  const savedDuringPick = await saving
+  assert.equal(savedDuringPick.output, raceOutput)
+  assert.ok((await call('editCopy:continue', id, savedDuringPick.continueId)).sourceId)
+
+  // A successful switch, even to identical bytes, revokes the old preview.
+  id = await open()
+  const oldText = await call('editCopy:preview', id, pendingEdit)
+  const unused = out('stale-preview.pdf')
+  sequence(unused)
+  const switched = await open()
+  assert.notEqual(switched, id)
+  assert.equal(commands.at(-1).includePageImage, false)
+  assert.equal(commands.at(-1).targetLimit, 1)
+  await assert.rejects(call('editCopy:save', id, pendingEdit, oldText.previewId), /Select the saved PDF/)
+  await assert.rejects(call('editCopy:save', switched, pendingEdit, oldText.previewId), /Preview/)
+  const originalPng = await call('imageCopy:choose', switched)
+  const stalePngEdit = { pageIndex: 0, targetId: 'image-1', expectedSha256: sourceSha,
+    replacementId: originalPng.replacementId, expectedReplacementSha256: originalPng.sha256 }
+  const oldImage = await call('imageCopy:preview', switched, stalePngEdit)
+  const nextPng = await call('imageCopy:choose', switched, oldImage.previewId)
+  assert.notEqual(originalPng.replacementId, nextPng.replacementId)
+  await assert.rejects(call('imageCopy:save', switched, stalePngEdit, oldImage.previewId), /Preview/)
+  assert.equal(await exists(unused), false)
 
   // 5. Outside the hidden development build the scripted variables are ignored: the real dialogs run.
   register(registerEditCopyIpc, false)

@@ -214,6 +214,11 @@ def check_desktop(page, binder, source, edited, ui_only=False):
     assert preview.count() == 0, 'Back did not undo the pending preview'
     workspace.get_by_role('button', name='Preview edit').click()
     wait_preview(workspace)
+    repick = workspace.get_by_role('button', name='Choose a different PDF…')
+    repick.click()
+    workspace.locator('.edit-copy-error').wait_for(timeout=30000)
+    assert preview.is_visible() and field.input_value() == '8,120.00', 'refused PDF lost the reviewed edit'
+    assert repick.evaluate('el => el === document.activeElement')
     preview.get_by_role('button', name='Save edited copy…').click()
     workspace.get_by_text('Edited copy saved').wait_for(timeout=30000)
     assert edited.is_file() and digest(edited) != source_hash
@@ -647,10 +652,16 @@ def main():
                 'WPT_DEV_EDIT_COPY_SOURCE': str(source), 'WPT_DEV_EDIT_COPY_SAVE': str(later)
             }) as page:
                 check_continue_later(page, source, later)
+        bad_pdf = root / 'broken.pdf'
+        bad_pdf.write_bytes(b'%PDF-1.7 invalid')
         with hidden_electron(APP, binder, root / 'profile-edit', {
+            'WPT_DEV_EDIT_COPY_REPICK': str(bad_pdf),
             'WPT_DEV_EDIT_COPY_SOURCE': str(source), 'WPT_DEV_EDIT_COPY_SAVE': str(edited)
         }) as page:
             check_desktop(page, binder, source, edited, ui_only)
+        with hidden_electron(APP, binder, root / 'profile-touch', {
+            'WPT_DEV_EDIT_COPY_SOURCE': str(source)
+        }) as page:
             check_touch(page)
         with hidden_electron(APP, binder, root / 'profile-remove', {
             'WPT_DEV_EDIT_COPY_SOURCE': str(source), 'WPT_DEV_EDIT_COPY_SAVE': str(removed)

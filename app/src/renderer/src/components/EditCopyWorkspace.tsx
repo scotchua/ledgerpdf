@@ -84,7 +84,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
   const generation = useRef(0)
   const saveInFlight = useRef(false)
   const expectedSha = useRef<string | null>(null)
-  const originalFocusHandled = useRef(0)
+  const liveOriginalButton = useRef<HTMLButtonElement>(null)
   const [source, setSource] = useState<Source | null>(null)
   const [origin, setOrigin] = useState<Origin | null>(null)
   const [mode, setMode] = useState<'text' | 'image'>('text')
@@ -112,7 +112,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
   const [restoring, setRestoring] = useState(false)
   const [restoreConfirm, setRestoreConfirm] = useState(false)
   const [continuing, setContinuing] = useState(false)
-  const [originalFocusRequest, setOriginalFocusRequest] = useState(0)
+  const [returnPicker, setReturnPicker] = useState<HTMLButtonElement | null>(null)
   const [error, setError] = useState('')
   const [saved, setSaved] = useState<({ output: string; outputSha256: string } & (
     { kind: 'edit' | 'image'; pageIndex: number; continueId?: string } |
@@ -170,12 +170,10 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
   }, [choosing, choosingPng, loading, loadingMore, previewing, saving, restoring, continuing, targets, imageTargets, saved])
   // Declared after the focus-recovery effect above so it wins when both run in one commit.
   useEffect(() => {
-    if (originalFocusRequest === originalFocusHandled.current || working) return
-    const button = chooseOriginalButton.current
-    if (!button || button.disabled) return
-    originalFocusHandled.current = originalFocusRequest
-    button.focus({ preventScroll: true })
-  }, [originalFocusRequest, working, saved, source])
+    if (!returnPicker || working) return
+    if (returnPicker.isConnected && !returnPicker.disabled) returnPicker.focus({ preventScroll: true })
+    setReturnPicker(null)
+  }, [returnPicker, working])
 
   useEffect(() => {
     if (!source || resumeFocus.current !== source.sourceId || working) return
@@ -262,22 +260,31 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     setSaved(null)
   }
 
-  const choose = async (): Promise<void> => {
-    if (working) return
-    invalidate()
-    const run = ++generation.current
-    setChoosing(true)
+  // Keep the reviewed source, edit and Save button until main accepts a replacement.
+  const pick = async (button: HTMLButtonElement | null, select: () => Promise<null | (() => void)>,
+    describe = errorText, png = false): Promise<void> => {
+    if (working || saveInFlight.current) return
+    const run = generation.current
+    const busy = png ? setChoosingPng : setChoosing
+    busy(true)
     setError('')
     try {
-      const chosen = await window.wpt.editCopyOpen()
-      if (run !== generation.current || !chosen) return
-      startSource(chosen, 0, null, null)
+      const apply = await select()
+      if (run !== generation.current || !apply) return
+      invalidate()
+      apply()
     } catch (reason) {
-      if (run === generation.current) setError(errorText(reason))
+      if (run === generation.current) setError(describe(reason))
     } finally {
-      if (run === generation.current) setChoosing(false)
+      busy(false)
+      if (run === generation.current) setReturnPicker(button)
     }
   }
+
+  const choose = (): Promise<void> => pick(chooseButton.current, async () => {
+    const chosen = await window.wpt.editCopyOpen(mode)
+    return chosen ? () => startSource(chosen, 0, null, null) : null
+  })
 
   // Main re-verifies the exact saved file; this window only holds two opaque ids.
   const continueEditing = async (): Promise<void> => {
@@ -309,65 +316,36 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
    * and returns the physical page it opened. Any mismatch leaves the current
    * choice alone, so the file chooser stays usable.
    */
-  const useBinderOriginal = async (): Promise<void> => {
-    const claim = binderPage?.available ? binderPage : null
-    if (working || !claim) return
-    invalidate()
-    const run = ++generation.current
-    setChoosing(true)
-    setError('')
-    try {
-      const chosen = await window.wpt.editCopyOpenOriginal(claim.request)
-      if (run !== generation.current) return
-      if (chosen.sha256 !== claim.request.sha256 || chosen.pageIndex !== claim.request.sourceIndex ||
-          chosen.pageCount !== claim.request.pageCount)
-        throw new Error('The original PDF no longer matches this binder page. Choose the PDF yourself.')
-      startSource({ sourceId: chosen.sourceId, name: chosen.name }, chosen.pageIndex, chosen.sha256,
-        { pageNumber: claim.pageNumber, folder: chosen.folder, sourcePage: chosen.pageIndex + 1, sourcePages: chosen.pageCount })
-    } catch (reason) {
-      if (run === generation.current) setError(originalErrorText(reason))
-    } finally {
-      if (run === generation.current) setChoosing(false)
+  const useBinderOriginal = (): Promise<void> => pick(liveOriginalButton.current, async () => {
+    if (!binderPage?.available) return null
+    const chosen = await window.wpt.editCopyOpenOriginal(binderPage.request)
+    if (chosen.sha256 !== binderPage.request.sha256 || chosen.pageIndex !== binderPage.request.sourceIndex ||
+        chosen.pageCount !== binderPage.request.pageCount) {
+      // A returned selection means main has switched. Do not keep a stale Save
+      // action even if a malformed IPC reply contradicts the verified claim.
+      return () => {
+        setError('The original PDF no longer matches this binder page. Choose the PDF yourself.')
+        setReturnPicker(liveOriginalButton.current)
+      }
     }
-  }
+    return () => startSource({ sourceId: chosen.sourceId, name: chosen.name }, chosen.pageIndex, chosen.sha256,
+      { pageNumber: binderPage.pageNumber, folder: chosen.folder, sourcePage: chosen.pageIndex + 1, sourcePages: chosen.pageCount })
+  }, originalErrorText)
 
-  /**
-   * A reopened binder records only a fingerprint and a physical page. The person
-   * picks the file natively; main checks its bytes and that page. Cancel and every
-   * refusal leave the current choice alone, and the rejected file is never used.
-   * The ordinary chooser above still starts at page 1.
-   */
-  const chooseBinderOriginal = async (): Promise<void> => {
-    const claim = reboundPage?.available ? reboundPage : null
-    if (working || !claim) return
-    // Nothing is invalidated yet: cancel or refusal must keep the preview and Save.
-    // Work already in flight is left alone and is only discarded on a real switch.
-    const run = generation.current
-    setChoosing(true)
-    setError('')
-    let settled = false
-    try {
-      const chosen = await window.wpt.editCopyChooseOriginal(claim.recorded)
-      if (run !== generation.current) return
-      const outcome = chooseOriginalOutcome(chosen, claim.recorded)
-      if (outcome === 'keep' || !chosen) return
-      if (outcome === 'reject')
-        throw new Error('The chosen PDF does not match this binder page. Choose the PDF yourself.')
-      // Successful switch: the old preview and any in-flight work are stale right now.
-      invalidate()
-      startSource({ sourceId: chosen.sourceId, name: chosen.name }, chosen.pageIndex, chosen.sha256,
-        { pageNumber: claim.pageNumber, folder: chosen.folder, sourcePage: chosen.pageIndex + 1, sourcePages: chosen.pageCount })
-      settled = true
-    } catch (reason) {
-      if (run === generation.current) setError(originalErrorText(reason))
-    } finally {
-      // The generation only moves on close or a switch; both make this call's state moot.
-      if (settled || run === generation.current) setChoosing(false)
-      // Cancel or refusal: ask for focus back on the action the person just used. The effect
-      // below applies it only once that button has re-enabled in the committed DOM.
-      if (!settled && run === generation.current) setOriginalFocusRequest((count) => count + 1)
+  const chooseBinderOriginal = (): Promise<void> => pick(chooseOriginalButton.current, async () => {
+    if (!reboundPage?.available) return null
+    const chosen = await window.wpt.editCopyChooseOriginal(reboundPage.recorded)
+    const outcome = chooseOriginalOutcome(chosen, reboundPage.recorded)
+    if (outcome === 'keep' || !chosen) return null
+    if (outcome === 'reject') {
+      return () => {
+        setError('The chosen PDF does not match this binder page. Choose the PDF yourself.')
+        setReturnPicker(chooseOriginalButton.current)
+      }
     }
-  }
+    return () => startSource({ sourceId: chosen.sourceId, name: chosen.name }, chosen.pageIndex, chosen.sha256,
+      { pageNumber: reboundPage.pageNumber, folder: chosen.folder, sourcePage: chosen.pageIndex + 1, sourcePages: chosen.pageCount })
+  }, originalErrorText)
 
   const changePage = (next: number): void => {
     if (!documentInfo || working || next < 0 || next >= documentInfo.pageCount || next === pageIndex) return
@@ -514,21 +492,11 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
       replacementId: replacementImage.replacementId, expectedReplacementSha256: replacementImage.sha256 }
     : null
 
-  const choosePng = async (): Promise<void> => {
-    if (!source || !selectedImage || working) return
-    invalidate()
-    setReplacementImage(null)
-    const run = ++generation.current
-    setChoosingPng(true)
-    try {
-      const chosen = await window.wpt.imageCopyChoose(source.sourceId)
-      if (run === generation.current) setReplacementImage(chosen)
-    } catch (reason) {
-      if (run === generation.current) setError(errorText(reason))
-    } finally {
-      if (run === generation.current) setChoosingPng(false)
-    }
-  }
+  const choosePng = (): Promise<void> => pick(replacementButton.current, async () => {
+    if (!source || !selectedImage) return null
+    const chosen = await window.wpt.imageCopyChoose(source.sourceId, imagePreview?.previewId)
+    return chosen ? () => setReplacementImage(chosen) : null
+  }, errorText, true)
 
   const makePreview = async (): Promise<void> => {
     if (!source || !edit || working || previewing) return
@@ -675,7 +643,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
           <button ref={chooseButton} type="button" onClick={() => void choose()} disabled={working}>
             {source ? 'Choose a different PDF…' : 'Choose a PDF…'}
           </button>
-          {binderPage?.available && <button type="button" className="edit-copy-use-original" onClick={() => void useBinderOriginal()}
+          {binderPage?.available && <button ref={liveOriginalButton} type="button" className="edit-copy-use-original" onClick={() => void useBinderOriginal()}
             disabled={working} aria-describedby="edit-copy-original-note">
             Use binder page {binderPage.pageNumber}’s original PDF
           </button>}
@@ -855,7 +823,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
                 {selectedImage && <div className="edit-copy-editor">
                   <p>Selected image use {(validImageTargets.targets.findIndex((item) => item.id === selectedImage.id)) + 1} · {position(selectedImage.rect)}</p>
                   <div className="edit-copy-image-replacement">
-                    <button ref={replacementButton} type="button" onClick={() => void choosePng()} disabled={working}>
+                    <button ref={replacementButton} type="button" onClick={() => void choosePng()} disabled={working || previewing}>
                       {replacementImage ? 'Choose another PNG…' : 'Choose replacement PNG…'}</button>
                     <span>{replacementImage?.name ?? 'No replacement PNG selected.'}</span>
                   </div>

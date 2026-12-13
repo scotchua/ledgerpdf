@@ -139,6 +139,13 @@ def check_run(page, binder, source, png, edited, touch=False):
         preview.locator('.edit-copy-preview-images img').nth(1).get_attribute('src')
     SHOTS.mkdir(parents=True, exist_ok=True)
     page.screenshot(path=str(SHOTS / ('touch-preview.png' if touch else 'desktop-preview.png')))
+    repick = panel.get_by_role('button', name='Choose another PNG…')
+    repick.click()
+    if not touch:
+        panel.locator('.edit-copy-error').wait_for(timeout=30000)
+    page.wait_for_function('() => !document.querySelector(".edit-copy-image-replacement button").disabled')
+    assert preview.is_visible(), 'cancelled or invalid PNG lost the reviewed edit'
+    assert repick.evaluate('el => el === document.activeElement')
     save_button = preview.get_by_role('button', name='Save image edited copy…')
     if touch:
         save_button.click()
@@ -280,12 +287,16 @@ def main():
             print('PASS image copy refusal messages')
             return
         check_continue_image(root, binder, source, png)
+        bad_png = root / 'broken.png'
+        bad_png.write_bytes(b'not a png')
         with hidden_electron(APP, binder, root / 'profile-desktop', {
+            'WPT_DEV_IMAGE_COPY_REPICK': str(bad_png),
             'WPT_DEV_EDIT_COPY_SOURCE': str(source), 'WPT_DEV_IMAGE_COPY_PNG': str(png),
             'WPT_DEV_IMAGE_COPY_SAVE': str(root / 'image-edited.pdf')
         }) as page:
             check_run(page, binder, source, png, root / 'image-edited.pdf')
         with hidden_electron(APP, binder, root / 'profile-touch', {
+            'WPT_DEV_IMAGE_COPY_REPICK': 'cancel',
             'WPT_DEV_EDIT_COPY_SOURCE': str(source), 'WPT_DEV_IMAGE_COPY_PNG': str(png),
             'WPT_DEV_IMAGE_COPY_SAVE': str(root / 'touch-edited.pdf')
         }) as page:
