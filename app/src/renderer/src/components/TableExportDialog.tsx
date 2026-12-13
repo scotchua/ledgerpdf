@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { dialogKeyHandler, focusReturnTarget } from '../dialog-focus'
 
 /**
  * Table to Excel: asks for the page that holds the table, then main asks for
@@ -10,28 +11,56 @@ export default function TableExportDialog({ onRun, onClose }: {
   onClose: () => void
 }): React.JSX.Element {
   const [page, setPage] = useState('1')
+  const dialog = useRef<HTMLElement>(null)
   const first = useRef<HTMLInputElement>(null)
-  useEffect(() => { first.current?.focus() }, [])
+  const closeRef = useRef(onClose)
+  closeRef.current = onClose
+
+  useEffect(() => {
+    const root = dialog.current
+    if (!root) return
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    first.current?.focus()
+    const onKey = dialogKeyHandler({
+      root: {
+        querySelectorAll: (selector) => root.querySelectorAll<HTMLElement>(selector),
+        focus: (focusOptions) => root.focus(focusOptions)
+      },
+      active: () => document.activeElement,
+      onEscape: () => closeRef.current()
+    })
+    document.addEventListener('keydown', onKey, true)
+    return () => {
+      document.removeEventListener('keydown', onKey, true)
+      const active = document.activeElement
+      if (active && active !== document.body && active.isConnected && !root.contains(active)) return
+      focusReturnTarget(
+        opener,
+        document.querySelectorAll<HTMLElement>('.pdf-tools-trigger'),
+        (element) => element === document.body
+      )?.focus()
+    }
+  }, [])
   const pageOk = /^[1-9][0-9]{0,4}$/.test(page.trim())
 
   return (
-    <div className="locate-original-backdrop" onMouseDown={onClose}
-      onKeyDown={(e) => { if (e.key === 'Escape') onClose() }}>
-      <section className="locate-original table-export-dialog" role="dialog" aria-modal="true"
-        aria-labelledby="table-export-title" onMouseDown={(e) => e.stopPropagation()}>
+    <div className="locate-original-backdrop" onMouseDown={onClose}>
+      <section ref={dialog} className="locate-original table-export-dialog" role="dialog" aria-modal="true"
+        aria-labelledby="table-export-title" tabIndex={-1} onMouseDown={(e) => e.stopPropagation()}>
         <h2 id="table-export-title">Table to Excel</h2>
         <p className="lo-why">
           Groups the text on one page of a PDF you choose next into rows and columns and saves a new
           Excel workbook. Amounts become numbers. Check the result against the page; scanned pages
           need a searchable copy first.
         </p>
-        <label>Page number <input ref={first} value={page} inputMode="numeric" aria-invalid={!pageOk}
-          onChange={(e) => setPage(e.target.value)}
-          onKeyDown={(e) => { if (e.key === 'Enter' && pageOk) onRun(Number(page.trim())) }} /></label>
-        <div className="lo-foot">
-          <button type="button" onClick={onClose}>Cancel</button>
-          <button type="button" disabled={!pageOk} onClick={() => onRun(Number(page.trim()))}>Choose PDF…</button>
-        </div>
+        <form onSubmit={(e) => { e.preventDefault(); if (pageOk) onRun(Number(page.trim())) }}>
+          <label>Page number <input ref={first} value={page} inputMode="numeric" aria-invalid={!pageOk}
+            onChange={(e) => setPage(e.target.value)} /></label>
+          <div className="lo-foot">
+            <button type="button" onClick={onClose}>Cancel</button>
+            <button type="submit" disabled={!pageOk}>Choose PDF…</button>
+          </div>
+        </form>
       </section>
     </div>
   )

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { dialogKeyHandler, focusReturnTarget } from '../dialog-focus'
 
 export interface StampCopyOptions {
   header?: { center?: string }
@@ -22,8 +23,36 @@ export default function StampCopyDialog({ onRun, onClose }: {
   const [watermark, setWatermark] = useState('')
   const [bates, setBates] = useState('')
   const [batesStart, setBatesStart] = useState('1')
+  const dialog = useRef<HTMLElement>(null)
   const first = useRef<HTMLInputElement>(null)
-  useEffect(() => { first.current?.focus() }, [])
+  const closeRef = useRef(onClose)
+  closeRef.current = onClose
+
+  useEffect(() => {
+    const root = dialog.current
+    if (!root) return
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    first.current?.focus()
+    const onKey = dialogKeyHandler({
+      root: {
+        querySelectorAll: (selector) => root.querySelectorAll<HTMLElement>(selector),
+        focus: (focusOptions) => root.focus(focusOptions)
+      },
+      active: () => document.activeElement,
+      onEscape: () => closeRef.current()
+    })
+    document.addEventListener('keydown', onKey, true)
+    return () => {
+      document.removeEventListener('keydown', onKey, true)
+      const active = document.activeElement
+      if (active && active !== document.body && active.isConnected && !root.contains(active)) return
+      focusReturnTarget(
+        opener,
+        document.querySelectorAll<HTMLElement>('.pdf-tools-trigger'),
+        (element) => element === document.body
+      )?.focus()
+    }
+  }, [])
 
   const batesOk = !bates.trim() || /^[A-Za-z0-9_-]{1,20}$/.test(bates.trim())
   const startOk = /^[1-9][0-9]{0,8}$/.test(batesStart)
@@ -45,10 +74,9 @@ export default function StampCopyDialog({ onRun, onClose }: {
   }
 
   return (
-    <div className="locate-original-backdrop" onMouseDown={onClose}
-      onKeyDown={(e) => { if (e.key === 'Escape') onClose() }}>
-      <section className="locate-original stamp-copy-dialog" role="dialog" aria-modal="true"
-        aria-labelledby="stamp-copy-title" onMouseDown={(e) => e.stopPropagation()}>
+    <div className="locate-original-backdrop" onMouseDown={onClose}>
+      <section ref={dialog} className="locate-original stamp-copy-dialog" role="dialog" aria-modal="true"
+        aria-labelledby="stamp-copy-title" tabIndex={-1} onMouseDown={(e) => e.stopPropagation()}>
         <h2 id="stamp-copy-title">Header, footer and watermark</h2>
         <p className="lo-why">
           Makes a new stamped copy of a PDF you choose next. The original is not changed.

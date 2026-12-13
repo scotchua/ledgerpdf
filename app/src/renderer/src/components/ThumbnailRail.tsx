@@ -12,6 +12,7 @@ import {
 } from '../session'
 import { renderThumb } from '../pdf'
 import { MARK_COLOR } from './MarkLayer'
+import { thumbnailContextTargetIds } from '../keyboard-shortcuts'
 import { ROW_CHROME, THUMB_WIDTH, thumbnailAt, thumbnailGeometry, thumbnailOffsets, thumbnailWindow } from './thumbnail-window'
 
 function Thumb({ session, page }: { session: Session; page: BinderPage }): React.JSX.Element {
@@ -68,6 +69,15 @@ interface Props {
   currentId: string | null
   onSelect: (id: string, mode: 'single' | 'toggle' | 'range') => void
   onReorder: (ids: string[], beforeIndex: number) => void
+  onRotate?: (ids: string[], delta: number) => void
+  onDelete?: (ids: string[]) => void
+}
+
+interface ContextMenuState {
+  ids: string[]
+  left: number
+  top: number
+  returnPageId: string
 }
 
 export function ThumbnailRail({
@@ -75,10 +85,14 @@ export function ThumbnailRail({
   selected,
   currentId,
   onSelect,
-  onReorder
+  onReorder,
+  onRotate,
+  onDelete
 }: Props): React.JSX.Element {
   const [dropAt, setDropAt] = useState<number | null>(null)
   const [dragPage, setDragPage] = useState<string | null>(null)
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null)
+  const contextMenuRef = useRef<HTMLDivElement>(null)
   const dragY = useRef<number | null>(null)
   const gesture = useRef<{ pointer: number; page: string; ids: string[]; x: number; y: number; active: boolean } | null>(null)
   const [viewport, setViewport] = useState({ width: 155, height: 600, top: 0 })
@@ -116,7 +130,48 @@ export function ThumbnailRail({
     setDragPage(null)
   }, [])
 
-  useLayoutEffect(() => { clearDrag() }, [session.pages, clearDrag])
+  const closeContextMenu = useCallback((restoreFocus: boolean) => {
+    setContextMenu((current) => {
+      if (restoreFocus && current) {
+        requestAnimationFrame(() => {
+          const thumb = railRef.current?.querySelector<HTMLElement>(`[data-page-id="${current.returnPageId}"]`)
+          ;(thumb ?? railRef.current)?.focus({ preventScroll: true })
+        })
+      }
+      return null
+    })
+  }, [])
+
+  useLayoutEffect(() => {
+    clearDrag()
+    setContextMenu(null)
+  }, [session.pages, clearDrag])
+  useEffect(() => {
+    if (!contextMenu) return
+    const first = contextMenuRef.current?.querySelector<HTMLElement>('[role="menuitem"]')
+    first?.focus({ preventScroll: true })
+    const away = (event: PointerEvent): void => {
+      if (!contextMenuRef.current?.contains(event.target as Node)) setContextMenu(null)
+    }
+    const esc = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        closeContextMenu(true)
+      }
+    }
+    const dismiss = (): void => setContextMenu(null)
+    document.addEventListener('pointerdown', away)
+    document.addEventListener('keydown', esc, true)
+    window.addEventListener('resize', dismiss)
+    window.addEventListener('blur', dismiss)
+    return () => {
+      document.removeEventListener('pointerdown', away)
+      document.removeEventListener('keydown', esc, true)
+      window.removeEventListener('resize', dismiss)
+      window.removeEventListener('blur', dismiss)
+    }
+  }, [contextMenu, closeContextMenu])
   useEffect(() => {
     const clear = clearDrag
     const escape = (event: KeyboardEvent) => { if (event.key === 'Escape') clear() }
@@ -309,6 +364,25 @@ export function ThumbnailRail({
               x: e.clientX, y: e.clientY, active: false }
           }}
           onClick={(e) => choose(page.id, e)}
+          onContextMenu={(e) => {
+            if (!onRotate && !onDelete) return
+            e.preventDefault()
+            e.stopPropagation()
+            const ids = thumbnailContextTargetIds(
+              session.pages.map((p) => p.id),
+              selected,
+              page.id
+            )
+            if (!ids.length) return
+            if (!selected.has(page.id)) onSelect(page.id, 'single')
+            const menuW = 210
+            const menuH = 128
+            const viewW = window.visualViewport?.width ?? window.innerWidth
+            const viewH = window.visualViewport?.height ?? window.innerHeight
+            const left = Math.max(8, Math.min(e.clientX, viewW - menuW - 8))
+            const top = Math.max(8, Math.min(e.clientY, viewH - menuH - 8))
+            setContextMenu({ ids, left, top, returnPageId: page.id })
+          }}
         >
           <div className="thumb-sheet-slot" style={{ height: geometry.slotHeight }}>
           <div
@@ -341,6 +415,90 @@ export function ThumbnailRail({
       })}
       {mounted.length > 0 && <div className="thumb-spacer" aria-hidden="true"
         style={{ height: offsets[session.pages.length] - offsets[mounted[mounted.length - 1] + 1] }} />}
+      {contextMenu && (
+        <div
+          ref={contextMenuRef}
+          className="thumb-context-menu"
+          role="menu"
+          aria-label={`Page actions for ${contextMenu.ids.length} page${contextMenu.ids.length === 1 ? '' : 's'}`}
+          style={{ left: contextMenu.left, top: contextMenu.top }}
+          onKeyDown={(event) => {
+            const list = Array.from(
+              contextMenuRef.current?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? []
+            )
+            if (!list.length) return
+            if (!event.metaKey && !event.ctrlKey && !event.altKey) event.stopPropagation()
+            const at = list.indexOf(document.activeElement as HTMLElement)
+            if (event.key === 'ArrowDown') {
+              event.preventDefault()
+              list[at < 0 ? 0 : (at + 1) % list.length]?.focus()
+            } else if (event.key === 'ArrowUp') {
+              event.preventDefault()
+              list[at <= 0 ? list.length - 1 : at - 1]?.focus()
+            } else if (event.key === 'Home') {
+              event.preventDefault()
+              list[0]?.focus()
+            } else if (event.key === 'End') {
+              event.preventDefault()
+              list[list.length - 1]?.focus()
+            } else if (event.key === 'Tab') {
+              closeContextMenu(true)
+            }
+          }}
+        >
+          {onRotate && (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                tabIndex={-1}
+                className="thumb-context-item"
+                onClick={() => {
+                  const ids = contextMenu.ids
+                  closeContextMenu(true)
+                  onRotate(ids, -90)
+                }}
+              >
+                <span>Rotate left 90°</span>
+                <span className="thumb-context-key" aria-hidden="true">[</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                tabIndex={-1}
+                className="thumb-context-item"
+                onClick={() => {
+                  const ids = contextMenu.ids
+                  closeContextMenu(true)
+                  onRotate(ids, 90)
+                }}
+              >
+                <span>Rotate right 90°</span>
+                <span className="thumb-context-key" aria-hidden="true">]</span>
+              </button>
+            </>
+          )}
+          {onRotate && onDelete && <div className="thumb-context-sep" role="separator" />}
+          {onDelete && (
+            <button
+              type="button"
+              role="menuitem"
+              tabIndex={-1}
+              className="thumb-context-item is-danger"
+              onClick={() => {
+                const ids = contextMenu.ids
+                closeContextMenu(true)
+                onDelete(ids)
+              }}
+            >
+              <span>
+                Delete {contextMenu.ids.length === 1 ? 'page' : `${contextMenu.ids.length} pages`}
+              </span>
+              <span className="thumb-context-key" aria-hidden="true">⌫</span>
+            </button>
+          )}
+        </div>
+      )}
     </div>
   )
 }

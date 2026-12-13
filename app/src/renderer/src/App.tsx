@@ -69,7 +69,16 @@ import { ConnectorMenu } from './components/ConnectorMenu'
 import { SaveMenu } from './components/SaveMenu'
 import { PdfToolsMenu } from './components/PdfToolsMenu'
 import { reviewCountDescription } from './review-count'
-import { AgentAccessPanel } from './components/AgentAccessPanel'
+import { AGENT_ACCESS_TRIGGER_ATTRIBUTE, AgentAccessPanel } from './components/AgentAccessPanel'
+import { SHORTCUTS_TRIGGER_ATTRIBUTE, ShortcutsDialog } from './components/ShortcutsDialog'
+import {
+  isBinderModalOpen,
+  isPrintShortcut,
+  isRedoShortcut,
+  isShortcutsHelpKey,
+  isUndoShortcut,
+  resolvePageNavigationKey
+} from './keyboard-shortcuts'
 import { PageView } from './components/PageView'
 import { ThumbnailRail } from './components/ThumbnailRail'
 import { previewFindTapeComparison, saveFindTapeComparison, type FindTapeComparisonPreview } from './find-tape-comparison'
@@ -394,6 +403,7 @@ export default function App(): React.JSX.Element {
   const [locateChoices, setLocateChoices] = useState<LocatableSource[] | null>(null)
   const [stampCopyOpen, setStampCopyOpen] = useState(false)
   const [tableExportOpen, setTableExportOpen] = useState(false)
+  const [shortcutsOpen, setShortcutsOpen] = useState(false)
   const locating = useRef(false)
   const [reviewTab, setReviewTab] = useState<ReviewTab>('attention')
   const [sendPreflightOpen, setSendPreflightOpen] = useState(false)
@@ -1103,32 +1113,44 @@ export default function App(): React.JSX.Element {
     return current ? [current.id] : []
   }, [selected, pages, current])
 
-  const rotate = useCallback(
-    (delta: number) => {
-      const ids = targetIds()
+  const rotatePageIds = useCallback(
+    (ids: string[], delta: number) => {
       if (!ids.length) return
       apply(rotatePages(session, ids, delta), `Rotated ${ids.length} page(s).`)
     },
-    [targetIds, session, apply]
+    [session, apply]
+  )
+
+  const rotate = useCallback(
+    (delta: number) => {
+      rotatePageIds(targetIds(), delta)
+    },
+    [targetIds, rotatePageIds]
+  )
+
+  const deletePageIds = useCallback(
+    (ids: string[]) => {
+      if (!ids.length) return
+      const findings = footingPageRemoval(session, ids)
+      if (findings.blocked) return setStatus(findings.notice)
+      const next = deletePages(session, ids)
+      // Keep a sensible cursor: the page that took the first deleted slot.
+      const firstIdx = pages.findIndex((p) => p.id === ids[0])
+      apply(next, [`Deleted ${ids.length} page(s).`, findings.notice, `${MOD}Z to undo.`].filter(Boolean).join(' '))
+      setSelected(new Set())
+      setActiveTapeId(null)
+      cancelFindSelection()
+      setCurrentId(next.pages[Math.min(firstIdx, next.pages.length - 1)]?.id ?? null)
+      for (const s of session.sources) {
+        if (!next.sources.some((n) => n.id === s.id)) forgetDoc(s.id)
+      }
+    },
+    [session, pages, apply, cancelFindSelection]
   )
 
   const remove = useCallback(() => {
-    const ids = targetIds()
-    if (!ids.length) return
-    const findings = footingPageRemoval(session, ids)
-    if (findings.blocked) return setStatus(findings.notice)
-    const next = deletePages(session, ids)
-    // Keep a sensible cursor: the page that took the first deleted slot.
-    const firstIdx = pages.findIndex((p) => p.id === ids[0])
-    apply(next, [`Deleted ${ids.length} page(s).`, findings.notice, `${MOD}Z to undo.`].filter(Boolean).join(' '))
-    setSelected(new Set())
-    setActiveTapeId(null)
-    cancelFindSelection()
-    setCurrentId(next.pages[Math.min(firstIdx, next.pages.length - 1)]?.id ?? null)
-    for (const s of session.sources) {
-      if (!next.sources.some((n) => n.id === s.id)) forgetDoc(s.id)
-    }
-  }, [targetIds, session, pages, apply, cancelFindSelection])
+    deletePageIds(targetIds())
+  }, [targetIds, deletePageIds])
 
   const nudge = useCallback(
     (dir: -1 | 1) => {
@@ -1290,6 +1312,10 @@ export default function App(): React.JSX.Element {
     setFindInvalidated(false)
     const restore = findReturnFocus.current
     requestAnimationFrame(() => {
+      // A newer command may already own focus, including a newly opened dialog.
+      const active = document.activeElement
+      if (active && active !== document.body && active.isConnected &&
+        !active.closest('.binder-find-panel')) return
       if (restore?.isConnected && restore !== document.body) restore.focus()
       else document.querySelector<HTMLInputElement>('.pagenum')?.focus()
     })
@@ -3663,30 +3689,110 @@ export default function App(): React.JSX.Element {
 
   // ------------------------------------------------------------------ keyboard
 
+  const printBinder = useCallback(async () => {
+    if (!session.pages.length) return setStatus('Add pages before printing.')
+    setBusy(true)
+    setStatus('Preparing pages for printing…')
+    try {
+      const spec = toExportSpec(session, 'print.pdf', { pageCounts, flatten: true, embedSession: false,
+        includeVariance: includeTapeVariance })
+      const res = await window.wpt.printBinder(spec)
+      setStatus(res.printed ? `Sent ${res.pages} page(s) to the printer, marks printed as on the copy for sending.` : 'Printing cancelled.')
+    } catch (e) {
+      setStatus(`Print stopped: ${(e as Error).message}`)
+    } finally {
+      setBusy(false)
+    }
+  }, [session, pageCounts, includeTapeVariance])
+
+  const jumpToPage = useCallback(
+    (index: number) => {
+      if (!pages.length) return
+      const target = pages[Math.min(pages.length - 1, Math.max(0, index))]
+      if (!target) return
+      cancelFindSelection()
+      setCurrentId(target.id)
+      setSourceHighlight(null)
+      setSelected(new Set([target.id]))
+    },
+    [pages, cancelFindSelection]
+  )
+
+  const modalState = useMemo(
+    () => ({
+      registerSnapshot: Boolean(registerSnapshot),
+      editCopyOpen,
+      noteCopyOpen,
+      highlightCopyOpen,
+      replyCopyOpen,
+      compareOpen,
+      accessibilityOpen,
+      documentPropertiesOpen,
+      formCopyOpen,
+      formAuthorOpen: formAuthorShown,
+      extractOpen,
+      grandTotalOpen,
+      sendPreflightOpen,
+      initialsPrompt: Boolean(initialsPrompt),
+      reviewOpen,
+      agentPanelOpen,
+      stampCopyOpen,
+      tableExportOpen,
+      locateChoices: Boolean(locateChoices),
+      shortcutsOpen
+    }),
+    [
+      registerSnapshot,
+      editCopyOpen,
+      noteCopyOpen,
+      highlightCopyOpen,
+      replyCopyOpen,
+      compareOpen,
+      accessibilityOpen,
+      documentPropertiesOpen,
+      formCopyOpen,
+      formAuthorShown,
+      extractOpen,
+      grandTotalOpen,
+      sendPreflightOpen,
+      initialsPrompt,
+      reviewOpen,
+      agentPanelOpen,
+      stampCopyOpen,
+      tableExportOpen,
+      locateChoices,
+      shortcutsOpen
+    ]
+  )
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
-      if (registerSnapshot) return
-      if (editCopyOpen || noteCopyOpen || highlightCopyOpen || replyCopyOpen || compareOpen || accessibilityOpen || documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen) return
-      // The send-out dialog owns the keyboard (Tab, Escape and every other key),
-      // so no binder shortcut or typed letter acts through it, whatever has focus.
-      if (sendPreflightOpen) return
       const shortcut = e.metaKey || e.ctrlKey
+      if (e.defaultPrevented || e.isComposing) return
+      if (e.key === 'Escape' && !shortcut && reviewOpen &&
+        !isBinderModalOpen({ ...modalState, reviewOpen: false })) {
+        e.preventDefault()
+        setReviewOpen(false)
+        return
+      }
+      // Any modal dialog, workspace or review drawer owns the keyboard:
+      // Backspace/Delete, [ ], tool letters and undo must never act behind it.
+      if (isBinderModalOpen(modalState)) return
+      if (shortcut && e.repeat && ['p', 's'].includes(e.key.toLowerCase())) {
+        e.preventDefault()
+        return
+      }
       if (shortcut && e.shiftKey && e.key.toLowerCase() === 'u') {
-        if (initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
         e.preventDefault()
         openFormCopy()
         return
       }
       if (shortcut && e.shiftKey && e.key.toLowerCase() === 'e') {
-        if (initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
         e.preventDefault()
         openEditCopy()
         return
       }
       if (shortcut && e.key.toLowerCase() === 'f') {
-        // Find is unavailable over a modal, including the brief interval
-        // before that dialog has moved focus to its own controls.
-        if (initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
         e.preventDefault()
         openFind()
         return
@@ -3708,38 +3814,39 @@ export default function App(): React.JSX.Element {
       if (el?.tagName === 'BUTTON' && el.closest('.keypad') &&
           keypadButtonKeepsNativeKey(e.key, el.classList.contains('kp-key'))) return
 
-      // A modal owns the keyboard for as long as it is up, whatever happens to
-      // have focus. The field guard above is not enough on its own: the click
-      // that opens the initials question is a click on the page, and if the page
-      // wins focus back the keystrokes arrive here with the body as their
-      // target. Typing "ABC" then armed the calculator tape on "C" instead of
-      // answering the question — and a stray letter that silently rearms a tool
-      // while a dialog is open is how a preparer ends up placing the wrong mark.
-      if (initialsPrompt) return
-      if (e.key === 'Escape' && !shortcut && reviewOpen) {
-        e.preventDefault()
-        setReviewOpen(false)
-        return
-      }
-      if (findOpen && !reviewOpen && !sendPreflightOpen && !agentPanelOpen && e.key === 'Escape') {
+      if (findOpen && e.key === 'Escape') {
         e.preventDefault()
         closeFind()
         return
       }
-      if (findOpen && !reviewOpen && !sendPreflightOpen && !agentPanelOpen && shortcut && e.key.toLowerCase() === 'g') {
+      if (findOpen && shortcut && e.key.toLowerCase() === 'g') {
         e.preventDefault()
         stepFindHit(e.shiftKey ? -1 : 1)
         return
       }
 
       const mod = e.metaKey || e.ctrlKey
-      if (mod && e.key.toLowerCase() === 'z') {
+      if (isRedoShortcut(e)) {
         e.preventDefault()
-        return e.shiftKey ? redo() : undo()
+        return redo()
+      }
+      if (isUndoShortcut(e)) {
+        e.preventDefault()
+        return undo()
       }
       if (saveKey) {
         e.preventDefault()
         void saveBinder(e.shiftKey)
+        return
+      }
+      if (isPrintShortcut(e)) {
+        e.preventDefault()
+        void printBinder()
+        return
+      }
+      if (isShortcutsHelpKey(e) && !activeTape) {
+        e.preventDefault()
+        setShortcutsOpen(true)
         return
       }
       if (mod && e.key.toLowerCase() === 'o') {
@@ -3782,10 +3889,6 @@ export default function App(): React.JSX.Element {
       // and OS's modifier shortcuts.
       if (!mod && !e.repeat) {
         if (e.key === 'Escape') {
-          if (reviewOpen) {
-            setReviewOpen(false)
-            return
-          }
           setArmed(null)
           setSelectedMarkId(null)
           setSelectedShapeId(null)
@@ -3812,14 +3915,23 @@ export default function App(): React.JSX.Element {
       // Held keys must not cascade: auto-repeat on Delete removed page after
       // page, and on [ ] spun the page.
       if (e.repeat) return
-      if (e.key === '[') return rotate(-90)
-      if (e.key === ']') return rotate(90)
+      if (!mod && !e.altKey && (e.key === '[' || e.key === ']')) {
+        e.preventDefault()
+        return rotate(e.key === '[' ? -90 : 90)
+      }
       if (e.key === 'Backspace' || e.key === 'Delete') {
         e.preventDefault()
         // The most specific selection wins; fall through to pages.
         if (selectedMarkId) return deleteMark()
         if (selectedShapeId) return deleteShape()
         return remove()
+      }
+      const pageNav = resolvePageNavigationKey(e)
+      if (pageNav) {
+        e.preventDefault()
+        if (pageNav === 'first') return jumpToPage(0)
+        if (pageNav === 'last') return jumpToPage(pages.length - 1)
+        return step(pageNav === 'next' ? 1 : -1)
       }
       if (e.key === 'ArrowDown' || e.key === 'ArrowRight') {
         e.preventDefault()
@@ -3833,45 +3945,79 @@ export default function App(): React.JSX.Element {
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [
+    modalState,
+    reviewOpen,
     undo,
     redo,
     rotate,
     remove,
     step,
+    jumpToPage,
+    pages.length,
     nudge,
     saveBinder,
+    printBinder,
     openBinder,
     addViaDialog,
     saveCopyToSendOut,
     addBookmarkHere,
     resizeMark,
     deleteMark,
-    activeTapeId,
+    activeTape,
     tapeKey,
     deleteShape,
     selectedMarkId,
     selectedShapeId,
-    initialsPrompt,
-    reviewOpen,
-    registerSnapshot,
-    sendPreflightOpen,
-    agentPanelOpen,
-    editCopyOpen,
     openEditCopy,
-    noteCopyOpen,
-    highlightCopyOpen,
-    replyCopyOpen,
-    compareOpen,
-    accessibilityOpen,
-    documentPropertiesOpen,
-    formCopyOpen,
     openFormCopy,
-    extractOpen,
-    grandTotalOpen,
     findOpen,
     openFind,
     closeFind,
     stepFindHit
+  ])
+
+  useEffect(() => {
+    if (typeof window.wpt.onMenuAction !== 'function') return
+    return window.wpt.onMenuAction((action) => {
+      const focused = document.activeElement
+      if ((action === 'undo' || action === 'redo') && focused instanceof HTMLElement &&
+        (focused.isContentEditable || focused.matches('input, textarea, select'))) {
+        // Use Chromium's field history, even when a dialog owns the keyboard.
+        document.execCommand(action)
+        return
+      }
+      if (action === 'shortcuts') {
+        if (!isBinderModalOpen(modalState) || shortcutsOpen) setShortcutsOpen((open) => !open)
+        return
+      }
+      if (isBinderModalOpen(modalState)) return
+      if (action === 'open') void openBinder()
+      else if (action === 'add-files') void addViaDialog()
+      else if (action === 'save' || action === 'save-as') void saveBinder(action === 'save-as')
+      else if (action === 'send-out') void saveCopyToSendOut()
+      else if (action === 'print') void printBinder()
+      else if (action === 'find') openFind()
+      else if (action === 'undo') undo()
+      else if (action === 'redo') redo()
+      else if (action === 'rotate-left') rotate(-90)
+      else if (action === 'rotate-right') rotate(90)
+      else if (action === 'review') {
+        setReviewTab('attention')
+        setReviewOpen(true)
+      }
+    })
+  }, [
+    modalState,
+    shortcutsOpen,
+    openBinder,
+    addViaDialog,
+    saveBinder,
+    saveCopyToSendOut,
+    printBinder,
+    openFind,
+    undo,
+    redo,
+    rotate
   ])
 
   /** Drag the divider to widen the bookmark panel — real titles are long.
@@ -3891,22 +4037,6 @@ export default function App(): React.JSX.Element {
   }, [sideW])
 
   // ---------------------------------------------------------------- drag-drop
-
-  const printBinder = useCallback(async () => {
-    if (!session.pages.length) return setStatus('Add pages before printing.')
-    setBusy(true)
-    setStatus('Preparing pages for printing…')
-    try {
-      const spec = toExportSpec(session, 'print.pdf', { pageCounts, flatten: true, embedSession: false,
-        includeVariance: includeTapeVariance })
-      const res = await window.wpt.printBinder(spec)
-      setStatus(res.printed ? `Sent ${res.pages} page(s) to the printer, marks printed as on the copy for sending.` : 'Printing cancelled.')
-    } catch (e) {
-      setStatus(`Print stopped: ${(e as Error).message}`)
-    } finally {
-      setBusy(false)
-    }
-  }, [session, pageCounts, includeTapeVariance])
 
   const pasteAsPage = useCallback(async () => {
     try {
@@ -4317,7 +4447,9 @@ export default function App(): React.JSX.Element {
               {
                 className: 'print-binder-trigger',
                 label: 'Print…',
-                title: 'Print the binder as the copy for sending, marks included',
+                title: `Print the binder as the copy for sending, marks included  ${MOD}P`,
+                shortcut: `${MOD}P`,
+                keyShortcuts: 'Control+P Meta+P',
                 onSelect: () => void printBinder()
               },
               {
@@ -4625,6 +4757,8 @@ export default function App(): React.JSX.Element {
               currentId={current?.id ?? null}
               onSelect={(id, mode) => { select(id, mode); setTouchPagesOpen(false) }}
               onReorder={(ids, before) => apply(movePages(session, ids, before), 'Reordered.')}
+              onRotate={rotatePageIds}
+              onDelete={deletePageIds}
             />
           </>
         )}
@@ -4970,10 +5104,20 @@ export default function App(): React.JSX.Element {
             decision and needs somewhere to live. */}
         <button
           className="live-settings"
+          {...{ [AGENT_ACCESS_TRIGGER_ATTRIBUTE]: '' }}
           onClick={() => setAgentPanelOpen(true)}
           title="Approve folders an agent may read, and how to connect one"
         >
           Agent access…
+        </button>
+        <button
+          type="button"
+          className="live-settings shortcuts-trigger"
+          {...{ [SHORTCUTS_TRIGGER_ATTRIBUTE]: '' }}
+          onClick={() => setShortcutsOpen(true)}
+          title={`Keyboard shortcuts  ? or ${MOD}/`}
+        >
+          Shortcuts (?)
         </button>
         <span className="muted">
           {binderPath ? baseName(binderPath) : 'unsaved binder'}
@@ -4981,6 +5125,8 @@ export default function App(): React.JSX.Element {
           ⌫ delete · {MOD}Z undo
         </span>
       </footer>
+      {shortcutsOpen && <ShortcutsDialog isMac={window.wpt.platform === 'darwin'}
+        onClose={() => setShortcutsOpen(false)} />}
       {stampCopyOpen && <StampCopyDialog onClose={() => setStampCopyOpen(false)}
         onRun={(options: StampCopyOptions) => { setStampCopyOpen(false); void runPdfTool('stamp', options) }} />}
       {tableExportOpen && <TableExportDialog onClose={() => setTableExportOpen(false)}

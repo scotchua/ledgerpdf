@@ -1,4 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { dialogKeyHandler, focusReturnTarget } from '../dialog-focus'
+
+export const AGENT_ACCESS_TRIGGER_ATTRIBUTE = 'data-agent-access-trigger'
 
 /**
  * Everything about agent access, in one place.
@@ -31,10 +34,40 @@ export function AgentAccessPanel({
   } | null>(null)
   const [copied, setCopied] = useState(false)
   const [busy, setBusy] = useState(false)
+  const dialog = useRef<HTMLDivElement>(null)
+  const heading = useRef<HTMLParagraphElement>(null)
+  const closeRef = useRef(onClose)
+  closeRef.current = onClose
 
   useEffect(() => {
     void window.wpt.agentRoots().then(setRoots)
     void window.wpt.agentConnectCommand().then(setConnect)
+  }, [])
+
+  useEffect(() => {
+    const root = dialog.current
+    if (!root) return
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    heading.current?.focus({ preventScroll: true })
+    const onKey = dialogKeyHandler({
+      root: {
+        querySelectorAll: (selector) => root.querySelectorAll<HTMLElement>(selector),
+        focus: (focusOptions) => root.focus(focusOptions)
+      },
+      active: () => document.activeElement,
+      onEscape: () => closeRef.current()
+    })
+    document.addEventListener('keydown', onKey, true)
+    return () => {
+      document.removeEventListener('keydown', onKey, true)
+      const active = document.activeElement
+      if (active && active !== document.body && active.isConnected && !root.contains(active)) return
+      focusReturnTarget(
+        opener,
+        document.querySelectorAll<HTMLElement>(`[${AGENT_ACCESS_TRIGGER_ATTRIBUTE}]`),
+        (element) => element === document.body
+      )?.focus()
+    }
   }, [])
 
   const add = async (): Promise<void> => {
@@ -58,13 +91,15 @@ export function AgentAccessPanel({
   return (
     <div className="initials-backdrop" onMouseDown={onClose}>
       <div
+        ref={dialog}
         className="agent-panel"
         role="dialog"
         aria-modal="true"
         aria-label="Agent access"
+        tabIndex={-1}
         onMouseDown={(e) => e.stopPropagation()}
       >
-        <p className="ap-title">Agent access</p>
+        <p className="ap-title" ref={heading} tabIndex={-1}>Agent access</p>
 
         <section className="ap-section">
           <div className="ap-row">
