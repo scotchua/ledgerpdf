@@ -1,0 +1,385 @@
+"""Hidden desktop acceptance for the integrated Document Intelligence workspace.
+
+Run under spike/check_background_verification.py, like the other hidden checks.
+The window is never shown or focused (hidden_electron). Only a disposable
+synthetic PDF is used; it must stay byte-for-byte unchanged.
+
+The run drives the production renderer end to end:
+1. Opens Document Intelligence from the production PDF tools command
+   (`.doc-intel-trigger`) and finds the workspace by its dialog and tab roles.
+2. Proves the file grant is real: Tables extraction is refused before a file is
+   chosen, then succeeds only after "Choose Document..." returns the isolated
+   hidden dev dialog fixture (WPT_DEV_DOCINTEL_FILE).
+3. Runs a real engine Tables extraction and checks the extracted figures.
+4. Sends the extracted amount column to a native binder calculator tape. The
+   fixture's printed total is $250.00 more than its lines, so the native
+   footing check must record one open finding.
+5. Exports to a separate XLSX through Choose Destination (WPT_DEV_DOCINTEL_SAVE),
+   Preview, then Confirm & Write, and reads the workbook back for exact values.
+   A second preview against the now existing file must be blocked unless
+   Overwrite is checked.
+6. Confirms the open $250 finding survived the export, then opens the native
+   tape in the binder and checks every line keeps its printed-figure source.
+"""
+
+import json
+import os
+import re
+import zipfile
+from decimal import Decimal, InvalidOperation
+from hashlib import sha256
+from pathlib import Path
+from xml.etree import ElementTree
+
+from playwright.sync_api import expect
+from reportlab.lib.pagesizes import letter
+from reportlab.pdfgen.canvas import Canvas
+
+from lib.binder_toolbar import click_command
+from lib.hidden_cdp import hidden_electron, hidden_test_directory
+
+
+APP = Path(__file__).resolve().parents[1]
+REPO = APP.parent
+SHOTS = REPO / 'spike/out/document-intelligence'
+
+ENGINE_TIMEOUT_MS = 120_000
+
+# Synthetic fixture. The lines add to 21,000.00; the printed total says
+# 21,250.00, so footing the column must leave one open $250.00 finding.
+FIXTURE_ROWS = (
+    ('Cash and Equivalents', '$12,500.00'),
+    ('Accounts Receivable', '$7,500.00'),
+    ('Prepaid Expenses', '$1,000.00'),
+)
+FIXTURE_TOTAL = ('Total Current Assets', '$21,250.00')
+LINE_CENTS = (1_250_000, 750_000, 100_000)
+LINES_SUM = '21,000.00'
+STATED_CENTS = 2_125_000
+VARIANCE_TEXT = 'Variance −250.00'  # Keypad prints a true minus sign.
+
+XLSX_NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
+WORKSPACE_TAB_COUNT = 15  # WORKSPACE_TABS in src/shared/document-intelligence/types.ts
+
+
+def digest(path: Path) -> str:
+    return sha256(path.read_bytes()).hexdigest()
+
+
+def canonical(path) -> str:
+    return os.path.realpath(str(path))
+
+
+def make_fixture_pdf(path: Path) -> None:
+    c = Canvas(str(path), pagesize=letter)
+    c.setFont('Helvetica-Bold', 13)
+    c.drawString(72, 740, 'Synthetic Fixture Co. Trial Balance Summary 2024')
+    c.setFont('Helvetica-Bold', 10)
+    c.drawString(72, 705, 'Account')
+    c.drawRightString(420, 705, '2024')
+    c.setFont('Helvetica', 10)
+    y = 685
+    for label, amount in FIXTURE_ROWS:
+        c.drawString(72, y, label)
+        c.drawRightString(420, y, amount)
+        y -= 20
+    c.setFont('Helvetica-Bold', 10)
+    c.drawString(72, y, FIXTURE_TOTAL[0])
+    c.drawRightString(420, y, FIXTURE_TOTAL[1])
+    c.showPage()
+    c.save()
+
+
+def money_cents(text: str):
+    """Exact cents for '$12,500.00', '12,500.00' or '(250.00)'; None otherwise."""
+    raw = (text or '').strip().replace('−', '-')
+    negative = raw.startswith('(') and raw.endswith(')')
+    raw = raw.strip('()').replace('$', '').replace(',', '').strip()
+    if raw.startswith('-'):
+        negative, raw = True, raw[1:]
+    if not re.fullmatch(r'\d+(\.\d{1,2})?', raw):
+        return None
+    cents = int((Decimal(raw) * 100).to_integral_exact())
+    return -cents if negative else cents
+
+
+def read_xlsx_cells(path: Path):
+    """Every stored cell as (sheet, ref, kind, text), read with the standard library."""
+    def tag(name: str) -> str:
+        return f'{{{XLSX_NS}}}{name}'
+
+    with zipfile.ZipFile(path) as book:
+        names = book.namelist()
+        shared = []
+        if 'xl/sharedStrings.xml' in names:
+            root = ElementTree.fromstring(book.read('xl/sharedStrings.xml'))
+            for item in root.findall(tag('si')):
+                shared.append(''.join(node.text or '' for node in item.iter(tag('t'))))
+        sheets = sorted(n for n in names if re.fullmatch(r'xl/worksheets/sheet\d+\.xml', n))
+        assert sheets, f'{path.name} has no worksheets'
+        cells = []
+        for sheet in sheets:
+            root = ElementTree.fromstring(book.read(sheet))
+            for cell in root.iter(tag('c')):
+                kind = cell.get('t', 'n')
+                ref = cell.get('r')
+                value = cell.find(tag('v'))
+                if kind == 'inlineStr':
+                    cells.append((sheet, ref, 'str', ''.join(n.text or '' for n in cell.iter(tag('t')))))
+                elif value is None or value.text is None:
+                    continue
+                elif kind == 's':
+                    cells.append((sheet, ref, 'str', shared[int(value.text)]))
+                elif kind == 'n':
+                    cells.append((sheet, ref, 'num', value.text))
+                else:
+                    cells.append((sheet, ref, kind, value.text))
+        return cells
+
+
+def numeric_cents(text: str):
+    try:
+        value = Decimal(text)
+    except InvalidOperation:
+        return None
+    scaled = value * 100
+    return int(scaled) if scaled == scaled.to_integral_value() else None
+
+
+def select_tab(dialog, label: str, workspace_id: str):
+    tab = dialog.get_by_role('tablist', name='Document Intelligence Workspaces') \
+        .get_by_role('tab', name=re.compile(rf'^{re.escape(label)}\b'))
+    expect(tab).to_have_count(1)
+    tab.click()
+    expect(tab).to_have_attribute('aria-selected', 'true')
+    panel = dialog.locator(f'[role="tabpanel"][data-workspace="{workspace_id}"]')
+    panel.wait_for()
+    return panel
+
+
+def wait_for_tool(status, tool: str) -> str:
+    """Wait for runTool to settle and fail with the workspace's own message otherwise."""
+    expect(status).to_have_text(
+        re.compile(rf'^(Completed {re.escape(tool)}|Error \[|Bridge error)'), timeout=ENGINE_TIMEOUT_MS)
+    text = status.inner_text()
+    assert text == f'Completed {tool}', f'{tool} did not complete: {text}'
+    return text
+
+
+def expect_outcome(dialog, success, what: str) -> None:
+    try:
+        expect(success).to_be_visible(timeout=ENGINE_TIMEOUT_MS)
+    except AssertionError as error:
+        status = dialog.locator('header').get_by_role('status').inner_text()
+        alert = dialog.get_by_role('alert')
+        detail = alert.first.inner_text() if alert.count() else ''
+        raise AssertionError(f'{what} failed. Status: {status!r}. Alert: {detail!r}') from error
+
+
+def open_workspace(page):
+    click_command(page, '.doc-intel-trigger')
+    dialog = page.get_by_role('dialog', name='LedgerPDF Document Intelligence')
+    dialog.wait_for(timeout=30_000)
+    tablist = dialog.get_by_role('tablist', name='Document Intelligence Workspaces')
+    expect(tablist.get_by_role('tab')).to_have_count(WORKSPACE_TAB_COUNT)
+    return dialog
+
+
+def check_grant_and_tables(dialog, status, pdf_path: Path):
+    panel = select_tab(dialog, 'Table Extraction', 'tables')
+    extract = panel.get_by_role('button', name='Extract Tables', exact=True)
+
+    # The binder having the PDF open is not a Document Intelligence grant.
+    # With no chosen file, main refuses (no roots at all) or the engine refuses
+    # (agent roots exist elsewhere but do not cover this temp fixture).
+    expect(extract).to_be_enabled()
+    extract.click()
+    expect(status).to_have_text(
+        re.compile(r'^Error \[(NO_APPROVED_ROOTS|PATH_OUTSIDE_APPROVED_ROOTS)\]'), timeout=ENGINE_TIMEOUT_MS)
+
+    # Genuine selection through the production chooser. In a hidden dev run
+    # main answers it from WPT_DEV_DOCINTEL_FILE instead of a native dialog,
+    # then grants exactly that canonical file.
+    dialog.get_by_role('button', name='Choose Document…', exact=True).click()
+    expect(status).to_have_text(f'Selected {pdf_path.name}', timeout=30_000)
+
+    expect(extract).to_be_enabled()
+    extract.click()
+    wait_for_tool(status, 'document_tables_extract')
+
+    corrector = panel.locator('[data-testid="interactive-table-corrector"]')
+    corrector.wait_for()
+    cells = corrector.locator('input[aria-label^="Row "]').evaluate_all(
+        'nodes => nodes.map(node => ({ label: node.getAttribute("aria-label"), value: node.value }))')
+    assert cells, 'Tables extraction loaded no cells into the table corrector'
+    values = [cell['value'] for cell in cells]
+    for label, _ in (*FIXTURE_ROWS, FIXTURE_TOTAL):
+        assert any(label in value for value in values), f'Extracted table is missing row {label!r}: {values}'
+    found_cents = {money_cents(value) for value in values}
+    for cents in (*LINE_CENTS, STATED_CENTS):
+        assert cents in found_cents, f'Extracted table is missing exact amount {cents / 100:,.2f}: {values}'
+
+    # The amount column is wherever the printed figures landed; all must share one.
+    amount_columns = set()
+    for cell in cells:
+        match = re.fullmatch(r'Row (\d+) Column (\d+)', cell['label'] or '')
+        if match and money_cents(cell['value']) in (*LINE_CENTS, STATED_CENTS):
+            amount_columns.add(int(match.group(2)) - 1)
+    assert len(amount_columns) == 1, f'Expected one amount column, found {sorted(amount_columns)}'
+    dialog.screenshot(path=str(SHOTS / '01-tables-extracted.png'))
+    return amount_columns.pop()
+
+
+def open_finding_tape(dialog):
+    return dialog.locator('li').filter(has_text='3 entries').filter(has_text='(1 open exception)')
+
+
+def check_native_transfer(dialog, status, amount_column: int) -> str:
+    panel = select_tab(dialog, 'Evidence & Tapes', 'workpapers')
+    columns = panel.get_by_label('Selected table columns')
+    columns.fill(str(amount_column))
+    expect(columns).to_have_value(str(amount_column))
+    before = status.inner_text()
+    panel.get_by_role('button', name='Create Native Footing Tape', exact=True).click()
+
+    # Lines go onto a native session tape; the "Total" row becomes the stated
+    # total and is footed by session.ts compareTapeToStated, not by this test.
+    # The App callback reports synchronously through the workspace status.
+    expect(status).not_to_have_text(before, timeout=30_000)
+    text = status.inner_text()
+    match = re.fullmatch(r'Created native binder tape (\S+) \(3 entries\)\.', text)
+    assert match, f'Native tape transfer did not foot cleanly: {text}'
+    expect(panel.get_by_text(text, exact=True)).to_be_visible()
+
+    tape = open_finding_tape(panel)
+    expect(tape).to_have_count(1)
+    dialog.screenshot(path=str(SHOTS / '02-native-tape-open-finding.png'))
+    return match.group(1)
+
+
+def check_xlsx_export(dialog, status, pdf_path: Path, export_path: Path):
+    panel = select_tab(dialog, 'Conversion Hub', 'conversion')
+    expect(panel.get_by_label('Export format')).to_have_value('xlsx')
+    overwrite = panel.get_by_label('Overwrite existing file')
+    expect(overwrite).not_to_be_checked()
+
+    choose = panel.get_by_role('button', name='Choose Destination…', exact=True)
+    choose.click()
+    expect(panel.locator('code').first).to_have_text(canonical(export_path), timeout=30_000)
+
+    preview = panel.get_by_role('button', name='Preview Export (Parameter-Bound Token)', exact=True)
+    preview.click()
+    wait_for_tool(status, 'document_export_excel')
+    planned = json.loads(panel.locator('pre').inner_text())
+    assert planned.get('status') == 'preview' and planned.get('requiresConfirmation') is True, planned
+    assert planned.get('confirmToken'), planned
+    assert planned.get('outputFormat') == 'xlsx', planned
+    assert planned.get('overwrite') is False, planned
+    assert canonical(planned.get('plannedOutput')) == canonical(export_path), planned
+    assert [canonical(p) for p in planned.get('boundInputPaths', [])] == [canonical(pdf_path)], planned
+    assert not export_path.exists(), 'Preview wrote the export before confirmation'
+
+    confirm = panel.get_by_role('button', name='Confirm & Write', exact=True)
+    confirm.click()
+    expect_outcome(dialog, panel.get_by_text('Saved successfully to'), 'Confirmed XLSX export')
+    expect(confirm).to_have_count(0)  # the single-use token is spent
+    written = json.loads(panel.locator('pre').inner_text())
+    assert canonical(written.get('outputPath')) == canonical(export_path), written
+    dialog.screenshot(path=str(SHOTS / '03-xlsx-written.png'))
+
+    # A separate workbook, never the source, with the exact printed figures as numbers.
+    assert export_path.is_file() and export_path.suffix == '.xlsx'
+    assert canonical(export_path) != canonical(pdf_path)
+    assert export_path.parent.resolve() != pdf_path.parent.resolve()
+    assert zipfile.is_zipfile(export_path), 'Export is not an OOXML workbook'
+    stored = read_xlsx_cells(export_path)
+    texts = [text for _, _, kind, text in stored if kind == 'str']
+    numbers = {numeric_cents(text) for _, _, kind, text in stored if kind == 'num'}
+    for label, _ in (*FIXTURE_ROWS, FIXTURE_TOTAL):
+        assert any(label in text for text in texts), f'Workbook is missing label {label!r}'
+    for cents in (*LINE_CENTS, STATED_CENTS):
+        assert cents in numbers, f'Workbook is missing exact numeric amount {cents / 100:,.2f}'
+    export_digest = digest(export_path)
+
+    # Collision guard: choosing the same, now existing, destination must block
+    # a preview until Overwrite is explicitly checked. Nothing is rewritten.
+    choose.click()
+    expect(panel.get_by_text(re.compile('collision blocked unless Overwrite is checked'))).to_be_visible(timeout=30_000)
+    preview.click()
+    expect(panel.get_by_role('alert')).to_contain_text('Destination file already exists')
+    expect(confirm).to_have_count(0)
+    assert digest(export_path) == export_digest, 'Blocked preview changed the exported workbook'
+
+
+def check_finding_survives_and_sources(page, dialog, tape_id: str):
+    panel = select_tab(dialog, 'Evidence & Tapes', 'workpapers')
+    tape = open_finding_tape(panel)
+    expect(tape).to_have_count(1)
+    tape.get_by_role('button', name='Open in Binder', exact=True).click()
+    dialog.wait_for(state='hidden')
+
+    keypad = page.locator('.keypad.is-footed')
+    keypad.wait_for(timeout=30_000)
+    lines = keypad.locator('.kp-review-source')
+    expect(lines).to_have_count(len(LINE_CENTS))
+    for index, cents in enumerate(LINE_CENTS):
+        line = lines.nth(index)
+        assert line.get_attribute('data-origin-tape') == tape_id
+        name = line.get_attribute('aria-label') or ''
+        amount = re.escape(f'{cents / 100:,.2f}')
+        assert re.fullmatch(rf'Line {index + 1}, .+, \+ {amount}, view printed figure', name), \
+            f'Native tape line {index + 1} lost its printed-figure source: {name!r}'
+    expect(keypad.locator('.kp-review-total strong')).to_have_text(LINES_SUM)
+    expect(keypad.locator('.kp-footing-diff')).to_have_text(VARIANCE_TEXT)
+    # The open finding is still undispositioned after the export round trip.
+    context = keypad.locator('.kp-copy-context')
+    expect(context).to_contain_text(f'Stated {STATED_CENTS / 100:,.2f}')
+    expect(context).to_contain_text('variance −250.00')
+    expect(context).to_contain_text('Open review item')
+    expect(keypad.get_by_role('button', name='View stated source', exact=True)).to_be_enabled()
+    page.screenshot(path=str(SHOTS / '04-native-tape-in-binder.png'))
+
+
+def run_acceptance() -> None:
+    SHOTS.mkdir(parents=True, exist_ok=True)
+    with hidden_test_directory('wpt-docintel-hidden-') as tmp:
+        inputs = tmp / 'inputs'
+        exports = tmp / 'exports'
+        inputs.mkdir()
+        exports.mkdir()
+        pdf_path = inputs / 'trial-balance.pdf'
+        make_fixture_pdf(pdf_path)
+        export_path = exports / 'trial-balance-tables.xlsx'
+        before_sha = digest(pdf_path)
+
+        env = {
+            'WPT_DEV_OPEN': str(pdf_path),
+            # Isolated hidden dev dialog fixtures, honored only in a hidden dev run.
+            'WPT_DEV_DOCINTEL_FILE': str(pdf_path),
+            'WPT_DEV_DOCINTEL_SAVE': str(export_path),
+            # The disposable binder gains a tape; discard it on teardown
+            # without a native prompt.
+            'WPT_DEV_CLOSE_DIALOG_HOLD_MS': '0',
+            'WPT_DEV_CLOSE_DIALOG_RESPONSE': 'discard',
+        }
+        with hidden_electron(APP, None, tmp / 'profile', env) as page:
+            page.wait_for_function("() => document.querySelectorAll('.page-slot').length === 1", timeout=30_000)
+            dialog = open_workspace(page)
+            status = dialog.locator('header').get_by_role('status')
+            dialog.screenshot(path=str(SHOTS / '00-workspace-open.png'))
+
+            amount_column = check_grant_and_tables(dialog, status, pdf_path)
+            tape_id = check_native_transfer(dialog, status, amount_column)
+            check_xlsx_export(dialog, status, pdf_path, export_path)
+            check_finding_survives_and_sources(page, dialog, tape_id)
+
+        assert digest(pdf_path) == before_sha, 'Original fixture PDF was modified'
+        assert sorted(p.name for p in inputs.iterdir()) == [pdf_path.name], \
+            f'Files were written beside the source: {sorted(p.name for p in inputs.iterdir())}'
+        assert sorted(p.name for p in exports.iterdir()) == [export_path.name], \
+            f'Unexpected export files: {sorted(p.name for p in exports.iterdir())}'
+    print(f'Document Intelligence hidden acceptance passed; screenshots: {SHOTS}')
+
+
+if __name__ == '__main__':
+    run_acceptance()

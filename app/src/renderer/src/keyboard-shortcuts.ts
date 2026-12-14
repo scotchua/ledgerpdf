@@ -12,6 +12,7 @@ export interface BinderModalState {
   highlightCopyOpen: boolean
   replyCopyOpen: boolean
   compareOpen: boolean
+  docIntelOpen?: boolean
   accessibilityOpen: boolean
   documentPropertiesOpen: boolean
   formCopyOpen: boolean
@@ -49,6 +50,7 @@ export function isBinderModalOpen(modals: BinderModalState): boolean {
     modals.highlightCopyOpen ||
     modals.replyCopyOpen ||
     modals.compareOpen ||
+    Boolean(modals.docIntelOpen) ||
     modals.accessibilityOpen ||
     modals.documentPropertiesOpen ||
     modals.formCopyOpen ||

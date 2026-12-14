@@ -1,0 +1,502 @@
+{
+  "schemaVersion": "LedgerPDF-M99-Cross-Platform-Kit-Results-1.0",
+  "generatedAtUtc": "2026-12-13T14:51:56.607071+00:00",
+  "platform": {
+    "system": "Linux",
+    "release": "4.19.0-gvisor",
+    "machine": "x86_64",
+    "pythonVersion": "3.12.16",
+    "requestedBackend": "auto"
+  },
+  "git": {
+    "headCommitSha": "81d6bdf61a392bd56e725d6c8b08bea44ebba672",
+    "headTreeSha": "483806793ca6bdde8bd08e47fdcb80d94a5e1453"
+  },
+  "frozenManifestSha256": "d821608855e0030640ffd7e58bbfb809c3aa5112760142d6a38504d623d9a9f7",
+  "runnerScriptSha256": "66ef0ce7e4bdad424092159128edeb80fbb0e8cc26f308c30e2341e93a283ec5",
+  "elapsedSeconds": 55.71,
+  "summary": {
+    "totalDocuments": 24,
+    "passedDocuments": 24,
+    "failedDocuments": 0,
+    "totalExpectedValues": 128,
+    "totalExactValues": 128,
+    "exactValueAccuracy": 1.0,
+    "totalHighConfidenceErrors": 0,
+    "totalAbstentions": 0
+  },
+  "documents": [
+    {
+      "docId": "m99_scan_01_proportional",
+      "kind": "scanned_financial",
+      "fontRole": "proportional",
+      "sha256Verified": true,
+      "backendEngine": "tesseract",
+      "expectedAmounts": [
+        "$75,568.60",
+        "$15,964.62",
+        "$4,994.35",
+        "$96,527.57"
+      ],
+      "recognizedAmounts": [
+        "$75,568.60",
+        "$15,964.62",
+        "$4,994.35",
+        "$96,527.57"
+      ],
+      "missedAmounts": [],
+      "exactMatches": 4,
+      "highConfidenceErrors": 0,
+      "abstentions": 0,
+      "passed": true
+    },
+    {
+      "docId": "m99_scan_02_monospace",
+      "kind": "scanned_financial",
+      "fontRole": "monospace",
+      "sha256Verified": true,
+      "backendEngine": "tesseract",
+      "expectedAmounts": [
+        "$55,047.04",
+        "$16,058.95",
+        "$8,691.47",
+        "$79,797.46"
+      ],
+      "recognizedAmounts": [
+        "$55,047.04",
+        "$16,058.95",
+        "$8,691.47",
+        "$79,797.46"
+      ],
+      "missedAmounts": [],
+      "exactMatches": 4,
+      "highConfidenceErrors": 0,
+      "abstentions": 0,
+      "passed": true
+    },
+    {
+      "docId": "m99_scan_03_serif",
+      "kind": "scanned_financial",
+      "fontRole": "serif",
+      "sha256Verified": true,
+      "backendEngine": "tesseract",
+      "expectedAmounts": [
+        "$56,459.04",
+        "$41,245.44",
+        "$11,563.43",
+        "$109,267.91"
+      ],
+      "recognizedAmounts": [
+        "$56,459.04",
+        "$41,245.44",
+        "$11,563.43",
+        "$109,267.91"
+      ],
+      "missedAmounts": [],
+      "exactMatches": 4,
+      "highConfidenceErrors": 0,
+      "abstentions": 0,
+      "passed": true
+    },
+    {
+      "docId": "m99_scan_04_condensed",
+      "kind": "scanned_financial",
+      "fontRole": "condensed",
+      "sha256Verified": true,
+      "backendEngine": "tesseract",
+      "expectedAmounts": [
+        "$26,778.43",
+        "$27,856.83",
+        "$4,819.19",
+        "$59,454.45"
+      ],
+      "recognizedAmounts": [
+        "$26,778.43",
+        "$27,856.83",
+        "$4,819.19",
+        "$59,454.45"
+      ],
+      "missedAmounts": [],
+      "exactMatches": 4,
+      "highConfidenceErrors": 0,
+      "abstentions": 0,
+      "passed": true
+    },
+    {
+      "docId": "m99_scan_05_proportional",
+      "kind": "scanned_financial",
+      "fontRole": "proportional",
+      "sha256Verified": true,
+      "backendEngine": "tesseract",
+      "expectedAmounts": [
+        "$55,280.06",
+        "$14,007.95",
+        "$4,486.31",
+        "$73,774.32"
+      ],
+      "recognizedAmounts": [
+        "$55,280.06",
+        "$14,007.95",
+        "$4,486.31",
+        "$73,774.32"
+      ],
+      "missedAmounts": [],
+      "exactMatches": 4,
+      "highConfidenceErrors": 0,
+      "abstentions": 0,
+      "passed": true
+    },
+    {
+      "docId": "m99_scan_06_monospace",
+      "kind": "scanned_financial",
+      "fontRole": "monospace",
+      "sha256Verified": true,
+      "backendEngine": "tesseract",
+      "expectedAmounts": [
+        "$21,262.92",
+        "$39,388.28",
+        "$17,452.80",
+        "$78,104.00"
+      ],
+      "recognizedAmounts": [
+        "$21,262.92",
+        "$39,388.28",
+        "$17,452.80",
+        "$78,104.00"
+      ],
+      "missedAmounts": [],
+      "exactMatches": 4,
+      "highConfidenceErrors": 0,
+      "abstentions": 0,
+      "passed": true
+    },
+    {
+      "docId": "m99_scan_07_serif",
+      "kind": "scanned_financial",
+      "fontRole": "serif",
+      "sha256Verified": true,
+      "backendEngine": "tesseract",
+      "expectedAmounts": [
+        "$47,890.46",
+        "$1,140.28",
+        "$11,948.94",
+        "$60,979.68"
+      ],
+      "recognizedAmounts": [
+        "$47,890.46",
+        "$1,140.28",
+        "$11,948.94",
+        "$60,979.68"
+      ],
+      "missedAmounts": [],
+      "exactMatches": 4,
+      "highConfidenceErrors": 0,
+      "abstentions": 0,
+      "passed": true
+    },
+    {
+      "docId": "m99_scan_08_condensed",
+      "kind": "scanned_financial",
+      "fontRole": "condensed",
+      "sha256Verified": true,
+      "backendEngine": "tesseract",
+      "expectedAmounts": [
+        "$18,190.66",
+        "$20,060.03",
+        "$4,624.63",
+        "$42,875.32"
+      ],
+      "recognizedAmounts": [
+        "$18,190.66",
+        "$20,060.03",
+        "$4,624.63",
+        "$42,875.32"
+      ],
+      "missedAmounts": [],
+      "exactMatches": 4,
+      "highConfidenceErrors": 0,
+      "abstentions": 0,
+      "passed": true
+    },
+    {
+      "docId": "m99_scan_09_proportional",
+      "kind": "scanned_financial",
+      "fontRole": "proportional",
+      "sha256Verified": true,
+      "backendEngine": "tesseract",
+      "expectedAmounts": [
+        "$10,765.14",
+        "$45,863.70",
+        "$2,554.99",
+        "$59,183.83"
+      ],
+      "recognizedAmounts": [
+        "$10,765.14",
+        "$45,863.70",
+        "$2,554.99",
+        "$59,183.83"
+      ],
+      "missedAmounts": [],
+      "exactMatches": 4,
+      "highConfidenceErrors": 0,
+      "abstentions": 0,
+      "passed": true
+    },
+    {
+      "docId": "m99_scan_10_monospace",
+      "kind": "scanned_financial",
+      "fontRole": "monospace",
+      "sha256Verified": true,
+      "backendEngine": "tesseract",
+      "expectedAmounts": [
+        "$63,365.09",
+        "$44,287.27",
+        "$11,348.68",
+        "$119,001.04"
+      ],
+      "recognizedAmounts": [
+        "$63,365.09",
+        "$44,287.27",
+        "$11,348.68",
+        "$119,001.04"
+      ],
+      "missedAmounts": [],
+      "exactMatches": 4,
+      "highConfidenceErrors": 0,
+      "abstentions": 0,
+      "passed": true
+    },
+    {
+      "docId": "m99_scan_11_serif",
+      "kind": "scanned_financial",
+      "fontRole": "serif",
+      "sha256Verified": true,
+      "backendEngine": "tesseract",
+      "expectedAmounts": [
+        "$41,445.89",
+        "$10,984.13",
+        "$9,750.45",
+        "$62,180.47"
+      ],
+      "recognizedAmounts": [
+        "$41,445.89",
+        "$10,984.13",
+        "$9,750.45",
+        "$62,180.47"
+      ],
+      "missedAmounts": [],
+      "exactMatches": 4,
+      "highConfidenceErrors": 0,
+      "abstentions": 0,
+      "passed": true
+    },
+    {
+      "docId": "m99_scan_12_condensed",
+      "kind": "scanned_financial",
+      "fontRole": "condensed",
+      "sha256Verified": true,
+      "backendEngine": "tesseract",
+      "expectedAmounts": [
+        "$49,818.23",
+        "$43,743.12",
+        "$11,916.82",
+        "$105,478.17"
+      ],
+      "recognizedAmounts": [
+        "$49,818.23",
+        "$43,743.12",
+        "$11,916.82",
+        "$105,478.17"
+      ],
+      "missedAmounts": [],
+      "exactMatches": 4,
+      "highConfidenceErrors": 0,
+      "abstentions": 0,
+      "passed": true
+    },
+    {
+      "docId": "m99_scan_13_proportional",
+      "kind": "scanned_financial",
+      "fontRole": "proportional",
+      "sha256Verified": true,
+      "backendEngine": "tesseract",
+      "expectedAmounts": [
+        "$55,672.15",
+        "$27,242.06",
+        "$15,351.35",
+        "$98,265.56"
+      ],
+      "recognizedAmounts": [
+        "$55,672.15",
+        "$27,242.06",
+        "$15,351.35",
+        "$98,265.56"
+      ],
+      "missedAmounts": [],
+      "exactMatches": 4,
+      "highConfidenceErrors": 0,
+      "abstentions": 0,
+      "passed": true
+    },
+    {
+      "docId": "m99_scan_14_monospace",
+      "kind": "scanned_financial",
+      "fontRole": "monospace",
+      "sha256Verified": true,
+      "backendEngine": "tesseract",
+      "expectedAmounts": [
+        "$9,335.31",
+        "$43,939.32",
+        "$10,350.23",
+        "$63,624.86"
+      ],
+      "recognizedAmounts": [
+        "$9,335.31",
+        "$43,939.32",
+        "$10,350.23",
+        "$63,624.86"
+      ],
+      "missedAmounts": [],
+      "exactMatches": 4,
+      "highConfidenceErrors": 0,
+      "abstentions": 0,
+      "passed": true
+    },
+    {
+      "docId": "m99_scan_15_serif",
+      "kind": "scanned_financial",
+      "fontRole": "serif",
+      "sha256Verified": true,
+      "backendEngine": "tesseract",
+      "expectedAmounts": [
+        "$40,418.22",
+        "$14,564.10",
+        "$12,264.24",
+        "$67,246.56"
+      ],
+      "recognizedAmounts": [
+        "$40,418.22",
+        "$14,564.10",
+        "$12,264.24",
+        "$67,246.56"
+      ],
+      "missedAmounts": [],
+      "exactMatches": 4,
+      "highConfidenceErrors": 0,
+      "abstentions": 0,
+      "passed": true
+    },
+    {
+      "docId": "m99_scan_16_condensed",
+      "kind": "scanned_financial",
+      "fontRole": "condensed",
+      "sha256Verified": true,
+      "backendEngine": "tesseract",
+      "expectedAmounts": [
+        "$30,729.75",
+        "$14,270.14",
+        "$6,196.98",
+        "$51,196.87"
+      ],
+      "recognizedAmounts": [
+        "$30,729.75",
+        "$14,270.14",
+        "$6,196.98",
+        "$51,196.87"
+      ],
+      "missedAmounts": [],
+      "exactMatches": 4,
+      "highConfidenceErrors": 0,
+      "abstentions": 0,
+      "passed": true
+    },
+    {
+      "docId": "m99_native_bal_01",
+      "kind": "native_balanced",
+      "sha256Verified": true,
+      "tablesExtracted": 1,
+      "expectedValues": 9,
+      "exactValuesInReopenedExcel": 9,
+      "discrepanciesFound": 0,
+      "discrepancyCheckOk": true,
+      "passed": true
+    },
+    {
+      "docId": "m99_native_bal_02",
+      "kind": "native_balanced",
+      "sha256Verified": true,
+      "tablesExtracted": 1,
+      "expectedValues": 9,
+      "exactValuesInReopenedExcel": 9,
+      "discrepanciesFound": 0,
+      "discrepancyCheckOk": true,
+      "passed": true
+    },
+    {
+      "docId": "m99_native_bal_03",
+      "kind": "native_balanced",
+      "sha256Verified": true,
+      "tablesExtracted": 1,
+      "expectedValues": 9,
+      "exactValuesInReopenedExcel": 9,
+      "discrepanciesFound": 0,
+      "discrepancyCheckOk": true,
+      "passed": true
+    },
+    {
+      "docId": "m99_native_bal_04",
+      "kind": "native_balanced",
+      "sha256Verified": true,
+      "tablesExtracted": 1,
+      "expectedValues": 9,
+      "exactValuesInReopenedExcel": 9,
+      "discrepanciesFound": 0,
+      "discrepancyCheckOk": true,
+      "passed": true
+    },
+    {
+      "docId": "m99_native_oob_01",
+      "kind": "native_out_of_balance",
+      "sha256Verified": true,
+      "tablesExtracted": 1,
+      "expectedValues": 7,
+      "exactValuesInReopenedExcel": 7,
+      "discrepanciesFound": 1,
+      "discrepancyCheckOk": true,
+      "passed": true
+    },
+    {
+      "docId": "m99_native_oob_02",
+      "kind": "native_out_of_balance",
+      "sha256Verified": true,
+      "tablesExtracted": 1,
+      "expectedValues": 7,
+      "exactValuesInReopenedExcel": 7,
+      "discrepanciesFound": 1,
+      "discrepancyCheckOk": true,
+      "passed": true
+    },
+    {
+      "docId": "m99_native_oob_03",
+      "kind": "native_out_of_balance",
+      "sha256Verified": true,
+      "tablesExtracted": 1,
+      "expectedValues": 7,
+      "exactValuesInReopenedExcel": 7,
+      "discrepanciesFound": 1,
+      "discrepancyCheckOk": true,
+      "passed": true
+    },
+    {
+      "docId": "m99_native_oob_04",
+      "kind": "native_out_of_balance",
+      "sha256Verified": true,
+      "tablesExtracted": 1,
+      "expectedValues": 7,
+      "exactValuesInReopenedExcel": 7,
+      "discrepanciesFound": 1,
+      "discrepancyCheckOk": true,
+      "passed": true
+    }
+  ]
+}

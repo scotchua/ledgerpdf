@@ -71,6 +71,11 @@ jobs:
         run: |
           choco install poppler tesseract --yes --no-progress
           if ($LASTEXITCODE -ne 0) { throw "choco install failed ($LASTEXITCODE)" }
+          choco install libreoffice-fresh --yes --no-progress
+          if ($LASTEXITCODE -notin 0, 3010) { throw "LibreOffice install failed ($LASTEXITCODE)" }
+          $office = Join-Path $env:ProgramFiles 'LibreOffice\program\soffice.exe'
+          if (-not (Test-Path -LiteralPath $office -PathType Leaf)) { throw "LibreOffice executable missing" }
+          "WPT_LIBREOFFICE=$office" >> $env:GITHUB_ENV
 
           function Find-Tool([string]$name, [string[]]$roots) {
             $cmd = Get-Command $name -ErrorAction SilentlyContinue
@@ -111,12 +116,22 @@ jobs:
 
       # The engine runs from a venv on every platform, so CI builds the same
       # shape a developer has rather than a special CI-only arrangement.
+      #
+      # The default Windows shell is pwsh, which fails a step only on the LAST
+      # native command's exit code. Every native command in a multi-line step
+      # below is therefore checked explicitly so an earlier failure cannot pass.
       - name: Create the engine venv
         run: |
           python -m venv engine\.venv
+          if ($LASTEXITCODE -ne 0) { throw "venv creation failed ($LASTEXITCODE)" }
           engine\.venv\Scripts\python -m pip install --upgrade pip
+          if ($LASTEXITCODE -ne 0) { throw "pip upgrade failed ($LASTEXITCODE)" }
           engine\.venv\Scripts\pip install --require-hashes -r engine\requirements.lock
+          if ($LASTEXITCODE -ne 0) { throw "engine requirements install failed ($LASTEXITCODE)" }
+          engine\.venv\Scripts\pip install --require-hashes --target engine/.venv/validation -r engine/requirements-validation.lock
+          if ($LASTEXITCODE -ne 0) { throw "validation requirements install failed ($LASTEXITCODE)" }
           engine\.venv\Scripts\pip install --require-hashes -r engine\requirements-build.lock
+          if ($LASTEXITCODE -ne 0) { throw "engine build requirements install failed ($LASTEXITCODE)" }
 
       # Fixtures are deliberately gitignored — synthetic, never committed — so
       # they are regenerated here.
@@ -151,6 +166,27 @@ jobs:
       - name: Viewer conformance (pdfium half — cross-engine needs poppler, macOS)
         run: engine\.venv\Scripts\python spike\verify_viewers.py --engines pdfium
 
+      # verify-document-intelligence-mcp.mjs drives app/out/mcp-server.cjs.
+      # Build it explicitly rather than relying on `npm run verify` having left one.
+      - name: Build the MCP server for Document Intelligence acceptance
+        working-directory: app
+        run: npm run build:mcp
+
+      # Run from the repository root. The Phase 1 and MCP scripts use the
+      # engine\.venv interpreter and app\node_modules from this checkout.
+      - name: Document Intelligence engine & MCP acceptance
+        shell: pwsh
+        run: |
+          $env:PYTHONPATH = Join-Path $PWD.Path 'engine'
+          engine\.venv\Scripts\python -m pytest -v engine\tests\document_intelligence\
+          if ($LASTEXITCODE -ne 0) { throw "Document Intelligence pytest failed ($LASTEXITCODE)" }
+          node tools\document-intelligence\verify_phase1_production_integration.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Phase 1 production integration failed ($LASTEXITCODE)" }
+          node tools\document-intelligence\verify_phase3_table_editor_dom.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Phase 3 table editor DOM check failed ($LASTEXITCODE)" }
+          node app\scripts\verify-document-intelligence-mcp.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Document Intelligence MCP acceptance failed ($LASTEXITCODE)" }
+
       # `npm run dist` deliberately refuses to build without signing
       # credentials, which is the right default. This is explicitly a TEST
       # build: electron-builder is invoked directly so an unsigned installer
@@ -161,8 +197,11 @@ jobs:
         working-directory: app
         run: |
           npm run build:engine
+          if ($LASTEXITCODE -ne 0) { throw "build:engine failed ($LASTEXITCODE)" }
           npm run build
+          if ($LASTEXITCODE -ne 0) { throw "build failed ($LASTEXITCODE)" }
           npm run release:metadata
+          if ($LASTEXITCODE -ne 0) { throw "release:metadata failed ($LASTEXITCODE)" }
 
       - name: Package (unpacked + unsigned NSIS installer, for TESTING)
         if: env.PACKAGE == 'true'

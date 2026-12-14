@@ -1,0 +1,1566 @@
+{
+  "schemaVersion": "LedgerPDF-M93-Official-Tax-Registry-1.0",
+  "generatedAtUtc": "2026-12-13T14:11:37.892079+00:00",
+  "honestyNotice": "Zero forms are marked OFFICIAL_FORM_VERIFIED unless an actual blank IRS PDF was supplied via --official-dir on a connected host. All synthetic evaluations remain explicitly labeled SYNTHETIC_TESTED.",
+  "tierCounts": {
+    "OFFICIAL_FORM_VERIFIED": 0,
+    "SYNTHETIC_TESTED": 57,
+    "EXPERIMENTAL": 0,
+    "UNSUPPORTED": 19
+  },
+  "officialBlankPdfInspections": [],
+  "registry": [
+    {
+      "formCode": "W-2",
+      "officialName": "Form W-2 Wage and Tax Statement",
+      "revisionYear": 2023,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/fw2.pdf",
+      "ombControlNo": "1545-0008",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "W-2",
+      "officialName": "Form W-2 Wage and Tax Statement",
+      "revisionYear": 2024,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/fw2.pdf",
+      "ombControlNo": "1545-0008",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "W-2",
+      "officialName": "Form W-2 Wage and Tax Statement",
+      "revisionYear": 2025,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/fw2.pdf",
+      "ombControlNo": "1545-0008",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "W-2",
+      "officialName": "Form W-2 Wage and Tax Statement",
+      "revisionYear": 2019,
+      "verificationStatus": "UNSUPPORTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/fw2.pdf",
+      "ombControlNo": "1545-0008",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6"
+      ],
+      "interpretationRules": [],
+      "knownLimitations": "Historical pre-2023 revision explicitly refused by production recognizer."
+    },
+    {
+      "formCode": "W-3",
+      "officialName": "Form W-3 Transmittal of Wage and Tax Statements",
+      "revisionYear": 2023,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/fw3.pdf",
+      "ombControlNo": "1545-0008",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "2"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "W-3",
+      "officialName": "Form W-3 Transmittal of Wage and Tax Statements",
+      "revisionYear": 2024,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/fw3.pdf",
+      "ombControlNo": "1545-0008",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "2"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "W-3",
+      "officialName": "Form W-3 Transmittal of Wage and Tax Statements",
+      "revisionYear": 2025,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/fw3.pdf",
+      "ombControlNo": "1545-0008",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "2"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "W-3",
+      "officialName": "Form W-3 Transmittal of Wage and Tax Statements",
+      "revisionYear": 2019,
+      "verificationStatus": "UNSUPPORTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/fw3.pdf",
+      "ombControlNo": "1545-0008",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "2"
+      ],
+      "interpretationRules": [],
+      "knownLimitations": "Historical pre-2023 revision explicitly refused by production recognizer."
+    },
+    {
+      "formCode": "1099-INT",
+      "officialName": "Form 1099-INT Interest Income",
+      "revisionYear": 2023,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1099int.pdf",
+      "ombControlNo": "1545-0112",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "4",
+        "8"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1099-INT",
+      "officialName": "Form 1099-INT Interest Income",
+      "revisionYear": 2024,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1099int.pdf",
+      "ombControlNo": "1545-0112",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "4",
+        "8"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1099-INT",
+      "officialName": "Form 1099-INT Interest Income",
+      "revisionYear": 2025,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1099int.pdf",
+      "ombControlNo": "1545-0112",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "4",
+        "8"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1099-INT",
+      "officialName": "Form 1099-INT Interest Income",
+      "revisionYear": 2019,
+      "verificationStatus": "UNSUPPORTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1099int.pdf",
+      "ombControlNo": "1545-0112",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "4",
+        "8"
+      ],
+      "interpretationRules": [],
+      "knownLimitations": "Historical pre-2023 revision explicitly refused by production recognizer."
+    },
+    {
+      "formCode": "1099-DIV",
+      "officialName": "Form 1099-DIV Dividends and Distributions",
+      "revisionYear": 2023,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1099div.pdf",
+      "ombControlNo": "1545-0110",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1a",
+        "1b",
+        "2a"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1099-DIV",
+      "officialName": "Form 1099-DIV Dividends and Distributions",
+      "revisionYear": 2024,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1099div.pdf",
+      "ombControlNo": "1545-0110",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1a",
+        "1b",
+        "2a"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1099-DIV",
+      "officialName": "Form 1099-DIV Dividends and Distributions",
+      "revisionYear": 2025,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1099div.pdf",
+      "ombControlNo": "1545-0110",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1a",
+        "1b",
+        "2a"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1099-DIV",
+      "officialName": "Form 1099-DIV Dividends and Distributions",
+      "revisionYear": 2019,
+      "verificationStatus": "UNSUPPORTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1099div.pdf",
+      "ombControlNo": "1545-0110",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1a",
+        "1b",
+        "2a"
+      ],
+      "interpretationRules": [],
+      "knownLimitations": "Historical pre-2023 revision explicitly refused by production recognizer."
+    },
+    {
+      "formCode": "1099-NEC",
+      "officialName": "Form 1099-NEC Nonemployee Compensation",
+      "revisionYear": 2023,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1099nec.pdf",
+      "ombControlNo": "1545-0116",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "4"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1099-NEC",
+      "officialName": "Form 1099-NEC Nonemployee Compensation",
+      "revisionYear": 2024,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1099nec.pdf",
+      "ombControlNo": "1545-0116",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "4"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1099-NEC",
+      "officialName": "Form 1099-NEC Nonemployee Compensation",
+      "revisionYear": 2025,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1099nec.pdf",
+      "ombControlNo": "1545-0116",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "4"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1099-NEC",
+      "officialName": "Form 1099-NEC Nonemployee Compensation",
+      "revisionYear": 2019,
+      "verificationStatus": "UNSUPPORTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1099nec.pdf",
+      "ombControlNo": "1545-0116",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "4"
+      ],
+      "interpretationRules": [],
+      "knownLimitations": "Historical pre-2023 revision explicitly refused by production recognizer."
+    },
+    {
+      "formCode": "1099-MISC",
+      "officialName": "Form 1099-MISC Miscellaneous Information",
+      "revisionYear": 2023,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1099msc.pdf",
+      "ombControlNo": "1545-0115",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "2",
+        "3"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1099-MISC",
+      "officialName": "Form 1099-MISC Miscellaneous Information",
+      "revisionYear": 2024,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1099msc.pdf",
+      "ombControlNo": "1545-0115",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "2",
+        "3"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1099-MISC",
+      "officialName": "Form 1099-MISC Miscellaneous Information",
+      "revisionYear": 2025,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1099msc.pdf",
+      "ombControlNo": "1545-0115",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "2",
+        "3"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1099-MISC",
+      "officialName": "Form 1099-MISC Miscellaneous Information",
+      "revisionYear": 2019,
+      "verificationStatus": "UNSUPPORTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1099msc.pdf",
+      "ombControlNo": "1545-0115",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "2",
+        "3"
+      ],
+      "interpretationRules": [],
+      "knownLimitations": "Historical pre-2023 revision explicitly refused by production recognizer."
+    },
+    {
+      "formCode": "1099-R",
+      "officialName": "Form 1099-R Distributions From Pensions",
+      "revisionYear": 2023,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1099r.pdf",
+      "ombControlNo": "1545-0119",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "2a"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1099-R",
+      "officialName": "Form 1099-R Distributions From Pensions",
+      "revisionYear": 2024,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1099r.pdf",
+      "ombControlNo": "1545-0119",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "2a"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1099-R",
+      "officialName": "Form 1099-R Distributions From Pensions",
+      "revisionYear": 2025,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1099r.pdf",
+      "ombControlNo": "1545-0119",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "2a"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1099-R",
+      "officialName": "Form 1099-R Distributions From Pensions",
+      "revisionYear": 2019,
+      "verificationStatus": "UNSUPPORTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1099r.pdf",
+      "ombControlNo": "1545-0119",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "2a"
+      ],
+      "interpretationRules": [],
+      "knownLimitations": "Historical pre-2023 revision explicitly refused by production recognizer."
+    },
+    {
+      "formCode": "1099-B",
+      "officialName": "Form 1099-B Proceeds From Broker",
+      "revisionYear": 2023,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1099b.pdf",
+      "ombControlNo": "1545-0715",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1d",
+        "1e"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1099-B",
+      "officialName": "Form 1099-B Proceeds From Broker",
+      "revisionYear": 2024,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1099b.pdf",
+      "ombControlNo": "1545-0715",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1d",
+        "1e"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1099-B",
+      "officialName": "Form 1099-B Proceeds From Broker",
+      "revisionYear": 2025,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1099b.pdf",
+      "ombControlNo": "1545-0715",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1d",
+        "1e"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1099-B",
+      "officialName": "Form 1099-B Proceeds From Broker",
+      "revisionYear": 2019,
+      "verificationStatus": "UNSUPPORTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1099b.pdf",
+      "ombControlNo": "1545-0715",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1d",
+        "1e"
+      ],
+      "interpretationRules": [],
+      "knownLimitations": "Historical pre-2023 revision explicitly refused by production recognizer."
+    },
+    {
+      "formCode": "1098",
+      "officialName": "Form 1098 Mortgage Interest Statement",
+      "revisionYear": 2023,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1098.pdf",
+      "ombControlNo": "1545-1380",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "2"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1098",
+      "officialName": "Form 1098 Mortgage Interest Statement",
+      "revisionYear": 2024,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1098.pdf",
+      "ombControlNo": "1545-1380",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "2"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1098",
+      "officialName": "Form 1098 Mortgage Interest Statement",
+      "revisionYear": 2025,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1098.pdf",
+      "ombControlNo": "1545-1380",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "2"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1098",
+      "officialName": "Form 1098 Mortgage Interest Statement",
+      "revisionYear": 2019,
+      "verificationStatus": "UNSUPPORTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1098.pdf",
+      "ombControlNo": "1545-1380",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "2"
+      ],
+      "interpretationRules": [],
+      "knownLimitations": "Historical pre-2023 revision explicitly refused by production recognizer."
+    },
+    {
+      "formCode": "1098-T",
+      "officialName": "Form 1098-T Tuition Statement",
+      "revisionYear": 2023,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1098t.pdf",
+      "ombControlNo": "1545-1574",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "5"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1098-T",
+      "officialName": "Form 1098-T Tuition Statement",
+      "revisionYear": 2024,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1098t.pdf",
+      "ombControlNo": "1545-1574",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "5"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1098-T",
+      "officialName": "Form 1098-T Tuition Statement",
+      "revisionYear": 2025,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1098t.pdf",
+      "ombControlNo": "1545-1574",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "5"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1098-T",
+      "officialName": "Form 1098-T Tuition Statement",
+      "revisionYear": 2019,
+      "verificationStatus": "UNSUPPORTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1098t.pdf",
+      "ombControlNo": "1545-1574",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "5"
+      ],
+      "interpretationRules": [],
+      "knownLimitations": "Historical pre-2023 revision explicitly refused by production recognizer."
+    },
+    {
+      "formCode": "1095-A",
+      "officialName": "Form 1095-A Health Insurance Marketplace Statement",
+      "revisionYear": 2023,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1095a.pdf",
+      "ombControlNo": "1545-2232",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "33A",
+        "33B"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1095-A",
+      "officialName": "Form 1095-A Health Insurance Marketplace Statement",
+      "revisionYear": 2024,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1095a.pdf",
+      "ombControlNo": "1545-2232",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "33A",
+        "33B"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1095-A",
+      "officialName": "Form 1095-A Health Insurance Marketplace Statement",
+      "revisionYear": 2025,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1095a.pdf",
+      "ombControlNo": "1545-2232",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "33A",
+        "33B"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1095-A",
+      "officialName": "Form 1095-A Health Insurance Marketplace Statement",
+      "revisionYear": 2019,
+      "verificationStatus": "UNSUPPORTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1095a.pdf",
+      "ombControlNo": "1545-2232",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "33A",
+        "33B"
+      ],
+      "interpretationRules": [],
+      "knownLimitations": "Historical pre-2023 revision explicitly refused by production recognizer."
+    },
+    {
+      "formCode": "K-1 (1065)",
+      "officialName": "Schedule K-1 (Form 1065) Partner's Share of Income",
+      "revisionYear": 2023,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1065sk1.pdf",
+      "ombControlNo": "1545-0123",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "4c"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "K-1 (1065)",
+      "officialName": "Schedule K-1 (Form 1065) Partner's Share of Income",
+      "revisionYear": 2024,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1065sk1.pdf",
+      "ombControlNo": "1545-0123",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "4c"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "K-1 (1065)",
+      "officialName": "Schedule K-1 (Form 1065) Partner's Share of Income",
+      "revisionYear": 2025,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1065sk1.pdf",
+      "ombControlNo": "1545-0123",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "4c"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "K-1 (1065)",
+      "officialName": "Schedule K-1 (Form 1065) Partner's Share of Income",
+      "revisionYear": 2019,
+      "verificationStatus": "UNSUPPORTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1065sk1.pdf",
+      "ombControlNo": "1545-0123",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "4c"
+      ],
+      "interpretationRules": [],
+      "knownLimitations": "Historical pre-2023 revision explicitly refused by production recognizer."
+    },
+    {
+      "formCode": "K-1 (1120-S)",
+      "officialName": "Schedule K-1 (Form 1120-S) Shareholder's Share of Income",
+      "revisionYear": 2023,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1120ssk.pdf",
+      "ombControlNo": "1545-0123",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "16"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "K-1 (1120-S)",
+      "officialName": "Schedule K-1 (Form 1120-S) Shareholder's Share of Income",
+      "revisionYear": 2024,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1120ssk.pdf",
+      "ombControlNo": "1545-0123",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "16"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "K-1 (1120-S)",
+      "officialName": "Schedule K-1 (Form 1120-S) Shareholder's Share of Income",
+      "revisionYear": 2025,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1120ssk.pdf",
+      "ombControlNo": "1545-0123",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "16"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "K-1 (1120-S)",
+      "officialName": "Schedule K-1 (Form 1120-S) Shareholder's Share of Income",
+      "revisionYear": 2019,
+      "verificationStatus": "UNSUPPORTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1120ssk.pdf",
+      "ombControlNo": "1545-0123",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "16"
+      ],
+      "interpretationRules": [],
+      "knownLimitations": "Historical pre-2023 revision explicitly refused by production recognizer."
+    },
+    {
+      "formCode": "K-1 (1041)",
+      "officialName": "Schedule K-1 (Form 1041) Beneficiary's Share of Income",
+      "revisionYear": 2023,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1041sk1.pdf",
+      "ombControlNo": "1545-0092",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "2a"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "K-1 (1041)",
+      "officialName": "Schedule K-1 (Form 1041) Beneficiary's Share of Income",
+      "revisionYear": 2024,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1041sk1.pdf",
+      "ombControlNo": "1545-0092",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "2a"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "K-1 (1041)",
+      "officialName": "Schedule K-1 (Form 1041) Beneficiary's Share of Income",
+      "revisionYear": 2025,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1041sk1.pdf",
+      "ombControlNo": "1545-0092",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "2a"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "K-1 (1041)",
+      "officialName": "Schedule K-1 (Form 1041) Beneficiary's Share of Income",
+      "revisionYear": 2019,
+      "verificationStatus": "UNSUPPORTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1041sk1.pdf",
+      "ombControlNo": "1545-0092",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1",
+        "2a"
+      ],
+      "interpretationRules": [],
+      "knownLimitations": "Historical pre-2023 revision explicitly refused by production recognizer."
+    },
+    {
+      "formCode": "1040",
+      "officialName": "Form 1040 U.S. Individual Income Tax Return",
+      "revisionYear": 2023,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1040.pdf",
+      "ombControlNo": "1545-0074",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1z",
+        "11",
+        "15"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1040",
+      "officialName": "Form 1040 U.S. Individual Income Tax Return",
+      "revisionYear": 2024,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1040.pdf",
+      "ombControlNo": "1545-0074",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1z",
+        "11",
+        "15"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1040",
+      "officialName": "Form 1040 U.S. Individual Income Tax Return",
+      "revisionYear": 2025,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1040.pdf",
+      "ombControlNo": "1545-0074",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1z",
+        "11",
+        "15"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1040",
+      "officialName": "Form 1040 U.S. Individual Income Tax Return",
+      "revisionYear": 2019,
+      "verificationStatus": "UNSUPPORTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1040.pdf",
+      "ombControlNo": "1545-0074",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1z",
+        "11",
+        "15"
+      ],
+      "interpretationRules": [],
+      "knownLimitations": "Historical pre-2023 revision explicitly refused by production recognizer."
+    },
+    {
+      "formCode": "1065",
+      "officialName": "Form 1065 U.S. Return of Partnership Income",
+      "revisionYear": 2023,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1065.pdf",
+      "ombControlNo": "1545-0123",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1a",
+        "22"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1065",
+      "officialName": "Form 1065 U.S. Return of Partnership Income",
+      "revisionYear": 2024,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1065.pdf",
+      "ombControlNo": "1545-0123",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1a",
+        "22"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1065",
+      "officialName": "Form 1065 U.S. Return of Partnership Income",
+      "revisionYear": 2025,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1065.pdf",
+      "ombControlNo": "1545-0123",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1a",
+        "22"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1065",
+      "officialName": "Form 1065 U.S. Return of Partnership Income",
+      "revisionYear": 2019,
+      "verificationStatus": "UNSUPPORTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1065.pdf",
+      "ombControlNo": "1545-0123",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1a",
+        "22"
+      ],
+      "interpretationRules": [],
+      "knownLimitations": "Historical pre-2023 revision explicitly refused by production recognizer."
+    },
+    {
+      "formCode": "1120",
+      "officialName": "Form 1120 U.S. Corporation Income Tax Return",
+      "revisionYear": 2023,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1120.pdf",
+      "ombControlNo": "1545-0123",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1a",
+        "30"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1120",
+      "officialName": "Form 1120 U.S. Corporation Income Tax Return",
+      "revisionYear": 2024,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1120.pdf",
+      "ombControlNo": "1545-0123",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1a",
+        "30"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1120",
+      "officialName": "Form 1120 U.S. Corporation Income Tax Return",
+      "revisionYear": 2025,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1120.pdf",
+      "ombControlNo": "1545-0123",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1a",
+        "30"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1120",
+      "officialName": "Form 1120 U.S. Corporation Income Tax Return",
+      "revisionYear": 2019,
+      "verificationStatus": "UNSUPPORTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1120.pdf",
+      "ombControlNo": "1545-0123",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1a",
+        "30"
+      ],
+      "interpretationRules": [],
+      "knownLimitations": "Historical pre-2023 revision explicitly refused by production recognizer."
+    },
+    {
+      "formCode": "1120-S",
+      "officialName": "Form 1120-S U.S. Income Tax Return for an S Corporation",
+      "revisionYear": 2023,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1120s.pdf",
+      "ombControlNo": "1545-0123",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1a",
+        "21"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1120-S",
+      "officialName": "Form 1120-S U.S. Income Tax Return for an S Corporation",
+      "revisionYear": 2024,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1120s.pdf",
+      "ombControlNo": "1545-0123",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1a",
+        "21"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1120-S",
+      "officialName": "Form 1120-S U.S. Income Tax Return for an S Corporation",
+      "revisionYear": 2025,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1120s.pdf",
+      "ombControlNo": "1545-0123",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1a",
+        "21"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1120-S",
+      "officialName": "Form 1120-S U.S. Income Tax Return for an S Corporation",
+      "revisionYear": 2019,
+      "verificationStatus": "UNSUPPORTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1120s.pdf",
+      "ombControlNo": "1545-0123",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "1a",
+        "21"
+      ],
+      "interpretationRules": [],
+      "knownLimitations": "Historical pre-2023 revision explicitly refused by production recognizer."
+    },
+    {
+      "formCode": "1041",
+      "officialName": "Form 1041 U.S. Income Tax Return for Estates and Trusts",
+      "revisionYear": 2023,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1041.pdf",
+      "ombControlNo": "1545-0092",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "9",
+        "23"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1041",
+      "officialName": "Form 1041 U.S. Income Tax Return for Estates and Trusts",
+      "revisionYear": 2024,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1041.pdf",
+      "ombControlNo": "1545-0092",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "9",
+        "23"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1041",
+      "officialName": "Form 1041 U.S. Income Tax Return for Estates and Trusts",
+      "revisionYear": 2025,
+      "verificationStatus": "SYNTHETIC_TESTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1041.pdf",
+      "ombControlNo": "1545-0092",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "9",
+        "23"
+      ],
+      "interpretationRules": [
+        "Scrub non-tax-year dates (Prepared/Printed/Filed/Date Signed) before tax-year selection",
+        "Refuse ambiguous competing tax years rather than guessing",
+        "Redact SSN/EIN/ITIN from logs and summaries"
+      ],
+      "knownLimitations": "Verified on independent synthetic fixtures only in offline sandbox; run verify_official_irs_forms.py with blank IRS PDFs on a connected host for OFFICIAL_FORM_VERIFIED status."
+    },
+    {
+      "formCode": "1041",
+      "officialName": "Form 1041 U.S. Income Tax Return for Estates and Trusts",
+      "revisionYear": 2019,
+      "verificationStatus": "UNSUPPORTED",
+      "officialSourceUrl": "https://www.irs.gov/pub/irs-pdf/f1041.pdf",
+      "ombControlNo": "1545-0092",
+      "retrievalDate": null,
+      "sourceFileSha256": null,
+      "pageCount": null,
+      "keyBoxes": [
+        "9",
+        "23"
+      ],
+      "interpretationRules": [],
+      "knownLimitations": "Historical pre-2023 revision explicitly refused by production recognizer."
+    }
+  ]
+}

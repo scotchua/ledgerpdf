@@ -8,7 +8,7 @@
  * existing setups are unchanged.
  */
 
-export const TOOL_GROUPS = ['binder', 'review', 'bookmarks', 'pdf', 'forms'] as const
+export const TOOL_GROUPS = ['binder', 'review', 'bookmarks', 'pdf', 'forms', 'intelligence'] as const
 export type ToolGroup = (typeof TOOL_GROUPS)[number]
 
 export const TOOL_GROUP_HELP: Record<ToolGroup, string> = {
@@ -16,7 +16,8 @@ export const TOOL_GROUP_HELP: Record<ToolGroup, string> = {
   review: 'tick, tie and foot: marks, tapes, stamps, connectors, footing review',
   bookmarks: 'bookmarks, bookmark templates and repagination',
   pdf: 'standalone PDF copies: OCR, redaction, crop, notes, compare, export, stamp',
-  forms: 'PDF form fields: read, fill, batch fill and author'
+  forms: 'PDF form fields: read, fill, batch fill and author',
+  intelligence: 'local Document Intelligence: OCR, layout, tables, financial checks, Office export, tax forms, separation, templates and batch'
 }
 
 const REVIEW = new Set([
@@ -37,6 +38,7 @@ const BOOKMARKS = new Set([
 
 /** The group a tool belongs to, from its name. */
 export function toolGroup(name: string): ToolGroup {
+  if (name.startsWith('document_')) return 'intelligence'
   if (name.startsWith('form_')) return 'forms'
   if (REVIEW.has(name)) return 'review'
   if (BOOKMARKS.has(name)) return 'bookmarks'

@@ -46,12 +46,13 @@ jobs:
       - name: Install Electron, display, and viewer dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb xauth libgtk-3-0 libnss3 libgbm1 libasound2 libatk-bridge2.0-0 poppler-utils tesseract-ocr
+          sudo apt-get install -y xvfb xauth libgtk-3-0 libnss3 libgbm1 libasound2 libatk-bridge2.0-0 poppler-utils tesseract-ocr libreoffice-writer libreoffice-calc libreoffice-impress
 
       - name: Create the engine venv
         run: |
           python3 -m venv engine/.venv
           engine/.venv/bin/pip install --require-hashes -r engine/requirements.lock
+          engine/.venv/bin/pip install --require-hashes --target engine/.venv/validation -r engine/requirements-validation.lock
 
       - name: Generate synthetic fixtures
         run: engine/.venv/bin/python spike/run_spike.py
@@ -77,6 +78,21 @@ jobs:
       - name: Cross-viewer conformance
         working-directory: app
         run: npm run verify:viewers
+
+      # verify-document-intelligence-mcp.mjs drives app/out/mcp-server.cjs.
+      # Build it explicitly rather than relying on `npm run verify` having left one.
+      - name: Build the MCP server for Document Intelligence acceptance
+        working-directory: app
+        run: npm run build:mcp
+
+      # Run from the repository root. The Phase 1 and MCP scripts use the
+      # engine/.venv interpreter and app/node_modules from this checkout.
+      - name: Document Intelligence engine & MCP acceptance
+        run: |
+          PYTHONPATH=engine engine/.venv/bin/python -m pytest -v engine/tests/document_intelligence/
+          node tools/document-intelligence/verify_phase1_production_integration.mjs
+          node tools/document-intelligence/verify_phase3_table_editor_dom.mjs
+          node app/scripts/verify-document-intelligence-mcp.mjs
 
       - name: Build and verify the unpacked Linux app
         if: env.PACKAGE == 'true'

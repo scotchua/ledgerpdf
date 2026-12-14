@@ -1,0 +1,954 @@
+{
+  "schemaVersion": "LedgerPDF-M77-Mac-OCR-Reproduction-1.0",
+  "generatedAtUtc": "2026-12-13T13:42:29.086532+00:00",
+  "verifiedFonts": {
+    "proportional": {
+      "role": "proportional",
+      "filename": "LiberationSans-Regular.ttf",
+      "family": "Liberation Sans",
+      "styleClass": "proportional",
+      "license": "SIL-OFL-1.1",
+      "version": "2.1.5",
+      "sha256": "f8ace1f892b2bd9dc1792ba7f097fa7588f84fed48321480e04de5390828221f",
+      "source": "bundled_repo_asset",
+      "requestedPointSize": 12.0,
+      "dpi": 200,
+      "pixelSize": 33,
+      "measuredSampleWidthPx": 147,
+      "measuredSampleHeightPx": 28
+    },
+    "proportional_bold": {
+      "role": "proportional_bold",
+      "filename": "LiberationSans-Bold.ttf",
+      "family": "Liberation Sans Bold",
+      "styleClass": "proportional",
+      "license": "SIL-OFL-1.1",
+      "version": "2.1.5",
+      "sha256": "361c61b82d575c5c35fd9157fda8b0194bcfcd0d88ea8521a4fb5dd53d33dddc",
+      "source": "bundled_repo_asset",
+      "requestedPointSize": 12.0,
+      "dpi": 200,
+      "pixelSize": 33,
+      "measuredSampleWidthPx": 147,
+      "measuredSampleHeightPx": 30
+    },
+    "monospace": {
+      "role": "monospace",
+      "filename": "LiberationMono-Regular.ttf",
+      "family": "Liberation Mono",
+      "styleClass": "monospace",
+      "license": "SIL-OFL-1.1",
+      "version": "2.1.5",
+      "sha256": "a2e642d350acb1c5e368f375db8a4ef5a2f4ff2b79056d8c3be8bd8a7e9fcb44",
+      "source": "bundled_repo_asset",
+      "requestedPointSize": 12.0,
+      "dpi": 200,
+      "pixelSize": 33,
+      "measuredSampleWidthPx": 178,
+      "measuredSampleHeightPx": 31
+    },
+    "monospace_bold": {
+      "role": "monospace_bold",
+      "filename": "LiberationMono-Bold.ttf",
+      "family": "Liberation Mono Bold",
+      "styleClass": "monospace",
+      "license": "SIL-OFL-1.1",
+      "version": "2.1.5",
+      "sha256": "267ae0b63fc67980d11fc4cbb630de84d845c6bf350988ec56766baf98706b8b",
+      "source": "bundled_repo_asset",
+      "requestedPointSize": 12.0,
+      "dpi": 200,
+      "pixelSize": 33,
+      "measuredSampleWidthPx": 178,
+      "measuredSampleHeightPx": 30
+    },
+    "serif": {
+      "role": "serif",
+      "filename": "LiberationSerif-Regular.ttf",
+      "family": "Liberation Serif",
+      "styleClass": "serif",
+      "license": "SIL-OFL-1.1",
+      "version": "2.1.5",
+      "sha256": "1c9c77c2cd0f3c2d2aeef53ea50a4d5d3d684ac73a431d7c70d7864887d194a3",
+      "source": "bundled_repo_asset",
+      "requestedPointSize": 12.0,
+      "dpi": 200,
+      "pixelSize": 33,
+      "measuredSampleWidthPx": 132,
+      "measuredSampleHeightPx": 29
+    },
+    "condensed": {
+      "role": "condensed",
+      "filename": "LiberationSansNarrow-Regular.ttf",
+      "family": "Liberation Sans Narrow",
+      "styleClass": "condensed",
+      "license": "SIL-OFL-1.1",
+      "version": "2.1.5",
+      "sha256": "ab9719545aeb24156c462601f92bf4897130beaac59ad79bea7da264bce69b19",
+      "source": "bundled_repo_asset",
+      "requestedPointSize": 12.0,
+      "dpi": 200,
+      "pixelSize": 33,
+      "measuredSampleWidthPx": 120,
+      "measuredSampleHeightPx": 28
+    }
+  },
+  "targetedMacFailures": [
+    {
+      "caseId": "mac_fail_01_33102_75",
+      "expectedAmount": "$33,102.75",
+      "originalMacFailureRecognition": "$304, 102.75 $43,102.75",
+      "originalMacFailureBackend": "macos-vision (simulated Apple Silicon failure)",
+      "originalMacFailureConfidence": 96.0,
+      "originalSyntaxDiagnosis": {
+        "rawText": "$304, 102.75 $43,102.75",
+        "isValidStrict": false,
+        "parsedDecimal": null,
+        "sign": "unknown",
+        "currency": "$",
+        "localeFormat": "malformed",
+        "anomalies": [
+          "internal_space_fragmentation",
+          "misplaced_currency_symbol",
+          "unexpected_whitespace_in_amount"
+        ],
+        "requiresSecondPass": true,
+        "unreadable": true,
+        "candidates": []
+      },
+      "imageCharacteristics": {
+        "dpi": 200,
+        "font": "LiberationSans-Regular.ttf",
+        "measuredGlyphHeightPx": 29,
+        "degradation": {
+          "skewDeg": 1.1,
+          "blurRadius": 0.45,
+          "jpegQuality": null,
+          "noiseSigma": 0.0
+        },
+        "pdfSha256": "5d94718783c808ee3ef31b6e58c5f634958b7cfb079c8cb32d199abd7549892a",
+        "goldenPngSha256": "eb8e8d4dab46c16aafce0fa714d773ebfc879894f95bf68ec60fc8c10dfd27ef"
+      },
+      "bbox": [
+        0.80588,
+        0.13864,
+        0.9,
+        0.15182
+      ],
+      "attemptedBackends": [
+        "macos-vision",
+        "tesseract"
+      ],
+      "selectedBackend": "tesseract",
+      "retryReason": "macos-vision:malformed_financial_amount:$304, 102.75",
+      "alternativeResults": [
+        {
+          "backend": "macos-vision",
+          "wordCount": 4,
+          "meanConfidence": 96.75,
+          "qualityScore": 131.03,
+          "financialTokens": 2,
+          "validFinancialTokens": 1,
+          "malformedFinancialTokens": 1,
+          "fragmentationCount": 1,
+          "printedTotalContradiction": false,
+          "retryTriggers": [
+            "malformed_financial_amount:$304, 102.75",
+            "fragmented_financial_tokens:1"
+          ],
+          "previewText": "Consulting $304, 102.75 Total $43,102.75"
+        },
+        {
+          "backend": "tesseract",
+          "wordCount": 14,
+          "meanConfidence": 95.97,
+          "qualityScore": 266.543,
+          "financialTokens": 3,
+          "validFinancialTokens": 3,
+          "malformedFinancialTokens": 0,
+          "fragmentationCount": 0,
+          "printedTotalContradiction": false,
+          "retryTriggers": [],
+          "previewText": "MODIFIED SCHEDULE DOC 151 \u2014 Consulting Revenue $33,102.75 Advisory Retainer $10,000.00 Total Revenue $43,102.75"
+        }
+      ],
+      "finalRecognizedAmounts": [
+        "151",
+        "$33,102.75",
+        "$10,000.00",
+        "$43,102.75"
+      ],
+      "recoveredExactMatch": true,
+      "financialConsensus": [
+        {
+          "fieldId": "p0_fin7",
+          "pageIndex": 0,
+          "box": [
+            0.80593,
+            0.13875,
+            0.89919,
+            0.15167
+          ],
+          "nativeText": null,
+          "selectedText": "$33,102.75",
+          "exactDecimal": "33102.75",
+          "sign": "positive",
+          "currency": "$",
+          "calibratedConfidence": 92.31,
+          "reviewStatus": "HIGH_CONFIDENCE",
+          "requiresHumanReview": false,
+          "arithmeticSupport": "not_evaluated",
+          "reasons": [
+            "single_engine_valid:tesseract"
+          ],
+          "observations": [
+            {
+              "backend": "tesseract",
+              "rawText": "$33,102.75",
+              "rawConfidence": 96.16,
+              "preprocessConfig": "deskewed:-1.10deg,denoised_gaussian_antialias,contrast_safe_sparse_and_paper_whitened",
+              "isNativeText": false
+            }
+          ],
+          "alternativeInterpretations": [
+            {
+              "backend": "tesseract",
+              "text": "$33,102.75",
+              "value": "33102.75",
+              "score": 1.0,
+              "rationale": "Strict valid accounting syntax"
+            }
+          ],
+          "humanReviewer": null,
+          "humanOverrideText": null
+        },
+        {
+          "fieldId": "p0_fin10",
+          "pageIndex": 0,
+          "box": [
+            0.80593,
+            0.16583,
+            0.89919,
+            0.17917
+          ],
+          "nativeText": null,
+          "selectedText": "$10,000.00",
+          "exactDecimal": "10000.00",
+          "sign": "positive",
+          "currency": "$",
+          "calibratedConfidence": 92.52,
+          "reviewStatus": "HIGH_CONFIDENCE",
+          "requiresHumanReview": false,
+          "arithmeticSupport": "not_evaluated",
+          "reasons": [
+            "single_engine_valid:tesseract"
+          ],
+          "observations": [
+            {
+              "backend": "tesseract",
+              "rawText": "$10,000.00",
+              "rawConfidence": 96.38,
+              "preprocessConfig": "deskewed:-1.10deg,denoised_gaussian_antialias,contrast_safe_sparse_and_paper_whitened",
+              "isNativeText": false
+            }
+          ],
+          "alternativeInterpretations": [
+            {
+              "backend": "tesseract",
+              "text": "$10,000.00",
+              "value": "10000.00",
+              "score": 1.0,
+              "rationale": "Strict valid accounting syntax"
+            }
+          ],
+          "humanReviewer": null,
+          "humanOverrideText": null
+        },
+        {
+          "fieldId": "p0_fin13",
+          "pageIndex": 0,
+          "box": [
+            0.80593,
+            0.19333,
+            0.89919,
+            0.20625
+          ],
+          "nativeText": null,
+          "selectedText": "$43,102.75",
+          "exactDecimal": "43102.75",
+          "sign": "positive",
+          "currency": "$",
+          "calibratedConfidence": 92.48,
+          "reviewStatus": "HIGH_CONFIDENCE",
+          "requiresHumanReview": false,
+          "arithmeticSupport": "not_evaluated",
+          "reasons": [
+            "single_engine_valid:tesseract"
+          ],
+          "observations": [
+            {
+              "backend": "tesseract",
+              "rawText": "$43,102.75",
+              "rawConfidence": 96.33,
+              "preprocessConfig": "deskewed:-1.10deg,denoised_gaussian_antialias,contrast_safe_sparse_and_paper_whitened",
+              "isNativeText": false
+            }
+          ],
+          "alternativeInterpretations": [
+            {
+              "backend": "tesseract",
+              "text": "$43,102.75",
+              "value": "43102.75",
+              "score": 1.0,
+              "rationale": "Strict valid accounting syntax"
+            }
+          ],
+          "humanReviewer": null,
+          "humanOverrideText": null
+        }
+      ],
+      "rootCause": "1) Missing platform-independent fonts caused silent bitmap fallback on macOS; 2) Auto backend stopped after macos-vision without checking financial syntax, fragmentation, or total contradiction.",
+      "correctiveChange": "Bundled SIL OFL-1.1 Liberation TTF fonts with explicit height verification (M76); added generalized financial syntax diagnosis, fragmentation merging, total-contradiction trigger, macos-vision financial cross-verification policy, and 7-state consensus engine (M78-M80).",
+      "remainingUncertainty": "Live physical Apple Silicon Vision framework execution requires a macOS host."
+    },
+    {
+      "caseId": "mac_fail_02_62130_75",
+      "expectedAmount": "$62,130.75",
+      "originalMacFailureRecognition": "$627,130. /5 $50,000.00",
+      "originalMacFailureBackend": "macos-vision (simulated Apple Silicon failure)",
+      "originalMacFailureConfidence": 96.0,
+      "originalSyntaxDiagnosis": {
+        "rawText": "$627,130. /5 $50,000.00",
+        "isValidStrict": false,
+        "parsedDecimal": null,
+        "sign": "unknown",
+        "currency": "$",
+        "localeFormat": "unknown",
+        "anomalies": [
+          "misplaced_currency_symbol",
+          "unexpected_non_numeric_character"
+        ],
+        "requiresSecondPass": true,
+        "unreadable": true,
+        "candidates": []
+      },
+      "imageCharacteristics": {
+        "dpi": 200,
+        "font": "LiberationMono-Regular.ttf",
+        "measuredGlyphHeightPx": 29,
+        "degradation": {
+          "skewDeg": 1.1,
+          "blurRadius": 0.45,
+          "jpegQuality": null,
+          "noiseSigma": 0.0
+        },
+        "pdfSha256": "9079467f3c4d5980d98c0ad0e4e353a8d61043016d5f8810512cff56cae546b0",
+        "goldenPngSha256": "1c15f8763cfaf63c1b5789bdb9a679c60d3efd74c0ccb6da15c55c35e89b6b00"
+      },
+      "bbox": [
+        0.78706,
+        0.13773,
+        0.9,
+        0.15091
+      ],
+      "attemptedBackends": [
+        "macos-vision",
+        "tesseract"
+      ],
+      "selectedBackend": "tesseract",
+      "retryReason": "macos-vision:malformed_financial_amount:$627,130. /5",
+      "alternativeResults": [
+        {
+          "backend": "macos-vision",
+          "wordCount": 4,
+          "meanConfidence": 96.0,
+          "qualityScore": 113.506,
+          "financialTokens": 2,
+          "validFinancialTokens": 1,
+          "malformedFinancialTokens": 1,
+          "fragmentationCount": 1,
+          "printedTotalContradiction": false,
+          "retryTriggers": [
+            "malformed_financial_amount:$627,130. /5",
+            "fragmented_financial_tokens:1"
+          ],
+          "previewText": "Operating $627,130. /5 Net $50,000.00"
+        },
+        {
+          "backend": "tesseract",
+          "wordCount": 14,
+          "meanConfidence": 95.7,
+          "qualityScore": 266.225,
+          "financialTokens": 3,
+          "validFinancialTokens": 3,
+          "malformedFinancialTokens": 0,
+          "fragmentationCount": 0,
+          "printedTotalContradiction": false,
+          "retryTriggers": [],
+          "previewText": "FINANCIAL SCHEDULE DOC 153 \u2014 Operating Income $62,130.75 Tax Provision ($12,130.75) Net Total $50,000.00"
+        }
+      ],
+      "finalRecognizedAmounts": [
+        "153",
+        "$62,130.75",
+        "($12,130.75)",
+        "$50,000.00"
+      ],
+      "recoveredExactMatch": true,
+      "financialConsensus": [
+        {
+          "fieldId": "p0_fin7",
+          "pageIndex": 0,
+          "box": [
+            0.7876,
+            0.13792,
+            0.89919,
+            0.15125
+          ],
+          "nativeText": null,
+          "selectedText": "$62,130.75",
+          "exactDecimal": "62130.75",
+          "sign": "positive",
+          "currency": "$",
+          "calibratedConfidence": 92.74,
+          "reviewStatus": "HIGH_CONFIDENCE",
+          "requiresHumanReview": false,
+          "arithmeticSupport": "not_evaluated",
+          "reasons": [
+            "single_engine_valid:tesseract"
+          ],
+          "observations": [
+            {
+              "backend": "tesseract",
+              "rawText": "$62,130.75",
+              "rawConfidence": 96.6,
+              "preprocessConfig": "denoised_gaussian_antialias,contrast_safe_sparse_and_paper_whitened,multipass_selected:dark_ink_isolated",
+              "isNativeText": false
+            }
+          ],
+          "alternativeInterpretations": [
+            {
+              "backend": "tesseract",
+              "text": "$62,130.75",
+              "value": "62130.75",
+              "score": 1.0,
+              "rationale": "Strict valid accounting syntax"
+            }
+          ],
+          "humanReviewer": null,
+          "humanOverrideText": null
+        },
+        {
+          "fieldId": "p0_fin10",
+          "pageIndex": 0,
+          "box": [
+            0.76765,
+            0.165,
+            0.89704,
+            0.17917
+          ],
+          "nativeText": null,
+          "selectedText": "($12,130.75)",
+          "exactDecimal": "-12130.75",
+          "sign": "negative",
+          "currency": "$",
+          "calibratedConfidence": 92.36,
+          "reviewStatus": "HIGH_CONFIDENCE",
+          "requiresHumanReview": false,
+          "arithmeticSupport": "not_evaluated",
+          "reasons": [
+            "single_engine_valid:tesseract"
+          ],
+          "observations": [
+            {
+              "backend": "tesseract",
+              "rawText": "($12,130.75)",
+              "rawConfidence": 96.21,
+              "preprocessConfig": "denoised_gaussian_antialias,contrast_safe_sparse_and_paper_whitened,multipass_selected:dark_ink_isolated",
+              "isNativeText": false
+            }
+          ],
+          "alternativeInterpretations": [
+            {
+              "backend": "tesseract",
+              "text": "($12,130.75)",
+              "value": "-12130.75",
+              "score": 1.0,
+              "rationale": "Strict valid accounting syntax"
+            }
+          ],
+          "humanReviewer": null,
+          "humanOverrideText": null
+        },
+        {
+          "fieldId": "p0_fin13",
+          "pageIndex": 0,
+          "box": [
+            0.7876,
+            0.1925,
+            0.89919,
+            0.20583
+          ],
+          "nativeText": null,
+          "selectedText": "$50,000.00",
+          "exactDecimal": "50000.00",
+          "sign": "positive",
+          "currency": "$",
+          "calibratedConfidence": 91.95,
+          "reviewStatus": "HIGH_CONFIDENCE",
+          "requiresHumanReview": false,
+          "arithmeticSupport": "not_evaluated",
+          "reasons": [
+            "single_engine_valid:tesseract"
+          ],
+          "observations": [
+            {
+              "backend": "tesseract",
+              "rawText": "$50,000.00",
+              "rawConfidence": 95.78,
+              "preprocessConfig": "denoised_gaussian_antialias,contrast_safe_sparse_and_paper_whitened,multipass_selected:dark_ink_isolated",
+              "isNativeText": false
+            }
+          ],
+          "alternativeInterpretations": [
+            {
+              "backend": "tesseract",
+              "text": "$50,000.00",
+              "value": "50000.00",
+              "score": 1.0,
+              "rationale": "Strict valid accounting syntax"
+            }
+          ],
+          "humanReviewer": null,
+          "humanOverrideText": null
+        }
+      ],
+      "rootCause": "1) Missing platform-independent fonts caused silent bitmap fallback on macOS; 2) Auto backend stopped after macos-vision without checking financial syntax, fragmentation, or total contradiction.",
+      "correctiveChange": "Bundled SIL OFL-1.1 Liberation TTF fonts with explicit height verification (M76); added generalized financial syntax diagnosis, fragmentation merging, total-contradiction trigger, macos-vision financial cross-verification policy, and 7-state consensus engine (M78-M80).",
+      "remainingUncertainty": "Live physical Apple Silicon Vision framework execution requires a macOS host."
+    },
+    {
+      "caseId": "mac_fail_03_8175_00_receipt",
+      "expectedAmount": "$8,175.00",
+      "originalMacFailureRecognition": "$8.175.00 $8.175.00",
+      "originalMacFailureBackend": "macos-vision (simulated Apple Silicon failure)",
+      "originalMacFailureConfidence": 96.0,
+      "originalSyntaxDiagnosis": {
+        "rawText": "$8.175.00 $8.175.00",
+        "isValidStrict": false,
+        "parsedDecimal": null,
+        "sign": "unknown",
+        "currency": "$",
+        "localeFormat": "malformed",
+        "anomalies": [
+          "misplaced_currency_symbol",
+          "multiple_decimal_points"
+        ],
+        "requiresSecondPass": true,
+        "unreadable": true,
+        "candidates": []
+      },
+      "imageCharacteristics": {
+        "dpi": 200,
+        "font": "LiberationSerif-Regular.ttf",
+        "measuredGlyphHeightPx": 28,
+        "degradation": {
+          "skewDeg": 1.1,
+          "blurRadius": 0.45,
+          "jpegQuality": null,
+          "noiseSigma": 0.0
+        },
+        "pdfSha256": "8f9a8da4397163c316ede7d980a3bbebe88116e00530f5eeb94c067400b30cea",
+        "goldenPngSha256": "cba36456a0b24705d4ea426b75dd601eee297eb7caec988768d92c12e93729ef"
+      },
+      "bbox": [
+        0.82471,
+        0.13909,
+        0.9,
+        0.15182
+      ],
+      "attemptedBackends": [
+        "macos-vision",
+        "tesseract"
+      ],
+      "selectedBackend": "tesseract",
+      "retryReason": "macos-vision:malformed_financial_amount:$8.175.00",
+      "alternativeResults": [
+        {
+          "backend": "macos-vision",
+          "wordCount": 4,
+          "meanConfidence": 96.0,
+          "qualityScore": 53.8,
+          "financialTokens": 2,
+          "validFinancialTokens": 0,
+          "malformedFinancialTokens": 2,
+          "fragmentationCount": 0,
+          "printedTotalContradiction": false,
+          "retryTriggers": [
+            "malformed_financial_amount:$8.175.00",
+            "missing_valid_financial_fields"
+          ],
+          "previewText": "Repairs $8.175.00 Total $8.175.00"
+        },
+        {
+          "backend": "tesseract",
+          "wordCount": 14,
+          "meanConfidence": 95.17,
+          "qualityScore": 229.1,
+          "financialTokens": 2,
+          "validFinancialTokens": 2,
+          "malformedFinancialTokens": 0,
+          "fragmentationCount": 0,
+          "printedTotalContradiction": false,
+          "retryTriggers": [],
+          "previewText": "HOLDINGS TAX RECEIPT DOC 165 ACME \u2014 $8,175.00 and Maintenance Repairs $8,175.00 Total Due"
+        }
+      ],
+      "finalRecognizedAmounts": [
+        "165",
+        "$8,175.00",
+        "$8,175.00"
+      ],
+      "recoveredExactMatch": true,
+      "financialConsensus": [
+        {
+          "fieldId": "p0_fin7",
+          "pageIndex": 0,
+          "box": [
+            0.81671,
+            0.13417,
+            0.89057,
+            0.14625
+          ],
+          "nativeText": null,
+          "selectedText": "$8,175.00",
+          "exactDecimal": "8175.00",
+          "sign": "positive",
+          "currency": "$",
+          "calibratedConfidence": 92.4,
+          "reviewStatus": "HIGH_CONFIDENCE",
+          "requiresHumanReview": false,
+          "arithmeticSupport": "not_evaluated",
+          "reasons": [
+            "single_engine_valid:tesseract"
+          ],
+          "observations": [
+            {
+              "backend": "tesseract",
+              "rawText": "$8,175.00",
+              "rawConfidence": 96.25,
+              "preprocessConfig": "shadow_background_normalized,denoised_gaussian_antialias,contrast_safe_sparse_and_paper_whitened",
+              "isNativeText": false
+            }
+          ],
+          "alternativeInterpretations": [
+            {
+              "backend": "tesseract",
+              "text": "$8,175.00",
+              "value": "8175.00",
+              "score": 1.0,
+              "rationale": "Strict valid accounting syntax"
+            }
+          ],
+          "humanReviewer": null,
+          "humanOverrideText": null
+        },
+        {
+          "fieldId": "p0_fin11",
+          "pageIndex": 0,
+          "box": [
+            0.81725,
+            0.16125,
+            0.89111,
+            0.17375
+          ],
+          "nativeText": null,
+          "selectedText": "$8,175.00",
+          "exactDecimal": "8175.00",
+          "sign": "positive",
+          "currency": "$",
+          "calibratedConfidence": 92.55,
+          "reviewStatus": "HIGH_CONFIDENCE",
+          "requiresHumanReview": false,
+          "arithmeticSupport": "not_evaluated",
+          "reasons": [
+            "single_engine_valid:tesseract"
+          ],
+          "observations": [
+            {
+              "backend": "tesseract",
+              "rawText": "$8,175.00",
+              "rawConfidence": 96.41,
+              "preprocessConfig": "shadow_background_normalized,denoised_gaussian_antialias,contrast_safe_sparse_and_paper_whitened",
+              "isNativeText": false
+            }
+          ],
+          "alternativeInterpretations": [
+            {
+              "backend": "tesseract",
+              "text": "$8,175.00",
+              "value": "8175.00",
+              "score": 1.0,
+              "rationale": "Strict valid accounting syntax"
+            }
+          ],
+          "humanReviewer": null,
+          "humanOverrideText": null
+        }
+      ],
+      "rootCause": "1) Missing platform-independent fonts caused silent bitmap fallback on macOS; 2) Auto backend stopped after macos-vision without checking financial syntax, fragmentation, or total contradiction.",
+      "correctiveChange": "Bundled SIL OFL-1.1 Liberation TTF fonts with explicit height verification (M76); added generalized financial syntax diagnosis, fragmentation merging, total-contradiction trigger, macos-vision financial cross-verification policy, and 7-state consensus engine (M78-M80).",
+      "remainingUncertainty": "Live physical Apple Silicon Vision framework execution requires a macOS host."
+    },
+    {
+      "caseId": "regression_04_4420_75",
+      "expectedAmount": "$4,420.75",
+      "originalMacFailureRecognition": "$4,490.75 $579.25 $5,000.00",
+      "originalMacFailureBackend": "macos-vision (simulated Apple Silicon failure)",
+      "originalMacFailureConfidence": 96.0,
+      "originalSyntaxDiagnosis": {
+        "rawText": "$4,490.75 $579.25 $5,000.00",
+        "isValidStrict": false,
+        "parsedDecimal": null,
+        "sign": "unknown",
+        "currency": "$",
+        "localeFormat": "malformed",
+        "anomalies": [
+          "misplaced_currency_symbol",
+          "unexpected_whitespace_in_amount"
+        ],
+        "requiresSecondPass": true,
+        "unreadable": true,
+        "candidates": []
+      },
+      "imageCharacteristics": {
+        "dpi": 200,
+        "font": "LiberationSansNarrow-Regular.ttf",
+        "measuredGlyphHeightPx": 27,
+        "degradation": {
+          "skewDeg": 1.1,
+          "blurRadius": 0.45,
+          "jpegQuality": null,
+          "noiseSigma": 0.0
+        },
+        "pdfSha256": "c21d6fd7cfe84ea4c769d0c4a94f0a6ef99f8e7f549caccde90758950dda3864",
+        "goldenPngSha256": "6664a7857658c3240b352b83ffe4ab5438e922a934b235580da0dd08c27c2121"
+      },
+      "bbox": [
+        0.83118,
+        0.13955,
+        0.9,
+        0.15182
+      ],
+      "attemptedBackends": [
+        "macos-vision",
+        "tesseract"
+      ],
+      "selectedBackend": "tesseract",
+      "retryReason": "macos-vision:printed_total_contradiction",
+      "alternativeResults": [
+        {
+          "backend": "macos-vision",
+          "wordCount": 6,
+          "meanConfidence": 95.83,
+          "qualityScore": 212.717,
+          "financialTokens": 3,
+          "validFinancialTokens": 3,
+          "malformedFinancialTokens": 0,
+          "fragmentationCount": 0,
+          "printedTotalContradiction": true,
+          "retryTriggers": [
+            "printed_total_contradiction"
+          ],
+          "previewText": "Audit $4,490.75 Filing $579.25 Total $5,000.00"
+        },
+        {
+          "backend": "tesseract",
+          "wordCount": 15,
+          "meanConfidence": 96.06,
+          "qualityScore": 263.954,
+          "financialTokens": 3,
+          "validFinancialTokens": 3,
+          "malformedFinancialTokens": 0,
+          "fragmentationCount": 0,
+          "printedTotalContradiction": false,
+          "retryTriggers": [],
+          "previewText": "REVENUE RECONCILIATION PERMANENT REGRESSION \u2014 Audit Fee Accrual $4,420.75 Filing Fee $579.25 Total Accrued $5,000.00"
+        }
+      ],
+      "finalRecognizedAmounts": [
+        "$4,420.75",
+        "$579.25",
+        "$5,000.00"
+      ],
+      "recoveredExactMatch": true,
+      "financialConsensus": [
+        {
+          "fieldId": "p0_fin8",
+          "pageIndex": 0,
+          "box": [
+            0.83127,
+            0.13958,
+            0.89919,
+            0.15167
+          ],
+          "nativeText": null,
+          "selectedText": "$4,420.75",
+          "exactDecimal": "4420.75",
+          "sign": "positive",
+          "currency": "$",
+          "calibratedConfidence": 92.93,
+          "reviewStatus": "HIGH_CONFIDENCE",
+          "requiresHumanReview": false,
+          "arithmeticSupport": "not_evaluated",
+          "reasons": [
+            "single_engine_valid:tesseract"
+          ],
+          "observations": [
+            {
+              "backend": "tesseract",
+              "rawText": "$4,420.75",
+              "rawConfidence": 96.8,
+              "preprocessConfig": "deskewed:-1.10deg,denoised_gaussian_antialias,contrast_safe_sparse_and_paper_whitened",
+              "isNativeText": false
+            }
+          ],
+          "alternativeInterpretations": [
+            {
+              "backend": "tesseract",
+              "text": "$4,420.75",
+              "value": "4420.75",
+              "score": 1.0,
+              "rationale": "Strict valid accounting syntax"
+            }
+          ],
+          "humanReviewer": null,
+          "humanOverrideText": null
+        },
+        {
+          "fieldId": "p0_fin11",
+          "pageIndex": 0,
+          "box": [
+            0.8442,
+            0.16708,
+            0.89919,
+            0.17833
+          ],
+          "nativeText": null,
+          "selectedText": "$579.25",
+          "exactDecimal": "579.25",
+          "sign": "positive",
+          "currency": "$",
+          "calibratedConfidence": 92.8,
+          "reviewStatus": "HIGH_CONFIDENCE",
+          "requiresHumanReview": false,
+          "arithmeticSupport": "not_evaluated",
+          "reasons": [
+            "single_engine_valid:tesseract"
+          ],
+          "observations": [
+            {
+              "backend": "tesseract",
+              "rawText": "$579.25",
+              "rawConfidence": 96.67,
+              "preprocessConfig": "deskewed:-1.10deg,denoised_gaussian_antialias,contrast_safe_sparse_and_paper_whitened",
+              "isNativeText": false
+            }
+          ],
+          "alternativeInterpretations": [
+            {
+              "backend": "tesseract",
+              "text": "$579.25",
+              "value": "579.25",
+              "score": 1.0,
+              "rationale": "Strict valid accounting syntax"
+            }
+          ],
+          "humanReviewer": null,
+          "humanOverrideText": null
+        },
+        {
+          "fieldId": "p0_fin14",
+          "pageIndex": 0,
+          "box": [
+            0.83127,
+            0.19417,
+            0.89919,
+            0.20625
+          ],
+          "nativeText": null,
+          "selectedText": "$5,000.00",
+          "exactDecimal": "5000.00",
+          "sign": "positive",
+          "currency": "$",
+          "calibratedConfidence": 92.89,
+          "reviewStatus": "HIGH_CONFIDENCE",
+          "requiresHumanReview": false,
+          "arithmeticSupport": "not_evaluated",
+          "reasons": [
+            "single_engine_valid:tesseract"
+          ],
+          "observations": [
+            {
+              "backend": "tesseract",
+              "rawText": "$5,000.00",
+              "rawConfidence": 96.76,
+              "preprocessConfig": "deskewed:-1.10deg,denoised_gaussian_antialias,contrast_safe_sparse_and_paper_whitened",
+              "isNativeText": false
+            }
+          ],
+          "alternativeInterpretations": [
+            {
+              "backend": "tesseract",
+              "text": "$5,000.00",
+              "value": "5000.00",
+              "score": 1.0,
+              "rationale": "Strict valid accounting syntax"
+            }
+          ],
+          "humanReviewer": null,
+          "humanOverrideText": null
+        }
+      ],
+      "rootCause": "1) Missing platform-independent fonts caused silent bitmap fallback on macOS; 2) Auto backend stopped after macos-vision without checking financial syntax, fragmentation, or total contradiction.",
+      "correctiveChange": "Bundled SIL OFL-1.1 Liberation TTF fonts with explicit height verification (M76); added generalized financial syntax diagnosis, fragmentation merging, total-contradiction trigger, macos-vision financial cross-verification policy, and 7-state consensus engine (M78-M80).",
+      "remainingUncertainty": "Live physical Apple Silicon Vision framework execution requires a macOS host."
+    }
+  ],
+  "allTargetedFailuresRecovered": true,
+  "heldOutDocs150To173": {
+    "totalExpectedAmounts": 72,
+    "totalRecognizedAmounts": 72,
+    "exactAmountMatches": 72,
+    "exactAmountAccuracy": 1.0,
+    "normalizedAmountMatches": 72,
+    "normalizedAmountAccuracy": 1.0,
+    "precision": 1.0,
+    "recall": 1.0,
+    "coverage": 0.875,
+    "acceptedPrecision": 1.0,
+    "abstentionCount": 9,
+    "abstentionRate": 0.125,
+    "cer": 0.38372,
+    "wer": 0.36364,
+    "der": 0.0,
+    "signAccuracy": 1.0,
+    "decimalPlacementAccuracy": 1.0,
+    "thousandsSeparatorAccuracy": 1.0,
+    "currencyAccuracy": 1.0,
+    "accountingParensAccuracy": 1.0,
+    "pageAssociationAccuracy": 1.0,
+    "rowAssociationAccuracy": null,
+    "colAssociationAccuracy": null,
+    "meanBboxIoU": null,
+    "missingAmounts": 0,
+    "falsePositiveAmounts": 0,
+    "duplicateAmounts": 0,
+    "highConfidenceCount": 63,
+    "highConfidenceIncorrectCount": 0,
+    "highConfidenceErrorRate": 0.0,
+    "ece": 0.05434,
+    "failureCount": 0,
+    "sampleFailures": []
+  }
+}

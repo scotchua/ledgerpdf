@@ -24,17 +24,12 @@ import signal
 import sys
 import traceback
 
-import pikepdf
+try:
+    import pikepdf
+except ImportError:  # pragma: no cover — allows Document Intelligence CLI dispatch in minimal environments
+    pikepdf = None  # type: ignore[assignment]
 
-from .graphic_stamps import canonicalize_stamp, normalized_asset
-
-from . import __version__, session_store
-from .binder import export_binder
-from .probe import probe_pdf
-from .sheets import read_cells
-from .sources import materialize_source
-from .text import extract_text
-from .page_export import export_pages
+from . import __version__
 
 
 def _open_binder(path: str) -> dict:
@@ -43,21 +38,92 @@ def _open_binder(path: str) -> dict:
     A PDF with no embedded session is not an error — it is an ordinary file
     someone is importing, which is the normal case. The caller decides.
     """
+    from . import session_store
     with pikepdf.open(path) as pdf:
         return session_store.read_session(pdf)
+
+
+def _handle_docintel_render_page(command: dict) -> dict:
+    """Render a PDF page inside an approved root as a base64 PNG data URL for desktop preview."""
+    import base64
+    import io
+    import pypdfium2 as pdfium
+    from .document_intelligence import PDFIUM_LOCK
+    from .document_intelligence.mcp_tools import SecureMcpAdapter
+
+    roots = command.get("approved_roots") or []
+    files = command.get("approved_files") or []
+    outputs = command.get("approved_outputs") or []
+    adapter = SecureMcpAdapter(roots, approved_files=files, approved_outputs=outputs, state_dir=command.get("state_dir"))
+    safe_path = adapter._assert_approved_path(str(command.get("path") or ""), must_exist=True, for_write=False)
+    page_index = int(command.get("page_index", 0))
+    scale = float(command.get("scale", 1.5))
+    with PDFIUM_LOCK:
+        doc = pdfium.PdfDocument(str(safe_path))
+        try:
+            if page_index < 0 or page_index >= len(doc):
+                return {"ok": False, "error": {"code": "PAGE_OUT_OF_RANGE", "message": f"Page {page_index} out of range (0..{len(doc)-1})."}}
+            page = doc[page_index]
+            pil_img = page.render(scale=max(0.5, min(scale, 3.0))).to_pil()
+            buf = io.BytesIO()
+            pil_img.save(buf, format="PNG")
+            encoded = base64.b64encode(buf.getvalue()).decode("ascii")
+            return {
+                "ok": True,
+                "result": {
+                    "pageIndex": page_index,
+                    "pageCount": len(doc),
+                    "width": pil_img.width,
+                    "height": pil_img.height,
+                    "pngDataUrl": f"data:image/png;base64,{encoded}",
+                },
+            }
+        finally:
+            doc.close()
 
 
 def handle(command: dict) -> dict:
     cmd = command.get("cmd")
     if cmd == "ping":
         return {"ok": True, "engine": "workpaper_engine", "version": __version__}
+    if cmd == "docintel_list_tools":
+        from .document_intelligence.mcp_tools import MCP_TOOL_NAMES, WRITE_TOOLS
+        return {
+            "ok": True,
+            "result": {
+                "tools": [
+                    {
+                        "name": name,
+                        "mutating": name in WRITE_TOOLS,
+                        "requiresApprovedRoot": True,
+                        "previewBeforeWrite": name in WRITE_TOOLS,
+                    }
+                    for name in MCP_TOOL_NAMES
+                ]
+            },
+        }
+    if cmd == "docintel_invoke":
+        from .document_intelligence.mcp_tools import SecureMcpAdapter
+        roots = command.get("approved_roots") or []
+        files = command.get("approved_files") or []
+        outputs = command.get("approved_outputs") or []
+        adapter = SecureMcpAdapter(roots, approved_files=files, approved_outputs=outputs, state_dir=command.get("state_dir"))
+        envelope = adapter.invoke(str(command.get("tool") or ""), dict(command.get("args") or {}))
+        return {"ok": bool(envelope.get("ok")), "result": envelope}
+    if cmd == "docintel_render_page":
+        rendered = _handle_docintel_render_page(command)
+        return {"ok": bool(rendered.get("ok")), "result": rendered}
     if cmd == "canonicalize_stamp":
+        from .graphic_stamps import canonicalize_stamp
         return {"ok": True, "asset": canonicalize_stamp(command)}
     if cmd == "verify_stamp_asset":
+        from .graphic_stamps import normalized_asset
         return {"ok": True, "asset": normalized_asset(command.get("asset"))}
     if cmd == "probe":
+        from .probe import probe_pdf
         return {"ok": True, "probe": probe_pdf(command["path"])}
     if cmd == "text":
+        from .text import extract_text
         return {"ok": True, "text": extract_text(command)}
     if cmd == "source_comments":
         from .source_comments import source_comments
@@ -176,11 +242,13 @@ def handle(command: dict) -> dict:
     if cmd == "cells":
         # A spreadsheet as DATA. The rendered page loses which column a figure
         # sits in, which on a trial balance is the whole meaning.
+        from .sheets import read_cells
         return {"ok": True, "cells": read_cells(command["path"])}
     if cmd == "materialize":
         # The pages a non-PDF source BECOMES, as PDF bytes. The renderer shows a
         # spreadsheet by displaying exactly the pages that will be exported,
         # rather than a separate preview that could drift from the binder.
+        from .sources import materialize_source
         return {"ok": True, "pdf_base64": materialize_source(command["path"])}
     if cmd == "bookmark_index_preview":
         from .bookmark_index import bookmark_index_preview
@@ -189,12 +257,15 @@ def handle(command: dict) -> dict:
         from .recipient_page_preview import recipient_page_preview
         return {"ok": True, "result": recipient_page_preview(command)}
     if cmd == "export":
+        from .binder import export_binder
         return {"ok": True, "result": export_binder(command["binder"])}
     if cmd == "page_export":
+        from .page_export import export_pages
         return {"ok": True, "result": export_pages(command)}
     if cmd == "open_binder":
         return {"ok": True, "binder": _open_binder(command["path"])}
     if cmd == "clean_copy":
+        from . import session_store
         return {
             "ok": True,
             "result": session_store.clean_copy(command["path"], command["output"]),

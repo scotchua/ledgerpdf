@@ -17,6 +17,13 @@ import { commentReplyTarget, type CommentReplyTarget } from './comment-reply-tar
 import { TextHighlightWorkspace } from './components/TextHighlightWorkspace'
 import { nativeNotePage, type NativeNotePage } from './native-note-page'
 import { ComparePagesWorkspace } from './components/ComparePagesWorkspace'
+import { DocumentIntelligenceWorkspace } from './components/DocumentIntelligence/DocumentIntelligenceWorkspace'
+import {
+  appendCellsToSessionTape,
+  createSessionTapeFromTableColumns,
+  type ExtractedCellInput
+} from './components/DocumentIntelligence/tape-bridge'
+import type { DocumentIntelligenceClient } from '../../shared/document-intelligence/types'
 import { PdfAccessibilityWorkspace } from './components/PdfAccessibilityWorkspace'
 import { DocumentPropertiesWorkspace } from './components/DocumentPropertiesWorkspace'
 import { FormCopyWorkspace } from './components/FormCopyWorkspace'
@@ -338,6 +345,7 @@ export default function App(): React.JSX.Element {
   const [replyCopyTarget, setReplyCopyTarget] = useState<CommentReplyTarget | null>(null)
   const replyCopyOpen = replyCopyTarget !== null
   const [compareOpen, setCompareOpen] = useState(false)
+  const [docIntelOpen, setDocIntelOpen] = useState(false)
   const [accessibilityOpen, setAccessibilityOpen] = useState(false)
   const [documentPropertiesOpen, setDocumentPropertiesOpen] = useState(false)
   const [formCopyShown, setFormCopyOpen] = useState(false)
@@ -1231,10 +1239,34 @@ export default function App(): React.JSX.Element {
   }, [editCopyOpen, compareOpen, accessibilityOpen, documentPropertiesOpen, formCopyOpen, extractOpen, grandTotalOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
 
   const openCompare = useCallback(() => {
-    if (compareOpen || editCopyOpen || accessibilityOpen || documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+    if (compareOpen || docIntelOpen || editCopyOpen || accessibilityOpen || documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
     setTouchToolsOpen(false)
     setCompareOpen(true)
-  }, [compareOpen, editCopyOpen, accessibilityOpen, documentPropertiesOpen, formCopyOpen, extractOpen, grandTotalOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
+  }, [compareOpen, docIntelOpen, editCopyOpen, accessibilityOpen, documentPropertiesOpen, formCopyOpen, extractOpen, grandTotalOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
+
+  const openDocIntel = useCallback(() => {
+    if (docIntelOpen || compareOpen || editCopyOpen || accessibilityOpen || documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+    setTouchToolsOpen(false)
+    setDocIntelOpen(true)
+  }, [docIntelOpen, compareOpen, editCopyOpen, accessibilityOpen, documentPropertiesOpen, formCopyOpen, extractOpen, grandTotalOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
+
+  const docIntelClient = useMemo<DocumentIntelligenceClient>(
+    () => ({
+      invokeTool: async (tool, args) => window.wpt.docIntelInvoke(tool, args),
+      renderPagePngDataUrl: async (filePath, pageIndex) => {
+        const res = (await window.wpt.docIntelRenderPage(filePath, pageIndex)) as {
+          ok?: boolean
+          result?: { pngDataUrl?: string }
+          pngDataUrl?: string
+        }
+        return res?.result?.pngDataUrl ?? res?.pngDataUrl ?? ''
+      },
+      chooseFile: () => window.wpt.docIntelChooseFile(),
+      chooseSave: (opts) => window.wpt.docIntelChooseSave(opts),
+      revealFile: (filePath) => window.wpt.docIntelRevealFile(filePath)
+    }),
+    []
+  )
 
   const openAccessibility = useCallback(() => {
     if (accessibilityOpen || documentPropertiesOpen || editCopyOpen || compareOpen || formCopyOpen || extractOpen || grandTotalOpen ||
@@ -3726,6 +3758,7 @@ export default function App(): React.JSX.Element {
       highlightCopyOpen,
       replyCopyOpen,
       compareOpen,
+      docIntelOpen,
       accessibilityOpen,
       documentPropertiesOpen,
       formCopyOpen,
@@ -3748,6 +3781,7 @@ export default function App(): React.JSX.Element {
       highlightCopyOpen,
       replyCopyOpen,
       compareOpen,
+      docIntelOpen,
       accessibilityOpen,
       documentPropertiesOpen,
       formCopyOpen,
@@ -4005,6 +4039,7 @@ export default function App(): React.JSX.Element {
         setReviewTab('attention')
         setReviewOpen(true)
       }
+      else if (action === 'document-intelligence') openDocIntel()
     })
   }, [
     modalState,
@@ -4015,6 +4050,7 @@ export default function App(): React.JSX.Element {
     saveCopyToSendOut,
     printBinder,
     openFind,
+    openDocIntel,
     undo,
     redo,
     rotate
@@ -4375,6 +4411,7 @@ export default function App(): React.JSX.Element {
         />
         </div>
         <button type="button" className="touch-compare-menu" onClick={openCompare}>Compare pages…</button>
+        <button type="button" className="touch-doc-intel-menu" onClick={openDocIntel}>Document Intelligence…</button>
         <button type="button" className="touch-pdf-accessibility-menu" onClick={openAccessibility}>Inspect PDF accessibility…</button>
         <button type="button" className="touch-document-properties-menu" onClick={openDocumentProperties}>Edit PDF title/language…</button>
         <button type="button" className="touch-form-copy-menu" onClick={openFormCopy}>Fill a PDF form…</button>
@@ -4399,6 +4436,7 @@ export default function App(): React.JSX.Element {
             items={[
               { className: 'compare-trigger', label: 'Compare pages…', onSelect: openCompare },
               { className: 'pdf-accessibility-trigger', label: 'Inspect PDF…', onSelect: openAccessibility },
+              { className: 'doc-intel-trigger', label: 'Document Intelligence…', title: 'Local OCR, financial tables, Excel/Word/PPTX export, tax forms & native tapes', onSelect: openDocIntel },
               { className: 'document-properties-trigger', label: 'PDF title/language…', onSelect: openDocumentProperties },
               {
                 className: 'form-copy-trigger',
@@ -4549,6 +4587,8 @@ export default function App(): React.JSX.Element {
                 onClick={() => openExtract('redact')}>Redact a copy…</button></p>
               <p className="dz-sub">Have two PDFs? <button className="link compare-empty-trigger" onClick={openCompare}>
                 Compare pages…</button></p>
+              <p className="dz-sub">Extract financial tables, OCR, or export Office workbooks locally? <button className="link doc-intel-empty-trigger" onClick={openDocIntel}>
+                Document Intelligence…</button></p>
               <p className="dz-sub">Check a saved PDF? <button className="link pdf-accessibility-empty-trigger" onClick={openAccessibility}>
                 Inspect accessibility signals…</button></p>
               <p className="dz-sub">Correct a saved PDF's title or language? <button className="link document-properties-empty-trigger"
@@ -4784,6 +4824,84 @@ export default function App(): React.JSX.Element {
         onSelect={(hit) => void activateFindHit(hit)} onStep={stepFindHit} onStop={stopFind} onClose={closeFind} />}
 
       {compareOpen && <ComparePagesWorkspace onClose={() => setCompareOpen(false)} />}
+      {docIntelOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="LedgerPDF Document Intelligence"
+          style={{ position: 'fixed', inset: 0, zIndex: 1200, overflow: 'auto', background: '#0f172a' }}
+        >
+          <DocumentIntelligenceWorkspace
+            client={docIntelClient}
+            initialFilePath={
+              session.sources.find((s) => s.id === current?.source)?.path ??
+              session.sources[0]?.path ??
+              ''
+            }
+            activeBinderPageId={current?.id ?? pages[0]?.id ?? null}
+            nativeTapes={(session.tapes ?? []).map((t) => ({
+              id: t.id,
+              title: t.title || t.id,
+              pageId: t.page,
+              entryCount: t.entries.length,
+              footingExpectedCents: t.footing?.expectedCents,
+              openExceptionCount: (session.footingExceptions ?? []).filter(
+                (fe) => fe.tapeId === t.id && !fe.disposition
+              ).length
+            }))}
+            onCreateNativeTape={({ title, cells, selectedCols, labelCol }) => {
+              const targetPageId = current?.id ?? pages[0]?.id
+              if (!targetPageId) {
+                return { ok: false, message: 'Open a binder page first to attach a native calculator tape.' }
+              }
+              try {
+                const res = createSessionTapeFromTableColumns(session, {
+                  pageId: targetPageId,
+                  title,
+                  cells: cells as readonly ExtractedCellInput[],
+                  selectedCols,
+                  labelCol,
+                  author: reviewerInitials
+                })
+                apply(res.session, `Add Document Intelligence tape (${res.addedEntries} entries)`)
+                activateTape(res.tapeId)
+                return {
+                  ok: true,
+                  tapeId: res.tapeId,
+                  addedEntries: res.addedEntries,
+                  message: res.footingError
+                    ? `Created native tape ${res.tapeId} (${res.addedEntries} entries); footing note: ${res.footingError}`
+                    : `Created native binder tape ${res.tapeId} (${res.addedEntries} entries).`
+                }
+              } catch (err) {
+                return { ok: false, message: err instanceof Error ? err.message : String(err) }
+              }
+            }}
+            onAppendNativeTape={({ tapeId, cells }) => {
+              const targetPageId = current?.id ?? pages[0]?.id
+              if (!targetPageId) {
+                return { ok: false, message: 'Open a binder page first to append to a native tape.' }
+              }
+              const res = appendCellsToSessionTape(session, tapeId, targetPageId, cells)
+              if (res.addedEntries === 0) {
+                return { ok: false, message: 'No numeric figures found to append.' }
+              }
+              apply(res.session, `Append ${res.addedEntries} Document Intelligence entries to tape`)
+              return { ok: true, addedEntries: res.addedEntries, message: `Appended ${res.addedEntries} entries to native tape ${tapeId}.` }
+            }}
+            onJumpToNativeTape={(tapeId) => {
+              const tape = (session.tapes ?? []).find((t) => t.id === tapeId)
+              if (tape) {
+                setDocIntelOpen(false)
+                setCurrentId(tape.page)
+                setSelected(new Set([tape.page]))
+                activateTape(tape.id)
+              }
+            }}
+            onClose={() => setDocIntelOpen(false)}
+          />
+        </div>
+      )}
       {accessibilityOpen && <PdfAccessibilityWorkspace onClose={() => setAccessibilityOpen(false)} />}
       {documentPropertiesOpen && <DocumentPropertiesWorkspace onClose={() => setDocumentPropertiesOpen(false)} />}
 

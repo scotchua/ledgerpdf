@@ -1,0 +1,197 @@
+{
+  "schemaVersion": "LedgerPDF-M95-Full-DI-Test-Suite-1.0",
+  "generatedAtUtc": "2026-12-13T14:49:31.129833+00:00",
+  "testFileCount": 31,
+  "totalPassed": 97,
+  "totalFailed": 0,
+  "elapsedSeconds": 260.04,
+  "failures": [],
+  "perFile": [
+    {
+      "file": "test_milestone18_validation_lab.py",
+      "passed": 1,
+      "failed": 0,
+      "elapsedSeconds": 9.32
+    },
+    {
+      "file": "test_milestone1_analysis.py",
+      "passed": 2,
+      "failed": 0,
+      "elapsedSeconds": 0.46
+    },
+    {
+      "file": "test_milestone20_security.py",
+      "passed": 4,
+      "failed": 0,
+      "elapsedSeconds": 1.81
+    },
+    {
+      "file": "test_milestone23_evaluation_and_mutations.py",
+      "passed": 2,
+      "failed": 0,
+      "elapsedSeconds": 2.81
+    },
+    {
+      "file": "test_milestone24_validation_2300.py",
+      "passed": 1,
+      "failed": 0,
+      "elapsedSeconds": 8.85
+    },
+    {
+      "file": "test_milestone25_tax_forms.py",
+      "passed": 4,
+      "failed": 0,
+      "elapsedSeconds": 0.09
+    },
+    {
+      "file": "test_milestone26_ocr_backends.py",
+      "passed": 3,
+      "failed": 0,
+      "elapsedSeconds": 8.69
+    },
+    {
+      "file": "test_milestone27_financial_hardening.py",
+      "passed": 2,
+      "failed": 0,
+      "elapsedSeconds": 0.01
+    },
+    {
+      "file": "test_milestone2_ocr.py",
+      "passed": 3,
+      "failed": 0,
+      "elapsedSeconds": 9.57
+    },
+    {
+      "file": "test_milestone3_layout.py",
+      "passed": 2,
+      "failed": 0,
+      "elapsedSeconds": 0.09
+    },
+    {
+      "file": "test_milestone46_comprehensive_regression.py",
+      "passed": 5,
+      "failed": 0,
+      "elapsedSeconds": 0.79
+    },
+    {
+      "file": "test_milestone4_tables.py",
+      "passed": 4,
+      "failed": 0,
+      "elapsedSeconds": 4.11
+    },
+    {
+      "file": "test_milestone5_financial.py",
+      "passed": 4,
+      "failed": 0,
+      "elapsedSeconds": 0.05
+    },
+    {
+      "file": "test_milestones11_13_templates_tax_separation.py",
+      "passed": 3,
+      "failed": 0,
+      "elapsedSeconds": 0.2
+    },
+    {
+      "file": "test_milestones14_16_workpapers_mcp_batch.py",
+      "passed": 3,
+      "failed": 0,
+      "elapsedSeconds": 0.35
+    },
+    {
+      "file": "test_milestones32_35_conversions.py",
+      "passed": 4,
+      "failed": 0,
+      "elapsedSeconds": 9.68
+    },
+    {
+      "file": "test_milestones36_39_automation.py",
+      "passed": 4,
+      "failed": 0,
+      "elapsedSeconds": 0.79
+    },
+    {
+      "file": "test_milestones41_42_auth_collab.py",
+      "passed": 2,
+      "failed": 0,
+      "elapsedSeconds": 0.07
+    },
+    {
+      "file": "test_milestones6_8_office_exports.py",
+      "passed": 3,
+      "failed": 0,
+      "elapsedSeconds": 9.06
+    },
+    {
+      "file": "test_milestones9_10_universal_and_reverse.py",
+      "passed": 2,
+      "failed": 0,
+      "elapsedSeconds": 0.88
+    },
+    {
+      "file": "test_phase1_desktop_security_export.py",
+      "passed": 3,
+      "failed": 0,
+      "elapsedSeconds": 7.2
+    },
+    {
+      "file": "test_phase1_rc2_financial_ocr.py",
+      "passed": 5,
+      "failed": 0,
+      "elapsedSeconds": 96.11
+    },
+    {
+      "file": "test_phase2_ocr_accuracy.py",
+      "passed": 4,
+      "failed": 0,
+      "elapsedSeconds": 5.01
+    },
+    {
+      "file": "test_phase2_rc2_validation_lab.py",
+      "passed": 3,
+      "failed": 0,
+      "elapsedSeconds": 72.37
+    },
+    {
+      "file": "test_phase3_rc2_table_intelligence.py",
+      "passed": 4,
+      "failed": 0,
+      "elapsedSeconds": 0.07
+    },
+    {
+      "file": "test_phase3_tables_and_editor.py",
+      "passed": 2,
+      "failed": 0,
+      "elapsedSeconds": 0.25
+    },
+    {
+      "file": "test_phase4_conversions_and_tax.py",
+      "passed": 4,
+      "failed": 0,
+      "elapsedSeconds": 2.6
+    },
+    {
+      "file": "test_phase4_rc2_conversion_tax.py",
+      "passed": 2,
+      "failed": 0,
+      "elapsedSeconds": 0.16
+    },
+    {
+      "file": "test_phase5_fault_injection_and_collab.py",
+      "passed": 5,
+      "failed": 0,
+      "elapsedSeconds": 0.19
+    },
+    {
+      "file": "test_phase5_rc2_ops_readiness.py",
+      "passed": 3,
+      "failed": 0,
+      "elapsedSeconds": 2.81
+    },
+    {
+      "file": "test_phase6_release_engineering.py",
+      "passed": 4,
+      "failed": 0,
+      "elapsedSeconds": 5.61
+    }
+  ]
+}

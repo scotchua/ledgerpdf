@@ -1,0 +1,38 @@
+{
+  "schemaVersion": "LedgerPDF-M90-Evidence-Integrity-Certification-1.0",
+  "generatedAtUtc": "2026-12-13T13:58:04.486394+00:00",
+  "totalChecks": 1200,
+  "passedChecks": 1200,
+  "passRate": 1.0,
+  "byWorkflow": {
+    "quarter_turn_rotation_compositions": {
+      "passed": 400,
+      "total": 400
+    },
+    "equal_amount_non_migration": {
+      "passed": 200,
+      "total": 200
+    },
+    "page_insertion_reused_label": {
+      "passed": 100,
+      "total": 100
+    },
+    "page_move": {
+      "passed": 100,
+      "total": 100
+    },
+    "page_duplication_isolation": {
+      "passed": 100,
+      "total": 100
+    },
+    "page_deletion_explicit_flag": {
+      "passed": 100,
+      "total": 100
+    },
+    "serialize_reopen_edit_undo_preservation": {
+      "passed": 200,
+      "total": 200
+    }
+  },
+  "failures": []
+}

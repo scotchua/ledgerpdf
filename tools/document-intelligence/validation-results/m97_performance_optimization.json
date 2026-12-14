@@ -1,0 +1,36 @@
+{
+  "schemaVersion": "LedgerPDF-M97-Performance-Optimization-1.0",
+  "generatedAtUtc": "2026-12-13T14:38:59.489013+00:00",
+  "elapsedSeconds": 42.71,
+  "coldStartupMs": 1576.13,
+  "coldStartupReturnCode": 0,
+  "firstPageNativeAnalysisMs": 577.08,
+  "tableRecognition30RowsMs": 97.27,
+  "tablesDetected": 1,
+  "excelExport30RowsMs": 145.96,
+  "interactiveRegionOcrMs": 1194.27,
+  "multipageOcr4PagesMs": 18713.2,
+  "multipageOcrMsPerPage": 4678.3,
+  "cancellationVerified": true,
+  "cancellationLatencyMs": 0.07,
+  "mixedWorkloadIsolation": {
+    "native4DocsCompletedMs": 935.05,
+    "nativeLatenciesMs": [
+      662.67,
+      662.74,
+      935.03,
+      935.05
+    ],
+    "nativeCompletedBeforeHeavyOcrFinished": true,
+    "schedulerMetrics": {
+      "maxNativeWorkers": 4,
+      "maxOcrWorkers": 2,
+      "maxMemoryMb": 2048.0,
+      "nativeSubmitted": 4,
+      "ocrSubmitted": 1,
+      "currentRssMb": 356.45
+    }
+  },
+  "peakRssMb": 354.14,
+  "processCpuSeconds": 21.17
+}

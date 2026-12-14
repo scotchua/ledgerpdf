@@ -1,9 +1,12 @@
-import { access, mkdir } from 'node:fs/promises'
+import { access, mkdir, readdir } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
+// The standard release never ships OpenCV: its wheels bundle LGPL FFmpeg. Exclusion and the
+// post-build scan are unconditional; `--no-opencv` / WPT_NO_OPENCV=1 are still accepted from
+// older scripts but no longer change anything.
 const appDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const repoDir = path.resolve(appDir, '..')
 const engineDir = path.join(repoDir, 'engine')
@@ -15,6 +18,17 @@ const python =
   (process.platform === 'win32'
     ? path.join(engineDir, '.venv', 'Scripts', 'python.exe')
     : path.join(engineDir, '.venv', 'bin', 'python'))
+
+async function walkFiles(dir) {
+  const out = []
+  const entries = await readdir(dir, { withFileTypes: true })
+  for (const ent of entries) {
+    const full = path.join(dir, ent.name)
+    if (ent.isDirectory()) out.push(...(await walkFiles(full)))
+    else out.push(full)
+  }
+  return out
+}
 
 function run(executable, args, options = {}) {
   return new Promise((resolve, reject) => {
@@ -74,7 +88,7 @@ await access(veraObliqueFont, constants.R_OK)
 await access(veraBoldObliqueFont, constants.R_OK)
 await access(veraLicense, constants.R_OK)
 console.log(
-  `Packaging Python ${pythonInfo.version}: ${pythonInfo.executable} (base ${pythonInfo.base_prefix})`
+  `Packaging Python ${pythonInfo.version}: ${pythonInfo.executable} (base ${pythonInfo.base_prefix}) [OpenCV/FFmpeg excluded]`
 )
 if (
   process.env.WPT_SIGNED_RELEASE === 'true' &&
@@ -87,51 +101,77 @@ if (
 await mkdir(buildRoot, { recursive: true })
 await mkdir(distRoot, { recursive: true })
 
-await run(
-  python,
-  [
-    '-m',
-    'PyInstaller',
-    '--noconfirm',
-    '--clean',
-    '--onedir',
-    '--noupx',
-    '--name',
-    'workpaper-engine',
-    '--add-data',
-    `${veraFont}${path.delimiter}reportlab/fonts`,
-    '--add-data',
-    `${veraBoldFont}${path.delimiter}reportlab/fonts`,
-    '--add-data',
-    `${veraObliqueFont}${path.delimiter}reportlab/fonts`,
-    '--add-data',
-    `${veraBoldObliqueFont}${path.delimiter}reportlab/fonts`,
-    '--add-data',
-    `${veraLicense}${path.delimiter}reportlab/fonts`,
-    '--paths',
-    engineDir,
-    '--distpath',
-    distRoot,
-    '--workpath',
-    buildRoot,
-    '--specpath',
-    buildRoot,
-    entry
-  ],
-  {
-    cwd: engineDir,
-    env: {
-      ...process.env,
-      // PyInstaller otherwise writes to ~/Library/Application Support on macOS,
-      // making builds depend on mutable user state and awkward to sandbox in CI.
-      PYINSTALLER_CONFIG_DIR: path.join(appDir, 'build', 'pyinstaller-cache')
-    }
+const pyInstallerArgs = [
+  '-m',
+  'PyInstaller',
+  '--noconfirm',
+  '--clean',
+  '--onedir',
+  '--noupx',
+  '--name',
+  'workpaper-engine',
+  '--add-data',
+  `${veraFont}${path.delimiter}reportlab/fonts`,
+  '--add-data',
+  `${veraBoldFont}${path.delimiter}reportlab/fonts`,
+  '--add-data',
+  `${veraObliqueFont}${path.delimiter}reportlab/fonts`,
+  '--add-data',
+  `${veraBoldObliqueFont}${path.delimiter}reportlab/fonts`,
+  '--add-data',
+  `${veraLicense}${path.delimiter}reportlab/fonts`,
+  // Document Intelligence reads these packages' bundled data at runtime: the python-docx and
+  // python-pptx default templates and pdfminer's CMaps (used by pdfplumber).
+  '--collect-data',
+  'docx',
+  '--collect-data',
+  'pptx',
+  '--collect-data',
+  'pdfminer',
+  '--exclude-module', 'cv2', '--exclude-module', 'opencv_python_headless',
+  '--paths',
+  engineDir,
+  '--distpath',
+  distRoot,
+  '--workpath',
+  buildRoot,
+  '--specpath',
+  buildRoot,
+  entry
+]
+
+await run(python, pyInstallerArgs, {
+  cwd: engineDir,
+  env: {
+    ...process.env,
+    // PyInstaller otherwise writes to ~/Library/Application Support on macOS,
+    // making builds depend on mutable user state and awkward to sandbox in CI.
+    PYINSTALLER_CONFIG_DIR: path.join(appDir, 'build', 'pyinstaller-cache')
   }
-)
+})
+
+const sidecarDir = path.join(distRoot, 'workpaper-engine')
+const bundled = (await walkFiles(sidecarDir)).map((f) => path.relative(sidecarDir, f))
+const forbidden = /(?:^|[\\/])(?:cv2|opencv|libavcodec|libavformat|libavutil|libswscale|libswresample)/i
+const hits = bundled.filter((f) => forbidden.test(f))
+if (hits.length > 0) {
+  throw new Error(`Release sidecar leaked OpenCV/FFmpeg binaries: ${hits.slice(0, 5).join(', ')}`)
+}
+console.log(`Verified sidecar contains zero OpenCV/FFmpeg binaries (${bundled.length} files scanned).`)
+
+const requiredData = [
+  ['reportlab Vera font', /(?:^|[\\/])reportlab[\\/]fonts[\\/]Vera\.ttf$/],
+  ['python-docx default template', /(?:^|[\\/])docx[\\/]templates[\\/]default\.docx$/],
+  ['python-pptx default template', /(?:^|[\\/])pptx[\\/]templates[\\/]default\.pptx$/],
+  ['pdfminer CMaps', /(?:^|[\\/])pdfminer[\\/]cmap[\\/][^\\/]+$/]
+]
+const missingData = requiredData.filter(([, pattern]) => !bundled.some((f) => pattern.test(f))).map(([label]) => label)
+if (missingData.length > 0) {
+  throw new Error(`Frozen sidecar is missing production engine data: ${missingData.join(', ')}`)
+}
 
 const executable = path.join(
-  distRoot,
-  'workpaper-engine',
+  sidecarDir,
   process.platform === 'win32' ? 'workpaper-engine.exe' : 'workpaper-engine'
 )
 await access(executable, constants.X_OK)
@@ -139,5 +179,12 @@ const ping = await run(executable, [], { input: `${JSON.stringify({ cmd: 'ping' 
 const result = JSON.parse(ping.stdout)
 if (result.ok !== true || result.engine !== 'workpaper_engine') {
   throw new Error(`Frozen sidecar failed its protocol check: ${ping.stdout.trim()}`)
+}
+// Importing the Document Intelligence tool table loads every production DI module and its
+// third-party dependencies, so a module PyInstaller missed fails here rather than in the field.
+const listed = await run(executable, [], { input: `${JSON.stringify({ cmd: 'docintel_list_tools' })}\n` })
+const tools = JSON.parse(listed.stdout)
+if (tools.ok !== true || !Array.isArray(tools.result?.tools) || tools.result.tools.length === 0) {
+  throw new Error(`Frozen sidecar failed its Document Intelligence check: ${listed.stdout.trim().slice(0, 500)}`)
 }
 console.log(`Frozen engine ready: ${executable} (${result.version})`)

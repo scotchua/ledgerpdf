@@ -40,6 +40,7 @@ check('no other PDF command is a direct button in the row',
 // ---- every moved command keeps its class and action inside PDF tools
 const moved: Array<[string, string]> = [
   ['compare-trigger', 'openCompare'], ['pdf-accessibility-trigger', 'openAccessibility'],
+  ['doc-intel-trigger', 'openDocIntel'],
   ['document-properties-trigger', 'openDocumentProperties'], ['form-copy-trigger', 'openFormCopy'],
   ['form-author-trigger', 'openFormAuthor'],
   ['extract-pages-trigger', "() => openExtract('extract')"], ['searchable-copy-trigger', "() => openExtract('searchable')"],
@@ -60,8 +61,8 @@ check('the keyboard shortcuts still call the same handlers',
   /shortcut && e\.key\.toLowerCase\(\) === 'f'[\s\S]{0,600}openFind\(\)/.test(app))
 
 const labels = [...tools.matchAll(/label: '([^']+)'/g)].map((m) => m[1])
-check('PDF tools lists exactly seventeen commands, with Create a fillable PDF immediately after Fill a form',
-  labels.length === 17 && labels.indexOf('Fill a form…') >= 0 &&
+check('PDF tools lists exactly eighteen commands, with Create a fillable PDF immediately after Fill a form',
+  labels.length === 18 && labels[2] === 'Document Intelligence…' && labels.indexOf('Fill a form…') >= 0 &&
   labels.indexOf('Create a fillable PDF…') === labels.indexOf('Fill a form…') + 1)
 const author = labels.indexOf('Create a fillable PDF…')
 check('safe copy, smaller copy, page images, batch OCR and paste follow Create a fillable PDF in that order',

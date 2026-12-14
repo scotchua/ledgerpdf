@@ -1,0 +1,881 @@
+{
+  "schemaVersion": "LedgerPDF-M99-Frozen-Manifest-1.0",
+  "generatorVersion": "LedgerPDF-M99-Frozen-Corpus-Generator-1.0",
+  "sealedSeed": 990001,
+  "generatedAtUtc": "2026-12-13T14:51:00.915360+00:00",
+  "bundledFonts": {
+    "proportional": {
+      "role": "proportional",
+      "filename": "LiberationSans-Regular.ttf",
+      "family": "Liberation Sans",
+      "styleClass": "proportional",
+      "license": "SIL-OFL-1.1",
+      "version": "2.1.5",
+      "sha256": "f8ace1f892b2bd9dc1792ba7f097fa7588f84fed48321480e04de5390828221f",
+      "source": "bundled_repo_asset",
+      "requestedPointSize": 12.0,
+      "dpi": 200,
+      "pixelSize": 33,
+      "measuredSampleWidthPx": 147,
+      "measuredSampleHeightPx": 28
+    },
+    "proportional_bold": {
+      "role": "proportional_bold",
+      "filename": "LiberationSans-Bold.ttf",
+      "family": "Liberation Sans Bold",
+      "styleClass": "proportional",
+      "license": "SIL-OFL-1.1",
+      "version": "2.1.5",
+      "sha256": "361c61b82d575c5c35fd9157fda8b0194bcfcd0d88ea8521a4fb5dd53d33dddc",
+      "source": "bundled_repo_asset",
+      "requestedPointSize": 12.0,
+      "dpi": 200,
+      "pixelSize": 33,
+      "measuredSampleWidthPx": 147,
+      "measuredSampleHeightPx": 30
+    },
+    "monospace": {
+      "role": "monospace",
+      "filename": "LiberationMono-Regular.ttf",
+      "family": "Liberation Mono",
+      "styleClass": "monospace",
+      "license": "SIL-OFL-1.1",
+      "version": "2.1.5",
+      "sha256": "a2e642d350acb1c5e368f375db8a4ef5a2f4ff2b79056d8c3be8bd8a7e9fcb44",
+      "source": "bundled_repo_asset",
+      "requestedPointSize": 12.0,
+      "dpi": 200,
+      "pixelSize": 33,
+      "measuredSampleWidthPx": 178,
+      "measuredSampleHeightPx": 31
+    },
+    "monospace_bold": {
+      "role": "monospace_bold",
+      "filename": "LiberationMono-Bold.ttf",
+      "family": "Liberation Mono Bold",
+      "styleClass": "monospace",
+      "license": "SIL-OFL-1.1",
+      "version": "2.1.5",
+      "sha256": "267ae0b63fc67980d11fc4cbb630de84d845c6bf350988ec56766baf98706b8b",
+      "source": "bundled_repo_asset",
+      "requestedPointSize": 12.0,
+      "dpi": 200,
+      "pixelSize": 33,
+      "measuredSampleWidthPx": 178,
+      "measuredSampleHeightPx": 30
+    },
+    "serif": {
+      "role": "serif",
+      "filename": "LiberationSerif-Regular.ttf",
+      "family": "Liberation Serif",
+      "styleClass": "serif",
+      "license": "SIL-OFL-1.1",
+      "version": "2.1.5",
+      "sha256": "1c9c77c2cd0f3c2d2aeef53ea50a4d5d3d684ac73a431d7c70d7864887d194a3",
+      "source": "bundled_repo_asset",
+      "requestedPointSize": 12.0,
+      "dpi": 200,
+      "pixelSize": 33,
+      "measuredSampleWidthPx": 132,
+      "measuredSampleHeightPx": 29
+    },
+    "condensed": {
+      "role": "condensed",
+      "filename": "LiberationSansNarrow-Regular.ttf",
+      "family": "Liberation Sans Narrow",
+      "styleClass": "condensed",
+      "license": "SIL-OFL-1.1",
+      "version": "2.1.5",
+      "sha256": "ab9719545aeb24156c462601f92bf4897130beaac59ad79bea7da264bce69b19",
+      "source": "bundled_repo_asset",
+      "requestedPointSize": 12.0,
+      "dpi": 200,
+      "pixelSize": 33,
+      "measuredSampleWidthPx": 120,
+      "measuredSampleHeightPx": 28
+    }
+  },
+  "documentCount": 24,
+  "documents": [
+    {
+      "docId": "m99_scan_01_proportional",
+      "kind": "scanned_financial",
+      "fontRole": "proportional",
+      "bodyFontMeta": {
+        "role": "proportional",
+        "filename": "LiberationSans-Regular.ttf",
+        "family": "Liberation Sans",
+        "styleClass": "proportional",
+        "license": "SIL-OFL-1.1",
+        "version": "2.1.5",
+        "sha256": "f8ace1f892b2bd9dc1792ba7f097fa7588f84fed48321480e04de5390828221f",
+        "source": "bundled_repo_asset",
+        "requestedPointSize": 11.0,
+        "dpi": 200,
+        "pixelSize": 31,
+        "measuredSampleWidthPx": 138,
+        "measuredSampleHeightPx": 27
+      },
+      "relativePath": "pdfs/m99_scan_01_proportional.pdf",
+      "sha256": "a50d702c73e0ee0e89ad3c21d8975d369f5a726f38334dda104146bd06b51feb",
+      "expectedAmounts": [
+        "$75,568.60",
+        "$15,964.62",
+        "$4,994.35",
+        "$96,527.57"
+      ]
+    },
+    {
+      "docId": "m99_scan_02_monospace",
+      "kind": "scanned_financial",
+      "fontRole": "monospace",
+      "bodyFontMeta": {
+        "role": "monospace",
+        "filename": "LiberationMono-Regular.ttf",
+        "family": "Liberation Mono",
+        "styleClass": "monospace",
+        "license": "SIL-OFL-1.1",
+        "version": "2.1.5",
+        "sha256": "a2e642d350acb1c5e368f375db8a4ef5a2f4ff2b79056d8c3be8bd8a7e9fcb44",
+        "source": "bundled_repo_asset",
+        "requestedPointSize": 11.0,
+        "dpi": 200,
+        "pixelSize": 31,
+        "measuredSampleWidthPx": 167,
+        "measuredSampleHeightPx": 27
+      },
+      "relativePath": "pdfs/m99_scan_02_monospace.pdf",
+      "sha256": "7c564f3fee3961da1d7dcd01e91797770123957c739bfd8f406f1a7e4dce4017",
+      "expectedAmounts": [
+        "$55,047.04",
+        "$16,058.95",
+        "$8,691.47",
+        "$79,797.46"
+      ]
+    },
+    {
+      "docId": "m99_scan_03_serif",
+      "kind": "scanned_financial",
+      "fontRole": "serif",
+      "bodyFontMeta": {
+        "role": "serif",
+        "filename": "LiberationSerif-Regular.ttf",
+        "family": "Liberation Serif",
+        "styleClass": "serif",
+        "license": "SIL-OFL-1.1",
+        "version": "2.1.5",
+        "sha256": "1c9c77c2cd0f3c2d2aeef53ea50a4d5d3d684ac73a431d7c70d7864887d194a3",
+        "source": "bundled_repo_asset",
+        "requestedPointSize": 10.5,
+        "dpi": 200,
+        "pixelSize": 29,
+        "measuredSampleWidthPx": 116,
+        "measuredSampleHeightPx": 25
+      },
+      "relativePath": "pdfs/m99_scan_03_serif.pdf",
+      "sha256": "0ac1ea292483ca4f3ca15a71b58d994a89005d1daf157c7e0178dc3193bd5724",
+      "expectedAmounts": [
+        "$56,459.04",
+        "$41,245.44",
+        "$11,563.43",
+        "$109,267.91"
+      ]
+    },
+    {
+      "docId": "m99_scan_04_condensed",
+      "kind": "scanned_financial",
+      "fontRole": "condensed",
+      "bodyFontMeta": {
+        "role": "condensed",
+        "filename": "LiberationSansNarrow-Regular.ttf",
+        "family": "Liberation Sans Narrow",
+        "styleClass": "condensed",
+        "license": "SIL-OFL-1.1",
+        "version": "2.1.5",
+        "sha256": "ab9719545aeb24156c462601f92bf4897130beaac59ad79bea7da264bce69b19",
+        "source": "bundled_repo_asset",
+        "requestedPointSize": 11.0,
+        "dpi": 200,
+        "pixelSize": 31,
+        "measuredSampleWidthPx": 113,
+        "measuredSampleHeightPx": 27
+      },
+      "relativePath": "pdfs/m99_scan_04_condensed.pdf",
+      "sha256": "6d227a7bb4854469d54a1ec3596323490e59f72fefc7b2e8b6070ade4a796814",
+      "expectedAmounts": [
+        "$26,778.43",
+        "$27,856.83",
+        "$4,819.19",
+        "$59,454.45"
+      ]
+    },
+    {
+      "docId": "m99_scan_05_proportional",
+      "kind": "scanned_financial",
+      "fontRole": "proportional",
+      "bodyFontMeta": {
+        "role": "proportional",
+        "filename": "LiberationSans-Regular.ttf",
+        "family": "Liberation Sans",
+        "styleClass": "proportional",
+        "license": "SIL-OFL-1.1",
+        "version": "2.1.5",
+        "sha256": "f8ace1f892b2bd9dc1792ba7f097fa7588f84fed48321480e04de5390828221f",
+        "source": "bundled_repo_asset",
+        "requestedPointSize": 11.0,
+        "dpi": 200,
+        "pixelSize": 31,
+        "measuredSampleWidthPx": 138,
+        "measuredSampleHeightPx": 27
+      },
+      "relativePath": "pdfs/m99_scan_05_proportional.pdf",
+      "sha256": "26b2a829ea82692d0e7eab4d74034e2a46308622e87687603f75b6ea97eefd8c",
+      "expectedAmounts": [
+        "$55,280.06",
+        "$14,007.95",
+        "$4,486.31",
+        "$73,774.32"
+      ]
+    },
+    {
+      "docId": "m99_scan_06_monospace",
+      "kind": "scanned_financial",
+      "fontRole": "monospace",
+      "bodyFontMeta": {
+        "role": "monospace",
+        "filename": "LiberationMono-Regular.ttf",
+        "family": "Liberation Mono",
+        "styleClass": "monospace",
+        "license": "SIL-OFL-1.1",
+        "version": "2.1.5",
+        "sha256": "a2e642d350acb1c5e368f375db8a4ef5a2f4ff2b79056d8c3be8bd8a7e9fcb44",
+        "source": "bundled_repo_asset",
+        "requestedPointSize": 10.5,
+        "dpi": 200,
+        "pixelSize": 29,
+        "measuredSampleWidthPx": 157,
+        "measuredSampleHeightPx": 26
+      },
+      "relativePath": "pdfs/m99_scan_06_monospace.pdf",
+      "sha256": "64c67692701e80a3f12430061c11dd489beca46a743acf91ce416678eeb8f5ab",
+      "expectedAmounts": [
+        "$21,262.92",
+        "$39,388.28",
+        "$17,452.80",
+        "$78,104.00"
+      ]
+    },
+    {
+      "docId": "m99_scan_07_serif",
+      "kind": "scanned_financial",
+      "fontRole": "serif",
+      "bodyFontMeta": {
+        "role": "serif",
+        "filename": "LiberationSerif-Regular.ttf",
+        "family": "Liberation Serif",
+        "styleClass": "serif",
+        "license": "SIL-OFL-1.1",
+        "version": "2.1.5",
+        "sha256": "1c9c77c2cd0f3c2d2aeef53ea50a4d5d3d684ac73a431d7c70d7864887d194a3",
+        "source": "bundled_repo_asset",
+        "requestedPointSize": 11.0,
+        "dpi": 200,
+        "pixelSize": 31,
+        "measuredSampleWidthPx": 124,
+        "measuredSampleHeightPx": 27
+      },
+      "relativePath": "pdfs/m99_scan_07_serif.pdf",
+      "sha256": "095cd61924b0b7ebba56ebf036cc2fa4b48a3bd0f37f00842e7792179533ffa9",
+      "expectedAmounts": [
+        "$47,890.46",
+        "$1,140.28",
+        "$11,948.94",
+        "$60,979.68"
+      ]
+    },
+    {
+      "docId": "m99_scan_08_condensed",
+      "kind": "scanned_financial",
+      "fontRole": "condensed",
+      "bodyFontMeta": {
+        "role": "condensed",
+        "filename": "LiberationSansNarrow-Regular.ttf",
+        "family": "Liberation Sans Narrow",
+        "styleClass": "condensed",
+        "license": "SIL-OFL-1.1",
+        "version": "2.1.5",
+        "sha256": "ab9719545aeb24156c462601f92bf4897130beaac59ad79bea7da264bce69b19",
+        "source": "bundled_repo_asset",
+        "requestedPointSize": 11.0,
+        "dpi": 200,
+        "pixelSize": 31,
+        "measuredSampleWidthPx": 113,
+        "measuredSampleHeightPx": 27
+      },
+      "relativePath": "pdfs/m99_scan_08_condensed.pdf",
+      "sha256": "2c3eca4f1a465c3b80e8c8dee95679eccaeb084026a2bf0abb755d079d0c63e3",
+      "expectedAmounts": [
+        "$18,190.66",
+        "$20,060.03",
+        "$4,624.63",
+        "$42,875.32"
+      ]
+    },
+    {
+      "docId": "m99_scan_09_proportional",
+      "kind": "scanned_financial",
+      "fontRole": "proportional",
+      "bodyFontMeta": {
+        "role": "proportional",
+        "filename": "LiberationSans-Regular.ttf",
+        "family": "Liberation Sans",
+        "styleClass": "proportional",
+        "license": "SIL-OFL-1.1",
+        "version": "2.1.5",
+        "sha256": "f8ace1f892b2bd9dc1792ba7f097fa7588f84fed48321480e04de5390828221f",
+        "source": "bundled_repo_asset",
+        "requestedPointSize": 10.5,
+        "dpi": 200,
+        "pixelSize": 29,
+        "measuredSampleWidthPx": 129,
+        "measuredSampleHeightPx": 26
+      },
+      "relativePath": "pdfs/m99_scan_09_proportional.pdf",
+      "sha256": "76b2af40ed3113410a08c31d5e76e895e53495cc2067bb1c80e1ce03622ccf16",
+      "expectedAmounts": [
+        "$10,765.14",
+        "$45,863.70",
+        "$2,554.99",
+        "$59,183.83"
+      ]
+    },
+    {
+      "docId": "m99_scan_10_monospace",
+      "kind": "scanned_financial",
+      "fontRole": "monospace",
+      "bodyFontMeta": {
+        "role": "monospace",
+        "filename": "LiberationMono-Regular.ttf",
+        "family": "Liberation Mono",
+        "styleClass": "monospace",
+        "license": "SIL-OFL-1.1",
+        "version": "2.1.5",
+        "sha256": "a2e642d350acb1c5e368f375db8a4ef5a2f4ff2b79056d8c3be8bd8a7e9fcb44",
+        "source": "bundled_repo_asset",
+        "requestedPointSize": 11.0,
+        "dpi": 200,
+        "pixelSize": 31,
+        "measuredSampleWidthPx": 167,
+        "measuredSampleHeightPx": 27
+      },
+      "relativePath": "pdfs/m99_scan_10_monospace.pdf",
+      "sha256": "0eda4639869c378b2b91564364b8bb99d12d265d90ba8ffbb50e9526c32f8885",
+      "expectedAmounts": [
+        "$63,365.09",
+        "$44,287.27",
+        "$11,348.68",
+        "$119,001.04"
+      ]
+    },
+    {
+      "docId": "m99_scan_11_serif",
+      "kind": "scanned_financial",
+      "fontRole": "serif",
+      "bodyFontMeta": {
+        "role": "serif",
+        "filename": "LiberationSerif-Regular.ttf",
+        "family": "Liberation Serif",
+        "styleClass": "serif",
+        "license": "SIL-OFL-1.1",
+        "version": "2.1.5",
+        "sha256": "1c9c77c2cd0f3c2d2aeef53ea50a4d5d3d684ac73a431d7c70d7864887d194a3",
+        "source": "bundled_repo_asset",
+        "requestedPointSize": 11.0,
+        "dpi": 200,
+        "pixelSize": 31,
+        "measuredSampleWidthPx": 124,
+        "measuredSampleHeightPx": 27
+      },
+      "relativePath": "pdfs/m99_scan_11_serif.pdf",
+      "sha256": "136ec448b87831d1437d8577f409dd51834ed85e7b4e3fd79575ffa32b63b3bc",
+      "expectedAmounts": [
+        "$41,445.89",
+        "$10,984.13",
+        "$9,750.45",
+        "$62,180.47"
+      ]
+    },
+    {
+      "docId": "m99_scan_12_condensed",
+      "kind": "scanned_financial",
+      "fontRole": "condensed",
+      "bodyFontMeta": {
+        "role": "condensed",
+        "filename": "LiberationSansNarrow-Regular.ttf",
+        "family": "Liberation Sans Narrow",
+        "styleClass": "condensed",
+        "license": "SIL-OFL-1.1",
+        "version": "2.1.5",
+        "sha256": "ab9719545aeb24156c462601f92bf4897130beaac59ad79bea7da264bce69b19",
+        "source": "bundled_repo_asset",
+        "requestedPointSize": 10.5,
+        "dpi": 200,
+        "pixelSize": 29,
+        "measuredSampleWidthPx": 106,
+        "measuredSampleHeightPx": 25
+      },
+      "relativePath": "pdfs/m99_scan_12_condensed.pdf",
+      "sha256": "937cbf79080cdc65e59cd8aad9b794ad943791ab8187d37549561bf33def987a",
+      "expectedAmounts": [
+        "$49,818.23",
+        "$43,743.12",
+        "$11,916.82",
+        "$105,478.17"
+      ]
+    },
+    {
+      "docId": "m99_scan_13_proportional",
+      "kind": "scanned_financial",
+      "fontRole": "proportional",
+      "bodyFontMeta": {
+        "role": "proportional",
+        "filename": "LiberationSans-Regular.ttf",
+        "family": "Liberation Sans",
+        "styleClass": "proportional",
+        "license": "SIL-OFL-1.1",
+        "version": "2.1.5",
+        "sha256": "f8ace1f892b2bd9dc1792ba7f097fa7588f84fed48321480e04de5390828221f",
+        "source": "bundled_repo_asset",
+        "requestedPointSize": 11.0,
+        "dpi": 200,
+        "pixelSize": 31,
+        "measuredSampleWidthPx": 138,
+        "measuredSampleHeightPx": 27
+      },
+      "relativePath": "pdfs/m99_scan_13_proportional.pdf",
+      "sha256": "0d0acb92c8ca869b66c1f4dfa915feddd6366748e06b6456d0d6a80a6cccbbd7",
+      "expectedAmounts": [
+        "$55,672.15",
+        "$27,242.06",
+        "$15,351.35",
+        "$98,265.56"
+      ]
+    },
+    {
+      "docId": "m99_scan_14_monospace",
+      "kind": "scanned_financial",
+      "fontRole": "monospace",
+      "bodyFontMeta": {
+        "role": "monospace",
+        "filename": "LiberationMono-Regular.ttf",
+        "family": "Liberation Mono",
+        "styleClass": "monospace",
+        "license": "SIL-OFL-1.1",
+        "version": "2.1.5",
+        "sha256": "a2e642d350acb1c5e368f375db8a4ef5a2f4ff2b79056d8c3be8bd8a7e9fcb44",
+        "source": "bundled_repo_asset",
+        "requestedPointSize": 11.0,
+        "dpi": 200,
+        "pixelSize": 31,
+        "measuredSampleWidthPx": 167,
+        "measuredSampleHeightPx": 27
+      },
+      "relativePath": "pdfs/m99_scan_14_monospace.pdf",
+      "sha256": "ef8cfa0eda39458aa6a94a79b2b6ae668ec323f118d22d6e6f68d55bb9c5ee57",
+      "expectedAmounts": [
+        "$9,335.31",
+        "$43,939.32",
+        "$10,350.23",
+        "$63,624.86"
+      ]
+    },
+    {
+      "docId": "m99_scan_15_serif",
+      "kind": "scanned_financial",
+      "fontRole": "serif",
+      "bodyFontMeta": {
+        "role": "serif",
+        "filename": "LiberationSerif-Regular.ttf",
+        "family": "Liberation Serif",
+        "styleClass": "serif",
+        "license": "SIL-OFL-1.1",
+        "version": "2.1.5",
+        "sha256": "1c9c77c2cd0f3c2d2aeef53ea50a4d5d3d684ac73a431d7c70d7864887d194a3",
+        "source": "bundled_repo_asset",
+        "requestedPointSize": 10.5,
+        "dpi": 200,
+        "pixelSize": 29,
+        "measuredSampleWidthPx": 116,
+        "measuredSampleHeightPx": 25
+      },
+      "relativePath": "pdfs/m99_scan_15_serif.pdf",
+      "sha256": "6bec3fc427de30643f4cd4121bbb356d7c7d14b60278a45f5d8aa64d3f2578e3",
+      "expectedAmounts": [
+        "$40,418.22",
+        "$14,564.10",
+        "$12,264.24",
+        "$67,246.56"
+      ]
+    },
+    {
+      "docId": "m99_scan_16_condensed",
+      "kind": "scanned_financial",
+      "fontRole": "condensed",
+      "bodyFontMeta": {
+        "role": "condensed",
+        "filename": "LiberationSansNarrow-Regular.ttf",
+        "family": "Liberation Sans Narrow",
+        "styleClass": "condensed",
+        "license": "SIL-OFL-1.1",
+        "version": "2.1.5",
+        "sha256": "ab9719545aeb24156c462601f92bf4897130beaac59ad79bea7da264bce69b19",
+        "source": "bundled_repo_asset",
+        "requestedPointSize": 11.0,
+        "dpi": 200,
+        "pixelSize": 31,
+        "measuredSampleWidthPx": 113,
+        "measuredSampleHeightPx": 27
+      },
+      "relativePath": "pdfs/m99_scan_16_condensed.pdf",
+      "sha256": "acd0decf31a3f2e7fa80397a2851db063147d61529f43978821b79a45a2acf16",
+      "expectedAmounts": [
+        "$30,729.75",
+        "$14,270.14",
+        "$6,196.98",
+        "$51,196.87"
+      ]
+    },
+    {
+      "docId": "m99_native_bal_01",
+      "kind": "native_balanced",
+      "relativePath": "pdfs/m99_native_bal_01.pdf",
+      "sha256": "383ce7376e3aa540e8ed2ee9128a2eeae8bbcc97d14bd1c0c8e86e2a380eedce",
+      "expectedRows": [
+        [
+          "Unseen Account 1-01",
+          "15229.85"
+        ],
+        [
+          "Unseen Account 1-02",
+          "22553.71"
+        ],
+        [
+          "Unseen Account 1-03",
+          "26041.94"
+        ],
+        [
+          "Unseen Account 1-04",
+          "25182.98"
+        ],
+        [
+          "Unseen Account 1-05",
+          "26309.48"
+        ],
+        [
+          "Unseen Account 1-06",
+          "29956.97"
+        ],
+        [
+          "Unseen Account 1-07",
+          "25989.83"
+        ],
+        [
+          "Unseen Account 1-08",
+          "17623.93"
+        ],
+        [
+          "Total Operating Balances",
+          "188888.69"
+        ]
+      ],
+      "expectDiscrepancy": false
+    },
+    {
+      "docId": "m99_native_bal_02",
+      "kind": "native_balanced",
+      "relativePath": "pdfs/m99_native_bal_02.pdf",
+      "sha256": "010f391c6d61879ea51d1f1f8bf82f6bfd3f17157c4a6c77142bd2a511338f04",
+      "expectedRows": [
+        [
+          "Unseen Account 2-01",
+          "17435.58"
+        ],
+        [
+          "Unseen Account 2-02",
+          "4974.63"
+        ],
+        [
+          "Unseen Account 2-03",
+          "11395.08"
+        ],
+        [
+          "Unseen Account 2-04",
+          "33409.67"
+        ],
+        [
+          "Unseen Account 2-05",
+          "1658.60"
+        ],
+        [
+          "Unseen Account 2-06",
+          "8489.12"
+        ],
+        [
+          "Unseen Account 2-07",
+          "30423.88"
+        ],
+        [
+          "Unseen Account 2-08",
+          "32600.56"
+        ],
+        [
+          "Total Operating Balances",
+          "140387.12"
+        ]
+      ],
+      "expectDiscrepancy": false
+    },
+    {
+      "docId": "m99_native_bal_03",
+      "kind": "native_balanced",
+      "relativePath": "pdfs/m99_native_bal_03.pdf",
+      "sha256": "9f641338eeb66c3330c1e848b475ec202c0f655bbb78cfc78e659c4c87c58463",
+      "expectedRows": [
+        [
+          "Unseen Account 3-01",
+          "24108.63"
+        ],
+        [
+          "Unseen Account 3-02",
+          "12093.69"
+        ],
+        [
+          "Unseen Account 3-03",
+          "9231.62"
+        ],
+        [
+          "Unseen Account 3-04",
+          "27196.24"
+        ],
+        [
+          "Unseen Account 3-05",
+          "10809.37"
+        ],
+        [
+          "Unseen Account 3-06",
+          "12607.40"
+        ],
+        [
+          "Unseen Account 3-07",
+          "26855.49"
+        ],
+        [
+          "Unseen Account 3-08",
+          "12590.24"
+        ],
+        [
+          "Total Operating Balances",
+          "135492.68"
+        ]
+      ],
+      "expectDiscrepancy": false
+    },
+    {
+      "docId": "m99_native_bal_04",
+      "kind": "native_balanced",
+      "relativePath": "pdfs/m99_native_bal_04.pdf",
+      "sha256": "759f0b6b387d5f994973a2147c3349a70540ad12d8a6d2b3718a4185cd5f1575",
+      "expectedRows": [
+        [
+          "Unseen Account 4-01",
+          "3730.10"
+        ],
+        [
+          "Unseen Account 4-02",
+          "29346.68"
+        ],
+        [
+          "Unseen Account 4-03",
+          "12214.09"
+        ],
+        [
+          "Unseen Account 4-04",
+          "29676.34"
+        ],
+        [
+          "Unseen Account 4-05",
+          "1970.22"
+        ],
+        [
+          "Unseen Account 4-06",
+          "11639.71"
+        ],
+        [
+          "Unseen Account 4-07",
+          "23429.27"
+        ],
+        [
+          "Unseen Account 4-08",
+          "11974.65"
+        ],
+        [
+          "Total Operating Balances",
+          "123981.06"
+        ]
+      ],
+      "expectDiscrepancy": false
+    },
+    {
+      "docId": "m99_native_oob_01",
+      "kind": "native_out_of_balance",
+      "relativePath": "pdfs/m99_native_oob_01.pdf",
+      "sha256": "e5e6c18a3988b910200f2824ffcd36356fa5f862e4630edd13897eaf4b159d37",
+      "expectedRows": [
+        [
+          "Schedule Line 1-01",
+          "8879.13"
+        ],
+        [
+          "Schedule Line 1-02",
+          "12190.78"
+        ],
+        [
+          "Schedule Line 1-03",
+          "13181.38"
+        ],
+        [
+          "Schedule Line 1-04",
+          "6166.48"
+        ],
+        [
+          "Schedule Line 1-05",
+          "3204.14"
+        ],
+        [
+          "Schedule Line 1-06",
+          "11522.46"
+        ],
+        [
+          "Total Schedule",
+          "55226.37"
+        ]
+      ],
+      "expectDiscrepancy": true,
+      "deliberateVariance": "82.00"
+    },
+    {
+      "docId": "m99_native_oob_02",
+      "kind": "native_out_of_balance",
+      "relativePath": "pdfs/m99_native_oob_02.pdf",
+      "sha256": "91b039291021ff94d19a5675005f5e4b61c65a12d67ebdeff4c5f2041029c8fe",
+      "expectedRows": [
+        [
+          "Schedule Line 2-01",
+          "22889.27"
+        ],
+        [
+          "Schedule Line 2-02",
+          "17202.25"
+        ],
+        [
+          "Schedule Line 2-03",
+          "7789.14"
+        ],
+        [
+          "Schedule Line 2-04",
+          "4724.76"
+        ],
+        [
+          "Schedule Line 2-05",
+          "3338.60"
+        ],
+        [
+          "Schedule Line 2-06",
+          "3214.38"
+        ],
+        [
+          "Total Schedule",
+          "59464.40"
+        ]
+      ],
+      "expectDiscrepancy": true,
+      "deliberateVariance": "306.00"
+    },
+    {
+      "docId": "m99_native_oob_03",
+      "kind": "native_out_of_balance",
+      "relativePath": "pdfs/m99_native_oob_03.pdf",
+      "sha256": "2ad404f0cad77feddfffcaabfb584d8c20c0d68f2d0e03538cd8338e414a0193",
+      "expectedRows": [
+        [
+          "Schedule Line 3-01",
+          "12051.93"
+        ],
+        [
+          "Schedule Line 3-02",
+          "14969.64"
+        ],
+        [
+          "Schedule Line 3-03",
+          "18458.58"
+        ],
+        [
+          "Schedule Line 3-04",
+          "5430.04"
+        ],
+        [
+          "Schedule Line 3-05",
+          "8082.47"
+        ],
+        [
+          "Schedule Line 3-06",
+          "23239.23"
+        ],
+        [
+          "Total Schedule",
+          "82658.89"
+        ]
+      ],
+      "expectDiscrepancy": true,
+      "deliberateVariance": "427.00"
+    },
+    {
+      "docId": "m99_native_oob_04",
+      "kind": "native_out_of_balance",
+      "relativePath": "pdfs/m99_native_oob_04.pdf",
+      "sha256": "35f062e7be3ee82fe9e54daf6b1368ddaf6d6d98ef38fc0cb7c0c591ae461b7c",
+      "expectedRows": [
+        [
+          "Schedule Line 4-01",
+          "13877.63"
+        ],
+        [
+          "Schedule Line 4-02",
+          "7398.97"
+        ],
+        [
+          "Schedule Line 4-03",
+          "4871.78"
+        ],
+        [
+          "Schedule Line 4-04",
+          "15791.95"
+        ],
+        [
+          "Schedule Line 4-05",
+          "8321.39"
+        ],
+        [
+          "Schedule Line 4-06",
+          "23480.07"
+        ],
+        [
+          "Total Schedule",
+          "73918.79"
+        ]
+      ],
+      "expectDiscrepancy": true,
+      "deliberateVariance": "177.00"
+    }
+  ]
+}

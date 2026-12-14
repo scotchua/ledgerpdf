@@ -56,6 +56,26 @@ async function run(win) {
   }
   const rotated = '!!document.querySelector(".thumb-badge")'
   const state = 'Array.from(document.querySelectorAll(".thumb"), t => [t.dataset.pageId, t.getAttribute("aria-setsize"), t.querySelector(".thumb-badge")?.textContent])'
+  // Find restores focus on the next frame. The virtual rail also changes its
+  // mounted range after a rotation, without changing any binder pages.
+  async function settleRail() {
+    let prior
+    let stable = 0
+    for (let i = 0; i < 100; i++) {
+      await evaluate('new Promise(resolve => requestAnimationFrame(() => resolve(true)))')
+      const current = JSON.stringify(await evaluate(state))
+      stable = current === prior ? stable + 1 : 0
+      if (stable >= 4) return
+      prior = current
+    }
+    throw new Error('Thumbnail rail did not settle')
+  }
+  // Desktop menu shortcuts require the visible rail. Small CI displays can
+  // clamp even a hidden 1440px window to the compact layout (<= 1100px).
+  const width = await evaluate('window.innerWidth')
+  if (width <= 1100) win.webContents.setZoomFactor(win.webContents.getZoomFactor() * width / 1440)
+  await until('document.querySelector(".thumb")?.getBoundingClientRect().width > 0')
+  await settleRail()
   await click('.thumb')
   invoke('Pages', 'Rotate Right')
   await until(rotated)
@@ -72,9 +92,12 @@ async function run(win) {
   await until('document.activeElement.value === "test[]"')
   await click('.binder-find-close')
   await until('!document.querySelector(".binder-find-panel")')
+  await settleRail()
   await click('.thumb')
+  await until('document.activeElement === document.querySelector(".thumb")')
   invoke('Edit', 'Undo')
   await until('!' + rotated)
+  await settleRail()
   console.log('PASS field undo and redo preserved binder history')
   for (const [trigger, panel, item] of [
     ['.shortcuts-trigger', '.shortcuts-dialog'],
@@ -83,10 +106,12 @@ async function run(win) {
     ['.pdf-tools-trigger', '.stamp-copy-dialog', '.stamp-copy-trigger'],
     ['.pdf-tools-trigger', '.table-export-dialog', '.table-export-trigger']
   ]) {
+    await settleRail()
     const before = await evaluate(state)
     await click(trigger)
     if (item) await click(item)
     await until('!!document.activeElement.closest(' + JSON.stringify(panel) + ')')
+    assert.equal(await evaluate(rotated), false, panel)
     invoke('Pages', 'Rotate Right')
     await evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))')
     assert.deepEqual(await evaluate(state), before, panel)

@@ -56,6 +56,20 @@ const api = {
   comparePages: (request: ComparePageRequest): Promise<ComparePageResult> => ipcRenderer.invoke('comparePages:read', request),
   compareRange: (request: CompareRangeRequest): Promise<CompareRangeResult> => ipcRenderer.invoke('comparePages:range', request),
 
+  /** Local Document Intelligence IPC surface (DI-001 / DI-002 / DI-018). */
+  docIntelListTools: (): Promise<{ ok: boolean; tools: string[] }> =>
+    ipcRenderer.invoke('documentIntelligence:listTools'),
+  docIntelChooseFile: (): Promise<{ path: string; name: string } | null> =>
+    ipcRenderer.invoke('documentIntelligence:chooseFile'),
+  docIntelChooseSave: (payload: { suggestedName?: string; format?: string; sourcePath?: string }): Promise<{ path: string; name: string; exists: boolean } | null> =>
+    ipcRenderer.invoke('documentIntelligence:chooseSave', payload),
+  docIntelRevealFile: (filePath: string): Promise<{ ok: boolean; path?: string; error?: string }> =>
+    ipcRenderer.invoke('documentIntelligence:revealFile', filePath),
+  docIntelInvoke: (tool: string, args: Record<string, unknown>): Promise<Record<string, unknown>> =>
+    ipcRenderer.invoke('documentIntelligence:invoke', { tool, args }),
+  docIntelRenderPage: (filePath: string, pageIndex: number): Promise<Record<string, unknown>> =>
+    ipcRenderer.invoke('documentIntelligence:renderPage', { path: filePath, pageIndex }),
+
   /** Open dialog; returns chosen paths (also authorizes them). PDFs or images. */
   openPdfs: (): Promise<string[]> => ipcRenderer.invoke('dialog:openPdfs'),
 

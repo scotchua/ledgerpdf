@@ -1,0 +1,128 @@
+{
+  "schemaVersion": "LedgerPDF-Production-Benchmarks-2.0",
+  "generatedAtUtc": "2026-12-13T06:58:25.623353+00:00",
+  "host": {
+    "platform": "linux",
+    "rssUnitSource": "KiB_converted_to_MiB",
+    "cpuCount": 2,
+    "pythonVersion": "3.12.16"
+  },
+  "benchmarks": [
+    {
+      "benchmark": "unique_100_pdfs",
+      "uniqueDocuments": 100,
+      "distinctSha256Count": 100,
+      "deduplicationEnabled": false,
+      "completed": 100,
+      "failed": 0,
+      "generationSeconds": 0.227,
+      "processingWallSeconds": 2.794,
+      "cpuSeconds": 3.09,
+      "cpuPercent": 110.6,
+      "uniqueDocsPerSecond": 35.79,
+      "peakRssMb": 271.83
+    },
+    {
+      "benchmark": "unique_500_pdfs",
+      "uniqueDocuments": 500,
+      "distinctSha256Count": 500,
+      "deduplicationEnabled": false,
+      "completed": 500,
+      "failed": 0,
+      "generationSeconds": 1.198,
+      "processingWallSeconds": 11.271,
+      "cpuSeconds": 12.78,
+      "cpuPercent": 113.4,
+      "uniqueDocsPerSecond": 44.36,
+      "peakRssMb": 278.45
+    },
+    {
+      "benchmark": "unique_1000_pdfs",
+      "uniqueDocuments": 1000,
+      "distinctSha256Count": 1000,
+      "deduplicationEnabled": false,
+      "completed": 1000,
+      "failed": 0,
+      "generationSeconds": 2.217,
+      "processingWallSeconds": 23.195,
+      "cpuSeconds": 26.19,
+      "cpuPercent": 112.9,
+      "uniqueDocsPerSecond": 43.11,
+      "peakRssMb": 281.76
+    },
+    {
+      "benchmark": "single_1000_page_pdf",
+      "pageCount": 1000,
+      "fileSha256": "bcf6d0ae62e02aa1",
+      "generationSeconds": 0.777,
+      "processingWallSeconds": 15.818,
+      "cpuSeconds": 15.03,
+      "pagesPerSecond": 63.22,
+      "peakRssMb": 602.47
+    },
+    {
+      "benchmark": "mixed_10000_page_batch",
+      "uniqueDocuments": 20,
+      "distinctSha256Count": 20,
+      "totalPagesAnalyzed": 10000,
+      "generationSeconds": 7.993,
+      "processingWallSeconds": 161.066,
+      "cpuSeconds": 156.51,
+      "pagesPerSecond": 62.09,
+      "peakRssMb": 889.4
+    },
+    {
+      "benchmark": "scanned_only_10_unique_ocr",
+      "uniqueDocuments": 10,
+      "engine": "tesseract",
+      "wordsExtracted": 120,
+      "processingWallSeconds": 16.406,
+      "docsPerSecond": 0.61,
+      "peakRssMb": 889.4
+    },
+    {
+      "benchmark": "large_excel_6000_rows_streaming",
+      "rows": 6000,
+      "cells": 30005,
+      "numericCells": 24000,
+      "outputSizeKb": 169.86,
+      "processingWallSeconds": 1.391,
+      "rowsPerSecond": 4312.8,
+      "peakRssMb": 889.4
+    },
+    {
+      "benchmark": "cancellation_latency_1000_page_pdf",
+      "cancelledCleanly": true,
+      "cancellationLatencyMs": 706.98
+    },
+    {
+      "benchmark": "deduplication_cache_hit_1000_identical_refs_SEPARATE",
+      "note": "Explicitly separated SHA-256 deduplication benchmark (1 unique PDF + 999 cache hits); NOT unique-PDF throughput.",
+      "completed": 1,
+      "deduplicated": 999,
+      "processingWallSeconds": 1.496,
+      "peakRssMb": 889.62
+    },
+    {
+      "benchmark": "separated_pipeline_phases_25_unique_docs",
+      "uniqueDocuments": 25,
+      "phasesSeconds": {
+        "analysisOnly": 0.562,
+        "layoutOnly": 0.003,
+        "tableExtractionOnly": 0.596,
+        "financialValidationOnly": 0.594,
+        "excelExportOnly": 1.105,
+        "endToEndSum": 2.861
+      },
+      "endToEndDocsPerSecond": 8.74,
+      "peakRssMb": 889.62
+    },
+    {
+      "benchmark": "concurrent_multi_job_16_tasks_4_workers",
+      "tasksCompleted": 16,
+      "processingWallSeconds": 0.826,
+      "tasksPerSecond": 19.38,
+      "peakRssMb": 889.62
+    }
+  ]
+}
