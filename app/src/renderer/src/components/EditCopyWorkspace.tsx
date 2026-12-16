@@ -1,8 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { boundedWordOccurrence, isFinalDigitReplacement, isOriginalWordReplacement } from '../../../shared/edit-copy'
-import type { EditCopyEdit, EditCopyPreview, EditCopyTargets, ImageCopyEdit,
-  ImageCopyPreview, ImageCopyReplacement, ImageCopyTargets } from '../../../shared/edit-copy'
+import { IMAGE_MOVE_AFTER, IMAGE_MOVE_BEFORE, IMAGE_MOVE_MAX_PT, imageMoveProblem, isFinalDigitReplacement,
+  boundedWordOccurrence, isOriginalWordReplacement, movedRectMatches, parseImageMoveDistance } from '../../../shared/edit-copy'
+import type { EditCopyEdit, EditCopyPreview, EditCopyTargets, ImageCopyEdit, ImageCopyMoveEdit,
+  ImageCopyPreview, ImageCopyReplaceEdit, ImageCopyReplacement, ImageCopyTargets } from '../../../shared/edit-copy'
 import { chooseOriginalOutcome, type BinderPageOriginal, type ReboundPageChoice } from '../edit-copy-original'
 import { targetAtPoint } from '../edit-copy-hit'
 
@@ -64,6 +65,29 @@ function MarkedRun({ target }: { target: Target }): React.JSX.Element {
   return <>{target.text.slice(0, target.wordStart)}<mark>{word.word}</mark>{target.text.slice(target.wordEnd)}</>
 }
 
+function points(value: number): string {
+  return `${Math.abs(value).toLocaleString(undefined, { maximumFractionDigits: 2 })} ${Math.abs(value) === 1 ? 'point' : 'points'}`
+}
+
+/** Plain words for a move, for example "36 points right and 12 points up". */
+function moveSummary(dxPt: number, dyPt: number): string {
+  const parts = [
+    dxPt ? `${points(dxPt)} ${dxPt > 0 ? 'right' : 'left'}` : '',
+    dyPt ? `${points(dyPt)} ${dyPt > 0 ? 'down' : 'up'}` : ''
+  ].filter(Boolean)
+  return parts.join(' and ') || 'no distance'
+}
+
+/** The typed distances as a move request, or the reason they cannot be previewed yet. */
+function moveDistances(dxText: string, dyText: string): { dxPt: number; dyPt: number } | { problem: string } {
+  const dxPt = parseImageMoveDistance(dxText)
+  const dyPt = parseImageMoveDistance(dyText)
+  if (dxPt === null) return { problem: 'Enter the horizontal move as a number of points, for example 36 or -12.5.' }
+  if (dyPt === null) return { problem: 'Enter the vertical move as a number of points, for example 36 or -12.5.' }
+  const problem = imageMoveProblem(dxPt, dyPt)
+  return problem ? { problem } : { dxPt, dyPt }
+}
+
 function targetLabel(target: Target): string {
   return `${target.text}, ${position(target.rect)}${target.row && target.row !== target.text ? `, ${target.row}` : ''}` +
     (target.fontStrategy === 'substitute-vera' ? `, optional ${target.replacementFont} substitution` : '') +
@@ -85,6 +109,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
   const chooseOriginalButton = useRef<HTMLButtonElement>(null)
   const replacementInput = useRef<HTMLInputElement>(null)
   const replacementButton = useRef<HTMLButtonElement>(null)
+  const moveXInput = useRef<HTMLInputElement>(null)
   const pageImage = useRef<HTMLImageElement>(null)
   const restoreButton = useRef<HTMLButtonElement>(null)
   const doneButton = useRef<HTMLButtonElement>(null)
@@ -110,6 +135,9 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
   const [replacement, setReplacement] = useState('')
   const [textAction, setTextAction] = useState<'replace' | 'remove'>('replace')
   const [replacementImage, setReplacementImage] = useState<ImageCopyReplacement | null>(null)
+  const [imageAction, setImageAction] = useState<'replace' | 'move'>('replace')
+  const [moveX, setMoveX] = useState('')
+  const [moveY, setMoveY] = useState('')
   const [preview, setPreview] = useState<EditCopyPreview | null>(null)
   const [imagePreview, setImagePreview] = useState<ImageCopyPreview | null>(null)
   const [loading, setLoading] = useState(false)
@@ -124,7 +152,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
   const [returnPicker, setReturnPicker] = useState<HTMLButtonElement | null>(null)
   const [error, setError] = useState('')
   const [saved, setSaved] = useState<({ output: string; outputSha256: string } & (
-    { kind: 'edit' | 'image'; pageIndex: number; continueId?: string } |
+    { kind: 'edit' | 'image' | 'move'; pageIndex: number; continueId?: string } |
     { kind: 'restore'; continueId?: never }
   )) | null>(null)
   const resumeFocus = useRef<string | null>(null)
@@ -250,6 +278,13 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     setNearbyIds([])
   }
 
+  /** A new image use, page, mode or PDF starts again from replacement with no distances. */
+  const resetImageAction = (): void => {
+    setImageAction('replace')
+    setMoveX('')
+    setMoveY('')
+  }
+
   const close = (): void => {
     if (saving || restoring || continuing || saveInFlight.current) return
     ++generation.current
@@ -276,6 +311,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     setImageTargetId(null)
     setReplacement('')
     setReplacementImage(null)
+    resetImageAction()
     setPreview(null)
     setImagePreview(null)
     setPreviewing(false)
@@ -379,6 +415,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     setImageTargetId(null)
     setReplacement('')
     setReplacementImage(null)
+    resetImageAction()
     setRestoreConfirm(false)
     setPageIndex(next)
     setPageDraft(String(next + 1))
@@ -410,8 +447,20 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     invalidate()
     setImageTargetId(target.id)
     setReplacementImage(null)
+    resetImageAction()
     setRestoreConfirm(false)
     requestAnimationFrame(() => replacementButton.current?.focus())
+  }
+
+  /** Replace and Move never share a request. Switching drops the other action's choice. */
+  const chooseImageAction = (next: 'replace' | 'move'): void => {
+    if (working || next === imageAction) return
+    invalidate()
+    setReplacementImage(null)
+    setMoveX('')
+    setMoveY('')
+    setImageAction(next)
+    requestAnimationFrame(() => (next === 'move' ? moveXInput.current : replacementButton.current)?.focus())
   }
 
   const switchMode = (next: 'text' | 'image'): void => {
@@ -422,6 +471,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     setImageTargetId(null)
     setReplacement('')
     setReplacementImage(null)
+    resetImageAction()
     setMode(next)
     setShowSubstitution(false)
   }
@@ -457,6 +507,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
       setImageTargetId(null)
       setReplacement('')
       setReplacementImage(null)
+      resetImageAction()
       setNearbyIds(choice.nearby.map((item) => item.id))
       requestAnimationFrame(() => {
         const first = [...(dialog.current?.querySelectorAll<HTMLButtonElement>(
@@ -514,13 +565,23 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
       ...(textAction === 'remove' ? { operation: 'remove' as const } : { replacement }),
       ...(substitute ? { fontStrategy: 'substitute-vera' as const } : {}) }
     : null
-  const imageEdit: ImageCopyEdit | null = source && validImageTargets && selectedImage && replacementImage
+  const moving = imageAction === 'move'
+  const typedMove = moving && (moveX.trim() || moveY.trim()) ? moveDistances(moveX, moveY) : null
+  const moveProblem = typedMove && 'problem' in typedMove ? typedMove.problem : ''
+  const replaceEdit: ImageCopyReplaceEdit | null = !moving && source && validImageTargets && selectedImage && replacementImage
     ? { pageIndex, targetId: selectedImage.id, expectedSha256: validImageTargets.sha256,
       replacementId: replacementImage.replacementId, expectedReplacementSha256: replacementImage.sha256 }
     : null
+  // A move never carries a replacement PNG; main refuses any request that mixes the two.
+  const moveEdit: ImageCopyMoveEdit | null = moving && source && validImageTargets && selectedImage &&
+    typedMove && !('problem' in typedMove)
+    ? { pageIndex, targetId: selectedImage.id, expectedSha256: validImageTargets.sha256,
+      operation: 'move', dxPt: typedMove.dxPt, dyPt: typedMove.dyPt }
+    : null
+  const imageEdit: ImageCopyEdit | null = moveEdit ?? replaceEdit
 
   const choosePng = (): Promise<void> => pick(replacementButton.current, async () => {
-    if (!source || !selectedImage) return null
+    if (!source || !selectedImage || moving) return null
     const chosen = await window.wpt.imageCopyChoose(source.sourceId, imagePreview?.previewId)
     return chosen ? () => setReplacementImage(chosen) : null
   }, errorText, true)
@@ -568,7 +629,15 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
       const result = await window.wpt.imageCopyPreview(source.sourceId, request)
       if (run !== generation.current) return
       if (result.sha256 !== request.expectedSha256 || result.pageIndex !== request.pageIndex ||
-          result.targetId !== request.targetId || result.replacementSha256 !== request.expectedReplacementSha256) {
+          result.targetId !== request.targetId) {
+        throw new Error('The image preview no longer matches this selection. Preview it again.')
+      }
+      if (request.operation === 'move'
+        ? result.operation !== 'move' || result.dxPt !== request.dxPt || result.dyPt !== request.dyPt ||
+          result.before !== IMAGE_MOVE_BEFORE || result.after !== IMAGE_MOVE_AFTER || 'replacementSha256' in result ||
+          !movedRectMatches(result.rect, result.movedRect, request.dxPt, request.dyPt) ||
+          !result.beforeImage || !result.afterImage
+        : result.operation !== undefined || result.replacementSha256 !== request.expectedReplacementSha256) {
         throw new Error('The image preview no longer matches this selection. Preview it again.')
       }
       setImagePreview(result)
@@ -608,7 +677,8 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     setError('')
     try {
       const result = await window.wpt.imageCopySave(source.sourceId, request, imagePreview.previewId)
-      if (run === generation.current && result) setSaved({ ...result, kind: 'image', pageIndex: request.pageIndex })
+      if (run === generation.current && result)
+        setSaved({ ...result, kind: request.operation === 'move' ? 'move' : 'image', pageIndex: request.pageIndex })
     } catch (reason) {
       if (run === generation.current) setError(errorText(reason))
     } finally {
@@ -661,7 +731,8 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
       {saved ? <>
         <div className="edit-copy-saved" role="status">
           <h3>{saved.kind === 'restore' ? 'Original restored as a new copy' :
-            saved.kind === 'image' ? 'Image edited copy saved' : 'Edited copy saved'}</h3>
+            saved.kind === 'image' ? 'Image edited copy saved' :
+            saved.kind === 'move' ? 'Moved image copy saved' : 'Edited copy saved'}</h3>
           <p>{saved.output}</p>
           {saved.continueId && <p>Continue on page {saved.pageIndex + 1} of this saved copy. Your next edit saves to a new file.</p>}
           {continuing && <p>Opening the saved copy…</p>}
@@ -872,15 +943,42 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
                 </button>}
                 {selectedImage && <div className="edit-copy-editor">
                   <p>Selected image use {(validImageTargets.targets.findIndex((item) => item.id === selectedImage.id)) + 1} · {position(selectedImage.rect)}</p>
-                  <div className="edit-copy-image-replacement">
+                  <div className="edit-copy-actions" role="group" aria-label="Image edit">
+                    <button type="button" aria-pressed={!moving} disabled={working || previewing}
+                      onClick={() => chooseImageAction('replace')}>Replace image</button>
+                    <button type="button" aria-pressed={moving} disabled={working || previewing}
+                      onClick={() => chooseImageAction('move')}>Move image</button>
+                  </div>
+                  {moving ? <fieldset className="edit-copy-image-move" aria-describedby="edit-copy-move-note">
+                    <legend>Move distance in points</legend>
+                    <p id="edit-copy-move-note">72 points is 1 inch. The image’s pixels are not changed. Up to {IMAGE_MOVE_MAX_PT} points
+                      each way, with at most two decimals. The new position must be blank page area, and the move must not
+                      hide or reveal anything else. Unsupported pages or images are refused with the reason.</p>
+                    <label htmlFor="edit-copy-move-x">Horizontal (points)</label>
+                    <input ref={moveXInput} id="edit-copy-move-x" type="text" inputMode="decimal" value={moveX}
+                      placeholder="0" disabled={working} aria-describedby="edit-copy-move-x-hint"
+                      aria-invalid={moveProblem.includes('horizontal') || undefined}
+                      onChange={(event) => { invalidate(); setMoveX(event.target.value) }} />
+                    <small id="edit-copy-move-x-hint">Positive moves right. Negative moves left.</small>
+                    <label htmlFor="edit-copy-move-y">Vertical (points)</label>
+                    <input id="edit-copy-move-y" type="text" inputMode="decimal" value={moveY}
+                      placeholder="0" disabled={working} aria-describedby="edit-copy-move-y-hint"
+                      aria-invalid={moveProblem.includes('vertical') || undefined}
+                      onChange={(event) => { invalidate(); setMoveY(event.target.value) }} />
+                    <small id="edit-copy-move-y-hint">Positive moves down. Negative moves up.</small>
+                    <p className="edit-copy-move-status" role="status" aria-live="polite">
+                      {moveProblem || (moveEdit ? `Moves the image ${moveSummary(moveEdit.dxPt, moveEdit.dyPt)}.`
+                        : 'Enter a horizontal or vertical distance.')}</p>
+                  </fieldset> : <div className="edit-copy-image-replacement">
                     <button ref={replacementButton} type="button" onClick={() => void choosePng()} disabled={working || previewing}>
                       {replacementImage ? 'Choose another PNG…' : 'Choose replacement PNG…'}</button>
                     <span>{replacementImage?.name ?? 'No replacement PNG selected.'}</span>
-                  </div>
+                  </div>}
                   <div className="edit-copy-actions">
-                    <button type="button" onClick={() => { invalidate(); setImageTargetId(null); setReplacementImage(null) }} disabled={working}>Back to image uses</button>
+                    <button type="button" onClick={() => { invalidate(); setImageTargetId(null); setReplacementImage(null); resetImageAction() }}
+                      disabled={working}>Back to image uses</button>
                     <button type="button" onClick={() => void makeImagePreview()} disabled={!imageEdit || working || previewing}>
-                      {previewing ? 'Previewing…' : 'Preview image replacement'}</button>
+                      {previewing ? 'Previewing…' : moving ? 'Preview image move' : 'Preview image replacement'}</button>
                   </div>
                 </div>}
               </>}
@@ -906,7 +1004,27 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
               <button type="button" className="edit-copy-primary" onClick={() => void save()} disabled={working}>Save edited copy…</button>
             </div>
           </section>}
-          {imagePreview && imageEdit && <section ref={previewSection} className="edit-copy-preview" aria-label="Image edit preview" tabIndex={-1}>
+          {imagePreview?.operation === 'move' && moveEdit && <section ref={previewSection} className="edit-copy-preview"
+            aria-label="Image move preview" tabIndex={-1}>
+            <h3>Preview image move before saving</h3>
+            <p>Page {pageIndex + 1} · Image use {(validImageTargets?.targets.findIndex((item) => item.id === imageTargetId) ?? -1) + 1} ·
+              {' '}Moves {moveSummary(imagePreview.dxPt, imagePreview.dyPt)}</p>
+            <div className="edit-copy-values"><p><strong>Before</strong> <span>{imagePreview.before}, {position(imagePreview.rect)}</span></p>
+              <p><strong>After</strong> <span>{imagePreview.after}, {position(imagePreview.movedRect)}</span></p></div>
+            <p>The image’s pixels are unchanged. Compare both full pages before saving.</p>
+            {imagePreview.affectedLinks > 0 && <p className="edit-copy-links">{imagePreview.affectedLinks} saved tape source link{imagePreview.affectedLinks === 1 ? '' : 's'} on this page will need review in the edited copy.</p>}
+            <div className="edit-copy-preview-images">
+              {imagePreview.beforeImage && <figure><img src={imageUrl(imagePreview.beforeImage)} alt={`Full page ${pageIndex + 1} before the image move`} /><figcaption>Before</figcaption></figure>}
+              {imagePreview.afterImage && <figure><img src={imageUrl(imagePreview.afterImage)}
+                alt={`Full page ${pageIndex + 1} after moving the image ${moveSummary(imagePreview.dxPt, imagePreview.dyPt)}`} /><figcaption>After</figcaption></figure>}
+            </div>
+            <div className="edit-copy-actions">
+              <button type="button" onClick={() => { invalidate(); requestAnimationFrame(() => moveXInput.current?.focus()) }}
+                disabled={working}>Back to move distances</button>
+              <button type="button" className="edit-copy-primary" onClick={() => void saveImage()} disabled={working}>Save moved image as a new PDF…</button>
+            </div>
+          </section>}
+          {imagePreview && imagePreview.operation !== 'move' && replaceEdit && <section ref={previewSection} className="edit-copy-preview" aria-label="Image edit preview" tabIndex={-1}>
             <h3>Preview image replacement before saving</h3>
             <p>Page {pageIndex + 1} · Image use {(validImageTargets?.targets.findIndex((item) => item.id === imageTargetId) ?? -1) + 1} · {selectedImage ? position(selectedImage.rect) : ''}</p>
             <div className="edit-copy-values"><p><strong>Before</strong> <span>{imagePreview.before}</span></p>

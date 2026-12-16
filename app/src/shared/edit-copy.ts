@@ -453,24 +453,119 @@ export interface ImageCopyReplacement {
   sha256: string
 }
 
-export interface ImageCopyEdit {
+/** Replace one image use with a chosen PNG. Carries no operation and no move distances. */
+export interface ImageCopyReplaceEdit {
   expectedSha256: string
   pageIndex: number
   targetId: string
   replacementId: string
   expectedReplacementSha256: string
+  operation?: never
+  dxPt?: never
+  dyPt?: never
 }
 
-export interface ImageCopyPreview {
+/**
+ * Move one image use without changing its pixels. Distances are displayed page points,
+ * positive right and down. It never names a replacement PNG, path or attribution.
+ */
+export interface ImageCopyMoveEdit {
+  expectedSha256: string
+  pageIndex: number
+  targetId: string
+  operation: 'move'
+  dxPt: number
+  dyPt: number
+  replacementId?: never
+  expectedReplacementSha256?: never
+}
+
+export type ImageCopyEdit = ImageCopyReplaceEdit | ImageCopyMoveEdit
+
+interface ImageCopyPreviewBase {
   sha256: string
   pageIndex: number
   targetId: string
+  /** The image use's current position. */
   rect: ImageCopyTarget['rect']
   before: string
   after: string
   previewId: string
   affectedLinks: number
-  replacementSha256: string
   beforeImage?: string
   afterImage?: string
+}
+
+export interface ImageCopyReplacePreview extends ImageCopyPreviewBase {
+  operation?: never
+  replacementSha256: string
+}
+
+/** `beforeImage` and `afterImage` are full-page renders when requested. */
+export interface ImageCopyMovePreview extends ImageCopyPreviewBase {
+  operation: 'move'
+  dxPt: number
+  dyPt: number
+  /** The destination, normalized like `rect`. */
+  movedRect: ImageCopyTarget['rect']
+  replacementSha256?: never
+}
+
+export type ImageCopyPreview = ImageCopyReplacePreview | ImageCopyMovePreview
+
+export const IMAGE_MOVE_MAX_PT = 1440
+export const IMAGE_MOVE_BEFORE = 'page image'
+export const IMAGE_MOVE_AFTER = 'moved image'
+
+/**
+ * Read one typed move distance in points. Blank means no move on that axis. Returns null for
+ * anything that is not a plain decimal number; limits are checked by `imageMoveProblem`.
+ */
+export function parseImageMoveDistance(text: string): number | null {
+  const value = text.trim().replace(/^−/, '-')
+  if (!value) return 0
+  if (value.length > 16 || !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(value)) return null
+  const number = Number(value)
+  return Number.isFinite(number) ? number + 0 : null
+}
+
+/** Why a requested move cannot be previewed, or null when both distances are acceptable. */
+export function imageMoveProblem(dxPt: unknown, dyPt: unknown): string | null {
+  const axes = [[dxPt, 'horizontal', 'left or right'], [dyPt, 'vertical', 'up or down']] as const
+  for (const [value, axis, ways] of axes) {
+    if (typeof value !== 'number' || !Number.isFinite(value))
+      return `Enter the ${axis} move as a number of points.`
+    if (Math.abs(value) > IMAGE_MOVE_MAX_PT)
+      return `Move the image at most ${IMAGE_MOVE_MAX_PT} points (20 inches) ${ways}.`
+    if (Number(value.toFixed(2)) !== value)
+      return `Use at most two decimal places for the ${axis} move.`
+  }
+  if (dxPt === 0 && dyPt === 0) return 'Enter a horizontal or vertical move other than zero.'
+  return null
+}
+
+/** A normalized displayed-page rectangle fully on the page. */
+export function isPageRect(value: unknown): value is ImageCopyTarget['rect'] {
+  if (!Array.isArray(value) || value.length !== 4 ||
+      !value.every(item => typeof item === 'number' && Number.isFinite(item))) return false
+  const [left, top, right, bottom] = value as number[]
+  return left >= 0 && left < right && right <= 1 && top >= 0 && top < bottom && bottom <= 1
+}
+
+/**
+ * True when `movedRect` is `rect` shifted in the requested directions, same size, still on
+ * the page. Page size stays with the engine, so this checks shape and direction only.
+ */
+export function movedRectMatches(rect: unknown, movedRect: unknown, dxPt: number, dyPt: number): boolean {
+  if (!isPageRect(rect) || !isPageRect(movedRect)) return false
+  const tolerance = 1e-4
+  const shifted = (distance: number, delta: number): boolean => distance === 0
+    ? Math.abs(delta) <= tolerance
+    : Math.abs(delta) <= tolerance || Math.sign(delta) === Math.sign(distance)
+  const changed = Math.abs(movedRect[0] - rect[0]) > tolerance || Math.abs(movedRect[1] - rect[1]) > tolerance
+  return Math.abs((movedRect[2] - movedRect[0]) - (rect[2] - rect[0])) <= tolerance &&
+    Math.abs((movedRect[3] - movedRect[1]) - (rect[3] - rect[1])) <= tolerance &&
+    shifted(dxPt, movedRect[0] - rect[0]) && shifted(dyPt, movedRect[1] - rect[1]) &&
+    // A PDF page may be up to 14,400 points wide, so a move under 2 points can round away.
+    (changed || (Math.abs(dxPt) < 2 && Math.abs(dyPt) < 2))
 }
