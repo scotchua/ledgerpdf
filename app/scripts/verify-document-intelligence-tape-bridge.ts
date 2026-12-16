@@ -53,7 +53,7 @@ import {
   toPublicTableConfig,
   undoTableEdit,
   type TableEditorState
-} from '../src/renderer/src/components/DocumentIntelligence/InteractiveTableCorrector'
+} from '../src/renderer/src/components/DocumentIntelligence/table-editor-model'
 
 let failures = 0
 let passed = 0
