@@ -10,19 +10,30 @@
  *   correcting column accounting periods, and picking OCR alternative candidates
  * - Full multi-step Undo / Redo stack
  * - Saving and reopening table correction configurations
+ *
+ * Every reducer also keeps `sourceAlignment` (the extracted cell each current
+ * cell came from) in step with the matrix, so a native tape transfer can carry
+ * printed sources only for cells that are unambiguously the extracted ones.
+ * Splits and merges clear the origins they touch; bounds and divider moves mark
+ * the geometry as edited. The alignment is internal and never leaves the editor
+ * in saved or exported configs.
  */
 
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type { MergedCellSpan, TableCorrectionConfig } from '../../../../shared/document-intelligence/types';
+import { cloneAlignment, identityAlignment, type CellOrigin, type TableSourceAlignment } from './table-transfer';
+
+/** A table config plus the editor's internal per-cell origin tracking. */
+export type TrackedTableConfig = TableCorrectionConfig & { sourceAlignment?: TableSourceAlignment };
 
 export interface TableEditorState {
-  config: TableCorrectionConfig;
-  undoStack: TableCorrectionConfig[];
-  redoStack: TableCorrectionConfig[];
+  config: TrackedTableConfig;
+  undoStack: TrackedTableConfig[];
+  redoStack: TrackedTableConfig[];
 }
 
-function cloneConfig(cfg: TableCorrectionConfig): TableCorrectionConfig {
-  return {
+function cloneConfig(cfg: TrackedTableConfig): TrackedTableConfig {
+  const next: TrackedTableConfig = {
     ...cfg,
     bbox: [...cfg.bbox] as [number, number, number, number],
     colBoundaries: [...cfg.colBoundaries],
@@ -34,6 +45,36 @@ function cloneConfig(cfg: TableCorrectionConfig): TableCorrectionConfig {
       ? Object.fromEntries(Object.entries(cfg.ocrCandidates).map(([k, v]) => [k, [...v]]))
       : undefined,
   };
+  if (cfg.sourceAlignment) next.sourceAlignment = cloneAlignment(cfg.sourceAlignment);
+  else delete next.sourceAlignment;
+  return next;
+}
+
+/** The config as saved, exported or handed to the engine: no internal origin tracking. */
+export function toPublicTableConfig(cfg: TrackedTableConfig): TableCorrectionConfig {
+  const copy = cloneConfig(cfg);
+  delete copy.sourceAlignment;
+  return copy;
+}
+
+/**
+ * Apply an origin update only while the tracking still matches the matrix.
+ * Tracking that has drifted out of shape is dropped, so no cell is aligned.
+ */
+function trackOrigins(d: TrackedTableConfig, update: (origins: Array<Array<CellOrigin | null>>) => void): void {
+  const alignment = d.sourceAlignment;
+  if (!alignment) return;
+  const matches = alignment.origins.length === d.matrix.length &&
+    alignment.origins.every((row, r) => row.length === d.matrix[r].length);
+  if (!matches) {
+    delete d.sourceAlignment;
+    return;
+  }
+  update(alignment.origins);
+}
+
+function markGeometryEdited(d: TrackedTableConfig): void {
+  if (d.sourceAlignment) d.sourceAlignment.geometryEdited = true;
 }
 
 export function createInitialTableEditorState(
@@ -57,10 +98,11 @@ export function createInitialTableEditorState(
     matrix: matrix.map((r) => [...r]),
     ocrCandidates: opts?.ocrCandidates,
   };
-  return { config, undoStack: [], redoStack: [] };
+  const tracked: TrackedTableConfig = { ...config, sourceAlignment: identityAlignment(matrix) };
+  return { config: tracked, undoStack: [], redoStack: [] };
 }
 
-function pushEdit(state: TableEditorState, mutator: (draft: TableCorrectionConfig) => void): TableEditorState {
+function pushEdit(state: TableEditorState, mutator: (draft: TrackedTableConfig) => void): TableEditorState {
   const next = cloneConfig(state.config);
   mutator(next);
   return {
@@ -74,12 +116,14 @@ export function adjustTableBbox(state: TableEditorState, bbox: [number, number, 
   const [x0, y0, x1, y1] = bbox;
   if (x1 <= x0 || y1 <= y0) return state;
   return pushEdit(state, (d) => {
-    d.bbox = [
+    const next: [number, number, number, number] = [
       Math.max(0, Math.min(1, Number(x0.toFixed(4)))),
       Math.max(0, Math.min(1, Number(y0.toFixed(4)))),
       Math.max(0, Math.min(1, Number(x1.toFixed(4)))),
       Math.max(0, Math.min(1, Number(y1.toFixed(4)))),
     ];
+    if (next.some((v, i) => v !== d.bbox[i])) markGeometryEdited(d);
+    d.bbox = next;
   });
 }
 
@@ -90,6 +134,14 @@ export function addColumnBoundary(state: TableEditorState, xPos: number): TableE
     const nextCols = [...d.colBoundaries, clamped].sort((a, b) => a - b);
     const insertIdx = Math.max(0, nextCols.indexOf(clamped) - 1);
     d.colBoundaries = nextCols;
+    // The split column and the new one have no single printed origin.
+    trackOrigins(d, (origins) => {
+      origins.forEach((row) => {
+        const at = Math.min(insertIdx + 1, row.length);
+        row.splice(at, 0, null);
+        if (at - 1 >= 0) row[at - 1] = null;
+      });
+    });
     d.matrix = d.matrix.map((row) => {
       const copy = [...row];
       copy.splice(Math.min(insertIdx + 1, copy.length), 0, '');
@@ -103,6 +155,15 @@ export function removeColumnBoundary(state: TableEditorState, boundaryIdx: numbe
   return pushEdit(state, (d) => {
     d.colBoundaries.splice(boundaryIdx, 1);
     const leftCol = boundaryIdx - 1;
+    // Two columns joined into one: the joined cells have no single printed origin.
+    trackOrigins(d, (origins) => {
+      origins.forEach((row) => {
+        if (leftCol + 1 < row.length) {
+          row[leftCol] = null;
+          row.splice(leftCol + 1, 1);
+        }
+      });
+    });
     d.matrix = d.matrix.map((row) => {
       const copy = [...row];
       if (leftCol + 1 < copy.length) {
@@ -120,6 +181,7 @@ export function moveColumnBoundary(state: TableEditorState, boundaryIdx: number,
   const maxX = boundaryIdx < state.config.colBoundaries.length - 1 ? state.config.colBoundaries[boundaryIdx + 1] - 0.01 : 1.0;
   const clamped = Math.max(minX, Math.min(maxX, Number(newX.toFixed(4))));
   return pushEdit(state, (d) => {
+    if (d.colBoundaries[boundaryIdx] !== clamped) markGeometryEdited(d);
     d.colBoundaries[boundaryIdx] = clamped;
     d.bbox = [d.colBoundaries[0], d.bbox[1], d.colBoundaries[d.colBoundaries.length - 1], d.bbox[3]];
   });
@@ -133,7 +195,13 @@ export function addRowBoundary(state: TableEditorState, yPos: number): TableEdit
     const insertIdx = Math.max(0, nextRows.indexOf(clamped) - 1);
     d.rowBoundaries = nextRows;
     const colCount = d.matrix[0]?.length ?? 1;
-    d.matrix.splice(Math.min(insertIdx + 1, d.matrix.length), 0, Array(colCount).fill(''));
+    const at = Math.min(insertIdx + 1, d.matrix.length);
+    // The split row and the new one have no single printed origin.
+    trackOrigins(d, (origins) => {
+      if (at - 1 >= 0 && origins[at - 1]) origins[at - 1] = origins[at - 1].map(() => null);
+      origins.splice(at, 0, Array<CellOrigin | null>(colCount).fill(null));
+    });
+    d.matrix.splice(at, 0, Array(colCount).fill(''));
   });
 }
 
@@ -143,6 +211,11 @@ export function removeRowBoundary(state: TableEditorState, boundaryIdx: number):
     d.rowBoundaries.splice(boundaryIdx, 1);
     const topRow = boundaryIdx - 1;
     if (topRow + 1 < d.matrix.length) {
+      // Two rows joined into one: the joined cells have no single printed origin.
+      trackOrigins(d, (origins) => {
+        origins[topRow] = origins[topRow].map(() => null);
+        origins.splice(topRow + 1, 1);
+      });
       d.matrix[topRow] = d.matrix[topRow].map((val, c) => [val, d.matrix[topRow + 1][c] || ''].filter(Boolean).join(' ').trim());
       d.matrix.splice(topRow + 1, 1);
     }
@@ -152,6 +225,15 @@ export function removeRowBoundary(state: TableEditorState, boundaryIdx: number):
 export function mergeCells(state: TableEditorState, row: number, col: number, rowSpan: number, colSpan: number): TableEditorState {
   if (rowSpan < 1 || colSpan < 1 || (rowSpan === 1 && colSpan === 1)) return state;
   return pushEdit(state, (d) => {
+    // Every cell in the span loses its printed origin, including the one that
+    // receives the joined text. Splitting the merge later does not restore it.
+    trackOrigins(d, (origins) => {
+      for (let r = row; r < Math.min(origins.length, row + rowSpan); r++) {
+        for (let c = col; c < Math.min(origins[r].length, col + colSpan); c++) {
+          origins[r][c] = null;
+        }
+      }
+    });
     const pieces: string[] = [];
     for (let r = row; r < Math.min(d.matrix.length, row + rowSpan); r++) {
       for (let c = col; c < Math.min(d.matrix[r].length, col + colSpan); c++) {
@@ -239,47 +321,74 @@ export function redoTableEdit(state: TableEditorState): TableEditorState {
 }
 
 export function serializeTableConfig(config: TableCorrectionConfig): string {
-  return JSON.stringify(config, null, 2);
+  return JSON.stringify(toPublicTableConfig(config), null, 2);
 }
 
+/**
+ * Reopen a saved config. Origin tracking is never read from JSON: a reopened
+ * config from outside this editor session has no aligned cells, whatever its
+ * dimensions.
+ */
 export function deserializeTableConfig(rawJson: string): TableCorrectionConfig {
   const parsed = JSON.parse(rawJson) as TableCorrectionConfig;
   if (parsed.version !== 1 || !Array.isArray(parsed.matrix) || !Array.isArray(parsed.bbox) || parsed.bbox.length !== 4) {
     throw new Error('Invalid TableCorrectionConfig payload.');
   }
-  return cloneConfig(parsed);
+  return toPublicTableConfig(parsed);
 }
 
 export interface InteractiveTableCorrectorProps {
   initialMatrix: string[][];
+  /** Restores an editor session (for example after switching tabs); must belong to the same table. */
+  initialState?: TableEditorState;
   tableId?: string;
   pageIndex?: number;
+  headerRowCount?: number;
   ocrCandidates?: Record<string, string[]>;
   colors: Record<string, string>;
   onSaveConfig?: (config: TableCorrectionConfig) => void;
   onHighlightBbox?: (bbox: [number, number, number, number], label: string) => void;
-  onSendColumnToTape?: (colIndex: number, matrix: string[][]) => void;
+  /** `config` is the exact current editor config, including origin tracking. */
+  onSendColumnToTape?: (colIndex: number, matrix: string[][], config: TrackedTableConfig) => void;
   onExportCorrectedTable?: (config: TableCorrectionConfig) => void;
+  /** Reports every editor state change so other actions transfer the same current table. */
+  onStateChange?: (state: TableEditorState) => void;
 }
 
 export const InteractiveTableCorrector: React.FC<InteractiveTableCorrectorProps> = ({
   initialMatrix,
+  initialState,
   tableId = 'tbl-1',
   pageIndex = 0,
+  headerRowCount,
   ocrCandidates,
   colors,
   onSaveConfig,
   onHighlightBbox,
   onSendColumnToTape,
   onExportCorrectedTable,
+  onStateChange,
 }) => {
   const [state, setState] = useState<TableEditorState>(() =>
-    createInitialTableEditorState(initialMatrix, { tableId, pageIndex, ocrCandidates }),
+    initialState ??
+    createInitialTableEditorState(initialMatrix, {
+      tableId,
+      pageIndex,
+      ocrCandidates,
+      ...(headerRowCount !== undefined ? { headerRowCount } : {}),
+    }),
   );
   const [selectedCell, setSelectedCell] = useState<{ r: number; c: number }>({ r: 0, c: 0 });
   const [subtotalRows, setSubtotalRows] = useState<Set<number>>(() => new Set());
   const [savedSnapshot, setSavedSnapshot] = useState<string>('');
   const [dragColIdx, setDragColIdx] = useState<number | null>(null);
+  // The exact config captured at Save, so Reopen restores its origin tracking too.
+  const savedConfigRef = useRef<TrackedTableConfig | null>(null);
+  const onStateChangeRef = useRef(onStateChange);
+  onStateChangeRef.current = onStateChange;
+  useEffect(() => {
+    onStateChangeRef.current?.(state);
+  }, [state]);
 
   const { config } = state;
   const cellKey = `${selectedCell.r}:${selectedCell.c}`;
@@ -412,8 +521,9 @@ export const InteractiveTableCorrector: React.FC<InteractiveTableCorrectorProps>
           type="button"
           style={{ ...btn, background: colors.accent, color: colors.accentText }}
           onClick={() => {
+            savedConfigRef.current = cloneConfig(config);
             setSavedSnapshot(serializeTableConfig(config));
-            onSaveConfig?.(config);
+            onSaveConfig?.(toPublicTableConfig(config));
           }}
         >
           Save Config
@@ -424,7 +534,7 @@ export const InteractiveTableCorrector: React.FC<InteractiveTableCorrectorProps>
             style={btn}
             onClick={() =>
               setState((s) => ({
-                config: deserializeTableConfig(savedSnapshot),
+                config: savedConfigRef.current ? cloneConfig(savedConfigRef.current) : deserializeTableConfig(savedSnapshot),
                 undoStack: [...s.undoStack, cloneConfig(s.config)],
                 redoStack: [],
               }))
@@ -437,7 +547,7 @@ export const InteractiveTableCorrector: React.FC<InteractiveTableCorrectorProps>
           <button
             type="button"
             style={btn}
-            onClick={() => onSendColumnToTape(selectedCell.c, config.matrix)}
+            onClick={() => onSendColumnToTape(selectedCell.c, config.matrix.map((row) => [...row]), cloneConfig(config))}
           >
             Send Col {selectedCell.c + 1} to Native Tape
           </button>
@@ -446,7 +556,7 @@ export const InteractiveTableCorrector: React.FC<InteractiveTableCorrectorProps>
           <button
             type="button"
             style={btn}
-            onClick={() => onExportCorrectedTable(config)}
+            onClick={() => onExportCorrectedTable(toPublicTableConfig(config))}
           >
             Export Corrected Table
           </button>
