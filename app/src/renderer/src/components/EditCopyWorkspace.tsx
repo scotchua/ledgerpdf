@@ -1,12 +1,14 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { IMAGE_MOVE_AFTER, IMAGE_MOVE_BEFORE, IMAGE_MOVE_MAX_PT, imageMoveProblem, isFinalDigitReplacement,
-  boundedWordOccurrence, isOriginalWordReplacement, movedRectMatches, parseImageMoveDistance } from '../../../shared/edit-copy'
+  boundedWordOccurrence, isOriginalWordReplacement, isPageRect, movedRectMatches, parseImageMoveDistance,
+  parseImageResizePercent, resizedRectMatches } from '../../../shared/edit-copy'
 import type { EditCopyEdit, EditCopyPreview, EditCopyTargets, ImageCopyEdit, ImageCopyMoveEdit,
-  ImageCopyPreview, ImageCopyReplaceEdit, ImageCopyReplacement, ImageCopyTargets } from '../../../shared/edit-copy'
+  ImageCopyPreview, ImageCopyReplaceEdit, ImageCopyReplacement, ImageCopyResizeEdit, ImageCopyTargets } from '../../../shared/edit-copy'
 import { chooseOriginalOutcome, type BinderPageOriginal, type ReboundPageChoice } from '../edit-copy-original'
 import { targetAtPoint } from '../edit-copy-hit'
-import { continuedPageSize, displayedPageMatches, placedRect, placementMove, placementPageSize } from '../edit-copy-place'
+import { continuedPageSize, displayedPageMatches, placedRect, placementMove, placementPageSize,
+  type PageSizePt } from '../edit-copy-place'
 
 type Source = { sourceId: string; name: string }
 /** The verified original behind the current source, when it came from a binder page. */
@@ -17,6 +19,7 @@ type ImageTarget = ImageCopyTargets['targets'][number]
 type FocusRequest =
   | { to: 'replacement-png' }
   | { to: 'move-x' }
+  | { to: 'scale' }
   | { to: 'place'; visible: boolean }
   | { to: 'page' }
   | { to: 'nearby'; id: string; list: string }
@@ -96,6 +99,45 @@ function moveDistances(dxText: string, dyText: string): { dxPt: number; dyPt: nu
   return problem ? { problem } : { dxPt, dyPt }
 }
 
+type PageRect = [number, number, number, number]
+
+/** The engine's fixed words for a resize preview, matching the move convention. */
+const IMAGE_RESIZE_BEFORE = 'page image'
+const IMAGE_RESIZE_AFTER = 'resized image'
+
+/** The typed percentage as a resize request, or the reason it cannot be previewed yet. */
+function resizePercent(text: string): { scalePct: number } | { problem: string } {
+  const scalePct = parseImageResizePercent(text)
+  if (scalePct !== null) return { scalePct }
+  const value = text.trim()
+  if (/^\d+$/.test(value) && Number(value) === 100)
+    return { problem: '100 percent keeps the current size. Enter a different percentage.' }
+  return { problem: 'Enter a whole number of percent from 10 to 400, other than 100, for example 50 or 150.' }
+}
+
+/**
+ * Where `rect` lands when scaled uniformly about its fixed center, or null when any part would
+ * leave the visible page. Display only; the engine decides. Scaling both normalized sides by the
+ * same factor is uniform in page points, so the proportions stay locked.
+ */
+function resizedOutline(rect: PageRect, scalePct: number): PageRect | null {
+  if (!isPageRect(rect) || !Number.isFinite(scalePct)) return null
+  const factor = scalePct / 100
+  const centerX = (rect[0] + rect[2]) / 2, centerY = (rect[1] + rect[3]) / 2
+  const halfWidth = (rect[2] - rect[0]) * factor / 2, halfHeight = (rect[3] - rect[1]) * factor / 2
+  const next: PageRect = [centerX - halfWidth, centerY - halfHeight, centerX + halfWidth, centerY + halfHeight]
+  const slack = 1e-6
+  if (next[0] < -slack || next[1] < -slack || next[2] > 1 + slack || next[3] > 1 + slack) return null
+  return next
+}
+
+/** A rectangle's width and height in page points, or null when the page size is not confirmed. */
+function sizeInPoints(rect: PageRect, size: PageSizePt | null): string | null {
+  if (!size) return null
+  const format = (value: number): string => value.toLocaleString(undefined, { maximumFractionDigits: 2 })
+  return `${format((rect[2] - rect[0]) * size.widthPt)} × ${format((rect[3] - rect[1]) * size.heightPt)} points`
+}
+
 function targetLabel(target: Target): string {
   return `${target.text}, ${position(target.rect)}${target.row && target.row !== target.text ? `, ${target.row}` : ''}` +
     (target.fontStrategy === 'substitute-vera' ? `, optional ${target.replacementFont} substitution` : '') +
@@ -118,6 +160,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
   const replacementInput = useRef<HTMLInputElement>(null)
   const replacementButton = useRef<HTMLButtonElement>(null)
   const moveXInput = useRef<HTMLInputElement>(null)
+  const scaleInput = useRef<HTMLInputElement>(null)
   const placeButton = useRef<HTMLButtonElement>(null)
   const pageArea = useRef<HTMLDivElement>(null)
   const placingRef = useRef(false)
@@ -147,9 +190,11 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
   const [replacement, setReplacement] = useState('')
   const [textAction, setTextAction] = useState<'replace' | 'remove'>('replace')
   const [replacementImage, setReplacementImage] = useState<ImageCopyReplacement | null>(null)
-  const [imageAction, setImageAction] = useState<'replace' | 'move'>('replace')
+  const [imageAction, setImageAction] = useState<'replace' | 'move' | 'resize'>('replace')
   const [moveX, setMoveX] = useState('')
   const [moveY, setMoveY] = useState('')
+  /** Typed resize percentage of the selected use's current size. Blank means none yet. */
+  const [scale, setScale] = useState('')
   /** One-shot "Place on page": the next click or tap on the page sets the move distances. */
   const [placing, setPlacing] = useState(false)
   const [placeNote, setPlaceNote] = useState('')
@@ -167,7 +212,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
   const [returnPicker, setReturnPicker] = useState<HTMLButtonElement | null>(null)
   const [error, setError] = useState('')
   const [saved, setSaved] = useState<({ output: string; outputSha256: string } & (
-    { kind: 'edit' | 'image' | 'move'; pageIndex: number; continueId?: string } |
+    { kind: 'edit' | 'image' | 'move' | 'resize'; pageIndex: number; continueId?: string } |
     { kind: 'restore'; continueId?: never }
   )) | null>(null)
   const resumeFocus = useRef<string | null>(null)
@@ -188,9 +233,11 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
   // its token and the late response is discarded. File dialogs/save stay locked.
   const working = choosing || choosingPng || loading || loadingMore || saving || restoring || continuing
   const moving = imageAction === 'move'
-  // Direct placement needs the engine's visible page size in points; raster pixels are never points.
-  const placementSize = moving && selectedImage && validImageTargets
-    ? placementPageSize(selectedImage, validImageTargets) : null
+  const resizing = imageAction === 'resize'
+  // The engine's visible page size in points, when confirmed; raster pixels are never points.
+  const pageSize = selectedImage && validImageTargets ? placementPageSize(selectedImage, validImageTargets) : null
+  // Direct placement needs that page size.
+  const placementSize = moving ? pageSize : null
   const canPlace = placementSize !== null && Boolean(validImageTargets?.pageImage)
   placingRef.current = placing
 
@@ -250,8 +297,10 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
       element.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' })
     switch (controlFocus.to) {
       case 'replacement-png':
-      case 'move-x': {
-        const control = controlFocus.to === 'move-x' ? moveXInput.current : replacementButton.current
+      case 'move-x':
+      case 'scale': {
+        const control = controlFocus.to === 'move-x' ? moveXInput.current
+          : controlFocus.to === 'scale' ? scaleInput.current : replacementButton.current
         if (!usable(control)) return
         control.focus({ preventScroll: true })
         reveal(control)
@@ -360,11 +409,12 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     setPlaceNote('')
   }
 
-  /** A new image use, page, mode or PDF starts again from replacement with no distances. */
+  /** A new image use, page, mode or PDF starts again from replacement with no distances or scale. */
   const resetImageAction = (): void => {
     setImageAction('replace')
     setMoveX('')
     setMoveY('')
+    setScale('')
   }
 
   const close = (): void => {
@@ -536,15 +586,33 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     setControlFocus({ to: 'replacement-png' })
   }
 
-  /** Replace and Move never share a request. Switching drops the other action's choice. */
-  const chooseImageAction = (next: 'replace' | 'move'): void => {
+  /**
+   * Replace, Move and Resize never share a request. Switching drops every other action's choice,
+   * any placement and any preview.
+   */
+  const chooseImageAction = (next: 'replace' | 'move' | 'resize'): void => {
     if (working || next === imageAction) return
     invalidate()
     setReplacementImage(null)
     setMoveX('')
     setMoveY('')
+    setScale('')
     setImageAction(next)
-    setControlFocus({ to: next === 'move' ? 'move-x' : 'replacement-png' })
+    setControlFocus({ to: next === 'move' ? 'move-x' : next === 'resize' ? 'scale' : 'replacement-png' })
+  }
+
+  /** Arrow keys step the percentage by 1 (Shift by 10), within 10 to 400 and never landing on 100. */
+  const stepScale = (event: React.KeyboardEvent<HTMLInputElement>): void => {
+    if (event.nativeEvent.isComposing || (event.key !== 'ArrowUp' && event.key !== 'ArrowDown')) return
+    event.preventDefault()
+    if (working) return
+    const value = scale.trim()
+    const current = /^\d{1,4}$/.test(value) ? Number(value) : 100
+    const step = (event.key === 'ArrowUp' ? 1 : -1) * (event.shiftKey ? 10 : 1)
+    let next = Math.min(400, Math.max(10, current + step))
+    if (next === 100) next = step > 0 ? 101 : 99
+    invalidate()
+    setScale(String(next))
   }
 
   /** Escape while placing: stop placing only. Distances, selection and the workspace stay. */
@@ -717,7 +785,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     : null
   const typedMove = moving && (moveX.trim() || moveY.trim()) ? moveDistances(moveX, moveY) : null
   const moveProblem = typedMove && 'problem' in typedMove ? typedMove.problem : ''
-  const replaceEdit: ImageCopyReplaceEdit | null = !moving && source && validImageTargets && selectedImage && replacementImage
+  const replaceEdit: ImageCopyReplaceEdit | null = imageAction === 'replace' && source && validImageTargets && selectedImage && replacementImage
     ? { pageIndex, targetId: selectedImage.id, expectedSha256: validImageTargets.sha256,
       replacementId: replacementImage.replacementId, expectedReplacementSha256: replacementImage.sha256 }
     : null
@@ -727,13 +795,29 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     ? { pageIndex, targetId: selectedImage.id, expectedSha256: validImageTargets.sha256,
       operation: 'move', dxPt: typedMove.dxPt, dyPt: typedMove.dyPt }
     : null
-  const imageEdit: ImageCopyEdit | null = moveEdit ?? replaceEdit
+  const typedScale = resizing && scale.trim() ? resizePercent(scale) : null
+  // The centered, proportion-locked outline at the typed percentage, for the exact selected use.
+  const scaledRect = typedScale && 'scalePct' in typedScale && selectedImage
+    ? resizedOutline(selectedImage.rect, typedScale.scalePct) : null
+  const scaleProblem = !typedScale ? '' : 'problem' in typedScale ? typedScale.problem
+    : !scaledRect ? `At ${typedScale.scalePct} percent the centered image would extend past the visible page. Enter a smaller percentage.`
+    : ''
+  // A resize never carries a replacement PNG or move distances; main refuses any request that mixes them.
+  const resizeEdit: ImageCopyResizeEdit | null = resizing && source && validImageTargets && selectedImage &&
+    typedScale && 'scalePct' in typedScale && scaledRect
+    ? { pageIndex, targetId: selectedImage.id, expectedSha256: validImageTargets.sha256,
+      operation: 'resize', scalePct: typedScale.scalePct }
+    : null
+  const imageEdit: ImageCopyEdit | null = moveEdit ?? resizeEdit ?? replaceEdit
   // Where valid distances would put the selected use, before any preview. Display only; the engine decides.
   const destination = moveEdit && selectedImage && placementSize && !imagePreview
     ? placedRect(selectedImage.rect, placementSize, moveEdit.dxPt, moveEdit.dyPt) : null
+  const resizeDestination = resizeEdit && !imagePreview ? scaledRect : null
+  const currentSizePt = resizing && selectedImage ? sizeInPoints(selectedImage.rect, pageSize) : null
+  const proposedSizePt = resizeEdit && scaledRect ? sizeInPoints(scaledRect, pageSize) : null
 
   const choosePng = (): Promise<void> => pick(replacementButton.current, async () => {
-    if (!source || !selectedImage || moving) return null
+    if (!source || !selectedImage || imageAction !== 'replace') return null
     const chosen = await window.wpt.imageCopyChoose(source.sourceId, imagePreview?.previewId)
     return chosen ? () => setReplacementImage(chosen) : null
   }, errorText, true)
@@ -790,7 +874,13 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
           result.before !== IMAGE_MOVE_BEFORE || result.after !== IMAGE_MOVE_AFTER || 'replacementSha256' in result ||
           !movedRectMatches(result.rect, result.movedRect, request.dxPt, request.dyPt) ||
           !result.beforeImage || !result.afterImage
-        : result.operation !== undefined || result.replacementSha256 !== request.expectedReplacementSha256) {
+        : request.operation === 'resize'
+          ? result.operation !== 'resize' || result.scalePct !== request.scalePct ||
+            result.before !== IMAGE_RESIZE_BEFORE || result.after !== IMAGE_RESIZE_AFTER ||
+            'replacementSha256' in result || 'dxPt' in result || 'dyPt' in result || 'movedRect' in result ||
+            !resizedRectMatches(result.rect, result.resizedRect, request.scalePct) ||
+            !result.beforeImage || !result.afterImage
+          : result.operation !== undefined || result.replacementSha256 !== request.expectedReplacementSha256) {
         throw new Error('The image preview no longer matches this selection. Preview it again.')
       }
       setImagePreview(result)
@@ -830,7 +920,10 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
         imagePreview.sha256 !== request.expectedSha256 ||
         (request.operation === 'move'
           ? imagePreview.operation !== 'move' || imagePreview.dxPt !== request.dxPt || imagePreview.dyPt !== request.dyPt
-          : imagePreview.operation !== undefined || imagePreview.replacementSha256 !== request.expectedReplacementSha256)) {
+          : request.operation === 'resize'
+            ? imagePreview.operation !== 'resize' || imagePreview.scalePct !== request.scalePct ||
+              !resizedRectMatches(imagePreview.rect, imagePreview.resizedRect, request.scalePct)
+            : imagePreview.operation !== undefined || imagePreview.replacementSha256 !== request.expectedReplacementSha256)) {
       invalidate()
       setError('The image preview no longer matches this edit. Preview it again.')
       return
@@ -842,7 +935,8 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     try {
       const result = await window.wpt.imageCopySave(source.sourceId, request, imagePreview.previewId)
       if (run === generation.current && result)
-        setSaved({ ...result, kind: request.operation === 'move' ? 'move' : 'image', pageIndex: request.pageIndex })
+        setSaved({ ...result, kind: request.operation === 'move' ? 'move' : request.operation === 'resize' ? 'resize' : 'image',
+          pageIndex: request.pageIndex })
     } catch (reason) {
       if (run === generation.current) setError(errorText(reason))
     } finally {
@@ -896,7 +990,8 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
         <div className="edit-copy-saved" role="status">
           <h3>{saved.kind === 'restore' ? 'Original restored as a new copy' :
             saved.kind === 'image' ? 'Image edited copy saved' :
-            saved.kind === 'move' ? 'Moved image copy saved' : 'Edited copy saved'}</h3>
+            saved.kind === 'move' ? 'Moved image copy saved' :
+            saved.kind === 'resize' ? 'Resized image copy saved' : 'Edited copy saved'}</h3>
           <p>{saved.output}</p>
           {saved.continueId && <p>Continue on page {saved.pageIndex + 1} of this saved copy. Your next edit saves to a new file.</p>}
           {continuing && <p>Opening the saved copy…</p>}
@@ -980,6 +1075,11 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
                 style={{ left: `${destination[0] * 100}%`, top: `${destination[1] * 100}%`,
                   width: `${(destination[2] - destination[0]) * 100}%`,
                   height: `${(destination[3] - destination[1]) * 100}%` }} />}
+              {displayedTargets.pageImage && mode === 'image' && resizeDestination && <span className="edit-copy-resize-outline"
+                aria-hidden="true" data-resize-for={selectedImage?.id} data-scale-pct={resizeEdit?.scalePct}
+                style={{ left: `${resizeDestination[0] * 100}%`, top: `${resizeDestination[1] * 100}%`,
+                  width: `${(resizeDestination[2] - resizeDestination[0]) * 100}%`,
+                  height: `${(resizeDestination[3] - resizeDestination[1]) * 100}%` }} />}
             </div>
             <div className="edit-copy-detail">
               {mode === 'text' && validTargets && <>
@@ -1117,12 +1217,41 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
                   <p>Selected image use {(validImageTargets.targets.findIndex((item) => item.id === selectedImage.id)) + 1} · {position(selectedImage.rect)}</p>
                   {/* Switching action cancels any preview in flight, so both stay reachable while one loads. */}
                   <div className="edit-copy-actions" role="group" aria-label="Image edit">
-                    <button type="button" aria-pressed={!moving} disabled={working}
+                    <button type="button" aria-pressed={imageAction === 'replace'} disabled={working}
                       onClick={() => chooseImageAction('replace')}>Replace image</button>
                     <button type="button" aria-pressed={moving} disabled={working}
                       onClick={() => chooseImageAction('move')}>Move image</button>
+                    <button type="button" aria-pressed={resizing} disabled={working}
+                      onClick={() => chooseImageAction('resize')}>Resize image</button>
                   </div>
-                  {moving ? <fieldset className="edit-copy-image-move" aria-describedby="edit-copy-move-note">
+                  {resizing ? <fieldset className="edit-copy-image-resize" aria-describedby="edit-copy-resize-note">
+                    <legend>Resize as a percent of the current size</legend>
+                    <p id="edit-copy-resize-note">Only this image use changes. It stays centered where it is and its
+                      proportions are locked. The image’s pixels ({selectedImage.width} × {selectedImage.height}) are not
+                      changed. Enter a whole number from 10 to 400, other than 100. The resized image must stay on the
+                      visible page and must not hide or reveal anything else. Unsupported pages or images are refused
+                      with the reason.</p>
+                    <label htmlFor="edit-copy-scale">Scale (percent of current size)</label>
+                    <div className="edit-copy-scale-field">
+                      <input ref={scaleInput} id="edit-copy-scale" type="text" inputMode="numeric" enterKeyHint="done"
+                        autoComplete="off" value={scale} placeholder="for example 50 or 150" disabled={working}
+                        aria-describedby="edit-copy-scale-hint edit-copy-scale-status"
+                        aria-invalid={scaleProblem ? true : undefined}
+                        onKeyDown={stepScale}
+                        onChange={(event) => { invalidate(); setScale(event.target.value) }} />
+                      <span aria-hidden="true">%</span>
+                    </div>
+                    <small id="edit-copy-scale-hint">Under 100 shrinks, over 100 enlarges. Up and Down arrows change it by 1, with Shift by 10.</small>
+                    <p className="edit-copy-scale-sizes">
+                      {currentSizePt ? <>Current size: <strong>{currentSizePt}</strong>.
+                        {proposedSizePt ? <> Proposed size: <strong>{proposedSizePt}</strong>.</> : null}</>
+                        : 'Sizes in points are unavailable because this page’s size could not be confirmed.'}
+                    </p>
+                    <p id="edit-copy-scale-status" className="edit-copy-scale-status" role="status" aria-live="polite">
+                      {scaleProblem || (resizeEdit ? `Resizes the image to ${resizeEdit.scalePct} percent of its current size, centered, with proportions locked.` +
+                        (resizeDestination && validImageTargets.pageImage ? ' The dashed outline on the page shows the proposed size.' : '')
+                        : 'Enter a percentage.')}</p>
+                  </fieldset> : moving ? <fieldset className="edit-copy-image-move" aria-describedby="edit-copy-move-note">
                     <legend>Move distance in points</legend>
                     <p id="edit-copy-move-note">72 points is 1 inch. The image’s pixels are not changed. Up to {IMAGE_MOVE_MAX_PT} points
                       each way, with at most two decimals. The new position must be blank page area, and the move must not
@@ -1164,7 +1293,8 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
                     <button type="button" onClick={() => { invalidate(); setImageTargetId(null); setReplacementImage(null); resetImageAction() }}
                       disabled={working}>Back to image uses</button>
                     <button type="button" onClick={() => void makeImagePreview()} disabled={!imageEdit || working || previewing || placing}>
-                      {previewing ? 'Previewing…' : moving ? 'Preview image move' : 'Preview image replacement'}</button>
+                      {previewing ? 'Previewing…' : moving ? 'Preview image move'
+                        : resizing ? 'Preview image resize' : 'Preview image replacement'}</button>
                   </div>
                 </div>}
               </>}
@@ -1210,7 +1340,31 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
               <button type="button" className="edit-copy-primary" onClick={() => void saveImage()} disabled={working}>Save moved image as a new PDF…</button>
             </div>
           </section>}
-          {imagePreview && imagePreview.operation !== 'move' && replaceEdit && <section ref={previewSection} className="edit-copy-preview" aria-label="Image edit preview" tabIndex={-1}>
+          {imagePreview?.operation === 'resize' && resizeEdit && imagePreview.scalePct === resizeEdit.scalePct &&
+            imagePreview.targetId === resizeEdit.targetId && <section ref={previewSection} className="edit-copy-preview"
+            aria-label="Image resize preview" tabIndex={-1}>
+            <h3>Preview image resize before saving</h3>
+            <p>Page {pageIndex + 1} · Image use {(validImageTargets?.targets.findIndex((item) => item.id === imageTargetId) ?? -1) + 1} ·
+              {' '}Resizes to {imagePreview.scalePct} percent of the current size, centered, proportions locked</p>
+            <div className="edit-copy-values">
+              <p><strong>Before</strong> <span>{imagePreview.before}, {position(imagePreview.rect)}
+                {sizeInPoints(imagePreview.rect, pageSize) ? `, ${sizeInPoints(imagePreview.rect, pageSize)}` : ''}</span></p>
+              <p><strong>After</strong> <span>{imagePreview.after}, {position(imagePreview.resizedRect)}
+                {sizeInPoints(imagePreview.resizedRect, pageSize) ? `, ${sizeInPoints(imagePreview.resizedRect, pageSize)}` : ''}</span></p></div>
+            <p>The image’s pixels are unchanged. Compare both full pages before saving.</p>
+            {imagePreview.affectedLinks > 0 && <p className="edit-copy-links">{imagePreview.affectedLinks} saved tape source link{imagePreview.affectedLinks === 1 ? '' : 's'} on this page will need review in the edited copy.</p>}
+            <div className="edit-copy-preview-images">
+              {imagePreview.beforeImage && <figure><img src={imageUrl(imagePreview.beforeImage)} alt={`Full page ${pageIndex + 1} before the image resize`} /><figcaption>Before</figcaption></figure>}
+              {imagePreview.afterImage && <figure><img src={imageUrl(imagePreview.afterImage)}
+                alt={`Full page ${pageIndex + 1} after resizing the image to ${imagePreview.scalePct} percent`} /><figcaption>After</figcaption></figure>}
+            </div>
+            <div className="edit-copy-actions">
+              <button type="button" onClick={() => { invalidate(); setControlFocus({ to: 'scale' }) }}
+                disabled={working}>Back to resize</button>
+              <button type="button" className="edit-copy-primary" onClick={() => void saveImage()} disabled={working}>Save resized image as a new PDF…</button>
+            </div>
+          </section>}
+          {imagePreview && imagePreview.operation === undefined && replaceEdit && <section ref={previewSection} className="edit-copy-preview" aria-label="Image edit preview" tabIndex={-1}>
             <h3>Preview image replacement before saving</h3>
             <p>Page {pageIndex + 1} · Image use {(validImageTargets?.targets.findIndex((item) => item.id === imageTargetId) ?? -1) + 1} · {selectedImage ? position(selectedImage.rect) : ''}</p>
             <div className="edit-copy-values"><p><strong>Before</strong> <span>{imagePreview.before}</span></p>

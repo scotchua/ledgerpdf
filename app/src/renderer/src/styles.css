@@ -5332,6 +5332,32 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   border-color: var(--primary); box-shadow: inset 0 0 0 1px var(--primary); font-weight: 600;
 }
 .edit-copy-image-move .edit-copy-place-note, .edit-copy-image-move .edit-copy-place-status { margin: 4px 0 0; }
+/* Resize image: its own panel, mirroring the move panel's layout. The
+   percentage field carries a visible % suffix; hints use --text for contrast. */
+.edit-copy-image-resize {
+  display: grid; gap: 4px; min-width: 0; max-width: 100%;
+  margin: 0; padding: 10px; border: 1px solid var(--border); border-radius: var(--r-sm);
+}
+.edit-copy-image-resize legend { max-width: 100%; padding: 0 4px; font-weight: 600; white-space: normal; overflow-wrap: anywhere; }
+.edit-copy-image-resize p { overflow-wrap: anywhere; }
+.edit-copy-image-resize label { display: block; margin-top: 8px; font-weight: 600; overflow-wrap: anywhere; }
+.edit-copy-image-resize .edit-copy-scale-field { display: flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }
+.edit-copy-image-resize .edit-copy-scale-field span { flex: none; font-weight: 600; }
+.edit-copy-image-resize input[type="text"] {
+  display: block; flex: 1 1 auto; width: 100%; max-width: 14em; min-width: 0; min-height: 36px; margin: 0;
+  font: 14px var(--ui); padding: 7px; color: var(--text); background: var(--surface);
+  border: 1px solid var(--muted); border-radius: var(--r-sm); scroll-margin-block: 12px;
+}
+.edit-copy-image-resize input[type="text"]:focus { border-color: var(--primary); }
+.edit-copy-image-resize input[type="text"]:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+.edit-copy-image-resize input[type="text"][aria-invalid="true"] { border-color: var(--warning); }
+.edit-copy-image-resize small { display: block; font-size: 12px; color: var(--text); overflow-wrap: anywhere; }
+.edit-copy-image-resize .edit-copy-scale-sizes, .edit-copy-image-resize .edit-copy-scale-status { margin-top: 8px; overflow-wrap: anywhere; }
+.edit-copy-resize-outline {
+  position: absolute; z-index: 2; pointer-events: none; box-sizing: border-box;
+  border: 2px dashed #5b1f8f; background: transparent;
+  box-shadow: 0 0 0 1px #fff, inset 0 0 0 1px #fff;
+}
 .edit-copy-detail { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .edit-copy-font-discovery, .edit-copy-font-choice label { display: flex; align-items: center; gap: 9px; min-height: 36px; cursor: pointer; }
 .edit-copy-font-discovery input, .edit-copy-font-choice input { flex: none; width: 18px; height: 18px; margin: 0; }
@@ -5373,6 +5399,7 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   .edit-copy-font-discovery, .edit-copy-font-choice label { min-height: 44px; }
   .edit-copy-image-move input[type="text"] { min-height: 44px; }
   .edit-copy-image-move .edit-copy-place-toggle { min-height: 44px; }
+  .edit-copy-image-resize input[type="text"] { min-height: 44px; font-size: 16px; }
   .edit-copy-mode button { min-width: 72px; }
   .edit-copy-target-list { max-height: 34dvh; }
   .edit-copy-preview-images img { max-height: 220px; }

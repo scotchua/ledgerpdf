@@ -298,6 +298,109 @@ def check_place(page, binder, source, placed):
     print('PASS image move desktop Place on page with fresh preview and Escape', flush=True)
 
 
+def resized_bounds(source, resized, percent):
+    """PDFium image bounds (PDF points, bottom-up) plus pixel probes at the old/new edges."""
+    checked = subprocess.run([str(ENGINE_PY), '-c', '''
+import json, sys
+import pypdfium2 as pdfium
+from pypdfium2 import raw
+def scan(name):
+    with pdfium.PdfDocument(name) as doc:
+        page = doc[0]
+        boxes = sorted([round(v, 2) for v in o.get_bounds()]
+                       for o in page.get_objects(filter=[raw.FPDF_PAGEOBJ_IMAGE]))
+        image = page.render(scale=2).to_pil().convert('RGB')
+        probe = lambda x, y: image.getpixel((round(2*x), round(2*(400-y))))
+        return boxes, probe
+old, old_probe = scan(sys.argv[1])
+new, new_probe = scan(sys.argv[2])
+s = int(sys.argv[3]) / 100
+l, b, r, t = 250 - 50*s, 275 - 25*s, 250 + 50*s, 275 + 25*s
+print(json.dumps({'old': old, 'new': new, 'want': [l, b, r, t],
+    'old_corner': old_probe(202, 252), 'new_inside': new_probe(l + 2, b + 2),
+    'new_outside': new_probe(l - 2, 275), 'old_centers': [old_probe(x, 275) for x in (90, 410)],
+    'new_centers': [new_probe(x, 275) for x in (90, 250, 410)]}))
+''', str(source), str(resized), str(percent)], cwd=REPO / 'engine', text=True, capture_output=True, timeout=30)
+    assert checked.returncode == 0, checked.stderr or checked.stdout
+    result = json.loads(checked.stdout)
+    red = lambda p: p[0] > 150 and p[1] < 90 and p[2] < 90
+    white = lambda p: min(p) > 235
+    left, right = [40, 250, 140, 300], [360, 250, 460, 300]
+    assert result['old'] == [left, [200, 250, 300, 300], right], f'unexpected source placements: {result}'
+    new = result['new']
+    assert len(new) == 3, f'resize changed the image count: {result}'
+    assert new[0] == left and new[2] == right, f'other placements changed: {result}'
+    assert all(abs(g - w) <= .05 for g, w in zip(new[1], result['want'])), \
+        f'middle bounds {new[1]} not {result["want"]} at {percent}%: {result}'
+    assert red(result['old_corner']), result
+    assert red(result['new_inside']) and white(result['new_outside']), f'rendered edge mismatch: {result}'
+    assert result['old_centers'] == [result['new_centers'][0], result['new_centers'][2]], result
+    assert all(red(p) for p in result['new_centers']), result
+
+
+def check_resize(page, binder, source, resized, touch=False):
+    binder_hash, source_hash = digest(binder), digest(source)
+    percent, stale_percent = ('150', '120') if touch else ('50', '60')
+    if touch:
+        page.set_viewport_size({'width': 768, 'height': 1024})
+    panel = workspace(page, touch)
+    uses = panel.locator('.edit-copy-image-target-list button')
+    pressed = panel.locator('.edit-copy-image-target-list button[aria-pressed="true"]')
+    if touch:
+        choose_second(page, panel, True)
+        panel.get_by_role('button', name='Resize image', exact=True).click()
+    else:
+        uses.nth(1).focus()
+        page.keyboard.press('Enter')
+        assert uses.nth(1).get_attribute('aria-pressed') == 'true' and pressed.count() == 1
+        panel.get_by_role('button', name='Resize image', exact=True).focus()
+        page.keyboard.press('Enter')
+    scale = panel.locator('#edit-copy-scale')
+    preview = panel.get_by_role('button', name='Preview image resize', exact=True)
+    save = panel.get_by_role('button', name='Save resized image as a new PDF…', exact=True)
+    stale = lambda: not save.count() or save.is_disabled()
+    scale.wait_for(timeout=30000)
+    assert stale(), 'resize offered save before preview'
+    for bad in ('', '0', '9', '100', '401', '1000', '-50', '50.5', '5e1', 'abc'):
+        scale.fill(bad)
+        if preview.is_enabled():
+            preview.click()
+            panel.locator('.edit-copy-error, #edit-copy-scale[aria-invalid="true"]').first.wait_for(timeout=30000)
+        assert stale() and not resized.exists(), f'invalid scale {bad!r} reached save'
+    scale.fill(stale_percent)
+    preview.click()
+    save.wait_for(timeout=30000)
+    assert save.is_enabled() and not resized.exists(), 'preview published a resized copy'
+    scale.fill(percent)
+    assert stale(), 'changed scale kept a stale save'
+    assert not resized.exists(), 'stale resize preview published a copy'
+    preview.click()
+    save.wait_for(timeout=30000)
+    if touch:
+        save.click(timeout=30000)
+    else:
+        save.focus()
+        page.keyboard.press('Enter')
+    resume = panel.get_by_role('button', name='Continue editing this copy')
+    resume.wait_for(timeout=30000)
+    assert resized.is_file() and digest(resized) != source_hash
+    assert digest(source) == source_hash and digest(binder) == binder_hash
+    resized_bounds(source, resized, int(percent))
+    if not touch:
+        resume.press('Enter')
+        panel.locator('.edit-copy-source').filter(has_text=resized.name).wait_for(timeout=30000)
+        page.wait_for_function('''() => {
+            const b = [...document.querySelectorAll('.edit-copy-workspace .edit-copy-target-box')]
+                .map(e => e.getBoundingClientRect()).sort((p, q) => p.x - q.x);
+            return b.length === 3 && Math.abs(b[1].width / b[0].width - .5) < .1 &&
+                Math.abs(b[2].width - b[0].width) < 2;
+        }''', timeout=30000)
+        assert uses.count() == 3, 'continue did not refresh all three image targets'
+        assert not pressed.count(), 'stale image selection survived continue'
+        assert not scale.count() and not preview.count() and not save.count(), 'stale resize controls survived continue'
+    print(f'PASS image resize {percent}% {"touch" if touch else "desktop keyboard"} with fresh preview', flush=True)
+
+
 def check_run(page, binder, source, png, edited, touch=False):
     binder_hash, source_hash = digest(binder), digest(source)
     if touch:
@@ -494,6 +597,17 @@ def main():
             'WPT_DEV_EDIT_COPY_RESTORE': str(root / 'move-restored.pdf')
         }) as page:
             check_restore(page, source, root / 'move-restored.pdf')
+        for name, touch in (('resized-desktop.pdf', False), ('resized-touch.pdf', True)):
+            with hidden_electron(APP, binder, root / f'profile-{name[:-4]}', {
+                'WPT_DEV_EDIT_COPY_SOURCE': str(source), 'WPT_DEV_IMAGE_COPY_SAVE': str(root / name)
+            }) as page:
+                check_resize(page, binder, source, root / name, touch)
+        with hidden_electron(APP, binder, root / 'profile-resize-restore', {
+            'WPT_DEV_EDIT_COPY_SOURCE': str(root / 'resized-desktop.pdf'),
+            'WPT_DEV_EDIT_COPY_ORIGINAL': str(source),
+            'WPT_DEV_EDIT_COPY_RESTORE': str(root / 'resize-restored.pdf')
+        }) as page:
+            check_restore(page, source, root / 'resize-restored.pdf')
         bad_png = root / 'broken.png'
         bad_png.write_bytes(b'not a png')
         with hidden_electron(APP, binder, root / 'profile-desktop', {
@@ -531,7 +645,7 @@ def main():
             'WPT_DEV_IMAGE_COPY_SAVE': str(root / 'destination-exists.pdf')
         }) as page:
             check_refusals(page, png, root / 'destination-exists.pdf')
-    print(f'PASS image Edit a copy desktop/touch/exact-use/move/races/refusals; screenshots {SHOTS}')
+    print(f'PASS image Edit a copy desktop/touch/exact-use/move/resize/races/refusals; screenshots {SHOTS}')
 
 
 if __name__ == '__main__':
