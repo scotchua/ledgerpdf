@@ -13,6 +13,7 @@
  */
 import assert from 'node:assert/strict'
 import './verify-tape-column-selection'
+import './verify-table-structure'
 import {
   appendCellsToSessionTape,
   centsToNativeTapeLine,

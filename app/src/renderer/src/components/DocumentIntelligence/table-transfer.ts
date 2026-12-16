@@ -20,6 +20,9 @@
  *    extracted text of that same cell. A corrected figure (even by one cent)
  *    is a manual line.
  *  - Header and total roles follow aligned cells, edited or not.
+ *  - Rows the reviewer marked as subtotals carry the subtotal role, whether
+ *    or not the table is aligned, so they are never keyed as addends. A cell
+ *    whose extracted role is already a subtotal or grand total keeps it.
  *  - A cleared cell transfers as empty. Nothing is read back from the raw
  *    extraction to fill it.
  *
@@ -57,6 +60,8 @@ export interface CurrentTableInput {
   headerRowCount: number
   mergedCells?: ReadonlyArray<MergedCellSpan>
   sourceAlignment?: TableSourceAlignment
+  /** Current row indexes the reviewer marked as subtotals (editor-internal). */
+  subtotalRows?: ReadonlyArray<number>
 }
 
 export type TableTransferResult =
@@ -71,6 +76,9 @@ export type TableTransferResult =
       notes: string[]
     }
   | { ok: false; error: string }
+
+/** Row roles the tape bridge never keys as addends. */
+const TOTAL_ROLES: ReadonlySet<string> = new Set(['subtotal', 'grand_total'])
 
 // ------------------------------------------------------------- alignment
 
@@ -99,6 +107,16 @@ function isStringGrid(matrix: unknown): matrix is string[][] {
 function sameShape(origins: unknown, matrix: ReadonlyArray<ReadonlyArray<string>>): boolean {
   return Array.isArray(origins) && origins.length === matrix.length &&
     origins.every((row, r) => Array.isArray(row) && row.length === matrix[r].length)
+}
+
+/** Valid marked subtotal rows for a table with `rows` rows. */
+function markedSubtotalRows(subtotalRows: unknown, rows: number): Set<number> {
+  const marked = new Set<number>()
+  if (!Array.isArray(subtotalRows)) return marked
+  for (const r of subtotalRows) {
+    if (typeof r === 'number' && Number.isSafeInteger(r) && r >= 0 && r < rows) marked.add(r)
+  }
+  return marked
 }
 
 // ------------------------------------------------------- extraction input
@@ -216,6 +234,7 @@ export function buildTapeCellsFromTable(
   const headerRowCount = Number.isSafeInteger(current.headerRowCount)
     ? Math.max(0, Math.min(rows, current.headerRowCount))
     : 0
+  const subtotalRows = markedSubtotalRows(current.subtotalRows, rows)
 
   const notes: string[] = []
   const alignment = current.sourceAlignment
@@ -264,6 +283,7 @@ export function buildTapeCellsFromTable(
   let structural = 0
   let unaligned = 0
   let geometry = 0
+  let markedSubtotalFigures = 0
 
   for (let r = 0; r < rows; r++) {
     for (let c = 0; c < matrix[r].length; c++) {
@@ -274,7 +294,10 @@ export function buildTapeCellsFromTable(
       const untouched = origin !== null && text === baseline.matrix[origin[0]][origin[1]]
 
       const isHeader = r < headerRowCount || (base ? isHeaderCell(base) : false)
-      const rowRole = base?.rowRole
+      const baseRole = base?.rowRole
+      // A marked subtotal row is never an addend; an extracted total role is kept as is.
+      const markedSubtotal = subtotalRows.has(r) && !isHeader
+      const rowRole = markedSubtotal && !(baseRole && TOTAL_ROLES.has(baseRole)) ? 'subtotal' : baseRole
       const keepRef = Boolean(base?.sourceRef) && untouched && !geometryEdited
       const sourceRef = keepRef && base?.sourceRef
         ? { ...base.sourceRef, box: [...base.sourceRef.box] as [number, number, number, number] }
@@ -290,6 +313,7 @@ export function buildTapeCellsFromTable(
       })
 
       if (isHeader || !looksLikeAmount(text)) continue
+      if (markedSubtotal) markedSubtotalFigures += 1
       if (sourceRef) {
         kept += 1
       } else if (!aligned) {
@@ -310,6 +334,9 @@ export function buildTapeCellsFromTable(
   if (structural > 0) {
     notes.push(`${structural} figure${structural === 1 ? '' : 's'} in split or merged rows, columns or cells ${structural === 1 ? 'was' : 'were'} sent as manual line${structural === 1 ? '' : 's'}.`)
   }
+  if (markedSubtotalFigures > 0) {
+    notes.push(`${markedSubtotalFigures} figure${markedSubtotalFigures === 1 ? '' : 's'} in rows marked as subtotals ${markedSubtotalFigures === 1 ? 'was' : 'were'} sent as subtotal${markedSubtotalFigures === 1 ? '' : 's'}, never as tape lines.`)
+  }
 
   return {
     ok: true,
@@ -324,13 +351,22 @@ export function buildTapeCellsFromTable(
  * Figures to append to an existing tape from the same converted cells: the
  * selected columns of data rows only. Header rows, subtotals and total rows
  * (by role or a "Total" label, as tape creation reads them) are never
- * appended as addends.
+ * appended as addends. A column selected more than once is appended once, in
+ * the order it was first selected; equal figures in different cells are all
+ * kept.
  */
 export function selectAppendCells(
   cells: readonly ExtractedCellInput[],
   selectedCols: readonly number[],
   labelCol = 0
 ): ExtractedCellInput[] {
+  const cols: number[] = []
+  const seen = new Set<number>()
+  for (const col of selectedCols) {
+    if (seen.has(col)) continue
+    seen.add(col)
+    cols.push(col)
+  }
   const byRow = new Map<number, ExtractedCellInput[]>()
   for (const cell of cells) {
     const list = byRow.get(cell.row) ?? []
@@ -343,7 +379,7 @@ export function selectAppendCells(
     if (rowCells.some((c) => c.isHeader)) continue
     const label = String(rowCells.find((c) => c.col === labelCol)?.text ?? '').trim()
     if (/^total\b/i.test(label)) continue
-    for (const col of selectedCols) {
+    for (const col of cols) {
       const cell = rowCells.find((c) => c.col === col)
       if (!cell || cell.rowRole === 'subtotal' || cell.rowRole === 'grand_total') continue
       picked.push(cell)
@@ -356,6 +392,7 @@ export function selectAppendCells(
 export function tableDiffersFromExtraction(baseline: ExtractedTableBaseline, current: CurrentTableInput): boolean {
   if (current.headerRowCount !== baseline.headerRowCount) return true
   if ((current.mergedCells ?? []).length > 0) return true
+  if (markedSubtotalRows(current.subtotalRows, current.matrix.length).size > 0) return true
   const alignment = current.sourceAlignment
   if (!alignment || alignment.geometryEdited || !sameShape(alignment.origins, current.matrix)) return true
   if (current.matrix.length !== baseline.matrix.length) return true

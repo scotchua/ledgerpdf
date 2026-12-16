@@ -5,7 +5,7 @@
  * - Adjusting table bounding box (x0, y0, x1, y1)
  * - Adding, removing, and moving column & row boundaries
  * - Merging adjacent cells (right / down) and splitting merged cells
- * - Designating header rows (`headerRowCount`)
+ * - Designating header rows (`headerRowCount`) and marking subtotal rows
  * - Editing cell values, flipping accounting signs (`($125.00)` <-> `$125.00`),
  *   correcting column accounting periods, and picking OCR alternative candidates
  * - Full multi-step Undo / Redo stack
@@ -15,17 +15,31 @@
  * cell came from) in step with the matrix, so a native tape transfer can carry
  * printed sources only for cells that are unambiguously the extracted ones.
  * Splits and merges clear the origins they touch; bounds and divider moves mark
- * the geometry as edited. The alignment is internal and never leaves the editor
- * in saved or exported configs.
+ * the geometry as edited.
+ *
+ * Inserting or removing a row or column divider also remaps everything indexed
+ * by row or column: merged spans, marked subtotal rows and the header row
+ * count. Spans and rows away from the edit shift with their cells. A span the
+ * edit cuts through grows (insert) or shrinks (join) and its cells lose their
+ * origins; a span the join only half covers is dropped and its cells lose
+ * their origins too, so no stale span ever strips or restores an unrelated
+ * cell's source.
+ *
+ * `sourceAlignment` and `subtotalRows` are internal. They never leave the
+ * editor in saved, exported or engine-bound configs.
  *
  * Pure TypeScript with no React or JSX, so node tests can import it directly.
  */
 
-import type { TableCorrectionConfig } from '../../../../shared/document-intelligence/types';
+import type { MergedCellSpan, TableCorrectionConfig } from '../../../../shared/document-intelligence/types';
 import { cloneAlignment, identityAlignment, type CellOrigin, type TableSourceAlignment } from './table-transfer';
 
-/** A table config plus the editor's internal per-cell origin tracking. */
-export type TrackedTableConfig = TableCorrectionConfig & { sourceAlignment?: TableSourceAlignment };
+/** A table config plus the editor's internal per-cell origin tracking and subtotal marks. */
+export type TrackedTableConfig = TableCorrectionConfig & {
+  sourceAlignment?: TableSourceAlignment;
+  /** Current row indexes the reviewer marked as subtotals, ascending and unique. */
+  subtotalRows?: number[];
+};
 
 export interface TableEditorState {
   config: TrackedTableConfig;
@@ -48,13 +62,16 @@ export function cloneConfig(cfg: TrackedTableConfig): TrackedTableConfig {
   };
   if (cfg.sourceAlignment) next.sourceAlignment = cloneAlignment(cfg.sourceAlignment);
   else delete next.sourceAlignment;
+  if (Array.isArray(cfg.subtotalRows) && cfg.subtotalRows.length > 0) next.subtotalRows = [...cfg.subtotalRows];
+  else delete next.subtotalRows;
   return next;
 }
 
-/** The config as saved, exported or handed to the engine: no internal origin tracking. */
+/** The config as saved, exported or handed to the engine: no internal tracking or marks. */
 export function toPublicTableConfig(cfg: TrackedTableConfig): TableCorrectionConfig {
   const copy = cloneConfig(cfg);
   delete copy.sourceAlignment;
+  delete copy.subtotalRows;
   return copy;
 }
 
@@ -77,6 +94,93 @@ function trackOrigins(d: TrackedTableConfig, update: (origins: Array<Array<CellO
 function markGeometryEdited(d: TrackedTableConfig): void {
   if (d.sourceAlignment) d.sourceAlignment.geometryEdited = true;
 }
+
+// ------------------------------------------------- row / column remapping
+
+type Axis = 'row' | 'col';
+
+function spanStart(m: MergedCellSpan, axis: Axis): number {
+  return axis === 'row' ? m.row : m.col;
+}
+
+function spanLength(m: MergedCellSpan, axis: Axis): number {
+  return axis === 'row' ? m.rowSpan : m.colSpan;
+}
+
+function withAxis(m: MergedCellSpan, axis: Axis, start: number, length: number): MergedCellSpan {
+  return axis === 'row' ? { ...m, row: start, rowSpan: length } : { ...m, col: start, colSpan: length };
+}
+
+/** Clear the origin of every current cell a span covers. Call only when matrix and tracking agree. */
+function clearSpanOrigins(d: TrackedTableConfig, span: MergedCellSpan): void {
+  trackOrigins(d, (origins) => {
+    for (let r = Math.max(0, span.row); r < Math.min(origins.length, span.row + span.rowSpan); r++) {
+      for (let c = Math.max(0, span.col); c < Math.min(origins[r].length, span.col + span.colSpan); c++) {
+        origins[r][c] = null;
+      }
+    }
+  });
+}
+
+/**
+ * Line `split` on `axis` was divided in two and the new line inserted at
+ * `split + 1`. Spans after it shift; spans containing it grow over the new
+ * line and lose their origins. Call after the matrix and tracking are updated.
+ */
+function remapSpansForInsert(d: TrackedTableConfig, axis: Axis, split: number): void {
+  const touched: MergedCellSpan[] = [];
+  d.mergedCells = d.mergedCells.map((m) => {
+    const start = spanStart(m, axis);
+    const length = spanLength(m, axis);
+    if (start > split) return withAxis(m, axis, start + 1, length);
+    if (start + length - 1 < split) return m;
+    const grown = withAxis(m, axis, start, length + 1);
+    touched.push(grown);
+    return grown;
+  });
+  touched.forEach((m) => clearSpanOrigins(d, m));
+}
+
+/**
+ * Lines `join` and `join + 1` on `axis` became one line at `join`. Spans after
+ * them shift back; a span covering both shrinks; a span covering only one is
+ * ambiguous and dropped. Every span the join touched loses its origins. Call
+ * after the matrix and tracking are updated.
+ */
+function remapSpansForJoin(d: TrackedTableConfig, axis: Axis, join: number): void {
+  const cleared: MergedCellSpan[] = [];
+  const kept: MergedCellSpan[] = [];
+  const mapLine = (i: number) => (i > join ? i - 1 : i);
+  for (const m of d.mergedCells) {
+    const start = spanStart(m, axis);
+    const length = spanLength(m, axis);
+    const end = start + length - 1;
+    if (start > join + 1) {
+      kept.push(withAxis(m, axis, start - 1, length));
+    } else if (end < join) {
+      kept.push(m);
+    } else if (start <= join && end >= join + 1) {
+      const shrunk = withAxis(m, axis, start, length - 1);
+      cleared.push(shrunk);
+      if (shrunk.rowSpan > 1 || shrunk.colSpan > 1) kept.push(shrunk);
+    } else {
+      const from = mapLine(start);
+      cleared.push(withAxis(m, axis, from, mapLine(end) - from + 1));
+    }
+  }
+  d.mergedCells = kept;
+  cleared.forEach((m) => clearSpanOrigins(d, m));
+}
+
+function writeSubtotalRows(d: TrackedTableConfig, rows: Iterable<number>): void {
+  const list = Array.from(new Set(rows))
+    .filter((r) => Number.isSafeInteger(r) && r >= 0 && r < d.matrix.length)
+    .sort((a, b) => a - b);
+  if (list.length > 0) d.subtotalRows = list;
+  else delete d.subtotalRows;
+}
+
+// ---------------------------------------------------------------- reducers
 
 export function createInitialTableEditorState(
   matrix: string[][],
@@ -135,6 +239,7 @@ export function addColumnBoundary(state: TableEditorState, xPos: number): TableE
     const nextCols = [...d.colBoundaries, clamped].sort((a, b) => a - b);
     const insertIdx = Math.max(0, nextCols.indexOf(clamped) - 1);
     d.colBoundaries = nextCols;
+    const width = d.matrix[0]?.length ?? 0;
     // The split column and the new one have no single printed origin.
     trackOrigins(d, (origins) => {
       origins.forEach((row) => {
@@ -148,6 +253,8 @@ export function addColumnBoundary(state: TableEditorState, xPos: number): TableE
       copy.splice(Math.min(insertIdx + 1, copy.length), 0, '');
       return copy;
     });
+    const split = Math.min(insertIdx + 1, width) - 1;
+    if (split >= 0) remapSpansForInsert(d, 'col', split);
   });
 }
 
@@ -156,6 +263,7 @@ export function removeColumnBoundary(state: TableEditorState, boundaryIdx: numbe
   return pushEdit(state, (d) => {
     d.colBoundaries.splice(boundaryIdx, 1);
     const leftCol = boundaryIdx - 1;
+    const width = d.matrix[0]?.length ?? 0;
     // Two columns joined into one: the joined cells have no single printed origin.
     trackOrigins(d, (origins) => {
       origins.forEach((row) => {
@@ -173,6 +281,7 @@ export function removeColumnBoundary(state: TableEditorState, boundaryIdx: numbe
       }
       return copy;
     });
+    if (leftCol + 1 < width) remapSpansForJoin(d, 'col', leftCol);
   });
 }
 
@@ -197,12 +306,25 @@ export function addRowBoundary(state: TableEditorState, yPos: number): TableEdit
     d.rowBoundaries = nextRows;
     const colCount = d.matrix[0]?.length ?? 1;
     const at = Math.min(insertIdx + 1, d.matrix.length);
+    const split = at - 1;
     // The split row and the new one have no single printed origin.
     trackOrigins(d, (origins) => {
       if (at - 1 >= 0 && origins[at - 1]) origins[at - 1] = origins[at - 1].map(() => null);
       origins.splice(at, 0, Array<CellOrigin | null>(colCount).fill(null));
     });
     d.matrix.splice(at, 0, Array(colCount).fill(''));
+    if (split < 0) return;
+    // Both halves of a split header row stay header rows.
+    if (split < d.headerRowCount) d.headerRowCount += 1;
+    // Rows below shift down; both halves of a split subtotal row stay subtotals.
+    const marked: number[] = [];
+    for (const r of d.subtotalRows ?? []) {
+      if (r > split) marked.push(r + 1);
+      else if (r === split) marked.push(r, r + 1);
+      else marked.push(r);
+    }
+    writeSubtotalRows(d, marked);
+    remapSpansForInsert(d, 'row', split);
   });
 }
 
@@ -219,6 +341,11 @@ export function removeRowBoundary(state: TableEditorState, boundaryIdx: number):
       });
       d.matrix[topRow] = d.matrix[topRow].map((val, c) => [val, d.matrix[topRow + 1][c] || ''].filter(Boolean).join(' ').trim());
       d.matrix.splice(topRow + 1, 1);
+      // Two header rows joined are one header row.
+      if (topRow + 1 < d.headerRowCount) d.headerRowCount -= 1;
+      // Rows below shift up; the joined row is a subtotal if either part was.
+      writeSubtotalRows(d, (d.subtotalRows ?? []).map((r) => (r > topRow ? r - 1 : r)));
+      remapSpansForJoin(d, 'row', topRow);
     }
   });
 }
@@ -252,6 +379,8 @@ export function mergeCells(state: TableEditorState, row: number, col: number, ro
 
 export function splitMergedCell(state: TableEditorState, row: number, col: number): TableEditorState {
   return pushEdit(state, (d) => {
+    // Splitting never restores a printed origin, including for spans loaded with the table.
+    d.mergedCells.filter((m) => m.row === row && m.col === col).forEach((m) => clearSpanOrigins(d, m));
     d.mergedCells = d.mergedCells.filter((m) => !(m.row === row && m.col === col));
   });
 }
@@ -261,6 +390,21 @@ export function setHeaderRowCount(state: TableEditorState, count: number): Table
   return pushEdit(state, (d) => {
     d.headerRowCount = clamped;
   });
+}
+
+/** Mark or unmark one row as a subtotal. Marked rows transfer with the subtotal role. */
+export function toggleSubtotalRow(state: TableEditorState, row: number): TableEditorState {
+  if (!Number.isSafeInteger(row) || row < 0 || row >= state.config.matrix.length) return state;
+  return pushEdit(state, (d) => {
+    const marked = new Set(d.subtotalRows ?? []);
+    if (marked.has(row)) marked.delete(row);
+    else marked.add(row);
+    writeSubtotalRows(d, marked);
+  });
+}
+
+export function isSubtotalRow(config: TrackedTableConfig, row: number): boolean {
+  return (config.subtotalRows ?? []).includes(row);
 }
 
 export function editCellValue(state: TableEditorState, row: number, col: number, value: string): TableEditorState {
@@ -326,9 +470,9 @@ export function serializeTableConfig(config: TableCorrectionConfig): string {
 }
 
 /**
- * Reopen a saved config. Origin tracking is never read from JSON: a reopened
- * config from outside this editor session has no aligned cells, whatever its
- * dimensions.
+ * Reopen a saved config. Origin tracking and subtotal marks are never read
+ * from JSON: a reopened config from outside this editor session has no aligned
+ * cells, whatever its dimensions.
  */
 export function deserializeTableConfig(rawJson: string): TableCorrectionConfig {
   const parsed = JSON.parse(rawJson) as TableCorrectionConfig;

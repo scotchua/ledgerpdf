@@ -1,9 +1,15 @@
 /**
  * Milestone 30: Direct-Manipulation Interactive Table Correction UI.
  *
- * The pure reducer (bounds, dividers, merges, header rows, cell edits, sign
- * flips, column periods, undo / redo, save / reopen and origin tracking) lives
- * in `./table-editor-model`. It is re-exported here for existing callers.
+ * The pure reducer (bounds, dividers, merges, header rows, subtotal rows, cell
+ * edits, sign flips, column periods, undo / redo, save / reopen and origin
+ * tracking) lives in `./table-editor-model`. It is re-exported here for
+ * existing callers.
+ *
+ * Subtotal marks live on the tracked editor config, so they follow undo / redo,
+ * Reopen Saved Config, restored sessions (`initialState`) and every native tape
+ * transfer. They are stripped, with origin tracking, from saved and exported
+ * configs.
  */
 
 import React, { useEffect, useRef, useState } from 'react';
@@ -26,6 +32,7 @@ import {
   setColumnPeriod,
   setHeaderRowCount,
   splitMergedCell,
+  toggleSubtotalRow,
   toPublicTableConfig,
   undoTableEdit,
   type TableEditorState,
@@ -42,6 +49,7 @@ export {
   editCellValue,
   flipAccountingSign,
   flipCellSign,
+  isSubtotalRow,
   mergeCells,
   moveColumnBoundary,
   redoTableEdit,
@@ -51,6 +59,7 @@ export {
   setColumnPeriod,
   setHeaderRowCount,
   splitMergedCell,
+  toggleSubtotalRow,
   toPublicTableConfig,
   undoTableEdit,
 } from './table-editor-model';
@@ -66,7 +75,7 @@ export interface InteractiveTableCorrectorProps {
   colors: Record<string, string>;
   onSaveConfig?: (config: TableCorrectionConfig) => void;
   onHighlightBbox?: (bbox: [number, number, number, number], label: string) => void;
-  /** `config` is the exact current editor config, including origin tracking. */
+  /** `config` is the exact current editor config, including origin tracking and subtotal marks. */
   onSendColumnToTape?: (colIndex: number, matrix: string[][], config: TrackedTableConfig) => void;
   onExportCorrectedTable?: (config: TableCorrectionConfig) => void;
   /** Reports every editor state change so other actions transfer the same current table. */
@@ -97,10 +106,9 @@ export const InteractiveTableCorrector: React.FC<InteractiveTableCorrectorProps>
     }),
   );
   const [selectedCell, setSelectedCell] = useState<{ r: number; c: number }>({ r: 0, c: 0 });
-  const [subtotalRows, setSubtotalRows] = useState<Set<number>>(() => new Set());
   const [savedSnapshot, setSavedSnapshot] = useState<string>('');
   const [dragColIdx, setDragColIdx] = useState<number | null>(null);
-  // The exact config captured at Save, so Reopen restores its origin tracking too.
+  // The exact config captured at Save, so Reopen restores its origin tracking and subtotal marks too.
   const savedConfigRef = useRef<TrackedTableConfig | null>(null);
   const onStateChangeRef = useRef(onStateChange);
   onStateChangeRef.current = onStateChange;
@@ -109,6 +117,7 @@ export const InteractiveTableCorrector: React.FC<InteractiveTableCorrectorProps>
   }, [state]);
 
   const { config } = state;
+  const subtotalRows = new Set(config.subtotalRows ?? []);
   const cellKey = `${selectedCell.r}:${selectedCell.c}`;
   const candidates = config.ocrCandidates?.[cellKey] ?? [];
   const activeMerge: MergedCellSpan | undefined = config.mergedCells.find(
@@ -212,14 +221,9 @@ export const InteractiveTableCorrector: React.FC<InteractiveTableCorrectorProps>
         <button
           type="button"
           style={btn}
-          onClick={() =>
-            setSubtotalRows((prev) => {
-              const next = new Set(prev);
-              if (next.has(selectedCell.r)) next.delete(selectedCell.r);
-              else next.add(selectedCell.r);
-              return next;
-            })
-          }
+          aria-pressed={subtotalRows.has(selectedCell.r)}
+          disabled={selectedCell.r >= config.matrix.length}
+          onClick={() => setState((s) => toggleSubtotalRow(s, selectedCell.r))}
         >
           {subtotalRows.has(selectedCell.r) ? 'Unmark Subtotal Row' : 'Mark Subtotal Row'}
         </button>
