@@ -7,6 +7,10 @@ included.
 Choose **Edit a copy…** in the binder review row, then **Choose a PDF…**. Pick
 **Text** or **Image** and choose a page.
 
+Use **+** and **−** above the page to magnify small figures up to 300%.
+Focus the enlarged page and use the arrow keys to scroll. **Fit** returns
+to the original width. Zooming leaves the PDF and your draft unchanged.
+
 ## Text
 
 Tap a native text run on the page or choose its numbered row. Some runs keep
@@ -21,7 +25,9 @@ run where it is offered.
 **Find editable text** matches the editable part of each loaded run, ignoring
 case. Enter goes to the next match and Shift+Enter to the previous one. Runs not
 yet loaded are not searched, and the status line says so. **Load more text
-runs** adds them. Choose **Edit match** to begin editing the highlighted result.
+runs** adds them. **Show match** brings the highlighted text into view.
+Use **Back to search** or Escape to return with the same query and match.
+Choose **Edit match** to begin editing the highlighted result.
 **Clear** or Escape ends the search.
 
 Moving to another match while drafting pauses preview and save. During a search,

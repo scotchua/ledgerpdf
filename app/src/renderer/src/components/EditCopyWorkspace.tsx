@@ -609,16 +609,47 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
       viewport.scrollLeft += target.left + target.width / 2 - (frame.left + viewport.clientLeft + viewport.clientWidth / 2)
       viewport.scrollTop += target.top + target.height / 2 - (frame.top + viewport.clientTop + viewport.clientHeight / 2)
     }
-    const inset = 8
-    const frame = root.getBoundingClientRect()
-    const bar = pageBar.current?.isConnected ? pageBar.current.getBoundingClientRect().height : 0
-    const top = Math.max(frame.top + root.clientTop, 0) + bar + inset
-    const bottom = Math.min(frame.top + root.clientTop + root.clientHeight, window.innerHeight) - inset
-    const target = box.getBoundingClientRect()
-    const whole = magnified ? viewport.getBoundingClientRect() : target
-    const fit = (rect: DOMRect): number => rect.height > bottom - top ? rect.top - top
-      : rect.top < top ? rect.top - top : rect.bottom > bottom ? rect.bottom - bottom : 0
-    root.scrollTop += whole.height <= bottom - top ? fit(whole) : fit(target)
+    // The margin clears the shown box's ring (outline plus offset) and the viewport's focus outline,
+    // with room to spare, so neither is ever drawn under the sticky bar or past the window edge.
+    const inset = 12
+    const px = (value: string): number => {
+      const parsed = parseFloat(value)
+      return Number.isFinite(parsed) ? parsed : 0
+    }
+    // The visible band of the workspace's scroll area. The sticky bar sticks inside the workspace's
+    // top padding at its own `top` offset, and may wrap to several rows, so its stuck bottom edge is
+    // estimated from the measured padding, offset and current height. Once scrolled, the bar's real
+    // position is measured as well, so the band never starts above what the bar actually covers.
+    const band = (measured: boolean): { top: number, bottom: number } => {
+      const frame = root.getBoundingClientRect()
+      const edge = frame.top + root.clientTop
+      let top = Math.max(edge, 0)
+      const bar = pageBar.current
+      if (bar?.isConnected) {
+        const rect = bar.getBoundingClientRect()
+        const style = getComputedStyle(bar)
+        if (style.position === 'sticky') {
+          const stuck = edge + px(getComputedStyle(root).paddingTop) + px(style.top) + rect.height
+          top = Math.max(top, stuck)
+          if (measured && rect.height > 0 && rect.bottom > edge) top = Math.max(top, rect.bottom)
+        } else {
+          top += rect.height
+        }
+      }
+      const bottom = Math.min(edge + root.clientHeight, window.innerHeight)
+      return { top: top + inset, bottom: bottom - inset }
+    }
+    const place = (measured: boolean): void => {
+      const { top, bottom } = band(measured)
+      const target = box.getBoundingClientRect()
+      const whole = magnified ? viewport.getBoundingClientRect() : target
+      const fit = (rect: DOMRect): number => rect.height > bottom - top ? rect.top - top
+        : rect.top < top ? rect.top - top : rect.bottom > bottom ? rect.bottom - bottom : 0
+      const delta = whole.height <= bottom - top ? fit(whole) : fit(target)
+      if (Math.abs(delta) >= 0.5) root.scrollTop += delta
+    }
+    place(false)
+    place(true)
     viewport.focus({ preventScroll: true, focusVisible: true } as FocusOptions)
   }, [matchShown])
   // A zoom commit holds its anchor steady before paint: the selected or active target where it was on
