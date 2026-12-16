@@ -6,6 +6,7 @@ import type { EditCopyEdit, EditCopyPreview, EditCopyTargets, ImageCopyEdit, Ima
   ImageCopyPreview, ImageCopyReplaceEdit, ImageCopyReplacement, ImageCopyTargets } from '../../../shared/edit-copy'
 import { chooseOriginalOutcome, type BinderPageOriginal, type ReboundPageChoice } from '../edit-copy-original'
 import { targetAtPoint } from '../edit-copy-hit'
+import { displayedPageMatches, placedRect, placementMove, placementPageSize } from '../edit-copy-place'
 
 type Source = { sourceId: string; name: string }
 /** The verified original behind the current source, when it came from a binder page. */
@@ -110,6 +111,10 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
   const replacementInput = useRef<HTMLInputElement>(null)
   const replacementButton = useRef<HTMLButtonElement>(null)
   const moveXInput = useRef<HTMLInputElement>(null)
+  const placeButton = useRef<HTMLButtonElement>(null)
+  const pageArea = useRef<HTMLDivElement>(null)
+  const placingRef = useRef(false)
+  const cancelPlacingRef = useRef<() => void>(() => {})
   const pageImage = useRef<HTMLImageElement>(null)
   const restoreButton = useRef<HTMLButtonElement>(null)
   const doneButton = useRef<HTMLButtonElement>(null)
@@ -138,6 +143,9 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
   const [imageAction, setImageAction] = useState<'replace' | 'move'>('replace')
   const [moveX, setMoveX] = useState('')
   const [moveY, setMoveY] = useState('')
+  /** One-shot "Place on page": the next click or tap on the page sets the move distances. */
+  const [placing, setPlacing] = useState(false)
+  const [placeNote, setPlaceNote] = useState('')
   const [preview, setPreview] = useState<EditCopyPreview | null>(null)
   const [imagePreview, setImagePreview] = useState<ImageCopyPreview | null>(null)
   const [loading, setLoading] = useState(false)
@@ -166,6 +174,12 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
   // Preview is cancellable: changing the page, run, or replacement invalidates
   // its token and the late response is discarded. File dialogs/save stay locked.
   const working = choosing || choosingPng || loading || loadingMore || saving || restoring || continuing
+  const moving = imageAction === 'move'
+  // Direct placement needs the engine's visible page size in points; raster pixels are never points.
+  const placementSize = moving && selectedImage && validImageTargets
+    ? placementPageSize(selectedImage, validImageTargets.targets) : null
+  const canPlace = placementSize !== null && Boolean(validImageTargets?.pageImage)
+  placingRef.current = placing
 
   useEffect(() => {
     const prior = document.activeElement instanceof HTMLElement ? document.activeElement : null
@@ -184,7 +198,9 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
       if (event.key === 'Escape') {
         event.preventDefault()
         event.stopPropagation()
-        closeRef.current()
+        // While placing on the page, Escape only cancels placing.
+        if (placingRef.current) cancelPlacingRef.current()
+        else closeRef.current()
       } else if (event.key === 'Tab' && dialog.current && !dialog.current.contains(document.activeElement)) {
         event.preventDefault()
         const controls = [...dialog.current.querySelectorAll<HTMLElement>(
@@ -276,6 +292,9 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     setImagePreview(null)
     setError('')
     setNearbyIds([])
+    // Any change returns to ordinary page targeting.
+    setPlacing(false)
+    setPlaceNote('')
   }
 
   /** A new image use, page, mode or PDF starts again from replacement with no distances. */
@@ -312,6 +331,8 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     setReplacement('')
     setReplacementImage(null)
     resetImageAction()
+    setPlacing(false)
+    setPlaceNote('')
     setPreview(null)
     setImagePreview(null)
     setPreviewing(false)
@@ -463,6 +484,63 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     requestAnimationFrame(() => (next === 'move' ? moveXInput.current : replacementButton.current)?.focus())
   }
 
+  /** Escape while placing: stop placing only. Distances, selection and the workspace stay. */
+  const cancelPlacing = (): void => {
+    setPlacing(false)
+    setPlaceNote('Placing on the page was cancelled. The distances below are unchanged.')
+    requestAnimationFrame(() => placeButton.current?.focus({ preventScroll: true }))
+  }
+  cancelPlacingRef.current = cancelPlacing
+
+  /** Arm or disarm one-shot placement. Arming discards any preview and keeps typed distances. */
+  const togglePlacing = (): void => {
+    if (placing) {
+      setPlacing(false)
+      setPlaceNote('')
+      return
+    }
+    if (working || previewing || !canPlace) return
+    invalidate()
+    setPlacing(true)
+    requestAnimationFrame(() => pageArea.current?.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'auto' }))
+  }
+
+  // A page whose size stops being trustworthy (for example after loading more uses) cannot be placed on.
+  useEffect(() => {
+    if (placing && !canPlace) {
+      setPlacing(false)
+      setPlaceNote('Placing on the page is unavailable because this page’s size could not be confirmed. Enter distances instead.')
+    }
+  }, [placing, canPlace])
+
+  /**
+   * The one click or tap of a placement. It never changes the selected use, even over another
+   * image. A valid spot fills both distances; anything else leaves them as they were.
+   */
+  const placeFromPage = (event: React.MouseEvent<HTMLDivElement>): void => {
+    const image = pageImage.current
+    if (!placing || working || !image || !selectedImage || !validImageTargets?.pageImage) return
+    const bounds = image.getBoundingClientRect()
+    const x = event.clientX - bounds.left, y = event.clientY - bounds.top
+    if (x < 0 || y < 0 || x > bounds.width || y > bounds.height) return
+    const size = placementSize
+    invalidate()
+    requestAnimationFrame(() => placeButton.current?.focus({ preventScroll: true }))
+    if (!size || !displayedPageMatches(image.naturalWidth, image.naturalHeight, size)) {
+      setPlaceNote('The displayed page does not match this page’s size, so the click was not used. The distances below are unchanged.')
+      return
+    }
+    const result = placementMove(selectedImage.rect, size, x, y, bounds.width, bounds.height)
+    if ('problem' in result) {
+      setPlaceNote(`${result.problem} The distances below are unchanged.`)
+      return
+    }
+    setMoveX(String(result.dxPt))
+    setMoveY(String(result.dyPt))
+    setPlaceNote(`Centered the selected image use where you clicked: ${moveSummary(result.dxPt, result.dyPt)}. ` +
+      'Nothing is saved. Preview the move before saving.')
+  }
+
   const switchMode = (next: 'text' | 'image'): void => {
     if (working || next === mode) return
     invalidate()
@@ -488,6 +566,10 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
   }
 
   const selectFromPage = (event: React.MouseEvent<HTMLDivElement>): void => {
+    if (placing) {
+      placeFromPage(event)
+      return
+    }
     const image = pageImage.current
     const current = mode === 'text' ? validTargets : validImageTargets
     if (!current?.pageImage || !image || working || current.capped) return
@@ -565,7 +647,6 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
       ...(textAction === 'remove' ? { operation: 'remove' as const } : { replacement }),
       ...(substitute ? { fontStrategy: 'substitute-vera' as const } : {}) }
     : null
-  const moving = imageAction === 'move'
   const typedMove = moving && (moveX.trim() || moveY.trim()) ? moveDistances(moveX, moveY) : null
   const moveProblem = typedMove && 'problem' in typedMove ? typedMove.problem : ''
   const replaceEdit: ImageCopyReplaceEdit | null = !moving && source && validImageTargets && selectedImage && replacementImage
@@ -579,6 +660,9 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
       operation: 'move', dxPt: typedMove.dxPt, dyPt: typedMove.dyPt }
     : null
   const imageEdit: ImageCopyEdit | null = moveEdit ?? replaceEdit
+  // Where valid distances would put the selected use, before any preview. Display only; the engine decides.
+  const destination = moveEdit && selectedImage && placementSize && !imagePreview
+    ? placedRect(selectedImage.rect, placementSize, moveEdit.dxPt, moveEdit.dyPt) : null
 
   const choosePng = (): Promise<void> => pick(replacementButton.current, async () => {
     if (!source || !selectedImage || moving) return null
@@ -797,10 +881,13 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
             {showSubstitution && <p className="edit-copy-font-note">Additional runs use a different font and may change weight, style, width and spacing. Choose one exact run, then confirm the substitution before previewing.</p>}
           </div>}
           {displayedTargets && <div className="edit-copy-content">
-            <div className={`edit-copy-page${displayedTargets.pageImage && !displayedTargets.capped ? ' is-pickable' : ''}`}
-              aria-label={`Page ${pageIndex + 1} ${mode === 'text' ? 'native text' : 'image use'} positions`} onClick={selectFromPage}>
+            <div ref={pageArea} className={`edit-copy-page${placing ? ' is-placing'
+              : displayedTargets.pageImage && !displayedTargets.capped ? ' is-pickable' : ''}`}
+              aria-label={placing ? `Page ${pageIndex + 1}; click or tap where the selected image use should be centered`
+                : `Page ${pageIndex + 1} ${mode === 'text' ? 'native text' : 'image use'} positions`} onClick={selectFromPage}>
               {displayedTargets.pageImage ? <img ref={pageImage} src={imageUrl(displayedTargets.pageImage)}
-                alt={`PDF page ${pageIndex + 1}; tap a ${mode === 'text' ? 'printed text run' : 'printed image'} to choose it`} />
+                alt={placing ? `PDF page ${pageIndex + 1}; click or tap where the selected image use should be centered`
+                  : `PDF page ${pageIndex + 1}; tap a ${mode === 'text' ? 'printed text run' : 'printed image'} to choose it`} />
                 : <div className="edit-copy-no-image">Page image unavailable. Select a target by its position.</div>}
               {displayedTargets.pageImage && displayedTargets.targets.map((target) => <span key={`box:${target.id}`}
                 className={`edit-copy-target-box${target.id === displayedTargetId ? ' is-selected' : ''}`}
@@ -808,6 +895,11 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
                 style={{ left: `${target.rect[0] * 100}%`, top: `${target.rect[1] * 100}%`,
                   width: `${(target.rect[2] - target.rect[0]) * 100}%`,
                   height: `${(target.rect[3] - target.rect[1]) * 100}%` }} />)}
+              {displayedTargets.pageImage && mode === 'image' && destination && <span className="edit-copy-place-outline"
+                aria-hidden="true" data-destination-for={selectedImage?.id}
+                style={{ left: `${destination[0] * 100}%`, top: `${destination[1] * 100}%`,
+                  width: `${(destination[2] - destination[0]) * 100}%`,
+                  height: `${(destination[3] - destination[1]) * 100}%` }} />}
             </div>
             <div className="edit-copy-detail">
               {mode === 'text' && validTargets && <>
@@ -954,6 +1046,18 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
                     <p id="edit-copy-move-note">72 points is 1 inch. The image’s pixels are not changed. Up to {IMAGE_MOVE_MAX_PT} points
                       each way, with at most two decimals. The new position must be blank page area, and the move must not
                       hide or reveal anything else. Unsupported pages or images are refused with the reason.</p>
+                    {canPlace ? <>
+                      <button ref={placeButton} type="button" className="edit-copy-place-toggle" aria-pressed={placing}
+                        aria-describedby="edit-copy-place-note" disabled={!placing && (working || previewing)}
+                        onClick={togglePlacing}>Place on page</button>
+                      <p id="edit-copy-place-note" className="edit-copy-place-note">
+                        {placing
+                          ? 'Click or tap the displayed PDF page where the center of the selected image use should go. Other images are not selected while placing. Escape cancels placing.'
+                          : 'Turn on Place on page, then click or tap the displayed PDF page once. That centers the selected image use there and fills in both distances below. You still preview the move before anything is saved.'}
+                      </p>
+                    </> : <p className="edit-copy-place-note">Place on page is unavailable because this page’s size in points
+                      could not be confirmed. Enter distances instead.</p>}
+                    {placeNote && <p className="edit-copy-place-status" role="status">{placeNote}</p>}
                     <label htmlFor="edit-copy-move-x">Horizontal (points)</label>
                     <input ref={moveXInput} id="edit-copy-move-x" type="text" inputMode="decimal" value={moveX}
                       placeholder="0" disabled={working} aria-describedby="edit-copy-move-x-hint"
@@ -967,7 +1071,8 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
                       onChange={(event) => { invalidate(); setMoveY(event.target.value) }} />
                     <small id="edit-copy-move-y-hint">Positive moves down. Negative moves up.</small>
                     <p className="edit-copy-move-status" role="status" aria-live="polite">
-                      {moveProblem || (moveEdit ? `Moves the image ${moveSummary(moveEdit.dxPt, moveEdit.dyPt)}.`
+                      {moveProblem || (moveEdit ? `Moves the image ${moveSummary(moveEdit.dxPt, moveEdit.dyPt)}.` +
+                        (destination ? ' The dashed outline on the page shows the destination.' : '')
                         : 'Enter a horizontal or vertical distance.')}</p>
                   </fieldset> : <div className="edit-copy-image-replacement">
                     <button ref={replacementButton} type="button" onClick={() => void choosePng()} disabled={working || previewing}>
@@ -1049,7 +1154,9 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
           </div>}
         </>}
         {error && <p className="edit-copy-error" role="alert">{error}</p>}
-        <footer className="edit-copy-foot">Tab moves between controls. Escape closes this workspace. Every save creates a separate PDF.</footer>
+        <footer className="edit-copy-foot">{placing
+          ? 'Tab moves between controls. Escape cancels placing on the page. Every save creates a separate PDF.'
+          : 'Tab moves between controls. Escape closes this workspace. Every save creates a separate PDF.'}</footer>
       </>}
     </section>
   </div>, document.body)

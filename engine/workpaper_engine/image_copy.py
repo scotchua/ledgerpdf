@@ -223,6 +223,31 @@ def _targets(data: bytes, digest: str, index: int):
         raise
 
 
+def _visible_page_size(data: bytes, index: int, page) -> dict:
+    """Visible page width and height in PDF points, only where a move uses the same geometry.
+
+    Mirrors image_move: an upright page with the default user unit whose own crop
+    box sits inside its media box, measured identically by the renderer. Anything
+    else (rotated, scaled, inherited or disagreeing geometry) omits both sizes.
+    """
+    from .image_move import _upright_page
+
+    try:
+        with pikepdf.open(BytesIO(data)) as pdf:
+            geom, _ = _upright_page(pdf, index)
+        if page.get_rotation() != 0:
+            return {}
+        width, height = (float(v) for v in page.get_size())
+    except (ValueError, TypeError, OverflowError, pikepdf.PdfError, pdfium.PdfiumError):
+        return {}
+    crop_w, crop_h = float(geom.crop_w), float(geom.crop_h)
+    if not all(math.isfinite(v) and v > 0 for v in (crop_w, crop_h, width, height)):
+        return {}
+    if abs(width - crop_w) > .01 or abs(height - crop_h) > .01:
+        return {}
+    return {"pageWidthPt": crop_w, "pageHeightPt": crop_h}
+
+
 def image_copy_targets(command: dict) -> dict:
     data, digest = _source(command, False)
     count, provenance = _validated_pdf(data)
@@ -233,7 +258,9 @@ def image_copy_targets(command: dict) -> dict:
         raise ValueError("Target page window is out of range.")
     doc, page, found = _targets(data, digest, index)
     try:
-        visible = [item for item, *_ in found[offset:offset + limit]]
+        size = _visible_page_size(data, index, page) if found[offset:offset + limit] else {}
+        # Copies, so the identity and geometry used by preview and apply stay untouched.
+        visible = [{**item, **size} for item, *_ in found[offset:offset + limit]]
         result = {"sha256": digest, "pageCount": count, "pageIndex": index,
                   "targets": visible, "targetCount": len(found),
                   "capped": offset + limit < len(found)}

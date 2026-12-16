@@ -431,8 +431,15 @@ export interface EditCopyContinued {
 export interface ImageCopyTarget {
   id: string
   rect: [number, number, number, number]
+  /** Source raster pixels, never page points. */
   width: number
   height: number
+  /**
+   * Visible page width and height in PDF points. Present together, only on an upright page with
+   * the default user unit, using the same crop geometry an image move uses. Absent otherwise.
+   */
+  pageWidthPt?: number
+  pageHeightPt?: number
 }
 
 export interface ImageCopyTargets {

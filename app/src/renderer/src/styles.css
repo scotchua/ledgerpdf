@@ -5317,6 +5317,20 @@ button.preflight-anyway.armed:hover:not(:disabled) {
 .edit-copy-no-image { min-height: 180px; aspect-ratio: 8.5 / 11; display: grid; place-items: center; padding: 24px; text-align: center; color: var(--muted); }
 .edit-copy-target-box { position: absolute; z-index: 1; pointer-events: none; border: 1px solid rgb(18 104 126 / 0.66); background: rgb(31 160 192 / 0.08); }
 .edit-copy-target-box.is-selected { border: 2px solid #b84e00; background: rgb(255 172 55 / 0.18); }
+.edit-copy-page.is-placing { cursor: crosshair; touch-action: manipulation; outline: 2px solid var(--primary); outline-offset: 2px; }
+.edit-copy-place-outline {
+  position: absolute; z-index: 2; pointer-events: none; box-sizing: border-box;
+  border: 2px dashed #5b1f8f; background: transparent;
+  box-shadow: 0 0 0 1px #fff, inset 0 0 0 1px #fff;
+}
+.edit-copy-image-move .edit-copy-place-toggle {
+  justify-self: start; max-width: 100%; min-height: 36px; margin-top: 8px;
+  white-space: normal; overflow-wrap: anywhere; text-align: left;
+}
+.edit-copy-image-move .edit-copy-place-toggle[aria-pressed="true"] {
+  border-color: var(--primary); box-shadow: inset 0 0 0 1px var(--primary); font-weight: 600;
+}
+.edit-copy-image-move .edit-copy-place-note, .edit-copy-image-move .edit-copy-place-status { margin: 4px 0 0; }
 .edit-copy-detail { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .edit-copy-font-discovery, .edit-copy-font-choice label { display: flex; align-items: center; gap: 9px; min-height: 36px; cursor: pointer; }
 .edit-copy-font-discovery input, .edit-copy-font-choice input { flex: none; width: 18px; height: 18px; margin: 0; }
@@ -5357,6 +5371,7 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   .edit-copy-workspace button { min-height: 44px; }
   .edit-copy-font-discovery, .edit-copy-font-choice label { min-height: 44px; }
   .edit-copy-image-move input[type="text"] { min-height: 44px; }
+  .edit-copy-image-move .edit-copy-place-toggle { min-height: 44px; }
   .edit-copy-mode button { min-width: 72px; }
   .edit-copy-target-list { max-height: 34dvh; }
   .edit-copy-preview-images img { max-height: 220px; }
