@@ -127,7 +127,8 @@ export const BOUNDED_WORD_MAX_LENGTH = 32
 /**
  * True only for sane bounds of one whole interior lowercase word: `text` is nonblank printable ASCII of
  * at most 160 characters; the bounds are integers with start before end; the word is 1 to 32 letters, all
- * `a`-`z`; and a space sits directly before and directly after it (so never the first or final word).
+ * `a`-`z`; a space sits directly before and directly after it; and visible non-whitespace text appears
+ * somewhere before and somewhere after it (so never the first or final word, even with space padding).
  */
 export function wordBoundsMatch(text: unknown, wordStart: unknown, wordEnd: unknown): boolean {
   if (typeof text !== 'string' || text.length > BOUNDED_RUN_MAX_LENGTH || !PRINTABLE_ASCII.test(text) ||
@@ -137,6 +138,7 @@ export function wordBoundsMatch(text: unknown, wordStart: unknown, wordEnd: unkn
   const end = wordEnd as number
   if (start < 1 || end <= start || end - start > BOUNDED_WORD_MAX_LENGTH || end >= text.length) return false
   if (text[start - 1] !== ' ' || text[end] !== ' ') return false
+  if (text.slice(0, start).trim() === '' || text.slice(end).trim() === '') return false
   return /^[a-z]+$/.test(text.slice(start, end))
 }
 

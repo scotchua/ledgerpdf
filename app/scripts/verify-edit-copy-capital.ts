@@ -110,6 +110,8 @@ assert.equal(wordBoundsMatch('net-rate and', 4, 8), false, 'no space before')
 assert.equal(wordBoundsMatch('net rate-and', 4, 8), false, 'no space after')
 assert.equal(wordBoundsMatch('net rate', 4, 8), false, 'word ends the run')
 assert.equal(wordBoundsMatch('   ', 1, 2), false, 'blank run')
+assert.equal(wordBoundsMatch('  rate due', 2, 6), false, 'only padding precedes the word')
+assert.equal(wordBoundsMatch('net rate  ', 4, 8), false, 'only padding follows the word')
 assert.equal(wordBoundsMatch('', 0, 0), false, 'empty run')
 const word32 = `net ${'a'.repeat(32)} due`
 const word33 = `net ${'a'.repeat(33)} due`
