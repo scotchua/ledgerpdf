@@ -191,7 +191,9 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     return () => document.removeEventListener('keydown', onDocumentKey, true)
   }, [])
   // Runs in the same commit that renders the chosen run's full text, before paint, so typing starts in
-  // the field (and, for one bounded word, replaces exactly that word) with no frame-delayed race.
+  // the field (and, for one bounded word, replaces exactly that word) with no frame-delayed race. The
+  // field is then scrolled into view synchronously (nearest, instant) inside the workspace's own scroll
+  // area, so a short window never leaves the focused field below the visible workspace.
   useLayoutEffect(() => {
     if (!replacementFocus) return
     const input = replacementInput.current
@@ -199,6 +201,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     input.focus({ preventScroll: true })
     const { start, end } = replacementFocus
     if (start !== undefined && end !== undefined && end <= input.value.length) input.setSelectionRange(start, end)
+    input.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' })
   }, [replacementFocus])
   useEffect(() => { if (saved) doneButton.current?.focus() }, [saved])
   useEffect(() => { if (restoreConfirm) restoreButton.current?.focus() }, [restoreConfirm])
