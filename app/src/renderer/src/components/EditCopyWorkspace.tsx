@@ -681,6 +681,33 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     setScale(String(next))
   }
 
+  /**
+   * Nudge one typed distance by 1 point (Shift 10) in exact hundredths. Blank counts as zero. Malformed,
+   * overprecise or out-of-limit results leave both fields untouched; the other axis is never rewritten.
+   */
+  const nudgeMove = (axis: 'x' | 'y', sign: 1 | -1, large: boolean): void => {
+    if (!moving || !selectedImage || !validImageTargets || working || saveInFlight.current ||
+        placing || placingRef.current) return
+    const current = parseImageMoveDistance(axis === 'x' ? moveX : moveY)
+    if (current === null || Number(current.toFixed(2)) !== current) return
+    const hundredths = Math.round(current * 100) + sign * (large ? 1000 : 100)
+    if (Math.abs(hundredths) > IMAGE_MOVE_MAX_PT * 100) return
+    const next = String(hundredths / 100 + 0)
+    invalidate()
+    if (axis === 'x') setMoveX(next)
+    else setMoveY(next)
+  }
+
+  /** Arrow keys on a nudge button nudge in that direction; focus stays and the page does not scroll. */
+  const nudgeKeys = (event: React.KeyboardEvent<HTMLButtonElement>): void => {
+    if (event.nativeEvent.isComposing || event.ctrlKey || event.altKey || event.metaKey) return
+    const step = event.key === 'ArrowLeft' ? ['x', -1] as const : event.key === 'ArrowRight' ? ['x', 1] as const
+      : event.key === 'ArrowUp' ? ['y', -1] as const : event.key === 'ArrowDown' ? ['y', 1] as const : null
+    if (!step) return
+    event.preventDefault()
+    nudgeMove(step[0], step[1], event.shiftKey)
+  }
+
   /** Escape while placing: stop placing only. Distances, selection and the workspace stay. */
   const cancelPlacing = (): void => {
     placingRef.current = false
@@ -1471,6 +1498,15 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
                       aria-invalid={moveProblem.includes('vertical') || undefined}
                       onChange={(event) => { invalidate(); setMoveY(event.target.value) }} />
                     <small id="edit-copy-move-y-hint">Positive moves down. Negative moves up.</small>
+                    <div className="edit-copy-nudge" role="group" aria-label="Fine position"
+                      aria-describedby="edit-copy-nudge-hint">
+                      {([['Nudge left', '←', 'x', -1], ['Nudge right', '→', 'x', 1],
+                        ['Nudge up', '↑', 'y', -1], ['Nudge down', '↓', 'y', 1]] as const).map(([label, glyph, axis, sign]) =>
+                        <button key={label} type="button" aria-label={label} disabled={working || placing}
+                          onKeyDown={nudgeKeys} onClick={(event) => nudgeMove(axis, sign, event.shiftKey)}>
+                          <span aria-hidden="true">{glyph}</span></button>)}
+                    </div>
+                    <small id="edit-copy-nudge-hint">Nudge 1 point, Shift for 10. Arrow keys work on these buttons.</small>
                     <p className="edit-copy-move-status" role="status" aria-live="polite">
                       {moveProblem || (moveEdit ? `Moves the image ${moveSummary(moveEdit.dxPt, moveEdit.dyPt)}.` +
                         (destination ? ' The dashed outline on the page shows the destination.' : '')

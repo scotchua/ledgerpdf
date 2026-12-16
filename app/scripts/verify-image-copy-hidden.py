@@ -7,6 +7,7 @@ are disposable. The test never opens a native dialog or activates a window.
 from hashlib import sha256
 from pathlib import Path
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -130,6 +131,217 @@ print(json.dumps({'before': pixels(sys.argv[1]), 'after': pixels(sys.argv[2])}))
     assert before[0] == after[0] and before[2] == after[2] and red(after[0]) and red(after[2]), result
 
 
+NUDGES = {'left': 'Nudge left', 'right': 'Nudge right', 'up': 'Nudge up', 'down': 'Nudge down'}
+# Scroll offsets of the element, every ancestor and the window; arrow nudges must not change them.
+SCROLLS = '''el => { const s = [];
+    for (let n = el; n; n = n.parentElement) s.push(n.scrollTop, n.scrollLeft);
+    return [...s, scrollX, scrollY] }'''
+
+
+def tidy(field, want):
+    """A nudged axis holds want as plain text: no float artifacts, exponent or negative zero."""
+    value = field.input_value()
+    assert re.fullmatch(r'-?(0|[1-9]\d*)(\.\d{1,2})?', value) and float(value) == want \
+        and not (want == 0 and value.startswith('-')), f'nudged value {value!r} is not {want}'
+
+
+def focused(locator):
+    return locator.evaluate('el => el === document.activeElement')
+
+
+def distances_changed(page, before):
+    page.wait_for_function('''b => ['edit-copy-move-x', 'edit-copy-move-y']
+        .map(id => document.getElementById(id)?.value).some((v, i) => v !== b[i])''', arg=list(before), timeout=10000)
+
+
+def nudge_controls(panel, move_x, move_y):
+    buttons = {key: panel.get_by_role('button', name=name, exact=True) for key, name in NUDGES.items()}
+    buttons['right'].wait_for(timeout=30000)
+    for key, name in NUDGES.items():
+        assert buttons[key].count() == 1 and buttons[key].get_attribute('aria-label') == name, f'missing {name}'
+    group = buttons['right'].locator('xpath=ancestor::*[@role="group" or self::fieldset][1]')
+    assert all(group.get_by_role('button', name=n, exact=True).count() == 1 for n in NUDGES.values()), \
+        'nudge buttons are not one group'
+    assert not group.locator('input').count() and group.evaluate('''g => !!(g.getAttribute('aria-label') ||
+        g.getAttribute('aria-labelledby') || g.querySelector(':scope > legend'))'''), 'nudge group is not its own named group'
+    hint = move_x.locator('xpath=ancestor::fieldset[1]').inner_text()
+    assert re.search('arrow', hint, re.I) and 'Shift' in hint, f'no visible keyboard nudge hint: {hint}'
+    assert (move_x.input_value(), move_y.input_value()) == ('', ''), 'move distances did not start blank'
+    return buttons, group
+
+
+def tap(page, button):
+    """Touch-tap one nudge button; it must be at least 44 px, on screen and uncovered."""
+    cdp = page.context.new_cdp_session(page)
+    try:  # Enable before measuring so touch layout cannot shift the button.
+        cdp.send('Emulation.setTouchEmulationEnabled', {'enabled': True, 'maxTouchPoints': 1})
+        button.scroll_into_view_if_needed()
+        box = stable_box(page, button)
+        assert box['width'] >= 44 and box['height'] >= 44, f'nudge touch target too small: {box}'
+        assert box['x'] >= 0 and box['x'] + box['width'] <= page.evaluate('innerWidth') + .5, f'nudge off screen: {box}'
+        x, y = box['x'] + box['width'] / 2, box['y'] + box['height'] / 2
+        hit = page.evaluate('([x, y]) => document.elementFromPoint(x, y)?.closest("button")?.getAttribute("aria-label")', [x, y])
+        assert hit == button.get_attribute('aria-label'), f'nudge covered by {hit}'
+        cdp.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [{'x': x, 'y': y, 'id': 1}]})
+        cdp.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
+    finally:
+        cdp.send('Emulation.setTouchEmulationEnabled', {'enabled': False})
+        cdp.detach()
+
+
+def check_nudge_keyboard(page, panel, move_x, move_y, preview, save, moved):
+    b, _ = nudge_controls(panel, move_x, move_y)
+    fields = {'x': move_x, 'y': move_y}
+    xy = lambda: (move_x.input_value(), move_y.input_value())
+    b['right'].focus()
+    page.keyboard.press('Enter')
+    tidy(move_x, 1)
+    assert move_y.input_value() == '' and focused(b['right']), 'Enter nudge rewrote y or lost focus'
+    page.keyboard.press('Space')
+    tidy(move_x, 2)
+    last = 'right'
+    # Arrows act on any nudge button, keep focus there and never scroll; blank y starts at zero.
+    for name, key, axis, want in (('right', 'Shift+ArrowDown', 'y', 10), ('up', 'ArrowLeft', 'x', 1),
+                                  ('left', 'ArrowLeft', 'x', 0), ('left', 'ArrowLeft', 'x', -1),
+                                  ('left', 'ArrowRight', 'x', 0), ('down', 'Shift+ArrowUp', 'y', 0)):
+        if name != last:
+            b[name].focus()
+            last = name
+        other = fields['y' if axis == 'x' else 'x']
+        kept, scrolls = other.input_value(), b[name].evaluate(SCROLLS)
+        page.keyboard.press(key)
+        tidy(fields[axis], want)
+        assert other.input_value() == kept, f'{key} rewrote the untouched axis'
+        assert focused(b[name]), f'{key} moved focus off {NUDGES[name]}'
+        assert b[name].evaluate(SCROLLS) == scrolls, f'{key} scrolled the page'
+    zero = xy()
+    assert preview.is_disabled(), 'returning to zero offered a preview'
+    for key in ('Control+ArrowRight', 'Alt+ArrowDown', 'Meta+ArrowUp', 'Control+Shift+ArrowRight'):
+        page.keyboard.press(key)
+        assert xy() == zero, f'{key} nudged'
+    page.keyboard.press('Tab')
+    assert not focused(b['down']) and xy() == zero, 'Tab was captured by the nudge buttons'
+
+    # Text fields keep their caret keys; no global arrow shortcut.
+    move_x.fill('0.07')
+    move_y.fill('-5.50')
+    # Start at an exact caret position independent of the platform's End binding.
+    move_x.focus()
+    move_x.evaluate('el => el.setSelectionRange(4, 4)')
+    move_x.press('ArrowLeft')
+    assert move_x.evaluate('el => [el.selectionStart, el.selectionEnd]') == [3, 3]
+    move_x.press('Shift+ArrowLeft')
+    assert move_x.evaluate('el => [el.selectionStart, el.selectionEnd]') == [2, 3]
+    move_x.press('ArrowUp')
+    move_y.press('ArrowDown')
+    assert xy() == ('0.07', '-5.50'), 'arrow keys in a distance field nudged'
+
+    for name, mods, want in (('right', [], 1.07), ('left', [], .07), ('left', ['Shift'], -9.93), ('right', ['Shift'], .07)):
+        b[name].click(modifiers=mods)
+        tidy(move_x, want)
+        assert move_y.input_value() == '-5.50', 'nudge rewrote the untouched axis'
+    b['up'].click()
+    tidy(move_y, -6.5)
+    for text in ('abc', '1.234', '1e2', '1.2.3'):
+        move_x.fill(text)
+        b['right'].click()
+        assert move_x.input_value() == text, f'nudge replaced malformed or overprecise {text!r}'
+    for text, name, mods in (('1440', 'right', []), ('-1440', 'left', ['Shift']), ('1435', 'right', ['Shift'])):
+        move_x.fill(text)
+        b[name].click(modifiers=mods)
+        value = move_x.input_value()
+        assert abs(float(value)) <= 1440 and (value == text or text == '1435'), \
+            f'nudge from {text} passed the distance limit: {value}'
+
+    # Inactive while placing; a nudge after placing clears the place summary.
+    move_x.fill('0')
+    move_y.fill('0')
+    toggle = place_toggle(panel)
+    arm(toggle)
+    held = xy()
+    for button in b.values():  # Disabled or hidden is fine; a direct activation must not nudge.
+        if button.count():
+            button.evaluate('el => el.click()')
+    assert xy() == held, 'nudge acted while placing'
+    arm(toggle)
+    got = place_on_page(page, panel, move_x, move_y, .50, .62)
+    status = panel.locator('.edit-copy-place-status').filter(has_text='Centered')
+    assert status.count() == 1 and not armed(toggle), 'placement summary missing'
+    kept = move_y.input_value()
+    b['right'].click()
+    tidy(move_x, round(got[0] + 1, 2))
+    assert move_y.input_value() == kept, 'nudge rewrote the placed vertical distance'
+    assert not status.count(), 'stale place summary survived a nudge'
+
+    # A nudge racing a preview never leaves a preview of other distances.
+    move_x.fill('20')
+    move_y.fill('100')
+    preview.evaluate('(p, n) => { p.click(); n.click() }', b['right'].element_handle())
+    page.wait_for_function('''() => ![...document.querySelectorAll('.edit-copy-workspace button')]
+        .some(b => b.textContent.trim() === 'Previewing…')''', timeout=30000)
+    if save.count() and save.is_enabled():
+        assert move_x.input_value() == '20', 'nudge during preview kept a stale preview'
+    else:
+        tidy(move_x, 21)
+        preview.click()
+        save.wait_for(timeout=30000)
+    x = move_x.input_value()
+    region = panel.get_by_role('region', name='Image move preview')
+    assert f'Moves {x} points right and 100 points down' in region.inner_text(), region.inner_text()
+    b['right'].focus()
+    page.keyboard.press('ArrowRight')
+    tidy(move_x, float(x) + 1)
+    assert focused(b['right']), 'nudge after preview moved focus'
+    assert not save.count() or save.is_disabled(), 'nudge kept a stale move preview'
+    assert not moved.exists(), 'nudge wrote a copy'
+    print('PASS image move nudge keyboard/mouse, limits, placing, race and stale preview', flush=True)
+
+
+def check_nudge_touch(page, panel, move_x, move_y, preview, save, moved):
+    b, group = nudge_controls(panel, move_x, move_y)
+    xy = lambda: (move_x.input_value(), move_y.input_value())
+
+    def tapped(name, field, want, other):
+        kept, before = other.input_value(), xy()
+        tap(page, b[name])
+        distances_changed(page, before)
+        tidy(field, want)
+        assert other.input_value() == kept, f'{NUDGES[name]} rewrote the untouched axis'
+
+    for name, field, want, other in (('right', move_x, 1, move_y), ('down', move_y, 1, move_x),
+                                     ('up', move_y, 0, move_x), ('left', move_x, 0, move_y)):
+        tapped(name, field, want, other)
+    assert preview.is_disabled(), 'returning to zero offered a preview'
+    page.set_viewport_size({'width': 660, 'height': 300})
+    try:
+        overflow = group.evaluate('''g => { const f = g.closest('fieldset'), d = document.scrollingElement,
+            r = g.getBoundingClientRect(), o = f.getBoundingClientRect();
+            return [d.scrollWidth - d.clientWidth, f.scrollWidth - f.clientWidth,
+                    r.right - Math.min(o.right, innerWidth), o.left - r.left] }''')
+        assert max(overflow) <= 1, f'horizontal overflow at 660x300: {overflow}'
+        tapped('right', move_x, 1, move_y)
+        tapped('left', move_x, 0, move_y)
+        b['down'].scroll_into_view_if_needed()
+        b['down'].focus()
+        for key, field, want, other in (('ArrowDown', move_y, 1, move_x), ('ArrowUp', move_y, 0, move_x),
+                                        ('ArrowRight', move_x, 1, move_y), ('ArrowLeft', move_x, 0, move_y)):
+            kept, scrolls = other.input_value(), b['down'].evaluate(SCROLLS)
+            page.keyboard.press(key)
+            tidy(field, want)
+            assert other.input_value() == kept and focused(b['down']), f'{key} rewrote y or lost focus'
+            assert b['down'].evaluate(SCROLLS) == scrolls, f'{key} scrolled at 660x300'
+    finally:
+        page.set_viewport_size({'width': 768, 'height': 1024})
+    move_x.fill('20')
+    move_y.fill('100')
+    preview.click()
+    save.wait_for(timeout=30000)
+    tapped('down', move_y, 101, move_x)
+    assert not save.count() or save.is_disabled(), 'touch nudge kept a stale move preview'
+    assert not moved.exists(), 'nudge wrote a copy'
+    print('PASS image move nudge touch, 660x300 and stale preview', flush=True)
+
+
 def check_move(page, binder, source, moved, touch=False):
     binder_hash, source_hash = digest(binder), digest(source)
     if touch:
@@ -148,6 +360,7 @@ def check_move(page, binder, source, moved, touch=False):
     move_x, move_y = panel.locator('#edit-copy-move-x'), panel.locator('#edit-copy-move-y')
     preview = panel.get_by_role('button', name='Preview image move')
     save = panel.get_by_role('button', name='Save moved image as a new PDF…')
+    (check_nudge_touch if touch else check_nudge_keyboard)(page, panel, move_x, move_y, preview, save, moved)
     move_x.fill('20')
     move_y.fill('100')
     preview.click()
