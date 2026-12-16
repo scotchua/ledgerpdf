@@ -153,7 +153,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
   /** A fresh object per run choice, so choosing the same run again still refocuses. */
   const [replacementFocus, setReplacementFocus] = useState<{ start?: number; end?: number } | null>(null)
 
-  const selected = mode === 'text' ? targets?.targets.find((item) => item.id === targetId) ?? null : null
+  const selected =mode === 'text' ? targets?.targets.find((item) => item.id === targetId) ?? null : null
   const selectedImage = mode === 'image' ? imageTargets?.targets.find((item) => item.id === imageTargetId) ?? null : null
   const validTargets = mode === 'text' && targets?.pageIndex === pageIndex ? targets : null
   const validImageTargets = mode === 'image' && imageTargets?.pageIndex === pageIndex ? imageTargets : null
@@ -559,11 +559,12 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
           (request.fontStrategy === 'substitute-vera' &&
             (result.fontStrategy !== 'substitute-vera' || result.sourceFont !== selected?.sourceFont ||
              result.replacementFont !== selected?.replacementFont || !result.beforeImage || !result.afterImage)) ||
-          // A bounded word preview must be that run, that word, at the same width and length.
+          // A bounded word preview must be that run and that exact word: both offsets present and equal to the
+          // selected target's, at the same width and length. Offsets on a preview of an unbounded target fail too.
           ((result.wordStart !== undefined || result.wordEnd !== undefined || isBounded(selected)) &&
-            (!isBounded(selected) || result.before !== selected?.text ||
-             (result.wordStart !== undefined && result.wordStart !== selected?.wordStart) ||
-             (result.wordEnd !== undefined && result.wordEnd !== selected?.wordEnd) ||
+            (!isBounded(selected) || selected?.wordStart === undefined || selected?.wordEnd === undefined ||
+             result.before !== selected?.text ||
+             result.wordStart !== selected?.wordStart || result.wordEnd !== selected?.wordEnd ||
              result.fitQualified !== undefined || result.lengthChanged !== undefined))) {
         throw new Error('The preview no longer matches this edit. Preview it again.')
       }

@@ -61,7 +61,7 @@ export function originalDigitDetailsMatch(
 
 /**
  * Ordinary discovery may also flag a run whose font stays untouched and whose only
- * edit is its final lowercase word (or, with `wordStart`/`wordEnd`, one bounded nonfinal word)
+ * edit is its final lowercase word (or, with `wordStart`/`wordEnd`, one bounded interior word)
  * respelled with letters the font already embeds at exactly the same advances. Not a substitution; replace-only, same letter count.
  * `replacementLetters` maps each letter of that word to the letters it may become at exactly
  * the same advance.
@@ -89,12 +89,14 @@ export function originalDigitDetailsMatch(
  * space around it at preview, and a result carries only `fitQualified`.
  *
  * A word target may instead carry `wordStart` and `wordEnd`: zero-based offsets (end exclusive) of one
- * nonfinal lowercase word inside the full printable ASCII run text, directly followed by a space. Such a
- * target has its own id and the rect of that word, but its replacement is still the whole run. Only that
- * word may change, letter for letter, to offered `replacementLetters`; the length, every character before
- * and after it (including the same word elsewhere in the run) and its case stay exactly as they are. It
- * never carries `fitQualified`, `fitLetters`, `lengthChange`, `lengthChanged` or `initialCapital`. Without
- * the bounds every rule above applies unchanged.
+ * interior word of 1 to 32 lowercase letters inside the full run text, which is nonblank printable ASCII
+ * of at most 160 characters. The word has a space directly before it and directly after it, so it is
+ * never the first or final word. Such a target has its own id and the rect of that word, but its
+ * replacement is still the whole run. Only that word may change, letter for letter, to offered
+ * `replacementLetters`; the length, every character before and after it (including the same word
+ * elsewhere in the run) and its case stay exactly as they are, and at least one letter must change. It
+ * never carries `fitQualified`, `fitLetters`, `lengthChange`, `lengthChanged` or `initialCapital`. A
+ * preview or saved result of it carries both offsets. Without the bounds every rule above applies unchanged.
  */
 export interface LengthChange {
   letters: string[]
@@ -110,27 +112,31 @@ export interface OriginalFontWordDetails {
   lengthChange?: LengthChange
   lengthChanged?: true
   initialCapital?: string
-  /** Zero-based offset of a bounded nonfinal word in the run text. Always paired with `wordEnd`. */
+  /** Zero-based offset of a bounded interior word in the run text; the character before it is a space. Always paired with `wordEnd`. */
   wordStart?: number
   /** Exclusive end offset of that word; the character there is a space. */
   wordEnd?: number
 }
 
 const PRINTABLE_ASCII = /^[\x20-\x7e]+$/
+/** Longest run text, in characters, that may carry word bounds. */
+export const BOUNDED_RUN_MAX_LENGTH = 160
+/** Longest bounded word, in letters. */
+export const BOUNDED_WORD_MAX_LENGTH = 32
 
 /**
- * True only for sane bounds of one whole nonfinal lowercase word in printable ASCII `text`: integers,
- * start before end, the word all `a`-`z`, at the start of the run or after a space, and followed by a
- * space (so never the final word).
+ * True only for sane bounds of one whole interior lowercase word: `text` is nonblank printable ASCII of
+ * at most 160 characters; the bounds are integers with start before end; the word is 1 to 32 letters, all
+ * `a`-`z`; and a space sits directly before and directly after it (so never the first or final word).
  */
 export function wordBoundsMatch(text: unknown, wordStart: unknown, wordEnd: unknown): boolean {
-  if (typeof text !== 'string' || !PRINTABLE_ASCII.test(text)) return false
+  if (typeof text !== 'string' || text.length > BOUNDED_RUN_MAX_LENGTH || !PRINTABLE_ASCII.test(text) ||
+      text.trim() === '') return false
   if (!Number.isSafeInteger(wordStart) || !Number.isSafeInteger(wordEnd)) return false
   const start = wordStart as number
   const end = wordEnd as number
-  if (start < 0 || end <= start || end >= text.length) return false
-  if (start > 0 && text[start - 1] !== ' ') return false
-  if (text[end] !== ' ') return false
+  if (start < 1 || end <= start || end - start > BOUNDED_WORD_MAX_LENGTH || end >= text.length) return false
+  if (text[start - 1] !== ' ' || text[end] !== ' ') return false
   return /^[a-z]+$/.test(text.slice(start, end))
 }
 
@@ -220,9 +226,10 @@ function letterMapMatches(letters: unknown): boolean {
 
 /**
  * Bounded word details are checked against the run text they describe. A target needs its text and its
- * same-advance offers; a preview or saved result needs `before`, and its `after` may differ only inside
- * the word, letter for letter, in lowercase (and only to offered letters when offers are present). Bounds
- * with no text to check, half a pair or any width, length or capital field fail closed.
+ * same-advance offers; a preview or saved result needs `before`, and its `after` must differ from it only
+ * inside the word, letter for letter, in lowercase (and only to offered letters when offers are present).
+ * An unchanged `after` fails, with or without offers. Bounds with no text to check, half a pair or any
+ * width, length or capital field fail closed.
  */
 function boundedWordDetailsMatch(
   details: OriginalFontDigitDetails & OriginalFontWordDetails & OriginalFontWordContext
@@ -238,6 +245,7 @@ function boundedWordDetailsMatch(
   const before = details.before as string
   if (!wordBoundsMatch(before, wordStart, wordEnd) || typeof details.after !== 'string') return false
   const after = details.after
+  if (after === before) return false
   if (details.replacementLetters !== undefined)
     return isBoundedWordReplacement(before, details.replacementLetters, after, wordStart, wordEnd)
   if (after.length !== before.length || !PRINTABLE_ASCII.test(after)) return false

@@ -536,6 +536,9 @@ def _inner_targets(source_hash, page_index, ordinal, entry, info, text, indexes,
 
 def _inner_targets_checked(source_hash, page_index, ordinal, entry, info, text, indexes, textpage, bounds,
                            run_rect, matrix, kinds, all_bounds, own, clip, geom, row, base) -> list[tuple[dict, dict]]:
+    # A run longer than the engine's replacement limit could never be saved whole: offer nothing inside it.
+    if len(text) > core.MAX_REPLACEMENT:
+        return []
     # ASCII only: one character is one code unit everywhere, so the offsets mean the same to every caller.
     if len(indexes) != len(text) or any(not " " <= char <= "~" for char in text):
         return []
