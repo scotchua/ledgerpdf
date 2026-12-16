@@ -7,6 +7,9 @@
  *     && node out/verify-document-intelligence-tape-bridge.cjs
  *
  * Pure session-model checks: no GUI, no engine process, no network, no files.
+ * Also covers the shared edited-table conversion (table-transfer.ts) through the
+ * real table editor reducers, so Tables Send and Workpapers Create / Append are
+ * checked against the same current matrix.
  */
 import assert from 'node:assert/strict'
 import {
@@ -27,6 +30,30 @@ import {
   type TapeSource
 } from '../src/renderer/src/session'
 import { followUpFootingException, isFootingOpen } from '../src/renderer/src/footing-exceptions'
+import {
+  baselineFromExtractedTable,
+  buildTapeCellsFromTable,
+  selectAppendCells,
+  tableDiffersFromExtraction,
+  type ExtractedTableBaseline,
+  type TableTransferResult
+} from '../src/renderer/src/components/DocumentIntelligence/table-transfer'
+import {
+  addColumnBoundary,
+  addRowBoundary,
+  adjustTableBbox,
+  createInitialTableEditorState,
+  deserializeTableConfig,
+  editCellValue,
+  mergeCells,
+  moveColumnBoundary,
+  removeRowBoundary,
+  serializeTableConfig,
+  splitMergedCell,
+  toPublicTableConfig,
+  undoTableEdit,
+  type TableEditorState
+} from '../src/renderer/src/components/DocumentIntelligence/table-editor-model'
 
 let failures = 0
 let passed = 0
@@ -438,6 +465,290 @@ check('append resolves ambiguous origins without guessing', () => {
   assert.equal(tapeOf(fromOther.session, openTape).entries.at(-1)?.source, undefined)
   const fromActive = appendCellsToSessionTape(dup, openTape, 'pA0dup', [c])
   assert.equal(tapeOf(fromActive.session, openTape).entries.at(-1)?.source?.page, 'pA0dup')
+})
+
+// ------------------------------------- current edited table to native tapes
+
+function xref(box: [number, number, number, number]): ExtractedCellInput['sourceRef'] {
+  return { fileSha256: SHA_A, pageIndex: 0, box: [...box] as [number, number, number, number], provenance: 'extracted' }
+}
+
+/** Engine-shaped extraction: duplicate 500.00 amounts on rows 2 and 3, printed total 2,000.00. */
+function extractedItem(): any {
+  return {
+    tableId: 'tbl-exp',
+    pageIndex: 0,
+    matrix: [['Account', 'Amount'], ['Rent', '1,000.00'], ['Repairs', '500.00'], ['Supplies', '500.00'], ['Total', '2,000.00']],
+    cells: [
+      { row: 0, col: 0, rowSpan: 1, colSpan: 1, text: 'Account', isHeader: true, rowRole: 'header', sourceRef: null },
+      { row: 0, col: 1, rowSpan: 1, colSpan: 1, text: 'Amount', isHeader: true, rowRole: 'header', sourceRef: null },
+      { row: 1, col: 0, rowSpan: 1, colSpan: 1, text: 'Rent', isHeader: false, rowRole: 'data', sourceRef: null },
+      { row: 1, col: 1, rowSpan: 1, colSpan: 1, text: '1,000.00', isHeader: false, rowRole: 'data', sourceRef: xref(BOX_1) },
+      { row: 2, col: 0, rowSpan: 1, colSpan: 1, text: 'Repairs', isHeader: false, rowRole: 'data', sourceRef: null },
+      { row: 2, col: 1, rowSpan: 1, colSpan: 1, text: '500.00', isHeader: false, rowRole: 'data', sourceRef: xref(BOX_2) },
+      { row: 3, col: 0, rowSpan: 1, colSpan: 1, text: 'Supplies', isHeader: false, rowRole: 'data', sourceRef: null },
+      { row: 3, col: 1, rowSpan: 1, colSpan: 1, text: '500.00', isHeader: false, rowRole: 'data', sourceRef: xref(BOX_3) },
+      { row: 4, col: 0, rowSpan: 1, colSpan: 1, text: 'Total', isHeader: false, rowRole: 'grand_total', sourceRef: null },
+      { row: 4, col: 1, rowSpan: 1, colSpan: 1, text: '2,000.00', isHeader: false, rowRole: 'grand_total', sourceRef: xref(BOX_T) }
+    ]
+  }
+}
+const BINDING = { key: 'doc.pdf#1', filePath: 'doc.pdf', binderPageId: 'pA0' }
+
+function loadedTable(item: any = extractedItem()): { baseline: ExtractedTableBaseline; editor: TableEditorState } {
+  const baseline = baselineFromExtractedTable(item, BINDING)
+  assert.ok(baseline, 'extraction loads')
+  const editor = createInitialTableEditorState(baseline.matrix, { tableId: baseline.tableId, headerRowCount: baseline.headerRowCount })
+  return { baseline, editor }
+}
+function convert(baseline: ExtractedTableBaseline, config: Parameters<typeof buildTapeCellsFromTable>[1]): Extract<TableTransferResult, { ok: true }> {
+  const res = buildTapeCellsFromTable(baseline, config)
+  assert.ok(res.ok, res.ok ? '' : res.error)
+  return res
+}
+function at(cells: readonly ExtractedCellInput[], row: number, col: number): ExtractedCellInput {
+  const found = cells.find((c) => c.row === row && c.col === col)
+  assert.ok(found, `cell ${row},${col}`)
+  return found
+}
+function createFrom(cells: readonly ExtractedCellInput[], selectedCols = [1], session: Session = baseSession()) {
+  return createSessionTapeFromTableColumns(session, { pageId: 'pA0', title: 'Expenses', cells, selectedCols, labelCol: 0 })
+}
+function lines(tape: Tape): Array<[number, string, TapeSource['rect'] | undefined]> {
+  return tape.entries.map((e): [number, string, TapeSource['rect'] | undefined] => [e.value, e.op, e.source?.rect])
+}
+function openFor(session: Session, tapeId: string) {
+  return (session.footingExceptions ?? []).filter((fx) => fx.tapeId === tapeId && isFootingOpen(fx))
+}
+
+check('an untouched extracted table keeps every verified source and its header and total roles', () => {
+  const { baseline, editor } = loadedTable()
+  assert.equal(baseline.headerRowCount, 1)
+  assert.equal(tableDiffersFromExtraction(baseline, editor.config), false)
+  const conv = convert(baseline, editor.config)
+  assert.equal(conv.keptSourceRefs, 4)
+  assert.equal(conv.droppedSourceRefs, 0)
+  assert.deepEqual(conv.notes, [])
+  assert.equal(at(conv.cells, 0, 1).isHeader, true)
+  assert.equal(at(conv.cells, 4, 1).rowRole, 'grand_total')
+  const res = createFrom(conv.cells)
+  const tape = tapeOf(res.session, res.tapeId)
+  assert.deepEqual(lines(tape), [[1000, '+', BOX_1], [500, '+', BOX_2], [500, '+', BOX_3]])
+  assert.equal(tape.footing?.expectedCents, 200000)
+  assert.deepEqual(tape.footing?.statedSource?.rect, BOX_T)
+  assert.equal(res.statedSourceLinked, true)
+  assert.equal(res.session.footingExceptions, undefined)
+})
+
+check('a one-cent correction is a manual line; the original printed total stays linked and the finding stays open', () => {
+  const loaded = loadedTable()
+  const editor = editCellValue(loaded.editor, 2, 1, '500.01')
+  assert.equal(tableDiffersFromExtraction(loaded.baseline, editor.config), true)
+  const conv = convert(loaded.baseline, editor.config)
+  assert.equal(at(conv.cells, 2, 1).text, '500.01')
+  assert.equal(at(conv.cells, 2, 1).sourceRef, null)
+  assert.equal(at(conv.cells, 2, 1).rowRole, 'data')
+  assert.equal(conv.keptSourceRefs, 3)
+  assert.equal(conv.droppedSourceRefs, 1)
+  assert.match(conv.notes.join(' '), /corrected/)
+  const res = createFrom(conv.cells)
+  const tape = tapeOf(res.session, res.tapeId)
+  assert.deepEqual(lines(tape), [[1000, '+', BOX_1], [500.01, '+', undefined], [500, '+', BOX_3]])
+  assert.equal(tape.footing?.expectedCents, 200000)
+  assert.deepEqual(tape.footing?.statedSource?.rect, BOX_T)
+  assert.equal(res.statedSourceLinked, true)
+  const open = openFor(res.session, res.tapeId)
+  assert.equal(open.length, 1)
+  assert.match(open[0].detail, /0\.01/)
+})
+
+check('a corrected total keeps its total role but is compared as a manual figure', () => {
+  const loaded = loadedTable()
+  const conv = convert(loaded.baseline, editCellValue(loaded.editor, 4, 1, '2,000.01').config)
+  assert.equal(at(conv.cells, 4, 1).rowRole, 'grand_total')
+  assert.equal(at(conv.cells, 4, 1).sourceRef, null)
+  const res = createFrom(conv.cells)
+  const tape = tapeOf(res.session, res.tapeId)
+  assert.deepEqual(lines(tape), [[1000, '+', BOX_1], [500, '+', BOX_2], [500, '+', BOX_3]])
+  assert.equal(tape.footing?.expectedCents, 200001)
+  assert.equal(tape.footing?.statedSource, undefined)
+  assert.equal(res.statedSourceLinked, false)
+  assert.match(openFor(res.session, res.tapeId)[0]?.detail ?? '', /0\.01/)
+})
+
+check('a correction equal to another printed figure never borrows that figure source', () => {
+  const loaded = loadedTable()
+  const edited = editCellValue(loaded.editor, 1, 1, '500.00')
+  const conv = convert(loaded.baseline, edited.config)
+  assert.equal(at(conv.cells, 1, 1).sourceRef, null)
+  const res = createFrom(conv.cells)
+  assert.deepEqual(lines(tapeOf(res.session, res.tapeId)), [[500, '+', undefined], [500, '+', BOX_2], [500, '+', BOX_3]])
+  // Typing the extracted text back is not a correction; the cell is its printed self again.
+  const restored = convert(loaded.baseline, editCellValue(edited, 1, 1, '1,000.00').config)
+  assert.deepEqual(at(restored.cells, 1, 1).sourceRef, xref(BOX_1))
+})
+
+check('a split row shifts duplicate amounts with their own sources, never by position or value', () => {
+  const loaded = loadedTable()
+  let editor = addRowBoundary(loaded.editor, 0.3) // splits Rent, inserts a row below it
+  assert.equal(editor.config.matrix.length, 6)
+  editor = editCellValue(editor, 2, 0, 'Fees')
+  editor = editCellValue(editor, 2, 1, '250.00')
+  const conv = convert(loaded.baseline, editor.config)
+  // Repairs now sits where Supplies printed the same 500.00 in the extraction.
+  assert.deepEqual(at(conv.cells, 3, 1).sourceRef?.box, BOX_2)
+  assert.deepEqual(at(conv.cells, 4, 1).sourceRef?.box, BOX_3)
+  assert.equal(at(conv.cells, 4, 1).rowRole, 'data')
+  assert.equal(at(conv.cells, 5, 1).rowRole, 'grand_total')
+  assert.deepEqual(at(conv.cells, 5, 1).sourceRef?.box, BOX_T)
+  assert.equal(at(conv.cells, 1, 1).sourceRef, null, 'the split row has no single printed origin')
+  assert.equal(at(conv.cells, 2, 1).sourceRef, null)
+  assert.match(conv.notes.join(' '), /split or merged/)
+  const res = createFrom(conv.cells)
+  const tape = tapeOf(res.session, res.tapeId)
+  assert.deepEqual(lines(tape), [[1000, '+', undefined], [250, '+', undefined], [500, '+', BOX_2], [500, '+', BOX_3]])
+  assert.equal(tape.footing?.expectedCents, 200000)
+  assert.deepEqual(tape.footing?.statedSource?.rect, BOX_T)
+  const open = openFor(res.session, res.tapeId)
+  assert.equal(open.length, 1)
+  assert.match(open[0].detail, /250\.00/)
+})
+
+check('a split then merge back to the extracted size and text is not trusted by its dimensions', () => {
+  const loaded = loadedTable()
+  const editor = removeRowBoundary(addRowBoundary(loaded.editor, 0.3), 3)
+  assert.deepEqual(editor.config.matrix, loaded.baseline.matrix, 'same size and text as the extraction')
+  assert.equal(tableDiffersFromExtraction(loaded.baseline, editor.config), true)
+  const conv = convert(loaded.baseline, editor.config)
+  assert.equal(at(conv.cells, 1, 1).sourceRef, null)
+  assert.equal(at(conv.cells, 2, 1).sourceRef, null)
+  assert.deepEqual(at(conv.cells, 3, 1).sourceRef?.box, BOX_3)
+  assert.deepEqual(at(conv.cells, 4, 1).sourceRef?.box, BOX_T)
+  assert.equal(at(conv.cells, 4, 1).rowRole, 'grand_total')
+  assert.equal(conv.droppedSourceRefs, 2)
+})
+
+check('a split column shifts amounts with their sources and roles', () => {
+  const loaded = loadedTable()
+  const editor = addColumnBoundary(loaded.editor, 0.2) // splits the label column
+  assert.equal(editor.config.matrix[0].length, 3)
+  const conv = convert(loaded.baseline, editor.config)
+  assert.deepEqual(at(conv.cells, 1, 2).sourceRef?.box, BOX_1)
+  assert.equal(at(conv.cells, 0, 2).isHeader, true)
+  assert.equal(at(conv.cells, 4, 2).rowRole, 'grand_total')
+  assert.equal(at(conv.cells, 4, 0).rowRole, undefined, 'the split label cell has no extracted role')
+  const res = createFrom(conv.cells, [2])
+  const tape = tapeOf(res.session, res.tapeId)
+  assert.deepEqual(lines(tape), [[1000, '+', BOX_1], [500, '+', BOX_2], [500, '+', BOX_3]])
+  assert.deepEqual(tape.footing?.statedSource?.rect, BOX_T)
+  assert.equal(res.session.footingExceptions, undefined)
+})
+
+check('merge and split never resurrect a cleared value or its source', () => {
+  const loaded = loadedTable()
+  let editor = mergeCells(loaded.editor, 2, 0, 1, 2)
+  assert.equal(editor.config.matrix[2][1], '')
+  editor = splitMergedCell(editor, 2, 0)
+  assert.equal(editor.config.matrix[2][1], '')
+  const conv = convert(loaded.baseline, editor.config)
+  assert.equal(at(conv.cells, 2, 1).text, '')
+  assert.equal(at(conv.cells, 2, 1).sourceRef, null)
+  assert.equal(at(conv.cells, 2, 0).sourceRef, null)
+  const res = createFrom(conv.cells)
+  const tape = tapeOf(res.session, res.tapeId)
+  assert.deepEqual(lines(tape), [[1000, '+', BOX_1], [500, '+', BOX_3]])
+  assert.match(openFor(res.session, res.tapeId)[0]?.detail ?? '', /500\.00/)
+  // A value cleared by hand stays cleared; the raw extraction never refills it.
+  const cleared = convert(loaded.baseline, editCellValue(loadedTable().editor, 3, 1, '').config)
+  assert.equal(at(cleared.cells, 3, 1).sourceRef, null)
+  const fromCleared = createFrom(cleared.cells)
+  assert.deepEqual(lines(tapeOf(fromCleared.session, fromCleared.tapeId)), [[1000, '+', BOX_1], [500, '+', BOX_2]])
+})
+
+check('moving the table bounds or a divider drops every source but keeps roles', () => {
+  const reshapes: Array<(s: TableEditorState) => TableEditorState> = [
+    (s) => adjustTableBbox(s, [0.06, 0.12, 0.94, 0.82]),
+    (s) => moveColumnBoundary(s, 1, 0.45)
+  ]
+  for (const reshape of reshapes) {
+    const loaded = loadedTable()
+    const editor = reshape(loaded.editor)
+    assert.equal(tableDiffersFromExtraction(loaded.baseline, editor.config), true)
+    const conv = convert(loaded.baseline, editor.config)
+    assert.equal(conv.keptSourceRefs, 0)
+    assert.ok(conv.cells.every((c) => c.sourceRef === null))
+    assert.equal(at(conv.cells, 0, 1).isHeader, true)
+    assert.equal(at(conv.cells, 4, 1).rowRole, 'grand_total')
+    assert.match(conv.notes.join(' '), /bounds or dividers/)
+    const res = createFrom(conv.cells)
+    assert.equal(res.linkedEntries, 0)
+    assert.equal(res.statedSourceLinked, false)
+    assert.equal(tapeOf(res.session, res.tapeId).footing?.expectedCents, 200000)
+  }
+})
+
+check('undo restores tracked sources; reopened or forged configs are not trusted by their dimensions', () => {
+  const loaded = loadedTable()
+  assert.equal(convert(loaded.baseline, undoTableEdit(addRowBoundary(loaded.editor, 0.3)).config).keptSourceRefs, 4)
+  const json = serializeTableConfig(loaded.editor.config)
+  assert.ok(!json.includes('sourceAlignment'))
+  assert.equal('sourceAlignment' in toPublicTableConfig(loaded.editor.config), false)
+  const reopened = deserializeTableConfig(json)
+  assert.deepEqual(reopened.matrix, loaded.baseline.matrix)
+  const conv = convert(loaded.baseline, reopened)
+  assert.ok(conv.cells.every((c) => c.sourceRef === null))
+  assert.equal(at(conv.cells, 4, 1).rowRole, undefined)
+  assert.equal(at(conv.cells, 0, 1).isHeader, true)
+  assert.match(conv.notes.join(' '), /could not be matched/)
+  const forged = deserializeTableConfig(JSON.stringify({ ...loaded.editor.config }))
+  assert.equal((forged as { sourceAlignment?: unknown }).sourceAlignment, undefined)
+  // Two cells claiming one extracted cell are both ambiguous.
+  const doubled = convert(loaded.baseline, {
+    ...loaded.editor.config,
+    sourceAlignment: { geometryEdited: false, origins: loaded.editor.config.matrix.map((row) => row.map(() => [3, 1] as const)) }
+  })
+  assert.ok(doubled.cells.every((c) => c.sourceRef === null))
+})
+
+check('create and append read the same converted table; append skips headers and totals', () => {
+  const loaded = loadedTable()
+  const conv = convert(loaded.baseline, editCellValue(loaded.editor, 2, 1, '500.01').config)
+  const { session, openTape } = sessionWithHistory()
+  const before = structuredClone(session)
+  const picked = selectAppendCells(conv.cells, [1], 0)
+  assert.deepEqual(picked.map((c) => [c.row, c.text]), [[1, '1,000.00'], [2, '500.01'], [3, '500.00']])
+  const appended = appendCellsToSessionTape(session, openTape, 'pA0', picked)
+  assert.equal(appended.addedEntries, 3)
+  assert.equal(appended.linkedEntries, 2)
+  const tape = tapeOf(appended.session, openTape)
+  assert.deepEqual(tape.entries[0], before.tapes![0].entries[0])
+  assert.deepEqual(lines(tape).slice(1), [[1000, '+', BOX_1], [500.01, '+', undefined], [500, '+', BOX_3]])
+  assert.deepEqual(appended.session.footingExceptions, before.footingExceptions)
+  assert.ok(isFootingOpen(appended.session.footingExceptions![0]))
+  const created = createFrom(conv.cells, [1], session)
+  assert.deepEqual(lines(tapeOf(created.session, created.tapeId)), [[1000, '+', BOX_1], [500.01, '+', undefined], [500, '+', BOX_3]])
+  assert.deepEqual(created.session.footingExceptions?.[0], before.footingExceptions![0])
+})
+
+check('no table, a ragged table or a malformed extraction is refused or kept manual', () => {
+  const none = buildTapeCellsFromTable(null, { matrix: [['Rent', '1.00']], headerRowCount: 0 })
+  assert.equal(none.ok, false)
+  assert.match(none.ok ? '' : none.error, /Extract tables/)
+  const loaded = loadedTable()
+  assert.equal(buildTapeCellsFromTable(loaded.baseline, { matrix: [['a', 'b'], ['c']], headerRowCount: 1 }).ok, false)
+  assert.equal(buildTapeCellsFromTable(loaded.baseline, { matrix: [], headerRowCount: 0 }).ok, false)
+  assert.equal(baselineFromExtractedTable(undefined, BINDING), null)
+  assert.equal(baselineFromExtractedTable({ matrix: [], cells: [] }, BINDING), null)
+  assert.equal(baselineFromExtractedTable({ matrix: [['a', 1]], cells: [] }, BINDING), null)
+  // A spanning or doubly claimed extracted cell carries no source.
+  const item = extractedItem()
+  item.cells[3] = { ...item.cells[3], colSpan: 2 }
+  item.cells.push({ row: 2, col: 1, rowSpan: 1, colSpan: 1, text: '500.00', rowRole: 'data', sourceRef: xref(BOX_3) })
+  const odd = loadedTable(item)
+  const conv = convert(odd.baseline, odd.editor.config)
+  assert.equal(at(conv.cells, 1, 1).sourceRef, null)
+  assert.equal(at(conv.cells, 2, 1).sourceRef, null)
+  assert.deepEqual(at(conv.cells, 3, 1).sourceRef?.box, BOX_3)
 })
 
 if (failures) {

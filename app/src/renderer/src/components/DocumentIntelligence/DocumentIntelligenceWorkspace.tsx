@@ -20,9 +20,27 @@ import {
   type WorkspacePreferences,
   type WorkspaceTabId,
 } from '../../../../shared/document-intelligence/types';
-import { InteractiveTableCorrector } from './InteractiveTableCorrector';
+import {
+  InteractiveTableCorrector,
+  createInitialTableEditorState,
+  type TableEditorState,
+  type TrackedTableConfig,
+} from './InteractiveTableCorrector';
+import {
+  baselineFromExtractedTable,
+  buildTapeCellsFromTable,
+  selectAppendCells,
+  tableDiffersFromExtraction,
+  type ExtractedTableBaseline,
+  type TableTransferResult,
+} from './table-transfer';
 
 import type { ExtractedCellInput } from './tape-bridge';
+
+const SAMPLE_TABLE: string[][] = [
+  ['Account', '2024', '2025'],
+  ['Revenue', '$310,400.00', '$355,200.00'],
+];
 
 export interface NativeBinderTapeSummary {
   id: string;
@@ -145,7 +163,9 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
   // Workspace data states
   const [analysis, setAnalysis] = useState<any>(null);
   const [ocrData, setOcrData] = useState<any>(null);
-  const [tablesData, setTablesData] = useState<any>(null);
+  // Raw extraction payload, kept only for the current document. Tape transfers
+  // never read it; they read `tableBaseline` plus the editor's current state.
+  const [, setTablesData] = useState<any>(null);
   const [financialData, setFinancialData] = useState<any>(null);
   const [taxData, setTaxData] = useState<any>(null);
   const [separationData, setSeparationData] = useState<any>(null);
@@ -164,15 +184,99 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
   // DI-006 Native tape selection state
   const [tapeSelectedCols, setTapeSelectedCols] = useState<number[]>([1]);
   const [appendTapeId, setAppendTapeId] = useState<string>('');
-  const [nativeTapeNotice, setNativeTapeNotice] = useState<string>('');
+  const [transferNotice, setTransferNotice] = useState<{ text: string; error: boolean } | null>(null);
   const [ocrEditWordId, setOcrEditWordId] = useState<string>('');
   const [ocrEditText, setOcrEditText] = useState<string>('');
   const [editableMatrix, setEditableMatrix] = useState<string[][]>([]);
   const [savedTableCfgMsg, setSavedTableCfgMsg] = useState<string>('');
   const [selectedPipeline, setSelectedPipeline] = useState<string>('bank_statements_to_recon');
+  // DI-006 The one table every native tape transfer reads: the extraction it was
+  // loaded from (bound to file and binder page) and the editor's current state.
+  const [tableBaseline, setTableBaseline] = useState<ExtractedTableBaseline | null>(null);
+  const [tableEditor, setTableEditor] = useState<{ key: string; state: TableEditorState } | null>(null);
+  const extractionSeqRef = useRef<number>(0);
+  const filePathRef = useRef<string>(filePath);
+  filePathRef.current = filePath;
+  const binderPageRef = useRef<string | null>(activeBinderPageId);
+  binderPageRef.current = activeBinderPageId;
 
   const theme = prefs.theme;
   const colors = THEME_TOKENS[theme];
+
+  /** Drop every table loaded for a previous document or binder page. */
+  const clearLoadedTable = useCallback((notice?: string) => {
+    extractionSeqRef.current += 1;
+    setTablesData(null);
+    setTableBaseline(null);
+    setTableEditor(null);
+    setEditableMatrix([]);
+    setSavedTableCfgMsg('');
+    setWorkpaperData(null);
+    setTransferNotice(notice ? { text: notice, error: false } : null);
+  }, []);
+
+  const switchDocument = (nextPath: string) => {
+    setFilePath(nextPath);
+    setPageIndex(0);
+    setHighlight(null);
+    setConversionOut(null);
+    setExportDestPath('');
+    setExportDestExists(false);
+    setExportError('');
+    clearLoadedTable();
+  };
+
+  // A table extracted while another binder page was active is never reused.
+  useEffect(() => {
+    if (tableBaseline && tableBaseline.binderPageId !== activeBinderPageId) {
+      clearLoadedTable('The binder page changed, so the extracted table was cleared. Extract tables again for this page.');
+    }
+  }, [activeBinderPageId, tableBaseline, clearLoadedTable]);
+
+  const notifyTransfer = (text: string, error: boolean) => {
+    setTransferNotice({ text, error });
+    setStatusMessage(text);
+  };
+
+  /** The current table as the editor holds it, or the untouched extraction if the editor has not reported yet. */
+  const currentTableConfig = (override?: TrackedTableConfig): TrackedTableConfig | null => {
+    if (!tableBaseline) return null;
+    if (override) return override;
+    if (tableEditor && tableEditor.key === tableBaseline.key) return tableEditor.state.config;
+    return createInitialTableEditorState(tableBaseline.matrix, {
+      tableId: tableBaseline.tableId,
+      pageIndex: tableBaseline.pageIndex,
+      headerRowCount: tableBaseline.headerRowCount,
+    }).config;
+  };
+
+  /** Shared by Tables Send and Workpapers Create / Append: same table, same conversion. */
+  const convertCurrentTable = (override?: TrackedTableConfig): TableTransferResult => {
+    if (!tableBaseline) {
+      return buildTapeCellsFromTable(null, { matrix: [], headerRowCount: 0 });
+    }
+    if (tableBaseline.filePath !== filePath || tableBaseline.binderPageId !== activeBinderPageId) {
+      return {
+        ok: false,
+        error: 'The loaded table was extracted for a different document or binder page. Extract tables again before sending figures to a native tape.',
+      };
+    }
+    const config = currentTableConfig(override);
+    if (!config) return buildTapeCellsFromTable(null, { matrix: [], headerRowCount: 0 });
+    return buildTapeCellsFromTable(tableBaseline, config);
+  };
+
+  const createNativeTapeFromCurrentTable = (selectedCols: number[], title: string, override?: TrackedTableConfig) => {
+    if (!onCreateNativeTape || !activeBinderPageId) return false;
+    const transfer = convertCurrentTable(override);
+    if (!transfer.ok) {
+      notifyTransfer(transfer.error, true);
+      return true;
+    }
+    const res = onCreateNativeTape({ title, cells: transfer.cells, selectedCols, labelCol: 0 });
+    notifyTransfer([res.message, ...(res.ok ? transfer.notes : [])].join(' '), !res.ok);
+    return true;
+  };
 
   const updatePrefs = useCallback((patch: Partial<WorkspacePreferences>) => {
     setPrefs((prev) => {
@@ -423,51 +527,73 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
               <button
                 style={btnStyle}
                 disabled={busy || !filePath}
-                onClick={() =>
-                  void runTool('document_tables_extract', { path: filePath }, (res) => {
+                onClick={() => {
+                  // Bind the result to the file and binder page it was requested for.
+                  const requestedPath = filePath;
+                  const requestedBinderPage = activeBinderPageId;
+                  const seq = ++extractionSeqRef.current;
+                  void runTool('document_tables_extract', { path: requestedPath }, (res) => {
+                    if (
+                      seq !== extractionSeqRef.current ||
+                      filePathRef.current !== requestedPath ||
+                      binderPageRef.current !== requestedBinderPage
+                    ) {
+                      setTransferNotice({ text: 'A table extraction for a previous document or page finished late and was discarded.', error: false });
+                      return;
+                    }
                     setTablesData(res);
-                    const first = res?.tables?.items?.[0];
-                    if (first?.matrix) setEditableMatrix(first.matrix);
-                  })
-                }
+                    setTableEditor(null);
+                    setSavedTableCfgMsg('');
+                    const baseline = baselineFromExtractedTable(res?.tables?.items?.[0], {
+                      key: `${requestedPath}#${seq}`,
+                      filePath: requestedPath,
+                      binderPageId: requestedBinderPage,
+                    });
+                    setTableBaseline(baseline);
+                    setEditableMatrix(baseline ? baseline.matrix : []);
+                    setTransferNotice(
+                      baseline
+                        ? null
+                        : { text: 'No table was found in this document, so there is nothing to send to a native tape.', error: false },
+                    );
+                  });
+                }}
               >
                 Extract Tables
               </button>
             </div>
             {savedTableCfgMsg && <div style={{ fontSize: 12, color: colors.ok, marginBottom: 6 }}>{savedTableCfgMsg}</div>}
+            {transferNotice && (
+              <div role={transferNotice.error ? 'alert' : 'status'} style={{ fontSize: 12, color: transferNotice.error ? colors.danger : colors.ok, marginBottom: 6 }}>
+                {transferNotice.text}
+              </div>
+            )}
+            {!tableBaseline && (
+              <div style={{ fontSize: 12, color: colors.muted, marginBottom: 6 }}>
+                Sample table shown. Extract tables from the current document before sending figures to a native tape.
+              </div>
+            )}
             <InteractiveTableCorrector
-              key={editableMatrix.length > 0 ? `loaded-${editableMatrix.length}` : 'default'}
-              initialMatrix={
-                editableMatrix.length > 0
-                  ? editableMatrix
-                  : [
-                      ['Account', '2024', '2025'],
-                      ['Revenue', '$310,400.00', '$355,200.00'],
-                    ]
-              }
-              pageIndex={pageIndex}
+              key={tableBaseline ? tableBaseline.key : 'sample'}
+              initialMatrix={tableBaseline ? tableBaseline.matrix : SAMPLE_TABLE}
+              initialState={tableBaseline && tableEditor?.key === tableBaseline.key ? tableEditor.state : undefined}
+              tableId={tableBaseline?.tableId}
+              headerRowCount={tableBaseline?.headerRowCount}
+              pageIndex={tableBaseline ? tableBaseline.pageIndex : pageIndex}
               colors={colors}
+              onStateChange={(state) => {
+                if (tableBaseline) setTableEditor({ key: tableBaseline.key, state });
+              }}
               onSaveConfig={handleSaveTableConfig}
               onHighlightBbox={(box, label) => setHighlight({ pageIndex, box, label })}
-              onSendColumnToTape={(colIdx, mat) => {
-                setEditableMatrix(mat);
+              onSendColumnToTape={(colIdx, mat, config) => {
                 setTapeSelectedCols([colIdx]);
-                if (onCreateNativeTape && activeBinderPageId) {
-                  const cells: ExtractedCellInput[] = [];
-                  mat.forEach((rowVals, rIdx) => {
-                    rowVals.forEach((txt, cIdx) => {
-                      cells.push({ row: rIdx, col: cIdx, text: txt, isHeader: rIdx === 0 });
-                    });
-                  });
-                  const res = onCreateNativeTape({
-                    title: `Table Col ${colIdx + 1}`,
-                    cells,
-                    selectedCols: [colIdx],
-                    labelCol: 0,
-                  });
-                  setSavedTableCfgMsg(res.message);
-                  setStatusMessage(res.message);
-                } else {
+                if (!tableBaseline) {
+                  notifyTransfer('This is a sample table. Extract tables from the current document before sending figures to a native tape.', true);
+                  return;
+                }
+                setEditableMatrix(mat);
+                if (!createNativeTapeFromCurrentTable([colIdx], `Table Col ${colIdx + 1}`, config)) {
                   setActiveTab('workpapers');
                 }
               }}
@@ -790,53 +916,40 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
         );
 
       case 'workpapers': {
-        const extractedFirstTable = tablesData?.tables?.items?.[0];
-        const buildCellsFromExtracted = (): ExtractedCellInput[] => {
-          if (extractedFirstTable?.cells && Array.isArray(extractedFirstTable.cells)) {
-            return extractedFirstTable.cells.map((c: any) => ({
-              row: Number(c.row ?? 0),
-              col: Number(c.col ?? 0),
-              text: String(c.text ?? ''),
-              isHeader: Boolean(c.isHeader),
-              rowRole: c.rowRole,
-              sourceRef: c.sourceRef ?? null,
-            }));
-          }
-          const cells: ExtractedCellInput[] = [];
-          editableMatrix.forEach((rowVals, rIdx) => {
-            rowVals.forEach((txt, cIdx) => {
-              cells.push({ row: rIdx, col: cIdx, text: txt, isHeader: rIdx === 0 });
-            });
-          });
-          return cells;
-        };
+        const selectedCols = tapeSelectedCols.length ? tapeSelectedCols : [1];
 
         const handleCreateNativeTape = () => {
-          const cells = buildCellsFromExtracted();
-          if (onCreateNativeTape && activeBinderPageId && cells.length > 0) {
-            const res = onCreateNativeTape({
-              title: extractedFirstTable?.tableId ? `Table ${extractedFirstTable.tableId}` : 'DocIntel Footing',
-              cells,
-              selectedCols: tapeSelectedCols.length ? tapeSelectedCols : [1],
-              labelCol: 0,
-            });
-            setNativeTapeNotice(res.message);
-            setStatusMessage(res.message);
+          const title = tableBaseline?.tableId ? `Table ${tableBaseline.tableId}` : 'DocIntel Footing';
+          if (createNativeTapeFromCurrentTable(selectedCols, title)) return;
+          if (!filePath) return;
+          // The engine tape reads the original file, not the edited table, so it
+          // is only used while the loaded table is untouched.
+          const config = currentTableConfig();
+          if (tableBaseline && config && tableDiffersFromExtraction(tableBaseline, config)) {
+            notifyTransfer(
+              'The table has corrections that the engine tape cannot see, so no tape was created. Open the binder and create a native tape from the corrected table.',
+              true,
+            );
             return;
           }
-          if (filePath) {
-            void runTool('document_workpaper_create_tape', { path: filePath, col_index: tapeSelectedCols[0] ?? 1 }, setWorkpaperData);
-          }
+          void runTool('document_workpaper_create_tape', { path: filePath, col_index: selectedCols[0] ?? 1 }, setWorkpaperData);
         };
 
         const handleAppendNativeTape = () => {
-          const cells = buildCellsFromExtracted().filter((c) => !c.isHeader && tapeSelectedCols.includes(c.col));
           const targetId = appendTapeId || nativeTapes[0]?.id || '';
-          if (onAppendNativeTape && targetId && cells.length > 0) {
-            const res = onAppendNativeTape({ tapeId: targetId, cells });
-            setNativeTapeNotice(res.message);
-            setStatusMessage(res.message);
+          if (!onAppendNativeTape || !targetId) return;
+          const transfer = convertCurrentTable();
+          if (!transfer.ok) {
+            notifyTransfer(transfer.error, true);
+            return;
           }
+          const cells: ExtractedCellInput[] = selectAppendCells(transfer.cells, selectedCols, 0);
+          if (cells.length === 0) {
+            notifyTransfer('The selected column(s) have no data rows to append. Header, subtotal and total rows are never appended.', true);
+            return;
+          }
+          const res = onAppendNativeTape({ tapeId: targetId, cells });
+          notifyTransfer([res.message, ...(res.ok ? transfer.notes : [])].join(' '), !res.ok);
         };
 
         return (
@@ -885,7 +998,11 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
                 Sync Open Exceptions
               </button>
             </div>
-            {nativeTapeNotice && <div style={{ fontSize: 12, color: colors.ok, marginBottom: 8 }}>{nativeTapeNotice}</div>}
+            {transferNotice && (
+              <div role={transferNotice.error ? 'alert' : 'status'} style={{ fontSize: 12, color: transferNotice.error ? colors.danger : colors.ok, marginBottom: 8 }}>
+                {transferNotice.text}
+              </div>
+            )}
             {nativeTapes.length > 0 && (
               <div style={{ marginBottom: 10, fontSize: 12 }}>
                 <strong>Live Native Binder Tapes ({nativeTapes.length}):</strong>
@@ -1064,13 +1181,7 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
               onClick={async () => {
                 const picked = await client.chooseFile?.();
                 if (picked?.path) {
-                  setFilePath(picked.path);
-                  setPageIndex(0);
-                  setHighlight(null);
-                  setConversionOut(null);
-                  setExportDestPath('');
-                  setExportDestExists(false);
-                  setExportError('');
+                  switchDocument(picked.path);
                   setStatusMessage(`Selected ${picked.name}`);
                 }
               }}
@@ -1082,15 +1193,7 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
             <select
               aria-label="Active synthetic document"
               value={filePath}
-              onChange={(e) => {
-                setFilePath(e.target.value);
-                setPageIndex(0);
-                setHighlight(null);
-                setConversionOut(null);
-                setExportDestPath('');
-                setExportDestExists(false);
-                setExportError('');
-              }}
+              onChange={(e) => switchDocument(e.target.value)}
               style={{ padding: 5, borderRadius: 4, border: `1px solid ${colors.border}`, background: colors.bg, color: colors.text }}
             >
               {availableDemoFiles.map((df) => (
