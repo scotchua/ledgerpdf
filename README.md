@@ -51,14 +51,13 @@ tapes that show their addends, and link a figure to the page that supports it.
   on Mac or Ctrl+Shift+S on Windows). Choose a new name to keep the binder
   editable. Further saves update the new copy. For a permanent copy without
   the editable session, choose **Save a copy to send out…** instead.
-- **Edit a copy.** Choose a saved PDF, select a printed text run or a single
-  image by its position, and preview the change before saving a new PDF.
-  Eligible regular, bold, italic and bold italic embedded text can be replaced with the corresponding bundled Bitstream Vera Sans face.
-  You choose the font and compare the printed result before saving.
-  Replacing one use of an image preserves other uses of that image.
-  The open binder and source file stay intact. When the changed page supports
-  a tape, the edited binder flags its source links for review and keeps its
-  outstanding exceptions open.
+- **Edit a copy.** Choose a saved PDF and select a printed text run or one
+  image use. Find editable text on the page, then replace or remove eligible
+  text, or replace, move or resize the image use. Preview every change before saving a
+  new PDF, and continue editing the saved copy if needed. The open binder and
+  source file stay intact. When the changed page supports a tape, the edited
+  binder flags its source links for review and keeps its outstanding exceptions
+  open. These edits do not redact. See [`docs/EDIT-A-COPY.md`](docs/EDIT-A-COPY.md).
 - **Compare PDF pages.** Choose the earlier and later PDF and a physical page
   from each. Inspect added and removed text lines alongside both rendered
   pages and a visual difference image. You can match different page numbers
