@@ -941,8 +941,8 @@ def _without_letters(page: bytes, index: int, detail: dict, current: dict[int, i
 
     For an interior word (`detail["inner"]`), PDFium advances each drawn glyph by its integral
     /Widths value even where the font writes a fractional one, so each positive advance left behind
-    is the integral advance PDFium actually uses (rounded half up). The caller's origin checks
-    still decide whether the evidence is usable.
+    is the integral advance PDFium actually uses (the fraction truncated toward zero, never rounded).
+    The caller's origin checks still decide whether the evidence is usable.
     """
     if detail.get("inner") and advances is not None:
         advances = dict(advances)
@@ -951,7 +951,7 @@ def _without_letters(page: bytes, index: int, detail: dict, current: dict[int, i
             if not math.isfinite(value):
                 raise ValueError("A dropped letter has no readable advance, so its evidence cannot be drawn.")
             if value > 0:
-                advances[number] = int(value + 0.5)
+                advances[number] = int(value)
     changes = _dropping(detail, current, dropped, advances)
     with pikepdf.open(BytesIO(page)) as pdf:
         page_obj = pdf.pages[index].obj
