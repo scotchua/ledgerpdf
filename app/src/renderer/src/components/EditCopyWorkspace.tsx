@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { isFinalDigitReplacement, isFinalWordReplacement } from '../../../shared/edit-copy'
+import { boundedWordOccurrence, isFinalDigitReplacement, isOriginalWordReplacement } from '../../../shared/edit-copy'
 import type { EditCopyEdit, EditCopyPreview, EditCopyTargets, ImageCopyEdit,
   ImageCopyPreview, ImageCopyReplacement, ImageCopyTargets } from '../../../shared/edit-copy'
 import { chooseOriginalOutcome, type BinderPageOriginal, type ReboundPageChoice } from '../edit-copy-original'
@@ -32,11 +32,42 @@ function position(rect: [number, number, number, number]): string {
   return `${Math.round(rect[0] * 100)}% from left, ${Math.round(rect[1] * 100)}% from top`
 }
 
+type BoundedWord = NonNullable<ReturnType<typeof boundedWordOccurrence>>
+
+/** The exact word a bounded word target means, or null for a run-level or final-word target. */
+function boundedWord(target: Target | null | undefined): BoundedWord | null {
+  if (!target?.originalFontWord || target.wordStart === undefined || target.wordEnd === undefined) return null
+  return boundedWordOccurrence(target.text, target.wordStart, target.wordEnd)
+}
+
+function isBounded(target: Target | null | undefined): boolean {
+  return target?.wordStart !== undefined || target?.wordEnd !== undefined
+}
+
+/** Word position plus which copy it is, so the same word twice in one run reads differently. */
+function wordPlace(word: BoundedWord): string {
+  return `word ${word.wordNumber}, “${word.word}”` +
+    (word.occurrences > 1 ? `, occurrence ${word.occurrence} of ${word.occurrences} in this run` : '')
+}
+
+function wordScope(target: Target): string {
+  if (!isBounded(target)) return 'final word only'
+  const word = boundedWord(target)
+  return word ? `${wordPlace(word)} only` : 'word bounds unavailable'
+}
+
+/** The full run with the one editable word marked. */
+function MarkedRun({ target }: { target: Target }): React.JSX.Element {
+  const word = boundedWord(target)
+  if (!word || target.wordStart === undefined || target.wordEnd === undefined) return <>{target.text}</>
+  return <>{target.text.slice(0, target.wordStart)}<mark>{word.word}</mark>{target.text.slice(target.wordEnd)}</>
+}
+
 function targetLabel(target: Target): string {
   return `${target.text}, ${position(target.rect)}${target.row && target.row !== target.text ? `, ${target.row}` : ''}` +
     (target.fontStrategy === 'substitute-vera' ? `, optional ${target.replacementFont} substitution` : '') +
     (target.originalFontDigit ? ', original font, final digit only' : '') +
-    (target.originalFontWord ? ', original font, final word only' : '') +
+    (target.originalFontWord ? `, original font, ${wordScope(target)}` : '') +
     (target.fitQualified ? ', width change checked against the neighbor' : '')
 }
 
@@ -119,6 +150,8 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     { kind: 'restore'; continueId?: never }
   )) | null>(null)
   const resumeFocus = useRef<string | null>(null)
+  /** A fresh object per run choice, so choosing the same run again still refocuses. */
+  const [replacementFocus, setReplacementFocus] = useState<{ start?: number; end?: number } | null>(null)
 
   const selected = mode === 'text' ? targets?.targets.find((item) => item.id === targetId) ?? null : null
   const selectedImage = mode === 'image' ? imageTargets?.targets.find((item) => item.id === imageTargetId) ?? null : null
@@ -157,6 +190,16 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     document.addEventListener('keydown', onDocumentKey, true)
     return () => document.removeEventListener('keydown', onDocumentKey, true)
   }, [])
+  // Runs in the same commit that renders the chosen run's full text, before paint, so typing starts in
+  // the field (and, for one bounded word, replaces exactly that word) with no frame-delayed race.
+  useLayoutEffect(() => {
+    if (!replacementFocus) return
+    const input = replacementInput.current
+    if (!input || input.disabled) return
+    input.focus({ preventScroll: true })
+    const { start, end } = replacementFocus
+    if (start !== undefined && end !== undefined && end <= input.value.length) input.setSelectionRange(start, end)
+  }, [replacementFocus])
   useEffect(() => { if (saved) doneButton.current?.focus() }, [saved])
   useEffect(() => { if (restoreConfirm) restoreButton.current?.focus() }, [restoreConfirm])
   useEffect(() => {
@@ -377,7 +420,8 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     setTextAction('replace')
     setReplacement(target.text)
     setRestoreConfirm(false)
-    requestAnimationFrame(() => replacementInput.current?.focus())
+    const word = boundedWord(target)
+    setReplacementFocus(word ? { start: target.wordStart, end: target.wordEnd } : {})
   }
 
   const selectImage = (target: ImageTarget): void => {
@@ -475,13 +519,15 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
   const substitute = selected?.fontStrategy === 'substitute-vera'
   const digitOnly = selected?.originalFontDigit === true
   const wordOnly = selected?.originalFontWord === true
+  // Bounds on anything but a word target, or on a word target whose bounds do not fit its text, allow nothing.
+  const bounded = isBounded(selected)
+  const selectedWord = boundedWord(selected)
   const edit: EditCopyEdit | null = source && validTargets && selected &&
+    (!bounded || (wordOnly && selectedWord !== null)) &&
     (!substitute || (showSubstitution && acceptSubstitution && textAction === 'replace')) &&
     (!digitOnly || (textAction === 'replace' &&
       isFinalDigitReplacement(selected.text, selected.replacementDigits, replacement))) &&
-    (!wordOnly || (textAction === 'replace' &&
-      isFinalWordReplacement(selected.text, selected.replacementLetters, replacement, selected.fitLetters,
-        selected.lengthChange, selected.initialCapital))) &&
+    (!wordOnly || (textAction === 'replace' && isOriginalWordReplacement(selected, replacement))) &&
     (textAction === 'remove' || (replacement.trim() && replacement !== selected.text))
     ? { pageIndex, targetId: selected.id, expectedSha256: validTargets.sha256,
       ...(textAction === 'remove' ? { operation: 'remove' as const } : { replacement }),
@@ -512,7 +558,13 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
           result.targetId !== request.targetId || result.after !== (request.replacement ?? '') ||
           (request.fontStrategy === 'substitute-vera' &&
             (result.fontStrategy !== 'substitute-vera' || result.sourceFont !== selected?.sourceFont ||
-             result.replacementFont !== selected?.replacementFont || !result.beforeImage || !result.afterImage))) {
+             result.replacementFont !== selected?.replacementFont || !result.beforeImage || !result.afterImage)) ||
+          // A bounded word preview must be that run, that word, at the same width and length.
+          ((result.wordStart !== undefined || result.wordEnd !== undefined || isBounded(selected)) &&
+            (!isBounded(selected) || result.before !== selected?.text ||
+             (result.wordStart !== undefined && result.wordStart !== selected?.wordStart) ||
+             (result.wordEnd !== undefined && result.wordEnd !== selected?.wordEnd) ||
+             result.fitQualified !== undefined || result.lengthChanged !== undefined))) {
         throw new Error('The preview no longer matches this edit. Preview it again.')
       }
       setPreview(result)
@@ -719,10 +771,10 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
                     data-target-id={target.id} data-target-top={target.rect[1]} data-target-left={target.rect[0]}
                     aria-pressed={target.id === targetId} aria-label={`Run ${index + 1}: ${targetLabel(target)}`}
                     disabled={working} onClick={() => select(target)}>
-                    <strong>{target.text}</strong><small>Run {index + 1} · {target.row && target.row !== target.text ? `${target.row} · ` : ''}{position(target.rect)}
+                    <strong><MarkedRun target={target} /></strong><small>Run {index + 1} · {target.row && target.row !== target.text ? `${target.row} · ` : ''}{position(target.rect)}
                       {target.fontStrategy === 'substitute-vera' && ' · Font substitution available'}
                       {target.originalFontDigit && ' · Original font, final digit only'}
-                      {target.originalFontWord && ' · Original font, final word only'}
+                      {target.originalFontWord && ` · Original font, ${wordScope(target)}`}
                       {target.fitQualified && ' · Width change available'}</small>
                   </button>) : <p>No editable native text runs on this page.</p>}
               </div>
@@ -748,7 +800,23 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
                     {' '}<strong>{(selected.replacementDigits ?? []).join(', ')}</strong>.
                     Other characters, removal and font substitution are unavailable for this run.</p>
                 </section>}
-                {wordOnly && <section className="edit-copy-font-choice" aria-label="Original font final word">
+                {wordOnly && bounded && <section className="edit-copy-font-choice" aria-label="Original font, one word in this run">
+                  <p>Original font: <bdi>{selected.originalFont}</bdi>. The font, spacing and layout do not change.</p>
+                  {selectedWord ? <>
+                    <p>Run text: <bdi><MarkedRun target={selected} /></bdi></p>
+                    <p>Replace-only. You can respell just the highlighted word, {wordPlace(selectedWord)}, with the same
+                      number of letters. The replacement text below is the whole run with that word already selected, so
+                      typing replaces only it. Every other character must stay exactly as it is
+                      {selectedWord.occurrences > 1 ? `, including the other “${selectedWord.word}” in this run` : ''}.
+                      Each letter can become one of:
+                      {' '}<strong>{Object.entries(selected.replacementLetters ?? {})
+                        .map(([letter, options]) => `${letter}: ${options.join(' ')}`).join('; ')}</strong>.
+                      Capitals, a different length or width, other characters, removal and font substitution are
+                      unavailable for this word.</p>
+                  </> : <p>This word’s position in the run could not be confirmed, so it cannot be edited. Choose the
+                    run again after reloading the page.</p>}
+                </section>}
+                {wordOnly && !bounded && <section className="edit-copy-font-choice" aria-label="Original font final word">
                   <p>Original font: <bdi>{selected.originalFont}</bdi>.
                     {selected.fitQualified ? ' The font does not change. Equal-width letters keep the spacing exactly.'
                       : ' The font, spacing and layout do not change.'}</p>
@@ -838,7 +906,10 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
           </div>}
           {preview && edit && <section ref={previewSection} className="edit-copy-preview" aria-label="Edit preview" tabIndex={-1}>
             <h3>Preview before saving</h3>
-            <p>Page {pageIndex + 1} · Run {(validTargets?.targets.findIndex((item) => item.id === targetId) ?? -1) + 1} · {selected?.row || selected?.text} · {selected ? position(selected.rect) : ''}</p>
+            <p>Page {pageIndex + 1} · Run {(validTargets?.targets.findIndex((item) => item.id === targetId) ?? -1) + 1} · {selected?.row || selected?.text} · {selected ? position(selected.rect) : ''}
+              {selectedWord && ` · Only ${wordPlace(selectedWord)}`}</p>
+            {selectedWord && selected?.wordStart !== undefined && selected.wordEnd !== undefined &&
+              <p>Word change: <strong>{selectedWord.word}</strong> to <strong>{preview.after.slice(selected.wordStart, selected.wordEnd)}</strong></p>}
             {preview.fontStrategy === 'substitute-vera' && <p className="edit-copy-font-preview">This run changes from
               {' '}<bdi>{preview.sourceFont}</bdi> to <strong>{preview.replacementFont}</strong>. Compare the page images for changed appearance and spacing.</p>}
             <div className="edit-copy-values"><p><strong>Before</strong> <span>{preview.before}</span></p>

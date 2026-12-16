@@ -28,10 +28,21 @@ export interface OriginalFontDigitDetails {
   originalFont?: string
 }
 
+/**
+ * The run text a set of details describes: a target's `text`, or a preview or saved result's
+ * `before` and `after`. Bounded word details are only checked against the text they carry.
+ */
+export interface OriginalFontWordContext {
+  text?: string
+  before?: string
+  after?: string
+}
+
 export function originalDigitDetailsMatch(
-  details: OriginalFontDigitDetails & OriginalFontWordDetails, strategy?: EditFontStrategy
+  details: OriginalFontDigitDetails & OriginalFontWordDetails & OriginalFontWordContext, strategy?: EditFontStrategy
 ): boolean {
   if (details.originalFontWord !== undefined) return originalWordDetailsMatch(details, strategy)
+  if (details.wordStart !== undefined || details.wordEnd !== undefined) return false
   if (details.originalFontDigit === undefined)
     return details.replacementDigits === undefined && details.replacementLetters === undefined &&
       details.fitQualified === undefined && details.fitLetters === undefined &&
@@ -50,8 +61,8 @@ export function originalDigitDetailsMatch(
 
 /**
  * Ordinary discovery may also flag a run whose font stays untouched and whose only
- * edit is its final lowercase word respelled with letters the font already embeds at
- * exactly the same advances. Not a substitution; replace-only, same letter count.
+ * edit is its final lowercase word (or, with `wordStart`/`wordEnd`, one bounded nonfinal word)
+ * respelled with letters the font already embeds at exactly the same advances. Not a substitution; replace-only, same letter count.
  * `replacementLetters` maps each letter of that word to the letters it may become at exactly
  * the same advance.
  *
@@ -76,6 +87,14 @@ export function originalDigitDetailsMatch(
  * unchanged. It never appears in `replacementLetters`, `fitLetters` or `lengthChange`, so no other case
  * change, letter or length is implied by it. The engine re-proves the glyph, the width change and the
  * space around it at preview, and a result carries only `fitQualified`.
+ *
+ * A word target may instead carry `wordStart` and `wordEnd`: zero-based offsets (end exclusive) of one
+ * nonfinal lowercase word inside the full printable ASCII run text, directly followed by a space. Such a
+ * target has its own id and the rect of that word, but its replacement is still the whole run. Only that
+ * word may change, letter for letter, to offered `replacementLetters`; the length, every character before
+ * and after it (including the same word elsewhere in the run) and its case stay exactly as they are. It
+ * never carries `fitQualified`, `fitLetters`, `lengthChange`, `lengthChanged` or `initialCapital`. Without
+ * the bounds every rule above applies unchanged.
  */
 export interface LengthChange {
   letters: string[]
@@ -91,6 +110,94 @@ export interface OriginalFontWordDetails {
   lengthChange?: LengthChange
   lengthChanged?: true
   initialCapital?: string
+  /** Zero-based offset of a bounded nonfinal word in the run text. Always paired with `wordEnd`. */
+  wordStart?: number
+  /** Exclusive end offset of that word; the character there is a space. */
+  wordEnd?: number
+}
+
+const PRINTABLE_ASCII = /^[\x20-\x7e]+$/
+
+/**
+ * True only for sane bounds of one whole nonfinal lowercase word in printable ASCII `text`: integers,
+ * start before end, the word all `a`-`z`, at the start of the run or after a space, and followed by a
+ * space (so never the final word).
+ */
+export function wordBoundsMatch(text: unknown, wordStart: unknown, wordEnd: unknown): boolean {
+  if (typeof text !== 'string' || !PRINTABLE_ASCII.test(text)) return false
+  if (!Number.isSafeInteger(wordStart) || !Number.isSafeInteger(wordEnd)) return false
+  const start = wordStart as number
+  const end = wordEnd as number
+  if (start < 0 || end <= start || end >= text.length) return false
+  if (start > 0 && text[start - 1] !== ' ') return false
+  if (text[end] !== ' ') return false
+  return /^[a-z]+$/.test(text.slice(start, end))
+}
+
+/**
+ * True only when `replacement` is `text` with just letters of the bounded word at
+ * [`wordStart`, `wordEnd`) changed, each to a letter `letters` offers for it. Same length, every
+ * other character identical, at least one letter changed. Invalid bounds or offers authorize nothing.
+ */
+export function isBoundedWordReplacement(
+  text: string, letters: Readonly<Record<string, readonly string[]>> | undefined, replacement: string,
+  wordStart: number, wordEnd: number
+): boolean {
+  if (!wordBoundsMatch(text, wordStart, wordEnd) || letters === undefined || !letterMapMatches(letters)) return false
+  if (typeof replacement !== 'string' || replacement.length !== text.length || !PRINTABLE_ASCII.test(replacement)) return false
+  let changed = false
+  for (let index = 0; index < text.length; index++) {
+    if (text[index] === replacement[index]) continue
+    if (index < wordStart || index >= wordEnd) return false
+    const offered = Object.prototype.hasOwnProperty.call(letters, text[index]) ? letters[text[index]] : undefined
+    if (!offered?.includes(replacement[index])) return false
+    changed = true
+  }
+  return changed
+}
+
+/**
+ * The one check for a word target's replacement: bounded targets use only their bounds and same-advance
+ * offers; targets without bounds keep the final-word rules (capital and length changes included).
+ */
+export function isOriginalWordReplacement(
+  target: OriginalFontWordDetails & { text: string }, replacement: string
+): boolean {
+  if (target.wordStart !== undefined || target.wordEnd !== undefined) {
+    if (target.wordStart === undefined || target.wordEnd === undefined || target.fitQualified !== undefined ||
+        target.fitLetters !== undefined || target.lengthChange !== undefined || target.lengthChanged !== undefined ||
+        target.initialCapital !== undefined) return false
+    return isBoundedWordReplacement(target.text, target.replacementLetters, replacement, target.wordStart, target.wordEnd)
+  }
+  return isFinalWordReplacement(target.text, target.replacementLetters, replacement, target.fitLetters,
+    target.lengthChange, target.initialCapital)
+}
+
+/**
+ * Which exact word a bounded target means, for people: the word, its 1-based position among the run's
+ * space-separated words, and which of the run's whole-word copies of it this is. Null for invalid bounds.
+ */
+export function boundedWordOccurrence(text: string, wordStart: number, wordEnd: number): {
+  word: string; wordNumber: number; occurrence: number; occurrences: number
+} | null {
+  if (!wordBoundsMatch(text, wordStart, wordEnd)) return null
+  const word = text.slice(wordStart, wordEnd)
+  let wordNumber = 0
+  let occurrence = 0
+  let occurrences = 0
+  let index = 0
+  while (index < text.length) {
+    if (text[index] === ' ') { index++; continue }
+    let end = index
+    while (end < text.length && text[end] !== ' ') end++
+    if (index <= wordStart) wordNumber++
+    if (text.slice(index, end) === word) {
+      occurrences++
+      if (index <= wordStart) occurrence++
+    }
+    index = end
+  }
+  return { word, wordNumber, occurrence, occurrences }
 }
 
 export function lengthChangeMatches(value: unknown): boolean {
@@ -111,11 +218,43 @@ function letterMapMatches(letters: unknown): boolean {
     options.every(option => typeof option === 'string' && /^[a-z]$/.test(option) && option !== letter))
 }
 
+/**
+ * Bounded word details are checked against the run text they describe. A target needs its text and its
+ * same-advance offers; a preview or saved result needs `before`, and its `after` may differ only inside
+ * the word, letter for letter, in lowercase (and only to offered letters when offers are present). Bounds
+ * with no text to check, half a pair or any width, length or capital field fail closed.
+ */
+function boundedWordDetailsMatch(
+  details: OriginalFontDigitDetails & OriginalFontWordDetails & OriginalFontWordContext
+): boolean {
+  const { wordStart, wordEnd } = details
+  if (wordStart === undefined || wordEnd === undefined) return false
+  if (details.fitQualified !== undefined || details.fitLetters !== undefined || details.lengthChange !== undefined ||
+      details.lengthChanged !== undefined || details.initialCapital !== undefined) return false
+  const hasText = details.text !== undefined
+  const hasBefore = details.before !== undefined
+  if (hasText === hasBefore) return false
+  if (hasText) return details.replacementLetters !== undefined && wordBoundsMatch(details.text, wordStart, wordEnd)
+  const before = details.before as string
+  if (!wordBoundsMatch(before, wordStart, wordEnd) || typeof details.after !== 'string') return false
+  const after = details.after
+  if (details.replacementLetters !== undefined)
+    return isBoundedWordReplacement(before, details.replacementLetters, after, wordStart, wordEnd)
+  if (after.length !== before.length || !PRINTABLE_ASCII.test(after)) return false
+  return before.slice(0, wordStart) === after.slice(0, wordStart) && before.slice(wordEnd) === after.slice(wordEnd) &&
+    /^[a-z]+$/.test(after.slice(wordStart, wordEnd))
+}
+
 function originalWordDetailsMatch(
-  details: OriginalFontDigitDetails & OriginalFontWordDetails, strategy?: EditFontStrategy
+  details: OriginalFontDigitDetails & OriginalFontWordDetails & OriginalFontWordContext, strategy?: EditFontStrategy
 ): boolean {
   const letters = details.replacementLetters
   const fit = details.fitLetters
+  if (details.wordStart !== undefined || details.wordEnd !== undefined)
+    return strategy === undefined && details.originalFontWord === true &&
+      details.originalFontDigit === undefined && details.replacementDigits === undefined &&
+      typeof details.originalFont === 'string' && /^[A-Z]{6}\+[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$/.test(details.originalFont) &&
+      (letters === undefined || letterMapMatches(letters)) && boundedWordDetailsMatch(details)
   return strategy === undefined && details.originalFontWord === true &&
     details.originalFontDigit === undefined && details.replacementDigits === undefined &&
     typeof details.originalFont === 'string' && /^[A-Z]{6}\+[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$/.test(details.originalFont) &&
