@@ -4,6 +4,7 @@ import { boundedWordOccurrence, isFinalDigitReplacement, isOriginalWordReplaceme
 import type { EditCopyEdit, EditCopyPreview, EditCopyTargets, ImageCopyEdit,
   ImageCopyPreview, ImageCopyReplacement, ImageCopyTargets } from '../../../shared/edit-copy'
 import { chooseOriginalOutcome, type BinderPageOriginal, type ReboundPageChoice } from '../edit-copy-original'
+import { targetAtPoint } from '../edit-copy-hit'
 
 type Source = { sourceId: string; name: string }
 /** The verified original behind the current source, when it came from a binder page. */
@@ -69,29 +70,6 @@ function targetLabel(target: Target): string {
     (target.originalFontDigit ? ', original font, final digit only' : '') +
     (target.originalFontWord ? `, original font, ${wordScope(target)}` : '') +
     (target.fitQualified ? ', width change checked against the neighbor' : '')
-}
-
-/** Resolve a touch against the actual target rectangle, then a 44px minimum area. */
-function targetAtPoint<T extends { id: string; rect: [number, number, number, number] }>(
-  targets: T[], x: number, y: number, width: number, height: number): { target?: T; nearby?: T[] } {
-  const measured = targets.map((target) => {
-    const [left, top, right, bottom] = target.rect
-    const x1 = left * width, y1 = top * height, x2 = right * width, y2 = bottom * height
-    const cx = (x1 + x2) / 2, cy = (y1 + y2) / 2
-    const distance = Math.hypot(Math.max(x1 - x, 0, x - x2), Math.max(y1 - y, 0, y - y2))
-    const exact = x >= x1 && x <= x2 && y >= y1 && y <= y2
-    const expanded = Math.abs(x - cx) <= Math.max(22, (x2 - x1) / 2) &&
-      Math.abs(y - cy) <= Math.max(22, (y2 - y1) / 2)
-    return { target, distance, exact, expanded }
-  })
-  const exact = measured.filter((item) => item.exact)
-  if (exact.length === 1) return { target: exact[0].target }
-  if (exact.length > 1) return { nearby: exact.map((item) => item.target) }
-  const nearby = measured.filter((item) => item.expanded).sort((a, b) => a.distance - b.distance)
-  if (!nearby.length) return {}
-  if (nearby.length === 1 || nearby[1].distance - nearby[0].distance > 3)
-    return { target: nearby[0].target }
-  return { nearby: nearby.filter((item) => item.distance - nearby[0].distance <= 3).map((item) => item.target) }
 }
 
 export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = null }: {
