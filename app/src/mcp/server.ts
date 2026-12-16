@@ -882,6 +882,238 @@ registerTool(
   }
 )
 
+// Image moves reuse the image-copy engine commands with a fixed operation:'move'.
+// A move never takes a replacement PNG, never changes image pixels and never
+// returns image bytes across MCP. The replacement tools above are unchanged.
+const IMAGE_MOVE_MAX_PT = 1440
+const IMAGE_MOVE_RECT_TOLERANCE = 1e-3
+const IMAGE_MOVE_REPLACEMENT_FIELDS = ['replacementPath', 'replacementId', 'expectedReplacementSha256'] as const
+const imageMoveOffsetSchema = z.number().min(-IMAGE_MOVE_MAX_PT).max(IMAGE_MOVE_MAX_PT)
+const imageMoveForbiddenSchema = z.unknown().optional()
+  .describe('Not accepted for moves. Use image_copy_preview and image_copy_apply to replace an image.')
+const imageMoveRectSchema = z.tuple([z.number(), z.number(), z.number(), z.number()])
+  .refine(([left, top, right, bottom]) =>
+    left >= 0 && top >= 0 && right <= 1 && bottom <= 1 && left < right && top < bottom)
+const imageMovePreviewFields = {
+  sha256: sha256Schema,
+  pageIndex: z.number().int().min(0),
+  targetId: editCopyIdSchema,
+  operation: z.literal('move'),
+  dxPt: z.number(),
+  dyPt: z.number(),
+  rect: imageMoveRectSchema,
+  movedRect: imageMoveRectSchema,
+  before: z.literal('page image'),
+  after: z.literal('moved image'),
+  previewId: editCopyIdSchema,
+  affectedLinks: z.number().int().min(0)
+}
+const imageMovePreviewSchema = z.object(imageMovePreviewFields)
+const imageMoveApplySchema = z.object({
+  ...imageMovePreviewFields,
+  output: z.string(),
+  outputSha256: sha256Schema
+})
+type ImageMovePreview = z.infer<typeof imageMovePreviewSchema>
+interface ImageMoveRequest { sha256: string; pageIndex: number; targetId: string; dxPt: number; dyPt: number }
+
+function imageMoveRefuseMixedFields(args: Record<string, unknown>): void {
+  const mixed = IMAGE_MOVE_REPLACEMENT_FIELDS.filter((key) => args[key] !== undefined)
+  if (mixed.length) {
+    throw new Error(`An image move takes no replacement image. Remove ${mixed.join(', ')}, ` +
+      'or use image_copy_preview and image_copy_apply to replace an image.')
+  }
+  if (args.operation !== undefined && args.operation !== 'move') {
+    throw new Error('These tools only move an image. Omit operation or set it to "move".')
+  }
+}
+
+function imageMoveOffsets(dxPt: number, dyPt: number): { dxPt: number; dyPt: number } {
+  for (const [name, value] of [['dxPt', dxPt], ['dyPt', dyPt]] as const) {
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      throw new Error(`${name} must be a finite number of displayed page points.`)
+    }
+    if (Math.abs(value) > IMAGE_MOVE_MAX_PT) {
+      throw new Error(`${name} must be between -${IMAGE_MOVE_MAX_PT} and ${IMAGE_MOVE_MAX_PT} displayed page points.`)
+    }
+    if (Number(value.toFixed(2)) !== value) {
+      throw new Error(`${name} allows at most two decimal places.`)
+    }
+  }
+  if (dxPt === 0 && dyPt === 0) {
+    throw new Error('A move needs a nonzero dxPt or dyPt. Both are zero, so nothing would move.')
+  }
+  // Normalize negative zero so the pinned preview and apply agree exactly.
+  return { dxPt: dxPt === 0 ? 0 : dxPt, dyPt: dyPt === 0 ? 0 : dyPt }
+}
+
+function imageMoveRawHasReplacement(value: unknown): boolean {
+  return typeof value === 'object' && value !== null &&
+    ['replacementSha256', ...IMAGE_MOVE_REPLACEMENT_FIELDS].some((key) => key in value)
+}
+
+/** The engine result must echo the exact request and describe a pure translation. */
+function imageMoveMatches(prepared: ImageMovePreview, request: ImageMoveRequest): boolean {
+  if (prepared.sha256.toLowerCase() !== request.sha256 || prepared.pageIndex !== request.pageIndex ||
+      prepared.targetId !== request.targetId || prepared.operation !== 'move' ||
+      prepared.dxPt !== request.dxPt || prepared.dyPt !== request.dyPt) return false
+  const [left, top, right, bottom] = prepared.rect
+  const [movedLeft, movedTop, movedRight, movedBottom] = prepared.movedRect
+  const sameSize = Math.abs((right - left) - (movedRight - movedLeft)) <= IMAGE_MOVE_RECT_TOLERANCE &&
+    Math.abs((bottom - top) - (movedBottom - movedTop)) <= IMAGE_MOVE_RECT_TOLERANCE
+  // Displayed coordinates: positive dxPt moves right, positive dyPt moves down.
+  const follows = (delta: number, offset: number): boolean => offset === 0
+    ? Math.abs(delta) <= IMAGE_MOVE_RECT_TOLERANCE
+    : Math.abs(delta) <= IMAGE_MOVE_RECT_TOLERANCE || Math.sign(delta) === Math.sign(offset)
+  return sameSize && follows(movedLeft - left, request.dxPt) && follows(movedTop - top, request.dyPt)
+}
+
+/** Minimal public move result: explicit fields only, never image payloads. */
+function publicImageMove(prepared: ImageMovePreview, pageNumber: number): Record<string, unknown> {
+  return {
+    sha256: prepared.sha256,
+    pageNumber,
+    pageIndex: prepared.pageIndex,
+    targetId: prepared.targetId,
+    operation: 'move',
+    dxPt: prepared.dxPt,
+    dyPt: prepared.dyPt,
+    rect: prepared.rect,
+    movedRect: prepared.movedRect,
+    before: prepared.before,
+    after: prepared.after,
+    previewId: prepared.previewId,
+    affectedLinks: prepared.affectedLinks
+  }
+}
+
+const imageMoveScope = 'Only upright ordinary PDFs with default user units, an image drawn once in a simple isolated ' +
+  'q cm Do Q sequence, and a blank on-page destination are supported; the move may not obscure or expose other ' +
+  'page content. Anything else is refused with an explanation.'
+
+registerTool(
+  'image_move_preview',
+  {
+    title: 'Preview moving one PDF image occurrence',
+    description: 'Preview moving exactly one image occurrence from image_copy_targets by dxPt and dyPt displayed page points (positive right and down, at most 1440 in either direction, two decimals, not both zero). Image pixels and every other occurrence of a shared image stay unchanged. ' +
+      imageMoveScope + ' Requires the source SHA-256 and target id. Returns the original rect, the normalized movedRect, affected link count and a preview id without image bytes. Takes no replacement PNG. Neither the input nor the binder is changed.',
+    inputSchema: {
+      path: editCopyPathSchema.describe('Existing source PDF in an approved folder'),
+      pageNumber: pageNumberSchema.describe('1-based page number in that PDF'),
+      targetId: editCopyIdSchema.describe('Target id from image_copy_targets'),
+      expectedSha256: sha256Schema,
+      dxPt: imageMoveOffsetSchema.describe('Horizontal move in displayed page points, positive right; at most two decimals'),
+      dyPt: imageMoveOffsetSchema.describe('Vertical move in displayed page points, positive down; at most two decimals'),
+      operation: z.literal('move').optional().describe('Optional; these tools only move'),
+      replacementPath: imageMoveForbiddenSchema,
+      replacementId: imageMoveForbiddenSchema,
+      expectedReplacementSha256: imageMoveForbiddenSchema
+    }
+  },
+  async (args) => {
+    try {
+      imageMoveRefuseMixedFields(args)
+      const { path: p, pageNumber, targetId, expectedSha256 } = args
+      const offsets = imageMoveOffsets(args.dxPt, args.dyPt)
+      const source = resolveEditCopyPdf(p, 'previewing a PDF image move')
+      const sourceInfo = statSync(source)
+      const expected = expectedSha256.toLowerCase()
+      if (sha256FileSync(source) !== expected) return fail('Source changed. List image targets again.')
+      const res = await runEngine({ cmd: 'image_copy_preview', path: source,
+        pageIndex: pageNumber - 1, targetId, expectedSha256: expected,
+        operation: 'move', dxPt: offsets.dxPt, dyPt: offsets.dyPt, includeImages: false })
+      if (!res.ok) return fail(`image-move preview failed: ${res.error}`)
+      if (imageMoveRawHasReplacement(res.result)) throw new Error('Engine returned inconsistent image-move preview')
+      const prepared = imageMovePreviewSchema.parse(res.result)
+      if (!imageMoveMatches(prepared, { sha256: expected, pageIndex: pageNumber - 1, targetId, ...offsets })) {
+        throw new Error('Engine returned inconsistent image-move preview')
+      }
+      if (resolveEditCopyPdf(p, 'previewing a PDF image move') !== source ||
+          !sameEditCopyFile(source, sourceInfo.dev, sourceInfo.ino) || sha256FileSync(source) !== expected) {
+        return fail('The source or approval changed during preview. Try again.')
+      }
+      return text(JSON.stringify({ ok: true, result: publicImageMove(prepared, pageNumber) }, null, 2))
+    } catch (error) {
+      return fail(String((error as Error).message ?? error))
+    }
+  }
+)
+
+registerTool(
+  'image_move_apply',
+  {
+    title: 'Create a new PDF copy with one confirmed image move',
+    description: 'Apply one confirmed image_move_preview to a new absent PDF. Requires the same path, page, target, source SHA-256, dxPt, dyPt and preview id; a replacement preview or any other displacement is refused. Takes no replacement PNG. ' +
+      imageMoveScope + ' Never overwrites the input or changes the binder; unavailable during live access. Restore the resulting copy through edit_copy_restore with the original PDF.',
+    inputSchema: {
+      path: editCopyPathSchema,
+      pageNumber: pageNumberSchema,
+      targetId: editCopyIdSchema,
+      expectedSha256: sha256Schema,
+      dxPt: imageMoveOffsetSchema,
+      dyPt: imageMoveOffsetSchema,
+      previewId: editCopyIdSchema,
+      output: editCopyPathSchema,
+      operation: z.literal('move').optional().describe('Optional; these tools only move'),
+      replacementPath: imageMoveForbiddenSchema,
+      replacementId: imageMoveForbiddenSchema,
+      expectedReplacementSha256: imageMoveForbiddenSchema
+    }
+  },
+  async (args) => {
+    if (owner) return fail(editCopyLiveRefusal)
+    let cleaned = true
+    try {
+      imageMoveRefuseMixedFields(args)
+      const { path: p, pageNumber, targetId, expectedSha256, previewId, output } = args
+      const offsets = imageMoveOffsets(args.dxPt, args.dyPt)
+      const source = resolveEditCopyPdf(p, 'reading a PDF for image move')
+      const destination = resolveNewEditCopyPdf(output, source)
+      const sourceInfo = statSync(source)
+      const expected = expectedSha256.toLowerCase()
+      if (sha256FileSync(source) !== expected) return fail('Source changed since preview. Preview again.')
+      await assertNoActiveLiveEndpoint()
+      const stage = createEditCopyStage(destination)
+      let publicResult: unknown
+      try {
+        const res = await runEngine({ cmd: 'image_copy_apply', path: source,
+          pageIndex: pageNumber - 1, targetId, expectedSha256: expected,
+          operation: 'move', dxPt: offsets.dxPt, dyPt: offsets.dyPt,
+          previewId, output: stage.file, actor: 'agent', includeImages: false })
+        if (!res.ok) throw new Error(`image-move apply failed: ${res.error}`)
+        if (imageMoveRawHasReplacement(res.result)) throw new Error('Engine returned inconsistent image-move result')
+        const prepared = imageMoveApplySchema.parse(res.result)
+        if (prepared.output !== stage.file || prepared.previewId !== previewId ||
+            !imageMoveMatches(prepared, { sha256: expected, pageIndex: pageNumber - 1, targetId, ...offsets })) {
+          throw new Error('Engine returned inconsistent image-move result')
+        }
+        publicResult = { ...publicImageMove(prepared, pageNumber),
+          output: destination, outputSha256: prepared.outputSha256 }
+        const liveSnapshot = await assertNoActiveLiveEndpoint()
+        publishEditCopyStage(stage, destination, prepared.outputSha256, () => {
+          if (owner) throw new Error(editCopyLiveRefusal)
+          const current = resolveEditCopyPdf(p, 'reading a PDF for image move')
+          if (current !== source || !sameEditCopyFile(source, sourceInfo.dev, sourceInfo.ino) ||
+              sha256FileSync(source) !== expected) {
+            throw new Error('The source PDF changed while preparing the copy. Preview again.')
+          }
+          if (resolveNewEditCopyPdf(output, source) !== destination) {
+            throw new Error('Destination or approval changed while preparing the copy. Try again.')
+          }
+          assertLiveEndpointUnchanged(liveSnapshot)
+          if (owner) throw new Error(editCopyLiveRefusal)
+        })
+      } finally {
+        cleaned = cleanupEditCopyStage(stage)
+      }
+      return text(JSON.stringify(editCopySuccess(publicResult, cleaned), null, 2))
+    } catch (error) {
+      return fail(String((error as Error).message ?? error) +
+        (cleaned ? '' : ' Private temporary copy cleanup was incomplete.'))
+    }
+  }
+)
+
 registerTool(
   'edit_copy_targets',
   {
