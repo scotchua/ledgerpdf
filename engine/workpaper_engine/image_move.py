@@ -414,7 +414,10 @@ def move_image(command: dict, apply: bool) -> dict:
             record["who"] = who
         write_edit_provenance(pdf, record)
         output = BytesIO()
-        pdf.save(output)
+        # Keep every existing stream's raw bytes and /Filter chain as-is. Default
+        # save decodes and recompresses (e.g. ReportLab Flate+ASCII85 images),
+        # which would break the raw-byte resource fingerprint check below.
+        pdf.save(output, stream_decode_level=pikepdf.StreamDecodeLevel.none, compress_streams=False)
         if output.tell() > MAX_SOURCE_BYTES:
             raise ValueError("The edited copy exceeds the supported 128 MiB file size.")
         final = output.getvalue()
