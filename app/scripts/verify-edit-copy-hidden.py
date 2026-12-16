@@ -765,6 +765,54 @@ def wait_pressed(page, target_id):
         ?.getAttribute('aria-pressed') === 'true' ''', arg=target_id, timeout=5000)
 
 
+def assert_match_shown(page, workspace, target_id, saved=None):
+    """The exact printed target is on screen, unclipped and unobscured at its center, with labelled focus on it."""
+    page.wait_for_function('''id => {
+      const box = document.querySelector(`.edit-copy-workspace .edit-copy-target-box[data-target-id="${id}"]`)
+      const focus = document.activeElement
+      if (!box || !focus?.getAttribute('aria-label')?.trim() || !(focus === box || focus.contains(box))) return false
+      const r = box.getBoundingClientRect(), x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2
+      if (x < 0 || y < 0 || x > innerWidth || y > innerHeight) return false
+      for (let n = box.parentElement; n; n = n.parentElement) {
+        const c = n.getBoundingClientRect()
+        if (/auto|scroll|hidden|clip/.test(getComputedStyle(n).overflow) &&
+            (x < c.left || x > c.right || y < c.top || y > c.bottom)) return false
+      }
+      const hit = document.elementFromPoint(x, y)
+      return !!hit && (hit === box || box.contains(hit) || hit.contains(box) ||
+        hit === document.querySelector('.edit-copy-workspace .edit-copy-page img'))
+    }''', arg=target_id, timeout=5000)
+    assert_not_edited(workspace, saved)
+
+
+def check_show_match(page, workspace, search, ids, saved=None, tap=None):
+    """Compact Show match at fit and 300%: reveals the active target, Escape or Back to search restores search."""
+    show, press = workspace.get_by_role('button', name='Show match'), tap or (lambda locator: locator.click())
+    search.fill('no such editable text')
+    assert show.is_disabled(), 'Show match enabled without an active match'
+    search.fill('8,175')
+    search.press('Enter')
+    for level in (100, 300):
+        for _ in range(ZOOM_LEVELS.index(level)):
+            press(workspace.get_by_role('button', name='Zoom in', exact=True))
+        assert zoom_shown(workspace) == level
+        target = active_match(page, ids)
+        press(show)
+        assert_match_shown(page, workspace, target, saved)
+        if tap:
+            assert tap(workspace.get_by_role('button', name='Back to search'))['height'] >= 43.5, 'Back is too small'
+        else:
+            page.keyboard.press('Escape')
+        page.wait_for_function('n => n === document.activeElement', arg=search.element_handle(), timeout=5000)
+        assert search.input_value() == '8,175' and active_match(page, [target]) == target, 'return lost the search'
+        assert workspace.is_visible() and zoom_shown(workspace) == level, 'Show match closed or changed zoom'
+        assert_not_edited(workspace, saved)
+        search.press('Enter')
+        assert focused(search) and active_match(page, ids) != target, 'ordinary stepping moved focus'
+    press(workspace.get_by_role('button', name='Fit page width', exact=True))
+    assert zoom_shown(workspace) == 100
+
+
 def check_text_search(page, source, saved, ui_only=False):
     """Page-local text search filters only what is shown, navigates without editing, and resets."""
     source_hash = digest(source)
@@ -873,6 +921,7 @@ def check_text_search(page, source, saved, ui_only=False):
     workspace.get_by_role('button', name='Next page').click()
     page.wait_for_function('''() => document.querySelector('input[aria-label="Edit copy page number"]')?.value === '2' ''')
     assert search.input_value() == '', 'search survived a page change'
+    assert not workspace.get_by_role('button', name='Show match').count(), 'Show match kept a stale target'
     adjacent = adjacent_amounts(workspace)
     ordinary = listed_runs(workspace)
     left, right = (normalized_box(workspace, item['id']) for item in adjacent)
@@ -963,9 +1012,10 @@ def check_text_search(page, source, saved, ui_only=False):
     page.keyboard.press('Enter')
     wait_revealed(page, active_match(page, [first, second]))
     assert workspace.evaluate('node => node.scrollWidth <= node.clientWidth + 2'), 'search overflows at 660x300'
-    for name in ('Previous match', 'Next match', 'Edit match', 'Clear text search'):
+    for name in ('Previous match', 'Next match', 'Edit match', 'Show match', 'Clear text search'):
         assert workspace.get_by_role('button', name=name).evaluate('node => !node.disabled && node.tabIndex >= 0'), name
     assert_not_edited(workspace, saved)
+    check_show_match(page, workspace, search, [first, second], saved)
     search.press('Escape')
     assert workspace.is_visible() and search.input_value() == ''
     search.press('Escape')
@@ -1021,6 +1071,9 @@ def check_search_touch(page):
         tap(next_match)
         active_match(page, [item for item in ids if item != current])  # wraps to the other amount
         assert_not_edited(workspace)
+        assert tap(workspace.get_by_role('button', name='Show match'))['height'] >= 43.5, 'Show match is too small'
+        tap(workspace.get_by_role('button', name='Back to search'))
+        check_show_match(page, workspace, search, ids, tap=tap)
         assert tap(workspace.get_by_role('button', name='Clear text search'))['height'] >= 43.5
         page.wait_for_function(is_focused, arg=search.element_handle(), timeout=5000)
         assert search.input_value() == '', 'touch Clear did not empty the search'

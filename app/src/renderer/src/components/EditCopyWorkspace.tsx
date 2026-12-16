@@ -360,6 +360,10 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
   const liveOriginalButton = useRef<HTMLButtonElement>(null)
   const searchInput = useRef<HTMLInputElement>(null)
   const searchRegion = useRef<HTMLDivElement>(null)
+  /** The page column (magnifier bar and viewport), where focus stays while a match is shown. */
+  const pageColumn = useRef<HTMLDivElement>(null)
+  /** The bar above the page holding the magnifier and, while a match is shown, Back to search. */
+  const pageBar = useRef<HTMLDivElement>(null)
   /** Escape clears a text search before it closes anything. Returns true when it cleared one. */
   const escapeSearchRef = useRef<() => boolean>(() => false)
   const [source, setSource] = useState<Source | null>(null)
@@ -422,6 +426,11 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
   const [searchFocus, setSearchFocus] = useState<{ to: 'input' | 'edit' } | null>(null)
   /** A run choice (list row or page tap) that was refused during a search to keep the unsaved edit. */
   const [searchHold, setSearchHold] = useState<{ run: number } | { nearby: true } | null>(null)
+  /**
+   * Show match: the exact active match brought on screen with focus left on the page. A fresh object per
+   * request. View only; it never selects, edits, taps, zooms or changes the match.
+   */
+  const [matchShown, setMatchShown] = useState<{ run: number; id: string } | null>(null)
   /** Page magnifier level, view only. Never touches the draft, selection, preview, match or placement. */
   const [zoom, setZoom] = useState<number>(1)
   /** The displayed page image's width over height, so the magnified viewport keeps the fit page's shape. */
@@ -437,6 +446,9 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
   const active = textMatches && activeIndex >= 0 ? textMatches[activeIndex] : null
   const matchedRuns = new Set(textMatches?.map((match) => match.run))
   const selectedRun = selected && validTargets ? validTargets.targets.indexOf(selected) + 1 : 0
+  // Shown only while it is still exactly the active match on this page's image, so nothing stale survives.
+  const showingMatch = Boolean(matchShown && active && validTargets?.pageImage &&
+    active.run === matchShown.run && active.target.id === matchShown.id)
   // A different active match pauses preview and save of the selected run, which is kept, not discarded.
   const searchPaused = Boolean(active && selected && active.target.id !== selected.id)
   // Typed text, a removal choice, an accepted substitution or a preview is work that switching would lose.
@@ -578,6 +590,37 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     control.focus({ preventScroll: true })
     control.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' })
   }, [searchFocus])
+  // Show match runs in the commit that marks the exact active box. Magnified, the viewport first centers
+  // the box in its own scroll area; then the workspace scrolls so the box (and, magnified, the whole
+  // viewport when it fits) sits below the sticky page bar and inside the window, even when search and
+  // page are stacked. Focus is then left on the page viewport, visibly, with the zoom level untouched.
+  useLayoutEffect(() => {
+    if (!matchShown) return
+    const root = dialog.current, viewport = zoomViewport.current
+    const box = root ? [...root.querySelectorAll<HTMLElement>('.edit-copy-target-box')]
+      .find((item) => item.dataset.run === String(matchShown.run) && item.dataset.targetId === matchShown.id) : undefined
+    if (!root || !viewport?.isConnected || !box) {
+      setMatchShown(null)
+      return
+    }
+    const magnified = viewport.classList.contains('is-zoomed')
+    if (magnified) {
+      const frame = viewport.getBoundingClientRect(), target = box.getBoundingClientRect()
+      viewport.scrollLeft += target.left + target.width / 2 - (frame.left + viewport.clientLeft + viewport.clientWidth / 2)
+      viewport.scrollTop += target.top + target.height / 2 - (frame.top + viewport.clientTop + viewport.clientHeight / 2)
+    }
+    const inset = 8
+    const frame = root.getBoundingClientRect()
+    const bar = pageBar.current?.isConnected ? pageBar.current.getBoundingClientRect().height : 0
+    const top = Math.max(frame.top + root.clientTop, 0) + bar + inset
+    const bottom = Math.min(frame.top + root.clientTop + root.clientHeight, window.innerHeight) - inset
+    const target = box.getBoundingClientRect()
+    const whole = magnified ? viewport.getBoundingClientRect() : target
+    const fit = (rect: DOMRect): number => rect.height > bottom - top ? rect.top - top
+      : rect.top < top ? rect.top - top : rect.bottom > bottom ? rect.bottom - bottom : 0
+    root.scrollTop += whole.height <= bottom - top ? fit(whole) : fit(target)
+    viewport.focus({ preventScroll: true, focusVisible: true } as FocusOptions)
+  }, [matchShown])
   // A zoom commit holds its anchor steady before paint: the selected or active target where it was on
   // screen, otherwise the point that was at the center of the visible page. Magnified, only the viewport
   // pans; back at fit, only the workspace's own vertical scroll moves, as it always has.
@@ -687,6 +730,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     setActiveMatch(null)
     setSearchReveal(null)
     setSearchHold(null)
+    setMatchShown(null)
   }
 
   /** A new image use, page, mode or PDF starts again from replacement with no distances or scale. */
@@ -920,6 +964,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     setRestoreConfirm(false)
     // A deliberate choice is the edit; the active match follows it (Edit match sets it right after).
     setActiveMatch(null)
+    setMatchShown(null)
     const word = boundedWord(target)
     setReplacementFocus(word ? { start: target.wordStart, end: target.wordEnd } : {})
   }
@@ -1204,8 +1249,24 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     const next = textMatches[stepMatch(textMatches.length, from, direction)]
     if (!next) return
     setSearchHold(null)
+    setMatchShown(null)
     setActiveMatch({ run: next.run, id: next.target.id })
     setSearchReveal({ run: next.run })
+  }
+
+  /**
+   * Show match: bring the exact active match's printed box on screen and leave focus on the page, even
+   * when search and page are stacked. View only: no selection, draft, preview, zoom or match change.
+   */
+  const showMatch = (): void => {
+    if (!active || working || !validTargets?.pageImage) return
+    setMatchShown({ run: active.run, id: active.target.id })
+  }
+
+  /** Back to Find editable text with the query and active match as they were. */
+  const backToSearch = (): void => {
+    setMatchShown(null)
+    setSearchFocus({ to: 'input' })
   }
 
   const searchKeys = (event: React.KeyboardEvent<HTMLInputElement>): void => {
@@ -1230,6 +1291,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
   const returnToEdit = (): void => {
     const own = textMatches?.find((match) => match.run === selectedRun) ?? null
     setSearchHold(null)
+    setMatchShown(null)
     setActiveMatch(own ? { run: own.run, id: own.target.id } : null)
     if (selectedRun) setSearchReveal({ run: selectedRun })
     setSearchFocus({ to: 'edit' })
@@ -1272,6 +1334,15 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
 
   escapeSearchRef.current = (): boolean => {
     if (saved || mode !== 'text' || textQuery === '') return false
+    if (matchShown) {
+      // From a shown match, Escape only returns to the search field; query and active match stay.
+      const fromPage = showingMatch && Boolean(pageColumn.current?.contains(document.activeElement))
+      setMatchShown(null)
+      if (fromPage) {
+        setSearchFocus({ to: 'input' })
+        return true
+      }
+    }
     const inSearch = Boolean(searchRegion.current?.contains(document.activeElement))
     resetSearch()
     if (inSearch) setSearchFocus({ to: 'input' })
@@ -1576,8 +1647,14 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
             {showSubstitution && <p className="edit-copy-font-note">Additional runs use a different font and may change weight, style, width and spacing. Choose one exact run, then confirm the substitution before previewing.</p>}
           </div>}
           {displayedTargets && <div className="edit-copy-content">
-            <div className="edit-copy-page-column">
-            {displayedTargets.pageImage && <div className="edit-copy-zoom" role="group" aria-label="Page magnifier">
+            <div ref={pageColumn} className={`edit-copy-page-column${showingMatch ? ' is-showing-match' : ''}`}
+              onBlur={(event) => {
+                // Leaving the page for another control ends Show match; Escape is then ordinary again.
+                const next = event.relatedTarget
+                if (matchShown && next instanceof Node && !event.currentTarget.contains(next)) setMatchShown(null)
+              }}>
+            {displayedTargets.pageImage && <div ref={pageBar} className="edit-copy-page-bar">
+            <div className="edit-copy-zoom" role="group" aria-label="Page magnifier">
               <button ref={zoomOutButton} type="button" className="edit-copy-zoom-step" aria-label="Zoom out"
                 disabled={zoom <= ZOOM_LEVELS[0]} onClick={(event) => stepZoom(-1, event.currentTarget)}>
                 <span aria-hidden="true">−</span></button>
@@ -1588,12 +1665,20 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
                 <span aria-hidden="true">+</span></button>
               <button type="button" className="edit-copy-zoom-fit" aria-label="Fit page width"
                 disabled={zoom === 1} onClick={(event) => applyZoom(1, event.currentTarget)}>Fit</button>
+            </div>
+            {showingMatch && <button type="button" className="edit-copy-back-to-search" onClick={backToSearch}>
+              Back to search</button>}
             </div>}
             {/* At fit this wrapper adds nothing, so the page renders and scrolls exactly as before. Magnified,
-                it is the only scroll area for the enlarged page, so nothing spills sideways into the workspace. */}
-            <div ref={zoomViewport} className={`edit-copy-zoom-viewport${zoomed ? ' is-zoomed' : ''}`}
-              role={zoomed ? 'region' : undefined} tabIndex={zoomed ? 0 : undefined}
-              aria-label={zoomed ? `Page ${pageIndex + 1} magnified to ${zoomPercent}%. Arrow keys scroll when focused.` : undefined}
+                it is the only scroll area for the enlarged page, so nothing spills sideways into the workspace.
+                While a match is shown it holds focus (programmatically only at fit) and names the match. */}
+            <div ref={zoomViewport} className={`edit-copy-zoom-viewport${zoomed ? ' is-zoomed' : ''}${showingMatch ? ' is-showing-match' : ''}`}
+              role={zoomed || showingMatch ? 'region' : undefined} tabIndex={zoomed ? 0 : showingMatch ? -1 : undefined}
+              aria-label={showingMatch && active
+                ? `Run ${active.run}, active search match “${active.target.text}”, shown on page ${pageIndex + 1}` +
+                  (zoomed ? ` magnified to ${zoomPercent}%. Arrow keys scroll when focused.` : '.') +
+                  ' Escape or Back to search returns to Find editable text.'
+                : zoomed ? `Page ${pageIndex + 1} magnified to ${zoomPercent}%. Arrow keys scroll when focused.` : undefined}
               style={zoomed && pageRatio ? { aspectRatio: String(pageRatio) } : undefined}
               onKeyDown={zoomed ? panKeys : undefined}>
             <div ref={pageArea} className={`edit-copy-page${placing ? ' is-placing'
@@ -1612,7 +1697,8 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
               {displayedTargets.pageImage && displayedTargets.targets.map((target, index) => <span key={`box:${target.id}`}
                 className={`edit-copy-target-box${target.id === displayedTargetId ? ' is-selected' : ''}` +
                   (mode === 'text' && matchedRuns.has(index + 1) ? ' is-match' : '') +
-                  (mode === 'text' && active?.run === index + 1 ? ' is-match-active' : '')}
+                  (mode === 'text' && active?.run === index + 1 ? ' is-match-active' : '') +
+                  (mode === 'text' && showingMatch && active?.run === index + 1 ? ' is-match-shown' : '')}
                 data-target-id={target.id} data-target-top={target.rect[1]} data-run={index + 1}
                 style={{ left: `${target.rect[0] * 100}%`, top: `${target.rect[1] * 100}%`,
                   width: `${(target.rect[2] - target.rect[0]) * 100}%`,
@@ -1645,7 +1731,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
                   <input ref={searchInput} type="search" aria-label="Find editable text" value={textQuery}
                     autoComplete="off" spellCheck={false} enterKeyHint="search" aria-controls="edit-copy-target-list"
                     aria-describedby="edit-copy-search-status" onKeyDown={searchKeys}
-                    onChange={(event) => { setTextQuery(event.target.value); setActiveMatch(null); setSearchReveal(null); setSearchHold(null) }} />
+                    onChange={(event) => { setTextQuery(event.target.value); setActiveMatch(null); setSearchReveal(null); setSearchHold(null); setMatchShown(null) }} />
                   {textQuery !== '' && <button type="button" aria-label="Clear text search"
                     onClick={() => { resetSearch(); setSearchFocus({ to: 'input' }) }}>Clear</button>}
                 </div>
@@ -1653,6 +1739,8 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
                   <button type="button" onClick={() => stepSearch(-1)} disabled={working || !textMatches.length}>Previous match</button>
                   <button type="button" onClick={() => stepSearch(1)} disabled={working || !textMatches.length}>Next match</button>
                   <button type="button" onClick={editMatch} disabled={working || !active || editMatchBlocked}>Edit match</button>
+                  <button type="button" onClick={showMatch} disabled={working || !active || !validTargets.pageImage}
+                    aria-describedby="edit-copy-search-status">Show match</button>
                 </div>}
                 <p id="edit-copy-search-status" className="edit-copy-search-status" role="status">{textMatches
                   ? textSearchSummary(textMatches.length, validTargets.targets.length, validTargets.targetCount,
@@ -2020,6 +2108,8 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
         {error && <p className="edit-copy-error" role="alert">{error}</p>}
         <footer className="edit-copy-foot">{placing
           ? 'Tab moves between controls. Escape cancels placing on the page. Every save creates a separate PDF.'
+          : showingMatch
+            ? 'Tab moves between controls. Escape returns to Find editable text. Every save creates a separate PDF.'
           : mode === 'text' && textQuery !== ''
             ? 'Tab moves between controls. Escape clears the text search. Every save creates a separate PDF.'
             : 'Tab moves between controls. Escape closes this workspace. Every save creates a separate PDF.'}</footer>
