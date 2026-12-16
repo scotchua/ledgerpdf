@@ -36,6 +36,7 @@ import {
 } from './table-transfer';
 
 import type { ExtractedCellInput } from './tape-bridge';
+import { parseTapeColumnsDraft } from './tape-column-selection';
 
 const SAMPLE_TABLE: string[][] = [
   ['Account', '2024', '2025'],
@@ -182,7 +183,8 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
   const [exportError, setExportError] = useState<string>('');
   const [lastExportedPath, setLastExportedPath] = useState<string>('');
   // DI-006 Native tape selection state
-  const [tapeSelectedCols, setTapeSelectedCols] = useState<number[]>([1]);
+  // Raw CSV draft exactly as typed; parsed on render by parseTapeColumnsDraft.
+  const [tapeSelectedColsDraft, setTapeSelectedColsDraft] = useState<string>('1');
   const [appendTapeId, setAppendTapeId] = useState<string>('');
   const [transferNotice, setTransferNotice] = useState<{ text: string; error: boolean } | null>(null);
   const [ocrEditWordId, setOcrEditWordId] = useState<string>('');
@@ -587,7 +589,7 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
               onSaveConfig={handleSaveTableConfig}
               onHighlightBbox={(box, label) => setHighlight({ pageIndex, box, label })}
               onSendColumnToTape={(colIdx, mat, config) => {
-                setTapeSelectedCols([colIdx]);
+                setTapeSelectedColsDraft(String(colIdx));
                 if (!tableBaseline) {
                   notifyTransfer('This is a sample table. Extract tables from the current document before sending figures to a native tape.', true);
                   return;
@@ -916,9 +918,15 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
         );
 
       case 'workpapers': {
-        const selectedCols = tapeSelectedCols.length ? tapeSelectedCols : [1];
+        // One parse of the raw draft drives Create, Append and the inline error. No default column.
+        const tapeColumns = parseTapeColumnsDraft(tapeSelectedColsDraft);
 
         const handleCreateNativeTape = () => {
+          if (!tapeColumns.ok) {
+            setStatusMessage(tapeColumns.message);
+            return;
+          }
+          const selectedCols = tapeColumns.cols;
           const title = tableBaseline?.tableId ? `Table ${tableBaseline.tableId}` : 'DocIntel Footing';
           if (createNativeTapeFromCurrentTable(selectedCols, title)) return;
           if (!filePath) return;
@@ -932,10 +940,15 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
             );
             return;
           }
-          void runTool('document_workpaper_create_tape', { path: filePath, col_index: selectedCols[0] ?? 1 }, setWorkpaperData);
+          void runTool('document_workpaper_create_tape', { path: filePath, col_index: selectedCols[0] }, setWorkpaperData);
         };
 
         const handleAppendNativeTape = () => {
+          if (!tapeColumns.ok) {
+            setStatusMessage(tapeColumns.message);
+            return;
+          }
+          const selectedCols = tapeColumns.cols;
           const targetId = appendTapeId || nativeTapes[0]?.id || '';
           if (!onAppendNativeTape || !targetId) return;
           const transfer = convertCurrentTable();
@@ -963,18 +976,14 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
                 Column(s) (0-based CSV):{' '}
                 <input
                   aria-label="Selected table columns"
-                  value={tapeSelectedCols.join(',')}
-                  onChange={(e) => {
-                    const cols = e.target.value
-                      .split(',')
-                      .map((v) => Number(v.trim()))
-                      .filter((n) => Number.isInteger(n) && n >= 0);
-                    setTapeSelectedCols(cols.length ? cols : [1]);
-                  }}
-                  style={{ width: 70, padding: 4, borderRadius: 4, border: `1px solid ${colors.border}`, background: colors.bg, color: colors.text }}
+                  aria-invalid={!tapeColumns.ok}
+                  aria-describedby="docintel-tape-cols-hint"
+                  value={tapeSelectedColsDraft}
+                  onChange={(e) => setTapeSelectedColsDraft(e.target.value)}
+                  style={{ width: 70, padding: 4, borderRadius: 4, border: `1px solid ${tapeColumns.ok ? colors.border : colors.danger}`, background: colors.bg, color: colors.text }}
                 />
               </label>
-              <button style={btnStyle} disabled={busy || (!filePath && editableMatrix.length === 0)} onClick={handleCreateNativeTape}>
+              <button style={btnStyle} disabled={busy || !tapeColumns.ok || (!filePath && editableMatrix.length === 0)} onClick={handleCreateNativeTape} aria-describedby="docintel-tape-cols-hint">
                 Create Native Footing Tape
               </button>
               {onAppendNativeTape && nativeTapes.length > 0 && (
@@ -989,7 +998,7 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
                       <option key={t.id} value={t.id}>{t.title || t.id} ({t.entryCount} lines)</option>
                     ))}
                   </select>
-                  <button type="button" style={btnStyle} disabled={busy} onClick={handleAppendNativeTape}>
+                  <button type="button" style={btnStyle} disabled={busy || !tapeColumns.ok} onClick={handleAppendNativeTape} aria-describedby="docintel-tape-cols-hint">
                     Append to Existing Tape
                   </button>
                 </>
@@ -997,6 +1006,13 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
               <button style={btnStyle} disabled={busy || !filePath} onClick={() => void runTool('document_workpaper_sync_exceptions', { path: filePath }, setWorkpaperData)}>
                 Sync Open Exceptions
               </button>
+            </div>
+            <div id="docintel-tape-cols-hint" aria-live="polite" style={{ fontSize: 12, marginBottom: 8, color: tapeColumns.ok ? colors.muted : colors.danger }}>
+              {!tapeColumns.ok
+                ? `${tapeColumns.message} Create and Append are unavailable until the columns are valid.`
+                : tapeColumns.duplicatesRemoved > 0
+                  ? `Repeated columns are used once: ${tapeColumns.cols.join(', ')}.`
+                  : null}
             </div>
             {transferNotice && (
               <div role={transferNotice.error ? 'alert' : 'status'} style={{ fontSize: 12, color: transferNotice.error ? colors.danger : colors.ok, marginBottom: 8 }}>

@@ -12,6 +12,7 @@
  * checked against the same current matrix.
  */
 import assert from 'node:assert/strict'
+import './verify-tape-column-selection'
 import {
   appendCellsToSessionTape,
   centsToNativeTapeLine,
