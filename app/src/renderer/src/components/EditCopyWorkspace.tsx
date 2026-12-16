@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { IMAGE_MOVE_AFTER, IMAGE_MOVE_BEFORE, IMAGE_MOVE_MAX_PT, imageMoveProblem, isFinalDigitReplacement,
-  boundedWordOccurrence, isOriginalWordReplacement, isPageRect, movedRectMatches, parseImageMoveDistance,
+  boundedWordOccurrence, isOriginalWordReplacement, isPageRect, lengthChangeMatches, movedRectMatches, parseImageMoveDistance,
   parseImageResizePercent, resizedRectMatches } from '../../../shared/edit-copy'
 import type { EditCopyEdit, EditCopyPreview, EditCopyTargets, ImageCopyEdit, ImageCopyMoveEdit,
   ImageCopyPreview, ImageCopyReplaceEdit, ImageCopyReplacement, ImageCopyResizeEdit, ImageCopyTargets } from '../../../shared/edit-copy'
@@ -145,6 +145,148 @@ function targetLabel(target: Target): string {
     (target.originalFontDigit ? ', original font, final digit only' : '') +
     (target.originalFontWord ? `, original font, ${wordScope(target)}` : '') +
     (target.fitQualified ? ', width change checked against the neighbor' : '')
+}
+
+/** Why the typed replacement cannot be previewed yet, and whether the typed text itself is the problem. */
+type ReplacementHint = { text: string; invalid: boolean }
+
+function oneOf(options: readonly string[]): string {
+  return options.length === 1 ? options[0] : `one of ${options.join(' ')}`
+}
+
+function letterCount(count: number): string {
+  return `${count} ${count === 1 ? 'letter' : 'letters'}`
+}
+
+/** Start of every whole space-separated copy of `word` in `text` other than the one at `skip`. */
+function otherCopies(text: string, word: string, skip: number): number[] {
+  const starts: number[] = []
+  let index = 0
+  while (index < text.length) {
+    if (text[index] === ' ') { index++; continue }
+    let end = index
+    while (end < text.length && text[end] !== ' ') end++
+    if (index !== skip && text.slice(index, end) === word) starts.push(index)
+    index = end
+  }
+  return starts
+}
+
+/** A bounded interior word: only that word may change, letter for letter, in lowercase, to offered letters. */
+function boundedWordHint(target: Target, word: BoundedWord, replacement: string): string {
+  const text = target.text
+  const start = target.wordStart as number
+  const end = target.wordEnd as number
+  const length = end - start
+  const outside = word.occurrences > 1
+    ? `Only the highlighted word (occurrence ${word.occurrence} of ${word.occurrences}) can change. Keep the other copies of it and all other text as they were.`
+    : 'Only the highlighted word can change. Keep the text before and after it as it was.'
+  if (replacement.length !== text.length) {
+    const inside = replacement.length >= start + text.length - end &&
+      replacement.startsWith(text.slice(0, start)) && replacement.endsWith(text.slice(end))
+    return inside ? `Keep the highlighted word at ${letterCount(length)}.` : outside
+  }
+  const changed = [...text].map((_, index) => index).filter((index) => text[index] !== replacement[index])
+  const beyond = changed.filter((index) => index < start || index >= end)
+  if (beyond.length) {
+    const copies = otherCopies(text, word.word, start)
+    const sameWord = beyond.some((index) => copies.some((copy) => index >= copy && index < copy + length))
+    return sameWord ? `Only the highlighted copy of this word (occurrence ${word.occurrence} of ${word.occurrences}) can change. Keep the other copies as they were.` : outside
+  }
+  const letters = target.replacementLetters ?? {}
+  for (const index of changed) {
+    const next = replacement[index]
+    if (/^[A-Z]$/.test(next)) return 'Capitals are unavailable for this word. Use lowercase letters.'
+    if (!/^[a-z]$/.test(next)) return 'Use only the lowercase letters offered for this word.'
+    const offered = Object.prototype.hasOwnProperty.call(letters, text[index]) ? letters[text[index]] : []
+    if (!offered.length) return `Letter ${index - start + 1} of the highlighted word cannot change.`
+    if (!offered.includes(next)) return `Letter ${index - start + 1} of the highlighted word can become only ${oneOf(offered)}.`
+  }
+  return 'This change is unavailable for the highlighted word.'
+}
+
+/** A final-word target: same-advance or fit letters, an offered initial capital, or an offered length change. */
+function finalWordHint(target: Target, replacement: string): string {
+  const before = Array.from(target.text)
+  const after = Array.from(replacement)
+  let start = before.length
+  while (start > 0 && /^[a-z]$/.test(before[start - 1])) start--
+  if (start === before.length || (start > 0 && before[start - 1] !== ' '))
+    return 'This run’s final word could not be confirmed, so it cannot be edited.'
+  if (after.length < start || before.slice(0, start).some((character, index) => character !== after[index]))
+    return 'Only the final word can change. Keep the text before it as it was.'
+  const oldWord = before.slice(start)
+  const newWord = after.slice(start)
+  const capital = target.initialCapital !== undefined && /^[A-Z]$/.test(target.initialCapital) ? target.initialCapital : null
+  const capitalHere = capital !== null && oldWord[0].toUpperCase() === capital
+  if (newWord.length !== oldWord.length) {
+    const change = target.lengthChange && lengthChangeMatches(target.lengthChange) ? target.lengthChange : null
+    if (!change) return `Keep the final word at ${letterCount(oldWord.length)}.`
+    if (newWord.some((letter) => /^[A-Z]$/.test(letter)))
+      return capitalHere ? 'The capital is available only when the word keeps its length.' : 'Capitals are unavailable for this word. Use lowercase letters.'
+    if (!newWord.every((letter) => /^[a-z]$/.test(letter))) return 'Use only lowercase letters in the final word.'
+    if (newWord.length < change.minLength || newWord.length > change.maxLength)
+      return change.minLength === change.maxLength ? `Use ${letterCount(change.minLength)} for the final word, or keep its length.`
+        : `Use ${change.minLength} to ${change.maxLength} letters for the final word.`
+    return `New letters in the final word must be from: ${change.letters.join(' ')}.`
+  }
+  if (newWord.some((letter) => /^[A-Z]$/.test(letter))) {
+    if (capitalHere && newWord[0] === capital && newWord.slice(1).every((letter) => /^[a-z]$/.test(letter)))
+      return 'With the capital, keep the rest of the word as it was.'
+    return capitalHere ? `Only the first letter can become a capital, ${capital}.` : 'Capitals are unavailable for this word. Use lowercase letters.'
+  }
+  if (!newWord.every((letter) => /^[a-z]$/.test(letter))) return 'Use only lowercase letters in the final word.'
+  for (let index = 0; index < oldWord.length; index++) {
+    if (oldWord[index] === newWord[index]) continue
+    const offered = [...new Set([...(target.replacementLetters?.[oldWord[index]] ?? []),
+      ...(target.fitLetters?.[oldWord[index]] ?? [])])]
+    if (!offered.length) return `Letter ${index + 1} of the final word cannot change.`
+    if (!offered.includes(newWord[index])) return `Letter ${index + 1} of the final word can become only ${oneOf(offered)}.`
+  }
+  return 'This change is unavailable for the final word.'
+}
+
+/**
+ * Why Preview edit is unavailable for a typed replacement. Called only when the edit is refused, so it never
+ * contradicts the real validation, and it never promises the preview will succeed. It names no typed or
+ * source text beyond what the target already offers.
+ */
+function replacementHint(target: Target, replacement: string, consented: boolean): ReplacementHint {
+  const changed = replacement !== target.text
+  const fail = (text: string): ReplacementHint => ({ text, invalid: changed })
+  if (isBounded(target)) {
+    const word = boundedWord(target)
+    if (!target.originalFontWord || !word || target.replacementLetters === undefined ||
+        target.fitQualified !== undefined || target.fitLetters !== undefined || target.lengthChange !== undefined ||
+        target.lengthChanged !== undefined || target.initialCapital !== undefined)
+      return { text: 'This word’s position could not be confirmed, so it cannot be edited. Reload the page and choose it again.', invalid: false }
+  }
+  if (!replacement.trim()) {
+    const removable = !target.originalFontDigit && !target.originalFontWord && target.fontStrategy !== 'substitute-vera'
+    return fail(removable ? 'Replacement text cannot be blank. To delete the run, choose Remove text run.' : 'Replacement text cannot be blank.')
+  }
+  if (!changed) {
+    return { invalid: false, text: target.originalFontDigit ? 'No change yet. Change the final digit to preview.'
+      : target.originalFontWord ? isBounded(target) ? 'No change yet. Type over the highlighted word to preview.'
+        : 'No change yet. Change the final word to preview.'
+      : 'No change yet. Type the new text to preview.' }
+  }
+  if (target.originalFontDigit) {
+    const digits = target.replacementDigits ?? []
+    const before = Array.from(target.text)
+    const after = Array.from(replacement)
+    if (!digits.length) return fail('No other final digit is available for this run.')
+    if (before.length !== after.length || before.slice(0, -1).some((character, index) => character !== after[index]))
+      return fail('Only the final digit can change. Keep the other characters as they were.')
+    if (!isFinalDigitReplacement(target.text, digits, replacement)) return fail(`The final digit can become only ${oneOf(digits)}.`)
+  }
+  if (target.originalFontWord && !isOriginalWordReplacement(target, replacement)) {
+    const word = boundedWord(target)
+    return fail(word ? boundedWordHint(target, word, replacement) : finalWordHint(target, replacement))
+  }
+  if (target.fontStrategy === 'substitute-vera' && !consented)
+    return { text: 'Confirm the font substitution above to preview.', invalid: false }
+  return fail('This change is unavailable for this run.')
 }
 
 export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = null }: {
@@ -924,6 +1066,20 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     return true
   }
 
+  /**
+   * Put back this run's original text only. Always the selected run, never the active search match. Any
+   * preview, in flight or shown, is invalidated; the search, target, action and substitution consent stay.
+   * Focus returns to the field in the same commit with the initial selection (the exact bounded word, when
+   * there is one), so nothing delayed can overwrite the next keystroke.
+   */
+  const resetText = (): void => {
+    const target = selected
+    if (!target || working || textAction !== 'replace' || replacement === target.text) return
+    invalidate()
+    setReplacement(target.text)
+    setReplacementFocus(boundedWord(target) ? { start: target.wordStart, end: target.wordEnd } : {})
+  }
+
   const chooseRun = (target: Target, run: number): void => {
     if (holdEdit(target, run)) return
     select(target)
@@ -954,6 +1110,10 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
       ...(textAction === 'remove' ? { operation: 'remove' as const } : { replacement }),
       ...(substitute ? { fontStrategy: 'substitute-vera' as const } : {}) }
     : null
+  // Derived on every render, so valid input or a new target or mode clears it in the same commit.
+  const textHint = selected && textAction === 'replace' && !edit
+    ? replacementHint(selected, replacement, showSubstitution && acceptSubstitution) : null
+  const textChanged = Boolean(selected && replacement !== selected.text)
   const typedMove = moving && (moveX.trim() || moveY.trim()) ? moveDistances(moveX, moveY) : null
   const moveProblem = typedMove && 'problem' in typedMove ? typedMove.problem : ''
   const replaceEdit: ImageCopyReplaceEdit | null = imageAction === 'replace' && source && validImageTargets && selectedImage && replacementImage
@@ -1395,12 +1555,22 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
                 </div>
                 {textAction === 'remove'
                   ? <p>The original words stay in this copy’s edit history. Use a redaction tool for confidential text.</p>
-                  : <><label htmlFor="edit-copy-replacement">Replacement text</label>
-                <input ref={replacementInput} id="edit-copy-replacement" value={replacement} disabled={working}
-                  onChange={(event) => { invalidate(); setReplacement(event.target.value) }} /></>}
+                  : <div className="edit-copy-replacement">
+                    <label htmlFor="edit-copy-replacement">Replacement text</label>
+                    <div className="edit-copy-replacement-row">
+                      <input ref={replacementInput} id="edit-copy-replacement" value={replacement} disabled={working}
+                        aria-describedby="edit-copy-replacement-hint"
+                        aria-invalid={textHint?.invalid ? true : undefined}
+                        onChange={(event) => { invalidate(); setReplacement(event.target.value) }} />
+                      <button type="button" onClick={resetText} disabled={working || !textChanged}>Reset text</button>
+                    </div>
+                    <p id="edit-copy-replacement-hint" className={`edit-copy-replacement-hint${textHint?.invalid ? ' is-invalid' : ''}`}
+                      role="status">{textHint?.text ?? ''}</p>
+                  </div>}
                 <div className="edit-copy-actions">
                   <button type="button" onClick={() => { invalidate(); setTargetId(null); setReplacement('') }} disabled={working}>Back to targets</button>
-                  <button type="button" onClick={() => void makePreview()} disabled={!edit || working || previewing || searchPaused}>
+                  <button type="button" onClick={() => void makePreview()} disabled={!edit || working || previewing || searchPaused}
+                    aria-describedby={textAction === 'replace' && textHint ? 'edit-copy-replacement-hint' : undefined}>
                     {previewing ? 'Previewing…' : textAction === 'remove' ? 'Preview removal' : 'Preview edit'}</button>
                 </div>
               </div>}

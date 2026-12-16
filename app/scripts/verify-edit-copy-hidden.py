@@ -133,6 +133,46 @@ def wait_preview(workspace):
     return preview
 
 
+def describe(field):
+    """Text of the hint(s) the replacement field references through aria-describedby."""
+    return field.evaluate(r'''node => (node.getAttribute('aria-describedby') || '').split(/\s+/)
+      .map(id => id && document.getElementById(id)).filter(Boolean).map(hint => hint.textContent.trim()).join(' ').trim()''')
+
+
+def check_reset_and_hints(page, workspace, field, original, selection):
+    """With a valid preview shown: Reset invalidates it, hints explain why Preview is unavailable."""
+    reset = workspace.get_by_role('button', name='Reset text')
+    preview_button = workspace.get_by_role('button', name='Preview edit')
+    invalid = lambda: field.get_attribute('aria-invalid') == 'true'
+    reset.click()
+    assert workspace.locator('.edit-copy-preview').count() == 0, 'Reset left a stale preview'
+    assert workspace.get_by_role('button', name='Save edited copy…').count() == 0, 'Reset left Save available'
+    assert field.input_value() == original and reset.is_disabled() and preview_button.is_disabled()
+    assert field.evaluate('n => n === document.activeElement && [n.selectionStart, n.selectionEnd]') == selection, \
+        'Reset did not restore focus and the initial selection'
+    unchanged = describe(field)
+    assert unchanged and original not in unchanged and not invalid(), f'unchanged hint wrong: {unchanged!r}'
+    page.keyboard.type('9')
+    page.wait_for_timeout(300)  # a delayed select() would swallow the first key here
+    page.keyboard.type('7')
+    assert field.input_value() == original[:selection[0]] + '97' + original[selection[1]:], 'selection clobbered typing'
+    assert reset.is_enabled()
+    field.fill('   ')
+    blank = describe(field)
+    assert invalid() and preview_button.is_disabled() and reset.is_enabled(), 'blank replacement not flagged'
+    assert blank and blank != unchanged and original not in blank, f'blank hint wrong: {blank!r}'
+    field.fill('8,125.00')
+    assert not invalid() and describe(field) == '' and preview_button.is_enabled(), 'stale feedback survived valid text'
+    # An in-flight preview finishing after Reset must not reappear.
+    preview_button.click()
+    reset.click()
+    page.wait_for_function('''() => ![...document.querySelectorAll('.edit-copy-workspace button')]
+        .some(node => node.textContent.trim() === 'Previewing…')''', timeout=30000)
+    page.wait_for_timeout(300)
+    assert workspace.locator('.edit-copy-preview').count() == 0, 'in-flight preview survived Reset'
+    assert field.input_value() == original and focused(field) and not invalid()
+
+
 def check_desktop(page, binder, source, edited, ui_only=False):
     binder_hash = digest(binder)
     source_hash = digest(source)
@@ -183,6 +223,9 @@ def check_desktop(page, binder, source, edited, ui_only=False):
     assert_overlay_aligned(workspace, choices[0]['id'])
     field = workspace.locator('#edit-copy-replacement')
     page.wait_for_function("() => document.activeElement?.id === 'edit-copy-replacement'", timeout=5000)
+    original = field.input_value()
+    selection = field.evaluate('n => [n.selectionStart, n.selectionEnd]')
+    assert original == '8,175.00' and field.get_attribute('aria-invalid') != 'true', 'untouched text marked invalid'
     field.fill('8,125.00')
     field.evaluate("""el => el.dispatchEvent(new KeyboardEvent('keydown',
         {key:'Escape', bubbles:true, cancelable:true, isComposing:true}))""")
@@ -205,6 +248,11 @@ def check_desktop(page, binder, source, edited, ui_only=False):
     assert 'February receipt' in preview.inner_text() and 'Run' in preview.inner_text()
     assert preview.locator('img').count() == 2, 'before and after images missing'
     workspace.screenshot(path=str(SCREENSHOTS / 'desktop-preview.png'))
+    check_reset_and_hints(page, workspace, field, original, selection)
+    # Restore the live preview so the original edit-after-preview check still exercises invalidation.
+    field.fill('8,125.00')
+    workspace.get_by_role('button', name='Preview edit').click()
+    wait_preview(workspace)
 
     # Editing after a preview invalidates it; Save must disappear until a new preview.
     field.fill('8,120.00')

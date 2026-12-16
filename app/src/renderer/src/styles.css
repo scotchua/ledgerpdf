@@ -5406,6 +5406,15 @@ button.preflight-anyway.armed:hover:not(:disabled) {
 .edit-copy-editor input { width: 100%; font: 14px var(--ui); padding: 7px; }
 .edit-copy-editor #edit-copy-replacement { scroll-margin-block: 12px; }
 .edit-copy-editor .edit-copy-font-choice input { width: 18px; padding: 0; }
+/* Replacement field with Reset text beside it (wrapping below in a narrow window) and a live hint
+   explaining why Preview edit is unavailable. The hint uses --text, or --warning when the typed text is invalid. */
+.edit-copy-replacement { display: grid; gap: 4px; min-width: 0; }
+.edit-copy-replacement-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.edit-copy-editor .edit-copy-replacement-row input { flex: 1 1 12em; width: auto; min-width: 0; max-width: 100%; min-height: 36px; }
+.edit-copy-editor .edit-copy-replacement-row input[aria-invalid="true"] { border-color: var(--warning); }
+.edit-copy-replacement-row button { flex: none; min-height: 36px; scroll-margin-block: 12px; touch-action: manipulation; }
+.edit-copy-replacement-hint { margin: 0; font-size: 12px; color: var(--text); overflow-wrap: anywhere; }
+.edit-copy-replacement-hint.is-invalid { color: var(--warning); font-weight: 600; }
 .edit-copy-actions { flex-wrap: wrap; justify-content: flex-end; }
 .edit-copy-primary { background: var(--primary); color: white; }
 .edit-copy-preview { display: grid; gap: 8px; border-top: 1px solid var(--border); padding-top: 10px; }
@@ -5432,6 +5441,7 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   .edit-copy-image-move .edit-copy-place-toggle { min-height: 44px; }
   .edit-copy-image-resize input[type="text"] { min-height: 44px; font-size: 16px; }
   .edit-copy-search input[type="search"] { min-height: 44px; font-size: 16px; }
+  .edit-copy-editor .edit-copy-replacement-row input { min-height: 44px; font-size: 16px; }
   .edit-copy-mode button { min-width: 72px; }
   .edit-copy-target-list { max-height: 34dvh; }
   .edit-copy-preview-images img { max-height: 220px; }
