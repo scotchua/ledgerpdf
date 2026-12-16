@@ -3,6 +3,9 @@
 Only simple, opaque, page-level RGB image draws are eligible. The selected Do
 operator is rebound to a private image resource; the original XObject and all
 of its other uses remain untouched. This is an edit, not a redaction.
+
+The opt-in ``operation: 'move'`` translates one isolated occurrence instead;
+see image_move for its narrower admission rules.
 """
 from __future__ import annotations
 
@@ -362,9 +365,21 @@ def _edit(command: dict, apply: bool) -> dict:
     return result
 
 
+def _dispatch(command: dict, apply: bool) -> dict:
+    if "operation" in command:
+        if command["operation"] != "move":
+            raise ValueError("Unsupported image edit operation. Use operation 'move', "
+                             "or omit operation to replace the image.")
+        from .image_move import move_image
+        return move_image(command, apply)
+    if "dxPt" in command or "dyPt" in command:
+        raise ValueError("dxPt and dyPt apply only to operation 'move'.")
+    return _edit(command, apply)
+
+
 def image_copy_preview(command: dict) -> dict:
-    return _edit(command, False)
+    return _dispatch(command, False)
 
 
 def image_copy_apply(command: dict) -> dict:
-    return _edit(command, True)
+    return _dispatch(command, True)
