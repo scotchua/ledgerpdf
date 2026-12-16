@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import './verify-edit-copy-word-hit'
 import {
   boundedWordOccurrence, isBoundedWordReplacement, isFinalWordReplacement, isOriginalWordReplacement,
   originalDigitDetailsMatch, wordBoundsMatch, type OriginalFontDigitDetails, type OriginalFontWordContext,

@@ -5311,6 +5311,7 @@ button.preflight-anyway.armed:hover:not(:disabled) {
 .edit-copy-target-list small { font-size: 11px; color: var(--muted); }
 .edit-copy-editor { display: grid; gap: 7px; padding-top: 8px; border-top: 1px solid var(--border); }
 .edit-copy-editor input { width: 100%; font: 14px var(--ui); padding: 7px; }
+.edit-copy-editor #edit-copy-replacement { scroll-margin-block: 12px; }
 .edit-copy-editor .edit-copy-font-choice input { width: 18px; padding: 0; }
 .edit-copy-actions { flex-wrap: wrap; justify-content: flex-end; }
 .edit-copy-primary { background: var(--primary); color: white; }
