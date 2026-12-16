@@ -3,12 +3,13 @@ import { createReadStream, realpathSync } from 'node:fs'
 import { realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { ipcMain, type Dialog, type IpcMainInvokeEvent, type WebContents } from 'electron'
-import { fontDetailsMatch, IMAGE_MOVE_AFTER, IMAGE_MOVE_BEFORE, imageMoveProblem, isPageRect, movedRectMatches,
+import { fontDetailsMatch, IMAGE_MOVE_AFTER, IMAGE_MOVE_BEFORE, IMAGE_RESIZE_AFTER, IMAGE_RESIZE_BEFORE,
+  imageMoveProblem, imageResizeProblem, isPageRect, movedRectMatches, resizedRectMatches,
   originalDigitDetailsMatch, type EditFontStrategy } from '../shared/edit-copy'
 import type { EditCopyContinued, EditCopyEdit, EditCopyOriginalRequest, EditCopyOriginalSelection,
   EditCopyPreview, EditCopyRecordedOrigin, EditCopySaved, EditCopyTargets, ImageCopyEdit, ImageCopyMoveEdit,
   ImageCopyMovePreview, ImageCopyReplaceEdit, ImageCopyReplacePreview, ImageCopyReplacement,
-  ImageCopyTargets } from '../shared/edit-copy'
+  ImageCopyResizeEdit, ImageCopyResizePreview, ImageCopyTargets } from '../shared/edit-copy'
 import { isEditCopyStagePath, sha256FileSync } from '../mcp/edit-copy-file'
 
 const MAX_ORIGINAL_BYTES = 128 * 1024 * 1024
@@ -17,12 +18,14 @@ interface PickedFile { chosen: string; canonical: string; dev: number; ino: numb
 interface ReplacementSelection extends PickedFile { id: string; sha256: string }
 /** The exact file this selection just saved. `id` is the only thing the renderer ever holds. */
 interface ProducedCopy extends PickedFile { id: string; sha256: string }
-/** Replacement and move pins are distinct kinds, so neither can authorize the other's Save. */
+/** Replacement, move and resize pins are distinct kinds, so none can authorize another's Save. */
 type PreviewPin =
   | { kind: 'text'; previewId: string; edit: EditCopyEdit }
   | { kind: 'image'; previewId: string; edit: ImageCopyReplaceEdit }
   | { kind: 'image-move'; previewId: string; edit: ImageCopyMoveEdit;
       rect: ImageCopyMovePreview['rect']; movedRect: ImageCopyMovePreview['movedRect'] }
+  | { kind: 'image-resize'; previewId: string; edit: ImageCopyResizeEdit;
+      rect: ImageCopyResizePreview['rect']; resizedRect: ImageCopyResizePreview['resizedRect'] }
 
 interface SourceSelection extends PickedFile {
   id: string
@@ -145,16 +148,27 @@ function editFields(raw: unknown): EditCopyEdit {
   return { ...target, replacement, ...(strategy && { fontStrategy: strategy }) }
 }
 
-/** Fields that make a request a move. Any of them on a request makes it a move or a refusal. */
-const MOVE_ONLY_FIELDS = ['operation', 'dxPt', 'dyPt']
+/**
+ * Fields that make a request a move or a resize. Any of them on a request makes it one of those
+ * operations or a refusal, so a replacement never carries them.
+ */
+const OPERATION_ONLY_FIELDS = ['operation', 'dxPt', 'dyPt', 'scalePct']
 /** The complete set of fields a move may carry. Everything else (a PNG, a path, an actor) refuses. */
 const MOVE_FIELDS = new Set(['expectedSha256', 'pageIndex', 'targetId', 'operation', 'dxPt', 'dyPt'])
 const MIXED_MOVE = 'A move uses only the selected image use and two distances. ' +
   'It cannot be combined with a replacement PNG, a file path or other fields. Nothing was changed.'
+/** The complete set of fields a resize may carry. Distances, a PNG, a path or an actor refuse. */
+const RESIZE_FIELDS = new Set(['expectedSha256', 'pageIndex', 'targetId', 'operation', 'scalePct'])
+const MIXED_RESIZE = 'A resize uses only the selected image use and one percentage. ' +
+  'It cannot be combined with move distances, a replacement PNG, a file path or other fields. Nothing was changed.'
 
 function imageFields(raw: unknown): ImageCopyEdit {
   if (typeof raw !== 'object' || !raw || Array.isArray(raw)) throw new Error('Select an image use and a replacement PNG.')
-  if (Object.keys(raw).some(key => MOVE_ONLY_FIELDS.includes(key))) return moveFields(raw as Record<string, unknown>)
+  if (Object.keys(raw).some(key => OPERATION_ONLY_FIELDS.includes(key))) {
+    const fields = raw as Record<string, unknown>
+    if (fields.operation === 'resize') return resizeFields(fields)
+    return moveFields(fields)
+  }
   const { expectedSha256, pageIndex, targetId, replacementId, expectedReplacementSha256 } = raw as ImageCopyReplaceEdit
   if (typeof targetId !== 'string' || !targetId || targetId.length > 256 ||
       typeof replacementId !== 'string' || !replacementId || replacementId.length > 256) {
@@ -167,7 +181,7 @@ function imageFields(raw: unknown): ImageCopyEdit {
 /** A move is opt-in and exact: operation 'move', both distances, and nothing a replacement would carry. */
 function moveFields(raw: Record<string, unknown>): ImageCopyMoveEdit {
   if (raw.operation !== 'move')
-    throw new Error('Choose Replace image or Move image. No other image operation is available.')
+    throw new Error('Choose Replace image, Move image or Resize image. No other image operation is available.')
   if (Object.keys(raw).some(key => !MOVE_FIELDS.has(key))) throw new Error(MIXED_MOVE)
   const { expectedSha256, pageIndex, targetId, dxPt, dyPt } = raw
   if (typeof targetId !== 'string' || !targetId || targetId.length > 256)
@@ -177,6 +191,20 @@ function moveFields(raw: Record<string, unknown>): ImageCopyMoveEdit {
   // Adding zero turns a negative zero into zero, so the engine sees one spelling.
   return { expectedSha256: revision(expectedSha256), pageIndex: nonnegative(pageIndex), targetId,
     operation: 'move', dxPt: (dxPt as number) + 0, dyPt: (dyPt as number) + 0 }
+}
+
+/** A resize is opt-in and exact: operation 'resize', one whole percentage, and nothing else. */
+function resizeFields(raw: Record<string, unknown>): ImageCopyResizeEdit {
+  if (raw.operation !== 'resize')
+    throw new Error('Choose Replace image, Move image or Resize image. No other image operation is available.')
+  if (Object.keys(raw).some(key => !RESIZE_FIELDS.has(key))) throw new Error(MIXED_RESIZE)
+  const { expectedSha256, pageIndex, targetId, scalePct } = raw
+  if (typeof targetId !== 'string' || !targetId || targetId.length > 256)
+    throw new Error('Select an image use to resize.')
+  const problem = imageResizeProblem(scalePct)
+  if (problem) throw new Error(problem)
+  return { expectedSha256: revision(expectedSha256), pageIndex: nonnegative(pageIndex), targetId,
+    operation: 'resize', scalePct: scalePct as number }
 }
 
 function sameTextEdit(a: EditCopyEdit, b: EditCopyEdit): boolean {
@@ -194,6 +222,11 @@ function sameImageEdit(a: ImageCopyReplaceEdit, b: ImageCopyReplaceEdit): boolea
 function sameMoveEdit(a: ImageCopyMoveEdit, b: ImageCopyMoveEdit): boolean {
   return a.operation === 'move' && b.operation === 'move' && a.expectedSha256 === b.expectedSha256 &&
     a.pageIndex === b.pageIndex && a.targetId === b.targetId && a.dxPt === b.dxPt && a.dyPt === b.dyPt
+}
+
+function sameResizeEdit(a: ImageCopyResizeEdit, b: ImageCopyResizeEdit): boolean {
+  return a.operation === 'resize' && b.operation === 'resize' && a.expectedSha256 === b.expectedSha256 &&
+    a.pageIndex === b.pageIndex && a.targetId === b.targetId && a.scalePct === b.scalePct
 }
 
 function sameRect(a: readonly number[], b: readonly number[]): boolean {
@@ -216,6 +249,29 @@ function moveResultMatches(result: unknown, edit: ImageCopyMoveEdit, images: boo
     typeof value.previewId === 'string' && value.previewId.length > 0 && value.previewId.length <= 256 &&
     typeof value.affectedLinks === 'number' && Number.isSafeInteger(value.affectedLinks) && value.affectedLinks >= 0 &&
     isPageRect(value.rect) && movedRectMatches(value.rect, value.movedRect, edit.dxPt, edit.dyPt) &&
+    (!images || (typeof value.beforeImage === 'string' && value.beforeImage.length > 0 &&
+      typeof value.afterImage === 'string' && value.afterImage.length > 0))
+}
+
+/**
+ * Main's own check of an engine resize result: the exact request and percentage, the
+ * resize-only labels, no move distances, destination or replacement digest, and a resized
+ * area that is the original scaled uniformly about the same center. Images are required only
+ * when main asked for them.
+ */
+function resizeResultMatches(result: unknown, edit: ImageCopyResizeEdit, images: boolean): result is ImageCopyResizePreview {
+  if (typeof result !== 'object' || !result) return false
+  const value = result as Partial<ImageCopyResizePreview> & Record<string, unknown>
+  return value.operation === 'resize' && value.sha256 === edit.expectedSha256 &&
+    value.pageIndex === edit.pageIndex && value.targetId === edit.targetId &&
+    value.scalePct === edit.scalePct &&
+    value.before === IMAGE_RESIZE_BEFORE && value.after === IMAGE_RESIZE_AFTER &&
+    !['replacementSha256', 'replacementPath', 'replacementId', 'expectedReplacementSha256',
+      'dxPt', 'dyPt', 'movedRect'].some(key => key in value) &&
+    typeof value.previewId === 'string' && value.previewId.length > 0 && value.previewId.length <= 256 &&
+    typeof value.affectedLinks === 'number' && Number.isSafeInteger(value.affectedLinks) && value.affectedLinks >= 0 &&
+    isPageRect(value.rect) && isPageRect(value.resizedRect) &&
+    resizedRectMatches(value.rect, value.resizedRect, edit.scalePct) &&
     (!images || (typeof value.beforeImage === 'string' && value.beforeImage.length > 0 &&
       typeof value.afterImage === 'string' && value.afterImage.length > 0))
 }
@@ -394,6 +450,46 @@ export function registerEditCopyIpc({ assertTrusted, runEngine, dialog, defaultD
     if (/unsupported|not supported|encrypt|signature|signed/i.test(reason))
       throw new Error('This PDF or image use is not supported for moving. Nothing was changed.')
     throw new Error('The image move could not be completed. The original PDF was not changed.')
+  }
+
+  /**
+   * Engine calls for a resize, kept apart from moves. Refusals become a plain explanation of
+   * what blocked the resize; the engine's own text never reaches the renderer.
+   */
+  async function resizeEngine(command: object): Promise<unknown> {
+    let response: Awaited<ReturnType<typeof runEngine>>
+    try { response = await runEngine(command) }
+    catch { throw new Error('The image resize could not be completed. The original PDF was not changed.') }
+    if (response.ok && response.result) return response.result
+    const reason = response.error ?? ''
+    if (/preview changed|preview the image/i.test(reason))
+      throw new Error('The preview changed. Preview the image resize again.')
+    if (/changed|sha.?256|fingerprint|revision/i.test(reason))
+      throw new Error('The PDF changed. Choose the file again.')
+    if (/destination already exists|choose a new filename/i.test(reason))
+      throw new Error('That destination already exists. Choose a new PDF filename.')
+    if (/folder that supports safely creating/i.test(reason))
+      throw new Error('Choose a folder that can create a new PDF without replacing an existing file.')
+    if (/rotat|user ?unit|upright/i.test(reason))
+      throw new Error('Images can be resized only on upright pages that use default PDF units. This page is not supported. Nothing was changed.')
+    if (/annotation|link|comment|widget|form field/i.test(reason))
+      throw new Error('A link, comment or form field touches this image or its new size, so it cannot be resized. Nothing was changed.')
+    if (/did not visibly change the page/i.test(reason))
+      throw new Error('The image would look unchanged. Try a larger change in size. Nothing was changed.')
+    if (/outside|leave the visible page|page edge|off the page|beyond the page|inside the (visible )?page|crop ?box|media ?box/i.test(reason))
+      throw new Error('The resized image must stay fully inside the visible page. Try a smaller size. Nothing was changed.')
+    if (/blank|cover|obscur|expos|overlap|underneath|beneath|behind|later drawing|occlu/i.test(reason))
+      throw new Error('The area the resized image covers must be blank, and resizing must not hide or reveal anything else on the page. ' +
+        'Try a different size. Nothing was changed.')
+    if (/isolated|simple|q cm do q|transform|matrix|clip|form xobject|nested|skew|shear|inline|soft ?mask|smask|graphics state/i.test(reason))
+      throw new Error('This image is not drawn as a simple, isolated placement, so it cannot be resized safely. Nothing was changed.')
+    if (/scalePct|percent|whole number|integer|10 to 400|10\.\.400/i.test(reason))
+      throw new Error('Enter a whole percentage from 10 to 400, other than 100.')
+    if (/target|image use|not found|ambiguous|occurrence/i.test(reason))
+      throw new Error('That image use is unavailable. Load the page again.')
+    if (/unsupported|not supported|encrypt|signature|signed/i.test(reason))
+      throw new Error('This PDF or image use is not supported for resizing. Nothing was changed.')
+    throw new Error('The image resize could not be completed. The original PDF was not changed.')
   }
 
   async function replacementFor(source: SourceSelection, raw: ImageCopyReplaceEdit): Promise<ReplacementSelection> {
@@ -759,12 +855,58 @@ export function registerEditCopyIpc({ assertTrusted, runEngine, dialog, defaultD
     return { output, outputSha256, ...(continueId ? { continueId } : {}) }
   }
 
+  /** Preview a resize. Main builds the engine command from the checked fields only. */
+  async function previewResize(event: IpcMainInvokeEvent, id: unknown, source: SourceSelection,
+    edit: ImageCopyResizeEdit): Promise<ImageCopyResizePreview> {
+    const generation = ++source.previewGeneration
+    delete source.preview
+    const result = await resizeEngine({ cmd: 'image_copy_preview', path: source.canonical, operation: 'resize',
+      pageIndex: edit.pageIndex, targetId: edit.targetId, expectedSha256: edit.expectedSha256,
+      scalePct: edit.scalePct, includeImages: true })
+    if (await sourceFor(event, id) !== source || source.previewGeneration !== generation || source.saving)
+      throw new Error('The selected PDF or resize changed. Preview it again.')
+    if (!resizeResultMatches(result, edit, true))
+      throw new Error('The preview no longer matches this image resize. Nothing was changed. Preview it again.')
+    source.preview = { kind: 'image-resize', previewId: result.previewId, edit,
+      rect: [...result.rect], resizedRect: [...result.resizedRect] }
+    return { sha256: result.sha256, pageIndex: result.pageIndex, targetId: result.targetId, operation: 'resize',
+      scalePct: result.scalePct, rect: result.rect, resizedRect: result.resizedRect,
+      before: result.before, after: result.after, previewId: result.previewId, affectedLinks: result.affectedLinks,
+      beforeImage: result.beforeImage, afterImage: result.afterImage }
+  }
+
+  /** Save a reviewed resize. Only the exact pinned request, preview and destination may reach the engine. */
+  async function saveResize(event: IpcMainInvokeEvent, id: unknown, source: SourceSelection,
+    edit: ImageCopyResizeEdit, previewId: unknown): Promise<EditCopySaved | null> {
+    const pin = source.preview
+    if (!pin || pin.kind !== 'image-resize' || typeof previewId !== 'string' || previewId !== pin.previewId ||
+        !sameResizeEdit(edit, pin.edit)) throw new Error('Preview the current image resize before saving.')
+    const output = await newDestination(source, false, true)
+    if (!output) return null
+    if (await sourceFor(event, id) !== source || source.preview !== pin)
+      throw new Error('Preview the current image resize again.')
+    const saved = await resizeEngine({ cmd: 'image_copy_apply', path: source.canonical, operation: 'resize',
+      pageIndex: pin.edit.pageIndex, targetId: pin.edit.targetId, expectedSha256: pin.edit.expectedSha256,
+      scalePct: pin.edit.scalePct, actor: 'user', previewId: pin.previewId, output })
+    // The reviewed resize authorizes one written copy. Another save needs a fresh preview.
+    if (source.preview === pin) delete source.preview
+    const outputSha256 = (saved as Partial<EditCopySaved> | null)?.outputSha256
+    if ((saved as Partial<EditCopySaved> | null)?.output !== output ||
+        typeof outputSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(outputSha256) ||
+        !resizeResultMatches(saved, pin.edit, false) || saved.previewId !== pin.previewId ||
+        !sameRect(saved.rect, pin.rect) || !sameRect(saved.resizedRect, pin.resizedRect))
+      throw new Error('The new PDF could not be verified as this image resize. Check it before using it.')
+    const continueId = await remember(source, output, outputSha256)
+    return { output, outputSha256, ...(continueId ? { continueId } : {}) }
+  }
+
   ipcMain.handle('imageCopy:preview', async (event, id: unknown, raw: unknown) => {
     const source = await sourceFor(event, id)
     const edit = imageFields(raw)
     assertPinned(source, edit.expectedSha256)
     if (source.saving) throw new Error('Finish saving the current copy first.')
     if (edit.operation === 'move') return previewMove(event, id, source, edit)
+    if (edit.operation === 'resize') return previewResize(event, id, source, edit)
     const replacement = await replacementFor(source, edit)
     if (source.saving) throw new Error('Finish saving the current copy first.')
     const generation = ++source.previewGeneration
@@ -792,6 +934,7 @@ export function registerEditCopyIpc({ assertTrusted, runEngine, dialog, defaultD
     source.saving = true
     try {
       if (edit.operation === 'move') return await saveMove(event, id, source, edit, previewId)
+      if (edit.operation === 'resize') return await saveResize(event, id, source, edit, previewId)
       const pin = source.preview
       if (!pin || pin.kind !== 'image' || previewId !== pin.previewId || !sameImageEdit(edit, pin.edit))
         throw new Error('Preview the current image replacement before saving.')

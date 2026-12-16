@@ -471,6 +471,7 @@ export interface ImageCopyReplaceEdit {
   operation?: never
   dxPt?: never
   dyPt?: never
+  scalePct?: never
 }
 
 /**
@@ -486,9 +487,28 @@ export interface ImageCopyMoveEdit {
   dyPt: number
   replacementId?: never
   expectedReplacementSha256?: never
+  scalePct?: never
 }
 
-export type ImageCopyEdit = ImageCopyReplaceEdit | ImageCopyMoveEdit
+/**
+ * Resize one image use about its fixed center, uniformly in physical page coordinates, so its
+ * aspect ratio is kept. The source pixels, their dimensions and the image resource bytes are
+ * unchanged. `scalePct` is a whole percentage from 10 to 400, never 100. It never names move
+ * distances, a replacement PNG, a path or attribution.
+ */
+export interface ImageCopyResizeEdit {
+  expectedSha256: string
+  pageIndex: number
+  targetId: string
+  operation: 'resize'
+  scalePct: number
+  dxPt?: never
+  dyPt?: never
+  replacementId?: never
+  expectedReplacementSha256?: never
+}
+
+export type ImageCopyEdit = ImageCopyReplaceEdit | ImageCopyMoveEdit | ImageCopyResizeEdit
 
 interface ImageCopyPreviewBase {
   sha256: string
@@ -517,13 +537,58 @@ export interface ImageCopyMovePreview extends ImageCopyPreviewBase {
   /** The destination, normalized like `rect`. */
   movedRect: ImageCopyTarget['rect']
   replacementSha256?: never
+  scalePct?: never
+  resizedRect?: never
 }
 
-export type ImageCopyPreview = ImageCopyReplacePreview | ImageCopyMovePreview
+/**
+ * `beforeImage` and `afterImage` are full-page renders when requested, as for a move. `before`
+ * is 'page image' and `after` is 'resized image'.
+ */
+export interface ImageCopyResizePreview extends ImageCopyPreviewBase {
+  operation: 'resize'
+  scalePct: number
+  /** The resized area about the same center, normalized like `rect`. */
+  resizedRect: ImageCopyTarget['rect']
+  replacementSha256?: never
+  dxPt?: never
+  dyPt?: never
+  movedRect?: never
+}
+
+export type ImageCopyPreview = ImageCopyReplacePreview | ImageCopyMovePreview | ImageCopyResizePreview
 
 export const IMAGE_MOVE_MAX_PT = 1440
 export const IMAGE_MOVE_BEFORE = 'page image'
 export const IMAGE_MOVE_AFTER = 'moved image'
+export const IMAGE_RESIZE_MIN_PCT = 10
+export const IMAGE_RESIZE_MAX_PCT = 400
+export const IMAGE_RESIZE_BEFORE = 'page image'
+export const IMAGE_RESIZE_AFTER = 'resized image'
+
+/**
+ * Read one typed resize percentage. Only a plain whole number from 10 to 400, other than 100,
+ * is accepted (surrounding spaces aside): no sign, decimals, leading zeros, exponent or percent
+ * sign. Returns null otherwise.
+ */
+export function parseImageResizePercent(text: string): number | null {
+  if (typeof text !== 'string') return null
+  const value = text.trim()
+  if (!/^[1-9][0-9]{1,2}$/.test(value)) return null
+  const number = Number(value)
+  return imageResizeProblem(number) === null ? number : null
+}
+
+/** Why a requested resize cannot be previewed, or null when the percentage is acceptable. */
+export function imageResizeProblem(scalePct: unknown): string | null {
+  if (typeof scalePct !== 'number' || !Number.isFinite(scalePct))
+    return 'Enter the new size as a whole percentage.'
+  if (!Number.isInteger(scalePct)) return 'Enter the new size as a whole percentage, without decimals.'
+  if (scalePct < IMAGE_RESIZE_MIN_PCT || scalePct > IMAGE_RESIZE_MAX_PCT)
+    return `Resize the image to between ${IMAGE_RESIZE_MIN_PCT}% and ${IMAGE_RESIZE_MAX_PCT}% of its current size.`
+  if (scalePct === 100) return 'Enter a size other than 100%, which would leave the image unchanged.'
+  return null
+}
 
 /**
  * Read one typed move distance in points. Blank means no move on that axis. Returns null for
@@ -576,4 +641,27 @@ export function movedRectMatches(rect: unknown, movedRect: unknown, dxPt: number
     shifted(dxPt, movedRect[0] - rect[0]) && shifted(dyPt, movedRect[1] - rect[1]) &&
     // A PDF page may be up to 14,400 points wide, so a move under 2 points can round away.
     (changed || (Math.abs(dxPt) < 2 && Math.abs(dyPt) < 2))
+}
+
+/**
+ * True when `resizedRect` is `rect` scaled by `scalePct` percent about the same center, with
+ * width and height scaled by the same factor (so the physical aspect ratio is kept), and both
+ * fully on the page. Scaling physical coordinates uniformly scales each normalized axis by the
+ * same factor, so no page size is needed. An invalid percentage authorizes nothing.
+ */
+export function resizedRectMatches(
+  rect: ImageCopyTarget['rect'], resizedRect: ImageCopyTarget['rect'], scalePct: number
+): boolean {
+  if (imageResizeProblem(scalePct) !== null || !isPageRect(rect) || !isPageRect(resizedRect)) return false
+  const tolerance = 1e-4
+  const factor = scalePct / 100
+  const width = rect[2] - rect[0], height = rect[3] - rect[1]
+  const newWidth = resizedRect[2] - resizedRect[0], newHeight = resizedRect[3] - resizedRect[1]
+  const sameCenter = Math.abs((resizedRect[0] + resizedRect[2]) - (rect[0] + rect[2])) <= 2 * tolerance &&
+    Math.abs((resizedRect[1] + resizedRect[3]) - (rect[1] + rect[3])) <= 2 * tolerance
+  const scaled = Math.abs(newWidth - width * factor) <= tolerance && Math.abs(newHeight - height * factor) <= tolerance
+  // The size must visibly change in the requested direction unless the change is below rounding.
+  const direction = (before: number, after: number): boolean =>
+    Math.abs(before * factor - before) <= 2 * tolerance || Math.sign(after - before) === Math.sign(factor - 1)
+  return sameCenter && scaled && direction(width, newWidth) && direction(height, newHeight)
 }
