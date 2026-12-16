@@ -13,6 +13,13 @@ type Source = { sourceId: string; name: string }
 type Origin = { pageNumber: number; folder: string; sourcePage: number; sourcePages: number }
 type Target = EditCopyTargets['targets'][number]
 type ImageTarget = ImageCopyTargets['targets'][number]
+/** Where one commit-synchronous focus (or, for the page, scroll) request lands. */
+type FocusRequest =
+  | { to: 'replacement-png' }
+  | { to: 'move-x' }
+  | { to: 'place'; visible: boolean }
+  | { to: 'page' }
+  | { to: 'nearby'; id: string; list: string }
 
 function errorText(error: unknown): string {
   return error instanceof Error
@@ -166,8 +173,12 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
   const resumeFocus = useRef<string | null>(null)
   /** A fresh object per run choice, so choosing the same run again still refocuses. */
   const [replacementFocus, setReplacementFocus] = useState<{ start?: number; end?: number } | null>(null)
-  /** A fresh object per Escape from placing, so focus returns to Place on page every time. */
-  const [placeFocus, setPlaceFocus] = useState<object | null>(null)
+  /**
+   * One-shot focus or scroll for the image controls, applied in the commit that renders its target. A fresh
+   * object per request, so asking twice still acts twice, and nothing is left pending to fire after the
+   * person has moved on (for example a frame-delayed focus landing in the horizontal field mid-typing).
+   */
+  const [controlFocus, setControlFocus] = useState<FocusRequest | null>(null)
 
   const selected =mode === 'text' ? targets?.targets.find((item) => item.id === targetId) ?? null : null
   const selectedImage = mode === 'image' ? imageTargets?.targets.find((item) => item.id === imageTargetId) ?? null : null
@@ -227,15 +238,55 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     if (start !== undefined && end !== undefined && end <= input.value.length) input.setSelectionRange(start, end)
     input.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' })
   }, [replacementFocus])
-  // After Escape cancels placing, return focus to Place on page in the same commit and bring it into
-  // view inside the workspace's scroll area, so a short window never leaves the focused button hidden.
+  // Image control focus runs in the same commit that renders its target, before paint, like the run
+  // selection above. Nothing waits for a later frame, so no stale callback can pull focus out of a field
+  // the person has since moved to, or scroll the page out from under their next placement. Scrolling is
+  // instant and nearest, inside the workspace's own scroll area.
   useLayoutEffect(() => {
-    if (!placeFocus) return
-    const button = placeButton.current
-    if (!button || button.disabled || !button.isConnected) return
-    button.focus({ preventScroll: true, focusVisible: true } as FocusOptions)
-    button.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' })
-  }, [placeFocus])
+    if (!controlFocus) return
+    const usable = (element: HTMLElement | null): element is HTMLElement =>
+      element !== null && element.isConnected && !(element as HTMLButtonElement | HTMLInputElement).disabled
+    const reveal = (element: HTMLElement): void =>
+      element.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' })
+    switch (controlFocus.to) {
+      case 'replacement-png':
+      case 'move-x': {
+        const control = controlFocus.to === 'move-x' ? moveXInput.current : replacementButton.current
+        if (!usable(control)) return
+        control.focus({ preventScroll: true })
+        reveal(control)
+        return
+      }
+      case 'place': {
+        const button = placeButton.current
+        if (!usable(button)) return
+        if (controlFocus.visible) {
+          // After Escape cancels placing: focus Place on page visibly and bring it into view, so a short
+          // window never leaves the focused button hidden.
+          button.focus({ preventScroll: true, focusVisible: true } as FocusOptions)
+          reveal(button)
+        } else {
+          // After a placement click: keep the page exactly where it is for the next placement.
+          button.focus({ preventScroll: true })
+        }
+        return
+      }
+      case 'page': {
+        // Arming Place on page shows the page; focus stays on the toggle the person used.
+        if (pageArea.current?.isConnected) reveal(pageArea.current)
+        return
+      }
+      case 'nearby': {
+        const { id, list } = controlFocus
+        const first = [...(dialog.current?.querySelectorAll<HTMLButtonElement>(`${list} button`) ?? [])]
+          .find((item) => item.dataset.targetId === id) ?? null
+        if (!usable(first)) return
+        first.focus({ preventScroll: true })
+        reveal(first)
+        return
+      }
+    }
+  }, [controlFocus])
   useEffect(() => { if (saved) doneButton.current?.focus() }, [saved])
   useEffect(() => { if (restoreConfirm) restoreButton.current?.focus() }, [restoreConfirm])
   useEffect(() => {
@@ -482,7 +533,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     setReplacementImage(null)
     resetImageAction()
     setRestoreConfirm(false)
-    requestAnimationFrame(() => replacementButton.current?.focus())
+    setControlFocus({ to: 'replacement-png' })
   }
 
   /** Replace and Move never share a request. Switching drops the other action's choice. */
@@ -493,7 +544,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     setMoveX('')
     setMoveY('')
     setImageAction(next)
-    requestAnimationFrame(() => (next === 'move' ? moveXInput.current : replacementButton.current)?.focus())
+    setControlFocus({ to: next === 'move' ? 'move-x' : 'replacement-png' })
   }
 
   /** Escape while placing: stop placing only. Distances, selection and the workspace stay. */
@@ -501,7 +552,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     placingRef.current = false
     setPlacing(false)
     setPlaceNote('Placing on the page was cancelled. The distances below are unchanged and can be previewed.')
-    setPlaceFocus({})
+    setControlFocus({ to: 'place', visible: true })
   }
   cancelPlacingRef.current = cancelPlacing
 
@@ -520,7 +571,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     invalidate()
     placingRef.current = true
     setPlacing(true)
-    requestAnimationFrame(() => pageArea.current?.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'auto' }))
+    setControlFocus({ to: 'page' })
   }
 
   // A page whose size stops being trustworthy (for example after loading more uses) cannot be placed on.
@@ -544,7 +595,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     if (x < 0 || y < 0 || x > bounds.width || y > bounds.height) return
     const size = placementSize
     invalidate()
-    requestAnimationFrame(() => placeButton.current?.focus({ preventScroll: true }))
+    setControlFocus({ to: 'place', visible: false })
     if (!size || !displayedPageMatches(image.naturalWidth, image.naturalHeight, size)) {
       setPlaceNote('The displayed page does not match this page’s size, so the click was not used. The distances below are unchanged.')
       return
@@ -610,13 +661,8 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
       setReplacementImage(null)
       resetImageAction()
       setNearbyIds(choice.nearby.map((item) => item.id))
-      requestAnimationFrame(() => {
-        const first = [...(dialog.current?.querySelectorAll<HTMLButtonElement>(
-          mode === 'text' ? '.edit-copy-target-list button' : '.edit-copy-image-target-list button') ?? [])]
-          .find((item) => item.dataset.targetId === choice.nearby?.[0].id)
-        first?.scrollIntoView({ block: 'nearest' })
-        first?.focus({ preventScroll: true })
-      })
+      setControlFocus({ to: 'nearby', id: choice.nearby[0].id,
+        list: mode === 'text' ? '.edit-copy-target-list' : '.edit-copy-image-target-list' })
     }
   }
 
@@ -1069,10 +1115,11 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
                 </button>}
                 {selectedImage && <div className="edit-copy-editor">
                   <p>Selected image use {(validImageTargets.targets.findIndex((item) => item.id === selectedImage.id)) + 1} · {position(selectedImage.rect)}</p>
+                  {/* Switching action cancels any preview in flight, so both stay reachable while one loads. */}
                   <div className="edit-copy-actions" role="group" aria-label="Image edit">
-                    <button type="button" aria-pressed={!moving} disabled={working || previewing}
+                    <button type="button" aria-pressed={!moving} disabled={working}
                       onClick={() => chooseImageAction('replace')}>Replace image</button>
-                    <button type="button" aria-pressed={moving} disabled={working || previewing}
+                    <button type="button" aria-pressed={moving} disabled={working}
                       onClick={() => chooseImageAction('move')}>Move image</button>
                   </div>
                   {moving ? <fieldset className="edit-copy-image-move" aria-describedby="edit-copy-move-note">
@@ -1158,7 +1205,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
                 alt={`Full page ${pageIndex + 1} after moving the image ${moveSummary(imagePreview.dxPt, imagePreview.dyPt)}`} /><figcaption>After</figcaption></figure>}
             </div>
             <div className="edit-copy-actions">
-              <button type="button" onClick={() => { invalidate(); requestAnimationFrame(() => moveXInput.current?.focus()) }}
+              <button type="button" onClick={() => { invalidate(); setControlFocus({ to: 'move-x' }) }}
                 disabled={working}>Back to move distances</button>
               <button type="button" className="edit-copy-primary" onClick={() => void saveImage()} disabled={working}>Save moved image as a new PDF…</button>
             </div>
