@@ -429,11 +429,15 @@ def test_a_letter_hidden_behind_matching_ink_is_never_proven_by_its_neighbors(tm
 
 def test_isolation_render_keeps_every_neighbor_glyph_and_its_ink(tmp_path):
     """Hiding the middle word leaves its advance behind: the evidence page equals a page written
-    independently with that word replaced by one TJ gap of the same width."""
+    independently with that word replaced by one TJ gap of the same width.
+
+    PDFium advances each glyph by its integral /Widths value, so the independent reference gap is
+    the sum of those integral advances (rounded half up), not the fractional widths ReportLab writes.
+    """
     source, expected = tmp_path / "source.pdf", tmp_path / "expected.pdf"
     _page(source)
     _page(expected, upper_body=lambda rc, width: (
-        f"[{_hex(rc, LINE[:13])} {-sum(width(c) for c in 'note')} {_hex(rc, LINE[17:])}]"))
+        f"[{_hex(rc, LINE[:13])} {-sum(int(width(c) + 0.5) for c in 'note')} {_hex(rc, LINE[17:])}]"))
     data = source.read_bytes()
     listing = _list(source)
     target = _word(listing, MIDDLE, lower=False)
@@ -452,11 +456,13 @@ def test_isolation_render_keeps_every_neighbor_glyph_and_its_ink(tmp_path):
     evidence = edit_copy_word._without_letters(data, 0, detail, {}, range(4), advances)
     assert ImageChops.difference(_render_bytes(evidence, 0), _render(expected, 0)).getbbox() is None
     assert _same_origins(_drawn(evidence), _drawn(expected.read_bytes()))
-    # Against the source: only the four hidden glyphs are gone, every other origin is unmoved.
+    # Against the source: only the four hidden glyphs are gone, and every other visible (non-space)
+    # glyph keeps its code and origin. PDFium collapses the two spaces around the gap in extraction.
     gone = set(detail["word_indexes"])
     kept = [char for position, char in enumerate(edit_copy_word._page_chars(data, 0))
-            if position not in gone and char[1] is not None]
-    assert _same_origins(_drawn(evidence), kept)
+            if position not in gone and char[1] is not None and char[0] != 32]
+    assert kept and _same_origins([char for char in _drawn(evidence) if char[0] != 32], kept)
+    edit_copy_word._verify_unmoved(data, evidence, 0, detail, range(4), "original")
     # Without the compensating advance the suffix would move, which the engine refuses.
     shifted = edit_copy_word._without_letters(data, 0, detail, {}, range(4), None)
     with pytest.raises(ValueError, match="keep every other character in place"):

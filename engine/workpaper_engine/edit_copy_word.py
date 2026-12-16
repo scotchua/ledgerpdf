@@ -938,7 +938,20 @@ def _without_letters(page: bytes, index: int, detail: dict, current: dict[int, i
     Without `advances` the dropped slots must be the whole word, the run's final text, so nothing
     after it can move. With them, each dropped letter leaves its own advance behind as a TJ
     adjustment, so no other glyph moves.
+
+    For an interior word (`detail["inner"]`), PDFium advances each drawn glyph by its integral
+    /Widths value even where the font writes a fractional one, so each positive advance left behind
+    is the integral advance PDFium actually uses (rounded half up). The caller's origin checks
+    still decide whether the evidence is usable.
     """
+    if detail.get("inner") and advances is not None:
+        advances = dict(advances)
+        for number in dropped:
+            value = float(advances[number])
+            if not math.isfinite(value):
+                raise ValueError("A dropped letter has no readable advance, so its evidence cannot be drawn.")
+            if value > 0:
+                advances[number] = int(value + 0.5)
     changes = _dropping(detail, current, dropped, advances)
     with pikepdf.open(BytesIO(page)) as pdf:
         page_obj = pdf.pages[index].obj
@@ -1195,11 +1208,18 @@ def _verify_ink(page: bytes, index: int, geom, detail: dict, current: dict[int, 
 
 
 def _verify_unmoved(page: bytes, evidence: bytes, index: int, detail: dict, dropped, label: str) -> None:
-    """Every glyph of the evidence copy that was not dropped is at its original origin."""
+    """Every glyph of the evidence copy that was not dropped is at its original origin.
+
+    When a whole interior word (`detail["inner"]`) is dropped, PDFium collapses the two spaces
+    around the gap it leaves in the evidence extraction, so spaces are left out of the comparison
+    on both sides; every other drawn character must still have the same code at the same origin.
+    """
     gone = {detail["word_indexes"][number] for number in dropped}
+    whole = bool(detail.get("inner")) and set(dropped) == set(range(len(detail["slots"])))
     old = [char for position, char in enumerate(_page_chars(page, index))
-           if position not in gone and char[1] is not None]
-    new = [char for char in _page_chars(evidence, index) if char[1] is not None]
+           if position not in gone and char[1] is not None and not (whole and char[0] == 32)]
+    new = [char for char in _page_chars(evidence, index)
+           if char[1] is not None and not (whole and char[0] == 32)]
     if len(old) != len(new):
         raise ValueError(f"The {label} evidence render could not keep every other character in place.")
     for (code_a, origin_a), (code_b, origin_b) in zip(old, new):
