@@ -56,6 +56,9 @@ import { applySchema, editCopyIdSchema, editCopyOperationSchema, editCopySuccess
   publicTargets, restoreSchema, sha256Schema } from './edit-copy'
 import { imageApplySchema, imagePreviewSchema, imageTargetsSchema,
   publicImageApply, publicImagePreview, publicImageTargets } from './image-copy'
+import { imageRefuseScaleField, imageResizeApplySchema, imageResizeForbiddenSchema, imageResizeMatches,
+  imageResizePreviewSchema, imageResizeRawHasForeign, imageResizeRefuseMixedFields, imageResizeScale,
+  imageResizeScaleSchema, imageResizeScope, imageScaleForbiddenSchema, publicImageResize } from './image-resize'
 import { formApplySchema, formBatchApplySchema, formBatchChangesSchema,
   formBatchMatchesRequest, formBatchPreviewSchema, formFieldIdSchema, formFieldsSchema,
   formPageNumberSchema, formPreviewSchema, formShaSchema, formValueSchema,
@@ -772,11 +775,13 @@ registerTool(
       targetId: editCopyIdSchema,
       expectedSha256: sha256Schema,
       replacementPath: editCopyPathSchema.describe('Existing regular PNG in an approved folder'),
-      expectedReplacementSha256: sha256Schema.optional().describe('Optional PNG fingerprint; required for apply')
+      expectedReplacementSha256: sha256Schema.optional().describe('Optional PNG fingerprint; required for apply'),
+      scalePct: imageScaleForbiddenSchema
     }
   },
-  async ({ path: p, pageNumber, targetId, expectedSha256, replacementPath, expectedReplacementSha256 }) => {
+  async ({ path: p, pageNumber, targetId, expectedSha256, replacementPath, expectedReplacementSha256, scalePct }) => {
     try {
+      imageRefuseScaleField({ scalePct }, 'replacement')
       const source = resolveEditCopyPdf(p, 'previewing a PDF image replacement')
       const replacement = resolveImageCopyPng(replacementPath, 'reading replacement PNG')
       const sourceInfo = statSync(source)
@@ -822,14 +827,16 @@ registerTool(
       replacementPath: editCopyPathSchema,
       expectedReplacementSha256: sha256Schema,
       previewId: editCopyIdSchema,
-      output: editCopyPathSchema
+      output: editCopyPathSchema,
+      scalePct: imageScaleForbiddenSchema
     }
   },
   async ({ path: p, pageNumber, targetId, expectedSha256, replacementPath,
-    expectedReplacementSha256, previewId, output }) => {
+    expectedReplacementSha256, previewId, output, scalePct }) => {
     if (owner) return fail(editCopyLiveRefusal)
     let cleaned = true
     try {
+      imageRefuseScaleField({ scalePct }, 'replacement')
       const source = resolveEditCopyPdf(p, 'reading a PDF for image-copy')
       const replacement = resolveImageCopyPng(replacementPath, 'reading replacement PNG')
       const destination = resolveNewEditCopyPdf(output, source)
@@ -1011,12 +1018,14 @@ registerTool(
       operation: z.literal('move').optional().describe('Optional; these tools only move'),
       replacementPath: imageMoveForbiddenSchema,
       replacementId: imageMoveForbiddenSchema,
-      expectedReplacementSha256: imageMoveForbiddenSchema
+      expectedReplacementSha256: imageMoveForbiddenSchema,
+      scalePct: imageScaleForbiddenSchema
     }
   },
   async (args) => {
     try {
       imageMoveRefuseMixedFields(args)
+      imageRefuseScaleField(args, 'move')
       const { path: p, pageNumber, targetId, expectedSha256 } = args
       const offsets = imageMoveOffsets(args.dxPt, args.dyPt)
       const source = resolveEditCopyPdf(p, 'previewing a PDF image move')
@@ -1061,7 +1070,8 @@ registerTool(
       operation: z.literal('move').optional().describe('Optional; these tools only move'),
       replacementPath: imageMoveForbiddenSchema,
       replacementId: imageMoveForbiddenSchema,
-      expectedReplacementSha256: imageMoveForbiddenSchema
+      expectedReplacementSha256: imageMoveForbiddenSchema,
+      scalePct: imageScaleForbiddenSchema
     }
   },
   async (args) => {
@@ -1069,6 +1079,7 @@ registerTool(
     let cleaned = true
     try {
       imageMoveRefuseMixedFields(args)
+      imageRefuseScaleField(args, 'move')
       const { path: p, pageNumber, targetId, expectedSha256, previewId, output } = args
       const offsets = imageMoveOffsets(args.dxPt, args.dyPt)
       const source = resolveEditCopyPdf(p, 'reading a PDF for image move')
@@ -1097,6 +1108,135 @@ registerTool(
         publishEditCopyStage(stage, destination, prepared.outputSha256, () => {
           if (owner) throw new Error(editCopyLiveRefusal)
           const current = resolveEditCopyPdf(p, 'reading a PDF for image move')
+          if (current !== source || !sameEditCopyFile(source, sourceInfo.dev, sourceInfo.ino) ||
+              sha256FileSync(source) !== expected) {
+            throw new Error('The source PDF changed while preparing the copy. Preview again.')
+          }
+          if (resolveNewEditCopyPdf(output, source) !== destination) {
+            throw new Error('Destination or approval changed while preparing the copy. Try again.')
+          }
+          assertLiveEndpointUnchanged(liveSnapshot)
+          if (owner) throw new Error(editCopyLiveRefusal)
+        })
+      } finally {
+        cleaned = cleanupEditCopyStage(stage)
+      }
+      return text(JSON.stringify(editCopySuccess(publicResult, cleaned), null, 2))
+    } catch (error) {
+      return fail(String((error as Error).message ?? error) +
+        (cleaned ? '' : ' Private temporary copy cleanup was incomplete.'))
+    }
+  }
+)
+
+// Image resizes reuse the image-copy engine commands with a fixed operation:'resize'.
+// A resize scales one occurrence uniformly about its fixed center, never takes a
+// replacement PNG or move offsets, never changes image pixels or resource bytes and
+// never returns image bytes across MCP. Authorization mirrors image_move_* exactly.
+registerTool(
+  'image_resize_preview',
+  {
+    title: 'Preview resizing one PDF image occurrence',
+    description: 'Preview resizing exactly one image occurrence from image_copy_targets by scalePct percent (a whole number from 10 to 400, not 100), scaled uniformly about its fixed center with its aspect ratio preserved. Image pixels, the image resource and every other occurrence of a shared image stay unchanged. ' +
+      imageResizeScope + ' Requires the source SHA-256 and target id. Returns the original rect, the normalized resizedRect, affected link count and a preview id without image bytes. Takes no replacement PNG or move offsets. Neither the input nor the binder is changed.',
+    inputSchema: {
+      path: editCopyPathSchema.describe('Existing source PDF in an approved folder'),
+      pageNumber: pageNumberSchema.describe('1-based page number in that PDF'),
+      targetId: editCopyIdSchema.describe('Target id from image_copy_targets'),
+      expectedSha256: sha256Schema,
+      scalePct: imageResizeScaleSchema.describe('Whole-number percentage of the current displayed size, 10 to 400, not 100'),
+      operation: z.literal('resize').optional().describe('Optional; these tools only resize'),
+      dxPt: imageResizeForbiddenSchema,
+      dyPt: imageResizeForbiddenSchema,
+      replacementPath: imageResizeForbiddenSchema,
+      replacementId: imageResizeForbiddenSchema,
+      expectedReplacementSha256: imageResizeForbiddenSchema
+    }
+  },
+  async (args) => {
+    try {
+      imageResizeRefuseMixedFields(args)
+      const { path: p, pageNumber, targetId, expectedSha256 } = args
+      const scalePct = imageResizeScale(args.scalePct)
+      const source = resolveEditCopyPdf(p, 'previewing a PDF image resize')
+      const sourceInfo = statSync(source)
+      const expected = expectedSha256.toLowerCase()
+      if (sha256FileSync(source) !== expected) return fail('Source changed. List image targets again.')
+      const res = await runEngine({ cmd: 'image_copy_preview', path: source,
+        pageIndex: pageNumber - 1, targetId, expectedSha256: expected,
+        operation: 'resize', scalePct, includeImages: false })
+      if (!res.ok) return fail(`image-resize preview failed: ${res.error}`)
+      if (imageResizeRawHasForeign(res.result)) throw new Error('Engine returned inconsistent image-resize preview')
+      const prepared = imageResizePreviewSchema.parse(res.result)
+      if (!imageResizeMatches(prepared, { sha256: expected, pageIndex: pageNumber - 1, targetId, scalePct })) {
+        throw new Error('Engine returned inconsistent image-resize preview')
+      }
+      if (resolveEditCopyPdf(p, 'previewing a PDF image resize') !== source ||
+          !sameEditCopyFile(source, sourceInfo.dev, sourceInfo.ino) || sha256FileSync(source) !== expected) {
+        return fail('The source or approval changed during preview. Try again.')
+      }
+      return text(JSON.stringify({ ok: true, result: publicImageResize(prepared, pageNumber) }, null, 2))
+    } catch (error) {
+      return fail(String((error as Error).message ?? error))
+    }
+  }
+)
+
+registerTool(
+  'image_resize_apply',
+  {
+    title: 'Create a new PDF copy with one confirmed image resize',
+    description: 'Apply one confirmed image_resize_preview to a new absent PDF. Requires the same path, page, target, source SHA-256, scalePct and preview id; a move or replacement preview, or any other percentage, is refused. Takes no replacement PNG or move offsets. ' +
+      imageResizeScope + ' Never overwrites the input or changes the binder; unavailable during live access. Restore the resulting copy through edit_copy_restore with the original PDF.',
+    inputSchema: {
+      path: editCopyPathSchema,
+      pageNumber: pageNumberSchema,
+      targetId: editCopyIdSchema,
+      expectedSha256: sha256Schema,
+      scalePct: imageResizeScaleSchema,
+      previewId: editCopyIdSchema,
+      output: editCopyPathSchema,
+      operation: z.literal('resize').optional().describe('Optional; these tools only resize'),
+      dxPt: imageResizeForbiddenSchema,
+      dyPt: imageResizeForbiddenSchema,
+      replacementPath: imageResizeForbiddenSchema,
+      replacementId: imageResizeForbiddenSchema,
+      expectedReplacementSha256: imageResizeForbiddenSchema
+    }
+  },
+  async (args) => {
+    if (owner) return fail(editCopyLiveRefusal)
+    let cleaned = true
+    try {
+      imageResizeRefuseMixedFields(args)
+      const { path: p, pageNumber, targetId, expectedSha256, previewId, output } = args
+      const scalePct = imageResizeScale(args.scalePct)
+      const source = resolveEditCopyPdf(p, 'reading a PDF for image resize')
+      const destination = resolveNewEditCopyPdf(output, source)
+      const sourceInfo = statSync(source)
+      const expected = expectedSha256.toLowerCase()
+      if (sha256FileSync(source) !== expected) return fail('Source changed since preview. Preview again.')
+      await assertNoActiveLiveEndpoint()
+      const stage = createEditCopyStage(destination)
+      let publicResult: unknown
+      try {
+        const res = await runEngine({ cmd: 'image_copy_apply', path: source,
+          pageIndex: pageNumber - 1, targetId, expectedSha256: expected,
+          operation: 'resize', scalePct,
+          previewId, output: stage.file, actor: 'agent', includeImages: false })
+        if (!res.ok) throw new Error(`image-resize apply failed: ${res.error}`)
+        if (imageResizeRawHasForeign(res.result)) throw new Error('Engine returned inconsistent image-resize result')
+        const prepared = imageResizeApplySchema.parse(res.result)
+        if (prepared.output !== stage.file || prepared.previewId !== previewId ||
+            !imageResizeMatches(prepared, { sha256: expected, pageIndex: pageNumber - 1, targetId, scalePct })) {
+          throw new Error('Engine returned inconsistent image-resize result')
+        }
+        publicResult = { ...publicImageResize(prepared, pageNumber),
+          output: destination, outputSha256: prepared.outputSha256 }
+        const liveSnapshot = await assertNoActiveLiveEndpoint()
+        publishEditCopyStage(stage, destination, prepared.outputSha256, () => {
+          if (owner) throw new Error(editCopyLiveRefusal)
+          const current = resolveEditCopyPdf(p, 'reading a PDF for image resize')
           if (current !== source || !sameEditCopyFile(source, sourceInfo.dev, sourceInfo.ino) ||
               sha256FileSync(source) !== expected) {
             throw new Error('The source PDF changed while preparing the copy. Preview again.')
