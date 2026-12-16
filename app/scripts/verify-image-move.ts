@@ -408,6 +408,8 @@ async function main(): Promise<void> {
       ['Moving would expose a drawing beneath the image.', /must be blank/],
       ['Moving would obscure later text.', /must be blank/],
       ['The moved image would extend outside the page.', /inside the visible page/],
+      ['The moved image would leave the visible page; choose a smaller distance.', /inside the visible page/],
+      ['The move did not visibly change the page; choose a larger distance.', /larger distance/],
       ['Rotated pages are not supported for image moves.', /upright pages/],
       ['Pages with a non-default UserUnit are not supported.', /upright pages/],
       ['The image is not an isolated q cm Do Q occurrence.', /simple, isolated placement/],

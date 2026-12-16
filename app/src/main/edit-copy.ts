@@ -378,7 +378,9 @@ export function registerEditCopyIpc({ assertTrusted, runEngine, dialog, defaultD
       throw new Error('Images can be moved only on upright pages that use default PDF units. This page is not supported. Nothing was changed.')
     if (/annotation|link|comment|widget|form field/i.test(reason))
       throw new Error('A link, comment or form field touches this image or its new position, so it cannot be moved. Nothing was changed.')
-    if (/outside|page edge|off the page|beyond the page|inside the (visible )?page|crop ?box|media ?box/i.test(reason))
+    if (/did not visibly change the page/i.test(reason))
+      throw new Error('The image would look unchanged. Try a larger distance. Nothing was changed.')
+    if (/outside|leave the visible page|page edge|off the page|beyond the page|inside the (visible )?page|crop ?box|media ?box/i.test(reason))
       throw new Error('The moved image must stay fully inside the visible page. Try a smaller distance. Nothing was changed.')
     if (/blank|cover|obscur|expos|overlap|underneath|beneath|behind|later drawing|occlu/i.test(reason))
       throw new Error('The new position must be blank, and moving the image must not hide or reveal anything else on the page. ' +

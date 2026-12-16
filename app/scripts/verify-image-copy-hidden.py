@@ -70,21 +70,23 @@ def workspace(page, touch=False):
 
 def choose_second(page, panel, touch=False):
     target = panel.locator('.edit-copy-target-box').nth(1)
-    target.scroll_into_view_if_needed()
-    box = target.bounding_box()
-    assert box and box['width'] > 20 and box['height'] > 20, box
-    x, y = box['x'] + box['width'] / 2, box['y'] + box['height'] / 2
-    if touch:
-        cdp = page.context.new_cdp_session(page)
-        try:
+    cdp = page.context.new_cdp_session(page) if touch else None
+    try:
+        if cdp:  # Enable before measuring so touch layout cannot shift the target.
             cdp.send('Emulation.setTouchEmulationEnabled', {'enabled': True, 'maxTouchPoints': 1})
+        target.scroll_into_view_if_needed()
+        box = target.bounding_box()
+        assert box and box['width'] > 20 and box['height'] > 20, box
+        x, y = box['x'] + box['width'] / 2, box['y'] + box['height'] / 2
+        if cdp:
             cdp.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [{'x': x, 'y': y, 'id': 1}]})
             cdp.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
-        finally:
+        else:
+            page.mouse.click(x, y)
+    finally:
+        if cdp:
             cdp.send('Emulation.setTouchEmulationEnabled', {'enabled': False})
             cdp.detach()
-    else:
-        page.mouse.click(x, y)
     assert panel.locator('.edit-copy-image-target-list button[aria-pressed="true"]').count() == 1
     assert panel.locator('.edit-copy-image-target-list button[aria-pressed="true"]').get_attribute('data-target-id') == target.get_attribute('data-target-id')
 
@@ -104,6 +106,74 @@ print(json.dumps({'before': pixels(sys.argv[1]), 'after': pixels(sys.argv[2])}))
     assert result['before'][0] == result['after'][0]
     assert result['before'][1] != result['after'][1]
     assert result['before'][2] == result['after'][2], result
+
+
+def moved_pixels(source, moved):
+    checked = subprocess.run([str(ENGINE_PY), '-c', '''
+import json, sys
+import pypdfium2 as pdfium
+def pixels(name):
+    with pdfium.PdfDocument(name) as doc:
+        image = doc[0].render(scale=2).to_pil().convert('RGB')
+        # Centers (PDF points): left, old middle, right, new middle at x=210 y=150.
+        return [image.getpixel((2*x, 2*(400-y))) for x, y in ((90, 275), (250, 275), (410, 275), (260, 175))]
+print(json.dumps({'before': pixels(sys.argv[1]), 'after': pixels(sys.argv[2])}))
+''', str(source), str(moved)], cwd=REPO / 'engine', text=True, capture_output=True, timeout=30)
+    assert checked.returncode == 0, checked.stderr or checked.stdout
+    result = json.loads(checked.stdout)
+    before, after = result['before'], result['after']
+    red = lambda p: p[0] > 150 and p[1] < 90 and p[2] < 90
+    white = lambda p: min(p) > 235
+    assert red(before[1]) and white(before[3]), result
+    assert white(after[1]), f'old image center not cleared: {result}'
+    assert red(after[3]), f'moved image missing at x=210 y=150: {result}'
+    assert before[0] == after[0] and before[2] == after[2] and red(after[0]) and red(after[2]), result
+
+
+def check_move(page, binder, source, moved, touch=False):
+    binder_hash, source_hash = digest(binder), digest(source)
+    if touch:
+        page.set_viewport_size({'width': 768, 'height': 1024})
+    panel = workspace(page, touch)
+    uses = panel.locator('.edit-copy-image-target-list button')
+    pressed = panel.locator('.edit-copy-image-target-list button[aria-pressed="true"]')
+    if touch:
+        choose_second(page, panel, True)
+    else:
+        uses.nth(1).focus()
+        page.keyboard.press('Enter')
+        assert uses.nth(1).get_attribute('aria-pressed') == 'true', 'keyboard did not select middle use'
+        assert pressed.count() == 1
+    panel.get_by_role('button', name='Move image', exact=True).click()
+    move_x, move_y = panel.locator('#edit-copy-move-x'), panel.locator('#edit-copy-move-y')
+    preview = panel.get_by_role('button', name='Preview image move')
+    save = panel.get_by_role('button', name='Save moved image as a new PDF…')
+    move_x.fill('20')
+    move_y.fill('100')
+    preview.click()
+    save.wait_for(timeout=30000)
+    move_x.fill('10')
+    assert not save.count() or save.is_disabled(), 'edited distance kept a stale save'
+    assert not moved.exists(), 'stale move preview published a copy'
+    preview.click()
+    save.click(timeout=30000)
+    resume = panel.get_by_role('button', name='Continue editing this copy')
+    resume.wait_for(timeout=30000)
+    assert moved.is_file() and digest(moved) != source_hash
+    assert digest(source) == source_hash and digest(binder) == binder_hash
+    moved_pixels(source, moved)
+    if not touch:
+        resume.press('Enter')
+        panel.locator('.edit-copy-source').filter(has_text=moved.name).wait_for(timeout=30000)
+        page.wait_for_function('''() => {
+            const b = [...document.querySelectorAll('.edit-copy-workspace .edit-copy-target-box')]
+                .map(e => e.getBoundingClientRect()).sort((p, q) => p.x - q.x);
+            return b.length === 3 && b[1].y - b[0].y > 10 && Math.abs(b[2].y - b[0].y) < 2;
+        }''', timeout=30000)
+        assert uses.count() == 3, 'continue did not refresh all three image targets'
+        assert not pressed.count(), 'stale image selection survived continue'
+        assert not preview.count() and not save.count(), 'stale move controls survived continue'
+    print(f'PASS image move {"touch" if touch else "desktop keyboard"} with fresh preview', flush=True)
 
 
 def check_run(page, binder, source, png, edited, touch=False):
@@ -287,6 +357,17 @@ def main():
             print('PASS image copy refusal messages')
             return
         check_continue_image(root, binder, source, png)
+        for name, touch in (('moved-desktop.pdf', False), ('moved-touch.pdf', True)):
+            with hidden_electron(APP, binder, root / f'profile-{name[:-4]}', {
+                'WPT_DEV_EDIT_COPY_SOURCE': str(source), 'WPT_DEV_IMAGE_COPY_SAVE': str(root / name)
+            }) as page:
+                check_move(page, binder, source, root / name, touch)
+        with hidden_electron(APP, binder, root / 'profile-move-restore', {
+            'WPT_DEV_EDIT_COPY_SOURCE': str(root / 'moved-desktop.pdf'),
+            'WPT_DEV_EDIT_COPY_ORIGINAL': str(source),
+            'WPT_DEV_EDIT_COPY_RESTORE': str(root / 'move-restored.pdf')
+        }) as page:
+            check_restore(page, source, root / 'move-restored.pdf')
         bad_png = root / 'broken.png'
         bad_png.write_bytes(b'not a png')
         with hidden_electron(APP, binder, root / 'profile-desktop', {
@@ -324,7 +405,7 @@ def main():
             'WPT_DEV_IMAGE_COPY_SAVE': str(root / 'destination-exists.pdf')
         }) as page:
             check_refusals(page, png, root / 'destination-exists.pdf')
-    print(f'PASS image Edit a copy desktop/touch/exact-use/races/refusals; screenshots {SHOTS}')
+    print(f'PASS image Edit a copy desktop/touch/exact-use/move/races/refusals; screenshots {SHOTS}')
 
 
 if __name__ == '__main__':
