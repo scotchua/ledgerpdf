@@ -5,7 +5,8 @@ For each digit code of an embedded simple TrueType subset it resolves the glyph
 through the subset's own validated sfnt cmap, then compares that glyph's data,
 unitsPerEm and hmtx advance with the same digit of a trusted full regular
 LiberationSans program that is already installed locally: the pdfjs-dist asset
-that ships with the application, or the font installed by LibreOffice. The digit
+that ships with the application (bundled inside the frozen engine itself), or the
+font installed by LibreOffice. The digit
 in the reference is found from its ASCII value through the reference's own
 Unicode (or Mac Roman) cmap, never from the PDF.
 
@@ -25,6 +26,8 @@ from . import edit_copy as core
 
 DIGITS = "0123456789"
 REFERENCE_FILE = "LiberationSans-Regular.ttf"
+# Relative to the PyInstaller bundle root; build-engine.mjs bundles the pdfjs-dist file here.
+PACKAGED_REFERENCE_DIR = Path("workpaper_engine") / "reference_fonts"
 MIN_FONT_BYTES = 1000
 MIN_REFERENCE_BYTES = 100_000
 MAX_FONT_BYTES = core.MAX_SOURCE_FONT_BYTES
@@ -336,9 +339,27 @@ def _libreoffice_paths() -> list[Path]:
                          "/usr/local/lib/libreoffice")]
 
 
+def _packaged_path() -> Path | None:
+    """The frozen engine's own copy of the pdfjs-dist asset, at a fixed path inside its bundle.
+
+    build-engine.mjs places it at workpaper_engine/reference_fonts under the PyInstaller bundle
+    root. Outside a frozen build there is no packaged copy.
+    """
+    if not getattr(sys, "frozen", False):
+        return None
+    bundle = getattr(sys, "_MEIPASS", None)
+    if not isinstance(bundle, str) or not bundle:
+        return None
+    return Path(bundle) / PACKAGED_REFERENCE_DIR / REFERENCE_FILE
+
+
 def reference_paths() -> list[Path]:
-    """Fixed local candidates only: the pdfjs-dist asset first, then the installed LibreOffice font."""
+    """Fixed local candidates only: the frozen engine's packaged copy, the pdfjs-dist asset, then
+    the installed LibreOffice font."""
     paths: list[Path] = []
+    packaged = _packaged_path()
+    if packaged is not None:
+        paths.append(packaged)
     try:
         root = Path(__file__).resolve().parents[2]
         for tail in ("app/node_modules/pdfjs-dist/standard_fonts",
