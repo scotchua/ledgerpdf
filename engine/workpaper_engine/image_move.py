@@ -67,6 +67,8 @@ def move_offsets(command: dict) -> tuple[Decimal, Decimal]:
     mixed = [key for key in _REPLACEMENT_FIELDS if key in command]
     if mixed:
         raise ValueError("A move cannot include replacement image fields (" + ", ".join(mixed) + ").")
+    if "scalePct" in command:
+        raise ValueError("scalePct applies only to operation 'resize'.")
     dx, dy = _offset(command, "dxPt"), _offset(command, "dyPt")
     if dx.is_zero() and dy.is_zero():
         raise ValueError("Move the image by a nonzero distance.")
@@ -117,8 +119,11 @@ def _box(value) -> tuple[float, float, float, float]:
     return box
 
 
-def _upright_page(pdf: pikepdf.Pdf, index: int):
-    """Return geometry for an upright, default-unit page whose boxes are its own."""
+def _upright_page(pdf: pikepdf.Pdf, index: int, verb: str = "move"):
+    """Return geometry for an upright, default-unit page whose boxes are its own.
+
+    ``verb`` only words refusals ("move" or "resize"); the gate is identical.
+    """
     page_obj = pdf.pages[index].obj
     try:
         if Name("/MediaBox") not in page_obj:
@@ -143,20 +148,20 @@ def _upright_page(pdf: pikepdf.Pdf, index: int):
     except ValueError as exc:
         reason = str(exc)
         if reason == "rotated":
-            raise ValueError("Image moves are limited to upright pages; this page is rotated.") from exc
+            raise ValueError(f"Image {verb}s are limited to upright pages; this page is rotated.") from exc
         if reason == "unit":
-            raise ValueError("Image moves are limited to pages with the default user unit.") from exc
-        raise ValueError("This page's geometry is inherited, irregular, or outside its media; move refused.") from exc
+            raise ValueError(f"Image {verb}s are limited to pages with the default user unit.") from exc
+        raise ValueError(f"This page's geometry is inherited, irregular, or outside its media; {verb} refused.") from exc
     except (TypeError, KeyError, OverflowError, AttributeError) as exc:
-        raise ValueError("This page's geometry could not be verified; move refused.") from exc
+        raise ValueError(f"This page's geometry could not be verified; {verb} refused.") from exc
     if geom.rotate != 0 or tuple(geom.crop) != crop:
-        raise ValueError("This page's geometry could not be verified; move refused.")
+        raise ValueError(f"This page's geometry could not be verified; {verb} refused.")
     return geom, media
 
 
-def _isolated_placement(instructions, position: int, name):
+def _isolated_placement(instructions, position: int, name, verb: str = "move"):
     """The q/cm/Do/Q operators around ``position`` at depth zero, or refusal."""
-    refuse = ValueError("Only an explicit, isolated q cm Do Q image placement can be moved.")
+    refuse = ValueError(f"Only an explicit, isolated q cm Do Q image placement can be {verb}d.")
     if position < 2 or position + 1 >= len(instructions):
         raise refuse
     window = instructions[position - 2:position + 2]
@@ -181,9 +186,9 @@ def _isolated_placement(instructions, position: int, name):
             except (ValueError, TypeError, InvalidOperation) as exc:
                 raise ValueError("The page drawing transform is invalid.") from exc
             if matrix != (1.0, 0.0, 0.0, 1.0, 0.0, 0.0):
-                raise ValueError("This image inherits a page transform; move refused.")
+                raise ValueError(f"This image inherits a page transform; {verb} refused.")
     if depth != 0 or in_text:
-        raise ValueError("This image is nested inside another drawing state; move refused.")
+        raise ValueError(f"This image is nested inside another drawing state; {verb} refused.")
     operands = list(window[1].operands)
     try:
         numbers = [_number(v) for v in operands]
@@ -191,11 +196,11 @@ def _isolated_placement(instructions, position: int, name):
         raise ValueError("The image placement transform is invalid.") from exc
     if len(numbers) != 6 or not (numbers[0] > 0 and numbers[3] > 0 and
                                  numbers[1].is_zero() and numbers[2].is_zero()):
-        raise ValueError("Only an upright, unskewed, unflipped image placement can be moved.")
+        raise ValueError(f"Only an upright, unskewed, unflipped image placement can be {verb}d.")
     return operands, numbers
 
 
-def _signature(page) -> list[tuple]:
+def _signature(page, verb: str = "move") -> list[tuple]:
     signature = []
     for obj in page.get_objects(max_depth=1):
         kind = raw.FPDFPageObj_GetType(obj)
@@ -203,9 +208,9 @@ def _signature(page) -> list[tuple]:
             bounds = tuple(float(v) for v in obj.get_bounds())
             matrix = tuple(float(v) for v in obj.get_matrix().get()) if kind == raw.FPDF_PAGEOBJ_IMAGE else None
         except Exception as exc:
-            raise ValueError("A drawing object has unknown bounds; move refused.") from exc
+            raise ValueError(f"A drawing object has unknown bounds; {verb} refused.") from exc
         if not all(math.isfinite(v) for v in bounds):
-            raise ValueError("A drawing object has unknown bounds; move refused.")
+            raise ValueError(f"A drawing object has unknown bounds; {verb} refused.")
         signature.append((kind, bounds, matrix, ctypes.addressof(obj.raw.contents)))
     return signature
 
@@ -214,21 +219,21 @@ def _grown(bounds, amount: float):
     return (bounds[0] - amount, bounds[1] - amount, bounds[2] + amount, bounds[3] + amount)
 
 
-def _assert_no_annotations(pdf: pikepdf.Pdf, index: int, footprints) -> None:
+def _assert_no_annotations(pdf: pikepdf.Pdf, index: int, footprints, verb: str = "move") -> None:
     for annot in pdf.pages[index].obj.get(Name("/Annots"), []):
         rect = annot.get(Name("/Rect"))
         try:
             x0, y0, x1, y1 = (float(v) for v in rect)
         except (TypeError, ValueError):
-            raise ValueError("An annotation has unknown bounds; move refused.") from None
+            raise ValueError(f"An annotation has unknown bounds; {verb} refused.") from None
         if not all(math.isfinite(v) for v in (x0, y0, x1, y1)):
-            raise ValueError("An annotation has unknown bounds; move refused.")
+            raise ValueError(f"An annotation has unknown bounds; {verb} refused.")
         box = (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
         if any(_intersects(box, footprint) for footprint in footprints):
-            raise ValueError("An annotation overlaps the image's current or new position; move refused.")
+            raise ValueError(f"An annotation overlaps the image's current or new position; {verb} refused.")
 
 
-def _content_bytes(page_obj) -> bytes:
+def _content_bytes(page_obj, verb: str = "move") -> bytes:
     contents = page_obj.get(Name("/Contents"))
     try:
         if contents is None:
@@ -238,8 +243,8 @@ def _content_bytes(page_obj) -> bytes:
         if isinstance(contents, Array):
             return b"\n".join(part.read_bytes() for part in contents)
     except pikepdf.PdfError as exc:
-        raise ValueError("Page contents could not be compared; move refused.") from exc
-    raise ValueError("Page contents are malformed; move refused.")
+        raise ValueError(f"Page contents could not be compared; {verb} refused.") from exc
+    raise ValueError(f"Page contents are malformed; {verb} refused.")
 
 
 _IMAGE_KEYS = ("/Subtype", "/Width", "/Height", "/ColorSpace", "/BitsPerComponent", "/Filter")
@@ -251,7 +256,7 @@ def _scalar(value) -> str:
     return type(value).__name__
 
 
-def _resource_fingerprint(resources) -> str:
+def _resource_fingerprint(resources, verb: str = "move") -> str:
     """Names, image bytes and image essentials; object numbers may be renumbered on save."""
     if resources is None:
         return "none"
@@ -274,16 +279,16 @@ def _resource_fingerprint(resources) -> str:
             else:
                 parts.append([category, type(entry).__name__])
     except pikepdf.PdfError as exc:
-        raise ValueError("Page resources could not be compared; move refused.") from exc
+        raise ValueError(f"Page resources could not be compared; {verb} refused.") from exc
     return sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
 
 
-def _pdf_fingerprint(pdf: pikepdf.Pdf, index: int) -> list:
+def _pdf_fingerprint(pdf: pikepdf.Pdf, index: int, verb: str = "move") -> list:
     result = []
     for number, page in enumerate(pdf.pages):
         keys = sorted(str(k) for k in page.obj.keys())
-        contents = "" if number == index else sha256(_content_bytes(page.obj)).hexdigest()
-        result.append([keys, contents, _resource_fingerprint(_effective_resources(page.obj)),
+        contents = "" if number == index else sha256(_content_bytes(page.obj, verb)).hexdigest()
+        result.append([keys, contents, _resource_fingerprint(_effective_resources(page.obj), verb),
                        len(page.obj.get(Name("/Annots"), []))])
     return result
 

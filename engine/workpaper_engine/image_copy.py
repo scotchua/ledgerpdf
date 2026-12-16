@@ -5,7 +5,9 @@ operator is rebound to a private image resource; the original XObject and all
 of its other uses remain untouched. This is an edit, not a redaction.
 
 The opt-in ``operation: 'move'`` translates one isolated occurrence instead;
-see image_move for its narrower admission rules.
+see image_move for its narrower admission rules. The separate opt-in
+``operation: 'resize'`` scales one such occurrence about its fixed center;
+see image_resize, which reuses the same gates.
 """
 from __future__ import annotations
 
@@ -395,13 +397,18 @@ def _edit(command: dict, apply: bool) -> dict:
 
 def _dispatch(command: dict, apply: bool) -> dict:
     if "operation" in command:
-        if command["operation"] != "move":
-            raise ValueError("Unsupported image edit operation. Use operation 'move', "
-                             "or omit operation to replace the image.")
-        from .image_move import move_image
-        return move_image(command, apply)
+        if command["operation"] == "move":
+            from .image_move import move_image
+            return move_image(command, apply)
+        if command["operation"] == "resize":
+            from .image_resize import resize_image
+            return resize_image(command, apply)
+        raise ValueError("Unsupported image edit operation. Use operation 'move' or 'resize', "
+                         "or omit operation to replace the image.")
     if "dxPt" in command or "dyPt" in command:
         raise ValueError("dxPt and dyPt apply only to operation 'move'.")
+    if "scalePct" in command:
+        raise ValueError("scalePct applies only to operation 'resize'.")
     return _edit(command, apply)
 
 
