@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import { IMAGE_MOVE_AFTER, IMAGE_MOVE_BEFORE, IMAGE_MOVE_MAX_PT, imageMoveProblem, isFinalDigitReplacement,
   boundedWordOccurrence, isOriginalWordReplacement, isPageRect, lengthChangeMatches, movedRectMatches, parseImageMoveDistance,
@@ -1598,7 +1598,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
               onKeyDown={zoomed ? panKeys : undefined}>
             <div ref={pageArea} className={`edit-copy-page${placing ? ' is-placing'
               : displayedTargets.pageImage && !displayedTargets.capped ? ' is-pickable' : ''}`}
-              style={zoomed ? { width: `${zoomPercent}%` } : undefined}
+              style={zoomed ? { '--edit-copy-zoom': String(zoom) } as CSSProperties : undefined}
               aria-label={placing ? `Page ${pageIndex + 1}; click or tap where the selected image use should be centered`
                 : `Page ${pageIndex + 1} ${mode === 'text' ? 'native text' : 'image use'} positions`} onClick={selectFromPage}>
               {displayedTargets.pageImage ? <img ref={pageImage} src={imageUrl(displayedTargets.pageImage)}

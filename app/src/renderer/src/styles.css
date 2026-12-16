@@ -5322,8 +5322,13 @@ button.preflight-anyway.armed:hover:not(:disabled) {
    wrapper, so the page keeps its original size and the workspace scrolls as before. Magnified, the
    viewport keeps the fit page's shape (aspect ratio set inline), caps its height to the window and is the
    only scroll area for the enlarged page, so nothing spills sideways. The page, its overlays and outlines
-   scale together by width; the page image itself is never redrawn. */
-.edit-copy-page-column { display: flex; flex-direction: column; gap: 6px; align-self: start; min-width: 0; max-width: 100%; }
+   scale together by width; the page image itself is never redrawn. The column is an inline-size container,
+   so a zoom factor scales the fit page image (column width minus the page's two border pixels) directly,
+   unaffected by the viewport's own border or any classic scrollbar. */
+.edit-copy-page-column {
+  display: flex; flex-direction: column; gap: 6px; align-self: start; min-width: 0; max-width: 100%;
+  container-type: inline-size;
+}
 .edit-copy-zoom { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }
 .edit-copy-zoom button { flex: none; min-width: 34px; margin: 0; padding: 0 10px; touch-action: manipulation; scroll-margin-block: 8px; }
 .edit-copy-zoom .edit-copy-zoom-step { padding: 0 8px; font-size: 17px; line-height: 1; }
@@ -5336,7 +5341,10 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   border: 1px solid var(--border); background: #e2e2e2;
 }
 .edit-copy-zoom-viewport.is-zoomed:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
-.edit-copy-zoom-viewport.is-zoomed .edit-copy-page { max-width: none; box-shadow: none; }
+.edit-copy-zoom-viewport.is-zoomed .edit-copy-page {
+  width: calc((100cqw - 2px) * var(--edit-copy-zoom, 1) + 2px);
+  max-width: none; box-shadow: none;
+}
 .edit-copy-page img { -webkit-user-drag: none; }
 .edit-copy-page.is-pickable { cursor: pointer; touch-action: manipulation; }
 .edit-copy-page img { display: block; width: 100%; height: auto; user-select: none; }
