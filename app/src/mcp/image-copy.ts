@@ -13,6 +13,10 @@ const target = z.object({
   height: dimension
 })
 
+// Crop size in PDF points for ordinary upright default-unit pages. Older engines
+// and unsupported geometry omit both; a lone or malformed value is refused.
+const pagePoints = z.number().positive().refine(Number.isFinite)
+
 export const imageTargetsSchema = z.object({
   sha256: sha256Schema,
   parentSha256: sha256Schema.optional(),
@@ -21,7 +25,11 @@ export const imageTargetsSchema = z.object({
   targetCount: z.number().int().min(0),
   capped: z.boolean(),
   nextOffset: z.number().int().min(0).nullable().optional(),
+  pageWidthPt: pagePoints.optional(),
+  pageHeightPt: pagePoints.optional(),
   targets: z.array(target).max(500)
+}).refine((value) => (value.pageWidthPt === undefined) === (value.pageHeightPt === undefined), {
+  message: 'pageWidthPt and pageHeightPt must be returned together'
 })
 
 const imagePreviewFields = {

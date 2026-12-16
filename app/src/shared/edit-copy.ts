@@ -434,12 +434,6 @@ export interface ImageCopyTarget {
   /** Source raster pixels, never page points. */
   width: number
   height: number
-  /**
-   * Visible page width and height in PDF points. Present together, only on an upright page with
-   * the default user unit, using the same crop geometry an image move uses. Absent otherwise.
-   */
-  pageWidthPt?: number
-  pageHeightPt?: number
 }
 
 export interface ImageCopyTargets {
@@ -452,6 +446,13 @@ export interface ImageCopyTargets {
   nextOffset?: number | null
   pageImage?: string
   parentSha256?: string
+  /**
+   * Visible page width and height in PDF points. They describe the page, not any one use, and
+   * are present together on every window (empty or not) only for an upright page with the
+   * default user unit, using the same crop geometry an image move uses. Absent otherwise.
+   */
+  pageWidthPt?: number
+  pageHeightPt?: number
 }
 
 export interface ImageCopyReplacement {

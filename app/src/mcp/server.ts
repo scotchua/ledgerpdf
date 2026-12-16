@@ -722,7 +722,11 @@ registerTool(
   'image_copy_targets',
   {
     title: 'List exact PDF image targets',
-    description: 'List opaque ids, bounds and dimensions for top-level compatible image resources on one 1-based PDF page. Only static opaque RGB images with a simple page draw are eligible. Uses only an approved regular PDF. No image bytes, source file or binder change is returned.',
+    description: 'List opaque ids, bounds and dimensions for top-level compatible image resources on one 1-based PDF page. Only static opaque RGB images with a simple page draw are eligible. Uses only an approved regular PDF. No image bytes, source file or binder change is returned. ' +
+      'Each target rect is [left, top, right, bottom] normalized 0–1 from the displayed top-left; width and height are intrinsic image pixels, not page size. ' +
+      'For ordinary upright pages with default user units the result also carries pageWidthPt and pageHeightPt, the displayed page size in PDF points; both are omitted together when unavailable. ' +
+      'To move a target so its center lands on a desired normalized center (cx, cy): dxPt = (cx - (left + right) / 2) * pageWidthPt and dyPt = (cy - (top + bottom) / 2) * pageHeightPt, rounded to two decimals, then pass them to image_move_preview. ' +
+      'Without the pair, do not guess a page size.',
     inputSchema: {
       path: editCopyPathSchema.describe('Existing source PDF in an approved folder'),
       pageNumber: pageNumberSchema.describe('1-based page number in that PDF'),

@@ -9,12 +9,12 @@ export interface PageSizePt { widthPt: number; heightPt: number }
 /** Largest page side a PDF allows in default user units. */
 export const MAX_PAGE_SIDE_PT = 14_400
 
-type Sized = { rect: Rect; pageWidthPt?: unknown; pageHeightPt?: unknown }
+/** The top-level page size pair of an image target listing. */
+export type PageSized = { pageWidthPt?: unknown; pageHeightPt?: unknown }
 
-/** Undefined when the engine sent no size; null when what it sent is unusable. */
-function sizeOf(target: Sized): PageSizePt | null | undefined {
-  const { pageWidthPt, pageHeightPt } = target
-  if (pageWidthPt === undefined && pageHeightPt === undefined) return undefined
+/** Null unless the pair is complete and usable. */
+function sizeOf(page: PageSized): PageSizePt | null {
+  const { pageWidthPt, pageHeightPt } = page
   const usable = (value: unknown): value is number =>
     typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= MAX_PAGE_SIDE_PT
   if (!usable(pageWidthPt) || !usable(pageHeightPt)) return null
@@ -22,18 +22,27 @@ function sizeOf(target: Sized): PageSizePt | null | undefined {
 }
 
 /**
- * The page size placement may use for `selected`, or null. Every loaded use on the page must
- * carry the same complete size; a missing, partial or disagreeing size disables placement.
+ * The page size placement may use for `selected`, or null. The size comes only from the
+ * listing's top-level pair; a missing, partial or unusable pair, or a selected use that is
+ * not fully on the page, disables placement.
  */
-export function placementPageSize(selected: Sized, all: readonly Sized[]): PageSizePt | null {
+export function placementPageSize(selected: { rect: unknown }, page: PageSized): PageSizePt | null {
   if (!isPageRect(selected.rect)) return null
-  const own = sizeOf(selected)
-  if (!own) return null
-  for (const other of all) {
-    const size = sizeOf(other)
-    if (!size || size.widthPt !== own.widthPt || size.heightPt !== own.heightPt) return null
-  }
-  return own
+  return sizeOf(page)
+}
+
+/**
+ * The page size pair to keep after loading another window of the same page. It survives only
+ * when both windows carry the same complete, usable pair. Anything else (missing, partial,
+ * unusable or disagreeing) clears both, which disables placement and leaves ordinary image
+ * edits alone.
+ */
+export function continuedPageSize(prior: PageSized, next: PageSized):
+  { pageWidthPt: number; pageHeightPt: number } | { pageWidthPt: undefined; pageHeightPt: undefined } {
+  const before = sizeOf(prior), after = sizeOf(next)
+  if (!before || !after || before.widthPt !== after.widthPt || before.heightPt !== after.heightPt)
+    return { pageWidthPt: undefined, pageHeightPt: undefined }
+  return { pageWidthPt: before.widthPt, pageHeightPt: before.heightPt }
 }
 
 /**

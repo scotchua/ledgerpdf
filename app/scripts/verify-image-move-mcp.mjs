@@ -21,6 +21,10 @@ const PAGE_PT = 400
 // Signed displayed-page displacement: negative right (moves left), positive down.
 const DX = -20
 const DY = 100
+// The left page-one placement spans x 40..130 and displayed y 80..150 points (center 85, 115).
+const SELECTED_RECT = [40 / PAGE_PT, 80 / PAGE_PT, 130 / PAGE_PT, 150 / PAGE_PT]
+// Desired displayed center (65, 215) points, expressed as a normalized center.
+const DESIRED_CENTER = [65 / PAGE_PT, 215 / PAGE_PT]
 const root = mkdtempSync(path.join(os.tmpdir(), 'wpt-image-move-'))
 const deniedRoot = mkdtempSync(path.join(os.tmpdir(), 'wpt-image-move-denied-'))
 const access = isolatedAgentAccess(path.join(root, 'agent-profile'), [root])
@@ -34,6 +38,7 @@ const delayedEngine = path.join(root, 'delayed-image-engine.py')
 const gateEnabled = path.join(root, 'gate-enabled')
 const gateReady = path.join(root, 'gate-ready')
 const gateGo = path.join(root, 'gate-go')
+const targetsMode = path.join(root, 'targets-mode')
 
 function sha(file) { return createHash('sha256').update(readFileSync(file)).digest('hex') }
 function python(script, args = []) {
@@ -83,6 +88,21 @@ function closeRect(actual, expected, label) {
   actual.forEach((value, i) => assert(Math.abs(value - expected[i]) <= 1e-4,
     `${label}: ${JSON.stringify(actual)} != ${JSON.stringify(expected)}`))
 }
+// Every real listing of the square fixture carries the exact crop size in points.
+function assertPagePoints(listing, label) {
+  assert.equal(listing.pageWidthPt, PAGE_PT, `${label}: pageWidthPt`)
+  assert.equal(listing.pageHeightPt, PAGE_PT, `${label}: pageHeightPt`)
+}
+// Client-side conversion the image_copy_targets description documents.
+function round2(value) { return Math.round(value * 100) / 100 }
+function centerOffsets(listing, rect, center) {
+  assert(Number.isFinite(listing.pageWidthPt) && listing.pageWidthPt > 0, 'pageWidthPt unavailable')
+  assert(Number.isFinite(listing.pageHeightPt) && listing.pageHeightPt > 0, 'pageHeightPt unavailable')
+  return {
+    dxPt: round2((center[0] - (rect[0] + rect[2]) / 2) * listing.pageWidthPt),
+    dyPt: round2((center[1] - (rect[1] + rect[3]) / 2) * listing.pageHeightPt)
+  }
+}
 let client
 try {
   fixture()
@@ -100,7 +120,27 @@ if command.get('cmd') == 'image_copy_apply' and pathlib.Path(${JSON.stringify(ga
         time.sleep(.02)
 reply=subprocess.run([${JSON.stringify(PY)}, *sys.argv[1:]], input=json.dumps(command),
     text=True, capture_output=True)
-sys.stdout.write(reply.stdout); sys.stderr.write(reply.stderr); sys.exit(reply.returncode)
+out=reply.stdout
+mode_file=pathlib.Path(${JSON.stringify(targetsMode)})
+if command.get('cmd') == 'image_copy_targets' and mode_file.exists() and reply.returncode == 0:
+    # Synthetic engine replies: an older engine without the pair, or malformed pairs.
+    mode=mode_file.read_text()
+    data=json.loads(out)
+    result=data['result']
+    if mode == 'omit':
+        result.pop('pageWidthPt', None); result.pop('pageHeightPt', None)
+    elif mode == 'width-only': result.pop('pageHeightPt', None)
+    elif mode == 'height-only': result.pop('pageWidthPt', None)
+    elif mode == 'zero': result['pageWidthPt']=0
+    elif mode == 'negative': result['pageHeightPt']=-400
+    elif mode == 'string': result['pageWidthPt']='400'
+    elif mode == 'null': result['pageHeightPt']=None
+    elif mode == 'infinite': result['pageWidthPt']='__WPT_INFINITE__'
+    elif mode == 'extra':
+        result['pngBase64']='AAAA'; result['pageImage']='AAAA'; result['targets'][0]['provenance']='private'
+    else: raise ValueError('unknown targets mode')
+    out=json.dumps(data).replace('"__WPT_INFINITE__"', '1e400') + '\\n'
+sys.stdout.write(out); sys.stderr.write(reply.stderr); sys.exit(reply.returncode)
 `)
     chmodSync(delayedEngine, 0o700)
   }
@@ -142,10 +182,60 @@ sys.stdout.write(reply.stdout); sys.stderr.write(reply.stderr); sys.exit(reply.r
     expectedSha256: sourceSha, targetOffset: first.nextOffset, targetLimit: 1 })
   const pageTwo = await success('image_copy_targets', { path: source, pageNumber: 2 })
   assert.equal(pageTwo.targetCount, 1)
+  const pageOne = await success('image_copy_targets', { path: source, pageNumber: 1 })
+  assert.equal(pageOne.targetCount, first.targetCount)
+  assert.deepEqual(pageOne.targets.slice(0, 2), [...first.targets, ...secondWindow.targets])
+  // The crop size pair is preserved on full listings, paginated windows and every page.
+  for (const [label, listing] of [['first window', first], ['second window', secondWindow],
+    ['page two', pageTwo], ['page one', pageOne]]) {
+    assertPagePoints(listing, label)
+    for (const item of listing.targets) {
+      assert.deepEqual(Object.keys(item).sort(), ['height', 'id', 'rect', 'width'], `${label} target fields`)
+      assert(Number.isInteger(item.width) && Number.isInteger(item.height), `${label} intrinsic size`)
+    }
+  }
   // Pick the left placement so the destination (left and down) stays blank and on the page.
   const [selected, control] = [first.targets[0], secondWindow.targets[0]]
     .sort((a, b) => a.rect[0] - b.rect[0])
   assert.notEqual(selected.id, control.id)
+  closeRect(selected.rect, SELECTED_RECT, 'selected rect')
+  assert.equal(selected.width, 48, 'selected intrinsic width')
+  assert.equal(selected.height, 36, 'selected intrinsic height')
+  // Convert the desired normalized center into exact point offsets with the listed pair.
+  const converted = centerOffsets(first, selected.rect, DESIRED_CENTER)
+  assert.deepEqual(converted, { dxPt: DX, dyPt: DY }, 'center conversion did not yield exact point offsets')
+
+  if (process.platform !== 'win32') {
+    try {
+      // Older engine or unsupported geometry: both omitted is accepted, nothing else changes.
+      writeFileSync(targetsMode, 'omit')
+      const older = await success('image_copy_targets', { path: source, pageNumber: 1 })
+      assert(!('pageWidthPt' in older) && !('pageHeightPt' in older), 'missing pair was invented')
+      assert.deepEqual(older.targets, pageOne.targets, 'missing pair changed targets')
+      assert.equal(older.sha256, sourceSha)
+      assert.throws(() => centerOffsets(older, selected.rect, DESIRED_CENTER), /unavailable/)
+      const olderWindow = await success('image_copy_targets', { path: source, pageNumber: 1,
+        expectedSha256: sourceSha, targetOffset: first.nextOffset, targetLimit: 1 })
+      assert(!('pageWidthPt' in olderWindow) && !('pageHeightPt' in olderWindow))
+      assert.deepEqual(olderWindow.targets, secondWindow.targets)
+      // Unknown fields stay stripped and the pair survives alongside them.
+      writeFileSync(targetsMode, 'extra')
+      const stripped = await success('image_copy_targets', { path: source, pageNumber: 1 })
+      assertPagePoints(stripped, 'stripped listing')
+      assert.deepEqual(stripped.targets, pageOne.targets, 'unknown target fields crossed MCP')
+      for (const mode of ['width-only', 'height-only', 'zero', 'negative', 'string', 'null', 'infinite']) {
+        writeFileSync(targetsMode, mode)
+        await refused('image_copy_targets', { path: source, pageNumber: 1 }, `${mode} page size`,
+          /pageWidthPt|pageHeightPt/)
+        await refused('image_copy_targets', { path: source, pageNumber: 1, expectedSha256: sourceSha,
+          targetOffset: first.nextOffset, targetLimit: 1 }, `${mode} page size in a window`,
+          /pageWidthPt|pageHeightPt/)
+      }
+    } finally {
+      rmSync(targetsMode, { force: true })
+    }
+    assertPagePoints(await success('image_copy_targets', { path: source, pageNumber: 1 }), 'restored engine')
+  }
   const expectedMoved = [selected.rect[0] + DX / PAGE_PT, selected.rect[1] + DY / PAGE_PT,
     selected.rect[2] + DX / PAGE_PT, selected.rect[3] + DY / PAGE_PT]
   const originalSelected = rendered(source, 0, selected.rect)
@@ -156,7 +246,7 @@ sys.stdout.write(reply.stdout); sys.stderr.write(reply.stderr); sys.exit(reply.r
   assert(originalDestination.blank, 'fixture destination is not blank')
 
   const choice = { path: source, pageNumber: 1, targetId: selected.id,
-    expectedSha256: sourceSha, dxPt: DX, dyPt: DY }
+    expectedSha256: sourceSha, ...converted }
 
   // Denied and invalid preview requests.
   await refused('image_move_preview', { ...choice, path: path.join(deniedRoot, 'outside.pdf') }, 'unapproved PDF')
@@ -186,6 +276,13 @@ sys.stdout.write(reply.stdout); sys.stderr.write(reply.stderr); sys.exit(reply.r
   assert.equal(preview.dyPt, DY)
   assert.deepEqual(preview.rect, selected.rect)
   closeRect(preview.movedRect, expectedMoved, 'movedRect')
+  // The converted offsets land the target center on the desired normalized center, size unchanged.
+  const movedCenter = [(preview.movedRect[0] + preview.movedRect[2]) / 2,
+    (preview.movedRect[1] + preview.movedRect[3]) / 2]
+  movedCenter.forEach((value, i) => assert(Math.abs(value - DESIRED_CENTER[i]) <= 1e-4,
+    `moved center ${JSON.stringify(movedCenter)} != desired ${JSON.stringify(DESIRED_CENTER)}`))
+  assert(Math.abs((preview.movedRect[2] - preview.movedRect[0]) * first.pageWidthPt - 90) <= 0.01, 'moved width in points')
+  assert(Math.abs((preview.movedRect[3] - preview.movedRect[1]) * first.pageHeightPt - 70) <= 0.01, 'moved height in points')
   assert.equal(preview.before, 'page image')
   assert.equal(preview.after, 'moved image')
   assert(Number.isInteger(preview.affectedLinks) && preview.affectedLinks >= 0)
@@ -269,6 +366,7 @@ sys.stdout.write(reply.stdout); sys.stderr.write(reply.stderr); sys.exit(reply.r
   const edited = await success('image_copy_targets', { path: output, pageNumber: 1 })
   assert.equal(edited.parentSha256, sourceSha)
   assert.equal(edited.targetCount, first.targetCount)
+  assertPagePoints(edited, 'edited copy')
   assert(edited.targets.some((target) => target.width === selected.width && target.height === selected.height &&
     target.rect.every((value, i) => Math.abs(value - preview.movedRect[i]) <= 1e-4)), 'moved target not listed')
   const restoreResult = await success('edit_copy_restore', { path: output, expectedSha256: sha(output),
@@ -279,6 +377,7 @@ sys.stdout.write(reply.stdout); sys.stderr.write(reply.stderr); sys.exit(reply.r
   const staleSource = path.join(root, 'stale-source.pdf')
   copyFileSync(source, staleSource)
   const staleTargets = await success('image_copy_targets', { path: staleSource, pageNumber: 1 })
+  assertPagePoints(staleTargets, 'copied source')
   const staleSelected = [...staleTargets.targets].sort((a, b) => a.rect[0] - b.rect[0])[0]
   const staleChoice = { ...choice, path: staleSource, expectedSha256: staleTargets.sha256,
     targetId: staleSelected.id }
@@ -330,7 +429,9 @@ sys.stdout.write(reply.stdout); sys.stderr.write(reply.stderr); sys.exit(reply.r
   }
   assert(readFileSync(source).equals(sourceBytes), 'source PDF changed')
   assert.equal((await call('binder_status', {})).text, statusBefore, 'image-move changed binder state')
-  console.log('PASS image-move MCP: single occurrence moved left and down, pixels intact, shared resource isolation, ' +
+  console.log('PASS image-move MCP: exact page points on all listings, normalized center converted to a point move, ' +
+    'missing pair accepted, partial and malformed pairs refused, ' +
+    'single occurrence moved left and down, pixels intact, shared resource isolation, ' +
     'mixed and invalid fields refused, stale and wrong previews refused, permissions, collision, live, restore, unchanged binder')
 } finally {
   await client?.close()

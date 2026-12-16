@@ -176,6 +176,128 @@ def check_move(page, binder, source, moved, touch=False):
     print(f'PASS image move {"touch" if touch else "desktop keyboard"} with fresh preview', flush=True)
 
 
+# Fixture page is 500 by 400 pt; the middle use's center is 250,125 pt from top-left.
+PAGE_PT, MIDDLE_CENTER = (500, 400), (250, 125)
+
+
+def place_toggle(panel):
+    name = 'Place on page'
+    return panel.get_by_role('button', name=name, exact=True) \
+        .or_(panel.get_by_role('checkbox', name=name, exact=True)) \
+        .or_(panel.get_by_role('switch', name=name, exact=True))
+
+
+def armed(toggle):
+    return toggle.evaluate('''el => el.getAttribute('aria-pressed') === 'true' ||
+        el.getAttribute('aria-checked') === 'true' || el.checked === true''')
+
+
+def arm(toggle):
+    if not armed(toggle):
+        toggle.click()
+    assert armed(toggle), 'Place on page did not arm'
+
+
+def stable_box(page, locator):
+    last = None
+    for _ in range(60):
+        box = locator.bounding_box()
+        if box and last and all(abs(box[k] - last[k]) < .01 for k in ('x', 'y', 'width', 'height')):
+            return box
+        last = box
+        page.evaluate('() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))')
+    raise AssertionError(f'page image did not settle after scrolling: {last}')
+
+
+def place_on_page(page, panel, move_x, move_y, fx, fy):
+    """Click the rendered page image at fraction fx, fy; return the expected offsets."""
+    img = panel.locator('.edit-copy-page img')
+    assert img.count() == 1, 'expected one rendered page image'
+    img.evaluate("el => el.scrollIntoView({block: 'center', inline: 'center'})")
+    box = stable_box(page, img)
+    assert box['width'] > 100 and box['height'] > 80, box
+    x, y = box['x'] + fx * box['width'], box['y'] + fy * box['height']
+    hit = page.evaluate('''([x, y]) => {
+        const hit = document.elementFromPoint(x, y);
+        return !!hit && !!hit.closest('.edit-copy-workspace .edit-copy-page');
+    }''', [x, y])
+    assert hit, f'placement point {x:.1f},{y:.1f} is off screen or covered'
+    before = (move_x.input_value(), move_y.input_value())
+    page.mouse.click(x, y)
+    for _ in range(150):
+        if (move_x.input_value(), move_y.input_value()) != before:
+            break
+        page.wait_for_timeout(20)
+    else:
+        raise AssertionError(f'placement click did not update offsets from {before}')
+    want = ((x - box['x']) / box['width'] * PAGE_PT[0] - MIDDLE_CENTER[0],
+            (y - box['y']) / box['height'] * PAGE_PT[1] - MIDDLE_CENTER[1])
+    # One CSS pixel of click roundoff, in points, plus the two-decimal field.
+    tolerance = (PAGE_PT[0] / box['width'] + .01, PAGE_PT[1] / box['height'] + .01)
+    got = (float(move_x.input_value()), float(move_y.input_value()))
+    assert all(abs(g - w) <= t for g, w, t in zip(got, want, tolerance)), \
+        f'offsets {got} not relative to original center; expected {want} +/- {tolerance}'
+    return got
+
+
+def check_place(page, binder, source, placed):
+    binder_hash, source_hash = digest(binder), digest(source)
+    panel = workspace(page)
+    uses = panel.locator('.edit-copy-image-target-list button')
+    pressed = panel.locator('.edit-copy-image-target-list button[aria-pressed="true"]')
+    uses.nth(1).focus()
+    page.keyboard.press('Enter')
+    middle = uses.nth(1).get_attribute('data-target-id')
+    assert middle and pressed.count() == 1 and pressed.get_attribute('data-target-id') == middle
+
+    def kept_selection():
+        assert pressed.count() == 1 and pressed.get_attribute('data-target-id') == middle, \
+            'placement changed the selected image use'
+
+    panel.get_by_role('button', name='Move image', exact=True).click()
+    move_x, move_y = panel.locator('#edit-copy-move-x'), panel.locator('#edit-copy-move-y')
+    preview = panel.get_by_role('button', name='Preview image move')
+    save = panel.get_by_role('button', name='Save moved image as a new PDF…')
+    toggle = place_toggle(panel)
+    stale = lambda: not save.count() or save.is_disabled()
+
+    # First point: preview it, so the next point must invalidate that preview.
+    arm(toggle)
+    first = place_on_page(page, panel, move_x, move_y, .50, .62)
+    kept_selection()
+    assert stale(), 'placement offered save before preview'
+    preview.click()
+    save.wait_for(timeout=30000)
+    assert not placed.exists(), 'preview published a copy'
+
+    arm(toggle)
+    second = place_on_page(page, panel, move_x, move_y, .52, .56)
+    assert second != first
+    kept_selection()
+    assert stale(), 'new placement point kept the previous preview'
+    assert not placed.exists(), 'stale placement preview published a copy'
+
+    # Escape while armed cancels only placement mode.
+    arm(toggle)
+    page.keyboard.press('Escape')
+    assert not armed(toggle), 'Escape did not cancel placement'
+    assert panel.is_visible() and page.locator('.app').evaluate('node => node.inert'), \
+        'Escape during placement closed Edit a copy'
+    assert move_x.is_visible() and (float(move_x.input_value()), float(move_y.input_value())) == second
+    kept_selection()
+    assert stale() and not placed.exists()
+
+    preview.click()
+    save.wait_for(timeout=30000)
+    assert not placed.exists(), 'placement published before Save'
+    save.click(timeout=30000)
+    panel.get_by_role('button', name='Continue editing this copy').wait_for(timeout=30000)
+    assert placed.is_file() and digest(placed) != source_hash
+    assert digest(source) == source_hash and digest(binder) == binder_hash
+    moved_pixels(source, placed)
+    print('PASS image move desktop Place on page with fresh preview and Escape', flush=True)
+
+
 def check_run(page, binder, source, png, edited, touch=False):
     binder_hash, source_hash = digest(binder), digest(source)
     if touch:
@@ -362,6 +484,10 @@ def main():
                 'WPT_DEV_EDIT_COPY_SOURCE': str(source), 'WPT_DEV_IMAGE_COPY_SAVE': str(root / name)
             }) as page:
                 check_move(page, binder, source, root / name, touch)
+        with hidden_electron(APP, binder, root / 'profile-placed-desktop', {
+            'WPT_DEV_EDIT_COPY_SOURCE': str(source), 'WPT_DEV_IMAGE_COPY_SAVE': str(root / 'placed-desktop.pdf')
+        }) as page:
+            check_place(page, binder, source, root / 'placed-desktop.pdf')
         with hidden_electron(APP, binder, root / 'profile-move-restore', {
             'WPT_DEV_EDIT_COPY_SOURCE': str(root / 'moved-desktop.pdf'),
             'WPT_DEV_EDIT_COPY_ORIGINAL': str(source),

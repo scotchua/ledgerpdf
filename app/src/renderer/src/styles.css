@@ -5324,6 +5324,7 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   box-shadow: 0 0 0 1px #fff, inset 0 0 0 1px #fff;
 }
 .edit-copy-image-move .edit-copy-place-toggle {
+  scroll-margin-block: 8px;
   justify-self: start; max-width: 100%; min-height: 36px; margin-top: 8px;
   white-space: normal; overflow-wrap: anywhere; text-align: left;
 }

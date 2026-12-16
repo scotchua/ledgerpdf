@@ -258,12 +258,13 @@ def image_copy_targets(command: dict) -> dict:
         raise ValueError("Target page window is out of range.")
     doc, page, found = _targets(data, digest, index)
     try:
-        size = _visible_page_size(data, index, page) if found[offset:offset + limit] else {}
         # Copies, so the identity and geometry used by preview and apply stay untouched.
-        visible = [{**item, **size} for item, *_ in found[offset:offset + limit]]
+        visible = [dict(item) for item, *_ in found[offset:offset + limit]]
         result = {"sha256": digest, "pageCount": count, "pageIndex": index,
                   "targets": visible, "targetCount": len(found),
                   "capped": offset + limit < len(found)}
+        # The size describes the page, not any one use: once per window, empty or not.
+        result.update(_visible_page_size(data, index, page))
         if result["capped"]:
             result["nextOffset"] = offset + len(visible)
         if command.get("includePageImage") is True:

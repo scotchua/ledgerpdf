@@ -6,7 +6,7 @@ import type { EditCopyEdit, EditCopyPreview, EditCopyTargets, ImageCopyEdit, Ima
   ImageCopyPreview, ImageCopyReplaceEdit, ImageCopyReplacement, ImageCopyTargets } from '../../../shared/edit-copy'
 import { chooseOriginalOutcome, type BinderPageOriginal, type ReboundPageChoice } from '../edit-copy-original'
 import { targetAtPoint } from '../edit-copy-hit'
-import { displayedPageMatches, placedRect, placementMove, placementPageSize } from '../edit-copy-place'
+import { continuedPageSize, displayedPageMatches, placedRect, placementMove, placementPageSize } from '../edit-copy-place'
 
 type Source = { sourceId: string; name: string }
 /** The verified original behind the current source, when it came from a binder page. */
@@ -166,6 +166,8 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
   const resumeFocus = useRef<string | null>(null)
   /** A fresh object per run choice, so choosing the same run again still refocuses. */
   const [replacementFocus, setReplacementFocus] = useState<{ start?: number; end?: number } | null>(null)
+  /** A fresh object per Escape from placing, so focus returns to Place on page every time. */
+  const [placeFocus, setPlaceFocus] = useState<object | null>(null)
 
   const selected =mode === 'text' ? targets?.targets.find((item) => item.id === targetId) ?? null : null
   const selectedImage = mode === 'image' ? imageTargets?.targets.find((item) => item.id === imageTargetId) ?? null : null
@@ -177,7 +179,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
   const moving = imageAction === 'move'
   // Direct placement needs the engine's visible page size in points; raster pixels are never points.
   const placementSize = moving && selectedImage && validImageTargets
-    ? placementPageSize(selectedImage, validImageTargets.targets) : null
+    ? placementPageSize(selectedImage, validImageTargets) : null
   const canPlace = placementSize !== null && Boolean(validImageTargets?.pageImage)
   placingRef.current = placing
 
@@ -225,6 +227,15 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     if (start !== undefined && end !== undefined && end <= input.value.length) input.setSelectionRange(start, end)
     input.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' })
   }, [replacementFocus])
+  // After Escape cancels placing, return focus to Place on page in the same commit and bring it into
+  // view inside the workspace's scroll area, so a short window never leaves the focused button hidden.
+  useLayoutEffect(() => {
+    if (!placeFocus) return
+    const button = placeButton.current
+    if (!button || button.disabled || !button.isConnected) return
+    button.focus({ preventScroll: true, focusVisible: true } as FocusOptions)
+    button.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' })
+  }, [placeFocus])
   useEffect(() => { if (saved) doneButton.current?.focus() }, [saved])
   useEffect(() => { if (restoreConfirm) restoreButton.current?.focus() }, [restoreConfirm])
   useEffect(() => {
@@ -293,6 +304,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     setError('')
     setNearbyIds([])
     // Any change returns to ordinary page targeting.
+    placingRef.current = false
     setPlacing(false)
     setPlaceNote('')
   }
@@ -486,21 +498,27 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
 
   /** Escape while placing: stop placing only. Distances, selection and the workspace stay. */
   const cancelPlacing = (): void => {
+    placingRef.current = false
     setPlacing(false)
-    setPlaceNote('Placing on the page was cancelled. The distances below are unchanged.')
-    requestAnimationFrame(() => placeButton.current?.focus({ preventScroll: true }))
+    setPlaceNote('Placing on the page was cancelled. The distances below are unchanged and can be previewed.')
+    setPlaceFocus({})
   }
   cancelPlacingRef.current = cancelPlacing
 
-  /** Arm or disarm one-shot placement. Arming discards any preview and keeps typed distances. */
+  /**
+   * Arm or disarm one-shot placement. Arming discards any preview and keeps typed distances,
+   * which cannot be previewed until placing ends.
+   */
   const togglePlacing = (): void => {
     if (placing) {
+      placingRef.current = false
       setPlacing(false)
       setPlaceNote('')
       return
     }
     if (working || previewing || !canPlace) return
     invalidate()
+    placingRef.current = true
     setPlacing(true)
     requestAnimationFrame(() => pageArea.current?.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'auto' }))
   }
@@ -508,6 +526,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
   // A page whose size stops being trustworthy (for example after loading more uses) cannot be placed on.
   useEffect(() => {
     if (placing && !canPlace) {
+      placingRef.current = false
       setPlacing(false)
       setPlaceNote('Placing on the page is unavailable because this page’s size could not be confirmed. Enter distances instead.')
     }
@@ -621,7 +640,10 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
         throw new Error('No more targets could be loaded on this page.')
       if (mode === 'text') setTargets({ ...(next as EditCopyTargets), targets: [...(prior as EditCopyTargets).targets, ...(added as Target[])],
         pageImage: prior.pageImage ?? next.pageImage })
-      else setImageTargets({ ...(next as ImageCopyTargets), targets: [...(prior as ImageCopyTargets).targets, ...(added as ImageTarget[])],
+      // The page size survives only when every window agrees; a changed or vanished pair disables placement.
+      else setImageTargets({ ...(next as ImageCopyTargets),
+        ...continuedPageSize(prior as ImageCopyTargets, next as ImageCopyTargets),
+        targets: [...(prior as ImageCopyTargets).targets, ...(added as ImageTarget[])],
         pageImage: prior.pageImage ?? next.pageImage })
     } catch (reason) {
       if (run === generation.current) setError(errorText(reason))
@@ -703,7 +725,8 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
   }
 
   const makeImagePreview = async (): Promise<void> => {
-    if (!source || !imageEdit || working || previewing) return
+    // While Place on page is armed, a previously typed move is not previewed.
+    if (!source || !imageEdit || working || previewing || placing || placingRef.current) return
     const request = imageEdit
     const run = ++generation.current
     setPreviewing(true)
@@ -753,9 +776,20 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
   }
 
   const saveImage = async (): Promise<void> => {
-    if (!source || !imageEdit || !imagePreview || working || saveInFlight.current) return
-    saveInFlight.current = true
+    if (!source || !imageEdit || !imagePreview || working || saveInFlight.current ||
+        placing || placingRef.current) return
     const request = imageEdit
+    // Save only the exact edit that was previewed; anything else is stale.
+    if (imagePreview.targetId !== request.targetId || imagePreview.pageIndex !== request.pageIndex ||
+        imagePreview.sha256 !== request.expectedSha256 ||
+        (request.operation === 'move'
+          ? imagePreview.operation !== 'move' || imagePreview.dxPt !== request.dxPt || imagePreview.dyPt !== request.dyPt
+          : imagePreview.operation !== undefined || imagePreview.replacementSha256 !== request.expectedReplacementSha256)) {
+      invalidate()
+      setError('The image preview no longer matches this edit. Preview it again.')
+      return
+    }
+    saveInFlight.current = true
     const run = ++generation.current
     setSaving(true)
     setError('')
@@ -1052,7 +1086,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
                         onClick={togglePlacing}>Place on page</button>
                       <p id="edit-copy-place-note" className="edit-copy-place-note">
                         {placing
-                          ? 'Click or tap the displayed PDF page where the center of the selected image use should go. Other images are not selected while placing. Escape cancels placing.'
+                          ? 'Click or tap the displayed PDF page where the center of the selected image use should go. Other images are not selected while placing, and the move cannot be previewed until placing ends. Escape cancels placing.'
                           : 'Turn on Place on page, then click or tap the displayed PDF page once. That centers the selected image use there and fills in both distances below. You still preview the move before anything is saved.'}
                       </p>
                     </> : <p className="edit-copy-place-note">Place on page is unavailable because this page’s size in points
@@ -1082,7 +1116,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
                   <div className="edit-copy-actions">
                     <button type="button" onClick={() => { invalidate(); setImageTargetId(null); setReplacementImage(null); resetImageAction() }}
                       disabled={working}>Back to image uses</button>
-                    <button type="button" onClick={() => void makeImagePreview()} disabled={!imageEdit || working || previewing}>
+                    <button type="button" onClick={() => void makeImagePreview()} disabled={!imageEdit || working || previewing || placing}>
                       {previewing ? 'Previewing…' : moving ? 'Preview image move' : 'Preview image replacement'}</button>
                   </div>
                 </div>}
