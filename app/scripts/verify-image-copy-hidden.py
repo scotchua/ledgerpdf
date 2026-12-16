@@ -342,6 +342,86 @@ def check_nudge_touch(page, panel, move_x, move_y, preview, save, moved):
     print('PASS image move nudge touch, 660x300 and stale preview', flush=True)
 
 
+# Visible page center is 250,200 pt and the middle use's center 250,125 pt: centering is 0 right, 75 down.
+CENTERS = {'Center horizontally': (0, None), 'Center vertically': (None, 75), 'Center on page': (0, 75)}
+
+
+def check_center(page, panel, move_x, move_y, preview, save, moved, touch=False):
+    group = panel.get_by_role('group', name='Align to visible page', exact=True)
+    c = {name: group.get_by_role('button', name=name, exact=True) for name in CENTERS}
+    assert group.count() == 1 and all(b.count() == 1 for b in c.values()), 'missing Align to visible page actions'
+    assert re.search(r'\b100(\.0+)?\s*(×|x|by)\s*50(\.0+)?\s*(pt|points)\b', panel.inner_text()), \
+        'selected image printed size in points is not visible'
+    xy, stale = lambda: (move_x.input_value(), move_y.input_value()), lambda: not save.count() or save.is_disabled()
+
+    def activate(name, start=None, key='Enter'):
+        if start:  # Without start, act on the current distances (no input event).
+            move_x.fill(start[0])
+            move_y.fill(start[1])
+        start = xy()
+        if touch:
+            tap(page, c[name])
+        else:
+            c[name].focus()
+            page.keyboard.press(key)
+        distances_changed(page, start)
+        for field, want, kept in zip((move_x, move_y), CENTERS[name], start):
+            if want is None:
+                assert field.input_value() == kept, f'{name} rewrote the untouched axis'
+            else:
+                tidy(field, want)
+        assert touch or focused(c[name]), f'{name} moved focus'
+
+    if touch:  # Every center action stays a reachable 44 px target without overflow at 660x300.
+        page.set_viewport_size({'width': 660, 'height': 300})
+    try:
+        assert group.evaluate('g => document.scrollingElement.scrollWidth - document.scrollingElement.clientWidth') <= 1, \
+            'center actions overflow horizontally'
+        activate('Center horizontally', ('-3', 'abc'))
+        activate('Center vertically', ('1.234', ''), 'Space')
+        activate('Center on page', ('-0.5', '9'))
+    finally:
+        if touch:
+            page.set_viewport_size({'width': 768, 'height': 1024})
+    move_x.fill('20')
+    move_y.fill('100')
+    preview.click()
+    save.wait_for(timeout=30000)
+    activate('Center vertically', ('20', '100'))
+    assert stale(), 'centering kept a stale move preview'
+    if not touch:  # A center racing an in-flight preview never leaves a preview of other distances.
+        move_y.fill('100')
+        preview.evaluate('(p, n) => { p.click(); n.click() }', c['Center on page'].element_handle())
+        page.wait_for_function('''() => ![...document.querySelectorAll('.edit-copy-workspace button')]
+            .some(b => b.textContent.trim() === 'Previewing…')''', timeout=30000)
+        if save.count() and save.is_enabled():
+            assert xy() == ('20', '100'), f'center during preview left a stale preview at {xy()}'
+        else:
+            tidy(move_x, 0)
+            tidy(move_y, 75)
+        toggle = place_toggle(panel)
+        arm(toggle)
+        held = xy()
+        for button in c.values():  # Disabled or hidden is fine; a direct activation must not center.
+            if button.count():
+                button.evaluate('el => el.click()')
+        assert xy() == held, 'center acted while placing'
+        page.keyboard.press('Escape')
+        assert not armed(toggle) and panel.is_visible(), 'Escape did not cancel only placement'
+        arm(toggle)
+        place_on_page(page, panel, move_x, move_y, .50, .62)
+        status = panel.locator('.edit-copy-place-status').filter(has_text='Centered')
+        assert status.count() == 1, 'placement summary missing'
+        before = status.inner_text()
+        activate('Center on page')
+        after = status.inner_text()
+        assert before != after and 'where you clicked' not in after
+        assert 'on the visible page' in after and '75 points down' in after, after
+        assert xy() == ('0', '75'), 'centering did not replace the earlier placement'
+    assert not moved.exists(), 'centering wrote a copy'
+    print(f'PASS image move center on visible page {"touch" if touch else "keyboard"}', flush=True)
+
+
 def check_move(page, binder, source, moved, touch=False):
     binder_hash, source_hash = digest(binder), digest(source)
     if touch:
@@ -361,6 +441,7 @@ def check_move(page, binder, source, moved, touch=False):
     preview = panel.get_by_role('button', name='Preview image move')
     save = panel.get_by_role('button', name='Save moved image as a new PDF…')
     (check_nudge_touch if touch else check_nudge_keyboard)(page, panel, move_x, move_y, preview, save, moved)
+    check_center(page, panel, move_x, move_y, preview, save, moved, touch)
     move_x.fill('20')
     move_y.fill('100')
     preview.click()

@@ -8,8 +8,8 @@ import type { EditCopyEdit, EditCopyPreview, EditCopyTargets, ImageCopyEdit, Ima
 import { chooseOriginalOutcome, type BinderPageOriginal, type ReboundPageChoice } from '../edit-copy-original'
 import { targetAtPoint } from '../edit-copy-hit'
 import { findTextMatches, matchIndex, stepMatch, textSearchSummary } from '../edit-copy-search'
-import { continuedPageSize, displayedPageMatches, placedRect, placementMove, placementPageSize,
-  type PageSizePt } from '../edit-copy-place'
+import { centeringMove, continuedPageSize, displayedPageMatches, placedRect, placementMove, placementPageSize,
+  type CenterAxis, type PageSizePt } from '../edit-copy-place'
 
 type Source = { sourceId: string; name: string }
 /** The verified original behind the current source, when it came from a binder page. */
@@ -410,6 +410,8 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
   // Direct placement needs that page size.
   const placementSize = moving ? pageSize : null
   const canPlace = placementSize !== null && Boolean(validImageTargets?.pageImage)
+  // Centering uses only that confirmed size, never the displayed raster.
+  const canCenter = placementSize !== null
   placingRef.current = placing
 
   useEffect(() => {
@@ -850,6 +852,50 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     nudgeMove(step[0], step[1], event.shiftKey)
   }
 
+  /**
+   * Align to visible page: set the distance(s) that put the selected use's center at the page's
+   * center, measured from its original position. An axis action writes only its own field and keeps
+   * the other field's text exactly as typed, even when invalid. Only an actual change invalidates
+   * (dropping any preview, including one in flight, and any stale placement summary). A problem
+   * leaves both fields alone. Focus stays on the button.
+   */
+  const centerOnPage = (axis: CenterAxis): void => {
+    if (!moving || !selectedImage || !validImageTargets || working || saveInFlight.current ||
+        placing || placingRef.current) return
+    const size = placementSize
+    if (!size) {
+      setPlaceNote('Centering is unavailable because this page’s size in points could not be confirmed. The distances below are unchanged.')
+      return
+    }
+    const result = centeringMove(selectedImage.rect, size, axis)
+    if ('problem' in result) {
+      setPlaceNote(`${result.problem} The distances below are unchanged.`)
+      return
+    }
+    const how = axis === 'x' ? 'horizontally' : axis === 'y' ? 'vertically' : 'on the visible page'
+    const changeX = result.dxPt !== undefined && parseImageMoveDistance(moveX) !== result.dxPt
+    const changeY = result.dyPt !== undefined && parseImageMoveDistance(moveY) !== result.dyPt
+    if (!changeX && !changeY) {
+      setPlaceNote(`The distances below already center the image ${how}. Nothing changed.`)
+      return
+    }
+    invalidate()
+    if (changeX) setMoveX(String(result.dxPt))
+    if (changeY) setMoveY(String(result.dyPt))
+    const axisText = (value: number, ahead: string, back: string): string =>
+      value === 0 ? '0 points' : `${points(value)} ${value > 0 ? ahead : back}`
+    const set = [
+      result.dxPt !== undefined ? `horizontal ${axisText(result.dxPt, 'right', 'left')}` : '',
+      result.dyPt !== undefined ? `vertical ${axisText(result.dyPt, 'down', 'up')}` : ''
+    ].filter(Boolean).join(', ')
+    const kept = axis === 'x' ? ' Vertical distance unchanged.' : axis === 'y' ? ' Horizontal distance unchanged.' : ''
+    const nextX = result.dxPt ?? parseImageMoveDistance(moveX)
+    const nextY = result.dyPt ?? parseImageMoveDistance(moveY)
+    setPlaceNote(`Centered ${how}: ${set}.${kept} ` + (nextX === 0 && nextY === 0
+      ? 'The image is already there, so there is no move to preview.'
+      : 'Nothing is saved. Preview the move before saving.'))
+  }
+
   /** Escape while placing: stop placing only. Distances, selection and the workspace stay. */
   const cancelPlacing = (): void => {
     placingRef.current = false
@@ -1144,7 +1190,8 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
   const destination = moveEdit && selectedImage && placementSize && !imagePreview
     ? placedRect(selectedImage.rect, placementSize, moveEdit.dxPt, moveEdit.dyPt) : null
   const resizeDestination = resizeEdit && !imagePreview ? scaledRect : null
-  const currentSizePt = resizing && selectedImage ? sizeInPoints(selectedImage.rect, pageSize) : null
+  // Printed size on the page (rect × confirmed page size), never the image's pixel resolution.
+  const selectedSizePt = selectedImage ? sizeInPoints(selectedImage.rect, pageSize) : null
   const proposedSizePt = resizeEdit && scaledRect ? sizeInPoints(scaledRect, pageSize) : null
 
   const choosePng = (): Promise<void> => pick(replacementButton.current, async () => {
@@ -1603,6 +1650,9 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
                 </button>}
                 {selectedImage && <div className="edit-copy-editor">
                   <p>Selected image use {(validImageTargets.targets.findIndex((item) => item.id === selectedImage.id)) + 1} · {position(selectedImage.rect)}</p>
+                  <p className="edit-copy-image-size">Size on page: {selectedSizePt
+                    ? <strong>{selectedSizePt}</strong> : 'unavailable (page size not confirmed)'}
+                    {' '}· Pixels: {selectedImage.width} × {selectedImage.height}</p>
                   {/* Switching action cancels any preview in flight, so both stay reachable while one loads. */}
                   <div className="edit-copy-actions" role="group" aria-label="Image edit">
                     <button type="button" aria-pressed={imageAction === 'replace'} disabled={working}
@@ -1630,11 +1680,9 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
                       <span aria-hidden="true">%</span>
                     </div>
                     <small id="edit-copy-scale-hint">Under 100 shrinks, over 100 enlarges. Up and Down arrows change it by 1, with Shift by 10.</small>
-                    <p className="edit-copy-scale-sizes">
-                      {currentSizePt ? <>Current size: <strong>{currentSizePt}</strong>.
-                        {proposedSizePt ? <> Proposed size: <strong>{proposedSizePt}</strong>.</> : null}</>
-                        : 'Sizes in points are unavailable because this page’s size could not be confirmed.'}
-                    </p>
+                    {proposedSizePt && <p className="edit-copy-scale-sizes">
+                      Proposed size on page: <strong>{proposedSizePt}</strong>{selectedSizePt ? ` (now ${selectedSizePt})` : ''}.
+                    </p>}
                     <p id="edit-copy-scale-status" className="edit-copy-scale-status" role="status" aria-live="polite">
                       {scaleProblem || (resizeEdit ? `Resizes the image to ${resizeEdit.scalePct} percent of its current size, centered, with proportions locked.` +
                         (resizeDestination && validImageTargets.pageImage ? ' The dashed outline on the page shows the proposed size.' : '')
@@ -1655,6 +1703,18 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
                       </p>
                     </> : <p className="edit-copy-place-note">Place on page is unavailable because this page’s size in points
                       could not be confirmed. Enter distances instead.</p>}
+                    <div className="edit-copy-align" role="group" aria-labelledby="edit-copy-align-label"
+                      aria-describedby="edit-copy-align-hint">
+                      <span id="edit-copy-align-label" className="edit-copy-align-label">Align to visible page</span>
+                      <div className="edit-copy-align-buttons">
+                        {([['x', 'Center horizontally'], ['y', 'Center vertically'], ['both', 'Center on page']] as const)
+                          .map(([axis, label]) => <button key={axis} type="button" disabled={!canCenter || working || placing}
+                            onClick={() => centerOnPage(axis)}>{label}</button>)}
+                      </div>
+                      <small id="edit-copy-align-hint">{canCenter
+                        ? 'Puts the image’s center at the page’s center by filling the distances below.'
+                        : 'Unavailable because this page’s size in points could not be confirmed.'}</small>
+                    </div>
                     {placeNote && <p className="edit-copy-place-status" role="status">{placeNote}</p>}
                     <label htmlFor="edit-copy-move-x">Horizontal (points)</label>
                     <input ref={moveXInput} id="edit-copy-move-x" type="text" inputMode="decimal" value={moveX}

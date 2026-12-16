@@ -1,5 +1,5 @@
 /** Pure direct placement math for an Edit a copy image move. No DOM, no React. */
-import { imageMoveProblem, isPageRect } from '../../shared/edit-copy'
+import { IMAGE_MOVE_MAX_PT, imageMoveProblem, isPageRect } from '../../shared/edit-copy'
 
 type Rect = [number, number, number, number]
 
@@ -91,4 +91,32 @@ export function placementMove(rect: Rect, size: PageSizePt, x: number, y: number
   if (!placedRect(rect, size, dxPt, dyPt))
     return { problem: 'Centering the image there would put part of it off the visible page. Choose a spot farther from the edge.' }
   return { dxPt, dyPt }
+}
+
+/** Which axes an "Align to visible page" action centers. */
+export type CenterAxis = 'x' | 'y' | 'both'
+
+/**
+ * The distance(s) from the original position that put the center of `rect` at the center of the
+ * visible page, for the requested axes only. Distances are page points, positive right and down,
+ * rounded to hundredths exactly as direct placement rounds them. Zero is allowed (already centered
+ * on that axis) and never negative zero. A result beyond the move limit or off the visible page is
+ * reported, never clamped.
+ */
+export function centeringMove(rect: Rect, size: PageSizePt, axis: CenterAxis):
+  { dxPt?: number; dyPt?: number } | { problem: string } {
+  if (!isPageRect(rect)) return { problem: 'The selected image use could not be located on the page.' }
+  if (![size.widthPt, size.heightPt].every((value) => Number.isFinite(value) && value > 0 && value <= MAX_PAGE_SIDE_PT))
+    return { problem: 'This page’s size in points could not be confirmed.' }
+  const result: { dxPt?: number; dyPt?: number } = {}
+  if (axis !== 'y') result.dxPt = hundredths(size.widthPt / 2 - (rect[0] + rect[2]) / 2 * size.widthPt)
+  if (axis !== 'x') result.dyPt = hundredths(size.heightPt / 2 - (rect[1] + rect[3]) / 2 * size.heightPt)
+  for (const [value, ways] of [[result.dxPt, 'left or right'], [result.dyPt, 'up or down']] as const) {
+    if (value !== undefined && Math.abs(value) > IMAGE_MOVE_MAX_PT)
+      return { problem: `Centering needs ${Math.abs(value).toLocaleString(undefined, { maximumFractionDigits: 2 })} points ${ways}, ` +
+        `more than the ${IMAGE_MOVE_MAX_PT} point (20 inch) move limit.` }
+  }
+  if (!placedRect(rect, size, result.dxPt ?? 0, result.dyPt ?? 0))
+    return { problem: 'Centering would put part of the image off the visible page after rounding to hundredths of a point.' }
+  return result
 }

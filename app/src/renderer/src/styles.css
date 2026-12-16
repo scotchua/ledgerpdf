@@ -5338,6 +5338,16 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   border-color: var(--primary); box-shadow: inset 0 0 0 1px var(--primary); font-weight: 600;
 }
 .edit-copy-image-move .edit-copy-place-note, .edit-copy-image-move .edit-copy-place-status { margin: 4px 0 0; }
+/* Align to visible page: three wrapping buttons, 44px targets so they stay usable by touch and in a 660 by 300 window. */
+.edit-copy-image-move .edit-copy-align { display: grid; gap: 4px; min-width: 0; max-width: 100%; margin-top: 8px; }
+.edit-copy-image-move .edit-copy-align-label { font-weight: 600; overflow-wrap: anywhere; }
+.edit-copy-image-move .edit-copy-align-buttons { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; max-width: 100%; }
+.edit-copy-image-move .edit-copy-align-buttons button {
+  flex: 0 1 auto; min-width: 44px; min-height: 44px; max-width: 100%; margin: 0; padding: 0 10px;
+  white-space: normal; overflow-wrap: anywhere; scroll-margin-block: 8px; touch-action: manipulation;
+}
+.edit-copy-image-move .edit-copy-align-buttons button:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+.edit-copy-image-size { margin: 0; font-size: 12px; color: var(--text); overflow-wrap: anywhere; }
 /* Resize image: its own panel, mirroring the move panel's layout. The
    percentage field carries a visible % suffix; hints use --text for contrast. */
 .edit-copy-image-resize {
