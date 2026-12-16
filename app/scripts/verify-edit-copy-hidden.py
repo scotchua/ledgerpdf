@@ -1033,6 +1033,96 @@ def check_search_touch(page):
         cdp.detach()
 
 
+ZOOM_LEVELS = (100, 150, 200, 250, 300)
+
+
+def zoom_shown(workspace):
+    found = [int(n) for n in re.findall(r'(?<!\d)(\d{3})%', workspace.inner_text()) if int(n) in ZOOM_LEVELS]
+    return found[0] if len(found) == 1 else found
+
+
+def pan_viewport(workspace):
+    """Nearest sideways-scrollable ancestor of the page image inside the workspace, found by geometry."""
+    return workspace.locator('.edit-copy-page img').evaluate_handle('''img => { let n = img.parentElement
+      while (n && !n.matches('.edit-copy-workspace') && !(n.scrollWidth > n.clientWidth + 1
+             && /auto|scroll/.test(getComputedStyle(n).overflowX))) n = n.parentElement
+      return n && !n.matches('.edit-copy-workspace') ? n : null }''').as_element()
+
+
+def check_zoom(page):
+    """Desktop magnifier: bounded steps, native pan, exact hits after pan, edit state kept, page change resets."""
+    page.set_viewport_size({'width': 1280, 'height': 800})
+    workspace = open_workspace(page, '.edit-copy-trigger')
+    first, second = (choice['id'] for choice in duplicate_amounts(workspace))
+    zoom_in, zoom_out, fit = (workspace.get_by_role('button', name=n, exact=True)
+                              for n in ('Zoom in', 'Zoom out', 'Fit page width'))
+    image, no_spill = workspace.locator('.edit-copy-page img'), 'node => node.scrollWidth <= node.clientWidth + 2'
+    src, fit_width = image.get_attribute('src'), image.bounding_box()['width']
+    scale = lambda level: page.wait_for_function('''([w, s]) => Math.abs(document.querySelector(
+        '.edit-copy-workspace .edit-copy-page img').getBoundingClientRect().width - w * s) <= 2''',
+        arg=[fit_width, level / 100], timeout=5000) and zoom_shown(workspace) == level
+    assert zoom_shown(workspace) == 100 and zoom_out.is_disabled() and zoom_in.is_enabled()
+    assert pan_viewport(workspace) is None and workspace.evaluate(no_spill), 'fit view scrolls sideways'
+    zoom_in.click()
+    assert scale(150)
+    workspace.get_by_role('button', name='Next page').click()
+    workspace.locator('.edit-copy-target-list strong').filter(has_text='Second page').first.wait_for()
+    assert scale(100), 'page change kept the zoom'
+    workspace.get_by_role('button', name='Previous page').click()
+    duplicate_amounts(workspace)
+    for level in ZOOM_LEVELS[1:]:
+        zoom_in.click()
+        assert scale(level) and workspace.evaluate(no_spill), f'{level}% spilled into the workspace'
+        assert_overlay_aligned(workspace, first)
+    assert zoom_in.is_disabled() and image.count() == 1 and image.get_attribute('src') == src
+    for level in (250, 200):
+        zoom_out.click()
+        assert scale(level)
+    viewport = pan_viewport(workspace)
+    assert viewport, 'zoomed page has no scrollable viewport'
+    view = viewport.bounding_box()
+    scroll = lambda: viewport.evaluate('n => [n.scrollLeft, n.scrollTop]')
+    start = scroll()
+    page.mouse.move(view['x'] + view['width'] / 2, (max(view['y'], 0) + min(view['y'] + view['height'], 800)) / 2)
+    page.mouse.wheel(120, 160)
+    page.wait_for_function('([n, s]) => n.scrollLeft !== s[0] || n.scrollTop !== s[1]', arg=[viewport, start])
+    viewport.focus()
+    assert viewport.evaluate('n => n === document.activeElement'), 'zoomed viewport is not focusable'
+    start = scroll()
+    page.keyboard.press('ArrowRight')
+    page.wait_for_function('([n, x]) => n.scrollLeft > x', arg=[viewport, start[0]], timeout=5000)
+    box = printed_box(workspace, second)
+    box.scroll_into_view_if_needed()
+    rect, img, drawn = normalized_box(workspace, second), image.bounding_box(), box.bounding_box()
+    assert abs(drawn['width'] - (rect[2] - rect[0]) * img['width']) <= 2, 'outline did not scale with the page'
+    page.mouse.click(img['x'] + (rect[0] + rect[2]) / 2 * img['width'], img['y'] + (rect[1] + rect[3]) / 2 * img['height'])
+    wait_pressed(page, second)
+    assert workspace.locator(f'{ROWS}[data-target-id="{first}"]').get_attribute('aria-pressed') != 'true'
+    field = workspace.locator('#edit-copy-replacement')
+    page.wait_for_function("() => document.activeElement?.id === 'edit-copy-replacement'", timeout=5000)
+    start = scroll()
+    page.keyboard.press('ArrowLeft')
+    assert scroll() == start and focused(field), 'text input arrow key panned the page'
+    field.fill('8,125.00')
+    workspace.get_by_role('button', name='Preview edit').click()
+    preview = wait_preview(workspace)
+    zoom_in.click()
+    assert scale(250) and preview.is_visible() and field.input_value() == '8,125.00'
+    view, drawn = pan_viewport(workspace).bounding_box(), box.bounding_box()
+    assert view['x'] - 1 <= drawn['x'] and drawn['x'] + drawn['width'] <= view['x'] + view['width'] + 1 and \
+        view['y'] - 1 <= drawn['y'] and drawn['y'] + drawn['height'] <= view['y'] + view['height'] + 1, \
+        'zoom lost the selected target'
+    fit.click()
+    assert scale(100) and zoom_out.is_disabled() and pan_viewport(workspace) is None and workspace.evaluate(no_spill)
+    assert preview.is_visible() and field.input_value() == '8,125.00', 'fit reset the draft or preview'
+    wait_pressed(page, second)
+    assert workspace.get_by_role('button', name='Save edited copy…').is_enabled()
+    assert image.get_attribute('src') == src
+    workspace.get_by_role('button', name='Close Edit a copy').click()
+    workspace.wait_for(state='hidden')
+    print('PASS Edit a copy zoom keeps targets, draft and preview; page change resets', flush=True)
+
+
 def main():
     ui_only = '--ui-only' in sys.argv[1:]
     SCREENSHOTS.mkdir(parents=True, exist_ok=True)
@@ -1067,6 +1157,7 @@ def main():
             'WPT_DEV_EDIT_COPY_SOURCE': str(source)
         }) as page:
             check_touch(page)
+            check_zoom(page)
         with hidden_electron(APP, binder, root / 'profile-remove', {
             'WPT_DEV_EDIT_COPY_SOURCE': str(source), 'WPT_DEV_EDIT_COPY_SAVE': str(removed)
         }) as page:

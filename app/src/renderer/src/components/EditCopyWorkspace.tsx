@@ -102,6 +102,39 @@ function moveDistances(dxText: string, dyText: string): { dxPt: number; dyPt: nu
 
 type PageRect = [number, number, number, number]
 
+/** Page magnifier levels. 1 is the original fit-to-width page; the others only enlarge that same image. */
+const ZOOM_LEVELS = [1, 1.5, 2, 2.5, 3] as const
+/** Arrow-key pan step in CSS pixels for the focused magnified viewport (Shift for a larger step). */
+const PAN_STEP = 40
+const PAN_STEP_LARGE = 160
+/** A point on the page image (fractions of its width and height) and, optionally, where it should stay on screen. */
+type ZoomAnchor = { fx: number; fy: number; screen: { x: number; y: number } | null }
+type ScreenBox = { left: number; top: number; right: number; bottom: number }
+
+function clamp(value: number, low: number, high: number): number {
+  return high < low ? (low + high) / 2 : Math.min(high, Math.max(low, value))
+}
+
+/**
+ * The on-screen part of an element's client area (inside any border and scrollbars), also clipped to
+ * the workspace's scroll area and the window, or null when none of it is showing.
+ */
+function visibleBox(element: HTMLElement, frame: HTMLElement | null, within?: DOMRect): ScreenBox | null {
+  const rect = element.getBoundingClientRect()
+  const left0 = rect.left + element.clientLeft, top0 = rect.top + element.clientTop
+  const box: ScreenBox = { left: Math.max(left0, 0), top: Math.max(top0, 0),
+    right: Math.min(left0 + (element.clientWidth || rect.width), window.innerWidth),
+    bottom: Math.min(top0 + (element.clientHeight || rect.height), window.innerHeight) }
+  for (const clip of [frame?.getBoundingClientRect(), within]) {
+    if (!clip) continue
+    box.left = Math.max(box.left, clip.left)
+    box.top = Math.max(box.top, clip.top)
+    box.right = Math.min(box.right, clip.right)
+    box.bottom = Math.min(box.bottom, clip.bottom)
+  }
+  return box.right > box.left && box.bottom > box.top ? box : null
+}
+
 /** The engine's fixed words for a resize preview, matching the move convention. */
 const IMAGE_RESIZE_BEFORE = 'page image'
 const IMAGE_RESIZE_AFTER = 'resized image'
@@ -306,6 +339,14 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
   const scaleInput = useRef<HTMLInputElement>(null)
   const placeButton = useRef<HTMLButtonElement>(null)
   const pageArea = useRef<HTMLDivElement>(null)
+  /** The page magnifier's viewport: a plain wrapper at fit, a pannable scroll area when magnified. */
+  const zoomViewport = useRef<HTMLDivElement>(null)
+  const zoomInButton = useRef<HTMLButtonElement>(null)
+  const zoomOutButton = useRef<HTMLButtonElement>(null)
+  /** The point to hold steady across the next zoom commit, applied before paint. */
+  const zoomAnchor = useRef<ZoomAnchor | null>(null)
+  /** The zoom button to keep focus on when the one that was used becomes disabled at a bound. */
+  const zoomFocus = useRef<HTMLButtonElement | null>(null)
   const placingRef = useRef(false)
   const cancelPlacingRef = useRef<() => void>(() => {})
   const pageImage = useRef<HTMLImageElement>(null)
@@ -381,6 +422,10 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
   const [searchFocus, setSearchFocus] = useState<{ to: 'input' | 'edit' } | null>(null)
   /** A run choice (list row or page tap) that was refused during a search to keep the unsaved edit. */
   const [searchHold, setSearchHold] = useState<{ run: number } | { nearby: true } | null>(null)
+  /** Page magnifier level, view only. Never touches the draft, selection, preview, match or placement. */
+  const [zoom, setZoom] = useState<number>(1)
+  /** The displayed page image's width over height, so the magnified viewport keeps the fit page's shape. */
+  const [pageRatio, setPageRatio] = useState<number | null>(null)
 
   const selected =mode === 'text' ? targets?.targets.find((item) => item.id === targetId) ?? null : null
   const selectedImage = mode === 'image' ? imageTargets?.targets.find((item) => item.id === imageTargetId) ?? null : null
@@ -494,8 +539,10 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
         return
       }
       case 'page': {
-        // Arming Place on page shows the page; focus stays on the toggle the person used.
-        if (pageArea.current?.isConnected) reveal(pageArea.current)
+        // Arming Place on page shows the page; focus stays on the toggle the person used. The magnifier
+        // viewport is revealed rather than the page itself, so a magnified page keeps its current pan.
+        const shown = zoomViewport.current ?? pageArea.current
+        if (shown?.isConnected) reveal(shown)
         return
       }
       case 'nearby': {
@@ -531,6 +578,33 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     control.focus({ preventScroll: true })
     control.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' })
   }, [searchFocus])
+  // A zoom commit holds its anchor steady before paint: the selected or active target where it was on
+  // screen, otherwise the point that was at the center of the visible page. Magnified, only the viewport
+  // pans; back at fit, only the workspace's own vertical scroll moves, as it always has.
+  useLayoutEffect(() => {
+    const anchor = zoomAnchor.current
+    zoomAnchor.current = null
+    const focus = zoomFocus.current
+    zoomFocus.current = null
+    if (focus?.isConnected && !focus.disabled) focus.focus({ preventScroll: true })
+    const viewport = zoomViewport.current, image = pageImage.current
+    if (!anchor || !viewport?.isConnected || !image?.isConnected) return
+    const seen = visibleBox(viewport, dialog.current)
+    if (!seen) return
+    const inset = 12
+    const desired = anchor.screen
+      ? { x: clamp(anchor.screen.x, seen.left + inset, seen.right - inset), y: clamp(anchor.screen.y, seen.top + inset, seen.bottom - inset) }
+      : { x: (seen.left + seen.right) / 2, y: (seen.top + seen.bottom) / 2 }
+    const box = image.getBoundingClientRect()
+    const dx = box.left + anchor.fx * box.width - desired.x
+    const dy = box.top + anchor.fy * box.height - desired.y
+    if (zoom > 1) {
+      viewport.scrollLeft += dx
+      viewport.scrollTop += dy
+    } else if (dialog.current) {
+      dialog.current.scrollTop += dy
+    }
+  }, [zoom])
   useEffect(() => { if (saved) doneButton.current?.focus() }, [saved])
   useEffect(() => { if (restoreConfirm) restoreButton.current?.focus() }, [restoreConfirm])
   useEffect(() => {
@@ -623,6 +697,68 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     setScale('')
   }
 
+  /** A new page, source or mode shows a different page image, so the magnifier returns to fit. */
+  const resetZoom = (): void => {
+    zoomAnchor.current = null
+    zoomFocus.current = null
+    setZoom(1)
+  }
+
+  /**
+   * Change only the magnifier level. Reads where the selected or active target sits on screen (or, with
+   * none showing, the center of the visible page) so the commit can hold that point in place. Nothing
+   * else changes: no invalidation, no selection, draft, preview, match or placement change.
+   */
+  const applyZoom = (next: number, from: HTMLButtonElement | null): void => {
+    const level = clamp(next, ZOOM_LEVELS[0], ZOOM_LEVELS[ZOOM_LEVELS.length - 1])
+    if (level === zoom) return
+    const viewport = zoomViewport.current, image = pageImage.current
+    zoomAnchor.current = null
+    if (viewport && image) {
+      const box = image.getBoundingClientRect()
+      const seen = visibleBox(viewport, dialog.current, box)
+      if (seen && box.width > 0 && box.height > 0) {
+        const rect = mode === 'text' ? (active?.target ?? selected)?.rect : selectedImage?.rect
+        if (rect && isPageRect(rect)) {
+          const fx = (rect[0] + rect[2]) / 2, fy = (rect[1] + rect[3]) / 2
+          const x = box.left + fx * box.width, y = box.top + fy * box.height
+          if (x >= seen.left && x <= seen.right && y >= seen.top && y <= seen.bottom)
+            zoomAnchor.current = { fx, fy, screen: { x, y } }
+        }
+        if (!zoomAnchor.current) {
+          zoomAnchor.current = { fx: ((seen.left + seen.right) / 2 - box.left) / box.width,
+            fy: ((seen.top + seen.bottom) / 2 - box.top) / box.height, screen: null }
+        }
+      }
+    }
+    // Keep keyboard focus in the toolbar when the button that was used is disabled at a bound.
+    const atMax = level >= ZOOM_LEVELS[ZOOM_LEVELS.length - 1]
+    zoomFocus.current = from && from === document.activeElement && (level === 1 || atMax)
+      ? (atMax ? zoomOutButton.current : zoomInButton.current) : null
+    setZoom(level)
+  }
+
+  const stepZoom = (direction: 1 | -1, from: HTMLButtonElement | null): void => {
+    const next = direction > 0 ? ZOOM_LEVELS.find((level) => level > zoom)
+      : [...ZOOM_LEVELS].reverse().find((level) => level < zoom)
+    if (next !== undefined) applyZoom(next, from)
+  }
+
+  /**
+   * Arrow keys pan the focused magnified viewport only. Keys from anywhere else, including text fields,
+   * and any modified key are left alone; nothing global changes.
+   */
+  const panKeys = (event: React.KeyboardEvent<HTMLDivElement>): void => {
+    if (zoom <= 1 || event.target !== event.currentTarget || event.nativeEvent.isComposing ||
+        event.ctrlKey || event.altKey || event.metaKey) return
+    const step = event.shiftKey ? PAN_STEP_LARGE : PAN_STEP
+    const delta = event.key === 'ArrowLeft' ? [-step, 0] : event.key === 'ArrowRight' ? [step, 0]
+      : event.key === 'ArrowUp' ? [0, -step] : event.key === 'ArrowDown' ? [0, step] : null
+    if (!delta) return
+    event.preventDefault()
+    event.currentTarget.scrollBy({ left: delta[0], top: delta[1], behavior: 'instant' })
+  }
+
   const close = (): void => {
     if (saving || restoring || continuing || saveInFlight.current) return
     ++generation.current
@@ -640,6 +776,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     setOrigin(from)
     setPageIndex(startIndex)
     setPageDraft(String(startIndex + 1))
+    resetZoom()
     setTargets(null)
     resetSearch()
     setShowSubstitution(false)
@@ -759,6 +896,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     resetImageAction()
     resetSearch()
     setRestoreConfirm(false)
+    resetZoom()
     setPageIndex(next)
     setPageDraft(String(next + 1))
   }
@@ -970,6 +1108,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     setReplacementImage(null)
     resetImageAction()
     resetSearch()
+    resetZoom()
     setMode(next)
     setShowSubstitution(false)
   }
@@ -1356,6 +1495,9 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
 
   const displayedTargets = mode === 'text' ? validTargets : validImageTargets
   const displayedTargetId = mode === 'text' ? targetId : imageTargetId
+  // Magnified only while there is a page image to enlarge; otherwise everything renders exactly as at fit.
+  const zoomed = zoom > 1 && Boolean(displayedTargets?.pageImage)
+  const zoomPercent = Math.round(zoom * 100)
 
   return createPortal(<div className="edit-copy-backdrop">
     <section ref={dialog} className="edit-copy-workspace" role="dialog" tabIndex={-1} aria-modal="true" aria-label="Edit a copy of a PDF"
@@ -1434,11 +1576,36 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
             {showSubstitution && <p className="edit-copy-font-note">Additional runs use a different font and may change weight, style, width and spacing. Choose one exact run, then confirm the substitution before previewing.</p>}
           </div>}
           {displayedTargets && <div className="edit-copy-content">
+            <div className="edit-copy-page-column">
+            {displayedTargets.pageImage && <div className="edit-copy-zoom" role="group" aria-label="Page magnifier">
+              <button ref={zoomOutButton} type="button" className="edit-copy-zoom-step" aria-label="Zoom out"
+                disabled={zoom <= ZOOM_LEVELS[0]} onClick={(event) => stepZoom(-1, event.currentTarget)}>
+                <span aria-hidden="true">−</span></button>
+              <span className="edit-copy-zoom-level" role="status">
+                <span className="sr-only">Page zoom </span>{zoomPercent}%</span>
+              <button ref={zoomInButton} type="button" className="edit-copy-zoom-step" aria-label="Zoom in"
+                disabled={zoom >= ZOOM_LEVELS[ZOOM_LEVELS.length - 1]} onClick={(event) => stepZoom(1, event.currentTarget)}>
+                <span aria-hidden="true">+</span></button>
+              <button type="button" className="edit-copy-zoom-fit" aria-label="Fit page width"
+                disabled={zoom === 1} onClick={(event) => applyZoom(1, event.currentTarget)}>Fit</button>
+            </div>}
+            {/* At fit this wrapper adds nothing, so the page renders and scrolls exactly as before. Magnified,
+                it is the only scroll area for the enlarged page, so nothing spills sideways into the workspace. */}
+            <div ref={zoomViewport} className={`edit-copy-zoom-viewport${zoomed ? ' is-zoomed' : ''}`}
+              role={zoomed ? 'region' : undefined} tabIndex={zoomed ? 0 : undefined}
+              aria-label={zoomed ? `Page ${pageIndex + 1} magnified to ${zoomPercent}%. Arrow keys scroll when focused.` : undefined}
+              style={zoomed && pageRatio ? { aspectRatio: String(pageRatio) } : undefined}
+              onKeyDown={zoomed ? panKeys : undefined}>
             <div ref={pageArea} className={`edit-copy-page${placing ? ' is-placing'
               : displayedTargets.pageImage && !displayedTargets.capped ? ' is-pickable' : ''}`}
+              style={zoomed ? { width: `${zoomPercent}%` } : undefined}
               aria-label={placing ? `Page ${pageIndex + 1}; click or tap where the selected image use should be centered`
                 : `Page ${pageIndex + 1} ${mode === 'text' ? 'native text' : 'image use'} positions`} onClick={selectFromPage}>
               {displayedTargets.pageImage ? <img ref={pageImage} src={imageUrl(displayedTargets.pageImage)}
+                onLoad={(event) => {
+                  const { naturalWidth, naturalHeight } = event.currentTarget
+                  if (naturalWidth > 0 && naturalHeight > 0) setPageRatio(naturalWidth / naturalHeight)
+                }}
                 alt={placing ? `PDF page ${pageIndex + 1}; click or tap where the selected image use should be centered`
                   : `PDF page ${pageIndex + 1}; tap a ${mode === 'text' ? 'printed text run' : 'printed image'} to choose it`} />
                 : <div className="edit-copy-no-image">Page image unavailable. Select a target by its position.</div>}
@@ -1460,6 +1627,8 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
                 style={{ left: `${resizeDestination[0] * 100}%`, top: `${resizeDestination[1] * 100}%`,
                   width: `${(resizeDestination[2] - resizeDestination[0]) * 100}%`,
                   height: `${(resizeDestination[3] - resizeDestination[1]) * 100}%` }} />}
+            </div>
+            </div>
             </div>
             <div className="edit-copy-detail">
               {mode === 'text' && validTargets && <>
