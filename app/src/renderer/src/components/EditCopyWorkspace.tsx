@@ -7,6 +7,7 @@ import type { EditCopyEdit, EditCopyPreview, EditCopyTargets, ImageCopyEdit, Ima
   ImageCopyPreview, ImageCopyReplaceEdit, ImageCopyReplacement, ImageCopyResizeEdit, ImageCopyTargets } from '../../../shared/edit-copy'
 import { chooseOriginalOutcome, type BinderPageOriginal, type ReboundPageChoice } from '../edit-copy-original'
 import { targetAtPoint } from '../edit-copy-hit'
+import { findTextMatches, matchIndex, stepMatch, textSearchSummary } from '../edit-copy-search'
 import { continuedPageSize, displayedPageMatches, placedRect, placementMove, placementPageSize,
   type PageSizePt } from '../edit-copy-place'
 
@@ -174,6 +175,10 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
   const saveInFlight = useRef(false)
   const expectedSha = useRef<string | null>(null)
   const liveOriginalButton = useRef<HTMLButtonElement>(null)
+  const searchInput = useRef<HTMLInputElement>(null)
+  const searchRegion = useRef<HTMLDivElement>(null)
+  /** Escape clears a text search before it closes anything. Returns true when it cleared one. */
+  const escapeSearchRef = useRef<() => boolean>(() => false)
   const [source, setSource] = useState<Source | null>(null)
   const [origin, setOrigin] = useState<Origin | null>(null)
   const [mode, setMode] = useState<'text' | 'image'>('text')
@@ -224,11 +229,31 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
    * person has moved on (for example a frame-delayed focus landing in the horizontal field mid-typing).
    */
   const [controlFocus, setControlFocus] = useState<FocusRequest | null>(null)
+  /** Page-local text search. Never saved anywhere; any new page, source, mode or target set clears it. */
+  const [textQuery, setTextQuery] = useState('')
+  /** The active match by its exact run number and id. Moving it only highlights; it never edits. */
+  const [activeMatch, setActiveMatch] = useState<{ run: number; id: string } | null>(null)
+  /** One-shot reveal of a run on the page and in the list, a fresh object per request. */
+  const [searchReveal, setSearchReveal] = useState<{ run: number } | null>(null)
+  /** One-shot focus back to the search field, or to the replacement field when returning to the edit. */
+  const [searchFocus, setSearchFocus] = useState<{ to: 'input' | 'edit' } | null>(null)
 
   const selected =mode === 'text' ? targets?.targets.find((item) => item.id === targetId) ?? null : null
   const selectedImage = mode === 'image' ? imageTargets?.targets.find((item) => item.id === imageTargetId) ?? null : null
   const validTargets = mode === 'text' && targets?.pageIndex === pageIndex ? targets : null
   const validImageTargets = mode === 'image' && imageTargets?.pageIndex === pageIndex ? imageTargets : null
+  // Search only narrows what the list shows. Ids, page hits and every edit still use validTargets.targets.
+  const textMatches = validTargets ? findTextMatches(validTargets.targets, textQuery) : null
+  const activeIndex = matchIndex(textMatches, activeMatch)
+  const active = textMatches && activeIndex >= 0 ? textMatches[activeIndex] : null
+  const matchedRuns = new Set(textMatches?.map((match) => match.run))
+  const selectedRun = selected && validTargets ? validTargets.targets.indexOf(selected) + 1 : 0
+  // A different active match pauses preview and save of the selected run, which is kept, not discarded.
+  const searchPaused = Boolean(active && selected && active.target.id !== selected.id)
+  // Typed text, a removal choice, an accepted substitution or a preview is work that switching would lose.
+  const editInProgress = Boolean(selected && (replacement !== selected.text || textAction !== 'replace' ||
+    acceptSubstitution || preview || previewing))
+  const editMatchBlocked = searchPaused && editInProgress
   // Preview is cancellable: changing the page, run, or replacement invalidates
   // its token and the late response is discarded. File dialogs/save stay locked.
   const working = choosing || choosingPng || loading || loadingMore || saving || restoring || continuing
@@ -258,9 +283,9 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
       if (event.key === 'Escape') {
         event.preventDefault()
         event.stopPropagation()
-        // While placing on the page, Escape only cancels placing.
+        // While placing on the page, Escape only cancels placing. A text search query is cleared next.
         if (placingRef.current) cancelPlacingRef.current()
-        else closeRef.current()
+        else if (!escapeSearchRef.current()) closeRef.current()
       } else if (event.key === 'Tab' && dialog.current && !dialog.current.contains(document.activeElement)) {
         event.preventDefault()
         const controls = [...dialog.current.querySelectorAll<HTMLElement>(
@@ -336,6 +361,28 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
       }
     }
   }, [controlFocus])
+  // Search reveals run in the commit that renders the active match: the page box, then the list row,
+  // then (if focus is in the search controls) the focused control again, so it is never left off screen.
+  useLayoutEffect(() => {
+    const root = dialog.current
+    if (!searchReveal || !root) return
+    const run = String(searchReveal.run)
+    const options: ScrollIntoViewOptions = { block: 'nearest', inline: 'nearest', behavior: 'instant' }
+    const find = (selector: string): HTMLElement | undefined =>
+      [...root.querySelectorAll<HTMLElement>(selector)].find((item) => item.dataset.run === run)
+    find('.edit-copy-target-box')?.scrollIntoView(options)
+    find('.edit-copy-target-list button')?.scrollIntoView(options)
+    const focused = document.activeElement
+    if (focused instanceof HTMLElement && searchRegion.current?.contains(focused)) focused.scrollIntoView(options)
+  }, [searchReveal])
+  useLayoutEffect(() => {
+    if (!searchFocus) return
+    const edit = replacementInput.current
+    const control = searchFocus.to === 'edit' && edit?.isConnected && !edit.disabled ? edit : searchInput.current
+    if (!control?.isConnected || control.disabled) return
+    control.focus({ preventScroll: true })
+    control.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' })
+  }, [searchFocus])
   useEffect(() => { if (saved) doneButton.current?.focus() }, [saved])
   useEffect(() => { if (restoreConfirm) restoreButton.current?.focus() }, [restoreConfirm])
   useEffect(() => {
@@ -372,6 +419,8 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     setLoading(true)
     setError('')
     setTargets(null)
+    setTextQuery('')
+    setActiveMatch(null)
     setImageTargets(null)
     setPreview(null)
     setImagePreview(null)
@@ -409,6 +458,13 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     setPlaceNote('')
   }
 
+  /** Back to the ordinary list with no active match. Nothing about the targets or the edit changes. */
+  const resetSearch = (): void => {
+    setTextQuery('')
+    setActiveMatch(null)
+    setSearchReveal(null)
+  }
+
   /** A new image use, page, mode or PDF starts again from replacement with no distances or scale. */
   const resetImageAction = (): void => {
     setImageAction('replace')
@@ -435,6 +491,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     setPageIndex(startIndex)
     setPageDraft(String(startIndex + 1))
     setTargets(null)
+    resetSearch()
     setShowSubstitution(false)
     setAcceptSubstitution(false)
     setImageTargets(null)
@@ -550,6 +607,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     setReplacement('')
     setReplacementImage(null)
     resetImageAction()
+    resetSearch()
     setRestoreConfirm(false)
     setPageIndex(next)
     setPageDraft(String(next + 1))
@@ -572,6 +630,8 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     setTextAction('replace')
     setReplacement(target.text)
     setRestoreConfirm(false)
+    // A deliberate choice is the edit; the active match follows it (Edit match sets it right after).
+    setActiveMatch(null)
     const word = boundedWord(target)
     setReplacementFocus(word ? { start: target.wordStart, end: target.wordEnd } : {})
   }
@@ -688,6 +748,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     setReplacement('')
     setReplacementImage(null)
     resetImageAction()
+    resetSearch()
     setMode(next)
     setShowSubstitution(false)
   }
@@ -696,6 +757,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     if (working || previewing) return
     invalidate()
     setTargets(null)
+    resetSearch()
     setTargetId(null)
     setReplacement('')
     setTextAction('replace')
@@ -714,14 +776,18 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     const bounds = image.getBoundingClientRect()
     const x = event.clientX - bounds.left, y = event.clientY - bounds.top
     if (x < 0 || y < 0 || x > bounds.width || y > bounds.height) return
+    // Always the full loaded list: search never narrows what a tap can hit or must disambiguate.
     const choice = targetAtPoint<{ id: string; rect: [number, number, number, number] }>(
       current.targets, x, y, bounds.width, bounds.height)
     if (choice.target) {
+      resetSearch()
       if (mode === 'text') select(choice.target as Target)
       else selectImage(choice.target as ImageTarget)
       return
     }
     if (choice.nearby?.length) {
+      // Clear the search so every highlighted candidate is in the list.
+      resetSearch()
       invalidate()
       setTargetId(null)
       setImageTargetId(null)
@@ -764,6 +830,50 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
     } finally {
       if (run === generation.current) setLoadingMore(false)
     }
+  }
+
+  /** Next (1) or previous (-1) match, wrapping. Only highlights and reveals; nothing is selected or edited. */
+  const stepSearch = (direction: 1 | -1): void => {
+    if (!textMatches?.length || working) return
+    const from = activeIndex >= 0 ? activeIndex : textMatches.findIndex((match) => match.run === selectedRun)
+    const next = textMatches[stepMatch(textMatches.length, from, direction)]
+    if (!next) return
+    setActiveMatch({ run: next.run, id: next.target.id })
+    setSearchReveal({ run: next.run })
+  }
+
+  const searchKeys = (event: React.KeyboardEvent<HTMLInputElement>): void => {
+    if (event.nativeEvent.isComposing || event.key !== 'Enter') return
+    event.preventDefault()
+    stepSearch(event.shiftKey ? -1 : 1)
+  }
+
+  /** The active match's exact target, through the ordinary run choice. Unsaved work elsewhere blocks it. */
+  const editMatch = (): void => {
+    if (!active || working || editMatchBlocked) return
+    if (selected?.id === active.target.id) {
+      // Already the edit: keep its typed text and just return to the field.
+      setSearchFocus({ to: 'edit' })
+      return
+    }
+    select(active.target)
+    setActiveMatch({ run: active.run, id: active.target.id })
+  }
+
+  /** Make the run being edited the active match again (or none), which resumes its preview and save. */
+  const returnToEdit = (): void => {
+    const own = textMatches?.find((match) => match.run === selectedRun) ?? null
+    setActiveMatch(own ? { run: own.run, id: own.target.id } : null)
+    if (selectedRun) setSearchReveal({ run: selectedRun })
+    setSearchFocus({ to: 'edit' })
+  }
+
+  escapeSearchRef.current = (): boolean => {
+    if (saved || mode !== 'text' || textQuery === '') return false
+    const inSearch = Boolean(searchRegion.current?.contains(document.activeElement))
+    resetSearch()
+    if (inSearch) setSearchFocus({ to: 'input' })
+    return true
   }
 
   const substitute = selected?.fontStrategy === 'substitute-vera'
@@ -823,7 +933,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
   }, errorText, true)
 
   const makePreview = async (): Promise<void> => {
-    if (!source || !edit || working || previewing) return
+    if (!source || !edit || working || previewing || searchPaused) return
     const request = edit
     const run = ++generation.current
     setPreviewing(true)
@@ -892,7 +1002,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
   }
 
   const save = async (): Promise<void> => {
-    if (!source || !edit || !preview || working || saveInFlight.current) return
+    if (!source || !edit || !preview || working || saveInFlight.current || searchPaused) return
     saveInFlight.current = true
     const request = edit
     const previewId = preview.previewId
@@ -1064,9 +1174,11 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
                 alt={placing ? `PDF page ${pageIndex + 1}; click or tap where the selected image use should be centered`
                   : `PDF page ${pageIndex + 1}; tap a ${mode === 'text' ? 'printed text run' : 'printed image'} to choose it`} />
                 : <div className="edit-copy-no-image">Page image unavailable. Select a target by its position.</div>}
-              {displayedTargets.pageImage && displayedTargets.targets.map((target) => <span key={`box:${target.id}`}
-                className={`edit-copy-target-box${target.id === displayedTargetId ? ' is-selected' : ''}`}
-                data-target-id={target.id} data-target-top={target.rect[1]}
+              {displayedTargets.pageImage && displayedTargets.targets.map((target, index) => <span key={`box:${target.id}`}
+                className={`edit-copy-target-box${target.id === displayedTargetId ? ' is-selected' : ''}` +
+                  (mode === 'text' && matchedRuns.has(index + 1) ? ' is-match' : '') +
+                  (mode === 'text' && active?.run === index + 1 ? ' is-match-active' : '')}
+                data-target-id={target.id} data-target-top={target.rect[1]} data-run={index + 1}
                 style={{ left: `${target.rect[0] * 100}%`, top: `${target.rect[1] * 100}%`,
                   width: `${(target.rect[2] - target.rect[0]) * 100}%`,
                   height: `${(target.rect[3] - target.rect[1]) * 100}%` }} />)}
@@ -1090,18 +1202,56 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
               {nearbyIds.length > 0 && <p className="edit-copy-ambiguity" role="status">
                 Several runs are close here. Choose the exact one from the highlighted list rows.
               </p>}
-              <div className="edit-copy-target-list" aria-label="Exact native text runs">
-                {validTargets.targets.length ? validTargets.targets.map((target, index) =>
-                  <button key={target.id} type="button" className={target.id === targetId ? 'is-selected' : nearbyIds.includes(target.id) ? 'is-nearby' : ''}
-                    data-target-id={target.id} data-target-top={target.rect[1]} data-target-left={target.rect[0]}
-                    aria-pressed={target.id === targetId} aria-label={`Run ${index + 1}: ${targetLabel(target)}`}
-                    disabled={working} onClick={() => select(target)}>
-                    <strong><MarkedRun target={target} /></strong><small>Run {index + 1} · {target.row && target.row !== target.text ? `${target.row} · ` : ''}{position(target.rect)}
-                      {target.fontStrategy === 'substitute-vera' && ' · Font substitution available'}
-                      {target.originalFontDigit && ' · Original font, final digit only'}
-                      {target.originalFontWord && ` · Original font, ${wordScope(target)}`}
-                      {target.fitQualified && ' · Width change available'}</small>
-                  </button>) : <p>No editable native text runs on this page.</p>}
+              {validTargets.targets.length > 0 && <div ref={searchRegion} className="edit-copy-search" role="search"
+                aria-label="Search loaded text runs">
+                <div className="edit-copy-search-row">
+                  <input ref={searchInput} type="search" aria-label="Find editable text" value={textQuery}
+                    autoComplete="off" spellCheck={false} enterKeyHint="search" aria-controls="edit-copy-target-list"
+                    aria-describedby="edit-copy-search-status" onKeyDown={searchKeys}
+                    onChange={(event) => { setTextQuery(event.target.value); setActiveMatch(null); setSearchReveal(null) }} />
+                  {textQuery !== '' && <button type="button" aria-label="Clear text search"
+                    onClick={() => { resetSearch(); setSearchFocus({ to: 'input' }) }}>Clear</button>}
+                </div>
+                {textMatches && <div className="edit-copy-search-row">
+                  <button type="button" onClick={() => stepSearch(-1)} disabled={working || !textMatches.length}>Previous match</button>
+                  <button type="button" onClick={() => stepSearch(1)} disabled={working || !textMatches.length}>Next match</button>
+                  <button type="button" onClick={editMatch} disabled={working || !active || editMatchBlocked}>Edit match</button>
+                </div>}
+                <p id="edit-copy-search-status" className="edit-copy-search-status" role="status">{textMatches
+                  ? textSearchSummary(textMatches.length, validTargets.targets.length, validTargets.targetCount,
+                    validTargets.capped, validTargets.nextOffset != null) +
+                    (active ? ` Match ${activeIndex + 1} of ${textMatches.length}: run ${active.run}.`
+                      : textMatches.length ? ' Press Enter or Next match to go to a match.' : '')
+                  : ''}</p>
+                {searchPaused && active && <p className="edit-copy-search-pause">
+                  Run {active.run} is the active match, but you are editing run {selectedRun}. Preview and save for
+                  run {selectedRun} are paused so they cannot apply to the wrong run. Your typed text
+                  {preview ? ' and preview are' : ' is'} kept.
+                  {editMatchBlocked ? ` To edit run ${active.run} instead, choose Back to targets to discard the unsaved edit first.` : ''}
+                  {' '}<button type="button" onClick={returnToEdit}>Return to run {selectedRun}</button>
+                </p>}
+              </div>}
+              <div id="edit-copy-target-list" className="edit-copy-target-list"
+                aria-label={textMatches ? 'Loaded native text runs matching the search' : 'Exact native text runs'}>
+                {!validTargets.targets.length ? <p>No editable native text runs on this page.</p>
+                  : textMatches && !textMatches.length ? <p>No loaded runs match “{textQuery.trim()}”.</p>
+                  : (textMatches ?? validTargets.targets.map((target, index) => ({ target, run: index + 1 }))).map(({ target, run }) => {
+                    const isActive = active?.run === run
+                    return <button key={target.id} type="button"
+                      className={(target.id === targetId ? 'is-selected' : nearbyIds.includes(target.id) ? 'is-nearby' : '') +
+                        (isActive ? ' is-match-active' : '')}
+                      data-target-id={target.id} data-target-top={target.rect[1]} data-target-left={target.rect[0]} data-run={run}
+                      aria-pressed={target.id === targetId} aria-current={isActive ? 'true' : undefined}
+                      aria-label={`Run ${run}: ${targetLabel(target)}${isActive ? ', active search match' : ''}`}
+                      disabled={working} onClick={() => select(target)}>
+                      <strong><MarkedRun target={target} /></strong><small>Run {run} · {target.row && target.row !== target.text ? `${target.row} · ` : ''}{position(target.rect)}
+                        {target.fontStrategy === 'substitute-vera' && ' · Font substitution available'}
+                        {target.originalFontDigit && ' · Original font, final digit only'}
+                        {target.originalFontWord && ` · Original font, ${wordScope(target)}`}
+                        {target.fitQualified && ' · Width change available'}
+                        {isActive && ' · Active match'}</small>
+                    </button>
+                  })}
               </div>
               <p className="edit-copy-target-count" role="status">
                 Showing {validTargets.targets.length} of {validTargets.targetCount} native runs.
@@ -1182,7 +1332,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
                   onChange={(event) => { invalidate(); setReplacement(event.target.value) }} /></>}
                 <div className="edit-copy-actions">
                   <button type="button" onClick={() => { invalidate(); setTargetId(null); setReplacement('') }} disabled={working}>Back to targets</button>
-                  <button type="button" onClick={() => void makePreview()} disabled={!edit || working || previewing}>
+                  <button type="button" onClick={() => void makePreview()} disabled={!edit || working || previewing || searchPaused}>
                     {previewing ? 'Previewing…' : textAction === 'remove' ? 'Preview removal' : 'Preview edit'}</button>
                 </div>
               </div>}
@@ -1315,9 +1465,12 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
               {preview.beforeImage && <figure><img src={imageUrl(preview.beforeImage)} alt="Page before edit" /><figcaption>Before</figcaption></figure>}
               {preview.afterImage && <figure><img src={imageUrl(preview.afterImage)} alt="Page after edit" /><figcaption>After</figcaption></figure>}
             </div>
+            {searchPaused && active && <p className="edit-copy-search-pause" role="status">
+              Saving is paused because search match run {active.run} is active, not run {selectedRun}. Choose Return to
+              run {selectedRun} in the text search to save this preview.</p>}
             <div className="edit-copy-actions">
               <button type="button" onClick={() => { invalidate(); setPreview(null) }} disabled={working}>{textAction === 'remove' ? 'Back to edit' : 'Edit replacement'}</button>
-              <button type="button" className="edit-copy-primary" onClick={() => void save()} disabled={working}>Save edited copy…</button>
+              <button type="button" className="edit-copy-primary" onClick={() => void save()} disabled={working || searchPaused}>Save edited copy…</button>
             </div>
           </section>}
           {imagePreview?.operation === 'move' && moveEdit && <section ref={previewSection} className="edit-copy-preview"
@@ -1391,7 +1544,9 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
         {error && <p className="edit-copy-error" role="alert">{error}</p>}
         <footer className="edit-copy-foot">{placing
           ? 'Tab moves between controls. Escape cancels placing on the page. Every save creates a separate PDF.'
-          : 'Tab moves between controls. Escape closes this workspace. Every save creates a separate PDF.'}</footer>
+          : mode === 'text' && textQuery !== ''
+            ? 'Tab moves between controls. Escape clears the text search. Every save creates a separate PDF.'
+            : 'Tab moves between controls. Escape closes this workspace. Every save creates a separate PDF.'}</footer>
       </>}
     </section>
   </div>, document.body)

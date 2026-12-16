@@ -5371,6 +5371,31 @@ button.preflight-anyway.armed:hover:not(:disabled) {
 .edit-copy-target-list button.is-nearby { background: #e7f3f6; border-color: #147b93; }
 .edit-copy-target-list strong { overflow-wrap: anywhere; }
 .edit-copy-target-list small { font-size: 11px; color: var(--muted); }
+/* Page-local text search. Rows wrap so every control stays reachable in a compact window. Matches use
+   purple, distinct from the selected (orange) and nearby (teal) colors, and the active match also says
+   so in text. The native search clear button is hidden in favor of the explicit Clear button. */
+.edit-copy-search { display: grid; gap: 6px; min-width: 0; }
+.edit-copy-search-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.edit-copy-search input[type="search"] {
+  flex: 1 1 12em; min-width: 0; max-width: 100%; min-height: 36px; margin: 0;
+  font: 14px var(--ui); padding: 7px; color: var(--text); background: var(--surface);
+  border: 1px solid var(--muted); border-radius: var(--r-sm); scroll-margin-block: 12px;
+}
+.edit-copy-search input[type="search"]:focus { border-color: var(--primary); }
+.edit-copy-search input[type="search"]:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+.edit-copy-search input[type="search"]::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }
+.edit-copy-search button { scroll-margin-block: 12px; }
+.edit-copy-search-status, .edit-copy-search-pause { overflow-wrap: anywhere; }
+.edit-copy-search-status:empty { display: none; }
+.edit-copy-search-pause { color: var(--warning); }
+.edit-copy-search-pause button { margin-top: 4px; }
+.edit-copy-target-box.is-match { border-color: #5b1f8f; }
+.edit-copy-target-box.is-match-active {
+  z-index: 2; border: 3px solid #5b1f8f; background: rgb(91 31 143 / 0.16);
+  box-shadow: 0 0 0 1px #fff; scroll-margin: 16px;
+}
+.edit-copy-target-list button.is-match-active { border-color: #5b1f8f; box-shadow: inset 5px 0 0 #5b1f8f; }
+.edit-copy-target-list button.is-match-active small { color: var(--text); }
 .edit-copy-editor { display: grid; gap: 7px; padding-top: 8px; border-top: 1px solid var(--border); }
 .edit-copy-editor input { width: 100%; font: 14px var(--ui); padding: 7px; }
 .edit-copy-editor #edit-copy-replacement { scroll-margin-block: 12px; }
@@ -5400,6 +5425,7 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   .edit-copy-image-move input[type="text"] { min-height: 44px; }
   .edit-copy-image-move .edit-copy-place-toggle { min-height: 44px; }
   .edit-copy-image-resize input[type="text"] { min-height: 44px; font-size: 16px; }
+  .edit-copy-search input[type="search"] { min-height: 44px; font-size: 16px; }
   .edit-copy-mode button { min-width: 72px; }
   .edit-copy-target-list { max-height: 34dvh; }
   .edit-copy-preview-images img { max-height: 220px; }
