@@ -25,6 +25,16 @@
  * their origins too, so no stale span ever strips or restores an unrelated
  * cell's source.
  *
+ * Column accounting periods and OCR candidates (keyed `row:col`, as
+ * InteractiveTableCorrector looks them up) follow the original cells the same
+ * way. A split line keeps its period and candidates, since its text stays put,
+ * and the new empty line gets none. A join keeps a column period only when
+ * both joined columns carried the same one, and drops the candidates of both
+ * joined cells, since the joined text is no longer what they were read for.
+ * Merging cells drops the candidates the merge covers. Keys that are not
+ * canonical, point outside the table, or collide on one cell are dropped
+ * rather than guessed, so nothing ever lands on an unrelated cell or column.
+ *
  * `sourceAlignment` and `subtotalRows` are internal. They never leave the
  * editor in saved, exported or engine-bound configs.
  *
@@ -180,6 +190,93 @@ function writeSubtotalRows(d: TrackedTableConfig, rows: Iterable<number>): void 
   else delete d.subtotalRows;
 }
 
+// ------------------------------------------ periods and OCR candidates
+
+const INDEX_KEY = /^(?:0|[1-9]\d*)$/;
+
+/** A canonical non-negative index key ("0", "12"), or null for anything else. */
+function parseIndexKey(key: string): number | null {
+  if (!INDEX_KEY.test(key)) return null;
+  const n = Number(key);
+  return Number.isSafeInteger(n) ? n : null;
+}
+
+/** A canonical `row:col` key, exactly as InteractiveTableCorrector builds it, or null. */
+function parseCellKey(key: string): { r: number; c: number } | null {
+  const parts = key.split(':');
+  if (parts.length !== 2) return null;
+  const r = parseIndexKey(parts[0]);
+  const c = parseIndexKey(parts[1]);
+  return r === null || c === null ? null : { r, c };
+}
+
+/**
+ * Re-key OCR candidates after a structural edit. `rowLengths` describes the
+ * matrix before the edit; `move` maps a cell that existed then to where it is
+ * now, or null when the cell is gone or its text is no longer the one the
+ * candidates were read for. Non-canonical keys, keys outside the old matrix
+ * and keys that land on the same cell as another key are dropped.
+ */
+function remapOcrCandidates(
+  d: TrackedTableConfig,
+  rowLengths: readonly number[],
+  move: (r: number, c: number) => { r: number; c: number } | null,
+): void {
+  if (!d.ocrCandidates) return;
+  const next = new Map<string, string[]>();
+  const collided = new Set<string>();
+  for (const [key, list] of Object.entries(d.ocrCandidates)) {
+    const cell = parseCellKey(key);
+    if (!cell || cell.r >= rowLengths.length || cell.c >= rowLengths[cell.r]) continue;
+    const to = move(cell.r, cell.c);
+    if (!to) continue;
+    const target = `${to.r}:${to.c}`;
+    if (collided.has(target)) continue;
+    if (next.has(target)) {
+      next.delete(target);
+      collided.add(target);
+      continue;
+    }
+    next.set(target, [...list]);
+  }
+  d.ocrCandidates = Object.fromEntries(next);
+}
+
+/** Valid column periods of the matrix before an edit, by column index. */
+function readColumnPeriods(d: TrackedTableConfig, width: number): Map<number, string> {
+  const periods = new Map<number, string>();
+  for (const [key, period] of Object.entries(d.columnPeriods ?? {})) {
+    const c = parseIndexKey(key);
+    if (c === null || c >= width) continue;
+    periods.set(c, period);
+  }
+  return periods;
+}
+
+/** A new empty column was inserted at `at`: columns from `at` on shift right; the new one has no period. */
+function shiftColumnPeriodsForInsert(d: TrackedTableConfig, width: number, at: number): void {
+  const next: Record<number, string> = {};
+  for (const [c, period] of readColumnPeriods(d, width)) next[c >= at ? c + 1 : c] = period;
+  d.columnPeriods = next;
+}
+
+/**
+ * Columns `left` and `left + 1` became one column at `left`. Columns after them
+ * shift left. The joined column keeps a period only when both parts carried
+ * the same one; otherwise it is ambiguous and dropped.
+ */
+function joinColumnPeriods(d: TrackedTableConfig, width: number, left: number): void {
+  const periods = readColumnPeriods(d, width);
+  const next: Record<number, string> = {};
+  for (const [c, period] of periods) {
+    if (c < left) next[c] = period;
+    else if (c > left + 1) next[c - 1] = period;
+  }
+  const a = periods.get(left);
+  if (a !== undefined && a === periods.get(left + 1)) next[left] = a;
+  d.columnPeriods = next;
+}
+
 // ---------------------------------------------------------------- reducers
 
 export function createInitialTableEditorState(
@@ -240,6 +337,10 @@ export function addColumnBoundary(state: TableEditorState, xPos: number): TableE
     const insertIdx = Math.max(0, nextCols.indexOf(clamped) - 1);
     d.colBoundaries = nextCols;
     const width = d.matrix[0]?.length ?? 0;
+    const rowLengths = d.matrix.map((row) => row.length);
+    // The split column keeps its period and candidates (its text stays put); the new empty one gets none.
+    shiftColumnPeriodsForInsert(d, width, Math.min(insertIdx + 1, width));
+    remapOcrCandidates(d, rowLengths, (r, c) => ({ r, c: c >= Math.min(insertIdx + 1, rowLengths[r]) ? c + 1 : c }));
     // The split column and the new one have no single printed origin.
     trackOrigins(d, (origins) => {
       origins.forEach((row) => {
@@ -264,6 +365,14 @@ export function removeColumnBoundary(state: TableEditorState, boundaryIdx: numbe
     d.colBoundaries.splice(boundaryIdx, 1);
     const leftCol = boundaryIdx - 1;
     const width = d.matrix[0]?.length ?? 0;
+    const rowLengths = d.matrix.map((row) => row.length);
+    // The joined column keeps a period only when both parts agreed; joined cells lose their candidates.
+    if (leftCol + 1 < width) joinColumnPeriods(d, width, leftCol);
+    remapOcrCandidates(d, rowLengths, (r, c) => {
+      if (leftCol + 1 >= rowLengths[r] || c < leftCol) return { r, c };
+      if (c > leftCol + 1) return { r, c: c - 1 };
+      return null;
+    });
     // Two columns joined into one: the joined cells have no single printed origin.
     trackOrigins(d, (origins) => {
       origins.forEach((row) => {
@@ -307,6 +416,8 @@ export function addRowBoundary(state: TableEditorState, yPos: number): TableEdit
     const colCount = d.matrix[0]?.length ?? 1;
     const at = Math.min(insertIdx + 1, d.matrix.length);
     const split = at - 1;
+    // The split row keeps its candidates (its text stays put); rows below shift; the new empty row gets none.
+    remapOcrCandidates(d, d.matrix.map((row) => row.length), (r, c) => ({ r: r >= at ? r + 1 : r, c }));
     // The split row and the new one have no single printed origin.
     trackOrigins(d, (origins) => {
       if (at - 1 >= 0 && origins[at - 1]) origins[at - 1] = origins[at - 1].map(() => null);
@@ -334,6 +445,12 @@ export function removeRowBoundary(state: TableEditorState, boundaryIdx: number):
     d.rowBoundaries.splice(boundaryIdx, 1);
     const topRow = boundaryIdx - 1;
     if (topRow + 1 < d.matrix.length) {
+      // Joined cells lose their candidates; rows below shift up.
+      remapOcrCandidates(d, d.matrix.map((row) => row.length), (r, c) => {
+        if (r < topRow) return { r, c };
+        if (r > topRow + 1) return { r: r - 1, c };
+        return null;
+      });
       // Two rows joined into one: the joined cells have no single printed origin.
       trackOrigins(d, (origins) => {
         origins[topRow] = origins[topRow].map(() => null);
@@ -362,6 +479,9 @@ export function mergeCells(state: TableEditorState, row: number, col: number, ro
         }
       }
     });
+    // Merged cells hold joined or cleared text, so their candidates no longer apply.
+    remapOcrCandidates(d, d.matrix.map((cells) => cells.length), (r, c) =>
+      r >= row && r < row + rowSpan && c >= col && c < col + colSpan ? null : { r, c });
     const pieces: string[] = [];
     for (let r = row; r < Math.min(d.matrix.length, row + rowSpan); r++) {
       for (let c = col; c < Math.min(d.matrix[r].length, col + colSpan); c++) {
@@ -436,6 +556,8 @@ export function flipCellSign(state: TableEditorState, row: number, col: number):
 }
 
 export function setColumnPeriod(state: TableEditorState, col: number, period: string): TableEditorState {
+  // A period belongs to a real column; anything else would land on unrelated data after a later edit.
+  if (!Number.isSafeInteger(col) || col < 0 || col >= (state.config.matrix[0]?.length ?? 0)) return state;
   return pushEdit(state, (d) => {
     if (!period.trim()) {
       delete d.columnPeriods[col];

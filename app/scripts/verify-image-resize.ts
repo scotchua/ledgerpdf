@@ -226,6 +226,7 @@ async function main(): Promise<void> {
   const move = (sha256: string, dxPt: unknown, dyPt: unknown, extra: Record<string, unknown> = {}): Record<string, unknown> =>
     ({ pageIndex: 0, targetId: TARGET, expectedSha256: sha256, operation: 'move', dxPt, dyPt, ...extra })
   const last = (cmd: string): Command | undefined => [...commands].reverse().find((command) => command.cmd === cmd)
+  const applies = (): number => commands.filter((command) => command.cmd === 'image_copy_apply').length
 
   try {
     await writeFile(source, sourceBytes)
@@ -279,7 +280,9 @@ async function main(): Promise<void> {
 
     // The reviewed resize is single use: the same pin cannot write a second copy.
     const filesAfterSave = await names()
+    const appliesAfterSave = applies()
     await assert.rejects(call('imageCopy:save', id, request, preview.previewId), /Preview the current image resize before saving/)
+    assert.equal(applies(), appliesAfterSave, 'a spent pin reached the engine')
     assert.deepEqual(await names(), filesAfterSave, 'a spent pin wrote a file')
 
     // Continue from the saved copy; old pins and digests cannot be replayed there.
@@ -294,6 +297,54 @@ async function main(): Promise<void> {
     const secondSaved = await call<Saved>('imageCopy:save', continued.sourceId, resize(saved.outputSha256, 50), again.previewId)
     assert.equal(secondSaved.output, secondOut)
     assert.equal(path.basename(String(last('image_copy_apply')!.path)), 'resized-1.pdf')
+
+    // 3b. A cancelled destination keeps the reviewed resize. Any attempt that reaches the engine spends it,
+    // so neither an engine refusal nor a verification refusal can be replayed with the same preview.
+    id = await open()
+    const shaPin = (await targets(id)).sha256
+    const pinned = resize(shaPin, 120)
+    delete process.env.WPT_DEV_EDIT_COPY_SAVE_SEQUENCE
+    const kept = await call<ImageCopyResizePreview>('imageCopy:preview', id, pinned)
+    const cancelsBefore = saveDialogs, appliesBeforeCancel = applies(), filesBeforeCancel = await names()
+    assert.equal(await call('imageCopy:save', id, pinned, kept.previewId), null)
+    assert.equal(saveDialogs, cancelsBefore + 1, 'the save dialog was skipped')
+    assert.equal(applies(), appliesBeforeCancel, 'a cancelled save reached the engine')
+    assert.deepEqual(await names(), filesBeforeCancel, 'a cancelled save wrote a file')
+    const keptOut = out('resized-after-cancel.pdf')
+    sequence(keptOut)
+    const keptSaved = await call<Saved>('imageCopy:save', id, pinned, kept.previewId)
+    assert.equal(keptSaved.output, keptOut, 'cancel spent the reviewed resize')
+
+    const refusedOut = out('resized-refused.pdf'), retryOut = out('resized-retry.pdf')
+    const refusedPin = await call<ImageCopyResizePreview>('imageCopy:preview', id, pinned)
+    sequence(refusedOut, retryOut)
+    refusal = 'The enlarged footprint is not blank on the rendered page; resize refused. Nothing was changed.'
+    await assert.rejects(call('imageCopy:save', id, pinned, refusedPin.previewId), /must be blank/)
+    refusal = null
+    const appliesAfterRefusal = applies()
+    await assert.rejects(call('imageCopy:save', id, pinned, refusedPin.previewId), /Preview the current image resize before saving/)
+    assert.equal(applies(), appliesAfterRefusal, 'a refused pin reached the engine again')
+    assert.equal(await exists(refusedOut) || await exists(retryOut), false, 'a refused pin wrote a file')
+
+    const existsPin = await call<ImageCopyResizePreview>('imageCopy:preview', id, pinned)
+    sequence(firstOut, retryOut)
+    await assert.rejects(call('imageCopy:save', id, pinned, existsPin.previewId), /destination already exists/)
+    await assert.rejects(call('imageCopy:save', id, pinned, existsPin.previewId), /Preview the current image resize before saving/)
+    assert.equal(await exists(retryOut), false, 'a pin refused for its destination wrote elsewhere')
+
+    const verifyPin = await call<ImageCopyResizePreview>('imageCopy:preview', id, pinned)
+    sequence(out('resized-unverified.pdf'), retryOut)
+    applyLie = (result) => ({ ...result, previewId: 'x' })
+    await assert.rejects(call('imageCopy:save', id, pinned, verifyPin.previewId), /could not be verified/)
+    applyLie = null
+    const filesAfterUnverified = await names(), appliesAfterUnverified = applies()
+    await assert.rejects(call('imageCopy:save', id, pinned, verifyPin.previewId), /Preview the current image resize before saving/)
+    assert.equal(applies(), appliesAfterUnverified, 'an unverified pin reached the engine again')
+    assert.deepEqual(await names(), filesAfterUnverified, 'an unverified pin wrote a second file')
+    // A fresh preview of the same resize still saves.
+    const fresh = await call<ImageCopyResizePreview>('imageCopy:preview', id, pinned)
+    sequence(retryOut)
+    assert.equal((await call<Saved>('imageCopy:save', id, pinned, fresh.previewId)).output, retryOut)
 
     // 4. Malformed, mixed or unsupported requests refuse in main before the engine or a dialog runs.
     id = await open()
@@ -529,7 +580,28 @@ async function main(): Promise<void> {
       ['This image target changed or is not editable. List targets again.', /PDF changed/],
       ['The image use was not found.', /image use is unavailable/],
       ['Encrypted PDFs are unsupported.', /not supported for resizing/],
-      ['Traceback: KeyError at /private/secret/client.pdf', /resize could not be completed/]
+      ['Traceback: KeyError at /private/secret/client.pdf', /resize could not be completed/],
+      // Specific refusals that end "Nothing was changed." keep their own guidance.
+      ['The enlarged footprint is not blank on the rendered page; resize refused. Nothing was changed.', /must be blank/],
+      ['Shrinking the image would expose other page content; resize refused. Nothing was changed.', /must be blank/],
+      ['Image resizes are limited to upright pages; this page is rotated. Nothing was changed.', /resized only on upright pages/],
+      ['An annotation overlaps the image\'s current or new position; resize refused. Nothing was changed.',
+        /link, comment or form field .* cannot be resized/],
+      ['Only an explicit, isolated q cm Do Q image placement can be resized. Nothing was changed.',
+        /simple, isolated placement, so it cannot be resized/],
+      ['The resize did not visibly change the page; choose a different percentage. Nothing was changed.', /larger change in size/],
+      ['The resized image would leave the visible page; choose a smaller percentage. Nothing was changed.',
+        /inside the visible page/],
+      ['scalePct must be from 10 to 400 percent. Nothing was changed.', /whole percentage from 10 to 400/],
+      ['The image use was not found. Nothing was changed.', /image use is unavailable/],
+      ['Encrypted PDFs are unsupported. Nothing was changed.', /not supported for resizing/],
+      ['The resize changed the image resource. The original PDF was not changed.', /resize could not be completed/],
+      // A changed source still says so, without engine detail.
+      ['The PDF changed. sha256 mismatch. Nothing was changed.', /PDF changed/],
+      ['The source PDF has changed since the preview. Nothing was changed.', /PDF changed/],
+      ['The image occurrence changed during selection. Nothing was changed.', /PDF changed/],
+      ['This image target changed or is not resizable. List targets again. Nothing was changed.', /PDF changed/],
+      ['The PDF changed at /private/secret/client.pdf. Nothing was changed.', /PDF changed/]
     ]
     for (const [reason, message] of explained) {
       refusal = reason

@@ -190,6 +190,7 @@ async function main(): Promise<void> {
   const move = (sha256: string, dxPt: unknown, dyPt: unknown, extra: Record<string, unknown> = {}): Record<string, unknown> =>
     ({ pageIndex: 0, targetId: TARGET, expectedSha256: sha256, operation: 'move', dxPt, dyPt, ...extra })
   const last = (cmd: string): Command | undefined => [...commands].reverse().find((command) => command.cmd === cmd)
+  const applies = (): number => commands.filter((command) => command.cmd === 'image_copy_apply').length
 
   try {
     await writeFile(source, sourceBytes)
@@ -238,7 +239,14 @@ async function main(): Promise<void> {
     assert.deepEqual(await readFile(source), sourceBytes, 'the original changed')
     assert.equal(commands.some((command) => 'replacementPath' in command && command.operation === 'move'), false)
 
-    // The reviewed preview stays pinned to one save attempt per destination; the old pin cannot be replayed elsewhere.
+    // The reviewed move is single use: the same pin cannot write a second copy.
+    const filesAfterSave = await names()
+    const appliesAfterSave = applies()
+    await assert.rejects(call('imageCopy:save', id, request, preview.previewId), /Preview the current image move before saving/)
+    assert.equal(applies(), appliesAfterSave, 'a spent pin reached the engine')
+    assert.deepEqual(await names(), filesAfterSave, 'a spent pin wrote a file')
+
+    // Continue from the saved copy; old pins and digests cannot be replayed there.
     const continued = await call<{ sourceId: string; sha256: string }>('editCopy:continue', id, saved.continueId)
     assert.equal(continued.sha256, saved.outputSha256)
     await assert.rejects(call('imageCopy:save', continued.sourceId, request, preview.previewId), /saved copy changed/)
@@ -249,6 +257,55 @@ async function main(): Promise<void> {
     const secondSaved = await call<Saved>('imageCopy:save', continued.sourceId, move(saved.outputSha256, -10, 0), again.previewId)
     assert.equal(secondSaved.output, secondOut)
     assert.equal(path.basename(String(last('image_copy_apply')!.path)), 'moved-1.pdf')
+
+    // 3b. A cancelled destination keeps the reviewed move. Any attempt that reaches the engine spends it,
+    // so neither an engine refusal nor a verification refusal can be replayed with the same preview.
+    id = await open()
+    const shaPin = (await targets(id)).sha256
+    const pinned = move(shaPin, 24, 0)
+    delete process.env.WPT_DEV_EDIT_COPY_SAVE_SEQUENCE
+    const kept = await call<ImageCopyMovePreview>('imageCopy:preview', id, pinned)
+    const cancelsBefore = saveDialogs, appliesBeforeCancel = applies(), filesBeforeCancel = await names()
+    assert.equal(await call('imageCopy:save', id, pinned, kept.previewId), null)
+    assert.equal(saveDialogs, cancelsBefore + 1, 'the save dialog was skipped')
+    assert.equal(applies(), appliesBeforeCancel, 'a cancelled save reached the engine')
+    assert.deepEqual(await names(), filesBeforeCancel, 'a cancelled save wrote a file')
+    const keptOut = out('moved-after-cancel.pdf')
+    sequence(keptOut)
+    const keptSaved = await call<Saved>('imageCopy:save', id, pinned, kept.previewId)
+    assert.equal(keptSaved.output, keptOut, 'cancel spent the reviewed move')
+
+    const refusedOut = out('moved-refused.pdf'), retryOut = out('moved-retry.pdf')
+    const refusedPin = await call<ImageCopyMovePreview>('imageCopy:preview', id, pinned)
+    sequence(refusedOut, retryOut)
+    refusal = 'The destination is not blank on the rendered page; move refused. Nothing was changed.'
+    await assert.rejects(call('imageCopy:save', id, pinned, refusedPin.previewId), /must be blank/)
+    refusal = null
+    const appliesAfterRefusal = applies()
+    await assert.rejects(call('imageCopy:save', id, pinned, refusedPin.previewId), /Preview the current image move before saving/)
+    assert.equal(applies(), appliesAfterRefusal, 'a refused pin reached the engine again')
+    assert.equal(await exists(refusedOut) || await exists(retryOut), false, 'a refused pin wrote a file')
+
+    const existsPin = await call<ImageCopyMovePreview>('imageCopy:preview', id, pinned)
+    sequence(firstOut, retryOut)
+    await assert.rejects(call('imageCopy:save', id, pinned, existsPin.previewId), /destination already exists/)
+    await assert.rejects(call('imageCopy:save', id, pinned, existsPin.previewId), /Preview the current image move before saving/)
+    assert.equal(await exists(retryOut), false, 'a pin refused for its destination wrote elsewhere')
+
+    const verifyPin = await call<ImageCopyMovePreview>('imageCopy:preview', id, pinned)
+    sequence(out('moved-unverified.pdf'), retryOut)
+    applyLie = (result) => ({ ...result, previewId: 'x' })
+    await assert.rejects(call('imageCopy:save', id, pinned, verifyPin.previewId), /could not be verified/)
+    applyLie = null
+    const filesAfterUnverified = await names(), appliesAfterUnverified = applies()
+    await assert.rejects(call('imageCopy:save', id, pinned, verifyPin.previewId), /Preview the current image move before saving/)
+    assert.equal(applies(), appliesAfterUnverified, 'an unverified pin reached the engine again')
+    assert.deepEqual(await names(), filesAfterUnverified, 'an unverified pin wrote a second file')
+    await assert.rejects(call('editCopy:continue', id, 'any-id'), /no longer the latest result/)
+    // A fresh preview of the same move still saves.
+    const fresh = await call<ImageCopyMovePreview>('imageCopy:preview', id, pinned)
+    sequence(retryOut)
+    assert.equal((await call<Saved>('imageCopy:save', id, pinned, fresh.previewId)).output, retryOut)
 
     // 4. Malformed, mixed or unsupported requests refuse in main before the engine or a dialog runs.
     id = await open()
@@ -418,7 +475,26 @@ async function main(): Promise<void> {
       ['This image target changed or is not editable. List targets again.', /PDF changed/],
       ['The image use was not found.', /image use is unavailable/],
       ['Encrypted PDFs are unsupported.', /not supported for moving/],
-      ['Traceback: KeyError at /private/secret/client.pdf', /could not be completed/]
+      ['Traceback: KeyError at /private/secret/client.pdf', /could not be completed/],
+      // Specific refusals that end "Nothing was changed." keep their own guidance.
+      ['The destination is not blank on the rendered page; move refused. Nothing was changed.', /must be blank/],
+      ['Moving the image would expose other page content; move refused. Nothing was changed.', /must be blank/],
+      ['Image moves are limited to upright pages; this page is rotated. Nothing was changed.', /upright pages/],
+      ['An annotation overlaps the image\'s current or new position; move refused. Nothing was changed.',
+        /link, comment or form field/],
+      ['Only an explicit, isolated q cm Do Q image placement can be moved. Nothing was changed.', /simple, isolated placement/],
+      ['The move did not visibly change the page; choose a larger distance. Nothing was changed.', /larger distance/],
+      ['The moved image would leave the visible page; choose a smaller distance. Nothing was changed.', /inside the visible page/],
+      ['dxPt must be at most 1440 points in either direction. Nothing was changed.', /at most 1440 points/],
+      ['The image use was not found. Nothing was changed.', /image use is unavailable/],
+      ['Encrypted PDFs are unsupported. Nothing was changed.', /not supported for moving/],
+      ['The move changed other drawing instructions. The original PDF was not changed.', /move could not be completed/],
+      // A changed source still says so, without engine detail.
+      ['The PDF changed. sha256 mismatch. Nothing was changed.', /PDF changed/],
+      ['The source PDF has changed since the preview. Nothing was changed.', /PDF changed/],
+      ['The image occurrence changed during selection. Nothing was changed.', /PDF changed/],
+      ['This image target changed or is not movable. List targets again. Nothing was changed.', /PDF changed/],
+      ['The PDF changed at /private/secret/client.pdf. Nothing was changed.', /PDF changed/]
     ]
     for (const [reason, message] of explained) {
       refusal = reason
@@ -440,8 +516,9 @@ async function main(): Promise<void> {
     const sha3 = (await targets(id)).sha256
     const plain = await call<ImageCopyMovePreview>('imageCopy:preview', id, move(sha3, 0, 18))
     const fileCount = (await names()).length
+    const savesBefore = saveDialogs
     assert.equal(await call('imageCopy:save', id, move(sha3, 0, 18), plain.previewId), null)
-    assert.equal(saveDialogs, 1, 'the save dialog was skipped')
+    assert.equal(saveDialogs, savesBefore + 1, 'the save dialog was skipped')
     assert.equal(openDialogs, opensBefore + 1, 'a move opened the PNG chooser')
     assert.equal((await names()).length, fileCount, 'a cancelled save wrote a file')
     assert.deepEqual(await readFile(source), sourceBytes, 'the original changed')

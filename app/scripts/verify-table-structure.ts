@@ -1,7 +1,8 @@
 /**
  * Behavioral checks for corrected-table structure on native tape transfers:
  * tracked subtotal rows, merged-span and row-index remapping on divider
- * inserts and joins, and duplicate column selection on append.
+ * inserts and joins, duplicate column selection on append, and column
+ * periods and OCR candidates following their original cells.
  *
  * Run from app/:
  *   npx esbuild scripts/verify-table-structure.ts --bundle --platform=node \
@@ -23,6 +24,7 @@ import {
   removeColumnBoundary,
   removeRowBoundary,
   serializeTableConfig,
+  setColumnPeriod,
   splitMergedCell,
   toggleSubtotalRow,
   toPublicTableConfig,
@@ -432,6 +434,227 @@ check('duplicate columns stay deduplicated across undo, redo, role marks and str
   const res = appendCellsToSessionTape(s, id, 'pA0', movedPicks)
   assert.equal(res.addedEntries, 4)
   assert.equal(res.linkedEntries, 4)
+})
+
+// ------------------------------- 4. column periods and OCR candidates
+
+const PERIODS: Record<number, string> = { 1: 'FY2024 Q1', 2: 'FY2024 Q2', 3: 'FY2024 Q3' }
+
+/** Candidates exactly as InteractiveTableCorrector looks them up for the selected cell. */
+function candidatesAt(config: TrackedTableConfig, r: number, c: number): string[] | undefined {
+  const cellKey = `${r}:${c}`
+  return config.ocrCandidates?.[cellKey]
+}
+
+/** Every candidate list still sits on the cell it was read for: its first entry is that cell's text. */
+function assertCandidatesFollowText(config: TrackedTableConfig): void {
+  for (const [key, list] of Object.entries(config.ocrCandidates ?? {})) {
+    const [r, c] = key.split(':').map(Number)
+    assert.equal(config.matrix[r]?.[c], list[0], `candidates ${key} sit on the cell they were read for`)
+  }
+}
+
+/** Header text to period, so each period is checked against the column it labels. */
+function periodsByHeader(config: TrackedTableConfig): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const [key, period] of Object.entries(config.columnPeriods)) out[config.matrix[0][Number(key)]] = period
+  return out
+}
+
+function periodState(columnPeriods: Record<number, string>, ocrCandidates?: Record<string, string[]>): TableEditorState {
+  return createInitialTableEditorState(QUARTERS, { headerRowCount: 1, columnPeriods, ocrCandidates })
+}
+
+check('column periods follow their columns through a column insert and a split', () => {
+  const s0 = periodState({ ...PERIODS })
+  const inserted = addColumnBoundary(s0, 0.2)
+  assert.deepEqual(inserted.config.matrix[0], ['Account', '', 'Q1', 'Q2', 'Q3'])
+  assert.deepEqual(inserted.config.columnPeriods, { 2: 'FY2024 Q1', 3: 'FY2024 Q2', 4: 'FY2024 Q3' })
+  assert.equal(inserted.config.columnPeriods[1], undefined, 'the new empty column takes no period')
+  assert.deepEqual(periodsByHeader(inserted.config), { Q1: 'FY2024 Q1', Q2: 'FY2024 Q2', Q3: 'FY2024 Q3' })
+
+  const split = addColumnBoundary(s0, 0.6)
+  assert.deepEqual(split.config.matrix[0], ['Account', 'Q1', 'Q2', '', 'Q3'])
+  assert.deepEqual(split.config.columnPeriods, { 1: 'FY2024 Q1', 2: 'FY2024 Q2', 4: 'FY2024 Q3' })
+  assert.deepEqual(periodsByHeader(split.config), { Q1: 'FY2024 Q1', Q2: 'FY2024 Q2', Q3: 'FY2024 Q3' })
+
+  // Row edits never move a column period.
+  assert.deepEqual(addRowBoundary(s0, 0.2).config.columnPeriods, PERIODS)
+  assert.deepEqual(removeRowBoundary(s0, 2).config.columnPeriods, PERIODS)
+})
+
+check('a column join keeps a period only when both parts agree and shifts the rest', () => {
+  const differing = removeColumnBoundary(periodState({ ...PERIODS }), 2)
+  assert.deepEqual(differing.config.matrix[0], ['Account', 'Q1 Q2', 'Q3'])
+  assert.deepEqual(differing.config.columnPeriods, { 2: 'FY2024 Q3' }, 'two different periods are ambiguous')
+  assert.deepEqual(periodsByHeader(differing.config), { Q3: 'FY2024 Q3' })
+
+  const agreeing = removeColumnBoundary(periodState({ 1: 'FY2024', 2: 'FY2024', 3: 'FY2023' }), 2)
+  assert.deepEqual(agreeing.config.columnPeriods, { 1: 'FY2024', 2: 'FY2023' })
+
+  const oneSided = removeColumnBoundary(periodState({ 1: 'FY2024 Q1', 3: 'FY2024 Q3' }), 1)
+  assert.deepEqual(oneSided.config.matrix[0], ['Account Q1', 'Q2', 'Q3'])
+  assert.deepEqual(oneSided.config.columnPeriods, { 2: 'FY2024 Q3' }, 'a period from one part never labels the joined data')
+  assert.deepEqual(removeColumnBoundary(periodState({ 2: 'FY2024 Q2' }), 2).config.columnPeriods, {})
+
+  // Removing a divider past the last matrix column changes no column, so no period moves.
+  const extra = createInitialTableEditorState(QUARTERS, {
+    headerRowCount: 1,
+    columnPeriods: { ...PERIODS },
+    colBoundaries: [0.05, 0.2, 0.4, 0.6, 0.8, 0.9, 0.95]
+  })
+  const outside = removeColumnBoundary(extra, 5)
+  assert.deepEqual(outside.config.matrix, QUARTERS)
+  assert.deepEqual(outside.config.columnPeriods, PERIODS)
+})
+
+const ABC_CANDIDATES: Record<string, string[]> = {
+  '0:1': ['Amount', 'Arnount'],
+  '1:1': ['100.00', '108.00'],
+  '2:1': ['200.00', '280.00'],
+  '3:1': ['300.00', '380.00']
+}
+
+check('OCR candidates follow their cells through row inserts, splits and joins', () => {
+  const s0 = createInitialTableEditorState(ABC, { headerRowCount: 1, ocrCandidates: { ...ABC_CANDIDATES } })
+  assertCandidatesFollowText(s0.config)
+
+  const inserted = addRowBoundary(s0, 0.2)
+  assert.deepEqual(inserted.config.ocrCandidates, {
+    '0:1': ['Amount', 'Arnount'], '2:1': ['100.00', '108.00'], '3:1': ['200.00', '280.00'], '4:1': ['300.00', '380.00']
+  })
+  assert.equal(candidatesAt(inserted.config, 1, 1), undefined, 'the new empty row offers no candidates')
+  assertCandidatesFollowText(inserted.config)
+
+  const split = addRowBoundary(s0, 0.38)
+  assert.deepEqual(candidatesAt(split.config, 1, 1), ['100.00', '108.00'], 'the split row keeps its own candidates')
+  assert.equal(candidatesAt(split.config, 2, 1), undefined)
+  assert.deepEqual(candidatesAt(split.config, 3, 1), ['200.00', '280.00'])
+  assertCandidatesFollowText(split.config)
+
+  const joined = removeRowBoundary(s0, 2)
+  assert.deepEqual(joined.config.matrix.map((r) => r[1]), ['Amount', '100.00 200.00', '300.00'])
+  assert.deepEqual(joined.config.ocrCandidates, { '0:1': ['Amount', 'Arnount'], '2:1': ['300.00', '380.00'] })
+  assert.equal(candidatesAt(joined.config, 1, 1), undefined, 'the joined cell drops both candidate lists')
+  assertCandidatesFollowText(joined.config)
+})
+
+const QUARTER_CANDIDATES: Record<string, string[]> = {
+  '1:1': ['10.00', '16.00'],
+  '1:2': ['20.00', '28.00'],
+  '1:3': ['30.00', '38.00'],
+  '2:3': ['31.00', '37.00']
+}
+
+check('OCR candidates follow their cells through column inserts, splits and joins', () => {
+  const s0 = periodState({ ...PERIODS }, { ...QUARTER_CANDIDATES })
+  const inserted = addColumnBoundary(s0, 0.2)
+  assert.deepEqual(inserted.config.ocrCandidates, {
+    '1:2': ['10.00', '16.00'], '1:3': ['20.00', '28.00'], '1:4': ['30.00', '38.00'], '2:4': ['31.00', '37.00']
+  })
+  assert.equal(candidatesAt(inserted.config, 1, 1), undefined)
+  assertCandidatesFollowText(inserted.config)
+
+  const split = addColumnBoundary(s0, 0.6)
+  assert.deepEqual(candidatesAt(split.config, 1, 2), ['20.00', '28.00'], 'the split column keeps its own candidates')
+  assert.equal(candidatesAt(split.config, 1, 3), undefined)
+  assert.deepEqual(candidatesAt(split.config, 1, 4), ['30.00', '38.00'])
+  assertCandidatesFollowText(split.config)
+
+  const joined = removeColumnBoundary(s0, 2)
+  assert.deepEqual(joined.config.matrix[1], ['A', '10.00 20.00', '30.00'])
+  assert.deepEqual(joined.config.ocrCandidates, { '1:2': ['30.00', '38.00'], '2:2': ['31.00', '37.00'] })
+  assert.equal(candidatesAt(joined.config, 1, 1), undefined, 'the joined cell drops both candidate lists')
+  assertCandidatesFollowText(joined.config)
+
+  // Merged cells hold joined or cleared text, so the merge drops their candidates.
+  const merged = mergeCells(s0, 1, 1, 1, 2)
+  assert.deepEqual(merged.config.ocrCandidates, { '1:3': ['30.00', '38.00'], '2:3': ['31.00', '37.00'] })
+  assert.deepEqual(undoTableEdit(merged).config.ocrCandidates, QUARTER_CANDIDATES)
+})
+
+check('ambiguous keys never collide onto a real cell or column', () => {
+  const candidates: Record<string, string[]> = {
+    ...ABC_CANDIDATES,
+    '01:1': ['bogus'],
+    '1:01': ['bogus'],
+    '1:1:0': ['bogus'],
+    '-1:1': ['bogus'],
+    '1.0:1': ['bogus'],
+    '9:9': ['bogus'],
+    '4:1': ['bogus']
+  }
+  const s0 = createInitialTableEditorState(ABC, { headerRowCount: 1, ocrCandidates: candidates })
+  const inserted = addRowBoundary(s0, 0.2)
+  assert.deepEqual(inserted.config.ocrCandidates, {
+    '0:1': ['Amount', 'Arnount'], '2:1': ['100.00', '108.00'], '3:1': ['200.00', '280.00'], '4:1': ['300.00', '380.00']
+  }, 'non-canonical and outside keys are dropped, never merged into or shifted onto a real cell')
+  assertCandidatesFollowText(inserted.config)
+  const joined = removeRowBoundary(s0, 3)
+  assert.deepEqual(joined.config.ocrCandidates, { '0:1': ['Amount', 'Arnount'], '1:1': ['100.00', '108.00'] })
+
+  const periods = Object.fromEntries([
+    ['1', 'FY2024 Q1'], ['01', 'bogus'], ['-1', 'bogus'], ['1.5', 'bogus'], ['4', 'bogus'], ['9', 'bogus']
+  ]) as Record<number, string>
+  const shifted = addColumnBoundary(periodState(periods), 0.2)
+  assert.deepEqual(shifted.config.columnPeriods, { 2: 'FY2024 Q1' })
+  assert.deepEqual(removeColumnBoundary(periodState(periods), 3).config.columnPeriods, { 1: 'FY2024 Q1' })
+
+  // A period can only be set on a real column.
+  const s1 = periodState({})
+  assert.equal(setColumnPeriod(s1, 4, 'FY2025'), s1)
+  assert.equal(setColumnPeriod(s1, -1, 'FY2025'), s1)
+  assert.equal(setColumnPeriod(s1, 1.5, 'FY2025'), s1)
+})
+
+check('periods and candidates follow history, subtotal marks and the public save', () => {
+  const periods = { ...PERIODS }
+  const candidates = { ...QUARTER_CANDIDATES }
+  const s0 = periodState(periods, candidates)
+  const s1 = addColumnBoundary(s0, 0.2)
+  const s2 = removeRowBoundary(s1, 3)
+  assert.deepEqual(s2.config.columnPeriods, { 2: 'FY2024 Q1', 3: 'FY2024 Q2', 4: 'FY2024 Q3' })
+  assert.deepEqual(s2.config.ocrCandidates, { '1:2': ['10.00', '16.00'], '1:3': ['20.00', '28.00'], '1:4': ['30.00', '38.00'] })
+  assertCandidatesFollowText(s2.config)
+  // No edit mutates an earlier state or the caller's objects.
+  assert.deepEqual(periods, PERIODS)
+  assert.deepEqual(candidates, QUARTER_CANDIDATES)
+  assert.deepEqual(s0.config.columnPeriods, PERIODS)
+  assert.deepEqual(s0.config.ocrCandidates, QUARTER_CANDIDATES)
+
+  const back1 = undoTableEdit(s2)
+  assert.deepEqual(back1.config.columnPeriods, s1.config.columnPeriods)
+  assert.deepEqual(back1.config.ocrCandidates, s1.config.ocrCandidates)
+  const back0 = undoTableEdit(back1)
+  assert.deepEqual(back0.config.columnPeriods, PERIODS)
+  assert.deepEqual(back0.config.ocrCandidates, QUARTER_CANDIDATES)
+  const forward = redoTableEdit(redoTableEdit(back0))
+  assert.deepEqual(forward.config.columnPeriods, s2.config.columnPeriods)
+  assert.deepEqual(forward.config.ocrCandidates, s2.config.ocrCandidates)
+
+  // A period set by the reviewer follows its column and undoes cleanly.
+  const set = setColumnPeriod(periodState({}), 2, 'FY2024')
+  const setSplit = addColumnBoundary(set, 0.2)
+  assert.deepEqual(setSplit.config.columnPeriods, { 3: 'FY2024' })
+  assert.deepEqual(undoTableEdit(setSplit).config.columnPeriods, { 2: 'FY2024' })
+
+  // Subtotal marks and candidates shift together on a row split.
+  const marked = toggleSubtotalRow(s0, 2)
+  const rowSplit = addRowBoundary(marked, 0.38)
+  assert.deepEqual(rowSplit.config.subtotalRows, [3])
+  assert.deepEqual(candidatesAt(rowSplit.config, 3, 3), ['31.00', '37.00'])
+  assertCandidatesFollowText(rowSplit.config)
+
+  // The public save carries the remapped periods and candidates, never the private fields.
+  const pub = toPublicTableConfig(s2.config)
+  assert.deepEqual(pub.columnPeriods, s2.config.columnPeriods)
+  assert.deepEqual(pub.ocrCandidates, s2.config.ocrCandidates)
+  assert.equal('sourceAlignment' in pub, false)
+  const reopened = deserializeTableConfig(serializeTableConfig(toggleSubtotalRow(s2, 1).config))
+  assert.deepEqual(reopened.columnPeriods, s2.config.columnPeriods)
+  assert.deepEqual(reopened.ocrCandidates, s2.config.ocrCandidates)
+  assert.equal('subtotalRows' in reopened, false)
+  assert.equal('sourceAlignment' in reopened, false)
 })
 
 if (failures) {

@@ -229,6 +229,14 @@ function sameResizeEdit(a: ImageCopyResizeEdit, b: ImageCopyResizeEdit): boolean
     a.pageIndex === b.pageIndex && a.targetId === b.targetId && a.scalePct === b.scalePct
 }
 
+/**
+ * A move or resize refusal that means the source PDF, or the chosen image use in it, changed.
+ * Only a changed subject counts, so a specific refusal that merely ends "Nothing was changed."
+ * (or "The original PDF was not changed.") keeps its own guidance.
+ */
+const SOURCE_CHANGED =
+  /\b(?:PDF|source|file|document|target|occurrence)\s+(?:has\s+been\s+|has\s+|was\s+)?changed\b|sha.?256|fingerprint|revision/i
+
 function sameRect(a: readonly number[], b: readonly number[]): boolean {
   return a.length === b.length && a.every((value, index) => value === b[index])
 }
@@ -424,7 +432,7 @@ export function registerEditCopyIpc({ assertTrusted, runEngine, dialog, defaultD
     const reason = response.error ?? ''
     if (/preview changed|preview the image/i.test(reason))
       throw new Error('The preview changed. Preview the image move again.')
-    if (/changed|sha.?256|fingerprint|revision/i.test(reason))
+    if (SOURCE_CHANGED.test(reason))
       throw new Error('The PDF changed. Choose the file again.')
     if (/destination already exists|choose a new filename/i.test(reason))
       throw new Error('That destination already exists. Choose a new PDF filename.')
@@ -464,7 +472,7 @@ export function registerEditCopyIpc({ assertTrusted, runEngine, dialog, defaultD
     const reason = response.error ?? ''
     if (/preview changed|preview the image/i.test(reason))
       throw new Error('The preview changed. Preview the image resize again.')
-    if (/changed|sha.?256|fingerprint|revision/i.test(reason))
+    if (SOURCE_CHANGED.test(reason))
       throw new Error('The PDF changed. Choose the file again.')
     if (/destination already exists|choose a new filename/i.test(reason))
       throw new Error('That destination already exists. Choose a new PDF filename.')
@@ -842,6 +850,9 @@ export function registerEditCopyIpc({ assertTrusted, runEngine, dialog, defaultD
     if (!output) return null
     if (await sourceFor(event, id) !== source || source.preview !== pin)
       throw new Error('Preview the current image move again.')
+    // The reviewed move authorizes one save attempt. Spend it before the engine runs, so neither an
+    // engine refusal nor a verification refusal leaves it replayable. Only a cancel keeps it.
+    delete source.preview
     const saved = await moveEngine({ cmd: 'image_copy_apply', path: source.canonical, operation: 'move',
       pageIndex: pin.edit.pageIndex, targetId: pin.edit.targetId, expectedSha256: pin.edit.expectedSha256,
       dxPt: pin.edit.dxPt, dyPt: pin.edit.dyPt, actor: 'user', previewId: pin.previewId, output })
@@ -885,11 +896,12 @@ export function registerEditCopyIpc({ assertTrusted, runEngine, dialog, defaultD
     if (!output) return null
     if (await sourceFor(event, id) !== source || source.preview !== pin)
       throw new Error('Preview the current image resize again.')
+    // The reviewed resize authorizes one save attempt. Spend it before the engine runs, so neither an
+    // engine refusal nor a verification refusal leaves it replayable. Only a cancel keeps it.
+    delete source.preview
     const saved = await resizeEngine({ cmd: 'image_copy_apply', path: source.canonical, operation: 'resize',
       pageIndex: pin.edit.pageIndex, targetId: pin.edit.targetId, expectedSha256: pin.edit.expectedSha256,
       scalePct: pin.edit.scalePct, actor: 'user', previewId: pin.previewId, output })
-    // The reviewed resize authorizes one written copy. Another save needs a fresh preview.
-    if (source.preview === pin) delete source.preview
     const outputSha256 = (saved as Partial<EditCopySaved> | null)?.outputSha256
     if ((saved as Partial<EditCopySaved> | null)?.output !== output ||
         typeof outputSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(outputSha256) ||
