@@ -2939,7 +2939,9 @@ export default function App(): React.JSX.Element {
       // will look fine, and some of them will be in the wrong place. Say that
       // plainly rather than opening quietly.
       const moved = !res.geometryMatches
-      const changedEvidenceCount = res.changedEvidencePageIds.length
+      // Only tape-linked pages disable source jumps. A changed signed page shows
+      // as a changed sign-off in Review instead.
+      const changedEvidenceCount = res.changedLinkedEvidencePageIds.length
 
       return commitOpen(
         nextSession,

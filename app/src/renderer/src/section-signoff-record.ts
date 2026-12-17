@@ -26,6 +26,10 @@ export const SIGNOFF_PAGE_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/
 export const SIGNOFF_ID_PATTERN = /^so_[0-9]{1,16}$/
 export const SIGNOFF_TITLE_MAX = 240
 export const SIGNOFF_PAGES_MAX = 10000
+/** Saved sign-off records per binder. A save or reopen refuses more. */
+export const SIGNOFF_RECORDS_MAX = 10000
+/** Earlier sign-offs one record can supersede. */
+export const SIGNOFF_SUPERSEDES_MAX = 1000
 
 /** A real proleptic Gregorian calendar date written as YYYY-MM-DD. */
 export function validSignoffDate(value: unknown): value is string {
@@ -62,12 +66,12 @@ export const sectionSignoffSchema = z.object({
   title: z.string().refine((value) => codePoints(value) >= 1 && codePoints(value) <= SIGNOFF_TITLE_MAX,
     'invalid section title snapshot'),
   pages: z.array(signoffPageSchema).min(1).max(SIGNOFF_PAGES_MAX),
-  supersedes: z.array(z.string().regex(SIGNOFF_ID_PATTERN)).min(1).max(1000).optional()
+  supersedes: z.array(z.string().regex(SIGNOFF_ID_PATTERN)).min(1).max(SIGNOFF_SUPERSEDES_MAX).optional()
 }).strict()
 
 export type SectionSignoff = z.infer<typeof sectionSignoffSchema>
 
-export const sectionSignoffsSchema = z.array(sectionSignoffSchema).max(10000).superRefine((items, ctx) => {
+export const sectionSignoffsSchema = z.array(sectionSignoffSchema).max(SIGNOFF_RECORDS_MAX).superRefine((items, ctx) => {
   const seen = new Map<string, { index: number; role: SignoffRole }>()
   const supersededBy = new Map<string, string>()
   items.forEach((item, index) => {

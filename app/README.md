@@ -499,19 +499,43 @@ annotation reads `ABC (AI)`.
 
 The Review center's Coverage tab lists each top-level bookmarked section with
 its preparer and reviewer sign-off. A person signs with a role, initials and a
-date. Agents have no sign-off tool, a sign-off is refused while an AI run is
-attached, and a live agent update that would add, change or remove one is
-refused.
+date.
+
+Only a person can sign:
+
+- No agent tool signs.
+- The only way to sign is the Review center control in the app window.
+- The saved record has no agent form.
+- A live agent update that would add, change or remove a sign-off is refused.
+
+The app also refuses to sign while its own session has an AI run open
+(`activeRun`). That run marker is local to one process. It is not set in the
+app window while an agent is connected through MCP, so it does not detect a
+connected agent. It is a backstop, not the control that keeps signing human.
 
 - A sign-off belongs to the exact pages of the section, in order, and to each
   page's source fingerprint and page index. Bookmark keys, titles and positions
   only locate the section on screen. Renaming a section, moving a whole section
   or rotating a page keeps the sign-off current.
-- Adding, removing or reordering a section's pages, or changed page evidence
-  after reopen, marks the sign-off as changed. It is never moved to another
-  section. Send-out review lists it as needing attention, and signing the
+- Adding, removing or reordering a section's pages marks the sign-off as
+  changed. So does changed page evidence found at reopen. It is never moved to
+  another section. Send-out review lists it as needing attention. Signing the
   section again requires confirming which earlier sign-off it replaces. The
   earlier record is kept and marked superseded.
+- Every page a sign-off names is checked at reopen, whether or not a tape links
+  to it. Save records each signed page's printed text and positions. Reopen
+  compares them. LedgerPDF's own Edit a copy history (text and image
+  replacements) is compared too. An unchanged save and reopen keeps each page's
+  original evidence identity, so its sign-offs stay current. Only the changed
+  pages get a new identity, so only the sign-offs covering them need attention.
+  A changed signed page with no linked tape does not disable source jumps or
+  block another Edit a copy.
+- Binders signed before this check have no text record for signed pages that
+  no tape links to. They reopen current. Their Edit a copy history still flags
+  a later LedgerPDF edit, and the next Save records the text.
+- Signing is refused, with nothing recorded, when the binder could not then be
+  saved or reopened. That covers more than 10,000 sign-off records, more than
+  1,000 earlier sign-offs replaced by one, and an exhausted ID counter.
 - A sign-off is separate from page status (including Reviewed), marks, footing
   decisions and open exceptions. None of them changes the others.
 - A signed binder uses format 15, so older builds refuse the file rather than

@@ -56,6 +56,10 @@ _SIGNOFF_PAGE_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 _SHA256_HEX = re.compile(r"[a-f0-9]{64}")
 _CALENDAR_DATE = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})")
 _MAX_SAFE_INTEGER = 9_007_199_254_740_991
+#: Envelope flag: `evidence_text_v1` also covers every live page a section
+#: sign-off names. Envelopes written before this flag hash tape-linked pages
+#: only, so a signed page they never measured is not reported as changed text.
+EVIDENCE_SIGNED_KEY = "evidence_signed_v1"
 
 #: Annotations generated from the editable session carry `/WPT_Data`.
 WPT_DATA = Name("/WPT_Data")
@@ -392,6 +396,8 @@ def _envelope_bytes(session: dict, pdf: pikepdf.Pdf) -> bytes:
     evidence = _evidence_text_fingerprints(pdf, session)
     if evidence:
         envelope["evidence_text_v1"] = evidence
+    if _signed_page_ids(session):
+        envelope[EVIDENCE_SIGNED_KEY] = True
     edit_revisions = _evidence_edit_revisions(pdf)
     if edit_revisions:
         envelope["evidence_edit_v2"] = edit_revisions
@@ -399,14 +405,14 @@ def _envelope_bytes(session: dict, pdf: pikepdf.Pdf) -> bytes:
 
 
 def _evidence_text_fingerprints(pdf: pikepdf.Pdf, session: dict) -> dict[str, str]:
-    """Bind linked pages to printed text and positions across portable save/reopen.
+    """Bind evidence pages to printed text and positions across portable save/reopen.
 
     The page grid alone cannot distinguish two statements of the same size.
-    Check only pages carrying source figures. Compression and object numbers
-    do not affect the extracted text, and newly drawn tape annotations do not
-    enter PDFium's page text.
+    Check only pages carrying source figures or named by a section sign-off.
+    Compression and object numbers do not affect the extracted text, and newly
+    drawn tape annotations do not enter PDFium's page text.
     """
-    targets = _linked_page_ids(session)
+    targets = _evidence_page_ids(session)
     wanted = [(i, p["id"]) for i, p in enumerate(session.get("pages", [])) if p["id"] in targets]
     if not wanted:
         return {}
@@ -475,6 +481,28 @@ def _linked_page_ids(session: dict) -> set[str]:
               and isinstance(tape["footing"].get("statedSource"), dict)
               and isinstance(tape["footing"]["statedSource"].get("page"), str)}
     return addends | stated
+
+
+def _signed_page_ids(session: dict) -> set[str]:
+    """Live pages named by any section sign-off, with or without a linked tape.
+
+    Removed pages stay in a sign-off as history; they have no printed text to
+    measure and are already reported by the renderer as a changed section.
+    """
+    signoffs = session.get("sectionSignoffs")
+    if not isinstance(signoffs, list):
+        return set()
+    named = {page["id"] for record in signoffs if isinstance(record, dict)
+             and isinstance(record.get("pages"), list) for page in record["pages"]
+             if isinstance(page, dict) and isinstance(page.get("id"), str)}
+    live = {page["id"] for page in session.get("pages", [])
+            if isinstance(page, dict) and isinstance(page.get("id"), str)}
+    return named & live
+
+
+def _evidence_page_ids(session: dict) -> set[str]:
+    """Every page whose evidence identity must be re-proven on reopen."""
+    return _linked_page_ids(session) | _signed_page_ids(session)
 
 
 # -------------------------------------------------------------------- writing
@@ -624,20 +652,28 @@ def read_session(pdf: pikepdf.Pdf) -> dict:
     recorded = (envelope.get("binder_fingerprint") or {}).get("sha256")
     actual = page_geometry_fingerprint(pdf)
     changed_evidence_page_ids: list[str] = []
+    changed_linked_page_ids: list[str] = []
     if best["payload_intact"]:
-        targets = _linked_page_ids(best["session"])
+        linked = _linked_page_ids(best["session"])
+        signed = _signed_page_ids(best["session"])
+        targets = linked | signed
         expected = envelope.get("evidence_text_v1", {})
+        # An older envelope measured linked pages only. Its signed pages are
+        # checked where a hash exists and otherwise by the edit map below, so
+        # an unchanged existing binder does not reopen with stale sign-offs.
+        text_targets = linked | (signed if envelope.get(EVIDENCE_SIGNED_KEY) is True else
+                                 {pid for pid in signed if isinstance(expected, dict) and pid in expected})
         measured = _evidence_text_fingerprints(pdf, best["session"])
         # Missing envelope evidence on a claimed linked page fails closed for
         # that jump, while the intact editable session and its review record
         # remain available. Old binders without linked pages have no targets.
         if not isinstance(expected, dict):
-            changed_evidence_page_ids = sorted(targets)
+            changed = set(targets)
         else:
-            changed_evidence_page_ids = sorted(
-                pid for pid in targets if not isinstance(expected.get(pid), str)
+            changed = {
+                pid for pid in text_targets if not isinstance(expected.get(pid), str)
                 or expected[pid] != measured.get(pid)
-            )
+            }
         # Native-text hashes cannot see changed image pixels. The cumulative
         # edit map also keeps earlier page edits when a later edit replaces the
         # immediate-parent provenance record. Source fingerprints in each tape
@@ -649,11 +685,14 @@ def read_session(pdf: pikepdf.Pdf) -> dict:
         except ValueError:
             measured_edits = None
         if not isinstance(expected_edits, dict) or measured_edits is None:
-            changed_evidence_page_ids = sorted(targets)
+            changed = set(targets)
         else:
-            changed_evidence_page_ids = sorted(set(changed_evidence_page_ids) | {
-                pid for pid in targets if expected_edits.get(pid) != measured_edits.get(pid)
-            })
+            changed |= {pid for pid in targets if expected_edits.get(pid) != measured_edits.get(pid)}
+        # Every changed evidence page gets a new identity on reopen, which is
+        # what turns an affected sign-off from current to changed. Only the
+        # linked subset disables source jumps.
+        changed_evidence_page_ids = sorted(changed)
+        changed_linked_page_ids = sorted(changed & linked)
 
     return {
         "found": True,
@@ -663,6 +702,7 @@ def read_session(pdf: pikepdf.Pdf) -> dict:
         "recorded_fingerprint": recorded,
         "actual_fingerprint": actual,
         "changed_evidence_page_ids": changed_evidence_page_ids,
+        "changed_linked_evidence_page_ids": changed_linked_page_ids,
         "written_by": envelope.get("written_by"),
         **({"session": best["session"]} if best["payload_intact"] else {}),
     }

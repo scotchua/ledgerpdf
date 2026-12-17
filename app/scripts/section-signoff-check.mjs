@@ -1,15 +1,20 @@
-// Section sign-off: identity, independence, human-only, persistence and review surfaces.
-// Synthetic input only. No GUI, network or engine process.
+// Section sign-off: identity, independence, human-only, persistence, limits,
+// section-span exactness, performance and review surfaces.
+// Synthetic input only. No GUI, network or engine process; the engine-backed
+// save/edit/reopen path is section-signoff-engine-check.ts.
 import assert from 'node:assert/strict'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import {
-  SESSION_FORMAT_VERSION, addMark, deletePages, moveBookmarkSection, movePages, newSession, parseSession,
-  rebindToBinder, rotatePages, setBookmarkTitle, setPageStatus, toSaved, addTape, compareTapeToStated
+  SESSION_FORMAT_VERSION, addMark, bookmarkSection, buildBookmarks, deletePages, moveBookmarkSection, movePages,
+  newSession, parseSession, rebindToBinder, rotatePages, setBookmarkTitle, setPageStatus, toSaved, addTape,
+  compareTapeToStated
 } from '../src/renderer/src/session'
 import {
-  commitHumanSectionSignoff, liveSignoffChange, sectionSignoffSummary, signSection, signoffSections
+  commitHumanSectionSignoff, liveSignoffChange, sectionSignoffSummary, signSection, signoffSections,
+  topLevelSectionPages
 } from '../src/renderer/src/section-signoff'
+import { SIGNOFF_RECORDS_MAX, SIGNOFF_SUPERSEDES_MAX } from '../src/renderer/src/section-signoff-record'
 import { dispositionFootingException } from '../src/renderer/src/footing-exceptions'
 import { reviewSnapshot } from '../src/renderer/src/review'
 import { ReviewCenter } from '../src/renderer/src/components/ReviewCenter'
@@ -302,7 +307,8 @@ for (const [label, extra, pattern] of [
     [[first.id, 'current', 'o:binder:0'], [reviewerId, 'current', 'o:binder:0']])
   assert.deepEqual(reviewSnapshot(rebound.session).readiness.filter((item) => item.kind === 'section-signoffs-changed'), [])
 
-  // The engine reports changed evidence on a page: the signature is shown as changed, not moved.
+  // Model contract only: given a changed page, the signature is shown as changed, not moved.
+  // That the engine reports it (text, image, no linked tape) is proven in section-signoff-engine-check.ts.
   const changedEvidence = rebindToBinder(reopened.session, probe, '/synthetic/binder.pdf', 'binder.pdf', ['pg_2'])
   const changedView = sectionSignoffSummary(changedEvidence.session).views[0]
   assert.equal(changedView.state, 'evidence-changed')
@@ -356,4 +362,115 @@ for (const [label, extra, pattern] of [
   assert.ok(changedCenter.includes('earlier sign-offs not counted as current'))
 }
 
-console.log('section sign-off: identity, independence, human-only, persistence and review surfaces passed')
+// ------------------------------------- persisted limits are refused before commit
+{
+  const gone = (id, role, pages = [{ id: 'pg_gone', fingerprint: A, sourceIndex: 0 }], extra = {}) =>
+    ({ ...first, id, role, title: 'Removed', pages, ...extra })
+  const roundTrips = (next) => {
+    const reopened = parseSession(JSON.parse(JSON.stringify(toSaved(next))))
+    assert.ok('session' in reopened, reopened.error)
+    assert.deepEqual(reopened.session.sectionSignoffs, next.sectionSignoffs)
+  }
+
+  // Record count: the 10,000th record is accepted and saved; a 10,001st is refused, not committed.
+  const fillers = Array.from({ length: SIGNOFF_RECORDS_MAX - 1 }, (_, i) => gone(`so_${i + 1}`, 'reviewer'))
+  const almostFull = { ...base, seq: 20000, sectionSignoffs: fillers }
+  const filled = signed(sign(almostFull, 'schedule', 'preparer', 'PR')).session
+  assert.equal(filled.sectionSignoffs.length, SIGNOFF_RECORDS_MAX)
+  roundTrips(filled)
+  const overflow = sign(filled, 'schedule', 'reviewer', 'RV')
+  assert.match(overflow.error ?? '', /maximum of 10000 section sign-offs/)
+  assert.throws(() => toSaved({ ...filled, sectionSignoffs: [...filled.sectionSignoffs, gone('so_30000', 'reviewer')] }),
+    /sign-offs are damaged/, 'the save boundary refuses exactly what signing now refuses first')
+  const store = { state: filled, writes: 0, read: () => store.state,
+    commit: (prior, next) => { if (store.state !== prior) return false; store.state = next; store.writes += 1; return true } }
+  const blocked = commitHumanSectionSignoff(store, { sectionKey: 'f:src_2', role: 'reviewer', initials: 'RV',
+    date: '2026-12-15', seenToken: sectionNamed(filled, 'schedule').token, today: TODAY })
+  assert.ok(!blocked.ok && store.writes === 0 && store.state === filled)
+  assert.equal(sign(filled, 'schedule', 'preparer', 'PR').unchanged, true, 'an identical retry is still a no-op at the limit')
+
+  // Supersedes: 1,000 named replacements are saved; 1,001 are refused.
+  const stale = (count) => Array.from({ length: count }, (_, i) =>
+    gone(`so_${i + 1}`, 'preparer', [{ id: 'pg_3', fingerprint: B, sourceIndex: 0 }]))
+  const atLimit = { ...base, seq: 5000, sectionSignoffs: stale(SIGNOFF_SUPERSEDES_MAX) }
+  const replaced = signed(sign(atLimit, 'schedule', 'preparer', 'PR',
+    { supersedes: atLimit.sectionSignoffs.map((record) => record.id) })).session
+  assert.equal(replaced.sectionSignoffs.at(-1).supersedes.length, SIGNOFF_SUPERSEDES_MAX)
+  roundTrips(replaced)
+  const overLimit = { ...base, seq: 5000, sectionSignoffs: stale(SIGNOFF_SUPERSEDES_MAX + 1) }
+  const tooMany = sign(overLimit, 'schedule', 'preparer', 'PR',
+    { supersedes: overLimit.sectionSignoffs.map((record) => record.id) })
+  assert.match(tooMany.error ?? '', /at most 1000 earlier sign-offs; this one would replace 1001/)
+
+  // IDs: the last safe counter value still saves; past it nothing is recorded.
+  const lastId = signed(sign({ ...base, seq: Number.MAX_SAFE_INTEGER - 1 }, 'lead', 'preparer', 'PR')).session
+  assert.equal(lastId.sectionSignoffs[0].id, `so_${Number.MAX_SAFE_INTEGER}`)
+  roundTrips(lastId)
+  assert.match(sign({ ...base, seq: Number.MAX_SAFE_INTEGER }, 'lead', 'preparer', 'PR').error ?? '', /no sign-off ID left/)
+}
+
+// ------------------------------- one outline build, exactly bookmarkSection's spans
+{
+  let state = 0x2545f491
+  const random = () => { state ^= state << 13; state ^= state >>> 17; state ^= state << 5; return (state >>> 0) / 4294967296 }
+  const pick = (n) => Math.floor(random() * n)
+  const randomSession = () => {
+    const sources = []
+    let pages = []
+    const sourceCount = 1 + pick(4)
+    for (let s = 0; s < sourceCount; s++) {
+      const nPages = 1 + pick(4)
+      const nodes = (depth) => Array.from({ length: pick(depth ? 2 : 4) }, () => ({
+        title: `o${pick(9)}`, destPage: random() < 0.15 ? null : pick(nPages + 1), children: depth < 2 ? nodes(depth + 1) : []
+      }))
+      sources.push({ id: `src_${s}`, path: `/synthetic/${s}.pdf`, name: `doc${s}.pdf`, nPages, kind: 'pdf',
+        outline: nodes(0), fingerprint: { sha256: A, size: 1, mtime_ns: 1 } })
+      for (let i = 0; i < nPages; i++) pages.push({ id: `p${s}_${i}`, source: `src_${s}`, index: i, rotate: 0 })
+    }
+    for (let i = pages.length - 1; i > 0; i--) { const j = pick(i + 1); [pages[i], pages[j]] = [pages[j], pages[i]] }
+    pages = pages.filter((_, i) => i === 0 || random() > 0.1)
+    const anyPage = () => pages[pick(pages.length)].id
+    // Duplicate user IDs, section dividers, nesting and backward re-targets all occur.
+    const bookmarks = Array.from({ length: pick(5) }, () => ({ id: `bm${pick(3)}`, page: anyPage(), title: `u${pick(9)}`,
+      depth: pick(3), ...(random() < 0.4 ? { section: true } : {}) }))
+    const bookmarkPages = {}
+    if (random() < 0.5) bookmarkPages[`f:src_${pick(sourceCount)}`] = anyPage()
+    if (random() < 0.3) bookmarkPages['o:src_0:0'] = anyPage()
+    return { ...newSession(), seq: 1, sources, pages, bookmarks, bookmarkPages }
+  }
+  for (let trial = 0; trial < 500; trial++) {
+    const sample = randomSession()
+    const tree = buildBookmarks(sample, { pageCounts: false })
+    const expected = tree.map((node) => bookmarkSection(sample, node.key))
+    assert.deepEqual(topLevelSectionPages(sample, tree), expected, `trial ${trial}`)
+    assert.deepEqual(signoffSections(sample).map((section) => [section.key, section.pageIds]),
+      tree.flatMap((node, index) => expected[index].length ? [[node.key, expected[index]]] : []), `sections, trial ${trial}`)
+  }
+
+  // A large unsigned binder after an ordinary edit: one review summary stays well inside one frame budget class.
+  const count = 1500
+  const sources = Array.from({ length: count }, (_, i) => ({ id: `src_${i}`, path: `/synthetic/${i}.pdf`, name: `ws${i}.pdf`,
+    nPages: 2, kind: 'pdf', outline: [], fingerprint: { sha256: A, size: 1, mtime_ns: 1 } }))
+  const pages = sources.flatMap((source, i) => [0, 1].map((index) => ({ id: `pg_${i}_${index}`, source: source.id, index, rotate: 0 })))
+  const large = setPageStatus({ ...newSession(), seq: 1, sources, pages }, [pages[0].id], 'open', 'AB')
+  const started = performance.now()
+  const summary = sectionSignoffSummary(large)
+  const elapsed = performance.now() - started
+  assert.equal(summary.sections.length, count)
+  assert.equal(summary.recorded, 0)
+  for (const at of [0, 1, 777, count - 1]) {
+    assert.deepEqual(summary.sections[at].pageIds, bookmarkSection(large, summary.sections[at].key))
+  }
+  assert.ok(elapsed < 2000, `a ${count}-section summary took ${Math.round(elapsed)} ms`)
+  // The same binder with sign-offs on every section is still bounded.
+  const records = summary.sections.slice(0, 500).map((section, i) => ({ ...first, id: `so_${i + 2}`,
+    title: section.title, pages: section.evidence }))
+  const signedLarge = { ...large, seq: 600, sectionSignoffs: records }
+  const signedStarted = performance.now()
+  const signedSummary = sectionSignoffSummary(signedLarge)
+  assert.ok(performance.now() - signedStarted < 2000)
+  assert.equal(signedSummary.stale.length, 0)
+  assert.equal(signedSummary.sections.filter((section) => section.preparer).length, 500)
+}
+
+console.log('section sign-off: identity, independence, human-only, persistence, limits, spans and review surfaces passed')

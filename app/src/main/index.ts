@@ -740,6 +740,7 @@ async function openBinderAt(target: string): Promise<unknown> {
       payload_intact?: boolean
       geometry_matches?: boolean
       changed_evidence_page_ids?: string[]
+      changed_linked_evidence_page_ids?: string[]
       session?: unknown
     }
 
@@ -817,6 +818,11 @@ async function openBinderAt(target: string): Promise<unknown> {
       changedEvidencePageIds: Array.isArray(info.changed_evidence_page_ids)
         ? info.changed_evidence_page_ids.filter((id): id is string => typeof id === 'string')
         : [],
+      // The tape-linked subset. An older engine without it reports linked pages only.
+      changedLinkedEvidencePageIds: (Array.isArray(info.changed_linked_evidence_page_ids)
+        ? info.changed_linked_evidence_page_ids
+        : Array.isArray(info.changed_evidence_page_ids) ? info.changed_evidence_page_ids : [])
+        .filter((id): id is string => typeof id === 'string'),
       ...(pendingAutosave !== undefined ? { pendingAutosave } : {})
     }
 }
