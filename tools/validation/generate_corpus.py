@@ -496,6 +496,13 @@ def _generate_one(task: tuple[str, str, int, int, str]) -> dict[str, Any]:
         c.linkURL("https://example.invalid/workpaper", (72, 540, 212, 590), relative=0)
         c.save()
 
+    rel_posix = out_path.name
+    for anchor in (f"{split_name}_corpus/",):
+        posix_all = out_path.as_posix()
+        if anchor in posix_all:
+            rel_posix = anchor + posix_all.split(anchor, 1)[1]
+            break
+
     digest = sha256(out_path.read_bytes()).hexdigest()
     return {
         "docId": doc_id,
@@ -504,7 +511,8 @@ def _generate_one(task: tuple[str, str, int, int, str]) -> dict[str, Any]:
         "generator": generator,
         "expectedBehavior": expected_behavior,
         "sha256": digest,
-        "path": str(out_path),
+        "relPath": rel_posix,
+        "path": rel_posix,
         "meta": extra_meta,
     }
 
@@ -543,6 +551,8 @@ def main() -> int:
     assert len(all_shas) == len(main_records) + len(heldout_records), "Cross-split SHA collision!"
 
     main_manifest = {
+        "manifestVersion": 2,
+        "portable": True,
         "split": "main",
         "platform": platform.platform(),
         "quartzAvailable": HAVE_QUARTZ,
@@ -551,6 +561,8 @@ def main() -> int:
         "records": main_records,
     }
     heldout_manifest = {
+        "manifestVersion": 2,
+        "portable": True,
         "split": "heldout_frozen",
         "platform": platform.platform(),
         "quartzAvailable": HAVE_QUARTZ,
