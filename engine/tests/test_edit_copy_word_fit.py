@@ -758,7 +758,14 @@ def test_suffix_length_change_matches_writers_own_corrected_line(tmp_path, repla
     note_before, note_after = _phrase(listing, "Paid draft note"), _phrase(again, "Paid draft note")
     assert len(note_before) == len(note_after)
     for note in note_after:
+        if "wordStart" in note:
+            # The inner word "draft" is its own target: it never respells the final word.
+            assert note["text"][note["wordStart"]:note["wordEnd"]] == "draft"
+            with pytest.raises(ValueError, match="selected lowercase word"):
+                edit_copy_preview(_spec(output, again, note, "Paid draft nate"))
+            continue
         assert edit_copy_preview(_spec(output, again, note, "Paid draft nate"))["after"] == "Paid draft nate"
+    assert [n for n in note_after if "wordStart" not in n]
 
     with pikepdf.open(output) as pdf:
         record = read_edit_provenance(pdf)

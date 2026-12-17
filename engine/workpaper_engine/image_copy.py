@@ -3,6 +3,11 @@
 Only simple, opaque, page-level RGB image draws are eligible. The selected Do
 operator is rebound to a private image resource; the original XObject and all
 of its other uses remain untouched. This is an edit, not a redaction.
+
+The opt-in ``operation: 'move'`` translates one isolated occurrence instead;
+see image_move for its narrower admission rules. The separate opt-in
+``operation: 'resize'`` scales one such occurrence about its fixed center;
+see image_resize, which reuses the same gates.
 """
 from __future__ import annotations
 
@@ -220,6 +225,31 @@ def _targets(data: bytes, digest: str, index: int):
         raise
 
 
+def _visible_page_size(data: bytes, index: int, page) -> dict:
+    """Visible page width and height in PDF points, only where a move uses the same geometry.
+
+    Mirrors image_move: an upright page with the default user unit whose own crop
+    box sits inside its media box, measured identically by the renderer. Anything
+    else (rotated, scaled, inherited or disagreeing geometry) omits both sizes.
+    """
+    from .image_move import _upright_page
+
+    try:
+        with pikepdf.open(BytesIO(data)) as pdf:
+            geom, _ = _upright_page(pdf, index)
+        if page.get_rotation() != 0:
+            return {}
+        width, height = (float(v) for v in page.get_size())
+    except (ValueError, TypeError, OverflowError, pikepdf.PdfError, pdfium.PdfiumError):
+        return {}
+    crop_w, crop_h = float(geom.crop_w), float(geom.crop_h)
+    if not all(math.isfinite(v) and v > 0 for v in (crop_w, crop_h, width, height)):
+        return {}
+    if abs(width - crop_w) > .01 or abs(height - crop_h) > .01:
+        return {}
+    return {"pageWidthPt": crop_w, "pageHeightPt": crop_h}
+
+
 def image_copy_targets(command: dict) -> dict:
     data, digest = _source(command, False)
     count, provenance = _validated_pdf(data)
@@ -230,10 +260,13 @@ def image_copy_targets(command: dict) -> dict:
         raise ValueError("Target page window is out of range.")
     doc, page, found = _targets(data, digest, index)
     try:
-        visible = [item for item, *_ in found[offset:offset + limit]]
+        # Copies, so the identity and geometry used by preview and apply stay untouched.
+        visible = [dict(item) for item, *_ in found[offset:offset + limit]]
         result = {"sha256": digest, "pageCount": count, "pageIndex": index,
                   "targets": visible, "targetCount": len(found),
                   "capped": offset + limit < len(found)}
+        # The size describes the page, not any one use: once per window, empty or not.
+        result.update(_visible_page_size(data, index, page))
         if result["capped"]:
             result["nextOffset"] = offset + len(visible)
         if command.get("includePageImage") is True:
@@ -362,9 +395,26 @@ def _edit(command: dict, apply: bool) -> dict:
     return result
 
 
+def _dispatch(command: dict, apply: bool) -> dict:
+    if "operation" in command:
+        if command["operation"] == "move":
+            from .image_move import move_image
+            return move_image(command, apply)
+        if command["operation"] == "resize":
+            from .image_resize import resize_image
+            return resize_image(command, apply)
+        raise ValueError("Unsupported image edit operation. Use operation 'move' or 'resize', "
+                         "or omit operation to replace the image.")
+    if "dxPt" in command or "dyPt" in command:
+        raise ValueError("dxPt and dyPt apply only to operation 'move'.")
+    if "scalePct" in command:
+        raise ValueError("scalePct applies only to operation 'resize'.")
+    return _edit(command, apply)
+
+
 def image_copy_preview(command: dict) -> dict:
-    return _edit(command, False)
+    return _dispatch(command, False)
 
 
 def image_copy_apply(command: dict) -> dict:
-    return _edit(command, True)
+    return _dispatch(command, True)

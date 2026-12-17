@@ -7,6 +7,7 @@ disposable; the only outputs are new PDFs and screenshots in spike/out/edit-copy
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -132,6 +133,46 @@ def wait_preview(workspace):
     return preview
 
 
+def describe(field):
+    """Text of the hint(s) the replacement field references through aria-describedby."""
+    return field.evaluate(r'''node => (node.getAttribute('aria-describedby') || '').split(/\s+/)
+      .map(id => id && document.getElementById(id)).filter(Boolean).map(hint => hint.textContent.trim()).join(' ').trim()''')
+
+
+def check_reset_and_hints(page, workspace, field, original, selection):
+    """With a valid preview shown: Reset invalidates it, hints explain why Preview is unavailable."""
+    reset = workspace.get_by_role('button', name='Reset text')
+    preview_button = workspace.get_by_role('button', name='Preview edit')
+    invalid = lambda: field.get_attribute('aria-invalid') == 'true'
+    reset.click()
+    assert workspace.locator('.edit-copy-preview').count() == 0, 'Reset left a stale preview'
+    assert workspace.get_by_role('button', name='Save edited copy…').count() == 0, 'Reset left Save available'
+    assert field.input_value() == original and reset.is_disabled() and preview_button.is_disabled()
+    assert field.evaluate('n => n === document.activeElement && [n.selectionStart, n.selectionEnd]') == selection, \
+        'Reset did not restore focus and the initial selection'
+    unchanged = describe(field)
+    assert unchanged and original not in unchanged and not invalid(), f'unchanged hint wrong: {unchanged!r}'
+    page.keyboard.type('9')
+    page.wait_for_timeout(300)  # a delayed select() would swallow the first key here
+    page.keyboard.type('7')
+    assert field.input_value() == original[:selection[0]] + '97' + original[selection[1]:], 'selection clobbered typing'
+    assert reset.is_enabled()
+    field.fill('   ')
+    blank = describe(field)
+    assert invalid() and preview_button.is_disabled() and reset.is_enabled(), 'blank replacement not flagged'
+    assert blank and blank != unchanged and original not in blank, f'blank hint wrong: {blank!r}'
+    field.fill('8,125.00')
+    assert not invalid() and describe(field) == '' and preview_button.is_enabled(), 'stale feedback survived valid text'
+    # An in-flight preview finishing after Reset must not reappear.
+    preview_button.click()
+    reset.click()
+    page.wait_for_function('''() => ![...document.querySelectorAll('.edit-copy-workspace button')]
+        .some(node => node.textContent.trim() === 'Previewing…')''', timeout=30000)
+    page.wait_for_timeout(300)
+    assert workspace.locator('.edit-copy-preview').count() == 0, 'in-flight preview survived Reset'
+    assert field.input_value() == original and focused(field) and not invalid()
+
+
 def check_desktop(page, binder, source, edited, ui_only=False):
     binder_hash = digest(binder)
     source_hash = digest(source)
@@ -182,6 +223,9 @@ def check_desktop(page, binder, source, edited, ui_only=False):
     assert_overlay_aligned(workspace, choices[0]['id'])
     field = workspace.locator('#edit-copy-replacement')
     page.wait_for_function("() => document.activeElement?.id === 'edit-copy-replacement'", timeout=5000)
+    original = field.input_value()
+    selection = field.evaluate('n => [n.selectionStart, n.selectionEnd]')
+    assert original == '8,175.00' and field.get_attribute('aria-invalid') != 'true', 'untouched text marked invalid'
     field.fill('8,125.00')
     field.evaluate("""el => el.dispatchEvent(new KeyboardEvent('keydown',
         {key:'Escape', bubbles:true, cancelable:true, isComposing:true}))""")
@@ -204,6 +248,11 @@ def check_desktop(page, binder, source, edited, ui_only=False):
     assert 'February receipt' in preview.inner_text() and 'Run' in preview.inner_text()
     assert preview.locator('img').count() == 2, 'before and after images missing'
     workspace.screenshot(path=str(SCREENSHOTS / 'desktop-preview.png'))
+    check_reset_and_hints(page, workspace, field, original, selection)
+    # Restore the live preview so the original edit-after-preview check still exercises invalidation.
+    field.fill('8,125.00')
+    workspace.get_by_role('button', name='Preview edit').click()
+    wait_preview(workspace)
 
     # Editing after a preview invalidates it; Save must disappear until a new preview.
     field.fill('8,120.00')
@@ -629,6 +678,504 @@ def check_empty_binder_entry(page):
     workspace.get_by_role('button', name='Close Edit a copy').click()
 
 
+SEARCH_LABEL = 'Find editable text'
+ROWS = '.edit-copy-target-list button'
+
+
+def search_box(workspace):
+    return workspace.get_by_label(SEARCH_LABEL, exact=True)
+
+
+def listed_runs(workspace):
+    """Each shown row: exact id, its run number, page top and editable text (the bounded word when marked)."""
+    return workspace.locator(ROWS).evaluate_all(r'''nodes => nodes.map(node => {
+      const strong = node.querySelector('strong')
+      const run = (node.getAttribute('aria-label') || '').match(/^Run (\d+):/)
+      return {id: node.dataset.targetId, run: run ? Number(run[1]) : 0, top: Number(node.dataset.targetTop),
+              text: (strong?.querySelector('mark') ?? strong)?.textContent ?? ''}
+    })''')
+
+
+def matching(rows, query):
+    needle = query.strip().lower()
+    return [row for row in rows if needle in row['text'].lower()]
+
+
+def shown(rows):
+    return [(row['id'], row['run'], row['top']) for row in rows]
+
+
+def expect_rows(page, workspace, expected):
+    page.wait_for_function('''ids => JSON.stringify([...document.querySelectorAll(
+        '.edit-copy-workspace .edit-copy-target-list button')].map(node => node.dataset.targetId)) === JSON.stringify(ids)''',
+        arg=[row['id'] for row in expected], timeout=10000)
+    assert shown(listed_runs(workspace)) == shown(expected), 'search changed run ids, run numbers or order'
+
+
+def active_match(page, allowed):
+    """The single match marked active on both the list and the page, once it is one of `allowed`."""
+    return page.wait_for_function(r'''ids => {
+      const root = document.querySelector('.edit-copy-workspace')
+      const marked = node => !['', 'false', null].includes(node.getAttribute('aria-current')) ||
+        [...node.classList].some(name => /active|current/i.test(name))
+      const pick = selector => [...(root?.querySelectorAll(selector) ?? [])].filter(marked).map(node => node.dataset.targetId)
+      const list = pick('.edit-copy-target-list button'), boxes = pick('.edit-copy-target-box')
+      return list.length === 1 && boxes.length === 1 && list[0] === boxes[0] && ids.includes(list[0]) && list[0]
+    }''', arg=list(allowed), timeout=5000).json_value()
+
+
+def wait_revealed(page, target_id):
+    page.wait_for_function('''id => {
+      const list = document.querySelector('.edit-copy-workspace .edit-copy-target-list')
+      const row = [...(list?.querySelectorAll('button') ?? [])].find(node => node.dataset.targetId === id)
+      if (!row) return false
+      const a = list.getBoundingClientRect(), b = row.getBoundingClientRect()
+      return b.top >= a.top - 1 && b.bottom <= a.bottom + 1 && b.bottom > 0 && b.top < innerHeight
+    }''', arg=target_id, timeout=5000)
+
+
+def assert_match_count(workspace, count):
+    text = workspace.inner_text()
+    assert re.search(rf'\b{count}\b[^\n]{{0,40}}\bmatch|\bmatch[^\n]{{0,40}}\b{count}\b', text, re.I), \
+        f'search did not show {count} matches: {text}'
+
+
+def focused(locator):
+    return locator.evaluate('node => node === document.activeElement')
+
+
+def assert_not_edited(workspace, saved=None):
+    assert workspace.locator(f'{ROWS}[aria-pressed="true"]').count() == 0, 'search navigation selected a run'
+    assert workspace.locator('#edit-copy-replacement').count() == 0, 'search navigation opened an edit'
+    assert workspace.locator('.edit-copy-preview').count() == 0, 'search navigation previewed an edit'
+    assert saved is None or not saved.exists(), 'search navigation saved a copy'
+
+
+def page_point(workspace, rect, x=None):
+    """Window point for a normalized page position, measured from the page image, not from a list row or box."""
+    workspace.evaluate('node => { node.scrollTop = 0 }')
+    bounds = workspace.locator('.edit-copy-page img').bounding_box()
+    assert bounds
+    nx = (rect[0] + rect[2]) / 2 if x is None else x
+    return bounds['x'] + nx * bounds['width'], bounds['y'] + (rect[1] + rect[3]) / 2 * bounds['height']
+
+
+def wait_pressed(page, target_id):
+    page.wait_for_function('''id => document.querySelector(`.edit-copy-target-list button[data-target-id="${id}"]`)
+        ?.getAttribute('aria-pressed') === 'true' ''', arg=target_id, timeout=5000)
+
+
+def assert_match_shown(page, workspace, target_id, saved=None):
+    """The exact printed target is on screen, unclipped and unobscured at its center, with labelled focus on it."""
+    page.wait_for_function('''id => {
+      const box = document.querySelector(`.edit-copy-workspace .edit-copy-target-box[data-target-id="${id}"]`)
+      const focus = document.activeElement
+      if (!box || !focus?.getAttribute('aria-label')?.trim() || !(focus === box || focus.contains(box))) return false
+      const r = box.getBoundingClientRect(), x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2
+      if (x < 0 || y < 0 || x > innerWidth || y > innerHeight) return false
+      for (let n = box.parentElement; n; n = n.parentElement) {
+        const c = n.getBoundingClientRect()
+        if (/auto|scroll|hidden|clip/.test(getComputedStyle(n).overflow) &&
+            (x < c.left || x > c.right || y < c.top || y > c.bottom)) return false
+      }
+      const hit = document.elementFromPoint(x, y)
+      return !!hit && (hit === box || box.contains(hit) || hit.contains(box) ||
+        hit === document.querySelector('.edit-copy-workspace .edit-copy-page img'))
+    }''', arg=target_id, timeout=5000)
+    assert_not_edited(workspace, saved)
+
+
+def check_show_match(page, workspace, search, ids, saved=None, tap=None):
+    """Compact Show match at fit and 300%: reveals the active target, Escape or Back to search restores search."""
+    show, press = workspace.get_by_role('button', name='Show match'), tap or (lambda locator: locator.click())
+    search.fill('no such editable text')
+    assert show.is_disabled(), 'Show match enabled without an active match'
+    search.fill('8,175')
+    search.press('Enter')
+    for level in (100, 300):
+        for _ in range(ZOOM_LEVELS.index(level)):
+            press(workspace.get_by_role('button', name='Zoom in', exact=True))
+        assert zoom_shown(workspace) == level
+        target = active_match(page, ids)
+        press(show)
+        assert_match_shown(page, workspace, target, saved)
+        if tap:
+            assert tap(workspace.get_by_role('button', name='Back to search'))['height'] >= 43.5, 'Back is too small'
+        else:
+            page.keyboard.press('Escape')
+        page.wait_for_function('n => n === document.activeElement', arg=search.element_handle(), timeout=5000)
+        assert search.input_value() == '8,175' and active_match(page, [target]) == target, 'return lost the search'
+        assert workspace.is_visible() and zoom_shown(workspace) == level, 'Show match closed or changed zoom'
+        assert_not_edited(workspace, saved)
+        search.press('Enter')
+        assert focused(search) and active_match(page, ids) != target, 'ordinary stepping moved focus'
+    press(workspace.get_by_role('button', name='Fit page width', exact=True))
+    assert zoom_shown(workspace) == 100
+
+
+def check_text_search(page, source, saved, ui_only=False):
+    """Page-local text search filters only what is shown, navigates without editing, and resets."""
+    source_hash = digest(source)
+    page.locator('.edit-copy-trigger').wait_for(timeout=30000)
+    workspace = open_workspace(page, '.edit-copy-trigger')
+    choices = duplicate_amounts(workspace)
+    first, second = choices[0]['id'], choices[1]['id']
+    ordinary = listed_runs(workspace)
+    runs = {row['id']: row['run'] for row in ordinary}
+    search = search_box(workspace)
+    assert search.is_visible() and search.evaluate('node => !node.disabled && node.tabIndex >= 0')
+    assert_not_edited(workspace, saved)
+
+    # Blank restores the ordinary list; matching is a trimmed, case-insensitive literal substring.
+    search.fill('   ')
+    expect_rows(page, workspace, ordinary)
+    search.fill('8.175')  # a regular expression would match 8,175.00
+    expect_rows(page, workspace, [])
+    search.press('Enter')
+    assert_not_edited(workspace, saved)
+    assert matching(ordinary, 'february'), ordinary
+    search.fill('  FEBRUARY ')
+    expect_rows(page, workspace, matching(ordinary, 'february'))
+    workspace.get_by_role('button', name='Clear text search').click()
+    assert search.input_value() == '' and focused(search), 'Clear did not empty the search and return focus'
+    expect_rows(page, workspace, ordinary)
+    search.fill('receipt')
+    expect_rows(page, workspace, matching(ordinary, 'receipt'))
+    search.press('Escape')
+    assert workspace.is_visible() and search.input_value() == '', 'Escape closed the workspace before clearing search'
+    expect_rows(page, workspace, ordinary)
+
+    # Both identical amounts stay separate matches; stepping wraps and never edits.
+    search.fill('  8,175  ')
+    amounts = matching(ordinary, '8,175')
+    order = [row['id'] for row in amounts]
+    assert sorted(order) == sorted([first, second]), amounts
+    expect_rows(page, workspace, amounts)
+    assert_match_count(workspace, 2)
+    search.press('Enter')
+    index = order.index(active_match(page, order))
+    for key, step in (('Enter', 1), ('Enter', 1), ('Shift+Enter', -1), ('Shift+Enter', -1)):
+        search.press(key)
+        index = (index + step) % len(order)
+        assert active_match(page, [order[index]]) == order[index]
+        assert focused(search), f'{key} moved focus out of the search'
+        assert_not_edited(workspace, saved)
+    for name, step in (('Next match', 1), ('Previous match', -1), ('Next match', 1)):
+        workspace.get_by_role('button', name=name).click()
+        index = (index + step) % len(order)
+        assert active_match(page, [order[index]]) == order[index]
+        assert_not_edited(workspace, saved)
+    if order[index] != second:
+        workspace.get_by_role('button', name='Next match').click()
+        index = (index + 1) % len(order)
+    assert active_match(page, [second]) == second
+    assert_not_edited(workspace, saved)
+
+    # Edit match picks the second identical amount through the ordinary edit path.
+    workspace.get_by_role('button', name='Edit match').click()
+    page.wait_for_function("() => document.activeElement?.id === 'edit-copy-replacement'", timeout=5000)
+    wait_pressed(page, second)
+    assert workspace.locator(f'{ROWS}[data-target-id="{first}"]').get_attribute('aria-pressed') != 'true'
+    field = workspace.locator('#edit-copy-replacement')
+    assert field.input_value() == '8,175.00'
+    field.fill('8,125.00')
+    workspace.get_by_role('button', name='Preview edit').click()
+    preview = wait_preview(workspace)
+    assert f'Run {runs[second]} ·' in preview.inner_text() and 'Prior year comparative' in preview.inner_text()
+    if not search.input_value().strip():
+        search.fill('8,175')
+    for _ in range(len(order) + 1):
+        workspace.get_by_role('button', name='Next match').click()
+        if active_match(page, order) == first:
+            break
+    assert active_match(page, [first]) == first
+    save = workspace.get_by_role('button', name='Save edited copy…')
+    assert save.count() == 0 or not save.is_enabled(), 'a preview stayed saveable after moving to another match'
+    assert workspace.locator(f'{ROWS}[data-target-id="{first}"]').get_attribute('aria-pressed') != 'true', \
+        'navigating to a match selected it'
+    assert not saved.exists()
+
+    # Choosing a row or tapping the page while searching cannot silently discard a preview.
+    workspace.locator(f'{ROWS}[data-target-id="{first}"]').click()
+    assert field.input_value() == '8,125.00' and preview.is_visible() and save.is_disabled()
+    assert 'Back to targets' in workspace.locator('.edit-copy-search').inner_text()
+    page.mouse.click(*page_point(workspace, normalized_box(workspace, first)))
+    wait_pressed(page, second)
+    assert field.input_value() == '8,125.00' and preview.is_visible() and save.is_disabled()
+    workspace.locator(f'{ROWS}[data-target-id="{second}"]').click()
+    assert field.input_value() == '8,125.00' and preview.is_visible() and save.is_enabled()
+    workspace.get_by_role('button', name='Back to targets').click()
+    assert_not_edited(workspace, saved)
+
+    # A page tap uses complete geometry even when the filter hides that run, then clears the filter.
+    rect = normalized_box(workspace, first)
+    search.fill('no such editable text')
+    expect_rows(page, workspace, [])
+    page.mouse.click(*page_point(workspace, rect))
+    wait_pressed(page, first)
+    assert search.input_value() == '', 'selecting a page target kept the filter'
+    expect_rows(page, workspace, ordinary)
+
+    # Changing page resets; an ambiguous tap clears the filter to expose the nearby runs.
+    search.fill('8,175')
+    workspace.get_by_role('button', name='Next page').click()
+    page.wait_for_function('''() => document.querySelector('input[aria-label="Edit copy page number"]')?.value === '2' ''')
+    assert search.input_value() == '', 'search survived a page change'
+    assert not workspace.get_by_role('button', name='Show match').count(), 'Show match kept a stale target'
+    adjacent = adjacent_amounts(workspace)
+    ordinary = listed_runs(workspace)
+    left, right = (normalized_box(workspace, item['id']) for item in adjacent)
+    search.fill('SECOND page')
+    expect_rows(page, workspace, matching(ordinary, 'second page'))
+    page.mouse.click(*page_point(workspace, left, (left[2] + right[0]) / 2))
+    workspace.locator('.edit-copy-ambiguity').wait_for(timeout=5000)
+    assert search.input_value() == '', 'ambiguity kept the filter'
+    expect_rows(page, workspace, ordinary)
+    for item in adjacent:
+        assert 'is-nearby' in workspace.locator(f'{ROWS}[data-target-id="{item["id"]}"]').get_attribute('class')
+
+    # Text only; a mode change resets.
+    search.fill('second')
+    modes = workspace.locator('.edit-copy-mode')
+    modes.get_by_role('button', name='Image', exact=True).click()
+    page.wait_for_function('''() => !!document.querySelector(
+        '.edit-copy-workspace .edit-copy-image-target-list, .edit-copy-workspace .edit-copy-error')''', timeout=30000)
+    assert not search.is_visible(), 'text search shown for image targets'
+    modes.get_by_role('button', name='Text', exact=True).click()
+    workspace.locator('.edit-copy-target-list strong').filter(has_text='Second page').first.wait_for(timeout=30000)
+    assert search.input_value() == '', 'search survived a mode change'
+
+    # Capped page: loaded-only scope, no guessed tap, Load more keeps the query.
+    workspace.get_by_role('button', name='Next page').click()
+    load_more = workspace.get_by_role('button', name='Load more text runs')
+    load_more.wait_for(timeout=30000)
+    loaded = listed_runs(workspace)
+    rect = normalized_box(workspace, min(loaded, key=lambda row: row['top'])['id'])
+    search.fill('01.00')
+    before = matching(loaded, '01.00')
+    expect_rows(page, workspace, before)
+    assert 'loaded' in workspace.inner_text().lower(), 'capped search did not say it covers only loaded runs'
+    page.mouse.click(*page_point(workspace, rect))
+    assert_not_edited(workspace, saved)
+    if search.input_value() != '01.00':
+        search.fill('01.00')
+    load_more.click()
+    workspace.get_by_text('Showing 201 of 201 native runs.').wait_for(timeout=30000)
+    assert search.input_value() == '01.00', 'Load more dropped the search'
+    grown = listed_runs(workspace)
+    assert shown(grown[:len(before)]) == shown(before) and len(grown) > len(before), grown
+    workspace.get_by_role('button', name='Clear text search').click()
+    full = listed_runs(workspace)
+    assert len(full) == 201 and shown(grown) == shown(matching(full, '01.00'))
+
+    # Wrapping reveals the active row; a tap on a filtered-out run still selects it by geometry.
+    nines = matching(full, '9.00')
+    order = [row['id'] for row in nines]
+    outside = min((row for row in full if '9.00' not in row['text']), key=lambda row: row['top'])
+    rect = normalized_box(workspace, outside['id'])
+    search.fill('9.00')
+    expect_rows(page, workspace, nines)
+    assert_match_count(workspace, len(order))
+    for _ in range(len(order) + 1):
+        search.press('Shift+Enter')
+        if active_match(page, order) == order[-1]:
+            break
+    assert active_match(page, [order[-1]]) == order[-1]
+    wait_revealed(page, order[-1])
+    search.press('Enter')
+    assert active_match(page, [order[0]]) == order[0]
+    wait_revealed(page, order[0])
+    assert_not_edited(workspace, saved)
+    page.mouse.click(*page_point(workspace, rect))
+    wait_pressed(page, outside['id'])
+    assert search.input_value() == ''
+
+    # A new source resets.
+    search.fill('9.00')
+    workspace.get_by_role('button', name='Choose a different PDF…').click()
+    page.wait_for_function('''() => document.querySelector('input[aria-label="Edit copy page number"]')?.value === '1' ''',
+                           timeout=30000)
+    workspace.locator(ROWS).first.wait_for(timeout=30000)
+    assert search.input_value() == '', 'search survived choosing the PDF again'
+    duplicate_amounts(workspace)
+
+    # 660x300: keyboard reachable, usable, no horizontal overflow; Escape clears, then closes.
+    viewport = page.viewport_size
+    page.set_viewport_size({'width': 660, 'height': 300})
+    workspace.get_by_role('button', name='Close Edit a copy').focus()
+    for _ in range(80):
+        if focused(search):
+            break
+        page.keyboard.press('Tab')
+    assert focused(search), 'search is not keyboard reachable at 660x300'
+    page.keyboard.type('8,175')
+    page.keyboard.press('Enter')
+    wait_revealed(page, active_match(page, [first, second]))
+    assert workspace.evaluate('node => node.scrollWidth <= node.clientWidth + 2'), 'search overflows at 660x300'
+    for name in ('Previous match', 'Next match', 'Edit match', 'Show match', 'Clear text search'):
+        assert workspace.get_by_role('button', name=name).evaluate('node => !node.disabled && node.tabIndex >= 0'), name
+    assert_not_edited(workspace, saved)
+    check_show_match(page, workspace, search, [first, second], saved)
+    search.press('Escape')
+    assert workspace.is_visible() and search.input_value() == ''
+    search.press('Escape')
+    workspace.wait_for(state='hidden')
+    assert not saved.exists() and digest(source) == source_hash, 'search alone saved or changed a PDF'
+    page.set_viewport_size(viewport or {'width': 1280, 'height': 800})
+    if ui_only:
+        return
+
+    # Continue opens a new target set with no search.
+    workspace = open_workspace(page, '.edit-copy-trigger')
+    search = search_box(workspace)
+    search.fill('8,175')
+    edit_run(page, workspace, '8,175.00', '8,125.00')
+    assert saved.is_file() and digest(source) == source_hash
+    workspace.get_by_role('button', name='Continue editing this copy').click()
+    workspace.locator('.edit-copy-source').filter(has_text=saved.name).wait_for(timeout=30000)
+    workspace.locator(ROWS).first.wait_for(timeout=30000)
+    assert search.input_value() == '', 'search survived Continue'
+    rows = listed_runs(workspace)
+    assert len(rows) > 1 and any('8,175' not in row['text'] for row in rows), rows
+    workspace.get_by_role('button', name='Close Edit a copy').click()
+    workspace.wait_for(state='hidden')
+    print('PASS Edit a copy text search navigates without editing and resets', flush=True)
+
+
+def check_search_touch(page):
+    cdp = page.context.new_cdp_session(page)
+
+    def tap(locator):
+        locator.scroll_into_view_if_needed()
+        bounds = locator.bounding_box()
+        assert bounds and bounds['x'] >= 0 and bounds['x'] + bounds['width'] <= 660, bounds
+        touch_at(cdp, bounds['x'] + bounds['width'] / 2, bounds['y'] + bounds['height'] / 2)
+        return bounds
+
+    try:
+        cdp.send('Emulation.setTouchEmulationEnabled', {'enabled': True, 'maxTouchPoints': 1})
+        page.set_viewport_size({'width': 1024, 'height': 768})
+        workspace = open_workspace(page, '.touch-edit-copy-trigger')
+        ids = [choice['id'] for choice in duplicate_amounts(workspace)]
+        ordinary = listed_runs(workspace)
+        page.set_viewport_size({'width': 660, 'height': 300})
+        search = search_box(workspace)
+        is_focused = 'node => node === document.activeElement'
+        tap(search)
+        page.wait_for_function(is_focused, arg=search.element_handle(), timeout=5000)
+        page.keyboard.type('8,175')
+        expect_rows(page, workspace, matching(ordinary, '8,175'))
+        next_match = workspace.get_by_role('button', name='Next match')
+        assert tap(next_match)['height'] >= 43.5, 'Next match is too small to tap'
+        current = active_match(page, ids)
+        tap(next_match)
+        active_match(page, [item for item in ids if item != current])  # wraps to the other amount
+        assert_not_edited(workspace)
+        assert tap(workspace.get_by_role('button', name='Show match'))['height'] >= 43.5, 'Show match is too small'
+        tap(workspace.get_by_role('button', name='Back to search'))
+        check_show_match(page, workspace, search, ids, tap=tap)
+        assert tap(workspace.get_by_role('button', name='Clear text search'))['height'] >= 43.5
+        page.wait_for_function(is_focused, arg=search.element_handle(), timeout=5000)
+        assert search.input_value() == '', 'touch Clear did not empty the search'
+        expect_rows(page, workspace, ordinary)
+        assert workspace.evaluate('node => node.scrollWidth <= node.clientWidth + 2'), 'touch search overflows at 660x300'
+        workspace.get_by_role('button', name='Close Edit a copy').click()
+        workspace.wait_for(state='hidden')
+    finally:
+        cdp.send('Emulation.setTouchEmulationEnabled', {'enabled': False})
+        cdp.detach()
+
+
+ZOOM_LEVELS = (100, 150, 200, 250, 300)
+
+
+def zoom_shown(workspace):
+    found = [int(n) for n in re.findall(r'(?<!\d)(\d{3})%', workspace.inner_text()) if int(n) in ZOOM_LEVELS]
+    return found[0] if len(found) == 1 else found
+
+
+def pan_viewport(workspace):
+    """Nearest sideways-scrollable ancestor of the page image inside the workspace, found by geometry."""
+    return workspace.locator('.edit-copy-page img').evaluate_handle('''img => { let n = img.parentElement
+      while (n && !n.matches('.edit-copy-workspace') && !(n.scrollWidth > n.clientWidth + 1
+             && /auto|scroll/.test(getComputedStyle(n).overflowX))) n = n.parentElement
+      return n && !n.matches('.edit-copy-workspace') ? n : null }''').as_element()
+
+
+def check_zoom(page):
+    """Desktop magnifier: bounded steps, native pan, exact hits after pan, edit state kept, page change resets."""
+    page.set_viewport_size({'width': 1280, 'height': 800})
+    workspace = open_workspace(page, '.edit-copy-trigger')
+    first, second = (choice['id'] for choice in duplicate_amounts(workspace))
+    zoom_in, zoom_out, fit = (workspace.get_by_role('button', name=n, exact=True)
+                              for n in ('Zoom in', 'Zoom out', 'Fit page width'))
+    image, no_spill = workspace.locator('.edit-copy-page img'), 'node => node.scrollWidth <= node.clientWidth + 2'
+    src, fit_width = image.get_attribute('src'), image.bounding_box()['width']
+    scale = lambda level: page.wait_for_function('''([w, s]) => Math.abs(document.querySelector(
+        '.edit-copy-workspace .edit-copy-page img').getBoundingClientRect().width - w * s) <= 2''',
+        arg=[fit_width, level / 100], timeout=5000) and zoom_shown(workspace) == level
+    assert zoom_shown(workspace) == 100 and zoom_out.is_disabled() and zoom_in.is_enabled()
+    assert pan_viewport(workspace) is None and workspace.evaluate(no_spill), 'fit view scrolls sideways'
+    zoom_in.click()
+    assert scale(150)
+    workspace.get_by_role('button', name='Next page').click()
+    workspace.locator('.edit-copy-target-list strong').filter(has_text='Second page').first.wait_for()
+    assert scale(100), 'page change kept the zoom'
+    workspace.get_by_role('button', name='Previous page').click()
+    duplicate_amounts(workspace)
+    for level in ZOOM_LEVELS[1:]:
+        zoom_in.click()
+        assert scale(level) and workspace.evaluate(no_spill), f'{level}% spilled into the workspace'
+        assert_overlay_aligned(workspace, first)
+    assert zoom_in.is_disabled() and image.count() == 1 and image.get_attribute('src') == src
+    for level in (250, 200):
+        zoom_out.click()
+        assert scale(level)
+    viewport = pan_viewport(workspace)
+    assert viewport, 'zoomed page has no scrollable viewport'
+    view = viewport.bounding_box()
+    scroll = lambda: viewport.evaluate('n => [n.scrollLeft, n.scrollTop]')
+    start = scroll()
+    page.mouse.move(view['x'] + view['width'] / 2, (max(view['y'], 0) + min(view['y'] + view['height'], 800)) / 2)
+    page.mouse.wheel(120, 160)
+    page.wait_for_function('([n, s]) => n.scrollLeft !== s[0] || n.scrollTop !== s[1]', arg=[viewport, start])
+    viewport.focus()
+    assert viewport.evaluate('n => n === document.activeElement'), 'zoomed viewport is not focusable'
+    start = scroll()
+    page.keyboard.press('ArrowRight')
+    page.wait_for_function('([n, x]) => n.scrollLeft > x', arg=[viewport, start[0]], timeout=5000)
+    box = printed_box(workspace, second)
+    box.scroll_into_view_if_needed()
+    rect, img, drawn = normalized_box(workspace, second), image.bounding_box(), box.bounding_box()
+    assert abs(drawn['width'] - (rect[2] - rect[0]) * img['width']) <= 2, 'outline did not scale with the page'
+    page.mouse.click(img['x'] + (rect[0] + rect[2]) / 2 * img['width'], img['y'] + (rect[1] + rect[3]) / 2 * img['height'])
+    wait_pressed(page, second)
+    assert workspace.locator(f'{ROWS}[data-target-id="{first}"]').get_attribute('aria-pressed') != 'true'
+    field = workspace.locator('#edit-copy-replacement')
+    page.wait_for_function("() => document.activeElement?.id === 'edit-copy-replacement'", timeout=5000)
+    start = scroll()
+    page.keyboard.press('ArrowLeft')
+    assert scroll() == start and focused(field), 'text input arrow key panned the page'
+    field.fill('8,125.00')
+    workspace.get_by_role('button', name='Preview edit').click()
+    preview = wait_preview(workspace)
+    zoom_in.click()
+    assert scale(250) and preview.is_visible() and field.input_value() == '8,125.00'
+    view, drawn = pan_viewport(workspace).bounding_box(), box.bounding_box()
+    assert view['x'] - 1 <= drawn['x'] and drawn['x'] + drawn['width'] <= view['x'] + view['width'] + 1 and \
+        view['y'] - 1 <= drawn['y'] and drawn['y'] + drawn['height'] <= view['y'] + view['height'] + 1, \
+        'zoom lost the selected target'
+    fit.click()
+    assert scale(100) and zoom_out.is_disabled() and pan_viewport(workspace) is None and workspace.evaluate(no_spill)
+    assert preview.is_visible() and field.input_value() == '8,125.00', 'fit reset the draft or preview'
+    wait_pressed(page, second)
+    assert workspace.get_by_role('button', name='Save edited copy…').is_enabled()
+    assert image.get_attribute('src') == src
+    workspace.get_by_role('button', name='Close Edit a copy').click()
+    workspace.wait_for(state='hidden')
+    print('PASS Edit a copy zoom keeps targets, draft and preview; page change resets', flush=True)
+
+
 def main():
     ui_only = '--ui-only' in sys.argv[1:]
     SCREENSHOTS.mkdir(parents=True, exist_ok=True)
@@ -663,6 +1210,7 @@ def main():
             'WPT_DEV_EDIT_COPY_SOURCE': str(source)
         }) as page:
             check_touch(page)
+            check_zoom(page)
         with hidden_electron(APP, binder, root / 'profile-remove', {
             'WPT_DEV_EDIT_COPY_SOURCE': str(source), 'WPT_DEV_EDIT_COPY_SAVE': str(removed)
         }) as page:
@@ -703,6 +1251,15 @@ def main():
                 'WPT_DEV_EDIT_COPY_SOURCE': str(changed)
             }) as page:
                 check_failed_page_read(page, changed)
+        search_saved = root / 'search-continue.pdf'
+        with hidden_electron(APP, binder, root / 'profile-search', {
+            'WPT_DEV_EDIT_COPY_SOURCE': str(source), 'WPT_DEV_EDIT_COPY_SAVE': str(search_saved)
+        }) as page:
+            check_text_search(page, source, search_saved, ui_only)
+        with hidden_electron(APP, binder, root / 'profile-search-touch', {
+            'WPT_DEV_EDIT_COPY_SOURCE': str(source)
+        }) as page:
+            check_search_touch(page)
     print(f'Edit a copy hidden {"UI-only" if ui_only else "full"} acceptance passed; screenshots: {SCREENSHOTS}')
 
 

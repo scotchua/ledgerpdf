@@ -31,6 +31,11 @@ Versioning once a stable compatibility promise is published.
 
 ### Added
 
+- Find editable text on the current page and correct one occurrence of a
+  repeated word in eligible runs. Reset text restores the selected wording.
+- Move or resize one use of a shared image. Place it on the page, center it
+  or nudge it with the keyboard. See [Edit a copy](docs/EDIT-A-COPY.md)
+  for supported PDFs and how to preview, save and restore a copy.
 - Added plain-text replies to native PDF comments. The desktop **Comments**
   panel and `binder_comments` now group replies under the note or highlight
   their /IRT really names (default reply or /RT /R; review status and /RT

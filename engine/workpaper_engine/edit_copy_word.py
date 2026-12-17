@@ -61,6 +61,20 @@ space, sweep band, pixel-identical neighbor and duplicates, own ink); a missing 
 any other case change and any unsafe spacing keep the refusal. The edited run's word is no longer
 all lowercase, so it is not offered again; exact restore is the way back.
 
+Inner words. A run that is already offered for its final word may also offer each other lowercase
+ASCII word with an ordinary space on both sides, as its own target listed after every final-word
+target (so their ids, features and order are unchanged). The run must be printable ASCII, so the
+target's wordStart and wordEnd (zero-based, end exclusive) index its whole text the same way in any
+language. The replacement is still the whole run's text; the offsets are bound to the target id
+when it is listed and are never taken from a request. Only the equal-advance option exists for an
+inner word: the same letter count, every character before and after the word exactly as it was,
+lowercase letters only, and each changed letter a proven single-code letter with exactly the same
+/Widths and hmtx advance. No width, length, capital, deletion or substitution change is offered or
+accepted. Every isolation render that hides one or all of the word's letters leaves each hidden
+letter's advance behind as a TJ number, and every other glyph origin on the page must be proven
+unmoved there. The source and the edited page, each drawn without the word, must be pixel-identical,
+so the text on both sides of the word is proven unchanged, as are the run's beginning and its end.
+
 Font substitution stays the separate, explicit choice. Digits stay in edit_copy_digit.
 """
 from __future__ import annotations
@@ -88,6 +102,8 @@ from .geometry import page_geom
 ORIGINAL_FONT_WORD = "original-font-final-word"
 ORIGINAL_FONT_WORD_FIT = "original-font-final-word-fit"
 ORIGINAL_FONT_WORD_LENGTH = "original-font-final-word-length"
+ORIGINAL_FONT_INNER_WORD = "original-font-inner-word"
+MAX_INNER_TARGETS = 500
 MIN_CLEAR = 6.0
 MODEL_TOLERANCE = .05
 EXTENT_PAD_PX = 3
@@ -103,7 +119,10 @@ ORIGIN_TOLERANCE = .01
 LOWER = glyphs.LETTERS
 UPPER = glyphs.CAPITALS
 _FINAL_WORD = re.compile(r"(?:^|(?<= ))[a-z]+$")
+_INNER_WORD = re.compile(r"(?<= )[a-z]+(?= )")
 _STALE = "The source drawing instruction changed. List targets again."
+_INNER_ONLY = ("Replace only the selected lowercase word of this run, with the same number of letters; "
+               "every character before and after it must stay exactly as it is.")
 
 
 def _letters(info: dict, verified: dict[int, int]) -> dict[str, tuple[int, float, int]]:
@@ -381,6 +400,7 @@ def _discover(data, page_index, source_hash, page, textpage, geom) -> list[tuple
     position_of = {digit._pointer(obj): i for i, obj in enumerate(everything)}
     font_cache: dict[int, str | None] = {}
     found = []
+    inner: list[tuple[dict, dict]] = []
     for ordinal, entry, obj, info, decoded in prelim:
         text, word, start = decoded["text"], decoded["word"], decoded["start"]
         eligible, source = core._eligible(obj, geom, plan["admitted"], font_cache)
@@ -471,7 +491,114 @@ def _discover(data, page_index, source_hash, page, textpage, geom) -> list[tuple
                   "size": entry["size"], "x": entry["x"], "y": entry["y"],
                   "glyph_boxes": dict(info.get("boxes") or {}), "clip": plan["clip"]}
         found.append((item, detail))
+        # Inner words of this very run, which passed every run-level gate above. They are listed
+        # after every final-word target, so existing ids, features and order stay as they were.
+        inner.extend(_inner_targets(source_hash, page_index, ordinal, entry, info, text, indexes, textpage,
+                                    bounds, rects[ordinal], matrix, kinds, all_bounds, own, plan["clip"],
+                                    geom, item["row"], detail))
     found.sort(key=lambda pair: pair[1]["ordinal"])
+    inner.sort(key=lambda pair: (pair[1]["ordinal"], pair[1]["start"]))
+    return found + inner[:MAX_INNER_TARGETS]
+
+
+def _word_slots(strings: list, start: int, end: int, text: str) -> list[dict] | None:
+    """The byte slot of each character in text[start:end], across the run's shown strings."""
+    slots = []
+    cursor = 0
+    for position, data in strings:
+        for offset, code in enumerate(data):
+            if start <= cursor < end:
+                slots.append({"string_pos": position, "offset": offset, "code": code, "letter": text[cursor]})
+            cursor += 1
+    return slots if cursor == len(text) and len(slots) == end - start else None
+
+
+def _char_union(textpage, indexes) -> tuple[float, float, float, float] | None:
+    """Union of the readable boxes of the non-space characters at `indexes`, or None."""
+    boxes = []
+    for i in indexes:
+        if textpage.get_text_range(i, 1).strip():
+            box = tuple(textpage.get_charbox(i))
+            if _box_ok(box):
+                boxes.append(box)
+    return _union(boxes) if boxes else None
+
+
+def _inner_targets(source_hash, page_index, ordinal, entry, info, text, indexes, textpage, bounds, run_rect,
+                   matrix, kinds, all_bounds, own, clip, geom, row, base) -> list[tuple[dict, dict]]:
+    """Inner-word choices of one run that already qualified for its final word. Never raises."""
+    try:
+        return _inner_targets_checked(source_hash, page_index, ordinal, entry, info, text, indexes, textpage,
+                                      bounds, run_rect, matrix, kinds, all_bounds, own, clip, geom, row, base)
+    except Exception:
+        return []
+
+
+def _inner_targets_checked(source_hash, page_index, ordinal, entry, info, text, indexes, textpage, bounds,
+                           run_rect, matrix, kinds, all_bounds, own, clip, geom, row, base) -> list[tuple[dict, dict]]:
+    # A run longer than the engine's replacement limit could never be saved whole: offer nothing inside it.
+    if len(text) > core.MAX_REPLACEMENT:
+        return []
+    # ASCII only: one character is one code unit everywhere, so the offsets mean the same to every caller.
+    if len(indexes) != len(text) or any(not " " <= char <= "~" for char in text):
+        return []
+    letters = info["letters"]
+    found = []
+    for match in _INNER_WORD.finditer(text):
+        start, end = match.span()
+        word = match.group(0)
+        if not 1 <= len(word) <= MAX_WORD or start < 1 or end >= len(text):
+            continue
+        if text[start - 1] != " " or text[end] != " ":
+            continue
+        slots = _word_slots(entry["strings"], start, end, text)
+        # Every letter of the word must be its own proven, single-code letter.
+        if slots is None or any(letters.get(slot["letter"], (None,))[0] != slot["code"] for slot in slots):
+            continue
+        alternatives = {}
+        for letter in sorted(set(word)):
+            options = _alternatives(letters, letter)
+            if options:
+                alternatives[letter] = options
+        if not alternatives:
+            continue
+        word_indexes = list(indexes[start:end])
+        # PDFium must extract the word and both of its bounding spaces as the run's own characters.
+        if (textpage.get_text_range(word_indexes[0], len(word)) != word or
+                textpage.get_text_range(indexes[start - 1], 1) != " " or
+                textpage.get_text_range(indexes[end], 1) != " "):
+            continue
+        boxes = [tuple(textpage.get_charbox(i)) for i in word_indexes]
+        if not all(_box_ok(b) for b in boxes):
+            continue
+        box = _union(boxes)
+        if (box[0] < bounds[0] - .5 or box[2] > bounds[2] + .5 or
+                box[1] < bounds[1] - .5 or box[3] > bounds[3] + .5):
+            continue
+        if clip is not None and not digit._inside(box, clip, INK_MARGIN):
+            continue
+        # The same ambiguity rule as the final word: nothing else may touch this word's box.
+        if any(_touches(kinds, all_bounds, position, own, box) for position in range(len(kinds))):
+            continue
+        prefix_box = _char_union(textpage, indexes[:start])
+        suffix_box = _char_union(textpage, indexes[end:])
+        if prefix_box is None or suffix_box is None:
+            continue
+        rect = core._rect(geom, box)
+        if not (all(math.isfinite(v) for v in rect) and 0 <= rect[0] < rect[2] <= 1 and 0 <= rect[1] < rect[3] <= 1):
+            continue
+        identity = [ORIGINAL_FONT_INNER_WORD, source_hash, page_index, ordinal, entry["index"], text,
+                    [round(v, 4) for v in bounds], [round(v, 4) for v in matrix],
+                    info["full"], info["digest"], start, end, [slot["code"] for slot in slots]]
+        identifier = sha256(json.dumps(identity, ensure_ascii=False).encode("utf-8")).hexdigest()[:32]
+        item = {"id": identifier, "text": text, "rect": rect, "runRect": list(run_rect), "row": row,
+                "replaceOnly": True, "originalFontWord": True, "replacementLetters": alternatives,
+                "originalFont": info["full"], "wordStart": start, "wordEnd": end}
+        detail = {**base, "inner": True, "start": start, "end": end, "word_text": word, "slots": slots,
+                  "word_indexes": word_indexes, "box": box, "boxes": boxes, "prefix_box": prefix_box,
+                  "suffix_box": suffix_box, "fit": None, "fit_letters": {}, "length": None, "capital": None,
+                  "capitals": {}, "run_rect": list(run_rect)}
+        found.append((item, detail))
     return found
 
 
@@ -814,7 +941,20 @@ def _without_letters(page: bytes, index: int, detail: dict, current: dict[int, i
     Without `advances` the dropped slots must be the whole word, the run's final text, so nothing
     after it can move. With them, each dropped letter leaves its own advance behind as a TJ
     adjustment, so no other glyph moves.
+
+    For an interior word (`detail["inner"]`), PDFium advances each drawn glyph by its integral
+    /Widths value even where the font writes a fractional one, so each positive advance left behind
+    is the integral advance PDFium actually uses (the fraction truncated toward zero, never rounded).
+    The caller's origin checks still decide whether the evidence is usable.
     """
+    if detail.get("inner") and advances is not None:
+        advances = dict(advances)
+        for number in dropped:
+            value = float(advances[number])
+            if not math.isfinite(value):
+                raise ValueError("A dropped letter has no readable advance, so its evidence cannot be drawn.")
+            if value > 0:
+                advances[number] = int(value)
     changes = _dropping(detail, current, dropped, advances)
     with pikepdf.open(BytesIO(page)) as pdf:
         page_obj = pdf.pages[index].obj
@@ -913,9 +1053,11 @@ def _verify_extraction_and_origins(source: bytes, final: bytes, index: int, deta
                              "TJ spacing predict.")
 
 
-def _final_boxes(final: bytes, index: int, ordinal: int, text: str, count: int) -> list[tuple[float, ...]]:
-    """The saved selected run's own final character boxes, after proving its whole text."""
-    return _final_word(final, index, ordinal, text, count)[0]
+def _final_boxes(final: bytes, index: int, ordinal: int, text: str, count: int,
+                 start: int | None = None) -> list[tuple[float, ...]]:
+    """The saved selected run's own final character boxes (or, with `start`, those of text[start:start + count]),
+    after proving its whole text."""
+    return _final_word(final, index, ordinal, text, count, start)[0]
 
 
 def _verify_resized_extraction(source: bytes, final: bytes, index: int, detail: dict, resize: dict,
@@ -960,8 +1102,8 @@ def _verify_resized_extraction(source: bytes, final: bytes, index: int, detail: 
                              "TJ spacing predict.")
 
 
-def _final_word(final: bytes, index: int, ordinal: int, text: str,
-                count: int) -> tuple[list[tuple[float, ...]], list[int]]:
+def _final_word(final: bytes, index: int, ordinal: int, text: str, count: int,
+                start: int | None = None) -> tuple[list[tuple[float, ...]], list[int]]:
     """The saved selected run's own final character boxes and text-page indexes, after proving its whole text."""
     with pdfium.PdfDocument(final) as document:
         page = document[index]
@@ -976,7 +1118,12 @@ def _final_word(final: bytes, index: int, ordinal: int, text: str,
             indexes = digit._own_chars(textpage, ownership[0], pointer, text) if ownership else None
             if indexes is None:
                 raise ValueError("The saved page does not show the full selected text at its own location.")
-            word_indexes = list(indexes[-count:])
+            if start is None:
+                word_indexes = list(indexes[-count:])
+            elif 0 <= start and start + count <= len(indexes):
+                word_indexes = list(indexes[start:start + count])
+            else:
+                raise ValueError("The saved page does not show the selected word at its own location.")
             boxes = [tuple(textpage.get_charbox(i)) for i in word_indexes]
         finally:
             textpage.close()
@@ -1016,10 +1163,19 @@ def _verify_ink(page: bytes, index: int, geom, detail: dict, current: dict[int, 
     With `extents` (fit-qualified edits only), the measured ink must also lie within the box that
     the embedded glyph outlines predict at the predicted origins (plus a few pixels of anti-aliasing):
     `extents["word"]` for the word and `extents[number]` for each letter, in page user space.
+    An inner word (detail["inner"]) has text after it, so its whole-word evidence copy also leaves each
+    letter's advance behind and every other glyph origin must be proven unmoved there too.
     Returns the word's measured ink box in pixels.
     """
-    with pdfium.PdfDocument(_without_letters(page, index, detail, current, range(len(detail["slots"])),
-                                             None)) as document:
+    whole = list(range(len(detail["slots"])))
+    advances = None
+    if detail.get("inner"):
+        advances = {number: _advance_of(detail, current.get(number, detail["slots"][number]["code"]), label)
+                    for number in whole}
+    evidence = _without_letters(page, index, detail, current, whole, advances)
+    if advances is not None:
+        _verify_unmoved(page, evidence, index, detail, whole, label)
+    with pdfium.PdfDocument(evidence) as document:
         without = core._render_open_page(document[index])
     if without.size != rendered.size:
         raise ValueError(f"The {label} page changed its rendered dimensions.")
@@ -1055,11 +1211,18 @@ def _verify_ink(page: bytes, index: int, geom, detail: dict, current: dict[int, 
 
 
 def _verify_unmoved(page: bytes, evidence: bytes, index: int, detail: dict, dropped, label: str) -> None:
-    """Every glyph of the evidence copy that was not dropped is at its original origin."""
+    """Every glyph of the evidence copy that was not dropped is at its original origin.
+
+    When a whole interior word (`detail["inner"]`) is dropped, PDFium collapses the two spaces
+    around the gap it leaves in the evidence extraction, so spaces are left out of the comparison
+    on both sides; every other drawn character must still have the same code at the same origin.
+    """
     gone = {detail["word_indexes"][number] for number in dropped}
+    whole = bool(detail.get("inner")) and set(dropped) == set(range(len(detail["slots"])))
     old = [char for position, char in enumerate(_page_chars(page, index))
-           if position not in gone and char[1] is not None]
-    new = [char for char in _page_chars(evidence, index) if char[1] is not None]
+           if position not in gone and char[1] is not None and not (whole and char[0] == 32)]
+    new = [char for char in _page_chars(evidence, index)
+           if char[1] is not None and not (whole and char[0] == 32)]
     if len(old) != len(new):
         raise ValueError(f"The {label} evidence render could not keep every other character in place.")
     for (code_a, origin_a), (code_b, origin_b) in zip(old, new):
@@ -1143,6 +1306,32 @@ def _verify_resized_render(source: bytes, index: int, geom, detail: dict, motion
         raise ValueError("The saved page shows something besides the new word where the source had its word.")
 
 
+def _verify_surroundings(source: bytes, final: bytes, index: int, detail: dict, new_codes: dict[int, int]) -> None:
+    """Inner word only: the source and the edited page, each drawn without the word, are the same picture.
+
+    Each hidden letter leaves its own /Widths advance behind as a TJ number (the old and the new letter
+    must have the very same advance), and every other glyph origin of both evidence copies is proven
+    unmoved. Equal renders then prove that the prefix, the suffix and every neighbor on both sides of
+    the word, including any pixel inside the word's padded region, are exactly the source's.
+    """
+    whole = list(range(len(detail["slots"])))
+    old = {number: _advance_of(detail, slot["code"], "original") for number, slot in enumerate(detail["slots"])}
+    new = {number: _advance_of(detail, new_codes.get(number, slot["code"]), "edited")
+           for number, slot in enumerate(detail["slots"])}
+    if old != new:
+        raise ValueError("A changed letter does not keep exactly the same advance, so the text after it would move.")
+    bare_before = _without_letters(source, index, detail, {}, whole, old)
+    bare_after = _without_letters(final, index, detail, new_codes, whole, new)
+    _verify_unmoved(source, bare_before, index, detail, whole, "original")
+    _verify_unmoved(final, bare_after, index, detail, whole, "edited")
+    with pdfium.PdfDocument(bare_before) as document:
+        before = core._render_open_page(document[index])
+    with pdfium.PdfDocument(bare_after) as document:
+        after = core._render_open_page(document[index])
+    if before.size != after.size or ImageChops.difference(before, after).getbbox() is not None:
+        raise ValueError("The text on either side of the selected word changed on the page.")
+
+
 def _verify_render(source: bytes, final: bytes, index: int, geom, detail: dict, new_codes: dict[int, int],
                    new_boxes: list, motion: dict | None = None, resize: dict | None = None,
                    edited: dict | None = None) -> None:
@@ -1172,6 +1361,18 @@ def _verify_render(source: bytes, final: bytes, index: int, geom, detail: dict, 
             crop = (left, top, right, bottom)
             if ImageChops.difference(before.crop(crop), after.crop(crop)).getbbox() is not None:
                 raise ValueError("The unchanged beginning of the run changed on the page.")
+    if detail.get("inner"):
+        if resize is not None or motion is not None:
+            raise ValueError(_INNER_ONLY)
+        # The unchanged end of the run, from the word on, is identical on its own.
+        if detail.get("suffix_box") is not None:
+            left, top, right, bottom = digit._region([detail["suffix_box"]], geom, before, 1)
+            left = max(left, region[2])
+            if right > left and bottom > top:
+                crop = (left, top, right, bottom)
+                if ImageChops.difference(before.crop(crop), after.crop(crop)).getbbox() is not None:
+                    raise ValueError("The unchanged end of the run changed on the page.")
+        _verify_surroundings(source, final, index, detail, new_codes)
     if resize is not None:
         if motion is None or edited is None:
             raise ValueError("A length change needs its predicted geometry.")
@@ -1212,6 +1413,8 @@ def _verify_output(source: bytes, final: bytes, index: int, geom, item: dict, de
     if len(old_objects) != len(new_objects) or not 0 <= ordinal < len(old_objects):
         raise ValueError("The saved page lost or gained printed text.")
     old_text, new_text = " ".join(item["text"].split()), " ".join(replacement.split())
+    # An inner word's own rect is the word's; the run is compared with the run's rect.
+    run_rect = detail["run_rect"] if detail.get("inner") else item["rect"]
     for position, (a, b) in enumerate(zip(old_objects, new_objects)):
         if position != ordinal:
             if not digit._same_object(a, b):
@@ -1228,7 +1431,7 @@ def _verify_output(source: bytes, final: bytes, index: int, geom, item: dict, de
         if (a["text"] != old_text or b["text"] != new_text or a["digest"] is None or
                 a["digest"] != detail["info"]["digest"] or
                 not digit._same_object(expected, b, .005) or
-                max(abs(x - y) for x, y in zip(a["rect"], item["rect"])) > .0001):
+                max(abs(x - y) for x, y in zip(a["rect"], run_rect)) > .0001):
             raise ValueError("The saved selected run does not keep its font, size and exact location.")
     if resize is not None:
         new_boxes, new_indexes = _final_word(final, index, ordinal, replacement, len(resize["word_codes"]))
@@ -1237,7 +1440,8 @@ def _verify_output(source: bytes, final: bytes, index: int, geom, item: dict, de
                        _edited_detail(detail, resize, new_indexes))
         return
     _verify_extraction_and_origins(source, final, index, detail, replacement, motion)
-    new_boxes = _final_boxes(final, index, ordinal, replacement, len(detail["slots"]))
+    new_boxes = _final_boxes(final, index, ordinal, replacement, len(detail["slots"]),
+                             detail["start"] if detail.get("inner") else None)
     _verify_render(source, final, index, geom, detail, new_codes, new_boxes, motion)
 
 
@@ -1323,6 +1527,104 @@ def _new_codes(detail: dict, before: str, replacement: str) -> tuple[dict[int, i
     if not found or count != len(replacement) - start:
         raise ValueError("Choose a replacement that changes the selected text.")
     return found, wider
+
+
+def _inner_codes(detail: dict, before: str, replacement: str) -> dict[int, int]:
+    """Slot number -> new byte for an inner word, only when every changed letter is proven in every respect.
+
+    The word's place comes from the listed target, never from the request. Everything before and after
+    it must be exactly the source's, the letter count is the same, the word stays lowercase ASCII and
+    each changed letter has exactly the same /Widths and hmtx advance as the letter it replaces.
+    """
+    start, end = detail["start"], detail["end"]
+    if (before != detail["text"] or not 0 < start < end < len(before) or
+            before[start:end] != detail["word_text"] or end - start != len(detail["slots"])):
+        raise ValueError(_STALE)
+    if len(replacement) != len(before) or replacement[:start] != before[:start] or replacement[end:] != before[end:]:
+        raise ValueError(_INNER_ONLY)
+    word = replacement[start:end]
+    if re.fullmatch(r"[a-z]+", word) is None:
+        raise ValueError("Replace the selected word with lowercase letters only; capitals, digits, spaces and "
+                         "punctuation cannot be added to it.")
+    letters = detail["letters"]
+    found: dict[int, int] = {}
+    for number, (slot, new) in enumerate(zip(detail["slots"], word)):
+        old = slot["letter"]
+        if old == new:
+            continue
+        if old not in letters or letters[old][0] != slot["code"]:
+            raise ValueError(f"The letter '{old}' has no unique, verified single-byte code in this font, "
+                             "so it cannot be replaced.")
+        if new not in letters:
+            raise ValueError(f"This font has no verified, unambiguous '{new}' glyph already embedded "
+                             "(a missing letter cannot be added), so the word cannot be respelled.")
+        if letters[new][1] != letters[old][1] or letters[new][2] != letters[old][2]:
+            raise ValueError(f"The letters '{old}' and '{new}' do not have exactly the same advance in "
+                             "this font, so the spacing would change.")
+        found[number] = letters[new][0]
+    if not found:
+        raise ValueError("Choose a replacement that changes the selected text.")
+    return found
+
+
+def _edit_inner(command: dict, apply: bool, source: bytes, digest: str, index: int, target_id: str,
+                item: dict, detail: dict, replacement: str) -> dict:
+    """Preview or apply the equal-advance respelling of a listed inner word."""
+    if command.get("operation", "replace") != "replace" or not replacement:
+        raise ValueError("The original-font option replaces the selected lowercase word only. Remove is unavailable.")
+    if command.get("fontStrategy") is not None:
+        raise ValueError("This target uses its original font. Preview without font substitution.")
+    start, end = detail["start"], detail["end"]
+    if item.get("wordStart") != start or item.get("wordEnd") != end or item["text"] != detail["text"]:
+        raise ValueError(_STALE)
+    # Offsets are the target's own. A request that names other offsets selected another word.
+    for key, own in (("wordStart", start), ("wordEnd", end)):
+        if key in command and (type(command[key]) is not int or command[key] != own):
+            raise ValueError("The selected word does not match this target. List targets again.")
+    before = item["text"]
+    if replacement == before:
+        raise ValueError("Choose a replacement that changes the selected text.")
+    new_codes = _inner_codes(detail, before, replacement)
+    with pikepdf.open(BytesIO(source)) as pdf:
+        geom = page_geom(pdf.pages[index].obj)
+    touched = detail["bounds"]
+    run_rect = detail["run_rect"]
+    core._assert_no_annotation_over_target(source, index, touched)
+    contents = _rewritten_contents(source, index, detail, _changes(detail, new_codes))
+    _verify_original_ink(source, index, geom, detail, new_codes)
+    record = core._edit_record(command, source, digest, index, target_id, before, replacement)
+
+    def mutate(output, page_obj) -> None:
+        if not isinstance(page_obj.get(Name("/Contents")), pikepdf.Stream):
+            raise ValueError("The page drawing instructions could not be inspected safely.")
+        page_obj[Name("/Contents")] = output.make_stream(contents)
+
+    final, affected = core._finish_pdf(source, source, index, touched, run_rect, run_rect,
+                                       record, empty_after_removal=False, expected_render=None,
+                                       page_mutator=mutate)
+    _verify_output(source, final, index, geom, item, detail, new_codes, replacement)
+    rendered = sha256(core._render_page(final, index).tobytes()).hexdigest()
+    token = [digest, index, target_id, before, replacement, affected, ORIGINAL_FONT_INNER_WORD,
+             detail["ordinal"], detail["op_index"], start, end, [slot["code"] for slot in detail["slots"]],
+             sorted(new_codes.items()), detail["info"]["digest"], rendered]
+    preview_id = sha256(json.dumps(token, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+    if apply and command.get("previewId") != preview_id:
+        raise ValueError("The preview changed. Preview this edit again before applying it.")
+    result = {"sha256": digest, "parentSha256": digest, "pageIndex": index, "targetId": target_id,
+              "before": before, "after": replacement, "rect": item["rect"], "runRect": list(run_rect),
+              "previewId": preview_id, "affectedLinks": affected, "provenance": record,
+              "originalFontWord": True, "originalFont": item["originalFont"],
+              "wordStart": start, "wordEnd": end}
+    if not apply:
+        crop = core._rect(geom, touched)
+        result["beforeImage"] = core._png(source, index, crop)
+        result["afterImage"] = core._png(final, index, crop)
+        return result
+    result["output"] = core.publish_new_pdf(
+        command["output"], final,
+        before_publish=lambda: core.require_current_snapshot(command["path"], digest))
+    result["outputSha256"] = sha256(final).hexdigest()
+    return result
 
 
 def _resize(detail: dict, before: str, replacement: str) -> dict:
@@ -1470,6 +1772,9 @@ def _motion(detail: dict, new_codes: dict[int, int], geom, resize: dict | None =
 def edit(command: dict, apply: bool, source: bytes, digest: str, index: int, target_id: str,
          item: dict, detail: dict, replacement: str) -> dict:
     """Preview or apply the same-font final-word edit of a listed target."""
+    if detail.get("inner"):
+        # An inner word has its own, narrower path: equal advances only.
+        return _edit_inner(command, apply, source, digest, index, target_id, item, detail, replacement)
     if command.get("operation", "replace") != "replace" or not replacement:
         raise ValueError("The original-font option replaces the final lowercase word only. Remove is unavailable.")
     if command.get("fontStrategy") is not None:

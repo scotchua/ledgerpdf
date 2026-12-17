@@ -210,6 +210,9 @@ export interface ExtractedCellInput {
   text: string
   isHeader?: boolean
   rowRole?: string
+  /** Extracted span; a cell spanning several grid positions has no single printed origin. */
+  rowSpan?: number
+  colSpan?: number
   sourceRef?: {
     fileSha256?: string
     pageIndex: number

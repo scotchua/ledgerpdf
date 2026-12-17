@@ -4884,7 +4884,7 @@ export default function App(): React.JSX.Element {
               }
               const res = appendCellsToSessionTape(session, tapeId, targetPageId, cells)
               if (res.addedEntries === 0) {
-                return { ok: false, message: 'No numeric figures found to append.' }
+                return { ok: false, message: res.error || 'No numeric figures found to append.' }
               }
               apply(res.session, `Append ${res.addedEntries} Document Intelligence entries to tape`)
               return { ok: true, addedEntries: res.addedEntries, message: `Appended ${res.addedEntries} entries to native tape ${tapeId}.` }
