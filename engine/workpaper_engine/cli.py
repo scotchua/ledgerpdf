@@ -276,6 +276,24 @@ def handle(command: dict) -> dict:
     if cmd == "table_export":
         from .table_export import table_export
         return {"ok": True, "result": table_export(command)}
+    if cmd == "native_edit_inspect":
+        from .native_editor.api import native_edit_inspect
+        return {"ok": True, "result": native_edit_inspect(command)}
+    if cmd == "native_edit_inspect_fonts":
+        from .native_editor.api import native_edit_inspect_fonts
+        return {"ok": True, "result": native_edit_inspect_fonts(command)}
+    if cmd == "native_edit_inspect_accessibility":
+        from .native_editor.api import native_edit_inspect_accessibility
+        return {"ok": True, "result": native_edit_inspect_accessibility(command)}
+    if cmd == "native_edit_preview":
+        from .native_editor.api import native_edit_preview
+        return {"ok": True, "result": native_edit_preview(command)}
+    if cmd == "native_edit_apply":
+        from .native_editor.api import native_edit_apply
+        return {"ok": True, "result": native_edit_apply(command)}
+    if cmd == "native_edit_compare":
+        from .native_editor.api import native_edit_compare
+        return {"ok": True, "result": native_edit_compare(command)}
     return {"ok": False, "error": f"unknown cmd: {cmd!r}"}
 
 
@@ -395,6 +413,15 @@ def main() -> int:
             result = {"ok": False,
                       "error": str(exc) if isinstance(exc, FormAuthorRefusal)
                       else "FORM_UNSAFE_DOCUMENT: The PDF could not be inspected or authored."}
+        elif isinstance(command, dict) and command.get("cmd") in {
+            "native_edit_inspect", "native_edit_inspect_fonts", "native_edit_inspect_accessibility",
+            "native_edit_preview", "native_edit_apply", "native_edit_compare"
+        }:
+            from .native_editor.models import NativeEditRefusal
+            if isinstance(exc, NativeEditRefusal):
+                result = {"ok": False, "error": f"{exc.code}: {exc.message}", "code": exc.code, "details": exc.details}
+            else:
+                result = {"ok": False, "error": f"NATIVE_EDIT_REFUSED: {type(exc).__name__}: {exc}", "code": "NATIVE_EDIT_REFUSED"}
         else:
             result = {
                 "ok": False,
