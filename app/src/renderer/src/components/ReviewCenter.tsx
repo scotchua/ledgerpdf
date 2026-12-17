@@ -4,6 +4,8 @@ import { footingPageLocation, type ReviewFootingException, type ReviewSnapshot }
 import { footingDecisionLabel, type FootingDecision } from '../footing-exceptions'
 import { evidenceLocation } from '../handoff'
 import type { FilingSection } from '../review-filing'
+import type { SignSectionInput } from '../section-signoff'
+import { SectionSignoffPanel } from './SectionSignoffPanel'
 
 export type ReviewTab = 'attention' | 'coverage' | 'ai' | 'handoff'
 
@@ -40,6 +42,7 @@ export function ReviewCenter({
   filingSections,
   reviewerInitials,
   onRecordFiling,
+  onSignSection,
   onClose
 }: {
   snapshot: ReviewSnapshot
@@ -59,6 +62,8 @@ export function ReviewCenter({
   filingSections: FilingSection[]
   reviewerInitials: string
   onRecordFiling: (inputIndex: number, sectionId: string, reason: string, by: string) => void
+  /** Records a person's section sign-off. Returns an error when refused. Absent means read-only. */
+  onSignSection?: (input: SignSectionInput) => string | undefined
   onClose: () => void
 }): React.JSX.Element {
   const attentionChecks = snapshot.readiness.filter((finding) => finding.level === 'attention')
@@ -653,6 +658,13 @@ export function ReviewCenter({
                   <div><i /><span>Without review status</span><b>{snapshot.statuses.unset}</b></div>
                 </div>
               </section>
+
+              <SectionSignoffPanel
+                summary={snapshot.sectionSignoffs}
+                initials={reviewerInitials}
+                onJump={onJump}
+                {...(onSignSection ? { onSign: onSignSection } : {})}
+              />
 
               <section className="review-section">
                 <h3>Checks</h3>

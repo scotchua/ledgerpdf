@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react'
 import { footingPageLocation, type ReviewSnapshot } from '../review'
+import { signoffRoleLabel, signoffStateLabel, type SignoffView } from '../section-signoff'
 import type { BookmarkIndexPreview } from '../../../shared/bookmark-index'
 import type { RecipientPreviewSource } from '../recipient-preview'
 import { dialogKeyHandler, focusReturnTarget } from '../dialog-focus'
@@ -48,6 +49,9 @@ export function SendOutPreflight({
   const attention = snapshot.readiness.filter((finding) => finding.level === 'attention')
   const advisories = snapshot.readiness.filter((finding) => finding.level === 'advisory')
   const clear = attention.length === 0 && advisories.length === 0
+  const signoffs = snapshot.sectionSignoffs
+  const signedOff = (view?: SignoffView): string =>
+    view ? `${view.record.initials} · ${view.record.date}` : 'not signed'
   const indexPages = indexPreview
     ? [...new Set(indexPreview.rows.map(row => row.index_page))]
     : []
@@ -159,6 +163,26 @@ export function SendOutPreflight({
                 <span>i</span>
                 <p>{snapshot.dispositionedFootingExceptions.length} footing exception{snapshot.dispositionedFootingExceptions.length === 1 ? '' : 's'} resolved or waived by a reviewer. The reasons stay in your working binder and are not printed.</p>
               </div>
+            </section>
+          )}
+
+          {(signoffs?.recorded ?? 0) > 0 && (
+            <section className="preflight-group" aria-label="Section sign-offs">
+              <h3>Section sign-offs</h3>
+              {signoffs.sections.map((section) => (
+                <div className="preflight-row" key={section.key}>
+                  <span>{section.preparer && section.reviewer ? '✓' : 'i'}</span>
+                  <p><bdi>{section.title}</bdi> (p.{section.firstPageNumber}) · Preparer {signedOff(section.preparer)}
+                    {' '}· Reviewer {signedOff(section.reviewer)}</p>
+                </div>
+              ))}
+              {signoffs.stale.map((view) => (
+                <div className="preflight-row attention" key={view.record.id}>
+                  <span>!</span>
+                  <p><bdi>{view.record.title}</bdi> · {signoffRoleLabel(view.record.role)} {view.record.initials} · {view.record.date}:
+                    {' '}{signoffStateLabel(view.state)}. Not counted as signed.</p>
+                </div>
+              ))}
             </section>
           )}
 

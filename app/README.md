@@ -495,6 +495,28 @@ otherwise the finding dies in a chat log.
 Notes carry attribution like every other agent artifact, so the exported
 annotation reads `ABC (AI)`.
 
+## Section sign-off
+
+The Review center's Coverage tab lists each top-level bookmarked section with
+its preparer and reviewer sign-off. A person signs with a role, initials and a
+date. Agents have no sign-off tool, a sign-off is refused while an AI run is
+attached, and a live agent update that would add, change or remove one is
+refused.
+
+- A sign-off belongs to the exact pages of the section, in order, and to each
+  page's source fingerprint and page index. Bookmark keys, titles and positions
+  only locate the section on screen. Renaming a section, moving a whole section
+  or rotating a page keeps the sign-off current.
+- Adding, removing or reordering a section's pages, or changed page evidence
+  after reopen, marks the sign-off as changed. It is never moved to another
+  section. Send-out review lists it as needing attention, and signing the
+  section again requires confirming which earlier sign-off it replaces. The
+  earlier record is kept and marked superseded.
+- A sign-off is separate from page status (including Reviewed), marks, footing
+  decisions and open exceptions. None of them changes the others.
+- A signed binder uses format 15, so older builds refuse the file rather than
+  drop the sign-off.
+
 ## Print a workpaper index for the recipient
 
 When preparing a flattened recipient copy, select **Printable workpaper index**

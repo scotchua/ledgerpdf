@@ -93,6 +93,7 @@ import { MovePagesTo } from './components/MovePagesTo'
 import { MARK_COLOR } from './components/MarkLayer'
 import { forgetDoc } from './pdf'
 import { commitHumanFootingDecision, followUpFootingException } from './footing-exceptions'
+import { commitHumanSectionSignoff, liveSignoffChange } from './section-signoff'
 import {
   MARK_SIZE_DEFAULT,
   addBookmark,
@@ -918,6 +919,13 @@ export default function App(): React.JSX.Element {
       // endRun strips any run id the server let through: if activeRun survives
       // into this session, stamp() marks the person's own work as the
       // agent's, and reverting the run deletes it.
+      // Section sign-offs are a person's signature. An agent update, however
+      // current, must carry them through exactly; it can neither add nor erase one.
+      const signoffRefusal = liveSignoffChange(liveRefs.current.session, req.payload)
+      if (signoffRefusal) {
+        window.wpt.liveReply(req.id, { ok: false, error: signoffRefusal })
+        return
+      }
       const pushed = endRun(req.payload as Session)
       // Close the race before React renders the pushed state. A second agent
       // holding the same prior revision must fail even if its IPC event arrives
@@ -4959,6 +4967,12 @@ export default function App(): React.JSX.Element {
             const result = recordReviewerFiling(session, inputIndex, sectionId, reason, by)
             if ('error' in result) return setStatus(result.error)
             apply(result.session, 'Filing decision recorded. The document-quality issue remains open; review the cover before saving.')
+          }}
+          onSignSection={(input) => {
+            // Decided once against the live session, written by compare-and-set.
+            const outcome = commitHumanSectionSignoff(footingStore, input)
+            setStatus(outcome.ok ? outcome.message : outcome.error)
+            return outcome.ok ? undefined : outcome.error
           }}
         />
       )}

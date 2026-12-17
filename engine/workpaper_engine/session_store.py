@@ -41,11 +41,21 @@ from .graphic_stamps import normalized_graphic_state
 
 PAYLOAD_NAME = "workpaper.session.json"
 SESSION_ENVELOPE_VERSION = 1
-MAX_SESSION_FORMAT_VERSION = 14
+MAX_SESSION_FORMAT_VERSION = 15
 DETACHED_FINDING_FORMAT_VERSION = 11
 #: Resolve/Waive decisions and agent proposals on footing findings.
 DISPOSITION_FORMAT_VERSION = 14
+#: Human preparer and reviewer sign-offs on workpaper sections.
+SECTION_SIGNOFF_FORMAT_VERSION = 15
 _ATTRIBUTION_KEYS = {"actor", "run"}
+_SIGNOFF_KEYS = {"id", "role", "initials", "date", "at", "actor", "title", "pages", "supersedes"}
+_SIGNOFF_REQUIRED = _SIGNOFF_KEYS - {"supersedes"}
+_SIGNOFF_ID = re.compile(r"so_[0-9]{1,16}")
+_SIGNOFF_INITIALS = re.compile(r"[A-Za-z](?:[A-Za-z0-9.' -]{0,10}[A-Za-z0-9.])?")
+_SIGNOFF_PAGE_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+_SHA256_HEX = re.compile(r"[a-f0-9]{64}")
+_CALENDAR_DATE = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})")
+_MAX_SAFE_INTEGER = 9_007_199_254_740_991
 
 #: Annotations generated from the editable session carry `/WPT_Data`.
 WPT_DATA = Name("/WPT_Data")
@@ -209,6 +219,84 @@ def _validate_dispositions(item: dict, version: int) -> None:
         raise ValueError("Invalid saved footing disposition proposal.")
 
 
+def _calendar_date(value: object) -> bool:
+    """The renderer's sign-off date: a real YYYY-MM-DD calendar day."""
+    if not isinstance(value, str):
+        return False
+    matched = _CALENDAR_DATE.fullmatch(value)
+    if matched is None:
+        return False
+    year, month, day = (int(part) for part in matched.groups())
+    if year < 1 or not 1 <= month <= 12:
+        return False
+    leap = year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+    days = (31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)[month - 1]
+    return 1 <= day <= days
+
+
+def _valid_signoff(record: object) -> bool:
+    """One human sign-off, shaped exactly as section-signoff-record.ts writes it."""
+    if not isinstance(record, dict) or set(record) - _SIGNOFF_KEYS or _SIGNOFF_REQUIRED - set(record):
+        return False
+    if not isinstance(record["id"], str) or _SIGNOFF_ID.fullmatch(record["id"]) is None:
+        return False
+    if record["role"] not in ("preparer", "reviewer"):
+        return False
+    # Only a person signs. There is no agent form and no run on this record.
+    if record["actor"] != "human":
+        return False
+    if not isinstance(record["initials"], str) or _SIGNOFF_INITIALS.fullmatch(record["initials"]) is None:
+        return False
+    if not _calendar_date(record["date"]) or not _iso_utc(record["at"]):
+        return False
+    title = record["title"]
+    if not isinstance(title, str) or not 1 <= len(title) <= 240:
+        return False
+    pages = record["pages"]
+    if not isinstance(pages, list) or not 1 <= len(pages) <= 10_000:
+        return False
+    seen = set()
+    for page in pages:
+        if (not isinstance(page, dict) or set(page) != {"id", "fingerprint", "sourceIndex"} or
+                not isinstance(page["id"], str) or _SIGNOFF_PAGE_ID.fullmatch(page["id"]) is None or
+                page["id"] in seen or
+                not isinstance(page["fingerprint"], str) or _SHA256_HEX.fullmatch(page["fingerprint"]) is None or
+                type(page["sourceIndex"]) is not int or not 0 <= page["sourceIndex"] <= _MAX_SAFE_INTEGER):
+            return False
+        seen.add(page["id"])
+    if "supersedes" in record:
+        replaced = record["supersedes"]
+        if (not isinstance(replaced, list) or not 1 <= len(replaced) <= 1000 or
+                len(set(map(str, replaced))) != len(replaced) or
+                any(not isinstance(item, str) or _SIGNOFF_ID.fullmatch(item) is None for item in replaced)):
+            return False
+    return True
+
+
+def _validate_signoffs(session: dict, version: int) -> None:
+    """Section sign-offs are human, need format 15, and are never repaired or dropped."""
+    signoffs = session.get("sectionSignoffs")
+    if signoffs is None:
+        return
+    if not isinstance(signoffs, list) or len(signoffs) > 10_000:
+        raise ValueError("Invalid saved section sign-offs.")
+    if not signoffs:
+        return
+    if version < SECTION_SIGNOFF_FORMAT_VERSION:
+        raise ValueError("A section sign-off requires editable session format 15.")
+    roles: dict[str, str] = {}
+    superseded: set[str] = set()
+    for record in signoffs:
+        if not _valid_signoff(record) or record["id"] in roles:
+            raise ValueError("Invalid saved section sign-off.")
+        # Only an earlier sign-off in the same role can be superseded, and only once.
+        for earlier in record.get("supersedes", []):
+            if roles.get(earlier) != record["role"] or earlier in superseded:
+                raise ValueError("Invalid superseded section sign-off.")
+            superseded.add(earlier)
+        roles[record["id"]] = record["role"]
+
+
 def _validate_saved_findings(session: dict) -> None:
     """Keep page-removed findings intact and refuse unreadable future models."""
     if not isinstance(session, dict):
@@ -216,6 +304,7 @@ def _validate_saved_findings(session: dict) -> None:
     version = session.get("formatVersion")
     if type(version) is not int or not 1 <= version <= MAX_SESSION_FORMAT_VERSION:
         raise ValueError("Unsupported editable session format version.")
+    _validate_signoffs(session, version)
     # The original single-file v1 payload named its stable page table binder_pages.
     pages = session.get("pages", session.get("binder_pages") if version == 1 else None)
     if not isinstance(pages, list) or any(not isinstance(page, dict) or
