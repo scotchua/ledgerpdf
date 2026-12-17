@@ -18,7 +18,7 @@
 - [x] Phase 2 (Milestones 9–17, EDIT-07): Embedded font reconstruction & extension — `test_native_editor_fonts.py` (5 passed, verified in PDFium + Poppler)
 - [x] Phase 3 (Milestones 18–30, EDIT-05): Full paragraph editing & reflow — `test_native_editor_paragraph.py` (9 passed, PDFium + Poppler verified)
 - [x] Phase 4 (Milestones 31–40, EDIT-06): Editable text boxes & rich formatting — `test_native_editor_textbox.py` (2 passed, PDFium + Poppler + pypdf verified)
-- [ ] Phase 5 (Milestones 41–52, EDIT-09): Image & vector object editing
+- [x] Phase 5 (Milestones 41–52, EDIT-09): Image & vector object editing — `test_native_editor_objects.py` (4 passed, PNG/RGBA SMask, raw JPEG DCTDecode, shared XObject isolation, vectors, align/distribute/z-order)
 - [ ] Phase 6 (Milestones 53–60, EDIT-08): Accessibility & tagged PDF preservation
 - [ ] Phase 7A & 9–10 (Milestones 83–95): Engine CLI API, accounting & reliability regression suites
 - [ ] Phase 7B (Milestones 61–72): Electron desktop Edit PDF experience
