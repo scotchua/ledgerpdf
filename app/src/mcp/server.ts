@@ -51,6 +51,7 @@ import { z } from 'zod'
 import { runEngine } from './engine'
 import { registerDocumentPropertyTools } from './document-properties'
 import { registerDocumentIntelligenceMcpTools } from './document-intelligence'
+import { registerNativeEditorTools } from './native-editor'
 import { applySchema, editCopyIdSchema, editCopyOperationSchema, editCopySuccess, editFontStrategySchema,
   pageNumberSchema, publicApply, publicPreview,
   publicTargets, restoreSchema, sha256Schema } from './edit-copy'
@@ -3103,6 +3104,20 @@ registerTool(
 registerDocumentPropertyTools({ registerTool,
   sourcePath: requested => resolveEditCopyPdf(requested, 'reading PDF properties'),
   outputPath: resolveNewEditCopyPdf, live: () => Boolean(owner) })
+
+registerNativeEditorTools({
+  registerTool,
+  sourcePath: requested => resolveEditCopyPdf(requested, 'native PDF editing'),
+  assetPath: (requested, purpose) => {
+    const resolved = resolveAllowedPath(requested, { mustExist: true, purpose })
+    if (!/\.(png|jpe?g)$/i.test(resolved) || !statSync(resolved).isFile()) {
+      throw new Error(`${purpose} requires an existing regular PNG or JPEG file`)
+    }
+    return resolved
+  },
+  outputPath: resolveNewEditCopyPdf,
+  live: () => Boolean(owner)
+})
 
 registerDocumentIntelligenceMcpTools(
   { registerTool: registerTool as any },
