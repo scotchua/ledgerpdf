@@ -469,8 +469,8 @@ check('column periods follow their columns through a column insert and a split',
   const s0 = periodState({ ...PERIODS })
   const inserted = addColumnBoundary(s0, 0.2)
   assert.deepEqual(inserted.config.matrix[0], ['Account', '', 'Q1', 'Q2', 'Q3'])
-  assert.deepEqual(inserted.config.columnPeriods, { 2: 'FY2024 Q1', 3: 'FY2024 Q2', 4: 'FY2024 Q3' })
   assert.equal(inserted.config.columnPeriods[1], undefined, 'the new empty column takes no period')
+  assert.deepEqual(inserted.config.columnPeriods, { 2: 'FY2024 Q1', 3: 'FY2024 Q2', 4: 'FY2024 Q3' })
   assert.deepEqual(periodsByHeader(inserted.config), { Q1: 'FY2024 Q1', Q2: 'FY2024 Q2', Q3: 'FY2024 Q3' })
 
   const split = addColumnBoundary(s0, 0.6)
