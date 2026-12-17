@@ -360,3 +360,43 @@ def test_mandatory_financial_document_side_by_side_schedule_preservation(tmp_pat
     ul, ut, ur, ub = min(l, bl) - 6, min(t, bt) - 6, max(r, br) + 6, max(b, bb) + 6
     diff[max(0, int(ut * sy)) : min(h_px, int(ub * sy)), max(0, int(ul * sx)) : min(w_px, int(ur * sx))] = False
     assert int(diff.sum()) == 0
+
+
+def test_centered_and_right_aligned_unequal_line_paragraphs_group_cleanly():
+    center_x = 306.0
+    right_x = 520.0
+    c0 = "Short centered header line"
+    c1 = "Wider centered middle line with additional details"
+    c2 = "Closing centered summary"
+    r0 = "First right line"
+    r1 = "Much wider second right-aligned line here"
+    r2 = "Right end"
+    w = lambda s: len(s) * 5.5
+    stream = (
+        b"BT /F1 11 Tf\n"
+        + f"1 0 0 1 {center_x - w(c0) / 2:.2f} 720 Tm ({c0}) Tj\n".encode()
+        + f"1 0 0 1 {center_x - w(c1) / 2:.2f} 705 Tm ({c1}) Tj\n".encode()
+        + f"1 0 0 1 {center_x - w(c2) / 2:.2f} 690 Tm ({c2}) Tj\n".encode()
+        + f"1 0 0 1 {right_x - w(r0):.2f} 520 Tm ({r0}) Tj\n".encode()
+        + f"1 0 0 1 {right_x - w(r1):.2f} 505 Tm ({r1}) Tj\n".encode()
+        + f"1 0 0 1 {right_x - w(r2):.2f} 490 Tm ({r2}) Tj\n".encode()
+        + b"ET\n"
+    )
+    src = _make_standard_pdf([stream])
+    with pikepdf.open(BytesIO(src)) as pdf:
+        m = inspect_page(pdf, 0)
+    assert len(m.paragraphs) == 2
+    assert m.paragraphs[0].alignment == "center"
+    assert m.paragraphs[1].alignment == "right"
+
+    out1, meta1 = replace_paragraph_bytes(
+        src, 0, m.paragraphs[0].id, "Reflowed centered paragraph across lines cleanly."
+    )
+    assert meta1["alignment"] == "center"
+    with pikepdf.open(BytesIO(out1)) as pdf1:
+        m1 = inspect_page(pdf1, 0)
+    right_para = next(p for p in m1.paragraphs if p.alignment == "right")
+    out2, meta2 = replace_paragraph_bytes(
+        out1, 0, right_para.id, "Updated right aligned figure note."
+    )
+    assert meta2["alignment"] == "right"

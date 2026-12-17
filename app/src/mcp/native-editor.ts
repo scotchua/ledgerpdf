@@ -173,7 +173,7 @@ const objectOpSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('align_objects'),
     objectIds: z.array(z.string().min(1).max(256)).min(2).max(100),
-    alignment: z.enum(['left', 'right', 'top', 'bottom', 'center_x', 'center_y'])
+    alignment: z.enum(['left', 'center', 'right', 'top', 'middle', 'bottom'])
   }),
   z.object({
     kind: z.literal('distribute_objects'),

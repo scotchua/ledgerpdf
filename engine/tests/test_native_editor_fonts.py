@@ -234,3 +234,25 @@ def test_opentype_and_cff_inspection():
     otto_info = inspect_cff_bytes(sfnt)
     assert otto_info.format_kind == "opentype-cff"
     assert otto_info.num_glyphs == 2
+
+
+def test_unmatched_subset_capability_and_apple_true_sfnt_magic():
+    face = get_bundled_font_face("Liberation Sans")
+    sfnt_bytes, _c2g, _w = build_truetype_subset(face, {"A", "B"})
+
+    # Apple Quartz emits b"true" as SFNT version tag
+    apple_sfnt = bytearray(sfnt_bytes)
+    apple_sfnt[:4] = b"true"
+    apple_face = TrueTypeFace(bytes(apple_sfnt))
+    assert apple_face.num_glyphs >= 3
+
+    pdf = pikepdf.Pdf.new()
+    page = pdf.add_blank_page(page_size=(612, 792))
+    type0, _c2g, _w = embed_type0_truetype(pdf, face, {"A", "B"}, base_name_override="ProprietarySubsetOnly")
+    page.Resources = Dictionary(Font=Dictionary(F1=type0))
+    page.Contents = pdf.make_stream(b"BT /F1 12 Tf 72 700 Td <00010002> Tj ET")
+
+    caps = inspect_font_capabilities(pdf, 0)
+    assert len(caps) == 1
+    assert caps[0]["isSubset"] is True
+    assert caps[0]["capability"] == "substitution-required"

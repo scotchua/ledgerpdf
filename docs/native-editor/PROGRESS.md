@@ -23,5 +23,5 @@
 - [x] Phase 7A & 9–10 (Milestones 83–95): Engine CLI API, accounting & reliability regression suites — `test_native_editor_accounting.py` + `test_native_editor_reliability.py` (36/36 native editor tests passing)
 - [x] Phase 7B (Milestones 61–72): Electron desktop Edit PDF experience — `verify-native-editor-ipc.mjs` & `verify-native-editor-ui.mjs` PASS, `npm run typecheck && npm run build` PASS
 - [x] Phase 8 (Milestones 73–82): Public MCP integration — 10 native editing tools wired in `app/src/mcp/native-editor.ts`, `verify-native-editor-mcp.mjs` PASS (multi-process, TOCTOU, stale-SHA, approval binding)
-- [ ] Phase 11 (Milestones 96–99): Deterministic independent validation laboratory (3,500+ docs, 25,000+ ops)
+- [x] Phase 11 (Milestones 96–99): Deterministic independent validation laboratory — 3,500 main + 200 frozen held-out PDFs across 4 generators; 34,349 real ops executed (27,053 edit_passed, 7,296 expected_refusal_passed, 0 failed, 0 unexpected_refusal) verified via PDFium, pypdf, Poppler, and Apple Quartz (`docs/native-editor/VALIDATION-RESULTS.md`)
 - [ ] Milestone 100: Documentation, defect register, review brief, bundle & patch

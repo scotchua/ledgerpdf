@@ -1203,6 +1203,12 @@ def inspect_font_capabilities(pdf: pikepdf.Pdf, page_index: int) -> list[dict[st
         if info.license_status in ("restricted", "no-subsetting", "bitmap-only"):
             info.capability = "refused"
             info.notes.append(f"License prohibits extension ({info.license_status}).")
+        elif info.is_subset and info.reference_match is None:
+            info.capability = "substitution-required"
+            info.notes.append(
+                "No matching local reference font found; existing subset glyphs are preserved, "
+                "but unencoded characters require explicit user-approved substitution."
+            )
 
         entry = info.to_public_dict()
         if cff_details:

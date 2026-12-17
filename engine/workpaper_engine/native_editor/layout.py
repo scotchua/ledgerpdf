@@ -117,16 +117,27 @@ def _assign_columns(segments: list[TextLine]) -> list[tuple[Rect, list[TextLine]
                 ratio_seg = overlap_x / max(1.0, seg.bbox_visual.width)
                 ratio_cb = overlap_x / max(1.0, cb.width)
                 vert_gap = seg.bbox_visual.top - cb.bottom
-                # A line belongs to this column if it fits mostly inside cb (short last line: ratio_seg >= 0.65)
-                # or cb fits mostly inside it (wider body line after short title: ratio_cb >= 0.65),
-                # as long as it does not span significantly past cb into another column (bridge check below).
-                fits_column = (ratio_seg >= 0.65) or (ratio_cb >= 0.65 and seg.bbox_visual.width <= cb.width * 1.45)
+                # A line belongs to this column if it fits mostly inside cb (ratio_seg >= 0.55)
+                # or cb fits inside it (e.g. short heading above wider body lines) with aligned margin/center,
+                # as long as it does not bridge across multiple side-by-side clusters.
+                aligned_edge = (
+                    abs(seg.left_x - cb.left) <= 24.0
+                    or abs(seg.right_x - cb.right) <= 24.0
+                    or abs((seg.left_x + seg.right_x) / 2.0 - (cb.left + cb.right) / 2.0) <= 24.0
+                )
+                fits_column = (ratio_seg >= 0.55) or (
+                    ratio_cb >= 0.65 and (aligned_edge or seg.bbox_visual.width <= cb.width * 1.6)
+                )
                 if fits_column and vert_gap <= max(36.0, seg.font_size_pt * 3.2):
                     # Avoid bridging across a vertical gutter into multiple side-by-side clusters
+                    # occupying the same vertical band as the cluster or new segment.
+                    band_top = min(cb.top, seg.bbox_visual.top)
+                    band_bottom = max(cb.bottom, seg.bbox_visual.bottom)
                     other_overlaps = sum(
                         1
                         for o_idx, o_cl in enumerate(clusters)
                         if o_idx != idx
+                        and min(band_bottom, o_cl["bbox"].bottom) > max(band_top, o_cl["bbox"].top) - 2.0
                         and (min(seg.right_x, o_cl["bbox"].right) - max(seg.left_x, o_cl["bbox"].left)) > 6.0
                     )
                     if other_overlaps == 0:
@@ -329,13 +340,23 @@ def build_page_layout(
                     and ("Bold" in prev.runs[0].font_base and "Bold" not in ln.runs[0].font_base)
                 )
             )
+            # Keep centered or right-aligned lines together when their alignment axis matches
+            prev_cx = (prev.left_x + prev.right_x) / 2.0
+            ln_cx = (ln.left_x + ln.right_x) / 2.0
+            shared_center = abs(ln_cx - prev_cx) <= 6.0 and abs(ln.left_x - prev.left_x) > 4.0 and abs(ln.right_x - prev.right_x) > 4.0
+            shared_right = abs(ln.right_x - prev.right_x) <= 4.0 and abs(ln.left_x - prev.left_x) > 4.0
+
             short_prev = (
-                prev.bbox_visual.width < 0.76 * col_w
+                not shared_center
+                and not shared_right
+                and prev.bbox_visual.width < 0.62 * col_w
                 and abs(ln.left_x - col_bbox.left) <= max(14.0, ln.font_size_pt * 1.5)
                 and col_w > 120.0
             )
             first_line_indented = (
-                (ln.left_x - col_bbox.left) >= max(8.0, ln.font_size_pt * 0.7)
+                not shared_center
+                and not shared_right
+                and (ln.left_x - col_bbox.left) >= max(8.0, ln.font_size_pt * 0.7)
                 and abs(prev.left_x - col_bbox.left) <= 4.0
                 and len(para_groups[-1]) >= 1
             )
