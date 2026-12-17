@@ -10,6 +10,7 @@ import { exceptionRegister } from './exception-register'
 import { parseRegister, type ExceptionRegister } from '../../shared/exception-register'
 import { BinderFindPanel } from './components/BinderFindPanel'
 import { EditCopyWorkspace } from './components/EditCopyWorkspace'
+import { NativeEditorWorkspace } from './components/NativeEditor/NativeEditorWorkspace'
 import { binderPageOriginal, reboundPageChoice } from './edit-copy-original'
 import { NativeNoteWorkspace } from './components/NativeNoteWorkspace'
 import { CommentReplyWorkspace } from './components/CommentReplyWorkspace'
@@ -336,6 +337,7 @@ export default function App(): React.JSX.Element {
   latestSession.current = session
   const [findOpen, setFindOpen] = useState(false)
   const [editCopyOpen, setEditCopyOpen] = useState(false)
+  const [nativeEditorOpen, setNativeEditorOpen] = useState(false)
   /** The page a sticky-note copy was opened on, fixed at open so a later page change cannot retarget it. */
   const [noteCopyPage, setNoteCopyPage] = useState<NativeNotePage | null>(null)
   const noteCopyOpen = noteCopyPage !== null
@@ -1234,9 +1236,14 @@ export default function App(): React.JSX.Element {
   }, [findOpen, session.pages.length, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen, editCopyOpen, compareOpen, accessibilityOpen, documentPropertiesOpen, formCopyOpen, extractOpen, grandTotalOpen, activeTape])
 
   const openEditCopy = useCallback(() => {
-    if (editCopyOpen || compareOpen || accessibilityOpen || documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+    if (editCopyOpen || nativeEditorOpen || compareOpen || accessibilityOpen || documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
     setEditCopyOpen(true)
-  }, [editCopyOpen, compareOpen, accessibilityOpen, documentPropertiesOpen, formCopyOpen, extractOpen, grandTotalOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
+  }, [editCopyOpen, nativeEditorOpen, compareOpen, accessibilityOpen, documentPropertiesOpen, formCopyOpen, extractOpen, grandTotalOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
+
+  const openNativeEditor = useCallback(() => {
+    if (nativeEditorOpen || editCopyOpen || compareOpen || accessibilityOpen || documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+    setNativeEditorOpen(true)
+  }, [nativeEditorOpen, editCopyOpen, compareOpen, accessibilityOpen, documentPropertiesOpen, formCopyOpen, extractOpen, grandTotalOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
 
   const openCompare = useCallback(() => {
     if (compareOpen || docIntelOpen || editCopyOpen || accessibilityOpen || documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
@@ -4434,6 +4441,12 @@ export default function App(): React.JSX.Element {
           <PdfToolsMenu
             triggerAttributes={{ 'data-locate-original-trigger': '' }}
             items={[
+              {
+                className: 'native-editor-trigger',
+                label: 'Edit PDF (Advanced)…',
+                title: 'Reflow paragraphs, insert text boxes, images, vectors, and edit tagged PDFs in a separate copy',
+                onSelect: openNativeEditor
+              },
               { className: 'compare-trigger', label: 'Compare pages…', onSelect: openCompare },
               { className: 'pdf-accessibility-trigger', label: 'Inspect PDF…', onSelect: openAccessibility },
               { className: 'doc-intel-trigger', label: 'Document Intelligence…', title: 'Local OCR, financial tables, Excel/Word/PPTX export, tax forms & native tapes', onSelect: openDocIntel },
@@ -5255,6 +5268,7 @@ export default function App(): React.JSX.Element {
       {editCopyOpen && <EditCopyWorkspace onClose={() => setEditCopyOpen(false)}
         binderPage={binderPageOriginal(session, current?.id)}
         reboundPage={reboundPageChoice(session, current?.id)} />}
+      {nativeEditorOpen && <NativeEditorWorkspace onClose={() => setNativeEditorOpen(false)} />}
       {noteCopyPage && <NativeNoteWorkspace page={noteCopyPage} onClose={() => setNoteCopyPage(null)} />}
       {highlightCopyPage && <TextHighlightWorkspace page={highlightCopyPage} onClose={() => setHighlightCopyPage(null)} />}
       {replyCopyTarget && <CommentReplyWorkspace target={replyCopyTarget} onClose={() => setReplyCopyTarget(null)} />}

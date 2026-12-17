@@ -21,7 +21,7 @@
 - [x] Phase 5 (Milestones 41–52, EDIT-09): Image & vector object editing — `test_native_editor_objects.py` (4 passed, PNG/RGBA SMask, raw JPEG DCTDecode, shared XObject isolation, vectors, align/distribute/z-order)
 - [x] Phase 6 (Milestones 53–60, EDIT-08): Accessibility & tagged PDF preservation — `test_native_editor_tagged.py` (3 passed, MCID/ParentTree/reading-order + Alt text + validator)
 - [x] Phase 7A & 9–10 (Milestones 83–95): Engine CLI API, accounting & reliability regression suites — `test_native_editor_accounting.py` + `test_native_editor_reliability.py` (36/36 native editor tests passing)
-- [ ] Phase 7B (Milestones 61–72): Electron desktop Edit PDF experience
+- [x] Phase 7B (Milestones 61–72): Electron desktop Edit PDF experience — `verify-native-editor-ipc.mjs` & `verify-native-editor-ui.mjs` PASS, `npm run typecheck && npm run build` PASS
 - [ ] Phase 8 (Milestones 73–82): Public MCP integration
 - [ ] Phase 11 (Milestones 96–99): Deterministic independent validation laboratory (3,500+ docs, 25,000+ ops)
 - [ ] Milestone 100: Documentation, defect register, review brief, bundle & patch
