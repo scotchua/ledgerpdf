@@ -1,0 +1,673 @@
+"""Editable PDF text boxes with rich typography, lists, tabs, rotation, and round-trip persistence."""
+
+from __future__ import annotations
+
+from hashlib import sha256
+from io import BytesIO
+import json
+import math
+from typing import Any
+
+import pikepdf
+from pikepdf import Array, Dictionary, Name, Operator, Stream, String
+
+from ..geometry import PageGeom
+from .content_parser import inspect_page, resolve_page_geometry
+from .fonts import (
+    FontResolutionPlan,
+    embed_type0_truetype,
+    get_bundled_font_face,
+)
+from .layout import collect_page_obstacles
+from .models import NativeEditRefusal, PageModel, Rect
+from .paragraph_editor import (
+    _ensure_alpha_extgstate,
+    _rotation_basis,
+    _visual_pt_to_user,
+    verify_edit_pixels,
+)
+
+SUPPORTED_TEXTBOX_FAMILIES = ("Liberation Sans", "Bitstream Vera Sans")
+
+
+def read_page_edit_objects(page_obj: Dictionary) -> dict[str, dict[str, Any]]:
+    raw_stream = page_obj.get(Name("/WPT_EditObjects"))
+    if not isinstance(raw_stream, Stream):
+        return {}
+    try:
+        parsed = json.loads(raw_stream.read_bytes().decode("utf-8"))
+        if isinstance(parsed, dict):
+            return {str(k): v for k, v in parsed.items() if isinstance(v, dict)}
+    except Exception:
+        pass
+    return {}
+
+
+def write_page_edit_objects(pdf: pikepdf.Pdf, page_obj: Dictionary, objects: dict[str, dict[str, Any]]) -> None:
+    if not objects:
+        if Name("/WPT_EditObjects") in page_obj:
+            del page_obj[Name("/WPT_EditObjects")]
+        return
+    payload = json.dumps(objects, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    page_obj[Name("/WPT_EditObjects")] = pdf.make_indirect(Stream(pdf, payload))
+
+
+def strip_ledger_object_block(
+    pdf: pikepdf.Pdf,
+    page_obj: Dictionary,
+    object_id: str,
+    append_ops: list[tuple[list[Any], Operator]] | None = None,
+) -> bool:
+    """Remove a /LedgerPDFObj << /Id (object_id) >> BDC ... EMC block from page /Contents."""
+    contents_obj = page_obj.get(Name("/Contents"))
+    if contents_obj is None:
+        streams: list[Stream] = []
+    elif isinstance(contents_obj, Array):
+        streams = [s for s in contents_obj if isinstance(s, Stream)]
+    elif isinstance(contents_obj, Stream):
+        streams = [contents_obj]
+    else:
+        raise NativeEditRefusal("CORRUPT_CONTENT_STREAM", "Invalid page /Contents.")
+
+    removed = False
+    for stream in streams:
+        ops = pikepdf.parse_content_stream(stream)
+        new_ops: list[tuple[list[Any], Operator]] = []
+        skip_depth = 0
+        for args, operator in ops:
+            oname = str(operator)
+            if skip_depth > 0:
+                if oname in ("BDC", "BMC"):
+                    skip_depth += 1
+                elif oname == "EMC":
+                    skip_depth -= 1
+                continue
+            if oname == "BDC" and len(args) >= 2 and str(args[0]) == "/LedgerPDFObj":
+                props = args[1]
+                if isinstance(props, Dictionary) and str(props.get(Name("/Id"), "")) == object_id:
+                    skip_depth = 1
+                    removed = True
+                    continue
+            new_ops.append((args, operator))
+        if removed:
+            if append_ops:
+                new_ops.extend(append_ops)
+                append_ops = None
+            stream.write(pikepdf.unparse_content_stream(new_ops))
+            break
+
+    if append_ops:
+        if not streams:
+            page_obj[Name("/Contents")] = pdf.make_stream(pikepdf.unparse_content_stream(append_ops))
+        else:
+            ops = pikepdf.parse_content_stream(streams[-1])
+            ops.extend(append_ops)
+            streams[-1].write(pikepdf.unparse_content_stream(ops))
+    return removed
+
+
+def append_ops_to_page(
+    pdf: pikepdf.Pdf,
+    page_obj: Dictionary,
+    ops_to_add: list[tuple[list[Any], Operator]],
+) -> None:
+    contents_obj = page_obj.get(Name("/Contents"))
+    if contents_obj is None:
+        page_obj[Name("/Contents")] = pdf.make_stream(pikepdf.unparse_content_stream(ops_to_add))
+        return
+    if isinstance(contents_obj, Stream):
+        ops = pikepdf.parse_content_stream(contents_obj)
+        ops.extend(ops_to_add)
+        contents_obj.write(pikepdf.unparse_content_stream(ops))
+        return
+    if isinstance(contents_obj, Array) and len(contents_obj) > 0:
+        last = contents_obj[-1]
+        if isinstance(last, Stream):
+            ops = pikepdf.parse_content_stream(last)
+            ops.extend(ops_to_add)
+            last.write(pikepdf.unparse_content_stream(ops))
+            return
+    raise NativeEditRefusal("CORRUPT_CONTENT_STREAM", "Invalid page /Contents.")
+
+
+def _validate_textbox_spec(spec: dict[str, Any], display_w: float, display_h: float) -> dict[str, Any]:
+    text = str(spec.get("text", ""))
+    if not text.strip():
+        raise NativeEditRefusal("EMPTY_TEXTBOX", "Text box cannot be empty.")
+    family = str(spec.get("fontFamily") or "Liberation Sans")
+    if family not in SUPPORTED_TEXTBOX_FAMILIES:
+        raise NativeEditRefusal("UNSUPPORTED_FONT_FAMILY", f"Choose a supported font family: {', '.join(SUPPORTED_TEXTBOX_FAMILIES)}.")
+    font_size = float(spec.get("fontSizePt", 11.0))
+    if not 4.0 <= font_size <= 288.0:
+        raise NativeEditRefusal("INVALID_FONT_SIZE", "Font size must be between 4 and 288 pt.")
+    bold = bool(spec.get("bold", False))
+    italic = bool(spec.get("italic", False))
+    underline = bool(spec.get("underline", False))
+    strikethrough = bool(spec.get("strikethrough", False))
+    color_raw = spec.get("colorRgb", [0.0, 0.0, 0.0])
+    if not isinstance(color_raw, (list, tuple)) or len(color_raw) != 3:
+        raise NativeEditRefusal("INVALID_COLOR", "colorRgb must be a 3-element [r, g, b] list.")
+    color_rgb = tuple(max(0.0, min(1.0, float(c))) for c in color_raw)
+    alpha = max(0.05, min(1.0, float(spec.get("alpha", 1.0))))
+    alignment = str(spec.get("alignment") or "left")
+    if alignment not in ("left", "center", "right", "justify"):
+        raise NativeEditRefusal("INVALID_ALIGNMENT", "Alignment must be left, center, right, or justify.")
+    line_spacing = max(0.8, min(3.0, float(spec.get("lineSpacing", 1.25))))
+    para_spacing = max(0.0, min(72.0, float(spec.get("paragraphSpacingPt", 4.0))))
+    list_style = str(spec.get("listStyle") or "none")
+    if list_style not in ("none", "bullet", "numbered"):
+        raise NativeEditRefusal("INVALID_LIST_STYLE", "listStyle must be none, bullet, or numbered.")
+    indent_pt = max(0.0, min(180.0, float(spec.get("indentPt", 0.0))))
+    tab_stops = [float(t) for t in spec.get("tabStopsPt", []) if float(t) > 0]
+    tab_stops.sort()
+    rotation_deg = float(spec.get("rotationDeg", 0.0)) % 360.0
+
+    if "bbox" in spec and isinstance(spec["bbox"], (list, tuple)) and len(spec["bbox"]) == 4:
+        left, top, right, bottom = [float(v) for v in spec["bbox"]]
+    else:
+        left = float(spec.get("xPt", 72.0))
+        top = float(spec.get("yPt", 72.0))
+        width = float(spec.get("widthPt", 220.0))
+        height = float(spec.get("heightPt", max(36.0, font_size * line_spacing * 2.5)))
+        right = left + width
+        bottom = top + height
+
+    if left >= right or top >= bottom:
+        raise NativeEditRefusal("INVALID_BOX_DIMENSIONS", "Text box must have positive width and height.")
+    if left < 2.0 or top < 2.0 or right > display_w - 2.0 or bottom > display_h - 2.0:
+        raise NativeEditRefusal("OUT_OF_PAGE_BOUNDS", "Text box must fit inside the visible page CropBox.")
+
+    return {
+        "text": text,
+        "fontFamily": family,
+        "fontSizePt": font_size,
+        "bold": bold,
+        "italic": italic,
+        "underline": underline,
+        "strikethrough": strikethrough,
+        "colorRgb": list(color_rgb),
+        "alpha": alpha,
+        "alignment": alignment,
+        "lineSpacing": line_spacing,
+        "paragraphSpacingPt": para_spacing,
+        "listStyle": list_style,
+        "indentPt": indent_pt,
+        "tabStopsPt": tab_stops,
+        "rotationDeg": rotation_deg,
+        "bbox": [round(left, 3), round(top, 3), round(right, 3), round(bottom, 3)],
+    }
+
+
+def _next_font_res(page_obj: Dictionary, prefix: str = "FTB") -> str:
+    resources = page_obj.get(Name("/Resources"))
+    if not isinstance(resources, Dictionary):
+        resources = Dictionary()
+        page_obj[Name("/Resources")] = resources
+    ftable = resources.get(Name("/Font"))
+    if not isinstance(ftable, Dictionary):
+        ftable = Dictionary()
+        resources[Name("/Font")] = ftable
+    idx = 1
+    while Name(f"/{prefix}{idx}") in ftable:
+        idx += 1
+    return f"{prefix}{idx}"
+
+
+def _wrap_textbox_lines(
+    norm_spec: dict[str, Any],
+    plan: FontResolutionPlan,
+) -> list[dict[str, Any]]:
+    """Wrap text box paragraphs respecting list prefixes, indents, tab stops, and alignment."""
+    left, top, right, bottom = norm_spec["bbox"]
+    fs = norm_spec["fontSizePt"]
+    leading = fs * norm_spec["lineSpacing"]
+    para_gap = norm_spec["paragraphSpacingPt"]
+    indent = norm_spec["indentPt"]
+    list_style = norm_spec["listStyle"]
+    tab_stops: list[float] = norm_spec["tabStopsPt"]
+    alignment = norm_spec["alignment"]
+
+    box_w = right - left
+    raw_paras = norm_spec["text"].splitlines() or [norm_spec["text"]]
+
+    lines_out: list[dict[str, Any]] = []
+    cur_y = top + fs * 0.85
+
+    for p_idx, raw_p in enumerate(raw_paras):
+        prefix = ""
+        if list_style == "bullet":
+            prefix = "\u2022 "
+        elif list_style == "numbered":
+            prefix = f"{p_idx + 1}. "
+        full_p = prefix + raw_p
+        prefix_w = plan.measure_width(prefix, fs) if prefix else 0.0
+        line_indent = indent + (prefix_w if (prefix and False) else 0.0)
+        avail = max(12.0, box_w - indent)
+
+        # Handle explicit tab stops per line if tabs exist
+        if "\t" in full_p:
+            segments_tabs = full_p.split("\t")
+            rendered_segs: list[tuple[float, str]] = []
+            x_cursor = indent
+            for t_i, seg_txt in enumerate(segments_tabs):
+                if t_i > 0:
+                    nxt_stop = next((ts for ts in tab_stops if ts > x_cursor + 2.0), None)
+                    if nxt_stop is None:
+                        step = 36.0
+                        nxt_stop = (math.floor(x_cursor / step) + 1) * step
+                    x_cursor = min(box_w - 8.0, nxt_stop)
+                rendered_segs.append((x_cursor, seg_txt))
+                x_cursor += plan.measure_width(seg_txt, fs)
+            lines_out.append({
+                "segments": [(left + sx, txt) for sx, txt in rendered_segs],
+                "y": cur_y,
+                "width": max(0.0, x_cursor - indent),
+                "justifyExtra": 0.0,
+            })
+            cur_y += leading + para_gap
+            continue
+
+        words = full_p.split(" ")
+        wrapped_strings: list[str] = []
+        cur_words: list[str] = []
+        for w in words:
+            cand = " ".join(cur_words + [w]) if cur_words else w
+            if cur_words and plan.measure_width(cand, fs) > avail + 0.01:
+                wrapped_strings.append(" ".join(cur_words))
+                cur_words = [w]
+            else:
+                cur_words.append(w)
+        if cur_words or not wrapped_strings:
+            wrapped_strings.append(" ".join(cur_words))
+
+        for l_idx, l_str in enumerate(wrapped_strings):
+            w_pt = plan.measure_width(l_str, fs)
+            is_last = l_idx == len(wrapped_strings) - 1
+            j_extra = 0.0
+            if alignment == "right":
+                lx = right - w_pt
+            elif alignment == "center":
+                lx = left + indent + (avail - w_pt) / 2.0
+            elif alignment == "justify" and not is_last and " " in l_str and avail > w_pt:
+                spaces = l_str.count(" ")
+                j_extra = (avail - w_pt) / spaces
+                lx = left + indent
+            else:
+                lx = left + indent
+            lines_out.append({
+                "segments": [(lx, l_str)],
+                "y": cur_y,
+                "width": w_pt + j_extra * l_str.count(" "),
+                "justifyExtra": j_extra,
+            })
+            cur_y += leading
+        if p_idx < len(raw_paras) - 1:
+            cur_y += para_gap
+
+    # Check vertical overflow inside the requested box height
+    if lines_out and lines_out[-1]["y"] + fs * 0.25 > bottom + 1.0:
+        raise NativeEditRefusal(
+            "TEXTBOX_OVERFLOW",
+            "Text overflows the text box height. Enlarge the text box or reduce font size.",
+            {"requiredBottomPt": round(lines_out[-1]["y"] + fs * 0.25, 2), "boxBottomPt": bottom},
+        )
+    return lines_out
+
+
+def _build_textbox_ops(
+    page_obj: Dictionary,
+    geom: PageGeom,
+    user_unit: float,
+    norm_spec: dict[str, Any],
+    plan: FontResolutionPlan,
+    wrapped_lines: list[dict[str, Any]],
+    object_id: str,
+    *,
+    mcid: int | None = None,
+    mcid_tag: str = "P",
+) -> list[tuple[list[Any], Operator]]:
+    ops: list[tuple[list[Any], Operator]] = []
+    if mcid is not None:
+        ops.append(([Name("/" + mcid_tag), Dictionary(MCID=mcid)], Operator("BDC")))
+    else:
+        ops.append(([Name("/LedgerPDFObj"), Dictionary(Id=String(object_id))], Operator("BDC")))
+
+    ops.append(([], Operator("q")))
+    rot_deg = norm_spec["rotationDeg"]
+    left, top, right, bottom = norm_spec["bbox"]
+    cx, cy = (left + right) / 2.0, (top + bottom) / 2.0
+    if abs(rot_deg) > 0.01:
+        ux_c, uy_c = _visual_pt_to_user(geom, user_unit, cx, cy)
+        rad = math.radians(-rot_deg)
+        c_v, s_v = math.cos(rad), math.sin(rad)
+        # Rotate around (ux_c, uy_c) in user space
+        ops.append(([1, 0, 0, 1, round(ux_c, 4), round(uy_c, 4)], Operator("cm")))
+        ops.append(([round(c_v, 6), round(s_v, 6), round(-s_v, 6), round(c_v, 6), 0, 0], Operator("cm")))
+        ops.append(([1, 0, 0, 1, round(-ux_c, 4), round(-uy_c, 4)], Operator("cm")))
+
+    gs_name = _ensure_alpha_extgstate(page_obj, norm_spec["alpha"])
+    if gs_name:
+        ops.append(([Name("/" + gs_name)], Operator("gs")))
+
+    r, g, b = [round(c, 4) for c in norm_spec["colorRgb"]]
+    fs = norm_spec["fontSizePt"]
+    basis = _rotation_basis(geom.rotate)
+
+    ops.append(([], Operator("BT")))
+    ops.append(([Name("/" + plan.font_resource), round(fs, 3)], Operator("Tf")))
+    ops.append(([r, g, b], Operator("rg")))
+
+    for ln in wrapped_lines:
+        j_extra = ln["justifyExtra"]
+        for sx, seg_txt in ln["segments"]:
+            if not seg_txt:
+                continue
+            ux, uy = _visual_pt_to_user(geom, user_unit, sx, ln["y"])
+            ops.append(([basis[0], basis[1], basis[2], basis[3], round(ux, 4), round(uy, 4)], Operator("Tm")))
+            if j_extra > 0.001 and " " in seg_txt:
+                adj = round(-j_extra * 1000.0 / fs, 2)
+                arr: list[Any] = []
+                parts = seg_txt.split(" ")
+                for idx, chunk in enumerate(parts):
+                    if idx < len(parts) - 1:
+                        arr.append(String(plan.encode_text(chunk + " ")))
+                        arr.append(adj)
+                    elif chunk:
+                        arr.append(String(plan.encode_text(chunk)))
+                ops.append(([Array(arr)], Operator("TJ")))
+            else:
+                ops.append(([String(plan.encode_text(seg_txt))], Operator("Tj")))
+    ops.append(([], Operator("ET")))
+
+    # Underline / Strikethrough vector strokes
+    if norm_spec["underline"] or norm_spec["strikethrough"]:
+        ops.append(([r, g, b], Operator("RG")))
+        ops.append(([round(max(0.5, fs * 0.065), 3)], Operator("w")))
+        for ln in wrapped_lines:
+            sx = ln["segments"][0][0]
+            w_pt = ln["width"]
+            if w_pt <= 0:
+                continue
+            if norm_spec["underline"]:
+                uy_v = ln["y"] + fs * 0.14
+                x0, y0 = _visual_pt_to_user(geom, user_unit, sx, uy_v)
+                x1, y1 = _visual_pt_to_user(geom, user_unit, sx + w_pt, uy_v)
+                ops.append(([round(x0, 4), round(y0, 4)], Operator("m")))
+                ops.append(([round(x1, 4), round(y1, 4)], Operator("l")))
+                ops.append(([], Operator("S")))
+            if norm_spec["strikethrough"]:
+                sy_v = ln["y"] - fs * 0.28
+                x0, y0 = _visual_pt_to_user(geom, user_unit, sx, sy_v)
+                x1, y1 = _visual_pt_to_user(geom, user_unit, sx + w_pt, sy_v)
+                ops.append(([round(x0, 4), round(y0, 4)], Operator("m")))
+                ops.append(([round(x1, 4), round(y1, 4)], Operator("l")))
+                ops.append(([], Operator("S")))
+
+    ops.append(([], Operator("Q")))
+    ops.append(([], Operator("EMC")))
+    return ops
+
+
+def _rotated_bbox(bbox: list[float], rotation_deg: float) -> Rect:
+    left, top, right, bottom = bbox
+    if abs(rotation_deg % 360.0) < 0.01:
+        return Rect(left, top, right, bottom)
+    cx, cy = (left + right) / 2.0, (top + bottom) / 2.0
+    rad = math.radians(rotation_deg)
+    c, s = math.cos(rad), math.sin(rad)
+    pts = []
+    for x, y in ((left, top), (right, top), (right, bottom), (left, bottom)):
+        dx, dy = x - cx, y - cy
+        pts.append((cx + dx * c - dy * s, cy + dx * s + dy * c))
+    return Rect(min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts), max(p[1] for p in pts))
+
+
+def insert_text_box_bytes(
+    src_bytes: bytes,
+    page_index: int,
+    spec: dict[str, Any],
+    *,
+    object_id: str | None = None,
+    refuse_overlap: bool = True,
+    verify_pixels: bool = True,
+    target_mcid: int | None = None,
+    target_mcid_tag: str = "P",
+) -> tuple[bytes, dict[str, Any]]:
+    """Insert a new editable text box with genuine embedded font and ToUnicode."""
+    with pikepdf.open(BytesIO(src_bytes)) as pdf:
+        model = inspect_page(pdf, page_index)
+        page_obj = pdf.pages[page_index].obj
+        geom, _media, user_unit = resolve_page_geometry(page_obj)
+        norm = _validate_textbox_spec(spec, model.display_width_pt, model.display_height_pt)
+
+        eff_rect = _rotated_bbox(norm["bbox"], norm["rotationDeg"])
+        if refuse_overlap:
+            obstacles = collect_page_obstacles(model, geom, page_obj, set())
+            collisions = [
+                {"id": oid, "kind": okind, "bbox": orect.to_list()}
+                for oid, okind, orect in obstacles
+                if eff_rect.intersects(orect, margin=1.5)
+            ]
+            if collisions:
+                raise NativeEditRefusal(
+                    "OBJECT_OVERLAP_REFUSED",
+                    "Text box overlaps existing page content or annotations.",
+                    {"collidingObjects": collisions[:10]},
+                )
+
+        face = get_bundled_font_face(norm["fontFamily"], bold=norm["bold"], italic=norm["italic"])
+        chars = set(norm["text"])
+        if norm["listStyle"] == "bullet":
+            chars.add("\u2022")
+        elif norm["listStyle"] == "numbered":
+            chars.update("0123456789.")
+        chars.add(" ")
+        chars.discard("\n")
+        chars.discard("\r")
+        chars.discard("\t")
+
+        type0, char_to_gid, widths_1000 = embed_type0_truetype(pdf, face, chars)
+        font_res = _next_font_res(page_obj, "FTB")
+        page_obj[Name("/Resources")][Name("/Font")][Name("/" + font_res)] = type0
+        plan = FontResolutionPlan(
+            tier="exact-preservation",
+            font_resource=font_res,
+            base_font=str(type0.get(Name("/BaseFont"))).lstrip("/"),
+            is_cid=True,
+            char_to_code=char_to_gid,
+            widths_1000=widths_1000,
+            missing_width=widths_1000.get(0, 500.0),
+            code_lengths=(2,),
+        )
+
+        wrapped = _wrap_textbox_lines(norm, plan)
+        edit_objects = read_page_edit_objects(page_obj)
+        if object_id is None:
+            seed = f"{page_index}:{len(edit_objects)}:{norm['bbox']}:{norm['text'][:24]}"
+            object_id = f"tb_{sha256(seed.encode()).hexdigest()[:12]}"
+
+        ops = _build_textbox_ops(
+            page_obj,
+            geom,
+            user_unit,
+            norm,
+            plan,
+            wrapped,
+            object_id,
+            mcid=target_mcid,
+            mcid_tag=target_mcid_tag,
+        )
+        append_ops_to_page(pdf, page_obj, ops)
+
+        meta_entry = {**norm, "id": object_id, "kind": "textbox"}
+        if target_mcid is not None:
+            meta_entry["mcid"] = target_mcid
+        edit_objects[object_id] = meta_entry
+        write_page_edit_objects(pdf, page_obj, edit_objects)
+
+        out_buf = BytesIO()
+        pdf.save(out_buf)
+        out_bytes = out_buf.getvalue()
+
+    pixel_report = None
+    if verify_pixels:
+        pixel_report = verify_edit_pixels(
+            src_bytes, out_bytes, page_index, eff_rect, model.display_width_pt, model.display_height_pt, pad_pt=6.0
+        )
+        if pixel_report["unauthorizedChangedPixels"] > 0:
+            raise NativeEditRefusal("UNAUTHORIZED_PIXEL_CHANGE", "Text box modified pixels outside its bounds.", {"pixelReport": pixel_report})
+
+    return out_bytes, {
+        "pageIndex": page_index,
+        "objectId": object_id,
+        "bbox": norm["bbox"],
+        "text": norm["text"],
+        "fontBase": plan.base_font,
+        "mcid": target_mcid,
+        "pixelReport": pixel_report,
+    }
+
+
+def update_text_box_bytes(
+    src_bytes: bytes,
+    page_index: int,
+    object_id: str,
+    patch: dict[str, Any],
+    *,
+    refuse_overlap: bool = True,
+    verify_pixels: bool = True,
+) -> tuple[bytes, dict[str, Any]]:
+    """Update an existing inserted text box (text, position, size, rotation, formatting) cleanly."""
+    with pikepdf.open(BytesIO(src_bytes)) as pdf:
+        model = inspect_page(pdf, page_index)
+        page_obj = pdf.pages[page_index].obj
+        edit_objects = read_page_edit_objects(page_obj)
+        existing = edit_objects.get(object_id)
+        if not existing or existing.get("kind") != "textbox":
+            raise NativeEditRefusal("TEXTBOX_NOT_FOUND", f"Editable text box '{object_id}' not found on page {page_index}.")
+
+        old_rect = _rotated_bbox(existing["bbox"], float(existing.get("rotationDeg", 0.0)))
+        merged_spec = {**existing, **patch}
+        strip_ledger_object_block(pdf, page_obj, object_id)
+        del edit_objects[object_id]
+        write_page_edit_objects(pdf, page_obj, edit_objects)
+
+        mid_buf = BytesIO()
+        pdf.save(mid_buf)
+        mid_bytes = mid_buf.getvalue()
+
+    out_bytes, meta = insert_text_box_bytes(
+        mid_bytes,
+        page_index,
+        merged_spec,
+        object_id=object_id,
+        refuse_overlap=refuse_overlap,
+        verify_pixels=False,
+        target_mcid=existing.get("mcid"),
+    )
+    new_rect = _rotated_bbox(meta["bbox"], float(merged_spec.get("rotationDeg", 0.0)))
+    if verify_pixels:
+        pixel_report = verify_edit_pixels(
+            src_bytes,
+            out_bytes,
+            page_index,
+            old_rect.union(new_rect),
+            model.display_width_pt,
+            model.display_height_pt,
+            pad_pt=6.0,
+        )
+        if pixel_report["unauthorizedChangedPixels"] > 0:
+            raise NativeEditRefusal("UNAUTHORIZED_PIXEL_CHANGE", "Text box update modified unauthorized pixels.", {"pixelReport": pixel_report})
+        meta["pixelReport"] = pixel_report
+    return out_bytes, meta
+
+
+def delete_text_box_bytes(
+    src_bytes: bytes,
+    page_index: int,
+    object_id: str,
+    *,
+    verify_pixels: bool = True,
+) -> tuple[bytes, dict[str, Any]]:
+    with pikepdf.open(BytesIO(src_bytes)) as pdf:
+        model = inspect_page(pdf, page_index)
+        page_obj = pdf.pages[page_index].obj
+        edit_objects = read_page_edit_objects(page_obj)
+        existing = edit_objects.get(object_id)
+        if not existing or existing.get("kind") != "textbox":
+            raise NativeEditRefusal("TEXTBOX_NOT_FOUND", f"Editable text box '{object_id}' not found on page {page_index}.")
+        old_rect = _rotated_bbox(existing["bbox"], float(existing.get("rotationDeg", 0.0)))
+        strip_ledger_object_block(pdf, page_obj, object_id)
+        del edit_objects[object_id]
+        write_page_edit_objects(pdf, page_obj, edit_objects)
+        buf = BytesIO()
+        pdf.save(buf)
+        out_bytes = buf.getvalue()
+
+    pixel_report = None
+    if verify_pixels:
+        pixel_report = verify_edit_pixels(
+            src_bytes, out_bytes, page_index, old_rect, model.display_width_pt, model.display_height_pt, pad_pt=6.0
+        )
+        if pixel_report["unauthorizedChangedPixels"] > 0:
+            raise NativeEditRefusal("UNAUTHORIZED_PIXEL_CHANGE", "Deleting text box affected outside pixels.", {"pixelReport": pixel_report})
+    return out_bytes, {"pageIndex": page_index, "deletedObjectId": object_id, "pixelReport": pixel_report}
+
+
+def duplicate_text_box_bytes(
+    src_bytes: bytes,
+    page_index: int,
+    object_id: str,
+    *,
+    dx_pt: float = 18.0,
+    dy_pt: float = 18.0,
+    refuse_overlap: bool = True,
+    verify_pixels: bool = True,
+) -> tuple[bytes, dict[str, Any]]:
+    with pikepdf.open(BytesIO(src_bytes)) as pdf:
+        page_obj = pdf.pages[page_index].obj
+        edit_objects = read_page_edit_objects(page_obj)
+        existing = edit_objects.get(object_id)
+        if not existing or existing.get("kind") != "textbox":
+            raise NativeEditRefusal("TEXTBOX_NOT_FOUND", f"Editable text box '{object_id}' not found on page {page_index}.")
+        l, t, r, b = existing["bbox"]
+        new_spec = {**existing, "bbox": [l + dx_pt, t + dy_pt, r + dx_pt, b + dy_pt]}
+        new_id = f"tb_{sha256(f'{object_id}:dup:{len(edit_objects)}:{dx_pt}:{dy_pt}'.encode()).hexdigest()[:12]}"
+    return insert_text_box_bytes(
+        src_bytes, page_index, new_spec, object_id=new_id, refuse_overlap=refuse_overlap, verify_pixels=verify_pixels
+    )
+
+
+def compute_alignment_guides(model: PageModel, candidate_rect: Rect, tolerance_pt: float = 4.0) -> list[dict[str, Any]]:
+    """Compute smart alignment guides against existing page paragraphs, text boxes, images, and vectors."""
+    guides: list[dict[str, Any]] = []
+    cx = (candidate_rect.left + candidate_rect.right) / 2.0
+    cy = (candidate_rect.top + candidate_rect.bottom) / 2.0
+    targets: list[tuple[str, Rect]] = []
+    for p in model.paragraphs:
+        targets.append((p.id, p.bbox_visual))
+    for tb in model.text_boxes:
+        targets.append((tb.id, tb.bbox_visual))
+    for im in model.images:
+        targets.append((im.id, im.bbox_visual))
+    for vec in model.vectors:
+        targets.append((vec.id, vec.bbox_visual))
+
+    for tid, rect in targets:
+        tcx = (rect.left + rect.right) / 2.0
+        tcy = (rect.top + rect.bottom) / 2.0
+        for label, val_a, val_b in (
+            ("left", candidate_rect.left, rect.left),
+            ("right", candidate_rect.right, rect.right),
+            ("centerX", cx, tcx),
+        ):
+            if abs(val_a - val_b) <= tolerance_pt:
+                guides.append({"axis": "vertical", "kind": label, "posPt": round(val_b, 2), "targetId": tid})
+        for label, val_a, val_b in (
+            ("top", candidate_rect.top, rect.top),
+            ("bottom", candidate_rect.bottom, rect.bottom),
+            ("centerY", cy, tcy),
+        ):
+            if abs(val_a - val_b) <= tolerance_pt:
+                guides.append({"axis": "horizontal", "kind": label, "posPt": round(val_b, 2), "targetId": tid})
+    return guides
