@@ -167,6 +167,8 @@ checks.
 **Alpha.** Used daily by its author on real engagements. Expect rough edges, and
 do not make it the only copy of anything.
 
+Desktop feature progress is tracked in [docs/DESKTOP-PROGRESS.md](docs/DESKTOP-PROGRESS.md).
+
 - **Released:** [v0.3.1](https://github.com/charliebarmore/ledgerpdf/releases/tag/v0.3.1).
   The macOS build is Apple silicon only (the frozen Python engine is arm64),
   signed with a Ledger Labs LLC Developer ID certificate, notarized by Apple and
