@@ -443,6 +443,8 @@ const api = {
     ipcRenderer.invoke('nativeEditor:inspectAccessibility', sourceId, expectedSha256),
   nativeEditorPreview: (sourceId: string, pageIndex: number, expectedSha256: string, operations: NativeEditorOperation[], scale?: number): Promise<NativeEditorPreviewResult> =>
     ipcRenderer.invoke('nativeEditor:preview', sourceId, pageIndex, expectedSha256, operations, scale),
+  nativeEditorCancelPreview: (sourceId: string): Promise<{ cancelled: boolean }> =>
+    ipcRenderer.invoke('nativeEditor:cancelPreview', sourceId),
   nativeEditorApply: (sourceId: string, pageIndex: number, expectedSha256: string, operations: NativeEditorOperation[], previewId: string): Promise<NativeEditorApplyResult | null> =>
     ipcRenderer.invoke('nativeEditor:apply', sourceId, pageIndex, expectedSha256, operations, previewId),
   nativeEditorContinueCopy: (sourceId: string, continueId: string): Promise<{ sourceId: string; name: string; sha256: string }> =>

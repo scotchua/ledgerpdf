@@ -28,6 +28,7 @@ export interface NativeEditorToolbarProps {
   isPreviewCurrent: boolean
   busy: boolean
   onPreview: () => void
+  onCancelPreview?: () => void
   onSaveCopy: () => void
   fontFamily: 'Liberation Sans' | 'Bitstream Vera Sans'
   onChangeFontFamily: (f: 'Liberation Sans' | 'Bitstream Vera Sans') => void
@@ -83,6 +84,7 @@ export function NativeEditorToolbar(props: NativeEditorToolbarProps): React.JSX.
     isPreviewCurrent,
     busy,
     onPreview,
+    onCancelPreview,
     onSaveCopy,
     fontFamily,
     onChangeFontFamily,
@@ -187,6 +189,16 @@ export function NativeEditorToolbar(props: NativeEditorToolbarProps): React.JSX.
           >
             {busy ? 'Working…' : 'Preview Changes'}
           </button>
+          {(busy || hasPreview) && onCancelPreview && (
+            <button
+              type="button"
+              className="ne-tool-btn"
+              onClick={onCancelPreview}
+              title="Cancel active or current preview"
+            >
+              Cancel Preview
+            </button>
+          )}
           <button
             type="button"
             className="ne-btn-primary"

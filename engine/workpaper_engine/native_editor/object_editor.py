@@ -559,7 +559,10 @@ def _vector_bbox_and_ops(
     fill_rgb = spec.get("fillRgb")
     if stroke_rgb is None and fill_rgb is None:
         stroke_rgb = [0.1, 0.25, 0.5]
-    line_width = max(0.25, min(36.0, float(spec.get("lineWidth", 1.5))))
+    raw_lw = spec.get("lineWidth")
+    if raw_lw is None:
+        raw_lw = spec.get("strokeWidthPt", 1.5)
+    line_width = max(0.25, min(36.0, float(raw_lw)))
     alpha = max(0.05, min(1.0, float(spec.get("alpha", 1.0))))
     dash_array = spec.get("dashArray")
     rot_deg = float(spec.get("rotationDeg", 0.0)) % 360.0

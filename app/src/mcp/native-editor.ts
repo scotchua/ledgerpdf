@@ -164,6 +164,7 @@ const objectOpSchema = z.discriminatedUnion('kind', [
       strokeRgb: rgbTupleSchema.optional(),
       fillRgb: rgbTupleSchema.optional(),
       strokeWidthPt: z.number().min(0.1).max(72).optional(),
+      lineWidth: z.number().min(0.1).max(72).optional(),
       alpha: z.number().min(0.05).max(1).optional(),
       rotationDeg: z.number().min(-360).max(360).optional(),
       cornerRadiusPt: z.number().min(0).max(100).optional()

@@ -61,8 +61,10 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
   const [savedResult, setSavedResult] = useState<NativeEditorApplyResult | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [statusNotice, setStatusNotice] = useState<string | null>(null)
   const [overflowWarning, setOverflowWarning] = useState<string | null>(null)
 
+  const previewReqIdRef = useRef(0)
   const canvasWrapRef = useRef<HTMLDivElement>(null)
   const returnFocusRef = useRef<HTMLElement | null>(null)
   const sourceRef = useRef<{ sourceId: string; name: string } | null>(null)
@@ -96,8 +98,11 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
       setPageIndex(idx)
       setSelectedIds([])
       setInlineEditId(null)
+      setParagraphDraft('')
+      setApprovedSub('')
       setPreview(null)
       setPreviewOpsSnapshot(null)
+      setStatusNotice(null)
       setViewMode('edit')
       undoStackRef.current.clear()
       setOpsVersion((v) => v + 1)
@@ -138,6 +143,7 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
     undoStackRef.current.push(op)
     setOpsVersion((v) => v + 1)
     setPreviewOpsSnapshot(null)
+    setStatusNotice(null)
     setOverflowWarning(null)
     setSavedResult(null)
   }, [])
@@ -200,8 +206,10 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
 
   const handlePreview = async (): Promise<void> => {
     if (!source || !inspectData || operations.length === 0) return
+    const reqId = ++previewReqIdRef.current
     setBusy(true)
     setError(null)
+    setStatusNotice(null)
     setOverflowWarning(null)
     try {
       const res = await window.wpt.nativeEditorPreview(
@@ -211,22 +219,44 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
         operations,
         1.5
       )
+      if (reqId !== previewReqIdRef.current) return
       setPreview(res)
       setPreviewOpsSnapshot(JSON.stringify(operations))
       setViewMode('after')
     } catch (err) {
+      if (reqId !== previewReqIdRef.current) return
       const msg = err instanceof Error ? err.message : String(err)
       if (/overflow|overlap|collid/i.test(msg)) setOverflowWarning(msg)
       setError(msg)
     } finally {
-      setBusy(false)
+      if (reqId === previewReqIdRef.current) {
+        setBusy(false)
+      }
     }
   }
+
+  const handleCancelPreview = useCallback(async (): Promise<void> => {
+    previewReqIdRef.current += 1
+    setPreview(null)
+    setPreviewOpsSnapshot(null)
+    setViewMode('edit')
+    setBusy(false)
+    setError(null)
+    setStatusNotice('Preview cancelled — pending edits remain queued and original PDF is untouched.')
+    if (source) {
+      try {
+        await window.wpt.nativeEditorCancelPreview(source.sourceId)
+      } catch {
+        // Ignore if session closed while cancelling
+      }
+    }
+  }, [source])
 
   const handleSaveCopy = async (): Promise<void> => {
     if (!source || !inspectData || !preview || !isPreviewCurrent) return
     setBusy(true)
     setError(null)
+    setStatusNotice(null)
     try {
       const saved = await window.wpt.nativeEditorApply(
         source.sourceId,
@@ -475,6 +505,7 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
           isPreviewCurrent={isPreviewCurrent}
           busy={busy}
           onPreview={handlePreview}
+          onCancelPreview={handleCancelPreview}
           onSaveCopy={handleSaveCopy}
           fontFamily={fontFamily}
           onChangeFontFamily={setFontFamily}
@@ -500,6 +531,13 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
           <div className="ne-banner ne-banner-error" role="alert">
             <span>{error}</span>
             <button type="button" className="ne-tool-btn" onClick={() => setError(null)}>Dismiss</button>
+          </div>
+        )}
+
+        {statusNotice && !error && (
+          <div className="ne-banner ne-banner-info" role="status">
+            <span>{statusNotice}</span>
+            <button type="button" className="ne-tool-btn" onClick={() => setStatusNotice(null)}>Dismiss</button>
           </div>
         )}
 

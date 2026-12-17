@@ -50,6 +50,7 @@ interface SourceSession extends PickedFile {
   name: string
   pinnedSha256?: string
   preview?: PreviewPin
+  previewSeq: number
   images: Map<string, ImagePin>
   produced?: ProducedCopy
 }
@@ -164,7 +165,7 @@ export function registerNativeEditorIpc(deps: NativeEditorDeps): void {
     await fileSha256(pinned.canonical, MAX_PDF_BYTES)
     const id = randomUUID()
     const name = path.basename(pinned.canonical)
-    sessions.set(id, { ...pinned, id, name, images: new Map() })
+    sessions.set(id, { ...pinned, id, name, previewSeq: 0, images: new Map() })
     return { sourceId: id, name }
   })
 
@@ -267,6 +268,7 @@ export function registerNativeEditorIpc(deps: NativeEditorDeps): void {
     if (session.pinnedSha256 && session.pinnedSha256 !== expectedSha256) {
       throw new Error('The pinned copy revision changed. Reopen it again.')
     }
+    const seq = ++session.previewSeq
     const engineOps = await resolveOperationsForEngine(session, operations)
     const result = (await callEngine({
       cmd: 'native_edit_preview',
@@ -277,6 +279,9 @@ export function registerNativeEditorIpc(deps: NativeEditorDeps): void {
       scale
     })) as unknown as NativeEditorPreviewResult
 
+    if (session.previewSeq !== seq) {
+      throw new Error('Preview cancelled.')
+    }
     session.preview = {
       previewId: result.previewId,
       pageIndex,
@@ -284,6 +289,14 @@ export function registerNativeEditorIpc(deps: NativeEditorDeps): void {
       operationsJson: JSON.stringify(operations)
     }
     return result
+  })
+
+  ipcMain.handle('nativeEditor:cancelPreview', async (event, sourceId: string): Promise<{ cancelled: boolean }> => {
+    deps.assertTrusted(event)
+    const session = requireSession(sourceId)
+    session.previewSeq += 1
+    session.preview = undefined
+    return { cancelled: true }
   })
 
   ipcMain.handle('nativeEditor:apply', async (
@@ -385,6 +398,7 @@ export function registerNativeEditorIpc(deps: NativeEditorDeps): void {
       dev: prod.dev,
       ino: prod.ino,
       pinnedSha256: prod.sha256,
+      previewSeq: 0,
       images: new Map()
     })
     return { sourceId: nextId, name, sha256: prod.sha256 }

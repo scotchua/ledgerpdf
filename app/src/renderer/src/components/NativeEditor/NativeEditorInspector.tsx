@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import type {
   NativeEditorAccessibilityReport,
   NativeEditorEvidenceImpact,
@@ -57,8 +57,13 @@ export function NativeEditorInspector(props: NativeEditorInspectorProps): React.
   } = props
 
   const [tab, setTab] = useState<'object' | 'fonts' | 'accessibility'>('object')
+  const [tbDraft, setTbDraft] = useState('')
   const [altDraft, setAltDraft] = useState('')
   const [cropVals, setCropVals] = useState<[number, number, number, number]>([0, 0, 1, 1])
+
+  useEffect(() => {
+    setTbDraft(selectedTextBox?.text ?? '')
+  }, [selectedTextBox?.id, selectedTextBox?.text])
 
   const fonts: NativeEditorFontCapability[] = pageModel?.fontCapabilities ?? []
 
@@ -185,17 +190,26 @@ export function NativeEditorInspector(props: NativeEditorInspectorProps): React.
                 </div>
                 <label className="ne-field-label" htmlFor="ne-tb-text">Content</label>
                 <textarea
+                  key={selectedTextBox.id}
                   id="ne-tb-text"
                   className="ne-textarea"
                   rows={4}
-                  defaultValue={selectedTextBox.text}
+                  value={tbDraft}
+                  onChange={(e) => setTbDraft(e.target.value)}
                   onBlur={(e) => {
-                    if (e.target.value !== selectedTextBox.text) {
-                      onUpdateTextBoxDraft(selectedTextBox.id, { text: e.target.value })
+                    if (e.currentTarget.value !== selectedTextBox.text) {
+                      onUpdateTextBoxDraft(selectedTextBox.id, { text: e.currentTarget.value })
                     }
                   }}
                 />
                 <div className="ne-btn-row">
+                  <button
+                    type="button"
+                    className="ne-btn-primary"
+                    onClick={() => onUpdateTextBoxDraft(selectedTextBox.id, { text: tbDraft })}
+                  >
+                    Apply Text
+                  </button>
                   <button
                     type="button"
                     className="ne-btn-secondary"
