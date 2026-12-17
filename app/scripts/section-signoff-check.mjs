@@ -56,7 +56,7 @@ const signed = (result) => { assert.ok('session' in result, result.error); retur
   const unproven = { ...base, sources: base.sources.map((source) => source.id === 'src_2'
     ? { ...source, fingerprint: undefined } : source) }
   assert.equal(sectionNamed(unproven, 'schedule').token, null, 'a page without source evidence cannot be bound')
-  assert.match(sign(unproven, 'schedule', 'preparer', 'PR').error, /no recorded source evidence|changed after/)
+  assert.match(sign(unproven, 'schedule', 'preparer', 'PR').error, /without recorded source evidence/)
 }
 
 // -------------------------------------------------------- human sign-off
