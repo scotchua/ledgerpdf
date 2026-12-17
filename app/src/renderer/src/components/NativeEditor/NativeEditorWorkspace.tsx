@@ -65,14 +65,16 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
 
   const canvasWrapRef = useRef<HTMLDivElement>(null)
   const returnFocusRef = useRef<HTMLElement | null>(null)
+  const sourceRef = useRef<{ sourceId: string; name: string } | null>(null)
+  sourceRef.current = source
 
   useEffect(() => {
     returnFocusRef.current = document.activeElement as HTMLElement | null
     return () => {
-      if (source) void window.wpt.nativeEditorClose(source.sourceId)
+      if (sourceRef.current) void window.wpt.nativeEditorClose(sourceRef.current.sourceId)
       returnFocusRef.current?.focus?.()
     }
-  }, [source])
+  }, [])
 
   const operations = useMemo(() => {
     void opsVersion
@@ -96,6 +98,7 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
       setInlineEditId(null)
       setPreview(null)
       setPreviewOpsSnapshot(null)
+      setViewMode('edit')
       undoStackRef.current.clear()
       setOpsVersion((v) => v + 1)
     } catch (err) {
@@ -181,12 +184,13 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
     }
   }, [page])
 
-  const commitParagraphEdit = useCallback(() => {
+  const commitParagraphEdit = useCallback((overrideText?: string) => {
     if (!selectedParagraph) return
+    const nextText = typeof overrideText === 'string' ? overrideText : paragraphDraft
     queueOp({
       kind: 'replace_paragraph',
       paragraphId: selectedParagraph.id,
-      text: paragraphDraft,
+      text: nextText,
       alignment,
       ...(approvedSub ? { approvedSubstitution: approvedSub } : {}),
       allowExpandIntoClearSpace: allowExpand
@@ -566,7 +570,7 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
                           autoFocus
                           value={paragraphDraft}
                           onChange={(e) => setParagraphDraft(e.target.value)}
-                          onBlur={commitParagraphEdit}
+                          onBlur={(e) => commitParagraphEdit(e.currentTarget.value)}
                         />
                       ) : (
                         <div
@@ -665,7 +669,7 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
             onToggleAllowExpand={setAllowExpand}
             approvedSub={approvedSub}
             onChangeApprovedSub={setApprovedSub}
-            onCommitParagraphEdit={commitParagraphEdit}
+            onCommitParagraphEdit={() => commitParagraphEdit()}
             onSplitParagraph={(off) =>
               selectedParagraph &&
               queueOp({

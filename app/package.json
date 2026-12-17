@@ -99,6 +99,7 @@
     "verify:source-comments": "esbuild scripts/verify-source-comments.ts --bundle --platform=node --format=cjs --outfile=out/verify-source-comments.cjs --log-level=warning && node out/verify-source-comments.cjs",
     "verify:binder-comments": "npm run build:mcp && node scripts/verify-binder-comments-mcp.mjs",
     "verify:form-author-mcp": "npm run build:mcp && node scripts/verify-form-author-mcp.mjs",
+    "verify:native-editor": "node scripts/verify-native-editor-ipc.mjs && node scripts/verify-native-editor-ui.mjs && node scripts/verify-native-editor-electron.cjs && node scripts/verify-native-editor-mcp.mjs",
     "verify:tape-evidence-origin": "esbuild scripts/verify-tape-evidence-origin.ts --bundle --platform=node --format=cjs --outfile=out/verify-tape-evidence-origin.cjs --log-level=warning && node out/verify-tape-evidence-origin.cjs"
   },
   "dependencies": {

@@ -21,14 +21,16 @@
 - `f286dca` — Add Phase 7 desktop Edit PDF workspace, toolbar, inspector, and IPC (Milestones 61–72)
 - `c679834` — Add Phase 8 public MCP tools for native PDF editing (Milestones 73–82)
 - `e44dde0` — Add Phase 11 deterministic validation laboratory, engine fixes, and validation results (Milestones 96–99)
-- *(HEAD)* — Add Milestone 100 architecture docs, benchmarks, defect register, and review brief
+- `660f1af` — Add Milestone 100 architecture docs, benchmarks, defect register, and review brief
+- *(current HEAD)* — Fix `NativeEditorWorkspace` lifecycle & `viewMode` reset; add real hidden Electron UI acceptance test (`verify-native-editor-electron.cjs`)
 
 ## 3. Key Evidence Summary for Reviewers
 
 1. **Engine Tests (`pytest`):** Full suite (`pytest tests --ignore=tests/document_intelligence`) covers content parsing, font extension (`PDFium` + Poppler), paragraph reflow (all 4 alignments + split/join + rotated/cropped + mandatory financial schedule non-mutation), rich editable text boxes, PNG RGBA `/SMask` + lossless JPEG `/DCTDecode` + vector ops + shared-XObject isolation, tagged MCID/ParentTree preservation, all 7 mandatory accounting binder fixtures, atomic writes/ENOSPC/TOCTOU/permissions/120-page scaling.
 2. **Electron App & MCP Verification:**
    - `app/scripts/verify-native-editor-ipc.mjs`: End-to-end Electron main <-> Python CLI IPC round-trip (copy-never-overwrite, SHA mismatch refusal).
-   - `app/scripts/verify-native-editor-ui.mjs`: Offscreen headless Electron UI verification opening `Edit PDF (Native Workspace)...`, selecting paragraphs, inserting text box & shape, undo/redo, comparison view.
+   - `app/scripts/verify-native-editor-ui.mjs`: Fast headless React SSR markup, ARIA role, undo-stack, and coordinate conversion check.
+   - `app/scripts/verify-native-editor-electron.cjs`: **Genuine hidden Electron application acceptance test** launching real Chromium (`WPT_DEV_SHOW_WINDOW='0'`, `prohibited` activation policy), driving `PDF tools -> Edit PDF (Advanced)… -> Choose PDF -> Inline Paragraph Reflow -> Undo/Redo -> Preview Changes -> Save Copy -> Continue Editing`, and verifying source byte-parity + edited PDF extraction in both **PDFium (`pypdfium2`) and Poppler (`pdftotext`)**.
    - `app/scripts/verify-native-editor-mcp.mjs`: Cross-process verification of all 10 `pdf_*` MCP tools enforcing approved roots, overwrite refusal, explicit `userApproved=true` + canonical `approvalBinding`, stale-SHA TOCTOU rejection, and zero image/traceback leaks.
 3. **Phase 11 Validation Laboratory (`docs/native-editor/VALIDATION-RESULTS.md`):**
    - **3,700 unique synthetic PDFs** (3,500 main + 200 frozen held-out across 4 independent generators: ReportLab, `pikepdf`, `pypdf`+Pillow, Apple Quartz).
@@ -48,7 +50,7 @@ python3 tools/desktop_progress.py
 cd engine && python3 -m venv .venv && .venv/bin/pip install --require-hashes -r requirements.lock
 .venv/bin/python -m pytest tests --ignore=tests/document_intelligence
 cd ../app && npm ci && npm run typecheck && npm run build
-node scripts/verify-native-editor-ipc.mjs && node scripts/verify-native-editor-ui.mjs && node scripts/verify-native-editor-mcp.mjs
+npm run verify:native-editor
 cd .. && engine/.venv/bin/python tools/validation/generate_corpus.py --clean
 engine/.venv/bin/python tools/validation/run_validation_lab.py
 ```
@@ -56,7 +58,7 @@ engine/.venv/bin/python tools/validation/run_validation_lab.py
 ### Linux (`x64` headless)
 Run the exact same commands above, wrapping UI verification in `xvfb-run -a`:
 ```bash
-cd app && xvfb-run -a node scripts/verify-native-editor-ui.mjs
+cd app && xvfb-run -a npm run verify:native-editor
 ```
 (`Quartz` generator/checker skips cleanly on non-macOS; PDFium + `pypdf` + Poppler verify all corpus artifacts.)
 
@@ -67,7 +69,7 @@ python tools\desktop_progress.py
 cd engine; python -m venv .venv; .venv\Scripts\pip install --require-hashes -r requirements.lock
 .venv\Scripts\python -m pytest tests --ignore=tests\document_intelligence
 cd ..\app; npm ci; npm run typecheck; npm run build
-node scripts\verify-native-editor-ipc.mjs; node scripts\verify-native-editor-ui.mjs; node scripts\verify-native-editor-mcp.mjs
+node scripts\verify-native-editor-ipc.mjs; node scripts\verify-native-editor-ui.mjs; node scripts\verify-native-editor-electron.cjs; node scripts\verify-native-editor-mcp.mjs
 cd ..; engine\.venv\Scripts\python tools\validation\generate_corpus.py --clean
 engine\.venv\Scripts\python tools\validation\run_validation_lab.py
 ```
