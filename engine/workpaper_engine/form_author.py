@@ -39,10 +39,12 @@ from .form_calc import (
     FormCalcError,
     build_allowlisted_actions,
     evaluate_form,
+    external_calc_action_fields,
     format_decimal,
     normalize_calc_spec,
     normalize_format_spec,
     parse_and_format_date,
+    parse_ledger_calc_metadata,
     parse_numeric,
     serialize_ledger_calc_metadata,
 )
@@ -832,29 +834,24 @@ def _build(pdf, acro, rows: list[dict], tab_mode: str = "explicit", *, explicit_
         for row in rows
     ) or tab_mode != "explicit"
 
-    # Detect fields whose calculation feeds any LedgerPDF-only downstream calculation so we omit
-    # /AA /C on them (preventing Acrobat from recalculating an upstream field and leaving
-    # LedgerPDF-only downstream totals stale on mixed chains, AF-docs-2).
-    ledger_only_calcs: set[str] = set()
-    for r in rows:
-        c = r.get("calculation")
-        if c is not None:
-            eligible = (
-                r.get("allow_override") is False
-                and c.get("blank_mode") == "zero"
-                and c.get("rounding", "half_up") == "half_up"
-                and "decimals" not in c
-                and c.get("constant") is None
-                and c.get("op") in ("sum", "product")
-            )
-            if not eligible:
-                ledger_only_calcs.add(r["name"])
-    has_ledger_only_downstream: set[str] = set()
-    for r in rows:
-        c = r.get("calculation")
-        if c is not None and r["name"] in ledger_only_calcs:
-            for dep in c.get("dependencies", []):
-                has_ledger_only_downstream.add(dep)
+    # AF-calc-12 / AF-calc-13: one shared predicate decides which calculated fields may carry
+    # /AA /C. It takes the full transitive closure over normalized dependencies, so every calc
+    # upstream of (or fed by) a LedgerPDF-only calculation is suppressed at any depth, and it
+    # refuses binary-unsafe arithmetic (products, finer input grids, oversized saved values).
+    # References to fields outside this plan are treated as unsupported (fail closed).
+    external_calc_ok = external_calc_action_fields([
+        {
+            "name": r["name"],
+            "kind": r["kind"],
+            "format": r["format"],
+            "date_format": r["date_format"],
+            "calculation": r["calculation"],
+            "allow_override": r["allow_override"],
+            "overridden": False,
+            "value": r.get("initial_value", "") if isinstance(r.get("initial_value", ""), str) else "",
+        }
+        for r in rows
+    ])
 
     page_widgets: dict[int, list[dict]] = {}
     seq_counter = 0
@@ -867,7 +864,8 @@ def _build(pdf, acro, rows: list[dict], tab_mode: str = "explicit", *, explicit_
             fmt=row["format"],
             calculation=row["calculation"],
             allow_override=row["allow_override"],
-            has_ledger_only_dependents=row["name"] in has_ledger_only_downstream,
+            overridden=False,
+            has_ledger_only_dependents=row["name"] not in external_calc_ok,
         ) if not row["legacy"] else {}
         aa_dict = None
         if calc_actions:

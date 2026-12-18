@@ -438,3 +438,136 @@ def test_three_widget_linked_field_and_multipage_radio_reopen(tmp_path):
         assert len(by_t["w3"].Kids) == 3
         assert len(by_t["rad2"].Kids) == 2
         assert by_t["rad2"].Kids[0].P != by_t["rad2"].Kids[1].P
+
+
+_CUR = {"kind": "currency", "decimals": 2}
+
+
+def _aa_c_js(field) -> str | None:
+    aa = field.get(Name("/AA"))
+    if aa is None or Name("/C") not in aa:
+        return None
+    return str(aa[Name("/C")][Name("/JS")])
+
+
+def _author_and_open(src, out, fields):
+    prev = form_author_preview({"path": str(src), "expected_sha256": _sha(src), "preview_page_number": 1, "fields": fields})
+    form_author_apply({"path": str(src), "expected_sha256": _sha(src), "preview_page_number": 1,
+                       "preview_id": prev["preview_id"], "fields": fields, "output_path": str(out)})
+    return pikepdf.open(out)
+
+
+def test_saved_pdf_aa_c_transitive_closure_branching_unrelated_and_unsafe_arithmetic(tmp_path):
+    from workpaper_engine.form_calc import is_allowlisted_aa_dict, parse_ledger_calc_metadata
+
+    src = tmp_path / "chain.pdf"
+    out = tmp_path / "chain_out.pdf"
+    _make_worksheet(src, pages=1)
+    slots = iter([[0.05 + 0.32 * (i % 3), 0.12 + 0.08 * (i // 3), 0.28, 0.05] for i in range(21)])
+
+    def inp(name, value):
+        return {"kind": "text", "name": name, "page_number": 1, "rect": next(slots),
+                "default_value": value, "format": _CUR}
+
+    def locked_sum(name, refs):
+        return {"kind": "text", "name": name, "page_number": 1, "rect": next(slots), "read_only": True,
+                "allow_override": False, "format": _CUR,
+                "calculation": {"op": "sum", "fields": refs, "blank_mode": "zero"}}
+
+    def ledger_only(name, calculation, fmt=_CUR):
+        return {"kind": "text", "name": name, "page_number": 1, "rect": next(slots), "read_only": True,
+                "allow_override": False, "format": fmt, "calculation": calculation}
+
+    fields = [
+        # sum -> sum -> sum -> LedgerPDF-only formula
+        inp("a", "10"), inp("b", "20"), inp("c", "5"),
+        locked_sum("s1", ["a", "b"]), locked_sum("s2", ["s1", "c"]), locked_sum("s3", ["s2"]),
+        ledger_only("f", {"op": "formula", "expression": "s3 * 2"}),
+        # branching: t1 feeds a safe sum and a LedgerPDF-only ratio
+        inp("d", "4"), inp("e", "6"),
+        locked_sum("t1", ["d", "e"]), locked_sum("t2", ["t1"]),
+        ledger_only("t3", {"op": "ratio", "numerator": "t1", "denominator": "e"}, {"kind": "number", "decimals": 4}),
+        # unrelated safe control, plus an unsafe binary product sharing its plain inputs
+        inp("x", "1.25"), inp("y", "2.50"),
+        locked_sum("u", ["x", "y"]),
+        ledger_only("p", {"op": "product", "fields": ["x", "y"], "blank_mode": "zero"}),
+        # values beyond the binary64 safe bound
+        inp("m1", "9000000000000"), inp("m2", "9000000000000"),
+        locked_sum("big", ["m1", "m2"]),
+    ]
+    with _author_and_open(src, out, fields) as pdf:
+        acro = pdf.Root.AcroForm
+        by_t = {str(f.T): f for f in acro.Fields}
+        for obj in pdf.objects:
+            if isinstance(obj, Dictionary) and Name("/AA") in obj:
+                assert is_allowlisted_aa_dict(obj[Name("/AA")]) is True
+
+        with_c = {name for name, f in by_t.items() if _aa_c_js(f) is not None}
+        assert with_c == {"u"}
+        assert _aa_c_js(by_t["u"]) == 'AFSimple_Calculate("SUM", new Array("x", "y"));'
+        assert [str(f.T) for f in acro.get(Name("/CO"), Array())] == ["u"]
+        # Display actions stay on suppressed totals; only the calculation action is withheld.
+        for name in ("s1", "s2", "s3", "t1", "t2", "p", "big"):
+            assert Name("/F") in by_t[name].AA and Name("/K") in by_t[name].AA
+            assert Name("/C") not in by_t[name].AA
+
+        # Saved LedgerPDF Decimal results and /DV defaults are unchanged.
+        expected_v = {
+            "a": "$10.00", "s1": "$30.00", "s2": "$35.00", "s3": "$35.00", "f": "$70.00",
+            "t1": "$10.00", "t2": "$10.00", "t3": "1.6667", "u": "$3.75", "p": "$3.13",
+            "m1": "$9,000,000,000,000.00", "big": "$18,000,000,000,000.00",
+        }
+        for name, value in expected_v.items():
+            assert str(by_t[name].V) == value, name
+        assert str(by_t["x"].DV) == "$1.25" and str(by_t["e"].DV) == "$6.00"
+
+        # LedgerPDF Decimal metadata still carries every calculation, including suppressed ones.
+        meta = parse_ledger_calc_metadata(acro.LedgerCalc)
+        assert meta["fields"]["s1"]["calculation"] == {
+            "op": "sum", "blank_mode": "zero", "rounding": "half_up",
+            "fields": ["a", "b"], "dependencies": ["a", "b"],
+        }
+        for name in ("s1", "s2", "s3", "f", "t1", "t2", "t3", "u", "p", "big"):
+            assert meta["fields"][name]["allow_override"] is False
+            assert meta["fields"][name]["overridden"] is False
+
+
+@pytest.mark.parametrize("rotation,unit", [(0, 1), (90, 2), (180, 1), (270, 0.5)])
+def test_saved_aa_c_gate_on_rotated_and_user_unit_pages_with_defaults(tmp_path, rotation, unit):
+    src = tmp_path / f"gate-{rotation}.pdf"
+    out = tmp_path / f"gate-{rotation}-out.pdf"
+    _make_worksheet(src, pages=1)
+    with pikepdf.open(src, allow_overwriting_input=True) as p:
+        p.pages[0].obj[Name("/Rotate")] = rotation
+        if unit != 1:
+            p.pages[0].obj[Name("/UserUnit")] = unit
+        p.save(src)
+
+    fields = [
+        {"kind": "text", "name": "a", "page_number": 1, "rect": [0.1, 0.15, 0.3, 0.06], "default_value": "10", "format": _CUR},
+        {"kind": "text", "name": "b", "page_number": 1, "rect": [0.5, 0.15, 0.3, 0.06], "default_value": "20", "format": _CUR},
+        {"kind": "text", "name": "tot", "page_number": 1, "rect": [0.1, 0.30, 0.3, 0.06], "read_only": True,
+         "allow_override": False, "format": _CUR, "calculation": {"op": "sum", "fields": ["a", "b"], "blank_mode": "zero"}},
+        {"kind": "text", "name": "c", "page_number": 1, "rect": [0.5, 0.30, 0.3, 0.06], "default_value": "7", "format": _CUR},
+        {"kind": "text", "name": "s1", "page_number": 1, "rect": [0.1, 0.45, 0.3, 0.06], "read_only": True,
+         "allow_override": False, "format": _CUR, "calculation": {"op": "sum", "fields": ["c"], "blank_mode": "zero"}},
+        {"kind": "text", "name": "r", "page_number": 1, "rect": [0.5, 0.45, 0.3, 0.06], "read_only": True,
+         "format": _CUR, "calculation": {"op": "formula", "expression": "s1 / 2"}},
+    ]
+    with _author_and_open(src, out, fields) as pdf:
+        acro = pdf.Root.AcroForm
+        by_t = {str(f.T): f for f in acro.Fields}
+        assert _aa_c_js(by_t["tot"]) == 'AFSimple_Calculate("SUM", new Array("a", "b"));'
+        assert _aa_c_js(by_t["s1"]) is None and _aa_c_js(by_t["r"]) is None
+        assert [str(f.T) for f in acro.get(Name("/CO"), Array())] == ["tot"]
+        assert str(by_t["a"].DV) == "$10.00" and str(by_t["b"].DV) == "$20.00" and str(by_t["c"].DV) == "$7.00"
+        assert str(by_t["tot"].V) == "$30.00" and str(by_t["s1"].V) == "$7.00" and str(by_t["r"].V) == "$3.50"
+        mk = by_t["tot"].MK
+        if rotation:
+            assert int(mk.R) == rotation
+        else:
+            assert Name("/R") not in mk
+
+    listing = {f.get("name", f["label"]): f for f in form_fields({"path": str(out), "page_index": 0})["fields"]}
+    assert listing["tot"]["value"] == "$30.00"
+    assert listing["r"]["value"] == "$3.50"

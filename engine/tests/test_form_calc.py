@@ -193,14 +193,18 @@ def test_allowlisted_aa_validation():
         kind="text",
         fmt={"kind": "currency", "decimals": 2, "thousands_sep": True, "negative_style": "parens", "currency_symbol": "$"},
         calculation={"op": "sum", "fields": ["a", "b"], "blank_mode": "zero"},
+        has_ledger_only_dependents=False,
     )
     assert set(actions_overridable) == {"F", "K"}
 
+    # AF-calc-12: the graph-level suppression input is now required; the caller asserts the field
+    # is externally eligible by passing has_ledger_only_dependents=False explicitly.
     actions = build_allowlisted_actions(
         kind="text",
         fmt={"kind": "currency", "decimals": 2, "thousands_sep": True, "negative_style": "parens", "currency_symbol": "$"},
         calculation={"op": "sum", "fields": ["a", "b"], "blank_mode": "zero"},
         allow_override=False,
+        has_ledger_only_dependents=False,
     )
     assert set(actions) == {"F", "K", "C"}
     aa_good = Dictionary()
@@ -214,6 +218,7 @@ def test_allowlisted_aa_validation():
         fmt={"kind": "number", "decimals": 0},
         calculation={"op": "product", "fields": ["qty"], "constant": "10", "blank_mode": "zero"},
         allow_override=False,
+        has_ledger_only_dependents=False,
     )
     assert "C" not in actions_const
     prod_res = evaluate_form([
@@ -403,3 +408,163 @@ def test_ledger_calc_utf8_byte_limit():
     payload = '{"version":1,"fields":{"k":"' + ("é" * 33000) + '"}}'
     assert len(payload) < 65536 and len(payload.encode("utf-8")) > 65536
     assert parse_ledger_calc_metadata(payload) is None
+
+
+_CUR2 = {"kind": "currency", "decimals": 2}
+_NUM2 = {"kind": "number", "decimals": 2}
+
+
+def _inp(name, value="", fmt=None, kind="text"):
+    return {"name": name, "kind": kind, "value": value, "format": _CUR2 if fmt is None else fmt}
+
+
+def _locked_sum(name, refs, value="", fmt=None):
+    return {"name": name, "kind": "text", "value": value, "format": _CUR2 if fmt is None else fmt,
+            "calculation": {"op": "sum", "fields": refs, "blank_mode": "zero"}, "allow_override": False}
+
+
+def test_omitted_or_non_false_suppression_input_fails_closed():
+    # AF-calc-12: /AA /C requires an explicit has_ledger_only_dependents=False from the graph pass.
+    kw = dict(kind="text", fmt=_CUR2, calculation={"op": "sum", "fields": ["a", "b"], "blank_mode": "zero"},
+              allow_override=False)
+    assert "C" not in build_allowlisted_actions(**kw)
+    assert "C" not in build_allowlisted_actions(**kw, has_ledger_only_dependents=None)
+    assert "C" not in build_allowlisted_actions(**kw, has_ledger_only_dependents=True)
+    assert "C" not in build_allowlisted_actions(**kw, has_ledger_only_dependents=0)
+    assert build_allowlisted_actions(**kw, has_ledger_only_dependents=False)["C"] == \
+        'AFSimple_Calculate("SUM", new Array("a", "b"));'
+    # Display actions do not depend on the calculation gate.
+    assert set(build_allowlisted_actions(**kw)) == {"F", "K"}
+
+
+def test_unsafe_arithmetic_options_names_and_formats_never_emit_c():
+    base = {"op": "sum", "fields": ["a", "b"], "blank_mode": "zero"}
+
+    def has_c(calculation=base, fmt=_CUR2, allow_override=False, overridden=False):
+        return "C" in build_allowlisted_actions(
+            kind="text", fmt=fmt, calculation=calculation, allow_override=allow_override,
+            overridden=overridden, has_ledger_only_dependents=False,
+        )
+
+    assert has_c() is True
+    # AF-calc-13: binary products (with or without constants) are never emitted.
+    assert has_c(calculation={"op": "product", "fields": ["a", "b"], "blank_mode": "zero"}) is False
+    assert has_c(calculation={"op": "product", "fields": ["a"], "constant": "3", "blank_mode": "zero"}) is False
+    # Totals need an emitted half_up number/currency display format.
+    for fmt in (None, {"kind": "none"}, {"kind": "percent", "decimals": 2},
+                {"kind": "currency", "decimals": 2, "rounding": "half_even"},
+                {"kind": "number", "decimals": 2, "negative_style": "trailing_minus"}):
+        assert has_c(fmt=fmt) is False, fmt
+    # Unsupported blank/rounding/decimals options and overrides.
+    assert has_c(calculation={**base, "blank_mode": "skip"}) is False
+    assert has_c(calculation={**base, "blank_mode": "propagate_blank"}) is False
+    assert has_c(calculation={**base, "rounding": "floor"}) is False
+    assert has_c(calculation={**base, "decimals": 2}) is False
+    assert has_c(allow_override=True) is False
+    assert has_c(overridden=True) is False
+    # Names that cannot be embedded verbatim, and duplicate references.
+    assert has_c(calculation={"op": "sum", "fields": ["Line #1", "b"], "blank_mode": "zero"}) is False
+    assert has_c(calculation={"op": "sum", "fields": ["a", "a"], "blank_mode": "zero"}) is False
+
+
+def test_external_calc_eligibility_transitive_closure_branching_and_unrelated_control():
+    from workpaper_engine.form_calc import external_calc_action_fields
+
+    fields = [
+        _inp("a", "$10.00"), _inp("b", "$20.00"), _inp("c", "$5.00"),
+        # Three-deep sum chain feeding a LedgerPDF-only formula. The old one-level rule
+        # suppressed only s3 and left s1/s2 recalculating externally (AF-calc-12).
+        _locked_sum("s1", ["a", "b"]),
+        _locked_sum("s2", ["s1", "c"]),
+        _locked_sum("s3", ["s2"]),
+        {"name": "f", "kind": "text", "value": "", "format": _CUR2,
+         "calculation": {"op": "formula", "expression": "s3 * 2"}},
+        # Branching: t1 feeds a safe sum (t2) and a LedgerPDF-only ratio (t3).
+        _inp("d", "$4.00"), _inp("e", "$6.00"),
+        _locked_sum("t1", ["d", "e"]),
+        _locked_sum("t2", ["t1"]),
+        {"name": "t3", "kind": "text", "value": "", "format": {"kind": "number", "decimals": 4},
+         "calculation": {"op": "ratio", "numerator": "t1", "denominator": "e"}},
+        # Unrelated safe control sharing plain inputs with an unsafe product.
+        _inp("x", "$1.25"), _inp("y", "$2.50"),
+        _locked_sum("u", ["x", "y"]),
+        {"name": "p", "kind": "text", "value": "", "format": _CUR2, "allow_override": False,
+         "calculation": {"op": "product", "fields": ["x", "y"], "blank_mode": "zero"}},
+        # Unsupported name: a sum whose script cannot embed "Line #1" is LedgerPDF-only,
+        # so the sum feeding it is suppressed too.
+        _inp("Line #1", "$1.00"), _inp("g", "$2.00"),
+        _locked_sum("g_up", ["g"]),
+        _locked_sum("g_tot", ["g_up", "Line #1"]),
+    ]
+    eligible = external_calc_action_fields(fields)
+    assert eligible == frozenset({"u"})
+
+    # Emission exactly equals eligibility for every calculated field, and the suppressed sums
+    # are locally supported (the graph decision alone removes their /AA /C).
+    for f in fields:
+        if f.get("calculation") is None:
+            continue
+        kw = dict(kind="text", fmt=normalize_format_spec(f["format"]),
+                  calculation=normalize_calc_spec(f["calculation"]),
+                  allow_override=f.get("allow_override", True), overridden=False)
+        acts = build_allowlisted_actions(**kw, has_ledger_only_dependents=f["name"] not in eligible)
+        assert ("C" in acts) == (f["name"] in eligible), f["name"]
+        if f["name"] in ("s1", "s2", "s3", "t1", "t2", "g_up"):
+            assert "C" in build_allowlisted_actions(**kw, has_ledger_only_dependents=False)
+
+    # Removing the LedgerPDF-only consumers restores every safe sum.
+    safe_only = [f for f in fields if f["name"] not in ("f", "t3", "p", "g_tot")]
+    assert external_calc_action_fields(safe_only) == frozenset({"s1", "s2", "s3", "t1", "t2", "g_up", "u"})
+
+    # LedgerPDF's own Decimal results are unaffected by /AA suppression.
+    values = evaluate_form(fields)["values"]
+    assert values["s1"] == "$30.00" and values["s2"] == "$35.00" and values["s3"] == "$35.00"
+    assert values["f"] == "$70.00"
+    assert values["t1"] == "$10.00" and values["t2"] == "$10.00" and values["t3"] == "1.6667"
+    assert values["u"] == "$3.75" and values["p"] == "$3.13"
+    assert values["g_tot"] == "$3.00"
+
+
+def test_external_calc_eligibility_input_grid_magnitude_and_fail_closed():
+    from workpaper_engine.form_calc import EXTERNAL_SUM_SCALED_LIMIT, external_calc_action_fields
+
+    assert EXTERNAL_SUM_SCALED_LIMIT == Decimal(2) ** 50
+    ok = [_inp("a", "$1.00"), _inp("b", "$2.00"), _locked_sum("tot", ["a", "b"])]
+    assert external_calc_action_fields(ok) == frozenset({"tot"})
+
+    # Inputs on a finer grid than the total's display decimals are refused; coarser grids are fine.
+    finer = [_inp("a", "1.000", {"kind": "number", "decimals": 3}), _inp("b", "$2.00"), _locked_sum("tot", ["a", "b"])]
+    assert external_calc_action_fields(finer) == frozenset()
+    coarser = [_inp("a", "1", {"kind": "number", "decimals": 0}), _inp("b", "$2.00"), _locked_sum("tot", ["a", "b"])]
+    assert external_calc_action_fields(coarser) == frozenset({"tot"})
+
+    # Unformatted, percent, non-half_up inputs and non-text references are refused.
+    for bad in ({"kind": "none"}, {"kind": "percent", "decimals": 2},
+                {"kind": "currency", "decimals": 2, "rounding": "half_even"}):
+        assert external_calc_action_fields([_inp("a", "", bad), _inp("b"), _locked_sum("tot", ["a", "b"])]) == frozenset()
+    assert external_calc_action_fields([
+        {"name": "a", "kind": "checkbox", "value": ""}, _inp("b"), _locked_sum("tot", ["a", "b"]),
+    ]) == frozenset()
+
+    # A reference outside the known fields (for example a pre-existing PDF field) suppresses that chain only.
+    assert external_calc_action_fields([
+        _inp("b", "$1.00"),
+        _locked_sum("up", ["b"]),
+        _locked_sum("ext_tot", ["up", "existing_field"]),
+        _locked_sum("ok_tot", ["b"]),
+    ]) == frozenset({"ok_tot"})
+
+    # AF-calc-13 magnitude bound on saved values: n * sum(|inputs|) * 10^d <= 2^50.
+    at_limit = [_inp("a", "5629499534213.12", _NUM2), _inp("b", "0", _NUM2), _locked_sum("tot", ["a", "b"])]
+    assert external_calc_action_fields(at_limit) == frozenset({"tot"})
+    over = [_inp("a", "5629499534213.13", _NUM2), _inp("b", "0", _NUM2), _locked_sum("tot", ["a", "b"])]
+    assert external_calc_action_fields(over) == frozenset()
+    negative_over = [_inp("a", "-5629499534213.12", _NUM2), _inp("b", "0.01", _NUM2), _locked_sum("tot", ["a", "b"])]
+    assert external_calc_action_fields(negative_over) == frozenset()
+
+    # Malformed graphs fail closed with no eligible fields.
+    assert external_calc_action_fields([_inp("a"), _inp("a"), _locked_sum("tot", ["a"])]) == frozenset()
+    assert external_calc_action_fields([_locked_sum("p", ["q"]), _locked_sum("q", ["p"])]) == frozenset()
+    assert external_calc_action_fields([{"kind": "text"}, *ok]) == frozenset()
+    assert external_calc_action_fields([*ok, {"name": "z", "kind": "text", "calculation": {"op": "bogus"}}]) == frozenset()
+    assert external_calc_action_fields([*ok, _inp("bad", "not-a-number"), _locked_sum("t2", ["bad"])]) == frozenset({"tot"})
