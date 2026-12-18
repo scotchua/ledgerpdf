@@ -1,0 +1,240 @@
+/** End-to-end public MCP parity & security tests for FORM-04 & FORM-05. Synthetic PDFs only. */
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { spawnSync } from 'node:child_process'
+import { chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, mkdirSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
+import { isolatedAgentAccess } from './lib/isolated-agent-access.mjs'
+
+const APP = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const ENGINE = path.resolve(APP, '../engine')
+const PY = path.join(ENGINE, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python')
+const SERVER = path.join(APP, 'out/mcp-server.cjs')
+
+const root = mkdtempSync(path.join(os.tmpdir(), 'wpt-adv-forms-mcp-'))
+const deniedRoot = mkdtempSync(path.join(os.tmpdir(), 'wpt-adv-forms-denied-'))
+const profile = isolatedAgentAccess(root, [root])
+const source = path.join(root, 'workpaper.pdf')
+const outside = path.join(deniedRoot, 'outside.pdf')
+const authored = path.join(root, 'workpaper-authored.pdf')
+const filled = path.join(root, 'workpaper-filled.pdf')
+const overridden = path.join(root, 'workpaper-overridden.pdf')
+const resetOut = path.join(root, 'workpaper-reset.pdf')
+const readonlyDir = path.join(root, 'readonly-dir')
+const sha = (file) => createHash('sha256').update(readFileSync(file)).digest('hex')
+
+let client
+try {
+  const made = spawnSync(PY, ['-c', `
+from reportlab.pdfgen.canvas import Canvas
+import sys
+c = Canvas(sys.argv[1], pagesize=(612, 792), invariant=1)
+c.drawString(72, 740, 'Synthetic Schedule A')
+c.showPage()
+c.drawString(72, 740, 'Synthetic Summary Page')
+c.showPage()
+c.save()
+`, source], { cwd: ENGINE, encoding: 'utf8' })
+  assert.equal(made.status, 0, made.stderr)
+  copyFileSync(source, outside)
+  mkdirSync(readonlyDir)
+
+  client = new Client({ name: 'verify-advanced-forms-mcp', version: '1.0.0' })
+  await client.connect(new StdioClientTransport({
+    command: process.execPath,
+    args: [SERVER],
+    env: {
+      ...process.env,
+      ...profile.env,
+      WPT_NO_LIVE: '1',
+      WPT_LIVE_ENDPOINT: path.join(root, 'no-live.json')
+    }
+  }))
+
+  const tools = (await client.listTools()).tools.map((t) => t.name)
+  assert(tools.includes('form_calc_preview'), 'missing form_calc_preview tool')
+
+  async function call(name, args) {
+    const reply = await client.callTool({ name, arguments: args })
+    const content = reply.content ?? []
+    const body = content.map((p) => p.text ?? '').join('\n')
+    assert(!/iVBORw0KGgo|traceback/i.test(body), `private bytes or traceback leaked in MCP text: ${body}`)
+    return { error: !!reply.isError, body, content }
+  }
+  async function ok(name, args) {
+    const r = await call(name, args)
+    assert(!r.error, `${name} failed: ${r.body}`)
+    const parsed = JSON.parse(r.body)
+    assert.equal(parsed.ok, true)
+    return parsed.result
+  }
+  async function fail(name, args, pattern, label) {
+    const r = await call(name, args)
+    assert(r.error, `${label}: expected error, got ${r.body}`)
+    assert.match(r.body, pattern, `${label}: unexpected error ${r.body}`)
+    assert(!r.body.includes(source) && !r.body.includes(outside), `${label}: leaked filesystem path`)
+    return r.body
+  }
+
+  const srcSha = sha(source)
+  const fields = [
+    {
+      kind: 'text', name: 'rev_a', description: 'Line A Revenue', required: true,
+      pageNumber: 1, rect: [0.1, 0.15, 0.25, 0.05], tabIndex: 0,
+      format: { kind: 'currency', decimals: 2, negative_style: 'parens' }
+    },
+    {
+      kind: 'text', name: 'rev_b', description: 'Line B Revenue',
+      pageNumber: 1, rect: [0.5, 0.15, 0.25, 0.05], tabIndex: 1,
+      format: { kind: 'currency', decimals: 2, negative_style: 'parens' }
+    },
+    {
+      kind: 'text', name: 'total_rev', description: 'Total Revenue', readOnly: true, allowOverride: true,
+      pageNumber: 2, rect: [0.1, 0.20, 0.30, 0.05], tabIndex: 0,
+      format: { kind: 'currency', decimals: 2, negative_style: 'parens' },
+      calculation: { op: 'sum', fields: ['rev_a', 'rev_b'] }
+    },
+    {
+      kind: 'date', name: 'close_date', description: 'Close Date', dateFormat: 'MM/DD/YYYY',
+      pageNumber: 1, rect: [0.1, 0.30, 0.25, 0.05], tabIndex: 2
+    },
+    {
+      kind: 'dropdown', name: 'status', description: 'Status',
+      pageNumber: 1, rect: [0.5, 0.30, 0.25, 0.05], tabIndex: 3,
+      options: [{ value: 'S', label: 'Single' }, { value: 'MFJ', label: 'Married Joint' }]
+    },
+    {
+      kind: 'radio', name: 'basis', description: 'Basis',
+      pageNumber: 1, rect: [0.1, 0.45, 0.35, 0.05],
+      options: [
+        { value: 'Cash', label: 'Cash Basis', rect: [0.1, 0.45, 0.04, 0.04], tabIndex: 4 },
+        { value: 'Accrual', label: 'Accrual Basis', rect: [0.25, 0.45, 0.04, 0.04], tabIndex: 5 }
+      ]
+    },
+    { kind: 'checkbox', name: 'reviewed', description: 'Reviewed', pageNumber: 2, rect: [0.1, 0.35, 0.04, 0.04], tabIndex: 1 },
+    { kind: 'signature', name: 'signer', description: 'Signer Slot', pageNumber: 2, rect: [0.1, 0.60, 0.35, 0.06], tabIndex: 2 }
+  ]
+
+  // 1. Author preview & apply
+  const aPrev = await ok('form_author_preview', {
+    path: source, expectedSha256: srcSha, fields, previewPageNumber: 1, tabOrderMode: 'explicit'
+  })
+
+  // Stale/replay guard: modified plan with old previewId must be refused
+  const tamperedFields = fields.map((f, i) => i === 0 ? { ...f, rect: [0.12, 0.15, 0.25, 0.05] } : f)
+  await fail('form_author_apply', {
+    path: source, expectedSha256: srcSha, fields: tamperedFields, previewPageNumber: 1,
+    tabOrderMode: 'explicit', previewId: aPrev.previewId, output: path.join(root, 'tampered.pdf')
+  }, /FORM_SOURCE_CHANGED/, 'replay with modified plan')
+
+  // Unauthorized source outside approved root
+  await fail('form_author_preview', {
+    path: outside, expectedSha256: srcSha, fields, previewPageNumber: 1
+  }, /approved|outside|refused|FORM_/i, 'unauthorized outside path')
+
+  // Same-name source overwrite refusal
+  await fail('form_author_apply', {
+    path: source, expectedSha256: srcSha, fields, previewPageNumber: 1,
+    tabOrderMode: 'explicit', previewId: aPrev.previewId, output: source
+  }, /exists|replace|source|FORM_/i, 'same-name overwrite refusal')
+
+  // Valid author apply
+  await ok('form_author_apply', {
+    path: source, expectedSha256: srcSha, fields, previewPageNumber: 1,
+    tabOrderMode: 'explicit', previewId: aPrev.previewId, output: authored
+  })
+  assert(existsSync(authored))
+
+  // Changed source between preview & apply must fail cleanly
+  const changedSrc = path.join(root, 'mutable.pdf')
+  copyFileSync(source, changedSrc)
+  const mutPrev = await ok('form_author_preview', {
+    path: changedSrc, expectedSha256: sha(changedSrc), fields: [fields[3]], previewPageNumber: 1
+  })
+  const origDigest = sha(changedSrc)
+  // Append PDF comment to mutate source bytes on disk
+  spawnSync(PY, ['-c', 'import pathlib, sys; p=pathlib.Path(sys.argv[1]); p.write_bytes(p.read_bytes()+b"\\n% changed\\n")', changedSrc])
+  await fail('form_author_apply', {
+    path: changedSrc, expectedSha256: origDigest, fields: [fields[3]], previewPageNumber: 1,
+    previewId: mutPrev.previewId, output: path.join(root, 'mut-out.pdf')
+  }, /FORM_SOURCE_CHANGED/, 'changed source between preview and apply')
+
+  // Denied write directory must refuse and leave no temp/stage files
+  if (process.platform !== 'win32') {
+    chmodSync(readonlyDir, 0o500)
+    try {
+      await fail('form_author_apply', {
+        path: source, expectedSha256: srcSha, fields, previewPageNumber: 1,
+        tabOrderMode: 'explicit', previewId: aPrev.previewId, output: path.join(readonlyDir, 'denied.pdf')
+      }, /FORM_|denied|permission|EACCES|readonly|refused/i, 'denied write folder')
+      assert.deepEqual(readdirSync(readonlyDir), [])
+    } finally {
+      chmodSync(readonlyDir, 0o700)
+    }
+  }
+
+  // 2. Inspect, calc preview, batch fill, override, reset
+  const aSha = sha(authored)
+  const p1 = await ok('form_fields', { path: authored, pageNumber: 1, expectedSha256: aSha })
+  const p2 = await ok('form_fields', { path: authored, pageNumber: 2, expectedSha256: aSha })
+  const byName = Object.fromEntries([...p1.fields, ...p2.fields].map((f) => [f.name ?? f.label, { ...f, pg: p1.fields.includes(f) ? 1 : 2 }]))
+
+  const batchChanges = [
+    { pageNumber: 1, fieldId: byName.rev_a.id, value: '1200.50' },
+    { pageNumber: 1, fieldId: byName.rev_b.id, value: '300.50' },
+    { pageNumber: 1, fieldId: byName.close_date.id, value: '2026-04-15' },
+    { pageNumber: 1, fieldId: byName.status.id, value: 'MFJ' },
+    { pageNumber: 1, fieldId: byName.basis.id, value: 'Accrual' },
+    { pageNumber: 2, fieldId: byName.reviewed.id, value: true }
+  ]
+  const calcRes = await ok('form_calc_preview', { path: authored, sourceSha256: aSha, changes: batchChanges })
+  assert.equal(calcRes.recalculated[0].after, '$1,501.00')
+
+  const bPrev = await ok('form_batch_preview', { path: authored, sourceSha256: aSha, changes: batchChanges })
+  await ok('form_batch_apply', { path: authored, sourceSha256: aSha, changes: batchChanges, previewId: bPrev.preview_id, output: filled })
+
+  const ovPrev = await ok('form_batch_preview', {
+    path: filled, sourceSha256: sha(filled), changes: [], overrides: { total_rev: '2000' }
+  })
+  assert.equal(ovPrev.recalculated[0].after, '$2,000.00')
+  assert.equal(ovPrev.recalculated[0].overridden, true)
+  await ok('form_batch_apply', {
+    path: filled, sourceSha256: sha(filled), changes: [], overrides: { total_rev: '2000' },
+    previewId: ovPrev.preview_id, output: overridden
+  })
+
+  const rstPrev = await ok('form_batch_preview', {
+    path: overridden, sourceSha256: sha(overridden), changes: [], resetOverrides: ['total_rev']
+  })
+  assert.equal(rstPrev.recalculated[0].after, '$1,501.00')
+  assert.equal(rstPrev.recalculated[0].overridden, false)
+  await ok('form_batch_apply', {
+    path: overridden, sourceSha256: sha(overridden), changes: [], resetOverrides: ['total_rev'],
+    previewId: rstPrev.preview_id, output: resetOut
+  })
+
+  // Verify final reopened PDF independently with python oracle
+  const verify = spawnSync(PY, ['-c', `
+import pathlib, sys
+sys.path.insert(0, str(pathlib.Path(sys.argv[1])))
+from tools.forms_validation.oracle import verify_pdf_contract
+res = verify_pdf_contract(pathlib.Path(sys.argv[2]), source_path=pathlib.Path(sys.argv[3]), expected={
+    'values': {'rev_a': '$1,200.50', 'rev_b': '$300.50', 'total_rev': '$1,501.00', 'close_date': '04/15/2026',
+               'status': 'MFJ', 'basis': 'Accrual', 'reviewed': True},
+    'unsigned_signatures': ['signer'],
+})
+assert res['readers']['pypdf']['status'] == 'PASS'
+assert res['readers']['pypdfium2']['status'] == 'PASS'
+`, path.resolve(APP, '..'), resetOut, authored], { cwd: ENGINE, encoding: 'utf8' })
+  assert.equal(verify.status, 0, verify.stderr || verify.stdout)
+
+  console.log('PASS verify-advanced-forms-mcp: author/fill/calc/override/reset, stale/replay/unauthorized/same-name/changed-source/denied-write & oracle OK')
+} finally {
+  await client?.close().catch(() => {})
+  rmSync(root, { recursive: true, force: true })
+  rmSync(deniedRoot, { recursive: true, force: true })
+}
