@@ -56,6 +56,11 @@ import { registerFormCopyIpc } from './form-copy'
 import { registerPdfToolsIpc } from './pdf-tools'
 import { registerClipboardPasteIpc } from './clipboard-paste'
 import { registerPrintIpc } from './print'
+import { registerPrintPreflightIpc } from './print-preflight'
+import { registerPdfAExportIpc } from './pdfa-export'
+import { registerTextRedactionIpc } from './text-redaction'
+import { registerCommentExchangeIpc } from './comment-exchange'
+import { registerPdfSignaturesIpc } from './pdf-signatures'
 import { registerFormAuthorIpc } from './form-author'
 import { registerDocumentPropertiesIpc } from './document-properties'
 import { registerExtractPagesIpc } from './extract-pages'
@@ -1110,6 +1115,35 @@ function registerIpc(): void {
     isActiveWorkingCopy
   })
   registerPdfAccessibilityIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest, isActiveWorkingCopy })
+  registerPrintPreflightIpc({
+    assertTrusted: assertTrustedIpc,
+    assertReadable: (p) => { assertAllowed(allowedInputs, p, 'source file') },
+    runEngine
+  })
+  registerPdfAExportIpc({
+    assertTrusted: assertTrustedIpc,
+    assertReadable: (p) => { assertAllowed(allowedInputs, p, 'source file') },
+    assertWritable: (p) => { assertAllowed(allowedOutputs, p, 'output file') },
+    runEngine
+  })
+  registerTextRedactionIpc({
+    assertTrusted: assertTrustedIpc,
+    assertReadable: (p) => { assertAllowed(allowedInputs, p, 'source file') },
+    assertWritable: (p) => { assertAllowed(allowedOutputs, p, 'output file') },
+    runEngine
+  })
+  registerCommentExchangeIpc({
+    assertTrusted: assertTrustedIpc,
+    assertReadable: (p) => { assertAllowed(allowedInputs, p, 'source file') },
+    assertWritable: (p) => { assertAllowed(allowedOutputs, p, 'output file') },
+    runEngine
+  })
+  registerPdfSignaturesIpc({
+    assertTrusted: assertTrustedIpc,
+    assertReadable: (p) => { assertAllowed(allowedInputs, p, 'source file') },
+    assertWritable: (p) => { assertAllowed(allowedOutputs, p, 'output file') },
+    runEngine
+  })
   registerDocumentPropertiesIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest, isActiveWorkingCopy })
   registerComparePagesIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest })
   registerDocumentIntelligenceIpc({

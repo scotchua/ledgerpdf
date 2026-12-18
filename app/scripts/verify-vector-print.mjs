@@ -9,16 +9,6 @@ const execFileAsync = promisify(execFile)
 const ROOT = path.resolve(import.meta.dirname, '../..')
 const PY = path.join(ROOT, 'engine/.venv/bin/python')
 
-async function runEngine(cmd) {
-  const { stdout } = await execFileAsync(PY, ['-m', 'workpaper_engine.cli'], {
-    cwd: path.join(ROOT, 'engine'),
-    input: JSON.stringify(cmd),
-    maxBuffer: 64 * 1024 * 1024
-  })
-  // Note: execFile doesn't forward input via options cleanly on all Node versions; spawn instead.
-  return JSON.parse(stdout)
-}
-
 import { spawn } from 'node:child_process'
 function engineCall(command) {
   return new Promise((resolve, reject) => {
@@ -103,7 +93,6 @@ c.save()
   }
 }
 
-void runEngine
 main().catch((err) => {
   console.error(err)
   process.exit(1)

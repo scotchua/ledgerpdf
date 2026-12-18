@@ -236,6 +236,45 @@ def handle(command: dict) -> dict:
     if cmd == "inspect_pdf_accessibility":
         from .accessibility_inspection import inspect_pdf_accessibility
         return {"ok": True, "result": inspect_pdf_accessibility(command)}
+    if cmd == "print_preflight":
+        from .print_preflight import print_preflight
+        return {"ok": True, "result": print_preflight(command)}
+    if cmd == "verify_vector_spool":
+        from .print_preflight import verify_vector_spool
+        return {"ok": True, "result": verify_vector_spool(command)}
+    if cmd == "export_pdfa_copy":
+        from .pdfa_export import export_pdfa_copy
+        return {"ok": True, "result": export_pdfa_copy(command)}
+    if cmd == "search_sensitive_text":
+        from .text_redaction import search_sensitive_text
+        return {"ok": True, "result": search_sensitive_text(command)}
+    if cmd == "redact_sensitive_text_preview":
+        from .text_redaction import redact_sensitive_text
+        return {"ok": True, "result": redact_sensitive_text(command, mode="preview")}
+    if cmd == "redact_sensitive_text_apply":
+        from .text_redaction import redact_sensitive_text
+        return {"ok": True, "result": redact_sensitive_text(command, mode="apply")}
+    if cmd == "read_comment_statuses":
+        from .comment_status_copy import read_comment_statuses
+        return {"ok": True, "result": read_comment_statuses(command)}
+    if cmd == "set_comment_status_copy":
+        from .comment_status_copy import set_comment_status_copy
+        return {"ok": True, "result": set_comment_status_copy(command)}
+    if cmd == "export_xfdf":
+        from .xfdf_exchange import export_xfdf
+        return {"ok": True, "result": export_xfdf(command)}
+    if cmd == "import_xfdf":
+        from .xfdf_exchange import import_xfdf
+        return {"ok": True, "result": import_xfdf(command)}
+    if cmd == "validate_pdf_signatures":
+        from .pdf_signatures import validate_pdf_signatures
+        return {"ok": True, "result": validate_pdf_signatures(command)}
+    if cmd == "sign_pdf_copy":
+        from .pdf_signatures import sign_pdf_copy
+        return {"ok": True, "result": sign_pdf_copy(command)}
+    if cmd == "validate_accessible_file":
+        from .accessible_export import validate_accessible_file
+        return {"ok": True, "result": validate_accessible_file(command)}
     if cmd == "image_copy_targets":
         from .image_copy import image_copy_targets
         return {"ok": True, "result": image_copy_targets(command)}
