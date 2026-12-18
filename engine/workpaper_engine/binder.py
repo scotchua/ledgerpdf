@@ -511,6 +511,19 @@ def export_binder(spec: dict) -> dict:
             if out.acroform.exists:
                 out.acroform.generate_appearances_if_needed()
 
+            accessible_info = None
+            if spec.get("accessible") is True:
+                from .accessible_export import apply_accessible_tagging
+                a_meta = spec.get("accessible_meta") if isinstance(spec.get("accessible_meta"), dict) else {}
+                accessible_info = apply_accessible_tagging(
+                    out,
+                    title=a_meta.get("title"),
+                    lang=str(a_meta.get("lang") or "en-US"),
+                    headings=a_meta.get("headings"),
+                    tables=a_meta.get("tables"),
+                    reading_order=a_meta.get("reading_order"),
+                )
+
             out.save(temp_output)
 
         # 6. Validate the temporary artifact before it can replace a prior good
@@ -581,4 +594,5 @@ def export_binder(spec: dict) -> dict:
         "link_warnings": link_warnings,
         **({"bookmark_index_pages": index_plan.index_page_count,
             "bookmark_index_preview_id": index_plan.preview_id} if index_plan else {}),
+        **({"accessible": accessible_info} if accessible_info else {}),
     }
