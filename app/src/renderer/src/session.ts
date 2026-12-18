@@ -936,6 +936,15 @@ export interface ExportSpec {
    * ordinary export's spec is unchanged.
    */
   flatten?: boolean
+  /** Attach PDF/UA-1 structural tagging in the engine (conformance pending independent veraPDF validation). */
+  accessible?: boolean
+  accessible_meta?: {
+    title?: string
+    lang?: string
+    headings?: Array<Record<string, unknown>>
+    tables?: Array<Record<string, unknown>>
+    reading_order?: string[]
+  }
   /**
    * Final engine-side destination assertion. MCP exports set one while holding
    * the path lease so a non-cooperating editor cannot change/create the file
@@ -3477,6 +3486,15 @@ export interface ExportOptions extends BookmarkOptions {
   bookmarkIndexPreviewId?: string
   /** Burn marks into page content rather than writing them as annotations. */
   flatten?: boolean
+  /** Emit structural PDF/UA tagging on the exported copy (conformance pending veraPDF). */
+  accessible?: boolean
+  accessibleMeta?: {
+    title?: string
+    lang?: string
+    headings?: Array<Record<string, unknown>>
+    tables?: Array<Record<string, unknown>>
+    reading_order?: string[]
+  }
   /** Include the signed numeric variance on tapes with a footing target. */
   includeVariance?: boolean
   /**
@@ -3544,7 +3562,7 @@ export function toExportSpec(
   output: string,
   opts: ExportOptions = {}
 ): ExportSpec {
-  const { flatten = false, embedSession = false, includeVariance = true, bookmarkIndexPreviewId, ...bookmarkOpts } = opts
+  const { flatten = false, embedSession = false, includeVariance = true, bookmarkIndexPreviewId, accessible, accessibleMeta, ...bookmarkOpts } = opts
   if (bookmarkIndexPreviewId !== undefined && (!flatten || embedSession || !/^[0-9a-f]{64}$/.test(bookmarkIndexPreviewId)))
     throw Error('A printable index needs a current preview and a flattened recipient copy.')
   checkGraphicState(session)
@@ -3566,6 +3584,7 @@ export function toExportSpec(
     ...(Object.keys(sourceFingerprints).length ? { source_fingerprints: sourceFingerprints } : {}),
     pages: exportPageEntries(session),
     ...(bookmarkIndexPreviewId ? { bookmark_index_preview_id: bookmarkIndexPreviewId } : {}),
+    ...(accessible ? { accessible: true, ...(accessibleMeta ? { accessible_meta: accessibleMeta } : {}) } : {}),
     bookmarks: buildBookmarks(session, bookmarkOpts),
     // Both ends must still be in the binder: the engine resolves target_page
     // through final_index, so a link to a deleted page would throw rather than

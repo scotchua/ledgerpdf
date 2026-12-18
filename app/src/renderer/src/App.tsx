@@ -415,6 +415,9 @@ export default function App(): React.JSX.Element {
   const locating = useRef(false)
   const [reviewTab, setReviewTab] = useState<ReviewTab>('attention')
   const [sendPreflightOpen, setSendPreflightOpen] = useState(false)
+  const [accessibleExport, setAccessibleExport] = useState(false)
+  const [accessibleTitle, setAccessibleTitle] = useState('')
+  const [accessibleLang, setAccessibleLang] = useState('en-US')
   const [confirmedSend, setConfirmedSend] = useState<symbol | null>(null)
   const [indexPreview, setIndexPreview] = useState<{ key: string; value: BookmarkIndexPreview } | null>(null)
   const [indexIncluded, setIndexIncluded] = useState(false)
@@ -2511,16 +2514,23 @@ export default function App(): React.JSX.Element {
     async (
       target: Session,
       out: string,
-      opts: { flatten?: boolean; reveal?: boolean; bookmarkIndexPreviewId?: string } = {}
+      opts: {
+        flatten?: boolean
+        reveal?: boolean
+        bookmarkIndexPreviewId?: string
+        accessible?: boolean
+        accessibleMeta?: { title?: string; lang?: string }
+      } = {}
     ) => {
-      const { flatten = false, reveal = false, bookmarkIndexPreviewId } = opts
+      const { flatten = false, reveal = false, bookmarkIndexPreviewId, accessible, accessibleMeta } = opts
       setBusy(true)
       setStatus(flatten ? 'Preparing copy…' : 'Saving…')
       try {
         const res = await window.wpt.exportBinder(
           toExportSpec(target, out, { pageCounts, flatten, embedSession: !flatten,
             includeVariance: includeTapeVariance,
-            ...(flatten && bookmarkIndexPreviewId ? { bookmarkIndexPreviewId } : {}) })
+            ...(flatten && bookmarkIndexPreviewId ? { bookmarkIndexPreviewId } : {}),
+            ...(accessible ? { accessible: true, ...(accessibleMeta ? { accessibleMeta } : {}) } : {}) })
         )
         if (res.ok) {
           const r = res.result as {
@@ -2528,11 +2538,14 @@ export default function App(): React.JSX.Element {
             marks: number
             check_problems: string[]
             session_bytes?: number
+            accessible?: unknown
           }
           const clean = r.check_problems.length === 0
           setStatus(
             flatten
-              ? `Copy for sending saved to ${baseName(out)} — ${r.pages} pages, ${r.marks} mark(s) printed on permanently`
+              ? `Copy for sending saved to ${baseName(out)} — ${r.pages} pages, ${r.marks} mark(s) printed on permanently${
+                  r.accessible ? ' · PDF/UA tags written (conformance pending independent veraPDF validation)' : ''
+                }`
               : `Saved ${baseName(out)} — ${r.pages} pages${
                   clean ? '' : ` · ${r.check_problems.length} validation warning(s)`
                 }`
@@ -2611,10 +2624,14 @@ export default function App(): React.JSX.Element {
   const sendRevision = liveRevision.current
   const sendDocument = liveDocumentId.current
   const sendToken = useMemo(() => Symbol(), [
-    session, sendRevision, sendDocument, binderPath, pageCounts, includeTapeVariance, indexIncluded, activeIndexPreview
+    session, sendRevision, sendDocument, binderPath, pageCounts, includeTapeVariance, indexIncluded, activeIndexPreview,
+    accessibleExport, accessibleTitle, accessibleLang
   ])
   const sendAnywayArmed = confirmedSend === sendToken
-  const chooseAndWriteRecipient = useCallback(async (indexChoice?: { key: string; previewId: string }) => {
+  const chooseAndWriteRecipient = useCallback(async (
+    indexChoice?: { key: string; previewId: string },
+    accessibleChoice?: { title?: string; lang?: string }
+  ) => {
     if (!liveRefs.current.session.pages.length) return setStatus('Nothing to send yet — add some pages.')
     const stillReviewed = () => sendRevision === liveRevision.current && sendDocument === liveDocumentId.current &&
       liveRefs.current.session === session && liveRefs.current.binderPath === binderPath &&
@@ -2647,18 +2664,25 @@ export default function App(): React.JSX.Element {
       )
     }
     try {
-      await writeBinder(target, out, { flatten: true, reveal: true,
-        bookmarkIndexPreviewId: indexChoice?.previewId })
+      await writeBinder(target, out, {
+        flatten: true,
+        reveal: true,
+        bookmarkIndexPreviewId: indexChoice?.previewId,
+        ...(accessibleChoice ? { accessible: true, accessibleMeta: accessibleChoice } : {})
+      })
     } catch {
       setStatus('Copy failed. The working binder and any earlier recipient copy are unchanged.')
     }
   }, [binderStem, writeBinder, sendRevision, sendDocument, session, binderPath, pageCounts, includeTapeVariance])
 
-  const writeCopyToSendOut = useCallback(async (choice?: { key: string; previewId: string }) => {
+  const writeCopyToSendOut = useCallback(async (
+    choice?: { key: string; previewId: string },
+    accessibleChoice?: { title?: string; lang?: string }
+  ) => {
     if (saving.current || opening.current) return setStatus('Wait for the current open or save to finish, then try again.')
     saving.current = true
     try {
-      await chooseAndWriteRecipient(choice)
+      await chooseAndWriteRecipient(choice, accessibleChoice)
     } catch {
       setStatus('Could not prepare the copy. Check the destination and try again.')
     } finally {
@@ -2672,6 +2696,9 @@ export default function App(): React.JSX.Element {
     if (!pages.length) return setStatus('Nothing to send yet — add some pages.')
     clearIndexChoice()
     setConfirmedSend(null)
+    setAccessibleExport(false)
+    setAccessibleTitle('')
+    setAccessibleLang('en-US')
     setSendPreflightOpen(true)
   }, [pages.length, clearIndexChoice])
 
@@ -4995,20 +5022,30 @@ export default function App(): React.JSX.Element {
           indexError={indexPlanState?.error ?? indexPreviewError}
           includeIndex={indexIncluded && !!activeIndexPreview}
           recipientPreview={recipientPreviewSource}
+          includeAccessible={accessibleExport}
+          onIncludeAccessible={setAccessibleExport}
+          accessibleTitle={accessibleTitle}
+          onAccessibleTitleChange={setAccessibleTitle}
+          accessibleLang={accessibleLang}
+          onAccessibleLangChange={setAccessibleLang}
           onPreviewIndex={() => { void previewBookmarkIndex() }}
           onIncludeIndex={(included) => setIndexIncluded(included && !!activeIndexPreview)}
           onArmAnyway={() => {
             if (!sendAnywayArmed) return setConfirmedSend(sendToken)
             const choice = indexIncluded && activeIndexPreview
               ? { key: indexPlanKey, previewId: activeIndexPreview.preview_id } : undefined
+            const aChoice = accessibleExport
+              ? { title: accessibleTitle.trim() || undefined, lang: accessibleLang.trim() || 'en-US' } : undefined
             setSendPreflightOpen(false)
             setConfirmedSend(null)
+            setAccessibleExport(false)
             clearIndexChoice()
-            void writeCopyToSendOut(choice)
+            void writeCopyToSendOut(choice, aChoice)
           }}
           onReview={() => {
             setSendPreflightOpen(false)
             setConfirmedSend(null)
+            setAccessibleExport(false)
             clearIndexChoice()
             setReviewTab('attention')
             setReviewOpen(true)
@@ -5016,13 +5053,17 @@ export default function App(): React.JSX.Element {
           onContinue={() => {
             const choice = indexIncluded && activeIndexPreview
               ? { key: indexPlanKey, previewId: activeIndexPreview.preview_id } : undefined
+            const aChoice = accessibleExport
+              ? { title: accessibleTitle.trim() || undefined, lang: accessibleLang.trim() || 'en-US' } : undefined
             setSendPreflightOpen(false)
+            setAccessibleExport(false)
             clearIndexChoice()
-            void writeCopyToSendOut(choice)
+            void writeCopyToSendOut(choice, aChoice)
           }}
           onClose={() => {
             setSendPreflightOpen(false)
             setConfirmedSend(null)
+            setAccessibleExport(false)
             clearIndexChoice()
           }}
         />
