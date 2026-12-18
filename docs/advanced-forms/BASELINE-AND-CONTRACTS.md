@@ -49,7 +49,9 @@
 
 ### 2.4 Public MCP Layer (`app/src/mcp/form-author.ts`, `form-copy.ts`, `app/src/mcp/server.ts`)
 - Enforces `resolveEditCopyPdf` approved-folder allowlist, SHA-256 checks, `assertNoActiveLiveEndpoint()`, and strict `zod` parsing (`z.strictObject` on authoring inputs).
-- Exposes `form_author_preview` (returns PNG image content block + scalar metadata), `form_author_apply`, `form_fields`, `form_fill_preview`, `form_fill_apply`, `form_batch_preview`, `form_batch_apply`.
+- Preserves all 7 baseline MCP tools unchanged in name: `form_fields`, `form_fill_preview`, `form_fill_apply`, `form_batch_preview`, `form_batch_apply`, `form_author_preview` (returns PNG image content block + scalar metadata), `form_author_apply`.
+- Adds `form_calc_preview` for read-only recalculation/override/reset preview with source SHA-256 verification.
+- Note: `formAuthor:draftFill` (`form_author_draft_fill` engine CLI command) is exposed strictly on the Desktop UI / IPC layer for in-memory pre-save draft testing and is not an MCP tool.
 
 ### 2.5 Desktop Renderer UI (`FormAuthorWorkspace.tsx`, `form-author-adapter.ts`, `FormCopyWorkspace.tsx`)
 - Modal accessible dialogs (`aria-modal="true"`, `background.inert = true`, Escape handling, return focus).
