@@ -14,8 +14,7 @@ export interface FormValueMatchMeta {
 
 const SCALE_FRAC = 12
 const TEN_12 = 10n ** BigInt(SCALE_FRAC)
-const MAX_ABS_SCALED = 999999999999999999999n // bounds scaled BigInt (~1e9 * 10^12 = 1e21) -> wait: use 1e15 * 10^12 = 10^27
-const MAX_MAG_SCALED = 1_000_000_000_000_000n * TEN_12
+const MAX_MAG_SCALED = 10_000_000_000_000_000_000n * TEN_12
 
 const EN_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const
 const MONTH_IDX: Record<string, number> = Object.fromEntries(EN_MONTHS.map((m, i) => [m, i + 1]))
@@ -169,8 +168,7 @@ export function valuesMatchFormRequest(
   actual: string | boolean,
   meta?: FormValueMatchMeta
 ): boolean {
-  if (requested === actual) return true
-  if (typeof requested !== 'string' || typeof actual !== 'string') return false
+  if (typeof requested === 'boolean' || typeof actual === 'boolean') return requested === actual
   if (kind === 'date') {
     const df: FormDateFormat = meta?.date_format ?? 'YYYY-MM-DD'
     const parsedReq = parseStrictDate(requested, df)
@@ -185,7 +183,7 @@ export function valuesMatchFormRequest(
     if (parsedReq === null) return false
     return actual === formatCanonicalScaledDecimal(parsedReq, meta.format)
   }
-  return false
+  return requested === actual
 }
 
 /** A native field and its visible widget positions on one physical page. */

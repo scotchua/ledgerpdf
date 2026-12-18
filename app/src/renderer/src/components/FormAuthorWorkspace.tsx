@@ -563,9 +563,10 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
   const undo = (): void => {
     if (!undoStack.length || locked) return
     invalidate()
+    const currentSnapshot = draftsRef.current
     const prev = undoStack[undoStack.length - 1]
     setUndoStack(s => s.slice(0, -1))
-    setRedoStack(r => [...r, draftsRef.current])
+    setRedoStack(r => [...r, currentSnapshot])
     draftsRef.current = prev
     setDrafts(prev)
     setNotice('Undid last form edit.')
@@ -573,9 +574,10 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
   const redo = (): void => {
     if (!redoStack.length || locked) return
     invalidate()
+    const currentSnapshot = draftsRef.current
     const nxt = redoStack[redoStack.length - 1]
     setRedoStack(r => r.slice(0, -1))
-    setUndoStack(s => [...s, draftsRef.current])
+    setUndoStack(s => [...s, currentSnapshot])
     draftsRef.current = nxt
     setDrafts(nxt)
     setNotice('Redid form edit.')
