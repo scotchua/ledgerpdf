@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT))
 from workpaper_engine.form_author import form_author_apply, form_author_preview  # noqa: E402
 from workpaper_engine.form_copy import FormCopyRefusal, form_batch_apply, form_batch_preview, form_fields  # noqa: E402
 from tools.forms_validation.generate_corpus import generate_corpus  # noqa: E402
-from tools.forms_validation.oracle import OracleFailure, verify_pdf_contract  # noqa: E402
+from tools.forms_validation.oracle import OracleFailure, _extract_ap_text, _pdfkit_verify, verify_pdf_contract  # noqa: E402
 
 
 def _sha(p: Path) -> str:
@@ -48,6 +48,11 @@ def _make_baseline_filled(tmp_path: Path) -> tuple[Path, Path, dict]:
          ], "tab_index": 2},
         {"kind": "dropdown", "name": "status", "page_number": 1, "rect": [0.5, 0.30, 0.25, 0.05],
          "options": [{"value": "S", "label": "Single"}, {"value": "MFJ", "label": "Married Joint"}], "tab_index": 3},
+        {"kind": "radio", "name": "basis", "page_number": 1, "rect": [0.5, 0.45, 0.35, 0.05],
+         "options": [
+             {"value": "Cash", "label": "Cash Basis", "rect": [0.5, 0.45, 0.04, 0.04], "tab_index": 5},
+             {"value": "Accrual", "label": "Accrual Basis", "rect": [0.68, 0.45, 0.04, 0.04], "tab_index": 6},
+         ]},
         {"kind": "signature", "name": "prep_sig", "page_number": 1, "rect": [0.1, 0.55, 0.35, 0.06], "tab_index": 4},
     ]
     prev = form_author_preview({"path": str(src), "expected_sha256": _sha(src), "preview_page_number": 1, "fields": fields})
@@ -59,6 +64,7 @@ def _make_baseline_filled(tmp_path: Path) -> tuple[Path, Path, dict]:
         {"page_index": 0, "field_id": fmap["item_a"]["id"], "value": "100.00"},
         {"page_index": 0, "field_id": fmap["item_b"]["id"], "value": "50.00"},
         {"page_index": 0, "field_id": fmap["status"]["id"], "value": "MFJ"},
+        {"page_index": 0, "field_id": fmap["basis"]["id"], "value": "Accrual"},
     ]
     bprev = form_batch_preview({"path": str(authored), "source_sha256": listing["source_sha256"], "changes": changes})
     form_batch_apply({"path": str(authored), "source_sha256": listing["source_sha256"],
@@ -72,9 +78,10 @@ def _make_baseline_filled(tmp_path: Path) -> tuple[Path, Path, dict]:
             "item_b": "$50.00",
             "total": "$150.00",
             "status": "MFJ",
+            "basis": "Accrual",
         },
         "widget_rects": {"total": tot_rects},
-        "tab_order_names_p1": ["item_a", "item_b", "total", "total", "status", "prep_sig"],
+        "tab_order_names_p1": ["item_a", "item_b", "total", "total", "status", "prep_sig", "Cash Basis", "Accrual Basis"],
         "unsigned_signatures": ["prep_sig"],
     }
     return authored, filled, expected
@@ -85,7 +92,10 @@ def test_oracle_accepts_valid_baseline(tmp_path):
     ok_res = verify_pdf_contract(filled, source_path=authored, expected=expected)
     assert ok_res["readers"]["pypdf"]["status"] == "PASS"
     assert ok_res["readers"]["pypdfium2"]["status"] == "PASS"
-    assert ok_res["readers"]["pdfkit"]["status"] == "PASS"
+    if sys.platform == "darwin":
+        assert ok_res["readers"]["pdfkit"]["status"] == "PASS"
+    else:
+        assert ok_res["readers"]["pdfkit"]["status"] in ("PASS", "NOT_AVAILABLE")
 
 
 def test_oracle_rejects_corrupted_appearance_stream(tmp_path):
@@ -152,6 +162,7 @@ def test_oracle_rejects_shifted_non_first_widget(tmp_path):
 
 def test_oracle_rejects_stale_grant_and_bad_tab_order_and_false_sig(tmp_path):
     authored, filled, expected = _make_baseline_filled(tmp_path)
+    authored_sha_before = _sha(authored)
     listing = form_fields({"path": str(authored), "page_index": 0})
     fmap = {f.get("name", f["label"]): f for f in listing["fields"]}
     with pytest.raises(FormCopyRefusal, match="FORM_SOURCE_CHANGED"):
@@ -160,6 +171,7 @@ def test_oracle_rejects_stale_grant_and_bad_tab_order_and_false_sig(tmp_path):
             "changes": [{"page_index": 0, "field_id": fmap["item_a"]["id"], "value": "777"}],
             "preview_id": "0" * 64, "output_path": str(tmp_path / "stale.pdf"),
         })
+    assert _sha(authored) == authored_sha_before
 
     c5 = tmp_path / "c5_bad_tab.pdf"
     with pikepdf.open(filled) as pdf:
@@ -196,3 +208,48 @@ def test_validation_runner_reports_failure_under_minus_O(tmp_path):
     report = json.loads((tmp_path / "results.json").read_text(encoding="utf-8"))
     assert report["summary"]["failures"] >= 1
     assert report["results"][0]["status"] == "FAIL"
+
+
+def test_ap_text_tokenizer_handles_nested_parens_brackets_and_hex(tmp_path):
+    dummy = tmp_path / "t.pdf"
+    with pikepdf.Pdf.new() as pdf:
+        pdf.add_blank_page()
+        st1 = pdf.make_stream(b"[(a[b] (nested) \\50) -20 <243130>] TJ")
+        assert _extract_ap_text(st1) == "a[b] (nested) ($10"
+        st2 = pdf.make_stream(b"(Hello \\(World\\)) Tj")
+        assert _extract_ap_text(st2) == "Hello (World)"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Apple PDFKit/Quartz runs on macOS only")
+def test_pdfkit_direct_rejects_blank_wrong_choice_wrong_radio_swapped_and_missing(tmp_path):
+    _, filled, _ = _make_baseline_filled(tmp_path)
+    opt_labels = {"status": {"S": "Single", "MFJ": "Married Joint"}, "basis": {"Cash Basis": "Cash Basis", "Accrual Basis": "Accrual Basis"}}
+    kinds = {"status": "choice", "basis": "radio"}
+
+    # 1. Wrong choice export & wrong radio kid selected (directly in PDFKit without pypdf gating)
+    with pytest.raises(OracleFailure, match="pdfkit_choice_mismatch"):
+        _pdfkit_verify(filled, {"status": "S"}, opt_labels, kinds)
+    with pytest.raises(OracleFailure, match="pdfkit_radio_mismatch"):
+        _pdfkit_verify(filled, {"basis": "Cash"}, opt_labels, kinds)
+
+    # 2. Blank dropdown & all-off radio rejected directly by PDFKit
+    blank_dd = tmp_path / "blank_dd.pdf"
+    with pikepdf.open(filled) as pdf:
+        dd = next(f for f in pdf.Root.AcroForm.Fields if str(f.T) == "status")
+        dd[Name("/V")] = String("")
+        dd[Name("/I")] = Array([])
+        rad = next(f for f in pdf.Root.AcroForm.Fields if str(f.T) == "basis")
+        rad[Name("/V")] = Name("/Off")
+        for k in rad.Kids:
+            k[Name("/AS")] = Name("/Off")
+        pdf.save(blank_dd)
+    with pytest.raises(OracleFailure, match="pdfkit_choice_mismatch"):
+        _pdfkit_verify(blank_dd, {"status": "MFJ"}, opt_labels, kinds)
+    with pytest.raises(OracleFailure, match="pdfkit_radio_mismatch"):
+        _pdfkit_verify(blank_dd, {"basis": "Accrual"}, opt_labels, kinds)
+
+    # 3. Swapped & missing text fields rejected directly by PDFKit
+    with pytest.raises(OracleFailure, match="pdfkit_value_mismatch"):
+        _pdfkit_verify(filled, {"item_a": "$50.00", "item_b": "$100.00"}, opt_labels, kinds)
+    with pytest.raises(OracleFailure, match="pdfkit_missing_field"):
+        _pdfkit_verify(filled, {"nonexistent": "1"}, opt_labels, kinds)

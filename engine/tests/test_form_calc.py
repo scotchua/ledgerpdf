@@ -307,3 +307,99 @@ def test_calc_repair_edge_cases_rounding_drift_dates_currency_and_deep_meta():
         {"name": "r", "kind": "text", "value": "", "calculation": {"op": "formula", "expression": "ROUND(a, 2)", "rounding": "half_up"}},
     ])
     assert tie_half_up["values"]["r"] == "1.01"
+
+
+def test_percent_rounding_no_truncation_all_modes_positive_negative_and_ties():
+    cases = [
+        ("1.005000000001%", "half_even", 2, "1.01%"),
+        ("-1.005000000001%", "half_even", 2, "-1.01%"),
+        ("1.005%", "half_even", 2, "1.00%"),
+        ("1.005%", "half_up", 2, "1.01%"),
+        ("-1.005%", "half_even", 2, "-1.00%"),
+        ("-1.005%", "half_up", 2, "-1.01%"),
+        ("0.000000000001%", "ceiling", 6, "0.000001%"),
+        ("-0.000000000001%", "floor", 6, "-0.000001%"),
+        ("0.000000000001%", "truncate", 6, "0.000000%"),
+        ("1.005%", "half_down", 2, "1.00%"),
+        ("12.5", "half_up", 2, "1,250.00%"),
+        ("0.125", "half_up", 2, "12.50%"),
+    ]
+    for raw, mode, dec, exp in cases:
+        res = evaluate_form([
+            {"name": "p", "kind": "text", "value": raw,
+             "format": {"kind": "percent", "decimals": dec, "rounding": mode}}
+        ])
+        assert res["values"]["p"] == exp, f"{raw} ({mode}, dec={dec}) -> {res['values']['p']} != {exp}"
+
+
+def test_exponent_notation_rejected_and_binary_mul_vs_prod_skip():
+    with pytest.raises(FormCalcError, match="FORM_CALC_INVALID_INPUT"):
+        evaluate_form([{"name": "x", "kind": "text", "value": "1E-30", "format": {"kind": "number", "decimals": 2}}])
+
+    # Under blank_mode="skip": a*b treats one blank operand symmetrically as 0, while PROD(a,b) skips blank.
+    res = evaluate_form([
+        {"name": "a", "kind": "text", "value": "10"},
+        {"name": "b", "kind": "text", "value": ""},
+        {"name": "infix", "kind": "text", "value": "",
+         "calculation": {"op": "formula", "expression": "a * b", "blank_mode": "skip"}},
+        {"name": "func", "kind": "text", "value": "",
+         "calculation": {"op": "formula", "expression": "PROD(a, b)", "blank_mode": "skip"}},
+    ])
+    assert res["values"]["infix"] == "0"
+    assert res["values"]["func"] == "10"
+
+
+def test_acrobat_binary_float_stored_value_quantized_on_reopen():
+    # AF-calc-11: stored >12-fraction-digit Acrobat binary float `/V` is tolerated on read (allow_extra_frac=True),
+    # while user-entered edits still reject >12 fractional digits.
+    res = evaluate_form([
+        {"name": "x", "kind": "text", "value": "0.30000000000000004", "allow_extra_frac": True,
+         "format": {"kind": "number", "decimals": 2}},
+    ])
+    assert res["values"]["x"] == "0.30"
+    with pytest.raises(FormCalcError, match="FORM_CALC_INVALID_INPUT"):
+        evaluate_form([
+            {"name": "x", "kind": "text", "value": "0.30000000000000004",
+             "format": {"kind": "number", "decimals": 2}},
+        ])
+
+
+def test_unit_level_allow_override_false_and_non_numeric_override_refused():
+    spec = {"op": "sum", "fields": ["a"]}
+    fields = [
+        {"name": "a", "kind": "text", "value": "10"},
+        {"name": "locked_tot", "kind": "text", "value": "", "calculation": spec, "allow_override": False},
+        {"name": "open_tot", "kind": "text", "value": "", "calculation": spec, "allow_override": True},
+    ]
+    with pytest.raises(FormCalcError, match="FORM_CALC_INVALID_SPEC"):
+        evaluate_form(fields, overrides={"locked_tot": "99"})
+    with pytest.raises(FormCalcError, match="FORM_CALC_INVALID_INPUT"):
+        evaluate_form(fields, overrides={"open_tot": "not-numeric"})
+
+
+def test_mixed_chain_omits_aa_c_on_upstream_sum():
+    actions_solo = build_allowlisted_actions(
+        kind="text",
+        fmt={"kind": "currency", "decimals": 2, "rounding": "half_up", "negative_style": "minus"},
+        calculation={"op": "sum", "fields": ["a", "b"], "blank_mode": "zero", "rounding": "half_up"},
+        allow_override=False,
+        has_ledger_only_dependents=False,
+    )
+    assert "C" in actions_solo
+    actions_mixed = build_allowlisted_actions(
+        kind="text",
+        fmt={"kind": "currency", "decimals": 2, "rounding": "half_up", "negative_style": "minus"},
+        calculation={"op": "sum", "fields": ["a", "b"], "blank_mode": "zero", "rounding": "half_up"},
+        allow_override=False,
+        has_ledger_only_dependents=True,
+    )
+    assert "C" not in actions_mixed
+
+
+def test_ledger_calc_utf8_byte_limit():
+    from workpaper_engine.form_calc import parse_ledger_calc_metadata
+
+    # Multi-byte UTF-8 under 65536 chars but > 65536 UTF-8 bytes must return None cleanly.
+    payload = '{"version":1,"fields":{"k":"' + ("é" * 33000) + '"}}'
+    assert len(payload) < 65536 and len(payload.encode("utf-8")) > 65536
+    assert parse_ledger_calc_metadata(payload) is None

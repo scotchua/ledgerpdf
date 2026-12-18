@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT / "engine"))
 from workpaper_engine import session_store  # noqa: E402
 
 
-DEFAULT_ARTIFACT_DIR = Path("/tmp/ledgerpdf-gemini-forms-repairs-artifacts")
+DEFAULT_ARTIFACT_DIR = Path("/tmp/ledgerpdf-gemini-forms-second-pass-artifacts")
 
 
 def _sha_file(path: Path) -> str:
@@ -124,6 +124,27 @@ def generate_corpus(out_root: Path) -> dict:
                 "unsigned_signatures": ["signer_slot"],
             },
         })
+
+    # 1b. Post-author binder rotation case: author on 0°, rotate authored PDF to 90°, then fill & verify (AF-validation-3)
+    binder_rot_src = corpus_dir / "rotations" / "binder_rot_src.pdf"
+    _make_static_pdf(binder_rot_src, pages=1, pagesize=(612, 792), rotate=0, title="Pre-Author Static Page")
+    cases.append({
+        "id": "binder_rotate_after_author",
+        "category": "actual_edit",
+        "subtype": "post_author_rotation",
+        "source_pdf": str(binder_rot_src.relative_to(corpus_dir)),
+        "source_sha256": _sha_file(binder_rot_src),
+        "post_author_rotate": 90,
+        "author_fields": [
+            {"kind": "text", "name": "memo", "page_number": 1, "rect": [0.1, 0.15, 0.35, 0.05]},
+            {"kind": "dropdown", "name": "status", "page_number": 1, "rect": [0.5, 0.15, 0.25, 0.05],
+             "options": [{"value": "S", "label": "Single"}, {"value": "MFJ", "label": "Married"}]},
+            {"kind": "checkbox", "name": "ok_flag", "page_number": 1, "rect": [0.1, 0.28, 0.04, 0.04]},
+        ],
+        "tab_order_mode": "explicit",
+        "fill_values": {"memo": "Rotated OK", "status": "MFJ", "ok_flag": True},
+        "expected": {"memo": "Rotated OK", "status": "MFJ", "ok_flag": True},
+    })
 
     # 2. Multi-page tax schedule with complex calculation DAG, negative currency, zero vs missing, override & reset
     tax_pdf = corpus_dir / "schedules" / "tax_return_3page.pdf"
@@ -258,19 +279,59 @@ def generate_corpus(out_root: Path) -> dict:
     })
 
     # 5. Legacy AcroForm compatibility: existing text+checkbox extended & filled (AF-validation-5)
+    # 5. Legacy AcroForm compatibility: hand-built independent AcroForm (NO form_author_apply, NO /LedgerCalc), then extended & filled (AF-validation-5)
     legacy_pdf = corpus_dir / "schedules" / "legacy_acroform_base.pdf"
-    _make_static_pdf(legacy_pdf, pages=1, title="Legacy AcroForm Compatibility")
+    _make_static_pdf(legacy_pdf, pages=1, title="Independent Legacy AcroForm")
     with pikepdf.open(legacy_pdf, allow_overwriting_input=True) as pdf:
-        # Use pikepdf-compatible standard legacy AcroForm created via form_author legacy plan first
-        pass
+        helv = pdf.make_indirect(Dictionary({
+            "/Type": Name("/Font"), "/Subtype": Name("/Type1"),
+            "/BaseFont": Name("/Helvetica"), "/Encoding": Name("/WinAnsiEncoding"),
+        }))
+        tx_ap = pdf.make_stream(
+            b"0.961 0.969 1 rg\n0 0 180 30 re\nf\n0.2 0.2 0.2 RG\n1 w\n0.5 0.5 179 29 re\ns\n"
+            b"/Tx BMC\nq\n1 1 178 28 re\nW\nn\n0 g\n0 G\nQ\nEMC\n"
+        )
+        tx_ap[Name("/Type")] = Name("/XObject")
+        tx_ap[Name("/Subtype")] = Name("/Form")
+        tx_ap[Name("/BBox")] = Array([0, 0, 180, 30])
+        tx_ap[Name("/Resources")] = Dictionary({"/Font": Dictionary({"/Helv": helv})})
+
+        chk_off = pdf.make_stream(b"0.961 0.969 1 rg\n0 0 20 20 re\nf\n0.2 0.2 0.2 RG\n1 w\n0.5 0.5 19 19 re\nS\n")
+        chk_off[Name("/Type")] = Name("/XObject"); chk_off[Name("/Subtype")] = Name("/Form")
+        chk_off[Name("/BBox")] = Array([0, 0, 20, 20]); chk_off[Name("/Resources")] = Dictionary({})
+        chk_yes = pdf.make_stream(
+            b"0.961 0.969 1 rg\n0 0 20 20 re\nf\n0.2 0.2 0.2 RG\n1 w\n0.5 0.5 19 19 re\nS\n"
+            b"q\n0 G\n2 w\n1 J\n1 j\n4 10 m\n8 5 l\n16 15 l\nS\nQ\n"
+        )
+        chk_yes[Name("/Type")] = Name("/XObject"); chk_yes[Name("/Subtype")] = Name("/Form")
+        chk_yes[Name("/BBox")] = Array([0, 0, 20, 20]); chk_yes[Name("/Resources")] = Dictionary({})
+
+        w_tx = pdf.make_indirect(Dictionary({
+            "/Type": Name("/Annot"), "/Subtype": Name("/Widget"),
+            "/FT": Name("/Tx"), "/T": String("legacy_note"),
+            "/Rect": Array([61.2, 650, 241.2, 680]), "/F": 4,
+            "/DA": String("/Helv 10 Tf 0 0 0 rg"), "/Q": 0,
+            "/AP": Dictionary({"/N": tx_ap}), "/P": pdf.pages[0].obj,
+        }))
+        w_chk = pdf.make_indirect(Dictionary({
+            "/Type": Name("/Annot"), "/Subtype": Name("/Widget"),
+            "/FT": Name("/Btn"), "/T": String("legacy_ok"),
+            "/Rect": Array([306, 660, 326, 680]), "/F": 4,
+            "/V": Name("/Off"), "/AS": Name("/Off"),
+            "/AP": Dictionary({"/N": Dictionary({"/Off": chk_off, "/Yes": chk_yes})}),
+            "/P": pdf.pages[0].obj,
+        }))
+        pdf.pages[0].obj[Name("/Annots")] = Array([w_tx, w_chk])
+        pdf.Root[Name("/AcroForm")] = pdf.make_indirect(Dictionary({
+            "/Fields": Array([w_tx, w_chk]),
+            "/DR": Dictionary({"/Font": Dictionary({"/Helv": helv})}),
+            "/DA": String("/Helv 0 Tf 0 g"),
+        }))
+        pdf.save(legacy_pdf)
     cases.append({
         "id": "legacy_acroform_extend_and_fill",
         "category": "actual_edit",
         "subtype": "legacy_compat",
-        "legacy_prepopulate": [
-            {"kind": "text", "name": "legacy_note", "page_number": 1, "rect": [0.1, 0.12, 0.3, 0.05]},
-            {"kind": "checkbox", "name": "legacy_ok", "page_number": 1, "rect": [0.5, 0.12, 0.04, 0.04]},
-        ],
         "source_pdf": str(legacy_pdf.relative_to(corpus_dir)),
         "source_sha256": _sha_file(legacy_pdf),
         "author_fields": [
@@ -339,6 +400,21 @@ def generate_corpus(out_root: Path) -> dict:
         pdf.Root[Name("/OpenAction")] = Dictionary(S=Name("/JavaScript"), JS=String("app.alert(1);"))
         pdf.save(js_pdf)
 
+    signed_byterange_pdf = corpus_dir / "refusals" / "signed_byterange_sigflags0.pdf"
+    _make_static_pdf(signed_byterange_pdf, pages=1, title="ByteRange SigFlags 0")
+    with pikepdf.open(signed_byterange_pdf, allow_overwriting_input=True) as pdf:
+        sig = pdf.make_indirect(Dictionary(Type=Name("/Sig"), ByteRange=Array([0, 1, 2, 3]), Contents=String("00")))
+        sf = pdf.make_indirect(Dictionary(FT=Name("/Sig"), T=String("s"), V=sig))
+        pdf.Root[Name("/AcroForm")] = pdf.make_indirect(Dictionary(Fields=Array([sf]), SigFlags=0))
+        pdf.save(signed_byterange_pdf)
+
+    type_sig_no_v_pdf = corpus_dir / "refusals" / "type_sig_no_v.pdf"
+    _make_static_pdf(type_sig_no_v_pdf, pages=1, title="Type Sig No V")
+    with pikepdf.open(type_sig_no_v_pdf, allow_overwriting_input=True) as pdf:
+        sf = pdf.make_indirect(Dictionary(Type=Name("/Sig"), FT=Name("/Sig"), T=String("s")))
+        pdf.Root[Name("/AcroForm")] = pdf.make_indirect(Dictionary(Fields=Array([sf])))
+        pdf.save(type_sig_no_v_pdf)
+
     binder_pdf = corpus_dir / "refusals" / "private_binder.pdf"
     _make_static_pdf(binder_pdf, pages=1, title="Private Binder")
     with pikepdf.open(binder_pdf, allow_overwriting_input=True) as pdf:
@@ -374,6 +450,8 @@ def generate_corpus(out_root: Path) -> dict:
         ], "FORM_INVALID_VALUE"),
         ("refuse_encrypted", enc_pdf, [{"kind": "text", "name": "f", "page_number": 1, "rect": [0.1, 0.1, 0.3, 0.05]}], "FORM_UNSAFE_DOCUMENT"),
         ("refuse_signed_sigflags", signed_pdf, [{"kind": "text", "name": "f", "page_number": 1, "rect": [0.1, 0.1, 0.3, 0.05]}], "FORM_UNSAFE_DOCUMENT"),
+        ("refuse_signed_byterange_sigflags0", signed_byterange_pdf, [{"kind": "text", "name": "f", "page_number": 1, "rect": [0.1, 0.1, 0.3, 0.05]}], "FORM_UNSAFE_DOCUMENT"),
+        ("refuse_type_sig_without_v", type_sig_no_v_pdf, [{"kind": "text", "name": "f", "page_number": 1, "rect": [0.1, 0.1, 0.3, 0.05]}], "FORM_UNSAFE_DOCUMENT"),
         ("refuse_locked_perms", locked_pdf, [{"kind": "text", "name": "f", "page_number": 1, "rect": [0.1, 0.1, 0.3, 0.05]}], "FORM_UNSAFE_DOCUMENT"),
         ("refuse_xfa", xfa_pdf, [{"kind": "text", "name": "f", "page_number": 1, "rect": [0.1, 0.1, 0.3, 0.05]}], "FORM_UNSAFE_DOCUMENT"),
         ("refuse_untrusted_js", js_pdf, [{"kind": "text", "name": "f", "page_number": 1, "rect": [0.1, 0.1, 0.3, 0.05]}], "FORM_UNSAFE_DOCUMENT"),
@@ -396,7 +474,8 @@ def generate_corpus(out_root: Path) -> dict:
         ("refuse_fill_signature", "officer_sig", "John Doe", "fill_refusal", {}, "FORM_PROTECTED_FIELD"),
         ("refuse_fill_readonly", "net_income", "12345", "fill_refusal", {}, "FORM_PROTECTED_FIELD"),
         ("refuse_batch_invalid_num", "rev_q1", "not-a-num", "batch_refusal", {}, "FORM_CALC_INVALID_INPUT"),
-        ("refuse_override_disabled", "tax_due", "100", "override_refusal", {"overrides": {"tax_due": "100"}}, "FORM_CALC_INVALID_SPEC"),
+        ("refuse_override_disabled", "tax_due", "100", "override_refusal",
+         {"overrides": {"tax_due": "100"}, "expected_msg": "does not allow manual overrides"}, "FORM_CALC_INVALID_SPEC"),
     ]:
         cases.append({
             "id": cid,

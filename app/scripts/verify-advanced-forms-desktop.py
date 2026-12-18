@@ -85,6 +85,14 @@ def run_author_flow(page, src: Path, out_authored: Path):
     panel.locator('#form-author-calc-fields').fill('income_a, income_b')
     panel.locator('[aria-label^="Top edge, points from top"]').fill('170')
 
+    # 3b. Add pct_even (percent, half_even, 2 decimals) beside total_rev to test AF-ipc-2 desktop E2E parity
+    panel.locator('#form-author-add-text').click()
+    panel.locator('#form-author-field-name').fill('pct_even')
+    panel.locator('#form-author-format-kind').select_option('percent')
+    panel.get_by_label('Rounding mode').select_option('half_even')
+    panel.locator('[aria-label^="Left edge, points from left"]').fill('300')
+    panel.locator('[aria-label^="Top edge, points from top"]').fill('170')
+
     # 4. Add date, checkbox, dropdown, radio (with keyboard move), and blank signature
     panel.locator('#form-author-add-date').click()
     panel.locator('#form-author-field-name').fill('close_date')
@@ -115,9 +123,9 @@ def run_author_flow(page, src: Path, out_authored: Path):
     panel.locator('#form-author-field-name').fill('prep_sig')
     panel.locator('[aria-label^="Top edge, points from top"]').fill('460')
 
-    # 5. Toggle Tab Order view & verify badges (5 single boxes + dropdown + checkbox + 2 radio options = 9 badges)
+    # 5. Toggle Tab Order view & verify badges (6 single boxes + dropdown + checkbox + 2 radio options = 10 badges)
     panel.locator('#form-author-tab-toggle').click()
-    assert panel.locator('.form-author-tab-badge').count() == 9
+    assert panel.locator('.form-author-tab-badge').count() == 10
 
     # 6. Run Draft Fill-Mode Test in memory before saving
     panel.locator('#form-author-test-draft').click()
@@ -126,10 +134,12 @@ def run_author_flow(page, src: Path, out_authored: Path):
     inputs = draft_panel.locator('input[type="text"]')
     inputs.nth(0).fill('200')
     inputs.nth(1).fill('150')
+    inputs.nth(3).fill('1.005000000001%')
     draft_panel.get_by_placeholder('MM/DD/YYYY').fill('2026-04-15')
     draft_panel.locator('#form-author-run-draft').click()
     draft_panel.get_by_test_id('form-author-draft-result').wait_for(timeout=30000)
-    assert '$350.00' in draft_panel.get_by_test_id('form-author-draft-result').inner_text()
+    draft_txt = draft_panel.get_by_test_id('form-author-draft-result').inner_text()
+    assert '$350.00' in draft_txt and '1.01%' in draft_txt
     assert not out_authored.exists(), 'Draft fill test must not write to disk'
     draft_panel.get_by_role('button', name='Return to editor').click()
 
@@ -166,7 +176,7 @@ def run_copy_and_override_flow(page, authored_pdf: Path, filled_pdf: Path):
     assert 'Unsigned blank signature placeholder' in panel.locator('.form-copy-editor').inner_text()
 
     # Fill all editable field kinds + queue
-    for fname, val in [('income_a', '200'), ('income_b', '150')]:
+    for fname, val in [('income_a', '200'), ('income_b', '150'), ('pct_even', '1.005000000001%')]:
         select_by_name(fname)
         panel.get_by_role('textbox', name='New text').fill(val)
         panel.get_by_role('button', name='Add to queue').click()
@@ -193,10 +203,10 @@ def run_copy_and_override_flow(page, authored_pdf: Path, filled_pdf: Path):
     assert '$999.00' in recalc_box.inner_text() and '$350.00' in recalc_box.inner_text()
 
     # Full visual preview & save filled+overridden copy
-    panel.get_by_role('button', name='Preview filled form (6 fields)').click()
+    panel.get_by_role('button', name='Preview filled form (7 fields)').click()
     preview = panel.get_by_role('region', name='Filled form preview')
     preview.wait_for(timeout=30000)
-    assert '$999.00' in preview.inner_text()
+    assert '$999.00' in preview.inner_text() and '1.01%' in preview.inner_text()
     preview.get_by_role('button', name='Save filled copy…').click()
     panel.get_by_text('Filled form copy saved').wait_for(timeout=30000)
     assert filled_pdf.exists() and sha256(authored_pdf.read_bytes()).hexdigest() == authored_before
@@ -256,12 +266,12 @@ import pathlib, sys
 sys.path.insert(0, sys.argv[1])
 from tools.forms_validation.oracle import verify_pdf_contract
 ov_res = verify_pdf_contract(pathlib.Path(sys.argv[2]), source_path=pathlib.Path(sys.argv[3]), expected={
-    'values': {'income_a': '$200.00', 'income_b': '$150.00', 'total_rev': '$999.00', 'close_date': '04/15/2026',
+    'values': {'income_a': '$200.00', 'income_b': '$150.00', 'pct_even': '1.01%', 'total_rev': '$999.00', 'close_date': '04/15/2026',
                'reviewed': True, 'entity_type': 'opt2', 'basis': 'no'},
     'unsigned_signatures': ['prep_sig'],
 })
 rst_res = verify_pdf_contract(pathlib.Path(sys.argv[4]), source_path=pathlib.Path(sys.argv[2]), expected={
-    'values': {'income_a': '$200.00', 'income_b': '$150.00', 'total_rev': '$350.00', 'close_date': '04/15/2026',
+    'values': {'income_a': '$200.00', 'income_b': '$150.00', 'pct_even': '1.01%', 'total_rev': '$350.00', 'close_date': '04/15/2026',
                'reviewed': True, 'entity_type': 'opt2', 'basis': 'no'},
     'unsigned_signatures': ['prep_sig'],
 })

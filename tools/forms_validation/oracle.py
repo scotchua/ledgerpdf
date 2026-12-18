@@ -102,7 +102,12 @@ def _poppler_verify(pdf_path: Path) -> dict:
     return {"reader": "Poppler", "status": "PASS", "check_level": "info_and_render_smoke", "rendered_pages": len(pngs)}
 
 
-def _pdfkit_verify(pdf_path: Path, expected_values: dict, option_labels: dict[str, dict[str, str]]) -> dict:
+def _pdfkit_verify(
+    pdf_path: Path,
+    expected_values: dict,
+    option_labels: dict[str, dict[str, str]],
+    field_kinds: dict[str, str] | None = None,
+) -> dict:
     try:
         from Foundation import NSURL  # type: ignore
         import Quartz  # type: ignore
@@ -113,8 +118,7 @@ def _pdfkit_verify(pdf_path: Path, expected_values: dict, option_labels: dict[st
     if doc is None:
         raise OracleFailure("pdfkit_open", "PDFKit returned None for PDFDocument")
     annot_count = 0
-    widget_values: dict[str, list[str]] = {}
-    button_states: dict[str, list[int]] = {}
+    widgets_by_name: dict[str, list[dict]] = {}
     for idx in range(doc.pageCount()):
         page = doc.pageAtIndex_(idx)
         annots = page.annotations() or []
@@ -122,39 +126,73 @@ def _pdfkit_verify(pdf_path: Path, expected_values: dict, option_labels: dict[st
         for a in annots:
             if a.type() == "Widget":
                 fn = a.fieldName()
-                val = a.widgetStringValue()
                 if fn:
                     key = str(fn)
-                    widget_values.setdefault(key, []).append("" if val is None else str(val))
-                    button_states.setdefault(key, []).append(int(a.buttonWidgetState()))
+                    val = a.widgetStringValue()
+                    btn_str = a.buttonWidgetStateString()
+                    widgets_by_name.setdefault(key, []).append({
+                        "wtype": "" if a.widgetFieldType() is None else str(a.widgetFieldType()),
+                        "val": "" if val is None else str(val),
+                        "btn_state": int(a.buttonWidgetState()),
+                        "btn_str": "" if btn_str is None else str(btn_str).lstrip("/"),
+                    })
     if annot_count == 0 and expected_values:
         raise OracleFailure("pdfkit_no_annots", "PDFKit saw zero annotations")
+    kinds = field_kinds or {}
     for fname, exp in expected_values.items():
-        if fname not in widget_values:
+        if fname not in widgets_by_name:
             raise OracleFailure("pdfkit_missing_field", f"PDFKit missing field {fname}")
-        vals = widget_values[fname]
+        ws = widgets_by_name[fname]
+        fkind = kinds.get(fname) or (ws[0]["wtype"] if ws else "")
         if isinstance(exp, bool):
-            states = button_states.get(fname, [])
             want_on = 1 if exp else 0
-            if not any((s == want_on) or (vals[i] in (("/Yes", "Yes") if exp else ("/Off", "Off", ""))) for i, s in enumerate(states)):
-                raise OracleFailure("pdfkit_checkbox_mismatch", f"{fname}: PDFKit saw {vals} / states={states}, expected {exp}")
-        elif fname in option_labels:
-            allowed_strs = {exp, option_labels[fname].get(str(exp), str(exp))}
-            if not any(v in allowed_strs or (v == "" and str(exp) in allowed_strs) for v in vals) and not any(button_states.get(fname, [])):
-                raise OracleFailure("pdfkit_choice_mismatch", f"{fname}: PDFKit saw {vals}, expected {allowed_strs}")
+            want_strs = ("Yes", "/Yes") if exp else ("Off", "/Off", "")
+            if not all(w["btn_state"] == want_on and w["val"] in want_strs for w in ws):
+                raise OracleFailure("pdfkit_checkbox_mismatch", f"{fname}: PDFKit saw {ws}, expected {exp}")
+        elif fkind in ("/Ch", "choice", "dropdown"):
+            exp_s = str(exp)
+            if exp_s == "":
+                if not all(w["val"] == "" for w in ws):
+                    raise OracleFailure("pdfkit_choice_mismatch", f"{fname}: PDFKit saw {ws}, expected blank ''")
+            else:
+                lbl = option_labels.get(fname, {}).get(exp_s, exp_s)
+                allowed = {exp_s, lbl}
+                if not all(w["val"] != "" and w["val"] in allowed for w in ws):
+                    raise OracleFailure("pdfkit_choice_mismatch", f"{fname}: PDFKit saw {ws}, expected one of {sorted(allowed)}")
+        elif fkind in ("/Btn", "radio"):
+            exp_s = str(exp)
+            if exp_s == "":
+                if any(w["btn_state"] == 1 for w in ws):
+                    raise OracleFailure("pdfkit_radio_mismatch", f"{fname}: PDFKit saw selected kid {ws}, expected Off")
+            else:
+                lbl = option_labels.get(fname, {}).get(exp_s, exp_s)
+                on_kids = [w for w in ws if w["btn_state"] == 1]
+                off_kids = [w for w in ws if w["btn_state"] == 0]
+                if (
+                    len(on_kids) != 1
+                    or len(off_kids) != len(ws) - 1
+                    or on_kids[0]["btn_str"] != exp_s
+                    or any(w["btn_str"] == exp_s for w in off_kids)
+                    or not all(w["val"].lstrip("/") in {exp_s, lbl} for w in ws)
+                ):
+                    raise OracleFailure("pdfkit_radio_mismatch", f"{fname}: PDFKit saw {ws}, expected exact option '{exp_s}'")
         else:
-            if not all(v == str(exp) for v in vals):
-                raise OracleFailure("pdfkit_value_mismatch", f"{fname}: PDFKit saw {vals}, expected '{exp}'")
+            if not all(w["val"] == str(exp) for w in ws):
+                raise OracleFailure("pdfkit_value_mismatch", f"{fname}: PDFKit saw {ws}, expected '{exp}'")
     return {"reader": "Apple PDFKit/Quartz", "status": "PASS", "check_level": "widget_values", "annotations": annot_count}
 
 
 def _decode_pdf_literal(raw: str, start: int) -> tuple[str, int]:
     j = start + 1
+    depth = 1
     buf: list[str] = []
     while j < len(raw):
         ch = raw[j]
         if ch == "\\" and j + 1 < len(raw):
             nxt = raw[j + 1]
+            if nxt in ("\r", "\n"):
+                j += 3 if nxt == "\r" and j + 2 < len(raw) and raw[j + 2] == "\n" else 2
+                continue
             if "0" <= nxt <= "7":
                 oct_digits = nxt
                 k = j + 2
@@ -168,40 +206,75 @@ def _decode_pdf_literal(raw: str, start: int) -> tuple[str, int]:
             buf.append(esc_map.get(nxt, nxt))
             j += 2
             continue
+        if ch == "(":
+            depth += 1
+            buf.append(ch)
+            j += 1
+            continue
         if ch == ")":
-            return "".join(buf), j + 1
+            depth -= 1
+            if depth == 0:
+                return "".join(buf), j + 1
+            buf.append(ch)
+            j += 1
+            continue
         buf.append(ch)
         j += 1
     return "".join(buf), j
 
 
+def _decode_pdf_hex(raw: str, start: int) -> tuple[str, int]:
+    j = start + 1
+    digits: list[str] = []
+    while j < len(raw) and raw[j] != ">":
+        if not raw[j].isspace():
+            digits.append(raw[j])
+        j += 1
+    if len(digits) % 2 == 1:
+        digits.append("0")
+    try:
+        decoded = bytes.fromhex("".join(digits)).decode("latin1")
+    except ValueError:
+        decoded = ""
+    return decoded, (j + 1 if j < len(raw) else j)
+
+
 def _extract_ap_text(ap_stream) -> str:
-    """Parse exact Tj and TJ literal text (with octal escapes) from a widget normal appearance stream."""
+    """Tokenize Tj and [...] TJ text runs supporting nested parens, escaped brackets, octal & <hex> strings."""
     raw = ap_stream.read_bytes().decode("latin1", errors="replace")
     parts: list[str] = []
     i = 0
-    while i < len(raw):
-        if raw[i] == "(":
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch == "(":
             txt, nxt = _decode_pdf_literal(raw, i)
-            after = raw[nxt:nxt + 12].lstrip()
-            if after.startswith("Tj"):
+            if raw[nxt:nxt + 12].lstrip().startswith("Tj"):
                 parts.append(txt)
             i = nxt
-        elif raw[i] == "[":
-            end_arr = raw.find("]", i + 1)
-            if end_arr > i and raw[end_arr + 1:end_arr + 12].lstrip().startswith("TJ"):
-                seg = []
-                k = i + 1
-                while k < end_arr:
-                    if raw[k] == "(":
-                        lit, k = _decode_pdf_literal(raw, k)
-                        seg.append(lit)
-                    else:
-                        k += 1
-                parts.append("".join(seg))
-                i = end_arr + 1
-                continue
-            i += 1
+        elif ch == "<" and not raw.startswith("<<", i):
+            txt, nxt = _decode_pdf_hex(raw, i)
+            if raw[nxt:nxt + 12].lstrip().startswith("Tj"):
+                parts.append(txt)
+            i = nxt
+        elif ch == "[":
+            seg: list[str] = []
+            k = i + 1
+            while k < n and raw[k] != "]":
+                if raw[k] == "(":
+                    lit, k = _decode_pdf_literal(raw, k)
+                    seg.append(lit)
+                elif raw[k] == "<" and not raw.startswith("<<", k):
+                    hx, k = _decode_pdf_hex(raw, k)
+                    seg.append(hx)
+                else:
+                    k += 1
+            if k < n and raw[k] == "]":
+                if raw[k + 1:k + 13].lstrip().startswith("TJ"):
+                    parts.append("".join(seg))
+                i = k + 1
+            else:
+                i += 1
         else:
             i += 1
     return "".join(parts)
@@ -217,6 +290,7 @@ def verify_pdf_contract(pdf_path: Path, *, source_path: Path | None = None, expe
 
     values_spec = expected.get("values", {})
     option_labels: dict[str, dict[str, str]] = {}
+    field_kinds: dict[str, str] = {}
 
     # 1. Verify expected field values independently via pypdf first
     for name, exp_val in values_spec.items():
@@ -281,11 +355,13 @@ def verify_pdf_contract(pdf_path: Path, *, source_path: Path | None = None, expe
                 want = pikepdf.Name("/" + exp_val) if exp_val else pikepdf.Name("/Off")
                 if pf.get(pikepdf.Name("/V")) != want:
                     raise OracleFailure("radio_value_mismatch", f"{name}: expected {want}, got {pf.get(pikepdf.Name('/V'))}")
+                field_kinds[name] = "radio"
                 option_labels[name] = {str(k.get(pikepdf.Name("/TU"), "")): str(k.get(pikepdf.Name("/TU"), "")) for k in pf.get(pikepdf.Name("/Kids"), [])}
             elif ft == pikepdf.Name("/Ch"):
                 actual_v = str(pf.get(pikepdf.Name("/V"), ""))
                 if actual_v != exp_val:
                     raise OracleFailure("dropdown_export_mismatch", f"{name}: expected export '{exp_val}', got '{actual_v}'")
+                field_kinds[name] = "choice"
                 opt_map = {str(o[0]): str(o[1]) for o in pf.get(pikepdf.Name("/Opt"), []) if len(o) == 2}
                 option_labels[name] = opt_map
                 expected_disp = opt_map.get(exp_val, exp_val)
@@ -318,7 +394,7 @@ def verify_pdf_contract(pdf_path: Path, *, source_path: Path | None = None, expe
 
     pdfium_res = _pdfium_verify(pdf_path, source_path, expected)
     poppler_res = _poppler_verify(pdf_path)
-    pdfkit_res = _pdfkit_verify(pdf_path, values_spec, option_labels)
+    pdfkit_res = _pdfkit_verify(pdf_path, values_spec, option_labels, field_kinds)
     acrobat_res = _check_adobe_acrobat_status()
 
     return {

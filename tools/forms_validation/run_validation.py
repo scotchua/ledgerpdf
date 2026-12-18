@@ -44,6 +44,16 @@ def _require(cond: bool, msg: str) -> None:
         raise AssertionError(msg)
 
 
+def _assert_readers_passed(oracle_res: dict, cid: str) -> None:
+    required = {"pypdf", "pypdfium2", "poppler"}
+    if sys.platform == "darwin":
+        required.add("pdfkit")
+    readers = oracle_res.get("readers", {})
+    for rname in required:
+        st = (readers.get(rname) or {}).get("status")
+        _require(st == "PASS", f"{cid}: reader {rname} reported {st}")
+
+
 def run_validation(artifact_dir: Path, manifest_override: Path | None = None) -> dict:
     corpus_dir = artifact_dir / "corpus"
     manifest_path = manifest_override or (corpus_dir / "expected_manifest.json")
@@ -72,22 +82,6 @@ def run_validation(artifact_dir: Path, manifest_override: Path | None = None) ->
 
             effective_src = src
             effective_sha = case["source_sha256"]
-            if case.get("legacy_prepopulate"):
-                pre_out = work_dir / f"{cid}_legacy_seed.pdf"
-                if pre_out.exists():
-                    pre_out.unlink()
-                lp = form_author_preview({
-                    "path": str(src), "expected_sha256": effective_sha,
-                    "preview_page_number": 1, "fields": case["legacy_prepopulate"],
-                })
-                form_author_apply({
-                    "path": str(src), "expected_sha256": effective_sha,
-                    "preview_page_number": 1, "preview_id": lp["preview_id"],
-                    "fields": case["legacy_prepopulate"], "output_path": str(pre_out),
-                })
-                _require(src.read_bytes() == src_before_bytes, f"{cid}: source mutated during seed")
-                effective_src = pre_out
-                effective_sha = _sha(pre_out)
 
             out_authored = work_dir / f"{cid}_authored.pdf"
             out_filled = work_dir / f"{cid}_filled.pdf"
@@ -113,16 +107,26 @@ def run_validation(artifact_dir: Path, manifest_override: Path | None = None) ->
                 "output_path": str(out_authored),
             })
             _require(src.read_bytes() == src_before_bytes, f"{cid}: original corpus input mutated on author")
-            authored_by_id[cid] = out_authored
 
-            # Fill all pages of out_authored and verify input PDF remains byte-identical
-            authored_bytes = out_authored.read_bytes()
-            f_sha = _sha(out_authored)
+            fill_target = out_authored
+            if case.get("post_author_rotate"):
+                rot_angle = int(case["post_author_rotate"])
+                rot_pdf = work_dir / f"{cid}_rotated.pdf"
+                with pikepdf.open(out_authored) as rp:
+                    rp.pages[0].obj[pikepdf.Name("/Rotate")] = rot_angle
+                    rp.save(rot_pdf)
+                fill_target = rot_pdf
+
+            authored_by_id[cid] = fill_target
+
+            # Fill all pages of fill_target and verify input PDF remains byte-identical
+            authored_bytes = fill_target.read_bytes()
+            f_sha = _sha(fill_target)
             by_name: dict[str, dict] = {}
-            with pikepdf.open(out_authored) as tmp_p:
+            with pikepdf.open(fill_target) as tmp_p:
                 num_pages = len(tmp_p.pages)
             for p_idx in range(num_pages):
-                listing = form_fields({"path": str(out_authored), "page_index": p_idx})
+                listing = form_fields({"path": str(fill_target), "page_index": p_idx})
                 for fld in listing["fields"]:
                     key = fld.get("name", fld["label"])
                     if key not in by_name:
@@ -132,12 +136,12 @@ def run_validation(artifact_dir: Path, manifest_override: Path | None = None) ->
                 {"page_index": by_name[k]["page_index"], "field_id": by_name[k]["id"], "value": v}
                 for k, v in case["fill_values"].items()
             ]
-            bprev = form_batch_preview({"path": str(out_authored), "source_sha256": f_sha, "changes": changes})
+            bprev = form_batch_preview({"path": str(fill_target), "source_sha256": f_sha, "changes": changes})
             form_batch_apply({
-                "path": str(out_authored), "source_sha256": f_sha, "changes": changes,
+                "path": str(fill_target), "source_sha256": f_sha, "changes": changes,
                 "preview_id": bprev["preview_id"], "output_path": str(out_filled),
             })
-            _require(out_authored.read_bytes() == authored_bytes, f"{cid}: authored PDF mutated on fill")
+            _require(fill_target.read_bytes() == authored_bytes, f"{cid}: authored PDF mutated on fill")
 
             exp_contract = {
                 **case["expected"],
@@ -148,7 +152,8 @@ def run_validation(artifact_dir: Path, manifest_override: Path | None = None) ->
                                  "preserve_non_widget_annots")
                 },
             }
-            oracle_res = verify_pdf_contract(out_filled, source_path=out_authored, expected=exp_contract)
+            oracle_res = verify_pdf_contract(out_filled, source_path=fill_target, expected=exp_contract)
+            _assert_readers_passed(oracle_res, cid)
 
             if "override_check" in case:
                 ov = case["override_check"]
@@ -168,7 +173,8 @@ def run_validation(artifact_dir: Path, manifest_override: Path | None = None) ->
                     "preview_id": op["preview_id"], "output_path": str(ov_out),
                 })
                 _require(out_filled.read_bytes() == filled_bytes, f"{cid}: filled PDF mutated on override")
-                verify_pdf_contract(ov_out, source_path=out_filled, expected={"values": ov["expected_after_override"]})
+                ov_oracle = verify_pdf_contract(ov_out, source_path=out_filled, expected={"values": ov["expected_after_override"]})
+                _assert_readers_passed(ov_oracle, f"{cid}:override")
 
                 ov_bytes = ov_out.read_bytes()
                 rp2 = form_batch_preview({
@@ -181,7 +187,8 @@ def run_validation(artifact_dir: Path, manifest_override: Path | None = None) ->
                     "preview_id": rp2["preview_id"], "output_path": str(rst_out),
                 })
                 _require(ov_out.read_bytes() == ov_bytes, f"{cid}: overridden PDF mutated on reset")
-                verify_pdf_contract(rst_out, source_path=ov_out, expected={"values": ov["expected_after_reset"]})
+                rst_oracle = verify_pdf_contract(rst_out, source_path=ov_out, expected={"values": ov["expected_after_reset"]})
+                _assert_readers_passed(rst_oracle, f"{cid}:reset")
 
             for rname, rdata in oracle_res["readers"].items():
                 st = rdata["status"]
@@ -271,8 +278,10 @@ def run_validation(artifact_dir: Path, manifest_override: Path | None = None) ->
                             found = (p_idx, f["id"])
                             break
                 _require(found is not None, f"{cid}: field {case['target_field']} not found")
-                assert found is not None
+                if found is None:
+                    raise AssertionError("unreachable")
                 raised_code = None
+                raised_msg = ""
                 try:
                     if case["subtype"] in ("batch_refusal", "override_refusal"):
                         form_batch_preview({
@@ -288,8 +297,11 @@ def run_validation(artifact_dir: Path, manifest_override: Path | None = None) ->
                             "source_sha256": sha, "field_id": found[1], "value": case["value"],
                         })
                 except FormCopyRefusal as exc:
-                    raised_code = str(exc).split(":", 1)[0].strip()
-                _require(raised_code == case["expected_code"], f"{cid}: expected {case['expected_code']}, got {raised_code}")
+                    raised_msg = str(exc)
+                    raised_code = raised_msg.split(":", 1)[0].strip()
+                _require(raised_code == case["expected_code"], f"{cid}: expected {case['expected_code']}, got {raised_code} ({raised_msg})")
+                if "expected_msg" in case:
+                    _require(case["expected_msg"].lower() in raised_msg.lower(), f"{cid}: message '{raised_msg}' missing '{case['expected_msg']}'")
                 _require(target.read_bytes() == before, f"{cid}: target mutated on refusal")
             results.append({
                 "id": cid,
@@ -330,6 +342,7 @@ def run_validation(artifact_dir: Path, manifest_override: Path | None = None) ->
     except Exception as exc:
         win_status = f"FAIL: {exc}"
 
+    portability_failures = (0 if uni_status == "PASS" else 1) + (0 if win_status == "PASS" else 1)
     report = {
         "schema_version": 2,
         "total_elapsed_s": round(time.monotonic() - t_total, 2),
@@ -337,10 +350,10 @@ def run_validation(artifact_dir: Path, manifest_override: Path | None = None) ->
             "actual_edit_passed": sum(1 for r in results if r["category"] == "actual_edit" and r["status"] == "PASS"),
             "inspection_passed": sum(1 for r in results if r["category"] == "inspection" and r["status"] == "PASS"),
             "expected_refusal_passed": sum(1 for r in results if r["category"] == "expected_refusal" and r["status"] == "REFUSED_AS_EXPECTED"),
-            "failures": sum(1 for r in results if r["status"] not in ("PASS", "REFUSED_AS_EXPECTED")),
+            "failures": sum(1 for r in results if r["status"] not in ("PASS", "REFUSED_AS_EXPECTED")) + portability_failures,
         },
         "readers": reader_totals,
-        "portability": {"macos_unicode_spaces": uni_status, "windows_pure_path_check": win_status},
+        "portability": {"macos_unicode_spaces": uni_status, "windows_pure_path_syntax_only": win_status},
         "results": results,
     }
     report_path = artifact_dir / "results.json"

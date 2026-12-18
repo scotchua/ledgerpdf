@@ -273,3 +273,117 @@ def test_preflight_blocks_link_and_outline_js_and_linked_widgets_render_all_copi
         assert len(shared_f.Kids) == 3
         for kid in shared_f.Kids:
             assert b"Synced Text" in kid.AP.N.read_bytes()
+
+
+def test_preflight_blocks_link_outline_nonfield_aa_and_next_js(tmp_path):
+    from workpaper_engine.form_copy import _preflight
+
+    for mode in ("link_a", "outline_a", "nonfield_aa_direct", "nonfield_aa_shared_indirect", "next_chain"):
+        bad = tmp_path / f"js_{mode}.pdf"
+        with pikepdf.new() as p:
+            p.add_blank_page(page_size=(612, 792))
+            allow_js = p.make_indirect(Dictionary({"/S": Name("/JavaScript"), "/JS": String('AFNumber_Format(2, 0, 0, 0, "$", true);')}))
+            w = p.make_indirect(Dictionary({
+                "/Type": Name("/Annot"), "/Subtype": Name("/Widget"),
+                "/FT": Name("/Tx"), "/T": String("a"),
+                "/Rect": Array([72, 700, 172, 720]), "/F": 4, "/P": p.pages[0].obj,
+                "/AA": Dictionary({"/F": allow_js}),
+            }))
+            bad_js = p.make_indirect(Dictionary({"/S": Name("/JavaScript"), "/JS": String("app.alert(1);")}))
+            if mode == "link_a":
+                lnk = p.make_indirect(Dictionary({"/Type": Name("/Annot"), "/Subtype": Name("/Link"), "/Rect": Array([10, 10, 50, 30]), "/A": bad_js}))
+                p.pages[0].obj[Name("/Annots")] = Array([w, lnk])
+            elif mode == "outline_a":
+                p.pages[0].obj[Name("/Annots")] = Array([w])
+                outlines = p.make_indirect(Dictionary({"/Title": String("JS"), "/A": bad_js}))
+                p.Root[Name("/Outlines")] = p.make_indirect(Dictionary({"/First": outlines, "/Last": outlines}))
+            elif mode == "nonfield_aa_direct":
+                lnk = p.make_indirect(Dictionary({"/Type": Name("/Annot"), "/Subtype": Name("/Text"), "/Rect": Array([10, 10, 30, 30]),
+                                                  "/AA": Dictionary({"/E": Dictionary({"/S": Name("/JavaScript"), "/JS": String("app.alert(9);")})})}))
+                p.pages[0].obj[Name("/Annots")] = Array([w, lnk])
+            elif mode == "nonfield_aa_shared_indirect":
+                lnk = p.make_indirect(Dictionary({"/Type": Name("/Annot"), "/Subtype": Name("/Text"), "/Rect": Array([10, 10, 30, 30]),
+                                                  "/AA": Dictionary({"/E": allow_js})}))
+                p.pages[0].obj[Name("/Annots")] = Array([w, lnk])
+            else:
+                uri_next = Dictionary({"/S": Name("/URI"), "/URI": String("https://example.com"), "/Next": bad_js})
+                lnk = p.make_indirect(Dictionary({"/Type": Name("/Annot"), "/Subtype": Name("/Link"), "/Rect": Array([10, 10, 50, 30]), "/A": uri_next}))
+                p.pages[0].obj[Name("/Annots")] = Array([w, lnk])
+            p.Root[Name("/AcroForm")] = p.make_indirect(Dictionary({"/Fields": Array([w])}))
+            p.save(bad)
+        with pikepdf.open(bad) as p_open:
+            with pytest.raises(FormCopyRefusal, match="FORM_UNSAFE_DOCUMENT"):
+                _preflight(p_open)
+
+
+def test_override_and_reset_restores_aa_c_byte_identically(tmp_path):
+    import json
+    src = tmp_path / "aa_src.pdf"
+    c = Canvas(str(src), pagesize=(612, 792), invariant=1)
+    c.drawString(72, 740, "R1-1 Test")
+    c.showPage()
+    c.save()
+    auth = tmp_path / "aa_auth.pdf"
+    fields = [
+        {"kind": "text", "name": "a", "page_number": 1, "rect": [0.1, 0.1, 0.2, 0.05], "default_value": "10",
+         "format": {"kind": "currency", "decimals": 2}},
+        {"kind": "text", "name": "b", "page_number": 1, "rect": [0.4, 0.1, 0.2, 0.05], "default_value": "20",
+         "format": {"kind": "currency", "decimals": 2}},
+        {"kind": "text", "name": "tot", "read_only": True, "allow_override": False, "page_number": 1,
+         "rect": [0.1, 0.2, 0.25, 0.05], "format": {"kind": "currency", "decimals": 2},
+         "calculation": {"op": "sum", "fields": ["a", "b"], "blank_mode": "zero"}},
+    ]
+    ap = form_author_preview({"path": str(src), "expected_sha256": _sha(src), "preview_page_number": 1, "fields": fields})
+    form_author_apply({"path": str(src), "expected_sha256": _sha(src), "preview_page_number": 1,
+                       "preview_id": ap["preview_id"], "fields": fields, "output_path": str(auth)})
+    # Simulate an overridable field that arrived with an allowlisted /AA /C script
+    with pikepdf.open(auth, allow_overwriting_input=True) as p:
+        tot_f = next(f for f in p.Root.AcroForm.Fields if str(f.T) == "tot")
+        orig_c_js = str(tot_f.AA.C.JS)
+        meta = json.loads(str(p.Root.AcroForm.LedgerCalc))
+        meta["fields"]["tot"]["allow_override"] = True
+        p.Root.AcroForm[Name("/LedgerCalc")] = String(json.dumps(meta))
+        p.save(auth)
+
+    ov_pdf = tmp_path / "aa_ov.pdf"
+    rst_pdf = tmp_path / "aa_rst.pdf"
+    op = form_batch_preview({"path": str(auth), "source_sha256": _sha(auth), "changes": [], "overrides": {"tot": "999"}})
+    form_batch_apply({"path": str(auth), "source_sha256": _sha(auth), "changes": [], "overrides": {"tot": "999"},
+                      "preview_id": op["preview_id"], "output_path": str(ov_pdf)})
+    with pikepdf.open(ov_pdf) as p:
+        tot_ov = next(f for f in p.Root.AcroForm.Fields if str(f.T) == "tot")
+        assert Name("/C") not in tot_ov.get(Name("/AA"), Dictionary())
+
+    rp = form_batch_preview({"path": str(ov_pdf), "source_sha256": _sha(ov_pdf), "changes": [], "reset_overrides": ["tot"]})
+    form_batch_apply({"path": str(ov_pdf), "source_sha256": _sha(ov_pdf), "changes": [], "reset_overrides": ["tot"],
+                      "preview_id": rp["preview_id"], "output_path": str(rst_pdf)})
+    with pikepdf.open(rst_pdf) as p:
+        tot_rst = next(f for f in p.Root.AcroForm.Fields if str(f.T) == "tot")
+        assert Name("/C") in tot_rst.get(Name("/AA"), Dictionary())
+        assert str(tot_rst.AA.C.JS) == orig_c_js
+
+
+def test_refuses_byterange_with_sigflags_zero(tmp_path):
+    form_pdf = _make_calculated_tax_form(tmp_path)
+    with pikepdf.open(form_pdf, allow_overwriting_input=True) as p:
+        p.Root.AcroForm[Name("/SigFlags")] = 0
+        p.Root[Name("/SigDict")] = p.make_indirect(Dictionary(ByteRange=Array([0, 1, 2, 3])))
+        p.save(form_pdf)
+    with pytest.raises(FormCopyRefusal, match="FORM_UNSAFE_DOCUMENT"):
+        form_fields({"path": str(form_pdf), "page_index": 0})
+
+
+def test_refuses_type_sig_dictionary_without_v(tmp_path):
+    from workpaper_engine.form_author import form_author_preview
+    src = tmp_path / "nosigv.pdf"
+    c = Canvas(str(src), pagesize=(612, 792), invariant=1)
+    c.drawString(72, 740, "Sig No V")
+    c.showPage()
+    c.save()
+    with pikepdf.open(src, allow_overwriting_input=True) as p:
+        sf = p.make_indirect(Dictionary(Type=Name("/Sig"), FT=Name("/Sig"), T=String("s")))
+        p.Root[Name("/AcroForm")] = p.make_indirect(Dictionary(Fields=Array([sf])))
+        p.save(src)
+    with pytest.raises(Exception, match="FORM_UNSAFE_DOCUMENT"):
+        form_author_preview({"path": str(src), "expected_sha256": _sha(src), "preview_page_number": 1,
+                             "fields": [{"kind": "text", "name": "t", "page_number": 1, "rect": [0.1, 0.1, 0.2, 0.05]}]})

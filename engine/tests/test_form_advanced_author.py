@@ -326,3 +326,115 @@ def test_user_unit_bounds_legacy_text_bytes_and_draft_checkbox_default(tmp_path)
             "path": str(u100), "expected_sha256": _sha(u100), "preview_page_number": 1,
             "fields": [{"kind": "text", "name": "t100", "page_number": 1, "rect": [0.1, 0.1, 0.2, 0.05]}],
         })
+
+
+def test_user_unit_0_5_and_10_and_10_01_refusal(tmp_path):
+    for unit_val, should_pass in ((0.5, True), (10.0, True), (10.01, False)):
+        pdf_p = tmp_path / f"u_{unit_val}.pdf"
+        _make_worksheet(pdf_p, pages=1)
+        with pikepdf.open(pdf_p, allow_overwriting_input=True) as p:
+            p.pages[0].obj[Name("/UserUnit")] = unit_val
+            p.save(pdf_p)
+        fields = [{"kind": "text", "name": "f", "page_number": 1, "rect": [0.1, 0.1, 0.3, 0.06]}]
+        if should_pass:
+            out_p = tmp_path / f"out_{unit_val}.pdf"
+            prev = form_author_preview({"path": str(pdf_p), "expected_sha256": _sha(pdf_p), "preview_page_number": 1, "fields": fields})
+            form_author_apply({"path": str(pdf_p), "expected_sha256": _sha(pdf_p), "preview_page_number": 1,
+                               "preview_id": prev["preview_id"], "fields": fields, "output_path": str(out_p)})
+            assert form_fields({"path": str(out_p), "page_index": 0})["field_count"] == 1
+        else:
+            with pytest.raises(Exception, match="FORM_UNSUPPORTED_PAGE"):
+                form_author_preview({"path": str(pdf_p), "expected_sha256": _sha(pdf_p), "preview_page_number": 1, "fields": fields})
+
+
+def test_legacy_exact_minimum_rect_letter_and_a4(tmp_path):
+    from reportlab.pdfgen.canvas import Canvas
+
+    for label, (w, h) in (("letter", (612, 792)), ("a4", (595.276, 841.89))):
+        p = tmp_path / f"{label}.pdf"
+        c = Canvas(str(p), pagesize=(w, h), invariant=1)
+        c.drawString(72, h - 72, label)
+        c.showPage()
+        c.save()
+        exact_txt = {"kind": "text", "name": "min_t", "page_number": 1, "rect": [0.1, 0.1, 24.0 / w, 12.0 / h]}
+        exact_chk = {"kind": "checkbox", "name": "min_c", "page_number": 1, "rect": [0.3, 0.1, 8.0 / w, 8.0 / h]}
+        prev = form_author_preview({"path": str(p), "expected_sha256": _sha(p), "preview_page_number": 1, "fields": [exact_txt, exact_chk]})
+        assert len(prev["preview_id"]) == 64
+
+        under_txt = {"kind": "text", "name": "bad_t", "page_number": 1, "rect": [0.1, 0.2, 23.9 / w, 12.0 / h]}
+        with pytest.raises(Exception, match="FORM_INVALID_VALUE"):
+            form_author_preview({"path": str(p), "expected_sha256": _sha(p), "preview_page_number": 1, "fields": [under_txt]})
+
+
+def test_author_defaults_and_calc_reopen_dv_and_blank_dropdown_i(tmp_path):
+    src = tmp_path / "defs.pdf"
+    out = tmp_path / "defs_out.pdf"
+    _make_worksheet(src, pages=1)
+    fields = [
+        {"kind": "text", "name": "a", "page_number": 1, "rect": [0.1, 0.1, 0.2, 0.04],
+         "default_value": "10", "format": {"kind": "currency", "decimals": 2}},
+        {"kind": "text", "name": "b", "page_number": 1, "rect": [0.4, 0.1, 0.2, 0.04],
+         "default_value": "15", "format": {"kind": "currency", "decimals": 2}},
+        {"kind": "text", "name": "tot", "page_number": 1, "rect": [0.1, 0.2, 0.2, 0.04],
+         "read_only": True, "format": {"kind": "currency", "decimals": 2},
+         "calculation": {"op": "sum", "fields": ["a", "b"]}},
+        {"kind": "checkbox", "name": "chk", "page_number": 1, "rect": [0.4, 0.2, 0.04, 0.04], "default_value": True},
+        {"kind": "dropdown", "name": "dd_def", "page_number": 1, "rect": [0.1, 0.3, 0.2, 0.04],
+         "default_value": "B", "options": [{"value": "A", "label": "Alpha"}, {"value": "B", "label": "Beta"}]},
+        {"kind": "dropdown", "name": "dd_blank", "page_number": 1, "rect": [0.4, 0.3, 0.2, 0.04],
+         "options": [{"value": "A", "label": "Alpha"}, {"value": "B", "label": "Beta"}]},
+        {"kind": "radio", "name": "rad", "page_number": 1, "rect": [0.1, 0.4, 0.3, 0.05],
+         "default_value": "R2", "options": [
+             {"value": "R1", "label": "One", "rect": [0.1, 0.4, 0.04, 0.04]},
+             {"value": "R2", "label": "Two", "rect": [0.22, 0.4, 0.04, 0.04]},
+         ]},
+    ]
+    prev = form_author_preview({"path": str(src), "expected_sha256": _sha(src), "preview_page_number": 1, "fields": fields})
+    form_author_apply({"path": str(src), "expected_sha256": _sha(src), "preview_page_number": 1,
+                       "preview_id": prev["preview_id"], "fields": fields, "output_path": str(out)})
+    with pikepdf.open(out) as p:
+        by_t = {str(f.T): f for f in p.Root.AcroForm.Fields}
+        assert str(by_t["a"].DV) == "$10.00"
+        assert str(by_t["tot"].V) == "$25.00"
+        assert by_t["chk"].DV == Name("/Yes")
+        assert str(by_t["dd_def"].DV) == "B" and list(by_t["dd_def"].I) == [1]
+        assert list(by_t["dd_blank"].I) == []
+        assert by_t["rad"].DV == Name("/R2")
+
+
+def test_non_int_sigflags_refused_safely(tmp_path):
+    src = tmp_path / "sig_name.pdf"
+    _make_worksheet(src, pages=1)
+    with pikepdf.open(src, allow_overwriting_input=True) as p:
+        p.Root[Name("/AcroForm")] = p.make_indirect(Dictionary(Fields=pikepdf.Array([]), SigFlags=Name("/Bogus")))
+        p.save(src)
+    with pytest.raises(Exception, match="FORM_UNSAFE_DOCUMENT|FORM_UNSUPPORTED_FIELD"):
+        form_author_preview({"path": str(src), "expected_sha256": _sha(src), "preview_page_number": 1,
+                             "fields": [{"kind": "text", "name": "x", "page_number": 1, "rect": [0.1, 0.1, 0.2, 0.05]}]})
+
+
+def test_three_widget_linked_field_and_multipage_radio_reopen(tmp_path):
+    src = tmp_path / "multi.pdf"
+    out = tmp_path / "multi_out.pdf"
+    _make_worksheet(src, pages=2)
+    fields = [
+        {"kind": "text", "name": "w3", "page_number": 1, "rect": [0.1, 0.1, 0.25, 0.05],
+         "widgets": [
+             {"page_number": 1, "rect": [0.1, 0.1, 0.25, 0.05]},
+             {"page_number": 1, "rect": [0.5, 0.1, 0.25, 0.05]},
+             {"page_number": 2, "rect": [0.1, 0.1, 0.25, 0.05]},
+         ]},
+        {"kind": "radio", "name": "rad2", "page_number": 1, "rect": [0.1, 0.3, 0.3, 0.05],
+         "options": [
+             {"value": "P1", "label": "PageOne", "page_number": 1, "rect": [0.1, 0.3, 0.04, 0.04]},
+             {"value": "P2", "label": "PageTwo", "page_number": 2, "rect": [0.1, 0.3, 0.04, 0.04]},
+         ]},
+    ]
+    prev = form_author_preview({"path": str(src), "expected_sha256": _sha(src), "preview_page_number": 1, "fields": fields})
+    form_author_apply({"path": str(src), "expected_sha256": _sha(src), "preview_page_number": 1,
+                       "preview_id": prev["preview_id"], "fields": fields, "output_path": str(out)})
+    with pikepdf.open(out) as p:
+        by_t = {str(f.T): f for f in p.Root.AcroForm.Fields}
+        assert len(by_t["w3"].Kids) == 3
+        assert len(by_t["rad2"].Kids) == 2
+        assert by_t["rad2"].Kids[0].P != by_t["rad2"].Kids[1].P

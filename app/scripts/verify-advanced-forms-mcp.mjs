@@ -116,7 +116,17 @@ c.save()
       ]
     },
     { kind: 'checkbox', name: 'reviewed', description: 'Reviewed', pageNumber: 2, rect: [0.1, 0.35, 0.04, 0.04], tabIndex: 1 },
-    { kind: 'signature', name: 'signer', description: 'Signer Slot', pageNumber: 2, rect: [0.1, 0.60, 0.35, 0.06], tabIndex: 2 }
+    { kind: 'signature', name: 'signer', description: 'Signer Slot', pageNumber: 2, rect: [0.1, 0.60, 0.35, 0.06], tabIndex: 2 },
+    {
+      kind: 'text', name: 'pct_even', description: 'Percent Tie', pageNumber: 2, rect: [0.5, 0.35, 0.25, 0.05], tabIndex: 3,
+      format: { kind: 'percent', decimals: 2, rounding: 'half_even' }
+    },
+    {
+      kind: 'text', name: 'locked_sum', description: 'Locked Total', readOnly: true, allowOverride: false,
+      pageNumber: 2, rect: [0.5, 0.20, 0.28, 0.05], tabIndex: 4,
+      format: { kind: 'currency', decimals: 2, negative_style: 'parens' },
+      calculation: { op: 'sum', fields: ['rev_a', 'rev_b'] }
+    }
   ]
 
   // 1. Author preview & apply
@@ -134,17 +144,19 @@ c.save()
   }, /FORM_SOURCE_CHANGED/, 'replay with modified plan')
   assert.equal(sha(source), srcSha, 'source mutated after replay refusal')
 
-  // Unauthorized source outside approved root
+  // Unauthorized source outside approved root (AF-tests-2 & AF-tests-4 exact single code)
+  const outsideSha = sha(outside)
   await fail('form_author_preview', {
     path: outside, expectedSha256: srcSha, fields, previewPageNumber: 1
-  }, /FORM_OPERATION_REFUSED|approved/i, 'unauthorized outside path')
+  }, /^FORM_ACCESS_DENIED$/, 'unauthorized outside path')
+  assert.equal(sha(outside), outsideSha, 'outside file mutated after access refusal')
   assert.equal(sha(source), srcSha)
 
-  // Same-name source overwrite refusal
+  // Same-name source overwrite refusal (AF-tests-4 exact single code)
   await fail('form_author_apply', {
     path: source, expectedSha256: srcSha, fields, previewPageNumber: 1,
     tabOrderMode: 'explicit', previewId: aPrev.previewId, output: source
-  }, /FORM_OPERATION_REFUSED|FORM_OUTPUT_EXISTS/, 'same-name overwrite refusal')
+  }, /^FORM_OUTPUT_EXISTS$/, 'same-name overwrite refusal')
   assert.equal(sha(source), srcSha)
 
   // Valid author apply
@@ -176,7 +188,7 @@ c.save()
       await fail('form_author_apply', {
         path: source, expectedSha256: srcSha, fields, previewPageNumber: 1,
         tabOrderMode: 'explicit', previewId: aPrev.previewId, output: path.join(readonlyDir, 'denied.pdf')
-      }, /FORM_/, 'denied write folder')
+      }, /^FORM_WRITE_FAILED$/, 'denied write folder')
       assert.deepEqual(readdirSync(readonlyDir), [])
       assert.equal(sha(source), srcSha)
     } finally {
@@ -205,10 +217,13 @@ c.save()
   }, /FORM_CALC_INVALID_INPUT/, 'invalid numeric rejected')
   await fail('form_batch_preview', {
     path: authored, sourceSha256: aSha, changes: [], overrides: { rev_a: '100' }
-  }, /FORM_CALC_UNKNOWN_REF/, 'override on non-calculated field refused')
+  }, /^FORM_CALC_UNKNOWN_REF$/, 'override on non-calculated field refused')
+  await fail('form_batch_preview', {
+    path: authored, sourceSha256: aSha, changes: [], overrides: { locked_sum: '100' }
+  }, /^FORM_CALC_INVALID_SPEC$/, 'override on allowOverride:false field refused (AF-tests-5)')
   await fail('form_batch_preview', {
     path: authored, sourceSha256: aSha, changes: [], overrides: { total_rev: 'not-num' }
-  }, /FORM_CALC_INVALID_INPUT/, 'non-numeric override refused')
+  }, /^FORM_CALC_INVALID_INPUT$/, 'non-numeric override refused')
   assert.equal(sha(authored), aSha, 'authored mutated during refusals')
 
   const batchChanges = [
@@ -217,12 +232,15 @@ c.save()
     { pageNumber: 1, fieldId: byName.close_date.id, value: '2026-04-15' },
     { pageNumber: 1, fieldId: byName.status.id, value: 'MFJ' },
     { pageNumber: 1, fieldId: byName.basis.id, value: 'Accrual' },
-    { pageNumber: 2, fieldId: byName.reviewed.id, value: true }
+    { pageNumber: 2, fieldId: byName.reviewed.id, value: true },
+    { pageNumber: 2, fieldId: byName.pct_even.id, value: '1.005000000001%' }
   ]
   const calcRes = await ok('form_calc_preview', { path: authored, sourceSha256: aSha, changes: batchChanges })
-  assert.equal(calcRes.recalculated[0].after, '$1,501.00')
+  const totalRec = calcRes.recalculated.find((r) => r.name === 'total_rev')
+  assert.equal(totalRec.after, '$1,501.00')
 
   const bPrev = await ok('form_batch_preview', { path: authored, sourceSha256: aSha, changes: batchChanges })
+  assert.equal(bPrev.changes.find((c) => c.fieldId === byName.pct_even.id).after, '1.01%')
   assert.equal(typeof bPrev.preview_id, 'string')
   assert(bPrev.preview_id.length === 64)
   await ok('form_batch_apply', { path: authored, sourceSha256: aSha, changes: batchChanges, previewId: bPrev.preview_id, output: filled })
@@ -234,20 +252,22 @@ c.save()
   })
   assert.equal(typeof ovPrev.preview_id, 'string')
   assert(ovPrev.preview_id.length === 64)
-  assert.equal(ovPrev.recalculated[0].after, '$2,000.00')
-  assert.equal(ovPrev.recalculated[0].overridden, true)
+  const ovRec1 = ovPrev.recalculated.find((r) => r.name === 'total_rev')
+  assert.equal(ovRec1.after, '$2,000.00')
+  assert.equal(ovRec1.overridden, true)
 
   // Changed override with unchanged previewId must fail (AF-agent-7).
   await fail('form_batch_apply', {
     path: filled, sourceSha256: filledSha, changes: [], overrides: { total_rev: '2001' },
     previewId: ovPrev.preview_id, output: path.join(root, 'tampered-ov.pdf')
-  }, /FORM_SOURCE_CHANGED/, 'override tampered with stale previewId')
+  }, /^FORM_SOURCE_CHANGED$/, 'override tampered with stale previewId')
   assert.equal(sha(filled), filledSha)
 
   await ok('form_batch_apply', {
     path: filled, sourceSha256: filledSha, changes: [], overrides: { total_rev: '2000' },
     previewId: ovPrev.preview_id, output: overridden
   })
+  assert.equal(sha(authored), aSha, 'authored mutated during override apply')
   assert.equal(sha(filled), filledSha)
 
   const ovSha = sha(overridden)
@@ -256,12 +276,15 @@ c.save()
   })
   assert.equal(typeof rstPrev.preview_id, 'string')
   assert(rstPrev.preview_id.length === 64)
-  assert.equal(rstPrev.recalculated[0].after, '$1,501.00')
-  assert.equal(rstPrev.recalculated[0].overridden, false)
+  const rstRec1 = rstPrev.recalculated.find((r) => r.name === 'total_rev')
+  assert.equal(rstRec1.after, '$1,501.00')
+  assert.equal(rstRec1.overridden, false)
   await ok('form_batch_apply', {
     path: overridden, sourceSha256: ovSha, changes: [], resetOverrides: ['total_rev'],
     previewId: rstPrev.preview_id, output: resetOut
   })
+  assert.equal(sha(authored), aSha, 'authored mutated during reset apply')
+  assert.equal(sha(filled), filledSha, 'filled mutated during reset apply')
   assert.equal(sha(overridden), ovSha)
 
   // Verify final reopened PDF independently with python oracle
@@ -271,7 +294,7 @@ sys.path.insert(0, str(pathlib.Path(sys.argv[1])))
 from tools.forms_validation.oracle import verify_pdf_contract
 res = verify_pdf_contract(pathlib.Path(sys.argv[2]), source_path=pathlib.Path(sys.argv[3]), expected={
     'values': {'rev_a': '$1,200.50', 'rev_b': '$300.50', 'total_rev': '$1,501.00', 'close_date': '04/15/2026',
-               'status': 'MFJ', 'basis': 'Accrual', 'reviewed': True},
+               'status': 'MFJ', 'basis': 'Accrual', 'reviewed': True, 'pct_even': '1.01%', 'locked_sum': '$1,501.00'},
     'unsigned_signatures': ['signer'],
 })
 assert res['readers']['pypdf']['status'] == 'PASS'
