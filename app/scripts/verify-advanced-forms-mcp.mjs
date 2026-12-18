@@ -248,6 +248,54 @@ c.save()
   }, /^FORM_CALC_INVALID_INPUT$/, 'non-numeric override refused')
   assert.equal(sha(authored), aSha, 'authored mutated during refusals')
 
+  // R3-CALC-1: the engine's opt-in calculated-field manifest lists every calculated field once, on its physical page
+  const probe = spawnSync(PY, ['-c', `
+import json, sys
+from workpaper_engine.form_copy import form_fields
+listed = form_fields({"path": sys.argv[1], "page_index": 0, "include_calculated_manifest": True})
+plain = form_fields({"path": sys.argv[1], "page_index": 0})
+print(json.dumps({"manifest": sorted([e["page_index"], e["field"]["name"], e["field"]["id"]] for e in listed["calculated_fields"]),
+                  "plain_has_manifest": "calculated_fields" in plain}))
+`, authored], { cwd: ENGINE, encoding: 'utf8' })
+  assert.equal(probe.status, 0, probe.stderr)
+  const probed = JSON.parse(probe.stdout)
+  assert.equal(probed.plain_has_manifest, false, 'calculated-field manifest must stay opt-in')
+  assert.deepEqual(probed.manifest, [[1, 'locked_sum', byName.locked_sum.id], [1, 'total_rev', byName.total_rev.id]],
+    'manifest must list every calculated field on its own page')
+
+  // FG3-1: single fill is checked against listed metadata, so a formatted numeric value is accepted once normalized
+  const single = await ok('form_fill_preview', {
+    path: authored, pageNumber: 1, fieldId: byName.rev_a.id, sourceSha256: aSha, value: '1200.5'
+  })
+  assert.equal(single.after, '$1,200.50', 'single fill returns the listed currency format')
+  assert.deepEqual((single.recalculated ?? []).map((r) => r.name).sort(), ['locked_sum', 'total_rev'],
+    'single fill returns every calculated field, including cross-page totals')
+  const singleOut = path.join(root, 'workpaper-single.pdf')
+  await ok('form_fill_apply', {
+    path: authored, pageNumber: 1, fieldId: byName.rev_a.id, sourceSha256: aSha, value: '1200.5',
+    previewId: single.preview_id, output: singleOut
+  })
+  assert(existsSync(singleOut), 'single fill apply output missing')
+  assert.equal(sha(authored), aSha, 'authored mutated during single fill apply')
+  await fail('form_fill_preview', {
+    path: authored, pageNumber: 1, fieldId: byName.status.id, sourceSha256: aSha, value: 'X'
+  }, /^FORM_INVALID_VALUE$/, 'single fill unlisted choice value refused')
+  await fail('form_fill_preview', {
+    path: authored, pageNumber: 1, fieldId: byName.status.id, sourceSha256: aSha, value: 'Married Joint'
+  }, /^FORM_INVALID_VALUE$/, 'single fill choice label is not an export value')
+
+  // FG3-2: a field id is bound to the physical page it was listed on
+  await fail('form_fill_preview', {
+    path: authored, pageNumber: 2, fieldId: byName.rev_a.id, sourceSha256: aSha, value: '1200.5'
+  }, /^FORM_UNSUPPORTED_FIELD$/, 'single fill on a page where the field id is not listed')
+  await fail('form_batch_preview', {
+    path: authored, sourceSha256: aSha, changes: [{ pageNumber: 2, fieldId: byName.rev_a.id, value: '1' }]
+  }, /^FORM_UNSUPPORTED_FIELD$/, 'batch change on a page where the field id is not listed')
+  await fail('form_calc_preview', {
+    path: authored, sourceSha256: aSha, changes: [{ pageNumber: 2, fieldId: byName.rev_a.id, value: '1' }]
+  }, /^FORM_UNSUPPORTED_FIELD$/, 'calc preview change on a page where the field id is not listed')
+  assert.equal(sha(authored), aSha, 'authored mutated during page-binding refusals')
+
   const batchChanges = [
     { pageNumber: 1, fieldId: byName.rev_a.id, value: '1200.50' },
     { pageNumber: 1, fieldId: byName.rev_b.id, value: '300.50' },
@@ -260,6 +308,8 @@ c.save()
   const calcRes = await ok('form_calc_preview', { path: authored, sourceSha256: aSha, changes: batchChanges })
   const totalRec = calcRes.recalculated.find((r) => r.name === 'total_rev')
   assert.equal(totalRec.after, '$1,501.00')
+  assert.deepEqual(calcRes.recalculated.map((r) => r.name).sort(), ['locked_sum', 'total_rev'],
+    'calc preview returns every calculated field')
 
   const bPrev = await ok('form_batch_preview', { path: authored, sourceSha256: aSha, changes: batchChanges })
   assert.equal(bPrev.changes.find((c) => c.fieldId === byName.pct_even.id).after, '1.01%')

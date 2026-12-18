@@ -343,7 +343,8 @@ print(json.dumps(out))
     bundle: true, platform: 'node', format: 'cjs', outfile: mcpCopyBundle, logLevel: 'silent'
   })
   const { formBatchMatchesRequest, verifyOverrideReplies, formBatchPreviewSchema, formBatchApplySchema,
-    formFillMatchesMeta, formPreviewSchema } = require(mcpCopyBundle)
+    formFillMatchesMeta, formPreviewSchema, formPageFieldKey, formCalcMatchesRequest, parseFormCalcManifest,
+    parseFormCalcReply } = require(mcpCopyBundle)
 
   const codeRect = [0.1, 0.1, 0.2, 0.04]
   const amtRect = [0.1, 0.2, 0.2, 0.04]
@@ -361,9 +362,13 @@ print(json.dumps(out))
   const sumMeta = { id: 'sum-id', label: 'Total', name: 'total', kind: 'text', value: '$10.00', rect: sumRect,
     read_only: true, allow_override: true, format: currency, calculation: { op: 'sum', fields: ['amount'] } }
   const lockedMeta = { ...sumMeta, id: 'locked-id', name: 'locked', allow_override: false }
-  const metaById = new Map([codeMeta, amtMeta, dateMeta, isoDateMeta, choiceMeta, sumMeta, lockedMeta].map(m => [m.id, m]))
+  // Listed metadata is bound to a 1-based physical page + field id (FG3-2). codeMeta is also listed on page 2.
+  const byPage = (entries) => new Map(entries.map(([pageNumber, m]) => [formPageFieldKey(pageNumber, m.id), m]))
+  const metaByPageField = byPage([...[codeMeta, amtMeta, dateMeta, isoDateMeta, choiceMeta, sumMeta, lockedMeta]
+    .map(m => [1, m]), [2, codeMeta]])
   const metaByName = new Map([amtMeta, dateMeta, isoDateMeta, choiceMeta, sumMeta, lockedMeta].map(m => [m.name, m]))
-  const guard = { metaById, metaByName }
+  // Expected calculated set (R3-CALC-1) is mandatory; these direct-change cases return no calculated rows.
+  const guard = { metaByPageField, metaByName, pagesByName: new Map(), expectedCalculated: new Set() }
   const row = (meta, after, extra = {}) => ({ page_index: 0, field_id: meta.id, label: meta.label, kind: meta.kind,
     rect: [...meta.rect], before: meta.value, after,
     ...(meta.format ? { format: { ...meta.format } } : {}),
@@ -383,9 +388,14 @@ print(json.dumps(out))
   assert.equal(formBatchMatchesRequest(reply([row(codeMeta, '123')]), codeReq, guard), false, 'leading zero dropped')
   assert.equal(formBatchMatchesRequest(reply([row(codeMeta, '0123', { date_format: 'MM/DD/YYYY' })]), codeReq, guard), false,
     'reply-injected date_format on plain text refused')
-  // Without independent metadata, the reply's own format is still never trusted
+  // Without independent metadata, the reply's own format is still never trusted, and the guard fails closed
   assert.equal(formBatchMatchesRequest(reply([row(codeMeta, '123', { format: { kind: 'number', decimals: 0 } })]), codeReq), false)
-  assert.equal(formBatchMatchesRequest(reply([row(codeMeta, '0123')]), codeReq), true)
+  assert.equal(formBatchMatchesRequest(reply([row(codeMeta, '0123')]), codeReq), false,
+    'exact echo refused without an independent listing and expected calculated set')
+  assert.equal(formBatchMatchesRequest(reply([row(codeMeta, '0123')]), codeReq, { ...guard, expectedCalculated: undefined }), false,
+    'exact echo refused without an expected calculated set')
+  assert.equal(formBatchMatchesRequest(reply([row(codeMeta, '0123')]), codeReq, { ...guard, metaByPageField: undefined }), false,
+    'exact echo refused without page-bound listed metadata')
   // Same guard across batch apply replies
   const applyOf = (rows) => formBatchApplySchema.parse({ source_sha256: sha, page_count: 2, preview_id: 'prev-1',
     changes: rows, output_path: '/tmp/stage.pdf', output_sha256: sha })
@@ -466,11 +476,14 @@ print(json.dumps(out))
   assert.equal(verifyOverrideReplies([rstRow({ field_id: 'code-id' })], undefined, ['total'], metaByName), false, 'reset row id swap')
   assert.equal(verifyOverrideReplies([{ ...rstRow(), name: 'ghost' }], undefined, ['ghost'], metaByName), false, 'unknown reset')
   // Override-only batch through formBatchMatchesRequest
-  assert.equal(formBatchMatchesRequest(reply([], { recalculated: ovOk }), [], { ...guard, overrides: { total: '5' } }), true)
-  assert.equal(formBatchMatchesRequest(reply([], { recalculated: ovOk }), [], { ...guard, overrides: { total: '5', ghost: '1' } }), false,
+  const totalOnly = { ...guard, pagesByName: new Map([['total', new Set([0])]]), expectedCalculated: new Set(['total']) }
+  assert.equal(formBatchMatchesRequest(reply([], { recalculated: ovOk }), [], { ...totalOnly, overrides: { total: '5' } }), true)
+  assert.equal(formBatchMatchesRequest(reply([], { recalculated: ovOk }), [], { ...totalOnly, overrides: { total: '5', ghost: '1' } }), false,
     'unknown override in batch refused')
-  assert.equal(formBatchMatchesRequest(reply([], { recalculated: [rstRow({ after: '$5.00' })] }), [], { ...guard, resetOverrides: ['total'] }), false,
+  assert.equal(formBatchMatchesRequest(reply([], { recalculated: [rstRow({ after: '$5.00' })] }), [], { ...totalOnly, resetOverrides: ['total'] }), false,
     'wrong reset result in batch refused')
+  assert.equal(formBatchMatchesRequest(reply([], { recalculated: ovOk }), [], { ...guard, overrides: { total: '5' } }), false,
+    'calculated row outside the expected calculated set refused')
 
   // FM3-1: every returned recalculated row is validated, even with no override or reset request
   const savedMeta = { ...sumMeta, id: 'saved-id', name: 'saved', value: '$7.00', rect: [0.5, 0.25, 0.2, 0.04], overridden: true }
@@ -536,26 +549,29 @@ print(json.dumps(out))
     new Map([['total', new Set([0])]])), false, 'row whose page metadata was never gathered refused')
   assert.equal(verifyOverrideReplies(crossPage, { total: '5' }, undefined, metaByName, pagesByName), false,
     'row whose field metadata was never gathered refused')
-  const crossGuard = { metaById, metaByName: fullByName, pagesByName }
+  // Each case names the exact calculated set the original document listing would expect.
+  const crossGuard = (names) => ({ metaByPageField, metaByName: fullByName, pagesByName, expectedCalculated: new Set(names) })
   assert.equal(formBatchMatchesRequest(reply([row(amtMeta, '$1,200.50')], { recalculated: [calcRow(sumMeta, '$1,200.50'),
-    calcRow(grandMeta, '$1,200.50', { page_index: 1 })] }), amtReq, crossGuard), true, 'cross-page batch recalculation accepted')
+    calcRow(grandMeta, '$1,200.50', { page_index: 1 })] }), amtReq, crossGuard(['total', 'grand'])), true,
+    'cross-page batch recalculation accepted')
   assert.equal(formBatchMatchesRequest(reply([row(amtMeta, '$1,200.50')], { recalculated: [calcRow(sumMeta, '$1,200.50'),
-    ovRow(savedMeta, '$7.00', { calculated_value: '$1,200.50' })] }), amtReq, crossGuard), true,
+    ovRow(savedMeta, '$7.00', { calculated_value: '$1,200.50' })] }), amtReq, crossGuard(['total', 'saved'])), true,
     'batch preserving an existing override accepted')
-  assert.equal(formBatchMatchesRequest(reply([row(amtMeta, '$1,200.50')], { recalculated: [ovRow(sumMeta, '$5.00')] }), amtReq, crossGuard), false,
-    'batch with no override ops refuses an unrequested override row')
-  assert.equal(formBatchMatchesRequest(applyOf([row(amtMeta, '$1,200.50')]), amtReq, crossGuard), true)
+  assert.equal(formBatchMatchesRequest(reply([row(amtMeta, '$1,200.50')], { recalculated: [ovRow(sumMeta, '$5.00')] }), amtReq,
+    crossGuard(['total'])), false, 'batch with no override ops refuses an unrequested override row')
+  assert.equal(formBatchMatchesRequest(applyOf([row(amtMeta, '$1,200.50')]), amtReq, crossGuard([])), true)
   assert.equal(formBatchMatchesRequest(formBatchApplySchema.parse({ source_sha256: sha, page_count: 2, preview_id: 'prev-1',
     changes: [row(amtMeta, '$1,200.50')], recalculated: [ovRow(lockedMeta, '$5.00')], output_path: '/tmp/stage.pdf', output_sha256: sha }),
-  amtReq, crossGuard), false, 'batch apply with an unexpected locked override refused')
+  amtReq, crossGuard(['locked'])), false, 'batch apply with an unexpected locked override refused')
   assert.equal(formBatchMatchesRequest(formBatchApplySchema.parse({ source_sha256: sha, page_count: 2, preview_id: 'prev-1',
     changes: [row(amtMeta, '$1,200.50')], recalculated: [calcRow(lockedMeta, '$5.00')], output_path: '/tmp/stage.pdf', output_sha256: sha }),
-  amtReq, crossGuard), true, 'control: the same locked row unflagged is accepted, so the refusal above is the lock')
+  amtReq, crossGuard(['locked'])), true, 'control: the same locked row unflagged is accepted, so the refusal above is the lock')
 
   // FM3-2: direct changes targeting read_only or calculated fields are refused
   const roMeta = { id: 'ro-id', label: 'Ref', name: 'ref', kind: 'text', value: '', rect: [0.1, 0.5, 0.2, 0.04], read_only: true }
   const calcEditableMeta = { ...grandMeta, id: 'calc-edit-id', name: 'calc_edit', read_only: undefined }
-  const directGuard = { metaById: new Map([...metaById, ...[roMeta, calcEditableMeta].map(m => [m.id, m])]), metaByName: fullByName }
+  const directGuard = { metaByPageField: new Map([...metaByPageField, ...byPage([roMeta, calcEditableMeta].map(m => [1, m]))]),
+    metaByName: fullByName, pagesByName: new Map(), expectedCalculated: new Set() }
   assert.equal(formBatchMatchesRequest(reply([row(lockedMeta, '$5.00')]), [req(lockedMeta, '5')], directGuard), false,
     'direct change to a locked calculated field refused')
   assert.equal(formBatchMatchesRequest(reply([row(sumMeta, '$5.00')]), [req(sumMeta, '5')], directGuard), false,
@@ -568,19 +584,178 @@ print(json.dumps(out))
     'direct change to a locked field refused on apply')
   assert.equal(formBatchMatchesRequest(reply([row(amtMeta, '$1,200.50')]), amtReq, directGuard), true, 'editable control still accepted')
 
-  // Single-field fill guard
+  // Single-field fill guard: (reply, request, page-bound listed meta, calculated guard)
   const fillReply = (meta, after, extra = {}) => formPreviewSchema.parse({ source_sha256: sha, page_count: 2, page_index: 0,
     field_id: meta.id, before: meta.value, after, rect: [...meta.rect], preview_id: 'p1', ...extra })
-  assert.equal(formFillMatchesMeta(fillReply(amtMeta, '1200.5', { recalculated: [calcRow(sumMeta, '$1,200.50')] }), amtMeta, fullByName,
-    pagesByName), true, 'single fill with listed recalculation accepted')
-  assert.equal(formFillMatchesMeta(fillReply(amtMeta, '1200.5', { recalculated: [ovRow(sumMeta, '$5.00')] }), amtMeta, fullByName,
-    pagesByName), false, 'single fill with an unrequested override row refused')
-  assert.equal(formFillMatchesMeta(fillReply(roMeta, 'X'), roMeta, fullByName), false, 'single fill on a read-only field refused')
-  assert.equal(formFillMatchesMeta(fillReply(lockedMeta, '5'), lockedMeta, fullByName), false, 'single fill on a locked calculated field refused')
-  assert.equal(formFillMatchesMeta(fillReply(amtMeta, '1200.5', { before: 'old' }), amtMeta, fullByName), false, 'single fill before mismatch')
-  assert.equal(formFillMatchesMeta(fillReply(amtMeta, '1200.5'), undefined, fullByName), false, 'single fill on unlisted field refused')
+  const fillReq = (meta, value, pageNumber = 1) => ({ pageNumber, fieldId: meta.id, value })
+  const noCalc = { metaByName: fullByName, pagesByName, expectedCalculated: new Set() }
+  const totalCalc = { metaByName: fullByName, pagesByName, expectedCalculated: new Set(['total']) }
+  assert.equal(formFillMatchesMeta(fillReply(amtMeta, '$1,200.50', { recalculated: [calcRow(sumMeta, '$1,200.50')] }),
+    fillReq(amtMeta, '1200.5'), amtMeta, totalCalc), true, 'single fill with listed recalculation accepted')
+  assert.equal(formFillMatchesMeta(fillReply(amtMeta, '$1,200.50', { recalculated: [ovRow(sumMeta, '$5.00')] }),
+    fillReq(amtMeta, '1200.5'), amtMeta, totalCalc), false, 'single fill with an unrequested override row refused')
+  assert.equal(formFillMatchesMeta(fillReply(roMeta, 'X'), fillReq(roMeta, 'X'), roMeta, noCalc), false, 'single fill on a read-only field refused')
+  assert.equal(formFillMatchesMeta(fillReply(lockedMeta, '5'), fillReq(lockedMeta, '5'), lockedMeta, noCalc), false,
+    'single fill on a locked calculated field refused')
+  assert.equal(formFillMatchesMeta(fillReply(amtMeta, '$1,200.50', { before: 'old' }), fillReq(amtMeta, '1200.5'), amtMeta, noCalc), false,
+    'single fill before mismatch')
+  assert.equal(formFillMatchesMeta(fillReply(amtMeta, '$1,200.50'), fillReq(amtMeta, '1200.5'), undefined, noCalc), false,
+    'single fill on unlisted field refused')
 
-  console.log('PASS verify-forms-contracts: BigInt/calendar valuesMatchFormRequest, percent live Python parity, calcPreview/override guards, AF-agent-4 substitutions, AF-agent-1/8 MCP batch guards, FM3-1 full recalculated-row validation & FM3-2 protected direct-change refusals & error mappings OK')
+  // FG3-1 / R3-AGENT8-2: single fill pinned to original metadata (exact rect, choice membership, normalization)
+  assert.equal(formFillMatchesMeta(fillReply(codeMeta, '0123'), fillReq(codeMeta, '0123'), codeMeta, noCalc), true,
+    'control: plain text exact echo accepted')
+  assert.equal(formFillMatchesMeta(fillReply(codeMeta, '123'), fillReq(codeMeta, '0123'), codeMeta, noCalc), false,
+    'single fill plain text leading zero dropped')
+  assert.equal(formFillMatchesMeta(fillReply(codeMeta, '0123', { rect: [...amtRect] }), fillReq(codeMeta, '0123'), codeMeta, noCalc), false,
+    'single fill rect swap')
+  assert.equal(formFillMatchesMeta(fillReply(codeMeta, '0123', { rect: [0.1000001, 0.1, 0.2, 0.04] }), fillReq(codeMeta, '0123'),
+    codeMeta, noCalc), false, 'single fill rect is exact, not approximate')
+  assert.equal(formFillMatchesMeta(fillReply(codeMeta, '0123', { page_index: 1 }), fillReq(codeMeta, '0123'), codeMeta, noCalc), false,
+    'single fill page swap')
+  assert.equal(formFillMatchesMeta(fillReply(codeMeta, '0123'), { ...fillReq(codeMeta, '0123'), fieldId: 'amt-id' }, codeMeta, noCalc), false,
+    'single fill request id differs from listed id')
+  assert.equal(formFillMatchesMeta(fillReply(codeMeta, '0123'), fillReq(codeMeta, '0123'), codeMeta, undefined), false,
+    'single fill refused without an expected calculated set')
+  assert.equal(formFillMatchesMeta(fillReply(amtMeta, '$1,200.50'), fillReq(amtMeta, '1200.5'), amtMeta, noCalc), true,
+    'single fill formatted numeric normalized under listed format accepted')
+  assert.equal(formFillMatchesMeta(fillReply(amtMeta, '1200.5'), fillReq(amtMeta, '1200.5'), amtMeta, noCalc), false,
+    'single fill raw echo under a listed currency format refused')
+  assert.equal(formFillMatchesMeta(fillReply(amtMeta, '$1,200.5'), fillReq(amtMeta, '1200.5'), amtMeta, noCalc), false,
+    'single fill non-canonical currency refused')
+  assert.equal(formFillMatchesMeta(fillReply(amtMeta, '$1,201.00'), fillReq(amtMeta, '1200.5'), amtMeta, noCalc), false,
+    'single fill wrong numeric value refused')
+  const amtSet = { ...amtMeta, value: '$5.00' }
+  assert.equal(formFillMatchesMeta(fillReply(amtSet, ''), fillReq(amtSet, ''), amtSet, noCalc), true, 'single fill clears a formatted field')
+  assert.equal(formFillMatchesMeta(fillReply(amtSet, '$0.00'), fillReq(amtSet, ''), amtSet, noCalc), false,
+    'single fill clear may not become a value')
+  assert.equal(formFillMatchesMeta(fillReply(choiceMeta, 'MFJ'), fillReq(choiceMeta, 'MFJ'), choiceMeta, noCalc), true,
+    'control: listed choice export value accepted')
+  assert.equal(formFillMatchesMeta(fillReply(choiceMeta, 'X'), fillReq(choiceMeta, 'X'), choiceMeta, noCalc), false,
+    'single fill unlisted choice value refused')
+  assert.equal(formFillMatchesMeta(fillReply(choiceMeta, 'Married Joint'), fillReq(choiceMeta, 'Married Joint'), choiceMeta, noCalc), false,
+    'single fill choice label is not an export value')
+  assert.equal(formFillMatchesMeta(fillReply(choiceMeta, 'Married Joint'), fillReq(choiceMeta, 'MFJ'), choiceMeta, noCalc), false,
+    'single fill choice label returned for value refused')
+  assert.equal(formFillMatchesMeta(fillReply(dateMeta, '04/15/2026'), fillReq(dateMeta, '2026-04-15'), dateMeta, noCalc), true,
+    'single fill date normalized under listed date_format accepted')
+  assert.equal(formFillMatchesMeta(fillReply(dateMeta, '2026-04-15'), fillReq(dateMeta, '2026-04-15'), dateMeta, noCalc), false,
+    'single fill date not normalized under listed date_format refused')
+  const cbMeta = { id: 'cb-id', label: 'Reviewed', name: 'reviewed', kind: 'checkbox', value: false, rect: [0.8, 0.8, 0.04, 0.04] }
+  assert.equal(formFillMatchesMeta(fillReply(cbMeta, true), fillReq(cbMeta, true), cbMeta, noCalc), true, 'control: checkbox accepted')
+  assert.equal(formFillMatchesMeta(fillReply(cbMeta, 'true'), fillReq(cbMeta, 'true'), cbMeta, noCalc), false,
+    'single fill checkbox with a string value refused')
+
+  // FG3-2: direct-change metadata binds by physical page + field id; same id on adjacent pages never collapses
+  const linkedP1 = { id: 'linked-id', label: 'Entity', name: 'entity', kind: 'text', value: '', rect: [0.1, 0.7, 0.3, 0.04] }
+  const linkedP2 = { ...linkedP1, rect: [0.1, 0.1, 0.3, 0.04] }
+  const linkedListing = byPage([[1, linkedP1], [2, linkedP2], [1, amtMeta]])
+  const linkedGuard = { metaByPageField: linkedListing, ...noCalc }
+  const linkedReq = (pageNumber) => [{ pageNumber, fieldId: 'linked-id', value: 'Acme' }]
+  assert.equal(formBatchMatchesRequest(reply([row(linkedP2, 'Acme', { page_index: 1 })]), linkedReq(2), linkedGuard), true,
+    'linked widget on page 2 matched to its page 2 listing')
+  assert.equal(formBatchMatchesRequest(reply([row(linkedP1, 'Acme', { page_index: 1 })]), linkedReq(2), linkedGuard), false,
+    'page 2 change carrying the page 1 widget rect refused (no collapse into the first page)')
+  assert.equal(formBatchMatchesRequest(reply([row(linkedP1, 'Acme')]), linkedReq(1), linkedGuard), true,
+    'linked widget on page 1 matched to its page 1 listing')
+  assert.equal(formBatchMatchesRequest(reply([row(linkedP2, 'Acme')]), linkedReq(1), linkedGuard), false,
+    'page 1 change carrying the page 2 widget rect refused')
+  assert.equal(formBatchMatchesRequest(reply([row(amtMeta, '$1,200.50', { page_index: 1 })]), [req(amtMeta, '1200.5', 2)], linkedGuard), false,
+    'wrong page: field listed only on page 1 refused on page 2')
+  assert.equal(formBatchMatchesRequest(reply([row(linkedP2, 'Acme', { page_index: 1 }), row(amtMeta, '$1,200.50', { page_index: 1 })]),
+    [...linkedReq(2), req(amtMeta, '1200.5', 2)], linkedGuard), false, 'missing page + id pair is never skipped')
+  assert.equal(formFillMatchesMeta(fillReply(linkedP2, 'Acme', { page_index: 1 }), fillReq(linkedP2, 'Acme', 2),
+    linkedListing.get(formPageFieldKey(2, 'linked-id')), noCalc), true, 'single fill on the page 2 linked widget accepted')
+  assert.equal(formFillMatchesMeta(fillReply(linkedP1, 'Acme', { page_index: 1 }), fillReq(linkedP1, 'Acme', 2),
+    linkedListing.get(formPageFieldKey(2, 'linked-id')), noCalc), false, 'single fill page 2 with the page 1 rect refused')
+  assert.equal(formFillMatchesMeta(fillReply(amtMeta, '$1,200.50', { page_index: 1 }), fillReq(amtMeta, '1200.5', 2),
+    linkedListing.get(formPageFieldKey(2, 'amt-id')), noCalc), false, 'single fill on a page where the id was not listed refused')
+
+  // R3-CALC-1: the exact expected calculated set is required; omitted rows or arrays are refused
+  const sameAndCross = [calcRow(sumMeta, '$1,200.50'), calcRow(grandMeta, '$1,200.50', { page_index: 1 })]
+  const bothCalc = { metaByName: fullByName, pagesByName, expectedCalculated: new Set(['total', 'grand']) }
+  const expectBoth = bothCalc.expectedCalculated
+  assert.equal(verifyOverrideReplies(sameAndCross, undefined, undefined, fullByName, pagesByName, expectBoth), true,
+    'control: complete same-page and cross-page calculated set accepted')
+  assert.equal(verifyOverrideReplies([sameAndCross[1]], undefined, undefined, fullByName, pagesByName, expectBoth), false,
+    'omitted same-page total refused')
+  assert.equal(verifyOverrideReplies([sameAndCross[0]], undefined, undefined, fullByName, pagesByName, expectBoth), false,
+    'omitted downstream cross-page total refused')
+  assert.equal(verifyOverrideReplies(undefined, undefined, undefined, fullByName, pagesByName, expectBoth), false,
+    'entire recalculated array missing refused')
+  assert.equal(verifyOverrideReplies([], undefined, undefined, fullByName, pagesByName, expectBoth), false, 'empty recalculated array refused')
+  assert.equal(verifyOverrideReplies([...sameAndCross, ovRow(savedMeta, '$7.00', { calculated_value: '$12.00' })],
+    undefined, undefined, fullByName, pagesByName, expectBoth), false, 'row outside the expected calculated set refused')
+  assert.equal(verifyOverrideReplies(undefined, undefined, undefined, fullByName, pagesByName, new Set()), true,
+    'control: document with no calculated fields and no rows accepted')
+  assert.equal(verifyOverrideReplies(sameAndCross, undefined, undefined, fullByName, undefined, expectBoth), false,
+    'expected set without page metadata refused')
+  assert.equal(verifyOverrideReplies(sameAndCross, undefined, undefined, undefined, pagesByName, expectBoth), false,
+    'expected set without stored field metadata refused')
+  // Single fill path
+  assert.equal(formFillMatchesMeta(fillReply(amtMeta, '$1,200.50', { recalculated: sameAndCross }), fillReq(amtMeta, '1200.5'),
+    amtMeta, bothCalc), true, 'control: single fill with the complete calculated set accepted')
+  assert.equal(formFillMatchesMeta(fillReply(amtMeta, '$1,200.50', { recalculated: [sameAndCross[1]] }), fillReq(amtMeta, '1200.5'),
+    amtMeta, bothCalc), false, 'single fill omitting the same-page total refused')
+  assert.equal(formFillMatchesMeta(fillReply(amtMeta, '$1,200.50', { recalculated: [sameAndCross[0]] }), fillReq(amtMeta, '1200.5'),
+    amtMeta, bothCalc), false, 'single fill omitting the downstream cross-page total refused')
+  assert.equal(formFillMatchesMeta(fillReply(amtMeta, '$1,200.50'), fillReq(amtMeta, '1200.5'), amtMeta, bothCalc), false,
+    'single fill with the recalculated array missing refused')
+  // Batch preview and apply paths
+  const batchCalc = { metaByPageField, ...bothCalc }
+  assert.equal(formBatchMatchesRequest(reply([row(amtMeta, '$1,200.50')], { recalculated: sameAndCross }), amtReq, batchCalc), true,
+    'control: batch with the complete calculated set accepted')
+  assert.equal(formBatchMatchesRequest(reply([row(amtMeta, '$1,200.50')], { recalculated: [sameAndCross[1]] }), amtReq, batchCalc), false,
+    'batch omitting the same-page total refused')
+  assert.equal(formBatchMatchesRequest(reply([row(amtMeta, '$1,200.50')], { recalculated: [sameAndCross[0]] }), amtReq, batchCalc), false,
+    'batch omitting the downstream cross-page total refused')
+  assert.equal(formBatchMatchesRequest(reply([row(amtMeta, '$1,200.50')]), amtReq, batchCalc), false,
+    'batch with the recalculated array missing refused')
+  assert.equal(formBatchMatchesRequest(applyOf([row(amtMeta, '$1,200.50')]), amtReq, batchCalc), false,
+    'batch apply with the recalculated array missing refused')
+  // Calculation preview path
+  const calcReply = (rows, order = rows.map(r => r.name)) => parseFormCalcReply({ source_sha256: sha, page_count: 2, order, recalculated: rows })
+  assert.equal(formCalcMatchesRequest(calcReply(sameAndCross), undefined, undefined, bothCalc), true,
+    'control: calc preview with the complete calculated set accepted')
+  assert.equal(formCalcMatchesRequest(calcReply([sameAndCross[1]]), undefined, undefined, bothCalc), false,
+    'calc preview omitting the same-page total refused')
+  assert.equal(formCalcMatchesRequest(calcReply([sameAndCross[0]]), undefined, undefined, bothCalc), false,
+    'calc preview omitting the downstream cross-page total refused')
+  assert.equal(formCalcMatchesRequest(calcReply([]), undefined, undefined, bothCalc), false, 'calc preview with no rows refused')
+  assert.equal(formCalcMatchesRequest(calcReply(sameAndCross, ['grand', 'total']), undefined, undefined, bothCalc), false,
+    'calc preview rows out of reported order refused')
+  assert.equal(formCalcMatchesRequest(calcReply(sameAndCross, ['total']), undefined, undefined, bothCalc), false,
+    'calc preview order omitting a row refused')
+  assert.equal(formCalcMatchesRequest(calcReply(sameAndCross), undefined, undefined, undefined), false,
+    'calc preview refused without an expected calculated set')
+  assert.equal(formCalcMatchesRequest(calcReply([ovRow(sumMeta, '$5.00'), calcRow(grandMeta, '$5.00', { page_index: 1 })]),
+    { total: '5' }, undefined, bothCalc), true, 'control: calc preview override with the downstream total accepted')
+  assert.equal(formCalcMatchesRequest(calcReply([ovRow(sumMeta, '$5.00')]), { total: '5' }, undefined, bothCalc), false,
+    'calc preview override omitting the downstream cross-page total refused')
+
+  // Opt-in original calculated-field manifest from one form_fields listing
+  const manifestOf = (entries, extra = {}) => ({ source_sha256: sha, page_count: 2, page_index: 0, field_count: 0, fields: [],
+    ...(entries === undefined ? {} : { calculated_fields: entries }), ...extra })
+  const manifest = parseFormCalcManifest(manifestOf([{ page_index: 0, field: sumMeta }, { page_index: 1, field: grandMeta }]), sha, 2)
+  assert.deepEqual([...manifest.expectedCalculated].sort(), ['grand', 'total'])
+  assert.deepEqual([...manifest.pagesByName.get('grand')], [1])
+  assert.equal(manifest.metaByName.get('total').value, '$10.00')
+  assert.equal(formCalcMatchesRequest(calcReply(sameAndCross), undefined, undefined, manifest), true,
+    'control: parsed manifest drives the calculated-set check')
+  assert.equal(parseFormCalcManifest(manifestOf([]), sha, 2).expectedCalculated.size, 0, 'empty manifest parsed')
+  assert.throws(() => parseFormCalcManifest(manifestOf(undefined), sha, 2), 'listing without a manifest (unsupported engine) refused')
+  assert.throws(() => parseFormCalcManifest(manifestOf([{ page_index: 0, field: sumMeta }, { page_index: 0, field: { ...sumMeta, id: 'x-id' } }]),
+    sha, 2), 'duplicate manifest name refused')
+  assert.throws(() => parseFormCalcManifest(manifestOf([{ page_index: 0, field: sumMeta }, { page_index: 1, field: { ...grandMeta, id: 'sum-id' } }]),
+    sha, 2), 'duplicate manifest id refused')
+  assert.throws(() => parseFormCalcManifest(manifestOf([{ page_index: 2, field: sumMeta }]), sha, 2), 'manifest page out of range refused')
+  assert.throws(() => parseFormCalcManifest(manifestOf([{ page_index: 0, field: amtMeta }]), sha, 2), 'non-calculated manifest entry refused')
+  assert.throws(() => parseFormCalcManifest(manifestOf([{ page_index: 0, field: sumMeta }]), altSha, 2), /FORM_SOURCE_CHANGED/,
+    'manifest from another source refused')
+  assert.throws(() => parseFormCalcManifest(manifestOf([{ page_index: 0, field: sumMeta }]), sha, 3), /FORM_SOURCE_CHANGED/,
+    'manifest page count mismatch refused')
+
+  console.log('PASS verify-forms-contracts: BigInt/calendar valuesMatchFormRequest, percent live Python parity, calcPreview/override guards, AF-agent-4 substitutions, AF-agent-1/8 MCP batch guards, FM3-1 full recalculated-row validation, FM3-2 protected direct-change refusals, FG3-1 single-fill metadata pinning, FG3-2 page-bound metadata, R3-CALC-1 exact calculated set & error mappings OK')
 } finally {
   delete process.env.WPT_DEV_FORM_COPY_SOURCE
   await rm(root, { recursive: true, force: true })

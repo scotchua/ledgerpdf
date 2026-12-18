@@ -1136,6 +1136,15 @@ def form_fields(command: dict) -> dict:
         visible = [_public(item, index) for item in fields if index in item.get("page_indices", [item["page_index"]])]
         result = {"source_sha256": digest, "page_count": len(pdf.pages), "page_index": index,
                   "fields": visible, "field_count": len(visible)}
+        if command.get("include_calculated_manifest") is True:
+            # Opt-in, read-only manifest of every calculated field in the document, taken from
+            # the same full field list in one pass so a caller can verify an exact calculated-row
+            # set without listing every page. Each entry is bound to its primary physical page,
+            # which is the page_index the fill and calculation replies report for that field.
+            result["calculated_fields"] = [
+                {"page_index": item["page_index"], "field": _public(item, item["page_index"])}
+                for item in fields if (item.get("meta") or {}).get("calculation") is not None
+            ]
     if command.get("include_page_image") is True:
         result["page_png"] = _png(_render(data, index))
     return result

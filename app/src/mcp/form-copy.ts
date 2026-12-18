@@ -45,6 +45,56 @@ export function publicFormFields(value: unknown): unknown {
   return { ...result, pageNumber: result.page_index + 1 }
 }
 
+/** Key for listed metadata bound to one 1-based physical page and one opaque field id. */
+export function formPageFieldKey(pageNumber: number, fieldId: string): string {
+  return `${pageNumber}\0${fieldId}`
+}
+
+/**
+ * Independently listed calculated-field expectations for one source document. Every
+ * calculated row a fill or calculation reply returns must be in `expectedCalculated`,
+ * and every name in it must be returned; `metaByName` holds the original stored values
+ * and override state, and `pagesByName` the physical page each row must report.
+ */
+export interface FormCalcGuard {
+  metaByName: ReadonlyMap<string, FormCopyField>
+  pagesByName: ReadonlyMap<string, ReadonlySet<number>>
+  expectedCalculated: ReadonlySet<string>
+}
+
+const formCalcManifestReplySchema = z.object({
+  source_sha256: formShaSchema,
+  page_count: z.number().int().min(1),
+  calculated_fields: z.array(z.object({
+    page_index: z.number().int().min(0),
+    field: formCopyFieldSchema
+  })).max(500)
+})
+
+/**
+ * Parse the opt-in `calculated_fields` manifest from one original form_fields listing.
+ * A reply without the manifest (an engine that does not support it) is refused rather
+ * than treated as a document with no calculated fields.
+ */
+export function parseFormCalcManifest(value: unknown, expectedSha: string, pageCount: number): FormCalcGuard {
+  const parsed = formCalcManifestReplySchema.parse(value)
+  if (parsed.source_sha256 !== expectedSha || parsed.page_count !== pageCount) throw new Error('FORM_SOURCE_CHANGED')
+  const metaByName = new Map<string, FormCopyField>()
+  const pagesByName = new Map<string, Set<number>>()
+  const ids = new Set<string>()
+  for (const entry of parsed.calculated_fields) {
+    const field = entry.field
+    if (!field.name || !field.calculation || typeof field.value !== 'string' ||
+        entry.page_index >= pageCount || metaByName.has(field.name) || ids.has(field.id)) {
+      throw new Error('FORM_SOURCE_CHANGED')
+    }
+    metaByName.set(field.name, field)
+    pagesByName.set(field.name, new Set([entry.page_index]))
+    ids.add(field.id)
+  }
+  return { metaByName, pagesByName, expectedCalculated: new Set(metaByName.keys()) }
+}
+
 export const formPreviewSchema = z.object({
   source_sha256: formShaSchema,
   page_count: z.number().int().min(1),
@@ -125,14 +175,17 @@ type FormRecalculatedRow = z.infer<typeof formRecalculatedFieldSchema>
  * override may not be silently dropped. When an independently listed `metaByName` map is
  * supplied it is authoritative: every row must name a listed calculated text field and
  * echo its field id and stored value. When `pagesByName` is supplied, each row's page must
- * be one of the pages where that field was independently listed.
+ * be one of the pages where that field was independently listed. When `expectedCalculated`
+ * is supplied, the returned names must be exactly that set: an omitted row, or an omitted
+ * `recalculated` array, is refused, and both metadata maps become mandatory.
  */
 export function verifyOverrideReplies(
   recalculated: readonly FormRecalculatedRow[] | undefined,
   overrides: Readonly<Record<string, string>> | undefined,
   resetOverrides: readonly string[] | undefined,
   metaByName?: ReadonlyMap<string, FormCopyField>,
-  pagesByName?: ReadonlyMap<string, ReadonlySet<number>>
+  pagesByName?: ReadonlyMap<string, ReadonlySet<number>>,
+  expectedCalculated?: ReadonlySet<string>
 ): boolean {
   const requested = overrides ?? {}
   const isRequested = (name: string): boolean => Object.prototype.hasOwnProperty.call(requested, name)
@@ -143,6 +196,12 @@ export function verifyOverrideReplies(
     if (byName.has(row.name) || ids.has(row.field_id)) return false
     byName.set(row.name, row)
     ids.add(row.field_id)
+  }
+  if (expectedCalculated) {
+    if (!metaByName || !pagesByName || byName.size !== expectedCalculated.size) return false
+    for (const name of expectedCalculated) {
+      if (!byName.has(name)) return false
+    }
   }
   for (const name of Object.keys(requested)) {
     if (resetSet.has(name) || !byName.has(name)) return false
@@ -182,24 +241,82 @@ function isProtectedTarget(meta: FormCopyField): boolean {
   return meta.read_only === true || meta.calculation !== undefined || meta.kind === 'signature'
 }
 
+/** Rects are compared exactly: listing and fill replies report the same engine rounding. */
+function sameRect(left: readonly number[], right: readonly number[]): boolean {
+  return left.length === 4 && right.length === 4 && left.every((value, index) => value === right[index])
+}
+
+function isNumericFormat(meta: FormCopyField): boolean {
+  const kind = meta.format?.kind
+  return meta.kind === 'text' && (kind === 'number' || kind === 'currency' || kind === 'percent')
+}
+
+/**
+ * Requested-vs-returned value check pinned to the original listed metadata (never the
+ * reply's own claims). Mirrors the engine's clears: an empty numeric-formatted text value
+ * and a blank date are stored as ''.
+ */
+function listedValueMatches(meta: FormCopyField, requested: string | boolean, actual: string | boolean): boolean {
+  if ((meta.kind === 'checkbox') !== (typeof requested === 'boolean') || typeof actual !== typeof requested) return false
+  if (typeof requested === 'string' &&
+      ((isNumericFormat(meta) && requested === '') || (meta.kind === 'date' && requested.trim() === ''))) {
+    return actual === ''
+  }
+  return valuesMatchFormRequest(meta.kind, requested, actual, {
+    format: meta.format,
+    date_format: meta.date_format
+  })
+}
+
+export interface FormFillRequest {
+  pageNumber: number
+  fieldId: string
+  value: string | boolean
+}
+
 /**
  * Single-field fill guard against independently listed metadata for the requested
- * page and field id. Also verifies every returned recalculated row.
+ * physical page and field id: exact page, id, rect and original value, choice membership,
+ * and the returned value normalized under the listed format. Every returned recalculated
+ * row is verified, and the exact expected calculated set is required.
  */
 export function formFillMatchesMeta(
   result: z.infer<typeof formPreviewSchema>,
+  request: FormFillRequest,
   meta: FormCopyField | undefined,
-  metaByName?: ReadonlyMap<string, FormCopyField>,
-  pagesByName?: ReadonlyMap<string, ReadonlySet<number>>
+  guard: FormCalcGuard | undefined
 ): boolean {
-  if (!meta || meta.id !== result.field_id || isProtectedTarget(meta)) return false
-  if (result.before !== meta.value) return false
-  return verifyOverrideReplies(result.recalculated, undefined, undefined, metaByName, pagesByName)
+  if (!guard || !meta || isProtectedTarget(meta)) return false
+  if (meta.id !== request.fieldId || result.field_id !== request.fieldId ||
+      result.page_index !== request.pageNumber - 1 || result.page_index >= result.page_count) return false
+  if (!sameRect(result.rect, meta.rect)) return false
+  if (typeof result.before !== typeof meta.value || result.before !== meta.value) return false
+  if (meta.kind === 'choice' && !(meta.options ?? []).some(option => option.value === request.value)) return false
+  if (!listedValueMatches(meta, request.value, result.after)) return false
+  return verifyOverrideReplies(result.recalculated, undefined, undefined,
+    guard.metaByName, guard.pagesByName, guard.expectedCalculated)
 }
 
 /** Parse a raw engine calculation preview reply. */
 export function parseFormCalcReply(value: unknown): z.infer<typeof formCalcPreviewSchema> {
   return formCalcPreviewSchema.parse(value)
+}
+
+/**
+ * Calculation preview guard: the reply must return exactly the expected calculated set,
+ * in its own reported dependency order, with every row verified against the original listing.
+ */
+export function formCalcMatchesRequest(
+  result: z.infer<typeof formCalcPreviewSchema>,
+  overrides: Readonly<Record<string, string>> | undefined,
+  resetOverrides: readonly string[] | undefined,
+  guard: FormCalcGuard | undefined
+): boolean {
+  if (!guard) return false
+  const rows = result.recalculated
+  if (result.order.length !== rows.length || rows.some((row, index) => row.name !== result.order[index])) return false
+  return verifyOverrideReplies(rows, overrides, resetOverrides,
+    guard.metaByName, guard.pagesByName, guard.expectedCalculated)
 }
 
 export function formBatchMatchesRequest(
@@ -208,14 +325,19 @@ export function formBatchMatchesRequest(
   options?: {
     overrides?: Readonly<Record<string, string>>
     resetOverrides?: readonly string[]
-    metaById?: ReadonlyMap<string, FormCopyField>
+    /** Listed metadata keyed by formPageFieldKey(1-based physical page, field id). */
+    metaByPageField?: ReadonlyMap<string, FormCopyField>
     metaByName?: ReadonlyMap<string, FormCopyField>
     pagesByName?: ReadonlyMap<string, ReadonlySet<number>>
+    expectedCalculated?: ReadonlySet<string>
   }
 ): boolean {
+  // Independent listing and the expected calculated set are mandatory; fail closed without them.
+  const metaByPageField = options?.metaByPageField
+  if (!metaByPageField || !options?.metaByName || !options.pagesByName || !options.expectedCalculated) return false
   const hasOverrideOps = Boolean(
-    (options?.overrides && Object.keys(options.overrides).length > 0) ||
-    (options?.resetOverrides && options.resetOverrides.length > 0)
+    (options.overrides && Object.keys(options.overrides).length > 0) ||
+    (options.resetOverrides && options.resetOverrides.length > 0)
   )
   if (changes.length === 0 && !hasOverrideOps) return false
   if (result.changes.length !== changes.length) return false
@@ -223,14 +345,14 @@ export function formBatchMatchesRequest(
     const req = changes[index]
     if (change.page_index !== req.pageNumber - 1 || change.field_id !== req.fieldId ||
         change.page_index >= result.page_count) return false
-    const meta = options?.metaById?.get(req.fieldId)
-    if (options?.metaById && !meta) return false
-    // The reply's own format/date_format claims are never authoritative.
-    if (!meta) return valuesMatchFormRequest(change.kind, req.value, change.after)
+    // Bound to the requested physical page: a widget listed on another page never substitutes.
+    const meta = metaByPageField.get(formPageFieldKey(req.pageNumber, req.fieldId))
+    if (!meta) return false
     if (meta.id !== req.fieldId || isProtectedTarget(meta)) return false
     if (change.kind !== meta.kind || change.label !== meta.label) return false
-    if (change.rect.some((v, idx) => Math.abs(v - meta.rect[idx]) > 1e-6)) return false
+    if (!sameRect(change.rect, meta.rect)) return false
     if (change.before !== meta.value) return false
+    // The reply's own format/date_format claims are never authoritative.
     if (!sameFormatSpec(change.format, meta.format) || change.date_format !== meta.date_format) return false
     if (meta.kind === 'choice' && !(meta.options ?? []).some(option => option.value === req.value)) return false
     return valuesMatchFormRequest(meta.kind, req.value, change.after, {
@@ -239,8 +361,8 @@ export function formBatchMatchesRequest(
     })
   })
   if (!changesOk) return false
-  return verifyOverrideReplies(result.recalculated, options?.overrides, options?.resetOverrides,
-    options?.metaByName, options?.pagesByName)
+  return verifyOverrideReplies(result.recalculated, options.overrides, options.resetOverrides,
+    options.metaByName, options.pagesByName, options.expectedCalculated)
 }
 
 export function publicFormBatchPreview(value: unknown): unknown {
