@@ -62,7 +62,7 @@ export function registerCommentExchangeIpc({
         })
         if (scRes.ok && scRes.result) {
           const scPages = ((scRes.result as { pages?: unknown[] }).pages ?? []) as Array<{
-            page_index: number
+            index: number
             rows?: Array<{
               id: string
               kind?: string
@@ -76,7 +76,7 @@ export function registerCommentExchangeIpc({
               if (!row.reply_to) {
                 parentComments.push({
                   id: row.id,
-                  pageIndex: pg.page_index,
+                  pageIndex: pg.index,
                   author: row.author ?? '',
                   contents: row.contents ?? '',
                   kind: row.kind ?? 'Text'

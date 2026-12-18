@@ -1,25 +1,38 @@
-# LedgerPDF Desktop Delivery Preparation Matrix (10 Open Points)
+# LedgerPDF Desktop Delivery Preparation Matrix — Repair Follow-Up (`DP-01`, `DP-02`, `DP-03`)
 
-**Branch:** `gemini/pdf-delivery-prep`  
-**Base commit (fork `main`):** `ddd98cc314b07afccf6f172ee02856f66a7ee359`  
-**Status:** Implemented and tested locally in isolated worktree; **NO points claimed**, **NO merge/publish/PR**, pending independent cross-provider review.
+**Branch:** `gemini/pdf-delivery-prep-repairs`  
+**Base commit (original delivery branch):** `f2ffd045af8dd117dae798206f40a202bf2dc4ea` (`gemini/pdf-delivery-prep`)  
+**Original fork `main` base:** `ddd98cc314b07afccf6f172ee02856f66a7ee359`  
+**Status:** Release blockers `DP-01`, `DP-02`, and `DP-03` repaired and verified in the real hidden compiled Electron app; **NO points claimed**, **NO merge/publish/PR**, pending independent full-source review.
 
-| Criterion | Points | Commit | Implemented Modules | Automated Checks & Evidence | Independent External Validator / Reader | Limitations / NOT RUN |
-|---|---:|---|---|---|---|---|
-| **CONV-03** | 2 | `e56b9ee` | `print_preflight.py`, `print.ts`, `print-preflight.ts`, `PrintPreflightWorkspace.tsx`, `verify-vector-print.mjs` | `test_print_preflight.py`: 5/5 pass (mixed sizes, 0.25pt hairline grid, 5/6pt type, rotation, clipping, unembedded font control, stale SHA) | macOS `cupsfilter` at 300 & 600 DPI + Poppler `pdffonts` (embedded) + `pdfimages -list` (0 raster images) + `pypdfium2` (>1.9x pixel scale) | Windows/Linux native virtual print spool `NOT RUN` on macOS host |
-| **CONV-04** | 1 | `0bf5a13` | `pdfa_export.py`, `pdfa-export.ts`, `PdfAExportWorkspace.tsx` | `test_pdfa_export.py`: 3/3 pass (PDF/A-2b `ISO 19005-2:2011`, sRGB ICC OutputIntent, XMP `pdfaid:part=2`, invalid controls, JS/CMYK/unembedded refusals) | Structural ISO 19005-2 subset pass | `veraPDF --flavour 2b`: **NOT RUN** (Java runtime / veraPDF not installed locally) |
-| **PRIV-04** | 2 | `ccb09cb` | `text_redaction.py`, `text-redaction.ts`, `TextRedactionWorkspace.tsx` | `test_text_redaction.py`: 3/3 pass (SSN/EIN/near-match, split `TJ`, rotated 90° cross-line EIN, incremental revision strip, `/AP /N` & `/ActualText` scrub, partial duplicate approval, pixel diff clean outside boxes, 0 rasterized pages) | Dual extractors: `pypdfium2` + Poppler `pdftotext` (26.08.0), plus raw byte/stream scan | Image-only OCR glyphs refused by design; scanned redaction remains in `redaction_copy.py` |
-| **MK-04** | 1 | `524debd` | `comment_status_copy.py`, `comment-exchange.ts`, `CommentExchangeWorkspace.tsx` | `test_comment_status_copy.py`: 2/2 pass (all 4 standard `/StateModel (Review)` statuses: Accepted, Rejected, Cancelled, Completed; agent impersonation refusal); `test_source_comments.py` + `test_comment_reply_copy.py`: 40/40 pass | Live headless **Adobe Acrobat DC `26.003.22210`**: `mk04_accepted_round_trip` PASS (`remainingOpenDocs: 0`) | Live interactive Acrobat UI popup visual check `NOT RUN` (headless only) |
-| **MK-05** | 1 | `524debd` | `xfdf_exchange.py`, `comment-exchange.ts`, `CommentExchangeWorkspace.tsx` | `test_xfdf_exchange.py`: 2/2 pass (offline `lxml` XXE/DOCTYPE refusal, stable `/NM`, replies, status replies, Unicode, duplicates, rotated pages, idempotent repeat imports, unsupported annotation refusal) | Live headless **Adobe Acrobat DC `26.003.22210`**: `mk05_xfdf_acrobat_verify` PASS (`remainingOpenDocs: 0`) | Unsupported annotation types explicitly refused |
-| **SIG-01** | 1 | `ca4946a` | `pdf_signatures.py`, `pdf-signatures.ts`, `SignatureWorkspace.tsx` | `test_pdf_signatures.py`: 2/2 pass (separate integrity vs trust reporting, signer DN/serial/fingerprint, CMS `signingTime` vs `/M`, `ByteRange`, revision count, `/DocMDP` `/P`, 1-byte tamper detection) | Poppler `pdfsig` (26.08.0) + live headless **Adobe Acrobat DC `26.003.22210`**: `validateCode: 2` on tamper (`remainingOpenDocs: 0`) | OS trust-store / personal cert lookup intentionally excluded |
-| **SIG-02** | 1 | `ca4946a` | `pdf_signatures.py`, `pdf-signatures.ts`, `SignatureWorkspace.tsx` | `test_pdf_signatures.py`: 2/2 pass (ephemeral RSA-2048 X.509, incremental update preserving prior bytes verbatim, dual sequential signatures, `/DocMDP /P 1` refusal, cancel, agent impersonation refusal) | Poppler `pdfsig` (26.08.0): 2/2 valid + live headless **Adobe Acrobat DC `26.003.22210`**: `validateCode: 3` on both signatures (`remainingOpenDocs: 0`) | Production CA/timestamping TSA certs not included (synthetic test identity only) |
-| **A11Y-02** | 1 | `3644a47` | `accessible_export.py`, `binder.py` (opt-in `accessible: true`), `verify-desktop-a11y-audit.py` | `test_accessible_export.py`: 2/2 pass (`MarkInfo`, `/Lang`, `DisplayDocTitle`, `pdfuaid:part=1` XMP, `/Tabs /S`, `StructTreeRoot`, `ParentTree`, `TH`/`Scope`, invalid controls) + `test_accessibility_inspection.py`: 27/27 pass | Structural ISO 14289-1 subset pass + hidden Electron CDP AX tree audit (see `A11Y-AUDIT.md`) | `veraPDF --flavour ua1`: **NOT RUN** (not installed); live VoiceOver/NVDA spoken checks: **PENDING** |
-| **E2E** | — | (Commit 7) | `tools/delivery_validation/run_e2e_delivery.py` | 18/18 checks pass (full permitted sequence + 9 safety/refusal controls including `ENOSPC`, overwrite, duplicate output, changed source, agent impersonation) | Combined Poppler + `pypdfium2` + `cupsfilter` + Acrobat DC runs | See above |
+## Repair Commits (`f2ffd04..HEAD`)
+| Blocker | Commit | Summary |
+|---|---|---|
+| **DP-02** | `d626edb` | Two-phase `print:preflight_prepare` / `print:execute` IPC in `app/src/main/print.ts`, honest `PrintExecutionOutcome` (`viewer_handoff` / `virtual_captured` / `cancelled` / `failed`, `printed: false`), `0700` temp-dir cleanup on success/cancel/error/destroy/navigation/`before-quit`, interactive `PrintPreflightWorkspace.tsx`, and `app/scripts/verify-print-ipc.mjs` (6 checks, 0 leaked temp dirs, 0 shell calls in headless mode). |
+| **DP-03** | `3a31fad` | Optional `accessible` / `accessible_meta` in `session.ts`, accessible PDF/UA structure-tag checkbox + title/lang inputs with honest pending disclosures in `SendOutPreflight.tsx`, wired through `App.tsx`. |
+| **DP-01 / DP-02** | `a536317` | Shared `app/src/main/delivery-dialogs.ts` (`hiddenDevTest` scripted save/open sequences, source overwrite refusal); upgraded `pdfa-export.ts`, `text-redaction.ts`, `comment-exchange.ts`, `pdf-signatures.ts`, `main/index.ts` (post-save `allowInput` for in-place reload verification); exposed 13 new preload methods + updated `printBinder` return type; upgraded all 4 interactive workspaces; mounted all 5 workspaces in `App.tsx` with 4 new `PdfToolsMenu` items (22 total), `modalState` isolation, and honest `printBinder` status messaging; updated `verify-binder-toolbar.ts` (41/41 pass). |
+| **E2E + Docs** | (this commit) | Fixed `pg.index` field mismatch in `app/src/main/comment-exchange.ts` caught by the hidden Electron E2E test; added `app/scripts/verify-delivery-prep-desktop.py` (all 6 real desktop UI workflows + stale-source refusal + CDP AXTree dialog checks); added `verify:print-ipc` and `verify:delivery-prep-desktop` to `app/package.json`; updated docs. |
 
-## Actual Host Tool Versions
-- Python: `3.14.6` (`engine/.venv`)
-- Poppler (`pdfinfo`, `pdftotext`, `pdffonts`, `pdfimages`, `pdfsig`): `26.08.0`
-- Adobe Acrobat DC: `26.003.22210` (macOS background headless verification)
-- Java / veraPDF: **not installed** (`NOT RUN`)
-- Node: `v24.16.0`
-- macOS CUPS: `/usr/sbin/cupsfilter`
+## Failing Baseline Evidence (at `f2ffd04`)
+Recorded in `/tmp/ledgerpdf-gemini-delivery-prep-repairs-artifacts/failing_baseline.txt`:
+- **DP-01:** `CommentExchangeWorkspace`, `PdfAExportWorkspace`, `PrintPreflightWorkspace`, `SignatureWorkspace`, `TextRedactionWorkspace` had **0 external renderer references**; **13/13** preload methods were missing.
+- **DP-02:** `app/src/main/print.ts:141,145` invoked `shell.openPath` and returned `printed: true`; `App.tsx:3732` displayed `"Sent ${res.pages} page(s) to the printer..."`; `preload/index.ts:171` omitted `preflight` from the return type.
+- **DP-03:** **0 matches** for `\baccessible\b` in `session.ts`, `SendOutPreflight.tsx`, and `App.tsx`.
+
+## Real Hidden Electron E2E Results (`verify-delivery-prep-desktop.py`)
+Ran with `WPT_DEV_SHOW_WINDOW=0` via `app/scripts/lib/hidden_cdp.py` on a synthetic mixed-size PDF (Letter `612x792` + Legal `612x1008`, embedded `LiberationSans-Regular`, 0.25pt hairline grid, 5pt vector label, SSN `123-45-6789`, near-match `123-45-6799`, native `/Text` review comment):
+- **DP-02 Print Preflight:** keyboard open (`ArrowDown` + `Enter`), CDP AXTree `role="dialog"`, `Escape` cancel + focus restored to `.pdf-tools-trigger`, virtual vector spool captured at **300 DPI** and **600 DPI** (`hasPaths: true`, `hasText: true`, `imageCount: 0`, embedded `AAAAAA+LiberationSans` verified by `pdffonts` + `pdftotext` + `pikepdf`), headless `system_viewer` refused, **0 leaked `ledgerpdf-print-*` temp dirs**.
+- **DP-01 PDF/A-2b Export:** keyboard open, AXTree `role="dialog"`, `Cancel` + focus restore, save-dialog cancel (0 output), save copy, honest `NOT_RUN` veraPDF status, `Re-inspect saved copy`, independent `pikepdf` check (`/GTS_PDFA1`, `pdfaid:part=2`, `pdfaid:conformance=B`).
+- **DP-01 Vector Text Redaction:** keyboard open, AXTree `role="dialog"`, `Search & preview` matched both SSNs (`2`), `Escape` cancel + focus restore, reopened and unchecked near-match `*******6799`, saved redacted copy (`1 match(es) excised`, `0 rasterized page(s)`), `Re-check saved copy` reported `1` remaining match, independent `pdftotext` + `pypdfium2` + raw bytes confirmed `123-45-6789` absent and `123-45-6799` preserved (`imageCount: 0`).
+- **DP-01 Comment Status & XFDF:** keyboard open, AXTree `role="dialog"`, `Cancel` + focus restore, saved `Accepted` review status reply copy (`/State /Accepted`, `/IRT` verified by `pikepdf`), exported XFDF (`353` bytes), imported XFDF into copy, reloaded statuses.
+- **DP-01 Digital Signatures:** keyboard open, AXTree `role="dialog"`, `Escape` cancel + focus restore, signed separate copy with ephemeral synthetic identity, integrity vs trust displayed separately, `Re-validate saved copy`, Poppler `pdfsig` exited `0` (`Signature is Valid.`).
+- **DP-03 Accessible Tagged Binder Export:** opened `SendOutPreflight` via `ControlOrMeta+e`, checked `Include accessible PDF/UA structure tags`, confirmed honest pending veraPDF/VoiceOver/NVDA notice, saved separate recipient copy, independent `pikepdf` verified `/MarkInfo /Marked true`, `/Lang en-US`, `/ViewerPreferences /DisplayDocTitle true`, `/StructTreeRoot`, `/Tabs /S`, XMP `pdfuaid:part=1`.
+- **Stale-source refusal:** mutated disk copy between preview and save -> refused with `SOURCE_CHANGED`, zero output written.
+- **Original hash preservation:** source SHA-256 `a040bd5a10960df24bd46178ee1b85b54339aba1a62674400ce0b2d33487ea7b` unchanged across all workflows.
+
+## Remaining Gaps / Pending External Checks
+- **`veraPDF --flavour 2b` (PDF/A-2b):** **NOT_RUN** (Java / veraPDF not installed locally).
+- **`veraPDF --flavour ua1` (PDF/UA-1):** **NOT_RUN** (Java / veraPDF not installed locally).
+- **Live macOS VoiceOver and Windows NVDA spoken announcements:** **PENDING**.
+- **Windows/Linux native virtual print spool & interactive desktop checks:** **NOT_RUN** on macOS host.
+- **Prior Claude consultation:** `/tmp/ledgerpdf-gemini-delivery-prep-artifacts/claude_review_description_only.json` was a **description-only consultation**, NOT an independent full-source diff review.

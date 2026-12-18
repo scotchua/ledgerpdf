@@ -1,24 +1,26 @@
-# Independent Review Brief — LedgerPDF Desktop Delivery Preparation
+# Independent Review Brief — LedgerPDF Desktop Delivery Prep Repairs (`DP-01`, `DP-02`, `DP-03`)
 
-- **Branch:** `gemini/pdf-delivery-prep`
-- **Base commit:** `ddd98cc314b07afccf6f172ee02856f66a7ee359`
-- **Targeted open scorecard points (10 total, none claimed):** `CONV-03` (2), `CONV-04` (1), `PRIV-04` (2), `MK-04` (1), `MK-05` (1), `SIG-01` (1), `SIG-02` (1), `A11Y-02` (1).
-- **Commit structure:**
-  1. `e56b9ee` — `CONV-03` print preflight & vector desktop print path
-  2. `0bf5a13` — `CONV-04` PDF/A-2b archival copy export
-  3. `ccb09cb` — `PRIV-04` vector search-and-redact (dual-extractor verified)
-  4. `524debd` — `MK-04` & `MK-05` native review status replies & offline XFDF exchange
-  5. `ca4946a` — `SIG-01` & `SIG-02` signature validation & incremental synthetic signing
-  6. `3644a47` — `A11Y-02` opt-in PDF/UA-1 tagged binder export & desktop AX audit script
-  7. (Commit 7) — `tools/delivery_validation/run_e2e_delivery.py` & delivery docs
-  8. (Commit 8) — minimal shared entry-point integration (`cli.py`, `main/index.ts`, `preload/*`, `mcp/server.ts`, `package.json`)
+- **Repair branch:** `gemini/pdf-delivery-prep-repairs`
+- **Base commit (preserved untouched):** `f2ffd045af8dd117dae798206f40a202bf2dc4ea` (`gemini/pdf-delivery-prep`)
+- **Original fork `main` base (preserved untouched):** `ddd98cc314b07afccf6f172ee02856f66a7ee359`
+- **Scorecard points claimed:** **0** (no edits to `docs/DESKTOP-PROGRESS.md`, no self-approval, no merge/push/PR).
+
+## Repair Commits
+1. `d626edb` — `fix(print): honest two-phase vector print preflight and temp cleanup (DP-02)`
+2. `3a31fad` — `feat(a11y): expose accessible tagged binder export in send-out preflight (DP-03)`
+3. `a536317` — `feat(desktop): integrate delivery-prep workspaces and honest print UI (DP-01, DP-02)`
+4. (this commit) — `test(desktop): add hidden Electron delivery-prep E2E and update review docs` (also fixes `pg.index` field mismatch in `app/src/main/comment-exchange.ts` discovered during real hidden E2E testing)
+
+## Review Provenance Distinction
+- The earlier Claude artifact from `f2ffd04` (`/tmp/ledgerpdf-gemini-delivery-prep-artifacts/claude_review_description_only.json`, job `d0474b66-68a1-4748-81cd-40c1f7ca5af1`) was a **description-only consultation**, **NOT** an independent full-source diff review.
+- This repair branch is submitted with full portable Git bundle, patch vs `f2ffd04`, cumulative patch vs `ddd98cc`, failing baseline evidence, print IPC test output, and real hidden Electron E2E JSON report for independent full-source review.
 
 ## Hard Boundaries Maintained
-- Shared checkout `/Users/scottedwards/Claude/apps/ledgerpdf`, `main`, all remotes, `docs/DESKTOP-PROGRESS.md`, lockfiles, and all prior `gemini/*` branches untouched.
-- No AGPL / paid dependencies; no global installs; no OS trust-store or personal certificate access; no physical print jobs; no visible windows.
+- `/tmp/ledgerpdf-gemini-delivery-prep` (`f2ffd04`), `/Users/scottedwards/Claude/apps/ledgerpdf`, local `main`, remotes, `docs/DESKTOP-PROGRESS.md`, iPad, native-editor, and forms branches are untouched.
+- Synthetic test PDFs only; zero paid/AGPL dependencies; zero physical print jobs; zero visible external viewers; zero OS trust-store or personal certificate access; hidden Electron tests (`WPT_DEV_SHOW_WINDOW=0`) only.
 
-## Honest Gaps / Items Requiring External Host Follow-Up
-1. `veraPDF` (`2b` and `ua1`) is not installed locally (**NOT RUN**); structural subset checks pass and `run_verapdf()` auto-invokes `veraPDF` whenever installed.
-2. Live VoiceOver (macOS) and NVDA (Windows) spoken-announcement checks are **PENDING**.
-3. Windows/Linux native virtual print spool verification is **NOT RUN** on this macOS host (`cupsfilter` 300/600 DPI verified on macOS).
-4. `SIG-02` uses ephemeral synthetic self-signed identities for verification; production CA/TSA signing UX requires separate human-approved certificate configuration.
+## Honest Remaining Gaps
+1. `veraPDF --flavour 2b` and `veraPDF --flavour ua1`: **NOT_RUN** (Java / veraPDF absent locally).
+2. Live macOS VoiceOver and Windows NVDA spoken walkthroughs: **PENDING**.
+3. Windows/Linux native virtual print spool verification: **NOT_RUN** on this macOS host (`cupsfilter` 300 & 600 DPI verified on macOS).
+4. `SIG-02` signs with ephemeral synthetic X.509 identities; production CA/TSA signing remains out of scope for this test path.
