@@ -64,7 +64,8 @@ import { formApplySchema, formBatchApplySchema, formBatchChangesSchema,
   formOverridesSchema, formPageNumberSchema, formPreviewSchema, formResetOverridesSchema,
   formShaSchema, formValueSchema, publicFormApply, publicFormBatchApply,
   publicFormBatchPreview, publicFormCalcPreview, publicFormFields, publicFormPreview,
-  safeFormError } from './form-copy'
+  safeFormError, verifyOverrideReplies } from './form-copy'
+import type { FormCopyField } from '../shared/form-copy'
 import { formAuthorFieldsSchema, formAuthorPageSchema, formAuthorShaSchema,
   formAuthorTabOrderModeSchema, formAuthorToEngineFields, parseFormAuthorApply,
   parseFormAuthorPreview, publicFormAuthorApply, safeFormAuthorError,
@@ -2818,6 +2819,54 @@ registerTool(
   }
 )
 
+async function collectIndependentFormMeta(
+  source: string,
+  expectedSha: string,
+  pageNumbers: readonly number[],
+  overrideOrResetNames: readonly string[],
+  overrides?: Readonly<Record<string, string>>
+): Promise<{ metaById: Map<string, FormCopyField>; metaByName: Map<string, FormCopyField> }> {
+  const metaById = new Map<string, FormCopyField>()
+  const metaByName = new Map<string, FormCopyField>()
+  const visitedPages = new Set<number>()
+  let pageCount: number | undefined
+
+  const inspectPage = async (pageNum: number): Promise<void> => {
+    if (visitedPages.has(pageNum)) return
+    visitedPages.add(pageNum)
+    const raw = await runEngine({ cmd: 'form_fields', path: source, page_index: pageNum - 1, include_page_image: false })
+    if (!raw.ok) throw new Error(safeFormError(raw.error))
+    const listed = formFieldsSchema.parse(raw.result)
+    if (listed.source_sha256 !== expectedSha) throw new Error('FORM_SOURCE_CHANGED')
+    pageCount = listed.page_count
+    for (const f of listed.fields) {
+      metaById.set(f.id, f)
+      if (f.name) metaByName.set(f.name, f)
+    }
+  }
+
+  const initialPages = [...new Set(pageNumbers)]
+  if (initialPages.length === 0 && overrideOrResetNames.length > 0) initialPages.push(1)
+  for (const p of initialPages) {
+    await inspectPage(p)
+  }
+  if (overrideOrResetNames.some(n => !metaByName.has(n)) && pageCount !== undefined) {
+    for (let p = 1; p <= pageCount; p++) {
+      await inspectPage(p)
+      if (overrideOrResetNames.every(n => metaByName.has(n))) break
+    }
+  }
+  for (const name of overrideOrResetNames) {
+    const f = metaByName.get(name)
+    if (!f || !f.calculation) throw new Error('FORM_CALC_UNKNOWN_REF')
+    if (f.kind !== 'text') throw new Error('FORM_PROTECTED_FIELD')
+    if (overrides && Object.prototype.hasOwnProperty.call(overrides, name) && f.allow_override === false) {
+      throw new Error('FORM_CALC_INVALID_SPEC')
+    }
+  }
+  return { metaById, metaByName }
+}
+
 registerTool(
   'form_calc_preview',
   {
@@ -2842,19 +2891,29 @@ registerTool(
         return fail('FORM_INVALID_VALUE')
       }
       if (sha256FileSync(source) !== expected) return fail('FORM_SOURCE_CHANGED')
+      const changeList = changes ?? []
+      const meta = await collectIndependentFormMeta(
+        source,
+        expected,
+        changeList.map(c => c.pageNumber),
+        [...Object.keys(overrides ?? {}), ...(resetOverrides ?? [])],
+        overrides
+      )
       const res = await runEngine({
         cmd: 'form_calc_preview',
         path: source,
         source_sha256: expected,
-        changes: (changes ?? []).map(({ pageNumber, fieldId, value }) => ({
+        changes: changeList.map(({ pageNumber, fieldId, value }) => ({
           page_index: pageNumber - 1, field_id: fieldId, value
         })),
         ...(overrides ? { overrides } : {}),
         ...(resetOverrides ? { reset_overrides: resetOverrides } : {})
       })
       if (!res.ok) return fail(safeFormError(res.error))
-      const out = publicFormCalcPreview(res.result) as { sourceSha256: string }
+      const out = publicFormCalcPreview(res.result)
+      const rawRecalc = (res.result as { recalculated?: Parameters<typeof verifyOverrideReplies>[0] }).recalculated
       if (out.sourceSha256 !== expected ||
+          !verifyOverrideReplies(rawRecalc, overrides, resetOverrides, meta.metaByName) ||
           resolveEditCopyPdf(requested, 'previewing PDF form calculations') !== source ||
           !sameEditCopyFile(source, info.dev, info.ino) || sha256FileSync(source) !== expected) {
         return fail('FORM_SOURCE_CHANGED')
@@ -2870,7 +2929,7 @@ registerTool(
   'form_batch_preview',
   {
     title: 'Preview filling several PDF form fields',
-    description: 'Preview one ordered plan of up to 24 distinct visible fields across explicitly selected 1-based PDF pages, plus optional calculated field overrides/resets. Use exact opaque fieldId and export values from form_fields (and do not appear in both overrides and resetOverrides). Returns scalar changes, recalculated totals and an exact previewId token without mutating any file or binder.',
+    description: 'Preview one ordered plan of up to 24 distinct visible fields across explicitly selected 1-based PDF pages, with optional overrides and resetOverrides on calculated text fields (a field name cannot appear in both overrides and resetOverrides). Use exact opaque fieldId and export values from form_fields. Returns scalar changes, recalculated totals and an exact previewId token without mutating any file or binder.',
     inputSchema: {
       path: editCopyPathSchema,
       sourceSha256: formShaSchema,
@@ -2890,6 +2949,13 @@ registerTool(
       assertFormSourceSize(info.size)
       const expected = sourceSha256.toLowerCase()
       if (sha256FileSync(source) !== expected) return fail('FORM_SOURCE_CHANGED')
+      const meta = await collectIndependentFormMeta(
+        source,
+        expected,
+        changes.map(c => c.pageNumber),
+        [...Object.keys(overrides ?? {}), ...(resetOverrides ?? [])],
+        overrides
+      )
       const res = await runEngine({ cmd: 'form_batch_preview', path: source,
         source_sha256: expected, changes: changes.map(({ pageNumber, fieldId, value }) => ({
           page_index: pageNumber - 1, field_id: fieldId, value
@@ -2898,7 +2964,10 @@ registerTool(
         ...(resetOverrides ? { reset_overrides: resetOverrides } : {}) })
       if (!res.ok) return fail(safeFormError(res.error))
       const parsed = formBatchPreviewSchema.parse(res.result)
-      if (parsed.source_sha256 !== expected || !formBatchMatchesRequest(parsed, changes) ||
+      if (parsed.source_sha256 !== expected ||
+          !formBatchMatchesRequest(parsed, changes, {
+            overrides, resetOverrides, metaById: meta.metaById, metaByName: meta.metaByName
+          }) ||
           resolveEditCopyPdf(requested, 'previewing a PDF form fill') !== source ||
           !sameEditCopyFile(source, info.dev, info.ino) || sha256FileSync(source) !== expected) {
         return fail('FORM_SOURCE_CHANGED')
@@ -2939,6 +3008,13 @@ registerTool(
       assertFormSourceSize(info.size)
       const expected = sourceSha256.toLowerCase()
       if (sha256FileSync(source) !== expected) return fail('FORM_SOURCE_CHANGED')
+      const meta = await collectIndependentFormMeta(
+        source,
+        expected,
+        changes.map(c => c.pageNumber),
+        [...Object.keys(overrides ?? {}), ...(resetOverrides ?? [])],
+        overrides
+      )
       await assertNoActiveLiveEndpoint()
       const stage = createEditCopyStage(destination)
       let publicResult: unknown
@@ -2952,7 +3028,10 @@ registerTool(
         if (!res.ok) throw new Error(safeFormError(res.error))
         const prepared = formBatchApplySchema.parse(res.result)
         if (prepared.output_path !== stage.file || prepared.source_sha256 !== expected ||
-            prepared.preview_id !== previewId || !formBatchMatchesRequest(prepared, changes)) {
+            prepared.preview_id !== previewId ||
+            !formBatchMatchesRequest(prepared, changes, {
+              overrides, resetOverrides, metaById: meta.metaById, metaByName: meta.metaByName
+            })) {
           throw new Error('FORM_SOURCE_CHANGED')
         }
         publicResult = publicFormBatchApply({ ...prepared, output_path: destination })
@@ -2985,7 +3064,7 @@ registerTool(
   'form_author_preview',
   {
     title: 'Preview new blank PDF form fields',
-    description: 'Preview an ordered plan of up to 100 new fillable fields (text, checkbox, dropdown/choice, radio, date, blank unsigned signature) on an ordinary static PDF in an approved folder (encrypted, signed, scripted, dynamic XFA and invalid-geometry documents are refused). Each field rect uses normalized top-left [left, top, width, height] over the displayed page. Returns field metadata, a single-page preview PNG image and an exact previewId token without modifying any file or binder.',
+    description: 'Preview an ordered plan of up to 100 new fillable fields (text, checkbox, dropdown/choice, radio, date, blank unsigned signature) across 0/90/180/270 rotated or cropped pages of an ordinary static PDF in an approved folder (encrypted, signed, scripted, dynamic XFA and invalid-geometry documents are refused). Supports optional descriptions, required/readOnly flags, defaults, numeric/date formats, Decimal calculations, allowOverride, tabIndex, linked widgets, and tabOrderMode. Each field rect uses normalized top-left [left, top, width, height] over the displayed page. Returns field metadata, a single-page preview PNG image and an exact previewId token without modifying any file or binder.',
     inputSchema: {
       path: editCopyPathSchema.describe('Existing static PDF in an approved folder'),
       expectedSha256: formAuthorShaSchema.describe('Current PDF SHA-256'),
@@ -3007,7 +3086,7 @@ registerTool(
         preview_page_number: previewPageNumber,
         ...(tabOrderMode ? { tab_order_mode: tabOrderMode } : {}) })
       if (!res.ok) return fail(safeFormAuthorError(res.error))
-      const parsed = parseFormAuthorPreview(res.result, fields, previewPageNumber, expected)
+      const parsed = parseFormAuthorPreview(res.result, fields, previewPageNumber, expected, tabOrderMode ?? 'explicit')
       if (resolveEditCopyPdf(requested, 'previewing new PDF form fields') !== source ||
           !sameEditCopyFile(source, info.dev, info.ino) || sha256FileSync(source) !== expected) {
         return fail('FORM_SOURCE_CHANGED')
@@ -3058,7 +3137,7 @@ registerTool(
           preview_page_number: previewPageNumber, preview_id: previewId, output_path: stage.file,
           ...(tabOrderMode ? { tab_order_mode: tabOrderMode } : {}) })
         if (!res.ok) throw new Error(safeFormAuthorError(res.error))
-        const prepared = parseFormAuthorApply(res.result, fields, previewPageNumber, expected, previewId)
+        const prepared = parseFormAuthorApply(res.result, fields, previewPageNumber, expected, previewId, tabOrderMode ?? 'explicit')
         if (prepared.output_path !== stage.file) throw new Error('FORM_SOURCE_CHANGED')
         publicResult = publicFormAuthorApply(prepared, destination)
         const liveSnapshot = await assertNoActiveLiveEndpoint()

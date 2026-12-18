@@ -12,9 +12,10 @@ export interface FormValueMatchMeta {
   date_format?: FormDateFormat
 }
 
-const SCALE_FRAC = 12
-const TEN_12 = 10n ** BigInt(SCALE_FRAC)
-const MAX_MAG_SCALED = 10_000_000_000_000_000_000n * TEN_12
+const MAX_INPUT_FRAC = 12
+const SCALE_FRAC = 14
+const TEN_14 = 10n ** BigInt(SCALE_FRAC)
+const MAX_MAG_SCALED = 10_000_000_000_000_000_000n * TEN_14
 
 const EN_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const
 const MONTH_IDX: Record<string, number> = Object.fromEntries(EN_MONTHS.map((m, i) => [m, i + 1]))
@@ -67,7 +68,12 @@ function formatStrictDate([y, m, d]: [number, number, number], fmt: FormDateForm
   return `${EN_MONTHS[m - 1]} ${dd}, ${yy}`
 }
 
-/** Parse strict accounting numeric text into exact scaled BigInt (scaled by 10^12). Never strips arbitrary prefixes or uses JS float. */
+/**
+ * Parse strict accounting numeric text into exact scaled BigInt (scaled by 10^14).
+ * Never truncates significant fractional digits of percentages before rounding
+ * (by shifting scale instead of dividing by 100n), never strips arbitrary prefixes,
+ * and never uses JS binary floats.
+ */
 function parseExactScaledDecimal(raw: string, currencySymbol = '$'): bigint | null {
   let t = raw.trim()
   if (!t) return null
@@ -102,14 +108,30 @@ function parseExactScaledDecimal(raw: string, currencySymbol = '$'): bigint | nu
       break
     }
   }
-  t = t.replace(/,/g, '')
+  if (t.startsWith('-')) {
+    if (negative) return null
+    negative = true
+    t = t.slice(1).trim()
+  }
+  if (!t || /\s/.test(t)) return null
+  if (t.includes(',')) {
+    const dotIdx = t.indexOf('.')
+    const mainPart = dotIdx >= 0 ? t.slice(0, dotIdx) : t
+    const frac = dotIdx >= 0 ? t.slice(dotIdx + 1) : ''
+    if (frac.includes(',')) return null
+    const groups = mainPart.split(',')
+    if (!/^\d{1,3}$/.test(groups[0]) || groups.slice(1).some(g => !/^\d{3}$/.test(g))) return null
+    t = groups.join('') + (dotIdx >= 0 ? '.' + frac : '')
+  }
   if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(t)) return null
   const [intPart = '0', fracPart = ''] = t.split('.')
-  if (fracPart.length > SCALE_FRAC) return null
-  const digits = (intPart || '0') + fracPart.padEnd(SCALE_FRAC, '0')
+  if (fracPart.length > MAX_INPUT_FRAC) return null
+  // Store all values scaled by 10^14: for percent strings (already x100 relative to unit),
+  // pad to 12 fractional digits instead of dividing by 100n so zero digits are truncated.
+  const padFrac = isPercent ? SCALE_FRAC - 2 : SCALE_FRAC
+  const digits = (intPart || '0') + fracPart.padEnd(padFrac, '0')
   let scaled = BigInt(digits)
   if (negative) scaled = -scaled
-  if (isPercent) scaled = scaled / 100n
   if (scaled >= MAX_MAG_SCALED || scaled <= -MAX_MAG_SCALED) return null
   return scaled
 }

@@ -5,10 +5,13 @@
  * raster is returned as one PNG image part, never inside the text. */
 import { z } from 'zod'
 import { fieldNameSchema, formCalculationSpecSchema, formDateFormatSchema,
-  formFormatSpecSchema, formTabOrderModeSchema, safeAsciiTextSchema } from '../shared/form-author'
+  formFormatSpecSchema, formTabOrderModeSchema, safeAsciiTextSchema,
+  type FormAuthorTabOrderMode } from '../shared/form-author'
 
 export const FORM_AUTHOR_MAX_FIELDS = 100
 export const FORM_AUTHOR_MAX_PNG_BYTES = 1_500_000
+/** Documented normalized coordinate comparison tolerance for option/widget/field rect round-trips. */
+export const FORM_AUTHOR_RECT_TOLERANCE = 1e-6
 
 const shaSchema = z.string().regex(/^[a-f0-9]{64}$/i)
 const pageSchema = z.number().int().min(1).max(1_000_000)
@@ -190,6 +193,7 @@ const enginePreviewSchema = z.object({
   preview_id: z.string().regex(/^[a-f0-9]{64}$/),
   page_count: z.number().int().min(1),
   preview_page_number: pageSchema,
+  tab_order_mode: formTabOrderModeSchema.optional(),
   fields: z.array(engineFieldSchema).min(1).max(FORM_AUTHOR_MAX_FIELDS),
   page_png: z.string().min(1).max(Math.ceil(FORM_AUTHOR_MAX_PNG_BYTES * 4 / 3) + 8)
 })
@@ -201,43 +205,115 @@ const engineApplySchema = enginePreviewSchema.omit({ page_png: true }).extend({
 
 export type FormAuthorApply = z.infer<typeof engineApplySchema>
 
-function subsetMatch(requested: Record<string, unknown>, echoed: Record<string, unknown>): boolean {
-  return Object.keys(requested).filter(k => requested[k] !== undefined).every(k => {
-    const a = requested[k], b = echoed[k]
-    if (Array.isArray(a) && Array.isArray(b)) {
-      return a.length === b.length && a.every((v, i) => JSON.stringify(v) === JSON.stringify(b[i]))
-    }
-    return JSON.stringify(a) === JSON.stringify(b)
-  })
+function sameRect(a: readonly number[], b: readonly number[]): boolean {
+  return a.length === 4 && b.length === 4 && a.every((v, i) => Math.abs(v - b[i]) <= FORM_AUTHOR_RECT_TOLERANCE)
+}
+
+function deepEqualNormalized(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length &&
+      a.every((item, i) => deepEqualNormalized(item, b[i]))
+  }
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false
+  const ao = a as Record<string, unknown>, bo = b as Record<string, unknown>
+  const aKeys = Object.keys(ao).filter(k => ao[k] !== undefined)
+  const bKeys = Object.keys(bo).filter(k => bo[k] !== undefined)
+  return aKeys.length === bKeys.length &&
+    aKeys.every(k => Object.prototype.hasOwnProperty.call(bo, k) && deepEqualNormalized(ao[k], bo[k]))
+}
+
+const FORMAT_DEFAULTS = new Map<string, (v: unknown) => boolean>([
+  ['currency_symbol', v => v === '$'],
+  ['decimals', v => v === 2],
+  ['rounding', v => v === 'half_up'],
+  ['thousands_sep', v => v === true],
+  ['negative_style', v => v === 'minus'],
+  ['date_format', v => v === 'YYYY-MM-DD']
+])
+
+function calcDefaultsFor(calc: Record<string, unknown>): ReadonlyMap<string, (v: unknown) => boolean> {
+  const op = String(calc.op ?? '')
+  const defaultBlank = (op === 'sum' || op === 'difference' || op === 'product') ? 'skip' : 'propagate_blank'
+  return new Map<string, (v: unknown) => boolean>([
+    ['blank_mode', v => v === defaultBlank],
+    ['rounding', v => v === 'half_up'],
+    ['decimals', v => v === 2],
+    ['zero_denominator', v => v === 'error'],
+    ['scale', v => v === '1'],
+    ['dependencies', v => Array.isArray(v) && v.every(item => typeof item === 'string' && item.length > 0)]
+  ])
+}
+
+function subsetMatch(
+  requested: Record<string, unknown>,
+  echoed: Record<string, unknown>,
+  allowedDefaults: ReadonlyMap<string, (v: unknown) => boolean> = new Map()
+): boolean {
+  const reqKeys = Object.keys(requested).filter(k => requested[k] !== undefined)
+  const echoKeys = Object.keys(echoed).filter(k => echoed[k] !== undefined)
+  return reqKeys.every(k => Object.prototype.hasOwnProperty.call(echoed, k) && deepEqualNormalized(requested[k], echoed[k])) &&
+    echoKeys.every(k => {
+      if (Object.prototype.hasOwnProperty.call(requested, k)) return true
+      const check = allowedDefaults.get(k)
+      return check ? check(echoed[k]) : false
+    })
 }
 
 function formAuthorMatches(
-  result: { page_count: number; preview_page_number: number; fields: z.infer<typeof engineFieldSchema>[] },
+  result: { page_count: number; preview_page_number: number; tab_order_mode?: FormAuthorTabOrderMode; fields: z.infer<typeof engineFieldSchema>[] },
   fields: FormAuthorFields,
-  previewPageNumber: number
+  previewPageNumber: number,
+  tabOrderMode: FormAuthorTabOrderMode = 'explicit'
 ): boolean {
   return result.preview_page_number === previewPageNumber &&
     previewPageNumber <= result.page_count &&
+    (result.tab_order_mode ?? 'explicit') === tabOrderMode &&
     result.fields.length === fields.length &&
     result.fields.every((field, index) => {
       const wanted = fields[index]
       if (field.kind !== wanted.kind || field.name !== wanted.name ||
           field.page_number !== wanted.pageNumber || field.page_number > result.page_count ||
-          field.rect.some((value, side) => value !== wanted.rect[side])) return false
+          !sameRect(field.rect, wanted.rect)) return false
       if ((field.description ?? '') !== (wanted.description ?? '')) return false
       if (Boolean(field.required) !== Boolean(wanted.required) || Boolean(field.read_only) !== Boolean(wanted.readOnly)) return false
       if (field.default_value !== wanted.defaultValue) return false
       if ((field.allow_override ?? true) !== (wanted.allowOverride ?? true)) return false
       if (field.tab_index !== wanted.tabIndex) return false
+      if (wanted.kind === 'date' && field.date_format !== (wanted.dateFormat ?? 'YYYY-MM-DD')) return false
       if (wanted.dateFormat !== undefined && field.date_format !== wanted.dateFormat) return false
       if (wanted.format !== undefined && wanted.format.kind !== 'none' && wanted.kind !== 'date') {
-        if (!field.format || !subsetMatch(wanted.format as Record<string, unknown>, field.format as Record<string, unknown>)) return false
+        if (!field.format || !subsetMatch(wanted.format as Record<string, unknown>, field.format as Record<string, unknown>, FORMAT_DEFAULTS)) return false
+      } else if (wanted.kind !== 'date' && field.format && field.format.kind !== 'none') {
+        return false
       }
       if (wanted.calculation !== undefined) {
-        if (!field.calculation || !subsetMatch(wanted.calculation as Record<string, unknown>, field.calculation as Record<string, unknown>)) return false
+        const calcRec = wanted.calculation as Record<string, unknown>
+        if (!field.calculation || !subsetMatch(calcRec, field.calculation as Record<string, unknown>, calcDefaultsFor(calcRec))) return false
+      } else if (field.calculation !== undefined) {
+        return false
       }
-      if (wanted.options !== undefined && field.options?.length !== wanted.options.length) return false
-      if (wanted.widgets !== undefined && field.widgets?.length !== wanted.widgets.length) return false
+      if (wanted.options !== undefined) {
+        if (!field.options || field.options.length !== wanted.options.length) return false
+        for (let j = 0; j < wanted.options.length; j++) {
+          const wo = wanted.options[j], eo = field.options[j]
+          if (eo.value !== wo.value || eo.label !== wo.label) return false
+          if ((eo.page_number ?? field.page_number) !== (wo.pageNumber ?? wanted.pageNumber)) return false
+          if (eo.tab_index !== wo.tabIndex) return false
+          if (wo.rect ? (!eo.rect || !sameRect(eo.rect, wo.rect)) : eo.rect !== undefined) return false
+        }
+      } else if (field.options !== undefined) {
+        return false
+      }
+      if (wanted.widgets !== undefined) {
+        if (!field.widgets || field.widgets.length !== wanted.widgets.length) return false
+        for (let j = 0; j < wanted.widgets.length; j++) {
+          const ww = wanted.widgets[j], ew = field.widgets[j]
+          if (ew.page_number !== ww.pageNumber || ew.tab_index !== ww.tabIndex || !sameRect(ew.rect, ww.rect)) return false
+        }
+      } else if (field.widgets !== undefined) {
+        return false
+      }
       return true
     })
 }
@@ -271,9 +347,10 @@ const publicFields = (fields: z.infer<typeof engineFieldSchema>[]) => fields.map
 
 /** Validate the engine preview against the request; the PNG is returned separately. */
 export function parseFormAuthorPreview(value: unknown, fields: FormAuthorFields,
-  previewPageNumber: number, sourceSha256: string): { pngBase64: string; metadata: object } {
+  previewPageNumber: number, sourceSha256: string,
+  tabOrderMode: FormAuthorTabOrderMode = 'explicit'): { pngBase64: string; metadata: object } {
   const result = enginePreviewSchema.parse(value)
-  if (result.source_sha256 !== sourceSha256 || !formAuthorMatches(result, fields, previewPageNumber)) {
+  if (result.source_sha256 !== sourceSha256 || !formAuthorMatches(result, fields, previewPageNumber, tabOrderMode)) {
     throw new Error('FORM_SOURCE_CHANGED')
   }
   const png = Buffer.from(result.page_png, 'base64')
@@ -287,6 +364,7 @@ export function parseFormAuthorPreview(value: unknown, fields: FormAuthorFields,
     metadata: {
       sourceSha256: result.source_sha256, previewId: result.preview_id,
       pageCount: result.page_count, previewPageNumber: result.preview_page_number,
+      ...(result.tab_order_mode ? { tabOrderMode: result.tab_order_mode } : {}),
       fields: publicFields(result.fields)
     }
   }
@@ -294,10 +372,11 @@ export function parseFormAuthorPreview(value: unknown, fields: FormAuthorFields,
 
 /** Validate the engine apply reply against the request that produced it. */
 export function parseFormAuthorApply(value: unknown, fields: FormAuthorFields,
-  previewPageNumber: number, sourceSha256: string, previewId: string): FormAuthorApply {
+  previewPageNumber: number, sourceSha256: string, previewId: string,
+  tabOrderMode: FormAuthorTabOrderMode = 'explicit'): FormAuthorApply {
   const result = engineApplySchema.parse(value)
   if (result.source_sha256 !== sourceSha256 || result.preview_id !== previewId ||
-      !formAuthorMatches(result, fields, previewPageNumber)) {
+      !formAuthorMatches(result, fields, previewPageNumber, tabOrderMode)) {
     throw new Error('FORM_SOURCE_CHANGED')
   }
   return result
@@ -307,6 +386,7 @@ export function publicFormAuthorApply(result: FormAuthorApply, outputPath: strin
   return {
     sourceSha256: result.source_sha256, previewId: result.preview_id,
     pageCount: result.page_count, previewPageNumber: result.preview_page_number,
+    ...(result.tab_order_mode ? { tabOrderMode: result.tab_order_mode } : {}),
     fields: publicFields(result.fields), outputPath, outputSha256: result.output_sha256
   }
 }
@@ -314,7 +394,7 @@ export function publicFormAuthorApply(result: FormAuthorApply, outputPath: strin
 const FORM_AUTHOR_ERRORS = new Set([
   'FORM_UNSAFE_DOCUMENT', 'FORM_UNSUPPORTED_FIELD', 'FORM_UNSUPPORTED_PAGE', 'FORM_SOURCE_CHANGED',
   'FORM_INVALID_VALUE', 'FORM_NAME_CONFLICT', 'FORM_OUTPUT_EXISTS', 'FORM_RENDER_MISMATCH',
-  'FORM_WRITE_FAILED', 'FORM_PROTECTED_FIELD', 'FORM_INVALID_DATE',
+  'FORM_WRITE_FAILED', 'FORM_PROTECTED_FIELD', 'FORM_INVALID_DATE', 'FORM_ACCESS_DENIED',
   'FORM_CALC_CYCLE', 'FORM_CALC_UNKNOWN_REF', 'FORM_CALC_DIV_ZERO',
   'FORM_CALC_OVERFLOW', 'FORM_CALC_INVALID_INPUT', 'FORM_CALC_INVALID_SPEC'
 ])
@@ -322,5 +402,10 @@ const FORM_AUTHOR_ERRORS = new Set([
 export function safeFormAuthorError(value: unknown): string {
   const message = typeof value === 'string' ? value : ''
   const code = message.match(/\bFORM_[A-Z_]+\b/)?.[0]
-  return code && FORM_AUTHOR_ERRORS.has(code) ? code : 'FORM_OPERATION_REFUSED'
+  if (code && FORM_AUTHOR_ERRORS.has(code)) return code
+  if (/approved|outside|allowlist/i.test(message)) return 'FORM_ACCESS_DENIED'
+  if (/already exists|overwrite|replace|same|EEXIST/i.test(message)) return 'FORM_OUTPUT_EXISTS'
+  if (/EACCES|EROFS|EPERM|permission denied|read-only/i.test(message)) return 'FORM_WRITE_FAILED'
+  if (/changed while|before publication/i.test(message)) return 'FORM_SOURCE_CHANGED'
+  return 'FORM_OPERATION_REFUSED'
 }

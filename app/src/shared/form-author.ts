@@ -253,7 +253,8 @@ export const formAuthorDraftFillSchema = z.strictObject({
   fields: z.array(formAuthorFieldSchema).min(1).max(FORM_AUTHOR_MAX_FIELDS).refine(distinctNames),
   preview_page_number: pageNumberSchema,
   tab_order_mode: formTabOrderModeSchema.optional(),
-  draft_values: z.record(z.string(), z.union([safeTextSchema, z.boolean()])),
+  draft_values: z.record(fieldNameSchema, z.union([safeTextSchema, z.boolean()]))
+    .refine(r => Object.keys(r).length <= FORM_AUTHOR_MAX_FIELDS, 'at most 100 draft values'),
   overrides: formOverridesRecordSchema.optional(),
   reset_overrides: formResetOverridesArraySchema.optional()
 }).refine(d => !d.overrides || !d.reset_overrides ||
@@ -271,6 +272,7 @@ export const formAuthorNativePreviewSchema = z.object({
   page_count: pageCountSchema,
   source_sha256: shaSchema,
   preview_page_number: pageNumberSchema,
+  tab_order_mode: formTabOrderModeSchema.optional(),
   fields: z.array(z.object(fieldShape)).min(1).max(FORM_AUTHOR_MAX_FIELDS).refine(distinctNames),
   page_png: previewRaster
 })
@@ -280,6 +282,7 @@ export const formAuthorNativeApplySchema = z.object({
   page_count: pageCountSchema,
   source_sha256: shaSchema,
   preview_page_number: pageNumberSchema,
+  tab_order_mode: formTabOrderModeSchema.optional(),
   fields: z.array(z.object(fieldShape)).min(1).max(FORM_AUTHOR_MAX_FIELDS).refine(distinctNames),
   output_path: z.string().min(1),
   output_sha256: shaSchema

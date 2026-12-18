@@ -170,22 +170,50 @@ function batchPlan(raw: unknown, source: SourceGrant, allowEmpty = false): FormB
       throw new Error('The form field queue changed. Read the page and queue it again.')
   }
   const listedFields = [...source.listings.values()].flatMap(l => l.fields)
+  const totalPages = source.listing?.page_count ?? [...source.listings.values()][0]?.page_count
+  const allPagesListed = totalPages !== undefined && source.listings.size >= totalPages
   const resetSet = new Set(plan.reset_overrides ?? [])
   if (plan.overrides) {
     for (const [k, v] of Object.entries(plan.overrides)) {
       if (resetSet.has(k) || typeof v !== 'string' || v.length > FORM_TEXT_LIMIT || !/^[\x20-\x7e]*$/.test(v))
         throw new Error('Check override field names and printable ASCII values.')
-      const f = listedFields.find(item => (item.name ?? item.label) === k)
+      const f = listedFields.find(item => item.name === k)
+      if (!f && allPagesListed)
+        throw new Error('Overrides apply only to calculated fields that allow overrides.')
       if (f && (f.kind !== 'text' || !f.calculation || f.allow_override === false))
         throw new Error('Overrides apply only to calculated fields that allow overrides.')
     }
   }
   for (const k of resetSet) {
-    const f = listedFields.find(item => (item.name ?? item.label) === k)
+    const f = listedFields.find(item => item.name === k)
+    if (!f && allPagesListed)
+      throw new Error('Reset targets must be calculated text fields.')
     if (f && (f.kind !== 'text' || !f.calculation))
       throw new Error('Reset targets must be calculated text fields.')
   }
   return plan
+}
+
+function verifyOverridesInReply(
+  recalculated: readonly { name: string; after: string; overridden: boolean }[] | undefined,
+  plan: Pick<FormBatchPlan, 'overrides' | 'reset_overrides'>,
+  listedFields: readonly { name?: string; format?: FormCopyFields['fields'][number]['format'] }[]
+): void {
+  if (!plan.overrides && !plan.reset_overrides) return
+  const byName = new Map((recalculated ?? []).map(r => [r.name, r]))
+  const metaByName = new Map(listedFields.filter(f => f.name).map(f => [f.name!, f]))
+  for (const [key, reqVal] of Object.entries(plan.overrides ?? {})) {
+    const rec = byName.get(key)
+    const meta = metaByName.get(key)
+    if (!rec || rec.overridden !== true ||
+        !valuesMatchFormRequest('text', reqVal, rec.after, { format: meta?.format }))
+      throw new Error('The form packet preview did not apply the requested override.')
+  }
+  for (const key of plan.reset_overrides ?? []) {
+    const rec = byName.get(key)
+    if (!rec || rec.overridden !== false)
+      throw new Error('The form packet preview did not clear the reset override.')
+  }
 }
 
 function sameOverrides(a?: Record<string, string>, b?: Record<string, string>): boolean {
@@ -241,19 +269,7 @@ function nativeBatch(raw: unknown, plan: FormBatchPlan, source: SourceGrant): Fo
         actual.rect.some((value, rectIndex) => value !== original.rect[rectIndex]))
       throw new Error('The form packet preview does not match the queued fields.')
   }
-  if (plan.overrides || plan.reset_overrides) {
-    const byName = new Map((result.recalculated ?? []).map(r => [r.name, r]))
-    for (const key of Object.keys(plan.overrides ?? {})) {
-      const rec = byName.get(key)
-      if (!rec || rec.overridden !== true)
-        throw new Error('The form packet preview did not apply the requested override.')
-    }
-    for (const key of plan.reset_overrides ?? []) {
-      const rec = byName.get(key)
-      if (!rec || rec.overridden !== false)
-        throw new Error('The form packet preview did not clear the reset override.')
-    }
-  }
+  verifyOverridesInReply(result.recalculated, plan, [...source.listings.values()].flatMap(l => l.fields))
   return result
 }
 
@@ -488,6 +504,7 @@ export function registerFormCopyIpc({ assertTrusted, runEngine, dialog, hiddenDe
     const listedCount = [...source.listings.values()][0]?.page_count
     if (listedCount !== undefined && checked.data.page_count !== listedCount)
       throw new Error('The calculation preview could not be verified.')
+    verifyOverridesInReply(checked.data.recalculated, plan, [...source.listings.values()].flatMap(l => l.fields))
     return checked.data
   })
 

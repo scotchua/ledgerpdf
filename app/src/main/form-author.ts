@@ -151,21 +151,45 @@ function sameFields(a: readonly FormAuthorField[], b: readonly FormAuthorField[]
 function partialObjectMatch(
   expected: Record<string, unknown>,
   actual: Record<string, unknown>,
-  allowedEngineDefaults: ReadonlySet<string> = new Set()
+  allowedEngineDefaults: ReadonlyMap<string, (val: unknown) => boolean> = new Map()
 ): boolean {
   const expKeys = Object.keys(expected).filter(k => expected[k] !== undefined)
   const actKeys = Object.keys(actual).filter(k => actual[k] !== undefined)
   return expKeys.every(k => Object.prototype.hasOwnProperty.call(actual, k) && deepSame(expected[k], actual[k])) &&
-    actKeys.every(k => Object.prototype.hasOwnProperty.call(expected, k) || allowedEngineDefaults.has(k))
+    actKeys.every(k => {
+      if (Object.prototype.hasOwnProperty.call(expected, k)) return true
+      const check = allowedEngineDefaults.get(k)
+      return check ? check(actual[k]) : false
+    })
 }
 
-const FORMAT_ENGINE_DEFAULTS = new Set([
-  'currency_symbol', 'decimals', 'rounding', 'thousands_sep', 'negative_style', 'blank_on_zero', 'trailing_percent', 'date_format'
+const FORMAT_ENGINE_DEFAULTS = new Map<string, (v: unknown) => boolean>([
+  ['currency_symbol', v => v === '$'],
+  ['decimals', v => v === 2],
+  ['rounding', v => v === 'half_up'],
+  ['thousands_sep', v => v === true],
+  ['negative_style', v => v === 'minus'],
+  ['date_format', v => v === 'YYYY-MM-DD']
 ])
-const CALC_ENGINE_DEFAULTS = new Set([
-  'blank_mode', 'rounding', 'decimals', 'zero_denominator', 'scale', 'dependencies'
-])
-const OPTION_ENGINE_DEFAULTS = new Set(['page_number'])
+
+function calcEngineDefaultsFor(calc: Record<string, unknown>): ReadonlyMap<string, (v: unknown) => boolean> {
+  const op = String(calc.op ?? '')
+  const defaultBlank = (op === 'sum' || op === 'difference' || op === 'product') ? 'skip' : 'propagate_blank'
+  return new Map<string, (v: unknown) => boolean>([
+    ['blank_mode', v => v === defaultBlank],
+    ['rounding', v => v === 'half_up'],
+    ['decimals', v => v === 2],
+    ['zero_denominator', v => v === 'error'],
+    ['scale', v => v === '1'],
+    ['dependencies', v => Array.isArray(v) && v.every(item => typeof item === 'string' && item.length > 0)]
+  ])
+}
+
+function optionEngineDefaultsFor(fieldPageNumber: number): ReadonlyMap<string, (v: unknown) => boolean> {
+  return new Map<string, (v: unknown) => boolean>([
+    ['page_number', v => v === fieldPageNumber]
+  ])
+}
 
 function engineFieldsMatch(echoed: readonly FormAuthorField[], requested: readonly FormAuthorField[]): boolean {
   if (echoed.length !== requested.length) return false
@@ -188,16 +212,18 @@ function engineFieldsMatch(echoed: readonly FormAuthorField[], requested: readon
       return false
     }
     if (r.calculation !== undefined) {
+      const calcRec = r.calculation as Record<string, unknown>
       if (!e.calculation || !partialObjectMatch(
-        r.calculation as Record<string, unknown>, e.calculation as Record<string, unknown>, CALC_ENGINE_DEFAULTS))
+        calcRec, e.calculation as Record<string, unknown>, calcEngineDefaultsFor(calcRec)))
         return false
     } else if (e.calculation !== undefined) {
       return false
     }
     if (r.options !== undefined) {
+      const optDefs = optionEngineDefaultsFor(r.page_number)
       if (!e.options || e.options.length !== r.options.length ||
           !r.options.every((opt, j) => partialObjectMatch(
-            opt as Record<string, unknown>, e.options![j] as Record<string, unknown>, OPTION_ENGINE_DEFAULTS)))
+            opt as Record<string, unknown>, e.options![j] as Record<string, unknown>, optDefs)))
         return false
     } else if (e.options !== undefined) {
       return false
@@ -238,6 +264,7 @@ function matchesPreview(raw: unknown, source: SourceGrant, plan: FormAuthorPlan)
   if (!parsed.success || !inspected || parsed.data.page_count !== source.pageCount ||
       parsed.data.source_sha256 !== source.sha256 ||
       parsed.data.preview_page_number !== plan.preview_page_number ||
+      (parsed.data.tab_order_mode ?? 'explicit') !== (plan.tab_order_mode ?? 'explicit') ||
       !engineFieldsMatch(parsed.data.fields, plan.fields))
     throw refuse('The form preview does not match these fields. Preview again.', true)
   const size = rasterMatchesDisplay(parsed.data.page_png, inspected.info.display_size)
@@ -260,6 +287,7 @@ function matchesApply(raw: unknown, source: SourceGrant, pin: NonNullable<Source
       parsed.data.preview_id !== pin.result.preview_id || parsed.data.page_count !== source.pageCount ||
       parsed.data.source_sha256 !== source.sha256 ||
       parsed.data.preview_page_number !== pin.plan.preview_page_number ||
+      (parsed.data.tab_order_mode ?? 'explicit') !== (pin.plan.tab_order_mode ?? 'explicit') ||
       !engineFieldsMatch(parsed.data.fields, pin.plan.fields))
     throw refuse('The engine reported a save, but the fillable PDF could not be verified. Check the destination before trying again.')
   return parsed.data.output_sha256
