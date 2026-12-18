@@ -5584,6 +5584,13 @@ button.preflight-anyway.armed:hover:not(:disabled) {
 .form-copy-foot { border-top: 1px solid var(--border); padding-top: 8px; font-size: 12px; color: var(--muted); }
 .form-copy-saved { display: grid; gap: 12px; padding: 24px 0; }
 .form-copy-saved p { overflow-wrap: anywhere; user-select: text; }
+.form-copy-deps { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; }
+.form-copy-calc-box, .form-copy-calc-preview, .form-copy-recalc-list { display: grid; gap: 6px; padding: 8px; border: 1px solid var(--border); border-radius: 6px; font-size: 13px; }
+.form-copy-calc-preview ul, .form-copy-recalc-list ul { margin: 0; padding-left: 18px; display: grid; gap: 3px; }
+@media (prefers-contrast: more) {
+  .form-copy-workspace, .form-copy-queue, .form-copy-field-box { border-width: 2px; border-color: CanvasText; }
+  .form-copy-field-box.is-selected { outline: 3px solid Highlight; }
+}
 @media (pointer: coarse), (max-width: 820px) {
   .form-copy-backdrop { padding: 0; }
   .form-copy-workspace { width: 100%; min-height: 100dvh; max-height: 100dvh; border: 0; border-radius: 0; padding: 12px; }
