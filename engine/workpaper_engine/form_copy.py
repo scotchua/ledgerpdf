@@ -145,13 +145,39 @@ def _preflight(pdf) -> dict | None:
         _refuse("FORM_UNSAFE_DOCUMENT", "Signed, scripted or dynamic forms are not supported.")
 
     calc_meta = parse_ledger_calc_metadata(acro.get(Name("/LedgerCalc")))
+    allowed_js_objgens: set[tuple[int, int]] = set()
+    field_tree_objgens: set[tuple[int, int]] = set()
+
+    def _collect_field_tree(node, depth: int = 0) -> None:
+        if depth > MAX_FIELD_DEPTH or not isinstance(node, Dictionary):
+            return
+        field_tree_objgens.add(_key(node))
+        aa = node.get(Name("/AA"))
+        if aa is not None:
+            if not is_allowlisted_aa_dict(aa):
+                _refuse("FORM_UNSAFE_DOCUMENT", "Scripted forms are not supported.")
+            if aa.objgen[0] > 0:
+                allowed_js_objgens.add(tuple(aa.objgen))
+            for action in aa.values():
+                if isinstance(action, Dictionary) and action.objgen[0] > 0:
+                    allowed_js_objgens.add(tuple(action.objgen))
+        kids = node.get(Name("/Kids"))
+        if isinstance(kids, Array):
+            for kid in kids:
+                _collect_field_tree(kid, depth + 1)
+
+    for top_node in acro.Fields:
+        _collect_field_tree(top_node, 0)
+
     if Name("/CO") in acro:
         co = acro.get(Name("/CO"))
         if not isinstance(co, Array) or not co:
             _refuse("FORM_UNSAFE_DOCUMENT", "Scripted calculation order is not supported.")
-        if calc_meta is None:
-            # Accept /CO only when all field /AA scripts obey the LedgerPDF allowlist.
-            pass
+        for co_item in co:
+            if not isinstance(co_item, Dictionary) or _key(co_item) not in field_tree_objgens:
+                _refuse("FORM_UNSAFE_DOCUMENT", "Calculation order references an unknown object.")
+            if Name("/AA") in co_item and not is_allowlisted_aa_dict(co_item[Name("/AA")]):
+                _refuse("FORM_UNSAFE_DOCUMENT", "Calculation order contains unallowlisted scripts.")
     names = root.get(Name("/Names"))
     if isinstance(names, Dictionary) and Name("/JavaScript") in names:
         _refuse("FORM_UNSAFE_DOCUMENT", "Scripted forms are not supported.")
@@ -162,8 +188,18 @@ def _preflight(pdf) -> dict | None:
         if isinstance(obj, (Dictionary, Stream)):
             if Name("/ByteRange") in obj or obj.get(Name("/Type")) == Name("/Sig") or Name("/OC") in obj:
                 _refuse("FORM_UNSAFE_DOCUMENT", "Signed, scripted or optional-content forms are not supported.")
+            if Name("/A") in obj:
+                act = obj.get(Name("/A"))
+                if isinstance(act, Dictionary) and (
+                    act.get(Name("/S")) == Name("/JavaScript")
+                    or Name("/JS") in act
+                    or Name("/JavaScript") in act
+                ):
+                    _refuse("FORM_UNSAFE_DOCUMENT", "Signed, scripted or optional-content forms are not supported.")
             if Name("/JavaScript") in obj or Name("/JS") in obj:
-                # Only allow /JS when inside an allowlisted field /AA action dictionary.
+                # Accept ONLY indirect /JS actions inside an allowlisted field/widget /AA.
+                if tuple(obj.objgen) not in allowed_js_objgens:
+                    _refuse("FORM_UNSAFE_DOCUMENT", "Signed, scripted or optional-content forms are not supported.")
                 if not (obj.get(Name("/S")) == Name("/JavaScript") and set(obj.keys()) <= {"/Type", "/S", "/JS"}):
                     _refuse("FORM_UNSAFE_DOCUMENT", "Signed, scripted or optional-content forms are not supported.")
     try:
@@ -320,7 +356,8 @@ def _fields(pdf, digest: str) -> list[dict]:
         desc = _part(node.get(Name("/TU"))) if node.get(Name("/TU")) is not None else None
 
         if radio_widgets is not None:
-            if flags & ~_RADIO_SAFE_FLAGS or ((flags & 1) and calc_meta is None) or ancestor_selected or \
+            has_radio_meta = name in meta_fields and isinstance(meta_fields[name], dict) and meta_fields[name].get("kind") == "radio"
+            if flags & ~_RADIO_SAFE_FLAGS or ((flags & 1) and not has_radio_meta) or ancestor_selected or \
                     any(key in node for key in (Name("/Opt"), Name("/I"), Name("/AS"))):
                 _refuse("FORM_UNSUPPORTED_FIELD", "This radio group has unsupported flags or option mapping.")
             pages_seen = set()
@@ -333,9 +370,8 @@ def _fields(pdf, digest: str) -> list[dict]:
                 seen_widgets.add(child_key)
                 page_index, actual = widgets[child_key]
                 pages_seen.add(page_index)
-                if len(pages_seen) > 1 and name not in meta_fields and "radio" not in (fmeta.get("kind") or ""):
-                    # Keep legacy refusal unless multi-page radio authored by LedgerPDF (or all options checked cleanly).
-                    pass
+                if len(pages_seen) > 1 and not has_radio_meta:
+                    _refuse("FORM_UNSUPPORTED_FIELD", "Radio widgets on different pages are unsupported.")
                 if child.get(Name("/P")) is not None and _key(child.P) != _key(pdf.pages[page_index].obj):
                     _refuse("FORM_UNSUPPORTED_FIELD", "A radio widget points to another page.")
                 annot_flags = _flags(child.get(Name("/F"), 0))
@@ -359,7 +395,7 @@ def _fields(pdf, digest: str) -> list[dict]:
                 visual, _, _, _ = _rect(child, pdf.pages[page_index])
                 options.append({"value": value, "label": option_label, "rect": visual,
                                 "page_index": page_index, "widget": actual, "on_state": on})
-            if len(pages_seen) > 1 and calc_meta is None:
+            if len(pages_seen) > 1 and not has_radio_meta:
                 _refuse("FORM_UNSUPPORTED_FIELD", "Radio widgets on different pages are unsupported.")
             if any(option["value"] == other["label"] and option is not other
                    for option in options for other in options):
@@ -669,10 +705,8 @@ def _text_ap_widget(item, widget, page_rotate: int, unit: float, new_value: str 
 def _text_ap(item, new_value: str | None = None):
     w_entries = item.get("widgets")
     if w_entries and len(w_entries) > 1:
-        res = None
-        for entry in w_entries:
-            res = _text_ap_widget(item, entry["widget"], entry["rotate"], entry["unit"], new_value)
-        return res
+        results = [_text_ap_widget(item, entry["widget"], entry["rotate"], entry["unit"], new_value) for entry in w_entries]
+        return results[0]
     return _text_ap_widget(item, item["widget"], item.get("rotate", 0), item.get("unit", 1.0), new_value)
 
 
@@ -1062,6 +1096,8 @@ def _choose(command: dict, fields: list[dict], page_index: int):
         _refuse("FORM_PROTECTED_FIELD", "Blank signature slots cannot be filled without a signature flow.")
     if item.get("read_only"):
         _refuse("FORM_PROTECTED_FIELD", "This read-only field cannot be edited directly.")
+    if (item.get("meta") or {}).get("calculation") is not None:
+        _refuse("FORM_PROTECTED_FIELD", "Calculated fields cannot be edited directly; submit an override instead.")
     wanted = command.get("value")
     if item["kind"] == "text":
         wanted = _ascii(wanted)
@@ -1190,7 +1226,7 @@ def _verify_visual_changes(before, after, display_size, changes, page_fields, se
     difference = ImageChops.difference(before, after)
     widget_boxes = {}
     for item in page_fields:
-        positions = item["options"] if item["kind"] == "radio" else [{"value": None, "rect": item["rect"]}]
+        positions = item["options"] if item["kind"] == "radio" else [{"value": item.get("widget_key"), "rect": item["rect"]}]
         for position in positions:
             widget_boxes[item["id"], position["value"]] = _render_box(position["rect"], before.size)
     fields_by_id = {item["id"]: item for item in page_fields}
@@ -1203,11 +1239,11 @@ def _verify_visual_changes(before, after, display_size, changes, page_fields, se
             changed_values = [row["after"]] + ([row["before"]] if row["before"] else [])
             targets = [option for option in options if option["value"] in changed_values]
             if not targets:
-                continue
+                _refuse("FORM_RENDER_MISMATCH", "The saved radio state is missing.")
             target_keys = {(field_id, o["value"]) for o in targets}
         else:
-            targets = [{"rect": row["rect"], "value": None}]
-            target_keys = {(field_id, None)}
+            targets = [{"rect": row["rect"], "value": row.get("widget_key")}]
+            target_keys = {(field_id, row.get("widget_key"))}
         for target in targets:
             key = (field_id, target["value"])
             border = _render_box(target["rect"], before.size, pad=3)
@@ -1243,69 +1279,110 @@ def _verify_visual_changes(before, after, display_size, changes, page_fields, se
     return images
 
 
+def _validate_override_requests(
+    fields: list[dict],
+    overrides: object,
+    reset_overrides: object,
+) -> tuple[dict[str, str], list[str]]:
+    """Validate overrides and reset_overrides strictly against listed calculated text fields."""
+    if overrides is not None and not isinstance(overrides, dict):
+        _refuse("FORM_INVALID_VALUE", "overrides must be a field-name mapping.")
+    if reset_overrides is not None and not isinstance(reset_overrides, list):
+        _refuse("FORM_INVALID_VALUE", "reset_overrides must be a list of field names.")
+    ov_map = overrides if overrides is not None else {}
+    rst_list = reset_overrides if reset_overrides is not None else []
+    if len(ov_map) > 100 or len(rst_list) > 100:
+        _refuse("FORM_INVALID_VALUE", "Too many override or reset targets.")
+    by_name = {f["name"]: f for f in fields}
+    norm_ov: dict[str, str] = {}
+    norm_rst: list[str] = []
+    for raw_k, raw_v in ov_map.items():
+        if not isinstance(raw_k, str) or not raw_k or len(raw_k) > 120:
+            _refuse("FORM_INVALID_VALUE", "Override field name must be a valid field identifier.")
+        target = by_name.get(raw_k)
+        fmeta = (target.get("meta") or {}) if target else {}
+        if target is None or fmeta.get("calculation") is None:
+            _refuse("FORM_CALC_UNKNOWN_REF", f"Override target '{raw_k}' is not a calculated field.")
+        if target["kind"] != "text":
+            _refuse("FORM_PROTECTED_FIELD", f"Override target '{raw_k}' cannot be overridden.")
+        if fmeta.get("allow_override", True) is False:
+            _refuse("FORM_CALC_INVALID_SPEC", f"Field '{raw_k}' does not allow manual overrides.")
+        norm_ov[raw_k] = _ascii(raw_v)
+    seen_rst: set[str] = set()
+    for raw_k in rst_list:
+        if not isinstance(raw_k, str) or not raw_k or len(raw_k) > 120:
+            _refuse("FORM_INVALID_VALUE", "Reset override field name must be a valid field identifier.")
+        if raw_k in norm_ov:
+            _refuse("FORM_INVALID_VALUE", f"Field '{raw_k}' cannot appear in both overrides and reset_overrides.")
+        target = by_name.get(raw_k)
+        fmeta = (target.get("meta") or {}) if target else {}
+        if target is None or fmeta.get("calculation") is None:
+            _refuse("FORM_CALC_UNKNOWN_REF", f"Reset target '{raw_k}' is not a calculated field.")
+        if raw_k not in seen_rst:
+            seen_rst.add(raw_k)
+            norm_rst.append(raw_k)
+    return norm_ov, norm_rst
+
+
 def _run_document_calcs(fields: list[dict], proposed_values: dict[str, object],
-                        overrides: dict[str, object] | None,
-                        reset_overrides: list[str] | None) -> dict | None:
+                        overrides: object,
+                        reset_overrides: object) -> dict | None:
+    norm_ov, norm_rst = _validate_override_requests(fields, overrides, reset_overrides)
     has_calcs = any((f.get("meta") or {}).get("calculation") is not None for f in fields)
-    if not has_calcs and not overrides and not reset_overrides:
+    if not has_calcs and not norm_ov and not norm_rst:
         return None
     calc_inputs = []
     for f in fields:
         fmeta = f.get("meta") or {}
         val = proposed_values.get(f["name"], f["value"])
+        if f["kind"] == "checkbox":
+            calc_val: str = "1" if val is True else ("0" if val is False else str(val))
+        else:
+            calc_val = str(val)
         calc_inputs.append({
             "name": f["name"],
             "kind": f["kind"],
-            "value": "" if isinstance(val, bool) else str(val),
+            "value": calc_val,
             "format": fmeta.get("format"),
             "date_format": fmeta.get("date_format"),
             "calculation": fmeta.get("calculation"),
             "allow_override": fmeta.get("allow_override", True),
             "overridden": bool(fmeta.get("overridden", False)),
         })
-    return evaluate_form(calc_inputs, overrides=overrides, reset_overrides=reset_overrides)
+    return evaluate_form(calc_inputs, overrides=norm_ov, reset_overrides=norm_rst)
 
 
 def form_calc_preview(command: dict) -> dict:
     """Read-only full-document calculation & dependency inspection preview."""
     if not isinstance(command, dict):
         _refuse("FORM_INVALID_VALUE", "Send one calculation preview request.")
-    data, digest = _snapshot(command.get("path"), command.get("source_sha256"))
-    changes = command.get("changes") or []
-    overrides = command.get("overrides") or {}
-    reset_overrides = command.get("reset_overrides") or []
-    if not isinstance(changes, list) or not isinstance(overrides, dict) or not isinstance(reset_overrides, list):
-        _refuse("FORM_INVALID_VALUE", "Malformed changes, overrides or reset_overrides.")
+    data, digest = _snapshot(command.get("path"), _sha(command.get("source_sha256")))
+    changes = command.get("changes") if "changes" in command else []
+    if not isinstance(changes, list) or len(changes) > 24:
+        _refuse("FORM_INVALID_VALUE", "Send between 0 and 24 valid field changes.")
+    overrides = command.get("overrides")
+    reset_overrides = command.get("reset_overrides")
 
     with _open(data) as pdf:
         fields = _fields(pdf, digest)
         _values(fields)
+        _validate_override_requests(fields, overrides, reset_overrides)
         proposed: dict[str, object] = {}
         for ch in changes:
             if not isinstance(ch, dict):
                 _refuse("FORM_INVALID_VALUE", "Invalid draft change.")
             p_idx = _page(ch, len(pdf.pages))
             item, wanted = _choose(ch, fields, p_idx)
+            if item["name"] in proposed:
+                _refuse("FORM_INVALID_VALUE", "Each field can appear only once in the proposed changes.")
             proposed[item["name"]] = wanted
         try:
-            calc_inputs = []
-            for f in fields:
-                fmeta = f.get("meta") or {}
-                val = proposed.get(f["name"], f["value"])
-                calc_inputs.append({
-                    "name": f["name"],
-                    "kind": f["kind"],
-                    "value": "" if isinstance(val, bool) else str(val),
-                    "format": fmeta.get("format"),
-                    "date_format": fmeta.get("date_format"),
-                    "calculation": fmeta.get("calculation"),
-                    "allow_override": fmeta.get("allow_override", True),
-                    "overridden": bool(fmeta.get("overridden", False)),
-                })
-            evaluated = evaluate_form(calc_inputs, overrides=overrides, reset_overrides=reset_overrides)
+            evaluated = _run_document_calcs(fields, proposed, overrides, reset_overrides)
         except FormCalcError as exc:
             _refuse(exc.code, exc.detail)
             raise AssertionError("unreachable")
+        if evaluated is None:
+            return {"source_sha256": digest, "page_count": len(pdf.pages), "order": [], "recalculated": []}
         by_name = {f["name"]: f for f in fields}
         recalculated = []
         for rec in evaluated["calculated"]:
@@ -1338,10 +1415,6 @@ def _edited(command: dict, *, apply: bool, batch: bool = False) -> dict:
             (len(requests) == 0 and not (batch and has_override_ops)) or
             not all(isinstance(row, dict) for row in requests)):
         _refuse("FORM_INVALID_VALUE", "Choose between one and 24 distinct form fields.")
-    if overrides is not None and not isinstance(overrides, dict):
-        _refuse("FORM_INVALID_VALUE", "overrides must be a field-name mapping.")
-    if reset_overrides is not None and not isinstance(reset_overrides, list):
-        _refuse("FORM_INVALID_VALUE", "reset_overrides must be a list of field names.")
 
     source, digest = _snapshot(command.get("path"), _sha(command.get("source_sha256")))
     rows, by_page, proposed = [], {}, {}
@@ -1350,6 +1423,7 @@ def _edited(command: dict, *, apply: bool, batch: bool = False) -> dict:
     with _open(source) as pdf:
         fields = _fields(pdf, digest)
         _values(fields)
+        norm_ov, norm_rst = _validate_override_requests(fields, overrides, reset_overrides)
         count = len(pdf.pages)
         pages_before = [_page_signature(page) for page in pdf.pages]
         original = {f["name"]: (_field_shape(f), f["value"], _appearance_digest(f)) for f in fields}
@@ -1368,9 +1442,10 @@ def _edited(command: dict, *, apply: bool, batch: bool = False) -> dict:
                         "options": p_opts,
                     })
             elif field.get("widgets"):
-                for w in field["widgets"]:
+                for w_idx, w in enumerate(field["widgets"]):
                     page_fields.setdefault(w["page_index"], []).append({
                         "id": field["id"],
+                        "widget_key": f"{w['page_index']}:{w_idx}",
                         "rect": w["rect"],
                         "kind": field["kind"],
                         "options": [],
@@ -1378,6 +1453,7 @@ def _edited(command: dict, *, apply: bool, batch: bool = False) -> dict:
             else:
                 page_fields.setdefault(field["page_index"], []).append({
                     "id": field["id"],
+                    "widget_key": None,
                     "rect": field["rect"],
                     "kind": field["kind"],
                     "options": field.get("options", []),
@@ -1395,10 +1471,16 @@ def _edited(command: dict, *, apply: bool, batch: bool = False) -> dict:
                 matched_w = next((w for w in item["widgets"] if w["page_index"] == index), None)
                 if matched_w:
                     target_rect = matched_w["rect"]
-            row = {"page_index": index, "field_id": item["id"], "label": item["label"],
-                   "kind": item["kind"], "rect": target_rect, "before": item["value"], "after": wanted}
+            row: dict = {"page_index": index, "field_id": item["id"], "label": item["label"],
+                         "kind": item["kind"], "rect": target_rect, "before": item["value"], "after": wanted}
+            fmeta_row = item.get("meta") or {}
+            if batch:
+                if fmeta_row.get("format"):
+                    row["format"] = fmeta_row["format"]
+                if fmeta_row.get("date_format"):
+                    row["date_format"] = fmeta_row["date_format"]
             rows.append(row)
-            # Register every widget of this field in visual diff verification (handles multi-page widgets/radios).
+            # Register every widget of this field in visual diff verification (handles multi-page & same-page widgets/radios).
             if item["kind"] == "radio":
                 changed_vals = {wanted} | ({item["value"]} if item["value"] else set())
                 for opt in item["options"]:
@@ -1407,17 +1489,23 @@ def _edited(command: dict, *, apply: bool, batch: bool = False) -> dict:
                         by_page.setdefault(p_idx, []).append({**row, "page_index": p_idx, "rect": opt["rect"]})
                         display_sizes[p_idx] = _geometry(pdf.pages[p_idx])[1].display_size
             elif item.get("widgets") and len(item["widgets"]) > 1:
-                for w in item["widgets"]:
-                    by_page.setdefault(w["page_index"], []).append({**row, "page_index": w["page_index"], "rect": w["rect"]})
+                for w_idx, w in enumerate(item["widgets"]):
+                    by_page.setdefault(w["page_index"], []).append({
+                        **row, "page_index": w["page_index"], "rect": w["rect"],
+                        "widget_key": f"{w['page_index']}:{w_idx}",
+                    })
                     display_sizes[w["page_index"]] = _geometry(pdf.pages[w["page_index"]])[1].display_size
             else:
-                by_page.setdefault(index, []).append(row)
+                wkey = "0:0" if item.get("widgets") else None
+                if item.get("widgets") and len(item["widgets"]) == 1:
+                    wkey = f"{item['widgets'][0]['page_index']}:0"
+                by_page.setdefault(index, []).append({**row, "widget_key": wkey})
                 display_sizes[index] = _geometry(pdf.pages[index])[1].display_size
             proposed[item["name"]] = wanted
             selections.append((item, wanted))
 
         try:
-            calc_res = _run_document_calcs(fields, proposed, overrides, reset_overrides)
+            calc_res = _run_document_calcs(fields, proposed, norm_ov, norm_rst)
         except FormCalcError as exc:
             _refuse(exc.code, exc.detail)
             raise AssertionError("unreachable")
@@ -1442,26 +1530,33 @@ def _edited(command: dict, *, apply: bool, batch: bool = False) -> dict:
                     "dependencies": rec["dependencies"],
                 }
                 recalculated_rows.append(recalc_entry)
+                if rec["overridden"] and Name("/AA") in c_item["field"]:
+                    aa_field = Dictionary(c_item["field"][Name("/AA")])
+                    if Name("/C") in aa_field:
+                        del aa_field[Name("/C")]
+                        c_item["field"][Name("/AA")] = aa_field
                 if new_val != c_item["value"]:
                     _text_ap(c_item, new_val)
                     proposed[c_item["name"]] = new_val
                     calc_updates.append((c_item, new_val))
-                    for w in c_item.get("widgets", [{"page_index": c_item["page_index"], "rect": c_item["rect"]}]):
+                    for w_idx, w in enumerate(c_item.get("widgets", [{"page_index": c_item["page_index"], "rect": c_item["rect"]}])):
                         p_idx = w["page_index"]
+                        wkey = f"{p_idx}:{w_idx}" if c_item.get("widgets") else None
                         vis_row = {"page_index": p_idx, "field_id": c_item["id"], "label": c_item["label"],
-                                   "kind": c_item["kind"], "rect": w["rect"], "before": c_item["value"], "after": new_val}
+                                   "kind": c_item["kind"], "rect": w["rect"], "before": c_item["value"], "after": new_val,
+                                   "widget_key": wkey}
                         by_page.setdefault(p_idx, []).append(vis_row)
                         display_sizes[p_idx] = _geometry(pdf.pages[p_idx])[1].display_size
 
         values = [[row["page_index"], row["field_id"], row["after"]] for row in rows]
         if batch:
             token_base: list = [digest, "form_batch_v1", values]
-            if has_override_ops:
-                token_base.extend([overrides or {}, reset_overrides or []])
+            if norm_ov or norm_rst:
+                token_base.extend([norm_ov, norm_rst])
         else:
             token_base = [digest, *values[0]]
-            if has_override_ops:
-                token_base.extend([overrides or {}, reset_overrides or []])
+            if norm_ov or norm_rst:
+                token_base.extend([norm_ov, norm_rst])
         preview_id = sha256(json.dumps(token_base, separators=(",", ":"), sort_keys=True).encode()).hexdigest()
         if apply and command.get("preview_id") != preview_id:
             _refuse("FORM_SOURCE_CHANGED", "The preview changed. Preview these fields again.")
@@ -1477,8 +1572,8 @@ def _edited(command: dict, *, apply: bool, batch: bool = False) -> dict:
                 shape, old_value, _ = original[item["name"]]
                 original[item["name"]] = (shape, old_value, _appearance_digest(item))
 
-        # Persist updated override flags cleanly in /AcroForm /LedgerCalc if present.
-        if calc_res is not None:
+        # Persist updated override flags cleanly in /AcroForm /LedgerCalc only when calculations exist.
+        if calc_res is not None and any((f.get("meta") or {}).get("calculation") is not None for f in fields):
             acro = pdf.Root.AcroForm
             parsed_meta = parse_ledger_calc_metadata(acro.get(Name("/LedgerCalc"))) or {"fields": {}}
             mfields = dict(parsed_meta.get("fields") or {})

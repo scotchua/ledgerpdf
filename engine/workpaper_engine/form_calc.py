@@ -1,9 +1,10 @@
-"""Deterministic Decimal calculation, date/number formatting, and allowlisted
-AcroForm action support (FORM-05).
+"""Deterministic local Decimal calculation, date/number formatting, and
+allowlisted AcroForm action support (FORM-05).
 
 Design invariants:
-- Pure exact ``decimal.Decimal`` arithmetic; never uses ``eval`` or executes
-  embedded PDF JavaScript.
+- Fixed 28-digit local-context ``decimal.Decimal`` arithmetic (bounded 15-digit
+  integer magnitude and up to 12 input fractional digits); never uses ``eval``
+  or executes embedded PDF JavaScript.
 - Strictly distinguishes missing/blank inputs (``None`` / ``""``) from zero
   (``0`` / ``"0.00"``).
 - Evaluates calculated fields in topological dependency order, rejecting cycles,
@@ -11,9 +12,11 @@ Design invariants:
   or calendar date inputs with structured per-field diagnostics.
 - Supports transparent per-field overrides and resets while keeping calculated
   provenance intact.
-- Only a strictly anchored allowlist of Adobe-compatible formatting/simple
-  calculation JS templates may appear in ``/AA`` dictionaries; empty or arbitrary
-  ``/AA`` scripts are rejected.
+- Emits an anchored allowlist of Adobe-compatible formatting/simple calculation
+  JS templates in ``/AA`` ONLY when Acrobat semantics match LedgerPDF's exact
+  Decimal rules (e.g. ``half_up`` rounding, no product constants, and no
+  override-enabled calculated outputs); empty or arbitrary ``/AA`` scripts are
+  rejected.
 """
 from __future__ import annotations
 
@@ -36,10 +39,18 @@ from typing import Any
 
 MAX_MAGNITUDE = Decimal("999999999999999.999999")
 MAX_DECIMALS = 6
+MAX_INPUT_FRACTION_DIGITS = 12
 MAX_FORMULA_CHARS = 512
 MAX_AST_NODES = 128
 MAX_AST_DEPTH = 16
+MAX_LEDGER_META_BYTES = 65536
 LEDGER_CALC_VERSION = 1
+
+_ENGLISH_MONTHS = (
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+)
+_MONTH_TO_NUM = {m: i + 1 for i, m in enumerate(_ENGLISH_MONTHS)}
 
 ROUNDING_MODES: dict[str, str] = {
     "half_up": ROUND_HALF_UP,
@@ -54,16 +65,17 @@ DATE_FORMATS: dict[str, tuple[str, str]] = {
     "YYYY-MM-DD": ("%Y-%m-%d", "yyyy-mm-dd"),
     "MM/DD/YYYY": ("%m/%d/%Y", "mm/dd/yyyy"),
     "DD/MM/YYYY": ("%d/%m/%Y", "dd/mm/yyyy"),
-    "MMM DD, YYYY": ("%b %d, %Y", "mmm dd, yyyy"),
+    "MMM DD, YYYY": ("_EN_MMM_DD_YYYY", "mmm dd, yyyy"),
 }
 
 FORMAT_KINDS = frozenset({"none", "number", "currency", "percent", "date"})
 CALC_OPS = frozenset({"sum", "difference", "product", "ratio", "percent", "round", "if_blank", "formula"})
 BLANK_MODES = frozenset({"skip", "zero", "propagate_blank"})
 NEGATIVE_STYLES = frozenset({"minus", "parens", "trailing_minus"})
+_CURRENCY_FORBIDDEN_CHARS = set("0123456789+-.,()%\r\n\t\"\\")
 
 # Strict anchored regexes for allowlisted standard /AA actions emitted by LedgerPDF.
-_ALLOWLIST_CURRENCY = r"(?:[$A-Za-z0-9 ./+-]{0,8})"
+_ALLOWLIST_CURRENCY = r"(?:[^0-9+\-.,()%\x00-\x1f\x7f-\uffff\"\\]{0,8})"
 _RE_AF_SIMPLE = re.compile(
     r'^AFSimple_Calculate\("(SUM|PRD|AVG|MIN|MAX)",\s*new Array\((?:"[A-Za-z0-9_ -]{1,120}"(?:\s*,\s*"[A-Za-z0-9_ -]{1,120}")*)?\)\);$'
 )
@@ -233,6 +245,15 @@ def parse_numeric(raw: object, *, field: str = "<input>", currency_symbol: str =
             [{"field": field, "code": "FORM_CALC_INVALID_INPUT", "detail": "Unrecognized numeric characters."}],
         )
 
+    if "." in text:
+        frac = text.split(".", 1)[1]
+        if len(frac) > MAX_INPUT_FRACTION_DIGITS:
+            _refuse(
+                "FORM_CALC_INVALID_INPUT",
+                f"Field '{field}' exceeds {MAX_INPUT_FRACTION_DIGITS} fractional digits.",
+                [{"field": field, "code": "FORM_CALC_INVALID_INPUT",
+                  "detail": f"Fractional precision exceeds {MAX_INPUT_FRACTION_DIGITS} digits."}],
+            )
     try:
         val = Decimal(text)
     except InvalidOperation:
@@ -244,8 +265,51 @@ def parse_numeric(raw: object, *, field: str = "<input>", currency_symbol: str =
     if negative:
         val = -val
     if is_percent:
-        val = val / Decimal("100")
+        with localcontext() as ctx:
+            ctx.prec = 28
+            val = val / Decimal("100")
     return _check_magnitude(val, field)
+
+
+def _format_parsed_date(d: date, date_format: str) -> str:
+    if date_format == "MMM DD, YYYY":
+        return f"{_ENGLISH_MONTHS[d.month - 1]} {d.day:02d}, {d.year:04d}"
+    return d.strftime(DATE_FORMATS[date_format][0])
+
+
+def _parse_strict_date_string(text: str, date_format: str) -> date | None:
+    candidates = [date_format] + ([] if date_format == "YYYY-MM-DD" else ["YYYY-MM-DD"])
+    for fmt_name in candidates:
+        if fmt_name == "YYYY-MM-DD":
+            m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", text)
+            if m:
+                y, mo, dy = int(m.group(1)), int(m.group(2)), int(m.group(3))
+                if 1900 <= y <= 2199:
+                    try:
+                        return date(y, mo, dy)
+                    except ValueError:
+                        return None
+        elif fmt_name in ("MM/DD/YYYY", "DD/MM/YYYY"):
+            m = re.fullmatch(r"(\d{2})/(\d{2})/(\d{4})", text)
+            if m:
+                a, b, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+                mo, dy = (a, b) if fmt_name == "MM/DD/YYYY" else (b, a)
+                if 1900 <= y <= 2199:
+                    try:
+                        return date(y, mo, dy)
+                    except ValueError:
+                        return None
+        elif fmt_name == "MMM DD, YYYY":
+            m = re.fullmatch(r"([A-Z][a-z]{2}) (\d{2}), (\d{4})", text)
+            if m:
+                mo = _MONTH_TO_NUM.get(m.group(1))
+                dy, y = int(m.group(2)), int(m.group(3))
+                if mo is not None and 1900 <= y <= 2199:
+                    try:
+                        return date(y, mo, dy)
+                    except ValueError:
+                        return None
+    return None
 
 
 def parse_and_format_date(raw: object, date_format: str = "YYYY-MM-DD", *, field: str = "<date>") -> str:
@@ -267,39 +331,7 @@ def parse_and_format_date(raw: object, date_format: str = "YYYY-MM-DD", *, field
     text = raw.strip()
     if text == "":
         return ""
-
-    primary_fmt, _ = DATE_FORMATS[date_format]
-    parsed: date | None = None
-    # Try the configured format first, then allow unambiguous ISO YYYY-MM-DD.
-    candidates = [primary_fmt]
-    if primary_fmt != "%Y-%m-%d":
-        candidates.append("%Y-%m-%d")
-    for fmt in candidates:
-        try:
-            dt = datetime.strptime(text, fmt)
-            # Enforce exact 4-digit year range for accounting stability.
-            if 1900 <= dt.year <= 2199:
-                parsed = dt.date()
-                break
-        except ValueError:
-            continue
-
-    # Enforce strict zero-padded digits when matching %m/%d/%Y or %d/%m/%Y or ISO.
-    if parsed is not None:
-        if date_format == "YYYY-MM-DD" or re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
-            iso = parsed.strftime("%Y-%m-%d")
-            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text) and text != iso:
-                parsed = None
-        elif re.fullmatch(r"\d{1,2}/\d{1,2}/\d{4}", text):
-            fmt_used = DATE_FORMATS[date_format][0]
-            dt = datetime.strptime(text, fmt_used)
-            parsed = dt.date()
-            if not (1900 <= parsed.year <= 2199):
-                parsed = None
-        elif date_format == "MMM DD, YYYY":
-            # Ensure valid calendar date already parsed by strptime("%b %d, %Y")
-            pass
-
+    parsed = _parse_strict_date_string(text, date_format)
     if parsed is None:
         _refuse(
             "FORM_INVALID_DATE",
@@ -307,7 +339,8 @@ def parse_and_format_date(raw: object, date_format: str = "YYYY-MM-DD", *, field
             [{"field": field, "code": "FORM_INVALID_DATE",
               "detail": f"Invalid calendar date '{text}'; expected {date_format}."}],
         )
-    return parsed.strftime(primary_fmt)
+    assert parsed is not None
+    return _format_parsed_date(parsed, date_format)
 
 
 def normalize_format_spec(raw: object, *, kind: str = "text", date_format: str | None = None) -> dict[str, Any]:
@@ -344,8 +377,15 @@ def normalize_format_spec(raw: object, *, kind: str = "text", date_format: str |
     if neg not in NEGATIVE_STYLES:
         _refuse("FORM_CALC_INVALID_SPEC", f"Unsupported negative_style '{neg}'.")
     currency = raw.get("currency_symbol", "$")
-    if not isinstance(currency, str) or len(currency) > 8 or any(not 32 <= ord(c) <= 126 for c in currency):
-        _refuse("FORM_CALC_INVALID_SPEC", "currency_symbol must be up to 8 printable ASCII characters.")
+    if (
+        not isinstance(currency, str)
+        or len(currency) > 8
+        or any(not 32 <= ord(c) <= 126 or c in _CURRENCY_FORBIDDEN_CHARS for c in currency)
+    ):
+        _refuse(
+            "FORM_CALC_INVALID_SPEC",
+            "currency_symbol must be up to 8 printable ASCII characters without digits or numeric punctuation.",
+        )
     if fkind == "currency" and not currency:
         currency = "$"
     return {
@@ -470,7 +510,7 @@ def _tokenize_formula(expr: str) -> list[tuple[str, str]]:
             i += len(num_txt)
             continue
         if ch.isalpha() or ch == "_":
-            m = re.match(r"[A-Za-z_][A-Za-z0-9_-]*", expr[i:])
+            m = re.match(r"[A-Za-z_][A-Za-z0-9_]*", expr[i:])
             assert m is not None
             word = m.group(0)
             i += len(word)
@@ -712,6 +752,9 @@ def normalize_calc_spec(raw: object) -> dict[str, Any] | None:
                 spec[f_key] = ref
                 deps.append(ref)
             elif raw.get(v_key) is not None:
+                parsed_const = parse_numeric(raw[v_key], field=v_key)
+                if parsed_const is None:
+                    _refuse("FORM_CALC_INVALID_SPEC", f"{v_key} cannot be blank.")
                 spec[v_key] = str(raw[v_key])
     else:  # formula
         expr = raw.get("expression")
@@ -755,7 +798,12 @@ def _find_cycle(graph: dict[str, list[str]]) -> list[str] | None:
 
 def topological_calc_order(fields: list[dict[str, Any]]) -> list[str]:
     """Validate calculation graph (no unknown refs, no cycles) and return topo order."""
-    known = {f["name"] for f in fields if isinstance(f.get("name"), str)}
+    known: set[str] = set()
+    for f in fields:
+        name = f.get("name")
+        if not isinstance(name, str) or not name:
+            _refuse("FORM_CALC_INVALID_SPEC", "Every field in calculation graph must have a non-empty name.")
+        known.add(name)
     calc_map: dict[str, list[str]] = {}
     diags: list[dict[str, Any]] = []
     for f in fields:
@@ -873,7 +921,10 @@ def _eval_formula_ast(
         if not present:
             return Decimal("0") if blank_mode == "zero" else None
         if fn == "SUM":
-            return _check_magnitude(sum(present, Decimal("0")), field)
+            with localcontext() as ctx:
+                ctx.prec = 28
+                res = sum(present, Decimal("0"))
+            return _check_magnitude(res, field)
         if fn == "MIN":
             return min(present)
         if fn == "MAX":
@@ -892,7 +943,9 @@ def _eval_formula_ast(
             if blank_mode == "skip" and all(v is None for v in evaled):
                 return None
             evaled = [Decimal("0") if v is None else v for v in evaled]
-        res = evaled[0] - sum(evaled[1:], Decimal("0"))
+        with localcontext() as ctx:
+            ctx.prec = 28
+            res = evaled[0] - sum(evaled[1:], Decimal("0"))
         return _check_magnitude(res, field)
     if fn in ("RATIO", "PCT"):
         num, den = evaled[0], evaled[1]
@@ -939,13 +992,15 @@ def _evaluate_one_spec(
 
     if op == "sum":
         raw_inputs = [vals[ref] for ref in spec["fields"]]
-        if blank_mode == "propagate_blank" and any(v is None for v in raw_inputs):
-            res: Decimal | None = None
-        elif blank_mode == "skip":
-            present = [v for v in raw_inputs if v is not None]
-            res = None if not present else sum(present, Decimal("0"))
-        else:  # zero
-            res = sum((Decimal("0") if v is None else v for v in raw_inputs), Decimal("0"))
+        with localcontext() as ctx:
+            ctx.prec = 28
+            if blank_mode == "propagate_blank" and any(v is None for v in raw_inputs):
+                res: Decimal | None = None
+            elif blank_mode == "skip":
+                present = [v for v in raw_inputs if v is not None]
+                res = None if not present else sum(present, Decimal("0"))
+            else:  # zero
+                res = sum((Decimal("0") if v is None else v for v in raw_inputs), Decimal("0"))
     elif op == "difference":
         if "minuend" in spec:
             seq = [vals[spec["minuend"]]] + [vals[ref] for ref in spec["subtrahends"]]
@@ -957,7 +1012,9 @@ def _evaluate_one_spec(
             res = None
         else:
             norm = [Decimal("0") if v is None else v for v in seq]
-            res = norm[0] - sum(norm[1:], Decimal("0"))
+            with localcontext() as ctx:
+                ctx.prec = 28
+                res = norm[0] - sum(norm[1:], Decimal("0"))
     elif op == "product":
         seq = [vals[ref] for ref in spec["fields"]]
         if blank_mode == "propagate_blank" and any(v is None for v in seq):
@@ -1033,6 +1090,25 @@ def _evaluate_one_spec(
     return res
 
 
+def _quantize_stored_decimal(value: Decimal | None, fmt: dict[str, Any], *, field: str) -> Decimal | None:
+    """Match stored Decimal precision exactly to what format_decimal writes to /V (AF-calc-4)."""
+    if value is None:
+        return None
+    fkind = fmt.get("kind", "none")
+    if fkind == "none":
+        return value
+    decimals = int(fmt.get("decimals", 2))
+    rounding = fmt.get("rounding", "half_up")
+    if fkind == "percent":
+        rounded = round_decimal(value * Decimal("100"), decimals, rounding, field=field)
+        with localcontext() as ctx:
+            ctx.prec = 28
+            return rounded / Decimal("100")
+    if fkind in ("number", "currency"):
+        return round_decimal(value, decimals, rounding, field=field)
+    return value
+
+
 def evaluate_form(
     fields: list[dict[str, Any]],
     *,
@@ -1092,7 +1168,8 @@ def evaluate_form(
             continue
         if f.get("calculation") is None:
             if name in referenced or fmt["kind"] in ("number", "currency", "percent"):
-                numeric_vals[name] = parse_numeric(raw_val, field=name, currency_symbol=fmt.get("currency_symbol", "$"))
+                parsed_num = parse_numeric(raw_val, field=name, currency_symbol=fmt.get("currency_symbol", "$"))
+                numeric_vals[name] = _quantize_stored_decimal(parsed_num, fmt, field=name)
             else:
                 numeric_vals[name] = None
         else:
@@ -1104,7 +1181,7 @@ def evaluate_form(
         spec = normalize_calc_spec(f["calculation"])
         assert spec is not None
         fmt = formats[name]
-        calc_dec = _evaluate_one_spec(name, spec, numeric_vals)
+        calc_dec = _quantize_stored_decimal(_evaluate_one_spec(name, spec, numeric_vals), fmt, field=name)
         calc_disp = format_decimal(calc_dec, fmt, field=name)
 
         was_overridden = bool(f.get("overridden"))
@@ -1124,7 +1201,11 @@ def evaluate_form(
                     [{"field": name, "code": "FORM_CALC_INVALID_SPEC", "detail": "Overrides disabled on field."}],
                 )
             ov_raw = override_input[name]
-            ov_dec = parse_numeric(ov_raw, field=name, currency_symbol=fmt.get("currency_symbol", "$"))
+            ov_dec = _quantize_stored_decimal(
+                parse_numeric(ov_raw, field=name, currency_symbol=fmt.get("currency_symbol", "$")),
+                fmt,
+                field=name,
+            )
             if ov_dec is not None:
                 effective_dec = ov_dec
                 effective_disp = format_decimal(ov_dec, fmt, field=name)
@@ -1132,7 +1213,11 @@ def evaluate_form(
         elif was_overridden and name not in reset_set:
             # Preserve an existing saved override when unrelated inputs update unless reset.
             prev_raw = f.get("value", "")
-            prev_dec = parse_numeric(prev_raw, field=name, currency_symbol=fmt.get("currency_symbol", "$"))
+            prev_dec = _quantize_stored_decimal(
+                parse_numeric(prev_raw, field=name, currency_symbol=fmt.get("currency_symbol", "$")),
+                fmt,
+                field=name,
+            )
             if prev_dec is not None:
                 effective_dec = prev_dec
                 effective_disp = format_decimal(prev_dec, fmt, field=name)
@@ -1198,36 +1283,51 @@ def build_allowlisted_actions(
     kind: str,
     fmt: dict[str, Any] | None,
     calculation: dict[str, Any] | None,
+    allow_override: bool = True,
+    overridden: bool = False,
 ) -> dict[str, str]:
-    """Generate strictly allowlisted Acrobat /AA script entries when safely representable.
+    """Generate strictly allowlisted Acrobat /AA script entries ONLY when exact semantics match.
 
-    LedgerPDF NEVER executes any PDF JavaScript. It emits standard Acrobat
-    formatting/simple calculation calls only when exact semantics match the
-    Acrobat AF* helper surface; complex AST/DAG formulas rely on saved /V and
-    saved appearances plus /LedgerCalc declarative metadata.
+    LedgerPDF NEVER executes any PDF JavaScript. Emits standard Acrobat
+    formatting/simple calculation calls only when Acrobat AF* helper behavior is
+    identical to LedgerPDF's Decimal evaluation (half_up rounding, leading minus
+    or parentheses, locale-independent dates, and non-overridable sum/product
+    without constants or explicit decimals).
     """
     actions: dict[str, str] = {}
     if fmt and fmt.get("kind") in ("number", "currency"):
-        dec = int(fmt.get("decimals", 2))
-        sep = 0 if fmt.get("thousands_sep", True) else 1
-        neg_map = {"minus": 0, "parens": 2, "trailing_minus": 0}
-        neg = neg_map.get(fmt.get("negative_style", "minus"), 0)
-        curr = fmt.get("currency_symbol", "$") if fmt["kind"] == "currency" else ""
-        if all(_IDENT_RE.match("x" + c) or c in "$ ." for c in curr):
-            actions["F"] = f'AFNumber_Format({dec}, {sep}, {neg}, 0, "{curr}", true);'
-            actions["K"] = f'AFNumber_Keystroke({dec}, {sep}, {neg}, 0, "{curr}", true);'
+        rounding = fmt.get("rounding", "half_up")
+        neg_style = fmt.get("negative_style", "minus")
+        if rounding == "half_up" and neg_style in ("minus", "parens"):
+            dec = int(fmt.get("decimals", 2))
+            sep = 0 if fmt.get("thousands_sep", True) else 1
+            neg = 2 if neg_style == "parens" else 0
+            curr = fmt.get("currency_symbol", "$") if fmt["kind"] == "currency" else ""
+            if all(32 <= ord(c) <= 126 and c not in _CURRENCY_FORBIDDEN_CHARS for c in curr):
+                actions["F"] = f'AFNumber_Format({dec}, {sep}, {neg}, 0, "{curr}", true);'
+                actions["K"] = f'AFNumber_Keystroke({dec}, {sep}, {neg}, 0, "{curr}", true);'
     elif fmt and fmt.get("kind") == "percent":
-        dec = int(fmt.get("decimals", 2))
-        sep = 0 if fmt.get("thousands_sep", True) else 1
-        actions["F"] = f"AFPercent_Format({dec}, {sep});"
-        actions["K"] = f"AFPercent_Keystroke({dec}, {sep});"
+        if fmt.get("rounding", "half_up") == "half_up" and fmt.get("negative_style", "minus") == "minus":
+            dec = int(fmt.get("decimals", 2))
+            sep = 0 if fmt.get("thousands_sep", True) else 1
+            actions["F"] = f"AFPercent_Format({dec}, {sep});"
+            actions["K"] = f"AFPercent_Keystroke({dec}, {sep});"
     elif fmt and (fmt.get("kind") == "date" or kind == "date"):
         df = fmt.get("date_format", "YYYY-MM-DD")
-        acro_fmt = DATE_FORMATS.get(df, ("%Y-%m-%d", "yyyy-mm-dd"))[1]
-        actions["F"] = f'AFDate_FormatEx("{acro_fmt}");'
-        actions["K"] = f'AFDate_KeystrokeEx("{acro_fmt}");'
+        if df in ("YYYY-MM-DD", "MM/DD/YYYY", "DD/MM/YYYY"):
+            acro_fmt = DATE_FORMATS[df][1]
+            actions["F"] = f'AFDate_FormatEx("{acro_fmt}");'
+            actions["K"] = f'AFDate_KeystrokeEx("{acro_fmt}");'
 
-    if calculation and calculation.get("blank_mode") == "zero" and "decimals" not in calculation:
+    if (
+        calculation
+        and allow_override is False
+        and not overridden
+        and calculation.get("blank_mode") == "zero"
+        and calculation.get("rounding", "half_up") == "half_up"
+        and "decimals" not in calculation
+        and calculation.get("constant") is None
+    ):
         op = calculation.get("op")
         fields = calculation.get("fields") or []
         if op in ("sum", "product") and fields and all(re.fullmatch(r"[A-Za-z0-9_ -]{1,120}", f) for f in fields):
@@ -1288,12 +1388,15 @@ def serialize_ledger_calc_metadata(meta: dict[str, Any]) -> str:
 
 
 def parse_ledger_calc_metadata(raw: object) -> dict[str, Any] | None:
-    """Parse /AcroForm /LedgerCalc JSON safely; returns None if absent or malformed."""
+    """Parse /AcroForm /LedgerCalc JSON safely; returns None if absent, oversized, or malformed."""
     if raw is None:
         return None
+    text = raw if isinstance(raw, str) else str(raw)
+    if len(text) > MAX_LEDGER_META_BYTES:
+        return None
     try:
-        data = json.loads(str(raw))
-    except (ValueError, TypeError):
+        data = json.loads(text)
+    except (ValueError, TypeError, RecursionError, MemoryError):
         return None
     if not isinstance(data, dict) or data.get("version") != LEDGER_CALC_VERSION:
         return None

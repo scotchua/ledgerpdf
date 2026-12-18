@@ -270,8 +270,6 @@ def _plan(command: dict) -> tuple[list[dict], str]:
             _refuse("FORM_INVALID_VALUE", "Blank signature fields cannot hold default values, formats or formulas.")
 
         options = _normalize_options(kind, row)
-        if kind in ("dropdown", "choice") and "options" not in row:
-            _refuse("FORM_INVALID_VALUE", "Dropdown fields require options.")
 
         default_val = row.get("default_value")
         if default_val is not None:
@@ -491,12 +489,12 @@ def _page_info(page):
         raise
     except (ValueError, TypeError, OverflowError, KeyError, AttributeError, pikepdf.PdfError):
         _refuse("FORM_UNSUPPORTED_PAGE", "A target page has unsupported geometry.")
-    if not math.isfinite(unit) or unit <= 0 or unit > 75000:
-        _refuse("FORM_UNSUPPORTED_PAGE", "Pages with invalid /UserUnit are not supported.")
+    if not math.isfinite(unit) or unit <= 0 or unit > 10.0:
+        _refuse("FORM_UNSUPPORTED_PAGE", "Pages with unsupported /UserUnit (must be > 0 and <= 10) are not supported.")
     return geom, rotate, unit
 
 
-def _widget_box_user(geom, rotate: int, unit: float, rect: list[float], min_vis: tuple[int, int]):
+def _widget_box_user(geom, rotate: int, unit: float, rect: list[float], min_vis: tuple[int, int], *, legacy: bool = False):
     quantum = Decimal("0.0001")
     left, top, width, height = rect
     first = visual_to_user(geom, left, top)
@@ -511,7 +509,8 @@ def _widget_box_user(geom, rotate: int, unit: float, rect: list[float], min_vis:
     )
     uw, uh = float(user[2] - user[0]), float(user[3] - user[1])
     vw_user, vh_user = (uh, uw) if rotate in (90, 270) else (uw, uh)
-    if vw_user * unit < min_vis[0] - 0.05 or vh_user * unit < min_vis[1] - 0.05:
+    slack = 1e-4 if legacy else 0.05
+    if vw_user * unit < min_vis[0] - slack or vh_user * unit < min_vis[1] - slack:
         _refuse("FORM_INVALID_VALUE", "A field rectangle is too small to use.")
     return user
 
@@ -587,7 +586,7 @@ def _rows(pdf, plan: list[dict], existing: list[dict]) -> list[dict]:
                 added[w_idx] = added.get(w_idx, 0) + 1
                 if len(pdf.pages[w_idx].obj.get(Name("/Annots"), [])) + added[w_idx] > MAX_FIELDS:
                     _refuse("FORM_INVALID_VALUE", "A page would exceed the supported annotation limit.")
-                u_rect = _widget_box_user(w_geom, w_rot, w_unit, w["rect"], minimum)
+                u_rect = _widget_box_user(w_geom, w_rot, w_unit, w["rect"], minimum, legacy=item["legacy"])
                 if any(_hit(w["rect"], other) for other in occupied.get(w_idx, [])):
                     _refuse("FORM_INVALID_VALUE", "Field rectangles cannot overlap other fields.")
                 occupied.setdefault(w_idx, []).append(w["rect"])
@@ -648,9 +647,16 @@ def _fmt(value: Decimal | float) -> str:
     return format(value, "f") if isinstance(value, Decimal) else f"{value:.3f}".rstrip("0").rstrip(".")
 
 
-def _box(w: Decimal, h: Decimal) -> str:
-    return (f"{_BACKGROUND} rg\n0 0 {_fmt(w)} {_fmt(h)} re\nf\n{_BORDER} RG\n1 w\n"
-            f"0.5 0.5 {_fmt(w - 1)} {_fmt(h - 1)} re\n")
+def _box(w: Decimal, h: Decimal, unit: float = 1.0) -> str:
+    if unit == 1.0:
+        return (f"{_BACKGROUND} rg\n0 0 {_fmt(w)} {_fmt(h)} re\nf\n{_BORDER} RG\n1 w\n"
+                f"0.5 0.5 {_fmt(w - 1)} {_fmt(h - 1)} re\n")
+    sw = max(0.05, round(1.0 / unit, 4))
+    inset = Decimal(str(round(0.5 / unit, 4)))
+    bw = max(Decimal("0.01"), w - inset * 2)
+    bh = max(Decimal("0.01"), h - inset * 2)
+    return (f"{_BACKGROUND} rg\n0 0 {_fmt(w)} {_fmt(h)} re\nf\n{_BORDER} RG\n{_fmt(sw)} w\n"
+            f"{_fmt(inset)} {_fmt(inset)} {_fmt(bw)} {_fmt(bh)} re\n")
 
 
 def _fit_font_size(text: str, vw: float, vh: float, unit: float) -> float:
@@ -671,33 +677,38 @@ def _escape_pdf_str(text: str) -> str:
 def _text_content(w: Decimal, h: Decimal, text: str = "", unit: float = 1.0) -> tuple[bytes, float]:
     vw, vh = float(w), float(h)
     size = _fit_font_size(text, vw, vh, unit)
-    pad = min(1.0, 1.0 / unit)
-    tx = min(4.0, 4.0 / unit) if unit > 1 else 4.0
+    if unit == 1.0 and not text:
+        body = (_box(w, h, 1.0) + "s\n/Tx BMC\nq\n" + f"1 1 {_fmt(w - 2)} {_fmt(h - 2)} re\nW\nn\n"
+                "0 g\n0 G\nQ\nEMC\n")
+        return body.encode("ascii"), size
+    pad_d = Decimal("1") if unit == 1.0 else Decimal(str(round(1.0 / unit, 4)))
+    tx = 4.0 if unit == 1.0 else min(4.0, round(4.0 / unit, 4))
     ty = vh / 2.0 - size * 0.32 if text else vh / 2.0
-    clip_w = max(Decimal("1"), w - Decimal(str(2 * pad)))
-    clip_h = max(Decimal("1"), h - Decimal(str(2 * pad)))
+    clip_w = w - 2 if unit == 1.0 else max(Decimal("0.01"), w - pad_d * 2)
+    clip_h = h - 2 if unit == 1.0 else max(Decimal("0.01"), h - pad_d * 2)
+    pad_str = "1" if unit == 1.0 else _fmt(pad_d)
     if text:
         body = (
-            _box(w, h) + "s\n/Tx BMC\nq\n"
-            + f"{_fmt(pad)} {_fmt(pad)} {_fmt(clip_w)} {_fmt(clip_h)} re\nW\nn\n0 g\n0 G\n"
+            _box(w, h, unit) + "s\n/Tx BMC\nq\n"
+            + f"{pad_str} {pad_str} {_fmt(clip_w)} {_fmt(clip_h)} re\nW\nn\n0 g\n0 G\n"
             + f"BT\n/Helv {_fmt(size)} Tf\n0 0 0 rg\n1 0 0 1 {_fmt(tx)} {_fmt(ty)} Tm\n"
             + f"({_escape_pdf_str(text)}) Tj\nET\nQ\nEMC\n"
         )
     else:
         body = (
-            _box(w, h) + "s\n/Tx BMC\nq\n"
-            + f"{_fmt(pad)} {_fmt(pad)} {_fmt(clip_w)} {_fmt(clip_h)} re\nW\nn\n"
+            _box(w, h, unit) + "s\n/Tx BMC\nq\n"
+            + f"{pad_str} {pad_str} {_fmt(clip_w)} {_fmt(clip_h)} re\nW\nn\n"
             + "0 g\n0 G\nQ\nEMC\n"
         )
     return body.encode("ascii"), size
 
 
-def _checkbox_content(w: Decimal, h: Decimal, checked: bool) -> bytes:
-    text = _box(w, h) + "S\n"
+def _checkbox_content(w: Decimal, h: Decimal, checked: bool, unit: float = 1.0) -> bytes:
+    text = _box(w, h, unit) + "S\n"
     if checked:
         vw, vh = float(w), float(h)
         points = ((0.22 * vw, 0.52 * vh), (0.42 * vw, 0.28 * vh), (0.80 * vw, 0.76 * vh))
-        width = max(0.5, min(vw, vh) * 0.14)
+        width = max(1.0 / unit if unit > 1.0 else 0.5, min(vw, vh) * 0.14)
         text += (f"q\n0 G\n{_fmt(width)} w\n1 J\n1 j\n{_fmt(points[0][0])} {_fmt(points[0][1])} m\n"
                  f"{_fmt(points[1][0])} {_fmt(points[1][1])} l\n"
                  f"{_fmt(points[2][0])} {_fmt(points[2][1])} l\nS\nQ\n")
@@ -715,11 +726,11 @@ def _circle_points(cx: float, cy: float, r: float) -> str:
     )
 
 
-def _radio_content(w: Decimal, h: Decimal, selected: bool) -> bytes:
+def _radio_content(w: Decimal, h: Decimal, selected: bool, unit: float = 1.0) -> bytes:
     vw, vh = float(w), float(h)
     cx, cy = vw / 2.0, vh / 2.0
-    r = max(2.0, min(vw, vh) * 0.42)
-    stroke_w = max(0.5, min(vw, vh) * 0.09)
+    r = max(2.0 / unit, min(vw, vh) * 0.42)
+    stroke_w = max(0.5 / unit, min(vw, vh) * 0.09)
     cmd = f"q\n{_BACKGROUND} rg\n0 0 {_fmt(w)} {_fmt(h)} re\nf\n"
     cmd += f"1 g\n0.2 0.2 0.2 RG\n{_fmt(stroke_w)} w\n" + _circle_points(cx, cy, r) + "B\n"
     if selected:
@@ -731,12 +742,19 @@ def _radio_content(w: Decimal, h: Decimal, selected: bool) -> bytes:
 def _signature_content(w: Decimal, h: Decimal, unit: float = 1.0) -> bytes:
     vw, vh = float(w), float(h)
     size = _fit_font_size("Signature (unsigned)", vw, vh, unit)
-    tx = min(4.0, 4.0 / unit)
+    sw = max(0.05, round(1.0 / unit, 4))
+    inset = Decimal("0.5") if unit == 1.0 else Decimal(str(round(0.5 / unit, 4)))
+    pad = Decimal("1") if unit == 1.0 else Decimal(str(round(1.0 / unit, 4)))
+    bw = max(Decimal("0.01"), w - inset * 2)
+    bh = max(Decimal("0.01"), h - inset * 2)
+    cw = max(Decimal("0.01"), w - pad * 2)
+    ch = max(Decimal("0.01"), h - pad * 2)
+    tx = min(4.0, round(4.0 / unit, 4)) if unit > 1.0 else 4.0
     ty = max(2.0 / unit, vh / 2.0 - size * 0.3)
     cmd = (
         f"0.98 0.97 0.94 rg\n0 0 {_fmt(w)} {_fmt(h)} re\nf\n"
-        f"0.4 0.4 0.4 RG\n1 w\n[3 2] 0 d\n0.5 0.5 {_fmt(w - 1)} {_fmt(h - 1)} re\ns\n"
-        f"q\n1 1 {_fmt(w - 2)} {_fmt(h - 2)} re\nW\nn\n"
+        f"0.4 0.4 0.4 RG\n{_fmt(sw)} w\n[3 2] 0 d\n{_fmt(inset)} {_fmt(inset)} {_fmt(bw)} {_fmt(bh)} re\ns\n"
+        f"q\n{_fmt(pad)} {_fmt(pad)} {_fmt(cw)} {_fmt(ch)} re\nW\nn\n"
         f"BT\n/Helv {_fmt(size)} Tf\n0.35 0.35 0.35 rg\n1 0 0 1 {_fmt(tx)} {_fmt(ty)} Tm\n"
         "(Signature \\(unsigned\\)) Tj\nET\nQ\n"
     )
@@ -770,7 +788,17 @@ def _ensure_font_resources(acro, font) -> None:
         fonts[Name("/Helv")] = font
 
 
-def _order_page_annots(pdf, page_index: int, new_entries: list[dict], tab_mode: str, has_custom_tabs: bool) -> None:
+def _ordered_page_widget_names(new_entries: list[dict], tab_mode: str) -> list[str]:
+    if tab_mode == "row":
+        key_fn = lambda e: (round(e["rect"][1] * 20), e["rect"][0], e["seq"])
+    elif tab_mode == "column":
+        key_fn = lambda e: (round(e["rect"][0] * 20), e["rect"][1], e["seq"])
+    else:
+        key_fn = lambda e: (e["tab_index"] if e["tab_index"] is not None else 10**9, e["seq"])
+    return [e["name"] for e in sorted(new_entries, key=key_fn)]
+
+
+def _order_page_annots(pdf, page_index: int, new_entries: list[dict], tab_mode: str) -> None:
     page_obj = pdf.pages[page_index].obj
     existing_annots = list(page_obj.get(Name("/Annots"), Array()))
     if tab_mode == "row":
@@ -788,11 +816,9 @@ def _order_page_annots(pdf, page_index: int, new_entries: list[dict], tab_mode: 
         page_obj[Name("/Tabs")] = Name("/C")
     elif tab_mode == "structure" and Name("/StructTreeRoot") in pdf.Root:
         page_obj[Name("/Tabs")] = Name("/S")
-    elif has_custom_tabs:
-        page_obj[Name("/Tabs")] = Name("/A")
 
 
-def _build(pdf, acro, rows: list[dict], tab_mode: str = "explicit") -> None:
+def _build(pdf, acro, rows: list[dict], tab_mode: str = "explicit") -> dict[int, list[str]]:
     font = pdf.make_indirect(Dictionary({
         "/Type": Name("/Font"), "/Subtype": Name("/Type1"),
         "/BaseFont": Name("/Helvetica"), "/Encoding": Name("/WinAnsiEncoding")}))
@@ -826,7 +852,10 @@ def _build(pdf, acro, rows: list[dict], tab_mode: str = "explicit") -> None:
     for row in rows:
         ff_extra = (1 if row["explicit_read_only"] else 0) | (2 if row["required"] else 0)
         calc_actions = build_allowlisted_actions(
-            kind=row["kind"], fmt=row["format"], calculation=row["calculation"]
+            kind=row["kind"],
+            fmt=row["format"],
+            calculation=row["calculation"],
+            allow_override=row["allow_override"],
         ) if not row["legacy"] else {}
         aa_dict = None
         if calc_actions:
@@ -857,8 +886,8 @@ def _build(pdf, acro, rows: list[dict], tab_mode: str = "explicit") -> None:
                 mat = appearance_matrix(rot)
                 on_name = Name("/" + opt["value"])
                 states = {
-                    "/Off": _form(pdf, _radio_content(vw, vh, False), vw, vh, Dictionary({}), mat),
-                    str(on_name): _form(pdf, _radio_content(vw, vh, True), vw, vh, Dictionary({}), mat),
+                    "/Off": _form(pdf, _radio_content(vw, vh, False, opt["unit"]), vw, vh, Dictionary({}), mat),
+                    str(on_name): _form(pdf, _radio_content(vw, vh, True, opt["unit"]), vw, vh, Dictionary({}), mat),
                 }
                 mark = colors()
                 if rot:
@@ -904,8 +933,8 @@ def _build(pdf, acro, rows: list[dict], tab_mode: str = "explicit") -> None:
             mat = appearance_matrix(rot)
             if kind == "checkbox":
                 states = {
-                    "/Off": _form(pdf, _checkbox_content(vw, vh, False), vw, vh, Dictionary({}), mat),
-                    "/Yes": _form(pdf, _checkbox_content(vw, vh, True), vw, vh, Dictionary({}), mat),
+                    "/Off": _form(pdf, _checkbox_content(vw, vh, False, unit), vw, vh, Dictionary({}), mat),
+                    "/Yes": _form(pdf, _checkbox_content(vw, vh, True, unit), vw, vh, Dictionary({}), mat),
                 }
                 return Dictionary({"/N": Dictionary(states)}), None
             if kind == "signature":
@@ -994,13 +1023,12 @@ def _build(pdf, acro, rows: list[dict], tab_mode: str = "explicit") -> None:
             seq_counter += 1
         else:
             p_dict: dict = {"/Kids": Array([])}
-            _, first_da = make_widget_ap(row["widget_specs"][0])
-            apply_field_attrs(p_dict, first_da)
+            widget_aps = [make_widget_ap(wspec) for wspec in row["widget_specs"]]
+            apply_field_attrs(p_dict, widget_aps[0][1])
             parent = pdf.make_indirect(Dictionary(p_dict))
             kids = []
-            for wspec in row["widget_specs"]:
+            for wspec, (ap_dict, _) in zip(row["widget_specs"], widget_aps):
                 x0, y0, x1, y1 = wspec["user"]
-                ap_dict, _ = make_widget_ap(wspec)
                 mark = colors()
                 if wspec["rotate"]:
                     mark["/R"] = wspec["rotate"]
@@ -1032,8 +1060,10 @@ def _build(pdf, acro, rows: list[dict], tab_mode: str = "explicit") -> None:
             acro[Name("/Fields")].append(parent)
             created_field_objs[row["name"]] = parent
 
+    expected_page_tab_names: dict[int, list[str]] = {}
     for p_idx, entries in page_widgets.items():
-        _order_page_annots(pdf, p_idx, entries, tab_mode, has_custom_tabs)
+        _order_page_annots(pdf, p_idx, entries, tab_mode)
+        expected_page_tab_names[p_idx] = _ordered_page_widget_names(entries, tab_mode)
 
     calc_rows = [r for r in rows if r["calculation"] is not None]
     if calc_rows:
@@ -1069,18 +1099,17 @@ def _build(pdf, acro, rows: list[dict], tab_mode: str = "explicit") -> None:
         existing_meta = acro.get(Name("/LedgerCalc"))
         merged_fields = {}
         if existing_meta is not None:
-            try:
-                parsed = json.loads(str(existing_meta))
-                if isinstance(parsed, dict) and isinstance(parsed.get("fields"), dict):
-                    merged_fields.update(parsed["fields"])
-            except Exception:
-                pass
+            parsed = parse_ledger_calc_metadata(existing_meta)
+            if parsed is None or not isinstance(parsed.get("fields", {}), dict):
+                _refuse("FORM_UNSAFE_DOCUMENT", "The existing form carries malformed calculation metadata.")
+            merged_fields.update(parsed.get("fields") or {})
         merged_fields.update(meta_fields)
         if merged_fields or tab_mode != "explicit":
             acro[Name("/LedgerCalc")] = String(serialize_ledger_calc_metadata({
                 "tab_order_mode": tab_mode,
                 "fields": merged_fields,
             }))
+    return expected_page_tab_names
 
 
 def _page_digest(page):
@@ -1099,6 +1128,7 @@ def _capture(pdf, acro, existing: list[dict]) -> dict:
         "has_struct_tree": Name("/StructTreeRoot") in pdf.Root,
         "has_outlines": Name("/Outlines") in pdf.Root,
         "tops": [str(field.get(Name("/T"))) for field in acro.Fields] if acro is not None else [],
+        "sig_flags": int(acro.get(Name("/SigFlags"))) if acro is not None and Name("/SigFlags") in acro else None,
         "state": {item["name"]: (_field_shape(item), item["value"], _appearance_digest(item))
                   for item in existing},
     }
@@ -1150,7 +1180,8 @@ def _on_variant(changed: bytes, count: int) -> bytes:
 
 
 def _verify(source: bytes, changed: bytes, changed_digest: str, rows: list[dict],
-            before: dict, preview_index: int, want_png: bool, tab_mode: str) -> str | None:
+            before: dict, preview_index: int, want_png: bool, tab_mode: str,
+            expected_page_tab_names: dict[int, list[str]]) -> str | None:
     with _open(changed) as reopened:
         fields = _fields(reopened, changed_digest)
         _values(fields)
@@ -1168,24 +1199,50 @@ def _verify(source: bytes, changed: bytes, changed_digest: str, rows: list[dict]
             item = by_name[row["name"]]
             expected_kind = "choice" if row["kind"] == "dropdown" else row["kind"]
             tolerance = 2e-4 / min(row["display"]) + 1e-6
+            if item["kind"] != expected_kind:
+                _refuse("FORM_RENDER_MISMATCH", "A saved field's type disagrees.")
             if row["kind"] == "radio":
-                first_pg = row["option_specs"][0]["page_index"]
-                same_pg = [o["rect"] for o in row["option_specs"] if o["page_index"] == first_pg]
-                exp_rect = [
-                    min(r[0] for r in same_pg),
-                    min(r[1] for r in same_pg),
-                    max(r[0] + r[2] for r in same_pg) - min(r[0] for r in same_pg),
-                    max(r[1] + r[3] for r in same_pg) - min(r[1] for r in same_pg),
-                ]
-            elif row["multi_widget"]:
-                exp_rect = row["widget_specs"][0]["rect"]
+                opt_specs = row["option_specs"]
+                actual_opts = item.get("radio_options") or []
+                if len(actual_opts) != len(opt_specs):
+                    _refuse("FORM_RENDER_MISMATCH", "A saved radio option count disagrees.")
+                for ospec, aopt in zip(opt_specs, actual_opts):
+                    opt_tol = 2e-4 / min(ospec["display"]) + 1e-6
+                    if aopt["page_index"] != ospec["page_index"] or \
+                            any(abs(a - b) > opt_tol for a, b in zip(aopt["rect"], ospec["rect"])):
+                        _refuse("FORM_RENDER_MISMATCH", "A saved radio option page or position disagrees.")
+                exp_val = row.get("initial_value", "")
+                if item["value"] != exp_val:
+                    _refuse("FORM_RENDER_MISMATCH", "A saved radio value disagrees.")
             else:
-                exp_rect = row["rect"]
-            if item["kind"] != expected_kind or item["page_index"] != row["page_index"] or \
-                    any(abs(a - b) > tolerance for a, b in zip(item["rect"], exp_rect)):
-                _refuse("FORM_RENDER_MISMATCH", "A saved field's type or position disagrees.")
-            if row["kind"] == "signature" and (Name("/V") in item["field"] or Name("/SigFlags") in reopened.Root.AcroForm):
-                _refuse("FORM_RENDER_MISMATCH", "A blank signature field unexpectedly claims a signature.")
+                wspecs = row["widget_specs"]
+                actual_ws = item.get("widgets") or [{"page_index": item["page_index"], "rect": item["rect"]}]
+                if len(actual_ws) != len(wspecs):
+                    _refuse("FORM_RENDER_MISMATCH", "A saved linked widget count disagrees.")
+                for wspec, aw in zip(wspecs, actual_ws):
+                    w_tol = 2e-4 / min(wspec["display"]) + 1e-6
+                    if aw["page_index"] != wspec["page_index"] or \
+                            any(abs(a - b) > w_tol for a, b in zip(aw["rect"], wspec["rect"])):
+                        _refuse("FORM_RENDER_MISMATCH", "A saved widget page or position disagrees.")
+                if row["kind"] == "checkbox":
+                    if type(item["value"]) is not bool or item["value"] is not bool(row.get("initial_value", False)):
+                        _refuse("FORM_RENDER_MISMATCH", "A saved checkbox state disagrees.")
+                elif row["kind"] in ("dropdown", "choice"):
+                    exp_v = row.get("initial_value", "")
+                    if item["value"] != exp_v:
+                        _refuse("FORM_RENDER_MISMATCH", "A saved dropdown export value disagrees.")
+                    if exp_v:
+                        exp_idx = next(i for i, o in enumerate(row["options"]) if o["value"] == exp_v)
+                        if list(item["field"].get(Name("/I"), [])) != [exp_idx]:
+                            _refuse("FORM_RENDER_MISMATCH", "A saved dropdown selection index disagrees.")
+                elif row["kind"] == "signature":
+                    sig_flags_after = int(reopened.Root.AcroForm.get(Name("/SigFlags"))) if Name("/SigFlags") in reopened.Root.AcroForm else None
+                    if Name("/V") in item["field"] or sig_flags_after != before["sig_flags"]:
+                        _refuse("FORM_RENDER_MISMATCH", "A blank signature field unexpectedly claims a signature.")
+                else:
+                    exp_v = row.get("initial_value", "")
+                    if item["value"] != exp_v:
+                        _refuse("FORM_RENDER_MISMATCH", "A saved text/date field value disagrees.")
 
         if len(reopened.pages) != before["page_count"] or \
                 [_page_digest(page) for page in reopened.pages] != before["pages"] or \
@@ -1208,6 +1265,13 @@ def _verify(source: bytes, changed: bytes, changed_digest: str, rows: list[dict]
             )
             if len(annots) != before["annots"][index] + expected_new:
                 _refuse("FORM_RENDER_MISMATCH", "The saved page annotations disagree with the plan.")
+            new_slice = annots[before["annots"][index]:]
+            actual_names = [
+                str(a.get(Name("/T")) if Name("/T") in a else a.get(Name("/Parent")).get(Name("/T")))
+                for a in new_slice
+            ]
+            if actual_names != expected_page_tab_names.get(index, []):
+                _refuse("FORM_RENDER_MISMATCH", "The saved page widget tab order disagrees with the plan.")
 
     page_widgets_rects: dict[int, tuple[tuple[float, float], list[list[float]], list[list[float]]]] = {}
     for row in rows:
@@ -1301,14 +1365,17 @@ def _author(command: dict, *, apply: bool) -> dict:
         existing = _existing(pdf, digest, acro)
         before = _capture(pdf, acro, existing)
         rows = _rows(pdf, plan, existing)
-        _build(pdf, acro, rows, tab_mode=tab_mode)
+        expected_page_tab_names = _build(pdf, acro, rows, tab_mode=tab_mode)
         saved = BytesIO()
         pdf.save(saved, min_version="1.4", deterministic_id=True)
         if saved.tell() > MAX_SOURCE_BYTES:
             _refuse("FORM_UNSUPPORTED_FIELD", "The new PDF exceeds the supported file size.")
         changed = saved.getvalue()
     changed_digest = sha256(changed).hexdigest()
-    png = _verify(source, changed, changed_digest, rows, before, preview_page - 1, not apply, tab_mode)
+    png = _verify(
+        source, changed, changed_digest, rows, before, preview_page - 1,
+        not apply, tab_mode, expected_page_tab_names,
+    )
     result = {
         "source_sha256": digest,
         "page_count": count,
@@ -1377,7 +1444,11 @@ def form_author_draft_fill(command: dict) -> dict:
                 if r["kind"] == "signature" and r["name"] in draft_values and draft_values[r["name"]]:
                     _refuse("FORM_PROTECTED_FIELD", "Blank signature slots cannot be filled in draft fill.")
                 if r["kind"] == "checkbox":
-                    raw_b = draft_values.get(r["name"], r.get("default_value", False))
+                    raw_b = draft_values.get(r["name"])
+                    if raw_b is None:
+                        raw_b = r.get("default_value")
+                    if raw_b is None:
+                        raw_b = False
                     if type(raw_b) is not bool:
                         _refuse("FORM_INVALID_VALUE", f"Checkbox '{r['name']}' expects a boolean.")
                     r["initial_value"] = raw_b
