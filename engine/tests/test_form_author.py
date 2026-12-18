@@ -234,15 +234,35 @@ def test_rotated_page_checkbox_is_upright_and_fillable(tmp_path):
 def test_unsupported_pages_are_refused(tmp_path):
     source = tmp_path / "source.pdf"
     make_pdf(source)
-    edit(source, lambda pdf: setattr(pdf.pages[1].obj, "Rotate", 90))
+    # Invalid rotation angle must be refused cleanly.
+    edit(source, lambda pdf: setattr(pdf.pages[1].obj, "Rotate", 45))
     rotated_text = {**TEXT, "page_number": 2}
     with pytest.raises(FormAuthorRefusal, match="FORM_UNSUPPORTED_PAGE"):
         form_author_preview(request(source, [rotated_text]))
+    # Zero or negative /UserUnit must be refused cleanly.
+    unit = tmp_path / "unit.pdf"
+    make_pdf(unit, pages=1)
+    edit(unit, lambda pdf: setattr(pdf.pages[0].obj, "UserUnit", 0))
+    with pytest.raises(FormAuthorRefusal, match="FORM_UNSUPPORTED_PAGE"):
+        form_author_preview(request(unit, [BOX]))
+
+
+def test_rotated_page_text_and_positive_user_unit_supported(tmp_path):
+    rotated = tmp_path / "rotated.pdf"
+    make_pdf(rotated)
+    edit(rotated, lambda pdf: setattr(pdf.pages[1].obj, "Rotate", 90))
+    rotated_text = {**TEXT, "page_number": 2}
+    out_rot = tmp_path / "out-rot.pdf"
+    author(rotated, out_rot, [rotated_text])
+    listing = form_fields({"path": str(out_rot), "page_index": 1})
+    item = find(listing, TEXT["name"])
+    assert item["kind"] == "text"
     unit = tmp_path / "unit.pdf"
     make_pdf(unit, pages=1)
     edit(unit, lambda pdf: setattr(pdf.pages[0].obj, "UserUnit", 2))
-    with pytest.raises(FormAuthorRefusal, match="FORM_UNSUPPORTED_PAGE"):
-        form_author_preview(request(unit, [BOX]))
+    out_unit = tmp_path / "out-unit.pdf"
+    author(unit, out_unit, [BOX])
+    assert find(form_fields({"path": str(out_unit), "page_index": 0}), BOX["name"])["kind"] == "checkbox"
 
 
 def _many():

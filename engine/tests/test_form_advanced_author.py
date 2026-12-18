@@ -1,0 +1,273 @@
+"""Advanced AcroForm authoring verification tests (FORM-04 & FORM-05)."""
+from __future__ import annotations
+
+import pikepdf
+from pikepdf import Array, Dictionary, Name, String
+import pypdf
+import pypdfium2 as pdfium
+import pytest
+from reportlab.pdfgen.canvas import Canvas
+
+from workpaper_engine.form_author import (
+    FormAuthorRefusal,
+    form_author_apply,
+    form_author_draft_fill,
+    form_author_preview,
+)
+from workpaper_engine.form_copy import FormCopyRefusal, form_batch_apply, form_batch_preview, form_fields
+
+
+def _sha(path) -> str:
+    import hashlib
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _make_worksheet(path, pages=3, *, with_struct=True, with_bookmarks=True, with_annot=True):
+    c = Canvas(str(path), pagesize=(612, 792), invariant=1)
+    for n in range(1, pages + 1):
+        c.setFont("Helvetica", 12)
+        c.drawString(72, 740, f"Synthetic Tax Workpaper Page {n}")
+        if with_bookmarks:
+            c.bookmarkPage(f"p{n}")
+            c.addOutlineEntry(f"Schedule Page {n}", f"p{n}", level=0)
+        c.showPage()
+    c.save()
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        if with_struct:
+            pdf.Root[Name("/MarkInfo")] = Dictionary(Marked=True)
+            pdf.Root[Name("/StructTreeRoot")] = pdf.make_indirect(Dictionary(Type=Name("/StructTreeRoot"), K=Array([])))
+        if with_annot:
+            note = pdf.make_indirect(Dictionary(
+                Type=Name("/Annot"),
+                Subtype=Name("/Text"),
+                Rect=Array([50, 50, 74, 74]),
+                Contents=String("Audit tick note"),
+            ))
+            pdf.pages[0].obj[Name("/Annots")] = Array([note])
+        pdf.save(path)
+
+
+def test_author_all_six_kinds_metadata_tab_order_and_preservation(tmp_path):
+    src = tmp_path / "worksheet.pdf"
+    out = tmp_path / "fillable.pdf"
+    _make_worksheet(src, pages=2)
+    digest = _sha(src)
+
+    fields = [
+        {
+            "kind": "signature",
+            "name": "preparer_sig",
+            "description": "Preparer signature slot",
+            "page_number": 1,
+            "rect": [0.1, 0.80, 0.35, 0.06],
+            "tab_index": 5,
+        },
+        {
+            "kind": "dropdown",
+            "name": "filing_status",
+            "description": "Tax filing status",
+            "required": True,
+            "page_number": 1,
+            "rect": [0.1, 0.15, 0.30, 0.05],
+            "options": [
+                {"value": "S", "label": "Single"},
+                {"value": "MFJ", "label": "Married Filing Jointly"},
+            ],
+            "default_value": "S",
+            "tab_index": 0,
+        },
+        {
+            "kind": "date",
+            "name": "period_end",
+            "description": "Tax period end date",
+            "required": True,
+            "date_format": "MM/DD/YYYY",
+            "default_value": "2025-12-31",
+            "page_number": 1,
+            "rect": [0.5, 0.15, 0.25, 0.05],
+            "tab_index": 1,
+        },
+        {
+            "kind": "radio",
+            "name": "basis",
+            "description": "Accounting basis",
+            "page_number": 1,
+            "rect": [0.1, 0.30, 0.45, 0.06],
+            "default_value": "Accrual",
+            "options": [
+                {"value": "Cash", "label": "Cash basis", "rect": [0.1, 0.30, 0.04, 0.03], "tab_index": 2},
+                {"value": "Accrual", "label": "Accrual basis", "rect": [0.3, 0.30, 0.04, 0.03], "tab_index": 3},
+            ],
+        },
+        {
+            "kind": "text",
+            "name": "revenue",
+            "description": "Gross revenue",
+            "format": {"kind": "currency", "decimals": 2, "thousands_sep": True, "negative_style": "parens"},
+            "default_value": "12500",
+            "page_number": 1,
+            "rect": [0.1, 0.45, 0.25, 0.05],
+            "tab_index": 4,
+        },
+        {
+            "kind": "text",
+            "name": "doubled_rev",
+            "description": "Doubled revenue (linked across pages 1 and 2)",
+            "read_only": True,
+            "calculation": {"op": "product", "fields": ["revenue"], "constant": "2"},
+            "format": {"kind": "currency", "decimals": 2, "negative_style": "parens"},
+            "page_number": 1,
+            "rect": [0.5, 0.45, 0.25, 0.05],
+            "widgets": [
+                {"page_number": 1, "rect": [0.5, 0.45, 0.25, 0.05], "tab_index": 6},
+                {"page_number": 2, "rect": [0.5, 0.20, 0.25, 0.05], "tab_index": 0},
+            ],
+        },
+        {
+            "kind": "checkbox",
+            "name": "reviewed",
+            "description": "Reviewed flag",
+            "default_value": True,
+            "page_number": 2,
+            "rect": [0.1, 0.20, 0.04, 0.03],
+            "tab_index": 1,
+        },
+    ]
+
+    preview = form_author_preview({
+        "path": str(src),
+        "expected_sha256": digest,
+        "preview_page_number": 1,
+        "tab_order_mode": "explicit",
+        "fields": fields,
+    })
+    assert preview["preview_page_number"] == 1
+    assert len(preview["fields"]) == 7
+
+    applied = form_author_apply({
+        "path": str(src),
+        "expected_sha256": digest,
+        "preview_page_number": 1,
+        "preview_id": preview["preview_id"],
+        "tab_order_mode": "explicit",
+        "fields": fields,
+        "output_path": str(out),
+    })
+    assert out.exists() and applied["output_sha256"]
+
+    # Inspect raw PDF structure independently with pikepdf + pypdf.
+    with pikepdf.open(out) as pdf:
+        assert Name("/StructTreeRoot") in pdf.Root
+        assert Name("/Outlines") in pdf.Root
+        assert Name("/SigFlags") not in pdf.Root.AcroForm
+        assert pdf.pages[0].obj.get(Name("/Tabs")) == Name("/A")
+        # Non-widget /Text note preserved first, then widgets ordered strictly by tab_index 0..6!
+        p0_annots = list(pdf.pages[0].obj.Annots)
+        assert p0_annots[0].get(Name("/Subtype")) == Name("/Text")
+        assert str(p0_annots[0].get(Name("/Contents"))) == "Audit tick note"
+        widget_names_or_tu = [
+            str(a.get(Name("/T")) or a.get(Name("/TU")) or a.get(Name("/Parent")).get(Name("/T")))
+            for a in p0_annots[1:]
+        ]
+        assert widget_names_or_tu == [
+            "filing_status", "period_end", "Cash basis", "Accrual basis",
+            "revenue", "preparer_sig", "doubled_rev",
+        ]
+        # Blank signature field NEVER has /V, /ByteRange, or /SigFlags.
+        sig_field = next(f for f in pdf.Root.AcroForm.Fields if str(f.T) == "preparer_sig")
+        assert sig_field.FT == Name("/Sig")
+        assert Name("/V") not in sig_field
+        assert Name("/ByteRange") not in sig_field
+
+    reader = pypdf.PdfReader(str(out))
+    p_fields = reader.get_fields()
+    assert p_fields["period_end"]["/V"] == "12/31/2025"
+    assert p_fields["doubled_rev"]["/V"] == "$25,000.00"
+    assert p_fields["filing_status"]["/DV"] == "S"
+    assert p_fields["reviewed"]["/V"] == "/Yes"
+
+    # Reopen through form_fields cleanly.
+    pg1 = form_fields({"path": str(out), "page_index": 0})
+    by_label = {f["label"]: f for f in pg1["fields"]}
+    assert by_label["Preparer signature slot"]["kind"] == "signature"
+    assert by_label["Preparer signature slot"]["signed"] is False
+    assert by_label["Tax period end date"]["kind"] == "date"
+    assert by_label["Tax period end date"]["value"] == "12/31/2025"
+    assert by_label["Doubled revenue (linked across pages 1 and 2)"]["value"] == "$25,000.00"
+
+
+@pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+def test_all_rotations_with_cropbox_and_all_field_kinds(tmp_path, rotation):
+    src = tmp_path / f"rot-{rotation}.pdf"
+    out = tmp_path / f"rot-{rotation}-out.pdf"
+    filled = tmp_path / f"rot-{rotation}-filled.pdf"
+    c = Canvas(str(src), pagesize=(640, 820), invariant=1)
+    c.drawString(80, 740, f"Rotation {rotation}")
+    c.showPage()
+    c.save()
+    with pikepdf.open(src, allow_overwriting_input=True) as pdf:
+        pdf.pages[0].obj[Name("/CropBox")] = Array([20, 20, 620, 800])
+        pdf.pages[0].obj[Name("/Rotate")] = rotation
+        pdf.save(src)
+
+    fields = [
+        {"kind": "text", "name": "txt", "page_number": 1, "rect": [0.1, 0.1, 0.3, 0.05]},
+        {"kind": "date", "name": "dt", "page_number": 1, "rect": [0.5, 0.1, 0.25, 0.05], "date_format": "YYYY-MM-DD"},
+        {"kind": "dropdown", "name": "dd", "page_number": 1, "rect": [0.1, 0.25, 0.3, 0.05],
+         "options": [{"value": "A", "label": "Alpha"}, {"value": "B", "label": "Beta"}]},
+        {"kind": "checkbox", "name": "chk", "page_number": 1, "rect": [0.5, 0.25, 0.04, 0.04]},
+        {"kind": "radio", "name": "rad", "page_number": 1, "rect": [0.1, 0.40, 0.3, 0.05],
+         "options": [{"value": "R1", "label": "One", "rect": [0.1, 0.40, 0.04, 0.04]},
+                     {"value": "R2", "label": "Two", "rect": [0.2, 0.40, 0.04, 0.04]}]},
+        {"kind": "signature", "name": "sig", "page_number": 1, "rect": [0.1, 0.55, 0.35, 0.06]},
+    ]
+    digest = _sha(src)
+    prev = form_author_preview({"path": str(src), "expected_sha256": digest, "preview_page_number": 1, "fields": fields})
+    form_author_apply({"path": str(src), "expected_sha256": digest, "preview_page_number": 1,
+                       "preview_id": prev["preview_id"], "fields": fields, "output_path": str(out)})
+
+    listing = form_fields({"path": str(out), "page_index": 0})
+    fmap = {f.get("name", f["label"]): f for f in listing["fields"]}
+    changes = [
+        {"page_index": 0, "field_id": fmap["txt"]["id"], "value": "Rot OK"},
+        {"page_index": 0, "field_id": fmap["dt"]["id"], "value": "2026-04-15"},
+        {"page_index": 0, "field_id": fmap["dd"]["id"], "value": "B"},
+        {"page_index": 0, "field_id": fmap["chk"]["id"], "value": True},
+        {"page_index": 0, "field_id": fmap["rad"]["id"], "value": "R2"},
+    ]
+    bprev = form_batch_preview({"path": str(out), "source_sha256": listing["source_sha256"], "changes": changes})
+    form_batch_apply({"path": str(out), "source_sha256": listing["source_sha256"], "changes": changes,
+                      "preview_id": bprev["preview_id"], "output_path": str(filled)})
+    after = {f.get("name", f["label"]): f for f in form_fields({"path": str(filled), "page_index": 0})["fields"]}
+    assert after["txt"]["value"] == "Rot OK"
+    assert after["dt"]["value"] == "2026-04-15"
+    assert after["dd"]["value"] == "B"
+    assert after["chk"]["value"] is True
+    assert after["rad"]["value"] == "R2"
+    assert after["sig"]["signed"] is False
+
+
+def test_draft_fill_mode_in_memory_without_disk_writes(tmp_path):
+    src = tmp_path / "draft.pdf"
+    _make_worksheet(src, pages=1)
+    before_bytes = src.read_bytes()
+    fields = [
+        {"kind": "text", "name": "a", "page_number": 1, "rect": [0.1, 0.2, 0.25, 0.05]},
+        {"kind": "text", "name": "b", "page_number": 1, "rect": [0.1, 0.3, 0.25, 0.05]},
+        {"kind": "text", "name": "total", "page_number": 1, "rect": [0.1, 0.4, 0.25, 0.05],
+         "read_only": True, "format": {"kind": "currency", "decimals": 2},
+         "calculation": {"op": "sum", "fields": ["a", "b"]}},
+    ]
+    res = form_author_draft_fill({
+        "path": str(src),
+        "expected_sha256": _sha(src),
+        "preview_page_number": 1,
+        "fields": fields,
+        "draft_values": {"a": "100.50", "b": "49.50"},
+    })
+    assert src.read_bytes() == before_bytes
+    assert list(tmp_path.iterdir()) == [src]
+    by_name = {e["name"]: e for e in res["evaluated"]}
+    assert by_name["total"]["value"] == "$150.00"
+    assert res["calculation_order"] == ["total"]
+    assert res["page_png"]
