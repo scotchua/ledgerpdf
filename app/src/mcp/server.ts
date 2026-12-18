@@ -61,12 +61,14 @@ import { imageRefuseScaleField, imageResizeApplySchema, imageResizeForbiddenSche
   imageResizeScaleSchema, imageResizeScope, imageScaleForbiddenSchema, publicImageResize } from './image-resize'
 import { formApplySchema, formBatchApplySchema, formBatchChangesSchema,
   formBatchMatchesRequest, formBatchPreviewSchema, formFieldIdSchema, formFieldsSchema,
-  formPageNumberSchema, formPreviewSchema, formShaSchema, formValueSchema,
-  publicFormApply, publicFormBatchApply, publicFormBatchPreview,
-  publicFormFields, publicFormPreview, safeFormError } from './form-copy'
+  formOverridesSchema, formPageNumberSchema, formPreviewSchema, formResetOverridesSchema,
+  formShaSchema, formValueSchema, publicFormApply, publicFormBatchApply,
+  publicFormBatchPreview, publicFormCalcPreview, publicFormFields, publicFormPreview,
+  safeFormError } from './form-copy'
 import { formAuthorFieldsSchema, formAuthorPageSchema, formAuthorShaSchema,
-  parseFormAuthorApply, parseFormAuthorPreview, publicFormAuthorApply,
-  safeFormAuthorError, type FormAuthorFields } from './form-author'
+  formAuthorTabOrderModeSchema, formAuthorToEngineFields, parseFormAuthorApply,
+  parseFormAuthorPreview, publicFormAuthorApply, safeFormAuthorError,
+  type FormAuthorFields } from './form-author'
 import { assertLiveEndpointUnchanged, assertNoActiveLiveEndpoint,
   cleanupEditCopyStage, createEditCopyStage, publishEditCopyStage,
   isEditCopyStagePath, sha256FileSync } from './edit-copy-file'
@@ -2817,18 +2819,66 @@ registerTool(
 )
 
 registerTool(
-  'form_batch_preview',
+  'form_calc_preview',
   {
-    title: 'Preview filling several PDF form fields',
-    description: 'Preview one ordered plan of up to 24 distinct visible text, checkbox, dropdown and radio fields across explicitly selected 1-based PDF pages. Dropdown and radio changes use exact export values from form_fields.options. Requires the source SHA-256 and field IDs from form_fields. Returns only scalar changes and an exact plan token. No file or binder is changed.',
+    title: 'Preview calculated PDF form totals and dependencies',
+    description: 'Read-only preview of deterministic Decimal calculations, number/date formats, dependency order, and transparent manual overrides across all pages of a PDF form in an approved folder. Never modifies any file or executes embedded PDF JavaScript.',
     inputSchema: {
       path: editCopyPathSchema,
       sourceSha256: formShaSchema,
-      changes: formBatchChangesSchema
+      changes: formBatchChangesSchema.optional(),
+      overrides: formOverridesSchema,
+      resetOverrides: formResetOverridesSchema
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false }
+  },
+  async ({ path: requested, sourceSha256, changes, overrides, resetOverrides }) => {
+    try {
+      const source = resolveEditCopyPdf(requested, 'previewing PDF form calculations')
+      const info = statSync(source)
+      assertFormSourceSize(info.size)
+      const expected = sourceSha256.toLowerCase()
+      if (sha256FileSync(source) !== expected) return fail('FORM_SOURCE_CHANGED')
+      const res = await runEngine({
+        cmd: 'form_calc_preview',
+        path: source,
+        source_sha256: expected,
+        changes: (changes ?? []).map(({ pageNumber, fieldId, value }) => ({
+          page_index: pageNumber - 1, field_id: fieldId, value
+        })),
+        ...(overrides ? { overrides } : {}),
+        ...(resetOverrides ? { reset_overrides: resetOverrides } : {})
+      })
+      if (!res.ok) return fail(safeFormError(res.error))
+      if (resolveEditCopyPdf(requested, 'previewing PDF form calculations') !== source ||
+          !sameEditCopyFile(source, info.dev, info.ino) || sha256FileSync(source) !== expected) {
+        return fail('FORM_SOURCE_CHANGED')
+      }
+      return text(JSON.stringify({ ok: true, result: publicFormCalcPreview(res.result) }, null, 2))
+    } catch (error) {
+      return fail(safeFormError((error as Error).message))
+    }
+  }
+)
+
+registerTool(
+  'form_batch_preview',
+  {
+    title: 'Preview filling several PDF form fields',
+    description: 'Preview one ordered plan of up to 24 distinct visible fields across explicitly selected 1-based PDF pages, plus optional calculated field overrides/resets. Returns scalar changes, recalculated totals and an exact plan token. No file or binder is changed.',
+    inputSchema: {
+      path: editCopyPathSchema,
+      sourceSha256: formShaSchema,
+      changes: formBatchChangesSchema,
+      overrides: formOverridesSchema,
+      resetOverrides: formResetOverridesSchema
     }
   },
-  async ({ path: requested, sourceSha256, changes }) => {
+  async ({ path: requested, sourceSha256, changes, overrides, resetOverrides }) => {
     try {
+      if (changes.length === 0 && (!overrides || Object.keys(overrides).length === 0) && (!resetOverrides || resetOverrides.length === 0)) {
+        return fail('FORM_INVALID_VALUE')
+      }
       const source = resolveEditCopyPdf(requested, 'previewing a PDF form fill')
       const info = statSync(source)
       assertFormSourceSize(info.size)
@@ -2837,7 +2887,9 @@ registerTool(
       const res = await runEngine({ cmd: 'form_batch_preview', path: source,
         source_sha256: expected, changes: changes.map(({ pageNumber, fieldId, value }) => ({
           page_index: pageNumber - 1, field_id: fieldId, value
-        })), include_images: false })
+        })), include_images: false,
+        ...(overrides ? { overrides } : {}),
+        ...(resetOverrides ? { reset_overrides: resetOverrides } : {}) })
       if (!res.ok) return fail(safeFormError(res.error))
       const parsed = formBatchPreviewSchema.parse(res.result)
       if (parsed.source_sha256 !== expected || !formBatchMatchesRequest(parsed, changes) ||
@@ -2856,19 +2908,24 @@ registerTool(
   'form_batch_apply',
   {
     title: 'Create a new PDF copy with several filled form fields',
-    description: 'Apply the exact ordered preview plan of text, checkbox, dropdown and radio fields to a new, absent PDF in an approved folder. Dropdown and radio changes use exact export values. Requires source SHA-256 and preview ID. The source and open binder remain unchanged; unavailable during live access.',
+    description: 'Apply the exact ordered preview plan of fields and optional calculation overrides/resets to a new, absent PDF in an approved folder. Requires source SHA-256 and preview ID. The source and open binder remain unchanged; unavailable during live access.',
     inputSchema: {
       path: editCopyPathSchema,
       sourceSha256: formShaSchema,
       changes: formBatchChangesSchema,
+      overrides: formOverridesSchema,
+      resetOverrides: formResetOverridesSchema,
       previewId: z.string().min(1).max(256),
       output: editCopyPathSchema
     }
   },
-  async ({ path: requested, sourceSha256, changes, previewId, output }) => {
+  async ({ path: requested, sourceSha256, changes, overrides, resetOverrides, previewId, output }) => {
     if (owner) return fail(editCopyLiveRefusal)
     let cleaned = true
     try {
+      if (changes.length === 0 && (!overrides || Object.keys(overrides).length === 0) && (!resetOverrides || resetOverrides.length === 0)) {
+        return fail('FORM_INVALID_VALUE')
+      }
       const source = resolveEditCopyPdf(requested, 'reading a PDF for form fill')
       const destination = resolveNewEditCopyPdf(output, source)
       const info = statSync(source)
@@ -2882,7 +2939,9 @@ registerTool(
         const res = await runEngine({ cmd: 'form_batch_apply', path: source,
           source_sha256: expected, changes: changes.map(({ pageNumber, fieldId, value }) => ({
             page_index: pageNumber - 1, field_id: fieldId, value
-          })), preview_id: previewId, output_path: stage.file, include_images: false })
+          })), preview_id: previewId, output_path: stage.file, include_images: false,
+          ...(overrides ? { overrides } : {}),
+          ...(resetOverrides ? { reset_overrides: resetOverrides } : {}) })
         if (!res.ok) throw new Error(safeFormError(res.error))
         const prepared = formBatchApplySchema.parse(res.result)
         if (prepared.output_path !== stage.file || prepared.source_sha256 !== expected ||
@@ -2913,23 +2972,23 @@ registerTool(
   }
 )
 
-const formAuthorEngineFields = (fields: FormAuthorFields) => fields.map(
-  ({ kind, name, pageNumber, rect }) => ({ kind, name, page_number: pageNumber, rect }))
+const formAuthorEngineFields = (fields: FormAuthorFields) => formAuthorToEngineFields(fields)
 
 registerTool(
   'form_author_preview',
   {
     title: 'Preview new blank PDF form fields',
-    description: 'Preview an ordered plan of up to 100 new blank single-line text and unchecked checkbox fields on an ordinary static PDF in an approved folder. Each field has kind (text or checkbox), a unique name (printable ASCII, no periods), a 1-based pageNumber and rect [left, top, width, height] as fractions of the displayed page (the same normalized, top-left coordinates form_fields reports). previewPageNumber selects the 1-based physical page to render, so the plan can be checked visually. Requires the PDF SHA-256. Returns a previewId bound to the exact PDF bytes and ordered plan, plus one PNG of the selected page with the new fields drawn. Encrypted, signed, scripted, layered, private-binder and rotated-text pages are refused. No file or binder is changed.',
+    description: 'Preview an ordered plan of up to 100 new fillable fields (text, checkbox, dropdown/choice, radio, date, blank unsigned signature) with optional descriptions, required/read-only flags, defaults, tab order, number formats, and calculation formulas on an ordinary static PDF in an approved folder. No file or binder is changed.',
     inputSchema: {
       path: editCopyPathSchema.describe('Existing static PDF in an approved folder'),
       expectedSha256: formAuthorShaSchema.describe('Current PDF SHA-256'),
       fields: formAuthorFieldsSchema,
-      previewPageNumber: formAuthorPageSchema.describe('1-based physical page to render')
+      previewPageNumber: formAuthorPageSchema.describe('1-based physical page to render'),
+      tabOrderMode: formAuthorTabOrderModeSchema.optional()
     },
     annotations: { readOnlyHint: true, openWorldHint: false }
   },
-  async ({ path: requested, expectedSha256, fields, previewPageNumber }) => {
+  async ({ path: requested, expectedSha256, fields, previewPageNumber, tabOrderMode }) => {
     try {
       const source = resolveEditCopyPdf(requested, 'previewing new PDF form fields')
       const info = statSync(source)
@@ -2938,7 +2997,8 @@ registerTool(
       if (sha256FileSync(source) !== expected) return fail('FORM_SOURCE_CHANGED')
       const res = await runEngine({ cmd: 'form_author_preview', path: source,
         expected_sha256: expected, fields: formAuthorEngineFields(fields),
-        preview_page_number: previewPageNumber })
+        preview_page_number: previewPageNumber,
+        ...(tabOrderMode ? { tab_order_mode: tabOrderMode } : {}) })
       if (!res.ok) return fail(safeFormAuthorError(res.error))
       const parsed = parseFormAuthorPreview(res.result, fields, previewPageNumber, expected)
       if (resolveEditCopyPdf(requested, 'previewing new PDF form fields') !== source ||
@@ -2961,17 +3021,18 @@ registerTool(
   'form_author_apply',
   {
     title: 'Create a new PDF copy with new blank form fields',
-    description: 'Apply the exact form_author_preview plan to a new, absent PDF in an approved folder. Requires the same path, expectedSha256, fields and previewPageNumber, plus the previewId and an output path. The engine re-reads and re-verifies the source, then publishes the copy exclusively; the source and any open binder remain unchanged. Returns outputPath, outputSha256, pageCount and the fields. Fill the new fields afterwards with form_fields, form_fill_preview and form_fill_apply. Unavailable during live access.',
+    description: 'Apply the exact form_author_preview plan to a new, absent PDF in an approved folder. Requires the same path, expectedSha256, fields, previewPageNumber and previewId, plus an output path. Unavailable during live access.',
     inputSchema: {
       path: editCopyPathSchema.describe('Existing static PDF in an approved folder'),
       expectedSha256: formAuthorShaSchema.describe('Current PDF SHA-256'),
       fields: formAuthorFieldsSchema,
       previewPageNumber: formAuthorPageSchema.describe('1-based physical page that was previewed'),
+      tabOrderMode: formAuthorTabOrderModeSchema.optional(),
       previewId: z.string().min(1).max(256),
       output: editCopyPathSchema.describe('New PDF path in an approved folder')
     }
   },
-  async ({ path: requested, expectedSha256, fields, previewPageNumber, previewId, output }) => {
+  async ({ path: requested, expectedSha256, fields, previewPageNumber, tabOrderMode, previewId, output }) => {
     if (owner) return fail(editCopyLiveRefusal)
     let cleaned = true
     try {
@@ -2987,7 +3048,8 @@ registerTool(
       try {
         const res = await runEngine({ cmd: 'form_author_apply', path: source,
           expected_sha256: expected, fields: formAuthorEngineFields(fields),
-          preview_page_number: previewPageNumber, preview_id: previewId, output_path: stage.file })
+          preview_page_number: previewPageNumber, preview_id: previewId, output_path: stage.file,
+          ...(tabOrderMode ? { tab_order_mode: tabOrderMode } : {}) })
         if (!res.ok) throw new Error(safeFormAuthorError(res.error))
         const prepared = parseFormAuthorApply(res.result, fields, previewPageNumber, expected, previewId)
         if (prepared.output_path !== stage.file) throw new Error('FORM_SOURCE_CHANGED')
