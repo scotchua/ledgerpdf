@@ -5,7 +5,6 @@ from __future__ import annotations
 from io import BytesIO
 import json
 from pathlib import Path
-import resource
 import sys
 import tempfile
 import time
@@ -18,6 +17,7 @@ if str(ENGINE_DIR) not in sys.path:
 
 from reportlab.pdfgen.canvas import Canvas  # noqa: E402
 
+from workpaper_engine.document_intelligence.platform_utils import measured_peak_rss_mb  # noqa: E402
 from workpaper_engine.native_editor.api import (  # noqa: E402
     native_edit_apply,
     native_edit_inspect,
@@ -80,7 +80,7 @@ def main() -> int:
                 "previewMs": t_preview,
                 "applyMs": t_apply,
                 "tracedPeakMiB": round(peak / (1024.0 * 1024.0), 2),
-                "maxRssMiB": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024.0 * 1024.0), 2),
+                "maxRssMiB": measured_peak_rss_mb(),
             })
 
     out_path = Path("/tmp/ledgerpdf-gemini-validation-artifacts/results/benchmarks.json")

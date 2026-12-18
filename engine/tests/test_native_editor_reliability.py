@@ -7,7 +7,6 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
-import resource
 import subprocess
 import sys
 import time
@@ -17,6 +16,7 @@ from pikepdf import Array, Dictionary, Name
 import pytest
 
 from workpaper_engine import edit_copy_io
+from workpaper_engine.document_intelligence.platform_utils import measured_peak_rss_mb
 from workpaper_engine.native_editor.api import (
     RETAINED_HISTORY_NOTICE,
     native_edit_apply,
@@ -101,6 +101,10 @@ def test_atomic_write_interruption_toctou_existing_dest_and_enospc(tmp_path: Pat
     assert exc_toctou.value.code == "SOURCE_CHANGED"
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="POSIX directory mode 0555 does not deny file creation on Windows (needs an ACL-based test)",
+)
 def test_permission_denied_output_dir(tmp_path: Path):
     if os.geteuid() == 0:
         pytest.skip("Running as root ignores chmod 0555")
@@ -190,11 +194,10 @@ def test_large_document_performance_and_memory_profile(tmp_path: Path):
     })
     t_apply = time.perf_counter() - t2
 
-    rss_bytes = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    if sys.platform == "darwin":
-        rss_mb = rss_bytes / (1024 * 1024)
-    else:
-        rss_mb = rss_bytes / 1024
+    # macOS ru_maxrss bytes, Linux ru_maxrss KiB, Windows PeakWorkingSetSize bytes.
+    # Raises rather than returning a placeholder if the peak cannot be read.
+    rss_mb = measured_peak_rss_mb()
+    assert rss_mb > 0
     assert t_inspect < 3.0
     assert t_preview < 3.0
     assert t_apply < 3.0

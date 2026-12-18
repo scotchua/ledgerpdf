@@ -31,35 +31,73 @@ def ru_maxrss_to_mb(raw_ru_maxrss: int | float, platform_name: str | None = None
     return round(float(raw_ru_maxrss) / 1024.0, 2)
 
 
+def _windows_peak_working_set_bytes() -> int:
+    """Return this process's PeakWorkingSetSize in bytes via psapi.GetProcessMemoryInfo.
+
+    Raises OSError when Windows cannot report the value. Never returns a placeholder.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("cb", wintypes.DWORD),
+            ("PageFaultCount", wintypes.DWORD),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+        ]
+
+    # Private WinDLL instances so these prototypes do not alter the shared
+    # ctypes.windll objects used elsewhere in the engine.
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    psapi = ctypes.WinDLL("psapi", use_last_error=True)
+    kernel32.GetCurrentProcess.argtypes = []
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    psapi.GetProcessMemoryInfo.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(PROCESS_MEMORY_COUNTERS),
+        wintypes.DWORD,
+    ]
+    psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+
+    counters = PROCESS_MEMORY_COUNTERS()
+    counters.cb = ctypes.sizeof(counters)
+    if not psapi.GetProcessMemoryInfo(kernel32.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if counters.PeakWorkingSetSize <= 0:
+        raise OSError("GetProcessMemoryInfo reported no peak working set.")
+    return int(counters.PeakWorkingSetSize)
+
+
+def measured_peak_rss_mb() -> float:
+    """Return this process's peak resident memory in MiB, or raise if it cannot be measured.
+
+    - Windows: PeakWorkingSetSize (bytes) from GetProcessMemoryInfo.
+    - macOS / Linux: `getrusage(RUSAGE_SELF).ru_maxrss` with platform units (DI-014).
+
+    Unlike `peak_rss_mb`, this never substitutes 0.0 for a failed reading, so
+    callers that assert a memory budget cannot pass on a missing metric.
+    """
+    if sys.platform == "win32":
+        return round(_windows_peak_working_set_bytes() / (1024.0 * 1024.0), 2)
+    import resource
+
+    return ru_maxrss_to_mb(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss, sys.platform)
+
+
 def peak_rss_mb(*, include_children: bool = False) -> float:
     """Return peak resident set size in MiB on macOS, Linux, and Windows."""
     if sys.platform == "win32":
         try:
-            import ctypes
-            from ctypes import wintypes
-
-            class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
-                _fields_ = [
-                    ("cb", wintypes.DWORD),
-                    ("PageFaultCount", wintypes.DWORD),
-                    ("PeakWorkingSetSize", ctypes.c_size_t),
-                    ("WorkingSetSize", ctypes.c_size_t),
-                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
-                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
-                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
-                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-                    ("PagefileUsage", ctypes.c_size_t),
-                    ("PeakPagefileUsage", ctypes.c_size_t),
-                ]
-
-            counters = PROCESS_MEMORY_COUNTERS()
-            counters.cb = ctypes.sizeof(counters)
-            handle = ctypes.windll.kernel32.GetCurrentProcess()
-            if ctypes.windll.psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
-                return round(counters.PeakWorkingSetSize / (1024.0 * 1024.0), 2)
+            return round(_windows_peak_working_set_bytes() / (1024.0 * 1024.0), 2)
         except Exception:
             return 0.0
-        return 0.0
 
     import resource
 
