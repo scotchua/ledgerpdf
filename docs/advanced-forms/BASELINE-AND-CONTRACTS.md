@@ -1,8 +1,8 @@
 # LedgerPDF Advanced Fillable Forms (`FORM-04` & `FORM-05`) — Baseline, Contracts & Reproduced Gaps
 
-**Branch:** `gemini/advanced-acroforms`  
-**Base Commit:** `e5a530ef19abf3fce231345e496b9525f4e52932`  
-**Worktree:** `/tmp/ledgerpdf-gemini-advanced-acroforms`
+**Branch:** `gemini/advanced-acroforms-second-pass` (cumulative from `main`, rooted on `gemini/advanced-acroforms-repairs` `df9895ef04485b668fd7571946a0674f9fc54024`)  
+**Original Baseline `main`:** `e5a530ef19abf3fce231345e496b9525f4e52932`  
+**Worktree:** `/tmp/ledgerpdf-gemini-forms-second-pass`
 
 ---
 
@@ -30,14 +30,20 @@
   - Commands: `form_author_preview`, `form_author_apply`.
   - Baseline inputs: `path`, `expected_sha256`, `preview_page_number`, `fields: [{kind, name, page_number, rect}]`.
   - Baseline refusal codes: `FORM_UNSAFE_DOCUMENT`, `FORM_UNSUPPORTED_FIELD`, `FORM_UNSUPPORTED_PAGE`, `FORM_SOURCE_CHANGED`, `FORM_INVALID_VALUE`, `FORM_NAME_CONFLICT`, `FORM_OUTPUT_EXISTS`, `FORM_RENDER_MISMATCH`, `FORM_WRITE_FAILED`.
-  - Baseline security invariants:
-    - Refuses encrypted PDFs, signatures (`/ByteRange`, `/Type /Sig`, `/SigFlags`), dynamic XFA (`/XFA`), `/NeedAppearances`, `/JS`, `/JavaScript`, `/OC`, and private review binders (`session_store`).
+  - **Unified Safety Refusal Predicate (`FORM_UNSAFE_DOCUMENT`, Fail-Closed, Zero Mutation):**
+    Both authoring (`engine/workpaper_engine/form_author.py`) and copy/fill (`engine/workpaper_engine/form_copy.py`) refuse the source document without mutating source or writing output when **any** of the following holds:
+    1. Encrypted PDF (`reader.is_encrypted`).
+    2. Active signature or tamper-risk structure matching **any** of: `/ByteRange` anywhere in document objects (even when `/SigFlags == 0`), **any** `/Type /Sig` dictionary unconditionally (with or without `/V`), non-integer `/SigFlags` or `/SigFlags > 0`, or document/MDP `/Perms` locks. (Unsigned blank `/FT /Sig` placeholder fields have `/Type /Annot` with `/Subtype /Widget` and no `/Type /Sig`, `/V`, `/SV`, `/Lock`, `/ByteRange`, or `/SigFlags`.)
+    3. Unsupported interactive/layer structures: dynamic `/XFA`, `/NeedAppearances`, optional content layers (`/OCProperties` / `/OC`), or private working binder / `session_store` documents.
+    4. Untrusted JavaScript or action dictionaries outside LedgerPDF's verified allowlist: any `/OpenAction`, `/Names /JavaScript`, `/Outlines` `/A` `/JS`, non-field annotation `/AA` or `/A` `/JS` (including `/Link` and shared-indirect targets), recursive `/A /Next` JS chains, or `/JS`/`/JavaScript` unreachable from `AcroForm /Fields /AA`.
+    5. Malformed, cyclic-beyond-spec, deeply nested, or oversized (> 65,536 UTF-8 bytes) `/LedgerCalc` metadata or `/CO` references outside valid `field_tree_objgens`.
+    Verified by `test_refuses_byterange_with_sigflags_zero`, `test_refuses_type_sig_dictionary_without_v`, `test_preflight_blocks_link_outline_nonfield_aa_and_next_js` (`engine/tests/test_form_advanced_copy.py`), and `test_unsafe_documents_are_refused_without_mutation` (`engine/tests/test_form_author.py`).
     - Reads bounded immutable source snapshot (`<= 128 MiB`), verifies SHA-256 at read and immediately prior to exclusive atomic publication (`publish_new_pdf`).
     - Renders before/after via `pypdfium2` and asserts zero unauthorized pixel mutations outside newly authored widget rectangles.
 - **Fill Contract (`form_copy.py`):**
   - Commands: `form_fields`, `form_fill_preview`, `form_fill_apply`, `form_batch_preview`, `form_batch_apply`.
   - Baseline supported field kinds: `text` (`/Tx`), `checkbox` (`/Btn`), noneditable combo `choice` (`/Ch`), same-page single-select `radio` (`/Btn` with `1 << 15`).
-  - Baseline security invariants: refuses arbitrary `/AA`, `/OpenAction`, `/Names /JavaScript`, hidden/password/encrypted/signed fields, and preserves unrelated pages, `/Annots`, and existing field appearances bit-for-bit.
+  - Unified security invariants: enforces the Unified Safety Refusal Predicate above (blocking arbitrary `/AA`, `/OpenAction`, `/Names /JavaScript`, non-field `/AA`, recursive `/A /Next` JS, `/Outlines` JS, `/ByteRange`, `/Type /Sig`, `/Perms`), refuses hidden/password/encrypted/signed fields, and preserves unrelated pages, `/Annots`, and existing field appearances bit-for-bit.
 
 ### 2.2 CLI Dispatch Layer (`engine/workpaper_engine/cli.py`)
 - Single-shot JSON stdin -> JSON stdout protocol; catches typed `FormAuthorRefusal` and `FormCopyRefusal` so filesystem paths and stack traces never leak across the process boundary.
