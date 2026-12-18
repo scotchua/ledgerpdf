@@ -45,20 +45,22 @@
 | Safety refusals: standalone `/ByteRange` + `/SigFlags 0`, standalone `/Type /Sig` without `/V`, `/Perms` DocMDP, signature/readonly fill, Link/Outline/non-field `/AA`/shared-indirect/recursive `/Next` JS, `/CO` validation | `engine/tests/test_form_advanced_copy.py`: `test_refusals_for_signature_fill_readonly_bad_input_and_signed_lock`, `test_refuses_byterange_with_sigflags_zero`, `test_refuses_type_sig_dictionary_without_v`, `test_preflight_blocks_link_outline_nonfield_aa_and_next_js`; Corpus: `refuse_signed_byterange`, `refuse_signed_byterange_sigflags0`, `refuse_type_sig_without_v`, `refuse_perms_docmdp`, `refuse_link_js`, `refuse_untrusted_js` |
 | BigInt/10^14 percent parity & calendar `valuesMatchFormRequest`, `calcPreview` SHA binding, override bounds, `engineFieldsMatch`, `AF-agent-4` same-length substitutions, MCP error codes | `app/scripts/verify-forms-contracts.mjs`, `app/scripts/verify-advanced-forms-mcp.mjs` |
 | Third-pass MCP guards (`AF-agent-1/8`, `FM3-1`, `FM3-2`): every recalculated row checked against authoritative listed field definitions (id, stored value, page, calculation, override lock), listed `format`/`date_format` authoritative, direct changes to read-only/calculated fields refused | `app/scripts/verify-forms-contracts.mjs` direct guard tests on `verifyOverrideReplies`, `formBatchMatchesRequest`, `formFillMatchesMeta` (sections `Overrides & resets (AF-agent-1)`, `Dates`, `FM3-1`, `FM3-2`, `Single-field fill guard`) |
-| Oracle integrity (valid baseline, bad AP, bad dropdown, wrong calc total, true swap, shifted non-first widget, stale grant/bad tab/false sig, `-O` failure exit `1`, tokenizer, darwin PDFKit direct proof) | `tools/forms_validation/test_oracle_mutations.py` (10 independent tests) |
+| Oracle integrity (valid baseline, bad AP, bad dropdown, wrong calc total, true swap, shifted non-first widget, stale grant/bad tab/false sig, `-O` failure exit `1`, tokenizer, darwin PDFKit direct proof) | `tools/forms_validation/test_oracle_mutations.py` (10 independent tests at `6eff987`; 4 more at `9631d90`: rotation after authoring, authored rotation, radio export, checkbox state) |
 | Desktop 6-kind authoring + keyboard radio move + draft fill + save + fill + override + reset + 4-reader oracle | `app/scripts/verify-advanced-forms-desktop.py`, `app/scripts/verify-form-copy-hidden.py` |
 
 ## Third-Pass Verification (Coordinator, QA Base `9631d90`)
 
-- `python -m pytest engine/tests/test_form_*.py tools/forms_validation/test_oracle_mutations.py` -> **`215 passed, 1 warning`**. Per-file counts and timings were not recorded for this run.
-- App typecheck, `verify-forms-contracts.mjs`, MCP rebuild and real public MCP advanced forms checks -> **passed**.
-- Not re-run at `9631d90`: corpus multi-reader validation and hidden Electron E2E. Their results below remain scoped to `6eff987`. Acrobat was not run (`NOT_RUN`).
+- `python -m pytest engine/tests/test_form_*.py tools/forms_validation/test_oracle_mutations.py` -> **`215 passed, 1 warning`** at `9631d90` and at `c324b12`. Accounting: 202 baseline tests at `691d744`, plus 9 engine cases added up to `c450a0e`, plus 4 oracle tests added in `tools/forms_validation/test_oracle_mutations.py` at `9631d90` (rotation after authoring, authored rotation, radio export, checkbox state). Per-file counts and timings were not recorded for this run.
+- App typecheck and MCP rebuild -> **passed**. Separately from pytest, Node `verify-forms-contracts.mjs` and the real public MCP advanced forms checks -> **passed** at `9631d90`.
+- Hidden desktop E2E, re-run at `9631d90`: three private processes, zero activations and zero visible windows; near-tie case displayed `1.01%`, exact half-even tie displayed `1.00%`; four negative controls refused.
+- Corpus multi-reader validation under `python -O`, re-run at `9631d90`: `actual_edit` **10**, `inspection` **1**, `expected_refusal` **19**, failures **0**. `pypdf`, PDFium, Poppler and Apple PDFKit each passed **10** checks. Acrobat was not run (`NOT_RUN`).
+- Timings, reader versions, portability checks and the build, baseline Node suite and progress results in the historical section below remain scoped to `6eff987`. No Windows native completion is claimed for this candidate.
 - **Supplemental one-off (not permanent coverage):** on separate head `c450a0e`, an existing LedgerCalc merge probe created currency field A, then added currency field B in a new copy, and verified both entries were present and A was unchanged. No committed test covers this merge path.
 - Status: pending independent final signoff. No approval, merge or full parity is claimed.
 
-## Verification Results (Separate Runs After Final Code Commit `6eff987` — `AF-docs-5`)
+## Historical Second-Pass Verification Results (Separate Runs After `6eff987`, `AF-docs-5`)
 
-All runs below were executed independently after the last second-pass code/test commit (`6eff987`) with raw command logs captured in the report tarball (`logs/`). They are scoped to `6eff987` and predate the third pass; current pytest totals are in the `9631d90` section above.
+All runs below were executed independently after the last second-pass code/test commit (`6eff987`) with raw command logs captured in the report tarball (`logs/`). They are scoped to `6eff987` and predate the third pass; current `9631d90` results are in the section above.
 
 1. **Python Unit, Regression & Oracle Mutation Suite (`pytest`, `logs/pytest.log`):**
    - Command: `engine/.venv/bin/python -m pytest -v engine/tests/test_form_*.py tools/forms_validation/test_oracle_mutations.py`

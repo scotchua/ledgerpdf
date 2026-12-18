@@ -35,7 +35,7 @@ Tracks material and nonmaterial defects identified during baseline reproduction,
 
 ## Third-Pass Defects (`669c5f4`, `9631d90`; Pending Independent Final Signoff)
 
-Coordinator run on QA base `9631d90`: `python -m pytest engine/tests/test_form_*.py tools/forms_validation/test_oracle_mutations.py` -> `215 passed, 1 warning`. Typecheck, forms contracts, MCP rebuild and real public MCP advanced forms checks also passed. Acrobat was not run. No approval, merge or full parity is claimed.
+Coordinator run on QA base `9631d90`: `python -m pytest engine/tests/test_form_*.py tools/forms_validation/test_oracle_mutations.py` -> `215 passed, 1 warning` (also at `c324b12`; 202 baseline at `691d744` + 9 engine cases up to `c450a0e` + 4 oracle tests in `tools/forms_validation/test_oracle_mutations.py` at `9631d90` for rotation after authoring, authored rotation, radio export and checkbox state). Typecheck and MCP rebuild passed. Separately from pytest, Node `verify-forms-contracts.mjs` and real public MCP advanced forms checks passed. Hidden desktop E2E was re-run: three private processes, zero activations and zero visible windows, near-tie `1.01%`, exact half-even tie `1.00%`, four negative controls refused. Corpus multi-reader validation under `python -O` was re-run: 10 actual edits, 1 inspection, 19 expected refusals, zero failures, 10 checks each for `pypdf`, PDFium, Poppler and Apple PDFKit. Acrobat was not run (`NOT_RUN`). No approval, merge, Windows native completion or full parity is claimed.
 
 | ID | Review Findings | Component | Description | Status | Evidence |
 |---|---|---|---|---|---|

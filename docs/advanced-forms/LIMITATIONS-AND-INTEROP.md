@@ -3,12 +3,13 @@
 ## Status of This Revision
 
 - **Third-pass repair (`AF-calc-12`, `AF-calc-13`, author `NEW-1`, `AF-agent-1/8`, `FM3-1`, `FM3-2`, `AF-docs-2`):** committed with agent changes in `669c5f4` and `9631d90`. Not self-approved; independent final signoff is pending. No merge or full Acrobat parity is claimed.
-- **Tests:** the coordinator ran `python -m pytest engine/tests/test_form_*.py tools/forms_validation/test_oracle_mutations.py` on QA base `9631d90` (`215 passed, 1 warning`), including the tests listed in [External Calculation Gate Tests](#external-calculation-gate-tests).
-- **Reader matrix results below come from the second-pass run after `6eff987`.** They were not re-run at `9631d90`.
+- **Tests:** the coordinator ran `python -m pytest engine/tests/test_form_*.py tools/forms_validation/test_oracle_mutations.py` on QA base `9631d90` and on `c324b12` (`215 passed, 1 warning` each), including the tests listed in [External Calculation Gate Tests](#external-calculation-gate-tests). The 215 are 202 baseline at `691d744`, 9 engine cases added up to `c450a0e`, and 4 oracle tests added at `9631d90` (rotation after authoring, authored rotation, radio export, checkbox state). Node `verify-forms-contracts.mjs` and real public MCP checks passed separately at `9631d90`.
+- **Hidden desktop E2E, re-run at `9631d90`:** three private processes, zero activations and zero visible windows; near-tie `1.01%`, exact half-even tie `1.00%`; four negative controls refused.
+- **Corpus multi-reader validation, re-run at `9631d90` under `python -O`:** 10 actual edits, 1 inspection, 19 expected refusals, zero failures. `pypdf`, PDFium (`pypdfium2`), Poppler and Apple PDFKit each ran 10 checks. Acrobat `NOT_RUN`. Reader versions, check levels and scope notes in the matrix below are from the second-pass run after `6eff987`.
 
-## Reader Interoperability Matrix (Second-Pass Results, Not Re-Run)
+## Reader Interoperability Matrix (Second-Pass Detail; Counts Re-Run at `9631d90`)
 
-The second pass reported these results for the **10** actual-edit cases in the synthetic corpus (local-only `results.json`, `schema_version: 2`, run under `python -O`), plus hidden desktop and MCP end-to-end outputs:
+The second pass reported these results for the **10** actual-edit cases in the synthetic corpus (local-only `results.json`, `schema_version: 2`, run under `python -O`), plus hidden desktop and MCP end-to-end outputs. The `9631d90` re-run produced the same per-reader counts, with Acrobat again `NOT_RUN`:
 
 | Reader / Engine | Check Level (`results.json`) | Reported Status | Scope and Explicit Boundaries |
 |---|---|---|---|

@@ -20,11 +20,13 @@ All Round-2 fixes and verification upgrades were completed on isolated branch `g
 
 ## Third-Pass Verification (Coordinator, QA Base `9631d90`)
 
-- `python -m pytest engine/tests/test_form_*.py tools/forms_validation/test_oracle_mutations.py` -> **`215 passed, 1 warning`**
-- Typecheck, `verify-forms-contracts.mjs`, MCP rebuild and real public MCP advanced forms checks -> **passed**
-- Corpus multi-reader validation and hidden Electron E2E not re-run; Acrobat not run. Pending independent final signoff.
+- `python -m pytest engine/tests/test_form_*.py tools/forms_validation/test_oracle_mutations.py` -> **`215 passed, 1 warning`** at `9631d90` and `c324b12` (202 baseline at `691d744` + 9 engine cases up to `c450a0e` + 4 oracle tests at `9631d90`: rotation after authoring, authored rotation, radio export, checkbox state)
+- Typecheck and MCP rebuild -> **passed**. Separately from pytest, Node `verify-forms-contracts.mjs` and real public MCP advanced forms checks -> **passed**
+- Hidden desktop E2E re-run: three private processes, zero activations and zero visible windows; near-tie `1.01%`, exact half-even tie `1.00%`; four negative controls refused
+- Corpus multi-reader validation under `python -O` re-run: `actual_edit` **10**, `inspection` **1**, `expected_refusal` **19**, failures **0**; `pypdf`, PDFium, Poppler and Apple PDFKit **10** checks each; Acrobat `NOT_RUN`
+- No Acrobat verification or Windows native completion is claimed. Pending independent final signoff.
 
-## Second-Pass Passing-After Verification (Scoped to Commit `6eff987`)
+## Historical Second-Pass Passing-After Verification (Scoped to Commit `6eff987`)
 
 - `engine/.venv/bin/python -m pytest -v engine/tests/test_form_*.py tools/forms_validation/test_oracle_mutations.py` -> **`202 passed, 1 warning in 6.02s`** (0 skipped, 0 failed)
 - `engine/.venv/bin/python -O tools/forms_validation/run_validation.py` -> **`actual_edit: 10 PASS, inspection: 1 PASS, expected_refusal: 19 REFUSED_AS_EXPECTED, failures: 0`** in **`2.01s`** (`pypdf: 10 PASS`, `pypdfium2: 10 PASS`, `Poppler: 10 PASS`, `Apple PDFKit/Quartz: 10 PASS` (`widget_values`), `Adobe Acrobat DC: 10 NOT_RUN`; `macos_unicode_spaces: PASS`, `windows_pure_path_syntax_only: PASS`)
@@ -106,7 +108,7 @@ All Round-2 fixes and verification upgrades were completed on isolated branch `g
 
 | ID | Round Status | Summary | Final Disposition | Code / Test Evidence & Residual Bounds |
 |---|---|---|---|---|
-| `AF-agent-1` | Round 1 | Pytest coverage across 5 new kinds, `FORM_CALC_*`, overrides/reset, save/reopen. | **Fixed (R1 + R2); extended in third pass** | At `6eff987`: `test_form_calc.py` (15), `test_form_advanced_author.py` (12), `test_form_advanced_copy.py` (7), `verify-advanced-forms-mcp.mjs`. Third pass (`669c5f4`, `9631d90`): `verifyOverrideReplies` checks every recalculated row against authoritative listed field definitions; direct guard tests in `verify-forms-contracts.mjs` (`Overrides & resets (AF-agent-1)`, `FM3-1`). Passed at `9631d90` (`215 passed` pytest total). |
+| `AF-agent-1` | Round 1 | Pytest coverage across 5 new kinds, `FORM_CALC_*`, overrides/reset, save/reopen. | **Fixed (R1 + R2); extended in third pass** | At `6eff987`: `test_form_calc.py` (15), `test_form_advanced_author.py` (12), `test_form_advanced_copy.py` (7), `verify-advanced-forms-mcp.mjs`. Third pass (`669c5f4`, `9631d90`): `verifyOverrideReplies` checks every recalculated row against authoritative listed field definitions; direct guard tests in `verify-forms-contracts.mjs` (`Overrides & resets (AF-agent-1)`, `FM3-1`). Node `verify-forms-contracts.mjs` and real public MCP checks passed at `9631d90`; these are not pytest and are not part of the `215 passed` pytest total. |
 | `AF-agent-2` | Round 1 | Kind-specific `superRefine` checks across MCP & shared authoring schemas. | **Fixed (R1)** | `1c66296` (`app/src/mcp/form-author.ts`, `shared/form-author.ts`). Verified in `verify-advanced-forms-mcp.mjs`. |
 | `AF-agent-3` | Round 1 | MCP `formOverridesSchema` & `resetOverrides` bounds/disjointness + `'signature'` exclusion. | **Fixed (R1 + R2)** | `1c66296`, `776abfb` (`app/src/mcp/form-copy.ts`). Verified in `verify-advanced-forms-mcp.mjs`. |
 | `AF-agent-4` | Round 1 + Repeated in `df9895e` | Same-length swapped `options`/`widgets` accepted; `JSON.stringify` order sensitivity; `tabOrderMode` + `FORM_OUTPUT_EXISTS` mapping. | **Fixed (R1 + R2)** | `1c66296`, `776abfb`, `c3c0cc9` (`app/src/mcp/form-author.ts:14,212,396`, `app/src/mcp/form-copy.ts:220`). Element-wise `options`/`widgets` + `1e-6` rect tolerance + `deepEqualNormalized` verified in `verify-forms-contracts.mjs` & `verify-advanced-forms-mcp.mjs`. |
@@ -174,7 +176,7 @@ All Round-2 fixes and verification upgrades were completed on isolated branch `g
 
 ## 8. Third-Pass Repair (`669c5f4`, `9631d90`; Pending Independent Final Signoff)
 
-Authorized by Scott as a focused repair beyond round two. Scope: engine calculation and authoring (`form_calc.py`, `form_author.py`) with tests, MCP reply guards (`app/src/mcp/form-copy.ts`) with contract tests, and `docs/advanced-forms/*`, committed with agent changes in `669c5f4` and `9631d90`. The coordinator verified QA base `9631d90` (`215 passed, 1 warning`; typecheck, contracts, MCP rebuild and real public MCP checks passed). Acrobat was not run. No self-approval, merge or full parity is claimed.
+Authorized by Scott as a focused repair beyond round two. Scope: engine calculation and authoring (`form_calc.py`, `form_author.py`) with tests, MCP reply guards (`app/src/mcp/form-copy.ts`) with contract tests, and `docs/advanced-forms/*`, committed with agent changes in `669c5f4` and `9631d90`. The coordinator verified QA base `9631d90` (`215 passed, 1 warning` pytest; typecheck, MCP rebuild, Node contracts and real public MCP checks passed; hidden desktop E2E and `-O` corpus multi-reader validation re-run with the results above). Acrobat was not run. No self-approval, merge or full parity is claimed.
 
 | ID | Summary | Disposition | Code / Test Evidence (Passed at `9631d90`) |
 |---|---|---|---|
@@ -190,4 +192,4 @@ Authorized by Scott as a focused repair beyond round two. Scope: engine calculat
 ## Remaining Limitations (`Open Env Boundaries`)
 1. **Adobe Acrobat DC Runtime Execution (`acrobat: NOT_RUN`):** Local Acrobat installation is intentionally not launched to avoid GUI/licensing side effects; external interactive `/AA` JavaScript recalculation was inspected structurally rather than executed in Acrobat. External arithmetic and display bounds are design bounds, not measured results.
 2. **Windows x64 Native Host Run:** Pure-Python `WindowsPurePath` filename syntax checks ran on macOS (`windows_pure_path_syntax_only: PASS`); full Windows native binary execution awaits Windows runner CI.
-3. **Third pass pending independent final signoff:** Section 8 tests passed at `9631d90`, but corpus multi-reader validation and hidden Electron E2E were not re-run there; their results are scoped to `6eff987`. The `c450a0e` merge probe is a one-off, not permanent coverage.
+3. **Third pass pending independent final signoff:** Section 8 tests passed at `9631d90`, where hidden desktop E2E and `-O` corpus multi-reader validation were also re-run (Acrobat `NOT_RUN`). Timings and reader versions remain scoped to `6eff987`. The `c450a0e` merge probe is a one-off, not permanent coverage.
