@@ -29,6 +29,11 @@ import type { RecipientPagePreviewReply, RecipientPagePreviewRequest } from '../
 import type { ExceptionRegister, RegisterPreview } from '../shared/exception-register'
 import type { CompareSide, CompareSelection, ComparePageRequest, ComparePageResult, CompareRangeRequest,
   CompareRangeResult } from '../shared/compare-pages'
+import type { PrintBinderResult, PrintExecuteResult, PrintPreflightReport, PrintPrepareResult } from '../shared/print-preflight'
+import type { PdfAExportResult } from '../shared/pdfa-export'
+import type { TextRedactionApplyResult, TextRedactionMatch, TextRedactionSearchResult } from '../shared/text-redaction'
+import type { CommentStatusResult, ReviewStatusValue, XfdfExportResult, XfdfImportResult } from '../shared/comment-exchange'
+import type { SignatureValidationResult } from '../shared/pdf-signatures'
 
 /**
  * The entire surface the renderer gets. Everything is an explicit,
@@ -168,7 +173,130 @@ const api = {
 
   formCopyOpen: (): Promise<FormCopySelection | null> => ipcRenderer.invoke('formCopy:open'),
   pasteSources: (): Promise<string[]> => ipcRenderer.invoke('clipboard:pasteSources'),
-  printBinder: (spec: unknown): Promise<{ printed: boolean; pages: number }> => ipcRenderer.invoke('print:binder', spec),
+  printBinder: (spec: unknown): Promise<PrintBinderResult> => ipcRenderer.invoke('print:binder', spec),
+  printPreflightPrepare: (spec: unknown): Promise<PrintPrepareResult> => ipcRenderer.invoke('print:preflight_prepare', spec),
+  printPreflightExecute: (req: {
+    spoolId: string
+    action: 'cancel' | 'virtual_capture' | 'system_viewer'
+    dpi?: 300 | 600 | 1200
+    captureOutput?: string
+  }): Promise<PrintExecuteResult> => ipcRenderer.invoke('print:execute', req),
+  pdfAPreflight: (req: { path: string }): Promise<{
+    path: string
+    name: string
+    source_sha256: string
+    preflight: PrintPreflightReport
+  }> => ipcRenderer.invoke('pdfa:preflight', req),
+  pdfASave: (req: { path: string; expectedSha256?: string }): Promise<
+    { cancelled: true } | { cancelled: false; result: PdfAExportResult }
+  > => ipcRenderer.invoke('pdfa:save_copy', req),
+  textRedactSearch: (req: {
+    path: string
+    expected_sha256?: string
+    terms?: string[]
+    patterns?: string[]
+    regexes?: string[]
+  }): Promise<TextRedactionSearchResult> => ipcRenderer.invoke('redact:search_text', req),
+  textRedactPreview: (req: {
+    path: string
+    expected_sha256?: string
+    terms?: string[]
+    patterns?: string[]
+    regexes?: string[]
+    approved_match_ids?: string[]
+  }): Promise<{
+    source_sha256: string
+    preview_id: string
+    matchCount: number
+    matches: TextRedactionMatch[]
+    nonStreamHits: Record<string, string[]>
+  }> => ipcRenderer.invoke('redact:preview_text', req),
+  textRedactSave: (req: {
+    path: string
+    expected_sha256?: string
+    preview_id: string
+    terms?: string[]
+    patterns?: string[]
+    regexes?: string[]
+    approved_match_ids?: string[]
+  }): Promise<{ cancelled: true } | { cancelled: false; result: TextRedactionApplyResult }> =>
+    ipcRenderer.invoke('redact:save_copy', req),
+  commentsReadStatuses: (req: {
+    path: string
+    expected_sha256?: string
+    includeParents?: boolean
+  }): Promise<{
+    source_sha256: string
+    latestStatusByParent: Record<string, string>
+    historyByParent: Record<string, Array<{
+      pageIndex: number
+      slot: number
+      parentName: string
+      name: string
+      stateModel: string
+      state: string
+      author: string
+      date: string
+      contents: string
+    }>>
+    parentComments?: Array<{
+      id: string
+      pageIndex: number
+      author: string
+      contents: string
+      kind: string
+    }>
+  }> => ipcRenderer.invoke('comments:read_statuses', req),
+  commentsSetStatusSave: (req: {
+    path: string
+    expected_sha256?: string
+    page_index: number
+    parent_id?: string
+    parent_name?: string
+    status: ReviewStatusValue
+    author: string
+    contents?: string
+  }): Promise<{ cancelled: true } | { cancelled: false; result: CommentStatusResult }> =>
+    ipcRenderer.invoke('comments:set_status_save', req),
+  commentsExportXfdfSave: (req: {
+    path: string
+    expected_sha256?: string
+  }): Promise<{ cancelled: true } | { cancelled: false; result: XfdfExportResult }> =>
+    ipcRenderer.invoke('comments:export_xfdf_save', req),
+  commentsImportXfdfSave: (req: {
+    path: string
+    expected_sha256?: string
+    xfdf_path?: string
+  }): Promise<{ cancelled: true } | { cancelled: false; result: XfdfImportResult }> =>
+    ipcRenderer.invoke('comments:import_xfdf_save', req),
+  sigValidate: (req: {
+    path: string
+    expected_sha256?: string
+    trust_anchor_pem?: string
+  }): Promise<SignatureValidationResult> => ipcRenderer.invoke('sig:validate', req),
+  sigSignCopySave: (req: {
+    path: string
+    expected_sha256?: string
+    signer_name: string
+    reason: string
+    field_name?: string
+    docmdp_p?: 1 | 2 | 3
+  }): Promise<{
+    cancelled: true
+  } | {
+    cancelled: false
+    result: {
+      source_sha256: string
+      output_path: string
+      output_sha256: string
+      ephemeralSyntheticIdentity: boolean
+      fieldName: string
+      signerCommonName: string
+      docMdpP: number | null
+      ephemeralCertPem: string
+      validation: SignatureValidationResult
+    }
+  }> => ipcRenderer.invoke('sig:sign_copy_save', req),
   pdfToolsRun: (kind: 'sanitize' | 'compress' | 'ocr' | 'pages' | 'stamp' | 'table', options?: unknown): Promise<{ kind: string; output: string; result: unknown } | null> =>
     ipcRenderer.invoke('pdfTools:run', kind, options),
   formCopyClose: (sourceId: string): Promise<void> => ipcRenderer.invoke('formCopy:close', sourceId),

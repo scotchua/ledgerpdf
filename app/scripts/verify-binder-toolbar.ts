@@ -61,9 +61,21 @@ check('the keyboard shortcuts still call the same handlers',
   /shortcut && e\.key\.toLowerCase\(\) === 'f'[\s\S]{0,600}openFind\(\)/.test(app))
 
 const labels = [...tools.matchAll(/label: '([^']+)'/g)].map((m) => m[1])
-check('PDF tools lists exactly eighteen commands, with Create a fillable PDF immediately after Fill a form',
-  labels.length === 18 && labels[2] === 'Document Intelligence…' && labels.indexOf('Fill a form…') >= 0 &&
+check('PDF tools lists twenty-two commands, with Create a fillable PDF immediately after Fill a form',
+  labels.length === 22 && labels[2] === 'Document Intelligence…' && labels.indexOf('Fill a form…') >= 0 &&
   labels.indexOf('Create a fillable PDF…') === labels.indexOf('Fill a form…') + 1)
+const deliveryItems: Array<[string, string]> = [
+  ['pdfa-export-trigger', 'Export PDF/A-2b…'],
+  ['text-redaction-trigger', 'Vector text redaction…'],
+  ['comment-exchange-trigger', 'Comments & XFDF…'],
+  ['pdf-signatures-trigger', 'Digital signatures…']
+]
+for (const [cls, lbl] of deliveryItems) {
+  check(`PDF tools includes delivery-prep item ${cls}`, tools.includes(`className: '${cls}'`) && tools.includes(`label: '${lbl}'`))
+}
+for (const ws of ['PrintPreflightWorkspace', 'PdfAExportWorkspace', 'TextRedactionWorkspace', 'CommentExchangeWorkspace', 'SignatureWorkspace']) {
+  check(`${ws} is mounted once`, (app.match(new RegExp(`<${ws}\\b`, 'g')) ?? []).length === 1)
+}
 const author = labels.indexOf('Create a fillable PDF…')
 check('safe copy, smaller copy, page images, batch OCR and paste follow Create a fillable PDF in that order',
   labels[author + 1] === 'Save a safe copy…' && labels[author + 2] === 'Save a smaller copy…' &&

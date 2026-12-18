@@ -1,18 +1,35 @@
-import { useEffect, useRef } from 'react'
-import type { TextRedactionApplyResult } from '../../../shared/text-redaction'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type { TextRedactionApplyResult, TextRedactionMatch } from '../../../shared/text-redaction'
 import { dialogKeyHandler } from '../dialog-focus'
 
+const AVAILABLE_PATTERNS = ['ssn', 'ein', 'account', 'email'] as const
+
 export function TextRedactionWorkspace({
-  result,
-  onClose
+  sourcePath,
+  sourceName,
+  onClose,
+  onStatus
 }: {
-  result: TextRedactionApplyResult
+  sourcePath: string
+  sourceName: string
   onClose: () => void
+  onStatus?: (message: string) => void
 }): React.JSX.Element {
   const dialogRef = useRef<HTMLElement>(null)
   const headingRef = useRef<HTMLHeadingElement>(null)
   const closeRef = useRef(onClose)
   closeRef.current = onClose
+
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [termsInput, setTermsInput] = useState('')
+  const [patterns, setPatterns] = useState<string[]>(['ssn'])
+  const [sourceSha, setSourceSha] = useState<string | null>(null)
+  const [previewId, setPreviewId] = useState<string | null>(null)
+  const [matches, setMatches] = useState<TextRedactionMatch[]>([])
+  const [selectedIds, setSelectedIds] = useState<string[]>([])
+  const [result, setResult] = useState<TextRedactionApplyResult | null>(null)
+  const [recheckMatches, setRecheckMatches] = useState<number | null>(null)
 
   useEffect(() => {
     const root = dialogRef.current
@@ -34,6 +51,101 @@ export function TextRedactionWorkspace({
     }
   }, [])
 
+  const parsedTerms = useCallback(
+    () => termsInput.split(',').map((t) => t.trim()).filter(Boolean),
+    [termsInput]
+  )
+
+  const handlePreview = useCallback(async () => {
+    const terms = parsedTerms()
+    if (terms.length === 0 && patterns.length === 0) {
+      setError('Enter at least one literal term or choose a pattern.')
+      return
+    }
+    setBusy(true)
+    setError(null)
+    setResult(null)
+    setRecheckMatches(null)
+    try {
+      const preview = await window.wpt.textRedactPreview({
+        path: sourcePath,
+        terms,
+        patterns
+      })
+      setSourceSha(preview.source_sha256)
+      setPreviewId(preview.preview_id)
+      setMatches(preview.matches)
+      setSelectedIds(preview.matches.map((m) => m.matchId))
+    } catch (err) {
+      setError((err as Error).message)
+    } finally {
+      setBusy(false)
+    }
+  }, [sourcePath, parsedTerms, patterns])
+
+  const toggleMatch = (id: string): void => {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))
+  }
+
+  const handleSave = useCallback(async () => {
+    if (!sourceSha || !previewId || selectedIds.length === 0) return
+    setBusy(true)
+    setError(null)
+    try {
+      const terms = parsedTerms()
+      // Re-preview if user narrowed the checkbox selection so preview_id matches exactly.
+      let applyPreviewId = previewId
+      if (selectedIds.length !== matches.length) {
+        const narrowed = await window.wpt.textRedactPreview({
+          path: sourcePath,
+          expected_sha256: sourceSha,
+          terms,
+          patterns,
+          approved_match_ids: selectedIds
+        })
+        applyPreviewId = narrowed.preview_id
+      }
+      const saved = await window.wpt.textRedactSave({
+        path: sourcePath,
+        expected_sha256: sourceSha,
+        preview_id: applyPreviewId,
+        terms,
+        patterns,
+        approved_match_ids: selectedIds
+      })
+      if (saved.cancelled) {
+        onStatus?.('Vector redaction cancelled. Original file unchanged.')
+        return
+      }
+      setResult(saved.result)
+      onStatus?.(
+        `Saved redacted copy: ${saved.result.redactedMatchCount} match(es) excised, ${saved.result.rasterizedPages} rasterized page(s).`
+      )
+    } catch (err) {
+      setError((err as Error).message)
+    } finally {
+      setBusy(false)
+    }
+  }, [sourcePath, sourceSha, previewId, selectedIds, matches.length, parsedTerms, patterns, onStatus])
+
+  const handleRecheck = useCallback(async () => {
+    if (!result?.output_path) return
+    setBusy(true)
+    setError(null)
+    try {
+      const check = await window.wpt.textRedactSearch({
+        path: result.output_path,
+        terms: parsedTerms(),
+        patterns
+      })
+      setRecheckMatches(check.matchCount)
+    } catch (err) {
+      setError((err as Error).message)
+    } finally {
+      setBusy(false)
+    }
+  }, [result, parsedTerms, patterns])
+
   return (
     <div className="preflight-backdrop" onMouseDown={onClose}>
       <section
@@ -41,34 +153,136 @@ export function TextRedactionWorkspace({
         className="preflight"
         role="dialog"
         aria-modal="true"
-        aria-label="Vector Text Redaction Report"
+        aria-label="Vector Text Redaction"
         tabIndex={-1}
         onMouseDown={(e) => e.stopPropagation()}
       >
         <header className="preflight-head">
-          <div className={`preflight-signal${result.verification.verified ? '' : ' needs-attention'}`}>
-            {result.verification.verified ? '✓' : '!'}
+          <div className={`preflight-signal${error || (result && !result.verification.verified) ? ' needs-attention' : ''}`}>
+            {error || (result && !result.verification.verified) ? '!' : '✓'}
           </div>
           <div>
-            <h2 ref={headingRef} tabIndex={-1}>Vector Redaction Complete</h2>
+            <h2 ref={headingRef} tabIndex={-1}>Vector Text Redaction</h2>
             <p>
-              {result.redactedMatchCount} match(es) excised ({result.excisedCharCount} chars,{' '}
-              {result.scrubbedMetadataCount} metadata/tag hit(s)) · {result.rasterizedPages} rasterized pages
+              Source: <strong>{sourceName}</strong>
+              {sourceSha ? ` · SHA-256 ${sourceSha.slice(0, 12)}…` : ''}
             </p>
           </div>
         </header>
+
         <div className="preflight-body">
-          <ul>
-            <li>Raw stream & byte check: <strong>{result.verification.rawBytesClean ? 'CLEAN' : 'LEAK DETECTED'}</strong></li>
-            {Object.entries(result.verification.extractors).map(([name, info]) => (
-              <li key={name}>
-                Extractor <code>{name}</code>: <strong>{info.clean ? 'CLEAN' : `LEAKS (${info.leaks.length})`}</strong>
-              </li>
-            ))}
-          </ul>
+          <div className="preflight-fact">
+            Excises matched character slots directly from vector content streams into a separate copy
+            with full rewrite (zero rasterization). Originals are never overwritten.
+          </div>
+
+          {!result && (
+            <section aria-label="Redaction search criteria">
+              <h3>Search Criteria</h3>
+              <label style={{ display: 'block', marginBottom: '6px' }}>
+                Literal terms (comma-separated){' '}
+                <input
+                  type="text"
+                  aria-label="Literal terms"
+                  value={termsInput}
+                  onChange={(e) => setTermsInput(e.target.value)}
+                  placeholder="e.g. 123-45-6789"
+                />
+              </label>
+              <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap', marginBottom: '8px' }}>
+                {AVAILABLE_PATTERNS.map((pat) => (
+                  <label key={pat}>
+                    <input
+                      type="checkbox"
+                      checked={patterns.includes(pat)}
+                      onChange={(e) =>
+                        setPatterns((prev) =>
+                          e.target.checked ? [...prev, pat] : prev.filter((p) => p !== pat)
+                        )
+                      }
+                    />{' '}
+                    {pat.toUpperCase()}
+                  </label>
+                ))}
+              </div>
+              <button type="button" onClick={() => void handlePreview()} disabled={busy}>
+                {busy ? 'Searching…' : 'Search & preview'}
+              </button>
+            </section>
+          )}
+
+          {busy && <p role="status">Working…</p>}
+          {error && (
+            <div className="preflight-row attention" role="alert">
+              <span>!</span><p>{error}</p>
+            </div>
+          )}
+
+          {previewId && !result && (
+            <section aria-label="Previewed redaction matches">
+              <h3>Matches ({matches.length}) · Preview <code>{previewId.slice(0, 12)}…</code></h3>
+              {matches.length === 0 ? (
+                <p>No matching sensitive text found.</p>
+              ) : (
+                <ul>
+                  {matches.map((m) => (
+                    <li key={m.matchId}>
+                      <label>
+                        <input
+                          type="checkbox"
+                          checked={selectedIds.includes(m.matchId)}
+                          onChange={() => toggleMatch(m.matchId)}
+                        />{' '}
+                        Page {m.pageNumber} · <code>{m.maskedText}</code> ({m.matcher})
+                      </label>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+          )}
+
+          {result && (
+            <section aria-label="Redaction verification report" role="status">
+              <h3>Vector Redaction Complete</h3>
+              <p>
+                Output: <code>{result.output_path}</code>
+              </p>
+              <p>
+                {result.redactedMatchCount} match(es) excised ({result.excisedCharCount} chars,{' '}
+                {result.scrubbedMetadataCount} metadata/tag hit(s)) · {result.rasterizedPages} rasterized page(s)
+              </p>
+              <ul>
+                <li>Raw stream &amp; byte check: <strong>{result.verification.rawBytesClean ? 'CLEAN' : 'LEAK DETECTED'}</strong></li>
+                {Object.entries(result.verification.extractors).map(([name, info]) => (
+                  <li key={name}>
+                    Extractor <code>{name}</code>: <strong>{info.clean ? 'CLEAN' : `LEAKS (${info.leaks.length})`}</strong>
+                  </li>
+                ))}
+              </ul>
+              {recheckMatches !== null && (
+                <p>Re-check saved copy match count: <strong>{recheckMatches}</strong></p>
+              )}
+            </section>
+          )}
         </div>
+
         <footer className="preflight-actions">
-          <button type="button" className="primary" onClick={onClose}>Close</button>
+          <button type="button" onClick={onClose}>Cancel</button>
+          {result ? (
+            <button type="button" className="primary" onClick={() => void handleRecheck()} disabled={busy}>
+              Re-check saved copy
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="primary"
+              onClick={() => void handleSave()}
+              disabled={busy || !previewId || selectedIds.length === 0}
+            >
+              Save redacted copy…
+            </button>
+          )}
         </footer>
       </section>
     </div>

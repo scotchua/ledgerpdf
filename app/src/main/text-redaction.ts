@@ -1,13 +1,28 @@
-import { ipcMain, type IpcMainInvokeEvent } from 'electron'
+import path from 'node:path'
+import { ipcMain, type Dialog, type IpcMainInvokeEvent } from 'electron'
+import { pickSeparateSavePath, type DialogLike } from './delivery-dialogs'
 
 interface Dependencies {
   assertTrusted: (event: IpcMainInvokeEvent) => void
   assertReadable: (filePath: string) => void
   assertWritable: (filePath: string) => void
+  allowInput?: (filePath: string) => void
+  allowOutput?: (filePath: string) => void
+  dialog?: DialogLike
+  hiddenDevTest?: boolean
   runEngine: (command: unknown) => Promise<{ ok: boolean; error?: string; result?: unknown }>
 }
 
-export function registerTextRedactionIpc({ assertTrusted, assertReadable, assertWritable, runEngine }: Dependencies): void {
+export function registerTextRedactionIpc({
+  assertTrusted,
+  assertReadable,
+  assertWritable,
+  allowInput,
+  allowOutput,
+  dialog,
+  hiddenDevTest = false,
+  runEngine
+}: Dependencies): void {
   ipcMain.handle('redact:search_text', async (event, req: unknown) => {
     assertTrusted(event)
     const r = req as Record<string, unknown>
@@ -26,6 +41,30 @@ export function registerTextRedactionIpc({ assertTrusted, assertReadable, assert
     const res = await runEngine({ cmd: 'redact_sensitive_text_preview', ...r })
     if (!res.ok) throw new Error(res.error ?? 'Redaction preview failed.')
     return res.result
+  })
+
+  ipcMain.handle('redact:save_copy', async (event, req: unknown) => {
+    assertTrusted(event)
+    const r = req as Record<string, unknown>
+    if (!r || typeof r.path !== 'string' || !r.path) throw new Error('Provide a source PDF path.')
+    assertReadable(r.path)
+    const stem = path.basename(r.path).replace(/\.pdf$/i, '')
+    const outputPath = await pickSeparateSavePath({
+      dialog,
+      hiddenDevTest,
+      sourcePath: r.path,
+      title: 'Save redacted PDF copy',
+      defaultName: `${stem} (redacted).pdf`,
+      filterName: 'PDF files',
+      extensions: ['pdf'],
+      allowOutput
+    })
+    if (!outputPath) return { cancelled: true as const }
+    assertWritable(outputPath)
+    const res = await runEngine({ cmd: 'redact_sensitive_text_apply', ...r, output_path: outputPath })
+    if (!res.ok) throw new Error(res.error ?? 'Redaction apply failed.')
+    if (allowInput) allowInput(outputPath)
+    return { cancelled: false as const, result: res.result }
   })
 
   ipcMain.handle('redact:apply_text', async (event, req: unknown) => {

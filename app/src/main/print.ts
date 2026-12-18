@@ -21,7 +21,7 @@ interface Dependencies {
   runEngine: (command: unknown) => Promise<{ ok: boolean; error?: string; result?: unknown }>
   /** Throws unless every source in the spec is a file the person opened. */
   assertSourcesAllowed: (spec: Record<string, unknown>) => void
-  dialog?: Dialog
+  dialog?: Pick<Dialog, 'showSaveDialog'>
   hiddenDevTest?: boolean
   authorizeOutput?: (outputPath: string) => void
 }

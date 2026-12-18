@@ -36,6 +36,12 @@ import { makeCommentsPlan, type BinderComment } from './useBinderComments'
 import { resolveHandoffItem } from './handoff'
 import { filingSections, recordReviewerFiling } from './review-filing'
 import { SendOutPreflight } from './components/SendOutPreflight'
+import { PrintPreflightWorkspace } from './components/PrintPreflightWorkspace'
+import { PdfAExportWorkspace } from './components/PdfAExportWorkspace'
+import { TextRedactionWorkspace } from './components/TextRedactionWorkspace'
+import { CommentExchangeWorkspace } from './components/CommentExchangeWorkspace'
+import { SignatureWorkspace } from './components/SignatureWorkspace'
+import type { PrintExecuteResult, PrintPrepareResult } from '../../shared/print-preflight'
 import { LocateOriginalDialog } from './components/LocateOriginalDialog'
 import StampCopyDialog, { type StampCopyOptions } from './components/StampCopyDialog'
 import TableExportDialog from './components/TableExportDialog'
@@ -418,6 +424,14 @@ export default function App(): React.JSX.Element {
   const [accessibleExport, setAccessibleExport] = useState(false)
   const [accessibleTitle, setAccessibleTitle] = useState('')
   const [accessibleLang, setAccessibleLang] = useState('en-US')
+  const [printPreflight, setPrintPreflight] = useState<PrintPrepareResult | null>(null)
+  const [printPreflightBusy, setPrintPreflightBusy] = useState(false)
+  const [printPreflightResult, setPrintPreflightResult] = useState<PrintExecuteResult | null>(null)
+  const [printPreflightError, setPrintPreflightError] = useState<string | null>(null)
+  const [pdfAExportOpen, setPdfAExportOpen] = useState(false)
+  const [textRedactionOpen, setTextRedactionOpen] = useState(false)
+  const [commentExchangeOpen, setCommentExchangeOpen] = useState(false)
+  const [signatureOpen, setSignatureOpen] = useState(false)
   const [confirmedSend, setConfirmedSend] = useState<symbol | null>(null)
   const [indexPreview, setIndexPreview] = useState<{ key: string; value: BookmarkIndexPreview } | null>(null)
   const [indexIncluded, setIndexIncluded] = useState(false)
@@ -3751,18 +3765,73 @@ export default function App(): React.JSX.Element {
   const printBinder = useCallback(async () => {
     if (!session.pages.length) return setStatus('Add pages before printing.')
     setBusy(true)
-    setStatus('Preparing pages for printing…')
+    setStatus('Preparing print preflight report…')
+    setPrintPreflightResult(null)
+    setPrintPreflightError(null)
     try {
       const spec = toExportSpec(session, 'print.pdf', { pageCounts, flatten: true, embedSession: false,
         includeVariance: includeTapeVariance })
-      const res = await window.wpt.printBinder(spec)
-      setStatus(res.printed ? `Sent ${res.pages} page(s) to the printer, marks printed as on the copy for sending.` : 'Printing cancelled.')
+      const prepared = await window.wpt.printPreflightPrepare(spec)
+      setPrintPreflight(prepared)
+      setStatus(`Print preflight ready for ${prepared.pages} page(s). Review before confirming; no print job submitted.`)
     } catch (e) {
-      setStatus(`Print stopped: ${(e as Error).message}`)
+      setStatus(`Print preflight stopped: ${(e as Error).message}`)
     } finally {
       setBusy(false)
     }
   }, [session, pageCounts, includeTapeVariance])
+
+  const executePrintAction = useCallback(async (action: 'cancel' | 'virtual_capture' | 'system_viewer', dpi?: 300 | 600) => {
+    if (!printPreflight) return
+    setPrintPreflightBusy(true)
+    setPrintPreflightError(null)
+    try {
+      const res = await window.wpt.printPreflightExecute({
+        spoolId: printPreflight.spoolId,
+        action,
+        ...(dpi ? { dpi } : {})
+      })
+      if (action === 'cancel') {
+        setPrintPreflight(null)
+        setPrintPreflightResult(null)
+        setStatus('Print cancelled before any viewer handoff or spool file was written.')
+        return
+      }
+      setPrintPreflightResult(res)
+      if (res.outcome === 'virtual_captured' && res.virtualCapture) {
+        setStatus(
+          `Captured ${res.virtualCapture.dpi} DPI vector spool (${res.virtualCapture.mode}) to ${res.virtualCapture.spoolPath}. No physical print job was submitted.`
+        )
+      } else if (res.outcome === 'viewer_handoff') {
+        setStatus('Opened vector PDF in the system PDF viewer. No physical print job was submitted by LedgerPDF.')
+      } else if (res.outcome === 'cancelled') {
+        setStatus(res.reason ?? 'Print cancelled.')
+      } else {
+        setStatus(`Print stopped: ${res.reason ?? 'Unable to complete print action.'}`)
+      }
+    } catch (e) {
+      setPrintPreflightError((e as Error).message)
+      setStatus(`Print stopped: ${(e as Error).message}`)
+    } finally {
+      setPrintPreflightBusy(false)
+    }
+  }, [printPreflight])
+
+  const activeDeliverySource = useMemo(() => {
+    const src = session.sources.find((s) => s.id === current?.source) ?? session.sources[0]
+    return src ? { path: src.path, name: baseName(src.path) } : null
+  }, [session.sources, current?.source])
+
+  const openDeliveryTool = useCallback((tool: 'pdfa' | 'redact' | 'comments' | 'signatures') => {
+    if (!activeDeliverySource) {
+      setStatus('Open a PDF first before using this delivery tool.')
+      return
+    }
+    if (tool === 'pdfa') setPdfAExportOpen(true)
+    else if (tool === 'redact') setTextRedactionOpen(true)
+    else if (tool === 'comments') setCommentExchangeOpen(true)
+    else if (tool === 'signatures') setSignatureOpen(true)
+  }, [activeDeliverySource])
 
   const jumpToPage = useCallback(
     (index: number) => {
@@ -3799,7 +3868,12 @@ export default function App(): React.JSX.Element {
       stampCopyOpen,
       tableExportOpen,
       locateChoices: Boolean(locateChoices),
-      shortcutsOpen
+      shortcutsOpen,
+      printPreflightOpen: Boolean(printPreflight),
+      pdfAExportOpen,
+      textRedactionOpen,
+      commentExchangeOpen,
+      signatureOpen
     }),
     [
       registerSnapshot,
@@ -3822,7 +3896,12 @@ export default function App(): React.JSX.Element {
       stampCopyOpen,
       tableExportOpen,
       locateChoices,
-      shortcutsOpen
+      shortcutsOpen,
+      printPreflight,
+      pdfAExportOpen,
+      textRedactionOpen,
+      commentExchangeOpen,
+      signatureOpen
     ]
   )
 
@@ -4548,6 +4627,30 @@ export default function App(): React.JSX.Element {
                 title: 'Point a moved or renamed source at its file, after checking it is the same document',
                 attributes: { 'data-locate-original-trigger': '' },
                 onSelect: startLocateOriginal
+              },
+              {
+                className: 'pdfa-export-trigger',
+                label: 'Export PDF/A-2b…',
+                title: 'Inspect and save a separate PDF/A-2b archival copy (veraPDF validation pending when absent)',
+                onSelect: () => openDeliveryTool('pdfa')
+              },
+              {
+                className: 'text-redaction-trigger',
+                label: 'Vector text redaction…',
+                title: 'Search, preview and permanently excise sensitive text into a separate vector PDF',
+                onSelect: () => openDeliveryTool('redact')
+              },
+              {
+                className: 'comment-exchange-trigger',
+                label: 'Comments & XFDF…',
+                title: 'Save native review status replies and offline XFDF comment exchange copies',
+                onSelect: () => openDeliveryTool('comments')
+              },
+              {
+                className: 'pdf-signatures-trigger',
+                label: 'Digital signatures…',
+                title: 'Validate integrity and trust separately or sign a copy with an ephemeral synthetic identity',
+                onSelect: () => openDeliveryTool('signatures')
               }
             ]}
           />
@@ -5306,6 +5409,57 @@ export default function App(): React.JSX.Element {
         : <ExtractPagesWorkspace initialMode={extractMode} onClose={() => setExtractOpen(false)} />)}
       {grandTotalOpen && <TapeGrandTotal session={session} unplacedBuffer={activeTape ? tapeBuffer : ''}
         onClose={() => setGrandTotalOpen(false)} />}
+      {printPreflight && (
+        <PrintPreflightWorkspace
+          report={printPreflight.preflight}
+          spoolId={printPreflightResult ? null : printPreflight.spoolId}
+          busy={printPreflightBusy}
+          result={printPreflightResult}
+          error={printPreflightError}
+          onExecute={(action, dpi) => executePrintAction(action, dpi)}
+          onClose={() => {
+            if (!printPreflightResult) {
+              void executePrintAction('cancel')
+            } else {
+              setPrintPreflight(null)
+              setPrintPreflightResult(null)
+              setPrintPreflightError(null)
+            }
+          }}
+        />
+      )}
+      {pdfAExportOpen && activeDeliverySource && (
+        <PdfAExportWorkspace
+          sourcePath={activeDeliverySource.path}
+          sourceName={activeDeliverySource.name}
+          onStatus={setStatus}
+          onClose={() => setPdfAExportOpen(false)}
+        />
+      )}
+      {textRedactionOpen && activeDeliverySource && (
+        <TextRedactionWorkspace
+          sourcePath={activeDeliverySource.path}
+          sourceName={activeDeliverySource.name}
+          onStatus={setStatus}
+          onClose={() => setTextRedactionOpen(false)}
+        />
+      )}
+      {commentExchangeOpen && activeDeliverySource && (
+        <CommentExchangeWorkspace
+          sourcePath={activeDeliverySource.path}
+          sourceName={activeDeliverySource.name}
+          onStatus={setStatus}
+          onClose={() => setCommentExchangeOpen(false)}
+        />
+      )}
+      {signatureOpen && activeDeliverySource && (
+        <SignatureWorkspace
+          sourcePath={activeDeliverySource.path}
+          sourceName={activeDeliverySource.name}
+          onStatus={setStatus}
+          onClose={() => setSignatureOpen(false)}
+        />
+      )}
     </div>
   )
 }
