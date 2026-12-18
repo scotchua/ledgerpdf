@@ -929,6 +929,7 @@ def _has_advanced_meta(item: dict) -> bool:
         or item["kind"] in ("date", "signature")
         or item.get("read_only")
         or item.get("required")
+        or (item.get("description") and item["description"] != item["name"])
         or len(item.get("page_indices", [item["page_index"]])) > 1
     )
 
