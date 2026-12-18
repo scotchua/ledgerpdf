@@ -1,9 +1,18 @@
-import { copyFile, mkdtemp, rm, stat } from 'node:fs/promises'
+import { chmod, copyFile, mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
 import { execFile } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { promisify } from 'node:util'
 import os from 'node:os'
 import path from 'node:path'
-import { ipcMain, shell, type IpcMainInvokeEvent } from 'electron'
+import { app, ipcMain, shell, type Dialog, type IpcMainInvokeEvent } from 'electron'
+import type {
+  PrintBinderResult,
+  PrintExecuteResult,
+  PrintPreflightReport,
+  PrintPrepareResult,
+  VectorSpoolVerification,
+  VirtualSpoolCaptureResult
+} from '../shared/print-preflight'
 
 const execFileAsync = promisify(execFile)
 
@@ -12,17 +21,57 @@ interface Dependencies {
   runEngine: (command: unknown) => Promise<{ ok: boolean; error?: string; result?: unknown }>
   /** Throws unless every source in the spec is a file the person opened. */
   assertSourcesAllowed: (spec: Record<string, unknown>) => void
+  dialog?: Dialog
+  hiddenDevTest?: boolean
+  authorizeOutput?: (outputPath: string) => void
 }
 
 const MAX_PRINT_PAGES = 500
 const ALLOWED_VIRTUAL_DPIS = new Set([300, 600, 1200])
 
-export interface VirtualSpoolCaptureResult {
-  spoolPath: string
-  dpi: number
-  mode: 'cupsfilter_pdf' | 'vector_pdf_passthrough'
+interface PendingSpool {
+  folder: string
+  pdf: string
   pages: number
-  bytes: number
+  preflight: PrintPreflightReport
+  webContentsId: number
+  timer?: ReturnType<typeof setTimeout>
+  disposed: boolean
+}
+
+const pendingSpools = new Map<string, PendingSpool>()
+let devCaptureSequenceIndex = 0
+let quitHookRegistered = false
+
+async function disposeSpool(spoolId: string): Promise<boolean> {
+  const entry = pendingSpools.get(spoolId)
+  if (!entry) return true
+  if (entry.disposed) return true
+  entry.disposed = true
+  pendingSpools.delete(spoolId)
+  if (entry.timer) clearTimeout(entry.timer)
+  await rm(entry.folder, { recursive: true, force: true }).catch(() => undefined)
+  return true
+}
+
+export async function cleanupPendingPrintSpools(): Promise<void> {
+  const ids = [...pendingSpools.keys()]
+  await Promise.all(ids.map((id) => disposeSpool(id)))
+}
+
+export function pendingPrintSpoolCount(): number {
+  return pendingSpools.size
+}
+
+function nextDevCapturePath(): string | null | undefined {
+  const raw = process.env.WPT_DEV_PRINT_CAPTURE_SEQUENCE
+  if (!raw) return undefined
+  const parsed: unknown = JSON.parse(raw)
+  if (!Array.isArray(parsed)) return undefined
+  const choice = parsed[devCaptureSequenceIndex++]
+  if (choice === null) return null
+  if (typeof choice === 'string' && choice.length > 0) return path.resolve(choice)
+  return null
 }
 
 /**
@@ -49,7 +98,6 @@ export async function captureVectorPrintSpool(
         { encoding: 'buffer', maxBuffer: 128 * 1024 * 1024, timeout: 30_000 }
       )
       if (stdout && stdout.length > 8 && stdout.subarray(0, 5).toString('ascii') === '%PDF-') {
-        const { writeFile } = await import('node:fs/promises')
         await writeFile(outputPath, stdout)
         mode = 'cupsfilter_pdf'
       } else {
@@ -66,26 +114,41 @@ export async function captureVectorPrintSpool(
 }
 
 /**
- * Print the send-out copy as genuine vector PDF — never rasterized to 144 DPI PNGs.
- *
- * In interactive desktop mode, exports a flattened vector PDF and hands it to
- * the OS print path (macOS native vector PDF printing via the system viewer /
- * print queue; never an image-wrapped HTML document). In automated/headless
- * verification mode (`virtualCapture`), captures the vector spool PDF to a
- * caller-chosen path at 300/600 DPI with zero physical print jobs and zero
- * visible windows or focus changes.
+ * Two-phase honest vector print workflow (DP-02):
+ *   1. `print:preflight_prepare` exports a flattened vector PDF into a tracked
+ *      0700 temp dir, runs `print_preflight`, and returns `{ spoolId, pages, preflight }`
+ *      BEFORE any viewer handoff or virtual spool write.
+ *   2. `print:execute` acts on the user's explicit choice:
+ *        - `cancel`          -> deletes temp dir immediately; `outcome: 'cancelled'`
+ *        - `virtual_capture` -> writes CUPS/vector PDF at 300/600 DPI, verifies it,
+ *                               deletes temp dir; `outcome: 'virtual_captured'`
+ *        - `system_viewer`   -> refused in background/headless mode (no visible app);
+ *                               in interactive mode calls `shell.openPath` and returns
+ *                               `outcome: 'viewer_handoff'`, `printed: false` (never
+ *                               claiming a physical print job was submitted).
  */
-export function registerPrintIpc({ assertTrusted, runEngine, assertSourcesAllowed }: Dependencies): void {
-  ipcMain.handle('print:binder', async (event, spec: unknown) => {
-    assertTrusted(event)
+export function registerPrintIpc({
+  assertTrusted,
+  runEngine,
+  assertSourcesAllowed,
+  dialog,
+  hiddenDevTest = false,
+  authorizeOutput
+}: Dependencies): void {
+  if (!quitHookRegistered && app && typeof app.on === 'function') {
+    quitHookRegistered = true
+    app.on('before-quit', () => {
+      void cleanupPendingPrintSpools()
+    })
+  }
+
+  async function prepareSpool(
+    event: IpcMainInvokeEvent,
+    spec: unknown
+  ): Promise<PendingSpool & { spoolId: string }> {
     if (typeof spec !== 'object' || spec === null) throw new Error('Nothing to print.')
     const s = spec as Record<string, unknown>
     assertSourcesAllowed(s)
-
-    const virtualCapture = s.virtualCapture === true
-    const dpi = typeof s.dpi === 'number' && ALLOWED_VIRTUAL_DPIS.has(s.dpi) ? s.dpi : 300
-    const captureOutput = typeof s.captureOutput === 'string' && s.captureOutput.length > 0 ? s.captureOutput : null
-    const backgroundMode = process.env.WPT_DEV_SHOW_WINDOW === '0' && Boolean(process.env.WPT_DEV_USERDATA)
 
     const binderSpec = { ...s }
     delete binderSpec.virtualCapture
@@ -93,6 +156,7 @@ export function registerPrintIpc({ assertTrusted, runEngine, assertSourcesAllowe
     delete binderSpec.captureOutput
 
     const folder = await mkdtemp(path.join(os.tmpdir(), 'ledgerpdf-print-'))
+    await chmod(folder, 0o700).catch(() => undefined)
     try {
       const pdf = path.join(folder, 'print-vector.pdf')
       const exported = await runEngine({
@@ -107,51 +171,245 @@ export function registerPrintIpc({ assertTrusted, runEngine, assertSourcesAllowe
       }
 
       const preflight = await runEngine({ cmd: 'print_preflight', path: pdf })
-      if (!preflight.ok) {
+      if (!preflight.ok || !preflight.result) {
         throw new Error(preflight.error ?? 'Print preflight failed.')
       }
 
-      if (virtualCapture || backgroundMode) {
-        if (!captureOutput) {
+      const spoolId = randomUUID()
+      const webContentsId = event.sender.id
+      const entry: PendingSpool = {
+        folder,
+        pdf,
+        pages: count,
+        preflight: preflight.result as PrintPreflightReport,
+        webContentsId,
+        disposed: false
+      }
+      pendingSpools.set(spoolId, entry)
+
+      const cleanupOnGone = (): void => {
+        void disposeSpool(spoolId)
+      }
+      event.sender.once('destroyed', cleanupOnGone)
+      event.sender.once('did-start-navigation', cleanupOnGone)
+
+      return { ...entry, spoolId }
+    } catch (err) {
+      await rm(folder, { recursive: true, force: true }).catch(() => undefined)
+      throw err
+    }
+  }
+
+  async function executeSpool(
+    spoolId: string,
+    webContentsId: number,
+    action: 'cancel' | 'virtual_capture' | 'system_viewer',
+    dpiRaw: unknown,
+    captureOutputRaw: unknown
+  ): Promise<PrintExecuteResult> {
+    const entry = pendingSpools.get(spoolId)
+    if (!entry || entry.disposed) {
+      throw new Error('The prepared print copy is no longer available. Run Print preflight again.')
+    }
+    if (entry.webContentsId !== webContentsId) {
+      throw new Error('Print spool belongs to another window.')
+    }
+
+    const base = {
+      printed: false as const,
+      pages: entry.pages,
+      preflight: entry.preflight
+    }
+
+    if (action === 'cancel') {
+      const cleanedUp = await disposeSpool(spoolId)
+      return {
+        ...base,
+        outcome: 'cancelled',
+        viewerHandoff: false,
+        vectorMode: true,
+        cleanedUp,
+        reason: 'Print cancelled before any viewer handoff or spool file was written.'
+      }
+    }
+
+    const backgroundMode = hiddenDevTest || (process.env.WPT_DEV_SHOW_WINDOW === '0' && Boolean(process.env.WPT_DEV_USERDATA))
+
+    if (action === 'virtual_capture') {
+      const dpi = typeof dpiRaw === 'number' && ALLOWED_VIRTUAL_DPIS.has(dpiRaw) ? dpiRaw : 300
+      let target: string | null = null
+      if (typeof captureOutputRaw === 'string' && captureOutputRaw.length > 0) {
+        if (authorizeOutput) authorizeOutput(captureOutputRaw)
+        target = path.resolve(captureOutputRaw)
+      } else if (hiddenDevTest) {
+        const scripted = nextDevCapturePath()
+        if (scripted === null) {
+          const cleanedUp = await disposeSpool(spoolId)
           return {
-            printed: false,
+            ...base,
+            outcome: 'cancelled',
+            viewerHandoff: false,
             vectorMode: true,
-            preflight: preflight.result,
-            pages: count,
-            reason: 'Physical printing is disabled in background/headless mode.'
+            cleanedUp,
+            reason: 'Virtual spool save cancelled.'
           }
         }
-        const captured = await captureVectorPrintSpool(pdf, captureOutput, dpi, count)
+        if (scripted) {
+          target = scripted
+        }
+      }
+
+      if (!target) {
+        if (!dialog) {
+          const cleanedUp = await disposeSpool(spoolId)
+          return {
+            ...base,
+            outcome: 'failed',
+            viewerHandoff: false,
+            vectorMode: true,
+            cleanedUp,
+            reason: 'No save dialog is available to choose a virtual spool destination.'
+          }
+        }
+        const picked = await dialog.showSaveDialog({
+          title: `Save vector print spool (${dpi} DPI)`,
+          defaultPath: `ledgerpdf-vector-spool-${dpi}dpi.pdf`,
+          filters: [{ name: 'PDF files', extensions: ['pdf'] }]
+        })
+        if (picked.canceled || !picked.filePath) {
+          const cleanedUp = await disposeSpool(spoolId)
+          return {
+            ...base,
+            outcome: 'cancelled',
+            viewerHandoff: false,
+            vectorMode: true,
+            cleanedUp,
+            reason: 'Virtual spool save cancelled.'
+          }
+        }
+        target = path.resolve(picked.filePath)
+      }
+
+      try {
+        const captured = await captureVectorPrintSpool(entry.pdf, target, dpi, entry.pages)
         const spoolCheck = await runEngine({ cmd: 'verify_vector_spool', path: captured.spoolPath })
         if (!spoolCheck.ok) {
           throw new Error(spoolCheck.error ?? 'Vector spool verification failed.')
         }
         return {
-          printed: false,
+          ...base,
+          outcome: 'virtual_captured',
+          viewerHandoff: false,
           vectorMode: true,
           virtualCapture: captured,
-          preflight: preflight.result,
-          spoolVerification: spoolCheck.result,
-          pages: count
+          spoolVerification: spoolCheck.result as VectorSpoolVerification,
+          cleanedUp: true,
+          reason: `Captured ${dpi} DPI vector spool (${captured.mode}) with zero physical print jobs.`
         }
-      }
-
-      // Interactive desktop path: hand the genuine vector PDF to the OS print
-      // workflow instead of wrapping 144 DPI PNG images in a BrowserWindow.
-      const errorMessage = await shell.openPath(pdf)
-      if (errorMessage) {
-        throw new Error(`The vector PDF could not be opened for printing: ${errorMessage}`)
-      }
-      return { printed: true, vectorMode: true, preflight: preflight.result, pages: count }
-    } finally {
-      if (!virtualCapture) {
-        // Leave short-lived interactive vector PDF only until OS viewer reads it.
-        setTimeout(() => {
-          void rm(folder, { recursive: true, force: true })
-        }, 60_000).unref?.()
-      } else {
-        await rm(folder, { recursive: true, force: true })
+      } catch (err) {
+        return {
+          ...base,
+          outcome: 'failed',
+          viewerHandoff: false,
+          vectorMode: true,
+          cleanedUp: true,
+          reason: (err as Error).message
+        }
+      } finally {
+        await disposeSpool(spoolId)
       }
     }
+
+    // action === 'system_viewer'
+    if (backgroundMode) {
+      const cleanedUp = await disposeSpool(spoolId)
+      return {
+        ...base,
+        outcome: 'failed',
+        viewerHandoff: false,
+        vectorMode: true,
+        cleanedUp,
+        reason: 'External PDF viewer handoff and physical printing are disabled in background/headless mode.'
+      }
+    }
+
+    try {
+      const errorMessage = await shell.openPath(entry.pdf)
+      if (errorMessage) {
+        const cleanedUp = await disposeSpool(spoolId)
+        return {
+          ...base,
+          outcome: 'failed',
+          viewerHandoff: false,
+          vectorMode: true,
+          cleanedUp,
+          reason: `The vector PDF could not be opened in the system viewer: ${errorMessage}`
+        }
+      }
+      // Viewer reads the temp PDF asynchronously; remove it after a short TTL
+      // or earlier on app quit. Never claim a physical print job was submitted.
+      entry.timer = setTimeout(() => {
+        void disposeSpool(spoolId)
+      }, 60_000)
+      entry.timer.unref?.()
+      return {
+        ...base,
+        outcome: 'viewer_handoff',
+        viewerHandoff: true,
+        vectorMode: true,
+        cleanedUp: false,
+        reason: 'Handed vector PDF to the system PDF viewer. No physical print job was submitted by LedgerPDF.'
+      }
+    } catch (err) {
+      const cleanedUp = await disposeSpool(spoolId)
+      return {
+        ...base,
+        outcome: 'failed',
+        viewerHandoff: false,
+        vectorMode: true,
+        cleanedUp,
+        reason: (err as Error).message
+      }
+    }
+  }
+
+  ipcMain.handle('print:preflight_prepare', async (event, spec: unknown): Promise<PrintPrepareResult> => {
+    assertTrusted(event)
+    const prepared = await prepareSpool(event, spec)
+    return {
+      spoolId: prepared.spoolId,
+      pages: prepared.pages,
+      preflight: prepared.preflight
+    }
+  })
+
+  ipcMain.handle('print:execute', async (event, req: unknown): Promise<PrintExecuteResult> => {
+    assertTrusted(event)
+    if (typeof req !== 'object' || req === null) throw new Error('Invalid print execution request.')
+    const r = req as Record<string, unknown>
+    const spoolId = typeof r.spoolId === 'string' ? r.spoolId : ''
+    if (!spoolId) throw new Error('Missing print spoolId.')
+    const action = r.action
+    if (action !== 'cancel' && action !== 'virtual_capture' && action !== 'system_viewer') {
+      throw new Error('Invalid print action.')
+    }
+    return executeSpool(spoolId, event.sender.id, action, r.dpi, r.captureOutput)
+  })
+
+  // Backward-compatible single-call handler with honest DP-02 outcomes.
+  ipcMain.handle('print:binder', async (event, spec: unknown): Promise<PrintBinderResult> => {
+    assertTrusted(event)
+    if (typeof spec !== 'object' || spec === null) throw new Error('Nothing to print.')
+    const s = spec as Record<string, unknown>
+    const virtualCapture = s.virtualCapture === true
+    const prepared = await prepareSpool(event, spec)
+    const backgroundMode = hiddenDevTest || (process.env.WPT_DEV_SHOW_WINDOW === '0' && Boolean(process.env.WPT_DEV_USERDATA))
+    if (virtualCapture || (backgroundMode && typeof s.captureOutput === 'string' && s.captureOutput.length > 0)) {
+      return executeSpool(prepared.spoolId, event.sender.id, 'virtual_capture', s.dpi, s.captureOutput)
+    }
+    if (backgroundMode) {
+      return executeSpool(prepared.spoolId, event.sender.id, 'cancel', s.dpi, undefined)
+    }
+    return executeSpool(prepared.spoolId, event.sender.id, 'system_viewer', s.dpi, undefined)
   })
 }

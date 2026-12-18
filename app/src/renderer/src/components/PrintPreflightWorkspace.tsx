@@ -1,18 +1,31 @@
-import { useEffect, useRef } from 'react'
-import type { PrintPreflightReport } from '../../../shared/print-preflight'
+import { useEffect, useRef, useState } from 'react'
+import type { PrintExecuteResult, PrintPreflightReport } from '../../../shared/print-preflight'
 import { dialogKeyHandler } from '../dialog-focus'
 
 export function PrintPreflightWorkspace({
   report,
+  spoolId,
+  busy = false,
+  result = null,
+  error = null,
+  onExecute,
   onClose
 }: {
   report: PrintPreflightReport
+  spoolId?: string | null
+  busy?: boolean
+  result?: PrintExecuteResult | null
+  error?: string | null
+  onExecute?: (action: 'cancel' | 'virtual_capture' | 'system_viewer', dpi?: 300 | 600) => void | Promise<void>
   onClose: () => void
 }): React.JSX.Element {
   const dialogRef = useRef<HTMLElement>(null)
   const headingRef = useRef<HTMLHeadingElement>(null)
   const closeRef = useRef(onClose)
   closeRef.current = onClose
+  const stateRef = useRef({ onExecute, spoolId, result, busy })
+  stateRef.current = { onExecute, spoolId, result, busy }
+  const [selectedDpi, setSelectedDpi] = useState<300 | 600>(300)
 
   useEffect(() => {
     const root = dialogRef.current
@@ -25,7 +38,14 @@ export function PrintPreflightWorkspace({
         focus: (opts) => root.focus(opts)
       },
       active: () => document.activeElement,
-      onEscape: () => closeRef.current()
+      onEscape: () => {
+        const cur = stateRef.current
+        if (cur.onExecute && cur.spoolId && !cur.result && !cur.busy) {
+          void cur.onExecute('cancel')
+        } else {
+          closeRef.current()
+        }
+      }
     })
     document.addEventListener('keydown', onKey, true)
     return () => {
@@ -34,8 +54,16 @@ export function PrintPreflightWorkspace({
     }
   }, [])
 
+  const handleCancel = (): void => {
+    if (onExecute && spoolId && !result) {
+      void onExecute('cancel')
+    } else {
+      onClose()
+    }
+  }
+
   return (
-    <div className="preflight-backdrop" onMouseDown={onClose}>
+    <div className="preflight-backdrop" onMouseDown={handleCancel}>
       <section
         ref={dialogRef}
         className="preflight"
@@ -46,8 +74,8 @@ export function PrintPreflightWorkspace({
         onMouseDown={(e) => e.stopPropagation()}
       >
         <header className="preflight-head">
-          <div className={`preflight-signal${report.errorCount > 0 ? ' needs-attention' : ''}`}>
-            {report.errorCount > 0 ? '!' : '✓'}
+          <div className={`preflight-signal${report.errorCount > 0 || result?.outcome === 'failed' ? ' needs-attention' : ''}`}>
+            {report.errorCount > 0 || result?.outcome === 'failed' ? '!' : '✓'}
           </div>
           <div>
             <h2 ref={headingRef} tabIndex={-1}>Print Preflight Report</h2>
@@ -61,6 +89,35 @@ export function PrintPreflightWorkspace({
         </header>
 
         <div className="preflight-body" tabIndex={0} aria-label="Page-level preflight details">
+          <div className="preflight-fact">
+            Review this report before confirming. LedgerPDF does not silently submit a physical print job:
+            you may cancel, save a virtual vector spool PDF (300 or 600 DPI), or hand off the vector PDF to your system viewer.
+          </div>
+
+          {error && (
+            <div className="preflight-row attention" role="alert">
+              <span>!</span><p>{error}</p>
+            </div>
+          )}
+
+          {result && (
+            <section aria-label="Print outcome" role="status">
+              <h3>Outcome: {result.outcome}</h3>
+              <p>
+                Physical print job submitted: <strong>No</strong> ·{' '}
+                Viewer handoff: <strong>{result.viewerHandoff ? 'Yes' : 'No'}</strong> ·{' '}
+                Temp file cleaned up: <strong>{result.cleanedUp ? 'Yes' : 'Scheduled on close/TTL'}</strong>
+              </p>
+              {result.reason && <p>{result.reason}</p>}
+              {result.virtualCapture && (
+                <p>
+                  Spool: <code>{result.virtualCapture.spoolPath}</code> ({result.virtualCapture.dpi} DPI,{' '}
+                  {result.virtualCapture.mode}, {result.virtualCapture.bytes} bytes)
+                </p>
+              )}
+            </section>
+          )}
+
           <section aria-label="Color spaces and output intents">
             <h3>Color spaces</h3>
             <p>{report.colorSpaces.length ? report.colorSpaces.join(', ') : 'None declared'}</p>
@@ -113,10 +170,48 @@ export function PrintPreflightWorkspace({
               </tbody>
             </table>
           </section>
+
+          {onExecute && spoolId && !result && (
+            <section aria-label="Virtual spool resolution">
+              <label>
+                Virtual vector spool resolution:{' '}
+                <select
+                  aria-label="Virtual spool resolution"
+                  value={selectedDpi}
+                  onChange={(e) => setSelectedDpi(Number(e.target.value) === 600 ? 600 : 300)}
+                  disabled={busy}
+                >
+                  <option value={300}>300 DPI</option>
+                  <option value={600}>600 DPI</option>
+                </select>
+              </label>
+            </section>
+          )}
         </div>
 
         <footer className="preflight-actions">
-          <button type="button" className="primary" onClick={onClose}>Close</button>
+          {onExecute && spoolId && !result ? (
+            <>
+              <button type="button" onClick={handleCancel} disabled={busy}>Cancel</button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void onExecute('virtual_capture', selectedDpi)}
+              >
+                {busy ? 'Working…' : `Save vector spool (${selectedDpi} DPI)…`}
+              </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={busy}
+                onClick={() => void onExecute('system_viewer')}
+              >
+                Open in system PDF viewer…
+              </button>
+            </>
+          ) : (
+            <button type="button" className="primary" onClick={onClose}>Close</button>
+          )}
         </footer>
       </section>
     </div>
