@@ -2,7 +2,7 @@
  * source paths are deliberately omitted at the MCP boundary. */
 import { z } from 'zod'
 import { FORM_TEXT_LIMIT, formCalcPreviewSchema, formCopyFieldSchema,
-  formRecalculatedFieldSchema } from '../shared/form-copy'
+  formRecalculatedFieldSchema, valuesMatchFormRequest } from '../shared/form-copy'
 
 export const formShaSchema = z.string().regex(/^[a-f0-9]{64}$/i)
 export const formPageNumberSchema = z.number().int().min(1).max(1_000_000)
@@ -103,7 +103,8 @@ export function formBatchMatchesRequest(
 ): boolean {
   return result.changes.length === changes.length && result.changes.every((change, index) =>
     change.page_index === changes[index].pageNumber - 1 &&
-    change.field_id === changes[index].fieldId && change.after === changes[index].value &&
+    change.field_id === changes[index].fieldId &&
+    valuesMatchFormRequest(change.kind, changes[index].value, change.after) &&
     change.page_index < result.page_count)
 }
 

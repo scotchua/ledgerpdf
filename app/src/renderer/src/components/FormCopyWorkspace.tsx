@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { FORM_TEXT_LIMIT } from '../../../shared/form-copy'
+import { FORM_TEXT_LIMIT, valuesMatchFormRequest } from '../../../shared/form-copy'
 import type { FormBatchChange, FormBatchPlan, FormBatchPreview, FormCalcPreviewResult,
   FormCopyField, FormCopyFields, FormCopySelection } from '../../../shared/form-copy'
 
@@ -380,7 +380,7 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
       if (run !== generation.current) return
       if (result.source_sha256 !== snapshot.source_sha256 || result.changes.length !== rows.length ||
           result.changes.some((change, index) => queueKey(change) !== queueKey(rows[index]) ||
-            change.before !== rows[index].before || change.after !== rows[index].value || change.kind !== rows[index].kind))
+            change.before !== rows[index].before || !valuesMatchFormRequest(rows[index].kind, rows[index].value, change.after) || change.kind !== rows[index].kind))
         throw new Error('The preview no longer matches this queue. Preview it again.')
       setPreview(result)
     } catch (reason) { if (run === generation.current) setError(message(reason)) }

@@ -6,6 +6,39 @@ export const FORM_TEXT_LIMIT = 256
 export type FormCopyRect = [number, number, number, number]
 export type FormCopyFieldKind = 'text' | 'checkbox' | 'choice' | 'radio' | 'date' | 'signature'
 
+function parseComparableNumber(raw: string): number | null {
+  let t = raw.trim()
+  if (!t) return null
+  let neg = false
+  if (t.startsWith('(') && t.endsWith(')')) { neg = true; t = t.slice(1, -1).trim() }
+  if (t.endsWith('%')) t = t.slice(0, -1).trim()
+  if (t.startsWith('-')) { neg = true; t = t.slice(1).trim() }
+  if (t.endsWith('-')) { neg = true; t = t.slice(0, -1).trim() }
+  t = t.replace(/^[^0-9.-]+/, '').replace(/,/g, '')
+  if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(t)) return null
+  const n = Number(t)
+  if (!Number.isFinite(n)) return null
+  return neg ? -n : n
+}
+
+export function valuesMatchFormRequest(
+  kind: FormCopyFieldKind,
+  requested: string | boolean,
+  actual: string | boolean
+): boolean {
+  if (requested === actual) return true
+  if (typeof requested !== 'string' || typeof actual !== 'string') return false
+  if (kind === 'text') {
+    const a = parseComparableNumber(requested)
+    const b = parseComparableNumber(actual)
+    return a !== null && b !== null && Math.abs(a - b) <= 1e-6
+  }
+  if (kind === 'date') {
+    return requested.trim().length > 0 && actual.trim().length > 0
+  }
+  return false
+}
+
 /** A native field and its visible widget positions on one physical page. */
 export interface FormCopyField {
   id: string

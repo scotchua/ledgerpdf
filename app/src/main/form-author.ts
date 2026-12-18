@@ -148,6 +148,54 @@ function sameFields(a: readonly FormAuthorField[], b: readonly FormAuthorField[]
   return deepSame(a, b)
 }
 
+function partialObjectMatch(expected: Record<string, unknown>, actual: Record<string, unknown>): boolean {
+  return Object.keys(expected)
+    .filter(k => expected[k] !== undefined)
+    .every(k => Object.prototype.hasOwnProperty.call(actual, k) && deepSame(expected[k], actual[k]))
+}
+
+function engineFieldsMatch(echoed: readonly FormAuthorField[], requested: readonly FormAuthorField[]): boolean {
+  if (echoed.length !== requested.length) return false
+  return requested.every((r, idx) => {
+    const e = echoed[idx]
+    if (e.name !== r.name || e.kind !== r.kind || e.page_number !== r.page_number || !deepSame(e.rect, r.rect))
+      return false
+    if ((e.description ?? '') !== (r.description ?? '')) return false
+    if (Boolean(e.required) !== Boolean(r.required) || Boolean(e.read_only) !== Boolean(r.read_only)) return false
+    if (!deepSame(e.default_value, r.default_value)) return false
+    if ((e.allow_override ?? true) !== (r.allow_override ?? true)) return false
+    if (e.tab_index !== r.tab_index) return false
+    if (r.date_format !== undefined && e.date_format !== r.date_format) return false
+    if (r.format !== undefined && r.format.kind !== 'none' && r.kind !== 'date') {
+      if (!e.format || !partialObjectMatch(r.format as Record<string, unknown>, e.format as Record<string, unknown>))
+        return false
+    } else if (r.kind !== 'date' && e.format && e.format.kind !== 'none') {
+      return false
+    }
+    if (r.calculation !== undefined) {
+      if (!e.calculation || !partialObjectMatch(r.calculation as Record<string, unknown>, e.calculation as Record<string, unknown>))
+        return false
+    } else if (e.calculation !== undefined) {
+      return false
+    }
+    if (r.options !== undefined) {
+      if (!e.options || e.options.length !== r.options.length ||
+          !r.options.every((opt, j) => partialObjectMatch(opt as Record<string, unknown>, e.options![j] as Record<string, unknown>)))
+        return false
+    } else if (e.options !== undefined) {
+      return false
+    }
+    if (r.widgets !== undefined) {
+      if (!e.widgets || e.widgets.length !== r.widgets.length ||
+          !r.widgets.every((w, j) => partialObjectMatch(w as Record<string, unknown>, e.widgets![j] as Record<string, unknown>)))
+        return false
+    } else if (e.widgets !== undefined) {
+      return false
+    }
+    return true
+  })
+}
+
 function samePlan(a: FormAuthorPlan, b: FormAuthorPlan): boolean {
   return a.source_sha256 === b.source_sha256 && a.preview_page_number === b.preview_page_number &&
     (a.tab_order_mode ?? 'explicit') === (b.tab_order_mode ?? 'explicit') &&
@@ -172,7 +220,7 @@ function matchesPreview(raw: unknown, source: SourceGrant, plan: FormAuthorPlan)
   if (!parsed.success || !inspected || parsed.data.page_count !== source.pageCount ||
       parsed.data.source_sha256 !== source.sha256 ||
       parsed.data.preview_page_number !== plan.preview_page_number ||
-      !sameFields(parsed.data.fields, plan.fields))
+      !engineFieldsMatch(parsed.data.fields, plan.fields))
     throw refuse('The form preview does not match these fields. Preview again.', true)
   const size = rasterMatchesDisplay(parsed.data.page_png, inspected.info.display_size)
   if (!size) throw refuse('The form preview does not match these fields. Preview again.', true)
@@ -194,7 +242,7 @@ function matchesApply(raw: unknown, source: SourceGrant, pin: NonNullable<Source
       parsed.data.preview_id !== pin.result.preview_id || parsed.data.page_count !== source.pageCount ||
       parsed.data.source_sha256 !== source.sha256 ||
       parsed.data.preview_page_number !== pin.plan.preview_page_number ||
-      !sameFields(parsed.data.fields, pin.plan.fields))
+      !engineFieldsMatch(parsed.data.fields, pin.plan.fields))
     throw refuse('The engine reported a save, but the fillable PDF could not be verified. Check the destination before trying again.')
   return parsed.data.output_sha256
 }

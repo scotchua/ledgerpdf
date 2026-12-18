@@ -5,7 +5,8 @@ import { BrowserWindow, ipcMain, type Dialog, type IpcMainInvokeEvent, type WebC
 import type { FormBatchChange, FormBatchPlan, FormBatchPreview, FormCalcPreviewResult, FormCopyChange,
   FormCopyFields, FormCopyPreview, FormCopySaved, FormCopySelection } from '../shared/form-copy'
 import { FORM_TEXT_LIMIT, formBatchApplySchema, formBatchPlanSchema, formBatchPreviewSchema,
-  formCalcPreviewSchema, formCopyApplySchema, formCopyFieldsSchema, formCopyPreviewSchema } from '../shared/form-copy'
+  formCalcPreviewSchema, formCopyApplySchema, formCopyFieldsSchema, formCopyPreviewSchema,
+  valuesMatchFormRequest } from '../shared/form-copy'
 
 const MAX_SOURCE_BYTES = 128 * 1024 * 1024
 
@@ -205,7 +206,7 @@ function nativeBatch(raw: unknown, plan: FormBatchPlan, source: SourceGrant): Fo
     if (!original || listing?.page_count !== result.page_count ||
         actual.page_index !== requested.page_index || actual.field_id !== requested.field_id ||
         actual.kind !== original.kind || actual.label !== original.label ||
-        actual.before !== original.value || actual.after !== requested.value ||
+        actual.before !== original.value || !valuesMatchFormRequest(original.kind, requested.value, actual.after) ||
         actual.rect.some((value, rectIndex) => value !== original.rect[rectIndex]))
       throw new Error('The form packet preview does not match the queued fields.')
   }
