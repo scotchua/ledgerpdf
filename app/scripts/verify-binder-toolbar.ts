@@ -61,9 +61,17 @@ check('the keyboard shortcuts still call the same handlers',
   /shortcut && e\.key\.toLowerCase\(\) === 'f'[\s\S]{0,600}openFind\(\)/.test(app))
 
 const labels = [...tools.matchAll(/label: '([^']+)'/g)].map((m) => m[1])
-check('PDF tools lists exactly eighteen commands, with Create a fillable PDF immediately after Fill a form',
-  labels.length === 18 && labels[2] === 'Document Intelligence…' && labels.indexOf('Fill a form…') >= 0 &&
+check('PDF tools lists exactly nineteen commands, with Create a fillable PDF immediately after Fill a form',
+  labels.length === 19 && labels[0] === 'Edit PDF (Advanced)…' && labels[3] === 'Document Intelligence…' &&
+  labels.indexOf('Fill a form…') >= 0 &&
   labels.indexOf('Create a fillable PDF…') === labels.indexOf('Fill a form…') + 1)
+{
+  const at = tools.indexOf("className: 'native-editor-trigger'")
+  const end = tools.indexOf('}', tools.indexOf('onSelect', at))
+  const item = at >= 0 ? tools.slice(at, end + 1) : ''
+  check('PDF tools item native-editor-trigger is labelled Edit PDF (Advanced)… and runs openNativeEditor',
+    item.includes("label: 'Edit PDF (Advanced)…'") && item.includes('onSelect: openNativeEditor'))
+}
 const author = labels.indexOf('Create a fillable PDF…')
 check('safe copy, smaller copy, page images, batch OCR and paste follow Create a fillable PDF in that order',
   labels[author + 1] === 'Save a safe copy…' && labels[author + 2] === 'Save a smaller copy…' &&

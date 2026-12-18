@@ -32,7 +32,7 @@ def click_pdf_tool(page, selector):
 
 
 MOVED_COMMANDS = {
-    '.compare-trigger', '.doc-intel-trigger', '.pdf-accessibility-trigger', '.document-properties-trigger',
+    '.native-editor-trigger', '.compare-trigger', '.doc-intel-trigger', '.pdf-accessibility-trigger', '.document-properties-trigger',
     '.form-copy-trigger', '.form-author-trigger', '.extract-pages-trigger', '.searchable-copy-trigger',
     '.redaction-copy-trigger', '.locate-original-trigger',
 }

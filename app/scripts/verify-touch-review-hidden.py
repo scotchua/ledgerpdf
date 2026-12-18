@@ -193,6 +193,7 @@ def touch_mode(page, width, height, cdp):
 
 
 PDF_TOOL_ITEMS = [
+    ('.native-editor-trigger', 'Edit PDF (Advanced)…'),
     ('.compare-trigger', 'Compare pages…'), ('.pdf-accessibility-trigger', 'Inspect PDF…'),
     ('.doc-intel-trigger', 'Document Intelligence…'),
     ('.document-properties-trigger', 'PDF title/language…'), ('.form-copy-trigger', 'Fill a form…'),
@@ -340,16 +341,16 @@ def check_pdf_tools_menu(page, cdp):
         items.first.evaluate("el => el.scrollIntoView({block: 'nearest'})")
         assert menu.locator('.form-copy-trigger').get_attribute('aria-keyshortcuts') == 'Control+Shift+U Meta+Shift+U'
         page.keyboard.press('ArrowDown')
-        assert menu.locator('.pdf-accessibility-trigger').evaluate('node => document.activeElement === node')
+        assert menu.locator('.compare-trigger').evaluate('node => document.activeElement === node')
         page.keyboard.press('End')
         assert menu.locator('.locate-original-trigger').evaluate('node => document.activeElement === node')
         box_on_screen(page, '.pdf-tools-menu', ('after End', width, height))
         page.keyboard.press('ArrowDown')
-        assert menu.locator('.compare-trigger').evaluate('node => document.activeElement === node'), 'ArrowDown did not wrap'
+        assert menu.locator('.native-editor-trigger').evaluate('node => document.activeElement === node'), 'ArrowDown did not wrap'
         page.keyboard.press('ArrowUp')
         assert menu.locator('.locate-original-trigger').evaluate('node => document.activeElement === node'), 'ArrowUp did not wrap'
         page.keyboard.press('Home')
-        assert menu.locator('.compare-trigger').evaluate('node => document.activeElement === node')
+        assert menu.locator('.native-editor-trigger').evaluate('node => document.activeElement === node')
         page.keyboard.press('Escape')
         menu.wait_for(state='hidden')
         assert trigger.evaluate('node => document.activeElement === node'), 'Escape did not return focus to PDF tools'
