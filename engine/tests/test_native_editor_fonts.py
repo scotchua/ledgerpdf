@@ -46,7 +46,14 @@ def _pdftotext(pdf_bytes: bytes, tmp_path: Path) -> str:
         pytest.skip("pdftotext not installed")
     p = tmp_path / "check.pdf"
     p.write_bytes(pdf_bytes)
-    proc = subprocess.run(["pdftotext", str(p), "-"], capture_output=True, text=True, check=True)
+    proc = subprocess.run(
+        ["pdftotext", "-enc", "UTF-8", str(p), "-"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="strict",
+        check=True,
+    )
     return proc.stdout
 
 
