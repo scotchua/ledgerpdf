@@ -1,7 +1,7 @@
 # LedgerPDF Advanced Fillable Forms (`FORM-04` & `FORM-05`) — Baseline, Contracts & Reproduced Gaps
 
-**Branch:** `gemini/advanced-acroforms-second-pass` (cumulative from `main`, rooted on `gemini/advanced-acroforms-repairs` `df9895ef04485b668fd7571946a0674f9fc54024`)  
-**Original Baseline `main`:** `e5a530ef19abf3fce231345e496b9525f4e52932`  
+**Branch:** `gemini/advanced-acroforms-second-pass` (cumulative from `main`, rooted on `gemini/advanced-acroforms-repairs` `df9895ef04485b668fd7571946a0674f9fc54024`)
+**Original Baseline `main`:** `e5a530ef19abf3fce231345e496b9525f4e52932`
 **Worktree:** `/tmp/ledgerpdf-gemini-forms-second-pass`
 
 ---

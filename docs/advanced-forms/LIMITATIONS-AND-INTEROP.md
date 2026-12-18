@@ -2,9 +2,9 @@
 
 ## Status of This Revision
 
-- **Third-pass repair (`AF-calc-12`, `AF-calc-13`, author `NEW-1`, `AF-docs-2`):** delivered as an uncommitted working-tree patch on top of the second-pass branch. It has no commit hash yet. It is not self-approved and needs independent review.
-- **Tests added by this patch were written but not executed by the patch author.** Pass or fail status is pending the harness and independent verification. They are listed in [External Calculation Gate Tests](#external-calculation-gate-tests).
-- **Reader matrix results below come from the second-pass run after `6eff987`.** They were not re-run for this patch.
+- **Third-pass repair (`AF-calc-12`, `AF-calc-13`, author `NEW-1`, `AF-agent-1/8`, `FM3-1`, `FM3-2`, `AF-docs-2`):** committed with agent changes in `669c5f4` and `9631d90`. Not self-approved; independent final signoff is pending. No merge or full Acrobat parity is claimed.
+- **Tests:** the coordinator ran `python -m pytest engine/tests/test_form_*.py tools/forms_validation/test_oracle_mutations.py` on QA base `9631d90` (`215 passed, 1 warning`), including the tests listed in [External Calculation Gate Tests](#external-calculation-gate-tests).
+- **Reader matrix results below come from the second-pass run after `6eff987`.** They were not re-run at `9631d90`.
 
 ## Reader Interoperability Matrix (Second-Pass Results, Not Re-Run)
 
@@ -61,13 +61,13 @@ LedgerPDF emits `AFSimple_Calculate("SUM", …)` only when **all** of the follow
 
 ### Existing Documents, Fill and Copy
 
-- This patch changes authoring only (`form_author.py`, `form_calc.py`).
+- The third-pass `/AA /C` gate changes authoring only (`form_author.py`, `form_calc.py`). Its separate MCP reply guard changes (`FM3-1`, `FM3-2`) do not alter engine fill or copy.
 - Fill and copy (`form_copy.py`) never generate new `/AA /C`. On override they strip `/AA /C` and store it as `saved_c_action` in `/LedgerCalc`. On `reset_overrides` they restore the saved script if it still matches the script allowlist (`test_override_and_reset_restores_aa_c_byte_identically`). Fill does not re-run the authoring eligibility graph or the magnitude bound.
 - PDFs authored before this patch may carry `/AA /C` on fields this patch would now suppress (products, upstream sums more than one level from a LedgerPDF-only calculation). They are not rewritten.
 
 ### External Calculation Gate Tests
 
-Added by this patch (not yet executed; see status above):
+Added in the third pass (passed in the `9631d90` run; see status above):
 
 - `engine/tests/test_form_calc.py`: `test_omitted_or_non_false_suppression_input_fails_closed`, `test_unsafe_arithmetic_options_names_and_formats_never_emit_c`, `test_external_calc_eligibility_transitive_closure_branching_and_unrelated_control`, `test_external_calc_eligibility_input_grid_magnitude_and_fail_closed`.
 - `engine/tests/test_form_advanced_author.py` (saved-PDF `/AA` inspection with `pikepdf`): `test_saved_pdf_aa_c_transitive_closure_branching_unrelated_and_unsafe_arithmetic` (sum → sum → sum → formula, branching, unrelated control, product, oversized values, `/CO`, `/V`, `/DV`, `/LedgerCalc`), and `test_saved_aa_c_gate_on_rotated_and_user_unit_pages_with_defaults` (rotation and `/UserUnit` pairs `(0, 1)`, `(90, 2)`, `(180, 1)`, `(270, 0.5)`).
