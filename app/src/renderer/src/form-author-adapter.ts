@@ -91,6 +91,7 @@ export function createFormAuthorAdapter(): FormAuthorAdapter {
     async inspectPage(sourceId, pageIndex) {
       let state = sources.get(sourceId)
       if (!state) { state = { seq: 0, page: null, preview: null }; sources.set(sourceId, state) }
+      // Monotonic sequence prevents an out-of-order page response from clobbering the active page number.
       const seq = ++state.seq
       const info = await window.wpt.formAuthorInspect(sourceId, pageIndex + 1)
       const live = sources.get(sourceId)
@@ -110,6 +111,7 @@ export function createFormAuthorAdapter(): FormAuthorAdapter {
       const state = sources.get(sourceId)
       const pageNumber = state?.page ?? 1
       const result = await window.wpt.formAuthorPreview(sourceId, toWire(plan, pageNumber))
+      // Bind preview id only if the source grant has not been closed/reselected across the await.
       const live = sources.get(sourceId)
       if (live && live === state) live.preview = { id: result.preview_id, page: result.preview_page_number }
       const fields: FormAuthorFieldDefinition[] = result.fields.map(field => ({

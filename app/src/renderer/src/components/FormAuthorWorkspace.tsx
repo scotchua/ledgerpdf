@@ -90,6 +90,7 @@ interface DragState {
   sx: number
   sy: number
   start: FormAuthorRect
+  moved?: boolean
 }
 
 const MIN_SIZE: Record<FormAuthorFieldKind, [number, number]> = {
@@ -169,7 +170,7 @@ function calcDependencies(calc: FormCalculationSpec | undefined): string[] {
   push(calc.else_field)
   if (calc.op === 'formula' && calc.expression) {
     const clean = calc.expression.replace(/\[([^\]]+)\]/g, (_, n: string) => { push(n); return ' ' })
-    const words = clean.match(/\b[A-Za-z_][A-Za-z0-9_-]*\b/g) ?? []
+    const words = clean.match(/\b[A-Za-z_][A-Za-z0-9_]*\b/g) ?? []
     const fns = new Set(['SUM', 'DIFF', 'PROD', 'RATIO', 'PCT', 'ROUND', 'MIN', 'MAX', 'ABS', 'IF_BLANK', 'BLANK'])
     for (const w of words) if (!fns.has(w.toUpperCase())) push(w)
   }
@@ -334,6 +335,7 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
   const [undoStack, setUndoStack] = useState<FormAuthorDraft[][]>([])
   const [redoStack, setRedoStack] = useState<FormAuthorDraft[][]>([])
   const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [selectedOptIdx, setSelectedOptIdx] = useState<number>(0)
   const [multiIds, setMultiIds] = useState<Set<string>>(new Set())
   const [tabMode, setTabMode] = useState<FormAuthorTabOrderMode>('explicit')
   const [showTabOrder, setShowTabOrder] = useState(false)
@@ -353,12 +355,17 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
   const [choosing, setChoosing] = useState(false)
   const [previewing, setPreviewing] = useState(false)
   const [saving, setSaving] = useState(false)
+  const draftsRef = useRef<FormAuthorDraft[]>(drafts)
+  draftsRef.current = drafts
   sourceRef.current = source
   previewRef.current = preview
 
   const current = page && page.page_index === pageIndex ? page : null
   const selected = drafts.find(item => item.id === selectedId) ?? null
-  const editing = current && selected && selected.page_index === pageIndex ? selected : null
+  const editing = current && selected &&
+    (selected.page_index === pageIndex ||
+      (selected.kind === 'radio' && selected.options?.some(o => (o.page_number ?? selected.page_index + 1) - 1 === pageIndex)))
+    ? selected : null
   const working = choosing || loading || saving
   const locked = saving || choosing || draftTesting
 
@@ -542,12 +549,13 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
   }
 
   const mutate = (change: (rows: FormAuthorDraft[]) => FormAuthorDraft[], recordHistory = true): void => {
-    if (saving || choosing) return
+    if (locked) return
     invalidate()
-    setDrafts(prev => {
-      if (recordHistory) pushHistory(prev)
-      return change(prev)
-    })
+    const prev = draftsRef.current
+    const next = change(prev)
+    if (recordHistory) pushHistory(prev)
+    draftsRef.current = next
+    setDrafts(next)
   }
   const updateDraft = (id: string, patch: Partial<FormAuthorDraft>, recordHistory = true): void =>
     mutate(rows => rows.map(row => row.id === id ? { ...row, ...patch } : row), recordHistory)
@@ -557,7 +565,8 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
     invalidate()
     const prev = undoStack[undoStack.length - 1]
     setUndoStack(s => s.slice(0, -1))
-    setRedoStack(r => [...r, drafts])
+    setRedoStack(r => [...r, draftsRef.current])
+    draftsRef.current = prev
     setDrafts(prev)
     setNotice('Undid last form edit.')
   }
@@ -566,13 +575,14 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
     invalidate()
     const nxt = redoStack[redoStack.length - 1]
     setRedoStack(r => r.slice(0, -1))
-    setUndoStack(s => [...s, drafts])
+    setUndoStack(s => [...s, draftsRef.current])
+    draftsRef.current = nxt
     setDrafts(nxt)
     setNotice('Redid form edit.')
   }
 
   const choose = async (): Promise<void> => {
-    if (choosing || saving || previewing) return
+    if (locked || previewing) return
     const trigger = chooser.current
     const run = ++opGen.current
     setChoosing(true)
@@ -666,14 +676,15 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
     const nx = clamp(0.1 + offset, 0, 1 - w / W), ny = clamp(0.1 + offset, 0, 1 - h / H)
     const rect: FormAuthorRect = [round6(nx), round6(ny), round6(w / W), round6(h / H)]
 
+    const hasCustomTabs = drafts.some(d => d.tab_index !== undefined)
     const draft: FormAuthorDraft = {
       id: `draft-${++counter.current}`,
       kind,
       name,
       page_index: pageIndex,
       rect,
-      tab_index: drafts.length,
-      ...(kind === 'dropdown' ? {
+      ...(hasCustomTabs ? { tab_index: drafts.length } : {}),
+      ...(kind === 'dropdown' || kind === 'choice' ? {
         options: [
           { value: 'opt1', label: 'Option 1' },
           { value: 'opt2', label: 'Option 2' }
@@ -691,6 +702,7 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
     pendingFocus.current = { id: draft.id, select: true }
     mutate(rows => [...rows, draft])
     setSelectedId(draft.id)
+    setSelectedOptIdx(0)
     setMultiIds(new Set([draft.id]))
     setNotice(`${draft.name} added on page ${pageIndex + 1}.`)
   }
@@ -704,6 +716,7 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
     }
     const created: FormAuthorDraft[] = []
     const currentPool = [...drafts]
+    const hasCustomTabs = drafts.some(d => d.tab_index !== undefined)
     for (const src of targets) {
       const nextName = uniqueName(`${src.name}_copy`, currentPool)
       const nr: FormAuthorRect = [
@@ -717,7 +730,7 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
         id: `draft-${++counter.current}`,
         name: nextName,
         rect: nr,
-        tab_index: currentPool.length,
+        ...(hasCustomTabs ? { tab_index: currentPool.length } : { tab_index: undefined }),
         ...(src.kind === 'radio' && src.options ? {
           options: src.options.map((o) => ({
             ...o,
@@ -729,9 +742,13 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
       currentPool.push(clone)
       created.push(clone)
     }
-    mutate(rows => [...rows, ...created])
+    mutate(rows => {
+      const next = [...rows, ...created]
+      return hasCustomTabs ? next.map((r, i) => ({ ...r, tab_index: i })) : next
+    })
     const last = created[created.length - 1]
     setSelectedId(last.id)
+    setSelectedOptIdx(0)
     setMultiIds(new Set(created.map(c => c.id)))
     setNotice(`Duplicated ${created.length} field${created.length === 1 ? '' : 's'}.`)
   }
@@ -769,6 +786,7 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
   const moveTabOrder = (id: string, delta: -1 | 1): void => {
     const idx = drafts.findIndex(d => d.id === id)
     if (idx < 0 || idx + delta < 0 || idx + delta >= drafts.length) return
+    setTabMode('explicit')
     mutate(rows => {
       const copy = [...rows]
       const [item] = copy.splice(idx, 1)
@@ -807,6 +825,7 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
       return
     }
     setMultiIds(new Set([item.id]))
+    setSelectedOptIdx(0)
     if (selectedId === item.id && item.page_index === pageIndex && nameInput.current) {
       nameInput.current.focus({ preventScroll: true })
       return
@@ -824,7 +843,11 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
     if (locked) return
     const index = drafts.findIndex(row => row.id === item.id)
     const neighbour = drafts[index + 1] ?? drafts[index - 1] ?? null
-    mutate(rows => rows.filter(row => row.id !== item.id))
+    mutate(rows => {
+      const kept = rows.filter(row => row.id !== item.id)
+      const hasCustom = kept.some(r => r.tab_index !== undefined)
+      return hasCustom ? kept.map((r, i) => ({ ...r, tab_index: i })) : kept
+    })
     if (selectedId === item.id) setSelectedId(null)
     setMultiIds(prev => { const n = new Set(prev); n.delete(item.id); return n })
     setNotice(`${item.name || 'Field'} removed.`)
@@ -847,12 +870,12 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
       return
     }
     setSelectedId(item.id)
+    setSelectedOptIdx(optionIndex ?? 0)
     setMultiIds(new Set([item.id]))
     const startRect = optionIndex !== undefined && item.options?.[optionIndex]?.rect
       ? item.options[optionIndex].rect!
       : item.rect
-    pushHistory(drafts)
-    drag.current = { mode, id: item.id, optionIndex, pointerId: event.pointerId, sx: event.clientX, sy: event.clientY, start: startRect }
+    drag.current = { mode, id: item.id, optionIndex, pointerId: event.pointerId, sx: event.clientX, sy: event.clientY, start: startRect, moved: false }
     try { event.currentTarget.setPointerCapture?.(event.pointerId) } catch { /* ignore */ }
   }
 
@@ -869,11 +892,19 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
       ? [round6(clamp(x + dx, 0, 1 - w)), round6(clamp(y + dy, 0, 1 - h)), w, h]
       : [x, y, round6(clamp(w + dx, minW / current.width_pt, 1 - x)), round6(clamp(h + dy, minH / current.height_pt, 1 - y))]
     if (!row) return
+    if (sameRect(active.start, next) && !active.moved) return
+    if (!active.moved) {
+      active.moved = true
+      pushHistory(draftsRef.current)
+    }
     if (active.optionIndex !== undefined && row.options) {
       const opts = row.options.map((o, idx) => idx === active.optionIndex ? { ...o, rect: next } : o)
       updateDraft(active.id, { options: opts }, false)
     } else if (!sameRect(row.rect, next)) {
-      updateDraft(active.id, { rect: next }, false)
+      const syncedWidgets = row.widgets?.length
+        ? [{ ...row.widgets[0], page_number: row.page_index + 1, rect: next }, ...row.widgets.slice(1)]
+        : undefined
+      updateDraft(active.id, { rect: next, ...(syncedWidgets ? { widgets: syncedWidgets } : {}) }, false)
     }
   }
 
@@ -881,7 +912,7 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
     if (drag.current?.pointerId === event.pointerId) drag.current = null
   }
 
-  const boxKeys = (event: React.KeyboardEvent<HTMLElement>, item: FormAuthorDraft): void => {
+  const boxKeys = (event: React.KeyboardEvent<HTMLElement>, item: FormAuthorDraft, optionIndex?: number): void => {
     const mod = event.ctrlKey || event.metaKey
     if (mod && event.key.toLowerCase() === 'd') { event.preventDefault(); duplicateSelected(); return }
     if (mod && event.key.toLowerCase() === 'z') {
@@ -894,13 +925,28 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
     if (!step || !current || locked || mod) return
     event.preventDefault()
     const amount = event.altKey ? 10 : 1
-    const [x, y, w, h] = item.rect
+    const baseRect = (item.kind === 'radio' && optionIndex !== undefined && item.options?.[optionIndex]?.rect)
+      ? item.options[optionIndex].rect!
+      : item.rect
+    const [x, y, w, h] = baseRect
     const dx = step[0] * amount / current.width_pt, dy = step[1] * amount / current.height_pt
     const [minW, minH] = MIN_SIZE[item.kind]
     const next: FormAuthorRect = event.shiftKey
       ? [x, y, round6(clamp(w + dx, minW / current.width_pt, 1 - x)), round6(clamp(h + dy, minH / current.height_pt, 1 - y))]
       : [round6(clamp(x + dx, 0, 1 - w)), round6(clamp(y + dy, 0, 1 - h)), w, h]
-    if (!sameRect(item.rect, next)) updateDraft(item.id, { rect: next })
+    if (item.kind === 'radio' && optionIndex !== undefined && item.options) {
+      if (!sameRect(baseRect, next)) {
+        const opts = item.options.map((o, idx) => idx === optionIndex ? { ...o, rect: next } : o)
+        updateDraft(item.id, { options: opts })
+      }
+      return
+    }
+    if (!sameRect(item.rect, next)) {
+      const syncedWidgets = item.widgets?.length
+        ? [{ ...item.widgets[0], page_number: item.page_index + 1, rect: next }, ...item.widgets.slice(1)]
+        : undefined
+      updateDraft(item.id, { rect: next, ...(syncedWidgets ? { widgets: syncedWidgets } : {}) })
+    }
   }
 
   const planFrom = (rows: FormAuthorDraft[], token: string): FormAuthorPlan => {
@@ -924,13 +970,13 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
         if (row.required) base.required = true
         if (row.read_only) base.read_only = true
         if (row.default_value !== undefined) base.default_value = row.default_value
-        if (row.options) base.options = row.options
-        if (row.date_format) base.date_format = row.date_format
-        if (row.format && row.format.kind !== 'none') base.format = row.format
-        if (row.calculation) base.calculation = row.calculation
-        if (row.allow_override === false) base.allow_override = false
+        if ((row.kind === 'dropdown' || row.kind === 'choice' || row.kind === 'radio') && row.options) base.options = row.options
+        if (row.kind === 'date' && row.date_format) base.date_format = row.date_format
+        if (row.kind === 'text' && row.format && row.format.kind !== 'none') base.format = row.format
+        if (row.kind === 'text' && row.calculation) base.calculation = row.calculation
+        if (row.kind === 'text' && row.calculation && row.allow_override === false) base.allow_override = false
         if (row.tab_index !== undefined) base.tab_index = row.tab_index
-        if (row.widgets) base.widgets = row.widgets
+        if (row.kind !== 'radio' && row.widgets) base.widgets = row.widgets
         return base
       })
     }
@@ -938,18 +984,20 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
 
   const runDraftFillTest = async (): Promise<void> => {
     const token = tokenRef.current
-    if (!source || !token || !adapterRef.current.draftFill || problems.length > 0) return
+    if (!source || !token || !adapterRef.current.draftFill || problems.length > 0 || draftTesting) return
+    const run = ++opGen.current
     setDraftTesting(true)
     setError('')
     try {
       const plan = planFrom(drafts, token)
       const res = await adapterRef.current.draftFill(source.sourceId, plan, draftValues, draftOverrides)
+      if (run !== opGen.current) return
       setDraftResult(res)
       setNotice('Draft test fill evaluated in memory (no PDF written to disk).')
     } catch (reason) {
-      setError(message(reason))
+      if (run === opGen.current) setError(message(reason))
     } finally {
-      setDraftTesting(false)
+      if (run === opGen.current) setDraftTesting(false)
     }
   }
 
@@ -1036,19 +1084,34 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
     }
   }
 
-  const rectPt = editing && current ? {
-    x: editing.rect[0] * current.width_pt, y: editing.rect[1] * current.height_pt,
-    w: editing.rect[2] * current.width_pt, h: editing.rect[3] * current.height_pt
+  const activeRadioOpt = editing?.kind === 'radio' ? editing.options?.[selectedOptIdx] ?? editing.options?.[0] : undefined
+  const activeRect = (activeRadioOpt?.rect ?? editing?.rect)
+  const rectPt = editing && current && activeRect ? {
+    x: activeRect[0] * current.width_pt, y: activeRect[1] * current.height_pt,
+    w: activeRect[2] * current.width_pt, h: activeRect[3] * current.height_pt
   } : null
   const commit = (axis: Axis) => (value: number): void => {
-    if (!editing || !current) return
-    const next = rectFromPoints(editing.rect, current, axis, value, editing.kind)
-    if (next && !sameRect(next, editing.rect)) updateDraft(editing.id, { rect: next })
+    if (!editing || !current || !activeRect) return
+    const next = rectFromPoints(activeRect, current, axis, value, editing.kind)
+    if (!next || sameRect(next, activeRect)) return
+    if (editing.kind === 'radio' && editing.options) {
+      const idx = editing.options[selectedOptIdx] ? selectedOptIdx : 0
+      const opts = editing.options.map((o, j) => j === idx ? { ...o, rect: next } : o)
+      updateDraft(editing.id, { options: opts })
+      return
+    }
+    const syncedWidgets = editing.widgets?.length
+      ? [{ ...editing.widgets[0], page_number: editing.page_index + 1, rect: next }, ...editing.widgets.slice(1)]
+      : undefined
+    updateDraft(editing.id, { rect: next, ...(syncedWidgets ? { widgets: syncedWidgets } : {}) })
   }
   const nameProblem = editing ? nameMessage(editing.name) : ''
   const sizeProblem = editing ? sizeMessage(editing) : ''
   const optProblem = editing ? optionsMessage(editing) : ''
-  const here = current ? drafts.filter(item => item.page_index === pageIndex) : []
+  const here = current ? drafts.filter(item =>
+    item.page_index === pageIndex ||
+    (item.kind === 'radio' && item.options?.some(o => (o.page_number ?? item.page_index + 1) - 1 === pageIndex))
+  ) : []
   const multiOnPage = here.filter(d => d.kind !== 'radio' && (d.id === selectedId || multiIds.has(d.id))).length
 
   return createPortal(<div className="form-author-backdrop" data-testid="form-author-backdrop">
@@ -1178,27 +1241,28 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
                 data-width-pt={current.width_pt} data-height-pt={current.height_pt}
                 role="group" aria-label={`Worksheet page ${pageIndex + 1} of ${current.page_count}, ${fmt(current.width_pt)} by ${fmt(current.height_pt)} points, field placement area`}
                 style={{ aspectRatio: `${current.width_pt} / ${current.height_pt}`,
-                  width: `calc(${zoomPct}% * min(1, calc(70dvh * ${current.width_pt / current.height_pt} / 520px)))`,
+                  width: `${Math.round(520 * zoomPct / 100)}px`,
+                  maxWidth: zoomPct <= 100 ? '100%' : undefined,
                   minWidth: `${Math.round(460 * zoomPct / 100)}px` }}
                 onPointerMove={moveDrag} onPointerUp={endDrag} onPointerCancel={endDrag}>
                 <img src={imageUrl(current.png)} data-testid="form-author-image"
                   alt={`Worksheet page ${pageIndex + 1}`} draggable={false} />
                 {here.map(item => {
-                  const tabNum = drafts.indexOf(item) + 1
+                  const tabNum = (item.tab_index ?? drafts.indexOf(item)) + 1
                   if (item.kind === 'radio' && item.options) {
                     return item.options.map((opt, optIdx) => {
                       const optPageIdx = (opt.page_number ?? item.page_index + 1) - 1
                       if (optPageIdx !== pageIndex || !opt.rect) return null
-                      const isSel = item.id === selectedId
+                      const isSel = item.id === selectedId && selectedOptIdx === optIdx
                       return <div key={`${item.id}:${opt.value}`} role="button" tabIndex={0} aria-pressed={isSel}
                         className={`form-author-box is-radio${isSel ? ' is-selected' : ''}`}
                         data-draft-id={item.id} data-kind="radio" data-option={opt.value}
-                        aria-label={`Radio option ${opt.label} for ${item.name}, ${describe(opt.rect)}`}
+                        aria-label={`Radio option ${opt.label} for ${item.name}, ${describe(opt.rect)}. Arrow keys move, Shift plus arrow keys resize, Alt for larger steps.`}
                         style={{ left: `${opt.rect[0] * 100}%`, top: `${opt.rect[1] * 100}%`,
                           width: `${opt.rect[2] * 100}%`, height: `${opt.rect[3] * 100}%` }}
                         onPointerDown={(e) => beginDrag(e, item, 'move', optIdx)}
-                        onFocus={() => { if (!locked) setSelectedId(item.id) }}
-                        onKeyDown={(e) => boxKeys(e, item)}>
+                        onFocus={() => { if (!locked) { setSelectedId(item.id); setSelectedOptIdx(optIdx) } }}
+                        onKeyDown={(e) => boxKeys(e, item, optIdx)}>
                         <span>{opt.label}</span>
                         {showTabOrder && <span className="form-author-tab-badge">{tabNum}.{optIdx + 1}</span>}
                       </div>
@@ -1243,20 +1307,20 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
 
               {showTabOrder && <div className="form-author-subbox" role="region" aria-label="Tab order editor">
                 <div className="form-author-inline-row">
-                  <label>Tab mode <select value={tabMode} onChange={(e) => setTabMode(e.target.value as FormAuthorTabOrderMode)}>
+                  <label>Tab mode <select value={tabMode} disabled={locked} onChange={(e) => setTabMode(e.target.value as FormAuthorTabOrderMode)}>
                     <option value="explicit">Explicit order</option>
                     <option value="row">Row order</option>
                     <option value="column">Column order</option>
                     <option value="structure">Structure tree (/S)</option>
                   </select></label>
-                  <button type="button" onClick={() => sortTabOrderByReading('row')}>Sort rows</button>
-                  <button type="button" onClick={() => sortTabOrderByReading('column')}>Sort columns</button>
+                  <button type="button" disabled={locked} onClick={() => sortTabOrderByReading('row')}>Sort rows</button>
+                  <button type="button" disabled={locked} onClick={() => sortTabOrderByReading('column')}>Sort columns</button>
                 </div>
               </div>}
 
               <div className="form-author-list" aria-label="Drafted fields" id="form-author-field-list">
                 {drafts.length ? drafts.map((item, index) => <div className="form-author-row" key={item.id}>
-                  <input type="checkbox" aria-label={`Multi-select ${item.name}`}
+                  <input type="checkbox" aria-label={`Multi-select ${item.name}`} disabled={locked}
                     checked={multiIds.has(item.id)}
                     onChange={(e) => setMultiIds(prev => {
                       const n = new Set(prev)
@@ -1290,25 +1354,45 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
                 </label>
 
                 <label>Field type
-                  <select id="form-author-field-kind" aria-label="Field type" value={editing.kind} disabled={locked}
+                  <select id="form-author-field-kind" aria-label="Field type" value={editing.kind === 'choice' ? 'dropdown' : editing.kind} disabled={locked}
                     onChange={(event) => {
                       const nextKind = event.target.value as FormAuthorFieldKind
                       const patch: Partial<FormAuthorDraft> = { kind: nextKind }
-                      if ((nextKind === 'dropdown' || nextKind === 'choice') && !editing.options?.length) {
-                        patch.options = [{ value: 'opt1', label: 'Option 1' }, { value: 'opt2', label: 'Option 2' }]
-                      } else if (nextKind === 'radio' && (!editing.options || editing.options.length < 2)) {
-                        patch.options = [
-                          { value: 'opt1', label: 'Option 1', page_number: editing.page_index + 1, rect: [editing.rect[0], editing.rect[1], 0.03, 0.03] },
-                          { value: 'opt2', label: 'Option 2', page_number: editing.page_index + 1, rect: [round6(clamp(editing.rect[0] + 0.08, 0, 0.97)), editing.rect[1], 0.03, 0.03] }
-                        ]
-                      } else if (nextKind === 'date' && !editing.date_format) {
-                        patch.date_format = 'YYYY-MM-DD'
+                      if (nextKind !== 'text') {
+                        patch.calculation = undefined
+                        patch.format = undefined
+                        patch.allow_override = undefined
+                      }
+                      if (nextKind !== 'date') patch.date_format = undefined
+                      if (nextKind !== 'dropdown' && nextKind !== 'choice' && nextKind !== 'radio') {
+                        patch.options = undefined
+                      }
+                      if (nextKind === 'radio') patch.widgets = undefined
+                      if (nextKind === 'checkbox') {
+                        patch.default_value = typeof editing.default_value === 'boolean' ? editing.default_value : undefined
+                      } else if (typeof editing.default_value === 'boolean') {
+                        patch.default_value = undefined
+                      }
+                      if ((nextKind === 'dropdown' || nextKind === 'choice')) {
+                        const validOpts = editing.options?.length ? editing.options.map(o => ({ value: o.value, label: o.label })) : [{ value: 'opt1', label: 'Option 1' }, { value: 'opt2', label: 'Option 2' }]
+                        patch.options = validOpts
+                        if (typeof patch.default_value === 'string' && !validOpts.some(o => o.value === patch.default_value)) patch.default_value = undefined
+                      } else if (nextKind === 'radio') {
+                        const baseOpts = editing.options && editing.options.length >= 2 && editing.options.every(o => o.rect)
+                          ? editing.options
+                          : [
+                            { value: 'opt1', label: 'Option 1', page_number: editing.page_index + 1, rect: [editing.rect[0], editing.rect[1], 0.03, 0.03] as FormAuthorRect },
+                            { value: 'opt2', label: 'Option 2', page_number: editing.page_index + 1, rect: [round6(clamp(editing.rect[0] + 0.08, 0, 0.97)), editing.rect[1], 0.03, 0.03] as FormAuthorRect }
+                          ]
+                        patch.options = baseOpts
+                        if (typeof patch.default_value === 'string' && !baseOpts.some(o => o.value === patch.default_value)) patch.default_value = undefined
+                      } else if (nextKind === 'date') {
+                        patch.date_format = editing.date_format ?? 'YYYY-MM-DD'
                       }
                       if (nextKind === 'signature') {
                         patch.default_value = undefined
-                        patch.calculation = undefined
-                        patch.format = undefined
                       }
+                      setSelectedOptIdx(0)
                       updateDraft(editing.id, patch)
                     }}>
                     <option value="text">Single-line text field</option>
@@ -1390,7 +1474,7 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
                       const opts = editing.options ?? []
                       const n = opts.length + 1
                       const nextOpt: FormAuthorOptionSpec = editing.kind === 'radio' ? {
-                        value: `opt${n}`, label: `Option ${n}`, page_number: pageIndex + 1,
+                        value: `opt${n}`, label: `Option ${n}`, page_number: editing.page_index + 1,
                         rect: [round6(clamp(editing.rect[0] + 0.05 * n, 0, 0.96)), editing.rect[1], 0.03, 0.03]
                       } : { value: `opt${n}`, label: `Option ${n}` }
                       updateDraft(editing.id, { options: [...opts, nextOpt] })
@@ -1423,7 +1507,7 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
                       <select id="form-author-calc-op" value={editing.calculation?.op ?? ''} disabled={locked}
                         onChange={(e) => {
                           const op = e.target.value as FormCalculationSpec['op'] | ''
-                          if (!op) { updateDraft(editing.id, { calculation: undefined }); return }
+                          if (!op) { updateDraft(editing.id, { calculation: undefined, read_only: false, allow_override: undefined }); return }
                           const otherNames = drafts.filter(d => d.id !== editing.id).map(d => d.name)
                           const initCalc: FormCalculationSpec = op === 'formula'
                             ? { op: 'formula', expression: otherNames.length >= 2 ? `${otherNames[0]} + ${otherNames[1]}` : (otherNames[0] ?? '0'), blank_mode: 'skip' }
@@ -1449,13 +1533,13 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
 
                   {editing.format && editing.format.kind !== 'none' && <div className="form-author-numbers">
                     <label className="form-author-number"><span>Decimals (0-6)</span>
-                      <input type="number" min={0} max={6} value={editing.format.decimals ?? 2}
+                      <input type="number" min={0} max={6} step={1} value={editing.format.decimals ?? 2} disabled={locked}
                         onChange={(e) => updateDraft(editing.id, {
-                          format: { ...editing.format!, decimals: clamp(Number(e.target.value) || 0, 0, 6) }
+                          format: { ...editing.format!, decimals: Math.trunc(clamp(Number(e.target.value) || 0, 0, 6)) }
                         })} />
                     </label>
                     <label className="form-author-number"><span>Rounding mode</span>
-                      <select value={editing.format.rounding ?? 'half_up'}
+                      <select value={editing.format.rounding ?? 'half_up'} disabled={locked}
                         onChange={(e) => updateDraft(editing.id, {
                           format: { ...editing.format!, rounding: e.target.value as FormFormatSpec['rounding'] }
                         })}>
@@ -1471,7 +1555,7 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
 
                   {editing.calculation && <div style={{ display: 'grid', gap: 6 }}>
                     {editing.calculation.op === 'formula' ? <label>Formula expression
-                      <input type="text" id="form-author-calc-expr"
+                      <input type="text" id="form-author-calc-expr" disabled={locked}
                         value={editing.calculation.expression ?? ''}
                         onChange={(e) => updateDraft(editing.id, {
                           calculation: { ...editing.calculation!, expression: e.target.value }
@@ -1479,20 +1563,20 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
                     </label> : (editing.calculation.op === 'ratio' || editing.calculation.op === 'percent') ? (
                       <div className="form-author-numbers">
                         <label className="form-author-number"><span>Numerator field</span>
-                          <input type="text" value={editing.calculation.numerator ?? ''}
+                          <input type="text" disabled={locked} value={editing.calculation.numerator ?? ''}
                             onChange={(e) => updateDraft(editing.id, {
                               calculation: { ...editing.calculation!, numerator: e.target.value }
                             })} />
                         </label>
                         <label className="form-author-number"><span>Denominator field</span>
-                          <input type="text" value={editing.calculation.denominator ?? ''}
+                          <input type="text" disabled={locked} value={editing.calculation.denominator ?? ''}
                             onChange={(e) => updateDraft(editing.id, {
                               calculation: { ...editing.calculation!, denominator: e.target.value }
                             })} />
                         </label>
                       </div>
                     ) : <label>Referenced fields (comma-separated)
-                      <input type="text" id="form-author-calc-fields"
+                      <input type="text" id="form-author-calc-fields" disabled={locked}
                         value={(editing.calculation.fields ?? (editing.calculation.field ? [editing.calculation.field] : [])).join(', ')}
                         onChange={(e) => {
                           const list = e.target.value.split(',').map(s => s.trim()).filter(Boolean)
@@ -1503,7 +1587,7 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
                         }} />
                     </label>}
                     <label className="form-author-inline-check">
-                      <input type="checkbox" checked={editing.allow_override !== false}
+                      <input type="checkbox" checked={editing.allow_override !== false} disabled={locked}
                         onChange={(e) => updateDraft(editing.id, { allow_override: e.target.checked })} />
                       Allow transparent manual override when filling
                     </label>
@@ -1516,10 +1600,10 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
                 {pageCount && pageCount > 1 && editing.kind !== 'radio' && <div className="form-author-subbox">
                   <div className="form-author-inline-row">
                     <span>Linked widgets: {editing.widgets?.length ?? 1}</span>
-                    <input type="number" min={1} max={pageCount} style={{ width: 64 }} value={mirrorPage}
+                    <input type="number" min={1} max={pageCount} style={{ width: 64 }} value={mirrorPage} disabled={locked}
                       aria-label="Target page number for linked widget"
                       onChange={(e) => setMirrorPage(e.target.value)} />
-                    <button type="button" onClick={() => {
+                    <button type="button" disabled={locked} onClick={() => {
                       const p = Number(mirrorPage)
                       if (!Number.isInteger(p) || p < 1 || p > pageCount) return
                       const baseList: FormAuthorWidgetSpec[] = editing.widgets ?? [{ page_number: editing.page_index + 1, rect: editing.rect }]

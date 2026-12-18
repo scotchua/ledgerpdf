@@ -3,9 +3,11 @@ import { createPortal } from 'react-dom'
 import { FORM_TEXT_LIMIT, valuesMatchFormRequest } from '../../../shared/form-copy'
 import type { FormBatchChange, FormBatchPlan, FormBatchPreview, FormCalcPreviewResult,
   FormCopyField, FormCopyFields, FormCopySelection } from '../../../shared/form-copy'
+import type { FormDateFormat, FormFormatSpec } from '../../../shared/form-author'
 
 interface QueuedField extends FormBatchChange {
   label: string; kind: FormCopyField['kind']; before: string | boolean; options?: FormCopyField['options']
+  format?: FormFormatSpec; date_format?: FormDateFormat
 }
 function queueKey(item: Pick<FormBatchChange, 'page_index' | 'field_id'>): string {
   return `${item.page_index}:${item.field_id}`
@@ -78,11 +80,12 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
   const current = listing?.page_index === pageIndex ? listing : null
   const selected = current?.fields.find((field) => field.id === fieldId) ?? null
   const queuedSelected = selected ? queue.find(item => item.page_index === pageIndex && item.field_id === selected.id) : null
-  const editableSelected = selected && selected.kind !== 'signature' && !selected.read_only
+  const editableSelected = selected && selected.kind !== 'signature' && !selected.read_only && !selected.calculation
   const pending = !!editableSelected && value !== (queuedSelected?.value ?? selected.value)
   const request: QueuedField | null = source && current && editableSelected && value !== selected.value
     ? { page_index: pageIndex, field_id: selected.id, label: selected.label,
-      kind: selected.kind, before: selected.value, value, options: selected.options }
+      kind: selected.kind, before: selected.value, value, options: selected.options,
+      format: selected.format, date_format: selected.date_format }
     : null
   const working = choosing || loading || saving
   const hasOverrideChanges = Object.keys(overrides).length > 0 || resetOverrides.length > 0
@@ -119,6 +122,7 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
   const close = (): void => {
     if (saveInFlight.current) return
     ++generation.current
+    jumpTargetName.current = null
     onClose()
   }
   closeRef.current = close
@@ -183,11 +187,12 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
         setPageDraft(String(pageIndex + 1))
         if (jumpTargetName.current) {
           const targetName = jumpTargetName.current
-          const match = result.fields.find(f => f.name === targetName || f.label === targetName)
+          const match = result.fields.find(f => f.name === targetName) ?? result.fields.find(f => f.label === targetName)
           if (match) {
             jumpTargetName.current = null
             setFieldId(match.id)
-            setValue(queue.find(q => q.field_id === match.id)?.value ?? match.value)
+            setValue(queue.find(q => q.page_index === pageIndex && q.field_id === match.id)?.value ?? match.value)
+            setOverrideInput(match.name ? (overrides[match.name] ?? '') : '')
             requestAnimationFrame(() => editor.current?.focus())
           } else if (pageIndex + 1 < result.page_count) {
             setPageIndex(p => p + 1)
@@ -197,14 +202,21 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
         } else if (queuedFocus.current?.page_index === pageIndex) {
           const target = queuedFocus.current
           queuedFocus.current = null
-          if (result.fields.some(field => field.id === target.field_id)) {
+          const matchedField = result.fields.find(field => field.id === target.field_id)
+          if (matchedField) {
             setFieldId(target.field_id)
             setValue(target.value)
+            setOverrideInput(matchedField.name ? (overrides[matchedField.name] ?? '') : '')
             requestAnimationFrame(() => editor.current?.focus())
           }
         }
       })
-      .catch((reason: unknown) => { if (run === generation.current) setError(message(reason)) })
+      .catch((reason: unknown) => {
+        if (run === generation.current) {
+          jumpTargetName.current = null
+          setError(message(reason))
+        }
+      })
       .finally(() => { if (run === generation.current) setLoading(false) })
     return () => { ++generation.current }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -213,6 +225,7 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
   const choose = async (): Promise<void> => {
     if (working) return
     invalidate()
+    jumpTargetName.current = null
     const run = ++generation.current
     setChoosing(true)
     try {
@@ -235,18 +248,20 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
     finally { if (run === generation.current) setChoosing(false) }
   }
 
-  const changePage = (next: number): void => {
-    if (working || pageCount === null || next < 0 || next >= pageCount || next === pageIndex) return
+  const changePage = (next: number): boolean => {
+    if (working || pageCount === null || next < 0 || next >= pageCount || next === pageIndex) return false
     if (pending) {
       setPageDraft(String(pageIndex + 1))
       setNotice('This field has an unqueued change. Add it to the queue or discard it before changing pages.')
-      return
+      return false
     }
     invalidate()
     setFieldId(null)
     setValue('')
+    setOverrideInput('')
     setPageIndex(next)
     setPageDraft(String(next + 1))
+    return true
   }
   const submitPage = (): void => {
     const next = Number(pageDraft)
@@ -273,11 +288,13 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
 
   const jumpToDependency = (depName: string): void => {
     if (!current || working) return
-    const local = current.fields.find(f => f.name === depName || f.label === depName)
+    const local = current.fields.find(f => f.name === depName) ?? current.fields.find(f => f.label === depName)
     if (local) { select(local); return }
     if (pageCount && pageCount > 1) {
       jumpTargetName.current = depName
-      changePage(pageIndex === 0 ? 1 : 0)
+      if (!changePage(pageIndex === 0 ? 1 : 0)) {
+        jumpTargetName.current = null
+      }
     }
   }
 
@@ -341,6 +358,10 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
 
   const previewCalculations = async (): Promise<void> => {
     if (!source || working || previewing) return
+    if (pending && !request) {
+      setNotice('Remove this queued field or discard the unqueued change before previewing calculations.')
+      return
+    }
     const rows = request && pending ? upsertQueue(request) : queue
     const plan = planFor(rows, rows[0]?.field_id)
     if (!plan) return
@@ -350,6 +371,8 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
     try {
       const res = await window.wpt.formCopyCalcPreview(source.sourceId, plan)
       if (run !== generation.current) return
+      if (res.source_sha256 !== plan.source_sha256)
+        throw new Error('The calculation preview no longer matches this document. Choose it again.')
       setCalcPreview(res)
       setNotice(`Evaluated ${res.recalculated.length} calculated field${res.recalculated.length === 1 ? '' : 's'}.`)
     } catch (reason) {
@@ -380,7 +403,11 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
       if (run !== generation.current) return
       if (result.source_sha256 !== snapshot.source_sha256 || result.changes.length !== rows.length ||
           result.changes.some((change, index) => queueKey(change) !== queueKey(rows[index]) ||
-            change.before !== rows[index].before || !valuesMatchFormRequest(rows[index].kind, rows[index].value, change.after) || change.kind !== rows[index].kind))
+            change.before !== rows[index].before ||
+            !valuesMatchFormRequest(rows[index].kind, rows[index].value, change.after, {
+              format: rows[index].format, date_format: rows[index].date_format
+            }) ||
+            change.kind !== rows[index].kind))
         throw new Error('The preview no longer matches this queue. Preview it again.')
       setPreview(result)
     } catch (reason) { if (run === generation.current) setError(message(reason)) }
@@ -547,8 +574,8 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
                     </p>
                     {selected.allow_override !== false && selected.name && <>
                       <label>Transparent manual override
-                        <input type="text" aria-label="Override calculated value" value={overrideInput}
-                          onChange={(e) => setOverrideInput(e.target.value)} disabled={working} />
+                        <input type="text" aria-label="Override calculated value" maxLength={FORM_TEXT_LIMIT}
+                          value={overrideInput} onChange={(e) => setOverrideInput(e.target.value)} disabled={working} />
                       </label>
                       <div className="form-copy-actions">
                         <button type="button" disabled={working || !overrideInput.trim()} onClick={() => {
