@@ -1,6 +1,8 @@
 /** Public, text-only form-copy & calculation results. Engine render bytes and
  * source paths are deliberately omitted at the MCP boundary. */
 import { z } from 'zod'
+import { formDateFormatSchema, formFormatSpecSchema, formOverridesRecordSchema,
+  formResetOverridesArraySchema } from '../shared/form-author'
 import { FORM_TEXT_LIMIT, formCalcPreviewSchema, formCopyFieldSchema,
   formRecalculatedFieldSchema, valuesMatchFormRequest } from '../shared/form-copy'
 
@@ -8,8 +10,8 @@ export const formShaSchema = z.string().regex(/^[a-f0-9]{64}$/i)
 export const formPageNumberSchema = z.number().int().min(1).max(1_000_000)
 export const formFieldIdSchema = z.string().min(1).max(256)
 export const formValueSchema = z.union([z.string().max(FORM_TEXT_LIMIT), z.boolean()])
-export const formOverridesSchema = z.record(z.string().max(120), z.string().max(FORM_TEXT_LIMIT)).optional()
-export const formResetOverridesSchema = z.array(z.string().max(120)).max(100).optional()
+export const formOverridesSchema = formOverridesRecordSchema.optional()
+export const formResetOverridesSchema = formResetOverridesArraySchema.optional()
 
 export const formBatchChangesSchema = z.array(z.object({
   pageNumber: formPageNumberSchema,
@@ -76,7 +78,9 @@ const formBatchChangeSchema = z.object({
   kind: z.enum(['text', 'checkbox', 'choice', 'radio', 'date', 'signature']),
   rect: rectSchema,
   before: formValueSchema,
-  after: formValueSchema
+  after: formValueSchema,
+  format: formFormatSpecSchema.optional(),
+  date_format: formDateFormatSchema.optional()
 }).superRefine((change, context) => {
   if (((change.kind !== 'checkbox') && (typeof change.before !== 'string' || typeof change.after !== 'string')) ||
       (change.kind === 'checkbox' && (typeof change.before !== 'boolean' || typeof change.after !== 'boolean'))) {
@@ -104,7 +108,10 @@ export function formBatchMatchesRequest(
   return result.changes.length === changes.length && result.changes.every((change, index) =>
     change.page_index === changes[index].pageNumber - 1 &&
     change.field_id === changes[index].fieldId &&
-    valuesMatchFormRequest(change.kind, changes[index].value, change.after) &&
+    valuesMatchFormRequest(change.kind, changes[index].value, change.after, {
+      format: change.format,
+      date_format: change.date_format
+    }) &&
     change.page_index < result.page_count)
 }
 

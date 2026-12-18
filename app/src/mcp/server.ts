@@ -2838,6 +2838,9 @@ registerTool(
       const info = statSync(source)
       assertFormSourceSize(info.size)
       const expected = sourceSha256.toLowerCase()
+      if (overrides && resetOverrides && resetOverrides.some(name => Object.prototype.hasOwnProperty.call(overrides, name))) {
+        return fail('FORM_INVALID_VALUE')
+      }
       if (sha256FileSync(source) !== expected) return fail('FORM_SOURCE_CHANGED')
       const res = await runEngine({
         cmd: 'form_calc_preview',
@@ -2850,11 +2853,13 @@ registerTool(
         ...(resetOverrides ? { reset_overrides: resetOverrides } : {})
       })
       if (!res.ok) return fail(safeFormError(res.error))
-      if (resolveEditCopyPdf(requested, 'previewing PDF form calculations') !== source ||
+      const out = publicFormCalcPreview(res.result) as { sourceSha256: string }
+      if (out.sourceSha256 !== expected ||
+          resolveEditCopyPdf(requested, 'previewing PDF form calculations') !== source ||
           !sameEditCopyFile(source, info.dev, info.ino) || sha256FileSync(source) !== expected) {
         return fail('FORM_SOURCE_CHANGED')
       }
-      return text(JSON.stringify({ ok: true, result: publicFormCalcPreview(res.result) }, null, 2))
+      return text(JSON.stringify({ ok: true, result: out }, null, 2))
     } catch (error) {
       return fail(safeFormError((error as Error).message))
     }
@@ -2865,7 +2870,7 @@ registerTool(
   'form_batch_preview',
   {
     title: 'Preview filling several PDF form fields',
-    description: 'Preview one ordered plan of up to 24 distinct visible fields across explicitly selected 1-based PDF pages, plus optional calculated field overrides/resets. Returns scalar changes, recalculated totals and an exact plan token. No file or binder is changed.',
+    description: 'Preview one ordered plan of up to 24 distinct visible fields across explicitly selected 1-based PDF pages, plus optional calculated field overrides/resets. Use exact opaque fieldId and export values from form_fields (and do not appear in both overrides and resetOverrides). Returns scalar changes, recalculated totals and an exact previewId token without mutating any file or binder.',
     inputSchema: {
       path: editCopyPathSchema,
       sourceSha256: formShaSchema,
@@ -2876,7 +2881,8 @@ registerTool(
   },
   async ({ path: requested, sourceSha256, changes, overrides, resetOverrides }) => {
     try {
-      if (changes.length === 0 && (!overrides || Object.keys(overrides).length === 0) && (!resetOverrides || resetOverrides.length === 0)) {
+      if ((changes.length === 0 && (!overrides || Object.keys(overrides).length === 0) && (!resetOverrides || resetOverrides.length === 0)) ||
+          (overrides && resetOverrides && resetOverrides.some(n => Object.prototype.hasOwnProperty.call(overrides, n)))) {
         return fail('FORM_INVALID_VALUE')
       }
       const source = resolveEditCopyPdf(requested, 'previewing a PDF form fill')
@@ -2923,7 +2929,8 @@ registerTool(
     if (owner) return fail(editCopyLiveRefusal)
     let cleaned = true
     try {
-      if (changes.length === 0 && (!overrides || Object.keys(overrides).length === 0) && (!resetOverrides || resetOverrides.length === 0)) {
+      if ((changes.length === 0 && (!overrides || Object.keys(overrides).length === 0) && (!resetOverrides || resetOverrides.length === 0)) ||
+          (overrides && resetOverrides && resetOverrides.some(n => Object.prototype.hasOwnProperty.call(overrides, n)))) {
         return fail('FORM_INVALID_VALUE')
       }
       const source = resolveEditCopyPdf(requested, 'reading a PDF for form fill')
@@ -2978,7 +2985,7 @@ registerTool(
   'form_author_preview',
   {
     title: 'Preview new blank PDF form fields',
-    description: 'Preview an ordered plan of up to 100 new fillable fields (text, checkbox, dropdown/choice, radio, date, blank unsigned signature) with optional descriptions, required/read-only flags, defaults, tab order, number formats, and calculation formulas on an ordinary static PDF in an approved folder. No file or binder is changed.',
+    description: 'Preview an ordered plan of up to 100 new fillable fields (text, checkbox, dropdown/choice, radio, date, blank unsigned signature) on an ordinary static PDF in an approved folder (encrypted, signed, scripted, dynamic XFA and invalid-geometry documents are refused). Each field rect uses normalized top-left [left, top, width, height] over the displayed page. Returns field metadata, a single-page preview PNG image and an exact previewId token without modifying any file or binder.',
     inputSchema: {
       path: editCopyPathSchema.describe('Existing static PDF in an approved folder'),
       expectedSha256: formAuthorShaSchema.describe('Current PDF SHA-256'),
@@ -3021,7 +3028,7 @@ registerTool(
   'form_author_apply',
   {
     title: 'Create a new PDF copy with new blank form fields',
-    description: 'Apply the exact form_author_preview plan to a new, absent PDF in an approved folder. Requires the same path, expectedSha256, fields, previewPageNumber and previewId, plus an output path. Unavailable during live access.',
+    description: 'Apply the exact form_author_preview plan to a new, absent PDF in an approved folder. Requires the identical path, expectedSha256, fields ([left, top, width, height] top-left rects), tabOrderMode, previewPageNumber and previewId token, plus a new output path. Encrypted, signed, scripted, dynamic XFA and private-binder PDFs are refused without overwriting originals; unavailable during live access.',
     inputSchema: {
       path: editCopyPathSchema.describe('Existing static PDF in an approved folder'),
       expectedSha256: formAuthorShaSchema.describe('Current PDF SHA-256'),

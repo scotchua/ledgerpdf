@@ -148,11 +148,24 @@ function sameFields(a: readonly FormAuthorField[], b: readonly FormAuthorField[]
   return deepSame(a, b)
 }
 
-function partialObjectMatch(expected: Record<string, unknown>, actual: Record<string, unknown>): boolean {
-  return Object.keys(expected)
-    .filter(k => expected[k] !== undefined)
-    .every(k => Object.prototype.hasOwnProperty.call(actual, k) && deepSame(expected[k], actual[k]))
+function partialObjectMatch(
+  expected: Record<string, unknown>,
+  actual: Record<string, unknown>,
+  allowedEngineDefaults: ReadonlySet<string> = new Set()
+): boolean {
+  const expKeys = Object.keys(expected).filter(k => expected[k] !== undefined)
+  const actKeys = Object.keys(actual).filter(k => actual[k] !== undefined)
+  return expKeys.every(k => Object.prototype.hasOwnProperty.call(actual, k) && deepSame(expected[k], actual[k])) &&
+    actKeys.every(k => Object.prototype.hasOwnProperty.call(expected, k) || allowedEngineDefaults.has(k))
 }
+
+const FORMAT_ENGINE_DEFAULTS = new Set([
+  'currency_symbol', 'decimals', 'rounding', 'thousands_sep', 'negative_style', 'blank_on_zero', 'trailing_percent', 'date_format'
+])
+const CALC_ENGINE_DEFAULTS = new Set([
+  'blank_mode', 'rounding', 'decimals', 'zero_denominator', 'scale', 'dependencies'
+])
+const OPTION_ENGINE_DEFAULTS = new Set(['page_number'])
 
 function engineFieldsMatch(echoed: readonly FormAuthorField[], requested: readonly FormAuthorField[]): boolean {
   if (echoed.length !== requested.length) return false
@@ -165,29 +178,34 @@ function engineFieldsMatch(echoed: readonly FormAuthorField[], requested: readon
     if (!deepSame(e.default_value, r.default_value)) return false
     if ((e.allow_override ?? true) !== (r.allow_override ?? true)) return false
     if (e.tab_index !== r.tab_index) return false
+    if (r.kind === 'date' && e.date_format !== (r.date_format ?? 'YYYY-MM-DD')) return false
     if (r.date_format !== undefined && e.date_format !== r.date_format) return false
     if (r.format !== undefined && r.format.kind !== 'none' && r.kind !== 'date') {
-      if (!e.format || !partialObjectMatch(r.format as Record<string, unknown>, e.format as Record<string, unknown>))
+      if (!e.format || !partialObjectMatch(
+        r.format as Record<string, unknown>, e.format as Record<string, unknown>, FORMAT_ENGINE_DEFAULTS))
         return false
     } else if (r.kind !== 'date' && e.format && e.format.kind !== 'none') {
       return false
     }
     if (r.calculation !== undefined) {
-      if (!e.calculation || !partialObjectMatch(r.calculation as Record<string, unknown>, e.calculation as Record<string, unknown>))
+      if (!e.calculation || !partialObjectMatch(
+        r.calculation as Record<string, unknown>, e.calculation as Record<string, unknown>, CALC_ENGINE_DEFAULTS))
         return false
     } else if (e.calculation !== undefined) {
       return false
     }
     if (r.options !== undefined) {
       if (!e.options || e.options.length !== r.options.length ||
-          !r.options.every((opt, j) => partialObjectMatch(opt as Record<string, unknown>, e.options![j] as Record<string, unknown>)))
+          !r.options.every((opt, j) => partialObjectMatch(
+            opt as Record<string, unknown>, e.options![j] as Record<string, unknown>, OPTION_ENGINE_DEFAULTS)))
         return false
     } else if (e.options !== undefined) {
       return false
     }
     if (r.widgets !== undefined) {
       if (!e.widgets || e.widgets.length !== r.widgets.length ||
-          !r.widgets.every((w, j) => partialObjectMatch(w as Record<string, unknown>, e.widgets![j] as Record<string, unknown>)))
+          !r.widgets.every((w, j) => partialObjectMatch(
+            w as Record<string, unknown>, e.widgets![j] as Record<string, unknown>)))
         return false
     } else if (e.widgets !== undefined) {
       return false

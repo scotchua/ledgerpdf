@@ -4,26 +4,25 @@
  * strictly here and only whitelisted scalars cross the MCP boundary; the page
  * raster is returned as one PNG image part, never inside the text. */
 import { z } from 'zod'
-import { formCalculationSpecSchema, formDateFormatSchema, formFormatSpecSchema,
-  formTabOrderModeSchema } from '../shared/form-author'
+import { fieldNameSchema, formCalculationSpecSchema, formDateFormatSchema,
+  formFormatSpecSchema, formTabOrderModeSchema, safeAsciiTextSchema } from '../shared/form-author'
 
 export const FORM_AUTHOR_MAX_FIELDS = 100
 export const FORM_AUTHOR_MAX_PNG_BYTES = 1_500_000
 
 const shaSchema = z.string().regex(/^[a-f0-9]{64}$/i)
 const pageSchema = z.number().int().min(1).max(1_000_000)
-const nameSchema = z.string().min(1).max(120)
-  .regex(/^[\x21-\x2d\x2f-\x7e](?:[\x20-\x2d\x2f-\x7e]*[\x21-\x2d\x2f-\x7e])?$/,
-    'printable ASCII without periods or edge spaces')
-const safeTextSchema = z.string().max(256).regex(/^[\x20-\x7e]*$/)
+const nameSchema = fieldNameSchema
+const safeTextSchema = safeAsciiTextSchema
+const optionTextSchema = z.string().min(1).max(120).regex(/^[\x20-\x7e]+$/).refine(s => s.trim().length > 0)
 const rectSchema = z.tuple([z.number().finite(), z.number().finite(),
   z.number().finite(), z.number().finite()])
   .refine(([x, y, w, h]) => x >= 0 && y >= 0 && w > 0 && h > 0 &&
     x + w <= 1.000000001 && y + h <= 1.000000001, 'rect must lie inside the page')
 
 const optionInputSchema = z.strictObject({
-  value: z.string().min(1).max(120),
-  label: z.string().min(1).max(120),
+  value: optionTextSchema,
+  label: optionTextSchema,
   rect: rectSchema.optional(),
   pageNumber: pageSchema.optional(),
   tabIndex: z.number().int().min(0).max(10_000).optional()
@@ -36,8 +35,8 @@ const widgetInputSchema = z.strictObject({
 })
 
 const optionEngineSchema = z.strictObject({
-  value: z.string().min(1).max(120),
-  label: z.string().min(1).max(120),
+  value: optionTextSchema,
+  label: optionTextSchema,
   rect: rectSchema.optional(),
   page_number: pageSchema.optional(),
   tab_index: z.number().int().min(0).max(10_000).optional()
@@ -66,11 +65,57 @@ export const formAuthorFieldSchema = z.strictObject({
   tabIndex: z.number().int().min(0).max(10_000).optional(),
   widgets: z.array(widgetInputSchema).min(1).max(20).optional()
 }).superRefine((field, ctx) => {
-  if (field.kind === 'radio' && (!field.options || field.options.length < 2 || field.options.some(o => !o.rect))) {
-    ctx.addIssue({ code: 'custom', path: ['options'], message: 'radio requires at least 2 options with rects' })
+  if (field.kind === 'radio') {
+    if (!field.options || field.options.length < 2 || field.options.some(o => !o.rect)) {
+      ctx.addIssue({ code: 'custom', path: ['options'], message: 'radio requires at least 2 options with rects' })
+    }
+    if (field.widgets !== undefined) {
+      ctx.addIssue({ code: 'custom', path: ['widgets'], message: 'radio options define their own widget rects' })
+    }
+  } else if (field.kind === 'dropdown' || field.kind === 'choice') {
+    if (!field.options || field.options.length < 1) {
+      ctx.addIssue({ code: 'custom', path: ['options'], message: 'dropdown requires at least 1 option' })
+    }
+  } else if (field.options !== undefined) {
+    ctx.addIssue({ code: 'custom', path: ['options'], message: 'options are allowed only on radio/dropdown fields' })
   }
-  if ((field.kind === 'dropdown' || field.kind === 'choice') && (!field.options || field.options.length < 1)) {
-    ctx.addIssue({ code: 'custom', path: ['options'], message: 'dropdown requires at least 1 option' })
+
+  if (field.options) {
+    const vals = new Set<string>(), lbls = new Set<string>()
+    for (const o of field.options) {
+      if (vals.has(o.value.trim()) || lbls.has(o.label.trim())) {
+        ctx.addIssue({ code: 'custom', path: ['options'], message: 'option values and labels must be distinct' })
+        break
+      }
+      vals.add(o.value.trim()); lbls.add(o.label.trim())
+    }
+  }
+  if (field.calculation !== undefined && field.kind !== 'text') {
+    ctx.addIssue({ code: 'custom', path: ['calculation'], message: 'only text fields may carry calculations' })
+  }
+  if (field.allowOverride !== undefined && field.calculation === undefined) {
+    ctx.addIssue({ code: 'custom', path: ['allowOverride'], message: 'allowOverride requires a calculation' })
+  }
+  if (field.dateFormat !== undefined && field.kind !== 'date') {
+    ctx.addIssue({ code: 'custom', path: ['dateFormat'], message: 'dateFormat applies only to date fields' })
+  }
+  if (field.format !== undefined && field.format.kind !== 'none' &&
+      field.kind !== 'text' && !(field.kind === 'date' && field.format.kind === 'date')) {
+    ctx.addIssue({ code: 'custom', path: ['format'], message: 'format applies only to text/date fields' })
+  }
+  if (field.defaultValue !== undefined) {
+    if (field.kind === 'signature') {
+      ctx.addIssue({ code: 'custom', path: ['defaultValue'], message: 'signature fields cannot carry defaultValue' })
+    } else if (field.kind === 'checkbox') {
+      if (typeof field.defaultValue !== 'boolean') {
+        ctx.addIssue({ code: 'custom', path: ['defaultValue'], message: 'checkbox defaultValue must be boolean' })
+      }
+    } else if (typeof field.defaultValue !== 'string') {
+      ctx.addIssue({ code: 'custom', path: ['defaultValue'], message: 'defaultValue must be text' })
+    } else if ((field.kind === 'dropdown' || field.kind === 'choice' || field.kind === 'radio') &&
+      field.defaultValue !== '' && !(field.options?.some(o => o.value === field.defaultValue))) {
+      ctx.addIssue({ code: 'custom', path: ['defaultValue'], message: 'defaultValue must match an option export value' })
+    }
   }
 })
 
@@ -156,6 +201,16 @@ const engineApplySchema = enginePreviewSchema.omit({ page_png: true }).extend({
 
 export type FormAuthorApply = z.infer<typeof engineApplySchema>
 
+function subsetMatch(requested: Record<string, unknown>, echoed: Record<string, unknown>): boolean {
+  return Object.keys(requested).filter(k => requested[k] !== undefined).every(k => {
+    const a = requested[k], b = echoed[k]
+    if (Array.isArray(a) && Array.isArray(b)) {
+      return a.length === b.length && a.every((v, i) => JSON.stringify(v) === JSON.stringify(b[i]))
+    }
+    return JSON.stringify(a) === JSON.stringify(b)
+  })
+}
+
 function formAuthorMatches(
   result: { page_count: number; preview_page_number: number; fields: z.infer<typeof engineFieldSchema>[] },
   fields: FormAuthorFields,
@@ -166,9 +221,24 @@ function formAuthorMatches(
     result.fields.length === fields.length &&
     result.fields.every((field, index) => {
       const wanted = fields[index]
-      return field.kind === wanted.kind && field.name === wanted.name &&
-        field.page_number === wanted.pageNumber && field.page_number <= result.page_count &&
-        field.rect.every((value, side) => value === wanted.rect[side])
+      if (field.kind !== wanted.kind || field.name !== wanted.name ||
+          field.page_number !== wanted.pageNumber || field.page_number > result.page_count ||
+          field.rect.some((value, side) => value !== wanted.rect[side])) return false
+      if ((field.description ?? '') !== (wanted.description ?? '')) return false
+      if (Boolean(field.required) !== Boolean(wanted.required) || Boolean(field.read_only) !== Boolean(wanted.readOnly)) return false
+      if (field.default_value !== wanted.defaultValue) return false
+      if ((field.allow_override ?? true) !== (wanted.allowOverride ?? true)) return false
+      if (field.tab_index !== wanted.tabIndex) return false
+      if (wanted.dateFormat !== undefined && field.date_format !== wanted.dateFormat) return false
+      if (wanted.format !== undefined && wanted.format.kind !== 'none' && wanted.kind !== 'date') {
+        if (!field.format || !subsetMatch(wanted.format as Record<string, unknown>, field.format as Record<string, unknown>)) return false
+      }
+      if (wanted.calculation !== undefined) {
+        if (!field.calculation || !subsetMatch(wanted.calculation as Record<string, unknown>, field.calculation as Record<string, unknown>)) return false
+      }
+      if (wanted.options !== undefined && field.options?.length !== wanted.options.length) return false
+      if (wanted.widgets !== undefined && field.widgets?.length !== wanted.widgets.length) return false
+      return true
     })
 }
 
@@ -177,8 +247,26 @@ const publicFields = (fields: z.infer<typeof engineFieldSchema>[]) => fields.map
   ...(field.description !== undefined ? { description: field.description } : {}),
   ...(field.required !== undefined ? { required: field.required } : {}),
   ...(field.read_only !== undefined ? { readOnly: field.read_only } : {}),
+  ...(field.default_value !== undefined ? { defaultValue: field.default_value } : {}),
+  ...(field.options !== undefined ? {
+    options: field.options.map(o => ({
+      value: o.value, label: o.label,
+      ...(o.rect ? { rect: o.rect } : {}),
+      ...(o.page_number !== undefined ? { pageNumber: o.page_number } : {}),
+      ...(o.tab_index !== undefined ? { tabIndex: o.tab_index } : {})
+    }))
+  } : {}),
   ...(field.date_format !== undefined ? { dateFormat: field.date_format } : {}),
-  ...(field.calculation !== undefined ? { calculation: field.calculation } : {})
+  ...(field.format !== undefined ? { format: field.format } : {}),
+  ...(field.calculation !== undefined ? { calculation: field.calculation } : {}),
+  ...(field.allow_override !== undefined ? { allowOverride: field.allow_override } : {}),
+  ...(field.tab_index !== undefined ? { tabIndex: field.tab_index } : {}),
+  ...(field.widgets !== undefined ? {
+    widgets: field.widgets.map(w => ({
+      pageNumber: w.page_number, rect: w.rect,
+      ...(w.tab_index !== undefined ? { tabIndex: w.tab_index } : {})
+    }))
+  } : {})
 }))
 
 /** Validate the engine preview against the request; the PNG is returned separately. */

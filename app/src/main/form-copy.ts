@@ -5,8 +5,8 @@ import { BrowserWindow, ipcMain, type Dialog, type IpcMainInvokeEvent, type WebC
 import type { FormBatchChange, FormBatchPlan, FormBatchPreview, FormCalcPreviewResult, FormCopyChange,
   FormCopyFields, FormCopyPreview, FormCopySaved, FormCopySelection } from '../shared/form-copy'
 import { FORM_TEXT_LIMIT, formBatchApplySchema, formBatchPlanSchema, formBatchPreviewSchema,
-  formCalcPreviewSchema, formCopyApplySchema, formCopyFieldsSchema, formCopyPreviewSchema,
-  valuesMatchFormRequest } from '../shared/form-copy'
+  formCalcPreviewPlanSchema, formCalcPreviewSchema, formCopyApplySchema, formCopyFieldsSchema,
+  formCopyPreviewSchema, valuesMatchFormRequest } from '../shared/form-copy'
 
 const MAX_SOURCE_BYTES = 128 * 1024 * 1024
 
@@ -148,14 +148,18 @@ function nativeApply(raw: unknown, pin: NonNullable<SourceGrant['preview']>, out
   return parsed.data.output_sha256
 }
 
-function batchPlan(raw: unknown, source: SourceGrant): FormBatchPlan {
-  const parsed = formBatchPlanSchema.safeParse(raw)
+function batchPlan(raw: unknown, source: SourceGrant, allowEmpty = false): FormBatchPlan {
+  // Accept empty changes only for calculation inspection or override-only batches.
+  const parsed = (allowEmpty ? formCalcPreviewPlanSchema : formBatchPlanSchema).safeParse(raw)
   if (!parsed.success || parsed.data.changes.some(item =>
       typeof item.value === 'string' &&
       (item.value.length > FORM_TEXT_LIMIT || !/^[\x20-\x7e]*$/.test(item.value))) ||
-      new Set(parsed.data.changes.map(item => item.field_id)).size !== parsed.data.changes.length)
+      new Set(parsed.data.changes.map(item => `${item.page_index}:${item.field_id}`)).size !== parsed.data.changes.length)
     throw new Error('Queue 1–24 distinct supported form fields with valid values.')
   const plan = parsed.data
+  const knownSha = source.listing?.source_sha256 ?? [...source.listings.values()][0]?.source_sha256
+  if (!knownSha || plan.source_sha256 !== knownSha)
+    throw new Error('The saved PDF changed. Choose it again before filling a form.')
   if (plan.preview_field_id && plan.changes.length > 0 && !plan.changes.some(item => item.field_id === plan.preview_field_id))
     throw new Error('Choose a queued field to inspect its preview.')
   for (const item of plan.changes) {
@@ -164,6 +168,22 @@ function batchPlan(raw: unknown, source: SourceGrant): FormBatchPlan {
     if (!listing || listing.source_sha256 !== plan.source_sha256 || !original ||
         typeof original.value !== typeof item.value || original.value === item.value)
       throw new Error('The form field queue changed. Read the page and queue it again.')
+  }
+  const listedFields = [...source.listings.values()].flatMap(l => l.fields)
+  const resetSet = new Set(plan.reset_overrides ?? [])
+  if (plan.overrides) {
+    for (const [k, v] of Object.entries(plan.overrides)) {
+      if (resetSet.has(k) || typeof v !== 'string' || v.length > FORM_TEXT_LIMIT || !/^[\x20-\x7e]*$/.test(v))
+        throw new Error('Check override field names and printable ASCII values.')
+      const f = listedFields.find(item => (item.name ?? item.label) === k)
+      if (f && (f.kind !== 'text' || !f.calculation || f.allow_override === false))
+        throw new Error('Overrides apply only to calculated fields that allow overrides.')
+    }
+  }
+  for (const k of resetSet) {
+    const f = listedFields.find(item => (item.name ?? item.label) === k)
+    if (f && (f.kind !== 'text' || !f.calculation))
+      throw new Error('Reset targets must be calculated text fields.')
   }
   return plan
 }
@@ -193,11 +213,18 @@ function sameBatch(a: FormBatchPlan, b: FormBatchPlan): boolean {
 
 function nativeBatch(raw: unknown, plan: FormBatchPlan, source: SourceGrant): FormBatchPreview {
   const parsed = formBatchPreviewSchema.safeParse(raw)
-  if (!parsed.success || parsed.data.source_sha256 !== plan.source_sha256 ||
+  const knownSha = source.listing?.source_sha256 ?? [...source.listings.values()][0]?.source_sha256
+  if (!parsed.success || !knownSha || parsed.data.source_sha256 !== knownSha ||
       parsed.data.changes.length !== plan.changes.length ||
       (plan.preview_field_id && parsed.data.preview_field_id !== plan.preview_field_id))
     throw new Error('The form packet preview changed. Preview the queue again.')
   const result = parsed.data
+  if (result.preview_field_id !== undefined) {
+    const allowedPreview = plan.changes.some(item => item.field_id === result.preview_field_id) ||
+      (plan.changes.length === 0 && (result.recalculated ?? []).some(r => r.field_id === result.preview_field_id))
+    if (!allowedPreview)
+      throw new Error('The form packet preview does not match the queued fields.')
+  }
   for (let index = 0; index < plan.changes.length; ++index) {
     const requested = plan.changes[index]
     const actual = result.changes[index]
@@ -206,9 +233,26 @@ function nativeBatch(raw: unknown, plan: FormBatchPlan, source: SourceGrant): Fo
     if (!original || listing?.page_count !== result.page_count ||
         actual.page_index !== requested.page_index || actual.field_id !== requested.field_id ||
         actual.kind !== original.kind || actual.label !== original.label ||
-        actual.before !== original.value || !valuesMatchFormRequest(original.kind, requested.value, actual.after) ||
+        actual.before !== original.value ||
+        !valuesMatchFormRequest(original.kind, requested.value, actual.after, {
+          format: original.format,
+          date_format: original.date_format
+        }) ||
         actual.rect.some((value, rectIndex) => value !== original.rect[rectIndex]))
       throw new Error('The form packet preview does not match the queued fields.')
+  }
+  if (plan.overrides || plan.reset_overrides) {
+    const byName = new Map((result.recalculated ?? []).map(r => [r.name, r]))
+    for (const key of Object.keys(plan.overrides ?? {})) {
+      const rec = byName.get(key)
+      if (!rec || rec.overridden !== true)
+        throw new Error('The form packet preview did not apply the requested override.')
+    }
+    for (const key of plan.reset_overrides ?? []) {
+      const rec = byName.get(key)
+      if (!rec || rec.overridden !== false)
+        throw new Error('The form packet preview did not clear the reset override.')
+    }
   }
   return result
 }
@@ -425,19 +469,24 @@ export function registerFormCopyIpc({ assertTrusted, runEngine, dialog, hiddenDe
   ipcMain.handle('formCopy:calcPreview', async (event, id: unknown, raw: unknown): Promise<FormCalcPreviewResult> => {
     const source = await sourceFor(event, id)
     if (source.saving) throw new Error('Finish saving the current copy first.')
-    const parsed = formBatchPlanSchema.safeParse(raw)
-    if (!parsed.success) throw new Error('Check the calculation preview parameters.')
-    const plan = parsed.data
+    const plan = batchPlan(raw, source, true)
+    const knownSha = source.listing?.source_sha256 ?? [...source.listings.values()][0]?.source_sha256
+    const generation = source.generation
     const rawResult = await engine<unknown>({
       cmd: 'form_calc_preview',
       path: source.canonical,
-      source_sha256: plan.source_sha256,
+      source_sha256: knownSha,
       changes: plan.changes,
       ...(plan.overrides ? { overrides: plan.overrides } : {}),
       ...(plan.reset_overrides ? { reset_overrides: plan.reset_overrides } : {})
     })
+    if (await sourceFor(event, id) !== source || source.generation !== generation)
+      throw new Error('The form changed while calculating totals. Refresh and try again.')
     const checked = formCalcPreviewSchema.safeParse(rawResult)
-    if (!checked.success || checked.data.source_sha256 !== plan.source_sha256)
+    if (!checked.success || checked.data.source_sha256 !== knownSha)
+      throw new Error('The calculation preview could not be verified.')
+    const listedCount = [...source.listings.values()][0]?.page_count
+    if (listedCount !== undefined && checked.data.page_count !== listedCount)
       throw new Error('The calculation preview could not be verified.')
     return checked.data
   })
