@@ -227,7 +227,7 @@ export function safeFormError(value: unknown): string {
   const code = message.match(/\bFORM_[A-Z_]+\b/)?.[0]
   if (code && FORM_ERRORS.has(code)) return code
   if (/approved|outside|allowlist/i.test(message)) return 'FORM_ACCESS_DENIED'
-  if (/already exists|overwrite|replace|same|EEXIST/i.test(message)) return 'FORM_OUTPUT_EXISTS'
+  if (/already exists|overwrite|replace|same|differ from its source|EEXIST/i.test(message)) return 'FORM_OUTPUT_EXISTS'
   if (/EACCES|EROFS|EPERM|permission denied|read-only/i.test(message)) return 'FORM_WRITE_FAILED'
   if (/changed while|before publication/i.test(message)) return 'FORM_SOURCE_CHANGED'
   return 'FORM_OPERATION_REFUSED'

@@ -660,14 +660,14 @@ def _box(w: Decimal, h: Decimal, unit: float = 1.0) -> str:
 
 
 def _fit_font_size(text: str, vw: float, vh: float, unit: float) -> float:
-    base = max(4.0 / unit, min(12.0 / unit, (vh / 2.0 - 1.5 / unit) / _ASCENT))
+    base = max(4.0 / unit, min(12.0 / unit, (vh / 2.0 - 2.05 / unit) / _ASCENT))
     if not text:
-        return round(base, 2) if base != int(base) else float(int(base))
+        return math.floor(base * 100.0) / 100.0
     avail_w = max(4.0 / unit, vw - 6.0 / unit)
     size = base
     while size > 4.0 / unit and pdfmetrics.stringWidth(text, "Helvetica", size) > avail_w:
         size = max(4.0 / unit, size - 0.5 / unit)
-    return round(size, 2) if abs(size - round(size)) > 1e-4 else float(round(size))
+    return math.floor(size * 100.0) / 100.0
 
 
 def _escape_pdf_str(text: str) -> str:
@@ -1108,6 +1108,7 @@ def _build(pdf, acro, rows: list[dict], tab_mode: str = "explicit", *, explicit_
             or row["calculation"] is not None
             or row["multi_widget"]
             or row["explicit_read_only"]
+            or (row["kind"] == "radio" and len({o["page_number"] for o in row["options"]}) > 1)
         )
         if need_meta:
             meta_fields[row["name"]] = {
