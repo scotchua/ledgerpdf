@@ -17,25 +17,139 @@ export const FORM_AUTHOR_MAX_RASTER_PIXELS = 4096
 export const FORM_AUTHOR_MAX_PREVIEW_PNG_BYTES = 1_500_000
 const PREVIEW_MAX_CHARS = Math.ceil(FORM_AUTHOR_MAX_PREVIEW_PNG_BYTES / 3) * 4
 
-export type FormAuthorKind = 'text' | 'checkbox'
+export type FormAuthorKind = 'text' | 'checkbox' | 'dropdown' | 'choice' | 'radio' | 'date' | 'signature'
 export type FormAuthorRect = [number, number, number, number]
+export type FormAuthorTabOrderMode = 'explicit' | 'row' | 'column' | 'structure'
+export type FormDateFormat = 'YYYY-MM-DD' | 'MM/DD/YYYY' | 'DD/MM/YYYY' | 'MMM DD, YYYY'
+
+export interface FormFormatSpec {
+  kind: 'none' | 'number' | 'currency' | 'percent' | 'date'
+  decimals?: number
+  rounding?: 'half_up' | 'half_even' | 'half_down' | 'floor' | 'ceiling' | 'truncate'
+  thousands_sep?: boolean
+  negative_style?: 'minus' | 'parens' | 'trailing_minus'
+  currency_symbol?: string
+  date_format?: FormDateFormat
+}
+
+export interface FormCalculationSpec {
+  op: 'sum' | 'difference' | 'product' | 'ratio' | 'percent' | 'round' | 'if_blank' | 'formula'
+  blank_mode?: 'skip' | 'zero' | 'propagate_blank'
+  rounding?: 'half_up' | 'half_even' | 'half_down' | 'floor' | 'ceiling' | 'truncate'
+  decimals?: number
+  fields?: string[]
+  minuend?: string
+  subtrahends?: string[]
+  constant?: string | number
+  numerator?: string
+  denominator?: string
+  zero_denominator?: 'error' | 'blank'
+  scale?: '1' | '100' | number
+  field?: string
+  then_field?: string
+  then_value?: string | number
+  else_field?: string
+  else_value?: string | number
+  expression?: string
+  dependencies?: string[]
+}
+
+export interface FormAuthorOptionSpec {
+  value: string
+  label: string
+  rect?: FormAuthorRect
+  page_number?: number
+  tab_index?: number
+}
+
+export interface FormAuthorWidgetSpec {
+  page_number: number
+  rect: FormAuthorRect
+  tab_index?: number
+}
 
 const shaSchema = z.string().regex(/^[0-9a-f]{64}$/)
 const pageNumberSchema = z.number().int().min(1).max(EXTRACT_MAX_SOURCE_PAGES)
 const pageCountSchema = z.number().int().min(1).max(EXTRACT_MAX_SOURCE_PAGES)
-// Printable ASCII, no periods (a dot would create a hierarchical AcroForm name), no edge spaces.
 const nameSchema = z.string().max(FORM_AUTHOR_MAX_NAME)
   .regex(/^[\x21-\x2d\x2f-\x7e](?:[\x20-\x2d\x2f-\x7e]*[\x21-\x2d\x2f-\x7e])?$/)
+const safeTextSchema = z.string().max(256).regex(/^[\x20-\x7e]*$/)
 const rectSchema = z.tuple([z.number().finite(), z.number().finite(), z.number().finite(), z.number().finite()])
   .refine(([left, top, width, height]) => left >= 0 && top >= 0 && width > 0 && height > 0 &&
     left + width <= 1 + 1e-9 && top + height <= 1 + 1e-9)
-const fieldShape = { kind: z.enum(['text', 'checkbox']), name: nameSchema, page_number: pageNumberSchema, rect: rectSchema }
-// Case-sensitive, as the engine's field names are.
+
+export const formDateFormatSchema = z.enum(['YYYY-MM-DD', 'MM/DD/YYYY', 'DD/MM/YYYY', 'MMM DD, YYYY'])
+export const formRoundingSchema = z.enum(['half_up', 'half_even', 'half_down', 'floor', 'ceiling', 'truncate'])
+export const formTabOrderModeSchema = z.enum(['explicit', 'row', 'column', 'structure'])
+
+export const formFormatSpecSchema = z.strictObject({
+  kind: z.enum(['none', 'number', 'currency', 'percent', 'date']),
+  decimals: z.number().int().min(0).max(6).optional(),
+  rounding: formRoundingSchema.optional(),
+  thousands_sep: z.boolean().optional(),
+  negative_style: z.enum(['minus', 'parens', 'trailing_minus']).optional(),
+  currency_symbol: z.string().max(8).optional(),
+  date_format: formDateFormatSchema.optional()
+})
+
+export const formCalculationSpecSchema = z.object({
+  op: z.enum(['sum', 'difference', 'product', 'ratio', 'percent', 'round', 'if_blank', 'formula']),
+  blank_mode: z.enum(['skip', 'zero', 'propagate_blank']).optional(),
+  rounding: formRoundingSchema.optional(),
+  decimals: z.number().int().min(0).max(6).optional(),
+  fields: z.array(nameSchema).max(64).optional(),
+  minuend: nameSchema.optional(),
+  subtrahends: z.array(nameSchema).max(64).optional(),
+  constant: z.union([z.string().max(32), z.number().finite()]).optional(),
+  numerator: nameSchema.optional(),
+  denominator: nameSchema.optional(),
+  zero_denominator: z.enum(['error', 'blank']).optional(),
+  scale: z.union([z.enum(['1', '100']), z.literal(1), z.literal(100)]).optional(),
+  field: nameSchema.optional(),
+  then_field: nameSchema.optional(),
+  then_value: z.union([z.string().max(64), z.number().finite()]).optional(),
+  else_field: nameSchema.optional(),
+  else_value: z.union([z.string().max(64), z.number().finite()]).optional(),
+  expression: z.string().max(512).optional(),
+  dependencies: z.array(nameSchema).max(64).optional()
+})
+
+export const formAuthorOptionSchema = z.strictObject({
+  value: z.string().min(1).max(120),
+  label: z.string().min(1).max(120),
+  rect: rectSchema.optional(),
+  page_number: pageNumberSchema.optional(),
+  tab_index: z.number().int().min(0).max(10_000).optional()
+})
+
+export const formAuthorWidgetSchema = z.strictObject({
+  page_number: pageNumberSchema,
+  rect: rectSchema,
+  tab_index: z.number().int().min(0).max(10_000).optional()
+})
+
+const fieldShape = {
+  kind: z.enum(['text', 'checkbox', 'dropdown', 'choice', 'radio', 'date', 'signature']),
+  name: nameSchema,
+  page_number: pageNumberSchema,
+  rect: rectSchema,
+  description: safeTextSchema.optional(),
+  required: z.boolean().optional(),
+  read_only: z.boolean().optional(),
+  default_value: z.union([safeTextSchema, z.boolean()]).optional(),
+  options: z.array(formAuthorOptionSchema).min(1).max(100).optional(),
+  date_format: formDateFormatSchema.optional(),
+  format: formFormatSpecSchema.optional(),
+  calculation: formCalculationSpecSchema.optional(),
+  allow_override: z.boolean().optional(),
+  tab_index: z.number().int().min(0).max(10_000).optional(),
+  widgets: z.array(formAuthorWidgetSchema).min(1).max(20).optional()
+}
+
 const distinctNames = (fields: { name: string }[]): boolean =>
   new Set(fields.map(field => field.name)).size === fields.length
 const PNG_PATTERN = /^iVBORw0KGgo[A-Za-z0-9+/]*={0,2}$/
 const rasterBase64 = z.string().min(32).max(FORM_AUTHOR_MAX_RASTER_CHARS).refine(value => PNG_PATTERN.test(value))
-/** Preview PNG: bounded to the engine's byte cap, measured on the decoded bytes. */
 const previewRaster = z.string().min(32).max(PREVIEW_MAX_CHARS).refine(value => PNG_PATTERN.test(value) &&
   value.length % 4 === 0 &&
   value.length / 4 * 3 - (value.endsWith('==') ? 2 : value.endsWith('=') ? 1 : 0) <= FORM_AUTHOR_MAX_PREVIEW_PNG_BYTES)
@@ -53,10 +167,7 @@ export function pngPixelSize(base64: string): [number, number] | null {
   return [word(16), word(20)]
 }
 
-/**
- * A raster must be a bounded PNG whose proportions match the displayed page.
- * Rounding each axis up by less than one pixel bounds the cross product by w + h.
- */
+/** A raster must be a bounded PNG whose proportions match the displayed page. */
 export function rasterMatchesDisplay(base64: string, display: readonly [number, number]): [number, number] | null {
   const size = pngPixelSize(base64)
   if (!size) return null
@@ -71,16 +182,25 @@ export const formAuthorFieldSchema = z.strictObject(fieldShape)
 export const formAuthorPlanSchema = z.strictObject({
   source_sha256: shaSchema,
   fields: z.array(formAuthorFieldSchema).min(1).max(FORM_AUTHOR_MAX_FIELDS).refine(distinctNames),
-  preview_page_number: pageNumberSchema
+  preview_page_number: pageNumberSchema,
+  tab_order_mode: formTabOrderModeSchema.optional()
+})
+
+export const formAuthorDraftFillSchema = z.strictObject({
+  source_sha256: shaSchema,
+  fields: z.array(formAuthorFieldSchema).min(1).max(FORM_AUTHOR_MAX_FIELDS).refine(distinctNames),
+  preview_page_number: pageNumberSchema,
+  tab_order_mode: formTabOrderModeSchema.optional(),
+  draft_values: z.record(z.string(), z.union([safeTextSchema, z.boolean()])),
+  overrides: z.record(z.string(), safeTextSchema).optional(),
+  reset_overrides: z.array(nameSchema).optional()
 })
 
 export type FormAuthorField = z.infer<typeof formAuthorFieldSchema>
 export type FormAuthorPlan = z.infer<typeof formAuthorPlanSchema>
+export type FormAuthorDraftFillRequest = z.infer<typeof formAuthorDraftFillSchema>
 
 // ---- engine to main (never forwarded as-is) ---------------------------------
-// Mirrors engine/workpaper_engine/form_author.py: preview returns source_sha256, page_count,
-// preview_id, preview_page_number, fields and page_png; apply returns the same without the
-// raster plus output_path and output_sha256.
 
 export const formAuthorNativePreviewSchema = z.object({
   preview_id: shaSchema,
@@ -101,22 +221,35 @@ export const formAuthorNativeApplySchema = z.object({
   output_sha256: shaSchema
 })
 
+export const formAuthorNativeDraftFillSchema = z.object({
+  source_sha256: shaSchema,
+  page_count: pageCountSchema,
+  preview_page_number: pageNumberSchema,
+  page_png: previewRaster,
+  evaluated: z.array(z.object({
+    name: nameSchema,
+    kind: z.string(),
+    value: z.union([safeTextSchema, z.boolean()]),
+    calculated_value: safeTextSchema.optional(),
+    overridden: z.boolean().optional(),
+    dependencies: z.array(nameSchema).optional()
+  })),
+  calculation_order: z.array(nameSchema)
+})
+
 export type FormAuthorNativePreview = z.infer<typeof formAuthorNativePreviewSchema>
 export type FormAuthorNativeApply = z.infer<typeof formAuthorNativeApplySchema>
 
 // ---- main to renderer: the only shapes that cross the bridge ----------------
 
 export interface FormAuthorRaster {
-  /** Base64 PNG of the displayed page, bounded in size and pixels by main. */
   png: string
   width: number
   height: number
 }
 
 export interface FormAuthorSelection {
-  /** Opaque handle tied to the window that chose the file. */
   sourceId: string
-  /** Basename only. */
   name: string
   page_count: number
   source_sha256: string
@@ -127,7 +260,6 @@ export interface FormAuthorInspection {
   page_count: number
   page_number: number
   label: string
-  /** Displayed (cropped, rotated) page size in PDF points. */
   display_size: [number, number]
   rotation: 0 | 90 | 180 | 270
   raster: FormAuthorRaster
@@ -142,8 +274,23 @@ export interface FormAuthorPreview {
   raster: FormAuthorRaster
 }
 
+export interface FormAuthorDraftFillResult {
+  source_sha256: string
+  page_count: number
+  preview_page_number: number
+  raster: FormAuthorRaster
+  evaluated: {
+    name: string
+    kind: string
+    value: string | boolean
+    calculated_value?: string
+    overridden?: boolean
+    dependencies?: string[]
+  }[]
+  calculation_order: string[]
+}
+
 export interface FormAuthorSaved {
-  /** Basename of the new PDF. The full path stays in main. */
   outputName: string
   outputSha256: string
   field_count: number

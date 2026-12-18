@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { FORM_TEXT_LIMIT } from '../../../shared/form-copy'
-import type { FormBatchChange, FormBatchPlan, FormBatchPreview, FormCopyField,
-  FormCopyFields, FormCopySelection } from '../../../shared/form-copy'
+import type { FormBatchChange, FormBatchPlan, FormBatchPreview, FormCalcPreviewResult,
+  FormCopyField, FormCopyFields, FormCopySelection } from '../../../shared/form-copy'
 
 interface QueuedField extends FormBatchChange {
   label: string; kind: FormCopyField['kind']; before: string | boolean; options?: FormCopyField['options']
@@ -13,12 +13,19 @@ function queueKey(item: Pick<FormBatchChange, 'page_index' | 'field_id'>): strin
 
 function imageUrl(png: string): string { return `data:image/png;base64,${png}` }
 function message(error: unknown): string {
-  return error instanceof Error ? error.message : 'This form could not be read. Choose the PDF again.'
+  return error instanceof Error && error.message ? error.message : 'This form could not be read. Choose the PDF again.'
 }
 function location(rect: FormCopyField['rect']): string {
   return `${Math.round(rect[0] * 100)}% from left, ${Math.round(rect[1] * 100)}% from top`
 }
-const fieldKinds = { text: 'Text', checkbox: 'Checkbox', choice: 'Dropdown', radio: 'Radio group' }
+const fieldKinds: Record<FormCopyField['kind'], string> = {
+  text: 'Text',
+  checkbox: 'Checkbox',
+  choice: 'Dropdown',
+  radio: 'Radio group',
+  date: 'Date',
+  signature: 'Blank signature'
+}
 function positions(field: FormCopyField): { rect: FormCopyField['rect']; option?: string }[] {
   return field.kind === 'radio'
     ? (field.options ?? []).flatMap(option => option.rect ? [{ rect: option.rect, option: option.value }] : [])
@@ -42,7 +49,9 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
   const sourceHash = useRef<string | null>(null)
   const sourceRef = useRef<FormCopySelection | null>(null)
   const queuedFocus = useRef<QueuedField | null>(null)
+  const jumpTargetName = useRef<string | null>(null)
   const saveInFlight = useRef(false)
+
   const [source, setSource] = useState<FormCopySelection | null>(null)
   const [pageIndex, setPageIndex] = useState(0)
   const [pageDraft, setPageDraft] = useState('1')
@@ -51,7 +60,11 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
   const [fieldId, setFieldId] = useState<string | null>(null)
   const [value, setValue] = useState<string | boolean>('')
   const [preview, setPreview] = useState<FormBatchPreview | null>(null)
+  const [calcPreview, setCalcPreview] = useState<FormCalcPreviewResult | null>(null)
   const [queue, setQueue] = useState<QueuedField[]>([])
+  const [overrides, setOverrides] = useState<Record<string, string>>({})
+  const [resetOverrides, setResetOverrides] = useState<string[]>([])
+  const [overrideInput, setOverrideInput] = useState('')
   const [notice, setNotice] = useState('')
   const [saved, setSaved] = useState<string | null>(null)
   const [error, setError] = useState('')
@@ -65,12 +78,14 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
   const current = listing?.page_index === pageIndex ? listing : null
   const selected = current?.fields.find((field) => field.id === fieldId) ?? null
   const queuedSelected = selected ? queue.find(item => item.page_index === pageIndex && item.field_id === selected.id) : null
-  const pending = !!selected && value !== (queuedSelected?.value ?? selected.value)
-  const request: QueuedField | null = source && current && selected && value !== selected.value
+  const editableSelected = selected && selected.kind !== 'signature' && !selected.read_only
+  const pending = !!editableSelected && value !== (queuedSelected?.value ?? selected.value)
+  const request: QueuedField | null = source && current && editableSelected && value !== selected.value
     ? { page_index: pageIndex, field_id: selected.id, label: selected.label,
       kind: selected.kind, before: selected.value, value, options: selected.options }
     : null
   const working = choosing || loading || saving
+  const hasOverrideChanges = Object.keys(overrides).length > 0 || resetOverrides.length > 0
 
   const upsertQueue = (item: QueuedField, prior = queue): QueuedField[] => {
     const index = prior.findIndex(row => queueKey(row) === queueKey(item))
@@ -78,15 +93,23 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
     return prior.map((row, at) => at === index ? item : row)
   }
 
-  const planFor = (rows: QueuedField[], inspect?: string): FormBatchPlan | null =>
-    sourceHash.current && rows.length ? { source_sha256: sourceHash.current,
+  const planFor = (rows: QueuedField[], inspect?: string): FormBatchPlan | null => {
+    if (!sourceHash.current) return null
+    if (!rows.length && !hasOverrideChanges) return null
+    return {
+      source_sha256: sourceHash.current,
       changes: rows.map(({ page_index, field_id, value }) => ({ page_index, field_id, value })),
-      preview_field_id: inspect } : null
+      ...(inspect ? { preview_field_id: inspect } : {}),
+      ...(Object.keys(overrides).length ? { overrides } : {}),
+      ...(resetOverrides.length ? { reset_overrides: resetOverrides } : {})
+    }
+  }
 
   const invalidate = (): void => {
     ++generation.current
     if (sourceRef.current) void window.wpt.formCopyInvalidate(sourceRef.current.sourceId).catch(() => {})
     setPreview(null)
+    setCalcPreview(null)
     setPreviewing(false)
     setError('')
     setAmbiguous([])
@@ -158,7 +181,20 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
         setPageCount(result.page_count)
         setListing(result)
         setPageDraft(String(pageIndex + 1))
-        if (queuedFocus.current?.page_index === pageIndex) {
+        if (jumpTargetName.current) {
+          const targetName = jumpTargetName.current
+          const match = result.fields.find(f => f.name === targetName || f.label === targetName)
+          if (match) {
+            jumpTargetName.current = null
+            setFieldId(match.id)
+            setValue(queue.find(q => q.field_id === match.id)?.value ?? match.value)
+            requestAnimationFrame(() => editor.current?.focus())
+          } else if (pageIndex + 1 < result.page_count) {
+            setPageIndex(p => p + 1)
+          } else {
+            jumpTargetName.current = null
+          }
+        } else if (queuedFocus.current?.page_index === pageIndex) {
           const target = queuedFocus.current
           queuedFocus.current = null
           if (result.fields.some(field => field.id === target.field_id)) {
@@ -171,6 +207,7 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
       .catch((reason: unknown) => { if (run === generation.current) setError(message(reason)) })
       .finally(() => { if (run === generation.current) setLoading(false) })
     return () => { ++generation.current }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [source, pageIndex])
 
   const choose = async (): Promise<void> => {
@@ -191,6 +228,9 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
       setValue('')
       setSaved(null)
       setQueue([])
+      setOverrides({})
+      setResetOverrides([])
+      setOverrideInput('')
     } catch (reason) { if (run === generation.current) setError(message(reason)) }
     finally { if (run === generation.current) setChoosing(false) }
   }
@@ -227,7 +267,18 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
     invalidate()
     setFieldId(field.id)
     setValue(option ?? queue.find(item => item.page_index === pageIndex && item.field_id === field.id)?.value ?? field.value)
+    setOverrideInput(field.name ? (overrides[field.name] ?? '') : '')
     requestAnimationFrame(() => editor.current?.focus())
+  }
+
+  const jumpToDependency = (depName: string): void => {
+    if (!current || working) return
+    const local = current.fields.find(f => f.name === depName || f.label === depName)
+    if (local) { select(local); return }
+    if (pageCount && pageCount > 1) {
+      jumpTargetName.current = depName
+      changePage(pageIndex === 0 ? 1 : 0)
+    }
   }
 
   const selectFromPage = (event: React.MouseEvent<HTMLDivElement>): void => {
@@ -286,6 +337,26 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
     invalidate()
     setValue(queuedSelected?.value ?? selected.value)
     setNotice('Unqueued change discarded.')
+  }
+
+  const previewCalculations = async (): Promise<void> => {
+    if (!source || working || previewing) return
+    const rows = request && pending ? upsertQueue(request) : queue
+    const plan = planFor(rows, rows[0]?.field_id)
+    if (!plan) return
+    const run = ++generation.current
+    setPreviewing(true)
+    setError('')
+    try {
+      const res = await window.wpt.formCopyCalcPreview(source.sourceId, plan)
+      if (run !== generation.current) return
+      setCalcPreview(res)
+      setNotice(`Evaluated ${res.recalculated.length} calculated field${res.recalculated.length === 1 ? '' : 's'}.`)
+    } catch (reason) {
+      if (run === generation.current) setError(message(reason))
+    } finally {
+      if (run === generation.current) setPreviewing(false)
+    }
   }
 
   const makePreview = async (inspect?: string, existing?: QueuedField[]): Promise<void> => {
@@ -357,6 +428,8 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
     }
   }
 
+  const canPreviewAny = queue.length > 0 || !!request || hasOverrideChanges
+
   return createPortal(<div className="form-copy-backdrop">
     <section ref={dialog} role="dialog" aria-modal="true" aria-label="Fill a form in a copy" tabIndex={-1}
       className="form-copy-workspace" onKeyDown={trapKeys}>
@@ -385,7 +458,7 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
           </nav>
           <section className="form-copy-queue" aria-label="Queued form changes">
             <div className="form-copy-queue-head"><h3>Changes in this new copy</h3>
-              <strong role="status">{queue.length} of 24 fields queued</strong></div>
+              <strong role="status">{queue.length} of 24 fields queued{hasOverrideChanges ? ` · ${Object.keys(overrides).length + resetOverrides.length} override ops` : ''}</strong></div>
             {queue.length ? <div className="form-copy-queue-list">{queue.map((item, index) =>
               <div className="form-copy-queue-row" key={queueKey(item)}>
                 <button type="button" onClick={() => editQueued(item)} disabled={working}
@@ -396,12 +469,29 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
                 <button type="button" onClick={() => removeQueued(item)} disabled={working}
                   aria-label={`Remove ${item.label} on page ${item.page_index + 1} from queue`}>Remove</button>
               </div>)}</div> : <p>Choose a field below, then add its value. You can queue fields on other pages before saving once.</p>}
+            {hasOverrideChanges && <p className="form-copy-count">
+              Overrides: {Object.entries(overrides).map(([k, v]) => `${k}=${v}`).join(', ') || 'none'}
+              {resetOverrides.length ? ` · Reset: ${resetOverrides.join(', ')}` : ''}
+            </p>}
             <div className="form-copy-actions">
+              <button type="button" onClick={() => void previewCalculations()}
+                disabled={working || previewing || !canPreviewAny}>
+                Preview recalculation
+              </button>
               <button type="button" className="form-copy-primary" onClick={() => void makePreview()}
-                disabled={working || previewing || (!queue.length && !request)}>
+                disabled={working || previewing || !canPreviewAny}>
                 {previewing ? 'Previewing…' : `Preview filled form${queue.length > 1 ? ` (${queue.length} fields)` : ''}`}</button>
             </div>
           </section>
+
+          {calcPreview && <section className="form-copy-calc-preview" role="region" aria-label="Recalculation preview">
+            <h4>Recalculation Preview (Order: {calcPreview.order.join(' → ') || 'none'})</h4>
+            <ul>{calcPreview.recalculated.map(r => <li key={r.name}>
+              <strong>{r.name}</strong>: {r.before || '(blank)'} → <strong>{r.after || '(blank)'}</strong>
+              {r.overridden && ` (override active; formula value: ${r.calculated_value})`}
+            </li>)}</ul>
+          </section>}
+
           {pending && <p className="form-copy-pending" role="status">Unqueued change on page {pageIndex + 1}. Add it to the queue or discard it before moving away.</p>}
           {notice && <p className="form-copy-notice" role="status">{notice}</p>}
           {loading && <p role="status">Reading native fields on page {pageIndex + 1}…</p>}
@@ -425,16 +515,71 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
                   data-field-id={field.id} aria-pressed={field.id === fieldId}
                   aria-label={`Field ${index + 1}: ${field.label}, ${fieldKinds[field.kind].toLowerCase()}, ${shown(field.value, field.options)}, ${location(field.rect)}`}
                   disabled={working} onClick={() => select(field)}>
-                  <strong>{field.label}</strong><small>{fieldKinds[field.kind]} · {shown(field.value, field.options)} · {location(field.rect)}</small>
+                  <strong>{field.label}{field.required ? ' *' : ''}{field.calculation ? ' [fx]' : ''}{field.overridden ? ' [override]' : ''}</strong>
+                  <small>{fieldKinds[field.kind]} · {shown(field.value, field.options)} · {location(field.rect)}</small>
                 </button>) : <p>No supported native fields on this page.</p>}
               </div>
               <p className="form-copy-count">{current.fields.length} of {current.field_count} supported field{current.field_count === 1 ? '' : 's'} shown.</p>
+
               {selected && <div className="form-copy-editor">
                 <h3>{selected.label}</h3>
-                {selected.kind === 'text' ? <label>New text
+                {selected.description && <p className="form-copy-count">{selected.description}</p>}
+                <p className="form-copy-count">
+                  Type: {fieldKinds[selected.kind]}
+                  {selected.required ? ' · Required' : ''}
+                  {selected.read_only ? ' · Read-only' : ''}
+                  {selected.format && selected.format.kind !== 'none' ? ` · Format: ${selected.format.kind}` : ''}
+                </p>
+
+                {selected.dependencies && selected.dependencies.length > 0 && <div className="form-copy-deps">
+                  <strong>Source dependencies:</strong>{' '}
+                  {selected.dependencies.map(dep => <button key={dep} type="button" onClick={() => jumpToDependency(dep)}>{dep}</button>)}
+                </div>}
+
+                {selected.kind === 'signature' ? (
+                  <p className="form-copy-notice" role="note">
+                    Unsigned blank signature placeholder. Signing is outside Fill-in-a-Copy; this slot remains unsigned.
+                  </p>
+                ) : selected.calculation ? (
+                  <div className="form-copy-calc-box">
+                    <p>Current value: <strong>{shown(selected.value)}</strong>
+                      {selected.overridden && selected.calculated_value !== undefined && ` (Formula: ${selected.calculated_value})`}
+                    </p>
+                    {selected.allow_override !== false && selected.name && <>
+                      <label>Transparent manual override
+                        <input type="text" aria-label="Override calculated value" value={overrideInput}
+                          onChange={(e) => setOverrideInput(e.target.value)} disabled={working} />
+                      </label>
+                      <div className="form-copy-actions">
+                        <button type="button" disabled={working || !overrideInput.trim()} onClick={() => {
+                          invalidate()
+                          const fname = selected.name!
+                          setOverrides(prev => ({ ...prev, [fname]: overrideInput.trim() }))
+                          setResetOverrides(prev => prev.filter(n => n !== fname))
+                          setNotice(`Override queued for ${fname}: ${overrideInput.trim()}`)
+                        }}>Queue override</button>
+                        <button type="button" disabled={working} onClick={() => {
+                          invalidate()
+                          const fname = selected.name!
+                          setOverrides(prev => { const n = { ...prev }; delete n[fname]; return n })
+                          setResetOverrides(prev => prev.includes(fname) ? prev : [...prev, fname])
+                          setOverrideInput('')
+                          setNotice(`Reset to calculated value queued for ${fname}.`)
+                        }}>Reset to calculated</button>
+                      </div>
+                    </>}
+                  </div>
+                ) : selected.read_only ? (
+                  <p className="form-copy-count">This field is read-only ({shown(selected.value)}).</p>
+                ) : selected.kind === 'text' ? <label>New text
                   <input ref={setEditor} type="text" aria-label="New text" maxLength={FORM_TEXT_LIMIT} value={typeof value === 'string' ? value : ''}
                     onChange={(event) => { invalidate(); setValue(event.target.value) }} disabled={working} />
                   <small>Use single-line standard keyboard characters; the text must fit in this field.</small>
+                </label> : selected.kind === 'date' ? <label>Date ({selected.date_format ?? 'YYYY-MM-DD'})
+                  <input ref={setEditor} type="text" aria-label="New date" maxLength={64} value={typeof value === 'string' ? value : ''}
+                    placeholder={selected.date_format ?? 'YYYY-MM-DD'}
+                    onChange={(event) => { invalidate(); setValue(event.target.value) }} disabled={working} />
+                  <small>Enter a valid calendar date formatted as {selected.date_format ?? 'YYYY-MM-DD'}.</small>
                 </label> : selected.kind === 'choice' ? <label>Dropdown selection
                   <select ref={setEditor} value={String(value)} disabled={working}
                     onChange={(event) => { invalidate(); setValue(event.target.value) }}>
@@ -473,14 +618,22 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
           </div>}
           {preview && <section ref={previewSection} className="form-copy-preview" role="region" aria-label="Filled form preview" tabIndex={-1}>
             <h3>Preview all {preview.changes.length} queued field{preview.changes.length === 1 ? '' : 's'} before saving</h3>
-            <div className="form-copy-preview-list" aria-label="Preview field crops">{preview.changes.map((item, index) =>
+            {preview.changes.length > 0 && <div className="form-copy-preview-list" aria-label="Preview field crops">{preview.changes.map((item, index) =>
               <button key={queueKey(item)} type="button" disabled={working || previewing}
                 aria-pressed={preview.preview_field_id === item.field_id}
                 onClick={() => void makePreview(item.field_id, queue)}>
                 {index + 1}. Page {item.page_index + 1} · {item.label} · {shown(item.before, queue[index]?.options)} → {shown(item.after, queue[index]?.options)}
-              </button>)}</div>
+              </button>)}</div>}
+            {preview.recalculated && preview.recalculated.length > 0 && <div className="form-copy-recalc-list" aria-label="Recalculated fields">
+              <h4>Dependent Recalculated Fields</h4>
+              <ul>{preview.recalculated.map(rec => <li key={rec.name}>
+                <strong>{rec.name}</strong> (page {rec.page_index + 1}): {rec.before || '(blank)'} → <strong>{rec.after || '(blank)'}</strong>
+                {rec.overridden && ` [override; calculated ${rec.calculated_value}]`}
+              </li>)}</ul>
+            </div>}
             {(() => {
               const inspected = preview.changes.find(item => item.field_id === preview.preview_field_id) ?? preview.changes[0]
+              if (!inspected) return null
               const options = queue.find(item => queueKey(item) === queueKey(inspected))?.options
               return <><p>Inspecting page {inspected.page_index + 1} · {inspected.label} · {location(inspected.rect)}</p>
                 <div className="form-copy-values"><p><strong>Before</strong> {shown(inspected.before, options)}</p>

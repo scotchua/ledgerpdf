@@ -5,10 +5,11 @@ import path from 'node:path'
 import { BrowserWindow, ipcMain, type Dialog, type IpcMainInvokeEvent, type WebContents } from 'electron'
 import { extractInfoSchema } from '../shared/extract-pages'
 import { cropPageInfoSchema, type CropPageInfo } from '../shared/crop-page'
-import { formAuthorNativeApplySchema, formAuthorNativePreviewSchema, formAuthorPlanSchema,
-  rasterMatchesDisplay, type FormAuthorField, type FormAuthorInspection, type FormAuthorNativePreview,
-  type FormAuthorPlan, type FormAuthorPreview, type FormAuthorRaster, type FormAuthorSaved,
-  type FormAuthorSelection } from '../shared/form-author'
+import { formAuthorDraftFillSchema, formAuthorNativeApplySchema, formAuthorNativeDraftFillSchema,
+  formAuthorNativePreviewSchema, formAuthorPlanSchema, rasterMatchesDisplay,
+  type FormAuthorDraftFillResult, type FormAuthorField, type FormAuthorInspection,
+  type FormAuthorNativePreview, type FormAuthorPlan, type FormAuthorPreview,
+  type FormAuthorRaster, type FormAuthorSaved, type FormAuthorSelection } from '../shared/form-author'
 import { cleanupEditCopyStage, createEditCopyStage, isEditCopyStagePath, publishEditCopyStage,
   sha256FileSync } from '../mcp/edit-copy-file'
 
@@ -79,6 +80,20 @@ function engineError(reason: unknown, family: 'FORM' | 'CROP' | 'EXTRACT'): Form
       return refuse('That destination already exists. Choose a new PDF filename.')
     case 'FORM_INVALID_VALUE': case 'FORM_NAME_CONFLICT':
       return refuse('A field name, type, page or position is not valid. Review the fields and preview again.')
+    case 'FORM_CALC_CYCLE':
+      return refuse('A calculation cycle was detected between fields. Remove the circular reference and try again.')
+    case 'FORM_CALC_UNKNOWN_REF':
+      return refuse('A calculation references a field that does not exist. Check referenced field names.')
+    case 'FORM_CALC_DIV_ZERO':
+      return refuse('A calculation divided by zero. Check the denominator or configure blank-on-zero.')
+    case 'FORM_CALC_OVERFLOW':
+      return refuse('A calculated value exceeded the supported decimal range.')
+    case 'FORM_CALC_INVALID_INPUT': case 'FORM_CALC_INVALID_SPEC':
+      return refuse('A numeric input or calculation formula is not valid. Check the field values and syntax.')
+    case 'FORM_INVALID_DATE':
+      return refuse('A default date value is not a valid calendar date for the selected format.')
+    case 'FORM_PROTECTED_FIELD':
+      return refuse('A protected or blank signature field cannot accept a direct value.')
     case 'FORM_UNSAFE_DOCUMENT': case 'FORM_UNSUPPORTED_FIELD': case 'FORM_UNSUPPORTED_PAGE':
     case 'CROP_UNSUPPORTED_PDF': case 'EXTRACT_UNSUPPORTED_PDF':
       return refuse('This PDF cannot safely receive form fields. Choose an ordinary static PDF without signatures, scripts or dynamic forms.')
@@ -116,17 +131,26 @@ function requestedPlan(raw: unknown, source: SourceGrant): FormAuthorPlan {
   return parsed.data
 }
 
-function sameRect(a: readonly number[], b: readonly number[]): boolean {
-  return a.length === b.length && a.every((value, index) => value === b[index])
+function deepSame(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length &&
+      a.every((item, index) => deepSame(item, b[index]))
+  }
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false
+  const ao = a as Record<string, unknown>, bo = b as Record<string, unknown>
+  const aKeys = Object.keys(ao).filter(k => ao[k] !== undefined)
+  const bKeys = Object.keys(bo).filter(k => bo[k] !== undefined)
+  return aKeys.length === bKeys.length && aKeys.every(k => Object.prototype.hasOwnProperty.call(bo, k) && deepSame(ao[k], bo[k]))
 }
 
 function sameFields(a: readonly FormAuthorField[], b: readonly FormAuthorField[]): boolean {
-  return a.length === b.length && a.every((field, index) => field.kind === b[index].kind &&
-    field.name === b[index].name && field.page_number === b[index].page_number && sameRect(field.rect, b[index].rect))
+  return deepSame(a, b)
 }
 
 function samePlan(a: FormAuthorPlan, b: FormAuthorPlan): boolean {
   return a.source_sha256 === b.source_sha256 && a.preview_page_number === b.preview_page_number &&
+    (a.tab_order_mode ?? 'explicit') === (b.tab_order_mode ?? 'explicit') &&
     sameFields(a.fields, b.fields)
 }
 
@@ -369,7 +393,8 @@ export function registerFormAuthorIpc({ assertTrusted, runEngine, dialog, hidden
     const generation = ++source.generation
     delete source.preview
     const native = await engine({ cmd: 'form_author_preview', path: source.canonical,
-      expected_sha256: source.sha256, fields: plan.fields, preview_page_number: plan.preview_page_number },
+      expected_sha256: source.sha256, fields: plan.fields, preview_page_number: plan.preview_page_number,
+      ...(plan.tab_order_mode ? { tab_order_mode: plan.tab_order_mode } : {}) },
     'FORM')
     if (await sourceFor(event, id) !== source || source.generation !== generation)
       throw refuse('The form preview changed while it was being prepared. Preview again.', true)
@@ -377,6 +402,48 @@ export function registerFormAuthorIpc({ assertTrusted, runEngine, dialog, hidden
     currentSync(event, source, generation)
     source.preview = { plan, result: result.native }
     return result.client
+  })
+
+  ipcMain.handle('formAuthor:draftFill', async (event, id: unknown, raw: unknown): Promise<FormAuthorDraftFillResult> => {
+    const source = await sourceFor(event, id)
+    if (source.saving) throw refuse('Finish saving the current form first.')
+    const parsed = formAuthorDraftFillSchema.safeParse(raw)
+    if (!parsed.success || parsed.data.source_sha256 !== source.sha256 ||
+        parsed.data.preview_page_number > source.pageCount ||
+        parsed.data.fields.some(field => field.page_number > source.pageCount))
+      throw refuse('Check the draft fields and test values before previewing.')
+    if (!source.inspections.has(parsed.data.preview_page_number))
+      throw refuse('Inspect this page before running a draft fill test.')
+    const generation = source.generation
+    const native = await engine({
+      cmd: 'form_author_draft_fill',
+      path: source.canonical,
+      expected_sha256: source.sha256,
+      fields: parsed.data.fields,
+      preview_page_number: parsed.data.preview_page_number,
+      ...(parsed.data.tab_order_mode ? { tab_order_mode: parsed.data.tab_order_mode } : {}),
+      draft_values: parsed.data.draft_values,
+      ...(parsed.data.overrides ? { overrides: parsed.data.overrides } : {}),
+      ...(parsed.data.reset_overrides ? { reset_overrides: parsed.data.reset_overrides } : {})
+    }, 'FORM')
+    if (await sourceFor(event, id) !== source || source.generation !== generation)
+      throw refuse('The draft changed while it was being tested. Run draft test again.', true)
+    const reply = formAuthorNativeDraftFillSchema.safeParse(native)
+    const inspected = source.inspections.get(parsed.data.preview_page_number)
+    if (!reply.success || !inspected || reply.data.source_sha256 !== source.sha256 ||
+        reply.data.page_count !== source.pageCount ||
+        reply.data.preview_page_number !== parsed.data.preview_page_number)
+      throw refuse('The draft test preview could not be verified. Check your fields and try again.')
+    const size = rasterMatchesDisplay(reply.data.page_png, inspected.info.display_size)
+    if (!size) throw refuse('The draft test preview image could not be verified.')
+    return {
+      source_sha256: reply.data.source_sha256,
+      page_count: reply.data.page_count,
+      preview_page_number: reply.data.preview_page_number,
+      raster: { png: reply.data.page_png, width: size[0], height: size[1] },
+      evaluated: reply.data.evaluated,
+      calculation_order: reply.data.calculation_order
+    }
   })
 
   ipcMain.handle('formAuthor:apply', async (event, id: unknown, raw: unknown,
@@ -415,6 +482,7 @@ export function registerFormAuthorIpc({ assertTrusted, runEngine, dialog, hidden
         const native = await engine({ cmd: 'form_author_apply', path: source.canonical,
           expected_sha256: source.sha256, fields: pin.plan.fields,
           preview_page_number: pin.plan.preview_page_number, preview_id: pin.result.preview_id,
+          ...(pin.plan.tab_order_mode ? { tab_order_mode: pin.plan.tab_order_mode } : {}),
           output_path: stage.file }, 'FORM')
         const outputSha256 = matchesApply(native, source, pin, stage.file)
         currentSync(event, source, generation, pin)

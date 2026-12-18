@@ -2,10 +2,10 @@ import { randomUUID } from 'node:crypto'
 import { lstat, realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { BrowserWindow, ipcMain, type Dialog, type IpcMainInvokeEvent, type WebContents } from 'electron'
-import type { FormCopyChange, FormCopyFields, FormCopyPreview, FormCopySaved,
-  FormCopySelection, FormBatchPlan, FormBatchPreview, FormBatchChange } from '../shared/form-copy'
-import { FORM_TEXT_LIMIT, formCopyApplySchema, formCopyFieldsSchema, formCopyPreviewSchema,
-  formBatchPlanSchema, formBatchPreviewSchema, formBatchApplySchema } from '../shared/form-copy'
+import type { FormBatchChange, FormBatchPlan, FormBatchPreview, FormCalcPreviewResult, FormCopyChange,
+  FormCopyFields, FormCopyPreview, FormCopySaved, FormCopySelection } from '../shared/form-copy'
+import { FORM_TEXT_LIMIT, formBatchApplySchema, formBatchPlanSchema, formBatchPreviewSchema,
+  formCalcPreviewSchema, formCopyApplySchema, formCopyFieldsSchema, formCopyPreviewSchema } from '../shared/form-copy'
 
 const MAX_SOURCE_BYTES = 128 * 1024 * 1024
 
@@ -91,6 +91,18 @@ function formError(reason: string | undefined): Error {
       return new Error('The saved PDF changed. Choose it again before filling a form.')
     case 'FORM_INVALID_VALUE':
       return new Error('That value is not allowed. Use single-line standard keyboard characters that fit the field, or a checkbox value.')
+    case 'FORM_CALC_CYCLE':
+      return new Error('A calculation cycle prevents computing totals safely. Review the form formulas.')
+    case 'FORM_CALC_UNKNOWN_REF':
+      return new Error('A calculated field references an unknown source field.')
+    case 'FORM_CALC_DIV_ZERO':
+      return new Error('A calculation divided by zero. Adjust the denominator input and preview again.')
+    case 'FORM_CALC_OVERFLOW':
+      return new Error('A calculated value exceeded the supported decimal limit.')
+    case 'FORM_CALC_INVALID_INPUT': case 'FORM_CALC_INVALID_SPEC':
+      return new Error('An input value is not valid for numeric calculation or formatting.')
+    case 'FORM_INVALID_DATE':
+      return new Error('Enter a valid calendar date in the expected format.')
     case 'FORM_OUTPUT_EXISTS':
       return new Error('That destination already exists. Choose a new PDF filename.')
     case 'FORM_RENDER_MISMATCH':
@@ -143,7 +155,7 @@ function batchPlan(raw: unknown, source: SourceGrant): FormBatchPlan {
       new Set(parsed.data.changes.map(item => item.field_id)).size !== parsed.data.changes.length)
     throw new Error('Queue 1–24 distinct supported form fields with valid values.')
   const plan = parsed.data
-  if (plan.preview_field_id && !plan.changes.some(item => item.field_id === plan.preview_field_id))
+  if (plan.preview_field_id && plan.changes.length > 0 && !plan.changes.some(item => item.field_id === plan.preview_field_id))
     throw new Error('Choose a queued field to inspect its preview.')
   for (const item of plan.changes) {
     const listing = source.listings.get(item.page_index)
@@ -155,18 +167,34 @@ function batchPlan(raw: unknown, source: SourceGrant): FormBatchPlan {
   return plan
 }
 
-function sameBatch(a: FormBatchChange[], b: FormBatchChange[]): boolean {
-  return a.length === b.length && a.every((item, index) =>
-    item.page_index === b[index].page_index && item.field_id === b[index].field_id &&
-    item.value === b[index].value)
+function sameOverrides(a?: Record<string, string>, b?: Record<string, string>): boolean {
+  const ak = a ? Object.keys(a).sort() : []
+  const bk = b ? Object.keys(b).sort() : []
+  return ak.length === bk.length && ak.every((k, i) => k === bk[i] && a?.[k] === b?.[k])
+}
+
+function sameResets(a?: string[], b?: string[]): boolean {
+  const al = a ? [...a].sort() : []
+  const bl = b ? [...b].sort() : []
+  return al.length === bl.length && al.every((v, i) => v === bl[i])
+}
+
+function sameBatch(a: FormBatchPlan, b: FormBatchPlan): boolean {
+  return a.source_sha256 === b.source_sha256 &&
+    a.changes.length === b.changes.length &&
+    a.changes.every((item, index) =>
+      item.page_index === b.changes[index].page_index &&
+      item.field_id === b.changes[index].field_id &&
+      item.value === b.changes[index].value) &&
+    sameOverrides(a.overrides, b.overrides) &&
+    sameResets(a.reset_overrides, b.reset_overrides)
 }
 
 function nativeBatch(raw: unknown, plan: FormBatchPlan, source: SourceGrant): FormBatchPreview {
   const parsed = formBatchPreviewSchema.safeParse(raw)
   if (!parsed.success || parsed.data.source_sha256 !== plan.source_sha256 ||
       parsed.data.changes.length !== plan.changes.length ||
-      (plan.preview_field_id && parsed.data.preview_field_id !== plan.preview_field_id) ||
-      (parsed.data.preview_field_id && !plan.changes.some(item => item.field_id === parsed.data.preview_field_id)))
+      (plan.preview_field_id && parsed.data.preview_field_id !== plan.preview_field_id))
     throw new Error('The form packet preview changed. Preview the queue again.')
   const result = parsed.data
   for (let index = 0; index < plan.changes.length; ++index) {
@@ -393,6 +421,26 @@ export function registerFormCopyIpc({ assertTrusted, runEngine, dialog, hiddenDe
     }
   })
 
+  ipcMain.handle('formCopy:calcPreview', async (event, id: unknown, raw: unknown): Promise<FormCalcPreviewResult> => {
+    const source = await sourceFor(event, id)
+    if (source.saving) throw new Error('Finish saving the current copy first.')
+    const parsed = formBatchPlanSchema.safeParse(raw)
+    if (!parsed.success) throw new Error('Check the calculation preview parameters.')
+    const plan = parsed.data
+    const rawResult = await engine<unknown>({
+      cmd: 'form_calc_preview',
+      path: source.canonical,
+      source_sha256: plan.source_sha256,
+      changes: plan.changes,
+      ...(plan.overrides ? { overrides: plan.overrides } : {}),
+      ...(plan.reset_overrides ? { reset_overrides: plan.reset_overrides } : {})
+    })
+    const checked = formCalcPreviewSchema.safeParse(rawResult)
+    if (!checked.success || checked.data.source_sha256 !== plan.source_sha256)
+      throw new Error('The calculation preview could not be verified.')
+    return checked.data
+  })
+
   ipcMain.handle('formCopy:batchPreview', async (event, id: unknown, raw: unknown) => {
     const source = await sourceFor(event, id)
     if (source.saving) throw new Error('Finish saving the current copy first.')
@@ -402,11 +450,15 @@ export function registerFormCopyIpc({ assertTrusted, runEngine, dialog, hiddenDe
     delete source.batchPreview
     const rawResult = await engine<unknown>({ cmd: 'form_batch_preview', path: source.canonical,
       source_sha256: plan.source_sha256, changes: plan.changes,
-      include_images: true, preview_field_id: plan.preview_field_id })
+      include_images: true, preview_field_id: plan.preview_field_id,
+      ...(plan.overrides ? { overrides: plan.overrides } : {}),
+      ...(plan.reset_overrides ? { reset_overrides: plan.reset_overrides } : {}) })
     if (await sourceFor(event, id) !== source || source.generation !== generation)
       throw new Error('The form packet preview changed. Preview the queue again.')
     const result = nativeBatch(rawResult, plan, source)
-    source.batchPreview = { plan: { source_sha256: plan.source_sha256, changes: plan.changes }, result }
+    source.batchPreview = { plan: { source_sha256: plan.source_sha256, changes: plan.changes,
+      ...(plan.overrides ? { overrides: plan.overrides } : {}),
+      ...(plan.reset_overrides ? { reset_overrides: plan.reset_overrides } : {}) }, result }
     return result
   })
 
@@ -417,8 +469,7 @@ export function registerFormCopyIpc({ assertTrusted, runEngine, dialog, hiddenDe
     source.saving = true
     try {
       const pin = source.batchPreview
-      if (!pin || previewId !== pin.result.preview_id ||
-          plan.source_sha256 !== pin.plan.source_sha256 || !sameBatch(plan.changes, pin.plan.changes))
+      if (!pin || previewId !== pin.result.preview_id || !sameBatch(plan, pin.plan))
         throw new Error('Preview this exact field queue before saving.')
       const { dir, name } = path.parse(source.chosen)
       let output: string | null
@@ -439,7 +490,9 @@ export function registerFormCopyIpc({ assertTrusted, runEngine, dialog, hiddenDe
       output = await destination(output, source)
       const result = await engine<unknown>({ cmd: 'form_batch_apply', path: source.canonical,
         source_sha256: plan.source_sha256, changes: plan.changes,
-        preview_id: pin.result.preview_id, output_path: output, include_images: false })
+        preview_id: pin.result.preview_id, output_path: output, include_images: false,
+        ...(plan.overrides ? { overrides: plan.overrides } : {}),
+        ...(plan.reset_overrides ? { reset_overrides: plan.reset_overrides } : {}) })
       const saved: FormCopySaved = { output, outputSha256: nativeBatchApply(result, pin, output) }
       delete source.batchPreview
       return saved

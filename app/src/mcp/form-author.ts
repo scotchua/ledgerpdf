@@ -1,9 +1,11 @@
-/** Public contract for authoring blank text and checkbox form fields.
+/** Public contract for authoring AcroForm fields (FORM-03 / FORM-04 / FORM-05).
  *
  * Inputs and results are camelCase. The engine's snake_case reply is parsed
  * strictly here and only whitelisted scalars cross the MCP boundary; the page
  * raster is returned as one PNG image part, never inside the text. */
 import { z } from 'zod'
+import { formCalculationSpecSchema, formDateFormatSchema, formFormatSpecSchema,
+  formTabOrderModeSchema } from '../shared/form-author'
 
 export const FORM_AUTHOR_MAX_FIELDS = 100
 export const FORM_AUTHOR_MAX_PNG_BYTES = 1_500_000
@@ -13,16 +15,56 @@ const pageSchema = z.number().int().min(1).max(1_000_000)
 const nameSchema = z.string().min(1).max(120)
   .regex(/^[\x21-\x2d\x2f-\x7e](?:[\x20-\x2d\x2f-\x7e]*[\x21-\x2d\x2f-\x7e])?$/,
     'printable ASCII without periods or edge spaces')
+const safeTextSchema = z.string().max(256).regex(/^[\x20-\x7e]*$/)
 const rectSchema = z.tuple([z.number().finite(), z.number().finite(),
   z.number().finite(), z.number().finite()])
   .refine(([x, y, w, h]) => x >= 0 && y >= 0 && w > 0 && h > 0 &&
     x + w <= 1.000000001 && y + h <= 1.000000001, 'rect must lie inside the page')
 
+const optionInputSchema = z.strictObject({
+  value: z.string().min(1).max(120),
+  label: z.string().min(1).max(120),
+  rect: rectSchema.optional(),
+  pageNumber: pageSchema.optional(),
+  tabIndex: z.number().int().min(0).max(10_000).optional()
+})
+
+const widgetInputSchema = z.strictObject({
+  pageNumber: pageSchema,
+  rect: rectSchema,
+  tabIndex: z.number().int().min(0).max(10_000).optional()
+})
+
+const optionEngineSchema = z.strictObject({
+  value: z.string().min(1).max(120),
+  label: z.string().min(1).max(120),
+  rect: rectSchema.optional(),
+  page_number: pageSchema.optional(),
+  tab_index: z.number().int().min(0).max(10_000).optional()
+})
+
+const widgetEngineSchema = z.strictObject({
+  page_number: pageSchema,
+  rect: rectSchema,
+  tab_index: z.number().int().min(0).max(10_000).optional()
+})
+
 export const formAuthorFieldSchema = z.strictObject({
-  kind: z.enum(['text', 'checkbox']),
+  kind: z.enum(['text', 'checkbox', 'dropdown', 'choice', 'radio', 'date', 'signature']),
   name: nameSchema,
   pageNumber: pageSchema,
-  rect: rectSchema
+  rect: rectSchema,
+  description: safeTextSchema.optional(),
+  required: z.boolean().optional(),
+  readOnly: z.boolean().optional(),
+  defaultValue: z.union([safeTextSchema, z.boolean()]).optional(),
+  options: z.array(optionInputSchema).min(1).max(100).optional(),
+  dateFormat: formDateFormatSchema.optional(),
+  format: formFormatSpecSchema.optional(),
+  calculation: formCalculationSpecSchema.optional(),
+  allowOverride: z.boolean().optional(),
+  tabIndex: z.number().int().min(0).max(10_000).optional(),
+  widgets: z.array(widgetInputSchema).min(1).max(20).optional()
 })
 
 export const formAuthorFieldsSchema = z.array(formAuthorFieldSchema)
@@ -37,13 +79,58 @@ export const formAuthorFieldsSchema = z.array(formAuthorFieldSchema)
 
 export const formAuthorShaSchema = shaSchema
 export const formAuthorPageSchema = pageSchema
+export const formAuthorTabOrderModeSchema = formTabOrderModeSchema
 export type FormAuthorFields = z.infer<typeof formAuthorFieldsSchema>
 
+/** Convert camelCase MCP fields into snake_case engine fields, omitting unset optionals. */
+export function formAuthorToEngineFields(fields: FormAuthorFields): object[] {
+  return fields.map((f) => {
+    const out: Record<string, unknown> = {
+      kind: f.kind, name: f.name, page_number: f.pageNumber, rect: f.rect
+    }
+    if (f.description !== undefined) out.description = f.description
+    if (f.required !== undefined) out.required = f.required
+    if (f.readOnly !== undefined) out.read_only = f.readOnly
+    if (f.defaultValue !== undefined) out.default_value = f.defaultValue
+    if (f.options !== undefined) {
+      out.options = f.options.map((o) => ({
+        value: o.value, label: o.label,
+        ...(o.rect !== undefined ? { rect: o.rect } : {}),
+        ...(o.pageNumber !== undefined ? { page_number: o.pageNumber } : {}),
+        ...(o.tabIndex !== undefined ? { tab_index: o.tabIndex } : {})
+      }))
+    }
+    if (f.dateFormat !== undefined) out.date_format = f.dateFormat
+    if (f.format !== undefined) out.format = f.format
+    if (f.calculation !== undefined) out.calculation = f.calculation
+    if (f.allowOverride !== undefined) out.allow_override = f.allowOverride
+    if (f.tabIndex !== undefined) out.tab_index = f.tabIndex
+    if (f.widgets !== undefined) {
+      out.widgets = f.widgets.map((w) => ({
+        page_number: w.pageNumber, rect: w.rect,
+        ...(w.tabIndex !== undefined ? { tab_index: w.tabIndex } : {})
+      }))
+    }
+    return out
+  })
+}
+
 const engineFieldSchema = z.strictObject({
-  kind: z.enum(['text', 'checkbox']),
+  kind: z.enum(['text', 'checkbox', 'dropdown', 'choice', 'radio', 'date', 'signature']),
   name: nameSchema,
   page_number: pageSchema,
-  rect: rectSchema
+  rect: rectSchema,
+  description: safeTextSchema.optional(),
+  required: z.boolean().optional(),
+  read_only: z.boolean().optional(),
+  default_value: z.union([safeTextSchema, z.boolean()]).optional(),
+  options: z.array(optionEngineSchema).min(1).max(100).optional(),
+  date_format: formDateFormatSchema.optional(),
+  format: formFormatSpecSchema.optional(),
+  calculation: formCalculationSpecSchema.optional(),
+  allow_override: z.boolean().optional(),
+  tab_index: z.number().int().min(0).max(10_000).optional(),
+  widgets: z.array(widgetEngineSchema).min(1).max(20).optional()
 })
 
 const enginePreviewSchema = z.object({
@@ -79,7 +166,12 @@ function formAuthorMatches(
 }
 
 const publicFields = (fields: z.infer<typeof engineFieldSchema>[]) => fields.map((field) => ({
-  kind: field.kind, name: field.name, pageNumber: field.page_number, rect: field.rect
+  kind: field.kind, name: field.name, pageNumber: field.page_number, rect: field.rect,
+  ...(field.description !== undefined ? { description: field.description } : {}),
+  ...(field.required !== undefined ? { required: field.required } : {}),
+  ...(field.read_only !== undefined ? { readOnly: field.read_only } : {}),
+  ...(field.date_format !== undefined ? { dateFormat: field.date_format } : {}),
+  ...(field.calculation !== undefined ? { calculation: field.calculation } : {})
 }))
 
 /** Validate the engine preview against the request; the PNG is returned separately. */
@@ -127,7 +219,9 @@ export function publicFormAuthorApply(result: FormAuthorApply, outputPath: strin
 const FORM_AUTHOR_ERRORS = new Set([
   'FORM_UNSAFE_DOCUMENT', 'FORM_UNSUPPORTED_FIELD', 'FORM_UNSUPPORTED_PAGE', 'FORM_SOURCE_CHANGED',
   'FORM_INVALID_VALUE', 'FORM_NAME_CONFLICT', 'FORM_OUTPUT_EXISTS', 'FORM_RENDER_MISMATCH',
-  'FORM_WRITE_FAILED'
+  'FORM_WRITE_FAILED', 'FORM_PROTECTED_FIELD', 'FORM_INVALID_DATE',
+  'FORM_CALC_CYCLE', 'FORM_CALC_UNKNOWN_REF', 'FORM_CALC_DIV_ZERO',
+  'FORM_CALC_OVERFLOW', 'FORM_CALC_INVALID_INPUT', 'FORM_CALC_INVALID_SPEC'
 ])
 
 export function safeFormAuthorError(value: unknown): string {

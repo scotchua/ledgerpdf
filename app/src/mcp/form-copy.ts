@@ -1,17 +1,21 @@
-/** Public, text-only form-copy results. Engine render bytes and source paths
- * are deliberately omitted at the MCP boundary. */
+/** Public, text-only form-copy & calculation results. Engine render bytes and
+ * source paths are deliberately omitted at the MCP boundary. */
 import { z } from 'zod'
-import { FORM_TEXT_LIMIT, formCopyFieldSchema } from '../shared/form-copy'
+import { FORM_TEXT_LIMIT, formCalcPreviewSchema, formCopyFieldSchema,
+  formRecalculatedFieldSchema } from '../shared/form-copy'
 
 export const formShaSchema = z.string().regex(/^[a-f0-9]{64}$/i)
 export const formPageNumberSchema = z.number().int().min(1).max(1_000_000)
 export const formFieldIdSchema = z.string().min(1).max(256)
 export const formValueSchema = z.union([z.string().max(FORM_TEXT_LIMIT), z.boolean()])
+export const formOverridesSchema = z.record(z.string().max(120), z.string().max(FORM_TEXT_LIMIT)).optional()
+export const formResetOverridesSchema = z.array(z.string().max(120)).max(100).optional()
+
 export const formBatchChangesSchema = z.array(z.object({
   pageNumber: formPageNumberSchema,
   fieldId: formFieldIdSchema,
   value: formValueSchema
-})).min(1).max(24).superRefine((changes, context) => {
+})).max(24).superRefine((changes, context) => {
   const seen = new Set<string>()
   for (const [index, change] of changes.entries()) {
     const key = `${change.pageNumber}\0${change.fieldId}`
@@ -38,8 +42,6 @@ export function publicFormFields(value: unknown): unknown {
   return { ...result, pageNumber: result.page_index + 1 }
 }
 
-// Preview and apply are validated separately once the engine has produced a
-// concrete result. These schemas whitelist only field metadata and hashes.
 export const formPreviewSchema = z.object({
   source_sha256: formShaSchema,
   page_count: z.number().int().min(1),
@@ -48,7 +50,8 @@ export const formPreviewSchema = z.object({
   before: formValueSchema,
   after: formValueSchema,
   rect: rectSchema,
-  preview_id: z.string().min(1).max(256)
+  preview_id: z.string().min(1).max(256),
+  recalculated: z.array(formRecalculatedFieldSchema).optional()
 })
 
 export const formApplySchema = formPreviewSchema.extend({
@@ -70,13 +73,12 @@ const formBatchChangeSchema = z.object({
   page_index: z.number().int().min(0),
   field_id: formFieldIdSchema,
   label: z.string().max(256),
-  kind: z.enum(['text', 'checkbox', 'choice', 'radio']),
+  kind: z.enum(['text', 'checkbox', 'choice', 'radio', 'date', 'signature']),
   rect: rectSchema,
   before: formValueSchema,
   after: formValueSchema
 }).superRefine((change, context) => {
-  if (((change.kind === 'text' || change.kind === 'choice' || change.kind === 'radio') &&
-       (typeof change.before !== 'string' || typeof change.after !== 'string')) ||
+  if (((change.kind !== 'checkbox') && (typeof change.before !== 'string' || typeof change.after !== 'string')) ||
       (change.kind === 'checkbox' && (typeof change.before !== 'boolean' || typeof change.after !== 'boolean'))) {
     context.addIssue({ code: 'custom', message: 'form field value does not match its kind' })
   }
@@ -86,7 +88,8 @@ export const formBatchPreviewSchema = z.object({
   source_sha256: formShaSchema,
   page_count: z.number().int().min(1),
   preview_id: z.string().min(1).max(256),
-  changes: z.array(formBatchChangeSchema).min(1).max(24)
+  changes: z.array(formBatchChangeSchema).max(24),
+  recalculated: z.array(formRecalculatedFieldSchema).optional()
 })
 
 export const formBatchApplySchema = formBatchPreviewSchema.extend({
@@ -111,7 +114,8 @@ export function publicFormBatchPreview(value: unknown): unknown {
       pageNumber: change.page_index + 1, fieldId: change.field_id,
       label: change.label, kind: change.kind, rect: change.rect,
       before: change.before, after: change.after
-    })) }
+    })),
+    ...(result.recalculated ? { recalculated: result.recalculated } : {}) }
 }
 
 export function publicFormBatchApply(value: unknown): unknown {
@@ -120,9 +124,31 @@ export function publicFormBatchApply(value: unknown): unknown {
     output_path: result.output_path, output_sha256: result.output_sha256 }
 }
 
+export function publicFormCalcPreview(value: unknown): unknown {
+  const parsed = formCalcPreviewSchema.parse(value)
+  return {
+    sourceSha256: parsed.source_sha256,
+    pageCount: parsed.page_count,
+    order: parsed.order,
+    recalculated: parsed.recalculated.map((r) => ({
+      name: r.name,
+      fieldId: r.field_id,
+      pageNumber: r.page_index + 1,
+      before: r.before,
+      after: r.after,
+      calculatedValue: r.calculated_value,
+      overridden: r.overridden,
+      dependencies: r.dependencies,
+      ...(r.changed !== undefined ? { changed: r.changed } : {})
+    }))
+  }
+}
+
 const FORM_ERRORS = new Set([
   'FORM_UNSAFE_DOCUMENT', 'FORM_PROTECTED_FIELD', 'FORM_UNSUPPORTED_FIELD',
-  'FORM_SOURCE_CHANGED', 'FORM_INVALID_VALUE', 'FORM_OUTPUT_EXISTS', 'FORM_RENDER_MISMATCH'
+  'FORM_SOURCE_CHANGED', 'FORM_INVALID_VALUE', 'FORM_OUTPUT_EXISTS', 'FORM_RENDER_MISMATCH',
+  'FORM_INVALID_DATE', 'FORM_CALC_CYCLE', 'FORM_CALC_UNKNOWN_REF', 'FORM_CALC_DIV_ZERO',
+  'FORM_CALC_OVERFLOW', 'FORM_CALC_INVALID_INPUT', 'FORM_CALC_INVALID_SPEC'
 ])
 
 export function safeFormError(value: unknown): string {
