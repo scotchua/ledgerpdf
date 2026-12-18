@@ -1,8 +1,17 @@
-import { access, mkdir, readdir, readFile } from 'node:fs/promises'
+import { access, mkdir, readdir } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import {
+  defaultStandardFontsDir,
+  REFERENCE_FONT_ASSETS,
+  referenceFontAddDataArgs,
+  referenceFontRequiredData,
+  referenceFontSources,
+  requireReferenceSources,
+  verifyPackagedReferenceFonts
+} from './verify-engine-reference-fonts.mjs'
 
 // The standard release never ships OpenCV: its wheels bundle LGPL FFmpeg. Exclusion and the
 // post-build scan are unconditional; `--no-opencv` / WPT_NO_OPENCV=1 are still accepted from
@@ -87,19 +96,15 @@ await access(veraBoldFont, constants.R_OK)
 await access(veraObliqueFont, constants.R_OK)
 await access(veraBoldObliqueFont, constants.R_OK)
 await access(veraLicense, constants.R_OK)
-// Edit a copy proves LiberationSans digits and letters against a full regular reference
-// (edit_copy_glyphs.reference_paths). The frozen engine cannot see the source tree, so bundle
-// the exact pdfjs-dist file and its license at the fixed path the engine reads under its own
-// bundle root.
-const liberationDir = path.join(appDir, 'node_modules', 'pdfjs-dist', 'standard_fonts')
-const liberationFont = path.join(liberationDir, 'LiberationSans-Regular.ttf')
-const liberationLicense = path.join(liberationDir, 'LICENSE_LIBERATION')
-const liberationDest = 'workpaper_engine/reference_fonts'
-for (const file of [liberationFont, liberationLicense]) {
-  await access(file, constants.R_OK).catch(() => {
-    throw new Error(`Edit a copy reference font asset is missing at ${file}. Run npm ci in app/ first.`)
-  })
-}
+// Edit a copy proves LiberationSans digits and letters against full references
+// (edit_copy_glyphs.reference_paths), and the native editor selects the Regular, Bold, Italic or
+// BoldItalic face by style (native_editor/fonts.py). The frozen engine cannot see the source
+// tree, so bundle the exact pdfjs-dist faces and their license at the fixed path the engine reads
+// under its own bundle root. The file list lives in verify-engine-reference-fonts.mjs, and every
+// file is required here before PyInstaller runs.
+const liberationDir = defaultStandardFontsDir(appDir)
+const liberationSources = referenceFontSources(liberationDir)
+await requireReferenceSources(liberationSources)
 console.log(
   `Packaging Python ${pythonInfo.version}: ${pythonInfo.executable} (base ${pythonInfo.base_prefix}) [OpenCV/FFmpeg excluded]`
 )
@@ -133,10 +138,7 @@ const pyInstallerArgs = [
   `${veraBoldObliqueFont}${path.delimiter}reportlab/fonts`,
   '--add-data',
   `${veraLicense}${path.delimiter}reportlab/fonts`,
-  '--add-data',
-  `${liberationFont}${path.delimiter}${liberationDest}`,
-  '--add-data',
-  `${liberationLicense}${path.delimiter}${liberationDest}`,
+  ...referenceFontAddDataArgs(liberationSources, path.delimiter),
   // Document Intelligence reads these packages' bundled data at runtime: the python-docx and
   // python-pptx default templates and pdfminer's CMaps (used by pdfplumber).
   '--collect-data',
@@ -181,28 +183,19 @@ const requiredData = [
   ['python-docx default template', /(?:^|[\\/])docx[\\/]templates[\\/]default\.docx$/],
   ['python-pptx default template', /(?:^|[\\/])pptx[\\/]templates[\\/]default\.pptx$/],
   ['pdfminer CMaps', /(?:^|[\\/])pdfminer[\\/]cmap[\\/][^\\/]+$/],
-  [
-    'Edit a copy LiberationSans reference',
-    /(?:^|[\\/])workpaper_engine[\\/]reference_fonts[\\/]LiberationSans-Regular\.ttf$/
-  ],
-  ['Edit a copy Liberation license', /(?:^|[\\/])workpaper_engine[\\/]reference_fonts[\\/]LICENSE_LIBERATION$/]
+  ...referenceFontRequiredData()
 ]
 const missingData = requiredData.filter(([, pattern]) => !bundled.some((f) => pattern.test(f))).map(([label]) => label)
 if (missingData.length > 0) {
   throw new Error(`Frozen sidecar is missing production engine data: ${missingData.join(', ')}`)
 }
-// The packaged reference must be byte-for-byte the pdfjs-dist file it was copied from.
-for (const source of [liberationFont, liberationLicense]) {
-  const suffix = path.join(...liberationDest.split('/'), path.basename(source))
-  const copies = bundled.filter((f) => f === suffix || f.endsWith(`${path.sep}${suffix}`))
-  if (copies.length !== 1) {
-    throw new Error(`Frozen sidecar must contain exactly one ${suffix}, found ${copies.length}`)
-  }
-  const [expected, actual] = await Promise.all([readFile(source), readFile(path.join(sidecarDir, copies[0]))])
-  if (!expected.equals(actual)) {
-    throw new Error(`Frozen sidecar ${copies[0]} differs from ${source}`)
-  }
+// Every packaged reference face and the license must appear exactly once and be byte-for-byte
+// (SHA-256 and length) the pdfjs-dist file it was copied from.
+const referenceFonts = await verifyPackagedReferenceFonts({ sidecarDir, bundled, sources: liberationSources })
+if (referenceFonts.length !== REFERENCE_FONT_ASSETS.length) {
+  throw new Error(`Frozen sidecar verified ${referenceFonts.length} of ${REFERENCE_FONT_ASSETS.length} reference font assets`)
 }
+for (const entry of referenceFonts) console.log(`Verified ${entry.path} sha256 ${entry.sha256} (${entry.bytes} bytes)`)
 
 const executable = path.join(
   sidecarDir,
