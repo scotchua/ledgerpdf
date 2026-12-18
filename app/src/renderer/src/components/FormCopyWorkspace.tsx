@@ -52,6 +52,7 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
   const sourceRef = useRef<FormCopySelection | null>(null)
   const queuedFocus = useRef<QueuedField | null>(null)
   const jumpTargetName = useRef<string | null>(null)
+  const jumpHops = useRef(0)
   const saveInFlight = useRef(false)
 
   const [source, setSource] = useState<FormCopySelection | null>(null)
@@ -190,14 +191,17 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
           const match = result.fields.find(f => f.name === targetName) ?? result.fields.find(f => f.label === targetName)
           if (match) {
             jumpTargetName.current = null
+            jumpHops.current = 0
             setFieldId(match.id)
             setValue(queue.find(q => q.page_index === pageIndex && q.field_id === match.id)?.value ?? match.value)
             setOverrideInput(match.name ? (overrides[match.name] ?? '') : '')
             requestAnimationFrame(() => editor.current?.focus())
-          } else if (pageIndex + 1 < result.page_count) {
+          } else if (pageIndex + 1 < result.page_count && jumpHops.current < 24) {
+            jumpHops.current += 1
             setPageIndex(p => p + 1)
           } else {
             jumpTargetName.current = null
+            jumpHops.current = 0
           }
         } else if (queuedFocus.current?.page_index === pageIndex) {
           const target = queuedFocus.current
@@ -292,6 +296,7 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
     if (local) { select(local); return }
     if (pageCount && pageCount > 1) {
       jumpTargetName.current = depName
+      jumpHops.current = 0
       if (!changePage(pageIndex === 0 ? 1 : 0)) {
         jumpTargetName.current = null
       }
@@ -575,7 +580,9 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
                     {selected.allow_override !== false && selected.name && <>
                       <label>Transparent manual override
                         <input type="text" aria-label="Override calculated value" maxLength={FORM_TEXT_LIMIT}
+                          placeholder="e.g. 1250.00"
                           value={overrideInput} onChange={(e) => setOverrideInput(e.target.value)} disabled={working} />
+                        <small>Enter a valid decimal number; engine validates exact numeric syntax before preview.</small>
                       </label>
                       <div className="form-copy-actions">
                         <button type="button" disabled={working || !overrideInput.trim()} onClick={() => {
