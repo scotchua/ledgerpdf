@@ -44,7 +44,7 @@ export interface FormCalculationSpec {
   numerator?: string
   denominator?: string
   zero_denominator?: 'error' | 'blank'
-  scale?: '1' | '100' | number
+  scale?: '1' | '100' | 1 | 100
   field?: string
   then_field?: string
   then_value?: string | number
@@ -178,7 +178,14 @@ export function rasterMatchesDisplay(base64: string, display: readonly [number, 
 
 // ---- renderer to main -------------------------------------------------------
 
-export const formAuthorFieldSchema = z.strictObject(fieldShape)
+export const formAuthorFieldSchema = z.strictObject(fieldShape).superRefine((field, ctx) => {
+  if (field.kind === 'radio' && (!field.options || field.options.length < 2 || field.options.some(o => !o.rect))) {
+    ctx.addIssue({ code: 'custom', path: ['options'], message: 'radio requires at least 2 options with rects' })
+  }
+  if ((field.kind === 'dropdown' || field.kind === 'choice') && (!field.options || field.options.length < 1)) {
+    ctx.addIssue({ code: 'custom', path: ['options'], message: 'dropdown requires at least 1 option' })
+  }
+})
 export const formAuthorPlanSchema = z.strictObject({
   source_sha256: shaSchema,
   fields: z.array(formAuthorFieldSchema).min(1).max(FORM_AUTHOR_MAX_FIELDS).refine(distinctNames),

@@ -65,6 +65,13 @@ export const formAuthorFieldSchema = z.strictObject({
   allowOverride: z.boolean().optional(),
   tabIndex: z.number().int().min(0).max(10_000).optional(),
   widgets: z.array(widgetInputSchema).min(1).max(20).optional()
+}).superRefine((field, ctx) => {
+  if (field.kind === 'radio' && (!field.options || field.options.length < 2 || field.options.some(o => !o.rect))) {
+    ctx.addIssue({ code: 'custom', path: ['options'], message: 'radio requires at least 2 options with rects' })
+  }
+  if ((field.kind === 'dropdown' || field.kind === 'choice') && (!field.options || field.options.length < 1)) {
+    ctx.addIssue({ code: 'custom', path: ['options'], message: 'dropdown requires at least 1 option' })
+  }
 })
 
 export const formAuthorFieldsSchema = z.array(formAuthorFieldSchema)
