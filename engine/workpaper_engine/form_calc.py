@@ -12,10 +12,11 @@ Design invariants:
   or calendar date inputs with structured per-field diagnostics.
 - Supports transparent per-field overrides and resets while keeping calculated
   provenance intact.
-- Emits an anchored allowlist of Adobe-compatible formatting/simple calculation
-  JS templates in ``/AA`` ONLY when Acrobat semantics match LedgerPDF's exact
-  Decimal rules (e.g. ``half_up`` rounding, no product constants, and no
-  override-enabled calculated outputs); empty or arbitrary ``/AA`` scripts are
+- Emits an anchored allowlist of Acrobat-compatible formatting/simple calculation
+  JS templates in ``/AA`` when standard Acrobat ``AF*`` templates exist and
+  ``has_ledger_only_dependents`` is False. Acrobat evaluates ``AF*`` in binary
+  floating point (so ``0.1+0.2``, values ``>2^53``, and half-up ties can diverge
+  from LedgerPDF's ``Decimal`` values); empty or arbitrary ``/AA`` scripts are
   rejected.
 """
 from __future__ import annotations
@@ -121,7 +122,7 @@ def _check_magnitude(value: Decimal, field: str, source_field: str | None = None
     return value
 
 
-def parse_numeric(raw: object, *, field: str = "<input>", currency_symbol: str = "$") -> Decimal | None:
+def parse_numeric(raw: object, *, field: str = "<input>", currency_symbol: str = "$", allow_extra_frac: bool = False) -> Decimal | None:
     """Parse an input value into exact Decimal, returning None strictly for missing/blank."""
     if raw is None:
         return None
@@ -247,12 +248,13 @@ def parse_numeric(raw: object, *, field: str = "<input>", currency_symbol: str =
 
     if "." in text:
         frac = text.split(".", 1)[1]
-        if len(frac) > MAX_INPUT_FRACTION_DIGITS:
+        max_frac = 40 if allow_extra_frac else MAX_INPUT_FRACTION_DIGITS
+        if len(frac) > max_frac:
             _refuse(
                 "FORM_CALC_INVALID_INPUT",
-                f"Field '{field}' exceeds {MAX_INPUT_FRACTION_DIGITS} fractional digits.",
+                f"Field '{field}' exceeds {max_frac} fractional digits.",
                 [{"field": field, "code": "FORM_CALC_INVALID_INPUT",
-                  "detail": f"Fractional precision exceeds {MAX_INPUT_FRACTION_DIGITS} digits."}],
+                  "detail": f"Fractional precision exceeds {max_frac} digits."}],
             )
     try:
         val = Decimal(text)
@@ -883,6 +885,9 @@ def _eval_formula_ast(
                 return None
             if blank_mode == "skip" and left is None and right is None:
                 return None
+            # Under blank_mode=="skip", binary infix operators (+, -, *, /) treat one blank side
+            # symmetrically as 0 so `a * b` yields 0 if one operand is blank; use variadic `PROD(a, b)`
+            # when omitting blank factors is desired (AF-calc-10).
             left = Decimal("0") if left is None else left
             right = Decimal("0") if right is None else right
         with localcontext() as ctx:
@@ -1168,7 +1173,12 @@ def evaluate_form(
             continue
         if f.get("calculation") is None:
             if name in referenced or fmt["kind"] in ("number", "currency", "percent"):
-                parsed_num = parse_numeric(raw_val, field=name, currency_symbol=fmt.get("currency_symbol", "$"))
+                parsed_num = parse_numeric(
+                    raw_val,
+                    field=name,
+                    currency_symbol=fmt.get("currency_symbol", "$"),
+                    allow_extra_frac=bool(f.get("allow_extra_frac")),
+                )
                 numeric_vals[name] = _quantize_stored_decimal(parsed_num, fmt, field=name)
             else:
                 numeric_vals[name] = None
@@ -1214,7 +1224,8 @@ def evaluate_form(
             # Preserve an existing saved override when unrelated inputs update unless reset.
             prev_raw = f.get("value", "")
             prev_dec = _quantize_stored_decimal(
-                parse_numeric(prev_raw, field=name, currency_symbol=fmt.get("currency_symbol", "$")),
+                parse_numeric(prev_raw, field=name, currency_symbol=fmt.get("currency_symbol", "$"),
+                              allow_extra_frac=True),
                 fmt,
                 field=name,
             )
@@ -1285,14 +1296,16 @@ def build_allowlisted_actions(
     calculation: dict[str, Any] | None,
     allow_override: bool = True,
     overridden: bool = False,
+    has_ledger_only_dependents: bool = False,
 ) -> dict[str, str]:
-    """Generate strictly allowlisted Acrobat /AA script entries ONLY when exact semantics match.
+    """Generate strictly allowlisted Acrobat /AA script entries ONLY when safe.
 
     LedgerPDF NEVER executes any PDF JavaScript. Emits standard Acrobat
-    formatting/simple calculation calls only when Acrobat AF* helper behavior is
-    identical to LedgerPDF's Decimal evaluation (half_up rounding, leading minus
-    or parentheses, locale-independent dates, and non-overridable sum/product
-    without constants or explicit decimals).
+    formatting/simple calculation calls only for ``half_up`` leading-minus/parens
+    formatting, locale-independent numeric dates, and non-overridable
+    ``sum``/``product`` without constants, explicit decimals, or downstream
+    LedgerPDF-only dependents. Note: Acrobat computes ``AF*`` in binary floating
+    point (so ``0.1+0.2``, ``>2^53``, and half-up ties can still differ in Acrobat).
     """
     actions: dict[str, str] = {}
     if fmt and fmt.get("kind") in ("number", "currency"):
@@ -1323,6 +1336,7 @@ def build_allowlisted_actions(
         calculation
         and allow_override is False
         and not overridden
+        and not has_ledger_only_dependents
         and calculation.get("blank_mode") == "zero"
         and calculation.get("rounding", "half_up") == "half_up"
         and "decimals" not in calculation
@@ -1392,7 +1406,7 @@ def parse_ledger_calc_metadata(raw: object) -> dict[str, Any] | None:
     if raw is None:
         return None
     text = raw if isinstance(raw, str) else str(raw)
-    if len(text) > MAX_LEDGER_META_BYTES:
+    if len(text) > MAX_LEDGER_META_BYTES or len(text.encode("utf-8", errors="replace")) > MAX_LEDGER_META_BYTES:
         return None
     try:
         data = json.loads(text)

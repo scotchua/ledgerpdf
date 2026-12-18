@@ -33,6 +33,7 @@ from .form_calc import (
     FormCalcError,
     evaluate_form,
     is_allowlisted_aa_dict,
+    is_allowlisted_action_script,
     normalize_calc_spec,
     normalize_format_spec,
     parse_and_format_date,
@@ -148,10 +149,31 @@ def _preflight(pdf) -> dict | None:
     allowed_js_objgens: set[tuple[int, int]] = set()
     field_tree_objgens: set[tuple[int, int]] = set()
 
+    def _action_has_js(action, depth: int = 0, seen_ids: set[tuple[int, int]] | None = None) -> bool:
+        if depth > 32 or not isinstance(action, Dictionary):
+            return False
+        if seen_ids is None:
+            seen_ids = set()
+        if action.objgen[0] > 0:
+            og = tuple(action.objgen)
+            if og in seen_ids:
+                return False
+            seen_ids.add(og)
+        if action.get(Name("/S")) == Name("/JavaScript") or Name("/JS") in action or Name("/JavaScript") in action:
+            return True
+        nxt = action.get(Name("/Next"))
+        if isinstance(nxt, Dictionary):
+            return _action_has_js(nxt, depth + 1, seen_ids)
+        if isinstance(nxt, Array):
+            return any(_action_has_js(item, depth + 1, seen_ids) for item in nxt)
+        return False
+
     def _collect_field_tree(node, depth: int = 0) -> None:
         if depth > MAX_FIELD_DEPTH or not isinstance(node, Dictionary):
             return
         field_tree_objgens.add(_key(node))
+        if _action_has_js(node.get(Name("/A"))):
+            _refuse("FORM_UNSAFE_DOCUMENT", "Scripted forms are not supported.")
         aa = node.get(Name("/AA"))
         if aa is not None:
             if not is_allowlisted_aa_dict(aa):
@@ -159,8 +181,11 @@ def _preflight(pdf) -> dict | None:
             if aa.objgen[0] > 0:
                 allowed_js_objgens.add(tuple(aa.objgen))
             for action in aa.values():
-                if isinstance(action, Dictionary) and action.objgen[0] > 0:
-                    allowed_js_objgens.add(tuple(action.objgen))
+                if isinstance(action, Dictionary):
+                    if Name("/Next") in action:
+                        _refuse("FORM_UNSAFE_DOCUMENT", "Scripted forms are not supported.")
+                    if action.objgen[0] > 0:
+                        allowed_js_objgens.add(tuple(action.objgen))
         kids = node.get(Name("/Kids"))
         if isinstance(kids, Array):
             for kid in kids:
@@ -181,24 +206,50 @@ def _preflight(pdf) -> dict | None:
     names = root.get(Name("/Names"))
     if isinstance(names, Dictionary) and Name("/JavaScript") in names:
         _refuse("FORM_UNSAFE_DOCUMENT", "Scripted forms are not supported.")
+
+    outlines = root.get(Name("/Outlines"))
+    if isinstance(outlines, Dictionary):
+        stack = [outlines]
+        seen_outlines: set[tuple[int, int]] = set()
+        while stack and len(seen_outlines) < 500:
+            cur = stack.pop()
+            if not isinstance(cur, Dictionary):
+                continue
+            og = tuple(cur.objgen) if cur.objgen[0] > 0 else (id(cur), 0)
+            if og in seen_outlines:
+                continue
+            seen_outlines.add(og)
+            if Name("/AA") in cur or _action_has_js(cur.get(Name("/A"))):
+                _refuse("FORM_UNSAFE_DOCUMENT", "Scripted outlines are not supported.")
+            for nxt_key in (Name("/First"), Name("/Next")):
+                nxt = cur.get(nxt_key)
+                if isinstance(nxt, Dictionary):
+                    stack.append(nxt)
+
     for page in pdf.pages:
         if Name("/AA") in page.obj:
             _refuse("FORM_UNSAFE_DOCUMENT", "Scripted forms are not supported.")
+        p_annots = page.obj.get(Name("/Annots"))
+        if isinstance(p_annots, Array):
+            for annot in p_annots:
+                if not isinstance(annot, Dictionary):
+                    continue
+                if _action_has_js(annot.get(Name("/A"))):
+                    _refuse("FORM_UNSAFE_DOCUMENT", "Signed, scripted or optional-content forms are not supported.")
+                if Name("/AA") in annot and (annot.objgen[0] <= 0 or tuple(annot.objgen) not in field_tree_objgens):
+                    _refuse("FORM_UNSAFE_DOCUMENT", "Scripted non-field annotations are not supported.")
+
     for obj in pdf.objects:
         if isinstance(obj, (Dictionary, Stream)):
             if Name("/ByteRange") in obj or obj.get(Name("/Type")) == Name("/Sig") or Name("/OC") in obj:
                 _refuse("FORM_UNSAFE_DOCUMENT", "Signed, scripted or optional-content forms are not supported.")
-            if Name("/A") in obj:
-                act = obj.get(Name("/A"))
-                if isinstance(act, Dictionary) and (
-                    act.get(Name("/S")) == Name("/JavaScript")
-                    or Name("/JS") in act
-                    or Name("/JavaScript") in act
-                ):
-                    _refuse("FORM_UNSAFE_DOCUMENT", "Signed, scripted or optional-content forms are not supported.")
+            if Name("/A") in obj and _action_has_js(obj.get(Name("/A"))):
+                _refuse("FORM_UNSAFE_DOCUMENT", "Signed, scripted or optional-content forms are not supported.")
+            if Name("/AA") in obj and (obj.objgen[0] <= 0 or tuple(obj.objgen) not in field_tree_objgens):
+                _refuse("FORM_UNSAFE_DOCUMENT", "Signed, scripted or optional-content forms are not supported.")
             if Name("/JavaScript") in obj or Name("/JS") in obj:
-                # Accept ONLY indirect /JS actions inside an allowlisted field/widget /AA.
-                if tuple(obj.objgen) not in allowed_js_objgens:
+                # Accept ONLY indirect /JS actions inside an allowlisted field/widget /AA without /Next chains.
+                if tuple(obj.objgen) not in allowed_js_objgens or Name("/Next") in obj:
                     _refuse("FORM_UNSAFE_DOCUMENT", "Signed, scripted or optional-content forms are not supported.")
                 if not (obj.get(Name("/S")) == Name("/JavaScript") and set(obj.keys()) <= {"/Type", "/S", "/JS"}):
                     _refuse("FORM_UNSAFE_DOCUMENT", "Signed, scripted or optional-content forms are not supported.")
@@ -334,7 +385,7 @@ def _fields(pdf, digest: str) -> list[dict]:
                     widget = widget_children[0]
                 else:
                     # Multiple linked widgets sharing one non-radio field are allowed ONLY for documented LedgerPDF multi-widget fields.
-                    if name not in meta_fields or len(widget_children) > MAX_WIDGETS_PER_FIELD:
+                    if not isinstance(meta_fields, dict) or name not in meta_fields or len(widget_children) > MAX_WIDGETS_PER_FIELD:
                         _refuse("FORM_UNSUPPORTED_FIELD", "Grouped widgets are not supported in this form slice.")
                     linked_widgets = widget_children
                     widget = widget_children[0]
@@ -356,7 +407,12 @@ def _fields(pdf, digest: str) -> list[dict]:
         desc = _part(node.get(Name("/TU"))) if node.get(Name("/TU")) is not None else None
 
         if radio_widgets is not None:
-            has_radio_meta = name in meta_fields and isinstance(meta_fields[name], dict) and meta_fields[name].get("kind") == "radio"
+            has_radio_meta = (
+                isinstance(meta_fields, dict)
+                and name in meta_fields
+                and isinstance(meta_fields[name], dict)
+                and meta_fields[name].get("kind") == "radio"
+            )
             if flags & ~_RADIO_SAFE_FLAGS or ((flags & 1) and not has_radio_meta) or ancestor_selected or \
                     any(key in node for key in (Name("/Opt"), Name("/I"), Name("/AS"))):
                 _refuse("FORM_UNSUPPORTED_FIELD", "This radio group has unsupported flags or option mapping.")
@@ -703,6 +759,7 @@ def _text_ap_widget(item, widget, page_rotate: int, unit: float, new_value: str 
 
 
 def _text_ap(item, new_value: str | None = None):
+    """Validate every widget appearance of a field (re-applied to all widgets in _apply_to_pdf)."""
     w_entries = item.get("widgets")
     if w_entries and len(w_entries) > 1:
         results = [_text_ap_widget(item, entry["widget"], entry["rotate"], entry["unit"], new_value) for entry in w_entries]
@@ -1284,7 +1341,12 @@ def _validate_override_requests(
     overrides: object,
     reset_overrides: object,
 ) -> tuple[dict[str, str], list[str]]:
-    """Validate overrides and reset_overrides strictly against listed calculated text fields."""
+    """Validate overrides and reset_overrides strictly against listed calculated text fields.
+
+    Note (AF-fill2-2): Overriding read_only calculated outputs when ``allow_override=True``
+    is intentional — direct edits to calculated fields fail with ``FORM_PROTECTED_FIELD``,
+    while explicit overrides are allowed and validated as formatted Decimals via ``evaluate_form``.
+    """
     if overrides is not None and not isinstance(overrides, dict):
         _refuse("FORM_INVALID_VALUE", "overrides must be a field-name mapping.")
     if reset_overrides is not None and not isinstance(reset_overrides, list):
@@ -1348,6 +1410,10 @@ def _run_document_calcs(fields: list[dict], proposed_values: dict[str, object],
             "calculation": fmeta.get("calculation"),
             "allow_override": fmeta.get("allow_override", True),
             "overridden": bool(fmeta.get("overridden", False)),
+            # Stored existing field values (/V) from third-party/Acrobat binary-float writes
+            # may carry >12 fractional digits (e.g. 0.30000000000000004); allow quantizing on read,
+            # while user-proposed edits strictly retain the 12-digit cap (AF-calc-11).
+            "allow_extra_frac": f["name"] not in proposed_values,
         })
     return evaluate_form(calc_inputs, overrides=norm_ov, reset_overrides=norm_rst)
 
@@ -1512,6 +1578,8 @@ def _edited(command: dict, *, apply: bool, batch: bool = False) -> dict:
 
         by_name = {f["name"]: f for f in fields}
         calc_updates = []
+        saved_c_actions: dict[str, str] = {}
+        cleared_c_actions: set[str] = set()
         if calc_res is not None:
             for rec in calc_res["calculated"]:
                 c_item = by_name[rec["name"]]
@@ -1533,8 +1601,24 @@ def _edited(command: dict, *, apply: bool, batch: bool = False) -> dict:
                 if rec["overridden"] and Name("/AA") in c_item["field"]:
                     aa_field = Dictionary(c_item["field"][Name("/AA")])
                     if Name("/C") in aa_field:
+                        c_act = aa_field[Name("/C")]
+                        if isinstance(c_act, Dictionary) and Name("/JS") in c_act:
+                            saved_c_actions[rec["name"]] = str(c_act[Name("/JS")])
                         del aa_field[Name("/C")]
+                        if len(aa_field) == 0:
+                            del c_item["field"][Name("/AA")]
+                        else:
+                            c_item["field"][Name("/AA")] = aa_field
+                elif rec["name"] in norm_rst and not rec["overridden"]:
+                    saved_js = fmeta.get("saved_c_action")
+                    if isinstance(saved_js, str) and is_allowlisted_action_script("C", saved_js):
+                        aa_field = Dictionary(c_item["field"].get(Name("/AA"), Dictionary()))
+                        aa_field[Name("/C")] = pdf.make_indirect(Dictionary({
+                            "/S": Name("/JavaScript"),
+                            "/JS": String(saved_js),
+                        }))
                         c_item["field"][Name("/AA")] = aa_field
+                        cleared_c_actions.add(rec["name"])
                 if new_val != c_item["value"]:
                     _text_ap(c_item, new_val)
                     proposed[c_item["name"]] = new_val
@@ -1581,6 +1665,10 @@ def _edited(command: dict, *, apply: bool, batch: bool = False) -> dict:
                 entry_m = dict(mfields.get(rec["name"]) or {})
                 entry_m["overridden"] = rec["overridden"]
                 entry_m["calculated_value"] = rec["calculated_value"]
+                if rec["name"] in saved_c_actions:
+                    entry_m["saved_c_action"] = saved_c_actions[rec["name"]]
+                elif rec["name"] in cleared_c_actions or not rec["overridden"]:
+                    entry_m.pop("saved_c_action", None)
                 mfields[rec["name"]] = entry_m
             parsed_meta["fields"] = mfields
             acro[Name("/LedgerCalc")] = String(serialize_ledger_calc_metadata(parsed_meta))

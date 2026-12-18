@@ -509,7 +509,7 @@ def _widget_box_user(geom, rotate: int, unit: float, rect: list[float], min_vis:
     )
     uw, uh = float(user[2] - user[0]), float(user[3] - user[1])
     vw_user, vh_user = (uh, uw) if rotate in (90, 270) else (uw, uh)
-    slack = 1e-4 if legacy else 0.05
+    slack = max(1e-4, 2.5e-4 * unit) if legacy else 0.05
     if vw_user * unit < min_vis[0] - slack or vh_user * unit < min_vis[1] - slack:
         _refuse("FORM_INVALID_VALUE", "A field rectangle is too small to use.")
     return user
@@ -788,17 +788,7 @@ def _ensure_font_resources(acro, font) -> None:
         fonts[Name("/Helv")] = font
 
 
-def _ordered_page_widget_names(new_entries: list[dict], tab_mode: str) -> list[str]:
-    if tab_mode == "row":
-        key_fn = lambda e: (round(e["rect"][1] * 20), e["rect"][0], e["seq"])
-    elif tab_mode == "column":
-        key_fn = lambda e: (round(e["rect"][0] * 20), e["rect"][1], e["seq"])
-    else:
-        key_fn = lambda e: (e["tab_index"] if e["tab_index"] is not None else 10**9, e["seq"])
-    return [e["name"] for e in sorted(new_entries, key=key_fn)]
-
-
-def _order_page_annots(pdf, page_index: int, new_entries: list[dict], tab_mode: str) -> None:
+def _order_page_annots(pdf, page_index: int, new_entries: list[dict], tab_mode: str, *, clear_stale_explicit_tabs: bool = False) -> list[str]:
     page_obj = pdf.pages[page_index].obj
     existing_annots = list(page_obj.get(Name("/Annots"), Array()))
     if tab_mode == "row":
@@ -808,17 +798,20 @@ def _order_page_annots(pdf, page_index: int, new_entries: list[dict], tab_mode: 
     else:
         key_fn = lambda e: (e["tab_index"] if e["tab_index"] is not None else 10**9, e["seq"])
 
-    ordered = [e["widget"] for e in sorted(new_entries, key=key_fn)]
-    page_obj[Name("/Annots")] = Array([*existing_annots, *ordered])
+    ordered_entries = sorted(new_entries, key=key_fn)
+    page_obj[Name("/Annots")] = Array([*existing_annots, *(e["widget"] for e in ordered_entries)])
     if tab_mode == "row":
         page_obj[Name("/Tabs")] = Name("/R")
     elif tab_mode == "column":
         page_obj[Name("/Tabs")] = Name("/C")
     elif tab_mode == "structure" and Name("/StructTreeRoot") in pdf.Root:
         page_obj[Name("/Tabs")] = Name("/S")
+    elif tab_mode == "explicit" and clear_stale_explicit_tabs and Name("/Tabs") in page_obj:
+        del page_obj[Name("/Tabs")]
+    return [e["name"] for e in ordered_entries]
 
 
-def _build(pdf, acro, rows: list[dict], tab_mode: str = "explicit") -> dict[int, list[str]]:
+def _build(pdf, acro, rows: list[dict], tab_mode: str = "explicit", *, explicit_tab_mode_requested: bool = False) -> dict[int, list[str]]:
     font = pdf.make_indirect(Dictionary({
         "/Type": Name("/Font"), "/Subtype": Name("/Type1"),
         "/BaseFont": Name("/Helvetica"), "/Encoding": Name("/WinAnsiEncoding")}))
@@ -838,12 +831,30 @@ def _build(pdf, acro, rows: list[dict], tab_mode: str = "explicit") -> dict[int,
         not row["legacy"] or row["rotate"] != 0 or row["unit"] != 1
         for row in rows
     ) or tab_mode != "explicit"
-    has_custom_tabs = any(
-        row.get("tab_index") is not None
-        or any(w.get("tab_index") is not None for w in row["widget_specs"])
-        or any(o.get("tab_index") is not None for o in row["option_specs"])
-        for row in rows
-    ) or tab_mode != "explicit"
+
+    # Detect fields whose calculation feeds any LedgerPDF-only downstream calculation so we omit
+    # /AA /C on them (preventing Acrobat from recalculating an upstream field and leaving
+    # LedgerPDF-only downstream totals stale on mixed chains, AF-docs-2).
+    ledger_only_calcs: set[str] = set()
+    for r in rows:
+        c = r.get("calculation")
+        if c is not None:
+            eligible = (
+                r.get("allow_override") is False
+                and c.get("blank_mode") == "zero"
+                and c.get("rounding", "half_up") == "half_up"
+                and "decimals" not in c
+                and c.get("constant") is None
+                and c.get("op") in ("sum", "product")
+            )
+            if not eligible:
+                ledger_only_calcs.add(r["name"])
+    has_ledger_only_downstream: set[str] = set()
+    for r in rows:
+        c = r.get("calculation")
+        if c is not None and r["name"] in ledger_only_calcs:
+            for dep in c.get("dependencies", []):
+                has_ledger_only_downstream.add(dep)
 
     page_widgets: dict[int, list[dict]] = {}
     seq_counter = 0
@@ -856,6 +867,7 @@ def _build(pdf, acro, rows: list[dict], tab_mode: str = "explicit") -> dict[int,
             fmt=row["format"],
             calculation=row["calculation"],
             allow_override=row["allow_override"],
+            has_ledger_only_dependents=row["name"] in has_ledger_only_downstream,
         ) if not row["legacy"] else {}
         aa_dict = None
         if calc_actions:
@@ -1061,9 +1073,16 @@ def _build(pdf, acro, rows: list[dict], tab_mode: str = "explicit") -> dict[int,
             created_field_objs[row["name"]] = parent
 
     expected_page_tab_names: dict[int, list[str]] = {}
+    clear_explicit_tabs = tab_mode == "explicit" and any(
+        row.get("tab_index") is not None
+        or any(w.get("tab_index") is not None for w in row["widget_specs"])
+        or any(o.get("tab_index") is not None for o in row["option_specs"])
+        for row in rows
+    )
     for p_idx, entries in page_widgets.items():
-        _order_page_annots(pdf, p_idx, entries, tab_mode)
-        expected_page_tab_names[p_idx] = _ordered_page_widget_names(entries, tab_mode)
+        expected_page_tab_names[p_idx] = _order_page_annots(
+            pdf, p_idx, entries, tab_mode, clear_stale_explicit_tabs=clear_explicit_tabs
+        )
 
     calc_rows = [r for r in rows if r["calculation"] is not None]
     if calc_rows:
@@ -1075,8 +1094,11 @@ def _build(pdf, acro, rows: list[dict], tab_mode: str = "explicit") -> dict[int,
         co_arr = list(acro.get(Name("/CO"), Array()))
         for cname in topo:
             if cname in created_field_objs:
-                co_arr.append(created_field_objs[cname])
-        acro[Name("/CO")] = Array(co_arr)
+                c_obj = created_field_objs[cname]
+                if Name("/AA") in c_obj and Name("/C") in c_obj[Name("/AA")]:
+                    co_arr.append(c_obj)
+        if co_arr:
+            acro[Name("/CO")] = Array(co_arr)
 
     meta_fields = {}
     for row in rows:
@@ -1098,15 +1120,18 @@ def _build(pdf, acro, rows: list[dict], tab_mode: str = "explicit") -> dict[int,
     if meta_fields or has_advanced:
         existing_meta = acro.get(Name("/LedgerCalc"))
         merged_fields = {}
+        preserved_tab_mode = tab_mode
         if existing_meta is not None:
             parsed = parse_ledger_calc_metadata(existing_meta)
             if parsed is None or not isinstance(parsed.get("fields", {}), dict):
                 _refuse("FORM_UNSAFE_DOCUMENT", "The existing form carries malformed calculation metadata.")
             merged_fields.update(parsed.get("fields") or {})
+            if not explicit_tab_mode_requested and isinstance(parsed.get("tab_order_mode"), str) and parsed["tab_order_mode"] in TAB_ORDER_MODES:
+                preserved_tab_mode = parsed["tab_order_mode"]
         merged_fields.update(meta_fields)
-        if merged_fields or tab_mode != "explicit":
+        if merged_fields or preserved_tab_mode != "explicit":
             acro[Name("/LedgerCalc")] = String(serialize_ledger_calc_metadata({
-                "tab_order_mode": tab_mode,
+                "tab_order_mode": preserved_tab_mode,
                 "fields": merged_fields,
             }))
     return expected_page_tab_names
@@ -1119,6 +1144,15 @@ def _page_digest(page):
     return keys, boxes, tuple(sha256(data).digest() for data in _page_content(page))
 
 
+def _sig_flags_safe(acro) -> int | None:
+    if acro is None or Name("/SigFlags") not in acro:
+        return None
+    raw = acro.get(Name("/SigFlags"))
+    if type(raw) is not int or not 0 <= raw < (1 << 32):
+        _refuse("FORM_UNSAFE_DOCUMENT", "Signed or malformed signature flags are not supported.")
+    return raw
+
+
 def _capture(pdf, acro, existing: list[dict]) -> dict:
     return {
         "page_count": len(pdf.pages),
@@ -1128,7 +1162,7 @@ def _capture(pdf, acro, existing: list[dict]) -> dict:
         "has_struct_tree": Name("/StructTreeRoot") in pdf.Root,
         "has_outlines": Name("/Outlines") in pdf.Root,
         "tops": [str(field.get(Name("/T"))) for field in acro.Fields] if acro is not None else [],
-        "sig_flags": int(acro.get(Name("/SigFlags"))) if acro is not None and Name("/SigFlags") in acro else None,
+        "sig_flags": _sig_flags_safe(acro),
         "state": {item["name"]: (_field_shape(item), item["value"], _appearance_digest(item))
                   for item in existing},
     }
@@ -1214,6 +1248,11 @@ def _verify(source: bytes, changed: bytes, changed_digest: str, rows: list[dict]
                 exp_val = row.get("initial_value", "")
                 if item["value"] != exp_val:
                     _refuse("FORM_RENDER_MISMATCH", "A saved radio value disagrees.")
+                if row.get("default_value") is not None:
+                    dv_actual = item["field"].get(Name("/DV"))
+                    exp_dv = Name("/" + str(row["default_value"])) if row["default_value"] else Name("/Off")
+                    if dv_actual != exp_dv:
+                        _refuse("FORM_RENDER_MISMATCH", "A saved radio default value (/DV) disagrees.")
             else:
                 wspecs = row["widget_specs"]
                 actual_ws = item.get("widgets") or [{"page_index": item["page_index"], "rect": item["rect"]}]
@@ -1227,6 +1266,10 @@ def _verify(source: bytes, changed: bytes, changed_digest: str, rows: list[dict]
                 if row["kind"] == "checkbox":
                     if type(item["value"]) is not bool or item["value"] is not bool(row.get("initial_value", False)):
                         _refuse("FORM_RENDER_MISMATCH", "A saved checkbox state disagrees.")
+                    if row.get("default_value") is not None:
+                        exp_dv = Name("/Yes") if row["default_value"] else Name("/Off")
+                        if item["field"].get(Name("/DV")) != exp_dv:
+                            _refuse("FORM_RENDER_MISMATCH", "A saved checkbox default value (/DV) disagrees.")
                 elif row["kind"] in ("dropdown", "choice"):
                     exp_v = row.get("initial_value", "")
                     if item["value"] != exp_v:
@@ -1235,14 +1278,21 @@ def _verify(source: bytes, changed: bytes, changed_digest: str, rows: list[dict]
                         exp_idx = next(i for i, o in enumerate(row["options"]) if o["value"] == exp_v)
                         if list(item["field"].get(Name("/I"), [])) != [exp_idx]:
                             _refuse("FORM_RENDER_MISMATCH", "A saved dropdown selection index disagrees.")
+                    else:
+                        if list(item["field"].get(Name("/I"), [])) != []:
+                            _refuse("FORM_RENDER_MISMATCH", "A blank dropdown unexpectedly carries a selection index.")
+                    if row.get("default_value") is not None and str(item["field"].get(Name("/DV"), "")) != str(row["default_value"]):
+                        _refuse("FORM_RENDER_MISMATCH", "A saved dropdown default value (/DV) disagrees.")
                 elif row["kind"] == "signature":
-                    sig_flags_after = int(reopened.Root.AcroForm.get(Name("/SigFlags"))) if Name("/SigFlags") in reopened.Root.AcroForm else None
+                    sig_flags_after = _sig_flags_safe(reopened.Root.AcroForm)
                     if Name("/V") in item["field"] or sig_flags_after != before["sig_flags"]:
                         _refuse("FORM_RENDER_MISMATCH", "A blank signature field unexpectedly claims a signature.")
                 else:
                     exp_v = row.get("initial_value", "")
                     if item["value"] != exp_v:
                         _refuse("FORM_RENDER_MISMATCH", "A saved text/date field value disagrees.")
+                    if row.get("default_value") is not None and str(item["field"].get(Name("/DV"), "")) != str(row["default_value"]):
+                        _refuse("FORM_RENDER_MISMATCH", "A saved text/date default value (/DV) disagrees.")
 
         if len(reopened.pages) != before["page_count"] or \
                 [_page_digest(page) for page in reopened.pages] != before["pages"] or \
@@ -1266,10 +1316,15 @@ def _verify(source: bytes, changed: bytes, changed_digest: str, rows: list[dict]
             if len(annots) != before["annots"][index] + expected_new:
                 _refuse("FORM_RENDER_MISMATCH", "The saved page annotations disagree with the plan.")
             new_slice = annots[before["annots"][index]:]
-            actual_names = [
-                str(a.get(Name("/T")) if Name("/T") in a else a.get(Name("/Parent")).get(Name("/T")))
-                for a in new_slice
-            ]
+            actual_names = []
+            for a in new_slice:
+                if Name("/T") in a:
+                    actual_names.append(str(a.get(Name("/T"))))
+                else:
+                    parent = a.get(Name("/Parent"))
+                    if not isinstance(parent, Dictionary) or Name("/T") not in parent:
+                        _refuse("FORM_RENDER_MISMATCH", "A saved widget annotation is missing its field name.")
+                    actual_names.append(str(parent.get(Name("/T"))))
             if actual_names != expected_page_tab_names.get(index, []):
                 _refuse("FORM_RENDER_MISMATCH", "The saved page widget tab order disagrees with the plan.")
 
@@ -1365,7 +1420,9 @@ def _author(command: dict, *, apply: bool) -> dict:
         existing = _existing(pdf, digest, acro)
         before = _capture(pdf, acro, existing)
         rows = _rows(pdf, plan, existing)
-        expected_page_tab_names = _build(pdf, acro, rows, tab_mode=tab_mode)
+        expected_page_tab_names = _build(
+            pdf, acro, rows, tab_mode=tab_mode, explicit_tab_mode_requested=("tab_order_mode" in command)
+        )
         saved = BytesIO()
         pdf.save(saved, min_version="1.4", deterministic_id=True)
         if saved.tell() > MAX_SOURCE_BYTES:
@@ -1382,6 +1439,7 @@ def _author(command: dict, *, apply: bool) -> dict:
         "preview_id": token,
         "preview_page_number": preview_page,
         "fields": [_public_plan_field(row) for row in plan],
+        **({"tab_order_mode": tab_mode} if ("tab_order_mode" in command or tab_mode != "explicit") else {}),
     }
     if not apply:
         result["page_png"] = png
