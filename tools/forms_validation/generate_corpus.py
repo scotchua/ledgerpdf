@@ -143,7 +143,8 @@ def generate_corpus(out_root: Path) -> dict:
         ],
         "tab_order_mode": "explicit",
         "fill_values": {"memo": "Rotated OK", "status": "MFJ", "ok_flag": True},
-        "expected": {"memo": "Rotated OK", "status": "MFJ", "ok_flag": True},
+        "expected": {"memo": "Rotated OK", "status": "MFJ", "ok_flag": True,
+                     "page_geometry": [{"rotate": 90, "display_size": [792, 612]}]},
     })
 
     # 2. Multi-page tax schedule with complex calculation DAG, negative currency, zero vs missing, override & reset

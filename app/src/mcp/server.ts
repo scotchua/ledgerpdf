@@ -61,10 +61,10 @@ import { imageRefuseScaleField, imageResizeApplySchema, imageResizeForbiddenSche
   imageResizeScaleSchema, imageResizeScope, imageScaleForbiddenSchema, publicImageResize } from './image-resize'
 import { formApplySchema, formBatchApplySchema, formBatchChangesSchema,
   formBatchMatchesRequest, formBatchPreviewSchema, formFieldIdSchema, formFieldsSchema,
-  formOverridesSchema, formPageNumberSchema, formPreviewSchema, formResetOverridesSchema,
-  formShaSchema, formValueSchema, publicFormApply, publicFormBatchApply,
-  publicFormBatchPreview, publicFormCalcPreview, publicFormFields, publicFormPreview,
-  safeFormError, verifyOverrideReplies } from './form-copy'
+  formFillMatchesMeta, formOverridesSchema, formPageNumberSchema, formPreviewSchema,
+  formResetOverridesSchema, formShaSchema, formValueSchema, parseFormCalcReply,
+  publicFormApply, publicFormBatchApply, publicFormBatchPreview, publicFormCalcPreview,
+  publicFormFields, publicFormPreview, safeFormError, verifyOverrideReplies } from './form-copy'
 import type { FormCopyField } from '../shared/form-copy'
 import { formAuthorFieldsSchema, formAuthorPageSchema, formAuthorShaSchema,
   formAuthorTabOrderModeSchema, formAuthorToEngineFields, parseFormAuthorApply,
@@ -1527,13 +1527,17 @@ registerTool(
       assertFormSourceSize(info.size)
       const expected = sourceSha256.toLowerCase()
       if (sha256FileSync(source) !== expected) return fail('FORM_SOURCE_CHANGED')
+      const meta = await collectIndependentFormMeta(source, expected, [{ pageNumber, fieldId }], [])
       const res = await runEngine({ cmd: 'form_fill_preview', path: source,
         page_index: pageNumber - 1, source_sha256: expected, field_id: fieldId,
         value, include_images: false })
       if (!res.ok) return fail(safeFormError(res.error))
       const parsed = formPreviewSchema.parse(res.result)
+      await meta.ensureRowPages(parsed.recalculated)
       if (parsed.source_sha256 !== expected || parsed.page_index !== pageNumber - 1 ||
           parsed.field_id !== fieldId || parsed.after !== value ||
+          parsed.page_count !== meta.pageCount() ||
+          !formFillMatchesMeta(parsed, meta.metaById.get(fieldId), meta.metaByName, meta.pagesByName) ||
           resolveEditCopyPdf(requested, 'previewing a PDF form fill') !== source ||
           !sameEditCopyFile(source, info.dev, info.ino) || sha256FileSync(source) !== expected) {
         return fail('FORM_SOURCE_CHANGED')
@@ -1570,6 +1574,7 @@ registerTool(
       assertFormSourceSize(info.size)
       const expected = sourceSha256.toLowerCase()
       if (sha256FileSync(source) !== expected) return fail('FORM_SOURCE_CHANGED')
+      const meta = await collectIndependentFormMeta(source, expected, [{ pageNumber, fieldId }], [])
       await assertNoActiveLiveEndpoint()
       const stage = createEditCopyStage(destination)
       let publicResult: unknown
@@ -1580,9 +1585,12 @@ registerTool(
           include_images: false })
         if (!res.ok) throw new Error(safeFormError(res.error))
         const prepared = formApplySchema.parse(res.result)
+        await meta.ensureRowPages(prepared.recalculated)
         if (prepared.output_path !== stage.file || prepared.source_sha256 !== expected ||
             prepared.page_index !== pageNumber - 1 || prepared.field_id !== fieldId ||
-            prepared.after !== value || prepared.preview_id !== previewId) {
+            prepared.after !== value || prepared.preview_id !== previewId ||
+            prepared.page_count !== meta.pageCount() ||
+            !formFillMatchesMeta(prepared, meta.metaById.get(fieldId), meta.metaByName, meta.pagesByName)) {
           throw new Error('FORM_SOURCE_CHANGED')
         }
         publicResult = publicFormApply({ ...prepared, output_path: destination })
@@ -2819,17 +2827,30 @@ registerTool(
   }
 )
 
+interface IndependentFormMeta {
+  /** Listed metadata for each requested change, bound to the requested page. */
+  metaById: Map<string, FormCopyField>
+  metaByName: Map<string, FormCopyField>
+  /** Zero-based pages on which each named field was independently listed. */
+  pagesByName: Map<string, Set<number>>
+  pageCount: () => number | undefined
+  /** Lists every page that a returned recalculated row claims, before verification. */
+  ensureRowPages: (rows: readonly { page_index: number }[] | undefined) => Promise<void>
+}
+
 async function collectIndependentFormMeta(
   source: string,
   expectedSha: string,
-  pageNumbers: readonly number[],
+  changes: readonly { pageNumber: number; fieldId: string }[],
   overrideOrResetNames: readonly string[],
   overrides?: Readonly<Record<string, string>>
-): Promise<{ metaById: Map<string, FormCopyField>; metaByName: Map<string, FormCopyField> }> {
-  const metaById = new Map<string, FormCopyField>()
+): Promise<IndependentFormMeta> {
+  const metaByPageId = new Map<string, FormCopyField>()
   const metaByName = new Map<string, FormCopyField>()
+  const pagesByName = new Map<string, Set<number>>()
   const visitedPages = new Set<number>()
   let pageCount: number | undefined
+  const pageKey = (pageNum: number, id: string): string => `${pageNum}\0${id}`
 
   const inspectPage = async (pageNum: number): Promise<void> => {
     if (visitedPages.has(pageNum)) return
@@ -2837,15 +2858,39 @@ async function collectIndependentFormMeta(
     const raw = await runEngine({ cmd: 'form_fields', path: source, page_index: pageNum - 1, include_page_image: false })
     if (!raw.ok) throw new Error(safeFormError(raw.error))
     const listed = formFieldsSchema.parse(raw.result)
-    if (listed.source_sha256 !== expectedSha) throw new Error('FORM_SOURCE_CHANGED')
+    if (listed.source_sha256 !== expectedSha || listed.page_index !== pageNum - 1 ||
+        (pageCount !== undefined && listed.page_count !== pageCount)) {
+      throw new Error('FORM_SOURCE_CHANGED')
+    }
     pageCount = listed.page_count
     for (const f of listed.fields) {
-      metaById.set(f.id, f)
-      if (f.name) metaByName.set(f.name, f)
+      metaByPageId.set(pageKey(pageNum, f.id), f)
+      if (!f.name) continue
+      const prior = metaByName.get(f.name)
+      if (prior && prior.id !== f.id) throw new Error('FORM_SOURCE_CHANGED')
+      if (!prior) metaByName.set(f.name, f)
+      let pages = pagesByName.get(f.name)
+      if (!pages) {
+        pages = new Set<number>()
+        pagesByName.set(f.name, pages)
+      }
+      pages.add(pageNum - 1)
     }
   }
 
-  const initialPages = [...new Set(pageNumbers)]
+  const ensureRowPages = async (rows: readonly { page_index: number }[] | undefined): Promise<void> => {
+    const wanted = [...new Set((rows ?? []).map(row => row.page_index))].sort((a, b) => a - b)
+    if (wanted.length === 0) return
+    if (pageCount === undefined) await inspectPage(1)
+    for (const index of wanted) {
+      if (pageCount === undefined || !Number.isInteger(index) || index < 0 || index >= pageCount) {
+        throw new Error('FORM_SOURCE_CHANGED')
+      }
+      await inspectPage(index + 1)
+    }
+  }
+
+  const initialPages = [...new Set(changes.map(change => change.pageNumber))]
   if (initialPages.length === 0 && overrideOrResetNames.length > 0) initialPages.push(1)
   for (const p of initialPages) {
     await inspectPage(p)
@@ -2864,7 +2909,16 @@ async function collectIndependentFormMeta(
       throw new Error('FORM_CALC_INVALID_SPEC')
     }
   }
-  return { metaById, metaByName }
+  const metaById = new Map<string, FormCopyField>()
+  for (const change of changes) {
+    const f = metaByPageId.get(pageKey(change.pageNumber, change.fieldId))
+    if (!f) continue
+    if (f.read_only === true || f.calculation !== undefined || f.kind === 'signature') {
+      throw new Error('FORM_PROTECTED_FIELD')
+    }
+    if (!metaById.has(change.fieldId)) metaById.set(change.fieldId, f)
+  }
+  return { metaById, metaByName, pagesByName, pageCount: () => pageCount, ensureRowPages }
 }
 
 registerTool(
@@ -2895,7 +2949,7 @@ registerTool(
       const meta = await collectIndependentFormMeta(
         source,
         expected,
-        changeList.map(c => c.pageNumber),
+        changeList,
         [...Object.keys(overrides ?? {}), ...(resetOverrides ?? [])],
         overrides
       )
@@ -2910,10 +2964,14 @@ registerTool(
         ...(resetOverrides ? { reset_overrides: resetOverrides } : {})
       })
       if (!res.ok) return fail(safeFormError(res.error))
-      const out = publicFormCalcPreview(res.result)
-      const rawRecalc = (res.result as { recalculated?: Parameters<typeof verifyOverrideReplies>[0] }).recalculated
+      const parsedCalc = parseFormCalcReply(res.result)
+      await meta.ensureRowPages(parsedCalc.recalculated)
+      const out = publicFormCalcPreview(parsedCalc)
+      const listedPages = meta.pageCount()
       if (out.sourceSha256 !== expected ||
-          !verifyOverrideReplies(rawRecalc, overrides, resetOverrides, meta.metaByName) ||
+          (listedPages !== undefined && parsedCalc.page_count !== listedPages) ||
+          !verifyOverrideReplies(parsedCalc.recalculated, overrides, resetOverrides,
+            meta.metaByName, meta.pagesByName) ||
           resolveEditCopyPdf(requested, 'previewing PDF form calculations') !== source ||
           !sameEditCopyFile(source, info.dev, info.ino) || sha256FileSync(source) !== expected) {
         return fail('FORM_SOURCE_CHANGED')
@@ -2952,7 +3010,7 @@ registerTool(
       const meta = await collectIndependentFormMeta(
         source,
         expected,
-        changes.map(c => c.pageNumber),
+        changes,
         [...Object.keys(overrides ?? {}), ...(resetOverrides ?? [])],
         overrides
       )
@@ -2964,9 +3022,11 @@ registerTool(
         ...(resetOverrides ? { reset_overrides: resetOverrides } : {}) })
       if (!res.ok) return fail(safeFormError(res.error))
       const parsed = formBatchPreviewSchema.parse(res.result)
-      if (parsed.source_sha256 !== expected ||
+      await meta.ensureRowPages(parsed.recalculated)
+      if (parsed.source_sha256 !== expected || parsed.page_count !== meta.pageCount() ||
           !formBatchMatchesRequest(parsed, changes, {
-            overrides, resetOverrides, metaById: meta.metaById, metaByName: meta.metaByName
+            overrides, resetOverrides, metaById: meta.metaById, metaByName: meta.metaByName,
+            pagesByName: meta.pagesByName
           }) ||
           resolveEditCopyPdf(requested, 'previewing a PDF form fill') !== source ||
           !sameEditCopyFile(source, info.dev, info.ino) || sha256FileSync(source) !== expected) {
@@ -3011,7 +3071,7 @@ registerTool(
       const meta = await collectIndependentFormMeta(
         source,
         expected,
-        changes.map(c => c.pageNumber),
+        changes,
         [...Object.keys(overrides ?? {}), ...(resetOverrides ?? [])],
         overrides
       )
@@ -3027,10 +3087,12 @@ registerTool(
           ...(resetOverrides ? { reset_overrides: resetOverrides } : {}) })
         if (!res.ok) throw new Error(safeFormError(res.error))
         const prepared = formBatchApplySchema.parse(res.result)
+        await meta.ensureRowPages(prepared.recalculated)
         if (prepared.output_path !== stage.file || prepared.source_sha256 !== expected ||
-            prepared.preview_id !== previewId ||
+            prepared.preview_id !== previewId || prepared.page_count !== meta.pageCount() ||
             !formBatchMatchesRequest(prepared, changes, {
-              overrides, resetOverrides, metaById: meta.metaById, metaByName: meta.metaByName
+              overrides, resetOverrides, metaById: meta.metaById, metaByName: meta.metaByName,
+              pagesByName: meta.pagesByName
             })) {
           throw new Error('FORM_SOURCE_CHANGED')
         }

@@ -114,46 +114,92 @@ function sameFormatSpec(left: unknown, right: unknown): boolean {
   return aKeys.length === bKeys.length && aKeys.every((key, index) => key === bKeys[index] && a[key] === b[key])
 }
 
+type FormRecalculatedRow = z.infer<typeof formRecalculatedFieldSchema>
+
 /**
- * Verify that every requested override and reset was applied exactly. When an
- * independently listed `metaByName` map is supplied it is authoritative: unknown,
- * non-calculated, non-text or override-locked targets fail, and each reply row must
- * echo the listed field id and original stored value.
+ * Verify every returned recalculated row, not only requested override/reset targets.
+ * Rows must have unique names and field ids. A requested override must be flagged and
+ * echo the requested value; a reset must be unflagged and show its calculated value.
+ * Any other row may be flagged only to preserve an already saved, unlocked override
+ * (echoing the stored value); otherwise it must show its calculated value, and a saved
+ * override may not be silently dropped. When an independently listed `metaByName` map is
+ * supplied it is authoritative: every row must name a listed calculated text field and
+ * echo its field id and stored value. When `pagesByName` is supplied, each row's page must
+ * be one of the pages where that field was independently listed.
  */
 export function verifyOverrideReplies(
-  recalculated: readonly z.infer<typeof formRecalculatedFieldSchema>[] | undefined,
+  recalculated: readonly FormRecalculatedRow[] | undefined,
   overrides: Readonly<Record<string, string>> | undefined,
   resetOverrides: readonly string[] | undefined,
-  metaByName?: ReadonlyMap<string, FormCopyField>
+  metaByName?: ReadonlyMap<string, FormCopyField>,
+  pagesByName?: ReadonlyMap<string, ReadonlySet<number>>
 ): boolean {
-  if (!overrides && !resetOverrides) return true
-  const byName = new Map<string, z.infer<typeof formRecalculatedFieldSchema>>()
-  for (const row of recalculated ?? []) {
-    if (byName.has(row.name)) return false
-    byName.set(row.name, row)
-  }
+  const requested = overrides ?? {}
+  const isRequested = (name: string): boolean => Object.prototype.hasOwnProperty.call(requested, name)
   const resetSet = new Set(resetOverrides ?? [])
-  const listedTarget = (name: string, row: z.infer<typeof formRecalculatedFieldSchema>, isOverride: boolean): boolean => {
-    if (!metaByName) return true
-    const meta = metaByName.get(name)
-    if (!meta || (meta.name !== undefined && meta.name !== name)) return false
-    if (meta.kind !== 'text' || !meta.calculation) return false
-    if (isOverride && meta.allow_override === false) return false
-    return row.field_id === meta.id && row.before === meta.value
+  const byName = new Map<string, FormRecalculatedRow>()
+  const ids = new Set<string>()
+  for (const row of recalculated ?? []) {
+    if (byName.has(row.name) || ids.has(row.field_id)) return false
+    byName.set(row.name, row)
+    ids.add(row.field_id)
   }
-  for (const [name, requested] of Object.entries(overrides ?? {})) {
-    if (resetSet.has(name)) return false
-    const row = byName.get(name)
-    if (!row || row.overridden !== true || !listedTarget(name, row, true)) return false
-    const format = metaByName?.get(name)?.format
-    if (!valuesMatchFormRequest('text', requested, row.after, { format })) return false
+  for (const name of Object.keys(requested)) {
+    if (resetSet.has(name) || !byName.has(name)) return false
   }
   for (const name of resetSet) {
-    const row = byName.get(name)
-    if (!row || row.overridden !== false || !listedTarget(name, row, false)) return false
-    if (row.after !== row.calculated_value) return false
+    if (!byName.has(name)) return false
+  }
+  for (const row of byName.values()) {
+    const meta = metaByName?.get(row.name)
+    const stored = typeof meta?.value === 'string' ? meta.value : undefined
+    if (metaByName) {
+      if (!meta || stored === undefined || (meta.name !== undefined && meta.name !== row.name)) return false
+      if (meta.kind !== 'text' || !meta.calculation) return false
+      if (row.field_id !== meta.id || row.before !== stored) return false
+      if (pagesByName && !pagesByName.get(row.name)?.has(row.page_index)) return false
+    }
+    const format = meta?.format
+    if (isRequested(row.name)) {
+      if (row.overridden !== true || meta?.allow_override === false) return false
+      if (!valuesMatchFormRequest('text', requested[row.name], row.after, { format })) return false
+    } else if (resetSet.has(row.name)) {
+      if (row.overridden !== false || row.after !== row.calculated_value) return false
+    } else if (row.overridden) {
+      // Only an already saved, unlocked override may stay flagged without a request.
+      if (!meta || stored === undefined || meta.overridden !== true || meta.allow_override === false) return false
+      if (!valuesMatchFormRequest('text', stored, row.after, { format })) return false
+    } else {
+      if (row.after !== row.calculated_value) return false
+      if (meta?.overridden === true && stored !== undefined && stored.trim() !== '') return false
+    }
   }
   return true
+}
+
+/** A direct value change may never target a read-only, calculated or signature field. */
+function isProtectedTarget(meta: FormCopyField): boolean {
+  return meta.read_only === true || meta.calculation !== undefined || meta.kind === 'signature'
+}
+
+/**
+ * Single-field fill guard against independently listed metadata for the requested
+ * page and field id. Also verifies every returned recalculated row.
+ */
+export function formFillMatchesMeta(
+  result: z.infer<typeof formPreviewSchema>,
+  meta: FormCopyField | undefined,
+  metaByName?: ReadonlyMap<string, FormCopyField>,
+  pagesByName?: ReadonlyMap<string, ReadonlySet<number>>
+): boolean {
+  if (!meta || meta.id !== result.field_id || isProtectedTarget(meta)) return false
+  if (result.before !== meta.value) return false
+  return verifyOverrideReplies(result.recalculated, undefined, undefined, metaByName, pagesByName)
+}
+
+/** Parse a raw engine calculation preview reply. */
+export function parseFormCalcReply(value: unknown): z.infer<typeof formCalcPreviewSchema> {
+  return formCalcPreviewSchema.parse(value)
 }
 
 export function formBatchMatchesRequest(
@@ -164,6 +210,7 @@ export function formBatchMatchesRequest(
     resetOverrides?: readonly string[]
     metaById?: ReadonlyMap<string, FormCopyField>
     metaByName?: ReadonlyMap<string, FormCopyField>
+    pagesByName?: ReadonlyMap<string, ReadonlySet<number>>
   }
 ): boolean {
   const hasOverrideOps = Boolean(
@@ -180,7 +227,8 @@ export function formBatchMatchesRequest(
     if (options?.metaById && !meta) return false
     // The reply's own format/date_format claims are never authoritative.
     if (!meta) return valuesMatchFormRequest(change.kind, req.value, change.after)
-    if (meta.id !== req.fieldId || change.kind !== meta.kind || change.label !== meta.label) return false
+    if (meta.id !== req.fieldId || isProtectedTarget(meta)) return false
+    if (change.kind !== meta.kind || change.label !== meta.label) return false
     if (change.rect.some((v, idx) => Math.abs(v - meta.rect[idx]) > 1e-6)) return false
     if (change.before !== meta.value) return false
     if (!sameFormatSpec(change.format, meta.format) || change.date_format !== meta.date_format) return false
@@ -191,7 +239,8 @@ export function formBatchMatchesRequest(
     })
   })
   if (!changesOk) return false
-  return verifyOverrideReplies(result.recalculated, options?.overrides, options?.resetOverrides, options?.metaByName)
+  return verifyOverrideReplies(result.recalculated, options?.overrides, options?.resetOverrides,
+    options?.metaByName, options?.pagesByName)
 }
 
 export function publicFormBatchPreview(value: unknown): unknown {

@@ -107,7 +107,10 @@ def _pdfkit_verify(
     expected_values: dict,
     option_labels: dict[str, dict[str, str]],
     field_kinds: dict[str, str] | None = None,
+    checkbox_on_states: dict[str, str] | None = None,
 ) -> dict:
+    """PDFKit widget readback. Checkbox on-states come from the saved /AP /N names (never a
+    hardcoded "Yes"); radio selections are matched by export value only, never by description."""
     try:
         from Foundation import NSURL  # type: ignore
         import Quartz  # type: ignore
@@ -139,15 +142,21 @@ def _pdfkit_verify(
     if annot_count == 0 and expected_values:
         raise OracleFailure("pdfkit_no_annots", "PDFKit saw zero annotations")
     kinds = field_kinds or {}
+    on_states = checkbox_on_states or {}
     for fname, exp in expected_values.items():
         if fname not in widgets_by_name:
             raise OracleFailure("pdfkit_missing_field", f"PDFKit missing field {fname}")
         ws = widgets_by_name[fname]
         fkind = kinds.get(fname) or (ws[0]["wtype"] if ws else "")
         if isinstance(exp, bool):
-            want_on = 1 if exp else 0
-            want_strs = ("Yes", "/Yes") if exp else ("Off", "/Off", "")
-            if not all(w["btn_state"] == want_on and w["val"] in want_strs for w in ws):
+            if exp:
+                on = on_states.get(fname)
+                if not on:
+                    raise OracleFailure("pdfkit_checkbox_on_state_unknown",
+                                        f"{fname}: no saved on-state name was supplied for this checkbox")
+                if not all(w["btn_state"] == 1 and w["btn_str"] == on and w["val"] in (on, "/" + on) for w in ws):
+                    raise OracleFailure("pdfkit_checkbox_mismatch", f"{fname}: PDFKit saw {ws}, expected on-state '{on}'")
+            elif not all(w["btn_state"] == 0 and w["val"] in ("Off", "/Off", "") for w in ws):
                 raise OracleFailure("pdfkit_checkbox_mismatch", f"{fname}: PDFKit saw {ws}, expected {exp}")
         elif fkind in ("/Ch", "choice", "dropdown"):
             exp_s = str(exp)
@@ -165,7 +174,7 @@ def _pdfkit_verify(
                 if any(w["btn_state"] == 1 for w in ws):
                     raise OracleFailure("pdfkit_radio_mismatch", f"{fname}: PDFKit saw selected kid {ws}, expected Off")
             else:
-                lbl = option_labels.get(fname, {}).get(exp_s, exp_s)
+                # Export value only: a description/label never satisfies a radio expectation.
                 on_kids = [w for w in ws if w["btn_state"] == 1]
                 off_kids = [w for w in ws if w["btn_state"] == 0]
                 if (
@@ -173,7 +182,7 @@ def _pdfkit_verify(
                     or len(off_kids) != len(ws) - 1
                     or on_kids[0]["btn_str"] != exp_s
                     or any(w["btn_str"] == exp_s for w in off_kids)
-                    or not all(w["val"].lstrip("/") in {exp_s, lbl} for w in ws)
+                    or not all(w["val"].lstrip("/") == exp_s for w in ws)
                 ):
                     raise OracleFailure("pdfkit_radio_mismatch", f"{fname}: PDFKit saw {ws}, expected exact option '{exp_s}'")
         else:
@@ -280,8 +289,87 @@ def _extract_ap_text(ap_stream) -> str:
     return "".join(parts)
 
 
+def _btn_widget_states(pf) -> list[tuple[object, str | None]]:
+    """Each widget of a button field with its single non-Off /AP /N state name (the export
+    value, without the slash), or None when that widget does not carry exactly one."""
+    widgets = list(pf.Kids) if pikepdf.Name("/Kids") in pf else [pf]
+    out: list[tuple[object, str | None]] = []
+    for w in widgets:
+        ap = w.get(pikepdf.Name("/AP"))
+        normal = ap.get(pikepdf.Name("/N")) if isinstance(ap, pikepdf.Dictionary) else None
+        ons = [str(k) for k in normal.keys() if str(k) != "/Off"] if isinstance(normal, pikepdf.Dictionary) else []
+        out.append((w, ons[0][1:] if len(ons) == 1 else None))
+    return out
+
+
+def _checkbox_on_state(pf) -> str | None:
+    """The one on-state name shared by every widget of a checkbox, read from the saved file."""
+    states = {on for _, on in _btn_widget_states(pf)}
+    if len(states) != 1 or None in states:
+        return None
+    return next(iter(states))
+
+
+def _inherited(page_obj, key: str):
+    node = page_obj
+    for _ in range(64):
+        if node is None:
+            return None
+        val = node.get(pikepdf.Name(key))
+        if val is not None:
+            return val
+        node = node.get(pikepdf.Name("/Parent"))
+    return None
+
+
+def _page_display_geometry(page_obj) -> tuple[tuple[float, float, float, float], int]:
+    """(CropBox in user space, clockwise /Rotate) as viewers display the page."""
+    media = _inherited(page_obj, "/MediaBox")
+    if media is None:
+        raise OracleFailure("page_geometry_mismatch", "page has no MediaBox")
+    crop = _inherited(page_obj, "/CropBox")
+    box = [float(v) for v in (crop if crop is not None else media)]
+    rotate = int(_inherited(page_obj, "/Rotate") or 0) % 360
+    if rotate not in (0, 90, 180, 270):
+        raise OracleFailure("page_geometry_mismatch", f"unsupported /Rotate {rotate}")
+    return (min(box[0], box[2]), min(box[1], box[3]), max(box[0], box[2]), max(box[1], box[3])), rotate
+
+
+def _display_size(geom: tuple[tuple[float, float, float, float], int]) -> tuple[float, float]:
+    (cx0, cy0, cx1, cy1), rotate = geom
+    w, h = cx1 - cx0, cy1 - cy0
+    return (h, w) if rotate in (90, 270) else (w, h)
+
+
+def _display_rect(geom: tuple[tuple[float, float, float, float], int], rect: list[float]) -> list[float]:
+    """Normalized top-left [left, top, width, height] of a user-space /Rect on the displayed page.
+    Independent restatement of PDF display rules: CropBox origin, /Rotate clockwise."""
+    (cx0, cy0, cx1, cy1), rotate = geom
+    dw, dh = _display_size(geom)
+    pts = []
+    for ux in (rect[0], rect[2]):
+        for uy in (rect[1], rect[3]):
+            if rotate == 0:
+                dx, dy = ux - cx0, cy1 - uy
+            elif rotate == 90:
+                dx, dy = uy - cy0, ux - cx0
+            elif rotate == 180:
+                dx, dy = cx1 - ux, uy - cy0
+            else:
+                dx, dy = cy1 - uy, cx1 - ux
+            pts.append((dx / dw, dy / dh))
+    left, top = min(p[0] for p in pts), min(p[1] for p in pts)
+    return [left, top, max(p[0] for p in pts) - left, max(p[1] for p in pts) - top]
+
+
 def verify_pdf_contract(pdf_path: Path, *, source_path: Path | None = None, expected: dict | None = None) -> dict:
-    """Run independent multi-reader contract checks on one PDF. Raises OracleFailure on any defect."""
+    """Run independent multi-reader contract checks on one PDF. Raises OracleFailure on any defect.
+
+    Optional geometry expectations:
+    - ``page_geometry``: one ``{"rotate": int, "display_size": [w, h]}`` per page.
+    - ``widget_display_rects``: ``{name: [[left, top, width, height], ...]}`` in widget order, or for a
+      radio group ``{name: {export_value: [left, top, width, height]}}``; normalized on the displayed page.
+    """
     expected = expected or {}
     reader = pypdf.PdfReader(str(pdf_path))
     if reader.is_encrypted:
@@ -292,13 +380,30 @@ def verify_pdf_contract(pdf_path: Path, *, source_path: Path | None = None, expe
     option_labels: dict[str, dict[str, str]] = {}
     field_kinds: dict[str, str] = {}
 
+    # 0. Checkbox on-state names come from each saved checkbox's own /AP /N, never a hardcoded "Yes"
+    checkbox_on_states: dict[str, str] = {}
+    bool_names = [n for n, v in values_spec.items() if isinstance(v, bool)]
+    if bool_names:
+        with pikepdf.open(pdf_path) as pre:
+            pre_acro = pre.Root.get(pikepdf.Name("/AcroForm"))
+            pre_fields = pre_acro.get(pikepdf.Name("/Fields"), []) if pre_acro is not None else []
+            pre_by_name = {str(f.get(pikepdf.Name("/T"))): f for f in pre_fields if pikepdf.Name("/T") in f}
+            for n in bool_names:
+                on = _checkbox_on_state(pre_by_name[n]) if n in pre_by_name else None
+                if on:
+                    checkbox_on_states[n] = on
+
     # 1. Verify expected field values independently via pypdf first
     for name, exp_val in values_spec.items():
         if name not in fields:
             raise OracleFailure("pypdf_missing_field", f"pypdf missing field {name}")
         py_v = fields[name].get("/V")
         if isinstance(exp_val, bool):
-            want_py = "/Yes" if exp_val else "/Off"
+            on = checkbox_on_states.get(name)
+            if exp_val and not on:
+                raise OracleFailure("checkbox_on_state_ambiguous",
+                                    f"{name}: expected exactly one shared non-Off /AP /N state")
+            want_py = f"/{on}" if exp_val else "/Off"
             if str(py_v) != want_py:
                 raise OracleFailure("pypdf_checkbox_mismatch", f"{name}: pypdf got {py_v}, expected {want_py}")
         elif str(fields[name].get("/FT", "")) == "/Btn":
@@ -348,15 +453,33 @@ def verify_pdf_contract(pdf_path: Path, *, source_path: Path | None = None, expe
             pf = pike_by_name[name]
             ft = pf.get(pikepdf.Name("/FT"))
             if isinstance(exp_val, bool):
-                want = pikepdf.Name("/Yes") if exp_val else pikepdf.Name("/Off")
+                on = checkbox_on_states.get(name)
+                want = pikepdf.Name("/" + on) if exp_val and on else pikepdf.Name("/Off")
                 if pf.get(pikepdf.Name("/V")) != want:
                     raise OracleFailure("checkbox_value_mismatch", f"{name}: expected {want}, got {pf.get(pikepdf.Name('/V'))}")
+                for w_idx, (w, _) in enumerate(_btn_widget_states(pf)):
+                    if w.get(pikepdf.Name("/AS")) != want:
+                        raise OracleFailure("checkbox_appearance_state_mismatch",
+                                            f"{name}[{w_idx}]: /AS {w.get(pikepdf.Name('/AS'))}, expected {want}")
             elif ft == pikepdf.Name("/Btn"):
                 want = pikepdf.Name("/" + exp_val) if exp_val else pikepdf.Name("/Off")
                 if pf.get(pikepdf.Name("/V")) != want:
                     raise OracleFailure("radio_value_mismatch", f"{name}: expected {want}, got {pf.get(pikepdf.Name('/V'))}")
+                # The specific option is identified by its export value (on-state name), never its description.
+                states = _btn_widget_states(pf)
+                if any(on is None for _, on in states):
+                    raise OracleFailure("radio_option_mismatch", f"{name}: every option needs exactly one export on-state")
+                matching = [w for w, on in states if on == exp_val]
+                if exp_val and len(matching) != 1:
+                    raise OracleFailure("radio_option_mismatch",
+                                        f"{name}: export value '{exp_val}' matches {len(matching)} options")
+                for w, on in states:
+                    want_as = pikepdf.Name("/" + on) if exp_val and on == exp_val else pikepdf.Name("/Off")
+                    if w.get(pikepdf.Name("/AS")) != want_as:
+                        raise OracleFailure("radio_option_mismatch",
+                                            f"{name}: option '{on}' /AS {w.get(pikepdf.Name('/AS'))}, expected {want_as}")
                 field_kinds[name] = "radio"
-                option_labels[name] = {str(k.get(pikepdf.Name("/TU"), "")): str(k.get(pikepdf.Name("/TU"), "")) for k in pf.get(pikepdf.Name("/Kids"), [])}
+                option_labels[name] = {str(on): str(w.get(pikepdf.Name("/TU"), "")) for w, on in states}
             elif ft == pikepdf.Name("/Ch"):
                 actual_v = str(pf.get(pikepdf.Name("/V"), ""))
                 if actual_v != exp_val:
@@ -392,9 +515,62 @@ def verify_pdf_contract(pdf_path: Path, *, source_path: Path | None = None, expe
                 if any(abs(a - b) > 1.0 for a, b in zip(actual_r, er)):
                     raise OracleFailure("widget_rect_mismatch", f"{name}[{w_idx}]: expected {er}, got {actual_r}")
 
+        # Displayed page geometry: raw /Rect values survive a later /Rotate or CropBox change, so the
+        # rotation and display size are checked directly.
+        exp_geom = expected.get("page_geometry")
+        if exp_geom is not None:
+            if len(exp_geom) != len(pike.pages):
+                raise OracleFailure("page_geometry_mismatch", f"expected {len(exp_geom)} pages, got {len(pike.pages)}")
+            for p_idx, (page, eg) in enumerate(zip(pike.pages, exp_geom)):
+                geom = _page_display_geometry(page.obj)
+                disp = _display_size(geom)
+                if geom[1] != int(eg["rotate"]) % 360 or any(abs(a - float(b)) > 0.5 for a, b in zip(disp, eg["display_size"])):
+                    raise OracleFailure("page_geometry_mismatch",
+                                        f"page {p_idx + 1}: expected rotate {eg['rotate']} display {eg['display_size']}, "
+                                        f"got rotate {geom[1]} display {[round(v, 2) for v in disp]}")
+
+        # Widget positions as displayed (normalized, top-left), keyed by export value for radio options.
+        exp_display = expected.get("widget_display_rects", {})
+        if exp_display:
+            tol = float(expected.get("display_rect_tolerance", 0.003))
+            annot_page: dict[tuple[int, int], int] = {}
+            for p_idx, page in enumerate(pike.pages):
+                for a in page.obj.get(pikepdf.Name("/Annots"), []):
+                    key = tuple(a.objgen)
+                    if key[0] > 0:
+                        annot_page[key] = p_idx
+            for name, exp_pos in exp_display.items():
+                pf = pike_by_name.get(name)
+                if pf is None:
+                    raise OracleFailure("missing_field", f"Missing field {name} for display position check")
+                if isinstance(exp_pos, dict):
+                    by_export: dict[str, object] = {}
+                    for w, on in _btn_widget_states(pf):
+                        if on is None or on in by_export:
+                            raise OracleFailure("widget_display_rect_mismatch", f"{name}: options need unique export on-states")
+                        by_export[on] = w
+                    if set(by_export) != set(exp_pos):
+                        raise OracleFailure("widget_display_rect_mismatch",
+                                            f"{name}: expected options {sorted(exp_pos)}, got {sorted(by_export)}")
+                    pairs = [(f"{name}[{k}]", by_export[k], exp_pos[k]) for k in sorted(exp_pos)]
+                else:
+                    widgets = list(pf.Kids) if pikepdf.Name("/Kids") in pf else [pf]
+                    if len(widgets) != len(exp_pos):
+                        raise OracleFailure("widget_count_mismatch", f"{name}: expected {len(exp_pos)} widgets, got {len(widgets)}")
+                    pairs = [(f"{name}[{i}]", w, er) for i, (w, er) in enumerate(zip(widgets, exp_pos))]
+                for label, w, er in pairs:
+                    key = tuple(w.objgen)
+                    if key not in annot_page:
+                        raise OracleFailure("widget_display_rect_mismatch", f"{label}: widget is not on any page")
+                    geom = _page_display_geometry(pike.pages[annot_page[key]].obj)
+                    got = _display_rect(geom, [float(v) for v in w.Rect])
+                    if any(abs(a - float(b)) > tol for a, b in zip(got, er)):
+                        raise OracleFailure("widget_display_rect_mismatch",
+                                            f"{label}: expected {list(er)}, got {[round(v, 4) for v in got]}")
+
     pdfium_res = _pdfium_verify(pdf_path, source_path, expected)
     poppler_res = _poppler_verify(pdf_path)
-    pdfkit_res = _pdfkit_verify(pdf_path, values_spec, option_labels, field_kinds)
+    pdfkit_res = _pdfkit_verify(pdf_path, values_spec, option_labels, field_kinds, checkbox_on_states)
     acrobat_res = _check_adobe_acrobat_status()
 
     return {

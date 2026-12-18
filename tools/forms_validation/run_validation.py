@@ -149,7 +149,8 @@ def run_validation(artifact_dir: Path, manifest_override: Path | None = None) ->
                     k: v for k, v in case["expected"].items()
                     if k not in ("tab_order_names_p1", "unsigned_signatures",
                                  "preserve_struct_tree", "preserve_bookmarks",
-                                 "preserve_non_widget_annots")
+                                 "preserve_non_widget_annots", "page_geometry",
+                                 "widget_display_rects")
                 },
             }
             oracle_res = verify_pdf_contract(out_filled, source_path=fill_target, expected=exp_contract)

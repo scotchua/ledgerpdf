@@ -342,7 +342,8 @@ print(json.dumps(out))
     entryPoints: [fileURLToPath(new URL('../src/mcp/form-copy.ts', import.meta.url))],
     bundle: true, platform: 'node', format: 'cjs', outfile: mcpCopyBundle, logLevel: 'silent'
   })
-  const { formBatchMatchesRequest, verifyOverrideReplies, formBatchPreviewSchema, formBatchApplySchema } = require(mcpCopyBundle)
+  const { formBatchMatchesRequest, verifyOverrideReplies, formBatchPreviewSchema, formBatchApplySchema,
+    formFillMatchesMeta, formPreviewSchema } = require(mcpCopyBundle)
 
   const codeRect = [0.1, 0.1, 0.2, 0.04]
   const amtRect = [0.1, 0.2, 0.2, 0.04]
@@ -471,7 +472,115 @@ print(json.dumps(out))
   assert.equal(formBatchMatchesRequest(reply([], { recalculated: [rstRow({ after: '$5.00' })] }), [], { ...guard, resetOverrides: ['total'] }), false,
     'wrong reset result in batch refused')
 
-  console.log('PASS verify-forms-contracts: BigInt/calendar valuesMatchFormRequest, percent live Python parity, calcPreview/override guards, AF-agent-4 substitutions, AF-agent-1/8 MCP batch guards & error mappings OK')
+  // FM3-1: every returned recalculated row is validated, even with no override or reset request
+  const savedMeta = { ...sumMeta, id: 'saved-id', name: 'saved', value: '$7.00', rect: [0.5, 0.25, 0.2, 0.04], overridden: true }
+  const lockedSavedMeta = { ...lockedMeta, id: 'locked-saved-id', name: 'locked_saved', value: '$7.00', overridden: true }
+  const grandMeta = { ...sumMeta, id: 'grand-id', label: 'Grand', name: 'grand', value: '$10.00', rect: [0.5, 0.6, 0.2, 0.04],
+    calculation: { op: 'sum', fields: ['total'] } }
+  const fullByName = new Map([...metaByName, ...[savedMeta, lockedSavedMeta, grandMeta].map(m => [m.name, m])])
+  const calcRow = (meta, after, extra = {}) => ovRow(meta, after, { overridden: false, calculated_value: after, ...extra })
+  assert.equal(verifyOverrideReplies([calcRow(sumMeta, '$10.00')], undefined, undefined, fullByName), true,
+    'plain recalculated row accepted without override ops')
+  assert.equal(verifyOverrideReplies([ovRow(sumMeta, '$5.00')], undefined, undefined, fullByName), false,
+    'unrequested new override refused when no override ops were sent')
+  assert.equal(verifyOverrideReplies([ovRow(sumMeta, '$5.00')], undefined, undefined), false,
+    'unrequested override refused without metadata')
+  assert.equal(verifyOverrideReplies([ovRow(sumMeta, '$5.00'), ovRow(grandMeta, '$9.00')], { total: '5' }, undefined, fullByName), false,
+    'extra unrequested override beside a requested one refused')
+  assert.equal(verifyOverrideReplies([calcRow(sumMeta, '$10.00'), ovRow(grandMeta, '$9.00')], undefined, ['total'], fullByName), false,
+    'extra unrequested override beside a reset refused')
+  assert.equal(verifyOverrideReplies([ovRow(lockedMeta, '$5.00')], undefined, undefined, fullByName), false,
+    'unexpected locked override refused')
+  assert.equal(verifyOverrideReplies([ovRow(lockedSavedMeta, '$7.00')], undefined, undefined, fullByName), false,
+    'override on a locked field refused even when metadata claims it was saved')
+  assert.equal(verifyOverrideReplies([calcRow(sumMeta, '$5.00', { calculated_value: '$10.00' })], undefined, undefined, fullByName), false,
+    'non-overridden row whose after differs from its calculated value refused')
+  assert.equal(verifyOverrideReplies([calcRow(sumMeta, '$10.00', { name: 'ghost' })], undefined, undefined, fullByName), false,
+    'unlisted extra row refused')
+  assert.equal(verifyOverrideReplies([calcRow(amtMeta, '$10.00')], undefined, undefined, fullByName), false,
+    'non-calculated extra row refused')
+  assert.equal(verifyOverrideReplies([calcRow(sumMeta, '$10.00', { before: '$1.00' })], undefined, undefined, fullByName), false,
+    'extra row original value not echoed')
+  assert.equal(verifyOverrideReplies([calcRow(sumMeta, '$10.00', { field_id: 'grand-id' })], undefined, undefined, fullByName), false,
+    'extra row field id swap')
+  assert.equal(verifyOverrideReplies([calcRow(sumMeta, '$10.00'), calcRow(grandMeta, '$10.00', { field_id: 'sum-id' })],
+    undefined, undefined), false, 'duplicate calculated field id refused')
+  assert.equal(verifyOverrideReplies([calcRow(sumMeta, '$10.00'), calcRow(sumMeta, '$10.00')], undefined, undefined, fullByName), false,
+    'duplicate calculated field name refused')
+
+  // Legitimate already-saved overrides are preserved; silently dropping or altering them is refused
+  assert.equal(verifyOverrideReplies([ovRow(savedMeta, '$7.00', { calculated_value: '$12.00' })], undefined, undefined, fullByName), true,
+    'preserved existing override accepted')
+  assert.equal(verifyOverrideReplies([calcRow(sumMeta, '$10.00'), ovRow(savedMeta, '$7.00', { calculated_value: '$12.00' })],
+    { total: '10' }, undefined, fullByName), false, 'requested override must be flagged')
+  assert.equal(verifyOverrideReplies([ovRow(sumMeta, '$10.00'), ovRow(savedMeta, '$7.00', { calculated_value: '$12.00' })],
+    { total: '10' }, undefined, fullByName), true, 'new override beside a preserved existing override accepted')
+  assert.equal(verifyOverrideReplies([ovRow(savedMeta, '$8.00', { calculated_value: '$12.00' })], undefined, undefined, fullByName), false,
+    'existing override value altered')
+  assert.equal(verifyOverrideReplies([calcRow(savedMeta, '$12.00')], undefined, undefined, fullByName), false,
+    'existing override silently dropped')
+  assert.equal(verifyOverrideReplies([calcRow(savedMeta, '$12.00')], undefined, ['saved'], fullByName), true,
+    'explicit reset of an existing override accepted')
+  assert.equal(verifyOverrideReplies([ovRow(savedMeta, '$3.00', { calculated_value: '$12.00' })], { saved: '3' }, undefined, fullByName), true,
+    'replacing an existing override accepted')
+
+  // Cross-page: each row must sit on a page where the field was independently listed
+  const pagesByName = new Map([['total', new Set([0])], ['grand', new Set([1])], ['saved', new Set([0])],
+    ['locked', new Set([0])]])
+  const crossPage = [ovRow(sumMeta, '$5.00'), calcRow(grandMeta, '$5.00', { page_index: 1 })]
+  assert.equal(verifyOverrideReplies(crossPage, { total: '5' }, undefined, fullByName, pagesByName), true,
+    'cross-page dependent total accepted')
+  assert.equal(verifyOverrideReplies([crossPage[0], { ...crossPage[1], page_index: 0 }], { total: '5' }, undefined, fullByName, pagesByName), false,
+    'row page not where the field was listed')
+  assert.equal(verifyOverrideReplies(crossPage, { total: '5' }, undefined, fullByName,
+    new Map([['total', new Set([0])]])), false, 'row whose page metadata was never gathered refused')
+  assert.equal(verifyOverrideReplies(crossPage, { total: '5' }, undefined, metaByName, pagesByName), false,
+    'row whose field metadata was never gathered refused')
+  const crossGuard = { metaById, metaByName: fullByName, pagesByName }
+  assert.equal(formBatchMatchesRequest(reply([row(amtMeta, '$1,200.50')], { recalculated: [calcRow(sumMeta, '$1,200.50'),
+    calcRow(grandMeta, '$1,200.50', { page_index: 1 })] }), amtReq, crossGuard), true, 'cross-page batch recalculation accepted')
+  assert.equal(formBatchMatchesRequest(reply([row(amtMeta, '$1,200.50')], { recalculated: [calcRow(sumMeta, '$1,200.50'),
+    ovRow(savedMeta, '$7.00', { calculated_value: '$1,200.50' })] }), amtReq, crossGuard), true,
+    'batch preserving an existing override accepted')
+  assert.equal(formBatchMatchesRequest(reply([row(amtMeta, '$1,200.50')], { recalculated: [ovRow(sumMeta, '$5.00')] }), amtReq, crossGuard), false,
+    'batch with no override ops refuses an unrequested override row')
+  assert.equal(formBatchMatchesRequest(applyOf([row(amtMeta, '$1,200.50')]), amtReq, crossGuard), true)
+  assert.equal(formBatchMatchesRequest(formBatchApplySchema.parse({ source_sha256: sha, page_count: 2, preview_id: 'prev-1',
+    changes: [row(amtMeta, '$1,200.50')], recalculated: [ovRow(lockedMeta, '$5.00')], output_path: '/tmp/stage.pdf', output_sha256: sha }),
+  amtReq, crossGuard), false, 'batch apply with an unexpected locked override refused')
+  assert.equal(formBatchMatchesRequest(formBatchApplySchema.parse({ source_sha256: sha, page_count: 2, preview_id: 'prev-1',
+    changes: [row(amtMeta, '$1,200.50')], recalculated: [calcRow(lockedMeta, '$5.00')], output_path: '/tmp/stage.pdf', output_sha256: sha }),
+  amtReq, crossGuard), true, 'control: the same locked row unflagged is accepted, so the refusal above is the lock')
+
+  // FM3-2: direct changes targeting read_only or calculated fields are refused
+  const roMeta = { id: 'ro-id', label: 'Ref', name: 'ref', kind: 'text', value: '', rect: [0.1, 0.5, 0.2, 0.04], read_only: true }
+  const calcEditableMeta = { ...grandMeta, id: 'calc-edit-id', name: 'calc_edit', read_only: undefined }
+  const directGuard = { metaById: new Map([...metaById, ...[roMeta, calcEditableMeta].map(m => [m.id, m])]), metaByName: fullByName }
+  assert.equal(formBatchMatchesRequest(reply([row(lockedMeta, '$5.00')]), [req(lockedMeta, '5')], directGuard), false,
+    'direct change to a locked calculated field refused')
+  assert.equal(formBatchMatchesRequest(reply([row(sumMeta, '$5.00')]), [req(sumMeta, '5')], directGuard), false,
+    'direct change to an overridable calculated field refused')
+  assert.equal(formBatchMatchesRequest(reply([row(roMeta, 'X')]), [req(roMeta, 'X')], directGuard), false,
+    'direct change to a read-only field refused')
+  assert.equal(formBatchMatchesRequest(reply([row(calcEditableMeta, '$5.00')]), [req(calcEditableMeta, '5')], directGuard), false,
+    'direct change to a calculated field without read_only refused')
+  assert.equal(formBatchMatchesRequest(applyOf([row(lockedMeta, '$5.00')]), [req(lockedMeta, '5')], directGuard), false,
+    'direct change to a locked field refused on apply')
+  assert.equal(formBatchMatchesRequest(reply([row(amtMeta, '$1,200.50')]), amtReq, directGuard), true, 'editable control still accepted')
+
+  // Single-field fill guard
+  const fillReply = (meta, after, extra = {}) => formPreviewSchema.parse({ source_sha256: sha, page_count: 2, page_index: 0,
+    field_id: meta.id, before: meta.value, after, rect: [...meta.rect], preview_id: 'p1', ...extra })
+  assert.equal(formFillMatchesMeta(fillReply(amtMeta, '1200.5', { recalculated: [calcRow(sumMeta, '$1,200.50')] }), amtMeta, fullByName,
+    pagesByName), true, 'single fill with listed recalculation accepted')
+  assert.equal(formFillMatchesMeta(fillReply(amtMeta, '1200.5', { recalculated: [ovRow(sumMeta, '$5.00')] }), amtMeta, fullByName,
+    pagesByName), false, 'single fill with an unrequested override row refused')
+  assert.equal(formFillMatchesMeta(fillReply(roMeta, 'X'), roMeta, fullByName), false, 'single fill on a read-only field refused')
+  assert.equal(formFillMatchesMeta(fillReply(lockedMeta, '5'), lockedMeta, fullByName), false, 'single fill on a locked calculated field refused')
+  assert.equal(formFillMatchesMeta(fillReply(amtMeta, '1200.5', { before: 'old' }), amtMeta, fullByName), false, 'single fill before mismatch')
+  assert.equal(formFillMatchesMeta(fillReply(amtMeta, '1200.5'), undefined, fullByName), false, 'single fill on unlisted field refused')
+
+  console.log('PASS verify-forms-contracts: BigInt/calendar valuesMatchFormRequest, percent live Python parity, calcPreview/override guards, AF-agent-4 substitutions, AF-agent-1/8 MCP batch guards, FM3-1 full recalculated-row validation & FM3-2 protected direct-change refusals & error mappings OK')
 } finally {
   delete process.env.WPT_DEV_FORM_COPY_SOURCE
   await rm(root, { recursive: true, force: true })
