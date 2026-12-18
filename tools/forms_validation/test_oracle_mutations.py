@@ -1,11 +1,13 @@
-"""Prove the multi-reader oracle rejects 6 classes of planted PDF corruptions."""
+"""Independent pytest suite proving the oracle & runner catch real defects, even under -O."""
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
+import subprocess
 import sys
 import pikepdf
-from pikepdf import Name, String
+from pikepdf import Array, Name, String
 import pytest
 from reportlab.pdfgen.canvas import Canvas
 
@@ -14,7 +16,8 @@ sys.path.insert(0, str(ROOT / "engine"))
 sys.path.insert(0, str(ROOT))
 
 from workpaper_engine.form_author import form_author_apply, form_author_preview  # noqa: E402
-from workpaper_engine.form_copy import form_batch_apply, form_batch_preview, form_fields  # noqa: E402
+from workpaper_engine.form_copy import FormCopyRefusal, form_batch_apply, form_batch_preview, form_fields  # noqa: E402
+from tools.forms_validation.generate_corpus import generate_corpus  # noqa: E402
 from tools.forms_validation.oracle import OracleFailure, verify_pdf_contract  # noqa: E402
 
 
@@ -38,10 +41,14 @@ def _make_baseline_filled(tmp_path: Path) -> tuple[Path, Path, dict]:
          "format": {"kind": "currency", "decimals": 2}, "tab_index": 1},
         {"kind": "text", "name": "total", "read_only": True, "page_number": 1, "rect": [0.1, 0.30, 0.25, 0.05],
          "format": {"kind": "currency", "decimals": 2},
-         "calculation": {"op": "sum", "fields": ["item_a", "item_b"]}, "tab_index": 2},
+         "calculation": {"op": "sum", "fields": ["item_a", "item_b"]},
+         "widgets": [
+             {"page_number": 1, "rect": [0.1, 0.30, 0.25, 0.05]},
+             {"page_number": 1, "rect": [0.1, 0.40, 0.25, 0.05]},
+         ], "tab_index": 2},
         {"kind": "dropdown", "name": "status", "page_number": 1, "rect": [0.5, 0.30, 0.25, 0.05],
          "options": [{"value": "S", "label": "Single"}, {"value": "MFJ", "label": "Married Joint"}], "tab_index": 3},
-        {"kind": "signature", "name": "prep_sig", "page_number": 1, "rect": [0.1, 0.50, 0.35, 0.06], "tab_index": 4},
+        {"kind": "signature", "name": "prep_sig", "page_number": 1, "rect": [0.1, 0.55, 0.35, 0.06], "tab_index": 4},
     ]
     prev = form_author_preview({"path": str(src), "expected_sha256": _sha(src), "preview_page_number": 1, "fields": fields})
     form_author_apply({"path": str(src), "expected_sha256": _sha(src), "preview_page_number": 1,
@@ -56,6 +63,9 @@ def _make_baseline_filled(tmp_path: Path) -> tuple[Path, Path, dict]:
     bprev = form_batch_preview({"path": str(authored), "source_sha256": listing["source_sha256"], "changes": changes})
     form_batch_apply({"path": str(authored), "source_sha256": listing["source_sha256"],
                       "changes": changes, "preview_id": bprev["preview_id"], "output_path": str(filled)})
+    with pikepdf.open(filled) as pdf:
+        tot = next(f for f in pdf.Root.AcroForm.Fields if str(f.T) == "total")
+        tot_rects = [[float(v) for v in k.Rect] for k in tot.Kids]
     expected = {
         "values": {
             "item_a": "$100.00",
@@ -63,72 +73,126 @@ def _make_baseline_filled(tmp_path: Path) -> tuple[Path, Path, dict]:
             "total": "$150.00",
             "status": "MFJ",
         },
-        "tab_order_names_p1": ["item_a", "item_b", "total", "status", "prep_sig"],
+        "widget_rects": {"total": tot_rects},
+        "tab_order_names_p1": ["item_a", "item_b", "total", "total", "status", "prep_sig"],
         "unsigned_signatures": ["prep_sig"],
     }
     return authored, filled, expected
 
 
-def test_oracle_accepts_valid_and_rejects_six_planted_corruptions(tmp_path):
+def test_oracle_accepts_valid_baseline(tmp_path):
     authored, filled, expected = _make_baseline_filled(tmp_path)
-    # 0. Honest valid file must PASS across all readers
     ok_res = verify_pdf_contract(filled, source_path=authored, expected=expected)
     assert ok_res["readers"]["pypdf"]["status"] == "PASS"
     assert ok_res["readers"]["pypdfium2"]["status"] == "PASS"
+    assert ok_res["readers"]["pdfkit"]["status"] == "PASS"
 
-    # 1. Corrupted appearance stream ($150.00 -> $999.00 inside AP /N while /V stays $150.00)
-    c1 = tmp_path / "c1_bad_ap.pdf"
+
+def test_oracle_rejects_corrupted_appearance_stream(tmp_path):
+    _, filled, expected = _make_baseline_filled(tmp_path)
+    bad = tmp_path / "c1_bad_ap.pdf"
     with pikepdf.open(filled) as pdf:
         tot = next(f for f in pdf.Root.AcroForm.Fields if str(f.T) == "total")
-        tot.AP.N.write(tot.AP.N.read_bytes().replace(b"$150.00", b"$999.00"))
-        pdf.save(c1)
+        tot.Kids[0].AP.N.write(tot.Kids[0].AP.N.read_bytes().replace(b"$150.00", b"$999.00"))
+        pdf.save(bad)
     with pytest.raises(OracleFailure, match="appearance_stream_mismatch"):
-        verify_pdf_contract(c1, expected=expected)
+        verify_pdf_contract(bad, expected=expected)
 
-    # 2. Corrupted export value (dropdown /V overwritten to wrong export 'S')
-    c2 = tmp_path / "c2_bad_export.pdf"
+
+def test_oracle_rejects_corrupted_dropdown_export(tmp_path):
+    _, filled, expected = _make_baseline_filled(tmp_path)
+    bad = tmp_path / "c2_bad_export.pdf"
     with pikepdf.open(filled) as pdf:
         dd = next(f for f in pdf.Root.AcroForm.Fields if str(f.T) == "status")
         dd[Name("/V")] = String("S")
-        pdf.save(c2)
-    with pytest.raises(OracleFailure, match="dropdown_export_mismatch"):
-        verify_pdf_contract(c2, expected=expected)
+        pdf.save(bad)
+    with pytest.raises(OracleFailure, match="pypdf_value_mismatch|dropdown_export_mismatch"):
+        verify_pdf_contract(bad, expected=expected)
 
-    # 3. Corrupted calculated total (off by $0.01)
-    c3 = tmp_path / "c3_bad_total.pdf"
+
+def test_oracle_rejects_corrupted_calculated_total(tmp_path):
+    _, filled, expected = _make_baseline_filled(tmp_path)
+    bad = tmp_path / "c3_bad_total.pdf"
     with pikepdf.open(filled) as pdf:
         tot = next(f for f in pdf.Root.AcroForm.Fields if str(f.T) == "total")
         tot[Name("/V")] = String("$150.01")
-        tot.AP.N.write(tot.AP.N.read_bytes().replace(b"$150.00", b"$150.01"))
-        pdf.save(c3)
-    with pytest.raises(OracleFailure, match="value_mismatch"):
-        verify_pdf_contract(c3, expected=expected)
+        for k in tot.Kids:
+            k.AP.N.write(k.AP.N.read_bytes().replace(b"$150.00", b"$150.01"))
+        pdf.save(bad)
+    with pytest.raises(OracleFailure, match="pypdf_value_mismatch|value_mismatch"):
+        verify_pdf_contract(bad, expected=expected)
 
-    # 4. Corrupted field target (item_a and item_b values swapped on target widgets)
-    c4 = tmp_path / "c4_wrong_target.pdf"
+
+def test_oracle_rejects_true_swapped_fields(tmp_path):
+    _, filled, expected = _make_baseline_filled(tmp_path)
+    bad = tmp_path / "c4_swapped.pdf"
     with pikepdf.open(filled) as pdf:
         a = next(f for f in pdf.Root.AcroForm.Fields if str(f.T) == "item_a")
+        b = next(f for f in pdf.Root.AcroForm.Fields if str(f.T) == "item_b")
         a[Name("/V")] = String("$50.00")
+        b[Name("/V")] = String("$100.00")
         a.AP.N.write(a.AP.N.read_bytes().replace(b"$100.00", b"$50.00"))
-        pdf.save(c4)
-    with pytest.raises(OracleFailure, match="value_mismatch"):
-        verify_pdf_contract(c4, expected=expected)
+        b.AP.N.write(b.AP.N.read_bytes().replace(b"$50.00", b"$100.00"))
+        pdf.save(bad)
+    with pytest.raises(OracleFailure, match="pypdf_value_mismatch|value_mismatch"):
+        verify_pdf_contract(bad, expected=expected)
 
-    # 5. Corrupted tab order (/Annots order swapped on page 0)
-    c5 = tmp_path / "c5_bad_tab_order.pdf"
+
+def test_oracle_rejects_shifted_non_first_widget(tmp_path):
+    _, filled, expected = _make_baseline_filled(tmp_path)
+    bad = tmp_path / "c_shifted_second_widget.pdf"
+    with pikepdf.open(filled) as pdf:
+        tot = next(f for f in pdf.Root.AcroForm.Fields if str(f.T) == "total")
+        r = [float(x) for x in tot.Kids[1].Rect]
+        tot.Kids[1][Name("/Rect")] = Array([r[0] + 25.0, r[1], r[2] + 25.0, r[3]])
+        pdf.save(bad)
+    with pytest.raises(OracleFailure, match="widget_rect_mismatch"):
+        verify_pdf_contract(bad, expected=expected)
+
+
+def test_oracle_rejects_stale_grant_and_bad_tab_order_and_false_sig(tmp_path):
+    authored, filled, expected = _make_baseline_filled(tmp_path)
+    listing = form_fields({"path": str(authored), "page_index": 0})
+    fmap = {f.get("name", f["label"]): f for f in listing["fields"]}
+    with pytest.raises(FormCopyRefusal, match="FORM_SOURCE_CHANGED"):
+        form_batch_apply({
+            "path": str(authored), "source_sha256": listing["source_sha256"],
+            "changes": [{"page_index": 0, "field_id": fmap["item_a"]["id"], "value": "777"}],
+            "preview_id": "0" * 64, "output_path": str(tmp_path / "stale.pdf"),
+        })
+
+    c5 = tmp_path / "c5_bad_tab.pdf"
     with pikepdf.open(filled) as pdf:
         annots = list(pdf.pages[0].obj.Annots)
         annots[0], annots[1] = annots[1], annots[0]
-        pdf.pages[0].obj[Name("/Annots")] = pikepdf.Array(annots)
+        pdf.pages[0].obj[Name("/Annots")] = Array(annots)
         pdf.save(c5)
     with pytest.raises(OracleFailure, match="tab_order_mismatch"):
         verify_pdf_contract(c5, expected=expected)
 
-    # 6. False cryptographic signature claim injected into blank signature slot
     c6 = tmp_path / "c6_false_sig.pdf"
     with pikepdf.open(filled) as pdf:
         sig = next(f for f in pdf.Root.AcroForm.Fields if str(f.T) == "prep_sig")
-        sig[Name("/V")] = pdf.make_indirect(pikepdf.Dictionary(Type=Name("/Sig"), ByteRange=pikepdf.Array([0, 1, 2, 3])))
+        sig[Name("/V")] = pdf.make_indirect(pikepdf.Dictionary(Type=Name("/Sig"), ByteRange=Array([0, 1, 2, 3])))
         pdf.save(c6)
     with pytest.raises(OracleFailure, match="false_signature_claim"):
         verify_pdf_contract(c6, expected=expected)
+
+
+def test_validation_runner_reports_failure_under_minus_O(tmp_path):
+    manifest = generate_corpus(tmp_path)
+    bad_manifest_path = tmp_path / "bad_manifest.json"
+    bad_manifest = json.loads(json.dumps(manifest))
+    bad_manifest["cases"] = [c for c in bad_manifest["cases"] if c["id"] == "decimal_ties_and_fallback"]
+    bad_manifest["cases"][0]["expected"]["tie_even"] = "999.99"
+    bad_manifest_path.write_text(json.dumps(bad_manifest), encoding="utf-8")
+
+    proc = subprocess.run(
+        [sys.executable, "-O", "-m", "tools.forms_validation.run_validation",
+         "--artifact-dir", str(tmp_path), "--manifest", str(bad_manifest_path)],
+        cwd=str(ROOT), capture_output=True, text=True, timeout=60,
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    report = json.loads((tmp_path / "results.json").read_text(encoding="utf-8"))
+    assert report["summary"]["failures"] >= 1
+    assert report["results"][0]["status"] == "FAIL"

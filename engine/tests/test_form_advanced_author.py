@@ -160,7 +160,15 @@ def test_author_all_six_kinds_metadata_tab_order_and_preservation(tmp_path):
         assert Name("/StructTreeRoot") in pdf.Root
         assert Name("/Outlines") in pdf.Root
         assert Name("/SigFlags") not in pdf.Root.AcroForm
-        assert pdf.pages[0].obj.get(Name("/Tabs")) == Name("/A")
+        # Explicit tab ordering preserves /Annots array order natively in PDF 1.4 without PDF 2.0 /Tabs /A.
+        assert Name("/Tabs") not in pdf.pages[0].obj
+        assert Name("/OpenAction") not in pdf.Root
+        names_dict = pdf.Root.get(Name("/Names"))
+        assert not (isinstance(names_dict, Dictionary) and Name("/JavaScript") in names_dict)
+        from workpaper_engine.form_calc import is_allowlisted_aa_dict
+        for obj in pdf.objects:
+            if isinstance(obj, Dictionary) and Name("/AA") in obj:
+                assert is_allowlisted_aa_dict(obj[Name("/AA")]) is True
         # Non-widget /Text note preserved first, then widgets ordered strictly by tab_index 0..6!
         p0_annots = list(pdf.pages[0].obj.Annots)
         assert p0_annots[0].get(Name("/Subtype")) == Name("/Text")
@@ -271,3 +279,50 @@ def test_draft_fill_mode_in_memory_without_disk_writes(tmp_path):
     assert by_name["total"]["value"] == "$150.00"
     assert res["calculation_order"] == ["total"]
     assert res["page_png"]
+
+
+def test_user_unit_bounds_legacy_text_bytes_and_draft_checkbox_default(tmp_path):
+    from workpaper_engine.form_author import _text_content
+
+    # AF-author1-3: Legacy unit=1.0 blank text appearance matches exact operator stream expected by fill tools.
+    legacy_bytes, _ = _text_content(144, 24, "", 1.0)
+    assert b"0.5 0.5 143 23 re\ns\n/Tx BMC\nq\n1 1 142 22 re\nW\nn\n" in legacy_bytes
+
+    # AF-author2-1: Unset checkbox with no default in draft_fill returns False cleanly.
+    src = tmp_path / "u.pdf"
+    _make_worksheet(src, pages=1)
+    draft_res = form_author_draft_fill({
+        "path": str(src), "expected_sha256": _sha(src), "preview_page_number": 1,
+        "fields": [{"kind": "checkbox", "name": "chk", "page_number": 1, "rect": [0.1, 0.1, 0.05, 0.05]}],
+        "draft_values": {},
+    })
+    assert draft_res["evaluated"][0]["value"] is False
+
+    # AF-author1-2: UserUnit=10 succeeds with valid positive geometry; UserUnit=100 refused.
+    u10 = tmp_path / "u10.pdf"
+    _make_worksheet(u10, pages=1)
+    with pikepdf.open(u10, allow_overwriting_input=True) as p:
+        p.pages[0].obj[Name("/UserUnit")] = 10
+        p.save(u10)
+    u10_out = tmp_path / "u10_out.pdf"
+    prev10 = form_author_preview({
+        "path": str(u10), "expected_sha256": _sha(u10), "preview_page_number": 1,
+        "fields": [{"kind": "checkbox", "name": "c10", "page_number": 1, "rect": [0.1, 0.1, 0.05, 0.05]}],
+    })
+    form_author_apply({
+        "path": str(u10), "expected_sha256": _sha(u10), "preview_page_number": 1,
+        "preview_id": prev10["preview_id"], "output_path": str(u10_out),
+        "fields": [{"kind": "checkbox", "name": "c10", "page_number": 1, "rect": [0.1, 0.1, 0.05, 0.05]}],
+    })
+    assert form_fields({"path": str(u10_out), "page_index": 0})["field_count"] == 1
+
+    u100 = tmp_path / "u100.pdf"
+    _make_worksheet(u100, pages=1)
+    with pikepdf.open(u100, allow_overwriting_input=True) as p:
+        p.pages[0].obj[Name("/UserUnit")] = 100
+        p.save(u100)
+    with pytest.raises(Exception, match="FORM_UNSUPPORTED_PAGE"):
+        form_author_preview({
+            "path": str(u100), "expected_sha256": _sha(u100), "preview_page_number": 1,
+            "fields": [{"kind": "text", "name": "t100", "page_number": 1, "rect": [0.1, 0.1, 0.2, 0.05]}],
+        })

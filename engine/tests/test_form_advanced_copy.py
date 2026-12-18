@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import pikepdf
-from pikepdf import Dictionary, Name
+from pikepdf import Array, Dictionary, Name, String
 import pytest
 from reportlab.pdfgen.canvas import Canvas
 
@@ -44,7 +44,7 @@ def _make_calculated_tax_form(tmp_path):
         {"kind": "text", "name": "tax_rate", "page_number": 1, "rect": [0.5, 0.15, 0.25, 0.05],
          "default_value": "0.21", "format": {"kind": "percent", "decimals": 2}},
         {"kind": "text", "name": "tax_due", "page_number": 2, "rect": [0.1, 0.20, 0.3, 0.05],
-         "read_only": True,
+         "read_only": True, "allow_override": False,
          "format": {"kind": "currency", "decimals": 2, "negative_style": "parens"},
          "calculation": {"op": "formula", "expression": "ROUND(taxable_income * tax_rate, 2)", "blank_mode": "propagate_blank"},
          "widgets": [
@@ -162,17 +162,33 @@ def test_refusals_for_signature_fill_readonly_bad_input_and_signed_lock(tmp_path
         form_fill_preview({"path": str(form_pdf), "page_index": 1, "source_sha256": p1["source_sha256"],
                            "field_id": f1["taxpayer_sig"]["id"], "value": "Signed"})
 
-    # Direct fill of read_only field is refused.
+    # Direct fill of calculated OR read_only field is refused.
     with pytest.raises(FormCopyRefusal, match="FORM_PROTECTED_FIELD"):
         form_fill_preview({"path": str(form_pdf), "page_index": 0, "source_sha256": p0["source_sha256"],
                            "field_id": f0["taxable_income"]["id"], "value": "999"})
 
+    # Override on non-allow_override field refused (AF-tests-5).
+    with pytest.raises(FormCopyRefusal, match="FORM_CALC_INVALID_SPEC"):
+        form_batch_preview({
+            "path": str(form_pdf), "source_sha256": p0["source_sha256"],
+            "changes": [], "overrides": {"tax_due": "1.00"},
+        })
+
+    # Override on non-calculated field refused.
+    with pytest.raises(FormCopyRefusal, match="FORM_CALC_UNKNOWN_REF"):
+        form_batch_preview({
+            "path": str(form_pdf), "source_sha256": p0["source_sha256"],
+            "changes": [], "overrides": {"gross_rev": "1.00"},
+        })
+
     # Non-numeric input in currency field refused without mutating source.
+    src_sha_before = _sha(form_pdf)
     with pytest.raises(FormCopyRefusal, match="FORM_CALC_INVALID_INPUT"):
         form_fill_preview({"path": str(form_pdf), "page_index": 0, "source_sha256": p0["source_sha256"],
                            "field_id": f0["gross_rev"]["id"], "value": "not-a-number"})
+    assert _sha(form_pdf) == src_sha_before
 
-    # Signed/locked document refusal
+    # Signed/locked document refusal (/Perms AND /ByteRange with /SigFlags 0).
     locked_pdf = tmp_path / "locked.pdf"
     locked_pdf.write_bytes(form_pdf.read_bytes())
     with pikepdf.open(locked_pdf, allow_overwriting_input=True) as pdf:
@@ -180,3 +196,80 @@ def test_refusals_for_signature_fill_readonly_bad_input_and_signed_lock(tmp_path
         pdf.save(locked_pdf)
     with pytest.raises(FormCopyRefusal, match="FORM_UNSAFE_DOCUMENT"):
         form_fields({"path": str(locked_pdf), "page_index": 0})
+
+    byterange_pdf = tmp_path / "byterange.pdf"
+    byterange_pdf.write_bytes(form_pdf.read_bytes())
+    with pikepdf.open(byterange_pdf, allow_overwriting_input=True) as pdf:
+        pdf.Root.AcroForm[Name("/SigFlags")] = 0
+        pdf.Root[Name("/FakeSig")] = pdf.make_indirect(Dictionary(ByteRange=Array([0, 10, 20, 30])))
+        pdf.save(byterange_pdf)
+    with pytest.raises(FormCopyRefusal, match="FORM_UNSAFE_DOCUMENT"):
+        form_fields({"path": str(byterange_pdf), "page_index": 0})
+
+
+def test_preflight_blocks_link_and_outline_js_and_linked_widgets_render_all_copies(tmp_path):
+    from workpaper_engine.form_copy import _preflight
+
+    # AF-fill1-1: Link annotation /A /JS and Outline /A /JS must be refused.
+    for mode in ("link", "outline"):
+        bad = tmp_path / f"bad-{mode}.pdf"
+        with pikepdf.new() as p:
+            p.add_blank_page(page_size=(612, 792))
+            w = p.make_indirect(Dictionary({
+                "/Type": Name("/Annot"), "/Subtype": Name("/Widget"),
+                "/FT": Name("/Tx"), "/T": String("a"),
+                "/Rect": Array([72, 700, 172, 720]), "/F": 4, "/P": p.pages[0].obj,
+            }))
+            js_act = p.make_indirect(Dictionary({"/S": Name("/JavaScript"), "/JS": String("app.alert(1);")}))
+            if mode == "link":
+                lnk = p.make_indirect(Dictionary({
+                    "/Type": Name("/Annot"), "/Subtype": Name("/Link"),
+                    "/Rect": Array([10, 10, 50, 30]), "/A": js_act,
+                }))
+                p.pages[0].obj[Name("/Annots")] = Array([w, lnk])
+            else:
+                p.pages[0].obj[Name("/Annots")] = Array([w])
+                outlines = p.make_indirect(Dictionary({"/Title": String("JS"), "/A": js_act}))
+                p.Root[Name("/Outlines")] = p.make_indirect(Dictionary({"/First": outlines, "/Last": outlines}))
+            p.Root[pikepdf.Name("/AcroForm")] = Dictionary({"/Fields": Array([w])})
+            p.save(bad)
+        with pikepdf.open(bad) as p_open:
+            with pytest.raises(FormCopyRefusal, match="FORM_UNSAFE_DOCUMENT"):
+                _preflight(p_open)
+
+    # AF-fill1-3 & AF-fill2-6: Linked widgets on same page AND second page both update /AP /N and render!
+    base = tmp_path / "linked_base.pdf"
+    c = Canvas(str(base), pagesize=(612, 792), invariant=1)
+    c.drawString(72, 740, "Page 1")
+    c.showPage()
+    c.drawString(72, 740, "Page 2")
+    c.showPage()
+    c.save()
+    auth = tmp_path / "linked_auth.pdf"
+    filled = tmp_path / "linked_filled.pdf"
+    fspec = [{
+        "kind": "text", "name": "shared_note", "page_number": 1, "rect": [0.1, 0.2, 0.3, 0.05],
+        "widgets": [
+            {"page_number": 1, "rect": [0.1, 0.2, 0.3, 0.05]},
+            {"page_number": 1, "rect": [0.5, 0.2, 0.3, 0.05]},
+            {"page_number": 2, "rect": [0.1, 0.2, 0.3, 0.05]},
+        ],
+    }]
+    bsha = _sha(base)
+    ap = form_author_preview({"path": str(base), "expected_sha256": bsha, "preview_page_number": 1, "fields": fspec})
+    form_author_apply({"path": str(base), "expected_sha256": bsha, "preview_page_number": 1,
+                       "preview_id": ap["preview_id"], "fields": fspec, "output_path": str(auth)})
+    assert _sha(base) == bsha
+    asha = _sha(auth)
+    fld = form_fields({"path": str(auth), "page_index": 0})["fields"][0]
+    bp = form_batch_preview({"path": str(auth), "source_sha256": asha,
+                             "changes": [{"page_index": 0, "field_id": fld["id"], "value": "Synced Text"}]})
+    form_batch_apply({"path": str(auth), "source_sha256": asha,
+                      "changes": [{"page_index": 0, "field_id": fld["id"], "value": "Synced Text"}],
+                      "preview_id": bp["preview_id"], "output_path": str(filled)})
+    assert _sha(auth) == asha
+    with pikepdf.open(filled) as pf:
+        shared_f = pf.Root.AcroForm.Fields[0]
+        assert len(shared_f.Kids) == 3
+        for kid in shared_f.Kids:
+            assert b"Synced Text" in kid.AP.N.read_bytes()

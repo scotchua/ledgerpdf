@@ -188,16 +188,51 @@ def test_formula_rejects_code_injection():
 
 
 def test_allowlisted_aa_validation():
+    # AF-calc-3: allow_override=True (default) must NOT emit /AA /C; only explicit False does.
+    actions_overridable = build_allowlisted_actions(
+        kind="text",
+        fmt={"kind": "currency", "decimals": 2, "thousands_sep": True, "negative_style": "parens", "currency_symbol": "$"},
+        calculation={"op": "sum", "fields": ["a", "b"], "blank_mode": "zero"},
+    )
+    assert set(actions_overridable) == {"F", "K"}
+
     actions = build_allowlisted_actions(
         kind="text",
         fmt={"kind": "currency", "decimals": 2, "thousands_sep": True, "negative_style": "parens", "currency_symbol": "$"},
         calculation={"op": "sum", "fields": ["a", "b"], "blank_mode": "zero"},
+        allow_override=False,
     )
     assert set(actions) == {"F", "K", "C"}
     aa_good = Dictionary()
     for k, v in actions.items():
         aa_good[Name(f"/{k}")] = Dictionary(S=Name("/JavaScript"), JS=String(v))
     assert is_allowlisted_aa_dict(aa_good) is True
+
+    # AF-calc-1: product with constant must emit NO C action.
+    actions_const = build_allowlisted_actions(
+        kind="text",
+        fmt={"kind": "number", "decimals": 0},
+        calculation={"op": "product", "fields": ["qty"], "constant": "10", "blank_mode": "zero"},
+        allow_override=False,
+    )
+    assert "C" not in actions_const
+    prod_res = evaluate_form([
+        {"name": "qty", "kind": "text", "value": "12", "format": {"kind": "number", "decimals": 0}},
+        {"name": "scaled", "kind": "text", "value": "", "format": {"kind": "number", "decimals": 0},
+         "calculation": {"op": "product", "fields": ["qty"], "constant": "10", "blank_mode": "zero"}, "allow_override": False},
+    ])
+    assert prod_res["values"]["scaled"] == "120"
+
+    # AF-calc-2: trailing_minus, half_even, and MMM DD, YYYY must emit no F/K.
+    assert build_allowlisted_actions(
+        kind="text", fmt={"kind": "number", "decimals": 2, "negative_style": "trailing_minus"}, calculation=None
+    ) == {}
+    assert build_allowlisted_actions(
+        kind="text", fmt={"kind": "currency", "decimals": 2, "rounding": "half_even"}, calculation=None
+    ) == {}
+    assert build_allowlisted_actions(
+        kind="date", fmt={"kind": "date", "date_format": "MMM DD, YYYY"}, calculation=None
+    ) == {}
 
     # Empty /AA must be rejected (existing test_form_copy.py invariant)
     assert is_allowlisted_aa_dict(Dictionary()) is False
@@ -209,3 +244,66 @@ def test_allowlisted_aa_validation():
     assert is_allowlisted_aa_dict(aa_eval) is False
     aa_open = Dictionary(O=Dictionary(S=Name("/JavaScript"), JS=String('AFNumber_Format(2, 0, 0, 0, "$", true);')))
     assert is_allowlisted_aa_dict(aa_open) is False
+
+
+def test_calc_repair_edge_cases_rounding_drift_dates_currency_and_deep_meta():
+    from workpaper_engine.form_calc import parse_and_format_date, parse_ledger_calc_metadata, topological_calc_order
+
+    # AF-calc-4: Save/reopen rounding drift prevention: 1.235 formatted to $1.24 feeds $1.24 downstream.
+    first = evaluate_form([
+        {"name": "fee", "kind": "text", "value": "1.235", "format": {"kind": "currency", "decimals": 2}},
+        {"name": "ten_x", "kind": "text", "value": "", "format": {"kind": "currency", "decimals": 2},
+         "calculation": {"op": "product", "fields": ["fee"], "constant": "10"}},
+    ])
+    assert first["values"]["fee"] == "$1.24"
+    assert first["values"]["ten_x"] == "$12.40"
+    reopened = evaluate_form([
+        {"name": "fee", "kind": "text", "value": first["values"]["fee"], "format": {"kind": "currency", "decimals": 2}},
+        {"name": "ten_x", "kind": "text", "value": "", "format": {"kind": "currency", "decimals": 2},
+         "calculation": {"op": "product", "fields": ["fee"], "constant": "10"}},
+    ])
+    assert reopened["values"]["ten_x"] == first["values"]["ten_x"]
+
+    # AF-calc-5: Deep/oversized metadata rejected safely without raising RecursionError.
+    assert parse_ledger_calc_metadata("[" * 5000 + "1" + "]" * 5000) is None
+    assert parse_ledger_calc_metadata('{"version":1,"fields":{}}' + (" " * 70000)) is None
+
+    # AF-calc-6: Bare hyphenated syntax tokenizes as subtraction unless bracketed.
+    sub_res = evaluate_form([
+        {"name": "Income", "kind": "text", "value": "500"},
+        {"name": "Expenses", "kind": "text", "value": "120"},
+        {"name": "Net", "kind": "text", "value": "", "calculation": {"op": "formula", "expression": "Income-Expenses"}},
+    ])
+    assert sub_res["values"]["Net"] == "380"
+    brk_res = evaluate_form([
+        {"name": "Income-Expenses", "kind": "text", "value": "225"},
+        {"name": "Copy", "kind": "text", "value": "", "calculation": {"op": "formula", "expression": "[Income-Expenses]"}},
+    ])
+    assert brk_res["values"]["Copy"] == "225"
+
+    # AF-calc-8: Reject digits/numeric signs in currency_symbol.
+    with pytest.raises(FormCalcError, match="FORM_CALC_INVALID_SPEC"):
+        evaluate_form([
+            {"name": "x", "kind": "text", "value": "5", "format": {"kind": "currency", "currency_symbol": "1"}},
+        ])
+
+    # AF-calc-9: Strict zero-padded dates & locale-independent English MMM DD, YYYY.
+    assert parse_and_format_date("2026-04-05", "MMM DD, YYYY") == "Apr 05, 2026"
+    with pytest.raises(FormCalcError, match="FORM_INVALID_DATE"):
+        parse_and_format_date("2026-4-5", "YYYY-MM-DD")
+    with pytest.raises(FormCalcError, match="FORM_INVALID_DATE"):
+        parse_and_format_date("4/5/2026", "MM/DD/YYYY")
+
+    # AF-calc-10 & AF-tests-9: Missing field name raises FormCalcError, not KeyError; non-exact ROUND tie.
+    with pytest.raises(FormCalcError, match="FORM_CALC_INVALID_SPEC"):
+        topological_calc_order([{"kind": "text", "calculation": {"op": "sum", "fields": ["a"]}}])
+    tie_half_even = evaluate_form([
+        {"name": "a", "kind": "text", "value": "1.005"},
+        {"name": "r", "kind": "text", "value": "", "calculation": {"op": "formula", "expression": "ROUND(a, 2)", "rounding": "half_even"}},
+    ])
+    assert tie_half_even["values"]["r"] == "1"  # Decimal('1.00') stripped format '1' under half_even vs 1.01 under half_up!
+    tie_half_up = evaluate_form([
+        {"name": "a", "kind": "text", "value": "1.005"},
+        {"name": "r", "kind": "text", "value": "", "calculation": {"op": "formula", "expression": "ROUND(a, 2)", "rounding": "half_up"}},
+    ])
+    assert tie_half_up["values"]["r"] == "1.01"

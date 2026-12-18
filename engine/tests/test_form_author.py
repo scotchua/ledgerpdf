@@ -254,14 +254,29 @@ def test_rotated_page_text_and_positive_user_unit_supported(tmp_path):
     rotated_text = {**TEXT, "page_number": 2}
     out_rot = tmp_path / "out-rot.pdf"
     author(rotated, out_rot, [rotated_text])
+    with pikepdf.open(out_rot) as pdf:
+        w = pdf.pages[1].Annots[0]
+        assert int(w.MK.R) == 90
+        assert [float(v) for v in w.AP.N.Matrix] == [0, 1, -1, 0, 0, 0]
     listing = form_fields({"path": str(out_rot), "page_index": 1})
     item = find(listing, TEXT["name"])
     assert item["kind"] == "text"
+    # Fill -> save -> reopen round-trip on rotated text field (AF-author1-1, AF-tests-7).
+    filled_rot = tmp_path / "filled-rot.pdf"
+    spec = {"path": str(out_rot), "page_index": 1, "source_sha256": listing["source_sha256"],
+            "field_id": item["id"], "value": "Sideways"}
+    form_fill_apply({**spec, "preview_id": form_fill_preview(spec)["preview_id"], "output_path": str(filled_rot)})
+    assert find(form_fields({"path": str(filled_rot), "page_index": 1}), TEXT["name"])["value"] == "Sideways"
+
     unit = tmp_path / "unit.pdf"
     make_pdf(unit, pages=1)
     edit(unit, lambda pdf: setattr(pdf.pages[0].obj, "UserUnit", 2))
     out_unit = tmp_path / "out-unit.pdf"
     author(unit, out_unit, [BOX])
+    with pikepdf.open(out_unit) as pdf:
+        box_w = pdf.pages[0].Annots[0]
+        r_vals = [float(v) for v in box_w.Rect]
+        assert (r_vals[2] - r_vals[0]) == pytest.approx(612 * BOX["rect"][2], abs=1e-2)
     assert find(form_fields({"path": str(out_unit), "page_index": 0}), BOX["name"])["kind"] == "checkbox"
 
 

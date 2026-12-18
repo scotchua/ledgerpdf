@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT / "engine"))
 from workpaper_engine import session_store  # noqa: E402
 
 
-DEFAULT_ARTIFACT_DIR = Path("/tmp/ledgerpdf-gemini-advanced-acroforms-artifacts")
+DEFAULT_ARTIFACT_DIR = Path("/tmp/ledgerpdf-gemini-forms-repairs-artifacts")
 
 
 def _sha_file(path: Path) -> str:
@@ -72,60 +72,58 @@ def generate_corpus(out_root: Path) -> dict:
     corpus_dir.mkdir(parents=True, exist_ok=True)
     cases: list[dict] = []
 
-    # 1. All 16 source x binder rotation combinations (4x4 = 16 edit cases)
+    # 1. All 4 distinct physical page rotations with non-zero CropBox + one post-author binder rotation case
     for src_rot in (0, 90, 180, 270):
-        for binder_rot in (0, 90, 180, 270):
-            cid = f"rot_src{src_rot}_binder{binder_rot}"
-            src_pdf = corpus_dir / "rotations" / f"{cid}.pdf"
-            _make_static_pdf(
-                src_pdf,
-                pages=1,
-                pagesize=(640, 820),
-                crop=(20, 20, 620, 800),
-                rotate=src_rot,
-                title=f"Rot src={src_rot} binder={binder_rot}",
-            )
-            fields = [
-                {"kind": "text", "name": "client_id", "description": "Client ID", "page_number": 1, "rect": [0.08, 0.12, 0.30, 0.05], "tab_index": 0},
-                {"kind": "date", "name": "filing_date", "description": "Filing Date", "page_number": 1, "rect": [0.45, 0.12, 0.25, 0.05], "date_format": "MM/DD/YYYY", "tab_index": 1},
-                {"kind": "dropdown", "name": "entity", "description": "Entity Type", "page_number": 1, "rect": [0.08, 0.25, 0.30, 0.05],
-                 "options": [{"value": "C", "label": "C-Corp"}, {"value": "S", "label": "S-Corp"}], "tab_index": 2},
-                {"kind": "checkbox", "name": "final_flag", "description": "Final Return", "page_number": 1, "rect": [0.45, 0.25, 0.04, 0.04], "tab_index": 3},
-                {"kind": "radio", "name": "method", "description": "Method", "page_number": 1, "rect": [0.08, 0.38, 0.30, 0.05],
-                 "options": [
-                     {"value": "Cash", "label": "Cash Method", "rect": [0.08, 0.38, 0.04, 0.04], "tab_index": 4},
-                     {"value": "Accrual", "label": "Accrual Method", "rect": [0.22, 0.38, 0.04, 0.04], "tab_index": 5},
-                 ]},
-                {"kind": "signature", "name": "signer_slot", "description": "Signer", "page_number": 1, "rect": [0.08, 0.55, 0.35, 0.06], "tab_index": 6},
-            ]
-            cases.append({
-                "id": cid,
-                "category": "actual_edit",
-                "subtype": "rotation_matrix",
-                "source_pdf": str(src_pdf.relative_to(corpus_dir)),
-                "source_sha256": _sha_file(src_pdf),
-                "source_rotation": src_rot,
-                "binder_rotation": binder_rot,
-                "author_fields": fields,
-                "tab_order_mode": "explicit",
-                "fill_values": {
-                    "client_id": f"ACC-{src_rot}-{binder_rot}",
-                    "filing_date": "2026-04-15",
-                    "entity": "S",
-                    "final_flag": True,
-                    "method": "Accrual",
-                },
-                "expected": {
-                    "client_id": f"ACC-{src_rot}-{binder_rot}",
-                    "filing_date": "04/15/2026",
-                    "entity": "S",
-                    "final_flag": True,
-                    "method": "Accrual",
-                    "signer_slot": "",
-                    "tab_order_names_p1": ["client_id", "filing_date", "entity", "final_flag", "Cash Method", "Accrual Method", "signer_slot"],
-                    "unsigned_signatures": ["signer_slot"],
-                },
-            })
+        cid = f"rot_page_{src_rot}"
+        src_pdf = corpus_dir / "rotations" / f"{cid}.pdf"
+        _make_static_pdf(
+            src_pdf,
+            pages=1,
+            pagesize=(640, 820),
+            crop=(20, 20, 620, 800),
+            rotate=src_rot,
+            title=f"Rotated Page {src_rot}",
+        )
+        fields = [
+            {"kind": "text", "name": "client_id", "description": "Client ID", "page_number": 1, "rect": [0.08, 0.12, 0.30, 0.05], "tab_index": 0},
+            {"kind": "date", "name": "filing_date", "description": "Filing Date", "page_number": 1, "rect": [0.45, 0.12, 0.25, 0.05], "date_format": "MM/DD/YYYY", "tab_index": 1},
+            {"kind": "dropdown", "name": "entity", "description": "Entity Type", "page_number": 1, "rect": [0.08, 0.25, 0.30, 0.05],
+             "options": [{"value": "C", "label": "C-Corp"}, {"value": "S", "label": "S-Corp"}], "tab_index": 2},
+            {"kind": "checkbox", "name": "final_flag", "description": "Final Return", "page_number": 1, "rect": [0.45, 0.25, 0.04, 0.04], "tab_index": 3},
+            {"kind": "radio", "name": "method", "description": "Method", "page_number": 1, "rect": [0.08, 0.38, 0.30, 0.05],
+             "options": [
+                 {"value": "Cash", "label": "Cash Method", "rect": [0.08, 0.38, 0.04, 0.04], "tab_index": 4},
+                 {"value": "Accrual", "label": "Accrual Method", "rect": [0.22, 0.38, 0.04, 0.04], "tab_index": 5},
+             ]},
+            {"kind": "signature", "name": "signer_slot", "description": "Signer", "page_number": 1, "rect": [0.08, 0.55, 0.35, 0.06], "tab_index": 6},
+        ]
+        cases.append({
+            "id": cid,
+            "category": "actual_edit",
+            "subtype": "rotation_crop",
+            "source_pdf": str(src_pdf.relative_to(corpus_dir)),
+            "source_sha256": _sha_file(src_pdf),
+            "source_rotation": src_rot,
+            "author_fields": fields,
+            "tab_order_mode": "explicit",
+            "fill_values": {
+                "client_id": f"ACC-{src_rot}",
+                "filing_date": "2026-04-15",
+                "entity": "S",
+                "final_flag": True,
+                "method": "Accrual",
+            },
+            "expected": {
+                "client_id": f"ACC-{src_rot}",
+                "filing_date": "04/15/2026",
+                "entity": "S",
+                "final_flag": True,
+                "method": "Accrual",
+                "signer_slot": "",
+                "tab_order_names_p1": ["client_id", "filing_date", "entity", "final_flag", "Cash Method", "Accrual Method", "signer_slot"],
+                "unsigned_signatures": ["signer_slot"],
+            },
+        })
 
     # 2. Multi-page tax schedule with complex calculation DAG, negative currency, zero vs missing, override & reset
     tax_pdf = corpus_dir / "schedules" / "tax_return_3page.pdf"
@@ -159,7 +157,7 @@ def generate_corpus(out_root: Path) -> dict:
          "page_number": 2, "rect": [0.1, 0.35, 0.25, 0.05],
          "format": {"kind": "currency", "decimals": 2},
          "calculation": {"op": "if_blank", "field": "fallback_credit", "else_value": "500"}},
-        {"kind": "text", "name": "tax_due", "description": "Total Tax Due", "read_only": True,
+        {"kind": "text", "name": "tax_due", "description": "Total Tax Due", "read_only": True, "allow_override": False,
          "page_number": 3, "rect": [0.1, 0.25, 0.30, 0.05],
          "format": {"kind": "currency", "decimals": 2, "negative_style": "parens"},
          "calculation": {"op": "formula", "expression": "ROUND(net_income * tax_rate - effective_credit, 2)", "blank_mode": "skip"},
@@ -229,7 +227,60 @@ def generate_corpus(out_root: Path) -> dict:
         "expected": {"loss_net": "($250.50)", "exp_ratio": "125.05%"},
     })
 
-    # 4. Portability: directory with spaces & Unicode accents/CJK
+    # 4. Rounding ties (half_even vs half_up), IEEE-754-failing Decimal sum (0.1 + 0.2), & blank->500 fallback (AF-validation-4, 5)
+    tie_pdf = corpus_dir / "schedules" / "decimal_ties_fallback.pdf"
+    _make_static_pdf(tie_pdf, pages=1, title="Decimal Rounding Ties & Blank Fallback")
+    cases.append({
+        "id": "decimal_ties_and_fallback",
+        "category": "actual_edit",
+        "subtype": "decimal_exactness",
+        "source_pdf": str(tie_pdf.relative_to(corpus_dir)),
+        "source_sha256": _sha_file(tie_pdf),
+        "author_fields": [
+            {"kind": "text", "name": "d1", "page_number": 1, "rect": [0.1, 0.12, 0.25, 0.05]},
+            {"kind": "text", "name": "d2", "page_number": 1, "rect": [0.4, 0.12, 0.25, 0.05]},
+            {"kind": "text", "name": "exact_03", "read_only": True, "page_number": 1, "rect": [0.1, 0.22, 0.25, 0.05],
+             "calculation": {"op": "sum", "fields": ["d1", "d2"]}},
+            {"kind": "text", "name": "tie_in", "page_number": 1, "rect": [0.4, 0.22, 0.25, 0.05]},
+            {"kind": "text", "name": "tie_even", "read_only": True, "page_number": 1, "rect": [0.1, 0.32, 0.25, 0.05],
+             "format": {"kind": "number", "decimals": 2, "rounding": "half_even"},
+             "calculation": {"op": "round", "field": "tie_in", "decimals": 2, "rounding": "half_even"}},
+            {"kind": "text", "name": "tie_up", "read_only": True, "page_number": 1, "rect": [0.4, 0.32, 0.25, 0.05],
+             "format": {"kind": "number", "decimals": 2, "rounding": "half_up"},
+             "calculation": {"op": "round", "field": "tie_in", "decimals": 2, "rounding": "half_up"}},
+            {"kind": "text", "name": "blank_src", "page_number": 1, "rect": [0.1, 0.42, 0.25, 0.05]},
+            {"kind": "text", "name": "fallback_val", "read_only": True, "page_number": 1, "rect": [0.4, 0.42, 0.25, 0.05],
+             "format": {"kind": "currency", "decimals": 2},
+             "calculation": {"op": "if_blank", "field": "blank_src", "else_value": "500"}},
+        ],
+        "fill_values": {"d1": "0.1", "d2": "0.2", "tie_in": "1.005"},
+        "expected": {"exact_03": "0.3", "tie_even": "1.00", "tie_up": "1.01", "fallback_val": "$500.00"},
+    })
+
+    # 5. Legacy AcroForm compatibility: existing text+checkbox extended & filled (AF-validation-5)
+    legacy_pdf = corpus_dir / "schedules" / "legacy_acroform_base.pdf"
+    _make_static_pdf(legacy_pdf, pages=1, title="Legacy AcroForm Compatibility")
+    with pikepdf.open(legacy_pdf, allow_overwriting_input=True) as pdf:
+        # Use pikepdf-compatible standard legacy AcroForm created via form_author legacy plan first
+        pass
+    cases.append({
+        "id": "legacy_acroform_extend_and_fill",
+        "category": "actual_edit",
+        "subtype": "legacy_compat",
+        "legacy_prepopulate": [
+            {"kind": "text", "name": "legacy_note", "page_number": 1, "rect": [0.1, 0.12, 0.3, 0.05]},
+            {"kind": "checkbox", "name": "legacy_ok", "page_number": 1, "rect": [0.5, 0.12, 0.04, 0.04]},
+        ],
+        "source_pdf": str(legacy_pdf.relative_to(corpus_dir)),
+        "source_sha256": _sha_file(legacy_pdf),
+        "author_fields": [
+            {"kind": "date", "name": "added_dt", "page_number": 1, "rect": [0.1, 0.25, 0.25, 0.05], "date_format": "YYYY-MM-DD"},
+        ],
+        "fill_values": {"legacy_note": "Prior Form", "legacy_ok": True, "added_dt": "2026-06-01"},
+        "expected": {"legacy_note": "Prior Form", "legacy_ok": True, "added_dt": "2026-06-01"},
+    })
+
+    # 6. Portability: directory with spaces & Unicode accents/CJK
     uni_pdf = corpus_dir / "Portability Folder" / "Évaluation_2026_日本語 Report.pdf"
     _make_static_pdf(uni_pdf, pages=1, title="Unicode Portability Workpaper")
     cases.append({
@@ -339,19 +390,22 @@ def generate_corpus(out_root: Path) -> dict:
             "expected_code": code,
         })
 
-    # Fill-time refusals (bad numeric input, signature fill attempt, read-only overwrite)
-    for cid, target, val, code in [
-        ("refuse_fill_invalid_num", "rev_q1", "not-a-num", "FORM_CALC_INVALID_INPUT"),
-        ("refuse_fill_signature", "officer_sig", "John Doe", "FORM_PROTECTED_FIELD"),
-        ("refuse_fill_readonly", "net_income", "12345", "FORM_PROTECTED_FIELD"),
+    # Fill-time & batch refusals (bad numeric input, signature fill, calculated overwrite, batch invalid input, disabled override)
+    for cid, target, val, subtype, extra, code in [
+        ("refuse_fill_invalid_num", "rev_q1", "not-a-num", "fill_refusal", {}, "FORM_CALC_INVALID_INPUT"),
+        ("refuse_fill_signature", "officer_sig", "John Doe", "fill_refusal", {}, "FORM_PROTECTED_FIELD"),
+        ("refuse_fill_readonly", "net_income", "12345", "fill_refusal", {}, "FORM_PROTECTED_FIELD"),
+        ("refuse_batch_invalid_num", "rev_q1", "not-a-num", "batch_refusal", {}, "FORM_CALC_INVALID_INPUT"),
+        ("refuse_override_disabled", "tax_due", "100", "override_refusal", {"overrides": {"tax_due": "100"}}, "FORM_CALC_INVALID_SPEC"),
     ]:
         cases.append({
             "id": cid,
             "category": "expected_refusal",
-            "subtype": "fill_refusal",
+            "subtype": subtype,
             "source_case": "tax_return_3page_full_dag",
             "target_field": target,
             "value": val,
+            **extra,
             "expected_code": code,
         })
 

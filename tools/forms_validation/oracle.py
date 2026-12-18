@@ -1,17 +1,17 @@
 """Independent multi-reader verification oracle for authored/filled PDFs.
 
 Checks saved PDFs using:
-1. pypdf (independent AcroForm /Fields, /V, /AP, /Annots tab order, /Tabs, /Outlines, /StructTreeRoot)
-2. PDFium (pypdfium2 independent form init + rendering + appearance text + visual pixel diffs)
-3. Poppler (pdftoppm & pdfinfo CLI independent rendering and document metadata)
-4. Apple PDFKit / Quartz (PyObjC independent annotation/widget inspection on macOS)
+1. pypdf (independent AcroForm /Fields, /V, /AP /N literal text, /Annots tab order, /SigFlags)
+2. PDFium (pypdfium2 render_and_pixel_diff: independent form init, page geometry, visual pixel diff)
+3. Poppler (pdftoppm & pdfinfo info_and_render_smoke: independent C++ rendering & metadata)
+4. Apple PDFKit / Quartz (PyObjC independent native annotation count & widget value verification on macOS)
 5. Adobe Acrobat status (read-only binary check; NEVER launches GUI or activation)
 """
 from __future__ import annotations
 
 from hashlib import sha256
-import math
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -79,7 +79,7 @@ def _pdfium_verify(pdf_path: Path, source_path: Path | None, expected: dict) -> 
                         changed_pages += 1
                 if changed_pages == 0 and expected.get("values"):
                     raise OracleFailure("pdfium_no_visual_change", "expected visual form rendering difference")
-    return {"reader": "pypdfium2", "status": "PASS", "pages": page_count}
+    return {"reader": "pypdfium2", "status": "PASS", "check_level": "render_and_pixel_diff", "pages": page_count}
 
 
 def _poppler_verify(pdf_path: Path) -> dict:
@@ -99,10 +99,10 @@ def _poppler_verify(pdf_path: Path) -> dict:
         pngs = list(Path(td).glob("page-*.png"))
         if not pngs:
             raise OracleFailure("poppler_no_output", "pdftoppm produced no PNG files")
-    return {"reader": "Poppler", "status": "PASS", "rendered_pages": len(pngs)}
+    return {"reader": "Poppler", "status": "PASS", "check_level": "info_and_render_smoke", "rendered_pages": len(pngs)}
 
 
-def _pdfkit_verify(pdf_path: Path, expected_values: dict) -> dict:
+def _pdfkit_verify(pdf_path: Path, expected_values: dict, option_labels: dict[str, dict[str, str]]) -> dict:
     try:
         from Foundation import NSURL  # type: ignore
         import Quartz  # type: ignore
@@ -113,7 +113,8 @@ def _pdfkit_verify(pdf_path: Path, expected_values: dict) -> dict:
     if doc is None:
         raise OracleFailure("pdfkit_open", "PDFKit returned None for PDFDocument")
     annot_count = 0
-    widget_values: dict[str, str] = {}
+    widget_values: dict[str, list[str]] = {}
+    button_states: dict[str, list[int]] = {}
     for idx in range(doc.pageCount()):
         page = doc.pageAtIndex_(idx)
         annots = page.annotations() or []
@@ -123,37 +124,84 @@ def _pdfkit_verify(pdf_path: Path, expected_values: dict) -> dict:
                 fn = a.fieldName()
                 val = a.widgetStringValue()
                 if fn:
-                    widget_values[str(fn)] = "" if val is None else str(val)
+                    key = str(fn)
+                    widget_values.setdefault(key, []).append("" if val is None else str(val))
+                    button_states.setdefault(key, []).append(int(a.buttonWidgetState()))
     if annot_count == 0 and expected_values:
         raise OracleFailure("pdfkit_no_annots", "PDFKit saw zero annotations")
-    return {"reader": "Apple PDFKit/Quartz", "status": "PASS", "annotations": annot_count}
+    for fname, exp in expected_values.items():
+        if fname not in widget_values:
+            raise OracleFailure("pdfkit_missing_field", f"PDFKit missing field {fname}")
+        vals = widget_values[fname]
+        if isinstance(exp, bool):
+            states = button_states.get(fname, [])
+            want_on = 1 if exp else 0
+            if not any((s == want_on) or (vals[i] in (("/Yes", "Yes") if exp else ("/Off", "Off", ""))) for i, s in enumerate(states)):
+                raise OracleFailure("pdfkit_checkbox_mismatch", f"{fname}: PDFKit saw {vals} / states={states}, expected {exp}")
+        elif fname in option_labels:
+            allowed_strs = {exp, option_labels[fname].get(str(exp), str(exp))}
+            if not any(v in allowed_strs or (v == "" and str(exp) in allowed_strs) for v in vals) and not any(button_states.get(fname, [])):
+                raise OracleFailure("pdfkit_choice_mismatch", f"{fname}: PDFKit saw {vals}, expected {allowed_strs}")
+        else:
+            if not all(v == str(exp) for v in vals):
+                raise OracleFailure("pdfkit_value_mismatch", f"{fname}: PDFKit saw {vals}, expected '{exp}'")
+    return {"reader": "Apple PDFKit/Quartz", "status": "PASS", "check_level": "widget_values", "annotations": annot_count}
+
+
+def _decode_pdf_literal(raw: str, start: int) -> tuple[str, int]:
+    j = start + 1
+    buf: list[str] = []
+    while j < len(raw):
+        ch = raw[j]
+        if ch == "\\" and j + 1 < len(raw):
+            nxt = raw[j + 1]
+            if "0" <= nxt <= "7":
+                oct_digits = nxt
+                k = j + 2
+                while k < len(raw) and k < j + 4 and "0" <= raw[k] <= "7":
+                    oct_digits += raw[k]
+                    k += 1
+                buf.append(chr(int(oct_digits, 8)))
+                j = k
+                continue
+            esc_map = {"n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f"}
+            buf.append(esc_map.get(nxt, nxt))
+            j += 2
+            continue
+        if ch == ")":
+            return "".join(buf), j + 1
+        buf.append(ch)
+        j += 1
+    return "".join(buf), j
 
 
 def _extract_ap_text(ap_stream) -> str:
-    """Parse exact Tj literal text from a saved widget normal appearance stream."""
+    """Parse exact Tj and TJ literal text (with octal escapes) from a widget normal appearance stream."""
     raw = ap_stream.read_bytes().decode("latin1", errors="replace")
     parts: list[str] = []
-    # Match simple PDF literal strings before Tj
     i = 0
     while i < len(raw):
         if raw[i] == "(":
-            j = i + 1
-            buf = []
-            while j < len(raw):
-                ch = raw[j]
-                if ch == "\\" and j + 1 < len(raw):
-                    nxt = raw[j + 1]
-                    buf.append(nxt)
-                    j += 2
-                    continue
-                if ch == ")":
-                    break
-                buf.append(ch)
-                j += 1
-            after = raw[j + 1:j + 10].lstrip()
+            txt, nxt = _decode_pdf_literal(raw, i)
+            after = raw[nxt:nxt + 12].lstrip()
             if after.startswith("Tj"):
-                parts.append("".join(buf))
-            i = j + 1
+                parts.append(txt)
+            i = nxt
+        elif raw[i] == "[":
+            end_arr = raw.find("]", i + 1)
+            if end_arr > i and raw[end_arr + 1:end_arr + 12].lstrip().startswith("TJ"):
+                seg = []
+                k = i + 1
+                while k < end_arr:
+                    if raw[k] == "(":
+                        lit, k = _decode_pdf_literal(raw, k)
+                        seg.append(lit)
+                    else:
+                        k += 1
+                parts.append("".join(seg))
+                i = end_arr + 1
+                continue
+            i += 1
         else:
             i += 1
     return "".join(parts)
@@ -167,8 +215,27 @@ def verify_pdf_contract(pdf_path: Path, *, source_path: Path | None = None, expe
         raise OracleFailure("pypdf_encrypted", "Saved PDF unexpectedly encrypted")
     fields = reader.get_fields() or {}
 
-    # 1. Verify expected field values & export consistency & AP text consistency
     values_spec = expected.get("values", {})
+    option_labels: dict[str, dict[str, str]] = {}
+
+    # 1. Verify expected field values independently via pypdf first
+    for name, exp_val in values_spec.items():
+        if name not in fields:
+            raise OracleFailure("pypdf_missing_field", f"pypdf missing field {name}")
+        py_v = fields[name].get("/V")
+        if isinstance(exp_val, bool):
+            want_py = "/Yes" if exp_val else "/Off"
+            if str(py_v) != want_py:
+                raise OracleFailure("pypdf_checkbox_mismatch", f"{name}: pypdf got {py_v}, expected {want_py}")
+        elif str(fields[name].get("/FT", "")) == "/Btn":
+            want_py = f"/{exp_val}" if exp_val else "/Off"
+            if str(py_v) != want_py:
+                raise OracleFailure("pypdf_radio_mismatch", f"{name}: pypdf got {py_v}, expected {want_py}")
+        else:
+            if ("" if py_v is None else str(py_v)) != str(exp_val):
+                raise OracleFailure("pypdf_value_mismatch", f"{name}: pypdf got '{py_v}', expected '{exp_val}'")
+
+    # 2. Cross-check pikepdf tree, /AP streams, geometry, tab order, signatures, and optional widget rects
     with pikepdf.open(pdf_path) as pike:
         acro = pike.Root.get(pikepdf.Name("/AcroForm"))
         if acro is None:
@@ -183,7 +250,6 @@ def verify_pdf_contract(pdf_path: Path, *, source_path: Path | None = None, expe
             if len(non_widgets) < expected["preserve_non_widget_annots"]:
                 raise OracleFailure("annots_lost", "Existing non-widget annotation was dropped")
 
-        # Verify tab order on page 1 if expected
         if expected.get("tab_order_names_p1"):
             p0_widgets = [a for a in pike.pages[0].obj.get(pikepdf.Name("/Annots"), [])
                           if a.get(pikepdf.Name("/Subtype")) == pikepdf.Name("/Widget")]
@@ -194,7 +260,6 @@ def verify_pdf_contract(pdf_path: Path, *, source_path: Path | None = None, expe
             if actual_order != expected["tab_order_names_p1"]:
                 raise OracleFailure("tab_order_mismatch", f"expected {expected['tab_order_names_p1']}, got {actual_order}")
 
-        # Verify blank signature fields NEVER claim a signature
         for sig_name in expected.get("unsigned_signatures", []):
             sig_obj = next((f for f in acro.Fields if str(f.get(pikepdf.Name("/T"))) == sig_name), None)
             if sig_obj is None:
@@ -202,10 +267,9 @@ def verify_pdf_contract(pdf_path: Path, *, source_path: Path | None = None, expe
             if pikepdf.Name("/V") in sig_obj or pikepdf.Name("/ByteRange") in sig_obj or pikepdf.Name("/SigFlags") in acro:
                 raise OracleFailure("false_signature_claim", f"Blank signature field {sig_name} carries signature claim keys")
 
-        # Verify every field's /V agrees with pypdf and with its rendered /AP /N stream text
         pike_by_name = {str(f.get(pikepdf.Name("/T"))): f for f in acro.Fields if pikepdf.Name("/T") in f}
         for name, exp_val in values_spec.items():
-            if name not in fields or name not in pike_by_name:
+            if name not in pike_by_name:
                 raise OracleFailure("missing_field", f"Field {name} missing from reopened tree")
             pf = pike_by_name[name]
             ft = pf.get(pikepdf.Name("/FT"))
@@ -213,16 +277,17 @@ def verify_pdf_contract(pdf_path: Path, *, source_path: Path | None = None, expe
                 want = pikepdf.Name("/Yes") if exp_val else pikepdf.Name("/Off")
                 if pf.get(pikepdf.Name("/V")) != want:
                     raise OracleFailure("checkbox_value_mismatch", f"{name}: expected {want}, got {pf.get(pikepdf.Name('/V'))}")
-            elif ft == pikepdf.Name("/Btn"):  # radio
+            elif ft == pikepdf.Name("/Btn"):
                 want = pikepdf.Name("/" + exp_val) if exp_val else pikepdf.Name("/Off")
                 if pf.get(pikepdf.Name("/V")) != want:
                     raise OracleFailure("radio_value_mismatch", f"{name}: expected {want}, got {pf.get(pikepdf.Name('/V'))}")
+                option_labels[name] = {str(k.get(pikepdf.Name("/TU"), "")): str(k.get(pikepdf.Name("/TU"), "")) for k in pf.get(pikepdf.Name("/Kids"), [])}
             elif ft == pikepdf.Name("/Ch"):
                 actual_v = str(pf.get(pikepdf.Name("/V"), ""))
                 if actual_v != exp_val:
                     raise OracleFailure("dropdown_export_mismatch", f"{name}: expected export '{exp_val}', got '{actual_v}'")
-                # Check /AP displays the corresponding label
                 opt_map = {str(o[0]): str(o[1]) for o in pf.get(pikepdf.Name("/Opt"), []) if len(o) == 2}
+                option_labels[name] = opt_map
                 expected_disp = opt_map.get(exp_val, exp_val)
                 widget_obj = pf.Kids[0] if pikepdf.Name("/Kids") in pf else pf
                 ap_text = _extract_ap_text(widget_obj.AP.N)
@@ -238,16 +303,28 @@ def verify_pdf_contract(pdf_path: Path, *, source_path: Path | None = None, expe
                     if ap_text != exp_val:
                         raise OracleFailure("appearance_stream_mismatch", f"{name}: AP shows '{ap_text}', expected '{exp_val}'")
 
-    # Independent rendering / reader inspections
+        # Check expected widget count & normalized bounding rects across all widgets if provided
+        for name, exp_rects in expected.get("widget_rects", {}).items():
+            pf = pike_by_name.get(name)
+            if pf is None:
+                raise OracleFailure("missing_field", f"Missing field {name} for rect check")
+            widgets = list(pf.Kids) if pikepdf.Name("/Kids") in pf else [pf]
+            if len(widgets) != len(exp_rects):
+                raise OracleFailure("widget_count_mismatch", f"{name}: expected {len(exp_rects)} widgets, got {len(widgets)}")
+            for w_idx, (w, er) in enumerate(zip(widgets, exp_rects)):
+                actual_r = [float(x) for x in w.Rect]
+                if any(abs(a - b) > 1.0 for a, b in zip(actual_r, er)):
+                    raise OracleFailure("widget_rect_mismatch", f"{name}[{w_idx}]: expected {er}, got {actual_r}")
+
     pdfium_res = _pdfium_verify(pdf_path, source_path, expected)
     poppler_res = _poppler_verify(pdf_path)
-    pdfkit_res = _pdfkit_verify(pdf_path, values_spec)
+    pdfkit_res = _pdfkit_verify(pdf_path, values_spec, option_labels)
     acrobat_res = _check_adobe_acrobat_status()
 
     return {
         "sha256": sha256(pdf_path.read_bytes()).hexdigest(),
         "readers": {
-            "pypdf": {"reader": "pypdf", "status": "PASS", "field_count": len(fields)},
+            "pypdf": {"reader": "pypdf", "status": "PASS", "check_level": "structure_and_values", "field_count": len(fields)},
             "pypdfium2": pdfium_res,
             "poppler": poppler_res,
             "pdfkit": pdfkit_res,

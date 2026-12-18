@@ -75,7 +75,7 @@ def run_author_flow(page, src: Path, out_authored: Path):
     assert '125%' in panel.locator('.form-author-toolbar').inner_text()
 
     # Move income_b down cleanly so it does not overlap
-    panel.locator('[aria-label^="Top edge, points from top"]').fill('140')
+    panel.locator('[aria-label^="Top edge, points from top"]').fill('115')
 
     # 3. Add total_rev calculated sum(income_a, income_b)
     panel.locator('#form-author-add-text').click()
@@ -83,21 +83,41 @@ def run_author_flow(page, src: Path, out_authored: Path):
     panel.locator('#form-author-format-kind').select_option('currency')
     panel.locator('#form-author-calc-op').select_option('sum')
     panel.locator('#form-author-calc-fields').fill('income_a, income_b')
-    panel.locator('[aria-label^="Top edge, points from top"]').fill('210')
+    panel.locator('[aria-label^="Top edge, points from top"]').fill('170')
 
-    # 4. Add date field & blank unsigned signature slot cleanly positioned
+    # 4. Add date, checkbox, dropdown, radio (with keyboard move), and blank signature
     panel.locator('#form-author-add-date').click()
     panel.locator('#form-author-field-name').fill('close_date')
     panel.locator('#form-author-date-format').select_option('MM/DD/YYYY')
+    panel.locator('[aria-label^="Top edge, points from top"]').fill('225')
+
+    panel.locator('#form-author-add-checkbox').click()
+    panel.locator('#form-author-field-name').fill('reviewed')
     panel.locator('[aria-label^="Top edge, points from top"]').fill('280')
+
+    panel.locator('#form-author-add-dropdown').click()
+    panel.locator('#form-author-field-name').fill('entity_type')
+    panel.locator('[aria-label^="Top edge, points from top"]').fill('330')
+
+    panel.locator('#form-author-add-radio').click()
+    panel.locator('#form-author-field-name').fill('basis')
+    panel.locator('[aria-label^="Top edge, points from top"]').fill('390')
+    panel.locator('[data-kind="radio"]').nth(1).focus()
+    panel.locator('[aria-label^="Top edge, points from top"]').fill('390')
+    # Test keyboard arrow key move on individual radio option box (AF-createUI2-4)
+    radio_opt = panel.locator('[data-kind="radio"]').first
+    before_aria = radio_opt.get_attribute('aria-label')
+    radio_opt.focus()
+    radio_opt.press('ArrowDown')
+    assert radio_opt.get_attribute('aria-label') != before_aria
 
     panel.locator('#form-author-add-signature').click()
     panel.locator('#form-author-field-name').fill('prep_sig')
-    panel.locator('[aria-label^="Top edge, points from top"]').fill('350')
+    panel.locator('[aria-label^="Top edge, points from top"]').fill('460')
 
-    # 5. Toggle Tab Order view & verify badges
+    # 5. Toggle Tab Order view & verify badges (5 single boxes + dropdown + checkbox + 2 radio options = 9 badges)
     panel.locator('#form-author-tab-toggle').click()
-    assert panel.locator('.form-author-tab-badge').count() == 5
+    assert panel.locator('.form-author-tab-badge').count() == 9
 
     # 6. Run Draft Fill-Mode Test in memory before saving
     panel.locator('#form-author-test-draft').click()
@@ -113,7 +133,10 @@ def run_author_flow(page, src: Path, out_authored: Path):
     assert not out_authored.exists(), 'Draft fill test must not write to disk'
     draft_panel.get_by_role('button', name='Return to editor').click()
 
-    # 7. Preview & Save
+    # 7. Preview -> Change fields -> Preview -> Save
+    panel.locator('#form-author-preview').click()
+    panel.locator('#form-author-preview-region').wait_for(timeout=30000)
+    panel.locator('#form-author-change').click()
     panel.locator('#form-author-preview').click()
     panel.locator('#form-author-preview-region').wait_for(timeout=30000)
     panel.locator('#form-author-save').click()
@@ -142,7 +165,7 @@ def run_copy_and_override_flow(page, authored_pdf: Path, filled_pdf: Path):
     select_by_name('prep_sig')
     assert 'Unsigned blank signature placeholder' in panel.locator('.form-copy-editor').inner_text()
 
-    # Fill inputs + queue
+    # Fill all editable field kinds + queue
     for fname, val in [('income_a', '200'), ('income_b', '150')]:
         select_by_name(fname)
         panel.get_by_role('textbox', name='New text').fill(val)
@@ -150,21 +173,53 @@ def run_copy_and_override_flow(page, authored_pdf: Path, filled_pdf: Path):
     select_by_name('close_date')
     panel.get_by_role('textbox', name='New date').fill('2026-04-15')
     panel.get_by_role('button', name='Add to queue').click()
+    select_by_name('reviewed')
+    panel.get_by_role('checkbox', name='New checkbox value').check()
+    panel.get_by_role('button', name='Add to queue').click()
+    select_by_name('entity_type')
+    panel.get_by_label('Dropdown selection').select_option('opt2')
+    panel.get_by_role('button', name='Add to queue').click()
+    select_by_name('basis')
+    panel.get_by_role('radio', name='No').check()
+    panel.get_by_role('button', name='Add to queue').click()
 
-    # Run standalone recalculation preview before full preview
+    # Queue manual override on total_rev & check recalculation preview
+    select_by_name('total_rev')
+    panel.get_by_role('textbox', name='Override calculated value').fill('999')
+    panel.get_by_role('button', name='Queue override').click()
     panel.get_by_role('button', name='Preview recalculation').click()
     recalc_box = panel.get_by_role('region', name='Recalculation preview')
     recalc_box.wait_for(timeout=30000)
-    assert '$350.00' in recalc_box.inner_text()
+    assert '$999.00' in recalc_box.inner_text() and '$350.00' in recalc_box.inner_text()
 
-    # Full visual preview & save
-    panel.get_by_role('button', name='Preview filled form (3 fields)').click()
+    # Full visual preview & save filled+overridden copy
+    panel.get_by_role('button', name='Preview filled form (6 fields)').click()
+    preview = panel.get_by_role('region', name='Filled form preview')
+    preview.wait_for(timeout=30000)
+    assert '$999.00' in preview.inner_text()
+    preview.get_by_role('button', name='Save filled copy…').click()
+    panel.get_by_text('Filled form copy saved').wait_for(timeout=30000)
+    assert filled_pdf.exists() and sha256(authored_pdf.read_bytes()).hexdigest() == authored_before
+    panel.get_by_role('button', name='Done').click()
+
+
+def run_reset_override_flow(page, filled_pdf: Path, reset_pdf: Path):
+    filled_before = sha256(filled_pdf.read_bytes()).hexdigest()
+    click_pdf_tool(page, '.form-copy-trigger')
+    panel = page.locator('.form-copy-workspace')
+    panel.wait_for(timeout=30000)
+    panel.get_by_role('button', name='Choose a PDF form…').click()
+    panel.locator('.form-copy-field-list button').first.wait_for(timeout=30000)
+    panel.locator('.form-copy-field-list button').filter(has_text='total_rev').click()
+    assert '$999.00' in panel.locator('.form-copy-calc-box').inner_text()
+    panel.get_by_role('button', name='Reset to calculated').click()
+    panel.get_by_role('button', name='Preview filled form').click()
     preview = panel.get_by_role('region', name='Filled form preview')
     preview.wait_for(timeout=30000)
     assert '$350.00' in preview.inner_text()
     preview.get_by_role('button', name='Save filled copy…').click()
     panel.get_by_text('Filled form copy saved').wait_for(timeout=30000)
-    assert filled_pdf.exists() and sha256(authored_pdf.read_bytes()).hexdigest() == authored_before
+    assert reset_pdf.exists() and sha256(filled_pdf.read_bytes()).hexdigest() == filled_before
     panel.get_by_role('button', name='Done').click()
 
 
@@ -173,6 +228,7 @@ def main() -> int:
         binder, static_src = make_fixtures(root)
         authored_pdf = root / 'authored.pdf'
         filled_pdf = root / 'filled.pdf'
+        reset_pdf = root / 'reset.pdf'
         with hidden_electron(APP, None, root / 'profile-author', {
             'WPT_DEV_OPEN': str(binder),
             'WPT_DEV_FORM_AUTHOR_SOURCE': str(static_src),
@@ -187,22 +243,36 @@ def main() -> int:
         }) as page:
             run_copy_and_override_flow(page, authored_pdf, filled_pdf)
 
-        # Independently verify desktop-produced PDF with multi-reader oracle
+        with hidden_electron(APP, None, root / 'profile-reset', {
+            'WPT_DEV_OPEN': str(binder),
+            'WPT_DEV_FORM_COPY_SOURCE': str(filled_pdf),
+            'WPT_DEV_FORM_COPY_SAVE': str(reset_pdf),
+        }) as page:
+            run_reset_override_flow(page, filled_pdf, reset_pdf)
+
+        # Independently verify desktop-produced PDFs with multi-reader oracle
         check = subprocess.run([str(PYTHON), '-c', '''
 import pathlib, sys
 sys.path.insert(0, sys.argv[1])
 from tools.forms_validation.oracle import verify_pdf_contract
-res = verify_pdf_contract(pathlib.Path(sys.argv[2]), source_path=pathlib.Path(sys.argv[3]), expected={
-    'values': {'income_a': '$200.00', 'income_b': '$150.00', 'total_rev': '$350.00', 'close_date': '04/15/2026'},
+ov_res = verify_pdf_contract(pathlib.Path(sys.argv[2]), source_path=pathlib.Path(sys.argv[3]), expected={
+    'values': {'income_a': '$200.00', 'income_b': '$150.00', 'total_rev': '$999.00', 'close_date': '04/15/2026',
+               'reviewed': True, 'entity_type': 'opt2', 'basis': 'no'},
+    'unsigned_signatures': ['prep_sig'],
+})
+rst_res = verify_pdf_contract(pathlib.Path(sys.argv[4]), source_path=pathlib.Path(sys.argv[2]), expected={
+    'values': {'income_a': '$200.00', 'income_b': '$150.00', 'total_rev': '$350.00', 'close_date': '04/15/2026',
+               'reviewed': True, 'entity_type': 'opt2', 'basis': 'no'},
     'unsigned_signatures': ['prep_sig'],
 })
 for name in ('pypdf', 'pypdfium2', 'poppler', 'pdfkit'):
-    assert res['readers'][name]['status'] == 'PASS', res['readers'][name]
-print('ORACLE_READERS_OK:', {k: v['status'] for k, v in res['readers'].items()})
-''', str(REPO), str(filled_pdf), str(authored_pdf)], cwd=ENGINE, capture_output=True, text=True, timeout=60)
+    assert ov_res['readers'][name]['status'] == 'PASS', ov_res['readers'][name]
+    assert rst_res['readers'][name]['status'] == 'PASS', rst_res['readers'][name]
+print('ORACLE_READERS_OK:', {k: v['status'] for k, v in rst_res['readers'].items()})
+''', str(REPO), str(filled_pdf), str(authored_pdf), str(reset_pdf)], cwd=ENGINE, capture_output=True, text=True, timeout=60)
         assert check.returncode == 0, check.stderr or check.stdout
         print(check.stdout.strip())
-    print('PASS verify-advanced-forms-desktop: hidden real Electron Create (6 kinds, undo/redo, dup, zoom, draft fill) + Fill (recalc preview, dependency nav, save) + multi-reader oracle OK')
+    print('PASS verify-advanced-forms-desktop: hidden real Electron Create (all 6 kinds, keyboard radio, undo/redo, dup, zoom, draft fill) + Fill (override, recalc, reset, save/reopen) + multi-reader oracle OK')
     return 0
 
 
