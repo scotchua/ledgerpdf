@@ -144,6 +144,28 @@ c.save()
   }, /FORM_SOURCE_CHANGED/, 'replay with modified plan')
   assert.equal(sha(source), srcSha, 'source mutated after replay refusal')
 
+  // Same-count option label swap/reorder and real page/tab swaps (rects unchanged) must not reuse a stale previewId
+  const byFieldName = (name, patch) => fields.map((f) => f.name === name ? patch(structuredClone(f)) : f)
+  const replayTampers = [
+    ['dropdown label swap', byFieldName('status', (f) => ({ ...f, options: [
+      { value: 'S', label: 'Married Joint' }, { value: 'MFJ', label: 'Single' }] }))],
+    ['radio option reorder', byFieldName('basis', (f) => ({ ...f, options: [...f.options].reverse() }))],
+    ['radio option tab swap', byFieldName('basis', (f) => ({ ...f, options: [
+      { ...f.options[0], tabIndex: f.options[1].tabIndex }, { ...f.options[1], tabIndex: f.options[0].tabIndex }] }))],
+    ['field tab swap', fields.map((f) => f.name === 'rev_a' ? { ...f, tabIndex: 1 } : f.name === 'rev_b' ? { ...f, tabIndex: 0 } : f)],
+    ['field page swap', byFieldName('signer', (f) => ({ ...f, pageNumber: 1 }))]
+  ]
+  for (const [label, tampered] of replayTampers) {
+    assert.equal(tampered.length, fields.length, `${label}: field count changed`)
+    const out = path.join(root, `tampered-${label.replace(/\W+/g, '-')}.pdf`)
+    await fail('form_author_apply', {
+      path: source, expectedSha256: srcSha, fields: tampered, previewPageNumber: 1,
+      tabOrderMode: 'explicit', previewId: aPrev.previewId, output: out
+    }, /^FORM_SOURCE_CHANGED$/, `replay with ${label}`)
+    assert(!existsSync(out), `${label}: output written`)
+    assert.equal(sha(source), srcSha, `${label}: source mutated`)
+  }
+
   // Unauthorized source outside approved root (AF-tests-2 & AF-tests-4 exact single code)
   const outsideSha = sha(outside)
   await fail('form_author_preview', {

@@ -308,7 +308,170 @@ print(json.dumps(out))
   assert.throws(() => parseFormAuthorPreview(badDefault, reqAuthor, 1, sha, 'row'), /FORM_SOURCE_CHANGED/)
   assert.throws(() => parseFormAuthorApply({ ...subOptVal, output_path: '/tmp/out.pdf', output_sha256: sha }, reqAuthor, 1, sha, pid, 'row'), /FORM_SOURCE_CHANGED/)
 
-  console.log('PASS verify-forms-contracts: BigInt/calendar valuesMatchFormRequest, percent live Python parity, calcPreview/override guards, AF-agent-4 substitutions & error mappings OK')
+  // Same-count option label swap and reorder (values, rects and tabs otherwise untouched)
+  const subOptLabels = structuredClone(validEcho)
+  subOptLabels.fields[0].options[0].label = 'Opt B'
+  subOptLabels.fields[0].options[1].label = 'Opt A'
+  assert.throws(() => parseFormAuthorPreview(subOptLabels, reqAuthor, 1, sha, 'row'), /FORM_SOURCE_CHANGED/)
+  const subOptOrder = structuredClone(validEcho); subOptOrder.fields[0].options.reverse()
+  assert.equal(subOptOrder.fields[0].options.length, validEcho.fields[0].options.length)
+  assert.throws(() => parseFormAuthorPreview(subOptOrder, reqAuthor, 1, sha, 'row'), /FORM_SOURCE_CHANGED/)
+  assert.throws(() => parseFormAuthorApply({ ...subOptOrder, output_path: '/tmp/out.pdf', output_sha256: sha }, reqAuthor, 1, sha, pid, 'row'), /FORM_SOURCE_CHANGED/)
+  // Option tab swap and option page swap with an in-range page
+  const subOptTabs = structuredClone(validEcho)
+  subOptTabs.fields[0].options[0].tab_index = 1
+  subOptTabs.fields[0].options[1].tab_index = 0
+  assert.throws(() => parseFormAuthorPreview(subOptTabs, reqAuthor, 1, sha, 'row'), /FORM_SOURCE_CHANGED/)
+  const subOptPage = structuredClone(validEcho); subOptPage.page_count = 2
+  subOptPage.fields[0].options[1].page_number = 2
+  assert.throws(() => parseFormAuthorPreview(subOptPage, reqAuthor, 1, sha, 'row'), /FORM_SOURCE_CHANGED/)
+  // Actual widget page swap (same rect, in-range page) and widget tab swap
+  const realWidgetPage = structuredClone(validEcho); realWidgetPage.page_count = 2
+  realWidgetPage.fields[1].widgets[0].page_number = 2
+  assert.deepEqual(realWidgetPage.fields[1].widgets[0].rect, validEcho.fields[1].widgets[0].rect)
+  assert.throws(() => parseFormAuthorPreview(realWidgetPage, reqAuthor, 1, sha, 'row'), /FORM_SOURCE_CHANGED/)
+  assert.throws(() => parseFormAuthorApply({ ...realWidgetPage, output_path: '/tmp/out.pdf', output_sha256: sha }, reqAuthor, 1, sha, pid, 'row'), /FORM_SOURCE_CHANGED/)
+  const realWidgetTab = structuredClone(validEcho); realWidgetTab.fields[1].widgets[0].tab_index = 0
+  assert.throws(() => parseFormAuthorPreview(realWidgetTab, reqAuthor, 1, sha, 'row'), /FORM_SOURCE_CHANGED/)
+  const noWidgetTab = structuredClone(validEcho); delete noWidgetTab.fields[1].widgets[0].tab_index
+  assert.throws(() => parseFormAuthorPreview(noWidgetTab, reqAuthor, 1, sha, 'row'), /FORM_SOURCE_CHANGED/)
+
+  // 4. Direct MCP guard tests: formBatchMatchesRequest & verifyOverrideReplies (AF-agent-1, AF-agent-8)
+  const mcpCopyBundle = path.join(root, 'mcp-copy.cjs')
+  await build({
+    entryPoints: [fileURLToPath(new URL('../src/mcp/form-copy.ts', import.meta.url))],
+    bundle: true, platform: 'node', format: 'cjs', outfile: mcpCopyBundle, logLevel: 'silent'
+  })
+  const { formBatchMatchesRequest, verifyOverrideReplies, formBatchPreviewSchema, formBatchApplySchema } = require(mcpCopyBundle)
+
+  const codeRect = [0.1, 0.1, 0.2, 0.04]
+  const amtRect = [0.1, 0.2, 0.2, 0.04]
+  const dateRect = [0.1, 0.3, 0.2, 0.04]
+  const isoDateRect = [0.5, 0.3, 0.2, 0.04]
+  const choiceRect = [0.5, 0.1, 0.2, 0.04]
+  const sumRect = [0.5, 0.2, 0.2, 0.04]
+  const currency = { kind: 'currency', decimals: 2, rounding: 'half_up', thousands_sep: true, negative_style: 'parens', currency_symbol: '$' }
+  const codeMeta = { id: 'code-id', label: 'Code', kind: 'text', value: '', rect: codeRect }
+  const amtMeta = { id: 'amt-id', label: 'Amount', name: 'amount', kind: 'text', value: '', rect: amtRect, format: currency }
+  const dateMeta = { id: 'date-id', label: 'Close', name: 'close', kind: 'date', value: '', rect: dateRect, date_format: 'MM/DD/YYYY' }
+  const isoDateMeta = { id: 'iso-id', label: 'Start', name: 'start', kind: 'date', value: '', rect: isoDateRect }
+  const choiceMeta = { id: 'choice-id', label: 'Status', name: 'status', kind: 'choice', value: 'S', rect: choiceRect,
+    options: [{ value: 'S', label: 'Single' }, { value: 'MFJ', label: 'Married Joint' }] }
+  const sumMeta = { id: 'sum-id', label: 'Total', name: 'total', kind: 'text', value: '$10.00', rect: sumRect,
+    read_only: true, allow_override: true, format: currency, calculation: { op: 'sum', fields: ['amount'] } }
+  const lockedMeta = { ...sumMeta, id: 'locked-id', name: 'locked', allow_override: false }
+  const metaById = new Map([codeMeta, amtMeta, dateMeta, isoDateMeta, choiceMeta, sumMeta, lockedMeta].map(m => [m.id, m]))
+  const metaByName = new Map([amtMeta, dateMeta, isoDateMeta, choiceMeta, sumMeta, lockedMeta].map(m => [m.name, m]))
+  const guard = { metaById, metaByName }
+  const row = (meta, after, extra = {}) => ({ page_index: 0, field_id: meta.id, label: meta.label, kind: meta.kind,
+    rect: [...meta.rect], before: meta.value, after,
+    ...(meta.format ? { format: { ...meta.format } } : {}),
+    ...(meta.date_format ? { date_format: meta.date_format } : {}), ...extra })
+  const reply = (rows, extra = {}) => formBatchPreviewSchema.parse({
+    source_sha256: sha, page_count: 2, preview_id: 'prev-1', changes: rows, ...extra })
+  const req = (meta, value, pageNumber = 1) => ({ pageNumber, fieldId: meta.id, value })
+  const without = (obj, key) => { const copy = structuredClone(obj); delete copy[key]; return copy }
+
+  // AF-agent-8: plain text Code '0123' must never accept '123', even when the reply injects a number format
+  const codeReq = [req(codeMeta, '0123')]
+  assert.equal(formBatchMatchesRequest(reply([row(codeMeta, '0123')]), codeReq, guard), true, 'plain text exact echo accepted')
+  assert.equal(formBatchMatchesRequest(reply([row(codeMeta, '123', { format: { kind: 'number', decimals: 0 } })]), codeReq, guard), false,
+    'reply-injected number format must not normalize plain text')
+  assert.equal(formBatchMatchesRequest(reply([row(codeMeta, '0123', { format: { kind: 'number', decimals: 0 } })]), codeReq, guard), false,
+    'reply-injected format on an unformatted field is a substitution')
+  assert.equal(formBatchMatchesRequest(reply([row(codeMeta, '123')]), codeReq, guard), false, 'leading zero dropped')
+  assert.equal(formBatchMatchesRequest(reply([row(codeMeta, '0123', { date_format: 'MM/DD/YYYY' })]), codeReq, guard), false,
+    'reply-injected date_format on plain text refused')
+  // Without independent metadata, the reply's own format is still never trusted
+  assert.equal(formBatchMatchesRequest(reply([row(codeMeta, '123', { format: { kind: 'number', decimals: 0 } })]), codeReq), false)
+  assert.equal(formBatchMatchesRequest(reply([row(codeMeta, '0123')]), codeReq), true)
+  // Same guard across batch apply replies
+  const applyOf = (rows) => formBatchApplySchema.parse({ source_sha256: sha, page_count: 2, preview_id: 'prev-1',
+    changes: rows, output_path: '/tmp/stage.pdf', output_sha256: sha })
+  assert.equal(formBatchMatchesRequest(applyOf([row(codeMeta, '0123')]), codeReq, guard), true)
+  assert.equal(formBatchMatchesRequest(applyOf([row(codeMeta, '123', { format: { kind: 'number', decimals: 0 } })]), codeReq, guard), false)
+
+  // Formatted currency: listed metadata decides; correct canonical values preserved
+  const amtReq = [req(amtMeta, '1200.5')]
+  assert.equal(formBatchMatchesRequest(reply([row(amtMeta, '$1,200.50')]), amtReq, guard), true, 'canonical currency accepted')
+  assert.equal(formBatchMatchesRequest(reply([row(amtMeta, '($42.10)')]), [req(amtMeta, '-42.1')], guard), true, 'parens negative accepted')
+  assert.equal(formBatchMatchesRequest(reply([row(amtMeta, '$1,200.50', { format: { ...currency, decimals: 0 } })]), amtReq, guard), false,
+    'substituted format spec refused')
+  assert.equal(formBatchMatchesRequest(reply([row(amtMeta, '$1,201', { format: { ...currency, decimals: 0 } })]), amtReq, guard), false,
+    'value formatted under substituted spec refused')
+  assert.equal(formBatchMatchesRequest(reply([without(row(amtMeta, '1200.5'), 'format')]), amtReq, guard), false,
+    'dropped format echo refused')
+  assert.equal(formBatchMatchesRequest(reply([row(amtMeta, '$1,200.5')]), amtReq, guard), false, 'non-canonical currency refused')
+  assert.equal(formBatchMatchesRequest(reply([row(amtMeta, '1,200.50', { format: { ...currency, kind: 'number' } })]), amtReq, guard), false,
+    'substituted format domain refused')
+
+  // Dates: listed date_format (or its absence) is authoritative
+  const dateReq = [req(dateMeta, '2026-04-15')]
+  assert.equal(formBatchMatchesRequest(reply([row(dateMeta, '04/15/2026')]), dateReq, guard), true)
+  assert.equal(formBatchMatchesRequest(reply([without(row(dateMeta, '2026-04-15'), 'date_format')]), dateReq, guard), false,
+    'dropped date_format refused')
+  assert.equal(formBatchMatchesRequest(reply([row(dateMeta, '15/04/2026', { date_format: 'DD/MM/YYYY' })]), dateReq, guard), false,
+    'substituted date_format refused')
+  const isoReq = [req(isoDateMeta, '2026-04-15')]
+  assert.equal(formBatchMatchesRequest(reply([row(isoDateMeta, '2026-04-15')]), isoReq, guard), true)
+  assert.equal(formBatchMatchesRequest(reply([row(isoDateMeta, '04/15/2026', { date_format: 'MM/DD/YYYY' })]), isoReq, guard), false,
+    'reply-injected date_format on default ISO field refused')
+  assert.equal(formBatchMatchesRequest(reply([row(isoDateMeta, '2026-04-15', { kind: 'text' })]), isoReq, guard), false, 'kind swap refused')
+
+  // Identity, geometry, page, order and original-value echo
+  assert.equal(formBatchMatchesRequest(reply([row(codeMeta, '0123', { label: 'Other' })]), codeReq, guard), false, 'label swap')
+  assert.equal(formBatchMatchesRequest(reply([row(codeMeta, '0123', { rect: [...amtRect] })]), codeReq, guard), false, 'rect swap')
+  assert.equal(formBatchMatchesRequest(reply([row(codeMeta, '0123', { page_index: 1 })]), codeReq, guard), false, 'page swap')
+  assert.equal(formBatchMatchesRequest(reply([row(codeMeta, '0123', { page_index: 1 })]), [req(codeMeta, '0123', 2)], guard), true,
+    'listed id on requested page 2 accepted')
+  assert.equal(formBatchMatchesRequest(reply([row(codeMeta, '0123', { field_id: 'amt-id' })]), codeReq, guard), false, 'field id swap')
+  assert.equal(formBatchMatchesRequest(reply([row(codeMeta, '0123', { before: 'old' })]), codeReq, guard), false, 'original value not echoed')
+  assert.equal(formBatchMatchesRequest(reply([row(codeMeta, '0123', { field_id: 'ghost' })]),
+    [{ pageNumber: 1, fieldId: 'ghost', value: '0123' }], guard), false, 'unlisted field refused')
+  const two = [req(codeMeta, '0123'), req(amtMeta, '1200.5')]
+  assert.equal(formBatchMatchesRequest(reply([row(codeMeta, '0123'), row(amtMeta, '$1,200.50')]), two, guard), true)
+  assert.equal(formBatchMatchesRequest(reply([row(amtMeta, '$1,200.50'), row(codeMeta, '0123')]), two, guard), false, 'reordered rows')
+  assert.equal(formBatchMatchesRequest(reply([row(codeMeta, '0123')]), two, guard), false, 'dropped row')
+  assert.equal(formBatchMatchesRequest(reply([]), [], guard), false, 'empty plan refused')
+  assert.equal(formBatchMatchesRequest(reply([row(choiceMeta, 'MFJ')]), [req(choiceMeta, 'MFJ')], guard), true)
+  assert.equal(formBatchMatchesRequest(reply([row(choiceMeta, 'X')]), [req(choiceMeta, 'X')], guard), false, 'unlisted choice value')
+  assert.equal(formBatchMatchesRequest(reply([row(choiceMeta, 'Married Joint')]), [req(choiceMeta, 'MFJ')], guard), false, 'label for value')
+
+  // Overrides & resets (AF-agent-1)
+  const ovRow = (meta, after, extra = {}) => ({ name: meta.name, field_id: meta.id, page_index: 0, before: meta.value,
+    after, calculated_value: '$10.00', overridden: true, dependencies: ['amount'], ...extra })
+  const ovOk = [ovRow(sumMeta, '$5.00')]
+  assert.equal(verifyOverrideReplies(ovOk, { total: '5' }, undefined, metaByName), true, 'exact override accepted')
+  assert.equal(verifyOverrideReplies(undefined, undefined, undefined, metaByName), true, 'no override ops')
+  assert.equal(verifyOverrideReplies(ovOk, { total: '6' }, undefined, metaByName), false, 'wrong override value')
+  assert.equal(verifyOverrideReplies([ovRow(sumMeta, '5')], { total: '5' }, undefined, metaByName), false, 'unformatted override echo')
+  assert.equal(verifyOverrideReplies([ovRow(sumMeta, '$5.00', { overridden: false })], { total: '5' }, undefined, metaByName), false,
+    'override flag lie')
+  assert.equal(verifyOverrideReplies([ovRow(sumMeta, '$5.00', { field_id: 'amt-id' })], { total: '5' }, undefined, metaByName), false,
+    'override row field id swap')
+  assert.equal(verifyOverrideReplies([ovRow(sumMeta, '$5.00', { before: '$99.00' })], { total: '5' }, undefined, metaByName), false,
+    'override row original value not echoed')
+  assert.equal(verifyOverrideReplies([], { total: '5' }, undefined, metaByName), false, 'missing override row')
+  assert.equal(verifyOverrideReplies([...ovOk, ...ovOk], { total: '5' }, undefined, metaByName), false, 'duplicate rows')
+  assert.equal(verifyOverrideReplies([{ ...ovRow(sumMeta, '$5.00'), name: 'ghost' }], { ghost: '5' }, undefined, metaByName), false,
+    'unknown override refused')
+  assert.equal(verifyOverrideReplies([ovRow(amtMeta, '$5.00')], { amount: '5' }, undefined, metaByName), false, 'non-calculated override')
+  assert.equal(verifyOverrideReplies([ovRow(lockedMeta, '$5.00')], { locked: '5' }, undefined, metaByName), false, 'override-locked field')
+  assert.equal(verifyOverrideReplies(ovOk, { total: '5' }, ['total'], metaByName), false, 'override and reset overlap')
+  const rstRow = (extra = {}) => ovRow(sumMeta, '$10.00', { overridden: false, ...extra })
+  assert.equal(verifyOverrideReplies([rstRow()], undefined, ['total'], metaByName), true, 'exact reset accepted')
+  assert.equal(verifyOverrideReplies([rstRow({ after: '$5.00' })], undefined, ['total'], metaByName), false, 'reset kept override value')
+  assert.equal(verifyOverrideReplies([rstRow({ overridden: true })], undefined, ['total'], metaByName), false, 'reset flag lie')
+  assert.equal(verifyOverrideReplies([rstRow({ field_id: 'code-id' })], undefined, ['total'], metaByName), false, 'reset row id swap')
+  assert.equal(verifyOverrideReplies([{ ...rstRow(), name: 'ghost' }], undefined, ['ghost'], metaByName), false, 'unknown reset')
+  // Override-only batch through formBatchMatchesRequest
+  assert.equal(formBatchMatchesRequest(reply([], { recalculated: ovOk }), [], { ...guard, overrides: { total: '5' } }), true)
+  assert.equal(formBatchMatchesRequest(reply([], { recalculated: ovOk }), [], { ...guard, overrides: { total: '5', ghost: '1' } }), false,
+    'unknown override in batch refused')
+  assert.equal(formBatchMatchesRequest(reply([], { recalculated: [rstRow({ after: '$5.00' })] }), [], { ...guard, resetOverrides: ['total'] }), false,
+    'wrong reset result in batch refused')
+
+  console.log('PASS verify-forms-contracts: BigInt/calendar valuesMatchFormRequest, percent live Python parity, calcPreview/override guards, AF-agent-4 substitutions, AF-agent-1/8 MCP batch guards & error mappings OK')
 } finally {
   delete process.env.WPT_DEV_FORM_COPY_SOURCE
   await rm(root, { recursive: true, force: true })
