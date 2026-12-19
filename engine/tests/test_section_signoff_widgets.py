@@ -8,10 +8,13 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import zlib
 
 import pikepdf
 from pikepdf import Array, Dictionary, Name, String
 import pypdfium2 as pdfium
+from pypdf import PdfReader
+import pytest
 from PIL import Image, ImageChops
 
 from workpaper_engine import session_store
@@ -757,6 +760,7 @@ def test_ordinary_editable_workpaper_annotations_and_signoff_history_stay_separa
             str(annot.get(Name("/NM"), ""))
             for annot in pdf.pages[1].obj.get(Name("/Annots"), [])
             if annot.get(Name("/Subtype")) == Name("/Text")
+            and session_store.WPT_DATA not in annot
         ]
     assert wpt_count == 3
     assert client_notes == ["client-note-1"]
@@ -902,3 +906,328 @@ def test_bounded_processing_and_conservative_unprovable_widget_evidence(tmp_path
     partial = _open(binder)
     assert partial["changed_evidence_page_ids"] == ["pg_2"]
     assert partial["session"] == state
+
+
+def test_so5b_clearing_acroform_fields_or_unlinking_kids_flags_signed_page(tmp_path):
+    source = _source_with_acroform(tmp_path, amount_value="8,175.00")
+    binder, resaved = tmp_path / "binder.pdf", tmp_path / "resaved.pdf"
+    state = _session()
+    _save(source, binder, state)
+
+    fields_before = PdfReader(binder).get_fields() or {}
+    assert "SignedAmount" in fields_before
+    assert str(fields_before["SignedAmount"].get("/V", "")) == "8,175.00"
+
+    # Honest reopen and resave (with renumbered indirect objects) stay clean and identical.
+    first_digests = _envelope(binder)[session_store.EVIDENCE_SIGNED_WIDGET_KEY]
+    assert _open(binder)["changed_evidence_page_ids"] == []
+    _resave(binder, resaved, state)
+    assert _envelope(resaved)[session_store.EVIDENCE_SIGNED_WIDGET_KEY] == first_digests
+    assert _open(resaved)["changed_evidence_page_ids"] == []
+
+    # Isolated negative test (SO-5b): clear ONLY /AcroForm /Fields while keeping page 2 /Annots intact.
+    cleared_fields = tmp_path / "cleared-fields-only.pdf"
+    with pikepdf.open(binder) as pdf:
+        pdf.Root[Name("/AcroForm")][Name("/Fields")] = Array([])
+        pdf.save(cleared_fields)
+
+    with pikepdf.open(cleared_fields) as pdf:
+        intact_widget = _find_widget(pdf, 1, "SignedAmount")
+        assert str(intact_widget.get(Name("/V"), "")) == "8,175.00"
+    assert "SignedAmount" not in (PdfReader(cleared_fields).get_fields() or {})
+
+    opened_cleared = _open(cleared_fields)
+    assert opened_cleared["changed_evidence_page_ids"] == ["pg_2"]
+    assert opened_cleared["changed_linked_evidence_page_ids"] == []
+    assert opened_cleared["session"] == state
+
+    # Removing only SignedAmount from /AcroForm /Fields while keeping SignedConfirmed and page /Annots intact.
+    dropped_one = tmp_path / "dropped-one-field-only.pdf"
+    with pikepdf.open(binder) as pdf:
+        target_og = _find_widget(pdf, 1, "SignedAmount").objgen
+        pdf.Root[Name("/AcroForm")][Name("/Fields")] = Array([
+            f for f in pdf.Root[Name("/AcroForm")][Name("/Fields")] if f.objgen != target_og
+        ])
+        pdf.save(dropped_one)
+    assert "SignedAmount" not in (PdfReader(dropped_one).get_fields() or {})
+    assert _open(dropped_one)["changed_evidence_page_ids"] == ["pg_2"]
+
+    # Split parent/child widget: unlinking ONLY parent /Kids while leaving /Parent and page /Annots intact.
+    base = _source_with_acroform(tmp_path, name="base.pdf", include_page_two_widgets=False)
+    split_src = tmp_path / "split-src.pdf"
+    with pikepdf.open(base) as pdf:
+        parent = pdf.make_indirect(Dictionary(
+            T=String("SplitAmount"), FT=Name("/Tx"), V=String("8,175.00"),
+        ))
+        child = pdf.make_indirect(Dictionary(
+            Type=Name("/Annot"), Subtype=Name("/Widget"),
+            Rect=Array([320, 250, 460, 276]), F=4, Parent=parent,
+        ))
+        parent[Name("/Kids")] = Array([child])
+        pdf.pages[1].obj[Name("/Annots")] = Array([child])
+        pdf.Root[Name("/AcroForm")] = Dictionary(Fields=Array([parent]))
+        pdf.save(split_src)
+
+    split_binder, split_resaved, unlinked_kids = (
+        tmp_path / "split-binder.pdf",
+        tmp_path / "split-resaved.pdf",
+        tmp_path / "unlinked-kids.pdf",
+    )
+    _save(split_src, split_binder, state)
+    assert _open(split_binder)["changed_evidence_page_ids"] == []
+    _resave(split_binder, split_resaved, state)
+    assert _open(split_resaved)["changed_evidence_page_ids"] == []
+
+    with pikepdf.open(split_binder) as pdf:
+        split_root = pdf.Root[Name("/AcroForm")][Name("/Fields")][0]
+        assert str(split_root.get(Name("/T"), "")) == "SplitAmount"
+        split_root[Name("/Kids")] = Array([])
+        pdf.save(unlinked_kids)
+    opened_unlinked = _open(unlinked_kids)
+    assert opened_unlinked["changed_evidence_page_ids"] == ["pg_2"]
+    assert opened_unlinked["session"] == state
+
+
+def test_so5c_stream_length_precheck_and_unsupported_filters_fail_conservatively(tmp_path, monkeypatch):
+    class _StubStream:
+        def __init__(self, meta: dict, raw_bytes: bytes = b""):
+            self._meta = meta
+            self._raw = raw_bytes
+            self.raw_reads = 0
+            self.decoded_reads = 0
+
+        def get(self, key, default=None):
+            return self._meta.get(key, default)
+
+        def read_raw_bytes(self):
+            self.raw_reads += 1
+            return self._raw
+
+        def read_bytes(self):
+            self.decoded_reads += 1
+            raise AssertionError("unbounded read_bytes must never be called")
+
+    # 1. Precheck /Length and /DL BEFORE calling read_raw_bytes.
+    over_raw_uncompressed = _StubStream({
+        Name("/Length"): session_store._WIDGET_EVIDENCE_MAX_STREAM_BYTES + 1,
+    })
+    with pytest.raises(session_store._WidgetEvidenceUnprovable):
+        session_store._read_widget_stream_bytes(over_raw_uncompressed, {"stream_bytes": 0})
+    assert over_raw_uncompressed.raw_reads == 0
+
+    over_raw_flate = _StubStream({
+        Name("/Filter"): Name("/FlateDecode"),
+        Name("/Length"): session_store._WIDGET_EVIDENCE_MAX_RAW_STREAM_BYTES + 1,
+    })
+    with pytest.raises(session_store._WidgetEvidenceUnprovable):
+        session_store._read_widget_stream_bytes(over_raw_flate, {"stream_bytes": 0})
+    assert over_raw_flate.raw_reads == 0
+
+    over_dl_flate = _StubStream({
+        Name("/Filter"): Name("/FlateDecode"),
+        Name("/Length"): 16,
+        Name("/DL"): session_store._WIDGET_EVIDENCE_MAX_STREAM_BYTES + 1,
+    })
+    with pytest.raises(session_store._WidgetEvidenceUnprovable):
+        session_store._read_widget_stream_bytes(over_dl_flate, {"stream_bytes": 0})
+    assert over_dl_flate.raw_reads == 0
+
+    for bad_len in (-1, True, String("10")):
+        bad_len_stream = _StubStream({Name("/Length"): bad_len})
+        with pytest.raises(session_store._WidgetEvidenceUnprovable):
+            session_store._read_widget_stream_bytes(bad_len_stream, {"stream_bytes": 0})
+        assert bad_len_stream.raw_reads == 0
+
+    # 2. Post-read check remains enforced when /Length is absent or understated.
+    with monkeypatch.context() as mp:
+        mp.setattr(session_store, "_WIDGET_EVIDENCE_MAX_RAW_STREAM_BYTES", 32)
+        payload = zlib.compress(b"x" * 100 + bytes(range(64)))
+        assert len(payload) > 32
+        understated_flate = _StubStream(
+            {Name("/Filter"): Name("/FlateDecode"), Name("/Length"): 8},
+            raw_bytes=payload,
+        )
+        with pytest.raises(session_store._WidgetEvidenceUnprovable):
+            session_store._read_widget_stream_bytes(understated_flate, {"stream_bytes": 0})
+        assert understated_flate.raw_reads == 1
+
+        omitted_len_flate = _StubStream(
+            {Name("/Filter"): Name("/FlateDecode")},
+            raw_bytes=payload,
+        )
+        with pytest.raises(session_store._WidgetEvidenceUnprovable):
+            session_store._read_widget_stream_bytes(omitted_len_flate, {"stream_bytes": 0})
+        assert omitted_len_flate.raw_reads == 1
+
+    with monkeypatch.context() as mp:
+        mp.setattr(session_store, "_WIDGET_EVIDENCE_MAX_STREAM_BYTES", 16)
+        understated_raw = _StubStream({Name("/Length"): 4}, raw_bytes=b"A" * 32)
+        with pytest.raises(session_store._WidgetEvidenceUnprovable):
+            session_store._read_widget_stream_bytes(understated_raw, {"stream_bytes": 0})
+        assert understated_raw.raw_reads == 1
+
+    # 3. Unsupported filters, filter chains, and nontrivial DecodeParms never call read_raw_bytes/read_bytes.
+    for meta in (
+        {Name("/Filter"): Name("/ASCIIHexDecode"), Name("/Length"): 10},
+        {Name("/Filter"): Array([Name("/FlateDecode"), Name("/FlateDecode")]), Name("/Length"): 10},
+        {
+            Name("/Filter"): Name("/FlateDecode"),
+            Name("/DecodeParms"): Dictionary(Predictor=12, Columns=4),
+            Name("/Length"): 10,
+        },
+        {
+            Name("/Filter"): Array([Name("/FlateDecode")]),
+            Name("/DecodeParms"): Array([Dictionary(Predictor=2, Columns=4)]),
+            Name("/Length"): 10,
+        },
+    ):
+        stub = _StubStream(meta, raw_bytes=b"ignored")
+        with pytest.raises(session_store._WidgetEvidenceUnprovable):
+            session_store._read_widget_stream_bytes(stub, {"stream_bytes": 0})
+        assert stub.raw_reads == 0
+        assert stub.decoded_reads == 0
+
+    # 3b. Supported ordinary Flate variants decode cleanly in unit tests as well.
+    sample_plain = b"q 0 0 0 rg Q"
+    sample_flate = zlib.compress(sample_plain)
+    for meta in (
+        {Name("/Filter"): Name("/FlateDecode"), Name("/Length"): len(sample_flate)},
+        {Name("/Filter"): Array([Name("/FlateDecode")]), Name("/Length"): len(sample_flate)},
+        {
+            Name("/Filter"): Array([Name("/FlateDecode")]),
+            Name("/DecodeParms"): Array([None]),
+            Name("/Length"): len(sample_flate),
+        },
+        {
+            Name("/Filter"): Name("/FlateDecode"),
+            Name("/DecodeParms"): Dictionary(Predictor=1),
+            Name("/Length"): len(sample_flate),
+        },
+    ):
+        stub = _StubStream(meta, raw_bytes=sample_flate)
+        assert session_store._read_widget_stream_bytes(stub, {"stream_bytes": 0}) == sample_plain
+        assert stub.raw_reads == 1
+        assert stub.decoded_reads == 0
+
+    # 4. End-to-end PDF verification: unsupported filters and nontrivial DecodeParms mark only pg_2 unprovable.
+    source = _source_with_acroform(tmp_path, amount_value="8,175.00")
+    binder = tmp_path / "binder.pdf"
+    state = _session()
+    _save(source, binder, state)
+    assert _open(binder)["changed_evidence_page_ids"] == []
+
+    # 4a. Multi-filter chain [/FlateDecode /FlateDecode] fails conservatively on reopen and on save.
+    double_flate_reopen = tmp_path / "double-flate-reopen.pdf"
+    with pikepdf.open(binder) as pdf:
+        ap_n = _find_widget(pdf, 1, "SignedAmount")[Name("/AP")][Name("/N")]
+        raw_ap = ap_n.read_bytes()
+        ap_n.write(
+            zlib.compress(zlib.compress(raw_ap)),
+            filter=Array([Name("/FlateDecode"), Name("/FlateDecode")]),
+        )
+        pdf.save(double_flate_reopen)
+    opened_double = _open(double_flate_reopen)
+    assert opened_double["changed_evidence_page_ids"] == ["pg_2"]
+    assert opened_double["session"] == state
+
+    double_flate_src = tmp_path / "double-flate-src.pdf"
+    double_flate_saved = tmp_path / "double-flate-saved.pdf"
+    with pikepdf.open(source) as pdf:
+        ap_n = _find_widget(pdf, 1, "SignedAmount")[Name("/AP")][Name("/N")]
+        ap_n.write(
+            zlib.compress(zlib.compress(ap_n.read_bytes())),
+            filter=Array([Name("/FlateDecode"), Name("/FlateDecode")]),
+        )
+        pdf.save(double_flate_src)
+    _save(double_flate_src, double_flate_saved, state)
+    assert set(_envelope(double_flate_saved)[session_store.EVIDENCE_SIGNED_WIDGET_KEY]) == {"pg_1", "pg_3"}
+    assert _open(double_flate_saved)["changed_evidence_page_ids"] == ["pg_2"]
+
+    # 4b. Unsupported single filter (/ASCIIHexDecode) fails conservatively for pg_2 only.
+    ascii_hex = tmp_path / "ascii-hex.pdf"
+    with pikepdf.open(binder) as pdf:
+        ap_n = _find_widget(pdf, 1, "SignedAmount")[Name("/AP")][Name("/N")]
+        ap_n.write(ap_n.read_bytes().hex().encode("ascii") + b">", filter=Name("/ASCIIHexDecode"))
+        pdf.save(ascii_hex)
+    opened_hex = _open(ascii_hex)
+    assert opened_hex["changed_evidence_page_ids"] == ["pg_2"]
+    assert opened_hex["session"] == state
+
+    # 4c. Nontrivial /DecodeParms (/Predictor 12) decoding to the EXACT same bytes
+    # still fails conservatively on reopen and omits pg_2 on save instead of unbounded read_bytes.
+    predictor_pdf = tmp_path / "flate-predictor.pdf"
+    with pikepdf.open(binder) as pdf:
+        ap_n = _find_widget(pdf, 1, "SignedAmount")[Name("/AP")][Name("/N")]
+        raw_ap = ap_n.read_bytes()
+        ap_n.write(
+            zlib.compress(b"\x02" + raw_ap),
+            filter=Name("/FlateDecode"),
+            decode_parms=Dictionary(Predictor=12, Columns=len(raw_ap)),
+        )
+        pdf.save(predictor_pdf)
+    with pikepdf.open(predictor_pdf) as pdf:
+        assert _find_widget(pdf, 1, "SignedAmount")[Name("/AP")][Name("/N")].read_bytes() == raw_ap
+    opened_pred = _open(predictor_pdf)
+    assert opened_pred["changed_evidence_page_ids"] == ["pg_2"]
+    assert opened_pred["session"] == state
+
+    predictor_src = tmp_path / "flate-predictor-src.pdf"
+    predictor_saved = tmp_path / "flate-predictor-saved.pdf"
+    with pikepdf.open(source) as pdf:
+        ap_n = _find_widget(pdf, 1, "SignedAmount")[Name("/AP")][Name("/N")]
+        raw_src_ap = ap_n.read_bytes()
+        ap_n.write(
+            zlib.compress(b"\x02" + raw_src_ap),
+            filter=Name("/FlateDecode"),
+            decode_parms=Dictionary(Predictor=12, Columns=len(raw_src_ap)),
+        )
+        pdf.save(predictor_src)
+    _save(predictor_src, predictor_saved, state)
+    assert set(_envelope(predictor_saved)[session_store.EVIDENCE_SIGNED_WIDGET_KEY]) == {"pg_1", "pg_3"}
+    assert _open(predictor_saved)["changed_evidence_page_ids"] == ["pg_2"]
+
+    # 4d. Raw stream limit precheck on a real saved PDF flags pg_2 only.
+    with monkeypatch.context() as mp:
+        mp.setattr(session_store, "_WIDGET_EVIDENCE_MAX_RAW_STREAM_BYTES", 10)
+        opened_raw_cap = _open(binder)
+        assert opened_raw_cap["changed_evidence_page_ids"] == ["pg_2"]
+        assert opened_raw_cap["session"] == state
+
+    # 5. Supported ordinary Flate (/FlateDecode, [/FlateDecode], trivial defaults) and uncompressed stay preserved.
+    flate_array = tmp_path / "flate-array.pdf"
+    with pikepdf.open(binder) as pdf:
+        ap_n = _find_widget(pdf, 1, "SignedAmount")[Name("/AP")][Name("/N")]
+        ap_n.write(zlib.compress(ap_n.read_bytes()), filter=Array([Name("/FlateDecode")]))
+        pdf.save(flate_array)
+    assert _open(flate_array)["changed_evidence_page_ids"] == []
+
+    flate_null_parms = tmp_path / "flate-null-parms.pdf"
+    with pikepdf.open(binder) as pdf:
+        ap_n = _find_widget(pdf, 1, "SignedAmount")[Name("/AP")][Name("/N")]
+        ap_n.write(
+            zlib.compress(ap_n.read_bytes()),
+            filter=Array([Name("/FlateDecode")]),
+            decode_parms=Array([None]),
+        )
+        pdf.save(flate_null_parms)
+    assert _open(flate_null_parms)["changed_evidence_page_ids"] == []
+
+    flate_default_parms = tmp_path / "flate-default-parms.pdf"
+    with pikepdf.open(binder) as pdf:
+        ap_n = _find_widget(pdf, 1, "SignedAmount")[Name("/AP")][Name("/N")]
+        ap_n.write(
+            zlib.compress(ap_n.read_bytes()),
+            filter=Name("/FlateDecode"),
+            decode_parms=Dictionary(Predictor=1),
+        )
+        pdf.save(flate_default_parms)
+    assert _open(flate_default_parms)["changed_evidence_page_ids"] == []
+
+    uncompressed = tmp_path / "uncompressed.pdf"
+    with pikepdf.open(binder) as pdf:
+        ap_n = _find_widget(pdf, 1, "SignedAmount")[Name("/AP")][Name("/N")]
+        ap_n.write(ap_n.read_bytes())
+        pdf.save(uncompressed, compress_streams=False)
+    with pikepdf.open(uncompressed) as pdf:
+        assert _find_widget(pdf, 1, "SignedAmount")[Name("/AP")][Name("/N")].get(Name("/Filter")) is None
+    assert _open(uncompressed)["changed_evidence_page_ids"] == []

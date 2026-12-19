@@ -94,6 +94,12 @@ _WIDGET_EVIDENCE_MAX_RAW_STREAM_BYTES = 16 * 1024 * 1024
 _WIDGET_EVIDENCE_MAX_STREAM_BYTES = 4 * 1024 * 1024
 _WIDGET_EVIDENCE_MAX_PAGE_STREAM_BYTES = 16 * 1024 * 1024
 _WIDGET_STREAM_TRANSPORT_KEYS = frozenset({"/Length", "/Filter", "/DecodeParms", "/DL"})
+_WIDGET_DEFAULT_FLATE_DECODE_PARMS = {
+    "/Predictor": 1,
+    "/Colors": 1,
+    "/BitsPerComponent": 8,
+    "/Columns": 1,
+}
 _WIDGET_INHERITED_KEYS = (
     Name("/FT"), Name("/Ff"), Name("/V"), Name("/DV"), Name("/RV"),
     Name("/Opt"), Name("/I"), Name("/TI"), Name("/MaxLen"), Name("/DS"),
@@ -627,6 +633,80 @@ def _sync_acroform_appearances_if_needed(pdf: pikepdf.Pdf) -> None:
         pass
 
 
+def _is_default_flate_decode_parms(parms: pikepdf.Dictionary) -> bool:
+    if len(parms) > _WIDGET_EVIDENCE_MAX_CONTAINER_ITEMS:
+        return False
+    for key, value in parms.items():
+        if value is None:
+            continue
+        expected = _WIDGET_DEFAULT_FLATE_DECODE_PARMS.get(str(key))
+        if expected is None or type(value) is not int or value != expected:
+            return False
+    return True
+
+
+def _classify_widget_stream_filter(flt: object, decode_parms: object) -> str:
+    """Return 'raw' or 'flate' for boundedly decodable streams; fail closed otherwise."""
+    is_unfiltered = flt is None or (isinstance(flt, Array) and len(flt) == 0)
+    if is_unfiltered:
+        if decode_parms is None:
+            return "raw"
+        if isinstance(decode_parms, pikepdf.Dictionary) and len(decode_parms) == 0:
+            return "raw"
+        if isinstance(decode_parms, Array) and len(decode_parms) == 0:
+            return "raw"
+        raise _WidgetEvidenceUnprovable("unexpected /DecodeParms on unfiltered stream")
+
+    if flt == Name("/FlateDecode"):
+        if decode_parms is None:
+            return "flate"
+        if (isinstance(decode_parms, pikepdf.Dictionary)
+                and _is_default_flate_decode_parms(decode_parms)):
+            return "flate"
+        raise _WidgetEvidenceUnprovable("unsupported FlateDecode /DecodeParms")
+
+    if isinstance(flt, Array) and len(flt) == 1 and flt[0] == Name("/FlateDecode"):
+        if decode_parms is None:
+            return "flate"
+        if (isinstance(decode_parms, pikepdf.Dictionary)
+                and _is_default_flate_decode_parms(decode_parms)):
+            return "flate"
+        if isinstance(decode_parms, Array) and len(decode_parms) == 1:
+            entry = decode_parms[0]
+            if entry is None:
+                return "flate"
+            if isinstance(entry, pikepdf.Dictionary) and _is_default_flate_decode_parms(entry):
+                return "flate"
+        raise _WidgetEvidenceUnprovable("unsupported FlateDecode /DecodeParms")
+
+    raise _WidgetEvidenceUnprovable("unsupported stream filter")
+
+
+def _precheck_widget_stream_lengths(
+    stream: pikepdf.Stream,
+    *,
+    raw_limit: int,
+    decoded_limit: int,
+) -> None:
+    declared_length = stream.get(Name("/Length"))
+    if declared_length is not None:
+        if (isinstance(declared_length, bool)
+                or not isinstance(declared_length, int)
+                or declared_length < 0):
+            raise _WidgetEvidenceUnprovable("malformed stream /Length")
+        if declared_length > raw_limit:
+            raise _WidgetEvidenceUnprovable("stream /Length exceeds byte limit")
+
+    declared_dl = stream.get(Name("/DL"))
+    if declared_dl is not None:
+        if (isinstance(declared_dl, bool)
+                or not isinstance(declared_dl, int)
+                or declared_dl < 0):
+            raise _WidgetEvidenceUnprovable("malformed stream /DL")
+        if declared_dl > decoded_limit:
+            raise _WidgetEvidenceUnprovable("stream /DL exceeds byte limit")
+
+
 def _read_widget_stream_bytes(stream: pikepdf.Stream, budget: dict[str, int]) -> bytes:
     if stream.get(Name("/F")) is not None:
         raise _WidgetEvidenceUnprovable("external stream reference")
@@ -635,27 +715,27 @@ def _read_widget_stream_bytes(stream: pikepdf.Stream, budget: dict[str, int]) ->
         raise _WidgetEvidenceUnprovable("page stream budget exceeded")
     limit = min(_WIDGET_EVIDENCE_MAX_STREAM_BYTES, remaining)
 
-    flt = stream.get(Name("/Filter"))
-    decode_parms = stream.get(Name("/DecodeParms"))
-    is_plain_flate = (
-        decode_parms is None
-        and (
-            flt == Name("/FlateDecode")
-            or (isinstance(flt, Array) and len(flt) == 1 and flt[0] == Name("/FlateDecode"))
-        )
+    mode = _classify_widget_stream_filter(
+        stream.get(Name("/Filter")),
+        stream.get(Name("/DecodeParms")),
     )
+    raw_limit = (
+        min(_WIDGET_EVIDENCE_MAX_RAW_STREAM_BYTES, limit)
+        if mode == "raw"
+        else _WIDGET_EVIDENCE_MAX_RAW_STREAM_BYTES
+    )
+    _precheck_widget_stream_lengths(stream, raw_limit=raw_limit, decoded_limit=limit)
 
-    if flt is None:
-        declared = stream.get(Name("/Length"))
-        if isinstance(declared, int) and not isinstance(declared, bool) and declared > limit:
-            raise _WidgetEvidenceUnprovable("uncompressed stream exceeds byte limit")
-        data = bytes(stream.read_raw_bytes())
-        if len(data) > limit:
-            raise _WidgetEvidenceUnprovable("stream exceeds byte limit")
-    elif is_plain_flate:
+    try:
         raw = bytes(stream.read_raw_bytes())
-        if len(raw) > _WIDGET_EVIDENCE_MAX_RAW_STREAM_BYTES:
-            raise _WidgetEvidenceUnprovable("raw stream exceeds byte limit")
+    except Exception as exc:
+        raise _WidgetEvidenceUnprovable("unreadable stream") from exc
+    if len(raw) > raw_limit:
+        raise _WidgetEvidenceUnprovable("raw stream exceeds byte limit")
+
+    if mode == "raw":
+        data = raw
+    else:
         if not raw:
             data = b""
         else:
@@ -666,17 +746,9 @@ def _read_widget_stream_bytes(stream: pikepdf.Stream, budget: dict[str, int]) ->
                 raise _WidgetEvidenceUnprovable("corrupt FlateDecode stream") from exc
             if not decompressor.eof or decompressor.unconsumed_tail or len(data) > limit:
                 raise _WidgetEvidenceUnprovable("FlateDecode stream exceeds byte limit")
-    else:
-        raw = bytes(stream.read_raw_bytes())
-        if len(raw) > _WIDGET_EVIDENCE_MAX_RAW_STREAM_BYTES:
-            raise _WidgetEvidenceUnprovable("raw stream exceeds byte limit")
-        try:
-            data = bytes(stream.read_bytes())
-        except Exception as exc:
-            raise _WidgetEvidenceUnprovable("unreadable filtered stream") from exc
-        if len(data) > limit:
-            raise _WidgetEvidenceUnprovable("filtered stream exceeds byte limit")
 
+    if len(data) > limit:
+        raise _WidgetEvidenceUnprovable("stream exceeds byte limit")
     budget["stream_bytes"] += len(data)
     if budget["stream_bytes"] > _WIDGET_EVIDENCE_MAX_PAGE_STREAM_BYTES:
         raise _WidgetEvidenceUnprovable("page stream budget exceeded")
@@ -880,10 +952,11 @@ def _collect_acroform_index(
     pikepdf.Dictionary | None,
     dict[tuple[int, int], pikepdf.Dictionary],
     dict[tuple[int, int], list[pikepdf.Dictionary]],
+    set[tuple[int, int]],
 ]:
     acro = pdf.Root.get(Name("/AcroForm"))
     if acro is None:
-        return None, {}, {}
+        return None, {}, {}, set()
     if not isinstance(acro, pikepdf.Dictionary):
         raise _WidgetEvidenceUnprovable("malformed /AcroForm")
     if acro.get(Name("/XFA")) is not None:
@@ -891,17 +964,17 @@ def _collect_acroform_index(
 
     reverse_parent_map: dict[tuple[int, int], pikepdf.Dictionary] = {}
     orphan_candidates: dict[tuple[int, int], list[pikepdf.Dictionary]] = {}
+    reachable_field_nodes: set[tuple[int, int]] = set()
 
     fields = acro.get(Name("/Fields"))
     if fields is None:
-        return acro, reverse_parent_map, orphan_candidates
+        return acro, reverse_parent_map, orphan_candidates, reachable_field_nodes
     if not isinstance(fields, Array):
         raise _WidgetEvidenceUnprovable("malformed /AcroForm /Fields")
     if len(fields) > _WIDGET_EVIDENCE_MAX_CONTAINER_ITEMS:
         raise _WidgetEvidenceUnprovable("/AcroForm /Fields exceeds limit")
 
     visited_nodes = 0
-    seen_field_nodes: set[tuple[int, int]] = set()
     active_nodes: set[tuple[int, int]] = set()
 
     def walk(node: object, depth: int) -> None:
@@ -918,9 +991,9 @@ def _collect_acroform_index(
         if node_og[0] > 0:
             if node_og in active_nodes:
                 raise _WidgetEvidenceUnprovable("cyclic AcroForm /Fields tree")
-            if node_og in seen_field_nodes:
+            if node_og in reachable_field_nodes:
                 raise _WidgetEvidenceUnprovable("duplicate AcroForm field node reference")
-            seen_field_nodes.add(node_og)
+            reachable_field_nodes.add(node_og)
             active_nodes.add(node_og)
 
         try:
@@ -955,7 +1028,7 @@ def _collect_acroform_index(
     for top in fields:
         walk(top, 0)
 
-    return acro, reverse_parent_map, orphan_candidates
+    return acro, reverse_parent_map, orphan_candidates, reachable_field_nodes
 
 
 def _widget_ancestor_chain(
@@ -998,6 +1071,7 @@ def _widget_entry_digest(
     *,
     acro: pikepdf.Dictionary | None,
     reverse_parent_map: dict[tuple[int, int], pikepdf.Dictionary],
+    in_acroform_fields: bool,
     memo: dict[tuple[int, int], tuple[str, int]],
     budget: dict[str, int],
 ) -> str:
@@ -1011,6 +1085,8 @@ def _widget_entry_digest(
         return digest
 
     h = hashlib.sha256(b"widget:")
+    # 0. Whether this widget is reachable from /AcroForm /Fields through /Kids.
+    h.update(f"acro_field:{1 if in_acroform_fields else 0};".encode("ascii"))
     # 1. Resolved (inherited) field values and defaults.
     for key in _WIDGET_INHERITED_KEYS:
         resolved = None
@@ -1057,6 +1133,7 @@ def _page_widget_digest(
     acro: pikepdf.Dictionary | None,
     reverse_parent_map: dict[tuple[int, int], pikepdf.Dictionary],
     orphan_candidates: dict[tuple[int, int], list[pikepdf.Dictionary]],
+    reachable_field_nodes: set[tuple[int, int]],
 ) -> str:
     """Compute one signed page's canonical SHA-256 digest of form widgets."""
     page_obj = pdf.pages[page_index].obj
@@ -1088,13 +1165,25 @@ def _page_widget_digest(
     budget = {"objects": 0, "stream_bytes": 0}
     widget_digests = [
         _widget_entry_digest(
-            w, acro=acro, reverse_parent_map=reverse_parent_map, memo=memo, budget=budget
+            w,
+            acro=acro,
+            reverse_parent_map=reverse_parent_map,
+            in_acroform_fields=(
+                _pdf_objgen(w)[0] > 0 and _pdf_objgen(w) in reachable_field_nodes
+            ),
+            memo=memo,
+            budget=budget,
         )
         for w in widgets
     ]
     orphan_digests = [
         _widget_entry_digest(
-            o, acro=acro, reverse_parent_map=reverse_parent_map, memo=memo, budget=budget
+            o,
+            acro=acro,
+            reverse_parent_map=reverse_parent_map,
+            in_acroform_fields=True,
+            memo=memo,
+            budget=budget,
         )
         for o in orphans
     ]
@@ -1169,7 +1258,7 @@ def _evidence_widget_fingerprints(
             for i, _ in wanted
             if 0 <= i < len(pdf.pages) and _pdf_objgen(pdf.pages[i].obj)[0] > 0
         }
-        acro, reverse_parent_map, orphan_candidates = _collect_acroform_index(
+        acro, reverse_parent_map, orphan_candidates, reachable_field_nodes = _collect_acroform_index(
             pdf, signed_page_objgens
         )
     except Exception:
@@ -1186,6 +1275,7 @@ def _evidence_widget_fingerprints(
                 acro=acro,
                 reverse_parent_map=reverse_parent_map,
                 orphan_candidates=orphan_candidates,
+                reachable_field_nodes=reachable_field_nodes,
             )
             if _is_sha256_hex(digest):
                 result[pid] = digest
