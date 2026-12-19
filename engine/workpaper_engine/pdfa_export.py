@@ -143,7 +143,7 @@ def _is_signed(pdf: pikepdf.Pdf) -> bool:
 ALLOWED_PDFA_INFO_KEYS = frozenset({
     "/Title", "/Author", "/Subject", "/Keywords", "/Creator", "/Producer", "/CreationDate", "/ModDate",
 })
-FORBIDDEN_ANNOT_FLAGS = 1 | 2 | 32  # Invisible (1), Hidden (2), NoView (32)
+FORBIDDEN_ANNOT_FLAGS = 1 | 2 | 32 | 256  # Invisible (1), Hidden (2), NoView (32), ToggleNoView (256)
 
 
 def _requires_appearance_stream(annot: Dictionary) -> bool:
@@ -183,9 +183,7 @@ def _sanitize_annotations_for_pdfa(pdf: pikepdf.Pdf) -> None:
                     "MISSING_ANNOTATION_AP",
                     f"Visible {subtype} annotation on page {p_idx + 1} lacks required /AP appearance stream.",
                 )
-            flags = int(annot.get("/F", 0) or 0) & ~FORBIDDEN_ANNOT_FLAGS
-            if subtype != Name("/Link"):
-                flags |= 4  # Print flag (ISO 19005-2 §6.3.1)
+            flags = (int(annot.get("/F", 0) or 0) & ~FORBIDDEN_ANNOT_FLAGS) | 4  # Print flag (ISO 19005-2 §6.3.2)
             annot[Name("/F")] = flags
 
 
@@ -267,11 +265,14 @@ def validate_pdfa_structural(data: bytes) -> dict[str, Any]:
                 subtype = annot.get("/Subtype")
                 if subtype == Name("/Popup"):
                     continue
-                flags = int(annot.get("/F", 0) or 0)
-                if flags & FORBIDDEN_ANNOT_FLAGS:
-                    flag_issues.append(f"p{p_idx + 1}:annot{a_idx} has forbidden flags ({flags & FORBIDDEN_ANNOT_FLAGS})")
-                if subtype != Name("/Link") and (flags & 4) == 0:
-                    flag_issues.append(f"p{p_idx + 1}:annot{a_idx} missing Print flag (4)")
+                if "/F" not in annot:
+                    flag_issues.append(f"p{p_idx + 1}:annot{a_idx} missing /F key")
+                else:
+                    flags = int(annot.get("/F", 0) or 0)
+                    if flags & FORBIDDEN_ANNOT_FLAGS:
+                        flag_issues.append(f"p{p_idx + 1}:annot{a_idx} has forbidden flags ({flags & FORBIDDEN_ANNOT_FLAGS})")
+                    if (flags & 4) == 0:
+                        flag_issues.append(f"p{p_idx + 1}:annot{a_idx} missing Print flag (4)")
                 if _requires_appearance_stream(annot) and not _has_normal_appearance(annot):
                     ap_issues.append(f"p{p_idx + 1}:annot{a_idx} ({subtype}) missing /AP /N")
         checks.append({

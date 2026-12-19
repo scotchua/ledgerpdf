@@ -238,7 +238,8 @@ def test_pdfa_exempts_link_annotation_from_ap_requirement(tmp_path: Path):
         exported_link = pdf.pages[0].obj["/Annots"][0]
         assert exported_link.get("/Subtype") == Name("/Link")
         assert "/AP" not in exported_link
-        assert (int(exported_link.get("/F", 0)) & (1 | 2 | 32)) == 0
+        assert (int(exported_link.get("/F", 0)) & (1 | 2 | 32 | 256)) == 0
+        assert (int(exported_link.get("/F", 0)) & 4) == 4
 
     # A visible /Text annotation without /AP is still refused
     bad_src = tmp_path / "link_and_text_no_ap.pdf"
@@ -254,3 +255,85 @@ def test_pdfa_exempts_link_annotation_from_ap_requirement(tmp_path: Path):
     with pytest.raises(PdfARefusal, match="MISSING_ANNOTATION_AP"):
         export_pdfa_copy({"path": str(bad_src), "output_path": str(tmp_path / "refused.pdf")})
     assert not (tmp_path / "refused.pdf").exists()
+
+
+def test_pdfa_link_flags_and_toggle_noview(tmp_path: Path):
+    """LPDF-DP-15: Link without /F gets Print flag; ToggleNoView (256) is cleared; validator flags Link lacking Print."""
+    from pikepdf import Stream
+
+    # 1. Link annotation with no /F key exports with Print (4) set and passes structural validation
+    src_link = tmp_path / "link_no_f.pdf"
+    out_link = tmp_path / "link_no_f_pdfa.pdf"
+    _make_embedded_pdf(src_link)
+    with pikepdf.open(src_link, allow_overwriting_input=True) as pdf:
+        link_annot = pdf.make_indirect(Dictionary(
+            Type=Name("/Annot"),
+            Subtype=Name("/Link"),
+            Rect=Array([72, 700, 200, 725]),
+            Dest=Array([pdf.pages[0].obj, Name("/Fit")]),
+        ))
+        pdf.pages[0].obj[Name("/Annots")] = Array([link_annot])
+        pdf.save(src_link)
+
+    res_link = export_pdfa_copy({"path": str(src_link), "output_path": str(out_link)})
+    assert res_link["structuralValidation"]["passed"] is True
+    with pikepdf.open(out_link) as pdf:
+        exported_link = pdf.pages[0].obj["/Annots"][0]
+        assert "/F" in exported_link
+        assert (int(exported_link["/F"]) & 4) == 4
+        assert (int(exported_link["/F"]) & (1 | 2 | 32 | 256)) == 0
+
+    # 2. Annotation with ToggleNoView (256) has bit 256 cleared on export
+    src_tnv = tmp_path / "toggle_noview.pdf"
+    out_tnv = tmp_path / "toggle_noview_pdfa.pdf"
+    _make_embedded_pdf(src_tnv)
+    with pikepdf.open(src_tnv, allow_overwriting_input=True) as pdf:
+        ap_stream = pdf.make_indirect(Stream(
+            pdf,
+            b"q 0 0 1 rg 0 0 20 20 re f Q",
+            Type=Name("/XObject"),
+            Subtype=Name("/Form"),
+            BBox=Array([0, 0, 20, 20]),
+        ))
+        text_annot = pdf.make_indirect(Dictionary(
+            Type=Name("/Annot"),
+            Subtype=Name("/Text"),
+            Rect=Array([100, 100, 120, 120]),
+            Contents="ToggleNoView test",
+            F=256 | 4,
+            AP=Dictionary(N=ap_stream),
+        ))
+        pdf.pages[0].obj[Name("/Annots")] = Array([text_annot])
+        pdf.save(src_tnv)
+
+    res_tnv = export_pdfa_copy({"path": str(src_tnv), "output_path": str(out_tnv)})
+    assert res_tnv["structuralValidation"]["passed"] is True
+    with pikepdf.open(out_tnv) as pdf:
+        flags = int(pdf.pages[0].obj["/Annots"][0]["/F"])
+        assert (flags & 256) == 0
+        assert (flags & 4) == 4
+
+    # 3. validate_pdfa_structural reports annotation_flags failed for Link lacking Print (F=0 or missing /F)
+    bad_link_f0 = tmp_path / "bad_link_f0.pdf"
+    with pikepdf.open(out_link) as pdf:
+        pdf.pages[0].obj["/Annots"][0][Name("/F")] = 0
+        pdf.save(bad_link_f0)
+    r_f0 = validate_pdfa_structural(bad_link_f0.read_bytes())
+    assert r_f0["passed"] is False
+    assert any(c["rule"] == "annotation_flags" and not c["passed"] for c in r_f0["checks"])
+
+    bad_link_no_f = tmp_path / "bad_link_no_f.pdf"
+    with pikepdf.open(out_link) as pdf:
+        del pdf.pages[0].obj["/Annots"][0][Name("/F")]
+        pdf.save(bad_link_no_f)
+    r_no_f = validate_pdfa_structural(bad_link_no_f.read_bytes())
+    assert r_no_f["passed"] is False
+    assert any(c["rule"] == "annotation_flags" and not c["passed"] for c in r_no_f["checks"])
+
+    bad_tnv = tmp_path / "bad_tnv.pdf"
+    with pikepdf.open(out_tnv) as pdf:
+        pdf.pages[0].obj["/Annots"][0][Name("/F")] = 256 | 4
+        pdf.save(bad_tnv)
+    r_tnv = validate_pdfa_structural(bad_tnv.read_bytes())
+    assert r_tnv["passed"] is False
+    assert any(c["rule"] == "annotation_flags" and not c["passed"] for c in r_tnv["checks"])
