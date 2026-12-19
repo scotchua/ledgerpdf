@@ -3321,11 +3321,13 @@ const deliveryMcpDeps = {
   assertAllowedRead: (requested: string) => resolveAllowedPath(requested, { mustExist: true, purpose: 'reading file for delivery tool' }),
   assertAllowedWrite: (requested: string) => resolveAllowedPath(requested, { mustExist: false, purpose: 'writing output for delivery tool' })
 }
-registerPrintPreflightMcpTools(server, deliveryMcpDeps)
-registerPdfAExportMcpTools(server, deliveryMcpDeps)
-registerTextRedactionMcpTools(server, deliveryMcpDeps)
-registerCommentExchangeMcpTools(server, deliveryMcpDeps)
-registerPdfSignaturesMcpTools(server, deliveryMcpDeps)
+// Delivery registrars only call registerTool; route them through the group-filtered facade.
+const deliveryMcpServer = { registerTool } as unknown as McpServer
+registerPrintPreflightMcpTools(deliveryMcpServer, deliveryMcpDeps)
+registerPdfAExportMcpTools(deliveryMcpServer, deliveryMcpDeps)
+registerTextRedactionMcpTools(deliveryMcpServer, deliveryMcpDeps)
+registerCommentExchangeMcpTools(deliveryMcpServer, deliveryMcpDeps)
+registerPdfSignaturesMcpTools(deliveryMcpServer, deliveryMcpDeps)
 
 registerTool(
   'compare_pdf_info',
