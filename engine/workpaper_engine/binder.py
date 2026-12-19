@@ -524,7 +524,10 @@ def export_binder(spec: dict) -> dict:
                     reading_order=a_meta.get("reading_order"),
                 )
 
-            out.save(temp_output)
+            if accessible_info is not None:
+                out.save(temp_output, min_version="1.7")
+            else:
+                out.save(temp_output)
 
         # 6. Validate the temporary artifact before it can replace a prior good
         #    binder. Syntax warnings are treated as export failure for a record.
