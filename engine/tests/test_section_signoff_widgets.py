@@ -1116,6 +1116,14 @@ def test_so5c_stream_length_precheck_and_unsupported_filters_fail_conservatively
     _save(source, binder, state)
     assert _open(binder)["changed_evidence_page_ids"] == []
 
+    def _save_preserving_filters(pdf, path):
+        # The writer otherwise normalizes double Flate and ASCIIHex on save.
+        pdf.save(
+            path,
+            compress_streams=False,
+            stream_decode_level=pikepdf.StreamDecodeLevel.none,
+        )
+
     # 4a. Multi-filter chain [/FlateDecode /FlateDecode] fails conservatively on reopen and on save.
     double_flate_reopen = tmp_path / "double-flate-reopen.pdf"
     with pikepdf.open(binder) as pdf:
@@ -1125,7 +1133,10 @@ def test_so5c_stream_length_precheck_and_unsupported_filters_fail_conservatively
             zlib.compress(zlib.compress(raw_ap)),
             filter=Array([Name("/FlateDecode"), Name("/FlateDecode")]),
         )
-        pdf.save(double_flate_reopen)
+        _save_preserving_filters(pdf, double_flate_reopen)
+    with pikepdf.open(double_flate_reopen) as pdf:
+        saved_filter = _find_widget(pdf, 1, "SignedAmount")[Name("/AP")][Name("/N")].get(Name("/Filter"))
+        assert [str(f) for f in saved_filter] == ["/FlateDecode", "/FlateDecode"]
     opened_double = _open(double_flate_reopen)
     assert opened_double["changed_evidence_page_ids"] == ["pg_2"]
     assert opened_double["session"] == state
@@ -1138,7 +1149,10 @@ def test_so5c_stream_length_precheck_and_unsupported_filters_fail_conservatively
             zlib.compress(zlib.compress(ap_n.read_bytes())),
             filter=Array([Name("/FlateDecode"), Name("/FlateDecode")]),
         )
-        pdf.save(double_flate_src)
+        _save_preserving_filters(pdf, double_flate_src)
+    with pikepdf.open(double_flate_src) as pdf:
+        src_filter = _find_widget(pdf, 1, "SignedAmount")[Name("/AP")][Name("/N")].get(Name("/Filter"))
+        assert [str(f) for f in src_filter] == ["/FlateDecode", "/FlateDecode"]
     _save(double_flate_src, double_flate_saved, state)
     assert set(_envelope(double_flate_saved)[session_store.EVIDENCE_SIGNED_WIDGET_KEY]) == {"pg_1", "pg_3"}
     assert _open(double_flate_saved)["changed_evidence_page_ids"] == ["pg_2"]
@@ -1148,7 +1162,7 @@ def test_so5c_stream_length_precheck_and_unsupported_filters_fail_conservatively
     with pikepdf.open(binder) as pdf:
         ap_n = _find_widget(pdf, 1, "SignedAmount")[Name("/AP")][Name("/N")]
         ap_n.write(ap_n.read_bytes().hex().encode("ascii") + b">", filter=Name("/ASCIIHexDecode"))
-        pdf.save(ascii_hex)
+        _save_preserving_filters(pdf, ascii_hex)
     opened_hex = _open(ascii_hex)
     assert opened_hex["changed_evidence_page_ids"] == ["pg_2"]
     assert opened_hex["session"] == state
@@ -1164,7 +1178,7 @@ def test_so5c_stream_length_precheck_and_unsupported_filters_fail_conservatively
             filter=Name("/FlateDecode"),
             decode_parms=Dictionary(Predictor=12, Columns=len(raw_ap)),
         )
-        pdf.save(predictor_pdf)
+        _save_preserving_filters(pdf, predictor_pdf)
     with pikepdf.open(predictor_pdf) as pdf:
         assert _find_widget(pdf, 1, "SignedAmount")[Name("/AP")][Name("/N")].read_bytes() == raw_ap
     opened_pred = _open(predictor_pdf)
@@ -1181,7 +1195,7 @@ def test_so5c_stream_length_precheck_and_unsupported_filters_fail_conservatively
             filter=Name("/FlateDecode"),
             decode_parms=Dictionary(Predictor=12, Columns=len(raw_src_ap)),
         )
-        pdf.save(predictor_src)
+        _save_preserving_filters(pdf, predictor_src)
     _save(predictor_src, predictor_saved, state)
     assert set(_envelope(predictor_saved)[session_store.EVIDENCE_SIGNED_WIDGET_KEY]) == {"pg_1", "pg_3"}
     assert _open(predictor_saved)["changed_evidence_page_ids"] == ["pg_2"]
@@ -1198,7 +1212,7 @@ def test_so5c_stream_length_precheck_and_unsupported_filters_fail_conservatively
     with pikepdf.open(binder) as pdf:
         ap_n = _find_widget(pdf, 1, "SignedAmount")[Name("/AP")][Name("/N")]
         ap_n.write(zlib.compress(ap_n.read_bytes()), filter=Array([Name("/FlateDecode")]))
-        pdf.save(flate_array)
+        _save_preserving_filters(pdf, flate_array)
     assert _open(flate_array)["changed_evidence_page_ids"] == []
 
     flate_null_parms = tmp_path / "flate-null-parms.pdf"
@@ -1209,7 +1223,7 @@ def test_so5c_stream_length_precheck_and_unsupported_filters_fail_conservatively
             filter=Array([Name("/FlateDecode")]),
             decode_parms=Array([None]),
         )
-        pdf.save(flate_null_parms)
+        _save_preserving_filters(pdf, flate_null_parms)
     assert _open(flate_null_parms)["changed_evidence_page_ids"] == []
 
     flate_default_parms = tmp_path / "flate-default-parms.pdf"
@@ -1220,14 +1234,14 @@ def test_so5c_stream_length_precheck_and_unsupported_filters_fail_conservatively
             filter=Name("/FlateDecode"),
             decode_parms=Dictionary(Predictor=1),
         )
-        pdf.save(flate_default_parms)
+        _save_preserving_filters(pdf, flate_default_parms)
     assert _open(flate_default_parms)["changed_evidence_page_ids"] == []
 
     uncompressed = tmp_path / "uncompressed.pdf"
     with pikepdf.open(binder) as pdf:
         ap_n = _find_widget(pdf, 1, "SignedAmount")[Name("/AP")][Name("/N")]
         ap_n.write(ap_n.read_bytes())
-        pdf.save(uncompressed, compress_streams=False)
+        _save_preserving_filters(pdf, uncompressed)
     with pikepdf.open(uncompressed) as pdf:
         assert _find_widget(pdf, 1, "SignedAmount")[Name("/AP")][Name("/N")].get(Name("/Filter")) is None
     assert _open(uncompressed)["changed_evidence_page_ids"] == []
