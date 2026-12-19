@@ -20,6 +20,7 @@ pdfplumber>=0.11     # MIT - layout-aware PDF word/vector/character inspection (
 pypdf>=4             # BSD-3-Clause - pure-Python PDF structure, bookmark, form & page-split engine
 python-pptx>=0.6.23  # MIT - editable PowerPoint (.pptx) reconstruction & round-trip verification
 lxml>=5              # BSD-3-Clause - XML/XHTML validation and OOXML inspection
+cryptography>=42     # Apache-2.0/BSD-3-Clause - CMS/PKCS#7 digital signature validation and ephemeral synthetic signing
 beautifulsoup4>=4.12 # MIT - HTML-to-PDF structured parsing
 # Optional local accelerators (NOT required; pure PIL/NumPy fallback verified without cv2 via --no-opencv):
 #   opencv-python-headless (Apache-2.0 wrapper; wheels bundle LGPL FFmpeg -> excluded in permissive --no-opencv builds)

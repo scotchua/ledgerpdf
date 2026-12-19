@@ -319,7 +319,7 @@ export function registerPrintIpc({
       }
     }
 
-    // action === 'system_viewer' | 'system_print' -> open native system print dialog
+    // action === 'system_viewer' | 'system_print' -> render pages via page_export and open native system print dialog
     if (backgroundMode) {
       const cleanedUp = await disposeSpool(spoolId)
       return {
@@ -332,19 +332,58 @@ export function registerPrintIpc({
       }
     }
 
-    const printWin = new BrowserWindow({
-      show: false,
-      webPreferences: {
-        sandbox: true,
-        contextIsolation: true,
-        nodeIntegration: false,
-        plugins: true
-      }
-    })
+    let printWin: BrowserWindow | null = null
     try {
-      await printWin.loadURL(pathToFileURL(entry.pdf).toString())
+      const pageNumbers = Array.from({ length: entry.pages }, (_, i) => i + 1)
+      const rendered = await runEngine({
+        cmd: 'page_export',
+        path: entry.pdf,
+        pages: pageNumbers,
+        format: 'png',
+        scale: 2,
+        output_dir: entry.folder
+      })
+      const files = (rendered.result as { files?: unknown } | undefined)?.files
+      if (!rendered.ok || !Array.isArray(files) || files.length === 0) {
+        throw new Error(rendered.error ?? 'Could not render pages for printing.')
+      }
+
+      const htmlPath = path.join(entry.folder, 'print.html')
+      const images = files
+        .filter((f): f is string => typeof f === 'string')
+        .map((file) => `<img src="${pathToFileURL(file).href}" alt="">`)
+        .join('\n')
+      const html = `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+@page { margin: 0; }
+html, body { margin: 0; padding: 0; background: #fff; }
+img { display: block; width: 100%; height: auto; page-break-after: always; break-after: page; }
+img:last-child { page-break-after: auto; break-after: auto; }
+</style>
+</head>
+<body>
+${images}
+</body>
+</html>
+`
+      await writeFile(htmlPath, html, 'utf8')
+
+      printWin = new BrowserWindow({
+        show: false,
+        webPreferences: {
+          sandbox: true,
+          contextIsolation: true,
+          nodeIntegration: false,
+          javascript: false
+        }
+      })
+      await printWin.loadURL(pathToFileURL(htmlPath).toString())
+      const win = printWin
       const result = await new Promise<{ success: boolean; failureReason: string }>((resolve) => {
-        printWin.webContents.print({ silent: false, printBackground: true }, (success, failureReason) => {
+        win.webContents.print({ silent: false, printBackground: true }, (success, failureReason) => {
           resolve({ success, failureReason: failureReason ?? '' })
         })
       })
@@ -387,7 +426,7 @@ export function registerPrintIpc({
         reason: (err as Error).message
       }
     } finally {
-      if (!printWin.isDestroyed()) printWin.destroy()
+      if (printWin && !printWin.isDestroyed()) printWin.destroy()
       await disposeSpool(spoolId)
     }
   }

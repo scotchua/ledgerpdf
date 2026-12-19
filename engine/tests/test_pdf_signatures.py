@@ -230,3 +230,13 @@ def test_cms_selects_signer_cert_by_sid_when_intermediate_first_and_no_signed_at
 
     res_tampered = _verify_cms_detached(cms_no_attrs, b"Tampered detached PDF byte range payload")
     assert res_tampered["integrityValid"] is False
+
+
+def test_cryptography_declared_in_requirements():
+    """LPDF-DP-14: cryptography imported by pdf_signatures.py must be declared in engine/requirements.txt."""
+    req_path = Path(__file__).resolve().parents[1] / "requirements.txt"
+    lines = [
+        ln.split("#", 1)[0].strip().lower()
+        for ln in req_path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert any(ln.startswith("cryptography") for ln in lines), "cryptography missing from engine/requirements.txt"

@@ -16,6 +16,8 @@ const workDir = mkdtempSync(path.join(tmpdir(), 'lpdf-verify-print-ipc-'))
 
 const handlers = new Map()
 const printCalls = []
+const createdWindows = []
+const pageExportCalls = []
 let nextPrintResult = { success: true, failureReason: '' }
 const appListeners = new Map()
 class FakeBrowserWindow {
@@ -23,9 +25,10 @@ class FakeBrowserWindow {
     this.opts = opts
     this._destroyed = false
     this.loadedUrl = null
+    createdWindows.push(this)
     this.webContents = {
       print: (printOpts, cb) => {
-        printCalls.push({ url: this.loadedUrl, options: printOpts })
+        printCalls.push({ url: this.loadedUrl, options: printOpts, webPreferences: this.opts?.webPreferences })
         cb(nextPrintResult.success, nextPrintResult.failureReason)
       }
     }
@@ -196,7 +199,7 @@ async function main() {
   assert.equal(rFail.cleanedUp, true)
   assert.equal(printMod.pendingPrintSpoolCount(), 0)
 
-  // 6. Interactive mode opens system print dialog (silent: false) and cleans up spool immediately
+  // 6. Interactive mode renders PNGs via page_export, loads print.html with javascript:false & no plugins, prints with silent:false
   const interactiveHandlers = new Map()
   fakeElectron.ipcMain.handle = (ch, fn) => interactiveHandlers.set(ch, fn)
   const prevShow = process.env.WPT_DEV_SHOW_WINDOW
@@ -212,7 +215,16 @@ async function main() {
         if (cmd.cmd === 'export') {
           mkdirSync(path.dirname(cmd.binder.output), { recursive: true })
           writeFileSync(cmd.binder.output, '%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF\n')
-          return { ok: true, result: { pages: 1 } }
+          return { ok: true, result: { pages: 2 } }
+        }
+        if (cmd.cmd === 'page_export') {
+          pageExportCalls.push(cmd)
+          const files = cmd.pages.map((p) => {
+            const f = path.join(cmd.output_dir, `print-vector-p${String(p).padStart(4, '0')}.png`)
+            writeFileSync(f, Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+            return f
+          })
+          return { ok: true, result: { files, pages: cmd.pages.length, format: cmd.format } }
         }
         return { ok: true, result: fakePreflight }
       }
@@ -224,7 +236,15 @@ async function main() {
     assert.equal(rInt.printed, true)
     assert.equal(rInt.viewerHandoff, false)
     assert.equal(rInt.cleanedUp, true)
+    assert.equal(pageExportCalls.length, 1)
+    assert.deepEqual(pageExportCalls[0].pages, [1, 2])
+    assert.equal(pageExportCalls[0].format, 'png')
+    assert.equal(pageExportCalls[0].scale, 2)
     assert.equal(printCalls.length, 1)
+    assert.ok(printCalls[0].url && printCalls[0].url.endsWith('/print.html'), `Expected .html URL, got ${printCalls[0].url}`)
+    assert.equal(printCalls[0].url.endsWith('.pdf'), false)
+    assert.equal(printCalls[0].webPreferences.javascript, false)
+    assert.equal(Boolean(printCalls[0].webPreferences.plugins), false)
     assert.equal(printCalls[0].options.silent, false)
     assert.equal(printMod.pendingPrintSpoolCount(), 0)
 
@@ -235,7 +255,10 @@ async function main() {
     assert.equal(rCancel.outcome, 'cancelled')
     assert.equal(rCancel.printed, false)
     assert.equal(rCancel.cleanedUp, true)
+    assert.equal(pageExportCalls.length, 2)
+    assert.deepEqual(pageExportCalls[1].pages, [1, 2])
     assert.equal(printCalls.length, 2)
+    assert.ok(printCalls[1].url && printCalls[1].url.endsWith('/print.html'))
     assert.equal(printCalls[1].options.silent, false)
     assert.equal(printMod.pendingPrintSpoolCount(), 0)
   } finally {
@@ -245,7 +268,7 @@ async function main() {
 
   const leaked = listPrintTempDirs().filter((n) => !beforeTempDirs.has(n))
   assert.deepEqual(leaked, [], `Leaked print temp dirs: ${leaked.join(', ')}`)
-  console.log(JSON.stringify({ ok: true, checks: 7, leakedTempDirs: 0, printCallsInInteractive: printCalls.length }))
+  console.log(JSON.stringify({ ok: true, checks: 7, leakedTempDirs: 0, printCallsInInteractive: printCalls.length, pageExportCalls: pageExportCalls.length }))
 }
 
 main()

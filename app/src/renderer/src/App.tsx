@@ -3802,6 +3802,8 @@ export default function App(): React.JSX.Element {
         setStatus(
           `Captured ${res.virtualCapture.dpi} DPI vector spool (${res.virtualCapture.mode}) to ${res.virtualCapture.spoolPath}. No physical print job was submitted.`
         )
+      } else if (res.outcome === 'printed') {
+        setStatus(`Printed ${res.pages} page(s).`)
       } else if (res.outcome === 'viewer_handoff') {
         setStatus('Opened vector PDF in the system PDF viewer. No physical print job was submitted by LedgerPDF.')
       } else if (res.outcome === 'cancelled') {

@@ -146,8 +146,9 @@ ALLOWED_PDFA_INFO_KEYS = frozenset({
 FORBIDDEN_ANNOT_FLAGS = 1 | 2 | 32  # Invisible (1), Hidden (2), NoView (32)
 
 
-def _is_visible_annotation(annot: Dictionary) -> bool:
-    if annot.get("/Subtype") == Name("/Popup"):
+def _requires_appearance_stream(annot: Dictionary) -> bool:
+    """ISO 19005-2 §6.3.3: Popup, Link, and zero-size Rect annotations are exempt from /AP."""
+    if annot.get("/Subtype") in (Name("/Popup"), Name("/Link")):
         return False
     rect = annot.get("/Rect")
     if isinstance(rect, Array) and len(rect) == 4:
@@ -177,7 +178,7 @@ def _sanitize_annotations_for_pdfa(pdf: pikepdf.Pdf) -> None:
             subtype = annot.get("/Subtype")
             if subtype == Name("/Popup"):
                 continue
-            if _is_visible_annotation(annot) and not _has_normal_appearance(annot):
+            if _requires_appearance_stream(annot) and not _has_normal_appearance(annot):
                 raise PdfARefusal(
                     "MISSING_ANNOTATION_AP",
                     f"Visible {subtype} annotation on page {p_idx + 1} lacks required /AP appearance stream.",
@@ -271,7 +272,7 @@ def validate_pdfa_structural(data: bytes) -> dict[str, Any]:
                     flag_issues.append(f"p{p_idx + 1}:annot{a_idx} has forbidden flags ({flags & FORBIDDEN_ANNOT_FLAGS})")
                 if subtype != Name("/Link") and (flags & 4) == 0:
                     flag_issues.append(f"p{p_idx + 1}:annot{a_idx} missing Print flag (4)")
-                if _is_visible_annotation(annot) and not _has_normal_appearance(annot):
+                if _requires_appearance_stream(annot) and not _has_normal_appearance(annot):
                     ap_issues.append(f"p{p_idx + 1}:annot{a_idx} ({subtype}) missing /AP /N")
         checks.append({
             "rule": "annotation_flags",

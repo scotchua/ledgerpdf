@@ -213,3 +213,44 @@ def test_pdfa_info_xmp_sync_annotation_flags_and_required_ap(tmp_path: Path):
     with pytest.raises(PdfARefusal, match="MISSING_ANNOTATION_AP"):
         export_pdfa_copy({"path": str(no_ap_src), "output_path": str(no_ap_out)})
     assert not no_ap_out.exists()
+
+
+def test_pdfa_exempts_link_annotation_from_ap_requirement(tmp_path: Path):
+    """LPDF-DP-12 round 2: /Link without /AP exports cleanly (clearing forbidden flags); visible /Text without /AP is refused."""
+    src = tmp_path / "with_link.pdf"
+    out = tmp_path / "with_link_pdfa.pdf"
+    _make_embedded_pdf(src)
+
+    with pikepdf.open(src, allow_overwriting_input=True) as pdf:
+        link_annot = pdf.make_indirect(Dictionary(
+            Type=Name("/Annot"),
+            Subtype=Name("/Link"),
+            Rect=Array([72, 700, 200, 725]),
+            F=2,  # Hidden flag should be cleared
+            Dest=Array([pdf.pages[0].obj, Name("/Fit")]),
+        ))
+        pdf.pages[0].obj[Name("/Annots")] = Array([link_annot])
+        pdf.save(src)
+
+    res = export_pdfa_copy({"path": str(src), "output_path": str(out)})
+    assert res["structuralValidation"]["passed"] is True
+    with pikepdf.open(out) as pdf:
+        exported_link = pdf.pages[0].obj["/Annots"][0]
+        assert exported_link.get("/Subtype") == Name("/Link")
+        assert "/AP" not in exported_link
+        assert (int(exported_link.get("/F", 0)) & (1 | 2 | 32)) == 0
+
+    # A visible /Text annotation without /AP is still refused
+    bad_src = tmp_path / "link_and_text_no_ap.pdf"
+    with pikepdf.open(src) as pdf:
+        text_annot = pdf.make_indirect(Dictionary(
+            Type=Name("/Annot"),
+            Subtype=Name("/Text"),
+            Rect=Array([100, 100, 120, 120]),
+            Contents="Missing AP",
+        ))
+        pdf.pages[0].obj["/Annots"].append(text_annot)
+        pdf.save(bad_src)
+    with pytest.raises(PdfARefusal, match="MISSING_ANNOTATION_AP"):
+        export_pdfa_copy({"path": str(bad_src), "output_path": str(tmp_path / "refused.pdf")})
+    assert not (tmp_path / "refused.pdf").exists()
