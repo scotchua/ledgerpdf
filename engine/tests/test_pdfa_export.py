@@ -15,6 +15,7 @@ from reportlab.pdfgen import canvas
 
 from workpaper_engine.pdfa_export import (
     PdfARefusal,
+    _find_verapdf,
     export_pdfa_copy,
     validate_pdfa_structural,
 )
@@ -119,3 +120,96 @@ def test_pdfa_refuses_unembedded_font_js_cmyk_and_overwrite(tmp_path: Path):
     with pytest.raises(PdfARefusal, match="CMYK_WITHOUT_INTENT"):
         export_pdfa_copy({"path": str(cmyk_pdf), "output_path": str(tmp_path / "o3.pdf")})
     assert not (tmp_path / "o3.pdf").exists()
+
+
+def test_find_verapdf_uses_path_only_no_tmp_fallback(monkeypatch: pytest.MonkeyPatch):
+    """LPDF-DP-5: _find_verapdf must only check PATH and never fall back to /tmp."""
+    import workpaper_engine.pdfa_export as pa
+
+    monkeypatch.setattr(pa.shutil, "which", lambda _name: None)
+    orig_exists = Path.exists
+
+    def fake_exists(self: Path) -> bool:
+        if str(self) == "/tmp/ledgerpdf-delivery-tools/verapdf/verapdf":
+            return True
+        return orig_exists(self)
+
+    monkeypatch.setattr(Path, "exists", fake_exists)
+    assert _find_verapdf() is None
+
+
+def test_pdfa_info_xmp_sync_annotation_flags_and_required_ap(tmp_path: Path):
+    """LPDF-DP-12: Info/XMP sync, clearing flags 1/2/32, and requiring /AP on visible annotations."""
+    from pikepdf import Stream
+
+    src = tmp_path / "rich_src.pdf"
+    out = tmp_path / "rich_pdfa.pdf"
+    _make_embedded_pdf(src)
+
+    with pikepdf.open(src, allow_overwriting_input=True) as pdf:
+        pdf.docinfo[Name("/Creator")] = "Synthetic Creator App"
+        pdf.docinfo[Name("/Subject")] = "Synthetic Tax Schedule"
+        pdf.docinfo[Name("/Keywords")] = "workpaper, synthetic"
+        pdf.docinfo[Name("/CustomUnsynced")] = "ShouldBeDropped"
+        ap_stream = pdf.make_indirect(Stream(
+            pdf,
+            b"q 0 0 1 rg 0 0 20 20 re f Q",
+            Type=Name("/XObject"),
+            Subtype=Name("/Form"),
+            BBox=Array([0, 0, 20, 20]),
+        ))
+        annot = pdf.make_indirect(Dictionary(
+            Type=Name("/Annot"),
+            Subtype=Name("/Text"),
+            Rect=Array([100, 100, 120, 120]),
+            Contents="Synthetic note",
+            F=1 | 2 | 32,  # Invisible | Hidden | NoView
+            AP=Dictionary(N=ap_stream),
+        ))
+        pdf.pages[0].obj[Name("/Annots")] = Array([annot])
+        pdf.save(src)
+
+    res = export_pdfa_copy({"path": str(src), "output_path": str(out)})
+    assert res["structuralValidation"]["passed"] is True
+
+    with pikepdf.open(out) as pdf:
+        assert "/CustomUnsynced" not in pdf.docinfo
+        xmp = bytes(pdf.Root["/Metadata"].read_bytes()).decode("utf-8")
+        assert "<xmp:CreatorTool>Synthetic Creator App</xmp:CreatorTool>" in xmp
+        assert "<dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">Synthetic Tax Schedule</rdf:li></rdf:Alt></dc:description>" in xmp
+        assert "<pdf:Keywords>workpaper, synthetic</pdf:Keywords>" in xmp
+        flags = int(pdf.pages[0].obj["/Annots"][0]["/F"])
+        assert (flags & (1 | 2 | 32)) == 0
+        assert (flags & 4) == 4
+
+    # Control: unsynchronized /Info key fails validate_pdfa_structural
+    bad_info = tmp_path / "bad_info.pdf"
+    with pikepdf.open(out) as pdf:
+        pdf.docinfo[Name("/Keywords")] = "Mismatched Keywords"
+        pdf.save(bad_info)
+    r_info = validate_pdfa_structural(bad_info.read_bytes())
+    assert r_info["passed"] is False
+    assert any(c["rule"] == "info_xmp_sync" and not c["passed"] for c in r_info["checks"])
+
+    # Control: Hidden annotation flag fails validate_pdfa_structural
+    bad_flag = tmp_path / "bad_flag.pdf"
+    with pikepdf.open(out) as pdf:
+        pdf.pages[0].obj["/Annots"][0][Name("/F")] = 2 | 4
+        pdf.save(bad_flag)
+    r_flag = validate_pdfa_structural(bad_flag.read_bytes())
+    assert r_flag["passed"] is False
+    assert any(c["rule"] == "annotation_flags" and not c["passed"] for c in r_flag["checks"])
+
+    # Control: visible annotation lacking /AP is refused by export_pdfa_copy and fails structural validation
+    no_ap_src = tmp_path / "no_ap.pdf"
+    with pikepdf.open(out) as pdf:
+        del pdf.pages[0].obj["/Annots"][0][Name("/AP")]
+        pdf.save(no_ap_src)
+    r_ap = validate_pdfa_structural(no_ap_src.read_bytes())
+    assert r_ap["passed"] is False
+    assert any(c["rule"] == "annotation_appearances" and not c["passed"] for c in r_ap["checks"])
+
+    no_ap_out = tmp_path / "no_ap_out.pdf"
+    with pytest.raises(PdfARefusal, match="MISSING_ANNOTATION_AP"):
+        export_pdfa_copy({"path": str(no_ap_src), "output_path": str(no_ap_out)})
+    assert not no_ap_out.exists()

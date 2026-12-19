@@ -282,3 +282,196 @@ def test_vector_redact_split_tj_crossline_rotated_incremental_ap_and_partial_dup
         assert "First SSN:" in txt
         assert "Second SSN: 900-12-3456" in txt
         assert txt.count("900-12-3456") == 1
+
+
+def test_partial_selection_verifies_approved_occurrence_by_location(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """LPDF-DP-1: Partial selection must verify approved occurrences by location and fail if leaked."""
+    import workpaper_engine.text_redaction as tr
+
+    src = tmp_path / "dup_verify.pdf"
+    out = tmp_path / "dup_verify_out.pdf"
+    c = canvas.Canvas(str(src), pagesize=letter)
+    c.setFont("Helvetica", 11)
+    c.drawString(72, 720, "First SSN: 900-12-3456")
+    c.drawString(72, 680, "Second SSN: 900-12-3456")
+    c.save()
+
+    found = search_sensitive_text({"path": str(src), "patterns": ["ssn"]})
+    assert found["matchCount"] == 2
+    first_id = found["matches"][0]["matchId"]
+
+    res = redact_sensitive_text({
+        "path": str(src),
+        "output_path": str(out),
+        "patterns": ["ssn"],
+        "approved_match_ids": [first_id],
+        "expected_sha256": found["source_sha256"],
+    }, mode="apply")
+    assert res["verification"]["verified"] is True
+    assert res["verification"]["partialLocations"]["verified"] is True
+    assert res["verification"]["partialLocations"]["checkedCount"] == 1
+
+    # Simulate a failed excision where the approved occurrence remains in the output
+    monkeypatch.setattr(tr, "_excise_text_from_page", lambda *a, **kw: 11)
+    out_leak = tmp_path / "dup_verify_leak.pdf"
+    with pytest.raises(TextRedactionRefusal, match="VERIFY_FAILED"):
+        redact_sensitive_text({
+            "path": str(src),
+            "output_path": str(out_leak),
+            "patterns": ["ssn"],
+            "approved_match_ids": [first_id],
+            "expected_sha256": found["source_sha256"],
+        }, mode="apply")
+    assert not out_leak.exists()
+
+
+def test_partial_selection_maps_by_geometry_not_stream_ordinal(tmp_path: Path):
+    """LPDF-DP-2: Reverse content-stream order must still excise the exact visually approved match."""
+    src = tmp_path / "reverse_order.pdf"
+    out = tmp_path / "reverse_order_out.pdf"
+    c = canvas.Canvas(str(src), pagesize=letter)
+    c.setFont("Helvetica", 11)
+    # Draw bottom line FIRST in content stream, top line SECOND
+    c.drawString(72, 640, "Bottom SSN: 900-12-3456")
+    c.drawString(72, 720, "Top SSN: 900-12-3456")
+    c.save()
+
+    found = search_sensitive_text({"path": str(src), "patterns": ["ssn"]})
+    assert found["matchCount"] == 2
+    # Select the TOP match by PDF y-coordinate (y ~ 720)
+    top_match = max(found["matches"], key=lambda m: m["boxesPdfPt"][0][1])
+    assert top_match["boxesPdfPt"][0][1] > 700
+
+    res = redact_sensitive_text({
+        "path": str(src),
+        "output_path": str(out),
+        "patterns": ["ssn"],
+        "approved_match_ids": [top_match["matchId"]],
+        "expected_sha256": found["source_sha256"],
+    }, mode="apply")
+    assert res["verification"]["verified"] is True
+
+    with pdfium.PdfDocument(str(out)) as doc:
+        txt = doc[0].get_textpage().get_text_range()
+        assert "Bottom SSN: 900-12-3456" in txt
+        assert "Top SSN: 900-12-3456" not in txt
+        assert txt.count("900-12-3456") == 1
+
+
+def test_stream_only_match_reaches_excision(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """LPDF-DP-3: Stream-only matches with boxesPdfPt=[] must still reach page excision."""
+    import workpaper_engine.text_redaction as tr
+
+    src = tmp_path / "stream_only.pdf"
+    out = tmp_path / "stream_only_out.pdf"
+    c = canvas.Canvas(str(src), pagesize=letter)
+    c.setFont("Helvetica", 11)
+    c.drawString(72, 720, "Keep balance: $500.00")
+    c.drawString(72, 700, "Stream EIN: 12-")
+    c.drawString(72, 684, "3456789 done")
+    c.save()
+
+    # Force pdfium search to return no boxes so only _stream_crossline_matches finds the EIN
+    monkeypatch.setattr(tr, "_page_matches_pdfium", lambda *a, **kw: [])
+    found = search_sensitive_text({"path": str(src), "patterns": ["ein"]})
+    assert found["matchCount"] == 1
+    assert found["matches"][0]["boxesPdfPt"] == []
+
+    res = redact_sensitive_text({
+        "path": str(src),
+        "output_path": str(out),
+        "patterns": ["ein"],
+        "approved_match_ids": [found["matches"][0]["matchId"]],
+        "expected_sha256": found["source_sha256"],
+    }, mode="apply")
+    assert res["excisedCharCount"] > 0
+    assert res["verification"]["verified"] is True
+    assert b"3456789" not in out.read_bytes()
+
+
+def test_flatedecode_ap_stream_renders_after_redaction(tmp_path: Path):
+    """LPDF-DP-8: Scrubbing a FlateDecode /AP /N stream must keep stream encoding valid and renderable."""
+    import zlib
+
+    src = tmp_path / "flate_ap.pdf"
+    out = tmp_path / "flate_ap_out.pdf"
+    c = canvas.Canvas(str(src), pagesize=letter)
+    c.setFont("Helvetica", 11)
+    c.drawString(72, 720, "Page SSN: 900-12-3456")
+    c.save()
+
+    with pikepdf.open(src, allow_overwriting_input=True) as pdf:
+        raw_ap = b"BT /F1 10 Tf 2 2 Td (900-12-3456) Tj ET"
+        compressed = zlib.compress(raw_ap)
+        ap_stream = Stream(pdf, compressed)
+        ap_stream[Name("/Type")] = Name("/XObject")
+        ap_stream[Name("/Subtype")] = Name("/Form")
+        ap_stream[Name("/BBox")] = Array([0, 0, 100, 20])
+        ap_stream[Name("/Filter")] = Name("/FlateDecode")
+        ap_stream[Name("/Resources")] = pdf.pages[0].obj["/Resources"]
+        ap_ref = pdf.make_indirect(ap_stream)
+        annot = pdf.make_indirect(Dictionary(
+            Type=Name("/Annot"),
+            Subtype=Name("/FreeText"),
+            Rect=Array([100, 600, 200, 620]),
+            Contents="AP Flate secret",
+            AP=Dictionary(N=ap_ref),
+        ))
+        pdf.pages[0].obj[Name("/Annots")] = Array([annot])
+        pdf.save(src)
+
+    res = redact_sensitive_text({
+        "path": str(src),
+        "output_path": str(out),
+        "patterns": ["ssn"],
+    }, mode="apply")
+    assert res["verification"]["verified"] is True
+
+    with pikepdf.open(out) as pdf:
+        ap_n = pdf.pages[0].obj["/Annots"][0]["/AP"]["/N"]
+        decoded_ap = bytes(ap_n.read_bytes())
+        assert b"900-12-3456" not in decoded_ap
+        assert b"[REDACTED]" in decoded_ap
+
+    # Confirm the redacted PDF with scrubbed FlateDecode /AP renders cleanly in pypdfium2
+    with pdfium.PdfDocument(str(out)) as doc:
+        img = doc[0].render(scale=1.0).to_pil()
+        assert img.width > 0 and img.height > 0
+
+
+def test_type0_cid_font_and_tc_preserve_trailing_glyph_x_positions(tmp_path: Path):
+    """LPDF-DP-9: Type0 CIDFont /W + Tc must preserve x positions of glyphs after redaction."""
+    src = tmp_path / "type0_tc.pdf"
+    out = tmp_path / "type0_tc_out.pdf"
+    name = "LibSansType0Pos"
+    if name not in pdfmetrics.getRegisteredFontNames():
+        pdfmetrics.registerFont(TTFont(name, str(LIBERATION_TTF)))
+    c = canvas.Canvas(str(src), pagesize=letter, initialFontName=name, initialFontSize=12)
+    tx = c.beginText(72, 720)
+    tx.setFont(name, 12)
+    tx.setCharSpace(1.5)
+    tx.textLine("Prefix 900-12-3456 Suffix")
+    c.drawText(tx)
+    c.save()
+
+    def _suffix_x(pdf_path: Path) -> float:
+        with pdfium.PdfDocument(str(pdf_path)) as doc:
+            tp = doc[0].get_textpage()
+            try:
+                cnt = tp.count_chars()
+                full = tp.get_text_range(0, cnt)
+                idx = full.index("Suffix")
+                l, _, _, _ = tp.get_charbox(idx)
+                return float(l)
+            finally:
+                tp.close()
+
+    x_before = _suffix_x(src)
+    res = redact_sensitive_text({
+        "path": str(src),
+        "output_path": str(out),
+        "patterns": ["ssn"],
+    }, mode="apply")
+    assert res["verification"]["verified"] is True
+    x_after = _suffix_x(out)
+    assert abs(x_after - x_before) < 1.0, f"Suffix x shifted: before={x_before}, after={x_after}"

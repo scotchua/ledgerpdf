@@ -137,3 +137,96 @@ def test_tampering_docmdp_p1_cancellation_and_agent_refusal(tmp_path: Path):
             "path": str(tampered), "output_path": str(tmp_path / "after_tamper.pdf"),
             "signer_name": "Later Signer",
         })
+
+
+def test_cms_selects_signer_cert_by_sid_when_intermediate_first_and_no_signed_attrs():
+    """LPDF-DP-10: Select signer cert by SignerInfo sid (not certs[0]) and support absent signedAttrs."""
+    from datetime import datetime, timedelta, timezone
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.hazmat.primitives.serialization import pkcs7
+    from cryptography.x509.oid import NameOID
+    from workpaper_engine.pdf_signatures import _der_children_with_tlv, _der_read_tlv, _verify_cms_detached
+
+    now = datetime.now(timezone.utc)
+    ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Synthetic Intermediate CA")])
+    ca_cert = (
+        x509.CertificateBuilder()
+        .subject_name(ca_name)
+        .issuer_name(ca_name)
+        .public_key(ca_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=5))
+        .not_valid_after(now + timedelta(days=365))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+        .sign(ca_key, hashes.SHA256())
+    )
+
+    leaf_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    leaf_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Synthetic Leaf Signer")])
+    leaf_cert = (
+        x509.CertificateBuilder()
+        .subject_name(leaf_name)
+        .issuer_name(ca_name)
+        .public_key(leaf_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=5))
+        .not_valid_after(now + timedelta(days=365))
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .sign(ca_key, hashes.SHA256())
+    )
+
+    payload = b"Synthetic detached PDF byte range payload"
+    cms_der = (
+        pkcs7.PKCS7SignatureBuilder()
+        .set_data(payload)
+        .add_signer(leaf_cert, leaf_key, hashes.SHA256())
+        .add_certificate(ca_cert)
+        .sign(
+            serialization.Encoding.DER,
+            [pkcs7.PKCS7Options.DetachedSignature, pkcs7.PKCS7Options.Binary],
+        )
+    )
+
+    # Ensure the intermediate CA certificate is listed FIRST in the CMS certificates [0] container
+    certs_before = pkcs7.load_der_pkcs7_certificates(cms_der)
+    assert len(certs_before) == 2
+    if certs_before[0].serial_number != ca_cert.serial_number:
+        _, cs, ce, _ = _der_read_tlv(cms_der, 0)
+        top = _der_children_with_tlv(cms_der, cs, ce)
+        _, sd_cs, sd_ce, _ = _der_read_tlv(cms_der, top[1][2])
+        sd_items = _der_children_with_tlv(cms_der, sd_cs, sd_ce)
+        cert_node = next(item for item in sd_items if item[0] == 0xA0)
+        c_children = _der_children_with_tlv(cms_der, cert_node[2], cert_node[3])
+        c0 = cms_der[c_children[0][1]:c_children[0][3]]
+        c1 = cms_der[c_children[1][1]:c_children[1][3]]
+        cms_der = cms_der[:cert_node[2]] + c1 + c0 + cms_der[cert_node[3]:]
+        assert pkcs7.load_der_pkcs7_certificates(cms_der)[0].serial_number == ca_cert.serial_number
+
+    res = _verify_cms_detached(cms_der, payload)
+    assert res["integrityValid"] is True
+    assert res["certificate"]["serialNumber"] == hex(leaf_cert.serial_number)
+
+    # Also verify detached CMS signature with NO signedAttrs (PKCS7Options.NoAttributes)
+    cms_no_attrs = (
+        pkcs7.PKCS7SignatureBuilder()
+        .set_data(payload)
+        .add_signer(leaf_cert, leaf_key, hashes.SHA256())
+        .add_certificate(ca_cert)
+        .sign(
+            serialization.Encoding.DER,
+            [
+                pkcs7.PKCS7Options.DetachedSignature,
+                pkcs7.PKCS7Options.Binary,
+                pkcs7.PKCS7Options.NoAttributes,
+            ],
+        )
+    )
+    res_no_attrs = _verify_cms_detached(cms_no_attrs, payload)
+    assert res_no_attrs["integrityValid"] is True
+    assert res_no_attrs["certificate"]["serialNumber"] == hex(leaf_cert.serial_number)
+
+    res_tampered = _verify_cms_detached(cms_no_attrs, b"Tampered detached PDF byte range payload")
+    assert res_tampered["integrityValid"] is False

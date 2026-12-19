@@ -110,3 +110,51 @@ def test_xfdf_refuses_xxe_doctype_and_unsupported_annotations(tmp_path: Path):
     with pytest.raises(XfdfRefusal, match="UNSUPPORTED_ANNOTATION"):
         import_xfdf({"path": str(src), "xfdf_xml": bad_annot, "output_path": str(tmp_path / "o2.pdf"), "strict": True})
     assert not (tmp_path / "o2.pdf").exists()
+
+
+def test_export_xfdf_refuses_source_overwrite_and_existing_output(tmp_path: Path):
+    """LPDF-DP-6: export_xfdf must refuse overwriting source PDF or any existing output file."""
+    src = tmp_path / "src.pdf"
+    _make_rich_comment_pdf(src)
+    src_bytes = src.read_bytes()
+
+    with pytest.raises(XfdfRefusal, match="OVERWRITE_REFUSED"):
+        export_xfdf({"path": str(src), "output_path": str(src)})
+    assert src.read_bytes() == src_bytes
+
+    existing = tmp_path / "already_exists.xfdf"
+    existing.write_text("keep-me", encoding="utf-8")
+    with pytest.raises(XfdfRefusal, match="OUTPUT_EXISTS"):
+        export_xfdf({"path": str(src), "output_path": str(existing)})
+    assert existing.read_text(encoding="utf-8") == "keep-me"
+
+
+def test_import_xfdf_acrobat_contents_richtext(tmp_path: Path):
+    """LPDF-DP-13: Import must extract plain text from <contents-richtext> for /Contents and keep /RC."""
+    src = tmp_path / "target.pdf"
+    out = tmp_path / "imported_rc.pdf"
+    c = canvas.Canvas(str(src), pagesize=letter)
+    c.drawString(72, 720, "Target page")
+    c.save()
+
+    acrobat_xfdf = """<?xml version="1.0" encoding="UTF-8"?>
+<xfdf xmlns="http://ns.adobe.com/xfdf/" xml:space="preserve">
+  <annots>
+    <text page="0" name="acro-rt-1" rect="72,680,92,700" title="Synthetic Reviewer">
+      <contents-richtext>
+        <body xmlns="http://www.w3.org/1999/xhtml" xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/" xfa:APIVersion="Acrobat:23.0.0">
+          <p dir="ltr"><span>Verify <b>cutoff</b> date</span></p>
+        </body>
+      </contents-richtext>
+    </text>
+  </annots>
+</xfdf>"""
+
+    res = import_xfdf({"path": str(src), "xfdf_xml": acrobat_xfdf, "output_path": str(out)})
+    assert res["importedCount"] == 1
+    with pikepdf.open(out) as pdf:
+        annot = pdf.pages[0].obj["/Annots"][0]
+        assert str(annot["/Contents"]) == "Verify cutoff date"
+        assert "/RC" in annot
+        rc = str(annot["/RC"])
+        assert "<body" in rc and "<b>cutoff</b>" in rc

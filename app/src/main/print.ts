@@ -4,7 +4,8 @@ import { randomUUID } from 'node:crypto'
 import { promisify } from 'node:util'
 import os from 'node:os'
 import path from 'node:path'
-import { app, ipcMain, shell, type Dialog, type IpcMainInvokeEvent } from 'electron'
+import { pathToFileURL } from 'node:url'
+import { BrowserWindow, app, ipcMain, type Dialog, type IpcMainInvokeEvent } from 'electron'
 import type {
   PrintBinderResult,
   PrintExecuteResult,
@@ -35,7 +36,6 @@ interface PendingSpool {
   pages: number
   preflight: PrintPreflightReport
   webContentsId: number
-  timer?: ReturnType<typeof setTimeout>
   disposed: boolean
 }
 
@@ -49,7 +49,6 @@ async function disposeSpool(spoolId: string): Promise<boolean> {
   if (entry.disposed) return true
   entry.disposed = true
   pendingSpools.delete(spoolId)
-  if (entry.timer) clearTimeout(entry.timer)
   await rm(entry.folder, { recursive: true, force: true }).catch(() => undefined)
   return true
 }
@@ -203,7 +202,7 @@ export function registerPrintIpc({
   async function executeSpool(
     spoolId: string,
     webContentsId: number,
-    action: 'cancel' | 'virtual_capture' | 'system_viewer',
+    action: 'cancel' | 'virtual_capture' | 'system_viewer' | 'system_print',
     dpiRaw: unknown,
     captureOutputRaw: unknown
   ): Promise<PrintExecuteResult> {
@@ -320,7 +319,7 @@ export function registerPrintIpc({
       }
     }
 
-    // action === 'system_viewer'
+    // action === 'system_viewer' | 'system_print' -> open native system print dialog
     if (backgroundMode) {
       const cleanedUp = await disposeSpool(spoolId)
       return {
@@ -329,47 +328,67 @@ export function registerPrintIpc({
         viewerHandoff: false,
         vectorMode: true,
         cleanedUp,
-        reason: 'External PDF viewer handoff and physical printing are disabled in background/headless mode.'
+        reason: 'System print dialog and physical printing are disabled in background/headless mode.'
       }
     }
 
+    const printWin = new BrowserWindow({
+      show: false,
+      webPreferences: {
+        sandbox: true,
+        contextIsolation: true,
+        nodeIntegration: false,
+        plugins: true
+      }
+    })
     try {
-      const errorMessage = await shell.openPath(entry.pdf)
-      if (errorMessage) {
-        const cleanedUp = await disposeSpool(spoolId)
+      await printWin.loadURL(pathToFileURL(entry.pdf).toString())
+      const result = await new Promise<{ success: boolean; failureReason: string }>((resolve) => {
+        printWin.webContents.print({ silent: false, printBackground: true }, (success, failureReason) => {
+          resolve({ success, failureReason: failureReason ?? '' })
+        })
+      })
+      if (result.success) {
         return {
           ...base,
-          outcome: 'failed',
+          printed: true,
+          outcome: 'printed',
           viewerHandoff: false,
           vectorMode: true,
-          cleanedUp,
-          reason: `The vector PDF could not be opened in the system viewer: ${errorMessage}`
+          cleanedUp: true,
+          reason: 'System print dialog completed.'
         }
       }
-      // Viewer reads the temp PDF asynchronously; remove it after a short TTL
-      // or earlier on app quit. Never claim a physical print job was submitted.
-      entry.timer = setTimeout(() => {
-        void disposeSpool(spoolId)
-      }, 60_000)
-      entry.timer.unref?.()
-      return {
-        ...base,
-        outcome: 'viewer_handoff',
-        viewerHandoff: true,
-        vectorMode: true,
-        cleanedUp: false,
-        reason: 'Handed vector PDF to the system PDF viewer. No physical print job was submitted by LedgerPDF.'
+      if (/cancel/i.test(result.failureReason)) {
+        return {
+          ...base,
+          outcome: 'cancelled',
+          viewerHandoff: false,
+          vectorMode: true,
+          cleanedUp: true,
+          reason: 'System print dialog was cancelled.'
+        }
       }
-    } catch (err) {
-      const cleanedUp = await disposeSpool(spoolId)
       return {
         ...base,
         outcome: 'failed',
         viewerHandoff: false,
         vectorMode: true,
-        cleanedUp,
+        cleanedUp: true,
+        reason: result.failureReason || 'System print dialog failed.'
+      }
+    } catch (err) {
+      return {
+        ...base,
+        outcome: 'failed',
+        viewerHandoff: false,
+        vectorMode: true,
+        cleanedUp: true,
         reason: (err as Error).message
       }
+    } finally {
+      if (!printWin.isDestroyed()) printWin.destroy()
+      await disposeSpool(spoolId)
     }
   }
 
@@ -390,7 +409,7 @@ export function registerPrintIpc({
     const spoolId = typeof r.spoolId === 'string' ? r.spoolId : ''
     if (!spoolId) throw new Error('Missing print spoolId.')
     const action = r.action
-    if (action !== 'cancel' && action !== 'virtual_capture' && action !== 'system_viewer') {
+    if (action !== 'cancel' && action !== 'virtual_capture' && action !== 'system_viewer' && action !== 'system_print') {
       throw new Error('Invalid print action.')
     }
     return executeSpool(spoolId, event.sender.id, action, r.dpi, r.captureOutput)

@@ -71,6 +71,49 @@ def _der_children(data: bytes, start: int, end: int) -> list[tuple[int, int, int
     return items
 
 
+def _der_children_with_tlv(data: bytes, start: int, end: int) -> list[tuple[int, int, int, int]]:
+    """Return list of (tag, tlv_start, content_start, content_end)."""
+    items: list[tuple[int, int, int, int]] = []
+    pos = start
+    while pos < end:
+        tag, cs, ce, nxt = _der_read_tlv(data, pos)
+        items.append((tag, pos, cs, ce))
+        pos = nxt
+    return items
+
+
+def _select_signer_cert(
+    certs: list[x509.Certificate],
+    der: bytes,
+    sid_node: tuple[int, int, int, int],
+) -> x509.Certificate | None:
+    """Match SignerInfo.sid (IssuerAndSerialNumber or SubjectKeyIdentifier) to a certificate."""
+    sid_tag, _, sid_cs, sid_ce = sid_node
+    if sid_tag == 0x30:
+        # IssuerAndSerialNumber ::= SEQUENCE { issuer Name, serialNumber CertificateSerialNumber }
+        ias = _der_children_with_tlv(der, sid_cs, sid_ce)
+        if len(ias) < 2 or ias[1][0] != 0x02:
+            return None
+        sid_issuer_der = der[ias[0][1]:ias[0][3]]
+        sid_serial = int.from_bytes(der[ias[1][2]:ias[1][3]], "big", signed=True)
+        for cert in certs:
+            if cert.serial_number == sid_serial and cert.issuer.public_bytes() == sid_issuer_der:
+                return cert
+        return None
+    if sid_tag == 0x80:
+        # subjectKeyIdentifier [0] SubjectKeyIdentifier (IMPLICIT OCTET STRING)
+        sid_ski = der[sid_cs:sid_ce]
+        for cert in certs:
+            try:
+                ext = cert.extensions.get_extension_for_class(x509.SubjectKeyIdentifier)
+                if ext.value.digest == sid_ski:
+                    return cert
+            except x509.ExtensionNotFound:
+                continue
+        return None
+    return None
+
+
 def _der_oid_to_str(raw: bytes) -> str:
     if not raw:
         return ""
@@ -131,7 +174,11 @@ def _verify_cms_detached(der: bytes, signed_bytes: bytes) -> dict[str, Any]:
     if not si_list:
         return {"integrityValid": False, "error": "CMS has no SignerInfo entries."}
     si_tag, si_cs, si_ce = si_list[0]
-    si_children = _der_children(der, si_cs, si_ce)
+    si_children_tlv = _der_children_with_tlv(der, si_cs, si_ce)
+    si_children = [(t, c_s, c_e) for t, _, c_s, c_e in si_children_tlv]
+    if len(si_children) < 5:
+        return {"integrityValid": False, "error": "CMS SignerInfo truncated."}
+    sid_node = si_children_tlv[1]
     # version (0), sid (1), digestAlgorithm (2), [signedAttrs A0] (3), signatureAlgorithm, signature
     idx = 2
     alg_items = _der_children(der, si_children[idx][1], si_children[idx][2])
@@ -189,21 +236,35 @@ def _verify_cms_detached(der: bytes, signed_bytes: bytes) -> dict[str, Any]:
     else:
         return {"integrityValid": False, "error": f"Unsupported CMS digest OID {digest_oid}."}
 
-    digest_ok = (msg_digest == computed) if msg_digest is not None else False
+    signer_cert = _select_signer_cert(certs, der, sid_node)
     sig_ok = False
-    signer_cert = certs[0] if certs else None
-    if signer_cert is not None and digest_ok:
-        verify_target = signed_attrs_raw if signed_attrs_raw is not None else signed_bytes
-        pub = signer_cert.public_key()
-        try:
-            if isinstance(pub, rsa.RSAPublicKey):
-                pub.verify(sig_bytes, verify_target, padding.PKCS1v15(), hash_alg)
-                sig_ok = True
-            elif isinstance(pub, ec.EllipticCurvePublicKey):
-                pub.verify(sig_bytes, verify_target, ec.ECDSA(hash_alg))
-                sig_ok = True
-        except Exception:
-            sig_ok = False
+    if signed_attrs_raw is not None:
+        digest_ok = (msg_digest == computed) if msg_digest is not None else False
+        if signer_cert is not None and digest_ok:
+            pub = signer_cert.public_key()
+            try:
+                if isinstance(pub, rsa.RSAPublicKey):
+                    pub.verify(sig_bytes, signed_attrs_raw, padding.PKCS1v15(), hash_alg)
+                    sig_ok = True
+                elif isinstance(pub, ec.EllipticCurvePublicKey):
+                    pub.verify(sig_bytes, signed_attrs_raw, ec.ECDSA(hash_alg))
+                    sig_ok = True
+            except Exception:
+                sig_ok = False
+    else:
+        # When signedAttrs are absent, verify the signature directly over the document bytes
+        if signer_cert is not None:
+            pub = signer_cert.public_key()
+            try:
+                if isinstance(pub, rsa.RSAPublicKey):
+                    pub.verify(sig_bytes, signed_bytes, padding.PKCS1v15(), hash_alg)
+                    sig_ok = True
+                elif isinstance(pub, ec.EllipticCurvePublicKey):
+                    pub.verify(sig_bytes, signed_bytes, ec.ECDSA(hash_alg))
+                    sig_ok = True
+            except Exception:
+                sig_ok = False
+        digest_ok = sig_ok
 
     cert_info = None
     if signer_cert is not None:

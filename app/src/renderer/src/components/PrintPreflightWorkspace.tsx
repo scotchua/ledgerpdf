@@ -104,9 +104,9 @@ export function PrintPreflightWorkspace({
             <section aria-label="Print outcome" role="status">
               <h3>Outcome: {result.outcome}</h3>
               <p>
-                Physical print job submitted: <strong>No</strong> ·{' '}
+                Physical print job submitted: <strong>{result.printed ? 'Yes' : 'No'}</strong> ·{' '}
                 Viewer handoff: <strong>{result.viewerHandoff ? 'Yes' : 'No'}</strong> ·{' '}
-                Temp file cleaned up: <strong>{result.cleanedUp ? 'Yes' : 'Scheduled on close/TTL'}</strong>
+                Temp file cleaned up: <strong>{result.cleanedUp ? 'Yes' : 'Scheduled on close'}</strong>
               </p>
               {result.reason && <p>{result.reason}</p>}
               {result.virtualCapture && (

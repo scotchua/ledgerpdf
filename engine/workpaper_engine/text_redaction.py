@@ -342,9 +342,63 @@ def _decode_pdf_bytes(raw: bytes, font_obj: Any, cmap: dict[int, str]) -> list[t
     return out
 
 
-def _get_font_width_1000(font_obj: Any, code: int) -> float:
+def _parse_cid_widths(cid_font: Dictionary) -> tuple[dict[int, float], float]:
+    try:
+        dw = float(cid_font.get("/DW", 1000))
+    except (TypeError, ValueError):
+        dw = 1000.0
+    width_map: dict[int, float] = {}
+    w_arr = cid_font.get("/W")
+    if isinstance(w_arr, Array):
+        i = 0
+        n = len(w_arr)
+        while i + 1 < n:
+            try:
+                c_first = int(w_arr[i])
+            except (TypeError, ValueError):
+                break
+            nxt = w_arr[i + 1]
+            if isinstance(nxt, Array):
+                for offset, w_val in enumerate(nxt):
+                    try:
+                        width_map[c_first + offset] = float(w_val)
+                    except (TypeError, ValueError):
+                        pass
+                i += 2
+            elif i + 2 < n:
+                try:
+                    c_last = int(nxt)
+                    w_val = float(w_arr[i + 2])
+                    for cid in range(c_first, min(c_last + 1, c_first + 65536)):
+                        width_map[cid] = w_val
+                except (TypeError, ValueError):
+                    pass
+                i += 3
+            else:
+                break
+    return width_map, dw
+
+
+def _get_font_width_1000(
+    font_obj: Any,
+    code: int,
+    cid_cache: dict[int, tuple[dict[int, float], float]] | None = None,
+) -> float:
     if not isinstance(font_obj, Dictionary):
         return 500.0
+    if font_obj.get("/Subtype") == Name("/Type0"):
+        descendants = font_obj.get("/DescendantFonts")
+        if isinstance(descendants, Array) and len(descendants) > 0 and isinstance(descendants[0], Dictionary):
+            cid_font = descendants[0]
+            cache_key = id(cid_font)
+            if cid_cache is not None and cache_key in cid_cache:
+                width_map, dw = cid_cache[cache_key]
+            else:
+                width_map, dw = _parse_cid_widths(cid_font)
+                if cid_cache is not None:
+                    cid_cache[cache_key] = (width_map, dw)
+            return width_map.get(code, dw)
+        return 1000.0
     widths = font_obj.get("/Widths")
     first = int(font_obj.get("/FirstChar", 0) or 0)
     if isinstance(widths, Array):
@@ -354,7 +408,32 @@ def _get_font_width_1000(font_obj: Any, code: int) -> float:
                 return float(widths[idx])
             except (TypeError, ValueError):
                 pass
+    fd = font_obj.get("/FontDescriptor")
+    if isinstance(fd, Dictionary) and "/MissingWidth" in fd:
+        try:
+            return float(fd["/MissingWidth"])
+        except (TypeError, ValueError):
+            pass
     return 500.0
+
+
+def _mat_mul(m1: tuple[float, ...], m2: tuple[float, ...]) -> tuple[float, ...]:
+    a1, b1, c1, d1, e1, f1 = m1
+    a2, b2, c2, d2, e2, f2 = m2
+    return (
+        a1 * a2 + b1 * c2,
+        a1 * b2 + b1 * d2,
+        c1 * a2 + d1 * c2,
+        c1 * b2 + d1 * d2,
+        e1 * a2 + f1 * c2 + e2,
+        e1 * b2 + f1 * d2 + f2,
+    )
+
+
+def _point_to_box_dist(px: float, py: float, box: list[float]) -> float:
+    dx = max(box[0] - px, 0.0, px - box[2])
+    dy = max(box[1] - py, 0.0, py - box[3])
+    return math.hypot(dx, dy)
 
 
 def _excise_text_from_page(
@@ -363,7 +442,8 @@ def _excise_text_from_page(
     target_strings: set[str],
     matchers: list[tuple[str, re.Pattern[str]]],
     draw_boxes: list[list[float]],
-    approved_occurrences: dict[str, set[int]] | None = None,
+    approved_matches: list[dict[str, Any]] | None = None,
+    unselected_texts: set[str] | None = None,
 ) -> int:
     """Excise target characters from content stream `Tj`/`TJ`/`'`/`"` ops without rasterizing.
 
@@ -372,6 +452,7 @@ def _excise_text_from_page(
     resources = page.obj.get("/Resources")
     font_dict = resources.get("/Font") if isinstance(resources, Dictionary) else Dictionary()
     cmaps: dict[str, dict[int, str]] = {}
+    cid_cache: dict[int, tuple[dict[int, float], float]] = {}
 
     def get_font(fname: str) -> tuple[Any, dict[int, str]]:
         fobj = font_dict.get(fname) if isinstance(font_dict, Dictionary) else None
@@ -380,36 +461,132 @@ def _excise_text_from_page(
         return fobj, cmaps[fname]
 
     instructions = list(pikepdf.parse_content_stream(page))
-    # Pass 1: collect every decoded character occurrence across all text-showing ops
+    # Pass 1: collect every decoded character occurrence with tracked text/CTM geometry and Tc/Tw/Tfs
+    identity = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    ctm = identity
+    tm = identity
+    tlm = identity
     current_font = ""
+    font_size = 12.0
+    tc = 0.0
+    tw = 0.0
+    tz = 1.0
+    tl = 0.0
+    gs_stack: list[tuple[tuple[float, ...], str, float, float, float, float, float]] = []
+
     char_stream: list[dict[str, Any]] = []
-    op_strings: dict[tuple[int, int], tuple[bytes, Any, list[tuple[int, int, str]]]] = {}
+    op_strings: dict[tuple[int, int], tuple[bytes, Any, list[tuple[int, int, str]], float, float, float]] = {}
+
+    def _record_string(op_idx: int, elem_idx: int, raw: bytes) -> None:
+        nonlocal tm
+        fobj, cmap = get_font(current_font)
+        decoded = _decode_pdf_bytes(raw, fobj, cmap)
+        op_strings[(op_idx, elem_idx)] = (raw, fobj, decoded, font_size, tc, tw)
+        for cpos, (b0, b1, ch) in enumerate(decoded):
+            trm = _mat_mul(tm, ctm)
+            gx, gy = trm[4], trm[5]
+            char_stream.append({
+                "ch": ch,
+                "op_idx": op_idx,
+                "elem_idx": elem_idx,
+                "char_pos": cpos,
+                "x": gx,
+                "y": gy,
+                "font_size": font_size,
+            })
+            code = int.from_bytes(raw[b0:b1], "big")
+            w0 = _get_font_width_1000(fobj, code, cid_cache)
+            tw_add = tw if (b1 - b0 == 1 and code == 32) else 0.0
+            tx = ((w0 / 1000.0) * font_size + tc + tw_add) * tz
+            tm = _mat_mul((1.0, 0.0, 0.0, 1.0, tx, 0.0), tm)
 
     for op_idx, (operands, operator) in enumerate(instructions):
         op = str(operator)
-        if op == "Tf" and len(operands) >= 2:
+        if op == "q":
+            gs_stack.append((ctm, current_font, font_size, tc, tw, tz, tl))
+        elif op == "Q" and gs_stack:
+            ctm, current_font, font_size, tc, tw, tz, tl = gs_stack.pop()
+        elif op == "cm" and len(operands) >= 6:
+            try:
+                m_op = tuple(float(operands[i]) for i in range(6))
+                ctm = _mat_mul(m_op, ctm)
+            except (TypeError, ValueError):
+                pass
+        elif op in ("BT", "ET"):
+            tm = identity
+            tlm = identity
+        elif op == "Tf" and len(operands) >= 2:
             current_font = str(operands[0])
-        elif op in ("Td", "TD", "T*", "Tm"):
-            # Insert virtual space boundary so cross-line matches can span lines cleanly
-            char_stream.append({"ch": " ", "op_idx": -1, "elem_idx": -1, "char_pos": -1})
+            try:
+                font_size = float(operands[1])
+            except (TypeError, ValueError):
+                pass
+        elif op == "Tc" and operands:
+            try:
+                tc = float(operands[0])
+            except (TypeError, ValueError):
+                pass
+        elif op == "Tw" and operands:
+            try:
+                tw = float(operands[0])
+            except (TypeError, ValueError):
+                pass
+        elif op == "Tz" and operands:
+            try:
+                tz = float(operands[0]) / 100.0
+            except (TypeError, ValueError):
+                pass
+        elif op == "TL" and operands:
+            try:
+                tl = float(operands[0])
+            except (TypeError, ValueError):
+                pass
+        elif op == "Tm" and len(operands) >= 6:
+            try:
+                tm = tlm = tuple(float(operands[i]) for i in range(6))
+            except (TypeError, ValueError):
+                pass
+            char_stream.append({"ch": " ", "op_idx": -1, "elem_idx": -1, "char_pos": -1, "x": 0.0, "y": 0.0, "font_size": font_size})
+        elif op in ("Td", "TD") and len(operands) >= 2:
+            try:
+                tx_d, ty_d = float(operands[0]), float(operands[1])
+                if op == "TD":
+                    tl = -ty_d
+                tlm = _mat_mul((1.0, 0.0, 0.0, 1.0, tx_d, ty_d), tlm)
+                tm = tlm
+            except (TypeError, ValueError):
+                pass
+            char_stream.append({"ch": " ", "op_idx": -1, "elem_idx": -1, "char_pos": -1, "x": 0.0, "y": 0.0, "font_size": font_size})
+        elif op == "T*":
+            tlm = _mat_mul((1.0, 0.0, 0.0, 1.0, 0.0, -tl), tlm)
+            tm = tlm
+            char_stream.append({"ch": " ", "op_idx": -1, "elem_idx": -1, "char_pos": -1, "x": 0.0, "y": 0.0, "font_size": font_size})
         elif op in ("Tj", "'", '"') and operands:
+            if op == "'":
+                tlm = _mat_mul((1.0, 0.0, 0.0, 1.0, 0.0, -tl), tlm)
+                tm = tlm
+            elif op == '"' and len(operands) >= 3:
+                try:
+                    tw = float(operands[0])
+                    tc = float(operands[1])
+                except (TypeError, ValueError):
+                    pass
+                tlm = _mat_mul((1.0, 0.0, 0.0, 1.0, 0.0, -tl), tlm)
+                tm = tlm
             s_obj = operands[-1]
             if isinstance(s_obj, pikepdf.String):
-                raw = bytes(s_obj)
-                fobj, cmap = get_font(current_font)
-                decoded = _decode_pdf_bytes(raw, fobj, cmap)
-                op_strings[(op_idx, -1)] = (raw, fobj, decoded)
-                for cpos, (_, _, ch) in enumerate(decoded):
-                    char_stream.append({"ch": ch, "op_idx": op_idx, "elem_idx": -1, "char_pos": cpos})
+                _record_string(op_idx, -1, bytes(s_obj))
         elif op == "TJ" and operands and isinstance(operands[0], Array):
             for el_idx, el in enumerate(operands[0]):
                 if isinstance(el, pikepdf.String):
-                    raw = bytes(el)
-                    fobj, cmap = get_font(current_font)
-                    decoded = _decode_pdf_bytes(raw, fobj, cmap)
-                    op_strings[(op_idx, el_idx)] = (raw, fobj, decoded)
-                    for cpos, (_, _, ch) in enumerate(decoded):
-                        char_stream.append({"ch": ch, "op_idx": op_idx, "elem_idx": el_idx, "char_pos": cpos})
+                    _record_string(op_idx, el_idx, bytes(el))
+                else:
+                    try:
+                        adj = float(el)
+                        tx_adj = (-adj / 1000.0) * font_size * tz
+                        tm = _mat_mul((1.0, 0.0, 0.0, 1.0, tx_adj, 0.0), tm)
+                    except (TypeError, ValueError):
+                        pass
 
     joined = "".join(c["ch"] for c in char_stream)
     excise_slots: set[tuple[int, int, int]] = set()
@@ -419,17 +596,79 @@ def _excise_text_from_page(
         parts = [re.escape(part) for part in s.split()]
         return re.compile(r"\s*".join(parts)) if len(parts) > 1 else re.compile(re.escape(s))
 
-    # Track per-target occurrence ordinal so partial duplicate approvals leave unapproved copies intact
-    if approved_occurrences is not None:
-        for t, allowed_ordinals in approved_occurrences.items():
-            # Also match hyphen-broken cross-line forms (e.g. "12- 3456789" vs "12-3456789")
+    # Map approved matches to content-stream positions by geometry or char position (never per-text ordinal)
+    if approved_matches is not None:
+        unselected_set = unselected_texts or set()
+        for am in approved_matches:
+            t = am["text"]
             rx = re.compile(re.escape(t).replace(r"\-", r"-\s*").replace(r"\ ", r"\s+"))
-            for occ_idx, m in enumerate(rx.finditer(joined)):
-                if occ_idx in allowed_ordinals:
-                    for pos in range(m.start(), m.end()):
-                        info = char_stream[pos]
-                        if info["op_idx"] >= 0:
-                            excise_slots.add((info["op_idx"], info["elem_idx"], info["char_pos"]))
+            cands = list(rx.finditer(joined))
+            if not cands:
+                if t in unselected_set:
+                    raise TextRedactionRefusal(
+                        "PARTIAL_SELECTION_UNMAPPABLE",
+                        "Approved partial match could not be located in page content stream.",
+                    )
+                continue
+            boxes = am.get("boxesPdfPt") or []
+            chosen: re.Match[str] | None = None
+            if boxes:
+                scored: list[tuple[float, float, re.Match[str]]] = []
+                for cand in cands:
+                    pts = [
+                        (char_stream[pos]["x"], char_stream[pos]["y"], char_stream[pos]["font_size"])
+                        for pos in range(cand.start(), cand.end())
+                        if char_stream[pos]["op_idx"] >= 0 and char_stream[pos]["ch"].strip()
+                    ]
+                    if not pts:
+                        continue
+                    hits = 0
+                    total_dist = 0.0
+                    for gx, gy, gfs in pts:
+                        tol = max(6.0, abs(gfs) * 0.75)
+                        d = min(_point_to_box_dist(gx, gy, bx) for bx in boxes)
+                        total_dist += d
+                        if d <= tol:
+                            hits += 1
+                    hit_ratio = hits / len(pts)
+                    if hit_ratio >= 0.5:
+                        scored.append((hit_ratio, total_dist / len(pts), cand))
+                if len(scored) == 1:
+                    chosen = scored[0][2]
+                elif len(scored) > 1:
+                    scored.sort(key=lambda item: (-item[0], item[1]))
+                    if scored[0][1] <= 4.0 and scored[1][1] >= 8.0:
+                        chosen = scored[0][2]
+                    else:
+                        raise TextRedactionRefusal(
+                            "PARTIAL_SELECTION_UNMAPPABLE",
+                            "Approved partial match geometry overlaps multiple content-stream candidates.",
+                        )
+                elif len(cands) == 1 and t not in unselected_set:
+                    chosen = cands[0]
+                else:
+                    raise TextRedactionRefusal(
+                        "PARTIAL_SELECTION_UNMAPPABLE",
+                        "Approved partial match could not be reliably mapped by geometry to a content-stream position.",
+                    )
+            else:
+                if len(cands) == 1:
+                    chosen = cands[0]
+                else:
+                    cr = am.get("charRange")
+                    if isinstance(cr, list) and len(cr) == 2:
+                        exact = [c for c in cands if c.start() == cr[0] and c.end() == cr[1]]
+                        if len(exact) == 1:
+                            chosen = exact[0]
+                    if chosen is None:
+                        raise TextRedactionRefusal(
+                            "PARTIAL_SELECTION_UNMAPPABLE",
+                            "Stream-only partial match has no geometry and cannot be uniquely mapped.",
+                        )
+            for pos in range(chosen.start(), chosen.end()):
+                info = char_stream[pos]
+                if info["op_idx"] >= 0:
+                    excise_slots.add((info["op_idx"], info["elem_idx"], info["char_pos"]))
     else:
         active_patterns = [_flexible_literal(t) for t in target_strings] + [rx for _, rx in matchers]
         for rx in active_patterns:
@@ -447,9 +686,12 @@ def _excise_text_from_page(
     for op_idx, (operands, operator) in enumerate(instructions):
         op = str(operator)
         if op in ("Tj", "'", '"') and (op_idx, -1) in op_strings:
-            raw, fobj, decoded = op_strings[(op_idx, -1)]
+            raw, fobj, decoded, op_fs, op_tc, op_tw = op_strings[(op_idx, -1)]
             if any((op_idx, -1, cp) in excise_slots for cp in range(len(decoded))):
-                tj_items = _rebuild_as_tj_items(raw, fobj, decoded, op_idx, -1, excise_slots)
+                tj_items = _rebuild_as_tj_items(
+                    raw, fobj, decoded, op_idx, -1, excise_slots,
+                    font_size=op_fs, tc=op_tc, tw=op_tw, cid_cache=cid_cache,
+                )
                 if op == "'":
                     new_instructions.append(([], Operator("T*")))
                 elif op == '"' and len(operands) >= 3:
@@ -467,8 +709,11 @@ def _excise_text_from_page(
                     (op_idx, el_idx, cp) in excise_slots for cp in range(len(op_strings[key][2]))
                 ):
                     changed = True
-                    raw, fobj, decoded = op_strings[key]
-                    new_arr.extend(_rebuild_as_tj_items(raw, fobj, decoded, op_idx, el_idx, excise_slots))
+                    raw, fobj, decoded, op_fs, op_tc, op_tw = op_strings[key]
+                    new_arr.extend(_rebuild_as_tj_items(
+                        raw, fobj, decoded, op_idx, el_idx, excise_slots,
+                        font_size=op_fs, tc=op_tc, tw=op_tw, cid_cache=cid_cache,
+                    ))
                 else:
                     new_arr.append(el)
             if changed:
@@ -499,6 +744,11 @@ def _rebuild_as_tj_items(
     op_idx: int,
     el_idx: int,
     excise_slots: set[tuple[int, int, int]],
+    *,
+    font_size: float = 12.0,
+    tc: float = 0.0,
+    tw: float = 0.0,
+    cid_cache: dict[int, tuple[dict[int, float], float]] | None = None,
 ) -> list[Any]:
     items: list[Any] = []
     keep_buf = bytearray()
@@ -511,7 +761,7 @@ def _rebuild_as_tj_items(
 
     def flush_skip() -> None:
         nonlocal skip_width
-        if skip_width > 0:
+        if skip_width != 0.0:
             # TJ negative displacement moves right in 1/1000 text space units
             items.append(round(-skip_width, 2))
             skip_width = 0.0
@@ -520,7 +770,10 @@ def _rebuild_as_tj_items(
         if (op_idx, el_idx, cpos) in excise_slots:
             flush_keep()
             code = int.from_bytes(raw[b0:b1], "big")
-            skip_width += _get_font_width_1000(fobj, code)
+            w0 = _get_font_width_1000(fobj, code, cid_cache)
+            tw_add = tw if (b1 - b0 == 1 and code == 32) else 0.0
+            extra_1000 = ((tc + tw_add) / font_size) * 1000.0 if font_size != 0.0 else 0.0
+            skip_width += w0 + extra_1000
         else:
             flush_skip()
             keep_buf.extend(raw[b0:b1])
@@ -578,7 +831,14 @@ def _scrub_metadata_and_tags(pdf: pikepdf.Pdf, target_strings: set[str], matcher
                 old_ap = bytes(ap["/N"].read_bytes()).decode("latin1", errors="replace")
                 new_ap = scrub_str(old_ap)
                 if new_ap != old_ap:
-                    ap[Name("/N")] = pdf.make_indirect(Stream(pdf, new_ap.encode("latin1"), **dict(ap["/N"].items())))
+                    preserved = {
+                        k: v for k, v in ap["/N"].items()
+                        if str(k) not in ("/Filter", "/DecodeParms", "/Length", "/DL", "/F", "/FFilter", "/FDecodeParms")
+                    }
+                    new_stream = Stream(pdf, new_ap.encode("latin1"))
+                    for k, v in preserved.items():
+                        new_stream[k] = v
+                    ap[Name("/N")] = pdf.make_indirect(new_stream)
 
     if "/Outlines" in pdf.Root:
         def walk_o(node: Any) -> None:
@@ -686,6 +946,105 @@ def _verify_removed_independent(candidate: bytes, targets: set[str]) -> dict[str
     results["rawLeaks"] = raw_leaks
     results["verified"] = all(e["clean"] for e in results["extractors"].values()) and results["rawBytesClean"]
     return results
+
+
+def _verify_partial_occurrences(
+    candidate: bytes,
+    partial_dup_selected: list[dict[str, Any]],
+    all_selected_ids: set[str],
+    all_matches: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Verify approved duplicate occurrences are gone at their exact locations and counts decreased."""
+    leaks: list[dict[str, Any]] = []
+    by_page: dict[int, list[dict[str, Any]]] = {}
+    for m in partial_dup_selected:
+        by_page.setdefault(m["pageIndex"], []).append(m)
+
+    pdfium_full_parts: list[str] = []
+    with pdfium.PdfDocument(candidate) as doc:
+        for p_idx in range(len(doc)):
+            page = doc[p_idx]
+            tp = page.get_textpage()
+            try:
+                cnt = tp.count_chars()
+                full = tp.get_text_range(0, cnt) if cnt > 0 else ""
+                pdfium_full_parts.append(full)
+                if p_idx not in by_page:
+                    continue
+                char_boxes: list[tuple[str, float, float, float, float]] = []
+                for ci in range(cnt):
+                    ch = full[ci]
+                    if ch in ("\r", "\n"):
+                        continue
+                    try:
+                        l, b, r, t = tp.get_charbox(ci)
+                        if all(math.isfinite(v) for v in (l, b, r, t)):
+                            char_boxes.append((ch, min(l, r), min(b, t), max(l, r), max(b, t)))
+                    except pdfium.PdfiumError:
+                        pass
+                for m in by_page[p_idx]:
+                    boxes = m.get("boxesPdfPt") or []
+                    if not boxes:
+                        leaks.append({"matchId": m["matchId"], "reason": "no_geometry_for_location_verify"})
+                        continue
+                    region_chars: list[str] = []
+                    for ch, l, b, r, t in char_boxes:
+                        cx = (l + r) / 2.0
+                        cy = (b + t) / 2.0
+                        if any(
+                            (bx[0] - 2.0 <= cx <= bx[2] + 2.0 and bx[1] - 2.0 <= cy <= bx[3] + 2.0)
+                            for bx in boxes
+                        ):
+                            region_chars.append(ch)
+                    region_text = " ".join("".join(region_chars).split())
+                    target_norm = " ".join(m["text"].split())
+                    target_compact = re.sub(r"\s+", "", m["text"])
+                    region_compact = re.sub(r"\s+", "", region_text)
+                    if target_norm in region_text or (target_compact and target_compact in region_compact):
+                        leaks.append({
+                            "matchId": m["matchId"],
+                            "pageIndex": p_idx,
+                            "reason": "target_still_present_in_region",
+                        })
+            finally:
+                tp.close()
+                page.close()
+
+    dup_texts = {m["text"] for m in partial_dup_selected}
+    pdfium_joined = " ".join("\n".join(pdfium_full_parts).split())
+
+    if shutil.which("pdftotext"):
+        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
+            tf.write(candidate)
+            tf_path = Path(tf.name)
+        try:
+            proc = subprocess.run(["pdftotext", str(tf_path), "-"], capture_output=True, text=True, check=True)
+            second_joined = " ".join(proc.stdout.split())
+            second_name = "pdftotext"
+        finally:
+            tf_path.unlink(missing_ok=True)
+    else:
+        reader = PdfReader(BytesIO(candidate))
+        second_joined = " ".join(" ".join(pg.extract_text() or "" for pg in reader.pages).split())
+        second_name = "pypdf"
+
+    for t in dup_texts:
+        expected_remaining = sum(
+            1 for m in all_matches if m["text"] == t and m["matchId"] not in all_selected_ids
+        )
+        t_norm = " ".join(t.split())
+        c1 = pdfium_joined.count(t_norm)
+        c2 = second_joined.count(t_norm)
+        if c1 > expected_remaining:
+            leaks.append({"text": _mask_preview(t), "extractor": "pypdfium2", "found": c1, "expectedMax": expected_remaining})
+        if c2 > expected_remaining:
+            leaks.append({"text": _mask_preview(t), "extractor": second_name, "found": c2, "expectedMax": expected_remaining})
+
+    return {
+        "verified": len(leaks) == 0,
+        "checkedCount": len(partial_dup_selected),
+        "leaks": leaks,
+    }
 
 
 def _stream_crossline_matches(data: bytes, source_sha: str, matchers: list[tuple[str, re.Pattern[str]]], existing: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -839,36 +1198,31 @@ def redact_sensitive_text(command: dict[str, Any], mode: str = "apply") -> dict[
         raise TextRedactionRefusal("PREVIEW_MISMATCH", "Preview ID does not match the approved redaction plan.")
 
     target_strings = {m["text"] for m in selected}
-    # Determine whether partial selection of duplicates was requested
+    selected_ids = {m["matchId"] for m in selected}
     partial_selection = approved_ids is not None and len(selected) < len(all_matches)
-    approved_occ_by_page: dict[int, dict[str, set[int]]] = {}
-    if partial_selection:
-        seen_by_page_text: dict[tuple[int, str], int] = {}
-        selected_ids = {m["matchId"] for m in selected}
-        for m in all_matches:
-            key = (m["pageIndex"], m["text"])
-            ord_idx = seen_by_page_text.get(key, 0)
-            seen_by_page_text[key] = ord_idx + 1
-            if m["matchId"] in selected_ids:
-                approved_occ_by_page.setdefault(m["pageIndex"], {}).setdefault(m["text"], set()).add(ord_idx)
+    unselected_texts = {m["text"] for m in all_matches if m["matchId"] not in selected_ids}
+    selected_pages = sorted({m["pageIndex"] for m in selected})
+    selected_by_page: dict[int, list[dict[str, Any]]] = {}
     boxes_by_page: dict[int, list[list[float]]] = {}
     for m in selected:
-        boxes_by_page.setdefault(m["pageIndex"], []).extend(m["boxesPdfPt"])
+        selected_by_page.setdefault(m["pageIndex"], []).append(m)
+        if m["boxesPdfPt"]:
+            boxes_by_page.setdefault(m["pageIndex"], []).extend(m["boxesPdfPt"])
 
     excised_chars = 0
     with pikepdf.open(BytesIO(data), attempt_recovery=False) as pdf:
-        for p_idx, boxes in boxes_by_page.items():
+        for p_idx in selected_pages:
             page = pdf.pages[p_idx]
             excised_chars += _excise_text_from_page(
                 pdf,
                 page,
                 target_strings,
                 matchers if approved_ids is None else [],
-                boxes,
-                approved_occurrences=approved_occ_by_page.get(p_idx) if partial_selection else None,
+                boxes_by_page.get(p_idx, []),
+                approved_matches=selected_by_page.get(p_idx) if partial_selection else None,
+                unselected_texts=unselected_texts if partial_selection else None,
             )
         # Only scrub non-stream metadata/tags when all occurrences of that text are approved for removal
-        unselected_texts = {m["text"] for m in all_matches if m not in selected}
         scrub_targets = {t for t in target_strings if t not in unselected_texts}
         scrubbed_count = _scrub_metadata_and_tags(pdf, scrub_targets, matchers if approved_ids is None else [])
         buf = BytesIO()
@@ -886,6 +1240,12 @@ def redact_sensitive_text(command: dict[str, Any], mode: str = "apply") -> dict[
 
     verify_targets = scrub_targets if partial_selection else target_strings
     verify = _verify_removed_independent(candidate, verify_targets)
+    if partial_selection:
+        partial_dup_selected = [m for m in selected if m["text"] in unselected_texts]
+        if partial_dup_selected:
+            partial_verify = _verify_partial_occurrences(candidate, partial_dup_selected, selected_ids, all_matches)
+            verify["partialLocations"] = partial_verify
+            verify["verified"] = bool(verify["verified"] and partial_verify["verified"])
     if not verify["verified"]:
         raise TextRedactionRefusal("VERIFY_FAILED", f"Post-redaction verification failed: {verify}")
 

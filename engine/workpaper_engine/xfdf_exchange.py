@@ -18,15 +18,19 @@ from __future__ import annotations
 
 from hashlib import sha256
 from io import BytesIO
+import os
 from pathlib import Path
+import re
+import tempfile
 from typing import Any
 from uuid import uuid4
+import warnings
 
 from lxml import etree
 import pikepdf
 from pikepdf import Array, Dictionary, Name
 
-from .edit_copy_io import publish_new_pdf
+from .edit_copy_io import _publish_exclusively, publish_new_pdf
 from .pdf_snapshot import read_pdf_snapshot
 
 XFDF_NS = "http://ns.adobe.com/xfdf/"
@@ -123,11 +127,73 @@ def _hex_to_color_array(raw: str | None) -> Array | None:
         return None
 
 
+def _publish_new_file(output: str, data: bytes) -> str:
+    destination = Path(output).expanduser().resolve()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if os.path.lexists(destination):
+        raise FileExistsError("Choose a new filename. The destination already exists.")
+    fd, temporary = tempfile.mkstemp(prefix=".ledgerpdf-xfdf-", dir=destination.parent)
+    published = False
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        _publish_exclusively(temporary, destination)
+        published = True
+    except FileExistsError:
+        raise FileExistsError("Choose a new filename. The destination already exists.") from None
+    finally:
+        try:
+            Path(temporary).unlink(missing_ok=True)
+        except OSError:
+            if not published:
+                raise
+            warnings.warn("XFDF saved. A temporary working file could not be removed.", RuntimeWarning)
+    if os.name != "nt":
+        try:
+            directory = os.open(destination.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        except OSError:
+            pass
+    return str(destination)
+
+
+def _richtext_to_plain(node: etree._Element) -> str:
+    parts: list[str] = []
+
+    def _walk(el: etree._Element) -> None:
+        local = etree.QName(el.tag).localname.lower() if isinstance(el.tag, str) else ""
+        if local == "br":
+            parts.append("\n")
+        if el.text:
+            parts.append(el.text)
+        for sub in el:
+            _walk(sub)
+            if sub.tail:
+                parts.append(sub.tail)
+        if local == "p":
+            parts.append("\n")
+
+    _walk(node)
+    text = "".join(parts)
+    lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in text.splitlines()]
+    return "\n".join(ln for ln in lines if ln)
+
+
 def export_xfdf(command: dict[str, Any]) -> dict[str, Any]:
     path = command.get("path")
     output_xfdf = command.get("output_path")
     if not isinstance(path, str) or not path:
         raise XfdfRefusal("INVALID_PATH", "Provide a source PDF path.")
+    if output_xfdf is not None:
+        if not isinstance(output_xfdf, str) or not output_xfdf:
+            raise XfdfRefusal("INVALID_OUTPUT", "Provide a valid output XFDF path.")
+        if Path(path).resolve() == Path(output_xfdf).resolve():
+            raise XfdfRefusal("OVERWRITE_REFUSED", "XFDF export must write to a separate file and cannot overwrite the source PDF.")
     try:
         data, digest = read_pdf_snapshot(path, operation="XFDF export")
     except (OSError, ValueError):
@@ -218,10 +284,14 @@ def export_xfdf(command: dict[str, Any]) -> dict[str, Any]:
                 exported += 1
 
     xml_bytes = etree.tostring(root, xml_declaration=True, encoding="UTF-8", pretty_print=True)
+    published_out: str | None = None
     if output_xfdf:
-        out = Path(output_xfdf)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_bytes(xml_bytes)
+        try:
+            published_out = _publish_new_file(output_xfdf, xml_bytes)
+        except FileExistsError:
+            raise XfdfRefusal("OUTPUT_EXISTS", "Choose a new output XFDF filename.") from None
+        except (OSError, ValueError):
+            raise XfdfRefusal("WRITE_FAILED", "Could not save XFDF export.") from None
 
     return {
         "source_sha256": digest,
@@ -229,7 +299,7 @@ def export_xfdf(command: dict[str, Any]) -> dict[str, Any]:
         "unsupportedCount": len(unsupported),
         "unsupported": unsupported,
         "xfdfSha256": sha256(xml_bytes).hexdigest(),
-        "output_path": str(output_xfdf) if output_xfdf else None,
+        "output_path": published_out,
         "xfdfXml": xml_bytes.decode("utf-8") if not output_xfdf else None,
     }
 
@@ -352,12 +422,30 @@ def import_xfdf(command: dict[str, Any]) -> dict[str, Any]:
                 annot[Name("/StateModel")] = el.get("statemodel")
             if el.get("state"):
                 annot[Name("/State")] = el.get("state")
-            # Extract contents (plain text or contents-richtext fallback)
+            # Extract contents (plain text or contents-richtext fallback, preserving /RC)
+            plain_contents: str | None = None
+            rich_plain: str | None = None
+            rich_xml: str | None = None
             for child in el:
+                if not isinstance(child.tag, str):
+                    continue
                 clocal = etree.QName(child.tag).localname.lower()
-                if clocal == "contents" and child.text is not None:
-                    annot[Name("/Contents")] = child.text
-                    break
+                if clocal == "contents":
+                    plain_contents = "".join(child.itertext())
+                elif clocal == "contents-richtext":
+                    rich_plain = _richtext_to_plain(child)
+                    inner_parts: list[str] = []
+                    if child.text and child.text.strip():
+                        inner_parts.append(child.text)
+                    for sub in child:
+                        inner_parts.append(etree.tostring(sub, encoding="unicode"))
+                    rich_xml = "".join(inner_parts).strip()
+            if plain_contents is not None:
+                annot[Name("/Contents")] = plain_contents
+            elif rich_plain is not None:
+                annot[Name("/Contents")] = rich_plain
+            if rich_xml:
+                annot[Name("/RC")] = rich_xml
             indirect = pdf.make_indirect(annot)
             page_annots.append(indirect)
             nm_to_obj[nm] = indirect

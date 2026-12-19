@@ -28,7 +28,11 @@ export function registerCommentExchangeIpc({
     const r = req as Record<string, unknown>
     if (!r || typeof r.path !== 'string') throw new Error('Provide a source PDF path.')
     assertReadable(r.path)
-    const res = await runEngine({ cmd: 'read_comment_statuses', ...r })
+    const res = await runEngine({
+      cmd: 'read_comment_statuses',
+      path: r.path,
+      ...(typeof r.expected_sha256 === 'string' ? { expected_sha256: r.expected_sha256 } : {})
+    })
     if (!res.ok || !res.result) throw new Error(res.error ?? 'Failed to read comment statuses.')
     const base = res.result as {
       source_sha256: string
@@ -114,9 +118,16 @@ export function registerCommentExchangeIpc({
     assertWritable(outputPath)
     const res = await runEngine({
       cmd: 'set_comment_status_copy',
-      ...r,
+      path: r.path,
       output_path: outputPath,
-      actor_kind: 'human'
+      actor_kind: 'human',
+      ...(typeof r.page_index === 'number' ? { page_index: r.page_index } : {}),
+      ...(typeof r.parent_id === 'string' ? { parent_id: r.parent_id } : {}),
+      ...(typeof r.parent_name === 'string' ? { parent_name: r.parent_name } : {}),
+      ...(typeof r.status === 'string' ? { status: r.status } : {}),
+      ...(typeof r.author === 'string' ? { author: r.author } : {}),
+      ...(typeof r.contents === 'string' ? { contents: r.contents } : {}),
+      ...(typeof r.expected_sha256 === 'string' ? { expected_sha256: r.expected_sha256 } : {})
     })
     if (!res.ok) throw new Error(res.error ?? 'Failed to set comment review status.')
     if (allowInput) allowInput(outputPath)
@@ -141,7 +152,12 @@ export function registerCommentExchangeIpc({
     })
     if (!outputPath) return { cancelled: true as const }
     assertWritable(outputPath)
-    const res = await runEngine({ cmd: 'export_xfdf', ...r, output_path: outputPath })
+    const res = await runEngine({
+      cmd: 'export_xfdf',
+      path: r.path,
+      output_path: outputPath,
+      ...(typeof r.expected_sha256 === 'string' ? { expected_sha256: r.expected_sha256 } : {})
+    })
     if (!res.ok) throw new Error(res.error ?? 'XFDF export failed.')
     return { cancelled: false as const, result: res.result }
   })
@@ -173,9 +189,11 @@ export function registerCommentExchangeIpc({
     assertWritable(outputPath)
     const res = await runEngine({
       cmd: 'import_xfdf',
-      ...r,
+      path: r.path,
       xfdf_path: xfdfPath,
-      output_path: outputPath
+      output_path: outputPath,
+      ...(typeof r.strict === 'boolean' ? { strict: r.strict } : {}),
+      ...(typeof r.expected_sha256 === 'string' ? { expected_sha256: r.expected_sha256 } : {})
     })
     if (!res.ok) throw new Error(res.error ?? 'XFDF import failed.')
     if (allowInput) allowInput(outputPath)
@@ -190,7 +208,19 @@ export function registerCommentExchangeIpc({
     }
     assertReadable(r.path)
     assertWritable(r.output_path)
-    const res = await runEngine({ cmd: 'set_comment_status_copy', ...r, actor_kind: 'human' })
+    const res = await runEngine({
+      cmd: 'set_comment_status_copy',
+      path: r.path,
+      output_path: r.output_path,
+      actor_kind: 'human',
+      ...(typeof r.page_index === 'number' ? { page_index: r.page_index } : {}),
+      ...(typeof r.parent_id === 'string' ? { parent_id: r.parent_id } : {}),
+      ...(typeof r.parent_name === 'string' ? { parent_name: r.parent_name } : {}),
+      ...(typeof r.status === 'string' ? { status: r.status } : {}),
+      ...(typeof r.author === 'string' ? { author: r.author } : {}),
+      ...(typeof r.contents === 'string' ? { contents: r.contents } : {}),
+      ...(typeof r.expected_sha256 === 'string' ? { expected_sha256: r.expected_sha256 } : {})
+    })
     if (!res.ok) throw new Error(res.error ?? 'Failed to set comment review status.')
     return res.result
   })
@@ -200,8 +230,14 @@ export function registerCommentExchangeIpc({
     const r = req as Record<string, unknown>
     if (!r || typeof r.path !== 'string') throw new Error('Provide a source PDF path.')
     assertReadable(r.path)
-    if (typeof r.output_path === 'string' && r.output_path) assertWritable(r.output_path)
-    const res = await runEngine({ cmd: 'export_xfdf', ...r })
+    const outPath = typeof r.output_path === 'string' && r.output_path ? r.output_path : undefined
+    if (outPath) assertWritable(outPath)
+    const res = await runEngine({
+      cmd: 'export_xfdf',
+      path: r.path,
+      ...(outPath ? { output_path: outPath } : {}),
+      ...(typeof r.expected_sha256 === 'string' ? { expected_sha256: r.expected_sha256 } : {})
+    })
     if (!res.ok) throw new Error(res.error ?? 'XFDF export failed.')
     return res.result
   })
@@ -213,9 +249,18 @@ export function registerCommentExchangeIpc({
       throw new Error('Provide source and output PDF paths.')
     }
     assertReadable(r.path)
-    if (typeof r.xfdf_path === 'string' && r.xfdf_path) assertReadable(r.xfdf_path)
+    const xfdfPath = typeof r.xfdf_path === 'string' && r.xfdf_path ? r.xfdf_path : undefined
+    if (xfdfPath) assertReadable(xfdfPath)
     assertWritable(r.output_path)
-    const res = await runEngine({ cmd: 'import_xfdf', ...r })
+    const res = await runEngine({
+      cmd: 'import_xfdf',
+      path: r.path,
+      output_path: r.output_path,
+      ...(xfdfPath ? { xfdf_path: xfdfPath } : {}),
+      ...(typeof r.xfdf_xml === 'string' ? { xfdf_xml: r.xfdf_xml } : {}),
+      ...(typeof r.strict === 'boolean' ? { strict: r.strict } : {}),
+      ...(typeof r.expected_sha256 === 'string' ? { expected_sha256: r.expected_sha256 } : {})
+    })
     if (!res.ok) throw new Error(res.error ?? 'XFDF import failed.')
     return res.result
   })

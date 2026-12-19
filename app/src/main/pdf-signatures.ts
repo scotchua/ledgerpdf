@@ -28,7 +28,12 @@ export function registerPdfSignaturesIpc({
     const r = req as Record<string, unknown>
     if (!r || typeof r.path !== 'string') throw new Error('Provide a source PDF path.')
     assertReadable(r.path)
-    const res = await runEngine({ cmd: 'validate_pdf_signatures', ...r })
+    const res = await runEngine({
+      cmd: 'validate_pdf_signatures',
+      path: r.path,
+      ...(typeof r.expected_sha256 === 'string' ? { expected_sha256: r.expected_sha256 } : {}),
+      ...(typeof r.trust_anchor_pem === 'string' ? { trust_anchor_pem: r.trust_anchor_pem } : {})
+    })
     if (!res.ok) throw new Error(res.error ?? 'Signature validation failed.')
     return res.result
   })
@@ -53,9 +58,14 @@ export function registerPdfSignaturesIpc({
     assertWritable(outputPath)
     const res = await runEngine({
       cmd: 'sign_pdf_copy',
-      ...r,
+      path: r.path,
       output_path: outputPath,
-      actor_kind: 'human'
+      actor_kind: 'human',
+      ...(typeof r.signer_name === 'string' ? { signer_name: r.signer_name } : {}),
+      ...(typeof r.reason === 'string' ? { reason: r.reason } : {}),
+      ...(typeof r.field_name === 'string' ? { field_name: r.field_name } : {}),
+      ...(typeof r.docmdp_p === 'number' ? { docmdp_p: r.docmdp_p } : {}),
+      ...(typeof r.expected_sha256 === 'string' ? { expected_sha256: r.expected_sha256 } : {})
     })
     if (!res.ok) throw new Error(res.error ?? 'PDF signing failed.')
     if (allowInput) allowInput(outputPath)
@@ -70,7 +80,17 @@ export function registerPdfSignaturesIpc({
     }
     assertReadable(r.path)
     assertWritable(r.output_path)
-    const res = await runEngine({ cmd: 'sign_pdf_copy', ...r, actor_kind: 'human' })
+    const res = await runEngine({
+      cmd: 'sign_pdf_copy',
+      path: r.path,
+      output_path: r.output_path,
+      actor_kind: 'human',
+      ...(typeof r.signer_name === 'string' ? { signer_name: r.signer_name } : {}),
+      ...(typeof r.reason === 'string' ? { reason: r.reason } : {}),
+      ...(typeof r.field_name === 'string' ? { field_name: r.field_name } : {}),
+      ...(typeof r.docmdp_p === 'number' ? { docmdp_p: r.docmdp_p } : {}),
+      ...(typeof r.expected_sha256 === 'string' ? { expected_sha256: r.expected_sha256 } : {})
+    })
     if (!res.ok) throw new Error(res.error ?? 'PDF signing failed.')
     return res.result
   })

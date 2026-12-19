@@ -93,6 +93,13 @@ c.save()
 
 with pikepdf.open(tmp) as pdf:
     p0 = pdf.pages[0]
+    ap_stream = pdf.make_indirect(pikepdf.Stream(
+        pdf,
+        b"q 0.95 0.85 0.2 rg 0 0 24 24 re f Q",
+        Type=Name("/XObject"),
+        Subtype=Name("/Form"),
+        BBox=Array([0, 0, 24, 24]),
+    ))
     annot = pdf.make_indirect(Dictionary(
         Type=Name("/Annot"),
         Subtype=Name("/Text"),
@@ -103,6 +110,7 @@ with pikepdf.open(tmp) as pdf:
         Contents="Verify revenue cutoff synthetic note",
         Name=Name("/Comment"),
         M="D:20261218120000Z",
+        AP=Dictionary(N=ap_stream),
     ))
     p0.obj[Name("/Annots")] = Array([annot])
     pdf.save(out, object_stream_mode=pikepdf.ObjectStreamMode.disable, deterministic_id=True)

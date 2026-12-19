@@ -36,6 +36,35 @@ export function registerTextRedactionMcpTools(server: McpServer, deps: Deps): vo
   )
 
   server.registerTool(
+    'pdf_redact_sensitive_text_preview',
+    {
+      description: 'Preview vector text redactions for selected match IDs and return a preview_id bound to the exact source SHA-256 and approved matches without modifying any files.',
+      inputSchema: {
+        path: z.string().min(1),
+        terms: z.array(z.string()).optional(),
+        patterns: z.array(z.enum(['ssn', 'ein', 'account'])).optional(),
+        regexes: z.array(z.string()).optional(),
+        approved_match_ids: z.array(z.string()).min(1).optional(),
+        expected_sha256: z.string().regex(/^[0-9a-fA-F]{64}$/).optional()
+      }
+    },
+    async ({ path: p, terms, patterns, regexes, approved_match_ids, expected_sha256 }) => {
+      const safeIn = deps.assertAllowedRead(p)
+      const res = await deps.runEngine({
+        cmd: 'redact_sensitive_text_preview',
+        path: safeIn,
+        ...(terms ? { terms } : {}),
+        ...(patterns ? { patterns } : {}),
+        ...(regexes ? { regexes } : {}),
+        ...(approved_match_ids ? { approved_match_ids } : {}),
+        ...(expected_sha256 ? { expected_sha256 } : {})
+      })
+      if (!res.ok) return { isError: true, content: [{ type: 'text', text: res.error ?? 'Redaction preview failed.' }] }
+      return { content: [{ type: 'text', text: JSON.stringify(res.result) }] }
+    }
+  )
+
+  server.registerTool(
     'pdf_redact_sensitive_text_apply',
     {
       description: 'Apply approved vector text redactions to a separate copy without rasterizing whole pages. Requires explicit preview_id bound to exact source SHA and match IDs.',
@@ -55,9 +84,14 @@ export function registerTextRedactionMcpTools(server: McpServer, deps: Deps): vo
       const safeOut = deps.assertAllowedWrite(args.output_path)
       const res = await deps.runEngine({
         cmd: 'redact_sensitive_text_apply',
-        ...args,
         path: safeIn,
-        output_path: safeOut
+        output_path: safeOut,
+        ...(args.terms ? { terms: args.terms } : {}),
+        ...(args.patterns ? { patterns: args.patterns } : {}),
+        ...(args.regexes ? { regexes: args.regexes } : {}),
+        approved_match_ids: args.approved_match_ids,
+        preview_id: args.preview_id,
+        expected_sha256: args.expected_sha256
       })
       if (!res.ok) return { isError: true, content: [{ type: 'text', text: res.error ?? 'Redaction failed.' }] }
       return { content: [{ type: 'text', text: JSON.stringify(res.result) }] }

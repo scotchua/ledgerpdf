@@ -9,15 +9,39 @@ const esbuild = require('esbuild')
 
 // Transpile app/src/main/print.ts in memory with a strict mock Electron module
 // so we verify DP-02 IPC semantics (cancel, error, virtual capture, headless
-// viewer refusal, interactive viewer handoff honesty, and temp-dir cleanup).
+// print refusal, interactive system print dialog with silent: false, and temp-dir cleanup).
 const root = path.resolve(import.meta.dirname, '..')
 const printTsPath = path.join(root, 'src', 'main', 'print.ts')
 const workDir = mkdtempSync(path.join(tmpdir(), 'lpdf-verify-print-ipc-'))
 
 const handlers = new Map()
-const shellCalls = []
+const printCalls = []
+let nextPrintResult = { success: true, failureReason: '' }
 const appListeners = new Map()
+class FakeBrowserWindow {
+  constructor(opts) {
+    this.opts = opts
+    this._destroyed = false
+    this.loadedUrl = null
+    this.webContents = {
+      print: (printOpts, cb) => {
+        printCalls.push({ url: this.loadedUrl, options: printOpts })
+        cb(nextPrintResult.success, nextPrintResult.failureReason)
+      }
+    }
+  }
+  async loadURL(url) {
+    this.loadedUrl = url
+  }
+  isDestroyed() {
+    return this._destroyed
+  }
+  destroy() {
+    this._destroyed = true
+  }
+}
 const fakeElectron = {
+  BrowserWindow: FakeBrowserWindow,
   app: {
     on(event, fn) {
       if (!appListeners.has(event)) appListeners.set(event, [])
@@ -27,12 +51,6 @@ const fakeElectron = {
   ipcMain: {
     handle(channel, fn) {
       handlers.set(channel, fn)
-    }
-  },
-  shell: {
-    async openPath(target) {
-      shellCalls.push(target)
-      return ''
     }
   }
 }
@@ -126,7 +144,7 @@ async function main() {
   const execute = handlers.get('print:execute')
   const ev = makeFakeEvent(42)
 
-  // 1. Prepare -> cancel cleans temp dir immediately, never calls shell.openPath
+  // 1. Prepare -> cancel cleans temp dir immediately, never opens print dialog
   const p1 = await prepare(ev, { sources: {} })
   assert.equal(printMod.pendingPrintSpoolCount(), 1)
   assert.equal(p1.preflight.vectorReady, true)
@@ -136,16 +154,16 @@ async function main() {
   assert.equal(r1.viewerHandoff, false)
   assert.equal(r1.cleanedUp, true)
   assert.equal(printMod.pendingPrintSpoolCount(), 0)
-  assert.equal(shellCalls.length, 0)
+  assert.equal(printCalls.length, 0)
 
-  // 2. Headless system_viewer request is refused and cleaned up
+  // 2. Headless system_viewer / system_print request is refused and cleaned up
   const p2 = await prepare(ev, { sources: {} })
   const r2 = await execute(ev, { spoolId: p2.spoolId, action: 'system_viewer' })
   assert.equal(r2.outcome, 'failed')
   assert.equal(r2.printed, false)
   assert.equal(r2.viewerHandoff, false)
   assert.equal(r2.cleanedUp, true)
-  assert.equal(shellCalls.length, 0)
+  assert.equal(printCalls.length, 0)
   assert.equal(printMod.pendingPrintSpoolCount(), 0)
 
   // 3. Export failure cleans up temp dir immediately
@@ -178,7 +196,7 @@ async function main() {
   assert.equal(rFail.cleanedUp, true)
   assert.equal(printMod.pendingPrintSpoolCount(), 0)
 
-  // 6. Interactive mode viewer handoff returns printed: false, viewerHandoff: true
+  // 6. Interactive mode opens system print dialog (silent: false) and cleans up spool immediately
   const interactiveHandlers = new Map()
   fakeElectron.ipcMain.handle = (ch, fn) => interactiveHandlers.set(ch, fn)
   const prevShow = process.env.WPT_DEV_SHOW_WINDOW
@@ -199,13 +217,26 @@ async function main() {
         return { ok: true, result: fakePreflight }
       }
     })
+    nextPrintResult = { success: true, failureReason: '' }
     const pInt = await interactiveHandlers.get('print:preflight_prepare')(ev, { sources: {} })
     const rInt = await interactiveHandlers.get('print:execute')(ev, { spoolId: pInt.spoolId, action: 'system_viewer' })
-    assert.equal(rInt.outcome, 'viewer_handoff')
-    assert.equal(rInt.printed, false)
-    assert.equal(rInt.viewerHandoff, true)
-    assert.equal(shellCalls.length, 1)
-    await printMod.cleanupPendingPrintSpools()
+    assert.equal(rInt.outcome, 'printed')
+    assert.equal(rInt.printed, true)
+    assert.equal(rInt.viewerHandoff, false)
+    assert.equal(rInt.cleanedUp, true)
+    assert.equal(printCalls.length, 1)
+    assert.equal(printCalls[0].options.silent, false)
+    assert.equal(printMod.pendingPrintSpoolCount(), 0)
+
+    // 7. Interactive print dialog cancellation returns outcome: 'cancelled', printed: false
+    nextPrintResult = { success: false, failureReason: 'cancelled' }
+    const pCancel = await interactiveHandlers.get('print:preflight_prepare')(ev, { sources: {} })
+    const rCancel = await interactiveHandlers.get('print:execute')(ev, { spoolId: pCancel.spoolId, action: 'system_print' })
+    assert.equal(rCancel.outcome, 'cancelled')
+    assert.equal(rCancel.printed, false)
+    assert.equal(rCancel.cleanedUp, true)
+    assert.equal(printCalls.length, 2)
+    assert.equal(printCalls[1].options.silent, false)
     assert.equal(printMod.pendingPrintSpoolCount(), 0)
   } finally {
     if (prevShow !== undefined) process.env.WPT_DEV_SHOW_WINDOW = prevShow
@@ -214,7 +245,7 @@ async function main() {
 
   const leaked = listPrintTempDirs().filter((n) => !beforeTempDirs.has(n))
   assert.deepEqual(leaked, [], `Leaked print temp dirs: ${leaked.join(', ')}`)
-  console.log(JSON.stringify({ ok: true, checks: 6, leakedTempDirs: 0, shellCallsInHeadless: 0 }))
+  console.log(JSON.stringify({ ok: true, checks: 7, leakedTempDirs: 0, printCallsInInteractive: printCalls.length }))
 }
 
 main()

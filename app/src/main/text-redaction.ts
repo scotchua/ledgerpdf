@@ -28,7 +28,14 @@ export function registerTextRedactionIpc({
     const r = req as Record<string, unknown>
     if (!r || typeof r.path !== 'string') throw new Error('Provide a source PDF path.')
     assertReadable(r.path)
-    const res = await runEngine({ cmd: 'search_sensitive_text', ...r })
+    const res = await runEngine({
+      cmd: 'search_sensitive_text',
+      path: r.path,
+      ...(Array.isArray(r.terms) ? { terms: r.terms } : {}),
+      ...(Array.isArray(r.patterns) ? { patterns: r.patterns } : {}),
+      ...(Array.isArray(r.regexes) ? { regexes: r.regexes } : {}),
+      ...(typeof r.expected_sha256 === 'string' ? { expected_sha256: r.expected_sha256 } : {})
+    })
     if (!res.ok) throw new Error(res.error ?? 'Sensitive text search failed.')
     return res.result
   })
@@ -38,7 +45,15 @@ export function registerTextRedactionIpc({
     const r = req as Record<string, unknown>
     if (!r || typeof r.path !== 'string') throw new Error('Provide a source PDF path.')
     assertReadable(r.path)
-    const res = await runEngine({ cmd: 'redact_sensitive_text_preview', ...r })
+    const res = await runEngine({
+      cmd: 'redact_sensitive_text_preview',
+      path: r.path,
+      ...(Array.isArray(r.terms) ? { terms: r.terms } : {}),
+      ...(Array.isArray(r.patterns) ? { patterns: r.patterns } : {}),
+      ...(Array.isArray(r.regexes) ? { regexes: r.regexes } : {}),
+      ...(Array.isArray(r.approved_match_ids) ? { approved_match_ids: r.approved_match_ids } : {}),
+      ...(typeof r.expected_sha256 === 'string' ? { expected_sha256: r.expected_sha256 } : {})
+    })
     if (!res.ok) throw new Error(res.error ?? 'Redaction preview failed.')
     return res.result
   })
@@ -61,7 +76,17 @@ export function registerTextRedactionIpc({
     })
     if (!outputPath) return { cancelled: true as const }
     assertWritable(outputPath)
-    const res = await runEngine({ cmd: 'redact_sensitive_text_apply', ...r, output_path: outputPath })
+    const res = await runEngine({
+      cmd: 'redact_sensitive_text_apply',
+      path: r.path,
+      output_path: outputPath,
+      ...(Array.isArray(r.terms) ? { terms: r.terms } : {}),
+      ...(Array.isArray(r.patterns) ? { patterns: r.patterns } : {}),
+      ...(Array.isArray(r.regexes) ? { regexes: r.regexes } : {}),
+      ...(Array.isArray(r.approved_match_ids) ? { approved_match_ids: r.approved_match_ids } : {}),
+      ...(typeof r.preview_id === 'string' ? { preview_id: r.preview_id } : {}),
+      ...(typeof r.expected_sha256 === 'string' ? { expected_sha256: r.expected_sha256 } : {})
+    })
     if (!res.ok) throw new Error(res.error ?? 'Redaction apply failed.')
     if (allowInput) allowInput(outputPath)
     return { cancelled: false as const, result: res.result }
@@ -75,7 +100,17 @@ export function registerTextRedactionIpc({
     }
     assertReadable(r.path)
     assertWritable(r.output_path)
-    const res = await runEngine({ cmd: 'redact_sensitive_text_apply', ...r })
+    const res = await runEngine({
+      cmd: 'redact_sensitive_text_apply',
+      path: r.path,
+      output_path: r.output_path,
+      ...(Array.isArray(r.terms) ? { terms: r.terms } : {}),
+      ...(Array.isArray(r.patterns) ? { patterns: r.patterns } : {}),
+      ...(Array.isArray(r.regexes) ? { regexes: r.regexes } : {}),
+      ...(Array.isArray(r.approved_match_ids) ? { approved_match_ids: r.approved_match_ids } : {}),
+      ...(typeof r.preview_id === 'string' ? { preview_id: r.preview_id } : {}),
+      ...(typeof r.expected_sha256 === 'string' ? { expected_sha256: r.expected_sha256 } : {})
+    })
     if (!res.ok) throw new Error(res.error ?? 'Redaction apply failed.')
     return res.result
   })

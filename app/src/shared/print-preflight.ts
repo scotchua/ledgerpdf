@@ -55,7 +55,7 @@ export interface PrintPreflightReport {
   findings: PrintPreflightFinding[]
 }
 
-export type PrintExecutionOutcome = 'viewer_handoff' | 'virtual_captured' | 'cancelled' | 'failed'
+export type PrintExecutionOutcome = 'printed' | 'viewer_handoff' | 'virtual_captured' | 'cancelled' | 'failed'
 
 export interface VirtualSpoolCaptureResult {
   spoolPath: string
@@ -83,7 +83,7 @@ export interface PrintPrepareResult {
 
 export interface PrintExecuteResult {
   outcome: PrintExecutionOutcome
-  printed: false
+  printed: boolean
   viewerHandoff: boolean
   vectorMode: boolean
   pages: number
@@ -96,7 +96,7 @@ export interface PrintExecuteResult {
 
 export interface PrintBinderResult {
   outcome: PrintExecutionOutcome
-  printed: false
+  printed: boolean
   viewerHandoff: boolean
   vectorMode: boolean
   pages: number

@@ -49,11 +49,32 @@ def _srgb_icc_bytes() -> bytes:
     return ImageCms.ImageCmsProfile(profile).tobytes()
 
 
-def _xmp_packet(title: str, author: str, producer: str, timestamp_iso: str, part: int = 2, conformance: str = "B") -> bytes:
+def _xmp_packet(
+    title: str,
+    author: str,
+    producer: str,
+    timestamp_iso: str,
+    part: int = 2,
+    conformance: str = "B",
+    *,
+    creator: str = "",
+    subject: str = "",
+    keywords: str = "",
+) -> bytes:
     t = escape(title)
     a = escape(author)
     p = escape(producer)
     ts = escape(timestamp_iso)
+    optional_lines: list[str] = []
+    if subject:
+        optional_lines.append(
+            f'      <dc:description><rdf:Alt><rdf:li xml:lang="x-default">{escape(subject)}</rdf:li></rdf:Alt></dc:description>'
+        )
+    if creator:
+        optional_lines.append(f"      <xmp:CreatorTool>{escape(creator)}</xmp:CreatorTool>")
+    if keywords:
+        optional_lines.append(f"      <pdf:Keywords>{escape(keywords)}</pdf:Keywords>")
+    optional_block = ("\n" + "\n".join(optional_lines)) if optional_lines else ""
     xml = f'''<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?>
 <x:xmpmeta xmlns:x="adobe:ns:meta/">
   <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
@@ -69,7 +90,7 @@ def _xmp_packet(title: str, author: str, producer: str, timestamp_iso: str, part
       <xmp:CreateDate>{ts}</xmp:CreateDate>
       <xmp:ModifyDate>{ts}</xmp:ModifyDate>
       <xmp:MetadataDate>{ts}</xmp:MetadataDate>
-      <pdf:Producer>{p}</pdf:Producer>
+      <pdf:Producer>{p}</pdf:Producer>{optional_block}
     </rdf:Description>
   </rdf:RDF>
 </x:xmpmeta>
@@ -119,8 +140,34 @@ def _is_signed(pdf: pikepdf.Pdf) -> bool:
     return False
 
 
-def _ensure_print_flags(pdf: pikepdf.Pdf) -> None:
-    for page in pdf.pages:
+ALLOWED_PDFA_INFO_KEYS = frozenset({
+    "/Title", "/Author", "/Subject", "/Keywords", "/Creator", "/Producer", "/CreationDate", "/ModDate",
+})
+FORBIDDEN_ANNOT_FLAGS = 1 | 2 | 32  # Invisible (1), Hidden (2), NoView (32)
+
+
+def _is_visible_annotation(annot: Dictionary) -> bool:
+    if annot.get("/Subtype") == Name("/Popup"):
+        return False
+    rect = annot.get("/Rect")
+    if isinstance(rect, Array) and len(rect) == 4:
+        try:
+            w = abs(float(rect[2]) - float(rect[0]))
+            h = abs(float(rect[3]) - float(rect[1]))
+            if w == 0.0 or h == 0.0:
+                return False
+        except (TypeError, ValueError):
+            pass
+    return True
+
+
+def _has_normal_appearance(annot: Dictionary) -> bool:
+    ap = annot.get("/AP")
+    return isinstance(ap, Dictionary) and "/N" in ap
+
+
+def _sanitize_annotations_for_pdfa(pdf: pikepdf.Pdf) -> None:
+    for p_idx, page in enumerate(pdf.pages):
         annots = page.obj.get("/Annots")
         if not isinstance(annots, Array):
             continue
@@ -128,20 +175,21 @@ def _ensure_print_flags(pdf: pikepdf.Pdf) -> None:
             if not isinstance(annot, Dictionary):
                 continue
             subtype = annot.get("/Subtype")
-            if subtype in (Name("/Link"), Name("/Popup")):
+            if subtype == Name("/Popup"):
                 continue
-            flags = int(annot.get("/F", 0) or 0)
-            annot[Name("/F")] = flags | 4  # Print flag (ISO 19005-2 §6.3.1)
+            if _is_visible_annotation(annot) and not _has_normal_appearance(annot):
+                raise PdfARefusal(
+                    "MISSING_ANNOTATION_AP",
+                    f"Visible {subtype} annotation on page {p_idx + 1} lacks required /AP appearance stream.",
+                )
+            flags = int(annot.get("/F", 0) or 0) & ~FORBIDDEN_ANNOT_FLAGS
+            if subtype != Name("/Link"):
+                flags |= 4  # Print flag (ISO 19005-2 §6.3.1)
+            annot[Name("/F")] = flags
 
 
 def _find_verapdf() -> str | None:
-    found = shutil.which("verapdf")
-    if found:
-        return found
-    candidate = Path("/tmp/ledgerpdf-delivery-tools/verapdf/verapdf")
-    if candidate.exists():
-        return str(candidate)
-    return None
+    return shutil.which("verapdf")
 
 
 def validate_pdfa_structural(data: bytes) -> dict[str, Any]:
@@ -170,17 +218,70 @@ def validate_pdfa_structural(data: bytes) -> dict[str, Any]:
         })
         # XMP Metadata with pdfaid:part=2 and pdfaid:conformance=B
         meta = pdf.Root.get("/Metadata")
-        xmp_ok = False
-        if isinstance(meta, Stream):
-            xmp_text = bytes(meta.read_bytes()).decode("utf-8", errors="replace")
-            xmp_ok = (
-                "<pdfaid:part>2</pdfaid:part>" in xmp_text
-                and "<pdfaid:conformance>B</pdfaid:conformance>" in xmp_text
-            )
+        xmp_text = bytes(meta.read_bytes()).decode("utf-8", errors="replace") if isinstance(meta, Stream) else ""
+        xmp_ok = (
+            "<pdfaid:part>2</pdfaid:part>" in xmp_text
+            and "<pdfaid:conformance>B</pdfaid:conformance>" in xmp_text
+        )
         checks.append({
             "rule": "xmp_pdfaid_2b",
             "passed": xmp_ok,
             "detail": "XMP metadata must declare pdfaid:part=2 and pdfaid:conformance=B.",
+        })
+        # Info / XMP synchronization (ISO 19005-2 §6.6.2.3)
+        info_issues: list[str] = []
+        for k, v in pdf.docinfo.items():
+            ks = str(k)
+            if ks not in ALLOWED_PDFA_INFO_KEYS:
+                info_issues.append(f"Unsynchronized /Info key {ks}")
+                continue
+            val = escape(str(v))
+            if ks == "/Creator" and f"<xmp:CreatorTool>{val}</xmp:CreatorTool>" not in xmp_text:
+                info_issues.append("/Creator missing matching xmp:CreatorTool")
+            elif ks == "/Subject" and f"<dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">{val}</rdf:li></rdf:Alt></dc:description>" not in xmp_text:
+                info_issues.append("/Subject missing matching dc:description")
+            elif ks == "/Keywords" and f"<pdf:Keywords>{val}</pdf:Keywords>" not in xmp_text:
+                info_issues.append("/Keywords missing matching pdf:Keywords")
+            elif ks == "/Producer" and f"<pdf:Producer>{val}</pdf:Producer>" not in xmp_text:
+                info_issues.append("/Producer missing matching pdf:Producer")
+            elif ks == "/Title" and f"<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">{val}</rdf:li></rdf:Alt></dc:title>" not in xmp_text:
+                info_issues.append("/Title missing matching dc:title")
+            elif ks == "/Author" and f"<dc:creator><rdf:Seq><rdf:li>{val}</rdf:li></rdf:Seq></dc:creator>" not in xmp_text:
+                info_issues.append("/Author missing matching dc:creator")
+        checks.append({
+            "rule": "info_xmp_sync",
+            "passed": len(info_issues) == 0,
+            "detail": "; ".join(info_issues) if info_issues else "All /Info keys are synchronized with XMP.",
+        })
+        # Annotation flags & appearances (ISO 19005-2 §6.3.1, §6.3.3)
+        flag_issues: list[str] = []
+        ap_issues: list[str] = []
+        for p_idx, page in enumerate(pdf.pages):
+            annots = page.obj.get("/Annots")
+            if not isinstance(annots, Array):
+                continue
+            for a_idx, annot in enumerate(annots):
+                if not isinstance(annot, Dictionary):
+                    continue
+                subtype = annot.get("/Subtype")
+                if subtype == Name("/Popup"):
+                    continue
+                flags = int(annot.get("/F", 0) or 0)
+                if flags & FORBIDDEN_ANNOT_FLAGS:
+                    flag_issues.append(f"p{p_idx + 1}:annot{a_idx} has forbidden flags ({flags & FORBIDDEN_ANNOT_FLAGS})")
+                if subtype != Name("/Link") and (flags & 4) == 0:
+                    flag_issues.append(f"p{p_idx + 1}:annot{a_idx} missing Print flag (4)")
+                if _is_visible_annotation(annot) and not _has_normal_appearance(annot):
+                    ap_issues.append(f"p{p_idx + 1}:annot{a_idx} ({subtype}) missing /AP /N")
+        checks.append({
+            "rule": "annotation_flags",
+            "passed": len(flag_issues) == 0,
+            "detail": "; ".join(flag_issues) if flag_issues else "All non-Popup annotations have PDF/A-compliant flags.",
+        })
+        checks.append({
+            "rule": "annotation_appearances",
+            "passed": len(ap_issues) == 0,
+            "detail": "; ".join(ap_issues) if ap_issues else "All visible annotations have /AP appearance streams.",
         })
         # Forbidden actions
         forbidden = _has_forbidden_actions(pdf)
@@ -292,12 +393,25 @@ def export_pdfa_copy(command: dict[str, Any]) -> dict[str, Any]:
         info = pdf.docinfo
         title = str(info.get("/Title", "") or Path(path).stem)
         author = str(info.get("/Author", "") or "LedgerPDF")
+        creator = str(info.get("/Creator", "") or "").strip()
+        subject = str(info.get("/Subject", "") or "").strip()
+        keywords = str(info.get("/Keywords", "") or "").strip()
         producer = "LedgerPDF PDF/A-2b Exporter"
+
+        for k in list(info.keys()):
+            if str(k) not in ALLOWED_PDFA_INFO_KEYS:
+                del info[k]
+
         info[Name("/Title")] = title
         info[Name("/Author")] = author
         info[Name("/Producer")] = producer
         info[Name("/CreationDate")] = pdf_date
         info[Name("/ModDate")] = pdf_date
+        for key_name, val in (("/Creator", creator), ("/Subject", subject), ("/Keywords", keywords)):
+            if val:
+                info[Name(key_name)] = val
+            elif Name(key_name) in info:
+                del info[Name(key_name)]
 
         # Embed valid sRGB ICC OutputIntent if none already present
         if not pdf.Root.get("/OutputIntents"):
@@ -315,13 +429,23 @@ def export_pdfa_copy(command: dict[str, Any]) -> dict[str, Any]:
             )
             pdf.Root[Name("/OutputIntents")] = Array([pdf.make_indirect(intent)])
 
-        xmp_bytes = _xmp_packet(title, author, producer, ts_iso, part=2, conformance="B")
+        xmp_bytes = _xmp_packet(
+            title,
+            author,
+            producer,
+            ts_iso,
+            part=2,
+            conformance="B",
+            creator=creator,
+            subject=subject,
+            keywords=keywords,
+        )
         meta_stream = Stream(pdf, xmp_bytes)
         meta_stream[Name("/Type")] = Name("/Metadata")
         meta_stream[Name("/Subtype")] = Name("/XML")
         pdf.Root[Name("/Metadata")] = pdf.make_indirect(meta_stream)
 
-        _ensure_print_flags(pdf)
+        _sanitize_annotations_for_pdfa(pdf)
 
         buf = BytesIO()
         pdf.save(
