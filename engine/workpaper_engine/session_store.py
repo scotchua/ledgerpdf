@@ -24,6 +24,7 @@ Two concerns are kept separate on purpose:
 
 from __future__ import annotations
 
+from decimal import Decimal
 import hashlib
 import io
 import json
@@ -31,6 +32,7 @@ import math
 import os
 import re
 import tempfile
+import zlib
 
 import pikepdf
 from PIL import Image
@@ -71,6 +73,46 @@ _VISUAL_EVIDENCE_MAX_EDGE = 1024
 _VISUAL_EVIDENCE_MAX_PIXELS = _VISUAL_EVIDENCE_MAX_EDGE * _VISUAL_EVIDENCE_MAX_EDGE
 _VISUAL_EVIDENCE_MAX_PAGE_POINTS = 20_000.0
 _VISUAL_EVIDENCE_SCALE_STEPS = 8
+#: Envelope map of live signed page IDs to SHA-256 digests of canonicalized
+#: interactive form widgets (values, inherited field values, checkbox/button
+#: states, geometry, and appearance streams/resources), keeping ordinary
+#: editable workpaper annotations separate. Absent on envelopes written before
+#: widget evidence shipped; present on every signed binder written by this
+#: engine so missing, malformed, or unprovable widget evidence fails
+#: conservatively on reopen.
+EVIDENCE_SIGNED_WIDGET_KEY = "evidence_signed_widget_v1"
+_WIDGET_EVIDENCE_DOMAIN = "evidence-signed-widget-v1"
+_WIDGET_EVIDENCE_MAX_PAGE_ANNOTS = 5_000
+_WIDGET_EVIDENCE_MAX_PAGE_WIDGETS = 1_000
+_WIDGET_EVIDENCE_MAX_ACROFORM_NODES = 10_000
+_WIDGET_EVIDENCE_MAX_ANCESTOR_DEPTH = 32
+_WIDGET_EVIDENCE_MAX_OBJECT_DEPTH = 32
+_WIDGET_EVIDENCE_MAX_PAGE_OBJECTS = 20_000
+_WIDGET_EVIDENCE_MAX_CONTAINER_ITEMS = 5_000
+_WIDGET_EVIDENCE_MAX_STRING_BYTES = 1 * 1024 * 1024
+_WIDGET_EVIDENCE_MAX_RAW_STREAM_BYTES = 16 * 1024 * 1024
+_WIDGET_EVIDENCE_MAX_STREAM_BYTES = 4 * 1024 * 1024
+_WIDGET_EVIDENCE_MAX_PAGE_STREAM_BYTES = 16 * 1024 * 1024
+_WIDGET_STREAM_TRANSPORT_KEYS = frozenset({"/Length", "/Filter", "/DecodeParms", "/DL"})
+_WIDGET_INHERITED_KEYS = (
+    Name("/FT"), Name("/Ff"), Name("/V"), Name("/DV"), Name("/RV"),
+    Name("/Opt"), Name("/I"), Name("/TI"), Name("/MaxLen"), Name("/DS"),
+)
+_WIDGET_ACROFORM_INHERITED_KEYS = (Name("/DA"), Name("/Q"))
+_WIDGET_NODE_FIELD_KEYS = (
+    Name("/T"), Name("/TU"), Name("/TM"), Name("/FT"), Name("/Ff"),
+    Name("/V"), Name("/DV"), Name("/RV"), Name("/Opt"), Name("/I"),
+    Name("/TI"), Name("/DA"), Name("/Q"), Name("/MaxLen"), Name("/DS"),
+    Name("/Lock"), Name("/SV"),
+)
+_WIDGET_ANNOT_KEYS = (
+    Name("/Subtype"), Name("/Rect"), Name("/F"), Name("/AS"), Name("/AP"),
+    Name("/MK"), Name("/BS"), Name("/Border"), Name("/C"), Name("/H"),
+    Name("/Contents"), Name("/NM"), Name("/OC"), Name("/Rotate"),
+)
+_WIDGET_FORM_HINT_KEYS = (
+    Name("/FT"), Name("/V"), Name("/AS"), Name("/T"), Name("/DV"), Name("/RV"),
+)
 
 #: Annotations generated from the editable session carry `/WPT_Data`.
 WPT_DATA = Name("/WPT_Data")
@@ -419,6 +461,9 @@ def _envelope_bytes(session: dict, pdf: pikepdf.Pdf) -> bytes:
         envelope[EVIDENCE_SIGNED_VISUAL_KEY] = _evidence_visual_fingerprints(
             pdf, session, _pdf_bytes=pdf_bytes
         )
+        envelope[EVIDENCE_SIGNED_WIDGET_KEY] = _evidence_widget_fingerprints(
+            pdf, session
+        )
     edit_revisions = _evidence_edit_revisions(pdf)
     if edit_revisions:
         envelope["evidence_edit_v2"] = edit_revisions
@@ -556,6 +601,599 @@ def _evidence_visual_fingerprints(
     return result
 
 
+class _WidgetEvidenceUnprovable(Exception):
+    """Raised when signed-page form widget evidence cannot be boundedly proven."""
+
+
+def _pdf_objgen(obj: object) -> tuple[int, int]:
+    try:
+        og = tuple(obj.objgen)
+        if len(og) == 2 and type(og[0]) is int and type(og[1]) is int:
+            return og
+    except (AttributeError, TypeError):
+        pass
+    return (0, 0)
+
+
+def _sync_acroform_appearances_if_needed(pdf: pikepdf.Pdf) -> None:
+    """Match export_binder's /NeedAppearances generation before hashing widgets."""
+    try:
+        acro = pdf.Root.get(Name("/AcroForm"))
+        if (isinstance(acro, pikepdf.Dictionary)
+                and acro.get(Name("/NeedAppearances")) is True
+                and pdf.acroform.exists):
+            pdf.acroform.generate_appearances_if_needed()
+    except Exception:
+        pass
+
+
+def _read_widget_stream_bytes(stream: pikepdf.Stream, budget: dict[str, int]) -> bytes:
+    if stream.get(Name("/F")) is not None:
+        raise _WidgetEvidenceUnprovable("external stream reference")
+    remaining = _WIDGET_EVIDENCE_MAX_PAGE_STREAM_BYTES - budget["stream_bytes"]
+    if remaining < 0:
+        raise _WidgetEvidenceUnprovable("page stream budget exceeded")
+    limit = min(_WIDGET_EVIDENCE_MAX_STREAM_BYTES, remaining)
+
+    flt = stream.get(Name("/Filter"))
+    decode_parms = stream.get(Name("/DecodeParms"))
+    is_plain_flate = (
+        decode_parms is None
+        and (
+            flt == Name("/FlateDecode")
+            or (isinstance(flt, Array) and len(flt) == 1 and flt[0] == Name("/FlateDecode"))
+        )
+    )
+
+    if flt is None:
+        declared = stream.get(Name("/Length"))
+        if isinstance(declared, int) and not isinstance(declared, bool) and declared > limit:
+            raise _WidgetEvidenceUnprovable("uncompressed stream exceeds byte limit")
+        data = bytes(stream.read_raw_bytes())
+        if len(data) > limit:
+            raise _WidgetEvidenceUnprovable("stream exceeds byte limit")
+    elif is_plain_flate:
+        raw = bytes(stream.read_raw_bytes())
+        if len(raw) > _WIDGET_EVIDENCE_MAX_RAW_STREAM_BYTES:
+            raise _WidgetEvidenceUnprovable("raw stream exceeds byte limit")
+        if not raw:
+            data = b""
+        else:
+            decompressor = zlib.decompressobj()
+            try:
+                data = decompressor.decompress(raw, limit + 1)
+            except zlib.error as exc:
+                raise _WidgetEvidenceUnprovable("corrupt FlateDecode stream") from exc
+            if not decompressor.eof or decompressor.unconsumed_tail or len(data) > limit:
+                raise _WidgetEvidenceUnprovable("FlateDecode stream exceeds byte limit")
+    else:
+        raw = bytes(stream.read_raw_bytes())
+        if len(raw) > _WIDGET_EVIDENCE_MAX_RAW_STREAM_BYTES:
+            raise _WidgetEvidenceUnprovable("raw stream exceeds byte limit")
+        try:
+            data = bytes(stream.read_bytes())
+        except Exception as exc:
+            raise _WidgetEvidenceUnprovable("unreadable filtered stream") from exc
+        if len(data) > limit:
+            raise _WidgetEvidenceUnprovable("filtered stream exceeds byte limit")
+
+    budget["stream_bytes"] += len(data)
+    if budget["stream_bytes"] > _WIDGET_EVIDENCE_MAX_PAGE_STREAM_BYTES:
+        raise _WidgetEvidenceUnprovable("page stream budget exceeded")
+    return data
+
+
+def _canonical_pdf_digest(
+    obj: object,
+    *,
+    depth: int,
+    active: set[tuple[int, int]],
+    memo: dict[tuple[int, int], tuple[str, int]],
+    budget: dict[str, int],
+) -> tuple[str, int]:
+    """Bounded, objgen-independent Merkle SHA-256 digest of a PDF object graph."""
+    if depth > _WIDGET_EVIDENCE_MAX_OBJECT_DEPTH:
+        raise _WidgetEvidenceUnprovable("object nesting depth exceeded")
+    budget["objects"] += 1
+    if budget["objects"] > _WIDGET_EVIDENCE_MAX_PAGE_OBJECTS:
+        raise _WidgetEvidenceUnprovable("page object budget exceeded")
+
+    if obj is None:
+        return hashlib.sha256(b"null").hexdigest(), 0
+    if isinstance(obj, bool):
+        return hashlib.sha256(b"bool:1" if obj else b"bool:0").hexdigest(), 0
+    if isinstance(obj, int):
+        if abs(obj) > 1_000_000_000:
+            token = f"int:{obj}".encode("ascii")
+        else:
+            token = f"num:{float(obj):.6f}".encode("ascii")
+        return hashlib.sha256(token).hexdigest(), 0
+    if isinstance(obj, (Decimal, float)):
+        try:
+            val = float(obj)
+        except (OverflowError, ValueError) as exc:
+            raise _WidgetEvidenceUnprovable("non-finite numeric value") from exc
+        if not math.isfinite(val):
+            raise _WidgetEvidenceUnprovable("non-finite numeric value")
+        if abs(val) > 1_000_000_000 and val.is_integer():
+            token = f"int:{int(obj)}".encode("ascii")
+        else:
+            rounded = round(val, 6)
+            if rounded == 0.0:
+                rounded = 0.0
+            token = f"num:{rounded:.6f}".encode("ascii")
+        return hashlib.sha256(token).hexdigest(), 0
+    if isinstance(obj, Name):
+        raw_name = str(obj).encode("utf-8", "surrogateescape")
+        if len(raw_name) > _WIDGET_EVIDENCE_MAX_STRING_BYTES:
+            raise _WidgetEvidenceUnprovable("name exceeds byte limit")
+        return hashlib.sha256(b"name:" + raw_name).hexdigest(), 0
+    if isinstance(obj, String):
+        raw_str = bytes(obj)
+        if len(raw_str) > _WIDGET_EVIDENCE_MAX_STRING_BYTES:
+            raise _WidgetEvidenceUnprovable("string exceeds byte limit")
+        return hashlib.sha256(b"str:" + raw_str).hexdigest(), 0
+
+    og = _pdf_objgen(obj)
+    if og[0] > 0:
+        if og in active:
+            raise _WidgetEvidenceUnprovable("cyclic PDF object reference")
+        cached = memo.get(og)
+        if cached is not None:
+            cached_digest, cached_height = cached
+            if depth + cached_height > _WIDGET_EVIDENCE_MAX_OBJECT_DEPTH:
+                raise _WidgetEvidenceUnprovable("cached object depth exceeded")
+            return cached_digest, cached_height
+        active.add(og)
+
+    try:
+        if isinstance(obj, pikepdf.Stream):
+            data = _read_widget_stream_bytes(obj, budget)
+            items: list[tuple[bytes, object]] = []
+            for k, v in obj.stream_dict.items():
+                key_str = str(k)
+                if key_str in _WIDGET_STREAM_TRANSPORT_KEYS or v is None:
+                    continue
+                items.append((key_str.encode("utf-8", "surrogateescape"), v))
+                if len(items) > _WIDGET_EVIDENCE_MAX_CONTAINER_ITEMS:
+                    raise _WidgetEvidenceUnprovable("stream dict exceeds item limit")
+            items.sort(key=lambda pair: pair[0])
+            h = hashlib.sha256(b"stream:")
+            h.update(f"{len(items)}:".encode("ascii"))
+            max_child_h = 0
+            for key_bytes, val in items:
+                val_digest, child_h = _canonical_pdf_digest(
+                    val, depth=depth + 1, active=active, memo=memo, budget=budget
+                )
+                if child_h > max_child_h:
+                    max_child_h = child_h
+                h.update(f"{len(key_bytes)}:".encode("ascii"))
+                h.update(key_bytes)
+                h.update(b"=")
+                h.update(val_digest.encode("ascii"))
+                h.update(b";")
+            h.update(f"data:{len(data)}:".encode("ascii"))
+            h.update(hashlib.sha256(data).hexdigest().encode("ascii"))
+            result = (h.hexdigest(), 1 + max_child_h)
+        elif isinstance(obj, pikepdf.Dictionary):
+            obj_type = obj.get(Name("/Type"))
+            if obj_type in (Name("/Page"), Name("/Pages"), Name("/Catalog")):
+                raise _WidgetEvidenceUnprovable("unexpected document-tree reference")
+            items = []
+            for k, v in obj.items():
+                if v is None:
+                    continue
+                items.append((str(k).encode("utf-8", "surrogateescape"), v))
+                if len(items) > _WIDGET_EVIDENCE_MAX_CONTAINER_ITEMS:
+                    raise _WidgetEvidenceUnprovable("dictionary exceeds item limit")
+            items.sort(key=lambda pair: pair[0])
+            h = hashlib.sha256(b"dict:")
+            h.update(f"{len(items)}:".encode("ascii"))
+            max_child_h = 0
+            for key_bytes, val in items:
+                val_digest, child_h = _canonical_pdf_digest(
+                    val, depth=depth + 1, active=active, memo=memo, budget=budget
+                )
+                if child_h > max_child_h:
+                    max_child_h = child_h
+                h.update(f"{len(key_bytes)}:".encode("ascii"))
+                h.update(key_bytes)
+                h.update(b"=")
+                h.update(val_digest.encode("ascii"))
+                h.update(b";")
+            result = (h.hexdigest(), 1 + max_child_h)
+        elif isinstance(obj, Array):
+            if len(obj) > _WIDGET_EVIDENCE_MAX_CONTAINER_ITEMS:
+                raise _WidgetEvidenceUnprovable("array exceeds item limit")
+            h = hashlib.sha256(b"arr:")
+            h.update(f"{len(obj)}:".encode("ascii"))
+            max_child_h = 0
+            for item in obj:
+                item_digest, child_h = _canonical_pdf_digest(
+                    item, depth=depth + 1, active=active, memo=memo, budget=budget
+                )
+                if child_h > max_child_h:
+                    max_child_h = child_h
+                h.update(item_digest.encode("ascii"))
+                h.update(b";")
+            result = (h.hexdigest(), 1 + max_child_h)
+        else:
+            raise _WidgetEvidenceUnprovable(f"unsupported PDF object type: {type(obj).__name__}")
+    finally:
+        if og[0] > 0:
+            active.discard(og)
+
+    if og[0] > 0:
+        memo[og] = result
+    return result
+
+
+def _validate_widget_ap(ap: object) -> None:
+    if ap is None:
+        return
+    if not isinstance(ap, pikepdf.Dictionary):
+        raise _WidgetEvidenceUnprovable("malformed widget /AP")
+    for mode in (Name("/N"), Name("/R"), Name("/D")):
+        entry = ap.get(mode)
+        if entry is None:
+            continue
+        if isinstance(entry, pikepdf.Stream):
+            continue
+        if isinstance(entry, pikepdf.Dictionary):
+            if len(entry) > _WIDGET_EVIDENCE_MAX_CONTAINER_ITEMS:
+                raise _WidgetEvidenceUnprovable("widget /AP state map exceeds limit")
+            for state_val in entry.values():
+                if state_val is not None and not isinstance(state_val, pikepdf.Stream):
+                    raise _WidgetEvidenceUnprovable("malformed widget /AP state stream")
+            continue
+        raise _WidgetEvidenceUnprovable("malformed widget /AP entry")
+
+
+def _widget_needs_acro_dr(widget: pikepdf.Dictionary) -> bool:
+    ap = widget.get(Name("/AP"))
+    if not isinstance(ap, pikepdf.Dictionary):
+        return True
+    normal = ap.get(Name("/N"))
+    if isinstance(normal, pikepdf.Stream):
+        return normal.get(Name("/Resources")) is None
+    if isinstance(normal, pikepdf.Dictionary):
+        if not normal:
+            return True
+        return any(
+            isinstance(sub, pikepdf.Stream) and sub.get(Name("/Resources")) is None
+            for sub in normal.values()
+        )
+    return True
+
+
+def _is_widget_annot(annot: pikepdf.Dictionary) -> bool:
+    subtype = annot.get(Name("/Subtype"))
+    if subtype == Name("/Widget"):
+        return True
+    return subtype is None and any(annot.get(k) is not None for k in _WIDGET_FORM_HINT_KEYS)
+
+
+def _collect_acroform_index(
+    pdf: pikepdf.Pdf,
+    signed_page_objgens: set[tuple[int, int]],
+) -> tuple[
+    pikepdf.Dictionary | None,
+    dict[tuple[int, int], pikepdf.Dictionary],
+    dict[tuple[int, int], list[pikepdf.Dictionary]],
+]:
+    acro = pdf.Root.get(Name("/AcroForm"))
+    if acro is None:
+        return None, {}, {}
+    if not isinstance(acro, pikepdf.Dictionary):
+        raise _WidgetEvidenceUnprovable("malformed /AcroForm")
+    if acro.get(Name("/XFA")) is not None:
+        raise _WidgetEvidenceUnprovable("XFA forms are not statically provable")
+
+    reverse_parent_map: dict[tuple[int, int], pikepdf.Dictionary] = {}
+    orphan_candidates: dict[tuple[int, int], list[pikepdf.Dictionary]] = {}
+
+    fields = acro.get(Name("/Fields"))
+    if fields is None:
+        return acro, reverse_parent_map, orphan_candidates
+    if not isinstance(fields, Array):
+        raise _WidgetEvidenceUnprovable("malformed /AcroForm /Fields")
+    if len(fields) > _WIDGET_EVIDENCE_MAX_CONTAINER_ITEMS:
+        raise _WidgetEvidenceUnprovable("/AcroForm /Fields exceeds limit")
+
+    visited_nodes = 0
+    seen_field_nodes: set[tuple[int, int]] = set()
+    active_nodes: set[tuple[int, int]] = set()
+
+    def walk(node: object, depth: int) -> None:
+        nonlocal visited_nodes
+        if depth > _WIDGET_EVIDENCE_MAX_ANCESTOR_DEPTH:
+            raise _WidgetEvidenceUnprovable("AcroForm field tree too deep")
+        if not isinstance(node, pikepdf.Dictionary):
+            raise _WidgetEvidenceUnprovable("malformed AcroForm field node")
+        visited_nodes += 1
+        if visited_nodes > _WIDGET_EVIDENCE_MAX_ACROFORM_NODES:
+            raise _WidgetEvidenceUnprovable("AcroForm field tree exceeds node limit")
+
+        node_og = _pdf_objgen(node)
+        if node_og[0] > 0:
+            if node_og in active_nodes:
+                raise _WidgetEvidenceUnprovable("cyclic AcroForm /Fields tree")
+            if node_og in seen_field_nodes:
+                raise _WidgetEvidenceUnprovable("duplicate AcroForm field node reference")
+            seen_field_nodes.add(node_og)
+            active_nodes.add(node_og)
+
+        try:
+            kids = node.get(Name("/Kids"))
+            page_ref = node.get(Name("/P"))
+            if isinstance(page_ref, pikepdf.Dictionary) and (
+                node.get(Name("/Subtype")) == Name("/Widget") or kids is None
+            ):
+                page_og = _pdf_objgen(page_ref)
+                if page_og in signed_page_objgens:
+                    orphan_candidates.setdefault(page_og, []).append(node)
+
+            if kids is not None:
+                if not isinstance(kids, Array):
+                    raise _WidgetEvidenceUnprovable("malformed /Kids array")
+                if len(kids) > _WIDGET_EVIDENCE_MAX_CONTAINER_ITEMS:
+                    raise _WidgetEvidenceUnprovable("/Kids array exceeds limit")
+                for kid in kids:
+                    if not isinstance(kid, pikepdf.Dictionary):
+                        raise _WidgetEvidenceUnprovable("malformed /Kids entry")
+                    kid_og = _pdf_objgen(kid)
+                    if kid_og[0] > 0:
+                        existing_parent = reverse_parent_map.get(kid_og)
+                        if existing_parent is not None and _pdf_objgen(existing_parent) != node_og:
+                            raise _WidgetEvidenceUnprovable("widget claimed by multiple parents")
+                        reverse_parent_map[kid_og] = node
+                    walk(kid, depth + 1)
+        finally:
+            if node_og[0] > 0:
+                active_nodes.discard(node_og)
+
+    for top in fields:
+        walk(top, 0)
+
+    return acro, reverse_parent_map, orphan_candidates
+
+
+def _widget_ancestor_chain(
+    widget: pikepdf.Dictionary,
+    reverse_parent_map: dict[tuple[int, int], pikepdf.Dictionary],
+) -> list[pikepdf.Dictionary]:
+    chain: list[pikepdf.Dictionary] = [widget]
+    seen_chain: set[tuple[int, int]] = set()
+    w_og = _pdf_objgen(widget)
+    if w_og[0] > 0:
+        seen_chain.add(w_og)
+
+    cur = widget
+    while True:
+        explicit_parent = cur.get(Name("/Parent"))
+        if explicit_parent is not None and not isinstance(explicit_parent, pikepdf.Dictionary):
+            raise _WidgetEvidenceUnprovable("malformed /Parent")
+        cur_og = _pdf_objgen(cur)
+        mapped_parent = reverse_parent_map.get(cur_og) if cur_og[0] > 0 else None
+        if explicit_parent is not None and mapped_parent is not None:
+            if _pdf_objgen(explicit_parent) != _pdf_objgen(mapped_parent):
+                raise _WidgetEvidenceUnprovable("conflicting /Parent and /Kids")
+        parent = explicit_parent if explicit_parent is not None else mapped_parent
+        if parent is None:
+            break
+        if len(chain) >= _WIDGET_EVIDENCE_MAX_ANCESTOR_DEPTH:
+            raise _WidgetEvidenceUnprovable("widget ancestor depth exceeded")
+        p_og = _pdf_objgen(parent)
+        if p_og[0] > 0:
+            if p_og in seen_chain:
+                raise _WidgetEvidenceUnprovable("cyclic /Parent chain")
+            seen_chain.add(p_og)
+        chain.append(parent)
+        cur = parent
+    return chain
+
+
+def _widget_entry_digest(
+    widget: pikepdf.Dictionary,
+    *,
+    acro: pikepdf.Dictionary | None,
+    reverse_parent_map: dict[tuple[int, int], pikepdf.Dictionary],
+    memo: dict[tuple[int, int], tuple[str, int]],
+    budget: dict[str, int],
+) -> str:
+    chain = _widget_ancestor_chain(widget, reverse_parent_map)
+    _validate_widget_ap(widget.get(Name("/AP")))
+
+    def hash_obj(value: object) -> str:
+        digest, _ = _canonical_pdf_digest(
+            value, depth=0, active=set(), memo=memo, budget=budget
+        )
+        return digest
+
+    h = hashlib.sha256(b"widget:")
+    # 1. Resolved (inherited) field values and defaults.
+    for key in _WIDGET_INHERITED_KEYS:
+        resolved = None
+        for node in chain:
+            candidate = node.get(key)
+            if candidate is not None:
+                resolved = candidate
+                break
+        h.update(f"inh:{key}={hash_obj(resolved)};".encode("ascii"))
+    for key in _WIDGET_ACROFORM_INHERITED_KEYS:
+        resolved = None
+        for node in chain:
+            candidate = node.get(key)
+            if candidate is not None:
+                resolved = candidate
+                break
+        if resolved is None and acro is not None:
+            resolved = acro.get(key)
+        h.update(f"ainh:{key}={hash_obj(resolved)};".encode("ascii"))
+
+    # 2. Full qualified field name path from root ancestor down to widget.
+    h.update(f"path:{len(chain)}:".encode("ascii"))
+    for node in reversed(chain):
+        h.update(f"{hash_obj(node.get(Name('/T')))};".encode("ascii"))
+
+    # 3. Per-node field attributes along the full ancestor chain.
+    h.update(f"chain:{len(chain)}:".encode("ascii"))
+    for node in chain:
+        for key in _WIDGET_NODE_FIELD_KEYS:
+            h.update(f"{key}={hash_obj(node.get(key))};".encode("ascii"))
+
+    # 4. Widget annotation placement, flags, active state, and appearances.
+    h.update(b"annot:")
+    for key in _WIDGET_ANNOT_KEYS:
+        h.update(f"{key}={hash_obj(widget.get(key))};".encode("ascii"))
+
+    return h.hexdigest()
+
+
+def _page_widget_digest(
+    pdf: pikepdf.Pdf,
+    page_index: int,
+    *,
+    acro: pikepdf.Dictionary | None,
+    reverse_parent_map: dict[tuple[int, int], pikepdf.Dictionary],
+    orphan_candidates: dict[tuple[int, int], list[pikepdf.Dictionary]],
+) -> str:
+    """Compute one signed page's canonical SHA-256 digest of form widgets."""
+    page_obj = pdf.pages[page_index].obj
+    annots = page_obj.get(Name("/Annots"))
+    widgets: list[pikepdf.Dictionary] = []
+    if annots is not None:
+        if not isinstance(annots, Array):
+            raise _WidgetEvidenceUnprovable("malformed page /Annots")
+        if len(annots) > _WIDGET_EVIDENCE_MAX_PAGE_ANNOTS:
+            raise _WidgetEvidenceUnprovable("page /Annots exceeds limit")
+        for annot in annots:
+            if not isinstance(annot, pikepdf.Dictionary):
+                raise _WidgetEvidenceUnprovable("non-dictionary page annotation")
+            if _is_widget_annot(annot):
+                widgets.append(annot)
+                if len(widgets) > _WIDGET_EVIDENCE_MAX_PAGE_WIDGETS:
+                    raise _WidgetEvidenceUnprovable("page widgets exceed limit")
+
+    annot_widget_objgens = {_pdf_objgen(w) for w in widgets if _pdf_objgen(w)[0] > 0}
+    page_og = _pdf_objgen(page_obj)
+    orphans = [
+        node for node in orphan_candidates.get(page_og, [])
+        if _pdf_objgen(node) not in annot_widget_objgens
+    ]
+    if len(widgets) + len(orphans) > _WIDGET_EVIDENCE_MAX_PAGE_WIDGETS:
+        raise _WidgetEvidenceUnprovable("page widgets exceed limit")
+
+    memo: dict[tuple[int, int], tuple[str, int]] = {}
+    budget = {"objects": 0, "stream_bytes": 0}
+    widget_digests = [
+        _widget_entry_digest(
+            w, acro=acro, reverse_parent_map=reverse_parent_map, memo=memo, budget=budget
+        )
+        for w in widgets
+    ]
+    orphan_digests = [
+        _widget_entry_digest(
+            o, acro=acro, reverse_parent_map=reverse_parent_map, memo=memo, budget=budget
+        )
+        for o in orphans
+    ]
+
+    page_hasher = hashlib.sha256(f"{_WIDGET_EVIDENCE_DOMAIN}:".encode("ascii"))
+    page_hasher.update(f"widgets:{len(widget_digests)};".encode("ascii"))
+    for wd in widget_digests:
+        page_hasher.update(wd.encode("ascii"))
+        page_hasher.update(b";")
+    page_hasher.update(f"orphans:{len(orphan_digests)};".encode("ascii"))
+    for od in orphan_digests:
+        page_hasher.update(od.encode("ascii"))
+        page_hasher.update(b";")
+
+    all_widgets = widgets + orphans
+    if all_widgets:
+        need_ap_raw = acro.get(Name("/NeedAppearances")) if acro is not None else None
+        if need_ap_raw is not None and not isinstance(need_ap_raw, bool):
+            raise _WidgetEvidenceUnprovable("malformed /NeedAppearances")
+        need_ap = bool(need_ap_raw)
+        sig_flags = acro.get(Name("/SigFlags")) if acro is not None else None
+        sig_digest, _ = _canonical_pdf_digest(
+            sig_flags, depth=0, active=set(), memo=memo, budget=budget
+        )
+        page_hasher.update(f"need_ap:{1 if need_ap else 0};sig_flags:{sig_digest};".encode("ascii"))
+        if acro is not None and (need_ap or any(_widget_needs_acro_dr(w) for w in all_widgets)):
+            dr_digest, _ = _canonical_pdf_digest(
+                acro.get(Name("/DR")), depth=0, active=set(), memo=memo, budget=budget
+            )
+            page_hasher.update(f"dr:{dr_digest};".encode("ascii"))
+
+    return page_hasher.hexdigest()
+
+
+def _evidence_widget_fingerprints(
+    pdf: pikepdf.Pdf,
+    session: dict,
+) -> dict[str, str]:
+    """Bind live signed pages to canonical SHA-256 digests of interactive form widgets.
+
+    Content-only renders and native text hashes intentionally exclude /Annots so
+    editable LedgerPDF workpaper marks do not disturb source-page identity. That
+    leaves AcroForm /Widget annotations (form values, inherited field values,
+    checkbox states, and widget appearance streams) unprotected unless measured
+    separately. Ordinary non-widget annotations are ignored. No raw form values
+    are stored; only SHA-256 digests per live signed page are emitted, and any
+    unprovable or out-of-bounds page is omitted so reopen fails conservatively.
+    """
+    targets = _signed_page_ids(session)
+    if not targets:
+        return {}
+    pages = session.get("pages", [])
+    if not isinstance(pages, list):
+        return {}
+    counts: dict[str, int] = {}
+    for entry in pages:
+        if isinstance(entry, dict) and isinstance(entry.get("id"), str):
+            pid = entry["id"]
+            if pid in targets:
+                counts[pid] = counts.get(pid, 0) + 1
+    wanted = [
+        (i, entry["id"])
+        for i, entry in enumerate(pages)
+        if isinstance(entry, dict) and counts.get(entry.get("id")) == 1
+    ]
+    if not wanted:
+        return {}
+
+    try:
+        signed_page_objgens = {
+            _pdf_objgen(pdf.pages[i].obj)
+            for i, _ in wanted
+            if 0 <= i < len(pdf.pages) and _pdf_objgen(pdf.pages[i].obj)[0] > 0
+        }
+        acro, reverse_parent_map, orphan_candidates = _collect_acroform_index(
+            pdf, signed_page_objgens
+        )
+    except Exception:
+        return {}
+
+    result: dict[str, str] = {}
+    for i, pid in wanted:
+        if not 0 <= i < len(pdf.pages):
+            continue
+        try:
+            digest = _page_widget_digest(
+                pdf,
+                i,
+                acro=acro,
+                reverse_parent_map=reverse_parent_map,
+                orphan_candidates=orphan_candidates,
+            )
+            if _is_sha256_hex(digest):
+                result[pid] = digest
+        except Exception:
+            continue
+    return result
+
+
 def _evidence_text_fingerprints(
     pdf: pikepdf.Pdf,
     session: dict,
@@ -690,6 +1328,9 @@ def embed_session(pdf: pikepdf.Pdf, session: dict) -> int:
 
     Called during export, before the document is saved.
     """
+    _validate_saved_findings(session)
+    if _signed_page_ids(session):
+        _sync_acroform_appearances_if_needed(pdf)
     data = _envelope_bytes(session, pdf)
 
     # Anchor 1 — document level. Visible in Acrobat's attachment pane, which is
@@ -814,6 +1455,7 @@ def read_session(pdf: pikepdf.Pdf) -> dict:
         signed = _signed_page_ids(best["session"])
         targets = linked | signed
         has_visual_evidence = bool(signed) and EVIDENCE_SIGNED_VISUAL_KEY in envelope
+        has_widget_evidence = bool(signed) and EVIDENCE_SIGNED_WIDGET_KEY in envelope
         has_live_targets = any(
             isinstance(page, dict) and page.get("id") in targets
             for page in best["session"].get("pages", [])
@@ -860,6 +1502,22 @@ def read_session(pdf: pikepdf.Pdf) -> dict:
                 for pid in signed:
                     want = expected_visual.get(pid)
                     got = measured_visual.get(pid)
+                    if not _is_sha256_hex(want) or not _is_sha256_hex(got) or want != got:
+                        changed.add(pid)
+        # Signed pages also carry canonical digests of interactive form widgets
+        # (values, inherited parent values, checkbox states, and appearances)
+        # while keeping ordinary editable workpaper annotations separate.
+        # Prior envelopes written before widget evidence shipped lack this key,
+        # continue using their existing proofs, and migrate on the next save.
+        if has_widget_evidence:
+            expected_widgets = envelope.get(EVIDENCE_SIGNED_WIDGET_KEY)
+            if not isinstance(expected_widgets, dict):
+                changed |= signed
+            else:
+                measured_widgets = _evidence_widget_fingerprints(pdf, best["session"])
+                for pid in signed:
+                    want = expected_widgets.get(pid)
+                    got = measured_widgets.get(pid)
                     if not _is_sha256_hex(want) or not _is_sha256_hex(got) or want != got:
                         changed.add(pid)
         # Native-text hashes cannot see changed image pixels. The cumulative
