@@ -107,7 +107,7 @@ Rubric version 1
 | CONV-01 | Conversion | 2 | earned | #23 | Spreadsheets, CSV, Word and Markdown files import as binder pages, and spreadsheet cells extract as real text. | `spike/verify_text.py`, `engine/tests/test_document_pagination.py` |
 | CONV-02 | Conversion | 2 | earned | #23 | Export chosen pages to PNG, JPEG or text with the source unchanged and no partial output on failure. | `engine/tests/test_page_export.py` |
 | CONV-03 | Conversion | 2 | open | none | Professional print and preflight. Print vector pages at device resolution instead of 144 dpi images, after a preflight report on fonts, color spaces and page boxes. | none |
-| CONV-04 | Conversion | 1 | open | none | Save a PDF/A copy that passes an independent validator. | none |
+| CONV-04 | Conversion | 1 | earned | #27 | Save a PDF/A copy that passes an independent validator. | `engine/tests/test_pdfa_export.py` |
 | PRIV-01 | Privacy and preservation | 2 | earned | #23 | Redact up to 64 areas across pages into a new file with the selected areas permanently blacked out. | `engine/tests/test_redaction_copy.py`, `engine/tests/test_redaction_batch.py` |
 | PRIV-02 | Privacy and preservation | 1 | earned | #23 | Sanitize a copy by removing embedded files, JavaScript and launch actions while page content stays unchanged. | `engine/tests/test_sanitize_copy.py` |
 | PRIV-03 | Privacy and preservation | 2 | earned | #23 | The binder stays one PDF with its editable session inside, and imported annotations survive editable reopen. | `spike/check_single_file.py`, `app/scripts/verify-single-file.mjs` |
