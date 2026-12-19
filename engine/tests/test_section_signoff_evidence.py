@@ -461,7 +461,8 @@ def test_visual_evidence_fails_conservatively_when_missing_malformed_or_unavaila
     oversized = tmp_path / "oversized.pdf"
     with pikepdf.new() as pdf:
         pdf.add_blank_page(page_size=(500, 400))
-        pdf.add_blank_page(page_size=(25000, 400))
+        pdf.add_blank_page(page_size=(500, 400))
+        pdf.pages[1].obj["/MediaBox"] = Array([0, 0, 25000, 400])
         pdf.add_blank_page(page_size=(500, 400))
         pdf.add_blank_page(page_size=(500, 400))
         session_store.embed_session(pdf, state)

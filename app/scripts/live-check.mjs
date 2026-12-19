@@ -512,13 +512,41 @@ try {
     )
   }
 
-  // The live agent may change the open session, but it may not silently choose
-  // a new durable path the app does not adopt or lock. The person saves through
-  // the visible app; standalone mode owns its own Save paths.
+  // The live agent may change the open session, but it may not write the binder
+  // PDF on disk directly while the desktop app owns it (current path, omitted
+  // path, or Save As). The person saves through Save or Save As in the app;
+  // standalone mode owns its own binder_save paths.
+  const binderBytesBefore = readFileSync(OUT)
+  const savedCurrent = await call('binder_save', { path: OUT })
+  const bytesAfterCurrent = readFileSync(OUT)
+  check(
+    'a live agent cannot directly overwrite the open binder via binder_save with its current path',
+    savedCurrent.isError &&
+      /Save or Save As in the app/i.test(savedCurrent.text) &&
+      /standalone/i.test(savedCurrent.text) &&
+      bytesAfterCurrent.equals(binderBytesBefore),
+    savedCurrent.text.split('\n')[0]
+  )
+
+  const savedImplicit = await call('binder_save', {})
+  const bytesAfterImplicit = readFileSync(OUT)
+  check(
+    'a live agent cannot directly overwrite the open binder via binder_save with an omitted path',
+    savedImplicit.isError &&
+      /Save or Save As in the app/i.test(savedImplicit.text) &&
+      /standalone/i.test(savedImplicit.text) &&
+      bytesAfterImplicit.equals(binderBytesBefore),
+    savedImplicit.text.split('\n')[0]
+  )
+
   const saved = await call('binder_save', { path: HIDDEN_SAVE_AS })
+  const bytesAfterSaveAs = readFileSync(OUT)
   check(
     'a live agent cannot choose a hidden Save As destination behind the app',
-    saved.isError && /Save As in the app/i.test(saved.text) && !existsSync(HIDDEN_SAVE_AS),
+    saved.isError &&
+      /Save As in the app/i.test(saved.text) &&
+      !existsSync(HIDDEN_SAVE_AS) &&
+      bytesAfterSaveAs.equals(binderBytesBefore),
     saved.text.split('\n')[0]
   )
 

@@ -89,8 +89,9 @@ Optional MCP client ─local stdio─ MCP server ─same session model/engine─
 - The older two-file `.wptsession.json` format still opens, once, so nothing made
   before this change is stranded. Saving converts it to a binder; neither the
   app nor MCP writes that format again. Standalone MCP uses the same editable
-  binder PDF as its handoff; in live mode it acts on the open window's own
-  session and the app owns the save path.
+  binder PDF as its handoff via `binder_save`; in live mode it acts on the open
+  window's own session, the desktop app owns disk saves, and `binder_save` is
+  refused (use Save or Save As in the app).
 - Export writes a temporary file beside the chosen output, validates it, then
   atomically commits it. MCP records the canonical path and SHA-256 of each
   successful export in the binder journal. It may replace that exact path only
@@ -241,8 +242,11 @@ named-pipe access options are explicitly disabled; the random pipe name and
 256-bit token are still the authentication control on Windows rather than a
 claim that its default pipe ACL is POSIX-equivalent.
 
-Live mode does not widen what an agent may read. The approved folders still gate
-file access, and the disclosure surface above is unchanged.
+Live mode does not widen what an agent may read or let an agent write the open
+binder PDF directly on disk (`binder_save` is refused for the current path, an
+omitted path, and Save As; use Save or Save As in the app, or standalone mode
+with live access off). The approved folders still gate file access, and the
+disclosure surface above is unchanged.
 
 ## Storage, retention, and deletion
 
