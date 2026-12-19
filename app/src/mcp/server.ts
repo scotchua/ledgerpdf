@@ -3542,6 +3542,7 @@ registerTool(
         payload_intact?: boolean
         geometry_matches?: boolean
         changed_evidence_page_ids?: string[]
+        changed_linked_evidence_page_ids?: string[]
         session?: unknown
       }
       if (!info.found) {
@@ -3583,7 +3584,8 @@ registerTool(
       keepNextLease = true
       if (previousLease && previousLease !== nextLease) await previousLease.release().catch(() => {})
       const moved = info.geometry_matches === false
-      const changedEvidence = info.changed_evidence_page_ids?.length ?? 0
+      // Only tape-linked pages disable jumps; changed signed pages show as changed sign-offs.
+      const changedEvidence = (info.changed_linked_evidence_page_ids ?? info.changed_evidence_page_ids)?.length ?? 0
       return text(
         `Opened ${baseName(target)} — ${summary(session)}` +
           (changedEvidence

@@ -365,7 +365,7 @@ def _edit(command: dict, apply: bool) -> dict:
                                    saved.get("session") != prior.get("session")):
             raise ValueError("The review record changed while saving.")
         if prior.get("found"):
-            linked = session_store._linked_page_ids(prior["session"])
+            linked = session_store._evidence_page_ids(prior["session"])
             page_id = prior["session"]["pages"][index]["id"]
             if page_id in linked and page_id not in saved.get("changed_evidence_page_ids", []):
                 raise ValueError("The edited evidence page was not invalidated on reopen.")

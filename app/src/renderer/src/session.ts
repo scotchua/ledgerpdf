@@ -22,6 +22,9 @@ import { z } from 'zod'
 import type { BookmarkIndexPlan, IndexBookmark } from '../../shared/bookmark-index'
 import type { RecipientPreviewBinder } from '../../shared/recipient-page-preview-desktop'
 import { checkGraphicState, usedGraphicAssets, type GraphicAsset, type GraphicStamp } from '../../shared/graphic-stamps'
+import {
+  hasSectionSignoffs, sectionSignoffsSchema, SECTION_SIGNOFF_SESSION_VERSION, type SectionSignoff
+} from './section-signoff-record'
 
 // v8 preserves figure destinations and independent footing exceptions.
 // v9 adds graphic artwork; v10 protects the saved calculator register;
@@ -29,7 +32,8 @@ import { checkGraphicState, usedGraphicAssets, type GraphicAsset, type GraphicSt
 // v13 records an independently linked printed stated-total occurrence;
 // v14 records a reviewer's Resolve/Waive decision (or an agent proposal) on a
 // footing finding. An older reader must refuse it rather than drop the decision.
-export const SESSION_FORMAT_VERSION = 14
+// v15 records human preparer and reviewer sign-offs on workpaper sections.
+export const SESSION_FORMAT_VERSION = 15
 const DISPOSITION_SESSION_VERSION = 14
 const STATED_SOURCE_SESSION_VERSION = 13
 const PAIRED_CONNECTOR_SESSION_VERSION = 12
@@ -861,6 +865,13 @@ export interface Session {
   /** Binder-wide 10-key register in exact safe cents. Absent means empty; zero is stored. */
   calculatorMemoryCents?: number
   footingExceptions?: FootingException[]
+  /**
+   * Human preparer and reviewer sign-offs on workpaper sections, oldest first.
+   * Bound to page IDs and evidence identity, never to a bookmark key or title.
+   * Independent of page status, marks, footing decisions and open findings.
+   * Records are immutable; a changed section is shown as changed, never moved.
+   */
+  sectionSignoffs?: SectionSignoff[]
   /** Drawn annotations — rectangles, ellipses, lines, arrows, highlights, notes. */
   shapes?: Shape[]
   /** The firm's status legend. Absent = the built-in three. */
@@ -993,7 +1004,7 @@ function sequenceHighWater(session: Partial<Session>): number {
   let maximum = Number.isSafeInteger(session.seq) && (session.seq ?? -1) >= 0 ? session.seq! : 0
   const see = (value: unknown): void => {
     if (typeof value !== 'string') return
-    const match = /^(?:src|pg|mk|tp|sh|ln|bm|je|fx|run)_(\d+)$/.exec(value)
+    const match = /^(?:src|pg|mk|tp|sh|ln|bm|je|fx|run|so)_(\d+)$/.exec(value)
     if (!match) return
     const number = Number(match[1])
     if (Number.isSafeInteger(number)) maximum = Math.max(maximum, number)
@@ -1016,6 +1027,11 @@ function sequenceHighWater(session: Partial<Session>): number {
     for (const followUp of finding.followUps ?? []) see(followUp.run)
     see(finding.disposition?.run)
     for (const proposal of finding.proposals ?? []) see(proposal.run)
+  }
+  if (Array.isArray(session.sectionSignoffs)) {
+    for (const signoff of session.sectionSignoffs) {
+      if (signoff && typeof signoff === 'object') see(signoff.id)
+    }
   }
   see(session.activeRun)
   return maximum
@@ -1479,7 +1495,17 @@ export function toSaved(session: Session): Session {
       !Number.isSafeInteger(session.calculatorMemoryCents)) {
     throw new Error('The calculator memory is invalid; the binder was not saved.')
   }
-  const ended = endRun(session)
+  // A sign-off is never dropped or repaired on save. Records whose pages were
+  // later removed are valid history; anything malformed stops the save.
+  if (session.sectionSignoffs !== undefined && !sectionSignoffsSchema.safeParse(session.sectionSignoffs).success) {
+    throw new Error('The section sign-offs are damaged; the binder was not saved.')
+  }
+  const { sectionSignoffs: signoffList, ...withoutSignoffs } = endRun(session)
+  // An empty list is not a record. Leaving it out keeps a binder whose only
+  // sign-off was undone readable by earlier builds.
+  const ended: Session = hasSectionSignoffs(signoffList)
+    ? { ...withoutSignoffs, sectionSignoffs: signoffList }
+    : withoutSignoffs
   const saved = ended.calculatorMemoryCents === undefined
     ? { ...ended, seq: sequenceHighWater(ended) }
     : { ...ended, seq: sequenceHighWater(ended), calculatorMemoryCents: ended.calculatorMemoryCents || 0 }
@@ -1488,7 +1514,8 @@ export function toSaved(session: Session): Session {
     !!saved.marks?.some(mark => mark.kind === 'graphic')
   const exactConnectors = usesExactConnectorPairs(saved)
   const hasStatedSource = saved.tapes?.some((tape) => !!tape.footing?.statedSource) ?? false
-  const formatVersion = exceptions.data.some(hasDispositionRecord) ? DISPOSITION_SESSION_VERSION
+  const formatVersion = hasSectionSignoffs(saved.sectionSignoffs) ? SECTION_SIGNOFF_SESSION_VERSION
+    : exceptions.data.some(hasDispositionRecord) ? DISPOSITION_SESSION_VERSION
     : hasStatedSource ? STATED_SOURCE_SESSION_VERSION
     : exactConnectors || saved.formatVersion >= PAIRED_CONNECTOR_SESSION_VERSION
     ? PAIRED_CONNECTOR_SESSION_VERSION
@@ -3834,6 +3861,16 @@ export function parseSession(raw: unknown): { session: Session } | { error: stri
   if (s.pages.length === 0 && exceptions?.success && exceptions.data.length > 0) {
     return { error: 'The saved footing exceptions have no physical page to carry the binder. No changes were made.' }
   }
+  // Sign-offs are kept exactly as written, including those whose pages were
+  // later removed. Damage fails closed instead of discarding a signature.
+  const signoffs = s.sectionSignoffs === undefined ? undefined : sectionSignoffsSchema.safeParse(s.sectionSignoffs)
+  if (signoffs && !signoffs.success) {
+    return { error: 'The saved section sign-offs are damaged. No changes were made.' }
+  }
+  const signed = !!signoffs?.success && hasSectionSignoffs(signoffs.data)
+  if (signed && s.formatVersion < SECTION_SIGNOFF_SESSION_VERSION) {
+    return { error: 'A saved section sign-off requires binder format 15. No changes were made.' }
+  }
   if (s.tapes !== undefined && !Array.isArray(s.tapes)) return { error: 'Invalid saved calculator tapes.' }
   if (s.calculatorMemoryCents !== undefined && !Number.isSafeInteger(s.calculatorMemoryCents)) {
     return { error: 'The saved calculator memory is invalid. No changes were made.' }
@@ -3862,7 +3899,8 @@ export function parseSession(raw: unknown): { session: Session } | { error: stri
   if (handoff && !handoff.success) return { error: 'The compilation handoff is damaged or unsupported; it was not discarded.' }
   const seq = sequenceHighWater(s)
   const parsed: Session = {
-      formatVersion: exceptions?.success && exceptions.data.some(hasDispositionRecord)
+      formatVersion: signed ? SECTION_SIGNOFF_SESSION_VERSION
+        : exceptions?.success && exceptions.data.some(hasDispositionRecord)
         ? DISPOSITION_SESSION_VERSION
         : s.formatVersion >= STATED_SOURCE_SESSION_VERSION &&
         s.tapes?.some((tape) => !!tape.footing?.statedSource)
@@ -3876,6 +3914,7 @@ export function parseSession(raw: unknown): { session: Session } | { error: stri
       ...(s.graphicAssets ? { graphicAssets: s.graphicAssets } : {}),
       ...(s.graphicStamps ? { graphicStamps: s.graphicStamps } : {}),
       ...(exceptions?.success ? { footingExceptions: exceptions.data } : {}),
+      ...(signed && signoffs?.success ? { sectionSignoffs: signoffs.data } : {}),
       ...(s.calculatorMemoryCents !== undefined
         ? { calculatorMemoryCents: s.calculatorMemoryCents || 0 }
         : {}),

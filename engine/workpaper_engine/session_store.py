@@ -41,11 +41,25 @@ from .graphic_stamps import normalized_graphic_state
 
 PAYLOAD_NAME = "workpaper.session.json"
 SESSION_ENVELOPE_VERSION = 1
-MAX_SESSION_FORMAT_VERSION = 14
+MAX_SESSION_FORMAT_VERSION = 15
 DETACHED_FINDING_FORMAT_VERSION = 11
 #: Resolve/Waive decisions and agent proposals on footing findings.
 DISPOSITION_FORMAT_VERSION = 14
+#: Human preparer and reviewer sign-offs on workpaper sections.
+SECTION_SIGNOFF_FORMAT_VERSION = 15
 _ATTRIBUTION_KEYS = {"actor", "run"}
+_SIGNOFF_KEYS = {"id", "role", "initials", "date", "at", "actor", "title", "pages", "supersedes"}
+_SIGNOFF_REQUIRED = _SIGNOFF_KEYS - {"supersedes"}
+_SIGNOFF_ID = re.compile(r"so_[0-9]{1,16}")
+_SIGNOFF_INITIALS = re.compile(r"[A-Za-z](?:[A-Za-z0-9.' -]{0,10}[A-Za-z0-9.])?")
+_SIGNOFF_PAGE_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+_SHA256_HEX = re.compile(r"[a-f0-9]{64}")
+_CALENDAR_DATE = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})")
+_MAX_SAFE_INTEGER = 9_007_199_254_740_991
+#: Envelope flag: `evidence_text_v1` also covers every live page a section
+#: sign-off names. Envelopes written before this flag hash tape-linked pages
+#: only, so a signed page they never measured is not reported as changed text.
+EVIDENCE_SIGNED_KEY = "evidence_signed_v1"
 
 #: Annotations generated from the editable session carry `/WPT_Data`.
 WPT_DATA = Name("/WPT_Data")
@@ -209,6 +223,84 @@ def _validate_dispositions(item: dict, version: int) -> None:
         raise ValueError("Invalid saved footing disposition proposal.")
 
 
+def _calendar_date(value: object) -> bool:
+    """The renderer's sign-off date: a real YYYY-MM-DD calendar day."""
+    if not isinstance(value, str):
+        return False
+    matched = _CALENDAR_DATE.fullmatch(value)
+    if matched is None:
+        return False
+    year, month, day = (int(part) for part in matched.groups())
+    if year < 1 or not 1 <= month <= 12:
+        return False
+    leap = year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+    days = (31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)[month - 1]
+    return 1 <= day <= days
+
+
+def _valid_signoff(record: object) -> bool:
+    """One human sign-off, shaped exactly as section-signoff-record.ts writes it."""
+    if not isinstance(record, dict) or set(record) - _SIGNOFF_KEYS or _SIGNOFF_REQUIRED - set(record):
+        return False
+    if not isinstance(record["id"], str) or _SIGNOFF_ID.fullmatch(record["id"]) is None:
+        return False
+    if record["role"] not in ("preparer", "reviewer"):
+        return False
+    # Only a person signs. There is no agent form and no run on this record.
+    if record["actor"] != "human":
+        return False
+    if not isinstance(record["initials"], str) or _SIGNOFF_INITIALS.fullmatch(record["initials"]) is None:
+        return False
+    if not _calendar_date(record["date"]) or not _iso_utc(record["at"]):
+        return False
+    title = record["title"]
+    if not isinstance(title, str) or not 1 <= len(title) <= 240:
+        return False
+    pages = record["pages"]
+    if not isinstance(pages, list) or not 1 <= len(pages) <= 10_000:
+        return False
+    seen = set()
+    for page in pages:
+        if (not isinstance(page, dict) or set(page) != {"id", "fingerprint", "sourceIndex"} or
+                not isinstance(page["id"], str) or _SIGNOFF_PAGE_ID.fullmatch(page["id"]) is None or
+                page["id"] in seen or
+                not isinstance(page["fingerprint"], str) or _SHA256_HEX.fullmatch(page["fingerprint"]) is None or
+                type(page["sourceIndex"]) is not int or not 0 <= page["sourceIndex"] <= _MAX_SAFE_INTEGER):
+            return False
+        seen.add(page["id"])
+    if "supersedes" in record:
+        replaced = record["supersedes"]
+        if (not isinstance(replaced, list) or not 1 <= len(replaced) <= 1000 or
+                len(set(map(str, replaced))) != len(replaced) or
+                any(not isinstance(item, str) or _SIGNOFF_ID.fullmatch(item) is None for item in replaced)):
+            return False
+    return True
+
+
+def _validate_signoffs(session: dict, version: int) -> None:
+    """Section sign-offs are human, need format 15, and are never repaired or dropped."""
+    signoffs = session.get("sectionSignoffs")
+    if signoffs is None:
+        return
+    if not isinstance(signoffs, list) or len(signoffs) > 10_000:
+        raise ValueError("Invalid saved section sign-offs.")
+    if not signoffs:
+        return
+    if version < SECTION_SIGNOFF_FORMAT_VERSION:
+        raise ValueError("A section sign-off requires editable session format 15.")
+    roles: dict[str, str] = {}
+    superseded: set[str] = set()
+    for record in signoffs:
+        if not _valid_signoff(record) or record["id"] in roles:
+            raise ValueError("Invalid saved section sign-off.")
+        # Only an earlier sign-off in the same role can be superseded, and only once.
+        for earlier in record.get("supersedes", []):
+            if roles.get(earlier) != record["role"] or earlier in superseded:
+                raise ValueError("Invalid superseded section sign-off.")
+            superseded.add(earlier)
+        roles[record["id"]] = record["role"]
+
+
 def _validate_saved_findings(session: dict) -> None:
     """Keep page-removed findings intact and refuse unreadable future models."""
     if not isinstance(session, dict):
@@ -216,6 +308,7 @@ def _validate_saved_findings(session: dict) -> None:
     version = session.get("formatVersion")
     if type(version) is not int or not 1 <= version <= MAX_SESSION_FORMAT_VERSION:
         raise ValueError("Unsupported editable session format version.")
+    _validate_signoffs(session, version)
     # The original single-file v1 payload named its stable page table binder_pages.
     pages = session.get("pages", session.get("binder_pages") if version == 1 else None)
     if not isinstance(pages, list) or any(not isinstance(page, dict) or
@@ -303,6 +396,8 @@ def _envelope_bytes(session: dict, pdf: pikepdf.Pdf) -> bytes:
     evidence = _evidence_text_fingerprints(pdf, session)
     if evidence:
         envelope["evidence_text_v1"] = evidence
+    if _signed_page_ids(session):
+        envelope[EVIDENCE_SIGNED_KEY] = True
     edit_revisions = _evidence_edit_revisions(pdf)
     if edit_revisions:
         envelope["evidence_edit_v2"] = edit_revisions
@@ -310,14 +405,14 @@ def _envelope_bytes(session: dict, pdf: pikepdf.Pdf) -> bytes:
 
 
 def _evidence_text_fingerprints(pdf: pikepdf.Pdf, session: dict) -> dict[str, str]:
-    """Bind linked pages to printed text and positions across portable save/reopen.
+    """Bind evidence pages to printed text and positions across portable save/reopen.
 
     The page grid alone cannot distinguish two statements of the same size.
-    Check only pages carrying source figures. Compression and object numbers
-    do not affect the extracted text, and newly drawn tape annotations do not
-    enter PDFium's page text.
+    Check only pages carrying source figures or named by a section sign-off.
+    Compression and object numbers do not affect the extracted text, and newly
+    drawn tape annotations do not enter PDFium's page text.
     """
-    targets = _linked_page_ids(session)
+    targets = _evidence_page_ids(session)
     wanted = [(i, p["id"]) for i, p in enumerate(session.get("pages", [])) if p["id"] in targets]
     if not wanted:
         return {}
@@ -386,6 +481,28 @@ def _linked_page_ids(session: dict) -> set[str]:
               and isinstance(tape["footing"].get("statedSource"), dict)
               and isinstance(tape["footing"]["statedSource"].get("page"), str)}
     return addends | stated
+
+
+def _signed_page_ids(session: dict) -> set[str]:
+    """Live pages named by any section sign-off, with or without a linked tape.
+
+    Removed pages stay in a sign-off as history; they have no printed text to
+    measure and are already reported by the renderer as a changed section.
+    """
+    signoffs = session.get("sectionSignoffs")
+    if not isinstance(signoffs, list):
+        return set()
+    named = {page["id"] for record in signoffs if isinstance(record, dict)
+             and isinstance(record.get("pages"), list) for page in record["pages"]
+             if isinstance(page, dict) and isinstance(page.get("id"), str)}
+    live = {page["id"] for page in session.get("pages", [])
+            if isinstance(page, dict) and isinstance(page.get("id"), str)}
+    return named & live
+
+
+def _evidence_page_ids(session: dict) -> set[str]:
+    """Every page whose evidence identity must be re-proven on reopen."""
+    return _linked_page_ids(session) | _signed_page_ids(session)
 
 
 # -------------------------------------------------------------------- writing
@@ -535,20 +652,28 @@ def read_session(pdf: pikepdf.Pdf) -> dict:
     recorded = (envelope.get("binder_fingerprint") or {}).get("sha256")
     actual = page_geometry_fingerprint(pdf)
     changed_evidence_page_ids: list[str] = []
+    changed_linked_page_ids: list[str] = []
     if best["payload_intact"]:
-        targets = _linked_page_ids(best["session"])
+        linked = _linked_page_ids(best["session"])
+        signed = _signed_page_ids(best["session"])
+        targets = linked | signed
         expected = envelope.get("evidence_text_v1", {})
+        # An older envelope measured linked pages only. Its signed pages are
+        # checked where a hash exists and otherwise by the edit map below, so
+        # an unchanged existing binder does not reopen with stale sign-offs.
+        text_targets = linked | (signed if envelope.get(EVIDENCE_SIGNED_KEY) is True else
+                                 {pid for pid in signed if isinstance(expected, dict) and pid in expected})
         measured = _evidence_text_fingerprints(pdf, best["session"])
         # Missing envelope evidence on a claimed linked page fails closed for
         # that jump, while the intact editable session and its review record
         # remain available. Old binders without linked pages have no targets.
         if not isinstance(expected, dict):
-            changed_evidence_page_ids = sorted(targets)
+            changed = set(targets)
         else:
-            changed_evidence_page_ids = sorted(
-                pid for pid in targets if not isinstance(expected.get(pid), str)
+            changed = {
+                pid for pid in text_targets if not isinstance(expected.get(pid), str)
                 or expected[pid] != measured.get(pid)
-            )
+            }
         # Native-text hashes cannot see changed image pixels. The cumulative
         # edit map also keeps earlier page edits when a later edit replaces the
         # immediate-parent provenance record. Source fingerprints in each tape
@@ -560,11 +685,14 @@ def read_session(pdf: pikepdf.Pdf) -> dict:
         except ValueError:
             measured_edits = None
         if not isinstance(expected_edits, dict) or measured_edits is None:
-            changed_evidence_page_ids = sorted(targets)
+            changed = set(targets)
         else:
-            changed_evidence_page_ids = sorted(set(changed_evidence_page_ids) | {
-                pid for pid in targets if expected_edits.get(pid) != measured_edits.get(pid)
-            })
+            changed |= {pid for pid in targets if expected_edits.get(pid) != measured_edits.get(pid)}
+        # Every changed evidence page gets a new identity on reopen, which is
+        # what turns an affected sign-off from current to changed. Only the
+        # linked subset disables source jumps.
+        changed_evidence_page_ids = sorted(changed)
+        changed_linked_page_ids = sorted(changed & linked)
 
     return {
         "found": True,
@@ -574,6 +702,7 @@ def read_session(pdf: pikepdf.Pdf) -> dict:
         "recorded_fingerprint": recorded,
         "actual_fingerprint": actual,
         "changed_evidence_page_ids": changed_evidence_page_ids,
+        "changed_linked_evidence_page_ids": changed_linked_page_ids,
         "written_by": envelope.get("written_by"),
         **({"session": best["session"]} if best["payload_intact"] else {}),
     }

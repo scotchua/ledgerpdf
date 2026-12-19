@@ -25,6 +25,7 @@ import {
 } from './session'
 import { handoffItems, type HandoffItem, type CompilationHandoff } from './handoff'
 import { footingExceptions, isFootingOpen, type FootingException } from './footing-exceptions'
+import { sectionSignoffSummary, type SectionSignoffSummary } from './section-signoff'
 
 export type ReviewFindingKind = 'note' | 'cross'
 
@@ -110,6 +111,8 @@ export type ReadinessKind =
   | 'without-status'
   | 'missing-attribution'
   | 'compilation-handoff'
+  | 'section-signoffs-changed'
+  | 'sections-without-reviewer-signoff'
 
 export interface ReadinessFinding {
   kind: ReadinessKind
@@ -142,6 +145,8 @@ export interface ReviewSnapshot {
   readiness: ReadinessFinding[]
   handoff?: CompilationHandoff
   handoffPending: HandoffItem[]
+  /** Human section sign-offs. Separate from page status, findings and decisions. */
+  sectionSignoffs: SectionSignoffSummary
 }
 
 function parsedTime(value?: string): number | null {
@@ -421,6 +426,29 @@ export function reviewSnapshot(session: Session): ReviewSnapshot {
       (exceptions.some((item) => item.proposals?.length) ? ' (AI proposal awaiting human decision)' : ''),
     pageIds: [...new Set(exceptions.filter((item) => item.pageNumber !== null).map((item) => item.page))]
   })
+  // A binder that has never been signed reads exactly as it did before.
+  const signoffs = sectionSignoffSummary(session)
+  if (signoffs.stale.length) {
+    const live = new Set(session.pages.map((page) => page.id))
+    readiness.push({
+      kind: 'section-signoffs-changed',
+      level: 'attention',
+      count: signoffs.stale.length,
+      message: `${plural(signoffs.stale.length, 'section sign-off')} no longer ${signoffs.stale.length === 1 ? 'matches' : 'match'} the pages that were signed. Review the change and sign the section again.`,
+      pageIds: [...new Set(signoffs.stale.flatMap((view) => view.record.pages.map((page) => page.id)))]
+        .filter((id) => live.has(id))
+    })
+  }
+  if (signoffs.recorded) {
+    const unsigned = signoffs.sections.filter((section) => !section.reviewer)
+    if (unsigned.length) readiness.push({
+      kind: 'sections-without-reviewer-signoff',
+      level: 'advisory',
+      count: unsigned.length,
+      message: `${plural(unsigned.length, 'section')} without a current reviewer sign-off`,
+      pageIds: unsigned.map((section) => section.pageIds[0]!)
+    })
+  }
   if (connectors.length) {
     readiness.push({
       kind: 'connector-integrity',
@@ -491,6 +519,7 @@ export function reviewSnapshot(session: Session): ReviewSnapshot {
     attributionGaps,
     agentCreatedItems: agentCreatedItems(session),
     runs: reviewRuns(session),
-    readiness
+    readiness,
+    sectionSignoffs: signoffs
   }
 }
