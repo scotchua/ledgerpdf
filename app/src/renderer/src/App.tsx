@@ -3794,20 +3794,20 @@ export default function App(): React.JSX.Element {
       if (action === 'cancel') {
         setPrintPreflight(null)
         setPrintPreflightResult(null)
-        setStatus('Print cancelled before any viewer handoff or spool file was written.')
+        setStatus('Print cancelled before opening the print dialog or writing a virtual vector spool file.')
         return
       }
       setPrintPreflightResult(res)
       if (res.outcome === 'virtual_captured' && res.virtualCapture) {
         setStatus(
-          `Captured ${res.virtualCapture.dpi} DPI vector spool (${res.virtualCapture.mode}) to ${res.virtualCapture.spoolPath}. No physical print job was submitted.`
+          `Saved ${res.virtualCapture.dpi} DPI virtual vector PDF spool (${res.virtualCapture.mode}) to ${res.virtualCapture.spoolPath}. No physical print job was submitted.`
         )
       } else if (res.outcome === 'printed') {
-        setStatus(`Printed ${res.pages} page(s).`)
-      } else if (res.outcome === 'viewer_handoff') {
-        setStatus('Opened vector PDF in the system PDF viewer. No physical print job was submitted by LedgerPDF.')
+        setStatus(
+          `Print dialog submitted ${res.pages} rendered page image(s) to the system print queue (not proof of physical paper output).`
+        )
       } else if (res.outcome === 'cancelled') {
-        setStatus(res.reason ?? 'Print cancelled.')
+        setStatus(res.reason ?? 'Print cancelled; no print job was submitted.')
       } else {
         setStatus(`Print stopped: ${res.reason ?? 'Unable to complete print action.'}`)
       }

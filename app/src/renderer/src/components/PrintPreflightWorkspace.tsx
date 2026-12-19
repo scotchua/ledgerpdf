@@ -83,15 +83,17 @@ export function PrintPreflightWorkspace({
               {report.pageCount} page{report.pageCount === 1 ? '' : 's'} ·{' '}
               {report.totalFonts} font{report.totalFonts === 1 ? '' : 's'} ({report.unembeddedFonts} unembedded) ·{' '}
               {report.mixedPageSizes ? 'Mixed page sizes' : 'Uniform page size'} ·{' '}
-              {report.vectorReady ? 'Vector print ready' : `${report.errorCount} error(s) require attention`}
+              {report.vectorReady ? 'Vector spool ready' : `${report.errorCount} error(s) require attention`}
             </p>
           </div>
         </header>
 
         <div className="preflight-body" tabIndex={0} aria-label="Page-level preflight details">
           <div className="preflight-fact">
-            Review this report before confirming. LedgerPDF does not silently submit a physical print job:
-            you may cancel, save a virtual vector spool PDF (300 or 600 DPI), or hand off the vector PDF to your system viewer.
+            Review this report before confirming. LedgerPDF does not silently submit a print job:
+            you may cancel, save a virtual vector PDF spool (300 or 600 DPI) preserving vector text and paths,
+            or open the system print dialog, which prints rendered page images (not vector output) and lets you
+            cancel or submit a job to the OS print system (submission is not proof of paper output).
           </div>
 
           {error && (
@@ -105,9 +107,14 @@ export function PrintPreflightWorkspace({
               <h3>Outcome: {result.outcome}</h3>
               <p>
                 Physical print job submitted: <strong>{result.printed ? 'Yes' : 'No'}</strong> ·{' '}
-                Viewer handoff: <strong>{result.viewerHandoff ? 'Yes' : 'No'}</strong> ·{' '}
                 Temp file cleaned up: <strong>{result.cleanedUp ? 'Yes' : 'Scheduled on close'}</strong>
               </p>
+              {result.printed && (
+                <p>
+                  Submitted through the system print dialog using rendered page images. Dialog completion confirms
+                  submission to the OS print system, not physical paper output.
+                </p>
+              )}
               {result.reason && <p>{result.reason}</p>}
               {result.virtualCapture && (
                 <p>
@@ -206,7 +213,7 @@ export function PrintPreflightWorkspace({
                 disabled={busy}
                 onClick={() => void onExecute('system_viewer')}
               >
-                Open in system PDF viewer…
+                Open print dialog…
               </button>
             </>
           ) : (

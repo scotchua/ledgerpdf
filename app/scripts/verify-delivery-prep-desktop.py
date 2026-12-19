@@ -367,7 +367,7 @@ def main() -> int:
             # Headless system_viewer refusal
             open_tool_by_keyboard(page, ".print-binder-trigger")
             expect(dlg).to_be_visible(timeout=20000)
-            dlg.get_by_role("button", name="Open in system PDF viewer…").click()
+            dlg.get_by_role("button", name="Open print dialog…").click()
             expect(dlg).to_contain_text("Outcome: failed", timeout=20000)
             expect(dlg).to_contain_text("disabled in background/headless mode")
             page.keyboard.press("Escape")
