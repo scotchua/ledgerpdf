@@ -56,6 +56,11 @@ import { registerFormCopyIpc } from './form-copy'
 import { registerPdfToolsIpc } from './pdf-tools'
 import { registerClipboardPasteIpc } from './clipboard-paste'
 import { registerPrintIpc } from './print'
+import { registerPrintPreflightIpc } from './print-preflight'
+import { registerPdfAExportIpc } from './pdfa-export'
+import { registerTextRedactionIpc } from './text-redaction'
+import { registerCommentExchangeIpc } from './comment-exchange'
+import { registerPdfSignaturesIpc } from './pdf-signatures'
 import { registerFormAuthorIpc } from './form-author'
 import { registerDocumentPropertiesIpc } from './document-properties'
 import { registerExtractPagesIpc } from './extract-pages'
@@ -1078,6 +1083,9 @@ function registerIpc(): void {
   registerPrintIpc({
     assertTrusted: assertTrustedIpc,
     runEngine,
+    dialog,
+    hiddenDevTest: isDev && backgroundTest,
+    authorizeOutput: (p) => { assertAllowed(allowedOutputs, p, 'output file') },
     assertSourcesAllowed: (spec) => {
       const sources = (spec.sources ?? {}) as Record<string, unknown>
       for (const v of Object.values(sources)) assertAllowed(allowedInputs, v, 'source file')
@@ -1110,6 +1118,51 @@ function registerIpc(): void {
     isActiveWorkingCopy
   })
   registerPdfAccessibilityIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest, isActiveWorkingCopy })
+  registerPrintPreflightIpc({
+    assertTrusted: assertTrustedIpc,
+    assertReadable: (p) => { assertAllowed(allowedInputs, p, 'source file') },
+    runEngine
+  })
+  registerPdfAExportIpc({
+    assertTrusted: assertTrustedIpc,
+    assertReadable: (p) => { assertAllowed(allowedInputs, p, 'source file') },
+    assertWritable: (p) => { assertAllowed(allowedOutputs, p, 'output file') },
+    allowInput: (p) => { allowedInputs.add(path.resolve(p)) },
+    allowOutput: (p) => { allowedOutputs.add(path.resolve(p)) },
+    dialog,
+    hiddenDevTest: isDev && backgroundTest,
+    runEngine
+  })
+  registerTextRedactionIpc({
+    assertTrusted: assertTrustedIpc,
+    assertReadable: (p) => { assertAllowed(allowedInputs, p, 'source file') },
+    assertWritable: (p) => { assertAllowed(allowedOutputs, p, 'output file') },
+    allowInput: (p) => { allowedInputs.add(path.resolve(p)) },
+    allowOutput: (p) => { allowedOutputs.add(path.resolve(p)) },
+    dialog,
+    hiddenDevTest: isDev && backgroundTest,
+    runEngine
+  })
+  registerCommentExchangeIpc({
+    assertTrusted: assertTrustedIpc,
+    assertReadable: (p) => { assertAllowed(allowedInputs, p, 'source file') },
+    assertWritable: (p) => { assertAllowed(allowedOutputs, p, 'output file') },
+    allowInput: (p) => { allowedInputs.add(path.resolve(p)) },
+    allowOutput: (p) => { allowedOutputs.add(path.resolve(p)) },
+    dialog,
+    hiddenDevTest: isDev && backgroundTest,
+    runEngine
+  })
+  registerPdfSignaturesIpc({
+    assertTrusted: assertTrustedIpc,
+    assertReadable: (p) => { assertAllowed(allowedInputs, p, 'source file') },
+    assertWritable: (p) => { assertAllowed(allowedOutputs, p, 'output file') },
+    allowInput: (p) => { allowedInputs.add(path.resolve(p)) },
+    allowOutput: (p) => { allowedOutputs.add(path.resolve(p)) },
+    dialog,
+    hiddenDevTest: isDev && backgroundTest,
+    runEngine
+  })
   registerDocumentPropertiesIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest, isActiveWorkingCopy })
   registerComparePagesIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest })
   registerDocumentIntelligenceIpc({

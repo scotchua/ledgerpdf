@@ -28,7 +28,13 @@ export function SendOutPreflight({
   includeIndex,
   onPreviewIndex,
   onIncludeIndex,
-  recipientPreview
+  recipientPreview,
+  includeAccessible = false,
+  onIncludeAccessible,
+  accessibleTitle = '',
+  onAccessibleTitleChange,
+  accessibleLang = 'en-US',
+  onAccessibleLangChange
 }: {
   snapshot: ReviewSnapshot
   confirmAnyway: boolean
@@ -44,6 +50,13 @@ export function SendOutPreflight({
   onIncludeIndex: (included: boolean) => void
   /** When present, offers an on-request picture of one page of the recipient copy. */
   recipientPreview?: RecipientPreviewSource | null
+  /** Optional PDF/UA-1 structural tagging opt-in (conformance pending independent veraPDF validation). */
+  includeAccessible?: boolean
+  onIncludeAccessible?: (included: boolean) => void
+  accessibleTitle?: string
+  onAccessibleTitleChange?: (value: string) => void
+  accessibleLang?: string
+  onAccessibleLangChange?: (value: string) => void
 }): React.JSX.Element {
   const attention = snapshot.readiness.filter((finding) => finding.level === 'attention')
   const advisories = snapshot.readiness.filter((finding) => finding.level === 'advisory')
@@ -213,6 +226,49 @@ export function SendOutPreflight({
           </section>
 
           {recipientPreview && <RecipientPagePreview source={recipientPreview} />}
+
+          {onIncludeAccessible && (
+            <section className="preflight-index preflight-accessible" aria-label="Accessible tagged PDF export">
+              <h3>Accessible tagged export (optional)</h3>
+              <label className="preflight-index-optin">
+                <input
+                  type="checkbox"
+                  checked={includeAccessible}
+                  onChange={(event) => onIncludeAccessible(event.target.checked)}
+                />
+                Include accessible PDF/UA structure tags (conformance pending independent veraPDF validation)
+              </label>
+              <p>
+                Adds <code>/MarkInfo</code>, <code>/Lang</code>, <code>/ViewerPreferences</code>, XMP{' '}
+                <code>pdfuaid:part=1</code>, <code>/Tabs /S</code>, and <code>/StructTreeRoot</code> (preserving
+                existing valid structure trees). Conformance pending independent veraPDF ua1 validation, live
+                screen-reader (VoiceOver/NVDA) testing, and Windows native checks.
+              </p>
+              {includeAccessible && (
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '6px' }}>
+                  <label>
+                    Document title{' '}
+                    <input
+                      type="text"
+                      value={accessibleTitle}
+                      onChange={(e) => onAccessibleTitleChange?.(e.target.value)}
+                      placeholder="LedgerPDF Accessible Workpaper"
+                    />
+                  </label>
+                  <label>
+                    Language (BCP-47){' '}
+                    <input
+                      type="text"
+                      value={accessibleLang}
+                      onChange={(e) => onAccessibleLangChange?.(e.target.value)}
+                      placeholder="en-US"
+                      size={10}
+                    />
+                  </label>
+                </div>
+              )}
+            </section>
+          )}
         </div>
 
         <footer className="preflight-actions">

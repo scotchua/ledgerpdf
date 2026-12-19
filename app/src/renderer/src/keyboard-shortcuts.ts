@@ -27,6 +27,11 @@ export interface BinderModalState {
   tableExportOpen: boolean
   locateChoices: boolean
   shortcutsOpen: boolean
+  printPreflightOpen?: boolean
+  pdfAExportOpen?: boolean
+  textRedactionOpen?: boolean
+  commentExchangeOpen?: boolean
+  signatureOpen?: boolean
 }
 
 export interface KeyEventLike {
@@ -64,7 +69,12 @@ export function isBinderModalOpen(modals: BinderModalState): boolean {
     modals.stampCopyOpen ||
     modals.tableExportOpen ||
     modals.locateChoices ||
-    modals.shortcutsOpen
+    modals.shortcutsOpen ||
+    Boolean(modals.printPreflightOpen) ||
+    Boolean(modals.pdfAExportOpen) ||
+    Boolean(modals.textRedactionOpen) ||
+    Boolean(modals.commentExchangeOpen) ||
+    Boolean(modals.signatureOpen)
   )
 }
 

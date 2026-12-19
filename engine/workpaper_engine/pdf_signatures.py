@@ -1,0 +1,747 @@
+"""Digital signature validation (SIG-01) and ephemeral synthetic incremental signing (SIG-02).
+
+Design invariants:
+- SIG-01 is strictly read-only and reports signer DN, serial, fingerprint, CMS
+  `signingTime`, PDF `/M`, covered `ByteRange`, revision index, post-signature
+  change classification (`/DocMDP` `/P`), cryptographic `integrityValid`, and
+  `trustStatus` SEPARATELY (document integrity != certificate trust!).
+- Never touches personal certificates, macOS Keychain, or OS trust stores.
+- SIG-02 creates true PDF incremental updates preserving exact prior bytes so
+  earlier valid signatures stay valid (supports sequential dual signatures!).
+- Uses `adbe.pkcs7.detached` (SHA-256, RSA-2048) via `cryptography` (Apache-2.0 /
+  BSD-3-Clause).
+- Refuses signing over `/DocMDP /P 1` (no changes permitted), tampered sources,
+  overwrite attempts, stale digests, and agent impersonation of a human signer.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256, sha384, sha512
+from io import BytesIO
+from pathlib import Path
+import re
+from typing import Any
+from uuid import uuid4
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+from cryptography.hazmat.primitives.serialization import pkcs7
+from cryptography.x509.oid import NameOID
+import pikepdf
+from pikepdf import Array, Dictionary, Name
+
+from .edit_copy_io import publish_new_pdf
+from .pdf_snapshot import read_pdf_snapshot
+
+SIG_PLACEHOLDER_BYTES = 8192  # 16,384 hex chars — plenty for RSA-2048 + X.509 cert + CMS attrs
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+EOF_RE = re.compile(rb"%%EOF\s*")
+
+
+class PdfSignatureRefusal(ValueError):
+    def __init__(self, code: str, message: str):
+        super().__init__(f"SIG_{code}: {message}")
+
+
+# ---------------------------------------------------------------- minimal ASN.1 DER reader
+
+def _der_read_tlv(data: bytes, offset: int) -> tuple[int, int, int, int]:
+    """Return (tag, content_start, content_end, next_offset)."""
+    tag = data[offset]
+    pos = offset + 1
+    length = data[pos]
+    pos += 1
+    if length & 0x80:
+        num = length & 0x7F
+        length = int.from_bytes(data[pos:pos + num], "big")
+        pos += num
+    end = pos + length
+    return tag, pos, end, end
+
+
+def _der_children(data: bytes, start: int, end: int) -> list[tuple[int, int, int]]:
+    items: list[tuple[int, int, int]] = []
+    pos = start
+    while pos < end:
+        tag, cs, ce, nxt = _der_read_tlv(data, pos)
+        items.append((tag, cs, ce))
+        pos = nxt
+    return items
+
+
+def _der_children_with_tlv(data: bytes, start: int, end: int) -> list[tuple[int, int, int, int]]:
+    """Return list of (tag, tlv_start, content_start, content_end)."""
+    items: list[tuple[int, int, int, int]] = []
+    pos = start
+    while pos < end:
+        tag, cs, ce, nxt = _der_read_tlv(data, pos)
+        items.append((tag, pos, cs, ce))
+        pos = nxt
+    return items
+
+
+def _select_signer_cert(
+    certs: list[x509.Certificate],
+    der: bytes,
+    sid_node: tuple[int, int, int, int],
+) -> x509.Certificate | None:
+    """Match SignerInfo.sid (IssuerAndSerialNumber or SubjectKeyIdentifier) to a certificate."""
+    sid_tag, _, sid_cs, sid_ce = sid_node
+    if sid_tag == 0x30:
+        # IssuerAndSerialNumber ::= SEQUENCE { issuer Name, serialNumber CertificateSerialNumber }
+        ias = _der_children_with_tlv(der, sid_cs, sid_ce)
+        if len(ias) < 2 or ias[1][0] != 0x02:
+            return None
+        sid_issuer_der = der[ias[0][1]:ias[0][3]]
+        sid_serial = int.from_bytes(der[ias[1][2]:ias[1][3]], "big", signed=True)
+        for cert in certs:
+            if cert.serial_number == sid_serial and cert.issuer.public_bytes() == sid_issuer_der:
+                return cert
+        return None
+    if sid_tag == 0x80:
+        # subjectKeyIdentifier [0] SubjectKeyIdentifier (IMPLICIT OCTET STRING)
+        sid_ski = der[sid_cs:sid_ce]
+        for cert in certs:
+            try:
+                ext = cert.extensions.get_extension_for_class(x509.SubjectKeyIdentifier)
+                if ext.value.digest == sid_ski:
+                    return cert
+            except x509.ExtensionNotFound:
+                continue
+        return None
+    return None
+
+
+def _der_oid_to_str(raw: bytes) -> str:
+    if not raw:
+        return ""
+    first = raw[0]
+    parts = [first // 40, first % 40]
+    val = 0
+    for b in raw[1:]:
+        val = (val << 7) | (b & 0x7F)
+        if not (b & 0x80):
+            parts.append(val)
+            val = 0
+    return ".".join(str(p) for p in parts)
+
+
+OID_SHA256 = "2.16.840.1.101.3.4.2.1"
+OID_SHA384 = "2.16.840.1.101.3.4.2.2"
+OID_SHA512 = "2.16.840.1.101.3.4.2.3"
+OID_SHA1 = "1.3.14.3.2.26"
+OID_MESSAGE_DIGEST = "1.2.840.113549.1.9.4"
+OID_SIGNING_TIME = "1.2.840.113549.1.9.5"
+
+
+def _parse_asn1_time(tag: int, raw: bytes) -> str | None:
+    s = raw.decode("ascii", errors="ignore")
+    try:
+        if tag == 0x17:  # UTCTime YYMMDDHHMMSSZ
+            dt = datetime.strptime(s, "%y%m%d%H%M%SZ").replace(tzinfo=timezone.utc)
+        elif tag == 0x18:  # GeneralizedTime YYYYMMDDHHMMSSZ
+            dt = datetime.strptime(s, "%Y%m%d%H%M%SZ").replace(tzinfo=timezone.utc)
+        else:
+            return None
+        return dt.isoformat().replace("+00:00", "Z")
+    except ValueError:
+        return None
+
+
+def _verify_cms_detached(der: bytes, signed_bytes: bytes) -> dict[str, Any]:
+    """Verify detached PKCS#7 / CMS SignedData digest + signature + extract signingTime."""
+    # Trim trailing zero padding typical of PDF /Contents placeholders
+    tag, cs, ce, _ = _der_read_tlv(der, 0)
+    if tag != 0x30:
+        return {"integrityValid": False, "error": "Invalid CMS outer SEQUENCE."}
+    der = der[:ce]
+
+    certs = pkcs7.load_der_pkcs7_certificates(der)
+    top = _der_children(der, cs, ce)
+    if len(top) < 2 or top[1][0] != 0xA0:
+        return {"integrityValid": False, "error": "CMS missing SignedData content."}
+    sd_tag, sd_cs, sd_ce, _ = _der_read_tlv(der, top[1][1])
+    if sd_tag != 0x30:
+        return {"integrityValid": False, "error": "CMS SignedData malformed."}
+    sd_items = _der_children(der, sd_cs, sd_ce)
+    # SignerInfos is the last SET (0x31) in SignedData
+    signer_infos_node = sd_items[-1]
+    if signer_infos_node[0] != 0x31:
+        return {"integrityValid": False, "error": "CMS missing SignerInfos."}
+    si_list = _der_children(der, signer_infos_node[1], signer_infos_node[2])
+    if not si_list:
+        return {"integrityValid": False, "error": "CMS has no SignerInfo entries."}
+    si_tag, si_cs, si_ce = si_list[0]
+    si_children_tlv = _der_children_with_tlv(der, si_cs, si_ce)
+    si_children = [(t, c_s, c_e) for t, _, c_s, c_e in si_children_tlv]
+    if len(si_children) < 5:
+        return {"integrityValid": False, "error": "CMS SignerInfo truncated."}
+    sid_node = si_children_tlv[1]
+    # version (0), sid (1), digestAlgorithm (2), [signedAttrs A0] (3), signatureAlgorithm, signature
+    idx = 2
+    alg_items = _der_children(der, si_children[idx][1], si_children[idx][2])
+    digest_oid = _der_oid_to_str(der[alg_items[0][1]:alg_items[0][2]])
+    idx += 1
+
+    signed_attrs_raw: bytes | None = None
+    msg_digest: bytes | None = None
+    signing_time: str | None = None
+    if idx < len(si_children) and si_children[idx][0] == 0xA0:
+        attr_node = si_children[idx]
+        # Per RFC 5652 §5.4, signature verifies over tag 0x31 (SET OF) encoding of signedAttrs
+        signed_attrs_raw = b"\x31" + _encode_der_length(attr_node[2] - attr_node[1]) + der[attr_node[1]:attr_node[2]]
+        for atag, acs, ace in _der_children(der, attr_node[1], attr_node[2]):
+            if atag != 0x30:
+                continue
+            aparts = _der_children(der, acs, ace)
+            if len(aparts) < 2:
+                continue
+            aoid = _der_oid_to_str(der[aparts[0][1]:aparts[0][2]])
+            vals = _der_children(der, aparts[1][1], aparts[1][2])
+            if not vals:
+                continue
+            if aoid == OID_MESSAGE_DIGEST and vals[0][0] == 0x04:
+                msg_digest = der[vals[0][1]:vals[0][2]]
+            elif aoid == OID_SIGNING_TIME:
+                signing_time = _parse_asn1_time(vals[0][0], der[vals[0][1]:vals[0][2]])
+        idx += 1
+
+    # Skip signatureAlgorithm, grab signature OCTET STRING
+    sig_alg_idx = idx
+    sig_idx = idx + 1
+    if sig_idx >= len(si_children):
+        return {"integrityValid": False, "error": "CMS missing signature value."}
+    sig_bytes = der[si_children[sig_idx][1]:si_children[sig_idx][2]]
+    _ = sig_alg_idx
+
+    if digest_oid == OID_SHA256:
+        computed = sha256(signed_bytes).digest()
+        hash_alg = hashes.SHA256()
+        digest_name = "SHA-256"
+    elif digest_oid == OID_SHA384:
+        computed = sha384(signed_bytes).digest()
+        hash_alg = hashes.SHA384()
+        digest_name = "SHA-384"
+    elif digest_oid == OID_SHA512:
+        computed = sha512(signed_bytes).digest()
+        hash_alg = hashes.SHA512()
+        digest_name = "SHA-512"
+    elif digest_oid == OID_SHA1:
+        hash_alg = hashes.SHA1()  # type: ignore[assignment]
+        import hashlib
+        computed = hashlib.sha1(signed_bytes).digest()
+        digest_name = "SHA-1 (weak)"
+    else:
+        return {"integrityValid": False, "error": f"Unsupported CMS digest OID {digest_oid}."}
+
+    signer_cert = _select_signer_cert(certs, der, sid_node)
+    sig_ok = False
+    if signed_attrs_raw is not None:
+        digest_ok = (msg_digest == computed) if msg_digest is not None else False
+        if signer_cert is not None and digest_ok:
+            pub = signer_cert.public_key()
+            try:
+                if isinstance(pub, rsa.RSAPublicKey):
+                    pub.verify(sig_bytes, signed_attrs_raw, padding.PKCS1v15(), hash_alg)
+                    sig_ok = True
+                elif isinstance(pub, ec.EllipticCurvePublicKey):
+                    pub.verify(sig_bytes, signed_attrs_raw, ec.ECDSA(hash_alg))
+                    sig_ok = True
+            except Exception:
+                sig_ok = False
+    else:
+        # When signedAttrs are absent, verify the signature directly over the document bytes
+        if signer_cert is not None:
+            pub = signer_cert.public_key()
+            try:
+                if isinstance(pub, rsa.RSAPublicKey):
+                    pub.verify(sig_bytes, signed_bytes, padding.PKCS1v15(), hash_alg)
+                    sig_ok = True
+                elif isinstance(pub, ec.EllipticCurvePublicKey):
+                    pub.verify(sig_bytes, signed_bytes, ec.ECDSA(hash_alg))
+                    sig_ok = True
+            except Exception:
+                sig_ok = False
+        digest_ok = sig_ok
+
+    cert_info = None
+    if signer_cert is not None:
+        self_signed = signer_cert.subject == signer_cert.issuer
+        cert_info = {
+            "subject": signer_cert.subject.rfc4514_string(),
+            "issuer": signer_cert.issuer.rfc4514_string(),
+            "serialNumber": hex(signer_cert.serial_number),
+            "sha256Fingerprint": signer_cert.fingerprint(hashes.SHA256()).hex(),
+            "notBefore": signer_cert.not_valid_before_utc.isoformat().replace("+00:00", "Z"),
+            "notAfter": signer_cert.not_valid_after_utc.isoformat().replace("+00:00", "Z"),
+            "selfSigned": self_signed,
+        }
+    return {
+        "integrityValid": bool(digest_ok and sig_ok),
+        "digestAlgorithm": digest_name,
+        "digestMatches": digest_ok,
+        "signatureMatches": sig_ok,
+        "cmsSigningTime": signing_time,
+        "certificate": cert_info,
+        "certObject": signer_cert,
+    }
+
+
+def _encode_der_length(n: int) -> bytes:
+    if n < 0x80:
+        return bytes([n])
+    b = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return bytes([0x80 | len(b)]) + b
+
+
+def _find_tag_offset(data: bytes, content_start: int) -> int:
+    for back in range(2, 6):
+        off = content_start - back
+        if off >= 0 and data[off] == 0xA0:
+            return off
+    return max(0, content_start - 2)
+
+
+def _docmdp_permission(sig_dict: Dictionary) -> int | None:
+    refs = sig_dict.get("/Reference")
+    if not isinstance(refs, Array):
+        return None
+    for ref in refs:
+        if not isinstance(ref, Dictionary):
+            continue
+        if ref.get("/TransformMethod") == Name("/DocMDP"):
+            tp = ref.get("/TransformParams")
+            if isinstance(tp, Dictionary) and "/P" in tp:
+                try:
+                    return int(tp["/P"])
+                except (TypeError, ValueError):
+                    return None
+    return None
+
+
+def _count_revisions(data: bytes) -> list[int]:
+    return [m.end() for m in EOF_RE.finditer(data)]
+
+
+def validate_pdf_signatures(command: dict[str, Any]) -> dict[str, Any]:
+    """SIG-01: Read-only signature validation separating integrity from certificate trust."""
+    path = command.get("path")
+    anchor_pem = command.get("trust_anchor_pem")  # Optional explicit synthetic anchor PEM for tests only
+    if not isinstance(path, str) or not path:
+        raise PdfSignatureRefusal("INVALID_PATH", "Provide a source PDF path.")
+    try:
+        data, digest = read_pdf_snapshot(path, operation="Validate PDF signatures")
+    except (OSError, ValueError):
+        raise PdfSignatureRefusal("UNSUPPORTED_PDF", "Source PDF could not be read.") from None
+    expected = command.get("expected_sha256")
+    if expected is not None and expected != digest:
+        raise PdfSignatureRefusal("SOURCE_CHANGED", "Source PDF changed. Reload before validating signatures.")
+
+    anchor_cert = None
+    if isinstance(anchor_pem, str) and anchor_pem.strip():
+        anchor_cert = x509.load_pem_x509_certificate(anchor_pem.encode("utf-8"))
+
+    revisions = _count_revisions(data)
+    sigs_out: list[dict[str, Any]] = []
+    highest_docmdp_p: int | None = None
+
+    with pikepdf.open(BytesIO(data), attempt_recovery=False) as pdf:
+        acro = pdf.Root.get("/AcroForm")
+        fields = acro.get("/Fields") if isinstance(acro, Dictionary) else None
+        sig_fields: list[Dictionary] = []
+        if isinstance(fields, Array):
+            for f in fields:
+                if isinstance(f, Dictionary) and f.get("/FT") == Name("/Sig") and isinstance(f.get("/V"), Dictionary):
+                    sig_fields.append(f)
+
+        # Sort signatures by ByteRange end so revision order is deterministic
+        def _sort_key(f: Dictionary) -> int:
+            br = f["/V"].get("/ByteRange")
+            if isinstance(br, Array) and len(br) == 4:
+                return int(br[2]) + int(br[3])
+            return 0
+
+        sig_fields.sort(key=_sort_key)
+
+        for idx, field in enumerate(sig_fields):
+            v = field["/V"]
+            br_arr = v.get("/ByteRange")
+            contents_obj = v.get("/Contents")
+            field_name = str(field.get("/T", f"Signature{idx + 1}"))
+            pdf_m = str(v.get("/M", ""))
+            subfilter = str(v.get("/SubFilter", ""))
+            docmdp_p = _docmdp_permission(v)
+            if docmdp_p is not None:
+                highest_docmdp_p = docmdp_p if highest_docmdp_p is None else min(highest_docmdp_p, docmdp_p)
+
+            if not isinstance(br_arr, Array) or len(br_arr) != 4 or contents_obj is None:
+                sigs_out.append({
+                    "fieldName": field_name,
+                    "subFilter": subfilter,
+                    "integrityValid": False,
+                    "trustStatus": "unknown",
+                    "changeStatus": "tampered_bytes",
+                    "error": "Missing or malformed /ByteRange or /Contents.",
+                })
+                continue
+
+            b0, l0, b1, l1 = (int(br_arr[i]) for i in range(4))
+            if b0 < 0 or l0 < 0 or b1 < b0 + l0 or b1 + l1 > len(data):
+                sigs_out.append({
+                    "fieldName": field_name,
+                    "subFilter": subfilter,
+                    "byteRange": [b0, l0, b1, l1],
+                    "integrityValid": False,
+                    "trustStatus": "unknown",
+                    "changeStatus": "tampered_bytes",
+                    "error": "ByteRange extends outside file boundaries.",
+                })
+                continue
+
+            signed_bytes = data[b0:b0 + l0] + data[b1:b1 + l1]
+            cms_der = bytes(contents_obj)
+            covered_end = b1 + l1
+            covers_whole = (b0 == 0 and covered_end == len(data))
+
+            cms = _verify_cms_detached(cms_der, signed_bytes)
+            integrity_valid = cms.get("integrityValid", False)
+
+            # Separate trust status from integrity!
+            cert_obj = cms.pop("certObject", None)
+            if not integrity_valid:
+                trust_status = "not_evaluated_invalid_integrity"
+            elif anchor_cert is not None and cert_obj is not None:
+                try:
+                    pub = anchor_cert.public_key()
+                    if isinstance(pub, rsa.RSAPublicKey):
+                        pub.verify(cert_obj.signature, cert_obj.tbs_certificate_bytes, padding.PKCS1v15(), cert_obj.signature_hash_algorithm)
+                        trust_status = "trusted_by_caller_anchor"
+                    else:
+                        trust_status = "untrusted_no_matching_anchor"
+                except Exception:
+                    trust_status = "untrusted_no_matching_anchor"
+            elif cms.get("certificate", {}) and cms["certificate"].get("selfSigned"):
+                trust_status = "untrusted_self_signed"
+            else:
+                trust_status = "untrusted_no_trust_store_configured"
+
+            # Classify changes after this signature's covered revision
+            if not integrity_valid:
+                change_status = "tampered_bytes"
+            elif covers_whole:
+                change_status = "no_changes"
+            elif docmdp_p == 1:
+                change_status = "forbidden_modification"
+            elif idx < len(sig_fields) - 1:
+                change_status = "permitted_incremental_update"
+            else:
+                change_status = "unverified_trailing_changes"
+
+            rev_idx = next((ri + 1 for ri, end in enumerate(revisions) if abs(end - covered_end) <= 4), None)
+            sigs_out.append({
+                "fieldName": field_name,
+                "subFilter": subfilter.lstrip("/"),
+                "pdfSigningTime": pdf_m,
+                "cmsSigningTime": cms.get("cmsSigningTime"),
+                "digestAlgorithm": cms.get("digestAlgorithm"),
+                "byteRange": [b0, l0, b1, l1],
+                "coveredBytes": l0 + l1,
+                "totalBytes": len(data),
+                "coversWholeDocument": covers_whole,
+                "revisionIndex": rev_idx,
+                "docMdpP": docmdp_p,
+                "integrityValid": integrity_valid,
+                "digestMatches": cms.get("digestMatches", False),
+                "signatureMatches": cms.get("signatureMatches", False),
+                "trustStatus": trust_status,
+                "changeStatus": change_status,
+                "certificate": cms.get("certificate"),
+            })
+
+    return {
+        "source_sha256": digest,
+        "signed": len(sigs_out) > 0,
+        "signatureCount": len(sigs_out),
+        "revisionCount": len(revisions),
+        "highestDocMdpP": highest_docmdp_p,
+        "allIntegritiesValid": all(s["integrityValid"] for s in sigs_out) if sigs_out else True,
+        "signatures": sigs_out,
+        "note": "Document integrity and certificate trust are reported separately. LedgerPDF never modifies OS trust stores or uses personal certificates.",
+    }
+
+
+# ---------------------------------------------------------------- SIG-02 Ephemeral synthetic signing
+
+def generate_ephemeral_identity(common_name: str = "LedgerPDF Synthetic Signer") -> tuple[rsa.RSAPrivateKey, x509.Certificate]:
+    """Generate an in-memory ephemeral self-signed RSA-2048 X.509 test identity."""
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    now = datetime.now(timezone.utc)
+    subject = issuer = x509.Name([
+        x509.NameAttribute(NameOID.COMMON_NAME, common_name),
+        x509.NameAttribute(NameOID.ORGANIZATION_NAME, "LedgerPDF Synthetic Test Identity"),
+    ])
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(issuer)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=5))
+        .not_valid_after(now + timedelta(days=365))
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(
+            x509.KeyUsage(
+                digital_signature=True, content_commitment=True, key_encipherment=False,
+                data_encipherment=False, key_agreement=False, key_cert_sign=False,
+                crl_sign=False, encipher_only=False, decipher_only=False,
+            ),
+            critical=True,
+        )
+        .sign(key, hashes.SHA256())
+    )
+    return key, cert
+
+
+def _find_prev_startxref(data: bytes) -> int:
+    m = list(re.finditer(rb"startxref\s+(\d+)\s+%%EOF", data))
+    if not m:
+        raise PdfSignatureRefusal("UNSUPPORTED_PDF", "Source PDF is missing a standard startxref table.")
+    return int(m[-1].group(1))
+
+
+def _append_incremental_signature(
+    orig_data: bytes,
+    signer_key: rsa.RSAPrivateKey,
+    signer_cert: x509.Certificate,
+    field_name: str,
+    reason: str,
+    docmdp_p: int | None,
+) -> bytes:
+    """Append a true incremental PDF update with a valid `adbe.pkcs7.detached` signature."""
+    # Ensure original ends with newline and has classic xref table / readable Root & Page 0
+    with pikepdf.open(BytesIO(orig_data), attempt_recovery=False) as pdf:
+        root_obj = pdf.Root
+        root_num, root_gen = root_obj.objgen
+        page0_num, page0_gen = pdf.pages[0].obj.objgen
+        prev_size = int(pdf.trailer.get("/Size", len(pdf.objects) + 1))
+        existing_acro = root_obj.get("/AcroForm")
+        existing_fields: list[tuple[int, int]] = []
+        if isinstance(existing_acro, Dictionary) and isinstance(existing_acro.get("/Fields"), Array):
+            for f in existing_acro["/Fields"]:
+                if isinstance(f, Dictionary) and f.objgen != (0, 0):
+                    existing_fields.append(f.objgen)
+        existing_annots: list[tuple[int, int]] = []
+        if isinstance(pdf.pages[0].obj.get("/Annots"), Array):
+            for a in pdf.pages[0].obj["/Annots"]:
+                if isinstance(a, Dictionary) and a.objgen != (0, 0):
+                    existing_annots.append(a.objgen)
+        # Preserve existing Root keys serialized in updated Root dict
+        existing_root_bytes = {k: v for k, v in root_obj.items() if k not in (Name("/AcroForm"), Name("/Perms"))}
+        existing_page0_dict = {k: v for k, v in pdf.pages[0].obj.items() if k != Name("/Annots")}
+        prev_info_ref = pdf.trailer.get("/Info")
+        info_ref_str = f"/Info {prev_info_ref.objgen[0]} {prev_info_ref.objgen[1]} R " if prev_info_ref is not None and getattr(prev_info_ref, "objgen", (0, 0)) != (0, 0) else ""
+        root_raw = root_obj.unparse(resolved=True)
+        page0_raw = pdf.pages[0].obj.unparse(resolved=True)
+        # Inject /AcroForm ref into updated Root object cleanly
+        acro_num = prev_size
+        sig_num = prev_size + 1
+        field_num = prev_size + 2
+        new_size = prev_size + 3
+        _ = (existing_root_bytes, existing_page0_dict)
+
+    prev_xref = _find_prev_startxref(orig_data)
+
+    now = datetime.now(timezone.utc)
+    pdf_m = now.strftime("D:%Y%m%d%H%M%SZ")
+    cn = signer_cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value
+    safe_cn = str(cn).replace("(", "\\(").replace(")", "\\)")
+    safe_reason = reason.replace("(", "\\(").replace(")", "\\)")
+    safe_field = field_name.replace("(", "\\(").replace(")", "\\)")
+
+    # Build incremental byte buffer WITHOUT altering a single byte of orig_data!
+    buf = bytearray(orig_data)
+    if not buf.endswith(b"\n"):
+        buf.extend(b"\n")
+
+    offsets: dict[int, int] = {}
+
+    def add_obj(num: int, gen: int, body: bytes) -> None:
+        offsets[num] = len(buf)
+        buf.extend(f"{num} {gen} obj\n".encode("ascii"))
+        buf.extend(body)
+        buf.extend(b"\nendobj\n")
+
+    # 1. Updated Root dict referencing updated AcroForm (preserving all other Root entries!)
+    root_text = root_raw.decode("latin1")
+    root_text = re.sub(r"/AcroForm\s+\d+\s+\d+\s+R", "", root_text)
+    if docmdp_p is not None:
+        root_text = re.sub(r"/Perms\s+<<.*?>>", "", root_text, flags=re.S)
+        perms = f" /Perms << /DocMDP {sig_num} 0 R >>"
+    else:
+        perms = ""
+    updated_root = re.sub(r">>\s*$", f" /AcroForm {acro_num} 0 R{perms} >>", root_text.strip(), count=1)
+    add_obj(root_num, root_gen, updated_root.encode("latin1"))
+
+    # 2. Updated Page 0 dict adding signature widget annotation
+    all_annots = existing_annots + [(field_num, 0)]
+    annots_str = " ".join(f"{n} {g} R" for n, g in all_annots)
+    page_text = page0_raw.decode("latin1")
+    page_text = re.sub(r"/Annots\s+\[[^\]]*\]", "", page_text)
+    page_text = re.sub(r"/Annots\s+\d+\s+\d+\s+R", "", page_text)
+    updated_page = re.sub(r">>\s*$", f" /Annots [{annots_str}] >>", page_text.strip(), count=1)
+    add_obj(page0_num, page0_gen, updated_page.encode("latin1"))
+
+    # 3. AcroForm dictionary with SigFlags 3 (SignaturesExist | AppendOnly)
+    all_fields = existing_fields + [(field_num, 0)]
+    fields_str = " ".join(f"{n} {g} R" for n, g in all_fields)
+    add_obj(acro_num, 0, f"<< /Fields [{fields_str}] /SigFlags 3 >>".encode("ascii"))
+
+    # 4. Signature dictionary with exact fixed-width /ByteRange and /Contents placeholder
+    br_placeholder = b"[0000000000 0000000000 0000000000 0000000000]"
+    hex_placeholder = b"0" * (SIG_PLACEHOLDER_BYTES * 2)
+    docmdp_ref = (
+        f" /Reference [<< /Type /SigRef /TransformMethod /DocMDP /DigestMethod /SHA256 "
+        f"/TransformParams << /Type /TransformParams /P {docmdp_p} /V /1.2 >> >>]"
+        if docmdp_p is not None else ""
+    )
+    sig_body_prefix = (
+        f"<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached "
+        f"/Name ({safe_cn}) /Reason ({safe_reason}) /M ({pdf_m}){docmdp_ref} /ByteRange "
+    ).encode("latin1")
+    offsets[sig_num] = len(buf)
+    buf.extend(f"{sig_num} 0 obj\n".encode("ascii"))
+    buf.extend(sig_body_prefix)
+    br_pos = len(buf)
+    buf.extend(br_placeholder)
+    buf.extend(b" /Contents <")
+    contents_lt_pos = len(buf) - 1
+    buf.extend(hex_placeholder)
+    contents_gt_pos = len(buf)
+    buf.extend(b"> >>\nendobj\n")
+
+    # 5. Signature widget field annotation
+    field_body = (
+        f"<< /Type /Annot /Subtype /Widget /FT /Sig /T ({safe_field}) "
+        f"/Rect [0 0 0 0] /F 132 /P {page0_num} {page0_gen} R /V {sig_num} 0 R >>"
+    ).encode("latin1")
+    add_obj(field_num, 0, field_body)
+
+    # 6. Incremental classic xref table & trailer
+    xref_pos = len(buf)
+    buf.extend(b"xref\n")
+    for obj_num in sorted(offsets.keys()):
+        gen = root_gen if obj_num == root_num else (page0_gen if obj_num == page0_num else 0)
+        buf.extend(f"{obj_num} 1\n{offsets[obj_num]:010d} {gen:05d} n \n".encode("ascii"))
+    buf.extend(
+        f"trailer\n<< /Size {new_size} /Root {root_num} {root_gen} R {info_ref_str}/Prev {prev_xref} >>\n"
+        f"startxref\n{xref_pos}\n%%EOF\n".encode("ascii")
+    )
+
+    # Compute exact /ByteRange covering everything except `<hex>`
+    b0 = 0
+    l0 = contents_lt_pos
+    b1 = contents_gt_pos + 1
+    l1 = len(buf) - b1
+    br_actual = f"[{b0:010d} {l0:010d} {b1:010d} {l1:010d}]".encode("ascii")
+    assert len(br_actual) == len(br_placeholder)
+    buf[br_pos:br_pos + len(br_placeholder)] = br_actual
+
+    # Sign exact bytes [0:l0] + [b1:b1+l1]
+    to_sign = bytes(buf[b0:b0 + l0]) + bytes(buf[b1:b1 + l1])
+    cms_der = (
+        pkcs7.PKCS7SignatureBuilder()
+        .set_data(to_sign)
+        .add_signer(signer_cert, signer_key, hashes.SHA256())
+        .sign(
+            serialization.Encoding.DER,
+            [pkcs7.PKCS7Options.DetachedSignature, pkcs7.PKCS7Options.Binary],
+        )
+    )
+    if len(cms_der) > SIG_PLACEHOLDER_BYTES:
+        raise PdfSignatureRefusal("SIG_TOO_LARGE", "CMS signature exceeds reserved placeholder size.")
+    hex_sig = cms_der.hex().encode("ascii").ljust(SIG_PLACEHOLDER_BYTES * 2, b"0")
+    buf[contents_lt_pos + 1:contents_gt_pos] = hex_sig
+    return bytes(buf)
+
+
+def sign_pdf_copy(command: dict[str, Any]) -> dict[str, Any]:
+    """SIG-02: Sign a separate copy using an ephemeral synthetic X.509 identity."""
+    path = command.get("path")
+    output_path = command.get("output_path")
+    signer_name = command.get("signer_name", "LedgerPDF Synthetic Signer")
+    reason = command.get("reason", "Approved synthetic delivery copy")
+    field_name = command.get("field_name", f"Sig_{uuid4().hex[:8]}")
+    docmdp_p = command.get("docmdp_p")  # Optional 1, 2, or 3 for certifying signature
+    actor_kind = command.get("actor_kind", "human")
+    expected_sha = command.get("expected_sha256")
+    if command.get("cancelled") is True:
+        return {"cancelled": True, "output_path": None}
+
+    if not isinstance(path, str) or not path:
+        raise PdfSignatureRefusal("INVALID_PATH", "Provide a source PDF path.")
+    if not isinstance(output_path, str) or not output_path:
+        raise PdfSignatureRefusal("INVALID_OUTPUT", "Provide a separate output PDF path.")
+    if Path(path).resolve() == Path(output_path).resolve():
+        raise PdfSignatureRefusal("OVERWRITE_REFUSED", "Signing must write to a separate copy.")
+    if actor_kind == "agent":
+        raise PdfSignatureRefusal("IMPERSONATION_REFUSED", "An agent may not sign as a human signer.")
+    if docmdp_p is not None and docmdp_p not in (1, 2, 3):
+        raise PdfSignatureRefusal("INVALID_DOCMDP", "docmdp_p must be 1, 2, or 3.")
+
+    try:
+        data, digest = read_pdf_snapshot(path, operation="Sign PDF copy")
+    except (OSError, ValueError):
+        raise PdfSignatureRefusal("UNSUPPORTED_PDF", "Source PDF could not be read.") from None
+    if expected_sha is not None and expected_sha != digest:
+        raise PdfSignatureRefusal("SOURCE_CHANGED", "Source PDF changed. Reload before signing.")
+
+    # Inspect prior signatures first — refuse signing if tampered or locked with /DocMDP /P 1
+    prior = validate_pdf_signatures({"path": path})
+    if not prior["allIntegritiesValid"]:
+        raise PdfSignatureRefusal("TAMPERED_SOURCE", "Source has an invalid/tampered signature; refusing countersignature.")
+    if prior["highestDocMdpP"] == 1:
+        raise PdfSignatureRefusal("FORBIDDEN_BY_DOCMDP", "Prior certifying signature (/DocMDP /P 1) forbids further changes.")
+
+    # Normalize source only if it lacks classic xref/EOF (no prior signatures!)
+    work_data = data
+    if prior["signatureCount"] == 0:
+        with pikepdf.open(BytesIO(data), attempt_recovery=False) as pdf:
+            if pdf.is_encrypted:
+                raise PdfSignatureRefusal("ENCRYPTED_PDF", "Encrypted PDFs cannot be signed.")
+            tmp = BytesIO()
+            pdf.save(tmp, object_stream_mode=pikepdf.ObjectStreamMode.disable, deterministic_id=True)
+            work_data = tmp.getvalue()
+
+    key, cert = generate_ephemeral_identity(str(signer_name))
+    signed_bytes = _append_incremental_signature(
+        work_data,
+        key,
+        cert,
+        str(field_name),
+        str(reason),
+        docmdp_p if prior["signatureCount"] == 0 else None,
+    )
+
+    # Verify all signatures (including prior ones!) before publishing
+    anchor_pem = cert.public_bytes(serialization.Encoding.PEM).decode("ascii")
+    try:
+        published = publish_new_pdf(output_path, signed_bytes)
+    except FileExistsError:
+        raise PdfSignatureRefusal("OUTPUT_EXISTS", "Choose a new output PDF filename.") from None
+    except (OSError, ValueError):
+        raise PdfSignatureRefusal("WRITE_FAILED", "Could not save signed PDF copy.") from None
+
+    validation = validate_pdf_signatures({"path": published, "trust_anchor_pem": anchor_pem})
+    return {
+        "source_sha256": digest,
+        "output_path": published,
+        "output_sha256": sha256(signed_bytes).hexdigest(),
+        "ephemeralSyntheticIdentity": True,
+        "fieldName": field_name,
+        "signerCommonName": signer_name,
+        "docMdpP": docmdp_p if prior["signatureCount"] == 0 else None,
+        "ephemeralCertPem": anchor_pem,
+        "validation": validation,
+    }

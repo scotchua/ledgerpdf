@@ -36,6 +36,12 @@ import { makeCommentsPlan, type BinderComment } from './useBinderComments'
 import { resolveHandoffItem } from './handoff'
 import { filingSections, recordReviewerFiling } from './review-filing'
 import { SendOutPreflight } from './components/SendOutPreflight'
+import { PrintPreflightWorkspace } from './components/PrintPreflightWorkspace'
+import { PdfAExportWorkspace } from './components/PdfAExportWorkspace'
+import { TextRedactionWorkspace } from './components/TextRedactionWorkspace'
+import { CommentExchangeWorkspace } from './components/CommentExchangeWorkspace'
+import { SignatureWorkspace } from './components/SignatureWorkspace'
+import type { PrintExecuteResult, PrintPrepareResult } from '../../shared/print-preflight'
 import { LocateOriginalDialog } from './components/LocateOriginalDialog'
 import StampCopyDialog, { type StampCopyOptions } from './components/StampCopyDialog'
 import TableExportDialog from './components/TableExportDialog'
@@ -415,6 +421,17 @@ export default function App(): React.JSX.Element {
   const locating = useRef(false)
   const [reviewTab, setReviewTab] = useState<ReviewTab>('attention')
   const [sendPreflightOpen, setSendPreflightOpen] = useState(false)
+  const [accessibleExport, setAccessibleExport] = useState(false)
+  const [accessibleTitle, setAccessibleTitle] = useState('')
+  const [accessibleLang, setAccessibleLang] = useState('en-US')
+  const [printPreflight, setPrintPreflight] = useState<PrintPrepareResult | null>(null)
+  const [printPreflightBusy, setPrintPreflightBusy] = useState(false)
+  const [printPreflightResult, setPrintPreflightResult] = useState<PrintExecuteResult | null>(null)
+  const [printPreflightError, setPrintPreflightError] = useState<string | null>(null)
+  const [pdfAExportOpen, setPdfAExportOpen] = useState(false)
+  const [textRedactionOpen, setTextRedactionOpen] = useState(false)
+  const [commentExchangeOpen, setCommentExchangeOpen] = useState(false)
+  const [signatureOpen, setSignatureOpen] = useState(false)
   const [confirmedSend, setConfirmedSend] = useState<symbol | null>(null)
   const [indexPreview, setIndexPreview] = useState<{ key: string; value: BookmarkIndexPreview } | null>(null)
   const [indexIncluded, setIndexIncluded] = useState(false)
@@ -2511,16 +2528,23 @@ export default function App(): React.JSX.Element {
     async (
       target: Session,
       out: string,
-      opts: { flatten?: boolean; reveal?: boolean; bookmarkIndexPreviewId?: string } = {}
+      opts: {
+        flatten?: boolean
+        reveal?: boolean
+        bookmarkIndexPreviewId?: string
+        accessible?: boolean
+        accessibleMeta?: { title?: string; lang?: string }
+      } = {}
     ) => {
-      const { flatten = false, reveal = false, bookmarkIndexPreviewId } = opts
+      const { flatten = false, reveal = false, bookmarkIndexPreviewId, accessible, accessibleMeta } = opts
       setBusy(true)
       setStatus(flatten ? 'Preparing copy…' : 'Saving…')
       try {
         const res = await window.wpt.exportBinder(
           toExportSpec(target, out, { pageCounts, flatten, embedSession: !flatten,
             includeVariance: includeTapeVariance,
-            ...(flatten && bookmarkIndexPreviewId ? { bookmarkIndexPreviewId } : {}) })
+            ...(flatten && bookmarkIndexPreviewId ? { bookmarkIndexPreviewId } : {}),
+            ...(accessible ? { accessible: true, ...(accessibleMeta ? { accessibleMeta } : {}) } : {}) })
         )
         if (res.ok) {
           const r = res.result as {
@@ -2528,11 +2552,14 @@ export default function App(): React.JSX.Element {
             marks: number
             check_problems: string[]
             session_bytes?: number
+            accessible?: unknown
           }
           const clean = r.check_problems.length === 0
           setStatus(
             flatten
-              ? `Copy for sending saved to ${baseName(out)} — ${r.pages} pages, ${r.marks} mark(s) printed on permanently`
+              ? `Copy for sending saved to ${baseName(out)} — ${r.pages} pages, ${r.marks} mark(s) printed on permanently${
+                  r.accessible ? ' · PDF/UA tags written (conformance pending independent veraPDF validation)' : ''
+                }`
               : `Saved ${baseName(out)} — ${r.pages} pages${
                   clean ? '' : ` · ${r.check_problems.length} validation warning(s)`
                 }`
@@ -2611,10 +2638,14 @@ export default function App(): React.JSX.Element {
   const sendRevision = liveRevision.current
   const sendDocument = liveDocumentId.current
   const sendToken = useMemo(() => Symbol(), [
-    session, sendRevision, sendDocument, binderPath, pageCounts, includeTapeVariance, indexIncluded, activeIndexPreview
+    session, sendRevision, sendDocument, binderPath, pageCounts, includeTapeVariance, indexIncluded, activeIndexPreview,
+    accessibleExport, accessibleTitle, accessibleLang
   ])
   const sendAnywayArmed = confirmedSend === sendToken
-  const chooseAndWriteRecipient = useCallback(async (indexChoice?: { key: string; previewId: string }) => {
+  const chooseAndWriteRecipient = useCallback(async (
+    indexChoice?: { key: string; previewId: string },
+    accessibleChoice?: { title?: string; lang?: string }
+  ) => {
     if (!liveRefs.current.session.pages.length) return setStatus('Nothing to send yet — add some pages.')
     const stillReviewed = () => sendRevision === liveRevision.current && sendDocument === liveDocumentId.current &&
       liveRefs.current.session === session && liveRefs.current.binderPath === binderPath &&
@@ -2647,18 +2678,25 @@ export default function App(): React.JSX.Element {
       )
     }
     try {
-      await writeBinder(target, out, { flatten: true, reveal: true,
-        bookmarkIndexPreviewId: indexChoice?.previewId })
+      await writeBinder(target, out, {
+        flatten: true,
+        reveal: true,
+        bookmarkIndexPreviewId: indexChoice?.previewId,
+        ...(accessibleChoice ? { accessible: true, accessibleMeta: accessibleChoice } : {})
+      })
     } catch {
       setStatus('Copy failed. The working binder and any earlier recipient copy are unchanged.')
     }
   }, [binderStem, writeBinder, sendRevision, sendDocument, session, binderPath, pageCounts, includeTapeVariance])
 
-  const writeCopyToSendOut = useCallback(async (choice?: { key: string; previewId: string }) => {
+  const writeCopyToSendOut = useCallback(async (
+    choice?: { key: string; previewId: string },
+    accessibleChoice?: { title?: string; lang?: string }
+  ) => {
     if (saving.current || opening.current) return setStatus('Wait for the current open or save to finish, then try again.')
     saving.current = true
     try {
-      await chooseAndWriteRecipient(choice)
+      await chooseAndWriteRecipient(choice, accessibleChoice)
     } catch {
       setStatus('Could not prepare the copy. Check the destination and try again.')
     } finally {
@@ -2672,6 +2710,9 @@ export default function App(): React.JSX.Element {
     if (!pages.length) return setStatus('Nothing to send yet — add some pages.')
     clearIndexChoice()
     setConfirmedSend(null)
+    setAccessibleExport(false)
+    setAccessibleTitle('')
+    setAccessibleLang('en-US')
     setSendPreflightOpen(true)
   }, [pages.length, clearIndexChoice])
 
@@ -3724,18 +3765,75 @@ export default function App(): React.JSX.Element {
   const printBinder = useCallback(async () => {
     if (!session.pages.length) return setStatus('Add pages before printing.')
     setBusy(true)
-    setStatus('Preparing pages for printing…')
+    setStatus('Preparing print preflight report…')
+    setPrintPreflightResult(null)
+    setPrintPreflightError(null)
     try {
       const spec = toExportSpec(session, 'print.pdf', { pageCounts, flatten: true, embedSession: false,
         includeVariance: includeTapeVariance })
-      const res = await window.wpt.printBinder(spec)
-      setStatus(res.printed ? `Sent ${res.pages} page(s) to the printer, marks printed as on the copy for sending.` : 'Printing cancelled.')
+      const prepared = await window.wpt.printPreflightPrepare(spec)
+      setPrintPreflight(prepared)
+      setStatus(`Print preflight ready for ${prepared.pages} page(s). Review before confirming; no print job submitted.`)
     } catch (e) {
-      setStatus(`Print stopped: ${(e as Error).message}`)
+      setStatus(`Print preflight stopped: ${(e as Error).message}`)
     } finally {
       setBusy(false)
     }
   }, [session, pageCounts, includeTapeVariance])
+
+  const executePrintAction = useCallback(async (action: 'cancel' | 'virtual_capture' | 'system_viewer', dpi?: 300 | 600) => {
+    if (!printPreflight) return
+    setPrintPreflightBusy(true)
+    setPrintPreflightError(null)
+    try {
+      const res = await window.wpt.printPreflightExecute({
+        spoolId: printPreflight.spoolId,
+        action,
+        ...(dpi ? { dpi } : {})
+      })
+      if (action === 'cancel') {
+        setPrintPreflight(null)
+        setPrintPreflightResult(null)
+        setStatus('Print cancelled before opening the print dialog or writing a virtual vector spool file.')
+        return
+      }
+      setPrintPreflightResult(res)
+      if (res.outcome === 'virtual_captured' && res.virtualCapture) {
+        setStatus(
+          `Saved ${res.virtualCapture.dpi} DPI virtual vector PDF spool (${res.virtualCapture.mode}) to ${res.virtualCapture.spoolPath}. No physical print job was submitted.`
+        )
+      } else if (res.outcome === 'printed') {
+        setStatus(
+          `Print dialog submitted ${res.pages} rendered page image(s) to the system print queue (not proof of physical paper output).`
+        )
+      } else if (res.outcome === 'cancelled') {
+        setStatus(res.reason ?? 'Print cancelled; no print job was submitted.')
+      } else {
+        setStatus(`Print stopped: ${res.reason ?? 'Unable to complete print action.'}`)
+      }
+    } catch (e) {
+      setPrintPreflightError((e as Error).message)
+      setStatus(`Print stopped: ${(e as Error).message}`)
+    } finally {
+      setPrintPreflightBusy(false)
+    }
+  }, [printPreflight])
+
+  const activeDeliverySource = useMemo(() => {
+    const src = session.sources.find((s) => s.id === current?.source) ?? session.sources[0]
+    return src ? { path: src.path, name: baseName(src.path) } : null
+  }, [session.sources, current?.source])
+
+  const openDeliveryTool = useCallback((tool: 'pdfa' | 'redact' | 'comments' | 'signatures') => {
+    if (!activeDeliverySource) {
+      setStatus('Open a PDF first before using this delivery tool.')
+      return
+    }
+    if (tool === 'pdfa') setPdfAExportOpen(true)
+    else if (tool === 'redact') setTextRedactionOpen(true)
+    else if (tool === 'comments') setCommentExchangeOpen(true)
+    else if (tool === 'signatures') setSignatureOpen(true)
+  }, [activeDeliverySource])
 
   const jumpToPage = useCallback(
     (index: number) => {
@@ -3772,7 +3870,12 @@ export default function App(): React.JSX.Element {
       stampCopyOpen,
       tableExportOpen,
       locateChoices: Boolean(locateChoices),
-      shortcutsOpen
+      shortcutsOpen,
+      printPreflightOpen: Boolean(printPreflight),
+      pdfAExportOpen,
+      textRedactionOpen,
+      commentExchangeOpen,
+      signatureOpen
     }),
     [
       registerSnapshot,
@@ -3795,7 +3898,12 @@ export default function App(): React.JSX.Element {
       stampCopyOpen,
       tableExportOpen,
       locateChoices,
-      shortcutsOpen
+      shortcutsOpen,
+      printPreflight,
+      pdfAExportOpen,
+      textRedactionOpen,
+      commentExchangeOpen,
+      signatureOpen
     ]
   )
 
@@ -4521,6 +4629,30 @@ export default function App(): React.JSX.Element {
                 title: 'Point a moved or renamed source at its file, after checking it is the same document',
                 attributes: { 'data-locate-original-trigger': '' },
                 onSelect: startLocateOriginal
+              },
+              {
+                className: 'pdfa-export-trigger',
+                label: 'Export PDF/A-2b…',
+                title: 'Inspect and save a separate PDF/A-2b archival copy (veraPDF validation pending when absent)',
+                onSelect: () => openDeliveryTool('pdfa')
+              },
+              {
+                className: 'text-redaction-trigger',
+                label: 'Vector text redaction…',
+                title: 'Search, preview and permanently excise sensitive text into a separate vector PDF',
+                onSelect: () => openDeliveryTool('redact')
+              },
+              {
+                className: 'comment-exchange-trigger',
+                label: 'Comments & XFDF…',
+                title: 'Save native review status replies and offline XFDF comment exchange copies',
+                onSelect: () => openDeliveryTool('comments')
+              },
+              {
+                className: 'pdf-signatures-trigger',
+                label: 'Digital signatures…',
+                title: 'Validate integrity and trust separately or sign a copy with an ephemeral synthetic identity',
+                onSelect: () => openDeliveryTool('signatures')
               }
             ]}
           />
@@ -4995,20 +5127,30 @@ export default function App(): React.JSX.Element {
           indexError={indexPlanState?.error ?? indexPreviewError}
           includeIndex={indexIncluded && !!activeIndexPreview}
           recipientPreview={recipientPreviewSource}
+          includeAccessible={accessibleExport}
+          onIncludeAccessible={setAccessibleExport}
+          accessibleTitle={accessibleTitle}
+          onAccessibleTitleChange={setAccessibleTitle}
+          accessibleLang={accessibleLang}
+          onAccessibleLangChange={setAccessibleLang}
           onPreviewIndex={() => { void previewBookmarkIndex() }}
           onIncludeIndex={(included) => setIndexIncluded(included && !!activeIndexPreview)}
           onArmAnyway={() => {
             if (!sendAnywayArmed) return setConfirmedSend(sendToken)
             const choice = indexIncluded && activeIndexPreview
               ? { key: indexPlanKey, previewId: activeIndexPreview.preview_id } : undefined
+            const aChoice = accessibleExport
+              ? { title: accessibleTitle.trim() || undefined, lang: accessibleLang.trim() || 'en-US' } : undefined
             setSendPreflightOpen(false)
             setConfirmedSend(null)
+            setAccessibleExport(false)
             clearIndexChoice()
-            void writeCopyToSendOut(choice)
+            void writeCopyToSendOut(choice, aChoice)
           }}
           onReview={() => {
             setSendPreflightOpen(false)
             setConfirmedSend(null)
+            setAccessibleExport(false)
             clearIndexChoice()
             setReviewTab('attention')
             setReviewOpen(true)
@@ -5016,13 +5158,17 @@ export default function App(): React.JSX.Element {
           onContinue={() => {
             const choice = indexIncluded && activeIndexPreview
               ? { key: indexPlanKey, previewId: activeIndexPreview.preview_id } : undefined
+            const aChoice = accessibleExport
+              ? { title: accessibleTitle.trim() || undefined, lang: accessibleLang.trim() || 'en-US' } : undefined
             setSendPreflightOpen(false)
+            setAccessibleExport(false)
             clearIndexChoice()
-            void writeCopyToSendOut(choice)
+            void writeCopyToSendOut(choice, aChoice)
           }}
           onClose={() => {
             setSendPreflightOpen(false)
             setConfirmedSend(null)
+            setAccessibleExport(false)
             clearIndexChoice()
           }}
         />
@@ -5265,6 +5411,57 @@ export default function App(): React.JSX.Element {
         : <ExtractPagesWorkspace initialMode={extractMode} onClose={() => setExtractOpen(false)} />)}
       {grandTotalOpen && <TapeGrandTotal session={session} unplacedBuffer={activeTape ? tapeBuffer : ''}
         onClose={() => setGrandTotalOpen(false)} />}
+      {printPreflight && (
+        <PrintPreflightWorkspace
+          report={printPreflight.preflight}
+          spoolId={printPreflightResult ? null : printPreflight.spoolId}
+          busy={printPreflightBusy}
+          result={printPreflightResult}
+          error={printPreflightError}
+          onExecute={(action, dpi) => executePrintAction(action, dpi)}
+          onClose={() => {
+            if (!printPreflightResult) {
+              void executePrintAction('cancel')
+            } else {
+              setPrintPreflight(null)
+              setPrintPreflightResult(null)
+              setPrintPreflightError(null)
+            }
+          }}
+        />
+      )}
+      {pdfAExportOpen && activeDeliverySource && (
+        <PdfAExportWorkspace
+          sourcePath={activeDeliverySource.path}
+          sourceName={activeDeliverySource.name}
+          onStatus={setStatus}
+          onClose={() => setPdfAExportOpen(false)}
+        />
+      )}
+      {textRedactionOpen && activeDeliverySource && (
+        <TextRedactionWorkspace
+          sourcePath={activeDeliverySource.path}
+          sourceName={activeDeliverySource.name}
+          onStatus={setStatus}
+          onClose={() => setTextRedactionOpen(false)}
+        />
+      )}
+      {commentExchangeOpen && activeDeliverySource && (
+        <CommentExchangeWorkspace
+          sourcePath={activeDeliverySource.path}
+          sourceName={activeDeliverySource.name}
+          onStatus={setStatus}
+          onClose={() => setCommentExchangeOpen(false)}
+        />
+      )}
+      {signatureOpen && activeDeliverySource && (
+        <SignatureWorkspace
+          sourcePath={activeDeliverySource.path}
+          sourceName={activeDeliverySource.name}
+          onStatus={setStatus}
+          onClose={() => setSignatureOpen(false)}
+        />
+      )}
     </div>
   )
 }

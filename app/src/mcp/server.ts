@@ -51,6 +51,11 @@ import { z } from 'zod'
 import { runEngine } from './engine'
 import { registerDocumentPropertyTools } from './document-properties'
 import { registerDocumentIntelligenceMcpTools } from './document-intelligence'
+import { registerPrintPreflightMcpTools } from './print-preflight'
+import { registerPdfAExportMcpTools } from './pdfa-export'
+import { registerTextRedactionMcpTools } from './text-redaction'
+import { registerCommentExchangeMcpTools } from './comment-exchange'
+import { registerPdfSignaturesMcpTools } from './pdf-signatures'
 import { applySchema, editCopyIdSchema, editCopyOperationSchema, editCopySuccess, editFontStrategySchema,
   pageNumberSchema, publicApply, publicPreview,
   publicTargets, restoreSchema, sha256Schema } from './edit-copy'
@@ -3311,6 +3316,18 @@ registerDocumentIntelligenceMcpTools(
     readApprovedRoots: mcpRoots
   }
 )
+const deliveryMcpDeps = {
+  runEngine,
+  assertAllowedRead: (requested: string) => resolveAllowedPath(requested, { mustExist: true, purpose: 'reading file for delivery tool' }),
+  assertAllowedWrite: (requested: string) => resolveAllowedPath(requested, { mustExist: false, purpose: 'writing output for delivery tool' })
+}
+// Delivery registrars only call registerTool; route them through the group-filtered facade.
+const deliveryMcpServer = { registerTool } as unknown as McpServer
+registerPrintPreflightMcpTools(deliveryMcpServer, deliveryMcpDeps)
+registerPdfAExportMcpTools(deliveryMcpServer, deliveryMcpDeps)
+registerTextRedactionMcpTools(deliveryMcpServer, deliveryMcpDeps)
+registerCommentExchangeMcpTools(deliveryMcpServer, deliveryMcpDeps)
+registerPdfSignaturesMcpTools(deliveryMcpServer, deliveryMcpDeps)
 
 registerTool(
   'compare_pdf_info',

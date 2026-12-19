@@ -28,6 +28,8 @@
     "verify:security": "esbuild scripts/verify-security.ts --bundle --platform=node --format=cjs --outfile=out/verify-security.cjs --log-level=warning && node out/verify-security.cjs",
     "verify:persistence": "esbuild scripts/verify-persistence.ts --bundle --platform=node --format=cjs --outfile=out/verify-persistence.cjs --log-level=warning && node out/verify-persistence.cjs",
     "verify:release-config": "node scripts/verify-release-config.mjs",
+    "verify:print-ipc": "node scripts/verify-print-ipc.mjs",
+    "verify:delivery-prep-desktop": "python3 scripts/verify-delivery-prep-desktop.py",
     "verify:disclosures": "node scripts/verify-disclosures.mjs",
     "verify:model": "esbuild scripts/verify-model.ts --bundle --platform=node --format=cjs --outfile=out/verify-model.cjs --log-level=warning && node out/verify-model.cjs && esbuild scripts/verify-write-status.ts --bundle --platform=node --format=cjs --outfile=out/verify-write-status.cjs --log-level=warning && node out/verify-write-status.cjs",
     "verify:locate-original": "esbuild scripts/verify-locate-original.ts --bundle --platform=node --format=cjs --outfile=out/verify-locate-original.cjs --log-level=warning && node out/verify-locate-original.cjs",
@@ -99,7 +101,9 @@
     "verify:source-comments": "esbuild scripts/verify-source-comments.ts --bundle --platform=node --format=cjs --outfile=out/verify-source-comments.cjs --log-level=warning && node out/verify-source-comments.cjs",
     "verify:binder-comments": "npm run build:mcp && node scripts/verify-binder-comments-mcp.mjs",
     "verify:form-author-mcp": "npm run build:mcp && node scripts/verify-form-author-mcp.mjs",
-    "verify:tape-evidence-origin": "esbuild scripts/verify-tape-evidence-origin.ts --bundle --platform=node --format=cjs --outfile=out/verify-tape-evidence-origin.cjs --log-level=warning && node out/verify-tape-evidence-origin.cjs"
+    "verify:tape-evidence-origin": "esbuild scripts/verify-tape-evidence-origin.ts --bundle --platform=node --format=cjs --outfile=out/verify-tape-evidence-origin.cjs --log-level=warning && node out/verify-tape-evidence-origin.cjs",
+    "verify:vector-print": "node scripts/verify-vector-print.mjs",
+    "verify:desktop-a11y": "python3 scripts/verify-desktop-a11y-audit.py"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.30.0",

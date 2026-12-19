@@ -111,7 +111,7 @@ Rubric version 1
 | PRIV-01 | Privacy and preservation | 2 | earned | #23 | Redact up to 64 areas across pages into a new file with the selected areas permanently blacked out. | `engine/tests/test_redaction_copy.py`, `engine/tests/test_redaction_batch.py` |
 | PRIV-02 | Privacy and preservation | 1 | earned | #23 | Sanitize a copy by removing embedded files, JavaScript and launch actions while page content stays unchanged. | `engine/tests/test_sanitize_copy.py` |
 | PRIV-03 | Privacy and preservation | 2 | earned | #23 | The binder stays one PDF with its editable session inside, and imported annotations survive editable reopen. | `spike/check_single_file.py`, `app/scripts/verify-single-file.mjs` |
-| PRIV-04 | Privacy and preservation | 2 | open | none | Search and redact. Remove every occurrence of a term or pattern such as an SSN or EIN as text without rasterizing whole pages, verified by extraction in two readers. | none |
+| PRIV-04 | Privacy and preservation | 2 | earned | #26 | Search and redact. Remove every occurrence of a term or pattern such as an SSN or EIN as text without rasterizing whole pages, verified by extraction in two readers. | `engine/tests/test_text_redaction.py` |
 | AGT-01 | Agents | 3 | earned | #23 | An MCP agent drives the same binder model as the UI, every action is attributed and journalled, and agent marks are removable by run. | `app/scripts/mcp-check.mjs`, `app/scripts/live-check.mjs` |
 | AGT-02 | Agents | 2 | earned | #23 | Standalone agent file access is refused outside user-approved folders, and an agent-compiled engagement binder is checked against a hidden answer key. | `app/scripts/mcp-check.mjs`, `spike/verify_engagement.py` |
 | AGT-03 | Agents | 1 | open | none | Per-action approval. A user can hold agent writes to the open binder for individual approval before they apply. | none |
@@ -119,7 +119,7 @@ Rubric version 1
 | REL-01 | Accessibility and release | 1 | earned | #23 | Release checks tie app and engine versions together and enforce Electron fuses and packaging settings. | `app/scripts/verify-release-config.mjs`, `app/scripts/verify-package.mjs` |
 | A11Y-02 | Accessibility and release | 1 | open | none | Accessible output. Binder exports carry tags that pass an independent PDF/UA check, and the desktop UI passes a keyboard and screen reader audit. | none |
 | REL-02 | Accessibility and release | 1 | open | none | A signed Windows installer that installs without an unrecognised publisher warning. | none |
-| SIG-01 | Digital signatures | 1 | open | none | Validate existing digital signatures and show signer, time and integrity without changing the file. | none |
+| SIG-01 | Digital signatures | 1 | earned | #26 | Validate existing digital signatures and show signer, time and integrity without changing the file. | `engine/tests/test_pdf_signatures.py` |
 | SIG-02 | Digital signatures | 1 | open | none | Apply a certificate-based signature that validates in Acrobat and keeps earlier signatures valid. | none |
 <!-- checklist:end -->
 
