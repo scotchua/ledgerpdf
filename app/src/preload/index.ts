@@ -383,6 +383,7 @@ const api = {
         payloadIntact: boolean
         geometryMatches: boolean
         changedEvidencePageIds: string[]
+        changedLinkedEvidencePageIds: string[]
         pendingAutosave?: unknown
       }
     | { kind: 'plain'; path: string; reason?: string; flattened?: boolean }

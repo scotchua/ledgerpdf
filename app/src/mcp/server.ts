@@ -584,7 +584,7 @@ const server = new McpServer(
       'marks and calculator tapes, then export a single PDF.',
       '',
       'Workflow: binder_add_pdfs → binder_status (get page ids) → arrange/mark →',
-      'binder_save (hand off to the desktop app for review) and/or binder_export.',
+      'binder_save (standalone handoff to the desktop app; during live access use Save or Save As in the app) and/or binder_export.',
       '',
       'Page ids (pg_*) are permanent and are how every tool refers to pages —',
       'they do not change when pages move, so read them once from binder_status.',
@@ -3542,6 +3542,7 @@ registerTool(
         payload_intact?: boolean
         geometry_matches?: boolean
         changed_evidence_page_ids?: string[]
+        changed_linked_evidence_page_ids?: string[]
         session?: unknown
       }
       if (!info.found) {
@@ -3583,7 +3584,8 @@ registerTool(
       keepNextLease = true
       if (previousLease && previousLease !== nextLease) await previousLease.release().catch(() => {})
       const moved = info.geometry_matches === false
-      const changedEvidence = info.changed_evidence_page_ids?.length ?? 0
+      // Only tape-linked pages disable jumps; changed signed pages show as changed sign-offs.
+      const changedEvidence = (info.changed_linked_evidence_page_ids ?? info.changed_evidence_page_ids)?.length ?? 0
       return text(
         `Opened ${baseName(target)} — ${summary(session)}` +
           (changedEvidence
@@ -3610,15 +3612,24 @@ registerTool(
   {
     title: 'Save the binder',
     description:
-      'Write the binder to a PDF with the editable session inside it. THIS IS THE HANDOFF, and it is the same artifact a person gets from Save in the app — one file they can double-click to reopen and keep working on. Source files are never modified. For a copy to send out of the firm, use binder_export with flatten, which deliberately writes no session.',
+      'Standalone only: write the binder to a PDF with the editable session inside it. THIS IS THE HANDOFF, and it is the same artifact a person gets from Save in the app — one file they can double-click to reopen and keep working on. Unavailable during live access, where LedgerPDF owns the open binder on disk; use Save or Save As in the app instead, or turn live access off to save in standalone mode. Source files are never modified. For a copy to send out of the firm, use binder_export with flatten, which deliberately writes no session.',
     inputSchema: {
       path: z
         .string()
         .optional()
-        .describe('Where to write the binder (.pdf). Optional once it has been saved before.')
+        .describe(
+          'Where to write the binder (.pdf) in standalone mode. Optional once the standalone binder has been saved before; refused during live access.'
+        )
     }
   },
   async ({ path: p }) => {
+    if (owner) {
+      return fail(
+        'binder_save is unavailable during live access because LedgerPDF owns the open binder on disk. ' +
+          'Live changes apply to the open window — use Save or Save As in the app, or turn live access ' +
+          'off to save a binder directly in standalone mode.'
+      )
+    }
     const target = p
       ? resolveAllowedPath(p, { mustExist: false, purpose: 'saving a binder' })
       : sessionPath
@@ -3627,12 +3638,6 @@ registerTool(
       return fail(`a binder is a .pdf — got ${baseName(target)}`)
     }
     if (!session.pages.length) return fail('nothing to save — this binder is empty')
-    if (owner && target !== sessionPath) {
-      return fail(
-        'During live access, binder_save may save only the binder open in LedgerPDF. ' +
-          'Use Save As in the app, or turn live access off and start a standalone binder.'
-      )
-    }
     if (existsSync(target) && target !== sessionPath) {
       return fail(
         `Refusing to overwrite an existing file: ${target}. Choose a new binder path instead.`
@@ -3641,16 +3646,14 @@ registerTool(
     let nextLease: BinderLease | null = null
     let keepNextLease = false
     try {
-      if (!owner) {
-        nextLease = sessionLease && sessionPath === target ? sessionLease : await acquireBinderLock(target)
-        // A non-cooperating process could create the destination between the
-        // initial refusal and our lock acquisition. Check again while we own
-        // the path so Save never silently replaces an unrelated binder.
-        if (target !== sessionPath && existsSync(target)) {
-          return fail(
-            `Refusing to overwrite an existing file: ${target}. Choose a new binder path instead.`
-          )
-        }
+      nextLease = sessionLease && sessionPath === target ? sessionLease : await acquireBinderLock(target)
+      // A non-cooperating process could create the destination between the
+      // initial refusal and our lock acquisition. Check again while we own
+      // the path so Save never silently replaces an unrelated binder.
+      if (target !== sessionPath && existsSync(target)) {
+        return fail(
+          `Refusing to overwrite an existing file: ${target}. Choose a new binder path instead.`
+        )
       }
       // The same call the app's Save makes. One definition, so an agent and a
       // person cannot produce different artifacts from the same binder.
@@ -3658,12 +3661,10 @@ registerTool(
       const res = await runEngine({ cmd: 'export', binder: spec })
       if (!res.ok) return fail(`save failed: ${res.error}`)
       const r = res.result as { pages: number; check_problems: string[] }
-      if (!owner && nextLease) {
-        const previousLease = sessionLease
-        sessionLease = nextLease
-        keepNextLease = true
-        if (previousLease && previousLease !== nextLease) await previousLease.release().catch(() => {})
-      }
+      const previousLease = sessionLease
+      sessionLease = nextLease
+      keepNextLease = true
+      if (previousLease && previousLease !== nextLease) await previousLease.release().catch(() => {})
       sessionPath = target
       return text(
         `Saved ${summary(session)}\n→ ${target}\n` +

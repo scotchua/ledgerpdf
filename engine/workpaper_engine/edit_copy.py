@@ -272,9 +272,13 @@ def _validated_pdf(data: bytes, *, for_edit: bool = False) -> tuple[int, dict | 
                         Name("/ByteRange") in obj or obj.get(Name("/Type")) == Name("/Sig")):
                     raise ValueError("Signed PDFs cannot be edited as a copy.")
             saved = session_store.read_session(pdf)
+            # A stale tape link blocks a further edit until relinked. A changed
+            # signed page does not: the cumulative edit map keeps it changed.
+            stale_links = saved.get("changed_linked_evidence_page_ids",
+                                    saved.get("changed_evidence_page_ids"))
             if saved.get("found") and (saved.get("payload_intact") is not True or
                                        saved.get("geometry_matches") is False or
-                                       (for_edit and saved.get("changed_evidence_page_ids"))):
+                                       (for_edit and stale_links)):
                 raise ValueError("This binder has damaged or changed review evidence. Resolve it before editing a copy.")
             return len(pdf.pages), read_edit_provenance(pdf)
     except pikepdf.PasswordError as exc:
@@ -1986,7 +1990,7 @@ def _finish_pdf(source: bytes, changed: bytes, index: int, bounds,
             raise ValueError("The review record changed while saving.")
         if prior.get("found"):
             session = prior.get("session", {})
-            linked = session_store._linked_page_ids(session)
+            linked = session_store._evidence_page_ids(session)
             if index < len(session.get("pages", [])):
                 page_id = session["pages"][index].get("id")
                 if page_id in linked and page_id not in saved.get("changed_evidence_page_ids", []):

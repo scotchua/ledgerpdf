@@ -51,8 +51,9 @@ def test_decision_proposal_and_original_finding_survive_native_save_reopen(tmp_p
         assert "disposition" not in second and second["proposals"][0]["actor"] == "agent"
 
 
-def test_the_writer_supports_format_14_and_not_beyond():
-    assert session_store.MAX_SESSION_FORMAT_VERSION == 14
+def test_dispositions_need_format_14_and_the_writer_stops_at_section_signoffs():
+    # Format 15 (section sign-offs) is the newest the writer accepts.
+    assert session_store.MAX_SESSION_FORMAT_VERSION == 15
     assert session_store.DISPOSITION_FORMAT_VERSION == 14
 
 

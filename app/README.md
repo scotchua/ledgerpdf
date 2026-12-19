@@ -36,7 +36,7 @@ npm run verify     # typecheck + model verification + GUI smoke test
 | `verify:persistence` | 17 checks proving atomic session replacement, private POSIX permissions, recovery, serialized user preferences, clamped per-mark sizes, temporary-file cleanup, and shell-independent installed MCP registration |
 | `verify:model` | 302 checks on the pure session model, ending in **real engine exports + re-probes** (including source-integrity, owner-only working copies, atomic-output failure paths, reorder, rotation, bookmarks, links across reopen, marks, date stamps, custom stamps, flattening, and review/preflight decisions) |
 | `verify:text` | 68 checks that extracted/OCR text lands where the text actually is — against fixture coordinates and rendered pixels, including hostile page geometry |
-| `verify:live` | 18 checks that an agent and the running app share ONE binder, plus document identity, socket permissions, authentication, approved roots, saving, follow behavior, and forged-push containment |
+| `verify:live` | 20 checks that an agent and the running app share ONE binder, plus document identity, socket permissions, authentication, approved roots, refusing direct live `binder_save` writes (current path, omitted path, and Save As), follow behavior, and forged-push containment |
 | `verify:closed-window` | 4 macOS checks that mount-gap requests queue until ready, dirty-close calls name the open dialog, closing the binder ends live access, and no blank replacement window inherits it (other platforms quit when their last window closes) |
 | `verify:mcp` | more than 100 checks driving the **MCP server** as a real client through a whole binder build, its filesystem guardrails, and its page-text privacy disclosure |
 | `smoke` | drives the **actual Electron app** headlessly: imports two PDFs, a receipt photo and a two-sheet workbook → renders → places marks incl. a custom stamp → exports through IPC + engine → asserts page count, nested/retargeted bookmarks, mark coordinates in pdfium, `qpdf --check`, and snapshots the window to a PNG |
@@ -495,6 +495,52 @@ otherwise the finding dies in a chat log.
 Notes carry attribution like every other agent artifact, so the exported
 annotation reads `ABC (AI)`.
 
+## Section sign-off
+
+The Review center's Coverage tab lists each top-level bookmarked section with
+its preparer and reviewer sign-off. A person signs with a role, initials and a
+date.
+
+Only a person can sign:
+
+- No agent tool signs.
+- The only way to sign is the Review center control in the app window.
+- The saved record has no agent form.
+- A live agent update that would add, change or remove a sign-off is refused.
+
+The app also refuses to sign while its own session has an AI run open
+(`activeRun`). That run marker is local to one process. It is not set in the
+app window while an agent is connected through MCP, so it does not detect a
+connected agent. It is a backstop, not the control that keeps signing human.
+
+- A sign-off belongs to the exact pages of the section, in order, and to each
+  page's source fingerprint and page index. Bookmark keys, titles and positions
+  only locate the section on screen. Renaming a section, moving a whole section
+  or rotating a page keeps the sign-off current.
+- Adding, removing or reordering a section's pages marks the sign-off as
+  changed. So does changed page evidence found at reopen. It is never moved to
+  another section. Send-out review lists it as needing attention. Signing the
+  section again requires confirming which earlier sign-off it replaces. The
+  earlier record is kept and marked superseded.
+- Every page a sign-off names is checked at reopen, whether or not a tape links
+  to it. Save records each signed page's printed text and positions. Reopen
+  compares them. LedgerPDF's own Edit a copy history (text and image
+  replacements) is compared too. An unchanged save and reopen keeps each page's
+  original evidence identity, so its sign-offs stay current. Only the changed
+  pages get a new identity, so only the sign-offs covering them need attention.
+  A changed signed page with no linked tape does not disable source jumps or
+  block another Edit a copy.
+- Binders signed before this check have no text record for signed pages that
+  no tape links to. They reopen current. Their Edit a copy history still flags
+  a later LedgerPDF edit, and the next Save records the text.
+- Signing is refused, with nothing recorded, when the binder could not then be
+  saved or reopened. That covers more than 10,000 sign-off records, more than
+  1,000 earlier sign-offs replaced by one, and an exhausted ID counter.
+- A sign-off is separate from page status (including Reviewed), marks, footing
+  decisions and open exceptions. None of them changes the others.
+- A signed binder uses format 15, so older builds refuse the file rather than
+  drop the sign-off.
+
 ## Print a workpaper index for the recipient
 
 When preparing a flattened recipient copy, select **Printable workpaper index**
@@ -618,6 +664,10 @@ A lost update on an engagement record is not an acceptable failure mode.
 - **Changes arrive through the same `apply` a click does**, so an agent's edit
   lands on the undo stack and autosaves like any other: nothing appears that a
   person cannot take back with the undo they already know.
+- **The desktop app owns disk saves.** During live access, `binder_save` is
+  refused for the current binder path, an omitted path, and Save As so an agent
+  cannot write a stale snapshot over a newer desktop save. Use Save or Save As
+  in the app; standalone mode (live access off) retains direct `binder_save`.
 - The endpoint lives in a **product-name-independent** directory
   (`src/shared/live-endpoint.ts`). Electron's userData is named after the
   display name, which is still a working title — a rename would have silently
@@ -1246,8 +1296,10 @@ hold the same cross-process lease while a binder is open; a second process is
 refused until the first closes it. Live pushes also carry the revision they
 read, so a user edit or another agent change that lands first makes the stale
 push fail and retry instead of replacing newer work. In live mode, the app owns
-the document: `binder_open` is refused and `binder_save` may write only the
-binder already open, never a hidden Save As destination.
+the document on disk: `binder_new`, `binder_open`, and `binder_save` (current
+path, omitted path, or Save As) are refused. Live edits land in the open window
+and the reviewer uses Save or Save As in the app; standalone mode (with live
+access off) retains direct `binder_save`.
 
 (This paragraph said "there is no live link to a running app window" until
 2026-08-06. Live access shipped on 2026-08-04 and the section above documented
