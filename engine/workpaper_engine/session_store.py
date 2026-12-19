@@ -60,6 +60,17 @@ _MAX_SAFE_INTEGER = 9_007_199_254_740_991
 #: sign-off names. Envelopes written before this flag hash tape-linked pages
 #: only, so a signed page they never measured is not reported as changed text.
 EVIDENCE_SIGNED_KEY = "evidence_signed_v1"
+#: Envelope map of live signed page IDs to SHA-256 digests of bounded,
+#: content-only page renders (excluding annotations and interactive form
+#: widgets). Absent on envelopes written before visual signed-page evidence
+#: shipped; present on every signed binder written by this engine so missing,
+#: malformed, or unprovable visual entries fail conservatively on reopen.
+EVIDENCE_SIGNED_VISUAL_KEY = "evidence_signed_visual_v1"
+_VISUAL_EVIDENCE_DOMAIN = "evidence-signed-visual-v1"
+_VISUAL_EVIDENCE_MAX_EDGE = 1024
+_VISUAL_EVIDENCE_MAX_PIXELS = _VISUAL_EVIDENCE_MAX_EDGE * _VISUAL_EVIDENCE_MAX_EDGE
+_VISUAL_EVIDENCE_MAX_PAGE_POINTS = 20_000.0
+_VISUAL_EVIDENCE_SCALE_STEPS = 8
 
 #: Annotations generated from the editable session carry `/WPT_Data`.
 WPT_DATA = Name("/WPT_Data")
@@ -393,18 +404,164 @@ def _envelope_bytes(session: dict, pdf: pikepdf.Pdf) -> bytes:
         },
         "session": session,
     }
-    evidence = _evidence_text_fingerprints(pdf, session)
+    targets = _evidence_page_ids(session)
+    signed = _signed_page_ids(session)
+    has_live_targets = any(
+        isinstance(page, dict) and page.get("id") in targets
+        for page in session.get("pages", [])
+    )
+    pdf_bytes = _pdf_snapshot_bytes(pdf) if has_live_targets else None
+    evidence = _evidence_text_fingerprints(pdf, session, _pdf_bytes=pdf_bytes)
     if evidence:
         envelope["evidence_text_v1"] = evidence
-    if _signed_page_ids(session):
+    if signed:
         envelope[EVIDENCE_SIGNED_KEY] = True
+        envelope[EVIDENCE_SIGNED_VISUAL_KEY] = _evidence_visual_fingerprints(
+            pdf, session, _pdf_bytes=pdf_bytes
+        )
     edit_revisions = _evidence_edit_revisions(pdf)
     if edit_revisions:
         envelope["evidence_edit_v2"] = edit_revisions
     return json.dumps(envelope, separators=(",", ":"), sort_keys=True).encode("utf-8")
 
 
-def _evidence_text_fingerprints(pdf: pikepdf.Pdf, session: dict) -> dict[str, str]:
+def _is_sha256_hex(value: object) -> bool:
+    return isinstance(value, str) and _SHA256_HEX.fullmatch(value) is not None
+
+
+def _pdf_snapshot_bytes(pdf: pikepdf.Pdf) -> bytes:
+    stream = io.BytesIO()
+    pdf.save(stream)
+    return stream.getvalue()
+
+
+def _visual_scale(width_pt: float, height_pt: float) -> float | None:
+    """Bounded scale (at most 1.0x / 72 dpi) whose bitmap fits within _VISUAL_EVIDENCE_MAX_EDGE."""
+    if (not math.isfinite(width_pt) or not math.isfinite(height_pt) or
+            width_pt <= 0 or height_pt <= 0 or
+            max(width_pt, height_pt) > _VISUAL_EVIDENCE_MAX_PAGE_POINTS):
+        return None
+    scale = min(1.0, _VISUAL_EVIDENCE_MAX_EDGE / max(width_pt, height_pt))
+    for _ in range(_VISUAL_EVIDENCE_SCALE_STEPS):
+        if max(math.ceil(width_pt * scale), math.ceil(height_pt * scale)) <= _VISUAL_EVIDENCE_MAX_EDGE:
+            return scale
+        scale = math.nextafter(scale, 0.0)
+    return None
+
+
+def _render_visual_digest(page) -> str | None:
+    """Hash one page's bounded content-only render (no annotations or form widgets)."""
+    width_pt, height_pt = page.get_size()
+    scale = _visual_scale(float(width_pt), float(height_pt))
+    if scale is None:
+        return None
+    bitmap = page.render(
+        scale=scale,
+        draw_annots=False,
+        may_draw_forms=False,
+        fill_color=(255, 255, 255, 255),
+        optimize_mode=None,
+        no_smoothtext=False,
+        no_smoothimage=False,
+        no_smoothpath=False,
+    )
+    try:
+        pil_image = bitmap.to_pil()
+        try:
+            rgb = pil_image if pil_image.mode == "RGB" else pil_image.convert("RGB")
+            try:
+                width, height = rgb.size
+                if (width < 1 or height < 1 or
+                        max(width, height) > _VISUAL_EVIDENCE_MAX_EDGE or
+                        width * height > _VISUAL_EVIDENCE_MAX_PIXELS):
+                    return None
+                digest = hashlib.sha256(
+                    f"{_VISUAL_EVIDENCE_DOMAIN}:{width}x{height}:".encode("ascii")
+                )
+                digest.update(rgb.tobytes())
+                return digest.hexdigest()
+            finally:
+                if rgb is not pil_image:
+                    rgb.close()
+        finally:
+            pil_image.close()
+    finally:
+        bitmap.close()
+
+
+def _evidence_visual_fingerprints(
+    pdf: pikepdf.Pdf,
+    session: dict,
+    *,
+    _pdf_bytes: bytes | None = None,
+) -> dict[str, str]:
+    """Bind live signed pages to bounded content-only visual renders.
+
+    Native text hashes do not see raster pixel or vector-only changes on signed
+    scans. Render only live signed pages, without annotations or interactive
+    form widgets, so editable review marks do not disturb source-page identity.
+    Any page whose visual proof cannot be computed is omitted so reopen fails
+    conservatively for that page.
+    """
+    targets = _signed_page_ids(session)
+    if not targets:
+        return {}
+    pages = session.get("pages", [])
+    if not isinstance(pages, list):
+        return {}
+    counts: dict[str, int] = {}
+    for entry in pages:
+        if isinstance(entry, dict) and isinstance(entry.get("id"), str):
+            pid = entry["id"]
+            if pid in targets:
+                counts[pid] = counts.get(pid, 0) + 1
+    wanted = [
+        (i, entry["id"])
+        for i, entry in enumerate(pages)
+        if isinstance(entry, dict) and counts.get(entry.get("id")) == 1
+    ]
+    if not wanted:
+        return {}
+    try:
+        import pypdfium2 as pdfium
+        data = _pdf_snapshot_bytes(pdf) if _pdf_bytes is None else _pdf_bytes
+        expected_pages = len(pdf.pages)
+    except Exception:
+        return {}
+
+    result: dict[str, str] = {}
+    try:
+        with pdfium.PdfDocument(data) as document:
+            if len(document) != expected_pages:
+                return {}
+            for i, pid in wanted:
+                if not 0 <= i < len(document):
+                    continue
+                page = None
+                try:
+                    page = document[i]
+                    digest = _render_visual_digest(page)
+                    if digest is not None:
+                        result[pid] = digest
+                except Exception:
+                    continue
+                finally:
+                    if page is not None:
+                        try:
+                            page.close()
+                        except Exception:
+                            pass
+    except Exception:
+        return {}
+    return result
+
+
+def _evidence_text_fingerprints(
+    pdf: pikepdf.Pdf,
+    session: dict,
+    *,
+    _pdf_bytes: bytes | None = None,
+) -> dict[str, str]:
     """Bind evidence pages to printed text and positions across portable save/reopen.
 
     The page grid alone cannot distinguish two statements of the same size.
@@ -418,10 +575,9 @@ def _evidence_text_fingerprints(pdf: pikepdf.Pdf, session: dict) -> dict[str, st
         return {}
     import pypdfium2 as pdfium
 
-    stream = io.BytesIO()
-    pdf.save(stream)
+    data = _pdf_snapshot_bytes(pdf) if _pdf_bytes is None else _pdf_bytes
     result = {}
-    with pdfium.PdfDocument(stream.getvalue()) as document:
+    with pdfium.PdfDocument(data) as document:
         for i, pid in wanted:
             if i >= len(document):
                 continue
@@ -657,13 +813,27 @@ def read_session(pdf: pikepdf.Pdf) -> dict:
         linked = _linked_page_ids(best["session"])
         signed = _signed_page_ids(best["session"])
         targets = linked | signed
+        has_visual_evidence = bool(signed) and EVIDENCE_SIGNED_VISUAL_KEY in envelope
+        has_live_targets = any(
+            isinstance(page, dict) and page.get("id") in targets
+            for page in best["session"].get("pages", [])
+        )
+        pdf_bytes: bytes | None = None
+        if has_live_targets:
+            try:
+                pdf_bytes = _pdf_snapshot_bytes(pdf)
+            except Exception:
+                pdf_bytes = None
         expected = envelope.get("evidence_text_v1", {})
         # An older envelope measured linked pages only. Its signed pages are
         # checked where a hash exists and otherwise by the edit map below, so
         # an unchanged existing binder does not reopen with stale sign-offs.
         text_targets = linked | (signed if envelope.get(EVIDENCE_SIGNED_KEY) is True else
                                  {pid for pid in signed if isinstance(expected, dict) and pid in expected})
-        measured = _evidence_text_fingerprints(pdf, best["session"])
+        if pdf_bytes is not None:
+            measured = _evidence_text_fingerprints(pdf, best["session"], _pdf_bytes=pdf_bytes)
+        else:
+            measured = {}
         # Missing envelope evidence on a claimed linked page fails closed for
         # that jump, while the intact editable session and its review record
         # remain available. Old binders without linked pages have no targets.
@@ -674,6 +844,24 @@ def read_session(pdf: pikepdf.Pdf) -> dict:
                 pid for pid in text_targets if not isinstance(expected.get(pid), str)
                 or expected[pid] != measured.get(pid)
             }
+        # Signed pages also carry bounded content-only visual digests so
+        # external raster or artwork changes without a LedgerPDF edit record
+        # cannot retain sign-off silently. Prior envelopes written before
+        # visual evidence shipped lack this key, continue using their text and
+        # edit-history proofs, and migrate automatically on the next save.
+        if has_visual_evidence:
+            expected_visual = envelope.get(EVIDENCE_SIGNED_VISUAL_KEY)
+            if not isinstance(expected_visual, dict) or pdf_bytes is None:
+                changed |= signed
+            else:
+                measured_visual = _evidence_visual_fingerprints(
+                    pdf, best["session"], _pdf_bytes=pdf_bytes
+                )
+                for pid in signed:
+                    want = expected_visual.get(pid)
+                    got = measured_visual.get(pid)
+                    if not _is_sha256_hex(want) or not _is_sha256_hex(got) or want != got:
+                        changed.add(pid)
         # Native-text hashes cannot see changed image pixels. The cumulative
         # edit map also keeps earlier page edits when a later edit replaces the
         # immediate-parent provenance record. Source fingerprints in each tape
