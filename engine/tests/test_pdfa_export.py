@@ -21,7 +21,7 @@ from workpaper_engine.pdfa_export import (
 )
 
 ROOT = Path(__file__).resolve().parents[2]
-LIBERATION_TTF = ROOT / "app" / "src" / "renderer" / "public" / "pdfjs" / "standard_fonts" / "LiberationSans-Regular.ttf"
+LIBERATION_TTF = ROOT / "tools" / "document-intelligence" / "assets" / "fonts" / "LiberationSans-Regular.ttf"
 
 
 def _make_embedded_pdf(path: Path) -> None:

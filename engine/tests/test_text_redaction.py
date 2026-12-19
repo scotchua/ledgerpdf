@@ -25,7 +25,7 @@ from workpaper_engine.text_redaction import (
 )
 
 ROOT = Path(__file__).resolve().parents[2]
-LIBERATION_TTF = ROOT / "app" / "src" / "renderer" / "public" / "pdfjs" / "standard_fonts" / "LiberationSans-Regular.ttf"
+LIBERATION_TTF = ROOT / "tools" / "document-intelligence" / "assets" / "fonts" / "LiberationSans-Regular.ttf"
 
 
 def _make_sensitive_pdf(path: Path) -> None:
