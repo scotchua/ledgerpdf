@@ -35,7 +35,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pikepdf
-from pikepdf import Array, Name, OutlineItem
+from pikepdf import Array, Dictionary, Name, OutlineItem
 
 from . import appearance, documents, graphic_stamps, images, native_links, outline_dest, session_store, sheets, shapes, status
 from .bookmark_index import append_bookmark_index, plan_index
@@ -167,6 +167,208 @@ def _flatten_op(page: pikepdf.Page, annot: pikepdf.Object) -> bytes:
     return f"q {m} cm {name} Do Q".encode("ascii")
 
 
+_NO_OBJECT = (0, 0)
+
+
+def _has_indirect(value) -> bool:
+    """Whether a direct container holds an indirect reference anywhere inside."""
+    if not isinstance(value, pikepdf.Object):
+        return False
+    if value.objgen != _NO_OBJECT:
+        return True
+    if isinstance(value, Dictionary):
+        return any(_has_indirect(value[key]) for key in value.keys())
+    if isinstance(value, Array):
+        return any(_has_indirect(item) for item in value)
+    return False
+
+
+def _detach(value):
+    """A value safe to store in a new dictionary without sharing direct state.
+
+    Indirect objects (streams, other annotations, pages) stay references. A
+    direct dictionary or array is rebuilt so a later in-place edit of one
+    occurrence cannot reach the other. A container with no references inside is
+    copied through its exact serialization, which keeps every number as written.
+    """
+    if not isinstance(value, pikepdf.Object) or value.objgen != _NO_OBJECT:
+        return value
+    if isinstance(value, (Dictionary, Array)):
+        if not _has_indirect(value):
+            return pikepdf.Object.parse(value.unparse())
+        if isinstance(value, Dictionary):
+            copy = Dictionary()
+            for key in value.keys():
+                copy[key] = _detach(value[key])
+            return copy
+        return Array([_detach(item) for item in value])
+    return value
+
+
+def _clone_annotation(out: pikepdf.Pdf, annot: pikepdf.Object) -> pikepdf.Object:
+    """An independent indirect copy of one annotation dictionary.
+
+    Content, author, rectangle and appearance are carried over unchanged. The
+    appearance streams themselves are shared read-only resources; only the
+    dictionaries that name them are separate.
+    """
+    clone = Dictionary()
+    for key in annot.keys():
+        value = annot[key]
+        if (key == "/AP" and isinstance(value, Dictionary)
+                and value.objgen != _NO_OBJECT):
+            appearance_copy = Dictionary()
+            for state in value.keys():
+                appearance_copy[state] = _detach(value[state])
+            value = appearance_copy
+        clone[key] = _detach(value)
+    return out.make_indirect(clone)
+
+
+def _is_separable(annot) -> bool:
+    """Annotations this step may duplicate. Widgets belong to the form-field
+    tree, which assembly (add_pages_from) already copies and renames; they are
+    never cloned here."""
+    return isinstance(annot, Dictionary) and annot.get(Name.Subtype) != Name.Widget
+
+
+def _separate_repeated_annotations(out: pikepdf.Pdf, entries: list[dict]) -> None:
+    """Give every reused source page its own annotations in the output.
+
+    Copying one source page into the binder twice yields two page objects that
+    still share the same indirect annotation objects (and often the same /Annots
+    array). One edit, or one later /P repair, would then change both pages.
+
+    The first output page that lists an annotation keeps it. Each later page
+    gets an independent indirect copy in a fresh /Annots array, in the same
+    order. Related references are then re-pointed per occurrence:
+
+    * /Popup, a Popup's /Parent and /IRT resolve to the copy on the same page.
+      Equal bodies are irrelevant; identity is the object number only.
+    * A reference to an annotation on another output page goes to the matching
+      occurrence there (the n-th copy of this source page links to the n-th
+      copy of the target page, clamped to the last), as native links do.
+    * A reference whose target is not on any output page is left as written.
+    * A Popup that is not listed in /Annots is copied on demand.
+
+    Occurrences are identified by the binder's own source key and page index,
+    never by file name or content, so same-named PDFs stay separate. Widgets,
+    pages without annotations, and inputs are not touched.
+    """
+    ordinals: list[int] = []
+    seen: dict[tuple, int] = {}
+    for entry in entries:
+        key = (entry["source"], entry["index"])
+        ordinals.append(seen.get(key, 0))
+        seen[key] = ordinals[-1] + 1
+    pages = [out.pages[position].obj for position in range(len(entries))]
+
+    owners: dict[tuple, list[int]] = {}
+    for position, page_obj in enumerate(pages):
+        annots = page_obj.get(Name.Annots)
+        if not isinstance(annots, Array):
+            continue
+        for annot in annots:
+            if _is_separable(annot) and annot.objgen != _NO_OBJECT:
+                listed = owners.setdefault(annot.objgen, [])
+                if not listed or listed[-1] != position:
+                    listed.append(position)
+
+    claimed: set[tuple] = set()
+    claimed_arrays: set[tuple] = set()
+    clones: set[tuple] = set()
+    local: dict[int, dict[tuple, pikepdf.Object]] = {}
+    plans: dict[int, list] = {}
+    for position, page_obj in enumerate(pages):
+        annots = page_obj.get(Name.Annots)
+        if not isinstance(annots, Array):
+            continue
+        later = ordinals[position] > 0
+        array_id = annots.objgen
+        rebuild = (array_id != _NO_OBJECT and array_id in claimed_arrays) or (
+            later and array_id == _NO_OBJECT)
+        mine: dict[tuple, pikepdf.Object] = {}
+        members: list = []
+        kept: set[tuple] = set()
+        cloned = False
+        for annot in annots:
+            if not _is_separable(annot):
+                members.append(annot)
+                continue
+            ident = annot.objgen
+            if ident != _NO_OBJECT and ident in mine:
+                members.append(mine[ident])
+            elif (ident != _NO_OBJECT and ident in claimed) or (
+                    ident == _NO_OBJECT and later):
+                clone = _clone_annotation(out, annot)
+                clones.add(clone.objgen)
+                if ident != _NO_OBJECT:
+                    mine[ident] = clone
+                members.append(clone)
+                cloned = True
+            else:
+                members.append(annot)
+                if ident != _NO_OBJECT:
+                    mine[ident] = annot
+                    kept.add(ident)
+        claimed |= kept
+        if array_id != _NO_OBJECT:
+            claimed_arrays.add(array_id)
+        local[position] = mine
+        if rebuild or cloned:
+            page_obj[Name.Annots] = out.make_indirect(Array(members))
+            plans[position] = members
+
+    def target_for(position: int, ref):
+        ident = ref.objgen
+        if ident == _NO_OBJECT:
+            return None
+        own = local.get(position, {}).get(ident)
+        if own is not None:
+            return own
+        positions = owners.get(ident)
+        if not positions:
+            return None
+        return local.get(positions[min(ordinals[position], len(positions) - 1)],
+                         {}).get(ident)
+
+    for position, members in plans.items():
+        page_obj = pages[position]
+        done: set[tuple] = set()
+        for annot in members:
+            if not _is_separable(annot):
+                continue
+            if annot.objgen != _NO_OBJECT:
+                if annot.objgen in done:
+                    continue
+                done.add(annot.objgen)
+            is_clone = annot.objgen in clones
+            keys = ["/Popup", "/IRT"]
+            if annot.get(Name.Subtype) == Name("/Popup"):
+                keys.append("/Parent")
+            for key in keys:
+                ref = annot.get(key)
+                if not isinstance(ref, Dictionary) or ref.objgen == _NO_OBJECT:
+                    continue
+                new = target_for(position, ref)
+                if (new is None and is_clone and key == "/Popup"
+                        and ref.objgen not in owners
+                        and ref.get(Name.Subtype) == Name("/Popup")):
+                    # A Popup that /Annots never listed: the copy of its note
+                    # needs its own, tied back to that copy only.
+                    new = _clone_annotation(out, ref)
+                    clones.add(new.objgen)
+                    local[position][ref.objgen] = new
+                    if Name("/P") in new:
+                        new[Name("/P")] = page_obj
+                    if isinstance(new.get("/Parent"), Dictionary):
+                        new[Name("/Parent")] = annot
+                if new is not None and new.objgen != ref.objgen:
+                    annot[key] = new
+            if is_clone and Name("/P") in annot:
+                annot[Name("/P")] = page_obj
+
+
 def _outline_dest(out: pikepdf.Pdf, node: dict, idx: int, warnings: list[str]) -> Array:
     """The bookmark's native view on its output page; /Fit when it has none.
 
@@ -293,6 +495,11 @@ def export_binder(spec: dict) -> dict:
                     page_obj = out.pages[i].obj
                     current = int(page_obj.get(Name.Rotate, 0))
                     page_obj.Rotate = (current + delta) % 360
+
+            # A page used more than once arrives with the same annotation
+            # objects on every copy. Separate them before anything below
+            # repairs /P, retargets links or appends marks to a page's /Annots.
+            _separate_repeated_annotations(out, spec["pages"])
 
             # Page labels live in the document catalog, not on the copied page
             # objects. Source trees cannot survive assembly/reorder as-is.

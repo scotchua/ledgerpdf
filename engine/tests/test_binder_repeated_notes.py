@@ -1,0 +1,503 @@
+"""A source page used more than once keeps independent notes in the binder.
+
+Every test saves with ``export_binder``, reopens the file with pikepdf and
+checks actual object numbers, never an in-memory view. Source page order is
+2,1,2 unless stated: the first and last physical pages are the same source page.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pikepdf
+import pytest
+from pikepdf import Array, Dictionary, Name, Stream, String
+
+from workpaper_engine import binder
+
+SAME = "Same body"
+TYPED = "Typed after export"
+NULL = (0, 0)
+
+# Source layout. Page index 0 ("A") and 1 ("B"); index 2 has no annotations.
+#   A: [a1, a1 popup, a1 reply, ax (reply to B's first note)]
+#   B: [b1, b1 popup, b2 (reply to b1), b3 (reply to b2), bx (reply to a1)]
+# b1, b2 and b3 have byte-identical bodies; only object identity and /IRT differ.
+A_PAGE, B_PAGE, PLAIN_PAGE = 0, 1, 2
+B_FIRST, B_POPUP, B_REPLY, B_REPLY_2, B_CROSS = range(5)
+A_FIRST, A_POPUP, A_REPLY, A_CROSS = range(4)
+
+
+@pytest.fixture(params=[False, True], ids=["editable", "flat"])
+def flatten(request) -> bool:
+    return request.param
+
+
+# ------------------------------------------------------------------ sources
+
+
+def _appearance(pdf, color: str) -> Stream:
+    stream = Stream(pdf, f"{color} rg 0 0 20 20 re f".encode("ascii"))
+    stream[Name("/Type")] = Name.XObject
+    stream[Name("/Subtype")] = Name("/Form")
+    stream[Name("/BBox")] = Array([0, 0, 20, 20])
+    return stream
+
+
+def _note(pdf, page, contents: str, rect: list, *, nm: str | None = None,
+          author: str = "Reviewer", color: str = "1 1 0"):
+    note = Dictionary(Type=Name.Annot, Subtype=Name("/Text"), Rect=Array(rect),
+                      Contents=String(contents), T=String(author), F=4,
+                      C=Array([1, 1, 0]), M=String("D:20260102030405Z"), P=page.obj)
+    note[Name("/Name")] = Name("/Comment")
+    note[Name("/AP")] = Dictionary(N=_appearance(pdf, color))
+    if nm is not None:
+        note[Name("/NM")] = String(nm)
+    return pdf.make_indirect(note)
+
+
+def _popup(pdf, page, note, rect: list):
+    popup = pdf.make_indirect(Dictionary(
+        Type=Name.Annot, Subtype=Name("/Popup"), Rect=Array(rect),
+        Parent=note, Open=False, P=page.obj))
+    note[Name("/Popup")] = popup
+    return popup
+
+
+def _reply(pdf, page, parent, contents: str, rect: list, *, nm: str | None = None,
+           author: str = "Reviewer"):
+    reply = _note(pdf, page, contents, rect, nm=nm, author=author)
+    reply[Name("/IRT")] = parent
+    reply[Name("/RT")] = Name("/R")
+    return reply
+
+
+def _set_annots(pdf, page, items: list, *, indirect: bool) -> None:
+    array = Array(items)
+    page.obj[Name.Annots] = pdf.make_indirect(array) if indirect else array
+
+
+def _make_source(path: Path, *, indirect_array: bool = True,
+                 unlisted_popup: bool = False) -> None:
+    with pikepdf.new() as pdf:
+        a = pdf.add_blank_page(page_size=(612, 792))
+        b = pdf.add_blank_page(page_size=(612, 792))
+        pdf.add_blank_page(page_size=(612, 792))
+
+        a1 = _note(pdf, a, "Alpha", [50, 700, 70, 720], nm="a1", author="Ann")
+        a1_popup = _popup(pdf, a, a1, [300, 600, 500, 720])
+        a1_reply = _reply(pdf, a, a1, "Alpha reply", [50, 660, 70, 680], nm="a1-reply",
+                          author="Bo")
+
+        rect = [50, 500, 70, 520]
+        b1 = _note(pdf, b, SAME, rect, author="Same author")
+        b1_popup = _popup(pdf, b, b1, [300, 400, 500, 520])
+        b2 = _reply(pdf, b, b1, SAME, rect, author="Same author")
+        b3 = _reply(pdf, b, b2, SAME, rect, author="Same author")
+        bx = _reply(pdf, b, a1, "Cross to A", [50, 460, 70, 480], nm="bx", author="Cy")
+        ax = _reply(pdf, a, b1, "Cross to B", [50, 620, 70, 640], nm="ax", author="Di")
+
+        _set_annots(pdf, a, [a1, a1_popup, a1_reply, ax], indirect=indirect_array)
+        listed = [b1, b2, b3, bx] if unlisted_popup else [b1, b1_popup, b2, b3, bx]
+        _set_annots(pdf, b, listed, indirect=indirect_array)
+        pdf.save(path)
+
+
+def _make_simple_source(path: Path, label: str) -> None:
+    """One page: a note with a popup and a reply, same shape in every file."""
+    with pikepdf.new() as pdf:
+        page = pdf.add_blank_page(page_size=(612, 792))
+        note = _note(pdf, page, f"From {label}", [50, 700, 70, 720], author=label)
+        popup = _popup(pdf, page, note, [300, 600, 500, 720])
+        reply = _reply(pdf, page, note, f"Reply from {label}", [50, 660, 70, 680],
+                       author=label)
+        _set_annots(pdf, page, [note, popup, reply], indirect=True)
+        pdf.save(path)
+
+
+def _make_link_source(path: Path) -> None:
+    with pikepdf.new() as pdf:
+        target = pdf.add_blank_page(page_size=(612, 792))
+        page = pdf.add_blank_page(page_size=(612, 792))
+        uri = pdf.make_indirect(Dictionary(
+            Type=Name.Annot, Subtype=Name.Link, Rect=Array([72, 400, 200, 420]),
+            Border=Array([0, 0, 0]), P=page.obj,
+            A=Dictionary(S=Name("/URI"), URI=String("https://example.invalid/review"))))
+        local = pdf.make_indirect(Dictionary(
+            Type=Name.Annot, Subtype=Name.Link, Rect=Array([72, 300, 200, 320]),
+            Border=Array([0, 0, 0]), P=page.obj, Dest=Array([target.obj, Name.Fit])))
+        note = _note(pdf, page, "Beside the links", [50, 700, 70, 720])
+        popup = _popup(pdf, page, note, [300, 600, 500, 720])
+        _set_annots(pdf, page, [uri, local, note, popup], indirect=True)
+        pdf.save(path)
+
+
+def _make_form_source(path: Path) -> None:
+    with pikepdf.new() as pdf:
+        page = pdf.add_blank_page(page_size=(612, 792))
+        field = pdf.make_indirect(Dictionary(
+            Type=Name.Annot, Subtype=Name.Widget, FT=Name("/Tx"), T=String("client_name"),
+            V=String("Client Value"), Rect=Array([72, 600, 300, 620]), F=4, P=page.obj,
+            DA=String("/Helv 10 Tf 0 g")))
+        note = _note(pdf, page, "Beside the field", [50, 700, 70, 720])
+        popup = _popup(pdf, page, note, [300, 640, 500, 720])
+        _set_annots(pdf, page, [field, note, popup], indirect=True)
+        pdf.Root[Name("/AcroForm")] = Dictionary(
+            Fields=Array([field]), DA=String("/Helv 10 Tf 0 g"),
+            DR=Dictionary(Font=Dictionary(Helv=Dictionary(
+                Type=Name("/Font"), Subtype=Name("/Type1"), BaseFont=Name("/Helvetica")))))
+        pdf.save(path)
+
+
+# ------------------------------------------------------------------ helpers
+
+
+def _export(tmp_path: Path, sources: dict, order: list, *, flatten: bool,
+            rotate: dict | None = None, marks: list | None = None,
+            name: str = "out.pdf") -> Path:
+    pages = []
+    for number, (key, index) in enumerate(order):
+        entry = {"id": f"p{number}", "source": key, "index": index}
+        if rotate and number in rotate:
+            entry["rotate"] = rotate[number]
+        pages.append(entry)
+    spec = {"sources": {key: str(path) for key, path in sources.items()},
+            "pages": pages, "flatten": flatten, "output": str(tmp_path / name)}
+    if marks:
+        spec["annotations"] = marks
+    if not flatten:
+        spec["session"] = {"formatVersion": 7, "pages": []}
+    binder.export_binder(spec)
+    return tmp_path / name
+
+
+def _annots(pdf, number: int) -> list:
+    page_obj = pdf.pages[number].obj
+    return list(page_obj.Annots) if Name.Annots in page_obj else []
+
+
+def _ids(pdf, number: int) -> list:
+    return [annot.objgen for annot in _annots(pdf, number)]
+
+
+def _describe(annot) -> tuple:
+    appearance = annot.get("/AP")
+    return (str(annot.Subtype), str(annot.get("/Contents", "")), str(annot.get("/T", "")),
+            str(annot.get("/NM", "")), tuple(float(v) for v in annot.Rect),
+            bytes(appearance.N.read_bytes()) if appearance is not None else None)
+
+
+def _source_description(path: Path, index: int) -> list:
+    with pikepdf.open(path) as pdf:
+        return [_describe(annot) for annot in _annots(pdf, index)]
+
+
+def _page_id(pdf, number: int) -> tuple:
+    return pdf.pages[number].obj.objgen
+
+
+def _assert_own_page(pdf, number: int) -> None:
+    for annot in _annots(pdf, number):
+        assert annot["/P"].objgen == _page_id(pdf, number), (number, annot.objgen)
+
+
+def _assert_b_page(pdf, number: int) -> list:
+    """A page-B occurrence: popup, equal-body reply chain and /P all local."""
+    annots = _annots(pdf, number)
+    note, popup = annots[B_FIRST], annots[B_POPUP]
+    reply, reply_2 = annots[B_REPLY], annots[B_REPLY_2]
+    assert note["/Popup"].objgen == popup.objgen
+    assert popup["/Parent"].objgen == note.objgen
+    assert reply["/IRT"].objgen == note.objgen
+    assert reply_2["/IRT"].objgen == reply.objgen
+    assert str(reply["/RT"]) == "/R" and str(reply_2["/RT"]) == "/R"
+    _assert_own_page(pdf, number)
+    return annots
+
+
+def _assert_a_page(pdf, number: int) -> list:
+    annots = _annots(pdf, number)
+    note, popup, reply = annots[A_FIRST], annots[A_POPUP], annots[A_REPLY]
+    assert note["/Popup"].objgen == popup.objgen
+    assert popup["/Parent"].objgen == note.objgen
+    assert reply["/IRT"].objgen == note.objgen
+    _assert_own_page(pdf, number)
+    return annots
+
+
+# ------------------------------------------------------------------ positive
+
+
+@pytest.mark.parametrize("indirect_array", [True, False], ids=["indirect-array", "direct-array"])
+def test_every_occurrence_owns_its_annotations(tmp_path, flatten, indirect_array):
+    source = tmp_path / "in.pdf"
+    _make_source(source, indirect_array=indirect_array)
+    before = source.read_bytes()
+    expected_a = _source_description(source, A_PAGE)
+    expected_b = _source_description(source, B_PAGE)
+
+    out = _export(tmp_path, {"A": source}, [("A", B_PAGE), ("A", A_PAGE), ("A", B_PAGE)],
+                  flatten=flatten)
+
+    with pikepdf.open(out) as pdf:
+        assert len(pdf.pages) == 3
+        first, middle, last = (_ids(pdf, n) for n in range(3))
+        assert len(first) == len(last) == 5 and len(middle) == 4
+        for ids in (first, middle, last):
+            assert len(set(ids)) == len(ids)
+        assert set(first).isdisjoint(last)
+        assert set(first).isdisjoint(middle)
+        assert set(middle).isdisjoint(last)
+        arrays = [pdf.pages[n].obj.Annots.objgen for n in (0, 2)]
+        assert arrays[0] != arrays[1] or arrays[0] == NULL
+
+        # Content, author, rectangle, appearance and order survive per page.
+        assert [_describe(a) for a in _annots(pdf, 0)] == expected_b
+        assert [_describe(a) for a in _annots(pdf, 2)] == expected_b
+        assert [_describe(a) for a in _annots(pdf, 1)] == expected_a
+
+        _assert_b_page(pdf, 0)
+        _assert_b_page(pdf, 2)
+        _assert_a_page(pdf, 1)
+        assert pdf.check_pdf_syntax() == []
+    assert source.read_bytes() == before
+
+
+@pytest.mark.parametrize("edit_position", [0, 2])
+def test_typing_in_one_repeated_note_leaves_the_other_unchanged(tmp_path, flatten, edit_position):
+    source = tmp_path / "in.pdf"
+    _make_source(source)
+    out = _export(tmp_path, {"A": source}, [("A", B_PAGE), ("A", A_PAGE), ("A", B_PAGE)],
+                  flatten=flatten)
+    other = 2 if edit_position == 0 else 0
+
+    edited = tmp_path / "edited.pdf"
+    with pikepdf.open(out) as pdf:
+        note = _annots(pdf, edit_position)[B_FIRST]
+        note[Name("/Contents")] = String(TYPED)
+        note["/Popup"][Name("/Open")] = True
+        pdf.save(edited)
+
+    with pikepdf.open(edited) as pdf:
+        changed, untouched = _annots(pdf, edit_position), _annots(pdf, other)
+        assert str(changed[B_FIRST].Contents) == TYPED
+        assert str(untouched[B_FIRST].Contents) == SAME
+        assert bool(changed[B_POPUP]["/Open"]) is True
+        assert bool(untouched[B_POPUP]["/Open"]) is False
+        # Replies still belong to the note on their own page.
+        _assert_b_page(pdf, edit_position)
+        _assert_b_page(pdf, other)
+        assert str(_annots(pdf, 1)[A_FIRST].Contents) == "Alpha"
+
+
+def test_cross_page_replies_follow_the_matching_occurrence(tmp_path, flatten):
+    """A is used twice and B twice, interleaved. The n-th copy of a page links to
+    the n-th copy of its target page, and no cross-page reply is dropped."""
+    source = tmp_path / "in.pdf"
+    _make_source(source)
+    order = [("A", A_PAGE), ("A", B_PAGE), ("A", A_PAGE), ("A", B_PAGE)]
+    out = _export(tmp_path, {"A": source}, order, flatten=flatten)
+
+    with pikepdf.open(out) as pdf:
+        a_pages, b_pages = (0, 2), (1, 3)
+        for number in a_pages:
+            _assert_a_page(pdf, number)
+        for number in b_pages:
+            _assert_b_page(pdf, number)
+        assert len({oid for n in range(4) for oid in _ids(pdf, n)}) == 4 + 5 + 4 + 5
+        for n, (a_number, b_number) in enumerate(zip(a_pages, b_pages)):
+            a_cross = _annots(pdf, a_number)[A_CROSS]
+            b_cross = _annots(pdf, b_number)[B_CROSS]
+            assert str(a_cross.Contents) == "Cross to B"
+            assert str(b_cross.Contents) == "Cross to A"
+            assert a_cross["/IRT"].objgen == _annots(pdf, b_number)[B_FIRST].objgen
+            assert b_cross["/IRT"].objgen == _annots(pdf, a_number)[A_FIRST].objgen
+
+
+def test_cross_page_reply_to_a_page_used_once_is_kept_for_every_copy(tmp_path, flatten):
+    source = tmp_path / "in.pdf"
+    _make_source(source)
+    out = _export(tmp_path, {"A": source}, [("A", B_PAGE), ("A", A_PAGE), ("A", B_PAGE)],
+                  flatten=flatten)
+    with pikepdf.open(out) as pdf:
+        only_note = _annots(pdf, 1)[A_FIRST]
+        for number in (0, 2):
+            cross = _annots(pdf, number)[B_CROSS]
+            assert str(cross.Contents) == "Cross to A"
+            assert cross["/IRT"].objgen == only_note.objgen
+        # The single copy of A links to the first copy of B.
+        assert _annots(pdf, 1)[A_CROSS]["/IRT"].objgen == _annots(pdf, 0)[B_FIRST].objgen
+
+
+def test_reply_to_a_page_outside_the_binder_is_not_discarded(tmp_path, flatten):
+    source = tmp_path / "in.pdf"
+    _make_source(source)
+    out = _export(tmp_path, {"A": source}, [("A", B_PAGE), ("A", B_PAGE)], flatten=flatten)
+    with pikepdf.open(out) as pdf:
+        for number in (0, 1):
+            _assert_b_page(pdf, number)
+            cross = _annots(pdf, number)[B_CROSS]
+            assert str(cross.Contents) == "Cross to A"
+            assert isinstance(cross["/IRT"], Dictionary)
+        assert set(_ids(pdf, 0)).isdisjoint(_ids(pdf, 1))
+
+
+def test_popup_missing_from_annots_is_copied_for_the_repeated_note(tmp_path, flatten):
+    source = tmp_path / "in.pdf"
+    _make_source(source, unlisted_popup=True)
+    out = _export(tmp_path, {"A": source}, [("A", B_PAGE), ("A", A_PAGE), ("A", B_PAGE)],
+                  flatten=flatten)
+    with pikepdf.open(out) as pdf:
+        first, last = _annots(pdf, 0), _annots(pdf, 2)
+        assert len(first) == len(last) == 4
+        popup_first, popup_last = first[B_FIRST]["/Popup"], last[B_FIRST]["/Popup"]
+        assert popup_first.objgen != popup_last.objgen
+        assert popup_first["/Parent"].objgen == first[B_FIRST].objgen
+        assert popup_last["/Parent"].objgen == last[B_FIRST].objgen
+        assert popup_last["/P"].objgen == _page_id(pdf, 2)
+        assert last[1]["/IRT"].objgen == last[0].objgen
+
+
+def test_same_name_pdfs_stay_separate(tmp_path, flatten):
+    (tmp_path / "one").mkdir()
+    (tmp_path / "two").mkdir()
+    one, two = tmp_path / "one" / "notes.pdf", tmp_path / "two" / "notes.pdf"
+    _make_simple_source(one, "one")
+    _make_simple_source(two, "two")
+    out = _export(tmp_path, {"A": one, "B": two},
+                  [("A", 0), ("B", 0), ("A", 0), ("B", 0)], flatten=flatten)
+    with pikepdf.open(out) as pdf:
+        every = [oid for n in range(4) for oid in _ids(pdf, n)]
+        assert len(every) == len(set(every)) == 12
+        for number, label in enumerate(["one", "two", "one", "two"]):
+            note, popup, reply = _annots(pdf, number)
+            assert str(note.Contents) == f"From {label}"
+            assert str(reply.Contents) == f"Reply from {label}"
+            assert note["/Popup"].objgen == popup.objgen
+            assert popup["/Parent"].objgen == note.objgen
+            assert reply["/IRT"].objgen == note.objgen
+            _assert_own_page(pdf, number)
+
+
+def test_rotated_copy_keeps_its_own_notes_and_geometry(tmp_path, flatten):
+    source = tmp_path / "in.pdf"
+    _make_source(source)
+    expected_b = _source_description(source, B_PAGE)
+    out = _export(tmp_path, {"A": source}, [("A", B_PAGE), ("A", A_PAGE), ("A", B_PAGE)],
+                  flatten=flatten, rotate={2: 90})
+    with pikepdf.open(out) as pdf:
+        assert int(pdf.pages[0].obj.get("/Rotate", 0)) == 0
+        assert int(pdf.pages[2].obj.get("/Rotate", 0)) == 90
+        for number in (0, 2):
+            assert [_describe(a) for a in _annots(pdf, number)] == expected_b
+            _assert_b_page(pdf, number)
+        assert set(_ids(pdf, 0)).isdisjoint(_ids(pdf, 2))
+
+
+def test_added_marks_land_only_on_their_own_repeated_page(tmp_path, flatten):
+    source = tmp_path / "in.pdf"
+    _make_source(source)
+    marks = [{"kind": "tick", "page": "p2", "nx": 0.5, "ny": 0.5}]
+    out = _export(tmp_path, {"A": source}, [("A", B_PAGE), ("A", A_PAGE), ("A", B_PAGE)],
+                  flatten=flatten, marks=marks)
+    with pikepdf.open(out) as pdf:
+        def ours(number):
+            return [a for a in _annots(pdf, number) if "/WPT_Data" in a]
+        assert ours(0) == [] and ours(1) == []
+        assert len(ours(2)) == (0 if flatten else 1)
+        assert len(_annots(pdf, 0)) == 5
+        assert len(_annots(pdf, 2)) == 5 + (0 if flatten else 1)
+        assert set(_ids(pdf, 0)).isdisjoint(_ids(pdf, 2))
+
+
+def test_links_on_a_repeated_page_are_separate_and_still_resolve(tmp_path, flatten):
+    source = tmp_path / "in.pdf"
+    _make_link_source(source)
+    out = _export(tmp_path, {"A": source}, [("A", 1), ("A", 0), ("A", 1)], flatten=flatten)
+    with pikepdf.open(out) as pdf:
+        assert set(_ids(pdf, 0)).isdisjoint(_ids(pdf, 2))
+        for number in (0, 2):
+            uri, local, note, popup = _annots(pdf, number)
+            assert str(uri.A.URI) == "https://example.invalid/review"
+            assert local["/Dest"][0].objgen == _page_id(pdf, 1)
+            assert str(local["/Dest"][1]) == "/Fit"
+            assert note["/Popup"].objgen == popup.objgen
+            assert popup["/Parent"].objgen == note.objgen
+            _assert_own_page(pdf, number)
+
+
+def test_form_fields_and_notes_on_a_repeated_page(tmp_path, flatten):
+    source = tmp_path / "in.pdf"
+    _make_form_source(source)
+    out = _export(tmp_path, {"A": source}, [("A", 0), ("A", 0)], flatten=flatten)
+    with pikepdf.open(out) as pdf:
+        assert pdf.check_pdf_syntax() == []
+        notes = []
+        for number in (0, 1):
+            widgets = [a for a in _annots(pdf, number) if a.get("/Subtype") == Name.Widget]
+            assert len(widgets) == 1
+            field = widgets[0] if "/T" in widgets[0] else widgets[0]["/Parent"]
+            assert str(field["/V"]) == "Client Value"
+            text = [a for a in _annots(pdf, number) if a.get("/Subtype") == Name("/Text")]
+            assert len(text) == 1 and str(text[0].Contents) == "Beside the field"
+            assert text[0]["/Popup"]["/Parent"].objgen == text[0].objgen
+            notes.append(text[0].objgen)
+        assert notes[0] != notes[1]
+        assert pdf.Root.AcroForm.Fields is not None
+
+
+# ------------------------------------------------------------------ negative
+
+
+def test_pages_used_once_or_without_annotations_are_left_alone(tmp_path, flatten):
+    source = tmp_path / "in.pdf"
+    _make_source(source)
+    expected_a = _source_description(source, A_PAGE)
+    expected_b = _source_description(source, B_PAGE)
+    out = _export(tmp_path, {"A": source},
+                  [("A", PLAIN_PAGE), ("A", A_PAGE), ("A", B_PAGE), ("A", PLAIN_PAGE)],
+                  flatten=flatten)
+    with pikepdf.open(out) as pdf:
+        assert Name.Annots not in pdf.pages[0].obj
+        assert Name.Annots not in pdf.pages[3].obj
+        assert [_describe(a) for a in _annots(pdf, 1)] == expected_a
+        assert [_describe(a) for a in _annots(pdf, 2)] == expected_b
+        assert len(set(_ids(pdf, 1)) | set(_ids(pdf, 2))) == 9
+        _assert_a_page(pdf, 1)
+        _assert_b_page(pdf, 2)
+        # The single copy of each page keeps its cross-page replies in place.
+        assert _annots(pdf, 1)[A_CROSS]["/IRT"].objgen == _annots(pdf, 2)[B_FIRST].objgen
+        assert _annots(pdf, 2)[B_CROSS]["/IRT"].objgen == _annots(pdf, 1)[A_FIRST].objgen
+
+
+def test_export_never_modifies_its_inputs(tmp_path, flatten):
+    source = tmp_path / "in.pdf"
+    _make_source(source)
+    before = source.read_bytes()
+    _export(tmp_path, {"A": source}, [("A", B_PAGE), ("A", A_PAGE), ("A", B_PAGE)],
+            flatten=flatten, name="first.pdf")
+    assert source.read_bytes() == before
+    # Re-running over the same source gives the same independent structure.
+    _export(tmp_path, {"A": source}, [("A", B_PAGE), ("A", A_PAGE), ("A", B_PAGE)],
+            flatten=flatten, name="second.pdf")
+    assert source.read_bytes() == before
+    with pikepdf.open(tmp_path / "first.pdf") as one, pikepdf.open(tmp_path / "second.pdf") as two:
+        for pdf in (one, two):
+            assert set(_ids(pdf, 0)).isdisjoint(_ids(pdf, 2))
+        assert ([_describe(a) for a in _annots(one, 2)]
+                == [_describe(a) for a in _annots(two, 2)])
+
+
+def test_one_page_of_a_pair_is_not_conflated_with_the_other_source(tmp_path, flatten):
+    """Two sources with the same page layout, same text and same bodies stay apart
+    even when both are repeated; identity is the object, not the content."""
+    one, two = tmp_path / "one.pdf", tmp_path / "two.pdf"
+    _make_source(one)
+    _make_source(two)
+    order = [("A", B_PAGE), ("B", B_PAGE), ("A", B_PAGE), ("B", B_PAGE)]
+    out = _export(tmp_path, {"A": one, "B": two}, order, flatten=flatten)
+    with pikepdf.open(out) as pdf:
+        every = [oid for n in range(4) for oid in _ids(pdf, n)]
+        assert len(every) == len(set(every)) == 20
+        for number in range(4):
+            _assert_b_page(pdf, number)
