@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import os
 import math
+import re
 from contextlib import ExitStack
 from pathlib import Path
 from uuid import uuid4
@@ -46,6 +47,41 @@ from .probe import fingerprint_file, sanitize_text
 
 def _page_geom(page_obj: pikepdf.Object) -> PageGeom:
     return page_geom(page_obj)
+
+
+_DEFAULT_ACCESSIBLE_LANG = "en-US"
+_LANGUAGE_TAG = re.compile(r"[A-Za-z]{1,8}(?:-[A-Za-z0-9]{1,8}){0,12}")
+
+
+def _declared_language(pdf: pikepdf.Pdf) -> str | None:
+    """The natural language a source catalog declares in /Lang, or None if absent or unusable."""
+    try:
+        value = pdf.Root.get("/Lang")
+        if not isinstance(value, pikepdf.String):
+            return None
+        text = str(value).strip()
+    except (pikepdf.PdfError, ValueError, RuntimeError, UnicodeError):
+        return None
+    return text if _LANGUAGE_TAG.fullmatch(text) else None
+
+
+def _accessible_languages(
+    declared: dict[str, str | None], entries: list[dict], override: str | None
+) -> tuple[str, list[str | None] | None]:
+    """Resolve (document language, per-page languages) for an accessible export.
+
+    An explicit user language wins for the whole document and no per-page language is written.
+    Otherwise each output page keeps the language its source catalog declared, following
+    reordering and repeats; the document language is the first output page's. Pages whose
+    source declares nothing take the default only when some other page declares a language.
+    """
+    if override:
+        return override, None
+    page_langs = [declared.get(entry["source"]) for entry in entries]
+    if not any(page_langs):
+        return _DEFAULT_ACCESSIBLE_LANG, None
+    resolved = [lang or _DEFAULT_ACCESSIBLE_LANG for lang in page_langs]
+    return resolved[0], resolved
 
 
 def _fit_dest(out: pikepdf.Pdf, page_index: int) -> Array:
@@ -668,6 +704,28 @@ def export_binder(spec: dict) -> dict:
                 for key, path in spec["sources"].items()
             }
             out = stack.enter_context(pikepdf.new())
+            source_structure = None
+            # Read each source's declared language before pages are copied: the fresh output
+            # catalog carries none of it.
+            source_languages = (
+                {key: _declared_language(pdf) for key, pdf in sources.items()}
+                if spec.get("accessible") is True else {}
+            )
+            if spec.get("accessible") is True:
+                from .accessible_structure_copy import prepare_source_structure
+
+                source_structure = prepare_source_structure(sources, spec["pages"])
+                if source_structure is not None and (
+                    spec.get("annotations") or spec.get("links") or index_plan is not None
+                    or (spec.get("session") is not None and spec.get("flatten") is not True)
+                ):
+                    from .accessible_export import AccessibleExportRefusal
+
+                    raise AccessibleExportRefusal(
+                        "UNSUPPORTED_SOURCE_STRUCTURE",
+                        "Accessible export of already tagged pages does not yet support new binder "
+                        "marks, links, printable indexes or editable sessions. No output was written.",
+                    )
 
             # 1. Assemble pages in final order; record page_id -> final index.
             #    `rotate` is the user's DELTA on top of the source page's own
@@ -689,11 +747,14 @@ def export_binder(spec: dict) -> dict:
                 # same source imported twice).
                 out.add_pages_from(src, [entry["index"]])
                 final_index[entry["id"]] = i
+
+            # Repeated imports can inherit mutations made to their first
+            # imported occurrence. Apply rotation once all copies exist.
+            for page, entry in zip(out.pages, spec["pages"], strict=True):
                 delta = int(entry.get("rotate", 0)) % 360
                 if delta:
-                    page_obj = out.pages[i].obj
-                    current = int(page_obj.get(Name.Rotate, 0))
-                    page_obj.Rotate = (current + delta) % 360
+                    current = int(page.obj.get(Name.Rotate, 0))
+                    page.obj.Rotate = (current + delta) % 360
 
             # A page used more than once arrives with the same annotation
             # objects on every copy. Separate them before anything below
@@ -923,18 +984,36 @@ def export_binder(spec: dict) -> dict:
 
             accessible_info = None
             if spec.get("accessible") is True:
-                from .accessible_export import apply_accessible_tagging
+                from .accessible_export import AccessibleExportRefusal, apply_accessible_tagging
                 a_meta = spec.get("accessible_meta") if isinstance(spec.get("accessible_meta"), dict) else {}
+                if source_structure is not None:
+                    from .accessible_structure_copy import install_source_structure
+
+                    if any(a_meta.get(key) for key in ("headings", "tables", "reading_order")):
+                        raise AccessibleExportRefusal(
+                            "UNSUPPORTED_SOURCE_STRUCTURE",
+                            "The selected pages already have tags. Export with their existing structure "
+                            "without a new heading, table or reading-order map.",
+                        )
+                    install_source_structure(out, source_structure)
+                explicit_lang = str(a_meta.get("lang") or "").strip() or None
+                document_lang, page_langs = _accessible_languages(
+                    source_languages, spec["pages"], explicit_lang
+                )
                 accessible_info = apply_accessible_tagging(
                     out,
                     title=a_meta.get("title"),
-                    lang=str(a_meta.get("lang") or "en-US"),
+                    lang=document_lang,
                     headings=a_meta.get("headings"),
                     tables=a_meta.get("tables"),
                     reading_order=a_meta.get("reading_order"),
+                    page_langs=page_langs,
                 )
 
-            out.save(temp_output)
+            if accessible_info is not None:
+                out.save(temp_output, min_version="1.7")
+            else:
+                out.save(temp_output)
 
         # 6. Validate the temporary artifact before it can replace a prior good
         #    binder. Syntax warnings are treated as export failure for a record.

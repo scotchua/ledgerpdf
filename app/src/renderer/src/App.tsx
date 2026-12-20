@@ -35,7 +35,7 @@ import { binderFindHitKey, useBinderFind, type BinderFindHit } from './useBinder
 import { makeCommentsPlan, type BinderComment } from './useBinderComments'
 import { resolveHandoffItem } from './handoff'
 import { filingSections, recordReviewerFiling } from './review-filing'
-import { SendOutPreflight } from './components/SendOutPreflight'
+import { SendOutPreflight, accessibleExportMeta } from './components/SendOutPreflight'
 import { PrintPreflightWorkspace } from './components/PrintPreflightWorkspace'
 import { PdfAExportWorkspace } from './components/PdfAExportWorkspace'
 import { TextRedactionWorkspace } from './components/TextRedactionWorkspace'
@@ -424,7 +424,7 @@ export default function App(): React.JSX.Element {
   const [sendPreflightOpen, setSendPreflightOpen] = useState(false)
   const [accessibleExport, setAccessibleExport] = useState(false)
   const [accessibleTitle, setAccessibleTitle] = useState('')
-  const [accessibleLang, setAccessibleLang] = useState('en-US')
+  const [accessibleLang, setAccessibleLang] = useState('')
   const [printPreflight, setPrintPreflight] = useState<PrintPrepareResult | null>(null)
   const [printPreflightBusy, setPrintPreflightBusy] = useState(false)
   const [printPreflightResult, setPrintPreflightResult] = useState<PrintExecuteResult | null>(null)
@@ -2720,7 +2720,7 @@ export default function App(): React.JSX.Element {
     setConfirmedSend(null)
     setAccessibleExport(false)
     setAccessibleTitle('')
-    setAccessibleLang('en-US')
+    setAccessibleLang('')
     setSendPreflightOpen(true)
   }, [pages.length, clearIndexChoice])
 
@@ -5156,7 +5156,7 @@ export default function App(): React.JSX.Element {
             const choice = indexIncluded && activeIndexPreview
               ? { key: indexPlanKey, previewId: activeIndexPreview.preview_id } : undefined
             const aChoice = accessibleExport
-              ? { title: accessibleTitle.trim() || undefined, lang: accessibleLang.trim() || 'en-US' } : undefined
+              ? accessibleExportMeta(accessibleTitle, accessibleLang) : undefined
             setSendPreflightOpen(false)
             setConfirmedSend(null)
             setAccessibleExport(false)
@@ -5175,7 +5175,7 @@ export default function App(): React.JSX.Element {
             const choice = indexIncluded && activeIndexPreview
               ? { key: indexPlanKey, previewId: activeIndexPreview.preview_id } : undefined
             const aChoice = accessibleExport
-              ? { title: accessibleTitle.trim() || undefined, lang: accessibleLang.trim() || 'en-US' } : undefined
+              ? accessibleExportMeta(accessibleTitle, accessibleLang) : undefined
             setSendPreflightOpen(false)
             setAccessibleExport(false)
             clearIndexChoice()

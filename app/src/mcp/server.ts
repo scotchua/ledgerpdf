@@ -5089,18 +5089,87 @@ registerTool('binder_recipient_page_preview', {
   }
 })
 
+// The engine's accessible export (accessible_export.apply_accessible_tagging)
+// returns one of two exact shapes. A preserved tree has nine keys. Newly built
+// tags add annotationCount (native notes associated, zero when there are none).
+// Anything else is a report this server cannot vouch for.
+const ACCESSIBLE_PRESERVED_KEYS = [
+  'complianceVerified', 'fontsVerifiedEmbedded', 'lang', 'mcidCount', 'pageCount',
+  'preservedExistingTree', 'profile', 'standard', 'title'
+]
+const ACCESSIBLE_NEW_KEYS = [...ACCESSIBLE_PRESERVED_KEYS, 'annotationCount'].sort()
+
+type AccessibleReportCheck = { ok: true; mcids: number; pages: number; preserved: boolean } | { ok: false }
+
+function checkAccessibleReport(
+  raw: unknown,
+  result: { pages?: unknown; bookmark_index_pages?: unknown },
+  spec: { pages: unknown[] },
+  indexRequested: boolean
+): AccessibleReportCheck {
+  const bad: AccessibleReportCheck = { ok: false }
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return bad
+  const report = raw as Record<string, unknown>
+  const keys = Object.keys(report).sort()
+  if (typeof report.preservedExistingTree !== 'boolean') return bad
+  // The flag selects the shape: preserved trees carry no annotationCount, new tags always do.
+  const expectedKeys = report.preservedExistingTree ? ACCESSIBLE_PRESERVED_KEYS : ACCESSIBLE_NEW_KEYS
+  if (keys.length !== expectedKeys.length || keys.some((key, i) => key !== expectedKeys[i])) return bad
+  if (!report.preservedExistingTree) {
+    const notes = report.annotationCount
+    if (!Number.isSafeInteger(notes) || (notes as number) < 0) return bad
+  }
+  if (report.profile !== 'PDF/UA-1' || report.standard !== 'ISO 14289-1:2014') return bad
+  if (typeof report.title !== 'string' || report.title.trim() === '') return bad
+  if (typeof report.lang !== 'string' || !/^[A-Za-z]{1,8}(?:-[A-Za-z0-9]{1,8}){0,12}$/.test(report.lang)) return bad
+  if (report.fontsVerifiedEmbedded !== true) return bad
+  // The engine never certifies; a report that says otherwise is not ours.
+  if (report.complianceVerified !== false) return bad
+  const pageCount = report.pageCount
+  const mcids = report.mcidCount
+  if (!Number.isSafeInteger(pageCount) || (pageCount as number) < 1) return bad
+  if (!Number.isSafeInteger(mcids) || (mcids as number) < 1) return bad
+  const indexPages = result.bookmark_index_pages ?? 0
+  if (!Number.isSafeInteger(indexPages) || (indexPages as number) < 0) return bad
+  if (!indexRequested && indexPages !== 0) return bad
+  // The report must describe this export: the engine's own page total, and
+  // the pages this binder asked it to write.
+  if (result.pages !== pageCount || pageCount !== spec.pages.length + (indexPages as number)) return bad
+  return { ok: true, mcids: mcids as number, pages: pageCount as number, preserved: report.preservedExistingTree === true }
+}
+
+/** Fixed, actionable text for engine PDF/UA refusals. Never echoes engine detail. */
+const ACCESSIBLE_REFUSALS: Record<string, string> = {
+  UNEMBEDDED_FONT:
+    'a font in the selected pages is not embedded. Re-export or recreate the source PDF with every font embedded, then retry.',
+  MISSING_TOUNICODE:
+    'a font in the selected pages has no Unicode text mapping. Recreate the source PDF with fonts that embed a Unicode (ToUnicode) mapping, then retry.',
+  UNSUPPORTED_SOURCE_STRUCTURE:
+    'the tags already in the selected pages cannot be kept together with this binder (new marks, links, a printable index, a mix of tagged and untagged pages, or unsupported structure). Export the tagged pages alone, or use untagged sources, then retry.'
+}
+const ACCESSIBLE_REFUSAL_DEFAULT =
+  'the selected pages cannot be tagged safely. Check the source pages for scanned images, vector graphics, annotations or unusual content, then retry.'
+
+function publicAccessibleRefusal(error: unknown): string | undefined {
+  const code = /\bPDFUA_([A-Z0-9_]+)/.exec(String(error ?? ''))?.[1]
+  if (!code) return undefined
+  return `Accessible export refused: ${ACCESSIBLE_REFUSALS[code] ?? ACCESSIBLE_REFUSAL_DEFAULT} No output was written; any existing export is unchanged.`
+}
+
 registerTool(
   'binder_export',
   {
     title: 'Export the binder to PDF',
     description:
-      "Write the binder to a single PDF: pages in order, bookmarks retargeted, marks and tapes applied. Source files are opened read-only and never modified. A path may replace only this binder's own prior export when its current SHA-256 still matches the journal; unrelated or edited files are refused. Returns qpdf validation results.",
+      "Write the binder to a single PDF: pages in order, bookmarks retargeted, marks and tapes applied. Source files are opened read-only and never modified. A path may replace only this binder's own prior export when its current SHA-256 still matches the journal; unrelated or edited files are refused. Returns qpdf validation results. For a flattened copy with accessibility structure tags, set accessible to true. PDF/UA conformance requires separate independent validation.",
     inputSchema: {
       output: z.string().describe('Path for the exported .pdf'),
       includeVariance: z.boolean().optional().describe('Print the signed variance line on calculator tapes (default true).'),
       pageCounts: z.boolean().optional().describe('Append "(N pages)" to leaf bookmarks'),
       bookmarkIndexPreviewId: z.string().regex(/^[0-9a-f]{64}$/).optional()
         .describe('Append the printable index from this exact preview to a flattened recipient copy.'),
+      accessible: z.boolean().optional()
+        .describe('Write accessibility structure tags (requires flatten: true). PDF/UA conformance is not validated by this tool and needs separate independent veraPDF validation.'),
       flatten: z
         .boolean()
         .optional()
@@ -5109,7 +5178,9 @@ registerTool(
         )
     }
   },
-  async ({ output, pageCounts, flatten, includeVariance, bookmarkIndexPreviewId }) => {
+  async ({ output, pageCounts, flatten, includeVariance, bookmarkIndexPreviewId, accessible }) => {
+    if (accessible === true && flatten !== true)
+      return fail('Accessibility structure tags require flatten: true for a flattened recipient copy.')
     if (session.pages.length === 0) return fail('nothing to export — the binder is empty')
     if (bookmarkIndexPreviewId !== undefined && flatten !== true)
       return fail('The printable index can be appended only to a flattened recipient copy.')
@@ -5118,12 +5189,14 @@ registerTool(
       pageCounts: pageCounts ?? false,
       bookmarkIndexPreviewId,
       includeVariance,
+      accessible,
       flatten: flatten ?? false
     })
     const missingSources = reviewSnapshot(session).readiness.find((item) => item.kind === 'unavailable-tape-sources')
     let res
     let replacedSha256: string | undefined
     let exportedArtifact: JournalArtifact | undefined
+    let engineCommitted = false
     try {
       res = await withBinderLock(out, async () => {
         // Decide only while holding the cross-process lease. This closes the
@@ -5152,6 +5225,7 @@ registerTool(
         }
         const result = await runEngine({ cmd: 'export', binder: guardedSpec })
         if (result.ok) {
+          engineCommitted = true
           // Hash before releasing the path lease. If a non-cooperating process
           // changes the file afterwards, the next call sees a mismatch rather
           // than treating those bytes as ours.
@@ -5165,7 +5239,14 @@ registerTool(
         return result
       })
     } catch (e) {
-      return fail(String((e as Error).message))
+      // The engine commits the file before control returns. If we fail after
+      // that point, say so rather than implying nothing was written.
+      return fail(
+        String((e as Error).message) +
+          (engineCommitted
+            ? ` The engine had already written a file to ${out}; it was left in place and is not confirmed.`
+            : '')
+      )
     }
     if (!res.ok) {
       if (/^ValueError: source changed (?:since import|during export):/.test(String(res.error ?? ''))) {
@@ -5173,10 +5254,43 @@ registerTool(
           'Export refused: a source file changed after it was imported. Restore the originally imported file, or reload and review the changed file, then retry the export. No file was written.'
         )
       }
+      if (accessible === true) {
+        const refusal = publicAccessibleRefusal(res.error)
+        if (refusal) return fail(refusal)
+      }
       return fail(`export failed: ${res.error}`)
     }
-    const r = res.result as { pages: number; marks: number; check_problems: string[]; link_warnings?: string[] }
+    const r = (typeof res.result === 'object' && res.result !== null ? res.result : {}) as {
+      pages: number
+      marks: number
+      check_problems: string[]
+      link_warnings?: string[]
+      bookmark_index_pages?: unknown
+      accessible?: unknown
+    }
     if (!exportedArtifact) return fail('export succeeded but its provenance hash could not be recorded')
+    let accessibleReport: AccessibleReportCheck | undefined
+    if (accessible === true) {
+      accessibleReport = checkAccessibleReport(r.accessible, r, spec, bookmarkIndexPreviewId !== undefined)
+      if (!accessibleReport.ok) {
+        // The engine has already committed the file. It is never deleted or
+        // overwritten here: record it (so a later export may replace exactly
+        // these bytes) and say plainly that it is not a confirmed result.
+        mutating(
+          'export_binder',
+          `${replacedSha256 ? 'Replaced prior export' : 'Exported binder'} ${baseName(out)}: ` +
+            'file written, accessibility tagging NOT confirmed (engine report missing, malformed or mismatched)',
+          false,
+          exportedArtifact
+        )
+        return fail(
+          'Accessible export not confirmed: the engine returned a missing, malformed or mismatched accessibility report. ' +
+            `The file was already written to ${out} and has been left in place, but it is not confirmed as tagged. ` +
+            'Do not send it as an accessible copy. It is recorded in this binder\'s history, so exporting again to the same path replaces it. ' +
+            'No PDF/UA conformance is claimed.'
+        )
+      }
+    }
     mutating(
       'export_binder',
       `${replacedSha256 ? 'Replaced prior export' : 'Exported binder'} ${baseName(out)}: ` +
@@ -5187,6 +5301,11 @@ registerTool(
     return text(
       `${replacedSha256 ? 'Replaced prior export' : 'Exported'} ${r.pages} page(s) and ` +
         `${r.marks} annotation(s)${flatten ? ' (flattened)' : ''} → ${out}\n` +
+        (accessibleReport?.ok
+          ? `Accessibility structure tags written (${accessibleReport.mcids} marked-content item(s) across ${accessibleReport.pages} page(s); ` +
+            `${accessibleReport.preserved ? 'existing tags preserved' : 'new tags built'}). ` +
+            'No PDF/UA validation was run here; conformance requires separate independent veraPDF validation, and this is not a certification.\n'
+          : '') +
         (missingSources ? `Warning: ${missingSources.message}\n` : '') +
         (r.link_warnings?.length ? r.link_warnings.join('\n') + '\n' : '') +
         (r.check_problems.length

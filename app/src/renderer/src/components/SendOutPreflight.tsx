@@ -10,6 +10,17 @@ import { RecipientPagePreview } from './RecipientPagePreview'
 export const SEND_OUT_TRIGGER_ATTRIBUTE = 'data-send-out-trigger'
 
 /**
+ * Accessible export metadata. A blank or whitespace language is omitted so the
+ * engine uses each page's source language (English fallback). The title is
+ * independent of the language.
+ */
+export function accessibleExportMeta(title: string, lang: string): { title?: string; lang?: string } {
+  const t = title.trim()
+  const l = lang.trim()
+  return { ...(t ? { title: t } : {}), ...(l ? { lang: l } : {}) }
+}
+
+/**
  * The deliberate boundary between a working binder and the permanent copy.
  *
  * This does not claim the accounting is correct. It names the mechanical and
@@ -34,7 +45,7 @@ export function SendOutPreflight({
   onIncludeAccessible,
   accessibleTitle = '',
   onAccessibleTitleChange,
-  accessibleLang = 'en-US',
+  accessibleLang = '',
   onAccessibleLangChange
 }: {
   snapshot: ReviewSnapshot
@@ -280,15 +291,20 @@ export function SendOutPreflight({
                     />
                   </label>
                   <label>
-                    Language (BCP-47){' '}
+                    Language override (BCP-47, optional){' '}
                     <input
                       type="text"
                       value={accessibleLang}
                       onChange={(e) => onAccessibleLangChange?.(e.target.value)}
-                      placeholder="en-US"
+                      placeholder="Auto"
+                      aria-describedby="preflight-accessible-lang-help"
                       size={10}
                     />
                   </label>
+                  <p id="preflight-accessible-lang-help" style={{ flexBasis: '100%', margin: 0 }}>
+                    Leave blank to use each page's source language, with English as the fallback. Enter a
+                    code such as fr-CA to override it.
+                  </p>
                 </div>
               )}
             </section>
