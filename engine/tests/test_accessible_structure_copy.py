@@ -162,6 +162,23 @@ def test_repeated_exports_keep_the_same_document_hierarchy(tmp_path):
         current = upcoming
 
 
+@pytest.mark.parametrize("source_turn", [0, 90])
+def test_ordinary_repeated_pages_rotate_from_their_source(tmp_path, source_turn):
+    original = make_source(tmp_path, "original", ["Summary"])
+    rotated = tmp_path / "rotated-source.pdf"
+    with pikepdf.open(original) as pdf:
+        pdf.pages[0].obj.Rotate = source_turn
+        pdf.save(rotated)
+    before = rotated.read_bytes()
+    output = tmp_path / "repeated.pdf"
+    turns = (90, 0, 180, 270)
+    export_spec = spec(output, {"source": rotated}, [("source", 0, turn) for turn in turns])
+    export_binder({**export_spec, "accessible": False})
+    with pikepdf.open(output) as pdf:
+        assert [page.obj.Rotate for page in pdf.pages] == [(source_turn + turn) % 360 for turn in turns]
+    assert rotated.read_bytes() == before
+
+
 @pytest.mark.parametrize("fault, message", [
     ("parent", "ParentTree does not point"),
     ("annotation", "annotations"),

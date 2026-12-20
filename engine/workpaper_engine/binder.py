@@ -304,19 +304,14 @@ def export_binder(spec: dict) -> dict:
                 # same source imported twice).
                 out.add_pages_from(src, [entry["index"]])
                 final_index[entry["id"]] = i
+
+            # Repeated imports can inherit mutations made to their first
+            # imported occurrence. Apply rotation once all copies exist.
+            for page, entry in zip(out.pages, spec["pages"], strict=True):
                 delta = int(entry.get("rotate", 0)) % 360
-                if source_structure is None and delta:
-                    page_obj = out.pages[i].obj
-                    current = int(page_obj.get(Name.Rotate, 0))
-                    page_obj.Rotate = (current + delta) % 360
-            if source_structure is not None:
-                # Repeated imports can inherit mutations made to their first
-                # imported occurrence. Apply rotation once all copies exist.
-                for page, entry in zip(out.pages, spec["pages"], strict=True):
-                    delta = int(entry.get("rotate", 0)) % 360
-                    if delta:
-                        current = int(page.obj.get(Name.Rotate, 0))
-                        page.obj.Rotate = (current + delta) % 360
+                if delta:
+                    current = int(page.obj.get(Name.Rotate, 0))
+                    page.obj.Rotate = (current + delta) % 360
 
             # Page labels live in the document catalog, not on the copied page
             # objects. Source trees cannot survive assembly/reorder as-is.
