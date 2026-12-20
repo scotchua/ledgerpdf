@@ -1,4 +1,4 @@
-"""Ordinary native sticky notes (/Text) in accessible binder export (UA-MIXED-NOTE-01..03).
+"""Ordinary native sticky notes (/Text) in accessible binder export (UA-MIXED-NOTE-01..05).
 
 A note with a reciprocal /Popup is tagged as ONE /Annot element holding both /OBJRs (UA-NOTE-POPUP).
 
@@ -14,6 +14,7 @@ from __future__ import annotations
 from io import BytesIO
 from pathlib import Path
 import re
+import types
 
 import pikepdf
 from pikepdf import Array, Dictionary, Name, String
@@ -894,6 +895,387 @@ def test_unsupported_or_ambiguous_notes_are_refused_before_output(tmp_path, buil
     assert destination.read_bytes() == prior
     assert src.read_bytes() == source_bytes
     assert sorted(p.name for p in tmp_path.iterdir()) == ["existing.pdf", "source.pdf"]
+
+
+# ------------------------------------------- UA-MIXED-NOTE-02/04/05 (visibility, roles, safety)
+#
+# These tests exercise OUR structural checker (`validate_pdfua_structural` and the preserve-existing
+# path). They do not claim, and cannot establish, external PDF/UA conformance (veraPDF).
+
+
+def _crop_of(crop):
+    return crop if crop is not None else (0, 0, 612, 792)
+
+
+def edge_source(tmp_path: Path, crop) -> Path:
+    """One text page with one popup-bearing note, optionally under a non-default CropBox."""
+    src = tmp_path / "edge-source.pdf"
+    make_text_pdf(src, pages=1)
+
+    def build(pdf):
+        if crop is not None:
+            pdf.pages[0].obj[Name("/CropBox")] = Array(list(crop))
+        attach_note(pdf, 0, 0.5, 0.5, "Edge body.", popup=True, nm="edge-note")
+
+    edit(src, build)
+    return src
+
+
+def tagged_edge_fixture(tmp_path: Path, crop) -> Path:
+    """A tagged file produced by the untagged writer from `edge_source` (direct API)."""
+    src = edge_source(tmp_path, crop)
+    out = tmp_path / "edge-tagged.pdf"
+    with pikepdf.open(src) as pdf:
+        assert apply_accessible_tagging(pdf, title="Edge")["annotationCount"] == 1
+        pdf.save(out)
+    return out
+
+
+def edge_rects(crop):
+    """Rects touching only the crop edge/corner (invisible) and rects partly overlapping it."""
+    x0, y0, x1, y1 = _crop_of(crop)
+    xm, ym = (x0 + x1) // 2, (y0 + y1) // 2
+    touching = {
+        "left": (x0 - 24, ym, x0, ym + 24),
+        "right": (x1, ym, x1 + 24, ym + 24),
+        "bottom": (xm, y0 - 24, xm + 24, y0),
+        "top": (xm, y1, xm + 24, y1 + 24),
+        "corner": (x1, y1, x1 + 24, y1 + 24),
+    }
+    overlapping = {
+        "left": (x0 - 12, ym, x0 + 12, ym + 24),
+        "right": (x1 - 12, ym, x1 + 12, ym + 24),
+        "bottom": (xm, y0 - 12, xm + 24, y0 + 12),
+        "top": (xm, y1 - 12, xm + 24, y1 + 12),
+        "corner": (x1 - 12, y1 - 12, x1 + 12, y1 + 12),
+    }
+    return touching, overlapping
+
+
+def set_first_note_rect(pdf, rect) -> None:
+    notes_of(pdf)[0][Name("/Rect")] = Array(list(rect))
+
+
+def mutate_tagged(out: Path, tmp_path: Path, change, name: str = "mutated.pdf") -> Path:
+    path = tmp_path / name
+    with pikepdf.open(out) as pdf:
+        change(pdf)
+        pdf.save(path)
+    return path
+
+
+def assert_preserve_refuses(path: Path) -> None:
+    with pikepdf.open(path) as pdf:
+        before = snapshot(pdf)
+        with pytest.raises(AccessibleExportRefusal, match="PDFUA_INVALID_EXISTING_STRUCTURE"):
+            apply_accessible_tagging(pdf, title="Again")
+        assert snapshot(pdf) == before
+
+
+def assert_preserve_accepts(path: Path) -> Path:
+    resaved = path.with_name(path.stem + "-resaved.pdf")
+    with pikepdf.open(path) as pdf:
+        assert apply_accessible_tagging(pdf, title="Again")["preservedExistingTree"] is True
+        pdf.save(resaved)
+    assert validate_pdfua_structural(resaved.read_bytes())["passed"] is True
+    return resaved
+
+
+CROP_CASES = [pytest.param(None, id="default-crop"), pytest.param((36, 48, 576, 760), id="offset-crop")]
+EDGE_NAMES = ["left", "right", "bottom", "top", "corner"]
+
+
+@pytest.mark.parametrize("crop", CROP_CASES)
+@pytest.mark.parametrize("edge", EDGE_NAMES)
+def test_untagged_writer_edge_contact_is_invisible_and_partial_overlap_is_visible(tmp_path, crop, edge):
+    touching, overlapping = edge_rects(crop)
+
+    src = edge_source(tmp_path, crop)
+    edit(src, lambda pdf: set_first_note_rect(pdf, touching[edge]))
+    with pikepdf.open(src) as pdf:
+        before = snapshot(pdf)
+        with pytest.raises(AccessibleExportRefusal, match=f"{UNSUPPORTED}.*outside the visible page area"):
+            apply_accessible_tagging(pdf, title="Edge")
+        assert snapshot(pdf) == before
+
+    visible = tmp_path / "visible"
+    visible.mkdir()
+    src_ok = edge_source(visible, crop)
+    edit(src_ok, lambda pdf: set_first_note_rect(pdf, overlapping[edge]))
+    out = visible / "tagged.pdf"
+    with pikepdf.open(src_ok) as pdf:
+        assert apply_accessible_tagging(pdf, title="Edge")["annotationCount"] == 1
+        pdf.save(out)
+    assert validate_pdfua_structural(out.read_bytes())["passed"] is True
+
+
+@pytest.mark.parametrize("crop", CROP_CASES)
+@pytest.mark.parametrize("edge", EDGE_NAMES)
+def test_preserve_and_reopen_edge_contact_is_invisible_and_partial_overlap_is_visible(tmp_path, crop, edge):
+    touching, overlapping = edge_rects(crop)
+    out = tagged_edge_fixture(tmp_path, crop)
+    assert validate_pdfua_structural(out.read_bytes())["passed"] is True
+
+    hidden = mutate_tagged(out, tmp_path, lambda pdf: set_first_note_rect(pdf, touching[edge]), "touching.pdf")
+    report = validate_pdfua_structural(hidden.read_bytes())
+    assert report["passed"] is False
+    assert re.search(r"lies entirely outside the visible page area", failing(report)["annotations_tagged"])
+    assert_preserve_refuses(hidden)
+
+    shown = mutate_tagged(out, tmp_path, lambda pdf: set_first_note_rect(pdf, overlapping[edge]), "overlap.pdf")
+    assert validate_pdfua_structural(shown.read_bytes())["passed"] is True
+    assert_preserve_accepts(shown)
+
+
+def test_preserve_rejects_an_unusable_note_rect(tmp_path):
+    out = tagged_edge_fixture(tmp_path, None)
+    for name, rect in (("flat", (100, 100, 100, 130)), ("short", (100, 100, 130))):
+        broken = mutate_tagged(out, tmp_path, lambda pdf, r=rect: set_first_note_rect(pdf, r), f"{name}.pdf")
+        assert "has no valid /Rect" in failing(validate_pdfua_structural(broken.read_bytes()))["annotations_tagged"]
+        assert_preserve_refuses(broken)
+
+
+ROLE = "under an /Annot structure element"
+
+
+def _roles(notes_index, role, entries=None, drop_role_map=False, role_map_value=None):
+    """Mutator: give the elements of the chosen notes `role` and add /RoleMap `entries`."""
+    def change(pdf):
+        notes = notes_of(pdf)
+        for index in notes_index:
+            elem_of(pdf, notes[index])[Name("/S")] = Name(role)
+        tree = pdf.Root.StructTreeRoot
+        if drop_role_map:
+            del tree[Name("/RoleMap")]
+        elif role_map_value is not None:
+            tree[Name("/RoleMap")] = role_map_value()
+        for key, value in (entries or {}).items():
+            # Callables build a fresh PDF object per test; names are immutable and shared safely.
+            tree.RoleMap[Name(key)] = value() if isinstance(value, types.FunctionType) else value
+    return change
+
+
+ROLE_POSITIVES = [
+    pytest.param(_roles([0, 1, 2], "/StickyNote", {"/StickyNote": Name("/Annot")}), id="direct-custom-role"),
+    pytest.param(
+        _roles([0, 1, 2], "/StickyNote", {"/StickyNote": Name("/ReviewNote"), "/ReviewNote": Name("/Annot")}),
+        id="chained-custom-role"),
+    pytest.param(_roles([0], "/StickyNote", {"/StickyNote": Name("/Annot")}), id="mixed-literal-and-custom"),
+    pytest.param(_roles([1], "/Annot"), id="literal-annot-without-mapping"),
+]
+
+ROLE_NEGATIVES = [
+    pytest.param(_roles([0, 1, 2], "/StickyNote"), "absent from /RoleMap", id="absent-mapping"),
+    pytest.param(_roles([0, 1, 2], "/StickyNote", drop_role_map=True), "no usable /RoleMap", id="no-role-map"),
+    pytest.param(_roles([0, 1, 2], "/StickyNote", role_map_value=lambda: Array([Name("/Annot")])),
+                 "no usable /RoleMap", id="role-map-not-a-dictionary"),
+    pytest.param(_roles([0, 1, 2], "/StickyNote", {"/StickyNote": Name("/Loop"), "/Loop": Name("/StickyNote")}),
+                 "cyclic", id="cyclic-mapping"),
+    pytest.param(_roles([0, 1, 2], "/StickyNote", {"/StickyNote": Name("/StickyNote")}),
+                 "cyclic", id="self-cycle"),
+    pytest.param(_roles([0, 1, 2], "/StickyNote", {"/StickyNote": lambda: String("Annot")}),
+                 "malformed", id="malformed-string-target"),
+    pytest.param(_roles([0, 1, 2], "/StickyNote", {"/StickyNote": lambda: Array([Name("/Annot")])}),
+                 "malformed", id="malformed-array-target"),
+    pytest.param(_roles([0, 1, 2], "/StickyNote", {"/StickyNote": lambda: Dictionary(S=Name("/Annot"))}),
+                 "malformed", id="malformed-dictionary-target"),
+    pytest.param(_roles([0, 1, 2], "/StickyNote", {"/StickyNote": Name("/P")}),
+                 "resolves to /P", id="unrelated-standard-target"),
+    pytest.param(_roles([0, 1, 2], "/StickyNote", {"/StickyNote": Name("/Note")}),
+                 "resolves to /Note", id="unrelated-note-target"),
+    pytest.param(_roles([0, 1, 2], "/StickyNote", {"/StickyNote": Name("/Other")}),
+                 "custom role /Other is absent", id="chain-ends-unmapped"),
+    pytest.param(_roles([0, 1, 2], "/StickyNote", {"/Unrelated": Name("/Annot")}),
+                 "absent from /RoleMap", id="mapping-for-a-different-role"),
+    pytest.param(_roles([2], "/P"), "resolves to /P", id="plain-note-wrong-standard-role"),
+]
+
+
+@pytest.mark.parametrize("change", ROLE_POSITIVES)
+def test_valid_role_mappings_are_honored_and_preserved_on_save(tmp_path, change):
+    _, out, _ = accessible_fixture(tmp_path)
+    mapped = mutate_tagged(out, tmp_path, change, "mapped.pdf")
+    report = validate_pdfua_structural(mapped.read_bytes())
+    assert report["passed"] is True, failing(report)
+
+    with pikepdf.open(mapped) as pdf:
+        roles_before = [str(elem_of(pdf, n).S) for n in notes_of(pdf)]
+        entries_before = {str(k): str(v) for k, v in pdf.Root.StructTreeRoot.RoleMap.items()}
+
+    resaved = assert_preserve_accepts(mapped)
+    with pikepdf.open(resaved) as pdf:
+        assert [str(elem_of(pdf, n).S) for n in notes_of(pdf)] == roles_before
+        entries_after = {str(k): str(v) for k, v in pdf.Root.StructTreeRoot.RoleMap.items()}
+        for key, value in entries_before.items():
+            assert entries_after[key] == value
+
+
+@pytest.mark.parametrize("change, phrase", ROLE_NEGATIVES)
+def test_absent_cyclic_malformed_or_unrelated_role_mappings_are_rejected(tmp_path, change, phrase):
+    _, out, _ = accessible_fixture(tmp_path)
+    broken = mutate_tagged(out, tmp_path, change, "role-broken.pdf")
+    report = validate_pdfua_structural(broken.read_bytes())
+    assert report["passed"] is False
+    detail = failing(report)["annotations_tagged"]
+    assert ROLE in detail and phrase in detail, detail
+    assert_preserve_refuses(broken)
+
+
+def test_standard_role_remapping_is_still_rejected_even_when_it_points_at_annot(tmp_path):
+    _, out, _ = accessible_fixture(tmp_path)
+    broken = mutate_tagged(out, tmp_path, _roles([], "/P", {"/P": Name("/Annot")}), "remap.pdf")
+    report = validate_pdfua_structural(broken.read_bytes())
+    assert failing(report).get("struct_tree_root")
+    assert_preserve_refuses(broken)
+
+
+def _set_on(target, key, factory):
+    def mutate(pdf, note):
+        holder = note if target == "note" else note[Name("/Popup")]
+        holder[Name(key)] = factory(pdf, note)
+    return mutate
+
+
+def _uri_action(pdf, note):
+    return Dictionary(S=Name("/URI"), URI=String("https://example.invalid/"))
+
+
+# (id, mutation, phrase for the untagged writer, phrase for the reopen audit / preserve path)
+SAFETY_CASES = [
+    pytest.param(_set_on("note", "/A", _uri_action),
+                 "carries /A, an action", "carries /A, an action", id="note-action"),
+    pytest.param(_set_on("note", "/AA", lambda pdf, note: Dictionary()),
+                 "carries /AA, an additional action", "carries /AA, an additional action",
+                 id="note-additional-action"),
+    pytest.param(_set_on("note", "/Dest", lambda pdf, note: Array([pdf.pages[0].obj, Name("/Fit")])),
+                 "carries /Dest, a destination", "carries /Dest, a destination", id="note-destination"),
+    pytest.param(_set_on("note", "/RC", lambda pdf, note: String("<body>Rich</body>")),
+                 "carries /RC, rich text", "carries /RC, rich text", id="note-rich-text"),
+    pytest.param(_set_on("note", "/IRT", lambda pdf, note: note),
+                 "carries /IRT, a reply thread", "carries /IRT, a reply thread", id="note-reply"),
+    pytest.param(_set_on("note", "/State", lambda pdf, note: String("Accepted")),
+                 "carries /State, a review state", "carries /State, a review state", id="note-state"),
+    pytest.param(_set_on("note", "/OC", lambda pdf, note: Dictionary(Type=Name("/OCG"))),
+                 "carries /OC, optional content", "carries /OC, optional content", id="note-optional-content"),
+    pytest.param(_set_on("note", "/FS", lambda pdf, note: Dictionary(Type=Name("/Filespec"))),
+                 "carries /FS, a file specification", "carries /FS, a file specification", id="note-file-spec"),
+    pytest.param(_set_on("note", "/WPT_Data", lambda pdf, note: String("{}")),
+                 "private LedgerPDF", "private LedgerPDF", id="note-private-payload"),
+    pytest.param(_set_on("note", "/Zzz", lambda pdf, note: String("x")),
+                 "carries /Zzz, an unsupported entry", "carries /Zzz, an unsupported entry",
+                 id="note-unsupported-entry"),
+    pytest.param(_set_on("note", "/F", lambda pdf, note: 1), "hidden or invisible", "hidden or invisible",
+                 id="note-invisible-flag"),
+    pytest.param(_set_on("note", "/F", lambda pdf, note: 2), "hidden or invisible", "hidden or invisible",
+                 id="note-hidden-flag"),
+    pytest.param(_set_on("note", "/F", lambda pdf, note: 32), "hidden or invisible", "hidden or invisible",
+                 id="note-no-view-flag"),
+    pytest.param(_set_on("note", "/F", lambda pdf, note: -1), "invalid /F flags value", "invalid /F flags value",
+                 id="note-negative-flags"),
+    pytest.param(_set_on("note", "/F", lambda pdf, note: String("x")),
+                 "invalid /F flags value", "invalid /F flags value", id="note-text-flags"),
+    pytest.param(_set_on("note", "/Type", lambda pdf, note: Name("/Foo")),
+                 "invalid /Type", "invalid /Type", id="note-wrong-type"),
+    pytest.param(_set_on("popup", "/A", _uri_action),
+                 r"/Popup of .*carries /A, an action", r"/Popup \d+ carries /A, an action", id="popup-action"),
+    pytest.param(_set_on("popup", "/AA", lambda pdf, note: Dictionary()),
+                 r"/Popup of .*carries /AA, an additional action",
+                 r"/Popup \d+ carries /AA, an additional action", id="popup-additional-action"),
+    pytest.param(_set_on("popup", "/RC", lambda pdf, note: String("<body>Rich</body>")),
+                 r"/Popup of .*carries /RC, rich text", r"/Popup \d+ carries /RC, rich text",
+                 id="popup-rich-text"),
+    pytest.param(_set_on("popup", "/Zzz", lambda pdf, note: String("x")),
+                 r"/Popup of .*carries /Zzz, an unsupported entry",
+                 r"/Popup \d+ carries /Zzz, an unsupported entry", id="popup-unsupported-entry"),
+]
+
+
+@pytest.mark.parametrize("mutate, untagged_phrase, tagged_phrase", SAFETY_CASES)
+def test_untagged_and_tagged_paths_enforce_the_same_note_safety_checks(
+        tmp_path, mutate, untagged_phrase, tagged_phrase):
+    # Untagged writer: refused before output, object untouched.
+    src = tmp_path / "source.pdf"
+    make_text_pdf(src)
+    edit(src, lambda pdf: mutate(pdf, attach_note(pdf, 0, 0.5, 0.5, "Body text.", popup=True)))
+    with pikepdf.open(src) as pdf:
+        before = snapshot(pdf)
+        with pytest.raises(AccessibleExportRefusal, match=f"{UNSUPPORTED}.*{untagged_phrase}"):
+            apply_accessible_tagging(pdf, title="Safety")
+        assert snapshot(pdf) == before
+
+    # Tagged preserve path and reopen audit: the same defect is rejected.
+    out = tagged_edge_fixture(tmp_path, None)
+    broken = mutate_tagged(out, tmp_path, lambda pdf: mutate(pdf, notes_of(pdf)[0]), "unsafe.pdf")
+    report = validate_pdfua_structural(broken.read_bytes())
+    assert report["passed"] is False
+    assert re.search(tagged_phrase, failing(report)["annotations_tagged"]), failing(report)
+    assert_preserve_refuses(broken)
+
+
+def test_tagged_notes_keep_legitimate_metadata_without_false_rejection(tmp_path):
+    out = tagged_edge_fixture(tmp_path, None)
+
+    def decorate(pdf):
+        note = notes_of(pdf)[0]
+        assert "/StructParent" in note and "/StructParent" in note.Popup
+        note[Name("/Subj")] = String("Review")
+        note[Name("/CA")] = 1
+        note[Name("/M")] = String("D:20260101000000Z")
+        note[Name("/Border")] = Array([0, 0, 1])
+        note[Name("/F")] = 4
+        note.Popup[Name("/Open")] = True
+
+    path = mutate_tagged(out, tmp_path, decorate, "decorated.pdf")
+    assert validate_pdfua_structural(path.read_bytes())["passed"] is True
+    assert_preserve_accepts(path)
+
+
+def add_tagged_link(pdf) -> None:
+    """A properly tagged /Link annotation, which legitimately carries an /A action."""
+    page = pdf.pages[0].obj
+    mapping = key_map(pdf)
+    key = max(mapping) + 1
+    link = pdf.make_indirect(Dictionary(
+        Type=Name("/Annot"), Subtype=Name("/Link"), Rect=Array([72, 690, 300, 710]),
+        Border=Array([0, 0, 0]), A=Dictionary(S=Name("/URI"), URI=String("https://example.invalid/")),
+        StructParent=key, P=page))
+    page.Annots.append(link)
+    sect = pdf.Root.StructTreeRoot.K[0].K[0]
+    elem = pdf.make_indirect(Dictionary(
+        Type=Name("/StructElem"), S=Name("/Link"), P=sect, Pg=page,
+        K=Dictionary(Type=Name("/OBJR"), Pg=page, Obj=link)))
+    sect.K.append(elem)
+    mapping[key] = elem
+    set_map(pdf, mapping)
+    pdf.Root.StructTreeRoot[Name("/ParentTreeNextKey")] = key + 1
+
+
+def test_non_note_tagged_annotations_are_not_judged_by_note_checks(tmp_path):
+    out = tagged_edge_fixture(tmp_path, None)
+    linked = mutate_tagged(out, tmp_path, add_tagged_link, "linked.pdf")
+    report = validate_pdfua_structural(linked.read_bytes())
+    assert report["passed"] is True, failing(report)
+    assert_preserve_accepts(linked)
+
+    def unsafe_note(pdf):
+        add_tagged_link(pdf)
+        notes_of(pdf)[0][Name("/A")] = _uri_action(pdf, None)
+
+    broken = mutate_tagged(out, tmp_path, unsafe_note, "linked-unsafe.pdf")
+    detail = failing(validate_pdfua_structural(broken.read_bytes()))["annotations_tagged"]
+    assert "carries /A, an action" in detail and "Link" not in detail
+    assert_preserve_refuses(broken)
+
+
+def test_structural_checker_never_claims_external_conformance(tmp_path):
+    out = tagged_edge_fixture(tmp_path, None)
+    report = validate_pdfua_structural(out.read_bytes())
+    assert report["validator"] == "structural_iso14289_1_subset" and report["passed"] is True
+    with pikepdf.open(out) as pdf:
+        assert apply_accessible_tagging(pdf, title="Again")["complianceVerified"] is False
+    validation = validate_accessible_file({"path": str(out)})
+    if validation["independentValidator"]["status"] != "RAN":
+        assert validation["verifiedCompliant"] is False
 
 
 def test_shared_note_through_the_binder_is_refused_precisely(tmp_path, tmp_path_factory):

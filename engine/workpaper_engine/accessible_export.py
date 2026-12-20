@@ -27,6 +27,11 @@ Design guarantees:
   body, author, `/NM`, flags and `/Rect` are never rewritten, flattened or hidden. Actions,
   replies, rich text, hidden or shared notes, unusable `/AP /N` appearances, private payloads,
   stale `/StructParent` entries and any other annotation subtype are refused before output.
+  A note must overlap the visible crop box with strictly positive area (edge contact alone is
+  invisible). The same note and popup safety checks run on an already tagged file (preserve path
+  and reopen audit), where only the required `/StructParent` is additionally permitted; non-note
+  annotations are not judged by them. A note's structure element may use a custom role only when
+  `/RoleMap` resolves it, through name-valued acyclic entries, to the standard `/Annot` type.
 - Structural validation never claims full PDF/UA-1 compliance without an
   independent `veraPDF --flavour ua1 --format json` pass (`verifiedCompliant` is
   `False` whenever veraPDF is `NOT_RUN` or fails).
@@ -1097,6 +1102,61 @@ def _finite_rect(value: Any, *, allow_empty: bool = False) -> tuple[float, float
     return (x0, y0, x1, y1)
 
 
+def _annotation_key_problem(
+    annot: Dictionary,
+    allowed: frozenset[str],
+    *,
+    tagged: bool,
+    note: bool,
+) -> tuple[str, str] | None:
+    """The first key a note or popup may not carry, as (key, reason), or None.
+
+    One rule set serves the untagged writer and the tagged preserve path. A tagged file may
+    additionally carry the `/StructParent` that its structure association requires; every other
+    entry (actions, rich text, reply threads, private payloads) is judged identically.
+    """
+    permitted = allowed | {"/StructParent"} if tagged else allowed
+    for key in annot.keys():
+        key_s = str(key)
+        if key_s in permitted:
+            continue
+        if note and key_s.startswith("/WPT"):
+            return key_s, "a private LedgerPDF mark payload (not an ordinary note)"
+        return key_s, _NOTE_KEY_REASONS.get(key_s, "an unsupported entry")
+    return None
+
+
+def _note_flags_problem(note: Dictionary) -> str | None:
+    """Why a note's /F flags make it unusable, or None."""
+    if "/F" not in note:
+        return None
+    flags = note.get("/F")
+    if not _is_int(flags) or int(flags) < 0:
+        return "has an invalid /F flags value"
+    if int(flags) & _ANNOT_HIDDEN_FLAGS:
+        return "is hidden or invisible, not a visible note"
+    return None
+
+
+def _note_rect_problem(note: Dictionary, geom: PageGeom | None) -> str | None:
+    """Why a note's /Rect is unusable, or None.
+
+    The note must have a valid positive-area /Rect with strictly positive area overlap with the
+    visible crop box. Contact along the crop edge (or corner) alone is invisible.
+    """
+    rect = _finite_rect(note.get("/Rect"))
+    if rect is None:
+        return "has no valid /Rect"
+    if geom is None:
+        return "lies on a page with no usable CropBox for placing notes"
+    cx0, cy0, cx1, cy1 = geom.crop
+    cx0, cx1 = sorted((cx0, cx1))
+    cy0, cy1 = sorted((cy0, cy1))
+    if not (rect[0] < cx1 and rect[2] > cx0 and rect[1] < cy1 and rect[3] > cy0):
+        return "lies entirely outside the visible page area"
+    return None
+
+
 def _refuse_annotation(page_num: int, detail: str) -> AccessibleExportRefusal:
     return AccessibleExportRefusal(
         "UNSUPPORTED_ANNOTATION",
@@ -1189,25 +1249,16 @@ def _validate_note(
     claimed_popups: set[tuple[int, int]],
 ) -> _NotePlan:
     label = f"/Text annotation (object {note.objgen[0]})"
-    for key in note.keys():
-        key_s = str(key)
-        if key_s in _NOTE_ALLOWED_KEYS:
-            continue
-        if key_s.startswith("/WPT"):
-            reason = "a private LedgerPDF mark payload (not an ordinary note)"
-        else:
-            reason = _NOTE_KEY_REASONS.get(key_s, "an unsupported entry")
-        raise _refuse_annotation(page_num, f"{label} carries {key_s}, {reason}")
+    key_problem = _annotation_key_problem(note, _NOTE_ALLOWED_KEYS, tagged=False, note=True)
+    if key_problem is not None:
+        raise _refuse_annotation(page_num, f"{label} carries {key_problem[0]}, {key_problem[1]}")
 
     if "/Type" in note and note.get("/Type") != Name("/Annot"):
         raise _refuse_annotation(page_num, f"{label} has an invalid /Type")
 
-    if "/F" in note:
-        flags = note.get("/F")
-        if not _is_int(flags) or int(flags) < 0:
-            raise _refuse_annotation(page_num, f"{label} has an invalid /F flags value")
-        if int(flags) & _ANNOT_HIDDEN_FLAGS:
-            raise _refuse_annotation(page_num, f"{label} is hidden or invisible, not a visible note")
+    flags_problem = _note_flags_problem(note)
+    if flags_problem is not None:
+        raise _refuse_annotation(page_num, f"{label} {flags_problem}")
 
     body = _plain_pdf_text(note.get("/Contents"))
     if body is None or not _meaningful_text(body):
@@ -1228,14 +1279,11 @@ def _validate_note(
     if problem is not None:
         raise _refuse_annotation(page_num, f"{label} {problem}")
 
+    rect_problem = _note_rect_problem(note, geom)
+    if rect_problem is not None:
+        raise _refuse_annotation(page_num, f"{label} {rect_problem}")
     rect = _finite_rect(note.get("/Rect"))
-    if rect is None:
-        raise _refuse_annotation(page_num, f"{label} has no valid /Rect")
-    cx0, cy0, cx1, cy1 = geom.crop
-    cx0, cx1 = sorted((cx0, cx1))
-    cy0, cy1 = sorted((cy0, cy1))
-    if rect[2] < cx0 or rect[0] > cx1 or rect[3] < cy0 or rect[1] > cy1:
-        raise _refuse_annotation(page_num, f"{label} lies entirely outside the visible page area")
+    assert rect is not None
 
     popup = note.get("/Popup")
     claimed_popup: Dictionary | None = None
@@ -1249,10 +1297,11 @@ def _validate_note(
         parent = popup.get("/Parent")
         if not isinstance(parent, Dictionary) or parent.objgen != note.objgen:
             raise _refuse_annotation(page_num, f"{label} has a /Popup whose /Parent is not this note")
-        for key in popup.keys():
-            if str(key) not in _POPUP_ALLOWED_KEYS:
-                reason = _NOTE_KEY_REASONS.get(str(key), "an unsupported entry")
-                raise _refuse_annotation(page_num, f"the /Popup of {label} carries {key}, {reason}")
+        popup_problem = _annotation_key_problem(popup, _POPUP_ALLOWED_KEYS, tagged=False, note=False)
+        if popup_problem is not None:
+            raise _refuse_annotation(
+                page_num, f"the /Popup of {label} carries {popup_problem[0]}, {popup_problem[1]}"
+            )
         if "/P" in popup:
             popup_page = popup.get("/P")
             if not isinstance(popup_page, Dictionary) or popup_page.objgen != page.obj.objgen:
@@ -1285,12 +1334,40 @@ def _owner_objr_targets(owner: Dictionary) -> list[tuple[int, int]] | None:
     return targets
 
 
+def _resolve_struct_role(role: Any, role_map: Any) -> tuple[str | None, str | None]:
+    """Resolve a structure type through /RoleMap to a standard type: (standard, problem).
+
+    A standard type resolves to itself. A custom type must have a /RoleMap entry whose value is
+    a name, and the chain must reach a standard type without cycling. Absent, malformed and
+    cyclic mappings yield no standard type and a reason.
+    """
+    if not isinstance(role, Name):
+        return None, "the element has no structure type"
+    current = str(role)
+    seen = {current}
+    while current.lstrip("/") not in _STANDARD_PDF17_STRUCT_TYPES:
+        if not isinstance(role_map, Dictionary):
+            return None, f"custom role {current} has no usable /RoleMap"
+        if current not in role_map:
+            return None, f"custom role {current} is absent from /RoleMap"
+        target = role_map.get(current)
+        if not isinstance(target, Name):
+            return None, f"the /RoleMap entry for {current} is malformed"
+        nxt = str(target)
+        if nxt in seen:
+            return None, f"the /RoleMap entry for {current} is cyclic"
+        seen.add(nxt)
+        current = nxt
+    return current, None
+
+
 def _audit_annotations(
     pdf: pikepdf.Pdf,
     parent_tree: dict[int, Any],
     reachable_elems: dict[tuple[int, int], Dictionary],
     objr_refs: list[tuple[Dictionary | None, Any, tuple[int, int] | None]],
     page_keys: set[int],
+    role_map: Any = None,
 ) -> tuple[list[str], int]:
     """Check every page annotation's structure association on a (re)opened PDF.
 
@@ -1397,6 +1474,27 @@ def _audit_annotations(
             problem = _appearance_problem(annot)
             if problem is not None:
                 errors.append(f"{label} {problem}.")
+            # The same supported-note safety checks the untagged writer applies. Only /Text notes
+            # are judged: other tagged annotations (links, widgets) legitimately carry actions.
+            key_problem = _annotation_key_problem(annot, _NOTE_ALLOWED_KEYS, tagged=True, note=True)
+            if key_problem is not None:
+                errors.append(f"{label} carries {key_problem[0]}, {key_problem[1]}.")
+            if "/Type" in annot and annot.get("/Type") != Name("/Annot"):
+                errors.append(f"{label} has an invalid /Type.")
+            flags_problem = _note_flags_problem(annot)
+            if flags_problem is not None:
+                errors.append(f"{label} {flags_problem}.")
+            if "/T" in annot and _plain_pdf_text(annot.get("/T")) is None:
+                errors.append(f"{label} has an unreadable /T author.")
+            try:
+                note_geom: PageGeom | None = _safe_page_geom(page.obj)
+                if note_geom.crop_w <= 0 or note_geom.crop_h <= 0:
+                    note_geom = None
+            except (TypeError, ValueError):
+                note_geom = None
+            rect_problem = _note_rect_problem(annot, note_geom)
+            if rect_problem is not None:
+                errors.append(f"{label} {rect_problem}.")
         if "/P" in annot:
             claimed = annot.get("/P")
             if not isinstance(claimed, Dictionary) or claimed.objgen != page.obj.objgen:
@@ -1412,8 +1510,13 @@ def _audit_annotations(
                 errors.append(f"{label} has an /OBJR with a malformed /Pg (no inherited page is assumed).")
             elif objr_pg != page.obj.objgen:
                 errors.append(f"{label} has an /OBJR whose /Pg is not the page that holds it.")
-            if subtype == Name("/Text") and owner is not None and owner.get("/S") != Name("/Annot"):
-                errors.append(f"{label} must be associated under an /Annot structure element.")
+            if subtype == Name("/Text") and owner is not None:
+                resolved_role, role_problem = _resolve_struct_role(owner.get("/S"), role_map)
+                if resolved_role != "/Annot":
+                    detail = role_problem or f"its role resolves to {resolved_role}"
+                    errors.append(
+                        f"{label} must be associated under an /Annot structure element ({detail})."
+                    )
             if subtype == Name("/Text") and owner is not None:
                 back_popup = annot.get("/Popup")
                 expected = [gen]
@@ -1450,6 +1553,14 @@ def _audit_annotations(
         if not parent_ok:
             errors.append(f"Page {page_num} /Popup /Parent is not an annotation on the same page.")
         else:
+            if annots[parent.objgen][1].get("/Subtype") == Name("/Text"):
+                popup_problem = _annotation_key_problem(
+                    popup, _POPUP_ALLOWED_KEYS, tagged=True, note=False
+                )
+                if popup_problem is not None:
+                    errors.append(f"{label} carries {popup_problem[0]}, {popup_problem[1]}.")
+                if _finite_rect(popup.get("/Rect"), allow_empty=True) is None:
+                    errors.append(f"{label} has no valid /Rect.")
             back = parent.get("/Popup")
             if not isinstance(back, Dictionary) or back.objgen != popup.objgen:
                 errors.append(f"Page {page_num} /Popup is not the reciprocal popup of its parent annotation.")
@@ -1757,7 +1868,12 @@ def _check_structure_and_content(pdf: pikepdf.Pdf, tree: Any) -> dict[str, Any]:
         if _is_int(page_sp):
             page_keys.add(int(page_sp))
     annotation_errors, annotation_count = _audit_annotations(
-        pdf, parent_tree, reachable_elems, objr_refs, page_keys
+        pdf,
+        parent_tree,
+        reachable_elems,
+        objr_refs,
+        page_keys,
+        tree.get("/RoleMap") if has_tree else None,
     )
 
     return {
