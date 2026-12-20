@@ -1,6 +1,6 @@
 # Interactive vector print (CONV-03)
 
-Answer: `system_viewer` and `system_print` now hand the exact verified spool PDF to the OS print dialog. They no longer export page PNGs.
+Answer: `system_viewer` and `system_print` send the verified spool PDF, unchanged, to Chromium's built-in PDF viewer, which opens the system print dialog. They no longer export page PNGs. The app cannot show that the OS or printer receives unchanged bytes, or that driver output stays vector. That depends on the system and the printer.
 
 ## Flow
 
@@ -28,8 +28,8 @@ Answer: `system_viewer` and `system_print` now hand the exact verified spool PDF
 
 ## Honest labels
 
-- `vectorMode` is true only when the verified spool has no raster-wrapped pages and the dialog reported submission. A scanned-image page prints as an image and the result says so (`vectorMode: false`, page numbers in `reason`).
-- `printed: true` means the dialog reported submission to the OS print system, never proof of paper output.
+- `vectorMode` is true only when the verified spool source has no raster-wrapped pages and the dialog reported submission. It describes the source PDF, not device output. A scanned-image page is an image and the result says so (`vectorMode: false`, page numbers in `reason`).
+- `printed: true` means the dialog reported submission to the OS print system, never proof of paper output or of what the OS or driver received.
 - Cancelled, failed and refused results report `vectorMode: false` and `printed: false`.
 
 ## Preserved behavior
@@ -64,6 +64,8 @@ Answer: `system_viewer` and `system_print` now hand the exact verified spool PDF
 
 ## Host-only checks (not run in the headless tests)
 
+No physical printer or native Windows validation has been done. The checks below are still to run.
+
 - macOS: confirm the native print sheet appears for a hidden-window `webContents.print` of a PDF, shows every page at its own size and rotation, and that the print preview and a "Save as PDF" from that dialog keep selectable text and hairlines.
 - Windows: same checks with a Microsoft Print to PDF queue, then run `pdffonts` and `pdftotext` on the output.
 - In a real hidden BrowserWindow, confirm the frame tree matches the binding: the top frame URL is the private copy and the viewer is a direct child at `chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/index.html`. Confirm the probe returns the pre-ready and ready shapes described above and that `docLength_` equals the page count for a two-page mixed-size spool and a one-page spool. Then confirm both print with exact sizes and text, never a one-page file-name sheet. Raise `viewerReadyTimeoutMs` only if a slow host fails closed.
@@ -89,6 +91,7 @@ The adapter's private copy folder (`ledgerpdf-print-view-*`, a read-only `0400` 
 
 - Pending work: binders with a working copy or lease, and print files (`pendingPrintSpoolCount()` or `pendingPrivateCopyCount()` above zero). With neither, the quit is not touched.
 - Otherwise the quit is held once (`preventDefault`), the binder releases and `cleanupPendingPrintSpools` run together under a single 3 second deadline, then `app.quit()` runs again. A second quit request during the wait does not start a second cleanup.
+- The wait is bounded, so cleanup is best effort. A file can remain after quit if removal is locked or slow past 3 seconds, if the file is still in use by an active print, or if its folder or file identity changed or cannot be read. Such files are never force-removed or reported as cleaned up.
 - A quit the person cancels (for example "Keep editing") never reaches `will-quit`, so nothing is removed.
 - In-use print files are skipped. A quit during an open print dialog leaves that copy to the print action that owns it, or to the OS temp cleanup if the process exits first.
 - Test: `npm run verify:quit-cleanup` drives the exact exported handler through an Electron-like app (no window) for print only, binder only, both, no pending work, a cancelled quit, unlock then immediate quit, in-use files, the bounded wait and a replaced folder.

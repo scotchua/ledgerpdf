@@ -642,7 +642,7 @@ async function main() {
       assert.equal(result.printed, true)
       assert.equal(result.vectorMode, false)
       assert.match(result.reason, /Page\(s\) 2 are scanned images/)
-      assert.match(result.reason, /not a fully vector print/)
+      assert.match(result.reason, /source is not fully vector/)
       assert.ok(adapter.calls[0].bytes.equals(FIXTURE))
 
       check('raster image fixture is not mistaken for vector')
@@ -1685,7 +1685,7 @@ async function main() {
       check('failed private copy removal is reported on every outcome, with and without a spool failure, then recovers')
       {
         const copyCases = [
-          { name: 'submitted', host: {}, outcome: 'printed', printed: true, reason: /handed to the system print dialog/ },
+          { name: 'submitted', host: {}, outcome: 'printed', printed: true, reason: /sent unchanged to the built-in PDF viewer/ },
           {
             name: 'cancelled in dialog',
             host: { printResult: { success: false, failureReason: 'cancelled' } },

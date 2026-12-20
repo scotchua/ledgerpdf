@@ -233,14 +233,16 @@ export async function captureVectorPrintSpool(
  *        - `system_viewer` / `system_print`
  *                            -> refused in background/headless mode (no dialog, no app).
  *                               In interactive mode the exact spool is re-hashed and
- *                               re-verified (`verify_vector_spool`), then handed
- *                               unchanged to the OS print dialog through the
+ *                               re-verified (`verify_vector_spool`), then sent
+ *                               unchanged to Chromium's built-in PDF viewer, which opens
+ *                               the OS print dialog, through the
  *                               `InteractivePrintAdapter` (macOS and Windows). The
- *                               person confirms in that dialog; nothing is rasterized.
+ *                               person confirms in that dialog. The app does not
+ *                               rasterize; what the OS and driver receive is not known.
  *                               Where no adapter is available the request is refused
  *                               and the vector save option is offered. `vectorMode`
- *                               is true only for a verified spool with no raster
- *                               wrapped pages, and `printed` only after the dialog
+ *                               is true only for a verified vector source with no raster
+ *                               wrapped pages (not a claim about device output), and `printed` only after the dialog
  *                               reports submission (never proof of paper output).
  */
 export function registerPrintIpc({
@@ -508,7 +510,7 @@ export function registerPrintIpc({
         const result = await printAdapter.print({ pdfPath: entry.pdf, sha256: verified.sha256, pages: entry.pages })
         if (result.privateCopyRemoved === false) privateCopyRemoved = false
         const rasterNote = verified.rasterWrappedPages.length
-          ? ` Page(s) ${verified.rasterWrappedPages.join(', ')} are scanned images in the source and print as images; this is not a fully vector print.`
+          ? ` Page(s) ${verified.rasterWrappedPages.join(', ')} are scanned images in the source and print as images; the source is not fully vector.`
           : ''
         if (result.status === 'submitted') {
           return {
@@ -520,7 +522,7 @@ export function registerPrintIpc({
             spoolVerification: verified.verification,
             cleanedUp: false,
             reason:
-              'The verified PDF was handed to the system print dialog unchanged. Completion confirms submission to the OS print system, not paper output.' +
+              'The verified PDF was sent unchanged to the built-in PDF viewer, and the system print dialog reported submission to the OS print system. What the OS and printer driver receive, and the device output, depend on the system and printer; this is not proof of paper output.' +
               rasterNote
           }
         }
