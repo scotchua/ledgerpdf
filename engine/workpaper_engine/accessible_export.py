@@ -2690,7 +2690,13 @@ def validate_pdfua_structural(data: bytes) -> dict[str, Any]:
 
 
 _VERAPDF_UA1_PROFILE_RE = re.compile(r"PDF/UA-1(?![0-9])|14289-1", re.IGNORECASE)
-_VERAPDF_BATCH_FAILURE_KEYS = ("failedToParse", "encrypted", "outOfMemory", "veraExceptions")
+# Each entry lists accepted aliases (legacy name first, then the name real veraPDF emits).
+_VERAPDF_BATCH_FAILURE_KEYS = (
+    ("failedToParse", "failedParsingJobs"),
+    ("encrypted", "failedEncryptedJobs"),
+    ("outOfMemory",),
+    ("veraExceptions",),
+)
 _VERAPDF_DETAIL_COUNTERS = ("passedRules", "failedRules", "passedChecks", "failedChecks")
 
 
@@ -2732,8 +2738,18 @@ def _verapdf_batch_error(batch: dict[str, Any], compliant: bool) -> str | None:
             if count is None:
                 return f"veraPDF batch summary counter '{key}' is not a non-negative integer."
             values[key] = count
+        for job_key in ("successfulJobCount", "totalJobCount"):
+            if job_key not in block:
+                continue
+            job_count = _verapdf_count(block[job_key])
+            if job_count is None:
+                return f"veraPDF batch summary counter '{job_key}' is not a non-negative integer."
+            if job_count != 1:
+                return f"veraPDF batch summary counter '{job_key}' is {job_count}; expected exactly 1."
         if values.get(fail_key, 0) > 0:
             return "veraPDF batch summary reports a failed job."
+        if ok_key in values and bad_key in values and values[ok_key] + values[bad_key] != 1:
+            return "veraPDF batch summary tallies do not account for exactly one job."
         if compliant and (values.get(bad_key, 0) > 0 or values.get(ok_key, 1) != 1):
             return "veraPDF batch summary conflicts with the job compliance verdict."
         if not compliant and values.get(ok_key, 0) > 0:
@@ -2768,12 +2784,16 @@ def parse_verapdf_json(
     batch = report.get("batchSummary")
     if not isinstance(batch, dict):
         return _verapdf_unusable("veraPDF JSON missing 'batchSummary' object.")
-    for key in _VERAPDF_BATCH_FAILURE_KEYS:
-        count = _verapdf_count(batch.get(key))
-        if count is None:
-            return _verapdf_unusable(f"veraPDF batch summary counter '{key}' is missing or not a non-negative integer.")
-        if count > 0:
-            return _verapdf_unusable(f"veraPDF batch summary reports {key}={count}.")
+    for aliases in _VERAPDF_BATCH_FAILURE_KEYS:
+        present = [key for key in aliases if key in batch]
+        if not present:
+            return _verapdf_unusable(f"veraPDF batch summary counter '{aliases[0]}' is missing or not a non-negative integer.")
+        for key in present:
+            count = _verapdf_count(batch[key])
+            if count is None:
+                return _verapdf_unusable(f"veraPDF batch summary counter '{key}' is missing or not a non-negative integer.")
+            if count > 0:
+                return _verapdf_unusable(f"veraPDF batch summary reports {key}={count}.")
     if "totalJobs" in batch:
         total_jobs = _verapdf_count(batch["totalJobs"])
         if total_jobs is None:

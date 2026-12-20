@@ -132,6 +132,122 @@ def test_authentic_noncompliant_report_is_parsed_not_compliant():
     assert {c["clause"] for c in parsed["failedClauses"]} == {"7.1", "7.21.4.1"}
 
 
+def real_veraPDF_report(name: str = "/data/in/file.pdf", size: int = 100) -> dict[str, Any]:
+    """Report shaped like the installed veraPDF's actual successful UA-1 output."""
+    return {
+        "report": {
+            "jobs": [
+                {
+                    "itemDetails": {"name": name, "size": size},
+                    "validationResult": [
+                        {
+                            "details": {
+                                "passedRules": 106,
+                                "failedRules": 0,
+                                "passedChecks": 425,
+                                "failedChecks": 0,
+                                "ruleSummaries": [],
+                            },
+                            "jobEndStatus": "normal",
+                            "profileName": "PDF/UA-1 validation profile",
+                            "compliant": True,
+                        }
+                    ],
+                }
+            ],
+            "batchSummary": {
+                "totalJobs": 1,
+                "failedEncryptedJobs": 0,
+                "failedParsingJobs": 0,
+                "outOfMemory": 0,
+                "veraExceptions": 0,
+                "multiJob": False,
+                "validationSummary": {
+                    "compliantPdfaCount": 1,
+                    "nonCompliantPdfaCount": 0,
+                    "successfulJobCount": 1,
+                    "failedJobCount": 0,
+                    "totalJobCount": 1,
+                },
+            },
+        }
+    }
+
+
+def test_real_veraPDF_positive_report_is_accepted():
+    parsed = parse(real_veraPDF_report())
+    assert parsed["parsed"] is True and parsed["compliant"] is True
+    assert parsed["passedRules"] == 106 and parsed["passedChecks"] == 425
+    assert parsed["failedClauses"] == []
+
+
+def test_both_counter_families_together_are_accepted():
+    report = real_veraPDF_report()
+    report["report"]["batchSummary"].update(failedToParse=0, encrypted=0)
+    assert parse(report)["compliant"] is True
+
+
+def _real_batch(report: dict[str, Any]) -> dict[str, Any]:
+    return report["report"]["batchSummary"]
+
+
+@pytest.mark.parametrize("key", ["failedEncryptedJobs", "failedParsingJobs", "outOfMemory", "veraExceptions"])
+@pytest.mark.parametrize("bad", [1, "0", False, None, -1, 0.0])
+def test_real_family_bad_batch_counters_fail_closed(key: str, bad: Any):
+    report = real_veraPDF_report()
+    _real_batch(report)[key] = bad
+    parsed = parse(report)
+    assert parsed["parsed"] is False and parsed["compliant"] is False
+
+
+@pytest.mark.parametrize("key", ["failedEncryptedJobs", "failedParsingJobs"])
+def test_real_family_counter_missing_fails_closed(key: str):
+    report = real_veraPDF_report()
+    del _real_batch(report)[key]
+    assert parse(report)["parsed"] is False
+
+
+def test_contradictory_counter_families_fail_closed():
+    report = real_veraPDF_report()
+    _real_batch(report).update(failedToParse=1)
+    assert parse(report)["parsed"] is False
+    report = real_veraPDF_report()
+    _real_batch(report).update(encrypted="0")
+    assert parse(report)["parsed"] is False
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("compliantPdfaCount", 0),
+        ("compliantPdfaCount", "1"),
+        ("nonCompliantPdfaCount", 1),
+        ("failedJobCount", 1),
+        ("failedJobCount", "0"),
+        ("successfulJobCount", 0),
+        ("successfulJobCount", 2),
+        ("successfulJobCount", True),
+        ("totalJobCount", 2),
+        ("totalJobCount", -1),
+        ("totalJobCount", None),
+    ],
+)
+def test_real_validation_summary_malformed_or_contradictory_fails_closed(key: str, value: Any):
+    report = real_veraPDF_report()
+    _real_batch(report)["validationSummary"][key] = value
+    parsed = parse(report)
+    assert parsed["parsed"] is False and parsed["compliant"] is False
+
+
+def test_real_report_conflicting_verdict_and_total_jobs_fail_closed():
+    report = real_veraPDF_report()
+    _real_batch(report)["totalJobs"] = 2
+    assert parse(report)["parsed"] is False
+    report = real_veraPDF_report()
+    report["report"]["jobs"][0]["validationResult"][0]["details"]["failedRules"] = 1
+    assert parse(report)["parsed"] is False
+
+
 def test_name_binding_accepts_windows_style_path_and_is_optional():
     report = genuine_report("C:\\Users\\x\\file.pdf", 100)
     assert parse(report)["compliant"] is True
