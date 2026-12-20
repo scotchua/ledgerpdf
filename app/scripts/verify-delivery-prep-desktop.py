@@ -302,6 +302,7 @@ def main() -> int:
         pdfa_out = work / "export-pdfa.pdf"
         redact_out = work / "export-redacted.pdf"
         status_out = work / "export-status.pdf"
+        rejected_status_out = work / "export-rejected-status.pdf"
         xfdf_out = work / "export-comments.xfdf"
         xfdf_import_out = work / "export-xfdf-imported.pdf"
         signed_out = work / "export-signed.pdf"
@@ -316,7 +317,10 @@ def main() -> int:
                 str(redact_out),
                 str(status_out),
                 str(xfdf_out),
+                None,
+                str(src_pdf),
                 str(xfdf_import_out),
+                str(rejected_status_out),
                 str(signed_out),
             ]),
             "WPT_DEV_DELIVERY_XFDF_SOURCE": str(xfdf_out),
@@ -446,12 +450,39 @@ def main() -> int:
             expect(dlg).to_contain_text("Existing Comments (1)", timeout=20000)
             dlg.get_by_role("button", name="Save status reply copy…").click()
             expect(dlg).to_contain_text("Review Status Reply Saved", timeout=30000)
+            reload_button = dlg.get_by_role("button", name="Reload statuses")
+            reloaded = dlg.get_by_role("region", name="Reloaded statuses")
+            reload_button.click()
+            expect(reloaded).to_contain_text("Accepted", timeout=20000)
+
             dlg.get_by_role("button", name="Export XFDF…").click()
             expect(dlg).to_contain_text("XFDF Export Saved", timeout=20000)
+            expect(reloaded).to_contain_text("Accepted")
+            dlg.get_by_role("button", name="Import XFDF…").click()
+            expect(page.locator("footer.statusbar")).to_contain_text("XFDF import cancelled.")
+            expect(reloaded).to_contain_text("Accepted")
+            dlg.get_by_role("button", name="Import XFDF…").click()
+            expect(dlg.get_by_role("alert")).to_contain_text("Choose a separate output file")
+            expect(reloaded).to_contain_text("Accepted")
+            reload_button.click()
+            expect(reload_button).to_be_enabled(timeout=20000)
+            expect(dlg.get_by_role("alert")).to_be_hidden()
+            expect(reloaded).to_contain_text("Accepted")
+
             dlg.get_by_role("button", name="Import XFDF…").click()
             expect(dlg).to_contain_text("XFDF Import Saved", timeout=20000)
-            dlg.get_by_role("button", name="Reload statuses").click()
-            expect(dlg).to_contain_text("Reloaded Statuses from Saved Copy", timeout=20000)
+            expect(reloaded).to_be_hidden()
+            reload_button.click()
+            expect(reloaded.get_by_text("None", exact=True)).to_be_visible(timeout=20000)
+
+            dlg.get_by_label("Review status", exact=True).select_option("Rejected")
+            dlg.get_by_role("button", name="Save status reply copy…").click()
+            expect(dlg.get_by_role("status", name="Status reply saved")).to_contain_text(
+                "Rejected", timeout=30000
+            )
+            expect(reloaded).to_be_hidden()
+            reload_button.click()
+            expect(reloaded).to_contain_text("Rejected", timeout=20000)
             page.keyboard.press("Escape")
             expect(dlg).to_be_hidden(timeout=10000)
             results["workflows"]["DP-01_comments"] = {
