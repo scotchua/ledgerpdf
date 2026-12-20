@@ -1411,15 +1411,38 @@ def test_standalone_note_independent_alt_is_preserved_verbatim_and_reopens(tmp_p
         pdf.save(tagged)
     assert validate_pdfua_structural(tagged.read_bytes())["passed"] is True
 
+    # Existing-tag preservation path (not export_binder, whose structure copier rejects OBJR sources).
     preserved = tmp_path / "preserved.pdf"
-    export_binder(binder_spec(tagged, preserved))
+    with pikepdf.open(tagged) as pdf:
+        result = apply_accessible_tagging(pdf, title="Preserved Notes", lang="en-US")
+        assert result["preservedExistingTree"] is True
+        pdf.save(preserved)
     assert validate_pdfua_structural(preserved.read_bytes())["passed"] is True
     with pikepdf.open(preserved) as pdf:
         notes = notes_of(pdf)
         match = [n for n in notes if str(n.Contents) == contents]
         assert len(match) == 1
-        assert str(elem_of(pdf, match[0]).Alt) == custom_alt
-        assert str(match[0].Contents) == contents
+        note = match[0]
+        elem = elem_of(pdf, note)
+        assert str(elem.Alt) == custom_alt
+        assert str(note.Contents) == contents
+        assert elem.S == Name("/Annot")
+        kids = kids_of(elem)
+        assert len(kids) == 1 and kids[0].Type == Name("/OBJR")
+        assert kids[0].Obj.objgen == note.objgen
+        assert elem.Pg.objgen == next(
+            p.obj.objgen for p in pdf.pages if note.objgen in [a.objgen for a in p.obj.Annots]
+        )
+
+    # Negative: an emptied independent /Alt is still rejected after the preservation path.
+    broken = tmp_path / "broken.pdf"
+    with pikepdf.open(preserved) as pdf:
+        match = [n for n in notes_of(pdf) if str(n.Contents) == contents]
+        elem_of(pdf, match[0])[Name("/Alt")] = String("")
+        pdf.save(broken)
+    report = validate_pdfua_structural(broken.read_bytes())
+    assert report["passed"] is False
+    assert "annotations_tagged" in failing(report)
 
 
 def test_popup_note_alt_must_still_equal_contents_even_if_meaningful(tmp_path):
