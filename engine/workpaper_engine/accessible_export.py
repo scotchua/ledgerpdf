@@ -3024,6 +3024,7 @@ def _run_pinned_verapdf(
                 "passed": None,
             }
         independent = dict(independent)
+        independent.pop("validatedSha256", None)
         snapshot_intact = _snapshot_sha256(snapshot) == digest
 
         if independent.get("status") == "RAN":
@@ -3046,7 +3047,7 @@ def _run_pinned_verapdf(
                 and parsed.get("failedRules") == 0
                 and parsed.get("failedChecks") == 0
             )
-            if parsed.get("parsed") is True:
+            if snapshot_intact and parsed.get("parsed") is True:
                 independent["validatedSha256"] = digest
             else:
                 independent.pop("validatedSha256", None)

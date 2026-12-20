@@ -587,6 +587,7 @@ class FakeVeraPDF:
         self.seen_bytes: bytes | None = None
         self.file_mode: int | None = None
         self.dir_mode: int | None = None
+        self.file_attrs: int | None = None
 
     def __call__(self, pdf_path: str, flavour: str = "2b") -> dict[str, Any]:
         self.paths.append(pdf_path)
@@ -599,6 +600,7 @@ class FakeVeraPDF:
         self.seen_bytes = data
         self.file_mode = os.stat(pdf_path).st_mode & 0o777
         self.dir_mode = os.stat(os.path.dirname(pdf_path)).st_mode & 0o777
+        self.file_attrs = getattr(os.stat(pdf_path), "st_file_attributes", None)
         report = genuine_report(pdf_path, len(data), compliant=self.compliant)
         if self.report_transform:
             self.report_transform(report)
@@ -664,11 +666,28 @@ def test_same_input_still_verifies_and_never_hands_veraPDF_the_caller_path(sourc
 def test_snapshot_is_private_readonly_and_removed_after_success(source: Path, monkeypatch):
     fake = install(monkeypatch, FakeVeraPDF(source))
     validate_accessible_file({"path": str(source)})
-    assert fake.file_mode is not None and fake.file_mode & 0o077 == 0
-    assert fake.file_mode & 0o222 == 0
-    assert fake.dir_mode is not None and fake.dir_mode & 0o077 == 0
-    assert not os.path.exists(fake.paths[0])
-    assert not os.path.exists(os.path.dirname(fake.paths[0]))
+    first = fake.paths[0]
+    if os.name == "nt":
+        # Windows: st_mode group/other bits do not reflect ACLs, so they are not asserted.
+        # Assert the real readonly attribute seen during validation instead.
+        import stat
+
+        assert fake.file_attrs is not None
+        assert fake.file_attrs & stat.FILE_ATTRIBUTE_READONLY
+        # Directory isolation here rests on a private randomized per-invocation directory.
+        validate_accessible_file({"path": str(source)})
+        second = fake.paths[1]
+        assert os.path.dirname(first) != os.path.dirname(second)
+        assert not os.path.exists(second) and not os.path.exists(os.path.dirname(second))
+    else:
+        assert fake.file_mode is not None and fake.file_mode & 0o077 == 0
+        assert fake.file_mode & 0o222 == 0
+        assert fake.dir_mode is not None and fake.dir_mode & 0o077 == 0
+    assert os.path.normcase(first) != os.path.normcase(str(source))
+    assert os.path.normcase(os.path.dirname(first)) != os.path.normcase(str(source.parent))
+    assert source.read_bytes() == ORIGINAL
+    assert not os.path.exists(first)
+    assert not os.path.exists(os.path.dirname(first))
 
 
 def test_replacement_immediately_before_veraPDF_cannot_produce_success(source: Path, monkeypatch):
@@ -748,6 +767,25 @@ def test_snapshot_tampered_during_run_is_not_verified(source: Path, monkeypatch)
     assert result["independentValidator"]["passed"] is False
     assert_no_private_leak(result, fake)
     assert not os.path.exists(os.path.dirname(fake.paths[0]))
+
+
+def test_same_length_snapshot_mutation_is_not_attributed_a_digest(source: Path, monkeypatch):
+    same_length = ORIGINAL.replace(b"original", b"MUTATED!")
+    assert len(same_length) == len(ORIGINAL) and same_length != ORIGINAL
+
+    def tamper(snapshot: str) -> None:
+        os.chmod(snapshot, 0o600)
+        Path(snapshot).write_bytes(same_length)
+
+    fake = install(monkeypatch, FakeVeraPDF(source, during=tamper))
+    result = validate_accessible_file({"path": str(source)})
+    ind = result["independentValidator"]
+    assert ind["parsedReport"]["parsed"] is True
+    assert ind["passed"] is False
+    assert result["verifiedCompliant"] is False
+    assert "validatedSha256" not in ind
+    assert "modified" in ind["error"]
+    assert_no_private_leak(result, fake)
 
 
 def test_nonzero_exit_never_verifies_even_with_compliant_report(source: Path, monkeypatch):
