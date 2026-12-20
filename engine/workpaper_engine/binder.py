@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import os
 import math
+import re
 from contextlib import ExitStack
 from pathlib import Path
 from uuid import uuid4
@@ -46,6 +47,41 @@ from .probe import fingerprint_file, sanitize_text
 
 def _page_geom(page_obj: pikepdf.Object) -> PageGeom:
     return page_geom(page_obj)
+
+
+_DEFAULT_ACCESSIBLE_LANG = "en-US"
+_LANGUAGE_TAG = re.compile(r"[A-Za-z]{1,8}(?:-[A-Za-z0-9]{1,8}){0,12}")
+
+
+def _declared_language(pdf: pikepdf.Pdf) -> str | None:
+    """The natural language a source catalog declares in /Lang, or None if absent or unusable."""
+    try:
+        value = pdf.Root.get("/Lang")
+        if not isinstance(value, pikepdf.String):
+            return None
+        text = str(value).strip()
+    except (pikepdf.PdfError, ValueError, RuntimeError, UnicodeError):
+        return None
+    return text if _LANGUAGE_TAG.fullmatch(text) else None
+
+
+def _accessible_languages(
+    declared: dict[str, str | None], entries: list[dict], override: str | None
+) -> tuple[str, list[str | None] | None]:
+    """Resolve (document language, per-page languages) for an accessible export.
+
+    An explicit user language wins for the whole document and no per-page language is written.
+    Otherwise each output page keeps the language its source catalog declared, following
+    reordering and repeats; the document language is the first output page's. Pages whose
+    source declares nothing take the default only when some other page declares a language.
+    """
+    if override:
+        return override, None
+    page_langs = [declared.get(entry["source"]) for entry in entries]
+    if not any(page_langs):
+        return _DEFAULT_ACCESSIBLE_LANG, None
+    resolved = [lang or _DEFAULT_ACCESSIBLE_LANG for lang in page_langs]
+    return resolved[0], resolved
 
 
 def _fit_dest(out: pikepdf.Pdf, page_index: int) -> Array:
@@ -271,6 +307,12 @@ def export_binder(spec: dict) -> dict:
             }
             out = stack.enter_context(pikepdf.new())
             source_structure = None
+            # Read each source's declared language before pages are copied: the fresh output
+            # catalog carries none of it.
+            source_languages = (
+                {key: _declared_language(pdf) for key, pdf in sources.items()}
+                if spec.get("accessible") is True else {}
+            )
             if spec.get("accessible") is True:
                 from .accessible_structure_copy import prepare_source_structure
 
@@ -544,13 +586,18 @@ def export_binder(spec: dict) -> dict:
                             "without a new heading, table or reading-order map.",
                         )
                     install_source_structure(out, source_structure)
+                explicit_lang = str(a_meta.get("lang") or "").strip() or None
+                document_lang, page_langs = _accessible_languages(
+                    source_languages, spec["pages"], explicit_lang
+                )
                 accessible_info = apply_accessible_tagging(
                     out,
                     title=a_meta.get("title"),
-                    lang=str(a_meta.get("lang") or "en-US"),
+                    lang=document_lang,
                     headings=a_meta.get("headings"),
                     tables=a_meta.get("tables"),
                     reading_order=a_meta.get("reading_order"),
+                    page_langs=page_langs,
                 )
 
             if accessible_info is not None:

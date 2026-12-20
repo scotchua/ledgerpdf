@@ -1642,6 +1642,8 @@ def _check_structure_and_content(pdf: pikepdf.Pdf, tree: Any) -> dict[str, Any]:
     objr_refs: list[tuple[Dictionary | None, Any, tuple[int, int] | None]] = []
     reachable_elems: dict[tuple[int, int], Dictionary] = {}
     elem_mcids: dict[tuple[int, int], set[tuple[tuple[int, int], int]]] = {}
+    # Every actual owner reference (one entry per /K item, duplicates included) by (page, MCID).
+    mcid_owner_refs: dict[tuple[tuple[int, int], int], list[tuple[int, int]]] = defaultdict(list)
     heading_levels: list[int] = []
     saw_unnumbered_h = False
 
@@ -1682,17 +1684,33 @@ def _check_structure_and_content(pdf: pikepdf.Pdf, tree: Any) -> dict[str, Any]:
                     return max(1, int(d[key]))
             return 1
 
-        def walk(node: Any, inherited_pg: tuple[int, int] | None = None) -> None:
+        def walk(
+            node: Any,
+            inherited_pg: tuple[int, int] | None = None,
+            parent: Dictionary | None = None,
+        ) -> None:
             nonlocal bad_th_scope, irregular_tables, saw_unnumbered_h
             if not isinstance(node, Dictionary):
                 return
-            if node.objgen != (0, 0):
-                if node.objgen in visited:
-                    return
-                visited.add(node.objgen)
             is_elem = node.get("/Type") == Name("/StructElem") or (
                 node.get("/Type") != Name("/StructTreeRoot") and isinstance(node.get("/S"), Name)
             )
+            if node.objgen != (0, 0):
+                if node.objgen in visited:
+                    if is_elem:
+                        mcid_errors.append(
+                            f"StructElem {node.objgen[0]} is reachable from more than one parent "
+                            "or position (shared or cyclic structure)."
+                        )
+                    return
+                visited.add(node.objgen)
+            if is_elem and node.objgen != (0, 0) and parent is not None and parent.objgen != (0, 0):
+                bound = node.get("/P")
+                if not isinstance(bound, Dictionary) or bound.objgen != parent.objgen:
+                    mcid_errors.append(
+                        f"StructElem {node.objgen[0]} /P does not name the structure element that "
+                        "actually holds it (invalid parent binding)."
+                    )
             cur_pg = inherited_pg
             pg_obj = node.get("/Pg")
             if isinstance(pg_obj, Dictionary) and pg_obj.objgen != (0, 0):
@@ -1745,6 +1763,7 @@ def _check_structure_and_content(pdf: pikepdf.Pdf, tree: Any) -> dict[str, Any]:
                 if _is_int(item):
                     if is_elem and node.objgen != (0, 0) and cur_pg is not None:
                         elem_mcids[node.objgen].add((cur_pg, int(item)))
+                        mcid_owner_refs[(cur_pg, int(item))].append(node.objgen)
                     else:
                         mcid_errors.append(f"Integer MCID {item} missing owning StructElem or /Pg.")
                 elif isinstance(item, Dictionary):
@@ -1754,6 +1773,7 @@ def _check_structure_and_content(pdf: pikepdf.Pdf, tree: Any) -> dict[str, Any]:
                         pg_gen = mcr_pg.objgen if isinstance(mcr_pg, Dictionary) and mcr_pg.objgen != (0, 0) else cur_pg
                         if is_elem and node.objgen != (0, 0) and _is_int(mcr_mcid) and pg_gen is not None:
                             elem_mcids[node.objgen].add((pg_gen, int(mcr_mcid)))
+                            mcid_owner_refs[(pg_gen, int(mcr_mcid))].append(node.objgen)
                         else:
                             mcid_errors.append("Invalid /MCR entry in /StructElem /K.")
                     elif item.get("/Type") == Name("/OBJR"):
@@ -1773,7 +1793,7 @@ def _check_structure_and_content(pdf: pikepdf.Pdf, tree: Any) -> dict[str, Any]:
                             objr_page,
                         ))
                     else:
-                        walk(item, cur_pg)
+                        walk(item, cur_pg, node if is_elem or node.get("/Type") == Name("/StructTreeRoot") else None)
 
         walk(tree)
 
@@ -1852,6 +1872,12 @@ def _check_structure_and_content(pdf: pikepdf.Pdf, tree: Any) -> dict[str, Any]:
                     mcid_errors.append(f"Page {p_idx + 1} /StructParents {int(sp)} missing array in /ParentTree.")
                 else:
                     for mcid in sorted(page_mcids):
+                        ref_count = len(mcid_owner_refs.get((page_gen, mcid), []))
+                        if has_tree and ref_count != 1:
+                            mcid_errors.append(
+                                f"Page {p_idx + 1} MCID {mcid} has {ref_count} owner references in the "
+                                "structure tree (must be exactly one)."
+                            )
                         if mcid < 0 or mcid >= len(pt_entry):
                             mcid_errors.append(f"Page {p_idx + 1} MCID {mcid} out of bounds in /ParentTree.")
                             continue
@@ -1908,6 +1934,7 @@ def apply_accessible_tagging(
     headings: list[dict[str, Any]] | None = None,
     tables: list[dict[str, Any]] | None = None,
     reading_order: list[str] | None = None,
+    page_langs: list[str | None] | None = None,
 ) -> dict[str, Any]:
     """Attach genuine PDF/UA-1 structural tagging to an open `pikepdf.Pdf` in place.
 
@@ -1915,6 +1942,10 @@ def apply_accessible_tagging(
     unembedded, Unicode mappings are missing, content cannot be safely tagged
     without blanket wrappers or artifacting, or explicit heading/table metadata
     does not match actual page content.
+
+    `page_langs` optionally declares each page's natural language (one entry per page, `None`
+    for undeclared). A declared language is written as `/Lang` on that page's `/Sect`, so a
+    mixed-language binder keeps each page's language under the document `/Lang`.
     """
     if pdf.is_encrypted:
         raise AccessibleExportRefusal("ENCRYPTED_PDF", "Encrypted PDFs cannot be tagged for PDF/UA-1.")
@@ -2236,6 +2267,11 @@ def apply_accessible_tagging(
             T=reading_order[p_idx] if reading_order and p_idx < len(reading_order) else f"Page {p_idx + 1}",
             K=Array([]),
         ))
+        declared_page_lang = (
+            page_langs[p_idx] if page_langs and p_idx < len(page_langs) else None
+        )
+        if isinstance(declared_page_lang, str) and declared_page_lang.strip():
+            sect[Name("/Lang")] = declared_page_lang.strip()
         sect_kids: Array = sect["/K"]
 
         # Build leaf items in reading order and map every TextOp -> owning LeafItem
@@ -2381,7 +2417,20 @@ def apply_accessible_tagging(
 
                 sect_kids.append(tbl_elem)
 
-        # Decide wrap spans: whole BT..ET when all ops in BT..ET belong to one leaf; else per-op inside BT..ET
+        # Decide wrap spans. A whole BT..ET block shares ONE MCID, so it may be wrapped only when
+        # every member belongs to one leaf AND the members are a contiguous run of that leaf's
+        # intended reading order, listed there in the same order as the content stream paints
+        # them. A block painted lower line first, or one interleaved with another block, would
+        # otherwise be read in stream order instead of reading order. Such blocks are tagged
+        # per text operation inside BT..ET, which leaves the painted output untouched.
+        leaf_reading_order: dict[int, list[_TextOp]] = {
+            id(leaf): sorted(leaf.ops, key=lambda x: (x.vy_pt, x.vx_pt, x.inst_idx))
+            for leaf in leaves_in_order
+        }
+        leaf_position: dict[int, dict[int, int]] = {
+            key: {o.inst_idx: pos for pos, o in enumerate(ordered)}
+            for key, ordered in leaf_reading_order.items()
+        }
         bt_ops: dict[int, list[_TextOp]] = {}
         for leaf in leaves_in_order:
             for o in leaf.ops:
@@ -2390,8 +2439,15 @@ def apply_accessible_tagging(
         whole_bt_leaf: dict[int, _LeafItem] = {}
         for bt_idx, ops_in_bt in bt_ops.items():
             owner_ids = {id(op_to_leaf[o.inst_idx]) for o in ops_in_bt}
-            if len(owner_ids) == 1 and bt_idx in plan.bt_et_spans:
-                whole_bt_leaf[bt_idx] = op_to_leaf[ops_in_bt[0].inst_idx]
+            if len(owner_ids) != 1 or bt_idx not in plan.bt_et_spans:
+                continue
+            owner = op_to_leaf[ops_in_bt[0].inst_idx]
+            positions = [
+                leaf_position[id(owner)][o.inst_idx]
+                for o in sorted(ops_in_bt, key=lambda x: x.inst_idx)
+            ]
+            if positions == list(range(positions[0], positions[0] + len(positions))):
+                whole_bt_leaf[bt_idx] = owner
 
         # Assign unique contiguous integer MCIDs 0..M-1 in strict reading order
         start_spans: dict[int, tuple[Name, int]] = {}
@@ -2400,7 +2456,7 @@ def apply_accessible_tagging(
         emitted_whole_bts: set[int] = set()
 
         for leaf in leaves_in_order:
-            for o in sorted(leaf.ops, key=lambda x: (x.vy_pt, x.vx_pt, x.inst_idx)):
+            for o in leaf_reading_order[id(leaf)]:
                 if o.bt_idx in whole_bt_leaf:
                     if o.bt_idx in emitted_whole_bts:
                         continue
