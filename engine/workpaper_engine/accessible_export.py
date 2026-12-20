@@ -1531,10 +1531,19 @@ def _audit_annotations(
                 body_text = _plain_pdf_text(annot.get("/Contents"))
                 if len(expected) > 1 and elem_alt is None:
                     errors.append(f"{label} popup has no accessible text (the /Annot element lacks /Alt).")
-                elif elem_alt is not None and (
-                    body_text is None or _plain_pdf_text(elem_alt) != body_text
-                ):
-                    errors.append(f"{label} /Annot element /Alt is stale (it is not the exact note /Contents).")
+                elif elem_alt is not None and len(expected) > 1:
+                    if body_text is None or _plain_pdf_text(elem_alt) != body_text:
+                        errors.append(
+                            f"{label} /Annot element /Alt is stale (it is not the exact note /Contents)."
+                        )
+                elif elem_alt is not None:
+                    # Standalone note (no popup): an independent, meaningful description is
+                    # legitimate and preserved verbatim; only unreadable or empty text fails.
+                    alt_text = _plain_pdf_text(elem_alt)
+                    if alt_text is None or not _meaningful_text(alt_text):
+                        errors.append(
+                            f"{label} /Annot element /Alt is malformed (it is not meaningful text)."
+                        )
         check_struct_parent(label, annot, gen, refs)
 
     popup_gens_by_page: dict[int, set[tuple[int, int]]] = defaultdict(set)

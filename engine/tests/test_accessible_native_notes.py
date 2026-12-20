@@ -612,8 +612,12 @@ def _alt_stale_after_body_edit(pdf, a, b, c):
     a[Name("/Contents")] = String("Edited after export.")
 
 
-def _alt_on_plain_note_stale(pdf, a, b, c):
-    elem_of(pdf, b)[Name("/Alt")] = String("Not the body.")
+def _alt_on_plain_note_blank(pdf, a, b, c):
+    elem_of(pdf, b)[Name("/Alt")] = String("   ")
+
+
+def _alt_on_plain_note_not_text(pdf, a, b, c):
+    elem_of(pdf, b)[Name("/Alt")] = Name("/NotText")
 
 
 def _ap_empty_normal(pdf, a, b, c):
@@ -671,7 +675,9 @@ REOPEN_CASES = [
     pytest.param(_alt_stale, "annotations_tagged", r"/Alt is stale", id="stale-alt"),
     pytest.param(_alt_missing, "annotations_tagged", r"popup has no accessible text", id="missing-alt"),
     pytest.param(_alt_stale_after_body_edit, "annotations_tagged", r"/Alt is stale", id="alt-after-body-edit"),
-    pytest.param(_alt_on_plain_note_stale, "annotations_tagged", r"/Alt is stale", id="stale-alt-plain-note"),
+    pytest.param(_alt_on_plain_note_blank, "annotations_tagged", r"/Alt is malformed", id="blank-alt-plain-note"),
+    pytest.param(_alt_on_plain_note_not_text, "annotations_tagged", r"/Alt is malformed",
+                 id="non-text-alt-plain-note"),
     pytest.param(_ap_empty_normal, "annotations_tagged", r"empty /AP /N dictionary", id="empty-normal-appearance"),
     pytest.param(_ap_state_dictionary, "annotations_tagged", r"appearance-state dictionary",
                  id="state-dictionary-appearance"),
@@ -1389,6 +1395,42 @@ def test_popup_objr_without_accessible_text_is_rejected_on_reopen(tmp_path):
     report = validate_pdfua_structural(broken.read_bytes())
     assert report["passed"] is False
     assert "popup has no accessible text" in failing(report)["annotations_tagged"]
+
+
+def test_standalone_note_independent_alt_is_preserved_verbatim_and_reopens(tmp_path):
+    """A standalone note's own distinct, meaningful /Alt survives preservation unchanged."""
+    _, out, _ = accessible_fixture(tmp_path)
+    tagged = tmp_path / "tagged.pdf"
+    custom_alt = "Callout flagging the lead sheet tie-out for reviewer follow-up."
+    with pikepdf.open(out) as pdf:
+        _, b, _ = notes_of(pdf)
+        assert "/Popup" not in b
+        contents = str(b.Contents)
+        assert custom_alt != contents
+        elem_of(pdf, b)[Name("/Alt")] = String(custom_alt)
+        pdf.save(tagged)
+    assert validate_pdfua_structural(tagged.read_bytes())["passed"] is True
+
+    preserved = tmp_path / "preserved.pdf"
+    export_binder(binder_spec(tagged, preserved))
+    assert validate_pdfua_structural(preserved.read_bytes())["passed"] is True
+    with pikepdf.open(preserved) as pdf:
+        notes = notes_of(pdf)
+        match = [n for n in notes if str(n.Contents) == contents]
+        assert len(match) == 1
+        assert str(elem_of(pdf, match[0]).Alt) == custom_alt
+        assert str(match[0].Contents) == contents
+
+
+def test_popup_note_alt_must_still_equal_contents_even_if_meaningful(tmp_path):
+    _, out, _ = accessible_fixture(tmp_path)
+    broken = tmp_path / "broken.pdf"
+    with pikepdf.open(out) as pdf:
+        elem_of(pdf, notes_of(pdf)[0])[Name("/Alt")] = String("A different but meaningful description.")
+        pdf.save(broken)
+    report = validate_pdfua_structural(broken.read_bytes())
+    assert report["passed"] is False
+    assert "/Alt is stale" in failing(report)["annotations_tagged"]
 
 
 def test_existing_vector_font_and_content_protections_still_apply_with_notes(tmp_path):
