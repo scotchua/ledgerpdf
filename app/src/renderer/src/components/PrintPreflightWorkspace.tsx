@@ -108,7 +108,7 @@ export function PrintPreflightWorkspace({
               <h3>Outcome: {result.outcome}</h3>
               <p>
                 Physical print job submitted: <strong>{result.printed ? 'Yes' : 'No'}</strong> ·{' '}
-                Temp file cleaned up: <strong>{result.cleanedUp ? 'Yes' : 'Scheduled on close'}</strong>
+                Temp file cleaned up: <strong>{result.cleanedUp ? 'Yes' : 'No, not all removed yet'}</strong>
               </p>
               {result.printed && (
                 <p>

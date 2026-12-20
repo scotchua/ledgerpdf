@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, lstat, mkdtemp, readFile, rm, rmdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -37,10 +37,18 @@ export interface InteractivePrintRequest {
   pages: number
 }
 
-export type InteractivePrintResult =
+export type InteractivePrintResult = (
   | { status: 'submitted' }
   | { status: 'cancelled' }
   | { status: 'failed'; reason: string }
+) & {
+  /**
+   * Set to false only when the adapter made a private copy of the spool and
+   * could not remove it. Absent means there is nothing left behind. It never
+   * changes the status above: a submitted job stays submitted.
+   */
+  privateCopyRemoved?: boolean
+}
 
 export type InteractivePrintAvailability = { available: true } | { available: false; reason: string }
 
@@ -54,6 +62,13 @@ export interface InteractivePrintAdapter {
    * cancelled, or failed). The caller deletes the spool after this settles.
    */
   print(request: InteractivePrintRequest): Promise<InteractivePrintResult>
+  /**
+   * Retries removal of private copies an earlier print could not remove. Never
+   * touches a copy that is still in use. Resolves true when none are left.
+   */
+  cleanupLeftovers?(): Promise<boolean>
+  /** Private copies this adapter has made and not yet confirmed removed (in use or left over). */
+  pendingPrivateCopies?(): number
 }
 
 /** The slice of Electron's WebFrameMain the readiness check reads. */
@@ -115,7 +130,45 @@ export interface ElectronPdfPrintOptions {
   viewerSettleMs?: number
   /** Gap between probes while the viewer still reports loading. A frame event wakes the loop sooner. */
   viewerPollMs?: number
+  /**
+   * Test seam for removing the private copy. Receives the copy file and its
+   * folder, both created by this adapter. Defaults to removing the file and then
+   * the (then empty) folder, never anything else. The result is always checked
+   * against the disk, so a seam that returns without removing is reported.
+   */
+  removeCopy?: (folder: string, file: string) => Promise<void>
 }
+
+type FileId = { dev: bigint; ino: bigint }
+
+/** One private copy folder this adapter made, tracked until it is confirmed gone. */
+interface PrivateCopy {
+  folder: string
+  file: string
+  /** Identity of the folder and file as created. Null only if it could not be read. */
+  folderId: FileId | null
+  fileId: FileId | null
+  /** True while a print window may still be reading the copy. Retries never touch it. */
+  inUse: boolean
+  /** In-flight removal shared by every caller. */
+  removal: Promise<boolean> | null
+}
+
+const defaultRemoveCopy = async (folder: string, file: string): Promise<void> => {
+  await rm(file, { force: true })
+  await rmdir(folder)
+}
+
+async function readId(target: string): Promise<{ id: FileId; isDirectory: boolean; isFile: boolean } | 'absent' | 'error'> {
+  try {
+    const info = await lstat(target, { bigint: true })
+    return { id: { dev: info.dev, ino: info.ino }, isDirectory: info.isDirectory(), isFile: info.isFile() }
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ENOENT' ? 'absent' : 'error'
+  }
+}
+
+const sameId = (a: FileId, b: FileId): boolean => a.dev === b.dev && a.ino === b.ino
 
 /** Chromium's built-in PDF viewer extension. Its frame appears under the PDF document. */
 export const PDF_VIEWER_EXTENSION_ID = 'mhjfbmdgcfjbbpaeojofohoefgiehjai'
@@ -433,10 +486,51 @@ export function createElectronPdfPrintAdapter(options: ElectronPdfPrintOptions):
     return { available: true }
   }
 
-  return {
-    id: 'electron-pdf-viewer-system-dialog',
-    isAvailable,
-    async print(request: InteractivePrintRequest): Promise<InteractivePrintResult> {
+  const removeCopy = options.removeCopy ?? defaultRemoveCopy
+  const copies = new Map<string, PrivateCopy>()
+
+  /**
+   * One removal attempt. True only when the copy is confirmed gone. A folder
+   * that is no longer the one this adapter created (replaced by something else)
+   * is left alone and is not ours to report. Only the copy file and its empty
+   * folder are ever removed, never anything else that may sit beside them.
+   */
+  const attemptRemoval = async (copy: PrivateCopy): Promise<boolean> => {
+    const folder = await readId(copy.folder)
+    if (folder === 'absent') return true
+    if (folder === 'error') return false
+    if (!folder.isDirectory || (copy.folderId && !sameId(folder.id, copy.folderId))) return true
+    const file = await readId(copy.file)
+    if (file === 'error') return false
+    if (file !== 'absent' && copy.fileId && (!file.isFile || !sameId(file.id, copy.fileId))) return false
+    try {
+      await removeCopy(copy.folder, copy.file)
+    } catch {
+      // The disk decides below.
+    }
+    return (await readId(copy.folder)) === 'absent'
+  }
+
+  const removeTracked = (copy: PrivateCopy): Promise<boolean> => {
+    if (copy.removal) return copy.removal
+    const removal = attemptRemoval(copy)
+      .catch(() => false)
+      .then((removed) => {
+        if (removed) copies.delete(copy.folder)
+        copy.removal = null
+        return removed
+      })
+    copy.removal = removal
+    return removal
+  }
+
+  const cleanupLeftovers = async (): Promise<boolean> => {
+    await Promise.all([...copies.values()].filter((copy) => !copy.inUse).map((copy) => removeTracked(copy)))
+    return [...copies.values()].every((copy) => copy.inUse)
+  }
+
+  const core = {
+    async run(request: InteractivePrintRequest, ctx: { privateCopyRemoved: boolean }): Promise<InteractivePrintResult> {
       const availability = isAvailable()
       if (!availability.available) return { status: 'failed', reason: availability.reason }
       if (!Number.isInteger(request.pages) || request.pages < 1) {
@@ -464,14 +558,21 @@ export function createElectronPdfPrintAdapter(options: ElectronPdfPrintOptions):
       // The pathname can be swapped after the hash, so the window never loads
       // request.pdfPath. It loads a private read-only copy of the bytes that
       // were just hashed, and the copy is read back and hashed again.
-      let copyDir: string | null = null
+      let copy: PrivateCopy | null = null
       let win: PrintWindowLike | null = null
       let viewer: ReturnType<typeof watchPdfViewer> | null = null
       try {
-        copyDir = await mkdtemp(path.join(tmpdir(), 'ledgerpdf-print-view-'))
-        await chmod(copyDir, 0o700).catch(() => undefined)
+        const copyDir = await mkdtemp(path.join(tmpdir(), 'ledgerpdf-print-view-'))
         const spoolPath = path.join(copyDir, 'print-vector.pdf')
+        // Tracked from the moment the folder exists, so every outcome reports its removal.
+        copy = { folder: copyDir, file: spoolPath, folderId: null, fileId: null, inUse: true, removal: null }
+        copies.set(copyDir, copy)
+        const madeFolder = await readId(copyDir)
+        if (madeFolder !== 'absent' && madeFolder !== 'error') copy.folderId = madeFolder.id
+        await chmod(copyDir, 0o700).catch(() => undefined)
         await writeFile(spoolPath, bytes, { flag: 'wx', mode: 0o400 })
+        const madeFile = await readId(spoolPath)
+        if (madeFile !== 'absent' && madeFile !== 'error') copy.fileId = madeFile.id
         if (sha256Hex(await readFile(spoolPath)) !== request.sha256) {
           return { status: 'failed', reason: 'The private print copy did not match the verified bytes; nothing was sent to print.' }
         }
@@ -532,10 +633,35 @@ export function createElectronPdfPrintAdapter(options: ElectronPdfPrintOptions):
       } catch (err) {
         return { status: 'failed', reason: (err as Error).message || 'The system print dialog failed.' }
       } finally {
-        if (viewer) viewer.dispose()
-        if (win && !win.isDestroyed()) win.destroy()
-        if (copyDir) await rm(copyDir, { recursive: true, force: true }).catch(() => undefined)
+        try {
+          if (viewer) viewer.dispose()
+        } catch {
+          // Cleanup below must still run.
+        }
+        try {
+          if (win && !win.isDestroyed()) win.destroy()
+        } catch {
+          // Cleanup below must still run.
+        }
+        if (copy) {
+          // The window is gone, so the copy is no longer in use. A failed removal
+          // is reported to the caller and stays tracked for a later retry.
+          copy.inUse = false
+          ctx.privateCopyRemoved = await removeTracked(copy)
+        }
       }
+    }
+  }
+
+  return {
+    id: 'electron-pdf-viewer-system-dialog',
+    isAvailable,
+    cleanupLeftovers,
+    pendingPrivateCopies: () => copies.size,
+    async print(request: InteractivePrintRequest): Promise<InteractivePrintResult> {
+      const ctx = { privateCopyRemoved: true }
+      const result = await core.run(request, ctx)
+      return ctx.privateCopyRemoved ? result : { ...result, privateCopyRemoved: false }
     }
   }
 }

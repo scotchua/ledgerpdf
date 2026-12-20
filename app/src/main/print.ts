@@ -112,13 +112,40 @@ async function disposeSpool(spoolId: string, opts: { deferIfClaimed?: boolean } 
   return removal
 }
 
+/** Adapters whose leftover private copies are retried by cleanup (including before quit). */
+const registeredAdapters = new Set<InteractivePrintAdapter>()
+
+/**
+ * Retries every spool folder and every private copy an earlier print could not
+ * remove. Both are always attempted. A private copy still in use is never touched.
+ */
 export async function cleanupPendingPrintSpools(): Promise<void> {
   const ids = [...pendingSpools.keys()]
-  await Promise.all(ids.map((id) => disposeSpool(id)))
+  await Promise.all([
+    ...ids.map((id) => disposeSpool(id)),
+    ...[...registeredAdapters].map((adapter) => Promise.resolve(adapter.cleanupLeftovers?.()).catch(() => false))
+  ])
 }
 
 export function pendingPrintSpoolCount(): number {
   return pendingSpools.size
+}
+
+/** Private print copies not yet confirmed removed (in use or left over). */
+export function pendingPrivateCopyCount(): number {
+  let total = 0
+  for (const adapter of registeredAdapters) total += adapter.pendingPrivateCopies?.() ?? 0
+  return total
+}
+
+/** Fixed text, never a path or file name. */
+const CLEANUP_WARNING =
+  'Warning: a temporary print file could not be removed yet. LedgerPDF will try again when it closes.'
+
+/** A result that says it cleaned up must have; otherwise the person is told, whatever the outcome. */
+function withCleanupWarning(result: PrintExecuteResult): PrintExecuteResult {
+  if (result.cleanedUp) return result
+  return { ...result, reason: result.reason ? `${result.reason} ${CLEANUP_WARNING}` : CLEANUP_WARNING }
 }
 
 function nextDevCapturePath(): string | null | undefined {
@@ -205,6 +232,7 @@ export function registerPrintIpc({
 }: Dependencies): void {
   const printAdapter: InteractivePrintAdapter =
     systemPrint ?? createElectronPdfPrintAdapter({ electron: { BrowserWindow, session } as unknown as ElectronPrintHost })
+  registeredAdapters.add(printAdapter)
 
   if (!quitHookRegistered && app && typeof app.on === 'function') {
     quitHookRegistered = true
@@ -292,12 +320,12 @@ export function registerPrintIpc({
     if (entry.claimed) {
       throw new Error('This print copy is already in use. Run Print preflight again for another print.')
     }
-    if (action === 'cancel') return executeAction(entry, spoolId, action, dpiRaw, captureOutputRaw)
+    if (action === 'cancel') return withCleanupWarning(await executeAction(entry, spoolId, action, dpiRaw, captureOutputRaw))
 
     // Single use: the first non-cancel action owns the spool until it finishes.
     entry.claimed = true
     try {
-      return await executeAction(entry, spoolId, action, dpiRaw, captureOutputRaw)
+      return withCleanupWarning(await executeAction(entry, spoolId, action, dpiRaw, captureOutputRaw))
     } catch (err) {
       // A refusal before any consumer touched the spool (for example an
       // unauthorized output path) leaves it available for a corrected retry,
@@ -448,10 +476,14 @@ export function registerPrintIpc({
       }
     }
 
+    // Whether the adapter's own private copy was removed. It attempts that itself
+    // before it settles; a copy it could not remove stays tracked for a retry.
+    let privateCopyRemoved = true
     const systemResult = await (async (): Promise<PrintExecuteResult> => {
       try {
         const verified = await verifyExactSpool(entry)
         const result = await printAdapter.print({ pdfPath: entry.pdf, sha256: verified.sha256, pages: entry.pages })
+        if (result.privateCopyRemoved === false) privateCopyRemoved = false
         const rasterNote = verified.rasterWrappedPages.length
           ? ` Page(s) ${verified.rasterWrappedPages.join(', ')} are scanned images in the source and print as images; this is not a fully vector print.`
           : ''
@@ -501,8 +533,10 @@ export function registerPrintIpc({
       }
     })()
     // The adapter has settled, so the consumer is finished with the file.
-    // cleanedUp reports the real removal, never an assumption.
-    return { ...systemResult, cleanedUp: await disposeSpool(spoolId) }
+    // The spool removal is attempted whatever the print outcome or the private copy result.
+    // cleanedUp is true only when both removals succeeded; the outcome above is not changed by it.
+    const spoolRemoved = await disposeSpool(spoolId)
+    return { ...systemResult, cleanedUp: spoolRemoved && privateCopyRemoved }
   }
 
   /**

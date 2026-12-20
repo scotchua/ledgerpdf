@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -1618,6 +1619,256 @@ async function main() {
         assert.equal(result.status, 'failed')
         assert.equal(state.windows.length, 0)
       }
+
+      // PRINT-2: a private copy that cannot be removed is reported, kept and retried.
+      // The removal seam either rejects or returns without removing; the disk decides.
+      const privateCopyRig = (mode) => {
+        const rig = { failing: true, log: [] }
+        rig.remove = async (folder) => {
+          rig.log.push(folder)
+          if (rig.failing && mode === 'rejects') throw new Error('EBUSY: simulated locked private copy')
+          if (rig.failing) return
+          rmSync(folder, { recursive: true, force: true })
+        }
+        return rig
+      }
+      const newCopies = (before) => viewerCopies().filter((n) => !before.includes(n)).map((n) => path.join(tmpdir(), n))
+      const CLEANUP_WARNING = /temporary print file could not be removed/
+
+      check('failed private copy removal is reported on every outcome, with and without a spool failure, then recovers')
+      {
+        const copyCases = [
+          { name: 'submitted', host: {}, outcome: 'printed', printed: true, reason: /handed to the system print dialog/ },
+          {
+            name: 'cancelled in dialog',
+            host: { printResult: { success: false, failureReason: 'cancelled' } },
+            outcome: 'cancelled',
+            printed: false,
+            reason: /dialog was cancelled/
+          },
+          {
+            name: 'failed in dialog',
+            host: { printResult: { success: false, failureReason: 'Printer offline' } },
+            outcome: 'failed',
+            printed: false,
+            reason: /Printer offline/
+          },
+          { name: 'viewer refusal', host: { probe: () => 'viewer ready' }, outcome: 'failed', printed: false, reason: /not recognize/ }
+        ]
+        for (const cc of copyCases) {
+          for (const mode of ['rejects', 'leaves folder']) {
+            for (const spoolFails of [false, true]) {
+              const label = `${cc.name}, copy removal ${mode}${spoolFails ? ', spool removal fails too' : ''}`
+              const before = viewerCopies()
+              const rig = privateCopyRig(mode)
+              const { host } = makeHost(cc.host)
+              const adapter = sys.createElectronPdfPrintAdapter({
+                electron: host,
+                platform: 'darwin',
+                viewerReadyTimeoutMs: 2000,
+                viewerPollMs: 5,
+                removeCopy: rig.remove
+              })
+              let spoolFailing = spoolFails
+              const h = setup({
+                adapter,
+                removeFolder: async (folder) => {
+                  if (spoolFailing) throw new Error('EBUSY: simulated locked spool')
+                  rmSync(folder, { recursive: true, force: true })
+                }
+              })
+              const ev = makeFakeEvent(91)
+              const prepared = await h.prepare(ev)
+              const spoolFolder = path.dirname(h.exportedPaths[0])
+              const result = await h.execute(ev, { spoolId: prepared.spoolId, action: 'system_print' })
+
+              // The outcome is reported on its own; the cleanup never rewrites it.
+              assert.equal(result.outcome, cc.outcome, label)
+              assert.equal(result.printed, cc.printed, label)
+              assert.match(result.reason, cc.reason, label)
+              assert.equal(result.cleanedUp, false, `${label}: both removals must succeed for cleanedUp`)
+              // The person is warned with fixed text, never a path.
+              assert.match(result.reason, CLEANUP_WARNING, label)
+              assert.ok(!result.reason.includes(tmpdir()) && !/ledgerpdf/.test(result.reason), `${label}: no path in the warning`)
+              assert.ok(!/Scheduled on close/.test(result.reason), label)
+              // Both removals were attempted: the spool is gone unless its own removal failed.
+              const copies = newCopies(before)
+              assert.equal(copies.length, 1, `${label}: the private copy is still there`)
+              assert.equal(existsSync(spoolFolder), spoolFails, label)
+              assert.equal(h.mod.pendingPrintSpoolCount(), spoolFails ? 1 : 0, label)
+              assert.equal(adapter.pendingPrivateCopies(), 1, label)
+              assert.equal(h.mod.pendingPrivateCopyCount(), 1, label)
+              assert.ok(rig.log.length >= 1, `${label}: the copy removal was attempted`)
+
+              // A retry while the removals still fail does not claim success.
+              await h.mod.cleanupPendingPrintSpools()
+              assert.equal(adapter.pendingPrivateCopies(), 1, `${label}: still tracked after a failed retry`)
+              assert.equal(existsSync(copies[0]), true, label)
+              assert.equal(h.mod.pendingPrintSpoolCount(), spoolFails ? 1 : 0, label)
+
+              // Actual recovery: through cleanup, or through before-quit.
+              rig.failing = false
+              spoolFailing = false
+              if (mode === 'rejects') {
+                await h.mod.cleanupPendingPrintSpools()
+              } else {
+                h.quit()
+                await waitFor(
+                  () => h.mod.pendingPrintSpoolCount() === 0 && h.mod.pendingPrivateCopyCount() === 0,
+                  `before-quit cleanup (${label})`
+                )
+              }
+              assert.equal(adapter.pendingPrivateCopies(), 0, label)
+              assert.equal(h.mod.pendingPrivateCopyCount(), 0, label)
+              assert.equal(h.mod.pendingPrintSpoolCount(), 0, label)
+              assert.equal(existsSync(copies[0]), false, `${label}: the private copy is gone after recovery`)
+              assert.equal(existsSync(spoolFolder), false, label)
+              assert.deepEqual(viewerCopies(), before, label)
+            }
+          }
+        }
+      }
+
+      check('private copy removal succeeds: no warning and cleanedUp is true only with the spool removed')
+      {
+        const before = viewerCopies()
+        const { host } = makeHost()
+        const adapter = sys.createElectronPdfPrintAdapter({ electron: host, platform: 'darwin', viewerReadyTimeoutMs: 2000, viewerPollMs: 5 })
+        const h = setup({ adapter })
+        const ev = makeFakeEvent(92)
+        const prepared = await h.prepare(ev)
+        const result = await h.execute(ev, { spoolId: prepared.spoolId, action: 'system_print' })
+        assert.equal(result.outcome, 'printed')
+        assert.equal(result.cleanedUp, true)
+        assert.ok(!CLEANUP_WARNING.test(result.reason))
+        assert.equal(adapter.pendingPrivateCopies(), 0)
+        assert.deepEqual(viewerCopies(), before)
+      }
+
+      check('cancel before the dialog warns when the spool removal fails')
+      {
+        let failing = true
+        const adapter = makeAdapter()
+        const h = setup({
+          adapter,
+          removeFolder: async (folder) => {
+            if (failing) throw new Error('EBUSY: simulated locked spool')
+            rmSync(folder, { recursive: true, force: true })
+          }
+        })
+        const ev = makeFakeEvent(93)
+        const prepared = await h.prepare(ev)
+        const result = await h.execute(ev, { spoolId: prepared.spoolId, action: 'cancel' })
+        assert.equal(result.outcome, 'cancelled')
+        assert.equal(result.cleanedUp, false)
+        assert.match(result.reason, /Print cancelled/)
+        assert.match(result.reason, CLEANUP_WARNING)
+        assert.ok(!result.reason.includes(tmpdir()))
+        failing = false
+        await h.mod.cleanupPendingPrintSpools()
+        assert.equal(h.mod.pendingPrintSpoolCount(), 0)
+      }
+
+      check('private copy retry never touches a copy that is still in use')
+      {
+        const before = viewerCopies()
+        const rig = privateCopyRig('rejects')
+        let hook = null
+        const made = makeHost({
+          probe: async () => {
+            if (hook) await hook()
+            return probeJson()
+          }
+        })
+        const adapter = sys.createElectronPdfPrintAdapter({
+          electron: made.host,
+          platform: 'darwin',
+          viewerReadyTimeoutMs: 2000,
+          viewerPollMs: 5,
+          removeCopy: rig.remove
+        })
+        const first = await adapter.print(request)
+        assert.deepEqual(first, { status: 'submitted', privateCopyRemoved: false })
+        const [folderA] = newCopies(before)
+        assert.ok(folderA)
+        assert.equal(adapter.pendingPrivateCopies(), 1)
+        rig.failing = false
+
+        // A second print is open (its copy in use) when the retry runs.
+        let snapshot = null
+        hook = async () => {
+          const folderB = path.dirname(fileURLToPath(made.state.windows.at(-1).loadedUrl))
+          assert.notEqual(folderB, folderA)
+          const settled = await adapter.cleanupLeftovers()
+          snapshot = { settled, log: [...rig.log], bExists: existsSync(folderB), aExists: existsSync(folderA), folderB }
+        }
+        const second = await adapter.print(request)
+        assert.deepEqual(second, { status: 'submitted' })
+        assert.ok(snapshot, 'the retry ran while the second print was open')
+        assert.equal(snapshot.settled, true, 'the earlier leftover was removed by the retry')
+        assert.equal(snapshot.aExists, false)
+        assert.equal(snapshot.bExists, true, 'the copy in use was not removed')
+        assert.ok(snapshot.log.every((f) => f === folderA), 'the retry only attempted the leftover, not the copy in use')
+        assert.ok(rig.log.includes(snapshot.folderB), 'the copy in use is removed by its own print once finished')
+        assert.equal(adapter.pendingPrivateCopies(), 0)
+        assert.deepEqual(viewerCopies(), before)
+      }
+
+      check('private copy retry never deletes an unrelated replacement')
+      {
+        for (const kind of ['folder', 'symlink', 'file']) {
+          if (kind === 'symlink' && process.platform === 'win32') continue
+          const before = viewerCopies()
+          const rig = privateCopyRig('rejects')
+          const { host } = makeHost()
+          const adapter = sys.createElectronPdfPrintAdapter({
+            electron: host,
+            platform: 'darwin',
+            viewerReadyTimeoutMs: 2000,
+            viewerPollMs: 5,
+            removeCopy: rig.remove
+          })
+          const result = await adapter.print(request)
+          assert.deepEqual(result, { status: 'submitted', privateCopyRemoved: false }, kind)
+          const [folderA] = newCopies(before)
+          const attempts = rig.log.length
+          rig.failing = false
+          const decoy = path.join(workDir, `replacement-decoy-${kind}`)
+          let keep
+          if (kind === 'file') {
+            // Our copy file is moved aside (so the new file cannot reuse its identity) and another file takes its name.
+            renameSync(path.join(folderA, 'print-vector.pdf'), path.join(folderA, 'original.bin'))
+            keep = path.join(folderA, 'print-vector.pdf')
+            writeFileSync(keep, 'unrelated')
+          } else {
+            renameSync(folderA, `${folderA}.moved`)
+            if (kind === 'folder') {
+              mkdirSync(folderA, { mode: 0o700 })
+              keep = path.join(folderA, 'keep.txt')
+            } else {
+              mkdirSync(decoy, { recursive: true })
+              symlinkSync(decoy, folderA)
+              keep = path.join(decoy, 'keep.txt')
+            }
+            writeFileSync(keep, 'unrelated')
+          }
+          const settled = await adapter.cleanupLeftovers()
+          assert.equal(rig.log.length, attempts, `${kind}: no removal was attempted on something this adapter did not create`)
+          assert.equal(readFileSync(keep, 'utf8'), 'unrelated', `${kind}: the replacement is untouched`)
+          if (kind === 'file') {
+            // Something is still in our folder, so the folder cannot be reported removed.
+            assert.equal(settled, false)
+            assert.equal(adapter.pendingPrivateCopies(), 1)
+          } else {
+            assert.equal(settled, true, `${kind}: our copy is gone, nothing else is ours`)
+            assert.equal(adapter.pendingPrivateCopies(), 0)
+          }
+          for (const leftover of [folderA, `${folderA}.moved`, decoy]) rmSync(leftover, { recursive: true, force: true })
+          assert.deepEqual(viewerCopies(), before, kind)
+          assert.equal(await adapter.cleanupLeftovers(), true)
+          assert.equal(adapter.pendingPrivateCopies(), 0)
+        }
+      }
     }
 
     // 11. Static guard: the system print path has no shell, external program or raster fallback.
@@ -1643,6 +1894,10 @@ async function main() {
         assert.equal(printSrc.includes(forbidden), false, `print.ts must not contain ${forbidden}`)
       }
       assert.equal(/silent:\s*false/.test(systemSrc), true)
+      // The private copy removal is never swallowed, and the screen never promises a cleanup nothing schedules.
+      assert.equal(/\brm\([^)]*\)\.catch\(\(\) => undefined\)/.test(systemSrc), false, 'no swallowed removal in print-system.ts')
+      const uiSrc = readFileSync(path.join(root, 'src', 'renderer', 'src', 'components', 'PrintPreflightWorkspace.tsx'), 'utf8')
+      assert.equal(uiSrc.includes('Scheduled on close'), false, 'no false cleanup assurance in the print screen')
     }
   } finally {
     if (prevShow !== undefined) process.env.WPT_DEV_SHOW_WINDOW = prevShow
