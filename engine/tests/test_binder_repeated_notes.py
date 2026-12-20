@@ -690,14 +690,42 @@ def test_unlisted_popup_beside_a_field_is_owned_by_each_copy(tmp_path, flatten):
         assert last_popup["/Parent"].objgen == last[F_NOTE].objgen
 
 
-def test_unreadable_or_doubly_listed_references_are_left_alone(tmp_path, flatten):
+def test_doubly_listed_annotation_is_refused_without_touching_input_or_destination(
+        tmp_path, flatten):
+    """One annotation listed twice in /Annots is malformed. The export must be
+    refused by validation: input bytes and a pre-existing destination stay as
+    they were and no staged temporary file is left behind. No retargeting is
+    guessed for the repeated membership."""
+    source = tmp_path / "in.pdf"
+    with pikepdf.new() as pdf:
+        page = pdf.add_blank_page(page_size=(612, 792))
+        note = _note(pdf, page, "Odd", [50, 700, 70, 720])
+        popup = _popup(pdf, page, note, [300, 600, 500, 720])
+        _set_annots(pdf, page, [note, popup, note], indirect=True)
+        pdf.save(source)
+    destination = tmp_path / "out.pdf"
+    destination.write_bytes(b"previous good binder bytes")
+    source_before = source.read_bytes()
+    destination_before = destination.read_bytes()
+    listing_before = sorted(path.name for path in tmp_path.iterdir())
+
+    with pytest.raises(ValueError, match="export validation failed") as refused:
+        _export(tmp_path, {"A": source}, [("A", 0), ("A", 0)], flatten=flatten)
+
+    assert "duplicate entry" in str(refused.value)
+    assert source.read_bytes() == source_before
+    assert destination.read_bytes() == destination_before
+    assert sorted(path.name for path in tmp_path.iterdir()) == listing_before
+
+
+def test_unreadable_irt_string_is_left_alone_on_each_repeated_copy(tmp_path, flatten):
     source = tmp_path / "in.pdf"
     with pikepdf.new() as pdf:
         page = pdf.add_blank_page(page_size=(612, 792))
         note = _note(pdf, page, "Odd", [50, 700, 70, 720])
         note[Name("/IRT")] = String("not a reference")
         popup = _popup(pdf, page, note, [300, 600, 500, 720])
-        _set_annots(pdf, page, [note, popup, note], indirect=True)
+        _set_annots(pdf, page, [note, popup], indirect=True)
         pdf.save(source)
     before = source.read_bytes()
     out = _export(tmp_path, {"A": source}, [("A", 0), ("A", 0)], flatten=flatten)
@@ -705,9 +733,60 @@ def test_unreadable_or_doubly_listed_references_are_left_alone(tmp_path, flatten
         assert pdf.check_pdf_syntax() == []
         assert set(_ids(pdf, 0)).isdisjoint(_ids(pdf, 1))
         for number in (0, 1):
-            assert len(_annots(pdf, number)) == 3
-            assert str(_annots(pdf, number)[0]["/IRT"]) == "not a reference"
+            annots = _annots(pdf, number)
+            assert len(annots) == 2
+            assert str(annots[0]["/IRT"]) == "not a reference"
+            assert annots[0]["/Popup"].objgen == annots[1].objgen
+            assert annots[1]["/Parent"].objgen == annots[0].objgen
     assert source.read_bytes() == before
+
+
+def _rebind_fixture(tmp_path: Path):
+    """A one-page source (note, reply to it) copied into a fresh output whose
+    reply /IRT is then pointed at an unlisted decoy. Returns what the helper
+    needs plus the output's note, reply and decoy."""
+    source = tmp_path / "rebind.pdf"
+    with pikepdf.new() as pdf:
+        page = pdf.add_blank_page(page_size=(612, 792))
+        note = _note(pdf, page, "Parent", [50, 700, 70, 720])
+        reply = _reply(pdf, page, note, "Child", [50, 660, 70, 680])
+        _set_annots(pdf, page, [note, reply], indirect=True)
+        pdf.save(source)
+    src = pikepdf.open(source)
+    entries = [{"source": "A", "index": 0}]
+    graph = binder._capture_annotation_graph({"A": src}, entries)
+    out = pikepdf.new()
+    out.add_pages_from(src)
+    out_note, out_reply = _annots(out, 0)
+    decoy = out.make_indirect(Dictionary(
+        Type=Name.Annot, Subtype=Name("/Text"), Rect=Array([1, 2, 3, 4]),
+        Contents=String("Decoy")))
+    out_reply[Name("/IRT")] = decoy
+    return src, out, entries, graph, out_note, out_reply, decoy
+
+
+def test_rebind_retargets_a_reply_when_the_slots_line_up(tmp_path):
+    """Control for the cases below: with matching slots the helper does act."""
+    src, out, entries, graph, out_note, out_reply, _ = _rebind_fixture(tmp_path)
+    with src, out:
+        binder._rebind_imported_references(out, entries, graph)
+        assert out_reply["/IRT"].objgen == out_note.objgen
+
+
+@pytest.mark.parametrize("mismatch", ["rect", "subtype", "slot-count"])
+def test_rebind_leaves_a_detectably_mismatched_page_alone(tmp_path, mismatch):
+    src, out, entries, graph, out_note, out_reply, decoy = _rebind_fixture(tmp_path)
+    with src, out:
+        if mismatch == "rect":
+            out_note[Name("/Rect")] = Array([60, 710, 80, 730])
+        elif mismatch == "subtype":
+            out_note[Name.Subtype] = Name("/Square")
+        else:
+            _annots_array = out.pages[0].obj[Name.Annots]
+            _annots_array.append(out.make_indirect(Dictionary(
+                Type=Name.Annot, Subtype=Name("/Text"), Rect=Array([5, 6, 7, 8]))))
+        binder._rebind_imported_references(out, entries, graph)
+        assert out_reply["/IRT"].objgen == decoy.objgen
 
 
 # ------------------------------------------------------------------ negative
