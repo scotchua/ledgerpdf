@@ -55,7 +55,13 @@ import { registerExceptionWorkbookIpc } from './exception-register'
 import { registerFormCopyIpc } from './form-copy'
 import { registerPdfToolsIpc } from './pdf-tools'
 import { registerClipboardPasteIpc } from './clipboard-paste'
-import { registerPrintIpc } from './print'
+import {
+  cleanupPendingPrintSpools,
+  pendingPrintSpoolCount,
+  pendingPrivateCopyCount,
+  registerPrintIpc
+} from './print'
+import { registerQuitCleanup } from './quit-cleanup'
 import { registerPrintPreflightIpc } from './print-preflight'
 import { registerPdfAExportIpc } from './pdfa-export'
 import { registerTextRedactionIpc } from './text-redaction'
@@ -2172,20 +2178,12 @@ app.on('window-all-closed', () => {
 // autosave, releasing the binder lease and dropping the working copy under a
 // window that stayed open. `will-quit` fires only once every window has
 // actually closed and the quit is committed.
-let quitCleanupDone = false
-app.on('will-quit', (event) => {
-  if (quitCleanupDone) return
-  const openBinders = new Set([...openWorkingCopies.keys(), ...binderLocks.keys()])
-  if (openBinders.size === 0) return
-  // Hold the quit just long enough for the deletes to land; a sibling left
-  // behind by a slow disk is the thing this handler exists to prevent.
-  event.preventDefault()
-  const cleanup = Promise.all([...openBinders].map((binder) => releaseBinder(binder))).catch(
-    () => {}
-  )
-  const deadline = new Promise<void>((resolve) => setTimeout(resolve, 3000))
-  void Promise.race([cleanup, deadline]).then(() => {
-    quitCleanupDone = true
-    app.quit()
-  })
+// Temporary print files (the spool and the adapter's private copy) ride the
+// same single bounded wait, so a print file is gone before the process exits
+// and a quit the person cancels leaves them alone. See quit-cleanup.ts.
+registerQuitCleanup(app, {
+  openBinders: () => new Set([...openWorkingCopies.keys(), ...binderLocks.keys()]),
+  releaseBinder: (binder) => releaseBinder(binder),
+  hasPrintWork: () => pendingPrintSpoolCount() > 0 || pendingPrivateCopyCount() > 0,
+  cleanupPrint: cleanupPendingPrintSpools
 })

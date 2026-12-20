@@ -35,4 +35,6 @@ Ran with `WPT_DEV_SHOW_WINDOW=0` via `app/scripts/lib/hidden_cdp.py` on a synthe
 - **`veraPDF --flavour ua1` (PDF/UA-1):** **NOT_RUN** (Java / veraPDF not installed locally).
 - **Live macOS VoiceOver and Windows NVDA spoken announcements:** **PENDING**.
 - **Windows/Linux native virtual print spool & interactive desktop checks:** **NOT_RUN** on macOS host.
+- **Interactive system print dialog (macOS and Windows):** the PNG path was replaced by sending the verified PDF unchanged to Chromium's built-in PDF viewer, which opens the system dialog (see `INTERACTIVE-PRINT.md`). Headless tests cover the boundary with fakes; the native dialog, physical printers and native Windows are **NOT_RUN** and host-only. What the OS and printer driver receive, and whether device output stays vector, are not verified.
+- **Temp print file cleanup on quit:** the committed `will-quit` wait is bounded to 3 seconds. A locked, still-active or identity-changed file can remain. Covered headlessly by `verify:quit-cleanup` only.
 - **Prior Claude consultation:** `/tmp/ledgerpdf-gemini-delivery-prep-artifacts/claude_review_description_only.json` was a **description-only consultation**, NOT an independent full-source diff review.

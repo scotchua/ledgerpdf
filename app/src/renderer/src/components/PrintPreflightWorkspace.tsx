@@ -92,8 +92,11 @@ export function PrintPreflightWorkspace({
           <div className="preflight-fact">
             Review this report before confirming. LedgerPDF does not silently submit a print job:
             you may cancel, save a virtual vector PDF spool (300 or 600 DPI) preserving vector text and paths,
-            or open the system print dialog, which prints rendered page images (not vector output) and lets you
-            cancel or submit a job to the OS print system (submission is not proof of paper output).
+            or open the system print dialog (macOS and Windows). The app sends the verified PDF unchanged to
+            Chromium's built-in PDF viewer, which opens that dialog. What the operating system and printer
+            driver receive, and whether the device output stays vector, depends on the system and the printer.
+            You can cancel there or confirm a job with the OS print system (confirmation is not proof of
+            paper output). If the dialog is unavailable, save the vector spool instead.
           </div>
 
           {error && (
@@ -107,12 +110,15 @@ export function PrintPreflightWorkspace({
               <h3>Outcome: {result.outcome}</h3>
               <p>
                 Physical print job submitted: <strong>{result.printed ? 'Yes' : 'No'}</strong> ·{' '}
-                Temp file cleaned up: <strong>{result.cleanedUp ? 'Yes' : 'Scheduled on close'}</strong>
+                Temp file cleaned up: <strong>{result.cleanedUp ? 'Yes' : 'No, not all removed yet'}</strong>
               </p>
               {result.printed && (
                 <p>
-                  Submitted through the system print dialog using rendered page images. Dialog completion confirms
-                  submission to the OS print system, not physical paper output.
+                  Submitted through the system print dialog from the verified PDF
+                  {result.vectorMode
+                    ? ' (vector source, no scanned pages; device output depends on the system and printer)'
+                    : ' (includes scanned pages, see the note below)'}. Dialog
+                  completion confirms submission to the OS print system, not physical paper output.
                 </p>
               )}
               {result.reason && <p>{result.reason}</p>}

@@ -3801,6 +3801,12 @@ export default function App(): React.JSX.Element {
         action,
         ...(dpi ? { dpi } : {})
       })
+      if (action === 'cancel' && !res.cleanedUp) {
+        // Never hide an incomplete cleanup behind a cancel: show the outcome and the warning.
+        setPrintPreflightResult(res)
+        setStatus(res.reason ?? 'Print cancelled; a temporary print file could not be removed yet.')
+        return
+      }
       if (action === 'cancel') {
         setPrintPreflight(null)
         setPrintPreflightResult(null)
@@ -3814,7 +3820,7 @@ export default function App(): React.JSX.Element {
         )
       } else if (res.outcome === 'printed') {
         setStatus(
-          `Print dialog submitted ${res.pages} rendered page image(s) to the system print queue (not proof of physical paper output).`
+          `Print dialog submitted ${res.pages} page(s) from the verified ${res.vectorMode ? 'vector ' : ''}PDF to the system print queue (not proof of physical paper output).`
         )
       } else if (res.outcome === 'cancelled') {
         setStatus(res.reason ?? 'Print cancelled; no print job was submitted.')
