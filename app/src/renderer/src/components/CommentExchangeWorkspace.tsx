@@ -44,6 +44,7 @@ export function CommentExchangeWorkspace({
   const [statusResult, setStatusResult] = useState<CommentStatusResult | null>(null)
   const [xfdfExport, setXfdfExport] = useState<XfdfExportResult | null>(null)
   const [xfdfImport, setXfdfImport] = useState<XfdfImportResult | null>(null)
+  const [savedPdfPath, setSavedPdfPath] = useState<string | null>(null)
   const [reloadedStatuses, setReloadedStatuses] = useState<Record<string, string> | null>(null)
 
   useEffect(() => {
@@ -108,6 +109,7 @@ export function CommentExchangeWorkspace({
         return
       }
       setStatusResult(saved.result)
+      setSavedPdfPath(saved.result.output_path)
       setReloadedStatuses(null)
       onStatus?.(`Saved ${saved.result.state} review status reply to separate copy.`)
     } catch (err) {
@@ -153,6 +155,8 @@ export function CommentExchangeWorkspace({
         return
       }
       setXfdfImport(saved.result)
+      setSavedPdfPath(saved.result.output_path)
+      setReloadedStatuses(null)
       onStatus?.(
         `Imported ${saved.result.importedCount} XFDF annotation(s), skipped ${saved.result.skippedDuplicatesCount} duplicate(s).`
       )
@@ -164,19 +168,18 @@ export function CommentExchangeWorkspace({
   }, [sourcePath, sourceSha, onStatus])
 
   const handleReload = useCallback(async () => {
-    const target = statusResult?.output_path ?? xfdfImport?.output_path
-    if (!target) return
+    if (!savedPdfPath) return
     setBusy(true)
     setError(null)
     try {
-      const res = await window.wpt.commentsReadStatuses({ path: target })
+      const res = await window.wpt.commentsReadStatuses({ path: savedPdfPath })
       setReloadedStatuses(res.latestStatusByParent)
     } catch (err) {
       setError((err as Error).message)
     } finally {
       setBusy(false)
     }
-  }, [statusResult, xfdfImport])
+  }, [savedPdfPath])
 
   return (
     <div className="preflight-backdrop" onMouseDown={onClose}>
@@ -308,7 +311,7 @@ export function CommentExchangeWorkspace({
           <button type="button" onClick={() => void handleImportXfdf()} disabled={busy || !sourceSha}>
             Import XFDF…
           </button>
-          {(statusResult || xfdfImport) && (
+          {savedPdfPath && (
             <button type="button" onClick={() => void handleReload()} disabled={busy}>
               Reload statuses
             </button>
