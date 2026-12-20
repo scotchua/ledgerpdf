@@ -369,6 +369,202 @@ def _separate_repeated_annotations(out: pikepdf.Pdf, entries: list[dict]) -> Non
                 annot[Name("/P")] = page_obj
 
 
+_REFERENCE_KEYS = ("/Popup", "/IRT", "/Parent")
+
+
+def _subtype_of(annot) -> str | None:
+    value = annot.get(Name.Subtype)
+    return str(value) if isinstance(value, Name) else None
+
+
+def _rect_of(annot) -> tuple | None:
+    try:
+        return tuple(float(value) for value in annot.get(Name("/Rect")))
+    except (TypeError, ValueError, pikepdf.PdfError):
+        return None
+
+
+def _slot_facts(annot) -> tuple | None:
+    """Plain-Python facts about one source annotation slot.
+
+    ``(object id, subtype, rect, {key: target object id}, popup's parent id)``.
+    Object ids are source-document ids; they mean nothing in the output and are
+    only ever compared with other ids of the same source key. Nothing here keeps
+    a pikepdf object, so the facts survive whatever assembly does to the source.
+    """
+    if not isinstance(annot, Dictionary):
+        return None
+    links: dict[str, tuple] = {}
+    for key in _REFERENCE_KEYS:
+        ref = annot.get(key)
+        if isinstance(ref, Dictionary) and ref.objgen != _NO_OBJECT:
+            links[key] = ref.objgen
+    popup_parent = None
+    popup = annot.get("/Popup")
+    if isinstance(popup, Dictionary) and popup.objgen != _NO_OBJECT:
+        parent = popup.get("/Parent")
+        if isinstance(parent, Dictionary) and parent.objgen != _NO_OBJECT:
+            popup_parent = parent.objgen
+    return (annot.objgen, _subtype_of(annot), _rect_of(annot), links, popup_parent)
+
+
+def _capture_annotation_graph(sources: dict, entries: list[dict]) -> dict[tuple, list | None]:
+    """Annotation identity of every included source page, before any copy.
+
+    Call before the first ``add_pages_from``. Keyed by ``(source key, page
+    index)``; the value lists one fact tuple per original /Annots slot (``None``
+    for a slot that is not a dictionary), or is ``None`` when the page has no
+    usable /Annots array. Assembly with an AcroForm may replace annotation
+    objects with copies, so output object numbers cannot be compared with the
+    source's afterwards; the source slot is what stays stable.
+    """
+    graph: dict[tuple, list | None] = {}
+    for entry in entries:
+        ident = (entry["source"], entry["index"])
+        if ident in graph:
+            continue
+        graph[ident] = None
+        index = entry["index"]
+        if type(index) is not int or index < 0:
+            continue
+        try:
+            annots = sources[entry["source"]].pages[index].obj.get(Name.Annots)
+            if isinstance(annots, Array):
+                graph[ident] = [_slot_facts(annot) for annot in annots]
+        except (IndexError, TypeError, ValueError, pikepdf.PdfError):
+            graph[ident] = None
+    return graph
+
+
+def _rebind_imported_references(out: pikepdf.Pdf, entries: list[dict],
+                                graph: dict[tuple, list | None]) -> None:
+    """Point /Popup, a Popup's /Parent and /IRT at the annotations each output
+    page actually lists.
+
+    When a source has an AcroForm, assembly copies the page's annotations, and
+    a copied note's /Popup (or reply's /IRT) can still name the uncopied object
+    that no page lists. Object numbers cannot tell which listed object that was,
+    so the pre-import ``graph`` does: an output annotation is paired with its
+    source annotation by (source key, original page index, original /Annots
+    slot), and each reference is re-pointed at the listed object in the slot
+    its source target occupied. A target on another included page goes to the
+    matching occurrence (the n-th copy of this page uses the n-th copy of the
+    target page, clamped to the last), as in ``_separate_repeated_annotations``.
+
+    Nothing is inferred from text, names or rectangles beyond a check that the
+    output page still lines up with its source page. A page is left alone when
+    the slot count, a subtype or a rectangle differs; an annotation is left
+    alone when it is not uniquely listed; a target is left alone when its source
+    object is listed more than once or not at all (except that a note's
+    reciprocal Popup nobody lists gets its own copy rather than a stale one).
+    Widgets and form fields are never modified.
+    """
+    occurrences: dict[tuple, list[int]] = {}
+    ordinals: list[int] = []
+    for position, entry in enumerate(entries):
+        seen = occurrences.setdefault((entry["source"], entry["index"]), [])
+        ordinals.append(len(seen))
+        seen.append(position)
+    pages = [out.pages[position].obj for position in range(len(entries))]
+
+    listings: dict[tuple, int] = {}
+    for page_obj in pages:
+        annots = page_obj.get(Name.Annots)
+        if isinstance(annots, Array):
+            for annot in annots:
+                if isinstance(annot, Dictionary) and annot.objgen != _NO_OBJECT:
+                    listings[annot.objgen] = listings.get(annot.objgen, 0) + 1
+
+    def lines_up(item, fact) -> bool:
+        if fact is None:
+            return not isinstance(item, Dictionary)
+        return (isinstance(item, Dictionary) and _subtype_of(item) == fact[1]
+                and _rect_of(item) == fact[2])
+
+    aligned: dict[int, list] = {}
+    for position, entry in enumerate(entries):
+        facts = graph.get((entry["source"], entry["index"]))
+        annots = pages[position].get(Name.Annots)
+        if facts is None or not isinstance(annots, Array) or len(annots) != len(facts):
+            continue
+        items = list(annots)
+        if all(lines_up(item, fact) for item, fact in zip(items, facts)):
+            aligned[position] = items
+
+    # (source key, source object id) -> (page index, slot); None when that
+    # object is listed more than once, so it cannot name a single slot.
+    homes: dict[tuple, tuple | None] = {}
+    for (source_key, index), facts in graph.items():
+        for slot, fact in enumerate(facts or ()):
+            if fact is None or fact[0] == _NO_OBJECT:
+                continue
+            home_key = (source_key, fact[0])
+            homes[home_key] = None if home_key in homes else (index, slot)
+
+    def resolve(position: int, wanted: tuple):
+        entry = entries[position]
+        home = homes.get((entry["source"], wanted))
+        if home is None:
+            return None
+        index, slot = home
+        if index == entry["index"]:
+            target_position = position
+        else:
+            candidates = occurrences.get((entry["source"], index))
+            if not candidates:
+                return None
+            target_position = candidates[min(ordinals[position], len(candidates) - 1)]
+        items = aligned.get(target_position)
+        return items[slot] if items is not None else None
+
+    used_popups: set[tuple] = set()
+    for position, items in aligned.items():
+        entry = entries[position]
+        source_key = entry["source"]
+        facts = graph[(source_key, entry["index"])]
+        for annot, fact in zip(items, facts):
+            if (fact is None or not _is_separable(annot) or annot.objgen == _NO_OBJECT
+                    or listings.get(annot.objgen) != 1):
+                continue
+            ident, subtype, _, links, popup_parent = fact
+            keys = ["/Popup", "/IRT"]
+            if subtype == "/Popup":
+                keys.append("/Parent")
+            for key in keys:
+                wanted = links.get(key)
+                current = annot.get(key)
+                if wanted is None or not isinstance(current, Dictionary):
+                    continue
+                target = resolve(position, wanted)
+                if target is not None and target.objgen != _NO_OBJECT:
+                    if target.objgen != current.objgen:
+                        annot[key] = target
+                    if key == "/Popup":
+                        used_popups.add(target.objgen)
+                    continue
+                if (key == "/Popup" and (source_key, wanted) not in homes
+                        and ident != _NO_OBJECT and popup_parent == ident
+                        and current.objgen != _NO_OBJECT
+                        and current.get(Name.Subtype) == Name("/Popup")):
+                    # The source's own unlisted Popup. Keep it only when it is
+                    # this note's alone; otherwise this note gets its own copy.
+                    parent = current.get("/Parent")
+                    if (isinstance(parent, Dictionary) and parent.objgen == annot.objgen
+                            and current.objgen not in used_popups):
+                        used_popups.add(current.objgen)
+                        if Name("/P") in current and (
+                                not isinstance(current.get("/P"), Dictionary)
+                                or current["/P"].objgen != pages[position].objgen):
+                            current[Name("/P")] = pages[position]
+                        continue
+                    copy = _clone_annotation(out, current)
+                    copy[Name("/Parent")] = annot
+                    if Name("/P") in copy:
+                        copy[Name("/P")] = pages[position]
+                    annot[key] = copy
+                    used_popups.add(copy.objgen)
+
+
 def _outline_dest(out: pikepdf.Pdf, node: dict, idx: int, warnings: list[str]) -> Array:
     """The bookmark's native view on its output page; /Fit when it has none.
 
@@ -481,6 +677,9 @@ def export_binder(spec: dict) -> dict:
             # Record link lookups first: add_pages_from rewrites the in-memory
             # source catalog (name trees), so names must be read before it.
             link_facts = native_links.preserve_native_links(sources, spec["pages"])
+            # Likewise record which source annotation sits in which /Annots
+            # slot of each included page; assembly may copy them.
+            annotation_graph = _capture_annotation_graph(sources, spec["pages"])
             for i, entry in enumerate(spec["pages"]):
                 src = sources[entry["source"]]
                 # add_pages_from, not pages.append: append alone drops the
@@ -500,6 +699,10 @@ def export_binder(spec: dict) -> dict:
             # objects on every copy. Separate them before anything below
             # repairs /P, retargets links or appends marks to a page's /Annots.
             _separate_repeated_annotations(out, spec["pages"])
+            # A source with form fields has its annotations copied during
+            # assembly, which leaves notes, popups and replies pointing at
+            # objects no page lists. Rebind them by source slot.
+            _rebind_imported_references(out, spec["pages"], annotation_graph)
 
             # Page labels live in the document catalog, not on the copied page
             # objects. Source trees cannot survive assembly/reorder as-is.

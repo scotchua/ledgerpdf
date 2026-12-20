@@ -149,6 +149,47 @@ def _make_form_source(path: Path) -> None:
         pdf.save(path)
 
 
+#   Mixed source: a form page and a plain page.
+#   Form page: [widget, note, note popup, reply to note, reply to reply]
+#   Plain page: [note, popup, reply to the form page's note]
+F_WIDGET, F_NOTE, F_POPUP, F_REPLY, F_REPLY_2 = range(5)
+P_NOTE, P_POPUP, P_CROSS = range(3)
+FORM_PAGE, PLAIN_MIXED_PAGE = 0, 1
+
+
+def _text(label: str, base: str) -> str:
+    return f"{base} {label}".strip()
+
+
+def _make_mixed_source(path: Path, *, label: str = "", unlisted_popup: bool = False) -> None:
+    """A form field, a note with popup and a reply chain on one page, and a
+    reply on the next page that answers the first page's note."""
+    with pikepdf.new() as pdf:
+        form = pdf.add_blank_page(page_size=(612, 792))
+        plain = pdf.add_blank_page(page_size=(612, 792))
+        field = pdf.make_indirect(Dictionary(
+            Type=Name.Annot, Subtype=Name.Widget, FT=Name("/Tx"), T=String("client_name"),
+            V=String(_text(label, "Client Value")), Rect=Array([72, 600, 300, 620]), F=4,
+            P=form.obj, DA=String("/Helv 10 Tf 0 g")))
+        note = _note(pdf, form, _text(label, "Beside the field"), [50, 700, 70, 720],
+                     author=label or "Reviewer")
+        popup = _popup(pdf, form, note, [300, 640, 500, 720])
+        reply = _reply(pdf, form, note, _text(label, "Field reply"), [50, 660, 70, 680])
+        reply_2 = _reply(pdf, form, reply, _text(label, "Field reply two"), [50, 620, 70, 640])
+        plain_note = _note(pdf, plain, _text(label, "Plain note"), [50, 700, 70, 720])
+        plain_popup = _popup(pdf, plain, plain_note, [300, 640, 500, 720])
+        cross = _reply(pdf, plain, note, _text(label, "Cross to form"), [50, 660, 70, 680])
+        listed = [field, note, reply, reply_2] if unlisted_popup else [
+            field, note, popup, reply, reply_2]
+        _set_annots(pdf, form, listed, indirect=True)
+        _set_annots(pdf, plain, [plain_note, plain_popup, cross], indirect=True)
+        pdf.Root[Name("/AcroForm")] = Dictionary(
+            Fields=Array([field]), DA=String("/Helv 10 Tf 0 g"),
+            DR=Dictionary(Font=Dictionary(Helv=Dictionary(
+                Type=Name("/Font"), Subtype=Name("/Type1"), BaseFont=Name("/Helvetica")))))
+        pdf.save(path)
+
+
 # ------------------------------------------------------------------ helpers
 
 
@@ -223,6 +264,54 @@ def _assert_a_page(pdf, number: int) -> list:
     assert reply["/IRT"].objgen == note.objgen
     _assert_own_page(pdf, number)
     return annots
+
+
+def _assert_form_page(pdf, number: int, label: str = "", *, popup_listed: bool = True) -> tuple:
+    """A mixed-source form page: every relation names an object this page lists
+    (or, for an unlisted popup, one that belongs to this note alone)."""
+    annots = _annots(pdf, number)
+    assert annots[F_WIDGET]["/Subtype"] == Name.Widget
+    note = annots[F_NOTE]
+    assert str(note.Contents) == _text(label, "Beside the field")
+    if popup_listed:
+        popup, reply, reply_2 = annots[F_POPUP], annots[F_REPLY], annots[F_REPLY_2]
+        assert popup.objgen in _ids(pdf, number)
+    else:
+        reply, reply_2 = annots[F_POPUP], annots[F_REPLY]
+        popup = note["/Popup"]
+        assert popup.objgen not in _ids(pdf, number)
+    assert str(reply.Contents) == _text(label, "Field reply")
+    assert str(reply_2.Contents) == _text(label, "Field reply two")
+    assert note["/Popup"].objgen == popup.objgen
+    assert popup["/Parent"].objgen == note.objgen
+    assert popup["/P"].objgen == _page_id(pdf, number)
+    assert reply["/IRT"].objgen == note.objgen
+    assert reply_2["/IRT"].objgen == reply.objgen
+    _assert_own_page(pdf, number)
+    return annots, popup
+
+
+def _top_field(widget):
+    node = widget
+    for _ in range(16):
+        parent = node.get("/Parent")
+        if not isinstance(parent, Dictionary):
+            return node
+        node = parent
+    raise AssertionError("field tree is too deep")
+
+
+def _assert_references_are_listed(pdf) -> None:
+    """No note, popup or reply anywhere names an object no page lists."""
+    listed = {oid for number in range(len(pdf.pages)) for oid in _ids(pdf, number)}
+    for number in range(len(pdf.pages)):
+        for annot in _annots(pdf, number):
+            if annot.get("/Subtype") == Name.Widget:
+                continue
+            for key in ("/Popup", "/IRT", "/Parent"):
+                ref = annot.get(key)
+                if isinstance(ref, Dictionary):
+                    assert ref.objgen in listed, (number, key, annot.objgen)
 
 
 # ------------------------------------------------------------------ positive
@@ -354,6 +443,7 @@ def test_popup_missing_from_annots_is_copied_for_the_repeated_note(tmp_path, fla
         assert popup_first.objgen != popup_last.objgen
         assert popup_first["/Parent"].objgen == first[B_FIRST].objgen
         assert popup_last["/Parent"].objgen == last[B_FIRST].objgen
+        assert popup_first["/P"].objgen == _page_id(pdf, 0)
         assert popup_last["/P"].objgen == _page_id(pdf, 2)
         assert last[1]["/IRT"].objgen == last[0].objgen
 
@@ -444,6 +534,180 @@ def test_form_fields_and_notes_on_a_repeated_page(tmp_path, flatten):
             notes.append(text[0].objgen)
         assert notes[0] != notes[1]
         assert pdf.Root.AcroForm.Fields is not None
+
+
+MIXED_ORDER = [("A", FORM_PAGE), ("A", PLAIN_MIXED_PAGE), ("A", FORM_PAGE)]
+
+
+def test_reply_beside_a_field_follows_the_listed_note_on_each_copy(tmp_path, flatten):
+    source = tmp_path / "in.pdf"
+    _make_mixed_source(source)
+    before = source.read_bytes()
+    out = _export(tmp_path, {"A": source}, MIXED_ORDER, flatten=flatten)
+    with pikepdf.open(out) as pdf:
+        assert pdf.check_pdf_syntax() == []
+        first, first_popup = _assert_form_page(pdf, 0)
+        last, last_popup = _assert_form_page(pdf, 2)
+        assert set(_ids(pdf, 0)).isdisjoint(_ids(pdf, 2))
+        assert first_popup.objgen != last_popup.objgen
+        _assert_own_page(pdf, 1)
+        _assert_references_are_listed(pdf)
+        # The reply on the plain page answers the first copy of the form note.
+        assert str(_annots(pdf, 1)[P_CROSS].Contents) == "Cross to form"
+        assert _annots(pdf, 1)[P_CROSS]["/IRT"].objgen == first[F_NOTE].objgen
+        assert last[F_NOTE].objgen != first[F_NOTE].objgen
+    assert source.read_bytes() == before
+
+
+def test_mixed_page_used_once_keeps_its_references(tmp_path, flatten):
+    source = tmp_path / "in.pdf"
+    _make_mixed_source(source)
+    out = _export(tmp_path, {"A": source}, [("A", PLAIN_MIXED_PAGE), ("A", FORM_PAGE)],
+                  flatten=flatten)
+    with pikepdf.open(out) as pdf:
+        _assert_form_page(pdf, 1)
+        _assert_references_are_listed(pdf)
+        assert (_annots(pdf, 0)[P_CROSS]["/IRT"].objgen
+                == _annots(pdf, 1)[F_NOTE].objgen)
+
+
+@pytest.mark.parametrize("edit_position", [0, 2])
+def test_editing_one_repeated_form_page_leaves_the_other_unchanged(tmp_path, flatten,
+                                                                    edit_position):
+    source = tmp_path / "in.pdf"
+    _make_mixed_source(source)
+    out = _export(tmp_path, {"A": source}, MIXED_ORDER, flatten=flatten)
+    other = 2 if edit_position == 0 else 0
+
+    edited = tmp_path / "edited.pdf"
+    with pikepdf.open(out) as pdf:
+        annots = _annots(pdf, edit_position)
+        annots[F_NOTE][Name("/Contents")] = String(TYPED)
+        annots[F_NOTE]["/Popup"][Name("/Open")] = True
+        annots[F_REPLY][Name("/Contents")] = String(TYPED)
+        pdf.save(edited)
+
+    with pikepdf.open(edited) as pdf:
+        changed, untouched = _annots(pdf, edit_position), _annots(pdf, other)
+        assert str(changed[F_NOTE].Contents) == TYPED
+        assert str(changed[F_REPLY].Contents) == TYPED
+        assert bool(changed[F_NOTE]["/Popup"]["/Open"]) is True
+        assert str(untouched[F_NOTE].Contents) == "Beside the field"
+        assert str(untouched[F_REPLY].Contents) == "Field reply"
+        assert bool(untouched[F_NOTE]["/Popup"]["/Open"]) is False
+        _assert_form_page(pdf, other)
+
+
+def test_both_widget_copies_are_registered_and_belong_to_their_own_page(tmp_path, flatten):
+    source = tmp_path / "in.pdf"
+    _make_mixed_source(source)
+    out = _export(tmp_path, {"A": source}, MIXED_ORDER, flatten=flatten)
+    with pikepdf.open(out) as pdf:
+        registered = [field.objgen for field in pdf.Root.AcroForm.Fields]
+        assert len(registered) == len(set(registered))
+        widgets, tops = [], []
+        for number in (0, 2):
+            found = [a for a in _annots(pdf, number) if a.get("/Subtype") == Name.Widget]
+            assert len(found) == 1
+            widget = found[0]
+            assert widget["/P"].objgen == _page_id(pdf, number)
+            top = _top_field(widget)
+            assert top.objgen in registered
+            assert str(top["/V"]) == "Client Value"
+            widgets.append(widget.objgen)
+            tops.append(top.objgen)
+        assert widgets[0] != widgets[1]
+        assert tops[0] != tops[1]
+
+
+def test_two_sources_with_identical_names_stay_apart_on_form_pages(tmp_path, flatten):
+    (tmp_path / "one").mkdir()
+    (tmp_path / "two").mkdir()
+    one, two = tmp_path / "one" / "mixed.pdf", tmp_path / "two" / "mixed.pdf"
+    _make_mixed_source(one, label="one")
+    _make_mixed_source(two, label="two")
+    order = [("A", FORM_PAGE), ("B", FORM_PAGE), ("A", PLAIN_MIXED_PAGE),
+             ("B", PLAIN_MIXED_PAGE), ("A", FORM_PAGE), ("B", FORM_PAGE)]
+    out = _export(tmp_path, {"A": one, "B": two}, order, flatten=flatten)
+    with pikepdf.open(out) as pdf:
+        assert pdf.check_pdf_syntax() == []
+        notes = {}
+        for number, label in ((0, "one"), (1, "two"), (4, "one"), (5, "two")):
+            annots, _ = _assert_form_page(pdf, number, label)
+            notes[number] = annots[F_NOTE].objgen
+        assert len(set(notes.values())) == 4
+        # Each cross reply answers the first form page of its own source.
+        for number, home, label in ((2, 0, "one"), (3, 1, "two")):
+            cross = _annots(pdf, number)[P_CROSS]
+            assert str(cross.Contents) == _text(label, "Cross to form")
+            assert cross["/IRT"].objgen == notes[home]
+        _assert_references_are_listed(pdf)
+        registered = {field.objgen for field in pdf.Root.AcroForm.Fields}
+        for number in (0, 1, 4, 5):
+            widget = _annots(pdf, number)[F_WIDGET]
+            assert _top_field(widget).objgen in registered
+            assert widget["/P"].objgen == _page_id(pdf, number)
+
+
+def test_rotated_copy_of_a_form_page_keeps_its_own_references(tmp_path, flatten):
+    source = tmp_path / "in.pdf"
+    _make_mixed_source(source)
+    out = _export(tmp_path, {"A": source}, MIXED_ORDER, flatten=flatten, rotate={2: 90})
+    with pikepdf.open(out) as pdf:
+        assert int(pdf.pages[0].obj.get("/Rotate", 0)) == 0
+        assert int(pdf.pages[2].obj.get("/Rotate", 0)) == 90
+        _assert_form_page(pdf, 0)
+        _assert_form_page(pdf, 2)
+        _assert_references_are_listed(pdf)
+        assert set(_ids(pdf, 0)).isdisjoint(_ids(pdf, 2))
+
+
+def test_cross_page_reply_follows_the_matching_form_page_copy(tmp_path, flatten):
+    source = tmp_path / "in.pdf"
+    _make_mixed_source(source)
+    order = [("A", FORM_PAGE), ("A", PLAIN_MIXED_PAGE), ("A", FORM_PAGE), ("A", PLAIN_MIXED_PAGE)]
+    out = _export(tmp_path, {"A": source}, order, flatten=flatten)
+    with pikepdf.open(out) as pdf:
+        _assert_form_page(pdf, 0)
+        _assert_form_page(pdf, 2)
+        assert _annots(pdf, 1)[P_CROSS]["/IRT"].objgen == _annots(pdf, 0)[F_NOTE].objgen
+        assert _annots(pdf, 3)[P_CROSS]["/IRT"].objgen == _annots(pdf, 2)[F_NOTE].objgen
+        assert set(_ids(pdf, 1)).isdisjoint(_ids(pdf, 3))
+        _assert_references_are_listed(pdf)
+
+
+def test_unlisted_popup_beside_a_field_is_owned_by_each_copy(tmp_path, flatten):
+    source = tmp_path / "in.pdf"
+    _make_mixed_source(source, unlisted_popup=True)
+    out = _export(tmp_path, {"A": source}, MIXED_ORDER, flatten=flatten)
+    with pikepdf.open(out) as pdf:
+        first, first_popup = _assert_form_page(pdf, 0, popup_listed=False)
+        last, last_popup = _assert_form_page(pdf, 2, popup_listed=False)
+        assert first_popup.objgen != last_popup.objgen
+        assert first_popup["/P"].objgen == _page_id(pdf, 0)
+        assert last_popup["/P"].objgen == _page_id(pdf, 2)
+        assert first_popup["/Parent"].objgen == first[F_NOTE].objgen
+        assert last_popup["/Parent"].objgen == last[F_NOTE].objgen
+
+
+def test_unreadable_or_doubly_listed_references_are_left_alone(tmp_path, flatten):
+    source = tmp_path / "in.pdf"
+    with pikepdf.new() as pdf:
+        page = pdf.add_blank_page(page_size=(612, 792))
+        note = _note(pdf, page, "Odd", [50, 700, 70, 720])
+        note[Name("/IRT")] = String("not a reference")
+        popup = _popup(pdf, page, note, [300, 600, 500, 720])
+        _set_annots(pdf, page, [note, popup, note], indirect=True)
+        pdf.save(source)
+    before = source.read_bytes()
+    out = _export(tmp_path, {"A": source}, [("A", 0), ("A", 0)], flatten=flatten)
+    with pikepdf.open(out) as pdf:
+        assert pdf.check_pdf_syntax() == []
+        assert set(_ids(pdf, 0)).isdisjoint(_ids(pdf, 1))
+        for number in (0, 1):
+            assert len(_annots(pdf, number)) == 3
+            assert str(_annots(pdf, number)[0]["/IRT"]) == "not a reference"
+    assert source.read_bytes() == before
 
 
 # ------------------------------------------------------------------ negative
