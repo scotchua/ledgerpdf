@@ -490,19 +490,23 @@ export function createElectronPdfPrintAdapter(options: ElectronPdfPrintOptions):
   const copies = new Map<string, PrivateCopy>()
 
   /**
-   * One removal attempt. True only when the copy is confirmed gone. A folder
-   * that is no longer the one this adapter created (replaced by something else)
-   * is left alone and is not ours to report. Only the copy file and its empty
-   * folder are ever removed, never anything else that may sit beside them.
+   * One removal attempt. True only when the copy is confirmed gone from its
+   * path. Removal runs only while the folder and the copy file are provably the
+   * ones this adapter created (same device and inode, a real directory and a
+   * regular file). A folder or file that was replaced, moved aside, or whose
+   * identity was never or cannot now be read is left untouched and reported as
+   * NOT removed: our copy may still be on disk under another name, so success
+   * is never claimed. Only the copy file and its empty folder are ever removed,
+   * never anything else that may sit beside them.
    */
   const attemptRemoval = async (copy: PrivateCopy): Promise<boolean> => {
     const folder = await readId(copy.folder)
     if (folder === 'absent') return true
     if (folder === 'error') return false
-    if (!folder.isDirectory || (copy.folderId && !sameId(folder.id, copy.folderId))) return true
+    if (!folder.isDirectory || !copy.folderId || !sameId(folder.id, copy.folderId)) return false
     const file = await readId(copy.file)
     if (file === 'error') return false
-    if (file !== 'absent' && copy.fileId && (!file.isFile || !sameId(file.id, copy.fileId))) return false
+    if (file !== 'absent' && (!copy.fileId || !file.isFile || !sameId(file.id, copy.fileId))) return false
     try {
       await removeCopy(copy.folder, copy.file)
     } catch {

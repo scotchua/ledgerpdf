@@ -33,6 +33,7 @@ const esbuild = require('esbuild')
 const root = path.resolve(import.meta.dirname, '..')
 const printTsPath = path.join(root, 'src', 'main', 'print.ts')
 const printSystemTsPath = path.join(root, 'src', 'main', 'print-system.ts')
+const quitCleanupTsPath = path.join(root, 'src', 'main', 'quit-cleanup.ts')
 const workDir = mkdtempSync(path.join(tmpdir(), 'lpdf-verify-print-system-'))
 const tick = () => new Promise((resolve) => setImmediate(resolve))
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex')
@@ -58,8 +59,10 @@ const fakeElectron = {
   },
   session: undefined,
   app: {
+    // print.ts must register no quit hook of its own: quit cleanup belongs to the
+    // one bounded will-quit wait (quit-cleanup.ts). Any registration is recorded and asserted empty.
     on(event, fn) {
-      if (event === 'before-quit') current.quit.push(fn)
+      if (event === 'before-quit' || event === 'will-quit') current.quit.push(fn)
     }
   },
   ipcMain: {
@@ -232,6 +235,48 @@ function basePreflight(overrides) {
   }
 }
 
+/**
+ * Electron-like lifecycle: quit() emits will-quit and the process only "exits"
+ * when no listener prevented it. Returns a promise for the exit.
+ */
+function makeLifecycleApp() {
+  const listeners = []
+  const state = { quitCalls: 0, exited: false, exit: null }
+  state.exit = new Promise((resolve) => {
+    state.resolveExit = resolve
+  })
+  const app = {
+    state,
+    on(event, fn) {
+      if (event === 'will-quit') listeners.push(fn)
+    },
+    quit() {
+      state.quitCalls += 1
+      let prevented = false
+      for (const fn of listeners) fn({ preventDefault: () => (prevented = true) })
+      if (!prevented && !state.exited) {
+        state.exited = true
+        state.resolveExit()
+      }
+    }
+  }
+  return app
+}
+
+async function committedQuit(mod) {
+  const quitMod = loadModule(quitCleanupTsPath)
+  const app = makeLifecycleApp()
+  quitMod.registerQuitCleanup(app, {
+    openBinders: () => [],
+    releaseBinder: async () => undefined,
+    hasPrintWork: () => mod.pendingPrintSpoolCount() > 0 || mod.pendingPrivateCopyCount() > 0,
+    cleanupPrint: mod.cleanupPendingPrintSpools,
+    timeoutMs: 5000
+  })
+  app.quit()
+  await app.state.exit
+}
+
 function makeAdapter({ available = { available: true }, behavior = async () => ({ status: 'submitted' }) } = {}) {
   const adapter = {
     id: 'mock-interactive-print',
@@ -319,7 +364,8 @@ function setup({
     state,
     engineCalls,
     exportedPaths,
-    quit: () => current.quit.forEach((fn) => fn()),
+    // A committed quit through the exact production handler (quit-cleanup.ts, as wired in index.ts).
+    quit: () => committedQuit(mod),
     prepare: (ev, spec = { sources: {} }) => h.get('print:preflight_prepare')(ev, spec),
     execute: (ev, req) => h.get('print:execute')(ev, req),
     binder: (ev, spec = { sources: {} }) => h.get('print:binder')(ev, spec)
@@ -712,13 +758,14 @@ async function main() {
       assert.equal(existsSync(folderW), false)
       assert.equal(hw.mod.pendingPrintSpoolCount(), 0)
 
-      check('before-quit cleanup')
+      check('committed quit cleanup (print.ts registers no quit hook of its own)')
       const hq = setup({ adapter })
       await hq.prepare(makeFakeEvent(77))
       const folderQ = path.dirname(hq.exportedPaths[0])
-      assert.equal(current.quit.length, 1)
-      hq.quit()
-      await waitFor(() => hq.mod.pendingPrintSpoolCount() === 0, 'before-quit cleanup')
+      assert.equal(current.quit.length, 0, 'no competing before-quit or will-quit hook in print.ts')
+      await hq.quit()
+      // The process only exits after the removal finished: no polling.
+      assert.equal(hq.mod.pendingPrintSpoolCount(), 0)
       assert.equal(existsSync(folderQ), false)
 
       check('failed cleanup never reports cleanedUp true')
@@ -1706,17 +1753,13 @@ async function main() {
               assert.equal(existsSync(copies[0]), true, label)
               assert.equal(h.mod.pendingPrintSpoolCount(), spoolFails ? 1 : 0, label)
 
-              // Actual recovery: through cleanup, or through before-quit.
+              // Actual recovery: through cleanup, or through a committed quit.
               rig.failing = false
               spoolFailing = false
               if (mode === 'rejects') {
                 await h.mod.cleanupPendingPrintSpools()
               } else {
-                h.quit()
-                await waitFor(
-                  () => h.mod.pendingPrintSpoolCount() === 0 && h.mod.pendingPrivateCopyCount() === 0,
-                  `before-quit cleanup (${label})`
-                )
+                await h.quit()
               }
               assert.equal(adapter.pendingPrivateCopies(), 0, label)
               assert.equal(h.mod.pendingPrivateCopyCount(), 0, label)
@@ -1855,13 +1898,14 @@ async function main() {
           const settled = await adapter.cleanupLeftovers()
           assert.equal(rig.log.length, attempts, `${kind}: no removal was attempted on something this adapter did not create`)
           assert.equal(readFileSync(keep, 'utf8'), 'unrelated', `${kind}: the replacement is untouched`)
+          // A changed identity never counts as cleaned up: our copy (moved aside, or
+          // under another name) may still be on disk, so it stays reported and tracked.
+          assert.equal(settled, false, `${kind}: a changed identity is never reported as removed`)
+          assert.equal(adapter.pendingPrivateCopies(), 1, `${kind}: still tracked`)
           if (kind === 'file') {
-            // Something is still in our folder, so the folder cannot be reported removed.
-            assert.equal(settled, false)
-            assert.equal(adapter.pendingPrivateCopies(), 1)
+            assert.equal(existsSync(path.join(folderA, 'original.bin')), true, 'our copy is still there, not removed or hidden')
           } else {
-            assert.equal(settled, true, `${kind}: our copy is gone, nothing else is ours`)
-            assert.equal(adapter.pendingPrivateCopies(), 0)
+            assert.equal(existsSync(path.join(`${folderA}.moved`, 'print-vector.pdf')), true, `${kind}: our copy is still there`)
           }
           for (const leftover of [folderA, `${folderA}.moved`, decoy]) rmSync(leftover, { recursive: true, force: true })
           assert.deepEqual(viewerCopies(), before, kind)

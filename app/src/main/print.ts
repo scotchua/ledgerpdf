@@ -1,10 +1,10 @@
-import { chmod, copyFile, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, copyFile, lstat, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { promisify } from 'node:util'
 import os from 'node:os'
 import path from 'node:path'
-import { BrowserWindow, app, ipcMain, session, type Dialog, type IpcMainInvokeEvent } from 'electron'
+import { BrowserWindow, ipcMain, session, type Dialog, type IpcMainInvokeEvent } from 'electron'
 import {
   SAVE_VECTOR_HINT,
   createElectronPdfPrintAdapter,
@@ -49,6 +49,8 @@ interface PendingSpool {
   pages: number
   preflight: PrintPreflightReport
   webContentsId: number
+  /** Device and inode of the spool folder as created. Removal only ever runs against this exact folder. */
+  folderId: { dev: bigint; ino: bigint }
   disposed: boolean
   /** Set once a non-cancel action takes the spool. A spool is single-use. */
   claimed: boolean
@@ -62,28 +64,42 @@ interface PendingSpool {
 
 const pendingSpools = new Map<string, PendingSpool>()
 let devCaptureSequenceIndex = 0
-let quitHookRegistered = false
 
 const defaultRemoveFolder = (folder: string): Promise<void> => rm(folder, { recursive: true, force: true })
 
-async function folderStillExists(folder: string): Promise<boolean> {
+type FolderObservation = { kind: 'absent' } | { kind: 'error' } | { kind: 'present'; isDirectory: boolean; dev: bigint; ino: bigint }
+
+/** Reads what is at the path without following a link. Never throws. */
+async function observeFolder(folder: string): Promise<FolderObservation> {
   try {
-    await stat(folder)
-    return true
+    const info = await lstat(folder, { bigint: true })
+    return { kind: 'present', isDirectory: info.isDirectory(), dev: info.dev, ino: info.ino }
   } catch (err) {
-    return (err as NodeJS.ErrnoException).code !== 'ENOENT'
+    return (err as NodeJS.ErrnoException).code === 'ENOENT' ? { kind: 'absent' } : { kind: 'error' }
   }
 }
 
-/** True only when the folder is confirmed gone after the removal finished. */
+/**
+ * True only when the folder is confirmed gone after the removal finished. The
+ * removal runs only while the path is still the exact folder this process made
+ * (same device and inode, a real directory). A path that was replaced, or whose
+ * identity cannot be read, is left alone and never reported as cleaned up.
+ */
 async function removeSpoolFolder(entry: PendingSpool): Promise<boolean> {
   try {
+    const before = await observeFolder(entry.folder)
+    if (before.kind === 'absent') return true
+    if (before.kind === 'error') return false
+    if (!before.isDirectory || before.dev !== entry.folderId.dev || before.ino !== entry.folderId.ino) return false
     await entry.removeFolder(entry.folder)
-    return !(await folderStillExists(entry.folder))
+    return (await observeFolder(entry.folder)).kind === 'absent'
   } catch {
     return false
   }
 }
+
+/** A spool still held by a running action (its dialog or save may be reading it). */
+const spoolInUse = (entry: PendingSpool): boolean => entry.claimed && !entry.disposed
 
 /**
  * Remove the spool folder and resolve only after the removal finished. The
@@ -117,12 +133,19 @@ const registeredAdapters = new Set<InteractivePrintAdapter>()
 
 /**
  * Retries every spool folder and every private copy an earlier print could not
- * remove. Both are always attempted. A private copy still in use is never touched.
+ * remove. Both are always attempted, and the returned promise settles only after
+ * every removal finished (so a caller that quits next does not race the disk).
+ * Nothing still in use is touched: a spool an action holds is left to that
+ * action, and the adapter skips a private copy a window is still reading.
  */
 export async function cleanupPendingPrintSpools(): Promise<void> {
-  const ids = [...pendingSpools.keys()]
+  const entries = [...pendingSpools.entries()]
   await Promise.all([
-    ...ids.map((id) => disposeSpool(id)),
+    ...entries.map(([id, entry]) => {
+      if (entry.removal) return entry.removal
+      if (spoolInUse(entry)) return false
+      return disposeSpool(id)
+    }),
     ...[...registeredAdapters].map((adapter) => Promise.resolve(adapter.cleanupLeftovers?.()).catch(() => false))
   ])
 }
@@ -233,13 +256,8 @@ export function registerPrintIpc({
   const printAdapter: InteractivePrintAdapter =
     systemPrint ?? createElectronPdfPrintAdapter({ electron: { BrowserWindow, session } as unknown as ElectronPrintHost })
   registeredAdapters.add(printAdapter)
-
-  if (!quitHookRegistered && app && typeof app.on === 'function') {
-    quitHookRegistered = true
-    app.on('before-quit', () => {
-      void cleanupPendingPrintSpools()
-    })
-  }
+  // No quit hook here. Quit cleanup is part of the one bounded will-quit wait in
+  // index.ts (quit-cleanup.ts), which calls cleanupPendingPrintSpools.
 
   async function prepareSpool(
     event: IpcMainInvokeEvent,
@@ -257,6 +275,10 @@ export function registerPrintIpc({
     const folder = await mkdtemp(path.join(os.tmpdir(), 'ledgerpdf-print-'))
     await chmod(folder, 0o700).catch(() => undefined)
     try {
+      const made = await observeFolder(folder)
+      if (made.kind !== 'present' || !made.isDirectory) {
+        throw new Error('The copy for printing could not be made safely.')
+      }
       const pdf = path.join(folder, 'print-vector.pdf')
       const exported = await runEngine({
         cmd: 'export',
@@ -282,6 +304,7 @@ export function registerPrintIpc({
         pages: count,
         preflight: preflight.result as PrintPreflightReport,
         webContentsId,
+        folderId: { dev: made.dev, ino: made.ino },
         disposed: false,
         claimed: false,
         disposeRequested: false,

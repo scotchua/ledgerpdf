@@ -36,7 +36,7 @@ Answer: `system_viewer` and `system_print` now hand the exact verified spool PDF
 
 - Renderer trust (`assertTrusted`), source restrictions (`assertSourcesAllowed`) and sender binding (spool belongs to the preparing `webContents`).
 - Single use. The first non-cancel action claims the spool. A second `print:execute` (including cancel) while the dialog is open is refused.
-- Cleanup runs after the consumer finishes: on success, cancel, failure, and when the window is destroyed or navigates mid-dialog (deferred until the dialog settles). `before-quit` still force-cleans.
+- Cleanup runs after the consumer finishes: on success, cancel, failure, and when the window is destroyed or navigates mid-dialog (deferred until the dialog settles). A committed quit also cleans (see Quit cleanup below); a spool an action still holds is never force-cleaned.
 - A spool stays pending until its folder is confirmed gone. The pending count reaches zero only after the removal completed, and `cleanedUp` is true only when the removal succeeded. A failed removal returns `cleanedUp: false`, keeps the spool pending and is retried by later cleanup. The adapter's private copy is part of that: see "Private copy removal" below.
 - Virtual capture (`virtual_capture`, 300/600/1200 DPI, `cupsfilter` on macOS or byte passthrough) is untouched.
 
@@ -54,12 +54,13 @@ Answer: `system_viewer` and `system_print` now hand the exact verified spool PDF
   - script failures: always rejecting, throwing, never answering and zero budget refuse inside the bound; transient failures recover
   - frame binding: other extension ids, other pages, userinfo and port tricks, other schemes, a nested viewer lookalike, two viewer frames, a wrong parent, a frame without `executeJavaScript`, another top document, a frame replaced mid-probe and a render process crash during the probe all refuse, and no script runs in any frame other than the one trusted viewer frame
   - cancel and failure mapping, pathname swap after the hash, and cleanup of the private copy
-  - private copy removal failure (PRINT-2): submitted, cancelled in the dialog, failed in the dialog and a viewer refusal, each with the removal rejecting and with it returning without removing, each with and without a simultaneous spool removal failure. Asserts the outcome and `printed` are unchanged, `cleanedUp` is false, the reason carries the fixed warning and no path, both removals were attempted, the leftover stays tracked through a failed retry, then real recovery through cleanup or `before-quit` leaves no copy and no spool. Also: a successful removal gives no warning, a cancel before the dialog warns when the spool removal fails, a retry never touches a copy in use, and a retry never deletes a replacement folder, symlink or file
+  - private copy removal failure (PRINT-2): submitted, cancelled in the dialog, failed in the dialog and a viewer refusal, each with the removal rejecting and with it returning without removing, each with and without a simultaneous spool removal failure. Asserts the outcome and `printed` are unchanged, `cleanedUp` is false, the reason carries the fixed warning and no path, both removals were attempted, the leftover stays tracked through a failed retry, then real recovery through cleanup or a committed quit leaves no copy and no spool. Also: a successful removal gives no warning, a cancel before the dialog warns when the spool removal fails, a retry never touches a copy in use, and a retry never deletes a replacement folder, symlink or file and never reports one as removed
   - static source guard: exactly one `executeJavaScript` call site, running the constant probe on a frame; no `webContents.executeJavaScript`, `eval` or `new Function`; no interpolation in the probe; no viewport read; no shell or external program; `silent: false` only; no swallowed `rm(...)` in the adapter; no `Scheduled on close` in the print screen
 
   No window, dialog, printer, shell or network.
 - `npm run verify:print-ipc`: existing headless IPC checks, updated for the removed PNG path.
-- Both run in `npm run verify`.
+- `npm run verify:quit-cleanup`: the committed-quit lifecycle (see Quit cleanup below).
+- All three run in `npm run verify`.
 
 ## Host-only checks (not run in the headless tests)
 
@@ -76,10 +77,20 @@ The adapter's private copy folder (`ledgerpdf-print-view-*`, a read-only `0400` 
 
 - Reporting. On every outcome after the copy folder is created (submitted, cancelled, failed, viewer refusal, a hash mismatch, a thrown error) the adapter attempts the removal after the window is destroyed and confirms against the disk that the folder is gone. If it is not, the result carries `privateCopyRemoved: false`. The field is absent when nothing is left behind. It never changes `status`: a submitted job stays `submitted`.
 - Combining. `print.ts` always attempts the spool folder removal as well, whatever the print outcome or the copy result. `cleanedUp` is true only when both removals succeeded. `outcome`, `printed` and `vectorMode` are decided before and separately from cleanup.
-- Tracking and retry. The adapter keeps each copy it made until the folder is confirmed gone (`pendingPrivateCopies()`, and `pendingPrivateCopyCount()` in `print.ts`). `cleanupPendingPrintSpools` (also run on `before-quit`) retries the spool folders and then every leftover copy through `cleanupLeftovers()`.
+- Tracking and retry. The adapter keeps each copy it made until the folder is confirmed gone (`pendingPrivateCopies()`, and `pendingPrivateCopyCount()` in `print.ts`). `cleanupPendingPrintSpools` (run by the committed quit, see below) retries the spool folders and every leftover copy through `cleanupLeftovers()`, and settles only after every removal finished.
 - Safe retry.
-  - A copy whose print window may still be open is marked in use and is never touched by a retry. Two callers share one removal in flight.
-  - The adapter records the identity (device and inode) of the folder and file it created. A retry removes only that copy file and then the empty folder. It never removes recursively, and never removes a folder or symlink that replaced ours (reported as not ours, left untouched), or a different file at the copy file's name (left untouched, folder reported as not removed).
-  - On `before-quit` a copy still in use is skipped, so a quit during an open dialog can leave that one copy until the OS clears temp.
+  - A copy whose print window may still be open is marked in use and is never touched by a retry. Two callers share one removal in flight. A spool an action still holds (claimed and not yet disposed) is skipped the same way.
+  - Both the spool folder (`print.ts`) and the adapter copy record the identity (device and inode) of the folder, and for the copy the file, as created. Removal runs only while the path is still that exact real directory (and file). The adapter never removes recursively and never removes anything beside its copy file and the empty folder.
+  - A changed identity (a folder, symlink or file that replaced ours, ours moved aside) or an identity that cannot be read is left untouched and is reported as NOT removed (`cleanedUp: false`, `privateCopyRemoved: false`, still pending). Success is claimed only when the path is confirmed absent.
+
+## Quit cleanup (PRINT-QUIT)
+
+`print.ts` registers no quit hook. A `before-quit` fire-and-forget cleanup cannot be awaited, so the process could exit with `print-vector.pdf` still on disk, and it also ran on a quit the person later cancelled. Print cleanup now rides the one bounded `will-quit` wait in `app/src/main/quit-cleanup.ts`, which `index.ts` registers once with `registerQuitCleanup(app, ...)`.
+
+- Pending work: binders with a working copy or lease, and print files (`pendingPrintSpoolCount()` or `pendingPrivateCopyCount()` above zero). With neither, the quit is not touched.
+- Otherwise the quit is held once (`preventDefault`), the binder releases and `cleanupPendingPrintSpools` run together under a single 3 second deadline, then `app.quit()` runs again. A second quit request during the wait does not start a second cleanup.
+- A quit the person cancels (for example "Keep editing") never reaches `will-quit`, so nothing is removed.
+- In-use print files are skipped. A quit during an open print dialog leaves that copy to the print action that owns it, or to the OS temp cleanup if the process exits first.
+- Test: `npm run verify:quit-cleanup` drives the exact exported handler through an Electron-like app (no window) for print only, binder only, both, no pending work, a cancelled quit, unlock then immediate quit, in-use files, the bounded wait and a replaced folder.
 - Warning. When `cleanedUp` is false, `executeSpool` appends a fixed sentence to `reason` on every outcome, including cancel and refusals: a temporary print file could not be removed yet and LedgerPDF will try again when it closes. It names no path or file. The print screen shows `Temp file cleaned up: No, not all removed yet` and keeps the outcome panel open after a cancel with incomplete cleanup, so the warning is not lost. The old `Scheduled on close` label is gone.
 - Test seam: `removeCopy(folder, file)` in `ElectronPdfPrintOptions`. The result is always checked against the disk, so a seam that returns without removing is still reported.

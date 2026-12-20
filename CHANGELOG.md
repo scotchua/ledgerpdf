@@ -19,6 +19,14 @@ Versioning once a stable compatibility promise is published.
   Tools sheet.
 ### Fixed
 
+- Temporary print files no longer survive a quit. Print cleanup moved from a
+  fire-and-forget `before-quit` hook into the one bounded `will-quit` wait that
+  already releases binder working copies and leases (`quit-cleanup.ts`), so
+  `print-vector.pdf` is gone before the process exits, a quit the person
+  cancels removes nothing, and a file still in use is left alone. A print copy
+  or spool folder whose identity changed or cannot be read is never removed
+  and never reported as cleaned up. `verify:quit-cleanup` covers print only,
+  binder only, both, nothing pending and a cancelled quit.
 - `binder_foot` now decides equal-figure rows and columns in the printed source
   frame, combining the source PDF's `/Rotate` (read by the engine as
   `source_rotate`) with the binder rotation. Physically stacked equal amounts
