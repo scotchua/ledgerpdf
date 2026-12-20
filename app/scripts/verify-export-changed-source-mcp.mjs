@@ -1,4 +1,4 @@
-/** Public stdio MCP check: binder_export refuses a changed source with fixed, non-leaking text. */
+/** Public stdio MCP checks for binder_export source guards and accessibility tagging. */
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
@@ -44,6 +44,77 @@ async function ok(name, args = {}) {
   return result.body
 }
 
+async function checkAccessibleExport() {
+  const embedded = path.join(root, 'embedded.pdf')
+  const tagged = path.join(root, 'tagged.pdf')
+  const ordinary = path.join(root, 'ordinary.pdf')
+  const refused = path.join(root, 'refused.pdf')
+  const font = path.resolve(ENGINE, '../tools/document-intelligence/assets/fonts/LiberationSans-Regular.ttf')
+  const fixture = spawnSync(PY, ['-c', `
+import sys
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.pdfgen.canvas import Canvas
+pdfmetrics.registerFont(TTFont('EmbeddedFixture', sys.argv[2]))
+c = Canvas(sys.argv[1], pagesize=(612, 792), initialFontName='EmbeddedFixture')
+c.drawString(72, 700, 'Synthetic source with an embedded font.')
+c.save()
+`, embedded, font], { cwd: ENGINE, encoding: 'utf8' })
+  assert.equal(fixture.status, 0, fixture.stderr || fixture.stdout)
+  const embeddedBytes = readFileSync(embedded)
+  const unsupportedBytes = readFileSync(source)
+
+  await ok('binder_new')
+  await ok('binder_add_pdfs', { paths: [embedded] })
+  for (const flatten of [undefined, false]) {
+    const args = { output: refused, accessible: true, ...(flatten === undefined ? {} : { flatten }) }
+    const rejection = await call('binder_export', args)
+    assert(rejection.error, rejection.body)
+    assert.match(rejection.body, /require flatten: true/i)
+    assert(!existsSync(refused))
+  }
+  const wrongType = await call('binder_export', { output: refused, flatten: true, accessible: 'true' })
+  assert(wrongType.error, 'accessible must be a boolean')
+  assert(!existsSync(refused))
+
+  const body = await ok('binder_export', { output: tagged, flatten: true, accessible: true })
+  assert.match(body, /structure tags written/i)
+  assert.match(body, /conformance is pending independent veraPDF validation/i)
+  const taggedBytes = readFileSync(tagged)
+  const ordinaryBody = await ok('binder_export', { output: ordinary, flatten: true, accessible: false })
+  assert.doesNotMatch(ordinaryBody, /structure tags written|PDF\/UA/i)
+  const readback = spawnSync(PY, ['-c', `
+import sys
+import pikepdf
+with pikepdf.open(sys.argv[1]) as source, pikepdf.open(sys.argv[2]) as ordinary:
+    for pdf in (source, ordinary):
+        assert '/StructTreeRoot' not in pdf.Root
+with pikepdf.open(sys.argv[3]) as tagged:
+    assert len(tagged.pages) == 1
+    assert tagged.Root.MarkInfo.Marked is True
+    assert '/ParentTree' in tagged.Root.StructTreeRoot
+    assert '/StructParents' in tagged.pages[0].obj
+    assert tagged.Root.WPT_Flattened is True
+`, embedded, ordinary, tagged], { cwd: ENGINE, encoding: 'utf8' })
+  assert.equal(readback.status, 0, readback.stderr || readback.stdout)
+
+  // A Standard-14-only fixture cannot receive tags from this engine. Exercise
+  // both a new output and a digest-matched prior export this binder can replace.
+  await ok('binder_add_pdfs', { paths: [source] })
+  const history = await ok('binder_history')
+  for (const output of [refused, tagged]) {
+    const rejection = await call('binder_export', { output, flatten: true, accessible: true })
+    assert(rejection.error, rejection.body)
+    assert.match(rejection.body, /fonts? .*not embedded/i)
+  }
+  assert(!existsSync(refused))
+  assert(readFileSync(tagged).equals(taggedBytes), 'failed tagged export replaced its prior output')
+  assert(readFileSync(embedded).equals(embeddedBytes))
+  assert(readFileSync(source).equals(unsupportedBytes))
+  assert.equal(await ok('binder_history'), history)
+  console.log('PASS public binder_export accessibility: tags read back, invalid options refused, unsupported export atomic')
+}
+
 try {
   writeSource('Original control figure 250.00')
   assert(existsSync(SERVER), 'Build MCP before running this check')
@@ -79,6 +150,7 @@ try {
   assert(!existsSync(fresh), 'refused export created a fresh destination')
   for (const n of names) assert.equal(await ok(n), before[n], `refused export changed ${n}`)
   console.log('PASS public binder_export changed-source refusal: fixed text, no path or digest, prior export preserved, fresh destination absent, history unchanged')
+  await checkAccessibleExport()
 } finally {
   if (client) await client.close()
   if (!process.env.WPT_KEEP_TEST_OUTPUT) rmSync(root, { recursive: true, force: true })

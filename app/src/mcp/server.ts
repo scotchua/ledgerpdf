@@ -5094,13 +5094,15 @@ registerTool(
   {
     title: 'Export the binder to PDF',
     description:
-      "Write the binder to a single PDF: pages in order, bookmarks retargeted, marks and tapes applied. Source files are opened read-only and never modified. A path may replace only this binder's own prior export when its current SHA-256 still matches the journal; unrelated or edited files are refused. Returns qpdf validation results.",
+      "Write the binder to a single PDF: pages in order, bookmarks retargeted, marks and tapes applied. Source files are opened read-only and never modified. A path may replace only this binder's own prior export when its current SHA-256 still matches the journal; unrelated or edited files are refused. Returns qpdf validation results. For a flattened copy with accessibility structure tags, set accessible to true. PDF/UA conformance requires separate independent validation.",
     inputSchema: {
       output: z.string().describe('Path for the exported .pdf'),
       includeVariance: z.boolean().optional().describe('Print the signed variance line on calculator tapes (default true).'),
       pageCounts: z.boolean().optional().describe('Append "(N pages)" to leaf bookmarks'),
       bookmarkIndexPreviewId: z.string().regex(/^[0-9a-f]{64}$/).optional()
         .describe('Append the printable index from this exact preview to a flattened recipient copy.'),
+      accessible: z.boolean().optional()
+        .describe('Write accessibility structure tags (requires flatten: true). PDF/UA conformance is pending independent veraPDF validation.'),
       flatten: z
         .boolean()
         .optional()
@@ -5109,7 +5111,9 @@ registerTool(
         )
     }
   },
-  async ({ output, pageCounts, flatten, includeVariance, bookmarkIndexPreviewId }) => {
+  async ({ output, pageCounts, flatten, includeVariance, bookmarkIndexPreviewId, accessible }) => {
+    if (accessible === true && flatten !== true)
+      return fail('Accessibility structure tags require flatten: true for a flattened recipient copy.')
     if (session.pages.length === 0) return fail('nothing to export — the binder is empty')
     if (bookmarkIndexPreviewId !== undefined && flatten !== true)
       return fail('The printable index can be appended only to a flattened recipient copy.')
@@ -5118,6 +5122,7 @@ registerTool(
       pageCounts: pageCounts ?? false,
       bookmarkIndexPreviewId,
       includeVariance,
+      accessible,
       flatten: flatten ?? false
     })
     const missingSources = reviewSnapshot(session).readiness.find((item) => item.kind === 'unavailable-tape-sources')
@@ -5175,7 +5180,13 @@ registerTool(
       }
       return fail(`export failed: ${res.error}`)
     }
-    const r = res.result as { pages: number; marks: number; check_problems: string[]; link_warnings?: string[] }
+    const r = res.result as {
+      pages: number
+      marks: number
+      check_problems: string[]
+      link_warnings?: string[]
+      accessible?: unknown
+    }
     if (!exportedArtifact) return fail('export succeeded but its provenance hash could not be recorded')
     mutating(
       'export_binder',
@@ -5187,6 +5198,7 @@ registerTool(
     return text(
       `${replacedSha256 ? 'Replaced prior export' : 'Exported'} ${r.pages} page(s) and ` +
         `${r.marks} annotation(s)${flatten ? ' (flattened)' : ''} → ${out}\n` +
+        (r.accessible ? 'Accessibility structure tags written. PDF/UA conformance is pending independent veraPDF validation.\n' : '') +
         (missingSources ? `Warning: ${missingSources.message}\n` : '') +
         (r.link_warnings?.length ? r.link_warnings.join('\n') + '\n' : '') +
         (r.check_problems.length
