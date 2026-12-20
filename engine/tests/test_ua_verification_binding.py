@@ -913,6 +913,95 @@ def test_snapshot_creation_failure_is_unverified(source: Path, monkeypatch):
     assert result["independentValidator"]["status"] == "ERROR"
 
 
+def _replaying_verapdf(captured: dict[str, Any], mutate: Callable[[dict[str, Any]], None] | None = None):
+    """Validator that ignores its input and replays a previously captured raw report."""
+
+    def replay(pdf_path: str, flavour: str = "2b") -> dict[str, Any]:
+        report = copy.deepcopy(captured)
+        if mutate:
+            mutate(report)
+        return {
+            "validator": "veraPDF",
+            "flavour": flavour,
+            "status": "RAN",
+            "exitCode": 0,
+            "passed": True,
+            "reportRaw": json.dumps(report),
+        }
+
+    return replay
+
+
+def test_snapshot_basename_is_unique_ascii_and_unrelated_to_source(source: Path, monkeypatch):
+    fake = install(monkeypatch, FakeVeraPDF(source))
+    validate_accessible_file({"path": str(source)})
+    validate_accessible_file({"path": str(source)})
+    names = [os.path.basename(p) for p in fake.paths]
+    assert len(set(names)) == 2
+    for name in names:
+        assert name.isascii() and name != source.name and source.stem not in name
+
+
+def test_replayed_report_with_same_name_and_size_is_not_verified(source: Path, monkeypatch, tmp_path: Path):
+    # Capture a genuine successful report from run one.
+    captured: dict[str, Any] = {}
+
+    def capture(pdf_path: str, flavour: str = "2b") -> dict[str, Any]:
+        out = FakeVeraPDF(source)(pdf_path, flavour)
+        captured.update(json.loads(out["reportRaw"]))
+        return out
+
+    monkeypatch.setattr(accessible_export, "run_verapdf", capture)
+    assert validate_accessible_file({"path": str(source)})["verifiedCompliant"] is True
+
+    # Another structurally valid file, same name and same byte length.
+    other = tmp_path / "other" / source.name
+    other.parent.mkdir()
+    other_bytes = ORIGINAL.replace(b"original", b"OTHERXXX")
+    assert len(other_bytes) == len(ORIGINAL) and other_bytes != ORIGINAL
+    other.write_bytes(other_bytes)
+
+    monkeypatch.setattr(accessible_export, "run_verapdf", _replaying_verapdf(captured))
+    result = validate_accessible_file({"path": str(other)})
+    ind = result["independentValidator"]
+    assert result["verifiedCompliant"] is False
+    assert ind["passed"] is False
+    assert ind["parsedReport"]["parsed"] is False
+    assert "validatedSha256" not in ind
+
+
+def test_report_without_size_never_verifies_live(source: Path, monkeypatch):
+    def drop_size(report: dict[str, Any]) -> None:
+        del report["report"]["jobs"][0]["itemDetails"]["size"]
+
+    fake = install(monkeypatch, FakeVeraPDF(source, report_transform=drop_size))
+    result = validate_accessible_file({"path": str(source)})
+    ind = result["independentValidator"]
+    assert result["verifiedCompliant"] is False
+    assert ind["parsedReport"]["parsed"] is False
+    assert "validatedSha256" not in ind
+    assert_no_private_leak(result, fake)
+
+
+def test_live_report_with_matching_dynamic_name_and_size_verifies(source: Path, monkeypatch):
+    fake = install(monkeypatch, FakeVeraPDF(source))
+    result = validate_accessible_file({"path": str(source)})
+    ind = result["independentValidator"]
+    assert result["verifiedCompliant"] is True
+    assert ind["validatedSha256"] == ORIGINAL_SHA
+    assert json.loads(ind["reportRaw"])["report"]["jobs"][0]["itemDetails"]["size"] == len(ORIGINAL)
+    assert_no_private_leak(result, fake)
+
+
+def test_standalone_parser_without_size_is_still_accepted():
+    report = genuine_report("file.pdf", 100)
+    del report["report"]["jobs"][0]["itemDetails"]["size"]
+    assert parse(report)["compliant"] is True
+    assert parse_verapdf_json(
+        json.dumps(report), expected_item_name="file.pdf", expected_size=100, require_size=True
+    )["parsed"] is False
+
+
 def test_invalid_path_arguments_still_raise(source: Path):
     with pytest.raises(ValueError):
         validate_accessible_file({})

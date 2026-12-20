@@ -2762,8 +2762,12 @@ def parse_verapdf_json(
     *,
     expected_item_name: str | None = None,
     expected_size: int | None = None,
+    require_size: bool = False,
 ) -> dict[str, Any]:
     """Parse `veraPDF --flavour ua1 --format json` stdout into a deterministic summary.
+
+    With `require_size=True` (live validation) the job must report an integer
+    itemDetails.size equal to `expected_size`; a missing size never binds.
 
     Fails closed: `parsed` is True only when the report is a complete, internally
     consistent single-job PDF/UA-1 result. `compliant` is True only when every piece of
@@ -2818,8 +2822,11 @@ def parse_verapdf_json(
             name = item.get("name")
             if not isinstance(name, str) or _verapdf_basename(name) != _verapdf_basename(expected_item_name):
                 return _verapdf_unusable("veraPDF report names a different file than the one validated.")
-        if expected_size is not None and "size" in item and item["size"] != expected_size:
-            return _verapdf_unusable("veraPDF report size does not match the validated file.")
+        if expected_size is not None:
+            if "size" in item or require_size:
+                size = item.get("size")
+                if isinstance(size, bool) or not isinstance(size, int) or size != expected_size:
+                    return _verapdf_unusable("veraPDF report size is missing or does not match the validated file.")
 
     vr = job.get("validationResult")
     results = vr if isinstance(vr, list) else ([vr] if isinstance(vr, dict) else [])
@@ -2916,16 +2923,21 @@ _SOURCE_CHANGED_DETAIL = (
 )
 
 
-def _write_private_snapshot(raw: bytes, file_name: str) -> tuple[str, str]:
-    """Write `raw` to a private, read-only file inside a new owner-only directory."""
+def _write_private_snapshot(raw: bytes) -> tuple[str, str]:
+    """Write `raw` to a private, read-only file inside a new owner-only directory.
+
+    The file gets a unique, unpredictable ASCII basename per invocation so a report from
+    another run can never name this snapshot.
+    """
     import os
+    import secrets
     import shutil
     import tempfile
 
     directory = tempfile.mkdtemp(prefix="ua1-verify-")
     try:
         os.chmod(directory, 0o700)
-        snapshot = os.path.join(directory, file_name)
+        snapshot = os.path.join(directory, f"ua1-{secrets.token_hex(16)}.pdf")
         fd = os.open(snapshot, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
         with os.fdopen(fd, "wb") as handle:
             handle.write(raw)
@@ -2983,13 +2995,15 @@ def _run_pinned_verapdf(
     directory: str | None = None
     snapshot: str | None = None
     try:
-        directory, snapshot = _write_private_snapshot(raw, source_name)
+        directory, snapshot = _write_private_snapshot(raw)
+        snapshot_name = os.path.basename(snapshot)
         real_dir = os.path.realpath(directory)
         replacements = [
             (snapshot, source_name),
-            (os.path.join(real_dir, source_name), source_name),
+            (os.path.join(real_dir, snapshot_name), source_name),
             (directory, "<private-snapshot>"),
             (real_dir, "<private-snapshot>"),
+            (snapshot_name, source_name),
         ]
         try:
             independent = run_verapdf(snapshot, flavour="ua1")
@@ -3017,8 +3031,9 @@ def _run_pinned_verapdf(
             raw_report = raw_report if isinstance(raw_report, str) else ""
             parsed = parse_verapdf_json(
                 raw_report,
-                expected_item_name=source_name,
+                expected_item_name=snapshot_name,
                 expected_size=len(raw),
+                require_size=True,
             )
             exit_code = independent.get("exitCode")
             exit_ok = isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code == 0
@@ -3031,7 +3046,10 @@ def _run_pinned_verapdf(
                 and parsed.get("failedRules") == 0
                 and parsed.get("failedChecks") == 0
             )
-            independent["validatedSha256"] = digest
+            if parsed.get("parsed") is True:
+                independent["validatedSha256"] = digest
+            else:
+                independent.pop("validatedSha256", None)
             if not snapshot_intact:
                 independent["error"] = "Validation snapshot was modified during veraPDF run."
         for key in ("reportRaw", "stderr", "reason", "error"):
