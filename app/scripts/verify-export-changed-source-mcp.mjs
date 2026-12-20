@@ -11,7 +11,7 @@ import { isolatedAgentAccess } from './lib/isolated-agent-access.mjs'
 
 const APP = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const ENGINE = path.resolve(APP, '../engine')
-const PY = path.join(ENGINE, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python')
+const PY = path.join(ENGINE, '.venv', ...(process.platform === 'win32' ? ['Scripts', 'python.exe'] : ['bin', 'python']))
 const SERVER = path.join(APP, 'out/mcp-server.cjs')
 const root = mkdtempSync(path.join(os.tmpdir(), 'wpt-export-changed-source-'))
 // The engine shim lives outside the approved folder and outside the fixtures.
@@ -23,11 +23,14 @@ const FONT = path.resolve(ENGINE, '../tools/document-intelligence/assets/fonts/L
 const PY_ENV = { ...process.env, PYTHONPATH: ENGINE }
 let client
 
-// The report accessible_export.apply_accessible_tagging returns for BOTH a new
-// tree and a preserved tree. The shim derives every malformed case from the
-// engine's real report, so a schema change in the engine fails here.
-const REPORT_KEYS = ['complianceVerified', 'fontsVerifiedEmbedded', 'lang', 'mcidCount', 'pageCount',
+// accessible_export.apply_accessible_tagging returns two genuine shapes. A
+// preserved tree has the nine base keys. Newly built tags also carry
+// annotationCount (native notes tagged; zero when there are none). The shim
+// derives every malformed case from the engine's real report, and the real
+// report is compared to these lists, so a schema change in the engine fails here.
+const PRESERVED_KEYS = ['complianceVerified', 'fontsVerifiedEmbedded', 'lang', 'mcidCount', 'pageCount',
   'preservedExistingTree', 'profile', 'standard', 'title']
+const NEW_KEYS = [...PRESERVED_KEYS, 'annotationCount'].sort()
 
 const FIXED = {
   unembedded: 'Accessible export refused: a font in the selected pages is not embedded. Re-export or recreate the source PDF with every font embedded, then retry. No output was written; any existing export is unchanged.',
@@ -100,6 +103,9 @@ if tamper:
     reply = json.loads(data.decode("utf-8"))
     if reply.get("ok") is True:
         result = reply["result"]
+        if config.get("capture"):
+            with open(config["capture"], "w", encoding="utf-8") as handle:
+                json.dump({"accessible": result.get("accessible"), "pages": result.get("pages")}, handle)
         if config.get("drop"):
             result.pop("accessible", None)
         if "replace" in config:
@@ -319,16 +325,45 @@ function assertFixedRefusal(result, expected) {
 }
 
 // ---------------------------------------------------------------------- checks
-async function checkReportShapes(embedded) {
-  await ok('binder_new')
-  await ok('binder_add_pdfs', { paths: [embedded] })
-  const malformed = [
+// Real source with an embedded font and one ordinary native /Text note, built
+// with the engine's own note code (the same shape the engine tests use).
+function makeNoteSource(file) {
+  const run = spawnSync(PY, ['-c', `
+import sys
+import pikepdf
+from pikepdf import Array, Name
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.pdfgen.canvas import Canvas
+from workpaper_engine import appearance
+from workpaper_engine.geometry import page_geom
+out, font = sys.argv[1:3]
+raw = out + '.raw'
+pdfmetrics.registerFont(TTFont('NoteFixture', font))
+c = Canvas(raw, pagesize=(612, 792), initialFontName='NoteFixture', pageCompression=0)
+c.drawString(72, 700, 'Synthetic page with one reviewer note.')
+c.showPage()
+c.save()
+with pikepdf.open(raw) as pdf:
+    page = pdf.pages[0].obj
+    page.Annots = pdf.make_indirect(Array([]))
+    note = appearance.make_native_note(pdf, page_geom(page),
+        {'nx': 0.5, 'ny': 0.5, 'author': 'Fixture Reviewer', 'contents': 'Synthetic note'}, 'fixture-note-0')
+    note[Name('/P')] = page
+    page.Annots.append(note)
+    pdf.save(out)
+`, file, FONT], { cwd: ENGINE, encoding: 'utf8', env: PY_ENV })
+  assert.equal(run.status, 0, run.stderr || run.stdout)
+}
+
+function reportCases(real, pageTotal, preserved) {
+  const cases = [
     ['report missing', { drop: true }],
     ['report null', { replace: null }],
     ['report array', { replace: [] }],
     ['report string', { replace: 'tagged' }],
     ['report empty object', { replace: {} }],
-    ...REPORT_KEYS.map(key => [`${key} missing`, { remove: [key] }]),
+    ...Object.keys(real).map(key => [`${key} missing`, { remove: [key] }]),
     ['unexpected key', { merge: { verifiedCompliant: true } }],
     ['wrong profile', { merge: { profile: 'PDF/UA-2' } }],
     ['wrong standard', { merge: { standard: 'ISO 14289-2:2024' } }],
@@ -337,10 +372,10 @@ async function checkReportShapes(embedded) {
     ['empty language', { merge: { lang: '' } }],
     ['malformed language', { merge: { lang: 'en US!' } }],
     ['string preserved flag', { merge: { preservedExistingTree: 'false' } }],
-    ['page count differs from request', { merge: { pageCount: 2 } }],
-    ['string page count', { merge: { pageCount: '1' } }],
-    ['fractional page count', { merge: { pageCount: 1.5 } }],
-    ['engine page total differs from report', { result: { pages: 2 } }],
+    ['page count differs from request', { merge: { pageCount: pageTotal + 1 } }],
+    ['string page count', { merge: { pageCount: String(pageTotal) } }],
+    ['fractional page count', { merge: { pageCount: pageTotal + 0.5 } }],
+    ['engine page total differs from report', { result: { pages: pageTotal + 1 } }],
     ['unrequested index pages', { result: { bookmark_index_pages: 1 } }],
     ['no marked content', { merge: { mcidCount: 0 } }],
     ['negative marked content', { merge: { mcidCount: -1 } }],
@@ -349,15 +384,72 @@ async function checkReportShapes(embedded) {
     ['certification claimed', { merge: { complianceVerified: true } }],
     ['string certification', { merge: { complianceVerified: 'false' } }]
   ]
+  if (preserved) {
+    // A preserved tree never carries annotationCount, and the flag selects the shape.
+    cases.push(
+      ['preserved tree with annotationCount', { merge: { annotationCount: 0 } }],
+      ['preserved flag flipped to new tags', { merge: { preservedExistingTree: false } }])
+  } else {
+    cases.push(
+      ['negative annotation count', { merge: { annotationCount: -1 } }],
+      ['fractional annotation count', { merge: { annotationCount: 0.5 } }],
+      ['string annotation count', { merge: { annotationCount: '0' } }],
+      ['null annotation count', { merge: { annotationCount: null } }],
+      ['boolean annotation count', { merge: { annotationCount: false } }],
+      ['unsafe annotation count', { merge: { annotationCount: 9007199254740992 } }],
+      ['new tags flipped to preserved', { merge: { preservedExistingTree: true } }],
+      ['new tags flipped to preserved without count', { merge: { preservedExistingTree: true }, remove: ['annotationCount'] }])
+  }
+  return cases
+}
+
+async function checkReportScenario(name, sourceFile, expected, wantedKeys) {
+  await ok('binder_new')
+  await ok('binder_add_pdfs', { paths: [sourceFile] })
+
+  // The genuine engine output, through the public tool. With the shim the raw
+  // report is captured and its exact shape and values are compared.
+  const realOutput = path.join(root, `real-${name}.pdf`)
+  const capture = path.join(shimRoot, `capture-${name}.json`)
+  if (shimSupported) setShim({ capture })
+  const real = await call('binder_export', { output: realOutput, flatten: true, accessible: true })
+  if (shimSupported) setShim({})
+  assert(!real.error, `${name}: genuine engine output was rejected: ${real.body}`)
+  assert.match(real.body, /structure tags written/i, name)
+  assert.match(real.body, new RegExp(`\\(${expected.mcids} marked-content item\\(s\\) across ${expected.pages} page\\(s\\); ${expected.preserved ? 'existing tags preserved' : 'new tags built'}\\)`), name)
+  assert.match(real.body, /No PDF\/UA validation was run here/, name)
+  assert.match(real.body, /separate independent veraPDF validation/, name)
+  assert.doesNotMatch(real.body, /certified (as|to)|is compliant|PDF\/UA-1 compliant|validation (passed|complete)|validated (as|against)|being validated|pending/i, name)
+  if (expected.inspect) inspectTags(realOutput)
+  assert(!shimSupported || existsSync(capture), `${name}: the engine report was not captured`)
+  if (!shimSupported) {
+    console.log(`SKIP ${name} malformed report checks: they need the posix engine shim`)
+    return
+  }
+  const { accessible: report, pages } = JSON.parse(readFileSync(capture, 'utf8'))
+  assert.deepEqual(Object.keys(report).sort(), wantedKeys, `${name}: engine report keys`)
+  assert.equal(report.preservedExistingTree, expected.preserved, name)
+  assert.equal(report.pageCount, expected.pages, name)
+  assert.equal(pages, expected.pages, name)
+  assert.equal(report.mcidCount, expected.mcids, name)
+  assert.equal(report.complianceVerified, false, name)
+  if (expected.preserved) assert(!('annotationCount' in report), `${name}: preserved report carries annotationCount`)
+  else {
+    assert(Number.isSafeInteger(report.annotationCount) && report.annotationCount >= 0, `${name}: annotationCount`)
+    assert.equal(report.annotationCount, expected.notes, `${name}: annotationCount value`)
+  }
+
+  const malformed = reportCases(report, expected.pages, expected.preserved)
   const written = []
-  for (const [label, tamper] of malformed) {
-    const output = path.join(root, `unconfirmed-${written.length}.pdf`)
+  for (const [caseName, tamper] of malformed) {
+    const label = `${name}: ${caseName}`
+    const output = path.join(root, `unconfirmed-${name}-${written.length}.pdf`)
     setShim(tamper)
     const result = await call('binder_export', { output, flatten: true, accessible: true })
     setShim({})
     assert(result.error, `${label}: an unconfirmed accessible export reported success: ${result.body}`)
     assert.match(result.body, /^Accessible export not confirmed:/, label)
-    assert.match(result.body, /already written to .*unconfirmed-\d+\.pdf and has been left in place/, label)
+    assert.match(result.body, /already written to .*unconfirmed-[\w-]+-\d+\.pdf and has been left in place/, label)
     assert.match(result.body, /not confirmed as tagged/i, label)
     assert.match(result.body, /No PDF\/UA conformance is claimed/, label)
     assert.doesNotMatch(result.body, /structure tags written|certified|compliant/i, label)
@@ -368,18 +460,35 @@ async function checkReportShapes(embedded) {
   // Disclosed bytes are the engine's real tagged output, and stay untouched.
   const [firstOutput, firstBytes] = written[0]
   assert.equal(firstBytes.subarray(0, 5).toString('latin1'), '%PDF-')
-  inspectTags(firstOutput)
+  if (expected.inspect) inspectTags(firstOutput)
   for (const [output, bytes] of written) assert(readFileSync(output).equals(bytes), 'unconfirmed output was altered')
 
   // Provenance is retained: the journal names each unconfirmed file, so the same
   // path can be replaced by a later export (a stranger's file could not be).
   const history = await ok('binder_history')
-  assert.equal(history.match(/accessibility tagging NOT confirmed/g)?.length, malformed.length)
+  assert.equal(history.match(/accessibility tagging NOT confirmed/g)?.length, malformed.length, name)
   const retry = await ok('binder_export', { output: firstOutput, flatten: true, accessible: true })
   assert.match(retry, /^Replaced prior export/)
   assert.match(retry, /structure tags written/i)
-  inspectTags(firstOutput)
-  console.log(`PASS public binder_export accessible report: ${malformed.length} missing, malformed or mismatched reports rejected, file kept and disclosed, provenance retained`)
+  if (expected.inspect) inspectTags(firstOutput)
+  console.log(`PASS public binder_export accessible report (${name}): ${malformed.length} missing, malformed or mismatched reports rejected, file kept and disclosed, provenance retained`)
+}
+
+// Three genuine engine shapes: new tags with zero notes, new tags with a native
+// note, and a preserved tree. Each is real output of the public tool.
+async function checkReportShapes(embedded) {
+  const noteSource = path.join(root, 'note-source.pdf')
+  makeNoteSource(noteSource)
+  const rawTagged = path.join(root, 'shape-tagged-raw.pdf')
+  const taggedSource = path.join(root, 'shape-tagged.pdf')
+  makeTaggedSource(rawTagged, taggedSource, ['First', 'Second'])
+  await checkReportScenario('new-zero-notes', embedded,
+    { preserved: false, pages: 1, mcids: 1, notes: 0, inspect: true }, NEW_KEYS)
+  await checkReportScenario('new-native-note', noteSource,
+    // The note's /Annot structure is checked by the engine; the page-content walker here does not model /OBJR.
+    { preserved: false, pages: 1, mcids: 1, notes: 1, inspect: false }, NEW_KEYS)
+  await checkReportScenario('preserved-tree', taggedSource,
+    { preserved: true, pages: 2, mcids: 16, inspect: true }, [...PRESERVED_KEYS].sort())
 }
 
 async function checkRefusalSanitization(embedded) {
@@ -431,7 +540,8 @@ async function checkMarksAndTaggedRecipients() {
   const preserved = path.join(root, 'preserved.pdf')
   const body = await ok('binder_export', { output: preserved, flatten: true, accessible: true, pageCounts: true })
   assert.match(body, /\(16 marked-content item\(s\) across 2 page\(s\); existing tags preserved\)/)
-  assert.match(body, /conformance is pending independent veraPDF validation/i)
+  assert.match(body, /No PDF\/UA validation was run here/)
+  assert.match(body, /separate independent veraPDF validation/)
   assert.doesNotMatch(body, /certified (as|to)|is compliant|PDF\/UA-1 compliant/i)
   const tags = inspectTags(preserved)
   assert.equal(tags.pages.length, 2)
@@ -509,7 +619,8 @@ c.save()
   const body = await ok('binder_export', { output: tagged, flatten: true, accessible: true })
   assert.match(body, /structure tags written/i)
   assert.match(body, /\(1 marked-content item\(s\) across 1 page\(s\); new tags built\)/)
-  assert.match(body, /conformance is pending independent veraPDF validation/i)
+  assert.match(body, /No PDF\/UA validation was run here/)
+  assert.match(body, /separate independent veraPDF validation/)
   assert.doesNotMatch(body, /certified (as|to)|is compliant|PDF\/UA-1 compliant/i)
   const taggedBytes = readFileSync(tagged)
   const ordinaryBody = await ok('binder_export', { output: ordinary, flatten: true, accessible: false })
@@ -533,8 +644,8 @@ with pikepdf.open(sys.argv[3]) as tagged:
   assert.deepEqual(tags.pages.map(rows => rows.map(({ mcid, role, text }) => [mcid, role, text.trim()])),
     [[[0, '/P', 'Synthetic source with an embedded font.']]])
 
-  if (shimSupported) await checkReportShapes(embedded)
-  else console.log('SKIP accessible report-shape checks: they need the posix engine shim')
+  // Real output shapes run everywhere; malformed-report tampering needs the posix shim.
+  await checkReportShapes(embedded)
   if (shimSupported) await checkRefusalSanitization(embedded)
   await checkMarksAndTaggedRecipients()
 
@@ -562,7 +673,7 @@ with pikepdf.open(sys.argv[3]) as tagged:
 
 try {
   writeSource('Original control figure 250.00')
-  assert(existsSync(SERVER), 'Build MCP before running this check')
+  assert(existsSync(SERVER), 'Build MCP before running this check (npm run build:mcp)')
   const launcher = installShim()
   client = new Client({ name: 'export-changed-source-acceptance', version: '1.0.0' })
   await client.connect(new StdioClientTransport({ command: process.execPath,

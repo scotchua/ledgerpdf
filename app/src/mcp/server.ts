@@ -5090,12 +5090,14 @@ registerTool('binder_recipient_page_preview', {
 })
 
 // The engine's accessible export (accessible_export.apply_accessible_tagging)
-// returns the same nine-key report whether it built new tags or preserved an
-// existing tree. Anything else is a report this server cannot vouch for.
-const ACCESSIBLE_REPORT_KEYS = [
+// returns one of two exact shapes. A preserved tree has nine keys. Newly built
+// tags add annotationCount (native notes associated, zero when there are none).
+// Anything else is a report this server cannot vouch for.
+const ACCESSIBLE_PRESERVED_KEYS = [
   'complianceVerified', 'fontsVerifiedEmbedded', 'lang', 'mcidCount', 'pageCount',
   'preservedExistingTree', 'profile', 'standard', 'title'
 ]
+const ACCESSIBLE_NEW_KEYS = [...ACCESSIBLE_PRESERVED_KEYS, 'annotationCount'].sort()
 
 type AccessibleReportCheck = { ok: true; mcids: number; pages: number; preserved: boolean } | { ok: false }
 
@@ -5109,11 +5111,17 @@ function checkAccessibleReport(
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return bad
   const report = raw as Record<string, unknown>
   const keys = Object.keys(report).sort()
-  if (keys.length !== ACCESSIBLE_REPORT_KEYS.length || keys.some((key, i) => key !== ACCESSIBLE_REPORT_KEYS[i])) return bad
+  if (typeof report.preservedExistingTree !== 'boolean') return bad
+  // The flag selects the shape: preserved trees carry no annotationCount, new tags always do.
+  const expectedKeys = report.preservedExistingTree ? ACCESSIBLE_PRESERVED_KEYS : ACCESSIBLE_NEW_KEYS
+  if (keys.length !== expectedKeys.length || keys.some((key, i) => key !== expectedKeys[i])) return bad
+  if (!report.preservedExistingTree) {
+    const notes = report.annotationCount
+    if (!Number.isSafeInteger(notes) || (notes as number) < 0) return bad
+  }
   if (report.profile !== 'PDF/UA-1' || report.standard !== 'ISO 14289-1:2014') return bad
   if (typeof report.title !== 'string' || report.title.trim() === '') return bad
   if (typeof report.lang !== 'string' || !/^[A-Za-z]{1,8}(?:-[A-Za-z0-9]{1,8}){0,12}$/.test(report.lang)) return bad
-  if (typeof report.preservedExistingTree !== 'boolean') return bad
   if (report.fontsVerifiedEmbedded !== true) return bad
   // The engine never certifies; a report that says otherwise is not ours.
   if (report.complianceVerified !== false) return bad
@@ -5161,7 +5169,7 @@ registerTool(
       bookmarkIndexPreviewId: z.string().regex(/^[0-9a-f]{64}$/).optional()
         .describe('Append the printable index from this exact preview to a flattened recipient copy.'),
       accessible: z.boolean().optional()
-        .describe('Write accessibility structure tags (requires flatten: true). PDF/UA conformance is pending independent veraPDF validation.'),
+        .describe('Write accessibility structure tags (requires flatten: true). PDF/UA conformance is not validated by this tool and needs separate independent veraPDF validation.'),
       flatten: z
         .boolean()
         .optional()
@@ -5296,7 +5304,7 @@ registerTool(
         (accessibleReport?.ok
           ? `Accessibility structure tags written (${accessibleReport.mcids} marked-content item(s) across ${accessibleReport.pages} page(s); ` +
             `${accessibleReport.preserved ? 'existing tags preserved' : 'new tags built'}). ` +
-            'PDF/UA conformance is pending independent veraPDF validation; this is not a certification.\n'
+            'No PDF/UA validation was run here; conformance requires separate independent veraPDF validation, and this is not a certification.\n'
           : '') +
         (missingSources ? `Warning: ${missingSources.message}\n` : '') +
         (r.link_warnings?.length ? r.link_warnings.join('\n') + '\n' : '') +
