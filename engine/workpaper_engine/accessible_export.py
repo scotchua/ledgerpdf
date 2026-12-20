@@ -2633,105 +2633,349 @@ def validate_pdfua_structural(data: bytes) -> dict[str, Any]:
     }
 
 
-def parse_verapdf_json(raw: str) -> dict[str, Any]:
-    """Parse `veraPDF --flavour ua1 --format json` stdout into a deterministic summary."""
+_VERAPDF_UA1_PROFILE_RE = re.compile(r"PDF/UA-1(?![0-9])|14289-1", re.IGNORECASE)
+_VERAPDF_BATCH_FAILURE_KEYS = ("failedToParse", "encrypted", "outOfMemory", "veraExceptions")
+_VERAPDF_DETAIL_COUNTERS = ("passedRules", "failedRules", "passedChecks", "failedChecks")
+
+
+def _verapdf_unusable(error: str) -> dict[str, Any]:
+    """Fail-closed parse result: the evidence cannot support a compliance claim."""
+    return {
+        "parsed": False,
+        "compliant": False,
+        "error": error,
+        "failedClauses": [],
+    }
+
+
+def _verapdf_count(value: Any) -> int | None:
+    """Return a non-negative JSON integer, or None for bool/float/str/null/negative values."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _verapdf_basename(name: str) -> str:
+    return re.split(r"[\\/]", name)[-1]
+
+
+def _verapdf_batch_error(batch: dict[str, Any], compliant: bool) -> str | None:
+    """Cross-check optional batch-level validation tallies against the job verdict."""
+    tallies = (
+        (batch.get("validationReports"), "compliant", "nonCompliant", "failedJobs"),
+        (batch.get("validationSummary"), "compliantPdfaCount", "nonCompliantPdfaCount", "failedJobCount"),
+    )
+    for block, ok_key, bad_key, fail_key in tallies:
+        if not isinstance(block, dict):
+            continue
+        values: dict[str, int] = {}
+        for key in (ok_key, bad_key, fail_key):
+            if key not in block:
+                continue
+            count = _verapdf_count(block[key])
+            if count is None:
+                return f"veraPDF batch summary counter '{key}' is not a non-negative integer."
+            values[key] = count
+        if values.get(fail_key, 0) > 0:
+            return "veraPDF batch summary reports a failed job."
+        if compliant and (values.get(bad_key, 0) > 0 or values.get(ok_key, 1) != 1):
+            return "veraPDF batch summary conflicts with the job compliance verdict."
+        if not compliant and values.get(ok_key, 0) > 0:
+            return "veraPDF batch summary conflicts with the job compliance verdict."
+    return None
+
+
+def parse_verapdf_json(
+    raw: str,
+    *,
+    expected_item_name: str | None = None,
+    expected_size: int | None = None,
+) -> dict[str, Any]:
+    """Parse `veraPDF --flavour ua1 --format json` stdout into a deterministic summary.
+
+    Fails closed: `parsed` is True only when the report is a complete, internally
+    consistent single-job PDF/UA-1 result. `compliant` is True only when every piece of
+    evidence (verdict, aggregate counters, rule summaries, batch tallies) agrees.
+    `expected_item_name` / `expected_size`, when given, bind the report to the exact
+    file that was validated (itemDetails.name compared by basename, itemDetails.size).
+    """
     if not isinstance(raw, str) or not raw.strip():
-        return {
-            "parsed": False,
-            "compliant": False,
-            "error": "Empty veraPDF JSON output.",
-            "failedClauses": [],
-        }
+        return _verapdf_unusable("Empty veraPDF JSON output.")
     try:
         payload = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        return {
-            "parsed": False,
-            "compliant": False,
-            "error": f"Invalid veraPDF JSON: {exc}",
-            "failedClauses": [],
-        }
+    except (ValueError, RecursionError) as exc:
+        return _verapdf_unusable(f"Invalid veraPDF JSON: {exc}")
     report = payload.get("report") if isinstance(payload, dict) else None
     if not isinstance(report, dict):
-        return {
-            "parsed": False,
-            "compliant": False,
-            "error": "veraPDF JSON missing top-level 'report' object.",
-            "failedClauses": [],
-        }
-    batch = report.get("batchSummary") or {}
-    batch_failed = any(
-        int(batch.get(k, 0) or 0) > 0
-        for k in ("failedToParse", "encrypted", "outOfMemory", "veraExceptions")
-    )
+        return _verapdf_unusable("veraPDF JSON missing top-level 'report' object.")
+
+    batch = report.get("batchSummary")
+    if not isinstance(batch, dict):
+        return _verapdf_unusable("veraPDF JSON missing 'batchSummary' object.")
+    for key in _VERAPDF_BATCH_FAILURE_KEYS:
+        count = _verapdf_count(batch.get(key))
+        if count is None:
+            return _verapdf_unusable(f"veraPDF batch summary counter '{key}' is missing or not a non-negative integer.")
+        if count > 0:
+            return _verapdf_unusable(f"veraPDF batch summary reports {key}={count}.")
+    if "totalJobs" in batch:
+        total_jobs = _verapdf_count(batch["totalJobs"])
+        if total_jobs is None:
+            return _verapdf_unusable("veraPDF batch summary counter 'totalJobs' is not a non-negative integer.")
+        if total_jobs != 1:
+            return _verapdf_unusable(f"veraPDF batch summary reports {total_jobs} jobs; expected exactly 1.")
+
     jobs = report.get("jobs")
     if not isinstance(jobs, list) or len(jobs) == 0:
-        return {
-            "parsed": False,
-            "compliant": False,
-            "error": "veraPDF JSON contains no validation jobs.",
-            "failedClauses": [],
-        }
+        return _verapdf_unusable("veraPDF JSON contains no validation jobs.")
+    if len(jobs) != 1:
+        return _verapdf_unusable(f"veraPDF JSON contains {len(jobs)} validation jobs; expected exactly 1.")
+    job = jobs[0]
+    if not isinstance(job, dict):
+        return _verapdf_unusable("veraPDF validation job is not an object.")
 
+    if expected_item_name is not None or expected_size is not None:
+        item = job.get("itemDetails")
+        if not isinstance(item, dict):
+            return _verapdf_unusable("veraPDF job is missing 'itemDetails', so the validated file cannot be confirmed.")
+        if expected_item_name is not None:
+            name = item.get("name")
+            if not isinstance(name, str) or _verapdf_basename(name) != _verapdf_basename(expected_item_name):
+                return _verapdf_unusable("veraPDF report names a different file than the one validated.")
+        if expected_size is not None and "size" in item and item["size"] != expected_size:
+            return _verapdf_unusable("veraPDF report size does not match the validated file.")
+
+    vr = job.get("validationResult")
+    results = vr if isinstance(vr, list) else ([vr] if isinstance(vr, dict) else [])
+    if not results:
+        return _verapdf_unusable("veraPDF job has no validationResult.")
+    if len(results) != 1:
+        return _verapdf_unusable(f"veraPDF job has {len(results)} validation results; expected exactly 1.")
+    res = results[0]
+    if not isinstance(res, dict):
+        return _verapdf_unusable("veraPDF validationResult is not an object.")
+
+    profile_name = res.get("profileName")
+    if not isinstance(profile_name, str) or not _VERAPDF_UA1_PROFILE_RE.search(profile_name):
+        return _verapdf_unusable("veraPDF validation profile is missing or is not PDF/UA-1.")
+    verdict = res.get("compliant")
+    if not isinstance(verdict, bool):
+        return _verapdf_unusable("veraPDF validationResult 'compliant' is missing or not a boolean.")
+    end_status = res.get("jobEndStatus")
+    if end_status is not None and str(end_status).lower() != "normal":
+        return _verapdf_unusable(f"veraPDF job did not end normally ({end_status}).")
+    statement = res.get("statement")
+    if statement is not None:
+        if not isinstance(statement, str):
+            return _verapdf_unusable("veraPDF statement is not a string.")
+        says_not = "not compliant" in statement.lower()
+        says_ok = "compliant" in statement.lower() and not says_not
+        if (verdict and says_not) or (not verdict and says_ok):
+            return _verapdf_unusable("veraPDF statement conflicts with the compliance verdict.")
+
+    details = res.get("details")
+    if not isinstance(details, dict):
+        return _verapdf_unusable("veraPDF validationResult is missing 'details' counters.")
+    counters: dict[str, int] = {}
+    for key in _VERAPDF_DETAIL_COUNTERS:
+        count = _verapdf_count(details.get(key))
+        if count is None:
+            return _verapdf_unusable(f"veraPDF details counter '{key}' is missing or not a non-negative integer.")
+        counters[key] = count
+    if counters["passedRules"] + counters["failedRules"] == 0:
+        return _verapdf_unusable("veraPDF evaluated no rules.")
+
+    summaries = details.get("ruleSummaries", [])
+    if summaries is None:
+        summaries = []
+    if not isinstance(summaries, list):
+        return _verapdf_unusable("veraPDF ruleSummaries is not a list.")
     failed_clauses: list[dict[str, Any]] = []
-    passed_rules = 0
-    failed_rules = 0
-    passed_checks = 0
-    failed_checks = 0
-    profile_names: list[str] = []
-    all_compliant = not batch_failed
-    saw_result = False
+    for summary in summaries:
+        if not isinstance(summary, dict):
+            return _verapdf_unusable("veraPDF ruleSummaries contains a non-object entry.")
+        summary_failed = 0
+        if "failedChecks" in summary:
+            parsed_count = _verapdf_count(summary["failedChecks"])
+            if parsed_count is None:
+                return _verapdf_unusable("veraPDF rule summary failedChecks is not a non-negative integer.")
+            summary_failed = parsed_count
+        is_failed = (
+            str(summary.get("ruleStatus", "")).upper() == "FAILED"
+            or str(summary.get("status", "")).lower() == "failed"
+            or summary_failed > 0
+        )
+        if is_failed:
+            failed_clauses.append({
+                "clause": str(summary.get("clause", "")),
+                "testNumber": summary.get("testNumber"),
+                "failedChecks": summary_failed,
+                "description": str(summary.get("description", "")),
+            })
 
-    for job in jobs:
-        if not isinstance(job, dict):
-            all_compliant = False
-            continue
-        vr = job.get("validationResult")
-        results = vr if isinstance(vr, list) else ([vr] if isinstance(vr, dict) else [])
-        if not results:
-            all_compliant = False
-            continue
-        for res in results:
-            if not isinstance(res, dict):
-                all_compliant = False
-                continue
-            saw_result = True
-            if isinstance(res.get("profileName"), str):
-                profile_names.append(res["profileName"])
-            if res.get("compliant") is not True:
-                all_compliant = False
-            details = res.get("details") if isinstance(res.get("details"), dict) else {}
-            passed_rules += int(details.get("passedRules", 0) or 0)
-            failed_rules += int(details.get("failedRules", 0) or 0)
-            passed_checks += int(details.get("passedChecks", 0) or 0)
-            failed_checks += int(details.get("failedChecks", 0) or 0)
-            for summary in details.get("ruleSummaries") or []:
-                if not isinstance(summary, dict):
-                    continue
-                is_failed = (
-                    str(summary.get("ruleStatus", "")).upper() == "FAILED"
-                    or str(summary.get("status", "")).lower() == "failed"
-                    or int(summary.get("failedChecks", 0) or 0) > 0
-                )
-                if is_failed:
-                    failed_clauses.append({
-                        "clause": str(summary.get("clause", "")),
-                        "testNumber": summary.get("testNumber"),
-                        "failedChecks": int(summary.get("failedChecks", 0) or 0),
-                        "description": str(summary.get("description", "")),
-                    })
+    has_failures = counters["failedRules"] > 0 or counters["failedChecks"] > 0
+    if verdict and (has_failures or failed_clauses):
+        return _verapdf_unusable("veraPDF reports compliant=true but failures are recorded (conflicting evidence).")
+    if not verdict and not (has_failures or failed_clauses):
+        return _verapdf_unusable("veraPDF reports compliant=false with no recorded failures (conflicting evidence).")
+    batch_error = _verapdf_batch_error(batch, verdict)
+    if batch_error:
+        return _verapdf_unusable(batch_error)
 
-    compliant = bool(saw_result and all_compliant and failed_rules == 0 and failed_checks == 0)
     return {
-        "parsed": saw_result,
-        "compliant": compliant,
-        "profileName": profile_names[0] if profile_names else "",
-        "passedRules": passed_rules,
-        "failedRules": failed_rules,
-        "passedChecks": passed_checks,
-        "failedChecks": failed_checks,
+        "parsed": True,
+        "compliant": verdict,
+        "profileName": profile_name,
+        "passedRules": counters["passedRules"],
+        "failedRules": counters["failedRules"],
+        "passedChecks": counters["passedChecks"],
+        "failedChecks": counters["failedChecks"],
         "failedClauses": failed_clauses,
     }
+
+
+_SOURCE_CHANGED_DETAIL = (
+    "Source PDF changed during validation. Results describe only the original bytes "
+    "(see source_sha256) and do not verify the file now on disk. Reload and validate again."
+)
+
+
+def _write_private_snapshot(raw: bytes, file_name: str) -> tuple[str, str]:
+    """Write `raw` to a private, read-only file inside a new owner-only directory."""
+    import os
+    import shutil
+    import tempfile
+
+    directory = tempfile.mkdtemp(prefix="ua1-verify-")
+    try:
+        os.chmod(directory, 0o700)
+        snapshot = os.path.join(directory, file_name)
+        fd = os.open(snapshot, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(raw)
+        os.chmod(snapshot, 0o400)
+    except BaseException:
+        shutil.rmtree(directory, ignore_errors=True)
+        raise
+    return directory, snapshot
+
+
+def _remove_private_snapshot(directory: str, snapshot: str | None) -> None:
+    import os
+    import shutil
+
+    if snapshot:
+        try:
+            os.chmod(snapshot, 0o600)
+        except OSError:
+            pass
+    shutil.rmtree(directory, ignore_errors=True)
+
+
+def _scrub_private_paths(value: Any, replacements: list[tuple[str, str]]) -> Any:
+    """Replace private snapshot paths (plain and JSON-escaped) in string evidence."""
+    if not isinstance(value, str):
+        return value
+    forms: list[tuple[str, str]] = []
+    for needle, label in replacements:
+        if not needle:
+            continue
+        forms.append((needle, label))
+        escaped = json.dumps(needle)[1:-1]
+        if escaped != needle:
+            forms.append((escaped, json.dumps(label)[1:-1]))
+    for needle, label in sorted(forms, key=lambda pair: len(pair[0]), reverse=True):
+        value = value.replace(needle, label)
+    return value
+
+
+def _snapshot_sha256(snapshot: str) -> str | None:
+    try:
+        return sha256(Path(snapshot).read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _run_pinned_verapdf(
+    raw: bytes,
+    digest: str,
+    source_name: str,
+) -> dict[str, Any]:
+    """Run veraPDF ua1 against a private immutable snapshot of `raw`, never the caller's path."""
+    import os
+
+    directory: str | None = None
+    snapshot: str | None = None
+    try:
+        directory, snapshot = _write_private_snapshot(raw, source_name)
+        real_dir = os.path.realpath(directory)
+        replacements = [
+            (snapshot, source_name),
+            (os.path.join(real_dir, source_name), source_name),
+            (directory, "<private-snapshot>"),
+            (real_dir, "<private-snapshot>"),
+        ]
+        try:
+            independent = run_verapdf(snapshot, flavour="ua1")
+        except Exception as exc:  # noqa: BLE001 - never surface a traceback carrying private paths
+            independent = {
+                "validator": "veraPDF",
+                "flavour": "ua1",
+                "status": "ERROR",
+                "reason": f"veraPDF could not be run ({type(exc).__name__}).",
+                "passed": None,
+            }
+        if not isinstance(independent, dict):
+            independent = {
+                "validator": "veraPDF",
+                "flavour": "ua1",
+                "status": "ERROR",
+                "reason": "veraPDF returned no usable result.",
+                "passed": None,
+            }
+        independent = dict(independent)
+        snapshot_intact = _snapshot_sha256(snapshot) == digest
+
+        if independent.get("status") == "RAN":
+            raw_report = independent.get("reportRaw")
+            raw_report = raw_report if isinstance(raw_report, str) else ""
+            parsed = parse_verapdf_json(
+                raw_report,
+                expected_item_name=source_name,
+                expected_size=len(raw),
+            )
+            exit_code = independent.get("exitCode")
+            exit_ok = isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code == 0
+            independent["parsedReport"] = parsed
+            independent["passed"] = bool(
+                exit_ok
+                and snapshot_intact
+                and parsed.get("parsed") is True
+                and parsed.get("compliant") is True
+                and parsed.get("failedRules") == 0
+                and parsed.get("failedChecks") == 0
+            )
+            independent["validatedSha256"] = digest
+            if not snapshot_intact:
+                independent["error"] = "Validation snapshot was modified during veraPDF run."
+        for key in ("reportRaw", "stderr", "reason", "error"):
+            if key in independent:
+                independent[key] = _scrub_private_paths(independent[key], replacements)
+        parsed_report = independent.get("parsedReport")
+        if isinstance(parsed_report, dict) and isinstance(parsed_report.get("error"), str):
+            parsed_report["error"] = _scrub_private_paths(parsed_report["error"], replacements)
+        return independent
+    except OSError:
+        return {
+            "validator": "veraPDF",
+            "flavour": "ua1",
+            "status": "ERROR",
+            "reason": "Could not create a private validation snapshot.",
+            "passed": None,
+        }
+    finally:
+        if directory is not None:
+            _remove_private_snapshot(directory, snapshot)
 
 
 def validate_accessible_file(command: dict[str, Any]) -> dict[str, Any]:
@@ -2739,26 +2983,55 @@ def validate_accessible_file(command: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(path, str) or not path:
         raise ValueError("Provide a PDF path to validate.")
     raw = Path(path).read_bytes()
+    digest = sha256(raw).hexdigest()
+    expected = command.get("expected_sha256")
     structural = validate_pdfua_structural(raw)
-    independent = run_verapdf(path, flavour="ua1")
-    if independent.get("status") == "RAN":
-        parsed = parse_verapdf_json(str(independent.get("reportRaw") or ""))
-        independent["parsedReport"] = parsed
-        independent["passed"] = bool(
-            independent.get("exitCode") == 0
-            and parsed.get("parsed") is True
-            and parsed.get("compliant") is True
-            and parsed.get("failedRules") == 0
-            and parsed.get("failedChecks") == 0
-        )
+
+    if expected is not None and (not isinstance(expected, str) or expected.lower() != digest):
+        return {
+            "source_sha256": digest,
+            "structuralValidation": structural,
+            "independentValidator": {
+                "validator": "veraPDF",
+                "flavour": "ua1",
+                "status": "NOT_RUN",
+                "reason": "Source PDF changed since it was loaded; veraPDF was not run.",
+                "passed": False,
+            },
+            "verifiedCompliant": False,
+            "sourceChanged": True,
+            "sourceChangeDetail": _SOURCE_CHANGED_DETAIL,
+        }
+
+    source_name = Path(path).name
+    if not source_name or source_name in (".", ".."):
+        source_name = "source.pdf"
+    independent = _run_pinned_verapdf(raw, digest, source_name)
+
+    try:
+        current = sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        current = None
+    source_changed = current != digest
+    if source_changed:
+        independent["snapshotPassed"] = independent.get("passed")
+        if independent.get("status") == "RAN":
+            independent["passed"] = False
+
     verified_compliant = bool(
-        structural["passed"] is True
+        not source_changed
+        and structural["passed"] is True
         and independent.get("status") == "RAN"
         and independent.get("passed") is True
     )
-    return {
-        "source_sha256": sha256(raw).hexdigest(),
+    result: dict[str, Any] = {
+        "source_sha256": digest,
         "structuralValidation": structural,
         "independentValidator": independent,
         "verifiedCompliant": verified_compliant,
+        "sourceChanged": source_changed,
     }
+    if source_changed:
+        result["currentSourceSha256"] = current
+        result["sourceChangeDetail"] = _SOURCE_CHANGED_DETAIL
+    return result
