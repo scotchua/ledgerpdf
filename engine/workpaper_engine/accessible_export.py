@@ -17,13 +17,16 @@ Design guarantees:
 - Emits `/MarkInfo << /Marked true >>`, `/Lang`, `/ViewerPreferences << /DisplayDocTitle true >>`,
   `/Tabs /S`, `/StructParents`, and synchronized `/Info` + XMP `pdfuaid:part=1`.
 - Ordinary native sticky notes (visible standard `/Text` annotations with a meaningful `/Contents`
-  body, optionally with their standard reciprocal `/Popup`) stay real annotations. Each is
-  associated exactly once under an `/Annot` structure element through `/OBJR` (with `/Pg`), gets
-  a unique `/StructParent`, and is mapped by a ParentTree entry that is a dictionary reference,
-  separate from the per-page MCID arrays. The annotation, its appearance, body, author, `/NM` and
-  `/Rect` are never rewritten, flattened or given invented alternate text. Actions, replies,
-  rich text, hidden or shared notes, private payloads, stale `/StructParent` entries and any
-  other annotation subtype are refused before output.
+  body, optionally with their standard reciprocal `/Popup`) stay real annotations. Each note is
+  associated exactly once under a single `/Annot` structure element through `/OBJR` (with `/Pg`),
+  gets a unique `/StructParent`, and is mapped by a ParentTree entry that is a dictionary
+  reference, separate from the per-page MCID arrays. A note with a reciprocal `/Popup` keeps both
+  objects: the same element's `/K` holds the note `/OBJR` then the popup `/OBJR`, the popup gets
+  its own unique `/StructParent` and ParentTree entry to that element, and the element's `/Alt`
+  is the note's exact `/Contents` (ISO 14289-1 clause 7.18.1). The annotation, its appearance,
+  body, author, `/NM`, flags and `/Rect` are never rewritten, flattened or hidden. Actions,
+  replies, rich text, hidden or shared notes, unusable `/AP /N` appearances, private payloads,
+  stale `/StructParent` entries and any other annotation subtype are refused before output.
 - Structural validation never claims full PDF/UA-1 compliance without an
   independent `veraPDF --flavour ua1 --format json` pass (`verifiedCompliant` is
   `False` whenever veraPDF is `NOT_RUN` or fails).
@@ -1019,6 +1022,43 @@ class _NotePlan:
     annot: Dictionary
     vx_pt: float
     vy_pt: float
+    popup: Dictionary | None = None
+
+
+# Marker for an explicitly present but unusable /Pg: never replaced by an inherited page.
+_MALFORMED_PG: tuple[int, int] = (-1, -1)
+
+
+def _appearance_problem(note: Dictionary) -> str | None:
+    """Why a supplied /AP cannot be used as the note's normal appearance, or None if it is fine.
+
+    A note with no /AP is a valid standard note. A supplied /AP must carry an /N that resolves
+    to an actual Form XObject stream with content and a usable /BBox. An empty dictionary, an
+    unresolved appearance-state dictionary, a wrong type or an empty form is unusable.
+    """
+    if "/AP" not in note:
+        return None
+    ap = note.get("/AP")
+    if not isinstance(ap, Dictionary) or isinstance(ap, Stream):
+        return "has a malformed /AP appearance dictionary"
+    if "/N" not in ap:
+        return "has an /AP with no /N normal appearance"
+    normal = ap.get("/N")
+    if isinstance(normal, Stream):
+        if normal.get("/Subtype") != Name("/Form"):
+            return "has an /AP /N that is not a Form XObject"
+        if "/Type" in normal and normal.get("/Type") != Name("/XObject"):
+            return "has an /AP /N with an invalid /Type"
+        if _finite_rect(normal.get("/BBox")) is None:
+            return "has an /AP /N Form with no usable /BBox"
+        if not _stream_non_empty(normal):
+            return "has an /AP /N Form stream with no content"
+        return None
+    if isinstance(normal, Dictionary):
+        if len(normal) == 0:
+            return "has an empty /AP /N dictionary"
+        return "has an /AP /N appearance-state dictionary that does not resolve to a Form stream"
+    return "has an /AP /N of the wrong type (not a Form stream)"
 
 
 def _plain_pdf_text(value: Any) -> str | None:
@@ -1184,11 +1224,9 @@ def _validate_note(
         if not isinstance(claimed, Dictionary) or claimed.objgen != page.obj.objgen:
             raise _refuse_annotation(page_num, f"{label} names a different page in /P")
 
-    if "/AP" in note:
-        ap = note.get("/AP")
-        normal = ap.get("/N") if isinstance(ap, Dictionary) else None
-        if not isinstance(normal, (Stream, Dictionary)):
-            raise _refuse_annotation(page_num, f"{label} has a malformed /AP appearance dictionary")
+    problem = _appearance_problem(note)
+    if problem is not None:
+        raise _refuse_annotation(page_num, f"{label} {problem}")
 
     rect = _finite_rect(note.get("/Rect"))
     if rect is None:
@@ -1200,6 +1238,7 @@ def _validate_note(
         raise _refuse_annotation(page_num, f"{label} lies entirely outside the visible page area")
 
     popup = note.get("/Popup")
+    claimed_popup: Dictionary | None = None
     if popup is not None:
         if not isinstance(popup, Dictionary) or popup.objgen not in popup_by_gen:
             raise _refuse_annotation(
@@ -1221,6 +1260,7 @@ def _validate_note(
         if _finite_rect(popup.get("/Rect"), allow_empty=True) is None:
             raise _refuse_annotation(page_num, f"the /Popup of {label} has no valid /Rect")
         claimed_popups.add(popup.objgen)
+        claimed_popup = popup
 
     dw, dh = geom.display_size
     corners = [user_to_visual(geom, x, y) for x in (rect[0], rect[2]) for y in (rect[1], rect[3])]
@@ -1228,7 +1268,21 @@ def _validate_note(
         annot=note,
         vx_pt=min(c[0] for c in corners) * dw,
         vy_pt=min(c[1] for c in corners) * dh,
+        popup=claimed_popup,
     )
+
+
+def _owner_objr_targets(owner: Dictionary) -> list[tuple[int, int]] | None:
+    """The /Obj object ids of an element's /K in order, or None if /K holds anything but /OBJR."""
+    kids = owner.get("/K")
+    items = list(kids) if isinstance(kids, Array) else ([kids] if kids is not None else [])
+    targets: list[tuple[int, int]] = []
+    for item in items:
+        if not isinstance(item, Dictionary) or item.get("/Type") != Name("/OBJR"):
+            return None
+        target = item.get("/Obj")
+        targets.append(target.objgen if isinstance(target, Dictionary) else (0, 0))
+    return targets
 
 
 def _audit_annotations(
@@ -1243,11 +1297,16 @@ def _audit_annotations(
     Each non-Popup annotation needs exactly one /OBJR (page-consistent) under a reachable
     StructElem, an integer /StructParent that is unique and distinct from page keys, and a
     ParentTree entry that points (as a dictionary, not an MCID array) at that same element.
-    Popups must be reciprocal with a note on the same page. Stale /OBJR and ParentTree entries fail.
+    Popups must be reciprocal with a note on the same page, listed once, and share their parent
+    note's single /Annot element through their own /OBJR (page-consistent), unique /StructParent
+    and ParentTree entry. An /Annot element holding a popup carries the note's exact /Contents as
+    /Alt, and any /Alt must equal the note's current /Contents. An /OBJR with an explicit but
+    malformed /Pg never falls back to an inherited page. Stale /OBJR and ParentTree entries fail.
     """
     errors: list[str] = []
     annots: dict[tuple[int, int], tuple[int, Dictionary]] = {}
     popups: list[tuple[int, Dictionary]] = []
+    popup_map: dict[tuple[int, int], tuple[int, Dictionary]] = {}
 
     for idx, page in enumerate(pdf.pages):
         page_num = idx + 1
@@ -1265,7 +1324,16 @@ def _audit_annotations(
                 continue
             subtype = entry.get("/Subtype")
             if subtype == Name("/Popup"):
-                popups.append((idx, entry))
+                if entry.objgen == (0, 0):
+                    errors.append(f"Page {page_num} /Popup is a direct object and cannot have an /OBJR.")
+                elif entry.objgen in popup_map:
+                    errors.append(
+                        f"Page {page_num} /Popup {entry.objgen[0]} occurs more than once in /Annots "
+                        "(duplicate popup occurrence)."
+                    )
+                else:
+                    popup_map[entry.objgen] = (idx, entry)
+                    popups.append((idx, entry))
                 continue
             name = str(subtype).lstrip("/") if isinstance(subtype, Name) else "unknown"
             if entry.objgen == (0, 0):
@@ -1281,7 +1349,7 @@ def _audit_annotations(
         if not isinstance(target, Dictionary) or target.objgen == (0, 0):
             errors.append("An /OBJR has no indirect /Obj annotation reference.")
             continue
-        if target.objgen not in annots:
+        if target.objgen not in annots and target.objgen not in popup_map:
             errors.append(
                 f"An /OBJR references object {target.objgen[0]}, which is not an annotation on any page (stale association)."
             )
@@ -1291,35 +1359,17 @@ def _audit_annotations(
         objr_by_obj[target.objgen].append((owner, objr_pg))
 
     key_users: dict[int, list[tuple[int, int]]] = defaultdict(list)
-    for gen, (idx, annot) in annots.items():
-        page = pdf.pages[idx]
-        page_num = idx + 1
-        subtype = annot.get("/Subtype")
-        name = str(subtype).lstrip("/") if isinstance(subtype, Name) else "unknown"
-        label = f"Page {page_num} {name} annotation {gen[0]}"
-        if subtype == Name("/Text"):
-            body = _plain_pdf_text(annot.get("/Contents"))
-            if body is None or not _meaningful_text(body):
-                errors.append(f"{label} has no meaningful /Contents body.")
-        if "/P" in annot:
-            claimed = annot.get("/P")
-            if not isinstance(claimed, Dictionary) or claimed.objgen != page.obj.objgen:
-                errors.append(f"{label} names a different page in /P.")
-        refs = objr_by_obj.get(gen, [])
-        if not refs:
-            errors.append(f"{label} has no /OBJR association in the structure tree.")
-        elif len(refs) > 1:
-            errors.append(f"{label} is referenced by {len(refs)} /OBJR entries (must be exactly one).")
-        else:
-            owner, objr_pg = refs[0]
-            if objr_pg != page.obj.objgen:
-                errors.append(f"{label} has an /OBJR whose /Pg is not the page that holds it.")
-            if subtype == Name("/Text") and owner is not None and owner.get("/S") != Name("/Annot"):
-                errors.append(f"{label} must be associated under an /Annot structure element.")
+
+    def check_struct_parent(
+        label: str,
+        annot: Dictionary,
+        gen: tuple[int, int],
+        refs: list[tuple[Dictionary | None, tuple[int, int] | None]],
+    ) -> None:
         sp = annot.get("/StructParent")
         if not _is_int(sp):
             errors.append(f"{label} lacks an integer /StructParent.")
-            continue
+            return
         key = int(sp)
         key_users[key].append(gen)
         if key in page_keys:
@@ -1334,31 +1384,105 @@ def _audit_annotations(
         elif len(refs) == 1 and refs[0][0] is not None and entry.objgen != refs[0][0].objgen:
             errors.append(f"{label} /ParentTree owner differs from the StructElem that holds its /OBJR.")
 
-    for key, users in key_users.items():
-        if len(users) > 1:
-            errors.append(f"/StructParent {key} is used by {len(users)} annotations (keys must be unique).")
-    for key, value in parent_tree.items():
-        if key not in page_keys and isinstance(value, Dictionary) and key not in key_users:
-            errors.append(f"/ParentTree key {key} maps a StructElem but no annotation uses it (stale entry).")
+    for gen, (idx, annot) in annots.items():
+        page = pdf.pages[idx]
+        page_num = idx + 1
+        subtype = annot.get("/Subtype")
+        name = str(subtype).lstrip("/") if isinstance(subtype, Name) else "unknown"
+        label = f"Page {page_num} {name} annotation {gen[0]}"
+        if subtype == Name("/Text"):
+            body = _plain_pdf_text(annot.get("/Contents"))
+            if body is None or not _meaningful_text(body):
+                errors.append(f"{label} has no meaningful /Contents body.")
+            problem = _appearance_problem(annot)
+            if problem is not None:
+                errors.append(f"{label} {problem}.")
+        if "/P" in annot:
+            claimed = annot.get("/P")
+            if not isinstance(claimed, Dictionary) or claimed.objgen != page.obj.objgen:
+                errors.append(f"{label} names a different page in /P.")
+        refs = objr_by_obj.get(gen, [])
+        if not refs:
+            errors.append(f"{label} has no /OBJR association in the structure tree.")
+        elif len(refs) > 1:
+            errors.append(f"{label} is referenced by {len(refs)} /OBJR entries (must be exactly one).")
+        else:
+            owner, objr_pg = refs[0]
+            if objr_pg == _MALFORMED_PG:
+                errors.append(f"{label} has an /OBJR with a malformed /Pg (no inherited page is assumed).")
+            elif objr_pg != page.obj.objgen:
+                errors.append(f"{label} has an /OBJR whose /Pg is not the page that holds it.")
+            if subtype == Name("/Text") and owner is not None and owner.get("/S") != Name("/Annot"):
+                errors.append(f"{label} must be associated under an /Annot structure element.")
+            if subtype == Name("/Text") and owner is not None:
+                back_popup = annot.get("/Popup")
+                expected = [gen]
+                if isinstance(back_popup, Dictionary) and back_popup.objgen in popup_map:
+                    expected.append(back_popup.objgen)
+                if _owner_objr_targets(owner) != expected:
+                    errors.append(
+                        f"{label} /Annot element /K must hold exactly the note /OBJR then its popup /OBJR "
+                        "(single entry per note)."
+                    )
+                elem_alt = owner.get("/Alt")
+                body_text = _plain_pdf_text(annot.get("/Contents"))
+                if len(expected) > 1 and elem_alt is None:
+                    errors.append(f"{label} popup has no accessible text (the /Annot element lacks /Alt).")
+                elif elem_alt is not None and (
+                    body_text is None or _plain_pdf_text(elem_alt) != body_text
+                ):
+                    errors.append(f"{label} /Annot element /Alt is stale (it is not the exact note /Contents).")
+        check_struct_parent(label, annot, gen, refs)
 
     popup_gens_by_page: dict[int, set[tuple[int, int]]] = defaultdict(set)
     for idx, popup in popups:
         popup_gens_by_page[idx].add(popup.objgen)
     for idx, popup in popups:
         page_num = idx + 1
-        if "/StructParent" in popup:
-            errors.append(f"Page {page_num} /Popup carries a stale /StructParent.")
+        page = pdf.pages[idx]
+        label = f"Page {page_num} /Popup {popup.objgen[0]}"
         parent = popup.get("/Parent")
-        if (
-            not isinstance(parent, Dictionary)
-            or parent.objgen not in annots
-            or annots[parent.objgen][0] != idx
-        ):
+        parent_ok = (
+            isinstance(parent, Dictionary)
+            and parent.objgen in annots
+            and annots[parent.objgen][0] == idx
+        )
+        if not parent_ok:
             errors.append(f"Page {page_num} /Popup /Parent is not an annotation on the same page.")
-            continue
-        back = parent.get("/Popup")
-        if not isinstance(back, Dictionary) or back.objgen != popup.objgen:
-            errors.append(f"Page {page_num} /Popup is not the reciprocal popup of its parent annotation.")
+        else:
+            back = parent.get("/Popup")
+            if not isinstance(back, Dictionary) or back.objgen != popup.objgen:
+                errors.append(f"Page {page_num} /Popup is not the reciprocal popup of its parent annotation.")
+        if "/P" in popup:
+            claimed = popup.get("/P")
+            if not isinstance(claimed, Dictionary) or claimed.objgen != page.obj.objgen:
+                errors.append(f"{label} names a different page in /P.")
+        refs = objr_by_obj.get(popup.objgen, [])
+        if not refs:
+            errors.append(f"{label} has no /OBJR association (it must share its note's /Annot element).")
+        elif len(refs) > 1:
+            errors.append(f"{label} is referenced by {len(refs)} /OBJR entries (must be exactly one).")
+        else:
+            owner, objr_pg = refs[0]
+            if objr_pg == _MALFORMED_PG:
+                errors.append(f"{label} has an /OBJR with a malformed /Pg (no inherited page is assumed).")
+            elif objr_pg != page.obj.objgen:
+                errors.append(f"{label} has an /OBJR whose /Pg is not the page that holds it.")
+            if parent_ok and owner is not None and parent.objgen in objr_by_obj:
+                parent_refs = objr_by_obj[parent.objgen]
+                if (
+                    len(parent_refs) == 1
+                    and parent_refs[0][0] is not None
+                    and parent_refs[0][0].objgen != owner.objgen
+                ):
+                    errors.append(f"{label} /OBJR is not under the same /Annot element as its parent note.")
+        check_struct_parent(label, popup, popup.objgen, refs)
+    for key, users in key_users.items():
+        if len(users) > 1:
+            errors.append(f"/StructParent {key} is used by {len(users)} annotations (keys must be unique).")
+    for key, value in parent_tree.items():
+        if key not in page_keys and isinstance(value, Dictionary) and key not in key_users:
+            errors.append(f"/ParentTree key {key} maps a StructElem but no annotation uses it (stale entry).")
     for gen, (idx, annot) in annots.items():
         if "/Popup" in annot:
             target = annot.get("/Popup")
@@ -1366,6 +1490,13 @@ def _audit_annotations(
                 errors.append(
                     f"Page {idx + 1} annotation {gen[0]} names a /Popup that is not on the same page."
                 )
+            else:
+                owner_ref = target.get("/Parent")
+                if not isinstance(owner_ref, Dictionary) or owner_ref.objgen != gen:
+                    errors.append(
+                        f"Page {idx + 1} annotation {gen[0]} names a /Popup that belongs to another "
+                        "annotation (shared or cross-wired popup)."
+                    )
     return errors, len(annots)
 
 
@@ -1446,6 +1577,8 @@ def _check_structure_and_content(pdf: pikepdf.Pdf, tree: Any) -> dict[str, Any]:
             pg_obj = node.get("/Pg")
             if isinstance(pg_obj, Dictionary) and pg_obj.objgen != (0, 0):
                 cur_pg = pg_obj.objgen
+            elif is_elem and "/Pg" in node:
+                cur_pg = _MALFORMED_PG
             if is_elem and node.objgen != (0, 0):
                 reachable_elems[node.objgen] = node
                 elem_mcids.setdefault(node.objgen, set())
@@ -1505,11 +1638,15 @@ def _check_structure_and_content(pdf: pikepdf.Pdf, tree: Any) -> dict[str, Any]:
                             mcid_errors.append("Invalid /MCR entry in /StructElem /K.")
                     elif item.get("/Type") == Name("/OBJR"):
                         objr_pg = item.get("/Pg")
-                        objr_page = (
-                            objr_pg.objgen
-                            if isinstance(objr_pg, Dictionary) and objr_pg.objgen != (0, 0)
-                            else cur_pg
-                        )
+                        if "/Pg" in item:
+                            # An explicit /Pg is never replaced by an inherited page when malformed.
+                            objr_page = (
+                                objr_pg.objgen
+                                if isinstance(objr_pg, Dictionary) and objr_pg.objgen != (0, 0)
+                                else _MALFORMED_PG
+                            )
+                        else:
+                            objr_page = cur_pg
                         objr_refs.append((
                             node if is_elem and node.objgen != (0, 0) else None,
                             item.get("/Obj"),
@@ -2016,15 +2153,37 @@ def apply_accessible_tagging(
                 note_plan = payload
                 struct_key = next_struct_key
                 next_struct_key += 1
-                annot_elem = pdf.make_indirect(Dictionary(
-                    Type=Name("/StructElem"),
-                    S=Name("/Annot"),
-                    P=sect,
-                    Pg=page.obj,
-                    K=Dictionary(Type=Name("/OBJR"), Pg=page.obj, Obj=note_plan.annot),
-                ))
+                note_objr = Dictionary(Type=Name("/OBJR"), Pg=page.obj, Obj=note_plan.annot)
+                if note_plan.popup is None:
+                    annot_elem = pdf.make_indirect(Dictionary(
+                        Type=Name("/StructElem"),
+                        S=Name("/Annot"),
+                        P=sect,
+                        Pg=page.obj,
+                        K=note_objr,
+                    ))
+                    annotation_parents.append((struct_key, annot_elem))
+                else:
+                    # One /Annot element holds the note /OBJR then the reciprocal popup /OBJR.
+                    # The popup has its own /StructParent mapped to the same element, and the
+                    # element's /Alt is the note's exact /Contents (ISO 14289-1 clause 7.18.1).
+                    popup_key = next_struct_key
+                    next_struct_key += 1
+                    annot_elem = pdf.make_indirect(Dictionary(
+                        Type=Name("/StructElem"),
+                        S=Name("/Annot"),
+                        P=sect,
+                        Pg=page.obj,
+                        Alt=note_plan.annot["/Contents"],
+                        K=Array([
+                            note_objr,
+                            Dictionary(Type=Name("/OBJR"), Pg=page.obj, Obj=note_plan.popup),
+                        ]),
+                    ))
+                    note_plan.popup[Name("/StructParent")] = popup_key
+                    annotation_parents.append((struct_key, annot_elem))
+                    annotation_parents.append((popup_key, annot_elem))
                 note_plan.annot[Name("/StructParent")] = struct_key
-                annotation_parents.append((struct_key, annot_elem))
                 sect_kids.append(annot_elem)
 
             elif kind == "table":

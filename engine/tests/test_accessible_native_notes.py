@@ -1,4 +1,6 @@
-"""Ordinary native sticky notes (/Text) in accessible binder export (UA-MIXED-NOTE-01).
+"""Ordinary native sticky notes (/Text) in accessible binder export (UA-MIXED-NOTE-01..03).
+
+A note with a reciprocal /Popup is tagged as ONE /Annot element holding both /OBJRs (UA-NOTE-POPUP).
 
 Every fixture is a real text-only PDF with an embedded accessible font (repo-owned
 LiberationSans) and standard /Text comments built by the engine's own native-note
@@ -11,6 +13,7 @@ from __future__ import annotations
 
 from io import BytesIO
 from pathlib import Path
+import re
 
 import pikepdf
 from pikepdf import Array, Dictionary, Name, String
@@ -219,8 +222,17 @@ def page_text(path: Path, index: int) -> str:
         doc.close()
 
 
+def kids_of(elem) -> list:
+    return list(elem.K) if isinstance(elem.K, Array) else [elem.K]
+
+
+def popups_of(pdf) -> list:
+    return [a for page in pdf.pages for a in page.obj.get("/Annots", [])
+            if a.get("/Subtype") == Name("/Popup")]
+
+
 def check_associations(path: Path, total_notes: int) -> None:
-    """Every note: one OBJR, one unique StructParent, a dictionary ParentTree entry, page-consistent."""
+    """Every note: one OBJR (plus its popup OBJR), unique StructParents, dictionary ParentTree entries."""
     with pikepdf.open(path) as pdf:
         tree = pdf.Root.StructTreeRoot
         mapping = key_map(pdf)
@@ -230,7 +242,8 @@ def check_associations(path: Path, total_notes: int) -> None:
         page_keys = [int(page.obj.StructParents) for page in pdf.pages]
         assert page_keys == list(range(len(pdf.pages)))
         assert all(isinstance(mapping[key], Array) for key in page_keys)
-        assert int(tree.ParentTreeNextKey) == len(pdf.pages) + total_notes
+        popup_count = len(popups_of(pdf))
+        assert int(tree.ParentTreeNextKey) == len(pdf.pages) + total_notes + popup_count
 
         sect_children: dict[tuple[int, int], int] = {}
         annot_elems = 0
@@ -252,14 +265,29 @@ def check_associations(path: Path, total_notes: int) -> None:
                 assert isinstance(elem, Dictionary) and not isinstance(elem, Array)
                 assert elem.S == Name("/Annot")
                 assert elem.Pg.objgen == page.obj.objgen
-                objr = elem.K
+                kids = kids_of(elem)
+                objr = kids[0]
                 assert objr.Type == Name("/OBJR")
                 assert objr.Obj.objgen == note.objgen
                 assert objr.Pg.objgen == page.obj.objgen
                 assert elem.P.S == Name("/Sect") and elem.P.Pg.objgen == page.obj.objgen
                 assert sect_children[elem.objgen] == 1
-                assert "/ActualText" not in elem and "/Alt" not in elem
-        assert len(used) == total_notes
+                assert "/ActualText" not in elem
+                popup = note.get("/Popup")
+                if popup is None:
+                    assert len(kids) == 1 and "/Alt" not in elem
+                else:
+                    # One element, two OBJRs (note then popup), two keys to the same element.
+                    assert len(kids) == 2
+                    assert kids[1].Type == Name("/OBJR")
+                    assert kids[1].Obj.objgen == popup.objgen
+                    assert kids[1].Pg.objgen == page.obj.objgen
+                    popup_key = int(popup.StructParent)
+                    assert popup_key >= len(pdf.pages) and popup_key not in used
+                    used.add(popup_key)
+                    assert mapping[popup_key].objgen == elem.objgen
+                    assert str(elem.Alt) == str(note.Contents)
+        assert len(used) == total_notes + popup_count
 
 
 def notes_of_page(page) -> list:
@@ -301,20 +329,25 @@ def test_notes_round_trip_through_binder_with_order_popup_and_appearance(tmp_pat
         assert [elem_of(pdf, n).objgen for n in notes] == [
             sect0.K[2].objgen, sect0.K[4].objgen, sect1.K[2].objgen]
 
-        # The standard popup is retained once, still reciprocal, and is not tagged or duplicated.
+        # The standard popup is retained once (not hidden or duplicated), still reciprocal, and
+        # shares its note's single /Annot element through its own OBJR and StructParent.
         first = notes[0]
-        popups = [a for page in pdf.pages for a in page.obj.get("/Annots", [])
-                  if a.get("/Subtype") == Name("/Popup")]
+        popups = popups_of(pdf)
         assert len(popups) == 1
         assert first.Popup.objgen == popups[0].objgen and popups[0].Parent.objgen == first.objgen
-        assert "/StructParent" not in popups[0]
         assert len(pdf.pages[0].obj.Annots) == 3 and len(pdf.pages[1].obj.Annots) == 1
-        objr_targets = {elem_of(pdf, n).K.Obj.objgen for n in notes}
-        assert popups[0].objgen not in objr_targets
-        # Never invented alternate text anywhere in the structure tree.
+        first_elem = elem_of(pdf, first)
+        kids = kids_of(first_elem)
+        assert [k.Obj.objgen for k in kids] == [first.objgen, popups[0].objgen]
+        assert key_map(pdf)[int(popups[0].StructParent)].objgen == first_elem.objgen
+        assert int(popups[0].StructParent) != int(first.StructParent)
+        assert str(first_elem.Alt) == "Tie this balance to the lead sheet."
+        # Alternate text is only ever a popup-bearing note's own exact /Contents.
         for obj in pdf.objects:
             if isinstance(obj, Dictionary) and obj.get("/Type") == Name("/StructElem"):
-                assert "/Alt" not in obj and "/ActualText" not in obj
+                assert "/ActualText" not in obj
+                if "/Alt" in obj:
+                    assert obj.objgen == first_elem.objgen
 
     # Real annotations still render identically and the page text is intact.
     for index in (0, 1):
@@ -470,7 +503,178 @@ def _repeated_nums_key(pdf, a, b, c):
     pdf.Root.StructTreeRoot.ParentTree[Name("/Nums")] = Array(nums)
 
 
+def _objr(pdf, page, obj, **extra):
+    return Dictionary(Type=Name("/OBJR"), Pg=pdf.pages[page].obj, Obj=obj, **extra)
+
+
+def _popup_missing_objr(pdf, a, b, c):
+    elem_of(pdf, a)[Name("/K")] = Array([_objr(pdf, 0, a)])
+
+
+def _popup_duplicate_objr(pdf, a, b, c):
+    elem_of(pdf, a)[Name("/K")] = Array([_objr(pdf, 0, a), _objr(pdf, 0, a.Popup), _objr(pdf, 0, a.Popup)])
+
+
+def _popup_objr_wrong_page(pdf, a, b, c):
+    elem_of(pdf, a)[Name("/K")] = Array([_objr(pdf, 0, a), _objr(pdf, 1, a.Popup)])
+
+
+def _popup_objr_pg_name(pdf, a, b, c):
+    # The element's own /Pg is the right page, so an inherited fallback would wrongly pass.
+    elem = elem_of(pdf, a)
+    objr = _objr(pdf, 0, a.Popup)
+    objr[Name("/Pg")] = Name("/NotAPage")
+    elem[Name("/K")] = Array([_objr(pdf, 0, a), objr])
+
+
+def _note_objr_pg_name(pdf, a, b, c):
+    elem = elem_of(pdf, c)
+    objr = _objr(pdf, 1, c)
+    objr[Name("/Pg")] = Name("/NotAPage")
+    elem[Name("/K")] = objr
+
+
+def _note_objr_pg_string(pdf, a, b, c):
+    elem = elem_of(pdf, c)
+    objr = _objr(pdf, 1, c)
+    objr[Name("/Pg")] = String("page")
+    elem[Name("/K")] = objr
+
+
+def _popup_objr_crosswired(pdf, a, b, c):
+    elem_of(pdf, a)[Name("/K")] = Array([_objr(pdf, 0, a), _objr(pdf, 0, b)])
+
+
+def _popup_in_other_element(pdf, a, b, c):
+    popup = a.Popup
+    elem_of(pdf, a)[Name("/K")] = Array([_objr(pdf, 0, a)])
+    elem_of(pdf, b)[Name("/K")] = Array([_objr(pdf, 0, b), _objr(pdf, 0, popup)])
+
+
+def _popup_key_missing(pdf, a, b, c):
+    del a.Popup[Name("/StructParent")]
+
+
+def _popup_key_duplicate(pdf, a, b, c):
+    a.Popup[Name("/StructParent")] = int(b.StructParent)
+
+
+def _popup_key_page_collision(pdf, a, b, c):
+    a.Popup[Name("/StructParent")] = 1
+
+
+def _popup_key_to_other_element(pdf, a, b, c):
+    mapping = key_map(pdf)
+    mapping[int(a.Popup.StructParent)] = elem_of(pdf, b)
+    set_map(pdf, mapping)
+
+
+def _popup_key_unmapped(pdf, a, b, c):
+    mapping = key_map(pdf)
+    del mapping[int(a.Popup.StructParent)]
+    set_map(pdf, mapping)
+
+
+def _popup_key_mcid_array(pdf, a, b, c):
+    mapping = key_map(pdf)
+    mapping[int(a.Popup.StructParent)] = Array([elem_of(pdf, a)])
+    set_map(pdf, mapping)
+
+
+def _popup_listed_twice(pdf, a, b, c):
+    pdf.pages[0].obj.Annots.append(a.Popup)
+
+
+def _popup_moved_to_other_page(pdf, a, b, c):
+    popup = a.Popup
+    del pdf.pages[0].obj.Annots[1]
+    pdf.pages[1].obj.Annots.append(popup)
+
+
+def _popup_wrong_page_reference(pdf, a, b, c):
+    a.Popup[Name("/P")] = pdf.pages[1].obj
+
+
+def _popup_shared_by_two_notes(pdf, a, b, c):
+    b[Name("/Popup")] = a.Popup
+
+
+def _alt_stale(pdf, a, b, c):
+    elem_of(pdf, a)[Name("/Alt")] = String("Old reviewer text.")
+
+
+def _alt_missing(pdf, a, b, c):
+    del elem_of(pdf, a)[Name("/Alt")]
+
+
+def _alt_stale_after_body_edit(pdf, a, b, c):
+    a[Name("/Contents")] = String("Edited after export.")
+
+
+def _alt_on_plain_note_stale(pdf, a, b, c):
+    elem_of(pdf, b)[Name("/Alt")] = String("Not the body.")
+
+
+def _ap_empty_normal(pdf, a, b, c):
+    b.AP[Name("/N")] = Dictionary()
+
+
+def _ap_state_dictionary(pdf, a, b, c):
+    b.AP[Name("/N")] = Dictionary(On=b.AP.N)
+
+
+def _ap_not_a_form(pdf, a, b, c):
+    b.AP[Name("/N")] = pdf.make_stream(b"0 g")
+
+
 REOPEN_CASES = [
+    pytest.param(_popup_missing_objr, "annotations_tagged", r"/Popup \d+ has no /OBJR association",
+                 id="popup-missing-objr"),
+    pytest.param(_popup_missing_objr, "annotations_tagged", r"/K must hold exactly the note /OBJR then its popup",
+                 id="popup-element-lacks-popup-objr"),
+    pytest.param(_popup_duplicate_objr, "annotations_tagged", r"/Popup \d+ is referenced by 2 /OBJR",
+                 id="popup-duplicate-objr"),
+    pytest.param(_popup_objr_wrong_page, "annotations_tagged", r"/Popup \d+ has an /OBJR whose /Pg is not",
+                 id="popup-objr-wrong-page"),
+    pytest.param(_popup_objr_pg_name, "annotations_tagged", r"/Popup \d+ has an /OBJR with a malformed /Pg",
+                 id="popup-objr-pg-name-no-inherited-fallback"),
+    pytest.param(_note_objr_pg_name, "annotations_tagged", r"has an /OBJR with a malformed /Pg",
+                 id="note-objr-pg-name-no-inherited-fallback"),
+    pytest.param(_note_objr_pg_string, "annotations_tagged",
+                 r"has an /OBJR with a malformed /Pg", id="note-objr-pg-string"),
+    pytest.param(_popup_objr_crosswired, "annotations_tagged", r"/K must hold exactly the note /OBJR",
+                 id="popup-objr-crosswired"),
+    pytest.param(_popup_in_other_element, "annotations_tagged", r"not under the same /Annot element as its parent",
+                 id="popup-in-other-element"),
+    pytest.param(_popup_key_missing, "annotations_tagged", r"/Popup \d+ lacks an integer /StructParent",
+                 id="popup-key-missing"),
+    pytest.param(_popup_key_duplicate, "annotations_tagged", "keys must be unique", id="popup-key-duplicate"),
+    pytest.param(_popup_key_page_collision, "annotations_tagged",
+                 r"/Popup \d+ /StructParent 1 collides with a page", id="popup-key-page-collision"),
+    pytest.param(_popup_key_to_other_element, "annotations_tagged", r"/Popup \d+ /ParentTree owner differs",
+                 id="popup-key-cross-wired"),
+    pytest.param(_popup_key_unmapped, "annotations_tagged", r"/Popup \d+ /StructParent \d+ has no /ParentTree",
+                 id="popup-key-unmapped"),
+    pytest.param(_popup_key_mcid_array, "annotations_tagged", r"/Popup \d+ /StructParent \d+ maps to an MCID array",
+                 id="popup-key-mcid-array"),
+    pytest.param(_popup_listed_twice, "annotations_tagged", "duplicate popup occurrence",
+                 id="popup-duplicate-occurrence"),
+    pytest.param(_popup_moved_to_other_page, "annotations_tagged", r"/Popup /Parent is not an annotation on the same page",
+                 id="popup-wrong-page-listing"),
+    pytest.param(_popup_moved_to_other_page, "annotations_tagged", r"/Popup \d+ has an /OBJR whose /Pg is not",
+                 id="popup-wrong-page-objr"),
+    pytest.param(_popup_wrong_page_reference, "annotations_tagged", r"/Popup \d+ names a different page in /P",
+                 id="popup-wrong-page-p"),
+    pytest.param(_popup_shared_by_two_notes, "annotations_tagged", "shared or cross-wired popup",
+                 id="popup-shared-by-two-notes"),
+    pytest.param(_alt_stale, "annotations_tagged", r"/Alt is stale", id="stale-alt"),
+    pytest.param(_alt_missing, "annotations_tagged", r"popup has no accessible text", id="missing-alt"),
+    pytest.param(_alt_stale_after_body_edit, "annotations_tagged", r"/Alt is stale", id="alt-after-body-edit"),
+    pytest.param(_alt_on_plain_note_stale, "annotations_tagged", r"/Alt is stale", id="stale-alt-plain-note"),
+    pytest.param(_ap_empty_normal, "annotations_tagged", r"empty /AP /N dictionary", id="empty-normal-appearance"),
+    pytest.param(_ap_state_dictionary, "annotations_tagged", r"appearance-state dictionary",
+                 id="state-dictionary-appearance"),
+    pytest.param(_ap_not_a_form, "annotations_tagged", r"not a Form XObject", id="non-form-appearance"),
     pytest.param(_no_objr, "annotations_tagged", "no /OBJR association", id="removed-objr"),
     pytest.param(_objr_wrong_object, "annotations_tagged", "no /OBJR association", id="wrong-objr-target"),
     pytest.param(_objr_wrong_page, "annotations_tagged", "/Pg is not the page that holds it", id="wrong-page"),
@@ -509,7 +713,7 @@ def test_reopen_validator_rejects_broken_associations(tmp_path, mutate, rule, ph
     assert report["passed"] is False
     problems = failing(report)
     assert rule in problems, problems
-    assert phrase in problems[rule], problems[rule]
+    assert re.search(phrase, problems[rule]), problems[rule]
 
 
 # ---------------------------------------------------------------------- refusal before output
@@ -564,9 +768,25 @@ def _popup_with_action(pdf):
     note.Popup[Name("/A")] = Dictionary(S=Name("/URI"), URI=String("https://example.invalid/"))
 
 
-def _shared_between_pages(pdf):
-    note = attach_note(pdf, 0, 0.5, 0.5, "Shared body.")
+def _shared_between_pages(pdf, drop=()):
+    note = attach_note(pdf, 0, 0.5, 0.5, "Shared body.", drop=drop)
     pdf.pages[1].obj.Annots = pdf.make_indirect(Array([note]))
+
+
+def _shared_without_page_reference(pdf):
+    """No /P at all, so the shared-object guard is the only check that can refuse it."""
+    _shared_between_pages(pdf, drop=("/P",))
+
+
+def _form_stream(pdf, content=b"0.9 0.8 0.1 rg 0 0 20 20 re f", bbox=(0, 0, 20, 20), subtype="/Form"):
+    form = pdf.make_stream(content)
+    form.Type = Name("/XObject")
+    if subtype:
+        form.Subtype = Name(subtype)
+    if bbox:
+        form.BBox = Array(list(bbox))
+    form.Resources = Dictionary()
+    return form
 
 
 def _listed_twice(pdf):
@@ -613,8 +833,35 @@ REFUSAL_CASES = [
     pytest.param(_popup_unlisted_ref, f"{UNSUPPORTED}.*not an annotation on the same page", True,
                  id="popup-not-listed"),
     pytest.param(_popup_with_action, f"{UNSUPPORTED}.*/Popup of .* carries /A", True, id="popup-action"),
-    pytest.param(_shared_between_pages, f"{UNSUPPORTED}.*shared or listed more than once", True,
-                 id="shared-between-pages"),
+    # The binder repoints /P at the last page that shares an object, so the shared-object guard is
+    # exercised directly: without /P, and with a controlled /P naming the first page. The binder
+    # path is covered separately by test_shared_note_through_the_binder_is_refused_precisely.
+    pytest.param(_shared_without_page_reference, f"{UNSUPPORTED}.*shared or listed more than once", False,
+                 id="shared-between-pages-no-p"),
+    pytest.param(_shared_between_pages, f"{UNSUPPORTED}.*shared or listed more than once", False,
+                 id="shared-between-pages-controlled-p"),
+    pytest.param(_note(extra=lambda pdf: {"/AP": Dictionary()}), f"{UNSUPPORTED}.*no /N normal appearance", True,
+                 id="ap-without-normal"),
+    pytest.param(_note(extra=lambda pdf: {"/AP": Dictionary(N=Dictionary())}),
+                 f"{UNSUPPORTED}.*empty /AP /N dictionary", True, id="ap-empty-normal"),
+    pytest.param(_note(extra=lambda pdf: {"/AP": Dictionary(N=Dictionary(On=_form_stream(pdf), Off=_form_stream(pdf)))}),
+                 f"{UNSUPPORTED}.*appearance-state dictionary", True, id="ap-unresolved-states"),
+    pytest.param(_note(extra=lambda pdf: {"/AP": Dictionary(N=Name("/Nope"))}),
+                 f"{UNSUPPORTED}.*wrong type", True, id="ap-wrong-type-name"),
+    pytest.param(_note(extra=lambda pdf: {"/AP": Dictionary(N=String("form"))}),
+                 f"{UNSUPPORTED}.*wrong type", True, id="ap-wrong-type-string"),
+    pytest.param(_note(extra=lambda pdf: {"/AP": Name("/Nope")}),
+                 f"{UNSUPPORTED}.*malformed /AP", True, id="ap-not-a-dictionary"),
+    pytest.param(_note(extra=lambda pdf: {"/AP": Dictionary(N=_form_stream(pdf, subtype=None))}),
+                 f"{UNSUPPORTED}.*not a Form XObject", True, id="ap-stream-not-a-form"),
+    pytest.param(_note(extra=lambda pdf: {"/AP": Dictionary(N=_form_stream(pdf, subtype="/Image"))}),
+                 f"{UNSUPPORTED}.*not a Form XObject", True, id="ap-image-stream"),
+    pytest.param(_note(extra=lambda pdf: {"/AP": Dictionary(N=_form_stream(pdf, bbox=None))}),
+                 f"{UNSUPPORTED}.*no usable /BBox", True, id="ap-form-without-bbox"),
+    pytest.param(_note(extra=lambda pdf: {"/AP": Dictionary(N=_form_stream(pdf, bbox=(0, 0, 0, 0)))}),
+                 f"{UNSUPPORTED}.*no usable /BBox", True, id="ap-form-empty-bbox"),
+    pytest.param(_note(extra=lambda pdf: {"/AP": Dictionary(N=_form_stream(pdf, content=b""))}),
+                 f"{UNSUPPORTED}.*no content", True, id="ap-form-empty-content"),
     pytest.param(_listed_twice, f"{UNSUPPORTED}.*shared or listed more than once", True, id="listed-twice"),
     pytest.param(_direct_annotation, f"{UNSUPPORTED}.*direct object", True, id="direct-annotation"),
     # The binder repoints /P at the new page, so a wrong /P is only reachable through the direct API.
@@ -647,6 +894,119 @@ def test_unsupported_or_ambiguous_notes_are_refused_before_output(tmp_path, buil
     assert destination.read_bytes() == prior
     assert src.read_bytes() == source_bytes
     assert sorted(p.name for p in tmp_path.iterdir()) == ["existing.pdf", "source.pdf"]
+
+
+def test_shared_note_through_the_binder_is_refused_precisely(tmp_path, tmp_path_factory):
+    """The binder, not the source, decides whether two pages still share one note object.
+
+    When it does (it repoints /P at the last sharing page), the first page's note names a
+    different page and the export is refused with exactly that reason. When the binder copies the
+    note per page, nothing is shared and both notes are tagged. Either way nothing is guessed.
+    """
+    src = tmp_path / "source.pdf"
+    make_text_pdf(src)
+    edit(src, _shared_between_pages)
+    source_bytes = src.read_bytes()
+
+    probe = tmp_path_factory.mktemp("probe") / "probe.pdf"
+    export_binder({**binder_spec(src, probe), "accessible": False})
+    with pikepdf.open(probe) as pdf:
+        shared = pdf.pages[0].obj.Annots[0].objgen == pdf.pages[1].obj.Annots[0].objgen
+
+    destination = tmp_path / "existing.pdf"
+    prior = b"%PDF-1.7\nprior good binder bytes\n"
+    destination.write_bytes(prior)
+    if shared:
+        with pytest.raises(AccessibleExportRefusal, match=f"{UNSUPPORTED}.*Page 1: .*names a different page in /P"):
+            export_binder(binder_spec(src, destination))
+        assert destination.read_bytes() == prior
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["existing.pdf", "source.pdf"]
+    else:
+        out = tmp_path / "accessible.pdf"
+        assert export_binder(binder_spec(src, out))["accessible"]["annotationCount"] == 2
+        check_associations(out, 2)
+        assert destination.read_bytes() == prior
+    assert src.read_bytes() == source_bytes
+
+
+def test_shared_object_guard_needs_no_page_reference(tmp_path):
+    """The guard refuses on object identity alone: no /P is consulted or required."""
+    src = tmp_path / "source.pdf"
+    make_text_pdf(src)
+    edit(src, _shared_without_page_reference)
+    with pikepdf.open(src) as pdf:
+        assert "/P" not in pdf.pages[0].obj.Annots[0]
+        assert pdf.pages[0].obj.Annots[0].objgen == pdf.pages[1].obj.Annots[0].objgen
+        with pytest.raises(AccessibleExportRefusal, match=f"{UNSUPPORTED}.*Page 2: .*shared or listed more than once"):
+            apply_accessible_tagging(pdf, title="Shared")
+
+
+def test_explicit_usable_and_absent_appearances_are_accepted(tmp_path):
+    src = tmp_path / "source.pdf"
+    make_text_pdf(src)
+
+    def build(pdf):
+        attach_note(pdf, 0, 0.3, 0.45, "Ordinary native marker note.")
+        custom = attach_note(pdf, 0, 0.7, 0.45, "Custom appearance note.")
+        custom[Name("/AP")] = Dictionary(N=_form_stream(pdf))
+        attach_note(pdf, 1, 0.5, 0.5, "Standard note without a custom appearance.", drop=("/AP",))
+
+    edit(src, build)
+    out = tmp_path / "accessible.pdf"
+    assert export_binder(binder_spec(src, out))["accessible"]["annotationCount"] == 3
+    check_associations(out, 3)
+    assert validate_pdfua_structural(out.read_bytes())["passed"] is True
+    with pikepdf.open(out) as pdf:
+        native, custom, bare = notes_of(pdf)
+        assert isinstance(native.AP.N, pikepdf.Stream) and native.AP.N.Subtype == Name("/Form")
+        assert isinstance(custom.AP.N, pikepdf.Stream) and custom.AP.N.Subtype == Name("/Form")
+        assert "/AP" not in bare
+
+
+def test_popup_note_keeps_both_objects_and_their_properties(tmp_path):
+    src = tmp_path / "source.pdf"
+    make_text_pdf(src)
+    add_notes(src, [
+        dict(page=0, nx=0.4, ny=0.4, contents="Popup bearing note.", author=UNICODE_AUTHOR, popup=True,
+             nm="popup-note"),
+    ])
+
+    def facts(path):
+        with pikepdf.open(path) as pdf:
+            note = notes_of(pdf)[0]
+            popup = note.Popup
+            return {
+                "note_rect": [float(v) for v in note.Rect], "note_flags": int(note.F), "author": str(note.T),
+                "contents": str(note.Contents), "appearance": bytes(note.AP.N.read_bytes()),
+                "popup_rect": [float(v) for v in popup.Rect], "popup_open": bool(popup.Open),
+                "popup_flags": int(popup.get("/F", 0)), "annots": len(pdf.pages[0].obj.Annots),
+            }
+
+    before = facts(src)
+    out = tmp_path / "accessible.pdf"
+    export_binder(binder_spec(src, out))
+    assert facts(out) == before
+    check_associations(out, 1)
+    with pikepdf.open(out) as pdf:
+        note = notes_of(pdf)[0]
+        elem = elem_of(pdf, note)
+        # Exactly one /Annot element for the pair; the popup is never a separate element.
+        assert sum(1 for o in pdf.objects if isinstance(o, Dictionary) and o.get("/S") == Name("/Annot")) == 1
+        assert [k.Obj.objgen for k in kids_of(elem)] == [note.objgen, note.Popup.objgen]
+        assert str(elem.Alt) == "Popup bearing note."
+    assert validate_pdfua_structural(out.read_bytes())["passed"] is True
+
+
+def test_popup_objr_without_accessible_text_is_rejected_on_reopen(tmp_path):
+    """An extra popup OBJR alone is not enough: the shared element must carry the note's /Alt."""
+    _, out, _ = accessible_fixture(tmp_path)
+    broken = tmp_path / "broken.pdf"
+    with pikepdf.open(out) as pdf:
+        del elem_of(pdf, notes_of(pdf)[0])[Name("/Alt")]
+        pdf.save(broken)
+    report = validate_pdfua_structural(broken.read_bytes())
+    assert report["passed"] is False
+    assert "popup has no accessible text" in failing(report)["annotations_tagged"]
 
 
 def test_existing_vector_font_and_content_protections_still_apply_with_notes(tmp_path):
