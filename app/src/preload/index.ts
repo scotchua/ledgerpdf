@@ -177,7 +177,7 @@ const api = {
   printPreflightPrepare: (spec: unknown): Promise<PrintPrepareResult> => ipcRenderer.invoke('print:preflight_prepare', spec),
   printPreflightExecute: (req: {
     spoolId: string
-    action: 'cancel' | 'virtual_capture' | 'system_viewer'
+    action: 'cancel' | 'virtual_capture' | 'system_viewer' | 'system_print'
     dpi?: 300 | 600 | 1200
     captureOutput?: string
   }): Promise<PrintExecuteResult> => ipcRenderer.invoke('print:execute', req),

@@ -92,8 +92,9 @@ export function PrintPreflightWorkspace({
           <div className="preflight-fact">
             Review this report before confirming. LedgerPDF does not silently submit a print job:
             you may cancel, save a virtual vector PDF spool (300 or 600 DPI) preserving vector text and paths,
-            or open the system print dialog, which prints rendered page images (not vector output) and lets you
-            cancel or submit a job to the OS print system (submission is not proof of paper output).
+            or open the system print dialog (macOS and Windows), which receives the verified PDF unchanged so
+            text and line work stay vector. You can cancel there or submit a job to the OS print system
+            (submission is not proof of paper output). If the dialog is unavailable, save the vector spool instead.
           </div>
 
           {error && (
@@ -111,8 +112,9 @@ export function PrintPreflightWorkspace({
               </p>
               {result.printed && (
                 <p>
-                  Submitted through the system print dialog using rendered page images. Dialog completion confirms
-                  submission to the OS print system, not physical paper output.
+                  Submitted through the system print dialog from the verified PDF
+                  {result.vectorMode ? ' (vector preserved)' : ' (not fully vector, see the note below)'}. Dialog
+                  completion confirms submission to the OS print system, not physical paper output.
                 </p>
               )}
               {result.reason && <p>{result.reason}</p>}

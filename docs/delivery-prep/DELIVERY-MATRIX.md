@@ -35,4 +35,5 @@ Ran with `WPT_DEV_SHOW_WINDOW=0` via `app/scripts/lib/hidden_cdp.py` on a synthe
 - **`veraPDF --flavour ua1` (PDF/UA-1):** **NOT_RUN** (Java / veraPDF not installed locally).
 - **Live macOS VoiceOver and Windows NVDA spoken announcements:** **PENDING**.
 - **Windows/Linux native virtual print spool & interactive desktop checks:** **NOT_RUN** on macOS host.
+- **Interactive system print dialog (macOS and Windows):** the PNG path was replaced by a verified-PDF hand-off (see `INTERACTIVE-PRINT.md`). Headless tests cover the boundary; the native dialog itself is **NOT_RUN** and host-only.
 - **Prior Claude consultation:** `/tmp/ledgerpdf-gemini-delivery-prep-artifacts/claude_review_description_only.json` was a **description-only consultation**, NOT an independent full-source diff review.

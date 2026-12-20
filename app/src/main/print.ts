@@ -1,11 +1,17 @@
-import { chmod, copyFile, mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, copyFile, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { promisify } from 'node:util'
 import os from 'node:os'
 import path from 'node:path'
-import { pathToFileURL } from 'node:url'
-import { BrowserWindow, app, ipcMain, type Dialog, type IpcMainInvokeEvent } from 'electron'
+import { BrowserWindow, app, ipcMain, session, type Dialog, type IpcMainInvokeEvent } from 'electron'
+import {
+  SAVE_VECTOR_HINT,
+  createElectronPdfPrintAdapter,
+  sha256Hex,
+  type ElectronPrintHost,
+  type InteractivePrintAdapter
+} from './print-system'
 import type {
   PrintBinderResult,
   PrintExecuteResult,
@@ -25,6 +31,13 @@ interface Dependencies {
   dialog?: Pick<Dialog, 'showSaveDialog'>
   hiddenDevTest?: boolean
   authorizeOutput?: (outputPath: string) => void
+  /**
+   * Interactive OS print boundary. Defaults to the Electron PDF viewer adapter
+   * (macOS and Windows). Tests inject a mock so no dialog or printer is reached.
+   */
+  systemPrint?: InteractivePrintAdapter
+  /** Test seam for the spool folder removal. Defaults to a recursive remove. */
+  removeFolder?: (folder: string) => Promise<void>
 }
 
 const MAX_PRINT_PAGES = 500
@@ -37,20 +50,66 @@ interface PendingSpool {
   preflight: PrintPreflightReport
   webContentsId: number
   disposed: boolean
+  /** Set once a non-cancel action takes the spool. A spool is single-use. */
+  claimed: boolean
+  /** A window-gone trigger arrived while claimed; the owning action disposes. */
+  disposeRequested: boolean
+  /** Removes the spool folder. Injectable so tests can prove a failed removal is reported. */
+  removeFolder: (folder: string) => Promise<void>
+  /** In-flight removal shared by every caller. Cleared again if the removal fails so it can be retried. */
+  removal: Promise<boolean> | null
 }
 
 const pendingSpools = new Map<string, PendingSpool>()
 let devCaptureSequenceIndex = 0
 let quitHookRegistered = false
 
-async function disposeSpool(spoolId: string): Promise<boolean> {
+const defaultRemoveFolder = (folder: string): Promise<void> => rm(folder, { recursive: true, force: true })
+
+async function folderStillExists(folder: string): Promise<boolean> {
+  try {
+    await stat(folder)
+    return true
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== 'ENOENT'
+  }
+}
+
+/** True only when the folder is confirmed gone after the removal finished. */
+async function removeSpoolFolder(entry: PendingSpool): Promise<boolean> {
+  try {
+    await entry.removeFolder(entry.folder)
+    return !(await folderStillExists(entry.folder))
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Remove the spool folder and resolve only after the removal finished. The
+ * spool stays pending (and is retried by later cleanup) until the folder is
+ * confirmed gone, so the pending count never reaches zero ahead of the disk and
+ * a failed removal returns false. `deferIfClaimed` is for external triggers
+ * (window destroyed, navigation): while an action still holds the spool the
+ * consumer (print dialog, save) may be reading it, so the action's own cleanup runs.
+ */
+async function disposeSpool(spoolId: string, opts: { deferIfClaimed?: boolean } = {}): Promise<boolean> {
   const entry = pendingSpools.get(spoolId)
   if (!entry) return true
-  if (entry.disposed) return true
+  if (entry.removal) return entry.removal
+  if (opts.deferIfClaimed && entry.claimed) {
+    entry.disposeRequested = true
+    return false
+  }
   entry.disposed = true
-  pendingSpools.delete(spoolId)
-  await rm(entry.folder, { recursive: true, force: true }).catch(() => undefined)
-  return true
+  const removal = (async (): Promise<boolean> => {
+    const removed = await removeSpoolFolder(entry)
+    if (removed) pendingSpools.delete(spoolId)
+    else entry.removal = null
+    return removed
+  })()
+  entry.removal = removal
+  return removal
 }
 
 export async function cleanupPendingPrintSpools(): Promise<void> {
@@ -121,10 +180,18 @@ export async function captureVectorPrintSpool(
  *        - `cancel`          -> deletes temp dir immediately; `outcome: 'cancelled'`
  *        - `virtual_capture` -> writes CUPS/vector PDF at 300/600 DPI, verifies it,
  *                               deletes temp dir; `outcome: 'virtual_captured'`
- *        - `system_viewer`   -> refused in background/headless mode (no visible app);
- *                               in interactive mode calls `shell.openPath` and returns
- *                               `outcome: 'viewer_handoff'`, `printed: false` (never
- *                               claiming a physical print job was submitted).
+ *        - `system_viewer` / `system_print`
+ *                            -> refused in background/headless mode (no dialog, no app).
+ *                               In interactive mode the exact spool is re-hashed and
+ *                               re-verified (`verify_vector_spool`), then handed
+ *                               unchanged to the OS print dialog through the
+ *                               `InteractivePrintAdapter` (macOS and Windows). The
+ *                               person confirms in that dialog; nothing is rasterized.
+ *                               Where no adapter is available the request is refused
+ *                               and the vector save option is offered. `vectorMode`
+ *                               is true only for a verified spool with no raster
+ *                               wrapped pages, and `printed` only after the dialog
+ *                               reports submission (never proof of paper output).
  */
 export function registerPrintIpc({
   assertTrusted,
@@ -132,8 +199,13 @@ export function registerPrintIpc({
   assertSourcesAllowed,
   dialog,
   hiddenDevTest = false,
-  authorizeOutput
+  authorizeOutput,
+  systemPrint,
+  removeFolder = defaultRemoveFolder
 }: Dependencies): void {
+  const printAdapter: InteractivePrintAdapter =
+    systemPrint ?? createElectronPdfPrintAdapter({ electron: { BrowserWindow, session } as unknown as ElectronPrintHost })
+
   if (!quitHookRegistered && app && typeof app.on === 'function') {
     quitHookRegistered = true
     app.on('before-quit', () => {
@@ -182,12 +254,16 @@ export function registerPrintIpc({
         pages: count,
         preflight: preflight.result as PrintPreflightReport,
         webContentsId,
-        disposed: false
+        disposed: false,
+        claimed: false,
+        disposeRequested: false,
+        removeFolder,
+        removal: null
       }
       pendingSpools.set(spoolId, entry)
 
       const cleanupOnGone = (): void => {
-        void disposeSpool(spoolId)
+        void disposeSpool(spoolId, { deferIfClaimed: true })
       }
       event.sender.once('destroyed', cleanupOnGone)
       event.sender.once('did-start-navigation', cleanupOnGone)
@@ -213,7 +289,32 @@ export function registerPrintIpc({
     if (entry.webContentsId !== webContentsId) {
       throw new Error('Print spool belongs to another window.')
     }
+    if (entry.claimed) {
+      throw new Error('This print copy is already in use. Run Print preflight again for another print.')
+    }
+    if (action === 'cancel') return executeAction(entry, spoolId, action, dpiRaw, captureOutputRaw)
 
+    // Single use: the first non-cancel action owns the spool until it finishes.
+    entry.claimed = true
+    try {
+      return await executeAction(entry, spoolId, action, dpiRaw, captureOutputRaw)
+    } catch (err) {
+      // A refusal before any consumer touched the spool (for example an
+      // unauthorized output path) leaves it available for a corrected retry,
+      // unless its window went away meanwhile.
+      if (entry.disposeRequested) await disposeSpool(spoolId)
+      else if (!entry.disposed) entry.claimed = false
+      throw err
+    }
+  }
+
+  async function executeAction(
+    entry: PendingSpool,
+    spoolId: string,
+    action: 'cancel' | 'virtual_capture' | 'system_viewer' | 'system_print',
+    dpiRaw: unknown,
+    captureOutputRaw: unknown
+  ): Promise<PrintExecuteResult> {
     const base = {
       printed: false as const,
       pages: entry.pages,
@@ -289,145 +390,152 @@ export function registerPrintIpc({
         target = path.resolve(picked.filePath)
       }
 
+      let captureResult: PrintExecuteResult
       try {
         const captured = await captureVectorPrintSpool(entry.pdf, target, dpi, entry.pages)
         const spoolCheck = await runEngine({ cmd: 'verify_vector_spool', path: captured.spoolPath })
         if (!spoolCheck.ok) {
           throw new Error(spoolCheck.error ?? 'Vector spool verification failed.')
         }
-        return {
+        captureResult = {
           ...base,
           outcome: 'virtual_captured',
           viewerHandoff: false,
           vectorMode: true,
           virtualCapture: captured,
           spoolVerification: spoolCheck.result as VectorSpoolVerification,
-          cleanedUp: true,
+          cleanedUp: false,
           reason: `Captured ${dpi} DPI vector spool (${captured.mode}) with zero physical print jobs.`
         }
       } catch (err) {
-        return {
+        captureResult = {
           ...base,
           outcome: 'failed',
           viewerHandoff: false,
           vectorMode: true,
-          cleanedUp: true,
+          cleanedUp: false,
           reason: (err as Error).message
         }
-      } finally {
-        await disposeSpool(spoolId)
       }
+      // cleanedUp reports the real removal, never an assumption.
+      return { ...captureResult, cleanedUp: await disposeSpool(spoolId) }
     }
 
-    // action === 'system_viewer' | 'system_print' -> render pages via page_export and open native system print dialog
+    // action === 'system_viewer' | 'system_print' -> hand the exact verified spool PDF to the OS print dialog.
+    // Nothing is rasterized here. vectorMode is only ever true for a verified spool with no raster-wrapped pages.
     if (backgroundMode) {
       const cleanedUp = await disposeSpool(spoolId)
       return {
         ...base,
         outcome: 'failed',
         viewerHandoff: false,
-        vectorMode: true,
+        vectorMode: false,
         cleanedUp,
         reason: 'System print dialog and physical printing are disabled in background/headless mode.'
       }
     }
 
-    let printWin: BrowserWindow | null = null
-    try {
-      const pageNumbers = Array.from({ length: entry.pages }, (_, i) => i + 1)
-      const rendered = await runEngine({
-        cmd: 'page_export',
-        path: entry.pdf,
-        pages: pageNumbers,
-        format: 'png',
-        scale: 2,
-        output_dir: entry.folder
-      })
-      const files = (rendered.result as { files?: unknown } | undefined)?.files
-      if (!rendered.ok || !Array.isArray(files) || files.length === 0) {
-        throw new Error(rendered.error ?? 'Could not render pages for printing.')
-      }
-
-      const htmlPath = path.join(entry.folder, 'print.html')
-      const images = files
-        .filter((f): f is string => typeof f === 'string')
-        .map((file) => `<img src="${pathToFileURL(file).href}" alt="">`)
-        .join('\n')
-      const html = `<!doctype html>
-<html>
-<head>
-<meta charset="utf-8">
-<style>
-@page { margin: 0; }
-html, body { margin: 0; padding: 0; background: #fff; }
-img { display: block; width: 100%; height: auto; page-break-after: always; break-after: page; }
-img:last-child { page-break-after: auto; break-after: auto; }
-</style>
-</head>
-<body>
-${images}
-</body>
-</html>
-`
-      await writeFile(htmlPath, html, 'utf8')
-
-      printWin = new BrowserWindow({
-        show: false,
-        webPreferences: {
-          sandbox: true,
-          contextIsolation: true,
-          nodeIntegration: false,
-          javascript: false
-        }
-      })
-      await printWin.loadURL(pathToFileURL(htmlPath).toString())
-      const win = printWin
-      const result = await new Promise<{ success: boolean; failureReason: string }>((resolve) => {
-        win.webContents.print({ silent: false, printBackground: true }, (success, failureReason) => {
-          resolve({ success, failureReason: failureReason ?? '' })
-        })
-      })
-      if (result.success) {
-        return {
-          ...base,
-          printed: true,
-          outcome: 'printed',
-          viewerHandoff: false,
-          vectorMode: true,
-          cleanedUp: true,
-          reason: 'System print dialog completed.'
-        }
-      }
-      if (/cancel/i.test(result.failureReason)) {
-        return {
-          ...base,
-          outcome: 'cancelled',
-          viewerHandoff: false,
-          vectorMode: true,
-          cleanedUp: true,
-          reason: 'System print dialog was cancelled.'
-        }
-      }
+    const availability = printAdapter.isAvailable()
+    if (!availability.available) {
+      const cleanedUp = await disposeSpool(spoolId)
       return {
         ...base,
         outcome: 'failed',
         viewerHandoff: false,
-        vectorMode: true,
-        cleanedUp: true,
-        reason: result.failureReason || 'System print dialog failed.'
+        vectorMode: false,
+        cleanedUp,
+        reason: availability.reason
       }
-    } catch (err) {
-      return {
-        ...base,
-        outcome: 'failed',
-        viewerHandoff: false,
-        vectorMode: true,
-        cleanedUp: true,
-        reason: (err as Error).message
+    }
+
+    const systemResult = await (async (): Promise<PrintExecuteResult> => {
+      try {
+        const verified = await verifyExactSpool(entry)
+        const result = await printAdapter.print({ pdfPath: entry.pdf, sha256: verified.sha256, pages: entry.pages })
+        const rasterNote = verified.rasterWrappedPages.length
+          ? ` Page(s) ${verified.rasterWrappedPages.join(', ')} are scanned images in the source and print as images; this is not a fully vector print.`
+          : ''
+        if (result.status === 'submitted') {
+          return {
+            ...base,
+            printed: true,
+            outcome: 'printed',
+            viewerHandoff: false,
+            vectorMode: verified.rasterWrappedPages.length === 0,
+            spoolVerification: verified.verification,
+            cleanedUp: false,
+            reason:
+              'The verified PDF was handed to the system print dialog unchanged. Completion confirms submission to the OS print system, not paper output.' +
+              rasterNote
+          }
+        }
+        if (result.status === 'cancelled') {
+          return {
+            ...base,
+            outcome: 'cancelled',
+            viewerHandoff: false,
+            vectorMode: false,
+            spoolVerification: verified.verification,
+            cleanedUp: false,
+            reason: 'System print dialog was cancelled; no print job was submitted.'
+          }
+        }
+        return {
+          ...base,
+          outcome: 'failed',
+          viewerHandoff: false,
+          vectorMode: false,
+          spoolVerification: verified.verification,
+          cleanedUp: false,
+          reason: `${result.reason} ${SAVE_VECTOR_HINT}`
+        }
+      } catch (err) {
+        return {
+          ...base,
+          outcome: 'failed',
+          viewerHandoff: false,
+          vectorMode: false,
+          cleanedUp: false,
+          reason: `${(err as Error).message} ${SAVE_VECTOR_HINT}`
+        }
       }
-    } finally {
-      if (printWin && !printWin.isDestroyed()) printWin.destroy()
-      await disposeSpool(spoolId)
+    })()
+    // The adapter has settled, so the consumer is finished with the file.
+    // cleanedUp reports the real removal, never an assumption.
+    return { ...systemResult, cleanedUp: await disposeSpool(spoolId) }
+  }
+
+  /**
+   * Prove the file about to be printed is the file that was preflighted, and
+   * that the engine confirms it keeps vector content. Any mismatch refuses.
+   */
+  async function verifyExactSpool(entry: PendingSpool): Promise<{
+    sha256: string
+    verification: VectorSpoolVerification
+    rasterWrappedPages: number[]
+  }> {
+    const readHash = async (): Promise<string> => sha256Hex(await readFile(entry.pdf))
+    const sha256 = await readHash()
+    if (sha256 !== entry.preflight.source_sha256) {
+      throw new Error('The prepared print copy changed after preflight; nothing was sent to print.')
+    }
+    await chmod(entry.pdf, 0o400).catch(() => undefined)
+    const check = await runEngine({ cmd: 'verify_vector_spool', path: entry.pdf })
+    if (!check.ok || !check.result) {
+      throw new Error(check.error ?? 'The print copy could not be verified as vector; nothing was sent to print.')
+    }
+    const verification = check.result as VectorSpoolVerification
+    const raster = verification.rasterWrappedPages
+    if (verification.spool_sha256 !== sha256 || verification.pageCount !== entry.pages || !Array.isArray(raster)) {
+      throw new Error('The print copy did not match its verification report; nothing was sent to print.')
+    }
+    if ((await readHash()) !== sha256) {
+      throw new Error('The prepared print copy changed during verification; nothing was sent to print.')
+    }
+    return {
+      sha256,
+      verification,
+      rasterWrappedPages: raster.filter((p): p is number => typeof p === 'number')
     }
   }
 

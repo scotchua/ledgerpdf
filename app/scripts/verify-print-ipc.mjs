@@ -7,9 +7,11 @@ import Module, { createRequire } from 'node:module'
 const require = createRequire(import.meta.url)
 const esbuild = require('esbuild')
 
-// Transpile app/src/main/print.ts in memory with a strict mock Electron module
-// so we verify DP-02 IPC semantics (cancel, error, virtual capture, headless
-// print refusal, interactive system print dialog with silent: false, and temp-dir cleanup).
+// Bundle app/src/main/print.ts in memory with a strict mock Electron module so
+// we verify DP-02 IPC semantics (cancel, error, virtual capture, headless
+// print refusal and temp-dir cleanup). The interactive vector print boundary
+// (verified spool bytes, geometry, cancel, refusal, failure cleanup) is covered
+// by verify-print-system.mjs.
 const root = path.resolve(import.meta.dirname, '..')
 const printTsPath = path.join(root, 'src', 'main', 'print.ts')
 const workDir = mkdtempSync(path.join(tmpdir(), 'lpdf-verify-print-ipc-'))
@@ -65,13 +67,18 @@ Module._load = function patched(request, parent, isMain) {
 }
 
 function loadPrintModule() {
-  const source = readFileSync(printTsPath, 'utf8')
-  const { code } = esbuild.transformSync(source, {
-    loader: 'ts',
+  // print.ts imports ./print-system, so bundle (electron stays external and is mocked).
+  const built = esbuild.buildSync({
+    entryPoints: [printTsPath],
+    bundle: true,
+    write: false,
     format: 'cjs',
+    platform: 'node',
     target: 'node20',
-    sourcefile: printTsPath
+    external: ['electron'],
+    logLevel: 'silent'
   })
+  const code = built.outputFiles[0].text
   const mod = new Module(printTsPath)
   mod.filename = printTsPath
   mod.paths = Module._nodeModulePaths(path.dirname(printTsPath))
@@ -199,76 +206,14 @@ async function main() {
   assert.equal(rFail.cleanedUp, true)
   assert.equal(printMod.pendingPrintSpoolCount(), 0)
 
-  // 6. Interactive mode renders PNGs via page_export, loads print.html with javascript:false & no plugins, prints with silent:false
-  const interactiveHandlers = new Map()
-  fakeElectron.ipcMain.handle = (ch, fn) => interactiveHandlers.set(ch, fn)
-  const prevShow = process.env.WPT_DEV_SHOW_WINDOW
-  const prevUser = process.env.WPT_DEV_USERDATA
-  delete process.env.WPT_DEV_SHOW_WINDOW
-  delete process.env.WPT_DEV_USERDATA
-  try {
-    printMod.registerPrintIpc({
-      assertTrusted: () => undefined,
-      assertSourcesAllowed: () => undefined,
-      hiddenDevTest: false,
-      runEngine: async (cmd) => {
-        if (cmd.cmd === 'export') {
-          mkdirSync(path.dirname(cmd.binder.output), { recursive: true })
-          writeFileSync(cmd.binder.output, '%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF\n')
-          return { ok: true, result: { pages: 2 } }
-        }
-        if (cmd.cmd === 'page_export') {
-          pageExportCalls.push(cmd)
-          const files = cmd.pages.map((p) => {
-            const f = path.join(cmd.output_dir, `print-vector-p${String(p).padStart(4, '0')}.png`)
-            writeFileSync(f, Buffer.from([0x89, 0x50, 0x4e, 0x47]))
-            return f
-          })
-          return { ok: true, result: { files, pages: cmd.pages.length, format: cmd.format } }
-        }
-        return { ok: true, result: fakePreflight }
-      }
-    })
-    nextPrintResult = { success: true, failureReason: '' }
-    const pInt = await interactiveHandlers.get('print:preflight_prepare')(ev, { sources: {} })
-    const rInt = await interactiveHandlers.get('print:execute')(ev, { spoolId: pInt.spoolId, action: 'system_viewer' })
-    assert.equal(rInt.outcome, 'printed')
-    assert.equal(rInt.printed, true)
-    assert.equal(rInt.viewerHandoff, false)
-    assert.equal(rInt.cleanedUp, true)
-    assert.equal(pageExportCalls.length, 1)
-    assert.deepEqual(pageExportCalls[0].pages, [1, 2])
-    assert.equal(pageExportCalls[0].format, 'png')
-    assert.equal(pageExportCalls[0].scale, 2)
-    assert.equal(printCalls.length, 1)
-    assert.ok(printCalls[0].url && printCalls[0].url.endsWith('/print.html'), `Expected .html URL, got ${printCalls[0].url}`)
-    assert.equal(printCalls[0].url.endsWith('.pdf'), false)
-    assert.equal(printCalls[0].webPreferences.javascript, false)
-    assert.equal(Boolean(printCalls[0].webPreferences.plugins), false)
-    assert.equal(printCalls[0].options.silent, false)
-    assert.equal(printMod.pendingPrintSpoolCount(), 0)
-
-    // 7. Interactive print dialog cancellation returns outcome: 'cancelled', printed: false
-    nextPrintResult = { success: false, failureReason: 'cancelled' }
-    const pCancel = await interactiveHandlers.get('print:preflight_prepare')(ev, { sources: {} })
-    const rCancel = await interactiveHandlers.get('print:execute')(ev, { spoolId: pCancel.spoolId, action: 'system_print' })
-    assert.equal(rCancel.outcome, 'cancelled')
-    assert.equal(rCancel.printed, false)
-    assert.equal(rCancel.cleanedUp, true)
-    assert.equal(pageExportCalls.length, 2)
-    assert.deepEqual(pageExportCalls[1].pages, [1, 2])
-    assert.equal(printCalls.length, 2)
-    assert.ok(printCalls[1].url && printCalls[1].url.endsWith('/print.html'))
-    assert.equal(printCalls[1].options.silent, false)
-    assert.equal(printMod.pendingPrintSpoolCount(), 0)
-  } finally {
-    if (prevShow !== undefined) process.env.WPT_DEV_SHOW_WINDOW = prevShow
-    if (prevUser !== undefined) process.env.WPT_DEV_USERDATA = prevUser
-  }
+  // 6. Headless refusal never rasterizes (no page_export) and never reaches a print window.
+  assert.equal(pageExportCalls.length, 0)
+  assert.equal(createdWindows.length, 0)
+  assert.equal(printCalls.length, 0)
 
   const leaked = listPrintTempDirs().filter((n) => !beforeTempDirs.has(n))
   assert.deepEqual(leaked, [], `Leaked print temp dirs: ${leaked.join(', ')}`)
-  console.log(JSON.stringify({ ok: true, checks: 7, leakedTempDirs: 0, printCallsInInteractive: printCalls.length, pageExportCalls: pageExportCalls.length }))
+  console.log(JSON.stringify({ ok: true, checks: 6, leakedTempDirs: 0, printWindows: createdWindows.length }))
 }
 
 main()
