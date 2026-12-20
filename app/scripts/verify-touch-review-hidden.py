@@ -207,6 +207,10 @@ PDF_TOOL_ITEMS = [
     ('.table-export-trigger', 'Table to Excel…'),
     ('.extract-pages-trigger', 'Extract / crop…'), ('.searchable-copy-trigger', 'OCR copy…'),
     ('.redaction-copy-trigger', 'Redact a copy…'), ('.locate-original-trigger', 'Locate original…'),
+    ('.pdfa-export-trigger', 'Export PDF/A-2b…'),
+    ('.text-redaction-trigger', 'Vector text redaction…'),
+    ('.comment-exchange-trigger', 'Comments & XFDF…'),
+    ('.pdf-signatures-trigger', 'Digital signatures…'),
 ]
 
 
@@ -325,9 +329,11 @@ def check_pdf_tools_menu(page, cdp):
         assert trigger.get_attribute('aria-expanded') == 'true' and trigger.get_attribute('aria-haspopup') == 'menu'
         box_on_screen(page, '.pdf-tools-menu', (width, height))
         items = menu.get_by_role('menuitem')
+        last_item = menu.locator(PDF_TOOL_ITEMS[-1][0])
         assert items.count() == len(PDF_TOOL_ITEMS), items.all_text_contents()
         assert items.first.evaluate('node => document.activeElement === node'), 'opening did not focus the first item'
-        for selector, label in PDF_TOOL_ITEMS:
+        for index, (selector, label) in enumerate(PDF_TOOL_ITEMS):
+            assert items.nth(index).evaluate('(node, selector) => node.matches(selector)', selector), (index, selector)
             item = menu.locator(selector)
             assert item.count() == 1 and label in item.inner_text(), (selector, label)
             # A tall menu scrolls inside its panel. Every item must be reachable.
@@ -342,12 +348,12 @@ def check_pdf_tools_menu(page, cdp):
         page.keyboard.press('ArrowDown')
         assert menu.locator('.pdf-accessibility-trigger').evaluate('node => document.activeElement === node')
         page.keyboard.press('End')
-        assert menu.locator('.locate-original-trigger').evaluate('node => document.activeElement === node')
+        assert last_item.evaluate('node => document.activeElement === node')
         box_on_screen(page, '.pdf-tools-menu', ('after End', width, height))
         page.keyboard.press('ArrowDown')
         assert menu.locator('.compare-trigger').evaluate('node => document.activeElement === node'), 'ArrowDown did not wrap'
         page.keyboard.press('ArrowUp')
-        assert menu.locator('.locate-original-trigger').evaluate('node => document.activeElement === node'), 'ArrowUp did not wrap'
+        assert last_item.evaluate('node => document.activeElement === node'), 'ArrowUp did not wrap'
         page.keyboard.press('Home')
         assert menu.locator('.compare-trigger').evaluate('node => document.activeElement === node')
         page.keyboard.press('Escape')
@@ -355,7 +361,7 @@ def check_pdf_tools_menu(page, cdp):
         assert trigger.evaluate('node => document.activeElement === node'), 'Escape did not return focus to PDF tools'
         page.keyboard.press('ArrowUp')
         menu.wait_for()
-        assert menu.locator('.locate-original-trigger').evaluate('node => document.activeElement === node'), 'ArrowUp on the trigger should open on the last item'
+        assert last_item.evaluate('node => document.activeElement === node'), 'ArrowUp on the trigger should open on the last item'
         page.keyboard.press('Tab')
         menu.wait_for(state='hidden')
         assert page.evaluate("() => !!document.activeElement?.closest('.binder-review-bar')"), 'Tab dropped focus out of the row'
