@@ -398,7 +398,11 @@ function reportCases(real, pageTotal, preserved) {
       ['boolean annotation count', { merge: { annotationCount: false } }],
       ['unsafe annotation count', { merge: { annotationCount: 9007199254740992 } }],
       ['new tags flipped to preserved', { merge: { preservedExistingTree: true } }],
-      ['new tags flipped to preserved without count', { merge: { preservedExistingTree: true }, remove: ['annotationCount'] }])
+      // Flipping the flag to boolean true while removing annotationCount is NOT
+      // listed: that is a well-formed preserved-tree report, and the response
+      // carries no independent origin bit, so schema validation alone cannot
+      // tell it from a genuine one. This pair is invalid on both fields.
+      ['nonboolean preserved flag without count', { merge: { preservedExistingTree: 'true' }, remove: ['annotationCount'] }])
   }
   return cases
 }
