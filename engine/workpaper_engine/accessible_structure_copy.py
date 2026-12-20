@@ -2,7 +2,8 @@
 
 Page occurrences follow the requested binder order. Within each occurrence we
 retain the source's /K order, even when it differs from paint order. No source
-structure object is copied into the output. Cross-page semantic elements,
+structure object is copied into the output. Blank and artifact-only separator
+pages stay as they are, with no structure parent key. Cross-page semantic elements,
 structure-linked annotations, object/stream content items and alternate text
 are outside this subset because projecting them can change what readers say.
 """
@@ -23,6 +24,7 @@ from .accessible_export import (
     _PATH_PAINT_OPS,
     _STANDARD_PDF17_STRUCT_TYPES,
     _TEXT_SHOW_OPS,
+    _inherited,
 )
 
 Objgen = tuple[int, int]
@@ -101,23 +103,33 @@ def _parent_tree(node, seen: set[Objgen], depth: int = 0) -> dict:
     return result
 
 
-def _page_text_mcids(page: pikepdf.Page) -> set[int]:
-    if set(page.obj.keys()) - _PAGE_KEYS or page.obj.get("/Trans"):
-        _refuse("a tagged page contains annotations, private metadata or unsupported page entries.")
-    resources = page.resources
-    if resources is not None and any(k in resources for k in ("/Properties", "/XObject")):
+def _scan_page_content(page: pikepdf.Page) -> tuple[list[int], set[int]]:
+    """Return a page's MCIDs in stream order and the subset that paint text.
+
+    Blank pages and pages whose only marked content is a plain Artifact scan
+    cleanly with no MCIDs. Any unmarked paint, nested or non-MCID marked
+    content, XObject, or property list refuses, so nothing hidden can pass as
+    a separator. The same scan runs on source pages and on assembled output.
+    """
+    resources = _inherited(page.obj, "/Resources")
+    if isinstance(resources, Dictionary) and any(k in resources for k in ("/Properties", "/XObject")):
         _refuse("a tagged page has named marked-content properties or external content objects.")
-    for stream in _items(page.obj.get("/Contents")):
+    contents = page.obj.get("/Contents")
+    for stream in _items(contents):
         if not isinstance(stream, pikepdf.Stream) or set(stream.keys()) - {"/Length", "/Filter", "/DecodeParms"}:
             _refuse("a tagged content stream has unsupported properties.")
 
-    mcids = set()
-    text_mcids = set()
+    mcids: list[int] = []
+    seen: set[int] = set()
+    text_mcids: set[int] = set()
     marked: int | str | None = None
-    try:
-        instructions = pikepdf.parse_content_stream(page)
-    except (ValueError, RuntimeError, pikepdf.PdfError):
-        _refuse("a tagged page's content stream cannot be parsed.")
+    if not _items(contents):
+        instructions = []
+    else:
+        try:
+            instructions = pikepdf.parse_content_stream(page)
+        except (ValueError, RuntimeError, pikepdf.PdfError):
+            _refuse("a tagged page's content stream cannot be parsed.")
     for instruction in instructions:
         if not isinstance(instruction, pikepdf.ContentStreamInstruction):
             _refuse("inline images in tagged pages are unsupported.")
@@ -134,10 +146,11 @@ def _page_text_mcids(page: pikepdf.Page) -> set[int]:
                     or set(operands[1].keys()) != {"/MCID"}):
                 _refuse("marked content may carry only a page MCID, or be a plain Artifact.")
             mcid = operands[1].get("/MCID")
-            if not _is_int(mcid) or mcid < 0 or mcid in mcids:
+            if not _is_int(mcid) or mcid < 0 or mcid in seen:
                 _refuse("a tagged page has an invalid or repeated MCID.")
             marked = mcid
-            mcids.add(mcid)
+            seen.add(mcid)
+            mcids.append(mcid)
         elif op == "EMC":
             if marked is None:
                 _refuse("marked content is unbalanced.")
@@ -153,9 +166,15 @@ def _page_text_mcids(page: pikepdf.Page) -> set[int]:
             _refuse("non-artifact vector content is unsupported in a tagged text page.")
     if marked is not None:
         _refuse("marked content is unbalanced.")
-    if not mcids or mcids != text_mcids:
+    if seen != text_mcids:
         _refuse("every preserved MCID must identify a real text operation.")
-    return mcids
+    return mcids, text_mcids
+
+
+def _source_page_mcids(page: pikepdf.Page) -> set[int]:
+    if set(page.obj.keys()) - _PAGE_KEYS or page.obj.get("/Trans"):
+        _refuse("a tagged page contains annotations, private metadata or unsupported page entries.")
+    return set(_scan_page_content(page)[0])
 
 
 def _role(node, role_map) -> str:
@@ -292,10 +311,25 @@ def _project_source(pdf: pikepdf.Pdf, pages: dict[Objgen, pikepdf.Page]) -> dict
         if _is_int(key):
             page_parent_usage[key] += 1
     for index, page in pages.items():
-        text_mcids = _page_text_mcids(page)
+        text_mcids = _source_page_mcids(page)
         key = page.obj.get("/StructParents")
-        entry = parent_tree.get(key) if _is_int(key) and key >= 0 and page_parent_usage[key] == 1 else None
-        if not isinstance(entry, Array) or text_mcids != owners[index].keys():
+        usable_key = _is_int(key) and key >= 0 and page_parent_usage[key] == 1
+        if text_mcids != owners[index].keys():
+            _refuse("selected text, structure and page parents do not agree.")
+        if not text_mcids:
+            # A blank or artifact-only separator owns nothing. It may omit a
+            # parent key, or carry one that maps to no owners; anything else
+            # is a stale or shared key and cannot be carried safely.
+            if key is not None:
+                entry = parent_tree.get(key) if usable_key else None
+                if not usable_key or not (
+                    entry is None
+                    or (isinstance(entry, Array) and all(owner is None for owner in entry))
+                ):
+                    _refuse("a separator page carries invalid or stale structure parents.")
+            continue
+        entry = parent_tree.get(key) if usable_key else None
+        if not isinstance(entry, Array):
             _refuse("selected text, structure and page parents do not agree.")
         mapped = {i: _identity(owner) for i, owner in enumerate(entry) if owner is not None}
         if mapped != owners[index]:
@@ -321,16 +355,48 @@ def prepare_source_structure(sources: dict[str, pikepdf.Pdf], entries: list[dict
     if not all(tagged):
         _refuse("tagged and untagged source pages cannot yet be combined in one accessible export.")
     projected = {key: _project_source(sources[key], pages) for key, pages in by_source.items()}
-    return [projected[key][page] for key, page in occurrences]
+    result = [projected[key][page] for key, page in occurrences]
+    if not any(result):
+        # Separators are allowed alongside tagged text, never in place of it.
+        _refuse("the selection has no tagged text page to preserve.")
+    return result
+
+
+def _element_mcids(elements: list[Element]) -> list[int]:
+    found: list[int] = []
+    for element in elements:
+        for item in element.kids:
+            if isinstance(item, int):
+                found.append(item)
+            else:
+                found.extend(_element_mcids([item]))
+    return found
 
 
 def install_source_structure(out: pikepdf.Pdf, occurrences: list[list[Element]]) -> None:
-    """Build new page dependencies and one MCID parent array per imported occurrence."""
+    """Build new page dependencies and one MCID parent array per imported occurrence.
+
+    Pages with no MCIDs (blank or artifact-only separators) receive no
+    StructParents key and no ParentTree entry. Nothing is written to `out`
+    until the assembled content and every owner have been rechecked.
+    """
     if len(out.pages) != len(occurrences) or any(page.obj.get("/Annots") for page in out.pages):
         _refuse("the output contains added pages or annotations without source structure associations.")
+
+    # Recheck what was actually assembled, not what was planned. Any change to
+    # the marked content (new marks, lost text, unmarked paint) fails closed.
+    expected: list[list[int]] = []
+    for page, elements in zip(out.pages, occurrences, strict=True):
+        planned = _element_mcids(elements)
+        found, text = _scan_page_content(page)
+        if len(planned) != len(set(planned)) or set(found) != set(planned) or text != set(found):
+            _refuse("the assembled output's marked content no longer matches the preserved tags.")
+        expected.append(planned)
+
     root = out.make_indirect(Dictionary(Type=Name.StructTreeRoot))
     document = out.make_indirect(Dictionary(Type=Name.StructElem, S=Name.Document, P=root, K=Array()))
     numbers = Array()
+    keys: dict[int, int | None] = {}
 
     def build_element(element, parent, page, owners):
         role = Name.Part if element.role == "/Document" else Name(element.role)
@@ -345,6 +411,8 @@ def install_source_structure(out: pikepdf.Pdf, occurrences: list[list[Element]])
         kids = Array()
         for item in element.kids:
             if isinstance(item, int):
+                if item in owners:
+                    _refuse("an MCID has more than one structure owner.")
                 owners[item] = result
                 kids.append(item)
             else:
@@ -356,9 +424,24 @@ def install_source_structure(out: pikepdf.Pdf, occurrences: list[list[Element]])
         owners = {}
         for element in elements:
             document.K.append(build_element(element, document, page, owners))
-        page.obj.StructParents = index
-        numbers.append(index)
-        numbers.append(Array([owners.get(i) for i in range(max(owners) + 1)]))
+        if set(owners) != set(expected[index]):
+            _refuse("the structure owners do not cover exactly the page's marked content.")
+        if owners:
+            keys[index] = index
+            numbers.append(index)
+            numbers.append(Array([owners.get(i) for i in range(max(owners) + 1)]))
+        else:
+            keys[index] = None
+    if not numbers:
+        _refuse("the selection has no tagged text page to preserve.")
+
+    # Commit. A separator never keeps a source key that would dangle here.
+    for index, page in enumerate(out.pages):
+        if keys[index] is None:
+            if "/StructParents" in page.obj:
+                del page.obj.StructParents
+        else:
+            page.obj.StructParents = keys[index]
     root.K = document
     root.ParentTree = out.make_indirect(Dictionary(Nums=numbers))
     root.ParentTreeNextKey = len(occurrences)
