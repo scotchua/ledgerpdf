@@ -18,11 +18,16 @@ ASSERTED HERE (deterministic, no Acrobat, no JavaScript execution)
 • Structural only: no saved field carries an /AA /C calculate action, so a viewer that runs
   scripts has nothing to recompute the chain with (inference from structure, not an observation).
 
-RECORDED OBSERVATIONS (supplied in the FORM-05 task brief, not re-measured here)
-• ``RECORDED_ACROBAT_TAX_DUE`` holds the three Acrobat results quoted in the brief. No artifact
-  that carries them exists in the repository, so only those three numbers are known. The test
-  checks that LedgerPDF's saved numbers equal them. Recorded Acrobat display strings, persist
-  and recompute behavior are not available and nothing is invented for them.
+RECORDED OBSERVATIONS (numeric, from a separate experimental Acrobat fixture run)
+• ``RECORDED_ACROBAT_OBSERVATIONS`` holds, for three synthetic Acrobat-resaved PDFs inspected
+  independently, the exact input values, intermediate values (net_income, effective_credit) and
+  final tax_due, by field. They are numeric observations of that separate run, not re-measured
+  here. This suite makes no assertion that Acrobat actively recalculates on this build. The test
+  checks that LedgerPDF's saved numbers, field by field, equal them. A blank field is recorded as
+  None and is distinct from an explicit zero. Recorded display strings, persist and recompute
+  behavior are not available and nothing is invented for them.
+• Controls: the other scenarios (explicit 500 loss, explicit zero loss, and the Q2 increase chain
+  with rev_q2 20100.00) are separate LedgerPDF controls, not part of the recorded observations.
 
 NOT ASSERTED (needs live Acrobat, which is never launched by this suite)
 • How Acrobat renders the values (for example the negative parentheses style), whether it saves
@@ -73,11 +78,28 @@ WIDGET_PAGES = {
     "tax_due": [0, 2],
 }
 
-# Recorded Acrobat results quoted in the FORM-05 brief (tax_due only; see module docstring).
-RECORDED_ACROBAT_TAX_DUE = {
-    "revenue_plus_100": Decimal("12621.00"),
-    "loss_with_500_credit": Decimal("-710.00"),
-    "half_up_tie": Decimal("21.11"),
+# Numeric observations from a separate experimental Acrobat fixture run (see module docstring).
+# None means the field was blank (absent), which is not the same as an explicit 0.00.
+_RATE_21 = Decimal("0.21")
+RECORDED_ACROBAT_OBSERVATIONS = {
+    "q1_increase": {
+        "rev_q1": Decimal("80100.12"), "rev_q2": Decimal("20000.00"), "cogs": Decimal("40000.12"),
+        "fallback_credit": Decimal("0.00"), "tax_rate": _RATE_21,
+        "net_income": Decimal("60100.00"), "effective_credit": Decimal("0.00"),
+        "tax_due": Decimal("12621.00"),
+    },
+    "loss_blank_credit": {
+        "rev_q1": Decimal("1000.00"), "rev_q2": Decimal("0.00"), "cogs": Decimal("2000.00"),
+        "fallback_credit": None, "tax_rate": _RATE_21,
+        "net_income": Decimal("-1000.00"), "effective_credit": Decimal("500.00"),
+        "tax_due": Decimal("-710.00"),
+    },
+    "half_up_tie": {
+        "rev_q1": Decimal("100.50"), "rev_q2": Decimal("0.00"), "cogs": Decimal("0.00"),
+        "fallback_credit": Decimal("0.00"), "tax_rate": _RATE_21,
+        "net_income": Decimal("100.50"), "effective_credit": Decimal("0.00"),
+        "tax_due": Decimal("21.11"),
+    },
 }
 
 
@@ -200,6 +222,12 @@ STATE_60000 = {
 STATE_60100 = {
     **STATE_60000,
     "rev_q2": inp("20100.00", "$20,100.00"),
+    "net_income": calc("60100.00", "$60,100.00"),
+    "tax_due": calc("12621.00", "$12,621.00"),
+}
+STATE_Q1_INCREASE = {
+    **STATE_60000,
+    "rev_q1": inp("80100.12", "$80,100.12"),
     "net_income": calc("60100.00", "$60,100.00"),
     "tax_due": calc("12621.00", "$12,621.00"),
 }
@@ -475,7 +503,7 @@ def test_revenue_increase_chain_recomputes_from_reopened_state(authored, tmp_pat
                      {"rev_q1": "80000.12", "rev_q2": "20000.00", "cogs": "40000.12", "fallback_credit": "0"},
                      STATE_60000)
     increased = _fill(baseline, tmp_path / "s1.pdf", {"rev_q2": "20100.00"}, STATE_60100)
-    assert _parse_display(_readback(increased).fields["tax_due"].v) == RECORDED_ACROBAT_TAX_DUE["revenue_plus_100"]
+    assert _parse_display(_readback(increased).fields["tax_due"].v) == Decimal("12621.00")
     # Clearing the explicit zero returns the field to blank, which restores the 500 fallback.
     _fill(increased, tmp_path / "s2.pdf", {"fallback_credit": ""}, STATE_60100_BLANK_CREDIT)
 
@@ -503,16 +531,31 @@ def test_protected_fields_refuse_without_mutation(authored):
     assert path.read_bytes() == authored["bytes"]
 
 
-def test_saved_results_equal_recorded_acrobat_tax_due(authored, tmp_path):
-    produced = {}
-    ids = {"revenue_plus_100": STATE_60100, "loss_with_500_credit": S_LOSS_EXPLICIT_500.state,
-           "half_up_tie": S_HALF_UP_TIE.state}
+def test_saved_results_equal_recorded_acrobat_observations(authored, tmp_path):
+    """Inputs, intermediates and finals by field equal the numeric observations of a separate
+    experimental Acrobat fixture run. No claim that Acrobat recalculates on this build."""
+    states = {"q1_increase": STATE_Q1_INCREASE, "loss_blank_credit": S_LOSS_BLANK.state,
+              "half_up_tie": S_HALF_UP_TIE.state}
     fills = {
-        "revenue_plus_100": {"rev_q1": "80000.12", "rev_q2": "20100.00", "cogs": "40000.12", "fallback_credit": "0"},
-        "loss_with_500_credit": S_LOSS_EXPLICIT_500.fills,
+        "q1_increase": {"rev_q1": "80100.12", "rev_q2": "20000.00", "cogs": "40000.12", "fallback_credit": "0"},
+        "loss_blank_credit": S_LOSS_BLANK.fills,
         "half_up_tie": S_HALF_UP_TIE.fills,
     }
-    for key, state in ids.items():
-        out = _fill(authored["path"], tmp_path / f"{key}.pdf", fills[key], state)
-        produced[key] = _parse_display(_readback(out).fields["tax_due"].v)
-    assert produced == RECORDED_ACROBAT_TAX_DUE
+    assert set(states) == set(fills) == set(RECORDED_ACROBAT_OBSERVATIONS)
+    for key, recorded in RECORDED_ACROBAT_OBSERVATIONS.items():
+        out = _fill(authored["path"], tmp_path / f"{key}.pdf", fills[key], states[key])
+        saved = _readback(out).fields
+        assert set(recorded) == set(WIDGET_PAGES), key
+        produced = {name: _parse_display(saved[name].v) for name in recorded}
+        assert produced == recorded, key
+        for name, value in recorded.items():
+            # Blank (None) is a different stored value from an explicit zero.
+            assert (saved[name].v == "") is (value is None), f"{key}.{name}: blank vs zero"
+    # Exact quarter allocation: the Q1 increase is not the Q2 increase chain, same net and tax.
+    q1 = RECORDED_ACROBAT_OBSERVATIONS["q1_increase"]
+    assert (q1["rev_q1"], q1["rev_q2"]) == (Decimal("80100.12"), Decimal("20000.00"))
+    assert q1["rev_q1"] + q1["rev_q2"] - q1["cogs"] == q1["net_income"]
+    assert _reference_tax_due("80100.12", "20000.00", "40000.12", "0") == q1["tax_due"]
+    loss = RECORDED_ACROBAT_OBSERVATIONS["loss_blank_credit"]
+    assert loss["fallback_credit"] is None and loss["effective_credit"] == Decimal("500.00")
+    assert _reference_tax_due("1000", "0", "2000", None) == loss["tax_due"]
