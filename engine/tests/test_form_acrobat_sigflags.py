@@ -12,14 +12,15 @@ from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
 import re
+import zlib
 
 import pikepdf
 from pikepdf import Array, Dictionary, Name, Stream, String
 import pytest
 
 from workpaper_engine.form_author import _signature_content
-from workpaper_engine.form_copy import (FormCopyRefusal, form_fields,
-                                        form_fill_apply, form_fill_preview)
+from workpaper_engine.form_copy import (FormCopyRefusal, _bounded_radio_stream,
+                                        form_fields, form_fill_apply, form_fill_preview)
 
 NAMES = ["client_id", "filing_date", "entity", "final_flag", "method", "signer_slot"]
 PAGE_CONTENT = b"""0.8 0.8 0.9 rg 50 640 512 4 re f
@@ -701,10 +702,25 @@ def test_left_edge_dropdown_refuses_a_label_that_cannot_fit(tmp_path):
 def _slot_content(content: bytes, flate: bool = False):
     def change(pdf):
         if flate:
-            _slot_stream(pdf).write(content, filter=Name("/FlateDecode"))
+            # pikepdf stores the bytes verbatim when a filter is named, so supply real zlib data.
+            _slot_stream(pdf).write(zlib.compress(content), filter=Name("/FlateDecode"))
         else:
             _slot_stream(pdf).write(content)
     return change
+
+
+def _assert_slot_stored(path: Path, content: bytes, flate: bool) -> None:
+    """Reopen the saved fixture and prove what the slot stream actually holds."""
+    with pikepdf.open(path) as pdf:
+        stream = _slot_stream(pdf)
+        assert stream.read_bytes() == content
+        if flate:
+            filters = stream.get(Name("/Filter"))
+            if isinstance(filters, Array):
+                assert list(filters) == [Name("/FlateDecode")]
+            else:
+                assert filters == Name("/FlateDecode")
+            assert stream.read_raw_bytes() == zlib.compress(content)
 
 
 @pytest.mark.parametrize("content,flate", [
@@ -715,10 +731,12 @@ def _slot_content(content: bytes, flate: bool = False):
     pytest.param(b"q\nq\nQ\nQ\n", False, id="nested-balanced"),
     pytest.param(b"q\nQ\nq\nQ\n", False, id="sequential-balanced"),
     pytest.param(b"q\nQ\n", True, id="q-Q-flate"),
+    pytest.param(b"", True, id="empty-flate"),
 ])
 def test_empty_or_balanced_no_paint_slot_appearance_is_admitted(tmp_path, content, flate):
     source = tmp_path / "blank.pdf"
     make_acrobat_form(source, mutate=_slot_content(content, flate))
+    _assert_slot_stored(source, content, flate)
     listing = form_fields({"path": str(source), "page_index": 0})
     assert listing["field_count"] == 6
     assert _by_label(listing)["signer_slot"]["signed"] is False
@@ -760,10 +778,58 @@ def test_empty_or_balanced_no_paint_slot_appearance_is_admitted(tmp_path, conten
 def test_arbitrary_drawing_or_malformed_slot_appearance_is_refused(tmp_path, content, flate):
     source = tmp_path / "variant.pdf"
     make_acrobat_form(source, mutate=_slot_content(content, flate))
+    _assert_slot_stored(source, content, flate)
     original = source.read_bytes()
     with pytest.raises(FormCopyRefusal, match=ANY_REFUSAL):
         form_fields({"path": str(source), "page_index": 0})
     assert source.read_bytes() == original
+
+
+_GOOD_FLATE = zlib.compress(b"q\nQ\n")
+
+
+@pytest.mark.parametrize("raw", [
+    pytest.param(b"not zlib data at all", id="garbage"),
+    pytest.param(_GOOD_FLATE[:-3], id="truncated"),
+    pytest.param(_GOOD_FLATE[:2], id="header-only"),
+    pytest.param(_GOOD_FLATE + b"x", id="trailing-bytes"),
+    pytest.param(_GOOD_FLATE[:-1] + bytes([_GOOD_FLATE[-1] ^ 0xFF]), id="bad-checksum"),
+])
+def test_malformed_compressed_slot_appearance_is_refused(tmp_path, raw):
+    source = tmp_path / "malformed.pdf"
+
+    def change(pdf):
+        _slot_stream(pdf).write(raw, filter=Name("/FlateDecode"))
+
+    make_acrobat_form(source, mutate=change)
+    with pikepdf.open(source) as pdf:
+        stream = _slot_stream(pdf)
+        assert stream.get(Name("/Filter")) == Name("/FlateDecode")
+        assert stream.read_raw_bytes() == raw
+    original = source.read_bytes()
+    with pytest.raises(FormCopyRefusal, match="FORM_UNSUPPORTED_FIELD"):
+        form_fields({"path": str(source), "page_index": 0})
+    assert source.read_bytes() == original
+
+
+def test_zero_length_stream_is_admitted_only_with_the_slot_opt_in(tmp_path):
+    path = tmp_path / "zero.pdf"
+    with pikepdf.new() as pdf:
+        empty = pdf.make_stream(b"")
+        empty.write(b"", filter=Name("/FlateDecode"))
+        bad = pdf.make_stream(b"")
+        bad.write(b"garbage", filter=Name("/FlateDecode"))
+        pdf.Root[Name("/Probe")] = Array([empty, bad])
+        pdf.save(path)
+    with pikepdf.open(path) as pdf:
+        empty, bad = list(pdf.Root.Probe)
+        assert empty.read_raw_bytes() == b"" and empty.get(Name("/Filter")) == Name("/FlateDecode")
+        with pytest.raises(FormCopyRefusal, match="FORM_UNSUPPORTED_FIELD"):
+            _bounded_radio_stream(empty)
+        assert _bounded_radio_stream(empty, allow_empty=True) == b""
+        for opt_in in (False, True):
+            with pytest.raises(FormCopyRefusal, match="FORM_UNSUPPORTED_FIELD"):
+                _bounded_radio_stream(bad, allow_empty=opt_in)
 
 
 def test_native_label_and_empty_slot_stay_the_only_admitted_appearances(tmp_path):

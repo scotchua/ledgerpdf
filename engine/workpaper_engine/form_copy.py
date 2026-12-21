@@ -317,7 +317,7 @@ def _verify_unpainted_slot_appearance(widget) -> None:
         _refuse("FORM_UNSUPPORTED_FIELD", "A signature slot appearance exceeds the size limit.")
     try:
         if Name("/Filter") in normal:
-            decoded = _bounded_radio_stream(normal)
+            decoded = _bounded_radio_stream(normal, allow_empty=True)
         else:
             decoded = normal.read_bytes()
         instructions = list(pikepdf.parse_content_stream(normal))
@@ -1138,11 +1138,19 @@ def _checkbox_ap(item):
     return on_final
 
 
-def _bounded_radio_stream(stream: Stream, budget: list[int] | None = None) -> bytes:
-    """Read only a small raw or single-Flate static radio appearance."""
+def _bounded_radio_stream(stream: Stream, budget: list[int] | None = None, *,
+                          allow_empty: bool = False) -> bytes:
+    """Read only a small raw or single-Flate static radio appearance.
+
+    ``allow_empty`` is an explicit opt-in used only by the unsigned signature slot check: it
+    admits a stream whose stored data is genuinely zero bytes (what the writer emits for an
+    empty Flate stream) and decodes to zero bytes. Every other length, filter, truncation and
+    budget check still applies, including for any non-empty stored data.
+    """
     try:
         compressed = stream.get(Name("/Length"))
-        if type(compressed) is not int or not 0 < compressed <= MAX_AP_BYTES:
+        lowest = 0 if allow_empty else 1
+        if type(compressed) is not int or not lowest <= compressed <= MAX_AP_BYTES:
             raise ValueError("invalid appearance length")
         filters = stream.get(Name("/Filter"))
         if isinstance(filters, Array):
@@ -1154,7 +1162,7 @@ def _bounded_radio_stream(stream: Stream, budget: list[int] | None = None) -> by
         raw = stream.read_raw_bytes()
         if len(raw) != compressed:
             raise ValueError("appearance length changed")
-        if filters is None:
+        if filters is None or (allow_empty and compressed == 0):
             decoded = raw
         else:
             decoder = zlib.decompressobj()
