@@ -816,7 +816,6 @@ def test_zero_length_stream_is_admitted_only_with_the_slot_opt_in(tmp_path):
     path = tmp_path / "zero.pdf"
     with pikepdf.new() as pdf:
         empty = pdf.make_stream(b"")
-        empty.write(b"", filter=Name("/FlateDecode"))
         bad = pdf.make_stream(b"")
         bad.write(b"garbage", filter=Name("/FlateDecode"))
         pdf.Root[Name("/Probe")] = Array([empty, bad])
