@@ -694,6 +694,90 @@ def test_left_edge_dropdown_refuses_a_label_that_cannot_fit(tmp_path):
         form_fill_preview(_spec(source, listing, "entity", "W"))
 
 
+# ---------------------------------------------------------------------------------------------
+# Unsigned-slot appearance replaced on the /SigFlags 1 fixture: only a genuinely empty or
+# no-paint balanced state (or the exact native label) is admitted.
+# ---------------------------------------------------------------------------------------------
+def _slot_content(content: bytes, flate: bool = False):
+    def change(pdf):
+        if flate:
+            _slot_stream(pdf).write(content, filter=Name("/FlateDecode"))
+        else:
+            _slot_stream(pdf).write(content)
+    return change
+
+
+@pytest.mark.parametrize("content,flate", [
+    pytest.param(b"", False, id="empty"),
+    pytest.param(b"\n", False, id="whitespace-only"),
+    pytest.param(b"q\nQ\n", False, id="q-Q"),
+    pytest.param(b"q Q", False, id="q-Q-single-line"),
+    pytest.param(b"q\nq\nQ\nQ\n", False, id="nested-balanced"),
+    pytest.param(b"q\nQ\nq\nQ\n", False, id="sequential-balanced"),
+    pytest.param(b"q\nQ\n", True, id="q-Q-flate"),
+])
+def test_empty_or_balanced_no_paint_slot_appearance_is_admitted(tmp_path, content, flate):
+    source = tmp_path / "blank.pdf"
+    make_acrobat_form(source, mutate=_slot_content(content, flate))
+    listing = form_fields({"path": str(source), "page_index": 0})
+    assert listing["field_count"] == 6
+    assert _by_label(listing)["signer_slot"]["signed"] is False
+
+
+@pytest.mark.parametrize("content,flate", [
+    pytest.param(b"1 1 20 20 re f", False, id="vector-only-fill"),
+    pytest.param(b"1 1 20 20 re\nf\n", False, id="vector-fill-lines"),
+    pytest.param(b"q\n1 1 20 20 re\nf\nQ\n", False, id="vector-fill-inside-state"),
+    pytest.param(b"0 0 200 40 re S", False, id="vector-stroke"),
+    pytest.param(b"1 1 20 20 re f", True, id="vector-only-fill-flate"),
+    pytest.param(b"1 q Q", False, id="stray-operand-before"),
+    pytest.param(b"q Q 1", False, id="stray-operand-after"),
+    pytest.param(b"q 1 2 Q", False, id="stray-operands-inside"),
+    pytest.param(b"q Q /Name", False, id="stray-name"),
+    pytest.param(b"q Q (text)", False, id="stray-string"),
+    pytest.param(b"q Q [1 2]", False, id="stray-array"),
+    pytest.param(b"Q", False, id="unmatched-Q"),
+    pytest.param(b"q", False, id="unclosed-q"),
+    pytest.param(b"q q Q", False, id="unclosed-nested-q"),
+    pytest.param(b"q Q Q", False, id="extra-Q"),
+    pytest.param(b"Q q", False, id="Q-before-q"),
+    pytest.param(b"q Q zz", False, id="unknown-command"),
+    pytest.param(b"q zz Q", False, id="unknown-command-inside"),
+    pytest.param(b"qQ", False, id="glued-tokens"),
+    pytest.param(b"q Q % note", False, id="comment"),
+    pytest.param(b"q n Q", False, id="no-op-path-end"),
+    pytest.param(b"q 0 0 10 10 re W n Q", False, id="clip-only"),
+    pytest.param(b"q 1 0 0 rg Q", False, id="colour-state"),
+    pytest.param(b"q 2 0 0 2 0 0 cm Q", False, id="transform-state"),
+    pytest.param(b"q /Fm0 Do Q", False, id="external-content"),
+    pytest.param(b"q /Sh0 sh Q", False, id="shading"),
+    pytest.param(b"q BI /W 1 /H 1 /BPC 8 /CS /G ID \x00 EI Q", False, id="inline-image"),
+    pytest.param(b"q BT /Helv 10 Tf (x) Tj ET Q", False, id="text-run"),
+    pytest.param(b"q Q (unterminated", False, id="malformed-string"),
+    pytest.param(b"q Q [1 2", False, id="malformed-array"),
+    pytest.param(b"q Q <<", False, id="malformed-dictionary"),
+])
+def test_arbitrary_drawing_or_malformed_slot_appearance_is_refused(tmp_path, content, flate):
+    source = tmp_path / "variant.pdf"
+    make_acrobat_form(source, mutate=_slot_content(content, flate))
+    original = source.read_bytes()
+    with pytest.raises(FormCopyRefusal, match=ANY_REFUSAL):
+        form_fields({"path": str(source), "page_index": 0})
+    assert source.read_bytes() == original
+
+
+def test_native_label_and_empty_slot_stay_the_only_admitted_appearances(tmp_path):
+    native, blank = tmp_path / "native.pdf", tmp_path / "blank.pdf"
+    make_native_form(native)
+    make_acrobat_form(blank)
+    for path in (native, blank):
+        assert form_fields({"path": str(path), "page_index": 0})["field_count"] == 6
+    drawn = tmp_path / "drawn.pdf"
+    make_native_form(drawn, mutate=_slot_content(b"1 1 20 20 re f"))
+    with pytest.raises(FormCopyRefusal, match=ANY_REFUSAL):
+        form_fields({"path": str(drawn), "page_index": 0})
+
+
 def test_unsupported_values_still_refused_on_the_acrobat_layout(tmp_path):
     source = tmp_path / "form.pdf"
     make_acrobat_form(source)

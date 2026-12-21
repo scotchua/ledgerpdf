@@ -13,8 +13,9 @@ append-only) is accepted only after the field tree proves that every
 signature field is an unsigned, action-free slot with no value. Any other
 flag value, a signed dictionary or inconsistent metadata is refused. The
 slot is listed read-only and carried through unchanged; it can never be
-filled here. A slot may display text only when its appearance is exactly the native
-``Signature (unsigned)`` label written by ``form_author`` (structural match).
+filled here. A slot appearance is admitted only when it is empty or a bare balanced
+``q``/``Q`` no-paint state, or exactly the native ``Signature (unsigned)`` label written
+by ``form_author`` (structural match). Any other drawing is refused.
 """
 from __future__ import annotations
 
@@ -90,7 +91,6 @@ _FILLED_AP_OPS = _BLANK_AP_OPS[:14] + ("BT", "Tf", "rg", "Tm", "Tj", "ET") + _BL
 _ACROBAT_TEXT_AP_OPS = ("q", "rg", "re", "f", "G", "re", "s", "Q", "BMC", "q", "re", "W", "n",
                         "BT", "Tf", "g", "Td", "Tj", "ET", "Q", "EMC")
 _SIG_SLOT_FORBIDDEN_KEYS = (Name("/V"), Name("/SV"), Name("/Lock"), Name("/DV"), Name("/A"), Name("/AA"))
-_SIG_SLOT_TEXT_OPS = frozenset({"BT", "ET", "Tf", "Tm", "Td", "Tj", "TJ", "'", '"', "Do", "sh", "BI"})
 
 
 class FormCopyRefusal(ValueError):
@@ -277,6 +277,33 @@ def _is_native_unsigned_label(widget, normal, instructions) -> bool:
         return False
 
 
+def _is_empty_balanced_state(decoded: bytes, instructions) -> bool:
+    """True only for an empty stream or bare, balanced ``q`` / ``Q`` pairs (no paint, no operands).
+
+    Strict positive match on both the raw tokens and the parsed instructions: every token must be
+    exactly ``q`` or ``Q``; comments, strings, operands, unknown or painting operators,
+    inline images and any unmatched ``Q`` or unclosed ``q`` fail.
+    """
+    depth = 0
+    tokens = [token for token in re.split(rb"[\x00\t\n\x0c\r ]+", decoded) if token]
+    for token in tokens:
+        if token == b"q":
+            depth += 1
+        elif token == b"Q":
+            depth -= 1
+            if depth < 0:
+                return False
+        else:
+            return False
+    if depth != 0:
+        return False
+    try:
+        parsed = [(str(inst.operator), len(list(inst.operands))) for inst in instructions]
+    except (AttributeError, TypeError, ValueError, pikepdf.PdfError):
+        return False
+    return parsed == [(token.decode("ascii"), 0) for token in tokens]
+
+
 def _verify_unpainted_slot_appearance(widget) -> None:
     ap = widget.get(Name("/AP"))
     normal = ap.get(Name("/N")) if isinstance(ap, Dictionary) else None
@@ -288,15 +315,20 @@ def _verify_unpainted_slot_appearance(widget) -> None:
         _refuse("FORM_UNSUPPORTED_FIELD", "A signature slot appearance cannot be parsed.")
     if raw_length > MAX_AP_BYTES:
         _refuse("FORM_UNSUPPORTED_FIELD", "A signature slot appearance exceeds the size limit.")
-    if Name("/Filter") in normal:
-        _bounded_radio_stream(normal)
     try:
+        if Name("/Filter") in normal:
+            decoded = _bounded_radio_stream(normal)
+        else:
+            decoded = normal.read_bytes()
         instructions = list(pikepdf.parse_content_stream(normal))
     except (pikepdf.PdfError, ValueError):
         _refuse("FORM_UNSUPPORTED_FIELD", "A signature slot appearance cannot be parsed.")
-    if any(str(inst.operator) in _SIG_SLOT_TEXT_OPS for inst in instructions) and \
-            not _is_native_unsigned_label(widget, normal, instructions):
-        _refuse("FORM_UNSAFE_DOCUMENT", "An unsigned signature slot must not display text or external content.")
+    if not isinstance(decoded, bytes) or len(decoded) > MAX_AP_BYTES:
+        _refuse("FORM_UNSUPPORTED_FIELD", "A signature slot appearance exceeds the size limit.")
+    if _is_empty_balanced_state(decoded, instructions) or \
+            _is_native_unsigned_label(widget, normal, instructions):
+        return
+    _refuse("FORM_UNSAFE_DOCUMENT", "An unsigned signature slot appearance must be empty or the native unsigned label.")
 
 
 def _snapshot(path: str, expected: str | None = None) -> tuple[bytes, str]:
