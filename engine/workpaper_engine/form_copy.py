@@ -7,10 +7,18 @@ linked multi-page widgets, rotated/cropped pages, /UserUnit, allowlisted
 formatting/calculation actions, and deterministic Decimal recalculation
 via ``form_calc``. It never executes embedded PDF JavaScript and never
 asks a viewer to invent a missing appearance from /NeedAppearances.
+
+An Acrobat-saved form with ``/SigFlags`` exactly 1 (signatures exist, not
+append-only) is accepted only after the field tree proves that every
+signature field is an unsigned, action-free slot with no value. Any other
+flag value, a signed dictionary or inconsistent metadata is refused. The
+slot is listed read-only and carried through unchanged; it can never be
+filled here.
 """
 from __future__ import annotations
 
 import base64
+from decimal import Decimal
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -77,6 +85,11 @@ _LATIN_FONTS = frozenset({"Helvetica", "Helvetica-Bold", "Helvetica-Oblique",
 _BLANK_AP_OPS = ("rg", "re", "f", "RG", "w", "re", "s", "BMC", "q",
                  "re", "W", "n", "g", "G", "Q", "EMC")
 _FILLED_AP_OPS = _BLANK_AP_OPS[:14] + ("BT", "Tf", "rg", "Tm", "Tj", "ET") + _BLANK_AP_OPS[14:]
+# Acrobat-saved single-run text appearance: background and border group, then one clipped /Tx run.
+_ACROBAT_TEXT_AP_OPS = ("q", "rg", "re", "f", "G", "re", "s", "Q", "BMC", "q", "re", "W", "n",
+                        "BT", "Tf", "g", "Td", "Tj", "ET", "Q", "EMC")
+_SIG_SLOT_FORBIDDEN_KEYS = (Name("/V"), Name("/SV"), Name("/Lock"), Name("/DV"), Name("/A"), Name("/AA"))
+_SIG_SLOT_TEXT_OPS = frozenset({"BT", "ET", "Tf", "Tm", "Td", "Tj", "TJ", "'", '"', "Do", "sh", "BI"})
 
 
 class FormCopyRefusal(ValueError):
@@ -110,6 +123,76 @@ def _flags(value: object) -> int:
     return value
 
 
+def _sig_flags(acro) -> int:
+    """Accept only /SigFlags 0 (or absent) and exactly 1 (SignaturesExist, not AppendOnly)."""
+    value = acro.get(Name("/SigFlags"), 0)
+    if type(value) is not int or value not in (0, 1):
+        _refuse("FORM_UNSAFE_DOCUMENT", "Signed, scripted or dynamic forms are not supported.")
+    return value
+
+
+def _verify_unsigned_signature_slots(root, acro) -> None:
+    """Prove /SigFlags 1 describes only genuine, unsigned, action-free signature slots.
+
+    Walks the field tree itself (before the field listing) and refuses when no signature
+    field exists, when any signature field or widget carries a value, lock, seed value,
+    default or action, or when a slot appearance shows text or external content.
+    """
+    refusal = "The signature flags do not match an unsigned, ordinary signature slot."
+    if Name("/DSS") in root:
+        _refuse("FORM_UNSAFE_DOCUMENT", refusal)
+    slots = 0
+    seen: set[tuple[int, int]] = set()
+    stack = [(node, None, 0) for node in reversed(list(acro.Fields))]
+    while stack:
+        node, inherited, depth = stack.pop()
+        if not isinstance(node, Dictionary) or depth >= MAX_FIELD_DEPTH:
+            _refuse("FORM_UNSAFE_DOCUMENT", refusal)
+        key = tuple(node.objgen)
+        if key[0] <= 0 or key in seen or len(seen) >= MAX_FIELDS * 2:
+            _refuse("FORM_UNSAFE_DOCUMENT", refusal)
+        seen.add(key)
+        field_type = node.get(Name("/FT"), inherited)
+        kids = node.get(Name("/Kids"))
+        kid_list: list = []
+        if kids is not None:
+            if not isinstance(kids, Array) or not 0 < len(kids) <= MAX_FIELDS or \
+                    any(not isinstance(kid, Dictionary) for kid in kids):
+                _refuse("FORM_UNSAFE_DOCUMENT", refusal)
+            kid_list = list(kids)
+        widget_kids = [kid for kid in kid_list
+                       if kid.get(Name("/Subtype")) == Name("/Widget") and Name("/T") not in kid]
+        terminal = len(widget_kids) == len(kid_list)
+        if field_type == Name("/Sig"):
+            holders = [node, *widget_kids]
+            for holder in holders:
+                if any(forbidden in holder for forbidden in _SIG_SLOT_FORBIDDEN_KEYS):
+                    _refuse("FORM_PROTECTED_FIELD", "A protected form field prevents listing or filling this PDF.")
+            if terminal:
+                slots += 1
+                for holder in holders:
+                    if holder.get(Name("/Subtype")) == Name("/Widget"):
+                        _verify_unpainted_slot_appearance(holder)
+        if not terminal:
+            for kid in reversed(kid_list):
+                stack.append((kid, field_type, depth + 1))
+    if slots == 0:
+        _refuse("FORM_UNSAFE_DOCUMENT", refusal)
+
+
+def _verify_unpainted_slot_appearance(widget) -> None:
+    ap = widget.get(Name("/AP"))
+    normal = ap.get(Name("/N")) if isinstance(ap, Dictionary) else None
+    if not isinstance(normal, Stream):
+        return
+    try:
+        instructions = list(pikepdf.parse_content_stream(normal))
+    except (pikepdf.PdfError, ValueError):
+        _refuse("FORM_UNSUPPORTED_FIELD", "A signature slot appearance cannot be parsed.")
+    if any(str(inst.operator) in _SIG_SLOT_TEXT_OPS for inst in instructions):
+        _refuse("FORM_UNSAFE_DOCUMENT", "An unsigned signature slot must not display text or external content.")
+
+
 def _snapshot(path: str, expected: str | None = None) -> tuple[bytes, str]:
     try:
         data, digest = read_pdf_snapshot(path, operation="Form fill")
@@ -140,10 +223,13 @@ def _preflight(pdf) -> dict | None:
         _refuse("FORM_UNSUPPORTED_FIELD", "The PDF has no ordinary AcroForm field tree.")
     if Name("/OCProperties") in root:
         _refuse("FORM_UNSAFE_DOCUMENT", "Optional-content forms are not supported.")
+    sig_flags = _sig_flags(acro)
     if any(key in root for key in (Name("/Perms"), Name("/OpenAction"), Name("/AA"))) or \
             any(key in acro for key in (Name("/XFA"), Name("/AA"))) or \
-            bool(acro.get(Name("/NeedAppearances"), False)) or _flags(acro.get(Name("/SigFlags"), 0)):
+            bool(acro.get(Name("/NeedAppearances"), False)):
         _refuse("FORM_UNSAFE_DOCUMENT", "Signed, scripted or dynamic forms are not supported.")
+    if sig_flags == 1:
+        _verify_unsigned_signature_slots(root, acro)
 
     calc_meta = parse_ledger_calc_metadata(acro.get(Name("/LedgerCalc")))
     allowed_js_objgens: set[tuple[int, int]] = set()
@@ -685,6 +771,88 @@ def _blank_text_ap(item, normal, instructions, resources, bbox, new_value, *, un
     return normal, instructions[:14] + replacement + instructions[14:]
 
 
+def _numbers(operands, count: int) -> list[float]:
+    values = list(operands)
+    if len(values) != count or any(isinstance(v, bool) or not isinstance(v, (int, float, Decimal))
+                                   for v in values):
+        raise ValueError("unexpected operands")
+    numbers = [float(v) for v in values]
+    if not all(math.isfinite(v) for v in numbers):
+        raise ValueError("non-finite operand")
+    return numbers
+
+
+def _acrobat_resources_ok(resources) -> bool:
+    if not set(resources) <= {"/Font", "/ProcSet"}:
+        return False
+    procset = resources.get(Name("/ProcSet"))
+    if procset is not None and (not isinstance(procset, Array) or len(procset) > 2 or
+                                any(part not in (Name("/PDF"), Name("/Text")) for part in procset)):
+        return False
+    fonts = resources.get(Name("/Font"))
+    return isinstance(fonts, Dictionary) and 1 <= len(fonts) <= 4
+
+
+def _acrobat_text_ap(item, normal, instructions, resources, bbox, new_value, *, unit: float = 1.0):
+    """Validate one Acrobat-saved text run (q rg re f G re s Q BMC q re W n BT Tf g Td Tj ET Q EMC).
+
+    The exact operator sequence is required, every operand is checked, resources are limited to
+    one small font dictionary plus /ProcSet, and the clip must contain the text. Only the Tj
+    string is ever replaced.
+    """
+    unsupported = "The saved text appearance is not a supported static single-run layout."
+    if not _acrobat_resources_ok(resources):
+        _refuse("FORM_UNSUPPORTED_FIELD", "The saved text appearance has unsupported resources.")
+    try:
+        x0, y0, x1, y1 = _numbers(bbox, 4)
+        fill = _numbers(instructions[1].operands, 3)
+        background = _numbers(instructions[2].operands, 4)
+        stroke = _numbers(instructions[4].operands, 1)
+        bx, by, bw, bh = _numbers(instructions[5].operands, 4)
+        cx, cy, cw, ch = _numbers(instructions[10].operands, 4)
+        font_op = list(instructions[14].operands)
+        ink = _numbers(instructions[15].operands, 1)
+        tx, ty = _numbers(instructions[16].operands, 2)
+        if len(font_op) != 2 or not isinstance(font_op[0], Name):
+            raise ValueError("font operands")
+        size = _numbers([font_op[1]], 1)[0]
+    except (ValueError, TypeError, OverflowError):
+        _refuse("FORM_UNSUPPORTED_FIELD", unsupported)
+    if list(instructions[8].operands) != [Name("/Tx")]:
+        _refuse("FORM_UNSUPPORTED_FIELD", unsupported)
+    if x0 != 0 or y0 != 0 or x1 * unit < 8 - 0.05 or y1 * unit < 8 - 0.05 or \
+            background != [0, 0, x1, y1] or \
+            any(not 0 <= v <= 1 for v in (*fill, *stroke, *ink)):
+        _refuse("FORM_UNSUPPORTED_FIELD", "The saved text appearance has unsupported bounds.")
+    if not (0 <= bx and 0 <= by and bw > 0 and bh > 0 and bx + bw <= x1 + 1e-4 and by + bh <= y1 + 1e-4):
+        _refuse("FORM_UNSUPPORTED_FIELD", "The saved text appearance has an unsupported border.")
+    if not (0 <= cx < cx + cw <= x1 + 1e-4 and 0 <= cy < cy + ch <= y1 + 1e-4 and cw * unit > 4 and ch * unit > 4):
+        _refuse("FORM_UNSUPPORTED_FIELD", "The saved text clip is not a visible rectangle.")
+    shown = instructions[17].operands
+    if len(shown) != 1 or not isinstance(shown[0], String):
+        _refuse("FORM_UNSUPPORTED_FIELD", "The saved text value is ambiguous.")
+    try:
+        displayed = bytes(shown[0]).decode("ascii")
+    except UnicodeDecodeError:
+        _refuse("FORM_UNSUPPORTED_FIELD", "The saved text value uses unsupported characters.")
+    current = _ascii(item.get("display_value", item["value"]))
+    if displayed != current:
+        _refuse("FORM_UNSUPPORTED_FIELD", "The field value and saved appearance disagree.")
+    fonts = resources.get(Name("/Font"))
+    face, vector = _font_vector(fonts.get(font_op[0]))
+    check = new_value if new_value is not None else current
+    if any(vector[ord(c)] != _fontdata.WinAnsiEncoding[ord(c)] for c in check):
+        _refuse("FORM_UNSUPPORTED_FIELD", "The saved font does not map text to standard visible glyphs.")
+    _fits_text(check, face, size, tx, ty, (cx, cy, cx + cw, cy + ch, x1, y1), unit=unit)
+    max_len = item["attributes"]["/MaxLen"]
+    if max_len is not None and (type(max_len) is not int or len(check) > max_len or max_len < 0):
+        _refuse("FORM_INVALID_VALUE", "The text exceeds this field's length limit.")
+    if new_value is None:
+        return normal, instructions
+    instructions[17] = ContentStreamInstruction([String(new_value.encode("ascii"))], Operator("Tj"))
+    return normal, instructions
+
+
 def _text_ap_widget(item, widget, page_rotate: int, unit: float, new_value: str | None = None):
     ap = widget.get(Name("/AP"))
     if not isinstance(ap, Dictionary) or set(ap) != {"/N"} or Name("/OC") in ap:
@@ -709,6 +877,8 @@ def _text_ap_widget(item, widget, page_rotate: int, unit: float, new_value: str 
         instructions = list(pikepdf.parse_content_stream(normal))
     except pikepdf.PdfError:
         _refuse("FORM_UNSUPPORTED_FIELD", "The saved text appearance cannot be parsed.")
+    if tuple(str(inst.operator) for inst in instructions) == _ACROBAT_TEXT_AP_OPS:
+        return _acrobat_text_ap(item, normal, instructions, resources, bbox, new_value, unit=unit)
     if any(str(inst.operator) not in _SAFE_AP_OPS for inst in instructions):
         _refuse("FORM_UNSUPPORTED_FIELD", "The saved text appearance has dynamic content.")
     shows = [i for i, inst in enumerate(instructions) if str(inst.operator) == "Tj"]
