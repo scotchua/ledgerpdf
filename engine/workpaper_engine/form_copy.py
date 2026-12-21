@@ -13,7 +13,8 @@ append-only) is accepted only after the field tree proves that every
 signature field is an unsigned, action-free slot with no value. Any other
 flag value, a signed dictionary or inconsistent metadata is refused. The
 slot is listed read-only and carried through unchanged; it can never be
-filled here.
+filled here. A slot may display text only when its appearance is exactly the native
+``Signature (unsigned)`` label written by ``form_author`` (structural match).
 """
 from __future__ import annotations
 
@@ -180,16 +181,121 @@ def _verify_unsigned_signature_slots(root, acro) -> None:
         _refuse("FORM_UNSAFE_DOCUMENT", refusal)
 
 
+_SIG_LABEL_TEXT = b"Signature (unsigned)"
+_SIG_LABEL_OPS = ("rg", "re", "f", "RG", "w", "d", "re", "s", "q", "re", "W", "n",
+                  "BT", "Tf", "rg", "Tm", "Tj", "ET", "Q")
+_SIG_LABEL_TOL = 1e-3
+_SIG_LABEL_STREAM_KEYS = frozenset({"/Type", "/Subtype", "/BBox", "/Resources", "/FormType",
+                                    "/Length", "/Filter"})
+_SIG_LABEL_FONT_KEYS = frozenset({"/Type", "/Subtype", "/BaseFont", "/Name", "/Encoding"})
+
+
+def _native_label_font_size(vw: float, vh: float) -> float:
+    """Font size the native writer picks for the unsigned label (user unit 1)."""
+    size = max(4.0, min(12.0, (vh / 2.0 - 2.05) / 0.75))
+    avail = max(4.0, vw - 6.0)
+    text = _SIG_LABEL_TEXT.decode("ascii")
+    while size > 4.0 and pdfmetrics.stringWidth(text, "Helvetica", size) > avail:
+        size = max(4.0, size - 0.5)
+    return math.floor(size * 100.0) / 100.0
+
+
+def _is_native_unsigned_label(widget, normal, instructions) -> bool:
+    """True only for the exact appearance form_author writes for a blank signature slot.
+
+    Matches structure and operands (equivalent decimals tolerated): print-only widget, a plain
+    Form stream with a [0 0 w h] box and only a Helv standard Helvetica font, the fixed
+    operator sequence, and the literal ``Signature (unsigned)`` label inside the inset clip.
+    Anything else (other text, extra marks, other resources, other flags) is not matched.
+    """
+    try:
+        if type(widget.get(Name("/F"))) is not int or int(widget[Name("/F")]) != 4:
+            return False
+        ap = widget.get(Name("/AP"))
+        if not isinstance(ap, Dictionary) or set(ap) != {"/N"}:
+            return False
+        if not set(normal.keys()) <= _SIG_LABEL_STREAM_KEYS or \
+                normal.get(Name("/Type"), Name("/XObject")) != Name("/XObject") or \
+                normal.get(Name("/Subtype")) != Name("/Form") or \
+                normal.get(Name("/FormType"), 1) != 1:
+            return False
+        bbox = normal.get(Name("/BBox"))
+        if not isinstance(bbox, Array):
+            return False
+        x0, y0, w, h = _numbers(list(bbox), 4)
+        if x0 != 0 or y0 != 0 or not 8 <= w <= 14400 or not 8 <= h <= 14400:
+            return False
+        resources = normal.get(Name("/Resources"))
+        if not isinstance(resources, Dictionary) or set(resources) != {"/Font"}:
+            return False
+        fonts = resources.get(Name("/Font"))
+        if not isinstance(fonts, Dictionary) or set(fonts) != {"/Helv"}:
+            return False
+        font = fonts.get(Name("/Helv"))
+        if not isinstance(font, Dictionary) or not set(font) <= _SIG_LABEL_FONT_KEYS or \
+                font.get(Name("/Type"), Name("/Font")) != Name("/Font") or \
+                font.get(Name("/Subtype")) != Name("/Type1") or \
+                font.get(Name("/BaseFont")) != Name("/Helvetica") or \
+                font.get(Name("/Encoding")) != Name("/WinAnsiEncoding") or \
+                font.get(Name("/Name"), Name("/Helv")) != Name("/Helv"):
+            return False
+        if tuple(str(inst.operator) for inst in instructions) != _SIG_LABEL_OPS:
+            return False
+
+        def close(actual, expected) -> bool:
+            return len(actual) == len(expected) and \
+                all(abs(a - e) <= _SIG_LABEL_TOL for a, e in zip(actual, expected))
+
+        ops = [list(inst.operands) for inst in instructions]
+        if not close(_numbers(ops[0], 3), [0.98, 0.97, 0.94]) or \
+                not close(_numbers(ops[1], 4), [0, 0, w, h]) or \
+                not close(_numbers(ops[3], 3), [0.4, 0.4, 0.4]) or \
+                not close(_numbers(ops[4], 1), [1.0]):
+            return False
+        if len(ops[5]) != 2 or not isinstance(ops[5][0], Array) or \
+                not close(_numbers(list(ops[5][0]), 2), [3, 2]) or \
+                not close(_numbers([ops[5][1]], 1), [0]):
+            return False
+        if not close(_numbers(ops[6], 4), [0.5, 0.5, max(0.01, w - 1), max(0.01, h - 1)]) or \
+                not close(_numbers(ops[9], 4), [1, 1, max(0.01, w - 2), max(0.01, h - 2)]):
+            return False
+        if len(ops[13]) != 2 or ops[13][0] != Name("/Helv"):
+            return False
+        size = _numbers([ops[13][1]], 1)[0]
+        if abs(size - _native_label_font_size(w, h)) > 0.0101:
+            return False
+        if not close(_numbers(ops[14], 3), [0.35, 0.35, 0.35]):
+            return False
+        ty = max(2.0, h / 2.0 - size * 0.3)
+        if not close(_numbers(ops[15], 6), [1, 0, 0, 1, 4, ty]):
+            return False
+        if len(ops[16]) != 1 or not isinstance(ops[16][0], String) or \
+                bytes(ops[16][0]) != _SIG_LABEL_TEXT:
+            return False
+        return not any(ops[index] for index in (2, 7, 8, 10, 11, 12, 17, 18))
+    except (ValueError, TypeError, OverflowError, KeyError, pikepdf.PdfError):
+        return False
+
+
 def _verify_unpainted_slot_appearance(widget) -> None:
     ap = widget.get(Name("/AP"))
     normal = ap.get(Name("/N")) if isinstance(ap, Dictionary) else None
     if not isinstance(normal, Stream):
         return
     try:
+        raw_length = len(normal.read_raw_bytes())
+    except (pikepdf.PdfError, ValueError):
+        _refuse("FORM_UNSUPPORTED_FIELD", "A signature slot appearance cannot be parsed.")
+    if raw_length > MAX_AP_BYTES:
+        _refuse("FORM_UNSUPPORTED_FIELD", "A signature slot appearance exceeds the size limit.")
+    if Name("/Filter") in normal:
+        _bounded_radio_stream(normal)
+    try:
         instructions = list(pikepdf.parse_content_stream(normal))
     except (pikepdf.PdfError, ValueError):
         _refuse("FORM_UNSUPPORTED_FIELD", "A signature slot appearance cannot be parsed.")
-    if any(str(inst.operator) in _SIG_SLOT_TEXT_OPS for inst in instructions):
+    if any(str(inst.operator) in _SIG_SLOT_TEXT_OPS for inst in instructions) and \
+            not _is_native_unsigned_label(widget, normal, instructions):
         _refuse("FORM_UNSAFE_DOCUMENT", "An unsigned signature slot must not display text or external content.")
 
 
@@ -717,7 +823,8 @@ def _simple_ap_frame(instructions, bbox, *, blank: bool, unit: float = 1.0) -> t
 
 
 def _fits_text(text: str, face: str, size: float, tx: float, ty: float,
-               frame: tuple[float, float, float, float, float, float], *, unit: float = 1.0) -> None:
+               frame: tuple[float, float, float, float, float, float], *, unit: float = 1.0,
+               left_pad: float | None = None) -> None:
     left, bottom, right, top, _, height = frame
     try:
         ascent, descent = pdfmetrics.getAscentDescent(face, size)
@@ -725,10 +832,11 @@ def _fits_text(text: str, face: str, size: float, tx: float, ty: float,
     except (TypeError, ValueError):
         _refuse("FORM_UNSUPPORTED_FIELD", "The saved font metrics are not supported.")
     pad = min(1.0, 1.0 / unit)
+    lpad = pad if left_pad is None else left_pad
     max_s = height - 2.0 / unit
     if not all(math.isfinite(v) for v in (size, tx, ty, ascent, descent, advance)) or \
             not 4.0 / unit - 1e-4 <= size <= 72.0 / unit + 1e-4 or size > max_s + 1e-4 or \
-            tx < left + pad - 1e-4 or tx + advance > right - pad + 1e-4 or \
+            tx < left + lpad - 1e-4 or tx + advance > right - pad + 1e-4 or \
             ty + descent < bottom + pad - 1e-4 or ty + ascent > top - pad + 1e-4:
         _refuse("FORM_INVALID_VALUE", "The complete text cannot be shown inside the saved appearance.")
 
@@ -843,7 +951,12 @@ def _acrobat_text_ap(item, normal, instructions, resources, bbox, new_value, *, 
     check = new_value if new_value is not None else current
     if any(vector[ord(c)] != _fontdata.WinAnsiEncoding[ord(c)] for c in check):
         _refuse("FORM_UNSUPPORTED_FIELD", "The saved font does not map text to standard visible glyphs.")
-    _fits_text(check, face, size, tx, ty, (cx, cy, cx + cw, cy + ch, x1, y1), unit=unit)
+    # Acrobat starts a left-aligned dropdown run exactly at the left clip edge: no left padding is
+    # required there, but only for that exact origin on a choice field. Overhang, right overflow
+    # and vertical limits still use the common fit check.
+    at_clip_edge = item["kind"] == "choice" and abs(tx - cx) <= 1e-6
+    _fits_text(check, face, size, tx, ty, (cx, cy, cx + cw, cy + ch, x1, y1), unit=unit,
+               left_pad=0.0 if at_clip_edge else None)
     max_len = item["attributes"]["/MaxLen"]
     if max_len is not None and (type(max_len) is not int or len(check) > max_len or max_len < 0):
         _refuse("FORM_INVALID_VALUE", "The text exceeds this field's length limit.")
