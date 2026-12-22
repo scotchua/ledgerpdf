@@ -42,6 +42,7 @@ interface StoredRun {
     at: string
   }>
   financialFindingsByPair: Map<string, unknown[]>
+  flaggedYearChecksByPair: Map<string, unknown[]>
   comparedPairs: Set<string>
   incompletePairs: Set<string>
   rollforwardPreviews: Map<string, { priorBinderPath: string; preview: RevisionRollforwardPreview }>
@@ -55,6 +56,24 @@ function flattenFindings(run: StoredRun): unknown[] {
     out.push(...list)
   }
   return out
+}
+
+function flattenFlagged(run: StoredRun): unknown[] {
+  const out: unknown[] = []
+  for (const list of run.flaggedYearChecksByPair.values()) {
+    out.push(...list)
+  }
+  return out
+}
+
+function formatPairOneBased(pairKey: string): string {
+  const parts = pairKey.split(':')
+  if (parts.length === 2) {
+    const b = Number(parts[0])
+    const a = Number(parts[1])
+    if (Number.isInteger(b) && Number.isInteger(a)) return `p.${b + 1} -> p.${a + 1}`
+  }
+  return pairKey
 }
 
 const MAX_STORED_RUNS = 12
@@ -81,6 +100,11 @@ function sanitizeDiffForMcp(parsed: z.infer<typeof revisionDiffPairResultSchema>
     },
     financial: {
       ...parsed.financial,
+      flaggedYearCount: parsed.financial.flaggedYearCount ?? parsed.financial.flaggedYearChecks.length,
+      flaggedYearChecks: parsed.financial.flaggedYearChecks.map((f) => ({
+        ...f,
+        label: f.label ? escapeRevisionText(f.label, 256).text : undefined
+      })),
       findings: parsed.financial.findings.map((f) => ({
         ...f,
         label: f.label ? escapeRevisionText(f.label, 256).text : undefined
@@ -148,6 +172,7 @@ export function registerRevisionRollforwardMcpTools(server: McpServer, deps: Dep
           alignment: parsed.alignment,
           proposals: [],
           financialFindingsByPair: new Map(),
+          flaggedYearChecksByPair: new Map(),
           comparedPairs: new Set(),
           incompletePairs: new Set(),
           rollforwardPreviews: new Map(),
@@ -225,7 +250,9 @@ export function registerRevisionRollforwardMcpTools(server: McpServer, deps: Dep
         summary: run.alignment.summary,
         proposalCount: run.proposals.length,
         financialFindingsRecorded: flattenFindings(run).length,
-        incompletePairs: [...run.incompletePairs],
+        flaggedYearChecksRecorded: flattenFlagged(run).length,
+        incompletePairs: [...run.incompletePairs].map(formatPairOneBased),
+        incompletePairsZeroBased: [...run.incompletePairs],
         createdAt: run.createdAt
       })
     }
@@ -266,8 +293,9 @@ export function registerRevisionRollforwardMcpTools(server: McpServer, deps: Dep
           throw new Error('stale')
         }
         const pairKey = `${beforePageNumber - 1}:${afterPageNumber - 1}`
-        // RF-13 & RF-17: replace per-pair findings and track compared 0-based pairs!
+        // RF-13 & RF-17: replace per-pair findings and flagged year checks, track compared 0-based pairs!
         run.financialFindingsByPair.set(pairKey, parsed.financial.findings)
+        run.flaggedYearChecksByPair.set(pairKey, parsed.financial.flaggedYearChecks)
         run.comparedPairs.add(pairKey)
         if (parsed.diff.textTruncated || parsed.financial.incomplete) {
           run.incompletePairs.add(pairKey)
@@ -321,6 +349,7 @@ export function registerRevisionRollforwardMcpTools(server: McpServer, deps: Dep
             const [kb, ka] = key.split(':').map(Number)
             if ((b0 !== undefined && kb === b0) || (a0 !== undefined && ka === a0)) {
               run.financialFindingsByPair.delete(key)
+              run.flaggedYearChecksByPair.delete(key)
               run.comparedPairs.delete(key)
               run.incompletePairs.delete(key)
             }
@@ -471,6 +500,7 @@ export function registerRevisionRollforwardMcpTools(server: McpServer, deps: Dep
           cmd: 'revision_report_preview',
           alignment: run.alignment,
           financialFindings: flattenFindings(run),
+          flaggedYearChecks: flattenFlagged(run),
           rollforwardPreview: heldPreview,
           decisions: run.proposals,
           incompletePairs: [...run.incompletePairs],
@@ -514,6 +544,7 @@ export function registerRevisionRollforwardMcpTools(server: McpServer, deps: Dep
           outputDir: safeDir,
           stem,
           financialFindings: flattenFindings(run),
+          flaggedYearChecks: flattenFlagged(run),
           rollforwardPreview: heldPreview,
           decisions: run.proposals,
           incompletePairs: [...run.incompletePairs],

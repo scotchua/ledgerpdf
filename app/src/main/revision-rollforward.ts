@@ -323,6 +323,7 @@ export function registerRevisionRollforwardIpc({
   ipcMain.handle('revision:reportPreview', async (event, request: {
     alignment: Record<string, unknown>
     financialFindings?: unknown[]
+    flaggedYearChecks?: unknown[]
     rollforwardPreviewId?: string
     decisions?: unknown[]
     incompletePairs?: string[]
@@ -339,6 +340,7 @@ export function registerRevisionRollforwardIpc({
       cmd: 'revision_report_preview',
       alignment: request.alignment,
       financialFindings: request.financialFindings,
+      flaggedYearChecks: request.flaggedYearChecks,
       rollforwardPreview: heldPreview,
       decisions: request.decisions,
       incompletePairs: request.incompletePairs,
@@ -351,6 +353,7 @@ export function registerRevisionRollforwardIpc({
     alignment: Record<string, unknown>
     stem?: string
     financialFindings?: unknown[]
+    flaggedYearChecks?: unknown[]
     rollforwardPreviewId?: string
     decisions?: unknown[]
     incompletePairs?: string[]
@@ -383,6 +386,7 @@ export function registerRevisionRollforwardIpc({
       outputDir,
       stem: request.stem || 'revision-report',
       financialFindings: request.financialFindings,
+      flaggedYearChecks: request.flaggedYearChecks,
       rollforwardPreview: heldPreview,
       decisions: request.decisions,
       incompletePairs: request.incompletePairs,

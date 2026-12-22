@@ -100,6 +100,7 @@ const api = {
   revisionReportPreview: (request: {
     alignment: Record<string, unknown>
     financialFindings?: unknown[]
+    flaggedYearChecks?: unknown[]
     rollforwardPreviewId?: string
     decisions?: unknown[]
     incompletePairs?: string[]
@@ -109,6 +110,7 @@ const api = {
     alignment: Record<string, unknown>
     stem?: string
     financialFindings?: unknown[]
+    flaggedYearChecks?: unknown[]
     rollforwardPreviewId?: string
     decisions?: unknown[]
     incompletePairs?: string[]

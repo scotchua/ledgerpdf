@@ -49,7 +49,8 @@ b_sha = None
 cb = canvas.Canvas(before, pagesize=letter, invariant=1)
 cb.drawString(54, 720, "Balance Sheet FY2024")
 cb.drawString(54, 700, "Cash Reserve   $10,000.00   $9,500.00")
-cb.drawString(54, 680, "Open Variance  $250.00      $0.00")
+cb.drawString(54, 680, "Supplies       2000")
+cb.drawString(54, 660, "Open Variance  $250.00      $0.00")
 cb.showPage()
 cb.drawString(54, 720, "Schedule B - Debt Rollforward")
 cb.drawString(54, 700, "Term Loan A    $50,000.00   $55,000.00")
@@ -62,7 +63,8 @@ ca.drawString(54, 700, "Prepared for Review")
 ca.showPage()
 ca.drawString(54, 720, "Balance Sheet FY2024")
 ca.drawString(54, 700, "Cash Reserve   $10,000.01   $9,500.00")
-ca.drawString(54, 680, "Open Variance  $250.00      $0.00")
+ca.drawString(54, 680, "Supplies       2050")
+ca.drawString(54, 660, "Open Variance  $250.00      $0.00")
 ca.showPage()
 ca.drawString(54, 720, "Schedule B - Debt Rollforward")
 ca.drawString(54, 700, "Term Loan A    $50,000.00   $55,000.00")
@@ -200,6 +202,10 @@ def main() -> int:
             page.wait_for_selector(".compare-revision-evidence", timeout=20000)
             first_row.click()
             page.wait_for_selector(".compare-revision-evidence", timeout=20000)
+            # RF-9: screen must display separate flagged-to-check section for bare 2000 -> 2050!
+            ev_text = page.locator(".compare-revision-evidence").inner_text()
+            assert "may be a year, check" in ev_text, f"RF-9: expected flagged-year section on screen: {ev_text[:400]}"
+            assert "Flagged to check" in ev_text, f"RF-9: expected flagged count heading on screen: {ev_text[:400]}"
             page.screenshot(path=str(args.screenshots_dir / "02-revision-evidence.png"))
 
             # Save session
@@ -228,6 +234,11 @@ def main() -> int:
             # Reports preview + export (RF-13: financialFindings should NOT be doubled!)
             page.get_by_role("tab", name="Reports").click()
             page.wait_for_selector('button:has-text("Export PDF, Excel")', timeout=15000)
+            page.wait_for_selector(".compare-revision-card", timeout=15000)
+            # RF-20: Reports preview must display 1-based page pairs like "p.2 -> p.3", never raw "1:2"!
+            rep_tab_text = page.locator(".compare-revision-section").inner_text()
+            assert "p.2 -> p.3" in rep_tab_text, f"RF-20: expected 1-based pair in Reports preview: {rep_tab_text[:400]}"
+            assert "1:2" not in rep_tab_text, f"RF-20: raw zero-based pair leaked in Reports preview: {rep_tab_text[:400]}"
             page.get_by_role("button", name="Export PDF, Excel & JSON…").click()
             page.wait_for_selector("text=COUNTS VERIFIED", timeout=20000)
             page.screenshot(path=str(args.screenshots_dir / "04-revision-reports.png"))
@@ -235,6 +246,9 @@ def main() -> int:
             rep_json = json.loads((fx["report_dir"] / "revision-report.json").read_text(encoding="utf-8"))
             rep_json_raw = (fx["report_dir"] / "revision-report.json").read_text(encoding="utf-8")
             assert rep_json["counts"]["financialFindings"] <= 10, f"Unexpected doubled findings: {rep_json['counts']}"
+            assert rep_json["counts"]["flaggedYearChecks"] == 1, f"RF-9: expected 1 flagged year check in JSON: {rep_json['counts']}"
+            assert rep_json["flaggedYearChecks"][0]["message"] == "may be a year, check"
+            assert "p.2 -> p.3" in rep_json["uncomparedPairs"], f"RF-20: expected 1-based uncomparedPairs: {rep_json['uncomparedPairs']}"
             assert "Prior waiver" not in rep_json_raw, "RF-18: waiver reason leaked into desktop JSON report"
             assert '"payload"' not in rep_json_raw, "RF-18: raw payload leaked into desktop JSON report"
             assert rep_json["uncomparedPairCount"] >= 1, "RF-17: uncompared matched pair must be reported"
@@ -265,6 +279,8 @@ def main() -> int:
             "rollforwardReopenedInElectron": True,
             "reportsExported": True,
             "financialFindingsCount": rep_json["counts"]["financialFindings"],
+            "flaggedYearChecksCount": rep_json["counts"]["flaggedYearChecks"],
+            "uncomparedPairs": rep_json["uncomparedPairs"],
             "originalsUntouched": _sha(fx["before"]) == orig_b and _sha(fx["after"]) == orig_a,
         }
         args.result_out.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")

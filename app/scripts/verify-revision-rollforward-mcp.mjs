@@ -63,13 +63,13 @@ def make_doc(path, pages):
     c.save()
 
 make_doc(before_p, [
-    ['Balance Sheet FY2024', 'Cash and Equivalents     2024     2023', 'Cash Reserve             $10,000.00   $9,500.00', 'Open Variance            $250.00      $0.00'],
+    ['Balance Sheet FY2024', 'December 31, 2025', 'Cash and Equivalents     2024     2023', 'Cash Reserve             $10,000.00   $9,500.00', 'Supplies                 2000', 'Open Variance            $250.00      $0.00'],
     ['Notes to Financial Statements', 'Significant Accounting Policies', 'Revenue recognition follows ASC 606'],
     ['Schedule B - Debt Rollforward', 'Term Loan A              $50,000.00   $55,000.00', 'Interest Expense         $2,100.00    $2,400.00'],
 ])
 make_doc(after_p, [
     ['Cover Sheet - Revised Audit Packet 2025', 'Prepared for External Review Only'],
-    ['Balance Sheet FY2024', 'Cash and Equivalents     2024     2023', 'Cash Reserve             $10,000.01   $9,500.00', 'Open Variance            $250.00      $0.00'],
+    ['Balance Sheet FY2024', 'December 31, 2026', 'Cash and Equivalents     2024     2023', 'Cash Reserve             $10,000.01   $9,500.00', 'Supplies                 2050', 'Open Variance            $250.00      $0.00'],
     ['Notes to Financial Statements', 'Significant Accounting Policies', 'Revenue recognition follows ASC 606'],
     ['Schedule B - Debt Rollforward', 'Term Loan A              $50,000.00   $55,000.00', 'Interest Expense         $2,100.00    $2,400.00'],
 ])
@@ -95,7 +95,7 @@ def export_real_binder(src_p, out_p, reorder=False):
         'seq': 20,
         'bookmarks': [{'id': 'bm_1', 'page': 'pg_0', 'title': 'Balance Sheet', 'depth': 0}],
         'marks': [
-            {'id': 'mk_1', 'kind': 'tick', 'page': 'pg_0', 'nx': 0.5, 'ny': 0.25, 'size': 24, 'note': 'Agreed to bank stmt', 'created': now},
+            {'id': 'mk_1', 'kind': 'tick', 'page': 'pg_0', 'nx': 0.5, 'ny': 0.25, 'size': 24, 'note': 'Agreed to bank stmt', 'refTarget': 'pg_2', 'created': now},
             {'id': 'mk_2', 'kind': 'note', 'page': 'pg_1', 'nx': 0.3, 'ny': 0.4, 'size': 24, 'note': 'Unchanged note', 'created': now},
         ],
         'links': [
@@ -108,7 +108,7 @@ def export_real_binder(src_p, out_p, reorder=False):
             {'id': 'sh_1', 'page': 'pg_1', 'kind': 'rect', 'nx': 0.1, 'ny': 0.1, 'nx2': 0.2, 'ny2': 0.2, 'color': 'blue', 'width': 1.5, 'created': now},
         ],
         'footingExceptions': [
-            {'id': 'fx_250', 'page': 'pg_0', 'actor': 'human', 'detail': 'Unresolved $250 variance', 'created': now, 'followUps': []},
+            {'id': 'fx_250', 'page': 'pg_0', 'actor': 'human', 'detail': 'Unresolved $250 variance', 'tapeId': 'tp_1', 'markId': 'mk_1', 'created': now, 'followUps': []},
             {
                 'id': 'fx_waived', 'page': 'pg_0', 'actor': 'human', 'detail': 'Prior waived $50 variance', 'created': now, 'followUps': [],
                 'disposition': {'decision': 'waived', 'reason': 'Prior immaterial waiver', 'by': 'SE', 'at': now, 'actor': 'human'},
@@ -230,8 +230,21 @@ try {
   }))
   assert.equal(ev1.ok, true, JSON.stringify(ev1))
   assert.equal(ev1.result.financial.oneCentChangeCount >= 1, true)
+  // RF-9: bare 2000 -> 2050 is flagged to check, NOT a confirmed finding; December 31 date has NO finding!
+  assert.equal(ev1.result.financial.flaggedYearCount >= 1, true, 'RF-9: expected flaggedYearCount >= 1')
+  assert.equal(
+    ev1.result.financial.flaggedYearChecks.some((f) => f.label === 'Supplies' && f.message === 'may be a year, check'),
+    true,
+    'RF-9: expected Supplies bare 2000->2050 flagged'
+  )
+  assert.equal(
+    ev1.result.financial.findings.some((f) => f.label === 'Supplies' || f.label === 'December'),
+    false,
+    'RF-9: Supplies bare year & December date must NOT appear in confirmed findings'
+  )
   assert.equal(ev1.result.diff.beforeImage, undefined)
   const st1 = parseTool(await client.callTool({ name: 'revision_compare_status', arguments: { runId } }))
+  assert.equal(st1.result.flaggedYearChecksRecorded >= 1, true, 'RF-9: status must report flaggedYearChecksRecorded')
   const ev2 = parseTool(await client.callTool({
     name: 'revision_compare_evidence',
     arguments: { runId, beforePageNumber: 1, afterPageNumber: 2 }
@@ -239,6 +252,7 @@ try {
   assert.equal(ev2.ok, true)
   const st2 = parseTool(await client.callTool({ name: 'revision_compare_status', arguments: { runId } }))
   assert.equal(st2.result.financialFindingsRecorded, st1.result.financialFindingsRecorded, 'RF-13: duplicate findings detected')
+  assert.equal(st2.result.flaggedYearChecksRecorded, st1.result.flaggedYearChecksRecorded, 'RF-13: duplicate flagged checks detected')
 
   // RF-6: different prior binder & reordered prior binder MUST be refused!
   const rfWrong = parseTool(await client.callTool({
@@ -268,6 +282,9 @@ try {
   assert.equal(byId['mark:mk_2'].classification, 'transferable', 'Unchanged page mark transferable')
   assert.equal(byId['tape:tp_1'].classification, 'transferable', 'Unchanged page tape transferable')
   assert.equal(byId['shape:sh_1'].classification, 'transferable', 'Unchanged page shape transferable')
+  // RF-16: open exception referencing tapeId tp_1 & markId mk_1 MUST disclose both in droppedNotices!
+  const allDrops = (preview.droppedNotices ?? []).join('\n')
+  assert.equal(allDrops.includes('tp_1') && allDrops.includes('mk_1'), true, `RF-16: expected tp_1 and mk_1 in droppedNotices: ${allDrops}`)
 
   const eligibleIds = preview.items.filter((i) => i.classification === 'transferable' || i.classification === 'uncertain').map((i) => i.itemId)
 
@@ -350,6 +367,9 @@ try {
     encoding: 'utf8'
   })
   assert.equal(outCheck.status, 0, outCheck.stderr)
+  // RF-16: refTarget pointing at itemless matched page pg_2 (shifted to afterPage 3) MUST remap to rf_p_3!
+  const mkRef = outSess.marks.find((m) => m.note === 'Agreed to bank stmt')
+  assert.equal(mkRef?.refTarget, 'rf_p_3', `RF-16: expected refTarget rf_p_3, got ${mkRef?.refTarget}`)
 
   // Report preview & export — RF-19: uses server-held rollforwardPreviewId only!
   const badRepPrev = parseTool(await client.callTool({
@@ -365,6 +385,13 @@ try {
   assert.equal(repPrev.ok, true, JSON.stringify(repPrev))
   assert.equal(repPrev.result.preview.embedsEditableSession, false)
   assert.equal(repPrev.result.preview.uncomparedPairCount, 2, 'RF-17: 2 of 3 matched pairs were not compared')
+  // RF-20: uncomparedPairs MUST be 1-based human strings like 'p.2 -> p.3'!
+  assert.equal(
+    repPrev.result.preview.uncomparedPairs.every((s) => /^p\.\d+ -> p\.\d+$/.test(s)),
+    true,
+    `RF-20: expected 1-based pairs, got ${JSON.stringify(repPrev.result.preview.uncomparedPairs)}`
+  )
+  assert.equal(repPrev.result.preview.counts.flaggedYearChecks >= 1, true, 'RF-9: report preview must count flaggedYearChecks')
 
   const badRepExp = parseTool(await client.callTool({
     name: 'revision_report_export',
@@ -381,6 +408,14 @@ try {
 
   // RF-18: prior waiver reason & private mark note must NOT appear in exported JSON report!
   const repJsonText = readFileSync(path.join(reportDir, 'mcp-check-report.json'), 'utf8')
+  const repJsonObj = JSON.parse(repJsonText)
+  assert.equal(repJsonObj.counts.flaggedYearChecks >= 1, true, 'RF-9: JSON report must include flaggedYearChecks count')
+  assert.equal(repJsonObj.flaggedYearChecks.length, repJsonObj.counts.flaggedYearChecks, 'RF-9: JSON flaggedYearChecks count mismatch')
+  assert.equal(
+    repJsonObj.uncomparedPairs.every((s) => /^p\.\d+ -> p\.\d+$/.test(s)),
+    true,
+    'RF-20: JSON report uncomparedPairs must be 1-based'
+  )
   assert.equal(repJsonText.includes('Prior immaterial waiver'), false, 'RF-18: waiver reason leaked into JSON report')
   assert.equal(repJsonText.includes('Agreed to bank stmt'), false, 'RF-18: private note leaked into JSON report')
   assert.equal(repJsonText.includes('"payload"'), false, 'RF-18: raw payload leaked into JSON report')
@@ -398,6 +433,7 @@ try {
   assert.equal(staleRep.ok, false, 'RF-19: outdated previewId must be refused after mapping proposal')
   const stAfterProp = parseTool(await client.callTool({ name: 'revision_compare_status', arguments: { runId } }))
   assert.equal(stAfterProp.result.financialFindingsRecorded, 0, 'RF-17: old pair findings must be pruned on mapping change')
+  assert.equal(stAfterProp.result.flaggedYearChecksRecorded, 0, 'RF-17/RF-9: old pair flagged checks must be pruned on mapping change')
 
   // Cancel run -> subsequent page fails
   const cancelled = parseTool(await client.callTool({ name: 'revision_compare_cancel', arguments: { runId } }))

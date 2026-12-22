@@ -101,6 +101,18 @@ export const revisionFinancialFindingSchema = z.object({
   pageContext: z.record(z.string(), z.unknown()).nullable().optional()
 }).passthrough()
 
+export const revisionFlaggedYearCheckSchema = z.object({
+  kind: z.string(),
+  severity: z.string().optional(),
+  message: z.string(),
+  label: z.string().optional(),
+  occurrence: z.number().int().min(0).optional(),
+  columnIndex: z.number().int().min(0).optional(),
+  beforeValue: z.record(z.string(), z.unknown()).nullable().optional(),
+  afterValue: z.record(z.string(), z.unknown()).nullable().optional(),
+  pageContext: z.record(z.string(), z.unknown()).nullable().optional()
+}).passthrough()
+
 export const revisionFinancialSummarySchema = z.object({
   beforePeriods: z.array(z.string()),
   afterPeriods: z.array(z.string()),
@@ -113,6 +125,8 @@ export const revisionFinancialSummarySchema = z.object({
   changedCount: z.number().int().min(0),
   oneCentChangeCount: z.number().int().min(0),
   invalidatedWaiverCount: z.number().int().min(0),
+  flaggedYearCount: z.number().int().min(0).default(0),
+  flaggedYearChecks: z.array(revisionFlaggedYearCheckSchema).default([]),
   findings: z.array(revisionFinancialFindingSchema)
 })
 
@@ -185,6 +199,7 @@ export const revisionRollforwardPreviewSchema = z.object({
   previewId: compareShaSchema,
   beforeSha256: compareShaSchema,
   afterSha256: compareShaSchema,
+  pageIndexMap: z.record(z.string(), z.number().int().min(0)).optional(),
   changedBeforePages: z.array(z.number().int().min(0)).optional(),
   droppedNotices: z.array(z.string()).optional(),
   counts: z.record(z.string(), z.number().int().min(0)),
@@ -213,7 +228,9 @@ export const revisionReportPreviewSchema = z.object({
   afterSha256: compareShaSchema,
   counts: z.record(z.string(), z.number().int().min(0)),
   incompletePairs: z.array(z.string()).optional(),
+  incompletePairsZeroBased: z.array(z.string()).optional(),
   uncomparedPairs: z.array(z.string()).optional(),
+  uncomparedPairsZeroBased: z.array(z.string()).optional(),
   uncomparedPairCount: z.number().int().min(0).optional(),
   sections: z.array(z.string()),
   embedsEditableSession: z.boolean(),

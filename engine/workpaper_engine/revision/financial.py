@@ -30,12 +30,44 @@ _AMOUNT_TOKEN_RE = re.compile(
     re.VERBOSE | re.I,
 )
 _BARE_YEAR_RE = re.compile(r"^(?:19|20)\d{2}$")
-_YEAR_HEADING_WORD_RE = re.compile(
-    r"\b(?:fy|year|years|ended|ending|fiscal|period|periods|balance\s+sheet|income\s+statement|"
-    r"cash\s+flows?|schedule|as\s+of|through|audit|report|packet|cover|december|january|"
-    r"february|march|april|may|june|july|august|september|october|november)\b",
-    re.I,
+# Step 1: Recognize full calendar dates (with optional trailing linked years such as
+# "December 31, 2025 and 2024") and drop the entire date including the day.
+_MONTH_NAMES = (
+    r"(?:January|February|March|April|May|June|July|August|September|October|November|December|"
+    r"Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\.?"
 )
+_FULL_DATE_RE = re.compile(
+    rf"""
+    \b{_MONTH_NAMES}\s+(?:0?[1-9]|[12]\d|3[01])(?:st|nd|rd|th)?,?\s+(?:19|20)\d{{2}}
+        (?:\s*(?:,|and|&|/|-|to)\s*(?:FY\s*)?(?:19|20)\d{{2}})*\b
+    | \b(?:0?[1-9]|[12]\d|3[01])(?:st|nd|rd|th)?\s+{_MONTH_NAMES},?\s+(?:19|20)\d{{2}}
+        (?:\s*(?:,|and|&|/|-|to)\s*(?:FY\s*)?(?:19|20)\d{{2}})*\b
+    | \b(?:0?[1-9]|1[0-2])[/-](?:0?[1-9]|[12]\d|3[01])[/-](?:19|20)\d{{2}}\b
+    | \b(?:19|20)\d{{2}}-(?:0?[1-9]|1[0-2])-(?:0?[1-9]|[12]\d|3[01])\b
+    """,
+    re.VERBOSE | re.I,
+)
+# Step 2: Detect rows composed solely of years/periods (no non-period label or amount).
+_PERIOD_ONLY_TOKEN_RE = re.compile(
+    r"""
+    \b(?:FY\s*)?(?:19|20)\d{2}\b
+    | \bQ[1-4](?:\s*(?:19|20)\d{2})?\b
+    | \b(?:tax|fiscal|calendar)\s+years?\b
+    | \byears?\b
+    | \bperiods?\b
+    | \b(?:and|to|through|for|the|of|as|ended|ending)\b
+    | [,&/:\-.\s]+
+    """,
+    re.VERBOSE | re.I,
+)
+
+
+def _is_period_only_row(cleaned_line: str) -> bool:
+    """Return True if the line (after stripping full dates) contains only years/periods."""
+    if not cleaned_line.strip():
+        return True
+    residual = _PERIOD_ONLY_TOKEN_RE.sub("", cleaned_line)
+    return residual == ""
 
 
 @dataclass
@@ -49,6 +81,7 @@ class ParsedAmount:
     dcMarker: str | None  # "CR" | "DR" | None
     precision: int
     needsReview: bool
+    possibleYear: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -100,6 +133,9 @@ def parse_exact_amount(raw: str) -> ParsedAmount:
     cents: int | None = None
     if prec <= 2:
         cents = int((dec * 100).to_integral_exact())
+    # Step 3 & 4: A bare 4-digit integer from 1900 to 2099 with NO currency sign,
+    # comma, decimal point, parentheses, explicit sign, or CR/DR marker may be a year.
+    possible_year = bool(_BARE_YEAR_RE.fullmatch(text))
     kind = "zero" if dec == 0 else "numeric"
     return ParsedAmount(
         rawText=raw,
@@ -110,7 +146,8 @@ def parse_exact_amount(raw: str) -> ParsedAmount:
         sign=sign_val,
         dcMarker=dc,
         precision=prec,
-        needsReview=False,
+        needsReview=possible_year,
+        possibleYear=possible_year,
     )
 
 
@@ -118,8 +155,12 @@ def _extract_schedule_row(line: str, row_index: int) -> dict[str, Any] | None:
     stripped = line.strip()
     if not stripped:
         return None
-    matches = list(_AMOUNT_TOKEN_RE.finditer(stripped))
-    # Keep real numeric/dash matches that are separated by whitespace or start after a label
+    # Step 1: Drop full calendar dates (including day and trailing linked years).
+    cleaned = re.sub(r"\s+", " ", _FULL_DATE_RE.sub(" ", stripped)).strip()
+    # Step 2: Skip rows made solely of years or periods (e.g. "2025 2024", "Tax year 2025").
+    if _is_period_only_row(cleaned):
+        return None
+    matches = list(_AMOUNT_TOKEN_RE.finditer(cleaned))
     tokens: list[tuple[int, int, str]] = []
     for m in matches:
         tok = m.group(0).strip()
@@ -135,7 +176,7 @@ def _extract_schedule_row(line: str, row_index: int) -> dict[str, Any] | None:
     filtered_tokens: list[tuple[int, int, str]] = []
     for i, (s, e, tok) in enumerate(tokens):
         if _BARE_YEAR_RE.fullmatch(tok) and i + 1 < len(tokens):
-            between = stripped[e:tokens[i + 1][0]]
+            between = cleaned[e:tokens[i + 1][0]]
             if re.search(r"[A-Za-z]", between):
                 continue
         filtered_tokens.append((s, e, tok))
@@ -143,15 +184,7 @@ def _extract_schedule_row(line: str, row_index: int) -> dict[str, Any] | None:
     if not tokens:
         return None
 
-    # Heading-aware bare-year filter:
-    # - Keep single bare integers 1900..2099 on normal line items ("Supplies 2000" -> 2050).
-    # - Skip year-heading rows where ALL numeric tokens are bare 4-digit years AND either:
-    #   (a) >= 2 bare years (e.g. "2025 2024", "Balance Sheet 2024 2023"), OR
-    #   (b) label is empty or matches fiscal/date/title heading words.
-    all_bare_years = all(_BARE_YEAR_RE.fullmatch(tok) for _, _, tok in tokens)
-    label = re.sub(r"\s+", " ", stripped[:tokens[0][0]]).strip(" .:-")
-    if all_bare_years and (len(tokens) >= 2 or not label or _YEAR_HEADING_WORD_RE.search(label)):
-        return None
+    label = re.sub(r"\s+", " ", cleaned[:tokens[0][0]]).strip(" .:-")
     if not label:
         return None
     parsed = [parse_exact_amount(tok) for _, _, tok in tokens]
@@ -209,6 +242,7 @@ def compare_financial_schedules(
     waiver_by_label = {str(w.get("label", "")).lower(): w for w in (prior_waivers or [])}
 
     findings: list[dict[str, Any]] = []
+    flagged_checks: list[dict[str, Any]] = []
     if swapped_years:
         findings.append({
             "kind": "swapped_period_columns",
@@ -231,6 +265,19 @@ def compare_financial_schedules(
             br = blist[occ] if occ < len(blist) else None
             ar = alist[occ] if occ < len(alist) else None
             if br is None and ar is not None:
+                if ar["values"] and all(v.get("possibleYear") for v in ar["values"]):
+                    flagged_checks.append({
+                        "kind": "possible_year_check",
+                        "severity": "check",
+                        "message": "may be a year, check",
+                        "label": ar["label"],
+                        "occurrence": occ,
+                        "columnIndex": 0,
+                        "beforeValue": None,
+                        "afterValue": ar["values"][0],
+                        "pageContext": page_context,
+                    })
+                    continue
                 findings.append({
                     "kind": "row_added",
                     "severity": "info",
@@ -243,6 +290,19 @@ def compare_financial_schedules(
                 changed_count += 1
                 continue
             if ar is None and br is not None:
+                if br["values"] and all(v.get("possibleYear") for v in br["values"]):
+                    flagged_checks.append({
+                        "kind": "possible_year_check",
+                        "severity": "check",
+                        "message": "may be a year, check",
+                        "label": br["label"],
+                        "occurrence": occ,
+                        "columnIndex": 0,
+                        "beforeValue": br["values"][0],
+                        "afterValue": None,
+                        "pageContext": page_context,
+                    })
+                    continue
                 findings.append({
                     "kind": "row_removed",
                     "severity": "attention",
@@ -260,6 +320,20 @@ def compare_financial_schedules(
                 bv = br["values"][col] if col < len(br["values"]) else parse_exact_amount("").to_dict()
                 av = ar["values"][col] if col < len(ar["values"]) else parse_exact_amount("").to_dict()
                 if _values_equal(bv, av):
+                    continue
+                # Step 4: Bare 1900..2099 number changes are flagged to check, never confirmed or dropped.
+                if bv.get("possibleYear") or av.get("possibleYear"):
+                    flagged_checks.append({
+                        "kind": "possible_year_check",
+                        "severity": "check",
+                        "message": "may be a year, check",
+                        "label": br["label"],
+                        "occurrence": occ,
+                        "columnIndex": col,
+                        "beforeValue": bv,
+                        "afterValue": av,
+                        "pageContext": page_context,
+                    })
                     continue
                 delta_cents: int | None = None
                 if bv["cents"] is not None and av["cents"] is not None:
@@ -319,5 +393,7 @@ def compare_financial_schedules(
         "changedCount": changed_count,
         "oneCentChangeCount": one_cent_count,
         "invalidatedWaiverCount": invalidated_waivers,
+        "flaggedYearCount": len(flagged_checks),
+        "flaggedYearChecks": flagged_checks,
         "findings": findings,
     }

@@ -305,6 +305,7 @@ def handle(command: dict) -> dict:
         res = preview_report_summary(
             command["alignment"],
             financial_findings=command.get("financialFindings"),
+            flagged_year_checks=command.get("flaggedYearChecks"),
             rollforward_preview=command.get("rollforwardPreview"),
             decisions=command.get("decisions"),
             incomplete_pairs=command.get("incompletePairs"),
@@ -318,6 +319,7 @@ def handle(command: dict) -> dict:
             output_dir=command["outputDir"],
             stem=str(command.get("stem", "revision-report")),
             financial_findings=command.get("financialFindings"),
+            flagged_year_checks=command.get("flaggedYearChecks"),
             rollforward_preview=command.get("rollforwardPreview"),
             decisions=command.get("decisions"),
             incomplete_pairs=command.get("incompletePairs"),

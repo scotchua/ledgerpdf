@@ -96,12 +96,17 @@ export function CompareRevisionWorkspace({
   const [reportPreview, setReportPreview] = useState<RevisionReportPreview | null>(null)
   const [reportExportResult, setReportExportResult] = useState<RevisionReportExportResult | null>(null)
   const [financialFindingsByPair, setFinancialFindingsByPair] = useState<Record<string, unknown[]>>({})
+  const [flaggedYearChecksByPair, setFlaggedYearChecksByPair] = useState<Record<string, unknown[]>>({})
   const [comparedPairs, setComparedPairs] = useState<string[]>([])
   const [incompletePairs, setIncompletePairs] = useState<string[]>([])
 
   const financialFindings = useMemo(
     () => Object.values(financialFindingsByPair).flat(),
     [financialFindingsByPair]
+  )
+  const flaggedYearChecks = useMemo(
+    () => Object.values(flaggedYearChecksByPair).flat(),
+    [flaggedYearChecksByPair]
   )
 
   // RF-13: clear stale rollforward & report previews whenever alignment, decisions, or session changes.
@@ -134,9 +139,12 @@ export function CompareRevisionWorkspace({
         renderVisual: true
       })
       if (run !== genRef.current) return
-      // RF-17: prune findings, comparedPairs, and incompletePairs for pairs no longer matched!
+      // RF-17: prune findings, flagged year checks, comparedPairs, and incompletePairs for pairs no longer matched!
       const validPairs = new Set(res.alignment.mappings.map((m) => `${m.beforePage}:${m.afterPage}`))
       setFinancialFindingsByPair((prev) =>
+        Object.fromEntries(Object.entries(prev).filter(([k]) => validPairs.has(k)))
+      )
+      setFlaggedYearChecksByPair((prev) =>
         Object.fromEntries(Object.entries(prev).filter(([k]) => validPairs.has(k)))
       )
       setComparedPairs((prev) => prev.filter((k) => validPairs.has(k)))
@@ -311,8 +319,9 @@ export function CompareRevisionWorkspace({
       })
       setDiffResult(res)
       const pairKey = `${row.beforePage}:${row.afterPage}`
-      // RF-13: replace per-pair findings so viewing a page pair twice never duplicates them.
+      // RF-13: replace per-pair findings and flagged year checks so viewing a page pair twice never duplicates them.
       setFinancialFindingsByPair((prev) => ({ ...prev, [pairKey]: res.financial.findings }))
+      setFlaggedYearChecksByPair((prev) => ({ ...prev, [pairKey]: res.financial.flaggedYearChecks ?? [] }))
       setComparedPairs((prev) => (prev.includes(pairKey) ? prev : [...prev, pairKey]))
       if (res.diff.textTruncated || res.financial.incomplete) {
         setIncompletePairs((prev) => (prev.includes(pairKey) ? prev : [...prev, pairKey]))
@@ -394,6 +403,7 @@ export function CompareRevisionWorkspace({
       }
       clearDerivedState()
       setFinancialFindingsByPair({})
+      setFlaggedYearChecksByPair({})
       setComparedPairs([])
       setIncompletePairs([])
       if (sess.alignment) setAlignment(sess.alignment as RevisionAlignment)
@@ -450,6 +460,7 @@ export function CompareRevisionWorkspace({
       const prev = await window.wpt.revisionReportPreview({
         alignment: alignment as unknown as Record<string, unknown>,
         financialFindings,
+        flaggedYearChecks,
         rollforwardPreviewId: rollPreview?.previewId,
         decisions,
         incompletePairs,
@@ -470,6 +481,7 @@ export function CompareRevisionWorkspace({
         alignment: alignment as unknown as Record<string, unknown>,
         stem: 'revision-report',
         financialFindings,
+        flaggedYearChecks,
         rollforwardPreviewId: rollPreview?.previewId,
         decisions,
         incompletePairs,
@@ -665,6 +677,28 @@ export function CompareRevisionWorkspace({
                           )}
                         </div>
                       )}
+                      {(diffResult.financial.flaggedYearChecks?.length ?? 0) > 0 && (
+                        <div className="compare-revision-flagged" role="region" aria-label="Possible year checks">
+                          <h4 className="compare-error">
+                            Flagged to check — may be a year ({diffResult.financial.flaggedYearCount ?? diffResult.financial.flaggedYearChecks.length})
+                          </h4>
+                          <table className="compare-revision-table" aria-label="Possible year or ambiguous bare number changes">
+                            <thead>
+                              <tr><th>Row</th><th>Before</th><th>After</th><th>Note</th></tr>
+                            </thead>
+                            <tbody>
+                              {diffResult.financial.flaggedYearChecks.map((fy, i) => (
+                                <tr key={i}>
+                                  <td><bdi dir="auto">{escapeCompareBidi(String(fy.label ?? ''))}</bdi></td>
+                                  <td>{escapeCompareBidi(String((fy.beforeValue as Record<string, unknown> | null)?.rawText ?? '—'))}</td>
+                                  <td>{escapeCompareBidi(String((fy.afterValue as Record<string, unknown> | null)?.rawText ?? '—'))}</td>
+                                  <td>{escapeCompareBidi(String(fy.message ?? 'may be a year, check'))}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
                       {diffResult.financial.findings.length > 0 && (
                         <table className="compare-revision-table" aria-label="Financial schedule discrepancies">
                           <thead>
@@ -763,6 +797,11 @@ export function CompareRevisionWorkspace({
               <ul>
                 {Object.entries(reportPreview.counts).map(([k, v]) => <li key={k}><strong>{k}:</strong> {v}</li>)}
               </ul>
+              {(reportPreview.incompletePairs?.length ?? 0) > 0 && (
+                <p className="compare-error" role="status">
+                  Incomplete page pairs ({reportPreview.incompletePairs!.length}): {reportPreview.incompletePairs!.slice(0, 12).join(', ')}
+                </p>
+              )}
               {(reportPreview.uncomparedPairCount ?? 0) > 0 && (
                 <p className="compare-error" role="status">
                   Uncompared matched pairs ({reportPreview.uncomparedPairCount}): {(reportPreview.uncomparedPairs ?? []).slice(0, 12).join(', ')}

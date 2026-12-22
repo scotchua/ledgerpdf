@@ -34,9 +34,22 @@ def excel_safe_str(value: Any) -> str:
     return s
 
 
+def _format_pair_1based(pair_key: str) -> str:
+    """RF-20: Convert zero-based 'b:a' key into 1-based human text 'p.(b+1) -> p.(a+1)'."""
+    s = str(pair_key).strip()
+    if ":" in s:
+        parts = s.split(":", 1)
+        try:
+            return f"p.{int(parts[0]) + 1} -> p.{int(parts[1]) + 1}"
+        except ValueError:
+            pass
+    return s
+
+
 def _build_reconciled_counts(
     alignment: dict[str, Any],
     financial_findings: list[dict[str, Any]] | None = None,
+    flagged_year_checks: list[dict[str, Any]] | None = None,
     rollforward_preview: dict[str, Any] | None = None,
     decisions: list[dict[str, Any]] | None = None,
 ) -> dict[str, int]:
@@ -46,6 +59,7 @@ def _build_reconciled_counts(
     removed = list(alignment.get("removed", []))
     unresolved = list(alignment.get("unresolved", []))
     fin = list(financial_findings or [])
+    flagged = list(flagged_year_checks or [])
     rf = list((rollforward_preview or {}).get("items", []))
     dec = list(decisions or [])
     return {
@@ -57,6 +71,7 @@ def _build_reconciled_counts(
         "removedPages": len(removed),
         "unresolvedItems": len(unresolved),
         "financialFindings": len(fin),
+        "flaggedYearChecks": len(flagged),
         "rollforwardItems": len(rf),
         "reviewerDecisions": len(dec),
     }
@@ -93,21 +108,27 @@ def preview_report_summary(
     alignment: dict[str, Any],
     *,
     financial_findings: list[dict[str, Any]] | None = None,
+    flagged_year_checks: list[dict[str, Any]] | None = None,
     rollforward_preview: dict[str, Any] | None = None,
     decisions: list[dict[str, Any]] | None = None,
     incomplete_pairs: list[str] | None = None,
     compared_pairs: list[str] | None = None,
 ) -> dict[str, Any]:
     """Return exact counts and included sections BEFORE writing any report file."""
-    counts = _build_reconciled_counts(alignment, financial_findings, rollforward_preview, decisions)
-    uncompared = _compute_uncompared_pairs(alignment, compared_pairs)
+    counts = _build_reconciled_counts(alignment, financial_findings, flagged_year_checks, rollforward_preview, decisions)
+    inc_zero = list(incomplete_pairs or [])
+    inc_1based = [_format_pair_1based(x) for x in inc_zero]
+    uncomp_zero = _compute_uncompared_pairs(alignment, compared_pairs)
+    uncomp_1based = [_format_pair_1based(x) for x in uncomp_zero]
     return {
         "beforeSha256": alignment["beforeSha256"],
         "afterSha256": alignment["afterSha256"],
         "counts": counts,
-        "incompletePairs": list(incomplete_pairs or []),
-        "uncomparedPairs": uncompared,
-        "uncomparedPairCount": len(uncompared),
+        "incompletePairs": inc_1based,
+        "incompletePairsZeroBased": inc_zero,
+        "uncomparedPairs": uncomp_1based,
+        "uncomparedPairsZeroBased": uncomp_zero,
+        "uncomparedPairCount": len(uncomp_1based),
         "sections": [
             "Document Identity & Limitations",
             "Reconciled Counts Summary",
@@ -117,6 +138,7 @@ def preview_report_summary(
             "Removed Pages",
             "Unresolved / Ambiguous Items",
             "Financial Schedule Findings",
+            "Possible Year / Ambiguous Number Checks",
             "Rollforward Inventory",
             "Reviewer Decision History",
         ],
@@ -198,6 +220,7 @@ def _build_pdf_bytes(payload: dict[str, Any]) -> tuple[bytes, dict[str, int]]:
         "removedPages": 0,
         "unresolvedItems": 0,
         "financialFindings": 0,
+        "flaggedYearChecks": 0,
         "rollforwardItems": 0,
         "reviewerDecisions": 0,
     }
@@ -310,6 +333,17 @@ def _build_pdf_bytes(payload: dict[str, Any]) -> tuple[bytes, dict[str, int]]:
         av = (f.get("afterValue") or {}).get("rawText", "")
         _row(f"{f.get('kind','')} | {f.get('label','')} | {bv} -> {av} | deltaCents={f.get('deltaCents','')}")
         written["financialFindings"] += 1
+
+    # RF-9: Possible Year / Ambiguous Number Checks (kept strictly separate from confirmed findings)
+    flagged = payload.get("flaggedYearChecks", [])
+    _heading(f"Possible Year / Ambiguous Number Checks ({len(flagged)})")
+    if not flagged:
+        _row("None")
+    for fy in flagged:
+        bv = (fy.get("beforeValue") or {}).get("rawText", "")
+        av = (fy.get("afterValue") or {}).get("rawText", "")
+        _row(f"{fy.get('label','')} | {bv} -> {av} | {fy.get('message','may be a year, check')}")
+        written["flaggedYearChecks"] += 1
 
     # Rollforward Inventory
     rf = payload.get("rollforwardItems", [])
@@ -428,6 +462,18 @@ def _build_xlsx_bytes(payload: dict[str, Any]) -> bytes:
         ])
     ws_fin.auto_filter.ref = ws_fin.dimensions
 
+    ws_fy = wb.create_sheet("FlaggedYearChecks")
+    ws_fy.append(["Kind", "Label", "Before Exact", "After Exact", "Message"])
+    for fy in payload.get("flaggedYearChecks", []):
+        ws_fy.append([
+            excel_safe_str(fy.get("kind", "possible_year_check")),
+            excel_safe_str(fy.get("label", "")),
+            excel_safe_str((fy.get("beforeValue") or {}).get("rawText", "")),
+            excel_safe_str((fy.get("afterValue") or {}).get("rawText", "")),
+            excel_safe_str(fy.get("message", "may be a year, check")),
+        ])
+    ws_fy.auto_filter.ref = ws_fy.dimensions
+
     ws_rf = wb.create_sheet("Rollforward")
     ws_rf.append(["Item ID", "Kind", "Label", "Classification", "Before Page", "After Page", "Reason"])
     for it in payload["rollforwardItems"]:
@@ -466,24 +512,27 @@ def export_revision_reports(
     output_dir: str | Path,
     stem: str = "revision-report",
     financial_findings: list[dict[str, Any]] | None = None,
+    flagged_year_checks: list[dict[str, Any]] | None = None,
     rollforward_preview: dict[str, Any] | None = None,
     decisions: list[dict[str, Any]] | None = None,
     incomplete_pairs: list[str] | None = None,
     compared_pairs: list[str] | None = None,
 ) -> dict[str, Any]:
     """Export reconciled accessible PDF, filterable XLSX, and versioned JSON reports."""
-    counts = _build_reconciled_counts(alignment, financial_findings, rollforward_preview, decisions)
-    inc = list(incomplete_pairs or [])
-    uncompared = _compute_uncompared_pairs(alignment, compared_pairs)
+    counts = _build_reconciled_counts(alignment, financial_findings, flagged_year_checks, rollforward_preview, decisions)
+    inc_zero = list(incomplete_pairs or [])
+    inc_1based = [_format_pair_1based(x) for x in inc_zero]
+    uncomp_zero = _compute_uncompared_pairs(alignment, compared_pairs)
+    uncomp_1based = [_format_pair_1based(x) for x in uncomp_zero]
     limitations = [
         "Recipient report contains zero embedded working sessions or hidden original PDF content.",
         "PDF/UA-1 conformance remains pending independent veraPDF ua1 validation when absent.",
     ]
-    if inc:
-        limitations.append(f"One or more page pairs had incomplete text extraction: {', '.join(inc)}.")
-    if uncompared:
+    if inc_1based:
+        limitations.append(f"One or more page pairs had incomplete text extraction: {', '.join(inc_1based)}.")
+    if uncomp_1based:
         limitations.append(
-            f"{len(uncompared)} matched page pair(s) were not compared for financial findings: {', '.join(uncompared[:20])}."
+            f"{len(uncomp_1based)} matched page pair(s) were not compared for financial findings: {', '.join(uncomp_1based[:20])}."
         )
     safe_rf_items = [
         _sanitize_rollforward_item_for_report(it)
@@ -494,15 +543,18 @@ def export_revision_reports(
         "beforeSha256": alignment["beforeSha256"],
         "afterSha256": alignment["afterSha256"],
         "counts": counts,
-        "incompletePairs": inc,
-        "uncomparedPairs": uncompared,
-        "uncomparedPairCount": len(uncompared),
+        "incompletePairs": inc_1based,
+        "incompletePairsZeroBased": inc_zero,
+        "uncomparedPairs": uncomp_1based,
+        "uncomparedPairsZeroBased": uncomp_zero,
+        "uncomparedPairCount": len(uncomp_1based),
         "mappings": list(alignment.get("mappings", [])),
         "groups": list(alignment.get("groups", [])),
         "added": list(alignment.get("added", [])),
         "removed": list(alignment.get("removed", [])),
         "unresolved": list(alignment.get("unresolved", [])),
         "financialFindings": list(financial_findings or []),
+        "flaggedYearChecks": list(flagged_year_checks or []),
         "rollforwardItems": safe_rf_items,
         "reviewerDecisions": list(decisions or []),
         "limitations": limitations,
@@ -523,6 +575,7 @@ def export_revision_reports(
             "removedPages": sum(1 for _ in wb["Removed"].iter_rows(min_row=2, values_only=True)),
             "unresolvedItems": sum(1 for _ in wb["Unresolved"].iter_rows(min_row=2, values_only=True)),
             "financialFindings": sum(1 for _ in wb["FinancialFindings"].iter_rows(min_row=2, values_only=True)),
+            "flaggedYearChecks": sum(1 for _ in wb["FlaggedYearChecks"].iter_rows(min_row=2, values_only=True)),
             "rollforwardItems": sum(1 for _ in wb["Rollforward"].iter_rows(min_row=2, values_only=True)),
             "reviewerDecisions": sum(1 for _ in wb["Decisions"].iter_rows(min_row=2, values_only=True)),
         }

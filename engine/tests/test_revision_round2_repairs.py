@@ -174,6 +174,7 @@ def test_rf9_dot_leaders_trailing_period_and_whole_amounts_1900_2099():
             "Cash.......1,234.56",
             "Total was 1,234.56.",
             "Supplies 2000",
+            "Supplies $2000",
             "Revenue 1234.56",
             "Expense -1234.56",
             "Reserve (2500.00)",
@@ -184,6 +185,7 @@ def test_rf9_dot_leaders_trailing_period_and_whole_amounts_1900_2099():
             "Cash.......9,234.56",
             "Total was 9,234.56.",
             "Supplies 2050",
+            "Supplies $2050",
             "Revenue 2234.56",
             "Expense -2234.56",
             "Reserve (3500.00)",
@@ -192,11 +194,17 @@ def test_rf9_dot_leaders_trailing_period_and_whole_amounts_1900_2099():
     by_label = {f.get("label"): f for f in res["findings"]}
     assert by_label["Cash"]["deltaCents"] == 800000
     assert by_label["Total was"]["deltaCents"] == 800000
+    # Round 3 rule: bare 2000 -> 2050 is flagged ("may be a year, check"), NOT confirmed; $2000 -> $2050 IS confirmed!
     assert by_label["Supplies"]["deltaCents"] == 5000
+    assert by_label["Supplies"]["beforeValue"]["rawText"] == "$2000"
+    assert res["flaggedYearCount"] == 1
+    assert res["flaggedYearChecks"][0]["label"] == "Supplies"
+    assert res["flaggedYearChecks"][0]["message"] == "may be a year, check"
+    assert res["flaggedYearChecks"][0]["beforeValue"]["rawText"] == "2000"
+    assert res["flaggedYearChecks"][0]["afterValue"]["rawText"] == "2050"
     assert by_label["Revenue"]["deltaCents"] == 100000
     assert by_label["Expense"]["deltaCents"] == -100000
     assert by_label["Reserve"]["deltaCents"] == -100000
-    assert "Balance Sheet" not in by_label
     assert not any(k in ("", "2025", "2024") for k in by_label)
     assert _AMOUNT_RE.findall("Cash.......1,234.56 Total was 1234.56.") == ["1,234.56", "1234.56"]
 

@@ -90,8 +90,13 @@ def _normalize_for_digest(value: Any) -> Any:
     return value
 
 
-def _canon_preview_digest(before_sha: str, after_sha: str, items: list[dict[str, Any]]) -> str:
-    """Compute tamper-evident SHA-256 over the FULL canonical preview contents (RF-8)."""
+def _canon_preview_digest(
+    before_sha: str,
+    after_sha: str,
+    items: list[dict[str, Any]],
+    page_index_map: dict[str, int] | None = None,
+) -> str:
+    """Compute tamper-evident SHA-256 over the FULL canonical preview contents (RF-8, RF-16)."""
     canonical_items = []
     for it in items:
         canonical_items.append({
@@ -113,12 +118,15 @@ def _canon_preview_digest(before_sha: str, after_sha: str, items: list[dict[str,
             "droppedDetails": it.get("droppedDetails") or [],
             "payload": it.get("payload"),
         })
+    doc: dict[str, Any] = {
+        "beforeSha256": str(before_sha).lower(),
+        "afterSha256": str(after_sha).lower(),
+        "items": canonical_items,
+    }
+    if page_index_map is not None:
+        doc["pageIndexMap"] = {str(k): int(v) for k, v in sorted(page_index_map.items())}
     blob = json.dumps(
-        _normalize_for_digest({
-            "beforeSha256": str(before_sha).lower(),
-            "afterSha256": str(after_sha).lower(),
-            "items": canonical_items,
-        }),
+        _normalize_for_digest(doc),
         separators=(",", ":"),
         sort_keys=True,
     ).encode("utf-8")
@@ -386,6 +394,8 @@ def preview_rollforward(
     ambiguous_before = {int(u["beforePage"]) for u in alignment.get("unresolved", []) if u.get("side") == "before"}
     graphic_assets: dict[str, Any] = sess.get("graphicAssets") or {}
     prior_marks_by_id = {str(m.get("id")): m for m in (sess.get("marks") or []) if m.get("id")}
+    prior_tapes_by_id = {str(t.get("id")): t for t in (sess.get("tapes") or []) if t.get("id")}
+    page_index_map = {str(int(m["beforePage"])): int(m["afterPage"]) for m in alignment.get("mappings", [])}
 
     items: list[dict[str, Any]] = []
     dropped_notices: list[str] = []
@@ -677,6 +687,34 @@ def preview_rollforward(
                 _note_dropped(f"Exception {exc.get('id', i)}: {bad_fus} malformed follow-up entry dropped.", drops)
             if exc.get("proposals"):
                 _note_dropped(f"Exception {exc.get('id', i)}: prior agent disposition proposal(s) dropped.", drops)
+            if exc.get("tapeId") is not None:
+                tid = str(exc["tapeId"])
+                t_obj = prior_tapes_by_id.get(tid)
+                t_b_idx = page_id_to_idx.get(str((t_obj or {}).get("page", "")))
+                if t_obj is None or t_b_idx is None or t_b_idx not in by_before:
+                    _note_dropped(
+                        f"Exception {exc.get('id', i)}: tapeId '{tid}' link will be dropped (tape unavailable in revision).",
+                        drops,
+                    )
+                else:
+                    _note_dropped(
+                        f"Exception {exc.get('id', i)}: tapeId '{tid}' link will be lost unless tape '{tid}' is also selected.",
+                        drops,
+                    )
+            if exc.get("markId") is not None:
+                mid = str(exc["markId"])
+                m_obj = prior_marks_by_id.get(mid)
+                m_b_idx = page_id_to_idx.get(str((m_obj or {}).get("page", "")))
+                if m_obj is None or m_b_idx is None or m_b_idx not in by_before:
+                    _note_dropped(
+                        f"Exception {exc.get('id', i)}: markId '{mid}' link will be dropped (mark unavailable in revision).",
+                        drops,
+                    )
+                else:
+                    _note_dropped(
+                        f"Exception {exc.get('id', i)}: markId '{mid}' link will be lost unless mark '{mid}' is also selected.",
+                        drops,
+                    )
         items.append({
             "itemId": f"exc:{exc.get('id', i)}",
             "kind": "footing_exception",
@@ -751,12 +789,14 @@ def preview_rollforward(
         str(alignment["beforeSha256"]),
         str(alignment["afterSha256"]),
         items,
+        page_index_map,
     )
 
     return {
         "previewId": preview_id,
         "beforeSha256": alignment["beforeSha256"],
         "afterSha256": alignment["afterSha256"],
+        "pageIndexMap": page_index_map,
         "changedBeforePages": sorted(changed_pages),
         "droppedNotices": dropped_notices,
         "counts": counts,
@@ -788,6 +828,7 @@ def apply_rollforward(
         str(preview.get("beforeSha256", "")),
         str(preview.get("afterSha256", "")),
         items_list,
+        preview.get("pageIndexMap"),
     )
     if (
         expected_preview_id != preview.get("previewId")
@@ -859,9 +900,14 @@ def apply_rollforward(
         prior_sess = _load_prior_session(prior_binder_path, None)
         prior_graphic_assets = dict(prior_sess.get("graphicAssets") or {})
         prior_idx_to_after: dict[int, int] = {}
-        for it in items_list:
-            if it.get("beforePage") is not None and it.get("afterPage") is not None:
-                prior_idx_to_after[int(it["beforePage"])] = int(it["afterPage"])
+        raw_page_map = preview.get("pageIndexMap")
+        if isinstance(raw_page_map, dict):
+            for k, v in raw_page_map.items():
+                prior_idx_to_after[int(k)] = int(v)
+        else:
+            for it in items_list:
+                if it.get("beforePage") is not None and it.get("afterPage") is not None:
+                    prior_idx_to_after[int(it["beforePage"])] = int(it["afterPage"])
         for idx, p in enumerate(prior_sess.get("pages") or []):
             if p.get("id") and idx in prior_idx_to_after:
                 old_page_id_to_new[str(p["id"])] = f"rf_p_{prior_idx_to_after[idx]}"
