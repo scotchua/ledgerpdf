@@ -139,8 +139,56 @@ def assemble_documents(
     generated_link_count = 0
     source_provenance_raw: list[dict[str, Any]] = []
     source_counter = 0
+    # B9: Preserve attachments, page labels, and AcroForm fields/widgets across sources
+    seen_att_names: set[str] = set()
+    carried_attachments: list[str] = []
+    renamed_attachments: list[dict[str, str]] = []
+    seen_field_names: set[str] = set()
+    collected_form_fields: list[Any] = []
+    renamed_form_fields: list[dict[str, str]] = []
+    acro_defaults: dict[str, Any] = {}
+    page_label_entries_raw: list[tuple[int, Dictionary]] = []
+    has_any_page_labels = False
 
-    def _add_group(nodes: list[dict[str, Any]], depth: int) -> int:
+    def _extract_source_label_entries(spdf: pikepdf.Pdf, chosen_indices: list[int], out_start: int) -> None:
+        nonlocal has_any_page_labels
+        pl = spdf.Root.get("/PageLabels")
+        if not isinstance(pl, Dictionary):
+            return
+        nums = pl.get("/Nums")
+        if not isinstance(nums, Array) or len(nums) < 2:
+            return
+        has_any_page_labels = True
+        # Map each source page index -> effective label dict
+        ranges: list[tuple[int, Dictionary]] = []
+        for k in range(0, len(nums) - 1, 2):
+            try:
+                ranges.append((int(nums[k]), nums[k + 1]))
+            except Exception:
+                continue
+        ranges.sort(key=lambda x: x[0])
+        if not ranges:
+            return
+        for offset, local_i in enumerate(chosen_indices):
+            matched_dict: Dictionary | None = None
+            base_idx = 0
+            for r_idx, r_dict in ranges:
+                if r_idx <= local_i:
+                    matched_dict = r_dict
+                    base_idx = r_idx
+                else:
+                    break
+            if matched_dict is None or not isinstance(matched_dict, Dictionary):
+                continue
+            new_d = Dictionary()
+            for dk, dv in matched_dict.items():
+                new_d[dk] = dv
+            if "/S" in matched_dict:
+                orig_st = int(matched_dict.get("/St", 1) or 1)
+                new_d[Name("/St")] = orig_st + (local_i - base_idx)
+            page_label_entries_raw.append((out_start + offset, new_d))
+
+    def _add_group(nodes: list[dict[str, Any]], depth: int, target_outlines: list[dict[str, Any]]) -> int:
         nonlocal generated_bookmark_count, source_counter
         docs_added = 0
         for node in nodes:
@@ -161,10 +209,11 @@ def assemble_documents(
                     with pikepdf.open(BytesIO(div_bytes)) as dpdf:
                         out_pdf.pages.append(dpdf.pages[0])
                 toc_entries.append({"title": grp_title, "targetPage": start_pg, "depth": depth, "isGroup": True, "pageLabel": str(start_pg)})
-                grp_outline = {"title": grp_title, "targetPageIndex": start_pg - 1, "depth": depth, "children": []}
-                outline_nodes.append(grp_outline)
+                grp_outline: dict[str, Any] = {"title": grp_title, "targetPageIndex": start_pg - 1, "depth": depth, "children": []}
+                # B21: Append group to its parent outline list (not always root!)
+                target_outlines.append(grp_outline)
                 generated_bookmark_count += 1
-                child_docs = _add_group(list(node.get("items") or []), depth + 1)
+                child_docs = _add_group(list(node.get("items") or []), depth + 1, grp_outline["children"])
                 if child_docs == 0:
                     empty_groups.append({"title": grp_title, "depth": depth})
                     warnings.append(f"empty_group: {grp_title}")
@@ -180,7 +229,7 @@ def assemble_documents(
                 with pikepdf.open(BytesIO(div_bytes)) as dpdf:
                     out_pdf.pages.append(dpdf.pages[0])
                 toc_entries.append({"title": div_title, "targetPage": start_pg, "depth": depth, "isGroup": True, "pageLabel": str(start_pg)})
-                outline_nodes.append({"title": div_title, "targetPageIndex": start_pg - 1, "depth": depth, "children": []})
+                target_outlines.append({"title": div_title, "targetPageIndex": start_pg - 1, "depth": depth, "children": []})
                 generated_bookmark_count += 1
             else:
                 src_raw = node.get("sourcePath")
@@ -214,7 +263,8 @@ def assemble_documents(
                         zero_page_documents.append({"displayName": disp_name, "sourceName": src_p.name, "title": doc_label})
                         warnings.append(f"zero_page_document: {doc_label}")
                         continue
-                    start_pg = len(out_pdf.pages) + 1
+                    start_idx = len(out_pdf.pages)
+                    start_pg = start_idx + 1
                     idx_map: dict[int, int] = {}
                     placed_indices: list[int] = []
                     for local_i in chosen:
@@ -222,6 +272,71 @@ def assemble_documents(
                         idx_map[local_i] = out_idx
                         placed_indices.append(out_idx)
                         out_pdf.pages.append(spdf.pages[local_i])
+                    # B9: Preserve source attachments (disambiguating duplicate names cleanly without overwriting)
+                    for raw_att_name in list(spdf.attachments.keys()):
+                        att_name = str(raw_att_name)
+                        if att_name == "workpaper.session.json":
+                            warnings.append(f"session_not_merged: {disp_name}")
+                            continue
+                        try:
+                            fs = spdf.attachments[raw_att_name]
+                            att_bytes = fs.get_file().read_bytes()
+                        except Exception:
+                            warnings.append(f"attachment_copy_failed: {disp_name}/{att_name}")
+                            continue
+                        target_att_name = att_name
+                        if target_att_name.lower() in seen_att_names:
+                            ap = Path(att_name)
+                            n_idx = 2
+                            while f"{ap.stem} ({n_idx}){ap.suffix}".lower() in seen_att_names:
+                                n_idx += 1
+                            target_att_name = f"{ap.stem} ({n_idx}){ap.suffix}"
+                            renamed_attachments.append({"document": disp_name, "original": att_name, "renamed": target_att_name})
+                            warnings.append(f"attachment_renamed: {att_name} -> {target_att_name}")
+                        seen_att_names.add(target_att_name.lower())
+                        out_pdf.attachments[target_att_name] = att_bytes
+                        carried_attachments.append(target_att_name)
+                    # B9: Extract source page labels mapped to output positions
+                    _extract_source_label_entries(spdf, chosen, start_idx)
+                    # B9: Register copied /Widget annotations into merged /AcroForm /Fields (disambiguating collisions)
+                    spdf_acro = spdf.Root.get("/AcroForm")
+                    if isinstance(spdf_acro, Dictionary):
+                        for dk in ("/DR", "/DA", "/NeedAppearances"):
+                            if dk not in acro_defaults and dk in spdf_acro:
+                                acro_defaults[dk] = out_pdf.copy_foreign(spdf_acro[dk]) if dk == "/DR" else spdf_acro[dk]
+                    seen_doc_fields: set[tuple[int, int] | int] = set()
+                    for p_out_idx in placed_indices:
+                        annots = out_pdf.pages[p_out_idx].obj.get("/Annots")
+                        if not isinstance(annots, Array):
+                            continue
+                        for a in annots:
+                            if not isinstance(a, Dictionary) or a.get("/Subtype") != Name("/Widget"):
+                                continue
+                            # Walk up to root field if widget has a separate /Parent
+                            root_f = a
+                            depth_guard = 0
+                            while isinstance(root_f.get("/Parent"), Dictionary) and depth_guard < 16:
+                                root_f = root_f["/Parent"]
+                                depth_guard += 1
+                            fkey = root_f.objgen if root_f.objgen != (0, 0) else id(root_f)
+                            if fkey in seen_doc_fields:
+                                continue
+                            seen_doc_fields.add(fkey)
+                            orig_t = str(root_f.get("/T", "")).strip() if "/T" in root_f else ""
+                            if orig_t:
+                                if orig_t.lower() in seen_field_names:
+                                    new_t = f"{orig_t}__doc{source_counter + 1}"
+                                    suff = 2
+                                    while new_t.lower() in seen_field_names:
+                                        new_t = f"{orig_t}__doc{source_counter + 1}_{suff}"
+                                        suff += 1
+                                    root_f[Name("/T")] = pikepdf.String(new_t)
+                                    renamed_form_fields.append({"document": disp_name, "original": orig_t, "renamed": new_t})
+                                    warnings.append(f"form_field_renamed: {orig_t} -> {new_t}")
+                                    seen_field_names.add(new_t.lower())
+                                else:
+                                    seen_field_names.add(orig_t.lower())
+                            collected_form_fields.append(root_f)
                     src_bms, src_broken = _collect_source_bookmarks(spdf, idx_map)
                     for b in src_broken:
                         broken_destinations.append({"document": disp_name, **b})
@@ -229,7 +344,7 @@ def assemble_documents(
                         "title": doc_label, "targetPage": start_pg, "depth": depth,
                         "isGroup": False, "pageLabel": str(start_pg),
                     })
-                    outline_nodes.append({
+                    target_outlines.append({
                         "title": doc_label, "targetPageIndex": start_pg - 1, "depth": depth, "children": src_bms,
                     })
                     generated_bookmark_count += 1
@@ -252,7 +367,7 @@ def assemble_documents(
                     out_pdf.add_blank_page(page_size=letter)
         return docs_added
 
-    _add_group(items, 0)
+    _add_group(items, 0, outline_nodes)
     if len(out_pdf.pages) == 0:
         raise ProductionRefusal("EMPTY_ASSEMBLY", "Assembly produced zero pages.")
 
@@ -266,6 +381,7 @@ def assemble_documents(
         with pikepdf.open(BytesIO(toc_bytes)) as tpdf:
             for ti in range(len(tpdf.pages) - 1, -1, -1):
                 out_pdf.pages.insert(0, tpdf.pages[ti])
+                out_pdf.pages[0].obj[Name("/LPGeneratedPage")] = Name("/TOC")
         # Attach clickable /GoTo link annotations
         for lk in toc_links:
             tp = out_pdf.pages[lk["tocPageIndex"]]
@@ -314,6 +430,22 @@ def assemble_documents(
             generated_bookmark_count += 1
         _shift_and_build(outline_nodes, outline.root, toc_page_count)
 
+    # B9: Attach collected /AcroForm /Fields & remapped /PageLabels to out_pdf
+    if collected_form_fields:
+        acro_out = Dictionary(Fields=Array(collected_form_fields))
+        for dk, dv in acro_defaults.items():
+            acro_out[Name(dk)] = dv
+        out_pdf.Root[Name("/AcroForm")] = acro_out
+    if has_any_page_labels and page_label_entries_raw:
+        nums_arr = Array()
+        if toc_page_count > 0:
+            nums_arr.append(0)
+            nums_arr.append(Dictionary(S=Name("/r")))
+        for raw_idx, lbl_dict in sorted(page_label_entries_raw, key=lambda x: x[0]):
+            nums_arr.append(raw_idx + toc_page_count)
+            nums_arr.append(lbl_dict)
+        out_pdf.Root[Name("/PageLabels")] = Dictionary(Nums=nums_arr)
+
     # Record Title + Mark assembly TOC count in PieceInfo for future TOC regeneration
     out_pdf.trailer[Name("/Info")] = out_pdf.make_indirect(Dictionary(Title=pikepdf.String(title), Producer=pikepdf.String("LedgerPDF Assembly Engine")))
     out_pdf.Root[Name("/LPAssemblyTOC")] = Dictionary(Pages=toc_page_count, Heading=pikepdf.String(toc_heading))
@@ -347,6 +479,9 @@ def assemble_documents(
         "missingSources": missing_sources,
         "emptyGroups": empty_groups,
         "zeroPageDocuments": zero_page_documents,
+        "carriedAttachments": carried_attachments,
+        "renamedAttachments": renamed_attachments,
+        "renamedFormFields": renamed_form_fields,
         "warnings": warnings,
         "provenance": provenance,
         **pub,
@@ -360,12 +495,25 @@ def regenerate_toc(
     toc_heading: str = "Table of Contents",
     expected_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Milestone 83: Automatically regenerate clickable TOC from document bookmarks."""
+    """Milestone 83 / B11: Automatically regenerate clickable TOC from document bookmarks, verifying TOC page markers."""
     data, digest = read_snapshot(source_path, expected_sha256=expected_sha256, operation="Regenerate TOC")
     with open_pdf_bytes(data) as pdf:
         refuse_if_signed(pdf, "TOC regeneration")
         old_toc_info = pdf.Root.get("/LPAssemblyTOC")
         old_toc_pages = int(old_toc_info.get("/Pages", 0)) if isinstance(old_toc_info, Dictionary) else 0
+        # B11: Verify EVERY claimed TOC page actually carries /LPGeneratedPage /TOC before deleting anything!
+        if old_toc_pages < 0 or old_toc_pages > len(pdf.pages):
+            raise ProductionRefusal(
+                "TOC_MARKER_MISMATCH",
+                f"Stored TOC page count ({old_toc_pages}) is invalid for a {len(pdf.pages)}-page document.",
+            )
+        for ti_chk in range(old_toc_pages):
+            marker = pdf.pages[ti_chk].obj.get("/LPGeneratedPage")
+            if marker != Name("/TOC"):
+                raise ProductionRefusal(
+                    "TOC_MARKER_MISMATCH",
+                    f"Page {ti_chk + 1} is not marked as a LedgerPDF-generated TOC page; refusing to delete unmarked pages.",
+                )
         page_to_idx = {p.obj.objgen: i for i, p in enumerate(pdf.pages)}
         entries: list[dict[str, Any]] = []
         with pdf.open_outline() as ol:
@@ -390,6 +538,7 @@ def regenerate_toc(
         with pikepdf.open(BytesIO(toc_bytes)) as tpdf:
             for ti in range(len(tpdf.pages) - 1, -1, -1):
                 pdf.pages.insert(0, tpdf.pages[ti])
+                pdf.pages[0].obj[Name("/LPGeneratedPage")] = Name("/TOC")
         for lk in toc_links:
             tp = pdf.pages[lk["tocPageIndex"]]
             annots = tp.obj.get("/Annots") or Array()

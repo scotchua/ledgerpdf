@@ -153,6 +153,34 @@ def _solve_homography(src_pts: list[tuple[float, float]], dst_pts: list[tuple[fl
     return [float(c) for c in coeffs]
 
 
+def _detect_scanned_page_dpi(page: pikepdf.Page) -> float:
+    """C8: Estimate native resolution of a scanned page from its embedded Image XObjects."""
+    mb = page.obj.get("/MediaBox")
+    if mb is None or len(mb) < 4:
+        return 200.0
+    pw_pt = abs(float(mb[2]) - float(mb[0]))
+    ph_pt = abs(float(mb[3]) - float(mb[1]))
+    pw_in = max(0.5, pw_pt / 72.0)
+    ph_in = max(0.5, ph_pt / 72.0)
+    rot = int(page.obj.get("/Rotate", 0) or 0) % 360
+    if rot in (90, 270):
+        pw_in, ph_in = ph_in, pw_in
+    best_dpi = 0.0
+    res = page.obj.get("/Resources")
+    if isinstance(res, Dictionary):
+        xo = res.get("/XObject")
+        if isinstance(xo, Dictionary):
+            for _, obj in xo.items():
+                if hasattr(obj, "get") and obj.get("/Subtype") == Name("/Image"):
+                    iw = float(obj.get("/Width", 0) or 0)
+                    ih = float(obj.get("/Height", 0) or 0)
+                    if iw > 0 and ih > 0:
+                        best_dpi = max(best_dpi, iw / pw_in, ih / ph_in)
+    if best_dpi <= 0.0:
+        return 200.0
+    return float(max(100.0, min(600.0, round(best_dpi, 1))))
+
+
 def _restore_page_image(
     img: Image.Image,
     *,
@@ -164,9 +192,8 @@ def _restore_page_image(
     contrast: float = 1.0,
     adaptive_bw: bool = False,
     perspective_quad: list[list[float]] | None = None,
-    curvature_correct: bool = False,
 ) -> tuple[Image.Image, dict[str, Any]]:
-    """Milestones 94-102: Pure PIL+NumPy restoration protecting decimals, minus signs, parens & checkmarks."""
+    """Milestones 94-101: Pure PIL+NumPy restoration protecting decimals, minus signs, parens & checkmarks."""
     out = img.convert("RGB")
     actions: list[str] = []
 
@@ -182,22 +209,31 @@ def _restore_page_image(
     gray = np.mean(arr, axis=2)
 
     if remove_border:
+        # B19: Strictly contiguous edge-connected scan inward from each outer border.
+        # Stops at the FIRST non-dark row/column so interior rules/lines are never erased.
         h, w = gray.shape
         margin_x = max(4, int(w * 0.04))
         margin_y = max(4, int(h * 0.04))
-        # Whiten only solid dark scanner edge frames (do not clip content inside margins!)
         for y in range(margin_y):
-            if np.mean(gray[y, :] < 90) > 0.65:
+            if np.mean(gray[y, :] < 95) > 0.55:
                 arr[y, :, :] = 255.0
-        for y in range(h - margin_y, h):
-            if np.mean(gray[y, :] < 90) > 0.65:
+            else:
+                break
+        for y in range(h - 1, max(-1, h - 1 - margin_y), -1):
+            if np.mean(gray[y, :] < 95) > 0.55:
                 arr[y, :, :] = 255.0
+            else:
+                break
         for x in range(margin_x):
-            if np.mean(gray[:, x] < 90) > 0.65:
+            if np.mean(gray[:, x] < 95) > 0.55:
                 arr[:, x, :] = 255.0
-        for x in range(w - margin_x, w):
-            if np.mean(gray[:, x] < 90) > 0.65:
+            else:
+                break
+        for x in range(w - 1, max(-1, w - 1 - margin_x), -1):
+            if np.mean(gray[:, x] < 95) > 0.55:
                 arr[:, x, :] = 255.0
+            else:
+                break
         gray = np.mean(arr, axis=2)
         actions.append("border_removal")
 
@@ -220,17 +256,17 @@ def _restore_page_image(
         actions.append("bleed_through_reduction")
 
     if reduce_speckle:
-        # Only suppress isolated 1-pixel dark specks completely surrounded by white 8-neighbors
-        # (protects decimal points, minus signs, parentheses, and checkmarks which are >=2px or clustered!)
+        # B3: Suppress only truly isolated 1-2px dust specks with ZERO other ink/gray pixels
+        # within an 8px radius (protects all decimal points, commas, minus signs near text/rules).
         g3 = np.mean(arr, axis=2)
         dark = g3 < 170.0
-        padded = np.pad(dark, 1, mode="constant", constant_values=False)
-        neighbors = (
-            padded[:-2, :-2].astype(np.uint8) + padded[:-2, 1:-1] + padded[:-2, 2:]
-            + padded[1:-1, :-2] + padded[1:-1, 2:]
-            + padded[2:, :-2] + padded[2:, 1:-1] + padded[2:, 2:]
-        )
-        isolated = dark & (neighbors == 0)
+        ink = (g3 < 200.0).astype(np.int32)
+        radius = 8
+        win = 2 * radius + 1
+        p_ink = np.pad(ink, radius, mode="constant", constant_values=0)
+        ii = np.pad(p_ink.cumsum(axis=0).cumsum(axis=1), ((1, 0), (1, 0)), mode="constant", constant_values=0)
+        local_ink = ii[win:, win:] - ii[:-win, win:] - ii[win:, :-win] + ii[:-win, :-win]
+        isolated = dark & (local_ink <= 2)
         arr[isolated] = 255.0
         actions.append("conservative_speckle_reduction")
 
@@ -241,33 +277,6 @@ def _restore_page_image(
     if abs(contrast - 1.0) > 0.01:
         out = ImageEnhance.Contrast(out).enhance(float(contrast))
         actions.append("contrast_adjust")
-
-    if curvature_correct:
-        # Mild vertical-strip baseline straightening using ink centroid variance
-        g4 = np.asarray(out.convert("L"), dtype=np.float32)
-        h, w = g4.shape
-        n_strips = 8
-        sw = max(1, w // n_strips)
-        shifted = np.full_like(np.asarray(out, dtype=np.uint8), 255)
-        src_u8 = np.asarray(out, dtype=np.uint8)
-        centers: list[float] = []
-        for s in range(n_strips):
-            x0, x1 = s * sw, (w if s == n_strips - 1 else (s + 1) * sw)
-            ink = g4[:, x0:x1] < 190
-            ys = np.where(ink)[0]
-            centers.append(float(np.median(ys)) if len(ys) > 20 else h / 2.0)
-        target_y = float(np.median(centers))
-        for s in range(n_strips):
-            x0, x1 = s * sw, (w if s == n_strips - 1 else (s + 1) * sw)
-            dy = int(round(np.clip(target_y - centers[s], -6, 6)))
-            if dy == 0:
-                shifted[:, x0:x1] = src_u8[:, x0:x1]
-            elif dy > 0:
-                shifted[dy:, x0:x1] = src_u8[: h - dy, x0:x1]
-            else:
-                shifted[: h + dy, x0:x1] = src_u8[-dy:, x0:x1]
-        out = Image.fromarray(shifted, mode="RGB")
-        actions.append("mild_curvature_correction")
 
     if adaptive_bw:
         # Fast NumPy integral-image local adaptive threshold (Sauvola-lite)
@@ -286,6 +295,14 @@ def _restore_page_image(
     return out, {"actionsApplied": actions, "holePunchesDetected": hole_punches}
 
 
+def _reject_removed_curvature_option(opts: dict[str, Any]) -> None:
+    if opts.get("curvatureCorrect"):
+        raise ProductionRefusal(
+            "UNSUPPORTED_OPTION",
+            "Page curvature correction has been removed to prevent shifting financial figures.",
+        )
+
+
 def preview_scan_cleanup(
     source_path: str | Path,
     *,
@@ -295,6 +312,7 @@ def preview_scan_cleanup(
 ) -> dict[str, Any]:
     """Milestone 104: Side-by-side restoration preview PNGs without writing any output file."""
     opts = options or {}
+    _reject_removed_curvature_option(opts)
     data, digest = read_snapshot(source_path, operation="Preview scan cleanup")
     before = render_page_rgb(data, page_index, dpi=float(dpi))
     after, meta = _restore_page_image(
@@ -307,7 +325,6 @@ def preview_scan_cleanup(
         contrast=float(opts.get("contrast", 1.0)),
         adaptive_bw=bool(opts.get("adaptiveBw", False)),
         perspective_quad=opts.get("perspectiveQuad"),
-        curvature_correct=bool(opts.get("curvatureCorrect", False)),
     )
     b_buf, a_buf = BytesIO(), BytesIO()
     before.save(b_buf, format="PNG")
@@ -326,13 +343,14 @@ def apply_scan_cleanup(
     output_path: str | Path,
     *,
     options: dict[str, Any] | None = None,
-    dpi: int = 150,
+    dpi: int | None = None,
     exclude_blank_pages: list[int] | None = None,
     confirm_destructive: bool = False,
     expected_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Apply cleanup to scanned pages only (never rasterizing native-text pages in mixed PDFs)."""
+    """Apply cleanup to pure image-only scanned pages only, preserving all text, OCR, annots, forms, outlines, labels, attachments & session."""
     opts = options or {}
+    _reject_removed_curvature_option(opts)
     is_destructive = bool(opts.get("adaptiveBw") or exclude_blank_pages or opts.get("removeBorder") or opts.get("reduceBleedThrough"))
     if is_destructive and not confirm_destructive:
         raise ProductionRefusal(
@@ -343,22 +361,26 @@ def apply_scan_cleanup(
     data, digest = read_snapshot(source_path, expected_sha256=expected_sha256, operation="Apply scan cleanup")
     cls_info = _classify_pdf_bytes(data, digest)
     excluded = {int(p) - 1 for p in (exclude_blank_pages or [])}
-    out_pdf = pikepdf.new()
     page_reports: list[dict[str, Any]] = []
 
-    with open_pdf_bytes(data) as src_pdf:
-        refuse_if_signed(src_pdf, "scan cleanup")
-        for idx, p in enumerate(src_pdf.pages):
+    with open_pdf_bytes(data) as pdf:
+        refuse_if_signed(pdf, "scan cleanup")
+        if excluded and len(excluded) >= len(pdf.pages):
+            raise ProductionRefusal("EMPTY_OUTPUT", "Cannot exclude every page from the document.")
+        for idx, p in enumerate(pdf.pages):
             if idx in excluded:
                 page_reports.append({"page": idx + 1, "action": "excluded_blank_recoverable"})
                 continue
-            p_cls = cls_info["pages"][idx]["classification"]
-            if p_cls == "native_text":
-                # NEVER rasterize native-text pages!
-                out_pdf.pages.append(p)
+            p_info = cls_info["pages"][idx]
+            p_cls = p_info["classification"]
+            text_chars = int(p_info.get("nativeTextChars", 0) or 0)
+            # B1: ONLY rasterize pure image-only scanned pages (no native text and no searchable OCR text layer).
+            if p_cls != "scanned_image" or text_chars > 0:
                 page_reports.append({"page": idx + 1, "action": "preserved_native_vector"})
                 continue
-            raw_img = render_page_rgb(data, idx, dpi=float(dpi))
+            # C8: Keep the scan's own native DPI unless caller explicitly requested a DPI override.
+            eff_dpi = float(dpi) if dpi is not None else _detect_scanned_page_dpi(p)
+            raw_img = render_page_rgb(data, idx, dpi=eff_dpi)
             clean_img, meta = _restore_page_image(
                 raw_img,
                 remove_border=bool(opts.get("removeBorder", False)),
@@ -369,14 +391,12 @@ def apply_scan_cleanup(
                 contrast=float(opts.get("contrast", 1.0)),
                 adaptive_bw=bool(opts.get("adaptiveBw", False)),
                 perspective_quad=opts.get("perspectiveQuad"),
-                curvature_correct=bool(opts.get("curvatureCorrect", False)),
             )
             jbuf = BytesIO()
             clean_img.save(jbuf, format="JPEG", quality=90, optimize=True)
-            w_pt = clean_img.width * 72.0 / dpi
-            h_pt = clean_img.height * 72.0 / dpi
-            np_page = out_pdf.add_blank_page(page_size=(w_pt, h_pt))
-            im_s = out_pdf.make_stream(jbuf.getvalue())
+            w_pt = clean_img.width * 72.0 / eff_dpi
+            h_pt = clean_img.height * 72.0 / eff_dpi
+            im_s = pdf.make_stream(jbuf.getvalue())
             im_s[Name("/Type")] = Name("/XObject")
             im_s[Name("/Subtype")] = Name("/Image")
             im_s[Name("/Width")] = clean_img.width
@@ -384,11 +404,21 @@ def apply_scan_cleanup(
             im_s[Name("/ColorSpace")] = Name("/DeviceRGB")
             im_s[Name("/BitsPerComponent")] = 8
             im_s[Name("/Filter")] = Name("/DCTDecode")
-            np_page.obj[Name("/Resources")] = Dictionary(XObject=Dictionary({"/Im0": im_s}))
-            np_page.obj[Name("/Contents")] = out_pdf.make_stream(f"q {w_pt:.3f} 0 0 {h_pt:.3f} 0 0 cm /Im0 Do Q\n".encode("ascii"))
-            page_reports.append({"page": idx + 1, "action": "restored_scan", **meta})
+            p.obj[Name("/MediaBox")] = pikepdf.Array([0, 0, w_pt, h_pt])
+            if "/CropBox" in p.obj:
+                del p.obj["/CropBox"]
+            if "/Rotate" in p.obj:
+                del p.obj["/Rotate"]
+            p.obj[Name("/Resources")] = Dictionary(XObject=Dictionary({"/Im0": im_s}))
+            p.obj[Name("/Contents")] = pdf.make_stream(f"q {w_pt:.3f} 0 0 {h_pt:.3f} 0 0 cm /Im0 Do Q\n".encode("ascii"))
+            page_reports.append({"page": idx + 1, "action": "restored_scan", "dpi": round(eff_dpi, 1), **meta})
 
-        out_bytes = save_pdf_bytes(out_pdf)
+        # Delete excluded blank pages in reverse order so all surviving pages, outlines, labels, forms, attachments & session remain intact.
+        for idx in sorted(excluded, reverse=True):
+            if 0 <= idx < len(pdf.pages):
+                del pdf.pages[idx]
+
+        out_bytes = save_pdf_bytes(pdf)
     pub = publish_output_pdf(output_path, out_bytes, expected_source_path=source_path, expected_source_sha256=digest)
     return {
         "sourceSha256": digest,
@@ -403,14 +433,18 @@ def cleanup_and_ocr_with_provenance(
     output_path: str | Path,
     *,
     options: dict[str, Any] | None = None,
-    dpi: int = 150,
+    dpi: int | None = None,
     exclude_blank_pages: list[int] | None = None,
     confirm_destructive: bool = False,
     run_ocr: bool = True,
     backend: str = "auto",
     expected_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Milestone 105: Restore scanned pages and optionally run existing local OCR while preserving provenance."""
+    """Milestone 105: Restore scanned pages and optionally run existing local OCR while preserving provenance.
+
+    B8: Passes exact parameter names to searchable_copy_batch and refuses to publish
+    a silent picture-only fallback when run_ocr=True fails.
+    """
     import tempfile
 
     data, source_digest = read_snapshot(source_path, expected_sha256=expected_sha256, operation="Cleanup and OCR")
@@ -431,33 +465,43 @@ def cleanup_and_ocr_with_provenance(
             ocr_applied = False
             ocr_status = "skipped"
             ocr_backend: str | None = None
-            ocr_error: str | None = None
+            ocr_pages = 0
             final_bytes = cleaned_tmp.read_bytes()
 
             if run_ocr:
-                try:
-                    from ..searchable_copy import searchable_copy_apply
+                from ..searchable_copy import searchable_copy_batch
 
-                    ocr_out = Path(td) / "ocr.pdf"
-                    cleaned_sha = cleanup_res.get("outputSha256")
-                    ocr_res = searchable_copy_apply(
+                backend_map: dict[str, str | None] = {
+                    "auto": None,
+                    "vision": "macos-vision",
+                    "macos-vision": "macos-vision",
+                    "tesseract": "tesseract",
+                }
+                mapped_backend = backend_map.get(str(backend).lower(), backend or None)
+                ocr_out = Path(td) / "ocr.pdf"
+                try:
+                    ocr_res = searchable_copy_batch(
                         {
                             "path": str(cleaned_tmp),
-                            "output": str(ocr_out),
-                            "expectedSha256": cleaned_sha,
-                            "backend": backend,
+                            "output_path": str(ocr_out),
+                            "backend": mapped_backend,
                         }
                     )
-                    if ocr_out.exists() and ocr_out.stat().st_size > 0:
-                        final_bytes = ocr_out.read_bytes()
-                        ocr_applied = True
-                        ocr_status = "applied"
-                        ocr_backend = str(ocr_res.get("backend") or backend)
-                    else:
-                        ocr_status = "no_output"
                 except Exception as exc:
-                    ocr_status = "unavailable"
-                    ocr_error = str(exc)[:240]
+                    raise ProductionRefusal(
+                        "OCR_FAILED",
+                        f"OCR failed while producing searchable output: {exc}",
+                    ) from exc
+                if not ocr_out.exists() or ocr_out.stat().st_size == 0:
+                    raise ProductionRefusal(
+                        "OCR_FAILED",
+                        "OCR produced no searchable output file; refusing to publish an unsearchable picture-only copy.",
+                    )
+                final_bytes = ocr_out.read_bytes()
+                ocr_applied = True
+                ocr_status = "applied"
+                ocr_backend = str(ocr_res.get("backend") or mapped_backend or "auto")
+                ocr_pages = len(ocr_res.get("pages") or [])
 
         pub = publish_output_pdf(
             output_path,
@@ -478,7 +522,8 @@ def cleanup_and_ocr_with_provenance(
                 "ocrApplied": ocr_applied,
                 "ocrStatus": ocr_status,
                 "ocrBackend": ocr_backend,
-                "ocrNote": ocr_error,
+                "ocrPagesRecognized": ocr_pages,
+                "ocrFallback": False,
             },
             **pub,
         }

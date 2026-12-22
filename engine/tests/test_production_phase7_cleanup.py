@@ -68,7 +68,6 @@ def test_cleanup_preview_protects_marks_detects_hole_punch_and_requires_confirma
         "normalizeBackground": True,
         "reduceBleedThrough": True,
         "adaptiveBw": True,
-        "curvatureCorrect": True,
     })
     assert len(prev["beforePngBase64"]) > 100
     assert len(prev["afterPngBase64"]) > 100
@@ -115,7 +114,7 @@ def test_cleanup_and_ocr_provenance_records_metadata(tmp_path: Path):
     assert out.exists()
     prov = res["provenance"]
     assert prov["sourceSha256"] == res["sourceSha256"]
-    assert prov["nativePagesPreserved"] == 1
+    assert prov["nativePagesPreserved"] == 2  # B1: native page 1 + blank vector page 2 preserved unrasterized
     assert prov["ocrAttempted"] is False
     assert prov["ocrStatus"] == "skipped"
     assert "$8,175.00" in extract_all_text(out.read_bytes())[0]

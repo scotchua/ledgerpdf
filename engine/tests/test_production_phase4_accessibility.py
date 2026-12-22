@@ -120,4 +120,18 @@ def test_repair_detects_heading_skip_and_preserves_accounting_binder(tmp_path: P
     out_b = tmp_path / "binder_tagged.pdf"
     res = repair_accessibility(fx["binderPath"], out_b, title="Accounting Regression Binder", language="en-US")
     assert res["sessionPreserved"] is True
-    assert res["afterErrors"] == 0
+    # B7: Missing alt text on scanned receipt page 3 stays an error until caller supplies real alt text.
+    remaining_codes = {f["code"] for f in res["afterFindings"]}
+    assert "IMAGE_MISSING_ALT" in remaining_codes
+    assert res["afterErrors"] >= 1
+
+    out_b_alt = tmp_path / "binder_tagged_alt.pdf"
+    res_alt = repair_accessibility(
+        fx["binderPath"],
+        out_b_alt,
+        title="Accounting Regression Binder",
+        language="en-US",
+        figure_alts={"page:3": "Scanned receipt supporting $8,175.00 balance"},
+    )
+    assert res_alt["sessionPreserved"] is True
+    assert res_alt["afterErrors"] == 0

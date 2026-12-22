@@ -433,8 +433,12 @@ def test_e3_assembly_refuses_out_of_range_page_order_and_excludes_generated_item
         "include_toc": True,
         "include_index": True,
     })
-    assert any("attachments_lost" in l for l in prev["potentialLosses"]), f"Missed attachment loss: {prev['potentialLosses']}"
-    assert any("page_labels_lost" in l for l in prev["potentialLosses"]), f"Missed page labels loss: {prev['potentialLosses']}"
+    # Stage 3 B9: Assembly now preserves source attachments and page labels!
+    assert not any("attachments_lost" in l for l in prev["potentialLosses"]), f"Unexpected attachment loss: {prev['potentialLosses']}"
+    assert not any("page_labels_lost" in l for l in prev["potentialLosses"]), f"Unexpected page labels loss: {prev['potentialLosses']}"
+    with pikepdf.open(str(good_out)) as gpdf:
+        assert "support.txt" in gpdf.attachments
+        assert "/PageLabels" in gpdf.Root
     assert not any("page_count_changed" in l for l in prev["potentialLosses"]), (
         f"Generated TOC/Index pages caused false page_count_changed loss: {prev['potentialLosses']}"
     )
@@ -767,7 +771,8 @@ def test_exhaustive_loss_matrix_all_22_ops_and_20_workflows(tmp_path: Path):
         "output": str(asm_out.resolve()),
         "include_toc": True,
     })
-    assert any("attachments_lost" in l for l in p_asm["potentialLosses"])
+    # Stage 3 B9: Attachments are now preserved by assembly (never silently dropped).
+    assert not any("attachments_lost" in l for l in p_asm["potentialLosses"])
 
     # 20. production_attachments_extract
     covered_ops.add("production_attachments_extract")

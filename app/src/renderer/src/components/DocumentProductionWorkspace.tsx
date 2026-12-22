@@ -154,11 +154,10 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
   const [cleanupBlanks, setCleanupBlanks] = useState<Record<string, unknown> | null>(null)
   const [cleanupOpts, setCleanupOpts] = useState({
     removeBorder: false,
-    reduceSpeckle: true,
+    reduceSpeckle: false,
     normalizeBackground: true,
     reduceBleedThrough: false,
-    adaptiveBw: false,
-    curvatureCorrect: false
+    adaptiveBw: false
   })
   const [cleanupPreview, setCleanupPreview] = useState<{ before: string; after: string; holePunches: number } | null>(null)
   const [confirmDestructive, setConfirmDestructive] = useState(false)
@@ -887,7 +886,6 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
                 <label><input type="checkbox" checked={cleanupOpts.normalizeBackground} onChange={(e) => setCleanupOpts((o) => ({ ...o, normalizeBackground: e.target.checked }))} /> Normalize background</label>
                 <label><input type="checkbox" checked={cleanupOpts.reduceBleedThrough} onChange={(e) => setCleanupOpts((o) => ({ ...o, reduceBleedThrough: e.target.checked }))} /> Reduce bleed-through</label>
                 <label><input type="checkbox" checked={cleanupOpts.adaptiveBw} onChange={(e) => setCleanupOpts((o) => ({ ...o, adaptiveBw: e.target.checked }))} /> Adaptive B&W</label>
-                <label><input type="checkbox" checked={cleanupOpts.curvatureCorrect} onChange={(e) => setCleanupOpts((o) => ({ ...o, curvatureCorrect: e.target.checked }))} /> Mild curvature fix</label>
               </div>
               <div className="prod-row">
                 <label><input type="checkbox" checked={confirmDestructive} onChange={(e) => setConfirmDestructive(e.target.checked)} /> I confirm potentially destructive restoration changes (native-text pages are never rasterized)</label>

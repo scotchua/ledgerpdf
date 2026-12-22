@@ -308,20 +308,22 @@ def _detect_collisions(pdf_bytes: bytes, page_index: int, mark_boxes: list[dict[
 
 
 def _strip_production_marks_from_pdf(pdf: pikepdf.Pdf, mark_id: str | None = None) -> int:
-    """Milestone 45: Remove only LedgerPDF-generated marked-content production mark streams/XObjects."""
+    """Milestone 45 / B21: Remove LedgerPDF-generated production marks, counting each page's logical mark once."""
     removed = 0
     for page in pdf.pages:
+        page_stream_removed = 0
         contents = page.obj.get("/Contents")
         if isinstance(contents, Array):
             keep = []
             for s in contents:
                 if isinstance(s, Stream) and f"/{_MARK_PROP_KEY}" in s.stream_dict:
                     if mark_id is None or mark_id == "*" or str(s.stream_dict.get(f"/{_MARK_PROP_KEY}")) == mark_id:
-                        removed += 1
+                        page_stream_removed += 1
                         continue
                 keep.append(s)
             if len(keep) != len(contents):
                 page.obj[Name("/Contents")] = Array(keep) if keep else pdf.make_stream(b"")
+        xobj_removed = 0
         res = page.obj.get("/Resources")
         if isinstance(res, Dictionary):
             xo = res.get("/XObject")
@@ -331,7 +333,8 @@ def _strip_production_marks_from_pdf(pdf: pikepdf.Pdf, mark_id: str | None = Non
                     if ks.startswith("/LPProdMark_"):
                         if mark_id is None or mark_id == "*" or ks == f"/LPProdMark_{mark_id}" or ks.startswith(f"/LPProdMark_{mark_id}_"):
                             del xo[key]
-                            removed += 1
+                            xobj_removed += 1
+        removed += page_stream_removed if page_stream_removed > 0 else xobj_removed
     return removed
 
 

@@ -187,7 +187,6 @@ const cleanupOptionsSchema = z.strictObject({
   brightness: z.number().finite().min(0.2).max(3).optional(),
   contrast: z.number().finite().min(0.2).max(3).optional(),
   adaptiveBw: z.boolean().optional(),
-  curvatureCorrect: z.boolean().optional(),
   perspectiveQuad: z.array(z.tuple([z.number().finite(), z.number().finite()])).length(4).optional()
 })
 
