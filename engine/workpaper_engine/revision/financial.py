@@ -36,6 +36,8 @@ _MONTH_NAMES = (
     r"(?:January|February|March|April|May|June|July|August|September|October|November|December|"
     r"Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\.?"
 )
+# Non-whitespace control marker (Python's \s matches \x1c-\x1f, so use \x01).
+_DATE_MARKER = "\x01"
 # Rule 1 & 2: Only `and`, `&`, `to`, `through`, or `/` may link another year after a
 # written date (never `,` or `-`), and the linked year must be a bare 4-digit year
 # (not decimals, comma-grouped, currency-prefixed, parenthesized, signed, or CR/DR).
@@ -44,15 +46,27 @@ _LINKED_YEAR = (
     r"(?:FY\s*)?(?:19|20)\d{2}"
     r"(?!\.\d)(?!\d)(?!,\d)(?!\s*\))(?!\s+(?:CR|DR)\b)"
 )
+_WRITTEN_FULL_DATE = (
+    rf"(?:\b{_MONTH_NAMES}\s+(?:0?[1-9]|[12]\d|3[01])(?:st|nd|rd|th)?,?\s+(?:19|20)\d{{2}}(?!\.\d)(?!\d)"
+    rf"|\b(?:0?[1-9]|[12]\d|3[01])(?:st|nd|rd|th)?\s+{_MONTH_NAMES},?\s+(?:19|20)\d{{2}}(?!\.\d)(?!\d))"
+)
+_NUMERIC_FULL_DATE = (
+    r"(?:(?<![\d/])(?<!\d\.)(?:0?[1-9]|1[0-2])/(?:0?[1-9]|[12]\d|3[01])/(?:(?:19|20)\d{2}|\d{2})(?![\d/])(?!\.\d)"
+    r"|(?<![\d/-])(?<!\d\.)(?:0?[1-9]|1[0-2])-(?:0?[1-9]|[12]\d|3[01])-(?:(?:19|20)\d{2}|\d{2})(?![\d/-])(?!\.\d)"
+    r"|(?<![\d/-])(?<!\d\.)(?:19|20)\d{2}-(?:0?[1-9]|1[0-2])-(?:0?[1-9]|[12]\d|3[01])(?![\d/-])(?!\.\d))"
+)
+_SINGLE_FULL_DATE = rf"(?:{_WRITTEN_FULL_DATE}|{_NUMERIC_FULL_DATE})"
+_YEARLESS_DATE = (
+    rf"(?:\b{_MONTH_NAMES}\s+(?:0?[1-9]|[12]\d|3[01])(?:st|nd|rd|th)?\b"
+    rf"|\b(?:0?[1-9]|[12]\d|3[01])(?:st|nd|rd|th)?\s+{_MONTH_NAMES}\b"
+    rf"|(?<![\d/])(?<!\d\.)(?:0?[1-9]|1[0-2])/(?:0?[1-9]|[12]\d|3[01])(?![\d/])(?!\.\d))"
+)
+_RANGE_CONN = r"(?:\s*[-–]\s*|\s+(?:to|through)\s+)"
 _FULL_DATE_RE = re.compile(
     rf"""
-    \b{_MONTH_NAMES}\s+(?:0?[1-9]|[12]\d|3[01])(?:st|nd|rd|th)?,?\s+(?:19|20)\d{{2}}
-        (?!\.\d)(?!\d)(?:{_LINKED_YEAR})*
-    | \b(?:0?[1-9]|[12]\d|3[01])(?:st|nd|rd|th)?\s+{_MONTH_NAMES},?\s+(?:19|20)\d{{2}}
-        (?!\.\d)(?!\d)(?:{_LINKED_YEAR})*
-    | (?<![\d/-])(?<!\d\.)(?:0?[1-9]|1[0-2])/(?:0?[1-9]|[12]\d|3[01])/(?:(?:19|20)\d{{2}}|\d{{2}})(?![\d/-])(?!\.\d)
-    | (?<![\d/-])(?<!\d\.)(?:0?[1-9]|1[0-2])-(?:0?[1-9]|[12]\d|3[01])-(?:(?:19|20)\d{{2}}|\d{{2}})(?![\d/-])(?!\.\d)
-    | (?<![\d/-])(?<!\d\.)(?:19|20)\d{{2}}-(?:0?[1-9]|1[0-2])-(?:0?[1-9]|[12]\d|3[01])(?![\d/-])(?!\.\d)
+    (?:{_SINGLE_FULL_DATE}|{_YEARLESS_DATE}){_RANGE_CONN}(?:{_SINGLE_FULL_DATE})
+    | (?:{_WRITTEN_FULL_DATE})(?:{_LINKED_YEAR})*
+    | (?:{_NUMERIC_FULL_DATE})
     """,
     re.VERBOSE | re.I,
 )
@@ -73,9 +87,10 @@ _PERIOD_ONLY_TOKEN_RE = re.compile(
 
 def _is_period_only_row(cleaned_line: str) -> bool:
     """Return True if the line (after stripping full dates) contains only years/periods."""
-    if not cleaned_line.strip():
+    stripped = re.sub(r"\(\s*\)", " ", cleaned_line.replace(_DATE_MARKER, " "))
+    if not stripped.strip():
         return True
-    residual = _PERIOD_ONLY_TOKEN_RE.sub("", cleaned_line)
+    residual = _PERIOD_ONLY_TOKEN_RE.sub("", stripped)
     return residual == ""
 
 
@@ -164,8 +179,9 @@ def _extract_schedule_row(line: str, row_index: int) -> dict[str, Any] | None:
     stripped = line.strip()
     if not stripped:
         return None
-    # Step 1: Drop full calendar dates (including day and trailing linked years).
-    cleaned = re.sub(r"\s+", " ", _FULL_DATE_RE.sub(" ", stripped)).strip()
+    # Step 1: Drop full calendar dates and ranges, leaving a neutral marker so a dash
+    # before a removed date never becomes the sign of a following amount (RF-21).
+    cleaned = re.sub(r"\s+", " ", _FULL_DATE_RE.sub(f" {_DATE_MARKER} ", stripped)).strip()
     # Step 2: Skip rows made solely of years or periods (e.g. "2025 2024", "Tax year 2025").
     if _is_period_only_row(cleaned):
         return None
@@ -193,7 +209,9 @@ def _extract_schedule_row(line: str, row_index: int) -> dict[str, Any] | None:
     if not tokens:
         return None
 
-    label = re.sub(r"\s+", " ", cleaned[:tokens[0][0]]).strip(" ,.:-")
+    raw_label = cleaned[:tokens[0][0]].replace(_DATE_MARKER, " ")
+    raw_label = re.sub(r"\(\s*\)", " ", raw_label)
+    label = re.sub(r"\s+", " ", raw_label).strip(" ,.:-")
     if not label:
         return None
     parsed = [parse_exact_amount(tok) for _, _, tok in tokens]
