@@ -611,7 +611,10 @@ def diff_inventories(
             losses.append(f"document_properties_changed: {', '.join(changed_props)}")
 
         if before["hasSession"] and not after["hasSession"]:
-            losses.append("embedded_ledgerpdf_session_lost: yes -> no")
+            losses.append(
+                "embedded_ledgerpdf_session_lost: This copy keeps your marks as comments "
+                "but can no longer be edited as a LedgerPDF binder. Your original is unchanged."
+            )
 
     if after["pageCount"] != before["pageCount"]:
         losses.append(f"page_count_changed: {before['pageCount']} -> {after['pageCount']}")

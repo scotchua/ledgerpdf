@@ -39,6 +39,19 @@ from workpaper_engine.production.standards import convert_pdfa, inspect_standard
 from workpaper_engine.production.workflows import run_workflow
 
 
+def _min_pool_3x3(arr: np.ndarray) -> np.ndarray:
+    """Fast pure-NumPy 3x3 morphological erosion (min) to tolerate 1px JPEG/antialias shifts."""
+    padded = np.pad(arr, 1, mode="edge")
+    h, w = arr.shape
+    out = padded[1 : h + 1, 1 : w + 1].copy()
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            if dy == 0 and dx == 0:
+                continue
+            np.minimum(out, padded[1 + dy : h + 1 + dy, 1 + dx : w + 1 + dx], out=out)
+    return out
+
+
 def verify_output_not_blank_and_matches(
     src_bytes: bytes,
     out_bytes: bytes,
@@ -47,6 +60,8 @@ def verify_output_not_blank_and_matches(
     expect_same_page_count: bool = True,
     expect_annotations_preserved: bool = True,
     max_page_mad: float | None = 0.08,
+    grid_rows: int = 12,
+    grid_cols: int = 8,
     label: str = "",
 ) -> tuple[bool, str]:
     """C12/W5: Verify output opens, matches page count, preserves EVERY page's ink & annotations, and keeps text."""
@@ -81,13 +96,47 @@ def verify_output_not_blank_and_matches(
         out_ink = float(np.mean(out_arr < 235))
         if src_ink > 0.001 and out_ink <= 0.0002:
             return False, f"blank_output_detected ({label} p.{pg_i + 1}): src_ink={src_ink:.5f} out_ink={out_ink:.5f}"
-        # Y6: Catch large visual alterations (e.g., covering 55% of a page) on EVERY page!
+        # Y6/V1: Compare every page in a grid (12x8 >= 4x4) and judge the worst cell.
+        # Catches white boxes covering a region OR erasing a single figure while tolerating 1px JPEG shifts.
         if max_page_mad is not None and expect_same_page_count:
             if out_arr.shape != src_arr.shape:
-                out_cmp = np.asarray(Image.fromarray(out_arr).resize((src_arr.shape[1], src_arr.shape[0])), dtype=np.float32)
+                out_cmp_u8 = np.asarray(Image.fromarray(out_arr).resize((src_arr.shape[1], src_arr.shape[0])), dtype=np.uint8)
             else:
-                out_cmp = out_arr.astype(np.float32)
-            mad = float(np.mean(np.abs(src_arr.astype(np.float32) - out_cmp))) / 255.0
+                out_cmp_u8 = out_arr
+            h_px, w_px = src_arr.shape
+            src_dark = src_arr < 215
+            out_near = _min_pool_3x3(out_cmp_u8) < 232
+            lost_ink = src_dark & (~out_near)
+            out_dark = out_cmp_u8 < 215
+            src_near = _min_pool_3x3(src_arr) < 232
+            added_ink = out_dark & (~src_near)
+
+            rows = max(4, grid_rows)
+            cols = max(4, grid_cols)
+            for r in range(rows):
+                y0 = (r * h_px) // rows
+                y1 = ((r + 1) * h_px) // rows
+                for c in range(cols):
+                    x0 = (c * w_px) // cols
+                    x1 = ((c + 1) * w_px) // cols
+                    cell_area = max(1, (y1 - y0) * (x1 - x0))
+                    s_cnt = int(src_dark[y0:y1, x0:x1].sum())
+                    if s_cnt >= 10:
+                        lost_cnt = int(lost_ink[y0:y1, x0:x1].sum())
+                        lost_ratio = lost_cnt / s_cnt
+                        if lost_cnt >= 10 and lost_ratio >= 0.05:
+                            return False, (
+                                f"cell_ink_lost ({label} p.{pg_i + 1} cell {r},{c}): "
+                                f"lost={lost_cnt}/{s_cnt} ({lost_ratio:.2%})"
+                            )
+                    add_cnt = int(added_ink[y0:y1, x0:x1].sum())
+                    if add_cnt >= 120 and (add_cnt / cell_area) >= 0.08:
+                        return False, (
+                            f"cell_ink_added ({label} p.{pg_i + 1} cell {r},{c}): "
+                            f"added={add_cnt}/{cell_area} ({add_cnt / cell_area:.2%})"
+                        )
+
+            mad = float(np.mean(np.abs(src_arr.astype(np.float32) - out_cmp_u8.astype(np.float32)))) / 255.0
             if mad > max_page_mad:
                 return False, f"page_content_changed ({label} p.{pg_i + 1}): mad={mad:.4f} > {max_page_mad:.4f}"
 

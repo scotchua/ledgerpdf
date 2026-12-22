@@ -29,13 +29,15 @@ from workpaper_engine.production.workflows import (
 
 
 def _embedded_font_mixed_doc(path: Path) -> Path:
+    import reportlab
     candidates = [
         Path(__file__).resolve().parents[2] / "app" / "src" / "renderer" / "public" / "pdfjs" / "standard_fonts" / "LiberationSans-Regular.ttf",
         Path(__file__).resolve().parents[2] / "app" / "node_modules" / "pdfjs-dist" / "standard_fonts" / "LiberationSans-Regular.ttf",
+        Path(reportlab.__file__).parent / "fonts" / "Vera.ttf",
     ]
     fp = next((p for p in candidates if p.is_file()), None)
     if fp is None:
-        pytest.skip("LiberationSans-Regular.ttf not present")
+        pytest.skip("No embedded TTF test font present")
     if "WFTestSans" not in pdfmetrics.getRegisteredFontNames():
         pdfmetrics.registerFont(TTFont("WFTestSans", str(fp)))
 

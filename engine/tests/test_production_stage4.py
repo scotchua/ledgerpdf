@@ -27,9 +27,11 @@ sys.path.insert(0, str(REPO_ROOT / "tools" / "production_validation"))
 
 
 def _embedded_font_name() -> str:
+    import reportlab
     candidates = [
         REPO_ROOT / "app" / "src" / "renderer" / "public" / "pdfjs" / "standard_fonts" / "LiberationSans-Regular.ttf",
         REPO_ROOT / "app" / "node_modules" / "pdfjs-dist" / "standard_fonts" / "LiberationSans-Regular.ttf",
+        Path(reportlab.__file__).parent / "fonts" / "Vera.ttf",
         Path("/System/Library/Fonts/Supplemental/Arial.ttf"),
     ]
     fp = next((p for p in candidates if p.is_file()), None)

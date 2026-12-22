@@ -12,6 +12,7 @@ import pikepdf
 from pikepdf import Array, Dictionary, Name, Stream
 from PIL import Image
 
+from .. import session_store
 from .common import (
     ProductionRefusal,
     detect_form_widgets,
@@ -668,6 +669,12 @@ def crop_pages_batch(
     }
 
 
+SESSION_DROPPED_MESSAGE = (
+    "This copy keeps your marks as comments but can no longer be edited as a "
+    "LedgerPDF binder. Your original is unchanged."
+)
+
+
 def _resolve_target_size(target_size: str | list[float] | tuple[float, float]) -> tuple[float, float]:
     if isinstance(target_size, str):
         key = target_size.strip().lower()
@@ -705,6 +712,7 @@ def normalize_page_sizes(
         had_session = has_embedded_session(pdf)
         selected = set(parse_page_ranges(page_range, len(pdf.pages)))
         placed: list[dict[str, Any]] = []
+        any_page_changed = False
 
         for idx, page in enumerate(pdf.pages):
             if idx not in selected:
@@ -758,6 +766,28 @@ def normalize_page_sizes(
             tx = target_rx0 - raw_s * raw_cb_x0
             ty = target_ry0 - raw_s * raw_cb_y0
             mat = (raw_s, 0.0, 0.0, raw_s, tx, ty)
+            unchanged = (
+                abs(raw_tw - (raw_cb_x1 - raw_cb_x0)) < 0.5
+                and abs(raw_th - (raw_cb_y1 - raw_cb_y0)) < 0.5
+                and abs(raw_cb_x0) < 0.5
+                and abs(raw_cb_y0) < 0.5
+                and abs(raw_s - 1.0) < 1e-4
+                and abs(tx) < 0.5
+                and abs(ty) < 0.5
+                and abs(uu - 1.0) < 1e-4
+            )
+            if unchanged:
+                placed.append({
+                    "page": idx + 1,
+                    "targetSizePt": [round(tw, 2), round(th, 2)],
+                    "scale": round(scale, 4),
+                    "offsetPt": [round(dx, 2), round(dy, 2)],
+                    "userUnit": uu,
+                    "sourceRotate": rot,
+                    "changed": False,
+                })
+                continue
+            any_page_changed = True
 
             clip_cmd = f"q {_fmt_mat(mat)} cm {raw_cb_x0:.4f} {raw_cb_y0:.4f} {(raw_cb_x1 - raw_cb_x0):.4f} {(raw_cb_y1 - raw_cb_y0):.4f} re W n\n"
             old_c = page.obj.get("/Contents")
@@ -792,8 +822,12 @@ def normalize_page_sizes(
                 "offsetPt": [round(dx, 2), round(dy, 2)],
                 "userUnit": uu,
                 "sourceRotate": rot,
+                "changed": True,
             })
 
+        session_dropped = bool(had_session and any_page_changed)
+        if session_dropped:
+            session_store.strip_embedded_session(pdf)
         out_bytes = save_pdf_bytes(pdf)
     pub = publish_output_pdf(output_path, out_bytes, expected_source_path=source_path, expected_source_sha256=digest)
     return {
@@ -802,7 +836,9 @@ def normalize_page_sizes(
         "targetSize": target_size,
         "unpreservedLinks": [],
         "unpreservedBookmarks": [],
-        "sessionNotice": "Embedded binder session is preserved on source; normalized copy is a separate derivative." if had_session else None,
+        "sessionPreserved": (not had_session) or (not any_page_changed),
+        "sessionDropped": session_dropped,
+        "sessionNotice": SESSION_DROPPED_MESSAGE if session_dropped else None,
         "pages": placed,
         **pub,
     }
@@ -891,6 +927,7 @@ def deskew_scanned_pages(
     data, digest = read_snapshot(source_path, expected_sha256=expected_sha256, operation="Deskew scanned pages")
     with open_pdf_bytes(data) as pdf:
         refuse_if_signed(pdf, "deskewing")
+        had_session = has_embedded_session(pdf)
         reports: list[dict[str, Any]] = []
         for idx, page in enumerate(pdf.pages):
             if _page_has_native_text(page, data, idx):
@@ -948,9 +985,20 @@ def deskew_scanned_pages(
                 "unmovedAnnotations": unmoved_annots,
                 **skew,
             })
+        any_page_changed = any(r.get("applied") for r in reports)
+        session_dropped = bool(had_session and any_page_changed)
+        if session_dropped:
+            session_store.strip_embedded_session(pdf)
         out_bytes = save_pdf_bytes(pdf)
     pub = publish_output_pdf(output_path, out_bytes, expected_source_path=source_path, expected_source_sha256=digest)
-    return {"sourceSha256": digest, "pages": reports, **pub}
+    return {
+        "sourceSha256": digest,
+        "pages": reports,
+        "sessionPreserved": (not had_session) or (not any_page_changed),
+        "sessionDropped": session_dropped,
+        "sessionNotice": SESSION_DROPPED_MESSAGE if session_dropped else None,
+        **pub,
+    }
 
 
 def impose_nup(

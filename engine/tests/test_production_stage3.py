@@ -37,9 +37,11 @@ from workpaper_engine.production.preview import preview_production_operation
 
 
 def _find_sans_font() -> Path:
+    import reportlab
     candidates = [
         Path(__file__).resolve().parents[2] / "app" / "src" / "renderer" / "public" / "pdfjs" / "standard_fonts" / "LiberationSans-Regular.ttf",
         Path(__file__).resolve().parents[2] / "app" / "node_modules" / "pdfjs-dist" / "standard_fonts" / "LiberationSans-Regular.ttf",
+        Path(reportlab.__file__).parent / "fonts" / "Vera.ttf",
         Path("/System/Library/Fonts/Supplemental/Arial.ttf"),
         Path("/Library/Fonts/Arial.ttf"),
     ]

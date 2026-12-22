@@ -932,7 +932,7 @@ def run_workflow(
                     _record_pdf_step(dest, stype, si, r.get("outputSha256"))
                     step_results.append({"step": stype, "pagesMarked": r["pagesMarked"], "collisionCount": r["collisionCount"]})
                 elif stype == "bates":
-                    dest = _skip_or_fail_middle(_resolve_dest(out_dir, f"{filename_prefix}{f.stem}{filename_suffix}_s{si}.pdf", collision_policy))
+                    dest = _skip_or_fail_required(_resolve_dest(out_dir, f"{filename_prefix}{f.stem}{filename_suffix}_s{si}.pdf", collision_policy))
                     if dest is None:
                         continue
                     r = apply_production_marks(cur_file, dest, bates={"prefix": step.get("prefix", "PROD-"), "start": bates_cursor, "digits": int(step.get("digits", 6)), "position": step.get("position", "bottom_right")}, expected_sha256=cur_sha)

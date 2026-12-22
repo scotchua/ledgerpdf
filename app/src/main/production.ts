@@ -399,14 +399,12 @@ export function registerProductionIpc({
     if (!(PRODUCTION_WRITE_OPS as readonly string[]).includes(operation)) {
       return { ok: false, code: 'UNKNOWN_OPERATION', error: `Unsupported write operation: ${operation}` }
     }
-    if (taskId && cancelledTasks.has(taskId)) {
-      cancelledTasks.delete(taskId)
-      return { ok: false, code: 'CANCELLED', error: 'Operation cancelled by user.' }
-    }
     const op = operation as ProductionWriteOp
     let taskController: AbortController | undefined
     let resolveTaskDone: (() => void) | undefined
     if (taskId) {
+      // V2: Forget any stale cancelled flag when a brand-new run starts with this taskId.
+      cancelledTasks.delete(taskId)
       taskController = new AbortController()
       const done = new Promise<void>((res) => { resolveTaskDone = res })
       activeTasks.set(taskId, { controller: taskController, done })
@@ -637,9 +635,10 @@ export function registerProductionIpc({
 
   ipcMain.handle('production:cancel', async (event, taskId: string) => {
     assertTrusted(event)
-    if (taskId) cancelledTasks.add(taskId)
     const entry = activeTasks.get(taskId)
     const flag = entry?.flagFile ?? cancelFlags.get(taskId)
+    // V2: Only record cancelledTasks for an actually known/active run.
+    if (taskId && (entry || flag)) cancelledTasks.add(taskId)
     if (flag) {
       try { writeFileSync(flag, 'cancel\n', 'utf-8') } catch { /* ignore */ }
     }

@@ -511,7 +511,15 @@ def test_e5_e7_detects_alt_text_loss_tag_count_drop_and_changed_properties(tmp_p
     # Real PDF/A conversion explicitly changing Author on an embedded-font PDF must be reported!
     from reportlab.pdfbase import pdfmetrics
     from reportlab.pdfbase.ttfonts import TTFont
-    ttf = Path(__file__).resolve().parents[2] / "app" / "src" / "renderer" / "public" / "pdfjs" / "standard_fonts" / "LiberationSans-Regular.ttf"
+    import reportlab
+    ttf_candidates = [
+        Path(__file__).resolve().parents[2] / "app" / "src" / "renderer" / "public" / "pdfjs" / "standard_fonts" / "LiberationSans-Regular.ttf",
+        Path(__file__).resolve().parents[2] / "app" / "node_modules" / "pdfjs-dist" / "standard_fonts" / "LiberationSans-Regular.ttf",
+        Path(reportlab.__file__).parent / "fonts" / "Vera.ttf",
+    ]
+    ttf = next((p for p in ttf_candidates if p.is_file()), None)
+    if ttf is None:
+        pytest.skip("No embedded TTF test font present")
     if "LPLibSansR3" not in pdfmetrics.getRegisteredFontNames():
         pdfmetrics.registerFont(TTFont("LPLibSansR3", str(ttf)))
     emb = tmp_path / "emb_author.pdf"

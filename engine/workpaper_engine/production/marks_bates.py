@@ -452,20 +452,29 @@ def _apply_marks_to_bytes(
         refuse_if_signed(pdf, "applying production marks")
         had_session = has_embedded_session(pdf)
         removed_count = 0
+        def _band_has_text(band_obj: Any) -> bool:
+            return isinstance(band_obj, dict) and any(str(v or "").strip() for v in band_obj.values())
+
         applied_kinds: set[str] = set()
         if header_footer_cfg:
-            if any(header_footer_cfg.get(k) for k in ("header", "firstPageHeader", "oddHeader", "evenHeader")):
+            nested_hf = header_footer_cfg.get("headerFooter") if isinstance(header_footer_cfg.get("headerFooter"), dict) else {}
+            if any(_band_has_text(header_footer_cfg.get(k)) for k in ("header", "firstPageHeader", "oddHeader", "evenHeader")) or _band_has_text(nested_hf.get("header")):
                 applied_kinds.add("header")
-            if any(header_footer_cfg.get(k) for k in ("footer", "firstPageFooter", "oddFooter", "evenFooter")):
+            if any(_band_has_text(header_footer_cfg.get(k)) for k in ("footer", "firstPageFooter", "oddFooter", "evenFooter")) or _band_has_text(nested_hf.get("footer")):
                 applied_kinds.add("footer")
         if watermark_cfg:
-            applied_kinds.add("watermark")
+            wm_kind = str(watermark_cfg.get("kind", "text"))
+            if wm_kind != "text" or str(watermark_cfg.get("text", "") or "").strip():
+                applied_kinds.add("watermark")
         if bates_cfg:
             applied_kinds.add("bates")
         collision_src_data = src_data
         if replace_existing_mark_id is not None:
-            tk = applied_kinds if replace_existing_mark_id == "*" else None
-            removed_count = _strip_production_marks_from_pdf(pdf, replace_existing_mark_id, target_kinds=tk)
+            if replace_existing_mark_id == "*" and not applied_kinds:
+                removed_count = 0
+            else:
+                tk = applied_kinds if replace_existing_mark_id == "*" else None
+                removed_count = _strip_production_marks_from_pdf(pdf, replace_existing_mark_id, target_kinds=tk)
             if removed_count > 0:
                 # P10: Run collision detection against the stripped document so replaced marks never collide with themselves!
                 collision_src_data = save_pdf_bytes(pdf)
@@ -522,9 +531,44 @@ def _apply_marks_to_bytes(
                         band, slot = bates_pos.split("_", 1) if "_" in bates_pos else ("footer", "right")
                         band = "header" if band in ("top", "header") else "footer"
                         slot = slot if slot in ("left", "center", "right") else "right"
+                        hf_font_size = max(5.0, min(72.0, float((hf_layout or {}).get("fontSize", 8.5))))
+                        hf_margin_x = max(12.0, float((hf_layout or {}).get("marginX", 36.0)))
+                        hf_margin_y = max(10.0, float((hf_layout or {}).get("marginY", 22.0)))
+                        hf_line_gap = hf_font_size * 1.25
+                        existing_raw = str(((hf_layout or {}).get(band) or {}).get(slot, "") or "")
+                        existing_lines = [ln for ln in existing_raw.splitlines() if ln.strip()]
+                        bates_font_size = 8.5
+                        if existing_lines:
+                            bates_margin_y = hf_margin_y + len(existing_lines) * hf_line_gap + 3.0
+                        else:
+                            bates_margin_y = hf_margin_y
+                        # Z2: Verify horizontal and vertical clearance inside the page before drawing.
+                        bates_font = _pick_font_for_text(bates_str, "Helvetica")
+                        bates_tw = pdfmetrics.stringWidth(bates_str, bates_font, bates_font_size)
+                        other_band = "header" if band == "footer" else "footer"
+                        other_raw = str(((hf_layout or {}).get(other_band) or {}).get(slot, "") or "")
+                        other_lines = [ln for ln in other_raw.splitlines() if ln.strip()]
+                        horiz_ok = bates_tw <= (disp_w - 2.0 * hf_margin_x)
+                        if band == "footer":
+                            bates_bottom = bates_margin_y
+                            bates_top = bates_margin_y + bates_font_size + 1.5
+                            ceiling = (disp_h - hf_margin_y - len(other_lines) * hf_line_gap - 2.0) if other_lines else (disp_h - 6.0)
+                            vert_ok = bates_bottom >= 6.0 and bates_top <= ceiling
+                        else:
+                            bates_bottom = disp_h - bates_margin_y - bates_font_size
+                            bates_top = disp_h - bates_margin_y + 1.5
+                            floor_y = (hf_margin_y + len(other_lines) * hf_line_gap + 2.0) if other_lines else 6.0
+                            vert_ok = bates_bottom >= floor_y and bates_top <= disp_h - 6.0
+                        if not (horiz_ok and vert_ok):
+                            raise ProductionRefusal(
+                                "MARK_CORNER_NO_SPACE",
+                                f"Bates number does not fit alongside {band} text at {bates_pos} on page {idx + 1}.",
+                            )
                         bates_only_layout = {
-                            "fontSize": 8.5,
+                            "fontSize": bates_font_size,
                             "color": "#222222",
+                            "marginX": hf_margin_x,
+                            "marginY": bates_margin_y,
                             "header": {slot: bates_str} if band == "header" else {},
                             "footer": {slot: bates_str} if band == "footer" else {},
                         }

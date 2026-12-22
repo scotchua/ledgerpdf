@@ -95,14 +95,16 @@ def _make_image_pdf(path: Path, *, duplicate_pages: int = 3, add_thumbnail: bool
 
 
 def _make_duplicate_font_pdf(path: Path) -> Path:
+    import reportlab
     candidates = [
         Path(__file__).resolve().parents[1] / "workpaper_engine" / "reference_fonts" / "LiberationSans-Regular.ttf",
         Path(__file__).resolve().parents[2] / "app" / "src" / "renderer" / "public" / "pdfjs" / "standard_fonts" / "LiberationSans-Regular.ttf",
         Path(__file__).resolve().parents[2] / "app" / "node_modules" / "pdfjs-dist" / "standard_fonts" / "LiberationSans-Regular.ttf",
+        Path(reportlab.__file__).parent / "fonts" / "Vera.ttf",
     ]
     font_path = next((p for p in candidates if p.is_file()), None)
     if font_path is None:
-        pytest.skip("LiberationSans-Regular.ttf not present")
+        pytest.skip("No embedded TTF test font present")
     c = canvas.Canvas(str(path), pagesize=letter, invariant=1)
     c.drawString(54, 720, "Font dedup test $1,234.56")
     c.showPage()
