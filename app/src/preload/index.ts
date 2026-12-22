@@ -34,6 +34,12 @@ import type { PdfAExportResult } from '../shared/pdfa-export'
 import type { TextRedactionApplyResult, TextRedactionMatch, TextRedactionSearchResult } from '../shared/text-redaction'
 import type { CommentStatusResult, ReviewStatusValue, XfdfExportResult, XfdfImportResult } from '../shared/comment-exchange'
 import type { SignatureValidationResult } from '../shared/pdf-signatures'
+import type {
+  ProductionHandoffItem,
+  ProductionPreferences,
+  ProductionPreviewToken,
+  ProductionResult
+} from '../shared/production'
 
 /**
  * The entire surface the renderer gets. Everything is an explicit,
@@ -74,6 +80,32 @@ const api = {
     ipcRenderer.invoke('documentIntelligence:invoke', { tool, args }),
   docIntelRenderPage: (filePath: string, pageIndex: number): Promise<Record<string, unknown>> =>
     ipcRenderer.invoke('documentIntelligence:renderPage', { path: filePath, pageIndex }),
+
+  /** Professional PDF Production Platform IPC surface (M121-M135). */
+  productionChooseFile: (): Promise<{ path: string; name: string; sha256: string } | null> =>
+    ipcRenderer.invoke('production:chooseFile'),
+  productionChooseFiles: (): Promise<Array<{ path: string; name: string; sha256: string }>> =>
+    ipcRenderer.invoke('production:chooseFiles'),
+  productionChooseSave: (payload?: { suggestedName?: string; sourcePath?: string }): Promise<{ path: string; name: string; exists: boolean } | null> =>
+    ipcRenderer.invoke('production:chooseSave', payload),
+  productionChooseDir: (): Promise<{ path: string; name: string } | null> =>
+    ipcRenderer.invoke('production:chooseDir'),
+  productionInspect: (operation: string, args?: Record<string, unknown>): Promise<ProductionResult> =>
+    ipcRenderer.invoke('production:inspect', operation, args),
+  productionPreview: (operation: string, args?: Record<string, unknown>): Promise<ProductionResult<ProductionPreviewToken>> =>
+    ipcRenderer.invoke('production:preview', operation, args),
+  productionExecute: (operation: string, args?: Record<string, unknown>, taskId?: string): Promise<ProductionResult> =>
+    ipcRenderer.invoke('production:execute', operation, args, taskId),
+  productionCancel: (taskId: string): Promise<{ ok: boolean; cancelled: boolean }> =>
+    ipcRenderer.invoke('production:cancel', taskId),
+  productionPrefsGet: (): Promise<ProductionPreferences> =>
+    ipcRenderer.invoke('production:prefsGet'),
+  productionPrefsSet: (partial: Partial<ProductionPreferences>): Promise<ProductionPreferences> =>
+    ipcRenderer.invoke('production:prefsSet', partial),
+  productionHandoffList: (): Promise<ProductionHandoffItem[]> =>
+    ipcRenderer.invoke('production:handoffList'),
+  productionHandoffResolve: (id: string, decision: 'approved' | 'rejected', note?: string): Promise<{ ok: boolean; item?: ProductionHandoffItem; error?: string }> =>
+    ipcRenderer.invoke('production:handoffResolve', id, decision, note),
 
   /** Open dialog; returns chosen paths (also authorizes them). PDFs or images. */
   openPdfs: (): Promise<string[]> => ipcRenderer.invoke('dialog:openPdfs'),

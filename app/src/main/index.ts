@@ -75,6 +75,7 @@ import { registerTextHighlightIpc } from './text-highlight'
 import { registerCommentReplyIpc } from './comment-reply'
 import { registerComparePagesIpc } from './compare-pages'
 import { registerDocumentIntelligenceIpc } from './document-intelligence'
+import { registerProductionIpc } from './production'
 import { registerPdfAccessibilityIpc } from './pdf-accessibility'
 import { registerRecipientPagePreviewIpc } from './recipient-page-preview'
 import { checkedIndexPreview, parseIndexPlan } from '../shared/bookmark-index'
@@ -1182,6 +1183,13 @@ function registerIpc(): void {
     runEngine,
     dialog,
     readApprovedRoots: readAgentRoots,
+    defaultDir: defaultSaveDir,
+    hiddenDevTest: isDev && backgroundTest
+  })
+  registerProductionIpc({
+    assertTrusted: assertTrustedIpc,
+    runEngine,
+    dialog,
     defaultDir: defaultSaveDir,
     hiddenDevTest: isDev && backgroundTest
   })

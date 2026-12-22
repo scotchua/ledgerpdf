@@ -321,6 +321,11 @@ def handle(command: dict) -> dict:
     if cmd == "table_export":
         from .table_export import table_export
         return {"ok": True, "result": table_export(command)}
+    if isinstance(cmd, str) and cmd.startswith("production_"):
+        from .production.cli_dispatch import handle_production_command
+        handled = handle_production_command(command)
+        if handled is not None:
+            return handled
     return {"ok": False, "error": f"unknown cmd: {cmd!r}"}
 
 

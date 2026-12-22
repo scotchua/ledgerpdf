@@ -17,6 +17,7 @@ export const APP_MENU_ACTIONS = [
   'rotate-right',
   'review',
   'document-intelligence',
+  'document-production',
   'shortcuts'
 ] as const
 

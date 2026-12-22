@@ -98,6 +98,7 @@ export function buildAppMenuTemplate({
   const viewSubmenu: MenuItemConstructorOptions[] = [
     item('Review Binder', 'review'),
     item('Document Intelligence…', 'document-intelligence'),
+    item('Document Production…', 'document-production', 'CmdOrCtrl+Shift+M'),
     { type: 'separator' },
     { role: 'togglefullscreen' }
   ]
