@@ -797,6 +797,9 @@ export default function App(): React.JSX.Element {
         (res.reversed ? ` Reversed ${res.reversed} page move or rotation change(s).` : '') +
         (res.structural.length
           ? ` ${res.structural.length} structural change(s) could not be undone.`
+          : '') +
+        (res.retired
+          ? ` ${res.retired} page move or rotation change(s) left alone after an earlier undo.`
           : '')
       apply(res.session, note)
     },
@@ -1020,17 +1023,18 @@ export default function App(): React.JSX.Element {
    * See `navIntent`. Everything else that moves the view is a user action, so
    * `lastUserInput` was just bumped and the pin — if any — clears here at once.
    */
-  const onScrolledToPage = useCallback((id: string) => {
+  const onScrolledToPage = useCallback((id: string): boolean => {
     // Same-page panning and zooming do not choose a different Find target.
     if (id === currentIdRef.current) {
       if (navIntent.current === id) navIntent.current = null
-      return
+      return false
     }
     const pinned = navIntent.current
-    if (pinned && id !== pinned && Date.now() - lastUserInput.current > FOLLOW_IDLE_MS) return
+    if (pinned && id !== pinned && Date.now() - lastUserInput.current > FOLLOW_IDLE_MS) return false
     navIntent.current = null
     cancelFindSelection()
     setCurrentId(id)
+    return true
   }, [cancelFindSelection])
 
   // ------------------------------------------------------------------ import

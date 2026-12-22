@@ -204,6 +204,10 @@ export interface JournalEntry {
    * exactly what the change left; a rotation is reversed by the opposite turn.
    */
   undo?: StructuralUndo
+  /** On a `revert_run` entry: the run it reverted. See `retiredEntryIds`. */
+  reverted?: string
+  /** On a `revert_run` entry: the ids of the structural entries it reversed. */
+  reversed?: string[]
   /** Present for a file-producing action whose exact bytes matter later. */
   artifact?: JournalArtifact
 }
@@ -1669,21 +1673,35 @@ export function record(
  * the rest changed the binder rather than adding something removable, so they
  * survive and are reported instead of being silently left behind.
  *
- * `structural` in the result lists only the changes that were NOT undone.
+ * Each structural change gets one chance. A revert settles every one the run had
+ * made by then, reversed or skipped, so a page order that later happens to match
+ * cannot reopen an old reversal (see `retiredEntryIds`).
+ *
+ * `structural` in the result lists the changes that were NOT undone. `retired`
+ * counts moves and rotations an earlier revert settled without a record that it
+ * reversed them; they are left alone, not replayed.
  */
 export function revertRun(
   session: Session,
   run: string
-): { session: Session; removed: number; reversed: number; structural: JournalEntry[] } {
+): { session: Session; removed: number; reversed: number; retired: number; structural: JournalEntry[] } {
   const removed = revertibleRunItems(session, run)
   const drop = <T extends Provenance>(xs: T[] | undefined): T[] | undefined =>
     xs ? xs.filter((x) => x.run !== run) : xs
+  const settled = retiredEntryIds(session)
+  const alreadyReversed = reversedEntryIds(session)
   const runStructural = (session.journal ?? []).filter((e) => e.run === run && e.structural)
   const structural: JournalEntry[] = []
+  const reversedIds: string[] = []
   let reversed = 0
+  let retired = 0
   let pagesNow = session
   for (const entry of [...runStructural].reverse()) {
     const undo = entry.undo
+    if (undo && settled.has(entry.id)) {
+      if (!alreadyReversed.has(entry.id)) retired++
+      continue
+    }
     // A saved binder is untrusted input: check the recorded inverse's shape.
     if (undo?.kind === 'rotate' && Array.isArray(undo.pageIds) &&
         Number.isInteger(undo.degrees) && undo.degrees % 90 === 0) {
@@ -1692,6 +1710,7 @@ export function revertRun(
       if (ids.length) {
         pagesNow = rotatePages(pagesNow, ids, -undo.degrees)
         reversed++
+        reversedIds.push(entry.id)
         continue
       }
     } else if (undo?.kind === 'order' && Array.isArray(undo.before) && Array.isArray(undo.after) &&
@@ -1702,6 +1721,7 @@ export function revertRun(
       if (unchanged && undo.before.length === current.length && undo.before.every((id) => byId.has(id))) {
         pagesNow = { ...pagesNow, pages: undo.before.map((id) => byId.get(id)!) }
         reversed++
+        reversedIds.push(entry.id)
         continue
       }
     }
@@ -1729,16 +1749,61 @@ export function revertRun(
         at: new Date().toISOString(),
         by: 'human',
         action: 'revert_run',
+        reverted: run,
+        ...(reversedIds.length ? { reversed: reversedIds } : {}),
         what:
           `Reverted ${run}: removed ${removed} agent item(s)` +
           (reversed ? `; reversed ${reversed} page order or rotation change(s)` : '') +
           (structural.length
             ? `; ${structural.length} structural change(s) could not be undone`
-            : '')
+            : '') +
+          (retired ? `; ${retired} page order or rotation change(s) left alone after an earlier undo` : '')
       }
     ]
   }
-  return { session: next, removed, reversed, structural }
+  return { session: next, removed, reversed, retired, structural }
+}
+
+/**
+ * Structural entries an earlier `revert_run` settled, whether it reversed or
+ * skipped them. Read from the journal, so it is saved with the binder, and an app
+ * undo of the revert restores eligibility along with the journal.
+ *
+ * Binders written before `reverted` existed name the run only in the entry's
+ * text, and may not say which changes were reversed. Those count too: replaying a
+ * reversal that already happened would turn or move pages a second time.
+ */
+export function retiredEntryIds(session: Session): Set<string> {
+  const retired = reversedEntryIds(session)
+  const earlier = new Map<string, string[]>()
+  for (const entry of session.journal ?? []) {
+    if (entry.action === 'revert_run') {
+      for (const [run, ids] of earlier) {
+        const names = typeof entry.reverted === 'string'
+          ? entry.reverted === run
+          : typeof entry.what === 'string' && entry.what.startsWith(`Reverted ${run}: `)
+        if (names) for (const id of ids) retired.add(id)
+      }
+    } else if (entry.run && entry.structural) {
+      const ids = earlier.get(entry.run)
+      if (ids) ids.push(entry.id)
+      else earlier.set(entry.run, [entry.id])
+    }
+  }
+  return retired
+}
+
+/**
+ * Structural entries a `revert_run` recorded as reversed. A saved binder is
+ * untrusted: only string ids on `revert_run` entries count.
+ */
+export function reversedEntryIds(session: Session): Set<string> {
+  const spent = new Set<string>()
+  for (const entry of session.journal ?? []) {
+    if (entry.action !== 'revert_run' || !Array.isArray(entry.reversed)) continue
+    for (const id of entry.reversed) if (typeof id === 'string') spent.add(id)
+  }
+  return spent
 }
 
 /**

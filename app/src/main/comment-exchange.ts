@@ -1,6 +1,7 @@
 import path from 'node:path'
 import { ipcMain, type Dialog, type IpcMainInvokeEvent } from 'electron'
 import { pickSeparateSavePath, pickXfdfOpenPath, type DialogLike } from './delivery-dialogs'
+import type { CommentStatuses, CommentStatusParent } from '../shared/comment-exchange'
 
 interface Dependencies {
   assertTrusted: (event: IpcMainInvokeEvent) => void
@@ -34,19 +35,8 @@ export function registerCommentExchangeIpc({
       ...(typeof r.expected_sha256 === 'string' ? { expected_sha256: r.expected_sha256 } : {})
     })
     if (!res.ok || !res.result) throw new Error(res.error ?? 'Failed to read comment statuses.')
-    const base = res.result as {
-      source_sha256: string
-      latestStatusByParent: Record<string, string>
-      historyByParent: Record<string, unknown[]>
-    }
-
-    const parentComments: Array<{
-      id: string
-      pageIndex: number
-      author: string
-      contents: string
-      kind: string
-    }> = []
+    const base = res.result as CommentStatuses
+    const parentComments: CommentStatusParent[] = []
 
     if (r.includeParents === true) {
       const infoRes = await runEngine({ cmd: 'info', path: r.path })
@@ -69,6 +59,7 @@ export function registerCommentExchangeIpc({
             index: number
             rows?: Array<{
               id: string
+              slot: number
               kind?: string
               author?: string
               contents?: string
@@ -81,6 +72,7 @@ export function registerCommentExchangeIpc({
                 parentComments.push({
                   id: row.id,
                   pageIndex: pg.index,
+                  slot: row.slot,
                   author: row.author ?? '',
                   contents: row.contents ?? '',
                   kind: row.kind ?? 'Text'
@@ -192,6 +184,7 @@ export function registerCommentExchangeIpc({
       path: r.path,
       xfdf_path: xfdfPath,
       output_path: outputPath,
+      actor_kind: 'human',
       ...(typeof r.strict === 'boolean' ? { strict: r.strict } : {}),
       ...(typeof r.expected_sha256 === 'string' ? { expected_sha256: r.expected_sha256 } : {})
     })
@@ -256,6 +249,7 @@ export function registerCommentExchangeIpc({
       cmd: 'import_xfdf',
       path: r.path,
       output_path: r.output_path,
+      actor_kind: 'human',
       ...(xfdfPath ? { xfdf_path: xfdfPath } : {}),
       ...(typeof r.xfdf_xml === 'string' ? { xfdf_xml: r.xfdf_xml } : {}),
       ...(typeof r.strict === 'boolean' ? { strict: r.strict } : {}),

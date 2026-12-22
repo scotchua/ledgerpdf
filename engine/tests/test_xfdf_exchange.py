@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from hashlib import sha256
 from pathlib import Path
 
+from lxml import etree
 import pikepdf
 from pikepdf import Array, Dictionary, Name
 import pytest
@@ -11,6 +13,7 @@ from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
 
 from workpaper_engine.comment_status_copy import read_comment_statuses, set_comment_status_copy
+from workpaper_engine.source_comments import source_comments
 from workpaper_engine.xfdf_exchange import XfdfRefusal, export_xfdf, import_xfdf
 
 
@@ -96,6 +99,60 @@ def test_xfdf_round_trip_unicode_duplicates_rotation_status_and_idempotent_reimp
         assert rep["/IRT"].objgen == n1.objgen
 
 
+@pytest.mark.parametrize("has_reply", [False, True])
+@pytest.mark.parametrize("parent_name", [None, "   "])
+def test_reimport_after_status_copy_preserves_unnamed_parent_and_history(
+    tmp_path: Path, parent_name: str | None, has_reply: bool,
+):
+    source = tmp_path / "source.pdf"
+    _make_rich_comment_pdf(source)
+    with pikepdf.open(source, allow_overwriting_input=True) as pdf:
+        first, second, reply = pdf.pages[0].Annots
+        if parent_name is None:
+            del first["/NM"]
+        else:
+            first.NM = parent_name
+        pdf.pages[0].Annots = Array([second, first, reply] if has_reply else [second, first])
+        pdf.save(source)
+
+    original_bytes = source.read_bytes()
+    xfdf = tmp_path / "original.xfdf"
+    exported_count = 4 if has_reply else 3
+    assert export_xfdf({"path": str(source), "output_path": str(xfdf)})["exportedCount"] == exported_count
+    notes = etree.parse(str(xfdf)).getroot().find("{*}annots")
+    exported_parent = notes[1].get("name")
+    if has_reply:
+        assert notes[2].get("inreplyto") == exported_parent
+
+    status_copy = tmp_path / "status.pdf"
+    listing = source_comments({
+        "path": str(source), "pages": [0], "expected_sha256": sha256(original_bytes).hexdigest(),
+    })
+    parent = next(row for row in listing["pages"][0]["rows"] if row["slot"] == 1)
+    set_comment_status_copy({
+        "path": str(source), "output_path": str(status_copy),
+        "page_index": 0, "parent_id": parent["id"],
+        "status": "Accepted", "author": "Synthetic reviewer",
+    })
+
+    reopened = tmp_path / "reopened.pdf"
+    result = import_xfdf({"path": str(status_copy), "xfdf_path": str(xfdf), "output_path": str(reopened)})
+    assert result["importedCount"] == 0
+    assert result["skippedDuplicatesCount"] == exported_count
+    with pikepdf.open(reopened) as pdf:
+        other, parent, *replies = pdf.pages[0].Annots
+        assert str(other.NM) == "dup-nm-2"
+        assert str(parent.NM) == exported_parent
+        assert len(replies) == (2 if has_reply else 1)
+        assert all(reply.IRT.objgen == parent.objgen for reply in replies)
+
+    statuses = read_comment_statuses({"path": str(reopened)})
+    assert statuses["latestStatusByParent"] == {exported_parent: "Accepted"}
+    entry, = statuses["historyByParent"][exported_parent]
+    assert (entry["parentSlot"], entry["state"], entry["author"]) == (1, "Accepted", "Synthetic reviewer")
+    assert source.read_bytes() == original_bytes
+
+
 def test_xfdf_refuses_xxe_doctype_and_unsupported_annotations(tmp_path: Path):
     src = tmp_path / "src.pdf"
     c = canvas.Canvas(str(src), pagesize=letter)
@@ -158,3 +215,163 @@ def test_import_xfdf_acrobat_contents_richtext(tmp_path: Path):
         assert "/RC" in annot
         rc = str(annot["/RC"])
         assert "<body" in rc and "<b>cutoff</b>" in rc
+
+
+def _inventory(path: Path) -> tuple:
+    with pikepdf.open(path) as pdf:
+        targets = {
+            annot.objgen: (page_idx, slot)
+            for page_idx, page in enumerate(pdf.pages)
+            for slot, annot in enumerate(page.obj.get("/Annots", []))
+        }
+        return tuple(
+            (int(page.obj.get("/Rotate", 0)), tuple(
+                (
+                    str(annot.Subtype), tuple(annot.Rect), str(annot.Contents), str(annot.T),
+                    str(annot.get("/State", "")), str(annot.get("/RT", "")),
+                    targets[annot.IRT.objgen] if "/IRT" in annot else None,
+                )
+                for annot in page.obj.get("/Annots", [])
+            ))
+            for page in pdf.pages
+        )
+
+
+@pytest.mark.parametrize("mode", ["distinct", "unnamed", "repeated"])
+@pytest.mark.parametrize("target_kind", ["original", "blank"])
+def test_annotation_identities_and_reply_objects_survive_replay(tmp_path: Path, mode: str, target_kind: str):
+    original = tmp_path / "original.pdf"
+    _make_rich_comment_pdf(original)
+    with pikepdf.open(original, allow_overwriting_input=True) as pdf:
+        pdf.pages[0].Annots[0].Rect = pikepdf.Object.parse(b"[72.12345678 700 92 720]")
+        if mode == "unnamed":
+            del pdf.pages[0].Annots[0]["/NM"]
+        elif mode == "repeated":
+            pdf.pages[1].Annots[0].NM = "dup-nm-1"
+        pdf.save(original)
+
+    source = original
+    if mode != "unnamed":
+        for page_idx, decision in enumerate(("Accepted", "Rejected")):
+            updated = tmp_path / f"{decision}.pdf"
+            set_comment_status_copy({
+                "path": str(source), "output_path": str(updated), "page_index": page_idx,
+                "parent_name": "rot-nm-1" if page_idx and mode == "distinct" else "dup-nm-1",
+                "status": decision, "author": "Reviewer 日本語",
+            })
+            source = updated
+        result = read_comment_statuses({"path": str(source)})
+        history = {entries[0]["parentPageIndex"]: entries for entries in result["historyByParent"].values()}
+        assert [[entry["state"] for entry in history[page]] for page in (0, 1)] == [["Accepted"], ["Rejected"]]
+        assert history[0][0]["parentId"] != history[1][0]["parentId"]
+        assert sorted(result["latestStatusByParent"].values()) == ["Accepted", "Rejected"]
+
+    xfdf = tmp_path / "comments.xfdf"
+    assert export_xfdf({"path": str(source), "output_path": str(xfdf)})["exportedCount"] == (4 if mode == "unnamed" else 6)
+    expected = _inventory(source)
+    target = original
+    if target_kind == "blank":
+        target = tmp_path / "blank.pdf"
+        with pikepdf.open(original) as pdf:
+            for page in pdf.pages:
+                del page.obj["/Annots"]
+            pdf.save(target)
+    originals = {path: sha256(path.read_bytes()).hexdigest() for path in (original, source, target, xfdf)}
+    first_import_count = sum(len(rows) for _, rows in expected)
+    if target_kind == "original":
+        first_import_count -= 4
+    for attempt in range(2):
+        output = tmp_path / f"imported-{attempt}.pdf"
+        result = import_xfdf({"path": str(target), "xfdf_path": str(xfdf), "output_path": str(output)})
+        assert _inventory(output) == expected
+        assert result["importedCount"] == (0 if attempt else first_import_count)
+        target = output
+    assert all(sha256(path.read_bytes()).hexdigest() == checksum for path, checksum in originals.items())
+
+
+def test_resolves_a_unique_cross_page_parent_in_standard_xfdf(tmp_path: Path):
+    source = tmp_path / "original.pdf"
+    _make_rich_comment_pdf(source)
+    with pikepdf.open(source, allow_overwriting_input=True) as pdf:
+        pdf.pages[0].Annots[2].IRT = pdf.pages[1].Annots[0]
+        pdf.save(source)
+    target = tmp_path / "blank.pdf"
+    with pikepdf.open(source) as pdf:
+        for page in pdf.pages:
+            del page.obj["/Annots"]
+        pdf.save(target)
+
+    document = export_xfdf({"path": str(source)})["xfdfXml"]
+    assert 'inreplyto="rot-nm-1"' in document
+    assert "parent-page" not in document
+    output = tmp_path / "imported.pdf"
+    import_xfdf({"path": str(target), "xfdf_xml": document, "output_path": str(output)})
+    assert _inventory(output) == _inventory(source)
+
+
+def test_export_refuses_ambiguous_same_page_names(tmp_path: Path):
+    source = tmp_path / "original.pdf"
+    _make_rich_comment_pdf(source)
+    with pikepdf.open(source, allow_overwriting_input=True) as pdf:
+        pdf.pages[0].Annots[1].NM = "dup-nm-1"
+        pdf.save(source)
+    before = sha256(source.read_bytes()).hexdigest()
+    xfdf = tmp_path / "refused.xfdf"
+    with pytest.raises(XfdfRefusal, match="IDENTITY_CONFLICT"):
+        export_xfdf({"path": str(source), "output_path": str(xfdf)})
+    assert not xfdf.exists()
+    assert sha256(source.read_bytes()).hexdigest() == before
+
+
+def test_exchange_refuses_multiple_placements_of_an_indirect_annotation(tmp_path: Path):
+    source = tmp_path / "original.pdf"
+    _make_rich_comment_pdf(source)
+    standard = export_xfdf({"path": str(source)})["xfdfXml"]
+    with pikepdf.open(source, allow_overwriting_input=True) as pdf:
+        pdf.pages[1].Annots.append(pdf.pages[0].Annots[0])
+        pdf.save(source)
+    before = sha256(source.read_bytes()).hexdigest()
+    xfdf = tmp_path / "refused.xfdf"
+    output = tmp_path / "refused.pdf"
+    with pytest.raises(XfdfRefusal, match="IDENTITY_CONFLICT"):
+        export_xfdf({"path": str(source), "output_path": str(xfdf)})
+    with pytest.raises(XfdfRefusal, match="IDENTITY_CONFLICT"):
+        import_xfdf({"path": str(source), "xfdf_xml": standard, "output_path": str(output)})
+    assert not xfdf.exists() and not output.exists()
+    assert sha256(source.read_bytes()).hexdigest() == before
+
+
+@pytest.mark.parametrize("change,code", [
+    ("body", "IDENTITY_CONFLICT"),
+    ("parent", "IDENTITY_CONFLICT"),
+    ("unqualified", "UNRESOLVED_REPLY"),
+    ("missing", "UNRESOLVED_REPLY"),
+    ("duplicate", "IDENTITY_CONFLICT"),
+])
+def test_import_refuses_a_changed_or_unresolved_identity_without_output(tmp_path: Path, change: str, code: str):
+    source = tmp_path / "original.pdf"
+    _make_rich_comment_pdf(source)
+    with pikepdf.open(source, allow_overwriting_input=True) as pdf:
+        pdf.pages[1].Annots[0].NM = "dup-nm-1"
+        pdf.save(source)
+    document = etree.fromstring(export_xfdf({"path": str(source)})["xfdfXml"].encode())
+    annots = document.find("{http://ns.adobe.com/xfdf/}annots")
+    parent_page = "{urn:ledgerpdf:xfdf:identity:1}parent-page"
+    if change == "body":
+        annots[0][0].text = "Revised evidence"
+    elif change == "parent":
+        annots[2].set(parent_page, "1")
+    elif change == "unqualified":
+        del annots[2].attrib[parent_page]
+    elif change == "missing":
+        annots[2].set("inreplyto", "missing-note")
+    else:
+        annots.append(etree.fromstring(etree.tostring(annots[0])))
+    xfdf = tmp_path / "conflict.xfdf"
+    xfdf.write_bytes(etree.tostring(document))
+    before = [sha256(path.read_bytes()).hexdigest() for path in (source, xfdf)]
+    output = tmp_path / "refused.pdf"
+    with pytest.raises(XfdfRefusal, match=code):
+        import_xfdf({"path": str(source), "xfdf_path": str(xfdf), "output_path": str(output)})
+    assert not output.exists()
+    assert before == [sha256(path.read_bytes()).hexdigest() for path in (source, xfdf)]

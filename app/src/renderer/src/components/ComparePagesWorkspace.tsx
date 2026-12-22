@@ -3,9 +3,10 @@ import { createPortal } from 'react-dom'
 import { escapeCompareBidi, type ComparePageResult, type CompareSelection,
   type CompareSide, type CompareRangeRow, COMPARE_RANGE_LIMIT } from '../../../shared/compare-pages'
 import { CompareDocumentOverview, type DocumentOverview } from './CompareDocumentOverview'
+import { CompareRevisionWorkspace } from './CompareRevisionWorkspace'
 import { overviewCategory, overviewFlags } from './compare-document-categories'
 
-type CompareView = 'pair' | 'overview' | 'range-detail'
+type CompareView = 'pair' | 'overview' | 'range-detail' | 'revision'
 const OVERVIEW_WINDOW_LIMIT = 200
 
 function errorMessage(error: unknown): string {
@@ -349,8 +350,10 @@ export function ComparePagesWorkspace({ onClose }: { onClose: () => void }): Rea
       </header>
       <div className="compare-modes" aria-label="Comparison view">
         <button type="button" aria-pressed={view === 'pair'} onClick={() => switchView('pair')}>Page pair</button>
-        <button type="button" aria-pressed={view !== 'pair'} onClick={() => switchView('overview')}>
+        <button type="button" aria-pressed={view === 'overview' || view === 'range-detail'} onClick={() => switchView('overview')}>
           Document overview</button>
+        <button type="button" aria-pressed={view === 'revision'} onClick={() => switchView('revision')}>
+          Document revision</button>
       </div>
       <div className="compare-choices">
         <section aria-label="Before PDF">
@@ -387,6 +390,10 @@ export function ComparePagesWorkspace({ onClose }: { onClose: () => void }): Rea
         onStop={stopOverview} onDiscard={discardOverview} onRow={openOverviewRow} />}
       {view === 'overview' && (!before || !after) &&
         <p className="compare-limits">Choose both saved PDFs to start a document overview.</p>}
+      {view === 'revision' && before && after &&
+        <CompareRevisionWorkspace key={`${before.sourceId}:${after.sourceId}`} before={before} after={after} />}
+      {view === 'revision' && (!before || !after) &&
+        <p className="compare-limits">Choose both saved PDFs to start whole-document revision comparison and rollforward.</p>}
       {view === 'range-detail' && detailRow && <div className="compare-range-detail-head">
         <button ref={detailBackButton} type="button" onClick={returnToOverview}>Back to document overview</button>
         <div><h3>Physical position {detailRow.page + 1}: {overviewCategory(detailRow)}</h3>

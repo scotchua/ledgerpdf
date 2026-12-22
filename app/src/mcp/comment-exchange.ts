@@ -11,7 +11,7 @@ export function registerCommentExchangeMcpTools(server: McpServer, deps: Deps): 
   server.registerTool(
     'pdf_read_comment_statuses',
     {
-      description: 'Read ISO 32000-1 /StateModel (Review) status history on native PDF comments.',
+      description: 'Read native PDF comment review status and history per parent object. Unique names retain their keys. For repeated names, use the parentId, parentPageIndex and parentSlot in each history to identify the comment.',
       inputSchema: {
         path: z.string().min(1),
         expected_sha256: z.string().regex(/^[0-9a-fA-F]{64}$/).optional()
@@ -100,6 +100,7 @@ export function registerCommentExchangeMcpTools(server: McpServer, deps: Deps): 
         path: safeIn,
         xfdf_path: safeXfdf,
         output_path: safeOut,
+        actor_kind: 'agent',
         strict: args.strict ?? true,
         ...(args.expected_sha256 ? { expected_sha256: args.expected_sha256 } : {})
       })

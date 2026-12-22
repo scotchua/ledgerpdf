@@ -5,16 +5,22 @@ import { BrowserWindow, ipcMain, type Dialog, type IpcMainInvokeEvent, type Open
 import { COMPARE_RANGE_LIMIT, compareDesktopSchema, compareInfoSchema, compareRangeSchema, safeCompareError,
   type ComparePageRequest, type CompareRangeRequest, type CompareSelection, type CompareSide } from '../shared/compare-pages'
 
-interface ChosenFile extends CompareSelection {
+export interface ChosenCompareFile extends CompareSelection {
   chosen: string
   canonical: string
   dev: bigint
   ino: bigint
 }
 
+export type ReadSelectedPair = <T>(
+  event: IpcMainInvokeEvent,
+  request: { beforeId: string; afterId: string },
+  compare: (before: ChosenCompareFile, after: ChosenCompareFile) => Promise<T>
+) => Promise<T>
+
 interface ComparisonFiles {
-  before?: ChosenFile
-  after?: ChosenFile
+  before?: ChosenCompareFile
+  after?: ChosenCompareFile
   generations: Record<CompareSide, number>
 }
 
@@ -25,13 +31,13 @@ interface Dependencies {
   hiddenDevTest: boolean
 }
 
-function pageIndex(value: unknown, file: ChosenFile): number {
+function pageIndex(value: unknown, file: ChosenCompareFile): number {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || value >= file.pageCount)
     throw new Error('Choose a physical page within the selected PDF.')
   return value
 }
 
-export function registerComparePagesIpc({ assertTrusted, runEngine, dialog, hiddenDevTest }: Dependencies): void {
+export function registerComparePagesIpc({ assertTrusted, runEngine, dialog, hiddenDevTest }: Dependencies): { readSelectedPair: ReadSelectedPair } {
   const windows = new WeakMap<WebContents, ComparisonFiles>()
   async function engine(request: object, phase: 'info' | 'pages'): Promise<unknown> {
     try {
@@ -84,14 +90,14 @@ export function registerComparePagesIpc({ assertTrusted, runEngine, dialog, hidd
   })
 
   async function readSelected<T>(event: IpcMainInvokeEvent, request: { beforeId: string; afterId: string },
-    compare: (before: ChosenFile, after: ChosenFile) => Promise<T>): Promise<T> {
+    compare: (before: ChosenCompareFile, after: ChosenCompareFile) => Promise<T>): Promise<T> {
     assertTrusted(event)
     const files = windows.get(event.sender)
     const before = files?.before
     const after = files?.after
     if (!before || !after || request?.beforeId !== before.sourceId || request.afterId !== after.sourceId)
       throw new Error('Choose both PDFs again before comparing.')
-    async function checkFiles(earlier: ChosenFile, later: ChosenFile): Promise<void> {
+    async function checkFiles(earlier: ChosenCompareFile, later: ChosenCompareFile): Promise<void> {
       const selected = [earlier, later]
       const ids = await Promise.all(selected.map(file => identity(file.chosen)))
       assertTrusted(event)
@@ -144,4 +150,6 @@ export function registerComparePagesIpc({ assertTrusted, runEngine, dialog, hidd
       }
       return result
     }))
+
+  return { readSelectedPair: readSelected }
 }
