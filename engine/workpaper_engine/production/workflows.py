@@ -274,7 +274,7 @@ def inspect_job_checkpoint(
     workflow_key: str,
     input_fingerprints: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
-    """Return metadata if a valid unfinished default checkpoint exists for this exact job."""
+    """E1/T11: Return metadata for an existing default checkpoint, flagging damaged ones for Start over."""
     ckpt = default_checkpoint_path(out_dir, workflow_key, input_fingerprints)
     if not os.path.lexists(ckpt) or os.path.islink(ckpt):
         return None
@@ -282,7 +282,13 @@ def inspect_job_checkpoint(
         raw_bytes, _ = _read_regular_file_bytes(ckpt)
         saved = json.loads(raw_bytes.decode("utf-8"))
     except Exception:
-        return None
+        return {
+            "path": str(ckpt),
+            "corrupt": True,
+            "completedCount": 0,
+            "totalInputs": len(input_fingerprints),
+            "error": "Checkpoint file is damaged and cannot be resumed; choose Start over to reset it.",
+        }
     if (
         not isinstance(saved, dict)
         or saved.get("kind") != _CHECKPOINT_KIND
@@ -290,7 +296,13 @@ def inspect_job_checkpoint(
         or not _fingerprints_match(saved.get("inputFingerprints"), input_fingerprints)
         or not isinstance(saved.get("completed"), dict)
     ):
-        return None
+        return {
+            "path": str(ckpt),
+            "corrupt": True,
+            "completedCount": 0,
+            "totalInputs": len(input_fingerprints),
+            "error": "Checkpoint file is damaged or invalid; choose Start over to reset it.",
+        }
     return {
         "path": str(ckpt),
         "completedCount": len(saved["completed"]),
@@ -390,24 +402,35 @@ def validate_and_load_checkpoint(
         )
 
     raw_bytes, stat_key = _read_regular_file_bytes(ckpt_file)
+    is_default_ckpt = checkpoint_path is None
     try:
         saved = json.loads(raw_bytes.decode("utf-8"))
     except Exception:
+        if start_over and is_default_ckpt:
+            return ckpt_file, {}, stat_key, {}
         raise ProductionRefusal("INVALID_CHECKPOINT", f"Existing file is not a valid workflow checkpoint: {ckpt_name}") from None
     if not isinstance(saved, dict) or saved.get("kind") != _CHECKPOINT_KIND:
+        if start_over and is_default_ckpt:
+            return ckpt_file, {}, stat_key, {}
         raise ProductionRefusal("INVALID_CHECKPOINT", f"Existing file is not a LedgerPDF workflow checkpoint: {ckpt_name}")
     if saved.get("workflowId") != workflow_key:
+        if start_over and is_default_ckpt:
+            return ckpt_file, {}, stat_key, {}
         raise ProductionRefusal(
             "CHECKPOINT_MISMATCH",
             f"Checkpoint belongs to a different workflow ({saved.get('workflowId')!r} != {workflow_key!r}).",
         )
     if not _fingerprints_match(saved.get("inputFingerprints"), input_fingerprints):
+        if start_over and is_default_ckpt:
+            return ckpt_file, {}, stat_key, {}
         raise ProductionRefusal(
             "CHECKPOINT_MISMATCH",
             "Checkpoint was created for different input files.",
         )
     completed = saved.get("completed")
     if not isinstance(completed, dict):
+        if start_over and is_default_ckpt:
+            return ckpt_file, {}, stat_key, {}
         raise ProductionRefusal("INVALID_CHECKPOINT", f"Checkpoint completed map is invalid: {ckpt_name}")
     if start_over:
         return ckpt_file, {}, stat_key, {}
@@ -462,6 +485,28 @@ def _write_checkpoint_atomic(
     return (int(new_st.st_dev), int(new_st.st_ino))
 
 
+def _verify_completed_outputs_intact(prev_record: Any) -> bool:
+    """T7: Verify every recorded output path still exists as a regular file with matching SHA-256."""
+    if not isinstance(prev_record, dict):
+        return False
+    out_hashes = prev_record.get("outputHashes")
+    if not isinstance(out_hashes, dict):
+        return False
+    for out_path_str, expected_hash in out_hashes.items():
+        if not isinstance(out_path_str, str) or not isinstance(expected_hash, str):
+            return False
+        p = Path(out_path_str)
+        if not p.exists() or os.path.islink(p) or not p.is_file():
+            return False
+        try:
+            actual_hash = sha256(p.read_bytes()).hexdigest().lower()
+        except OSError:
+            return False
+        if actual_hash != expected_hash.lower():
+            return False
+    return True
+
+
 def _preflight_workflow_refuse_outputs(
     out_dir: Path,
     files: list[Path],
@@ -470,17 +515,20 @@ def _preflight_workflow_refuse_outputs(
     has_assemble: bool,
     filename_prefix: str,
     filename_suffix: str,
+    completed_shas: dict[str, dict[str, Any]] | None = None,
+    file_shas: dict[Path, str] | None = None,
+    resume: bool = False,
 ) -> None:
-    """E6: Under collision_policy='refuse', check EVERY planned output filename before writing file 1."""
+    """E6/T6: Under collision_policy='refuse', check EVERY planned output & attachment name before writing file 1."""
     planned: set[str] = set()
 
-    def _check(name: str) -> None:
-        dest = out_dir / name
+    def _check(name: str, base_dir: Path = out_dir, *, key_prefix: str = "") -> None:
+        dest = base_dir / name
         if os.path.islink(dest):
             raise ProductionRefusal("SYMLINK_REFUSED", f"Refusing to write through symlink: {name}")
         if os.path.lexists(dest):
             raise ProductionRefusal("OUTPUT_EXISTS", f"Destination already exists: {name}")
-        fold = os.path.normcase(name)
+        fold = f"{key_prefix}{os.path.normcase(name)}"
         if fold in planned:
             raise ProductionRefusal("DUPLICATE_OUTPUT_NAME", f"Duplicate planned workflow output name: {name}")
         planned.add(fold)
@@ -497,12 +545,34 @@ def _preflight_workflow_refuse_outputs(
     report_types = ("space_audit", "classify", "detect_blanks", "inventory", "standards_report", "qc_report", "preflight", "a11y_review_queue", "split_blank_packets")
     pdf_types = ("optimize", "normalize", "marks", "bates", "pdfa", "cleanup", "cleanup_ocr", "deskew", "accessibility_repair")
     for f in files:
+        if resume and completed_shas and file_shas and f in file_shas:
+            ckpt_key = f"{f.resolve()}::{file_shas[f]}"
+            if ckpt_key in completed_shas and _verify_completed_outputs_intact(completed_shas[ckpt_key]):
+                continue
         for si, step in enumerate(steps):
             stype = step["type"]
             if stype in pdf_types:
                 _check(f"{filename_prefix}{f.stem}{filename_suffix}_s{si}.pdf")
             elif stype in report_types:
                 _check(f"{filename_prefix}{f.stem}_{stype}.json")
+            elif stype == "extract_attachments" and f.is_file():
+                ext_dir = out_dir / f"{f.stem}_attachments"
+                if os.path.islink(ext_dir):
+                    raise ProductionRefusal("SYMLINK_REFUSED", f"Refusing to write through symlink: {ext_dir.name}")
+                try:
+                    raw_bytes, _ = read_snapshot(f, operation="Preflight attachment extraction")
+                    with open_pdf_bytes(raw_bytes) as pdf:
+                        for raw_name in pdf.attachments.keys():
+                            safe_name = Path(str(raw_name)).name
+                            if not safe_name or safe_name in (".", ".."):
+                                continue
+                            _check(safe_name, base_dir=ext_dir, key_prefix=f"att:{os.path.normcase(ext_dir.name)}/")
+                except ProductionRefusal as exc:
+                    if exc.code in ("OUTPUT_EXISTS", "SYMLINK_REFUSED", "DUPLICATE_OUTPUT_NAME", "ATTACHMENT_COLLISION"):
+                        raise
+                except Exception:
+                    # T5: Unreadable/corrupt PDF becomes a per-file error during execution, not a batch-blocking preflight error.
+                    continue
 
 
 def _compute_run_status(
@@ -610,8 +680,22 @@ def run_workflow(
 
     steps = list(wf["steps"])
     has_assemble = any(s.get("type") == "assemble" for s in steps)
+    workflow_options = {
+        "filename_prefix": filename_prefix,
+        "filename_suffix": filename_suffix,
+        "collision_policy": collision_policy,
+        "section_title": section_title,
+        "steps": steps,
+    }
+    if resume and isinstance(saved_ckpt_meta, dict) and "workflowOptions" in saved_ckpt_meta:
+        saved_opts = saved_ckpt_meta.get("workflowOptions")
+        if json.dumps(saved_opts, sort_keys=True) != json.dumps(workflow_options, sort_keys=True):
+            raise ProductionRefusal(
+                "CHECKPOINT_OPTIONS_CHANGED",
+                "Workflow options changed since the checkpoint was created; choose Start over or restore matching options.",
+            )
 
-    # E6: preflight ALL planned output filenames BEFORE writing file 1 under collision_policy="refuse"
+    # E6/T6: preflight ALL planned output filenames & attachments BEFORE writing file 1 under collision_policy="refuse"
     if collision_policy == "refuse":
         _preflight_workflow_refuse_outputs(
             out_dir,
@@ -620,6 +704,9 @@ def run_workflow(
             has_assemble=has_assemble,
             filename_prefix=filename_prefix,
             filename_suffix=filename_suffix,
+            completed_shas=completed_shas,
+            file_shas=file_shas,
+            resume=resume,
         )
 
     logs: list[dict[str, Any]] = []
@@ -743,11 +830,8 @@ def run_workflow(
             logs.append({"file": f.name, "sourceIndex": idx, "sourcePath": str(f), "status": "error", "error": str(exc)})
             continue
         ckpt_key = f"{f.resolve()}::{f_sha}"
-        if ckpt_key in completed_shas:
+        if ckpt_key in completed_shas and _verify_completed_outputs_intact(completed_shas[ckpt_key]):
             logs.append({"file": f.name, "sourceIndex": idx, "sourcePath": str(f), "sourceSha256": f_sha, "status": "resumed_skipped", "previous": completed_shas[ckpt_key]})
-            continue
-        if not _check_condition(wf.get("condition"), f):
-            logs.append({"file": f.name, "sourceIndex": idx, "sourcePath": str(f), "sourceSha256": f_sha, "status": "skipped_condition", "condition": wf.get("condition"), "outputFiles": []})
             continue
 
         t0 = time.perf_counter()
@@ -755,6 +839,10 @@ def run_workflow(
         created_file_paths: list[Path] = []
         last_pdf_dest: Path | None = None
         try:
+            # T5: Condition check is inside per-file try so corrupt/encrypted files become per-file errors.
+            if not _check_condition(wf.get("condition"), f):
+                logs.append({"file": f.name, "sourceIndex": idx, "sourcePath": str(f), "sourceSha256": f_sha, "status": "skipped_condition", "condition": wf.get("condition"), "outputFiles": []})
+                continue
             cur_file = f
             cur_sha = f_sha
             step_results: list[dict[str, Any]] = []
@@ -918,6 +1006,10 @@ def run_workflow(
                     # S2: explicitly refuse symlinked or escaping `<stem>_attachments` folder!
                     ext_dir = safe_output_dir(out_dir / f"{f.stem}_attachments", create=True, allow_existing_symlink=False)
                     r = extract_attachments(cur_file, ext_dir, collision_policy=collision_policy, expected_sha256=cur_sha)
+                    for ef in (r.get("files") or []):
+                        if ef.get("path"):
+                            created_file_paths.append(Path(ef["path"]))
+                            output_files.append({"step": stype, "stepIndex": si, "outputPath": str(ef["path"])})
                     step_results.append({"step": stype, "extractedCount": r["extractedCount"]})
                 elif stype in ("space_audit", "classify", "detect_blanks", "inventory", "standards_report", "qc_report"):
                     rep: dict[str, Any] = {"file": f.name, "sha256": f_sha}
@@ -952,8 +1044,18 @@ def run_workflow(
                 "outputFiles": output_files,
                 "steps": step_results,
             }
+            output_hashes: dict[str, str] = {}
+            for of in output_files:
+                op = Path(str(of.get("outputPath", "")))
+                if op.is_file() and not os.path.islink(op):
+                    output_hashes[str(op)] = sha256(op.read_bytes()).hexdigest()
             logs.append(entry)
-            completed_shas[ckpt_key] = {"file": f.name, "sha256": f_sha, "steps": step_results}
+            completed_shas[ckpt_key] = {
+                "file": f.name,
+                "sha256": f_sha,
+                "steps": step_results,
+                "outputHashes": output_hashes,
+            }
             processed += 1
         except Exception as exc:
             # B20: Roll back intermediate PDF/report files produced during this failed file's steps!
@@ -968,6 +1070,7 @@ def run_workflow(
                 "schemaVersion": 1,
                 "workflowId": workflow_key,
                 "workflow": wf.get("name", ""),
+                "workflowOptions": workflow_options,
                 "inputFingerprints": input_fingerprints,
                 "batesCursor": bates_cursor,
                 "completed": completed_shas,

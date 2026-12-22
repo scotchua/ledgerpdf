@@ -52,9 +52,13 @@ _READ_ONLY_ON_SIGNED_OPS = frozenset({
 })
 
 
-def _is_pid_alive(pid: int) -> bool:
+def _is_pid_alive(pid: int) -> bool | None:
+    """Return True if alive, False ONLY when confirmed absent (POSIX ESRCH), None if ambiguous."""
     if pid <= 0:
         return False
+    if os.name == "nt":
+        # Windows os.kill(pid, 0) is not a safe non-destructive liveness probe across builds.
+        return None
     try:
         os.kill(pid, 0)
         return True
@@ -63,11 +67,11 @@ def _is_pid_alive(pid: int) -> bool:
     except PermissionError:
         return True
     except OSError:
-        return False
+        return None
 
 
 def cleanup_stale_preview_dirs(*, max_age_seconds: float = _STALE_PREVIEW_SECONDS) -> int:
-    """E8: Remove ONLY orphaned LedgerPDF-created preview temp dirs whose owner PID is gone."""
+    """E8/T12: Remove ONLY orphaned LedgerPDF-created preview temp dirs whose owner PID is confirmed gone."""
     root = Path(tempfile.gettempdir())
     removed = 0
     now = time.time()
@@ -91,14 +95,14 @@ def cleanup_stale_preview_dirs(*, max_age_seconds: float = _STALE_PREVIEW_SECOND
         created_at = float(meta.get("createdAt", now) or now)
         if pid == os.getpid():
             continue
-        if _is_pid_alive(pid) and (now - created_at) < max_age_seconds:
+        alive = _is_pid_alive(pid)
+        if alive is not False:
             continue
-        if not _is_pid_alive(pid):
-            try:
-                shutil.rmtree(entry, ignore_errors=False)
-                removed += 1
-            except OSError:
-                continue
+        try:
+            shutil.rmtree(entry, ignore_errors=False)
+            removed += 1
+        except OSError:
+            continue
     return removed
 
 
@@ -118,15 +122,16 @@ def _count_outline_items(pdf: pikepdf.Pdf) -> int:
         return 0
 
 
-def _collect_struct_info(pdf: pikepdf.Pdf) -> tuple[int, list[str]]:
-    """E5: Count structure elements AND collect all non-empty /Alt strings."""
+def _collect_struct_info(pdf: pikepdf.Pdf) -> tuple[int, list[str], dict[str, int]]:
+    """E5/T3: Count structure elements, collect /Alt strings, and count elements per /S role."""
     root = pdf.Root.get("/StructTreeRoot")
     if not isinstance(root, Dictionary):
-        return 0, []
+        return 0, [], {}
     seen: set[tuple[int, int] | int] = set()
     stack: list[Any] = [root.get("/K")]
     count = 0
     alts: list[str] = []
+    by_type: dict[str, int] = {}
     while stack and count < 50_000:
         cur = stack.pop()
         if cur is None:
@@ -141,6 +146,8 @@ def _collect_struct_info(pdf: pikepdf.Pdf) -> tuple[int, list[str]]:
             seen.add(key)
             if "/S" in cur:
                 count += 1
+                role = str(cur.get("/S", "")).lstrip("/") or "Unknown"
+                by_type[role] = by_type.get(role, 0) + 1
             alt_val = cur.get("/Alt")
             if alt_val is not None:
                 alt_str = str(alt_val).strip()
@@ -148,16 +155,28 @@ def _collect_struct_info(pdf: pikepdf.Pdf) -> tuple[int, list[str]]:
                     alts.append(alt_str)
             if "/K" in cur:
                 stack.append(cur.get("/K"))
-    return count, sorted(alts)
+    return count, sorted(alts), dict(sorted(by_type.items()))
 
 
-def _collect_form_info(pdf: pikepdf.Pdf) -> tuple[bool, dict[str, str], dict[str, str], int]:
-    """E2: Recursively inspect /AcroForm /Fields with dotted names, plus page widget count."""
+def _collect_form_info(pdf: pikepdf.Pdf) -> tuple[bool, dict[str, str], dict[str, str], int, list[dict[str, Any]]]:
+    """E2/T2: Recursively inspect /AcroForm /Fields with dotted names, per-entry source/page, plus widget count."""
     has_acro = isinstance(pdf.Root.get("/AcroForm"), Dictionary)
     all_fields: dict[str, str] = {}
     values: dict[str, str] = {}
+    entries: list[dict[str, Any]] = []
     widgets = 0
     visited: set[tuple[int, int] | int] = set()
+
+    page_obj_to_num: dict[tuple[int, int], int] = {}
+    for p_idx, pg in enumerate(pdf.pages, start=1):
+        if pg.obj.objgen != (0, 0):
+            page_obj_to_num[pg.obj.objgen] = p_idx
+
+    def _widget_page(node: Dictionary) -> int | None:
+        p_ref = node.get("/P")
+        if isinstance(p_ref, Dictionary) and p_ref.objgen in page_obj_to_num:
+            return page_obj_to_num[p_ref.objgen]
+        return None
 
     def _walk_field(node: Any, prefix: str, depth: int) -> None:
         if depth > 48 or not isinstance(node, Dictionary):
@@ -170,7 +189,6 @@ def _collect_form_info(pdf: pikepdf.Pdf) -> tuple[bool, dict[str, str], dict[str
         full_name = f"{prefix}.{t}" if (prefix and t) else (t or prefix)
         kids = node.get("/Kids")
         if isinstance(kids, Array) and len(kids) > 0:
-            # Handle merged field/widget nodes that still have Kids without sub-names
             has_named_kid = any(isinstance(k, Dictionary) and "/T" in k for k in kids)
             if has_named_kid:
                 for k in kids:
@@ -178,8 +196,15 @@ def _collect_form_info(pdf: pikepdf.Pdf) -> tuple[bool, dict[str, str], dict[str
                 return
         v = node.get("/V")
         sv = str(v).strip() if v is not None else ""
-        fname = full_name or f"field_{len(all_fields) + 1}"
-        # Avoid overwriting distinct fields sharing the same name
+        pg_num = _widget_page(node)
+        if pg_num is None and isinstance(kids, Array):
+            for k in kids:
+                if isinstance(k, Dictionary):
+                    pg_num = _widget_page(k)
+                    if pg_num is not None:
+                        break
+        raw_name = full_name or f"field_{len(all_fields) + 1}"
+        fname = raw_name
         if fname in all_fields:
             idx = 2
             while f"{fname}#{idx}" in all_fields:
@@ -188,13 +213,14 @@ def _collect_form_info(pdf: pikepdf.Pdf) -> tuple[bool, dict[str, str], dict[str
         all_fields[fname] = sv
         if sv:
             values[fname] = sv
+            entries.append({"name": raw_name, "value": sv, "page": pg_num})
 
     acro = pdf.Root.get("/AcroForm")
     if isinstance(acro, Dictionary) and isinstance(acro.get("/Fields"), Array):
         for f in acro.get("/Fields"):
             _walk_field(f, "", 0)
 
-    for page in pdf.pages:
+    for p_idx, page in enumerate(pdf.pages, start=1):
         annots = page.obj.get("/Annots")
         if isinstance(annots, Array):
             for a in annots:
@@ -203,9 +229,12 @@ def _collect_form_info(pdf: pikepdf.Pdf) -> tuple[bool, dict[str, str], dict[str
                     if not has_acro:
                         t = str(a.get("/T", "")) if "/T" in a else ""
                         v = a.get("/V")
-                        if v is not None and str(v).strip() and t and t not in values:
-                            values[t] = str(v).strip()
-    return has_acro, all_fields, values, widgets
+                        if v is not None and str(v).strip() and t:
+                            sv = str(v).strip()
+                            if t not in values:
+                                values[t] = sv
+                            entries.append({"name": t, "value": sv, "page": p_idx})
+    return has_acro, all_fields, values, widgets, entries
 
 
 def inventory_pdf_bytes(data: bytes) -> dict[str, Any]:
@@ -242,12 +271,13 @@ def inventory_pdf_bytes(data: bytes) -> dict[str, Any]:
             page_annots.append(dict(sorted(p_ann.items())))
             page_links.append(p_links)
             page_widgets.append(p_widgets)
-        has_acro, acro_fields, form_values, widget_count = _collect_form_info(pdf)
+        has_acro, acro_fields, form_values, widget_count, form_entries = _collect_form_info(pdf)
         bookmarks_count = _count_outline_items(pdf)
         attachments = sorted(str(n) for n in pdf.attachments.keys() if str(n) != _SESSION_ATTACHMENT)
         has_page_labels = "/PageLabels" in pdf.Root
         has_tags = "/StructTreeRoot" in pdf.Root
-        tag_count, alt_texts = _collect_struct_info(pdf) if has_tags else (0, [])
+        tag_count, alt_texts, tag_counts_by_type = _collect_struct_info(pdf) if has_tags else (0, [], {})
+        doc_lang = str(pdf.Root.get("/Lang", "")).strip() if pdf.Root.get("/Lang") is not None else ""
         doc_props: dict[str, str] = {}
         info = pdf.trailer.get("/Info")
         if isinstance(info, Dictionary):
@@ -272,6 +302,7 @@ def inventory_pdf_bytes(data: bytes) -> dict[str, Any]:
         "acroFormFields": dict(sorted(acro_fields.items())),
         "acroFormFieldCount": len(acro_fields),
         "formValues": dict(sorted(form_values.items())),
+        "formFieldEntries": form_entries,
         "formWidgetCount": widget_count,
         "linksCount": links_count,
         "bookmarksCount": bookmarks_count,
@@ -279,6 +310,8 @@ def inventory_pdf_bytes(data: bytes) -> dict[str, Any]:
         "hasPageLabels": has_page_labels,
         "hasTags": has_tags,
         "tagElementCount": tag_count,
+        "tagCountsByType": tag_counts_by_type,
+        "language": doc_lang,
         "altTexts": alt_texts,
         "documentProperties": dict(sorted(doc_props.items())),
         "hasXmpMetadata": has_xmp,
@@ -326,6 +359,7 @@ def aggregate_inventories(inventories: list[dict[str, Any]]) -> dict[str, Any]:
             "acroFormFields": {},
             "acroFormFieldCount": 0,
             "formValues": {},
+            "formFieldEntries": [],
             "formWidgetCount": 0,
             "linksCount": 0,
             "bookmarksCount": 0,
@@ -333,6 +367,8 @@ def aggregate_inventories(inventories: list[dict[str, Any]]) -> dict[str, Any]:
             "hasPageLabels": False,
             "hasTags": False,
             "tagElementCount": 0,
+            "tagCountsByType": {},
+            "language": "",
             "altTexts": [],
             "documentProperties": {},
             "hasXmpMetadata": False,
@@ -343,6 +379,9 @@ def aggregate_inventories(inventories: list[dict[str, Any]]) -> dict[str, Any]:
     annots: dict[str, int] = {}
     acro_fields: dict[str, str] = {}
     forms: dict[str, str] = {}
+    form_entries: list[dict[str, Any]] = []
+    tag_by_type: dict[str, int] = {}
+    langs: list[str] = []
     atts: set[str] = set()
     props: dict[str, str] = {}
     alts: list[str] = []
@@ -355,6 +394,12 @@ def aggregate_inventories(inventories: list[dict[str, Any]]) -> dict[str, Any]:
         for k, v in inv["formValues"].items():
             fkey = k if k not in forms else f"{k}#{idx + 1}"
             forms[fkey] = v
+        for fe in (inv.get("formFieldEntries") or []):
+            form_entries.append({**fe, "source": idx + 1})
+        for role, rcnt in (inv.get("tagCountsByType") or {}).items():
+            tag_by_type[role] = tag_by_type.get(role, 0) + int(rcnt)
+        if inv.get("language") and inv["language"] not in langs:
+            langs.append(str(inv["language"]))
         atts.update(inv["attachments"])
         alts.extend(inv.get("altTexts") or [])
         for k, v in inv["documentProperties"].items():
@@ -373,6 +418,7 @@ def aggregate_inventories(inventories: list[dict[str, Any]]) -> dict[str, Any]:
         "acroFormFields": dict(sorted(acro_fields.items())),
         "acroFormFieldCount": sum(i.get("acroFormFieldCount", 0) for i in inventories),
         "formValues": dict(sorted(forms.items())),
+        "formFieldEntries": form_entries,
         "formWidgetCount": sum(i["formWidgetCount"] for i in inventories),
         "linksCount": sum(i["linksCount"] for i in inventories),
         "bookmarksCount": sum(i["bookmarksCount"] for i in inventories),
@@ -380,6 +426,8 @@ def aggregate_inventories(inventories: list[dict[str, Any]]) -> dict[str, Any]:
         "hasPageLabels": any(i["hasPageLabels"] for i in inventories),
         "hasTags": any(i["hasTags"] for i in inventories),
         "tagElementCount": sum(i["tagElementCount"] for i in inventories),
+        "tagCountsByType": dict(sorted(tag_by_type.items())),
+        "language": langs[0] if langs else "",
         "altTexts": sorted(alts),
         "documentProperties": dict(sorted(props.items())),
         "hasXmpMetadata": any(i["hasXmpMetadata"] for i in inventories),
@@ -418,31 +466,76 @@ def diff_inventories(
     if check_doc_level and before.get("hasAcroForm") and before.get("acroFormFieldCount", 0) > 0 and not after.get("hasAcroForm"):
         losses.append(f"form_not_fillable: /AcroForm dropped ({before['acroFormFieldCount']} field(s) no longer fillable)")
 
-    b_vals = before.get("formValues") or {}
-    a_vals = after.get("formValues") or {}
-    missing_keys = [k for k, bv in sorted(b_vals.items()) if bv and not a_vals.get(k)]
-    added_keys = [k for k, av in sorted(a_vals.items()) if av and k not in b_vals]
-    renamed_pairs: list[str] = []
-    truly_lost: list[str] = []
-    remaining_added = list(added_keys)
-    for old_k in missing_keys:
-        bv = b_vals[old_k]
-        match_new = next((nk for nk in remaining_added if a_vals.get(nk) == bv), None)
-        if match_new is not None:
-            remaining_added.remove(match_new)
-            renamed_pairs.append(f"{old_k} -> {match_new}")
-        else:
-            truly_lost.append(old_k)
-    if renamed_pairs:
-        losses.append(
-            f"form_fields_renamed: {', '.join(renamed_pairs[:12])}"
-            + (f" (+{len(renamed_pairs) - 12} more)" if len(renamed_pairs) > 12 else "")
-        )
-    if truly_lost:
-        losses.append(
-            f"form_values_lost: {', '.join(truly_lost[:12])}"
-            + (f" (+{len(truly_lost) - 12} more)" if len(truly_lost) > 12 else "")
-        )
+    # E2/T2: Compare form values cleanly across merged duplicate names & report exact lost value + source/page
+    b_entries = before.get("formFieldEntries")
+    a_entries = after.get("formFieldEntries")
+    if isinstance(b_entries, list) and isinstance(a_entries, list):
+        a_val_pool = Counter(str(e.get("value", "")) for e in a_entries if e.get("value"))
+        a_exact_pool = Counter((str(e.get("name", "")), str(e.get("value", ""))) for e in a_entries if e.get("value"))
+        unmatched_b: list[dict[str, Any]] = []
+        for be in b_entries:
+            bv = str(be.get("value", ""))
+            if not bv:
+                continue
+            bn = str(be.get("name", ""))
+            if a_exact_pool[(bn, bv)] > 0:
+                a_exact_pool[(bn, bv)] -= 1
+                a_val_pool[bv] -= 1
+            else:
+                unmatched_b.append(be)
+        renamed_pairs: list[str] = []
+        truly_lost: list[str] = []
+        for be in unmatched_b:
+            bn = str(be.get("name", ""))
+            bv = str(be.get("value", ""))
+            if a_val_pool[bv] > 0:
+                a_val_pool[bv] -= 1
+                # Matched value under a renamed field (e.g. merged duplicate Total -> doc2_Total)
+                renamed_pairs.append(f"{bn}={bv}")
+            else:
+                loc_parts = []
+                if be.get("source") is not None:
+                    loc_parts.append(f"src#{be['source']}")
+                if be.get("page") is not None:
+                    loc_parts.append(f"p.{be['page']}")
+                loc_suffix = f" ({', '.join(loc_parts)})" if loc_parts else ""
+                truly_lost.append(f"{bn}={bv}{loc_suffix}")
+        if renamed_pairs:
+            losses.append(
+                f"form_fields_renamed: {', '.join(renamed_pairs[:12])}"
+                + (f" (+{len(renamed_pairs) - 12} more)" if len(renamed_pairs) > 12 else "")
+            )
+        if truly_lost:
+            losses.append(
+                f"form_values_lost: {', '.join(truly_lost[:12])}"
+                + (f" (+{len(truly_lost) - 12} more)" if len(truly_lost) > 12 else "")
+            )
+    else:
+        b_vals = before.get("formValues") or {}
+        a_vals = after.get("formValues") or {}
+        missing_keys = [k for k, bv in sorted(b_vals.items()) if bv and not a_vals.get(k)]
+        added_keys = [k for k, av in sorted(a_vals.items()) if av and k not in b_vals]
+        renamed_pairs = []
+        truly_lost = []
+        remaining_added = list(added_keys)
+        for old_k in missing_keys:
+            bv = b_vals[old_k]
+            match_new = next((nk for nk in remaining_added if a_vals.get(nk) == bv), None)
+            if match_new is not None:
+                remaining_added.remove(match_new)
+                renamed_pairs.append(f"{old_k} -> {match_new}")
+            else:
+                truly_lost.append(f"{old_k}={bv}")
+        if renamed_pairs:
+            losses.append(
+                f"form_fields_renamed: {', '.join(renamed_pairs[:12])}"
+                + (f" (+{len(renamed_pairs) - 12} more)" if len(renamed_pairs) > 12 else "")
+            )
+        if truly_lost:
+            losses.append(
+                f"form_values_lost: {', '.join(truly_lost[:12])}"
+                + (f" (+{len(truly_lost) - 12} more)" if len(truly_lost) > 12 else "")
+            )
     if after["formWidgetCount"] < before["formWidgetCount"]:
         losses.append(f"form_widgets_lost: {before['formWidgetCount']} -> {after['formWidgetCount']}")
 
@@ -467,11 +560,29 @@ def diff_inventories(
         if before["hasPageLabels"] and not after["hasPageLabels"]:
             losses.append("page_labels_lost: yes -> no")
 
-        # E5: Tag count decreases and lost /Alt text strings
+        # E5/T3: Tag count decreases, per-type tag losses, language changes, and lost /Alt text strings
         b_tags = int(before.get("tagElementCount", 0) or 0)
         a_tags = int(after.get("tagElementCount", 0) or 0)
         if (before["hasTags"] and not after["hasTags"]) or a_tags < b_tags:
             losses.append(f"tags_lost: {b_tags} elements -> {a_tags}")
+
+        b_by_type = before.get("tagCountsByType") or {}
+        a_by_type = after.get("tagCountsByType") or {}
+        lost_types = [
+            f"{role} ({bc} -> {int(a_by_type.get(role, 0) or 0)})"
+            for role, bc in sorted(b_by_type.items())
+            if int(a_by_type.get(role, 0) or 0) < int(bc or 0)
+        ]
+        if lost_types:
+            losses.append(
+                f"tags_by_type_lost: {', '.join(lost_types[:12])}"
+                + (f" (+{len(lost_types) - 12} more)" if len(lost_types) > 12 else "")
+            )
+
+        b_lang = str(before.get("language") or "").strip()
+        a_lang = str(after.get("language") or "").strip()
+        if b_lang and b_lang != a_lang:
+            losses.append(f"language_changed: {b_lang} -> {a_lang or '(none)'}")
 
         b_alts = Counter(before.get("altTexts") or [])
         a_alts = Counter(after.get("altTexts") or [])
@@ -649,6 +760,18 @@ def _diff_assembly_by_provenance(
         if sidx >= len(before_invs):
             continue
         b_inv = before_invs[sidx]
+        # T4: Check whether any source page index is absent from the assembled result
+        if "sourcePages" in sp and sp.get("sourcePages") is not None:
+            expected_pages = set(range(b_inv["pageCount"]))
+            used_pages = {int(p) for p in sp["sourcePages"]}
+            missing_pages = sorted(p + 1 for p in (expected_pages - used_pages))
+            if missing_pages:
+                prefix = f"[source #{sidx + 1}] " if len(sources_prov) > 1 else ""
+                lbl = f"{prefix}source_pages_missing: p.{', p.'.join(str(mp) for mp in missing_pages[:12])}"
+                if len(missing_pages) > 12:
+                    lbl += f" (+{len(missing_pages) - 12} more)"
+                if lbl not in losses:
+                    losses.append(lbl)
         out_pages = [i for i in (sp.get("outputPageIndices") or []) if i not in gen_pages]
         a_slice = _slice_inventory(after_full, out_pages)
         src_losses = diff_inventories(b_inv, a_slice, check_doc_level=False)
@@ -683,6 +806,7 @@ def _simulate_real_losses(
     before_invs: list[dict[str, Any]],
     *,
     is_signed_input: bool,
+    before_inv_by_path: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[list[str], dict[str, Any], list[str], list[str], list[str], dict[str, Any]]:
     """Run operation to a private temp dir, diff per-source inventories via exact provenance, and remove temp dir."""
     from .cli_dispatch import _dispatch
@@ -781,13 +905,17 @@ def _simulate_real_losses(
                         return wf_losses, {"before": before_agg, "after": final_inv}, warnings, step_errors, required_confirmations, extra_meta
                     return wf_losses, {"before": before_agg, "after": before_agg}, warnings, step_errors, required_confirmations, extra_meta
 
-                # E4: Match each source document ONLY to its own outputFiles from the workflow log (NEVER by stem!)
+                # E4/T5: Match each source document ONLY to its own outputFiles from the workflow log
                 step_after_invs: list[dict[str, Any]] = []
+                inv_by_path = before_inv_by_path or {}
                 for entry in (sim_res.get("logs") or []):
+                    sp_key = os.path.realpath(str(entry.get("sourcePath", ""))) if entry.get("sourcePath") else ""
                     sidx = entry.get("sourceIndex")
-                    if not isinstance(sidx, int) or not (0 <= sidx < len(before_invs)):
+                    cur_inv = inv_by_path.get(sp_key)
+                    if cur_inv is None and isinstance(sidx, int) and (0 <= sidx < len(before_invs)):
+                        cur_inv = before_invs[sidx]
+                    if cur_inv is None:
                         continue
-                    cur_inv = before_invs[sidx]
                     produced_any = False
                     for of in (entry.get("outputFiles") or []):
                         out_p = Path(str(of.get("outputPath", "")))
@@ -797,7 +925,7 @@ def _simulate_real_losses(
                         next_inv = inventory_pdf_bytes(out_p.read_bytes())
                         step_losses = diff_inventories(cur_inv, next_inv)
                         for sl in step_losses:
-                            tagged = f"[#{sidx + 1} {entry.get('file')}] [step {int(of.get('stepIndex', 0)) + 1}:{of.get('step')}]: {sl}"
+                            tagged = f"[#{int(sidx or 0) + 1} {entry.get('file')}] [step {int(of.get('stepIndex', 0)) + 1}:{of.get('step')}]: {sl}"
                             if tagged not in wf_losses:
                                 wf_losses.append(tagged)
                         cur_inv = next_inv
@@ -852,7 +980,8 @@ def _simulate_real_losses(
                 gen_links = int(prov.get("generatedLinkCount", 0) or 0)
                 b_slice = _slice_inventory(before_agg, list(range(old_toc, before_agg["pageCount"]))) if old_toc else before_agg
                 a_slice = _slice_inventory(after_inv, list(range(new_toc, after_inv["pageCount"]))) if new_toc else after_inv
-                losses = diff_inventories(b_slice, a_slice, exclude_generated_links=gen_links)
+                # T10: b_slice and a_slice already exclude TOC pages, so do NOT subtract gen_links a second time.
+                losses = diff_inventories(b_slice, a_slice, exclude_generated_links=0)
                 return losses, {"before": before_agg, "after": after_inv}, warnings, step_errors, required_confirmations, extra_meta
 
             if operation == "production_portfolio_create":
@@ -868,6 +997,18 @@ def _simulate_real_losses(
                 raise ProductionRefusal("PREVIEW_FAILED", f"Dry-run preview produced no output for {operation}.")
             after_inv = inventory_pdf_bytes(sim_out.read_bytes())
             losses = diff_inventories(before_agg, after_inv)
+            if operation == "production_tile_poster":
+                # T4: Report any source pages omitted from poster tiling
+                if "sourcePageIndices" in sim_res and sim_res.get("sourcePageIndices") is not None:
+                    used_tp = {int(p) for p in sim_res["sourcePageIndices"]}
+                    missing_tp = sorted(p + 1 for p in (set(range(before_agg["pageCount"])) - used_tp))
+                    if missing_tp:
+                        lbl = f"source_pages_missing: p.{', p.'.join(str(mp) for mp in missing_tp[:12])}"
+                        if len(missing_tp) > 12:
+                            lbl += f" (+{len(missing_tp) - 12} more)"
+                        losses.append(lbl)
+                elif int(sim_res.get("sourcePages", before_agg["pageCount"])) < before_agg["pageCount"]:
+                    losses.append(f"source_pages_missing: {before_agg['pageCount'] - int(sim_res['sourcePages'])} page(s) omitted")
             if operation in ("production_impose_nup", "production_impose_booklet", "production_tile_poster"):
                 non_link_annots = sum(v for k, v in (before_agg.get("annotationsByType") or {}).items() if k != "Link")
                 if non_link_annots > 0 or before_agg.get("formWidgetCount", 0) > 0 or before_agg.get("acroFormFieldCount", 0) > 0:
@@ -889,30 +1030,56 @@ def preview_production_operation(operation: str, command: dict[str, Any]) -> dic
 
     input_hashes: dict[str, str] = {}
     before_invs: list[dict[str, Any]] = []
+    before_inv_by_path: dict[str, dict[str, Any]] = {}
+    preview_step_errors: list[str] = []
+    preview_warnings: list[str] = []
     input_files_resolved: list[Path] = []
     input_fps: list[dict[str, Any]] = []
     will_change: list[str] = []
     total_pages = 0
     any_signed = False
     skip_sig_refusal = operation in _READ_ONLY_ON_SIGNED_OPS
+    is_batch_workflow = operation == "production_workflow_run"
 
     for raw_p, kind in inputs:
         abs_raw = require_absolute_path(raw_p, label="Preview input")
         resolved = os.path.realpath(abs_raw)
         if kind == "pdf":
             data, digest = read_snapshot(abs_raw, operation=f"Preview {operation}")
-            with open_pdf_bytes(data) as pdf:
-                if not skip_sig_refusal:
-                    refuse_if_signed(pdf, f"previewing {operation}")
-                else:
-                    from .common import detect_signatures
-                    any_signed = any_signed or detect_signatures(pdf)["signed"]
-                total_pages += len(pdf.pages)
-            before_invs.append(inventory_pdf_bytes(data))
             input_hashes[resolved] = digest
             rp = Path(resolved)
             input_files_resolved.append(rp)
             input_fps.append(_file_fingerprint(rp, digest))
+            if is_batch_workflow:
+                # T5: In batch workflows, corrupt/encrypted/signed PDFs become per-file errors while good files proceed.
+                try:
+                    with open_pdf_bytes(data) as pdf:
+                        if not skip_sig_refusal:
+                            refuse_if_signed(pdf, f"previewing {operation}")
+                        else:
+                            from .common import detect_signatures
+                            any_signed = any_signed or detect_signatures(pdf)["signed"]
+                        total_pages += len(pdf.pages)
+                    inv = inventory_pdf_bytes(data)
+                    before_invs.append(inv)
+                    before_inv_by_path[resolved] = inv
+                except (ProductionRefusal, pikepdf.PdfError, OSError) as exc:
+                    msg = f"workflow_step_error ({rp.name}): {exc}"
+                    if msg not in preview_step_errors:
+                        preview_step_errors.append(msg)
+                    if msg not in preview_warnings:
+                        preview_warnings.append(msg)
+            else:
+                with open_pdf_bytes(data) as pdf:
+                    if not skip_sig_refusal:
+                        refuse_if_signed(pdf, f"previewing {operation}")
+                    else:
+                        from .common import detect_signatures
+                        any_signed = any_signed or detect_signatures(pdf)["signed"]
+                    total_pages += len(pdf.pages)
+                inv = inventory_pdf_bytes(data)
+                before_invs.append(inv)
+                before_inv_by_path[resolved] = inv
         else:
             _data, digest = read_authorized_file_bytes(abs_raw, is_pdf=False, operation=f"Preview {operation}")
             input_hashes[resolved] = digest
@@ -987,9 +1154,19 @@ def preview_production_operation(operation: str, command: dict[str, Any]) -> dic
         input_hashes,
         before_invs,
         is_signed_input=any_signed and not skip_sig_refusal,
+        before_inv_by_path=before_inv_by_path,
     )
+    for pse in preview_step_errors:
+        if pse not in step_errors:
+            step_errors.append(pse)
+    for pw in preview_warnings:
+        if pw not in warnings:
+            warnings.append(pw)
     if existing_job_checkpoint is not None:
-        warnings.append("unfinished_checkpoint_exists: choose Resume or Start over")
+        if existing_job_checkpoint.get("corrupt"):
+            warnings.append("damaged_checkpoint_exists: choose Start over to reset")
+        else:
+            warnings.append("unfinished_checkpoint_exists: choose Resume or Start over")
 
     result: dict[str, Any] = {
         "operation": operation,

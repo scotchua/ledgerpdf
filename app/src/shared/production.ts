@@ -674,6 +674,8 @@ export interface ExistingJobCheckpoint {
   path: string
   completedCount: number
   totalInputs: number
+  corrupt?: boolean
+  error?: string
 }
 
 export interface ProductionPreviewToken {
@@ -715,6 +717,7 @@ export interface ProductionHandoffItem {
   status: 'pending' | 'running' | 'executed' | 'partly_done' | 'rejected' | 'failed' | 'expired' | 'interrupted' | 'dismissed'
   claimedAt?: string
   claimedByPid?: number
+  claimedByPidStartTime?: string
   resolvedAt?: string
   resolutionNote?: string
   executionResult?: Record<string, unknown>

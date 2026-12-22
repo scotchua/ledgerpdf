@@ -11,7 +11,10 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
+  unlinkSync,
+  utimesSync,
   writeFileSync
 } from 'node:fs'
 import Module, { createRequire } from 'node:module'
@@ -270,7 +273,100 @@ async function main() {
     await assert.rejects(() => handlers.get('production:handoffList')(event), /HANDOFF_QUEUE_CORRUPT/)
     assert.equal(readFileSync(handoffFile, 'utf-8'), corruptText, 'R7: corrupt queue MUST NOT be overwritten!')
 
-    console.log(JSON.stringify({ ok: true, verified: ['R2', 'R3', 'R4', 'R5', 'R6', 'R7'] }))
+    // ---- T1: Repointed output symlink after handoffList MUST be refused with PROPOSAL_PATH_CHANGED ----
+    const t1DirA = path.join(approved, 't1_dir_a')
+    const t1DirB = path.join(approved, 't1_dir_b')
+    mkdirSync(t1DirA, { recursive: true })
+    mkdirSync(t1DirB, { recursive: true })
+    const t1Link = path.join(approved, 't1_out_link')
+    symlinkSync(t1DirA, t1Link)
+    writeFileSync(handoffFile, JSON.stringify([{
+      id: 'h_t1_repoint',
+      operation: 'production_workflow_run',
+      sourcePath: f1,
+      sourceSha256: sha(f1),
+      outputPath: t1Link,
+      destination: t1Link,
+      inputHashes: { [f1]: sha(f1) },
+      willChange: [],
+      potentialLosses: [],
+      params: { workflow_id: 'optimize-financial-statements-email', input_paths: [f1], output_dir: t1Link },
+      reason: 'T1 repoint test',
+      proposedAt: new Date().toISOString(),
+      status: 'pending'
+    }], null, 2))
+    const t1Listed = await handlers.get('production:handoffList')(event)
+    const t1Row = t1Listed.find((x) => x.id === 'h_t1_repoint')
+    assert(t1Row && t1Row.approvalDigest, `T1 list failed: ${JSON.stringify(t1Row)}`)
+    unlinkSync(t1Link)
+    symlinkSync(t1DirB, t1Link)
+    const t1Approve = await handlers.get('production:handoffResolve')(event, 'h_t1_repoint', 'approved', '', t1Row.approvalDigest)
+    assert.equal(t1Approve.ok, false, 'T1: repointed symlink MUST be refused!')
+    assert(String(t1Approve.error).includes('PROPOSAL_PATH_CHANGED'), `T1 unexpected error: ${t1Approve.error}`)
+
+    // ---- T9: Lock stores pidStartTime, renews mtime, and mismatched claimedByPidStartTime reconciles to interrupted ----
+    withHandoffLock((renew) => {
+      const payload = JSON.parse(readFileSync(lockPath, 'utf-8'))
+      if (process.platform !== 'win32') {
+        assert(typeof payload.pidStartTime === 'string' && payload.pidStartTime.length > 0, 'T9: lock must store pidStartTime')
+      }
+      const past = new Date(Date.now() - 10_000)
+      utimesSync(lockPath, past, past)
+      const oldMtime = statSync(lockPath).mtimeMs
+      renew()
+      const newMtime = statSync(lockPath).mtimeMs
+      assert(newMtime > oldMtime, 'T9: renew() must update lock mtime')
+    })
+    writeFileSync(handoffFile, JSON.stringify([{
+      id: 'h_t9_reused_pid',
+      operation: 'production_optimize',
+      sourcePath: f1,
+      sourceSha256: sha(f1),
+      outputPath: path.join(approved, 't9_never.pdf'),
+      destination: path.join(approved, 't9_never.pdf'),
+      inputHashes: { [f1]: sha(f1) },
+      willChange: [],
+      potentialLosses: [],
+      params: { path: f1, output: path.join(approved, 't9_never.pdf') },
+      reason: 'T9 reused pid',
+      proposedAt: new Date().toISOString(),
+      status: 'running',
+      claimedAt: new Date().toISOString(),
+      claimedByPid: process.pid,
+      claimedByPidStartTime: 'Mon Jan  1 00:00:00 1990'
+    }], null, 2))
+    const t9Rec = reconcileInterruptedHandoffs()
+    assert.equal(t9Rec.ok, true)
+    assert.equal(t9Rec.items[0].status, 'interrupted', 'T9: mismatched pidStartTime MUST reconcile to interrupted')
+
+    // ---- T11: Bad entries [null, {bad:true}, <valid>] isolated without crashing list ----
+    writeFileSync(handoffFile, JSON.stringify([
+      null,
+      { bad: true },
+      {
+        id: 'h_t11_valid',
+        operation: 'production_optimize',
+        sourcePath: f1,
+        sourceSha256: sha(f1),
+        outputPath: path.join(approved, 't11_ok.pdf'),
+        destination: path.join(approved, 't11_ok.pdf'),
+        inputHashes: { [f1]: sha(f1) },
+        willChange: [],
+        potentialLosses: [],
+        params: { path: f1, output: path.join(approved, 't11_ok.pdf') },
+        reason: 'valid entry',
+        proposedAt: new Date().toISOString(),
+        status: 'pending'
+      }
+    ], null, 2))
+    const t11Views = await handlers.get('production:handoffList')(event)
+    assert.equal(t11Views.length, 3, `T11 expected 3 views, got ${t11Views.length}`)
+    assert(t11Views[0].previewError, 'T11 null entry should have previewError')
+    assert(t11Views[1].previewError, 'T11 malformed entry should have previewError')
+    assert.equal(t11Views[2].id, 'h_t11_valid')
+    assert(t11Views[2].approvalDigest, `T11 valid entry should still preview: ${JSON.stringify(t11Views[2])}`)
+
+    console.log(JSON.stringify({ ok: true, verified: ['R2', 'R3', 'R4', 'R5', 'R6', 'R7', 'T1', 'T9', 'T11'] }))
   } finally {
     await client.close().catch(() => {})
     rmSync(tmpRaw, { recursive: true, force: true })

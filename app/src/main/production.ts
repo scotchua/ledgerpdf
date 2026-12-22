@@ -52,6 +52,7 @@ import {
 } from '../shared/production'
 import {
   canonicalProposalDigest,
+  getPidStartTime,
   isHandoffExpired,
   mutateProductionHandoffs,
   readProductionHandoffsStrict,
@@ -416,7 +417,7 @@ export function registerProductionIpc({
         stepErrors?: string[]
         requiredConfirmations?: string[]
         checkpointPath?: string
-        existingJobCheckpoint?: { path: string; completedCount: number; totalInputs: number }
+        existingJobCheckpoint?: { path: string; completedCount: number; totalInputs: number; corrupt?: boolean; error?: string }
         lossInventory?: Record<string, unknown>
       }
       const srcPath = typeof canonicalArgs.path === 'string' ? canonicalArgs.path : (Object.keys(inputHashes)[0] ?? '')
@@ -592,7 +593,28 @@ export function registerProductionIpc({
     const roots = readApprovedRoots ? await readApprovedRoots() : []
     const views: ProductionHandoffView[] = []
 
-    for (const item of items) {
+    for (let idx = 0; idx < items.length; idx++) {
+      const item = items[idx]
+      // T11: Isolate malformed/null queue entries one at a time without breaking the rest of the list.
+      if (!item || typeof item !== 'object' || typeof item.id !== 'string' || typeof item.status !== 'string' || typeof item.operation !== 'string') {
+        views.push({
+          id: `invalid_entry_${idx}`,
+          operation: 'production_optimize',
+          sourcePath: '',
+          sourceSha256: '',
+          outputPath: '',
+          destination: '',
+          inputHashes: {},
+          willChange: [],
+          potentialLosses: [],
+          params: {},
+          reason: '',
+          proposedAt: '',
+          status: 'failed',
+          previewError: 'Invalid queue entry skipped.'
+        })
+        continue
+      }
       if (item.status !== 'pending') {
         views.push({ ...item, expired: item.status === 'expired' })
         continue
@@ -817,6 +839,17 @@ export function registerProductionIpc({
       if (!hashesEqual(preTarget.inputHashes, preFreshHashes)) {
         return { ok: false, error: 'SOURCE_CHANGED: Input files changed since proposal.' }
       }
+      // T1: Refuse if ANY freshly resolved input or output path differs from what was shown in preview!
+      const freshOutPath =
+        typeof preCanonicalArgs.output === 'string'
+          ? preCanonicalArgs.output
+          : (typeof preCanonicalArgs.output_dir === 'string' ? preCanonicalArgs.output_dir : '')
+      if (
+        stableArgsJson(preCanonicalArgs) !== stableArgsJson(shown.canonicalArgs) ||
+        (freshOutPath && freshOutPath !== shown.freshDestination)
+      ) {
+        return { ok: false, error: 'PROPOSAL_PATH_CHANGED: Resolved input or output path changed since preview.' }
+      }
       if (shown.freshRequiredConfirmations.includes('confirm_destructive') && confirmations?.confirm_destructive === true) {
         preCanonicalArgs = { ...preCanonicalArgs, confirm_destructive: true }
       }
@@ -860,6 +893,8 @@ export function registerProductionIpc({
         target.status = 'running'
         target.claimedAt = new Date().toISOString()
         target.claimedByPid = process.pid
+        const pStart = getPidStartTime(process.pid)
+        if (pStart) target.claimedByPidStartTime = pStart
         if (note) target.resolutionNote = note.slice(0, 300)
         return {
           items,
@@ -884,43 +919,54 @@ export function registerProductionIpc({
       }
 
       type FinalHandoffResult = { ok: boolean; error?: string; item?: ProductionHandoffItem; result?: unknown }
-      return mutateProductionHandoffs<FinalHandoffResult>((items) => {
-        const target = items.find((i) => i.id === id)
-        if (!target) {
-          return {
-            items,
-            result: execRes.ok
-              ? { ok: true, result: execRes.result }
-              : { ok: false, error: safeProductionError(execRes.error) },
-            persist: false
-          }
+      // T9: Retry final status persistence on transient lock timeouts so completed runs are not stranded in 'running'.
+      let lastLockErr: unknown
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          return mutateProductionHandoffs<FinalHandoffResult>((items) => {
+            const target = items.find((i) => i && typeof i === 'object' && i.id === id)
+            if (!target) {
+              return {
+                items,
+                result: execRes.ok
+                  ? { ok: true, result: execRes.result }
+                  : { ok: false, error: safeProductionError(execRes.error) },
+                persist: false
+              }
+            }
+            target.resolvedAt = new Date().toISOString()
+            if (!execRes.ok) {
+              target.status = 'failed'
+              target.resolutionNote = safeProductionError(execRes.error)
+              return { items, result: { ok: false, error: target.resolutionNote, item: target } }
+            }
+            const outObj = (execRes.result ?? {}) as Record<string, unknown>
+            // R2: NEVER record a workflow where every file failed as 'executed'!
+            if (outObj.runStatus === 'failed') {
+              const failedList = Array.isArray(outObj.failedFiles) ? outObj.failedFiles.join(', ') : ''
+              target.status = 'failed'
+              target.executionResult = outObj
+              target.resolutionNote = `failed${failedList ? `: ${failedList}` : ''}`
+              return { items, result: { ok: false, error: target.resolutionNote, item: target, result: execRes.result } }
+            }
+            if (outObj.runStatus === 'partly done') {
+              const failedList = Array.isArray(outObj.failedFiles) ? outObj.failedFiles.join(', ') : ''
+              target.status = 'partly_done'
+              target.executionResult = outObj
+              target.resolutionNote = `partly done${failedList ? ` (failed: ${failedList})` : ''}`
+              return { items, result: { ok: true, item: target, result: execRes.result } }
+            }
+            target.status = 'executed'
+            target.executionResult = outObj
+            return { items, result: { ok: true, item: target, result: execRes.result } }
+          })
+        } catch (err) {
+          lastLockErr = err
+          const msg = err instanceof Error ? err.message : String(err)
+          if (!msg.includes('HANDOFF_LOCK_TIMEOUT') || attempt === 2) throw err
         }
-        target.resolvedAt = new Date().toISOString()
-        if (!execRes.ok) {
-          target.status = 'failed'
-          target.resolutionNote = safeProductionError(execRes.error)
-          return { items, result: { ok: false, error: target.resolutionNote, item: target } }
-        }
-        const outObj = (execRes.result ?? {}) as Record<string, unknown>
-        // R2: NEVER record a workflow where every file failed as 'executed'!
-        if (outObj.runStatus === 'failed') {
-          const failedList = Array.isArray(outObj.failedFiles) ? outObj.failedFiles.join(', ') : ''
-          target.status = 'failed'
-          target.executionResult = outObj
-          target.resolutionNote = `failed${failedList ? `: ${failedList}` : ''}`
-          return { items, result: { ok: false, error: target.resolutionNote, item: target, result: execRes.result } }
-        }
-        if (outObj.runStatus === 'partly done') {
-          const failedList = Array.isArray(outObj.failedFiles) ? outObj.failedFiles.join(', ') : ''
-          target.status = 'partly_done'
-          target.executionResult = outObj
-          target.resolutionNote = `partly done${failedList ? ` (failed: ${failedList})` : ''}`
-          return { items, result: { ok: true, item: target, result: execRes.result } }
-        }
-        target.status = 'executed'
-        target.executionResult = outObj
-        return { items, result: { ok: true, item: target, result: execRes.result } }
-      })
+      }
+      throw lastLockErr
     }
   )
 }

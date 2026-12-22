@@ -643,20 +643,26 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
               )}
               {pendingConfirm.token.existingJobCheckpoint && (
                 <div className="prod-ws-sub" data-existing-checkpoint="true">
-                  <strong>Unfinished checkpoint found:</strong> {pendingConfirm.token.existingJobCheckpoint.completedCount} of {pendingConfirm.token.existingJobCheckpoint.totalInputs} file(s) completed earlier. Choose Resume or Start over.
+                  {pendingConfirm.token.existingJobCheckpoint.corrupt ? (
+                    <><strong>Damaged checkpoint found:</strong> {pendingConfirm.token.existingJobCheckpoint.error || 'The saved checkpoint cannot be resumed.'} Choose Start over to reset it.</>
+                  ) : (
+                    <><strong>Unfinished checkpoint found:</strong> {pendingConfirm.token.existingJobCheckpoint.completedCount} of {pendingConfirm.token.existingJobCheckpoint.totalInputs} file(s) completed earlier. Choose Resume or Start over.</>
+                  )}
                 </div>
               )}
               <div className="prod-row">
                 {pendingConfirm.token.existingJobCheckpoint ? (
                   <>
-                    <button
-                      type="button"
-                      className="prod-btn prod-btn-primary prod-resume-workflow"
-                      disabled={busy}
-                      onClick={() => void runWrite(pendingConfirm.op, { ...pendingConfirm.payload, resume: true, start_over: false }, true)}
-                    >
-                      Resume
-                    </button>
+                    {!pendingConfirm.token.existingJobCheckpoint.corrupt && (
+                      <button
+                        type="button"
+                        className="prod-btn prod-btn-primary prod-resume-workflow"
+                        disabled={busy}
+                        onClick={() => void runWrite(pendingConfirm.op, { ...pendingConfirm.payload, resume: true, start_over: false }, true)}
+                      >
+                        Resume
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="prod-btn prod-start-over-workflow"

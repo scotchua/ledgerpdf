@@ -199,8 +199,16 @@ def main() -> int:
             if dry_chk.is_checked():
                 dry_chk.uncheck()
             page.get_by_role("button", name="Execute Workflow").click()
-            # Preview catches corrupt PDF and refuses with clean error status
-            expect(page.locator('[role="status"]')).to_be_visible(timeout=20000)
+            # T5: Preview isolates bad_corrupt.pdf as a per-file error; confirm runs good_stmt.pdf and reports "partly done".
+            confirm_btn = page.locator(".prod-confirm-write")
+            confirm_btn.wait_for(state="visible", timeout=15000)
+            confirm_btn.click()
+            status_el = page.locator('[role="status"]')
+            expect(status_el).to_contain_text("partly done", timeout=20000)
+            status_text = status_el.inner_text()
+            assert "bad_corrupt.pdf" in status_text, f"Expected bad_corrupt.pdf in status: {status_text!r}"
+            written_good = [p for p in out_dir2.iterdir() if p.is_file() and p.name.startswith("good_stmt") and p.suffix == ".pdf"]
+            assert len(written_good) == 1, f"Expected good_stmt output PDF in {out_dir2}, found: {list(out_dir2.iterdir())}"
             page.screenshot(path=str(shots / "stage1-r3-batch-one-bad-file.png"))
 
     print("PASS verify-production-stage1-round3-desktop: 3 screenshots captured")

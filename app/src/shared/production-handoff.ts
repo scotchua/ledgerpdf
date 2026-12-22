@@ -5,6 +5,7 @@
  * Node-only: imported by Electron main process and stdio MCP server.
  */
 
+import { spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import {
   chmodSync,
@@ -16,6 +17,7 @@ import {
   renameSync,
   statSync,
   unlinkSync,
+  utimesSync,
   writeFileSync
 } from 'node:fs'
 import path from 'node:path'
@@ -44,6 +46,27 @@ export function isPidAlive(pid: number | undefined): boolean {
   } catch (err) {
     return (err as NodeJS.ErrnoException).code === 'EPERM'
   }
+}
+
+export function getPidStartTime(pid: number | undefined): string | undefined {
+  if (!pid || !Number.isInteger(pid) || pid <= 0 || process.platform === 'win32') return undefined
+  try {
+    const res = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf-8', timeout: 2000 })
+    if (res.status === 0 && typeof res.stdout === 'string') {
+      const val = res.stdout.trim()
+      return val || undefined
+    }
+  } catch { /* ignore */ }
+  return undefined
+}
+
+export function isSameProcessAlive(pid: number | undefined, expectedStartTime?: string): boolean {
+  if (!isPidAlive(pid)) return false
+  if (expectedStartTime) {
+    const actual = getPidStartTime(pid)
+    if (actual && actual !== expectedStartTime) return false
+  }
+  return true
 }
 
 export function productionHandoffFile(): string {
@@ -104,6 +127,7 @@ interface LockPayload {
   token: string
   pid: number
   startedAt: number
+  pidStartTime?: string
 }
 
 function readLockPayload(lockPath: string): LockPayload | null {
@@ -113,7 +137,12 @@ function readLockPayload(lockPath: string): LockPayload | null {
     if (raw.startsWith('{')) {
       const parsed = JSON.parse(raw) as Partial<LockPayload>
       if (typeof parsed.token === 'string' && typeof parsed.pid === 'number') {
-        return { token: parsed.token, pid: parsed.pid, startedAt: Number(parsed.startedAt ?? 0) }
+        return {
+          token: parsed.token,
+          pid: parsed.pid,
+          startedAt: Number(parsed.startedAt ?? 0),
+          ...(typeof parsed.pidStartTime === 'string' ? { pidStartTime: parsed.pidStartTime } : {})
+        }
       }
       return null
     }
@@ -125,6 +154,16 @@ function readLockPayload(lockPath: string): LockPayload | null {
   }
 }
 
+function renewIfTokenMatches(lockPath: string, expectedToken: string): void {
+  const cur = readLockPayload(lockPath)
+  if (cur && cur.token === expectedToken) {
+    try {
+      const now = new Date()
+      utimesSync(lockPath, now, now)
+    } catch { /* already gone */ }
+  }
+}
+
 function unlinkIfTokenMatches(lockPath: string, expectedToken: string): void {
   const cur = readLockPayload(lockPath)
   if (cur && cur.token === expectedToken) {
@@ -132,14 +171,20 @@ function unlinkIfTokenMatches(lockPath: string, expectedToken: string): void {
   }
 }
 
-export function withHandoffLock<T>(fn: () => T): T {
+export function withHandoffLock<T>(fn: (renew: () => void) => T): T {
   const file = productionHandoffFile()
   const dir = path.dirname(file)
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   const lockPath = `${file}.lock`
   const deadline = Date.now() + LOCK_WAIT_MS
   const myToken = randomUUID()
-  const myPayload: LockPayload = { token: myToken, pid: process.pid, startedAt: Date.now() }
+  const myStartTime = getPidStartTime(process.pid)
+  const myPayload: LockPayload = {
+    token: myToken,
+    pid: process.pid,
+    startedAt: Date.now(),
+    ...(myStartTime ? { pidStartTime: myStartTime } : {})
+  }
   let fd: number | null = null
 
   while (fd === null) {
@@ -149,12 +194,12 @@ export function withHandoffLock<T>(fn: () => T): T {
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code
       if (code !== 'EEXIST') throw err
-      // R4: Recover stale lock ONLY if owner PID is gone OR lock age exceeds LOCK_STALE_MS,
+      // R4/T9: Recover stale lock ONLY if owner process (PID + start time) is gone OR lock age exceeds LOCK_STALE_MS,
       // and verify the token still matches before unlinking so we never remove another holder's lock!
       try {
         const st = statSync(lockPath)
         const existing = readLockPayload(lockPath)
-        const ownerDead = existing !== null && !isPidAlive(existing.pid)
+        const ownerDead = existing !== null && !isSameProcessAlive(existing.pid, existing.pidStartTime)
         const tooOld = Date.now() - st.mtimeMs > LOCK_STALE_MS
         if (existing && (ownerDead || tooOld)) {
           unlinkIfTokenMatches(lockPath, existing.token)
@@ -174,8 +219,9 @@ export function withHandoffLock<T>(fn: () => T): T {
     }
   }
 
+  const renew = (): void => renewIfTokenMatches(lockPath, myToken)
   try {
-    return fn()
+    return fn(renew)
   } finally {
     try { closeSync(fd) } catch { /* ignore */ }
     // R4: Verify we still own the lock token before deleting it!
@@ -230,11 +276,12 @@ export function writeProductionHandoffs(items: ProductionHandoffItem[]): void {
 export function mutateProductionHandoffs<T>(
   mutator: (items: ProductionHandoffItem[]) => { items: ProductionHandoffItem[]; result: T; persist?: boolean }
 ): T {
-  return withHandoffLock(() => {
+  return withHandoffLock((renew) => {
     const strict = readProductionHandoffsStrict()
     if (!strict.ok) throw new Error(strict.error)
     const outcome = mutator(strict.items)
     if (outcome.persist !== false) {
+      renew()
       writeProductionHandoffs(outcome.items)
     }
     return outcome.result
@@ -242,20 +289,20 @@ export function mutateProductionHandoffs<T>(
 }
 
 /**
- * R5: Reconcile any claimed (`status: 'running'`) proposal whose owning process is gone.
- * Marks it `'interrupted'` ("interrupted, check output") so it can be dismissed and NEVER rerun.
+ * R5/T9/T11: Reconcile any claimed (`status: 'running'`) proposal whose owning process (PID + start time) is gone.
+ * Safely skips malformed/null entries so one bad entry never breaks the queue.
  */
 export function reconcileInterruptedHandoffs(): StrictHandoffReadResult {
   const initial = readProductionHandoffsStrict()
   if (!initial.ok) return initial
   const hasStaleRunning = initial.items.some(
-    (it) => it.status === 'running' && !isPidAlive(it.claimedByPid)
+    (it) => it && typeof it === 'object' && it.status === 'running' && !isSameProcessAlive(it.claimedByPid, it.claimedByPidStartTime)
   )
   if (!hasStaleRunning) return initial
   return mutateProductionHandoffs<StrictHandoffReadResult>((items) => {
     let changed = false
     for (const it of items) {
-      if (it.status === 'running' && !isPidAlive(it.claimedByPid)) {
+      if (it && typeof it === 'object' && it.status === 'running' && !isSameProcessAlive(it.claimedByPid, it.claimedByPidStartTime)) {
         it.status = 'interrupted'
         it.resolvedAt = new Date().toISOString()
         it.resolutionNote = 'interrupted, check output'

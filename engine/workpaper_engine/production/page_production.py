@@ -1111,6 +1111,7 @@ def tile_poster(
     return {
         "sourceSha256": digest,
         "sourcePages": len(indices),
+        "sourcePageIndices": list(indices),
         "tilesWritten": tiles_written,
         "grid": f"{cols}x{rows}",
         "overlapPt": overlap_pt,

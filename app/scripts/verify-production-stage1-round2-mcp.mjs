@@ -237,14 +237,20 @@ try {
     replaceSymlink(symPdf, nestedPdf)
   }
 
-  // S1c: pdfa embedded_files
+  // S1c: pdfa embedded_files (P6: pdfa-3b is refused; test symlink guard on pdfa-2b)
   {
-    const out = path.join(approved, 's1_pdfa3.pdf')
-    const p = await callOk('S1 pdfa embedded preview', 'production_operation_preview', {
+    const out = path.join(approved, 's1_pdfa2.pdf')
+    await callExpectError('P6 pdfa-3b refused', 'production_operation_preview', {
       operation: 'production_pdfa_convert',
       path: inPdf,
       output: out,
       params: { profile: 'pdfa-3b', embedded_files: [{ path: symTxt }] }
+    })
+    const p = await callOk('S1 pdfa embedded preview', 'production_operation_preview', {
+      operation: 'production_pdfa_convert',
+      path: inPdf,
+      output: out,
+      params: { profile: 'pdfa-2b', embedded_files: [{ path: symTxt }] }
     })
     replaceSymlink(symTxt, secretTxt)
     await callExpectError('S1 pdfa embedded symlink repointed', 'production_operation_apply', {
