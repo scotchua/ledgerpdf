@@ -22,12 +22,11 @@ from .common import (
     refuse_if_signed,
     render_page_rgb,
     save_pdf_bytes,
+    temporary_output_root,
 )
 
 
-def classify_pages_native_vs_scanned(source_path: str | Path) -> dict[str, Any]:
-    """Milestone 103: Distinguish native-text, scanned image-only, and mixed pages so native pages are never rasterized."""
-    data, digest = read_snapshot(source_path, operation="Classify pages")
+def _classify_pdf_bytes(data: bytes, digest: str) -> dict[str, Any]:
     texts = extract_all_text(data)
     pages_out: list[dict[str, Any]] = []
     with open_pdf_bytes(data) as pdf:
@@ -54,6 +53,12 @@ def classify_pages_native_vs_scanned(source_path: str | Path) -> dict[str, Any]:
                 "hasEmbeddedImage": has_img,
             })
     return {"sourceSha256": digest, "pageCount": len(pages_out), "pages": pages_out}
+
+
+def classify_pages_native_vs_scanned(source_path: str | Path) -> dict[str, Any]:
+    """Milestone 103: Distinguish native-text, scanned image-only, and mixed pages so native pages are never rasterized."""
+    data, digest = read_snapshot(source_path, operation="Classify pages")
+    return _classify_pdf_bytes(data, digest)
 
 
 def detect_blank_pages(
@@ -336,7 +341,7 @@ def apply_scan_cleanup(
         )
 
     data, digest = read_snapshot(source_path, expected_sha256=expected_sha256, operation="Apply scan cleanup")
-    cls_info = classify_pages_native_vs_scanned(source_path)
+    cls_info = _classify_pdf_bytes(data, digest)
     excluded = {int(p) - 1 for p in (exclude_blank_pages or [])}
     out_pdf = pikepdf.new()
     page_reports: list[dict[str, Any]] = []
@@ -412,46 +417,47 @@ def cleanup_and_ocr_with_provenance(
     del data  # only need validated snapshot digest before staging
     with tempfile.TemporaryDirectory(prefix="ledgerpdf-clean-ocr-") as td:
         cleaned_tmp = Path(td) / "cleaned.pdf"
-        cleanup_res = apply_scan_cleanup(
-            source_path,
-            cleaned_tmp,
-            options=options,
-            dpi=dpi,
-            exclude_blank_pages=exclude_blank_pages,
-            confirm_destructive=confirm_destructive,
-            expected_sha256=source_digest,
-        )
-        ocr_attempted = bool(run_ocr)
-        ocr_applied = False
-        ocr_status = "skipped"
-        ocr_backend: str | None = None
-        ocr_error: str | None = None
-        final_bytes = cleaned_tmp.read_bytes()
+        with temporary_output_root(td):
+            cleanup_res = apply_scan_cleanup(
+                source_path,
+                cleaned_tmp,
+                options=options,
+                dpi=dpi,
+                exclude_blank_pages=exclude_blank_pages,
+                confirm_destructive=confirm_destructive,
+                expected_sha256=source_digest,
+            )
+            ocr_attempted = bool(run_ocr)
+            ocr_applied = False
+            ocr_status = "skipped"
+            ocr_backend: str | None = None
+            ocr_error: str | None = None
+            final_bytes = cleaned_tmp.read_bytes()
 
-        if run_ocr:
-            try:
-                from ..searchable_copy import searchable_copy_apply
+            if run_ocr:
+                try:
+                    from ..searchable_copy import searchable_copy_apply
 
-                ocr_out = Path(td) / "ocr.pdf"
-                cleaned_sha = cleanup_res.get("outputSha256")
-                ocr_res = searchable_copy_apply(
-                    {
-                        "path": str(cleaned_tmp),
-                        "output": str(ocr_out),
-                        "expectedSha256": cleaned_sha,
-                        "backend": backend,
-                    }
-                )
-                if ocr_out.exists() and ocr_out.stat().st_size > 0:
-                    final_bytes = ocr_out.read_bytes()
-                    ocr_applied = True
-                    ocr_status = "applied"
-                    ocr_backend = str(ocr_res.get("backend") or backend)
-                else:
-                    ocr_status = "no_output"
-            except Exception as exc:
-                ocr_status = "unavailable"
-                ocr_error = str(exc)[:240]
+                    ocr_out = Path(td) / "ocr.pdf"
+                    cleaned_sha = cleanup_res.get("outputSha256")
+                    ocr_res = searchable_copy_apply(
+                        {
+                            "path": str(cleaned_tmp),
+                            "output": str(ocr_out),
+                            "expectedSha256": cleaned_sha,
+                            "backend": backend,
+                        }
+                    )
+                    if ocr_out.exists() and ocr_out.stat().st_size > 0:
+                        final_bytes = ocr_out.read_bytes()
+                        ocr_applied = True
+                        ocr_status = "applied"
+                        ocr_backend = str(ocr_res.get("backend") or backend)
+                    else:
+                        ocr_status = "no_output"
+                except Exception as exc:
+                    ocr_status = "unavailable"
+                    ocr_error = str(exc)[:240]
 
         pub = publish_output_pdf(
             output_path,

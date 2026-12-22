@@ -8,6 +8,7 @@ from hashlib import sha256
 from io import BytesIO
 import json
 import math
+import os
 from pathlib import Path
 import re
 from typing import Any
@@ -30,9 +31,11 @@ from .common import (
     parse_page_ranges,
     publish_new_bytes,
     publish_output_pdf,
+    read_authorized_file_bytes,
     read_snapshot,
     refuse_if_signed,
     render_page_rgb,
+    safe_output_dir,
     save_pdf_bytes,
     validate_safe_filename,
 )
@@ -72,6 +75,7 @@ def _build_overlay_pdf_bytes(
     height_pt: float,
     header_footer: dict[str, Any] | None,
     watermark: dict[str, Any] | None,
+    watermark_image_bytes: bytes | None = None,
     page_num: int,
     total_pages: int,
     filename: str,
@@ -169,11 +173,17 @@ def _build_overlay_pdf_bytes(
             c.setFont(fname, fsize)
             c.setFillColorRGB(*_hex_to_rgb(str(watermark.get("color", "#666666"))))
             c.drawCentredString(0, -fsize / 3.0, wm_text)
-        elif wm_kind == "image" and watermark.get("imagePath"):
-            img_p = Path(str(watermark["imagePath"]))
-            if not img_p.is_file():
-                raise ProductionRefusal("MISSING_WATERMARK_IMAGE", f"Watermark image not found: {img_p.name}")
-            pil = Image.open(img_p)
+        elif wm_kind == "image" and (watermark_image_bytes is not None or watermark.get("imagePath")):
+            if watermark_image_bytes is None:
+                img_bytes, _ = read_authorized_file_bytes(
+                    watermark["imagePath"],
+                    expected_sha256=watermark.get("imageExpectedSha256"),
+                    is_pdf=False,
+                    operation="Read watermark image",
+                )
+            else:
+                img_bytes = watermark_image_bytes
+            pil = Image.open(BytesIO(img_bytes))
             iw = min(width_pt * 0.7, pil.width * 0.5) * scale
             ih = iw * (pil.height / max(1, pil.width))
             ibuf = BytesIO()
@@ -312,13 +322,14 @@ def _apply_marks_to_bytes(
             pdf_wm_doc = open_pdf_bytes(wm_data)
             wm_idx = int(watermark_cfg.get("pdfPageIndex", 0))
             pdf_wm_xo = pdf_wm_doc.pages[wm_idx].as_form_xobject()
+        wm_img_bytes: bytes | None = None
         if watermark_cfg and str(watermark_cfg.get("kind")) == "image" and watermark_cfg.get("imagePath"):
-            wm_img_path = Path(str(watermark_cfg["imagePath"]))
-            if not wm_img_path.is_file():
-                raise ProductionRefusal("MISSING_SOURCE", f"Watermark image not found: {wm_img_path.name}")
-            exp_img_sha = watermark_cfg.get("imageExpectedSha256")
-            if exp_img_sha is not None and sha256(wm_img_path.read_bytes()).hexdigest() != str(exp_img_sha).lower():
-                raise ProductionRefusal("SOURCE_CHANGED", "Watermark image changed since preview.")
+            wm_img_bytes, _ = read_authorized_file_bytes(
+                watermark_cfg["imagePath"],
+                expected_sha256=watermark_cfg.get("imageExpectedSha256"),
+                is_pdf=False,
+                operation="Read watermark image",
+            )
 
         try:
             for idx in targets:
@@ -350,6 +361,7 @@ def _apply_marks_to_bytes(
                     height_pt=disp_h,
                     header_footer=hf_layout,
                     watermark=watermark_cfg if (watermark_cfg and watermark_cfg.get("kind") != "pdf") else None,
+                    watermark_image_bytes=wm_img_bytes,
                     page_num=idx + 1,
                     total_pages=n_pages,
                     filename=filename,
@@ -541,6 +553,43 @@ def remove_production_marks(
     return {"sourceSha256": src_sha, "removedCount": removed, "sessionPreserved": sess_ok, **pub}
 
 
+def plan_bates_batch_outputs(
+    documents: list[dict[str, Any]],
+    output_dir: str | Path,
+    *,
+    create_dir: bool = False,
+) -> tuple[Path, list[Path]]:
+    """Validate output_dir and EVERY Bates batch destination BEFORE writing any file (S11)."""
+    out_dir = safe_output_dir(output_dir, create=create_dir, allow_existing_symlink=False)
+    planned: list[Path] = []
+    seen_names: set[str] = set()
+    for i, doc in enumerate(documents):
+        src = Path(str(doc["sourcePath"]))
+        raw_name = doc.get("outputName")
+        dest_name = (
+            validate_safe_filename(str(raw_name), label="outputName")
+            if raw_name is not None
+            else validate_safe_filename(f"bates_{i + 1:03d}_{src.name}", label="outputName")
+        )
+        fold = os.path.normcase(dest_name)
+        if fold in seen_names:
+            raise ProductionRefusal("DUPLICATE_OUTPUT_NAME", f"Duplicate Bates output filename: {dest_name}")
+        seen_names.add(fold)
+        dest = out_dir / dest_name
+        if os.path.islink(dest):
+            raise ProductionRefusal("SYMLINK_REFUSED", f"Refusing to write through symlink: {dest_name}")
+        if os.path.lexists(dest):
+            raise ProductionRefusal("OUTPUT_EXISTS", f"Destination already exists: {dest_name}")
+        if src.exists():
+            try:
+                if os.path.samefile(src, dest):
+                    raise ProductionRefusal("OVERWRITE_REFUSED", f"Output cannot overwrite input: {dest_name}")
+            except OSError:
+                pass
+        planned.append(dest)
+    return out_dir, planned
+
+
 def apply_bates_batch(
     documents: list[dict[str, Any]],
     output_dir: str | Path,
@@ -552,17 +601,11 @@ def apply_bates_batch(
     position: str = "bottom_right",
 ) -> dict[str, Any]:
     """Milestone 44: Sequential Bates numbering across multiple documents with exact range manifest."""
-    out_dir = Path(output_dir).expanduser().resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
+    _out_dir, planned_dests = plan_bates_batch_outputs(documents, output_dir, create_dir=True)
     cursor = int(start)
     manifest: list[dict[str, Any]] = []
-    for i, doc in enumerate(documents):
+    for i, (doc, dest) in enumerate(zip(documents, planned_dests)):
         src = Path(str(doc["sourcePath"]))
-        raw_name = doc.get("outputName")
-        dest_name = validate_safe_filename(str(raw_name), label="outputName") if raw_name is not None else validate_safe_filename(f"bates_{i + 1:03d}_{src.name}", label="outputName")
-        dest = (out_dir / dest_name).resolve()
-        if dest.parent != out_dir:
-            raise ProductionRefusal("INVALID_FILENAME", f"outputName escapes output directory: {dest_name!r}")
         res = apply_production_marks(
             src,
             dest,

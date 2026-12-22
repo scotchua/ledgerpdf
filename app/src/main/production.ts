@@ -1,23 +1,27 @@
 /**
- * Electron Main-Process IPC Module for LedgerPDF Professional PDF Production Platform (Stage 1 hardened).
+ * Electron Main-Process IPC Module for LedgerPDF Professional PDF Production Platform (Stage 1 Round 2).
  *
- * Security invariants:
- * - Every IPC handler verifies `assertTrusted(event)`.
- * - Strict Zod validation per operation (unknown keys refused).
- * - Every nested input path (`items[]`, `files[]`, `documents[]`, `attachment_path`, `watermark.*`,
- *   `embedded_files[]`) is verified against window `(dev, ino)` grants.
- * - Preview runs the real engine dry-run (`production_preview`), hashes EVERY input file, and binds
- *   exact validated args + destination under `previewId`.
- * - Execute REQUIRES a valid `previewId`, refuses altered options/destinations, and re-checks every
- *   input hash before running.
- * - Shared agent-to-desktop handoff queue (`production-handoff.ts`): approving rechecks live approved
- *   roots + all input hashes + non-overwrite, then actually executes the operation!
+ * Security invariants (S1/S2/S3/S5/S6/S7/S8):
+ * - Every IPC handler verifies `assertTrusted(event)` and refuses relative paths.
+ * - Single resolved file list decides everything: `canonicalizeAndHashOperation` resolves EVERY
+ *   nested input to its real path, hashes its bytes, rewrites arguments, and sends `authorized_inputs`
+ *   and `approved_output_roots` to the engine.
+ * - Symlinks & dangling links are refused on Save/Dir selection, preview, execute, and handoff approval.
+ * - Desktop `production:execute` requires `confirmLosses: true` when `potentialLosses.length > 0`,
+ *   rechecks every raw path + hash, and consumes `previewId` BEFORE executing (one-time use).
+ * - Handoff queue (`production:handoffList` & `production:handoffResolve`):
+ *   - Enforces 7-day proposal expiry.
+ *   - Desktop independently computes fresh preview & losses (never trusting stored JSON text).
+ *   - Holds an approval digest of exactly what it displayed and refuses approval if the stored
+ *     proposal differs (`PROPOSAL_TAMPERED`).
+ *   - Atomically locks, rereads, claims (`status: 'running'`) BEFORE executing so each proposal
+ *     runs at most once and concurrently added proposals are never lost.
  */
 
-import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
+import { randomUUID } from 'node:crypto'
 import {
   app,
   ipcMain,
@@ -32,18 +36,32 @@ import {
   DEFAULT_PRODUCTION_PREFS,
   PRODUCTION_INSPECT_OPS,
   PRODUCTION_WRITE_OPS,
-  extractProductionPaths,
+  isAbsolutePath,
   productionThemeSchema,
+  rewriteProductionPaths,
   safeProductionError,
   validateProductionInspectArgs,
-  validateProductionWriteArgs,
+  type PathPair,
+  type ProductionHandoffItem,
+  type ProductionHandoffView,
   type ProductionInspectOp,
   type ProductionPreferences,
   type ProductionPreviewToken,
   type ProductionResult,
   type ProductionWriteOp
 } from '../shared/production'
-import { readProductionHandoffs, writeProductionHandoffs } from '../shared/production-handoff'
+import {
+  canonicalProposalDigest,
+  isHandoffExpired,
+  mutateProductionHandoffs,
+  readProductionHandoffs
+} from '../shared/production-handoff'
+import {
+  canonicalizeAndHashOperation,
+  resolveApprovedOutputPath,
+  resolveApprovedReadFile,
+  sha256File
+} from '../shared/production-paths'
 
 export interface ProductionMainDependencies {
   assertTrusted: (event: IpcMainInvokeEvent) => void
@@ -72,10 +90,24 @@ interface HeldPreview {
   canonicalArgs: Record<string, unknown>
   comparableJson: string
   inputHashes: Record<string, string>
+  rawReadPairs: PathPair[]
+  rawWriteFilePairs: PathPair[]
+  rawWriteDirPairs: PathPair[]
+  outputRoots: string[]
+  resumeEnabled: boolean
 }
 
-function sha256File(filePath: string): string {
-  return createHash('sha256').update(readFileSync(filePath)).digest('hex')
+interface ShownHandoffSnapshot {
+  approvalDigest: string
+  canonicalArgs: Record<string, unknown>
+  freshInputHashes: Record<string, string>
+  freshDestination: string
+  freshWillChange: string[]
+  freshLosses: string[]
+  proposedAt: string
+  reason: string
+  operation: ProductionWriteOp
+  resumeEnabled: boolean
 }
 
 export function productionPrefsFilePath(): string {
@@ -108,17 +140,18 @@ function savePrefs(prefs: ProductionPreferences): void {
 function stableArgsJson(args: Record<string, unknown>): string {
   const copy: Record<string, unknown> = {}
   for (const key of Object.keys(args).sort()) {
-    if (key === 'previewId' || key === 'expected_sha256') continue
+    if (key === 'previewId' || key === 'expected_sha256' || key === 'confirmLosses') continue
     copy[key] = args[key]
   }
   return JSON.stringify(copy)
 }
 
-function resolveForRootCheck(target: string): string {
-  const abs = path.resolve(target)
-  if (existsSync(abs)) return realpathSync(abs)
-  const parent = path.dirname(abs)
-  return existsSync(parent) ? path.join(realpathSync(parent), path.basename(abs)) : abs
+function hashesEqual(a: Record<string, string> | undefined, b: Record<string, string> | undefined): boolean {
+  if (!a || !b) return false
+  const ka = Object.keys(a).sort()
+  const kb = Object.keys(b).sort()
+  if (ka.length === 0 || ka.length !== kb.length) return false
+  return ka.every((k, i) => k === kb[i] && a[k].toLowerCase() === b[k].toLowerCase())
 }
 
 export function registerProductionIpc({
@@ -131,6 +164,7 @@ export function registerProductionIpc({
 }: ProductionMainDependencies): void {
   const grantsByWindow = new WeakMap<WebContents, WindowGrants>()
   const heldPreviews = new Map<string, HeldPreview>()
+  const shownHandoffs = new Map<string, ShownHandoffSnapshot>()
   const cancelFlags = new Map<string, string>()
 
   function getGrants(sender: WebContents): WindowGrants {
@@ -142,7 +176,17 @@ export function registerProductionIpc({
     return g
   }
 
+  function allowedOutputRootsForWindow(sender: WebContents): string[] {
+    const g = getGrants(sender)
+    const set = new Set<string>(g.selectedDirs)
+    for (const outFile of g.selectedOutputs) {
+      set.add(path.dirname(outFile))
+    }
+    return [...set]
+  }
+
   async function recordFileGrant(sender: WebContents, rawPath: string): Promise<{ path: string; name: string; sha256: string }> {
+    if (!isAbsolutePath(rawPath)) throw new Error('RELATIVE_PATH: Selected file path must be absolute.')
     const canon = await realpath(rawPath)
     const st = await stat(canon, { bigint: true })
     if (!st.isFile()) throw new Error('Selected path is not a regular file.')
@@ -150,11 +194,16 @@ export function registerProductionIpc({
     return { path: canon, name: path.basename(canon), sha256: sha256File(canon) }
   }
 
-  async function assertInputGranted(sender: WebContents, rawPath: string): Promise<string> {
-    const canon = await realpath(rawPath)
+  function assertInputGrantedSync(sender: WebContents, rawPath: string): string {
+    if (!isAbsolutePath(rawPath)) throw new Error('RELATIVE_PATH: Input path must be absolute.')
+    const lst = lstatSync(rawPath)
+    if (lst.isSymbolicLink() && !existsSync(rawPath)) {
+      throw new Error('DANGLING_SYMLINK: Source symlink target does not exist.')
+    }
+    const canon = realpathSync(rawPath)
     const ident = getGrants(sender).selectedFiles.get(canon)
     if (!ident) throw new Error('Source file was not selected in this window.')
-    const st = await stat(canon, { bigint: true })
+    const st = lstatSync(canon, { bigint: true })
     if (!st.isFile() || st.dev !== ident.dev || st.ino !== ident.ino) {
       getGrants(sender).selectedFiles.delete(canon)
       throw new Error('Source file changed identity after selection.')
@@ -162,28 +211,27 @@ export function registerProductionIpc({
     return canon
   }
 
-  async function canonicalizeTarget(rawTarget: string): Promise<string> {
-    const resolved = path.resolve(rawTarget)
-    const parentCanon = await realpath(path.dirname(resolved))
-    return path.join(parentCanon, path.basename(resolved))
-  }
-
-  async function assertOutputGranted(sender: WebContents, rawTarget: string, inputPaths: string[]): Promise<string> {
-    const canon = await canonicalizeTarget(rawTarget)
+  function assertOutputGrantedSync(
+    sender: WebContents,
+    rawTarget: string,
+    opts: { allowExistingRegularFile?: boolean } = {}
+  ): string {
     const g = getGrants(sender)
+    const roots = allowedOutputRootsForWindow(sender)
+    const canon = resolveApprovedOutputPath(rawTarget, roots, 'file', {
+      allowExistingRegularFile: opts.allowExistingRegularFile
+    })
     const insideSelectedDir = [...g.selectedDirs].some((d) => isPathInsideRoot(d, canon))
     if (!g.selectedOutputs.has(canon) && !insideSelectedDir) {
       throw new Error('Output destination was not selected via Save dialog or chosen output folder.')
     }
-    if (inputPaths.includes(canon)) {
-      throw new Error('Refusing to overwrite an input file in place.')
-    }
     return canon
   }
 
-  async function assertDirGranted(sender: WebContents, rawDir: string): Promise<string> {
-    const canon = await realpath(rawDir)
-    if (!getGrants(sender).selectedDirs.has(canon)) {
+  function assertDirGrantedSync(sender: WebContents, rawDir: string): string {
+    const g = getGrants(sender)
+    const canon = resolveApprovedOutputPath(rawDir, [...g.selectedDirs], 'dir', { allowExistingDirSymlink: false })
+    if (!g.selectedDirs.has(canon)) {
       throw new Error('Output folder was not selected in this window.')
     }
     return canon
@@ -247,7 +295,11 @@ export function registerProductionIpc({
       if (!res.canceled && res.filePath) chosen = res.filePath
     }
     if (!chosen) return null
-    const canon = await canonicalizeTarget(chosen)
+    if (!isAbsolutePath(chosen)) throw new Error('RELATIVE_PATH: Save path must be absolute.')
+    const parentCanon = realpathSync(path.dirname(path.resolve(chosen)))
+    const canon = resolveApprovedOutputPath(path.join(parentCanon, path.basename(chosen)), [parentCanon], 'file', {
+      allowExistingRegularFile: true
+    })
     if (payload?.sourcePath) {
       try {
         const srcCanon = await realpath(payload.sourcePath)
@@ -273,6 +325,17 @@ export function registerProductionIpc({
       if (!res.canceled && res.filePaths[0]) chosen = res.filePaths[0]
     }
     if (!chosen) return null
+    if (!isAbsolutePath(chosen)) throw new Error('RELATIVE_PATH: Output folder path must be absolute.')
+    // Refuse dangling or direct symlinks before creating anything (S2)
+    try {
+      const lst = lstatSync(chosen)
+      if (lst.isSymbolicLink()) {
+        if (!existsSync(chosen)) throw new Error('DANGLING_SYMLINK: Output folder is a dangling symlink.')
+        throw new Error('SYMLINK_REFUSED: Output folder cannot be a symlink.')
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
+    }
     mkdirSync(chosen, { recursive: true })
     const canon = await realpath(chosen)
     getGrants(event.sender).selectedDirs.add(canon)
@@ -287,13 +350,19 @@ export function registerProductionIpc({
     const op = operation as ProductionInspectOp
     try {
       const validated = validateProductionInspectArgs(op, args)
-      const extracted = extractProductionPaths(validated)
-      for (const r of extracted.readFiles) {
-        await assertInputGranted(event.sender, r)
+      const { rewrittenArgs, readPairs } = rewriteProductionPaths(validated, {
+        mapRead: (raw) => assertInputGrantedSync(event.sender, raw),
+        mapWriteFile: (raw) => assertOutputGrantedSync(event.sender, raw),
+        mapWriteDir: (raw) => assertDirGrantedSync(event.sender, raw)
+      })
+      const authorizedInputs: Record<string, string> = {}
+      for (const pair of readPairs) {
+        if (!(pair.resolved in authorizedInputs)) authorizedInputs[pair.resolved] = sha256File(pair.resolved)
       }
-      const cmd: Record<string, unknown> = { ...validated, cmd: op }
-      if (op !== 'production_workflows_list') {
-        cmd.path = await assertInputGranted(event.sender, String(validated.path))
+      const cmd: Record<string, unknown> = {
+        ...rewrittenArgs,
+        cmd: op,
+        ...(Object.keys(authorizedInputs).length ? { authorized_inputs: authorizedInputs } : {})
       }
       const res = await runEngine(cmd)
       if (!res.ok) return { ok: false, code: res.code, error: safeProductionError(res.error) }
@@ -310,20 +379,25 @@ export function registerProductionIpc({
     }
     const op = operation as ProductionWriteOp
     try {
-      const validated = validateProductionWriteArgs(op, args)
-      const extracted = extractProductionPaths(validated)
-      const checkedInputs: string[] = []
-      for (const r of extracted.readFiles) {
-        checkedInputs.push(await assertInputGranted(event.sender, r))
-      }
-      for (const w of extracted.writeFiles) {
-        await assertOutputGranted(event.sender, w, checkedInputs)
-      }
-      for (const d of extracted.writeDirs) {
-        await assertDirGranted(event.sender, d)
-      }
-
-      const enginePrev = await runEngine({ ...validated, cmd: 'production_preview', operation: op })
+      const resumeEnabled = op === 'production_workflow_run' && args.resume === true
+      const { canonicalArgs, inputHashes, rawReadPairs, rawWriteFilePairs, rawWriteDirPairs } = canonicalizeAndHashOperation(
+        op,
+        args,
+        {
+          resolveRead: (raw) => assertInputGrantedSync(event.sender, raw),
+          resolveWriteFile: (raw, key) =>
+            assertOutputGrantedSync(event.sender, raw, { allowExistingRegularFile: key === 'checkpoint_path' && resumeEnabled }),
+          resolveWriteDir: (raw) => assertDirGrantedSync(event.sender, raw)
+        }
+      )
+      const outputRoots = allowedOutputRootsForWindow(event.sender)
+      const enginePrev = await runEngine({
+        ...canonicalArgs,
+        cmd: 'production_preview',
+        operation: op,
+        authorized_inputs: inputHashes,
+        approved_output_roots: outputRoots
+      })
       if (!enginePrev.ok || !enginePrev.result) {
         return { ok: false, code: enginePrev.code, error: safeProductionError(enginePrev.error) }
       }
@@ -332,29 +406,40 @@ export function registerProductionIpc({
         destination: string
         willChange: string[]
         potentialLosses: string[]
+        warnings?: string[]
+        checkpointPath?: string
+        lossInventory?: Record<string, unknown>
       }
-      const srcPath = typeof validated.path === 'string' ? await realpath(validated.path) : (checkedInputs[0] ?? '')
-      const sourceSha256 = (srcPath && pData.inputHashes[srcPath]) || Object.values(pData.inputHashes)[0] || ''
+      const srcPath = typeof canonicalArgs.path === 'string' ? canonicalArgs.path : (Object.keys(inputHashes)[0] ?? '')
+      const sourceSha256 = (srcPath && inputHashes[srcPath]) || Object.values(inputHashes)[0] || ''
       const previewId = `pprev_${randomUUID()}`
       const token: ProductionPreviewToken = {
         previewId,
         operation: op,
         sourcePath: srcPath,
         sourceSha256,
-        outputPath: typeof validated.output === 'string' ? validated.output : '',
+        outputPath: typeof canonicalArgs.output === 'string' ? canonicalArgs.output : '',
         destination: pData.destination,
-        inputHashes: pData.inputHashes,
+        inputHashes,
         willChange: pData.willChange ?? [],
         potentialLosses: pData.potentialLosses ?? [],
-        paramsSummary: Object.keys(validated).filter((k) => k !== 'path' && k !== 'output' && k !== 'output_dir').join(', ') || 'defaults',
+        warnings: pData.warnings ?? [],
+        ...(pData.checkpointPath ? { checkpointPath: pData.checkpointPath } : {}),
+        ...(pData.lossInventory ? { lossInventory: pData.lossInventory } : {}),
+        paramsSummary: Object.keys(canonicalArgs).filter((k) => k !== 'path' && k !== 'output' && k !== 'output_dir').join(', ') || 'defaults',
         createdAt: new Date().toISOString()
       }
       heldPreviews.set(previewId, {
         token,
         senderId: event.sender.id,
-        canonicalArgs: validated,
-        comparableJson: stableArgsJson(validated),
-        inputHashes: pData.inputHashes
+        canonicalArgs,
+        comparableJson: stableArgsJson(canonicalArgs),
+        inputHashes,
+        rawReadPairs,
+        rawWriteFilePairs,
+        rawWriteDirPairs,
+        outputRoots,
+        resumeEnabled
       })
       return { ok: true, result: token }
     } catch (err) {
@@ -375,43 +460,69 @@ export function registerProductionIpc({
       }
       const held = heldPreviews.get(previewId)
       if (!held || held.senderId !== event.sender.id || held.token.operation !== op) {
-        return { ok: false, code: 'INVALID_PREVIEW', error: 'Preview token is invalid or expired.' }
+        return { ok: false, code: 'INVALID_PREVIEW', error: 'Preview token is invalid or already used.' }
       }
-      const withoutPreview = { ...args }
-      delete withoutPreview.previewId
-      const validated = validateProductionWriteArgs(op, withoutPreview)
-      if (stableArgsJson(validated) !== held.comparableJson) {
+
+      // S6: Require explicit confirmation when preview detected any real losses
+      const confirmLosses = args.confirmLosses === true
+      if (held.token.potentialLosses.length > 0 && !confirmLosses) {
+        return {
+          ok: false,
+          code: 'LOSS_CONFIRMATION_REQUIRED',
+          error: `Confirm ${held.token.potentialLosses.length} reported content loss(es) before writing.`
+        }
+      }
+
+      // Re-canonicalize incoming args (without previewId/confirmLosses) and verify exact match
+      const withoutControl = { ...args }
+      delete withoutControl.previewId
+      delete withoutControl.confirmLosses
+      const checkArgs = canonicalizeAndHashOperation(op, withoutControl, {
+        resolveRead: (raw) => assertInputGrantedSync(event.sender, raw),
+        resolveWriteFile: (raw, key) =>
+          assertOutputGrantedSync(event.sender, raw, { allowExistingRegularFile: key === 'checkpoint_path' && held.resumeEnabled }),
+        resolveWriteDir: (raw) => assertDirGrantedSync(event.sender, raw)
+      })
+      if (stableArgsJson(checkArgs.canonicalArgs) !== held.comparableJson) {
         heldPreviews.delete(previewId)
         return { ok: false, code: 'PREVIEW_MISMATCH', error: 'Options or destination changed after preview. Preview again.' }
       }
 
-      // Re-verify grants & every bound input SHA-256 hash
-      const extracted = extractProductionPaths(held.canonicalArgs)
-      const checkedInputs: string[] = []
-      for (const r of extracted.readFiles) {
-        checkedInputs.push(await assertInputGranted(event.sender, r))
+      // One-time use: consume previewId BEFORE calling engine
+      heldPreviews.delete(previewId)
+
+      // Recheck every raw path & every bound SHA-256 hash
+      for (const pair of held.rawReadPairs) {
+        const live = assertInputGrantedSync(event.sender, pair.raw)
+        if (live !== pair.resolved) {
+          return { ok: false, code: 'PATH_CHANGED', error: `Input path changed after preview: ${path.basename(pair.raw)}` }
+        }
       }
-      for (const w of extracted.writeFiles) {
-        await assertOutputGranted(event.sender, w, checkedInputs)
+      for (const pair of held.rawWriteFilePairs) {
+        const live = assertOutputGrantedSync(event.sender, pair.raw, {
+          allowExistingRegularFile: held.resumeEnabled && pair.raw === held.canonicalArgs.checkpoint_path
+        })
+        if (live !== pair.resolved) {
+          return { ok: false, code: 'PATH_CHANGED', error: `Output path changed after preview: ${path.basename(pair.raw)}` }
+        }
       }
-      for (const d of extracted.writeDirs) {
-        await assertDirGranted(event.sender, d)
+      for (const pair of held.rawWriteDirPairs) {
+        const live = assertDirGrantedSync(event.sender, pair.raw)
+        if (live !== pair.resolved) {
+          return { ok: false, code: 'PATH_CHANGED', error: `Output folder changed after preview: ${path.basename(pair.raw)}` }
+        }
       }
       for (const [filePath, expectedHash] of Object.entries(held.inputHashes)) {
         if (sha256File(filePath).toLowerCase() !== expectedHash.toLowerCase()) {
-          heldPreviews.delete(previewId)
           return { ok: false, code: 'SOURCE_CHANGED', error: `Source file changed after preview: ${path.basename(filePath)}` }
         }
       }
-      heldPreviews.delete(previewId)
 
-      const cmd: Record<string, unknown> = { ...held.canonicalArgs, cmd: op }
-      if (typeof held.canonicalArgs.path === 'string') {
-        const canon = await realpath(held.canonicalArgs.path)
-        cmd.expected_sha256 = held.inputHashes[canon]
-      }
-      if (op === 'production_workflow_run') {
-        cmd.expected_sha256s = { ...held.inputHashes }
+      const cmd: Record<string, unknown> = {
+        ...held.canonicalArgs,
+        cmd: op,
+        authorized_inputs: held.inputHashes,
+        approved_output_roots: held.outputRoots
       }
       if (taskId) {
         const flagFile = path.join(app.getPath('temp'), `ledgerpdf-cancel-${taskId.replace(/[^a-zA-Z0-9_-]/g, '')}.flag`)
@@ -458,82 +569,254 @@ export function registerProductionIpc({
     return next
   })
 
-  ipcMain.handle('production:handoffList', async (event) => {
-    assertTrusted(event)
-    return readProductionHandoffs()
-  })
-
-  ipcMain.handle('production:handoffResolve', async (event, id: string, decision: 'approved' | 'rejected', note?: string) => {
+  ipcMain.handle('production:handoffList', async (event): Promise<ProductionHandoffView[]> => {
     assertTrusted(event)
     const items = readProductionHandoffs()
-    const target = items.find((i) => i.id === id)
-    if (!target) return { ok: false, error: 'Handoff proposal not found.' }
-    if (target.status !== 'pending') return { ok: false, error: 'Proposal has already been resolved.' }
+    const roots = readApprovedRoots ? await readApprovedRoots() : []
+    const views: ProductionHandoffView[] = []
 
-    if (decision === 'rejected') {
-      target.status = 'rejected'
-      target.resolvedAt = new Date().toISOString()
-      if (note) target.resolutionNote = note.slice(0, 300)
-      writeProductionHandoffs(items)
-      return { ok: true, item: target }
+    for (const item of items) {
+      if (item.status !== 'pending') {
+        views.push({ ...item, expired: item.status === 'expired' })
+        continue
+      }
+      if (isHandoffExpired(item)) {
+        views.push({
+          ...item,
+          expired: true,
+          willChange: [],
+          potentialLosses: [],
+          previewError: 'Proposal expired (older than 7 days).'
+        })
+        continue
+      }
+      if (!item.inputHashes || Object.keys(item.inputHashes).length === 0) {
+        views.push({
+          ...item,
+          willChange: [],
+          potentialLosses: [],
+          previewError: 'Proposal has no bound input hashes and cannot be approved.'
+        })
+        continue
+      }
+      try {
+        const resumeEnabled = item.operation === 'production_workflow_run' && item.params?.resume === true
+        const { canonicalArgs, inputHashes: freshHashes } = canonicalizeAndHashOperation(item.operation, item.params, {
+          resolveRead: (raw) => resolveApprovedReadFile(raw, roots),
+          resolveWriteFile: (raw, key) =>
+            resolveApprovedOutputPath(raw, roots, 'file', {
+              allowExistingRegularFile: key === 'checkpoint_path' && resumeEnabled
+            }),
+          resolveWriteDir: (raw) => resolveApprovedOutputPath(raw, roots, 'dir', { allowExistingDirSymlink: false })
+        })
+        if (!hashesEqual(item.inputHashes, freshHashes)) {
+          throw new Error('Input files or hashes changed since the agent proposed this action.')
+        }
+        // Always compute fresh preview & losses on the desktop — NEVER trust stored JSON text (S7)!
+        const enginePrev = await runEngine({
+          ...canonicalArgs,
+          cmd: 'production_preview',
+          operation: item.operation,
+          authorized_inputs: freshHashes,
+          approved_output_roots: roots
+        })
+        if (!enginePrev.ok || !enginePrev.result) {
+          throw new Error(safeProductionError(enginePrev.error ?? 'Desktop preview failed.'))
+        }
+        const pData = enginePrev.result as {
+          destination: string
+          willChange: string[]
+          potentialLosses: string[]
+          warnings?: string[]
+          checkpointPath?: string
+        }
+        const freshWillChange = pData.willChange ?? []
+        const freshLosses = pData.potentialLosses ?? []
+        const approvalDigest = canonicalProposalDigest({
+          id: item.id,
+          operation: item.operation,
+          params: item.params,
+          inputHashes: item.inputHashes,
+          destination: pData.destination,
+          willChange: freshWillChange,
+          potentialLosses: freshLosses,
+          proposedAt: item.proposedAt,
+          reason: item.reason
+        })
+        shownHandoffs.set(`${event.sender.id}:${item.id}`, {
+          approvalDigest,
+          canonicalArgs,
+          freshInputHashes: freshHashes,
+          freshDestination: pData.destination,
+          freshWillChange,
+          freshLosses,
+          proposedAt: item.proposedAt,
+          reason: item.reason,
+          operation: item.operation,
+          resumeEnabled
+        })
+        views.push({
+          ...item,
+          destination: pData.destination,
+          willChange: freshWillChange,
+          potentialLosses: freshLosses,
+          warnings: pData.warnings ?? [],
+          ...(pData.checkpointPath ? { checkpointPath: pData.checkpointPath } : {}),
+          approvalDigest,
+          expired: false
+        })
+      } catch (err) {
+        shownHandoffs.delete(`${event.sender.id}:${item.id}`)
+        views.push({
+          ...item,
+          willChange: [],
+          potentialLosses: [],
+          previewError: safeProductionError(err)
+        })
+      }
     }
+    return views
+  })
 
-    // Human approved: re-validate schema, live approved roots, every input hash, non-overwrite, then execute!
-    try {
-      const validated = validateProductionWriteArgs(target.operation, target.params)
-      const extracted = extractProductionPaths(validated)
+  ipcMain.handle(
+    'production:handoffResolve',
+    async (
+      event,
+      id: string,
+      decision: 'approved' | 'rejected',
+      note?: string,
+      approvalDigest?: string
+    ) => {
+      assertTrusted(event)
+
+      if (decision === 'rejected') {
+        return mutateProductionHandoffs<{ ok: boolean; error?: string; item?: ProductionHandoffItem }>((items) => {
+          const target = items.find((i) => i.id === id)
+          if (!target) return { items, result: { ok: false, error: 'Handoff proposal not found.' }, persist: false }
+          if (target.status !== 'pending') {
+            return { items, result: { ok: false, error: 'Proposal has already been resolved or claimed.' }, persist: false }
+          }
+          target.status = 'rejected'
+          target.resolvedAt = new Date().toISOString()
+          if (note) target.resolutionNote = note.slice(0, 300)
+          shownHandoffs.delete(`${event.sender.id}:${id}`)
+          return { items, result: { ok: true, item: target } }
+        })
+      }
+
+      // Human approved: require digest shown by desktop!
+      const key = `${event.sender.id}:${id}`
+      const shown = shownHandoffs.get(key)
+      if (!approvalDigest || typeof approvalDigest !== 'string') {
+        return { ok: false, error: 'APPROVAL_DIGEST_REQUIRED: Review the fresh desktop preview before approving.' }
+      }
+      if (!shown || shown.approvalDigest !== approvalDigest) {
+        return { ok: false, error: 'PROPOSAL_TAMPERED: Displayed approval digest does not match the desktop preview.' }
+      }
+
       const roots = readApprovedRoots ? await readApprovedRoots() : []
       if (!roots.length) {
-        throw new Error('No approved agent folders are configured.')
-      }
-      const assertInRoots = (raw: string, label: string): string => {
-        const resolved = resolveForRootCheck(raw)
-        if (!roots.some((r) => isPathInsideRoot(r, resolved))) {
-          throw new Error(`${label} is outside approved folders.`)
-        }
-        return resolved
-      }
-      const readSet = new Set<string>()
-      for (const r of extracted.readFiles) readSet.add(assertInRoots(r, 'Input file'))
-      for (const w of extracted.writeFiles) {
-        const rw = assertInRoots(w, 'Output file')
-        if (readSet.has(rw)) throw new Error('Refusing to overwrite an input file.')
-        if (existsSync(rw)) throw new Error(`Output file already exists: ${path.basename(rw)}`)
-      }
-      for (const d of extracted.writeDirs) assertInRoots(d, 'Output folder')
-
-      for (const [fp, expectedHash] of Object.entries(target.inputHashes ?? {})) {
-        if (!existsSync(fp) || sha256File(fp).toLowerCase() !== expectedHash.toLowerCase()) {
-          throw new Error(`Input file changed since proposal: ${path.basename(fp)}`)
-        }
+        return { ok: false, error: 'No approved agent folders are configured.' }
       }
 
-      const cmd: Record<string, unknown> = { ...validated, cmd: target.operation }
-      if (typeof validated.path === 'string' && target.inputHashes?.[path.resolve(validated.path)]) {
-        cmd.expected_sha256 = target.inputHashes[path.resolve(validated.path)]
+      // Atomically lock, reread, verify digest + expiry + live paths + hashes, and CLAIM ('running') BEFORE executing!
+      type ClaimResult =
+        | { ok: true; canonicalArgs: Record<string, unknown>; inputHashes: Record<string, string>; operation: ProductionWriteOp }
+        | { ok: false; error: string; item?: ProductionHandoffItem }
+      const claimed: ClaimResult = mutateProductionHandoffs<ClaimResult>((items) => {
+        const target = items.find((i) => i.id === id)
+        if (!target) return { items, result: { ok: false as const, error: 'Handoff proposal not found.' }, persist: false }
+        if (target.status !== 'pending') {
+          return { items, result: { ok: false as const, error: `ALREADY_CLAIMED: Proposal status is '${target.status}'.` }, persist: false }
+        }
+        if (isHandoffExpired(target)) {
+          target.status = 'expired'
+          target.resolvedAt = new Date().toISOString()
+          target.resolutionNote = 'Proposal expired (older than 7 days).'
+          return { items, result: { ok: false as const, error: 'PROPOSAL_EXPIRED: Proposal is older than 7 days.', item: target } }
+        }
+        if (!target.inputHashes || Object.keys(target.inputHashes).length === 0) {
+          return { items, result: { ok: false as const, error: 'MISSING_HASH: Proposal has no bound input hashes.' }, persist: false }
+        }
+
+        try {
+          const resumeEnabled = target.operation === 'production_workflow_run' && target.params?.resume === true
+          const { canonicalArgs, inputHashes: freshHashes } = canonicalizeAndHashOperation(target.operation, target.params, {
+            resolveRead: (raw) => resolveApprovedReadFile(raw, roots),
+            resolveWriteFile: (raw, k) =>
+              resolveApprovedOutputPath(raw, roots, 'file', {
+                allowExistingRegularFile: k === 'checkpoint_path' && resumeEnabled
+              }),
+            resolveWriteDir: (raw) => resolveApprovedOutputPath(raw, roots, 'dir', { allowExistingDirSymlink: false })
+          })
+          if (!hashesEqual(target.inputHashes, freshHashes)) {
+            return { items, result: { ok: false as const, error: 'SOURCE_CHANGED: Input files changed since proposal.' }, persist: false }
+          }
+          const diskDigest = canonicalProposalDigest({
+            id: target.id,
+            operation: target.operation,
+            params: target.params,
+            inputHashes: target.inputHashes,
+            destination: shown.freshDestination,
+            willChange: shown.freshWillChange,
+            potentialLosses: shown.freshLosses,
+            proposedAt: target.proposedAt,
+            reason: target.reason
+          })
+          if (diskDigest !== approvalDigest) {
+            return { items, result: { ok: false as const, error: 'PROPOSAL_TAMPERED: Stored proposal changed after preview.' }, persist: false }
+          }
+          // One-time atomic claim BEFORE execution (S7)
+          target.status = 'running'
+          target.claimedAt = new Date().toISOString()
+          if (note) target.resolutionNote = note.slice(0, 300)
+          return {
+            items,
+            result: { ok: true as const, canonicalArgs, inputHashes: freshHashes, operation: target.operation }
+          }
+        } catch (err) {
+          return { items, result: { ok: false as const, error: safeProductionError(err) }, persist: false }
+        }
+      })
+
+      if (!claimed.ok) return claimed
+      shownHandoffs.delete(key)
+
+      // Execute OUTSIDE the lock; then lock + reread again to persist final status without losing new proposals!
+      let execRes: { ok: boolean; code?: string; error?: string; result?: unknown }
+      try {
+        execRes = await runEngine({
+          ...claimed.canonicalArgs,
+          cmd: claimed.operation,
+          authorized_inputs: claimed.inputHashes,
+          approved_output_roots: roots
+        })
+      } catch (err) {
+        execRes = { ok: false, error: safeProductionError(err) }
       }
-      if (target.operation === 'production_workflow_run') {
-        cmd.expected_sha256s = { ...target.inputHashes }
-      }
-      const res = await runEngine(cmd)
-      target.resolvedAt = new Date().toISOString()
-      if (note) target.resolutionNote = note.slice(0, 300)
-      if (!res.ok) {
-        target.status = 'failed'
-        target.resolutionNote = safeProductionError(res.error)
-        writeProductionHandoffs(items)
-        return { ok: false, error: target.resolutionNote, item: target }
-      }
-      target.status = 'executed'
-      target.executionResult = res.result as Record<string, unknown>
-      writeProductionHandoffs(items)
-      return { ok: true, item: target, result: res.result }
-    } catch (err) {
-      target.status = 'failed'
-      target.resolvedAt = new Date().toISOString()
-      target.resolutionNote = safeProductionError(err)
-      writeProductionHandoffs(items)
-      return { ok: false, error: target.resolutionNote, item: target }
+
+      type FinalHandoffResult = { ok: boolean; error?: string; item?: ProductionHandoffItem; result?: unknown }
+      return mutateProductionHandoffs<FinalHandoffResult>((items) => {
+        const target = items.find((i) => i.id === id)
+        if (!target) {
+          return {
+            items,
+            result: execRes.ok
+              ? { ok: true, result: execRes.result }
+              : { ok: false, error: safeProductionError(execRes.error) },
+            persist: false
+          }
+        }
+        target.resolvedAt = new Date().toISOString()
+        if (!execRes.ok) {
+          target.status = 'failed'
+          target.resolutionNote = safeProductionError(execRes.error)
+          return { items, result: { ok: false, error: target.resolutionNote, item: target } }
+        }
+        target.status = 'executed'
+        target.executionResult = execRes.result as Record<string, unknown>
+        return { items, result: { ok: true, item: target, result: execRes.result } }
+      })
     }
-  })
+  )
 }

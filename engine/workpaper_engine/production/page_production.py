@@ -283,9 +283,11 @@ def normalize_page_sizes(
 
         # Preserve basic document metadata & page labels if present
         if "/PageLabels" in src_pdf.Root:
-            out_pdf.Root[Name("/PageLabels")] = out_pdf.copy_foreign(src_pdf.Root["/PageLabels"])
+            pl = src_pdf.Root["/PageLabels"]
+            out_pdf.Root[Name("/PageLabels")] = out_pdf.copy_foreign(pl if pl.is_indirect else src_pdf.make_indirect(pl))
         if "/Info" in src_pdf.trailer:
-            out_pdf.trailer[Name("/Info")] = out_pdf.copy_foreign(src_pdf.trailer["/Info"])
+            inf = src_pdf.trailer["/Info"]
+            out_pdf.trailer[Name("/Info")] = out_pdf.copy_foreign(inf if inf.is_indirect else src_pdf.make_indirect(inf))
         # Preserve top-level outlines remapped to same page indices
         if "/Outlines" in src_pdf.Root:
             _copy_outlines_same_index(src_pdf, out_pdf)

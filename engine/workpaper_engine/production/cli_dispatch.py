@@ -4,9 +4,35 @@ from __future__ import annotations
 
 from typing import Any
 
-from .common import ProductionRefusal
+from .common import ProductionRefusal, production_io_context
 
 _COMMON_SHA = {"expected_sha256", "expectedSha256"}
+_COMMON_CTX = {"authorized_inputs", "approved_output_roots"}
+
+PRODUCTION_WRITE_COMMANDS: frozenset[str] = frozenset({
+    "production_optimize",
+    "production_page_boxes_edit",
+    "production_crop_batch",
+    "production_normalize",
+    "production_deskew",
+    "production_impose_nup",
+    "production_impose_booklet",
+    "production_tile_poster",
+    "production_marks_apply",
+    "production_marks_remove",
+    "production_bates_batch",
+    "production_a11y_repair",
+    "production_pdfa_convert",
+    "production_assemble",
+    "production_regenerate_toc",
+    "production_attachments_add",
+    "production_attachments_remove",
+    "production_attachments_extract",
+    "production_portfolio_create",
+    "production_cleanup_apply",
+    "production_cleanup_ocr",
+    "production_workflow_run",
+})
 
 ALLOWED_COMMAND_KEYS: dict[str, frozenset[str]] = {
     "production_preview": frozenset({
@@ -129,13 +155,29 @@ def handle_production_command(command: dict[str, Any]) -> dict[str, Any] | None:
         allowed = ALLOWED_COMMAND_KEYS.get(cmd)
         if allowed is None:
             return {"ok": False, "code": "UNKNOWN_COMMAND", "error": f"Unknown production command: {cmd}"}
-        unknown = sorted(set(command.keys()) - allowed)
+        unknown = sorted(set(command.keys()) - (allowed | _COMMON_CTX))
         if unknown:
             raise ProductionRefusal(
                 "UNKNOWN_PARAMETER",
                 f"Unknown parameter(s) for {cmd}: {', '.join(unknown)}",
             )
-        result = _dispatch(cmd, command)
+        auth_inputs = command.get("authorized_inputs")
+        approved_roots = command.get("approved_output_roots")
+        if cmd in PRODUCTION_WRITE_COMMANDS:
+            if not isinstance(auth_inputs, dict) or not auth_inputs:
+                raise ProductionRefusal(
+                    "MISSING_HASH",
+                    f"{cmd} requires non-empty authorized_inputs mapping real paths to SHA-256 hashes.",
+                )
+        elif auth_inputs is not None and (not isinstance(auth_inputs, dict) or not auth_inputs):
+            raise ProductionRefusal(
+                "MISSING_HASH",
+                "authorized_inputs must be a non-empty mapping of real paths to SHA-256 hashes.",
+            )
+        if approved_roots is not None and not isinstance(approved_roots, list):
+            raise ProductionRefusal("INVALID_PARAMETER", "approved_output_roots must be a list of paths.")
+        with production_io_context(auth_inputs, approved_roots):
+            result = _dispatch(cmd, command)
         if result is None:
             return {"ok": False, "code": "UNKNOWN_COMMAND", "error": f"Unknown production command: {cmd}"}
         return {"ok": True, "result": result}

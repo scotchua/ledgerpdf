@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from hashlib import sha256
 from io import BytesIO
 import math
 import os
 from pathlib import Path
 import re
-from typing import Any
+import stat
+from typing import Any, Iterator
 
 import numpy as np
 import pikepdf
@@ -27,6 +30,9 @@ from ..pdf_snapshot import MAX_SOURCE_BYTES, read_pdf_snapshot
 MAX_PRODUCTION_PAGES = 10_000
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
+_AUTHORIZED_INPUTS: ContextVar[dict[str, str] | None] = ContextVar("ledgerpdf_authorized_inputs", default=None)
+_APPROVED_OUTPUT_ROOTS: ContextVar[tuple[str, ...] | None] = ContextVar("ledgerpdf_approved_output_roots", default=None)
+
 
 class ProductionRefusal(ValueError):
     """Structured refusal raised when a production operation cannot proceed safely."""
@@ -36,20 +42,237 @@ class ProductionRefusal(ValueError):
         super().__init__(f"PRODUCTION_{code}: {message}")
 
 
-def read_snapshot(path: str | Path, *, expected_sha256: str | None = None, operation: str = "Production operation") -> tuple[bytes, str]:
-    """Read bounded PDF bytes and optionally assert exact SHA-256 currency."""
+def require_absolute_path(raw: str | Path, *, label: str = "Path") -> str:
+    """Refuse empty, NUL-containing, or relative paths across every engine boundary (S1/S2/S8)."""
+    s = str(raw) if raw is not None else ""
+    if not s or "\x00" in s:
+        raise ProductionRefusal("INVALID_PATH", f"{label} is empty or contains NUL bytes.")
+    if not os.path.isabs(s):
+        raise ProductionRefusal("RELATIVE_PATH", f"{label} must be an absolute path: {s!r}")
+    return s
+
+
+def _canonical_root(raw: str | Path) -> str:
+    abs_p = require_absolute_path(raw, label="Approved root")
+    return os.path.realpath(abs_p)
+
+
+def _is_inside_roots(canonical: str, roots: tuple[str, ...]) -> bool:
+    for root in roots:
+        try:
+            if os.path.commonpath([root, canonical]) == root:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+@contextmanager
+def production_io_context(
+    authorized_inputs: dict[str, str] | None = None,
+    approved_output_roots: list[str] | tuple[str, ...] | None = None,
+) -> Iterator[None]:
+    """Bind the exact allowlist of (realpath -> sha256) inputs and approved output roots."""
+    norm_inputs: dict[str, str] | None = None
+    if authorized_inputs is not None:
+        norm_inputs = {}
+        for k, v in authorized_inputs.items():
+            abs_k = require_absolute_path(k, label="Authorized input")
+            digest = str(v or "")
+            if not _SHA256_RE.fullmatch(digest):
+                raise ProductionRefusal("MISSING_HASH", f"Authorized input has missing or invalid SHA-256: {Path(abs_k).name}")
+            norm_inputs[os.path.realpath(abs_k)] = digest.lower()
+    norm_roots: tuple[str, ...] | None = None
+    if approved_output_roots is not None:
+        norm_roots = tuple(_canonical_root(r) for r in approved_output_roots if r)
+    tok_in = _AUTHORIZED_INPUTS.set(norm_inputs)
+    tok_out = _APPROVED_OUTPUT_ROOTS.set(norm_roots)
     try:
-        data, digest = read_pdf_snapshot(str(path), operation=operation)
+        yield
+    finally:
+        _AUTHORIZED_INPUTS.reset(tok_in)
+        _APPROVED_OUTPUT_ROOTS.reset(tok_out)
+
+
+def authorize_generated_file(canonical_path: str | Path, digest: str) -> None:
+    """Register a newly published intermediate/output file in the active authorized_inputs map."""
+    active = _AUTHORIZED_INPUTS.get()
+    if active is None:
+        return
+    if not _SHA256_RE.fullmatch(str(digest or "")):
+        return
+    active[os.path.realpath(str(canonical_path))] = digest.lower()
+
+
+@contextmanager
+def temporary_output_root(temp_dir: str | Path) -> Iterator[None]:
+    """Temporarily allow writing inside a private engine-owned TemporaryDirectory."""
+    current = _APPROVED_OUTPUT_ROOTS.get()
+    if current is None:
+        yield
+        return
+    extra = os.path.realpath(require_absolute_path(temp_dir, label="Temporary output folder"))
+    tok = _APPROVED_OUTPUT_ROOTS.set((*current, extra))
+    try:
+        yield
+    finally:
+        _APPROVED_OUTPUT_ROOTS.reset(tok)
+
+
+def read_authorized_file_bytes(
+    path: str | Path,
+    *,
+    expected_sha256: str | None = None,
+    is_pdf: bool = False,
+    operation: str = "Production operation",
+) -> tuple[bytes, str]:
+    """Single-read, symlink-safe, allowlist- and hash-verified file reader (S1/S2/S8).
+
+    Reads the file bytes ONCE via O_NOFOLLOW, checks fstat stability, checks the
+    exact realpath against `_AUTHORIZED_INPUTS` (when active), and verifies the
+    SHA-256 of the exact bytes returned against both the allowlist and `expected_sha256`.
+    """
+    raw = require_absolute_path(path, label="Input path")
+    if is_pdf and Path(raw).suffix.lower() != ".pdf":
+        raise ProductionRefusal("UNSUPPORTED_PDF", "Choose a PDF file with a .pdf extension.")
+
+    active_inputs = _AUTHORIZED_INPUTS.get()
+    norm_raw = os.path.normpath(raw)
+    canon = os.path.realpath(norm_raw)
+    if active_inputs is not None:
+        if canon not in active_inputs:
+            raise ProductionRefusal("UNAUTHORIZED_INPUT", f"Refusing to open input not on authorized list: {Path(raw).name}")
+        # Refuse symlink redirects anywhere in the input path when allowlist is active
+        if os.path.islink(norm_raw) or os.path.realpath(os.path.dirname(norm_raw)) != os.path.dirname(canon):
+            raise ProductionRefusal("SYMLINK_REFUSED", f"Refusing symlinked input path: {Path(raw).name}")
+
+    if expected_sha256 is not None and not _SHA256_RE.fullmatch(str(expected_sha256)):
+        raise ProductionRefusal("INVALID_HASH", "Expected SHA-256 must be a 64-character hex string.")
+
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(canon, flags)
     except OSError:
-        raise ProductionRefusal("SOURCE_UNAVAILABLE", f"Source PDF is unavailable: {Path(path).name}") from None
-    except ValueError as exc:
-        raise ProductionRefusal("UNSUPPORTED_PDF", str(exc)) from None
-    if expected_sha256 is not None:
-        if not _SHA256_RE.fullmatch(str(expected_sha256)):
-            raise ProductionRefusal("INVALID_HASH", "Expected SHA-256 must be a 64-character hex string.")
-        if digest != expected_sha256.lower():
-            raise ProductionRefusal("SOURCE_CHANGED", "Source PDF changed since preview. Refresh and try again.")
+        raise ProductionRefusal("SOURCE_UNAVAILABLE", f"Source file is unavailable or is a symlink: {Path(raw).name}") from None
+
+    with os.fdopen(fd, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            raise ProductionRefusal("UNSUPPORTED_INPUT", f"Choose a regular file: {Path(raw).name}")
+        if before.st_size > MAX_SOURCE_BYTES:
+            raise ProductionRefusal("UNSUPPORTED_PDF" if is_pdf else "FILE_TOO_LARGE", f"{operation} supports files up to 128 MiB.")
+        data = stream.read(before.st_size + 1)
+        after = os.fstat(stream.fileno())
+        if (
+            len(data) != before.st_size
+            or (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+            != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
+        ):
+            raise ProductionRefusal("SOURCE_CHANGED", "The file changed while it was being read. Select it again.")
+
+    if is_pdf and b"%PDF-" not in data[:1024]:
+        raise ProductionRefusal("UNSUPPORTED_PDF", "The selected file has no PDF header.")
+
+    digest = sha256(data).hexdigest()
+    if active_inputs is not None:
+        listed = active_inputs.get(canon)
+        if not listed or digest != listed.lower():
+            raise ProductionRefusal("SOURCE_CHANGED", f"Input file bytes do not match authorized SHA-256: {Path(raw).name}")
+    if expected_sha256 is not None and digest != expected_sha256.lower():
+        raise ProductionRefusal("SOURCE_CHANGED", "Source PDF changed since preview. Refresh and try again.")
     return data, digest
+
+
+def read_snapshot(path: str | Path, *, expected_sha256: str | None = None, operation: str = "Production operation") -> tuple[bytes, str]:
+    """Read bounded PDF bytes and assert authorization and exact SHA-256 currency."""
+    return read_authorized_file_bytes(path, expected_sha256=expected_sha256, is_pdf=True, operation=operation)
+
+
+def safe_output_dir(raw_dir: str | Path, *, create: bool = True, allow_existing_symlink: bool = False) -> Path:
+    """Resolve an output directory in full, refusing escaping and dangling symlinks (S2)."""
+    raw = require_absolute_path(raw_dir, label="Output folder")
+    norm = os.path.normpath(raw)
+    roots = _APPROVED_OUTPUT_ROOTS.get()
+
+    # Walk downward from root checking every existing component for dangling symlinks
+    drive, tail = os.path.splitdrive(norm)
+    parts = [p for p in tail.split(os.sep) if p and p != "."]
+    if any(p == ".." for p in parts):
+        raise ProductionRefusal("PATH_TRAVERSAL", f"Output folder cannot contain traversal segments: {raw!r}")
+
+    cur = drive + os.sep
+    idx = 0
+    while idx < len(parts):
+        nxt = os.path.join(cur, parts[idx])
+        if os.path.islink(nxt):
+            # Refuse dangling symlinks ALWAYS
+            if not os.path.exists(nxt):
+                raise ProductionRefusal("SYMLINK_REFUSED", f"Output folder contains a dangling symlink: {parts[idx]}")
+            is_last = idx == len(parts) - 1
+            if is_last and not allow_existing_symlink:
+                raise ProductionRefusal("SYMLINK_REFUSED", f"Output folder cannot be a symlink: {parts[idx]}")
+            resolved = os.path.realpath(nxt)
+            if not os.path.isdir(resolved):
+                raise ProductionRefusal("INVALID_OUTPUT", f"Output folder symlink does not point to a directory: {parts[idx]}")
+            cur = resolved
+            idx += 1
+            continue
+        if not os.path.lexists(nxt):
+            break
+        if not os.path.isdir(nxt):
+            raise ProductionRefusal("INVALID_OUTPUT", f"Output path component is not a directory: {parts[idx]}")
+        cur = nxt
+        idx += 1
+
+    # Verify the existing ancestor resolves inside approved roots before creating anything
+    existing_canon = os.path.realpath(cur)
+    if roots is not None and idx == len(parts) and not _is_inside_roots(existing_canon, roots):
+        raise ProductionRefusal("OUTPUT_OUTSIDE_ROOT", "Output folder is outside approved roots.")
+
+    cur_canon = existing_canon
+    for part in parts[idx:]:
+        candidate = os.path.join(cur_canon, part)
+        if os.path.islink(candidate):
+            raise ProductionRefusal("SYMLINK_REFUSED", f"Output subfolder cannot be a symlink: {part}")
+        if roots is not None and not _is_inside_roots(candidate, roots):
+            raise ProductionRefusal("OUTPUT_OUTSIDE_ROOT", f"Output folder escapes approved roots: {part}")
+        if create:
+            try:
+                os.mkdir(candidate)
+            except FileExistsError:
+                if os.path.islink(candidate) or not os.path.isdir(candidate):
+                    raise ProductionRefusal("SYMLINK_REFUSED", f"Output subfolder is a symlink or non-directory: {part}") from None
+            post = os.path.realpath(candidate)
+            if post != candidate:
+                raise ProductionRefusal("SYMLINK_REFUSED", f"Output subfolder resolved through unexpected symlink: {part}")
+            if roots is not None and not _is_inside_roots(post, roots):
+                raise ProductionRefusal("OUTPUT_OUTSIDE_ROOT", f"Output subfolder escapes approved roots: {part}")
+            cur_canon = post
+        else:
+            cur_canon = candidate
+
+    if roots is not None and not _is_inside_roots(cur_canon, roots):
+        raise ProductionRefusal("OUTPUT_OUTSIDE_ROOT", "Output folder is outside approved roots.")
+    return Path(cur_canon)
+
+
+def safe_output_file(raw_path: str | Path, *, allow_existing_for_resume: bool = False, create_parent: bool = True) -> Path:
+    """Validate an output file destination: absolute, no symlink/dangling link, inside approved roots (S2)."""
+    raw = require_absolute_path(raw_path, label="Output path")
+    norm = os.path.normpath(raw)
+    name = os.path.basename(norm)
+    if not name or name in (".", ".."):
+        raise ProductionRefusal("INVALID_FILENAME", f"Invalid output filename: {name!r}")
+    parent_dir = safe_output_dir(os.path.dirname(norm), create=create_parent, allow_existing_symlink=False)
+    dest = parent_dir / name
+    if os.path.islink(dest) or os.path.islink(norm):
+        raise ProductionRefusal("SYMLINK_REFUSED", f"Refusing to write through symlink: {name}")
+    roots = _APPROVED_OUTPUT_ROOTS.get()
+    if roots is not None and not _is_inside_roots(str(dest), roots):
+        raise ProductionRefusal("OUTPUT_OUTSIDE_ROOT", f"Output file is outside approved roots: {name}")
+    if not allow_existing_for_resume and os.path.lexists(dest):
+        raise ProductionRefusal("OUTPUT_EXISTS", f"Destination already exists: {name}")
+    return dest
 
 
 def open_pdf_bytes(data: bytes, *, allow_encrypted: bool = False) -> pikepdf.Pdf:
@@ -83,10 +306,7 @@ def publish_new_bytes(output_path: str | Path, data: bytes) -> str:
     import tempfile
     from ..edit_copy_io import _publish_exclusively
 
-    destination = Path(output_path).expanduser().resolve()
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    if os.path.lexists(destination):
-        raise ProductionRefusal("OUTPUT_EXISTS", f"Destination already exists: {destination.name}")
+    destination = safe_output_file(output_path, allow_existing_for_resume=False, create_parent=True)
     fd, temporary = tempfile.mkstemp(prefix=".ledgerpdf-prod-", dir=destination.parent)
     published = False
     try:
@@ -104,11 +324,12 @@ def publish_new_bytes(output_path: str | Path, data: bytes) -> str:
         except OSError:
             if not published:
                 raise
+    authorize_generated_file(destination, sha256(data).hexdigest())
     return str(destination)
 
 
 def _has_sig_field_recursive(pdf: pikepdf.Pdf) -> bool:
-    """Walk /AcroForm /Fields -> /Kids and page widgets inheriting /FT and non-null /V."""
+    """Walk /AcroForm /Fields -> /Kids AND page widgets' /Parent chains for /FT /Sig and non-null /V (A12, S9)."""
     acro = pdf.Root.get("/AcroForm")
     stack: list[tuple[Any, Any, bool, int]] = []
     if isinstance(acro, Dictionary):
@@ -121,6 +342,27 @@ def _has_sig_field_recursive(pdf: pikepdf.Pdf) -> bool:
             for a in annots:
                 if isinstance(a, Dictionary) and a.get("/Subtype") == Name("/Widget"):
                     stack.append((a, None, False, 0))
+                    # S9: also walk /Parent chain upward in case signature is inline on parent and absent from /AcroForm /Fields
+                    parent = a.get("/Parent")
+                    p_seen: set[int | tuple[int, int]] = set()
+                    p_depth = 0
+                    eff_ft = a.get("/FT") if "/FT" in a else None
+                    eff_has_v = ("/V" in a and a.get("/V") is not None)
+                    while isinstance(parent, Dictionary) and p_depth < 64:
+                        pkey = parent.objgen if parent.objgen != (0, 0) else id(parent)
+                        if pkey in p_seen:
+                            return True
+                        p_seen.add(pkey)
+                        if eff_ft is None and "/FT" in parent:
+                            eff_ft = parent.get("/FT")
+                        if not eff_has_v and "/V" in parent and parent.get("/V") is not None:
+                            eff_has_v = True
+                        if eff_ft == Name("/Sig") and eff_has_v:
+                            return True
+                        parent = parent.get("/Parent")
+                        p_depth += 1
+                    if p_depth >= 64:
+                        return True
 
     visited: set[tuple[tuple[int, int] | int, str, bool]] = set()
     seen = 0
@@ -353,15 +595,22 @@ def save_pdf_bytes(pdf: pikepdf.Pdf, *, object_streams: bool = True, compress_st
 
 
 def publish_output_pdf(output_path: str | Path, data: bytes, *, expected_source_path: str | Path | None = None, expected_source_sha256: str | None = None) -> dict[str, Any]:
-    """Atomically publish a brand-new PDF while optionally re-verifying source currency."""
+    """Atomically publish a brand-new PDF while enforcing safe output paths and source currency."""
+    destination = safe_output_file(output_path, allow_existing_for_resume=False, create_parent=True)
+
     def _check_source() -> None:
         if expected_source_path is not None and expected_source_sha256 is not None:
-            _, cur = read_pdf_snapshot(str(expected_source_path), operation="Re-verify source before publish")
+            _, cur = read_authorized_file_bytes(str(expected_source_path), is_pdf=True, operation="Re-verify source before publish")
             if cur != expected_source_sha256.lower():
                 raise ProductionRefusal("SOURCE_CHANGED", "Source PDF changed during processing; refusing to publish.")
 
-    dest = publish_new_pdf(str(output_path), data, before_publish=_check_source if expected_source_path else None)
-    return {"outputPath": dest, "outputSha256": sha256(data).hexdigest(), "outputBytes": len(data)}
+    try:
+        dest = publish_new_pdf(str(destination), data, before_publish=_check_source if expected_source_path else None)
+    except FileExistsError:
+        raise ProductionRefusal("OUTPUT_EXISTS", f"Destination already exists: {destination.name}") from None
+    out_sha = sha256(data).hexdigest()
+    authorize_generated_file(dest, out_sha)
+    return {"outputPath": dest, "outputSha256": out_sha, "outputBytes": len(data)}
 
 
 def build_accounting_regression_binder(output_dir: str | Path) -> dict[str, Any]:

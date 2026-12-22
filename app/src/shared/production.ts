@@ -63,12 +63,28 @@ export const PRODUCTION_DIR_OUTPUT_OPS = new Set<ProductionWriteOp>([
   'production_workflow_run'
 ])
 
+export const PRODUCTION_MULTI_SOURCE_OPS = new Set<ProductionWriteOp>([
+  'production_assemble',
+  'production_portfolio_create',
+  'production_bates_batch',
+  'production_workflow_run'
+])
+
 export const productionInspectOpSchema = z.enum(PRODUCTION_INSPECT_OPS)
 export const productionWriteOpSchema = z.enum(PRODUCTION_WRITE_OPS)
 export const productionThemeSchema = z.enum(PRODUCTION_THEMES)
 
+export function isAbsolutePath(value: string): boolean {
+  return /^(\/|[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/.test(value)
+}
+
 export const sha256Schema = z.string().regex(/^[0-9a-fA-F]{64}$/)
-export const pathSchema = z.string().min(1).max(4096).refine((v) => !v.includes('\0'), 'Path cannot contain NUL bytes')
+export const pathSchema = z
+  .string()
+  .min(1)
+  .max(4096)
+  .refine((v) => !v.includes('\0'), 'Path cannot contain NUL bytes')
+  .refine((v) => isAbsolutePath(v), 'Path must be an absolute path')
 
 export const safeFilenameSchema = z
   .string()
@@ -185,6 +201,7 @@ const assemblyItemSchema: z.ZodType<Record<string, unknown>> = z.lazy(() =>
     pageRange: pageRangeSchema.optional(),
     pageOrder: z.array(z.number().int().positive()).optional(),
     separatorAfter: z.boolean().optional(),
+    divider: z.boolean().optional(),
     items: z.array(assemblyItemSchema).optional()
   })
 )
@@ -543,6 +560,102 @@ export function extractProductionPaths(args: Record<string, unknown>): Extracted
   return { readFiles, writeFiles, writeDirs, plainFilenames }
 }
 
+export interface PathPair {
+  raw: string
+  resolved: string
+}
+
+export interface RewrittenProductionArgs {
+  rewrittenArgs: Record<string, unknown>
+  readPairs: PathPair[]
+  writeFilePairs: PathPair[]
+  writeDirPairs: PathPair[]
+}
+
+/**
+ * Rewrite EVERY input path (nested included), write file, and write dir in-place
+ * so the exact resolved path list decides everything downstream (S1/S2/S8).
+ */
+export function rewriteProductionPaths(
+  args: Record<string, unknown>,
+  resolvers: {
+    mapRead: (raw: string) => string
+    mapWriteFile: (raw: string, key: string) => string
+    mapWriteDir: (raw: string, key: string) => string
+  }
+): RewrittenProductionArgs {
+  const readPairs: PathPair[] = []
+  const writeFilePairs: PathPair[] = []
+  const writeDirPairs: PathPair[] = []
+
+  const r = (raw: string): string => {
+    const resolved = resolvers.mapRead(raw)
+    readPairs.push({ raw, resolved })
+    return resolved
+  }
+  const wf = (raw: string, key: string): string => {
+    const resolved = resolvers.mapWriteFile(raw, key)
+    writeFilePairs.push({ raw, resolved })
+    return resolved
+  }
+  const wd = (raw: string, key: string): string => {
+    const resolved = resolvers.mapWriteDir(raw, key)
+    writeDirPairs.push({ raw, resolved })
+    return resolved
+  }
+
+  const next: Record<string, unknown> = { ...args }
+  if (typeof next.path === 'string' && next.path) next.path = r(next.path)
+  if (Array.isArray(next.input_paths)) {
+    next.input_paths = next.input_paths.map((p) => (typeof p === 'string' && p ? r(p) : p))
+  }
+  if (typeof next.attachment_path === 'string' && next.attachment_path) next.attachment_path = r(next.attachment_path)
+  if (typeof next.output === 'string' && next.output) next.output = wf(next.output, 'output')
+  if (typeof next.output_dir === 'string' && next.output_dir) next.output_dir = wd(next.output_dir, 'output_dir')
+  if (typeof next.checkpoint_path === 'string' && next.checkpoint_path) next.checkpoint_path = wf(next.checkpoint_path, 'checkpoint_path')
+  if (typeof next.cancel_flag_path === 'string' && next.cancel_flag_path) next.cancel_flag_path = wf(next.cancel_flag_path, 'cancel_flag_path')
+
+  const walkItems = (nodes: unknown): unknown => {
+    if (!Array.isArray(nodes)) return nodes
+    return nodes.map((node) => {
+      if (!node || typeof node !== 'object') return node
+      const rec = { ...(node as Record<string, unknown>) }
+      if (typeof rec.sourcePath === 'string' && rec.sourcePath) rec.sourcePath = r(rec.sourcePath)
+      if (Array.isArray(rec.items)) rec.items = walkItems(rec.items)
+      return rec
+    })
+  }
+  if (Array.isArray(next.items)) next.items = walkItems(next.items)
+  if (Array.isArray(next.files)) next.files = walkItems(next.files)
+
+  if (Array.isArray(next.documents)) {
+    next.documents = next.documents.map((d) => {
+      if (!d || typeof d !== 'object') return d
+      const rec = { ...(d as Record<string, unknown>) }
+      if (typeof rec.sourcePath === 'string' && rec.sourcePath) rec.sourcePath = r(rec.sourcePath)
+      return rec
+    })
+  }
+
+  if (next.watermark && typeof next.watermark === 'object') {
+    const wm = { ...(next.watermark as Record<string, unknown>) }
+    if (typeof wm.imagePath === 'string' && wm.imagePath) wm.imagePath = r(wm.imagePath)
+    if (typeof wm.pdfPath === 'string' && wm.pdfPath) wm.pdfPath = r(wm.pdfPath)
+    next.watermark = wm
+  }
+
+  if (Array.isArray(next.embedded_files)) {
+    next.embedded_files = next.embedded_files.map((ef) => {
+      if (!ef || typeof ef !== 'object') return ef
+      const rec = { ...(ef as Record<string, unknown>) }
+      if (typeof rec.path === 'string' && rec.path) rec.path = r(rec.path)
+      return rec
+    })
+  }
+
+  return { rewrittenArgs: next, readPairs, writeFilePairs, writeDirPairs }
+}
+
 export interface ProductionPreferences {
   theme: ProductionTheme
   recentProfile: string
@@ -567,6 +680,9 @@ export interface ProductionPreviewToken {
   inputHashes: Record<string, string>
   willChange: string[]
   potentialLosses: string[]
+  warnings?: string[]
+  checkpointPath?: string
+  lossInventory?: Record<string, unknown>
   paramsSummary: string
   createdAt: string
 }
@@ -584,10 +700,19 @@ export interface ProductionHandoffItem {
   params: Record<string, unknown>
   reason: string
   proposedAt: string
-  status: 'pending' | 'executed' | 'rejected' | 'failed'
+  status: 'pending' | 'running' | 'executed' | 'rejected' | 'failed' | 'expired'
+  claimedAt?: string
   resolvedAt?: string
   resolutionNote?: string
   executionResult?: Record<string, unknown>
+}
+
+export interface ProductionHandoffView extends ProductionHandoffItem {
+  approvalDigest?: string
+  checkpointPath?: string
+  warnings?: string[]
+  expired?: boolean
+  previewError?: string
 }
 
 export interface ProductionResult<T = Record<string, unknown>> {

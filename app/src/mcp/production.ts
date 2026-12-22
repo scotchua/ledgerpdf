@@ -1,35 +1,43 @@
 /**
- * Public MCP tools for LedgerPDF Professional PDF Production Platform (M131-M135, Stage 1 hardened).
+ * Public MCP tools for LedgerPDF Professional PDF Production Platform (M131-M135, Stage 1 Round 2).
  *
- * Security & correctness invariants:
- * - Strict Zod schema validation per operation (unknown keys refused).
- * - Approved-folder boundary checks on EVERY nested read/write path (including items[], files[],
- *   documents[], attachment_path, watermark.imagePath/pdfPath, embedded_files[], output_dir,
- *   checkpoint_path, and cancel_flag_path).
- * - Plain-filename validation on outputName / attachment name (no traversal segments).
- * - Real engine dry-run preview (`production_preview`) binding ALL input SHA-256 hashes,
- *   exact validated options, and destination. Apply re-checks every hash and root!
- * - Shared agent-to-desktop handoff queue (`production-handoff.ts`) visible in the desktop app.
+ * Root-cause security invariants (S1/S2/S3/S4/S6/S7/S8/S10/S11):
+ * - Single resolved file list decides everything: at preview, host resolves EVERY input (nested
+ *   included) to its real path, hashes its bytes, rewrites EVERY path in the arguments, and sends
+ *   that exact list (`authorized_inputs` + `approved_output_roots`) to the engine.
+ * - Relative paths, symlinks escaping approved roots, dangling symlinks, and empty hashes are refused.
+ * - Output dirs are resolved in full (refusing escaping and dangling links) and rechecked at apply.
+ * - Apply rechecks every raw read/write path still resolves to its previewed canonical path inside
+ *   live approved roots, re-hashes every input, consumes `previewId` BEFORE executing (one-time use),
+ *   and forwards `authorized_inputs` + `approved_output_roots` to the engine.
+ * - Handoff queue mutations use `mutateProductionHandoffs` (locked reread-on-mutate).
  */
 
-import { createHash, randomUUID } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { z } from 'zod'
+import { readAgentRootsSync } from '../shared/agent-roots'
 import {
   PRODUCTION_DIR_OUTPUT_OPS,
-  extractProductionPaths,
   productionWriteOpSchema,
+  rewriteProductionPaths,
   safeProductionError,
   sha256Schema,
   validateProductionInspectArgs,
   validateProductionWriteArgs,
+  type PathPair,
   type ProductionHandoffItem,
   type ProductionInspectOp,
   type ProductionWriteOp
 } from '../shared/production'
-import { readProductionHandoffs, writeProductionHandoffs } from '../shared/production-handoff'
+import { mutateProductionHandoffs, readProductionHandoffs } from '../shared/production-handoff'
+import {
+  canonicalizeAndHashOperation,
+  resolveApprovedOutputPath,
+  resolveApprovedReadFile,
+  sha256File
+} from '../shared/production-paths'
 
 interface ProductionMcpDeps {
   runEngine: (command: unknown) => Promise<{ ok: boolean; code?: string; error?: string; result?: unknown }>
@@ -43,14 +51,12 @@ interface HeldMcpPreview {
   canonicalArgs: Record<string, unknown>
   inputHashes: Record<string, string>
   destination: string
-  readPaths: string[]
-  writePaths: string[]
+  rawReadPairs: PathPair[]
+  rawWriteFilePairs: PathPair[]
+  rawWriteDirPairs: PathPair[]
+  resumeEnabled: boolean
   primarySha256: string
   createdAt: number
-}
-
-function sha256File(filePath: string): string {
-  return createHash('sha256').update(readFileSync(filePath)).digest('hex')
 }
 
 function textResult(data: unknown): { content: Array<{ type: 'text'; text: string }> } {
@@ -61,126 +67,17 @@ function errorResult(message: string): { isError: true; content: Array<{ type: '
   return { isError: true, content: [{ type: 'text', text: safeProductionError(message) }] }
 }
 
-function injectExpectedHashes(
-  operation: ProductionWriteOp,
-  args: Record<string, unknown>,
-  inputHashes: Record<string, string>
-): Record<string, unknown> {
-  const next: Record<string, unknown> = { ...args }
-  const resolveHash = (raw: string | undefined): string | undefined => {
-    if (!raw) return undefined
-    return inputHashes[path.resolve(raw)] ?? inputHashes[raw]
-  }
-  if (typeof next.path === 'string') {
-    const h = resolveHash(next.path)
-    if (h) next.expected_sha256 = h
-  }
-  if (typeof next.attachment_path === 'string') {
-    const h = resolveHash(next.attachment_path)
-    if (h) next.attachment_expected_sha256 = h
-  }
-  if (Array.isArray(next.documents)) {
-    next.documents = next.documents.map((d) => {
-      const rec = d as Record<string, unknown>
-      const h = typeof rec.sourcePath === 'string' ? resolveHash(rec.sourcePath) : undefined
-      return h ? { ...rec, expectedSha256: h } : rec
-    })
-  }
-  if (Array.isArray(next.items) && operation === 'production_portfolio_create') {
-    next.items = next.items.map((d) => {
-      const rec = d as Record<string, unknown>
-      const h = typeof rec.sourcePath === 'string' ? resolveHash(rec.sourcePath) : undefined
-      return h ? { ...rec, expectedSha256: h } : rec
-    })
-  }
-  if (Array.isArray(next.files) && operation === 'production_portfolio_create') {
-    next.files = next.files.map((d) => {
-      const rec = d as Record<string, unknown>
-      const h = typeof rec.sourcePath === 'string' ? resolveHash(rec.sourcePath) : undefined
-      return h ? { ...rec, expectedSha256: h } : rec
-    })
-  }
-  if (operation === 'production_assemble' && Array.isArray(next.items)) {
-    const attach = (nodes: unknown[]): unknown[] =>
-      nodes.map((n) => {
-        const rec = n as Record<string, unknown>
-        const out: Record<string, unknown> = { ...rec }
-        if (typeof rec.sourcePath === 'string') {
-          const h = resolveHash(rec.sourcePath)
-          if (h) out.expectedSha256 = h
-        }
-        if (Array.isArray(rec.items)) out.items = attach(rec.items)
-        return out
-      })
-    next.items = attach(next.items)
-  }
-  if (next.watermark && typeof next.watermark === 'object') {
-    const wm = { ...(next.watermark as Record<string, unknown>) }
-    if (typeof wm.imagePath === 'string') {
-      const h = resolveHash(wm.imagePath)
-      if (h) wm.imageExpectedSha256 = h
-    }
-    if (typeof wm.pdfPath === 'string') {
-      const h = resolveHash(wm.pdfPath)
-      if (h) wm.pdfExpectedSha256 = h
-    }
-    next.watermark = wm
-  }
-  if (Array.isArray(next.embedded_files)) {
-    next.embedded_files = next.embedded_files.map((ef) => {
-      const rec = ef as Record<string, unknown>
-      const h = typeof rec.path === 'string' ? resolveHash(rec.path) : undefined
-      return h ? { ...rec, expectedSha256: h } : rec
-    })
-  }
-  if (operation === 'production_workflow_run') {
-    next.expected_sha256s = { ...inputHashes }
-  }
-  return next
-}
-
-function validateAndCheckAllPaths(
-  operation: ProductionWriteOp,
-  rawArgs: Record<string, unknown>,
-  deps: ProductionMcpDeps
-): { canonicalArgs: Record<string, unknown>; readPaths: string[]; writePaths: string[] } {
-  const validated = validateProductionWriteArgs(operation, rawArgs)
-  const extracted = extractProductionPaths(validated)
-
-  const readPaths: string[] = []
-  const writePaths: string[] = []
-  const readSet = new Set<string>()
-
-  for (const r of extracted.readFiles) {
-    const safe = deps.assertAllowedRead(r)
-    readPaths.push(safe)
-    readSet.add(path.resolve(safe))
-  }
-  for (const w of extracted.writeFiles) {
-    const safe = deps.assertAllowedWrite(w)
-    if (readSet.has(path.resolve(safe))) {
-      throw new Error('OVERWRITE_REFUSED: Output path cannot overwrite an input file.')
-    }
-    writePaths.push(safe)
-  }
-  for (const d of extracted.writeDirs) {
-    const safe = deps.assertAllowedWrite(d)
-    writePaths.push(safe)
-  }
-
-  // Canonicalize top-level path fields to verified approved paths
-  const canonicalArgs: Record<string, unknown> = { ...validated }
-  if (typeof canonicalArgs.path === 'string') canonicalArgs.path = deps.assertAllowedRead(canonicalArgs.path)
-  if (typeof canonicalArgs.attachment_path === 'string') canonicalArgs.attachment_path = deps.assertAllowedRead(canonicalArgs.attachment_path)
-  if (typeof canonicalArgs.output === 'string') canonicalArgs.output = deps.assertAllowedWrite(canonicalArgs.output)
-  if (typeof canonicalArgs.output_dir === 'string') canonicalArgs.output_dir = deps.assertAllowedWrite(canonicalArgs.output_dir)
-  if (typeof canonicalArgs.checkpoint_path === 'string') canonicalArgs.checkpoint_path = deps.assertAllowedWrite(canonicalArgs.checkpoint_path)
-  if (typeof canonicalArgs.cancel_flag_path === 'string') canonicalArgs.cancel_flag_path = deps.assertAllowedWrite(canonicalArgs.cancel_flag_path)
-  if (Array.isArray(canonicalArgs.input_paths)) {
-    canonicalArgs.input_paths = canonicalArgs.input_paths.map((p) => deps.assertAllowedRead(String(p)))
-  }
-
-  return { canonicalArgs, readPaths, writePaths }
+function prepareOperation(operation: ProductionWriteOp, merged: Record<string, unknown>, roots: string[]) {
+  const resumeEnabled = operation === 'production_workflow_run' && merged.resume === true
+  const prepared = canonicalizeAndHashOperation(operation, merged, {
+    resolveRead: (raw) => resolveApprovedReadFile(raw, roots),
+    resolveWriteFile: (raw, key) =>
+      resolveApprovedOutputPath(raw, roots, 'file', {
+        allowExistingRegularFile: key === 'checkpoint_path' && resumeEnabled
+      }),
+    resolveWriteDir: (raw) => resolveApprovedOutputPath(raw, roots, 'dir', { allowExistingDirSymlink: false })
+  })
+  return { ...prepared, resumeEnabled }
 }
 
 export function registerProductionMcpTools(server: McpServer, deps: ProductionMcpDeps): void {
@@ -202,11 +99,25 @@ export function registerProductionMcpTools(server: McpServer, deps: ProductionMc
       },
       async (args: Record<string, unknown>) => {
         try {
+          const roots = readAgentRootsSync()
           const validated = validateProductionInspectArgs(name, args)
-          const extracted = extractProductionPaths(validated)
-          for (const r of extracted.readFiles) deps.assertAllowedRead(r)
-          const safeIn = deps.assertAllowedRead(String(validated.path))
-          const res = await deps.runEngine({ ...validated, cmd: name, path: safeIn })
+          const { rewrittenArgs, readPairs } = rewriteProductionPaths(validated, {
+            mapRead: (raw) => resolveApprovedReadFile(raw, roots),
+            mapWriteFile: (raw) => resolveApprovedOutputPath(raw, roots, 'file'),
+            mapWriteDir: (raw) => resolveApprovedOutputPath(raw, roots, 'dir')
+          })
+          const authorizedInputs: Record<string, string> = {}
+          for (const pair of readPairs) {
+            if (!(pair.resolved in authorizedInputs)) {
+              authorizedInputs[pair.resolved] = sha256File(pair.resolved)
+            }
+          }
+          const res = await deps.runEngine({
+            ...rewrittenArgs,
+            cmd: name,
+            authorized_inputs: authorizedInputs,
+            approved_output_roots: roots
+          })
           if (!res.ok) return errorResult(res.error ?? `${name} failed.`)
           return textResult(res.result)
         } catch (err) {
@@ -261,11 +172,11 @@ export function registerProductionMcpTools(server: McpServer, deps: ProductionMc
     }
   )
 
-  // ---- Preview-before-write pair (real engine dry-run + all-path checks + all-input hash binding) ----
+  // ---- Preview-before-write pair (real temp-file dry-run + single resolved file list + hash binding) ----
   server.registerTool(
     'production_operation_preview',
     {
-      description: 'Run a dry-run preview of a production write operation. Strictly validates all parameters and nested paths, hashes EVERY input file, reports what will change and potential losses, and issues a single-use previewId.',
+      description: 'Run a real temp-file dry-run preview of a production write operation. Resolves EVERY input path (nested included) to its real path, hashes every input, reports exact before/after losses, and issues a single-use previewId.',
       inputSchema: {
         operation: productionWriteOpSchema,
         path: z.string().min(1).max(4096).optional(),
@@ -276,6 +187,7 @@ export function registerProductionMcpTools(server: McpServer, deps: ProductionMc
     },
     async ({ operation, path: rawIn, output: rawOut, output_dir: rawOutDir, params }) => {
       try {
+        const roots = readAgentRootsSync()
         const merged: Record<string, unknown> = {
           ...(params ?? {}),
           ...(rawIn !== undefined ? { path: rawIn } : {}),
@@ -285,8 +197,22 @@ export function registerProductionMcpTools(server: McpServer, deps: ProductionMc
         if (PRODUCTION_DIR_OUTPUT_OPS.has(operation) && typeof merged.output_dir !== 'string') {
           return errorResult(`MISSING_OUTPUT: ${operation} requires output_dir.`)
         }
-        const { canonicalArgs, readPaths, writePaths } = validateAndCheckAllPaths(operation, merged, deps)
-        const enginePrev = await deps.runEngine({ ...canonicalArgs, cmd: 'production_preview', operation })
+        const {
+          canonicalArgs,
+          inputHashes,
+          rawReadPairs,
+          rawWriteFilePairs,
+          rawWriteDirPairs,
+          resumeEnabled
+        } = prepareOperation(operation, merged, roots)
+
+        const enginePrev = await deps.runEngine({
+          ...canonicalArgs,
+          cmd: 'production_preview',
+          operation,
+          authorized_inputs: inputHashes,
+          approved_output_roots: roots
+        })
         if (!enginePrev.ok || !enginePrev.result) {
           return errorResult(enginePrev.error ?? 'Dry-run preview failed.')
         }
@@ -295,24 +221,28 @@ export function registerProductionMcpTools(server: McpServer, deps: ProductionMc
           destination: string
           willChange: string[]
           potentialLosses: string[]
-          sourcePageCount?: number
+          warnings?: string[]
+          checkpointPath?: string
+          lossInventory?: Record<string, unknown>
+          emptyGroups?: unknown[]
+          zeroPageDocuments?: unknown[]
         }
-        const inputHashes = pData.inputHashes ?? {}
         const primarySha =
-          (typeof canonicalArgs.path === 'string' && inputHashes[path.resolve(canonicalArgs.path)]) ||
+          (typeof canonicalArgs.path === 'string' && inputHashes[canonicalArgs.path]) ||
           Object.values(inputHashes)[0] ||
           ''
         const previewId = `mcpprev_${randomUUID()}`
-        const boundArgs = injectExpectedHashes(operation, canonicalArgs, inputHashes)
 
         heldPreviews.set(previewId, {
           previewId,
           operation,
-          canonicalArgs: boundArgs,
+          canonicalArgs,
           inputHashes,
           destination: pData.destination,
-          readPaths,
-          writePaths,
+          rawReadPairs,
+          rawWriteFilePairs,
+          rawWriteDirPairs,
+          resumeEnabled,
           primarySha256: primarySha,
           createdAt: Date.now()
         })
@@ -324,6 +254,11 @@ export function registerProductionMcpTools(server: McpServer, deps: ProductionMc
           destination: pData.destination,
           willChange: pData.willChange ?? [],
           potentialLosses: pData.potentialLosses ?? [],
+          warnings: pData.warnings ?? [],
+          ...(pData.checkpointPath ? { checkpointPath: pData.checkpointPath } : {}),
+          ...(pData.lossInventory ? { lossInventory: pData.lossInventory } : {}),
+          ...(pData.emptyGroups ? { emptyGroups: pData.emptyGroups } : {}),
+          ...(pData.zeroPageDocuments ? { zeroPageDocuments: pData.zeroPageDocuments } : {}),
           requiresUserConfirmation: true
         })
       } catch (err) {
@@ -335,7 +270,7 @@ export function registerProductionMcpTools(server: McpServer, deps: ProductionMc
   server.registerTool(
     'production_operation_apply',
     {
-      description: 'Apply a previously previewed production operation. Requires valid single-use previewId, matching expected_sha256, and userConfirmed=true. Re-checks every approved path and every input SHA-256 hash before writing.',
+      description: 'Apply a previously previewed production operation. Requires valid single-use previewId, matching expected_sha256, and userConfirmed=true. Re-resolves every path inside live approved roots and re-hashes every input before writing.',
       inputSchema: {
         previewId: z.string().min(1),
         expected_sha256: sha256Schema,
@@ -353,18 +288,47 @@ export function registerProductionMcpTools(server: McpServer, deps: ProductionMc
         if (held.primarySha256.toLowerCase() !== expected_sha256.toLowerCase()) {
           return errorResult('SHA_MISMATCH: expected_sha256 does not match the previewed primary source.')
         }
-        // Re-check every approved path & every input SHA-256 hash right before executing
-        for (const r of held.readPaths) deps.assertAllowedRead(r)
-        for (const w of held.writePaths) deps.assertAllowedWrite(w)
+
+        // One-time use: consume previewId BEFORE executing (S7/C3)
+        heldPreviews.delete(previewId)
+
+        // Recheck EVERY raw read/write path still resolves to the exact same canonical path inside live roots (S1/S2)
+        const roots = readAgentRootsSync()
+        for (const pair of held.rawReadPairs) {
+          const live = resolveApprovedReadFile(pair.raw, roots)
+          if (live !== pair.resolved) {
+            return errorResult(`PATH_CHANGED: Input path redirected after preview (${path.basename(pair.raw)}).`)
+          }
+        }
+        for (const pair of held.rawWriteFilePairs) {
+          const live = resolveApprovedOutputPath(pair.raw, roots, 'file', {
+            allowExistingRegularFile: held.resumeEnabled && pair.raw === held.canonicalArgs.checkpoint_path
+          })
+          if (live !== pair.resolved) {
+            return errorResult(`PATH_CHANGED: Output path redirected after preview (${path.basename(pair.raw)}).`)
+          }
+        }
+        for (const pair of held.rawWriteDirPairs) {
+          const live = resolveApprovedOutputPath(pair.raw, roots, 'dir', { allowExistingDirSymlink: false })
+          if (live !== pair.resolved) {
+            return errorResult(`PATH_CHANGED: Output folder redirected after preview (${path.basename(pair.raw)}).`)
+          }
+        }
+
+        // Re-verify SHA-256 of EVERY bound input file right before executing (S8)
         for (const [filePath, expectedHash] of Object.entries(held.inputHashes)) {
           const liveHash = sha256File(filePath)
           if (liveHash.toLowerCase() !== expectedHash.toLowerCase()) {
-            heldPreviews.delete(previewId)
             return errorResult(`SOURCE_CHANGED: Input changed after preview (${path.basename(filePath)}).`)
           }
         }
-        heldPreviews.delete(previewId)
-        const res = await deps.runEngine({ ...held.canonicalArgs, cmd: held.operation })
+
+        const res = await deps.runEngine({
+          ...held.canonicalArgs,
+          cmd: held.operation,
+          authorized_inputs: held.inputHashes,
+          approved_output_roots: roots
+        })
         if (!res.ok) return errorResult(res.error ?? `${held.operation} failed.`)
         return textResult(res.result)
       } catch (err) {
@@ -373,11 +337,11 @@ export function registerProductionMcpTools(server: McpServer, deps: ProductionMc
     }
   )
 
-  // ---- Shared agent-to-desktop handoff queue (visible & executable in desktop app) ----
+  // ---- Shared agent-to-desktop handoff queue (locked reread-on-mutate, S7) ----
   server.registerTool(
     'production_handoff_propose',
     {
-      description: 'Queue a validated production operation for human review and execution in the LedgerPDF desktop app. Runs dry-run preview first and never writes the output itself.',
+      description: 'Queue a validated production operation for human review and execution in the LedgerPDF desktop app. Runs real dry-run preview first and never writes the output itself.',
       inputSchema: {
         operation: productionWriteOpSchema,
         path: z.string().min(1).max(4096).optional(),
@@ -389,14 +353,21 @@ export function registerProductionMcpTools(server: McpServer, deps: ProductionMc
     },
     async ({ operation, path: rawIn, output: rawOut, output_dir: rawOutDir, reason, params }) => {
       try {
+        const roots = readAgentRootsSync()
         const merged: Record<string, unknown> = {
           ...(params ?? {}),
           ...(rawIn !== undefined ? { path: rawIn } : {}),
           ...(rawOut !== undefined ? { output: rawOut } : {}),
           ...(rawOutDir !== undefined ? { output_dir: rawOutDir } : {})
         }
-        const { canonicalArgs } = validateAndCheckAllPaths(operation, merged, deps)
-        const enginePrev = await deps.runEngine({ ...canonicalArgs, cmd: 'production_preview', operation })
+        const { canonicalArgs, inputHashes } = prepareOperation(operation, merged, roots)
+        const enginePrev = await deps.runEngine({
+          ...canonicalArgs,
+          cmd: 'production_preview',
+          operation,
+          authorized_inputs: inputHashes,
+          approved_output_roots: roots
+        })
         if (!enginePrev.ok || !enginePrev.result) {
           return errorResult(enginePrev.error ?? 'Dry-run preview failed for handoff proposal.')
         }
@@ -406,9 +377,8 @@ export function registerProductionMcpTools(server: McpServer, deps: ProductionMc
           willChange: string[]
           potentialLosses: string[]
         }
-        const inputHashes = pData.inputHashes ?? {}
         const primaryPath = typeof canonicalArgs.path === 'string' ? canonicalArgs.path : Object.keys(inputHashes)[0] ?? ''
-        const primarySha = (primaryPath && inputHashes[path.resolve(primaryPath)]) || Object.values(inputHashes)[0] || ''
+        const primarySha = (primaryPath && inputHashes[primaryPath]) || Object.values(inputHashes)[0] || ''
 
         const item: ProductionHandoffItem = {
           id: `hoff_${randomUUID().slice(0, 12)}`,
@@ -425,9 +395,10 @@ export function registerProductionMcpTools(server: McpServer, deps: ProductionMc
           proposedAt: new Date().toISOString(),
           status: 'pending'
         }
-        const items = readProductionHandoffs()
-        items.push(item)
-        writeProductionHandoffs(items)
+        mutateProductionHandoffs((items) => ({
+          items: [...items, item],
+          result: undefined
+        }))
         return textResult({ queued: true, handoff: item })
       } catch (err) {
         return errorResult(String(err))

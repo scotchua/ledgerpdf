@@ -36,6 +36,7 @@ import type { CommentStatusResult, ReviewStatusValue, XfdfExportResult, XfdfImpo
 import type { SignatureValidationResult } from '../shared/pdf-signatures'
 import type {
   ProductionHandoffItem,
+  ProductionHandoffView,
   ProductionPreferences,
   ProductionPreviewToken,
   ProductionResult
@@ -102,10 +103,10 @@ const api = {
     ipcRenderer.invoke('production:prefsGet'),
   productionPrefsSet: (partial: Partial<ProductionPreferences>): Promise<ProductionPreferences> =>
     ipcRenderer.invoke('production:prefsSet', partial),
-  productionHandoffList: (): Promise<ProductionHandoffItem[]> =>
+  productionHandoffList: (): Promise<ProductionHandoffView[]> =>
     ipcRenderer.invoke('production:handoffList'),
-  productionHandoffResolve: (id: string, decision: 'approved' | 'rejected', note?: string): Promise<{ ok: boolean; item?: ProductionHandoffItem; result?: Record<string, unknown>; error?: string }> =>
-    ipcRenderer.invoke('production:handoffResolve', id, decision, note),
+  productionHandoffResolve: (id: string, decision: 'approved' | 'rejected', note?: string, approvalDigest?: string): Promise<{ ok: boolean; item?: ProductionHandoffItem; result?: Record<string, unknown>; error?: string }> =>
+    ipcRenderer.invoke('production:handoffResolve', id, decision, note, approvalDigest),
 
   /** Open dialog; returns chosen paths (also authorizes them). PDFs or images. */
   openPdfs: (): Promise<string[]> => ipcRenderer.invoke('dialog:openPdfs'),

@@ -2,11 +2,20 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   DEFAULT_PRODUCTION_PREFS,
   PRODUCTION_TABS,
-  type ProductionHandoffItem,
+  type ProductionHandoffView,
   type ProductionPreferences,
+  type ProductionPreviewToken,
   type ProductionTab,
-  type ProductionTheme
+  type ProductionTheme,
+  type ProductionWriteOp
 } from '../../../shared/production'
+import {
+  buildAssembleArgs,
+  buildDesktopWritePayload,
+  buildPortfolioArgs,
+  buildPosterTileArgs,
+  buildWorkflowRunArgs
+} from '../../../shared/production-ui-payloads'
 import './DocumentProductionWorkspace.css'
 
 interface SelectedFile {
@@ -145,7 +154,13 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
   const [workflows, setWorkflows] = useState<Array<{ id: string; name: string; description: string; steps?: unknown[] }>>([])
   const [selectedWorkflowId, setSelectedWorkflowId] = useState('optimize-financial-statements-email')
   const [wfDryRun, setWfDryRun] = useState(true)
-  const [handoffs, setHandoffs] = useState<ProductionHandoffItem[]>([])
+  const [handoffs, setHandoffs] = useState<ProductionHandoffView[]>([])
+  const [pendingConfirm, setPendingConfirm] = useState<{
+    op: ProductionWriteOp
+    payload: Record<string, unknown>
+    token: ProductionPreviewToken
+    taskId: string
+  } | null>(null)
 
   // Initial load: preferences, workflows, handoff queue
   useEffect(() => {
@@ -264,28 +279,22 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
     }
   }, [source])
 
-  const runWrite = useCallback(async (op: string, args: Record<string, unknown>, needsDir = false) => {
-    const targetOut = needsDir ? outputDir : outputPath
-    if (!targetOut) {
-      setStatusMsg({ kind: 'warn', text: needsDir ? 'Choose an output folder first.' : 'Choose a separate output PDF first.' })
-      return
-    }
+  const executeConfirmedWrite = useCallback(async (
+    op: ProductionWriteOp,
+    payload: Record<string, unknown>,
+    previewId: string,
+    taskId: string,
+    confirmLosses: boolean
+  ) => {
     setBusy(true)
-    setStatusMsg(null)
-    const taskId = `task_${Date.now()}`
     setActiveTaskId(taskId)
+    setPendingConfirm(null)
     try {
-      const payload = {
-        ...args,
-        ...(source && !args.input_paths ? { path: source.path, expected_sha256: source.sha256 } : {}),
-        ...(needsDir ? { output_dir: targetOut } : { output: targetOut })
-      }
-      const prev = await window.wpt.productionPreview(op, payload)
-      if (!prev.ok || !prev.result) {
-        setStatusMsg({ kind: 'error', text: prev.error || 'Preview validation failed.' })
-        return
-      }
-      const res = await window.wpt.productionExecute(op, { ...payload, previewId: prev.result.previewId }, taskId)
+      const res = await window.wpt.productionExecute(
+        op,
+        { ...payload, previewId, ...(confirmLosses ? { confirmLosses: true } : {}) },
+        taskId
+      )
       if (!res.ok) {
         setStatusMsg({ kind: 'error', text: res.error || `${op} refused.` })
         return
@@ -296,7 +305,38 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
       setBusy(false)
       setActiveTaskId(null)
     }
-  }, [source, outputPath, outputDir])
+  }, [])
+
+  const runWrite = useCallback(async (op: ProductionWriteOp, args: Record<string, unknown>, needsDir = false) => {
+    const targetOut = needsDir ? outputDir : outputPath
+    if (!targetOut) {
+      setStatusMsg({ kind: 'warn', text: needsDir ? 'Choose an output folder first.' : 'Choose a separate output PDF first.' })
+      return
+    }
+    setBusy(true)
+    setStatusMsg(null)
+    setPendingConfirm(null)
+    const taskId = `task_${Date.now()}`
+    setActiveTaskId(taskId)
+    try {
+      const payload = buildDesktopWritePayload(op, args, { source, outputPath, outputDir }, needsDir)
+      const prev = await window.wpt.productionPreview(op, payload)
+      if (!prev.ok || !prev.result) {
+        setStatusMsg({ kind: 'error', text: prev.error || 'Preview validation failed.' })
+        return
+      }
+      // S6: Always show real losses/warnings and wait for explicit confirmation before writing!
+      if ((prev.result.potentialLosses?.length ?? 0) > 0 || (prev.result.warnings?.length ?? 0) > 0) {
+        setPendingConfirm({ op, payload, token: prev.result, taskId })
+        setStatusMsg({ kind: 'warn', text: `Review ${prev.result.potentialLosses.length} reported content loss(es) before writing.` })
+        return
+      }
+      await executeConfirmedWrite(op, payload, prev.result.previewId, taskId, false)
+    } finally {
+      setBusy(false)
+      setActiveTaskId(null)
+    }
+  }, [source, outputPath, outputDir, executeConfirmedWrite])
 
   const handleCancel = useCallback(async () => {
     if (!activeTaskId) return
@@ -317,10 +357,15 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
     section_title: marks.sectionTitle
   }), [marks])
 
-  const resolveHandoff = useCallback(async (id: string, decision: 'approved' | 'rejected') => {
+  const resolveHandoff = useCallback(async (id: string, decision: 'approved' | 'rejected', approvalDigest?: string) => {
     setBusy(true)
     try {
-      const res = await window.wpt.productionHandoffResolve(id, decision, decision === 'approved' ? 'Approved in desktop UI' : 'Rejected in desktop UI')
+      const res = await window.wpt.productionHandoffResolve(
+        id,
+        decision,
+        decision === 'approved' ? 'Approved in desktop UI' : 'Rejected in desktop UI',
+        approvalDigest
+      )
       const updated = await window.wpt.productionHandoffList()
       setHandoffs(updated)
       if (res.ok) {
@@ -412,6 +457,52 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
             >
               {statusMsg.text}
             </div>
+          )}
+
+          {pendingConfirm && (
+            <section className="prod-card prod-banner-warn" data-prod-loss-confirm="true" aria-label="Confirm content losses before writing">
+              <h3>Confirm Write — Reported Content Changes</h3>
+              <div className="prod-ws-sub">Operation: <strong>{pendingConfirm.op}</strong> | Destination: <strong>{pendingConfirm.token.destination.split(/[/\\]/).pop()}</strong></div>
+              {pendingConfirm.token.checkpointPath && (
+                <div className="prod-ws-sub">Checkpoint: <code>{pendingConfirm.token.checkpointPath}</code></div>
+              )}
+              {pendingConfirm.token.willChange.length > 0 && (
+                <ul className="prod-ws-sub">{pendingConfirm.token.willChange.map((w, i) => <li key={i}>{w}</li>)}</ul>
+              )}
+              {pendingConfirm.token.potentialLosses.length > 0 && (
+                <div>
+                  <strong>Content losses detected by dry-run:</strong>
+                  <ul>{pendingConfirm.token.potentialLosses.map((l, i) => <li key={i}>{l}</li>)}</ul>
+                </div>
+              )}
+              {(pendingConfirm.token.warnings?.length ?? 0) > 0 && (
+                <div>
+                  <strong>Warnings:</strong>
+                  <ul>{pendingConfirm.token.warnings!.map((w, i) => <li key={i}>{w}</li>)}</ul>
+                </div>
+              )}
+              <div className="prod-row">
+                <button
+                  type="button"
+                  className="prod-btn prod-btn-primary prod-confirm-write"
+                  disabled={busy}
+                  onClick={() => void executeConfirmedWrite(pendingConfirm.op, pendingConfirm.payload, pendingConfirm.token.previewId, pendingConfirm.taskId, true)}
+                >
+                  Confirm &amp; Write Copy
+                </button>
+                <button
+                  type="button"
+                  className="prod-btn prod-cancel-write"
+                  disabled={busy}
+                  onClick={() => {
+                    setPendingConfirm(null)
+                    setStatusMsg({ kind: 'info', text: 'Write cancelled; no file was created.' })
+                  }}
+                >
+                  Cancel
+                </button>
+              </div>
+            </section>
           )}
 
           {tab === 'optimize' && (
@@ -517,7 +608,7 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
                 <button type="button" className="prod-btn" disabled={busy} onClick={() => void runWrite('production_deskew', {})}>Deskew Scan</button>
                 <button type="button" className="prod-btn" disabled={busy} onClick={() => void runWrite('production_impose_nup', { per_sheet: nupCount })}>{nupCount}-Up Layout</button>
                 <button type="button" className="prod-btn" disabled={busy} onClick={() => void runWrite('production_impose_booklet', { binding_edge: bookletEdge })}>Booklet</button>
-                <button type="button" className="prod-btn" disabled={busy} onClick={() => void runWrite('production_tile_poster', { scale: 2.0 })}>Poster Tile</button>
+                <button type="button" className="prod-btn" disabled={busy} onClick={() => void runWrite('production_tile_poster', buildPosterTileArgs())}>Poster Tile</button>
               </div>
               {pageBoxes && <pre className="prod-pre">{JSON.stringify(pageBoxes, null, 2)}</pre>}
             </section>
@@ -638,14 +729,8 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
               <div className="prod-row">
                 <button type="button" className="prod-btn" disabled={busy} onClick={() => void runInspect('production_attachments_inspect', {}, setAttachments)}>Inspect Attachments</button>
                 <button type="button" className="prod-btn" disabled={busy} onClick={() => void runWrite('production_attachments_extract', {}, true)}>Extract Attachments to Folder</button>
-                <button type="button" className="prod-btn prod-btn-primary" disabled={busy || batchFiles.length === 0} onClick={() => void runWrite('production_assemble', {
-                  items: batchFiles.map((f) => ({ kind: 'document', sourcePath: f.path })),
-                  include_toc: includeToc,
-                  include_index: includeIndex
-                })}>Assemble Selected PDFs</button>
-                <button type="button" className="prod-btn" disabled={busy || batchFiles.length === 0} onClick={() => void runWrite('production_portfolio_create', {
-                  files: batchFiles.map((f) => ({ sourcePath: f.path, name: f.name }))
-                })}>Create Portfolio</button>
+                <button type="button" className="prod-btn prod-btn-primary" disabled={busy || batchFiles.length === 0} onClick={() => void runWrite('production_assemble', buildAssembleArgs(batchFiles, includeToc, includeIndex))}>Assemble Selected PDFs</button>
+                <button type="button" className="prod-btn" disabled={busy || batchFiles.length === 0} onClick={() => void runWrite('production_portfolio_create', buildPortfolioArgs(batchFiles))}>Create Portfolio</button>
               </div>
               {attachments && <pre className="prod-pre">{JSON.stringify(attachments, null, 2)}</pre>}
             </section>
@@ -734,11 +819,7 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
                   type="button"
                   className="prod-btn prod-btn-primary"
                   disabled={busy || (batchFiles.length === 0 && !source)}
-                  onClick={() => void runWrite('production_workflow_run', {
-                    workflow_id: selectedWorkflowId,
-                    input_paths: batchFiles.length > 0 ? batchFiles.map((f) => f.path) : (source ? [source.path] : []),
-                    dry_run: wfDryRun
-                  }, true)}
+                  onClick={() => void runWrite('production_workflow_run', buildWorkflowRunArgs(selectedWorkflowId, batchFiles, source, wfDryRun), true)}
                 >
                   {wfDryRun ? 'Run Dry-Run Plan' : 'Execute Workflow'}
                 </button>
@@ -756,21 +837,35 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
                         <td className="prod-mono">{h.id}</td>
                         <td>{h.operation}</td>
                         <td className="prod-mono">
-                          <div>In: {Object.keys(h.inputHashes ?? {}).map((p) => p.split(/[/\\]/).pop()).join(', ') || h.sourcePath.split(/[/\\]/).pop()}</div>
+                          <div>In: {Object.entries(h.inputHashes ?? {}).map(([p, sha]) => `${p.split(/[/\\]/).pop()} (${sha.slice(0, 8)})`).join(', ') || h.sourcePath.split(/[/\\]/).pop()}</div>
                           <div>Out: {(h.destination || h.outputPath).split(/[/\\]/).pop()}</div>
+                          {h.checkpointPath && <div>Checkpoint: {h.checkpointPath.split(/[/\\]/).pop()}</div>}
                           <div>Opts: {JSON.stringify(h.params)}</div>
                         </td>
                         <td>
                           <div>{h.reason}</div>
-                          {h.potentialLosses?.length > 0 && (
-                            <div className="prod-ws-sub">Losses: {h.potentialLosses.join(', ')}</div>
+                          {h.willChange?.length > 0 && (
+                            <div className="prod-ws-sub">Changes: {h.willChange.join(' | ')}</div>
+                          )}
+                          <div className="prod-ws-sub">
+                            Fresh Losses: {h.potentialLosses?.length > 0 ? h.potentialLosses.join('; ') : 'None detected'}
+                          </div>
+                          {h.previewError && (
+                            <div className="prod-ws-sub" style={{ color: '#c0392b' }}>Blocked: {h.previewError}</div>
                           )}
                         </td>
-                        <td>{h.status}</td>
+                        <td>{h.expired ? 'expired' : h.status}</td>
                         <td>
                           {h.status === 'pending' && (
                             <>
-                              <button type="button" className="prod-btn prod-btn-primary prod-handoff-approve" disabled={busy} onClick={() => void resolveHandoff(h.id, 'approved')}>Approve & Run</button>{' '}
+                              <button
+                                type="button"
+                                className="prod-btn prod-btn-primary prod-handoff-approve"
+                                disabled={busy || Boolean(h.expired) || Boolean(h.previewError) || !h.approvalDigest}
+                                onClick={() => void resolveHandoff(h.id, 'approved', h.approvalDigest)}
+                              >
+                                Approve &amp; Run
+                              </button>{' '}
                               <button type="button" className="prod-btn prod-btn-danger prod-handoff-reject" disabled={busy} onClick={() => void resolveHandoff(h.id, 'rejected')}>Reject</button>
                             </>
                           )}

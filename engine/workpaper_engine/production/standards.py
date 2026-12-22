@@ -23,6 +23,7 @@ from .common import (
     detect_signatures,
     open_pdf_bytes,
     publish_output_pdf,
+    read_authorized_file_bytes,
     read_snapshot,
     refuse_if_signed,
     save_pdf_bytes,
@@ -348,10 +349,12 @@ def convert_pdfa(
             af_arr = Array()
             for item in embedded_files:
                 fpath = Path(str(item["path"]))
-                fbytes = fpath.read_bytes()
-                exp_emb_sha = item.get("expectedSha256")
-                if exp_emb_sha is not None and sha256(fbytes).hexdigest() != str(exp_emb_sha).lower():
-                    raise ProductionRefusal("SOURCE_CHANGED", f"Embedded file changed since preview: {fpath.name}")
+                fbytes, _ = read_authorized_file_bytes(
+                    fpath,
+                    expected_sha256=item.get("expectedSha256"),
+                    is_pdf=False,
+                    operation="Read PDF/A-3b embedded file",
+                )
                 rel = str(item.get("relationship", "Source"))
                 if rel not in ("Source", "Data", "Alternative", "Supplement", "Unspecified"):
                     rel = "Unspecified"

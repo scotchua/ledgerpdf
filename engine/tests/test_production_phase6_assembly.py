@@ -70,7 +70,7 @@ def test_nested_groups_bookmarks_toc_regeneration_and_missing_source(tmp_path: P
     d2 = _make_doc(tmp_path / "is.pdf", "Income Statement", pages=2, bookmark="IS Root")
     out = tmp_path / "grouped.pdf"
     res = assemble_documents([
-        {"kind": "group", "title": "Financial Statements", "subtitle": "FY2025", "children": [
+        {"kind": "group", "title": "Financial Statements", "subtitle": "FY2025", "items": [
             {"kind": "document", "sourcePath": str(d1), "title": "Balance Sheet", "separatorAfter": True},
             {"kind": "document", "sourcePath": str(d2), "title": "Income Statement", "pageRange": "1"},
         ]},

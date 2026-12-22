@@ -5,6 +5,7 @@ from __future__ import annotations
 from hashlib import sha256
 from io import BytesIO
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -19,8 +20,10 @@ from .common import (
     parse_page_ranges,
     publish_new_bytes,
     publish_output_pdf,
+    read_authorized_file_bytes,
     read_snapshot,
     refuse_if_signed,
+    safe_output_dir,
     save_pdf_bytes,
     validate_safe_filename,
 )
@@ -132,9 +135,20 @@ def assemble_documents(
     seen_filenames: dict[str, int] = {}
     disambiguated_docs: list[dict[str, Any]] = []
     missing_sources: list[str] = []
+    empty_groups: list[dict[str, Any]] = []
+    zero_page_documents: list[dict[str, Any]] = []
+    warnings: list[str] = []
 
-    def _add_group(nodes: list[dict[str, Any]], depth: int) -> None:
+    def _add_group(nodes: list[dict[str, Any]], depth: int) -> int:
+        docs_added = 0
         for node in nodes:
+            if not isinstance(node, dict):
+                raise ProductionRefusal("INVALID_ASSEMBLY_ITEM", "Assembly entry must be an object.")
+            if "children" in node:
+                raise ProductionRefusal(
+                    "INVALID_ASSEMBLY_ITEM",
+                    "Assembly groups use 'items', not 'children'. Update the assembly definition.",
+                )
             nkind = str(node.get("kind", "document"))
             if nkind == "group":
                 grp_title = str(node.get("title", "Section"))
@@ -146,7 +160,11 @@ def assemble_documents(
                 toc_entries.append({"title": grp_title, "targetPage": start_pg, "depth": depth, "isGroup": True, "pageLabel": str(start_pg)})
                 grp_outline = {"title": grp_title, "targetPageIndex": start_pg - 1, "depth": depth, "children": []}
                 outline_nodes.append(grp_outline)
-                _add_group(list(node.get("children") or []), depth + 1)
+                child_docs = _add_group(list(node.get("items") or []), depth + 1)
+                if child_docs == 0:
+                    empty_groups.append({"title": grp_title, "depth": depth})
+                    warnings.append(f"empty_group: {grp_title}")
+                docs_added += child_docs
             elif nkind == "blank":
                 out_pdf.add_blank_page(page_size=letter)
             elif nkind == "divider":
@@ -158,7 +176,10 @@ def assemble_documents(
                 toc_entries.append({"title": div_title, "targetPage": start_pg, "depth": depth, "isGroup": True, "pageLabel": str(start_pg)})
                 outline_nodes.append({"title": div_title, "targetPageIndex": start_pg - 1, "depth": depth, "children": []})
             else:
-                src_p = Path(str(node["sourcePath"]))
+                src_raw = node.get("sourcePath")
+                if not isinstance(src_raw, str) or not src_raw:
+                    raise ProductionRefusal("INVALID_ASSEMBLY_ITEM", "Document item requires sourcePath.")
+                src_p = Path(src_raw)
                 if not src_p.is_file():
                     missing_sources.append(str(src_p))
                     raise ProductionRefusal("MISSING_SOURCE", f"Source document not found: {src_p.name}")
@@ -172,6 +193,10 @@ def assemble_documents(
                     chosen = parse_page_ranges(node.get("pageRange"), len(spdf.pages))
                     if node.get("pageOrder"):
                         chosen = [int(p) - 1 for p in node["pageOrder"] if 1 <= int(p) <= len(spdf.pages)]
+                    if not chosen:
+                        zero_page_documents.append({"displayName": disp_name, "sourceName": src_p.name, "title": doc_label})
+                        warnings.append(f"zero_page_document: {doc_label}")
+                        continue
                     start_pg = len(out_pdf.pages) + 1
                     idx_map: dict[int, int] = {}
                     for local_i in chosen:
@@ -191,10 +216,14 @@ def assemble_documents(
                         "displayName": disp_name, "sourceName": src_p.name,
                         "sourceSha256": ssha, "startPage": start_pg, "pagesAdded": len(chosen),
                     })
+                    docs_added += 1
                 if node.get("separatorAfter"):
                     out_pdf.add_blank_page(page_size=letter)
+        return docs_added
 
     _add_group(items, 0)
+    if len(out_pdf.pages) == 0:
+        raise ProductionRefusal("EMPTY_ASSEMBLY", "Assembly produced zero pages.")
 
     # Prepend clickable Table of Contents (shifting all target page indices by toc_page_count)
     toc_page_count = 0
@@ -264,6 +293,9 @@ def assemble_documents(
         "totalPages": len(out_pdf.pages),
         "brokenDestinations": broken_destinations,
         "missingSources": missing_sources,
+        "emptyGroups": empty_groups,
+        "zeroPageDocuments": zero_page_documents,
+        "warnings": warnings,
         **pub,
     }
 
@@ -351,13 +383,13 @@ def add_attachment(
 ) -> dict[str, Any]:
     """Milestone 86: Add an attachment safely, refusing duplicate names without override."""
     data, digest = read_snapshot(source_path, expected_sha256=expected_sha256, operation="Add attachment")
-    att_p = Path(attachment_path).expanduser().resolve()
-    if not att_p.is_file():
-        raise ProductionRefusal("MISSING_ATTACHMENT", f"Attachment file not found: {att_p.name}")
-    att_name = validate_safe_filename(name if name is not None else att_p.name, label="attachment name")
-    att_bytes = att_p.read_bytes()
-    if attachment_expected_sha256 is not None and sha256(att_bytes).hexdigest() != attachment_expected_sha256.lower():
-        raise ProductionRefusal("SOURCE_CHANGED", "Attachment file changed since preview.")
+    att_bytes, _ = read_authorized_file_bytes(
+        attachment_path,
+        expected_sha256=attachment_expected_sha256,
+        is_pdf=False,
+        operation="Read attachment",
+    )
+    att_name = validate_safe_filename(name if name is not None else Path(str(attachment_path)).name, label="attachment name")
     with open_pdf_bytes(data) as pdf:
         refuse_if_signed(pdf, "adding attachments")
         if att_name in pdf.attachments:
@@ -396,27 +428,26 @@ def extract_attachments(
     collision_policy: str = "refuse",
     expected_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Milestone 87: Extract PDF attachments safely into an approved directory (traversal-safe)."""
+    """Milestone 87: Extract PDF attachments safely into an approved directory (traversal- and symlink-safe, S10: allowed on signed PDFs)."""
     data, digest = read_snapshot(source_path, expected_sha256=expected_sha256, operation="Extract attachments")
-    dest_dir = Path(output_dir).expanduser().resolve()
-    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_dir = safe_output_dir(output_dir, create=True, allow_existing_symlink=False)
     extracted: list[dict[str, Any]] = []
     with open_pdf_bytes(data) as pdf:
         for raw_name in pdf.attachments.keys():
             safe_name = Path(str(raw_name)).name
             if not safe_name or safe_name in (".", ".."):
                 continue
-            target = (dest_dir / safe_name).resolve()
-            if target.parent != dest_dir:
-                raise ProductionRefusal("PATH_TRAVERSAL", f"Refusing unsafe attachment name: {raw_name!r}")
-            if target.exists():
+            target = dest_dir / safe_name
+            if os.path.islink(target):
+                raise ProductionRefusal("SYMLINK_REFUSED", f"Refusing to overwrite symlink: {safe_name}")
+            if os.path.lexists(target):
                 if collision_policy == "refuse":
                     raise ProductionRefusal("ATTACHMENT_COLLISION", f"File already exists: {safe_name}")
                 elif collision_policy == "skip":
                     continue
                 elif collision_policy == "suffix":
                     idx = 2
-                    while (dest_dir / f"{target.stem}_{idx}{target.suffix}").exists():
+                    while os.path.lexists(dest_dir / f"{target.stem}_{idx}{target.suffix}"):
                         idx += 1
                     target = dest_dir / f"{target.stem}_{idx}{target.suffix}"
             fbytes = pdf.attachments[raw_name].get_file().read_bytes()
@@ -448,19 +479,21 @@ def create_portfolio(
         )
         used_names: set[str] = set()
         for it in items:
-            p = Path(str(it["sourcePath"])).expanduser().resolve()
-            if not p.is_file():
-                raise ProductionRefusal("MISSING_SOURCE", f"Portfolio source not found: {p.name}")
-            raw = p.read_bytes()
-            exp_sha = it.get("expectedSha256")
-            if exp_sha is not None and sha256(raw).hexdigest() != str(exp_sha).lower():
-                raise ProductionRefusal("SOURCE_CHANGED", f"Portfolio item changed since preview: {p.name}")
-            fname = p.name
+            raw_src = str(it["sourcePath"])
+            raw, raw_sha = read_authorized_file_bytes(
+                raw_src,
+                expected_sha256=it.get("expectedSha256"),
+                is_pdf=False,
+                operation="Read portfolio item",
+            )
+            p = Path(raw_src)
+            fname = validate_safe_filename(str(it["name"]), label="portfolio item name") if it.get("name") else p.name
             if fname in used_names:
+                stem, suf = Path(fname).stem, Path(fname).suffix
                 n = 2
-                while f"{p.stem}_{n}{p.suffix}" in used_names:
+                while f"{stem}_{n}{suf}" in used_names:
                     n += 1
-                fname = f"{p.stem}_{n}{p.suffix}"
+                fname = f"{stem}_{n}{suf}"
             used_names.add(fname)
             desc = str(it.get("description", ""))
             cat = str(it.get("category", "General"))
@@ -468,7 +501,7 @@ def create_portfolio(
             fs = pdf.attachments[fname].obj
             fs[Name("/Desc")] = pikepdf.String(desc)
             fs[Name("/CI")] = Dictionary(Description=pikepdf.String(desc), Category=pikepdf.String(cat))
-            inventory.append({"name": fname, "bytes": len(raw), "sha256": sha256(raw).hexdigest(), "description": desc, "category": cat})
+            inventory.append({"name": fname, "bytes": len(raw), "sha256": raw_sha, "description": desc, "category": cat})
         pdf.trailer[Name("/Info")] = pdf.make_indirect(Dictionary(Title=pikepdf.String(title), Producer=pikepdf.String("LedgerPDF Portfolio Engine")))
         out_bytes = save_pdf_bytes(pdf)
     pub = publish_output_pdf(output_path, out_bytes)
