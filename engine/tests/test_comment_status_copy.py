@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from hashlib import sha256
 from pathlib import Path
 
 import pikepdf
@@ -16,6 +17,7 @@ from workpaper_engine.comment_status_copy import (
     read_comment_statuses,
     set_comment_status_copy,
 )
+from workpaper_engine.source_comments import source_comments
 
 
 def _make_pdf_with_note(path: Path) -> str:
@@ -101,3 +103,55 @@ def test_status_refuses_invalid_status_overwrite_and_agent_impersonation(tmp_pat
             "page_index": 0, "parent_name": nm, "status": "Accepted",
             "author": "Agent Reviewer", "actor_kind": "agent", "impersonate_human": True,
         })
+
+
+def test_repeated_name_on_one_page_requires_an_exact_parent_id(tmp_path: Path):
+    source = tmp_path / "original.pdf"
+    name = _make_pdf_with_note(source)
+    with pikepdf.open(source, allow_overwriting_input=True) as pdf:
+        annots = pdf.pages[0].Annots
+        other = pdf.make_indirect(Dictionary(annots[0]))
+        other.Rect = Array([150, 700, 170, 720])
+        other.Contents = "Other comment"
+        annots.append(other)
+        pdf.save(source)
+
+    digest = sha256(source.read_bytes()).hexdigest()
+    listing = source_comments({"path": str(source), "pages": [0], "expected_sha256": digest})
+    ids = [row["id"] for row in listing["pages"][0]["rows"]]
+    output = tmp_path / "reviewed.pdf"
+    request = {
+        "path": str(source), "output_path": str(output), "page_index": 0,
+        "status": "Rejected", "author": "Reviewer", "expected_sha256": digest,
+    }
+    for parent in ({"parent_name": name}, {"parent_id": ids[1], "parent_name": "wrong-name"}):
+        with pytest.raises(CommentStatusRefusal, match="PARENT_NOT_FOUND"):
+            set_comment_status_copy({**request, **parent})
+        assert not output.exists()
+        assert sha256(source.read_bytes()).hexdigest() == digest
+
+    set_comment_status_copy({**request, "parent_id": ids[1]})
+    with pikepdf.open(output) as pdf:
+        first, second, decision = pdf.pages[0].Annots
+        assert decision.IRT.objgen == second.objgen != first.objgen
+    result = read_comment_statuses({"path": str(output)})
+    assert list(result["latestStatusByParent"].values()) == ["Rejected"]
+    history, = result["historyByParent"].values()
+    assert [(entry["parentName"], entry["parentPageIndex"], entry["parentSlot"]) for entry in history] == [(name, 0, 1)]
+
+
+def test_status_refuses_a_parent_object_present_on_multiple_pages(tmp_path: Path):
+    source = tmp_path / "original.pdf"
+    name = _make_pdf_with_note(source)
+    with pikepdf.open(source, allow_overwriting_input=True) as pdf:
+        pdf.add_blank_page().obj["/Annots"] = Array([pdf.pages[0].Annots[0]])
+        pdf.save(source)
+    digest = sha256(source.read_bytes()).hexdigest()
+    output = tmp_path / "refused.pdf"
+    with pytest.raises(CommentStatusRefusal, match="PARENT_NOT_FOUND"):
+        set_comment_status_copy({
+            "path": str(source), "output_path": str(output), "page_index": 0,
+            "parent_name": name, "status": "Accepted", "author": "Reviewer",
+        })
+    assert not output.exists()
+    assert sha256(source.read_bytes()).hexdigest() == digest
