@@ -33,7 +33,7 @@ _AMOUNT_RE = re.compile(r"(?:\$\s*)?(?:\(\s*)?-?\d{1,3}(?:,\d{3})*(?:\.\d{2})?(?
 _MAX_NORM_TEXT_CHARS = 8_000
 _MAX_WORDS_BAG = 256
 _MAX_SHINGLES = 128
-_VISUAL_THUMB_SIDE = 96
+_VISUAL_THUMB_SIDE = 160
 
 
 class RevisionInputError(ValueError):
@@ -76,6 +76,7 @@ class PageDescriptor:
     hasInvisibleText: bool
     confidenceLimitations: list[str] = field(default_factory=list)
     contentSignature: str = ""
+    imageStreamSha256: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -286,14 +287,16 @@ def _simhash64(tokens: list[str]) -> str:
 
 
 def _dhash64(img: Image.Image) -> str:
-    gray = img.convert("L").resize((9, 8), Image.Resampling.BILINEAR)
+    # 256-bit BOX-averaged difference hash preserves thin scan text lines
+    # across 600->17 downsampling (64 hex chars).
+    gray = img.convert("L").resize((17, 16), Image.Resampling.BOX)
     arr = np.asarray(gray, dtype=np.int16)
     diff = arr[:, 1:] > arr[:, :-1]
     val = 0
     for bit, b in enumerate(diff.flatten()):
         if b:
             val |= 1 << bit
-    return f"{val:016x}"
+    return f"{val:064x}"
 
 
 def _visual_hashes_all_quarters(img: Image.Image) -> dict[str, str]:
@@ -329,9 +332,42 @@ def _has_image_xobjects(page_obj: Any) -> bool:
     if not isinstance(xo, Dictionary):
         return False
     for obj in xo.values():
-        if isinstance(obj, Dictionary) and obj.get("/Subtype") == Name("/Image"):
+        if hasattr(obj, "get") and obj.get("/Subtype") == Name("/Image"):
             return True
     return False
+
+
+_MAX_IMAGE_STREAM_HASH_BYTES = 2 * 1024 * 1024
+
+
+def _image_stream_sha256(page_obj: Any) -> str:
+    """Hash raw encoded bytes of image XObjects on an image-only page (rotation-invariant)."""
+    res = page_obj.get("/Resources")
+    if not isinstance(res, Dictionary):
+        return ""
+    xo = res.get("/XObject")
+    if not isinstance(xo, Dictionary):
+        return ""
+    digests: list[str] = []
+    for obj in xo.values():
+        if not (hasattr(obj, "get") and obj.get("/Subtype") == Name("/Image")):
+            continue
+        try:
+            raw = bytes(obj.read_raw_bytes())
+        except Exception:
+            try:
+                raw = bytes(obj.read_bytes())
+            except Exception:
+                continue
+        if len(raw) > _MAX_IMAGE_STREAM_HASH_BYTES:
+            h = sha256(raw[:_MAX_IMAGE_STREAM_HASH_BYTES]).hexdigest()
+        else:
+            h = sha256(raw).hexdigest()
+        digests.append(f"{len(raw)}:{h}")
+    if not digests:
+        return ""
+    digests.sort()
+    return sha256("|".join(digests).encode("ascii")).hexdigest()
 
 
 def _extract_tokens_and_shingles(norm_text: str) -> tuple[list[str], list[str], int]:
@@ -516,6 +552,7 @@ def index_document(
 
                 has_native = word_count > 0
                 is_scan = (not has_native) and has_img and not is_blank
+                img_stream_sha = _image_stream_sha256(page_obj) if is_scan else ""
                 if is_scan:
                     limitations.append("image_only_no_native_text")
                 if has_inv:
@@ -563,6 +600,7 @@ def index_document(
                     hasInvisibleText=has_inv,
                     confidenceLimitations=limitations,
                     contentSignature=content_sig,
+                    imageStreamSha256=img_stream_sha,
                 ))
         finally:
             if doc is not None:

@@ -12,11 +12,18 @@ _MAX_POSTINGS_PER_KEY = 32
 _MAX_CANDIDATES_PER_PAGE = 16
 
 
-def _hamming64(a_hex: str, b_hex: str) -> int:
+def _hamming_hex(a_hex: str, b_hex: str) -> int:
     try:
         return (int(a_hex, 16) ^ int(b_hex, 16)).bit_count()
     except (TypeError, ValueError):
-        return 64
+        return max(len(a_hex), len(b_hex), 16) * 4
+
+
+def _vhash_bands(sig: str) -> list[str]:
+    if not sig:
+        return []
+    step = max(1, len(sig) // 4)
+    return [f"{i}:{sig[i*step:(i+1)*step]}" for i in range(4)]
 
 
 def _simhash_buckets(sig: str) -> list[str]:
@@ -25,37 +32,42 @@ def _simhash_buckets(sig: str) -> list[str]:
     return [f"{i}:{sig[i*4:(i+1)*4]}" for i in range(4)]
 
 
-def _content_identity_key(d: PageDescriptor) -> tuple[str, str, bool]:
-    # Ignore rotation for matching rotated scans; use sorted visual hash min if scan-like.
+def _content_identity_key(d: PageDescriptor) -> tuple[Any, ...]:
+    # Ignore rotation for matching rotated scans; prefer exact image stream hash
+    # when available, else fall back to visual hash + spatial ink zones.
     if d.isBlank:
         return ("blank", "blank", True)
-    if d.isScanLike and d.visualHashesByQuarter:
-        best_v = min(d.visualHashesByQuarter.values())
-        return ("scan", best_v, False)
+    if d.isScanLike:
+        if d.imageStreamSha256:
+            return ("scan_img", d.imageStreamSha256, False)
+        if d.visualHashesByQuarter:
+            best_v = min(d.visualHashesByQuarter.values())
+            return ("scan", best_v, tuple(d.spatialZones), False)
     return ("native", d.textSha256, False)
 
 
-def _best_rotation_distance(b: PageDescriptor, a: PageDescriptor) -> tuple[int, int]:
-    """Return (min_hamming_dist, rotation_delta_deg) across all 4 quarter turns."""
+def _best_rotation_distance(b: PageDescriptor, a: PageDescriptor) -> tuple[int, int, int]:
+    """Return (min_hamming_dist, rotation_delta_deg, max_bits) across all 4 quarter turns."""
     if not b.visualHashesByQuarter or not a.visualHashesByQuarter:
-        return 64, 0
-    best_dist = 64
-    best_rot = 0
+        return 64, 0, 64
     b_zero = b.visualHashesByQuarter.get("0", "")
+    max_bits = max(1, len(b_zero) * 4)
+    best_dist = max_bits
+    best_rot = 0
     for q_str, a_hash in a.visualHashesByQuarter.items():
         if not b_zero or not a_hash:
             continue
-        dist = _hamming64(b_zero, a_hash)
+        dist = _hamming_hex(b_zero, a_hash)
         if dist < best_dist:
             best_dist = dist
             best_rot = (int(q_str) + a.rotate - b.rotate) % 360
-    return best_dist, best_rot
+    return best_dist, best_rot, max_bits
 
 
 def _score_pair(b: PageDescriptor, a: PageDescriptor) -> tuple[float, list[str], int]:
     """Compute similarity score in [0, 1] with human-readable reasons & rotation delta."""
     reasons: list[str] = []
-    v_dist, rot_delta = _best_rotation_distance(b, a)
+    v_dist, rot_delta, max_bits = _best_rotation_distance(b, a)
 
     if b.isBlank and a.isBlank:
         return 1.0, ["both_blank"], 0
@@ -72,12 +84,17 @@ def _score_pair(b: PageDescriptor, a: PageDescriptor) -> tuple[float, list[str],
         return score, reasons, (a.rotate - b.rotate) % 360
 
     if b.isScanLike and a.isScanLike:
-        vis_sim = max(0.0, 1.0 - (v_dist / 64.0))
-        if v_dist <= 6:
+        if b.imageStreamSha256 and b.imageStreamSha256 == a.imageStreamSha256:
+            reasons.append("exact_scan_image_stream_match")
+            if b.rotate != a.rotate:
+                reasons.append(f"rotation_changed_{b.rotate}_to_{a.rotate}")
+            return 1.0, reasons, (a.rotate - b.rotate) % 360
+        vis_sim = max(0.0, 1.0 - (v_dist / max_bits))
+        if v_dist <= max_bits * 0.10:
             reasons.append("visual_dhash_strong_match")
             if v_dist > 0 or b.rotate != a.rotate:
                 reasons.append(f"rotation_delta_{rot_delta}")
-        elif v_dist <= 12:
+        elif v_dist <= max_bits * 0.20:
             reasons.append("visual_dhash_partial_match")
         return round(vis_sim, 4), reasons, rot_delta
 
@@ -100,21 +117,21 @@ def _score_pair(b: PageDescriptor, a: PageDescriptor) -> tuple[float, list[str],
     if head_bonus:
         reasons.append("heading_anchor_match")
 
-    vis_sim = max(0.0, 1.0 - (v_dist / 64.0)) if (b.visualHashesByQuarter and a.visualHashesByQuarter) else 0.0
+    vis_sim = max(0.0, 1.0 - (v_dist / max_bits)) if (b.visualHashesByQuarter and a.visualHashesByQuarter) else 0.0
     if tok_jacc >= 0.7:
         reasons.append("high_token_overlap")
     elif tok_jacc >= 0.35:
         reasons.append("moderate_token_overlap")
     if sh_jacc >= 0.4:
         reasons.append("shingle_overlap")
-    if v_dist <= 8 and vis_sim > 0.85:
+    if v_dist <= max_bits * 0.125 and vis_sim > 0.85:
         reasons.append("visual_similarity")
 
     if b.hasNativeText and a.hasNativeText:
         score = min(1.0, 0.50 * tok_jacc + 0.30 * sh_jacc + head_bonus + 0.10 * vis_sim)
     else:
-        # Mixed native vs scan fallback
-        score = min(1.0, 0.75 * vis_sim + 0.25 * tok_jacc)
+        # Mixed native vs scan fallback (discounted so blank white pages do not outscore real native matches)
+        score = min(1.0, 0.55 * vis_sim + 0.25 * tok_jacc)
         reasons.append("mixed_mode_comparison")
     return round(score, 4), reasons, rot_delta
 
@@ -261,8 +278,8 @@ def align_documents(
     # 2. Identify duplicate/repeated signatures among remaining unpinned pages -> keep ambiguous!
     rem_b = [d for d in before_pages if d.pageIndex not in matched_b]
     rem_a = [d for d in after_pages if d.pageIndex not in matched_a]
-    b_by_sig: dict[tuple[str, str, bool], list[PageDescriptor]] = defaultdict(list)
-    a_by_sig: dict[tuple[str, str, bool], list[PageDescriptor]] = defaultdict(list)
+    b_by_sig: dict[tuple[Any, ...], list[PageDescriptor]] = defaultdict(list)
+    a_by_sig: dict[tuple[Any, ...], list[PageDescriptor]] = defaultdict(list)
     for d in rem_b:
         b_by_sig[_content_identity_key(d)].append(d)
     for d in rem_a:
@@ -282,6 +299,7 @@ def align_documents(
 
     # 3. Build sparse indices over non-ambiguous remaining after-pages
     text_sha_idx: dict[str, list[int]] = defaultdict(list)
+    img_sha_idx: dict[str, list[int]] = defaultdict(list)
     token_idx: dict[str, list[int]] = defaultdict(list)
     shingle_idx: dict[str, list[int]] = defaultdict(list)
     simhash_idx: dict[str, list[int]] = defaultdict(list)
@@ -294,6 +312,8 @@ def align_documents(
             text_sha_idx[ad.textSha256].append(ad.pageIndex)
             for tok in set(ad.topTokens[:24]):
                 token_df[tok] += 1
+        if ad.imageStreamSha256:
+            img_sha_idx[ad.imageStreamSha256].append(ad.pageIndex)
         for sh in ad.shingles[:16]:
             if len(shingle_idx[sh]) < _MAX_POSTINGS_PER_KEY:
                 shingle_idx[sh].append(ad.pageIndex)
@@ -303,6 +323,9 @@ def align_documents(
         for vh in set(ad.visualHashesByQuarter.values()):
             if len(vhash_idx[vh]) < _MAX_POSTINGS_PER_KEY:
                 vhash_idx[vh].append(ad.pageIndex)
+            for bk in _vhash_bands(vh):
+                if len(vhash_idx[bk]) < _MAX_POSTINGS_PER_KEY:
+                    vhash_idx[bk].append(ad.pageIndex)
 
     for ad in rem_a:
         if ad.pageIndex in ambiguous_a or not ad.hasNativeText:
@@ -322,9 +345,13 @@ def align_documents(
         cands: set[int] = set()
         if bd.hasNativeText and bd.textSha256 in text_sha_idx:
             cands.update(text_sha_idx[bd.textSha256][:_MAX_CANDIDATES_PER_PAGE])
+        if bd.imageStreamSha256 and bd.imageStreamSha256 in img_sha_idx:
+            cands.update(img_sha_idx[bd.imageStreamSha256][:_MAX_CANDIDATES_PER_PAGE])
         if bd.isScanLike and bd.visualHashesByQuarter:
             for vh in set(bd.visualHashesByQuarter.values()):
                 cands.update(vhash_idx.get(vh, [])[:_MAX_CANDIDATES_PER_PAGE])
+                for bk in _vhash_bands(vh):
+                    cands.update(vhash_idx.get(bk, [])[:_MAX_CANDIDATES_PER_PAGE])
         if len(cands) < _MAX_CANDIDATES_PER_PAGE:
             # Inverted token & shingle lookups
             hits: Counter[int] = Counter()
@@ -377,7 +404,7 @@ def align_documents(
         if bi in matched_b or ai in matched_a:
             continue
         bd, ad = before_pages[bi], after_pages[ai]
-        competing = [c for c in candidates_by_b[bi] if c["afterPage"] != ai][:3]
+        competing = [c for c in candidates_by_b[bi] if c["afterPage"] != ai and c["afterPage"] not in matched_a][:3]
         ambiguous_margin = bool(competing and competing[0]["score"] >= score - 0.04 and score < 0.99)
         if ambiguous_margin:
             ambiguous_b.add(bi)
@@ -424,7 +451,7 @@ def align_documents(
         if bi in matched_b or ai in matched_a or bi in ambiguous_b or ai in ambiguous_a:
             continue
         bd, ad = before_pages[bi], after_pages[ai]
-        competing = [c for c in candidates_by_b[bi] if c["afterPage"] != ai][:3]
+        competing = [c for c in candidates_by_b[bi] if c["afterPage"] != ai and c["afterPage"] not in matched_a][:3]
         if competing and competing[0]["score"] >= score - 0.04:
             ambiguous_b.add(bi)
             continue

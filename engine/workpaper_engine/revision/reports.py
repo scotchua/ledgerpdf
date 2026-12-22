@@ -85,9 +85,10 @@ def _atomic_write_new(dest: Path, data: bytes) -> str:
     dest = dest.expanduser().resolve()
     if os.path.lexists(dest):
         raise RevisionInputError("OUTPUT_EXISTS", f"Destination already exists: {dest.name}")
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".lpdf-rev-report-", dir=dest.parent)
+    tmp_name: str | None = None
     try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".lpdf-rev-report-", dir=dest.parent)
         with os.fdopen(fd, "wb") as stream:
             stream.write(data)
             stream.flush()
@@ -98,7 +99,8 @@ def _atomic_write_new(dest: Path, data: bytes) -> str:
     except OSError as exc:
         raise RevisionInputError("WRITE_FAILED", f"Could not write report: {type(exc).__name__}") from None
     finally:
-        Path(tmp_name).unlink(missing_ok=True)
+        if tmp_name:
+            Path(tmp_name).unlink(missing_ok=True)
     return str(dest)
 
 
