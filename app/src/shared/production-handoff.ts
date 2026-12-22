@@ -1,10 +1,11 @@
 /**
- * Shared single-source-of-truth location, locking, expiry, and canonical digest helper
- * for agent-to-desktop production handoffs (S7).
+ * Shared single-source-of-truth location, owner-token locking, expiry, strict corrupt-queue
+ * handling, dead-PID reconciliation, and canonical digest helper for agent-to-desktop
+ * production handoffs (S7, R2, R4, R5, R7).
  * Node-only: imported by Electron main process and stdio MCP server.
  */
 
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import {
   chmodSync,
   closeSync,
@@ -32,6 +33,16 @@ function syncSleep(ms: number): void {
   } catch {
     const end = Date.now() + ms
     while (Date.now() < end) { /* fallback */ }
+  }
+}
+
+export function isPidAlive(pid: number | undefined): boolean {
+  if (!pid || !Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM'
   }
 }
 
@@ -64,6 +75,9 @@ export function canonicalProposalDigest(snapshot: {
   destination: string
   willChange: string[]
   potentialLosses: string[]
+  warnings?: string[]
+  stepErrors?: string[]
+  requiredConfirmations?: string[]
   proposedAt: string
   reason: string
 }): string {
@@ -77,10 +91,45 @@ export function canonicalProposalDigest(snapshot: {
     destination: snapshot.destination,
     willChange: snapshot.willChange,
     potentialLosses: snapshot.potentialLosses,
+    warnings: snapshot.warnings ?? [],
+    stepErrors: snapshot.stepErrors ?? [],
+    requiredConfirmations: snapshot.requiredConfirmations ?? [],
     proposedAt: snapshot.proposedAt,
     reason: snapshot.reason
   })
   return createHash('sha256').update(JSON.stringify(normalized)).digest('hex')
+}
+
+interface LockPayload {
+  token: string
+  pid: number
+  startedAt: number
+}
+
+function readLockPayload(lockPath: string): LockPayload | null {
+  try {
+    const raw = readFileSync(lockPath, 'utf-8').trim()
+    if (!raw) return null
+    if (raw.startsWith('{')) {
+      const parsed = JSON.parse(raw) as Partial<LockPayload>
+      if (typeof parsed.token === 'string' && typeof parsed.pid === 'number') {
+        return { token: parsed.token, pid: parsed.pid, startedAt: Number(parsed.startedAt ?? 0) }
+      }
+      return null
+    }
+    const [pidStr] = raw.split(':')
+    const pid = Number(pidStr)
+    return Number.isInteger(pid) && pid > 0 ? { token: raw, pid, startedAt: 0 } : null
+  } catch {
+    return null
+  }
+}
+
+function unlinkIfTokenMatches(lockPath: string, expectedToken: string): void {
+  const cur = readLockPayload(lockPath)
+  if (cur && cur.token === expectedToken) {
+    try { unlinkSync(lockPath) } catch { /* already gone */ }
+  }
 }
 
 export function withHandoffLock<T>(fn: () => T): T {
@@ -89,19 +138,29 @@ export function withHandoffLock<T>(fn: () => T): T {
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   const lockPath = `${file}.lock`
   const deadline = Date.now() + LOCK_WAIT_MS
+  const myToken = randomUUID()
+  const myPayload: LockPayload = { token: myToken, pid: process.pid, startedAt: Date.now() }
   let fd: number | null = null
 
   while (fd === null) {
     try {
       fd = openSync(lockPath, 'wx', 0o600)
-      writeFileSync(fd, `${process.pid}:${Date.now()}\n`, 'utf-8')
+      writeFileSync(fd, JSON.stringify(myPayload) + '\n', 'utf-8')
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code
       if (code !== 'EEXIST') throw err
-      // Recover stale lock left behind by a crashed process
+      // R4: Recover stale lock ONLY if owner PID is gone OR lock age exceeds LOCK_STALE_MS,
+      // and verify the token still matches before unlinking so we never remove another holder's lock!
       try {
         const st = statSync(lockPath)
-        if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
+        const existing = readLockPayload(lockPath)
+        const ownerDead = existing !== null && !isPidAlive(existing.pid)
+        const tooOld = Date.now() - st.mtimeMs > LOCK_STALE_MS
+        if (existing && (ownerDead || tooOld)) {
+          unlinkIfTokenMatches(lockPath, existing.token)
+          continue
+        }
+        if (!existing && tooOld) {
           unlinkSync(lockPath)
           continue
         }
@@ -119,19 +178,39 @@ export function withHandoffLock<T>(fn: () => T): T {
     return fn()
   } finally {
     try { closeSync(fd) } catch { /* ignore */ }
-    try { unlinkSync(lockPath) } catch { /* ignore */ }
+    // R4: Verify we still own the lock token before deleting it!
+    unlinkIfTokenMatches(lockPath, myToken)
+  }
+}
+
+export type StrictHandoffReadResult =
+  | { ok: true; items: ProductionHandoffItem[] }
+  | { ok: false; error: string }
+
+/**
+ * R7: Read the handoff queue strictly. NEVER treat corrupt/unreadable JSON as empty
+ * and NEVER overwrite it — preserve the damaged file on disk and report the error.
+ */
+export function readProductionHandoffsStrict(): StrictHandoffReadResult {
+  const file = productionHandoffFile()
+  try {
+    if (!existsSync(file)) return { ok: true, items: [] }
+    const raw = readFileSync(file, 'utf-8')
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) {
+      return { ok: false, error: 'HANDOFF_QUEUE_CORRUPT: Queue file does not contain a JSON array. File was kept unchanged.' }
+    }
+    return { ok: true, items: parsed as ProductionHandoffItem[] }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    return { ok: false, error: `HANDOFF_QUEUE_CORRUPT: Queue file could not be read (${msg}). File was kept unchanged.` }
   }
 }
 
 export function readProductionHandoffs(): ProductionHandoffItem[] {
-  const file = productionHandoffFile()
-  try {
-    if (!existsSync(file)) return []
-    const parsed = JSON.parse(readFileSync(file, 'utf-8'))
-    return Array.isArray(parsed) ? (parsed as ProductionHandoffItem[]) : []
-  } catch {
-    return []
-  }
+  const res = readProductionHandoffsStrict()
+  if (!res.ok) throw new Error(res.error)
+  return res.items
 }
 
 export function writeProductionHandoffs(items: ProductionHandoffItem[]): void {
@@ -145,18 +224,44 @@ export function writeProductionHandoffs(items: ProductionHandoffItem[]): void {
 }
 
 /**
- * Lock, reread the freshest queue from disk, run mutator, atomically persist, unlock.
- * Ensures two windows/processes never lose concurrent proposals or double-claim one (S7).
+ * Lock, reread the freshest queue from disk (throwing without overwriting if corrupt — R7),
+ * run mutator, atomically persist, unlock (verifying owner token — R4).
  */
 export function mutateProductionHandoffs<T>(
   mutator: (items: ProductionHandoffItem[]) => { items: ProductionHandoffItem[]; result: T; persist?: boolean }
 ): T {
   return withHandoffLock(() => {
-    const current = readProductionHandoffs()
-    const outcome = mutator(current)
+    const strict = readProductionHandoffsStrict()
+    if (!strict.ok) throw new Error(strict.error)
+    const outcome = mutator(strict.items)
     if (outcome.persist !== false) {
       writeProductionHandoffs(outcome.items)
     }
     return outcome.result
+  })
+}
+
+/**
+ * R5: Reconcile any claimed (`status: 'running'`) proposal whose owning process is gone.
+ * Marks it `'interrupted'` ("interrupted, check output") so it can be dismissed and NEVER rerun.
+ */
+export function reconcileInterruptedHandoffs(): StrictHandoffReadResult {
+  const initial = readProductionHandoffsStrict()
+  if (!initial.ok) return initial
+  const hasStaleRunning = initial.items.some(
+    (it) => it.status === 'running' && !isPidAlive(it.claimedByPid)
+  )
+  if (!hasStaleRunning) return initial
+  return mutateProductionHandoffs<StrictHandoffReadResult>((items) => {
+    let changed = false
+    for (const it of items) {
+      if (it.status === 'running' && !isPidAlive(it.claimedByPid)) {
+        it.status = 'interrupted'
+        it.resolvedAt = new Date().toISOString()
+        it.resolutionNote = 'interrupted, check output'
+        changed = true
+      }
+    }
+    return { items, result: { ok: true, items }, persist: changed }
   })
 }

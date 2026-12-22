@@ -1,11 +1,14 @@
-"""Real dry-run engine preview with temp-file execution and exact structural loss inventory (S1/S2/S3/S4/S6/S10/S11)."""
+"""Real dry-run engine preview with temp-file execution, per-source provenance, and exact loss inventory (Stage 1 Round 3)."""
 
 from __future__ import annotations
 
-from hashlib import sha256
+from collections import Counter
+import json
 import os
 from pathlib import Path
+import shutil
 import tempfile
+import time
 from typing import Any
 
 import pikepdf
@@ -23,14 +26,22 @@ from .common import (
     require_absolute_path,
     safe_output_dir,
     safe_output_file,
-    temporary_output_root,
     validate_safe_filename,
 )
 from .marks_bates import plan_bates_batch_outputs
-from .workflows import PREDEFINED_WORKFLOWS, _file_fingerprint, validate_and_load_checkpoint
+from .workflows import (
+    PREDEFINED_WORKFLOWS,
+    _file_fingerprint,
+    default_checkpoint_path,
+    inspect_job_checkpoint,
+    validate_and_load_checkpoint,
+)
 
 _SESSION_ATTACHMENT = "workpaper.session.json"
 _INFO_KEYS = ("/Title", "/Author", "/Subject", "/Keywords", "/Creator", "/Producer")
+_PREVIEW_OWNER_MARKER = ".ledgerpdf-preview-owner.json"
+_PREVIEW_DIR_PREFIX = "ledgerpdf-preview-"
+_STALE_PREVIEW_SECONDS = 3600.0
 _DIR_OUTPUT_OPS = frozenset({
     "production_bates_batch",
     "production_attachments_extract",
@@ -39,6 +50,56 @@ _DIR_OUTPUT_OPS = frozenset({
 _READ_ONLY_ON_SIGNED_OPS = frozenset({
     "production_attachments_extract",
 })
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def cleanup_stale_preview_dirs(*, max_age_seconds: float = _STALE_PREVIEW_SECONDS) -> int:
+    """E8: Remove ONLY orphaned LedgerPDF-created preview temp dirs whose owner PID is gone."""
+    root = Path(tempfile.gettempdir())
+    removed = 0
+    now = time.time()
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return 0
+    for entry in entries:
+        if not entry.name.startswith(_PREVIEW_DIR_PREFIX) or entry.is_symlink() or not entry.is_dir():
+            continue
+        marker = entry / _PREVIEW_OWNER_MARKER
+        if not marker.is_file() or marker.is_symlink():
+            continue
+        try:
+            meta = json.loads(marker.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(meta, dict):
+            continue
+        pid = int(meta.get("pid", 0) or 0)
+        created_at = float(meta.get("createdAt", now) or now)
+        if pid == os.getpid():
+            continue
+        if _is_pid_alive(pid) and (now - created_at) < max_age_seconds:
+            continue
+        if not _is_pid_alive(pid):
+            try:
+                shutil.rmtree(entry, ignore_errors=False)
+                removed += 1
+            except OSError:
+                continue
+    return removed
 
 
 def _count_outline_items(pdf: pikepdf.Pdf) -> int:
@@ -57,13 +118,15 @@ def _count_outline_items(pdf: pikepdf.Pdf) -> int:
         return 0
 
 
-def _count_struct_elements(pdf: pikepdf.Pdf) -> int:
+def _collect_struct_info(pdf: pikepdf.Pdf) -> tuple[int, list[str]]:
+    """E5: Count structure elements AND collect all non-empty /Alt strings."""
     root = pdf.Root.get("/StructTreeRoot")
     if not isinstance(root, Dictionary):
-        return 0
+        return 0, []
     seen: set[tuple[int, int] | int] = set()
     stack: list[Any] = [root.get("/K")]
     count = 0
+    alts: list[str] = []
     while stack and count < 50_000:
         cur = stack.pop()
         if cur is None:
@@ -78,12 +141,20 @@ def _count_struct_elements(pdf: pikepdf.Pdf) -> int:
             seen.add(key)
             if "/S" in cur:
                 count += 1
+            alt_val = cur.get("/Alt")
+            if alt_val is not None:
+                alt_str = str(alt_val).strip()
+                if alt_str:
+                    alts.append(alt_str)
             if "/K" in cur:
                 stack.append(cur.get("/K"))
-    return count
+    return count, sorted(alts)
 
 
-def _collect_form_values(pdf: pikepdf.Pdf) -> tuple[dict[str, str], int]:
+def _collect_form_info(pdf: pikepdf.Pdf) -> tuple[bool, dict[str, str], dict[str, str], int]:
+    """E2: Recursively inspect /AcroForm /Fields with dotted names, plus page widget count."""
+    has_acro = isinstance(pdf.Root.get("/AcroForm"), Dictionary)
+    all_fields: dict[str, str] = {}
     values: dict[str, str] = {}
     widgets = 0
     visited: set[tuple[int, int] | int] = set()
@@ -99,14 +170,24 @@ def _collect_form_values(pdf: pikepdf.Pdf) -> tuple[dict[str, str], int]:
         full_name = f"{prefix}.{t}" if (prefix and t) else (t or prefix)
         kids = node.get("/Kids")
         if isinstance(kids, Array) and len(kids) > 0:
-            for k in kids:
-                _walk_field(k, full_name, depth + 1)
-            return
+            # Handle merged field/widget nodes that still have Kids without sub-names
+            has_named_kid = any(isinstance(k, Dictionary) and "/T" in k for k in kids)
+            if has_named_kid:
+                for k in kids:
+                    _walk_field(k, full_name, depth + 1)
+                return
         v = node.get("/V")
-        if v is not None:
-            sv = str(v).strip()
-            if sv:
-                values[full_name or f"field_{len(values) + 1}"] = sv
+        sv = str(v).strip() if v is not None else ""
+        fname = full_name or f"field_{len(all_fields) + 1}"
+        # Avoid overwriting distinct fields sharing the same name
+        if fname in all_fields:
+            idx = 2
+            while f"{fname}#{idx}" in all_fields:
+                idx += 1
+            fname = f"{fname}#{idx}"
+        all_fields[fname] = sv
+        if sv:
+            values[fname] = sv
 
     acro = pdf.Root.get("/AcroForm")
     if isinstance(acro, Dictionary) and isinstance(acro.get("/Fields"), Array):
@@ -119,24 +200,32 @@ def _collect_form_values(pdf: pikepdf.Pdf) -> tuple[dict[str, str], int]:
             for a in annots:
                 if isinstance(a, Dictionary) and a.get("/Subtype") == Name("/Widget"):
                     widgets += 1
-                    t = str(a.get("/T", "")) if "/T" in a else ""
-                    v = a.get("/V")
-                    if v is not None and str(v).strip() and t and t not in values:
-                        values[t] = str(v).strip()
-    return values, widgets
+                    if not has_acro:
+                        t = str(a.get("/T", "")) if "/T" in a else ""
+                        v = a.get("/V")
+                        if v is not None and str(v).strip() and t and t not in values:
+                            values[t] = str(v).strip()
+    return has_acro, all_fields, values, widgets
 
 
 def inventory_pdf_bytes(data: bytes) -> dict[str, Any]:
-    """Compute a complete structural inventory of PDF bytes for real before/after loss diffs (S6)."""
+    """Compute a complete structural inventory of PDF bytes for real before/after loss diffs."""
     texts = extract_all_text(data)
-    text_chars = sum(len("".join(t.split())) for t in texts)
+    page_text_chars = [len("".join(t.split())) for t in texts]
+    text_chars = sum(page_text_chars)
     text_pages = sum(1 for t in texts if t.strip())
     annots_by_type: dict[str, int] = {}
+    page_annots: list[dict[str, int]] = []
+    page_links: list[int] = []
+    page_widgets: list[int] = []
     links_count = 0
 
     with open_pdf_bytes(data) as pdf:
         page_count = len(pdf.pages)
         for pg in pdf.pages:
+            p_ann: dict[str, int] = {}
+            p_links = 0
+            p_widgets = 0
             annots = pg.obj.get("/Annots")
             if isinstance(annots, Array):
                 for a in annots:
@@ -144,14 +233,21 @@ def inventory_pdf_bytes(data: bytes) -> dict[str, Any]:
                         continue
                     sub = str(a.get("/Subtype", "/Unknown")).lstrip("/") or "Unknown"
                     annots_by_type[sub] = annots_by_type.get(sub, 0) + 1
+                    p_ann[sub] = p_ann.get(sub, 0) + 1
                     if sub == "Link":
                         links_count += 1
-        form_values, widget_count = _collect_form_values(pdf)
+                        p_links += 1
+                    elif sub == "Widget":
+                        p_widgets += 1
+            page_annots.append(dict(sorted(p_ann.items())))
+            page_links.append(p_links)
+            page_widgets.append(p_widgets)
+        has_acro, acro_fields, form_values, widget_count = _collect_form_info(pdf)
         bookmarks_count = _count_outline_items(pdf)
         attachments = sorted(str(n) for n in pdf.attachments.keys() if str(n) != _SESSION_ATTACHMENT)
         has_page_labels = "/PageLabels" in pdf.Root
         has_tags = "/StructTreeRoot" in pdf.Root
-        tag_count = _count_struct_elements(pdf) if has_tags else 0
+        tag_count, alt_texts = _collect_struct_info(pdf) if has_tags else (0, [])
         doc_props: dict[str, str] = {}
         info = pdf.trailer.get("/Info")
         if isinstance(info, Dictionary):
@@ -167,7 +263,14 @@ def inventory_pdf_bytes(data: bytes) -> dict[str, Any]:
         "pageCount": page_count,
         "searchableTextChars": text_chars,
         "searchableTextPages": text_pages,
+        "pageTextChars": page_text_chars,
         "annotationsByType": dict(sorted(annots_by_type.items())),
+        "pageAnnotsByType": page_annots,
+        "pageLinksCount": page_links,
+        "pageWidgetCount": page_widgets,
+        "hasAcroForm": has_acro,
+        "acroFormFields": dict(sorted(acro_fields.items())),
+        "acroFormFieldCount": len(acro_fields),
         "formValues": dict(sorted(form_values.items())),
         "formWidgetCount": widget_count,
         "linksCount": links_count,
@@ -176,20 +279,52 @@ def inventory_pdf_bytes(data: bytes) -> dict[str, Any]:
         "hasPageLabels": has_page_labels,
         "hasTags": has_tags,
         "tagElementCount": tag_count,
+        "altTexts": alt_texts,
         "documentProperties": dict(sorted(doc_props.items())),
         "hasXmpMetadata": has_xmp,
         "hasSession": has_session,
     }
 
 
+def _slice_inventory(inv: dict[str, Any], page_indices: list[int]) -> dict[str, Any]:
+    """E3/E4: Slice a multi-page inventory down to one source document's exact output pages."""
+    valid = [i for i in page_indices if 0 <= i < inv["pageCount"]]
+    p_texts = inv.get("pageTextChars") or []
+    p_annots = inv.get("pageAnnotsByType") or []
+    p_links = inv.get("pageLinksCount") or []
+    p_widgets = inv.get("pageWidgetCount") or []
+
+    annots: dict[str, int] = {}
+    for i in valid:
+        if i < len(p_annots):
+            for k, v in p_annots[i].items():
+                annots[k] = annots.get(k, 0) + int(v)
+    return {
+        **inv,
+        "pageCount": len(valid),
+        "searchableTextChars": sum(p_texts[i] for i in valid if i < len(p_texts)),
+        "searchableTextPages": sum(1 for i in valid if i < len(p_texts) and p_texts[i] > 0),
+        "annotationsByType": dict(sorted(annots.items())),
+        "linksCount": sum(p_links[i] for i in valid if i < len(p_links)),
+        "formWidgetCount": sum(p_widgets[i] for i in valid if i < len(p_widgets)),
+    }
+
+
 def aggregate_inventories(inventories: list[dict[str, Any]]) -> dict[str, Any]:
-    """Sum/merge multiple PDF inventories (used for multi-doc assemble, Bates batch, workflows)."""
+    """Sum/merge multiple PDF inventories for display summaries."""
     if not inventories:
         return {
             "pageCount": 0,
             "searchableTextChars": 0,
             "searchableTextPages": 0,
+            "pageTextChars": [],
             "annotationsByType": {},
+            "pageAnnotsByType": [],
+            "pageLinksCount": [],
+            "pageWidgetCount": [],
+            "hasAcroForm": False,
+            "acroFormFields": {},
+            "acroFormFieldCount": 0,
             "formValues": {},
             "formWidgetCount": 0,
             "linksCount": 0,
@@ -198,6 +333,7 @@ def aggregate_inventories(inventories: list[dict[str, Any]]) -> dict[str, Any]:
             "hasPageLabels": False,
             "hasTags": False,
             "tagElementCount": 0,
+            "altTexts": [],
             "documentProperties": {},
             "hasXmpMetadata": False,
             "hasSession": False,
@@ -205,16 +341,22 @@ def aggregate_inventories(inventories: list[dict[str, Any]]) -> dict[str, Any]:
     if len(inventories) == 1:
         return inventories[0]
     annots: dict[str, int] = {}
+    acro_fields: dict[str, str] = {}
     forms: dict[str, str] = {}
     atts: set[str] = set()
     props: dict[str, str] = {}
+    alts: list[str] = []
     for idx, inv in enumerate(inventories):
         for k, v in inv["annotationsByType"].items():
             annots[k] = annots.get(k, 0) + int(v)
+        for k, v in (inv.get("acroFormFields") or {}).items():
+            fkey = k if k not in acro_fields else f"{k}#{idx + 1}"
+            acro_fields[fkey] = v
         for k, v in inv["formValues"].items():
             fkey = k if k not in forms else f"{k}#{idx + 1}"
             forms[fkey] = v
         atts.update(inv["attachments"])
+        alts.extend(inv.get("altTexts") or [])
         for k, v in inv["documentProperties"].items():
             if k not in props:
                 props[k] = v
@@ -222,7 +364,14 @@ def aggregate_inventories(inventories: list[dict[str, Any]]) -> dict[str, Any]:
         "pageCount": sum(i["pageCount"] for i in inventories),
         "searchableTextChars": sum(i["searchableTextChars"] for i in inventories),
         "searchableTextPages": sum(i["searchableTextPages"] for i in inventories),
+        "pageTextChars": [c for i in inventories for c in (i.get("pageTextChars") or [])],
         "annotationsByType": dict(sorted(annots.items())),
+        "pageAnnotsByType": [a for i in inventories for a in (i.get("pageAnnotsByType") or [])],
+        "pageLinksCount": [l for i in inventories for l in (i.get("pageLinksCount") or [])],
+        "pageWidgetCount": [w for i in inventories for w in (i.get("pageWidgetCount") or [])],
+        "hasAcroForm": any(i.get("hasAcroForm", False) for i in inventories),
+        "acroFormFields": dict(sorted(acro_fields.items())),
+        "acroFormFieldCount": sum(i.get("acroFormFieldCount", 0) for i in inventories),
         "formValues": dict(sorted(forms.items())),
         "formWidgetCount": sum(i["formWidgetCount"] for i in inventories),
         "linksCount": sum(i["linksCount"] for i in inventories),
@@ -231,14 +380,22 @@ def aggregate_inventories(inventories: list[dict[str, Any]]) -> dict[str, Any]:
         "hasPageLabels": any(i["hasPageLabels"] for i in inventories),
         "hasTags": any(i["hasTags"] for i in inventories),
         "tagElementCount": sum(i["tagElementCount"] for i in inventories),
+        "altTexts": sorted(alts),
         "documentProperties": dict(sorted(props.items())),
         "hasXmpMetadata": any(i["hasXmpMetadata"] for i in inventories),
         "hasSession": any(i["hasSession"] for i in inventories),
     }
 
 
-def diff_inventories(before: dict[str, Any], after: dict[str, Any]) -> list[str]:
-    """Produce exact human-readable loss statements derived ONLY from real before/after inventory diffs (S6)."""
+def diff_inventories(
+    before: dict[str, Any],
+    after: dict[str, Any],
+    *,
+    exclude_generated_links: int = 0,
+    exclude_generated_bookmarks: int = 0,
+    check_doc_level: bool = True,
+) -> list[str]:
+    """Produce exact human-readable loss statements derived ONLY from real before/after inventory diffs."""
     losses: list[str] = []
 
     if before["searchableTextChars"] > 0 and after["searchableTextChars"] < before["searchableTextChars"]:
@@ -257,38 +414,93 @@ def diff_inventories(before: dict[str, Any], after: dict[str, Any]) -> list[str]
     if lost_annots:
         losses.append(f"annotations_lost: {', '.join(lost_annots)}")
 
-    lost_values = [k for k, bv in sorted(before["formValues"].items()) if bv and not after["formValues"].get(k)]
-    if lost_values:
-        losses.append(f"form_values_lost: {', '.join(lost_values[:12])}" + (f" (+{len(lost_values) - 12} more)" if len(lost_values) > 12 else ""))
+    # E2: Detect lost /AcroForm fillability, renamed fields keeping values, and genuinely lost values
+    if check_doc_level and before.get("hasAcroForm") and before.get("acroFormFieldCount", 0) > 0 and not after.get("hasAcroForm"):
+        losses.append(f"form_not_fillable: /AcroForm dropped ({before['acroFormFieldCount']} field(s) no longer fillable)")
+
+    b_vals = before.get("formValues") or {}
+    a_vals = after.get("formValues") or {}
+    missing_keys = [k for k, bv in sorted(b_vals.items()) if bv and not a_vals.get(k)]
+    added_keys = [k for k, av in sorted(a_vals.items()) if av and k not in b_vals]
+    renamed_pairs: list[str] = []
+    truly_lost: list[str] = []
+    remaining_added = list(added_keys)
+    for old_k in missing_keys:
+        bv = b_vals[old_k]
+        match_new = next((nk for nk in remaining_added if a_vals.get(nk) == bv), None)
+        if match_new is not None:
+            remaining_added.remove(match_new)
+            renamed_pairs.append(f"{old_k} -> {match_new}")
+        else:
+            truly_lost.append(old_k)
+    if renamed_pairs:
+        losses.append(
+            f"form_fields_renamed: {', '.join(renamed_pairs[:12])}"
+            + (f" (+{len(renamed_pairs) - 12} more)" if len(renamed_pairs) > 12 else "")
+        )
+    if truly_lost:
+        losses.append(
+            f"form_values_lost: {', '.join(truly_lost[:12])}"
+            + (f" (+{len(truly_lost) - 12} more)" if len(truly_lost) > 12 else "")
+        )
     if after["formWidgetCount"] < before["formWidgetCount"]:
         losses.append(f"form_widgets_lost: {before['formWidgetCount']} -> {after['formWidgetCount']}")
 
-    if after["linksCount"] < before["linksCount"]:
-        losses.append(f"links_lost: {before['linksCount']} -> {after['linksCount']}")
+    eff_after_links = max(0, after["linksCount"] - max(0, exclude_generated_links))
+    if eff_after_links < before["linksCount"]:
+        losses.append(f"links_lost: {before['linksCount']} -> {eff_after_links}")
 
-    if after["bookmarksCount"] < before["bookmarksCount"]:
-        losses.append(f"bookmarks_lost: {before['bookmarksCount']} -> {after['bookmarksCount']}")
+    if check_doc_level:
+        eff_after_bm = max(0, after["bookmarksCount"] - max(0, exclude_generated_bookmarks))
+        if eff_after_bm < before["bookmarksCount"]:
+            losses.append(f"bookmarks_lost: {before['bookmarksCount']} -> {eff_after_bm}")
 
-    before_atts = set(before["attachments"])
-    after_atts = set(after["attachments"])
-    missing_atts = sorted(before_atts - after_atts)
-    if missing_atts:
-        losses.append(f"attachments_lost: {', '.join(missing_atts[:12])}" + (f" (+{len(missing_atts) - 12} more)" if len(missing_atts) > 12 else ""))
+        before_atts = set(before["attachments"])
+        after_atts = set(after["attachments"])
+        missing_atts = sorted(before_atts - after_atts)
+        if missing_atts:
+            losses.append(
+                f"attachments_lost: {', '.join(missing_atts[:12])}"
+                + (f" (+{len(missing_atts) - 12} more)" if len(missing_atts) > 12 else "")
+            )
 
-    if before["hasPageLabels"] and not after["hasPageLabels"]:
-        losses.append("page_labels_lost: yes -> no")
+        if before["hasPageLabels"] and not after["hasPageLabels"]:
+            losses.append("page_labels_lost: yes -> no")
 
-    if before["hasTags"] and not after["hasTags"]:
-        losses.append(f"tags_lost: {before['tagElementCount']} elements -> 0")
+        # E5: Tag count decreases and lost /Alt text strings
+        b_tags = int(before.get("tagElementCount", 0) or 0)
+        a_tags = int(after.get("tagElementCount", 0) or 0)
+        if (before["hasTags"] and not after["hasTags"]) or a_tags < b_tags:
+            losses.append(f"tags_lost: {b_tags} elements -> {a_tags}")
 
-    lost_props = sorted(k for k in before["documentProperties"] if k not in after["documentProperties"])
-    if before["hasXmpMetadata"] and not after["hasXmpMetadata"]:
-        lost_props.append("XMP")
-    if lost_props:
-        losses.append(f"document_properties_lost: {', '.join(lost_props)}")
+        b_alts = Counter(before.get("altTexts") or [])
+        a_alts = Counter(after.get("altTexts") or [])
+        missing_alts = []
+        for alt_text, bc in sorted(b_alts.items()):
+            ac = a_alts.get(alt_text, 0)
+            if ac < bc:
+                missing_alts.append(f"{alt_text[:40]} ({bc} -> {ac})")
+        if missing_alts:
+            losses.append(f"alt_text_lost: {', '.join(missing_alts[:8])}" + (f" (+{len(missing_alts) - 8} more)" if len(missing_alts) > 8 else ""))
 
-    if before["hasSession"] and not after["hasSession"]:
-        losses.append("embedded_ledgerpdf_session_lost: yes -> no")
+        # E7: Missing AND changed document properties
+        b_props = before.get("documentProperties") or {}
+        a_props = after.get("documentProperties") or {}
+        lost_props = sorted(k for k in b_props if k not in a_props)
+        if before["hasXmpMetadata"] and not after["hasXmpMetadata"]:
+            lost_props.append("XMP")
+        if lost_props:
+            losses.append(f"document_properties_lost: {', '.join(lost_props)}")
+        changed_props = sorted(
+            f"{k} ({b_props[k]!r} -> {a_props[k]!r})"
+            for k in b_props
+            if k in a_props and a_props[k] != b_props[k]
+        )
+        if changed_props:
+            losses.append(f"document_properties_changed: {', '.join(changed_props)}")
+
+        if before["hasSession"] and not after["hasSession"]:
+            losses.append("embedded_ledgerpdf_session_lost: yes -> no")
 
     if after["pageCount"] != before["pageCount"]:
         losses.append(f"page_count_changed: {before['pageCount']} -> {after['pageCount']}")
@@ -420,6 +632,50 @@ def _inject_hashes(operation: str, command: dict[str, Any], input_hashes: dict[s
     return next_cmd
 
 
+def _diff_assembly_by_provenance(
+    before_invs: list[dict[str, Any]],
+    after_full: dict[str, Any],
+    provenance: dict[str, Any],
+) -> list[str]:
+    """E3/E4: Compare each assembled source document ONLY against its own output pages, excluding generated items."""
+    losses: list[str] = []
+    sources_prov = provenance.get("sources") or []
+    gen_bm = int(provenance.get("generatedBookmarkCount", 0) or 0)
+    gen_links = int(provenance.get("generatedLinkCount", 0) or 0)
+    gen_pages = set(provenance.get("generatedPageIndices") or [])
+
+    for sp in sources_prov:
+        sidx = int(sp["sourceIndex"])
+        if sidx >= len(before_invs):
+            continue
+        b_inv = before_invs[sidx]
+        out_pages = [i for i in (sp.get("outputPageIndices") or []) if i not in gen_pages]
+        a_slice = _slice_inventory(after_full, out_pages)
+        src_losses = diff_inventories(b_inv, a_slice, check_doc_level=False)
+        for sl in src_losses:
+            label = f"[source #{sidx + 1}] {sl}" if len(sources_prov) > 1 else sl
+            if label not in losses:
+                losses.append(label)
+
+    # Doc-level aggregate check excluding generated bookmarks/links/pages
+    b_agg = aggregate_inventories(before_invs)
+    non_gen_pages = [i for i in range(after_full["pageCount"]) if i not in gen_pages]
+    a_non_gen = _slice_inventory(after_full, non_gen_pages)
+    doc_losses = diff_inventories(
+        b_agg,
+        a_non_gen,
+        exclude_generated_links=gen_links,
+        exclude_generated_bookmarks=gen_bm,
+        check_doc_level=True,
+    )
+    for dl in doc_losses:
+        if any(dl.startswith(pfx) for pfx in ("searchable_text_lost", "annotations_lost", "links_lost", "form_widgets_lost", "page_count_changed")):
+            continue
+        if dl not in losses:
+            losses.append(dl)
+    return losses
+
+
 def _simulate_real_losses(
     operation: str,
     bound_cmd: dict[str, Any],
@@ -427,27 +683,38 @@ def _simulate_real_losses(
     before_invs: list[dict[str, Any]],
     *,
     is_signed_input: bool,
-) -> tuple[list[str], dict[str, Any], list[str], dict[str, Any]]:
-    """Run the operation to a private temp dir, diff actual inventories, and delete the temp dir (S6)."""
+) -> tuple[list[str], dict[str, Any], list[str], list[str], list[str], dict[str, Any]]:
+    """Run operation to a private temp dir, diff per-source inventories via exact provenance, and remove temp dir."""
     from .cli_dispatch import _dispatch
 
     warnings: list[str] = []
+    step_errors: list[str] = []
+    required_confirmations: list[str] = []
     extra_meta: dict[str, Any] = {}
     before_agg = aggregate_inventories(before_invs)
 
     if operation == "production_attachments_extract":
         # S10: read-only extraction leaves the source PDF untouched (even if signed)
-        return [], {"before": before_agg, "after": before_agg}, warnings, extra_meta
+        return [], {"before": before_agg, "after": before_agg}, warnings, step_errors, required_confirmations, extra_meta
 
     if is_signed_input:
         raise ProductionRefusal("SIGNED_PDF", f"Cannot perform previewing {operation} on a digitally signed PDF.")
 
-    with tempfile.TemporaryDirectory(prefix="ledgerpdf-preview-") as tmp_str:
+    with tempfile.TemporaryDirectory(prefix=_PREVIEW_DIR_PREFIX) as tmp_str:
         try:
             os.chmod(tmp_str, 0o700)
         except OSError:
             pass
         tmp_dir = Path(os.path.realpath(tmp_str))
+        # E8: write LedgerPDF ownership marker so a crashed preview dir can be safely cleaned later
+        try:
+            (tmp_dir / _PREVIEW_OWNER_MARKER).write_text(
+                json.dumps({"pid": os.getpid(), "createdAt": time.time()}),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+
         sim_cmd = dict(bound_cmd)
         sim_cmd.pop("authorized_inputs", None)
         sim_cmd.pop("approved_output_roots", None)
@@ -457,14 +724,23 @@ def _simulate_real_losses(
                 sim_out_dir = tmp_dir / "bates"
                 sim_cmd["output_dir"] = str(sim_out_dir)
                 sim_res = _dispatch(operation, sim_cmd)
-                after_invs = [
-                    inventory_pdf_bytes(Path(entry["outputPath"]).read_bytes())
-                    for entry in (sim_res.get("manifest") or [])
-                    if Path(entry["outputPath"]).is_file()
-                ]
-                after_agg = aggregate_inventories(after_invs)
-                losses = diff_inventories(before_agg, after_agg)
-                return losses, {"before": before_agg, "after": after_agg}, warnings, extra_meta
+                losses: list[str] = []
+                after_invs: list[dict[str, Any]] = []
+                # E4: match each manifest entry to its exact sourceIndex (NEVER by filename!)
+                for entry in (sim_res.get("manifest") or []):
+                    out_p = Path(entry["outputPath"])
+                    if not out_p.is_file():
+                        continue
+                    sidx = int(entry.get("sourceIndex", 0))
+                    a_inv = inventory_pdf_bytes(out_p.read_bytes())
+                    after_invs.append(a_inv)
+                    if sidx < len(before_invs):
+                        for sl in diff_inventories(before_invs[sidx], a_inv):
+                            label = f"[doc #{sidx + 1} {entry.get('sourceName', '')}] {sl}" if len(before_invs) > 1 else sl
+                            if label not in losses:
+                                losses.append(label)
+                after_agg = aggregate_inventories(after_invs) if after_invs else before_agg
+                return losses, {"before": before_agg, "after": after_agg}, warnings, step_errors, required_confirmations, extra_meta
 
             if operation == "production_workflow_run":
                 sim_out_dir = tmp_dir / "wf"
@@ -473,63 +749,79 @@ def _simulate_real_losses(
                 sim_cmd["checkpoint_path"] = str(sim_ckpt)
                 sim_cmd["dry_run"] = False
                 sim_cmd["resume"] = False
+                sim_cmd["start_over"] = False
                 sim_cmd["collision_policy"] = "suffix"
                 sim_res = _dispatch(operation, sim_cmd)
+
+                # R2: ALWAYS report step errors regardless of whether losses also exist!
+                for entry in (sim_res.get("logs") or []):
+                    if entry.get("status") == "error":
+                        msg = f"workflow_step_error ({entry.get('file')}): {entry.get('error')}"
+                        step_errors.append(msg)
+                        warnings.append(msg)
+
                 wf_losses: list[str] = []
-                # Sum losses across every step output vs input PDF
                 wf_def = PREDEFINED_WORKFLOWS.get(str(sim_cmd.get("workflow_id") or sim_cmd.get("workflow")))
                 steps = list(wf_def["steps"]) if wf_def else []
                 has_assemble = any(s.get("type") == "assemble" for s in steps)
                 if has_assemble:
-                    produced_pdfs = sorted(sim_out_dir.glob("*.pdf"))
-                    if produced_pdfs:
-                        final_inv = inventory_pdf_bytes(produced_pdfs[-1].read_bytes())
-                        wf_losses.extend(diff_inventories(before_agg, final_inv))
-                        return wf_losses, {"before": before_agg, "after": final_inv}, warnings, extra_meta
-                    return [], {"before": before_agg, "after": before_agg}, warnings, extra_meta
+                    prov = sim_res.get("provenance") or {}
+                    final_pdf = None
+                    for entry in (sim_res.get("logs") or []):
+                        for of in reversed(entry.get("outputFiles") or []):
+                            if str(of.get("outputPath", "")).lower().endswith(".pdf") and Path(of["outputPath"]).is_file():
+                                final_pdf = Path(of["outputPath"])
+                                break
+                    if final_pdf is not None:
+                        final_inv = inventory_pdf_bytes(final_pdf.read_bytes())
+                        if prov.get("sources"):
+                            wf_losses.extend(_diff_assembly_by_provenance(before_invs, final_inv, prov))
+                        else:
+                            wf_losses.extend(diff_inventories(before_agg, final_inv))
+                        return wf_losses, {"before": before_agg, "after": final_inv}, warnings, step_errors, required_confirmations, extra_meta
+                    return wf_losses, {"before": before_agg, "after": before_agg}, warnings, step_errors, required_confirmations, extra_meta
 
+                # E4: Match each source document ONLY to its own outputFiles from the workflow log (NEVER by stem!)
                 step_after_invs: list[dict[str, Any]] = []
-                for idx, raw_in in enumerate(sim_cmd.get("input_paths") or []):
-                    in_path = Path(os.path.realpath(str(raw_in)))
-                    in_inv = before_invs[idx] if idx < len(before_invs) else None
-                    if in_inv is None:
+                for entry in (sim_res.get("logs") or []):
+                    sidx = entry.get("sourceIndex")
+                    if not isinstance(sidx, int) or not (0 <= sidx < len(before_invs)):
                         continue
-                    stem = in_path.stem
-                    prefix = str(sim_cmd.get("filename_prefix") or "")
-                    suffix = str(sim_cmd.get("filename_suffix") or "_prod")
-                    cur_inv = in_inv
+                    cur_inv = before_invs[sidx]
                     produced_any = False
-                    for si, st in enumerate(steps):
-                        cand = sim_out_dir / f"{prefix}{stem}{suffix}_s{si}.pdf"
-                        if cand.is_file():
-                            produced_any = True
-                            next_inv = inventory_pdf_bytes(cand.read_bytes())
-                            step_losses = diff_inventories(cur_inv, next_inv)
-                            for sl in step_losses:
-                                tagged = f"{in_path.name} [step {si + 1}:{st['type']}]: {sl}"
-                                if tagged not in wf_losses:
-                                    wf_losses.append(tagged)
-                            cur_inv = next_inv
+                    for of in (entry.get("outputFiles") or []):
+                        out_p = Path(str(of.get("outputPath", "")))
+                        if not out_p.name.lower().endswith(".pdf") or not out_p.is_file():
+                            continue
+                        produced_any = True
+                        next_inv = inventory_pdf_bytes(out_p.read_bytes())
+                        step_losses = diff_inventories(cur_inv, next_inv)
+                        for sl in step_losses:
+                            tagged = f"[#{sidx + 1} {entry.get('file')}] [step {int(of.get('stepIndex', 0)) + 1}:{of.get('step')}]: {sl}"
+                            if tagged not in wf_losses:
+                                wf_losses.append(tagged)
+                        cur_inv = next_inv
                     if produced_any:
                         step_after_invs.append(cur_inv)
-                if not wf_losses and sim_res.get("logs"):
-                    for entry in sim_res["logs"]:
-                        if entry.get("status") == "error":
-                            warnings.append(f"workflow_step_error ({entry.get('file')}): {entry.get('error')}")
                 after_agg = aggregate_inventories(step_after_invs) if step_after_invs else before_agg
-                return wf_losses, {"before": before_agg, "after": after_agg}, warnings, extra_meta
+                return wf_losses, {"before": before_agg, "after": after_agg}, warnings, step_errors, required_confirmations, extra_meta
 
             # Single PDF output operations
             sim_out = tmp_dir / "preview_out.pdf"
             sim_cmd["output"] = str(sim_out)
             if operation in ("production_cleanup_apply", "production_cleanup_ocr"):
-                if not sim_cmd.get("confirm_destructive"):
-                    opts = sim_cmd.get("options") or {}
-                    if opts.get("adaptiveBw") or sim_cmd.get("exclude_blank_pages") or opts.get("removeBorder") or opts.get("reduceBleedThrough"):
-                        warnings.append("confirm_destructive_required_on_apply")
+                opts = sim_cmd.get("options") or {}
+                needs_confirm = bool(
+                    opts.get("adaptiveBw")
+                    or sim_cmd.get("exclude_blank_pages")
+                    or opts.get("removeBorder")
+                    or opts.get("reduceBleedThrough")
+                )
+                if needs_confirm and not sim_cmd.get("confirm_destructive"):
+                    warnings.append("confirm_destructive_required_on_apply")
+                    required_confirmations.append("confirm_destructive")
                 sim_cmd["confirm_destructive"] = True
             if operation == "production_cleanup_ocr":
-                # Keep preview deterministic and offline (measure cleanup losses without invoking OS OCR)
                 sim_cmd["run_ocr"] = False
 
             sim_res = _dispatch(operation, sim_cmd)
@@ -540,6 +832,28 @@ def _simulate_real_losses(
                     extra_meta["zeroPageDocuments"] = sim_res["zeroPageDocuments"]
                 for w in (sim_res.get("warnings") or []):
                     warnings.append(str(w))
+                if not sim_out.is_file():
+                    raise ProductionRefusal("PREVIEW_FAILED", "Dry-run preview produced no output for production_assemble.")
+                after_inv = inventory_pdf_bytes(sim_out.read_bytes())
+                prov = sim_res.get("provenance") or {}
+                if prov.get("sources"):
+                    losses = _diff_assembly_by_provenance(before_invs, after_inv, prov)
+                else:
+                    losses = diff_inventories(before_agg, after_inv)
+                return losses, {"before": before_agg, "after": after_inv}, warnings, step_errors, required_confirmations, extra_meta
+
+            if operation == "production_regenerate_toc":
+                if not sim_out.is_file():
+                    raise ProductionRefusal("PREVIEW_FAILED", "Dry-run preview produced no output for production_regenerate_toc.")
+                after_inv = inventory_pdf_bytes(sim_out.read_bytes())
+                prov = sim_res.get("provenance") or {}
+                old_toc = int(prov.get("oldTocPages", 0) or 0)
+                new_toc = int(prov.get("newTocPages", 0) or 0)
+                gen_links = int(prov.get("generatedLinkCount", 0) or 0)
+                b_slice = _slice_inventory(before_agg, list(range(old_toc, before_agg["pageCount"]))) if old_toc else before_agg
+                a_slice = _slice_inventory(after_inv, list(range(new_toc, after_inv["pageCount"]))) if new_toc else after_inv
+                losses = diff_inventories(b_slice, a_slice, exclude_generated_links=gen_links)
+                return losses, {"before": before_agg, "after": after_inv}, warnings, step_errors, required_confirmations, extra_meta
 
             if operation == "production_portfolio_create":
                 item_count = int(sim_res.get("itemCount", 0))
@@ -548,17 +862,18 @@ def _simulate_real_losses(
                 if item_count < expected_count:
                     losses.append(f"portfolio_items_lost: {expected_count} -> {item_count}")
                 after_inv = inventory_pdf_bytes(sim_out.read_bytes()) if sim_out.is_file() else before_agg
-                return losses, {"before": before_agg, "after": after_inv}, warnings, extra_meta
+                return losses, {"before": before_agg, "after": after_inv}, warnings, step_errors, required_confirmations, extra_meta
 
             if not sim_out.is_file():
                 raise ProductionRefusal("PREVIEW_FAILED", f"Dry-run preview produced no output for {operation}.")
             after_inv = inventory_pdf_bytes(sim_out.read_bytes())
             losses = diff_inventories(before_agg, after_inv)
-            return losses, {"before": before_agg, "after": after_inv}, warnings, extra_meta
+            return losses, {"before": before_agg, "after": after_inv}, warnings, step_errors, required_confirmations, extra_meta
 
 
 def preview_production_operation(operation: str, command: dict[str, Any]) -> dict[str, Any]:
     """Validate every path, hash all inputs, execute real temp-file dry-run, and report exact losses."""
+    cleanup_stale_preview_dirs()
     inputs, filenames = _collect_inputs(operation, command)
     for fn in filenames:
         validate_safe_filename(fn, label="outputName/name")
@@ -601,31 +916,52 @@ def preview_production_operation(operation: str, command: dict[str, Any]) -> dic
     if not input_hashes:
         raise ProductionRefusal("MISSING_SOURCE", f"{operation} requires at least one input file.")
 
-    # Destination check (strictly refusing relative paths, symlinks, dangling links, collisions)
+    # Destination check (R6: allow in-root output_dir symlink; still refuse escaping/dangling links)
     output_file = command.get("output")
     output_dir = command.get("output_dir")
     destination = ""
     checkpoint_out: str | None = None
+    existing_job_checkpoint: dict[str, Any] | None = None
     if operation in _DIR_OUTPUT_OPS:
         if not isinstance(output_dir, str) or not output_dir.strip():
             raise ProductionRefusal("MISSING_OUTPUT", f"{operation} requires output_dir.")
-        dest_dir = safe_output_dir(output_dir, create=False, allow_existing_symlink=False)
+        dest_dir = safe_output_dir(output_dir, create=False, allow_existing_symlink=True)
         destination = str(dest_dir)
         if operation == "production_bates_batch":
-            # S11: preflight ALL output filenames upfront
             plan_bates_batch_outputs(list(command.get("documents") or []), dest_dir, create_dir=False)
         if operation == "production_workflow_run":
             wf_id = str(command.get("workflow_id") or command.get("workflow"))
-            ckpt_file, _, _ = validate_and_load_checkpoint(
-                command.get("checkpoint_path"),
-                dest_dir,
-                wf_id,
-                input_files_resolved,
-                input_fps,
-                resume=bool(command.get("resume", False)),
-                dry_run=True,
-            )
-            checkpoint_out = str(ckpt_file)
+            caller_ckpt = command.get("checkpoint_path")
+            resume_flag = bool(command.get("resume", False))
+            start_over_flag = bool(command.get("start_over", False))
+            if not caller_ckpt and not resume_flag and not start_over_flag:
+                existing_job_checkpoint = inspect_job_checkpoint(dest_dir, wf_id, input_fps)
+                if existing_job_checkpoint is not None:
+                    checkpoint_out = existing_job_checkpoint["path"]
+                else:
+                    ckpt_file, _, _, _ = validate_and_load_checkpoint(
+                        None,
+                        dest_dir,
+                        wf_id,
+                        input_files_resolved,
+                        input_fps,
+                        resume=False,
+                        start_over=False,
+                        dry_run=True,
+                    )
+                    checkpoint_out = str(ckpt_file)
+            else:
+                ckpt_file, _, _, _ = validate_and_load_checkpoint(
+                    caller_ckpt,
+                    dest_dir,
+                    wf_id,
+                    input_files_resolved,
+                    input_fps,
+                    resume=resume_flag,
+                    start_over=start_over_flag,
+                    dry_run=True,
+                )
+                checkpoint_out = str(ckpt_file)
     elif isinstance(output_file, str) and output_file.strip():
         dest_p = safe_output_file(output_file, allow_existing_for_resume=False, create_parent=False)
         destination = str(dest_p)
@@ -641,13 +977,15 @@ def preview_production_operation(operation: str, command: dict[str, Any]) -> dic
         will_change.append(f"Checkpoint file: {checkpoint_out}")
 
     bound_cmd = _inject_hashes(operation, command, input_hashes)
-    potential_losses, loss_inventory, warnings, extra_meta = _simulate_real_losses(
+    potential_losses, loss_inventory, warnings, step_errors, required_confirmations, extra_meta = _simulate_real_losses(
         operation,
         bound_cmd,
         input_hashes,
         before_invs,
         is_signed_input=any_signed and not skip_sig_refusal,
     )
+    if existing_job_checkpoint is not None:
+        warnings.append("unfinished_checkpoint_exists: choose Resume or Start over")
 
     result: dict[str, Any] = {
         "operation": operation,
@@ -657,10 +995,14 @@ def preview_production_operation(operation: str, command: dict[str, Any]) -> dic
         "potentialLosses": potential_losses,
         "lossInventory": loss_inventory,
         "warnings": warnings,
+        "stepErrors": step_errors,
+        "requiredConfirmations": required_confirmations,
         "sourcePageCount": total_pages,
         "dryRun": True,
         **extra_meta,
     }
     if checkpoint_out:
         result["checkpointPath"] = checkpoint_out
+    if existing_job_checkpoint is not None:
+        result["existingJobCheckpoint"] = existing_job_checkpoint
     return result

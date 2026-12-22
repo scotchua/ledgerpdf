@@ -437,6 +437,7 @@ export const PRODUCTION_WRITE_SCHEMAS: Record<ProductionWriteOp, z.ZodTypeAny> =
     section_title: z.string().max(200).optional(),
     checkpoint_path: pathSchema.optional(),
     resume: z.boolean().optional(),
+    start_over: z.boolean().optional(),
     max_files: z.number().int().min(1).max(500).optional(),
     cancel_flag_path: pathSchema.optional(),
     expected_sha256s: z.record(z.string(), sha256Schema).optional()
@@ -670,6 +671,12 @@ export const DEFAULT_PRODUCTION_PREFS: ProductionPreferences = {
   recentPreflight: 'pdfa-2b'
 }
 
+export interface ExistingJobCheckpoint {
+  path: string
+  completedCount: number
+  totalInputs: number
+}
+
 export interface ProductionPreviewToken {
   previewId: string
   operation: ProductionWriteOp
@@ -681,7 +688,10 @@ export interface ProductionPreviewToken {
   willChange: string[]
   potentialLosses: string[]
   warnings?: string[]
+  stepErrors?: string[]
+  requiredConfirmations?: string[]
   checkpointPath?: string
+  existingJobCheckpoint?: ExistingJobCheckpoint
   lossInventory?: Record<string, unknown>
   paramsSummary: string
   createdAt: string
@@ -697,11 +707,15 @@ export interface ProductionHandoffItem {
   inputHashes: Record<string, string>
   willChange: string[]
   potentialLosses: string[]
+  warnings?: string[]
+  stepErrors?: string[]
+  requiredConfirmations?: string[]
   params: Record<string, unknown>
   reason: string
   proposedAt: string
-  status: 'pending' | 'running' | 'executed' | 'rejected' | 'failed' | 'expired'
+  status: 'pending' | 'running' | 'executed' | 'partly_done' | 'rejected' | 'failed' | 'expired' | 'interrupted' | 'dismissed'
   claimedAt?: string
+  claimedByPid?: number
   resolvedAt?: string
   resolutionNote?: string
   executionResult?: Record<string, unknown>
@@ -711,6 +725,8 @@ export interface ProductionHandoffView extends ProductionHandoffItem {
   approvalDigest?: string
   checkpointPath?: string
   warnings?: string[]
+  stepErrors?: string[]
+  requiredConfirmations?: string[]
   expired?: boolean
   previewError?: string
 }

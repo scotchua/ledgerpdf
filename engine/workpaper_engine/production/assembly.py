@@ -138,8 +138,14 @@ def assemble_documents(
     empty_groups: list[dict[str, Any]] = []
     zero_page_documents: list[dict[str, Any]] = []
     warnings: list[str] = []
+    generated_page_indices_raw: list[int] = []
+    generated_bookmark_count = 0
+    generated_link_count = 0
+    source_provenance_raw: list[dict[str, Any]] = []
+    source_counter = 0
 
     def _add_group(nodes: list[dict[str, Any]], depth: int) -> int:
+        nonlocal generated_bookmark_count, source_counter
         docs_added = 0
         for node in nodes:
             if not isinstance(node, dict):
@@ -154,27 +160,32 @@ def assemble_documents(
                 grp_title = str(node.get("title", "Section"))
                 start_pg = len(out_pdf.pages) + 1
                 if node.get("divider", True):
+                    generated_page_indices_raw.append(len(out_pdf.pages))
                     div_bytes = _make_divider_page_bytes(grp_title, str(node.get("subtitle", "")))
                     with pikepdf.open(BytesIO(div_bytes)) as dpdf:
                         out_pdf.pages.append(dpdf.pages[0])
                 toc_entries.append({"title": grp_title, "targetPage": start_pg, "depth": depth, "isGroup": True, "pageLabel": str(start_pg)})
                 grp_outline = {"title": grp_title, "targetPageIndex": start_pg - 1, "depth": depth, "children": []}
                 outline_nodes.append(grp_outline)
+                generated_bookmark_count += 1
                 child_docs = _add_group(list(node.get("items") or []), depth + 1)
                 if child_docs == 0:
                     empty_groups.append({"title": grp_title, "depth": depth})
                     warnings.append(f"empty_group: {grp_title}")
                 docs_added += child_docs
             elif nkind == "blank":
+                generated_page_indices_raw.append(len(out_pdf.pages))
                 out_pdf.add_blank_page(page_size=letter)
             elif nkind == "divider":
                 div_title = str(node.get("title", "Section"))
                 start_pg = len(out_pdf.pages) + 1
+                generated_page_indices_raw.append(len(out_pdf.pages))
                 div_bytes = _make_divider_page_bytes(div_title, str(node.get("subtitle", "")))
                 with pikepdf.open(BytesIO(div_bytes)) as dpdf:
                     out_pdf.pages.append(dpdf.pages[0])
                 toc_entries.append({"title": div_title, "targetPage": start_pg, "depth": depth, "isGroup": True, "pageLabel": str(start_pg)})
                 outline_nodes.append({"title": div_title, "targetPageIndex": start_pg - 1, "depth": depth, "children": []})
+                generated_bookmark_count += 1
             else:
                 src_raw = node.get("sourcePath")
                 if not isinstance(src_raw, str) or not src_raw:
@@ -191,16 +202,29 @@ def assemble_documents(
                 with open_pdf_bytes(sdata) as spdf:
                     refuse_if_signed(spdf, "document assembly")
                     chosen = parse_page_ranges(node.get("pageRange"), len(spdf.pages))
-                    if node.get("pageOrder"):
-                        chosen = [int(p) - 1 for p in node["pageOrder"] if 1 <= int(p) <= len(spdf.pages)]
+                    if "pageOrder" in node and node["pageOrder"] is not None:
+                        po = node["pageOrder"]
+                        if not isinstance(po, list) or not po:
+                            raise ProductionRefusal("INVALID_PAGE_RANGE", "pageOrder must be a non-empty list of 1-based page numbers.")
+                        validated_order: list[int] = []
+                        for pnum in po:
+                            if isinstance(pnum, bool) or not isinstance(pnum, int):
+                                raise ProductionRefusal("INVALID_PAGE_RANGE", f"Invalid pageOrder entry: {pnum!r}")
+                            if not 1 <= pnum <= len(spdf.pages):
+                                raise ProductionRefusal("INVALID_PAGE_RANGE", f"pageOrder page {pnum} is out of range (1..{len(spdf.pages)}).")
+                            validated_order.append(pnum - 1)
+                        chosen = validated_order
                     if not chosen:
                         zero_page_documents.append({"displayName": disp_name, "sourceName": src_p.name, "title": doc_label})
                         warnings.append(f"zero_page_document: {doc_label}")
                         continue
                     start_pg = len(out_pdf.pages) + 1
                     idx_map: dict[int, int] = {}
+                    placed_indices: list[int] = []
                     for local_i in chosen:
-                        idx_map[local_i] = len(out_pdf.pages)
+                        out_idx = len(out_pdf.pages)
+                        idx_map[local_i] = out_idx
+                        placed_indices.append(out_idx)
                         out_pdf.pages.append(spdf.pages[local_i])
                     src_bms, src_broken = _collect_source_bookmarks(spdf, idx_map)
                     for b in src_broken:
@@ -212,12 +236,23 @@ def assemble_documents(
                     outline_nodes.append({
                         "title": doc_label, "targetPageIndex": start_pg - 1, "depth": depth, "children": src_bms,
                     })
+                    generated_bookmark_count += 1
                     disambiguated_docs.append({
                         "displayName": disp_name, "sourceName": src_p.name,
+                        "sourcePath": str(src_p.resolve()),
                         "sourceSha256": ssha, "startPage": start_pg, "pagesAdded": len(chosen),
                     })
+                    source_provenance_raw.append({
+                        "sourceIndex": source_counter,
+                        "sourcePath": str(src_p.resolve()),
+                        "sourceSha256": ssha,
+                        "sourcePages": list(chosen),
+                        "outputPageIndices": placed_indices,
+                    })
+                    source_counter += 1
                     docs_added += 1
                 if node.get("separatorAfter"):
+                    generated_page_indices_raw.append(len(out_pdf.pages))
                     out_pdf.add_blank_page(page_size=letter)
         return docs_added
 
@@ -252,8 +287,10 @@ def assemble_documents(
                 A=Dictionary(S=Name("/GoTo"), D=Array([target_p, Name("/Fit")])),
             ))
             annots.append(annot)
+            generated_link_count += 1
 
     # Append printed Document Index page if requested
+    index_page_indices: list[int] = []
     if include_index:
         idx_entries = [
             {**e, "targetPage": int(e["targetPage"]) + toc_page_count, "pageLabel": f"p.{int(e['targetPage']) + toc_page_count}"}
@@ -262,6 +299,7 @@ def assemble_documents(
         idx_bytes, _ = _make_toc_pages(idx_entries, heading="Document Index")
         with pikepdf.open(BytesIO(idx_bytes)) as ipdf:
             for p in ipdf.pages:
+                index_page_indices.append(len(out_pdf.pages))
                 out_pdf.pages.append(p)
 
     # Write nested bookmarks shifted by toc_page_count
@@ -277,6 +315,7 @@ def assemble_documents(
     with out_pdf.open_outline() as outline:
         if include_toc:
             outline.root.append(pikepdf.OutlineItem(toc_heading, 0))
+            generated_bookmark_count += 1
         _shift_and_build(outline_nodes, outline.root, toc_page_count)
 
     # Record Title + Mark assembly TOC count in PieceInfo for future TOC regeneration
@@ -285,6 +324,23 @@ def assemble_documents(
 
     out_bytes = save_pdf_bytes(out_pdf)
     pub = publish_output_pdf(output_path, out_bytes)
+    shifted_generated_pages = sorted(
+        list(range(toc_page_count))
+        + [i + toc_page_count for i in generated_page_indices_raw]
+        + index_page_indices
+    )
+    provenance = {
+        "generatedPageIndices": shifted_generated_pages,
+        "generatedBookmarkCount": generated_bookmark_count,
+        "generatedLinkCount": generated_link_count,
+        "sources": [
+            {
+                **sp,
+                "outputPageIndices": [i + toc_page_count for i in sp["outputPageIndices"]],
+            }
+            for sp in source_provenance_raw
+        ],
+    }
     return {
         "title": title,
         "documentsAssembled": len(disambiguated_docs),
@@ -296,6 +352,7 @@ def assemble_documents(
         "emptyGroups": empty_groups,
         "zeroPageDocuments": zero_page_documents,
         "warnings": warnings,
+        "provenance": provenance,
         **pub,
     }
 
@@ -350,7 +407,18 @@ def regenerate_toc(
         pdf.Root[Name("/LPAssemblyTOC")] = Dictionary(Pages=new_toc_count, Heading=pikepdf.String(toc_heading))
         out_bytes = save_pdf_bytes(pdf)
     pub = publish_output_pdf(output_path, out_bytes, expected_source_path=source_path, expected_source_sha256=digest)
-    return {"sourceSha256": digest, "tocPages": new_toc_count, "entries": len(entries), **pub}
+    return {
+        "sourceSha256": digest,
+        "tocPages": new_toc_count,
+        "entries": len(entries),
+        "provenance": {
+            "oldTocPages": old_toc_pages,
+            "newTocPages": new_toc_count,
+            "generatedPageIndices": list(range(new_toc_count)),
+            "generatedLinkCount": len(toc_links),
+        },
+        **pub,
+    }
 
 
 def inspect_attachments(source_path: str | Path) -> dict[str, Any]:
@@ -430,9 +498,13 @@ def extract_attachments(
 ) -> dict[str, Any]:
     """Milestone 87: Extract PDF attachments safely into an approved directory (traversal- and symlink-safe, S10: allowed on signed PDFs)."""
     data, digest = read_snapshot(source_path, expected_sha256=expected_sha256, operation="Extract attachments")
-    dest_dir = safe_output_dir(output_dir, create=True, allow_existing_symlink=False)
+    # R6: resolve an existing output_dir symlink in full and allow it when target is inside approved roots
+    dest_dir = safe_output_dir(output_dir, create=True, allow_existing_symlink=True)
     extracted: list[dict[str, Any]] = []
     with open_pdf_bytes(data) as pdf:
+        # E6: preflight ALL planned attachment destinations BEFORE writing the first file
+        planned_writes: list[tuple[str, Path]] = []
+        seen_names: set[str] = set()
         for raw_name in pdf.attachments.keys():
             safe_name = Path(str(raw_name)).name
             if not safe_name or safe_name in (".", ".."):
@@ -440,6 +512,7 @@ def extract_attachments(
             target = dest_dir / safe_name
             if os.path.islink(target):
                 raise ProductionRefusal("SYMLINK_REFUSED", f"Refusing to overwrite symlink: {safe_name}")
+            fold = os.path.normcase(safe_name)
             if os.path.lexists(target):
                 if collision_policy == "refuse":
                     raise ProductionRefusal("ATTACHMENT_COLLISION", f"File already exists: {safe_name}")
@@ -447,9 +520,25 @@ def extract_attachments(
                     continue
                 elif collision_policy == "suffix":
                     idx = 2
-                    while os.path.lexists(dest_dir / f"{target.stem}_{idx}{target.suffix}"):
+                    while os.path.lexists(dest_dir / f"{target.stem}_{idx}{target.suffix}") or os.path.normcase(f"{target.stem}_{idx}{target.suffix}") in seen_names:
                         idx += 1
                     target = dest_dir / f"{target.stem}_{idx}{target.suffix}"
+                    fold = os.path.normcase(target.name)
+            elif fold in seen_names:
+                if collision_policy == "refuse":
+                    raise ProductionRefusal("ATTACHMENT_COLLISION", f"Duplicate attachment filename: {safe_name}")
+                elif collision_policy == "skip":
+                    continue
+                elif collision_policy == "suffix":
+                    idx = 2
+                    while os.path.lexists(dest_dir / f"{target.stem}_{idx}{target.suffix}") or os.path.normcase(f"{target.stem}_{idx}{target.suffix}") in seen_names:
+                        idx += 1
+                    target = dest_dir / f"{target.stem}_{idx}{target.suffix}"
+                    fold = os.path.normcase(target.name)
+            seen_names.add(fold)
+            planned_writes.append((raw_name, target))
+
+        for raw_name, target in planned_writes:
             fbytes = pdf.attachments[raw_name].get_file().read_bytes()
             published = publish_new_bytes(target, fbytes)
             extracted.append({"name": Path(published).name, "path": published, "bytes": len(fbytes), "sha256": sha256(fbytes).hexdigest()})

@@ -85,7 +85,7 @@ export function resolveApprovedOutputPath(
       if (isLast && kind === 'file') {
         throw new Error(`SYMLINK_REFUSED: Output file cannot be a symlink: ${segments[i]}`)
       }
-      if (isLast && kind === 'dir' && !opts.allowExistingDirSymlink) {
+      if (isLast && kind === 'dir' && opts.allowExistingDirSymlink === false) {
         throw new Error(`SYMLINK_REFUSED: Output folder cannot be a symlink: ${segments[i]}`)
       }
       const real = realpathSync(nxt)

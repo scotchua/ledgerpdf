@@ -155,12 +155,24 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
   const [selectedWorkflowId, setSelectedWorkflowId] = useState('optimize-financial-statements-email')
   const [wfDryRun, setWfDryRun] = useState(true)
   const [handoffs, setHandoffs] = useState<ProductionHandoffView[]>([])
+  const [queueError, setQueueError] = useState<string | null>(null)
+  const [handoffConfirmations, setHandoffConfirmations] = useState<Record<string, boolean>>({})
   const [pendingConfirm, setPendingConfirm] = useState<{
     op: ProductionWriteOp
     payload: Record<string, unknown>
     token: ProductionPreviewToken
     taskId: string
   } | null>(null)
+
+  const refreshHandoffs = useCallback(async () => {
+    try {
+      const list = await window.wpt.productionHandoffList()
+      setHandoffs(list)
+      setQueueError(null)
+    } catch (err) {
+      setQueueError(err instanceof Error ? err.message : String(err))
+    }
+  }, [])
 
   // Initial load: preferences, workflows, handoff queue
   useEffect(() => {
@@ -176,8 +188,8 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
         setWorkflows((r.result as { workflows: Array<{ id: string; name: string; description: string; steps?: unknown[] }> }).workflows)
       }
     }).catch(() => {})
-    void window.wpt.productionHandoffList().then(setHandoffs).catch(() => {})
-  }, [])
+    void refreshHandoffs()
+  }, [refreshHandoffs])
 
   // Keyboard Escape handler owned by workspace
   useEffect(() => {
@@ -300,7 +312,22 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
         return
       }
       setLastResult(res.result ?? null)
-      setStatusMsg({ kind: 'ok', text: `Saved separate output from ${op}.` })
+      const outObj = res.result as Record<string, unknown> | undefined
+      if (outObj && typeof outObj.runStatus === 'string') {
+        const failedList = Array.isArray(outObj.failedFiles) ? outObj.failedFiles.join(', ') : ''
+        const writtenCount = Array.isArray(outObj.writtenFiles) ? outObj.writtenFiles.length : 0
+        if (outObj.runStatus === 'failed') {
+          setStatusMsg({ kind: 'error', text: `failed: ${op} failed for all files${failedList ? ` (${failedList})` : ''}. Written: ${writtenCount}.` })
+          return
+        }
+        if (outObj.runStatus === 'partly done') {
+          setStatusMsg({ kind: 'warn', text: `partly done: ${writtenCount} file(s) written; failed: ${failedList || 'unknown'}.` })
+          return
+        }
+        setStatusMsg({ kind: 'ok', text: `done: ${op} completed (${writtenCount} file(s) written).` })
+        return
+      }
+      setStatusMsg({ kind: 'ok', text: `done: Saved separate output from ${op}.` })
     } finally {
       setBusy(false)
       setActiveTaskId(null)
@@ -325,10 +352,20 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
         setStatusMsg({ kind: 'error', text: prev.error || 'Preview validation failed.' })
         return
       }
-      // S6: Always show real losses/warnings and wait for explicit confirmation before writing!
-      if ((prev.result.potentialLosses?.length ?? 0) > 0 || (prev.result.warnings?.length ?? 0) > 0) {
+      // S6/E1: Always show real losses, warnings, step errors, or unfinished checkpoint choice before writing!
+      if (
+        (prev.result.potentialLosses?.length ?? 0) > 0 ||
+        (prev.result.warnings?.length ?? 0) > 0 ||
+        (prev.result.stepErrors?.length ?? 0) > 0 ||
+        Boolean(prev.result.existingJobCheckpoint)
+      ) {
         setPendingConfirm({ op, payload, token: prev.result, taskId })
-        setStatusMsg({ kind: 'warn', text: `Review ${prev.result.potentialLosses.length} reported content loss(es) before writing.` })
+        setStatusMsg({
+          kind: 'warn',
+          text: prev.result.existingJobCheckpoint
+            ? 'Unfinished checkpoint found for this job — choose Resume or Start over.'
+            : `Review ${prev.result.potentialLosses.length} reported content loss(es) and ${prev.result.warnings?.length ?? 0} warning(s) before writing.`
+        })
         return
       }
       await executeConfirmedWrite(op, payload, prev.result.previewId, taskId, false)
@@ -357,32 +394,48 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
     section_title: marks.sectionTitle
   }), [marks])
 
-  const resolveHandoff = useCallback(async (id: string, decision: 'approved' | 'rejected', approvalDigest?: string) => {
+  const resolveHandoff = useCallback(async (
+    id: string,
+    decision: 'approved' | 'rejected' | 'dismiss',
+    approvalDigest?: string,
+    confirmations?: { confirm_destructive?: boolean }
+  ) => {
     setBusy(true)
     try {
+      const noteText = decision === 'approved'
+        ? 'Approved in desktop UI'
+        : decision === 'dismiss'
+          ? 'Dismissed interrupted proposal in desktop UI'
+          : 'Rejected in desktop UI'
       const res = await window.wpt.productionHandoffResolve(
         id,
         decision,
-        decision === 'approved' ? 'Approved in desktop UI' : 'Rejected in desktop UI',
-        approvalDigest
+        noteText,
+        approvalDigest,
+        confirmations
       )
-      const updated = await window.wpt.productionHandoffList()
-      setHandoffs(updated)
+      await refreshHandoffs()
       if (res.ok) {
         const dest = res.item?.destination || res.item?.outputPath || ''
-        setStatusMsg({
-          kind: decision === 'approved' ? 'ok' : 'warn',
-          text: decision === 'approved'
-            ? `Executed proposal ${id}${dest ? ` -> ${dest.split(/[/\\]/).pop()}` : ''}.`
-            : `Rejected proposal ${id}.`
-        })
+        if (decision === 'dismiss') {
+          setStatusMsg({ kind: 'info', text: `Dismissed interrupted proposal ${id}. Check output folder before re-running.` })
+        } else if (decision === 'approved') {
+          const itemStatus = res.item?.status
+          if (itemStatus === 'partly_done') {
+            setStatusMsg({ kind: 'warn', text: `partly done: ${res.item?.resolutionNote || id}` })
+          } else {
+            setStatusMsg({ kind: 'ok', text: `done: Executed proposal ${id}${dest ? ` -> ${dest.split(/[/\\]/).pop()}` : ''}.` })
+          }
+        } else {
+          setStatusMsg({ kind: 'warn', text: `Rejected proposal ${id}.` })
+        }
       } else {
-        setStatusMsg({ kind: 'error', text: res.error || `Proposal ${id} failed.` })
+        setStatusMsg({ kind: 'error', text: res.error || `failed: Proposal ${id} failed.` })
       }
     } finally {
       setBusy(false)
     }
-  }, [])
+  }, [refreshHandoffs])
 
   return (
     <div
@@ -481,15 +534,47 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
                   <ul>{pendingConfirm.token.warnings!.map((w, i) => <li key={i}>{w}</li>)}</ul>
                 </div>
               )}
+              {(pendingConfirm.token.stepErrors?.length ?? 0) > 0 && (
+                <div style={{ color: '#c0392b' }}>
+                  <strong>Step errors:</strong>
+                  <ul>{pendingConfirm.token.stepErrors!.map((se, i) => <li key={i}>{se}</li>)}</ul>
+                </div>
+              )}
+              {pendingConfirm.token.existingJobCheckpoint && (
+                <div className="prod-ws-sub" data-existing-checkpoint="true">
+                  <strong>Unfinished checkpoint found:</strong> {pendingConfirm.token.existingJobCheckpoint.completedCount} of {pendingConfirm.token.existingJobCheckpoint.totalInputs} file(s) completed earlier. Choose Resume or Start over.
+                </div>
+              )}
               <div className="prod-row">
-                <button
-                  type="button"
-                  className="prod-btn prod-btn-primary prod-confirm-write"
-                  disabled={busy}
-                  onClick={() => void executeConfirmedWrite(pendingConfirm.op, pendingConfirm.payload, pendingConfirm.token.previewId, pendingConfirm.taskId, true)}
-                >
-                  Confirm &amp; Write Copy
-                </button>
+                {pendingConfirm.token.existingJobCheckpoint ? (
+                  <>
+                    <button
+                      type="button"
+                      className="prod-btn prod-btn-primary prod-resume-workflow"
+                      disabled={busy}
+                      onClick={() => void runWrite(pendingConfirm.op, { ...pendingConfirm.payload, resume: true, start_over: false }, true)}
+                    >
+                      Resume
+                    </button>
+                    <button
+                      type="button"
+                      className="prod-btn prod-start-over-workflow"
+                      disabled={busy}
+                      onClick={() => void runWrite(pendingConfirm.op, { ...pendingConfirm.payload, resume: false, start_over: true }, true)}
+                    >
+                      Start over
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="prod-btn prod-btn-primary prod-confirm-write"
+                    disabled={busy}
+                    onClick={() => void executeConfirmedWrite(pendingConfirm.op, pendingConfirm.payload, pendingConfirm.token.previewId, pendingConfirm.taskId, true)}
+                  >
+                    Confirm &amp; Write Copy
+                  </button>
+                )}
                 <button
                   type="button"
                   className="prod-btn prod-cancel-write"
@@ -826,13 +911,30 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
               </div>
 
               <h3 style={{ marginTop: 14 }}>Agent Handoff Queue ({handoffs.length})</h3>
-              {handoffs.length === 0 ? (
+              {queueError && (
+                <div role="alert" className="prod-banner prod-banner-error" data-queue-error="true">
+                  Queue error (file preserved unchanged): {queueError}
+                </div>
+              )}
+              {handoffs.length === 0 && !queueError ? (
                 <div className="prod-ws-sub">No agent-proposed production operations waiting for approval.</div>
-              ) : (
+              ) : handoffs.length > 0 && (
                 <table className="prod-table" aria-label="Agent handoff proposals">
-                  <thead><tr><th>ID</th><th>Operation</th><th>Files & Options</th><th>Reason & Losses</th><th>Status</th><th>Action</th></tr></thead>
+                  <thead><tr><th>ID</th><th>Operation</th><th>Files & Options</th><th>Reason, Losses & Warnings</th><th>Status</th><th>Action</th></tr></thead>
                   <tbody>
-                    {handoffs.map((h) => (
+                    {handoffs.map((h) => {
+                      const needsDestructiveConfirm = Boolean(h.requiredConfirmations?.includes('confirm_destructive'))
+                      const destructiveChecked = Boolean(handoffConfirmations[h.id])
+                      const displayStatus = h.expired
+                        ? 'expired'
+                        : h.status === 'interrupted'
+                          ? 'interrupted, check output'
+                          : h.status === 'executed'
+                            ? 'done'
+                            : h.status === 'partly_done'
+                              ? 'partly done'
+                              : h.status
+                      return (
                       <tr key={h.id} data-handoff-id={h.id} data-handoff-status={h.status}>
                         <td className="prod-mono">{h.id}</td>
                         <td>{h.operation}</td>
@@ -850,28 +952,60 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
                           <div className="prod-ws-sub">
                             Fresh Losses: {h.potentialLosses?.length > 0 ? h.potentialLosses.join('; ') : 'None detected'}
                           </div>
+                          {(h.warnings?.length ?? 0) > 0 && (
+                            <div className="prod-ws-sub" data-handoff-warnings="true" style={{ color: '#b7791f' }}>
+                              Warnings: {h.warnings!.join('; ')}
+                            </div>
+                          )}
+                          {(h.stepErrors?.length ?? 0) > 0 && (
+                            <div className="prod-ws-sub" data-handoff-step-errors="true" style={{ color: '#c0392b' }}>
+                              Step errors: {h.stepErrors!.join('; ')}
+                            </div>
+                          )}
+                          {needsDestructiveConfirm && h.status === 'pending' && (
+                            <label className="prod-ws-sub" style={{ display: 'block', marginTop: 4 }}>
+                              <input
+                                type="checkbox"
+                                checked={destructiveChecked}
+                                onChange={(e) => setHandoffConfirmations((prev) => ({ ...prev, [h.id]: e.target.checked }))}
+                              /> Confirm destructive operation (required)
+                            </label>
+                          )}
+                          {h.resolutionNote && h.status !== 'pending' && (
+                            <div className="prod-ws-sub">Note: {h.resolutionNote}</div>
+                          )}
                           {h.previewError && (
                             <div className="prod-ws-sub" style={{ color: '#c0392b' }}>Blocked: {h.previewError}</div>
                           )}
                         </td>
-                        <td>{h.expired ? 'expired' : h.status}</td>
+                        <td>{displayStatus}</td>
                         <td>
                           {h.status === 'pending' && (
                             <>
                               <button
                                 type="button"
                                 className="prod-btn prod-btn-primary prod-handoff-approve"
-                                disabled={busy || Boolean(h.expired) || Boolean(h.previewError) || !h.approvalDigest}
-                                onClick={() => void resolveHandoff(h.id, 'approved', h.approvalDigest)}
+                                disabled={busy || Boolean(h.expired) || Boolean(h.previewError) || !h.approvalDigest || (needsDestructiveConfirm && !destructiveChecked)}
+                                onClick={() => void resolveHandoff(h.id, 'approved', h.approvalDigest, needsDestructiveConfirm ? { confirm_destructive: destructiveChecked } : undefined)}
                               >
                                 Approve &amp; Run
                               </button>{' '}
                               <button type="button" className="prod-btn prod-btn-danger prod-handoff-reject" disabled={busy} onClick={() => void resolveHandoff(h.id, 'rejected')}>Reject</button>
                             </>
                           )}
+                          {h.status === 'interrupted' && (
+                            <button
+                              type="button"
+                              className="prod-btn prod-handoff-dismiss"
+                              disabled={busy}
+                              onClick={() => void resolveHandoff(h.id, 'dismiss')}
+                            >
+                              Dismiss
+                            </button>
+                          )}
                         </td>
                       </tr>
-                    ))}
+                    )})}
                   </tbody>
                 </table>
               )}

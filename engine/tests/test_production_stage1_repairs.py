@@ -125,10 +125,10 @@ def test_b13_workflow_refuse_never_overwrites_existing_report_or_checkpoint(tmp_
     existing_report = out_dir / "stmt_qc_report.json"
     existing_report.write_text('{"keep": "user-data"}\n', encoding="utf-8")
 
-    res = run_workflow("produce-final-qc-report", [src], out_dir, collision_policy="refuse")
+    # E6: Under collision_policy="refuse", preflight refuses BEFORE writing any file
+    with pytest.raises(ProductionRefusal, match="OUTPUT_EXISTS"):
+        run_workflow("produce-final-qc-report", [src], out_dir, collision_policy="refuse")
     assert existing_report.read_text(encoding="utf-8") == '{"keep": "user-data"}\n'
-    assert res["logs"][0]["status"] == "error"
-    assert "OUTPUT_EXISTS" in res["logs"][0]["error"]
 
     # Existing checkpoint file must also be refused when not resuming under refuse policy
     ckpt = tmp_path / "existing.ckpt.json"

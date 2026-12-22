@@ -31,7 +31,11 @@ import {
   type ProductionInspectOp,
   type ProductionWriteOp
 } from '../shared/production'
-import { mutateProductionHandoffs, readProductionHandoffs } from '../shared/production-handoff'
+import {
+  mutateProductionHandoffs,
+  readProductionHandoffsStrict,
+  reconcileInterruptedHandoffs
+} from '../shared/production-handoff'
 import {
   canonicalizeAndHashOperation,
   resolveApprovedOutputPath,
@@ -55,6 +59,7 @@ interface HeldMcpPreview {
   rawWriteFilePairs: PathPair[]
   rawWriteDirPairs: PathPair[]
   resumeEnabled: boolean
+  startOverEnabled: boolean
   primarySha256: string
   createdAt: number
 }
@@ -69,15 +74,16 @@ function errorResult(message: string): { isError: true; content: Array<{ type: '
 
 function prepareOperation(operation: ProductionWriteOp, merged: Record<string, unknown>, roots: string[]) {
   const resumeEnabled = operation === 'production_workflow_run' && merged.resume === true
+  const startOverEnabled = operation === 'production_workflow_run' && merged.start_over === true
   const prepared = canonicalizeAndHashOperation(operation, merged, {
     resolveRead: (raw) => resolveApprovedReadFile(raw, roots),
     resolveWriteFile: (raw, key) =>
       resolveApprovedOutputPath(raw, roots, 'file', {
-        allowExistingRegularFile: key === 'checkpoint_path' && resumeEnabled
+        allowExistingRegularFile: key === 'checkpoint_path' && (resumeEnabled || startOverEnabled)
       }),
-    resolveWriteDir: (raw) => resolveApprovedOutputPath(raw, roots, 'dir', { allowExistingDirSymlink: false })
+    resolveWriteDir: (raw) => resolveApprovedOutputPath(raw, roots, 'dir', { allowExistingDirSymlink: true })
   })
-  return { ...prepared, resumeEnabled }
+  return { ...prepared, resumeEnabled, startOverEnabled }
 }
 
 export function registerProductionMcpTools(server: McpServer, deps: ProductionMcpDeps): void {
@@ -203,7 +209,8 @@ export function registerProductionMcpTools(server: McpServer, deps: ProductionMc
           rawReadPairs,
           rawWriteFilePairs,
           rawWriteDirPairs,
-          resumeEnabled
+          resumeEnabled,
+          startOverEnabled
         } = prepareOperation(operation, merged, roots)
 
         const enginePrev = await deps.runEngine({
@@ -222,7 +229,10 @@ export function registerProductionMcpTools(server: McpServer, deps: ProductionMc
           willChange: string[]
           potentialLosses: string[]
           warnings?: string[]
+          stepErrors?: string[]
+          requiredConfirmations?: string[]
           checkpointPath?: string
+          existingJobCheckpoint?: Record<string, unknown>
           lossInventory?: Record<string, unknown>
           emptyGroups?: unknown[]
           zeroPageDocuments?: unknown[]
@@ -243,6 +253,7 @@ export function registerProductionMcpTools(server: McpServer, deps: ProductionMc
           rawWriteFilePairs,
           rawWriteDirPairs,
           resumeEnabled,
+          startOverEnabled,
           primarySha256: primarySha,
           createdAt: Date.now()
         })
@@ -255,7 +266,10 @@ export function registerProductionMcpTools(server: McpServer, deps: ProductionMc
           willChange: pData.willChange ?? [],
           potentialLosses: pData.potentialLosses ?? [],
           warnings: pData.warnings ?? [],
+          stepErrors: pData.stepErrors ?? [],
+          requiredConfirmations: pData.requiredConfirmations ?? [],
           ...(pData.checkpointPath ? { checkpointPath: pData.checkpointPath } : {}),
+          ...(pData.existingJobCheckpoint ? { existingJobCheckpoint: pData.existingJobCheckpoint } : {}),
           ...(pData.lossInventory ? { lossInventory: pData.lossInventory } : {}),
           ...(pData.emptyGroups ? { emptyGroups: pData.emptyGroups } : {}),
           ...(pData.zeroPageDocuments ? { zeroPageDocuments: pData.zeroPageDocuments } : {}),
@@ -301,15 +315,16 @@ export function registerProductionMcpTools(server: McpServer, deps: ProductionMc
           }
         }
         for (const pair of held.rawWriteFilePairs) {
+          // R3: Compare resolved path with resolved canonical checkpoint_path (handles /tmp -> /private/tmp!)
           const live = resolveApprovedOutputPath(pair.raw, roots, 'file', {
-            allowExistingRegularFile: held.resumeEnabled && pair.raw === held.canonicalArgs.checkpoint_path
+            allowExistingRegularFile: (held.resumeEnabled || held.startOverEnabled) && pair.resolved === held.canonicalArgs.checkpoint_path
           })
           if (live !== pair.resolved) {
             return errorResult(`PATH_CHANGED: Output path redirected after preview (${path.basename(pair.raw)}).`)
           }
         }
         for (const pair of held.rawWriteDirPairs) {
-          const live = resolveApprovedOutputPath(pair.raw, roots, 'dir', { allowExistingDirSymlink: false })
+          const live = resolveApprovedOutputPath(pair.raw, roots, 'dir', { allowExistingDirSymlink: true })
           if (live !== pair.resolved) {
             return errorResult(`PATH_CHANGED: Output folder redirected after preview (${path.basename(pair.raw)}).`)
           }
@@ -330,6 +345,11 @@ export function registerProductionMcpTools(server: McpServer, deps: ProductionMc
           approved_output_roots: roots
         })
         if (!res.ok) return errorResult(res.error ?? `${held.operation} failed.`)
+        const outObj = res.result as Record<string, unknown> | undefined
+        if (outObj && outObj.runStatus === 'failed') {
+          const failedList = Array.isArray(outObj.failedFiles) ? outObj.failedFiles.join(', ') : ''
+          return errorResult(`failed: ${held.operation} failed for all files${failedList ? ` (${failedList})` : ''}.`)
+        }
         return textResult(res.result)
       } catch (err) {
         return errorResult(String(err))
@@ -376,6 +396,9 @@ export function registerProductionMcpTools(server: McpServer, deps: ProductionMc
           destination: string
           willChange: string[]
           potentialLosses: string[]
+          warnings?: string[]
+          stepErrors?: string[]
+          requiredConfirmations?: string[]
         }
         const primaryPath = typeof canonicalArgs.path === 'string' ? canonicalArgs.path : Object.keys(inputHashes)[0] ?? ''
         const primarySha = (primaryPath && inputHashes[primaryPath]) || Object.values(inputHashes)[0] || ''
@@ -390,6 +413,9 @@ export function registerProductionMcpTools(server: McpServer, deps: ProductionMc
           inputHashes,
           willChange: pData.willChange ?? [],
           potentialLosses: pData.potentialLosses ?? [],
+          warnings: pData.warnings ?? [],
+          stepErrors: pData.stepErrors ?? [],
+          requiredConfirmations: pData.requiredConfirmations ?? [],
           params: canonicalArgs,
           reason,
           proposedAt: new Date().toISOString(),
@@ -413,7 +439,9 @@ export function registerProductionMcpTools(server: McpServer, deps: ProductionMc
       inputSchema: {}
     },
     async () => {
-      return textResult({ proposals: readProductionHandoffs() })
+      const res = reconcileInterruptedHandoffs()
+      if (!res.ok) return errorResult(res.error)
+      return textResult({ proposals: res.items })
     }
   )
 }

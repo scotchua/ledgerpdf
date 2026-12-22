@@ -6,6 +6,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import tempfile
@@ -213,6 +214,47 @@ _CHECKPOINT_KIND = "ledgerpdf_workflow_checkpoint"
 _MAX_CHECKPOINT_BYTES = 8 * 1024 * 1024
 
 
+def default_checkpoint_path(out_dir: Path, workflow_key: str, input_fingerprints: list[dict[str, Any]]) -> Path:
+    """E1: Derive a default checkpoint filename from workflow id and sorted input fingerprints."""
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", workflow_key).strip("_")[:36] or "wf"
+    norm_fps = sorted(
+        (str(x.get("sha256", "")).lower(), int(x.get("dev", -1)), int(x.get("ino", -1)))
+        for x in input_fingerprints
+        if isinstance(x, dict)
+    )
+    job_hash = sha256(json.dumps(norm_fps, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+    return out_dir / f".workflow-checkpoint-{slug}-{job_hash}.json"
+
+
+def inspect_job_checkpoint(
+    out_dir: Path,
+    workflow_key: str,
+    input_fingerprints: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Return metadata if a valid unfinished default checkpoint exists for this exact job."""
+    ckpt = default_checkpoint_path(out_dir, workflow_key, input_fingerprints)
+    if not os.path.lexists(ckpt) or os.path.islink(ckpt):
+        return None
+    try:
+        raw_bytes, _ = _read_regular_file_bytes(ckpt)
+        saved = json.loads(raw_bytes.decode("utf-8"))
+    except Exception:
+        return None
+    if (
+        not isinstance(saved, dict)
+        or saved.get("kind") != _CHECKPOINT_KIND
+        or saved.get("workflowId") != workflow_key
+        or not _fingerprints_match(saved.get("inputFingerprints"), input_fingerprints)
+        or not isinstance(saved.get("completed"), dict)
+    ):
+        return None
+    return {
+        "path": str(ckpt),
+        "completedCount": len(saved["completed"]),
+        "totalInputs": len(input_fingerprints),
+    }
+
+
 def _file_fingerprint(file_path: Path, digest: str) -> dict[str, Any]:
     st = os.stat(file_path)
     return {"sha256": digest.lower(), "dev": int(st.st_dev), "ino": int(st.st_ino)}
@@ -255,19 +297,25 @@ def validate_and_load_checkpoint(
     input_fingerprints: list[dict[str, Any]],
     *,
     resume: bool,
+    start_over: bool = False,
     dry_run: bool,
-) -> tuple[Path, dict[str, dict[str, Any]], tuple[int, int] | None]:
-    """Strict S3 checkpoint guard across ALL collision policies (refuse, skip, suffix).
+) -> tuple[Path, dict[str, dict[str, Any]], tuple[int, int] | None, dict[str, Any]]:
+    """Strict S3/E1 checkpoint guard across ALL collision policies (refuse, skip, suffix).
 
-    An existing file at `checkpoint_path` may be replaced ONLY when `resume=True` AND
-    it is a valid LedgerPDF checkpoint for the exact same workflow AND exact same input
-    files (compared by sha256/dev/ino, never path spelling). Otherwise refuse.
+    An existing file at `checkpoint_path` may be replaced ONLY when (`resume=True` OR
+    `start_over=True`) AND it is a valid LedgerPDF checkpoint for the exact same workflow
+    AND exact same input files (compared by sha256/dev/ino, never path spelling).
+    Caller-named existing non-checkpoint or mismatched files are always refused.
     """
-    raw_ckpt = str(checkpoint_path) if checkpoint_path else str(out_dir / ".workflow-checkpoint.json")
+    raw_ckpt = (
+        str(checkpoint_path)
+        if checkpoint_path
+        else str(default_checkpoint_path(out_dir, workflow_key, input_fingerprints))
+    )
     require_absolute_path(raw_ckpt, label="Checkpoint path")
     norm_ckpt = os.path.normpath(raw_ckpt)
     ckpt_name = os.path.basename(norm_ckpt)
-    parent_dir = safe_output_dir(os.path.dirname(norm_ckpt), create=not dry_run, allow_existing_symlink=False)
+    parent_dir = safe_output_dir(os.path.dirname(norm_ckpt), create=not dry_run, allow_existing_symlink=True)
     ckpt_file = parent_dir / ckpt_name
 
     # Never follow a symlink or dangling symlink at checkpoint_path
@@ -286,16 +334,16 @@ def validate_and_load_checkpoint(
             raise ProductionRefusal("OVERWRITE_REFUSED", f"Checkpoint path cannot match an input file: {ckpt_name}")
 
     if not os.path.lexists(ckpt_file):
-        return ckpt_file, {}, None
+        return ckpt_file, {}, None, {}
 
     # Existing file at checkpoint_path!
     l_st = os.lstat(ckpt_file)
     if not stat.S_ISREG(l_st.st_mode):
         raise ProductionRefusal("INVALID_CHECKPOINT", f"Existing checkpoint path is not a regular file: {ckpt_name}")
-    if not resume:
+    if not resume and not start_over:
         raise ProductionRefusal(
             "OUTPUT_EXISTS",
-            f"Existing file at checkpoint path refused (use resume=true only with a matching checkpoint): {ckpt_name}",
+            f"Existing file at checkpoint path refused (use resume=true or start_over=true with a matching checkpoint): {ckpt_name}",
         )
 
     raw_bytes, stat_key = _read_regular_file_bytes(ckpt_file)
@@ -318,7 +366,9 @@ def validate_and_load_checkpoint(
     completed = saved.get("completed")
     if not isinstance(completed, dict):
         raise ProductionRefusal("INVALID_CHECKPOINT", f"Checkpoint completed map is invalid: {ckpt_name}")
-    return ckpt_file, dict(completed), stat_key
+    if start_over:
+        return ckpt_file, {}, stat_key, {}
+    return ckpt_file, dict(completed), stat_key, saved
 
 
 def _write_checkpoint_atomic(
@@ -369,6 +419,79 @@ def _write_checkpoint_atomic(
     return (int(new_st.st_dev), int(new_st.st_ino))
 
 
+def _preflight_workflow_refuse_outputs(
+    out_dir: Path,
+    files: list[Path],
+    steps: list[dict[str, Any]],
+    *,
+    has_assemble: bool,
+    filename_prefix: str,
+    filename_suffix: str,
+) -> None:
+    """E6: Under collision_policy='refuse', check EVERY planned output filename before writing file 1."""
+    planned: set[str] = set()
+
+    def _check(name: str) -> None:
+        dest = out_dir / name
+        if os.path.islink(dest):
+            raise ProductionRefusal("SYMLINK_REFUSED", f"Refusing to write through symlink: {name}")
+        if os.path.lexists(dest):
+            raise ProductionRefusal("OUTPUT_EXISTS", f"Destination already exists: {name}")
+        fold = os.path.normcase(name)
+        if fold in planned:
+            raise ProductionRefusal("DUPLICATE_OUTPUT_NAME", f"Duplicate planned workflow output name: {name}")
+        planned.add(fold)
+
+    if has_assemble:
+        _check(f"{filename_prefix}assembled{filename_suffix}.pdf")
+        for s in steps:
+            if s.get("type") == "optimize":
+                _check(f"{filename_prefix}assembled_opt{filename_suffix}.pdf")
+            elif s.get("type") == "marks":
+                _check(f"{filename_prefix}assembled_marked{filename_suffix}.pdf")
+        return
+
+    report_types = ("space_audit", "classify", "detect_blanks", "inventory", "standards_report", "qc_report")
+    pdf_types = ("optimize", "normalize", "marks", "bates", "pdfa", "cleanup", "accessibility_repair")
+    for f in files:
+        for si, step in enumerate(steps):
+            stype = step["type"]
+            if stype in pdf_types:
+                _check(f"{filename_prefix}{f.stem}{filename_suffix}_s{si}.pdf")
+            elif stype in report_types:
+                _check(f"{filename_prefix}{f.stem}_{stype}.json")
+
+
+def _compute_run_status(
+    logs: list[dict[str, Any]],
+    *,
+    paused: bool,
+    cancelled: bool,
+) -> tuple[str, list[str], list[str], int, int]:
+    """R2: Unified status wording: 'done' only if every file succeeded; else 'partly done' or 'failed'."""
+    failed_files: list[str] = []
+    written_files: list[str] = []
+    succeeded = 0
+    for entry in logs:
+        st = entry.get("status")
+        if st == "error":
+            failed_files.append(str(entry.get("file", "unknown")))
+        elif st in ("completed", "resumed_skipped", "skipped_condition"):
+            succeeded += 1
+        for of in (entry.get("outputFiles") or []):
+            op = of.get("outputPath")
+            if op:
+                written_files.append(str(op))
+    failed_count = len(failed_files)
+    if failed_count == 0 and not paused and not cancelled:
+        run_status = "done"
+    elif succeeded > 0:
+        run_status = "partly done"
+    else:
+        run_status = "failed"
+    return run_status, failed_files, written_files, succeeded, failed_count
+
+
 def run_workflow(
     workflow_id_or_def: str | dict[str, Any],
     input_paths: list[str | Path],
@@ -381,6 +504,7 @@ def run_workflow(
     section_title: str = "Engagement",
     checkpoint_path: str | Path | None = None,
     resume: bool = False,
+    start_over: bool = False,
     max_files: int | None = None,
     cancel_flag_path: str | Path | None = None,
     expected_sha256s: dict[str, str] | None = None,
@@ -395,7 +519,8 @@ def run_workflow(
         raise ProductionRefusal("UNKNOWN_WORKFLOW", f"Unknown workflow: {workflow_id_or_def!r}")
     workflow_key = workflow_id_or_def if isinstance(workflow_id_or_def, str) else str(wf.get("id") or wf.get("name") or "custom")
 
-    out_dir = safe_output_dir(output_dir, create=not dry_run, allow_existing_symlink=False)
+    # R6: resolve output_dir symlink in full and allow when target is inside approved roots
+    out_dir = safe_output_dir(output_dir, create=not dry_run, allow_existing_symlink=True)
     files: list[Path] = []
     file_shas: dict[Path, str] = {}
     input_fingerprints: list[dict[str, Any]] = []
@@ -415,13 +540,14 @@ def run_workflow(
     if not preflight["ok"]:
         raise ProductionRefusal("LOW_DISK_SPACE", "Insufficient free disk space for batch workflow.")
 
-    ckpt_file, completed_shas, ckpt_stat_key = validate_and_load_checkpoint(
+    ckpt_file, completed_shas, ckpt_stat_key, saved_ckpt_meta = validate_and_load_checkpoint(
         checkpoint_path,
         out_dir,
         workflow_key,
         files,
         input_fingerprints,
         resume=resume,
+        start_over=start_over,
         dry_run=dry_run,
     )
 
@@ -429,21 +555,35 @@ def run_workflow(
         plan = []
         for f in files:
             cond_ok = _check_condition(wf.get("condition"), f) if f.is_file() else False
-            plan.append({"input": f.name, "exists": f.is_file(), "conditionMet": cond_ok, "steps": [s["type"] for s in wf["steps"]]})
-        return {"dryRun": True, "workflow": wf.get("name", ""), "checkpointPath": str(ckpt_file), "preflight": preflight, "plan": plan}
+            plan.append({"input": f.name, "sourcePath": str(f), "exists": f.is_file(), "conditionMet": cond_ok, "steps": [s["type"] for s in wf["steps"]]})
+        return {"dryRun": True, "workflow": wf.get("name", ""), "runStatus": "done", "checkpointPath": str(ckpt_file), "preflight": preflight, "plan": plan}
 
     steps = list(wf["steps"])
+    has_assemble = any(s.get("type") == "assemble" for s in steps)
+
+    # E6: preflight ALL planned output filenames BEFORE writing file 1 under collision_policy="refuse"
+    if collision_policy == "refuse":
+        _preflight_workflow_refuse_outputs(
+            out_dir,
+            files,
+            steps,
+            has_assemble=has_assemble,
+            filename_prefix=filename_prefix,
+            filename_suffix=filename_suffix,
+        )
+
     logs: list[dict[str, Any]] = []
     processed = 0
     paused = False
     cancelled = False
-    bates_cursor = 1
+    bates_cursor = int(saved_ckpt_meta.get("batesCursor", 1)) if resume and isinstance(saved_ckpt_meta, dict) else 1
 
     # Handle assemble workflows across all files as one unit
-    has_assemble = any(s.get("type") == "assemble" for s in steps)
     if has_assemble:
         asm_step = next(s for s in steps if s.get("type") == "assemble")
         asm_dest = _resolve_dest(out_dir, f"{filename_prefix}assembled{filename_suffix}.pdf", collision_policy)
+        asm_provenance: dict[str, Any] = {}
+        final_output_files: list[dict[str, Any]] = []
         if asm_dest is not None:
             asm_items = [
                 {"kind": "document", "sourcePath": str(f), **({"expectedSha256": file_shas[f]} if f in file_shas else {})}
@@ -453,8 +593,10 @@ def run_workflow(
             cur_sha: str | None = None
             res = assemble_documents(asm_items, cur_path, title=wf.get("name", "Package"), include_toc=bool(asm_step.get("includeToc", True)), include_index=bool(asm_step.get("includeIndex", False)))
             cur_sha = res.get("outputSha256")
+            asm_provenance = res.get("provenance") or {}
             step_logs = [{"step": "assemble", "result": res}]
-            for s in steps:
+            final_output_files.append({"step": "assemble", "stepIndex": 0, "outputPath": str(cur_path)})
+            for si_s, s in enumerate(steps):
                 if s.get("type") == "optimize":
                     opt_dest = _resolve_dest(out_dir, f"{filename_prefix}assembled_opt{filename_suffix}.pdf", collision_policy)
                     if opt_dest:
@@ -462,6 +604,7 @@ def run_workflow(
                         step_logs.append({"step": "optimize", "result": r2})
                         cur_path = opt_dest
                         cur_sha = r2.get("outputSha256")
+                        final_output_files.append({"step": "optimize", "stepIndex": si_s, "outputPath": str(cur_path)})
                 elif s.get("type") == "marks":
                     mk_dest = _resolve_dest(out_dir, f"{filename_prefix}assembled_marked{filename_suffix}.pdf", collision_policy)
                     if mk_dest:
@@ -469,16 +612,24 @@ def run_workflow(
                         step_logs.append({"step": "marks", "result": r2})
                         cur_path = mk_dest
                         cur_sha = r2.get("outputSha256")
-            logs.append({"file": cur_path.name, "status": "completed", "steps": step_logs})
+                        final_output_files.append({"step": "marks", "stepIndex": si_s, "outputPath": str(cur_path)})
+            logs.append({"file": cur_path.name, "status": "completed", "steps": step_logs, "outputFiles": final_output_files})
             processed = len(files)
+        run_status, failed_files, written_files, succeeded_cnt, failed_cnt = _compute_run_status(logs, paused=False, cancelled=False)
         return {
             "dryRun": False,
             "workflow": wf.get("name", ""),
-            "status": "completed",
+            "status": "completed" if run_status == "done" else run_status,
+            "runStatus": run_status,
+            "failedFiles": failed_files,
+            "writtenFiles": written_files,
+            "succeededCount": succeeded_cnt,
+            "failedCount": failed_cnt,
             "processedFiles": processed,
             "paused": False,
             "cancelled": False,
             "checkpointPath": str(ckpt_file),
+            "provenance": asm_provenance,
             "preflight": preflight,
             "logs": logs,
         }
@@ -491,24 +642,25 @@ def run_workflow(
             paused = True
             break
         if not f.is_file():
-            logs.append({"file": f.name, "status": "error", "error": "MISSING_SOURCE"})
+            logs.append({"file": f.name, "sourceIndex": idx, "sourcePath": str(f), "status": "error", "error": "MISSING_SOURCE"})
             continue
         # S8: Always verify exact SHA-256 captured during initial verification (never re-trust mutated bytes!)
         expected_f_sha = file_shas.get(f)
         try:
             _cur_bytes, f_sha = read_snapshot(f, expected_sha256=expected_f_sha, operation="Workflow step input")
         except ProductionRefusal as exc:
-            logs.append({"file": f.name, "status": "error", "error": str(exc)})
+            logs.append({"file": f.name, "sourceIndex": idx, "sourcePath": str(f), "status": "error", "error": str(exc)})
             continue
         ckpt_key = f"{f.resolve()}::{f_sha}"
         if ckpt_key in completed_shas:
-            logs.append({"file": f.name, "status": "resumed_skipped", "previous": completed_shas[ckpt_key]})
+            logs.append({"file": f.name, "sourceIndex": idx, "sourcePath": str(f), "sourceSha256": f_sha, "status": "resumed_skipped", "previous": completed_shas[ckpt_key]})
             continue
         if not _check_condition(wf.get("condition"), f):
-            logs.append({"file": f.name, "status": "skipped_condition", "condition": wf.get("condition")})
+            logs.append({"file": f.name, "sourceIndex": idx, "sourcePath": str(f), "sourceSha256": f_sha, "status": "skipped_condition", "condition": wf.get("condition"), "outputFiles": []})
             continue
 
         t0 = time.perf_counter()
+        output_files: list[dict[str, Any]] = []
         try:
             cur_file = f
             cur_sha = f_sha
@@ -522,6 +674,7 @@ def run_workflow(
                     r = optimize_pdf(cur_file, dest, profile=str(step.get("profile", "email")), options=step.get("options"), expected_sha256=cur_sha)
                     cur_file = dest
                     cur_sha = r.get("outputSha256")
+                    output_files.append({"step": stype, "stepIndex": si, "outputPath": str(dest)})
                     step_results.append({"step": stype, "afterBytes": r["afterBytes"], "savingsPercent": r["savingsPercent"]})
                 elif stype == "normalize":
                     dest = _resolve_dest(out_dir, f"{filename_prefix}{f.stem}{filename_suffix}_s{si}.pdf", collision_policy)
@@ -530,6 +683,7 @@ def run_workflow(
                     r = normalize_page_sizes(cur_file, dest, target_size=step.get("targetSize", "letter"), auto_orientation=bool(step.get("autoOrientation", True)), printer_safe_margin_pt=float(step.get("printerSafeMarginPt", 0.0)), expected_sha256=cur_sha)
                     cur_file = dest
                     cur_sha = r.get("outputSha256")
+                    output_files.append({"step": stype, "stepIndex": si, "outputPath": str(dest)})
                     step_results.append({"step": stype, "pagesNormalized": r["pagesNormalized"]})
                 elif stype == "marks":
                     dest = _resolve_dest(out_dir, f"{filename_prefix}{f.stem}{filename_suffix}_s{si}.pdf", collision_policy)
@@ -538,6 +692,7 @@ def run_workflow(
                     r = apply_production_marks(cur_file, dest, header_footer=step.get("headerFooter"), watermark=step.get("watermark"), section_title=section_title, expected_sha256=cur_sha)
                     cur_file = dest
                     cur_sha = r.get("outputSha256")
+                    output_files.append({"step": stype, "stepIndex": si, "outputPath": str(dest)})
                     step_results.append({"step": stype, "pagesMarked": r["pagesMarked"], "collisionCount": r["collisionCount"]})
                 elif stype == "bates":
                     dest = _resolve_dest(out_dir, f"{filename_prefix}{f.stem}{filename_suffix}_s{si}.pdf", collision_policy)
@@ -547,6 +702,7 @@ def run_workflow(
                     bates_cursor = int(r["batesNextStart"])
                     cur_file = dest
                     cur_sha = r.get("outputSha256")
+                    output_files.append({"step": stype, "stepIndex": si, "outputPath": str(dest)})
                     step_results.append({"step": stype, "batesStart": r["batesStart"], "batesEnd": r["batesEnd"]})
                 elif stype == "pdfa":
                     dest = _resolve_dest(out_dir, f"{filename_prefix}{f.stem}{filename_suffix}_s{si}.pdf", collision_policy)
@@ -555,6 +711,7 @@ def run_workflow(
                     r = convert_pdfa(cur_file, dest, profile=str(step.get("profile", "pdfa-2b")), expected_sha256=cur_sha)
                     cur_file = dest
                     cur_sha = r.get("outputSha256")
+                    output_files.append({"step": stype, "stepIndex": si, "outputPath": str(dest)})
                     step_results.append({"step": stype, "structuralChecksPassed": r["structuralChecksPassed"], "validator": r["independentValidator"]["status"]})
                 elif stype == "cleanup":
                     dest = _resolve_dest(out_dir, f"{filename_prefix}{f.stem}{filename_suffix}_s{si}.pdf", collision_policy)
@@ -563,6 +720,7 @@ def run_workflow(
                     r = apply_scan_cleanup(cur_file, dest, options=step.get("options"), confirm_destructive=bool(step.get("confirmDestructive", False)), expected_sha256=cur_sha)
                     cur_file = dest
                     cur_sha = r.get("outputSha256")
+                    output_files.append({"step": stype, "stepIndex": si, "outputPath": str(dest)})
                     step_results.append({"step": stype, "pages": len(r["pages"])})
                 elif stype == "accessibility_repair":
                     dest = _resolve_dest(out_dir, f"{filename_prefix}{f.stem}{filename_suffix}_s{si}.pdf", collision_policy)
@@ -571,6 +729,7 @@ def run_workflow(
                     r = repair_accessibility(cur_file, dest, expected_sha256=cur_sha)
                     cur_file = dest
                     cur_sha = r.get("outputSha256")
+                    output_files.append({"step": stype, "stepIndex": si, "outputPath": str(dest)})
                     step_results.append({"step": stype, "beforeErrors": r["beforeErrors"], "afterErrors": r["afterErrors"]})
                 elif stype == "extract_attachments":
                     # S2: explicitly refuse symlinked or escaping `<stem>_attachments` folder!
@@ -594,14 +753,24 @@ def run_workflow(
                     if rep_dest is None:
                         continue
                     published_rep = publish_new_bytes(rep_dest, json.dumps(rep, indent=2).encode("utf-8") + b"\n")
+                    output_files.append({"step": stype, "stepIndex": si, "outputPath": str(published_rep)})
                     step_results.append({"step": stype, "reportPath": published_rep})
 
-            entry = {"file": f.name, "status": "completed", "elapsedMs": round((time.perf_counter() - t0) * 1000, 1), "steps": step_results}
+            entry = {
+                "file": f.name,
+                "sourceIndex": idx,
+                "sourcePath": str(f),
+                "sourceSha256": f_sha,
+                "status": "completed",
+                "elapsedMs": round((time.perf_counter() - t0) * 1000, 1),
+                "outputFiles": output_files,
+                "steps": step_results,
+            }
             logs.append(entry)
             completed_shas[ckpt_key] = {"file": f.name, "sha256": f_sha, "steps": step_results}
             processed += 1
         except Exception as exc:
-            logs.append({"file": f.name, "status": "error", "error": str(exc)})
+            logs.append({"file": f.name, "sourceIndex": idx, "sourcePath": str(f), "sourceSha256": f_sha, "status": "error", "error": str(exc), "outputFiles": output_files})
 
         ckpt_stat_key = _write_checkpoint_atomic(
             ckpt_file,
@@ -611,15 +780,33 @@ def run_workflow(
                 "workflowId": workflow_key,
                 "workflow": wf.get("name", ""),
                 "inputFingerprints": input_fingerprints,
+                "batesCursor": bates_cursor,
                 "completed": completed_shas,
             },
             expected_stat_key=ckpt_stat_key,
         )
 
+    run_status, failed_files, written_files, succeeded_cnt, failed_cnt = _compute_run_status(logs, paused=paused, cancelled=cancelled)
+
+    # E1: Remove the run's own default checkpoint automatically after EVERY file succeeds!
+    if checkpoint_path is None and run_status == "done" and not paused and not cancelled and ckpt_stat_key is not None:
+        try:
+            cur_st = os.lstat(ckpt_file)
+            if not os.path.islink(ckpt_file) and (int(cur_st.st_dev), int(cur_st.st_ino)) == ckpt_stat_key:
+                ckpt_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    legacy_status = "cancelled" if cancelled else ("paused" if paused else ("completed" if run_status == "done" else run_status))
     return {
         "dryRun": False,
         "workflow": wf.get("name", ""),
-        "status": "cancelled" if cancelled else ("paused" if paused else "completed"),
+        "status": legacy_status,
+        "runStatus": run_status,
+        "failedFiles": failed_files,
+        "writtenFiles": written_files,
+        "succeededCount": succeeded_cnt,
+        "failedCount": failed_cnt,
         "processedFiles": processed,
         "paused": paused,
         "cancelled": cancelled,

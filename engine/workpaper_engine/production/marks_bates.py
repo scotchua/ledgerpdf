@@ -559,8 +559,8 @@ def plan_bates_batch_outputs(
     *,
     create_dir: bool = False,
 ) -> tuple[Path, list[Path]]:
-    """Validate output_dir and EVERY Bates batch destination BEFORE writing any file (S11)."""
-    out_dir = safe_output_dir(output_dir, create=create_dir, allow_existing_symlink=False)
+    """Validate output_dir and EVERY Bates batch destination BEFORE writing any file (S11, R6)."""
+    out_dir = safe_output_dir(output_dir, create=create_dir, allow_existing_symlink=True)
     planned: list[Path] = []
     seen_names: set[str] = set()
     for i, doc in enumerate(documents):
@@ -614,6 +614,8 @@ def apply_bates_batch(
             expected_sha256=doc.get("expectedSha256"),
         )
         manifest.append({
+            "sourceIndex": i,
+            "sourcePath": str(src.resolve()),
             "sourceName": src.name,
             "outputPath": res["outputPath"],
             "outputSha256": res["outputSha256"],

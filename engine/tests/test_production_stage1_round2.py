@@ -380,12 +380,16 @@ def test_s4_assembly_uses_items_refuses_children_and_reports_empty_and_zero_page
             {"kind": "document", "sourcePath": str(d2), "title": "IS"},
         ]},
         {"kind": "group", "title": "Empty Section", "items": []},
-        {"kind": "document", "sourcePath": str(d2), "title": "ZeroPageDoc", "pageOrder": [999]},
     ], out, include_toc=True)
     assert res["documentsAssembled"] == 2, f"Expected 2 grouped docs, got {res['documentsAssembled']}"
     assert res["emptyGroups"], "Empty group should be reported"
-    assert res["zeroPageDocuments"], "Document adding 0 pages should be reported"
-    assert res["warnings"], "Warnings should list empty group and 0-page document"
+    assert res["warnings"], "Warnings should list empty group"
+
+    # E3: Out-of-range pageOrder MUST be refused instead of silently dropping!
+    with pytest.raises(ProductionRefusal, match="INVALID_PAGE_RANGE"):
+        assemble_documents([
+            {"kind": "document", "sourcePath": str(d2), "title": "ZeroPageDoc", "pageOrder": [999]},
+        ], tmp_path / "bad_order.pdf")
 
     # Old `children` key MUST be refused
     with pytest.raises(ProductionRefusal, match="INVALID_ASSEMBLY_ITEM"):

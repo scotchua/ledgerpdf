@@ -53,7 +53,7 @@ ALLOWED_COMMAND_KEYS: dict[str, frozenset[str]] = {
         "include_index", "toc_heading", "description", "cover_note", "collision_policy",
         "exclude_blank_pages", "confirm_destructive", "confirmDestructive", "run_ocr",
         "backend", "workflow_id", "workflow", "filename_prefix", "filename_suffix",
-        "dry_run", "checkpoint_path", "resume", "max_files", "cancel_flag_path",
+        "dry_run", "checkpoint_path", "resume", "start_over", "max_files", "cancel_flag_path",
         "expected_sha256", "expectedSha256", "expected_sha256s", "attachment_expected_sha256",
     }),
     "production_space_analyze": frozenset({"cmd", "path"}),
@@ -141,7 +141,7 @@ ALLOWED_COMMAND_KEYS: dict[str, frozenset[str]] = {
     "production_workflow_run": frozenset({
         "cmd", "workflow_id", "workflow", "input_paths", "output_dir",
         "filename_prefix", "filename_suffix", "collision_policy", "dry_run",
-        "section_title", "checkpoint_path", "resume", "max_files", "cancel_flag_path",
+        "section_title", "checkpoint_path", "resume", "start_over", "max_files", "cancel_flag_path",
         "expected_sha256s",
     }),
 }
@@ -511,6 +511,7 @@ def _dispatch(cmd: str, c: dict[str, Any]) -> Any:
             section_title=str(c.get("section_title") or "Engagement"),
             checkpoint_path=c.get("checkpoint_path"),
             resume=bool(c.get("resume", False)),
+            start_over=bool(c.get("start_over", False)),
             max_files=c.get("max_files"),
             cancel_flag_path=c.get("cancel_flag_path"),
             expected_sha256s=c.get("expected_sha256s"),

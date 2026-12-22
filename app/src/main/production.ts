@@ -54,7 +54,8 @@ import {
   canonicalProposalDigest,
   isHandoffExpired,
   mutateProductionHandoffs,
-  readProductionHandoffs
+  readProductionHandoffsStrict,
+  reconcileInterruptedHandoffs
 } from '../shared/production-handoff'
 import {
   canonicalizeAndHashOperation,
@@ -95,6 +96,7 @@ interface HeldPreview {
   rawWriteDirPairs: PathPair[]
   outputRoots: string[]
   resumeEnabled: boolean
+  startOverEnabled: boolean
 }
 
 interface ShownHandoffSnapshot {
@@ -104,10 +106,14 @@ interface ShownHandoffSnapshot {
   freshDestination: string
   freshWillChange: string[]
   freshLosses: string[]
+  freshWarnings: string[]
+  freshStepErrors: string[]
+  freshRequiredConfirmations: string[]
   proposedAt: string
   reason: string
   operation: ProductionWriteOp
   resumeEnabled: boolean
+  startOverEnabled: boolean
 }
 
 export function productionPrefsFilePath(): string {
@@ -230,7 +236,7 @@ export function registerProductionIpc({
 
   function assertDirGrantedSync(sender: WebContents, rawDir: string): string {
     const g = getGrants(sender)
-    const canon = resolveApprovedOutputPath(rawDir, [...g.selectedDirs], 'dir', { allowExistingDirSymlink: false })
+    const canon = resolveApprovedOutputPath(rawDir, [...g.selectedDirs], 'dir', { allowExistingDirSymlink: true })
     if (!g.selectedDirs.has(canon)) {
       throw new Error('Output folder was not selected in this window.')
     }
@@ -326,12 +332,11 @@ export function registerProductionIpc({
     }
     if (!chosen) return null
     if (!isAbsolutePath(chosen)) throw new Error('RELATIVE_PATH: Output folder path must be absolute.')
-    // Refuse dangling or direct symlinks before creating anything (S2)
+    // R6: Refuse dangling symlinks, allow existing directory symlink after resolving in full
     try {
       const lst = lstatSync(chosen)
-      if (lst.isSymbolicLink()) {
-        if (!existsSync(chosen)) throw new Error('DANGLING_SYMLINK: Output folder is a dangling symlink.')
-        throw new Error('SYMLINK_REFUSED: Output folder cannot be a symlink.')
+      if (lst.isSymbolicLink() && !existsSync(chosen)) {
+        throw new Error('DANGLING_SYMLINK: Output folder is a dangling symlink.')
       }
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
@@ -380,13 +385,14 @@ export function registerProductionIpc({
     const op = operation as ProductionWriteOp
     try {
       const resumeEnabled = op === 'production_workflow_run' && args.resume === true
+      const startOverEnabled = op === 'production_workflow_run' && args.start_over === true
       const { canonicalArgs, inputHashes, rawReadPairs, rawWriteFilePairs, rawWriteDirPairs } = canonicalizeAndHashOperation(
         op,
         args,
         {
           resolveRead: (raw) => assertInputGrantedSync(event.sender, raw),
           resolveWriteFile: (raw, key) =>
-            assertOutputGrantedSync(event.sender, raw, { allowExistingRegularFile: key === 'checkpoint_path' && resumeEnabled }),
+            assertOutputGrantedSync(event.sender, raw, { allowExistingRegularFile: key === 'checkpoint_path' && (resumeEnabled || startOverEnabled) }),
           resolveWriteDir: (raw) => assertDirGrantedSync(event.sender, raw)
         }
       )
@@ -407,7 +413,10 @@ export function registerProductionIpc({
         willChange: string[]
         potentialLosses: string[]
         warnings?: string[]
+        stepErrors?: string[]
+        requiredConfirmations?: string[]
         checkpointPath?: string
+        existingJobCheckpoint?: { path: string; completedCount: number; totalInputs: number }
         lossInventory?: Record<string, unknown>
       }
       const srcPath = typeof canonicalArgs.path === 'string' ? canonicalArgs.path : (Object.keys(inputHashes)[0] ?? '')
@@ -424,7 +433,10 @@ export function registerProductionIpc({
         willChange: pData.willChange ?? [],
         potentialLosses: pData.potentialLosses ?? [],
         warnings: pData.warnings ?? [],
+        stepErrors: pData.stepErrors ?? [],
+        requiredConfirmations: pData.requiredConfirmations ?? [],
         ...(pData.checkpointPath ? { checkpointPath: pData.checkpointPath } : {}),
+        ...(pData.existingJobCheckpoint ? { existingJobCheckpoint: pData.existingJobCheckpoint } : {}),
         ...(pData.lossInventory ? { lossInventory: pData.lossInventory } : {}),
         paramsSummary: Object.keys(canonicalArgs).filter((k) => k !== 'path' && k !== 'output' && k !== 'output_dir').join(', ') || 'defaults',
         createdAt: new Date().toISOString()
@@ -439,7 +451,8 @@ export function registerProductionIpc({
         rawWriteFilePairs,
         rawWriteDirPairs,
         outputRoots,
-        resumeEnabled
+        resumeEnabled,
+        startOverEnabled
       })
       return { ok: true, result: token }
     } catch (err) {
@@ -480,7 +493,7 @@ export function registerProductionIpc({
       const checkArgs = canonicalizeAndHashOperation(op, withoutControl, {
         resolveRead: (raw) => assertInputGrantedSync(event.sender, raw),
         resolveWriteFile: (raw, key) =>
-          assertOutputGrantedSync(event.sender, raw, { allowExistingRegularFile: key === 'checkpoint_path' && held.resumeEnabled }),
+          assertOutputGrantedSync(event.sender, raw, { allowExistingRegularFile: key === 'checkpoint_path' && (held.resumeEnabled || held.startOverEnabled) }),
         resolveWriteDir: (raw) => assertDirGrantedSync(event.sender, raw)
       })
       if (stableArgsJson(checkArgs.canonicalArgs) !== held.comparableJson) {
@@ -499,8 +512,9 @@ export function registerProductionIpc({
         }
       }
       for (const pair of held.rawWriteFilePairs) {
+        // R3: Compare resolved path with resolved canonical checkpoint_path
         const live = assertOutputGrantedSync(event.sender, pair.raw, {
-          allowExistingRegularFile: held.resumeEnabled && pair.raw === held.canonicalArgs.checkpoint_path
+          allowExistingRegularFile: (held.resumeEnabled || held.startOverEnabled) && pair.resolved === held.canonicalArgs.checkpoint_path
         })
         if (live !== pair.resolved) {
           return { ok: false, code: 'PATH_CHANGED', error: `Output path changed after preview: ${path.basename(pair.raw)}` }
@@ -571,7 +585,10 @@ export function registerProductionIpc({
 
   ipcMain.handle('production:handoffList', async (event): Promise<ProductionHandoffView[]> => {
     assertTrusted(event)
-    const items = readProductionHandoffs()
+    // R5 & R7: Reconcile dead-PID running proposals to 'interrupted'; throw on corrupt queue without overwriting!
+    const strict = reconcileInterruptedHandoffs()
+    if (!strict.ok) throw new Error(strict.error)
+    const items = strict.items
     const roots = readApprovedRoots ? await readApprovedRoots() : []
     const views: ProductionHandoffView[] = []
 
@@ -601,13 +618,14 @@ export function registerProductionIpc({
       }
       try {
         const resumeEnabled = item.operation === 'production_workflow_run' && item.params?.resume === true
+        const startOverEnabled = item.operation === 'production_workflow_run' && item.params?.start_over === true
         const { canonicalArgs, inputHashes: freshHashes } = canonicalizeAndHashOperation(item.operation, item.params, {
           resolveRead: (raw) => resolveApprovedReadFile(raw, roots),
           resolveWriteFile: (raw, key) =>
             resolveApprovedOutputPath(raw, roots, 'file', {
-              allowExistingRegularFile: key === 'checkpoint_path' && resumeEnabled
+              allowExistingRegularFile: key === 'checkpoint_path' && (resumeEnabled || startOverEnabled)
             }),
-          resolveWriteDir: (raw) => resolveApprovedOutputPath(raw, roots, 'dir', { allowExistingDirSymlink: false })
+          resolveWriteDir: (raw) => resolveApprovedOutputPath(raw, roots, 'dir', { allowExistingDirSymlink: true })
         })
         if (!hashesEqual(item.inputHashes, freshHashes)) {
           throw new Error('Input files or hashes changed since the agent proposed this action.')
@@ -628,10 +646,16 @@ export function registerProductionIpc({
           willChange: string[]
           potentialLosses: string[]
           warnings?: string[]
+          stepErrors?: string[]
+          requiredConfirmations?: string[]
           checkpointPath?: string
         }
         const freshWillChange = pData.willChange ?? []
         const freshLosses = pData.potentialLosses ?? []
+        const freshWarnings = pData.warnings ?? []
+        const freshStepErrors = pData.stepErrors ?? []
+        const freshRequiredConfirmations = pData.requiredConfirmations ?? []
+        // R2: Include warnings, stepErrors, and requiredConfirmations in approvalDigest!
         const approvalDigest = canonicalProposalDigest({
           id: item.id,
           operation: item.operation,
@@ -640,6 +664,9 @@ export function registerProductionIpc({
           destination: pData.destination,
           willChange: freshWillChange,
           potentialLosses: freshLosses,
+          warnings: freshWarnings,
+          stepErrors: freshStepErrors,
+          requiredConfirmations: freshRequiredConfirmations,
           proposedAt: item.proposedAt,
           reason: item.reason
         })
@@ -650,17 +677,23 @@ export function registerProductionIpc({
           freshDestination: pData.destination,
           freshWillChange,
           freshLosses,
+          freshWarnings,
+          freshStepErrors,
+          freshRequiredConfirmations,
           proposedAt: item.proposedAt,
           reason: item.reason,
           operation: item.operation,
-          resumeEnabled
+          resumeEnabled,
+          startOverEnabled
         })
         views.push({
           ...item,
           destination: pData.destination,
           willChange: freshWillChange,
           potentialLosses: freshLosses,
-          warnings: pData.warnings ?? [],
+          warnings: freshWarnings,
+          stepErrors: freshStepErrors,
+          requiredConfirmations: freshRequiredConfirmations,
           ...(pData.checkpointPath ? { checkpointPath: pData.checkpointPath } : {}),
           approvalDigest,
           expired: false
@@ -683,11 +716,28 @@ export function registerProductionIpc({
     async (
       event,
       id: string,
-      decision: 'approved' | 'rejected',
+      decision: 'approved' | 'rejected' | 'dismiss',
       note?: string,
-      approvalDigest?: string
+      approvalDigest?: string,
+      confirmations?: { confirm_destructive?: boolean }
     ) => {
       assertTrusted(event)
+
+      // R5: Allow dismissing an interrupted proposal; NEVER rerun it!
+      if (decision === 'dismiss') {
+        return mutateProductionHandoffs<{ ok: boolean; error?: string; item?: ProductionHandoffItem }>((items) => {
+          const target = items.find((i) => i.id === id)
+          if (!target) return { items, result: { ok: false, error: 'Handoff proposal not found.' }, persist: false }
+          if (target.status !== 'interrupted') {
+            return { items, result: { ok: false, error: `Only interrupted proposals can be dismissed (status: '${target.status}').` }, persist: false }
+          }
+          target.status = 'dismissed'
+          target.resolvedAt = new Date().toISOString()
+          target.resolutionNote = (note || 'Dismissed after interruption; verify output folder before re-running.').slice(0, 300)
+          shownHandoffs.delete(`${event.sender.id}:${id}`)
+          return { items, result: { ok: true, item: target } }
+        })
+      }
 
       if (decision === 'rejected') {
         return mutateProductionHandoffs<{ ok: boolean; error?: string; item?: ProductionHandoffItem }>((items) => {
@@ -713,13 +763,65 @@ export function registerProductionIpc({
       if (!shown || shown.approvalDigest !== approvalDigest) {
         return { ok: false, error: 'PROPOSAL_TAMPERED: Displayed approval digest does not match the desktop preview.' }
       }
+      // R2: Require explicit confirmation right on the approval screen if missing!
+      if (shown.freshRequiredConfirmations.includes('confirm_destructive') && confirmations?.confirm_destructive !== true) {
+        return { ok: false, error: 'CONFIRMATION_REQUIRED: Check the destructive-action confirmation box before approving.' }
+      }
 
       const roots = readApprovedRoots ? await readApprovedRoots() : []
       if (!roots.length) {
         return { ok: false, error: 'No approved agent folders are configured.' }
       }
 
-      // Atomically lock, reread, verify digest + expiry + live paths + hashes, and CLAIM ('running') BEFORE executing!
+      // R4: Hash all input files BEFORE acquiring the queue lock so I/O never holds the lock!
+      const preStrict = readProductionHandoffsStrict()
+      if (!preStrict.ok) return { ok: false, error: preStrict.error }
+      const preTarget = preStrict.items.find((i) => i.id === id)
+      if (!preTarget) return { ok: false, error: 'Handoff proposal not found.' }
+      if (preTarget.status !== 'pending') {
+        return { ok: false, error: `ALREADY_CLAIMED: Proposal status is '${preTarget.status}'.` }
+      }
+      if (isHandoffExpired(preTarget)) {
+        return mutateProductionHandoffs<{ ok: boolean; error: string; item?: ProductionHandoffItem }>((items) => {
+          const t = items.find((i) => i.id === id)
+          if (t && t.status === 'pending') {
+            t.status = 'expired'
+            t.resolvedAt = new Date().toISOString()
+            t.resolutionNote = 'Proposal expired (older than 7 days).'
+          }
+          return { items, result: { ok: false, error: 'PROPOSAL_EXPIRED: Proposal is older than 7 days.', item: t } }
+        })
+      }
+      if (!preTarget.inputHashes || Object.keys(preTarget.inputHashes).length === 0) {
+        return { ok: false, error: 'MISSING_HASH: Proposal has no bound input hashes.' }
+      }
+
+      let preCanonicalArgs: Record<string, unknown>
+      let preFreshHashes: Record<string, string>
+      try {
+        const resumeEnabled = preTarget.operation === 'production_workflow_run' && preTarget.params?.resume === true
+        const startOverEnabled = preTarget.operation === 'production_workflow_run' && preTarget.params?.start_over === true
+        const canon = canonicalizeAndHashOperation(preTarget.operation, preTarget.params, {
+          resolveRead: (raw) => resolveApprovedReadFile(raw, roots),
+          resolveWriteFile: (raw, k) =>
+            resolveApprovedOutputPath(raw, roots, 'file', {
+              allowExistingRegularFile: k === 'checkpoint_path' && (resumeEnabled || startOverEnabled)
+            }),
+          resolveWriteDir: (raw) => resolveApprovedOutputPath(raw, roots, 'dir', { allowExistingDirSymlink: true })
+        })
+        preCanonicalArgs = canon.canonicalArgs
+        preFreshHashes = canon.inputHashes
+      } catch (err) {
+        return { ok: false, error: safeProductionError(err) }
+      }
+      if (!hashesEqual(preTarget.inputHashes, preFreshHashes)) {
+        return { ok: false, error: 'SOURCE_CHANGED: Input files changed since proposal.' }
+      }
+      if (shown.freshRequiredConfirmations.includes('confirm_destructive') && confirmations?.confirm_destructive === true) {
+        preCanonicalArgs = { ...preCanonicalArgs, confirm_destructive: true }
+      }
+
+      // Atomically lock, reread, verify digest + expiry, and CLAIM ('running' + claimedByPid) — NO file hashing inside lock!
       type ClaimResult =
         | { ok: true; canonicalArgs: Record<string, unknown>; inputHashes: Record<string, string>; operation: ProductionWriteOp }
         | { ok: false; error: string; item?: ProductionHandoffItem }
@@ -735,47 +837,33 @@ export function registerProductionIpc({
           target.resolutionNote = 'Proposal expired (older than 7 days).'
           return { items, result: { ok: false as const, error: 'PROPOSAL_EXPIRED: Proposal is older than 7 days.', item: target } }
         }
-        if (!target.inputHashes || Object.keys(target.inputHashes).length === 0) {
-          return { items, result: { ok: false as const, error: 'MISSING_HASH: Proposal has no bound input hashes.' }, persist: false }
+        if (!hashesEqual(target.inputHashes, preFreshHashes)) {
+          return { items, result: { ok: false as const, error: 'SOURCE_CHANGED: Proposal inputs changed while waiting to claim.' }, persist: false }
         }
-
-        try {
-          const resumeEnabled = target.operation === 'production_workflow_run' && target.params?.resume === true
-          const { canonicalArgs, inputHashes: freshHashes } = canonicalizeAndHashOperation(target.operation, target.params, {
-            resolveRead: (raw) => resolveApprovedReadFile(raw, roots),
-            resolveWriteFile: (raw, k) =>
-              resolveApprovedOutputPath(raw, roots, 'file', {
-                allowExistingRegularFile: k === 'checkpoint_path' && resumeEnabled
-              }),
-            resolveWriteDir: (raw) => resolveApprovedOutputPath(raw, roots, 'dir', { allowExistingDirSymlink: false })
-          })
-          if (!hashesEqual(target.inputHashes, freshHashes)) {
-            return { items, result: { ok: false as const, error: 'SOURCE_CHANGED: Input files changed since proposal.' }, persist: false }
-          }
-          const diskDigest = canonicalProposalDigest({
-            id: target.id,
-            operation: target.operation,
-            params: target.params,
-            inputHashes: target.inputHashes,
-            destination: shown.freshDestination,
-            willChange: shown.freshWillChange,
-            potentialLosses: shown.freshLosses,
-            proposedAt: target.proposedAt,
-            reason: target.reason
-          })
-          if (diskDigest !== approvalDigest) {
-            return { items, result: { ok: false as const, error: 'PROPOSAL_TAMPERED: Stored proposal changed after preview.' }, persist: false }
-          }
-          // One-time atomic claim BEFORE execution (S7)
-          target.status = 'running'
-          target.claimedAt = new Date().toISOString()
-          if (note) target.resolutionNote = note.slice(0, 300)
-          return {
-            items,
-            result: { ok: true as const, canonicalArgs, inputHashes: freshHashes, operation: target.operation }
-          }
-        } catch (err) {
-          return { items, result: { ok: false as const, error: safeProductionError(err) }, persist: false }
+        const diskDigest = canonicalProposalDigest({
+          id: target.id,
+          operation: target.operation,
+          params: target.params,
+          inputHashes: target.inputHashes,
+          destination: shown.freshDestination,
+          willChange: shown.freshWillChange,
+          potentialLosses: shown.freshLosses,
+          warnings: shown.freshWarnings,
+          stepErrors: shown.freshStepErrors,
+          requiredConfirmations: shown.freshRequiredConfirmations,
+          proposedAt: target.proposedAt,
+          reason: target.reason
+        })
+        if (diskDigest !== approvalDigest) {
+          return { items, result: { ok: false as const, error: 'PROPOSAL_TAMPERED: Stored proposal changed after preview.' }, persist: false }
+        }
+        target.status = 'running'
+        target.claimedAt = new Date().toISOString()
+        target.claimedByPid = process.pid
+        if (note) target.resolutionNote = note.slice(0, 300)
+        return {
+          items,
+          result: { ok: true as const, canonicalArgs: preCanonicalArgs, inputHashes: preFreshHashes, operation: target.operation }
         }
       })
 
@@ -813,8 +901,24 @@ export function registerProductionIpc({
           target.resolutionNote = safeProductionError(execRes.error)
           return { items, result: { ok: false, error: target.resolutionNote, item: target } }
         }
+        const outObj = (execRes.result ?? {}) as Record<string, unknown>
+        // R2: NEVER record a workflow where every file failed as 'executed'!
+        if (outObj.runStatus === 'failed') {
+          const failedList = Array.isArray(outObj.failedFiles) ? outObj.failedFiles.join(', ') : ''
+          target.status = 'failed'
+          target.executionResult = outObj
+          target.resolutionNote = `failed${failedList ? `: ${failedList}` : ''}`
+          return { items, result: { ok: false, error: target.resolutionNote, item: target, result: execRes.result } }
+        }
+        if (outObj.runStatus === 'partly done') {
+          const failedList = Array.isArray(outObj.failedFiles) ? outObj.failedFiles.join(', ') : ''
+          target.status = 'partly_done'
+          target.executionResult = outObj
+          target.resolutionNote = `partly done${failedList ? ` (failed: ${failedList})` : ''}`
+          return { items, result: { ok: true, item: target, result: execRes.result } }
+        }
         target.status = 'executed'
-        target.executionResult = execRes.result as Record<string, unknown>
+        target.executionResult = outObj
         return { items, result: { ok: true, item: target, result: execRes.result } }
       })
     }
