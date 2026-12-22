@@ -233,7 +233,11 @@ def main() -> int:
             page.screenshot(path=str(args.screenshots_dir / "04-revision-reports.png"))
 
             rep_json = json.loads((fx["report_dir"] / "revision-report.json").read_text(encoding="utf-8"))
+            rep_json_raw = (fx["report_dir"] / "revision-report.json").read_text(encoding="utf-8")
             assert rep_json["counts"]["financialFindings"] <= 10, f"Unexpected doubled findings: {rep_json['counts']}"
+            assert "Prior waiver" not in rep_json_raw, "RF-18: waiver reason leaked into desktop JSON report"
+            assert '"payload"' not in rep_json_raw, "RF-18: raw payload leaked into desktop JSON report"
+            assert rep_json["uncomparedPairCount"] >= 1, "RF-17: uncompared matched pair must be reported"
 
             # RF-13: Pin + Undo clears rollforward preview
             page.get_by_role("tab", name="Mappings & evidence").click()

@@ -323,18 +323,26 @@ export function registerRevisionRollforwardIpc({
   ipcMain.handle('revision:reportPreview', async (event, request: {
     alignment: Record<string, unknown>
     financialFindings?: unknown[]
-    rollforwardPreview?: Record<string, unknown>
+    rollforwardPreviewId?: string
     decisions?: unknown[]
     incompletePairs?: string[]
+    comparedPairs?: string[]
   }) => {
     assertTrusted(event)
+    let heldPreview: RevisionRollforwardPreview | undefined
+    if (request.rollforwardPreviewId) {
+      const held = previewMap(event.sender).get(request.rollforwardPreviewId)
+      if (!held) throw new Error(safeRevisionError('PREVIEW_TAMPERED', 'desktop'))
+      heldPreview = held.preview
+    }
     const raw = await callEngine({
       cmd: 'revision_report_preview',
       alignment: request.alignment,
       financialFindings: request.financialFindings,
-      rollforwardPreview: request.rollforwardPreview,
+      rollforwardPreview: heldPreview,
       decisions: request.decisions,
-      incompletePairs: request.incompletePairs
+      incompletePairs: request.incompletePairs,
+      comparedPairs: request.comparedPairs
     })
     return revisionReportPreviewSchema.parse(raw)
   })
@@ -343,11 +351,18 @@ export function registerRevisionRollforwardIpc({
     alignment: Record<string, unknown>
     stem?: string
     financialFindings?: unknown[]
-    rollforwardPreview?: Record<string, unknown>
+    rollforwardPreviewId?: string
     decisions?: unknown[]
     incompletePairs?: string[]
+    comparedPairs?: string[]
   }) => {
     assertTrusted(event)
+    let heldPreview: RevisionRollforwardPreview | undefined
+    if (request.rollforwardPreviewId) {
+      const held = previewMap(event.sender).get(request.rollforwardPreviewId)
+      if (!held) throw new Error(safeRevisionError('PREVIEW_TAMPERED', 'desktop'))
+      heldPreview = held.preview
+    }
     let outputDir: string
     const hiddenDir = hiddenDevTest && process.env.WPT_DEV_REVISION_REPORT_DIR
     if (hiddenDir) {
@@ -368,9 +383,10 @@ export function registerRevisionRollforwardIpc({
       outputDir,
       stem: request.stem || 'revision-report',
       financialFindings: request.financialFindings,
-      rollforwardPreview: request.rollforwardPreview,
+      rollforwardPreview: heldPreview,
       decisions: request.decisions,
-      incompletePairs: request.incompletePairs
+      incompletePairs: request.incompletePairs,
+      comparedPairs: request.comparedPairs
     })
     return revisionReportExportResultSchema.parse(raw)
   })

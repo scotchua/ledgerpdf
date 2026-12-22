@@ -42,6 +42,7 @@ interface StoredRun {
     at: string
   }>
   financialFindingsByPair: Map<string, unknown[]>
+  comparedPairs: Set<string>
   incompletePairs: Set<string>
   rollforwardPreviews: Map<string, { priorBinderPath: string; preview: RevisionRollforwardPreview }>
   cancelled: boolean
@@ -147,6 +148,7 @@ export function registerRevisionRollforwardMcpTools(server: McpServer, deps: Dep
           alignment: parsed.alignment,
           proposals: [],
           financialFindingsByPair: new Map(),
+          comparedPairs: new Set(),
           incompletePairs: new Set(),
           rollforwardPreviews: new Map(),
           cancelled: false,
@@ -263,9 +265,10 @@ export function registerRevisionRollforwardMcpTools(server: McpServer, deps: Dep
         if (parsed.diff.beforeSha256 !== run.beforeSha256 || parsed.diff.afterSha256 !== run.afterSha256) {
           throw new Error('stale')
         }
-        const pairKey = `${beforePageNumber}:${afterPageNumber}`
-        // RF-13: replace per-pair findings so viewing the same pair twice never duplicates them!
+        const pairKey = `${beforePageNumber - 1}:${afterPageNumber - 1}`
+        // RF-13 & RF-17: replace per-pair findings and track compared 0-based pairs!
         run.financialFindingsByPair.set(pairKey, parsed.financial.findings)
+        run.comparedPairs.add(pairKey)
         if (parsed.diff.textTruncated || parsed.financial.incomplete) {
           run.incompletePairs.add(pairKey)
         } else {
@@ -309,8 +312,20 @@ export function registerRevisionRollforwardMcpTools(server: McpServer, deps: Dep
           at: new Date().toISOString()
         }
         run.proposals.push(proposal)
-        // RF-13: invalidate cached rollforward previews when mapping proposals change
+        // RF-13 & RF-17: invalidate cached previews and prune findings/flags for affected pair(s)!
         run.rollforwardPreviews.clear()
+        if (beforePageNumber !== undefined || afterPageNumber !== undefined) {
+          const b0 = beforePageNumber !== undefined ? beforePageNumber - 1 : undefined
+          const a0 = afterPageNumber !== undefined ? afterPageNumber - 1 : undefined
+          for (const key of [...run.financialFindingsByPair.keys()]) {
+            const [kb, ka] = key.split(':').map(Number)
+            if ((b0 !== undefined && kb === b0) || (a0 !== undefined && ka === a0)) {
+              run.financialFindingsByPair.delete(key)
+              run.comparedPairs.delete(key)
+              run.incompletePairs.delete(key)
+            }
+          }
+        }
         return okText({ runId, proposal, requiresHumanReview: true })
       } catch (error) {
         return failText(safeRevisionError(error, 'mcp'))
@@ -437,22 +452,29 @@ export function registerRevisionRollforwardMcpTools(server: McpServer, deps: Dep
     'revision_report_preview',
     {
       title: 'Preview reconciled revision report counts',
-      description: 'Returns exact counts and sections that will be included in the PDF, Excel, and JSON revision reports before writing any files.',
+      description: 'Returns exact counts, uncompared matched pairs, and sections before writing any files. Takes rollforwardPreviewId (server-held only; never accepts caller-supplied previews).',
       inputSchema: {
         runId: z.string().min(1).max(128),
-        rollforwardPreview: revisionRollforwardPreviewSchema.optional()
+        rollforwardPreviewId: z.string().regex(/^[0-9a-fA-F]{64}$/).optional()
       }
     },
-    async ({ runId, rollforwardPreview }) => {
+    async ({ runId, rollforwardPreviewId }) => {
       try {
         const run = requireRun(runId)
+        let heldPreview: RevisionRollforwardPreview | undefined
+        if (rollforwardPreviewId) {
+          const held = run.rollforwardPreviews.get(rollforwardPreviewId.toLowerCase())
+          if (!held) throw new Error('PREVIEW_TAMPERED: Unknown or outdated rollforwardPreviewId.')
+          heldPreview = held.preview
+        }
         const res = await deps.runEngine({
           cmd: 'revision_report_preview',
           alignment: run.alignment,
           financialFindings: flattenFindings(run),
-          rollforwardPreview,
+          rollforwardPreview: heldPreview,
           decisions: run.proposals,
-          incompletePairs: [...run.incompletePairs]
+          incompletePairs: [...run.incompletePairs],
+          comparedPairs: [...run.comparedPairs]
         })
         if (!res.ok) throw new Error(res.error || '')
         return okText({ runId, preview: revisionReportPreviewSchema.parse(res.result) })
@@ -466,19 +488,25 @@ export function registerRevisionRollforwardMcpTools(server: McpServer, deps: Dep
     'revision_report_export',
     {
       title: 'Export reconciled PDF, Excel, and JSON revision reports',
-      description: 'Requires userConfirmed: true and an approved output directory. Refuses overwriting existing report files.',
+      description: 'Requires userConfirmed: true and an approved output directory. Uses server-held rollforwardPreviewId only (never accepts caller-supplied previews). Refuses overwriting existing report files.',
       inputSchema: {
         runId: z.string().min(1).max(128),
         outputDir: z.string().min(1).max(4096),
         stem: z.string().regex(/^[A-Za-z0-9._-]{1,80}$/).default('revision-report'),
-        rollforwardPreview: revisionRollforwardPreviewSchema.optional(),
+        rollforwardPreviewId: z.string().regex(/^[0-9a-fA-F]{64}$/).optional(),
         userConfirmed: z.boolean()
       }
     },
-    async ({ runId, outputDir, stem, rollforwardPreview, userConfirmed }) => {
+    async ({ runId, outputDir, stem, rollforwardPreviewId, userConfirmed }) => {
       try {
         if (!userConfirmed) throw new Error('userConfirmed is required')
         const run = requireRun(runId)
+        let heldPreview: RevisionRollforwardPreview | undefined
+        if (rollforwardPreviewId) {
+          const held = run.rollforwardPreviews.get(rollforwardPreviewId.toLowerCase())
+          if (!held) throw new Error('PREVIEW_TAMPERED: Unknown or outdated rollforwardPreviewId.')
+          heldPreview = held.preview
+        }
         const safeDir = deps.assertAllowedWrite(outputDir)
         const res = await deps.runEngine({
           cmd: 'revision_report_export',
@@ -486,9 +514,10 @@ export function registerRevisionRollforwardMcpTools(server: McpServer, deps: Dep
           outputDir: safeDir,
           stem,
           financialFindings: flattenFindings(run),
-          rollforwardPreview,
+          rollforwardPreview: heldPreview,
           decisions: run.proposals,
-          incompletePairs: [...run.incompletePairs]
+          incompletePairs: [...run.incompletePairs],
+          comparedPairs: [...run.comparedPairs]
         })
         if (!res.ok) throw new Error(res.error || '')
         const parsed = revisionReportExportResultSchema.parse(res.result)

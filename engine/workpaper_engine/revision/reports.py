@@ -62,6 +62,33 @@ def _build_reconciled_counts(
     }
 
 
+def _sanitize_rollforward_item_for_report(item: dict[str, Any]) -> dict[str, Any]:
+    """RF-18: Strip ALL session payloads and private notes; keep only safe metadata."""
+    return {
+        "itemId": str(item.get("itemId", "")),
+        "kind": str(item.get("kind", "")),
+        "label": str(item.get("label", ""))[:120],
+        "classification": str(item.get("classification", "")),
+        "beforePage": item.get("beforePage"),
+        "afterPage": item.get("afterPage"),
+        "reason": str(item.get("reason", "")),
+    }
+
+
+def _compute_uncompared_pairs(
+    alignment: dict[str, Any],
+    compared_pairs: list[str] | None,
+) -> list[str]:
+    """RF-17: Report every current matched pair that was NOT compared for financial findings."""
+    seen = set(compared_pairs or ())
+    missing: list[str] = []
+    for m in alignment.get("mappings", []):
+        key = f"{int(m['beforePage'])}:{int(m['afterPage'])}"
+        if key not in seen:
+            missing.append(key)
+    return missing
+
+
 def preview_report_summary(
     alignment: dict[str, Any],
     *,
@@ -69,14 +96,18 @@ def preview_report_summary(
     rollforward_preview: dict[str, Any] | None = None,
     decisions: list[dict[str, Any]] | None = None,
     incomplete_pairs: list[str] | None = None,
+    compared_pairs: list[str] | None = None,
 ) -> dict[str, Any]:
     """Return exact counts and included sections BEFORE writing any report file."""
     counts = _build_reconciled_counts(alignment, financial_findings, rollforward_preview, decisions)
+    uncompared = _compute_uncompared_pairs(alignment, compared_pairs)
     return {
         "beforeSha256": alignment["beforeSha256"],
         "afterSha256": alignment["afterSha256"],
         "counts": counts,
         "incompletePairs": list(incomplete_pairs or []),
+        "uncomparedPairs": uncompared,
+        "uncomparedPairCount": len(uncompared),
         "sections": [
             "Document Identity & Limitations",
             "Reconciled Counts Summary",
@@ -208,6 +239,8 @@ def _build_pdf_bytes(payload: dict[str, Any]) -> tuple[bytes, dict[str, int]]:
         _row(f"Limitation: {lim}")
     if payload.get("incompletePairs"):
         _row(f"INCOMPLETE text/financial pairs: {', '.join(str(x) for x in payload['incompletePairs'])}")
+    if payload.get("uncomparedPairs"):
+        _row(f"UNCOMPARED matched pairs ({len(payload['uncomparedPairs'])}): {', '.join(str(x) for x in payload['uncomparedPairs'][:20])}")
 
     _heading("Reconciled Summary Counts")
     for k, v in payload["counts"].items():
@@ -316,6 +349,9 @@ def _build_xlsx_bytes(payload: dict[str, Any]) -> bytes:
     ws_sum.append(["After SHA-256", excel_safe_str(payload["afterSha256"])])
     if payload.get("incompletePairs"):
         ws_sum.append(["IncompletePairs", excel_safe_str(", ".join(str(x) for x in payload["incompletePairs"]))])
+    if payload.get("uncomparedPairs"):
+        ws_sum.append(["UncomparedPairCount", len(payload["uncomparedPairs"])])
+        ws_sum.append(["UncomparedPairs", excel_safe_str(", ".join(str(x) for x in payload["uncomparedPairs"]))])
     for k, v in payload["counts"].items():
         ws_sum.append([excel_safe_str(k), int(v)])
     ws_sum.auto_filter.ref = ws_sum.dimensions
@@ -433,29 +469,41 @@ def export_revision_reports(
     rollforward_preview: dict[str, Any] | None = None,
     decisions: list[dict[str, Any]] | None = None,
     incomplete_pairs: list[str] | None = None,
+    compared_pairs: list[str] | None = None,
 ) -> dict[str, Any]:
     """Export reconciled accessible PDF, filterable XLSX, and versioned JSON reports."""
     counts = _build_reconciled_counts(alignment, financial_findings, rollforward_preview, decisions)
     inc = list(incomplete_pairs or [])
+    uncompared = _compute_uncompared_pairs(alignment, compared_pairs)
     limitations = [
         "Recipient report contains zero embedded working sessions or hidden original PDF content.",
         "PDF/UA-1 conformance remains pending independent veraPDF ua1 validation when absent.",
     ]
     if inc:
         limitations.append(f"One or more page pairs had incomplete text extraction: {', '.join(inc)}.")
+    if uncompared:
+        limitations.append(
+            f"{len(uncompared)} matched page pair(s) were not compared for financial findings: {', '.join(uncompared[:20])}."
+        )
+    safe_rf_items = [
+        _sanitize_rollforward_item_for_report(it)
+        for it in (rollforward_preview or {}).get("items", [])
+    ]
     payload = {
         "schemaVersion": 1,
         "beforeSha256": alignment["beforeSha256"],
         "afterSha256": alignment["afterSha256"],
         "counts": counts,
         "incompletePairs": inc,
+        "uncomparedPairs": uncompared,
+        "uncomparedPairCount": len(uncompared),
         "mappings": list(alignment.get("mappings", [])),
         "groups": list(alignment.get("groups", [])),
         "added": list(alignment.get("added", [])),
         "removed": list(alignment.get("removed", [])),
         "unresolved": list(alignment.get("unresolved", [])),
         "financialFindings": list(financial_findings or []),
-        "rollforwardItems": list((rollforward_preview or {}).get("items", [])),
+        "rollforwardItems": safe_rf_items,
         "reviewerDecisions": list(decisions or []),
         "limitations": limitations,
     }

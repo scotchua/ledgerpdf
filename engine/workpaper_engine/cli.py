@@ -308,6 +308,7 @@ def handle(command: dict) -> dict:
             rollforward_preview=command.get("rollforwardPreview"),
             decisions=command.get("decisions"),
             incomplete_pairs=command.get("incompletePairs"),
+            compared_pairs=command.get("comparedPairs"),
         )
         return {"ok": True, "result": res}
     if cmd == "revision_report_export":
@@ -320,6 +321,7 @@ def handle(command: dict) -> dict:
             rollforward_preview=command.get("rollforwardPreview"),
             decisions=command.get("decisions"),
             incomplete_pairs=command.get("incompletePairs"),
+            compared_pairs=command.get("comparedPairs"),
         )
         return {"ok": True, "result": res}
     if cmd == "revision_session_save":

@@ -15,7 +15,7 @@ _PERIOD_RE = re.compile(r"\b(FY\s*20\d{2}|20\d{2}|Q[1-4](?:\s*20\d{2})?)\b", re.
 # while ungrouped numbers match all contiguous digits (\d+) so 1234.56 is never split.
 _AMOUNT_TOKEN_RE = re.compile(
     r"""
-    (?<![\d.])
+    (?<![A-Za-z\d])(?<!\d\.)
     (?:
       (?P<lparen>\(\s*)?
       (?P<sign>[-−+]\s*)?
@@ -24,12 +24,18 @@ _AMOUNT_TOKEN_RE = re.compile(
       (?P<rparen>\s*\))?
       (?:\s+(?P<dc>CR|DR))?
     )
-    (?![\d.])
+    (?!\d)(?!\.\d)
     | (?P<dash>[—–])
     """,
     re.VERBOSE | re.I,
 )
 _BARE_YEAR_RE = re.compile(r"^(?:19|20)\d{2}$")
+_YEAR_HEADING_WORD_RE = re.compile(
+    r"\b(?:fy|year|years|ended|ending|fiscal|period|periods|balance\s+sheet|income\s+statement|"
+    r"cash\s+flows?|schedule|as\s+of|through|audit|report|packet|cover|december|january|"
+    r"february|march|april|may|june|july|august|september|october|november)\b",
+    re.I,
+)
 
 
 @dataclass
@@ -119,17 +125,33 @@ def _extract_schedule_row(line: str, row_index: int) -> dict[str, Any] | None:
         tok = m.group(0).strip()
         if not tok:
             continue
-        # Bare 4-digit calendar/fiscal years (1900..2099) without currency, sign,
-        # decimal point, comma, parentheses, or CR/DR are never monetary amounts.
-        if _BARE_YEAR_RE.fullmatch(tok):
-            continue
         tokens.append((m.start(), m.end(), tok))
 
     if not tokens:
-        # Row label with no values (e.g., blank row inside a table)
         return None
-    # Label is text before the first amount token
+
+    # Drop leading/inline bare years that are immediately followed by label words
+    # before a real amount (e.g., "FY 2024 Cash 1,234.56").
+    filtered_tokens: list[tuple[int, int, str]] = []
+    for i, (s, e, tok) in enumerate(tokens):
+        if _BARE_YEAR_RE.fullmatch(tok) and i + 1 < len(tokens):
+            between = stripped[e:tokens[i + 1][0]]
+            if re.search(r"[A-Za-z]", between):
+                continue
+        filtered_tokens.append((s, e, tok))
+    tokens = filtered_tokens
+    if not tokens:
+        return None
+
+    # Heading-aware bare-year filter:
+    # - Keep single bare integers 1900..2099 on normal line items ("Supplies 2000" -> 2050).
+    # - Skip year-heading rows where ALL numeric tokens are bare 4-digit years AND either:
+    #   (a) >= 2 bare years (e.g. "2025 2024", "Balance Sheet 2024 2023"), OR
+    #   (b) label is empty or matches fiscal/date/title heading words.
+    all_bare_years = all(_BARE_YEAR_RE.fullmatch(tok) for _, _, tok in tokens)
     label = re.sub(r"\s+", " ", stripped[:tokens[0][0]]).strip(" .:-")
+    if all_bare_years and (len(tokens) >= 2 or not label or _YEAR_HEADING_WORD_RE.search(label)):
+        return None
     if not label:
         return None
     parsed = [parse_exact_amount(tok) for _, _, tok in tokens]

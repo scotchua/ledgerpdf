@@ -351,20 +351,53 @@ try {
   })
   assert.equal(outCheck.status, 0, outCheck.stderr)
 
-  // Report preview & export
+  // Report preview & export — RF-19: uses server-held rollforwardPreviewId only!
+  const badRepPrev = parseTool(await client.callTool({
+    name: 'revision_report_preview',
+    arguments: { runId, rollforwardPreviewId: 'f'.repeat(64) }
+  }))
+  assert.equal(badRepPrev.ok, false, 'RF-19: unknown previewId must be refused')
+
   const repPrev = parseTool(await client.callTool({
     name: 'revision_report_preview',
-    arguments: { runId, rollforwardPreview: preview }
+    arguments: { runId, rollforwardPreviewId: preview.previewId }
   }))
-  assert.equal(repPrev.ok, true)
+  assert.equal(repPrev.ok, true, JSON.stringify(repPrev))
   assert.equal(repPrev.result.preview.embedsEditableSession, false)
+  assert.equal(repPrev.result.preview.uncomparedPairCount, 2, 'RF-17: 2 of 3 matched pairs were not compared')
+
+  const badRepExp = parseTool(await client.callTool({
+    name: 'revision_report_export',
+    arguments: { runId, outputDir: reportDir, stem: 'bad-rep', rollforwardPreviewId: 'e'.repeat(64), userConfirmed: true }
+  }))
+  assert.equal(badRepExp.ok, false, 'RF-19: unknown previewId in export must be refused')
 
   const repExp = parseTool(await client.callTool({
     name: 'revision_report_export',
-    arguments: { runId, outputDir: reportDir, stem: 'mcp-check-report', rollforwardPreview: preview, userConfirmed: true }
+    arguments: { runId, outputDir: reportDir, stem: 'mcp-check-report', rollforwardPreviewId: preview.previewId, userConfirmed: true }
   }))
   assert.equal(repExp.ok, true, JSON.stringify(repExp))
   assert.equal(repExp.result.reconciled, true)
+
+  // RF-18: prior waiver reason & private mark note must NOT appear in exported JSON report!
+  const repJsonText = readFileSync(path.join(reportDir, 'mcp-check-report.json'), 'utf8')
+  assert.equal(repJsonText.includes('Prior immaterial waiver'), false, 'RF-18: waiver reason leaked into JSON report')
+  assert.equal(repJsonText.includes('Agreed to bank stmt'), false, 'RF-18: private note leaked into JSON report')
+  assert.equal(repJsonText.includes('"payload"'), false, 'RF-18: raw payload leaked into JSON report')
+
+  // RF-17 & RF-19: proposing a mapping invalidates held previewId AND prunes affected pair findings
+  const propRes = parseTool(await client.callTool({
+    name: 'revision_compare_propose_mapping',
+    arguments: { runId, action: 'unpair_before', beforePageNumber: 1, reason: 'Check shifted cover' }
+  }))
+  assert.equal(propRes.ok, true)
+  const staleRep = parseTool(await client.callTool({
+    name: 'revision_report_preview',
+    arguments: { runId, rollforwardPreviewId: preview.previewId }
+  }))
+  assert.equal(staleRep.ok, false, 'RF-19: outdated previewId must be refused after mapping proposal')
+  const stAfterProp = parseTool(await client.callTool({ name: 'revision_compare_status', arguments: { runId } }))
+  assert.equal(stAfterProp.result.financialFindingsRecorded, 0, 'RF-17: old pair findings must be pruned on mapping change')
 
   // Cancel run -> subsequent page fails
   const cancelled = parseTool(await client.callTool({ name: 'revision_compare_cancel', arguments: { runId } }))

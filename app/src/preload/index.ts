@@ -100,17 +100,19 @@ const api = {
   revisionReportPreview: (request: {
     alignment: Record<string, unknown>
     financialFindings?: unknown[]
-    rollforwardPreview?: Record<string, unknown>
+    rollforwardPreviewId?: string
     decisions?: unknown[]
     incompletePairs?: string[]
+    comparedPairs?: string[]
   }): Promise<import('../shared/revision-rollforward').RevisionReportPreview> => ipcRenderer.invoke('revision:reportPreview', request),
   revisionReportExport: (request: {
     alignment: Record<string, unknown>
     stem?: string
     financialFindings?: unknown[]
-    rollforwardPreview?: Record<string, unknown>
+    rollforwardPreviewId?: string
     decisions?: unknown[]
     incompletePairs?: string[]
+    comparedPairs?: string[]
   }): Promise<import('../shared/revision-rollforward').RevisionReportExportResult | null> => ipcRenderer.invoke('revision:reportExport', request),
 
   /** Local Document Intelligence IPC surface (DI-001 / DI-002 / DI-018). */

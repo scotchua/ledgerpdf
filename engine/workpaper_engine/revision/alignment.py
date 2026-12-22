@@ -129,6 +129,10 @@ def _score_pair(b: PageDescriptor, a: PageDescriptor) -> tuple[float, list[str],
 
     if b.hasNativeText and a.hasNativeText:
         score = min(1.0, 0.50 * tok_jacc + 0.30 * sh_jacc + head_bonus + 0.10 * vis_sim)
+        # PDFium renders pages already rotated by /Rotate, so for native PDFs
+        # whose text matches, the true coordinate rotation delta is (a.rotate - b.rotate).
+        native_rot_delta = (a.rotate - b.rotate) % 360
+        return round(score, 4), reasons, native_rot_delta
     else:
         # Mixed native vs scan fallback (discounted so blank white pages do not outscore real native matches)
         score = min(1.0, 0.55 * vis_sim + 0.25 * tok_jacc)

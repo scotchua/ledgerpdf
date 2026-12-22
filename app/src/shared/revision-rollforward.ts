@@ -177,6 +177,7 @@ export const revisionRollforwardItemSchema = z.object({
   afterPoint2: z.tuple([z.number(), z.number()]).nullable().optional(),
   beforeRect: z.tuple([z.number(), z.number(), z.number(), z.number()]).nullable().optional(),
   afterRect: z.tuple([z.number(), z.number(), z.number(), z.number()]).nullable().optional(),
+  droppedDetails: z.array(z.string()).optional(),
   payload: z.unknown().optional()
 }).passthrough()
 
@@ -185,6 +186,7 @@ export const revisionRollforwardPreviewSchema = z.object({
   beforeSha256: compareShaSchema,
   afterSha256: compareShaSchema,
   changedBeforePages: z.array(z.number().int().min(0)).optional(),
+  droppedNotices: z.array(z.string()).optional(),
   counts: z.record(z.string(), z.number().int().min(0)),
   items: z.array(revisionRollforwardItemSchema)
 })
@@ -210,6 +212,9 @@ export const revisionReportPreviewSchema = z.object({
   beforeSha256: compareShaSchema,
   afterSha256: compareShaSchema,
   counts: z.record(z.string(), z.number().int().min(0)),
+  incompletePairs: z.array(z.string()).optional(),
+  uncomparedPairs: z.array(z.string()).optional(),
+  uncomparedPairCount: z.number().int().min(0).optional(),
   sections: z.array(z.string()),
   embedsEditableSession: z.boolean(),
   autoPrintsOrSends: z.boolean()

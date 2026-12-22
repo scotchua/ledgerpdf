@@ -96,6 +96,7 @@ export function CompareRevisionWorkspace({
   const [reportPreview, setReportPreview] = useState<RevisionReportPreview | null>(null)
   const [reportExportResult, setReportExportResult] = useState<RevisionReportExportResult | null>(null)
   const [financialFindingsByPair, setFinancialFindingsByPair] = useState<Record<string, unknown[]>>({})
+  const [comparedPairs, setComparedPairs] = useState<string[]>([])
   const [incompletePairs, setIncompletePairs] = useState<string[]>([])
 
   const financialFindings = useMemo(
@@ -133,6 +134,13 @@ export function CompareRevisionWorkspace({
         renderVisual: true
       })
       if (run !== genRef.current) return
+      // RF-17: prune findings, comparedPairs, and incompletePairs for pairs no longer matched!
+      const validPairs = new Set(res.alignment.mappings.map((m) => `${m.beforePage}:${m.afterPage}`))
+      setFinancialFindingsByPair((prev) =>
+        Object.fromEntries(Object.entries(prev).filter(([k]) => validPairs.has(k)))
+      )
+      setComparedPairs((prev) => prev.filter((k) => validPairs.has(k)))
+      setIncompletePairs((prev) => prev.filter((k) => validPairs.has(k)))
       setAlignment(res.alignment)
       setWindowStart(0)
       setNotice(`Aligned ${res.alignment.summary.matchedCount} matched page(s), ${res.alignment.summary.unresolvedCount} unresolved, ${res.alignment.summary.groupCount} group(s) in ${res.alignment.alignElapsedMs} ms.`)
@@ -305,6 +313,7 @@ export function CompareRevisionWorkspace({
       const pairKey = `${row.beforePage}:${row.afterPage}`
       // RF-13: replace per-pair findings so viewing a page pair twice never duplicates them.
       setFinancialFindingsByPair((prev) => ({ ...prev, [pairKey]: res.financial.findings }))
+      setComparedPairs((prev) => (prev.includes(pairKey) ? prev : [...prev, pairKey]))
       if (res.diff.textTruncated || res.financial.incomplete) {
         setIncompletePairs((prev) => (prev.includes(pairKey) ? prev : [...prev, pairKey]))
       } else {
@@ -385,6 +394,7 @@ export function CompareRevisionWorkspace({
       }
       clearDerivedState()
       setFinancialFindingsByPair({})
+      setComparedPairs([])
       setIncompletePairs([])
       if (sess.alignment) setAlignment(sess.alignment as RevisionAlignment)
       if (sess.overrides) setOverrides(sess.overrides as RevisionOverrides)
@@ -440,9 +450,10 @@ export function CompareRevisionWorkspace({
       const prev = await window.wpt.revisionReportPreview({
         alignment: alignment as unknown as Record<string, unknown>,
         financialFindings,
-        rollforwardPreview: (rollPreview ?? undefined) as Record<string, unknown> | undefined,
+        rollforwardPreviewId: rollPreview?.previewId,
         decisions,
-        incompletePairs
+        incompletePairs,
+        comparedPairs
       })
       setReportPreview(prev)
       setTab('reports')
@@ -459,9 +470,10 @@ export function CompareRevisionWorkspace({
         alignment: alignment as unknown as Record<string, unknown>,
         stem: 'revision-report',
         financialFindings,
-        rollforwardPreview: (rollPreview ?? undefined) as Record<string, unknown> | undefined,
+        rollforwardPreviewId: rollPreview?.previewId,
         decisions,
-        incompletePairs
+        incompletePairs,
+        comparedPairs
       })
       if (exported) {
         setReportExportResult(exported)
@@ -694,6 +706,14 @@ export function CompareRevisionWorkspace({
               <p className="compare-limits">
                 Preview ID: <code>{rollPreview.previewId.slice(0, 12)}</code> · Policy-refused items (waivers, closed exceptions, signatures, human sign-offs) cannot be selected or transferred automatically.
               </p>
+              {(rollPreview.droppedNotices?.length ?? 0) > 0 && (
+                <div className="compare-error" role="status" aria-label="Details that will not transfer">
+                  <strong>Dropped / conditional details before apply:</strong>
+                  <ul>
+                    {rollPreview.droppedNotices!.map((msg, i) => <li key={i}>{msg}</li>)}
+                  </ul>
+                </div>
+              )}
               <table className="compare-revision-table" aria-label="Rollforward inventory">
                 <thead><tr><th>Keep</th><th>Kind</th><th>Label</th><th>Status</th><th>Target</th><th>Reason</th></tr></thead>
                 <tbody>
@@ -743,6 +763,11 @@ export function CompareRevisionWorkspace({
               <ul>
                 {Object.entries(reportPreview.counts).map(([k, v]) => <li key={k}><strong>{k}:</strong> {v}</li>)}
               </ul>
+              {(reportPreview.uncomparedPairCount ?? 0) > 0 && (
+                <p className="compare-error" role="status">
+                  Uncompared matched pairs ({reportPreview.uncomparedPairCount}): {(reportPreview.uncomparedPairs ?? []).slice(0, 12).join(', ')}
+                </p>
+              )}
               <p className="compare-limits">Sections: {reportPreview.sections.join(' · ')}</p>
             </div>
           )}
