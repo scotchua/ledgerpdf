@@ -1,21 +1,69 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type {
+  CommentStatuses,
+  CommentStatusParent,
   CommentStatusResult,
+  ReviewActorKind,
+  ReviewDecisionOrigin,
+  ReviewImportedBy,
   ReviewStatusValue,
   XfdfExportResult,
   XfdfImportResult
 } from '../../../shared/comment-exchange'
 import { dialogKeyHandler } from '../dialog-focus'
 
-interface ParentComment {
-  id: string
-  pageIndex: number
-  author: string
-  contents: string
-  kind: string
+const STATUS_VALUES: ReviewStatusValue[] = ['Accepted', 'Rejected', 'Cancelled', 'Completed']
+
+function formatDecisionOrigin(meta?: {
+  origin: ReviewDecisionOrigin
+  importedBy: ReviewImportedBy | null
+  recordedBy: ReviewActorKind | null
+}): string {
+  if (!meta) return 'Source not recorded'
+  if (meta.origin === 'imported') {
+    return meta.importedBy === 'agent' ? 'Imported by an agent' : 'Imported by a person'
+  }
+  if (meta.origin === 'ledgerpdf') {
+    return meta.recordedBy === 'agent'
+      ? 'Recorded in LedgerPDF by an agent'
+      : 'Recorded in LedgerPDF by a person'
+  }
+  return 'Source not recorded'
 }
 
-const STATUS_VALUES: ReviewStatusValue[] = ['Accepted', 'Rejected', 'Cancelled', 'Completed']
+function ReviewHistories({ statuses }: { statuses: CommentStatuses }): React.JSX.Element {
+  const histories = Object.entries(statuses.historyByParent)
+  if (histories.length === 0) return <p>None</p>
+  return (
+    <ul>
+      {histories.map(([key, history]) => {
+        const parent = history[0]
+        if (!parent) return null
+        const latestMeta = statuses.latestStatusMetaByParent?.[key]
+        const latestOrigin = formatDecisionOrigin(latestMeta ?? parent)
+        return (
+          <li key={key}>
+            Page {parent.parentPageIndex + 1}, annotation {parent.parentSlot + 1}
+            {' · '}{parent.parentName}{' · '}<strong>{statuses.latestStatusByParent[key]}</strong>
+            {' · '}<span data-origin-label="latest">{latestOrigin}</span>
+            <details>
+              <summary>History ({history.length})</summary>
+              <ol>
+                {history.map((entry) => (
+                  <li key={`${entry.pageIndex}:${entry.slot}`}>
+                    {entry.state}{entry.author ? ` by ${entry.author}` : ''}
+                    {' · '}<span data-origin-label="history">{formatDecisionOrigin(entry)}</span>
+                    {entry.contents ? ` · ${entry.contents}` : ''}
+                  </li>
+                ))}
+              </ol>
+            </details>
+          </li>
+        )
+      })}
+    </ul>
+  )
+}
 
 export function CommentExchangeWorkspace({
   sourcePath,
@@ -36,8 +84,8 @@ export function CommentExchangeWorkspace({
   const [busy, setBusy] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [sourceSha, setSourceSha] = useState<string | null>(null)
-  const [parents, setParents] = useState<ParentComment[]>([])
-  const [latestStatuses, setLatestStatuses] = useState<Record<string, string>>({})
+  const [parents, setParents] = useState<CommentStatusParent[]>([])
+  const [statuses, setStatuses] = useState<CommentStatuses | null>(null)
   const [selectedParentId, setSelectedParentId] = useState<string>('')
   const [statusValue, setStatusValue] = useState<ReviewStatusValue>('Accepted')
   const [author, setAuthor] = useState('Reviewer')
@@ -45,7 +93,7 @@ export function CommentExchangeWorkspace({
   const [xfdfExport, setXfdfExport] = useState<XfdfExportResult | null>(null)
   const [xfdfImport, setXfdfImport] = useState<XfdfImportResult | null>(null)
   const [savedPdfPath, setSavedPdfPath] = useState<string | null>(null)
-  const [reloadedStatuses, setReloadedStatuses] = useState<Record<string, string> | null>(null)
+  const [reloadedStatuses, setReloadedStatuses] = useState<CommentStatuses | null>(null)
 
   useEffect(() => {
     const root = dialogRef.current
@@ -75,7 +123,7 @@ export function CommentExchangeWorkspace({
       .then((res) => {
         if (!active) return
         setSourceSha(res.source_sha256)
-        setLatestStatuses(res.latestStatusByParent)
+        setStatuses(res)
         const list = res.parentComments ?? []
         setParents(list)
         if (list.length > 0) setSelectedParentId(list[0].id)
@@ -133,7 +181,15 @@ export function CommentExchangeWorkspace({
         return
       }
       setXfdfExport(saved.result)
-      onStatus?.(`Exported ${saved.result.exportedCount} annotation(s) to XFDF.`)
+      const warnCount = saved.result.warnings?.length ?? 0
+      const unsupCount = saved.result.unsupported?.length ?? saved.result.unsupportedCount
+      if (warnCount > 0 || unsupCount > 0) {
+        onStatus?.(
+          `XFDF exported with warnings: ${saved.result.exportedCount} annotation(s) exported, ${warnCount} warning(s), ${unsupCount} unsupported.`
+        )
+      } else {
+        onStatus?.(`Exported ${saved.result.exportedCount} annotation(s) to XFDF.`)
+      }
     } catch (err) {
       setError((err as Error).message)
     } finally {
@@ -157,9 +213,18 @@ export function CommentExchangeWorkspace({
       setXfdfImport(saved.result)
       setSavedPdfPath(saved.result.output_path)
       setReloadedStatuses(null)
-      onStatus?.(
-        `Imported ${saved.result.importedCount} XFDF annotation(s), skipped ${saved.result.skippedDuplicatesCount} duplicate(s).`
-      )
+      const warnCount = saved.result.warnings?.length ?? 0
+      const unsupCount = saved.result.unsupported?.length ?? saved.result.unsupportedCount
+      const decisionCount = saved.result.importedReviewDecisionsCount ?? 0
+      if (warnCount > 0 || unsupCount > 0) {
+        onStatus?.(
+          `XFDF imported with warnings: ${saved.result.importedCount} annotation(s), ${decisionCount} review decision(s), ${warnCount} warning(s), ${unsupCount} unsupported.`
+        )
+      } else {
+        onStatus?.(
+          `Imported ${saved.result.importedCount} XFDF annotation(s) (${decisionCount} review decision(s)), skipped ${saved.result.skippedDuplicatesCount} duplicate(s).`
+        )
+      }
     } catch (err) {
       setError((err as Error).message)
     } finally {
@@ -173,13 +238,21 @@ export function CommentExchangeWorkspace({
     setError(null)
     try {
       const res = await window.wpt.commentsReadStatuses({ path: savedPdfPath })
-      setReloadedStatuses(res.latestStatusByParent)
+      setReloadedStatuses(res)
     } catch (err) {
       setError((err as Error).message)
     } finally {
       setBusy(false)
     }
   }, [savedPdfPath])
+
+  const exportWarnings = xfdfExport?.warnings ?? []
+  const exportUnsupported = xfdfExport?.unsupported ?? []
+  const exportHasWarnings = exportWarnings.length > 0 || exportUnsupported.length > 0
+
+  const importWarnings = xfdfImport?.warnings ?? []
+  const importUnsupported = xfdfImport?.unsupported ?? []
+  const importHasWarnings = importWarnings.length > 0 || importUnsupported.length > 0
 
   return (
     <div className="preflight-backdrop" onMouseDown={onClose}>
@@ -193,8 +266,8 @@ export function CommentExchangeWorkspace({
         onMouseDown={(e) => e.stopPropagation()}
       >
         <header className="preflight-head">
-          <div className={`preflight-signal${error ? ' needs-attention' : ''}`}>
-            {error ? '!' : '✓'}
+          <div className={`preflight-signal${error || exportHasWarnings || importHasWarnings ? ' needs-attention' : ''}`}>
+            {error || exportHasWarnings || importHasWarnings ? '!' : '✓'}
           </div>
           <div>
             <h2 ref={headingRef} tabIndex={-1}>Comment Status &amp; XFDF Exchange</h2>
@@ -234,7 +307,7 @@ export function CommentExchangeWorkspace({
                   >
                     {parents.map((p) => (
                       <option key={p.id} value={p.id}>
-                        Page {p.pageIndex + 1} · {p.author || 'Unknown'}: {p.contents.slice(0, 48)}
+                        Page {p.pageIndex + 1}, annotation {p.slot + 1} · {p.author || 'Unknown'}: {p.contents.slice(0, 48)}
                       </option>
                     ))}
                   </select>
@@ -264,8 +337,11 @@ export function CommentExchangeWorkspace({
                 </div>
               </>
             )}
-            {Object.keys(latestStatuses).length > 0 && (
-              <p>Recorded statuses: {Object.entries(latestStatuses).map(([k, v]) => `${k}: ${v}`).join(', ')}</p>
+            {statuses && Object.keys(statuses.historyByParent).length > 0 && (
+              <>
+                <h4>Recorded statuses</h4>
+                <ReviewHistories statuses={statuses} />
+              </>
             )}
           </section>
 
@@ -279,26 +355,82 @@ export function CommentExchangeWorkspace({
             </section>
           )}
           {xfdfExport && (
-            <section aria-label="XFDF export saved" role="status">
-              <h3>XFDF Export Saved</h3>
-              <p>Exported {xfdfExport.exportedCount} annotation(s); {xfdfExport.unsupportedCount} unsupported.</p>
+            <section aria-label="XFDF export saved" role={exportHasWarnings ? 'alert' : 'status'}>
+              <h3>{exportHasWarnings ? 'XFDF Export Saved with Warnings' : 'XFDF Export Saved'}</h3>
+              {exportHasWarnings && (
+                <div className="preflight-row attention">
+                  <span>!</span>
+                  <p>
+                    Completed with {exportWarnings.length} warning(s) and {exportUnsupported.length} unsupported item(s). Review before sharing.
+                  </p>
+                </div>
+              )}
+              <p>Exported {xfdfExport.exportedCount} annotation(s); {xfdfExport.unsupportedCount} unsupported; {exportWarnings.length} warning(s).</p>
+              {exportWarnings.length > 0 && (
+                <ul>
+                  {exportWarnings.map((w, i) => (
+                    <li key={`ew-${i}`}>
+                      Page {w.pageIndex + 1} · {w.name || w.subtype || 'annotation'} · {w.reason}
+                      {w.unsupportedStyles?.length ? ` (${w.unsupportedStyles.join(', ')})` : ''}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {exportUnsupported.length > 0 && (
+                <ul>
+                  {exportUnsupported.map((u, i) => (
+                    <li key={`eu-${i}`}>
+                      {u.name || `annotation ${u.slot + 1}`} ({u.subtype}, page {u.pageIndex + 1}) · {u.reason || 'unsupported annotation type'}
+                    </li>
+                  ))}
+                </ul>
+              )}
               <p>Output: <code>{xfdfExport.output_path}</code></p>
             </section>
           )}
           {xfdfImport && (
-            <section aria-label="XFDF import saved" role="status">
-              <h3>XFDF Import Saved</h3>
+            <section aria-label="XFDF import saved" role={importHasWarnings ? 'alert' : 'status'}>
+              <h3>{importHasWarnings ? 'XFDF Import Saved with Warnings' : 'XFDF Import Saved'}</h3>
+              {importHasWarnings && (
+                <div className="preflight-row attention">
+                  <span>!</span>
+                  <p>
+                    Completed with {importWarnings.length} warning(s) and {importUnsupported.length} unsupported item(s). Review before relying on this copy.
+                  </p>
+                </div>
+              )}
               <p>
-                Imported {xfdfImport.importedCount} annotation(s); skipped {xfdfImport.skippedDuplicatesCount} duplicate(s);{' '}
-                {xfdfImport.unsupportedCount} unsupported.
+                Imported {xfdfImport.importedCount} annotation(s);{' '}
+                <strong>{xfdfImport.importedReviewDecisionsCount ?? 0} review decision(s) imported</strong>;{' '}
+                skipped {xfdfImport.skippedDuplicatesCount} duplicate(s); {xfdfImport.unsupportedCount} unsupported;{' '}
+                {importWarnings.length} warning(s).
               </p>
+              {importWarnings.length > 0 && (
+                <ul>
+                  {importWarnings.map((w, i) => (
+                    <li key={`iw-${i}`}>
+                      Page {w.pageIndex + 1} · {w.name || w.tag || 'annotation'} · {w.reason}
+                      {w.unsupportedStyles?.length ? ` (${w.unsupportedStyles.join(', ')})` : ''}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {importUnsupported.length > 0 && (
+                <ul>
+                  {importUnsupported.map((u, i) => (
+                    <li key={`iu-${i}`}>
+                      {u.name || u.tag} ({u.tag}, page {u.page || '?'}) · {u.reason || 'unsupported annotation type'}
+                    </li>
+                  ))}
+                </ul>
+              )}
               <p>Output: <code>{xfdfImport.output_path}</code></p>
             </section>
           )}
           {reloadedStatuses && (
             <section aria-label="Reloaded statuses">
               <h3>Reloaded Statuses from Saved Copy</h3>
-              <p>{Object.entries(reloadedStatuses).map(([k, v]) => `${k}: ${v}`).join(', ') || 'None'}</p>
+              <ReviewHistories statuses={reloadedStatuses} />
             </section>
           )}
         </div>

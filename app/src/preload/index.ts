@@ -32,7 +32,9 @@ import type { CompareSide, CompareSelection, ComparePageRequest, ComparePageResu
 import type { PrintBinderResult, PrintExecuteResult, PrintPreflightReport, PrintPrepareResult } from '../shared/print-preflight'
 import type { PdfAExportResult } from '../shared/pdfa-export'
 import type { TextRedactionApplyResult, TextRedactionMatch, TextRedactionSearchResult } from '../shared/text-redaction'
-import type { CommentStatusResult, ReviewStatusValue, XfdfExportResult, XfdfImportResult } from '../shared/comment-exchange'
+import type {
+  CommentStatuses, CommentStatusParent, CommentStatusResult, ReviewStatusValue, XfdfExportResult, XfdfImportResult
+} from '../shared/comment-exchange'
 import type { SignatureValidationResult } from '../shared/pdf-signatures'
 
 /**
@@ -281,28 +283,8 @@ const api = {
     path: string
     expected_sha256?: string
     includeParents?: boolean
-  }): Promise<{
-    source_sha256: string
-    latestStatusByParent: Record<string, string>
-    historyByParent: Record<string, Array<{
-      pageIndex: number
-      slot: number
-      parentName: string
-      name: string
-      stateModel: string
-      state: string
-      author: string
-      date: string
-      contents: string
-    }>>
-    parentComments?: Array<{
-      id: string
-      pageIndex: number
-      author: string
-      contents: string
-      kind: string
-    }>
-  }> => ipcRenderer.invoke('comments:read_statuses', req),
+  }): Promise<CommentStatuses & { parentComments?: CommentStatusParent[] }> =>
+    ipcRenderer.invoke('comments:read_statuses', req),
   commentsSetStatusSave: (req: {
     path: string
     expected_sha256?: string
