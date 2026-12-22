@@ -526,6 +526,15 @@ export function registerProductionIpc({
           error: `Confirm ${held.token.potentialLosses.length} reported content loss(es) before writing.`
         }
       }
+      // N2: Require explicit confirmation when preview detected mark text overlap.
+      const needsOverlapConfirm = (held.token.requiredConfirmations ?? []).includes('confirm_overlap')
+      if (needsOverlapConfirm && !confirmLosses) {
+        return {
+          ok: false,
+          code: 'OVERLAP_CONFIRMATION_REQUIRED',
+          error: 'Confirm reported mark text overlap warning(s) before writing.'
+        }
+      }
 
       // Re-canonicalize incoming args (without previewId/confirmLosses) and verify exact match
       const withoutControl = { ...args }

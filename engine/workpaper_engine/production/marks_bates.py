@@ -536,10 +536,11 @@ def _apply_marks_to_bytes(
                         hf_margin_y = max(10.0, float((hf_layout or {}).get("marginY", 22.0)))
                         hf_line_gap = hf_font_size * 1.25
                         existing_raw = str(((hf_layout or {}).get(band) or {}).get(slot, "") or "")
-                        existing_lines = [ln for ln in existing_raw.splitlines() if ln.strip()]
+                        # N3: Count blank lines inside non-empty multi-line text so Bates clears the top/bottom line.
+                        n_existing = len(existing_raw.splitlines()) if existing_raw.strip() else 0
                         bates_font_size = 8.5
-                        if existing_lines:
-                            bates_margin_y = hf_margin_y + len(existing_lines) * hf_line_gap + 3.0
+                        if n_existing:
+                            bates_margin_y = hf_margin_y + n_existing * hf_line_gap + 3.0
                         else:
                             bates_margin_y = hf_margin_y
                         # Z2: Verify horizontal and vertical clearance inside the page before drawing.
@@ -547,17 +548,17 @@ def _apply_marks_to_bytes(
                         bates_tw = pdfmetrics.stringWidth(bates_str, bates_font, bates_font_size)
                         other_band = "header" if band == "footer" else "footer"
                         other_raw = str(((hf_layout or {}).get(other_band) or {}).get(slot, "") or "")
-                        other_lines = [ln for ln in other_raw.splitlines() if ln.strip()]
+                        n_other = len(other_raw.splitlines()) if other_raw.strip() else 0
                         horiz_ok = bates_tw <= (disp_w - 2.0 * hf_margin_x)
                         if band == "footer":
                             bates_bottom = bates_margin_y
                             bates_top = bates_margin_y + bates_font_size + 1.5
-                            ceiling = (disp_h - hf_margin_y - len(other_lines) * hf_line_gap - 2.0) if other_lines else (disp_h - 6.0)
+                            ceiling = (disp_h - hf_margin_y - n_other * hf_line_gap - 2.0) if n_other else (disp_h - 6.0)
                             vert_ok = bates_bottom >= 6.0 and bates_top <= ceiling
                         else:
                             bates_bottom = disp_h - bates_margin_y - bates_font_size
                             bates_top = disp_h - bates_margin_y + 1.5
-                            floor_y = (hf_margin_y + len(other_lines) * hf_line_gap + 2.0) if other_lines else 6.0
+                            floor_y = (hf_margin_y + n_other * hf_line_gap + 2.0) if n_other else 6.0
                             vert_ok = bates_bottom >= floor_y and bates_top <= disp_h - 6.0
                         if not (horiz_ok and vert_ok):
                             raise ProductionRefusal(

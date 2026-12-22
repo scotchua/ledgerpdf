@@ -14,8 +14,10 @@ from pikepdf import Array, Dictionary, Name, Stream
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
 
+from .. import session_store
 from .common import (
     ProductionRefusal,
+    has_embedded_session,
     open_pdf_bytes,
     parse_page_ranges,
     publish_new_bytes,
@@ -27,6 +29,7 @@ from .common import (
     save_pdf_bytes,
     validate_safe_filename,
 )
+from .page_production import SESSION_DROPPED_MESSAGE
 
 
 def _make_divider_page_bytes(title: str, subtitle: str = "", page_size: tuple[float, float] = letter) -> bytes:
@@ -618,6 +621,8 @@ def regenerate_toc(
     data, digest = read_snapshot(source_path, expected_sha256=expected_sha256, operation="Regenerate TOC")
     with open_pdf_bytes(data) as pdf:
         refuse_if_signed(pdf, "TOC regeneration")
+        had_session = has_embedded_session(pdf)
+        orig_page_count = len(pdf.pages)
         old_toc_info = pdf.Root.get("/LPAssemblyTOC")
         old_toc_pages = int(old_toc_info.get("/Pages", 0)) if isinstance(old_toc_info, Dictionary) else 0
         # B11: Verify EVERY claimed TOC page actually carries /LPGeneratedPage /TOC before deleting anything!
@@ -702,6 +707,10 @@ def regenerate_toc(
                     new_nums.append(old_nums[k + 1])
             pdf.Root[Name("/PageLabels")] = Dictionary(Nums=new_nums)
         pdf.Root[Name("/LPAssemblyTOC")] = Dictionary(Pages=new_toc_count, Heading=pikepdf.String(toc_heading))
+        # N6: Strip embedded session when rebuilt TOC changes page count.
+        session_dropped = bool(had_session and len(pdf.pages) != orig_page_count)
+        if session_dropped:
+            session_store.strip_embedded_session(pdf)
         out_bytes = save_pdf_bytes(pdf)
     pub = publish_output_pdf(output_path, out_bytes, expected_source_path=source_path, expected_source_sha256=digest)
     return {
@@ -710,6 +719,9 @@ def regenerate_toc(
         "entries": len(entries),
         "droppedTocComments": dropped_toc_comments,
         "warnings": toc_warnings,
+        "sessionPreserved": (not had_session) or (not session_dropped),
+        "sessionDropped": session_dropped,
+        "sessionNotice": SESSION_DROPPED_MESSAGE if session_dropped else None,
         "provenance": {
             "oldTocPages": old_toc_pages,
             "newTocPages": new_toc_count,

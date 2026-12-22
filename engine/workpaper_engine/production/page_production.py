@@ -534,6 +534,12 @@ def inspect_page_boxes(source_path: str | Path, *, page_range: str | list[int] |
         return {"sourceSha256": digest, "pageCount": len(pdf.pages), "pages": pages_out}
 
 
+SESSION_DROPPED_MESSAGE = (
+    "This copy keeps your marks as comments but can no longer be edited as a "
+    "LedgerPDF binder. Your original is unchanged."
+)
+
+
 def edit_page_boxes(
     source_path: str | Path,
     output_path: str | Path,
@@ -542,7 +548,7 @@ def edit_page_boxes(
     page_range: str | list[int] | None = None,
     expected_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Milestone 30 / A14: Edit page boxes safely; refuse empty boxes dict."""
+    """Milestone 30 / A14 / N4: Edit page boxes safely; drop stale session if visible box changes."""
     if not isinstance(boxes, dict) or not boxes:
         raise ProductionRefusal("INVALID_BOX", "Provide at least one page box to update.")
     for k, coords in boxes.items():
@@ -557,14 +563,31 @@ def edit_page_boxes(
     data, digest = read_snapshot(source_path, expected_sha256=expected_sha256, operation="Edit page boxes")
     with open_pdf_bytes(data) as pdf:
         refuse_if_signed(pdf, "editing page boxes")
+        had_session = has_embedded_session(pdf)
         indices = parse_page_ranges(page_range, len(pdf.pages))
+        any_visible_box_changed = False
         for idx in indices:
             p = pdf.pages[idx]
+            old_vis = effective_box(p, "/CropBox")
             for k, coords in boxes.items():
                 p.obj[Name(f"/{k}")] = Array([round(float(v), 3) for v in coords])
+            new_vis = effective_box(p, "/CropBox")
+            if any(abs(new_vis[i] - old_vis[i]) >= 0.05 for i in range(4)):
+                any_visible_box_changed = True
+        session_dropped = bool(had_session and any_visible_box_changed)
+        if session_dropped:
+            session_store.strip_embedded_session(pdf)
         out_bytes = save_pdf_bytes(pdf)
     pub = publish_output_pdf(output_path, out_bytes, expected_source_path=source_path, expected_source_sha256=digest)
-    return {"pagesUpdated": len(indices), "sourceSha256": digest, **pub}
+    return {
+        "pagesUpdated": len(indices),
+        "sourceSha256": digest,
+        "geometryChanged": any_visible_box_changed,
+        "sessionPreserved": (not had_session) or (not any_visible_box_changed),
+        "sessionDropped": session_dropped,
+        "sessionNotice": SESSION_DROPPED_MESSAGE if session_dropped else None,
+        **pub,
+    }
 
 
 def detect_whitespace_bounds(pdf_bytes: bytes, page_index: int, *, padding_pt: float = 12.0, white_threshold: int = 248) -> list[float]:
@@ -624,6 +647,7 @@ def crop_pages_batch(
         had_session = has_embedded_session(pdf)
         indices = parse_page_ranges(page_range, len(pdf.pages))
         applied: list[dict[str, Any]] = []
+        any_box_changed = False
         for idx in indices:
             p = pdf.pages[idx]
             cb = effective_box(p, "/CropBox")
@@ -652,27 +676,27 @@ def crop_pages_batch(
                 y0 = max(cb[1], min(p0[1], p1[1]))
                 y1 = min(cb[3], max(p0[1], p1[1]))
                 new_box = [round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)]
-            p.obj[Name("/CropBox")] = Array(new_box)
-            applied.append({"page": idx + 1, "cropBox": new_box})
+            changed = any(abs(new_box[i] - cb[i]) >= 0.05 for i in range(4))
+            if changed:
+                p.obj[Name("/CropBox")] = Array(new_box)
+                any_box_changed = True
+            applied.append({"page": idx + 1, "cropBox": new_box, "changed": changed})
+        session_dropped = bool(had_session and any_box_changed)
+        if session_dropped:
+            session_store.strip_embedded_session(pdf)
         out_bytes = save_pdf_bytes(pdf)
-    with open_pdf_bytes(out_bytes) as check_pdf:
-        sess_ok = (not had_session) or has_embedded_session(check_pdf)
     pub = publish_output_pdf(output_path, out_bytes, expected_source_path=source_path, expected_source_sha256=digest)
     return {
         "sourceSha256": digest,
         "pagesCropped": len(applied),
         "crops": applied,
-        "geometryChanged": True,
+        "geometryChanged": any_box_changed,
         "hiddenContentNotice": "Cropping adjusts /CropBox only; content outside the crop rectangle remains inside the PDF (use redaction to permanently remove content).",
-        "sessionPreserved": sess_ok,
+        "sessionPreserved": (not had_session) or (not any_box_changed),
+        "sessionDropped": session_dropped,
+        "sessionNotice": SESSION_DROPPED_MESSAGE if session_dropped else None,
         **pub,
     }
-
-
-SESSION_DROPPED_MESSAGE = (
-    "This copy keeps your marks as comments but can no longer be edited as a "
-    "LedgerPDF binder. Your original is unchanged."
-)
 
 
 def _resolve_target_size(target_size: str | list[float] | tuple[float, float]) -> tuple[float, float]:

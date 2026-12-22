@@ -13,17 +13,21 @@ from pikepdf import Dictionary, Name
 from PIL import Image, ImageDraw, ImageEnhance
 import pypdfium2 as pdfium
 
+from .. import session_store
 from .common import (
     ProductionRefusal,
     extract_all_text,
+    has_embedded_session,
     open_pdf_bytes,
     publish_output_pdf,
+    read_embedded_session_info,
     read_snapshot,
     refuse_if_signed,
     render_page_rgb,
     save_pdf_bytes,
     temporary_output_root,
 )
+from .page_production import SESSION_DROPPED_MESSAGE
 
 
 def _classify_pdf_bytes(data: bytes, digest: str) -> dict[str, Any]:
@@ -498,12 +502,51 @@ def apply_scan_cleanup(
 
     with open_pdf_bytes(data) as pdf:
         refuse_if_signed(pdf, "scan cleanup")
+        had_session = has_embedded_session(pdf)
+        sess_info = read_embedded_session_info(pdf) if had_session else None
+        sess_obj = (sess_info or {}).get("session") if isinstance(sess_info, dict) else None
+        orig_page_count = len(pdf.pages)
         if excluded and len(excluded) >= len(pdf.pages):
             raise ProductionRefusal("EMPTY_OUTPUT", "Cannot exclude every page from the document.")
+
+        def _page_has_lp_marks(page_idx: int) -> bool:
+            if not isinstance(sess_obj, dict):
+                return False
+            page_ids = {f"pg_{page_idx}"}
+            s_pages = sess_obj.get("pages")
+            if isinstance(s_pages, list) and page_idx < len(s_pages) and isinstance(s_pages[page_idx], dict):
+                pid = s_pages[page_idx].get("id")
+                if pid:
+                    page_ids.add(str(pid))
+            for coll_key in ("marks", "tapes", "findings"):
+                items = sess_obj.get(coll_key)
+                if not isinstance(items, list):
+                    continue
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    if item.get("page") in page_ids or item.get("pageId") in page_ids:
+                        return True
+                    if item.get("pageIndex") == page_idx:
+                        return True
+            return False
+
         for idx, p in enumerate(pdf.pages):
             if idx in excluded:
                 page_reports.append({"page": idx + 1, "action": "excluded_blank_recoverable"})
                 continue
+            # N5: Refuse perspective correction on pages with comments, form fields, or LedgerPDF marks.
+            if opts.get("perspectiveQuad"):
+                annots = p.obj.get("/Annots")
+                has_annots = isinstance(annots, pikepdf.Array) and any(
+                    isinstance(a, Dictionary) and a.get("/Subtype") != Name("/Popup")
+                    for a in annots
+                )
+                if has_annots or _page_has_lp_marks(idx):
+                    raise ProductionRefusal(
+                        "PERSPECTIVE_UNSUPPORTED_ANNOTATIONS",
+                        f"Cannot apply perspective correction to page {idx + 1} because it contains comments, form fields, or LedgerPDF marks.",
+                    )
             p_info = cls_info["pages"][idx]
             p_cls = p_info["classification"]
             text_chars = int(p_info.get("nativeTextChars", 0) or 0)
@@ -553,10 +596,15 @@ def apply_scan_cleanup(
             p.obj["/Resources"]["/XObject"][Name(xo_name)] = new_im
             page_reports.append({"page": idx + 1, "action": "restored_scan", "dpi": round(eff_dpi, 1), "inPlace": True, **meta})
 
-        # Delete excluded blank pages in reverse order so all surviving pages, outlines, labels, forms, attachments & session remain intact.
+        # Delete excluded blank pages in reverse order.
         for idx in sorted(excluded, reverse=True):
             if 0 <= idx < len(pdf.pages):
                 del pdf.pages[idx]
+
+        # N6: Strip embedded session when page count changes (excluded blank pages).
+        session_dropped = bool(had_session and len(pdf.pages) != orig_page_count)
+        if session_dropped:
+            session_store.strip_embedded_session(pdf)
 
         out_bytes = save_pdf_bytes(pdf)
     pub = publish_output_pdf(output_path, out_bytes, expected_source_path=source_path, expected_source_sha256=digest)
@@ -565,6 +613,9 @@ def apply_scan_cleanup(
         "excludedBlankPages": sorted(p + 1 for p in excluded),
         "skippedPages": skipped_pages,
         "pages": page_reports,
+        "sessionPreserved": (not had_session) or (not session_dropped),
+        "sessionDropped": session_dropped,
+        "sessionNotice": SESSION_DROPPED_MESSAGE if session_dropped else None,
         **pub,
     }
 

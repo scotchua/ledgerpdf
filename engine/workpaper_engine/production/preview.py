@@ -854,10 +854,13 @@ def _simulate_real_losses(
                 losses: list[str] = []
                 after_invs: list[dict[str, Any]] = []
                 # E4: match each manifest entry to its exact sourceIndex (NEVER by filename!)
+                overlap_docs: list[str] = []
                 for entry in (sim_res.get("manifest") or []):
                     out_p = Path(entry["outputPath"])
                     if not out_p.is_file():
                         continue
+                    if int(entry.get("collisionCount", 0) or 0) > 0:
+                        overlap_docs.append(str(entry.get("sourceName", "document")))
                     sidx = int(entry.get("sourceIndex", 0))
                     a_inv = inventory_pdf_bytes(out_p.read_bytes())
                     after_invs.append(a_inv)
@@ -866,6 +869,12 @@ def _simulate_real_losses(
                             label = f"[doc #{sidx + 1} {entry.get('sourceName', '')}] {sl}" if len(before_invs) > 1 else sl
                             if label not in losses:
                                 losses.append(label)
+                if overlap_docs:
+                    warnings.append(
+                        f"mark_text_overlap: New Bates text overlaps existing text in {', '.join(overlap_docs[:8])}"
+                    )
+                    if "confirm_overlap" not in required_confirmations:
+                        required_confirmations.append("confirm_overlap")
                 after_agg = aggregate_inventories(after_invs) if after_invs else before_agg
                 return losses, {"before": before_agg, "after": after_agg}, warnings, step_errors, required_confirmations, extra_meta
 
@@ -1008,6 +1017,15 @@ def _simulate_real_losses(
                 raise ProductionRefusal("PREVIEW_FAILED", f"Dry-run preview produced no output for {operation}.")
             after_inv = inventory_pdf_bytes(sim_out.read_bytes())
             losses = diff_inventories(before_agg, after_inv)
+            if operation == "production_marks_apply" and int(sim_res.get("collisionCount", 0) or 0) > 0:
+                # N2: Disclose overlap with existing text (including marks from earlier runs) and require confirmation.
+                col_pages = sorted({int(c.get("page", 1)) for c in (sim_res.get("collisions") or []) if isinstance(c, dict)})
+                pg_label = ", ".join(f"p.{pg}" for pg in col_pages[:12]) if col_pages else "document"
+                warnings.append(
+                    f"mark_text_overlap: New header, footer, or Bates text overlaps existing text on {pg_label}."
+                )
+                if "confirm_overlap" not in required_confirmations:
+                    required_confirmations.append("confirm_overlap")
             if operation == "production_deskew":
                 # X10: Disclose any annotations that could not be moved with the deskewed image.
                 unmoved_list: list[str] = []

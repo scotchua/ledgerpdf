@@ -145,8 +145,12 @@ def test_nup_refuses_live_widgets_unless_explicit(tmp_path: Path):
 
 
 def test_accounting_binder_survives_crop(tmp_path: Path):
+    from workpaper_engine.production.page_production import SESSION_DROPPED_MESSAGE
+
     fx = build_accounting_regression_binder(tmp_path / "bfx")
     out = tmp_path / "binder_cropped.pdf"
     res = crop_pages_batch(fx["binderPath"], out, margins={"left": 6, "right": 6, "top": 6, "bottom": 6})
-    assert res["sessionPreserved"] is True
+    assert res["sessionPreserved"] is False
+    assert res["sessionDropped"] is True
+    assert res["sessionNotice"] == SESSION_DROPPED_MESSAGE
     assert "$8,175.00" in "\n".join(extract_all_text(out.read_bytes()))
