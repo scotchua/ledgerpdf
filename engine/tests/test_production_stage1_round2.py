@@ -418,13 +418,13 @@ def test_s6_preview_reports_real_losses_for_deskew_cleanup_rich_workflows_and_re
             "output_dir": str(out_dir.resolve()),
         })
 
-    # Deskew on searchable scan MUST report searchable_text_lost
+    # A6: Deskew on a searchable scan now preserves the invisible text layer instead of rasterizing it.
     prev_deskew = preview_production_operation("production_deskew", {
         "path": str(scan.resolve()),
         "output": str(out.resolve()),
     })
-    assert any("searchable_text" in l for l in prev_deskew["potentialLosses"]), (
-        f"Expected searchable text loss for deskew on searchable scan, got: {prev_deskew['potentialLosses']}"
+    assert not any("searchable_text" in l for l in prev_deskew["potentialLosses"]), (
+        f"A6: Deskew should preserve searchable text, got: {prev_deskew['potentialLosses']}"
     )
 
     # Rich PDF through normalize MUST report real losses (annotations/forms/attachments/bookmarks/labels/tags)

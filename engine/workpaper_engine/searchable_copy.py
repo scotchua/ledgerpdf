@@ -276,8 +276,10 @@ def _content(geom, words):
         if advance <= 0 or not math.isfinite(advance):
             _refuse('VERIFY_FAILED', 'A recognized word has no native font advance.')
         hscale = 100.0 * width / advance
-        if not 1 <= hscale <= 10000:
-            _refuse('VERIFY_FAILED', 'A recognized word cannot be positioned reliably.')
+        # U11: Clamp ultra-thin single-glyph punctuation (such as a lone '-') instead of refusing the whole file.
+        if not math.isfinite(hscale):
+            continue
+        hscale = max(1.0, min(10000.0, hscale))
         # Explicit trailing space keeps adjacent Vision word boxes distinct
         # in PDFium and Poppler extraction. The next word has its own Tm, so
         # this separator does not move the next recognized rectangle.

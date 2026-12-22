@@ -186,6 +186,14 @@ def audit_accessibility(source_path: str | Path, *, run_external_validator: bool
                 node_out = _walk_struct_tree(kr, page_num_by_og, counter=counter, findings=findings, flat_order=flat_order, heading_levels=heading_levels)
                 if node_out:
                     tree_root_out.append(node_out)
+            if not tree_root_out:
+                # U2: An empty /StructTreeRoot is an accessibility error, never a passing tagged document.
+                findings.append({
+                    "code": "EMPTY_TAG_TREE",
+                    "severity": "error",
+                    "page": None,
+                    "message": "Document has an empty /StructTreeRoot with no structure elements.",
+                })
             for item in flat_order:
                 if item["page"]:
                     struct_pages_seen.add(int(item["page"]))
@@ -305,6 +313,96 @@ def inspect_structure_tree(source_path: str | Path) -> dict[str, Any]:
     }
 
 
+def _widget_field_name(annot: Dictionary, fallback_idx: int) -> str:
+    """U10: Walk /Parent to resolve radio-group or child widget field names instead of 'Field N'."""
+    cur: Any = annot
+    for _ in range(16):
+        if not isinstance(cur, Dictionary):
+            break
+        t = cur.get("/T")
+        if t is not None and str(t).strip():
+            return str(t).strip()
+        cur = cur.get("/Parent")
+    return f"Field {fallback_idx + 1}"
+
+
+def _tag_page_content_runs(
+    pdf: pikepdf.Pdf,
+    page: pikepdf.Page,
+    sect_elem: Dictionary,
+    page_parent_arr: Array,
+    *,
+    is_first_page: bool,
+    fig_alts: dict[str, str],
+    pnum: int,
+) -> tuple[list[Dictionary], int]:
+    """U2: Wrap real BT...ET text runs and image Do invocations in /MCID BDC...EMC sequences."""
+    xo_dict = None
+    res = page.obj.get("/Resources")
+    if isinstance(res, Dictionary) and isinstance(res.get("/XObject"), Dictionary):
+        xo_dict = res.get("/XObject")
+    try:
+        instructions = list(pikepdf.parse_content_stream(page))
+    except Exception:
+        return [], 0
+    if not instructions:
+        return [], 0
+
+    new_insts: list[tuple[Any, Any]] = []
+    elems: list[Dictionary] = []
+    mcid = 0
+    text_run_idx = 0
+    in_bt = False
+    bt_buf: list[tuple[Any, Any]] = []
+
+    def _emit_elem(role: str, *, alt: str | None = None) -> None:
+        nonlocal mcid
+        kw: dict[str, Any] = dict(Type=Name("/StructElem"), S=Name(f"/{role}"), P=sect_elem, Pg=page.obj, K=mcid)
+        if alt:
+            kw["Alt"] = pikepdf.String(alt)
+        el = pdf.make_indirect(Dictionary(**kw))
+        page_parent_arr.append(el)
+        elems.append(el)
+        mcid += 1
+
+    for operands, op_raw in instructions:
+        op = str(op_raw)
+        if op == "BT":
+            in_bt = True
+            bt_buf = [(operands, op_raw)]
+        elif in_bt:
+            bt_buf.append((operands, op_raw))
+            if op == "ET":
+                in_bt = False
+                role = "H1" if (is_first_page and text_run_idx == 0) else "P"
+                text_run_idx += 1
+                new_insts.append(([Name(f"/{role}"), Dictionary(MCID=mcid)], Operator("BDC")))
+                new_insts.extend(bt_buf)
+                new_insts.append(([], Operator("EMC")))
+                _emit_elem(role)
+                bt_buf = []
+        elif op == "Do" and len(operands) == 1 and xo_dict is not None:
+            nm = str(operands[0])
+            xobj = xo_dict.get(nm)
+            if hasattr(xobj, "get") and xobj.get("/Subtype") == Name("/Image"):
+                supplied_alt = str(fig_alts.get(nm) or fig_alts.get(f"{pnum}:{nm}") or fig_alts.get(f"page:{pnum}") or "").strip() or None
+                new_insts.append(([Name("/Figure"), Dictionary(MCID=mcid)], Operator("BDC")))
+                new_insts.append((operands, op_raw))
+                new_insts.append(([], Operator("EMC")))
+                _emit_elem("Figure", alt=supplied_alt)
+            else:
+                new_insts.append((operands, op_raw))
+        else:
+            new_insts.append((operands, op_raw))
+
+    if bt_buf:
+        new_insts.extend(bt_buf)
+    if mcid == 0:
+        return [], 0
+    page.obj[Name("/Contents")] = pdf.make_stream(pikepdf.unparse_content_stream(new_insts))
+    return elems, mcid
+
+
 def repair_accessibility(
     source_path: str | Path,
     output_path: str | Path,
@@ -326,6 +424,8 @@ def repair_accessibility(
     link_descs = link_descriptions or {}
     w_tips = widget_tooltips or {}
     artifact_pages = {int(p) for p in (mark_artifacts or [])}
+    notices: list[str] = []
+    artifacts_marked = False
 
     with open_pdf_bytes(src_data) as pdf:
         refuse_if_signed(pdf, "accessibility repair")
@@ -343,10 +443,14 @@ def repair_accessibility(
             pdf.trailer["/Info"][Name("/Title")] = pikepdf.String(eff_title)
         else:
             eff_title = existing_title
+            if title and title.strip() and title.strip() != existing_title:
+                notices.append(f"Provided title ({title.strip()!r}) was not used because the document already has title {existing_title!r}.")
 
         existing_lang = str(pdf.Root.get("/Lang", "")).strip() if pdf.Root.get("/Lang") else ""
         if not existing_lang:
             pdf.Root[Name("/Lang")] = pikepdf.String(language)
+        elif language and language.strip() and language.strip() != existing_lang:
+            notices.append(f"Provided language ({language.strip()!r}) was not used because the document already has language {existing_lang!r}.")
 
         if not isinstance(pdf.Root.get("/MarkInfo"), Dictionary) or not bool(pdf.Root["/MarkInfo"].get("/Marked", False)):
             pdf.Root[Name("/MarkInfo")] = Dictionary(Marked=True)
@@ -358,6 +462,9 @@ def repair_accessibility(
 
         if already_tagged:
             # Repair ONLY missing link /Contents, missing widget /TU, and caller-supplied /Alt on existing /Figure nodes.
+            if artifact_pages:
+                # W7: Explicitly disclose that artifact wrapping is unavailable on already-tagged documents.
+                notices.append("Marking pages as artifacts is not available on an already-tagged PDF because existing marked-content tags cannot be safely rewrapped.")
             page_num_by_og = {p.obj.objgen: i + 1 for i, p in enumerate(pdf.pages)}
             for idx, page in enumerate(pdf.pages):
                 pnum = idx + 1
@@ -373,7 +480,7 @@ def repair_accessibility(
                         desc = link_descs.get(key) or (f"Link to {uri}" if uri else f"Internal link on page {pnum}")
                         a[Name("/Contents")] = pikepdf.String(desc)
                     elif a.get("/Subtype") == Name("/Widget") and not a.get("/TU"):
-                        fname = str(a.get("/T", f"Field {li + 1}"))
+                        fname = _widget_field_name(a, li)
                         a[Name("/TU")] = pikepdf.String(w_tips.get(fname, fname))
             if fig_alts:
                 fig_seen_by_page: dict[int, int] = {}
@@ -448,7 +555,7 @@ def repair_accessibility(
                         desc = link_descs.get(key) or (f"Link to {uri}" if uri else f"Internal link on page {pnum}")
                         a[Name("/Contents")] = pikepdf.String(desc)
                     elif a.get("/Subtype") == Name("/Widget") and not a.get("/TU"):
-                        fname = str(a.get("/T", f"Field {li + 1}"))
+                        fname = _widget_field_name(a, li)
                         a[Name("/TU")] = pikepdf.String(w_tips.get(fname, fname))
 
                 # Build real structured elements (headings, paragraphs, lists, tables, figures, artifacts)
@@ -467,16 +574,28 @@ def repair_accessibility(
                     page.obj[Name("/Contents")] = arr
                     parent_nums.append(idx)
                     parent_nums.append(Array())
+                    artifacts_marked = True
                     continue
 
                 pg_blocks = blocks_by_page.get(pnum)
                 if not pg_blocks:
-                    # Derive clean non-empty lines from extracted text (no bogus /P blocks for image-only pages!)
-                    pg_blocks = []
-                    raw_lines = [ln.strip() for ln in (page_texts[idx] or "").splitlines() if ln.strip()]
-                    for li, ln in enumerate(raw_lines):
-                        role = "H1" if (li == 0 and idx == 0) else ("H2" if li == 0 else "P")
-                        pg_blocks.append({"role": role, "text": ln})
+                    # U2: When caller did not supply explicit reading-order blocks, tag REAL text/image runs in the content stream!
+                    run_elems, run_count = _tag_page_content_runs(
+                        pdf, page, sect_elem, page_parent_arr,
+                        is_first_page=(idx == 0), fig_alts=fig_alts, pnum=pnum,
+                    )
+                    if run_count > 0:
+                        for el in run_elems:
+                            sect_kids.append(el)
+                        sect_elem[Name("/K")] = sect_kids
+                        doc_kids.append(sect_elem)
+                        parent_nums.append(idx)
+                        parent_nums.append(page_parent_arr)
+                    else:
+                        # Cannot wrap real runs -> leave page untagged instead of writing fake MCIDs!
+                        parent_nums.append(idx)
+                        parent_nums.append(Array())
+                    continue
 
                 old_c = page.obj.get("/Contents")
                 has_content_stream = old_c is not None
@@ -614,6 +733,8 @@ def repair_accessibility(
         "afterFindings": after_audit["findings"],
         "structureTreeNodes": len(after_audit["readingOrder"]),
         "sessionPreserved": sess_ok,
+        "artifactsMarked": artifacts_marked,
+        "notices": notices,
         "pdfUaCompliant": False,
         "complianceNotice": "Structural tags, /ParentTree, /MarkInfo, /Lang and /Title were written. PDF/UA-1 compliance is NOT claimed without an independent veraPDF ua1 pass.",
         **pub,

@@ -153,8 +153,109 @@ def _solve_homography(src_pts: list[tuple[float, float]], dst_pts: list[tuple[fl
     return [float(c) for c in coeffs]
 
 
+_DRAW_OPS = frozenset({"Tj", "TJ", "'", '"', "S", "s", "f", "F", "f*", "B", "B*", "b", "b*", "sh"})
+
+
+def _mat_mul(m1: tuple[float, ...], m2: tuple[float, ...]) -> tuple[float, ...]:
+    a1, b1, c1, d1, e1, f1 = m1
+    a2, b2, c2, d2, e2, f2 = m2
+    return (
+        a1 * a2 + b1 * c2,
+        a1 * b2 + b1 * d2,
+        c1 * a2 + d1 * c2,
+        c1 * b2 + d1 * d2,
+        e1 * a2 + f1 * c2 + e2,
+        e1 * b2 + f1 * d2 + f2,
+    )
+
+
+def _mat_pt(m: tuple[float, ...], x: float, y: float) -> tuple[float, float]:
+    a, b, c, d, e, f = m
+    return (a * x + c * y + e, b * x + d * y + f)
+
+
+def _page_visible_box(page: pikepdf.Page) -> tuple[float, float, float, float]:
+    box = page.obj.get("/CropBox") or page.obj.get("/MediaBox")
+    if box is None or len(box) < 4:
+        return (0.0, 0.0, 612.0, 792.0)
+    x0, y0, x1, y1 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+    return (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+
+
+def _inspect_full_page_scan_image(page: pikepdf.Page) -> tuple[str | None, Any | None, tuple[float, float] | None, str | None]:
+    """U1/U6: Return (xobj_name, img_obj, (placed_w_pt, placed_h_pt), skip_reason).
+
+    Accepts ONLY a page with zero drawn text/path/shading ops and exactly one Image XObject
+    whose placed bounding box covers >= 85% of the visible CropBox/MediaBox.
+    """
+    res = page.obj.get("/Resources")
+    if not isinstance(res, Dictionary):
+        return None, None, None, "no_resources"
+    xo = res.get("/XObject")
+    if not isinstance(xo, Dictionary):
+        return None, None, None, "no_image_xobject"
+
+    vx0, vy0, vx1, vy1 = _page_visible_box(page)
+    vis_area = max(1.0, (vx1 - vx0) * (vy1 - vy0))
+    ctm = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    stack: list[tuple[float, ...]] = []
+    image_draws: list[tuple[str, Any, tuple[float, float, float, float]]] = []
+    try:
+        instructions = list(pikepdf.parse_content_stream(page))
+    except Exception:
+        return None, None, None, "unparseable_content_stream"
+
+    for operands, op_raw in instructions:
+        op = str(op_raw)
+        if op == "q":
+            stack.append(ctm)
+        elif op == "Q":
+            if stack:
+                ctm = stack.pop()
+        elif op == "cm" and len(operands) == 6:
+            vals = tuple(float(v) for v in operands)
+            ctm = _mat_mul(vals, ctm)
+        elif op in _DRAW_OPS:
+            return None, None, None, "drawn_content_present"
+        elif op == "Do" and len(operands) == 1:
+            nm = str(operands[0])
+            obj = xo.get(nm)
+            if obj is None or not hasattr(obj, "get"):
+                return None, None, None, "missing_xobject"
+            sub = obj.get("/Subtype")
+            if sub == Name("/Image"):
+                pts = [_mat_pt(ctm, px, py) for px, py in ((0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0))]
+                xs = [p[0] for p in pts]
+                ys = [p[1] for p in pts]
+                image_draws.append((nm, obj, (min(xs), min(ys), max(xs), max(ys))))
+            else:
+                return None, None, None, "non_image_xobject_present"
+
+    if len(image_draws) == 0:
+        return None, None, None, "no_image_drawn"
+    if len(image_draws) > 1:
+        return None, None, None, "multiple_images_partial_coverage"
+
+    nm, obj, (ix0, iy0, ix1, iy1) = image_draws[0]
+    ox0, oy0, ox1, oy1 = max(ix0, vx0), max(iy0, vy0), min(ix1, vx1), min(iy1, vy1)
+    overlap_area = max(0.0, ox1 - ox0) * max(0.0, oy1 - oy0)
+    if (overlap_area / vis_area) < 0.85:
+        return None, None, None, "partial_image_coverage"
+    placed_w = max(1.0, ix1 - ix0)
+    placed_h = max(1.0, iy1 - iy0)
+    return nm, obj, (placed_w, placed_h), None
+
+
 def _detect_scanned_page_dpi(page: pikepdf.Page) -> float:
-    """C8: Estimate native resolution of a scanned page from its embedded Image XObjects."""
+    """C8/U6: Estimate native resolution from the image's PLACED size in inches, not page size."""
+    _nm, obj, placed, _reason = _inspect_full_page_scan_image(page)
+    if obj is not None and placed is not None:
+        iw = float(obj.get("/Width", 0) or 0)
+        ih = float(obj.get("/Height", 0) or 0)
+        pw_in = max(0.25, placed[0] / 72.0)
+        ph_in = max(0.25, placed[1] / 72.0)
+        if iw > 0 and ih > 0:
+            return float(max(72.0, min(600.0, round(max(iw / pw_in, ih / ph_in), 1))))
     mb = page.obj.get("/MediaBox")
     if mb is None or len(mb) < 4:
         return 200.0
@@ -170,15 +271,15 @@ def _detect_scanned_page_dpi(page: pikepdf.Page) -> float:
     if isinstance(res, Dictionary):
         xo = res.get("/XObject")
         if isinstance(xo, Dictionary):
-            for _, obj in xo.items():
-                if hasattr(obj, "get") and obj.get("/Subtype") == Name("/Image"):
-                    iw = float(obj.get("/Width", 0) or 0)
-                    ih = float(obj.get("/Height", 0) or 0)
+            for _, o in xo.items():
+                if hasattr(o, "get") and o.get("/Subtype") == Name("/Image"):
+                    iw = float(o.get("/Width", 0) or 0)
+                    ih = float(o.get("/Height", 0) or 0)
                     if iw > 0 and ih > 0:
                         best_dpi = max(best_dpi, iw / pw_in, ih / ph_in)
     if best_dpi <= 0.0:
         return 200.0
-    return float(max(100.0, min(600.0, round(best_dpi, 1))))
+    return float(max(72.0, min(600.0, round(best_dpi, 1))))
 
 
 def _restore_page_image(
@@ -209,31 +310,52 @@ def _restore_page_image(
     gray = np.mean(arr, axis=2)
 
     if remove_border:
-        # B19: Strictly contiguous edge-connected scan inward from each outer border.
-        # Stops at the FIRST non-dark row/column so interior rules/lines are never erased.
+        # U8: Clear ONLY a solid dark band touching the edge that is wider than a ruled line (>=8 px),
+        # >=97% dark, and contains ZERO lighter interior marks (protects white text in dark banners & thin form frames).
         h, w = gray.shape
-        margin_x = max(4, int(w * 0.04))
-        margin_y = max(4, int(h * 0.04))
+        margin_x = max(8, int(w * 0.04))
+        margin_y = max(8, int(h * 0.04))
+        min_band_px = 8
+
+        def _is_solid_dark_band(line: np.ndarray) -> bool:
+            return bool(np.mean(line < 95.0) >= 0.97 and np.sum(line > 165.0) == 0)
+
+        top_n = 0
         for y in range(margin_y):
-            if np.mean(gray[y, :] < 95) > 0.55:
-                arr[y, :, :] = 255.0
+            if _is_solid_dark_band(gray[y, :]):
+                top_n += 1
             else:
                 break
+        if top_n >= min_band_px:
+            arr[:top_n, :, :] = 255.0
+
+        bot_n = 0
         for y in range(h - 1, max(-1, h - 1 - margin_y), -1):
-            if np.mean(gray[y, :] < 95) > 0.55:
-                arr[y, :, :] = 255.0
+            if _is_solid_dark_band(gray[y, :]):
+                bot_n += 1
             else:
                 break
+        if bot_n >= min_band_px:
+            arr[h - bot_n :, :, :] = 255.0
+
+        left_n = 0
         for x in range(margin_x):
-            if np.mean(gray[:, x] < 95) > 0.55:
-                arr[:, x, :] = 255.0
+            if _is_solid_dark_band(gray[:, x]):
+                left_n += 1
             else:
                 break
+        if left_n >= min_band_px:
+            arr[:, :left_n, :] = 255.0
+
+        right_n = 0
         for x in range(w - 1, max(-1, w - 1 - margin_x), -1):
-            if np.mean(gray[:, x] < 95) > 0.55:
-                arr[:, x, :] = 255.0
+            if _is_solid_dark_band(gray[:, x]):
+                right_n += 1
             else:
                 break
+        if right_n >= min_band_px:
+            arr[:, w - right_n :, :] = 255.0
+
         gray = np.mean(arr, axis=2)
         actions.append("border_removal")
 
@@ -361,7 +483,18 @@ def apply_scan_cleanup(
     data, digest = read_snapshot(source_path, expected_sha256=expected_sha256, operation="Apply scan cleanup")
     cls_info = _classify_pdf_bytes(data, digest)
     excluded = {int(p) - 1 for p in (exclude_blank_pages or [])}
+    if excluded:
+        # U12: Verify EVERY requested excluded page is actually blank before removing anything!
+        blanks_chk = detect_blank_pages(source_path)
+        actual_blank_nums = set(int(p) for p in blanks_chk.get("blankPages", []))
+        non_blank = sorted((i + 1) for i in excluded if (i + 1) not in actual_blank_nums)
+        if non_blank:
+            raise ProductionRefusal(
+                "PAGE_NOT_BLANK",
+                f"Cannot exclude non-blank page(s): {', '.join(str(p) for p in non_blank)}.",
+            )
     page_reports: list[dict[str, Any]] = []
+    skipped_pages: list[dict[str, Any]] = []
 
     with open_pdf_bytes(data) as pdf:
         refuse_if_signed(pdf, "scan cleanup")
@@ -374,13 +507,24 @@ def apply_scan_cleanup(
             p_info = cls_info["pages"][idx]
             p_cls = p_info["classification"]
             text_chars = int(p_info.get("nativeTextChars", 0) or 0)
-            # B1: ONLY rasterize pure image-only scanned pages (no native text and no searchable OCR text layer).
+            # B1: ONLY touch pure image-only scanned pages (no native text and no searchable OCR text layer).
             if p_cls != "scanned_image" or text_chars > 0:
                 page_reports.append({"page": idx + 1, "action": "preserved_native_vector"})
                 continue
-            # C8: Keep the scan's own native DPI unless caller explicitly requested a DPI override.
-            eff_dpi = float(dpi) if dpi is not None else _detect_scanned_page_dpi(p)
-            raw_img = render_page_rgb(data, idx, dpi=eff_dpi)
+            # U1/U6: Replace ONLY a single full-page scan image XObject IN PLACE at its own pixel size.
+            # NEVER rasterize the page; leave boxes, /Rotate, /Annots, /AcroForm, and attachments untouched!
+            xo_name, im_obj, placed_sz, skip_reason = _inspect_full_page_scan_image(p)
+            if skip_reason is not None or im_obj is None or xo_name is None or placed_sz is None:
+                skipped_pages.append({"page": idx + 1, "reason": skip_reason or "unsupported_layout"})
+                page_reports.append({"page": idx + 1, "action": f"skipped_{skip_reason or 'unsupported_layout'}", "reason": skip_reason})
+                continue
+            try:
+                raw_img = pikepdf.PdfImage(im_obj).as_pil_image().convert("RGB")
+            except Exception:
+                skipped_pages.append({"page": idx + 1, "reason": "image_decode_failed"})
+                page_reports.append({"page": idx + 1, "action": "skipped_image_decode_failed", "reason": "image_decode_failed"})
+                continue
+            eff_dpi = float(dpi) if dpi is not None else round(max(raw_img.width / max(0.25, placed_sz[0] / 72.0), raw_img.height / max(0.25, placed_sz[1] / 72.0)), 1)
             clean_img, meta = _restore_page_image(
                 raw_img,
                 remove_border=bool(opts.get("removeBorder", False)),
@@ -393,25 +537,21 @@ def apply_scan_cleanup(
                 perspective_quad=opts.get("perspectiveQuad"),
             )
             jbuf = BytesIO()
-            clean_img.save(jbuf, format="JPEG", quality=90, optimize=True)
-            w_pt = clean_img.width * 72.0 / eff_dpi
-            h_pt = clean_img.height * 72.0 / eff_dpi
-            im_s = pdf.make_stream(jbuf.getvalue())
-            im_s[Name("/Type")] = Name("/XObject")
-            im_s[Name("/Subtype")] = Name("/Image")
-            im_s[Name("/Width")] = clean_img.width
-            im_s[Name("/Height")] = clean_img.height
-            im_s[Name("/ColorSpace")] = Name("/DeviceRGB")
-            im_s[Name("/BitsPerComponent")] = 8
-            im_s[Name("/Filter")] = Name("/DCTDecode")
-            p.obj[Name("/MediaBox")] = pikepdf.Array([0, 0, w_pt, h_pt])
-            if "/CropBox" in p.obj:
-                del p.obj["/CropBox"]
-            if "/Rotate" in p.obj:
-                del p.obj["/Rotate"]
-            p.obj[Name("/Resources")] = Dictionary(XObject=Dictionary({"/Im0": im_s}))
-            p.obj[Name("/Contents")] = pdf.make_stream(f"q {w_pt:.3f} 0 0 {h_pt:.3f} 0 0 cm /Im0 Do Q\n".encode("ascii"))
-            page_reports.append({"page": idx + 1, "action": "restored_scan", "dpi": round(eff_dpi, 1), **meta})
+            clean_img.save(jbuf, format="JPEG", quality=92, optimize=True)
+            new_im = pdf.make_stream(jbuf.getvalue())
+            new_im[Name("/Type")] = Name("/XObject")
+            new_im[Name("/Subtype")] = Name("/Image")
+            new_im[Name("/Width")] = clean_img.width
+            new_im[Name("/Height")] = clean_img.height
+            new_im[Name("/ColorSpace")] = Name("/DeviceRGB")
+            new_im[Name("/BitsPerComponent")] = 8
+            new_im[Name("/Filter")] = Name("/DCTDecode")
+            # Preserve any existing /Decode, /SMask, /Mask, /OC if present
+            for keep_k in ("/SMask", "/Mask", "/OC"):
+                if keep_k in im_obj:
+                    new_im[Name(keep_k)] = im_obj[keep_k]
+            p.obj["/Resources"]["/XObject"][Name(xo_name)] = new_im
+            page_reports.append({"page": idx + 1, "action": "restored_scan", "dpi": round(eff_dpi, 1), "inPlace": True, **meta})
 
         # Delete excluded blank pages in reverse order so all surviving pages, outlines, labels, forms, attachments & session remain intact.
         for idx in sorted(excluded, reverse=True):
@@ -423,6 +563,7 @@ def apply_scan_cleanup(
     return {
         "sourceSha256": digest,
         "excludedBlankPages": sorted(p + 1 for p in excluded),
+        "skippedPages": skipped_pages,
         "pages": page_reports,
         **pub,
     }
@@ -498,10 +639,20 @@ def cleanup_and_ocr_with_provenance(
                         "OCR produced no searchable output file; refusing to publish an unsearchable picture-only copy.",
                     )
                 final_bytes = ocr_out.read_bytes()
-                ocr_applied = True
-                ocr_status = "applied"
+                ocr_page_results = list(ocr_res.get("pages") or [])
+                ocr_applied_pages: list[int] = []
+                ocr_skipped_pages: list[dict[str, Any]] = []
+                for op in ocr_page_results:
+                    pg_num = int(op.get("page_index", op.get("page", 1) - 1)) + 1 if "page_index" in op else int(op.get("page", 1))
+                    wc = len(op.get("words") or []) if "words" in op else int(op.get("word_count", 0) or 0)
+                    if op.get("skipped") or wc == 0:
+                        ocr_skipped_pages.append({"page": pg_num, "reason": str(op.get("reason") or "no_text")})
+                    else:
+                        ocr_applied_pages.append(pg_num)
+                ocr_applied = len(ocr_applied_pages) > 0
+                ocr_status = "applied" if ocr_applied else "no_text_extracted"
                 ocr_backend = str(ocr_res.get("backend") or mapped_backend or "auto")
-                ocr_pages = len(ocr_res.get("pages") or [])
+                ocr_pages = len(ocr_applied_pages)
 
         pub = publish_output_pdf(
             output_path,
@@ -513,6 +664,7 @@ def cleanup_and_ocr_with_provenance(
         return {
             "sourceSha256": source_digest,
             "excludedBlankPages": cleanup_res["excludedBlankPages"],
+            "skippedPages": cleanup_res.get("skippedPages", []),
             "pages": cleanup_res["pages"],
             "provenance": {
                 "sourceSha256": source_digest,
@@ -523,6 +675,8 @@ def cleanup_and_ocr_with_provenance(
                 "ocrStatus": ocr_status,
                 "ocrBackend": ocr_backend,
                 "ocrPagesRecognized": ocr_pages,
+                "ocrAppliedPages": ocr_applied_pages if run_ocr else [],
+                "ocrSkippedPages": ocr_skipped_pages if run_ocr else [],
                 "ocrFallback": False,
             },
             **pub,

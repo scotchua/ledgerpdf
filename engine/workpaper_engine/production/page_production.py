@@ -790,48 +790,69 @@ def deskew_scanned_pages(
     min_angle_deg: float = 0.5,
     expected_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Milestone 26 / A6: Deskew ONLY skewed scanned pages; NEVER rasterize native-text or straight pages."""
+    """Milestone 26 / A6: Deskew ONLY skewed full-page scanned images via their placement matrix in place.
+
+    Preserves native image resolution, /AcroForm, attachments, /Rotate, boxes, bookmarks & labels.
+    Never rasterizes native-text, drawn, partial-coverage, or straight pages.
+    """
+    import math as _math
+    from .cleanup import _inspect_full_page_scan_image, _page_visible_box
+
     data, digest = read_snapshot(source_path, expected_sha256=expected_sha256, operation="Deskew scanned pages")
-    with open_pdf_bytes(data) as src_pdf:
-        refuse_if_signed(src_pdf, "deskewing")
-        out_pdf = pikepdf.new()
+    with open_pdf_bytes(data) as pdf:
+        refuse_if_signed(pdf, "deskewing")
         reports: list[dict[str, Any]] = []
-        for idx, src_page in enumerate(src_pdf.pages):
-            if _page_has_native_text(src_page, data, idx):
-                out_pdf.pages.append(src_page)
+        for idx, page in enumerate(pdf.pages):
+            if _page_has_native_text(page, data, idx):
                 reports.append({"page": idx + 1, "applied": False, "angleDeg": 0.0, "confidence": 1.0, "needsReview": False, "preservedNative": True})
                 continue
-            img = render_page_rgb(data, idx, dpi=float(dpi))
+            xo_name, im_obj, _placed_sz, skip_reason = _inspect_full_page_scan_image(page)
+            if skip_reason is not None or im_obj is None or xo_name is None:
+                reports.append({"page": idx + 1, "applied": False, "angleDeg": 0.0, "confidence": 0.0, "needsReview": False, "preservedNative": True, "skippedReason": skip_reason or "unsupported_layout"})
+                continue
+            try:
+                img = pikepdf.PdfImage(im_obj).as_pil_image().convert("RGB")
+            except Exception:
+                reports.append({"page": idx + 1, "applied": False, "angleDeg": 0.0, "confidence": 0.0, "needsReview": False, "preservedNative": True, "skippedReason": "image_decode_failed"})
+                continue
             skew = detect_skew_angle(img)
             angle = skew["angleDeg"]
-            applied = abs(angle) >= min_angle_deg
-            if not applied:
-                out_pdf.pages.append(src_page)
+            if abs(angle) < min_angle_deg:
                 reports.append({"page": idx + 1, "applied": False, "preservedNative": True, **skew})
                 continue
-            img = img.rotate(angle, resample=Image.Resampling.BICUBIC, expand=False, fillcolor=(255, 255, 255))
-            jbuf = BytesIO()
-            img.save(jbuf, format="JPEG", quality=88, optimize=True)
-            w_pt = img.width * 72.0 / dpi
-            h_pt = img.height * 72.0 / dpi
-            page = out_pdf.add_blank_page(page_size=(w_pt, h_pt))
-            img_s = out_pdf.make_stream(jbuf.getvalue())
-            img_s[Name("/Type")] = Name("/XObject")
-            img_s[Name("/Subtype")] = Name("/Image")
-            img_s[Name("/Width")] = img.width
-            img_s[Name("/Height")] = img.height
-            img_s[Name("/ColorSpace")] = Name("/DeviceRGB")
-            img_s[Name("/BitsPerComponent")] = 8
-            img_s[Name("/Filter")] = Name("/DCTDecode")
-            page.obj[Name("/Resources")] = Dictionary(XObject=Dictionary({"/Im0": img_s}))
-            cmd = f"q {w_pt:.3f} 0 0 {h_pt:.3f} 0 0 cm /Im0 Do Q\n".encode("ascii")
-            page.obj[Name("/Contents")] = out_pdf.make_stream(cmd)
-            reports.append({"page": idx + 1, "applied": True, "preservedNative": False, **skew})
-
-        _copy_page_labels_and_info(src_pdf, out_pdf)
-        if "/Outlines" in src_pdf.Root:
-            _copy_outlines_same_index(src_pdf, out_pdf)
-        out_bytes = save_pdf_bytes(out_pdf)
+            # Rotate around visible page center using placement matrix (keeps original image XObject at FULL native pixels!)
+            vx0, vy0, vx1, vy1 = _page_visible_box(page)
+            cx = (vx0 + vx1) / 2.0
+            cy = (vy0 + vy1) / 2.0
+            rad = _math.radians(angle)
+            cos_a = _math.cos(rad)
+            sin_a = _math.sin(rad)
+            e = cx - cos_a * cx + sin_a * cy
+            f = cy - sin_a * cx - cos_a * cy
+            rot_prefix = f"q {cos_a:.6f} {sin_a:.6f} {-sin_a:.6f} {cos_a:.6f} {e:.4f} {f:.4f} cm\n".encode("ascii")
+            old_c = page.obj.get("/Contents")
+            new_c = pikepdf.Array([pdf.make_stream(rot_prefix)])
+            if isinstance(old_c, pikepdf.Array):
+                new_c.extend(old_c)
+            elif isinstance(old_c, pikepdf.Stream):
+                new_c.append(old_c)
+            new_c.append(pdf.make_stream(b"\nQ\n"))
+            page.obj[Name("/Contents")] = new_c
+            unmoved_annots: list[str] = []
+            annots = page.obj.get("/Annots")
+            if isinstance(annots, pikepdf.Array):
+                for a in annots:
+                    if isinstance(a, Dictionary):
+                        unmoved_annots.append(str(a.get("/Subtype", "/Annot")).lstrip("/"))
+            reports.append({
+                "page": idx + 1,
+                "applied": True,
+                "preservedNative": False,
+                "inPlace": True,
+                "unmovedAnnotations": unmoved_annots,
+                **skew,
+            })
+        out_bytes = save_pdf_bytes(pdf)
     pub = publish_output_pdf(output_path, out_bytes, expected_source_path=source_path, expected_source_sha256=digest)
     return {"sourceSha256": digest, "pages": reports, **pub}
 

@@ -500,12 +500,12 @@ try {
     params: { workflow_id: 'nonexistent-wf', input_paths: [inPdf] }
   })
   {
-    const p = await callOk('S6 deskew real loss preview', 'production_operation_preview', {
+    const p = await callOk('S6 deskew preserves searchable text', 'production_operation_preview', {
       operation: 'production_deskew',
       path: scanPdf,
       output: path.join(approved, 's6_deskew.pdf')
     })
-    assert(p.potentialLosses.some((l) => l.includes('searchable_text')), `Expected searchable_text loss, got ${JSON.stringify(p.potentialLosses)}`)
+    assert(!p.potentialLosses.some((l) => l.includes('searchable_text')), `A6: Deskew should preserve searchable text, got ${JSON.stringify(p.potentialLosses)}`)
   }
 
   // -------------------------------------------------------------------------

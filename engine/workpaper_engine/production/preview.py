@@ -951,6 +951,7 @@ def _simulate_real_losses(
                 sim_cmd["confirm_destructive"] = True
             if operation == "production_cleanup_ocr":
                 sim_cmd["run_ocr"] = False
+                warnings.append("OCR has not run yet (skipped during preview).")
 
             sim_res = _dispatch(operation, sim_cmd)
             if operation == "production_assemble":

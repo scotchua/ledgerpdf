@@ -362,9 +362,24 @@ def _strip_production_marks_from_pdf(
                     ks = str(key)
                     if ks.startswith("/LPProdMark_"):
                         xobj = xo.get(key)
-                        if mark_id is None or (mark_id == "*" and _kind_matches(xobj)) or ks == f"/LPProdMark_{mark_id}" or ks.startswith(f"/LPProdMark_{mark_id}_"):
+                        # U13: Match mark_id strictly by exact property or exact token boundary (removing 'hdr' never removes 'hdr_2').
+                        if mark_id is None:
                             del xo[key]
                             xobj_removed += 1
+                        elif mark_id == "*" and _kind_matches(xobj):
+                            del xo[key]
+                            xobj_removed += 1
+                        else:
+                            xobj_mid = str(xobj.get(f"/{_MARK_PROP_KEY}", "")) if hasattr(xobj, "get") and f"/{_MARK_PROP_KEY}" in xobj else None
+                            if xobj_mid is not None:
+                                if xobj_mid == mark_id:
+                                    del xo[key]
+                                    xobj_removed += 1
+                            else:
+                                import re as _re_mk
+                                if ks == f"/LPProdMark_{mark_id}" or _re_mk.fullmatch(rf"/LPProdMark_{_re_mk.escape(mark_id)}(?:_wm)?_\d+", ks):
+                                    del xo[key]
+                                    xobj_removed += 1
         removed += page_stream_removed if page_stream_removed > 0 else xobj_removed
     return removed
 
@@ -531,6 +546,7 @@ def _apply_marks_to_bytes(
                     res[Name("/XObject")] = xo_dict
 
                 xo_name_str = f"LPProdMark_{mark_id}_{idx + 1}"
+                ov_xo[Name(f"/{_MARK_PROP_KEY}")] = pikepdf.String(mark_id)
                 xo_dict[Name(f"/{xo_name_str}")] = ov_xo
 
                 # B4: Transform from displayed upright space back to page user space when rotated
