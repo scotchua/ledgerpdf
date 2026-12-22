@@ -19,6 +19,7 @@ import pikepdf
 from pikepdf import Array, Dictionary, Name, Operator, Stream
 from PIL import Image
 import pypdfium2 as pdfium
+import reportlab
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
@@ -45,49 +46,61 @@ from .common import (
 
 _MARK_TAG = Name("/Artifact")
 _MARK_PROP_KEY = "LedgerPDFProductionMark"
+_MARK_KIND_KEY = "LPProdMarkKind"
 _PLACEHOLDER_RE = re.compile(r"\{(page|total|filename|date|section|bates)\}")
-_UNICODE_FONT_REGISTERED: dict[str, bool] = {}
-_REPO_ROOT = Path(__file__).resolve().parents[3]
-_UNICODE_FONT_CANDIDATES = (
-    _REPO_ROOT / "app" / "src" / "renderer" / "public" / "pdfjs" / "standard_fonts" / "LiberationSans-Regular.ttf",
-    Path("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"),
-    Path("/System/Library/Fonts/Supplemental/Arial.ttf"),
-    Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
-    Path("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
-)
+_BUNDLED_FONT_DIR = Path(reportlab.__file__).parent / "fonts"
+_BUNDLED_FONT_MAP = {
+    "Helvetica": ("LPVera", "Vera.ttf"),
+    "Helvetica-Bold": ("LPVeraBd", "VeraBd.ttf"),
+    "Helvetica-Oblique": ("LPVeraIt", "VeraIt.ttf"),
+    "Helvetica-BoldOblique": ("LPVeraBI", "VeraBI.ttf"),
+    "Times-Roman": ("LPVera", "Vera.ttf"),
+    "Times-Bold": ("LPVeraBd", "VeraBd.ttf"),
+    "Courier": ("LPVeraMono", "VeraMono.ttf"),
+    "Courier-Bold": ("LPVeraMoBd", "VeraMoBd.ttf"),
+}
+_REGISTERED_BUNDLED_FONTS: set[str] = set()
 
 
-def _needs_unicode_font(text: str) -> bool:
-    """B18: Return True if text contains characters outside WinAnsi / basic Latin-1 printable range."""
+def _ensure_bundled_font(preferred_font: str) -> str:
+    """P9/P12: Register and return an embedded TrueType font shipped with ReportLab (no system/app-dir dependency)."""
+    reg_name, filename = _BUNDLED_FONT_MAP.get(preferred_font, ("LPVera", "Vera.ttf"))
+    if reg_name not in _REGISTERED_BUNDLED_FONTS:
+        fpath = _BUNDLED_FONT_DIR / filename
+        if not fpath.is_file():
+            fpath = _BUNDLED_FONT_DIR / "Vera.ttf"
+            reg_name = "LPVera"
+        pdfmetrics.registerFont(TTFont(reg_name, str(fpath)))
+        _REGISTERED_BUNDLED_FONTS.add(reg_name)
+    return reg_name
+
+
+def _validate_printable_text(text: str, font_reg_name: str) -> None:
+    """P9: Refuse text containing glyphs absent from the embedded font instead of drawing black boxes."""
+    if not text:
+        return
+    font_obj = pdfmetrics.getFont(font_reg_name)
+    cmap = getattr(getattr(font_obj, "face", None), "charToGlyph", None) or {}
+    bad: list[str] = []
     for ch in text:
-        code = ord(ch)
-        if code > 255 and ch not in ("\u2013", "\u2014", "\u2018", "\u2019", "\u201c", "\u201d", "\u20ac", "\u2022", "\u2026"):
-            return True
-        if ch == "\u20ac":  # Euro sign renders reliably in embedded TTF too
-            return True
-    return False
+        if ch.isspace():
+            continue
+        if ord(ch) not in cmap:
+            bad.append(f"{ch!r} (U+{ord(ch):04X})")
+            if len(bad) >= 5:
+                break
+    if bad:
+        raise ProductionRefusal(
+            "UNPRINTABLE_TEXT",
+            f"Bundled embedded font cannot draw character(s): {', '.join(bad)}. Replace them with supported characters.",
+        )
 
 
 def _pick_font_for_text(text: str, preferred_font: str) -> str:
-    """B18: Choose an embedded Unicode TTF font when text contains non-WinAnsi characters."""
-    if not _needs_unicode_font(text):
-        return preferred_font
-    for idx, cand in enumerate(_UNICODE_FONT_CANDIDATES):
-        if not cand.is_file():
-            continue
-        reg_name = f"LPUnicode_{idx}"
-        if not _UNICODE_FONT_REGISTERED.get(reg_name):
-            try:
-                pdfmetrics.registerFont(TTFont(reg_name, str(cand)))
-                _UNICODE_FONT_REGISTERED[reg_name] = True
-            except Exception:
-                continue
-        # Verify font covers non-ASCII characters present in text
-        font_obj = pdfmetrics.getFont(reg_name)
-        cmap = getattr(getattr(font_obj, "face", None), "charToGlyph", None) or {}
-        if all(ord(ch) < 128 or ord(ch) in cmap for ch in text):
-            return reg_name
-    return preferred_font
+    """P9/P12: Always use bundled embedded Vera TTF and refuse unsupported glyphs."""
+    reg_name = _ensure_bundled_font(preferred_font)
+    _validate_printable_text(text, reg_name)
+    return reg_name
 
 
 def _hex_to_rgb(color: str) -> tuple[float, float, float]:
@@ -130,7 +143,8 @@ def _build_overlay_pdf_bytes(
 ) -> tuple[bytes, list[dict[str, Any]]]:
     """Generate one transparent overlay page PDF plus exact drawn mark bounding boxes for collision checks."""
     buf = BytesIO()
-    c = canvas.Canvas(buf, pagesize=(width_pt, height_pt), invariant=1)
+    init_font = _ensure_bundled_font("Helvetica")
+    c = canvas.Canvas(buf, pagesize=(width_pt, height_pt), invariant=1, initialFontName=init_font)
     boxes: list[dict[str, Any]] = []
 
     if header_footer:
@@ -142,7 +156,7 @@ def _build_overlay_pdf_bytes(
         margin_x = max(12.0, float(header_footer.get("marginX", 36.0)))
         margin_y = max(10.0, float(header_footer.get("marginY", 22.0)))
         line_gap = font_size * 1.25
-        c.setFont(font_name, font_size)
+        c.setFont(_ensure_bundled_font(font_name), font_size)
         c.setFillColorRGB(*color_rgb)
 
         for band in ("header", "footer"):
@@ -307,9 +321,24 @@ def _detect_collisions(pdf_bytes: bytes, page_index: int, mark_boxes: list[dict[
     return collisions
 
 
-def _strip_production_marks_from_pdf(pdf: pikepdf.Pdf, mark_id: str | None = None) -> int:
-    """Milestone 45 / B21: Remove LedgerPDF-generated production marks, counting each page's logical mark once."""
+def _strip_production_marks_from_pdf(
+    pdf: pikepdf.Pdf,
+    mark_id: str | None = None,
+    *,
+    target_kinds: set[str] | None = None,
+) -> int:
+    """Milestone 45 / B21 / P10: Remove matching LedgerPDF marks; when target_kinds is set with '*', strip only overlapping kinds."""
     removed = 0
+
+    def _kind_matches(obj_dict: Any) -> bool:
+        if not target_kinds:
+            return True
+        raw_k = str(obj_dict.get(f"/{_MARK_KIND_KEY}", "") or "").strip() if hasattr(obj_dict, "get") else ""
+        if not raw_k:
+            return True
+        existing_kinds = {k.strip() for k in raw_k.split(",") if k.strip()}
+        return bool(existing_kinds & target_kinds)
+
     for page in pdf.pages:
         page_stream_removed = 0
         contents = page.obj.get("/Contents")
@@ -317,7 +346,8 @@ def _strip_production_marks_from_pdf(pdf: pikepdf.Pdf, mark_id: str | None = Non
             keep = []
             for s in contents:
                 if isinstance(s, Stream) and f"/{_MARK_PROP_KEY}" in s.stream_dict:
-                    if mark_id is None or mark_id == "*" or str(s.stream_dict.get(f"/{_MARK_PROP_KEY}")) == mark_id:
+                    sd_mid = str(s.stream_dict.get(f"/{_MARK_PROP_KEY}"))
+                    if mark_id is None or (mark_id == "*" and _kind_matches(s.stream_dict)) or sd_mid == mark_id:
                         page_stream_removed += 1
                         continue
                 keep.append(s)
@@ -331,7 +361,8 @@ def _strip_production_marks_from_pdf(pdf: pikepdf.Pdf, mark_id: str | None = Non
                 for key in list(xo.keys()):
                     ks = str(key)
                     if ks.startswith("/LPProdMark_"):
-                        if mark_id is None or mark_id == "*" or ks == f"/LPProdMark_{mark_id}" or ks.startswith(f"/LPProdMark_{mark_id}_"):
+                        xobj = xo.get(key)
+                        if mark_id is None or (mark_id == "*" and _kind_matches(xobj)) or ks == f"/LPProdMark_{mark_id}" or ks.startswith(f"/LPProdMark_{mark_id}_"):
                             del xo[key]
                             xobj_removed += 1
         removed += page_stream_removed if page_stream_removed > 0 else xobj_removed
@@ -397,8 +428,21 @@ def _apply_marks_to_bytes(
         refuse_if_signed(pdf, "applying production marks")
         had_session = has_embedded_session(pdf)
         removed_count = 0
+        applied_kinds: set[str] = set()
+        if header_footer_cfg:
+            applied_kinds.add("header_footer")
+        if watermark_cfg:
+            applied_kinds.add("watermark")
+        if bates_cfg:
+            applied_kinds.add("bates")
+        kind_tag = ",".join(sorted(applied_kinds)) or "header_footer"
+        collision_src_data = src_data
         if replace_existing_mark_id is not None:
-            removed_count = _strip_production_marks_from_pdf(pdf, replace_existing_mark_id)
+            tk = applied_kinds if replace_existing_mark_id == "*" else None
+            removed_count = _strip_production_marks_from_pdf(pdf, replace_existing_mark_id, target_kinds=tk)
+            if removed_count > 0:
+                # P10: Run collision detection against the stripped document so replaced marks never collide with themselves!
+                collision_src_data = save_pdf_bytes(pdf)
 
         n_pages = len(pdf.pages)
         selected = set(parse_page_ranges(page_range, n_pages))
@@ -471,10 +515,11 @@ def _apply_marks_to_bytes(
                     date_str=eff_date,
                     bates_str=bates_str,
                 )
-                all_collisions.extend(_detect_collisions(src_data, idx, mark_boxes))
+                all_collisions.extend(_detect_collisions(collision_src_data, idx, mark_boxes))
 
                 with pikepdf.open(BytesIO(overlay_bytes)) as ov_pdf:
                     ov_xo = pdf.copy_foreign(ov_pdf.pages[0].as_form_xobject())
+                ov_xo[Name(f"/{_MARK_KIND_KEY}")] = pikepdf.String(kind_tag)
 
                 res = p.obj.get("/Resources")
                 if not isinstance(res, Dictionary):
@@ -520,6 +565,7 @@ def _apply_marks_to_bytes(
                     ).encode("ascii")
                 )
                 mark_stream[Name(f"/{_MARK_PROP_KEY}")] = pikepdf.String(mark_id)
+                mark_stream[Name(f"/{_MARK_KIND_KEY}")] = pikepdf.String(kind_tag)
 
                 # Wrap existing content in q ... Q so graphics state never leaks into overlay
                 old_contents = p.obj.get("/Contents")

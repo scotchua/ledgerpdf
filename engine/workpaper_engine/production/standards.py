@@ -30,33 +30,9 @@ from .common import (
 )
 
 VALIDATION_PROFILES: dict[str, dict[str, Any]] = {
-    "pdfa-1b": {
-        "label": "PDF/A-1b (ISO 19005-1)",
-        "part": 1,
-        "conformance": "B",
-        "forbidTransparency": True,
-        "forbidObjectStreams": True,
-        "forbidEmbeddedFiles": True,
-        "requireEmbeddedFonts": True,
-        "requireOutputIntent": True,
-        "forbidActions": True,
-        "maxPdfVersion": "1.4",
-    },
     "pdfa-2b": {
         "label": "PDF/A-2b (ISO 19005-2)",
         "part": 2,
-        "conformance": "B",
-        "forbidTransparency": False,
-        "forbidObjectStreams": False,
-        "forbidEmbeddedFiles": False,
-        "requireEmbeddedFonts": True,
-        "requireOutputIntent": True,
-        "forbidActions": True,
-        "maxPdfVersion": "1.7",
-    },
-    "pdfa-3b": {
-        "label": "PDF/A-3b (ISO 19005-3)",
-        "part": 3,
         "conformance": "B",
         "forbidTransparency": False,
         "forbidObjectStreams": False,
@@ -230,13 +206,67 @@ def inspect_standards(source_path: str | Path) -> dict[str, Any]:
     }
 
 
+def _collect_unembedded_font_names(pf: dict[str, Any]) -> list[str]:
+    """P12: Extract exact human-readable unembedded font names from preflight output."""
+    names: list[str] = []
+    seen: set[str] = set()
+    for pg in (pf.get("pages") or []):
+        for f in (pg.get("fonts") or []):
+            if not isinstance(f, dict):
+                continue
+            if f.get("embedded") is False:
+                bf = str(f.get("baseFont") or f.get("resource") or "UnknownFont").lstrip("/")
+                if bf not in seen:
+                    seen.add(bf)
+                    names.append(bf)
+    if not names:
+        raw_unemb = pf.get("unembeddedFonts")
+        if isinstance(raw_unemb, list):
+            for x in raw_unemb:
+                xs = str(x).lstrip("/")
+                if xs not in seen:
+                    seen.add(xs)
+                    names.append(xs)
+    return names
+
+
+def _detect_unsupported_cmyk_colorspaces(pdf: pikepdf.Pdf) -> list[str]:
+    """P6: Detect DeviceCMYK color spaces not covered by the sRGB OutputIntent."""
+    hits: set[str] = set()
+    for pg in pdf.pages:
+        try:
+            for operands, op in pikepdf.parse_content_stream(pg):
+                op_s = str(op)
+                if op_s in ("k", "K"):
+                    hits.add("DeviceCMYK")
+                elif op_s in ("cs", "CS") and operands and str(operands[0]) == "/DeviceCMYK":
+                    hits.add("DeviceCMYK")
+        except Exception:
+            pass
+        res = pg.obj.get("/Resources")
+        if isinstance(res, Dictionary):
+            xo = res.get("/XObject")
+            if isinstance(xo, Dictionary):
+                for _, obj in xo.items():
+                    if isinstance(obj, Stream) and obj.get("/Subtype") == Name("/Image"):
+                        cs = obj.get("/ColorSpace")
+                        if cs == Name("/DeviceCMYK") or (isinstance(cs, Array) and len(cs) > 0 and cs[0] == Name("/DeviceCMYK")):
+                            hits.add("DeviceCMYK")
+    return sorted(hits)
+
+
 def run_preflight_profile(
     source_path: str | Path,
     *,
     profile: str = "pdfa-2b",
     custom_rules: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Milestones 62-67 & 74: Structured preflight rules engine with reusable validation profiles."""
+    """Milestones 62-67 & 74 / P6: Structured preflight rules engine (PDF/A-2b only; refuses 1b/3b by name)."""
+    if profile in ("pdfa-1b", "pdfa-3b"):
+        raise ProductionRefusal(
+            "UNSUPPORTED_PDFA_PROFILE",
+            f"PDF/A-{profile[-2:].lower()} is not supported; use PDF/A-2b (pdfa-2b) instead.",
+        )
     if profile not in VALIDATION_PROFILES and not custom_rules:
         raise ProductionRefusal("INVALID_PROFILE", f"Unknown validation profile: {profile!r}")
     rules = dict(VALIDATION_PROFILES.get(profile, VALIDATION_PROFILES["pdfa-2b"]))
@@ -296,34 +326,42 @@ def convert_pdfa(
     allow_strip_metadata_mismatch: bool = True,
     expected_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Milestones 68-73 & 75 / A11 / A14: Validate BEFORE publishing, preserve metadata, refuse non-conformant PDF/A."""
-    if profile not in ("pdfa-1b", "pdfa-2b", "pdfa-3b"):
-        raise ProductionRefusal("INVALID_PDFA_PROFILE", f"Unsupported PDF/A profile: {profile!r}")
-    part = {"pdfa-1b": 1, "pdfa-2b": 2, "pdfa-3b": 3}[profile]
-    data, digest = read_snapshot(source_path, expected_sha256=expected_sha256, operation=f"Convert to {profile.upper()}")
+    """Milestones 68-73 & 75 / P6 / P12: PDF/A-2b only; refuse 1b/3b by name, refuse DeviceCMYK, name unembedded fonts."""
+    if profile in ("pdfa-1b", "pdfa-3b"):
+        raise ProductionRefusal(
+            "UNSUPPORTED_PDFA_PROFILE",
+            f"PDF/A-{profile[-2:].lower()} is not supported; use PDF/A-2b (pdfa-2b) instead.",
+        )
+    if profile != "pdfa-2b":
+        raise ProductionRefusal("INVALID_PDFA_PROFILE", f"Unsupported PDF/A profile: {profile!r}. Only pdfa-2b is supported.")
+    part = 2
+    data, digest = read_snapshot(source_path, expected_sha256=expected_sha256, operation="Convert to PDF/A-2B")
 
     # Check signatures FIRST so signed PDFs always refuse with SIGNED_PDF!
     with open_pdf_bytes(data) as pdf:
-        refuse_if_signed(pdf, f"{profile.upper()} conversion")
+        refuse_if_signed(pdf, "PDF/A-2B conversion")
 
-    # A11: Refuse unembedded fonts BEFORE building or publishing output!
+    # P12: Refuse unembedded fonts BEFORE publishing, naming each blocking font and offering remedy!
     pf = preflight_bytes(data, source_sha256=digest)
+    unembedded_names = _collect_unembedded_font_names(pf)
     unembedded_cnt = pf.get("unembeddedFonts", 0)
-    if (isinstance(unembedded_cnt, int) and unembedded_cnt > 0) or (isinstance(unembedded_cnt, list) and len(unembedded_cnt) > 0):
+    if unembedded_names or (isinstance(unembedded_cnt, int) and unembedded_cnt > 0) or (isinstance(unembedded_cnt, list) and len(unembedded_cnt) > 0):
+        font_list = ", ".join(unembedded_names) if unembedded_names else str(unembedded_cnt)
         raise ProductionRefusal(
             "UNEMBEDDED_FONT",
-            f"Cannot convert to {profile.upper()}: unembedded font(s) detected ({unembedded_cnt}). Embed fonts first instead of publishing a non-conformant file.",
+            f"Cannot convert to PDF/A-2B: unembedded font(s) blocking conversion: {font_list}. Re-export the source with embedded fonts first.",
         )
 
     with open_pdf_bytes(data) as pdf:
         prohibited = _has_prohibited_actions(pdf)
         if prohibited:
             raise ProductionRefusal("PDFA_PROHIBITED_CONTENT", f"Cannot convert PDF containing prohibited actions: {prohibited}")
-        if part == 1:
-            if _has_transparency(pdf):
-                raise ProductionRefusal("PDFA1B_TRANSPARENCY", "PDF/A-1b forbids transparency and blend modes; use PDF/A-2b instead.")
-            if _count_embedded_files(pdf) > 0:
-                raise ProductionRefusal("PDFA1B_EMBEDDED_FILES", "PDF/A-1b forbids embedded files; use PDF/A-3b instead.")
+        bad_cs = _detect_unsupported_cmyk_colorspaces(pdf)
+        if bad_cs:
+            raise ProductionRefusal(
+                "PDFA_UNSUPPORTED_COLORSPACE",
+                f"Cannot convert to PDF/A-2B: color space(s) {', '.join(bad_cs)} are not covered by the embedded sRGB OutputIntent.",
+            )
 
         src_info = pdf.trailer.get("/Info") if isinstance(pdf.trailer.get("/Info"), Dictionary) else Dictionary()
         eff_title = (title or (str(src_info.get("/Title", "")) if "/Title" in src_info else Path(source_path).stem)).strip() or Path(source_path).stem

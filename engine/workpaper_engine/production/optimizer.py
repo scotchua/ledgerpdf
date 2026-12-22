@@ -202,15 +202,15 @@ def _collect_reachable_objgens(pdf: pikepdf.Pdf) -> set[tuple[int, int]]:
             seen.add(og)
         if isinstance(node, Dictionary):
             for _k, v in node.items():
-                if isinstance(v, (Dictionary, Array, Stream)):
+                if v is not None and isinstance(v, (Dictionary, Array, Stream)):
                     stack.append(v)
         elif isinstance(node, Stream):
             for _k, v in node.stream_dict.items():
-                if isinstance(v, (Dictionary, Array, Stream)):
+                if v is not None and isinstance(v, (Dictionary, Array, Stream)):
                     stack.append(v)
         elif isinstance(node, Array):
             for v in node:
-                if isinstance(v, (Dictionary, Array, Stream)):
+                if v is not None and isinstance(v, (Dictionary, Array, Stream)):
                     stack.append(v)
     return seen
 
@@ -400,8 +400,39 @@ def analyze_space_usage(pdf_path: str | Path) -> dict[str, Any]:
         }
 
 
+def _is_default_decode(obj: Stream) -> bool:
+    """P4/P8: Return True only if /Decode is absent or standard identity [0, 1, ...]."""
+    dec = obj.get("/Decode")
+    if dec is None:
+        return True
+    try:
+        vals = [float(x) for x in dec]
+    except Exception:
+        return False
+    if len(vals) < 2 or len(vals) % 2 != 0:
+        return False
+    return all(abs(vals[i] - 0.0) < 1e-6 and abs(vals[i + 1] - 1.0) < 1e-6 for i in range(0, len(vals), 2))
+
+
+def _image_must_be_preserved_verbatim(obj: Stream) -> bool:
+    """P4/P8: Images with non-default /Decode, /OC layer, /SMask, /Mask, /ImageMask, or >8 bpc stay byte-for-byte."""
+    if obj.get("/SMask") is not None or obj.get("/Mask") is not None or bool(obj.get("/ImageMask", False)):
+        return True
+    if obj.get("/OC") is not None:
+        return True
+    if not _is_default_decode(obj):
+        return True
+    bpc = obj.get("/BitsPerComponent", 8)
+    try:
+        if int(bpc) > 8:
+            return True
+    except Exception:
+        return True
+    return False
+
+
 def _deduplicate_images(pdf: pikepdf.Pdf) -> int:
-    """Milestone 4: Deduplicate structurally equivalent image XObjects safely."""
+    """Milestone 4 / P8: Deduplicate structurally equivalent image XObjects safely without merging /OC, /Decode, or masks."""
     canonical_by_hash: dict[str, Stream] = {}
     replaced = 0
     for page in pdf.pages:
@@ -415,7 +446,7 @@ def _deduplicate_images(pdf: pikepdf.Pdf) -> int:
             obj = xo.get(name)
             if not isinstance(obj, Stream) or obj.get("/Subtype") != Name("/Image"):
                 continue
-            if obj.get("/SMask") is not None or obj.get("/Mask") is not None or obj.get("/ImageMask", False):
+            if _image_must_be_preserved_verbatim(obj):
                 continue
             sig = _image_signature(obj)
             key = f"{sig['pixelHash']}:{sig['width']}x{sig['height']}:{sig['colorSpace']}:{sig['bpc']}"
@@ -502,6 +533,8 @@ def _optimize_images(
     """Milestones 7-11: Downsample color/gray/mono, JPEG quality, and lossless recompression."""
     stats = {"downsampled": 0, "jpegRecompressed": 0, "losslessRecompressed": 0, "monochromeConverted": 0}
     seen_ogs: set[tuple[int, int]] = set()
+    replaced_by_og: dict[tuple[int, int], Stream] = {}
+    is_archive_lossless = (color_dpi is None and gray_dpi is None and mono_dpi is None and jpeg_quality is None and not monochrome_mode)
     for page in pdf.pages:
         res = page.obj.get("/Resources")
         if not isinstance(res, Dictionary):
@@ -515,23 +548,28 @@ def _optimize_images(
             if not isinstance(obj, Stream) or obj.get("/Subtype") != Name("/Image"):
                 continue
             og = obj.objgen
+            if og != (0, 0) and og in replaced_by_og:
+                xo[name] = replaced_by_og[og]
+                continue
             if og != (0, 0) and og in seen_ogs:
                 continue
             seen_ogs.add(og)
-            if obj.get("/SMask") is not None or obj.get("/Mask") is not None or obj.get("/ImageMask", False):
+            if _image_must_be_preserved_verbatim(obj):
                 continue
             cs = obj.get("/ColorSpace")
             if cs not in (Name("/DeviceRGB"), Name("/DeviceGray")):
                 continue
             bpc = int(obj.get("/BitsPerComponent", 8)) if isinstance(obj.get("/BitsPerComponent", 8), int) else 8
-            # A10: Preserve >8-bit (e.g. 16-bit grayscale) images untouched — never turn them white!
-            if bpc > 8:
-                continue
             preserved_img_keys = {
                 k: obj.get(k)
                 for k in (Name("/OC"), Name("/Decode"), Name("/Interpolate"), Name("/Intent"))
                 if k in obj
             }
+            if is_archive_lossless and not lossless_recompress:
+                continue
+            if is_archive_lossless and bpc == 8 and cs == Name("/DeviceGray"):
+                # P4: Archive profile must never alter 8-bit grayscale images
+                continue
             if not (monochrome_mode or (bpc == 1 and cs == Name("/DeviceGray"))) and jpeg_quality is None and not lossless_recompress and color_dpi is None and gray_dpi is None:
                 continue
             try:
@@ -557,7 +595,6 @@ def _optimize_images(
                     pil = Image.fromarray(bw, mode="L").convert("1", dither=Image.Dither.NONE)
                     stats["monochromeConverted"] += 1
                     changed = True
-                buf = BytesIO()
                 raw_1bit = pil.convert("1").tobytes()
                 import zlib
                 comp = zlib.compress(raw_1bit, level=9)
@@ -573,6 +610,8 @@ def _optimize_images(
                     for pk, pv in preserved_img_keys.items():
                         new_s[pk] = pv
                     xo[name] = new_s
+                    if og != (0, 0):
+                        replaced_by_og[og] = new_s
                     if not changed:
                         stats["losslessRecompressed"] += 1
                 continue
@@ -603,6 +642,8 @@ def _optimize_images(
                     for pk, pv in preserved_img_keys.items():
                         new_s[pk] = pv
                     xo[name] = new_s
+                    if og != (0, 0):
+                        replaced_by_og[og] = new_s
                     stats["jpegRecompressed"] += 1
             elif lossless_recompress:
                 import zlib
@@ -621,6 +662,8 @@ def _optimize_images(
                     for pk, pv in preserved_img_keys.items():
                         new_s[pk] = pv
                     xo[name] = new_s
+                    if og != (0, 0):
+                        replaced_by_og[og] = new_s
                     stats["losslessRecompressed"] += 1
     return stats
 
@@ -735,7 +778,12 @@ def optimize_pdf(
         if cfg["removeUnreachable"]:
             reachable = _collect_reachable_objgens(pdf)
             for obj in list(pdf.objects):
-                og = obj.objgen
+                if obj is None:
+                    continue
+                try:
+                    og = obj.objgen
+                except Exception:
+                    continue
                 if og != (0, 0) and og not in reachable:
                     removed_unreachable += 1
             pdf.remove_unreferenced_resources()
@@ -763,6 +811,7 @@ def optimize_pdf(
 
     savings = len(src_data) - len(out_bytes)
     savings_pct = round((savings / len(src_data) * 100.0), 2) if src_data else 0.0
+    not_smaller = len(out_bytes) >= len(src_data)
     result: dict[str, Any] = {
         "profile": profile,
         "profileLabel": OPTIMIZATION_PROFILES[profile]["label"],
@@ -772,6 +821,9 @@ def optimize_pdf(
         "afterBytes": len(out_bytes),
         "savingsBytes": savings,
         "savingsPercent": savings_pct,
+        "notSmaller": not_smaller,
+        "recommendedOriginal": not_smaller,
+        "sizeNotice": "Optimized output is not smaller than the original; keeping the original file is recommended." if not_smaller else None,
         "deduplicatedImages": deduped_images,
         "consolidatedFonts": consolidated_fonts,
         "imageStats": img_stats,

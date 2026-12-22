@@ -357,7 +357,7 @@ export const PRODUCTION_WRITE_SCHEMAS: Record<ProductionWriteOp, z.ZodTypeAny> =
   production_pdfa_convert: z.strictObject({
     path: pathSchema,
     output: pathSchema,
-    profile: z.enum(['pdfa-1b', 'pdfa-2b', 'pdfa-3b']).optional(),
+    profile: z.enum(['pdfa-2b']).optional(),
     title: z.string().max(300).optional(),
     author: z.string().max(200).optional(),
     embedded_files: z.array(embeddedFileSchema).max(100).optional(),

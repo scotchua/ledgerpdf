@@ -140,7 +140,7 @@ export function registerProductionMcpTools(server: McpServer, deps: ProductionMc
   registerReadTool('production_a11y_audit', 'Run a comprehensive PDF accessibility audit. Never claims PDF/UA compliance without veraPDF.')
   registerReadTool('production_a11y_tree', 'Inspect the PDF structure tree hierarchy and reading order.')
   registerReadTool('production_standards_inspect', 'Inspect PDF version, fonts, ICC profiles, transparency, prohibited actions, XMP metadata, and embedded files.')
-  registerReadTool('production_preflight_profile', 'Run a named preflight rules profile (pdfa-1b, pdfa-2b, pdfa-3b, print-production, archival-accounting).', {
+  registerReadTool('production_preflight_profile', 'Run a named preflight rules profile (pdfa-2b, print-production, archival-accounting).', {
     profile: z.string().min(1).max(64).optional()
   })
   registerReadTool('production_attachments_inspect', 'List embedded file attachments in a PDF.')

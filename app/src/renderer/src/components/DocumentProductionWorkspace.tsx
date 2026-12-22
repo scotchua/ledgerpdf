@@ -204,7 +204,7 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
   const [stdInfo, setStdInfo] = useState<Record<string, unknown> | null>(null)
   const [preflightProfile, setPreflightProfile] = useState('pdfa-2b')
   const [preflightRes, setPreflightRes] = useState<Record<string, unknown> | null>(null)
-  const [pdfaLevel, setPdfaLevel] = useState<'1b' | '2b' | '3b'>('2b')
+  const [pdfaLevel, setPdfaLevel] = useState<'2b'>('2b')
 
   // Tab 6: Assembly
   const [includeToc, setIncludeToc] = useState(true)
@@ -919,18 +919,14 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
                     }}
                   >
                     <option value="pdfa-2b">PDF/A-2b (ISO 19005-2)</option>
-                    <option value="pdfa-1b">PDF/A-1b (ISO 19005-1)</option>
-                    <option value="pdfa-3b">PDF/A-3b (ISO 19005-3)</option>
                     <option value="print-production">Print Production Preflight</option>
                     <option value="archival-accounting">Archival Accounting Workpaper</option>
                   </select>
                 </div>
                 <div className="prod-field">
                   <label htmlFor="std-pdfa">PDF/A Target</label>
-                  <select id="std-pdfa" value={pdfaLevel} onChange={(e) => setPdfaLevel(e.target.value as '1b' | '2b' | '3b')}>
-                    <option value="1b">PDF/A-1b</option>
+                  <select id="std-pdfa" value={pdfaLevel} onChange={(e) => setPdfaLevel(e.target.value as '2b')}>
                     <option value="2b">PDF/A-2b</option>
-                    <option value="3b">PDF/A-3b</option>
                   </select>
                 </div>
               </div>

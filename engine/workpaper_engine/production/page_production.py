@@ -215,80 +215,137 @@ def resolve_outline_target_page(pdf: pikepdf.Pdf, item: Any, src_pages: dict[tup
     return None
 
 
-def _bake_widget_values_cmd(
-    out_pdf: pikepdf.Pdf,
-    src_page: pikepdf.Page,
-    mat: tuple[float, float, float, float, float, float],
-    xobjs: dict[str, Any],
-    prefix: str,
-) -> list[str]:
-    """A5: Bake filled form widget appearances or /V text into page content so values never vanish."""
-    from reportlab.pdfgen import canvas as rl_canvas
-
-    annots = src_page.obj.get("/Annots")
-    if not isinstance(annots, Array):
-        return []
-    cmds: list[str] = []
-    for wi, a in enumerate(annots):
-        if not isinstance(a, Dictionary) or a.get("/Subtype") != Name("/Widget"):
+def _extract_internal_links(src_pdf: pikepdf.Pdf) -> list[dict[str, Any]]:
+    """P5: Extract internal /Link annotations and resolve their target page indices before flattening/imposing."""
+    src_pages = {p.obj.objgen: i for i, p in enumerate(src_pdf.pages)}
+    links: list[dict[str, Any]] = []
+    for p_idx, page in enumerate(src_pdf.pages):
+        annots = page.obj.get("/Annots")
+        if not isinstance(annots, Array):
             continue
-        rect = a.get("/Rect")
-        if not isinstance(rect, Array) or len(rect) != 4:
-            continue
-        rx0, ry0, rx1, ry1 = [float(x) for x in rect]
-        rw, rh = abs(rx1 - rx0), abs(ry1 - ry0)
-        if rw < 1.0 or rh < 1.0:
-            continue
-        ap = a.get("/AP")
-        ap_n = ap.get("/N") if isinstance(ap, Dictionary) else None
-        if isinstance(ap_n, Stream):
-            try:
-                xo_name = f"/{prefix}_W{wi}"
-                xobjs[xo_name] = out_pdf.copy_foreign(ap_n)
-                ap_mat = _compose_matrix((1.0, 0.0, 0.0, 1.0, min(rx0, rx1), min(ry0, ry1)), mat)
-                cmds.append(f"q {_fmt_mat(ap_mat)} cm {xo_name} Do Q")
+        for a in annots:
+            if not isinstance(a, Dictionary) or a.get("/Subtype") != Name("/Link"):
                 continue
-            except Exception:
-                pass
-        val = a.get("/V")
-        if val is None and isinstance(a.get("/Parent"), Dictionary):
-            val = a["/Parent"].get("/V")
-        text = str(val).strip() if val is not None else ""
-        if not text:
-            continue
+            dest = a.get("/Dest")
+            if dest is None:
+                act = a.get("/A")
+                if isinstance(act, Dictionary) and act.get("/S") == Name("/GoTo"):
+                    dest = act.get("/D")
+            if isinstance(dest, (pikepdf.String, Name, str)):
+                dest = _lookup_named_dest(src_pdf, dest)
+            tgt_idx: int | None = None
+            if isinstance(dest, Array) and len(dest) > 0:
+                try:
+                    tgt_idx = src_pages.get(dest[0].objgen)
+                except Exception:
+                    tgt_idx = None
+            if tgt_idx is None:
+                continue
+            rect = a.get("/Rect")
+            if not isinstance(rect, Array) or len(rect) != 4:
+                continue
+            links.append({
+                "srcPage": p_idx,
+                "tgtPage": tgt_idx,
+                "rect": [float(x) for x in rect],
+                "contents": str(a.get("/Contents", "")) if a.get("/Contents") is not None else "",
+            })
+    return links
+
+
+def _flatten_pdf_bytes_with_pdfium(data: bytes) -> tuple[bytes, list[dict[str, Any]], list[str]]:
+    """P1/P2/P3/P7: Flatten comments, stamps & form values using PDFium FPDFPage_Flatten on a private copy."""
+    import pypdfium2 as pdfium
+    import pypdfium2.raw as pdfium_c
+
+    with open_pdf_bytes(data) as spdf:
+        preserved_links = _extract_internal_links(spdf)
+        has_to_flatten = False
+        for p in spdf.pages:
+            for a in (p.obj.get("/Annots") or []):
+                if isinstance(a, Dictionary) and a.get("/Subtype") not in (Name("/Link"), Name("/Popup")):
+                    has_to_flatten = True
+                    break
+            if has_to_flatten:
+                break
+        if not has_to_flatten:
+            return data, preserved_links, []
+
+    with pdfium.PdfDocument(data) as doc:
+        doc.init_forms()
+        for i in range(len(doc)):
+            page = doc[i]
+            try:
+                rc = pdfium_c.FPDFPage_Flatten(page.raw, pdfium_c.FLAT_NORMALDISPLAY)
+                if rc == pdfium_c.FLATTEN_FAIL:
+                    raise ProductionRefusal(
+                        "FLATTEN_FAILED",
+                        f"Could not flatten comments or form fields on page {i + 1}.",
+                    )
+            finally:
+                page.close()
         buf = BytesIO()
-        c = rl_canvas.Canvas(buf, pagesize=(rw, rh), invariant=1)
-        fsize = max(5.0, min(12.0, rh * 0.65))
-        c.setFont("Helvetica", fsize)
-        c.setFillColorRGB(0.05, 0.05, 0.05)
-        c.drawString(2.0, max(1.5, (rh - fsize) / 2.0), text)
-        c.showPage()
-        c.save()
-        with pikepdf.open(BytesIO(buf.getvalue())) as wpdf:
-            wfx = out_pdf.copy_foreign(wpdf.pages[0].as_form_xobject())
-            wfx[Name("/BBox")] = Array([0, 0, round(rw, 2), round(rh, 2)])
-            wfx[Name("/Matrix")] = Array([1, 0, 0, 1, 0, 0])
-            xo_name = f"/{prefix}_W{wi}"
-            xobjs[xo_name] = wfx
-            w_mat = _compose_matrix((1.0, 0.0, 0.0, 1.0, min(rx0, rx1), min(ry0, ry1)), mat)
-            cmds.append(f"q {_fmt_mat(w_mat)} cm {xo_name} Do Q")
-    return cmds
+        doc.save(buf)
+        flat_bytes = buf.getvalue()
+
+    # Verify no visible non-Link/non-Popup annotations were left unflattened
+    remaining: list[str] = []
+    with open_pdf_bytes(flat_bytes) as chk:
+        for i, p in enumerate(chk.pages):
+            annots = p.obj.get("/Annots")
+            if not isinstance(annots, Array):
+                continue
+            keep = Array()
+            for a in annots:
+                if not isinstance(a, Dictionary):
+                    continue
+                sub = a.get("/Subtype")
+                if sub in (Name("/Link"), Name("/Popup")):
+                    keep.append(a)
+                    continue
+                flags = int(a.get("/F", 0) or 0)
+                if flags & (1 | 2 | 32):  # Invisible / Hidden / NoView — already hidden
+                    continue
+                remaining.append(f"page {i + 1}: {sub}")
+            if len(keep) != len(annots):
+                if len(keep) > 0:
+                    p.obj[Name("/Annots")] = keep
+                elif "/Annots" in p.obj:
+                    del p.obj["/Annots"]
+        flat_bytes = save_pdf_bytes(chk)
+    return flat_bytes, preserved_links, remaining
+
+
+def _remap_outlines(
+    src_pdf: pikepdf.Pdf,
+    dst_pdf: pikepdf.Pdf,
+    page_map: dict[int, int],
+) -> list[str]:
+    """P5: Remap bookmarks using src_page_idx -> dst_page_idx; return list of unpreserved bookmark titles."""
+    src_pages = {p.obj.objgen: i for i, p in enumerate(src_pdf.pages)}
+    unpreserved: list[str] = []
+    with dst_pdf.open_outline() as dst_outline:
+        def _walk(src_items: list[Any], dst_list: list[Any]) -> None:
+            for item in src_items:
+                src_idx = resolve_outline_target_page(src_pdf, item, src_pages)
+                dst_idx = page_map.get(src_idx) if src_idx is not None else None
+                if dst_idx is not None and 0 <= dst_idx < len(dst_pdf.pages):
+                    new_item = pikepdf.OutlineItem(item.title, dst_idx)
+                    dst_list.append(new_item)
+                    if item.children:
+                        _walk(list(item.children), new_item.children)
+                else:
+                    unpreserved.append(str(item.title))
+                    if item.children:
+                        _walk(list(item.children), dst_list)
+        with src_pdf.open_outline() as src_outline:
+            _walk(list(src_outline.root), dst_outline.root)
+    return unpreserved
 
 
 def _copy_outlines_same_index(src_pdf: pikepdf.Pdf, dst_pdf: pikepdf.Pdf) -> None:
     """Copy outline items preserving hierarchy, named destinations, and /A /GoTo actions (A8)."""
-    src_pages = {p.obj.objgen: i for i, p in enumerate(src_pdf.pages)}
-    with dst_pdf.open_outline() as dst_outline:
-        def _walk(src_items: list[Any], dst_list: list[Any]) -> None:
-            for item in src_items:
-                page_idx = resolve_outline_target_page(src_pdf, item, src_pages)
-                if page_idx is not None and 0 <= page_idx < len(dst_pdf.pages):
-                    new_item = pikepdf.OutlineItem(item.title, page_idx)
-                    dst_list.append(new_item)
-                    if item.children:
-                        _walk(list(item.children), new_item.children)
-        with src_pdf.open_outline() as src_outline:
-            _walk(list(src_outline.root), dst_outline.root)
+    _remap_outlines(src_pdf, dst_pdf, {i: i for i in range(len(dst_pdf.pages))})
 
 
 def _copy_page_labels_and_info(src_pdf: pikepdf.Pdf, dst_pdf: pikepdf.Pdf) -> None:
@@ -503,13 +560,22 @@ def normalize_page_sizes(
         if had_session and detect_form_widgets(src_pdf) > 0:
             raise ProductionRefusal("UNSUPPORTED_PRESERVATION", "Cannot rescale pages with live form widgets without explicit drop.")
         selected = set(parse_page_ranges(page_range, len(src_pdf.pages)))
+        src_page_to_idx = {p.obj.objgen: i for i, p in enumerate(src_pdf.pages)}
         out_pdf = pikepdf.new()
         placed: list[dict[str, Any]] = []
         copied_widgets: list[Any] = []
+        link_remap_specs: list[tuple[int, Any, int]] = []
+        unpreserved_links: list[str] = []
 
         for idx, page in enumerate(src_pdf.pages):
             if idx not in selected:
                 out_pdf.pages.append(page)
+                # P3: Also register widgets on unchanged pages so /AcroForm /Fields stays complete!
+                annots_u = out_pdf.pages[-1].obj.get("/Annots")
+                if isinstance(annots_u, Array):
+                    for a in annots_u:
+                        if isinstance(a, Dictionary) and a.get("/Subtype") == Name("/Widget"):
+                            copied_widgets.append(a)
                 continue
             fx, cb, rot, uu = _make_crop_form_xobject(out_pdf, page)
             sw = (cb[2] - cb[0]) * uu
@@ -547,12 +613,26 @@ def normalize_page_sizes(
             dx += float(offset_x_pt)
             dy += float(offset_y_pt)
 
-            new_page = out_pdf.add_blank_page(page_size=(tw, th))
+            # P1/P3: Preserve source page's own /Rotate so annotations & fields only scale+translate (never rotate/squash)!
+            raw_tw, raw_th = (th, tw) if rot in (90, 270) else (tw, th)
+            new_page = out_pdf.add_blank_page(page_size=(raw_tw, raw_th))
+            if rot != 0:
+                new_page.obj[Name("/Rotate")] = rot
+            raw_s = scale * uu
+            # Align source CropBox lower-left corner into raw target coordinates matching desired display (dx, dy)
+            raw_cb_x0, raw_cb_y0, raw_cb_x1, raw_cb_y1 = cb
+            p_raw = _display_to_user_point([0.0, 0.0, raw_tw, raw_th], rot, dx, dy)
+            p_raw_x1 = _display_to_user_point([0.0, 0.0, raw_tw, raw_th], rot, dx + draw_w, dy + draw_h)
+            target_rx0 = min(p_raw[0], p_raw_x1[0])
+            target_ry0 = min(p_raw[1], p_raw_x1[1])
+            tx = target_rx0 - raw_s * raw_cb_x0
+            ty = target_ry0 - raw_s * raw_cb_y0
+            mat = (raw_s, 0.0, 0.0, raw_s, tx, ty)
+
             xobjs: dict[str, Any] = {"/LPNormSrc": fx}
-            mat = _placement_matrix(cb, rot, uu, scale, dx, dy)
             cmds = [f"q {_fmt_mat(mat)} cm /LPNormSrc Do Q"]
 
-            # A4 & A5: Preserve and transform stamps, comments, links AND filled form widgets!
+            # P3/P5: Keep comments, stamps, links, and form widgets LIVE (no double-drawing!)
             src_annots = page.obj.get("/Annots")
             if isinstance(src_annots, Array) and len(src_annots) > 0:
                 new_annots = Array()
@@ -560,13 +640,30 @@ def normalize_page_sizes(
                     if not isinstance(a, Dictionary):
                         continue
                     ta = _transform_annot_for_placement(out_pdf, a, mat, new_page.obj)
-                    if ta is not None:
-                        new_annots.append(ta)
-                        if a.get("/Subtype") == Name("/Widget"):
-                            copied_widgets.append(ta)
+                    if ta is None:
+                        continue
+                    if a.get("/Subtype") == Name("/Link"):
+                        dest = a.get("/Dest")
+                        if dest is None:
+                            act = a.get("/A")
+                            if isinstance(act, Dictionary) and act.get("/S") == Name("/GoTo"):
+                                dest = act.get("/D")
+                        if isinstance(dest, (pikepdf.String, Name, str)):
+                            dest = _lookup_named_dest(src_pdf, dest)
+                        if isinstance(dest, Array) and len(dest) > 0:
+                            try:
+                                tgt_idx = src_page_to_idx.get(dest[0].objgen)
+                            except Exception:
+                                tgt_idx = None
+                            if tgt_idx is not None:
+                                link_remap_specs.append((idx, ta, tgt_idx))
+                            else:
+                                unpreserved_links.append(f"page {idx + 1}: unresolved link target")
+                    new_annots.append(ta)
+                    if a.get("/Subtype") == Name("/Widget"):
+                        copied_widgets.append(ta)
                 if len(new_annots) > 0:
                     new_page.obj[Name("/Annots")] = new_annots
-                cmds.extend(_bake_widget_values_cmd(out_pdf, page, mat, xobjs, f"LPN{idx}"))
 
             new_page.obj[Name("/Resources")] = Dictionary(XObject=Dictionary(xobjs))
             new_page.obj[Name("/Contents")] = out_pdf.make_stream(("\n".join(cmds) + "\n").encode("ascii"))
@@ -580,21 +677,41 @@ def normalize_page_sizes(
                 "sourceRotate": rot,
             })
 
+        # P5: Remap internal /Link targets to the actual output page objects in out_pdf
+        for _src_idx, l_annot, tgt_idx in link_remap_specs:
+            if 0 <= tgt_idx < len(out_pdf.pages):
+                if "/Dest" in l_annot:
+                    del l_annot["/Dest"]
+                l_annot[Name("/A")] = Dictionary(S=Name("/GoTo"), D=Array([out_pdf.pages[tgt_idx].obj, Name("/Fit")]))
+
         if copied_widgets:
-            out_pdf.Root[Name("/AcroForm")] = Dictionary(
-                Fields=Array(copied_widgets),
-                NeedAppearances=True,
-            )
+            seen_wogs: set[tuple[int, int] | int] = set()
+            dedup_fields = []
+            for wf in copied_widgets:
+                wk = wf.objgen if wf.objgen != (0, 0) else id(wf)
+                if wk not in seen_wogs:
+                    seen_wogs.add(wk)
+                    dedup_fields.append(wf)
+            acro_out = Dictionary(Fields=Array(dedup_fields), NeedAppearances=True)
+            src_acro = src_pdf.Root.get("/AcroForm")
+            if isinstance(src_acro, Dictionary):
+                for dk in ("/DR", "/DA"):
+                    if dk in src_acro:
+                        acro_out[Name(dk)] = out_pdf.copy_foreign(src_acro[dk]) if dk == "/DR" else src_acro[dk]
+            out_pdf.Root[Name("/AcroForm")] = acro_out
 
         _copy_page_labels_and_info(src_pdf, out_pdf)
+        unpreserved_bms: list[str] = []
         if "/Outlines" in src_pdf.Root:
-            _copy_outlines_same_index(src_pdf, out_pdf)
+            unpreserved_bms = _remap_outlines(src_pdf, out_pdf, {i: i for i in range(len(out_pdf.pages))})
         out_bytes = save_pdf_bytes(out_pdf)
     pub = publish_output_pdf(output_path, out_bytes, expected_source_path=source_path, expected_source_sha256=digest)
     return {
         "sourceSha256": digest,
         "pagesNormalized": len(placed),
         "targetSize": target_size,
+        "unpreservedLinks": unpreserved_links,
+        "unpreservedBookmarks": unpreserved_bms,
         "sessionNotice": "Embedded binder session is preserved on source; normalized copy is a separate derivative." if had_session else None,
         "pages": placed,
         **pub,
@@ -742,22 +859,27 @@ def impose_nup(
         sw, sh = sh, sw
 
     data, digest = read_snapshot(source_path, expected_sha256=expected_sha256, operation="N-up imposition")
-    with open_pdf_bytes(data) as src_pdf:
-        refuse_if_signed(src_pdf, "N-up imposition")
-        widgets = detect_form_widgets(src_pdf)
-        if widgets > 0 and not allow_drop_widgets:
-            raise ProductionRefusal("UNSUPPORTED_PRESERVATION", f"Source contains {widgets} interactive form widget(s); confirm drop before N-up imposition.")
+    with open_pdf_bytes(data) as chk_sig:
+        refuse_if_signed(chk_sig, "N-up imposition")
+    # P1/P2/P3/P7: Flatten comments, stamps & form values using PDFium before imposing (no form refusal!)
+    flat_data, preserved_links, unflattened = _flatten_pdf_bytes_with_pdfium(data)
+    if unflattened:
+        raise ProductionRefusal("FLATTEN_INCOMPLETE", f"Flattening left visible annotation(s) behind: {', '.join(unflattened[:6])}")
+
+    with open_pdf_bytes(flat_data) as src_pdf:
         per_sheet = cols * rows
         cell_w = (sw - 2 * margin_pt - (cols - 1) * gutter_pt) / cols
         cell_h = (sh - 2 * margin_pt - (rows - 1) * gutter_pt) / rows
         out_pdf = pikepdf.new()
         n = len(src_pdf.pages)
+        page_to_sheet: dict[int, int] = {}
+        page_mats: dict[int, tuple[int, tuple[float, float, float, float, float, float]]] = {}
 
         for start in range(0, n, per_sheet):
+            sheet_idx = len(out_pdf.pages)
             sheet = out_pdf.add_blank_page(page_size=(sw, sh))
             xobjs: dict[str, Any] = {}
             cmds: list[str] = []
-            sheet_annots = Array()
             for slot in range(per_sheet):
                 pi = start + slot
                 if pi >= n:
@@ -778,17 +900,35 @@ def impose_nup(
                 xobjs[xo_name] = fx
                 mat = _placement_matrix(cb, rot, uu, scale, dx, dy)
                 cmds.append(f"q {_fmt_mat(mat)} cm {xo_name} Do Q")
-                # A4 & A5: carry non-widget annotations and bake filled widget values
-                for a in (src_p.obj.get("/Annots") or []):
-                    if isinstance(a, Dictionary) and a.get("/Subtype") != Name("/Widget"):
-                        ta = _transform_annot_for_placement(out_pdf, a, mat, sheet.obj)
-                        if ta is not None:
-                            sheet_annots.append(ta)
-                cmds.extend(_bake_widget_values_cmd(out_pdf, src_p, mat, xobjs, f"LPNupS{slot}"))
-            if len(sheet_annots) > 0:
-                sheet.obj[Name("/Annots")] = sheet_annots
+                page_to_sheet[pi] = sheet_idx
+                page_mats[pi] = (sheet_idx, mat)
             sheet.obj[Name("/Resources")] = Dictionary(XObject=Dictionary(xobjs))
             sheet.obj[Name("/Contents")] = out_pdf.make_stream("\n".join(cmds).encode("ascii"))
+
+        # P5: Remap internal /Link annotations onto placed sheets
+        unpreserved_links: list[str] = []
+        for lk in preserved_links:
+            sp_i, tg_i = lk["srcPage"], lk["tgtPage"]
+            if sp_i not in page_mats or tg_i not in page_to_sheet:
+                unpreserved_links.append(f"page {sp_i + 1} -> {tg_i + 1}")
+                continue
+            s_idx, mat = page_mats[sp_i]
+            rx0, ry0, rx1, ry1 = lk["rect"]
+            pts = [_transform_pt(mat, rx0, ry0), _transform_pt(mat, rx1, ry0), _transform_pt(mat, rx0, ry1), _transform_pt(mat, rx1, ry1)]
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            sheet_obj = out_pdf.pages[s_idx].obj
+            annots = sheet_obj.get("/Annots") or Array()
+            sheet_obj[Name("/Annots")] = annots
+            annots.append(out_pdf.make_indirect(Dictionary(
+                Type=Name("/Annot"), Subtype=Name("/Link"),
+                Rect=Array([round(min(xs), 2), round(min(ys), 2), round(max(xs), 2), round(max(ys), 2)]),
+                Border=Array([0, 0, 0]),
+                Contents=pikepdf.String(lk["contents"] or f"Go to sheet {page_to_sheet[tg_i] + 1}"),
+                A=Dictionary(S=Name("/GoTo"), D=Array([out_pdf.pages[page_to_sheet[tg_i]].obj, Name("/Fit")])),
+                P=sheet_obj,
+            )))
+        unpreserved_bms = _remap_outlines(src_pdf, out_pdf, page_to_sheet) if "/Outlines" in src_pdf.Root else []
         out_bytes = save_pdf_bytes(out_pdf)
     pub = publish_output_pdf(output_path, out_bytes, expected_source_path=source_path, expected_source_sha256=digest)
     return {
@@ -797,6 +937,8 @@ def impose_nup(
         "outputSheets": math.ceil(n / (cols * rows)),
         "layout": f"{cols}x{rows}",
         "sheetSizePt": [round(sw, 2), round(sh, 2)],
+        "unpreservedLinks": unpreserved_links,
+        "unpreservedBookmarks": unpreserved_bms,
         **pub,
     }
 
@@ -821,11 +963,13 @@ def impose_booklet(
         sw, sh = sh, sw
 
     data, digest = read_snapshot(source_path, expected_sha256=expected_sha256, operation="Booklet imposition")
-    with open_pdf_bytes(data) as src_pdf:
-        refuse_if_signed(src_pdf, "booklet imposition")
-        widgets = detect_form_widgets(src_pdf)
-        if widgets > 0 and not allow_drop_widgets:
-            raise ProductionRefusal("UNSUPPORTED_PRESERVATION", f"Source contains {widgets} interactive form widget(s); confirm drop before booklet imposition.")
+    with open_pdf_bytes(data) as chk_sig:
+        refuse_if_signed(chk_sig, "booklet imposition")
+    flat_data, preserved_links, unflattened = _flatten_pdf_bytes_with_pdfium(data)
+    if unflattened:
+        raise ProductionRefusal("FLATTEN_INCOMPLETE", f"Flattening left visible annotation(s) behind: {', '.join(unflattened[:6])}")
+
+    with open_pdf_bytes(flat_data) as src_pdf:
         n = len(src_pdf.pages)
         padded = int(math.ceil(n / 4.0) * 4)
         spreads: list[tuple[int | None, int | None]] = []
@@ -841,7 +985,10 @@ def impose_booklet(
             front = not front
 
         out_pdf = pikepdf.new()
+        page_to_sheet: dict[int, int] = {}
+        page_mats: dict[int, tuple[int, tuple[float, float, float, float, float, float]]] = {}
         for left_i, right_i in spreads:
+            sheet_idx = len(out_pdf.pages)
             sheet = out_pdf.add_blank_page(page_size=(sw, sh))
             xobjs: dict[str, Any] = {}
             cmds: list[str] = []
@@ -850,7 +997,6 @@ def impose_booklet(
                 if binding_edge in ("left", "right")
                 else [(0, sh / 2, sw, sh / 2), (0, 0, sw, sh / 2)]
             )
-            sheet_annots = Array()
             for slot_idx, src_i in enumerate((left_i, right_i)):
                 if src_i is None:
                     continue
@@ -868,17 +1014,35 @@ def impose_booklet(
                 xobjs[xn] = fx
                 mat = _placement_matrix(cb, rot, uu, scale, dx, dy)
                 cmds.append(f"q {_fmt_mat(mat)} cm {xn} Do Q")
-                for a in (src_p.obj.get("/Annots") or []):
-                    if isinstance(a, Dictionary) and a.get("/Subtype") != Name("/Widget"):
-                        ta = _transform_annot_for_placement(out_pdf, a, mat, sheet.obj)
-                        if ta is not None:
-                            sheet_annots.append(ta)
-                cmds.extend(_bake_widget_values_cmd(out_pdf, src_p, mat, xobjs, f"LPBkS{slot_idx}"))
-            if len(sheet_annots) > 0:
-                sheet.obj[Name("/Annots")] = sheet_annots
+                page_to_sheet[src_i] = sheet_idx
+                page_mats[src_i] = (sheet_idx, mat)
             if xobjs:
                 sheet.obj[Name("/Resources")] = Dictionary(XObject=Dictionary(xobjs))
             sheet.obj[Name("/Contents")] = out_pdf.make_stream("\n".join(cmds).encode("ascii"))
+
+        unpreserved_links: list[str] = []
+        for lk in preserved_links:
+            sp_i, tg_i = lk["srcPage"], lk["tgtPage"]
+            if sp_i not in page_mats or tg_i not in page_to_sheet:
+                unpreserved_links.append(f"page {sp_i + 1} -> {tg_i + 1}")
+                continue
+            s_idx, mat = page_mats[sp_i]
+            rx0, ry0, rx1, ry1 = lk["rect"]
+            pts = [_transform_pt(mat, rx0, ry0), _transform_pt(mat, rx1, ry0), _transform_pt(mat, rx0, ry1), _transform_pt(mat, rx1, ry1)]
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            sheet_obj = out_pdf.pages[s_idx].obj
+            annots = sheet_obj.get("/Annots") or Array()
+            sheet_obj[Name("/Annots")] = annots
+            annots.append(out_pdf.make_indirect(Dictionary(
+                Type=Name("/Annot"), Subtype=Name("/Link"),
+                Rect=Array([round(min(xs), 2), round(min(ys), 2), round(max(xs), 2), round(max(ys), 2)]),
+                Border=Array([0, 0, 0]),
+                Contents=pikepdf.String(lk["contents"] or f"Go to spread {page_to_sheet[tg_i] + 1}"),
+                A=Dictionary(S=Name("/GoTo"), D=Array([out_pdf.pages[page_to_sheet[tg_i]].obj, Name("/Fit")])),
+                P=sheet_obj,
+            )))
+        unpreserved_bms = _remap_outlines(src_pdf, out_pdf, page_to_sheet) if "/Outlines" in src_pdf.Root else []
         out_bytes = save_pdf_bytes(out_pdf)
     pub = publish_output_pdf(output_path, out_bytes, expected_source_path=source_path, expected_source_sha256=digest)
     return {
@@ -888,6 +1052,8 @@ def impose_booklet(
         "outputSides": len(spreads),
         "bindingEdge": binding_edge,
         "spreadOrder": [[(a + 1) if a is not None else None, (b + 1) if b is not None else None] for a, b in spreads],
+        "unpreservedLinks": unpreserved_links,
+        "unpreservedBookmarks": unpreserved_bms,
         **pub,
     }
 
@@ -906,11 +1072,17 @@ def tile_poster(
     if not (1 <= cols <= 5 and 1 <= rows <= 5):
         raise ProductionRefusal("INVALID_TILE", "cols and rows must be between 1 and 5.")
     data, digest = read_snapshot(source_path, expected_sha256=expected_sha256, operation="Poster tiling")
-    with open_pdf_bytes(data) as src_pdf:
-        refuse_if_signed(src_pdf, "poster tiling")
+    with open_pdf_bytes(data) as chk_sig:
+        refuse_if_signed(chk_sig, "poster tiling")
+    flat_data, _preserved_links, unflattened = _flatten_pdf_bytes_with_pdfium(data)
+    if unflattened:
+        raise ProductionRefusal("FLATTEN_INCOMPLETE", f"Flattening left visible annotation(s) behind: {', '.join(unflattened[:6])}")
+
+    with open_pdf_bytes(flat_data) as src_pdf:
         indices = parse_page_ranges(page_range, len(src_pdf.pages))
         out_pdf = pikepdf.new()
         tiles_written = 0
+        page_to_first_tile: dict[int, int] = {}
         for idx in indices:
             fx, cb, rot, uu = _make_crop_form_xobject(out_pdf, src_pdf.pages[idx])
             pw = (cb[2] - cb[0]) * uu
@@ -918,6 +1090,7 @@ def tile_poster(
             disp_w, disp_h = (ph, pw) if rot in (90, 270) else (pw, ph)
             tile_w = disp_w / cols + overlap_pt
             tile_h = disp_h / rows + overlap_pt
+            page_to_first_tile[idx] = len(out_pdf.pages)
             for r in range(rows):
                 for c in range(cols):
                     u0 = max(0.0, c * (disp_w / cols) - (overlap_pt / 2.0 if c > 0 else 0.0))
@@ -929,23 +1102,10 @@ def tile_poster(
                     xobjs: dict[str, Any] = {"/LPTile": fx}
                     mat = _placement_matrix(cb, rot, uu, 1.0, -u0, -v0)
                     cmds = [f"q {_fmt_mat(mat)} cm /LPTile Do Q"]
-                    # A4 & A5: preserve non-widget annotations intersecting tile & bake filled widgets
-                    t_annots = Array()
-                    for a in (src_pdf.pages[idx].obj.get("/Annots") or []):
-                        if isinstance(a, Dictionary) and a.get("/Subtype") != Name("/Widget"):
-                            ta = _transform_annot_for_placement(out_pdf, a, mat, tpage.obj)
-                            if ta is not None:
-                                r_arr = ta.get("/Rect")
-                                if isinstance(r_arr, Array) and len(r_arr) == 4:
-                                    rx0, ry0, rx1, ry1 = [float(v) for v in r_arr]
-                                    if rx1 > 0 and rx0 < tw and ry1 > 0 and ry0 < th:
-                                        t_annots.append(ta)
-                    if len(t_annots) > 0:
-                        tpage.obj[Name("/Annots")] = t_annots
-                    cmds.extend(_bake_widget_values_cmd(out_pdf, src_pdf.pages[idx], mat, xobjs, f"LPT_{r}_{c}"))
                     tpage.obj[Name("/Resources")] = Dictionary(XObject=Dictionary(xobjs))
                     tpage.obj[Name("/Contents")] = out_pdf.make_stream(("\n".join(cmds) + "\n").encode("ascii"))
                     tiles_written += 1
+        unpreserved_bms = _remap_outlines(src_pdf, out_pdf, page_to_first_tile) if "/Outlines" in src_pdf.Root else []
         out_bytes = save_pdf_bytes(out_pdf)
     pub = publish_output_pdf(output_path, out_bytes, expected_source_path=source_path, expected_source_sha256=digest)
     return {
@@ -954,5 +1114,6 @@ def tile_poster(
         "tilesWritten": tiles_written,
         "grid": f"{cols}x{rows}",
         "overlapPt": overlap_pt,
+        "unpreservedBookmarks": unpreserved_bms,
         **pub,
     }

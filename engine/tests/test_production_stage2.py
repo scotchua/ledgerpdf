@@ -424,19 +424,30 @@ def test_a5_filled_form_values_preserved_in_normalize_deskew_and_poster(tmp_path
 
     out_norm = tmp_path / "form_norm.pdf"
     normalize_page_sizes(src, out_norm, target_size="a4")
-    with pdfium.PdfDocument(out_norm.read_bytes()) as doc:
-        norm_txt = doc[0].get_textpage().get_text_range(0, 500)
-    assert "$8,175.00" in norm_txt, f"A5: filled form value vanished in normalize: {norm_txt!r}"
+    # P3: Normalize keeps form fields LIVE (never double-drawn into content stream!)
     with pikepdf.open(out_norm) as pdf:
         assert "/AcroForm" in pdf.Root, "A5: /AcroForm dropped in normalize"
+        assert str(pdf.Root["/AcroForm"]["/Fields"][0].get("/V")) == "$8,175.00"
+        raw_c = bytes(pdf.pages[0].obj["/Contents"].read_bytes())
+        assert b"$8,175.00" not in raw_c
 
     out_deskew = tmp_path / "form_deskew.pdf"
     deskew_scanned_pages(src, out_deskew)
     with pikepdf.open(out_deskew) as pdf:
         assert len(list(pdf.pages[0].obj.get("/Annots") or [])) == 1, "A5: native widget dropped in deskew"
 
+    # Give the widget a real appearance stream so PDFium FPDFPage_Flatten bakes it cleanly (P1/P3/P7)
+    src_ap = tmp_path / "form_a5_ap.pdf"
+    with pikepdf.open(src) as pdf:
+        ap = pdf.make_stream(b"BT /F1 10 Tf 2 8 Td ($8,175.00) Tj ET\n")
+        ap[Name("/Type")] = Name("/XObject")
+        ap[Name("/Subtype")] = Name("/Form")
+        ap[Name("/BBox")] = Array([0, 0, 188, 28])
+        ap[Name("/Resources")] = Dictionary(Font=Dictionary(F1=Dictionary(Type=Name("/Font"), Subtype=Name("/Type1"), BaseFont=Name("/Helvetica"))))
+        pdf.pages[0].obj["/Annots"][0][Name("/AP")] = Dictionary(N=ap)
+        pdf.save(src_ap)
     out_poster = tmp_path / "form_poster.pdf"
-    tile_poster(src, out_poster, cols=2, rows=2, overlap_pt=18.0)
+    tile_poster(src_ap, out_poster, cols=2, rows=2, overlap_pt=18.0)
     all_tile_txt = ""
     with pdfium.PdfDocument(out_poster.read_bytes()) as doc:
         for i in range(len(doc)):
@@ -482,5 +493,6 @@ def test_a11_a14_embedded_pdfa_preserves_metadata_refuses_dup_3b_and_maps_verapd
         pdf.save(src3)
     dup_file = tmp_path / "dup.txt"
     dup_file.write_bytes(b"REPLACEMENT")
-    with pytest.raises(ProductionRefusal, match="ATTACHMENT_EXISTS"):
+    # P6: PDF/A-3b is removed and refused explicitly by name
+    with pytest.raises(ProductionRefusal, match="UNSUPPORTED_PDFA_PROFILE"):
         convert_pdfa(src3, tmp_path / "never3b.pdf", profile="pdfa-3b", embedded_files=[{"path": str(dup_file)}])

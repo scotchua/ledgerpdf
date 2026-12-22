@@ -130,14 +130,18 @@ def test_nup_booklet_and_poster_tiling(tmp_path: Path):
 
 
 def test_nup_refuses_live_widgets_unless_explicit(tmp_path: Path):
+    """P7: N-up no longer refuses PDFs with form fields; it flattens via PDFium and preview reports flattening."""
+    from workpaper_engine.production.preview import preview_production_operation
+
     src = _make_mixed_pdf(tmp_path / "form.pdf", count=2)
     with pikepdf.open(str(src), allow_overwriting_input=True) as pdf:
         w = pdf.make_indirect(Dictionary(Type=Name("/Annot"), Subtype=Name("/Widget"), FT=Name("/Tx"), T=pikepdf.String("Total"), Rect=Array([50, 50, 200, 70])))
         pdf.pages[0].obj[Name("/Annots")] = Array([w])
         pdf.save(str(src))
-    with pytest.raises(ProductionRefusal) as exc:
-        impose_nup(src, tmp_path / "out.pdf", cols=2, rows=1)
-    assert exc.value.code == "UNSUPPORTED_PRESERVATION"
+    prev = preview_production_operation("production_impose_nup", {"path": str(src), "output": str(tmp_path / "out.pdf"), "cols": 2, "rows": 1})
+    assert any("comments and form fields become part of the page" in l.lower() for l in prev["potentialLosses"])
+    res = impose_nup(src, tmp_path / "out.pdf", cols=2, rows=1)
+    assert res["outputSheets"] == 1
 
 
 def test_accounting_binder_survives_crop(tmp_path: Path):

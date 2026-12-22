@@ -247,7 +247,7 @@ def _dispatch(cmd: str, c: dict[str, Any]) -> Any:
             offset_x_pt=float(c.get("offset_x_pt", c.get("offset_x", 0.0))),
             offset_y_pt=float(c.get("offset_y_pt", c.get("offset_y", 0.0))),
             printer_safe_margin_pt=float(c.get("printer_safe_margin_pt", c.get("printer_margin_pt", 0.0))),
-            auto_orientation=bool(c.get("auto_orientation", c.get("auto_orient", False))),
+            auto_orientation=bool(c.get("auto_orientation", c.get("auto_orient", True))),
             page_range=c.get("page_range"),
             expected_sha256=c.get("expected_sha256") or c.get("expectedSha256"),
         )

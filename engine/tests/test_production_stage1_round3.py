@@ -723,10 +723,9 @@ def test_exhaustive_loss_matrix_all_22_ops_and_20_workflows(tmp_path: Path):
             out = tmp_path / f"mx_{op_name}_{fk}.pdf"
             call_extra = dict(extra)
             if op_name == "production_impose_nup" and fk == "form":
-                # Verify refusal without allow_drop_widgets, then verify loss diff with allow_drop_widgets=True
-                with pytest.raises(ProductionRefusal, match="UNSUPPORTED_PRESERVATION"):
-                    preview_production_operation(op_name, {"path": str(src.resolve()), "output": str(out.resolve()), **call_extra})
-                call_extra["allow_drop_widgets"] = True
+                # P7: N-up now flattens forms via PDFium and discloses flattening in preview!
+                p_form = preview_production_operation(op_name, {"path": str(src.resolve()), "output": str(out.resolve()), **call_extra})
+                assert any("comments and form fields become part of the page" in l.lower() for l in p_form["potentialLosses"])
             try:
                 prev = preview_production_operation(op_name, {"path": str(src.resolve()), "output": str(out.resolve()), **call_extra})
             except ProductionRefusal as exc:

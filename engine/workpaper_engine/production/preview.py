@@ -868,6 +868,10 @@ def _simulate_real_losses(
                 raise ProductionRefusal("PREVIEW_FAILED", f"Dry-run preview produced no output for {operation}.")
             after_inv = inventory_pdf_bytes(sim_out.read_bytes())
             losses = diff_inventories(before_agg, after_inv)
+            if operation in ("production_impose_nup", "production_impose_booklet", "production_tile_poster"):
+                non_link_annots = sum(v for k, v in (before_agg.get("annotationsByType") or {}).items() if k != "Link")
+                if non_link_annots > 0 or before_agg.get("formWidgetCount", 0) > 0 or before_agg.get("acroFormFieldCount", 0) > 0:
+                    losses = ["comments and form fields become part of the page", *[l for l in losses if l != "comments and form fields become part of the page"]]
             return losses, {"before": before_agg, "after": after_inv}, warnings, step_errors, required_confirmations, extra_meta
 
 
