@@ -107,6 +107,9 @@ export const revisionFinancialSummarySchema = z.object({
   swappedPeriodColumns: z.boolean(),
   beforeRowCount: z.number().int().min(0),
   afterRowCount: z.number().int().min(0),
+  linesComparedBefore: z.number().int().min(0).optional(),
+  linesComparedAfter: z.number().int().min(0).optional(),
+  incomplete: z.boolean().optional(),
   changedCount: z.number().int().min(0),
   oneCentChangeCount: z.number().int().min(0),
   invalidatedWaiverCount: z.number().int().min(0),
@@ -159,21 +162,29 @@ export type RevisionDiffPairDesktopResult = z.infer<typeof revisionDiffPairDeskt
 export const revisionRollforwardItemSchema = z.object({
   itemId: z.string(),
   kind: z.string(),
+  status: z.string().optional(),
   label: z.string(),
   beforePage: z.number().int().min(0).nullable(),
   afterPage: z.number().int().min(0).nullable(),
+  targetBeforePage: z.number().int().min(0).nullable().optional(),
+  targetAfterPage: z.number().int().min(0).nullable().optional(),
   rotationDelta: z.number().int().optional(),
   classification: z.enum(['transferable', 'uncertain', 'obsolete', 'refused_policy', 'unsupported']),
   reason: z.string(),
-  beforePoint: z.tuple([z.number(), z.number()]).optional(),
+  beforePoint: z.tuple([z.number(), z.number()]).nullable().optional(),
   afterPoint: z.tuple([z.number(), z.number()]).nullable().optional(),
-  payload: z.record(z.string(), z.unknown()).optional()
+  beforePoint2: z.tuple([z.number(), z.number()]).nullable().optional(),
+  afterPoint2: z.tuple([z.number(), z.number()]).nullable().optional(),
+  beforeRect: z.tuple([z.number(), z.number(), z.number(), z.number()]).nullable().optional(),
+  afterRect: z.tuple([z.number(), z.number(), z.number(), z.number()]).nullable().optional(),
+  payload: z.unknown().optional()
 }).passthrough()
 
 export const revisionRollforwardPreviewSchema = z.object({
   previewId: compareShaSchema,
   beforeSha256: compareShaSchema,
   afterSha256: compareShaSchema,
+  changedBeforePages: z.array(z.number().int().min(0)).optional(),
   counts: z.record(z.string(), z.number().int().min(0)),
   items: z.array(revisionRollforwardItemSchema)
 })
@@ -186,7 +197,11 @@ export const revisionRollforwardApplyResultSchema = z.object({
   transferredBookmarks: z.number().int().min(0),
   transferredMarks: z.number().int().min(0),
   transferredLinks: z.number().int().min(0),
+  transferredTapes: z.number().int().min(0).optional(),
+  transferredShapes: z.number().int().min(0).optional(),
+  transferredGraphicStamps: z.number().int().min(0).optional(),
   preservedOpenExceptions: z.number().int().min(0),
+  agentRun: z.string().nullable().optional(),
   reopenVerified: z.boolean()
 })
 export type RevisionRollforwardApplyResult = z.infer<typeof revisionRollforwardApplyResultSchema>
@@ -237,8 +252,36 @@ export function escapeRevisionText(value: string, maxUnits = 512): { text: strin
   return compareLineText(value, maxUnits)
 }
 
+export function canonicalJson(value: unknown): string {
+  const sort = (v: unknown): unknown => {
+    if (Array.isArray(v)) return v.map(sort)
+    if (v && typeof v === 'object') {
+      return Object.fromEntries(
+        Object.keys(v as Record<string, unknown>)
+          .sort()
+          .filter((k) => (v as Record<string, unknown>)[k] !== undefined)
+          .map((k) => [k, sort((v as Record<string, unknown>)[k])])
+      )
+    }
+    return v
+  }
+  return JSON.stringify(sort(value))
+}
+
 export function safeRevisionError(reason: unknown, audience: 'desktop' | 'mcp'): string {
   const message = reason instanceof Error ? reason.message : typeof reason === 'string' ? reason : ''
+  if (/PREVIEW_TAMPERED|digest does not match|altered preview/i.test(message)) {
+    return 'The rollforward preview does not match the server-held preview. Run a fresh preview before applying.'
+  }
+  if (/PRIOR_BINDER_MISMATCH|reordered relative|content does not match/i.test(message)) {
+    return 'The selected prior binder does not match the compared "before" PDF in page order and content.'
+  }
+  if (/MISSING_TARGET_PAGE|no valid target page|no valid destination page/i.test(message)) {
+    return 'One or more selected items have no valid target page in the revised PDF.'
+  }
+  if (/ITEM_NOT_ELIGIBLE|cannot be transferred/i.test(message)) {
+    return 'One or more selected items are ineligible for automatic rollforward.'
+  }
   if (/approved folder|file access is disabled|outside the approved/i.test(message)) {
     return 'This file is outside the approved folders. Approve its folder and try again.'
   }

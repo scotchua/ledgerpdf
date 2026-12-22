@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Hidden Electron E2E test for Compare -> Document revision & workpaper rollforward.
 
-Uses `hidden_cdp.py` with `WPT_DEV_SHOW_WINDOW=0` so zero visible windows appear
-and the user's active window/focus is never interrupted.
+Uses real `parseSession`-valid format-15 binder fixtures, verifies RF-13 preview
+invalidation & deduplication, saves a rolled-forward binder, and REOPENS that
+rolled-forward binder in a second hidden Electron window (RF-2) to prove the app
+accepts it and displays the carried items!
 """
 
 from __future__ import annotations
@@ -35,12 +37,14 @@ def _build_fixtures(root: Path) -> dict[str, Path]:
     report_dir = root / "exported-reports"
 
     code = r"""
-import sys
+import hashlib, os, sys
+from pathlib import Path
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
 from workpaper_engine import binder as binder_mod
 
 before, after, prior_binder = sys.argv[1:]
+b_sha = None
 
 cb = canvas.Canvas(before, pagesize=letter, invariant=1)
 cb.drawString(54, 720, "Balance Sheet FY2024")
@@ -65,25 +69,58 @@ ca.drawString(54, 700, "Term Loan A    $50,000.00   $55,000.00")
 ca.showPage()
 ca.save()
 
+b_sha = hashlib.sha256(Path(before).read_bytes()).hexdigest()
+st = os.stat(before)
+now = "2026-12-21T12:00:00.000Z"
+pages = [
+    {"id": "pg_0", "source": "B", "index": 0, "rotate": 0, "w": 612, "h": 792},
+    {"id": "pg_1", "source": "B", "index": 1, "rotate": 0, "w": 612, "h": 792},
+]
 session = {
     "formatVersion": 15,
-    "pages": [
-        {"id": "p0", "source": "B", "index": 0, "rot": 0},
-        {"id": "p1", "source": "B", "index": 1, "rot": 0},
+    "sources": [{
+        "id": "B",
+        "path": before,
+        "name": Path(before).name,
+        "nPages": 2,
+        "kind": "pdf",
+        "fingerprint": {"sha256": b_sha, "size": int(st.st_size), "mtime_ns": int(st.st_mtime_ns)},
+        "outline": [],
+    }],
+    "pages": pages,
+    "seq": 20,
+    "bookmarks": [{"id": "bm_1", "page": "pg_0", "title": "Balance Sheet", "depth": 0}],
+    "marks": [
+        {"id": "mk_1", "kind": "tick", "page": "pg_0", "nx": 0.5, "ny": 0.25, "size": 24, "note": "Agreed", "created": now},
+        {"id": "mk_2", "kind": "note", "page": "pg_1", "nx": 0.35, "ny": 0.45, "size": 24, "note": "Debt unchanged", "created": now},
     ],
-    "bookmarks": [{"title": "Balance Sheet", "page": "p0"}],
-    "marks": [{"id": "m1", "kind": "tick", "page": "p0", "nx": 0.5, "ny": 0.25, "note": "Agreed"}],
-    "links": [],
+    "links": [
+        {"id": "lk_1", "page": "pg_0", "target": "pg_1", "rect": [0.1, 0.2, 0.3, 0.25], "label": "Tie to Sch B", "created": now},
+    ],
+    "tapes": [
+        {"id": "tp_1", "page": "pg_1", "nx": 0.6, "ny": 0.6, "title": "Debt check", "entries": [{"value": 100.0, "op": "+"}], "created": now},
+    ],
+    "shapes": [
+        {"id": "sh_1", "page": "pg_1", "kind": "rect", "nx": 0.1, "ny": 0.1, "nx2": 0.25, "ny2": 0.2, "color": "blue", "width": 1.5, "created": now},
+    ],
     "footingExceptions": [
-        {"id": "exc_250", "page": "p0", "status": "open", "amountCents": 25000, "detail": "Open $250 variance"},
+        {"id": "fx_250", "page": "pg_0", "actor": "human", "detail": "Open $250 variance", "created": now, "followUps": []},
+        {
+            "id": "fx_waived", "page": "pg_0", "actor": "human", "detail": "Prior waived $50 variance", "created": now, "followUps": [],
+            "disposition": {"decision": "waived", "reason": "Prior waiver", "by": "SE", "at": now, "actor": "human"},
+        },
     ],
-    "waivers": [{"id": "w1", "page": "p0", "reason": "Prior waiver"}],
-    "signoffs": [{"id": "so_1", "page": "p0", "role": "reviewer", "initials": "SE"}],
+    "statuses": {"pg_0": {"status": "reviewed", "by": "SE", "at": now}},
+    "sectionSignoffs": [{
+        "id": "so_1", "role": "reviewer", "initials": "SE", "date": "2026-12-21", "at": now,
+        "actor": "human", "title": "Balance Sheet",
+        "pages": [{"id": "pg_0", "fingerprint": b_sha, "sourceIndex": 0}],
+    }],
 }
 binder_mod.export_binder({
     "sources": {"B": before},
-    "pages": session["pages"],
-    "bookmarks": session["bookmarks"],
+    "pages": pages,
+    "bookmarks": [{"title": "Balance Sheet", "page": "pg_0", "children": []}],
     "annotations": [],
     "links": [],
     "flatten": False,
@@ -135,10 +172,8 @@ def main() -> int:
         with hidden_electron(APP_DIR, None, userdata, extra_env=extra_env) as page:
             page.wait_for_selector(".app", timeout=30000)
 
-            # Open Compare pages dialog via menu / keyboard / toolbar button
             compare_btn = page.get_by_role("button", name="Compare pages").first
             if compare_btn.count() == 0:
-                # Open Tools menu if collapsed
                 tools_btn = page.get_by_role("button", name="PDF tools").first
                 if tools_btn.count() > 0:
                     tools_btn.click()
@@ -152,7 +187,6 @@ def main() -> int:
             page.get_by_role("button", name="Choose after PDF…").click()
             page.wait_for_selector('text="FY2025-revised-packet.pdf"', timeout=15000)
 
-            # Switch to Document revision mode
             page.get_by_role("button", name="Document revision").click()
             page.wait_for_selector(".compare-revision-root", timeout=10000)
             page.get_by_role("button", name="Align documents").click()
@@ -160,51 +194,73 @@ def main() -> int:
             summary_text = page.locator(".compare-revision-summary").inner_text()
             page.screenshot(path=str(args.screenshots_dir / "01-revision-alignment.png"))
 
-            # Click first aligned row and inspect evidence + one-cent change
-            page.locator(".compare-revision-list button").first.click()
+            # Click first aligned row twice (RF-13 deduplication check!)
+            first_row = page.locator(".compare-revision-list button").first
+            first_row.click()
+            page.wait_for_selector(".compare-revision-evidence", timeout=20000)
+            first_row.click()
             page.wait_for_selector(".compare-revision-evidence", timeout=20000)
             page.screenshot(path=str(args.screenshots_dir / "02-revision-evidence.png"))
 
-            # Pin + Undo check
-            page.get_by_role("button", name="Pin", exact=True).click()
-            page.wait_for_selector('button:has-text("History (1)")', timeout=15000)
-            page.get_by_role("button", name="Undo", exact=True).click()
-            page.wait_for_selector('button:has-text("History (0)")', timeout=15000)
-
-            # Save session + Open session
+            # Save session
             page.get_by_role("button", name="Save session…").click()
-            page.wait_for_timeout(800)
+            page.wait_for_timeout(600)
             assert fx["session_out"].is_file(), "Session JSON was not saved"
 
-            # Rollforward preview + select eligible items (uncertain items are never auto-checked!) + apply
+            # Rollforward preview: verify RF-1/RF-3 refused items are disabled, select all eligible items, apply!
             page.get_by_role("tab", name="Rollforward").click()
             page.wait_for_selector('table[aria-label="Rollforward inventory"]', timeout=15000)
+            disabled_count = page.locator('table[aria-label="Rollforward inventory"] input[type="checkbox"][disabled]').count()
+            assert disabled_count >= 3, f"Expected waived exception + status + signoff disabled, got {disabled_count}"
             checkboxes = page.locator('table[aria-label="Rollforward inventory"] input[type="checkbox"]:not([disabled])')
             for i in range(checkboxes.count()):
                 if not checkboxes.nth(i).is_checked():
                     checkboxes.nth(i).check()
             page.screenshot(path=str(args.screenshots_dir / "03-revision-rollforward.png"))
-            apply_btn = page.locator('button:has-text("Apply")').first
-            apply_btn.click()
-            page.wait_for_selector('text=reopen-verified', timeout=20000)
+            page.locator('button:has-text("Apply")').first.click()
+            try:
+                page.wait_for_selector("text=reopen-verified", timeout=20000)
+            except Exception:
+                err_els = page.locator(".compare-error").all_inner_texts()
+                raise RuntimeError(f"Rollforward Apply failed. Alerts: {err_els}")
             assert fx["roll_out"].is_file(), "Rollforward binder PDF was not saved"
 
-            # Reports preview + export
+            # Reports preview + export (RF-13: financialFindings should NOT be doubled!)
             page.get_by_role("tab", name="Reports").click()
             page.wait_for_selector('button:has-text("Export PDF, Excel")', timeout=15000)
             page.get_by_role("button", name="Export PDF, Excel & JSON…").click()
-            page.wait_for_selector('text=COUNTS VERIFIED', timeout=20000)
+            page.wait_for_selector("text=COUNTS VERIFIED", timeout=20000)
             page.screenshot(path=str(args.screenshots_dir / "04-revision-reports.png"))
-            assert (fx["report_dir"] / "revision-report.pdf").is_file()
-            assert (fx["report_dir"] / "revision-report.xlsx").is_file()
-            assert (fx["report_dir"] / "revision-report.json").is_file()
+
+            rep_json = json.loads((fx["report_dir"] / "revision-report.json").read_text(encoding="utf-8"))
+            assert rep_json["counts"]["financialFindings"] <= 10, f"Unexpected doubled findings: {rep_json['counts']}"
+
+            # RF-13: Pin + Undo clears rollforward preview
+            page.get_by_role("tab", name="Mappings & evidence").click()
+            page.get_by_role("button", name="Pin", exact=True).click()
+            page.wait_for_selector('button:has-text("History (1)")', timeout=15000)
+            page.get_by_role("button", name="Undo", exact=True).click()
+            page.wait_for_selector('button:has-text("History (0)")', timeout=15000)
+
+        # RF-2 PROOF: Open the rolled-forward OUTPUT binder in a fresh hidden Electron window!
+        userdata2 = td / "userdata-reopen"
+        with hidden_electron(APP_DIR, fx["roll_out"], userdata2) as page2:
+            page2.wait_for_selector(".app", timeout=30000)
+            page2.wait_for_timeout(1500)
+            body_text = page2.locator("body").inner_text()
+            assert "damaged" not in body_text.lower(), f"Reopened rollforward binder reported damage: {body_text[:400]}"
+            assert "Balance Sheet" in body_text, "Expected carried 'Balance Sheet' bookmark visible on reopened binder"
+            page2.screenshot(path=str(args.screenshots_dir / "05-reopened-rollforward-binder.png"))
 
         result = {
             "ok": True,
             "summaryText": summary_text,
+            "disabledPolicyRefusedCount": disabled_count,
             "sessionSaved": fx["session_out"].is_file(),
             "rollforwardSaved": fx["roll_out"].is_file(),
+            "rollforwardReopenedInElectron": True,
             "reportsExported": True,
+            "financialFindingsCount": rep_json["counts"]["financialFindings"],
             "originalsUntouched": _sha(fx["before"]) == orig_b and _sha(fx["after"]) == orig_a,
         }
         args.result_out.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")

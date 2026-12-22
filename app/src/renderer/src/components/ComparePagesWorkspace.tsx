@@ -391,7 +391,7 @@ export function ComparePagesWorkspace({ onClose }: { onClose: () => void }): Rea
       {view === 'overview' && (!before || !after) &&
         <p className="compare-limits">Choose both saved PDFs to start a document overview.</p>}
       {view === 'revision' && before && after &&
-        <CompareRevisionWorkspace before={before} after={after} />}
+        <CompareRevisionWorkspace key={`${before.sourceId}:${after.sourceId}`} before={before} after={after} />}
       {view === 'revision' && (!before || !after) &&
         <p className="compare-limits">Choose both saved PDFs to start whole-document revision comparison and rollforward.</p>}
       {view === 'range-detail' && detailRow && <div className="compare-range-detail-head">

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { z } from 'zod'
 import {
+  canonicalJson,
   escapeRevisionText,
   revisionDiffPairResultSchema,
   revisionIndexAlignResultSchema,
@@ -11,7 +12,8 @@ import {
   revisionRollforwardApplyResultSchema,
   revisionRollforwardPreviewSchema,
   safeRevisionError,
-  type RevisionAlignment
+  type RevisionAlignment,
+  type RevisionRollforwardPreview
 } from '../shared/revision-rollforward'
 
 interface Deps {
@@ -39,9 +41,19 @@ interface StoredRun {
     reason: string
     at: string
   }>
-  financialFindings: unknown[]
+  financialFindingsByPair: Map<string, unknown[]>
+  incompletePairs: Set<string>
+  rollforwardPreviews: Map<string, { priorBinderPath: string; preview: RevisionRollforwardPreview }>
   cancelled: boolean
   createdAt: string
+}
+
+function flattenFindings(run: StoredRun): unknown[] {
+  const out: unknown[] = []
+  for (const list of run.financialFindingsByPair.values()) {
+    out.push(...list)
+  }
+  return out
 }
 
 const MAX_STORED_RUNS = 12
@@ -134,7 +146,9 @@ export function registerRevisionRollforwardMcpTools(server: McpServer, deps: Dep
           afterName: escapeRevisionText(parsed.afterName, 200).text,
           alignment: parsed.alignment,
           proposals: [],
-          financialFindings: [],
+          financialFindingsByPair: new Map(),
+          incompletePairs: new Set(),
+          rollforwardPreviews: new Map(),
           cancelled: false,
           createdAt: new Date().toISOString()
         }
@@ -208,7 +222,8 @@ export function registerRevisionRollforwardMcpTools(server: McpServer, deps: Dep
         afterSha256: run.afterSha256,
         summary: run.alignment.summary,
         proposalCount: run.proposals.length,
-        financialFindingsRecorded: run.financialFindings.length,
+        financialFindingsRecorded: flattenFindings(run).length,
+        incompletePairs: [...run.incompletePairs],
         createdAt: run.createdAt
       })
     }
@@ -248,7 +263,14 @@ export function registerRevisionRollforwardMcpTools(server: McpServer, deps: Dep
         if (parsed.diff.beforeSha256 !== run.beforeSha256 || parsed.diff.afterSha256 !== run.afterSha256) {
           throw new Error('stale')
         }
-        run.financialFindings = [...run.financialFindings, ...parsed.financial.findings]
+        const pairKey = `${beforePageNumber}:${afterPageNumber}`
+        // RF-13: replace per-pair findings so viewing the same pair twice never duplicates them!
+        run.financialFindingsByPair.set(pairKey, parsed.financial.findings)
+        if (parsed.diff.textTruncated || parsed.financial.incomplete) {
+          run.incompletePairs.add(pairKey)
+        } else {
+          run.incompletePairs.delete(pairKey)
+        }
         return okText({
           runId,
           beforePageNumber,
@@ -287,6 +309,8 @@ export function registerRevisionRollforwardMcpTools(server: McpServer, deps: Dep
           at: new Date().toISOString()
         }
         run.proposals.push(proposal)
+        // RF-13: invalidate cached rollforward previews when mapping proposals change
+        run.rollforwardPreviews.clear()
         return okText({ runId, proposal, requiresHumanReview: true })
       } catch (error) {
         return failText(safeRevisionError(error, 'mcp'))
@@ -309,14 +333,19 @@ export function registerRevisionRollforwardMcpTools(server: McpServer, deps: Dep
       try {
         const run = requireRun(runId)
         const safePrior = deps.assertAllowedRead(priorBinderPath)
+        const safeBefore = deps.assertAllowedRead(run.beforePath)
+        const safeAfter = deps.assertAllowedRead(run.afterPath)
         const res = await deps.runEngine({
           cmd: 'revision_rollforward_preview',
           alignment: run.alignment,
           priorBinderPath: safePrior,
-          changedBeforePages: (changedBeforePageNumbers ?? []).map((p) => p - 1)
+          beforePath: safeBefore,
+          afterPath: safeAfter
         })
         if (!res.ok) throw new Error(res.error || '')
         const parsed = revisionRollforwardPreviewSchema.parse(res.result)
+        // RF-8: hold authoritative server-built preview keyed by previewId
+        run.rollforwardPreviews.set(parsed.previewId, { priorBinderPath: safePrior, preview: parsed })
         return okText({ runId, preview: parsed })
       } catch (error) {
         return failText(safeRevisionError(error, 'mcp'))
@@ -328,10 +357,10 @@ export function registerRevisionRollforwardMcpTools(server: McpServer, deps: Dep
     'revision_rollforward_apply',
     {
       title: 'Apply confirmed rollforward to a new binder PDF',
-      description: 'Creates a NEW non-existent working binder PDF containing only explicitly selected eligible items. Requires userConfirmed: true, expectedPreviewId, and expectedAfterSha256. Never transfers waivers, closed exceptions, signatures, or human approvals; tags agent-applied notes with actorKind: agent.',
+      description: 'Creates a NEW non-existent working binder PDF containing only explicitly selected eligible items using the server-held preview (never trusting a caller-altered preview). Requires userConfirmed: true, expectedPreviewId, and expectedAfterSha256. Never transfers prior dispositions, page statuses, section sign-offs, or handoffs; stamps agent attribution and run on every written item.',
       inputSchema: {
         runId: z.string().min(1).max(128),
-        preview: revisionRollforwardPreviewSchema,
+        preview: revisionRollforwardPreviewSchema.optional(),
         outputBinderPath: z.string().min(1).max(4096),
         selectedItemIds: z.array(z.string().min(1)),
         expectedPreviewId: z.string().regex(/^[0-9a-fA-F]{64}$/),
@@ -345,28 +374,40 @@ export function registerRevisionRollforwardMcpTools(server: McpServer, deps: Dep
         if (deps.isLiveOwner?.()) throw new Error('Unavailable while a live desktop session owns the binder.')
         const run = requireRun(runId)
         if (expectedAfterSha256.toLowerCase() !== run.afterSha256) throw new Error('stale')
+        const held = run.rollforwardPreviews.get(expectedPreviewId.toLowerCase())
+        if (!held) throw new Error('PREVIEW_TAMPERED: No server-held preview for expectedPreviewId.')
+        if (preview && canonicalJson(preview) !== canonicalJson(held.preview)) {
+          throw new Error('PREVIEW_TAMPERED: Supplied preview differs from server-held preview.')
+        }
         const safeAfter = deps.assertAllowedRead(run.afterPath)
         const safeOut = deps.assertAllowedWrite(outputBinderPath)
+        const agentRun = `rev_agent_${randomUUID().slice(0, 12)}`
         const res = await deps.runEngine({
           cmd: 'revision_rollforward_apply',
-          preview,
+          preview: held.preview,
           revisedAfterPath: safeAfter,
           outputBinderPath: safeOut,
           selectedItemIds,
-          expectedPreviewId: expectedPreviewId.toLowerCase(),
+          expectedPreviewId: held.preview.previewId,
           expectedAfterSha256: expectedAfterSha256.toLowerCase(),
-          actorKind: 'agent'
+          actorKind: 'agent',
+          agentRun,
+          priorBinderPath: held.priorBinderPath
         })
         if (!res.ok) throw new Error(res.error || '')
         const parsed = revisionRollforwardApplyResultSchema.parse(res.result)
         return okText({
           runId,
           actorKind: 'agent',
+          agentRun: parsed.agentRun ?? agentRun,
           outputSha256: parsed.outputSha256,
           transferredCount: parsed.transferredCount,
           transferredBookmarks: parsed.transferredBookmarks,
           transferredMarks: parsed.transferredMarks,
           transferredLinks: parsed.transferredLinks,
+          transferredTapes: parsed.transferredTapes ?? 0,
+          transferredShapes: parsed.transferredShapes ?? 0,
+          transferredGraphicStamps: parsed.transferredGraphicStamps ?? 0,
           preservedOpenExceptions: parsed.preservedOpenExceptions,
           reopenVerified: parsed.reopenVerified
         })
@@ -408,9 +449,10 @@ export function registerRevisionRollforwardMcpTools(server: McpServer, deps: Dep
         const res = await deps.runEngine({
           cmd: 'revision_report_preview',
           alignment: run.alignment,
-          financialFindings: run.financialFindings,
+          financialFindings: flattenFindings(run),
           rollforwardPreview,
-          decisions: run.proposals
+          decisions: run.proposals,
+          incompletePairs: [...run.incompletePairs]
         })
         if (!res.ok) throw new Error(res.error || '')
         return okText({ runId, preview: revisionReportPreviewSchema.parse(res.result) })
@@ -443,9 +485,10 @@ export function registerRevisionRollforwardMcpTools(server: McpServer, deps: Dep
           alignment: run.alignment,
           outputDir: safeDir,
           stem,
-          financialFindings: run.financialFindings,
+          financialFindings: flattenFindings(run),
           rollforwardPreview,
-          decisions: run.proposals
+          decisions: run.proposals,
+          incompletePairs: [...run.incompletePairs]
         })
         if (!res.ok) throw new Error(res.error || '')
         const parsed = revisionReportExportResultSchema.parse(res.result)

@@ -7,6 +7,7 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 from typing import Any
 
@@ -39,18 +40,25 @@ def _build_reconciled_counts(
     rollforward_preview: dict[str, Any] | None = None,
     decisions: list[dict[str, Any]] | None = None,
 ) -> dict[str, int]:
-    summary = alignment.get("summary", {})
+    mappings = list(alignment.get("mappings", []))
+    groups = list(alignment.get("groups", []))
+    added = list(alignment.get("added", []))
+    removed = list(alignment.get("removed", []))
+    unresolved = list(alignment.get("unresolved", []))
+    fin = list(financial_findings or [])
+    rf = list((rollforward_preview or {}).get("items", []))
+    dec = list(decisions or [])
     return {
         "beforePages": int(alignment.get("beforePageCount", 0)),
         "afterPages": int(alignment.get("afterPageCount", 0)),
-        "matchedPages": int(summary.get("matchedCount", len(alignment.get("mappings", [])))),
-        "groupCount": int(summary.get("groupCount", len(alignment.get("groups", [])))),
-        "addedPages": int(summary.get("addedCount", len(alignment.get("added", [])))),
-        "removedPages": int(summary.get("removedCount", len(alignment.get("removed", [])))),
-        "unresolvedItems": int(summary.get("unresolvedCount", len(alignment.get("unresolved", [])))),
-        "financialFindings": len(financial_findings or []),
-        "rollforwardItems": len((rollforward_preview or {}).get("items", [])),
-        "reviewerDecisions": len(decisions or []),
+        "matchedPages": len(mappings),
+        "groupCount": len(groups),
+        "addedPages": len(added),
+        "removedPages": len(removed),
+        "unresolvedItems": len(unresolved),
+        "financialFindings": len(fin),
+        "rollforwardItems": len(rf),
+        "reviewerDecisions": len(dec),
     }
 
 
@@ -60,6 +68,7 @@ def preview_report_summary(
     financial_findings: list[dict[str, Any]] | None = None,
     rollforward_preview: dict[str, Any] | None = None,
     decisions: list[dict[str, Any]] | None = None,
+    incomplete_pairs: list[str] | None = None,
 ) -> dict[str, Any]:
     """Return exact counts and included sections BEFORE writing any report file."""
     counts = _build_reconciled_counts(alignment, financial_findings, rollforward_preview, decisions)
@@ -67,10 +76,14 @@ def preview_report_summary(
         "beforeSha256": alignment["beforeSha256"],
         "afterSha256": alignment["afterSha256"],
         "counts": counts,
+        "incompletePairs": list(incomplete_pairs or []),
         "sections": [
             "Document Identity & Limitations",
             "Reconciled Counts Summary",
             "Page Mappings",
+            "Split / Merge Groups",
+            "Added Pages",
+            "Removed Pages",
             "Unresolved / Ambiguous Items",
             "Financial Schedule Findings",
             "Rollforward Inventory",
@@ -104,18 +117,31 @@ def _atomic_write_new(dest: Path, data: bytes) -> str:
     return str(dest)
 
 
+def _font_candidate_dirs() -> list[Path]:
+    """Fixed local font directories: frozen bundle first, then package, then source tree."""
+    dirs: list[Path] = []
+    if getattr(sys, "frozen", False):
+        bundle = getattr(sys, "_MEIPASS", None)
+        if isinstance(bundle, str) and bundle:
+            dirs.append(Path(bundle) / "workpaper_engine" / "reference_fonts")
+    pkg_dir = Path(__file__).resolve().parents[1] / "reference_fonts"
+    dirs.append(pkg_dir)
+    try:
+        repo_root = Path(__file__).resolve().parents[3]
+        dirs.append(repo_root / "app" / "src" / "renderer" / "public" / "pdfjs" / "standard_fonts")
+        dirs.append(repo_root / "app" / "node_modules" / "pdfjs-dist" / "standard_fonts")
+    except IndexError:
+        pass
+    return dirs
+
+
 def _ensure_embedded_fonts() -> tuple[str, str]:
     """Register open-licensed Liberation Sans TrueType fonts so PDFs embed every glyph."""
     reg_name, bold_name = "LedgerLibSans", "LedgerLibSans-Bold"
     registered = set(pdfmetrics.getRegisteredFontNames())
     if reg_name in registered and bold_name in registered:
         return reg_name, bold_name
-    repo_root = Path(__file__).resolve().parents[3]
-    candidates = [
-        repo_root / "app" / "src" / "renderer" / "public" / "pdfjs" / "standard_fonts",
-        repo_root / "app" / "node_modules" / "pdfjs-dist" / "standard_fonts",
-    ]
-    for base in candidates:
+    for base in _font_candidate_dirs():
         reg_path = base / "LiberationSans-Regular.ttf"
         bold_path = base / "LiberationSans-Bold.ttf"
         if reg_path.is_file() and bold_path.is_file():
@@ -124,16 +150,52 @@ def _ensure_embedded_fonts() -> tuple[str, str]:
             return reg_name, bold_name
     raise RevisionInputError(
         "MISSING_EMBEDDED_FONT",
-        "LiberationSans TrueType fonts not found under pdfjs standard_fonts; refusing unembedded PDF/UA report.",
+        "LiberationSans Regular and Bold TrueType fonts not found in packaged reference_fonts or pdfjs standard_fonts.",
     )
 
 
-def _build_pdf_bytes(payload: dict[str, Any]) -> bytes:
+def _build_pdf_bytes(payload: dict[str, Any]) -> tuple[bytes, dict[str, int]]:
     font_regular, font_bold = _ensure_embedded_fonts()
     buf = BytesIO()
     c = canvas.Canvas(buf, pagesize=letter, invariant=1, initialFontName=font_regular, initialFontSize=9)
     c.setTitle("LedgerPDF Revision Comparison Report")
     y = 740
+    written: dict[str, int] = {
+        "matchedPages": 0,
+        "groupCount": 0,
+        "addedPages": 0,
+        "removedPages": 0,
+        "unresolvedItems": 0,
+        "financialFindings": 0,
+        "rollforwardItems": 0,
+        "reviewerDecisions": 0,
+    }
+
+    def _new_page() -> float:
+        c.showPage()
+        c.setFont(font_regular, 8)
+        return 740.0
+
+    def _ensure_space(needed: float = 18.0) -> None:
+        nonlocal y
+        if y < 54 + needed:
+            y = _new_page()
+
+    def _heading(text: str) -> None:
+        nonlocal y
+        _ensure_space(30.0)
+        y -= 8
+        c.setFont(font_bold, 11)
+        c.drawString(54, y, text)
+        y -= 14
+        c.setFont(font_regular, 8)
+
+    def _row(text: str) -> None:
+        nonlocal y
+        _ensure_space(13.0)
+        c.drawString(64, y, text[:115])
+        y -= 11
+
     c.setFont(font_bold, 15)
     c.drawString(54, y, "LedgerPDF Revision Comparison Report")
     y -= 20
@@ -141,42 +203,108 @@ def _build_pdf_bytes(payload: dict[str, Any]) -> bytes:
     c.drawString(54, y, f"Before SHA-256: {payload['beforeSha256']}")
     y -= 13
     c.drawString(54, y, f"After SHA-256:  {payload['afterSha256']}")
-    y -= 18
-    c.setFont(font_bold, 11)
-    c.drawString(54, y, "Reconciled Summary Counts")
-    y -= 15
-    c.setFont(font_regular, 9)
-    for k, v in payload["counts"].items():
-        c.drawString(64, y, f"{k}: {v}")
-        y -= 13
-        if y < 60:
-            c.showPage()
-            y = 740
-            c.setFont(font_regular, 9)
+    y -= 13
+    for lim in payload.get("limitations", []):
+        _row(f"Limitation: {lim}")
+    if payload.get("incompletePairs"):
+        _row(f"INCOMPLETE text/financial pairs: {', '.join(str(x) for x in payload['incompletePairs'])}")
 
-    y -= 8
-    c.setFont(font_bold, 11)
-    c.drawString(54, y, f"Page Mappings ({len(payload['mappings'])})")
-    y -= 14
-    c.setFont(font_regular, 8)
-    for m in payload["mappings"][:120]:
-        line = f"p.{m['beforePage']+1} ({m.get('beforeLabel','')}) -> p.{m['afterPage']+1} ({m.get('afterLabel','')}) | {m['kind']} | score={m['score']} | {m['status']}"
-        c.drawString(64, y, line[:110])
-        y -= 11
-        if y < 60:
-            c.showPage()
-            y = 740
-            c.setFont(font_regular, 8)
+    _heading("Reconciled Summary Counts")
+    for k, v in payload["counts"].items():
+        _row(f"{k}: {v}")
+
+    # ALL Page Mappings — never truncated at 120!
+    mappings = payload.get("mappings", [])
+    _heading(f"Page Mappings ({len(mappings)})")
+    if not mappings:
+        _row("None")
+    for m in mappings:
+        _row(
+            f"p.{m['beforePage']+1} ({m.get('beforeLabel','')}) -> p.{m['afterPage']+1} ({m.get('afterLabel','')})"
+            f" | {m['kind']} | score={m['score']} | {m['status']}"
+        )
+        written["matchedPages"] += 1
+
+    # Split / Merge Groups
+    groups = payload.get("groups", [])
+    _heading(f"Split / Merge Groups ({len(groups)})")
+    if not groups:
+        _row("None")
+    for g in groups:
+        bp = [int(p) + 1 for p in g.get("beforePages", [])]
+        ap = [int(p) + 1 for p in g.get("afterPages", [])]
+        _row(f"{g.get('kind','group')}: before={bp} -> after={ap} | score={g.get('score','')}")
+        written["groupCount"] += 1
+
+    # Added Pages
+    added = payload.get("added", [])
+    _heading(f"Added Pages ({len(added)})")
+    if not added:
+        _row("None")
+    for a in added:
+        ap = a.get("afterPage")
+        _row(f"after p.{int(ap)+1 if ap is not None else '?'} ({a.get('afterLabel','')}) | {a.get('kind','added')}")
+        written["addedPages"] += 1
+
+    # Removed Pages
+    removed = payload.get("removed", [])
+    _heading(f"Removed Pages ({len(removed)})")
+    if not removed:
+        _row("None")
+    for r in removed:
+        bp = r.get("beforePage")
+        _row(f"before p.{int(bp)+1 if bp is not None else '?'} ({r.get('beforeLabel','')}) | {r.get('kind','removed')}")
+        written["removedPages"] += 1
+
+    # Unresolved / Ambiguous Items
+    unresolved = payload.get("unresolved", [])
+    _heading(f"Unresolved / Ambiguous Items ({len(unresolved)})")
+    if not unresolved:
+        _row("None")
+    for u in unresolved:
+        pg = u.get("beforePage") if u.get("side") == "before" else u.get("afterPage")
+        pg_txt = f"p.{int(pg)+1}" if pg is not None else "p.?"
+        _row(f"{u.get('side','?')} {pg_txt} | {u.get('reason','')} | {u.get('explanation','')}")
+        written["unresolvedItems"] += 1
+
+    # Financial Schedule Findings
+    fin = payload.get("financialFindings", [])
+    _heading(f"Financial Schedule Findings ({len(fin)})")
+    if not fin:
+        _row("None")
+    for f in fin:
+        bv = (f.get("beforeValue") or {}).get("rawText", "")
+        av = (f.get("afterValue") or {}).get("rawText", "")
+        _row(f"{f.get('kind','')} | {f.get('label','')} | {bv} -> {av} | deltaCents={f.get('deltaCents','')}")
+        written["financialFindings"] += 1
+
+    # Rollforward Inventory
+    rf = payload.get("rollforwardItems", [])
+    _heading(f"Rollforward Inventory ({len(rf)})")
+    if not rf:
+        _row("None")
+    for it in rf:
+        tgt = f"p.{int(it['afterPage'])+1}" if it.get("afterPage") is not None else "-"
+        _row(f"{it.get('itemId','')} | {it.get('kind','')} | {it.get('classification','')} | tgt={tgt} | {it.get('reason','')}")
+        written["rollforwardItems"] += 1
+
+    # Reviewer Decision History
+    decs = payload.get("reviewerDecisions", [])
+    _heading(f"Reviewer Decision History ({len(decs)})")
+    if not decs:
+        _row("None")
+    for d in decs:
+        _row(f"{d.get('at','')} | {d.get('actorKind','')} | {d.get('action','')} | {d.get('reason','')}")
+        written["reviewerDecisions"] += 1
 
     c.showPage()
     c.save()
     raw = buf.getvalue()
-    # Apply accessible PDF/UA-1 structural tagging (no embedded session, no original content)
     with pikepdf.open(BytesIO(raw)) as pdf:
         apply_accessible_tagging(pdf, title="LedgerPDF Revision Comparison Report", lang="en-US")
         out = BytesIO()
         pdf.save(out, object_stream_mode=pikepdf.ObjectStreamMode.disable, deterministic_id=True)
-        return out.getvalue()
+        return out.getvalue(), written
 
 
 def _build_xlsx_bytes(payload: dict[str, Any]) -> bytes:
@@ -186,6 +314,8 @@ def _build_xlsx_bytes(payload: dict[str, Any]) -> bytes:
     ws_sum.append(["Metric", "Value"])
     ws_sum.append(["Before SHA-256", excel_safe_str(payload["beforeSha256"])])
     ws_sum.append(["After SHA-256", excel_safe_str(payload["afterSha256"])])
+    if payload.get("incompletePairs"):
+        ws_sum.append(["IncompletePairs", excel_safe_str(", ".join(str(x) for x in payload["incompletePairs"]))])
     for k, v in payload["counts"].items():
         ws_sum.append([excel_safe_str(k), int(v)])
     ws_sum.auto_filter.ref = ws_sum.dimensions
@@ -206,6 +336,44 @@ def _build_xlsx_bytes(payload: dict[str, Any]) -> bytes:
         ])
     ws_map.auto_filter.ref = ws_map.dimensions
 
+    ws_grp = wb.create_sheet("Groups")
+    ws_grp.append(["Kind", "Before Pages", "After Pages", "Score", "Explanation"])
+    for g in payload["groups"]:
+        ws_grp.append([
+            excel_safe_str(g.get("kind", "")),
+            excel_safe_str(",".join(str(int(p) + 1) for p in g.get("beforePages", []))),
+            excel_safe_str(",".join(str(int(p) + 1) for p in g.get("afterPages", []))),
+            g.get("score"),
+            excel_safe_str(g.get("explanation", "")),
+        ])
+    ws_grp.auto_filter.ref = ws_grp.dimensions
+
+    ws_add = wb.create_sheet("Added")
+    ws_add.append(["After Page", "After Label", "Kind"])
+    for a in payload["added"]:
+        ap = a.get("afterPage")
+        ws_add.append([int(ap) + 1 if ap is not None else "", excel_safe_str(a.get("afterLabel", "")), excel_safe_str(a.get("kind", "added"))])
+    ws_add.auto_filter.ref = ws_add.dimensions
+
+    ws_rem = wb.create_sheet("Removed")
+    ws_rem.append(["Before Page", "Before Label", "Kind"])
+    for r in payload["removed"]:
+        bp = r.get("beforePage")
+        ws_rem.append([int(bp) + 1 if bp is not None else "", excel_safe_str(r.get("beforeLabel", "")), excel_safe_str(r.get("kind", "removed"))])
+    ws_rem.auto_filter.ref = ws_rem.dimensions
+
+    ws_unr = wb.create_sheet("Unresolved")
+    ws_unr.append(["Side", "Page", "Reason", "Explanation"])
+    for u in payload["unresolved"]:
+        pg = u.get("beforePage") if u.get("side") == "before" else u.get("afterPage")
+        ws_unr.append([
+            excel_safe_str(u.get("side", "")),
+            int(pg) + 1 if pg is not None else "",
+            excel_safe_str(u.get("reason", "")),
+            excel_safe_str(u.get("explanation", "")),
+        ])
+    ws_unr.auto_filter.ref = ws_unr.dimensions
+
     ws_fin = wb.create_sheet("FinancialFindings")
     ws_fin.append(["Kind", "Label", "Before Exact", "After Exact", "Delta Cents", "Numeric Value", "Waiver Status"])
     for f in payload["financialFindings"]:
@@ -224,17 +392,32 @@ def _build_xlsx_bytes(payload: dict[str, Any]) -> bytes:
         ])
     ws_fin.auto_filter.ref = ws_fin.dimensions
 
-    ws_unr = wb.create_sheet("Unresolved")
-    ws_unr.append(["Side", "Page", "Reason", "Explanation"])
-    for u in payload["unresolved"]:
-        pg = (u.get("beforePage") if u.get("side") == "before" else u.get("afterPage"))
-        ws_unr.append([
-            excel_safe_str(u.get("side", "")),
-            int(pg) + 1 if pg is not None else "",
-            excel_safe_str(u.get("reason", "")),
-            excel_safe_str(u.get("explanation", "")),
+    ws_rf = wb.create_sheet("Rollforward")
+    ws_rf.append(["Item ID", "Kind", "Label", "Classification", "Before Page", "After Page", "Reason"])
+    for it in payload["rollforwardItems"]:
+        bp = it.get("beforePage")
+        ap = it.get("afterPage")
+        ws_rf.append([
+            excel_safe_str(it.get("itemId", "")),
+            excel_safe_str(it.get("kind", "")),
+            excel_safe_str(it.get("label", "")),
+            excel_safe_str(it.get("classification", "")),
+            int(bp) + 1 if bp is not None else "",
+            int(ap) + 1 if ap is not None else "",
+            excel_safe_str(it.get("reason", "")),
         ])
-    ws_unr.auto_filter.ref = ws_unr.dimensions
+    ws_rf.auto_filter.ref = ws_rf.dimensions
+
+    ws_dec = wb.create_sheet("Decisions")
+    ws_dec.append(["Time", "Actor", "Action", "Reason"])
+    for d in payload["reviewerDecisions"]:
+        ws_dec.append([
+            excel_safe_str(d.get("at", "")),
+            excel_safe_str(d.get("actorKind", "")),
+            excel_safe_str(d.get("action", "")),
+            excel_safe_str(d.get("reason", "")),
+        ])
+    ws_dec.auto_filter.ref = ws_dec.dimensions
 
     buf = BytesIO()
     wb.save(buf)
@@ -249,38 +432,58 @@ def export_revision_reports(
     financial_findings: list[dict[str, Any]] | None = None,
     rollforward_preview: dict[str, Any] | None = None,
     decisions: list[dict[str, Any]] | None = None,
+    incomplete_pairs: list[str] | None = None,
 ) -> dict[str, Any]:
     """Export reconciled accessible PDF, filterable XLSX, and versioned JSON reports."""
     counts = _build_reconciled_counts(alignment, financial_findings, rollforward_preview, decisions)
+    inc = list(incomplete_pairs or [])
+    limitations = [
+        "Recipient report contains zero embedded working sessions or hidden original PDF content.",
+        "PDF/UA-1 conformance remains pending independent veraPDF ua1 validation when absent.",
+    ]
+    if inc:
+        limitations.append(f"One or more page pairs had incomplete text extraction: {', '.join(inc)}.")
     payload = {
         "schemaVersion": 1,
         "beforeSha256": alignment["beforeSha256"],
         "afterSha256": alignment["afterSha256"],
         "counts": counts,
-        "mappings": alignment.get("mappings", []),
-        "groups": alignment.get("groups", []),
-        "added": alignment.get("added", []),
-        "removed": alignment.get("removed", []),
-        "unresolved": alignment.get("unresolved", []),
-        "financialFindings": financial_findings or [],
-        "rollforwardItems": (rollforward_preview or {}).get("items", []),
-        "reviewerDecisions": decisions or [],
-        "limitations": [
-            "Recipient report contains zero embedded working sessions or hidden original PDF content.",
-            "PDF/UA-1 conformance remains pending independent veraPDF ua1 validation when absent.",
-        ],
+        "incompletePairs": inc,
+        "mappings": list(alignment.get("mappings", [])),
+        "groups": list(alignment.get("groups", [])),
+        "added": list(alignment.get("added", [])),
+        "removed": list(alignment.get("removed", [])),
+        "unresolved": list(alignment.get("unresolved", [])),
+        "financialFindings": list(financial_findings or []),
+        "rollforwardItems": list((rollforward_preview or {}).get("items", [])),
+        "reviewerDecisions": list(decisions or []),
+        "limitations": limitations,
     }
     json_bytes = json.dumps(payload, indent=2).encode("utf-8") + b"\n"
-    pdf_bytes = _build_pdf_bytes(payload)
+    pdf_bytes, pdf_written = _build_pdf_bytes(payload)
     xlsx_bytes = _build_xlsx_bytes(payload)
 
-    # Reconcile counts across XLSX Summary sheet vs JSON payload before publishing
+    # Reconcile counts against ACTUAL WRITTEN ROWS in PDF, XLSX sheets, and JSON arrays!
     with BytesIO(xlsx_bytes) as bio:
         wb = openpyxl.load_workbook(bio, read_only=True)
-        ws = wb["Summary"]
-        xlsx_counts = {str(r[0]): r[1] for r in ws.iter_rows(min_row=2, values_only=True) if r[0] in counts}
+        ws_sum = wb["Summary"]
+        xlsx_summary_counts = {str(r[0]): r[1] for r in ws_sum.iter_rows(min_row=2, values_only=True) if r[0] in counts}
+        sheet_row_counts = {
+            "matchedPages": sum(1 for _ in wb["Mappings"].iter_rows(min_row=2, values_only=True)),
+            "groupCount": sum(1 for _ in wb["Groups"].iter_rows(min_row=2, values_only=True)),
+            "addedPages": sum(1 for _ in wb["Added"].iter_rows(min_row=2, values_only=True)),
+            "removedPages": sum(1 for _ in wb["Removed"].iter_rows(min_row=2, values_only=True)),
+            "unresolvedItems": sum(1 for _ in wb["Unresolved"].iter_rows(min_row=2, values_only=True)),
+            "financialFindings": sum(1 for _ in wb["FinancialFindings"].iter_rows(min_row=2, values_only=True)),
+            "rollforwardItems": sum(1 for _ in wb["Rollforward"].iter_rows(min_row=2, values_only=True)),
+            "reviewerDecisions": sum(1 for _ in wb["Decisions"].iter_rows(min_row=2, values_only=True)),
+        }
         wb.close()
-    assert xlsx_counts == counts, f"Report count mismatch: {xlsx_counts} != {counts}"
+
+    expected_rows = {k: counts[k] for k in sheet_row_counts}
+    assert xlsx_summary_counts == counts, f"XLSX Summary mismatch: {xlsx_summary_counts} != {counts}"
+    assert sheet_row_counts == expected_rows, f"XLSX sheet row count mismatch: {sheet_row_counts} != {expected_rows}"
+    assert pdf_written == expected_rows, f"PDF written row count mismatch: {pdf_written} != {expected_rows}"
 
     out_dir = Path(output_dir).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -290,6 +493,7 @@ def export_revision_reports(
 
     return {
         "counts": counts,
+        "writtenCounts": {"pdf": pdf_written, "xlsx": sheet_row_counts},
         "reconciled": True,
         "json": {"path": json_path, "sha256": sha256(json_bytes).hexdigest(), "bytes": len(json_bytes)},
         "pdf": {"path": pdf_path, "sha256": sha256(pdf_bytes).hexdigest(), "bytes": len(pdf_bytes)},

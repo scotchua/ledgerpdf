@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 import re
@@ -81,24 +82,32 @@ def _page_form_values(page_obj: Any) -> dict[str, str]:
     return vals
 
 
-def _vector_and_image_counts(page_obj: Any) -> dict[str, int]:
+def _vector_and_image_counts(page_obj: Any) -> dict[str, Any]:
     images = 0
     res = page_obj.get("/Resources")
     if isinstance(res, Dictionary) and isinstance(res.get("/XObject"), Dictionary):
         for xo in res["/XObject"].values():
-            if isinstance(xo, Dictionary) and xo.get("/Subtype") == Name("/Image"):
+            if hasattr(xo, "get") and xo.get("/Subtype") == Name("/Image"):
                 images += 1
     path_ops = 0
     has_inv = False
+    content_sha = ""
     try:
         raw_c = page_obj.get("/Contents")
         if raw_c is not None:
-            blob = b"".join(bytes(s.read_bytes()) for s in raw_c[:4]) if isinstance(raw_c, Array) else bytes(raw_c.read_bytes())
+            chunks = [bytes(s.read_bytes()) for s in raw_c] if isinstance(raw_c, Array) else [bytes(raw_c.read_bytes())]
+            blob = b"\n".join(chunks)
+            content_sha = sha256(blob).hexdigest()
             path_ops = len(re.findall(rb"\b(?:m|l|re|c|S|s|f|B)\b", blob))
             has_inv = bool(re.search(rb"\b3\s+Tr\b", blob))
     except Exception:
         pass
-    return {"imageCount": images, "pathOpCount": path_ops, "hasInvisibleText": int(has_inv)}
+    return {
+        "imageCount": images,
+        "pathOpCount": path_ops,
+        "hasInvisibleText": int(has_inv),
+        "contentStreamSha256": content_sha,
+    }
 
 
 def _extract_lines(data: bytes, page_index: int) -> tuple[list[str], bool]:
@@ -107,8 +116,8 @@ def _extract_lines(data: bytes, page_index: int) -> tuple[list[str], bool]:
         tp = page.get_textpage()
         try:
             count = tp.count_chars()
-            truncated = count > 20_000
-            raw = tp.get_text_range(0, min(count, 20_000)) if count > 0 else ""
+            truncated = count > 200_000
+            raw = tp.get_text_range(0, min(count, 200_000)) if count > 0 else ""
         finally:
             tp.close()
             page.close()
@@ -278,7 +287,10 @@ def compare_aligned_pair(
     annotations_changed = b_annots != a_annots
     forms_changed = b_forms != a_forms
     images_changed = b_vec["imageCount"] != a_vec["imageCount"]
-    vector_ops_changed = b_vec["pathOpCount"] != a_vec["pathOpCount"]
+    vector_ops_changed = (
+        b_vec["pathOpCount"] != a_vec["pathOpCount"]
+        or b_vec["contentStreamSha256"] != a_vec["contentStreamSha256"]
+    )
     invisible_text_changed = (bool(b_vec["hasInvisibleText"]) != bool(a_vec["hasInvisibleText"])) or (
         bool(b_vec["hasInvisibleText"]) and text_changed is True
     )
@@ -327,6 +339,6 @@ def compare_aligned_pair(
         "invisibleTextChanged": invisible_text_changed,
         "embeddedActionsDetected": embedded_actions,
         "regions": regions,
-        "beforeLines": b_lines[:200],
-        "afterLines": a_lines[:200],
+        "beforeLines": b_lines,
+        "afterLines": a_lines,
     }

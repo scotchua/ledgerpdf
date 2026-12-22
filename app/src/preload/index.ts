@@ -93,7 +93,7 @@ const api = {
   revisionRollforwardApply: (request: {
     beforeId: string
     afterId: string
-    preview: Record<string, unknown>
+    preview?: Record<string, unknown>
     selectedItemIds: string[]
     expectedPreviewId: string
   }): Promise<import('../shared/revision-rollforward').RevisionRollforwardApplyResult | null> => ipcRenderer.invoke('revision:rollforwardApply', request),
@@ -102,6 +102,7 @@ const api = {
     financialFindings?: unknown[]
     rollforwardPreview?: Record<string, unknown>
     decisions?: unknown[]
+    incompletePairs?: string[]
   }): Promise<import('../shared/revision-rollforward').RevisionReportPreview> => ipcRenderer.invoke('revision:reportPreview', request),
   revisionReportExport: (request: {
     alignment: Record<string, unknown>
@@ -109,6 +110,7 @@ const api = {
     financialFindings?: unknown[]
     rollforwardPreview?: Record<string, unknown>
     decisions?: unknown[]
+    incompletePairs?: string[]
   }): Promise<import('../shared/revision-rollforward').RevisionReportExportResult | null> => ipcRenderer.invoke('revision:reportExport', request),
 
   /** Local Document Intelligence IPC surface (DI-001 / DI-002 / DI-018). */

@@ -95,3 +95,65 @@ def test_diff_engine_detects_background_tint_invisible_text_and_js_without_execu
     assert "background_tint_compensation" in res["appliedFilters"]
     assert res["invisibleTextChanged"] is True
     assert len(res["embeddedActionsDetected"]["after"]) == 1
+
+
+def test_rf9_uncommad_four_plus_digits_years_negatives_parens_and_descriptors():
+    """RF-9: 1234.56 never splits into 123 + 4.56; bare years are ignored; exact cents."""
+    from workpaper_engine.revision.descriptors import _AMOUNT_RE
+
+    before = [
+        "Balance Sheet 2024 2023",
+        "Revenue        1234.56    1000",
+        "Expense       -1234.56   (2500.00)",
+        "Allowance      (1000)     $1500.50",
+    ]
+    after = [
+        "Balance Sheet 2024 2023",
+        "Revenue        2234.56    1000",
+        "Expense       -2234.56   (3500.00)",
+        "Allowance      (1000)     $1500.50",
+    ]
+    res = compare_financial_schedules(before, after)
+    labels = {f.get("label") for f in res["findings"]}
+    assert "Balance Sheet" not in labels, "Heading row with bare years must not produce amount findings"
+    rev = next(f for f in res["findings"] if f.get("label") == "Revenue")
+    assert rev["deltaCents"] == 100000, f"Expected $1,000.00 (100000 cents), got {rev['deltaCents']}"
+    exp_col0 = next(f for f in res["findings"] if f.get("label") == "Expense" and f.get("columnIndex") == 0)
+    exp_col1 = next(f for f in res["findings"] if f.get("label") == "Expense" and f.get("columnIndex") == 1)
+    assert exp_col0["deltaCents"] == -100000
+    assert exp_col1["deltaCents"] == -100000
+
+    # Check descriptors._AMOUNT_RE does not split 1234.56
+    assert _AMOUNT_RE.findall("Total 1234.56 10000") == ["1234.56", "10000"]
+
+
+def test_rf10_financial_change_after_line_200_and_incomplete_flag(tmp_path: Path):
+    """RF-10: diff_engine returns all extracted lines (>200) and flags truncation."""
+    b = tmp_path / "long_b.pdf"
+    a = tmp_path / "long_a.pdf"
+    for path, tail_amt in [(b, "1000.00"), (a, "1000.01")]:
+        c = canvas.Canvas(str(path), pagesize=(612, 3200), invariant=1)
+        c.setFont("Helvetica", 8)
+        y = 3150
+        for i in range(230):
+            txt = f"Row {i:03d} unchanged item"
+            if i == 225:
+                txt = f"Tail Cash {tail_amt}"
+            c.drawString(40, y, txt)
+            y -= 12
+        c.showPage()
+        c.save()
+
+    diff = compare_aligned_pair(b, a, 0, 0)
+    assert len(diff["beforeLines"]) >= 225
+    assert len(diff["afterLines"]) >= 225
+    fin = compare_financial_schedules(
+        diff["beforeLines"], diff["afterLines"], text_truncated=bool(diff["textTruncated"])
+    )
+    assert fin["incomplete"] is False
+    tail = next(f for f in fin["findings"] if f.get("label") == "Tail Cash")
+    assert tail["deltaCents"] == 1
+
+    # Explicit truncation flag propagates to financial result
+    fin_inc = compare_financial_schedules([], [], text_truncated=True)
+    assert fin_inc["incomplete"] is True

@@ -11,20 +11,25 @@ _DASH_VALUES = frozenset({"-", "–", "—", "--", "n/a", "N/A"})
 _OCR_AMBIGUOUS_RE = re.compile(r"(?<=\d)[OlI](?=\d)|\b[OlI]\d+[.,]\d{2}\b")
 _PERIOD_RE = re.compile(r"\b(FY\s*20\d{2}|20\d{2}|Q[1-4](?:\s*20\d{2})?)\b", re.I)
 # Matches currency amounts with optional separate minus, spaced parens, and CR/DR marker.
+# Comma-grouped numbers require at least one comma group (\d{1,3}(?:,\d{3})+),
+# while ungrouped numbers match all contiguous digits (\d+) so 1234.56 is never split.
 _AMOUNT_TOKEN_RE = re.compile(
     r"""
+    (?<![\d.])
     (?:
       (?P<lparen>\(\s*)?
       (?P<sign>[-−+]\s*)?
       (?P<curr>[$€£]\s*)?
-      (?P<num>\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)
+      (?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)
       (?P<rparen>\s*\))?
       (?:\s+(?P<dc>CR|DR))?
     )
+    (?![\d.])
     | (?P<dash>[—–])
     """,
     re.VERBOSE | re.I,
 )
+_BARE_YEAR_RE = re.compile(r"^(?:19|20)\d{2}$")
 
 
 @dataclass
@@ -114,8 +119,9 @@ def _extract_schedule_row(line: str, row_index: int) -> dict[str, Any] | None:
         tok = m.group(0).strip()
         if not tok:
             continue
-        if tok.isdigit() and len(tok) == 4 and tok.startswith(("19", "20")):
-            # Likely a calendar/fiscal year header rather than a monetary cell
+        # Bare 4-digit calendar/fiscal years (1900..2099) without currency, sign,
+        # decimal point, comma, parentheses, or CR/DR are never monetary amounts.
+        if _BARE_YEAR_RE.fullmatch(tok):
             continue
         tokens.append((m.start(), m.end(), tok))
 
@@ -160,6 +166,7 @@ def compare_financial_schedules(
     *,
     prior_waivers: list[dict[str, Any]] | None = None,
     page_context: dict[str, Any] | None = None,
+    text_truncated: bool = False,
 ) -> dict[str, Any]:
     """Compare financial schedule rows with exact Decimal/cents arithmetic."""
     b_periods = _extract_period_headers(before_lines)
@@ -284,6 +291,9 @@ def compare_financial_schedules(
         "swappedPeriodColumns": swapped_years,
         "beforeRowCount": len(b_rows),
         "afterRowCount": len(a_rows),
+        "linesComparedBefore": len(before_lines),
+        "linesComparedAfter": len(after_lines),
+        "incomplete": bool(text_truncated),
         "changedCount": changed_count,
         "oneCentChangeCount": one_cent_count,
         "invalidatedWaiverCount": invalidated_waivers,

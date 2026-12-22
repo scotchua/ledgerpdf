@@ -11,9 +11,18 @@ import {
   revisionReportExportResultSchema,
   revisionSessionSaveResultSchema,
   revisionOverridesSchema,
+  canonicalJson,
   safeRevisionError,
-  type RevisionOverrides
+  type RevisionOverrides,
+  type RevisionRollforwardPreview
 } from '../shared/revision-rollforward'
+
+interface StoredPreview {
+  beforeSha256: string
+  afterSha256: string
+  priorBinderPath?: string
+  preview: RevisionRollforwardPreview
+}
 
 interface Dependencies {
   assertTrusted: (event: IpcMainInvokeEvent) => void
@@ -31,6 +40,16 @@ export function registerRevisionRollforwardIpc({
   hiddenDevTest
 }: Dependencies): void {
   const generations = new WeakMap<object, number>()
+  const storedPreviews = new WeakMap<object, Map<string, StoredPreview>>()
+
+  function previewMap(sender: object): Map<string, StoredPreview> {
+    let m = storedPreviews.get(sender)
+    if (!m) {
+      m = new Map()
+      storedPreviews.set(sender, m)
+    }
+    return m
+  }
 
   async function callEngine(cmd: Record<string, unknown>): Promise<unknown> {
     try {
@@ -90,6 +109,8 @@ export function registerRevisionRollforwardIpc({
       if (parsed.alignment.beforeSha256 !== before.sha256 || parsed.alignment.afterSha256 !== after.sha256) {
         throw new Error('A selected PDF changed during alignment.')
       }
+      // RF-13: invalidate any prior rollforward previews when alignment changes.
+      previewMap(event.sender).clear()
       return parsed
     })
   )
@@ -216,7 +237,7 @@ export function registerRevisionRollforwardIpc({
     priorSession?: Record<string, unknown>
     choosePriorBinder?: boolean
   }) =>
-    readSelectedPair(event, request, async () => {
+    readSelectedPair(event, request, async (before, after) => {
       let priorBinderPath: string | undefined
       if (!request.priorSession) {
         const hiddenPrior = hiddenDevTest && process.env.WPT_DEV_REVISION_PRIOR_BINDER
@@ -239,20 +260,36 @@ export function registerRevisionRollforwardIpc({
         alignment: request.alignment,
         priorBinderPath,
         priorSession: request.priorSession,
-        changedBeforePages: request.changedBeforePages ?? []
+        beforePath: before.canonical,
+        afterPath: after.canonical
       })
-      return revisionRollforwardPreviewSchema.parse(raw)
+      const parsed = revisionRollforwardPreviewSchema.parse(raw)
+      // RF-8: retain server-verified preview so apply never trusts caller-supplied payload!
+      previewMap(event.sender).set(parsed.previewId, {
+        beforeSha256: before.sha256,
+        afterSha256: after.sha256,
+        priorBinderPath,
+        preview: parsed
+      })
+      return parsed
     })
   )
 
   ipcMain.handle('revision:rollforwardApply', (event, request: {
     beforeId: string
     afterId: string
-    preview: Record<string, unknown>
+    preview?: Record<string, unknown>
     selectedItemIds: string[]
     expectedPreviewId: string
   }) =>
-    readSelectedPair(event, request, async (_before, after) => {
+    readSelectedPair(event, request, async (before, after) => {
+      const held = previewMap(event.sender).get(request.expectedPreviewId)
+      if (!held || held.beforeSha256 !== before.sha256 || held.afterSha256 !== after.sha256) {
+        throw new Error(safeRevisionError('PREVIEW_TAMPERED', 'desktop'))
+      }
+      if (request.preview && canonicalJson(request.preview) !== canonicalJson(held.preview)) {
+        throw new Error(safeRevisionError('PREVIEW_TAMPERED', 'desktop'))
+      }
       let outputBinderPath: string
       const hiddenOut = hiddenDevTest && process.env.WPT_DEV_REVISION_ROLLFORWARD_OUT
       if (hiddenOut) {
@@ -270,13 +307,14 @@ export function registerRevisionRollforwardIpc({
       }
       const raw = await callEngine({
         cmd: 'revision_rollforward_apply',
-        preview: request.preview,
+        preview: held.preview,
         revisedAfterPath: after.canonical,
         outputBinderPath,
         selectedItemIds: request.selectedItemIds,
-        expectedPreviewId: request.expectedPreviewId,
+        expectedPreviewId: held.preview.previewId,
         expectedAfterSha256: after.sha256,
-        actorKind: 'human'
+        actorKind: 'human',
+        priorBinderPath: held.priorBinderPath
       })
       return revisionRollforwardApplyResultSchema.parse(raw)
     })
@@ -287,6 +325,7 @@ export function registerRevisionRollforwardIpc({
     financialFindings?: unknown[]
     rollforwardPreview?: Record<string, unknown>
     decisions?: unknown[]
+    incompletePairs?: string[]
   }) => {
     assertTrusted(event)
     const raw = await callEngine({
@@ -294,7 +333,8 @@ export function registerRevisionRollforwardIpc({
       alignment: request.alignment,
       financialFindings: request.financialFindings,
       rollforwardPreview: request.rollforwardPreview,
-      decisions: request.decisions
+      decisions: request.decisions,
+      incompletePairs: request.incompletePairs
     })
     return revisionReportPreviewSchema.parse(raw)
   })
@@ -305,6 +345,7 @@ export function registerRevisionRollforwardIpc({
     financialFindings?: unknown[]
     rollforwardPreview?: Record<string, unknown>
     decisions?: unknown[]
+    incompletePairs?: string[]
   }) => {
     assertTrusted(event)
     let outputDir: string
@@ -328,7 +369,8 @@ export function registerRevisionRollforwardIpc({
       stem: request.stem || 'revision-report',
       financialFindings: request.financialFindings,
       rollforwardPreview: request.rollforwardPreview,
-      decisions: request.decisions
+      decisions: request.decisions,
+      incompletePairs: request.incompletePairs
     })
     return revisionReportExportResultSchema.parse(raw)
   })

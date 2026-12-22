@@ -95,7 +95,22 @@ export function CompareRevisionWorkspace({
 
   const [reportPreview, setReportPreview] = useState<RevisionReportPreview | null>(null)
   const [reportExportResult, setReportExportResult] = useState<RevisionReportExportResult | null>(null)
-  const [financialFindings, setFinancialFindings] = useState<unknown[]>([])
+  const [financialFindingsByPair, setFinancialFindingsByPair] = useState<Record<string, unknown[]>>({})
+  const [incompletePairs, setIncompletePairs] = useState<string[]>([])
+
+  const financialFindings = useMemo(
+    () => Object.values(financialFindingsByPair).flat(),
+    [financialFindingsByPair]
+  )
+
+  // RF-13: clear stale rollforward & report previews whenever alignment, decisions, or session changes.
+  const clearDerivedState = useCallback(() => {
+    setRollPreview(null)
+    setRollSelected(new Set())
+    setRollApplyResult(null)
+    setReportPreview(null)
+    setReportExportResult(null)
+  }, [])
 
   const beforePaneRef = useRef<HTMLDivElement>(null)
   const afterPaneRef = useRef<HTMLDivElement>(null)
@@ -107,6 +122,7 @@ export function CompareRevisionWorkspace({
     setBusy(true)
     setError('')
     setNotice('')
+    clearDerivedState()
     try {
       const ov = nextOverrides ?? overrides
       const res = await window.wpt.revisionIndexAlign({
@@ -127,7 +143,7 @@ export function CompareRevisionWorkspace({
     } finally {
       if (run === genRef.current) setBusy(false)
     }
-  }, [before.sourceId, after.sourceId, overrides])
+  }, [before.sourceId, after.sourceId, overrides, clearDerivedState])
 
   const cancelAlign = async () => {
     ++genRef.current
@@ -286,8 +302,13 @@ export function CompareRevisionWorkspace({
         includeImages: true
       })
       setDiffResult(res)
-      if (res.financial.findings.length) {
-        setFinancialFindings((prev) => [...prev, ...res.financial.findings])
+      const pairKey = `${row.beforePage}:${row.afterPage}`
+      // RF-13: replace per-pair findings so viewing a page pair twice never duplicates them.
+      setFinancialFindingsByPair((prev) => ({ ...prev, [pairKey]: res.financial.findings }))
+      if (res.diff.textTruncated || res.financial.incomplete) {
+        setIncompletePairs((prev) => (prev.includes(pairKey) ? prev : [...prev, pairKey]))
+      } else {
+        setIncompletePairs((prev) => prev.filter((k) => k !== pairKey))
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not inspect page evidence.')
@@ -362,6 +383,9 @@ export function CompareRevisionWorkspace({
       } else {
         setStaleWarning('')
       }
+      clearDerivedState()
+      setFinancialFindingsByPair({})
+      setIncompletePairs([])
       if (sess.alignment) setAlignment(sess.alignment as RevisionAlignment)
       if (sess.overrides) setOverrides(sess.overrides as RevisionOverrides)
       if (Array.isArray(sess.decisions)) setDecisions(sess.decisions as RevisionDecisionEntry[])
@@ -397,7 +421,6 @@ export function CompareRevisionWorkspace({
       const applied = await window.wpt.revisionRollforwardApply({
         beforeId: before.sourceId,
         afterId: after.sourceId,
-        preview: rollPreview as unknown as Record<string, unknown>,
         selectedItemIds: [...rollSelected],
         expectedPreviewId: rollPreview.previewId
       })
@@ -418,7 +441,8 @@ export function CompareRevisionWorkspace({
         alignment: alignment as unknown as Record<string, unknown>,
         financialFindings,
         rollforwardPreview: (rollPreview ?? undefined) as Record<string, unknown> | undefined,
-        decisions
+        decisions,
+        incompletePairs
       })
       setReportPreview(prev)
       setTab('reports')
@@ -436,7 +460,8 @@ export function CompareRevisionWorkspace({
         stem: 'revision-report',
         financialFindings,
         rollforwardPreview: (rollPreview ?? undefined) as Record<string, unknown> | undefined,
-        decisions
+        decisions,
+        incompletePairs
       })
       if (exported) {
         setReportExportResult(exported)
@@ -609,6 +634,11 @@ export function CompareRevisionWorkspace({
                           ? ` · Embedded actions flagged (not executed): before=[${diffResult.diff.embeddedActionsDetected.before.join(', ')}], after=[${diffResult.diff.embeddedActionsDetected.after.join(', ')}]`
                           : ''}
                       </p>
+                      {(diffResult.diff.textTruncated || diffResult.financial.incomplete) && (
+                        <p className="compare-error" role="alert">
+                          Text extraction reached its limit on this page pair; the financial comparison is INCOMPLETE.
+                        </p>
+                      )}
                       {(diffResult.beforeImage || diffResult.afterImage) && (
                         <div className="compare-revision-panes">
                           {!showAfterOnly && diffResult.beforeImage && (

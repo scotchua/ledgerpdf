@@ -29,7 +29,7 @@ _STOPWORDS = frozenset({
     "the", "and", "for", "with", "that", "this", "from", "are", "was", "were",
     "page", "of", "in", "on", "to", "at", "by", "or", "as", "is", "an", "a",
 })
-_AMOUNT_RE = re.compile(r"(?:\$\s*)?(?:\(\s*)?-?\d{1,3}(?:,\d{3})*(?:\.\d{2})?(?:\s*\))?")
+_AMOUNT_RE = re.compile(r"(?<![\d.])(?:\$\s*)?(?:\(\s*)?-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{2})?(?:\s*\))?(?![\d.])")
 _MAX_NORM_TEXT_CHARS = 8_000
 _MAX_WORDS_BAG = 256
 _MAX_SHINGLES = 128

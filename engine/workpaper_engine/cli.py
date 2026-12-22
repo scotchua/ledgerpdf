@@ -272,6 +272,7 @@ def handle(command: dict) -> dict:
             diff["afterLines"],
             prior_waivers=command.get("priorWaivers"),
             page_context={"beforePage": int(command["beforePage"]), "afterPage": int(command["afterPage"])},
+            text_truncated=bool(diff["textTruncated"]),
         )
         return {"ok": True, "result": {"diff": diff, "financial": fin}}
     if cmd == "revision_rollforward_preview":
@@ -280,7 +281,9 @@ def handle(command: dict) -> dict:
             command["alignment"],
             prior_binder_path=command.get("priorBinderPath"),
             prior_session=command.get("priorSession"),
-            changed_before_pages=set(command.get("changedBeforePages") or []),
+            before_pdf_path=command.get("beforePath"),
+            after_pdf_path=command.get("afterPath"),
+            changed_before_pages=set(command.get("changedBeforePages")) if command.get("changedBeforePages") is not None else None,
         )
         return {"ok": True, "result": res}
     if cmd == "revision_rollforward_apply":
@@ -293,6 +296,8 @@ def handle(command: dict) -> dict:
             expected_preview_id=command["expectedPreviewId"],
             expected_after_sha256=command["expectedAfterSha256"],
             actor_kind=str(command.get("actorKind", "human")),
+            agent_run=command.get("agentRun"),
+            prior_binder_path=command.get("priorBinderPath"),
         )
         return {"ok": True, "result": res}
     if cmd == "revision_report_preview":
@@ -302,6 +307,7 @@ def handle(command: dict) -> dict:
             financial_findings=command.get("financialFindings"),
             rollforward_preview=command.get("rollforwardPreview"),
             decisions=command.get("decisions"),
+            incomplete_pairs=command.get("incompletePairs"),
         )
         return {"ok": True, "result": res}
     if cmd == "revision_report_export":
@@ -313,6 +319,7 @@ def handle(command: dict) -> dict:
             financial_findings=command.get("financialFindings"),
             rollforward_preview=command.get("rollforwardPreview"),
             decisions=command.get("decisions"),
+            incomplete_pairs=command.get("incompletePairs"),
         )
         return {"ok": True, "result": res}
     if cmd == "revision_session_save":

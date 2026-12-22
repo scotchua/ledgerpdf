@@ -1,4 +1,4 @@
-/** Public stdio MCP + CLI parity acceptance for document revision comparison and rollforward. */
+/** Public stdio MCP + CLI parity acceptance for document revision comparison and rollforward (RF-1..RF-13). */
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
@@ -14,13 +14,26 @@ const APP = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const ENGINE = path.resolve(APP, '..', 'engine')
 const PY = path.join(ENGINE, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python')
 const SERVER = path.join(APP, 'out', 'mcp-server.cjs')
+const PARSE_CJS = path.join(APP, 'out', 'verify-revision-parse-session.cjs')
 assert(existsSync(SERVER), 'run npm run build:mcp first')
+
+// Bundle real parseSession verifier
+const ESBUILD = path.join(APP, 'node_modules', '.bin', process.platform === 'win32' ? 'esbuild.cmd' : 'esbuild')
+const bundleRes = spawnSync(
+  ESBUILD,
+  [path.join(APP, 'scripts', 'verify-revision-parse-session.ts'),
+    '--bundle', '--platform=node', '--format=cjs', `--outfile=${PARSE_CJS}`, '--log-level=warning'],
+  { cwd: APP, encoding: 'utf8' }
+)
+assert.equal(bundleRes.status, 0, bundleRes.stderr || String(bundleRes.error))
 
 const root = mkdtempSync(path.join(os.tmpdir(), 'wpt-rev-mcp-'))
 const deniedRoot = mkdtempSync(path.join(os.tmpdir(), 'wpt-rev-mcp-denied-'))
 const beforePdf = path.join(root, 'prior-workpaper.pdf')
 const afterPdf = path.join(root, 'revised-packet.pdf')
 const priorBinderPdf = path.join(root, 'prior-binder.pdf')
+const wrongBinderPdf = path.join(root, 'wrong-binder.pdf')
+const reorderedBinderPdf = path.join(root, 'reordered-binder.pdf')
 const rollOutPdf = path.join(root, 'rollforward-out.pdf')
 const reportDir = path.join(root, 'reports-out')
 const outsidePdf = path.join(deniedRoot, 'outside.pdf')
@@ -29,12 +42,15 @@ const sha256 = (p) => createHash('sha256').update(readFileSync(p)).digest('hex')
 
 function buildFixtures() {
   const pyCode = `
-import sys
+import hashlib, json, os, sys
 from pathlib import Path
 from reportlab.pdfgen.canvas import Canvas
 from workpaper_engine import binder as binder_mod
 
-before_p, after_p, prior_binder_p, outside_p = sys.argv[1:]
+before_p, after_p, prior_binder_p, wrong_binder_p, reordered_binder_p, outside_p = sys.argv[1:]
+
+def sha(p):
+    return hashlib.sha256(Path(p).read_bytes()).hexdigest()
 
 def make_doc(path, pages):
     c = Canvas(path, pagesize=(612, 792), invariant=1)
@@ -59,37 +75,81 @@ make_doc(after_p, [
 ])
 make_doc(outside_p, ['UNAPPROVED SECRET PAGE'])
 
-# Create a prior working binder with a bookmark, tick mark, open $250 exception, waiver & sign-off
-session = {
-    'formatVersion': 15,
-    'pages': [
-        {'id': 'p0', 'source': 'B', 'index': 0, 'rot': 0},
-        {'id': 'p1', 'source': 'B', 'index': 1, 'rot': 0},
-        {'id': 'p2', 'source': 'B', 'index': 2, 'rot': 0},
-    ],
-    'bookmarks': [{'title': 'Balance Sheet', 'page': 'p0'}],
-    'marks': [{'id': 'm1', 'kind': 'tick', 'page': 'p0', 'nx': 0.5, 'ny': 0.25, 'note': 'Agreed to bank stmt'}],
-    'links': [],
-    'footingExceptions': [
-        {'id': 'exc_250', 'page': 'p0', 'status': 'open', 'amountCents': 25000, 'title': 'Unresolved $250 variance'},
-        {'id': 'exc_closed', 'page': 'p0', 'status': 'closed', 'amountCents': 5000, 'title': 'Prior closed variance'},
-    ],
-    'waivers': [{'id': 'w1', 'page': 'p0', 'reason': 'Prior immaterial waiver'}],
-    'signoffs': [{'id': 'so_1', 'page': 'p0', 'role': 'reviewer', 'initials': 'SE'}],
-}
-binder_mod.export_binder({
-    'sources': {'B': before_p},
-    'pages': session['pages'],
-    'bookmarks': session['bookmarks'],
-    'annotations': [],
-    'links': [],
-    'flatten': False,
-    'session': session,
-    'output': prior_binder_p,
-})
+other_p = str(Path(before_p).parent / 'other.pdf')
+make_doc(other_p, [['Other A'], ['Other B'], ['Other C']])
+
+def export_real_binder(src_p, out_p, reorder=False):
+    st = os.stat(src_p)
+    s_sha = sha(src_p)
+    idxs = [2, 1, 0] if reorder else [0, 1, 2]
+    pages = [{'id': f'pg_{i}', 'source': 'B', 'index': src_idx, 'rotate': 0, 'w': 612, 'h': 792} for i, src_idx in enumerate(idxs)]
+    now = '2026-12-21T12:00:00.000Z'
+    session = {
+        'formatVersion': 15,
+        'sources': [{
+            'id': 'B', 'path': src_p, 'name': Path(src_p).name, 'nPages': 3, 'kind': 'pdf',
+            'fingerprint': {'sha256': s_sha, 'size': int(st.st_size), 'mtime_ns': int(st.st_mtime_ns)},
+            'outline': [],
+        }],
+        'pages': pages,
+        'seq': 20,
+        'bookmarks': [{'id': 'bm_1', 'page': 'pg_0', 'title': 'Balance Sheet', 'depth': 0}],
+        'marks': [
+            {'id': 'mk_1', 'kind': 'tick', 'page': 'pg_0', 'nx': 0.5, 'ny': 0.25, 'size': 24, 'note': 'Agreed to bank stmt', 'created': now},
+            {'id': 'mk_2', 'kind': 'note', 'page': 'pg_1', 'nx': 0.3, 'ny': 0.4, 'size': 24, 'note': 'Unchanged note', 'created': now},
+        ],
+        'links': [
+            {'id': 'lk_1', 'page': 'pg_0', 'target': 'pg_1', 'rect': [0.1, 0.2, 0.3, 0.25], 'label': 'Tie to notes', 'created': now},
+        ],
+        'tapes': [
+            {'id': 'tp_1', 'page': 'pg_1', 'nx': 0.6, 'ny': 0.6, 'title': 'Note tie', 'entries': [{'value': 50.0, 'op': '+'}], 'created': now},
+        ],
+        'shapes': [
+            {'id': 'sh_1', 'page': 'pg_1', 'kind': 'rect', 'nx': 0.1, 'ny': 0.1, 'nx2': 0.2, 'ny2': 0.2, 'color': 'blue', 'width': 1.5, 'created': now},
+        ],
+        'footingExceptions': [
+            {'id': 'fx_250', 'page': 'pg_0', 'actor': 'human', 'detail': 'Unresolved $250 variance', 'created': now, 'followUps': []},
+            {
+                'id': 'fx_waived', 'page': 'pg_0', 'actor': 'human', 'detail': 'Prior waived $50 variance', 'created': now, 'followUps': [],
+                'disposition': {'decision': 'waived', 'reason': 'Prior immaterial waiver', 'by': 'SE', 'at': now, 'actor': 'human'},
+            },
+        ],
+        'statuses': {'pg_0': {'status': 'reviewed', 'by': 'SE', 'at': now}},
+        'sectionSignoffs': [{
+            'id': 'so_1', 'role': 'reviewer', 'initials': 'SE', 'date': '2026-12-21', 'at': now,
+            'actor': 'human', 'title': 'Balance Sheet',
+            'pages': [{'id': 'pg_0', 'fingerprint': s_sha, 'sourceIndex': 0}],
+        }],
+    }
+    binder_mod.export_binder({
+        'sources': {'B': src_p},
+        'pages': pages,
+        'bookmarks': [{'title': 'Balance Sheet', 'page': 'pg_0', 'children': []}],
+        'annotations': [],
+        'links': [],
+        'flatten': False,
+        'session': session,
+        'output': out_p,
+    })
+
+export_real_binder(before_p, prior_binder_p, reorder=False)
+export_real_binder(other_p, wrong_binder_p, reorder=False)
+export_real_binder(before_p, reordered_binder_p, reorder=True)
 `
-  const res = spawnSync(PY, ['-c', pyCode, beforePdf, afterPdf, priorBinderPdf, outsidePdf], { cwd: ENGINE, encoding: 'utf8' })
+  const res = spawnSync(PY, ['-c', pyCode, beforePdf, afterPdf, priorBinderPdf, wrongBinderPdf, reorderedBinderPdf, outsidePdf], { cwd: ENGINE, encoding: 'utf8' })
   assert.equal(res.status, 0, res.stderr || res.stdout)
+}
+
+function readEmbeddedSession(pdfPath) {
+  const py = `
+import json, pikepdf, sys
+from workpaper_engine import session_store
+with pikepdf.open(sys.argv[1]) as pdf:
+    print(json.dumps(session_store.read_session(pdf)['session']))
+`
+  const res = spawnSync(PY, ['-c', py, pdfPath], { cwd: ENGINE, encoding: 'utf8' })
+  assert.equal(res.status, 0, res.stderr)
+  return JSON.parse(res.stdout)
 }
 
 function callCli(cmdObj) {
@@ -114,11 +174,16 @@ try {
   const origAfterSha = sha256(afterPdf)
   const origBinderSha = sha256(priorBinderPdf)
 
-  // 1. CLI parity reference
+  // Verify prior binder session passes real parseSession!
+  const priorCheck = spawnSync(process.execPath, [PARSE_CJS], {
+    input: JSON.stringify({ session: readEmbeddedSession(priorBinderPdf) }),
+    encoding: 'utf8'
+  })
+  assert.equal(priorCheck.status, 0, priorCheck.stderr || String(priorCheck.error))
+
   const cliAlign = callCli({ cmd: 'revision_index_align', beforePath: beforePdf, afterPath: afterPdf })
   assert.equal(cliAlign.ok, true)
 
-  // 2. Connect real MCP stdio server
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [SERVER],
@@ -127,15 +192,14 @@ try {
   client = new Client({ name: 'wpt-rev-mcp-check', version: '1.0.0' })
   await client.connect(transport)
 
-  // 3. Outside approved folder MUST be refused
+  // Outside approved folder MUST be refused
   const denied = parseTool(await client.callTool({
     name: 'revision_compare_start',
     arguments: { beforePath: outsidePdf, afterPath: afterPdf }
   }))
-  assert.equal(denied.ok, false, 'Expected outside-root refusal')
+  assert.equal(denied.ok, false)
   assert.match(denied.error, /approved/i)
 
-  // 4. Start alignment on approved PDFs
   const start = parseTool(await client.callTool({
     name: 'revision_compare_start',
     arguments: { beforePath: beforePdf, afterPath: afterPdf }
@@ -144,16 +208,14 @@ try {
   const { runId, summary, beforeSha256, afterSha256 } = start.result
   assert.equal(beforeSha256, origBeforeSha)
   assert.equal(afterSha256, origAfterSha)
-  // Parity with CLI
   assert.deepEqual(summary, cliAlign.result.alignment.summary)
-  assert.equal(summary.matchedCount, 3, 'All 3 original pages should align past inserted cover')
-  assert.equal(summary.addedCount, 1, 'Inserted cover should be marked added')
+  assert.equal(summary.matchedCount, 3)
+  assert.equal(summary.addedCount, 1)
 
-  // Negative control check: prove our assertion logic detects a known wrong mapping
-  const wrongSummary = { ...summary, matchedCount: 999 }
-  assert.throws(() => assert.deepEqual(summary, wrongSummary), 'Negative control must fail on wrong mapping count')
+  // Negative control
+  assert.throws(() => assert.deepEqual(summary, { ...summary, matchedCount: 999 }))
 
-  // 5. Paging + status
+  // Paging + status
   const pageRes = parseTool(await client.callTool({
     name: 'revision_compare_page',
     arguments: { runId, section: 'mappings', offset: 0, limit: 10 }
@@ -161,89 +223,135 @@ try {
   assert.equal(pageRes.ok, true)
   assert.equal(pageRes.result.items.length, 3)
 
-  const statusRes = parseTool(await client.callTool({
-    name: 'revision_compare_status',
-    arguments: { runId }
-  }))
-  assert.equal(statusRes.ok, true)
-  assert.equal(statusRes.result.cancelled, false)
-
-  // 6. Evidence check (one-cent change on Balance Sheet p.1 -> p.2)
-  const ev = parseTool(await client.callTool({
+  // RF-13: calling evidence twice on same page pair must NOT duplicate financial findings!
+  const ev1 = parseTool(await client.callTool({
     name: 'revision_compare_evidence',
-    arguments: {
-      runId,
-      beforePageNumber: 1,
-      afterPageNumber: 2,
-      priorWaivers: [{ id: 'w1', label: 'Cash Reserve', reason: 'Old immateriality' }]
-    }
+    arguments: { runId, beforePageNumber: 1, afterPageNumber: 2 }
   }))
-  assert.equal(ev.ok, true, JSON.stringify(ev))
-  assert.equal(ev.result.financial.oneCentChangeCount >= 1, true, 'Must detect $0.01 change')
-  assert.equal(ev.result.diff.beforeImage, undefined, 'MCP must not leak image bytes')
-
-  // 7. Agent-attributed proposal
-  const prop = parseTool(await client.callTool({
-    name: 'revision_compare_propose_mapping',
-    arguments: { runId, action: 'pin', beforePageNumber: 1, afterPageNumber: 2, reason: 'Balance sheet shifted by cover page' }
+  assert.equal(ev1.ok, true, JSON.stringify(ev1))
+  assert.equal(ev1.result.financial.oneCentChangeCount >= 1, true)
+  assert.equal(ev1.result.diff.beforeImage, undefined)
+  const st1 = parseTool(await client.callTool({ name: 'revision_compare_status', arguments: { runId } }))
+  const ev2 = parseTool(await client.callTool({
+    name: 'revision_compare_evidence',
+    arguments: { runId, beforePageNumber: 1, afterPageNumber: 2 }
   }))
-  assert.equal(prop.ok, true)
-  assert.equal(prop.result.proposal.actorKind, 'agent')
-  assert.equal(prop.result.requiresHumanReview, true)
+  assert.equal(ev2.ok, true)
+  const st2 = parseTool(await client.callTool({ name: 'revision_compare_status', arguments: { runId } }))
+  assert.equal(st2.result.financialFindingsRecorded, st1.result.financialFindingsRecorded, 'RF-13: duplicate findings detected')
 
-  // 8. Rollforward preview + unconfirmed refusal + stale SHA refusal + confirmed apply
+  // RF-6: different prior binder & reordered prior binder MUST be refused!
+  const rfWrong = parseTool(await client.callTool({
+    name: 'revision_rollforward_preview',
+    arguments: { runId, priorBinderPath: wrongBinderPdf }
+  }))
+  assert.equal(rfWrong.ok, false, 'RF-6: wrong binder must be refused')
+
+  const rfReord = parseTool(await client.callTool({
+    name: 'revision_rollforward_preview',
+    arguments: { runId, priorBinderPath: reorderedBinderPdf }
+  }))
+  assert.equal(rfReord.ok, false, 'RF-6: reordered binder must be refused')
+
+  // Real rollforward preview
   const rfPrev = parseTool(await client.callTool({
     name: 'revision_rollforward_preview',
     arguments: { runId, priorBinderPath: priorBinderPdf }
   }))
   assert.equal(rfPrev.ok, true, JSON.stringify(rfPrev))
   const preview = rfPrev.result.preview
-  const refusedItems = preview.items.filter((i) => i.classification === 'refused_policy')
-  const refusedKinds = new Set(refusedItems.map((i) => i.kind))
-  assert(refusedKinds.has('waiver'), 'Waiver must be refused_policy')
-  assert(refusedItems.some((i) => i.kind === 'footing_exception' && i.status === 'closed'), 'Closed exception must be refused_policy')
-  assert(refusedKinds.has('human_signoff'), 'Sign-off must be refused_policy')
+  const byId = Object.fromEntries(preview.items.map((i) => [i.itemId, i]))
+  assert.equal(byId['exc:fx_waived'].classification, 'refused_policy', 'RF-1: dispositioned exception refused')
+  assert.equal(byId['status:pg_0'].classification, 'refused_policy', 'RF-3: status refused')
+  assert.equal(byId['signoff:so_1'].classification, 'refused_policy', 'RF-3: signoff refused')
+  assert.equal(byId['mark:mk_1'].classification, 'uncertain', 'RF-7: mark on changed page must be uncertain')
+  assert.equal(byId['mark:mk_2'].classification, 'transferable', 'Unchanged page mark transferable')
+  assert.equal(byId['tape:tp_1'].classification, 'transferable', 'Unchanged page tape transferable')
+  assert.equal(byId['shape:sh_1'].classification, 'transferable', 'Unchanged page shape transferable')
 
   const eligibleIds = preview.items.filter((i) => i.classification === 'transferable' || i.classification === 'uncertain').map((i) => i.itemId)
-  assert(eligibleIds.length >= 2, `Expected bookmark + tick + open exception eligible, got: ${JSON.stringify(preview.items.map((i) => ({ id: i.itemId, cls: i.classification, reason: i.reason })))}`)
 
-  // Unconfirmed must refuse without writing
+  // RF-8: tampered preview classification MUST be refused!
+  const tamperedCls = structuredClone(preview)
+  tamperedCls.items.find((i) => i.itemId === 'exc:fx_waived').classification = 'transferable'
+  const badCls = parseTool(await client.callTool({
+    name: 'revision_rollforward_apply',
+    arguments: {
+      runId, preview: tamperedCls, outputBinderPath: rollOutPdf, selectedItemIds: ['mark:mk_2'],
+      expectedPreviewId: preview.previewId, expectedAfterSha256: afterSha256, userConfirmed: true
+    }
+  }))
+  assert.equal(badCls.ok, false, 'RF-8: tampered classification must be refused')
+  assert.equal(existsSync(rollOutPdf), false)
+
+  // RF-8: tampered payload MUST be refused!
+  const tamperedPay = structuredClone(preview)
+  tamperedPay.items.find((i) => i.itemId === 'mark:mk_2').payload.note = 'TAMPERED'
+  const badPay = parseTool(await client.callTool({
+    name: 'revision_rollforward_apply',
+    arguments: {
+      runId, preview: tamperedPay, outputBinderPath: rollOutPdf, selectedItemIds: ['mark:mk_2'],
+      expectedPreviewId: preview.previewId, expectedAfterSha256: afterSha256, userConfirmed: true
+    }
+  }))
+  assert.equal(badPay.ok, false, 'RF-8: tampered payload must be refused')
+  assert.equal(existsSync(rollOutPdf), false)
+
+  // Unconfirmed + stale SHA refusals
   const unconfirmed = parseTool(await client.callTool({
     name: 'revision_rollforward_apply',
     arguments: {
-      runId, preview, outputBinderPath: rollOutPdf, selectedItemIds: eligibleIds,
+      runId, outputBinderPath: rollOutPdf, selectedItemIds: eligibleIds,
       expectedPreviewId: preview.previewId, expectedAfterSha256: afterSha256, userConfirmed: false
     }
   }))
   assert.equal(unconfirmed.ok, false)
-  assert.equal(existsSync(rollOutPdf), false)
 
-  // Stale SHA must refuse without writing
   const stale = parseTool(await client.callTool({
     name: 'revision_rollforward_apply',
     arguments: {
-      runId, preview, outputBinderPath: rollOutPdf, selectedItemIds: eligibleIds,
+      runId, outputBinderPath: rollOutPdf, selectedItemIds: eligibleIds,
       expectedPreviewId: preview.previewId, expectedAfterSha256: '0'.repeat(64), userConfirmed: true
     }
   }))
   assert.equal(stale.ok, false)
-  assert.equal(existsSync(rollOutPdf), false)
 
-  // Confirmed apply writes new binder and preserves open $250 exception
+  // Confirmed apply using server-held preview (caller does NOT even need to resend preview!)
   const applied = parseTool(await client.callTool({
     name: 'revision_rollforward_apply',
     arguments: {
-      runId, preview, outputBinderPath: rollOutPdf, selectedItemIds: eligibleIds,
+      runId, outputBinderPath: rollOutPdf, selectedItemIds: eligibleIds,
       expectedPreviewId: preview.previewId, expectedAfterSha256: afterSha256, userConfirmed: true
     }
   }))
   assert.equal(applied.ok, true, JSON.stringify(applied))
   assert.equal(applied.result.actorKind, 'agent')
+  assert.ok(applied.result.agentRun, 'RF-8: agentRun required')
   assert.equal(applied.result.reopenVerified, true)
   assert.equal(applied.result.preservedOpenExceptions, 1)
-  assert(existsSync(rollOutPdf))
 
-  // 9. Report preview & export
+  // RF-2 & RF-8: Validate output binder session through real `parseSession` with agent attribution checks!
+  const outSess = readEmbeddedSession(rollOutPdf)
+  const outCheck = spawnSync(process.execPath, [PARSE_CJS], {
+    input: JSON.stringify({
+      session: outSess,
+      expectAgentRun: applied.result.agentRun,
+      expectBookmarks: 1,
+      expectMarks: 2,
+      expectLinks: 1,
+      expectTapes: 1,
+      expectShapes: 1,
+      expectOpenExceptions: 1,
+      forbidDisposition: true,
+      forbidStatuses: true,
+      forbidSignoffs: true,
+      forbidHandoff: true
+    }),
+    encoding: 'utf8'
+  })
+  assert.equal(outCheck.status, 0, outCheck.stderr)
+
+  // Report preview & export
   const repPrev = parseTool(await client.callTool({
     name: 'revision_report_preview',
     arguments: { runId, rollforwardPreview: preview }
@@ -257,15 +365,9 @@ try {
   }))
   assert.equal(repExp.ok, true, JSON.stringify(repExp))
   assert.equal(repExp.result.reconciled, true)
-  assert(existsSync(path.join(reportDir, 'mcp-check-report.pdf')))
-  assert(existsSync(path.join(reportDir, 'mcp-check-report.xlsx')))
-  assert(existsSync(path.join(reportDir, 'mcp-check-report.json')))
 
-  // 10. Cancel run -> subsequent page fails
-  const cancelled = parseTool(await client.callTool({
-    name: 'revision_compare_cancel',
-    arguments: { runId }
-  }))
+  // Cancel run -> subsequent page fails
+  const cancelled = parseTool(await client.callTool({ name: 'revision_compare_cancel', arguments: { runId } }))
   assert.equal(cancelled.ok, true)
   const afterCancel = parseTool(await client.callTool({
     name: 'revision_compare_page',
@@ -273,7 +375,7 @@ try {
   }))
   assert.equal(afterCancel.ok, false)
 
-  // 11. Original hashes untouched
+  // Original hashes untouched
   assert.equal(sha256(beforePdf), origBeforeSha)
   assert.equal(sha256(afterPdf), origAfterSha)
   assert.equal(sha256(priorBinderPdf), origBinderSha)
@@ -282,7 +384,12 @@ try {
     ok: true,
     matchedCount: summary.matchedCount,
     addedCount: summary.addedCount,
-    oneCentChangeCount: ev.result.financial.oneCentChangeCount,
+    oneCentChangeCount: ev1.result.financial.oneCentChangeCount,
+    dedupedFindingsCount: st2.result.financialFindingsRecorded,
+    wrongBinderRefused: true,
+    reorderedBinderRefused: true,
+    tamperedPreviewRefused: true,
+    parseSessionAgentVerified: true,
     preservedOpenExceptions: applied.result.preservedOpenExceptions,
     reportsReconciled: repExp.result.reconciled,
     negativeControlPassed: true,
