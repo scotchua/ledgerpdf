@@ -5358,7 +5358,7 @@ registerTool(
   {
     title: 'Undo an agent run',
     description:
-      "Remove everything an agent run added — its marks, tapes, shapes and bookmarks. Deliberately does NOT roll the binder back to a snapshot, so anything a person did alongside the agent is untouched. Page order, rotation and deletions are NOT undone; the result says exactly which ones survived.",
+      "Remove everything an agent run added (its marks, tapes, shapes, links and bookmarks) and reverse its page moves and rotations where that is safe. Deliberately does NOT roll the binder back to a snapshot, so a person's own work alongside the agent stays. A rotation is reversed by the opposite turn on pages still in the binder. A page reorder is reversed only while the page order is still exactly what the run left; a person's later reorder wins. Deleted pages are NOT restored. Each page move or rotation gets one chance: once a run has been reverted, reverting it again changes no page order or rotation it had made by then, including changes the first revert skipped. The result says what was reversed, what could not be undone and what an earlier revert already settled.",
     inputSchema: { run: z.string().describe('Run id, from binder_history') }
   },
   async ({ run }) => {
@@ -5374,7 +5374,10 @@ registerTool(
         res.structural.map((e) => `  ${e.what}`).join('\n')
       : ''
     const turned = res.reversed ? ` Reversed ${res.reversed} page move or rotation change(s).` : ''
-    return text(`Reverted ${run}: removed ${res.removed} agent item(s).${turned}${tail}\n\n${summary(session)}`)
+    const settled = res.retired
+      ? ` ${res.retired} page move or rotation change(s) were left alone because an earlier revert of this run already settled them.`
+      : ''
+    return text(`Reverted ${run}: removed ${res.removed} agent item(s).${turned}${settled}${tail}\n\n${summary(session)}`)
   }
 )
 
@@ -7086,12 +7089,14 @@ registerTool(
   {
     title: 'Export a native PDF comment summary as CSV',
     description:
-      'Write every comment binder_comments would list (same sources, same omissions) to a new CSV in an approved folder: binder page, source file name, source page, type, author, comment and replies. Cells a spreadsheet would run as a formula are written as text. At most 5000 comments; never overwrites a file; never changes the binder or a source. Returns the count and path, not the comment text.',
+      'Write every comment binder_comments would list (same sources, same omissions), or only one kind across all pages, to a new CSV in an approved folder: binder page, source file name, source page, type, author, comment and replies. Cells a spreadsheet would run as a formula are written as text. At most 5000 comments; never overwrites a file; never changes the binder or a source. Returns the count and path, not the comment text.',
     inputSchema: {
-      output: z.string().describe('New .csv path in an approved folder')
+      output: z.string().describe('New .csv path in an approved folder'),
+      kind: z.enum(['Text', 'Highlight', 'Underline', 'StrikeOut']).optional()
+        .describe('Only this kind, on every page; omit for all comments')
     }
   },
-  async ({ output }) => {
+  async ({ output, kind }) => {
     try {
       const turn = session
       const destination = (): string => {
@@ -7126,7 +7131,7 @@ registerTool(
       let cursor: string | undefined
       for (let hop = 0; hop < 1000; hop += 1) {
         const listing = await listBinderComments(
-          { pages, limit: COMMENTS_MAX_LIMIT, ...(cursor ? { cursor } : {}) },
+          { pages, limit: COMMENTS_MAX_LIMIT, ...(kind ? { kind } : {}), ...(cursor ? { cursor } : {}) },
           { authorizePath, runEngine })
         rows.push(...listing.comments)
         if (rows.length > COMMENT_SUMMARY_MAX_ROWS) return fail(`More than ${COMMENT_SUMMARY_MAX_ROWS} comments; too many to export.`)
@@ -7143,7 +7148,7 @@ registerTool(
       if (destination() !== target) return fail('The comment export destination changed. Choose a new file.')
       // 'wx' refuses an existing file, including one created since the path was checked.
       await writeFile(target, csv, { encoding: 'utf8', flag: 'wx' })
-      return text(JSON.stringify({ count: rows.length, output: target }))
+      return text(JSON.stringify({ count: rows.length, ...(kind ? { kind } : {}), output: target }))
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'EEXIST') return fail('Refusing to overwrite an existing file.')
       return fail(safeCommentsError(error))

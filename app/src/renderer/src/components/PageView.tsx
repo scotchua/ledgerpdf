@@ -25,6 +25,7 @@ import { TapeLayer } from './TapeLayer'
 import { ShapeLayer } from './ShapeLayer'
 import { LinkLayer } from './LinkLayer'
 import { ReadingRuler } from './ReadingRuler'
+import { pickSpreadPage } from '../spread-current'
 
 /**
  * The binder, as one continuously scrolling column of pages.
@@ -188,7 +189,8 @@ export function PageView({
   pageMoveAction?: React.ReactNode
   onGoto: (index: number) => void
   /** Reports the page the reader is actually looking at, as they scroll. */
-  onCurrentPage: (id: string) => void
+  /** Reports the page scrolled to; false when the report is not taken up. */
+  onCurrentPage: (id: string) => boolean
   armed: { kind: ToolKind; text?: string } | null
   selectedMarkId: string | null
   onPlaceMark: (pageId: string, nx: number, ny: number) => void
@@ -234,6 +236,8 @@ export function PageView({
   const programmaticTarget = useRef<number | null>(null)
   /** Set while WE scroll, so the scroll handler doesn't fight the jump. */
   const programmatic = useRef(false)
+  /** The page of the same spread row that sideways scrolling just selected, until the layout effect sees it. */
+  const pannedTo = useRef<string | null>(null)
   /** The one pending arrival fallback, so a stale one cannot clear a live jump. */
   const settleTimer = useRef(0)
   const consumedMarkReveal = useRef<number | null>(null)
@@ -365,9 +369,25 @@ export function PageView({
       if (tops[i] <= probe) idx = i
       else break
     }
+    // A spread row's two pages share one top; choose by how much of each is
+    // visible across the viewport, so horizontal scrolling counts too.
+    if (across === 2 && idx > 0 && tops[idx - 1] === tops[idx]) {
+      const view = el.getBoundingClientRect()
+      const width = (i: number): number => {
+        const slot = el.querySelector<HTMLElement>(`.page-slot[data-page-id="${CSS.escape(pages[i]?.id ?? '')}"]`)
+        if (!slot) return 0
+        const r = slot.getBoundingClientRect()
+        return Math.max(0, Math.min(r.right, view.right) - Math.max(r.left, view.left))
+      }
+      const current = page?.id === pages[idx - 1]?.id ? 'left' : page?.id === pages[idx]?.id ? 'right' : null
+      if (pickSpreadPage([width(idx - 1), width(idx)], current) === 'left') idx -= 1
+    }
     const id = pages[idx]?.id
-    if (id && id !== page?.id) onCurrentPage(id)
-  }, [tops, pages, page?.id, onCurrentPage])
+    if (id && id !== page?.id) {
+      const accepted = onCurrentPage(id)
+      pannedTo.current = accepted && across === 2 && tops[idx] === tops[pageIndex] ? id : null
+    }
+  }, [tops, pages, page?.id, pageIndex, onCurrentPage, across])
 
   /** Bring a page into view when NAVIGATION changed it, not scrolling. */
   // Depends on `tops`, not on pageIndex alone. The geometry is recomputed
@@ -379,10 +399,15 @@ export function PageView({
   // made following an agent look intermittent: it was not the follow failing,
   // it was the scroll never happening and the page tracker overwriting it.
   useLayoutEffect(() => {
+    // Panning sideways across a zoomed spread names the other page of the same
+    // row. That is not navigation: going to the page's top would lose the place.
+    const panned = pannedTo.current !== null && pannedTo.current === page?.id
+    pannedTo.current = null
     if (sourceHighlight || findHighlight || commentHighlight) {
       pendingPinnedGo.current = null
       return
     }
+    if (panned) return
     if (pendingPinnedGo.current === page?.id) return
     // An intervening page command supersedes a pending ruler return.
     if (pendingPinnedGo.current) pendingPinnedGo.current = null
