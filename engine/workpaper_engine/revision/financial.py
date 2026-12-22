@@ -36,14 +36,23 @@ _MONTH_NAMES = (
     r"(?:January|February|March|April|May|June|July|August|September|October|November|December|"
     r"Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\.?"
 )
+# Rule 1 & 2: Only `and`, `&`, `to`, `through`, or `/` may link another year after a
+# written date (never `,` or `-`), and the linked year must be a bare 4-digit year
+# (not decimals, comma-grouped, currency-prefixed, parenthesized, signed, or CR/DR).
+_LINKED_YEAR = (
+    r"(?:\s+(?:and|to|through)\s+|\s*(?:&|/)\s*)"
+    r"(?:FY\s*)?(?:19|20)\d{2}"
+    r"(?!\.\d)(?!\d)(?!,\d)(?!\s*\))(?!\s+(?:CR|DR)\b)"
+)
 _FULL_DATE_RE = re.compile(
     rf"""
     \b{_MONTH_NAMES}\s+(?:0?[1-9]|[12]\d|3[01])(?:st|nd|rd|th)?,?\s+(?:19|20)\d{{2}}
-        (?:\s*(?:,|and|&|/|-|to)\s*(?:FY\s*)?(?:19|20)\d{{2}})*\b
+        (?!\.\d)(?!\d)(?:{_LINKED_YEAR})*
     | \b(?:0?[1-9]|[12]\d|3[01])(?:st|nd|rd|th)?\s+{_MONTH_NAMES},?\s+(?:19|20)\d{{2}}
-        (?:\s*(?:,|and|&|/|-|to)\s*(?:FY\s*)?(?:19|20)\d{{2}})*\b
-    | \b(?:0?[1-9]|1[0-2])[/-](?:0?[1-9]|[12]\d|3[01])[/-](?:19|20)\d{{2}}\b
-    | \b(?:19|20)\d{{2}}-(?:0?[1-9]|1[0-2])-(?:0?[1-9]|[12]\d|3[01])\b
+        (?!\.\d)(?!\d)(?:{_LINKED_YEAR})*
+    | (?<![\d/-])(?<!\d\.)(?:0?[1-9]|1[0-2])/(?:0?[1-9]|[12]\d|3[01])/(?:(?:19|20)\d{{2}}|\d{{2}})(?![\d/-])(?!\.\d)
+    | (?<![\d/-])(?<!\d\.)(?:0?[1-9]|1[0-2])-(?:0?[1-9]|[12]\d|3[01])-(?:(?:19|20)\d{{2}}|\d{{2}})(?![\d/-])(?!\.\d)
+    | (?<![\d/-])(?<!\d\.)(?:19|20)\d{{2}}-(?:0?[1-9]|1[0-2])-(?:0?[1-9]|[12]\d|3[01])(?![\d/-])(?!\.\d)
     """,
     re.VERBOSE | re.I,
 )
@@ -184,7 +193,7 @@ def _extract_schedule_row(line: str, row_index: int) -> dict[str, Any] | None:
     if not tokens:
         return None
 
-    label = re.sub(r"\s+", " ", cleaned[:tokens[0][0]]).strip(" .:-")
+    label = re.sub(r"\s+", " ", cleaned[:tokens[0][0]]).strip(" ,.:-")
     if not label:
         return None
     parsed = [parse_exact_amount(tok) for _, _, tok in tokens]
