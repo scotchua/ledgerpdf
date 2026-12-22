@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import errno
 from hashlib import sha256
+import io
 import json
 from pathlib import Path
 import shutil
@@ -36,6 +37,40 @@ from workpaper_engine.production.optimizer import analyze_space_usage, optimize_
 from workpaper_engine.production.page_production import crop_pages_batch, inspect_page_boxes, normalize_page_sizes
 from workpaper_engine.production.standards import convert_pdfa, inspect_standards, run_preflight_profile
 from workpaper_engine.production.workflows import run_workflow
+
+
+def verify_output_not_blank_and_matches(
+    src_bytes: bytes,
+    out_bytes: bytes,
+    *,
+    expect_text: bool = True,
+    label: str = "",
+) -> tuple[bool, str]:
+    """C12: Verify every executed output opens, retains page count/ink, and keeps text when expected."""
+    import pikepdf
+
+    try:
+        with pikepdf.open(io.BytesIO(out_bytes)) as out_pdf:
+            out_pages = len(out_pdf.pages)
+    except Exception as exc:
+        return False, f"invalid_pdf ({label}): {exc}"
+    if out_pages < 1:
+        return False, f"empty_page_count ({label})"
+
+    src_arr = np.asarray(render_page_rgb(src_bytes, 0, dpi=72).convert("L"), dtype=np.uint8)
+    src_ink = float(np.mean(src_arr < 235))
+    out_arr = np.asarray(render_page_rgb(out_bytes, 0, dpi=72).convert("L"), dtype=np.uint8)
+    out_ink = float(np.mean(out_arr < 235))
+    if src_ink > 0.001 and out_ink <= 0.0002:
+        return False, f"blank_output_detected ({label}): src_ink={src_ink:.5f} out_ink={out_ink:.5f}"
+
+    if expect_text:
+        src_txt = "".join("".join(t.split()) for t in extract_all_text(src_bytes))
+        out_txt = "".join("".join(t.split()) for t in extract_all_text(out_bytes))
+        if len(src_txt) >= 10 and len(out_txt) < max(1, int(0.5 * len(src_txt))):
+            return False, f"text_lost ({label}): src_chars={len(src_txt)} out_chars={len(out_txt)}"
+
+    return True, "ok"
 
 
 def _poppler_text(pdf_path: Path) -> str | None:
@@ -277,6 +312,18 @@ def main() -> int:
                     failures.append({"id": e["id"], "family": fam, "error": "Empty output"})
                     continue
 
+                # C12: Check rendered ink & extracted text on EVERY executed output (catches blanked pages!)
+                ok_out, why_out = verify_output_not_blank_and_matches(
+                    src.read_bytes(),
+                    dst.read_bytes(),
+                    expect_text=(fam not in ("scanned_only", "blank_and_near_blank")),
+                    label=e["id"],
+                )
+                if not ok_out:
+                    st["failed"] += 1
+                    failures.append({"id": e["id"], "family": fam, "error": why_out})
+                    continue
+
                 if fam == "tagged_reports":
                     a_res = audit_accessibility(src)
                     a11y_findings_summary.append({
@@ -341,11 +388,14 @@ def main() -> int:
     total_passed = sum(v["passed"] for v in family_stats.values())
     total_refused = sum(v["refusedExpected"] for v in family_stats.values())
     total_failed = sum(v["failed"] for v in family_stats.values())
+    hashed_only = max(0, len(entries) - total_attempted)
 
     report = {
         "manifestTotal": len(entries),
         "manifestShaVerified": sha_ok,
         "manifestShaMismatch": sha_bad,
+        "processedFixtures": total_attempted,
+        "hashedOnlyFixtures": hashed_only,
         "executedFixtures": total_attempted,
         "passedFixtures": total_passed,
         "expectedRefusals": total_refused,
@@ -395,7 +445,7 @@ def main() -> int:
         encoding="utf-8",
     )
 
-    print(f"VALIDATION DONE: manifest={sha_ok}/{len(entries)}, executed={total_attempted}, passed={total_passed} (expected_refusals={total_refused}), failed={total_failed}, elapsed={report['elapsedSeconds']}s")
+    print(f"VALIDATION DONE: manifest={sha_ok}/{len(entries)}, processed={total_attempted}, hashed_only={hashed_only}, passed={total_passed} (expected_refusals={total_refused}), failed={total_failed}, elapsed={report['elapsedSeconds']}s")
     return 0 if (sha_bad == 0 and total_failed == 0) else 1
 
 

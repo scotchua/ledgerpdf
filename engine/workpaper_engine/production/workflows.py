@@ -13,29 +13,66 @@ import tempfile
 import time
 from typing import Any
 
+import pikepdf
+
 from .accessibility import audit_accessibility, repair_accessibility
 from .assembly import assemble_documents, extract_attachments, inspect_attachments
-from .cleanup import apply_scan_cleanup, classify_pages_native_vs_scanned, detect_blank_pages
+from .cleanup import (
+    apply_scan_cleanup,
+    classify_pages_native_vs_scanned,
+    cleanup_and_ocr_with_provenance,
+    detect_blank_pages,
+)
 from .common import (
     ProductionRefusal,
     open_pdf_bytes,
     publish_new_bytes,
+    publish_output_pdf,
     read_snapshot,
+    refuse_if_signed,
     require_absolute_path,
     safe_output_dir,
     safe_output_file,
+    save_pdf_bytes,
 )
 from .marks_bates import apply_bates_batch, apply_production_marks
 from .optimizer import analyze_space_usage, optimize_pdf
 from .page_production import crop_pages_batch, deskew_scanned_pages, inspect_page_boxes, normalize_page_sizes
 from .standards import convert_pdfa, inspect_standards, run_preflight_profile
 
-# Milestone 120: 20 genuinely functional predefined workflows
+SUPPORTED_STEP_TYPES = frozenset({
+    "optimize",
+    "normalize",
+    "marks",
+    "bates",
+    "pdfa",
+    "cleanup",
+    "cleanup_ocr",
+    "deskew",
+    "preflight",
+    "accessibility_repair",
+    "a11y_review_queue",
+    "extract_attachments",
+    "split_blank_packets",
+    "assemble",
+    "space_audit",
+    "classify",
+    "detect_blanks",
+    "inventory",
+    "standards_report",
+    "qc_report",
+})
+
+# Milestone 120: 20 genuinely functional predefined workflows (B15: names match actual steps!)
 PREDEFINED_WORKFLOWS: dict[str, dict[str, Any]] = {
     "prepare-tax-returns-archival": {
         "name": "Prepare tax returns for archival",
-        "description": "Preflight, embed PDF/A-2b metadata/ICC OutputIntent, and optimize losslessly.",
-        "steps": [{"type": "optimize", "profile": "archive"}, {"type": "pdfa", "profile": "pdfa-2b"}],
+        "description": "Preflight against PDF/A-2b rules, optimize losslessly, and export PDF/A-2b.",
+        "steps": [
+            {"type": "preflight", "profile": "pdfa-2b"},
+            {"type": "optimize", "profile": "archive"},
+            {"type": "pdfa", "profile": "pdfa-2b"},
+        ],
     },
     "optimize-financial-statements-email": {
         "name": "Optimize financial statements for email",
@@ -44,8 +81,12 @@ PREDEFINED_WORKFLOWS: dict[str, dict[str, Any]] = {
     },
     "create-searchable-client-package": {
         "name": "Create searchable client-document packages",
-        "description": "Classify scanned vs native pages and normalize output for client review.",
-        "steps": [{"type": "classify"}, {"type": "normalize", "targetSize": "letter"}],
+        "description": "Classify pages, run local OCR on image-only scans, and normalize to Letter.",
+        "steps": [
+            {"type": "classify"},
+            {"type": "cleanup_ocr", "options": {"normalizeBackground": True}},
+            {"type": "normalize", "targetSize": "letter"},
+        ],
     },
     "normalize-letter-legal": {
         "name": "Normalize mixed Letter and Legal documents",
@@ -70,9 +111,12 @@ PREDEFINED_WORKFLOWS: dict[str, dict[str, Any]] = {
     },
     "clean-scanned-bank-statements": {
         "name": "Clean scanned bank statements",
-        "description": "Deskew and normalize scanned pages while leaving native-text pages untouched.",
+        "description": "Deskew and gently normalize background on scanned pages without speckle or destructive edits.",
         "condition": "if_scanned",
-        "steps": [{"type": "cleanup", "options": {"normalizeBackground": True, "reduceSpeckle": True}, "confirmDestructive": True}],
+        "steps": [
+            {"type": "deskew"},
+            {"type": "cleanup", "options": {"normalizeBackground": True, "reduceSpeckle": False, "removeBorder": False}, "confirmDestructive": False},
+        ],
     },
     "prepare-board-meeting-packets": {
         "name": "Prepare board meeting packets",
@@ -112,9 +156,8 @@ PREDEFINED_WORKFLOWS: dict[str, dict[str, Any]] = {
     },
     "prepare-accessibility-review-queues": {
         "name": "Prepare accessibility review queues",
-        "description": "Run accessibility audit and tag untagged documents with review report.",
-        "condition": "if_untagged",
-        "steps": [{"type": "accessibility_repair"}],
+        "description": "Audit documents and write a structured accessibility review queue JSON report.",
+        "steps": [{"type": "a11y_review_queue"}],
     },
     "identify-oversized-resources": {
         "name": "Identify oversized document resources",
@@ -123,8 +166,8 @@ PREDEFINED_WORKFLOWS: dict[str, dict[str, Any]] = {
     },
     "separate-blank-delimited-packets": {
         "name": "Separate blank-page-delimited packets",
-        "description": "Detect blank separator pages and emit packet split boundaries report.",
-        "steps": [{"type": "detect_blanks"}],
+        "description": "Detect blank separator pages, split into separate packet PDFs, and emit boundaries report.",
+        "steps": [{"type": "split_blank_packets"}],
     },
     "convert-mixed-sizes-uniform": {
         "name": "Convert mixed page sizes to uniform output",
@@ -451,8 +494,8 @@ def _preflight_workflow_refuse_outputs(
                 _check(f"{filename_prefix}assembled_marked{filename_suffix}.pdf")
         return
 
-    report_types = ("space_audit", "classify", "detect_blanks", "inventory", "standards_report", "qc_report")
-    pdf_types = ("optimize", "normalize", "marks", "bates", "pdfa", "cleanup", "accessibility_repair")
+    report_types = ("space_audit", "classify", "detect_blanks", "inventory", "standards_report", "qc_report", "preflight", "a11y_review_queue", "split_blank_packets")
+    pdf_types = ("optimize", "normalize", "marks", "bates", "pdfa", "cleanup", "cleanup_ocr", "deskew", "accessibility_repair")
     for f in files:
         for si, step in enumerate(steps):
             stype = step["type"]
@@ -518,6 +561,13 @@ def run_workflow(
     if wf is None:
         raise ProductionRefusal("UNKNOWN_WORKFLOW", f"Unknown workflow: {workflow_id_or_def!r}")
     workflow_key = workflow_id_or_def if isinstance(workflow_id_or_def, str) else str(wf.get("id") or wf.get("name") or "custom")
+    raw_steps = list(wf.get("steps") or [])
+    if not raw_steps:
+        raise ProductionRefusal("UNKNOWN_WORKFLOW_STEP", "Workflow must contain at least one step.")
+    for st_chk in raw_steps:
+        stype_chk = st_chk.get("type") if isinstance(st_chk, dict) else None
+        if not isinstance(stype_chk, str) or stype_chk not in SUPPORTED_STEP_TYPES:
+            raise ProductionRefusal("UNKNOWN_WORKFLOW_STEP", f"Unsupported workflow step type: {stype_chk!r}")
 
     # R6: resolve output_dir symlink in full and allow when target is inside approved roots
     out_dir = safe_output_dir(output_dir, create=not dry_run, allow_existing_symlink=True)
@@ -578,48 +628,89 @@ def run_workflow(
     cancelled = False
     bates_cursor = int(saved_ckpt_meta.get("batesCursor", 1)) if resume and isinstance(saved_ckpt_meta, dict) else 1
 
-    # Handle assemble workflows across all files as one unit
+    # Handle assemble workflows across all files as one unit (C9: honor cancel flag & clean intermediates)
     if has_assemble:
+        if cancel_flag_path and Path(cancel_flag_path).exists():
+            return {
+                "dryRun": False,
+                "workflow": wf.get("name", ""),
+                "status": "cancelled",
+                "runStatus": "failed",
+                "failedFiles": [],
+                "writtenFiles": [],
+                "succeededCount": 0,
+                "failedCount": 0,
+                "processedFiles": 0,
+                "paused": False,
+                "cancelled": True,
+                "checkpointPath": str(ckpt_file),
+                "provenance": {},
+                "preflight": preflight,
+                "logs": [],
+            }
         asm_step = next(s for s in steps if s.get("type") == "assemble")
         asm_dest = _resolve_dest(out_dir, f"{filename_prefix}assembled{filename_suffix}.pdf", collision_policy)
         asm_provenance: dict[str, Any] = {}
         final_output_files: list[dict[str, Any]] = []
-        if asm_dest is not None:
-            asm_items = [
-                {"kind": "document", "sourcePath": str(f), **({"expectedSha256": file_shas[f]} if f in file_shas else {})}
-                for f in files
-            ]
-            cur_path = asm_dest
-            cur_sha: str | None = None
-            res = assemble_documents(asm_items, cur_path, title=wf.get("name", "Package"), include_toc=bool(asm_step.get("includeToc", True)), include_index=bool(asm_step.get("includeIndex", False)))
-            cur_sha = res.get("outputSha256")
-            asm_provenance = res.get("provenance") or {}
-            step_logs = [{"step": "assemble", "result": res}]
-            final_output_files.append({"step": "assemble", "stepIndex": 0, "outputPath": str(cur_path)})
-            for si_s, s in enumerate(steps):
-                if s.get("type") == "optimize":
-                    opt_dest = _resolve_dest(out_dir, f"{filename_prefix}assembled_opt{filename_suffix}.pdf", collision_policy)
-                    if opt_dest:
-                        r2 = optimize_pdf(cur_path, opt_dest, profile=str(s.get("profile", "office")), expected_sha256=cur_sha)
-                        step_logs.append({"step": "optimize", "result": r2})
-                        cur_path = opt_dest
-                        cur_sha = r2.get("outputSha256")
-                        final_output_files.append({"step": "optimize", "stepIndex": si_s, "outputPath": str(cur_path)})
-                elif s.get("type") == "marks":
-                    mk_dest = _resolve_dest(out_dir, f"{filename_prefix}assembled_marked{filename_suffix}.pdf", collision_policy)
-                    if mk_dest:
-                        r2 = apply_production_marks(cur_path, mk_dest, header_footer=s.get("headerFooter"), section_title=section_title, expected_sha256=cur_sha)
-                        step_logs.append({"step": "marks", "result": r2})
-                        cur_path = mk_dest
-                        cur_sha = r2.get("outputSha256")
-                        final_output_files.append({"step": "marks", "stepIndex": si_s, "outputPath": str(cur_path)})
-            logs.append({"file": cur_path.name, "status": "completed", "steps": step_logs, "outputFiles": final_output_files})
-            processed = len(files)
-        run_status, failed_files, written_files, succeeded_cnt, failed_cnt = _compute_run_status(logs, paused=False, cancelled=False)
+        created_asm_pdfs: list[Path] = []
+        asm_cancelled = False
+        try:
+            if asm_dest is not None:
+                asm_items = [
+                    {"kind": "document", "sourcePath": str(f), **({"expectedSha256": file_shas[f]} if f in file_shas else {})}
+                    for f in files
+                ]
+                cur_path = asm_dest
+                cur_sha: str | None = None
+                res = assemble_documents(asm_items, cur_path, title=wf.get("name", "Package"), include_toc=bool(asm_step.get("includeToc", True)), include_index=bool(asm_step.get("includeIndex", False)))
+                created_asm_pdfs.append(cur_path)
+                cur_sha = res.get("outputSha256")
+                asm_provenance = res.get("provenance") or {}
+                step_logs = [{"step": "assemble", "result": res}]
+                final_output_files = [{"step": "assemble", "stepIndex": 0, "outputPath": str(cur_path)}]
+                for si_s, s in enumerate(steps):
+                    if cancel_flag_path and Path(cancel_flag_path).exists():
+                        asm_cancelled = True
+                        for old_p in created_asm_pdfs:
+                            old_p.unlink(missing_ok=True)
+                        final_output_files = []
+                        break
+                    if s.get("type") == "optimize":
+                        opt_dest = _resolve_dest(out_dir, f"{filename_prefix}assembled_opt{filename_suffix}.pdf", collision_policy)
+                        if opt_dest:
+                            r2 = optimize_pdf(cur_path, opt_dest, profile=str(s.get("profile", "office")), expected_sha256=cur_sha)
+                            created_asm_pdfs.append(opt_dest)
+                            prev_p = cur_path
+                            cur_path = opt_dest
+                            cur_sha = r2.get("outputSha256")
+                            step_logs.append({"step": "optimize", "result": r2})
+                            if prev_p != cur_path:
+                                prev_p.unlink(missing_ok=True)
+                            final_output_files = [{"step": "optimize", "stepIndex": si_s, "outputPath": str(cur_path)}]
+                    elif s.get("type") == "marks":
+                        mk_dest = _resolve_dest(out_dir, f"{filename_prefix}assembled_marked{filename_suffix}.pdf", collision_policy)
+                        if mk_dest:
+                            r2 = apply_production_marks(cur_path, mk_dest, header_footer=s.get("headerFooter"), section_title=section_title, expected_sha256=cur_sha)
+                            created_asm_pdfs.append(mk_dest)
+                            prev_p = cur_path
+                            cur_path = mk_dest
+                            cur_sha = r2.get("outputSha256")
+                            step_logs.append({"step": "marks", "result": r2})
+                            if prev_p != cur_path:
+                                prev_p.unlink(missing_ok=True)
+                            final_output_files = [{"step": "marks", "stepIndex": si_s, "outputPath": str(cur_path)}]
+                if not asm_cancelled:
+                    logs.append({"file": cur_path.name, "status": "completed", "steps": step_logs, "outputFiles": final_output_files})
+                    processed = len(files)
+        except Exception as exc:
+            for old_p in created_asm_pdfs:
+                old_p.unlink(missing_ok=True)
+            logs.append({"file": "assembled", "status": "error", "error": str(exc), "outputFiles": []})
+        run_status, failed_files, written_files, succeeded_cnt, failed_cnt = _compute_run_status(logs, paused=False, cancelled=asm_cancelled)
         return {
             "dryRun": False,
             "workflow": wf.get("name", ""),
-            "status": "completed" if run_status == "done" else run_status,
+            "status": "cancelled" if asm_cancelled else ("completed" if run_status == "done" else run_status),
             "runStatus": run_status,
             "failedFiles": failed_files,
             "writtenFiles": written_files,
@@ -627,7 +718,7 @@ def run_workflow(
             "failedCount": failed_cnt,
             "processedFiles": processed,
             "paused": False,
-            "cancelled": False,
+            "cancelled": asm_cancelled,
             "checkpointPath": str(ckpt_file),
             "provenance": asm_provenance,
             "preflight": preflight,
@@ -661,10 +752,25 @@ def run_workflow(
 
         t0 = time.perf_counter()
         output_files: list[dict[str, Any]] = []
+        created_file_paths: list[Path] = []
+        last_pdf_dest: Path | None = None
         try:
             cur_file = f
             cur_sha = f_sha
             step_results: list[dict[str, Any]] = []
+
+            def _record_pdf_step(dest_p: Path, st_name: str, st_idx: int, new_sha: str | None) -> None:
+                nonlocal cur_file, cur_sha, last_pdf_dest
+                created_file_paths.append(dest_p)
+                if last_pdf_dest is not None and last_pdf_dest != dest_p:
+                    # C9: Clean up intermediate _s0.pdf once next PDF step succeeds!
+                    last_pdf_dest.unlink(missing_ok=True)
+                    output_files[:] = [o for o in output_files if o.get("outputPath") != str(last_pdf_dest)]
+                last_pdf_dest = dest_p
+                cur_file = dest_p
+                cur_sha = new_sha
+                output_files.append({"step": st_name, "stepIndex": st_idx, "outputPath": str(dest_p)})
+
             for si, step in enumerate(steps):
                 stype = step["type"]
                 if stype == "optimize":
@@ -672,27 +778,28 @@ def run_workflow(
                     if dest is None:
                         continue
                     r = optimize_pdf(cur_file, dest, profile=str(step.get("profile", "email")), options=step.get("options"), expected_sha256=cur_sha)
-                    cur_file = dest
-                    cur_sha = r.get("outputSha256")
-                    output_files.append({"step": stype, "stepIndex": si, "outputPath": str(dest)})
+                    _record_pdf_step(dest, stype, si, r.get("outputSha256"))
                     step_results.append({"step": stype, "afterBytes": r["afterBytes"], "savingsPercent": r["savingsPercent"]})
                 elif stype == "normalize":
                     dest = _resolve_dest(out_dir, f"{filename_prefix}{f.stem}{filename_suffix}_s{si}.pdf", collision_policy)
                     if dest is None:
                         continue
                     r = normalize_page_sizes(cur_file, dest, target_size=step.get("targetSize", "letter"), auto_orientation=bool(step.get("autoOrientation", True)), printer_safe_margin_pt=float(step.get("printerSafeMarginPt", 0.0)), expected_sha256=cur_sha)
-                    cur_file = dest
-                    cur_sha = r.get("outputSha256")
-                    output_files.append({"step": stype, "stepIndex": si, "outputPath": str(dest)})
+                    _record_pdf_step(dest, stype, si, r.get("outputSha256"))
                     step_results.append({"step": stype, "pagesNormalized": r["pagesNormalized"]})
+                elif stype == "deskew":
+                    dest = _resolve_dest(out_dir, f"{filename_prefix}{f.stem}{filename_suffix}_s{si}.pdf", collision_policy)
+                    if dest is None:
+                        continue
+                    r = deskew_scanned_pages(cur_file, dest, expected_sha256=cur_sha)
+                    _record_pdf_step(dest, stype, si, r.get("outputSha256"))
+                    step_results.append({"step": stype, "pagesDeskewed": len(r.get("pages") or [])})
                 elif stype == "marks":
                     dest = _resolve_dest(out_dir, f"{filename_prefix}{f.stem}{filename_suffix}_s{si}.pdf", collision_policy)
                     if dest is None:
                         continue
                     r = apply_production_marks(cur_file, dest, header_footer=step.get("headerFooter"), watermark=step.get("watermark"), section_title=section_title, expected_sha256=cur_sha)
-                    cur_file = dest
-                    cur_sha = r.get("outputSha256")
-                    output_files.append({"step": stype, "stepIndex": si, "outputPath": str(dest)})
+                    _record_pdf_step(dest, stype, si, r.get("outputSha256"))
                     step_results.append({"step": stype, "pagesMarked": r["pagesMarked"], "collisionCount": r["collisionCount"]})
                 elif stype == "bates":
                     dest = _resolve_dest(out_dir, f"{filename_prefix}{f.stem}{filename_suffix}_s{si}.pdf", collision_policy)
@@ -700,37 +807,113 @@ def run_workflow(
                         continue
                     r = apply_production_marks(cur_file, dest, bates={"prefix": step.get("prefix", "PROD-"), "start": bates_cursor, "digits": int(step.get("digits", 6)), "position": step.get("position", "bottom_right")}, expected_sha256=cur_sha)
                     bates_cursor = int(r["batesNextStart"])
-                    cur_file = dest
-                    cur_sha = r.get("outputSha256")
-                    output_files.append({"step": stype, "stepIndex": si, "outputPath": str(dest)})
+                    _record_pdf_step(dest, stype, si, r.get("outputSha256"))
                     step_results.append({"step": stype, "batesStart": r["batesStart"], "batesEnd": r["batesEnd"]})
+                elif stype == "preflight":
+                    pf_profile = str(step.get("profile", "pdfa-2b"))
+                    pf_res = run_preflight_profile(cur_file, profile=pf_profile)
+                    rep_dest = _resolve_dest(out_dir, f"{filename_prefix}{f.stem}_preflight.json", collision_policy)
+                    if rep_dest is not None:
+                        published_rep = publish_new_bytes(rep_dest, json.dumps(pf_res, indent=2).encode("utf-8") + b"\n")
+                        created_file_paths.append(Path(published_rep))
+                        output_files.append({"step": stype, "stepIndex": si, "outputPath": str(published_rep)})
+                    step_results.append({"step": stype, "passed": bool(pf_res.get("passedStructuralRules", False)), "errorCount": int(pf_res.get("errorCount", 0))})
+                    if not pf_res.get("passedStructuralRules", False):
+                        raise ProductionRefusal("PREFLIGHT_FAILED", f"Preflight profile '{pf_profile}' failed with {pf_res.get('errorCount', 0)} error(s).")
                 elif stype == "pdfa":
                     dest = _resolve_dest(out_dir, f"{filename_prefix}{f.stem}{filename_suffix}_s{si}.pdf", collision_policy)
                     if dest is None:
                         continue
                     r = convert_pdfa(cur_file, dest, profile=str(step.get("profile", "pdfa-2b")), expected_sha256=cur_sha)
-                    cur_file = dest
-                    cur_sha = r.get("outputSha256")
-                    output_files.append({"step": stype, "stepIndex": si, "outputPath": str(dest)})
+                    _record_pdf_step(dest, stype, si, r.get("outputSha256"))
                     step_results.append({"step": stype, "structuralChecksPassed": r["structuralChecksPassed"], "validator": r["independentValidator"]["status"]})
                 elif stype == "cleanup":
                     dest = _resolve_dest(out_dir, f"{filename_prefix}{f.stem}{filename_suffix}_s{si}.pdf", collision_policy)
                     if dest is None:
                         continue
                     r = apply_scan_cleanup(cur_file, dest, options=step.get("options"), confirm_destructive=bool(step.get("confirmDestructive", False)), expected_sha256=cur_sha)
-                    cur_file = dest
-                    cur_sha = r.get("outputSha256")
-                    output_files.append({"step": stype, "stepIndex": si, "outputPath": str(dest)})
+                    _record_pdf_step(dest, stype, si, r.get("outputSha256"))
                     step_results.append({"step": stype, "pages": len(r["pages"])})
+                elif stype == "cleanup_ocr":
+                    cls_chk = classify_pages_native_vs_scanned(cur_file)
+                    has_scan_only = any(p["classification"] == "scanned_image" and int(p.get("nativeTextChars", 0) or 0) == 0 for p in cls_chk["pages"])
+                    if has_scan_only:
+                        dest = _resolve_dest(out_dir, f"{filename_prefix}{f.stem}{filename_suffix}_s{si}.pdf", collision_policy)
+                        if dest is None:
+                            continue
+                        r = cleanup_and_ocr_with_provenance(
+                            cur_file,
+                            dest,
+                            options=step.get("options"),
+                            confirm_destructive=bool(step.get("confirmDestructive", False)),
+                            run_ocr=True,
+                            backend=str(step.get("backend", "auto")),
+                            expected_sha256=cur_sha,
+                        )
+                        _record_pdf_step(dest, stype, si, r.get("outputSha256"))
+                        step_results.append({"step": stype, "ocrApplied": bool((r.get("provenance") or {}).get("ocrApplied"))})
+                    else:
+                        step_results.append({"step": stype, "ocrApplied": False, "skipped": "no_image_only_pages"})
                 elif stype == "accessibility_repair":
                     dest = _resolve_dest(out_dir, f"{filename_prefix}{f.stem}{filename_suffix}_s{si}.pdf", collision_policy)
                     if dest is None:
                         continue
                     r = repair_accessibility(cur_file, dest, expected_sha256=cur_sha)
-                    cur_file = dest
-                    cur_sha = r.get("outputSha256")
-                    output_files.append({"step": stype, "stepIndex": si, "outputPath": str(dest)})
+                    _record_pdf_step(dest, stype, si, r.get("outputSha256"))
                     step_results.append({"step": stype, "beforeErrors": r["beforeErrors"], "afterErrors": r["afterErrors"]})
+                elif stype == "a11y_review_queue":
+                    audit = audit_accessibility(cur_file)
+                    queue_payload = {
+                        "file": f.name,
+                        "sha256": cur_sha,
+                        "isTagged": audit["isTagged"],
+                        "errorCount": audit["errorCount"],
+                        "warningCount": audit["warningCount"],
+                        "issues": audit["findings"],
+                    }
+                    rep_dest = _resolve_dest(out_dir, f"{filename_prefix}{f.stem}_a11y_review_queue.json", collision_policy)
+                    if rep_dest is not None:
+                        published_rep = publish_new_bytes(rep_dest, json.dumps(queue_payload, indent=2).encode("utf-8") + b"\n")
+                        created_file_paths.append(Path(published_rep))
+                        output_files.append({"step": stype, "stepIndex": si, "outputPath": str(published_rep)})
+                    step_results.append({"step": stype, "issueCount": len(audit["findings"]), "reportPath": str(rep_dest) if rep_dest else None})
+                elif stype == "split_blank_packets":
+                    blanks_res = detect_blank_pages(cur_file)
+                    blank_set = set(int(p) for p in blanks_res.get("blankPages", []))
+                    packets: list[list[int]] = []
+                    cur_pkt: list[int] = []
+                    total_pgs = len(blanks_res.get("pages") or [])
+                    for pg_num in range(1, total_pgs + 1):
+                        if pg_num in blank_set:
+                            if cur_pkt:
+                                packets.append(cur_pkt)
+                                cur_pkt = []
+                        else:
+                            cur_pkt.append(pg_num - 1)
+                    if cur_pkt:
+                        packets.append(cur_pkt)
+                    pkt_paths: list[str] = []
+                    cur_bytes, _ = read_snapshot(cur_file, expected_sha256=cur_sha, operation="Split blank-delimited packets")
+                    with open_pdf_bytes(cur_bytes) as src_p:
+                        refuse_if_signed(src_p, "split blank-delimited packets")
+                        for pk_i, pk_indices in enumerate(packets, start=1):
+                            pkt_dest = _resolve_dest(out_dir, f"{filename_prefix}{f.stem}{filename_suffix}_packet_{pk_i:02d}.pdf", collision_policy)
+                            if pkt_dest is None:
+                                continue
+                            p_pdf = pikepdf.new()
+                            for pi in pk_indices:
+                                p_pdf.pages.append(src_p.pages[pi])
+                            pub_pkt = publish_output_pdf(pkt_dest, save_pdf_bytes(p_pdf), expected_source_path=cur_file, expected_source_sha256=cur_sha)
+                            created_file_paths.append(Path(pub_pkt["outputPath"]))
+                            output_files.append({"step": stype, "stepIndex": si, "outputPath": pub_pkt["outputPath"]})
+                            pkt_paths.append(pub_pkt["outputPath"])
+                    rep_dest = _resolve_dest(out_dir, f"{filename_prefix}{f.stem}_split_blank_packets.json", collision_policy)
+                    if rep_dest is not None:
+                        rep_payload = {"file": f.name, "sha256": cur_sha, "blanks": blanks_res, "packetCount": len(packets), "packetFiles": pkt_paths}
+                        published_rep = publish_new_bytes(rep_dest, json.dumps(rep_payload, indent=2).encode("utf-8") + b"\n")
+                        created_file_paths.append(Path(published_rep))
+                        output_files.append({"step": stype, "stepIndex": si, "outputPath": str(published_rep)})
+                    step_results.append({"step": stype, "packetCount": len(packets), "packetFiles": pkt_paths})
                 elif stype == "extract_attachments":
                     # S2: explicitly refuse symlinked or escaping `<stem>_attachments` folder!
                     ext_dir = safe_output_dir(out_dir / f"{f.stem}_attachments", create=True, allow_existing_symlink=False)
@@ -753,8 +936,11 @@ def run_workflow(
                     if rep_dest is None:
                         continue
                     published_rep = publish_new_bytes(rep_dest, json.dumps(rep, indent=2).encode("utf-8") + b"\n")
+                    created_file_paths.append(Path(published_rep))
                     output_files.append({"step": stype, "stepIndex": si, "outputPath": str(published_rep)})
                     step_results.append({"step": stype, "reportPath": published_rep})
+                else:
+                    raise ProductionRefusal("UNKNOWN_WORKFLOW_STEP", f"Unsupported workflow step type: {stype!r}")
 
             entry = {
                 "file": f.name,
@@ -770,7 +956,10 @@ def run_workflow(
             completed_shas[ckpt_key] = {"file": f.name, "sha256": f_sha, "steps": step_results}
             processed += 1
         except Exception as exc:
-            logs.append({"file": f.name, "sourceIndex": idx, "sourcePath": str(f), "sourceSha256": f_sha, "status": "error", "error": str(exc), "outputFiles": output_files})
+            # B20: Roll back intermediate PDF/report files produced during this failed file's steps!
+            for cp in created_file_paths:
+                cp.unlink(missing_ok=True)
+            logs.append({"file": f.name, "sourceIndex": idx, "sourcePath": str(f), "sourceSha256": f_sha, "status": "error", "error": str(exc), "outputFiles": []})
 
         ckpt_stat_key = _write_checkpoint_atomic(
             ckpt_file,

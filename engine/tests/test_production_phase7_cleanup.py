@@ -92,6 +92,12 @@ def test_cleanup_preview_protects_marks_detects_hole_punch_and_requires_confirma
     assert res["pages"][1]["action"] == "excluded_blank_recoverable"
     assert res["pages"][2]["action"] == "restored_scan"
     assert "$8,175.00" in extract_all_text(out.read_bytes())[0]
+    # B16: Rendered pages must contain real ink (blanking cleanup output fails!)
+    from workpaper_engine.production.common import render_page_rgb
+    arr0 = np.asarray(render_page_rgb(out.read_bytes(), 0, dpi=72).convert("L"), dtype=np.uint8)
+    arr1 = np.asarray(render_page_rgb(out.read_bytes(), 1, dpi=72).convert("L"), dtype=np.uint8)
+    assert float(np.mean(arr0 < 235)) > 0.001, "Native page rendered blank after cleanup"
+    assert float(np.mean(arr1 < 235)) > 0.001, "Restored scan page rendered blank after cleanup"
 
 
 def test_perspective_correction_runs_cleanly(tmp_path: Path):

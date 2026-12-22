@@ -21,6 +21,8 @@ Durable delivery folder: `<external-delivery-dir> (stored outside Git)`
 
 ## Phase Ownership & Status Plan
 
+For the complete **one-line-per-milestone (1–150)** matrix listing what each milestone does, where to find it (`desktop screen + agent tool`, `agent tool`, or `engine only`), its proving test, and honest verification status, see [`MILESTONE-MATRIX-150.md`](./MILESTONE-MATRIX-150.md).
+
 | Phase | Milestones | Module(s) |
 | --- | --- | --- |
 | Phase 1: Optimization | 1–15 | `production/common.py`, `production/optimizer.py` |

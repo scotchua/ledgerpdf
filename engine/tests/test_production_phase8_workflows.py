@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 
+from unittest.mock import patch
+
+import numpy as np
+import pikepdf
 from PIL import Image, ImageDraw
 import pytest
 from reportlab.lib.pagesizes import legal, letter
@@ -13,7 +18,7 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import canvas
 
-from workpaper_engine.production.common import build_accounting_regression_binder
+from workpaper_engine.production.common import build_accounting_regression_binder, extract_all_text, render_page_rgb
 from workpaper_engine.production.workflows import (
     PREDEFINED_WORKFLOWS,
     export_workflow_template,
@@ -67,13 +72,49 @@ def test_twenty_predefined_workflows_exist():
 def test_every_predefined_workflow_executes_successfully(tmp_path: Path, workflow_id: str):
     src = _embedded_font_mixed_doc(tmp_path / "input.pdf")
     out_dir = tmp_path / f"out_{workflow_id}"
-    res = run_workflow(workflow_id, [src], out_dir, section_title="FY2025 Review")
+    if workflow_id == "create-searchable-client-package":
+        with patch("workpaper_engine.production.workflows.cleanup_and_ocr_with_provenance") as mock_ocr:
+            def _fake_ocr(src_p, dst_p, **kw):
+                raw = Path(src_p).read_bytes()
+                dst_p.write_bytes(raw)
+                return {"outputPath": str(dst_p), "outputSha256": sha256(raw).hexdigest(), "pages": [], "provenance": {"ocrApplied": True}}
+            mock_ocr.side_effect = _fake_ocr
+            res = run_workflow(workflow_id, [src], out_dir, section_title="FY2025 Review")
+            assert mock_ocr.called, "Searchable package workflow must invoke OCR for image-only scan page"
+    else:
+        res = run_workflow(workflow_id, [src], out_dir, section_title="FY2025 Review")
     assert res["status"] == "completed"
     assert res["cancelled"] is False
     assert res["paused"] is False
     assert res["logs"], f"No log emitted for {workflow_id}"
     for lg in res["logs"]:
         assert lg["status"] in ("completed", "skipped_condition"), f"Workflow {workflow_id} failed: {lg}"
+    # B16: Verify actual produced outputs are real & non-blank (turning steps into no-ops fails!)
+    pdfs = sorted(out_dir.glob("*.pdf"))
+    jsons = sorted(out_dir.glob("*.json"))
+    if workflow_id not in ("extract-attachments-organized",):
+        assert pdfs or jsons, f"Workflow {workflow_id} produced no output files"
+    for p in pdfs:
+        raw = p.read_bytes()
+        with pikepdf.open(str(p)) as chk:
+            assert len(chk.pages) >= 1
+        arr = np.asarray(render_page_rgb(raw, 0, dpi=72).convert("L"), dtype=np.uint8)
+        assert float(np.mean(arr < 240)) > 0.0005, f"Workflow {workflow_id} output {p.name} rendered blank"
+    if workflow_id == "apply-bates-production":
+        assert "PROD-" in "\n".join(extract_all_text(pdfs[0].read_bytes()))
+    elif workflow_id == "optimize-financial-statements-email":
+        assert "$8,175.00" in "\n".join(extract_all_text(pdfs[0].read_bytes()))
+    elif workflow_id == "separate-blank-delimited-packets":
+        assert len(list(out_dir.glob("*_packet_*.pdf"))) >= 2
+    elif workflow_id == "prepare-accessibility-review-queues":
+        assert len(list(out_dir.glob("*_a11y_review_queue.json"))) == 1
+    elif workflow_id == "convert-mixed-sizes-uniform":
+        with pikepdf.open(str(pdfs[0])) as chk:
+            mb = chk.pages[0].obj["/MediaBox"]
+            assert abs(float(mb[2]) - 595.28) < 5.0 or abs(float(mb[3]) - 595.28) < 5.0
+    elif workflow_id == "produce-archival-copies-with-reports":
+        with pikepdf.open(str(pdfs[0])) as chk:
+            assert "/OutputIntents" in chk.Root
 
 
 def test_dry_run_pause_resume_cancel_and_template_roundtrip(tmp_path: Path):

@@ -41,8 +41,17 @@ export function runJsonCommand<T extends { ok: boolean; error?: string }>(option
     ? options.command.cmd : undefined
   const inspection = name === 'inspect_pdf_accessibility'
   const properties = name === 'document_properties_info' || name === 'document_properties_preview' || name === 'document_properties_apply'
+  const productionBatch =
+    name === 'production_workflow_run' ||
+    name === 'production_bates_batch' ||
+    name === 'production_assemble' ||
+    name === 'production_cleanup_ocr' ||
+    name === 'production_pdfa_convert' ||
+    name === 'production_optimize'
+  const envProdTimeout = Number(process.env.WPT_PRODUCTION_TIMEOUT_MS || '')
+  const prodTimeoutMs = Number.isFinite(envProdTimeout) && envProdTimeout > 0 ? envProdTimeout : 30 * 60_000
   const privateDiagnostics = inspection || properties
-  const timeoutMs = options.timeoutMs ?? (inspection ? 30_000 : properties ? 60_000 : 5 * 60_000)
+  const timeoutMs = options.timeoutMs ?? (inspection ? 30_000 : properties ? 60_000 : productionBatch ? prodTimeoutMs : 5 * 60_000)
   const maxOutputBytes = options.maxOutputBytes ?? (privateDiagnostics ? 64 * 1024 : 16 * 1024 * 1024)
 
   return new Promise((resolve) => {
@@ -78,7 +87,12 @@ export function runJsonCommand<T extends { ok: boolean; error?: string }>(option
 
     const timer = setTimeout(() => {
       child.kill(inspection ? 'SIGKILL' : undefined)
-      fail(`engine timed out after ${Math.round(timeoutMs / 1000)} seconds`)
+      const baseMsg = `engine timed out after ${Math.round(timeoutMs / 1000)} seconds`
+      fail(
+        name === 'production_workflow_run'
+          ? `${baseMsg}. Progress up to the last completed file was saved to the checkpoint; choose Resume to continue.`
+          : baseMsg
+      )
     }, timeoutMs)
 
     child.stdout.on('data', (data: Buffer) => capture('out', data))

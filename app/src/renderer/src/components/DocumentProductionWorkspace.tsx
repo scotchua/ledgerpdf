@@ -94,6 +94,68 @@ function fmtBytes(n: unknown): string {
   return `${(num / (1024 * 1024)).toFixed(2)} MB`
 }
 
+function ResultSummaryCard({ title, data }: { title: string; data: Record<string, unknown> }): React.ReactElement {
+  const rows: Array<[string, string]> = []
+  if (typeof data.pageCount === 'number') rows.push(['Pages', String(data.pageCount)])
+  if (typeof data.isTagged === 'boolean') rows.push(['Tagged', data.isTagged ? 'Yes' : 'No'])
+  if (typeof data.errorCount === 'number') rows.push(['Errors', String(data.errorCount)])
+  if (typeof data.warningCount === 'number') rows.push(['Warnings', String(data.warningCount)])
+  if (typeof data.imagesWithoutAlt === 'number') rows.push(['Images Missing Alt Text', String(data.imagesWithoutAlt)])
+  if (typeof data.linksWithoutDescription === 'number') rows.push(['Links Missing Description', String(data.linksWithoutDescription)])
+  if (typeof data.widgetsWithoutTooltip === 'number') rows.push(['Fields Missing Tooltip', String(data.widgetsWithoutTooltip)])
+  if (typeof data.pdfVersion === 'string') rows.push(['PDF Version', data.pdfVersion])
+  if (typeof data.passedStructuralRules === 'boolean') rows.push(['Preflight Passed', data.passedStructuralRules ? 'Yes' : 'No'])
+  else if (typeof data.passed === 'boolean') rows.push(['Preflight Passed', data.passed ? 'Yes' : 'No'])
+  if (typeof data.count === 'number') rows.push(['Count', String(data.count)])
+  if (Array.isArray(data.blankPages)) rows.push(['Blank Pages', data.blankPages.length ? data.blankPages.join(', ') : 'None'])
+  if (Array.isArray(data.nearBlankPages) && data.nearBlankPages.length) rows.push(['Near-Blank (Review)', data.nearBlankPages.join(', ')])
+  if (Array.isArray(data.pages) && title.toLowerCase().includes('classification')) {
+    const counts: Record<string, number> = {}
+    for (const pg of data.pages as Array<{ classification?: string }>) {
+      const k = pg.classification || 'unknown'
+      counts[k] = (counts[k] ?? 0) + 1
+    }
+    rows.push(['Page Types', Object.entries(counts).map(([k, v]) => `${k}: ${v}`).join(', ')])
+  }
+  if (typeof data.pdfUaCompliant === 'boolean') {
+    rows.push(['PDF/UA Compliant', data.pdfUaCompliant ? 'Yes (verified by veraPDF)' : 'No (requires independent veraPDF pass)'])
+  }
+  const findings = Array.isArray(data.findings) ? (data.findings as Array<{ severity?: string; code?: string; message?: string; page?: number | null }>) : []
+  const attachmentsList = Array.isArray(data.attachments) ? (data.attachments as Array<{ name?: string }>) : []
+  return (
+    <div style={{ marginTop: 10 }}>
+      <div className="prod-ws-sub" style={{ fontWeight: 700, marginBottom: 4 }}>{title}</div>
+      {rows.length > 0 && (
+        <table className="prod-table" aria-label={title}>
+          <tbody>
+            {rows.map(([k, v]) => <tr key={k}><th>{k}</th><td>{v}</td></tr>)}
+          </tbody>
+        </table>
+      )}
+      {attachmentsList.length > 0 && (
+        <ul className="prod-ws-sub" style={{ margin: '6px 0' }}>
+          {attachmentsList.map((a, i) => <li key={i}>{a.name || `Attachment ${i + 1}`}</li>)}
+        </ul>
+      )}
+      {findings.length > 0 && (
+        <ul className="prod-ws-sub" style={{ margin: '6px 0' }}>
+          {findings.slice(0, 12).map((f, i) => (
+            <li key={i}>
+              <strong>{(f.severity || 'info').toUpperCase()}</strong>
+              {f.page ? ` (p.${f.page})` : ''}: {f.message || f.code}
+            </li>
+          ))}
+          {findings.length > 12 && <li>…and {findings.length - 12} more finding(s) in technical JSON below.</li>}
+        </ul>
+      )}
+      <details style={{ marginTop: 6 }}>
+        <summary className="prod-ws-sub" style={{ cursor: 'pointer' }}>Technical JSON details</summary>
+        <pre className="prod-pre">{JSON.stringify(data, null, 2)}</pre>
+      </details>
+    </div>
+  )
+}
+
 export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorkspaceProps): React.ReactElement {
   const closeBtnRef = useRef<HTMLButtonElement | null>(null)
   const [tab, setTab] = useState<ProductionTab>('optimize')
@@ -166,6 +228,7 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
   const [workflows, setWorkflows] = useState<Array<{ id: string; name: string; description: string; steps?: unknown[] }>>([])
   const [selectedWorkflowId, setSelectedWorkflowId] = useState('optimize-financial-statements-email')
   const [wfDryRun, setWfDryRun] = useState(true)
+  const [timedOutWorkflowArgs, setTimedOutWorkflowArgs] = useState<Record<string, unknown> | null>(null)
   const [handoffs, setHandoffs] = useState<ProductionHandoffView[]>([])
   const [queueError, setQueueError] = useState<string | null>(null)
   const [handoffConfirmations, setHandoffConfirmations] = useState<Record<string, boolean>>({})
@@ -320,14 +383,35 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
         taskId
       )
       if (!res.ok) {
-        setStatusMsg({ kind: 'error', text: res.error || `${op} refused.` })
+        const errMsg = res.error || `${op} refused.`
+        if (op === 'production_workflow_run' && /timed out/i.test(errMsg)) {
+          setTimedOutWorkflowArgs(payload)
+          setStatusMsg({ kind: 'warn', text: `${errMsg} You can resume from the saved checkpoint.` })
+        } else {
+          setStatusMsg({ kind: 'error', text: errMsg })
+        }
         return
       }
+      if (op === 'production_workflow_run') setTimedOutWorkflowArgs(null)
       setLastResult(res.result ?? null)
       const outObj = res.result as Record<string, unknown> | undefined
+      // C7: Never show green success for dry runs, failed/partial workflows, or failed PDF/A structural checks!
+      if (outObj && outObj.dryRun === true) {
+        const planned = Array.isArray(outObj.plan) ? outObj.plan.length : 0
+        setStatusMsg({ kind: 'info', text: `Dry-run plan ready for ${planned} file(s); no files were written.` })
+        return
+      }
+      if (outObj && outObj.structuralChecksPassed === false) {
+        setStatusMsg({ kind: 'warn', text: `Saved PDF/A output, but structural checks failed — document is NOT PDF/A conformant.` })
+        return
+      }
       if (outObj && typeof outObj.runStatus === 'string') {
         const failedList = Array.isArray(outObj.failedFiles) ? outObj.failedFiles.join(', ') : ''
         const writtenCount = Array.isArray(outObj.writtenFiles) ? outObj.writtenFiles.length : 0
+        if (outObj.cancelled === true) {
+          setStatusMsg({ kind: 'warn', text: `Cancelled ${op}. Written: ${writtenCount}.` })
+          return
+        }
         if (outObj.runStatus === 'failed') {
           setStatusMsg({ kind: 'error', text: `failed: ${op} failed for all files${failedList ? ` (${failedList})` : ''}. Written: ${writtenCount}.` })
           return
@@ -744,7 +828,7 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
                 <button type="button" className="prod-btn" disabled={busy} onClick={() => void runWrite('production_impose_booklet', { binding_edge: bookletEdge })}>Booklet</button>
                 <button type="button" className="prod-btn" disabled={busy} onClick={() => void runWrite('production_tile_poster', buildPosterTileArgs(posterCols, posterRows))}>Poster Tile</button>
               </div>
-              {pageBoxes && <pre className="prod-pre">{JSON.stringify(pageBoxes, null, 2)}</pre>}
+              {pageBoxes && <ResultSummaryCard title="Page Boxes Summary" data={pageBoxes} />}
             </section>
           )}
 
@@ -815,8 +899,8 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
                 <button type="button" className="prod-btn" disabled={busy} onClick={() => void runInspect('production_a11y_tree', {}, setA11yTree)}>Inspect Structure Tree</button>
                 <button type="button" className="prod-btn prod-btn-primary" disabled={busy} onClick={() => void runWrite('production_a11y_repair', { title: a11yTitle || undefined, language: a11yLang })}>Repair & Tag Copy</button>
               </div>
-              {a11yAudit && <pre className="prod-pre">{JSON.stringify(a11yAudit, null, 2)}</pre>}
-              {a11yTree && <pre className="prod-pre">{JSON.stringify(a11yTree, null, 2)}</pre>}
+              {a11yAudit && <ResultSummaryCard title="Accessibility Audit Summary" data={a11yAudit} />}
+              {a11yTree && <ResultSummaryCard title="Structure Tree Summary" data={a11yTree} />}
             </section>
           )}
 
@@ -855,8 +939,8 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
                 <button type="button" className="prod-btn" disabled={busy} onClick={() => void runInspect('production_preflight_profile', { profile: preflightProfile }, setPreflightRes)}>Run Preflight</button>
                 <button type="button" className="prod-btn prod-btn-primary" disabled={busy} onClick={() => void runWrite('production_pdfa_convert', { profile: `pdfa-${pdfaLevel}` })}>Convert to PDF/A-{pdfaLevel}</button>
               </div>
-              {stdInfo && <pre className="prod-pre">{JSON.stringify(stdInfo, null, 2)}</pre>}
-              {preflightRes && <pre className="prod-pre">{JSON.stringify(preflightRes, null, 2)}</pre>}
+              {stdInfo && <ResultSummaryCard title="Standards Inspection Summary" data={stdInfo} />}
+              {preflightRes && <ResultSummaryCard title="Preflight Summary" data={preflightRes} />}
             </section>
           )}
 
@@ -873,7 +957,7 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
                 <button type="button" className="prod-btn prod-btn-primary" disabled={busy || batchFiles.length === 0} onClick={() => void runWrite('production_assemble', buildAssembleArgs(batchFiles, includeToc, includeIndex))}>Assemble Selected PDFs</button>
                 <button type="button" className="prod-btn" disabled={busy || batchFiles.length === 0} onClick={() => void runWrite('production_portfolio_create', buildPortfolioArgs(batchFiles))}>Create Portfolio</button>
               </div>
-              {attachments && <pre className="prod-pre">{JSON.stringify(attachments, null, 2)}</pre>}
+              {attachments && <ResultSummaryCard title="Embedded Attachments Summary" data={attachments} />}
             </section>
           )}
 
@@ -928,8 +1012,8 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
                   </div>
                 </div>
               )}
-              {cleanupClassify && <pre className="prod-pre">{JSON.stringify(cleanupClassify, null, 2)}</pre>}
-              {cleanupBlanks && <pre className="prod-pre">{JSON.stringify(cleanupBlanks, null, 2)}</pre>}
+              {cleanupClassify && <ResultSummaryCard title="Page Classification Summary" data={cleanupClassify} />}
+              {cleanupBlanks && <ResultSummaryCard title="Blank-Page Detection Summary" data={cleanupBlanks} />}
             </section>
           )}
 
@@ -963,6 +1047,16 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
                 >
                   {wfDryRun ? 'Run Dry-Run Plan' : 'Execute Workflow'}
                 </button>
+                {timedOutWorkflowArgs && (
+                  <button
+                    type="button"
+                    className="prod-btn prod-resume-timeout-workflow"
+                    disabled={busy}
+                    onClick={() => void runWrite('production_workflow_run', { ...timedOutWorkflowArgs, resume: true, start_over: false }, true)}
+                  >
+                    Resume Timed-Out Workflow
+                  </button>
+                )}
               </div>
 
               <h3 style={{ marginTop: 14 }}>Agent Handoff Queue ({handoffs.length})</h3>

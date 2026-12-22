@@ -702,31 +702,38 @@ def apply_bates_batch(
     digits: int = 6,
     position: str = "bottom_right",
 ) -> dict[str, Any]:
-    """Milestone 44: Sequential Bates numbering across multiple documents with exact range manifest."""
+    """Milestone 44 / B20: Sequential Bates numbering across multiple documents with rollback on mid-batch failure."""
     _out_dir, planned_dests = plan_bates_batch_outputs(documents, output_dir, create_dir=True)
     cursor = int(start)
     manifest: list[dict[str, Any]] = []
-    for i, (doc, dest) in enumerate(zip(documents, planned_dests)):
-        src = Path(str(doc["sourcePath"]))
-        res = apply_production_marks(
-            src,
-            dest,
-            mark_id=f"bates_{i + 1}",
-            bates={"prefix": prefix, "suffix": suffix, "start": cursor, "digits": digits, "position": position},
-            expected_sha256=doc.get("expectedSha256"),
-        )
-        manifest.append({
-            "sourceIndex": i,
-            "sourcePath": str(src.resolve()),
-            "sourceName": src.name,
-            "outputPath": res["outputPath"],
-            "outputSha256": res["outputSha256"],
-            "pagesMarked": res["pagesMarked"],
-            "batesStart": res["batesStart"],
-            "batesEnd": res["batesEnd"],
-            "collisionCount": res["collisionCount"],
-        })
-        cursor = int(res["batesNextStart"])
+    written_paths: list[Path] = []
+    try:
+        for i, (doc, dest) in enumerate(zip(documents, planned_dests)):
+            src = Path(str(doc["sourcePath"]))
+            res = apply_production_marks(
+                src,
+                dest,
+                mark_id=f"bates_{i + 1}",
+                bates={"prefix": prefix, "suffix": suffix, "start": cursor, "digits": digits, "position": position},
+                expected_sha256=doc.get("expectedSha256"),
+            )
+            written_paths.append(Path(res["outputPath"]))
+            manifest.append({
+                "sourceIndex": i,
+                "sourcePath": str(src.resolve()),
+                "sourceName": src.name,
+                "outputPath": res["outputPath"],
+                "outputSha256": res["outputSha256"],
+                "pagesMarked": res["pagesMarked"],
+                "batesStart": res["batesStart"],
+                "batesEnd": res["batesEnd"],
+                "collisionCount": res["collisionCount"],
+            })
+            cursor = int(res["batesNextStart"])
+    except Exception:
+        for wp in written_paths:
+            wp.unlink(missing_ok=True)
+        raise
     return {"documentsProcessed": len(manifest), "nextBatesNumber": cursor, "manifest": manifest}
 
 
