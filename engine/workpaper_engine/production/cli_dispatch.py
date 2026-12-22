@@ -52,10 +52,11 @@ def _dispatch(cmd: str, c: dict[str, Any]) -> Any:
         )
     if cmd == "production_crop_batch":
         from .page_production import crop_pages_batch
+        mode = str(c.get("mode") or "auto_whitespace")
         return crop_pages_batch(
             c["path"],
             c["output"],
-            mode=str(c.get("mode") or "auto_whitespace"),
+            auto_whitespace=bool(c.get("auto_whitespace", mode == "auto_whitespace")),
             margins=c.get("margins"),
             odd_margins=c.get("odd_margins"),
             even_margins=c.get("even_margins"),
@@ -70,10 +71,10 @@ def _dispatch(cmd: str, c: dict[str, Any]) -> Any:
             c["output"],
             target_size=c.get("target_size") or "letter",
             scale_mode=str(c.get("scale_mode") or "fit"),
-            offset_x=float(c.get("offset_x", 0.0)),
-            offset_y=float(c.get("offset_y", 0.0)),
-            printer_margin_pt=float(c.get("printer_margin_pt", 0.0)),
-            auto_orient=bool(c.get("auto_orient", False)),
+            offset_x_pt=float(c.get("offset_x_pt", c.get("offset_x", 0.0))),
+            offset_y_pt=float(c.get("offset_y_pt", c.get("offset_y", 0.0))),
+            printer_safe_margin_pt=float(c.get("printer_safe_margin_pt", c.get("printer_margin_pt", 0.0))),
+            auto_orientation=bool(c.get("auto_orientation", c.get("auto_orient", False))),
             page_range=c.get("page_range"),
             expected_sha256=c.get("expected_sha256") or c.get("expectedSha256"),
         )
@@ -82,24 +83,24 @@ def _dispatch(cmd: str, c: dict[str, Any]) -> Any:
         return deskew_scanned_pages(
             c["path"],
             c["output"],
-            max_angle=float(c.get("max_angle", 10.0)),
-            min_confidence=float(c.get("min_confidence", 0.25)),
             dpi=int(c.get("dpi", 150)),
-            dry_run=bool(c.get("dry_run", False)),
+            min_angle_deg=float(c.get("min_angle_deg", 0.5)),
             expected_sha256=c.get("expected_sha256") or c.get("expectedSha256"),
         )
     if cmd == "production_impose_nup":
         from .page_production import impose_nup
+        per = int(c.get("per_sheet", 2))
+        default_cols, default_rows = (2, 2) if per == 4 else (2, 1)
         return impose_nup(
             c["path"],
             c["output"],
-            per_sheet=int(c.get("per_sheet", 2)),
-            cols=c.get("cols"),
-            rows=c.get("rows"),
+            cols=int(c.get("cols") or default_cols),
+            rows=int(c.get("rows") or default_rows),
             sheet_size=c.get("sheet_size") or "letter",
             landscape=bool(c.get("landscape", True)),
             margin_pt=float(c.get("margin_pt", 18.0)),
             gutter_pt=float(c.get("gutter_pt", 12.0)),
+            allow_drop_widgets=bool(c.get("allow_drop_widgets", False)),
             expected_sha256=c.get("expected_sha256") or c.get("expectedSha256"),
         )
     if cmd == "production_impose_booklet":
@@ -117,10 +118,10 @@ def _dispatch(cmd: str, c: dict[str, Any]) -> Any:
         return tile_poster(
             c["path"],
             c["output"],
-            tile_size=c.get("tile_size") or "letter",
-            scale=float(c.get("scale", 2.0)),
+            cols=int(c.get("cols", 2)),
+            rows=int(c.get("rows", 2)),
             overlap_pt=float(c.get("overlap_pt", 18.0)),
-            page_index=int(c.get("page_index", 0)),
+            page_range=c.get("page_range"),
             expected_sha256=c.get("expected_sha256") or c.get("expectedSha256"),
         )
 
@@ -189,10 +190,10 @@ def _dispatch(cmd: str, c: dict[str, Any]) -> Any:
             title=c.get("title"),
             language=str(c.get("language") or "en-US"),
             figure_alts=c.get("figure_alts") or c.get("figureAlts"),
-            link_alts=c.get("link_alts") or c.get("linkAlts"),
-            reading_order=c.get("reading_order") or c.get("readingOrder"),
-            tag_elements=c.get("tag_elements") or c.get("tagElements"),
-            artifact_indices=c.get("artifact_indices") or c.get("artifactIndices"),
+            link_descriptions=c.get("link_descriptions") or c.get("link_alts") or c.get("linkAlts"),
+            widget_tooltips=c.get("widget_tooltips") or c.get("widgetTooltips"),
+            reading_order_blocks=c.get("reading_order_blocks") or c.get("reading_order") or c.get("readingOrder"),
+            mark_artifacts=c.get("mark_artifacts") or c.get("artifact_indices") or c.get("artifactIndices"),
             expected_sha256=c.get("expected_sha256") or c.get("expectedSha256"),
         )
 
@@ -205,14 +206,15 @@ def _dispatch(cmd: str, c: dict[str, Any]) -> Any:
         return run_preflight_profile(c["path"], profile=str(c.get("profile") or "pdfa-2b"))
     if cmd == "production_pdfa_convert":
         from .standards import convert_pdfa
+        lvl = str(c.get("profile") or c.get("level") or "pdfa-2b")
+        prof = lvl if lvl.startswith("pdfa-") else f"pdfa-{lvl}"
         return convert_pdfa(
             c["path"],
             c["output"],
-            level=str(c.get("level") or "2b"),
+            profile=prof,
             title=c.get("title"),
-            author=c.get("author"),
-            associated_files=c.get("associated_files"),
-            run_external_validator=bool(c.get("run_external_validator", True)),
+            author=str(c.get("author") or "LedgerPDF"),
+            embedded_files=c.get("embedded_files") or c.get("associated_files"),
             expected_sha256=c.get("expected_sha256") or c.get("expectedSha256"),
         )
 
@@ -239,10 +241,8 @@ def _dispatch(cmd: str, c: dict[str, Any]) -> Any:
             c["path"],
             c["output"],
             attachment_path=c["attachment_path"],
-            display_name=c.get("display_name"),
+            name=c.get("name") or c.get("display_name"),
             description=str(c.get("description") or ""),
-            mime_type=str(c.get("mime_type") or "application/octet-stream"),
-            expected_sha256=c.get("expected_sha256") or c.get("expectedSha256"),
         )
     if cmd == "production_attachments_remove":
         from .assembly import remove_attachment
@@ -253,11 +253,10 @@ def _dispatch(cmd: str, c: dict[str, Any]) -> Any:
     if cmd == "production_portfolio_create":
         from .assembly import create_portfolio
         return create_portfolio(
-            list(c.get("files") or []),
+            list(c.get("items") or c.get("files") or []),
             c["output"],
             title=str(c.get("title") or "PDF Portfolio"),
-            description=str(c.get("description") or ""),
-            initial_layout=str(c.get("initial_layout") or "/D"),
+            cover_note=str(c.get("cover_note") or c.get("description") or ""),
         )
 
     # Phase 7: Cleanup & Restoration

@@ -608,7 +608,7 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
               <div className="prod-row">
                 <button type="button" className="prod-btn" disabled={busy} onClick={() => void runInspect('production_standards_inspect', {}, setStdInfo)}>Inspect Standards</button>
                 <button type="button" className="prod-btn" disabled={busy} onClick={() => void runInspect('production_preflight_profile', { profile: preflightProfile }, setPreflightRes)}>Run Preflight</button>
-                <button type="button" className="prod-btn prod-btn-primary" disabled={busy} onClick={() => void runWrite('production_pdfa_convert', { level: pdfaLevel })}>Convert to PDF/A-{pdfaLevel}</button>
+                <button type="button" className="prod-btn prod-btn-primary" disabled={busy} onClick={() => void runWrite('production_pdfa_convert', { profile: `pdfa-${pdfaLevel}` })}>Convert to PDF/A-{pdfaLevel}</button>
               </div>
               {stdInfo && <pre className="prod-pre">{JSON.stringify(stdInfo, null, 2)}</pre>}
               {preflightRes && <pre className="prod-pre">{JSON.stringify(preflightRes, null, 2)}</pre>}

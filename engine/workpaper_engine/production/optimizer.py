@@ -652,9 +652,9 @@ def optimize_pdf(
                 cfg[k] = options[k]
 
     src_data, src_sha = read_snapshot(source_path, expected_sha256=expected_sha256, operation="PDF optimization")
-    before_text = extract_all_text(src_data)
     with open_pdf_bytes(src_data) as pdf:
         refuse_if_signed(pdf, "optimization")
+        before_text = extract_all_text(src_data)
         had_session = has_embedded_session(pdf)
         before_analysis = {
             "bytes": len(src_data),
