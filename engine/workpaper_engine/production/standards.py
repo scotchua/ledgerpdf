@@ -1,0 +1,419 @@
+"""Phase 5: Archival & standards compliance — inspector, preflight rules engine, PDF/A-1b/2b/3b, ICC, reports (Milestones 61-75)."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from hashlib import sha256
+from html import escape as html_escape
+from io import BytesIO
+import json
+from pathlib import Path
+import re
+from typing import Any
+from xml.sax.saxutils import escape as xml_escape
+
+import pikepdf
+from pikepdf import Array, Dictionary, Name, Stream
+from PIL import ImageCms
+
+from ..pdfa_export import FORBIDDEN_ACTIONS, _srgb_icc_bytes, _xmp_packet, run_verapdf
+from ..print_preflight import preflight_bytes
+from .common import (
+    ProductionRefusal,
+    detect_signatures,
+    open_pdf_bytes,
+    publish_output_pdf,
+    read_snapshot,
+    refuse_if_signed,
+    save_pdf_bytes,
+)
+
+VALIDATION_PROFILES: dict[str, dict[str, Any]] = {
+    "pdfa-1b": {
+        "label": "PDF/A-1b (ISO 19005-1)",
+        "part": 1,
+        "conformance": "B",
+        "forbidTransparency": True,
+        "forbidObjectStreams": True,
+        "forbidEmbeddedFiles": True,
+        "requireEmbeddedFonts": True,
+        "requireOutputIntent": True,
+        "forbidActions": True,
+        "maxPdfVersion": "1.4",
+    },
+    "pdfa-2b": {
+        "label": "PDF/A-2b (ISO 19005-2)",
+        "part": 2,
+        "conformance": "B",
+        "forbidTransparency": False,
+        "forbidObjectStreams": False,
+        "forbidEmbeddedFiles": False,
+        "requireEmbeddedFonts": True,
+        "requireOutputIntent": True,
+        "forbidActions": True,
+        "maxPdfVersion": "1.7",
+    },
+    "pdfa-3b": {
+        "label": "PDF/A-3b (ISO 19005-3)",
+        "part": 3,
+        "conformance": "B",
+        "forbidTransparency": False,
+        "forbidObjectStreams": False,
+        "forbidEmbeddedFiles": False,
+        "requireEmbeddedFonts": True,
+        "requireOutputIntent": True,
+        "forbidActions": True,
+        "maxPdfVersion": "1.7",
+    },
+    "print-production": {
+        "label": "Print Production Preflight",
+        "part": None,
+        "conformance": None,
+        "forbidTransparency": False,
+        "forbidObjectStreams": False,
+        "forbidEmbeddedFiles": False,
+        "requireEmbeddedFonts": True,
+        "requireOutputIntent": False,
+        "forbidActions": True,
+        "maxPdfVersion": "2.0",
+    },
+    "archival-accounting": {
+        "label": "Archival Accounting Workpaper",
+        "part": 2,
+        "conformance": "B",
+        "forbidTransparency": False,
+        "forbidObjectStreams": False,
+        "forbidEmbeddedFiles": False,
+        "requireEmbeddedFonts": True,
+        "requireOutputIntent": True,
+        "forbidActions": True,
+        "maxPdfVersion": "1.7",
+    },
+}
+
+
+def _detect_xmp_claims(pdf: pikepdf.Pdf) -> dict[str, Any]:
+    meta = pdf.Root.get("/Metadata")
+    if not isinstance(meta, Stream):
+        return {"present": False, "pdfaPart": None, "pdfaConformance": None, "pdfuaPart": None, "title": None}
+    try:
+        raw = bytes(meta.read_bytes()).decode("utf-8", errors="ignore")
+    except Exception:
+        return {"present": True, "pdfaPart": None, "pdfaConformance": None, "pdfuaPart": None, "title": None}
+    m_part = re.search(r"<pdfaid:part>(\d+)</pdfaid:part>", raw)
+    m_conf = re.search(r"<pdfaid:conformance>([A-Za-z]+)</pdfaid:conformance>", raw)
+    m_ua = re.search(r"<pdfuaid:part>(\d+)</pdfuaid:part>", raw)
+    m_title = re.search(r"<dc:title>.*?<rdf:li[^>]*>(.*?)</rdf:li>", raw, re.S)
+    return {
+        "present": True,
+        "pdfaPart": int(m_part.group(1)) if m_part else None,
+        "pdfaConformance": m_conf.group(1).upper() if m_conf else None,
+        "pdfuaPart": int(m_ua.group(1)) if m_ua else None,
+        "title": m_title.group(1).strip() if m_title else None,
+    }
+
+
+def _inspect_icc_profiles(pdf: pikepdf.Pdf) -> list[dict[str, Any]]:
+    profiles: list[dict[str, Any]] = []
+    oi = pdf.Root.get("/OutputIntents")
+    if isinstance(oi, Array):
+        for item in oi:
+            if not isinstance(item, Dictionary):
+                continue
+            dest = item.get("/DestOutputProfile")
+            if isinstance(dest, Stream):
+                try:
+                    raw = bytes(dest.read_bytes())
+                    n_comp = int(dest.get("/N", 0))
+                    profiles.append({
+                        "source": "OutputIntent",
+                        "subtype": str(item.get("/S", "")),
+                        "identifier": str(item.get("/OutputConditionIdentifier", "")),
+                        "components": n_comp,
+                        "bytes": len(raw),
+                        "sha256": sha256(raw).hexdigest()[:16],
+                    })
+                except Exception:
+                    continue
+    return profiles
+
+
+def _has_transparency(pdf: pikepdf.Pdf) -> bool:
+    for p in pdf.pages:
+        if "/Group" in p.obj:
+            return True
+        res = p.obj.get("/Resources")
+        if isinstance(res, Dictionary):
+            egs = res.get("/ExtGState")
+            if isinstance(egs, Dictionary):
+                for _k, gs in egs.items():
+                    if isinstance(gs, Dictionary):
+                        ca = gs.get("/ca")
+                        CA = gs.get("/CA")
+                        if (ca is not None and float(ca) < 1.0) or (CA is not None and float(CA) < 1.0):
+                            return True
+                        bm = gs.get("/BM")
+                        if bm is not None and str(bm) not in ("/Normal", "/Compatible"):
+                            return True
+    return False
+
+
+def _has_prohibited_actions(pdf: pikepdf.Pdf) -> list[str]:
+    hits: set[str] = set()
+    seen: set[tuple[int, int]] = set()
+    stack: list[Any] = [pdf.Root]
+    while stack:
+        node = stack.pop()
+        try:
+            og = node.objgen
+        except Exception:
+            og = (0, 0)
+        if og != (0, 0):
+            if og in seen:
+                continue
+            seen.add(og)
+        if isinstance(node, Dictionary):
+            s = node.get("/S")
+            if s in FORBIDDEN_ACTIONS:
+                hits.add(str(s))
+            if "/JS" in node or "/JavaScript" in node:
+                hits.add("/JavaScript")
+            for _k, v in node.items():
+                if isinstance(v, (Dictionary, Array)):
+                    stack.append(v)
+        elif isinstance(node, Array):
+            for v in node:
+                if isinstance(v, (Dictionary, Array)):
+                    stack.append(v)
+    return sorted(hits)
+
+
+def _count_embedded_files(pdf: pikepdf.Pdf) -> int:
+    names = pdf.Root.get("/Names")
+    if not isinstance(names, Dictionary):
+        return 0
+    ef = names.get("/EmbeddedFiles")
+    if not isinstance(ef, Dictionary):
+        return 0
+    arr = ef.get("/Names")
+    return len(arr) // 2 if isinstance(arr, Array) else 0
+
+
+def inspect_standards(source_path: str | Path) -> dict[str, Any]:
+    """Milestone 61 & 72: Inspect PDF version, XMP claims, OutputIntents, ICC, signatures, transparency, attachments."""
+    data, digest = read_snapshot(source_path, operation="Inspect PDF standards")
+    with open_pdf_bytes(data) as pdf:
+        xmp = _detect_xmp_claims(pdf)
+        info = pdf.trailer.get("/Info")
+        info_title = str(info.get("/Title", "")).strip() if isinstance(info, Dictionary) and info.get("/Title") else None
+        xmp_mismatch = bool(xmp["present"] and info_title and xmp["title"] and info_title != xmp["title"])
+        icc = _inspect_icc_profiles(pdf)
+        sig = detect_signatures(pdf)
+        transp = _has_transparency(pdf)
+        prohibited = _has_prohibited_actions(pdf)
+        ef_count = _count_embedded_files(pdf)
+        version = str(pdf.pdf_version)
+        page_count = len(pdf.pages)
+    return {
+        "sourceSha256": digest,
+        "pdfVersion": version,
+        "pageCount": page_count,
+        "xmp": xmp,
+        "infoTitle": info_title,
+        "infoXmpTitleMismatch": xmp_mismatch,
+        "outputIntents": icc,
+        "transparencyDetected": transp,
+        "prohibitedActions": prohibited,
+        "embeddedFileCount": ef_count,
+        "signatures": sig,
+    }
+
+
+def run_preflight_profile(
+    source_path: str | Path,
+    *,
+    profile: str = "pdfa-2b",
+    custom_rules: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Milestones 62-67 & 74: Structured preflight rules engine with reusable validation profiles."""
+    if profile not in VALIDATION_PROFILES and not custom_rules:
+        raise ProductionRefusal("INVALID_PROFILE", f"Unknown validation profile: {profile!r}")
+    rules = dict(VALIDATION_PROFILES.get(profile, VALIDATION_PROFILES["pdfa-2b"]))
+    if custom_rules:
+        rules.update(custom_rules)
+
+    data, digest = read_snapshot(source_path, operation="Preflight profile check")
+    pf = preflight_bytes(data)
+    std = inspect_standards(source_path)
+    issues: list[dict[str, Any]] = []
+
+    if rules.get("requireEmbeddedFonts"):
+        unembedded = pf.get("unembeddedFonts", [])
+        if isinstance(unembedded, list) and unembedded:
+            issues.append({"code": "UNEMBEDDED_FONTS", "severity": "error", "message": f"{len(unembedded)} unembedded font(s): {unembedded[:8]}"})
+        elif isinstance(unembedded, int) and unembedded > 0:
+            issues.append({"code": "UNEMBEDDED_FONTS", "severity": "error", "message": f"{unembedded} unembedded font(s) detected."})
+
+    if rules.get("forbidTransparency") and std["transparencyDetected"]:
+        issues.append({"code": "TRANSPARENCY_FORBIDDEN", "severity": "error", "message": "Transparency or non-normal blending is forbidden in PDF/A-1b."})
+
+    if rules.get("forbidEmbeddedFiles") and std["embeddedFileCount"] > 0:
+        issues.append({"code": "EMBEDDED_FILES_FORBIDDEN", "severity": "error", "message": f"{std['embeddedFileCount']} embedded file(s) forbidden in PDF/A-1b."})
+
+    if rules.get("forbidActions") and std["prohibitedActions"]:
+        issues.append({"code": "PROHIBITED_CONTENT", "severity": "error", "message": f"Prohibited actions detected: {std['prohibitedActions']}"})
+
+    if rules.get("requireOutputIntent") and not std["outputIntents"]:
+        issues.append({"code": "MISSING_OUTPUT_INTENT", "severity": "warning", "message": "No OutputIntent ICC profile embedded yet."})
+
+    if std["infoXmpTitleMismatch"]:
+        issues.append({"code": "INFO_XMP_MISMATCH", "severity": "error", "message": "/Info /Title does not match XMP dc:title."})
+
+    error_count = sum(1 for i in issues if i["severity"] == "error")
+    return {
+        "sourceSha256": digest,
+        "profile": profile,
+        "profileLabel": rules.get("label", profile),
+        "pdfVersion": std["pdfVersion"],
+        "passedStructuralRules": error_count == 0,
+        "errorCount": error_count,
+        "warningCount": sum(1 for i in issues if i["severity"] == "warning"),
+        "issues": issues,
+        "standards": std,
+        "printPreflightSummary": pf.get("summary", {}),
+    }
+
+
+def convert_pdfa(
+    source_path: str | Path,
+    output_path: str | Path,
+    *,
+    profile: str = "pdfa-2b",
+    title: str | None = None,
+    author: str = "LedgerPDF",
+    embedded_files: list[dict[str, str]] | None = None,
+    allow_strip_metadata_mismatch: bool = True,
+    expected_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Milestones 68-73 & 75: Convert supported PDFs to PDF/A-1b, PDF/A-2b, or PDF/A-3b with honest validation."""
+    if profile not in ("pdfa-1b", "pdfa-2b", "pdfa-3b"):
+        raise ProductionRefusal("INVALID_PDFA_PROFILE", f"Unsupported PDF/A profile: {profile!r}")
+    part = {"pdfa-1b": 1, "pdfa-2b": 2, "pdfa-3b": 3}[profile]
+    data, digest = read_snapshot(source_path, expected_sha256=expected_sha256, operation=f"Convert to {profile.upper()}")
+
+    with open_pdf_bytes(data) as pdf:
+        refuse_if_signed(pdf, f"{profile.upper()} conversion")
+        prohibited = _has_prohibited_actions(pdf)
+        if prohibited:
+            raise ProductionRefusal("PDFA_PROHIBITED_CONTENT", f"Cannot convert PDF containing prohibited actions: {prohibited}")
+        if part == 1:
+            if _has_transparency(pdf):
+                raise ProductionRefusal("PDFA1B_TRANSPARENCY", "PDF/A-1b forbids transparency and blend modes; use PDF/A-2b instead.")
+            if _count_embedded_files(pdf) > 0:
+                raise ProductionRefusal("PDFA1B_EMBEDDED_FILES", "PDF/A-1b forbids embedded files; use PDF/A-3b instead.")
+
+        eff_title = (title or (str(pdf.trailer["/Info"]["/Title"]) if "/Info" in pdf.trailer and "/Title" in pdf.trailer["/Info"] else Path(source_path).stem)).strip()
+        ts_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        ts_pdf = datetime.now(timezone.utc).strftime("D:%Y%m%d%H%M%SZ")
+
+        # Embed valid sRGB ICC OutputIntent
+        icc_bytes = _srgb_icc_bytes()
+        icc_stream = pdf.make_stream(icc_bytes)
+        icc_stream[Name("/N")] = 3
+        pdf.Root[Name("/OutputIntents")] = Array([Dictionary(
+            Type=Name("/OutputIntent"),
+            S=Name("/GTS_PDFA1"),
+            OutputConditionIdentifier=pikepdf.String("sRGB IEC61966-2.1"),
+            RegistryName=pikepdf.String("http://www.color.org"),
+            DestOutputProfile=icc_stream,
+        )])
+
+        # Sync /Info and XMP metadata
+        info = Dictionary(
+            Title=pikepdf.String(eff_title),
+            Author=pikepdf.String(author),
+            Producer=pikepdf.String("LedgerPDF Production Engine"),
+            CreationDate=pikepdf.String(ts_pdf),
+            ModDate=pikepdf.String(ts_pdf),
+        )
+        pdf.trailer[Name("/Info")] = pdf.make_indirect(info)
+        xmp_bytes = _xmp_packet(eff_title, author, "LedgerPDF Production Engine", ts_iso, part=part, conformance="B")
+        xmp_stream = pdf.make_stream(xmp_bytes)
+        xmp_stream[Name("/Type")] = Name("/Metadata")
+        xmp_stream[Name("/Subtype")] = Name("/XML")
+        pdf.Root[Name("/Metadata")] = xmp_stream
+
+        # PDF/A-3b: attach associated files with /AFRelationship
+        if part == 3 and embedded_files:
+            af_arr = Array()
+            for item in embedded_files:
+                fpath = Path(str(item["path"]))
+                fbytes = fpath.read_bytes()
+                rel = str(item.get("relationship", "Source"))
+                if rel not in ("Source", "Data", "Alternative", "Supplement", "Unspecified"):
+                    rel = "Unspecified"
+                mime = str(item.get("mimeType", "application/octet-stream"))
+                ef_stream = pdf.make_stream(fbytes)
+                ef_stream[Name("/Type")] = Name("/EmbeddedFile")
+                ef_stream[Name("/Subtype")] = Name("/" + mime.replace("/", "#2F"))
+                ef_stream[Name("/Params")] = Dictionary(Size=len(fbytes), ModDate=pikepdf.String(ts_pdf))
+                fspec = pdf.make_indirect(Dictionary(
+                    Type=Name("/Filespec"),
+                    F=pikepdf.String(fpath.name),
+                    UF=pikepdf.String(fpath.name),
+                    AFRelationship=Name(f"/{rel}"),
+                    EF=Dictionary(F=ef_stream),
+                    Desc=pikepdf.String(str(item.get("description", fpath.name))),
+                ))
+                pdf.attachments[fpath.name] = fbytes
+                af_arr.append(fspec)
+            pdf.Root[Name("/AF")] = af_arr
+
+        if part == 1:
+            pdf.remove_unreferenced_resources()
+            out_bytes = save_pdf_bytes(pdf, object_streams=False, compress_streams=True)
+            # Ensure PDF 1.4 header for PDF/A-1b
+            buf = BytesIO()
+            with pikepdf.open(BytesIO(out_bytes)) as p14:
+                p14.save(buf, min_version="1.4", force_version="1.4", object_stream_mode=pikepdf.ObjectStreamMode.disable, deterministic_id=True)
+            out_bytes = buf.getvalue()
+        else:
+            out_bytes = save_pdf_bytes(pdf, object_streams=True, compress_streams=True)
+
+    pub = publish_output_pdf(output_path, out_bytes, expected_source_path=source_path, expected_source_sha256=digest)
+    post_check = run_preflight_profile(pub["outputPath"], profile=profile)
+    try:
+        ext_val = run_verapdf(Path(pub["outputPath"]), flavour=f"{part}b")
+    except Exception as exc:
+        ext_val = {"status": "NOT_RUN", "flavour": f"{part}b", "compliant": False, "detail": str(exc)}
+
+    return {
+        "profile": profile.upper().replace("PDFA-", "PDF/A-"),
+        "attemptedConversion": True,
+        "conversionSucceeded": True,
+        "structuralChecksPassed": post_check["passedStructuralRules"],
+        "independentValidator": ext_val,
+        "independentlyValidatedCompliant": bool(ext_val.get("compliant", False)) if ext_val.get("status") == "VERIFIED" else False,
+        "postPreflight": post_check,
+        "sourceSha256": digest,
+        **pub,
+    }
+
+
+def render_standards_report_html(report: dict[str, Any]) -> str:
+    """Milestone 75: Generate human-readable HTML report paired with machine-readable JSON."""
+    rows = "".join(
+        f"<tr><td>{html_escape(str(i.get('severity','')))}</td><td>{html_escape(str(i.get('code','')))}</td><td>{html_escape(str(i.get('message','')))}</td></tr>"
+        for i in (report.get("issues") or (report.get("postPreflight") or {}).get("issues") or [])
+    )
+    if not rows:
+        rows = "<tr><td colspan='3'>No structural issues reported.</td></tr>"
+    val = report.get("independentValidator") or {"status": "NOT_RUN"}
+    return (
+        "<!doctype html><html lang='en'><head><meta charset='utf-8'><title>LedgerPDF Standards Report</title></head>"
+        "<body><h1>LedgerPDF Standards &amp; Preflight Report</h1>"
+        f"<p><strong>Profile:</strong> {html_escape(str(report.get('profile','')))} | "
+        f"<strong>Independent Validator:</strong> {html_escape(str(val.get('status','NOT_RUN')))}</p>"
+        f"<table border='1' cellpadding='6'><thead><tr><th>Severity</th><th>Code</th><th>Message</th></tr></thead><tbody>{rows}</tbody></table>"
+        "</body></html>\n"
+    )
