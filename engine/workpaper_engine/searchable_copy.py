@@ -323,14 +323,17 @@ def _png(page):
         bitmap.close()
 
 
-def _bounds_match(actual, expected):
+def _bounds_match(actual, expected, text=''):
     """Require each native word to occupy the corresponding OCR rectangle.
 
     A center-only check could accept a word whose font or transformed text
     span covers unrelated ink.  Font glyph boxes need some room for ascenders,
     descenders and OCR's pixel edge, but width, height, and overlap must agree.
+    X8: Skip the vertical height ratio check for punctuation-only words (e.g. a lone '-').
     """
-    for left, right in ((0, 2), (1, 3)):
+    is_punct_only = bool(text) and all(not ch.isalnum() for ch in text)
+    axes = ((0, 2),) if is_punct_only else ((0, 2), (1, 3))
+    for left, right in axes:
         a0, a1 = actual[left], actual[right]
         e0, e1 = expected[left], expected[right]
         actual_span, expected_span = a1 - a0, e1 - e0
@@ -360,7 +363,7 @@ def _verify(source, output, index, words, geom, *, images):
                 available = extracted.copy()
                 for word in words:
                     match = next((item for item in available if item['t'] == word['text'] and
-                                  _bounds_match(item['box'], word['rect'])), None)
+                                  _bounds_match(item['box'], word['rect'], word['text'])), None)
                     if match is None:
                         raise ValueError
                     available.remove(match)

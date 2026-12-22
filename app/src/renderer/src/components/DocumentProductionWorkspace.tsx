@@ -98,6 +98,13 @@ function ResultSummaryCard({ title, data }: { title: string; data: Record<string
   const rows: Array<[string, string]> = []
   if (typeof data.pageCount === 'number') rows.push(['Pages', String(data.pageCount)])
   if (typeof data.isTagged === 'boolean') rows.push(['Tagged', data.isTagged ? 'Yes' : 'No'])
+  const prov = data.provenance && typeof data.provenance === 'object' ? (data.provenance as Record<string, unknown>) : null
+  if (prov && Array.isArray(prov.ocrSkippedPages) && prov.ocrSkippedPages.length > 0) {
+    const skippedStr = (prov.ocrSkippedPages as Array<{ page?: number; reason?: string }>)
+      .map((s) => `p.${s.page ?? '?'} (${s.reason ?? 'skipped'})`)
+      .join(', ')
+    rows.push(['OCR skipped', skippedStr])
+  }
   if (typeof data.errorCount === 'number') rows.push(['Errors', String(data.errorCount)])
   if (typeof data.warningCount === 'number') rows.push(['Warnings', String(data.warningCount)])
   if (typeof data.imagesWithoutAlt === 'number') rows.push(['Images Missing Alt Text', String(data.imagesWithoutAlt)])

@@ -253,25 +253,143 @@ def _extract_internal_links(src_pdf: pikepdf.Pdf) -> list[dict[str, Any]]:
     return links
 
 
+def _has_hidden_layers(pdf: pikepdf.Pdf) -> bool:
+    """X3: Return True if /OCProperties defines any /OFF layers or /BaseState /OFF."""
+    ocp = pdf.Root.get("/OCProperties")
+    if not isinstance(ocp, Dictionary):
+        return False
+    d_cfg = ocp.get("/D")
+    if not isinstance(d_cfg, Dictionary):
+        return False
+    if d_cfg.get("/BaseState") == Name("/OFF"):
+        return True
+    off_arr = d_cfg.get("/OFF")
+    return isinstance(off_arr, Array) and len(off_arr) > 0
+
+
+def _refuse_if_hidden_layers(pdf: pikepdf.Pdf, op_name: str) -> None:
+    if _has_hidden_layers(pdf):
+        raise ProductionRefusal(
+            "HIDDEN_LAYERS_UNSUPPORTED",
+            f"Cannot perform {op_name} on a PDF with hidden optional content layers (/OCProperties).",
+        )
+
+
+def _transform_annot_in_place(
+    annot: Dictionary,
+    mat: tuple[float, float, float, float, float, float],
+    *,
+    preserve_size_rotate: bool = False,
+) -> bool:
+    """X4/X10: Transform an annotation dictionary in place without cloning or dropping /Parent links."""
+    rect = annot.get("/Rect")
+    if not isinstance(rect, Array) or len(rect) != 4:
+        return False
+    rx0, ry0, rx1, ry1 = [float(x) for x in rect]
+    if preserve_size_rotate:
+        cx, cy = (rx0 + rx1) / 2.0, (ry0 + ry1) / 2.0
+        nx, ny = _transform_pt(mat, cx, cy)
+        dx, dy = nx - cx, ny - cy
+        annot[Name("/Rect")] = Array([round(rx0 + dx, 2), round(ry0 + dy, 2), round(rx1 + dx, 2), round(ry1 + dy, 2)])
+    else:
+        pts = [
+            _transform_pt(mat, rx0, ry0),
+            _transform_pt(mat, rx1, ry0),
+            _transform_pt(mat, rx0, ry1),
+            _transform_pt(mat, rx1, ry1),
+        ]
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        annot[Name("/Rect")] = Array([round(min(xs), 2), round(min(ys), 2), round(max(xs), 2), round(max(ys), 2)])
+    if "/QuadPoints" in annot and isinstance(annot["/QuadPoints"], Array):
+        qp = [float(x) for x in annot["/QuadPoints"]]
+        out_qp: list[float] = []
+        for i in range(0, len(qp) - 1, 2):
+            nx, ny = _transform_pt(mat, qp[i], qp[i + 1])
+            out_qp.extend([round(nx, 2), round(ny, 2)])
+        annot[Name("/QuadPoints")] = Array(out_qp)
+    if "/L" in annot and isinstance(annot["/L"], Array) and len(annot["/L"]) == 4:
+        lx0, ly0, lx1, ly1 = [float(x) for x in annot["/L"]]
+        nx0, ny0 = _transform_pt(mat, lx0, ly0)
+        nx1, ny1 = _transform_pt(mat, lx1, ly1)
+        annot[Name("/L")] = Array([round(nx0, 2), round(ny0, 2), round(nx1, 2), round(ny1, 2)])
+    if "/Vertices" in annot and isinstance(annot["/Vertices"], Array):
+        vs = [float(x) for x in annot["/Vertices"]]
+        out_vs: list[float] = []
+        for i in range(0, len(vs) - 1, 2):
+            nx, ny = _transform_pt(mat, vs[i], vs[i + 1])
+            out_vs.extend([round(nx, 2), round(ny, 2)])
+        annot[Name("/Vertices")] = Array(out_vs)
+    if "/InkList" in annot and isinstance(annot["/InkList"], Array):
+        out_ink = Array()
+        for stroke in annot["/InkList"]:
+            if isinstance(stroke, Array):
+                pts_s = [float(x) for x in stroke]
+                new_s: list[float] = []
+                for i in range(0, len(pts_s) - 1, 2):
+                    nx, ny = _transform_pt(mat, pts_s[i], pts_s[i + 1])
+                    new_s.extend([round(nx, 2), round(ny, 2)])
+                out_ink.append(Array(new_s))
+        annot[Name("/InkList")] = out_ink
+    return True
+
+
+def _annot_has_appearance(annot: Dictionary) -> bool:
+    ap = annot.get("/AP")
+    if not isinstance(ap, Dictionary):
+        return False
+    n_entry = ap.get("/N")
+    if isinstance(n_entry, pikepdf.Stream):
+        return True
+    if isinstance(n_entry, Dictionary):
+        return any(isinstance(v, pikepdf.Stream) for _, v in n_entry.items())
+    return False
+
+
 def _flatten_pdf_bytes_with_pdfium(data: bytes) -> tuple[bytes, list[dict[str, Any]], list[str]]:
-    """P1/P2/P3/P7: Flatten comments, stamps & form values using PDFium FPDFPage_Flatten on a private copy."""
+    """P1/P2/P3/P7/X2/X14: Strip hidden/no-view annots, require appearances, flatten via PDFium, and visually verify."""
     import pypdfium2 as pdfium
     import pypdfium2.raw as pdfium_c
 
+    # X2/X14: Pre-pass removes hidden/no-view annotations and refuses visible comments without /AP /N.
+    stripped_any = False
     with open_pdf_bytes(data) as spdf:
         preserved_links = _extract_internal_links(spdf)
         has_to_flatten = False
-        for p in spdf.pages:
-            for a in (p.obj.get("/Annots") or []):
-                if isinstance(a, Dictionary) and a.get("/Subtype") not in (Name("/Link"), Name("/Popup")):
-                    has_to_flatten = True
-                    break
-            if has_to_flatten:
-                break
+        for i, p in enumerate(spdf.pages):
+            annots = p.obj.get("/Annots")
+            if not isinstance(annots, Array):
+                continue
+            keep = Array()
+            for a in annots:
+                if not isinstance(a, Dictionary):
+                    continue
+                sub = a.get("/Subtype")
+                if sub in (Name("/Link"), Name("/Popup")):
+                    keep.append(a)
+                    continue
+                flags = int(a.get("/F", 0) or 0)
+                if flags & (1 | 2 | 32):  # Invisible / Hidden / NoView — omit before flattening (X14)
+                    stripped_any = True
+                    continue
+                if sub != Name("/Widget") and not _annot_has_appearance(a):
+                    sub_name = str(sub or "/Annot").lstrip("/")
+                    raise ProductionRefusal(
+                        "MISSING_ANNOTATION_APPEARANCE",
+                        f"Cannot flatten {sub_name} comment on page {i + 1}: missing appearance stream (/AP /N).",
+                    )
+                has_to_flatten = True
+                keep.append(a)
+            if len(keep) != len(annots):
+                if len(keep) > 0:
+                    p.obj[Name("/Annots")] = keep
+                elif "/Annots" in p.obj:
+                    del p.obj["/Annots"]
+        pre_flat_bytes = save_pdf_bytes(spdf) if stripped_any else data
         if not has_to_flatten:
-            return data, preserved_links, []
+            return pre_flat_bytes, preserved_links, []
 
-    with pdfium.PdfDocument(data) as doc:
+    with pdfium.PdfDocument(pre_flat_bytes) as doc:
         doc.init_forms()
         for i in range(len(doc)):
             page = doc[i]
@@ -304,7 +422,7 @@ def _flatten_pdf_bytes_with_pdfium(data: bytes) -> tuple[bytes, list[dict[str, A
                     keep.append(a)
                     continue
                 flags = int(a.get("/F", 0) or 0)
-                if flags & (1 | 2 | 32):  # Invisible / Hidden / NoView — already hidden
+                if flags & (1 | 2 | 32):
                     continue
                 remaining.append(f"page {i + 1}: {sub}")
             if len(keep) != len(annots):
@@ -313,6 +431,34 @@ def _flatten_pdf_bytes_with_pdfium(data: bytes) -> tuple[bytes, list[dict[str, A
                 elif "/Annots" in p.obj:
                     del p.obj["/Annots"]
         flat_bytes = save_pdf_bytes(chk)
+
+    # X2: Visually compare every page of pre-flatten (with comments drawn) vs flattened (without annots)
+    with pdfium.PdfDocument(pre_flat_bytes) as src_doc, pdfium.PdfDocument(flat_bytes) as dst_doc:
+        src_doc.init_forms()
+        for i in range(min(len(src_doc), len(dst_doc))):
+            sp = src_doc[i]
+            dp = dst_doc[i]
+            try:
+                sb = sp.render(scale=1.0, draw_annots=True)
+                db = dp.render(scale=1.0, draw_annots=False)
+                sa = np.asarray(sb.to_pil().convert("RGB"), dtype=np.float32)
+                da = np.asarray(db.to_pil().convert("RGB"), dtype=np.float32)
+                sb.close()
+                db.close()
+            finally:
+                sp.close()
+                dp.close()
+            if sa.shape != da.shape:
+                raise ProductionRefusal(
+                    "FLATTEN_MISMATCH",
+                    f"Flattened page {i + 1} changed size relative to source page.",
+                )
+            mad = float(np.mean(np.abs(sa - da)))
+            if mad > 4.0:
+                raise ProductionRefusal(
+                    "FLATTEN_MISMATCH",
+                    f"Flattened page {i + 1} did not match source page rendered with comments (MAD={mad:.2f}).",
+                )
     return flat_bytes, preserved_links, remaining
 
 
@@ -551,33 +697,21 @@ def normalize_page_sizes(
     page_range: str | list[int] | None = None,
     expected_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Milestones 20-25 / A1 / A4 / A7 / A8: Exact CropBox + Rotate + UserUnit normalization preserving annotations & stamps."""
+    """Milestones 20-25 / X1/Y10 / X3 / X4 / X12: Mutate source pages IN PLACE so forms, radio groups, hidden layers, links, bookmarks & labels stay intact."""
     tw_base, th_base = _resolve_target_size(target_size)
     data, digest = read_snapshot(source_path, expected_sha256=expected_sha256, operation="Normalize page sizes")
-    with open_pdf_bytes(data) as src_pdf:
-        refuse_if_signed(src_pdf, "page normalization")
-        had_session = has_embedded_session(src_pdf)
-        if had_session and detect_form_widgets(src_pdf) > 0:
-            raise ProductionRefusal("UNSUPPORTED_PRESERVATION", "Cannot rescale pages with live form widgets without explicit drop.")
-        selected = set(parse_page_ranges(page_range, len(src_pdf.pages)))
-        src_page_to_idx = {p.obj.objgen: i for i, p in enumerate(src_pdf.pages)}
-        out_pdf = pikepdf.new()
+    with open_pdf_bytes(data) as pdf:
+        refuse_if_signed(pdf, "page normalization")
+        had_session = has_embedded_session(pdf)
+        selected = set(parse_page_ranges(page_range, len(pdf.pages)))
         placed: list[dict[str, Any]] = []
-        copied_widgets: list[Any] = []
-        link_remap_specs: list[tuple[int, Any, int]] = []
-        unpreserved_links: list[str] = []
 
-        for idx, page in enumerate(src_pdf.pages):
+        for idx, page in enumerate(pdf.pages):
             if idx not in selected:
-                out_pdf.pages.append(page)
-                # P3: Also register widgets on unchanged pages so /AcroForm /Fields stays complete!
-                annots_u = out_pdf.pages[-1].obj.get("/Annots")
-                if isinstance(annots_u, Array):
-                    for a in annots_u:
-                        if isinstance(a, Dictionary) and a.get("/Subtype") == Name("/Widget"):
-                            copied_widgets.append(a)
                 continue
-            fx, cb, rot, uu = _make_crop_form_xobject(out_pdf, page)
+            cb = effective_box(page, "/CropBox")
+            rot = effective_rotate(page)
+            uu = float(page.obj.get("/UserUnit", 1.0) or 1.0)
             sw = (cb[2] - cb[0]) * uu
             sh = (cb[3] - cb[1]) * uu
             disp_w, disp_h = (sh, sw) if rot in (90, 270) else (sw, sh)
@@ -613,13 +747,9 @@ def normalize_page_sizes(
             dx += float(offset_x_pt)
             dy += float(offset_y_pt)
 
-            # P1/P3: Preserve source page's own /Rotate so annotations & fields only scale+translate (never rotate/squash)!
+            # Preserve the page's own /Rotate so content & live annotations only scale+translate!
             raw_tw, raw_th = (th, tw) if rot in (90, 270) else (tw, th)
-            new_page = out_pdf.add_blank_page(page_size=(raw_tw, raw_th))
-            if rot != 0:
-                new_page.obj[Name("/Rotate")] = rot
             raw_s = scale * uu
-            # Align source CropBox lower-left corner into raw target coordinates matching desired display (dx, dy)
             raw_cb_x0, raw_cb_y0, raw_cb_x1, raw_cb_y1 = cb
             p_raw = _display_to_user_point([0.0, 0.0, raw_tw, raw_th], rot, dx, dy)
             p_raw_x1 = _display_to_user_point([0.0, 0.0, raw_tw, raw_th], rot, dx + draw_w, dy + draw_h)
@@ -629,44 +759,31 @@ def normalize_page_sizes(
             ty = target_ry0 - raw_s * raw_cb_y0
             mat = (raw_s, 0.0, 0.0, raw_s, tx, ty)
 
-            xobjs: dict[str, Any] = {"/LPNormSrc": fx}
-            cmds = [f"q {_fmt_mat(mat)} cm /LPNormSrc Do Q"]
+            clip_cmd = f"q {_fmt_mat(mat)} cm {raw_cb_x0:.4f} {raw_cb_y0:.4f} {(raw_cb_x1 - raw_cb_x0):.4f} {(raw_cb_y1 - raw_cb_y0):.4f} re W n\n"
+            old_c = page.obj.get("/Contents")
+            new_c = Array([pdf.make_stream(clip_cmd.encode("ascii"))])
+            if isinstance(old_c, Array):
+                for s in old_c:
+                    new_c.append(s)
+            elif isinstance(old_c, pikepdf.Stream):
+                new_c.append(old_c)
+            new_c.append(pdf.make_stream(b"\nQ\n"))
+            page.obj[Name("/Contents")] = new_c
 
-            # P3/P5: Keep comments, stamps, links, and form widgets LIVE (no double-drawing!)
-            src_annots = page.obj.get("/Annots")
-            if isinstance(src_annots, Array) and len(src_annots) > 0:
-                new_annots = Array()
-                for a in src_annots:
-                    if not isinstance(a, Dictionary):
-                        continue
-                    ta = _transform_annot_for_placement(out_pdf, a, mat, new_page.obj)
-                    if ta is None:
-                        continue
-                    if a.get("/Subtype") == Name("/Link"):
-                        dest = a.get("/Dest")
-                        if dest is None:
-                            act = a.get("/A")
-                            if isinstance(act, Dictionary) and act.get("/S") == Name("/GoTo"):
-                                dest = act.get("/D")
-                        if isinstance(dest, (pikepdf.String, Name, str)):
-                            dest = _lookup_named_dest(src_pdf, dest)
-                        if isinstance(dest, Array) and len(dest) > 0:
-                            try:
-                                tgt_idx = src_page_to_idx.get(dest[0].objgen)
-                            except Exception:
-                                tgt_idx = None
-                            if tgt_idx is not None:
-                                link_remap_specs.append((idx, ta, tgt_idx))
-                            else:
-                                unpreserved_links.append(f"page {idx + 1}: unresolved link target")
-                    new_annots.append(ta)
-                    if a.get("/Subtype") == Name("/Widget"):
-                        copied_widgets.append(ta)
-                if len(new_annots) > 0:
-                    new_page.obj[Name("/Annots")] = new_annots
+            page.obj[Name("/MediaBox")] = Array([0, 0, round(raw_tw, 3), round(raw_th, 3)])
+            if "/CropBox" in page.obj:
+                del page.obj["/CropBox"]
+            if "/UserUnit" in page.obj:
+                del page.obj["/UserUnit"]
+            if rot != 0:
+                page.obj[Name("/Rotate")] = rot
 
-            new_page.obj[Name("/Resources")] = Dictionary(XObject=Dictionary(xobjs))
-            new_page.obj[Name("/Contents")] = out_pdf.make_stream(("\n".join(cmds) + "\n").encode("ascii"))
+            # Transform all annotations IN PLACE — keeps /Parent, radio groups, nested names & /Link targets intact!
+            annots = page.obj.get("/Annots")
+            if isinstance(annots, Array):
+                for a in annots:
+                    if isinstance(a, Dictionary):
+                        _transform_annot_in_place(a, mat, preserve_size_rotate=False)
 
             placed.append({
                 "page": idx + 1,
@@ -677,41 +794,14 @@ def normalize_page_sizes(
                 "sourceRotate": rot,
             })
 
-        # P5: Remap internal /Link targets to the actual output page objects in out_pdf
-        for _src_idx, l_annot, tgt_idx in link_remap_specs:
-            if 0 <= tgt_idx < len(out_pdf.pages):
-                if "/Dest" in l_annot:
-                    del l_annot["/Dest"]
-                l_annot[Name("/A")] = Dictionary(S=Name("/GoTo"), D=Array([out_pdf.pages[tgt_idx].obj, Name("/Fit")]))
-
-        if copied_widgets:
-            seen_wogs: set[tuple[int, int] | int] = set()
-            dedup_fields = []
-            for wf in copied_widgets:
-                wk = wf.objgen if wf.objgen != (0, 0) else id(wf)
-                if wk not in seen_wogs:
-                    seen_wogs.add(wk)
-                    dedup_fields.append(wf)
-            acro_out = Dictionary(Fields=Array(dedup_fields), NeedAppearances=True)
-            src_acro = src_pdf.Root.get("/AcroForm")
-            if isinstance(src_acro, Dictionary):
-                for dk in ("/DR", "/DA"):
-                    if dk in src_acro:
-                        acro_out[Name(dk)] = out_pdf.copy_foreign(src_acro[dk]) if dk == "/DR" else src_acro[dk]
-            out_pdf.Root[Name("/AcroForm")] = acro_out
-
-        _copy_page_labels_and_info(src_pdf, out_pdf)
-        unpreserved_bms: list[str] = []
-        if "/Outlines" in src_pdf.Root:
-            unpreserved_bms = _remap_outlines(src_pdf, out_pdf, {i: i for i in range(len(out_pdf.pages))})
-        out_bytes = save_pdf_bytes(out_pdf)
+        out_bytes = save_pdf_bytes(pdf)
     pub = publish_output_pdf(output_path, out_bytes, expected_source_path=source_path, expected_source_sha256=digest)
     return {
         "sourceSha256": digest,
         "pagesNormalized": len(placed),
         "targetSize": target_size,
-        "unpreservedLinks": unpreserved_links,
-        "unpreservedBookmarks": unpreserved_bms,
+        "unpreservedLinks": [],
+        "unpreservedBookmarks": [],
         "sessionNotice": "Embedded binder session is preserved on source; normalized copy is a separate derivative." if had_session else None,
         "pages": placed,
         **pub,
@@ -838,17 +928,23 @@ def deskew_scanned_pages(
                 new_c.append(old_c)
             new_c.append(pdf.make_stream(b"\nQ\n"))
             page.obj[Name("/Contents")] = new_c
+            rot_mat = (cos_a, sin_a, -sin_a, cos_a, e, f)
+            moved_annots = 0
             unmoved_annots: list[str] = []
             annots = page.obj.get("/Annots")
             if isinstance(annots, pikepdf.Array):
                 for a in annots:
                     if isinstance(a, Dictionary):
-                        unmoved_annots.append(str(a.get("/Subtype", "/Annot")).lstrip("/"))
+                        if _transform_annot_in_place(a, rot_mat, preserve_size_rotate=True):
+                            moved_annots += 1
+                        else:
+                            unmoved_annots.append(str(a.get("/Subtype", "/Annot")).lstrip("/"))
             reports.append({
                 "page": idx + 1,
                 "applied": True,
                 "preservedNative": False,
                 "inPlace": True,
+                "movedAnnotations": moved_annots,
                 "unmovedAnnotations": unmoved_annots,
                 **skew,
             })
@@ -882,6 +978,7 @@ def impose_nup(
     data, digest = read_snapshot(source_path, expected_sha256=expected_sha256, operation="N-up imposition")
     with open_pdf_bytes(data) as chk_sig:
         refuse_if_signed(chk_sig, "N-up imposition")
+        _refuse_if_hidden_layers(chk_sig, "N-up imposition")
     # P1/P2/P3/P7: Flatten comments, stamps & form values using PDFium before imposing (no form refusal!)
     flat_data, preserved_links, unflattened = _flatten_pdf_bytes_with_pdfium(data)
     if unflattened:
@@ -986,6 +1083,7 @@ def impose_booklet(
     data, digest = read_snapshot(source_path, expected_sha256=expected_sha256, operation="Booklet imposition")
     with open_pdf_bytes(data) as chk_sig:
         refuse_if_signed(chk_sig, "booklet imposition")
+        _refuse_if_hidden_layers(chk_sig, "booklet imposition")
     flat_data, preserved_links, unflattened = _flatten_pdf_bytes_with_pdfium(data)
     if unflattened:
         raise ProductionRefusal("FLATTEN_INCOMPLETE", f"Flattening left visible annotation(s) behind: {', '.join(unflattened[:6])}")
@@ -1095,6 +1193,7 @@ def tile_poster(
     data, digest = read_snapshot(source_path, expected_sha256=expected_sha256, operation="Poster tiling")
     with open_pdf_bytes(data) as chk_sig:
         refuse_if_signed(chk_sig, "poster tiling")
+        _refuse_if_hidden_layers(chk_sig, "poster tiling")
     flat_data, _preserved_links, unflattened = _flatten_pdf_bytes_with_pdfium(data)
     if unflattened:
         raise ProductionRefusal("FLATTEN_INCOMPLETE", f"Flattening left visible annotation(s) behind: {', '.join(unflattened[:6])}")

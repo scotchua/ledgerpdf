@@ -649,6 +649,14 @@ def cleanup_and_ocr_with_provenance(
                         ocr_skipped_pages.append({"page": pg_num, "reason": str(op.get("reason") or "no_text")})
                     else:
                         ocr_applied_pages.append(pg_num)
+                # X7: Read searchable_copy_batch's own `skipped` list so skipped pages are never silently dropped!
+                for sk in (ocr_res.get("skipped") or []):
+                    if isinstance(sk, dict):
+                        spg = int(sk.get("page_index", 0)) + 1
+                        sreason = str(sk.get("code") or sk.get("reason") or "skipped")
+                        if not any(x["page"] == spg for x in ocr_skipped_pages):
+                            ocr_skipped_pages.append({"page": spg, "reason": sreason})
+                ocr_skipped_pages.sort(key=lambda x: x["page"])
                 ocr_applied = len(ocr_applied_pages) > 0
                 ocr_status = "applied" if ocr_applied else "no_text_extracted"
                 ocr_backend = str(ocr_res.get("backend") or mapped_backend or "auto")

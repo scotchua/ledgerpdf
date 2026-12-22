@@ -427,15 +427,17 @@ def test_s6_preview_reports_real_losses_for_deskew_cleanup_rich_workflows_and_re
         f"A6: Deskew should preserve searchable text, got: {prev_deskew['potentialLosses']}"
     )
 
-    # Rich PDF through normalize MUST report real losses (annotations/forms/attachments/bookmarks/labels/tags)
+    # X1: Normalize now edits each page in place, so a rich PDF keeps its annotations,
+    # forms, attachments, bookmarks, page labels and tags without loss.
     rich = _make_rich_pdf(tmp_path / "rich.pdf")
     prev_norm = preview_production_operation("production_normalize", {
         "path": str(rich.resolve()),
         "output": str(out.resolve()),
         "target_size": "a4",
     })
-    losses_joined = " | ".join(prev_norm["potentialLosses"])
-    assert losses_joined, "Expected non-empty real losses for normalize on rich PDF"
+    assert prev_norm["potentialLosses"] == [], (
+        f"X1: in-place normalize should report no structural losses on rich PDF, got: {prev_norm['potentialLosses']}"
+    )
 
     # Workflow preview sums real losses from steps (e.g. remove-approved-metadata drops Author/Subject!)
     prev_wf = preview_production_operation("production_workflow_run", {

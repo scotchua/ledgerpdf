@@ -77,11 +77,16 @@ def _make_rotated_rich_page_pdf(path: Path, rot: int = 90) -> Path:
                 AP=Dictionary(N=st_ap),
                 P=p.obj,
             ))
-            # Text note
+            # Text note (with appearance stream required by X2)
+            nt_ap = pdf.make_stream(b"q 0.9 0.8 0.1 rg 0 0 20 20 re f 0 0 0 RG 1 w 0 0 20 20 re S Q\n")
+            nt_ap[Name("/Type")] = Name("/XObject")
+            nt_ap[Name("/Subtype")] = Name("/Form")
+            nt_ap[Name("/BBox")] = Array([0, 0, 20, 20])
             note = pdf.make_indirect(Dictionary(
                 Type=Name("/Annot"), Subtype=Name("/Text"),
                 Rect=Array([240, 620, 260, 640]),
                 Contents=pikepdf.String("Review variance $250"),
+                AP=Dictionary(N=nt_ap),
                 P=p.obj,
             ))
             # Internal link from page 1 -> page 2, page 2 -> page 1
@@ -226,7 +231,8 @@ def test_normalize_keeps_rotate_live_fields_landscape_and_all_pages_registered(t
         # P1: Page 3 keeps /Rotate 90
         assert int(pdf.pages[2].obj.get("/Rotate", 0)) == 90
         # P3: Values must NOT be baked into page content stream
-        raw_c = bytes(pdf.pages[0].obj["/Contents"].read_bytes())
+        c_obj = pdf.pages[0].obj["/Contents"]
+        raw_c = b"".join(bytes(s.read_bytes()) for s in c_obj) if isinstance(c_obj, Array) else bytes(c_obj.read_bytes())
         assert b"Val1" not in raw_c
 
     # P3: Normalizing page 1 only keeps all 3 fields registered

@@ -428,7 +428,8 @@ def test_a5_filled_form_values_preserved_in_normalize_deskew_and_poster(tmp_path
     with pikepdf.open(out_norm) as pdf:
         assert "/AcroForm" in pdf.Root, "A5: /AcroForm dropped in normalize"
         assert str(pdf.Root["/AcroForm"]["/Fields"][0].get("/V")) == "$8,175.00"
-        raw_c = bytes(pdf.pages[0].obj["/Contents"].read_bytes())
+        c_obj = pdf.pages[0].obj["/Contents"]
+        raw_c = b"".join(bytes(s.read_bytes()) for s in c_obj) if isinstance(c_obj, Array) else bytes(c_obj.read_bytes())
         assert b"$8,175.00" not in raw_c
 
     out_deskew = tmp_path / "form_deskew.pdf"

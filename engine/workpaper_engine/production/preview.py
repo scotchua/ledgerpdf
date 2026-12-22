@@ -981,8 +981,15 @@ def _simulate_real_losses(
                 gen_links = int(prov.get("generatedLinkCount", 0) or 0)
                 b_slice = _slice_inventory(before_agg, list(range(old_toc, before_agg["pageCount"]))) if old_toc else before_agg
                 a_slice = _slice_inventory(after_inv, list(range(new_toc, after_inv["pageCount"]))) if new_toc else after_inv
-                # T10: b_slice and a_slice already exclude TOC pages, so do NOT subtract gen_links a second time.
+                # T10/X9: b_slice and a_slice already exclude TOC pages, so do NOT subtract gen_links a second time.
                 losses = diff_inventories(b_slice, a_slice, exclude_generated_links=0)
+                dropped_toc = sim_res.get("droppedTocComments") or []
+                if dropped_toc:
+                    losses.append(
+                        f"toc_comments_deleted: {len(dropped_toc)} comment(s) on old contents page(s) will be deleted"
+                    )
+                for tw in (sim_res.get("warnings") or []):
+                    warnings.append(str(tw))
                 return losses, {"before": before_agg, "after": after_inv}, warnings, step_errors, required_confirmations, extra_meta
 
             if operation == "production_portfolio_create":
@@ -998,6 +1005,17 @@ def _simulate_real_losses(
                 raise ProductionRefusal("PREVIEW_FAILED", f"Dry-run preview produced no output for {operation}.")
             after_inv = inventory_pdf_bytes(sim_out.read_bytes())
             losses = diff_inventories(before_agg, after_inv)
+            if operation == "production_deskew":
+                # X10: Disclose any annotations that could not be moved with the deskewed image.
+                unmoved_list: list[str] = []
+                for pg_r in (sim_res.get("pages") or []):
+                    unm = pg_r.get("unmovedAnnotations") or []
+                    if unm:
+                        unmoved_list.append(f"p.{pg_r.get('page')}: {', '.join(str(x) for x in unm)}")
+                if unmoved_list:
+                    msg = f"deskew_unmoved_comments: {'; '.join(unmoved_list)}"
+                    losses.append(msg)
+                    warnings.append(msg)
             if operation == "production_tile_poster":
                 # T4: Report any source pages omitted from poster tiling
                 if "sourcePageIndices" in sim_res and sim_res.get("sourcePageIndices") is not None:

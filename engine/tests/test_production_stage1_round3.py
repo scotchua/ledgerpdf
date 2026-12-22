@@ -729,7 +729,7 @@ def test_exhaustive_loss_matrix_all_22_ops_and_20_workflows(tmp_path: Path):
             try:
                 prev = preview_production_operation(op_name, {"path": str(src.resolve()), "output": str(out.resolve()), **call_extra})
             except ProductionRefusal as exc:
-                if exc.code in ("UNSUPPORTED_PRESERVATION", "UNEMBEDDED_FONT", "PDFA_VALIDATION_FAILED"):
+                if exc.code in ("UNSUPPORTED_PRESERVATION", "UNEMBEDDED_FONT", "PDFA_VALIDATION_FAILED", "MISSING_ANNOTATION_APPEARANCE"):
                     assert not out.exists()
                     continue
                 raise

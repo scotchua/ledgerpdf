@@ -231,27 +231,93 @@ def _collect_unembedded_font_names(pf: dict[str, Any]) -> list[str]:
 
 
 def _detect_unsupported_cmyk_colorspaces(pdf: pikepdf.Pdf) -> list[str]:
-    """P6: Detect DeviceCMYK color spaces not covered by the sRGB OutputIntent."""
+    """P6/X6: Deep scan EVERY PDF object (pages, Form XObjects, /AP stamps, shadings, resources) for CMYK and spot colors."""
     hits: set[str] = set()
-    for pg in pdf.pages:
+
+    def _check_cs(cs: Any) -> None:
+        if cs is None:
+            return
+        if cs == Name("/DeviceCMYK"):
+            hits.add("DeviceCMYK")
+        elif cs == Name("/Separation"):
+            hits.add("Separation")
+        elif cs == Name("/DeviceN"):
+            hits.add("DeviceN")
+        elif isinstance(cs, Array) and len(cs) > 0:
+            head = cs[0]
+            if head == Name("/DeviceCMYK"):
+                hits.add("DeviceCMYK")
+            elif head == Name("/Separation"):
+                hits.add("Separation")
+            elif head == Name("/DeviceN"):
+                hits.add("DeviceN")
+            elif head == Name("/ICCBased") and len(cs) > 1 and isinstance(cs[1], Stream):
+                if int(cs[1].get("/N", 0) or 0) == 4:
+                    hits.add("DeviceCMYK")
+
+    seen_ogs: set[tuple[int, int]] = set()
+
+    def _scan_obj(d: Any, depth: int = 0) -> None:
+        if depth > 12 or d is None:
+            return
         try:
-            for operands, op in pikepdf.parse_content_stream(pg):
-                op_s = str(op)
-                if op_s in ("k", "K"):
-                    hits.add("DeviceCMYK")
-                elif op_s in ("cs", "CS") and operands and str(operands[0]) == "/DeviceCMYK":
-                    hits.add("DeviceCMYK")
+            if isinstance(d, (Dictionary, Array, Stream)):
+                og = d.objgen
+                if og != (0, 0):
+                    if og in seen_ogs:
+                        return
+                    seen_ogs.add(og)
+            if isinstance(d, Array):
+                if len(d) > 0 and d[0] in (Name("/DeviceCMYK"), Name("/Separation"), Name("/DeviceN"), Name("/ICCBased")):
+                    _check_cs(d)
+                for item in d:
+                    if isinstance(item, (Dictionary, Array)):
+                        _scan_obj(item, depth + 1)
+            elif isinstance(d, (Dictionary, Stream)):
+                for key in ("/ColorSpace", "/CS"):
+                    if key in d:
+                        val = d.get(key)
+                        if isinstance(val, Dictionary):
+                            for _, sub_cs in val.items():
+                                _check_cs(sub_cs)
+                        else:
+                            _check_cs(val)
+                for nested_k in ("/Resources", "/Shading", "/Pattern", "/XObject", "/AP", "/Group"):
+                    if nested_k in d:
+                        nv = d.get(nested_k)
+                        if isinstance(nv, Dictionary):
+                            _scan_obj(nv, depth + 1)
+                            for _, sub_v in nv.items():
+                                if isinstance(sub_v, (Dictionary, Array, Stream)):
+                                    _scan_obj(sub_v, depth + 1)
+                        elif isinstance(nv, (Array, Stream)):
+                            _scan_obj(nv, depth + 1)
         except Exception:
             pass
-        res = pg.obj.get("/Resources")
-        if isinstance(res, Dictionary):
-            xo = res.get("/XObject")
-            if isinstance(xo, Dictionary):
-                for _, obj in xo.items():
-                    if isinstance(obj, Stream) and obj.get("/Subtype") == Name("/Image"):
-                        cs = obj.get("/ColorSpace")
-                        if cs == Name("/DeviceCMYK") or (isinstance(cs, Array) and len(cs) > 0 and cs[0] == Name("/DeviceCMYK")):
-                            hits.add("DeviceCMYK")
+
+    for obj in pdf.objects:
+        try:
+            if isinstance(obj, Array) and len(obj) > 0 and obj[0] in (Name("/DeviceCMYK"), Name("/Separation"), Name("/DeviceN"), Name("/ICCBased")):
+                _check_cs(obj)
+            elif isinstance(obj, Stream):
+                _scan_obj(obj, 0)
+                sub = obj.get("/Subtype")
+                is_content_like = sub == Name("/Form") or obj.get("/PatternType") == 1
+                if is_content_like or (sub is None and obj.get("/Type") is None and "/Length" in obj):
+                    if int(obj.get("/Length", 0) or 0) <= 2_000_000:
+                        try:
+                            for operands, op in pikepdf.parse_content_stream(obj):
+                                op_s = str(op)
+                                if op_s in ("k", "K"):
+                                    hits.add("DeviceCMYK")
+                                elif op_s in ("cs", "CS") and operands and str(operands[0]) == "/DeviceCMYK":
+                                    hits.add("DeviceCMYK")
+                        except Exception:
+                            pass
+            elif isinstance(obj, Dictionary):
+                _scan_obj(obj, 0)
+        except Exception:
+            continue
     return sorted(hits)
 
 

@@ -11,6 +11,7 @@ import math
 import os
 from pathlib import Path
 import re
+import sys
 from typing import Any
 from uuid import uuid4
 
@@ -48,7 +49,11 @@ _MARK_TAG = Name("/Artifact")
 _MARK_PROP_KEY = "LedgerPDFProductionMark"
 _MARK_KIND_KEY = "LPProdMarkKind"
 _PLACEHOLDER_RE = re.compile(r"\{(page|total|filename|date|section|bates)\}")
-_BUNDLED_FONT_DIR = Path(reportlab.__file__).parent / "fonts"
+_BUNDLED_FONT_DIR = (
+    Path(getattr(sys, "_MEIPASS", "")) / "reportlab" / "fonts"
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS")
+    else Path(reportlab.__file__).parent / "fonts"
+)
 _BUNDLED_FONT_MAP = {
     "Helvetica": ("LPVera", "Vera.ttf"),
     "Helvetica-Bold": ("LPVeraBd", "VeraBd.ttf"),
@@ -56,8 +61,8 @@ _BUNDLED_FONT_MAP = {
     "Helvetica-BoldOblique": ("LPVeraBI", "VeraBI.ttf"),
     "Times-Roman": ("LPVera", "Vera.ttf"),
     "Times-Bold": ("LPVeraBd", "VeraBd.ttf"),
-    "Courier": ("LPVeraMono", "VeraMono.ttf"),
-    "Courier-Bold": ("LPVeraMoBd", "VeraMoBd.ttf"),
+    "Courier": ("LPVera", "Vera.ttf"),
+    "Courier-Bold": ("LPVeraBd", "VeraBd.ttf"),
 }
 _REGISTERED_BUNDLED_FONTS: set[str] = set()
 
@@ -335,7 +340,11 @@ def _strip_production_marks_from_pdf(
             return True
         raw_k = str(obj_dict.get(f"/{_MARK_KIND_KEY}", "") or "").strip() if hasattr(obj_dict, "get") else ""
         if not raw_k:
-            return True
+            # X5: Refuse selective replacement when an existing production mark has no stored kind!
+            raise ProductionRefusal(
+                "UNTYPED_EXISTING_MARK",
+                "Cannot selectively replace marks because an existing production mark has no stored kind; remove it explicitly first.",
+            )
         existing_kinds = {k.strip() for k in raw_k.split(",") if k.strip()}
         return bool(existing_kinds & target_kinds)
 
@@ -445,12 +454,14 @@ def _apply_marks_to_bytes(
         removed_count = 0
         applied_kinds: set[str] = set()
         if header_footer_cfg:
-            applied_kinds.add("header_footer")
+            if any(header_footer_cfg.get(k) for k in ("header", "firstPageHeader", "oddHeader", "evenHeader")):
+                applied_kinds.add("header")
+            if any(header_footer_cfg.get(k) for k in ("footer", "firstPageFooter", "oddFooter", "evenFooter")):
+                applied_kinds.add("footer")
         if watermark_cfg:
             applied_kinds.add("watermark")
         if bates_cfg:
             applied_kinds.add("bates")
-        kind_tag = ",".join(sorted(applied_kinds)) or "header_footer"
         collision_src_data = src_data
         if replace_existing_mark_id is not None:
             tk = applied_kinds if replace_existing_mark_id == "*" else None
@@ -500,41 +511,39 @@ def _apply_marks_to_bytes(
                     bates_cursor += 1
 
                 hf_layout = _resolve_layout_for_page(header_footer_cfg or {}, idx + 1) if (header_footer_cfg or bates_cfg) else None
+                bates_only_layout = None
                 if bates_cfg:
-                    hf_layout = json.loads(json.dumps(hf_layout or {"fontSize": 8.5, "color": "#222222", "header": {}, "footer": {}}))
-                    hf_layout.setdefault("header", {})
-                    hf_layout.setdefault("footer", {})
-                    band, slot = bates_pos.split("_", 1) if "_" in bates_pos else ("footer", "right")
-                    band = "header" if band in ("top", "header") else "footer"
-                    slot = slot if slot in ("left", "center", "right") else "right"
-                    existing_txt = str(hf_layout[band].get(slot, "") or "")
-                    # C5: NEVER append Bates a second time if {bates} placeholder is already present anywhere in header/footer!
-                    already_has_bates_placeholder = any(
+                    already_has_bates_placeholder = bool(hf_layout) and any(
                         "{bates}" in str((hf_layout.get(b) or {}).get(s, "") or "")
                         for b in ("header", "footer")
                         for s in ("left", "center", "right")
                     )
                     if not already_has_bates_placeholder:
-                        hf_layout[band][slot] = f"{existing_txt}  {bates_str}".strip() if existing_txt else bates_str
+                        band, slot = bates_pos.split("_", 1) if "_" in bates_pos else ("footer", "right")
+                        band = "header" if band in ("top", "header") else "footer"
+                        slot = slot if slot in ("left", "center", "right") else "right"
+                        bates_only_layout = {
+                            "fontSize": 8.5,
+                            "color": "#222222",
+                            "header": {slot: bates_str} if band == "header" else {},
+                            "footer": {slot: bates_str} if band == "footer" else {},
+                        }
 
-                overlay_bytes, mark_boxes = _build_overlay_pdf_bytes(
-                    width_pt=disp_w,
-                    height_pt=disp_h,
-                    header_footer=hf_layout,
-                    watermark=watermark_cfg if (watermark_cfg and watermark_cfg.get("kind") != "pdf") else None,
-                    watermark_image_bytes=wm_img_bytes,
-                    page_num=idx + 1,
-                    total_pages=n_pages,
-                    filename=filename,
-                    section=section_title,
-                    date_str=eff_date,
-                    bates_str=bates_str,
-                )
-                all_collisions.extend(_detect_collisions(collision_src_data, idx, mark_boxes))
-
-                with pikepdf.open(BytesIO(overlay_bytes)) as ov_pdf:
-                    ov_xo = pdf.copy_foreign(ov_pdf.pages[0].as_form_xobject())
-                ov_xo[Name(f"/{_MARK_KIND_KEY}")] = pikepdf.String(kind_tag)
+                # X5: Build SEPARATE overlay Form XObjects & /Contents streams per mark kind so replacing one leaves the rest!
+                layer_specs: list[tuple[str, dict[str, Any] | None, dict[str, Any] | None, bool]] = []
+                if hf_layout:
+                    h_part = {k: v for k, v in hf_layout.items() if k != "footer"}
+                    if any(str(v).strip() for v in (h_part.get("header") or {}).values()):
+                        layer_specs.append(("header", {**h_part, "footer": {}}, None, False))
+                    f_part = {k: v for k, v in hf_layout.items() if k != "header"}
+                    if any(str(v).strip() for v in (f_part.get("footer") or {}).values()):
+                        layer_specs.append(("footer", {**f_part, "header": {}}, None, False))
+                if bates_only_layout:
+                    layer_specs.append(("bates", bates_only_layout, None, False))
+                if watermark_cfg and watermark_cfg.get("kind") != "pdf":
+                    layer_specs.append(("watermark", None, watermark_cfg, bool(watermark_cfg.get("behindContent", False))))
+                if pdf_wm_xo is not None:
+                    layer_specs.append(("watermark", None, watermark_cfg, bool((watermark_cfg or {}).get("behindContent", False))))
 
                 res = p.obj.get("/Resources")
                 if not isinstance(res, Dictionary):
@@ -544,10 +553,6 @@ def _apply_marks_to_bytes(
                 if not isinstance(xo_dict, Dictionary):
                     xo_dict = Dictionary()
                     res[Name("/XObject")] = xo_dict
-
-                xo_name_str = f"LPProdMark_{mark_id}_{idx + 1}"
-                ov_xo[Name(f"/{_MARK_PROP_KEY}")] = pikepdf.String(mark_id)
-                xo_dict[Name(f"/{xo_name_str}")] = ov_xo
 
                 # B4: Transform from displayed upright space back to page user space when rotated
                 if rot == 90:
@@ -559,36 +564,61 @@ def _apply_marks_to_bytes(
                 else:
                     mat = f"1 0 0 1 {cb[0]:.3f} {cb[1]:.3f}"
 
-                extra_wm_cmd = ""
-                if pdf_wm_xo is not None:
-                    wm_xo_name = f"LPProdMark_{mark_id}_wm_{idx + 1}"
-                    xo_dict[Name(f"/{wm_xo_name}")] = pdf.copy_foreign(pdf_wm_xo)
-                    opacity = max(0.05, min(1.0, float((watermark_cfg or {}).get("opacity", 0.25))))
-                    gs_name = f"LPGS_{mark_id}"
-                    egs = res.get("/ExtGState")
-                    if not isinstance(egs, Dictionary):
-                        egs = Dictionary()
-                        res[Name("/ExtGState")] = egs
-                    egs[Name(f"/{gs_name}")] = Dictionary(Type=Name("/ExtGState"), ca=opacity, CA=opacity)
-                    extra_wm_cmd = f"q /{gs_name} gs {mat} cm /{wm_xo_name} Do Q\n"
+                front_streams: list[Any] = []
+                behind_streams: list[Any] = []
+                for li, (l_kind, l_hf, l_wm, l_behind) in enumerate(layer_specs):
+                    if l_kind == "watermark" and pdf_wm_xo is not None and l_wm is watermark_cfg and watermark_cfg.get("kind") == "pdf":
+                        wm_xo_name = f"LPProdMark_{mark_id}_wm_{idx + 1}"
+                        copied_wm = pdf.copy_foreign(pdf_wm_xo)
+                        copied_wm[Name(f"/{_MARK_PROP_KEY}")] = pikepdf.String(mark_id)
+                        copied_wm[Name(f"/{_MARK_KIND_KEY}")] = pikepdf.String("watermark")
+                        xo_dict[Name(f"/{wm_xo_name}")] = copied_wm
+                        opacity = max(0.05, min(1.0, float((watermark_cfg or {}).get("opacity", 0.25))))
+                        gs_name = f"LPGS_{mark_id}"
+                        egs = res.get("/ExtGState")
+                        if not isinstance(egs, Dictionary):
+                            egs = Dictionary()
+                            res[Name("/ExtGState")] = egs
+                        egs[Name(f"/{gs_name}")] = Dictionary(Type=Name("/ExtGState"), ca=opacity, CA=opacity)
+                        ms = pdf.make_stream(
+                            f"/Artifact << /{_MARK_PROP_KEY} ({mark_id}) >> BDC\nq /{gs_name} gs {mat} cm /{wm_xo_name} Do Q\nEMC\n".encode("ascii")
+                        )
+                    else:
+                        overlay_bytes, mark_boxes = _build_overlay_pdf_bytes(
+                            width_pt=disp_w,
+                            height_pt=disp_h,
+                            header_footer=l_hf,
+                            watermark=l_wm,
+                            watermark_image_bytes=wm_img_bytes if l_wm is not None else None,
+                            page_num=idx + 1,
+                            total_pages=n_pages,
+                            filename=filename,
+                            section=section_title,
+                            date_str=eff_date,
+                            bates_str=bates_str,
+                        )
+                        all_collisions.extend(_detect_collisions(collision_src_data, idx, mark_boxes))
+                        with pikepdf.open(BytesIO(overlay_bytes)) as ov_pdf:
+                            ov_xo = pdf.copy_foreign(ov_pdf.pages[0].as_form_xobject())
+                        ov_xo[Name(f"/{_MARK_KIND_KEY}")] = pikepdf.String(l_kind)
+                        ov_xo[Name(f"/{_MARK_PROP_KEY}")] = pikepdf.String(mark_id)
+                        xo_name_str = f"LPProdMark_{mark_id}_{l_kind}_{idx + 1}" if li > 0 or len(layer_specs) > 1 else f"LPProdMark_{mark_id}_{idx + 1}"
+                        xo_dict[Name(f"/{xo_name_str}")] = ov_xo
+                        ms = pdf.make_stream(
+                            f"/Artifact << /{_MARK_PROP_KEY} ({mark_id}) >> BDC\nq {mat} cm /{xo_name_str} Do Q\nEMC\n".encode("ascii")
+                        )
+                    ms[Name(f"/{_MARK_PROP_KEY}")] = pikepdf.String(mark_id)
+                    ms[Name(f"/{_MARK_KIND_KEY}")] = pikepdf.String(l_kind)
+                    if l_behind:
+                        behind_streams.append(ms)
+                    else:
+                        front_streams.append(ms)
 
-                mark_stream = pdf.make_stream(
-                    (
-                        f"/Artifact << /{_MARK_PROP_KEY} ({mark_id}) >> BDC\n"
-                        f"{extra_wm_cmd}"
-                        f"q {mat} cm /{xo_name_str} Do Q\n"
-                        f"EMC\n"
-                    ).encode("ascii")
-                )
-                mark_stream[Name(f"/{_MARK_PROP_KEY}")] = pikepdf.String(mark_id)
-                mark_stream[Name(f"/{_MARK_KIND_KEY}")] = pikepdf.String(kind_tag)
-
-                # Wrap existing content in q ... Q so graphics state never leaks into overlay
+                # Wrap existing content in q ... Q so graphics state never leaks into overlays
                 old_contents = p.obj.get("/Contents")
-                behind = bool((watermark_cfg or {}).get("behindContent", False))
                 new_arr = Array()
-                if behind:
-                    new_arr.append(mark_stream)
+                for bs in behind_streams:
+                    new_arr.append(bs)
                 if isinstance(old_contents, Array):
                     new_arr.append(pdf.make_stream(b"q\n"))
                     for s in old_contents:
@@ -598,8 +628,8 @@ def _apply_marks_to_bytes(
                     new_arr.append(pdf.make_stream(b"q\n"))
                     new_arr.append(old_contents)
                     new_arr.append(pdf.make_stream(b"\nQ\n"))
-                if not behind:
-                    new_arr.append(mark_stream)
+                for fs in front_streams:
+                    new_arr.append(fs)
                 p.obj[Name("/Contents")] = new_arr
         finally:
             if pdf_wm_doc is not None:
