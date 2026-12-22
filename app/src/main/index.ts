@@ -74,6 +74,7 @@ import { registerNativeNoteIpc } from './native-note'
 import { registerTextHighlightIpc } from './text-highlight'
 import { registerCommentReplyIpc } from './comment-reply'
 import { registerComparePagesIpc } from './compare-pages'
+import { registerRevisionRollforwardIpc } from './revision-rollforward'
 import { registerDocumentIntelligenceIpc } from './document-intelligence'
 import { registerPdfAccessibilityIpc } from './pdf-accessibility'
 import { registerRecipientPagePreviewIpc } from './recipient-page-preview'
@@ -1176,7 +1177,8 @@ function registerIpc(): void {
     runEngine
   })
   registerDocumentPropertiesIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest, isActiveWorkingCopy })
-  registerComparePagesIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest })
+  const { readSelectedPair } = registerComparePagesIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest })
+  registerRevisionRollforwardIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, readSelectedPair, hiddenDevTest: isDev && backgroundTest })
   registerDocumentIntelligenceIpc({
     assertTrusted: assertTrustedIpc,
     runEngine,

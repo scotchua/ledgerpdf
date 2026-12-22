@@ -56,6 +56,7 @@ import { registerPdfAExportMcpTools } from './pdfa-export'
 import { registerTextRedactionMcpTools } from './text-redaction'
 import { registerCommentExchangeMcpTools } from './comment-exchange'
 import { registerPdfSignaturesMcpTools } from './pdf-signatures'
+import { registerRevisionRollforwardMcpTools } from './revision-rollforward'
 import { applySchema, editCopyIdSchema, editCopyOperationSchema, editCopySuccess, editFontStrategySchema,
   pageNumberSchema, publicApply, publicPreview,
   publicTargets, restoreSchema, sha256Schema } from './edit-copy'
@@ -3328,6 +3329,7 @@ registerPdfAExportMcpTools(deliveryMcpServer, deliveryMcpDeps)
 registerTextRedactionMcpTools(deliveryMcpServer, deliveryMcpDeps)
 registerCommentExchangeMcpTools(deliveryMcpServer, deliveryMcpDeps)
 registerPdfSignaturesMcpTools(deliveryMcpServer, deliveryMcpDeps)
+registerRevisionRollforwardMcpTools(deliveryMcpServer, { ...deliveryMcpDeps, isLiveOwner: () => Boolean(owner) })
 
 registerTool(
   'compare_pdf_info',
