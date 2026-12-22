@@ -5167,6 +5167,31 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   .compare-range-detail-head { flex-direction: column; }
 }
 
+.compare-revision-root { display: grid; gap: 10px; }
+.compare-revision-bar, .compare-revision-actions, .compare-revision-summary,
+.compare-revision-tabs, .compare-revision-controls, .compare-revision-pager,
+.compare-revision-review-actions, .compare-revision-rematch,
+.compare-revision-view-controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.compare-revision-bar { justify-content: space-between; border-block: 1px solid var(--border); padding-block: 8px; }
+.compare-revision-summary { padding: 8px 10px; border: 1px solid var(--border); border-radius: 5px; font-size: 13px; gap: 14px; }
+.compare-revision-tabs button[aria-selected="true"] { border-color: var(--primary); font-weight: 700; }
+.compare-revision-split { display: grid; grid-template-columns: minmax(260px, 340px) minmax(0, 1fr); gap: 12px; align-items: start; }
+.compare-revision-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; max-height: 55vh; overflow: auto; }
+.compare-revision-list button { display: grid; gap: 2px; width: 100%; text-align: left; padding: 6px 8px; border: 1px solid var(--border); border-radius: 5px; background: var(--surface); }
+.compare-revision-list button.active, .compare-revision-list button:focus-visible { border-color: var(--primary); }
+.rev-badge { font-size: 11px; font-weight: 700; }
+.rev-pages { font-size: 13px; font-variant-numeric: tabular-nums; }
+.rev-meta { font-size: 11px; color: var(--muted); }
+.compare-revision-detail, .compare-revision-card { border: 1px solid var(--border); border-radius: 6px; padding: 10px; display: grid; gap: 8px; background: var(--surface); }
+.compare-revision-panes { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px; }
+.rev-pane { max-height: 45vh; overflow: auto; border: 1px solid var(--border); border-radius: 4px; padding: 4px; }
+.rev-pane img { display: block; max-width: none; height: auto; }
+.compare-revision-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.compare-revision-table th, .compare-revision-table td { border: 1px solid var(--border); padding: 6px 8px; text-align: left; }
+@media (max-width: 820px) {
+  .compare-revision-split { grid-template-columns: 1fr; }
+}
+
 /* Find keeps its result box separate from the verified tape source outline. */
 .binder-find-highlight {
   position: absolute;

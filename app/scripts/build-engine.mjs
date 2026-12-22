@@ -93,11 +93,12 @@ await access(veraLicense, constants.R_OK)
 // bundle root.
 const liberationDir = path.join(appDir, 'node_modules', 'pdfjs-dist', 'standard_fonts')
 const liberationFont = path.join(liberationDir, 'LiberationSans-Regular.ttf')
+const liberationBoldFont = path.join(liberationDir, 'LiberationSans-Bold.ttf')
 const liberationLicense = path.join(liberationDir, 'LICENSE_LIBERATION')
 const liberationDest = 'workpaper_engine/reference_fonts'
-for (const file of [liberationFont, liberationLicense]) {
+for (const file of [liberationFont, liberationBoldFont, liberationLicense]) {
   await access(file, constants.R_OK).catch(() => {
-    throw new Error(`Edit a copy reference font asset is missing at ${file}. Run npm ci in app/ first.`)
+    throw new Error(`Edit a copy / revision report font asset is missing at ${file}. Run npm ci in app/ first.`)
   })
 }
 console.log(
@@ -135,6 +136,8 @@ const pyInstallerArgs = [
   `${veraLicense}${path.delimiter}reportlab/fonts`,
   '--add-data',
   `${liberationFont}${path.delimiter}${liberationDest}`,
+  '--add-data',
+  `${liberationBoldFont}${path.delimiter}${liberationDest}`,
   '--add-data',
   `${liberationLicense}${path.delimiter}${liberationDest}`,
   // Document Intelligence reads these packages' bundled data at runtime: the python-docx and
@@ -185,6 +188,10 @@ const requiredData = [
     'Edit a copy LiberationSans reference',
     /(?:^|[\\/])workpaper_engine[\\/]reference_fonts[\\/]LiberationSans-Regular\.ttf$/
   ],
+  [
+    'Revision report LiberationSans Bold font',
+    /(?:^|[\\/])workpaper_engine[\\/]reference_fonts[\\/]LiberationSans-Bold\.ttf$/
+  ],
   ['Edit a copy Liberation license', /(?:^|[\\/])workpaper_engine[\\/]reference_fonts[\\/]LICENSE_LIBERATION$/]
 ]
 const missingData = requiredData.filter(([, pattern]) => !bundled.some((f) => pattern.test(f))).map(([label]) => label)
@@ -192,7 +199,7 @@ if (missingData.length > 0) {
   throw new Error(`Frozen sidecar is missing production engine data: ${missingData.join(', ')}`)
 }
 // The packaged reference must be byte-for-byte the pdfjs-dist file it was copied from.
-for (const source of [liberationFont, liberationLicense]) {
+for (const source of [liberationFont, liberationBoldFont, liberationLicense]) {
   const suffix = path.join(...liberationDest.split('/'), path.basename(source))
   const copies = bundled.filter((f) => f === suffix || f.endsWith(`${path.sep}${suffix}`))
   if (copies.length !== 1) {

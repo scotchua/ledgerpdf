@@ -60,6 +60,62 @@ const api = {
   compareChoose: (side: CompareSide): Promise<CompareSelection | null> => ipcRenderer.invoke('comparePages:choose', side),
   comparePages: (request: ComparePageRequest): Promise<ComparePageResult> => ipcRenderer.invoke('comparePages:read', request),
   compareRange: (request: CompareRangeRequest): Promise<CompareRangeResult> => ipcRenderer.invoke('comparePages:range', request),
+  revisionCancel: (): Promise<{ cancelled: boolean }> => ipcRenderer.invoke('revision:cancel'),
+  revisionIndexAlign: (request: {
+    beforeId: string
+    afterId: string
+    overrides?: import('../shared/revision-rollforward').RevisionOverrides
+    fastMode?: boolean
+    renderVisual?: boolean
+  }): Promise<import('../shared/revision-rollforward').RevisionIndexAlignResult> => ipcRenderer.invoke('revision:indexAlign', request),
+  revisionDiffPair: (request: {
+    beforeId: string
+    afterId: string
+    beforePage: number
+    afterPage: number
+    suppressScanNoise?: boolean
+    suppressBackground?: boolean
+    priorWaivers?: unknown[]
+    includeImages?: boolean
+  }): Promise<import('../shared/revision-rollforward').RevisionDiffPairDesktopResult> => ipcRenderer.invoke('revision:diffPair', request),
+  revisionSessionSave: (request: { session: Record<string, unknown> }): Promise<{ outputPath: string; sha256: string; bytes: number } | null> =>
+    ipcRenderer.invoke('revision:sessionSave', request),
+  revisionSessionLoad: (request: { beforeId?: string; afterId?: string }): Promise<Record<string, unknown> | null> =>
+    ipcRenderer.invoke('revision:sessionLoad', request),
+  revisionRollforwardPreview: (request: {
+    beforeId: string
+    afterId: string
+    alignment: Record<string, unknown>
+    changedBeforePages?: number[]
+    priorSession?: Record<string, unknown>
+    choosePriorBinder?: boolean
+  }): Promise<import('../shared/revision-rollforward').RevisionRollforwardPreview | null> => ipcRenderer.invoke('revision:rollforwardPreview', request),
+  revisionRollforwardApply: (request: {
+    beforeId: string
+    afterId: string
+    preview?: Record<string, unknown>
+    selectedItemIds: string[]
+    expectedPreviewId: string
+  }): Promise<import('../shared/revision-rollforward').RevisionRollforwardApplyResult | null> => ipcRenderer.invoke('revision:rollforwardApply', request),
+  revisionReportPreview: (request: {
+    alignment: Record<string, unknown>
+    financialFindings?: unknown[]
+    flaggedYearChecks?: unknown[]
+    rollforwardPreviewId?: string
+    decisions?: unknown[]
+    incompletePairs?: string[]
+    comparedPairs?: string[]
+  }): Promise<import('../shared/revision-rollforward').RevisionReportPreview> => ipcRenderer.invoke('revision:reportPreview', request),
+  revisionReportExport: (request: {
+    alignment: Record<string, unknown>
+    stem?: string
+    financialFindings?: unknown[]
+    flaggedYearChecks?: unknown[]
+    rollforwardPreviewId?: string
+    decisions?: unknown[]
+    incompletePairs?: string[]
+    comparedPairs?: string[]
+  }): Promise<import('../shared/revision-rollforward').RevisionReportExportResult | null> => ipcRenderer.invoke('revision:reportExport', request),
 
   /** Local Document Intelligence IPC surface (DI-001 / DI-002 / DI-018). */
   docIntelListTools: (): Promise<{ ok: boolean; tools: string[] }> =>

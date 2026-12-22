@@ -233,6 +233,109 @@ def handle(command: dict) -> dict:
     if cmd == "compare_pdf_range":
         from .compare_pages import compare_pdf_range
         return {"ok": True, "result": compare_pdf_range(command)}
+    if cmd == "revision_index_align":
+        from .revision.descriptors import index_document
+        from .revision.alignment import align_documents
+        bi = index_document(
+            command["beforePath"],
+            expected_sha256=command.get("beforeSha256"),
+            fast_mode=bool(command.get("fastMode", False)),
+            render_visual=bool(command.get("renderVisual", True)),
+        )
+        ai = index_document(
+            command["afterPath"],
+            expected_sha256=command.get("afterSha256"),
+            fast_mode=bool(command.get("fastMode", False)),
+            render_visual=bool(command.get("renderVisual", True)),
+        )
+        al = align_documents(bi, ai, overrides=command.get("overrides"))
+        return {"ok": True, "result": {
+            "beforeName": bi["fileName"],
+            "afterName": ai["fileName"],
+            "beforeSettingsHash": bi["settingsHash"],
+            "afterSettingsHash": ai["settingsHash"],
+            "alignment": al,
+        }}
+    if cmd == "revision_diff_pair":
+        from .revision.diff_engine import compare_aligned_pair
+        from .revision.financial import compare_financial_schedules
+        diff = compare_aligned_pair(
+            command["beforePath"],
+            command["afterPath"],
+            int(command["beforePage"]),
+            int(command["afterPage"]),
+            suppress_scan_noise=bool(command.get("suppressScanNoise", True)),
+            suppress_background=bool(command.get("suppressBackground", True)),
+        )
+        fin = compare_financial_schedules(
+            diff["beforeLines"],
+            diff["afterLines"],
+            prior_waivers=command.get("priorWaivers"),
+            page_context={"beforePage": int(command["beforePage"]), "afterPage": int(command["afterPage"])},
+            text_truncated=bool(diff["textTruncated"]),
+        )
+        return {"ok": True, "result": {"diff": diff, "financial": fin}}
+    if cmd == "revision_rollforward_preview":
+        from .revision.rollforward import preview_rollforward
+        res = preview_rollforward(
+            command["alignment"],
+            prior_binder_path=command.get("priorBinderPath"),
+            prior_session=command.get("priorSession"),
+            before_pdf_path=command.get("beforePath"),
+            after_pdf_path=command.get("afterPath"),
+            changed_before_pages=set(command.get("changedBeforePages")) if command.get("changedBeforePages") is not None else None,
+        )
+        return {"ok": True, "result": res}
+    if cmd == "revision_rollforward_apply":
+        from .revision.rollforward import apply_rollforward
+        res = apply_rollforward(
+            command["preview"],
+            revised_after_path=command["revisedAfterPath"],
+            output_binder_path=command["outputBinderPath"],
+            selected_item_ids=list(command["selectedItemIds"]),
+            expected_preview_id=command["expectedPreviewId"],
+            expected_after_sha256=command["expectedAfterSha256"],
+            actor_kind=str(command.get("actorKind", "human")),
+            agent_run=command.get("agentRun"),
+            prior_binder_path=command.get("priorBinderPath"),
+        )
+        return {"ok": True, "result": res}
+    if cmd == "revision_report_preview":
+        from .revision.reports import preview_report_summary
+        res = preview_report_summary(
+            command["alignment"],
+            financial_findings=command.get("financialFindings"),
+            flagged_year_checks=command.get("flaggedYearChecks"),
+            rollforward_preview=command.get("rollforwardPreview"),
+            decisions=command.get("decisions"),
+            incomplete_pairs=command.get("incompletePairs"),
+            compared_pairs=command.get("comparedPairs"),
+        )
+        return {"ok": True, "result": res}
+    if cmd == "revision_report_export":
+        from .revision.reports import export_revision_reports
+        res = export_revision_reports(
+            command["alignment"],
+            output_dir=command["outputDir"],
+            stem=str(command.get("stem", "revision-report")),
+            financial_findings=command.get("financialFindings"),
+            flagged_year_checks=command.get("flaggedYearChecks"),
+            rollforward_preview=command.get("rollforwardPreview"),
+            decisions=command.get("decisions"),
+            incomplete_pairs=command.get("incompletePairs"),
+            compared_pairs=command.get("comparedPairs"),
+        )
+        return {"ok": True, "result": res}
+    if cmd == "revision_session_save":
+        from .revision.session_store_compare import save_comparison_session
+        return {"ok": True, "result": save_comparison_session(command["session"], command["outputPath"])}
+    if cmd == "revision_session_load":
+        from .revision.session_store_compare import load_comparison_session
+        return {"ok": True, "result": load_comparison_session(
+            command["sessionPath"],
+            before_path=command.get("beforePath"),
+            after_path=command.get("afterPath"),
+        )}
     if cmd == "inspect_pdf_accessibility":
         from .accessibility_inspection import inspect_pdf_accessibility
         return {"ok": True, "result": inspect_pdf_accessibility(command)}
