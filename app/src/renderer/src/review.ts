@@ -13,6 +13,7 @@ import {
   resolvedConnectorPeers,
   coverIsStale,
   revertibleRunItems,
+  retiredEntryIds,
   reversedEntryIds,
   statusCounts,
   statusDefs,
@@ -299,7 +300,8 @@ export function connectorIssues(session: Session): ConnectorIssue[] {
 
 export function reviewRuns(session: Session): ReviewRun[] {
   const journal = session.journal ?? []
-  const spent = reversedEntryIds(session)
+  const settled = retiredEntryIds(session)
+  const reversed = reversedEntryIds(session)
   const runOrder: string[] = []
   const seen = new Set<string>()
   const notice = (run?: string): void => {
@@ -342,12 +344,13 @@ export function reviewRuns(session: Session): ReviewRun[] {
         entries,
         pageIds: session.pages.filter((page) => pages.has(page.id)).map((page) => page.id),
         // A page move or rotation with a recorded inverse counts as undoable;
-        // revert still declines a reorder a person has since overtaken. An
-        // inverse an earlier revert already applied no longer counts.
+        // revert still declines a reorder a person has since overtaken. Once a
+        // revert has settled a change it no longer counts, reversed or not.
         remainingItems: run === 'you' ? 0
           : revertibleRunItems(session, run) +
-            entries.filter((entry) => entry.structural && entry.undo && !spent.has(entry.id)).length,
-        structural: entries.filter((entry) => entry.structural && !entry.undo),
+            entries.filter((entry) => entry.structural && entry.undo && !settled.has(entry.id)).length,
+        structural: entries.filter((entry) => entry.structural &&
+          (!entry.undo || (settled.has(entry.id) && !reversed.has(entry.id)))),
         ...(entries[0]?.at ? { firstAt: entries[0].at } : {}),
         ...(entries.at(-1)?.at ? { lastAt: entries.at(-1)!.at } : {})
       }

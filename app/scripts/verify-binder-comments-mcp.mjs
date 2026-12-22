@@ -289,6 +289,19 @@ try {
   await refused('binder_comments_export', { output: summary }, /overwrite/i, 'an existing summary')
   await refused('binder_comments_export', { output: path.join(root, 'summary.txt') }, /\.csv/, 'a non-CSV name')
 
+  // ---- one kind across every page; an unknown kind is refused before anything is written
+  const marked = path.join(root, 'highlights.csv')
+  const markedReply = JSON.parse(await ok('binder_comments_export', { output: marked, kind: 'Highlight' }))
+  const markedCount = (await list({ kind: 'Highlight' })).count
+  assert.equal(markedReply.count, markedCount)
+  assert.equal(markedReply.kind, 'Highlight')
+  const markedCsv = readFileSync(marked, 'utf8')
+  assert.equal(markedCsv.trimEnd().split('\r\n').length, markedCount + 1)
+  assert(!markedCsv.includes('Review this amount') && !markedCsv.includes('Strike this'), 'a filtered export carried another kind')
+  const squiggly = path.join(root, 'squiggly.csv')
+  assert((await call('binder_comments_export', { output: squiggly, kind: 'Squiggly' })).error, 'an unknown kind was accepted')
+  assert(!existsSync(squiggly), 'a refused export wrote a file')
+
   // ---- approved roots still gate every read
   const roots = readFileSync(access.rootsFile, 'utf8')
   writeFileSync(access.rootsFile, `${JSON.stringify({ roots: [] })}\n`)

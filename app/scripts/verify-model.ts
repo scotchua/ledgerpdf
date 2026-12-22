@@ -630,14 +630,54 @@ async function main(): Promise<number> {
           left(u) >= 2 && left(back.session) === 0,
           `before ${left(u)}, after ${left(back.session)}`
         )
-        // Mixed: the overtaken reorder stays eligible, the applied rotation is spent.
+        // Mixed: the first revert settles the overtaken reorder as well as the rotation.
         const mixedAgain = revertRun(kept.session, begun.run)
         check(
-          'after a partial revert only the skipped change remains eligible',
-          mixedAgain.reversed === 0 && turn(mixedAgain.session) === turn(kept.session) &&
-            mixedAgain.structural.some((e) => e.action === 'move_pages') &&
-            !mixedAgain.structural.some((e) => e.action === 'rotate_pages'),
-          `reversed ${mixedAgain.reversed}, left ${mixedAgain.structural.map((e) => e.action).join()}`
+          'after a partial revert nothing is replayed and the skipped move is reported as settled',
+          mixedAgain.reversed === 0 && mixedAgain.retired === 1 && turn(mixedAgain.session) === turn(kept.session) &&
+            !mixedAgain.structural.some((e) => e.undo) && left(kept.session) === 0,
+          `reversed ${mixedAgain.reversed}, retired ${mixedAgain.retired}, left ${left(kept.session)}`
+        )
+        // Later work that happens to restore the agent's order must not reopen the skipped move.
+        const after = u.pages.map((p) => p.id)
+        const matching: Session = { ...kept.session,
+          pages: after.map((id) => kept.session.pages.find((p) => p.id === id)!) }
+        const saved = parseSession(JSON.parse(JSON.stringify(toSaved(matching))))
+        const late = 'session' in saved ? revertRun(saved.session, begun.run) : null
+        check(
+          'a skipped move is not replayed when a later order matches it, also after reopen',
+          !!late && late.reversed === 0 && late.session.pages.map((p) => p.id).join() === after.join(),
+          `reversed ${late?.reversed}, order ${late?.session.pages.map((p) => p.id).join()}`
+        )
+        // Older binders record a revert only as text, without what it reversed.
+        const legacy: Session = { ...back.session, journal: back.session.journal!.map((e) => {
+          if (e.action !== 'revert_run') return e
+          const old = { ...e }
+          delete old.reverted
+          delete old.reversed
+          return old
+        }) }
+        const oldBinder = parseSession(JSON.parse(JSON.stringify(toSaved(legacy))))
+        const upgraded = 'session' in oldBinder ? revertRun(oldBinder.session, begun.run) : null
+        check(
+          'an undo saved by an older version is not applied a second time',
+          !!upgraded && upgraded.reversed === 0 && upgraded.retired === 2 &&
+            turn(upgraded.session) === turn(back.session) &&
+            upgraded.session.pages.map((p) => p.id).join() === ids.join() && left(legacy) === 0,
+          `reversed ${upgraded?.reversed}, retired ${upgraded?.retired}`
+        )
+        // Another run's revert settles nothing here, even when its id starts the same way.
+        const other: Session = { ...u, journal: [...u.journal!, { id: 'je_other', at: '2026-01-01T00:00:00.000Z',
+          by: 'human', action: 'revert_run', what: `Reverted ${begun.run}0: removed 0 agent item(s)` }] }
+        check('reverting a different run leaves this one undoable', revertRun(other, begun.run).reversed === 2)
+        const resumed = record(rotatePages({ ...back.session, activeRun: begun.run }, [ids[0]], 90), {
+          action: 'rotate_pages', what: 'Rotated again', structural: true,
+          undo: { kind: 'rotate', pageIds: [ids[0]], degrees: 90 } })
+        const second = revertRun(resumed, begun.run)
+        check(
+          'a rotation made after the revert can still be reversed',
+          second.reversed === 1 && turn(second.session) === turn(back.session),
+          `reversed ${second.reversed}`
         )
       }
     }
