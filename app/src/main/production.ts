@@ -1,16 +1,21 @@
 /**
- * Electron Main-Process IPC Module for LedgerPDF Professional PDF Production Platform (M121-M135).
+ * Electron Main-Process IPC Module for LedgerPDF Professional PDF Production Platform (Stage 1 hardened).
  *
  * Security invariants:
  * - Every IPC handler verifies `assertTrusted(event)`.
- * - Selecting a file grants ONLY that exact canonical `(dev, ino)` identity — never its parent folder.
- * - Save/dir dialogs authorize ONLY the selected output destination and refuse overwriting an input file.
- * - Write operations can verify a server-held `previewId` bound to exact source SHA-256 + params + output.
- * - Supports hidden background E2E via `WPT_DEV_PRODUCTION_*` env vars when `hiddenDevTest` is true.
+ * - Strict Zod validation per operation (unknown keys refused).
+ * - Every nested input path (`items[]`, `files[]`, `documents[]`, `attachment_path`, `watermark.*`,
+ *   `embedded_files[]`) is verified against window `(dev, ino)` grants.
+ * - Preview runs the real engine dry-run (`production_preview`), hashes EVERY input file, and binds
+ *   exact validated args + destination under `previewId`.
+ * - Execute REQUIRES a valid `previewId`, refuses altered options/destinations, and re-checks every
+ *   input hash before running.
+ * - Shared agent-to-desktop handoff queue (`production-handoff.ts`): approving rechecks live approved
+ *   roots + all input hashes + non-overwrite, then actually executes the operation!
  */
 
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
 import {
@@ -22,24 +27,29 @@ import {
   type SaveDialogOptions,
   type WebContents
 } from 'electron'
+import { isPathInsideRoot } from '../shared/agent-roots'
 import {
   DEFAULT_PRODUCTION_PREFS,
   PRODUCTION_INSPECT_OPS,
   PRODUCTION_WRITE_OPS,
+  extractProductionPaths,
   productionThemeSchema,
   safeProductionError,
-  type ProductionHandoffItem,
+  validateProductionInspectArgs,
+  validateProductionWriteArgs,
   type ProductionInspectOp,
   type ProductionPreferences,
   type ProductionPreviewToken,
   type ProductionResult,
   type ProductionWriteOp
 } from '../shared/production'
+import { readProductionHandoffs, writeProductionHandoffs } from '../shared/production-handoff'
 
 export interface ProductionMainDependencies {
   assertTrusted: (event: IpcMainInvokeEvent) => void
   runEngine: (command: unknown) => Promise<{ ok: boolean; code?: string; error?: string; result?: unknown }>
   dialog: Pick<Dialog, 'showOpenDialog' | 'showSaveDialog'>
+  readApprovedRoots?: () => Promise<string[]>
   defaultDir?: () => Promise<string | undefined>
   hiddenDevTest?: boolean
 }
@@ -59,15 +69,13 @@ interface WindowGrants {
 interface HeldPreview {
   token: ProductionPreviewToken
   senderId: number
-  paramsJson: string
+  canonicalArgs: Record<string, unknown>
+  comparableJson: string
+  inputHashes: Record<string, string>
 }
 
 function sha256File(filePath: string): string {
   return createHash('sha256').update(readFileSync(filePath)).digest('hex')
-}
-
-export function productionHandoffFilePath(): string {
-  return path.join(app.getPath('userData'), 'production-handoffs.json')
 }
 
 export function productionPrefsFilePath(): string {
@@ -97,27 +105,27 @@ function savePrefs(prefs: ProductionPreferences): void {
   writeFileSync(file, JSON.stringify(prefs, null, 2) + '\n', 'utf-8')
 }
 
-function loadHandoffs(): ProductionHandoffItem[] {
-  try {
-    const file = productionHandoffFilePath()
-    if (!existsSync(file)) return []
-    const parsed = JSON.parse(readFileSync(file, 'utf-8'))
-    return Array.isArray(parsed) ? (parsed as ProductionHandoffItem[]) : []
-  } catch {
-    return []
+function stableArgsJson(args: Record<string, unknown>): string {
+  const copy: Record<string, unknown> = {}
+  for (const key of Object.keys(args).sort()) {
+    if (key === 'previewId' || key === 'expected_sha256') continue
+    copy[key] = args[key]
   }
+  return JSON.stringify(copy)
 }
 
-function saveHandoffs(items: ProductionHandoffItem[]): void {
-  const file = productionHandoffFilePath()
-  mkdirSync(path.dirname(file), { recursive: true })
-  writeFileSync(file, JSON.stringify(items, null, 2) + '\n', 'utf-8')
+function resolveForRootCheck(target: string): string {
+  const abs = path.resolve(target)
+  if (existsSync(abs)) return realpathSync(abs)
+  const parent = path.dirname(abs)
+  return existsSync(parent) ? path.join(realpathSync(parent), path.basename(abs)) : abs
 }
 
 export function registerProductionIpc({
   assertTrusted,
   runEngine,
   dialog,
+  readApprovedRoots,
   defaultDir,
   hiddenDevTest = false
 }: ProductionMainDependencies): void {
@@ -163,11 +171,12 @@ export function registerProductionIpc({
   async function assertOutputGranted(sender: WebContents, rawTarget: string, inputPaths: string[]): Promise<string> {
     const canon = await canonicalizeTarget(rawTarget)
     const g = getGrants(sender)
-    if (!g.selectedOutputs.has(canon)) {
-      throw new Error('Output destination was not selected via Save dialog.')
+    const insideSelectedDir = [...g.selectedDirs].some((d) => isPathInsideRoot(d, canon))
+    if (!g.selectedOutputs.has(canon) && !insideSelectedDir) {
+      throw new Error('Output destination was not selected via Save dialog or chosen output folder.')
     }
     if (inputPaths.includes(canon)) {
-      throw new Error('Refusing to overwrite an input PDF in place.')
+      throw new Error('Refusing to overwrite an input file in place.')
     }
     return canon
   }
@@ -277,12 +286,14 @@ export function registerProductionIpc({
     }
     const op = operation as ProductionInspectOp
     try {
-      const cmd: Record<string, unknown> = { ...args, cmd: op }
+      const validated = validateProductionInspectArgs(op, args)
+      const extracted = extractProductionPaths(validated)
+      for (const r of extracted.readFiles) {
+        await assertInputGranted(event.sender, r)
+      }
+      const cmd: Record<string, unknown> = { ...validated, cmd: op }
       if (op !== 'production_workflows_list') {
-        if (typeof args.path !== 'string' || !args.path) {
-          return { ok: false, code: 'MISSING_SOURCE', error: 'Select a source PDF first.' }
-        }
-        cmd.path = await assertInputGranted(event.sender, args.path)
+        cmd.path = await assertInputGranted(event.sender, String(validated.path))
       }
       const res = await runEngine(cmd)
       if (!res.ok) return { ok: false, code: res.code, error: safeProductionError(res.error) }
@@ -299,27 +310,51 @@ export function registerProductionIpc({
     }
     const op = operation as ProductionWriteOp
     try {
-      const srcPath = typeof args.path === 'string' && args.path ? await assertInputGranted(event.sender, args.path) : ''
-      const sourceSha256 = srcPath ? sha256File(srcPath) : ''
-      const outPath = typeof args.output === 'string' && args.output
-        ? await assertOutputGranted(event.sender, args.output, srcPath ? [srcPath] : [])
-        : (typeof args.output_dir === 'string' && args.output_dir ? await assertDirGranted(event.sender, args.output_dir) : '')
+      const validated = validateProductionWriteArgs(op, args)
+      const extracted = extractProductionPaths(validated)
+      const checkedInputs: string[] = []
+      for (const r of extracted.readFiles) {
+        checkedInputs.push(await assertInputGranted(event.sender, r))
+      }
+      for (const w of extracted.writeFiles) {
+        await assertOutputGranted(event.sender, w, checkedInputs)
+      }
+      for (const d of extracted.writeDirs) {
+        await assertDirGranted(event.sender, d)
+      }
+
+      const enginePrev = await runEngine({ ...validated, cmd: 'production_preview', operation: op })
+      if (!enginePrev.ok || !enginePrev.result) {
+        return { ok: false, code: enginePrev.code, error: safeProductionError(enginePrev.error) }
+      }
+      const pData = enginePrev.result as {
+        inputHashes: Record<string, string>
+        destination: string
+        willChange: string[]
+        potentialLosses: string[]
+      }
+      const srcPath = typeof validated.path === 'string' ? await realpath(validated.path) : (checkedInputs[0] ?? '')
+      const sourceSha256 = (srcPath && pData.inputHashes[srcPath]) || Object.values(pData.inputHashes)[0] || ''
       const previewId = `pprev_${randomUUID()}`
-      const cleanArgs = { ...args }
-      delete cleanArgs.previewId
       const token: ProductionPreviewToken = {
         previewId,
         operation: op,
         sourcePath: srcPath,
         sourceSha256,
-        outputPath: outPath,
-        paramsSummary: Object.keys(cleanArgs).filter((k) => k !== 'path' && k !== 'output' && k !== 'output_dir').join(', ') || 'defaults',
+        outputPath: typeof validated.output === 'string' ? validated.output : '',
+        destination: pData.destination,
+        inputHashes: pData.inputHashes,
+        willChange: pData.willChange ?? [],
+        potentialLosses: pData.potentialLosses ?? [],
+        paramsSummary: Object.keys(validated).filter((k) => k !== 'path' && k !== 'output' && k !== 'output_dir').join(', ') || 'defaults',
         createdAt: new Date().toISOString()
       }
       heldPreviews.set(previewId, {
         token,
         senderId: event.sender.id,
-        paramsJson: JSON.stringify(cleanArgs)
+        canonicalArgs: validated,
+        comparableJson: stableArgsJson(validated),
+        inputHashes: pData.inputHashes
       })
       return { ok: true, result: token }
     } catch (err) {
@@ -334,45 +369,49 @@ export function registerProductionIpc({
     }
     const op = operation as ProductionWriteOp
     try {
-      const cmd: Record<string, unknown> = { ...args, cmd: op }
-      const inputCanonList: string[] = []
-      if (typeof args.path === 'string' && args.path) {
-        const c = await assertInputGranted(event.sender, args.path)
-        cmd.path = c
-        inputCanonList.push(c)
-        if (typeof args.expected_sha256 === 'string' && args.expected_sha256) {
-          const live = sha256File(c)
-          if (live.toLowerCase() !== args.expected_sha256.toLowerCase()) {
-            return { ok: false, code: 'SOURCE_CHANGED', error: 'Source file changed since preview. Re-open and preview again.' }
-          }
+      const previewId = typeof args.previewId === 'string' ? args.previewId : ''
+      if (!previewId) {
+        return { ok: false, code: 'PREVIEW_REQUIRED', error: 'Run preview before executing a production write.' }
+      }
+      const held = heldPreviews.get(previewId)
+      if (!held || held.senderId !== event.sender.id || held.token.operation !== op) {
+        return { ok: false, code: 'INVALID_PREVIEW', error: 'Preview token is invalid or expired.' }
+      }
+      const withoutPreview = { ...args }
+      delete withoutPreview.previewId
+      const validated = validateProductionWriteArgs(op, withoutPreview)
+      if (stableArgsJson(validated) !== held.comparableJson) {
+        heldPreviews.delete(previewId)
+        return { ok: false, code: 'PREVIEW_MISMATCH', error: 'Options or destination changed after preview. Preview again.' }
+      }
+
+      // Re-verify grants & every bound input SHA-256 hash
+      const extracted = extractProductionPaths(held.canonicalArgs)
+      const checkedInputs: string[] = []
+      for (const r of extracted.readFiles) {
+        checkedInputs.push(await assertInputGranted(event.sender, r))
+      }
+      for (const w of extracted.writeFiles) {
+        await assertOutputGranted(event.sender, w, checkedInputs)
+      }
+      for (const d of extracted.writeDirs) {
+        await assertDirGranted(event.sender, d)
+      }
+      for (const [filePath, expectedHash] of Object.entries(held.inputHashes)) {
+        if (sha256File(filePath).toLowerCase() !== expectedHash.toLowerCase()) {
+          heldPreviews.delete(previewId)
+          return { ok: false, code: 'SOURCE_CHANGED', error: `Source file changed after preview: ${path.basename(filePath)}` }
         }
       }
-      if (Array.isArray(args.input_paths)) {
-        const checked: string[] = []
-        for (const p of args.input_paths) {
-          if (typeof p === 'string') {
-            const c = await assertInputGranted(event.sender, p)
-            checked.push(c)
-            inputCanonList.push(c)
-          }
-        }
-        cmd.input_paths = checked
+      heldPreviews.delete(previewId)
+
+      const cmd: Record<string, unknown> = { ...held.canonicalArgs, cmd: op }
+      if (typeof held.canonicalArgs.path === 'string') {
+        const canon = await realpath(held.canonicalArgs.path)
+        cmd.expected_sha256 = held.inputHashes[canon]
       }
-      if (typeof args.output === 'string' && args.output) {
-        cmd.output = await assertOutputGranted(event.sender, args.output, inputCanonList)
-      }
-      if (typeof args.output_dir === 'string' && args.output_dir) {
-        cmd.output_dir = await assertDirGranted(event.sender, args.output_dir)
-      }
-      if (typeof args.previewId === 'string' && args.previewId) {
-        const held = heldPreviews.get(args.previewId)
-        if (!held || held.senderId !== event.sender.id || held.token.operation !== op) {
-          return { ok: false, code: 'INVALID_PREVIEW', error: 'Preview token is invalid or expired.' }
-        }
-        if (held.token.sourceSha256 && cmd.path && sha256File(String(cmd.path)) !== held.token.sourceSha256) {
-          return { ok: false, code: 'SOURCE_CHANGED', error: 'Source PDF changed after preview.' }
-        }
-        heldPreviews.delete(args.previewId)
+      if (op === 'production_workflow_run') {
+        cmd.expected_sha256s = { ...held.inputHashes }
       }
       if (taskId) {
         const flagFile = path.join(app.getPath('temp'), `ledgerpdf-cancel-${taskId.replace(/[^a-zA-Z0-9_-]/g, '')}.flag`)
@@ -421,18 +460,80 @@ export function registerProductionIpc({
 
   ipcMain.handle('production:handoffList', async (event) => {
     assertTrusted(event)
-    return loadHandoffs()
+    return readProductionHandoffs()
   })
 
   ipcMain.handle('production:handoffResolve', async (event, id: string, decision: 'approved' | 'rejected', note?: string) => {
     assertTrusted(event)
-    const items = loadHandoffs()
+    const items = readProductionHandoffs()
     const target = items.find((i) => i.id === id)
     if (!target) return { ok: false, error: 'Handoff proposal not found.' }
-    target.status = decision
-    target.resolvedAt = new Date().toISOString()
-    if (note) target.resolutionNote = note.slice(0, 300)
-    saveHandoffs(items)
-    return { ok: true, item: target }
+    if (target.status !== 'pending') return { ok: false, error: 'Proposal has already been resolved.' }
+
+    if (decision === 'rejected') {
+      target.status = 'rejected'
+      target.resolvedAt = new Date().toISOString()
+      if (note) target.resolutionNote = note.slice(0, 300)
+      writeProductionHandoffs(items)
+      return { ok: true, item: target }
+    }
+
+    // Human approved: re-validate schema, live approved roots, every input hash, non-overwrite, then execute!
+    try {
+      const validated = validateProductionWriteArgs(target.operation, target.params)
+      const extracted = extractProductionPaths(validated)
+      const roots = readApprovedRoots ? await readApprovedRoots() : []
+      if (!roots.length) {
+        throw new Error('No approved agent folders are configured.')
+      }
+      const assertInRoots = (raw: string, label: string): string => {
+        const resolved = resolveForRootCheck(raw)
+        if (!roots.some((r) => isPathInsideRoot(r, resolved))) {
+          throw new Error(`${label} is outside approved folders.`)
+        }
+        return resolved
+      }
+      const readSet = new Set<string>()
+      for (const r of extracted.readFiles) readSet.add(assertInRoots(r, 'Input file'))
+      for (const w of extracted.writeFiles) {
+        const rw = assertInRoots(w, 'Output file')
+        if (readSet.has(rw)) throw new Error('Refusing to overwrite an input file.')
+        if (existsSync(rw)) throw new Error(`Output file already exists: ${path.basename(rw)}`)
+      }
+      for (const d of extracted.writeDirs) assertInRoots(d, 'Output folder')
+
+      for (const [fp, expectedHash] of Object.entries(target.inputHashes ?? {})) {
+        if (!existsSync(fp) || sha256File(fp).toLowerCase() !== expectedHash.toLowerCase()) {
+          throw new Error(`Input file changed since proposal: ${path.basename(fp)}`)
+        }
+      }
+
+      const cmd: Record<string, unknown> = { ...validated, cmd: target.operation }
+      if (typeof validated.path === 'string' && target.inputHashes?.[path.resolve(validated.path)]) {
+        cmd.expected_sha256 = target.inputHashes[path.resolve(validated.path)]
+      }
+      if (target.operation === 'production_workflow_run') {
+        cmd.expected_sha256s = { ...target.inputHashes }
+      }
+      const res = await runEngine(cmd)
+      target.resolvedAt = new Date().toISOString()
+      if (note) target.resolutionNote = note.slice(0, 300)
+      if (!res.ok) {
+        target.status = 'failed'
+        target.resolutionNote = safeProductionError(res.error)
+        writeProductionHandoffs(items)
+        return { ok: false, error: target.resolutionNote, item: target }
+      }
+      target.status = 'executed'
+      target.executionResult = res.result as Record<string, unknown>
+      writeProductionHandoffs(items)
+      return { ok: true, item: target, result: res.result }
+    } catch (err) {
+      target.status = 'failed'
+      target.resolvedAt = new Date().toISOString()
+      target.resolutionNote = safeProductionError(err)
+      writeProductionHandoffs(items)
+      return { ok: false, error: target.resolutionNote, item: target }
+    }
   })
 }

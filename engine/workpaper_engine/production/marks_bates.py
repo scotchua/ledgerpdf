@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from base64 import b64encode
 from datetime import date
+from hashlib import sha256
 from io import BytesIO
 import json
 import math
@@ -27,11 +28,13 @@ from .common import (
     has_embedded_session,
     open_pdf_bytes,
     parse_page_ranges,
+    publish_new_bytes,
     publish_output_pdf,
     read_snapshot,
     refuse_if_signed,
     render_page_rgb,
     save_pdf_bytes,
+    validate_safe_filename,
 )
 
 _MARK_TAG = Name("/Artifact")
@@ -301,10 +304,21 @@ def _apply_marks_to_bytes(
         pdf_wm_doc = None
         pdf_wm_xo = None
         if watermark_cfg and str(watermark_cfg.get("kind")) == "pdf" and watermark_cfg.get("pdfPath"):
-            wm_data, _ = read_snapshot(watermark_cfg["pdfPath"], operation="Read watermark PDF")
+            wm_data, _ = read_snapshot(
+                watermark_cfg["pdfPath"],
+                expected_sha256=watermark_cfg.get("pdfExpectedSha256"),
+                operation="Read watermark PDF",
+            )
             pdf_wm_doc = open_pdf_bytes(wm_data)
             wm_idx = int(watermark_cfg.get("pdfPageIndex", 0))
             pdf_wm_xo = pdf_wm_doc.pages[wm_idx].as_form_xobject()
+        if watermark_cfg and str(watermark_cfg.get("kind")) == "image" and watermark_cfg.get("imagePath"):
+            wm_img_path = Path(str(watermark_cfg["imagePath"]))
+            if not wm_img_path.is_file():
+                raise ProductionRefusal("MISSING_SOURCE", f"Watermark image not found: {wm_img_path.name}")
+            exp_img_sha = watermark_cfg.get("imageExpectedSha256")
+            if exp_img_sha is not None and sha256(wm_img_path.read_bytes()).hexdigest() != str(exp_img_sha).lower():
+                raise ProductionRefusal("SOURCE_CHANGED", "Watermark image changed since preview.")
 
         try:
             for idx in targets:
@@ -544,13 +558,17 @@ def apply_bates_batch(
     manifest: list[dict[str, Any]] = []
     for i, doc in enumerate(documents):
         src = Path(str(doc["sourcePath"]))
-        dest_name = str(doc.get("outputName") or f"bates_{i + 1:03d}_{src.name}")
-        dest = out_dir / dest_name
+        raw_name = doc.get("outputName")
+        dest_name = validate_safe_filename(str(raw_name), label="outputName") if raw_name is not None else validate_safe_filename(f"bates_{i + 1:03d}_{src.name}", label="outputName")
+        dest = (out_dir / dest_name).resolve()
+        if dest.parent != out_dir:
+            raise ProductionRefusal("INVALID_FILENAME", f"outputName escapes output directory: {dest_name!r}")
         res = apply_production_marks(
             src,
             dest,
             mark_id=f"bates_{i + 1}",
             bates={"prefix": prefix, "suffix": suffix, "start": cursor, "digits": digits, "position": position},
+            expected_sha256=doc.get("expectedSha256"),
         )
         manifest.append({
             "sourceName": src.name,
@@ -567,12 +585,10 @@ def apply_bates_batch(
 
 def save_mark_template(template: dict[str, Any], output_path: str | Path) -> dict[str, Any]:
     """Milestone 42: Save reusable header/footer/watermark/Bates JSON template."""
-    dest = Path(output_path).expanduser().resolve()
-    dest.parent.mkdir(parents=True, exist_ok=True)
     payload = {"schemaVersion": 1, "kind": "ledgerpdf_mark_template", **template}
     raw = json.dumps(payload, indent=2).encode("utf-8") + b"\n"
-    dest.write_bytes(raw)
-    return {"templatePath": str(dest), "bytes": len(raw)}
+    published = publish_new_bytes(output_path, raw)
+    return {"templatePath": published, "bytes": len(raw)}
 
 
 def load_mark_template(template_path: str | Path) -> dict[str, Any]:

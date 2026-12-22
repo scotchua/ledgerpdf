@@ -4,15 +4,17 @@ from __future__ import annotations
 
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import shutil
+import tempfile
 import time
 from typing import Any
 
 from .accessibility import audit_accessibility, repair_accessibility
 from .assembly import assemble_documents, extract_attachments, inspect_attachments
 from .cleanup import apply_scan_cleanup, classify_pages_native_vs_scanned, detect_blank_pages
-from .common import ProductionRefusal, open_pdf_bytes, read_snapshot
+from .common import ProductionRefusal, open_pdf_bytes, publish_new_bytes, read_snapshot
 from .marks_bates import apply_bates_batch, apply_production_marks
 from .optimizer import analyze_space_usage, optimize_pdf
 from .page_production import crop_pages_batch, deskew_scanned_pages, inspect_page_boxes, normalize_page_sizes
@@ -133,12 +135,10 @@ def list_workflows() -> list[dict[str, Any]]:
 
 def export_workflow_template(workflow: dict[str, Any], output_path: str | Path) -> dict[str, Any]:
     """Milestone 119: Export portable workflow template JSON."""
-    dest = Path(output_path).expanduser().resolve()
-    dest.parent.mkdir(parents=True, exist_ok=True)
     payload = {"schemaVersion": 1, "kind": "ledgerpdf_workflow_template", **workflow}
     raw = json.dumps(payload, indent=2).encode("utf-8") + b"\n"
-    dest.write_bytes(raw)
-    return {"templatePath": str(dest), "bytes": len(raw)}
+    published = publish_new_bytes(output_path, raw)
+    return {"templatePath": published, "bytes": len(raw)}
 
 
 def import_workflow_template(template_path: str | Path) -> dict[str, Any]:
@@ -191,6 +191,25 @@ def _disk_preflight(out_dir: Path, input_files: list[Path]) -> dict[str, Any]:
     return {"ok": ok, "freeBytes": free, "estimatedNeededBytes": needed}
 
 
+def _validate_filename_affix(value: str, label: str) -> None:
+    if "\x00" in value or "/" in value or "\\" in value or ":" in value or ".." in value:
+        raise ProductionRefusal("INVALID_FILENAME", f"{label} cannot contain path separators or traversal segments: {value!r}")
+
+
+def _write_checkpoint_atomic(ckpt_file: Path, payload: dict[str, Any]) -> None:
+    ckpt_file.parent.mkdir(parents=True, exist_ok=True)
+    raw = json.dumps(payload, indent=2).encode("utf-8") + b"\n"
+    fd, tmp = tempfile.mkstemp(prefix=".ledgerpdf-ckpt-", dir=ckpt_file.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, ckpt_file)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
 def run_workflow(
     workflow_id_or_def: str | dict[str, Any],
     input_paths: list[str | Path],
@@ -205,8 +224,11 @@ def run_workflow(
     resume: bool = False,
     max_files: int | None = None,
     cancel_flag_path: str | Path | None = None,
+    expected_sha256s: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Milestones 106-120: Execute workflow template with dry-run, conditions, checkpoint, pause/resume/cancel & logs."""
+    _validate_filename_affix(filename_prefix, "filename_prefix")
+    _validate_filename_affix(filename_suffix, "filename_suffix")
     wf = PREDEFINED_WORKFLOWS[workflow_id_or_def] if isinstance(workflow_id_or_def, str) and workflow_id_or_def in PREDEFINED_WORKFLOWS else (
         workflow_id_or_def if isinstance(workflow_id_or_def, dict) else None
     )
@@ -215,11 +237,20 @@ def run_workflow(
 
     out_dir = Path(output_dir).expanduser().resolve()
     files = [Path(p).expanduser().resolve() for p in input_paths]
+    if expected_sha256s:
+        for f in files:
+            exp = expected_sha256s.get(str(f)) or expected_sha256s.get(str(Path(f)))
+            if exp and f.is_file():
+                actual = sha256(f.read_bytes()).hexdigest()
+                if actual != str(exp).lower():
+                    raise ProductionRefusal("SOURCE_CHANGED", f"Input file changed since preview: {f.name}")
     preflight = _disk_preflight(out_dir, [f for f in files if f.is_file()])
     if not preflight["ok"]:
         raise ProductionRefusal("LOW_DISK_SPACE", "Insufficient free disk space for batch workflow.")
 
     ckpt_file = Path(checkpoint_path).expanduser().resolve() if checkpoint_path else (out_dir / ".workflow-checkpoint.json")
+    if not dry_run and not resume and collision_policy == "refuse" and ckpt_file.exists():
+        raise ProductionRefusal("OUTPUT_EXISTS", f"Checkpoint already exists: {ckpt_file.name}")
     completed_shas: dict[str, dict[str, Any]] = {}
     if resume and ckpt_file.is_file():
         saved = json.loads(ckpt_file.read_text(encoding="utf-8"))
@@ -367,9 +398,11 @@ def run_workflow(
                     if stype in ("inventory", "qc_report"):
                         rep["accessibility"] = audit_accessibility(cur_file)
                         rep["attachments"] = inspect_attachments(cur_file)
-                    rep_path = out_dir / f"{f.stem}_{stype}.json"
-                    rep_path.write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
-                    step_results.append({"step": stype, "reportPath": str(rep_path)})
+                    rep_dest = _resolve_dest(out_dir, f"{filename_prefix}{f.stem}_{stype}.json", collision_policy)
+                    if rep_dest is None:
+                        continue
+                    published_rep = publish_new_bytes(rep_dest, json.dumps(rep, indent=2).encode("utf-8") + b"\n")
+                    step_results.append({"step": stype, "reportPath": published_rep})
 
             entry = {"file": f.name, "status": "completed", "elapsedMs": round((time.perf_counter() - t0) * 1000, 1), "steps": step_results}
             logs.append(entry)
@@ -378,8 +411,7 @@ def run_workflow(
         except Exception as exc:
             logs.append({"file": f.name, "status": "error", "error": str(exc)})
 
-        ckpt_file.parent.mkdir(parents=True, exist_ok=True)
-        ckpt_file.write_text(json.dumps({"workflow": wf.get("name", ""), "completed": completed_shas}, indent=2) + "\n", encoding="utf-8")
+        _write_checkpoint_atomic(ckpt_file, {"workflow": wf.get("name", ""), "completed": completed_shas})
 
     return {
         "dryRun": False,

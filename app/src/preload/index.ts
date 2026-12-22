@@ -104,7 +104,7 @@ const api = {
     ipcRenderer.invoke('production:prefsSet', partial),
   productionHandoffList: (): Promise<ProductionHandoffItem[]> =>
     ipcRenderer.invoke('production:handoffList'),
-  productionHandoffResolve: (id: string, decision: 'approved' | 'rejected', note?: string): Promise<{ ok: boolean; item?: ProductionHandoffItem; error?: string }> =>
+  productionHandoffResolve: (id: string, decision: 'approved' | 'rejected', note?: string): Promise<{ ok: boolean; item?: ProductionHandoffItem; result?: Record<string, unknown>; error?: string }> =>
     ipcRenderer.invoke('production:handoffResolve', id, decision, note),
 
   /** Open dialog; returns chosen paths (also authorizes them). PDFs or images. */

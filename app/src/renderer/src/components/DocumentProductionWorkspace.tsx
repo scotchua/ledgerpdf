@@ -318,11 +318,24 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
   }), [marks])
 
   const resolveHandoff = useCallback(async (id: string, decision: 'approved' | 'rejected') => {
-    const res = await window.wpt.productionHandoffResolve(id, decision, decision === 'approved' ? 'Approved in desktop UI' : 'Rejected in desktop UI')
-    if (res.ok) {
+    setBusy(true)
+    try {
+      const res = await window.wpt.productionHandoffResolve(id, decision, decision === 'approved' ? 'Approved in desktop UI' : 'Rejected in desktop UI')
       const updated = await window.wpt.productionHandoffList()
       setHandoffs(updated)
-      setStatusMsg({ kind: decision === 'approved' ? 'ok' : 'warn', text: `Proposal ${id} marked ${decision}.` })
+      if (res.ok) {
+        const dest = res.item?.destination || res.item?.outputPath || ''
+        setStatusMsg({
+          kind: decision === 'approved' ? 'ok' : 'warn',
+          text: decision === 'approved'
+            ? `Executed proposal ${id}${dest ? ` -> ${dest.split(/[/\\]/).pop()}` : ''}.`
+            : `Rejected proposal ${id}.`
+        })
+      } else {
+        setStatusMsg({ kind: 'error', text: res.error || `Proposal ${id} failed.` })
+      }
+    } finally {
+      setBusy(false)
     }
   }, [])
 
@@ -735,20 +748,30 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
               {handoffs.length === 0 ? (
                 <div className="prod-ws-sub">No agent-proposed production operations waiting for approval.</div>
               ) : (
-                <table className="prod-table">
-                  <thead><tr><th>ID</th><th>Operation</th><th>Reason</th><th>Status</th><th>Action</th></tr></thead>
+                <table className="prod-table" aria-label="Agent handoff proposals">
+                  <thead><tr><th>ID</th><th>Operation</th><th>Files & Options</th><th>Reason & Losses</th><th>Status</th><th>Action</th></tr></thead>
                   <tbody>
                     {handoffs.map((h) => (
-                      <tr key={h.id}>
+                      <tr key={h.id} data-handoff-id={h.id} data-handoff-status={h.status}>
                         <td className="prod-mono">{h.id}</td>
                         <td>{h.operation}</td>
-                        <td>{h.reason}</td>
+                        <td className="prod-mono">
+                          <div>In: {Object.keys(h.inputHashes ?? {}).map((p) => p.split(/[/\\]/).pop()).join(', ') || h.sourcePath.split(/[/\\]/).pop()}</div>
+                          <div>Out: {(h.destination || h.outputPath).split(/[/\\]/).pop()}</div>
+                          <div>Opts: {JSON.stringify(h.params)}</div>
+                        </td>
+                        <td>
+                          <div>{h.reason}</div>
+                          {h.potentialLosses?.length > 0 && (
+                            <div className="prod-ws-sub">Losses: {h.potentialLosses.join(', ')}</div>
+                          )}
+                        </td>
                         <td>{h.status}</td>
                         <td>
                           {h.status === 'pending' && (
                             <>
-                              <button type="button" className="prod-btn" onClick={() => void resolveHandoff(h.id, 'approved')}>Approve</button>{' '}
-                              <button type="button" className="prod-btn prod-btn-danger" onClick={() => void resolveHandoff(h.id, 'rejected')}>Reject</button>
+                              <button type="button" className="prod-btn prod-btn-primary prod-handoff-approve" disabled={busy} onClick={() => void resolveHandoff(h.id, 'approved')}>Approve & Run</button>{' '}
+                              <button type="button" className="prod-btn prod-btn-danger prod-handoff-reject" disabled={busy} onClick={() => void resolveHandoff(h.id, 'rejected')}>Reject</button>
                             </>
                           )}
                         </td>

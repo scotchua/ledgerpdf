@@ -6,12 +6,135 @@ from typing import Any
 
 from .common import ProductionRefusal
 
+_COMMON_SHA = {"expected_sha256", "expectedSha256"}
+
+ALLOWED_COMMAND_KEYS: dict[str, frozenset[str]] = {
+    "production_preview": frozenset({
+        "cmd", "operation", "path", "output", "output_dir", "input_paths", "items", "files",
+        "documents", "attachment_path", "name", "watermark", "embedded_files", "associated_files",
+        "profile", "options", "boxes", "page_range", "pageRange", "exclude_pages", "excludePages",
+        "mode", "auto_whitespace", "margins", "odd_margins", "even_margins", "padding_pt",
+        "target_size", "scale_mode", "offset_x", "offset_y", "offset_x_pt", "offset_y_pt",
+        "printer_margin_pt", "printer_safe_margin_pt", "auto_orient", "auto_orientation",
+        "dpi", "min_angle_deg", "per_sheet", "cols", "rows", "sheet_size", "landscape",
+        "margin_pt", "gutter_pt", "allow_drop_widgets", "binding_edge", "overlap_pt",
+        "mark_id", "markId", "header_footer", "headerFooter", "bates", "section_title",
+        "sectionTitle", "date_str", "replace_existing_mark_id", "prefix", "suffix", "start",
+        "digits", "position", "title", "language", "figure_alts", "figureAlts",
+        "link_descriptions", "link_alts", "linkAlts", "widget_tooltips", "widgetTooltips",
+        "reading_order_blocks", "reading_order", "readingOrder", "mark_artifacts",
+        "artifact_indices", "artifactIndices", "level", "author", "include_toc",
+        "include_index", "toc_heading", "description", "cover_note", "collision_policy",
+        "exclude_blank_pages", "confirm_destructive", "confirmDestructive", "run_ocr",
+        "backend", "workflow_id", "workflow", "filename_prefix", "filename_suffix",
+        "dry_run", "checkpoint_path", "resume", "max_files", "cancel_flag_path",
+        "expected_sha256", "expectedSha256", "expected_sha256s", "attachment_expected_sha256",
+    }),
+    "production_space_analyze": frozenset({"cmd", "path"}),
+    "production_optimize": frozenset({"cmd", "path", "output", "profile", "options", *_COMMON_SHA}),
+    "production_page_boxes_inspect": frozenset({"cmd", "path", "page_range"}),
+    "production_page_boxes_edit": frozenset({"cmd", "path", "output", "boxes", "page_range", *_COMMON_SHA}),
+    "production_crop_batch": frozenset({
+        "cmd", "path", "output", "mode", "auto_whitespace", "margins", "odd_margins",
+        "even_margins", "padding_pt", "page_range", *_COMMON_SHA,
+    }),
+    "production_normalize": frozenset({
+        "cmd", "path", "output", "target_size", "scale_mode", "offset_x", "offset_y",
+        "offset_x_pt", "offset_y_pt", "printer_margin_pt", "printer_safe_margin_pt",
+        "auto_orient", "auto_orientation", "page_range", *_COMMON_SHA,
+    }),
+    "production_deskew": frozenset({"cmd", "path", "output", "dpi", "min_angle_deg", *_COMMON_SHA}),
+    "production_impose_nup": frozenset({
+        "cmd", "path", "output", "per_sheet", "cols", "rows", "sheet_size",
+        "landscape", "margin_pt", "gutter_pt", "allow_drop_widgets", *_COMMON_SHA,
+    }),
+    "production_impose_booklet": frozenset({
+        "cmd", "path", "output", "binding_edge", "sheet_size", "margin_pt", *_COMMON_SHA,
+    }),
+    "production_tile_poster": frozenset({
+        "cmd", "path", "output", "cols", "rows", "overlap_pt", "page_range", *_COMMON_SHA,
+    }),
+    "production_marks_preview": frozenset({
+        "cmd", "path", "header_footer", "headerFooter", "watermark", "bates",
+        "page_range", "pageRange", "exclude_pages", "excludePages",
+        "section_title", "sectionTitle", "date_str", "preview_page_index",
+    }),
+    "production_marks_apply": frozenset({
+        "cmd", "path", "output", "mark_id", "markId", "header_footer", "headerFooter",
+        "watermark", "bates", "page_range", "pageRange", "exclude_pages", "excludePages",
+        "section_title", "sectionTitle", "date_str", "replace_existing_mark_id", *_COMMON_SHA,
+    }),
+    "production_marks_remove": frozenset({"cmd", "path", "output", "mark_id", "markId", *_COMMON_SHA}),
+    "production_bates_batch": frozenset({
+        "cmd", "documents", "output_dir", "prefix", "suffix", "start", "digits", "position",
+    }),
+    "production_a11y_audit": frozenset({"cmd", "path", "run_external_validator"}),
+    "production_a11y_tree": frozenset({"cmd", "path"}),
+    "production_a11y_repair": frozenset({
+        "cmd", "path", "output", "title", "language", "figure_alts", "figureAlts",
+        "link_descriptions", "link_alts", "linkAlts", "widget_tooltips", "widgetTooltips",
+        "reading_order_blocks", "reading_order", "readingOrder",
+        "mark_artifacts", "artifact_indices", "artifactIndices", *_COMMON_SHA,
+    }),
+    "production_standards_inspect": frozenset({"cmd", "path"}),
+    "production_preflight_profile": frozenset({"cmd", "path", "profile"}),
+    "production_pdfa_convert": frozenset({
+        "cmd", "path", "output", "profile", "level", "title", "author",
+        "embedded_files", "associated_files", *_COMMON_SHA,
+    }),
+    "production_assemble": frozenset({
+        "cmd", "items", "output", "title", "include_toc", "include_index", "toc_heading",
+    }),
+    "production_regenerate_toc": frozenset({"cmd", "path", "output", "toc_heading", *_COMMON_SHA}),
+    "production_attachments_inspect": frozenset({"cmd", "path"}),
+    "production_attachments_add": frozenset({
+        "cmd", "path", "output", "attachment_path", "name", "display_name",
+        "description", "attachment_expected_sha256", *_COMMON_SHA,
+    }),
+    "production_attachments_remove": frozenset({"cmd", "path", "output", "name", *_COMMON_SHA}),
+    "production_attachments_extract": frozenset({
+        "cmd", "path", "output_dir", "collision_policy", *_COMMON_SHA,
+    }),
+    "production_portfolio_create": frozenset({
+        "cmd", "items", "files", "output", "title", "cover_note", "description",
+    }),
+    "production_cleanup_classify": frozenset({"cmd", "path"}),
+    "production_cleanup_blanks": frozenset({
+        "cmd", "path", "ink_fraction_threshold", "white_level", "dpi",
+    }),
+    "production_cleanup_preview": frozenset({"cmd", "path", "page_index", "dpi", "options"}),
+    "production_cleanup_apply": frozenset({
+        "cmd", "path", "output", "options", "dpi", "exclude_blank_pages",
+        "confirm_destructive", "confirmDestructive", *_COMMON_SHA,
+    }),
+    "production_cleanup_ocr": frozenset({
+        "cmd", "path", "output", "options", "dpi", "exclude_blank_pages",
+        "confirm_destructive", "confirmDestructive", "run_ocr", "backend", *_COMMON_SHA,
+    }),
+    "production_workflows_list": frozenset({"cmd"}),
+    "production_workflow_run": frozenset({
+        "cmd", "workflow_id", "workflow", "input_paths", "output_dir",
+        "filename_prefix", "filename_suffix", "collision_policy", "dry_run",
+        "section_title", "checkpoint_path", "resume", "max_files", "cancel_flag_path",
+        "expected_sha256s",
+    }),
+}
+
 
 def handle_production_command(command: dict[str, Any]) -> dict[str, Any] | None:
     cmd = str(command.get("cmd") or "")
     if not cmd.startswith("production_"):
         return None
     try:
+        allowed = ALLOWED_COMMAND_KEYS.get(cmd)
+        if allowed is None:
+            return {"ok": False, "code": "UNKNOWN_COMMAND", "error": f"Unknown production command: {cmd}"}
+        unknown = sorted(set(command.keys()) - allowed)
+        if unknown:
+            raise ProductionRefusal(
+                "UNKNOWN_PARAMETER",
+                f"Unknown parameter(s) for {cmd}: {', '.join(unknown)}",
+            )
         result = _dispatch(cmd, command)
         if result is None:
             return {"ok": False, "code": "UNKNOWN_COMMAND", "error": f"Unknown production command: {cmd}"}
@@ -23,6 +146,14 @@ def handle_production_command(command: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def _dispatch(cmd: str, c: dict[str, Any]) -> Any:
+    if cmd == "production_preview":
+        from .preview import preview_production_operation
+        op = str(c.get("operation") or "")
+        if op not in ALLOWED_COMMAND_KEYS or op in ("production_preview", "production_workflows_list"):
+            raise ProductionRefusal("UNKNOWN_COMMAND", f"Unsupported preview operation: {op}")
+        sub = {k: v for k, v in c.items() if k not in ("cmd", "operation")}
+        return preview_production_operation(op, sub)
+
     # Phase 1: Optimization
     if cmd == "production_space_analyze":
         from .optimizer import analyze_space_usage
@@ -231,7 +362,12 @@ def _dispatch(cmd: str, c: dict[str, Any]) -> Any:
         )
     if cmd == "production_regenerate_toc":
         from .assembly import regenerate_toc
-        return regenerate_toc(c["path"], c["output"], toc_heading=str(c.get("toc_heading") or "Table of Contents"))
+        return regenerate_toc(
+            c["path"],
+            c["output"],
+            toc_heading=str(c.get("toc_heading") or "Table of Contents"),
+            expected_sha256=c.get("expected_sha256") or c.get("expectedSha256"),
+        )
     if cmd == "production_attachments_inspect":
         from .assembly import inspect_attachments
         return inspect_attachments(c["path"])
@@ -243,13 +379,25 @@ def _dispatch(cmd: str, c: dict[str, Any]) -> Any:
             attachment_path=c["attachment_path"],
             name=c.get("name") or c.get("display_name"),
             description=str(c.get("description") or ""),
+            expected_sha256=c.get("expected_sha256") or c.get("expectedSha256"),
+            attachment_expected_sha256=c.get("attachment_expected_sha256"),
         )
     if cmd == "production_attachments_remove":
         from .assembly import remove_attachment
-        return remove_attachment(c["path"], c["output"], name=c["name"])
+        return remove_attachment(
+            c["path"],
+            c["output"],
+            name=c["name"],
+            expected_sha256=c.get("expected_sha256") or c.get("expectedSha256"),
+        )
     if cmd == "production_attachments_extract":
         from .assembly import extract_attachments
-        return extract_attachments(c["path"], c["output_dir"], collision_policy=str(c.get("collision_policy") or "refuse"))
+        return extract_attachments(
+            c["path"],
+            c["output_dir"],
+            collision_policy=str(c.get("collision_policy") or "refuse"),
+            expected_sha256=c.get("expected_sha256") or c.get("expectedSha256"),
+        )
     if cmd == "production_portfolio_create":
         from .assembly import create_portfolio
         return create_portfolio(
@@ -323,6 +471,7 @@ def _dispatch(cmd: str, c: dict[str, Any]) -> Any:
             resume=bool(c.get("resume", False)),
             max_files=c.get("max_files"),
             cancel_flag_path=c.get("cancel_flag_path"),
+            expected_sha256s=c.get("expected_sha256s"),
         )
 
     return None

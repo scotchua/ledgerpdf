@@ -69,8 +69,92 @@ def open_pdf_bytes(data: bytes, *, allow_encrypted: bool = False) -> pikepdf.Pdf
     return pdf
 
 
+def validate_safe_filename(name: str, *, label: str = "filename") -> str:
+    """Refuse empty names, path separators, drive prefixes, dot segments, and NUL bytes."""
+    if not isinstance(name, str) or not name or "\x00" in name:
+        raise ProductionRefusal("INVALID_FILENAME", f"Invalid {label}.")
+    if "/" in name or "\\" in name or ":" in name or name in (".", "..") or Path(name).name != name:
+        raise ProductionRefusal("INVALID_FILENAME", f"{label} must be a plain filename without path segments: {name!r}")
+    return name
+
+
+def publish_new_bytes(output_path: str | Path, data: bytes) -> str:
+    """Atomically write a brand-new non-PDF file (report, manifest, template, extracted attachment)."""
+    import tempfile
+    from ..edit_copy_io import _publish_exclusively
+
+    destination = Path(output_path).expanduser().resolve()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if os.path.lexists(destination):
+        raise ProductionRefusal("OUTPUT_EXISTS", f"Destination already exists: {destination.name}")
+    fd, temporary = tempfile.mkstemp(prefix=".ledgerpdf-prod-", dir=destination.parent)
+    published = False
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        _publish_exclusively(temporary, destination)
+        published = True
+    except FileExistsError:
+        raise ProductionRefusal("OUTPUT_EXISTS", f"Destination already exists: {destination.name}") from None
+    finally:
+        try:
+            Path(temporary).unlink(missing_ok=True)
+        except OSError:
+            if not published:
+                raise
+    return str(destination)
+
+
+def _has_sig_field_recursive(pdf: pikepdf.Pdf) -> bool:
+    """Walk /AcroForm /Fields -> /Kids and page widgets inheriting /FT and non-null /V."""
+    acro = pdf.Root.get("/AcroForm")
+    stack: list[tuple[Any, Any, bool, int]] = []
+    if isinstance(acro, Dictionary):
+        fields = acro.get("/Fields")
+        if isinstance(fields, Array):
+            stack.extend((f, None, False, 0) for f in fields)
+    for page in pdf.pages:
+        annots = page.obj.get("/Annots")
+        if isinstance(annots, Array):
+            for a in annots:
+                if isinstance(a, Dictionary) and a.get("/Subtype") == Name("/Widget"):
+                    stack.append((a, None, False, 0))
+
+    visited: set[tuple[tuple[int, int] | int, str, bool]] = set()
+    seen = 0
+    while stack:
+        node, inh_ft, inh_has_v, depth = stack.pop()
+        if depth > 64:
+            return True
+        if not isinstance(node, Dictionary):
+            continue
+        seen += 1
+        if seen > 10_000:
+            return True
+        ft = node.get("/FT") if "/FT" in node else inh_ft
+        if "/V" in node:
+            has_v = node.get("/V") is not None
+        else:
+            has_v = inh_has_v
+        key = (node.objgen if node.objgen != (0, 0) else id(node), str(ft) if ft is not None else "", has_v)
+        if key in visited:
+            continue
+        visited.add(key)
+        if ft == Name("/Sig") and has_v:
+            return True
+        kids = node.get("/Kids")
+        if isinstance(kids, Array):
+            for kid in kids:
+                stack.append((kid, ft, has_v, depth + 1))
+    return False
+
+
 def detect_signatures(pdf: pikepdf.Pdf) -> dict[str, Any]:
-    """Detect digital signature dictionaries, /SigFlags, and /Perms without altering the PDF."""
+    """Detect digital signatures across pdfa_export._is_signed, full /AcroForm tree, widgets, /Perms, and objects."""
+    from ..pdfa_export import _is_signed as pdfa_is_signed
+
     has_perms = "/Perms" in pdf.Root
     sig_count = 0
     acro = pdf.Root.get("/AcroForm")
@@ -82,8 +166,15 @@ def detect_signatures(pdf: pikepdf.Pdf) -> dict[str, Any]:
                     sig_count += 1
         except Exception:
             continue
-    signed = bool(has_perms or sig_flags > 0 or sig_count > 0)
-    return {"signed": signed, "signatureObjectCount": sig_count, "hasPerms": has_perms, "sigFlags": sig_flags}
+    field_signed = bool(pdfa_is_signed(pdf) or _has_sig_field_recursive(pdf))
+    signed = bool(has_perms or sig_flags > 0 or sig_count > 0 or field_signed)
+    return {
+        "signed": signed,
+        "signatureObjectCount": sig_count,
+        "hasPerms": has_perms,
+        "sigFlags": sig_flags,
+        "signedFieldFound": field_signed,
+    }
 
 
 def refuse_if_signed(pdf: pikepdf.Pdf, operation: str) -> None:

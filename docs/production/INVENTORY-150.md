@@ -3,7 +3,7 @@
 Base commit: `9d5bd7065c20eb673fcf28a865fb0c9d85eed2c7` (`origin/main`)
 Branch: `gemini/professional-pdf-production`
 Worktree: `/tmp/ledgerpdf-production`
-Durable delivery folder: `/Users/scottedwards/Claude/team-state/tasks/ledgerpdf-production-20261222/`
+Durable delivery folder: `<external-delivery-dir> (stored outside Git)`
 
 ## Existing Reusable Modules (on `origin/main`)
 

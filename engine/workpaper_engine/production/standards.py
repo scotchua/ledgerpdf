@@ -349,6 +349,9 @@ def convert_pdfa(
             for item in embedded_files:
                 fpath = Path(str(item["path"]))
                 fbytes = fpath.read_bytes()
+                exp_emb_sha = item.get("expectedSha256")
+                if exp_emb_sha is not None and sha256(fbytes).hexdigest() != str(exp_emb_sha).lower():
+                    raise ProductionRefusal("SOURCE_CHANGED", f"Embedded file changed since preview: {fpath.name}")
                 rel = str(item.get("relationship", "Source"))
                 if rel not in ("Source", "Data", "Alternative", "Supplement", "Unspecified"):
                     rel = "Unspecified"

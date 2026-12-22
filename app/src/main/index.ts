@@ -1190,6 +1190,7 @@ function registerIpc(): void {
     assertTrusted: assertTrustedIpc,
     runEngine,
     dialog,
+    readApprovedRoots: readAgentRoots,
     defaultDir: defaultSaveDir,
     hiddenDevTest: isDev && backgroundTest
   })

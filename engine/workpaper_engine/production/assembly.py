@@ -17,10 +17,12 @@ from .common import (
     ProductionRefusal,
     open_pdf_bytes,
     parse_page_ranges,
+    publish_new_bytes,
     publish_output_pdf,
     read_snapshot,
     refuse_if_signed,
     save_pdf_bytes,
+    validate_safe_filename,
 )
 
 
@@ -166,6 +168,7 @@ def assemble_documents(
                 doc_label = str(node.get("title") or disp_name)
 
                 with open_pdf_bytes(sdata) as spdf:
+                    refuse_if_signed(spdf, "document assembly")
                     chosen = parse_page_ranges(node.get("pageRange"), len(spdf.pages))
                     if node.get("pageOrder"):
                         chosen = [int(p) - 1 for p in node["pageOrder"] if 1 <= int(p) <= len(spdf.pages)]
@@ -265,9 +268,15 @@ def assemble_documents(
     }
 
 
-def regenerate_toc(source_path: str | Path, output_path: str | Path, *, toc_heading: str = "Table of Contents") -> dict[str, Any]:
+def regenerate_toc(
+    source_path: str | Path,
+    output_path: str | Path,
+    *,
+    toc_heading: str = "Table of Contents",
+    expected_sha256: str | None = None,
+) -> dict[str, Any]:
     """Milestone 83: Automatically regenerate clickable TOC from document bookmarks."""
-    data, digest = read_snapshot(source_path, operation="Regenerate TOC")
+    data, digest = read_snapshot(source_path, expected_sha256=expected_sha256, operation="Regenerate TOC")
     with open_pdf_bytes(data) as pdf:
         refuse_if_signed(pdf, "TOC regeneration")
         old_toc_info = pdf.Root.get("/LPAssemblyTOC")
@@ -337,14 +346,18 @@ def add_attachment(
     attachment_path: str | Path,
     name: str | None = None,
     description: str = "",
+    expected_sha256: str | None = None,
+    attachment_expected_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Milestone 86: Add an attachment safely, refusing duplicate names without override."""
-    data, digest = read_snapshot(source_path, operation="Add attachment")
+    data, digest = read_snapshot(source_path, expected_sha256=expected_sha256, operation="Add attachment")
     att_p = Path(attachment_path).expanduser().resolve()
     if not att_p.is_file():
         raise ProductionRefusal("MISSING_ATTACHMENT", f"Attachment file not found: {att_p.name}")
-    att_name = name or att_p.name
+    att_name = validate_safe_filename(name if name is not None else att_p.name, label="attachment name")
     att_bytes = att_p.read_bytes()
+    if attachment_expected_sha256 is not None and sha256(att_bytes).hexdigest() != attachment_expected_sha256.lower():
+        raise ProductionRefusal("SOURCE_CHANGED", "Attachment file changed since preview.")
     with open_pdf_bytes(data) as pdf:
         refuse_if_signed(pdf, "adding attachments")
         if att_name in pdf.attachments:
@@ -357,9 +370,15 @@ def add_attachment(
     return {"sourceSha256": digest, "addedName": att_name, "addedBytes": len(att_bytes), **pub}
 
 
-def remove_attachment(source_path: str | Path, output_path: str | Path, *, name: str) -> dict[str, Any]:
+def remove_attachment(
+    source_path: str | Path,
+    output_path: str | Path,
+    *,
+    name: str,
+    expected_sha256: str | None = None,
+) -> dict[str, Any]:
     """Milestone 86: Remove a named PDF attachment."""
-    data, digest = read_snapshot(source_path, operation="Remove attachment")
+    data, digest = read_snapshot(source_path, expected_sha256=expected_sha256, operation="Remove attachment")
     with open_pdf_bytes(data) as pdf:
         refuse_if_signed(pdf, "removing attachments")
         if name not in pdf.attachments:
@@ -370,9 +389,15 @@ def remove_attachment(source_path: str | Path, output_path: str | Path, *, name:
     return {"sourceSha256": digest, "removedName": name, **pub}
 
 
-def extract_attachments(source_path: str | Path, output_dir: str | Path, *, collision_policy: str = "refuse") -> dict[str, Any]:
+def extract_attachments(
+    source_path: str | Path,
+    output_dir: str | Path,
+    *,
+    collision_policy: str = "refuse",
+    expected_sha256: str | None = None,
+) -> dict[str, Any]:
     """Milestone 87: Extract PDF attachments safely into an approved directory (traversal-safe)."""
-    data, digest = read_snapshot(source_path, operation="Extract attachments")
+    data, digest = read_snapshot(source_path, expected_sha256=expected_sha256, operation="Extract attachments")
     dest_dir = Path(output_dir).expanduser().resolve()
     dest_dir.mkdir(parents=True, exist_ok=True)
     extracted: list[dict[str, Any]] = []
@@ -395,8 +420,8 @@ def extract_attachments(source_path: str | Path, output_dir: str | Path, *, coll
                         idx += 1
                     target = dest_dir / f"{target.stem}_{idx}{target.suffix}"
             fbytes = pdf.attachments[raw_name].get_file().read_bytes()
-            target.write_bytes(fbytes)
-            extracted.append({"name": target.name, "path": str(target), "bytes": len(fbytes), "sha256": sha256(fbytes).hexdigest()})
+            published = publish_new_bytes(target, fbytes)
+            extracted.append({"name": Path(published).name, "path": published, "bytes": len(fbytes), "sha256": sha256(fbytes).hexdigest()})
     return {"sourceSha256": digest, "extractedCount": len(extracted), "files": extracted}
 
 
@@ -421,14 +446,22 @@ def create_portfolio(
                 Category=Dictionary(Type=Name("/CollectionField"), Subtype=Name("/S"), N=pikepdf.String("Category"), O=2),
             ),
         )
-        seen: dict[str, int] = {}
+        used_names: set[str] = set()
         for it in items:
             p = Path(str(it["sourcePath"])).expanduser().resolve()
             if not p.is_file():
                 raise ProductionRefusal("MISSING_SOURCE", f"Portfolio source not found: {p.name}")
-            seen[p.name] = seen.get(p.name, 0) + 1
-            fname = p.name if seen[p.name] == 1 else f"{p.stem}_{seen[p.name]}{p.suffix}"
             raw = p.read_bytes()
+            exp_sha = it.get("expectedSha256")
+            if exp_sha is not None and sha256(raw).hexdigest() != str(exp_sha).lower():
+                raise ProductionRefusal("SOURCE_CHANGED", f"Portfolio item changed since preview: {p.name}")
+            fname = p.name
+            if fname in used_names:
+                n = 2
+                while f"{p.stem}_{n}{p.suffix}" in used_names:
+                    n += 1
+                fname = f"{p.stem}_{n}{p.suffix}"
+            used_names.add(fname)
             desc = str(it.get("description", ""))
             cat = str(it.get("category", "General"))
             pdf.attachments[fname] = raw
@@ -453,12 +486,10 @@ def inspect_portfolio(source_path: str | Path) -> dict[str, Any]:
 
 def save_assembly_manifest(manifest: dict[str, Any], output_path: str | Path) -> dict[str, Any]:
     """Milestone 90: Save portable JSON manifest for reconstructing a document assembly."""
-    dest = Path(output_path).expanduser().resolve()
-    dest.parent.mkdir(parents=True, exist_ok=True)
     payload = {"schemaVersion": 1, "kind": "ledgerpdf_assembly_manifest", **manifest}
     raw = json.dumps(payload, indent=2).encode("utf-8") + b"\n"
-    dest.write_bytes(raw)
-    return {"manifestPath": str(dest), "bytes": len(raw), "sha256": sha256(raw).hexdigest()}
+    published = publish_new_bytes(output_path, raw)
+    return {"manifestPath": published, "bytes": len(raw), "sha256": sha256(raw).hexdigest()}
 
 
 def load_assembly_manifest(manifest_path: str | Path) -> dict[str, Any]:
