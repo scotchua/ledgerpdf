@@ -44,25 +44,42 @@ def verify_output_not_blank_and_matches(
     out_bytes: bytes,
     *,
     expect_text: bool = True,
+    expect_same_page_count: bool = True,
+    expect_annotations_preserved: bool = True,
     label: str = "",
 ) -> tuple[bool, str]:
-    """C12: Verify every executed output opens, retains page count/ink, and keeps text when expected."""
+    """C12/W5: Verify output opens, matches page count, preserves EVERY page's ink & annotations, and keeps text."""
     import pikepdf
+
+    try:
+        with pikepdf.open(io.BytesIO(src_bytes)) as src_pdf:
+            src_pages = len(src_pdf.pages)
+            src_annots = sum(len(p.obj.get("/Annots") or []) for p in src_pdf.pages)
+    except Exception as exc:
+        return False, f"invalid_source_pdf ({label}): {exc}"
 
     try:
         with pikepdf.open(io.BytesIO(out_bytes)) as out_pdf:
             out_pages = len(out_pdf.pages)
+            out_annots = sum(len(p.obj.get("/Annots") or []) for p in out_pdf.pages)
     except Exception as exc:
         return False, f"invalid_pdf ({label}): {exc}"
     if out_pages < 1:
         return False, f"empty_page_count ({label})"
+    if expect_same_page_count and out_pages != src_pages:
+        return False, f"page_count_mismatch ({label}): src={src_pages} out={out_pages}"
+    if expect_annotations_preserved and out_annots < src_annots:
+        return False, f"annotations_lost ({label}): src={src_annots} out={out_annots}"
 
-    src_arr = np.asarray(render_page_rgb(src_bytes, 0, dpi=72).convert("L"), dtype=np.uint8)
-    src_ink = float(np.mean(src_arr < 235))
-    out_arr = np.asarray(render_page_rgb(out_bytes, 0, dpi=72).convert("L"), dtype=np.uint8)
-    out_ink = float(np.mean(out_arr < 235))
-    if src_ink > 0.001 and out_ink <= 0.0002:
-        return False, f"blank_output_detected ({label}): src_ink={src_ink:.5f} out_ink={out_ink:.5f}"
+    # W5: Check rendered ink on EVERY page (catches blanked page 2+!)
+    pages_to_check = min(src_pages, out_pages)
+    for pg_i in range(pages_to_check):
+        src_arr = np.asarray(render_page_rgb(src_bytes, pg_i, dpi=72).convert("L"), dtype=np.uint8)
+        src_ink = float(np.mean(src_arr < 235))
+        out_arr = np.asarray(render_page_rgb(out_bytes, pg_i, dpi=72).convert("L"), dtype=np.uint8)
+        out_ink = float(np.mean(out_arr < 235))
+        if src_ink > 0.001 and out_ink <= 0.0002:
+            return False, f"blank_output_detected ({label} p.{pg_i + 1}): src_ink={src_ink:.5f} out_ink={out_ink:.5f}"
 
     if expect_text:
         src_txt = "".join("".join(t.split()) for t in extract_all_text(src_bytes))
@@ -245,6 +262,7 @@ def main() -> int:
     parser.add_argument("--manifest", required=True)
     parser.add_argument("--reports-dir", required=True)
     parser.add_argument("--samples-dir", required=True)
+    parser.add_argument("--sample", action="store_true", help="Run stratified 600-file sample instead of all 2,500 files.")
     args = parser.parse_args()
 
     t0 = time.perf_counter()
@@ -274,18 +292,21 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix="prod-val-") as td:
         tdir = Path(td)
-        # Pick 10 per standard family (100 deep runs) + ALL 500 difficult fixtures = 600 executed fixtures!
-        per_std_seen: dict[str, int] = {}
-        selected = []
-        for e in entries:
-            if e["bucket"] == "difficult":
-                selected.append(e)
-            else:
-                fam = e["family"]
-                c = per_std_seen.get(fam, 0)
-                if c < 10:
+        # W5: Default runs ALL 2,500 fixtures; --sample runs stratified 600-file subset for quick checks.
+        if args.sample:
+            per_std_seen: dict[str, int] = {}
+            selected = []
+            for e in entries:
+                if e["bucket"] == "difficult":
                     selected.append(e)
-                    per_std_seen[fam] = c + 1
+                else:
+                    fam = e["family"]
+                    c = per_std_seen.get(fam, 0)
+                    if c < 10:
+                        selected.append(e)
+                        per_std_seen[fam] = c + 1
+        else:
+            selected = list(entries)
 
         for e in selected:
             fam = e["family"]
@@ -445,8 +466,28 @@ def main() -> int:
         encoding="utf-8",
     )
 
-    print(f"VALIDATION DONE: manifest={sha_ok}/{len(entries)}, processed={total_attempted}, hashed_only={hashed_only}, passed={total_passed} (expected_refusals={total_refused}), failed={total_failed}, elapsed={report['elapsedSeconds']}s")
-    return 0 if (sha_bad == 0 and total_failed == 0) else 1
+    # W5: ANY failure in ANY suite (corpus, accounting binder, failure injection) MUST exit non-zero!
+    suite_failures: list[str] = []
+    if sha_bad > 0:
+        suite_failures.append(f"manifest_sha_mismatch={sha_bad}")
+    if total_failed > 0:
+        suite_failures.append(f"corpus_failed={total_failed}")
+    if not acct_results.get("originalUnchanged"):
+        suite_failures.append("accounting_original_changed")
+    for wf_name, wf_data in (acct_results.get("workflows") or {}).items():
+        if isinstance(wf_data, dict) and "amounts" in wf_data:
+            if not wf_data["amounts"].get("passed"):
+                suite_failures.append(f"accounting_{wf_name}_amounts_failed")
+    for fi_name, fi_data in (fail_inj or {}).items():
+        if isinstance(fi_data, dict) and fi_data.get("passed") is False:
+            suite_failures.append(f"failure_injection_{fi_name}_failed")
+        elif fi_name == "sourceUntouched" and fi_data is False:
+            suite_failures.append("failure_injection_source_modified")
+    report["suiteFailures"] = suite_failures
+    (reports_dir / "validation-results.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+    print(f"VALIDATION DONE: manifest={sha_ok}/{len(entries)}, processed={total_attempted}, hashed_only={hashed_only}, passed={total_passed} (expected_refusals={total_refused}), failed={total_failed}, suite_failures={suite_failures}, elapsed={report['elapsedSeconds']}s")
+    return 0 if not suite_failures else 1
 
 
 if __name__ == "__main__":

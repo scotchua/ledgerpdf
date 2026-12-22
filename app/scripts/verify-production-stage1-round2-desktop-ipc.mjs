@@ -356,10 +356,16 @@ async function main() {
   assert.equal(resOld.ok, false)
 
   // S7c: Fresh losses computed by desktop (ignoring tampered empty potentialLosses in JSON)
-  writeQueue([makeProposal('h_tamper')])
+  writeQueue([makeProposal('h_tamper', {
+    operation: 'production_tile_poster',
+    sourcePath: src1,
+    sourceSha256: sha(src1),
+    inputHashes: { [src1]: sha(src1) },
+    params: { path: src1, output: path.join(approved, 'h_tamper.pdf'), cols: 2, rows: 2, page_range: '1' }
+  })])
   const listT = await handlers.get('production:handoffList')(event)
   const viewT = listT[0]
-  assert(viewT.potentialLosses.some((l) => l.includes('searchable_text')), `Desktop MUST recompute fresh losses, got ${JSON.stringify(viewT.potentialLosses)}`)
+  assert(viewT.potentialLosses.some((l) => l.includes('source_pages_missing')), `Desktop MUST recompute fresh losses, got ${JSON.stringify(viewT.potentialLosses)}`)
   assert(!viewT.willChange.includes('FAKE_AGENT_TEXT'), 'Desktop MUST NOT trust stored willChange')
   assert(viewT.approvalDigest, 'Expected approvalDigest')
 

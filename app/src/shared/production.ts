@@ -127,6 +127,7 @@ const headerFooterSideSchema = z.strictObject({
 const headerFooterSchema = z.strictObject({
   firstPageDifferent: z.boolean().optional(),
   oddEvenDifferent: z.boolean().optional(),
+  fontName: z.string().max(64).optional(),
   fontSize: z.number().finite().min(4).max(72).optional(),
   color: z.string().max(16).optional(),
   header: headerFooterSideSchema.optional(),
@@ -142,6 +143,7 @@ const headerFooterSchema = z.strictObject({
 const watermarkSchema = z.strictObject({
   kind: z.enum(['text', 'image', 'pdf']).optional(),
   text: z.string().max(500).optional(),
+  fontName: z.string().max(64).optional(),
   imagePath: pathSchema.optional(),
   imageExpectedSha256: sha256Schema.optional(),
   pdfPath: pathSchema.optional(),
@@ -160,7 +162,8 @@ const batesSchema = z.strictObject({
   suffix: z.string().max(64).optional(),
   start: z.number().int().min(0).max(999_999_999).optional(),
   digits: z.number().int().min(1).max(12).optional(),
-  position: z.string().max(32).optional()
+  position: z.string().max(32).optional(),
+  fontName: z.string().max(64).optional()
 })
 
 const optimizeOptionsSchema = z.strictObject({
@@ -317,15 +320,21 @@ export const PRODUCTION_WRITE_SCHEMAS: Record<ProductionWriteOp, z.ZodTypeAny> =
     path: pathSchema,
     output: pathSchema,
     mark_id: z.string().max(64).optional(),
+    markId: z.string().max(64).optional(),
     header_footer: headerFooterSchema.optional(),
+    headerFooter: headerFooterSchema.optional(),
     watermark: watermarkSchema.optional(),
     bates: batesSchema.optional(),
     page_range: pageRangeSchema.optional(),
+    pageRange: pageRangeSchema.optional(),
     exclude_pages: pageRangeSchema.optional(),
+    excludePages: pageRangeSchema.optional(),
     section_title: z.string().max(200).optional(),
+    sectionTitle: z.string().max(200).optional(),
     date_str: z.string().max(64).optional(),
     replace_existing_mark_id: z.string().max(64).optional(),
-    expected_sha256: sha256Schema.optional()
+    expected_sha256: sha256Schema.optional(),
+    expectedSha256: sha256Schema.optional()
   }),
   production_marks_remove: z.strictObject({
     path: pathSchema,

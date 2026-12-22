@@ -67,7 +67,7 @@ import {
 
 export interface ProductionMainDependencies {
   assertTrusted: (event: IpcMainInvokeEvent) => void
-  runEngine: (command: unknown) => Promise<{ ok: boolean; code?: string; error?: string; result?: unknown }>
+  runEngine: (command: unknown, opts?: { signal?: AbortSignal }) => Promise<{ ok: boolean; code?: string; error?: string; result?: unknown }>
   dialog: Pick<Dialog, 'showOpenDialog' | 'showSaveDialog'>
   readApprovedRoots?: () => Promise<string[]>
   defaultDir?: () => Promise<string | undefined>
@@ -173,6 +173,7 @@ export function registerProductionIpc({
   const heldPreviews = new Map<string, HeldPreview>()
   const shownHandoffs = new Map<string, ShownHandoffSnapshot>()
   const cancelFlags = new Map<string, string>()
+  const activeTasks = new Map<string, { controller: AbortController; flagFile?: string; done: Promise<void> }>()
 
   function getGrants(sender: WebContents): WindowGrants {
     let g = grantsByWindow.get(sender)
@@ -539,17 +540,27 @@ export function registerProductionIpc({
         authorized_inputs: held.inputHashes,
         approved_output_roots: held.outputRoots
       }
+      let taskController: AbortController | undefined
+      let resolveTaskDone: (() => void) | undefined
       if (taskId) {
         const flagFile = path.join(app.getPath('temp'), `ledgerpdf-cancel-${taskId.replace(/[^a-zA-Z0-9_-]/g, '')}.flag`)
         cancelFlags.set(taskId, flagFile)
         if (op === 'production_workflow_run') cmd.cancel_flag_path = flagFile
+        // W6: Track EVERY production operation with an AbortController so Cancel stops all ops cleanly!
+        taskController = new AbortController()
+        const done = new Promise<void>((res) => { resolveTaskDone = res })
+        activeTasks.set(taskId, { controller: taskController, flagFile, done })
       }
       try {
-        const res = await runEngine(cmd)
+        const res = await runEngine(cmd, taskController ? { signal: taskController.signal } : undefined)
         if (!res.ok) return { ok: false, code: res.code, error: safeProductionError(res.error) }
         return { ok: true, result: res.result as Record<string, unknown> }
       } finally {
-        if (taskId) cancelFlags.delete(taskId)
+        if (taskId) {
+          cancelFlags.delete(taskId)
+          activeTasks.delete(taskId)
+          resolveTaskDone?.()
+        }
       }
     } catch (err) {
       return { ok: false, error: safeProductionError(err) }
@@ -558,12 +569,21 @@ export function registerProductionIpc({
 
   ipcMain.handle('production:cancel', async (event, taskId: string) => {
     assertTrusted(event)
-    const flag = cancelFlags.get(taskId)
+    const entry = activeTasks.get(taskId)
+    const flag = entry?.flagFile ?? cancelFlags.get(taskId)
     if (flag) {
       try { writeFileSync(flag, 'cancel\n', 'utf-8') } catch { /* ignore */ }
-      return { ok: true, cancelled: true }
     }
-    return { ok: true, cancelled: false }
+    if (entry) {
+      entry.controller.abort()
+      await Promise.race([
+        entry.done,
+        new Promise<void>((res) => setTimeout(res, 4000))
+      ])
+      return { ok: true, cancelled: true, stopped: !activeTasks.has(taskId) }
+    }
+    if (flag) return { ok: true, cancelled: true, stopped: true }
+    return { ok: true, cancelled: false, stopped: true }
   })
 
   ipcMain.handle('production:prefsGet', async (event) => {

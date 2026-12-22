@@ -83,7 +83,10 @@ def test_every_predefined_workflow_executes_successfully(tmp_path: Path, workflo
             assert mock_ocr.called, "Searchable package workflow must invoke OCR for image-only scan page"
     else:
         res = run_workflow(workflow_id, [src], out_dir, section_title="FY2025 Review")
-    assert res["status"] == "completed"
+    if workflow_id == "extract-attachments-organized":
+        assert res["status"] == "nothing to do"
+    else:
+        assert res["status"] == "completed"
     assert res["cancelled"] is False
     assert res["paused"] is False
     assert res["logs"], f"No log emitted for {workflow_id}"

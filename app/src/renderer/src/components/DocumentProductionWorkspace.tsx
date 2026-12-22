@@ -228,6 +228,8 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
   const [workflows, setWorkflows] = useState<Array<{ id: string; name: string; description: string; steps?: unknown[] }>>([])
   const [selectedWorkflowId, setSelectedWorkflowId] = useState('optimize-financial-statements-email')
   const [wfDryRun, setWfDryRun] = useState(true)
+  const [wfEngagementName, setWfEngagementName] = useState('Engagement')
+  const [stoppingTask, setStoppingTask] = useState(false)
   const [timedOutWorkflowArgs, setTimedOutWorkflowArgs] = useState<Record<string, unknown> | null>(null)
   const [handoffs, setHandoffs] = useState<ProductionHandoffView[]>([])
   const [queueError, setQueueError] = useState<string | null>(null)
@@ -397,8 +399,9 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
       const outObj = res.result as Record<string, unknown> | undefined
       // C7: Never show green success for dry runs, failed/partial workflows, or failed PDF/A structural checks!
       if (outObj && outObj.dryRun === true) {
-        const planned = Array.isArray(outObj.plan) ? outObj.plan.length : 0
-        setStatusMsg({ kind: 'info', text: `Dry-run plan ready for ${planned} file(s); no files were written.` })
+        const plan = Array.isArray(outObj.plan) ? (outObj.plan as Array<{ input?: string; conditionMet?: boolean }>) : []
+        const met = plan.filter((p) => p.conditionMet !== false).length
+        setStatusMsg({ kind: 'info', text: `Dry-run plan ready for ${plan.length} file(s) (${met} matching condition); no files were written.` })
         return
       }
       if (outObj && outObj.structuralChecksPassed === false) {
@@ -408,8 +411,21 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
       if (outObj && typeof outObj.runStatus === 'string') {
         const failedList = Array.isArray(outObj.failedFiles) ? outObj.failedFiles.join(', ') : ''
         const writtenCount = Array.isArray(outObj.writtenFiles) ? outObj.writtenFiles.length : 0
+        const totalJob = typeof outObj.totalJobFiles === 'number' ? outObj.totalJobFiles : null
+        const totalDone = typeof outObj.totalCompletedFiles === 'number' ? outObj.totalCompletedFiles : null
+        const ckptSaved = outObj.checkpointSaved === true
         if (outObj.cancelled === true) {
           setStatusMsg({ kind: 'warn', text: `Cancelled ${op}. Written: ${writtenCount}.` })
+          return
+        }
+        if (outObj.runStatus === 'paused') {
+          const progNote = totalDone !== null && totalJob !== null ? ` (${totalDone} of ${totalJob} completed)` : ''
+          const savedNote = ckptSaved ? ' Progress was saved to checkpoint.' : ' No progress was saved.'
+          setStatusMsg({ kind: 'warn', text: `paused: ${op}${progNote}.${savedNote}` })
+          return
+        }
+        if (outObj.runStatus === 'nothing to do') {
+          setStatusMsg({ kind: 'info', text: `nothing to do: ${op} skipped all files (0 file(s) written).` })
           return
         }
         if (outObj.runStatus === 'failed') {
@@ -420,7 +436,8 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
           setStatusMsg({ kind: 'warn', text: `partly done: ${writtenCount} file(s) written; failed: ${failedList || 'unknown'}.` })
           return
         }
-        setStatusMsg({ kind: 'ok', text: `done: ${op} completed (${writtenCount} file(s) written).` })
+        const totSuffix = totalDone !== null && totalJob !== null && totalJob > writtenCount ? ` (${totalDone} of ${totalJob} total job files complete)` : ''
+        setStatusMsg({ kind: 'ok', text: `done: ${op} completed (${writtenCount} file(s) written)${totSuffix}.` })
         return
       }
       setStatusMsg({ kind: 'ok', text: `done: Saved separate output from ${op}.` })
@@ -472,10 +489,20 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
   }, [source, outputPath, outputDir, executeConfirmedWrite])
 
   const handleCancel = useCallback(async () => {
-    if (!activeTaskId) return
-    await window.wpt.productionCancel(activeTaskId)
-    setStatusMsg({ kind: 'warn', text: 'Cancellation requested.' })
-  }, [activeTaskId])
+    if (!activeTaskId || stoppingTask) return
+    setStoppingTask(true)
+    setStatusMsg({ kind: 'warn', text: 'Stopping…' })
+    try {
+      const res = (await window.wpt.productionCancel(activeTaskId)) as { ok?: boolean; cancelled?: boolean; stopped?: boolean }
+      if (res && res.stopped === true && res.cancelled === true) {
+        setStatusMsg({ kind: 'warn', text: 'Cancelled.' })
+      } else {
+        setStatusMsg({ kind: 'warn', text: 'Stop requested; waiting for task to finish.' })
+      }
+    } finally {
+      setStoppingTask(false)
+    }
+  }, [activeTaskId, stoppingTask])
 
   const marksConfigPayload = useMemo(() => ({
     header_footer: {
@@ -564,7 +591,9 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
             <option value="high-contrast">High Contrast</option>
           </select>
           {busy && activeTaskId && (
-            <button type="button" className="prod-btn prod-btn-danger" onClick={() => void handleCancel()}>Cancel Task</button>
+            <button type="button" className="prod-btn prod-btn-danger" disabled={stoppingTask} onClick={() => void handleCancel()}>
+              {stoppingTask ? 'Stopping…' : 'Cancel Task'}
+            </button>
           )}
           <button ref={closeBtnRef} type="button" className="prod-btn prod-ws-close" onClick={onClose}>Close (Esc)</button>
         </div>
@@ -1040,12 +1069,23 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
                 ))}
               </div>
               <div className="prod-row">
+                <div className="prod-field">
+                  <label htmlFor="prod-wf-engagement">Engagement name (for header workflows)</label>
+                  <input
+                    id="prod-wf-engagement"
+                    type="text"
+                    value={wfEngagementName}
+                    onChange={(e) => setWfEngagementName(e.target.value)}
+                  />
+                </div>
+              </div>
+              <div className="prod-row">
                 <label><input type="checkbox" checked={wfDryRun} onChange={(e) => setWfDryRun(e.target.checked)} /> Dry-run preview only (write no files)</label>
                 <button
                   type="button"
                   className="prod-btn prod-btn-primary"
                   disabled={busy || (batchFiles.length === 0 && !source)}
-                  onClick={() => void runWrite('production_workflow_run', buildWorkflowRunArgs(selectedWorkflowId, batchFiles, source, wfDryRun), true)}
+                  onClick={() => void runWrite('production_workflow_run', { ...buildWorkflowRunArgs(selectedWorkflowId, batchFiles, source, wfDryRun), section_title: wfEngagementName }, true)}
                 >
                   {wfDryRun ? 'Run Dry-Run Plan' : 'Execute Workflow'}
                 </button>

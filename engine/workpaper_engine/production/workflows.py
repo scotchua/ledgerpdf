@@ -97,7 +97,7 @@ PREDEFINED_WORKFLOWS: dict[str, dict[str, Any]] = {
     "add-engagement-headers": {
         "name": "Add engagement-specific headers",
         "description": "Apply engagement header, footer, date, and dynamic page numbering.",
-        "steps": [{"type": "marks", "headerFooter": {"header": {"left": "{section}"}, "footer": {"right": "Page {page} of {total}"}}}],
+        "steps": [{"type": "marks", "headerFooter": {"header": {"left": "{section}", "right": "{date}"}, "footer": {"right": "Page {page} of {total}"}}}],
     },
     "apply-bates-production": {
         "name": "Apply Bates numbers across an entire production",
@@ -121,7 +121,7 @@ PREDEFINED_WORKFLOWS: dict[str, dict[str, Any]] = {
     "prepare-board-meeting-packets": {
         "name": "Prepare board meeting packets",
         "description": "Assemble with section dividers, TOC, and clean Office optimization.",
-        "steps": [{"type": "assemble", "includeToc": True, "includeIndex": True}, {"type": "optimize", "profile": "office"}],
+        "steps": [{"type": "assemble", "includeToc": True, "includeIndex": True, "addDividers": True}, {"type": "optimize", "profile": "office"}],
     },
     "produce-archival-copies-with-reports": {
         "name": "Produce archival copies with validation reports",
@@ -581,23 +581,32 @@ def _compute_run_status(
     paused: bool,
     cancelled: bool,
 ) -> tuple[str, list[str], list[str], int, int]:
-    """R2: Unified status wording: 'done' only if every file succeeded; else 'partly done' or 'failed'."""
+    """R2/W1/W3: Unified status wording: 'paused', 'nothing to do', 'done', 'partly done', or 'failed'."""
     failed_files: list[str] = []
     written_files: list[str] = []
     succeeded = 0
+    resumed_cnt = 0
     for entry in logs:
         st = entry.get("status")
         if st == "error":
             failed_files.append(str(entry.get("file", "unknown")))
-        elif st in ("completed", "resumed_skipped", "skipped_condition"):
+        elif st == "resumed_skipped":
+            succeeded += 1
+            resumed_cnt += 1
+        elif st in ("completed", "skipped_condition"):
             succeeded += 1
         for of in (entry.get("outputFiles") or []):
             op = of.get("outputPath")
             if op:
                 written_files.append(str(op))
     failed_count = len(failed_files)
-    if failed_count == 0 and not paused and not cancelled:
-        run_status = "done"
+    if paused and failed_count == 0:
+        run_status = "paused"
+    elif failed_count == 0 and not paused and not cancelled:
+        if len(written_files) == 0 and resumed_cnt == 0:
+            run_status = "nothing to do"
+        else:
+            run_status = "done"
     elif succeeded > 0:
         run_status = "partly done"
     else:
@@ -713,7 +722,11 @@ def run_workflow(
     processed = 0
     paused = False
     cancelled = False
+    checkpoint_saved = False
     bates_cursor = int(saved_ckpt_meta.get("batesCursor", 1)) if resume and isinstance(saved_ckpt_meta, dict) else 1
+    bates_manifest_docs: list[dict[str, Any]] = []
+    bates_manifest_path: str | None = None
+    has_bates_step = any(s.get("type") == "bates" for s in steps)
 
     # Handle assemble workflows across all files as one unit (C9: honor cancel flag & clean intermediates)
     if has_assemble:
@@ -743,10 +756,12 @@ def run_workflow(
         asm_cancelled = False
         try:
             if asm_dest is not None:
-                asm_items = [
-                    {"kind": "document", "sourcePath": str(f), **({"expectedSha256": file_shas[f]} if f in file_shas else {})}
-                    for f in files
-                ]
+                add_dividers = bool(asm_step.get("addDividers", False))
+                asm_items: list[dict[str, Any]] = []
+                for f in files:
+                    if add_dividers:
+                        asm_items.append({"kind": "divider", "title": f.stem, "subtitle": section_title})
+                    asm_items.append({"kind": "document", "sourcePath": str(f), **({"expectedSha256": file_shas[f]} if f in file_shas else {})})
                 cur_path = asm_dest
                 cur_sha: str | None = None
                 res = assemble_documents(asm_items, cur_path, title=wf.get("name", "Package"), include_toc=bool(asm_step.get("includeToc", True)), include_index=bool(asm_step.get("includeIndex", False)))
@@ -793,6 +808,11 @@ def run_workflow(
             for old_p in created_asm_pdfs:
                 old_p.unlink(missing_ok=True)
             logs.append({"file": "assembled", "status": "error", "error": str(exc), "outputFiles": []})
+        except BaseException:
+            # W3: Clean up unfinished assembly outputs on SIGTERM / SystemExit!
+            for old_p in created_asm_pdfs:
+                old_p.unlink(missing_ok=True)
+            raise
         run_status, failed_files, written_files, succeeded_cnt, failed_cnt = _compute_run_status(logs, paused=False, cancelled=asm_cancelled)
         return {
             "dryRun": False,
@@ -804,6 +824,9 @@ def run_workflow(
             "succeededCount": succeeded_cnt,
             "failedCount": failed_cnt,
             "processedFiles": processed,
+            "totalJobFiles": len(files),
+            "totalCompletedFiles": processed,
+            "checkpointSaved": False,
             "paused": False,
             "cancelled": asm_cancelled,
             "checkpointPath": str(ckpt_file),
@@ -861,42 +884,57 @@ def run_workflow(
 
             for si, step in enumerate(steps):
                 stype = step["type"]
+                is_middle_step = si < len(steps) - 1
+                def _skip_or_fail_middle(dest_opt: Path | None) -> Path | None:
+                    if dest_opt is None and collision_policy == "skip" and is_middle_step:
+                        raise ProductionRefusal(
+                            "STEP_SKIPPED_COLLISION",
+                            f"Middle step '{stype}' skipped due to existing output; refusing to produce a partial chain.",
+                        )
+                    return dest_opt
                 if stype == "optimize":
-                    dest = _resolve_dest(out_dir, f"{filename_prefix}{f.stem}{filename_suffix}_s{si}.pdf", collision_policy)
+                    dest = _skip_or_fail_middle(_resolve_dest(out_dir, f"{filename_prefix}{f.stem}{filename_suffix}_s{si}.pdf", collision_policy))
                     if dest is None:
                         continue
                     r = optimize_pdf(cur_file, dest, profile=str(step.get("profile", "email")), options=step.get("options"), expected_sha256=cur_sha)
                     _record_pdf_step(dest, stype, si, r.get("outputSha256"))
                     step_results.append({"step": stype, "afterBytes": r["afterBytes"], "savingsPercent": r["savingsPercent"]})
                 elif stype == "normalize":
-                    dest = _resolve_dest(out_dir, f"{filename_prefix}{f.stem}{filename_suffix}_s{si}.pdf", collision_policy)
+                    dest = _skip_or_fail_middle(_resolve_dest(out_dir, f"{filename_prefix}{f.stem}{filename_suffix}_s{si}.pdf", collision_policy))
                     if dest is None:
                         continue
                     r = normalize_page_sizes(cur_file, dest, target_size=step.get("targetSize", "letter"), auto_orientation=bool(step.get("autoOrientation", True)), printer_safe_margin_pt=float(step.get("printerSafeMarginPt", 0.0)), expected_sha256=cur_sha)
                     _record_pdf_step(dest, stype, si, r.get("outputSha256"))
                     step_results.append({"step": stype, "pagesNormalized": r["pagesNormalized"]})
                 elif stype == "deskew":
-                    dest = _resolve_dest(out_dir, f"{filename_prefix}{f.stem}{filename_suffix}_s{si}.pdf", collision_policy)
+                    dest = _skip_or_fail_middle(_resolve_dest(out_dir, f"{filename_prefix}{f.stem}{filename_suffix}_s{si}.pdf", collision_policy))
                     if dest is None:
                         continue
                     r = deskew_scanned_pages(cur_file, dest, expected_sha256=cur_sha)
                     _record_pdf_step(dest, stype, si, r.get("outputSha256"))
                     step_results.append({"step": stype, "pagesDeskewed": len(r.get("pages") or [])})
                 elif stype == "marks":
-                    dest = _resolve_dest(out_dir, f"{filename_prefix}{f.stem}{filename_suffix}_s{si}.pdf", collision_policy)
+                    dest = _skip_or_fail_middle(_resolve_dest(out_dir, f"{filename_prefix}{f.stem}{filename_suffix}_s{si}.pdf", collision_policy))
                     if dest is None:
                         continue
                     r = apply_production_marks(cur_file, dest, header_footer=step.get("headerFooter"), watermark=step.get("watermark"), section_title=section_title, expected_sha256=cur_sha)
                     _record_pdf_step(dest, stype, si, r.get("outputSha256"))
                     step_results.append({"step": stype, "pagesMarked": r["pagesMarked"], "collisionCount": r["collisionCount"]})
                 elif stype == "bates":
-                    dest = _resolve_dest(out_dir, f"{filename_prefix}{f.stem}{filename_suffix}_s{si}.pdf", collision_policy)
+                    dest = _skip_or_fail_middle(_resolve_dest(out_dir, f"{filename_prefix}{f.stem}{filename_suffix}_s{si}.pdf", collision_policy))
                     if dest is None:
                         continue
                     r = apply_production_marks(cur_file, dest, bates={"prefix": step.get("prefix", "PROD-"), "start": bates_cursor, "digits": int(step.get("digits", 6)), "position": step.get("position", "bottom_right")}, expected_sha256=cur_sha)
                     bates_cursor = int(r["batesNextStart"])
                     _record_pdf_step(dest, stype, si, r.get("outputSha256"))
                     step_results.append({"step": stype, "batesStart": r["batesStart"], "batesEnd": r["batesEnd"]})
+                    bates_manifest_docs.append({
+                        "file": f.name,
+                        "sourcePath": str(f),
+                        "outputPath": str(dest),
+                        "batesStart": r["batesStart"],
+                        "batesEnd": r["batesEnd"],
+                    })
                 elif stype == "preflight":
                     pf_profile = str(step.get("profile", "pdfa-2b"))
                     pf_res = run_preflight_profile(cur_file, profile=pf_profile)
@@ -1062,6 +1100,11 @@ def run_workflow(
             for cp in created_file_paths:
                 cp.unlink(missing_ok=True)
             logs.append({"file": f.name, "sourceIndex": idx, "sourcePath": str(f), "sourceSha256": f_sha, "status": "error", "error": str(exc), "outputFiles": []})
+        except BaseException:
+            # W3: On SIGTERM/SystemExit, roll back unfinished file outputs before exiting!
+            for cp in created_file_paths:
+                cp.unlink(missing_ok=True)
+            raise
 
         ckpt_stat_key = _write_checkpoint_atomic(
             ckpt_file,
@@ -1077,11 +1120,21 @@ def run_workflow(
             },
             expected_stat_key=ckpt_stat_key,
         )
+        checkpoint_saved = len(completed_shas) > 0
+
+    # W4: Write Bates range manifest when running a Bates production workflow with produced outputs!
+    if has_bates_step and bates_manifest_docs:
+        bm_dest = _resolve_dest(out_dir, f"{filename_prefix}bates_manifest.json", collision_policy)
+        if bm_dest is not None:
+            bm_payload = {"workflow": workflow_key, "nextStart": bates_cursor, "documents": bates_manifest_docs}
+            bates_manifest_path = publish_new_bytes(bm_dest, json.dumps(bm_payload, indent=2).encode("utf-8") + b"\n")
 
     run_status, failed_files, written_files, succeeded_cnt, failed_cnt = _compute_run_status(logs, paused=paused, cancelled=cancelled)
+    if bates_manifest_path and bates_manifest_path not in written_files:
+        written_files.append(bates_manifest_path)
 
     # E1: Remove the run's own default checkpoint automatically after EVERY file succeeds!
-    if checkpoint_path is None and run_status == "done" and not paused and not cancelled and ckpt_stat_key is not None:
+    if checkpoint_path is None and run_status in ("done", "nothing to do") and not paused and not cancelled and ckpt_stat_key is not None:
         try:
             cur_st = os.lstat(ckpt_file)
             if not os.path.islink(ckpt_file) and (int(cur_st.st_dev), int(cur_st.st_ino)) == ckpt_stat_key:
@@ -1090,7 +1143,7 @@ def run_workflow(
             pass
 
     legacy_status = "cancelled" if cancelled else ("paused" if paused else ("completed" if run_status == "done" else run_status))
-    return {
+    out_res: dict[str, Any] = {
         "dryRun": False,
         "workflow": wf.get("name", ""),
         "status": legacy_status,
@@ -1100,9 +1153,15 @@ def run_workflow(
         "succeededCount": succeeded_cnt,
         "failedCount": failed_cnt,
         "processedFiles": processed,
+        "totalJobFiles": len(files),
+        "totalCompletedFiles": len(completed_shas),
+        "checkpointSaved": checkpoint_saved,
         "paused": paused,
         "cancelled": cancelled,
         "checkpointPath": str(ckpt_file),
         "preflight": preflight,
         "logs": logs,
     }
+    if bates_manifest_path:
+        out_res["batesManifestPath"] = bates_manifest_path
+    return out_res

@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'
+import { existsSync, statSync } from 'node:fs'
 import { documentPropertiesErrorCode } from './document-properties'
 
 export function restrictedProcessEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
@@ -36,6 +37,7 @@ export function runJsonCommand<T extends { ok: boolean; error?: string }>(option
   command: unknown
   timeoutMs?: number
   maxOutputBytes?: number
+  signal?: AbortSignal
 }): Promise<T> {
   const name = typeof options.command === 'object' && options.command !== null && 'cmd' in options.command
     ? options.command.cmd : undefined
@@ -64,42 +66,86 @@ export function runJsonCommand<T extends { ok: boolean; error?: string }>(option
     let err = ''
     let outputBytes = 0
     let settled = false
+    let stopping = false
+    let killEscalation: NodeJS.Timeout | undefined
 
     const finish = (value: T): void => {
       if (settled) return
       settled = true
       clearTimeout(timer)
+      if (killEscalation) clearTimeout(killEscalation)
+      options.signal?.removeEventListener('abort', onAbort)
       resolve(value)
     }
     const fail = (error: string): void => {
       const safeError = inspection ? 'ACCESSIBILITY_OPERATION_REFUSED' : properties ? documentPropertiesErrorCode(error) : error
       finish({ ok: false, error: safeError } as T)
     }
+    // W3/W6: Ask engine to stop with SIGTERM first, give Python 2.5s to roll back unfinished files, only then SIGKILL.
+    const stopGracefully = (reasonMsg: string, isCancel: boolean): void => {
+      if (settled) return
+      if (stopping) return
+      stopping = true
+      clearTimeout(timer)
+      try { child.kill(inspection ? 'SIGKILL' : 'SIGTERM') } catch { /* already exited */ }
+      killEscalation = setTimeout(() => {
+        try { child.kill('SIGKILL') } catch { /* already exited */ }
+        if (isCancel) {
+          finish({ ok: false, error: reasonMsg, cancelled: true } as unknown as T)
+        } else {
+          fail(reasonMsg)
+        }
+      }, inspection ? 200 : 2500)
+      child.once('close', () => {
+        if (isCancel) {
+          finish({ ok: false, error: reasonMsg, cancelled: true } as unknown as T)
+        } else {
+          fail(reasonMsg)
+        }
+      })
+    }
+    const onAbort = (): void => {
+      stopGracefully('Operation cancelled by user; stopped cleanly.', true)
+    }
+    if (options.signal) {
+      if (options.signal.aborted) {
+        child.kill('SIGTERM')
+        finish({ ok: false, error: 'Operation cancelled before start.', cancelled: true } as unknown as T)
+        return
+      }
+      options.signal.addEventListener('abort', onAbort, { once: true })
+    }
     const capture = (kind: 'out' | 'err', data: Buffer): void => {
       outputBytes += data.length
       if (outputBytes > maxOutputBytes) {
-        child.kill(inspection ? 'SIGKILL' : undefined)
-        return fail(`engine output exceeded ${Math.round(maxOutputBytes / 1024 / 1024)} MB`)
+        stopGracefully(`engine output exceeded ${Math.round(maxOutputBytes / 1024 / 1024)} MB`, false)
+        return
       }
       if (kind === 'out') out += data.toString('utf8')
       else if (!privateDiagnostics) err += data.toString('utf8')
     }
 
     const timer = setTimeout(() => {
-      child.kill(inspection ? 'SIGKILL' : undefined)
       const baseMsg = `engine timed out after ${Math.round(timeoutMs / 1000)} seconds`
-      fail(
-        name === 'production_workflow_run'
+      let timeoutMsg = baseMsg
+      if (name === 'production_workflow_run') {
+        const ckpt =
+          typeof options.command === 'object' && options.command !== null && 'checkpoint_path' in options.command
+            ? String((options.command as Record<string, unknown>).checkpoint_path ?? '')
+            : ''
+        const hasSavedCkpt = Boolean(ckpt && existsSync(ckpt) && (() => { try { return statSync(ckpt).size > 0 } catch { return false } })())
+        timeoutMsg = hasSavedCkpt
           ? `${baseMsg}. Progress up to the last completed file was saved to the checkpoint; choose Resume to continue.`
-          : baseMsg
-      )
+          : `${baseMsg}. No completed checkpoint progress was saved before timeout.`
+      }
+      stopGracefully(timeoutMsg, false)
     }, timeoutMs)
 
     child.stdout.on('data', (data: Buffer) => capture('out', data))
     child.stderr.on('data', (data: Buffer) => capture('err', data))
     child.on('error', (error) => fail(`engine failed to start: ${error.message}`))
     child.on('close', () => {
-      if (settled) return
+      if (settled || stopping) return
       try {
         const parsed = JSON.parse(out.trim()) as T & { warnings?: string; result?: unknown }
         // Selected-file diagnostics may contain private text. Only a checked result or a fixed code can leave this process.
