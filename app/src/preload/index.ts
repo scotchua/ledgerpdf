@@ -93,8 +93,8 @@ const api = {
     ipcRenderer.invoke('production:chooseDir'),
   productionInspect: (operation: string, args?: Record<string, unknown>): Promise<ProductionResult> =>
     ipcRenderer.invoke('production:inspect', operation, args),
-  productionPreview: (operation: string, args?: Record<string, unknown>): Promise<ProductionResult<ProductionPreviewToken>> =>
-    ipcRenderer.invoke('production:preview', operation, args),
+  productionPreview: (operation: string, args?: Record<string, unknown>, taskId?: string): Promise<ProductionResult<ProductionPreviewToken>> =>
+    ipcRenderer.invoke('production:preview', operation, args, taskId),
   productionExecute: (operation: string, args?: Record<string, unknown>, taskId?: string): Promise<ProductionResult> =>
     ipcRenderer.invoke('production:execute', operation, args, taskId),
   productionCancel: (taskId: string): Promise<{ ok: boolean; cancelled: boolean }> =>

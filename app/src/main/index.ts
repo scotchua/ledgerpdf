@@ -465,7 +465,10 @@ interface EngineErr {
 }
 
 /** Spawn the Python engine for one bounded JSON command. */
-async function runEngine(command: unknown, opts?: { signal?: AbortSignal }): Promise<EngineOk | EngineErr> {
+async function runEngine(
+  command: unknown,
+  opts?: { signal?: AbortSignal; checkpointPath?: string; outputPaths?: string[] }
+): Promise<EngineOk | EngineErr> {
   const engine = engineCommand()
   const result = await runJsonCommand<(EngineOk | EngineErr) & { warnings?: string }>({
     executable: engine.executable,
@@ -473,7 +476,9 @@ async function runEngine(command: unknown, opts?: { signal?: AbortSignal }): Pro
     cwd: engine.cwd,
     env: restrictedProcessEnv(isDev ? { PYTHONPATH: engine.cwd } : {}),
     command,
-    signal: opts?.signal
+    signal: opts?.signal,
+    checkpointPath: opts?.checkpointPath,
+    outputPaths: opts?.outputPaths
   })
   // Engine stderr on a successful call is a warning, not noise — a discarded
   // PageCopyWarning is how dropped form fields stayed invisible.

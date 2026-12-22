@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { existsSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { documentPropertiesErrorCode } from './document-properties'
 
 export function restrictedProcessEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
@@ -38,6 +38,8 @@ export function runJsonCommand<T extends { ok: boolean; error?: string }>(option
   timeoutMs?: number
   maxOutputBytes?: number
   signal?: AbortSignal
+  checkpointPath?: string
+  outputPaths?: string[]
 }): Promise<T> {
   const name = typeof options.command === 'object' && options.command !== null && 'cmd' in options.command
     ? options.command.cmd : undefined
@@ -81,27 +83,93 @@ export function runJsonCommand<T extends { ok: boolean; error?: string }>(option
       const safeError = inspection ? 'ACCESSIBILITY_OPERATION_REFUSED' : properties ? documentPropertiesErrorCode(error) : error
       finish({ ok: false, error: safeError } as T)
     }
-    // W3/W6: Ask engine to stop with SIGTERM first, give Python 2.5s to roll back unfinished files, only then SIGKILL.
-    const stopGracefully = (reasonMsg: string, isCancel: boolean): void => {
+    const leftoverOutputFiles = (): string[] => {
+      if (!options.outputPaths?.length) return []
+      const found: string[] = []
+      for (const p of options.outputPaths) {
+        try {
+          if (p && existsSync(p)) found.push(p)
+        } catch { /* ignore */ }
+      }
+      return found
+    }
+    const readCompletedCheckpointCount = (): number | null => {
+      const ckpt =
+        options.checkpointPath ||
+        (typeof options.command === 'object' && options.command !== null && 'checkpoint_path' in options.command
+          ? String((options.command as Record<string, unknown>).checkpoint_path ?? '')
+          : '')
+      if (!ckpt) return null
+      try {
+        if (!existsSync(ckpt) || statSync(ckpt).size === 0) return 0
+        const parsed = JSON.parse(readFileSync(ckpt, 'utf-8')) as { completed?: Record<string, unknown> }
+        if (parsed && typeof parsed.completed === 'object' && parsed.completed !== null) {
+          return Object.keys(parsed.completed).length
+        }
+        return 0
+      } catch {
+        return null
+      }
+    }
+    const parseFinalOutputIfReady = (): (T & { warnings?: string; result?: unknown }) | null => {
+      const trimmed = out.trim()
+      if (!trimmed) return null
+      try {
+        const parsed = JSON.parse(trimmed) as T & { warnings?: string; result?: unknown }
+        if (parsed && typeof parsed === 'object' && 'ok' in parsed) return parsed
+      } catch { /* incomplete */ }
+      return null
+    }
+    // W3/W6/Y1/Y5/Y9: Ask engine to stop with SIGTERM first, give Python 2.5s to roll back unfinished files, only then SIGKILL.
+    const stopGracefully = (reasonMsg: string, isCancel: boolean, isTimeout = false): void => {
       if (settled) return
       if (stopping) return
       stopping = true
       clearTimeout(timer)
+      let forcedStop = process.platform === 'win32'
+      const finishStop = (): void => {
+        if (isTimeout) {
+          let msg = reasonMsg
+          if (name === 'production_workflow_run') {
+            const count = readCompletedCheckpointCount()
+            msg = count !== null && count > 0
+              ? `${reasonMsg}. Progress for ${count} completed file(s) was saved to the checkpoint; choose Resume to continue.`
+              : `${reasonMsg}. No completed checkpoint progress was saved before timeout.`
+          }
+          fail(msg)
+          return
+        }
+        if (isCancel) {
+          const finalParsed = parseFinalOutputIfReady()
+          if (finalParsed && finalParsed.ok === true && !forcedStop) {
+            finish({ ...finalParsed, alreadyFinished: true, warning: 'Operation finished before cancel took effect.' } as unknown as T)
+            return
+          }
+          const leftovers = leftoverOutputFiles()
+          if (forcedStop) {
+            const tail = leftovers.length ? ` Files left on disk: ${leftovers.join(', ')}.` : ''
+            finish({
+              ok: false,
+              error: `Operation was forced to stop.${tail}`,
+              cancelled: true,
+              forcedStop: true,
+              ...(leftovers.length ? { leftoverFiles: leftovers } : {})
+            } as unknown as T)
+            return
+          }
+          finish({ ok: false, error: reasonMsg, cancelled: true } as unknown as T)
+          return
+        }
+        fail(reasonMsg)
+      }
       try { child.kill(inspection ? 'SIGKILL' : 'SIGTERM') } catch { /* already exited */ }
       killEscalation = setTimeout(() => {
+        forcedStop = true
         try { child.kill('SIGKILL') } catch { /* already exited */ }
-        if (isCancel) {
-          finish({ ok: false, error: reasonMsg, cancelled: true } as unknown as T)
-        } else {
-          fail(reasonMsg)
-        }
+        finishStop()
       }, inspection ? 200 : 2500)
       child.once('close', () => {
-        if (isCancel) {
-          finish({ ok: false, error: reasonMsg, cancelled: true } as unknown as T)
-        } else {
-          fail(reasonMsg)
-        }
+        finishStop()
       })
     }
     const onAbort = (): void => {
@@ -127,18 +195,7 @@ export function runJsonCommand<T extends { ok: boolean; error?: string }>(option
 
     const timer = setTimeout(() => {
       const baseMsg = `engine timed out after ${Math.round(timeoutMs / 1000)} seconds`
-      let timeoutMsg = baseMsg
-      if (name === 'production_workflow_run') {
-        const ckpt =
-          typeof options.command === 'object' && options.command !== null && 'checkpoint_path' in options.command
-            ? String((options.command as Record<string, unknown>).checkpoint_path ?? '')
-            : ''
-        const hasSavedCkpt = Boolean(ckpt && existsSync(ckpt) && (() => { try { return statSync(ckpt).size > 0 } catch { return false } })())
-        timeoutMsg = hasSavedCkpt
-          ? `${baseMsg}. Progress up to the last completed file was saved to the checkpoint; choose Resume to continue.`
-          : `${baseMsg}. No completed checkpoint progress was saved before timeout.`
-      }
-      stopGracefully(timeoutMsg, false)
+      stopGracefully(baseMsg, false, true)
     }, timeoutMs)
 
     child.stdout.on('data', (data: Buffer) => capture('out', data))

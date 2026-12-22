@@ -467,7 +467,7 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
     setActiveTaskId(taskId)
     try {
       const payload = buildDesktopWritePayload(op, args, { source, outputPath, outputDir }, needsDir)
-      const prev = await window.wpt.productionPreview(op, payload)
+      const prev = await window.wpt.productionPreview(op, payload, taskId)
       if (!prev.ok || !prev.result) {
         setStatusMsg({ kind: 'error', text: prev.error || 'Preview validation failed.' })
         return
@@ -500,8 +500,20 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
     setStoppingTask(true)
     setStatusMsg({ kind: 'warn', text: 'Stopping…' })
     try {
-      const res = (await window.wpt.productionCancel(activeTaskId)) as { ok?: boolean; cancelled?: boolean; stopped?: boolean }
-      if (res && res.stopped === true && res.cancelled === true) {
+      const res = (await window.wpt.productionCancel(activeTaskId)) as {
+        ok?: boolean
+        cancelled?: boolean
+        stopped?: boolean
+        alreadyFinished?: boolean
+        forcedStop?: boolean
+        leftoverFiles?: string[]
+        message?: string
+      }
+      if (res && res.alreadyFinished) {
+        setStatusMsg({ kind: 'info', text: res.message || 'Operation finished before cancel took effect.' })
+      } else if (res && res.forcedStop) {
+        setStatusMsg({ kind: 'warn', text: res.message || 'Operation was forced to stop; check output folder for leftover files.' })
+      } else if (res && res.stopped === true && res.cancelled === true) {
         setStatusMsg({ kind: 'warn', text: 'Cancelled.' })
       } else {
         setStatusMsg({ kind: 'warn', text: 'Stop requested; waiting for task to finish.' })

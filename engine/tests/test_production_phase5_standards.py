@@ -22,13 +22,15 @@ from workpaper_engine.production.standards import (
 
 
 def _embedded_font_pdf(path: Path, *, transparent: bool = False) -> Path:
+    import reportlab
     candidates = [
         Path(__file__).resolve().parents[2] / "app" / "src" / "renderer" / "public" / "pdfjs" / "standard_fonts" / "LiberationSans-Regular.ttf",
         Path(__file__).resolve().parents[2] / "app" / "node_modules" / "pdfjs-dist" / "standard_fonts" / "LiberationSans-Regular.ttf",
+        Path(reportlab.__file__).parent / "fonts" / "Vera.ttf",
     ]
     fp = next((p for p in candidates if p.is_file()), None)
     if fp is None:
-        pytest.skip("LiberationSans-Regular.ttf not present")
+        pytest.skip("No embedded TTF test font present")
     if "ProdLibSans" not in pdfmetrics.getRegisteredFontNames():
         pdfmetrics.registerFont(TTFont("ProdLibSans", str(fp)))
     c = canvas.Canvas(str(path), pagesize=letter, invariant=1, initialFontName="ProdLibSans")
@@ -67,6 +69,9 @@ def test_pdfa_1b_2b_3b_conversion_and_honest_validation(tmp_path: Path):
 
 def test_pdfa1b_refuses_transparency_and_js_refused(tmp_path: Path):
     src_t = _embedded_font_pdf(tmp_path / "transp.pdf", transparent=True)
+    assert inspect_standards(src_t)["transparencyDetected"] is True
+    pf_t = run_preflight_profile(src_t, custom_rules={"forbidTransparency": True})
+    assert pf_t["passedStructuralRules"] is False
     with pytest.raises(ProductionRefusal) as exc_p1:
         run_preflight_profile(src_t, profile="pdfa-1b")
     assert exc_p1.value.code == "UNSUPPORTED_PDFA_PROFILE"

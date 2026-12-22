@@ -822,7 +822,7 @@ def apply_bates_batch(
                 "collisionCount": res["collisionCount"],
             })
             cursor = int(res["batesNextStart"])
-    except Exception:
+    except BaseException:
         for wp in written_paths:
             wp.unlink(missing_ok=True)
         raise

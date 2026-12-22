@@ -67,7 +67,19 @@ import {
 
 export interface ProductionMainDependencies {
   assertTrusted: (event: IpcMainInvokeEvent) => void
-  runEngine: (command: unknown, opts?: { signal?: AbortSignal }) => Promise<{ ok: boolean; code?: string; error?: string; result?: unknown }>
+  runEngine: (
+    command: unknown,
+    opts?: { signal?: AbortSignal; checkpointPath?: string; outputPaths?: string[] }
+  ) => Promise<{
+    ok: boolean
+    code?: string
+    error?: string
+    result?: unknown
+    alreadyFinished?: boolean
+    forcedStop?: boolean
+    leftoverFiles?: string[]
+    warning?: string
+  }>
   dialog: Pick<Dialog, 'showOpenDialog' | 'showSaveDialog'>
   readApprovedRoots?: () => Promise<string[]>
   defaultDir?: () => Promise<string | undefined>
@@ -98,6 +110,7 @@ interface HeldPreview {
   outputRoots: string[]
   resumeEnabled: boolean
   startOverEnabled: boolean
+  checkpointPath?: string
 }
 
 interface ShownHandoffSnapshot {
@@ -115,6 +128,7 @@ interface ShownHandoffSnapshot {
   operation: ProductionWriteOp
   resumeEnabled: boolean
   startOverEnabled: boolean
+  checkpointPath?: string
 }
 
 export function productionPrefsFilePath(): string {
@@ -173,7 +187,8 @@ export function registerProductionIpc({
   const heldPreviews = new Map<string, HeldPreview>()
   const shownHandoffs = new Map<string, ShownHandoffSnapshot>()
   const cancelFlags = new Map<string, string>()
-  const activeTasks = new Map<string, { controller: AbortController; flagFile?: string; done: Promise<void> }>()
+  const cancelledTasks = new Set<string>()
+  const activeTasks = new Map<string, { controller: AbortController; flagFile?: string; done: Promise<void>; outcome?: { alreadyFinished?: boolean; forcedStop?: boolean; leftoverFiles?: string[]; error?: string } }>()
 
   function getGrants(sender: WebContents): WindowGrants {
     let g = grantsByWindow.get(sender)
@@ -379,12 +394,23 @@ export function registerProductionIpc({
     }
   })
 
-  ipcMain.handle('production:preview', async (event, operation: string, args: Record<string, unknown> = {}): Promise<ProductionResult<ProductionPreviewToken>> => {
+  ipcMain.handle('production:preview', async (event, operation: string, args: Record<string, unknown> = {}, taskId?: string): Promise<ProductionResult<ProductionPreviewToken>> => {
     assertTrusted(event)
     if (!(PRODUCTION_WRITE_OPS as readonly string[]).includes(operation)) {
       return { ok: false, code: 'UNKNOWN_OPERATION', error: `Unsupported write operation: ${operation}` }
     }
+    if (taskId && cancelledTasks.has(taskId)) {
+      cancelledTasks.delete(taskId)
+      return { ok: false, code: 'CANCELLED', error: 'Operation cancelled by user.' }
+    }
     const op = operation as ProductionWriteOp
+    let taskController: AbortController | undefined
+    let resolveTaskDone: (() => void) | undefined
+    if (taskId) {
+      taskController = new AbortController()
+      const done = new Promise<void>((res) => { resolveTaskDone = res })
+      activeTasks.set(taskId, { controller: taskController, done })
+    }
     try {
       const resumeEnabled = op === 'production_workflow_run' && args.resume === true
       const startOverEnabled = op === 'production_workflow_run' && args.start_over === true
@@ -399,13 +425,19 @@ export function registerProductionIpc({
         }
       )
       const outputRoots = allowedOutputRootsForWindow(event.sender)
-      const enginePrev = await runEngine({
-        ...canonicalArgs,
-        cmd: 'production_preview',
-        operation: op,
-        authorized_inputs: inputHashes,
-        approved_output_roots: outputRoots
-      })
+      const enginePrev = await runEngine(
+        {
+          ...canonicalArgs,
+          cmd: 'production_preview',
+          operation: op,
+          authorized_inputs: inputHashes,
+          approved_output_roots: outputRoots
+        },
+        taskController ? { signal: taskController.signal } : undefined
+      )
+      if (taskId && (cancelledTasks.has(taskId) || taskController?.signal.aborted)) {
+        return { ok: false, code: 'CANCELLED', error: 'Operation cancelled by user.' }
+      }
       if (!enginePrev.ok || !enginePrev.result) {
         return { ok: false, code: enginePrev.code, error: safeProductionError(enginePrev.error) }
       }
@@ -459,6 +491,11 @@ export function registerProductionIpc({
       return { ok: true, result: token }
     } catch (err) {
       return { ok: false, error: safeProductionError(err) }
+    } finally {
+      if (taskId) {
+        activeTasks.delete(taskId)
+        resolveTaskDone?.()
+      }
     }
   })
 
@@ -466,6 +503,10 @@ export function registerProductionIpc({
     assertTrusted(event)
     if (!(PRODUCTION_WRITE_OPS as readonly string[]).includes(operation)) {
       return { ok: false, code: 'UNKNOWN_OPERATION', error: `Unsupported operation: ${operation}` }
+    }
+    if (taskId && cancelledTasks.has(taskId)) {
+      cancelledTasks.delete(taskId)
+      return { ok: false, code: 'CANCELLED', error: 'Operation cancelled by user.' }
     }
     const op = operation as ProductionWriteOp
     try {
@@ -542,6 +583,7 @@ export function registerProductionIpc({
       }
       let taskController: AbortController | undefined
       let resolveTaskDone: (() => void) | undefined
+      let taskEntry: { controller: AbortController; flagFile?: string; done: Promise<void>; outcome?: { alreadyFinished?: boolean; forcedStop?: boolean; leftoverFiles?: string[]; error?: string } } | undefined
       if (taskId) {
         const flagFile = path.join(app.getPath('temp'), `ledgerpdf-cancel-${taskId.replace(/[^a-zA-Z0-9_-]/g, '')}.flag`)
         cancelFlags.set(taskId, flagFile)
@@ -549,15 +591,41 @@ export function registerProductionIpc({
         // W6: Track EVERY production operation with an AbortController so Cancel stops all ops cleanly!
         taskController = new AbortController()
         const done = new Promise<void>((res) => { resolveTaskDone = res })
-        activeTasks.set(taskId, { controller: taskController, flagFile, done })
+        taskEntry = { controller: taskController, flagFile, done }
+        activeTasks.set(taskId, taskEntry)
       }
       try {
-        const res = await runEngine(cmd, taskController ? { signal: taskController.signal } : undefined)
-        if (!res.ok) return { ok: false, code: res.code, error: safeProductionError(res.error) }
-        return { ok: true, result: res.result as Record<string, unknown> }
+        const outPaths = held.token.outputPath ? [held.token.outputPath] : []
+        const res = await runEngine(cmd, {
+          ...(taskController ? { signal: taskController.signal } : {}),
+          ...(held.token.checkpointPath ? { checkpointPath: held.token.checkpointPath } : {}),
+          ...(outPaths.length ? { outputPaths: outPaths } : {})
+        })
+        if (taskEntry) {
+          taskEntry.outcome = {
+            alreadyFinished: res.alreadyFinished,
+            forcedStop: res.forcedStop,
+            leftoverFiles: res.leftoverFiles,
+            error: res.ok ? undefined : res.error
+          }
+        }
+        if (!res.ok) {
+          return {
+            ok: false,
+            code: res.code,
+            error: safeProductionError(res.error),
+            ...(res.forcedStop ? { forcedStop: true, leftoverFiles: res.leftoverFiles ?? [] } : {})
+          }
+        }
+        return {
+          ok: true,
+          result: res.result as Record<string, unknown>,
+          ...(res.alreadyFinished ? { alreadyFinished: true, warning: res.warning } : {})
+        }
       } finally {
         if (taskId) {
           cancelFlags.delete(taskId)
+          cancelledTasks.delete(taskId)
           activeTasks.delete(taskId)
           resolveTaskDone?.()
         }
@@ -569,6 +637,7 @@ export function registerProductionIpc({
 
   ipcMain.handle('production:cancel', async (event, taskId: string) => {
     assertTrusted(event)
+    if (taskId) cancelledTasks.add(taskId)
     const entry = activeTasks.get(taskId)
     const flag = entry?.flagFile ?? cancelFlags.get(taskId)
     if (flag) {
@@ -580,6 +649,13 @@ export function registerProductionIpc({
         entry.done,
         new Promise<void>((res) => setTimeout(res, 4000))
       ])
+      const oc = entry.outcome
+      if (oc?.alreadyFinished) {
+        return { ok: true, cancelled: false, alreadyFinished: true, stopped: true, message: 'Operation finished before cancel took effect.' }
+      }
+      if (oc?.forcedStop) {
+        return { ok: true, cancelled: true, forcedStop: true, leftoverFiles: oc.leftoverFiles ?? [], stopped: !activeTasks.has(taskId), message: oc.error || 'Operation was forced to stop.' }
+      }
       return { ok: true, cancelled: true, stopped: !activeTasks.has(taskId) }
     }
     if (flag) return { ok: true, cancelled: true, stopped: true }
@@ -726,7 +802,8 @@ export function registerProductionIpc({
           reason: item.reason,
           operation: item.operation,
           resumeEnabled,
-          startOverEnabled
+          startOverEnabled,
+          ...(pData.checkpointPath ? { checkpointPath: pData.checkpointPath } : {})
         })
         views.push({
           ...item,
@@ -768,7 +845,7 @@ export function registerProductionIpc({
       // R5: Allow dismissing an interrupted proposal; NEVER rerun it!
       if (decision === 'dismiss') {
         return mutateProductionHandoffs<{ ok: boolean; error?: string; item?: ProductionHandoffItem }>((items) => {
-          const target = items.find((i) => i.id === id)
+          const target = items.find((i) => i && typeof i === 'object' && i.id === id)
           if (!target) return { items, result: { ok: false, error: 'Handoff proposal not found.' }, persist: false }
           if (target.status !== 'interrupted') {
             return { items, result: { ok: false, error: `Only interrupted proposals can be dismissed (status: '${target.status}').` }, persist: false }
@@ -783,7 +860,7 @@ export function registerProductionIpc({
 
       if (decision === 'rejected') {
         return mutateProductionHandoffs<{ ok: boolean; error?: string; item?: ProductionHandoffItem }>((items) => {
-          const target = items.find((i) => i.id === id)
+          const target = items.find((i) => i && typeof i === 'object' && i.id === id)
           if (!target) return { items, result: { ok: false, error: 'Handoff proposal not found.' }, persist: false }
           if (target.status !== 'pending') {
             return { items, result: { ok: false, error: 'Proposal has already been resolved or claimed.' }, persist: false }
@@ -818,14 +895,14 @@ export function registerProductionIpc({
       // R4: Hash all input files BEFORE acquiring the queue lock so I/O never holds the lock!
       const preStrict = readProductionHandoffsStrict()
       if (!preStrict.ok) return { ok: false, error: preStrict.error }
-      const preTarget = preStrict.items.find((i) => i.id === id)
+      const preTarget = preStrict.items.find((i) => i && typeof i === 'object' && i.id === id)
       if (!preTarget) return { ok: false, error: 'Handoff proposal not found.' }
       if (preTarget.status !== 'pending') {
         return { ok: false, error: `ALREADY_CLAIMED: Proposal status is '${preTarget.status}'.` }
       }
       if (isHandoffExpired(preTarget)) {
         return mutateProductionHandoffs<{ ok: boolean; error: string; item?: ProductionHandoffItem }>((items) => {
-          const t = items.find((i) => i.id === id)
+          const t = items.find((i) => i && typeof i === 'object' && i.id === id)
           if (t && t.status === 'pending') {
             t.status = 'expired'
             t.resolvedAt = new Date().toISOString()
@@ -879,7 +956,7 @@ export function registerProductionIpc({
         | { ok: true; canonicalArgs: Record<string, unknown>; inputHashes: Record<string, string>; operation: ProductionWriteOp }
         | { ok: false; error: string; item?: ProductionHandoffItem }
       const claimed: ClaimResult = mutateProductionHandoffs<ClaimResult>((items) => {
-        const target = items.find((i) => i.id === id)
+        const target = items.find((i) => i && typeof i === 'object' && i.id === id)
         if (!target) return { items, result: { ok: false as const, error: 'Handoff proposal not found.' }, persist: false }
         if (target.status !== 'pending') {
           return { items, result: { ok: false as const, error: `ALREADY_CLAIMED: Proposal status is '${target.status}'.` }, persist: false }
@@ -928,12 +1005,15 @@ export function registerProductionIpc({
       // Execute OUTSIDE the lock; then lock + reread again to persist final status without losing new proposals!
       let execRes: { ok: boolean; code?: string; error?: string; result?: unknown }
       try {
-        execRes = await runEngine({
-          ...claimed.canonicalArgs,
-          cmd: claimed.operation,
-          authorized_inputs: claimed.inputHashes,
-          approved_output_roots: roots
-        })
+        execRes = await runEngine(
+          {
+            ...claimed.canonicalArgs,
+            cmd: claimed.operation,
+            authorized_inputs: claimed.inputHashes,
+            approved_output_roots: roots
+          },
+          shown.checkpointPath ? { checkpointPath: shown.checkpointPath } : undefined
+        )
       } catch (err) {
         execRes = { ok: false, error: safeProductionError(err) }
       }

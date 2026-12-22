@@ -542,6 +542,10 @@ def _preflight_workflow_refuse_outputs(
                 _check(f"{filename_prefix}assembled_marked{filename_suffix}.pdf")
         return
 
+    # Y2: Under collision_policy='refuse', check bates_manifest.json before writing file 1.
+    if files and any(s.get("type") == "bates" for s in steps):
+        _check(f"{filename_prefix}bates_manifest.json")
+
     report_types = ("space_audit", "classify", "detect_blanks", "inventory", "standards_report", "qc_report", "preflight", "a11y_review_queue", "split_blank_packets")
     pdf_types = ("optimize", "normalize", "marks", "bates", "pdfa", "cleanup", "cleanup_ocr", "deskew", "accessibility_repair")
     for f in files:
@@ -724,7 +728,7 @@ def run_workflow(
     cancelled = False
     checkpoint_saved = False
     bates_cursor = int(saved_ckpt_meta.get("batesCursor", 1)) if resume and isinstance(saved_ckpt_meta, dict) else 1
-    bates_manifest_docs: list[dict[str, Any]] = []
+    bates_manifest_docs: list[dict[str, Any]] = list(saved_ckpt_meta.get("batesManifestDocs") or []) if resume and isinstance(saved_ckpt_meta, dict) else []
     bates_manifest_path: str | None = None
     has_bates_step = any(s.get("type") == "bates" for s in steps)
 
@@ -892,6 +896,13 @@ def run_workflow(
                             f"Middle step '{stype}' skipped due to existing output; refusing to produce a partial chain.",
                         )
                     return dest_opt
+                def _skip_or_fail_required(dest_opt: Path | None) -> Path | None:
+                    if dest_opt is None and collision_policy == "skip":
+                        raise ProductionRefusal(
+                            "STEP_SKIPPED_COLLISION",
+                            f"Step '{stype}' skipped due to existing output under collision_policy='skip'; refusing to report done.",
+                        )
+                    return dest_opt
                 if stype == "optimize":
                     dest = _skip_or_fail_middle(_resolve_dest(out_dir, f"{filename_prefix}{f.stem}{filename_suffix}_s{si}.pdf", collision_policy))
                     if dest is None:
@@ -947,14 +958,14 @@ def run_workflow(
                     if not pf_res.get("passedStructuralRules", False):
                         raise ProductionRefusal("PREFLIGHT_FAILED", f"Preflight profile '{pf_profile}' failed with {pf_res.get('errorCount', 0)} error(s).")
                 elif stype == "pdfa":
-                    dest = _resolve_dest(out_dir, f"{filename_prefix}{f.stem}{filename_suffix}_s{si}.pdf", collision_policy)
+                    dest = _skip_or_fail_required(_resolve_dest(out_dir, f"{filename_prefix}{f.stem}{filename_suffix}_s{si}.pdf", collision_policy))
                     if dest is None:
                         continue
                     r = convert_pdfa(cur_file, dest, profile=str(step.get("profile", "pdfa-2b")), expected_sha256=cur_sha)
                     _record_pdf_step(dest, stype, si, r.get("outputSha256"))
                     step_results.append({"step": stype, "structuralChecksPassed": r["structuralChecksPassed"], "validator": r["independentValidator"]["status"]})
                 elif stype == "cleanup":
-                    dest = _resolve_dest(out_dir, f"{filename_prefix}{f.stem}{filename_suffix}_s{si}.pdf", collision_policy)
+                    dest = _skip_or_fail_required(_resolve_dest(out_dir, f"{filename_prefix}{f.stem}{filename_suffix}_s{si}.pdf", collision_policy))
                     if dest is None:
                         continue
                     r = apply_scan_cleanup(cur_file, dest, options=step.get("options"), confirm_destructive=bool(step.get("confirmDestructive", False)), expected_sha256=cur_sha)
@@ -964,7 +975,7 @@ def run_workflow(
                     cls_chk = classify_pages_native_vs_scanned(cur_file)
                     has_scan_only = any(p["classification"] == "scanned_image" and int(p.get("nativeTextChars", 0) or 0) == 0 for p in cls_chk["pages"])
                     if has_scan_only:
-                        dest = _resolve_dest(out_dir, f"{filename_prefix}{f.stem}{filename_suffix}_s{si}.pdf", collision_policy)
+                        dest = _skip_or_fail_required(_resolve_dest(out_dir, f"{filename_prefix}{f.stem}{filename_suffix}_s{si}.pdf", collision_policy))
                         if dest is None:
                             continue
                         r = cleanup_and_ocr_with_provenance(
@@ -981,7 +992,7 @@ def run_workflow(
                     else:
                         step_results.append({"step": stype, "ocrApplied": False, "skipped": "no_image_only_pages"})
                 elif stype == "accessibility_repair":
-                    dest = _resolve_dest(out_dir, f"{filename_prefix}{f.stem}{filename_suffix}_s{si}.pdf", collision_policy)
+                    dest = _skip_or_fail_required(_resolve_dest(out_dir, f"{filename_prefix}{f.stem}{filename_suffix}_s{si}.pdf", collision_policy))
                     if dest is None:
                         continue
                     r = repair_accessibility(cur_file, dest, expected_sha256=cur_sha)
@@ -1116,14 +1127,15 @@ def run_workflow(
                 "workflowOptions": workflow_options,
                 "inputFingerprints": input_fingerprints,
                 "batesCursor": bates_cursor,
+                "batesManifestDocs": bates_manifest_docs,
                 "completed": completed_shas,
             },
             expected_stat_key=ckpt_stat_key,
         )
         checkpoint_saved = len(completed_shas) > 0
 
-    # W4: Write Bates range manifest when running a Bates production workflow with produced outputs!
-    if has_bates_step and bates_manifest_docs:
+    # W4/Y2: Write ONE Bates range manifest when the Bates production workflow completes (not on pause/cancel).
+    if has_bates_step and bates_manifest_docs and not paused and not cancelled:
         bm_dest = _resolve_dest(out_dir, f"{filename_prefix}bates_manifest.json", collision_policy)
         if bm_dest is not None:
             bm_payload = {"workflow": workflow_key, "nextStart": bates_cursor, "documents": bates_manifest_docs}

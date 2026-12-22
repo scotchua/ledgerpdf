@@ -51,7 +51,11 @@ export function isPidAlive(pid: number | undefined): boolean {
 export function getPidStartTime(pid: number | undefined): string | undefined {
   if (!pid || !Number.isInteger(pid) || pid <= 0 || process.platform === 'win32') return undefined
   try {
-    const res = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf-8', timeout: 2000 })
+    const res = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
+      encoding: 'utf-8',
+      timeout: 2000,
+      env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' }
+    })
     if (res.status === 0 && typeof res.stdout === 'string') {
       const val = res.stdout.trim()
       return val || undefined

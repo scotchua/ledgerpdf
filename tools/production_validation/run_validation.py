@@ -46,6 +46,7 @@ def verify_output_not_blank_and_matches(
     expect_text: bool = True,
     expect_same_page_count: bool = True,
     expect_annotations_preserved: bool = True,
+    max_page_mad: float | None = 0.08,
     label: str = "",
 ) -> tuple[bool, str]:
     """C12/W5: Verify output opens, matches page count, preserves EVERY page's ink & annotations, and keeps text."""
@@ -80,6 +81,15 @@ def verify_output_not_blank_and_matches(
         out_ink = float(np.mean(out_arr < 235))
         if src_ink > 0.001 and out_ink <= 0.0002:
             return False, f"blank_output_detected ({label} p.{pg_i + 1}): src_ink={src_ink:.5f} out_ink={out_ink:.5f}"
+        # Y6: Catch large visual alterations (e.g., covering 55% of a page) on EVERY page!
+        if max_page_mad is not None and expect_same_page_count:
+            if out_arr.shape != src_arr.shape:
+                out_cmp = np.asarray(Image.fromarray(out_arr).resize((src_arr.shape[1], src_arr.shape[0])), dtype=np.float32)
+            else:
+                out_cmp = out_arr.astype(np.float32)
+            mad = float(np.mean(np.abs(src_arr.astype(np.float32) - out_cmp))) / 255.0
+            if mad > max_page_mad:
+                return False, f"page_content_changed ({label} p.{pg_i + 1}): mad={mad:.4f} > {max_page_mad:.4f}"
 
     if expect_text:
         src_txt = "".join("".join(t.split()) for t in extract_all_text(src_bytes))
@@ -161,9 +171,12 @@ def _run_accounting_binder_suite(samples_dir: Path) -> dict[str, Any]:
         )
         rm_out = tdir / "acct_marks_removed.pdf"
         rm_res = remove_production_marks(mk_out, rm_out, mark_id="qc_bates")
+        rm_txt = "\n".join(extract_all_text(rm_out.read_bytes()))
+        marks_removed_ok = ("ACCT-" not in rm_txt) and ("QC DRAFT" not in rm_txt)
         checks["workflows"]["marks_and_remove"] = {
             "batesStart": mk_res["batesStart"],
             "removedCount": rm_res["removedCount"],
+            "marksRemovedOk": marks_removed_ok,
             "sessionPreserved": rm_res["sessionPreserved"],
             "amounts": _has_core_amounts(rm_out),
         }
@@ -207,6 +220,96 @@ def _run_accounting_binder_suite(samples_dir: Path) -> dict[str, Any]:
         checks["originalUnchanged"] = (sha256(binder_path.read_bytes()).hexdigest() == src_sha)
         checks["pixelSimilarityAfterOptimize"] = _pixel_similarity(binder_path, opt_out, page_index=0)
         return checks
+
+
+def _run_feature_samples_suite() -> dict[str, Any]:
+    """Y6: Exercise sample PDFs with comments, filled forms, radio groups and hidden layers."""
+    import pikepdf
+    from pikepdf import Array, Dictionary, Name
+    from reportlab.lib.pagesizes import letter
+    from reportlab.pdfgen import canvas
+    from workpaper_engine.production.page_production import impose_nup
+
+    out: dict[str, Any] = {}
+    with tempfile.TemporaryDirectory(prefix="feat-suite-") as td:
+        tdir = Path(td)
+
+        # 1. Comment with /AP /N
+        p_cm = tdir / "feat_comment.pdf"
+        c = canvas.Canvas(str(p_cm), pagesize=letter, invariant=1)
+        c.drawString(54, 720, "Comment sample $8,175.00")
+        c.showPage()
+        c.save()
+        with pikepdf.open(p_cm, allow_overwriting_input=True) as pdf:
+            ap = pdf.make_stream(b"q 1 0.9 0 rg 0 0 24 24 re f Q")
+            ap[Name("/Type")] = Name("/XObject")
+            ap[Name("/Subtype")] = Name("/Form")
+            ap[Name("/BBox")] = Array([0, 0, 24, 24])
+            annot = pdf.make_indirect(Dictionary(
+                Type=Name("/Annot"), Subtype=Name("/Stamp"), Name=Name("/Approved"),
+                Rect=Array([200, 620, 224, 644]), Contents=pikepdf.String("Sample comment"),
+                P=pdf.pages[0].obj, F=4, AP=Dictionary(N=ap),
+            ))
+            pdf.pages[0].obj[Name("/Annots")] = Array([annot])
+            pdf.save(p_cm)
+        p_cm_opt = tdir / "feat_comment_opt.pdf"
+        optimize_pdf(p_cm, p_cm_opt, profile="office")
+        ok_cm, why_cm = verify_output_not_blank_and_matches(p_cm.read_bytes(), p_cm_opt.read_bytes(), label="feat_comment")
+        out["comments"] = {"passed": ok_cm, "detail": why_cm}
+
+        # 2. Filled ReportLab form
+        p_fm = tdir / "feat_form.pdf"
+        c = canvas.Canvas(str(p_fm), pagesize=letter, invariant=1)
+        c.drawString(54, 720, "Filled form sample")
+        c.acroForm.textfield(name="Total", x=54, y=660, width=160, height=24, value="$1,234.56")
+        c.showPage()
+        c.save()
+        p_fm_norm = tdir / "feat_form_norm.pdf"
+        normalize_page_sizes(p_fm, p_fm_norm, target_size="a4")
+        with pikepdf.open(p_fm_norm) as pdf:
+            ok_fm = "/AcroForm" in pdf.Root and str(pdf.Root["/AcroForm"]["/Fields"][0].get("/V")) == "$1,234.56"
+        out["filledForm"] = {"passed": ok_fm}
+
+        # 3. Radio group
+        p_rd = tdir / "feat_radio.pdf"
+        c = canvas.Canvas(str(p_rd), pagesize=letter, invariant=1)
+        c.drawString(54, 720, "Radio group sample")
+        c.showPage()
+        c.save()
+        with pikepdf.open(p_rd, allow_overwriting_input=True) as pdf:
+            parent = pdf.make_indirect(Dictionary(FT=Name("/Btn"), Ff=49152, T=pikepdf.String("Opt"), V=Name("/A")))
+            ka = pdf.make_indirect(Dictionary(Type=Name("/Annot"), Subtype=Name("/Widget"), Rect=Array([54, 660, 74, 680]), Parent=parent, P=pdf.pages[0].obj, AS=Name("/A")))
+            parent[Name("/Kids")] = Array([ka])
+            pdf.pages[0].obj[Name("/Annots")] = Array([ka])
+            pdf.Root[Name("/AcroForm")] = Dictionary(Fields=Array([parent]))
+            pdf.save(p_rd)
+        p_rd_norm = tdir / "feat_radio_norm.pdf"
+        normalize_page_sizes(p_rd, p_rd_norm, target_size="a4")
+        with pikepdf.open(p_rd_norm) as pdf:
+            ok_rd = "/AcroForm" in pdf.Root and int(pdf.Root["/AcroForm"]["/Fields"][0].get("/Ff", 0)) == 49152
+        out["radioGroup"] = {"passed": ok_rd}
+
+        # 4. Hidden layer (must survive normalize, refuse impose_nup)
+        p_hl = tdir / "feat_hidden_layer.pdf"
+        c = canvas.Canvas(str(p_hl), pagesize=letter, invariant=1)
+        c.drawString(54, 720, "Hidden layer sample")
+        c.showPage()
+        c.save()
+        with pikepdf.open(p_hl, allow_overwriting_input=True) as pdf:
+            ocg = pdf.make_indirect(Dictionary(Type=Name("/OCG"), Name=pikepdf.String("DraftLayer")))
+            pdf.Root[Name("/OCProperties")] = Dictionary(OCGs=Array([ocg]), D=Dictionary(OFF=Array([ocg]), ON=Array([])))
+            pdf.save(p_hl)
+        p_hl_norm = tdir / "feat_hl_norm.pdf"
+        normalize_page_sizes(p_hl, p_hl_norm, target_size="a4")
+        with pikepdf.open(p_hl_norm) as pdf:
+            hl_kept = "/OCProperties" in pdf.Root
+        hl_refused = False
+        try:
+            impose_nup(p_hl, tdir / "feat_hl_nup.pdf", cols=2, rows=1)
+        except ProductionRefusal as exc:
+            hl_refused = exc.code == "HIDDEN_LAYERS_UNSUPPORTED"
+        out["hiddenLayer"] = {"passed": hl_kept and hl_refused, "keptInNormalize": hl_kept, "refusedInImpose": hl_refused}
+    return out
 
 
 def _run_failure_injection() -> dict[str, Any]:
@@ -403,6 +506,7 @@ def main() -> int:
                 failures.append({"id": e["id"], "family": fam, "error": f"{type(exc).__name__}: {exc}"})
 
     acct_results = _run_accounting_binder_suite(samples_dir)
+    feat_results = _run_feature_samples_suite()
     fail_inj = _run_failure_injection()
 
     total_attempted = sum(v["attempted"] for v in family_stats.values())
@@ -427,6 +531,7 @@ def main() -> int:
         "familyStats": family_stats,
         "failuresSample": failures[:20],
         "accountingRegressionBinder": acct_results,
+        "featureSamples": feat_results,
         "failureInjection": fail_inj,
     }
     (reports_dir / "validation-results.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
@@ -478,6 +583,11 @@ def main() -> int:
         if isinstance(wf_data, dict) and "amounts" in wf_data:
             if not wf_data["amounts"].get("passed"):
                 suite_failures.append(f"accounting_{wf_name}_amounts_failed")
+        if wf_name == "marks_and_remove" and not wf_data.get("marksRemovedOk", False):
+            suite_failures.append("accounting_marks_not_removed")
+    for fs_name, fs_data in (feat_results or {}).items():
+        if isinstance(fs_data, dict) and fs_data.get("passed") is False:
+            suite_failures.append(f"feature_sample_{fs_name}_failed")
     for fi_name, fi_data in (fail_inj or {}).items():
         if isinstance(fi_data, dict) and fi_data.get("passed") is False:
             suite_failures.append(f"failure_injection_{fi_name}_failed")

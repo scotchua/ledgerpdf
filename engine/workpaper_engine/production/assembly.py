@@ -837,10 +837,18 @@ def extract_attachments(
             seen_names.add(fold)
             planned_writes.append((raw_name, target))
 
-        for raw_name, target in planned_writes:
-            fbytes = pdf.attachments[raw_name].get_file().read_bytes()
-            published = publish_new_bytes(target, fbytes)
-            extracted.append({"name": Path(published).name, "path": published, "bytes": len(fbytes), "sha256": sha256(fbytes).hexdigest()})
+        written_paths: list[Path] = []
+        try:
+            for raw_name, target in planned_writes:
+                fbytes = pdf.attachments[raw_name].get_file().read_bytes()
+                published = publish_new_bytes(target, fbytes)
+                written_paths.append(Path(published))
+                extracted.append({"name": Path(published).name, "path": published, "bytes": len(fbytes), "sha256": sha256(fbytes).hexdigest()})
+        except BaseException:
+            # Y5: Roll back extracted files on any exit including SystemExit(143).
+            for wp in written_paths:
+                wp.unlink(missing_ok=True)
+            raise
     return {"sourceSha256": digest, "extractedCount": len(extracted), "files": extracted}
 
 
