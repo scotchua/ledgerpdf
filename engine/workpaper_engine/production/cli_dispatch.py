@@ -263,7 +263,8 @@ def _dispatch(cmd: str, c: dict[str, Any]) -> Any:
     if cmd == "production_impose_nup":
         from .page_production import impose_nup
         per = int(c.get("per_sheet", 2))
-        default_cols, default_rows = (2, 2) if per == 4 else (2, 1)
+        nup_map = {2: (2, 1), 4: (2, 2), 6: (3, 2), 8: (4, 2), 9: (3, 3), 12: (4, 3), 16: (4, 4)}
+        default_cols, default_rows = nup_map.get(per, (2, 1))
         return impose_nup(
             c["path"],
             c["output"],

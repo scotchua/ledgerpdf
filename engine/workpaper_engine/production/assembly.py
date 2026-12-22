@@ -84,20 +84,16 @@ def _make_toc_pages(entries: list[dict[str, Any]], *, heading: str = "Table of C
 
 
 def _collect_source_bookmarks(src_pdf: pikepdf.Pdf, src_idx_map: dict[int, int]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Extract nested bookmarks remapped to assembled 0-based page indices + broken-destination report."""
+    """Extract nested bookmarks (including named dests and /A /GoTo actions — A8) remapped to assembled indices."""
+    from .page_production import resolve_outline_target_page
+
     src_pages = {p.obj.objgen: i for i, p in enumerate(src_pdf.pages)}
     broken: list[dict[str, Any]] = []
 
     def _walk(items: list[Any], depth: int) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for it in items:
-            dest = it.destination
-            local_idx = None
-            if isinstance(dest, Array) and len(dest) > 0:
-                try:
-                    local_idx = src_pages.get(dest[0].objgen)
-                except Exception:
-                    local_idx = None
+            local_idx = resolve_outline_target_page(src_pdf, it, src_pages)
             if local_idx is None or local_idx not in src_idx_map:
                 broken.append({"title": str(it.title), "reason": "destination_missing_or_excluded"})
                 children = _walk(list(it.children), depth + 1) if it.children else []

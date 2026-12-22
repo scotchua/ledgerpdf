@@ -54,12 +54,17 @@ function runPy(code, args) {
 
 function makePdf(target, label) {
   runPy(`
+from pathlib import Path
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen.canvas import Canvas
 import sys
-c = Canvas(sys.argv[1], invariant=1)
+ttf = Path("../app/src/renderer/public/pdfjs/standard_fonts/LiberationSans-Regular.ttf").resolve()
+pdfmetrics.registerFont(TTFont("LPLibSans", str(ttf)))
+c = Canvas(sys.argv[1], invariant=1, initialFontName="LPLibSans")
 c.setTitle("Test Doc")
 c.setAuthor("Synthetic Author")
-c.setFont("Helvetica", 11)
+c.setFont("LPLibSans", 11)
 c.drawString(54, 720, sys.argv[2])
 c.showPage()
 c.save()

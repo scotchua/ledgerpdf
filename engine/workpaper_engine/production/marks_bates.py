@@ -14,11 +14,14 @@ import re
 from typing import Any
 from uuid import uuid4
 
+import numpy as np
 import pikepdf
 from pikepdf import Array, Dictionary, Name, Operator, Stream
 from PIL import Image
 import pypdfium2 as pdfium
 from reportlab.lib.utils import ImageReader
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import canvas
 
 from .common import (
@@ -43,6 +46,48 @@ from .common import (
 _MARK_TAG = Name("/Artifact")
 _MARK_PROP_KEY = "LedgerPDFProductionMark"
 _PLACEHOLDER_RE = re.compile(r"\{(page|total|filename|date|section|bates)\}")
+_UNICODE_FONT_REGISTERED: dict[str, bool] = {}
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+_UNICODE_FONT_CANDIDATES = (
+    _REPO_ROOT / "app" / "src" / "renderer" / "public" / "pdfjs" / "standard_fonts" / "LiberationSans-Regular.ttf",
+    Path("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"),
+    Path("/System/Library/Fonts/Supplemental/Arial.ttf"),
+    Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+    Path("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
+)
+
+
+def _needs_unicode_font(text: str) -> bool:
+    """B18: Return True if text contains characters outside WinAnsi / basic Latin-1 printable range."""
+    for ch in text:
+        code = ord(ch)
+        if code > 255 and ch not in ("\u2013", "\u2014", "\u2018", "\u2019", "\u201c", "\u201d", "\u20ac", "\u2022", "\u2026"):
+            return True
+        if ch == "\u20ac":  # Euro sign renders reliably in embedded TTF too
+            return True
+    return False
+
+
+def _pick_font_for_text(text: str, preferred_font: str) -> str:
+    """B18: Choose an embedded Unicode TTF font when text contains non-WinAnsi characters."""
+    if not _needs_unicode_font(text):
+        return preferred_font
+    for idx, cand in enumerate(_UNICODE_FONT_CANDIDATES):
+        if not cand.is_file():
+            continue
+        reg_name = f"LPUnicode_{idx}"
+        if not _UNICODE_FONT_REGISTERED.get(reg_name):
+            try:
+                pdfmetrics.registerFont(TTFont(reg_name, str(cand)))
+                _UNICODE_FONT_REGISTERED[reg_name] = True
+            except Exception:
+                continue
+        # Verify font covers non-ASCII characters present in text
+        font_obj = pdfmetrics.getFont(reg_name)
+        cmap = getattr(getattr(font_obj, "face", None), "charToGlyph", None) or {}
+        if all(ord(ch) < 128 or ord(ch) in cmap for ch in text):
+            return reg_name
+    return preferred_font
 
 
 def _hex_to_rgb(color: str) -> tuple[float, float, float]:
@@ -116,7 +161,9 @@ def _build_overlay_pdf_bytes(
                 for li, line_text in enumerate(lines):
                     if not line_text:
                         continue
-                    tw = c.stringWidth(line_text, font_name, font_size)
+                    eff_font = _pick_font_for_text(line_text, font_name)
+                    c.setFont(eff_font, font_size)
+                    tw = c.stringWidth(line_text, eff_font, font_size)
                     if slot == "left":
                         x = margin_x
                     elif slot == "right":
@@ -138,7 +185,7 @@ def _build_overlay_pdf_bytes(
         wm_kind = str(watermark.get("kind", "text"))
         opacity = max(0.03, min(1.0, float(watermark.get("opacity", 0.22))))
         scale = max(0.1, min(5.0, float(watermark.get("scale", 1.0))))
-        angle = float(watermark.get("rotationDeg", 45.0))
+        angle = float(watermark.get("rotationDeg", watermark.get("rotation", 45.0)))
         pos = str(watermark.get("position", "center"))
         cx, cy = width_pt / 2.0, height_pt / 2.0
         if pos == "top":
@@ -170,6 +217,7 @@ def _build_overlay_pdf_bytes(
             fname = str(watermark.get("fontName", "Helvetica-Bold"))
             if fname not in ("Helvetica", "Helvetica-Bold", "Times-Roman", "Times-Bold", "Courier", "Courier-Bold"):
                 fname = "Helvetica-Bold"
+            fname = _pick_font_for_text(wm_text, fname)
             c.setFont(fname, fsize)
             c.setFillColorRGB(*_hex_to_rgb(str(watermark.get("color", "#666666"))))
             c.drawCentredString(0, -fsize / 3.0, wm_text)
@@ -197,12 +245,21 @@ def _build_overlay_pdf_bytes(
 
 
 def _detect_collisions(pdf_bytes: bytes, page_index: int, mark_boxes: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Milestone 45 acceptance: Detect header/footer/Bates overlap with native PDF text character boxes."""
+    """Milestone 45 / B5: Detect overlap against BOTH displayed-space text charboxes AND rendered pixel ink."""
+    from .page_production import _transform_pt, _user_to_display_matrix
+
     collisions: list[dict[str, Any]] = []
     if not mark_boxes:
         return collisions
+    with open_pdf_bytes(pdf_bytes) as pk:
+        pg_obj = pk.pages[page_index]
+        cb = effective_box(pg_obj, "/CropBox")
+        rot = effective_rotate(pg_obj)
+    u2d = _user_to_display_matrix(cb, rot)
+
     with pdfium.PdfDocument(pdf_bytes) as doc:
         page = doc[page_index]
+        pw, ph = page.get_size()
         tp = page.get_textpage()
         try:
             n_chars = min(tp.count_chars(), 25_000)
@@ -210,10 +267,19 @@ def _detect_collisions(pdf_bytes: bytes, page_index: int, mark_boxes: list[dict[
             for ci in range(n_chars):
                 box = tp.get_charbox(ci)
                 if box and (box[2] - box[0] > 0.1) and (box[3] - box[1] > 0.1):
-                    char_boxes.append((float(box[0]), float(box[1]), float(box[2]), float(box[3])))
+                    p0 = _transform_pt(u2d, float(box[0]), float(box[1]))
+                    p1 = _transform_pt(u2d, float(box[2]), float(box[3]))
+                    char_boxes.append((min(p0[0], p1[0]), min(p0[1], p1[1]), max(p0[0], p1[0]), max(p0[1], p1[1])))
         finally:
             tp.close()
             page.close()
+
+    # Render page at 72 dpi so mark_boxes (in displayed pts) map 1:1 to image pixels (B5)
+    img_gray = render_page_rgb(pdf_bytes, page_index, dpi=72.0).convert("L")
+    arr = np.asarray(img_gray, dtype=np.uint8)
+    h_px, w_px = arr.shape
+    sx = w_px / max(1.0, float(pw))
+    sy = h_px / max(1.0, float(ph))
 
     for mb in mark_boxes:
         mx0, my0, mx1, my1 = mb["rect"]
@@ -221,12 +287,21 @@ def _detect_collisions(pdf_bytes: bytes, page_index: int, mark_boxes: list[dict[
         for cx0, cy0, cx1, cy1 in char_boxes:
             if cx0 < mx1 and cx1 > mx0 and cy0 < my1 and cy1 > my0:
                 hit_count += 1
-        if hit_count > 0:
+        ink_hits = 0
+        px0 = max(0, min(w_px, int(math.floor(mx0 * sx))))
+        px1 = max(0, min(w_px, int(math.ceil(mx1 * sx))))
+        py0 = max(0, min(h_px, int(math.floor((ph - my1) * sy))))
+        py1 = max(0, min(h_px, int(math.ceil((ph - my0) * sy))))
+        if px1 > px0 and py1 > py0:
+            patch = arr[py0:py1, px0:px1]
+            ink_hits = int(np.sum(patch < 220))
+        if hit_count > 0 or ink_hits > 12:
             collisions.append({
                 "page": page_index + 1,
                 "markKind": mb["kind"],
                 "markText": mb["text"],
                 "overlappingChars": hit_count,
+                "overlappingInkPixels": ink_hits,
                 "rect": mb["rect"],
             })
     return collisions
@@ -241,7 +316,7 @@ def _strip_production_marks_from_pdf(pdf: pikepdf.Pdf, mark_id: str | None = Non
             keep = []
             for s in contents:
                 if isinstance(s, Stream) and f"/{_MARK_PROP_KEY}" in s.stream_dict:
-                    if mark_id is None or str(s.stream_dict.get(f"/{_MARK_PROP_KEY}")) == mark_id:
+                    if mark_id is None or mark_id == "*" or str(s.stream_dict.get(f"/{_MARK_PROP_KEY}")) == mark_id:
                         removed += 1
                         continue
                 keep.append(s)
@@ -254,20 +329,37 @@ def _strip_production_marks_from_pdf(pdf: pikepdf.Pdf, mark_id: str | None = Non
                 for key in list(xo.keys()):
                     ks = str(key)
                     if ks.startswith("/LPProdMark_"):
-                        if mark_id is None or ks == f"/LPProdMark_{mark_id}" or ks.startswith(f"/LPProdMark_{mark_id}_"):
+                        if mark_id is None or mark_id == "*" or ks == f"/LPProdMark_{mark_id}" or ks.startswith(f"/LPProdMark_{mark_id}_"):
                             del xo[key]
                             removed += 1
     return removed
 
 
 def _resolve_layout_for_page(config: dict[str, Any], page_num: int) -> dict[str, Any] | None:
-    """Support first-page-different, odd/even, nested headerFooter, or flat header/footer layouts (Milestones 37-38)."""
+    """B17: Support firstPageDifferent, oddEvenDifferent, firstPage/oddPages/evenPages, and nested/flat headerFooter."""
+    if page_num == 1 and config.get("firstPageDifferent"):
+        if config.get("firstPage"):
+            return config["firstPage"]
+        if config.get("firstPageHeader") or config.get("firstPageFooter"):
+            return {
+                "fontSize": config.get("fontSize", 8.5),
+                "color": config.get("color", "#333333"),
+                "header": config.get("firstPageHeader") or {},
+                "footer": config.get("firstPageFooter") or {},
+            }
+        # Suppress default header/footer on page 1 when firstPageDifferent is enabled with no override
+        return {"fontSize": config.get("fontSize", 8.5), "color": config.get("color", "#333333"), "header": {}, "footer": {}}
     if page_num == 1 and config.get("firstPage"):
         return config["firstPage"]
     if page_num % 2 == 1 and config.get("oddPages"):
         return config["oddPages"]
     if page_num % 2 == 0 and config.get("evenPages"):
         return config["evenPages"]
+    if config.get("oddEvenDifferent"):
+        if page_num % 2 == 1 and (config.get("oddHeader") or config.get("oddFooter")):
+            return {"fontSize": config.get("fontSize", 8.5), "color": config.get("color", "#333333"), "header": config.get("oddHeader") or {}, "footer": config.get("oddFooter") or {}}
+        if page_num % 2 == 0 and (config.get("evenHeader") or config.get("evenFooter")):
+            return {"fontSize": config.get("fontSize", 8.5), "color": config.get("color", "#333333"), "header": config.get("evenHeader") or {}, "footer": config.get("evenFooter") or {}}
     if config.get("headerFooter"):
         return config["headerFooter"]
     if "header" in config or "footer" in config:
@@ -353,8 +445,15 @@ def _apply_marks_to_bytes(
                     band, slot = bates_pos.split("_", 1) if "_" in bates_pos else ("footer", "right")
                     band = "header" if band in ("top", "header") else "footer"
                     slot = slot if slot in ("left", "center", "right") else "right"
-                    existing_txt = hf_layout[band].get(slot, "")
-                    hf_layout[band][slot] = f"{existing_txt}  {bates_str}".strip() if existing_txt else bates_str
+                    existing_txt = str(hf_layout[band].get(slot, "") or "")
+                    # C5: NEVER append Bates a second time if {bates} placeholder is already present anywhere in header/footer!
+                    already_has_bates_placeholder = any(
+                        "{bates}" in str((hf_layout.get(b) or {}).get(s, "") or "")
+                        for b in ("header", "footer")
+                        for s in ("left", "center", "right")
+                    )
+                    if not already_has_bates_placeholder:
+                        hf_layout[band][slot] = f"{existing_txt}  {bates_str}".strip() if existing_txt else bates_str
 
                 overlay_bytes, mark_boxes = _build_overlay_pdf_bytes(
                     width_pt=disp_w,
@@ -386,13 +485,13 @@ def _apply_marks_to_bytes(
                 xo_name_str = f"LPProdMark_{mark_id}_{idx + 1}"
                 xo_dict[Name(f"/{xo_name_str}")] = ov_xo
 
-                # Transform from displayed space back to page user space when rotated
+                # B4: Transform from displayed upright space back to page user space when rotated
                 if rot == 90:
-                    mat = f"0 -1 1 0 {cb[0]:.3f} {cb[3]:.3f}"
+                    mat = f"0 1 -1 0 {cb[2]:.3f} {cb[1]:.3f}"
                 elif rot == 180:
                     mat = f"-1 0 0 -1 {cb[2]:.3f} {cb[3]:.3f}"
                 elif rot == 270:
-                    mat = f"0 1 -1 0 {cb[2]:.3f} {cb[1]:.3f}"
+                    mat = f"0 -1 1 0 {cb[0]:.3f} {cb[3]:.3f}"
                 else:
                     mat = f"1 0 0 1 {cb[0]:.3f} {cb[1]:.3f}"
 

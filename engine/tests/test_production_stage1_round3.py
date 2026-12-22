@@ -504,11 +504,25 @@ def test_e5_e7_detects_alt_text_loss_tag_count_drop_and_changed_properties(tmp_p
         f"Expected changed Author property, got {losses}"
     )
 
-    # Real PDF/A conversion changing Author must be reported!
+    # Real PDF/A conversion explicitly changing Author on an embedded-font PDF must be reported!
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    ttf = Path(__file__).resolve().parents[2] / "app" / "src" / "renderer" / "public" / "pdfjs" / "standard_fonts" / "LiberationSans-Regular.ttf"
+    if "LPLibSansR3" not in pdfmetrics.getRegisteredFontNames():
+        pdfmetrics.registerFont(TTFont("LPLibSansR3", str(ttf)))
+    emb = tmp_path / "emb_author.pdf"
+    ce = canvas.Canvas(str(emb), pagesize=letter, invariant=1, initialFontName="LPLibSansR3")
+    ce.setTitle("Tagged Doc")
+    ce.setAuthor("Tag Author")
+    ce.setFont("LPLibSansR3", 11)
+    ce.drawString(54, 720, "Embedded text $8,175.00")
+    ce.showPage()
+    ce.save()
     prev_pdfa = preview_production_operation("production_pdfa_convert", {
-        "path": str(tagged.resolve()),
+        "path": str(emb.resolve()),
         "output": str((tmp_path / "pdfa.pdf").resolve()),
         "profile": "pdfa-2b",
+        "author": "New Author",
     })
     assert any("document_properties_changed" in l and "Author" in l for l in prev_pdfa["potentialLosses"]), (
         f"PDF/A changing Author must be reported: {prev_pdfa['potentialLosses']}"
@@ -712,7 +726,7 @@ def test_exhaustive_loss_matrix_all_22_ops_and_20_workflows(tmp_path: Path):
             try:
                 prev = preview_production_operation(op_name, {"path": str(src.resolve()), "output": str(out.resolve()), **call_extra})
             except ProductionRefusal as exc:
-                if exc.code == "UNSUPPORTED_PRESERVATION":
+                if exc.code in ("UNSUPPORTED_PRESERVATION", "UNEMBEDDED_FONT", "PDFA_VALIDATION_FAILED"):
                     assert not out.exists()
                     continue
                 raise

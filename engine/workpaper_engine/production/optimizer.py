@@ -377,6 +377,8 @@ def analyze_space_usage(pdf_path: str | Path) -> dict[str, Any]:
                 if og not in reachable:
                     unreachable_count += 1
 
+        from .common import detect_signatures
+        sig_info = detect_signatures(pdf)
         return {
             "sourceSha256": digest,
             "totalBytes": total_bytes,
@@ -384,6 +386,7 @@ def analyze_space_usage(pdf_path: str | Path) -> dict[str, Any]:
             "categories": dict(cat_bytes),
             "pages": page_reports,
             "duplicateImages": dup_images,
+            "duplicateImageGroups": len(dup_images),
             "duplicateImageSavingsBytes": dup_image_savings,
             "duplicateFonts": dup_fonts,
             "duplicateFontSavingsBytes": dup_font_savings,
@@ -391,6 +394,7 @@ def analyze_space_usage(pdf_path: str | Path) -> dict[str, Any]:
             "thumbnailBytes": thumbnail_bytes,
             "totalIndirectObjects": total_indirect,
             "unreachableObjectCount": unreachable_count,
+            "signatures": {"present": bool(sig_info["signed"]), **sig_info},
             "hasEmbeddedSession": has_embedded_session(pdf),
             "pdfVersion": str(pdf.pdf_version),
         }
@@ -520,6 +524,16 @@ def _optimize_images(
             if cs not in (Name("/DeviceRGB"), Name("/DeviceGray")):
                 continue
             bpc = int(obj.get("/BitsPerComponent", 8)) if isinstance(obj.get("/BitsPerComponent", 8), int) else 8
+            # A10: Preserve >8-bit (e.g. 16-bit grayscale) images untouched — never turn them white!
+            if bpc > 8:
+                continue
+            preserved_img_keys = {
+                k: obj.get(k)
+                for k in (Name("/OC"), Name("/Decode"), Name("/Interpolate"), Name("/Intent"))
+                if k in obj
+            }
+            if not (monochrome_mode or (bpc == 1 and cs == Name("/DeviceGray"))) and jpeg_quality is None and not lossless_recompress and color_dpi is None and gray_dpi is None:
+                continue
             try:
                 pil = pikepdf.PdfImage(obj).as_pil_image()
             except Exception:
@@ -556,6 +570,8 @@ def _optimize_images(
                     new_s[Name("/ColorSpace")] = Name("/DeviceGray")
                     new_s[Name("/BitsPerComponent")] = 1
                     new_s[Name("/Filter")] = Name("/FlateDecode")
+                    for pk, pv in preserved_img_keys.items():
+                        new_s[pk] = pv
                     xo[name] = new_s
                     if not changed:
                         stats["losslessRecompressed"] += 1
@@ -584,6 +600,8 @@ def _optimize_images(
                     new_s[Name("/ColorSpace")] = Name("/DeviceGray") if is_gray else Name("/DeviceRGB")
                     new_s[Name("/BitsPerComponent")] = 8
                     new_s[Name("/Filter")] = Name("/DCTDecode")
+                    for pk, pv in preserved_img_keys.items():
+                        new_s[pk] = pv
                     xo[name] = new_s
                     stats["jpegRecompressed"] += 1
             elif lossless_recompress:
@@ -600,6 +618,8 @@ def _optimize_images(
                     new_s[Name("/ColorSpace")] = Name("/DeviceGray") if is_gray else Name("/DeviceRGB")
                     new_s[Name("/BitsPerComponent")] = 8
                     new_s[Name("/Filter")] = Name("/FlateDecode")
+                    for pk, pv in preserved_img_keys.items():
+                        new_s[pk] = pv
                     xo[name] = new_s
                     stats["losslessRecompressed"] += 1
     return stats
@@ -643,13 +663,19 @@ def optimize_pdf(
         raise ProductionRefusal("INVALID_PROFILE", f"Unknown optimization profile: {profile!r}")
     cfg = dict(OPTIMIZATION_PROFILES[profile])
     if options:
+        alias_map = {
+            "deduplicateImages": "dedupImages",
+            "removeOrphans": "removeUnreachable",
+            "objectStreams": "optimizeObjectStreams",
+        }
+        norm_opts = {alias_map.get(k, k): v for k, v in options.items()}
         for k in (
             "colorDpi", "grayDpi", "monoDpi", "jpegQuality", "dedupImages", "dedupFonts",
             "losslessRecompress", "removeUnreachable", "optimizeObjectStreams",
             "cleanMetadata", "cleanThumbnails", "monochromeMode",
         ):
-            if k in options:
-                cfg[k] = options[k]
+            if k in norm_opts:
+                cfg[k] = norm_opts[k]
 
     src_data, src_sha = read_snapshot(source_path, expected_sha256=expected_sha256, operation="PDF optimization")
     with open_pdf_bytes(src_data) as pdf:
@@ -683,10 +709,13 @@ def optimize_pdf(
                     thumbs_removed += 1
 
         meta_cleaned = False
+        metadata_removed: list[str] = []
+        metadata_kept: list[str] = []
         if cfg["cleanMetadata"]:
             if "/Metadata" in pdf.Root:
                 del pdf.Root["/Metadata"]
                 meta_cleaned = True
+                metadata_removed.append("XMP")
             if "/Info" in pdf.trailer:
                 info = pdf.trailer["/Info"]
                 if isinstance(info, Dictionary):
@@ -694,6 +723,13 @@ def optimize_pdf(
                         if k != Name("/Title"):
                             del info[k]
                             meta_cleaned = True
+                            metadata_removed.append(str(k).lstrip("/"))
+                        else:
+                            metadata_kept.append("Title")
+            if "/PieceInfo" in pdf.Root:
+                metadata_kept.append("PieceInfo")
+            if any("/Metadata" in pg.obj for pg in pdf.pages):
+                metadata_kept.append("PageXMP")
 
         removed_unreachable = 0
         if cfg["removeUnreachable"]:
@@ -742,6 +778,8 @@ def optimize_pdf(
         "recompressedContentStreams": recompressed_streams,
         "thumbnailsRemoved": thumbs_removed,
         "metadataCleaned": meta_cleaned,
+        "metadataRemoved": sorted(set(metadata_removed)),
+        "metadataKept": sorted(set(metadata_kept)),
         "unreachableObjectsDetected": removed_unreachable,
         "searchableTextPreserved": text_preserved,
         "sessionPreserved": session_preserved,

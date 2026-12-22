@@ -49,7 +49,7 @@ const INITIAL_MARKS: MarksDraft = {
   headerRight: '{date}',
   footerLeft: '{filename}',
   footerCenter: 'Page {page} of {total}',
-  footerRight: '{bates}',
+  footerRight: '',
   watermarkText: '',
   watermarkOpacity: 0.16,
   watermarkRotation: 45,
@@ -60,6 +60,15 @@ const INITIAL_MARKS: MarksDraft = {
   excludePages: '',
   sectionTitle: 'Draft Deliverable',
   firstPageDifferent: false
+}
+
+const OPTIMIZE_PROFILE_DEFAULTS: Record<string, { jpegQuality: number | null; cleanMetadata: boolean; dedupImages: boolean }> = {
+  smallest: { jpegQuality: 52, cleanMetadata: true, dedupImages: true },
+  email: { jpegQuality: 68, cleanMetadata: false, dedupImages: true },
+  screen: { jpegQuality: 72, cleanMetadata: false, dedupImages: true },
+  office: { jpegQuality: 82, cleanMetadata: false, dedupImages: true },
+  print: { jpegQuality: 92, cleanMetadata: false, dedupImages: true },
+  archive: { jpegQuality: null, cleanMetadata: false, dedupImages: true }
 }
 
 const TAB_LABELS: Record<ProductionTab, string> = {
@@ -98,26 +107,30 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
   const [statusMsg, setStatusMsg] = useState<{ kind: 'ok' | 'error' | 'warn' | 'info'; text: string } | null>(null)
   const [lastResult, setLastResult] = useState<Record<string, unknown> | null>(null)
 
-  // Tab 1: Optimize
+  // Tab 1: Optimize (A9/C4: follow selected profile defaults cleanly!)
   const [optProfile, setOptProfile] = useState('office')
   const [optCleanMeta, setOptCleanMeta] = useState(false)
   const [optDedupImages, setOptDedupImages] = useState(true)
-  const [optJpegQ, setOptJpegQ] = useState(80)
+  const [optJpegQ, setOptJpegQ] = useState<number | null>(82)
+  const [optJpegOverridden, setOptJpegOverridden] = useState(false)
   const [spaceData, setSpaceData] = useState<Record<string, unknown> | null>(null)
 
-  // Tab 2: Page Production
+  // Tab 2: Page Production (C6: configurable N-up & poster cols/rows)
   const [pageBoxes, setPageBoxes] = useState<Record<string, unknown> | null>(null)
   const [normSize, setNormSize] = useState('letter')
   const [cropMode, setCropMode] = useState('auto_whitespace')
   const [nupCount, setNupCount] = useState(2)
   const [bookletEdge, setBookletEdge] = useState('left')
+  const [posterCols, setPosterCols] = useState(2)
+  const [posterRows, setPosterRows] = useState(2)
 
-  // Tab 3: Marks & Bates (with undo/redo stack!)
+  // Tab 3: Marks & Bates (with undo/redo stack & replace toggle!)
   const [marksHistory, setMarksHistory] = useState<MarksDraft[]>([INITIAL_MARKS])
   const [marksCursor, setMarksCursor] = useState(0)
   const marks = marksHistory[marksCursor] ?? INITIAL_MARKS
   const [marksPreviewPng, setMarksPreviewPng] = useState<string | null>(null)
   const [marksCollisions, setMarksCollisions] = useState<number>(0)
+  const [replaceExistingMarks, setReplaceExistingMarks] = useState(true)
 
   // Tab 4: Accessibility
   const [a11yAudit, setA11yAudit] = useState<Record<string, unknown> | null>(null)
@@ -387,12 +400,17 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
       header: { left: marks.headerLeft, center: marks.headerCenter, right: marks.headerRight },
       footer: { left: marks.footerLeft, center: marks.footerCenter, right: marks.footerRight }
     },
-    ...(marks.watermarkText ? { watermark: { text: marks.watermarkText, opacity: marks.watermarkOpacity, rotation: marks.watermarkRotation } } : {}),
+    ...(marks.watermarkText ? { watermark: { kind: 'text', text: marks.watermarkText, opacity: marks.watermarkOpacity, rotation: marks.watermarkRotation } } : {}),
     ...(marks.batesPrefix ? { bates: { prefix: marks.batesPrefix, start: marks.batesStart, digits: marks.batesDigits, position: 'bottom_right' } } : {}),
     ...(marks.pageRange ? { page_range: marks.pageRange } : {}),
     ...(marks.excludePages ? { exclude_pages: marks.excludePages } : {}),
     section_title: marks.sectionTitle
   }), [marks])
+
+  const marksApplyPayload = useMemo(() => ({
+    ...marksConfigPayload,
+    ...(replaceExistingMarks ? { replace_existing_mark_id: '*' } : {})
+  }), [marksConfigPayload, replaceExistingMarks])
 
   const resolveHandoff = useCallback(async (
     id: string,
@@ -600,8 +618,14 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
                     id="prod-opt-profile"
                     value={optProfile}
                     onChange={(e) => {
-                      setOptProfile(e.target.value)
-                      void window.wpt.productionPrefsSet({ recentProfile: e.target.value }).then(setPrefs)
+                      const nextProf = e.target.value
+                      const defs = OPTIMIZE_PROFILE_DEFAULTS[nextProf] ?? OPTIMIZE_PROFILE_DEFAULTS.office
+                      setOptProfile(nextProf)
+                      setOptJpegQ(defs.jpegQuality)
+                      setOptJpegOverridden(false)
+                      setOptCleanMeta(defs.cleanMetadata)
+                      setOptDedupImages(defs.dedupImages)
+                      void window.wpt.productionPrefsSet({ recentProfile: nextProf }).then(setPrefs)
                     }}
                   >
                     <option value="smallest">Smallest File</option>
@@ -613,8 +637,19 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
                   </select>
                 </div>
                 <div className="prod-field">
-                  <label htmlFor="prod-jpeg-q">JPEG Quality ({optJpegQ})</label>
-                  <input id="prod-jpeg-q" type="number" min={25} max={98} value={optJpegQ} onChange={(e) => setOptJpegQ(Number(e.target.value))} />
+                  <label htmlFor="prod-jpeg-q">JPEG Quality ({optJpegQ === null ? 'Lossless' : optJpegQ})</label>
+                  <input
+                    id="prod-jpeg-q"
+                    type="number"
+                    min={25}
+                    max={98}
+                    disabled={optProfile === 'archive'}
+                    value={optJpegQ ?? 100}
+                    onChange={(e) => {
+                      setOptJpegQ(Number(e.target.value))
+                      setOptJpegOverridden(true)
+                    }}
+                  />
                 </div>
               </div>
               <div className="prod-row">
@@ -631,7 +666,11 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
                   disabled={busy}
                   onClick={() => void runWrite('production_optimize', {
                     profile: optProfile,
-                    options: { deduplicateImages: optDedupImages, cleanMetadata: optCleanMeta, jpegQuality: optJpegQ }
+                    options: {
+                      dedupImages: optDedupImages,
+                      cleanMetadata: optCleanMeta,
+                      ...(optJpegOverridden && optProfile !== 'archive' && optJpegQ !== null ? { jpegQuality: optJpegQ } : {})
+                    }
                   })}
                 >
                   Optimize Separate Copy
@@ -676,6 +715,9 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
                   <select id="prod-nup" value={nupCount} onChange={(e) => setNupCount(Number(e.target.value))}>
                     <option value={2}>2-Up</option>
                     <option value={4}>4-Up</option>
+                    <option value={6}>6-Up</option>
+                    <option value={8}>8-Up</option>
+                    <option value={9}>9-Up</option>
                   </select>
                 </div>
                 <div className="prod-field">
@@ -685,6 +727,14 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
                     <option value="right">Right Edge</option>
                   </select>
                 </div>
+                <div className="prod-field">
+                  <label htmlFor="prod-poster-cols">Poster Columns</label>
+                  <input id="prod-poster-cols" type="number" min={1} max={5} value={posterCols} onChange={(e) => setPosterCols(Math.max(1, Math.min(5, Number(e.target.value) || 1)))} />
+                </div>
+                <div className="prod-field">
+                  <label htmlFor="prod-poster-rows">Poster Rows</label>
+                  <input id="prod-poster-rows" type="number" min={1} max={5} value={posterRows} onChange={(e) => setPosterRows(Math.max(1, Math.min(5, Number(e.target.value) || 1)))} />
+                </div>
               </div>
               <div className="prod-row">
                 <button type="button" className="prod-btn" disabled={busy} onClick={() => void runInspect('production_page_boxes_inspect', {}, setPageBoxes)}>Inspect Page Boxes</button>
@@ -693,7 +743,7 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
                 <button type="button" className="prod-btn" disabled={busy} onClick={() => void runWrite('production_deskew', {})}>Deskew Scan</button>
                 <button type="button" className="prod-btn" disabled={busy} onClick={() => void runWrite('production_impose_nup', { per_sheet: nupCount })}>{nupCount}-Up Layout</button>
                 <button type="button" className="prod-btn" disabled={busy} onClick={() => void runWrite('production_impose_booklet', { binding_edge: bookletEdge })}>Booklet</button>
-                <button type="button" className="prod-btn" disabled={busy} onClick={() => void runWrite('production_tile_poster', buildPosterTileArgs())}>Poster Tile</button>
+                <button type="button" className="prod-btn" disabled={busy} onClick={() => void runWrite('production_tile_poster', buildPosterTileArgs(posterCols, posterRows))}>Poster Tile</button>
               </div>
               {pageBoxes && <pre className="prod-pre">{JSON.stringify(pageBoxes, null, 2)}</pre>}
             </section>
@@ -716,11 +766,18 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
                 <div className="prod-field"><label htmlFor="mk-fc">Footer Center</label><input id="mk-fc" type="text" value={marks.footerCenter} onChange={(e) => updateMarks({ footerCenter: e.target.value })} /></div>
                 <div className="prod-field"><label htmlFor="mk-fr">Footer Right</label><input id="mk-fr" type="text" value={marks.footerRight} onChange={(e) => updateMarks({ footerRight: e.target.value })} /></div>
                 <div className="prod-field"><label htmlFor="mk-wm">Watermark Text</label><input id="mk-wm" type="text" value={marks.watermarkText} placeholder="CONFIDENTIAL" onChange={(e) => updateMarks({ watermarkText: e.target.value })} /></div>
+                <div className="prod-field"><label htmlFor="mk-wm-op">Watermark Opacity ({marks.watermarkOpacity})</label><input id="mk-wm-op" type="number" step={0.05} min={0.05} max={1} value={marks.watermarkOpacity} onChange={(e) => updateMarks({ watermarkOpacity: Math.max(0.05, Math.min(1, Number(e.target.value) || 0.16)) })} /></div>
+                <div className="prod-field"><label htmlFor="mk-wm-rot">Watermark Rotation (°)</label><input id="mk-wm-rot" type="number" min={-360} max={360} value={marks.watermarkRotation} onChange={(e) => updateMarks({ watermarkRotation: Number(e.target.value) || 0 })} /></div>
                 <div className="prod-field"><label htmlFor="mk-bp">Bates Prefix</label><input id="mk-bp" type="text" value={marks.batesPrefix} onChange={(e) => updateMarks({ batesPrefix: e.target.value })} /></div>
+                <div className="prod-field"><label htmlFor="mk-bstart">Bates Start</label><input id="mk-bstart" type="number" min={0} value={marks.batesStart} onChange={(e) => updateMarks({ batesStart: Math.max(0, Number(e.target.value) || 0) })} /></div>
+                <div className="prod-field"><label htmlFor="mk-bdig">Bates Digits</label><input id="mk-bdig" type="number" min={1} max={12} value={marks.batesDigits} onChange={(e) => updateMarks({ batesDigits: Math.max(1, Math.min(12, Number(e.target.value) || 6)) })} /></div>
+                <div className="prod-field"><label htmlFor="mk-pr">Page Range</label><input id="mk-pr" type="text" placeholder="e.g. 1-3, 5" value={marks.pageRange} onChange={(e) => updateMarks({ pageRange: e.target.value })} /></div>
+                <div className="prod-field"><label htmlFor="mk-ex">Exclude Pages</label><input id="mk-ex" type="text" placeholder="e.g. 1" value={marks.excludePages} onChange={(e) => updateMarks({ excludePages: e.target.value })} /></div>
                 <div className="prod-field"><label htmlFor="mk-sec">Section Title</label><input id="mk-sec" type="text" value={marks.sectionTitle} onChange={(e) => updateMarks({ sectionTitle: e.target.value })} /></div>
               </div>
               <div className="prod-row">
                 <label><input type="checkbox" checked={marks.firstPageDifferent} onChange={(e) => updateMarks({ firstPageDifferent: e.target.checked })} /> Different first page</label>
+                <label><input type="checkbox" checked={replaceExistingMarks} onChange={(e) => setReplaceExistingMarks(e.target.checked)} /> Replace prior LedgerPDF marks</label>
                 <button
                   type="button"
                   className="prod-btn"
@@ -732,7 +789,7 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
                 >
                   Live Preview & Collision Check
                 </button>
-                <button type="button" className="prod-btn prod-btn-primary" disabled={busy} onClick={() => void runWrite('production_marks_apply', marksConfigPayload)}>Apply Marks Copy</button>
+                <button type="button" className="prod-btn prod-btn-primary" disabled={busy} onClick={() => void runWrite('production_marks_apply', marksApplyPayload)}>Apply Marks Copy</button>
                 <button type="button" className="prod-btn" disabled={busy} onClick={() => void runWrite('production_marks_remove', {})}>Remove Prior Marks</button>
               </div>
               {marksPreviewPng && (

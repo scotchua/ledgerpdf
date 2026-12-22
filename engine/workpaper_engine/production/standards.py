@@ -291,19 +291,31 @@ def convert_pdfa(
     *,
     profile: str = "pdfa-2b",
     title: str | None = None,
-    author: str = "LedgerPDF",
+    author: str | None = None,
     embedded_files: list[dict[str, str]] | None = None,
     allow_strip_metadata_mismatch: bool = True,
     expected_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Milestones 68-73 & 75: Convert supported PDFs to PDF/A-1b, PDF/A-2b, or PDF/A-3b with honest validation."""
+    """Milestones 68-73 & 75 / A11 / A14: Validate BEFORE publishing, preserve metadata, refuse non-conformant PDF/A."""
     if profile not in ("pdfa-1b", "pdfa-2b", "pdfa-3b"):
         raise ProductionRefusal("INVALID_PDFA_PROFILE", f"Unsupported PDF/A profile: {profile!r}")
     part = {"pdfa-1b": 1, "pdfa-2b": 2, "pdfa-3b": 3}[profile]
     data, digest = read_snapshot(source_path, expected_sha256=expected_sha256, operation=f"Convert to {profile.upper()}")
 
+    # Check signatures FIRST so signed PDFs always refuse with SIGNED_PDF!
     with open_pdf_bytes(data) as pdf:
         refuse_if_signed(pdf, f"{profile.upper()} conversion")
+
+    # A11: Refuse unembedded fonts BEFORE building or publishing output!
+    pf = preflight_bytes(data, source_sha256=digest)
+    unembedded_cnt = pf.get("unembeddedFonts", 0)
+    if (isinstance(unembedded_cnt, int) and unembedded_cnt > 0) or (isinstance(unembedded_cnt, list) and len(unembedded_cnt) > 0):
+        raise ProductionRefusal(
+            "UNEMBEDDED_FONT",
+            f"Cannot convert to {profile.upper()}: unembedded font(s) detected ({unembedded_cnt}). Embed fonts first instead of publishing a non-conformant file.",
+        )
+
+    with open_pdf_bytes(data) as pdf:
         prohibited = _has_prohibited_actions(pdf)
         if prohibited:
             raise ProductionRefusal("PDFA_PROHIBITED_CONTENT", f"Cannot convert PDF containing prohibited actions: {prohibited}")
@@ -313,7 +325,19 @@ def convert_pdfa(
             if _count_embedded_files(pdf) > 0:
                 raise ProductionRefusal("PDFA1B_EMBEDDED_FILES", "PDF/A-1b forbids embedded files; use PDF/A-3b instead.")
 
-        eff_title = (title or (str(pdf.trailer["/Info"]["/Title"]) if "/Info" in pdf.trailer and "/Title" in pdf.trailer["/Info"] else Path(source_path).stem)).strip()
+        src_info = pdf.trailer.get("/Info") if isinstance(pdf.trailer.get("/Info"), Dictionary) else Dictionary()
+        eff_title = (title or (str(src_info.get("/Title", "")) if "/Title" in src_info else Path(source_path).stem)).strip() or Path(source_path).stem
+        # A11: Preserve existing Author/Subject/Keywords/Creator instead of overwriting with 'LedgerPDF'!
+        existing_author = str(src_info.get("/Author", "") or "").strip()
+        if author and author != "LedgerPDF":
+            eff_author = author.strip()
+        elif existing_author:
+            eff_author = existing_author
+        else:
+            eff_author = (author or "LedgerPDF").strip()
+        eff_subject = str(src_info.get("/Subject", "") or "").strip()
+        eff_keywords = str(src_info.get("/Keywords", "") or "").strip()
+        eff_creator = str(src_info.get("/Creator", "") or "").strip()
         ts_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         ts_pdf = datetime.now(timezone.utc).strftime("D:%Y%m%d%H%M%SZ")
 
@@ -329,26 +353,44 @@ def convert_pdfa(
             DestOutputProfile=icc_stream,
         )])
 
-        # Sync /Info and XMP metadata
+        # Sync /Info and XMP metadata including preserved Subject, Keywords, Creator
         info = Dictionary(
             Title=pikepdf.String(eff_title),
-            Author=pikepdf.String(author),
+            Author=pikepdf.String(eff_author),
             Producer=pikepdf.String("LedgerPDF Production Engine"),
             CreationDate=pikepdf.String(ts_pdf),
             ModDate=pikepdf.String(ts_pdf),
         )
+        if eff_subject:
+            info[Name("/Subject")] = pikepdf.String(eff_subject)
+        if eff_keywords:
+            info[Name("/Keywords")] = pikepdf.String(eff_keywords)
+        if eff_creator:
+            info[Name("/Creator")] = pikepdf.String(eff_creator)
         pdf.trailer[Name("/Info")] = pdf.make_indirect(info)
-        xmp_bytes = _xmp_packet(eff_title, author, "LedgerPDF Production Engine", ts_iso, part=part, conformance="B")
+        xmp_bytes = _xmp_packet(
+            eff_title,
+            eff_author,
+            "LedgerPDF Production Engine",
+            ts_iso,
+            part=part,
+            conformance="B",
+            creator=eff_creator,
+            subject=eff_subject,
+            keywords=eff_keywords,
+        )
         xmp_stream = pdf.make_stream(xmp_bytes)
         xmp_stream[Name("/Type")] = Name("/Metadata")
         xmp_stream[Name("/Subtype")] = Name("/XML")
         pdf.Root[Name("/Metadata")] = xmp_stream
 
-        # PDF/A-3b: attach associated files with /AFRelationship
+        # PDF/A-3b: attach associated files with /AFRelationship, refusing duplicates!
         if part == 3 and embedded_files:
             af_arr = Array()
             for item in embedded_files:
                 fpath = Path(str(item["path"]))
+                if fpath.name in pdf.attachments:
+                    raise ProductionRefusal("ATTACHMENT_EXISTS", f"Attachment already exists in PDF/A-3b source: {fpath.name}")
                 fbytes, _ = read_authorized_file_bytes(
                     fpath,
                     expected_sha256=item.get("expectedSha256"),
@@ -378,7 +420,6 @@ def convert_pdfa(
         if part == 1:
             pdf.remove_unreferenced_resources()
             out_bytes = save_pdf_bytes(pdf, object_streams=False, compress_streams=True)
-            # Ensure PDF 1.4 header for PDF/A-1b
             buf = BytesIO()
             with pikepdf.open(BytesIO(out_bytes)) as p14:
                 p14.save(buf, min_version="1.4", force_version="1.4", object_stream_mode=pikepdf.ObjectStreamMode.disable, deterministic_id=True)
@@ -386,12 +427,31 @@ def convert_pdfa(
         else:
             out_bytes = save_pdf_bytes(pdf, object_streams=True, compress_streams=True)
 
+    # A11: Run structural validation BEFORE publishing output file!
+    from ..pdfa_export import validate_pdfa_structural
+    if part == 2:
+        struct_val = validate_pdfa_structural(out_bytes)
+        if not struct_val.get("passed", False):
+            failed_rules = [c["rule"] for c in (struct_val.get("checks") or []) if not c.get("passed")]
+            raise ProductionRefusal(
+                "PDFA_VALIDATION_FAILED",
+                f"Generated PDF/A-2b failed structural checks before publish: {', '.join(failed_rules)}",
+            )
+
     pub = publish_output_pdf(output_path, out_bytes, expected_source_path=source_path, expected_source_sha256=digest)
     post_check = run_preflight_profile(pub["outputPath"], profile=profile)
     try:
-        ext_val = run_verapdf(Path(pub["outputPath"]), flavour=f"{part}b")
+        ext_val = run_verapdf(str(pub["outputPath"]), flavour=f"{part}b")
     except Exception as exc:
-        ext_val = {"status": "NOT_RUN", "flavour": f"{part}b", "compliant": False, "detail": str(exc)}
+        ext_val = {"status": "NOT_RUN", "flavour": f"{part}b", "passed": None, "detail": str(exc)}
+
+    # A14: Correctly map run_verapdf return format (status='RAN' + passed=True)
+    if ext_val.get("status") == "RAN":
+        ind_compliant = bool(ext_val.get("passed") is True)
+    elif ext_val.get("status") == "VERIFIED":
+        ind_compliant = bool(ext_val.get("compliant", False))
+    else:
+        ind_compliant = False
 
     return {
         "profile": profile.upper().replace("PDFA-", "PDF/A-"),
@@ -399,7 +459,7 @@ def convert_pdfa(
         "conversionSucceeded": True,
         "structuralChecksPassed": post_check["passedStructuralRules"],
         "independentValidator": ext_val,
-        "independentlyValidatedCompliant": bool(ext_val.get("compliant", False)) if ext_val.get("status") == "VERIFIED" else False,
+        "independentlyValidatedCompliant": ind_compliant,
         "postPreflight": post_check,
         "sourceSha256": digest,
         **pub,

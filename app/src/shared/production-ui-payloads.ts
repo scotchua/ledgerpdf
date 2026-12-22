@@ -32,8 +32,8 @@ export function buildDesktopWritePayload(
   }
 }
 
-export function buildPosterTileArgs(): Record<string, unknown> {
-  return { cols: 2, rows: 2, overlap_pt: 18 }
+export function buildPosterTileArgs(cols = 2, rows = 2, overlapPt = 18): Record<string, unknown> {
+  return { cols, rows, overlap_pt: overlapPt }
 }
 
 export function buildAssembleArgs(

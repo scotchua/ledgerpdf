@@ -121,13 +121,18 @@ const sha = (f) => createHash('sha256').update(readFileSync(f)).digest('hex')
 function makePdf(target, text = 'Cash $8,175.00', pages = 2, withAtt = false) {
   runPy(`
 import pikepdf, sys
+from pathlib import Path
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen.canvas import Canvas
+ttf = Path("../app/src/renderer/public/pdfjs/standard_fonts/LiberationSans-Regular.ttf").resolve()
+pdfmetrics.registerFont(TTFont("LPLibSans", str(ttf)))
 raw = sys.argv[1] + ".raw.pdf"
-c = Canvas(raw, invariant=1)
+c = Canvas(raw, invariant=1, initialFontName="LPLibSans")
 c.setTitle("IPC Test")
 c.setAuthor("Synthetic")
 for i in range(int(sys.argv[3])):
-    c.setFont("Helvetica", 11)
+    c.setFont("LPLibSans", 11)
     c.drawString(54, 720, f"{sys.argv[2]} Page {i+1}")
     c.showPage()
 c.save()
@@ -227,7 +232,7 @@ async function main() {
     { name: 'Apply Marks', op: 'production_marks_apply', args: { header_footer: { header: { left: 'DRAFT' } }, section_title: 'Sec' } },
     { name: 'Remove Marks', op: 'production_marks_remove', args: {} },
     { name: 'A11y Repair', op: 'production_a11y_repair', args: { title: 'T', language: 'en-US' } },
-    { name: 'PDF/A-2b', op: 'production_pdfa_convert', args: { profile: 'pdfa-2b' } },
+    { name: 'PDF/A-2b', op: 'production_pdfa_convert', args: { profile: 'pdfa-2b' }, sourceOverride: g2 },
     { name: 'Extract Attachments', op: 'production_attachments_extract', args: {}, needsDir: true },
     { name: 'Assemble', op: 'production_assemble', args: buildAssembleArgs([g1, g2], true, false) },
     { name: 'Create Portfolio', op: 'production_portfolio_create', args: buildPortfolioArgs([g1, g2]) },
