@@ -1,0 +1,265 @@
+/**
+ * Headless main-process IPC verification for the Advanced Native PDF Editor.
+ * Drives the real main-process handler bundle against the real Python engine.
+ */
+import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { spawnSync } from 'node:child_process'
+import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { build } from 'esbuild'
+import { buildPython, REPO } from './lib/build-python.mjs'
+
+const require = createRequire(import.meta.url)
+const root = await realpath(await mkdtemp(path.join(tmpdir(), 'wpt-native-editor-ipc-')))
+
+function runPythonEngine(command) {
+  const proc = spawnSync(buildPython(), ['-m', 'workpaper_engine.cli'], {
+    cwd: path.join(REPO, 'engine'),
+    input: JSON.stringify(command),
+    encoding: 'utf-8'
+  })
+  if (proc.error) throw proc.error
+  return JSON.parse(proc.stdout)
+}
+
+try {
+  // Generate a synthetic PDF via Python pikepdf
+  const srcPdf = path.join(root, 'source.pdf')
+  const outPdf1 = path.join(root, 'edited_1.pdf')
+  const outPdf2 = path.join(root, 'edited_2.pdf')
+  const linkedPdf = path.join(root, 'linked.pdf')
+  const genRes = spawnSync(
+    buildPython(),
+    [
+      '-c',
+      `import pikepdf; from pikepdf import Dictionary, Name
+from workpaper_engine import session_store
+pdf = pikepdf.Pdf.new()
+pg = pdf.add_blank_page(page_size=(612, 792))
+font = pdf.make_indirect(Dictionary(Type=Name('/Font'), Subtype=Name('/Type1'), BaseFont=Name('/Helvetica')))
+pg.Resources = Dictionary(Font=Dictionary(F1=font))
+pg.Contents = pdf.make_stream(b'BT /F1 11 Tf 1 0 0 1 72 700 Tm (Original audit narrative line one.) Tj 1 0 0 1 72 685 Tm (Original audit narrative line two.) Tj ET')
+pdf.save(${JSON.stringify(srcPdf)})
+session_store.embed_session(pdf, {
+    "formatVersion": 14,
+    "pages": [{"id": "evidence-page", "status": "prepared"}],
+    "tapes": [{
+        "id": "evidence-tape", "page": "evidence-page", "totalCents": 4200,
+        "entries": [{"op": "+", "amount": "42.00", "cents": 4200,
+                     "source": {"page": "evidence-page", "text": "42.00", "rect": [0.10, 0.09, 0.45, 0.15]}}],
+    }],
+})
+pdf.save(${JSON.stringify(linkedPdf)})`
+    ],
+    { cwd: path.join(REPO, 'engine'), encoding: 'utf-8' }
+  )
+  assert.equal(genRes.status, 0, genRes.stderr)
+
+  const bundleOut = path.join(root, 'native-editor-main.cjs')
+  await build({
+    entryPoints: [fileURLToPath(new URL('../src/main/native-editor.ts', import.meta.url))],
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    outfile: bundleOut,
+    external: ['electron'],
+    logLevel: 'silent'
+  })
+
+  const handlers = new Map()
+  const Module = require('node:module')
+  const origLoad = Module._load
+  Module._load = function (name, parent, isMain) {
+    if (name === 'electron') {
+      return { ipcMain: { handle: (ch, fn) => handlers.set(ch, fn) } }
+    }
+    return origLoad.call(this, name, parent, isMain)
+  }
+  const { registerNativeEditorIpc } = require(bundleOut)
+  Module._load = origLoad
+
+  const applied = []
+  let saveDialogCalls = 0
+  let chooseSave = async () => ({ canceled: true })
+  registerNativeEditorIpc({
+    assertTrusted: () => {},
+    runEngine: async (cmd) => {
+      if (cmd.cmd === 'native_edit_apply') applied.push(cmd)
+      return runPythonEngine(cmd)
+    },
+    dialog: {
+      showOpenDialog: async () => ({ canceled: true, filePaths: [] }),
+      showSaveDialog: async () => {
+        saveDialogCalls += 1
+        return chooseSave()
+      }
+    },
+    defaultDir: async () => root,
+    hiddenDevTest: true
+  })
+
+  const event = { sender: Object.assign(new EventEmitter(), { id: 1 }) }
+  process.env.WPT_TEST_NATIVE_EDIT_OPEN_PDF = srcPdf
+  const picked = await handlers.get('nativeEditor:choosePdf')(event)
+  assert.ok(picked && picked.sourceId)
+
+  const insp = await handlers.get('nativeEditor:inspect')(event, picked.sourceId, 0)
+  assert.equal(insp.pageCount, 1)
+  assert.equal(insp.page.paragraphs.length, 1)
+  const paraId = insp.page.paragraphs[0].id
+
+  const ops = [
+    { kind: 'replace_paragraph', paragraphId: paraId, text: 'Reflowed audit memo across clear lines.', allowExpandIntoClearSpace: true },
+    { kind: 'insert_textbox', spec: { text: 'Note: Verified', bbox: [72, 220, 260, 270], fontFamily: 'Liberation Sans', fontSizePt: 11 } },
+    { kind: 'insert_vector', spec: { shape: 'rectangle', bbox: [72, 320, 200, 380], strokeRgb: [0.1, 0.2, 0.7], lineWidth: 1.5 } }
+  ]
+  const prev = await handlers.get('nativeEditor:preview')(event, picked.sourceId, 0, insp.sha256, ops)
+  assert.ok(prev.previewId)
+  assert.ok(prev.afterPngDataUrl.startsWith('data:image/png;base64,'))
+
+  // Tampered operation rejected by preview pin
+  process.env.WPT_TEST_NATIVE_EDIT_SAVE_AS = outPdf1
+  await assert.rejects(
+    handlers.get('nativeEditor:apply')(event, picked.sourceId, 0, insp.sha256, [ops[0]], prev.previewId),
+    /Preview is stale/
+  )
+
+  const saved = await handlers.get('nativeEditor:apply')(event, picked.sourceId, 0, insp.sha256, ops, prev.previewId)
+  assert.equal(saved.output, outPdf1)
+  assert.equal(Object.hasOwn(applied.at(-1), 'acknowledgeEvidenceImpact'), false)
+
+  // Continue editing saved copy
+  const cont = await handlers.get('nativeEditor:continueCopy')(event, picked.sourceId, saved.continueId)
+  assert.equal(cont.sha256, saved.outputSha256)
+  const insp2 = await handlers.get('nativeEditor:inspect')(event, cont.sourceId, 0, cont.sha256)
+  assert.equal(insp2.page.textBoxes.length, 1)
+
+  // Apply one more edit on continued copy
+  const prev2 = await handlers.get('nativeEditor:preview')(
+    event,
+    cont.sourceId,
+    0,
+    cont.sha256,
+    [{ kind: 'update_textbox', objectId: insp2.page.textBoxes[0].id, patch: { text: 'Note: Re-edited' } }]
+  )
+  process.env.WPT_TEST_NATIVE_EDIT_SAVE_AS = outPdf2
+  const saved2 = await handlers.get('nativeEditor:apply')(
+    event,
+    cont.sourceId,
+    0,
+    cont.sha256,
+    [{ kind: 'update_textbox', objectId: insp2.page.textBoxes[0].id, patch: { text: 'Note: Re-edited' } }],
+    prev2.previewId,
+    true
+  )
+  assert.equal(saved2.output, outPdf2)
+  assert.equal(Object.hasOwn(applied.at(-1), 'acknowledgeEvidenceImpact'), false)
+
+  // Mutate outPdf1 on disk and verify continueCopy rejects stale copy
+  const bytes1 = await readFile(outPdf1)
+  await writeFile(outPdf1, Buffer.concat([bytes1, Buffer.from('\n% altered\n')]))
+  await assert.rejects(
+    handlers.get('nativeEditor:continueCopy')(event, picked.sourceId, saved.continueId),
+    /changed after it was saved/
+  )
+
+  // Single-use previewId replay must fail cleanly after commit
+  process.env.WPT_TEST_NATIVE_EDIT_SAVE_AS = path.join(root, 'replay-should-fail.pdf')
+  await assert.rejects(
+    handlers.get('nativeEditor:apply')(event, picked.sourceId, 0, insp.sha256, ops, prev.previewId),
+    /Preview/
+  )
+
+  // P0-2: Image bytes snapshotted/pinned at chooseImage; changing file on disk after preview MUST reject apply with zero output
+  const imgPng = path.join(root, 'swap_test.png')
+  const imgGen = spawnSync(
+    buildPython(),
+    ['-c', `from PIL import Image; Image.new('RGB',(16,16),(255,0,0)).save(${JSON.stringify(imgPng)},'PNG')`],
+    { encoding: 'utf-8' }
+  )
+  assert.equal(imgGen.status, 0, imgGen.stderr)
+  process.env.WPT_TEST_NATIVE_EDIT_IMAGE = imgPng
+  const pickedImg = await handlers.get('nativeEditor:chooseImage')(event, picked.sourceId)
+  assert.ok(pickedImg && pickedImg.imageId)
+  const imgOps = [{ kind: 'insert_image', imageId: pickedImg.imageId, spec: { bbox: [72, 420, 112, 460] } }]
+  const imgPrev = await handlers.get('nativeEditor:preview')(event, picked.sourceId, 0, insp.sha256, imgOps)
+  // Overwrite imgPng on disk with blue after preview -> apply MUST refuse!
+  spawnSync(
+    buildPython(),
+    ['-c', `from PIL import Image; Image.new('RGB',(16,16),(0,0,255)).save(${JSON.stringify(imgPng)},'PNG')`],
+    { encoding: 'utf-8' }
+  )
+  const outSwapFail = path.join(root, 'swap-should-fail.pdf')
+  process.env.WPT_TEST_NATIVE_EDIT_SAVE_AS = outSwapFail
+  await assert.rejects(
+    handlers.get('nativeEditor:apply')(event, picked.sourceId, 0, insp.sha256, imgOps, imgPrev.previewId),
+    /changed|Preview is stale|PREVIEW_MISMATCH/i
+  )
+  delete process.env.WPT_TEST_NATIVE_EDIT_IMAGE
+
+  // Use a real binder with an overlapping tape operand and the normal save dialog seam.
+  delete process.env.WPT_TEST_NATIVE_EDIT_SAVE_AS
+  process.env.WPT_TEST_NATIVE_EDIT_OPEN_PDF = linkedPdf
+  const linked = await handlers.get('nativeEditor:choosePdf')(event)
+  const linkedInsp = await handlers.get('nativeEditor:inspect')(event, linked.sourceId, 0)
+  const linkedBefore = await readFile(linkedPdf)
+  const linkedOps = [{ ...ops[0], paragraphId: linkedInsp.page.paragraphs[0].id }]
+  const previewLinked = () => handlers.get('nativeEditor:preview')(event, linked.sourceId, 0, linkedInsp.sha256, linkedOps)
+  const linkedPreview = await previewLinked()
+  const links = [{ kind: 'tape-operand', tapeId: 'evidence-tape', rowIndex: 0, text: '42.00' }]
+  assert.deepEqual(linkedPreview.evidenceImpact.invalidatedLinks, links)
+  // The main-process pin must be independent of the preview response shown by the renderer.
+  linkedPreview.evidenceImpact.invalidatedLinks = []
+  const applyLinked = (ack, { operations = linkedOps, previewId = linkedPreview.previewId } = {}) =>
+    handlers.get('nativeEditor:apply')(event, linked.sourceId, 0, linkedInsp.sha256, operations, previewId, ack)
+  const linkedOut = path.join(root, 'linked-edited.pdf')
+  const priorApplyCount = applied.length
+  for (const ack of [undefined, false, null, 1, 'true', { acknowledgeEvidenceImpact: true }]) {
+    await assert.rejects(applyLinked(ack), /Acknowledge that affected evidence links must be re-verified/)
+  }
+  await assert.rejects(applyLinked(true, { operations: [{ ...linkedOps[0], text: 'Changed edit.' }] }), /Preview is stale/)
+  await assert.rejects(applyLinked(true, { previewId: prev.previewId }), /Preview is stale/)
+  assert.equal(saveDialogCalls, 0)
+  assert.equal(applied.length, priorApplyCount)
+  await assert.rejects(readFile(linkedOut), { code: 'ENOENT' })
+
+  assert.equal(await applyLinked(true), null)
+  assert.equal(saveDialogCalls, 1)
+  assert.equal(applied.length, priorApplyCount)
+  chooseSave = async () => {
+    await handlers.get('nativeEditor:cancelPreview')(event, linked.sourceId)
+    return { canceled: false, filePath: linkedOut }
+  }
+  await assert.rejects(applyLinked(true), /Preview was cancelled or superseded/)
+  assert.equal(applied.length, priorApplyCount)
+  await assert.rejects(readFile(linkedOut), { code: 'ENOENT' })
+
+  const refreshed = await previewLinked()
+  await assert.rejects(applyLinked(undefined, { previewId: refreshed.previewId }), /Acknowledge/)
+  chooseSave = async () => ({ canceled: false, filePath: linkedOut })
+  const savedLinked = await applyLinked(true, { previewId: refreshed.previewId })
+  assert.equal(savedLinked.output, linkedOut)
+  assert.deepEqual(savedLinked.evidenceImpact.invalidatedLinks, links)
+  assert.equal(applied.length, priorApplyCount + 1)
+  assert.equal(applied.at(-1).acknowledgeEvidenceImpact, true)
+  const awayOps = [ops[2]]
+  const awayPreview = await handlers.get('nativeEditor:preview')(event, linked.sourceId, 0, linkedInsp.sha256, awayOps)
+  assert.equal(awayPreview.evidenceImpact.pageLinkedCount, 1)
+  assert.deepEqual(awayPreview.evidenceImpact.invalidatedLinks, [])
+  const awayOut = path.join(root, 'linked-clear-space.pdf')
+  chooseSave = async () => ({ canceled: false, filePath: awayOut })
+  const savedAway = await applyLinked(undefined, { operations: awayOps, previewId: awayPreview.previewId })
+  assert.equal(savedAway.output, awayOut)
+  assert.equal(Object.hasOwn(applied.at(-1), 'acknowledgeEvidenceImpact'), false)
+  assert.deepEqual(await readFile(linkedPdf), linkedBefore)
+
+  console.log('verify-native-editor-ipc: PASS')
+} finally {
+  delete process.env.WPT_TEST_NATIVE_EDIT_OPEN_PDF
+  delete process.env.WPT_TEST_NATIVE_EDIT_SAVE_AS
+  await rm(root, { recursive: true, force: true })
+}

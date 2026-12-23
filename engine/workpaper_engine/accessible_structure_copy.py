@@ -55,14 +55,17 @@ def _refuse(reason: str) -> None:
     )
 
 
-def _language(value) -> str | None:
+def _language(value, *, allow_unknown: bool = False) -> str | None:
     if value is None:
         return None
-    if not isinstance(value, String) or not re.fullmatch(
-        r"[A-Za-z]{1,8}(?:-[A-Za-z0-9]{1,8}){0,12}", str(value)
-    ):
-        _refuse("a structure language is invalid or unsupported.")
-    return str(value)
+    if isinstance(value, String):
+        language = str(value)
+        # The native editor uses an explicit empty PDF string for unknown.
+        if (allow_unknown and language == "") or re.fullmatch(
+            r"[A-Za-z]{1,8}(?:-[A-Za-z0-9]{1,8}){0,12}", language
+        ):
+            return language
+    _refuse("a structure language is invalid or unsupported.")
 
 
 def _identity(obj) -> Objgen:
@@ -142,10 +145,13 @@ def _scan_page_content(page: pikepdf.Page) -> tuple[list[int], set[int]]:
                 marked = "artifact"
                 continue
             if (op != "BDC" or len(operands) != 2 or not isinstance(operands[0], Name)
-                    or operands[0] == Name.Artifact or not isinstance(operands[1], Dictionary)
-                    or set(operands[1].keys()) != {"/MCID"}):
-                _refuse("marked content may carry only a page MCID, or be a plain Artifact.")
-            mcid = operands[1].get("/MCID")
+                    or operands[0] == Name.Artifact or not isinstance(operands[1], Dictionary)):
+                _refuse("marked content may carry only a direct page MCID with optional language, or a plain Artifact.")
+            properties = operands[1]
+            if "/MCID" not in properties or set(properties.keys()) - {"/MCID", "/Lang"}:
+                _refuse("marked content may carry only a direct page MCID with optional language, or a plain Artifact.")
+            _language(properties.get("/Lang"), allow_unknown=True)
+            mcid = properties["/MCID"]
             if not _is_int(mcid) or mcid < 0 or mcid in seen:
                 _refuse("a tagged page has an invalid or repeated MCID.")
             marked = mcid

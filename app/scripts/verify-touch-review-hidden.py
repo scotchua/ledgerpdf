@@ -193,6 +193,7 @@ def touch_mode(page, width, height, cdp):
 
 
 PDF_TOOL_ITEMS = [
+    ('.native-editor-trigger', 'Edit PDF (Advanced)…'),
     ('.compare-trigger', 'Compare pages…'), ('.pdf-accessibility-trigger', 'Inspect PDF…'),
     ('.doc-intel-trigger', 'Document Intelligence…'),
     ('.document-properties-trigger', 'PDF title/language…'), ('.form-copy-trigger', 'Fill a form…'),
@@ -329,13 +330,14 @@ def check_pdf_tools_menu(page, cdp):
         assert trigger.get_attribute('aria-expanded') == 'true' and trigger.get_attribute('aria-haspopup') == 'menu'
         box_on_screen(page, '.pdf-tools-menu', (width, height))
         items = menu.get_by_role('menuitem')
+        first_item = menu.locator('.native-editor-trigger')
         last_item = menu.locator(PDF_TOOL_ITEMS[-1][0])
         assert items.count() == len(PDF_TOOL_ITEMS), items.all_text_contents()
-        assert items.first.evaluate('node => document.activeElement === node'), 'opening did not focus the first item'
+        assert first_item.evaluate('node => document.activeElement === node'), 'opening did not focus Edit PDF (Advanced)'
         for index, (selector, label) in enumerate(PDF_TOOL_ITEMS):
             assert items.nth(index).evaluate('(node, selector) => node.matches(selector)', selector), (index, selector)
             item = menu.locator(selector)
-            assert item.count() == 1 and label in item.inner_text(), (selector, label)
+            assert item.count() == 1 and item.locator('.pdf-tools-item-name').inner_text() == label, (selector, label)
             # A tall menu scrolls inside its panel. Every item must be reachable.
             item.evaluate("el => el.scrollIntoView({block: 'nearest'})")
             box_on_screen(page, f'.pdf-tools-menu {selector}', selector)
@@ -346,16 +348,18 @@ def check_pdf_tools_menu(page, cdp):
         items.first.evaluate("el => el.scrollIntoView({block: 'nearest'})")
         assert menu.locator('.form-copy-trigger').get_attribute('aria-keyshortcuts') == 'Control+Shift+U Meta+Shift+U'
         page.keyboard.press('ArrowDown')
+        assert menu.locator('.compare-trigger').evaluate('node => document.activeElement === node')
+        page.keyboard.press('ArrowDown')
         assert menu.locator('.pdf-accessibility-trigger').evaluate('node => document.activeElement === node')
         page.keyboard.press('End')
         assert last_item.evaluate('node => document.activeElement === node')
         box_on_screen(page, '.pdf-tools-menu', ('after End', width, height))
         page.keyboard.press('ArrowDown')
-        assert menu.locator('.compare-trigger').evaluate('node => document.activeElement === node'), 'ArrowDown did not wrap'
+        assert first_item.evaluate('node => document.activeElement === node'), 'ArrowDown did not wrap'
         page.keyboard.press('ArrowUp')
         assert last_item.evaluate('node => document.activeElement === node'), 'ArrowUp did not wrap'
         page.keyboard.press('Home')
-        assert menu.locator('.compare-trigger').evaluate('node => document.activeElement === node')
+        assert first_item.evaluate('node => document.activeElement === node')
         page.keyboard.press('Escape')
         menu.wait_for(state='hidden')
         assert trigger.evaluate('node => document.activeElement === node'), 'Escape did not return focus to PDF tools'

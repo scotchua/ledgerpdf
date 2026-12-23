@@ -5679,3 +5679,243 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   .binder-find-panel:has(.find-comparison) { max-height: 72dvh; }
   .app:has(.touch-review-nav):has(.find-comparison) .body { padding-bottom: 72dvh; }
 }
+
+
+/* ---- Advanced Native PDF Editor ---- */
+.ne-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgba(15, 23, 42, 0.58);
+  display: flex;
+  padding: 14px;
+}
+.ne-shell {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface, #ffffff);
+  color: var(--text, #111827);
+  border: 1px solid var(--border, #d1d5db);
+  border-radius: 8px;
+  overflow: hidden;
+  min-height: 0;
+}
+.ne-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border, #e5e7eb);
+  background: var(--surface-muted, #f8fafc);
+}
+.ne-header-left, .ne-header-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.ne-header h2 { margin: 0; font-size: 15px; font-weight: 600; }
+.ne-file-badge { font-size: 12px; color: var(--muted, #4b5563); }
+.ne-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border, #e5e7eb);
+  background: var(--surface, #ffffff);
+}
+.ne-toolbar-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.ne-tool-group { display: flex; align-items: center; gap: 4px; }
+.ne-actions-right { margin-left: auto; }
+.ne-tool-btn, .ne-fmt-btn {
+  min-height: 32px;
+  padding: 4px 10px;
+  border: 1px solid var(--border, #d1d5db);
+  border-radius: 5px;
+  background: var(--surface, #ffffff);
+  color: var(--text, #111827);
+  font-size: 12px;
+  cursor: pointer;
+}
+.ne-tool-btn:focus-visible, .ne-fmt-btn:focus-visible, .ne-btn-primary:focus-visible, .ne-btn-secondary:focus-visible, .ne-tab-btn:focus-visible, .ne-obj-box:focus-visible {
+  outline: 2px solid #2563eb;
+  outline-offset: 2px;
+}
+.ne-tool-btn.active, .ne-fmt-btn.active {
+  background: #1d4ed8;
+  color: #ffffff;
+  border-color: #1d4ed8;
+}
+.ne-tool-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.ne-danger-btn { color: #b91c1c; border-color: #fca5a5; }
+.ne-btn-primary {
+  min-height: 34px;
+  padding: 6px 12px;
+  border-radius: 6px;
+  border: 1px solid #1d4ed8;
+  background: #1d4ed8;
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.ne-btn-primary:disabled { opacity: 0.45; cursor: not-allowed; }
+.ne-btn-secondary {
+  min-height: 34px;
+  padding: 6px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border, #d1d5db);
+  background: var(--surface, #ffffff);
+  color: var(--text, #111827);
+  font-size: 12px;
+  cursor: pointer;
+}
+.ne-btn-secondary:disabled { opacity: 0.45; cursor: not-allowed; }
+.ne-select, .ne-num-input, .ne-text-input {
+  min-height: 32px;
+  padding: 4px 8px;
+  border: 1px solid var(--border, #d1d5db);
+  border-radius: 5px;
+  font-size: 12px;
+  background: var(--surface, #ffffff);
+  color: var(--text, #111827);
+}
+.ne-num-input { width: 62px; }
+.ne-color-input { width: 32px; height: 32px; padding: 2px; border: 1px solid var(--border, #d1d5db); border-radius: 5px; }
+.ne-zoom-label { min-width: 44px; text-align: center; font-size: 12px; font-variant-numeric: tabular-nums; }
+.ne-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 14px;
+  font-size: 12px;
+  border-bottom: 1px solid var(--border, #e5e7eb);
+}
+.ne-banner-error { background: #fef2f2; color: #991b1b; }
+.ne-banner-success { background: #ecfdf5; color: #065f46; }
+.ne-banner-info { background: #eff6ff; color: #1e40af; }
+/* Blur can queue the first edit on pointer down. Reserve the announcement's
+   space so the canvas target is still under the pointer on release. */
+.ne-queue-status {
+  min-height: calc(2lh + 13px);
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  font-size: 12px;
+}
+.ne-queue-status > .ne-banner { flex: 1; }
+.ne-main-split { flex: 1; display: flex; min-height: 0; }
+.ne-canvas-area {
+  flex: 1;
+  overflow: auto;
+  background: #e5e7eb;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding: 24px;
+}
+.ne-empty-stage {
+  margin: auto;
+  max-width: 440px;
+  text-align: center;
+  background: var(--surface, #ffffff);
+  color: var(--text, #111827);
+  padding: 28px;
+  border-radius: 8px;
+  border: 1px solid var(--border, #d1d5db);
+}
+.ne-page-surface {
+  position: relative;
+  background: #ffffff;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.16);
+  user-select: none;
+}
+.ne-page-img { width: 100%; height: 100%; display: block; pointer-events: none; }
+.ne-hit-layer { position: absolute; inset: 0; }
+.ne-obj-box {
+  position: absolute;
+  border: 1px dashed rgba(37, 99, 235, 0.35);
+  box-sizing: border-box;
+  cursor: pointer;
+}
+.ne-obj-box:hover { border-color: rgba(37, 99, 235, 0.85); background: rgba(37, 99, 235, 0.05); }
+.ne-obj-box.selected { border: 2px solid #1d4ed8; background: rgba(37, 99, 235, 0.08); }
+.ne-handle {
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  background: var(--surface, #ffffff);
+  border: 2px solid #1d4ed8;
+  border-radius: 2px;
+}
+.ne-handle.nw { left: -6px; top: -6px; }
+.ne-handle.ne { right: -6px; top: -6px; }
+.ne-handle.sw { left: -6px; bottom: -6px; }
+.ne-handle.se { right: -6px; bottom: -6px; }
+.ne-inline-textarea {
+  position: absolute;
+  z-index: 5;
+  padding: 2px 4px;
+  border: 2px solid #1d4ed8;
+  background: rgba(255, 255, 255, 0.96);
+  color: #111827;
+  resize: both;
+  font-family: sans-serif;
+}
+.ne-drag-marquee {
+  position: absolute;
+  border: 2px dashed #1d4ed8;
+  background: rgba(37, 99, 235, 0.12);
+  pointer-events: none;
+}
+.ne-inspector {
+  width: 320px;
+  border-left: 1px solid var(--border, #e5e7eb);
+  background: var(--surface, #ffffff);
+  color: var(--text, #111827);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.ne-inspector-tabs {
+  display: flex;
+  border-bottom: 1px solid var(--border, #e5e7eb);
+}
+.ne-tab-btn {
+  flex: 1;
+  min-height: 38px;
+  border: none;
+  background: var(--surface-muted, #f8fafc);
+  color: var(--muted, #374151);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.ne-tab-btn.active { background: var(--surface, #ffffff); color: #1d4ed8; border-bottom: 2px solid #1d4ed8; }
+.ne-inspector-body { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 12px; font-size: 12px; }
+.ne-prop-section { display: flex; flex-direction: column; gap: 8px; }
+.ne-prop-section h4 { margin: 0; font-size: 13px; }
+.ne-meta-grid { display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; font-size: 12px; }
+.ne-field-label { font-weight: 600; margin-top: 4px; }
+.ne-textarea { width: 100%; box-sizing: border-box; padding: 6px; border: 1px solid #d1d5db; border-radius: 5px; font-size: 12px; }
+.ne-full-w { width: 100%; }
+.ne-checkbox-row { display: flex; align-items: center; gap: 6px; }
+.ne-btn-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.ne-crop-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
+.ne-warning-box { padding: 8px; border-radius: 6px; background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; }
+.ne-info-box { padding: 8px; border-radius: 6px; background: #eff6ff; color: #1e3a8a; border: 1px solid #bfdbfe; }
+.ne-disclosure-note { font-size: 11px; color: #4b5563; line-height: 1.4; border-top: 1px solid #e5e7eb; padding-top: 8px; }
+.ne-font-card { padding: 8px; border: 1px solid #e5e7eb; border-radius: 6px; display: flex; flex-direction: column; gap: 4px; }
+.ne-font-head { display: flex; justify-content: space-between; gap: 6px; align-items: center; }
+.ne-badge { padding: 2px 6px; border-radius: 4px; font-size: 10px; background: #e5e7eb; color: #111827; }
+.ne-badge-exact-preservation, .ne-badge-verified-subset-extension { background: #d1fae5; color: #065f46; }
+.ne-badge-refused { background: #fee2e2; color: #991b1b; }
+.ne-reading-order { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 6px; }
+.ne-role-pill { font-family: monospace; font-size: 11px; background: #f3f4f6; padding: 1px 4px; border-radius: 3px; }

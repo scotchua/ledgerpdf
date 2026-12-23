@@ -51,6 +51,7 @@ import { listBinderComments, safeCommentsError } from './source-comments'
 import { COMMENTS_MAX_LIMIT, type BinderComment } from '../shared/source-comments'
 import { COMMENT_SUMMARY_MAX_ROWS, commentSummaryCsv } from '../shared/comment-summary'
 import { registerEditCopyIpc } from './edit-copy'
+import { registerNativeEditorIpc } from './native-editor'
 import { registerExceptionWorkbookIpc } from './exception-register'
 import { registerFormCopyIpc } from './form-copy'
 import { registerPdfToolsIpc } from './pdf-tools'
@@ -1106,6 +1107,14 @@ function registerIpc(): void {
     authorizeOriginal: (candidate) => authorizeBinderFindSource(candidate, {
       allowedInputs, openedInputCanonical, agentSessionCanonical: new Map(), currentAgentRoots: []
     }),
+    isActiveWorkingCopy
+  })
+  registerNativeEditorIpc({
+    assertTrusted: assertTrustedIpc,
+    runEngine,
+    dialog,
+    defaultDir: defaultSaveDir,
+    hiddenDevTest: isDev && backgroundTest,
     isActiveWorkingCopy
   })
   registerExceptionWorkbookIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, defaultDir: defaultSaveDir, hiddenDevTest: isDev && backgroundTest })
