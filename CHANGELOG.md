@@ -5,6 +5,11 @@ Versioning once a stable compatibility promise is published.
 
 ## [Unreleased]
 
+### Page boxes in the print check
+
+- The desktop print check lists the media, crop, trim, bleed and art boxes in
+  inches, groups pages whose boxes match and points out the ones that differ.
+
 ### Form tab order and signature fields
 
 - The form field list, the author's field list and the tab numbers now follow
