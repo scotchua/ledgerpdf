@@ -28,11 +28,17 @@ import { restrictedProcessEnv, runJsonCommand } from '../shared/json-process'
 import { clearRecents, readRecents, rememberBinder } from './recents'
 import { configuredDocumentsDir } from './documents-dir'
 import {
+  readAgentWriteMode,
   readMarkSizes,
   readPreparerInitials,
+  writeAgentWriteMode,
   writeMarkSize,
   writePreparerInitials
 } from './preferences'
+import { APPROVAL_TIMEOUT_MS, ApprovalQueue, CHANGED, type Approval } from './live-approval'
+import { describeLiveChange, type AgentWriteMode } from '../shared/live-approval'
+import type { LivePushContext } from './live-host'
+import { liveSignoffChange } from '../renderer/src/section-signoff'
 import {
   isPathInsideRoot,
   readAgentRoots,
@@ -558,7 +564,8 @@ function askRenderer(
   kind: 'pull' | 'push',
   payload?: unknown,
   focus?: string | null,
-  expectedRevision?: number
+  expectedRevision?: number,
+  expectedDocumentId?: string
 ): Promise<unknown> {
   const win = liveWindow
   if (!win || win.isDestroyed()) {
@@ -589,7 +596,11 @@ function askRenderer(
         kind,
         payload,
         ...(focus ? { focus } : {}),
-        ...(typeof expectedRevision === 'number' ? { expectedRevision } : {})
+        ...(typeof expectedRevision === 'number' ? { expectedRevision } : {}),
+        ...(expectedDocumentId ? { expectedDocumentId } : {}),
+        // The agent is told "did not respond" at the timer below. A window that
+        // wakes up after that must not apply what was already reported as failed.
+        deadline: Date.now() + 14_000
       },
       sent: false,
       resolve,
@@ -654,6 +665,116 @@ function authorizeSessionSources(session: unknown): Map<string, string> {
   return admitted
 }
 
+/**
+ * Changes waiting for a person, when they asked to be asked. Only the binder
+ * window hears about them, and only it can decide one (`live:approvals:decide`).
+ */
+const liveApprovals = new ApprovalQueue((view) => {
+  if (liveWindow && !liveWindow.isDestroyed()) liveWindow.webContents.send('live:approvals', view)
+})
+
+/**
+ * Read from disk once, then held here. Re-reading per change would let anything
+ * that can write a file in the profile switch asking off while the app runs.
+ */
+let agentWriteMode: Promise<AgentWriteMode> | null = null
+function currentAgentWriteMode(): Promise<AgentWriteMode> {
+  agentWriteMode ??= readAgentWriteMode(app.getPath('userData'))
+  return agentWriteMode
+}
+
+async function setAgentWriteMode(value: unknown): Promise<AgentWriteMode> {
+  if (value !== 'direct' && value !== 'ask') throw new Error('Choose direct or ask.')
+  // Asking takes effect before it is saved; letting go waits until it is.
+  if (value === 'ask') agentWriteMode = Promise.resolve('ask')
+  await writeAgentWriteMode(app.getPath('userData'), value)
+  agentWriteMode = Promise.resolve(value)
+  return value
+}
+
+interface PulledBinder {
+  session: unknown
+  path: string | null
+  documentId?: string
+  currentPage?: string | null
+  revision?: number
+}
+
+function approvalTimeoutMs(): number {
+  const dev = isDev ? Number(process.env.WPT_DEV_APPROVAL_TIMEOUT_MS) : NaN
+  return Number.isFinite(dev) && dev > 0 ? dev : APPROVAL_TIMEOUT_MS
+}
+
+/** Hold one change until the person decides. Rejects unless they approve it. */
+async function askPerson(
+  session: unknown,
+  expectedRevision: number | undefined,
+  from: LivePushContext
+): Promise<{ approval: Approval; documentId: string }> {
+  // An older MCP process would give up after 20 seconds and tell its agent the
+  // change failed while it was still on screen here, so it cannot be held.
+  if (!from.canWait || expectedRevision === undefined) {
+    throw new Error('This agent connection is outdated. Restart the agent, then retry.')
+  }
+  if (typeof session !== 'object' || session === null) throw new Error('The agent sent a damaged binder. It was refused.')
+  const now = (await askRenderer('pull')) as PulledBinder
+  // Refuse now what could not apply anyway, instead of asking a person about it.
+  if (now.revision !== expectedRevision || !now.documentId) throw new Error(CHANGED)
+  const signoffRefusal = liveSignoffChange(now.session as Session, session)
+  if (signoffRefusal) throw new Error(signoffRefusal)
+  // It may have gone while the binder was being read, after its withdrawal ran.
+  if (!from.connected()) throw new Error('Live access to this binder ended. The change was not applied.')
+  const timeoutMs = approvalTimeoutMs()
+  const decision = liveApprovals.request({
+    ...describeLiveChange(now.session as Session, session as Session),
+    connection: from.connection,
+    agent: `${from.agent || 'An agent that gave no name'} (connection ${from.connection})`,
+    revision: expectedRevision,
+    documentId: now.documentId,
+    timeoutMs
+  })
+  from.waiting(timeoutMs)
+  return { approval: await decision, documentId: now.documentId }
+}
+
+/**
+ * THE choke point. Every agent change to the open binder arrives here, whatever
+ * tool made it: a batch, an undo of a run and a single tick are all one push.
+ * The window accepts a push from nowhere else.
+ */
+async function applyLivePush(
+  session: unknown,
+  focus: string | null,
+  expectedRevision: number | undefined,
+  from: LivePushContext
+): Promise<void> {
+  // Before a person is asked about it, and before the renderer is asked to draw it.
+  let admitted = authorizeSessionSources(session)
+  let approval: Approval | undefined
+  let documentId: string | undefined
+  if ((await currentAgentWriteMode()) !== 'direct') {
+    ;({ approval, documentId } = await askPerson(session, expectedRevision, from))
+  }
+  try {
+    // A folder approval can be withdrawn while a change waits.
+    if (approval) admitted = authorizeSessionSources(session)
+    const reply = (await askRenderer('push', session, focus, expectedRevision, documentId)) as {
+      ok?: boolean
+      error?: string
+    }
+    if (reply?.ok !== true) throw new Error(reply?.error ?? 'the binder rejected the change')
+    // Keep the pre-existing renderer gate canonical. Commit only after the
+    // renderer accepted this exact session; Find separately tracks its files.
+    for (const canonical of admitted.values()) allowedInputs.add(canonical)
+    agentSessionCanonical.clear()
+    for (const [file, canonical] of admitted) agentSessionCanonical.set(file, canonical)
+    approval?.finish()
+  } catch (error) {
+    approval?.finish(String((error as Error).message ?? error))
+    throw error
+  }
+}
+
 /** Turn live agent access on or off. Off is the default and the safe state. */
 async function setLiveAccess(on: boolean): Promise<{ on: boolean; socketPath?: string }> {
   const { startLive, stopLive, liveStatus } = await import('./live-host')
@@ -672,27 +793,13 @@ async function setLiveAccess(on: boolean): Promise<{ on: boolean; socketPath?: s
   const already = liveStatus()
   if (already) return announce({ on: true, socketPath: already.socketPath })
   const started = await startLive({
-    pull: async () =>
-      (await askRenderer('pull')) as {
-        session: unknown
-        path: string | null
-        documentId?: string
-        currentPage?: string | null
-      },
-    push: async (session, focus, expectedRevision) => {
-      // Before the renderer is asked to draw it.
-      const admitted = authorizeSessionSources(session)
-      const reply = (await askRenderer('push', session, focus, expectedRevision)) as {
-        ok?: boolean
-        error?: string
-      }
-      if (reply?.ok !== true) throw new Error(reply?.error ?? 'the binder rejected the change')
-      // Keep the pre-existing renderer gate canonical. Commit only after the
-      // renderer accepted this exact session; Find separately tracks its files.
-      for (const canonical of admitted.values()) allowedInputs.add(canonical)
-      agentSessionCanonical.clear()
-      for (const [file, canonical] of admitted) agentSessionCanonical.set(file, canonical)
-    }
+    pull: async () => ({
+      ...((await askRenderer('pull')) as PulledBinder),
+      writeMode: await currentAgentWriteMode()
+    }),
+    push: applyLivePush,
+    withdraw: (connection) => liveApprovals.withdraw(connection),
+    stopping: () => liveApprovals.close('Live access to this binder ended.')
   })
   return announce({ on: true, socketPath: started.socketPath })
 }
@@ -884,6 +991,39 @@ function registerIpc(): void {
   ipcMain.handle('live:get', async (e) => {
     assertTrustedIpc(e)
     return currentLiveAccess()
+  })
+
+  // Asking before each agent change. These four are the only way to read or
+  // change the setting or to decide a waiting change, and only the binder
+  // window's own page can call them. The agent socket has no such verb.
+  const assertBinderWindow = (e: IpcMainInvokeEvent): void => {
+    assertTrustedIpc(e)
+    if (!liveWindow || liveWindow.isDestroyed() || e.sender.id !== liveWindow.webContents.id) {
+      throw new Error('refused: not the binder window')
+    }
+  }
+  ipcMain.handle('live:write-mode:get', async (e) => {
+    assertBinderWindow(e)
+    return currentAgentWriteMode()
+  })
+  ipcMain.handle('live:write-mode:set', async (e, mode: unknown) => {
+    assertBinderWindow(e)
+    return setAgentWriteMode(mode)
+  })
+  ipcMain.handle('live:approvals:get', (e) => {
+    assertBinderWindow(e)
+    return liveApprovals.view()
+  })
+  ipcMain.handle('live:approvals:decide', (e, id: unknown, decision: unknown) => {
+    assertBinderWindow(e)
+    return liveApprovals.decide(id, decision)
+  })
+  ipcMain.on('live:binder-changed', (e, revision: unknown, documentId: unknown) => {
+    // Sent, not invoked: a throw here would have no caller to reach.
+    if (!trustedWebContents.has(e.sender.id) || e.sender.id !== liveWindow?.webContents.id) return
+    if (typeof revision === 'number' && typeof documentId === 'string') {
+      liveApprovals.binderChanged(revision, documentId)
+    }
   })
 
   ipcMain.handle('engine:ping', (event) => {
@@ -1866,10 +2006,13 @@ function createWindow(): void {
   liveWindowReady = false
   liveWindowBlock = null
   win.webContents.on('did-start-loading', () => {
-    if (liveWindow === win) liveWindowReady = false
+    if (liveWindow !== win) return
+    liveWindowReady = false
+    liveApprovals.close('The binder window reloaded.')
   })
   win.webContents.once('destroyed', () => {
     trustedWebContents.delete(windowContentsId)
+    if (liveWindow === win) liveApprovals.close('The binder window closed.')
     rejectLiveRequests(windowContentsId, 'the binder window closed')
   })
 
@@ -2012,6 +2155,7 @@ function createWindow(): void {
   const startClosing = (): void => {
     liveWindowReady = false
     liveWindowBlock = 'the binder window is closing; retry after reopening the binder and enabling live access'
+    liveApprovals.close('The binder window closed.')
     rejectLiveRequests(windowContentsId, liveWindowBlock)
   }
 

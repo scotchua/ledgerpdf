@@ -1,8 +1,8 @@
 /**
  * Preferences that belong to the person, not to any one binder.
  *
- * Right now that is the preparer's initials and the preferred placement size
- * for each mark tool.
+ * Right now that is the preparer's initials, the preferred placement size for
+ * each mark tool, and whether agents must ask before changing the open binder.
  *
  * They used to live only on `session.reviewer`, which made them a property of
  * the DOCUMENT. That is the wrong home. Initials identify who did the work, and
@@ -25,6 +25,7 @@
 import { mkdir, readFile } from 'node:fs/promises'
 import path from 'node:path'
 import { atomicWriteJson } from './persistence'
+import { normalizeAgentWriteMode, type AgentWriteMode } from '../shared/live-approval'
 
 /** Initials are a short stamp on a page, not a name field. */
 export const MAX_INITIALS = 4
@@ -32,6 +33,8 @@ export const MAX_INITIALS = 4
 interface Preferences {
   preparerInitials?: string
   markSizes?: Record<string, number>
+  /** 'direct' or 'ask'. Absent until the person chooses; see normalizeAgentWriteMode. */
+  agentWrites?: string
 }
 
 const MARK_SIZE_MIN = 10
@@ -79,9 +82,11 @@ export function normalizeMarkSizes(value: unknown): Record<string, number> {
 async function readPreferences(userDataDir: string): Promise<Preferences> {
   try {
     const raw: unknown = JSON.parse(await readFile(file(userDataDir), 'utf8'))
-    return raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Preferences) : {}
-  } catch {
-    return {}
+    return raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Preferences) : { agentWrites: 'ask' }
+  } catch (error) {
+    // No file is a first run. A file that cannot be read may have said "ask me
+    // first", so losing it must not quietly let agents write directly.
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? {} : { agentWrites: 'ask' }
   }
 }
 
@@ -108,6 +113,16 @@ export async function readPreparerInitials(userDataDir: string): Promise<string>
 
 export async function readMarkSizes(userDataDir: string): Promise<Record<string, number>> {
   return normalizeMarkSizes((await readPreferences(userDataDir)).markSizes)
+}
+
+/** Whether agent changes to the open binder apply at once or wait for this person. */
+export async function readAgentWriteMode(userDataDir: string): Promise<AgentWriteMode> {
+  return normalizeAgentWriteMode((await readPreferences(userDataDir)).agentWrites)
+}
+
+export async function writeAgentWriteMode(userDataDir: string, value: unknown): Promise<AgentWriteMode> {
+  const mode = normalizeAgentWriteMode(value ?? null)
+  return updatePreferences(userDataDir, (current) => ({ next: { ...current, agentWrites: mode }, result: mode }))
 }
 
 /**

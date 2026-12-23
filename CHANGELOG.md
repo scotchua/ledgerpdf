@@ -5,6 +5,23 @@ Versioning once a stable compatibility promise is published.
 
 ## [Unreleased]
 
+### Added
+
+- **Ask me before each change**, in Agent access. When it is on, every change an
+  agent makes to the open binder waits. A card names the agent, says what the
+  change would do and on which page, and you approve or reject that one change.
+  Until then the binder, its undo history, its journal and its saved file stay
+  as they were. The words come from comparing the two binders, not from the
+  agent. Reading is never held. The agent is told whether it was approved,
+  rejected, expired (after 5 minutes) or dropped, and a change that was not
+  approved can never apply later. If the binder changes while something waits,
+  that request is refused and the agent asks again. The card takes no focus;
+  ⇧⌘A (Ctrl+Shift+A on Windows) goes to it. The default is unchanged: agents you
+  let in write directly until you choose otherwise, and the choice is remembered.
+  An agent started before this version must be restarted to use it while asking
+  is on. While asking is on, an agent cannot refresh a cover memo in place; it
+  deletes the old cover page and adds a new one, each approved on its own.
+
 ### Page boxes in the print check
 
 - The desktop print check lists the media, crop, trim, bleed and art boxes in
@@ -32,6 +49,9 @@ Versioning once a stable compatibility promise is published.
   Tools sheet.
 ### Fixed
 
+- When an agent's change to the open binder is refused, the agent no longer
+  keeps the run number that change would have used. Another agent could be given
+  the same number, and undoing one agent's run could then remove the other's work.
 - Temporary print files are now cleaned up on a committed quit, within a limit.
   Print cleanup moved from a fire-and-forget `before-quit` hook into the one
   bounded `will-quit` wait that already releases binder working copies and

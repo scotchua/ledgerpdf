@@ -49,6 +49,9 @@ persistent standalone read/write access inside those folders. That approval
 remains in effect when live access is off and when LedgerPDF is closed, until you
 withdraw it.
 
+You can also choose **Ask me before each change**, so an agent's change to the
+open binder waits for your approval. This does not limit what an agent can read.
+
 Within approved folders, an MCP client can receive filenames and paths, embedded
 page text, OCR output, spreadsheet cell values, mark and tape metadata, and
 other binder content. This can include tax identifiers and other sensitive
