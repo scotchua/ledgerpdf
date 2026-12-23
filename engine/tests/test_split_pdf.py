@@ -15,6 +15,7 @@ import pypdfium2 as pdfium
 import pytest
 from reportlab.pdfgen.canvas import Canvas
 
+from workpaper_engine import split_pdf as split_pdf_module
 from workpaper_engine.binder import export_binder
 from workpaper_engine.split_pdf import SplitRefusal, safe_part_filename, split_pdf, split_pdf_info
 
@@ -759,6 +760,33 @@ def test_visible_attachment_icon_is_refused_in_plain_words_and_writes_nothing(tm
     with pytest.raises(SplitRefusal, match="Page 2 shows an attached file icon"):
         split_pdf({"path": str(src), "source_sha256": info["source_sha256"], "mode": "every_n",
                    "pages_per_part": 1, "output_dir": str(out_dir)}, apply=False)
+    assert list(out_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize("annots", ["hidden attachment", "not a list"])
+def test_attachment_icon_is_not_blamed_for_another_difference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, annots: str
+) -> None:
+    src = tmp_path / "other.pdf"
+    with pikepdf.Pdf.new() as pdf:
+        for _ in range(2):
+            pdf.add_blank_page(page_size=(300, 300))
+        attached = Dictionary(Type=Name("/Filespec"), F=String("note.txt"), EF=Dictionary(F=pdf.make_stream(b"note")))
+        pdf.pages[0].obj[Name("/Annots")] = Array([pdf.make_indirect(Dictionary(
+            Type=Name("/Annot"), Subtype=Name("/FileAttachment"), Rect=Array([50, 50, 70, 70]), F=2, FS=attached,
+        ))]) if annots == "hidden attachment" else 7
+        pdf.save(src)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    info = split_pdf_info({"path": str(src)})
+    # No two drawings ever match, so the pages differ for a reason that is not the attachment.
+    drawn = iter(range(1000))
+    monkeypatch.setattr(split_pdf_module, "_render_digest", lambda *_: next(drawn))
+    with pytest.raises(SplitRefusal) as refused:
+        split_pdf({"path": str(src), "source_sha256": info["source_sha256"], "mode": "every_n",
+                   "pages_per_part": 1, "output_dir": str(out_dir)}, apply=False)
+    assert refused.value.code == "SPLIT_VERIFY_FAILED"
+    assert "renders differently" in str(refused.value)
     assert list(out_dir.iterdir()) == []
 
 

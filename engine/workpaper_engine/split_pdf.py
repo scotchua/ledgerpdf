@@ -986,13 +986,22 @@ def _pdfium_text(doc: pdfium.PdfDocument, index: int) -> str:
         page.close()
 
 
-def _pages_with_attachment_icons(pdf: pikepdf.Pdf) -> set[int]:
-    found: set[int] = set()
-    for i, page in enumerate(pdf.pages):
-        for annot in page.obj.get(Name("/Annots"), []):
-            if isinstance(annot, Dictionary) and annot.get(Name("/Subtype")) == Name("/FileAttachment"):
-                found.add(i)
-    return found
+def _attachment_icon_explains_difference(source_bytes: bytes, src_i: int, part_digest: Any) -> bool:
+    """Whether the source page looks like its split page once its attached file icons are gone."""
+    with _open(source_bytes) as source:
+        page = source.pages[src_i].obj
+        annots = page.get(Name("/Annots"))
+        if not isinstance(annots, Array):
+            return False
+        kept = [a for a in annots
+                if not (isinstance(a, Dictionary) and a.get(Name("/Subtype")) == Name("/FileAttachment"))]
+        if len(kept) == len(annots):
+            return False
+        page[Name("/Annots")] = Array(kept)
+        without_icons = BytesIO()
+        source.save(without_icons)
+    with pdfium.PdfDocument(without_icons.getvalue()) as doc:
+        return _render_digest(doc, src_i) == part_digest
 
 
 def _verify_part(
@@ -1066,10 +1075,9 @@ def _verify_part(
 
     with pdfium.PdfDocument(part_bytes) as part_doc:
         for out_i, src_i in enumerate(indices):
-            if _render_digest(src_doc, src_i) != _render_digest(part_doc, out_i):
-                with _open(source_bytes) as source:
-                    has_icon = src_i in _pages_with_attachment_icons(source)
-                if has_icon:
+            part_digest = _render_digest(part_doc, out_i)
+            if _render_digest(src_doc, src_i) != part_digest:
+                if _attachment_icon_explains_difference(source_bytes, src_i, part_digest):
                     raise SplitRefusal(
                         "SPLIT_ATTACHMENT_ICON",
                         f"Page {src_i + 1} shows an attached file icon. Splitting removes attached files, which would "
