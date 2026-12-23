@@ -54,8 +54,14 @@ def peak_rss_mb(*, include_children: bool = False) -> float:
 
             counters = PROCESS_MEMORY_COUNTERS()
             counters.cb = ctypes.sizeof(counters)
-            handle = ctypes.windll.kernel32.GetCurrentProcess()
-            if ctypes.windll.psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
+            # Undeclared, the process handle is cut to 32 bits and the call fails.
+            current = ctypes.windll.kernel32.GetCurrentProcess
+            current.argtypes = []
+            current.restype = wintypes.HANDLE
+            read = ctypes.windll.psapi.GetProcessMemoryInfo
+            read.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD]
+            read.restype = wintypes.BOOL
+            if read(current(), ctypes.byref(counters), counters.cb):
                 return round(counters.PeakWorkingSetSize / (1024.0 * 1024.0), 2)
         except Exception:
             return 0.0

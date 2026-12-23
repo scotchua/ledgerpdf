@@ -215,7 +215,7 @@ def test_edr3_requested_color_change_still_applies_and_requests_cannot_write_ope
 
 
 def test_edr3_color_operands_that_round_twice_are_not_refused():
-    src = _mk_pdf(b"0.123451 0.00005 0.99995 0 k BT /F1 24 Tf 72 700 Td (HHHH rent paid) Tj ET")
+    src = _mk_pdf(b"0.123449 0.00005 0.99995 0 k BT /F1 24 Tf 72 700 Td (HHHH rent paid) Tj ET")
     p = _first_para(src, "HHHH")
     out, _ = replace_paragraph_bytes(src, 0, p.id, "HHHH rent")
     assert b"0.12345 0.00005 0.99995 0 k" in _content(out).rsplit(b"BT", 1)[1]

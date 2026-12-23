@@ -177,6 +177,37 @@ def test_di014_macos_ru_maxrss_bytes_vs_linux_kib_units() -> None:
     assert ru_maxrss_to_mb(104_857_600, "darwin") < 1000.0
 
 
+def test_di014_windows_peak_memory_passes_a_full_width_process_handle(monkeypatch) -> None:
+    """DI-014: an undeclared handle is cut to 32 bits, and the reading was then always zero."""
+    import ctypes
+    from ctypes import wintypes
+    from types import SimpleNamespace
+
+    from workpaper_engine.document_intelligence import platform_utils
+
+    class Call:
+        argtypes = restype = None
+
+        def __init__(self, body):
+            self.body = body
+
+        def __call__(self, *args):
+            return self.body(*args)
+
+    def fill(_handle, counters, _size):
+        counters._obj.PeakWorkingSetSize = 100 * 1024 * 1024
+        return 1
+
+    current, read = Call(lambda: 2**64 - 1), Call(fill)
+    monkeypatch.setattr(platform_utils, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(
+        kernel32=SimpleNamespace(GetCurrentProcess=current),
+        psapi=SimpleNamespace(GetProcessMemoryInfo=read)), raising=False)
+    assert platform_utils.peak_rss_mb() == 100.0
+    assert current.restype is wintypes.HANDLE
+    assert read.argtypes[0] is wintypes.HANDLE
+
+
 def test_di007_cross_platform_sha256sums_canonical_path_and_libreoffice_lookup() -> None:
     """DI-007: Pure-Python SHA256SUMS verifier, symlink canonicalization, and env-overridable LibreOffice lookup."""
     with tempfile.TemporaryDirectory() as td:
