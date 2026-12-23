@@ -309,7 +309,7 @@ def test_sp5_preserves_in_part_links_and_bookmarks_removes_cross_part(tmp_path: 
     assert prev["parts"][0]["omitted_bookmarks"] == 0
     assert prev["kept_bookmarks"] == 3
     assert prev["omitted_bookmarks"] == 0
-    assert any("cross-part link" in w for w in prev["warnings"])
+    assert any("link(s) will be removed" in w and "another part" in w for w in prev["warnings"])
     assert not any("bookmark" in w.lower() and "removed" in w.lower() for w in prev["warnings"])
 
     applied = split_pdf(
@@ -737,3 +737,44 @@ def test_spl7_refuses_direct_v_signatures_inherited_and_widgetless(tmp_path: Pat
     with pytest.raises(SplitRefusal) as exc_b:
         split_pdf_info({"path": str(nowidget_sig)})
     assert exc_b.value.code == "SPLIT_SIGNED_PDF"
+
+
+def test_visible_attachment_icon_is_refused_in_plain_words_and_writes_nothing(tmp_path: Path) -> None:
+    src = tmp_path / "icon.pdf"
+    with pikepdf.Pdf.new() as pdf:
+        for _ in range(2):
+            pdf.add_blank_page(page_size=(300, 300))
+        look = pdf.make_stream(b"1 0 0 rg 0 0 20 20 re f")
+        look[Name("/Type")] = Name("/XObject")
+        look[Name("/Subtype")] = Name("/Form")
+        look[Name("/BBox")] = Array([0, 0, 20, 20])
+        attached = Dictionary(Type=Name("/Filespec"), F=String("note.txt"), EF=Dictionary(F=pdf.make_stream(b"note")))
+        pdf.pages[1].obj[Name("/Annots")] = Array([pdf.make_indirect(Dictionary(
+            Type=Name("/Annot"), Subtype=Name("/FileAttachment"), Rect=Array([50, 50, 70, 70]),
+            F=4, FS=attached, AP=Dictionary(N=look)))])
+        pdf.save(src)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    info = split_pdf_info({"path": str(src)})
+    with pytest.raises(SplitRefusal, match="Page 2 shows an attached file icon"):
+        split_pdf({"path": str(src), "source_sha256": info["source_sha256"], "mode": "every_n",
+                   "pages_per_part": 1, "output_dir": str(out_dir)}, apply=False)
+    assert list(out_dir.iterdir()) == []
+
+
+def test_removed_email_link_is_not_described_as_a_link_to_another_part(tmp_path: Path) -> None:
+    src = tmp_path / "mail.pdf"
+    with pikepdf.Pdf.new() as pdf:
+        for _ in range(2):
+            pdf.add_blank_page(page_size=(300, 300))
+        pdf.pages[0].obj[Name("/Annots")] = Array([pdf.make_indirect(Dictionary(
+            Type=Name("/Annot"), Subtype=Name("/Link"), Rect=Array([50, 50, 70, 70]), Border=Array([0, 0, 0]),
+            A=Dictionary(S=Name("/URI"), URI=String("mailto:someone@example.test"))))])
+        pdf.save(src)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    info = split_pdf_info({"path": str(src)})
+    prev = split_pdf({"path": str(src), "source_sha256": info["source_sha256"], "mode": "every_n",
+                      "pages_per_part": 1, "output_dir": str(out_dir)}, apply=False)
+    assert prev["omitted_links"] == 1
+    assert any("email address" in w and "cross-part" not in w for w in prev["warnings"])

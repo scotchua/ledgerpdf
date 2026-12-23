@@ -986,6 +986,15 @@ def _pdfium_text(doc: pdfium.PdfDocument, index: int) -> str:
         page.close()
 
 
+def _pages_with_attachment_icons(pdf: pikepdf.Pdf) -> set[int]:
+    found: set[int] = set()
+    for i, page in enumerate(pdf.pages):
+        for annot in page.obj.get(Name("/Annots"), []):
+            if isinstance(annot, Dictionary) and annot.get(Name("/Subtype")) == Name("/FileAttachment"):
+                found.add(i)
+    return found
+
+
 def _verify_part(
     source_bytes: bytes,
     src_doc: pdfium.PdfDocument,
@@ -1058,6 +1067,14 @@ def _verify_part(
     with pdfium.PdfDocument(part_bytes) as part_doc:
         for out_i, src_i in enumerate(indices):
             if _render_digest(src_doc, src_i) != _render_digest(part_doc, out_i):
+                with _open(source_bytes) as source:
+                    has_icon = src_i in _pages_with_attachment_icons(source)
+                if has_icon:
+                    raise SplitRefusal(
+                        "SPLIT_ATTACHMENT_ICON",
+                        f"Page {src_i + 1} shows an attached file icon. Splitting removes attached files, which would "
+                        "change how the page looks. Remove the attachment from a copy, then split that copy.",
+                    )
                 raise SplitRefusal("SPLIT_VERIFY_FAILED", f"Page {src_i + 1} renders differently in its split output.")
             if _pdfium_text(src_doc, src_i) != _pdfium_text(part_doc, out_i):
                 raise SplitRefusal("SPLIT_VERIFY_FAILED", f"Page {src_i + 1} extracted text differs in its split output.")
@@ -1295,7 +1312,7 @@ def split_pdf(
     total_omitted_bms = max(0, total_source_bms - total_kept_bms)
 
     if total_omitted_links > 0:
-        warnings.append(f"{total_omitted_links} cross-part link(s) point outside their part and will be removed.")
+        warnings.append(f"{total_omitted_links} link(s) will be removed because they open another part, another file, or a link type that splitting does not keep, such as an email address.")
     if total_omitted_bms > 0:
         warnings.append(f"{total_omitted_bms} bookmark(s) have no page destination in any output file and will be removed.")
     if total_detached_replies > 0:

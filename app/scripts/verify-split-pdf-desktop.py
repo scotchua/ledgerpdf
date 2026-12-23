@@ -136,7 +136,7 @@ def main() -> int:
             assert "sample.pdf" in card_text, f"Missing source PDF name in proposal card: {card_text}"
             assert "handoff-out" in card_text, f"Missing output folder name in proposal card: {card_text}"
             assert card.locator(".split-pdf-handoff-files li").count() == 2, f"Expected 2 planned files in card: {card_text}"
-            assert "cross-part link" in card_text.lower(), f"Missing preview warning in proposal card: {card_text}"
+            assert "link(s) will be removed" in card_text.lower(), f"Missing preview warning in proposal card: {card_text}"
 
             page.locator(".split-pdf-choose-src").click()
             page.locator(".split-pdf-controls .split-pdf-meta").wait_for(timeout=15000)

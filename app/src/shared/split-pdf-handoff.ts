@@ -75,7 +75,7 @@ export function splitProposalDigest(
     potentialLosses: freshPreview.will_strip_binder_session
       ? ['Embedded editable LedgerPDF binder session will be stripped']
       : freshPreview.omitted_links > 0 || freshPreview.omitted_bookmarks > 0
-        ? [`${freshPreview.omitted_links} cross-part link(s), ${freshPreview.omitted_bookmarks} cross-part bookmark(s) removed`]
+        ? [`${freshPreview.omitted_links} link(s), ${freshPreview.omitted_bookmarks} bookmark(s) removed`]
         : [],
     warnings: freshPreview.warnings,
     requiredConfirmations: freshPreview.will_strip_binder_session ? ['confirm_strip_session'] : [],
