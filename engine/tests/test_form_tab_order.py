@@ -55,7 +55,7 @@ def test_list_follows_the_authors_order_not_creation_order(tmp_path):
     ])
     assert _listed(out, 0) == ["filing_status", "preparer_sig"]
     assert _listed(out, 1) == ["reviewed", "doubled_revenue"]
-    assert _tabs(out, 0) == _tabs(out, 1) == Name("/W")
+    assert _tabs(out, 0) is None and _tabs(out, 1) is None
 
 
 @pytest.mark.parametrize("rotate", [0, 90, 180, 270])
@@ -87,7 +87,8 @@ def _foreign(tmp_path, tabs=None, *, tagged=()):
         page = pdf.pages[0].obj
         widgets = {str(widget.T): widget for widget in page.Annots}
         page[Name("/Annots")] = Array([widgets[name] for name in ("charlie", "alpha", "bravo")])
-        del page[Name("/Tabs")]
+        if Name("/Tabs") in page:
+            del page[Name("/Tabs")]
         if tabs:
             page[Name("/Tabs")] = Name(tabs)
         if tagged:
@@ -129,8 +130,28 @@ def test_an_existing_page_order_is_replaced_only_when_the_author_sets_one(tmp_pa
     assert _tabs(plain) == Name("/C")
     chosen = _author(source, tmp_path / "chosen.pdf",
                      [_field("delta", [0.1, 0.7, 0.25, 0.05], tab_index=0)])
-    assert _tabs(chosen) == Name("/W")
+    assert _tabs(chosen) is None
     assert _listed(chosen) == ["charlie", "alpha", "bravo", "delta"]
+
+
+@pytest.mark.parametrize("stated_in", ["header", "catalog"])
+def test_the_pdf_2_tab_order_value_is_written_only_into_pdf_2_files(tmp_path, stated_in):
+    new = [_field("delta", [0.1, 0.7, 0.25, 0.05], tab_index=0)]
+    for tabs in (None, "/R", "/C", "/W"):
+        folder = tmp_path / str(tabs).lstrip("/")
+        folder.mkdir()
+        older = _foreign(folder, tabs)
+        out = _author(older, folder / "older-out.pdf", new)
+        assert _tabs(out) is None
+        assert _listed(out) == ["charlie", "alpha", "bravo", "delta"]
+        newer = folder / "newer.pdf"
+        with pikepdf.open(older) as pdf:
+            if stated_in == "catalog":
+                pdf.Root[Name("/Version")] = Name("/2.0")
+            pdf.save(newer, **({"force_version": "2.0"} if stated_in == "header" else {}))
+        out = _author(newer, folder / "newer-out.pdf", new)
+        assert _tabs(out) == Name("/W")
+        assert _listed(out) == ["charlie", "alpha", "bravo", "delta"]
 
 
 def test_filling_other_fields_leaves_the_empty_signature_field_intact(tmp_path):
@@ -147,7 +168,7 @@ def test_filling_other_fields_leaves_the_empty_signature_field_intact(tmp_path):
     out = tmp_path / "filled.pdf"
     form_fill_apply({**command, "preview_id": preview["preview_id"], "output_path": str(out)})
     assert _listed(out) == ["client", "sign_here"]
-    assert _tabs(out) == Name("/W")
+    assert _tabs(out) is None
     with pikepdf.open(source) as before, pikepdf.open(out) as after:
         old = next(f for f in before.Root.AcroForm.Fields if f.T == String("sign_here"))
         new = next(f for f in after.Root.AcroForm.Fields if f.T == String("sign_here"))

@@ -40,7 +40,8 @@ Versioning once a stable compatibility promise is published.
 
 - The form field list, the author's field list and the tab numbers now follow
   the order a PDF reader's Tab key uses on each page, then page order.
-- A saved fillable PDF states the author's order with `/Tabs /W` (PDF 2.0).
+- A saved fillable PDF lists the fields in the author's order. A PDF 2.0 file
+  also states it with `/Tabs /W`, which earlier versions do not allow.
   Row and column order keep `/R` and `/C`; a page's existing `/S` is kept.
 - An empty signature field reads as a place to sign. LedgerPDF still does not sign.
 
