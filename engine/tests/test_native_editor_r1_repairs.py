@@ -169,6 +169,67 @@ def test_edr3_preserves_separation_indexed_and_cmyk_colors():
     assert b"0 1 1 0 k" in raw
 
 
+def _content(pdf_bytes: bytes) -> bytes:
+    with pikepdf.open(BytesIO(pdf_bytes)) as pdf:
+        c = pdf.pages[0].Contents
+        return b"\n".join(s.read_bytes() for s in (c if isinstance(c, Array) else [c]))
+
+
+@pytest.mark.parametrize("ops, expected", [
+    (b"1 0 0 0 k", b"1 0 0 0 k"),
+    (b"0.2 0.3 0.9 0.1 k", b"0.2 0.3 0.9 0.1 k"),
+    (b"/DeviceCMYK cs 1 0 0 0 sc", b"1 0 0 0 sc"),
+])
+@pytest.mark.parametrize("how", ["replace", "insert", "delete", "spans"])
+def test_edr3_edited_text_is_drawn_in_its_original_color(ops, expected, how):
+    src = _mk_pdf(ops + b" BT /F1 24 Tf 72 700 Td (HHHH rent paid) Tj ET")
+    p = _first_para(src, "HHHH")
+    if how == "replace":
+        out, _ = replace_paragraph_bytes(src, 0, p.id, "HHHH rent")
+    elif how == "insert":
+        out, _ = insert_in_paragraph_bytes(src, 0, p.id, 0, "H", allow_expand_into_clear_space=True)
+    elif how == "delete":
+        out, _ = delete_in_paragraph_bytes(src, 0, p.id, 9, 14)
+    else:
+        # What a caller sends back after reading the paragraph: the rounded public color.
+        rgb = [round(c, 4) for c in p.color_rgb]
+        out, _ = replace_paragraph_bytes(src, 0, p.id, spans=[{"text": "HHHH rent", "colorRgb": rgb}])
+    # The operators next to the new text decide its color. The old ones also stay earlier in the page.
+    drawn = _content(out).rsplit(b"BT", 1)[1]
+    assert expected in drawn and b" rg" not in drawn
+
+    def ink(b: bytes) -> list[int]:
+        px = _render_rgb(b, scale=2).reshape(-1, 3).astype(int)
+        return px[px.sum(axis=1).argmin()].tolist()
+
+    assert max(abs(a - b) for a, b in zip(ink(src), ink(out))) <= 2
+
+
+def test_edr3_requested_color_change_still_applies_and_requests_cannot_write_operators():
+    src = _mk_pdf(b"1 0 0 0 k BT /F1 24 Tf 72 700 Td (HHHH rent paid) Tj ET")
+    p = _first_para(src, "HHHH")
+    out, _ = replace_paragraph_bytes(src, 0, p.id, spans=[
+        {"text": "HHHH rent", "colorRgb": [1.0, 0.0, 0.0], "_colorOps": [["k", [0, 0, 0, 1]]]}])
+    drawn = _content(out).rsplit(b"BT", 1)[1]
+    assert b"1 0 0 rg" in drawn and b" k" not in drawn
+
+
+def test_edr3_save_is_refused_when_the_color_was_lost(monkeypatch):
+    from workpaper_engine.native_editor import paragraph_editor as pe
+    real = pe._emit_paragraph_operators
+
+    def lose_color(lines, *args, **kwargs):
+        emitted = real(lines, *args, **kwargs)
+        return [([0, 0, 0], pikepdf.Operator("rg")) if str(op) == "k" else (a, op) for a, op in emitted]
+
+    monkeypatch.setattr(pe, "_emit_paragraph_operators", lose_color)
+    src = _mk_pdf(b"1 0 0 0 k BT /F1 24 Tf 72 700 Td (HHHH rent paid) Tj ET")
+    p = _first_para(src, "HHHH")
+    with pytest.raises(NativeEditRefusal) as exc:
+        replace_paragraph_bytes(src, 0, p.id, "HHHH rent")
+    assert exc.value.code == "TEXT_STYLE_CHANGED"
+
+
 def test_edr4_unencoded_helvetica_supports_accents_bullets_and_euro(tmp_path: Path):
     src = _mk_pdf(b"BT /F1 14 Tf 72 700 Td (The quick brown fox jumps over it) Tj ET")
     p = _first_para(src, "quick")

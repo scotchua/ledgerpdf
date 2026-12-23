@@ -310,6 +310,7 @@ def _wrap_paragraph_block(
                 and merged_segs[-1].plan.font_resource == seg.plan.font_resource
                 and abs(merged_segs[-1].font_size_pt - seg.font_size_pt) < 0.01
                 and merged_segs[-1].color_rgb == seg.color_rgb
+                and merged_segs[-1].color_ops == seg.color_ops
                 and abs(merged_segs[-1].alpha - seg.alpha) < 0.01
             ):
                 merged_segs[-1] = _StyledSegment(
@@ -318,9 +319,12 @@ def _wrap_paragraph_block(
                     font_size_pt=seg.font_size_pt,
                     color_rgb=seg.color_rgb,
                     alpha=seg.alpha,
+                    color_ops=seg.color_ops,
                 )
             else:
-                merged_segs.append(_StyledSegment(tok, seg.plan, seg.font_size_pt, seg.color_rgb, seg.alpha))
+                merged_segs.append(
+                    _StyledSegment(tok, seg.plan, seg.font_size_pt, seg.color_rgb, seg.alpha, seg.color_ops)
+                )
 
         line_w = sum(_measure_token(s.text, s) for s in merged_segs)
         max_fs = max((s.font_size_pt for s in merged_segs), default=default_seg.font_size_pt)
@@ -1347,7 +1351,10 @@ def _validate_style_span(span: InlineStyleSpan) -> InlineStyleSpan:
 def _diff_new_text_onto_spans(para: Paragraph, new_text: str) -> list[InlineStyleSpan] | None:
     """When a paragraph has mixed inline styles, preserve untouched styled spans across plain new_text edits."""
     orig_spans = extract_paragraph_spans(para)
-    distinct = {(sp.font_resource, round(sp.font_size_pt, 2), sp.color_rgb, round(sp.alpha, 3)) for sp in orig_spans}
+    distinct = {
+        (sp.font_resource, round(sp.font_size_pt, 2), sp.color_rgb, sp.color_ops, round(sp.alpha, 3))
+        for sp in orig_spans
+    }
     if len(distinct) <= 1:
         return None
     orig_full = "".join(sp.text for sp in orig_spans)
@@ -1403,6 +1410,55 @@ def _diff_new_text_onto_spans(para: Paragraph, new_text: str) -> list[InlineStyl
     return out
 
 
+def _color_ops_for_span(
+    para: Paragraph,
+    span_spec: dict[str, Any],
+    rgb: tuple[float, float, float],
+) -> tuple[tuple[str, tuple[Any, ...]], ...]:
+    """Return the page's own color operators when a span keeps a color the paragraph already uses.
+
+    `_colorOps` is set only by this module, always as a tuple. A JSON request can carry lists
+    but never a tuple, so a caller cannot use it to write operators into the page.
+    """
+    internal = span_spec.get("_colorOps")
+    if isinstance(internal, tuple):
+        return internal
+    if "colorRgb" not in span_spec:
+        return para.color_ops
+    # Public color values are rounded to four places, so allow for that rounding.
+    for sp in extract_paragraph_spans(para):
+        if sp.color_ops and all(abs(a - b) <= 0.0001 for a, b in zip(sp.color_rgb, rgb)):
+            return sp.color_ops
+    return ()
+
+
+def _normalized_color_ops(
+    color_ops: tuple[tuple[str, tuple[Any, ...]], ...],
+    rgb: tuple[float, float, float],
+) -> tuple[tuple[str, tuple[Any, ...]], ...]:
+    source = color_ops or (("rg", tuple(round(c, 4) for c in rgb)),)
+    return tuple((op, tuple(a if isinstance(a, str) else round(float(a), 4) for a in args)) for op, args in source)
+
+
+def _require_saved_styles(lines: list[_WrappedLine], check_model: PageModel) -> None:
+    """Refuse when the saved page does not show the edited text in the expected color and size."""
+    saved = [
+        ("".join(r.text.split()), _normalized_color_ops(r.color_ops, r.color_rgb), r.font_size_pt)
+        for r in check_model.runs
+    ]
+    for wline in lines:
+        for seg in wline.segments:
+            want = "".join(seg.text.split())
+            if not want:
+                continue
+            color = _normalized_color_ops(seg.color_ops, seg.color_rgb)
+            if not any(want in text and color == ops and abs(size - seg.font_size_pt) < 0.05 for text, ops, size in saved):
+                raise NativeEditRefusal(
+                    "TEXT_STYLE_CHANGED",
+                    "The saved text did not keep its expected color and size, so nothing was written.",
+                )
+
+
 def _apply_spans_or_text(
     para: Paragraph,
     new_text: str | None,
@@ -1416,6 +1472,7 @@ def _apply_spans_or_text(
                 raise NativeEditRefusal("INVALID_STYLE", "colorRgb must be a 3-element [r, g, b] array.")
             fs = float(sp.get("fontSizePt") if sp.get("fontSizePt") is not None else para.font_size_pt)
             al = float(sp.get("alpha") if sp.get("alpha") is not None else para.alpha)
+            rgb = (float(raw_rgb[0]), float(raw_rgb[1]), float(raw_rgb[2]))
             out.append(
                 _validate_style_span(
                     InlineStyleSpan(
@@ -1423,8 +1480,9 @@ def _apply_spans_or_text(
                         font_resource=str(sp.get("fontResource") or para.primary_font_resource),
                         font_base=para.primary_font_base,
                         font_size_pt=fs,
-                        color_rgb=(float(raw_rgb[0]), float(raw_rgb[1]), float(raw_rgb[2])),
+                        color_rgb=rgb,
                         alpha=al,
+                        color_ops=_color_ops_for_span(para, sp, rgb),
                     )
                 )
             )
@@ -1519,7 +1577,7 @@ def replace_paragraph_bytes(
         wrapped_lines: list[_WrappedLine] = []
         cur_y = first_baseline_y
         default_seg = styled_segments[0] if styled_segments else _StyledSegment(
-            "", plans_cache[para.primary_font_resource], para.font_size_pt, para.color_rgb, para.alpha
+            "", plans_cache[para.primary_font_resource], para.font_size_pt, para.color_rgb, para.alpha, para.color_ops
         )
 
         alignment_changed = alignment is not None and alignment != para.alignment
@@ -1753,6 +1811,7 @@ def replace_paragraph_bytes(
         )
         with pikepdf.open(BytesIO(out_bytes)) as check_pdf:
             check_model = inspect_page(check_pdf, page_index)
+            _require_saved_styles(wrapped_lines, check_model)
             extracted_norm = " ".join(p.text for p in check_model.paragraphs).replace("\n", " ")
             for tok in after_joined.split():
                 if len(tok) >= 2 and tok not in extracted_norm and tok not in " ".join(r.text for r in check_model.runs):
@@ -1798,6 +1857,7 @@ def _offset_to_span_edits(para: Paragraph, start: int, end: int, replacement: st
                     "fontResource": sp.font_resource,
                     "fontSizePt": sp.font_size_pt,
                     "colorRgb": list(sp.color_rgb),
+                    "_colorOps": sp.color_ops,
                     "alpha": sp.alpha,
                 })
         else:
@@ -1813,6 +1873,7 @@ def _offset_to_span_edits(para: Paragraph, start: int, end: int, replacement: st
                     "fontResource": sp.font_resource,
                     "fontSizePt": sp.font_size_pt,
                     "colorRgb": list(sp.color_rgb),
+                    "_colorOps": sp.color_ops,
                     "alpha": sp.alpha,
                 })
         pos = sp_end
@@ -1823,6 +1884,7 @@ def _offset_to_span_edits(para: Paragraph, start: int, end: int, replacement: st
             "fontResource": ref.font_resource,
             "fontSizePt": ref.font_size_pt,
             "colorRgb": list(ref.color_rgb),
+            "_colorOps": ref.color_ops,
             "alpha": ref.alpha,
         })
     return out
@@ -1924,6 +1986,7 @@ def join_paragraphs_bytes(
             font_size_pt=joined_spans[-1].font_size_pt,
             color_rgb=joined_spans[-1].color_rgb,
             alpha=joined_spans[-1].alpha,
+            color_ops=joined_spans[-1].color_ops,
         )
     all_spans = [
         {
@@ -1931,6 +1994,7 @@ def join_paragraphs_bytes(
             "fontResource": s.font_resource,
             "fontSizePt": s.font_size_pt,
             "colorRgb": list(s.color_rgb),
+            "_colorOps": s.color_ops,
             "alpha": s.alpha,
         }
         for s in (joined_spans + p2_spans)

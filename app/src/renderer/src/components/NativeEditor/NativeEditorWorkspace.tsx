@@ -13,6 +13,8 @@ import {
   type NativeEditorViewMode
 } from '../../../../shared/native-editor'
 
+const UNFINISHED_TEXTBOX = 'Add or cancel the new text box before you preview or save.'
+
 function paragraphEditableText(p: NativeEditorParagraph): string {
   return p.flowText ?? p.text.replace(/\n+/g, ' ')
 }
@@ -463,6 +465,10 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
 
   const handlePreview = async (): Promise<void> => {
     if (!source || !inspectData || operations.length === 0 || busy) return
+    if (newTextboxDraft) {
+      setError(UNFINISHED_TEXTBOX)
+      return
+    }
     const reqId = ++previewReqIdRef.current
     const opsSnapshot = JSON.stringify(operations)
     const opsCopy = operations.map((op) => ({ ...op }))
@@ -516,6 +522,10 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
 
   const handleSaveCopy = async (): Promise<void> => {
     if (!source || !inspectData || !preview || !isPreviewCurrent || busy) return
+    if (newTextboxDraft) {
+      setError(UNFINISHED_TEXTBOX)
+      return
+    }
     if (requiresEvidenceAcknowledgment && !evidenceAcknowledged) return
     setSaveBusy(true)
     setError(null)

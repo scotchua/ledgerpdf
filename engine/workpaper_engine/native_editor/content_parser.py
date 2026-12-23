@@ -1527,10 +1527,7 @@ def inspect_page(pdf: pikepdf.Pdf, page_index: int) -> PageModel:
             elif op_name in ("sc", "scn"):
                 gstate.fill_rgb = _apply_color_components(gstate.fill_cs, operands, gstate.fill_rgb, res_dict, gstate.fill_cs_raw)
                 frozen_sc = tuple(str(x) if isinstance(x, Name) else float(_num(x)) for x in operands)
-                if gstate.fill_cs_raw and gstate.fill_cs_raw not in ("/DeviceRGB", "/DeviceGray", "/DeviceCMYK"):
-                    gstate.fill_color_ops = (("cs", (gstate.fill_cs_raw,)), (op_name, frozen_sc))
-                else:
-                    gstate.fill_color_ops = ((op_name, frozen_sc),)
+                gstate.fill_color_ops = (("cs", (gstate.fill_cs_raw,)), (op_name, frozen_sc))
             elif op_name in ("SC", "SCN"):
                 gstate.stroke_rgb = _apply_color_components(gstate.stroke_cs, operands, gstate.stroke_rgb, res_dict, "")
             elif op_name == "BMC" and len(operands) >= 1:

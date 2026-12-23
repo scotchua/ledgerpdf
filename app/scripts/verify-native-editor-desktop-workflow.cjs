@@ -330,6 +330,10 @@ async function run(win) {
     setter.call(ta, 'New editable text');
     ta.dispatchEvent(new Event('input', { bubbles: true }));
   })()`)
+  // A half-typed box must hold up the preview instead of being left out of it.
+  await clickButtonByText('Preview Changes')
+  await until(`document.body.innerText.includes('Add or cancel the new text box before you preview or save.')`, 'unfinished text box refusal')
+  assert.equal(await evaluate(`document.body.innerText.includes('Preview verified and ready to save.')`), false)
   await clickButtonByText('Add Text Box')
   await until(`document.body.innerText.includes('2 pending operation(s) queued')`, '2 ops queued')
 
