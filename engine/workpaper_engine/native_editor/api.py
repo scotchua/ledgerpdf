@@ -509,16 +509,23 @@ def _assert_output_in_approved_roots(out_path: str, approved_roots: list[str] | 
     import os
     if not isinstance(approved_roots, list) or not approved_roots:
         raise NativeEditRefusal("PATH_OUTSIDE_ROOT", "approved_output_roots must be a non-empty list of folders.")
-    real_out = os.path.realpath(os.path.dirname(os.path.abspath(out_path)))
+    if not isinstance(out_path, str) or not out_path or "\x00" in out_path or not os.path.isabs(out_path):
+        raise NativeEditRefusal("PATH_OUTSIDE_ROOT", "Output destination must be a valid absolute path.")
+    if os.path.islink(out_path):
+        raise NativeEditRefusal("PATH_OUTSIDE_ROOT", "Output destination cannot be a symlink.")
+    abs_out = os.path.abspath(out_path)
+    real_dir = os.path.realpath(os.path.dirname(abs_out))
+    real_file = os.path.realpath(abs_out)
     for root in approved_roots:
         if not isinstance(root, str) or not root.strip():
             continue
         real_root = os.path.realpath(root)
         try:
-            common = os.path.commonpath([real_root, real_out])
+            dir_ok = os.path.commonpath([real_root, real_dir]) == real_root
+            file_ok = os.path.commonpath([real_root, real_file]) == real_root
         except ValueError:
             continue
-        if common == real_root:
+        if dir_ok and file_ok:
             return
     raise NativeEditRefusal("PATH_OUTSIDE_ROOT", "Output destination resolves outside the approved folders.")
 

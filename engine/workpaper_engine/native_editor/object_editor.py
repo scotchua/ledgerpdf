@@ -67,25 +67,54 @@ def _decode_and_embed_image(pdf: pikepdf.Pdf, image_bytes: bytes) -> tuple[pikep
             img.load()
 
             if is_jpeg:
-                # Pass-through raw JPEG bytes without recompression!
+                # EDR-24: Transpose EXIF-rotated JPEGs cleanly; add Adobe APP14 CMYK /Decode [1 0 1 0 1 0 1 0].
                 mode = img.mode
-                if mode == "L":
-                    cs = Name("/DeviceGray")
-                    cs_label = "DeviceGray"
-                elif mode == "CMYK":
-                    cs = Name("/DeviceCMYK")
-                    cs_label = "DeviceCMYK"
+                exif_orient = 1
+                try:
+                    exif_orient = int(img.getexif().get(0x112, 1))
+                except Exception:
+                    exif_orient = 1
+                if exif_orient != 1:
+                    from PIL import ImageOps
+                    fixed = ImageOps.exif_transpose(img)
+                    w, h = fixed.size
+                    rebuf = BytesIO()
+                    if fixed.mode == "L":
+                        fixed.save(rebuf, format="JPEG", quality=95)
+                        cs = Name("/DeviceGray")
+                        cs_label = "DeviceGray"
+                    elif fixed.mode == "CMYK":
+                        fixed.save(rebuf, format="JPEG", quality=95)
+                        cs = Name("/DeviceCMYK")
+                        cs_label = "DeviceCMYK"
+                    else:
+                        fixed.convert("RGB").save(rebuf, format="JPEG", quality=95)
+                        cs = Name("/DeviceRGB")
+                        cs_label = "DeviceRGB"
+                    jpeg_bytes = rebuf.getvalue()
+                    is_adobe_cmyk = cs == Name("/DeviceCMYK") and (b"Adobe" in jpeg_bytes[:2048])
                 else:
-                    cs = Name("/DeviceRGB")
-                    cs_label = "DeviceRGB"
+                    if mode == "L":
+                        cs = Name("/DeviceGray")
+                        cs_label = "DeviceGray"
+                    elif mode == "CMYK":
+                        cs = Name("/DeviceCMYK")
+                        cs_label = "DeviceCMYK"
+                    else:
+                        cs = Name("/DeviceRGB")
+                        cs_label = "DeviceRGB"
+                    jpeg_bytes = image_bytes
+                    is_adobe_cmyk = mode == "CMYK" and (bool(img.info.get("adobe")) or b"Adobe" in image_bytes[:2048])
                 xobj_ref = pdf.make_indirect(Stream(pdf, b""))
-                xobj_ref.write(image_bytes, filter=Name("/DCTDecode"))
+                xobj_ref.write(jpeg_bytes, filter=Name("/DCTDecode"))
                 xobj_ref[Name("/Type")] = Name("/XObject")
                 xobj_ref[Name("/Subtype")] = Name("/Image")
                 xobj_ref[Name("/Width")] = w
                 xobj_ref[Name("/Height")] = h
                 xobj_ref[Name("/ColorSpace")] = cs
                 xobj_ref[Name("/BitsPerComponent")] = 8
+                if is_adobe_cmyk:
+                    xobj_ref[Name("/Decode")] = Array([1, 0, 1, 0, 1, 0, 1, 0])
                 return xobj_ref, w, h, cs_label, False
 
             # PNG handling (with alpha SMask extraction when RGBA, LA, or palette transparency)
@@ -107,6 +136,12 @@ def _decode_and_embed_image(pdf: pikepdf.Pdf, image_bytes: bytes) -> tuple[pikep
                 cs = Name("/DeviceRGB")
                 cs_label = "DeviceRGB"
                 raw_pixels = rgb_bytes
+            elif img.mode in ("I;16", "I;16B", "I;16L", "I"):
+                import numpy as np
+                arr16 = np.asarray(img, dtype=np.uint32)
+                raw_pixels = np.clip(arr16 >> 8, 0, 255).astype(np.uint8).tobytes()
+                cs = Name("/DeviceGray")
+                cs_label = "DeviceGray"
             elif img.mode == "L":
                 cs = Name("/DeviceGray")
                 cs_label = "DeviceGray"
@@ -499,6 +534,11 @@ def transform_image_bytes(
         existing_meta = edit_objects.get(im.editable_object_id or "") if im.editable_object_id else None
         if existing_meta is None and image_id in edit_objects and edit_objects[image_id].get("kind") == "image":
             existing_meta = edit_objects[image_id]
+        native_translate_only = (
+            existing_meta is None
+            and ("dxPt" in patch or "dyPt" in patch)
+            and not any(k in patch for k in ("bbox", "xPt", "yPt", "widthPt", "heightPt", "scalePct", "rotationDeg", "flipH", "flipV", "crop"))
+        )
         if existing_meta:
             orig_bbox = list(existing_meta["bbox"])
             old_rot = float(existing_meta.get("rotationDeg", 0.0))
@@ -510,13 +550,18 @@ def transform_image_bytes(
             xname = existing_meta["xobjectName"]
             obj_id = existing_meta["id"]
         else:
+            # EDR-11: Preserve original orientation, mirror, clip, and opacity when moving a native image.
+            if im.nonrect_clip:
+                raise NativeEditRefusal("UNSUPPORTED_NATIVE_IMAGE_TRANSFORM", "Native images with non-rectangular clipping cannot be moved safely.")
+            if not native_translate_only and (im.clipped or abs(im.ctm[1]) > 1e-4 or abs(im.ctm[2]) > 1e-4 or im.ctm[0] < 0 or im.ctm[3] < 0):
+                raise NativeEditRefusal("UNSUPPORTED_NATIVE_IMAGE_TRANSFORM", "Rotated, mirrored, or clipped native images only support pure translation (dxPt/dyPt) without losing orientation or clip.")
             orig_bbox = im.bbox_visual.to_list()
             old_rot = 0.0
             crop = patch.get("crop")
             rot_deg = float(patch.get("rotationDeg", 0.0)) % 360.0
             flip_h = bool(patch.get("flipH", False))
             flip_v = bool(patch.get("flipV", False))
-            alpha = float(patch.get("alpha", 1.0))
+            alpha = float(patch.get("alpha", im.alpha))
             xname = im.resource_name
             obj_id = im.id
 
@@ -572,21 +617,47 @@ def transform_image_bytes(
         )
 
         ensure_own_resources(pdf, page_obj)
-        new_ops = _image_placement_ops(
-            page_obj,
-            geom,
-            user_unit,
-            xname,
-            new_bbox,
-            object_id=obj_id,
-            crop=crop,
-            rotation_deg=rot_deg,
-            flip_h=flip_h,
-            flip_v=flip_v,
-            alpha=alpha,
-            mcid=im.mcid,
-            mcid_tag="Figure",
-        )
+        if native_translate_only:
+            dx_v = _finite_float(patch.get("dxPt", 0.0), "INVALID_IMAGE_SIZE", "dxPt")
+            dy_v = _finite_float(patch.get("dyPt", 0.0), "INVALID_IMAGE_SIZE", "dyPt")
+            u0 = _visual_pt_to_user(geom, user_unit, 0.0, 0.0)
+            u1 = _visual_pt_to_user(geom, user_unit, dx_v, dy_v)
+            dx_u, dy_u = u1[0] - u0[0], u1[1] - u0[1]
+            a, b_, c, d, e, f = im.ctm
+            new_ctm = [round(a, 6), round(b_, 6), round(c, 6), round(d, 6), round(e + dx_u, 6), round(f + dy_u, 6)]
+            new_ops: list[tuple[list[Any], Operator]] = [
+                ([Name("/LedgerPDFObj"), Dictionary(Id=pikepdf.String(obj_id), Kind=Name("/Image"))], Operator("BDC")),
+                ([], Operator("q")),
+            ]
+            if alpha < 0.999:
+                gs_name = _ensure_alpha_extgstate(page_obj, alpha)
+                new_ops.append(([Name("/" + gs_name)], Operator("gs")))
+            for cr in im.clip_rects_user:
+                xs = [pt[0] + dx_u for pt in cr]
+                ys = [pt[1] + dy_u for pt in cr]
+                new_ops.append(([round(min(xs), 4), round(min(ys), 4), round(max(xs) - min(xs), 4), round(max(ys) - min(ys), 4)], Operator("re")))
+                new_ops.append(([], Operator("W")))
+                new_ops.append(([], Operator("n")))
+            new_ops.append((new_ctm, Operator("cm")))
+            new_ops.append(([Name("/" + xname)], Operator("Do")))
+            new_ops.append(([], Operator("Q")))
+            new_ops.append(([], Operator("EMC")))
+        else:
+            new_ops = _image_placement_ops(
+                page_obj,
+                geom,
+                user_unit,
+                xname,
+                new_bbox,
+                object_id=obj_id,
+                crop=crop,
+                rotation_deg=rot_deg,
+                flip_h=flip_h,
+                flip_v=flip_v,
+                alpha=alpha,
+                mcid=im.mcid,
+                mcid_tag="Figure",
+            )
 
         if existing_meta:
             if not strip_ledger_object_block(pdf, page_obj, obj_id, mcid=existing_meta.get("mcid"), replacement_ops=new_ops):
@@ -839,8 +910,12 @@ def insert_vector_bytes(
         geom, _media, user_unit = resolve_page_geometry(page_obj)
         edit_objects = read_page_edit_objects(page_obj)
         if object_id is None:
-            seed = f"vec:{page_index}:{len(edit_objects)}:{spec.get('shape')}:{spec.get('bbox') or spec.get('points')}"
-            object_id = f"vec_{sha256(seed.encode()).hexdigest()[:12]}"
+            seed = f"vec:{page_index}:{sorted(edit_objects.keys())}:{spec.get('shape')}:{spec.get('bbox') or spec.get('points') or (spec.get('x1Pt'), spec.get('y1Pt'), spec.get('x2Pt'), spec.get('y2Pt'))}:{spec.get('commands')}"
+            seq = 0
+            object_id = f"vec_{sha256(f'{seed}:{seq}'.encode()).hexdigest()[:12]}"
+            while object_id in edit_objects:
+                seq += 1
+                object_id = f"vec_{sha256(f'{seed}:{seq}'.encode()).hexdigest()[:12]}"
 
         ensure_own_resources(pdf, page_obj)
         eff_rect, ops = _vector_bbox_and_ops(page_obj, geom, user_unit, spec, object_id)
@@ -848,8 +923,12 @@ def insert_vector_bytes(
         append_ops_to_page(pdf, page_obj, ops)
 
         entry = dict(spec)
-        if "shapeBbox" not in entry and "bbox" in spec and isinstance(spec["bbox"], (list, tuple)) and len(spec["bbox"]) == 4:
-            entry["shapeBbox"] = [float(v) for v in spec["bbox"]]
+        if "shapeBbox" not in entry:
+            if isinstance(spec.get("bbox"), (list, tuple)) and len(spec["bbox"]) == 4:
+                entry["shapeBbox"] = [float(v) for v in spec["bbox"]]
+            elif all(k in spec for k in ("xPt", "yPt", "widthPt", "heightPt")):
+                sx, sy, sw, sh = float(spec["xPt"]), float(spec["yPt"]), float(spec["widthPt"]), float(spec["heightPt"])
+                entry["shapeBbox"] = [sx, sy, sx + sw, sy + sh]
         entry["id"] = object_id
         entry["kind"] = "vector"
         entry["bbox"] = eff_rect.to_list()
@@ -885,6 +964,10 @@ def _move_spec_bbox(entry: dict[str, Any], dx: float, dy: float) -> dict[str, An
     if "bbox" in out and isinstance(out["bbox"], list) and len(out["bbox"]) == 4:
         l, t, r, b = out["bbox"]
         out["bbox"] = [round(l + dx, 3), round(t + dy, 3), round(r + dx, 3), round(b + dy, 3)]
+    if "xPt" in out:
+        out["xPt"] = float(out["xPt"]) + dx
+    if "yPt" in out:
+        out["yPt"] = float(out["yPt"]) + dy
     if "x1Pt" in out:
         out["x1Pt"] = float(out["x1Pt"]) + dx
         out["y1Pt"] = float(out["y1Pt"]) + dy
@@ -892,6 +975,21 @@ def _move_spec_bbox(entry: dict[str, Any], dx: float, dy: float) -> dict[str, An
         out["y2Pt"] = float(out["y2Pt"]) + dy
     if "points" in out and isinstance(out["points"], list):
         out["points"] = [[float(px) + dx, float(py) + dy] for px, py in out["points"]]
+    if "commands" in out and isinstance(out["commands"], list):
+        moved_cmds = []
+        for cmd in out["commands"]:
+            if not isinstance(cmd, (list, tuple)) or not cmd:
+                continue
+            op = str(cmd[0]).upper()
+            if op in ("M", "L", "T") and len(cmd) == 3:
+                moved_cmds.append([cmd[0], float(cmd[1]) + dx, float(cmd[2]) + dy])
+            elif op == "C" and len(cmd) == 7:
+                moved_cmds.append([cmd[0], float(cmd[1]) + dx, float(cmd[2]) + dy, float(cmd[3]) + dx, float(cmd[4]) + dy, float(cmd[5]) + dx, float(cmd[6]) + dy])
+            elif op == "Q" and len(cmd) == 5:
+                moved_cmds.append([cmd[0], float(cmd[1]) + dx, float(cmd[2]) + dy, float(cmd[3]) + dx, float(cmd[4]) + dy])
+            else:
+                moved_cmds.append(list(cmd))
+        out["commands"] = moved_cmds
     return out
 
 
@@ -915,7 +1013,7 @@ def delete_object_bytes(
                     return delete_tagged_textbox_bytes(src_bytes, page_index, object_id, verify_pixels=verify_pixels)
                 if entry.get("kind") == "image":
                     return delete_tagged_image_bytes(src_bytes, page_index, object_id, verify_pixels=verify_pixels)
-            old_rect = Rect(*[float(v) for v in entry["bbox"]])
+            old_rect = _rotated_rect([float(v) for v in entry["bbox"]], float(entry.get("rotationDeg", 0.0)))
             if not strip_ledger_object_block(pdf, page_obj, object_id):
                 raise NativeEditRefusal("OBJECT_BLOCK_NOT_FOUND", f"Content stream block for '{object_id}' could not be located.")
             del edit_objects[object_id]
@@ -943,7 +1041,12 @@ def delete_object_bytes(
         )
         if pixel_report["unauthorizedChangedPixels"] > 0:
             raise NativeEditRefusal("UNAUTHORIZED_PIXEL_CHANGE", "Delete modified outside pixels.", {"pixelReport": pixel_report})
-    return out_bytes, {"pageIndex": page_index, "deletedObjectId": object_id, "pixelReport": pixel_report}
+    return out_bytes, {
+        "pageIndex": page_index,
+        "deletedObjectId": object_id,
+        "beforeRect": old_rect.to_list(),
+        "pixelReport": pixel_report,
+    }
 
 
 def duplicate_object_bytes(
@@ -1014,6 +1117,7 @@ def _apply_object_delta(
     updated: dict[str, list[float]] = {}
     with pikepdf.open(BytesIO(src_bytes)) as pdf:
         edit_objects = read_page_edit_objects(pdf.pages[page_index].obj)
+    edited_rects: list[list[float]] = []
     for oid, (dx, dy) in deltas.items():
         if abs(dx) < 0.01 and abs(dy) < 0.01:
             updated[oid] = edit_objects[oid]["bbox"]
@@ -1021,14 +1125,18 @@ def _apply_object_delta(
         entry = edit_objects.get(oid)
         if not entry:
             raise NativeEditRefusal("OBJECT_NOT_FOUND", f"Object '{oid}' not found.")
+        before_box = _rotated_rect([float(v) for v in entry["bbox"]], float(entry.get("rotationDeg", 0.0))).to_list()
+        edited_rects.append(before_box)
         kind = entry.get("kind")
         if kind == "textbox":
             l, t, r, b = entry["bbox"]
             cur, m = update_text_box_bytes(cur, page_index, oid, {"bbox": [l + dx, t + dy, r + dx, b + dy]}, refuse_overlap=refuse_overlap)
             updated[oid] = m["bbox"]
+            edited_rects.append(list(m.get("afterRect") or m["bbox"]))
         elif kind == "image":
             cur, m = transform_image_bytes(cur, page_index, oid, {"dxPt": dx, "dyPt": dy}, refuse_overlap=refuse_overlap)
             updated[oid] = m["afterRect"]
+            edited_rects.append(list(m["afterRect"]))
         elif kind == "vector":
             moved = _move_spec_bbox(entry, dx, dy)
             with pikepdf.open(BytesIO(cur)) as p2:
@@ -1042,7 +1150,8 @@ def _apply_object_delta(
                 mid = b2.getvalue()
             cur, m = insert_vector_bytes(mid, page_index, moved, object_id=oid, refuse_overlap=refuse_overlap, verify_pixels=False)
             updated[oid] = m["bbox"]
-    return cur, {"pageIndex": page_index, "updated": updated}
+            edited_rects.append(list(m["bbox"]))
+    return cur, {"pageIndex": page_index, "updated": updated, "editedRects": edited_rects}
 
 
 def align_objects_bytes(
@@ -1052,18 +1161,19 @@ def align_objects_bytes(
     alignment: str,
 ) -> tuple[bytes, dict[str, Any]]:
     """Align 2+ selected editable objects (left, center, right, top, middle, bottom)."""
-    if len(object_ids) < 2:
-        raise NativeEditRefusal("INSUFFICIENT_SELECTION", "Select at least 2 objects to align.")
+    unique_ids = list(dict.fromkeys(object_ids))
+    if len(unique_ids) < 2:
+        raise NativeEditRefusal("INSUFFICIENT_SELECTION", "Select at least 2 distinct objects to align.")
     if alignment not in ("left", "center", "right", "top", "middle", "bottom"):
         raise NativeEditRefusal("INVALID_ALIGNMENT", f"Unsupported alignment '{alignment}'.")
     with pikepdf.open(BytesIO(src_bytes)) as pdf:
         edit_objects = read_page_edit_objects(pdf.pages[page_index].obj)
     boxes = {}
-    for oid in object_ids:
+    for oid in unique_ids:
         entry = edit_objects.get(oid)
         if not entry:
             raise NativeEditRefusal("OBJECT_NOT_FOUND", f"Object '{oid}' not found.")
-        boxes[oid] = Rect(*[float(v) for v in entry["bbox"]])
+        boxes[oid] = _rotated_rect([float(v) for v in entry["bbox"]], float(entry.get("rotationDeg", 0.0)))
 
     ref_left = min(r.left for r in boxes.values())
     ref_right = max(r.right for r in boxes.values())
@@ -1096,18 +1206,19 @@ def distribute_objects_bytes(
     axis: str,
 ) -> tuple[bytes, dict[str, Any]]:
     """Evenly distribute 3+ selected editable objects horizontally or vertically."""
-    if len(object_ids) < 3:
-        raise NativeEditRefusal("INSUFFICIENT_SELECTION", "Select at least 3 objects to distribute.")
+    unique_ids = list(dict.fromkeys(object_ids))
+    if len(unique_ids) < 3:
+        raise NativeEditRefusal("INSUFFICIENT_SELECTION", "Select at least 3 distinct objects to distribute.")
     if axis not in ("horizontal", "vertical"):
         raise NativeEditRefusal("INVALID_AXIS", "Distribute axis must be horizontal or vertical.")
     with pikepdf.open(BytesIO(src_bytes)) as pdf:
         edit_objects = read_page_edit_objects(pdf.pages[page_index].obj)
     items = []
-    for oid in object_ids:
+    for oid in unique_ids:
         entry = edit_objects.get(oid)
         if not entry:
             raise NativeEditRefusal("OBJECT_NOT_FOUND", f"Object '{oid}' not found.")
-        items.append((oid, Rect(*[float(v) for v in entry["bbox"]])))
+        items.append((oid, _rotated_rect([float(v) for v in entry["bbox"]], float(entry.get("rotationDeg", 0.0)))))
 
     deltas: dict[str, tuple[float, float]] = {}
     if axis == "horizontal":
@@ -1142,15 +1253,21 @@ def reorder_objects_bytes(
         raise NativeEditRefusal("INVALID_ZORDER_ACTION", f"Unsupported z-order action '{action}'.")
     with pikepdf.open(BytesIO(src_bytes)) as pdf:
         page_obj = pdf.pages[page_index].obj
+        edit_objects = read_page_edit_objects(page_obj)
         contents_obj = page_obj.get(Name("/Contents"))
+        if isinstance(contents_obj, Array) and contents_obj.is_indirect:
+            contents_obj = Array(list(contents_obj))
+            page_obj[Name("/Contents")] = contents_obj
         streams = [contents_obj] if isinstance(contents_obj, Stream) else list(contents_obj or [])
         if not streams:
             raise NativeEditRefusal("OBJECT_NOT_FOUND", "Page has no content streams.")
 
-        # Collect top-level /LedgerPDFObj blocks from the last stream (where editable objects live)
+        # EDR-21: Scan ALL content streams for top-level /LedgerPDFObj blocks so z-order works across separate inserts!
+        all_blocks: list[tuple[int, str, int, int, list[Any]]] = []
+        stream_ops_list: list[list[Any]] = []
         for s_idx, stream in enumerate(streams):
             ops = pikepdf.parse_content_stream(stream)
-            blocks: list[tuple[str, int, int]] = []
+            stream_ops_list.append(ops)
             depth = 0
             cur_id: str | None = None
             cur_start = 0
@@ -1167,33 +1284,47 @@ def reorder_objects_bytes(
                     elif oname == "EMC":
                         depth -= 1
                         if depth == 0:
-                            blocks.append((cur_id, cur_start, idx + 1))
+                            all_blocks.append((s_idx, cur_id, cur_start, idx + 1, ops[cur_start : idx + 1]))
                             cur_id = None
 
-            pos = next((i for i, b in enumerate(blocks) if b[0] == object_id), None)
-            if pos is None:
-                continue
+        pos = next((i for i, b in enumerate(all_blocks) if b[1] == object_id), None)
+        if pos is None:
+            raise NativeEditRefusal("OBJECT_NOT_FOUND", f"Editable object '{object_id}' not found on page.")
 
-            order = [b[0] for b in blocks]
-            new_pos = pos
-            if action == "bring_forward" and pos < len(order) - 1:
-                order[pos], order[pos + 1] = order[pos + 1], order[pos]
-                new_pos = pos + 1
-            elif action == "send_backward" and pos > 0:
-                order[pos], order[pos - 1] = order[pos - 1], order[pos]
-                new_pos = pos - 1
-            elif action == "bring_to_front":
-                order.append(order.pop(pos))
-                new_pos = len(order) - 1
-            elif action == "send_to_back":
-                order.insert(0, order.pop(pos))
-                new_pos = 0
+        order = [b[1] for b in all_blocks]
+        new_pos = pos
+        if action == "bring_forward" and pos < len(order) - 1:
+            order[pos], order[pos + 1] = order[pos + 1], order[pos]
+            new_pos = pos + 1
+        elif action == "send_backward" and pos > 0:
+            order[pos], order[pos - 1] = order[pos - 1], order[pos]
+            new_pos = pos - 1
+        elif action == "bring_to_front":
+            order.append(order.pop(pos))
+            new_pos = len(order) - 1
+        elif action == "send_to_back":
+            order.insert(0, order.pop(pos))
+            new_pos = 0
 
-            # Rebuild ops keeping non-block ops in place and slotting reordered blocks at block positions
-            block_slices = {b[0]: ops[b[1] : b[2]] for b in blocks}
+        block_slices = {b[1]: b[4] for b in all_blocks}
+        by_stream: dict[int, list[tuple[int, int, int]]] = {}
+        for slot_idx, (s_idx, _bid, b_start, b_end, _ops) in enumerate(all_blocks):
+            by_stream.setdefault(s_idx, []).append((slot_idx, b_start, b_end))
+
+        for s_idx, slots in by_stream.items():
+            stream = streams[s_idx]
+            if is_stream_shared_across_pages(pdf, stream):
+                cloned = pdf.make_stream(stream.read_bytes())
+                streams[s_idx] = cloned
+                if isinstance(contents_obj, Array):
+                    contents_obj[s_idx] = cloned
+                else:
+                    page_obj[Name("/Contents")] = cloned
+                stream = cloned
+            ops = stream_ops_list[s_idx]
             out_ops: list[Any] = []
             cursor = 0
-            for slot_idx, (_bid, b_start, b_end) in enumerate(blocks):
+            for slot_idx, b_start, b_end in slots:
                 if cursor < b_start:
                     out_ops.extend(ops[cursor:b_start])
                 out_ops.extend(block_slices[order[slot_idx]])
@@ -1202,8 +1333,12 @@ def reorder_objects_bytes(
                 out_ops.extend(ops[cursor:])
             stream.write(pikepdf.unparse_content_stream(out_ops))
 
-            buf = BytesIO()
-            pdf.save(buf, deterministic_id=True)
-            return buf.getvalue(), {"pageIndex": page_index, "objectId": object_id, "order": order, "newIndex": new_pos}
-
-    raise NativeEditRefusal("OBJECT_NOT_FOUND", f"Editable object '{object_id}' not found on page.")
+        target_entry = edit_objects.get(object_id)
+        t_rect = _rotated_rect([float(v) for v in target_entry["bbox"]], float(target_entry.get("rotationDeg", 0.0))).to_list() if target_entry and "bbox" in target_entry else None
+        buf = BytesIO()
+        pdf.save(buf, deterministic_id=True)
+        res_meta: dict[str, Any] = {"pageIndex": page_index, "objectId": object_id, "order": order, "newIndex": new_pos}
+        if t_rect is not None:
+            res_meta["beforeRect"] = t_rect
+            res_meta["afterRect"] = t_rect
+        return buf.getvalue(), res_meta

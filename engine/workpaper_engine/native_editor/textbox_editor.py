@@ -183,26 +183,103 @@ def strip_ledger_object_block(
     return removed
 
 
+_STATE_MUTATING_OPS = frozenset(
+    {
+        "cm",
+        "W",
+        "W*",
+        "gs",
+        "g",
+        "G",
+        "rg",
+        "RG",
+        "k",
+        "K",
+        "cs",
+        "CS",
+        "sc",
+        "SC",
+        "scn",
+        "SCN",
+        "Tr",
+        "Tz",
+        "Tc",
+        "Tw",
+        "Ts",
+        "Tf",
+        "TL",
+        "w",
+        "J",
+        "j",
+        "M",
+        "d",
+        "ri",
+        "i",
+    }
+)
+
+
 def append_ops_to_page(
     pdf: pikepdf.Pdf,
     page_obj: Dictionary,
     ops_to_add: list[tuple[list[Any], Operator]],
 ) -> None:
-    """Append operators in a fresh stream so existing or shared content streams are never modified in place."""
+    """Append operators in a fresh stream, isolating any dirty/unbalanced prior graphics state in q/Q."""
     new_stream = pdf.make_stream(pikepdf.unparse_content_stream(ops_to_add))
     contents_obj = page_obj.get(Name("/Contents"))
     if contents_obj is None:
         page_obj[Name("/Contents")] = new_stream
         return
     if isinstance(contents_obj, Stream):
-        page_obj[Name("/Contents")] = Array([contents_obj, new_stream])
-        return
-    if isinstance(contents_obj, Array):
-        arr = Array(list(contents_obj))
-        arr.append(new_stream)
-        page_obj[Name("/Contents")] = arr
-        return
-    raise NativeEditRefusal("CORRUPT_CONTENT_STREAM", "Invalid page /Contents.")
+        existing_streams: list[Any] = [contents_obj]
+    elif isinstance(contents_obj, Array):
+        existing_streams = list(contents_obj)
+    else:
+        raise NativeEditRefusal("CORRUPT_CONTENT_STREAM", "Invalid page /Contents.")
+
+    leading_q = 0
+    trailing_q = 0
+    needs_et = False
+    try:
+        raw_ops = pikepdf.parse_content_stream(page_obj)
+        depth = 0
+        min_depth = 0
+        in_text = False
+        dirty_at_zero = False
+        for _args, op in raw_ops:
+            oname = str(op)
+            if oname == "q":
+                depth += 1
+            elif oname == "Q":
+                depth -= 1
+                if depth < min_depth:
+                    min_depth = depth
+            elif oname == "BT":
+                in_text = True
+            elif oname == "ET":
+                in_text = False
+            elif depth <= 0 and oname in _STATE_MUTATING_OPS:
+                dirty_at_zero = True
+        if dirty_at_zero or depth != 0 or min_depth < 0 or in_text:
+            extra_q = max(0, -min_depth)
+            leading_q = 1 + extra_q
+            trailing_q = max(1, leading_q + depth)
+            needs_et = in_text
+    except Exception:
+        leading_q = 1
+        trailing_q = 1
+        needs_et = False
+
+    arr = Array()
+    if leading_q > 0:
+        arr.append(pdf.make_stream(b"q\n" * leading_q))
+    for s in existing_streams:
+        arr.append(s)
+    if trailing_q > 0 or needs_et:
+        close_bytes = (b"ET\n" if needs_et else b"") + (b"Q\n" * trailing_q)
+        arr.append(pdf.make_stream(close_bytes))
+    arr.append(new_stream)
+    page_obj[Name("/Contents")] = arr
 
 
 def _finite_float(val: Any, code: str, label: str) -> float:
@@ -296,7 +373,8 @@ def _validate_textbox_spec(spec: dict[str, Any], display_w: float, display_h: fl
 
     if left >= right or top >= bottom:
         raise NativeEditRefusal("INVALID_BOX_DIMENSIONS", "Text box must have positive width and height.")
-    if left < 2.0 or top < 2.0 or right > display_w - 2.0 or bottom > display_h - 2.0:
+    eff_rect = _rotated_bbox([left, top, right, bottom], rotation_deg)
+    if eff_rect.left < 2.0 or eff_rect.top < 2.0 or eff_rect.right > display_w - 2.0 or eff_rect.bottom > display_h - 2.0:
         raise NativeEditRefusal("OUT_OF_PAGE_BOUNDS", "Text box must fit inside the visible page CropBox.")
 
     return {
@@ -482,6 +560,12 @@ def _build_textbox_ops(
     basis = _rotation_basis(geom.rotate)
 
     ops.append(([], Operator("BT")))
+    # Reset inherited text state explicitly (EDR-10) so prior Tr/Tz/Tc/Tw/Ts cannot corrupt inserted text.
+    ops.append(([0], Operator("Tr")))
+    ops.append(([100], Operator("Tz")))
+    ops.append(([0], Operator("Tc")))
+    ops.append(([0], Operator("Tw")))
+    ops.append(([0], Operator("Ts")))
     # Layout is in visual points; /UserUnit scales user space, so physical sizes divide by it.
     ops.append(([Name("/" + plan.font_resource), round(fs / user_unit, 3)], Operator("Tf")))
     ops.append(([r, g, b], Operator("rg")))
@@ -660,6 +744,22 @@ def insert_text_box_bytes(
 
     pixel_report = None
     if verify_pixels:
+        from .verifier import verify_edit_result, verify_text_present_dual_readers
+
+        require_ink = [eff_rect] if min(norm["colorRgb"]) <= 0.95 else None
+        verify_edit_result(
+            src_bytes,
+            out_bytes,
+            page_index,
+            model.display_width_pt,
+            model.display_height_pt,
+            expected_text=None,
+            require_ink_rects=require_ink,
+            check_other_pages=True,
+        )
+        for raw_line in norm["text"].splitlines():
+            if raw_line.strip():
+                verify_text_present_dual_readers(out_bytes, page_index, raw_line)
         pixel_report = verify_edit_pixels(
             src_bytes, out_bytes, page_index, eff_rect, model.display_width_pt, model.display_height_pt, pad_pt=6.0
         )
@@ -743,6 +843,8 @@ def update_text_box_bytes(
         if pixel_report["unauthorizedChangedPixels"] > 0:
             raise NativeEditRefusal("UNAUTHORIZED_PIXEL_CHANGE", "Text box update modified unauthorized pixels.", {"pixelReport": pixel_report})
         meta["pixelReport"] = pixel_report
+    meta["beforeRect"] = old_rect.to_list()
+    meta["afterRect"] = new_rect.to_list()
     return out_bytes, meta
 
 
@@ -784,7 +886,12 @@ def delete_text_box_bytes(
         )
         if pixel_report["unauthorizedChangedPixels"] > 0:
             raise NativeEditRefusal("UNAUTHORIZED_PIXEL_CHANGE", "Deleting text box affected outside pixels.", {"pixelReport": pixel_report})
-    return out_bytes, {"pageIndex": page_index, "deletedObjectId": object_id, "pixelReport": pixel_report}
+    return out_bytes, {
+        "pageIndex": page_index,
+        "deletedObjectId": object_id,
+        "beforeRect": old_rect.to_list(),
+        "pixelReport": pixel_report,
+    }
 
 
 def duplicate_text_box_bytes(

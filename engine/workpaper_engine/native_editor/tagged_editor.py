@@ -1268,6 +1268,8 @@ def update_tagged_textbox_bytes(
     after_report = validate_tagged_consistency(out_bytes)
     if not after_report["valid"]:
         raise NativeEditRefusal("TAGGED_POST_VALIDATION_FAILED", "Post-update structure validation failed.", {"afterValidation": after_report})
+    meta["beforeRect"] = old_rect.to_list()
+    meta["afterRect"] = new_rect.to_list()
     meta["beforeValidation"] = before_report
     meta["afterValidation"] = after_report
     return out_bytes, meta
@@ -1323,6 +1325,7 @@ def delete_tagged_textbox_bytes(
         "pageIndex": page_index,
         "deletedObjectId": object_id,
         "deletedMcid": int(mcid),
+        "beforeRect": old_rect.to_list(),
         "pixelReport": pixel_report,
         "beforeValidation": before_report,
         "afterValidation": after_report,
@@ -2334,6 +2337,7 @@ def delete_tagged_image_bytes(
         "pageIndex": page_index,
         "deletedObjectId": stable_id,
         "deletedMcid": mcid,
+        "beforeRect": old_rect.to_list(),
         "pixelReport": pixel_report,
         "beforeValidation": before_report,
         "afterValidation": after_report,

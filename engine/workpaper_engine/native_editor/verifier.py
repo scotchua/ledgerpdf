@@ -180,6 +180,29 @@ def _poppler_page_text(pdf_bytes: bytes, page_index: int) -> str | None:
         tmp_path.unlink(missing_ok=True)
 
 
+def _token_pattern(tok: str) -> str:
+    if len(tok) <= 1:
+        return re.escape(tok)
+    pieces: list[str] = []
+    for i, ch in enumerate(tok):
+        pieces.append(re.escape(ch))
+        if i < len(tok) - 1:
+            pieces.append(r"(?:\s+)?" if ch == "-" else r"(?:-\s+)?")
+    return "".join(pieces)
+
+
+def _matches_expected_text(want: str, got: str) -> bool:
+    if want in got:
+        return True
+    tokens = [tok for tok in want.split(" ") if tok]
+    if not tokens:
+        return True
+    # Preserve required whitespace between words (e.g. reject "Helloworld" for "Hello world")
+    # while permitting mid-word soft hyphen breaks ("foo- bar") created by line wrapping.
+    pat = re.compile(r"\s+".join(_token_pattern(tok) for tok in tokens))
+    return pat.search(got) is not None
+
+
 def verify_text_present_dual_readers(
     pdf_bytes: bytes,
     page_index: int,
@@ -190,24 +213,19 @@ def verify_text_present_dual_readers(
     if not want:
         return
     got_pdfium = _normalize_ws(_pdfium_page_text(pdf_bytes, page_index))
-    if want not in got_pdfium:
-        # Also allow soft hyphen/newline split inside word boundaries by verifying every non-empty token
-        missing_tokens = [tok for tok in want.split(" ") if tok and tok not in got_pdfium]
-        if missing_tokens:
-            raise NativeEditRefusal(
-                "TEXT_VERIFICATION_FAILED",
-                f"Saved page text did not match the requested text in PDFium (missing: {missing_tokens[0]!r}).",
-            )
+    if not _matches_expected_text(want, got_pdfium):
+        raise NativeEditRefusal(
+            "TEXT_VERIFICATION_FAILED",
+            f"Saved page text did not match the requested text in PDFium (expected: {want[:80]!r}).",
+        )
     got_poppler_raw = _poppler_page_text(pdf_bytes, page_index)
     if got_poppler_raw is not None:
         got_poppler = _normalize_ws(got_poppler_raw)
-        if want not in got_poppler:
-            missing_tokens = [tok for tok in want.split(" ") if tok and tok not in got_poppler]
-            if missing_tokens:
-                raise NativeEditRefusal(
-                    "TEXT_VERIFICATION_FAILED",
-                    f"Saved page text did not match the requested text in Poppler (missing: {missing_tokens[0]!r}).",
-                )
+        if not _matches_expected_text(want, got_poppler):
+            raise NativeEditRefusal(
+                "TEXT_VERIFICATION_FAILED",
+                f"Saved page text did not match the requested text in Poppler (expected: {want[:80]!r}).",
+            )
 
 
 def verify_edit_result(
