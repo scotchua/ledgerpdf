@@ -322,18 +322,31 @@ function wordChecks(): void {
   ] as Array<[string, string, RegExp]>) check(`says: ${name}`, expected.test(text), text)
 
   // The note a deleted page leaves on its exceptions must be the one the app writes.
-  const withFinding = base()
-  finding()(withFinding)
-  const realDelete = deletePages(withFinding, [withFinding.pages[0].id])
-  const deleted = describeLiveChange(withFinding, realDelete).lines.join(' | ')
-  check('a real page deletion gives no false warning about its exception', /Delete page 1/.test(deleted) && quiet(deleted), deleted)
-  for (const [name, removedPage] of [
-    ['page number', { pageNumber: 99, label: '1' }], ['page label', { pageNumber: 1, label: 'FAKE' }], ['note at all', undefined]
-  ] as const) {
-    const forgedDelete = structuredClone(realDelete)
-    any(forgedDelete).footingExceptions[0].removedPage = removedPage
-    const text = describeLiveChange(withFinding, forgedDelete).lines.join(' | ')
-    check(`warns when a deleted page leaves the wrong ${name}`, /footing exception record[^|]*not labelled as agent work/.test(text), text)
+  const badNote = /footing exception record[^|]*\(its deleted page note is wrong or missing\)/
+  let realDelete = base()
+  for (const actor of ['human', 'agent']) {
+    const without = base()
+    const withFinding = base()
+    finding({ actor })(withFinding)
+    realDelete = deletePages(withFinding, ['a'])
+    // The exception is either there already, or made in the same change that deletes its page.
+    for (const [kind, start] of [['an earlier', withFinding], ['a new', without]] as const) {
+      const real = describeLiveChange(start, realDelete).lines.join(' | ')
+      check(`a real page deletion keeps the note on ${kind} ${actor} exception without a warning about it`,
+        /Delete page 1/.test(real) && !badNote.test(real) && (quiet(real) || (kind === 'a new' && actor === 'human')), real)
+      for (const [name, removedPage] of [
+        ['page number', { pageNumber: 99, label: '1' }], ['page label', { pageNumber: 1, label: 'FAKE' }], ['note at all', undefined]
+      ] as const) {
+        const forgedDelete = structuredClone(realDelete)
+        any(forgedDelete).footingExceptions[0].removedPage = removedPage
+        const text = describeLiveChange(start, forgedDelete).lines.join(' | ')
+        check(`warns when a deleted page leaves ${kind} ${actor} exception the wrong ${name}`, badNote.test(text), text)
+      }
+      const live = structuredClone(withFinding)
+      any(live).footingExceptions[0].removedPage = { pageNumber: 1, label: '1' }
+      const text = describeLiveChange(start, live).lines.join(' | ')
+      check(`warns when ${kind} ${actor} exception says its page is deleted and it is not`, badNote.test(text), text)
+    }
   }
 
   // Damaged data is refused whole, and never by a crash.

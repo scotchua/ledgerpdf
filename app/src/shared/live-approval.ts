@@ -362,7 +362,8 @@ export function describeLiveChange(before: Session, after: Session, actions: Pag
 
   /**
    * An exception record labels itself, each follow-up, each proposal and its closing decision with
-   * an actor. Only a person may close one, so any change to a closing decision warns.
+   * an actor. Only a person may close one, so any change to a closing decision warns. The app alone
+   * writes the note a deleted page leaves, so a note it would not have written warns for any actor.
    */
   const exceptionParts = (prior: { id: string } | undefined, item: { id: string }): { settled: boolean; text: string } => {
     const split = (record: unknown): { own: Record<string, unknown>; added: unknown[][]; closing: unknown } => {
@@ -372,11 +373,16 @@ export function describeLiveChange(before: Session, after: Session, actions: Pag
     const isAgent = (part: unknown): boolean => table(part).actor === 'agent'
     const old = split(prior)
     const now = split(item)
+    const expectedNote = prior ? old.own.removedPage : table(list(actions.deletePages(
+      { ...before, footingExceptions: [{ ...item, removedPage: undefined }] } as unknown as Session,
+      removed.map((page) => page.id)
+    ).footingExceptions)[0]).removedPage
     const rewritten = old.added.some((parts, i) => parts.some((part, j) => !sameValue(part, now.added[i][j])))
     const forged = now.added.reduce((sum, parts, i) =>
       sum + parts.filter((part, j) => !sameValue(part, old.added[i][j]) && !isAgent(part)).length, 0)
     const text = (prior && isAgent(prior) !== isAgent(item) ? (isAgent(item) ? NOW_AGENT : NO_LONGER_AGENT)
       : !isAgent(item) && !sameValue(old.own, now.own) ? NOT_AGENT : '') +
+      (sameValue(expectedNote, now.own.removedPage) ? '' : ' (its deleted page note is wrong or missing)') +
       (sameValue(old.closing, now.closing) ? '' : now.closing === undefined
         ? ' (its closing decision is removed)' : ' (its closing decision is not labelled as agent work)') +
       (rewritten ? ' (earlier entries in it are rewritten or removed)' : '') +
