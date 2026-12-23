@@ -61,7 +61,7 @@ def test_xf7_one_file_distinguishes_unknown_ledgerpdf_and_imported(tmp_path: Pat
         f'<?xml version="1.0" encoding="UTF-8"?>'
         f'<xfdf xmlns="{XFDF_NS}" xmlns:lpdf="{IDENTITY_NS}"><annots>'
         '<text page="0" name="imp-status-1" inreplyto="p-1" replyType="reply" '
-        'rect="72,700,92,720" title="External Importer" date="D:20261222235959Z" '
+        'rect="72,700,92,720" title="External Importer" date="D:20991231235959Z" '
         'statemodel="Review" state="Accepted" '
         'lpdf:origin="ledgerpdf" lpdf:recorded-by="person">'
         '<contents>Accepted via XFDF</contents></text>'

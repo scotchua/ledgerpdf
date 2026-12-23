@@ -18,6 +18,7 @@ import { TextHighlightWorkspace } from './components/TextHighlightWorkspace'
 import { nativeNotePage, type NativeNotePage } from './native-note-page'
 import { ComparePagesWorkspace } from './components/ComparePagesWorkspace'
 import { DocumentIntelligenceWorkspace } from './components/DocumentIntelligence/DocumentIntelligenceWorkspace'
+import { DocumentProductionWorkspace } from './components/DocumentProductionWorkspace'
 import {
   appendCellsToSessionTape,
   createSessionTapeFromTableColumns,
@@ -353,6 +354,8 @@ export default function App(): React.JSX.Element {
   const replyCopyOpen = replyCopyTarget !== null
   const [compareOpen, setCompareOpen] = useState(false)
   const [docIntelOpen, setDocIntelOpen] = useState(false)
+  const [productionOpen, setProductionOpen] = useState(false)
+  const productionRestoreFocusRef = useRef<HTMLElement | null>(null)
   const [accessibilityOpen, setAccessibilityOpen] = useState(false)
   const [documentPropertiesOpen, setDocumentPropertiesOpen] = useState(false)
   const [formCopyShown, setFormCopyOpen] = useState(false)
@@ -1274,10 +1277,25 @@ export default function App(): React.JSX.Element {
   }, [compareOpen, docIntelOpen, editCopyOpen, accessibilityOpen, documentPropertiesOpen, formCopyOpen, extractOpen, grandTotalOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
 
   const openDocIntel = useCallback(() => {
-    if (docIntelOpen || compareOpen || editCopyOpen || accessibilityOpen || documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+    if (docIntelOpen || productionOpen || compareOpen || editCopyOpen || accessibilityOpen || documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
     setTouchToolsOpen(false)
     setDocIntelOpen(true)
-  }, [docIntelOpen, compareOpen, editCopyOpen, accessibilityOpen, documentPropertiesOpen, formCopyOpen, extractOpen, grandTotalOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
+  }, [docIntelOpen, productionOpen, compareOpen, editCopyOpen, accessibilityOpen, documentPropertiesOpen, formCopyOpen, extractOpen, grandTotalOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
+
+  const openProduction = useCallback(() => {
+    if (productionOpen || docIntelOpen || compareOpen || editCopyOpen || accessibilityOpen || documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+    productionRestoreFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    setTouchToolsOpen(false)
+    setProductionOpen(true)
+  }, [productionOpen, docIntelOpen, compareOpen, editCopyOpen, accessibilityOpen, documentPropertiesOpen, formCopyOpen, extractOpen, grandTotalOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
+
+  const closeProduction = useCallback(() => {
+    setProductionOpen(false)
+    requestAnimationFrame(() => {
+      productionRestoreFocusRef.current?.focus()
+      productionRestoreFocusRef.current = null
+    })
+  }, [])
 
   const docIntelClient = useMemo<DocumentIntelligenceClient>(
     () => ({
@@ -3877,6 +3895,7 @@ export default function App(): React.JSX.Element {
       replyCopyOpen,
       compareOpen,
       docIntelOpen,
+      productionOpen,
       accessibilityOpen,
       documentPropertiesOpen,
       formCopyOpen,
@@ -3905,6 +3924,7 @@ export default function App(): React.JSX.Element {
       replyCopyOpen,
       compareOpen,
       docIntelOpen,
+      productionOpen,
       accessibilityOpen,
       documentPropertiesOpen,
       formCopyOpen,
@@ -3942,6 +3962,11 @@ export default function App(): React.JSX.Element {
       if (isBinderModalOpen(modalState)) return
       if (shortcut && e.repeat && ['p', 's'].includes(e.key.toLowerCase())) {
         e.preventDefault()
+        return
+      }
+      if (shortcut && e.shiftKey && e.key.toLowerCase() === 'm') {
+        e.preventDefault()
+        openProduction()
         return
       }
       if (shortcut && e.shiftKey && e.key.toLowerCase() === 'u') {
@@ -4168,6 +4193,7 @@ export default function App(): React.JSX.Element {
         setReviewOpen(true)
       }
       else if (action === 'document-intelligence') openDocIntel()
+      else if (action === 'document-production') openProduction()
     })
   }, [
     modalState,
@@ -4179,6 +4205,7 @@ export default function App(): React.JSX.Element {
     printBinder,
     openFind,
     openDocIntel,
+    openProduction,
     undo,
     redo,
     rotate
@@ -4741,6 +4768,8 @@ export default function App(): React.JSX.Element {
                 Compare pages…</button></p>
               <p className="dz-sub">Extract financial tables, OCR, or export Office workbooks locally? <button className="link doc-intel-empty-trigger" onClick={openDocIntel}>
                 Document Intelligence…</button></p>
+              <p className="dz-sub">Optimize, crop, Bates stamp, clean scans, assemble, or run batch PDF workflows? <button className="link doc-production-empty-trigger" onClick={openProduction}>
+                Document Production…</button></p>
               <p className="dz-sub">Check a saved PDF? <button className="link pdf-accessibility-empty-trigger" onClick={openAccessibility}>
                 Inspect accessibility signals…</button></p>
               <p className="dz-sub">Correct a saved PDF's title or language? <button className="link document-properties-empty-trigger"
@@ -5055,6 +5084,7 @@ export default function App(): React.JSX.Element {
         </div>
       )}
       {accessibilityOpen && <PdfAccessibilityWorkspace onClose={() => setAccessibilityOpen(false)} />}
+      {productionOpen && <DocumentProductionWorkspace onClose={closeProduction} />}
       {documentPropertiesOpen && <DocumentPropertiesWorkspace onClose={() => setDocumentPropertiesOpen(false)} />}
 
       {reviewOpen && (

@@ -355,7 +355,7 @@ def test_xf4_imported_review_status_marker_persists_and_cannot_be_forged(tmp_pat
         f'<?xml version="1.0" encoding="UTF-8"?>'
         f'<xfdf xmlns="{XFDF_NS}" xmlns:lpdf="{IDENTITY_NS}"><annots>'
         '<text page="0" name="ext-status-agent" inreplyto="parent-1" replyType="reply" '
-        'rect="72,700,92,720" title="External Reviewer" date="D:20261222235959Z" '
+        'rect="72,700,92,720" title="External Reviewer" date="D:20991231235959Z" '
         'statemodel="Review" state="Accepted" '
         'lpdf:imported-review="false" lpdf:imported-by="person">'
         '<contents>Accepted externally</contents></text>'
@@ -380,7 +380,7 @@ def test_xf4_imported_review_status_marker_persists_and_cannot_be_forged(tmp_pat
     assert by_nm["ext-status-agent"]["importedBy"] == "agent"
     assert by_nm["ext-status-agent"]["author"] == "External Reviewer"
     assert by_nm["ext-status-agent"]["state"] == "Accepted"
-    assert by_nm["ext-status-agent"]["date"] == "D:20261222235959Z"
+    assert by_nm["ext-status-agent"]["date"] == "D:20991231235959Z"
     assert st_after["latestStatusMetaByParent"]["parent-1"]["origin"] == "imported"
     assert st_after["latestStatusMetaByParent"]["parent-1"]["importedBy"] == "agent"
 
