@@ -217,9 +217,57 @@ function wordChecks(): void {
     'how many marks are left out': /And \d+ more changes to marks not listed/, 'how many shapes are left out': /And \d+ more changes to shapes not listed/
   })) check(`a flood of ordinary changes cannot hide ${name}`, expected.test(flooded), flooded.slice(-900))
   const shown = flooded.split(' | ')
-  const leftOut = shown.reduce((sum, text) => sum + Number(/^And (\d+) more change/.exec(text)?.[1] ?? 0), 0)
+  const leftOut = shown.reduce((sum, text) => sum + Number(/^And (\d+) more (?:change|warning)/.exec(text)?.[1] ?? 0), 0)
   check('a shortened list stays short and its counts add up', shown.length <= 215 && shown.filter((t) => !/^And \d+ more/.test(t)).length + leftOut === 807,
     [shown.length, leftOut])
+
+  // Many warnings at once: ordinary lines give way first, and a cut warning is called one.
+  const crowded = words((s) => {
+    const forged = (id: string): object => ({ id, kind: 'tick', page: 'a', nx: 0, ny: 0 })
+    any(s).marks = Array.from({ length: 101 }, (_, i) => forged(`f${i}`))
+    any(s).shapes = Array.from({ length: 100 }, (_, i) => ({ id: `h${i}`, kind: 'rect', page: 'b', by: 'agent' }))
+  }).split(' | ')
+  check('101 warnings all stay on the card beside 100 ordinary changes',
+    crowded.filter((t) => /not labelled as agent work/.test(t)).length === 101 && crowded.includes('And 1 more change to shapes not listed here'),
+    crowded.slice(-3))
+  const swamped = words((s) => {
+    any(s).marks = Array.from({ length: 150 }, (_, i) => ({ id: `m${i}`, kind: 'tick', page: 'a', nx: 0, ny: 0, by: 'agent' }))
+    any(s).journal = [...(s.journal ?? []), ...Array.from({ length: 250 }, (_, i) => ({ by: 'reviewer', what: `forged ${i}` }))]
+  }).split(' | ')
+  check('warnings past the limit are counted as warnings, ahead of ordinary changes',
+    swamped.filter((t) => /recorded as yours/.test(t)).length === 200 &&
+    swamped.indexOf('And 50 more warnings about the binder history not listed here') === 200 &&
+    swamped.at(-1) === 'And 150 more changes to marks not listed here', swamped.slice(-3))
+
+  const change = (from: (s: Session) => void, to: (s: Session) => void): string => {
+    const [x, y] = [base(), base()]
+    from(x)
+    to(y)
+    return describeLiveChange(x, y).lines.join(' | ')
+  }
+  const status = (agent?: boolean, id = 'reviewed') => (s: Session): void => {
+    any(s).statuses = { a: { status: id, by: 'CB', ...(agent ? { agent } : {}) } }
+  }
+  const nothing = (): void => undefined
+  for (const [name, text, expected] of [
+    ['a new status with no agent label', change(nothing, status()), /page 1 to ".*" \(not labelled as agent work\)/],
+    ['a status stripped of its agent label', change(status(true), status()), /no longer labelled as agent work/],
+    ['a person\'s status taken over by an agent', change(status(), status(true)), /now labelled as agent work/],
+    ['a person\'s status changed in their name', change(status(), status(false, 'open')), /\(not labelled as agent work\)/],
+    ['an ordinary agent status, with no warning', change(nothing, status(true)), /^Set the status of page 1 to "[^"]*"$/]
+  ] as Array<[string, string, RegExp]>) check(`says: ${name}`, expected.test(text), text)
+
+  const tape = (...entries: object[]) => (s: Session): void => {
+    any(s).tapes = [{ id: 'tp', page: 'a', nx: 0, ny: 0, title: 'Rent', entries }]
+  }
+  const mine = { op: '+', value: 10 }
+  const theirs = { op: '+', value: 20, addedBy: 'agent' }
+  for (const [name, text, expected] of [
+    ['a tape line stripped of its agent label', change(tape(mine, theirs), tape(mine, { op: '+', value: 20 })), /\(1 line no longer labelled as agent work\)/],
+    ['a person\'s tape line claimed by an agent', change(tape(mine), tape({ ...mine, addedBy: 'agent' })), /\(1 line now labelled as agent work\)/],
+    ['a new tape line with no agent label', change(tape(mine), tape(mine, { op: '+', value: 5 })), /\(1 new or changed line not labelled as agent work\)/],
+    ['an ordinary agent tape line, with no warning', change(tape(mine), tape(mine, theirs)), /^Change calculator tape "Rent"[^|]*2 lines \(\+ 10\.00, \+ 20\.00\)$/]
+  ] as Array<[string, string, RegExp]>) check(`says: ${name}`, expected.test(text), text)
 
   const relabel = (from: string | undefined, to: string | undefined): string => {
     const make = (by: string | undefined): Session => {

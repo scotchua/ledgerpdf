@@ -428,7 +428,9 @@ try {
   const reopened = path.join(WORK, 'reopened.pdf')
   copyFileSync(BINDER, reopened)
   BINDER = reopened
-  await launch({ WPT_DEV_APPROVAL_TIMEOUT_MS: '6000' })
+  // Longer than the 8 seconds Windows waits before it ends a hidden app, or the
+  // last request below would expire before the app quits.
+  await launch({ WPT_DEV_APPROVAL_TIMEOUT_MS: '14000' })
   check('the choice to be asked survives a restart', (await app.evaluate('window.wpt.agentWriteMode()')) === 'ask')
   const gamma = await agent('gamma-agent')
   agents.push(gamma)

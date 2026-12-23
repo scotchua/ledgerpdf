@@ -202,7 +202,7 @@ export function describeLiveChange(before: Session, after: Session): LiveChangeD
 
   const items = <T extends { id: string }>(
     key: keyof Session, name: (item: T) => string, where: (item: T) => string,
-    detail: (item: T) => string, agentLabel = true
+    detail: (item: T) => string, agentLabel = true, inside: (prior: T, item: T) => string = () => ''
   ): void => {
     const was = list<T>(before[key])
     const now = list<T>(after[key])
@@ -220,8 +220,9 @@ export function describeLiveChange(before: Session, after: Session): LiveChangeD
         const from = `${name(prior)}${where(prior)}${detail(prior)}`
         const to = `${name(item)}${where(item)}${detail(item)}`
         const relabelled = agentLabel && byAgent(prior) !== byAgent(item)
-        const label = !relabelled ? '' : byAgent(item) ? ' (now labelled as agent work)' : ' (no longer labelled as agent work)'
-        ;(relabelled ? warnings : lines)
+        const label = (!relabelled ? '' : byAgent(item) ? ' (now labelled as agent work)' : ' (no longer labelled as agent work)') +
+          inside(prior, item)
+        ;(label ? warnings : lines)
           .push(`${from === to ? `Change the position or settings of ${from}` : `Change ${from} to ${to}`}${label}`)
       }
     }
@@ -233,13 +234,41 @@ export function describeLiveChange(before: Session, after: Session): LiveChangeD
   const note = (value: unknown): string => (plainText(value) ? `: ${quoted(value)}` : '')
   const none = (): string => ''
 
+  /** Tape lines carry their own agent label. Matched by content, since a line has no id. */
+  const lineLabels = (prior: Tape, item: Tape): string => {
+    const count = (tape: Tape): Map<string, { agent: number; other: number }> => {
+      const found = new Map<string, { agent: number; other: number }>()
+      for (const line of list<Tape['entries'][number]>(tape.entries)) {
+        const key = JSON.stringify([line?.op, line?.value, line?.note ?? null, line?.source ?? null])
+        const tally = found.get(key) ?? { agent: 0, other: 0 }
+        tally[line?.addedBy === 'agent' ? 'agent' : 'other'] += 1
+        found.set(key, tally)
+      }
+      return found
+    }
+    const was = count(prior)
+    let lost = 0
+    let gained = 0
+    let unlabelled = 0
+    for (const [key, now] of count(item)) {
+      const old = was.get(key) ?? { agent: 0, other: 0 }
+      const stripped = Math.min(Math.max(0, now.other - old.other), Math.max(0, old.agent - now.agent))
+      lost += stripped
+      unlabelled += Math.max(0, now.other - old.other) - stripped
+      gained += Math.min(Math.max(0, now.agent - old.agent), Math.max(0, old.other - now.other))
+    }
+    return (lost ? ` (${plural(lost, 'line')} no longer labelled as agent work)` : '') +
+      (gained ? ` (${plural(gained, 'line')} now labelled as agent work)` : '') +
+      (unlabelled ? ` (${plural(unlabelled, 'new or changed line')} not labelled as agent work)` : '')
+  }
+
   items<Mark>('marks', (mark) => mark.kind === 'text'
     ? `stamp ${quoted(mark.text, 40)}` : MARK_WORDS[mark.kind] ?? 'mark', on, (mark) => note(mark.note))
   items<Tape>('tapes', (tape) => `calculator tape${plainText(tape.title) ? ` ${quoted(tape.title, 60)}` : ''}`, on, (tape) => {
     const entries = list<Tape['entries'][number]>(tape.entries)
     const shown = entries.slice(0, 6).map((entry) => `${plainText(entry?.op, 2)} ${money(entry?.value)}`)
     return `: ${plural(entries.length, 'line')}${shown.length ? ` (${shown.join(', ')}${entries.length > 6 ? ', …' : ''})` : ''}`
-  })
+  }, true, lineLabels)
   items<Shape>('shapes', (shape) => SHAPE_WORDS[shape.kind] ?? 'shape', on, (shape) => note(shape.text || shape.note))
   items<{ id: string }>('graphicStamps', () => 'a graphic stamp design', none, none, false)
   items<Link>('links', () => 'link', (link) => ` from ${at(link.page)} to ${at(link.target)}`, (link) => note(link.label))
@@ -248,12 +277,17 @@ export function describeLiveChange(before: Session, after: Session): LiveChangeD
     (item) => (item.page ? ` on ${at(item.page)}` : ''), none, false)
   items<SourceDoc>('sources', (source) => `source file ${quoted(source.name)}`, none, none, false)
 
-  const entries = (key: keyof Session, say: (name: string, was: unknown, now: unknown) => string): void => {
+  const entries = (
+    key: keyof Session, say: (name: string, was: unknown, now: unknown) => string,
+    label: (was: unknown, now: unknown) => string = () => ''
+  ): void => {
     const was = table(before[key])
     const now = table(after[key])
     group(ITEM_WORDS[key] ?? 'items')
     for (const name of new Set([...Object.keys(was), ...Object.keys(now)])) {
-      if (!sameValue(was[name], now[name])) lines.push(say(name, was[name], now[name]))
+      if (sameValue(was[name], now[name])) continue
+      const suffix = label(was[name], now[name])
+      ;(suffix ? warnings : lines).push(`${say(name, was[name], now[name])}${suffix}`)
     }
   }
   entries('statuses', (page, was, now) => {
@@ -261,6 +295,12 @@ export function describeLiveChange(before: Session, after: Session): LiveChangeD
     const status = (now as Partial<PageStatus>).status
     const label = list<{ id: string; label: string }>(after.statusDefs).find((def) => def.id === status)?.label
     return `${was === undefined ? 'Set' : 'Change'} the status of ${at(page)} to ${quoted(label ?? status, 40)}`
+  }, (was, now) => {
+    if (now === undefined) return ''
+    const agent = Boolean((now as Partial<PageStatus> | null)?.agent)
+    if (was === undefined) return agent ? '' : ' (not labelled as agent work)'
+    if (Boolean((was as Partial<PageStatus> | null)?.agent) === agent) return agent ? '' : ' (not labelled as agent work)'
+    return agent ? ' (now labelled as agent work)' : ' (no longer labelled as agent work)'
   })
   entries('titles', (_key, was, now) => now === undefined
     ? `Remove the bookmark name ${quoted(was)}`
@@ -306,16 +346,24 @@ export function describeLiveChange(before: Session, after: Session): LiveChangeD
       ? `Add to the binder history: ${quoted(fresh[fresh.length - 1]?.what)}` : 'No visible change to the binder')
   }
 
-  const sizes = groups.map((g) => g.warnings.length + g.lines.length)
-  let each = MAX_LINES
-  while (each > 1 && sizes.reduce((sum, size) => sum + Math.min(size, each), 0) > MAX_LINES) each -= 1
+  // Warnings are given room first. Ordinary lines share what is left.
+  const total = (sizes: number[], each: number): number => sizes.reduce((sum, size) => sum + Math.min(size, each), 0)
+  const share = (sizes: number[], room: number): number => {
+    let each = room
+    while (each > 0 && total(sizes, each) > room) each -= 1
+    return each
+  }
+  const warningSizes = groups.map((g) => g.warnings.length)
+  const perWarning = share(warningSizes, MAX_LINES)
+  const perLine = share(groups.map((g) => g.lines.length), MAX_LINES - total(warningSizes, perWarning))
+  const cut = (all: string[], each: number, what: string, subject: string): string[] => all.length > each
+    ? [...all.slice(0, each), `And ${plural(all.length - each, what)} ${subject} not listed here`] : all
 
   return {
-    lines: groups.flatMap((g) => {
-      const all = [...g.warnings, ...g.lines]
-      return all.length > each
-        ? [...all.slice(0, each), `And ${plural(all.length - each, 'more change')} to ${g.name} not listed here`] : all
-    }),
+    lines: [
+      ...groups.flatMap((g) => cut(g.warnings, perWarning, 'more warning', `about ${g.name}`)),
+      ...groups.flatMap((g) => cut(g.lines, perLine, 'more change', `to ${g.name}`))
+    ],
     pages: [...touched].map(([id, number]) => ({ id, number })).sort((x, y) => x.number - y.number)
   }
 }
