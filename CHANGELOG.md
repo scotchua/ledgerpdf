@@ -5,6 +5,19 @@ Versioning once a stable compatibility promise is published.
 
 ## [Unreleased]
 
+### Page boxes in the print check
+
+- The desktop print check lists the media, crop, trim, bleed and art boxes in
+  inches, groups pages whose boxes match and points out the ones that differ.
+
+### Form tab order and signature fields
+
+- The form field list, the author's field list and the tab numbers now follow
+  the order a PDF reader's Tab key uses on each page, then page order.
+- A saved fillable PDF states the author's order with `/Tabs /W` (PDF 2.0).
+  Row and column order keep `/R` and `/C`; a page's existing `/S` is kept.
+- An empty signature field reads as a place to sign. LedgerPDF still does not sign.
+
 ### Changed
 
 - The desktop binder review row now holds Find, Edit a copy, **PDF tools** and

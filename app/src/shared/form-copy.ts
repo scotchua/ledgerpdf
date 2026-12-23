@@ -480,3 +480,14 @@ export const formCalcPreviewSchema = z.object({
   order: z.array(z.string().max(120)),
   recalculated: z.array(formRecalculatedFieldSchema)
 })
+
+export const EMPTY_SIGNATURE_TEXT = 'Empty, place to sign'
+
+/** How a field's value reads in lists and previews. */
+export function fieldValueText(kind: FormCopyFieldKind, value: string | boolean,
+  options?: FormCopyField['options']): string {
+  if (kind === 'signature') return EMPTY_SIGNATURE_TEXT
+  if (typeof value === 'boolean') return value ? 'Checked' : 'Unchecked'
+  const label = options?.find(option => option.value === value)?.label
+  return label && label !== value ? `${label} (${value})` : value || '(blank)'
+}

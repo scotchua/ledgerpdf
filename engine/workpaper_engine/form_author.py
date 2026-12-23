@@ -61,6 +61,7 @@ from .form_copy import (
     _render_box,
     _render_page,
     _values,
+    _visual_order,
 )
 from .geometry import appearance_matrix, visual_to_user
 from .pdf_snapshot import read_pdf_snapshot
@@ -790,27 +791,45 @@ def _ensure_font_resources(acro, font) -> None:
         fonts[Name("/Helv")] = font
 
 
-def _order_page_annots(pdf, page_index: int, new_entries: list[dict], tab_mode: str, *, clear_stale_explicit_tabs: bool = False) -> list[str]:
+def _order_page_annots(pdf, page_index: int, new_entries: list[dict], tab_mode: str, *, author_set_order: bool = False) -> list[str]:
     page_obj = pdf.pages[page_index].obj
     existing_annots = list(page_obj.get(Name("/Annots"), Array()))
-    if tab_mode == "row":
-        key_fn = lambda e: (round(e["rect"][1] * 20), e["rect"][0], e["seq"])
-    elif tab_mode == "column":
-        key_fn = lambda e: (round(e["rect"][0] * 20), e["rect"][1], e["seq"])
+    if tab_mode in ("row", "column"):
+        preferences = pdf.Root.get(Name("/ViewerPreferences"))
+        right_to_left = isinstance(preferences, Dictionary) and \
+            preferences.get(Name("/Direction")) == Name("/R2L")
+        order = _visual_order([(i, e["rect"]) for i, e in enumerate(new_entries)], tab_mode, right_to_left)
+        ordered_entries = [new_entries[i] for i in order]
     else:
-        key_fn = lambda e: (e["tab_index"] if e["tab_index"] is not None else 10**9, e["seq"])
-
-    ordered_entries = sorted(new_entries, key=key_fn)
+        ordered_entries = sorted(
+            new_entries,
+            key=lambda e: (e["tab_index"] if e["tab_index"] is not None else 10**9, e["seq"]))
     page_obj[Name("/Annots")] = Array([*existing_annots, *(e["widget"] for e in ordered_entries)])
+    _set_page_tabs(pdf, page_obj, tab_mode, author_set_order)
+    return [e["name"] for e in ordered_entries]
+
+
+def _set_page_tabs(pdf, page_obj, tab_mode: str, author_set_order: bool) -> None:
+    """Say in /Tabs how a reader should step through the page.
+
+    PDF 1.7 offers only /R, /C and /S, none of which means "annotation order", so
+    without /Tabs the order is left to the reader. PDF 2.0 adds /W (widgets in
+    annotation order, then other annotations) and /A (all annotations in array
+    order). /W states the author's order without putting earlier links or notes
+    ahead of the fields; readers that predate it ignore the unknown name and use
+    annotation order. A page's /S is never replaced, so tagged pages stay tagged.
+    """
+    current = page_obj.get(Name("/Tabs"))
+    if current == Name("/S"):
+        return
     if tab_mode == "row":
         page_obj[Name("/Tabs")] = Name("/R")
     elif tab_mode == "column":
         page_obj[Name("/Tabs")] = Name("/C")
     elif tab_mode == "structure" and Name("/StructTreeRoot") in pdf.Root:
         page_obj[Name("/Tabs")] = Name("/S")
-    elif tab_mode == "explicit" and clear_stale_explicit_tabs and Name("/Tabs") in page_obj:
-        del page_obj[Name("/Tabs")]
-    return [e["name"] for e in ordered_entries]
+    elif current is None or (author_set_order and current in (Name("/R"), Name("/C"))):
+        page_obj[Name("/Tabs")] = Name("/W")
 
 
 def _build(pdf, acro, rows: list[dict], tab_mode: str = "explicit", *, explicit_tab_mode_requested: bool = False) -> dict[int, list[str]]:
@@ -1071,7 +1090,7 @@ def _build(pdf, acro, rows: list[dict], tab_mode: str = "explicit", *, explicit_
             created_field_objs[row["name"]] = parent
 
     expected_page_tab_names: dict[int, list[str]] = {}
-    clear_explicit_tabs = tab_mode == "explicit" and any(
+    author_set_order = tab_mode == "explicit" and any(
         row.get("tab_index") is not None
         or any(w.get("tab_index") is not None for w in row["widget_specs"])
         or any(o.get("tab_index") is not None for o in row["option_specs"])
@@ -1079,7 +1098,7 @@ def _build(pdf, acro, rows: list[dict], tab_mode: str = "explicit", *, explicit_
     )
     for p_idx, entries in page_widgets.items():
         expected_page_tab_names[p_idx] = _order_page_annots(
-            pdf, p_idx, entries, tab_mode, clear_stale_explicit_tabs=clear_explicit_tabs
+            pdf, p_idx, entries, tab_mode, author_set_order=author_set_order
         )
 
     calc_rows = [r for r in rows if r["calculation"] is not None]
