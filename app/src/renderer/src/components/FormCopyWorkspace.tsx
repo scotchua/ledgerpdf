@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { FORM_TEXT_LIMIT, valuesMatchFormRequest } from '../../../shared/form-copy'
+import { FORM_TEXT_LIMIT, fieldValueText, valuesMatchFormRequest } from '../../../shared/form-copy'
 import type { FormBatchChange, FormBatchPlan, FormBatchPreview, FormCalcPreviewResult,
   FormCopyField, FormCopyFields, FormCopySelection } from '../../../shared/form-copy'
 import type { FormDateFormat, FormFormatSpec } from '../../../shared/form-author'
@@ -26,7 +26,7 @@ const fieldKinds: Record<FormCopyField['kind'], string> = {
   choice: 'Dropdown',
   radio: 'Radio group',
   date: 'Date',
-  signature: 'Blank signature'
+  signature: 'Signature field'
 }
 function positions(field: FormCopyField): { rect: FormCopyField['rect']; option?: string }[] {
   return field.kind === 'radio'
@@ -34,9 +34,7 @@ function positions(field: FormCopyField): { rect: FormCopyField['rect']; option?
     : [{ rect: field.rect }]
 }
 function shown(value: string | boolean, options?: FormCopyField['options']): string {
-  if (typeof value === 'boolean') return value ? 'Checked' : 'Unchecked'
-  const label = options?.find(option => option.value === value)?.label
-  return label && label !== value ? `${label} (${value})` : value || '(blank)'
+  return fieldValueText('text', value, options)
 }
 
 export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.JSX.Element {
@@ -533,9 +531,10 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
               {current.page_png ? <img src={imageUrl(current.page_png)} alt={`PDF page ${pageIndex + 1}; select a field from the list or tap its box`} />
                 : <p>Page image unavailable. Choose a named field from the list.</p>}
               {current.page_png && current.fields.flatMap(field => positions(field).map(({rect, option}) => <span key={JSON.stringify([field.id, option])}
-                className={`form-copy-field-box${field.id === fieldId ? ' is-selected' : ''}`}
+                className={`form-copy-field-box${field.kind === 'signature' ? ' is-signature' : ''}${field.id === fieldId ? ' is-selected' : ''}`}
                 data-field-id={field.id} data-option={option} style={{ left: `${rect[0] * 100}%`, top: `${rect[1] * 100}%`,
-                  width: `${rect[2] * 100}%`, height: `${rect[3] * 100}%` }} />))}
+                  width: `${rect[2] * 100}%`, height: `${rect[3] * 100}%` }}>
+                {field.kind === 'signature' ? 'Sign here' : null}</span>))}
             </div>
             <div className="form-copy-detail">
               <h3>Fields on page {pageIndex + 1}</h3>
@@ -545,10 +544,10 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
                 {current.fields.length ? current.fields.map((field, index) => <button key={field.id} type="button"
                   className={field.id === fieldId ? 'is-selected' : ambiguous.includes(field.id) ? 'is-nearby' : ''}
                   data-field-id={field.id} aria-pressed={field.id === fieldId}
-                  aria-label={`Field ${index + 1}: ${field.label}, ${fieldKinds[field.kind].toLowerCase()}, ${shown(field.value, field.options)}, ${location(field.rect)}`}
+                  aria-label={`Field ${index + 1}: ${field.label}, ${fieldKinds[field.kind].toLowerCase()}, ${fieldValueText(field.kind, field.value, field.options)}, ${location(field.rect)}`}
                   disabled={working} onClick={() => select(field)}>
                   <strong>{field.label}{field.required ? ' *' : ''}{field.calculation ? ' [fx]' : ''}{field.overridden ? ' [override]' : ''}</strong>
-                  <small>{fieldKinds[field.kind]} · {shown(field.value, field.options)} · {location(field.rect)}</small>
+                  <small>{fieldKinds[field.kind]} · {fieldValueText(field.kind, field.value, field.options)} · {location(field.rect)}</small>
                 </button>) : <p>No supported native fields on this page.</p>}
               </div>
               <p className="form-copy-count">{current.fields.length} of {current.field_count} supported field{current.field_count === 1 ? '' : 's'} shown.</p>
@@ -570,7 +569,7 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
 
                 {selected.kind === 'signature' ? (
                   <p className="form-copy-notice" role="note">
-                    Unsigned blank signature placeholder. Signing is outside Fill-in-a-Copy; this slot remains unsigned.
+                    Empty signature field: the place to sign. LedgerPDF does not sign, so it stays empty in the saved copy.
                   </p>
                 ) : selected.calculation ? (
                   <div className="form-copy-calc-box">

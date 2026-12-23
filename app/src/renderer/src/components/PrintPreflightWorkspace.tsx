@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { PrintExecuteResult, PrintPreflightReport } from '../../../shared/print-preflight'
 import { dialogKeyHandler } from '../dialog-focus'
+import { groupPageBoxes } from '../../../shared/print-page-boxes'
 
 export function PrintPreflightWorkspace({
   report,
@@ -26,6 +27,8 @@ export function PrintPreflightWorkspace({
   const stateRef = useRef({ onExecute, spoolId, result, busy })
   stateRef.current = { onExecute, spoolId, result, busy }
   const [selectedDpi, setSelectedDpi] = useState<300 | 600>(300)
+  const boxGroups = groupPageBoxes(report.pages)
+  const usualGroup = boxGroups.find((group) => group.differs.length === 0)
 
   useEffect(() => {
     const root = dialogRef.current
@@ -155,6 +158,33 @@ export function PrintPreflightWorkspace({
               </ul>
             </section>
           )}
+
+          <section aria-label="Page boxes">
+            <h3>Page boxes</h3>
+            <p>
+              {boxGroups.length === 1
+                ? `${report.pages.length === 1 ? 'This page has one set of boxes.' : `All ${report.pages.length} pages have the same page boxes and rotation.`}`
+                : `${boxGroups.length} different sets of page boxes or rotation.`}{' '}
+              Sizes are the boxes recorded in this PDF, shown as the page is rotated and compared to the
+              nearest 0.01 inch. Offsets are measured before rotation. They do not show what a printer will produce.
+            </p>
+            {boxGroups.map((group) => {
+              const title = `${group.pageNumbers.length === 1 ? 'Page' : 'Pages'} ${group.pages}`
+              return (
+                <div key={group.pages} role="group" aria-label={title}>
+                  <h4>{title}</h4>
+                  {usualGroup && group.differs.length > 0 && (
+                    <p>
+                      <strong>
+                        Differs from {usualGroup.pageNumbers.length === 1 ? 'page' : 'pages'} {usualGroup.pages}: {group.differs.join(', ')}
+                      </strong>
+                    </p>
+                  )}
+                  <p>{group.boxes.map((box) => <span key={box.label}>{box.label}: {box.text}<br /></span>)}</p>
+                </div>
+              )
+            })}
+          </section>
 
           <section aria-label="Per-page geometry and fonts">
             <h3>Pages</h3>
