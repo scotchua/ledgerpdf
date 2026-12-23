@@ -248,6 +248,15 @@ omitted path, and Save As; use Save or Save As in the app, or standalone mode
 with live access off). The approved folders still gate file access, and the
 disclosure surface above is unchanged.
 
+**Ask me before each change** (Agent access, off until chosen) holds every agent
+change to the open binder in the app's main process until the person approves
+that one change. It is about changes only: an agent with live access can still
+read the binder, and tools that write separate files in approved folders keep
+their own rules. The choice is stored in `preferences.json` in the app's private
+folder. The live socket has no request that can approve a change or alter the
+choice. This guards the open binder against an attached agent; it is not a
+defense against other software already running as the same user.
+
 ## Storage, retention, and deletion
 
 LedgerPDF does not encrypt files itself or enforce a retention schedule.

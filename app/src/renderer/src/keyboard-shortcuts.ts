@@ -197,6 +197,7 @@ export function desktopShortcutGroups(isMac: boolean): ShortcutGroup[] {
         { keys: 'R / O / L / A / H / N', action: 'Rectangle / Ellipse / Line / Arrow / Highlight / Textbox' },
         { keys: '+ / -', action: 'Increase / decrease mark size' },
         { keys: `${mod}${shift}E / ${mod}${shift}U`, action: 'Edit a copy / Fill a form copy' },
+        { keys: `${mod}${shift}A`, action: 'Go to an agent change waiting for approval' },
         { keys: `? / ${mod}/`, action: 'Open this keyboard shortcuts guide' }
       ]
     }

@@ -85,6 +85,8 @@ import { SaveMenu } from './components/SaveMenu'
 import { PdfToolsMenu } from './components/PdfToolsMenu'
 import { reviewCountDescription } from './review-count'
 import { AGENT_ACCESS_TRIGGER_ATTRIBUTE, AgentAccessPanel } from './components/AgentAccessPanel'
+import { AGENT_APPROVAL_CARD, AgentApprovalCard } from './components/AgentApprovalCard'
+import type { AgentWriteMode, LiveApprovalView } from '../../shared/live-approval'
 import { SHORTCUTS_TRIGGER_ATTRIBUTE, ShortcutsDialog } from './components/ShortcutsDialog'
 import {
   isBinderModalOpen,
@@ -508,6 +510,9 @@ export default function App(): React.JSX.Element {
     }
   }, [sendPreflightOpen, session, pageCounts, includeTapeVariance, indexIncluded, activeIndexPreview])
   const [liveOn, setLiveOn] = useState(false)
+  /** Main owns both: this window shows them and asks, and main decides. */
+  const [agentWriteMode, setAgentWriteMode] = useState<AgentWriteMode>('direct')
+  const [approvals, setApprovals] = useState<LiveApprovalView>({ current: null, waiting: 0 })
   /**
    * The initials question, open.
    *
@@ -833,6 +838,22 @@ export default function App(): React.JSX.Element {
     revision: liveRevision.current,
     documentId: liveDocumentId.current
   }
+  // A change waiting for approval was prepared against the binder as it was.
+  // Tell main the moment it moves on, so the person is never asked to approve
+  // something that would no longer mean what it says.
+  useEffect(() => {
+    window.wpt.liveBinderChanged(liveRevision.current, liveDocumentId.current)
+  }, [serializedSession, binderPath])
+  const decideApproval = useCallback(async (id: string, decision: 'approve' | 'reject') => {
+    const result = await window.wpt.decideLiveApproval(id, decision)
+    setStatus(
+      !result.ok
+        ? `The agent change was not applied. ${result.error ?? ''}`
+        : decision === 'approve'
+          ? 'Approved. The agent change is in the binder.'
+          : 'Rejected. The binder was not changed.'
+    )
+  }, [])
   /**
    * Compare-and-set store for a person's footing decision. The decision is computed
    * once from the live session; the updater only swaps `base` for `next` and has no
@@ -913,6 +934,12 @@ export default function App(): React.JSX.Element {
     // new macOS window after ⌘W while the live socket stayed open.
     window.wpt.onLiveState(applyLiveState)
     void window.wpt.getLive().then(applyLiveState)
+    window.wpt.onLiveApprovals((view) => {
+      setApprovals(view)
+      if (view.notice) setStatus(view.notice)
+    })
+    void window.wpt.liveApprovals().then(setApprovals)
+    void window.wpt.agentWriteMode().then(setAgentWriteMode)
     window.wpt.onLiveRequest((req) => {
       if (req.kind === 'pull') {
         window.wpt.liveReply(req.id, {
@@ -939,6 +966,19 @@ export default function App(): React.JSX.Element {
         })
         return
       }
+      if (req.deadline && Date.now() > req.deadline) {
+        window.wpt.liveReply(req.id, { ok: false, error: 'the binder window did not respond' })
+        return
+      }
+      // Approved for one binder. Another opened since is not the one they meant,
+      // even in the instant before its own revision moves.
+      if (req.expectedDocumentId && req.expectedDocumentId !== liveRefs.current.documentId) {
+        window.wpt.liveReply(req.id, {
+          ok: false,
+          error: 'A different binder is open now, so the approved change was refused. Read this binder before trying again.'
+        })
+        return
+      }
       // `apply`, not setSession: an agent's change lands on the undo stack and
       // autosaves exactly like a click, so a person can take it back with the
       // undo they already know and never sees a change they cannot reverse.
@@ -958,7 +998,10 @@ export default function App(): React.JSX.Element {
       // in this narrow gap.
       liveRevision.current += 1
       liveRefs.current.revision = liveRevision.current
-      liveRefs.current.apply(pushed, 'The agent changed this binder.')
+      // Rendered before the reply: an agent that reads again the moment it hears
+      // "ok" must get this binder at its settled revision, not the old one at a
+      // revision about to move, which would make its next change look stale.
+      flushSync(() => liveRefs.current.apply(pushed, 'The agent changed this binder.'))
       // A pin outlives its page if the agent's NEXT change deletes it. Only
       // arrival or real input clears one, and arrival is impossible once the
       // page is gone — so a pin on a deleted page would mute the scroll
@@ -983,6 +1026,9 @@ export default function App(): React.JSX.Element {
           )
         }
       }
+      // Before the reply, so main refuses what this change made stale before it
+      // can offer the next one for approval.
+      window.wpt.liveBinderChanged(liveRevision.current, liveDocumentId.current)
       window.wpt.liveReply(req.id, { ok: true })
     })
     // Register the request listener first. Main queues any request that arrived
@@ -3984,6 +4030,14 @@ export default function App(): React.JSX.Element {
         e.preventDefault()
         return
       }
+      if (shortcut && e.shiftKey && e.key.toLowerCase() === 'a') {
+        const waiting = document.querySelector<HTMLElement>('[data-agent-approval-heading]')
+        if (waiting) {
+          e.preventDefault()
+          waiting.focus({ preventScroll: true })
+          return
+        }
+      }
       if (shortcut && e.shiftKey && e.key.toLowerCase() === 'm') {
         e.preventDefault()
         openProduction()
@@ -4016,6 +4070,8 @@ export default function App(): React.JSX.Element {
         if (!(saveKey && el.hasAttribute('data-inspector-id'))) return
       }
       if (el?.closest('.binder-find-panel')) return
+      // Enter and Space decide a waiting agent change; a live tape must not take them.
+      if (!shortcut && el?.closest(`.${AGENT_APPROVAL_CARD}`)) return
       // Native buttons in the keypad's source picker and footing form need
       // Enter/Space to activate themselves. A live tape must not steal them.
       if (el?.tagName === 'BUTTON' && el.closest('.keypad') &&
@@ -5305,6 +5361,15 @@ export default function App(): React.JSX.Element {
       {agentPanelOpen && (
         <AgentAccessPanel
           liveOn={liveOn}
+          writeMode={agentWriteMode}
+          onWriteMode={async (mode) => {
+            try {
+              setAgentWriteMode(await window.wpt.setAgentWriteMode(mode))
+            } catch (error) {
+              setAgentWriteMode(await window.wpt.agentWriteMode())
+              setStatus(`That choice was not saved. ${String((error as Error).message ?? error)}`)
+            }
+          }}
           onToggleLive={async () => {
             const res = await window.wpt.setLive(!liveOn)
             setStatus(
@@ -5368,6 +5433,17 @@ export default function App(): React.JSX.Element {
           onInsertAmount={insertTapeAmount}
         />
       )}
+
+      <AgentApprovalCard
+        view={approvals}
+        shortcut={window.wpt.platform === 'darwin' ? '⇧⌘A' : 'Ctrl+Shift+A'}
+        pageNumber={(id) => {
+          const at = pages.findIndex((page) => page.id === id)
+          return at < 0 ? null : at + 1
+        }}
+        onDecide={decideApproval}
+        onGoToPage={(id) => jumpToPage(pages.findIndex((page) => page.id === id))}
+      />
 
       <footer className="statusbar">
         <span

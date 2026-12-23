@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { dialogKeyHandler, focusReturnTarget } from '../dialog-focus'
+import type { AgentWriteMode } from '../../../shared/live-approval'
 
 export const AGENT_ACCESS_TRIGGER_ATTRIBUTE = 'data-agent-access-trigger'
 
@@ -19,10 +20,14 @@ export const AGENT_ACCESS_TRIGGER_ATTRIBUTE = 'data-agent-access-trigger'
  */
 export function AgentAccessPanel({
   liveOn,
+  writeMode,
+  onWriteMode,
   onToggleLive,
   onClose
 }: {
   liveOn: boolean
+  writeMode: AgentWriteMode
+  onWriteMode: (mode: AgentWriteMode) => void
   onToggleLive: () => void
   onClose: () => void
 }): React.JSX.Element {
@@ -116,6 +121,34 @@ export function AgentAccessPanel({
             attributed to the AI and journalled; its marks, tapes, shapes and bookmarks can be
             undone by run, while page changes like reorders and deletions stay in the history but
             are not automatically undone. Off by default, and off again every time the app starts.
+          </p>
+          <fieldset className="ap-choice">
+            <legend>When an agent wants to change this binder</legend>
+            <label>
+              <input
+                type="radio"
+                name="agent-write-mode"
+                value="direct"
+                checked={writeMode === 'direct'}
+                onChange={() => onWriteMode('direct')}
+              />
+              Let it write directly
+            </label>
+            <label>
+              <input
+                type="radio"
+                name="agent-write-mode"
+                value="ask"
+                checked={writeMode === 'ask'}
+                onChange={() => onWriteMode('ask')}
+              />
+              Ask me before each change
+            </label>
+          </fieldset>
+          <p className="ap-why">
+            When asking is on, each change waits for you to approve or reject it, one at a time.
+            Reading is never held. A change nobody answers within 5 minutes expires. This choice is
+            remembered for every binder on this computer. An agent cannot change it.
           </p>
         </section>
 

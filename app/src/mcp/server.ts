@@ -235,6 +235,8 @@ import {
   writeBookmarkTemplateFileExclusive
 } from './bookmark-template-file'
 import { TOOL_GROUPS, TOOL_GROUP_HELP, parseToolGroups, toolGroup } from './tool-groups'
+import { LIVE_WRITE_TOOLS, WRITES_FILE_BEFORE_APPROVAL } from './live-write-tools'
+import type { AgentWriteMode } from '../shared/live-approval'
 
 // ------------------------------------------------------------------- state
 
@@ -271,8 +273,22 @@ export interface SessionOwner {
     documentId?: string
     currentPage?: string | null
     revision?: number
+    /** 'ask': the person approves each change before it applies. Read-only from here. */
+    writeMode?: AgentWriteMode
   }>
-  push: (session: Session, focus?: string | null, expectedRevision?: number) => Promise<void>
+  push: (
+    session: Session,
+    focus?: string | null,
+    expectedRevision?: number,
+    options?: {
+      /** What this client calls itself, shown to the person deciding. */
+      agent?: string
+      /** The change is now waiting for the person. */
+      onHeld?: () => void
+    }
+  ) => Promise<void>
+  /** Take back a change that is still waiting. */
+  withdraw?: () => Promise<void>
 }
 
 let owner: SessionOwner | null = null
@@ -291,6 +307,8 @@ const focus = (pageId: string | null | undefined): void => {
 }
 /** The page the person is looking at, when the app is live. */
 let currentPage: string | null = null
+/** Whether the person approves each live change first, as of the last pull. */
+let liveWriteMode: AgentWriteMode = 'direct'
 
 /**
  * This process's open run id. Run identity belongs to the agent PROCESS, not
@@ -619,11 +637,113 @@ function toolGroupNote(): string {
 
 // A server owns one mutable binder. Reads and writes must stay on that binder
 // across async extraction, live synchronisation and idempotency checks.
-let lastTool: Promise<unknown> = Promise.resolve()
-function withSessionTurn<T>(operation: () => Promise<T>): Promise<T> {
-  const result = lastTool.then(operation)
-  lastTool = result.catch(() => undefined)
-  return result
+//
+// Calls run one at a time in arrival order. The one exception is a change
+// waiting for a person: it gives its turn back, so reads carry on, while every
+// later change from this agent keeps its place behind it.
+interface SessionJob {
+  write: boolean
+  start: (hold: () => void) => Promise<void>
+}
+const sessionJobs: SessionJob[] = []
+let sessionBusy = false
+let changeWaiting = false
+
+function runNextSessionJob(): void {
+  if (sessionBusy) return
+  const at = sessionJobs.findIndex((job) => !(job.write && changeWaiting))
+  if (at < 0) return
+  const [job] = sessionJobs.splice(at, 1)
+  sessionBusy = true
+  let held = false
+  const hold = (): void => {
+    if (held) return
+    held = true
+    changeWaiting = true
+    sessionBusy = false
+    runNextSessionJob()
+  }
+  void job.start(hold).finally(() => {
+    if (held) changeWaiting = false
+    else sessionBusy = false
+    runNextSessionJob()
+  })
+}
+
+function withSessionTurn<T>(write: boolean, operation: (hold: () => void) => Promise<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    sessionJobs.push({ write, start: (hold) => operation(hold).then(resolve, reject) })
+    runNextSessionJob()
+  })
+}
+
+/** The parts of the MCP call context a waiting change needs. */
+interface CallContext {
+  signal?: AbortSignal
+  _meta?: { progressToken?: string | number }
+  sendNotification?: (notification: {
+    method: 'notifications/progress'
+    params: { progressToken: string | number; progress: number; message: string }
+  }) => Promise<void>
+}
+
+/** Publish one tool call's change to the open binder. One call is one approval. */
+async function pushLiveChange(
+  name: string,
+  target: SessionOwner,
+  changed: Session,
+  revision: number | undefined,
+  context: CallContext,
+  hold: () => void
+): Promise<void> {
+  const page = focusPage
+  // Cleared before the push: once this change waits, another call owns these.
+  activeTurn = null
+  focusPage = null
+  // A new tool that changes the binder must be added to the reviewed list first.
+  if (!LIVE_WRITE_TOOLS.has(name)) {
+    throw new Error(`${name} is not listed as a tool that may change the open binder. Its change was refused.`)
+  }
+  const client = server.server.getClientVersion()
+  const withdraw = (): void => void target.withdraw?.().catch(() => undefined)
+  let beat: NodeJS.Timeout | undefined
+  try {
+    await target.push(changed, page, revision, {
+      agent: client ? `${client.name} ${client.version}` : undefined,
+      onHeld: () => {
+        if (context.signal?.aborted) withdraw()
+        else context.signal?.addEventListener('abort', withdraw, { once: true })
+        const token = context._meta?.progressToken
+        if (token !== undefined && context.sendNotification) {
+          let progress = 0
+          const tell = (): void => {
+            progress += 1
+            void context.sendNotification?.({
+              method: 'notifications/progress',
+              params: {
+                progressToken: token,
+                progress,
+                message: 'Waiting for the person to approve this change in LedgerPDF.'
+              }
+            }).catch(() => undefined)
+          }
+          tell()
+          beat = setInterval(tell, 15_000)
+        }
+        hold()
+      }
+    })
+  } catch (error) {
+    const reason = String((error as Error).message ?? error)
+    throw new Error(
+      WRITES_FILE_BEFORE_APPROVAL.has(name)
+        ? `${reason} The separate file this tool writes was already saved; only the change to the open binder was refused.`
+        : reason
+    )
+  } finally {
+    clearInterval(beat)
+    context.signal?.removeEventListener('abort', withdraw)
+  }
 }
 
 /** Register a tool, synchronizing with the owner around it when there is one. */
@@ -631,9 +751,12 @@ const registerTool: typeof server.registerTool = (name, config, handler) =>
   // A tool outside the loaded groups is never registered, so it costs the agent nothing.
   enabledToolGroups.groups && !enabledToolGroups.groups.has(toolGroup(name))
     ? (undefined as unknown as ReturnType<typeof server.registerTool>)
-    : server.registerTool(name, config, ((...args: unknown[]) => withSessionTurn(async () => {
+    : server.registerTool(name, config, ((...args: unknown[]) => withSessionTurn(LIVE_WRITE_TOOLS.has(name), async (hold) => {
+    const context = (args[args.length - 1] ?? {}) as CallContext
     let pulledRevision: number | undefined
     if (owner) {
+      // Cancelled while it stood in line behind a change waiting for approval.
+      if (context.signal?.aborted) throw new Error('This call was cancelled before it ran.')
       const pulled = await owner.pull()
       // A long-lived MCP process can outlive several binders opened in the
       // desktop. A run is process-local, but it must still be document-scoped:
@@ -651,6 +774,7 @@ const registerTool: typeof server.registerTool = (name, config, handler) =>
       session = pulled.session
       sessionPath = pulled.path
       currentPage = pulled.currentPage ?? null
+      liveWriteMode = pulled.writeMode ?? 'direct'
       pulledRevision = pulled.revision
       activeTurn = { revision: pulled.revision, documentId: pulled.documentId }
       // The app's session never carries a run (see currentRun above). Restore
@@ -662,6 +786,7 @@ const registerTool: typeof server.registerTool = (name, config, handler) =>
       }
     }
     const before = session
+    const runBefore = currentRun
     try {
       return await (handler as (...a: unknown[]) => unknown)(...args)
     } finally {
@@ -669,9 +794,19 @@ const registerTool: typeof server.registerTool = (name, config, handler) =>
       // binder dirty or lands on their undo stack. Pushed WITHOUT the run id:
       // if activeRun crossed the socket, the person's next mark would be
       // stamped as agent work.
-      try {
-        if (owner && session !== before) await owner.push(toSaved(session), focusPage, pulledRevision)
-      } finally {
+      if (owner && session !== before) {
+        const runAfter = currentRun
+        const documentId = currentDocumentId
+        try {
+          await pushLiveChange(name, owner, toSaved(session), pulledRevision, context, hold)
+        } catch (error) {
+          // A refused change opened no run. Its id comes from the binder's own
+          // counter, so another agent can be given the same one; keeping it here
+          // would let two agents' work share a run, and one undo remove both.
+          if (currentRun === runAfter && currentDocumentId === documentId) currentRun = runBefore
+          throw error
+        }
+      } else {
         activeTurn = null
         focusPage = null
       }
@@ -3477,7 +3612,9 @@ registerTool(
       ? '\nThe cover memo is OUT OF DATE — pages moved since it was written. Re-run binder_add_cover with the same path.'
       : ''
     const where = owner
-      ? `LIVE — this is the binder open in LedgerPDF; changes appear there as you make them.` +
+      ? `LIVE — this is the binder open in LedgerPDF; ${liveWriteMode === 'ask'
+        ? 'the reviewer approves each change before it applies, so a tool that changes it waits for their answer. Make one change at a time.'
+        : 'changes appear there as you make them.'}` +
         (currentPage ? ` The reviewer is looking at ${currentPage} (binder_current_page).` : '')
       : 'Standalone — your own working binder. Save it and open it in the app to review.'
     return text(
@@ -6640,6 +6777,15 @@ registerTool(
         }
       } catch {
         // Nothing at the path: a fresh memo.
+      }
+
+      // The open binder draws its cover from this very file, so rewriting it
+      // would change what the person sees before they approved anything.
+      if (owner && existsSync(target) && (await owner.pull()).writeMode === 'ask') {
+        return fail(
+          'The reviewer approves each change first, and rewriting this memo would change the open binder before they could. ' +
+            'Delete the old cover page with binder_delete_pages, then add the cover at a new path.'
+        )
       }
 
       // Replace rather than stack: a binder with three covers has none.

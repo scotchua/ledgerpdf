@@ -10,6 +10,7 @@ import type {
   FormDateFormat,
   FormFormatSpec
 } from '../../../shared/form-author'
+import { inTabOrder } from '../../../shared/form-tab-order'
 
 /** Top-left normalized rectangle: [left, top, width, height], each 0..1 of the physical page. */
 export type FormAuthorRect = [number, number, number, number]
@@ -796,11 +797,12 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
 
   const moveTabOrder = (id: string, delta: -1 | 1): void => {
     if (locked) return
-    const idx = drafts.findIndex(d => d.id === id)
-    if (idx < 0 || idx + delta < 0 || idx + delta >= drafts.length) return
+    const shown = inTabOrder(drafts, tabMode)
+    const idx = shown.findIndex(d => d.id === id)
+    if (idx < 0 || shown[idx + delta]?.page_index !== shown[idx].page_index) return
     setTabMode('explicit')
     mutate(rows => {
-      const copy = [...rows]
+      const copy = inTabOrder(rows, tabMode)
       const [item] = copy.splice(idx, 1)
       copy.splice(idx + delta, 0, item)
       return copy.map((r, i) => ({ ...r, tab_index: i }))
@@ -810,16 +812,7 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
   const sortTabOrderByReading = (dir: 'row' | 'column'): void => {
     if (locked) return
     mutate(rows => {
-      const sorted = [...rows].sort((a, b) => {
-        if (a.page_index !== b.page_index) return a.page_index - b.page_index
-        if (dir === 'row') {
-          const rA = Math.round(a.rect[1] * 20), rB = Math.round(b.rect[1] * 20)
-          return rA !== rB ? rA - rB : a.rect[0] - b.rect[0]
-        }
-        const cA = Math.round(a.rect[0] * 20), cB = Math.round(b.rect[0] * 20)
-        return cA !== cB ? cA - cB : a.rect[1] - b.rect[1]
-      })
-      return sorted.map((r, i) => ({ ...r, tab_index: i }))
+      return inTabOrder(rows, dir).map((r, i) => ({ ...r, tab_index: i }))
     })
     setTabMode(dir)
     setNotice(`Sorted tab order by ${dir}.`)
@@ -1123,22 +1116,8 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
       : undefined
     updateDraft(editing.id, { rect: next, ...(syncedWidgets ? { widgets: syncedWidgets } : {}) })
   }
-  const effectiveTabOrder = new Map<string, number>()
-  {
-    const ordered = [...drafts].sort((a, b) => {
-      if (tabMode === 'row' || tabMode === 'column') {
-        if (a.page_index !== b.page_index) return a.page_index - b.page_index
-        if (tabMode === 'row') {
-          const rA = Math.round(a.rect[1] * 20), rB = Math.round(b.rect[1] * 20)
-          return rA !== rB ? rA - rB : a.rect[0] - b.rect[0]
-        }
-        const cA = Math.round(a.rect[0] * 20), cB = Math.round(b.rect[0] * 20)
-        return cA !== cB ? cA - cB : a.rect[1] - b.rect[1]
-      }
-      return (a.tab_index ?? drafts.indexOf(a)) - (b.tab_index ?? drafts.indexOf(b))
-    })
-    ordered.forEach((d, idx) => effectiveTabOrder.set(d.id, idx + 1))
-  }
+  const tabOrdered = inTabOrder(drafts, tabMode)
+  const effectiveTabOrder = new Map(tabOrdered.map((d, idx) => [d.id, idx + 1]))
   const nameProblem = editing ? nameMessage(editing.name) : ''
   const sizeProblem = editing ? sizeMessage(editing) : ''
   const optProblem = editing ? optionsMessage(editing) : ''
@@ -1214,7 +1193,7 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
             <p className="form-author-hint">Enter test values to verify validation, date formats, tab order, and live calculation formulas before saving.</p>
             <div className="form-author-draft-grid">
               <div>
-                {drafts.map((f, idx) => {
+                {tabOrdered.map((f, idx) => {
                   const val = draftValues[f.name] ?? f.default_value ?? (f.kind === 'checkbox' ? false : '')
                   return <div key={f.id} style={{ marginBottom: 8 }}>
                     <label style={{ display: 'grid', gap: 3, fontSize: 13 }}>
@@ -1353,7 +1332,7 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
               </div>}
 
               <div className="form-author-list" aria-label="Drafted fields" id="form-author-field-list">
-                {drafts.length ? drafts.map((item, index) => <div className="form-author-row" key={item.id}>
+                {drafts.length ? tabOrdered.map((item, index) => <div className="form-author-row" key={item.id}>
                   <input type="checkbox" aria-label={`Multi-select ${item.name}`} disabled={locked}
                     checked={multiIds.has(item.id)}
                     onChange={(e) => setMultiIds(prev => {
@@ -1368,9 +1347,9 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
                     <small>{kindLabel[item.kind]}, p.{item.page_index + 1} · {describe(item.rect)}</small>
                   </button>
                   <button type="button" aria-label={`Move ${item.name} earlier in tab order`}
-                    disabled={locked || index === 0} onClick={() => moveTabOrder(item.id, -1)}>Up</button>
+                    disabled={locked || tabOrdered[index - 1]?.page_index !== item.page_index} onClick={() => moveTabOrder(item.id, -1)}>Up</button>
                   <button type="button" aria-label={`Move ${item.name} later in tab order`}
-                    disabled={locked || index === drafts.length - 1} onClick={() => moveTabOrder(item.id, 1)}>Down</button>
+                    disabled={locked || tabOrdered[index + 1]?.page_index !== item.page_index} onClick={() => moveTabOrder(item.id, 1)}>Down</button>
                   <button type="button" disabled={locked} onClick={() => removeDraft(item)}
                     aria-label={`Remove field ${index + 1}: ${item.name || '(unnamed)'}`}>Remove</button>
                 </div>) : <p>No fields yet. Add a field above to begin.</p>}
