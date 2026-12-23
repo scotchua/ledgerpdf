@@ -21,8 +21,10 @@
  *  - A per-launch 32-byte token must be the first line a client sends. The
  *    endpoint file carrying it is 0600 on POSIX and lives beneath the user's
  *    profile ACL on Windows.
- *  - Two verbs only. A client that authenticates can read and replace the
- *    working binder — it cannot reach the filesystem through this channel.
+ *  - Three verbs only: pull, push and withdraw. A client that authenticates can
+ *    read the working binder, offer a replacement and take its own offer back.
+ *    It cannot reach the filesystem, the "ask me first" setting or an approval
+ *    through this channel. Those are window-only IPC in main/index.ts.
  *
  * Nothing here reaches the network outbound; the product's local-only claim is
  * unchanged.
@@ -33,6 +35,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { chmod, writeFile, rm, mkdir } from 'node:fs/promises'
 import path from 'node:path'
 import { liveDir, liveEndpointFile } from '../shared/live-endpoint'
+import { plainText, type AgentWriteMode } from '../shared/live-approval'
 
 export interface LiveHandle {
   socketPath: string
@@ -47,12 +50,38 @@ export interface LiveHooks {
     documentId?: string
     currentPage?: string | null
     revision?: number
+    /** Whether changes apply at once or wait for a person. For an agent to know, never to set. */
+    writeMode?: AgentWriteMode
   }>
-  push: (session: unknown, focus?: string | null, expectedRevision?: number) => Promise<void>
+  push: (
+    session: unknown,
+    focus: string | null,
+    expectedRevision: number | undefined,
+    from: LivePushContext
+  ) => Promise<void>
+  /** The client on this connection stopped waiting, or its socket closed. A host that never holds a change needs neither this nor `stopping`. */
+  withdraw?: (connection: number) => void
+  /** Live access is ending. Called while replies can still be delivered. */
+  stopping?: () => void
+}
+
+export interface LivePushContext {
+  /** The app's own number for the socket. A client cannot choose or borrow one. */
+  connection: number
+  /** The name the MCP client gave, fixed by the first push on the connection. */
+  agent: string
+  /** The client understands a "waiting for approval" reply. */
+  canWait: boolean
+  /** Tell the client the change is held, and for how long at most. */
+  waiting: (expiresInMs: number) => void
+  /** False once the client has gone or live access ended. Nobody is left to hold a change for. */
+  connected: () => boolean
 }
 
 let server: NetServer | null = null
 let handle: LiveHandle | null = null
+let activeHooks: LiveHooks | null = null
+let connections = 0
 const open = new Set<Socket>()
 const MAX_MESSAGE_BYTES = 32 * 1024 * 1024
 
@@ -117,13 +146,19 @@ async function startLiveNow(hooks: LiveHooks): Promise<LiveHandle> {
 
   server = createServer((socket) => {
     open.add(socket)
-    socket.on('close', () => open.delete(socket))
+    const connection = ++connections
+    let agent: string | null = null
+    socket.on('close', () => {
+      open.delete(socket)
+      hooks.withdraw?.(connection)
+    })
     socket.setEncoding('utf8')
 
     let authed = false
     let buffer = ''
     const reply = (value: unknown): void => {
-      socket.write(`${JSON.stringify(value)}\n`)
+      // A held change can be answered after its agent has gone.
+      if (socket.writable) socket.write(`${JSON.stringify(value)}\n`)
     }
 
     socket.on('data', (chunk: string) => {
@@ -149,6 +184,8 @@ async function startLiveNow(hooks: LiveHooks): Promise<LiveHandle> {
           session?: unknown
           focus?: string
           expectedRevision?: number
+          agent?: unknown
+          canWait?: unknown
         }
         try {
           msg = JSON.parse(line)
@@ -182,14 +219,26 @@ async function startLiveNow(hooks: LiveHooks): Promise<LiveHandle> {
                 path: got.path,
                 documentId: got.documentId,
                 currentPage: got.currentPage ?? null,
-                revision: got.revision
+                revision: got.revision,
+                writeMode: got.writeMode
               })
             } else if (msg.verb === 'push') {
+              agent ??= plainText(msg.agent, 60)
               await hooks.push(
                 msg.session,
                 typeof msg.focus === 'string' ? msg.focus : null,
-                typeof msg.expectedRevision === 'number' ? msg.expectedRevision : undefined
+                typeof msg.expectedRevision === 'number' ? msg.expectedRevision : undefined,
+                {
+                  connection,
+                  agent,
+                  canWait: msg.canWait === true,
+                  waiting: (expiresInMs) => reply({ id: msg.id, waiting: true, expiresInMs }),
+                  connected: () => handle !== null && open.has(socket) && socket.writable
+                }
               )
+              reply({ id: msg.id, ok: true })
+            } else if (msg.verb === 'withdraw') {
+              hooks.withdraw?.(connection)
               reply({ id: msg.id, ok: true })
             } else {
               reply({ id: msg.id, ok: false, error: `unknown verb: ${String(msg.verb)}` })
@@ -218,13 +267,25 @@ async function startLiveNow(hooks: LiveHooks): Promise<LiveHandle> {
   await chmod(endpointFile, 0o600).catch(() => {})
 
   handle = { socketPath, token, endpointFile }
+  activeHooks = hooks
   return handle
 }
 
 async function stopLiveNow(): Promise<void> {
   const current = handle
   handle = null
-  for (const socket of open) socket.destroy()
+  // Off means off now: nothing more is read while the last replies go out.
+  for (const socket of open) socket.removeAllListeners('data')
+  // Refuse whatever is waiting, then give those replies one turn to leave.
+  activeHooks?.stopping?.()
+  activeHooks = null
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  for (const socket of open) {
+    // `end` flushes the replies. A peer that never reads cannot hold up a quit.
+    const giveUp = setTimeout(() => socket.destroy(), 500)
+    socket.once('close', () => clearTimeout(giveUp))
+    socket.end(() => socket.destroy())
+  }
   open.clear()
   await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()))
   server = null

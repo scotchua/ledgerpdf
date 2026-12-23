@@ -5,6 +5,7 @@ import type { DocumentPropertiesSelection, DocumentPropertiesChanges, DocumentPr
   DocumentPropertiesSaved } from '../shared/document-properties'
 import type { StampLibrary } from '../shared/stamp-library'
 import type { GraphicAsset } from '../shared/graphic-stamps'
+import type { AgentWriteMode, LiveApprovalView } from '../shared/live-approval'
 import type { BinderFindBatchRequest, BinderFindBatchResult } from '../shared/binder-find'
 import type { BinderCommentsRequest, BinderCommentsResult } from '../shared/source-comments'
 import type { NativeNoteDraft, NativeNoteOpenRequest, NativeNotePreview, NativeNoteSaved,
@@ -558,10 +559,27 @@ const api = {
       payload?: unknown
       focus?: string | null
       expectedRevision?: number
+      /** Set on an approved change: it was approved for this binder and no other. */
+      expectedDocumentId?: string
+      /** After this time main has already reported the request as failed. */
+      deadline?: number
     }) => void
   ): void => {
     ipcRenderer.on('live:request', (_e, req) => cb(req))
   },
+  /** 'ask' holds each agent change to the open binder until the person decides it. */
+  agentWriteMode: (): Promise<AgentWriteMode> => ipcRenderer.invoke('live:write-mode:get'),
+  setAgentWriteMode: (mode: AgentWriteMode): Promise<AgentWriteMode> =>
+    ipcRenderer.invoke('live:write-mode:set', mode),
+  liveApprovals: (): Promise<LiveApprovalView> => ipcRenderer.invoke('live:approvals:get'),
+  onLiveApprovals: (cb: (view: LiveApprovalView) => void): void => {
+    ipcRenderer.on('live:approvals', (_e, view) => cb(view))
+  },
+  decideLiveApproval: (id: string, decision: 'approve' | 'reject'): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('live:approvals:decide', id, decision),
+  /** The binder moved on, so a change prepared against an earlier state is refused. */
+  liveBinderChanged: (revision: number, documentId: string): void =>
+    ipcRenderer.send('live:binder-changed', revision, documentId),
   liveReady: (): void => ipcRenderer.send('live:ready'),
   liveReply: (id: number, payload: unknown): void => ipcRenderer.send('live:reply', id, payload),
   /** Main announces changes after the initial authoritative pull. */

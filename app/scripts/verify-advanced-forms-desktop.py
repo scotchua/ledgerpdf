@@ -185,7 +185,7 @@ def run_copy_and_override_flow(page, authored_pdf: Path, filled_pdf: Path):
     select_by_name('total_rev')
     assert 'income_a' in panel.locator('.form-copy-deps').inner_text()
     select_by_name('prep_sig')
-    assert 'Unsigned blank signature placeholder' in panel.locator('.form-copy-editor').inner_text()
+    assert 'Empty signature field' in panel.locator('.form-copy-editor').inner_text()
 
     # Fill all editable field kinds + queue (pct_even near-tie control, pct_tie exact half_even tie)
     for fname, val in [('income_a', '200'), ('income_b', '150'), ('pct_even', '1.005000000001%'), ('pct_tie', '1.005%')]:

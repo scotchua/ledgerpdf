@@ -18,6 +18,7 @@ import { readFile } from 'node:fs/promises'
 import { connect, type Socket } from 'node:net'
 import { liveEndpointFile } from '../shared/live-endpoint'
 import type { Session } from '../renderer/src/session'
+import type { AgentWriteMode } from '../shared/live-approval'
 import type { SessionOwner } from './server'
 
 interface Reply {
@@ -29,6 +30,10 @@ interface Reply {
   documentId?: string
   currentPage?: string | null
   revision?: number
+  writeMode?: AgentWriteMode
+  /** An interim reply: the change is held for a person. The real answer follows. */
+  waiting?: boolean
+  expiresInMs?: number
 }
 
 const MAX_REPLY_BYTES = 32 * 1024 * 1024
@@ -38,6 +43,8 @@ class LiveLink {
   private seq = 0
   private buffer = ''
   private waiting = new Map<number, (r: Reply) => void>()
+  /** Called when the app says a push is held for a person's approval. */
+  private held = new Map<number, (r: Reply) => void>()
 
   constructor(socket: Socket) {
     this.socket = socket
@@ -57,7 +64,9 @@ class LiveLink {
         try {
           const reply = JSON.parse(line) as Reply
           const resolve = typeof reply.id === 'number' ? this.waiting.get(reply.id) : undefined
-          if (resolve) {
+          if (resolve && reply.waiting === true) {
+            this.held.get(reply.id as number)?.(reply)
+          } else if (resolve) {
             this.waiting.delete(reply.id as number)
             resolve(reply)
           }
@@ -77,19 +86,43 @@ class LiveLink {
     socket.on('error', abandon)
   }
 
-  send(verb: string, payload: Record<string, unknown> = {}): Promise<Reply> {
+  send(verb: string, payload: Record<string, unknown> = {}, onHeld?: () => void): Promise<Reply> {
     if (this.socket.destroyed) {
       return Promise.resolve({ ok: false, error: 'the binder window closed' })
     }
     const id = ++this.seq
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      let isHeld = false
+      const giveUp = (message: string): void => {
         this.waiting.delete(id)
-        reject(new Error('the binder window did not respond'))
-      }, 20_000)
+        this.held.delete(id)
+        reject(new Error(message))
+      }
+      let timer = setTimeout(() => giveUp('the binder window did not respond'), 20_000)
       this.waiting.set(id, (reply) => {
         clearTimeout(timer)
-        resolve(reply)
+        this.held.delete(id)
+        // No id means the connection dropped. The app drops a held change with
+        // its connection, so it cannot apply later; whether one landed in the
+        // last instant is not knowable from here, and must not be guessed.
+        resolve(isHeld && reply.id === undefined
+          ? {
+              ok: false,
+              error:
+                'LedgerPDF closed or live access ended while this change was waiting for approval. It was not confirmed as applied and cannot apply later. Check the binder before trying again.'
+            }
+          : reply)
+      })
+      this.held.set(id, (reply) => {
+        if (isHeld) return
+        isHeld = true
+        clearTimeout(timer)
+        // The app owns the deadline. This only covers an app that stops answering.
+        timer = setTimeout(() => {
+          void this.send('withdraw').catch(() => undefined)
+          giveUp('the binder window stopped responding while this change was waiting for approval, so it was withdrawn')
+        }, Math.max(0, Number(reply.expiresInMs) || 0) + 30_000)
+        onHeld?.()
       })
       this.socket.write(`${JSON.stringify({ id, verb, ...payload })}\n`)
     })
@@ -147,19 +180,25 @@ export async function attachToRunningApp(): Promise<SessionOwner | null> {
         path: reply.path ?? null,
         documentId: reply.documentId,
         currentPage: reply.currentPage ?? null,
-        revision: reply.revision
+        revision: reply.revision,
+        writeMode: reply.writeMode
       }
     },
-    push: async (session, focus, expectedRevision) => {
+    push: async (session, focus, expectedRevision, options = {}) => {
       // `focus` rides the envelope beside the session, never inside it: the
       // payload stays a pure Session, so an older app that predates following
       // simply ignores the extra key.
       const reply = await link.send('push', {
         session,
+        canWait: true,
+        ...(options.agent ? { agent: options.agent } : {}),
         ...(focus ? { focus } : {}),
         ...(typeof expectedRevision === 'number' ? { expectedRevision } : {})
-      })
+      }, options.onHeld)
       if (!reply.ok) throw new Error(reply.error ?? 'push failed')
+    },
+    withdraw: async () => {
+      await link.send('withdraw')
     }
   }
 }

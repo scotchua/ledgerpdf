@@ -647,8 +647,9 @@ A lost update on an engagement record is not an acceptable failure mode.
 
 - **The protocol stays on stdio.** MCP already works there and is fully tested;
   moving it gains nothing. Only the session crosses, which makes this channel
-  **two verbs — pull and push** — rather than an endpoint speaking arbitrary
-  MCP. Far less to get wrong, and far less to attack.
+  **three verbs: pull, push and withdraw** (an agent taking back its own
+  waiting change), rather than an endpoint speaking arbitrary MCP. Far less to
+  get wrong, and far less to attack.
 - **A unix socket (POSIX) or named pipe (Windows), never a TCP port.** There is
   no network surface at all, not even loopback. POSIX applies `0600` to the
   socket and endpoint file. On Windows the endpoint file inherits the per-user
@@ -668,6 +669,16 @@ A lost update on an engagement record is not an acceptable failure mode.
   refused for the current binder path, an omitted path, and Save As so an agent
   cannot write a stale snapshot over a newer desktop save. Use Save or Save As
   in the app; standalone mode (live access off) retains direct `binder_save`.
+- **A person can hold each change.** With *Ask me before each change* on, a push
+  waits in the main process (`src/main/live-approval.ts`) until the person
+  decides that one change. `applyLivePush` in `src/main/index.ts` is the only way
+  an agent change reaches the window, so a batch, a run undo and a single tick
+  are held alike. The card's words come from comparing the two binders
+  (`src/shared/live-approval.ts`), never from the agent. A waiting change is
+  refused as soon as the binder moves on, because ids inside it were minted from
+  the earlier binder. So approving one agent's change makes another agent's
+  waiting change ask again. A new tool that changes the binder must be added to
+  `src/mcp/live-write-tools.ts`; `verify:live-approval` fails until it is.
 - The endpoint lives in a **product-name-independent** directory
   (`src/shared/live-endpoint.ts`). Electron's userData is named after the
   display name, which is still a working title — a rename would have silently
