@@ -66,6 +66,7 @@ export interface NativeEditorParagraph {
   id: string
   kind: 'paragraph'
   text: string
+  flowText?: string
   lineCount: number
   lineIds: string[]
   runIds: string[]
@@ -426,6 +427,9 @@ export interface NativeEditorHandoffItem {
 }
 
 export interface NativeEditorHandoffView extends NativeEditorHandoffItem {
+  sourceName?: string
+  outputName?: string
+  operationSummaries?: string[]
   approvalDigest?: string
   expired?: boolean
   previewError?: string

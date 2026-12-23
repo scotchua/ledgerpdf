@@ -549,6 +549,7 @@ export function registerNativeEditorTools({
         operations: held.operations,
         previewId: held.enginePreviewId,
         output: stage.file,
+        approved_output_roots: roots,
         actor: 'agent',
         ...(held.editedSha256 ? { expectedEditedSha256: held.editedSha256 } : {})
       })

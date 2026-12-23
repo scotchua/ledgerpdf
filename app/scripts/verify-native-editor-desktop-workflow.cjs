@@ -323,6 +323,14 @@ async function run(win) {
     const y = r.top + r.height * 0.45 + 60;
     surf.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, clientX: x, clientY: y }));
   })()`)
+  await until('!!document.querySelector(".ne-new-textbox-textarea")', 'new textbox inline textarea')
+  await evaluate(`(() => {
+    const ta = document.querySelector('.ne-new-textbox-textarea');
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+    setter.call(ta, 'New editable text');
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`)
+  await clickButtonByText('Add Text Box')
   await until(`document.body.innerText.includes('2 pending operation(s) queued')`, '2 ops queued')
 
   // Undo & Redo check on textbox op

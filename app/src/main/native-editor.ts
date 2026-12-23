@@ -787,6 +787,38 @@ export function registerNativeEditorIpc(deps: NativeEditorDeps): void {
     return { engineOps, inputHashes }
   }
 
+  function summarizeHandoffOperation(op: Record<string, unknown>): string {
+    const kind = String(op.kind ?? 'edit')
+    const excerpt = (val: unknown): string => {
+      const s = String(val ?? '').replace(/\s+/g, ' ').trim()
+      return s.length > 90 ? `${s.slice(0, 87)}...` : s
+    }
+    const spec = (op.spec && typeof op.spec === 'object' ? op.spec : null) as Record<string, unknown> | null
+    const patch = (op.patch && typeof op.patch === 'object' ? op.patch : null) as Record<string, unknown> | null
+    if (kind === 'replace_paragraph' || kind === 'insert_in_paragraph') {
+      return `${kind}: "${excerpt(op.text)}"`
+    }
+    if (kind === 'insert_textbox' && spec) {
+      return `${kind}: "${excerpt(spec.text)}"`
+    }
+    if (kind === 'update_textbox' && patch && typeof patch.text === 'string') {
+      return `${kind} (${String(op.objectId ?? '')}): "${excerpt(patch.text)}"`
+    }
+    if (kind === 'insert_vector' && spec) {
+      return `${kind}: ${String(spec.shape ?? 'shape')}`
+    }
+    if (kind === 'insert_image') {
+      return `${kind}: ${path.basename(String(op.imagePath ?? 'image'))}`
+    }
+    if (kind === 'align_objects' || kind === 'distribute_objects') {
+      const ids = Array.isArray(op.objectIds) ? op.objectIds.length : 0
+      return `${kind}: ${ids} object(s) (${String(op.alignment ?? op.axis ?? '')})`
+    }
+    if (typeof op.objectId === 'string') return `${kind}: ${op.objectId}`
+    if (typeof op.paragraphId === 'string') return `${kind}: ${op.paragraphId}`
+    return kind
+  }
+
   ipcMain.handle('nativeEditor:handoffList', async (event): Promise<NativeEditorHandoffView[]> => {
     deps.assertTrusted(event)
     const strict = reconcileInterruptedNativeEditorHandoffs()
@@ -799,12 +831,19 @@ export function registerNativeEditorIpc(deps: NativeEditorDeps): void {
       if (!item || typeof item !== 'object' || typeof item.id !== 'string' || typeof item.status !== 'string') {
         continue
       }
+      const baseMeta = {
+        sourceName: path.basename(item.sourcePath || ''),
+        outputName: path.basename(item.outputPath || ''),
+        operationSummaries: (Array.isArray(item.operations) ? item.operations : []).map((op) =>
+          summarizeHandoffOperation((op && typeof op === 'object' ? op : {}) as Record<string, unknown>).slice(0, 160)
+        )
+      }
       if (item.status !== 'pending') {
-        views.push({ ...item, expired: item.status === 'expired' })
+        views.push({ ...item, ...baseMeta, expired: item.status === 'expired' })
         continue
       }
       if (isNativeEditorHandoffExpired(item)) {
-        views.push({ ...item, expired: true, previewError: 'Proposal expired (older than 7 days).' })
+        views.push({ ...item, ...baseMeta, expired: true, previewError: 'Proposal expired (older than 7 days).' })
         continue
       }
       try {
@@ -865,7 +904,11 @@ export function registerNativeEditorIpc(deps: NativeEditorDeps): void {
         })
         views.push({
           ...item,
+          ...baseMeta,
+          sourcePath: source,
+          sourceName: path.basename(source),
           outputPath: output,
+          outputName: path.basename(output),
           warnings: freshWarnings,
           potentialLosses: freshLosses,
           requiredConfirmations: freshRequired,
@@ -878,7 +921,7 @@ export function registerNativeEditorIpc(deps: NativeEditorDeps): void {
         })
       } catch (err) {
         shownHandoffs.delete(`${wcId}:${item.id}`)
-        views.push({ ...item, previewError: String((err as Error)?.message ?? err) })
+        views.push({ ...item, ...baseMeta, previewError: String((err as Error)?.message ?? err) })
       }
     }
     return views
@@ -996,6 +1039,7 @@ export function registerNativeEditorIpc(deps: NativeEditorDeps): void {
           operations: shown.engineOps,
           previewId: shown.enginePreviewId,
           output: liveOutput,
+          approved_output_roots: roots,
           actor: 'agent',
           expectedEditedSha256: shown.editedSha256,
           ...(acknowledgeEvidenceImpact === true ? { acknowledgeEvidenceImpact: true } : {})

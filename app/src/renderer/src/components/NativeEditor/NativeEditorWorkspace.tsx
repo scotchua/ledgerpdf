@@ -7,10 +7,15 @@ import {
   type NativeEditorApplyResult,
   type NativeEditorInspectResult,
   type NativeEditorOperation,
+  type NativeEditorParagraph,
   type NativeEditorPreviewResult,
   type NativeEditorToolMode,
   type NativeEditorViewMode
 } from '../../../../shared/native-editor'
+
+function paragraphEditableText(p: NativeEditorParagraph): string {
+  return p.flowText ?? p.text.replace(/\n+/g, ' ')
+}
 import { dialogKeyHandler } from '../../dialog-focus'
 import { NativeEditorInspector } from './NativeEditorInspector'
 import { NativeEditorToolbar } from './NativeEditorToolbar'
@@ -101,6 +106,10 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
   const [handoffError, setHandoffError] = useState('')
   const [dragStart, setDragStart] = useState<[number, number] | null>(null)
   const [dragCurrent, setDragCurrent] = useState<[number, number] | null>(null)
+  const [newTextboxDraft, setNewTextboxDraft] = useState<{
+    bbox: [number, number, number, number]
+    text: string
+  } | null>(null)
 
   const undoStackRef = useRef(new NativeEditorUndoStack<NativeEditorOperation>())
   const [opsVersion, setOpsVersion] = useState(0)
@@ -192,12 +201,12 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
     (op) => op.kind === 'replace_paragraph' && op.paragraphId === singleSelectedId
   )
   const hasParagraphDraft = Boolean(selectedParagraph?.editable && (
-    (paragraphDraft !== selectedParagraph.text &&
+    (paragraphDraft !== paragraphEditableText(selectedParagraph) &&
       (queuedParagraph?.kind !== 'replace_paragraph' || paragraphDraft !== queuedParagraph.text)) ||
     (alignment !== selectedParagraph.alignment &&
       (queuedParagraph?.kind !== 'replace_paragraph' || alignment !== queuedParagraph.alignment))
   ))
-  const hasUnsavedEdits = hasParagraphDraft || (operations.length > 0 && !savedResult)
+  const hasUnsavedEdits = hasParagraphDraft || Boolean(newTextboxDraft) || (operations.length > 0 && !savedResult)
 
   const clearPreview = useCallback(() => {
     setPreview(null)
@@ -213,6 +222,7 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
     inlineAbortRef.current = false
     inlineSessionRef.current = null
     setInlineEditId(null)
+    setNewTextboxDraft(null)
     setParagraphDraft('')
     setApprovedSub('')
     setAllowExpand(false)
@@ -355,7 +365,7 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
       const nextAlign =
         overrideAlignment ??
         (selectedParagraph && selectedParagraph.id === targetPara.id ? alignment : targetPara.alignment)
-      if (nextText === targetPara.text && nextAlign === targetPara.alignment) return
+      if (nextText === paragraphEditableText(targetPara) && nextAlign === targetPara.alignment) return
       queueOp({
         kind: 'replace_paragraph',
         paragraphId: targetPara.id,
@@ -394,7 +404,7 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
       const targetId = inlineSessionRef.current?.paragraphId ?? inlineEditId
       inlineSessionRef.current = null
       const p = targetId ? page?.paragraphs.find((item) => item.id === targetId) ?? null : null
-      if (p) setParagraphDraft(p.text)
+      if (p) setParagraphDraft(paragraphEditableText(p))
       setInlineEditId(null)
     },
     [inlineEditId, page]
@@ -406,13 +416,14 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
       if (inlineSessionRef.current && inlineSessionRef.current.paragraphId !== para.id) {
         commitInlineEdit()
       }
+      const editable = paragraphEditableText(para)
       inlineAbortRef.current = false
       inlineSessionRef.current = {
         paragraphId: para.id,
-        draft: para.text,
+        draft: editable,
         alignment: para.alignment
       }
-      setParagraphDraft(para.text)
+      setParagraphDraft(editable)
       setAlignment(para.alignment)
       setInlineEditId(para.id)
     },
@@ -441,7 +452,7 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
     if (para) {
       if (inlineSessionRef.current?.paragraphId !== para.id) {
         setInlineEditId(null)
-        setParagraphDraft(para.text)
+        setParagraphDraft(paragraphEditableText(para))
         setAlignment(para.alignment)
       }
     } else {
@@ -719,22 +730,7 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
       : [Math.min(x0, x1), Math.min(y0, y1), Math.max(x0, x1), Math.max(y0, y1)]
 
     if (tool === 'textbox') {
-      queueOp({
-        kind: 'insert_textbox',
-        spec: {
-          text: 'New editable text',
-          bbox,
-          fontFamily,
-          fontSizePt,
-          bold,
-          italic,
-          underline,
-          strikethrough,
-          colorRgb: hexToRgbNorm(colorHex),
-          alignment,
-          listStyle
-        }
-      })
+      setNewTextboxDraft({ bbox, text: '' })
       setTool('select')
     } else if (tool === 'image' && pendingImage) {
       const explicitAlt = pendingImageAlt.trim()
@@ -993,8 +989,58 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
                     <strong>{h.status} · Page {h.pageIndex + 1} · {h.reason}</strong>
                     <span className="ne-badge">{h.id}</span>
                   </div>
+                  <div style={{ fontSize: 12, display: 'flex', flexDirection: 'column', gap: 2 }}>
+                    <div><strong>Source:</strong> {h.sourceName || h.sourcePath} <span style={{ opacity: 0.75 }}>({h.sourcePath})</span></div>
+                    <div><strong>Output copy:</strong> {h.outputName || h.outputPath} <span style={{ opacity: 0.75 }}>({h.outputPath})</span></div>
+                    {(h.operationSummaries?.length ?? 0) > 0 && (
+                      <div>
+                        <strong>Operation(s):</strong>{' '}
+                        {h.operationSummaries!.join('; ')}
+                      </div>
+                    )}
+                  </div>
+                  {h.beforePngDataUrl && h.afterPngDataUrl && (
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 4 }}>
+                      <figure style={{ margin: 0 }}>
+                        <figcaption style={{ fontSize: 11, fontWeight: 600 }}>Before</figcaption>
+                        <img
+                          src={h.beforePngDataUrl}
+                          alt={`Before preview for ${h.id}`}
+                          style={{ maxWidth: 220, maxHeight: 260, border: '1px solid var(--border, #cbd5e1)', borderRadius: 4 }}
+                        />
+                      </figure>
+                      <figure style={{ margin: 0 }}>
+                        <figcaption style={{ fontSize: 11, fontWeight: 600 }}>After</figcaption>
+                        <img
+                          src={h.afterPngDataUrl}
+                          alt={`After preview for ${h.id}`}
+                          style={{ maxWidth: 220, maxHeight: 260, border: '1px solid var(--border, #cbd5e1)', borderRadius: 4 }}
+                        />
+                      </figure>
+                    </div>
+                  )}
                   {h.previewError && <div className="ne-warning-box">{h.previewError}</div>}
                   {h.warnings?.map((w, i) => <div key={i} className="ne-warning-box">{w}</div>)}
+                  {h.status === 'interrupted' && (
+                    <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
+                      <button
+                        type="button"
+                        className="ne-tool-btn"
+                        onClick={async () => {
+                          setHandoffError('')
+                          try {
+                            const res = await window.wpt.nativeEditorHandoffResolve(h.id, 'dismiss')
+                            if (!res.ok) setHandoffError(res.error || 'Dismiss failed')
+                            setHandoffs(await window.wpt.nativeEditorHandoffList())
+                          } catch (err) {
+                            setHandoffError(err instanceof Error ? err.message : String(err))
+                          }
+                        }}
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  )}
                   {h.status === 'pending' && !h.previewError && !h.expired && h.approvalDigest && (
                     <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
                       {needsAck && (
@@ -1013,9 +1059,13 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
                         disabled={needsAck && !acked}
                         onClick={async () => {
                           setHandoffError('')
-                          const res = await window.wpt.nativeEditorHandoffResolve(h.id, 'approved', '', h.approvalDigest, acked)
-                          if (!res.ok) setHandoffError(res.error || 'Approval failed')
-                          setHandoffs(await window.wpt.nativeEditorHandoffList())
+                          try {
+                            const res = await window.wpt.nativeEditorHandoffResolve(h.id, 'approved', '', h.approvalDigest, acked)
+                            if (!res.ok) setHandoffError(res.error || 'Approval failed')
+                            setHandoffs(await window.wpt.nativeEditorHandoffList())
+                          } catch (err) {
+                            setHandoffError(err instanceof Error ? err.message : String(err))
+                          }
                         }}
                       >
                         Approve &amp; Save Copy
@@ -1024,8 +1074,14 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
                         type="button"
                         className="ne-tool-btn ne-danger-btn"
                         onClick={async () => {
-                          await window.wpt.nativeEditorHandoffResolve(h.id, 'rejected')
-                          setHandoffs(await window.wpt.nativeEditorHandoffList())
+                          setHandoffError('')
+                          try {
+                            const res = await window.wpt.nativeEditorHandoffResolve(h.id, 'rejected')
+                            if (!res.ok) setHandoffError(res.error || 'Reject failed')
+                            setHandoffs(await window.wpt.nativeEditorHandoffList())
+                          } catch (err) {
+                            setHandoffError(err instanceof Error ? err.message : String(err))
+                          }
                         }}
                       >
                         Reject
@@ -1182,6 +1238,81 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
                         </div>
                       )
                     })}
+
+                    {newTextboxDraft && (
+                      <div
+                        className="ne-new-textbox-overlay"
+                        style={{
+                          position: 'absolute',
+                          left: `${visualPtToScreenPx(newTextboxDraft.bbox[0], zoom)}px`,
+                          top: `${visualPtToScreenPx(newTextboxDraft.bbox[1], zoom)}px`,
+                          width: `${Math.max(140, visualPtToScreenPx(newTextboxDraft.bbox[2] - newTextboxDraft.bbox[0], zoom))}px`,
+                          zIndex: 20
+                        }}
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <textarea
+                          aria-label="New text box editor"
+                          className="ne-inline-textarea ne-new-textbox-textarea"
+                          placeholder="Type text for new box..."
+                          style={{
+                            width: '100%',
+                            minHeight: `${Math.max(44, visualPtToScreenPx(newTextboxDraft.bbox[3] - newTextboxDraft.bbox[1], zoom))}px`,
+                            fontSize: `${Math.max(9, fontSizePt * zoom)}px`
+                          }}
+                          autoFocus
+                          value={newTextboxDraft.text}
+                          onChange={(e) =>
+                            setNewTextboxDraft((prev) => (prev ? { ...prev, text: e.target.value } : null))
+                          }
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape') {
+                              e.preventDefault()
+                              e.stopPropagation()
+                              setNewTextboxDraft(null)
+                            }
+                          }}
+                        />
+                        <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
+                          <button
+                            type="button"
+                            className="ne-btn-primary"
+                            disabled={!newTextboxDraft.text.trim()}
+                            onClick={() => {
+                              const trimmed = newTextboxDraft.text.trim()
+                              if (!trimmed) return
+                              queueOp({
+                                kind: 'insert_textbox',
+                                spec: {
+                                  text: trimmed,
+                                  bbox: newTextboxDraft.bbox,
+                                  fontFamily,
+                                  fontSizePt,
+                                  bold,
+                                  italic,
+                                  underline,
+                                  strikethrough,
+                                  colorRgb: hexToRgbNorm(colorHex),
+                                  alignment,
+                                  listStyle
+                                }
+                              })
+                              setNewTextboxDraft(null)
+                            }}
+                          >
+                            Add Text Box
+                          </button>
+                          <button
+                            type="button"
+                            className="ne-tool-btn"
+                            onClick={() => setNewTextboxDraft(null)}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    )}
 
                     {dragStart && dragCurrent && (
                       <div
