@@ -154,6 +154,23 @@ def test_the_pdf_2_tab_order_value_is_written_only_into_pdf_2_files(tmp_path, st
         assert _listed(out) == ["charlie", "alpha", "bravo", "delta"]
 
 
+@pytest.mark.parametrize("mode", ["explicit", "row", "column", "structure"])
+def test_an_old_pdf_2_value_is_removed_from_every_page_of_an_older_file(tmp_path, mode):
+    first = _author(_blank(tmp_path / "s.pdf", pages=3), tmp_path / "first.pdf", [
+        _field("alpha", [0.1, 0.5, 0.25, 0.05]), _field("bravo", [0.1, 0.5, 0.25, 0.05], page=2),
+        _field("charlie", [0.1, 0.1, 0.25, 0.05], page=2)])
+    source = tmp_path / "old.pdf"
+    with pikepdf.open(first) as pdf:
+        for page, tabs in zip(pdf.pages, ("/W", "/W", "/R")):
+            page.obj[Name("/Tabs")] = Name(tabs)
+        pdf.save(source)
+    order = _listed(source, 1)
+    out = _author(source, tmp_path / "o.pdf", [_field("delta", [0.1, 0.7, 0.25, 0.05])], mode)
+    assert _tabs(out, 0) == {"row": Name("/R"), "column": Name("/C")}.get(mode)
+    assert _tabs(out, 1) is None and _listed(out, 1) == order == ["bravo", "charlie"]
+    assert _tabs(out, 2) == Name("/R")
+
+
 def test_filling_other_fields_leaves_the_empty_signature_field_intact(tmp_path):
     source = _author(_blank(tmp_path / "s.pdf"), tmp_path / "a.pdf", [
         _field("sign_here", [0.1, 0.8, 0.3, 0.06], kind="signature", tab_index=1),

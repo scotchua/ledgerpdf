@@ -831,7 +831,7 @@ def _set_page_tabs(pdf, page_obj, tab_mode: str, author_set_order: bool) -> None
     elif _is_pdf_2(pdf):
         if current is None or (author_set_order and current in (Name("/R"), Name("/C"))):
             page_obj[Name("/Tabs")] = Name("/W")
-    elif current == Name("/W") or (author_set_order and current in (Name("/R"), Name("/C"))):
+    elif author_set_order and current in (Name("/R"), Name("/C")):
         del page_obj[Name("/Tabs")]
 
 
@@ -1109,6 +1109,11 @@ def _build(pdf, acro, rows: list[dict], tab_mode: str = "explicit", *, explicit_
         expected_page_tab_names[p_idx] = _order_page_annots(
             pdf, p_idx, entries, tab_mode, author_set_order=author_set_order
         )
+    if not _is_pdf_2(pdf):
+        # An earlier version wrote /W into these files too, so pages with no new field are cleaned as well.
+        for page in pdf.pages:
+            if page.obj.get(Name("/Tabs")) == Name("/W"):
+                del page.obj[Name("/Tabs")]
 
     calc_rows = [r for r in rows if r["calculation"] is not None]
     if calc_rows:
