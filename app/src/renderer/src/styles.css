@@ -4259,6 +4259,82 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   padding: 2px 7px;
 }
 
+.ap-choice {
+  border: 0;
+  margin: 12px 0 0;
+  padding: 0;
+}
+.ap-choice legend {
+  font-weight: 600;
+  font-size: 13px;
+  padding: 0;
+}
+.ap-choice label {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+/* An agent change waiting for a decision. Above the page, below every dialog
+   and workspace: it asks, it never interrupts. */
+.agent-approval {
+  position: fixed;
+  left: var(--md);
+  bottom: 56px;
+  z-index: 45;
+  width: 400px;
+  max-width: calc(100vw - 24px);
+  max-height: 60vh;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: var(--md);
+  background: var(--surface);
+  border: 1px solid var(--warning);
+  border-radius: var(--r-md);
+  box-shadow: 0 8px 28px rgb(0 0 0 / 0.2);
+}
+.agent-approval p {
+  margin: 0;
+}
+.aa-title {
+  font-weight: 700;
+}
+.aa-count,
+.aa-why,
+.aa-hint {
+  color: var(--ink-gray, #46565c);
+  font-weight: 400;
+  font-size: 12px;
+}
+.aa-agent {
+  overflow-wrap: anywhere;
+}
+.aa-lines {
+  margin: 0;
+  padding-left: 18px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+.aa-pages {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+.aa-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--sm);
+}
+.aa-hint {
+  margin-right: auto;
+}
+.aa-actions button[aria-disabled='true'] {
+  opacity: 0.5;
+}
+
 /* Locate original: a small chooser for the source that was moved or renamed.
    Files are named by file name and page count only, never by folder. */
 .locate-original-backdrop {
