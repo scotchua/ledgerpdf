@@ -283,6 +283,7 @@ redaction_copy_apply redaction_copy_info redaction_copy_preview revision_compare
 revision_compare_page revision_compare_propose_mapping revision_compare_start revision_compare_status
 revision_report_export revision_report_preview revision_rollforward_apply revision_rollforward_preview
 save_document_properties_copy searchable_copy_apply searchable_copy_info searchable_copy_preview
+split_pdf_apply split_pdf_handoff_list split_pdf_handoff_propose split_pdf_info split_pdf_preview
 text_highlight_apply text_highlight_find text_highlight_preview`.trim().split(/\s+/)
 
 async function toolChecks(): Promise<void> {
