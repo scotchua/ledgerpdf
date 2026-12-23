@@ -77,6 +77,7 @@ import { registerComparePagesIpc } from './compare-pages'
 import { registerRevisionRollforwardIpc } from './revision-rollforward'
 import { registerDocumentIntelligenceIpc } from './document-intelligence'
 import { registerProductionIpc } from './production'
+import { registerSplitPdfIpc } from './split-pdf'
 import { registerPdfAccessibilityIpc } from './pdf-accessibility'
 import { registerRecipientPagePreviewIpc } from './recipient-page-preview'
 import { checkedIndexPreview, parseIndexPlan } from '../shared/bookmark-index'
@@ -1213,6 +1214,14 @@ function registerIpc(): void {
     readApprovedRoots: readAgentRoots,
     defaultDir: defaultSaveDir,
     hiddenDevTest: isDev && backgroundTest
+  })
+  registerSplitPdfIpc({
+    assertTrusted: assertTrustedIpc,
+    runEngine,
+    dialog,
+    readApprovedRoots: readAgentRoots,
+    hiddenDevTest: isDev && backgroundTest,
+    isActiveWorkingCopy
   })
   // The same input grants the reader and the export writer use; no output grant is involved.
   registerRecipientPagePreviewIpc({
