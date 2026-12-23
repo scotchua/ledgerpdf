@@ -198,6 +198,40 @@ function wordChecks(): void {
   says('a part this version has no words for', /Change other binder data \(brandNewPart\)/, (s) => { any(s).brandNewPart = 1 })
   says('an empty change', /No visible change/, () => undefined)
 
+  const flood = (s: Session): void => {
+    any(s).marks = Array.from({ length: 400 }, (_, i) => ({ id: `m${i}`, kind: 'tick', page: 'a', nx: 0, ny: 0, by: 'agent' }))
+    any(s).shapes = Array.from({ length: 400 }, (_, i) => ({ id: `s${i}`, kind: 'rect', page: 'b', by: 'agent' }))
+    any(s).marks.push({ id: 'mine', kind: 'tick', page: 'd', nx: 0, ny: 0, note: 'forged' })
+    any(s).journal = [{ id: 'jx', action: 'x', what: 'not me' }]
+    s.journal!.push({ id: 'jy', action: 'x', what: 'forged entry' } as never)
+    any(s).calculatorMemoryCents = 5
+    s.reviewer = 'ZZ'
+    any(s).brandNewPart = 1
+    s.seq = 0
+  }
+  const flooded = words(flood)
+  for (const [name, expected] of Object.entries({
+    'rewritten history': /Rewrite or remove earlier/, 'an entry recorded as yours': /recorded as yours: "forged entry"/,
+    'an unlabelled mark': /"forged" \(not labelled as agent work\)/, 'the calculator memory': /calculator memory/,
+    'reviewer initials': /reviewer initials/, 'an unknown part': /brandNewPart/, 'reset numbering': /Reset the numbering/,
+    'how many marks are left out': /And \d+ more changes to marks not listed/, 'how many shapes are left out': /And \d+ more changes to shapes not listed/
+  })) check(`a flood of ordinary changes cannot hide ${name}`, expected.test(flooded), flooded.slice(-900))
+  const shown = flooded.split(' | ')
+  const leftOut = shown.reduce((sum, text) => sum + Number(/^And (\d+) more change/.exec(text)?.[1] ?? 0), 0)
+  check('a shortened list stays short and its counts add up', shown.length <= 215 && shown.filter((t) => !/^And \d+ more/.test(t)).length + leftOut === 807,
+    [shown.length, leftOut])
+
+  const relabel = (from: string | undefined, to: string | undefined): string => {
+    const make = (by: string | undefined): Session => {
+      const s = base()
+      any(s).marks = [{ id: 'mk', kind: 'tick', page: 'a', nx: 0, ny: 0, ...(by ? { by } : {}) }]
+      return s
+    }
+    return describeLiveChange(make(from), make(to)).lines.join(' | ')
+  }
+  check('says: agent work passed off as the person\'s', /no longer labelled as agent work/.test(relabel('agent', undefined)), relabel('agent', undefined))
+  check('says: the person\'s work claimed by an agent', /now labelled as agent work/.test(relabel(undefined, 'agent')), relabel(undefined, 'agent'))
+
   // Any field of a saved session that changes must produce a line of its own.
   const samples: Record<string, unknown> = {
     sources: [], pages: [], titles: { k: 'x' }, bookmarks: [{ id: 'b', page: 'a', title: 't' }], bookmarkPages: { k: 'b' },
@@ -217,6 +251,7 @@ function wordChecks(): void {
   check('every saved field of a session is covered by that check', fields.length > 20 && unsampled.length === 0, unsampled)
 
   check('agent text cannot break or reorder its line', plainText('ok\n\u202eevil\u200b\u0007 x') === 'ok evil x', plainText('ok\n\u202eevil\u200b\u0007 x'))
+  check('the Arabic letter mark is stripped too', plainText('a\u061cb') === 'ab')
   const pages = describeLiveChange(base(), { ...base(), pages: base().pages.slice(1) }).pages
   check('the page of a deletion is offered to look at', pages.some((page) => page.id === 'a' && page.number === 1))
 }

@@ -8,7 +8,7 @@
  * endpoint token and a raw socket. Synthetic pages only; no window is shown.
  */
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { connect } from 'node:net'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -22,7 +22,7 @@ const REPO = path.resolve(APP, '..')
 const SERVER = path.join(APP, 'out', 'mcp-server.cjs')
 const FIXTURE = path.join(REPO, 'spike', 'fixtures', 'fixture_a.pdf')
 const WORK = path.join(REPO, 'spike', 'out', 'live-approval')
-const BINDER = path.join(WORK, 'binder.pdf')
+let BINDER = path.join(WORK, 'binder.pdf')
 const ENDPOINT = path.join(WORK, 'endpoint.json')
 const USERDATA = path.join(WORK, 'userdata')
 
@@ -119,7 +119,7 @@ try {
     const probe = await rawSocket()
     const ready = await until(async () => (await probe.ask('pull'))?.path === BINDER, 30_000, 200)
     probe.close()
-    if (!ready) throw new Error('the saved binder never opened')
+    if (!ready) throw new Error(`the saved binder never opened: ${await statusText()}\n${app.log.slice(-1500)}`)
     await sleep(500)
   }
   const state = async () => {
@@ -389,6 +389,24 @@ try {
   await cancelled
   check('a change the agent cancelled leaves the line and never applies', !!(await noCard()) && same(beforeCancel, await state()))
 
+  // ---- the window is still applying an approved change when main stops waiting for it
+  await app.evaluate(`(() => { const real = JSON.stringify; JSON.stringify = function (value, ...rest) {
+    if (value?.marks?.some?.((m) => m.note === 'slow landing')) {
+      JSON.stringify = real
+      const end = performance.now() + 16000
+      while (performance.now() < end) { /* a very large binder */ }
+    }
+    return real.call(this, value, ...rest) } })()`)
+  const slow = alpha.call(...tick(p1, 'slow landing', 0.8))
+  await cardReady((c) => /slow landing/.test(c.text))
+  await app.click(APPROVE)
+  const slowResult = await slow
+  const afterSlow = await state()
+  check('a change that lands after main stops waiting is in the binder', afterSlow.session.marks.some((m) => m.note === 'slow landing'))
+  check('and the agent is told it may have been applied, not that it failed',
+    slowResult.error && /may or may not have been applied/.test(slowResult.text), slowResult)
+  check('and so is the person', /may or may not be in it/.test(await statusText()), await statusText())
+
   // ---- live access stopped while something waits
   const cut = alpha.call('binder_delete_pages', { pageIds: [p3] })
   await cardReady()
@@ -404,6 +422,12 @@ try {
 
   // ---- next launch: the choice held, nobody answers, then the app quits
   writeFileSync(path.join(USERDATA, 'preferences.json'), '{"agentWrites":"ask"}')
+  // Its own copy of the saved binder. Off macOS the first app is ended rather
+  // than quit, so it leaves its lock (held for 30 seconds, by design) and its
+  // autosave beside the first one, and the app rightly refuses or asks.
+  const reopened = path.join(WORK, 'reopened.pdf')
+  copyFileSync(BINDER, reopened)
+  BINDER = reopened
   await launch({ WPT_DEV_APPROVAL_TIMEOUT_MS: '6000' })
   check('the choice to be asked survives a restart', (await app.evaluate('window.wpt.agentWriteMode()')) === 'ask')
   const gamma = await agent('gamma-agent')

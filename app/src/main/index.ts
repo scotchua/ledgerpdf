@@ -36,7 +36,7 @@ import {
   writePreparerInitials
 } from './preferences'
 import { APPROVAL_TIMEOUT_MS, ApprovalQueue, CHANGED, type Approval } from './live-approval'
-import { describeLiveChange, type AgentWriteMode } from '../shared/live-approval'
+import { describeLiveChange, LIVE_PUSH_UNCONFIRMED, type AgentWriteMode } from '../shared/live-approval'
 import type { LivePushContext } from './live-host'
 import { liveSignoffChange } from '../renderer/src/section-signoff'
 import {
@@ -584,7 +584,9 @@ function askRenderer(
       reject(
         new Error(
           pending?.sent
-            ? 'the binder window did not respond'
+            // The window may have started applying before the timer fired, so
+            // this must not claim that nothing changed.
+            ? kind === 'push' ? LIVE_PUSH_UNCONFIRMED : 'the binder window did not respond'
             : 'the binder window did not become ready'
         )
       )
@@ -598,8 +600,8 @@ function askRenderer(
         ...(focus ? { focus } : {}),
         ...(typeof expectedRevision === 'number' ? { expectedRevision } : {}),
         ...(expectedDocumentId ? { expectedDocumentId } : {}),
-        // The agent is told "did not respond" at the timer below. A window that
-        // wakes up after that must not apply what was already reported as failed.
+        // The agent stops being answered at the timer above. A window that wakes
+        // up late refuses the change instead of applying it unannounced.
         deadline: Date.now() + 14_000
       },
       sent: false,

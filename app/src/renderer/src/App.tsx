@@ -85,7 +85,7 @@ import { PdfToolsMenu } from './components/PdfToolsMenu'
 import { reviewCountDescription } from './review-count'
 import { AGENT_ACCESS_TRIGGER_ATTRIBUTE, AgentAccessPanel } from './components/AgentAccessPanel'
 import { AGENT_APPROVAL_CARD, AgentApprovalCard } from './components/AgentApprovalCard'
-import type { AgentWriteMode, LiveApprovalView } from '../../shared/live-approval'
+import { LIVE_PUSH_UNCONFIRMED, type AgentWriteMode, type LiveApprovalView } from '../../shared/live-approval'
 import { SHORTCUTS_TRIGGER_ATTRIBUTE, ShortcutsDialog } from './components/ShortcutsDialog'
 import {
   isBinderModalOpen,
@@ -844,7 +844,9 @@ export default function App(): React.JSX.Element {
   const decideApproval = useCallback(async (id: string, decision: 'approve' | 'reject') => {
     const result = await window.wpt.decideLiveApproval(id, decision)
     setStatus(
-      !result.ok
+      result.error === LIVE_PUSH_UNCONFIRMED
+        ? 'The binder was slow to answer, so the agent change may or may not be in it. Check the page before going on.'
+        : !result.ok
         ? `The agent change was not applied. ${result.error ?? ''}`
         : decision === 'approve'
           ? 'Approved. The agent change is in the binder.'
@@ -964,7 +966,7 @@ export default function App(): React.JSX.Element {
         return
       }
       if (req.deadline && Date.now() > req.deadline) {
-        window.wpt.liveReply(req.id, { ok: false, error: 'the binder window did not respond' })
+        window.wpt.liveReply(req.id, { ok: false, error: 'The binder window was busy too long, so this change was refused. Nothing was applied.' })
         return
       }
       // Approved for one binder. Another opened since is not the one they meant,

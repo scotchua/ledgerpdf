@@ -51,6 +51,11 @@ export interface LiveApprovalView {
   notice?: string
 }
 
+/** The change was sent and no answer came back. Saying it failed would be a guess. */
+export const LIVE_PUSH_UNCONFIRMED =
+  'The binder window did not answer in time, so this change may or may not have been applied. ' +
+  'Read the binder again before retrying, so the change is not made twice.'
+
 const MAX_LINES = 200
 
 /** Agent text sits beside an Approve button, so it cannot break or reorder its line. */
@@ -58,7 +63,7 @@ export function plainText(value: unknown, max = 140): string {
   if (typeof value !== 'string') return ''
   const flat = value
     .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ')
-    .replace(/[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, '')
+    .replace(/[\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, '')
     .replace(/\s+/g, ' ')
     .trim()
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat
@@ -117,8 +122,24 @@ const DESCRIBED = new Set<string>([
   'activeRun'
 ])
 
+/** What a shortened list is a list of. */
+const ITEM_WORDS: Partial<Record<keyof Session, string>> = {
+  marks: 'marks', tapes: 'calculator tapes', shapes: 'shapes', graphicStamps: 'graphic stamp designs',
+  links: 'links', bookmarks: 'bookmarks', footingExceptions: 'footing exceptions', sources: 'source files',
+  statuses: 'page statuses', titles: 'bookmark names', bookmarkPages: 'bookmark pages', legend: 'the legend'
+}
+const byAgent = (item: unknown): boolean => (item as { by?: unknown } | null)?.by === 'agent'
+
 export function describeLiveChange(before: Session, after: Session): LiveChangeDescription {
-  const lines: string[] = []
+  // Kept apart by subject, so a long list of one kind can never push another off the card.
+  const groups: Array<{ name: string; warnings: string[]; lines: string[] }> = []
+  let lines: string[] = []
+  let warnings: string[] = []
+  const group = (name: string): void => {
+    lines = []
+    warnings = []
+    groups.push({ name, warnings, lines })
+  }
   const touched = new Map<string, number>()
   const beforePages = list<BinderPage>(before.pages)
   const afterPages = list<BinderPage>(after.pages)
@@ -145,6 +166,7 @@ export function describeLiveChange(before: Session, after: Session): LiveChangeD
     return `page${pages.length === 1 ? '' : 's'} ${runs.join(', ')}`
   }
 
+  group('pages')
   // Pages first: these change the binder rather than annotate it.
   const sources = new Map([...list<SourceDoc>(before.sources), ...list<SourceDoc>(after.sources)]
     .map((source) => [source.id, source]))
@@ -185,23 +207,27 @@ export function describeLiveChange(before: Session, after: Session): LiveChangeD
     const was = list<T>(before[key])
     const now = list<T>(after[key])
     if (sameValue(was, now)) return
-    const start = lines.length
+    group(ITEM_WORDS[key] ?? 'items')
     const old = new Map(was.map((item) => [item.id, item]))
     const next = new Map(now.map((item) => [item.id, item]))
     for (const item of now) {
       const prior = old.get(item.id)
       if (!prior) {
-        const label = agentLabel && (item as { by?: unknown }).by !== 'agent' ? ' (not labelled as agent work)' : ''
-        lines.push(`Add ${name(item)}${where(item)}${detail(item)}${label}`)
+        const unlabelled = agentLabel && !byAgent(item)
+        ;(unlabelled ? warnings : lines)
+          .push(`Add ${name(item)}${where(item)}${detail(item)}${unlabelled ? ' (not labelled as agent work)' : ''}`)
       } else if (!sameValue(prior, item)) {
         const from = `${name(prior)}${where(prior)}${detail(prior)}`
         const to = `${name(item)}${where(item)}${detail(item)}`
-        lines.push(from === to ? `Change the position or settings of ${from}` : `Change ${from} to ${to}`)
+        const relabelled = agentLabel && byAgent(prior) !== byAgent(item)
+        const label = !relabelled ? '' : byAgent(item) ? ' (now labelled as agent work)' : ' (no longer labelled as agent work)'
+        ;(relabelled ? warnings : lines)
+          .push(`${from === to ? `Change the position or settings of ${from}` : `Change ${from} to ${to}`}${label}`)
       }
     }
     for (const item of was) if (!next.has(item.id)) lines.push(`Remove ${name(item)}${where(item)}${detail(item)}`)
     // Repeated ids or a new order still count: something differs, so say so.
-    if (lines.length === start) lines.push(`Rearrange the binder's ${plainText(key)}`)
+    if (!lines.length && !warnings.length) lines.push(`Rearrange the binder's ${plainText(key)}`)
   }
   const on = (item: { page: string }): string => ` on ${at(item.page)}`
   const note = (value: unknown): string => (plainText(value) ? `: ${quoted(value)}` : '')
@@ -225,6 +251,7 @@ export function describeLiveChange(before: Session, after: Session): LiveChangeD
   const entries = (key: keyof Session, say: (name: string, was: unknown, now: unknown) => string): void => {
     const was = table(before[key])
     const now = table(after[key])
+    group(ITEM_WORDS[key] ?? 'items')
     for (const name of new Set([...Object.keys(was), ...Object.keys(now)])) {
       if (!sameValue(was[name], now[name])) lines.push(say(name, was[name], now[name]))
     }
@@ -243,6 +270,7 @@ export function describeLiveChange(before: Session, after: Session): LiveChangeD
   entries('legend', (token, _was, now) => now === undefined
     ? `Remove the legend meaning of ${quoted(token, 40)}`
     : `Set the legend meaning of ${quoted(token, 40)} to ${quoted(now)}`)
+  group('binder settings')
   if ((before.reviewer ?? '') !== (after.reviewer ?? '')) {
     lines.push(after.reviewer ? `Set the reviewer initials to ${quoted(after.reviewer, 40)}` : 'Clear the reviewer initials')
   }
@@ -251,34 +279,43 @@ export function describeLiveChange(before: Session, after: Session): LiveChangeD
       ? `Set the calculator memory to ${money(after.calculatorMemoryCents / 100)}` : 'Clear the calculator memory')
   }
 
+  group('the binder history')
   // Every action appends to the history. Only an ordinary agent entry goes unsaid.
   const oldJournal = list<JournalEntry>(before.journal)
   const newJournal = list<JournalEntry>(after.journal)
   if (oldJournal.some((entry, i) => !sameValue(entry, newJournal[i]))) {
-    lines.push('Rewrite or remove earlier entries in the binder history')
+    warnings.push('Rewrite or remove earlier entries in the binder history')
   }
   const fresh = newJournal.slice(oldJournal.length)
   for (const entry of fresh) {
     if (entry?.action === 'revert_run') lines.push(`Undo agent run ${quoted(entry.reverted, 40)}`)
-    else if (entry?.by !== 'agent') lines.push(`Add a history entry recorded as yours: ${quoted(entry?.what)}`)
+    else if (entry?.by !== 'agent') warnings.push(`Add a history entry recorded as yours: ${quoted(entry?.what)}`)
     else if (entry.action === 'export_binder') lines.push(`Record an export in the binder history: ${quoted(entry.what)}`)
   }
 
+  group('other binder data')
   const was = table(before)
   const now = table(after)
   for (const key of new Set([...Object.keys(was), ...Object.keys(now)])) {
     if (DESCRIBED.has(key) || sameValue(was[key], now[key])) continue
     lines.push(PART_WORDS[key] ?? `Change other binder data (${plainText(key, 40)})`)
   }
-  if (typeof after.seq !== 'number' || after.seq < before.seq) lines.push('Reset the numbering used for new items')
-  if (!lines.length) {
+  if (typeof after.seq !== 'number' || after.seq < before.seq) warnings.push('Reset the numbering used for new items')
+  if (!groups.some((g) => g.lines.length || g.warnings.length)) {
     lines.push(fresh.length
       ? `Add to the binder history: ${quoted(fresh[fresh.length - 1]?.what)}` : 'No visible change to the binder')
   }
 
+  const sizes = groups.map((g) => g.warnings.length + g.lines.length)
+  let each = MAX_LINES
+  while (each > 1 && sizes.reduce((sum, size) => sum + Math.min(size, each), 0) > MAX_LINES) each -= 1
+
   return {
-    lines: lines.length > MAX_LINES
-      ? [...lines.slice(0, MAX_LINES), `And ${lines.length - MAX_LINES} more changes not listed here`] : lines,
+    lines: groups.flatMap((g) => {
+      const all = [...g.warnings, ...g.lines]
+      return all.length > each
+        ? [...all.slice(0, each), `And ${plural(all.length - each, 'more change')} to ${g.name} not listed here`] : all
+    }),
     pages: [...touched].map(([id, number]) => ({ id, number })).sort((x, y) => x.number - y.number)
   }
 }
