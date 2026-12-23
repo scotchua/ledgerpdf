@@ -200,13 +200,33 @@ def _image_placement_ops(
     if gs_name:
         ops.append(([Name("/" + gs_name)], Operator("gs")))
 
+    # Rotate around center in user space
+    if abs(rotation_deg % 360.0) > 0.01:
+        ux_c, uy_c = _visual_pt_to_user(geom, user_unit, cx, cy)
+        rad = math.radians(-rotation_deg)
+        cv, sv = math.cos(rad), math.sin(rad)
+        ops.append(([1, 0, 0, 1, round(ux_c, 4), round(uy_c, 4)], Operator("cm")))
+        ops.append(([round(cv, 6), round(sv, 6), round(-sv, 6), round(cv, 6), 0, 0], Operator("cm")))
+        ops.append(([1, 0, 0, 1, round(-ux_c, 4), round(-uy_c, 4)], Operator("cm")))
+
     # Optional normalized crop clip in visual bbox [0..1]: [cl, ct, cr, cb]
+    # Applied after rotation so the crop frame rotates with the image.
+    # For non-axis-aligned rotations with no explicit crop, also clip to the exact
+    # image frame [0,0,1,1] so PDFium's unclipped rotated image rasterizer does
+    # not expand opaque edges ~0.7px beyond the geometric boundary (mismatching
+    # Poppler and clipped crops).
+    effective_crop = crop
     if crop is not None:
         if not isinstance(crop, (list, tuple)) or len(crop) != 4:
             raise NativeEditRefusal("INVALID_CROP_RECT", "Image crop must have 4 coordinates.")
         cl, ct, cr, cb = [_finite_float(v, "INVALID_CROP_RECT", "crop") for v in crop]
         if not (0.0 <= cl < cr <= 1.0 and 0.0 <= ct < cb <= 1.0):
             raise NativeEditRefusal("INVALID_CROP_RECT", "Image crop must satisfy 0 <= left < right <= 1 and 0 <= top < bottom <= 1.")
+        effective_crop = (cl, ct, cr, cb)
+    elif abs(rotation_deg % 90.0) > 0.01:
+        effective_crop = (0.0, 0.0, 1.0, 1.0)
+    if effective_crop is not None:
+        cl, ct, cr, cb = effective_crop
         vx0 = left + cl * w
         vx1 = left + cr * w
         vy0 = top + ct * h
@@ -222,15 +242,6 @@ def _image_placement_ops(
         ops.append(([round(min(uxs), 4), round(min(uys), 4), round(max(uxs) - min(uxs), 4), round(max(uys) - min(uys), 4)], Operator("re")))
         ops.append(([], Operator("W")))
         ops.append(([], Operator("n")))
-
-    # Rotate around center in user space
-    if abs(rotation_deg % 360.0) > 0.01:
-        ux_c, uy_c = _visual_pt_to_user(geom, user_unit, cx, cy)
-        rad = math.radians(-rotation_deg)
-        cv, sv = math.cos(rad), math.sin(rad)
-        ops.append(([1, 0, 0, 1, round(ux_c, 4), round(uy_c, 4)], Operator("cm")))
-        ops.append(([round(cv, 6), round(sv, 6), round(-sv, 6), round(cv, 6), 0, 0], Operator("cm")))
-        ops.append(([1, 0, 0, 1, round(-ux_c, 4), round(-uy_c, 4)], Operator("cm")))
 
     # Map unit square (0,0)->bottom-left of visual image, (1,0)->bottom-right, (0,1)->top-left
     # taking flip_h / flip_v into account

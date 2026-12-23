@@ -263,3 +263,250 @@ def test_p05_asymmetric_shared_image_replacement():
         assert tr_meta["pixelReport"]["unauthorizedChangedPixels"] == 0
         assert tr_bytes != shared_pdf
 
+
+def _blank_square_pdf(size: float = 420.0, rotate: int = 0) -> bytes:
+    pdf = pikepdf.Pdf.new()
+    page = pdf.add_blank_page(page_size=(size, size))
+    if rotate:
+        page[Name("/Rotate")] = rotate
+    buf = BytesIO()
+    pdf.save(buf)
+    return buf.getvalue()
+
+
+def _red_blue_image(width: int = 120, height: int = 40) -> Image.Image:
+    img = Image.new("RGB", (width, height), (255, 0, 0))
+    for y in range(height):
+        for x in range(width // 2, width):
+            img.putpixel((x, y), (0, 0, 255))
+    return img
+
+
+def _red_blue_png_bytes(width: int = 120, height: int = 40) -> bytes:
+    buf = BytesIO()
+    _red_blue_image(width, height).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _pdfium_rgb(pdf_bytes: bytes, scale: float = 2.0) -> np.ndarray:
+    doc = pdfium.PdfDocument(pdf_bytes)
+    try:
+        page = doc[0]
+        bitmap = page.render(scale=scale)
+        return np.asarray(bitmap.to_pil().convert("RGB"), dtype=np.int16)
+    finally:
+        doc.close()
+
+
+def _color_masks(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+    red = (r > 180) & (g < 80) & (b < 80)
+    blue = (b > 180) & (r < 80) & (g < 80)
+    return red, blue
+
+
+def _mask_centroid_pt(mask: np.ndarray, page_size_pt: float = 420.0) -> tuple[float, float]:
+    h_px, w_px = mask.shape
+    ys, xs = np.nonzero(mask)
+    assert len(xs) > 0
+    return float(xs.mean()) * page_size_pt / w_px, float(ys.mean()) * page_size_pt / h_px
+
+
+@pytest.mark.parametrize(
+    ("page_rot", "object_rot"),
+    [
+        (0, 0.0),
+        (0, 30.0),
+        (0, 90.0),
+        (0, 180.0),
+        (0, 270.0),
+        (90, 90.0),
+        (90, 30.0),
+        (180, 90.0),
+        (270, 90.0),
+    ],
+)
+def test_rotated_image_full_crop_matches_uncropped(tmp_path: Path, page_rot: int, object_rot: float):
+    src = _blank_square_pdf(420.0, rotate=page_rot)
+    png_bytes = _red_blue_png_bytes(120, 40)
+    base_spec = {
+        "xPt": 130.0,
+        "yPt": 140.0,
+        "widthPt": 120.0,
+        "keepAspectRatio": True,
+        "rotationDeg": object_rot,
+    }
+
+    uncropped, meta_u = insert_image_bytes(src, 0, png_bytes, base_spec)
+    full_crop, meta_c = insert_image_bytes(src, 0, png_bytes, {**base_spec, "crop": [0.0, 0.0, 1.0, 1.0]})
+    assert meta_u["pixelReport"]["unauthorizedChangedPixels"] == 0
+    assert meta_c["pixelReport"]["unauthorizedChangedPixels"] == 0
+
+    arr_u = _pdfium_rgb(uncropped, scale=2.0)
+    arr_c = _pdfium_rgb(full_crop, scale=2.0)
+    red_u, blue_u = _color_masks(arr_u)
+    red_c, blue_c = _color_masks(arr_c)
+    vis_u = arr_u.min(axis=2) < 200
+    vis_c = arr_c.min(axis=2) < 200
+
+    assert int(red_u.sum()) > 1000
+    assert int(blue_u.sum()) > 1000
+    assert int(vis_c.sum()) == pytest.approx(int(vis_u.sum()), rel=0.02)
+    assert int(red_c.sum()) == pytest.approx(int(red_u.sum()), rel=0.02)
+    assert int(blue_c.sum()) == pytest.approx(int(blue_u.sum()), rel=0.02)
+
+    if page_rot == 0 and object_rot == 90.0 and shutil.which("pdftoppm"):
+        pop_u = _pdftoppm_rgb(uncropped, tmp_path, "crop_rot90_uncropped")
+        pop_c = _pdftoppm_rgb(full_crop, tmp_path, "crop_rot90_full")
+        p_vis_u = pop_u.min(axis=2) < 200
+        p_vis_c = pop_c.min(axis=2) < 200
+        assert int(p_vis_c.sum()) == pytest.approx(int(p_vis_u.sum()), rel=0.02)
+
+
+@pytest.mark.parametrize(
+    ("page_rot", "object_rot", "flip_h", "crop", "expect_color", "expected_side"),
+    [
+        (0, 0.0, False, [0.0, 0.0, 0.5, 1.0], "red", "left"),
+        (0, 0.0, False, [0.5, 0.0, 1.0, 1.0], "blue", "right"),
+        (0, 0.0, True, [0.0, 0.0, 0.5, 1.0], "blue", "left"),
+        (0, 90.0, False, [0.0, 0.0, 0.5, 1.0], "red", "top"),
+        (0, 90.0, False, [0.5, 0.0, 1.0, 1.0], "blue", "bottom"),
+        (0, 90.0, True, [0.0, 0.0, 0.5, 1.0], "blue", "top"),
+        (0, 180.0, False, [0.0, 0.0, 0.5, 1.0], "red", "right"),
+        (0, 270.0, False, [0.0, 0.0, 0.5, 1.0], "red", "bottom"),
+        (0, 30.0, False, [0.0, 0.0, 0.5, 1.0], "red", "top_left"),
+        (0, 30.0, False, [0.5, 0.0, 1.0, 1.0], "blue", "bottom_right"),
+        (90, 90.0, False, [0.0, 0.0, 0.5, 1.0], "red", "top"),
+        (90, 90.0, False, [0.5, 0.0, 1.0, 1.0], "blue", "bottom"),
+    ],
+)
+def test_partial_crop_rotates_with_image_and_preserves_flip_semantics(
+    page_rot: int,
+    object_rot: float,
+    flip_h: bool,
+    crop: list[float],
+    expect_color: str,
+    expected_side: str,
+):
+    src = _blank_square_pdf(420.0, rotate=page_rot)
+    png_bytes = _red_blue_png_bytes(120, 40)
+    out_bytes, meta = insert_image_bytes(
+        src,
+        0,
+        png_bytes,
+        {
+            "xPt": 130.0,
+            "yPt": 140.0,
+            "widthPt": 120.0,
+            "keepAspectRatio": True,
+            "rotationDeg": object_rot,
+            "flipH": flip_h,
+            "crop": crop,
+        },
+    )
+    assert meta["pixelReport"]["unauthorizedChangedPixels"] == 0
+
+    arr = _pdfium_rgb(out_bytes, scale=2.0)
+    red, blue = _color_masks(arr)
+    if expect_color == "red":
+        assert int(red.sum()) > 1000
+        assert int(blue.sum()) == 0
+        cx_pt, cy_pt = _mask_centroid_pt(red, 420.0)
+    else:
+        assert int(blue.sum()) > 1000
+        assert int(red.sum()) == 0
+        cx_pt, cy_pt = _mask_centroid_pt(blue, 420.0)
+
+    # Image center is (190, 160) in visual points
+    if expected_side == "left":
+        assert cx_pt < 190.0
+    elif expected_side == "right":
+        assert cx_pt > 190.0
+    elif expected_side == "top":
+        assert cy_pt < 160.0
+    elif expected_side == "bottom":
+        assert cy_pt > 160.0
+    elif expected_side == "top_left":
+        assert cx_pt < 190.0 and cy_pt < 160.0
+    elif expected_side == "bottom_right":
+        assert cx_pt > 190.0 and cy_pt > 160.0
+
+
+def test_transform_rotated_cropped_image_preserves_sibling_and_source_bytes():
+    raw_rgb = _red_blue_image(120, 40).tobytes()
+    pdf = pikepdf.Pdf.new()
+    page = pdf.add_blank_page(page_size=(420, 420))
+    im_xobj = pdf.make_indirect(
+        Stream(
+            pdf,
+            raw_rgb,
+            Type=Name("/XObject"),
+            Subtype=Name("/Image"),
+            Width=120,
+            Height=40,
+            ColorSpace=Name("/DeviceRGB"),
+            BitsPerComponent=8,
+        )
+    )
+    page.Resources = Dictionary(XObject=Dictionary(ImRB=im_xobj))
+    # Top occurrence: visual x=[150,270], y=[80,120]; Bottom occurrence: visual x=[150,270], y=[260,300]
+    page.Contents = pdf.make_stream(
+        b"q 120 0 0 40 150 300 cm /ImRB Do Q\n"
+        b"q 120 0 0 40 150 120 cm /ImRB Do Q\n"
+    )
+    buf = BytesIO()
+    pdf.save(buf)
+    src = buf.getvalue()
+    src_copy = bytes(src)
+
+    with pikepdf.open(BytesIO(src)) as p:
+        m = inspect_page(p, 0)
+    assert len(m.images) == 2
+    assert all(im.shared_count == 2 for im in m.images)
+    im_top = min(m.images, key=lambda i: i.bbox_visual.top)
+    im_bottom = max(m.images, key=lambda i: i.bbox_visual.top)
+
+    transformed, meta = transform_image_bytes(
+        src,
+        0,
+        im_top.id,
+        {"crop": [0.0, 0.0, 0.5, 1.0], "rotationDeg": 90.0},
+    )
+    assert src == src_copy
+    assert meta["pixelReport"]["unauthorizedChangedPixels"] == 0
+
+    arr_before = _pdfium_rgb(src, scale=2.0)
+    arr_after = _pdfium_rgb(transformed, scale=2.0)
+    h_px, w_px, _ = arr_before.shape
+    sx, sy = w_px / 420.0, h_px / 420.0
+    bx0, by0, bx1, by1 = [int(v) for v in (
+        im_bottom.bbox_visual.left * sx + 2,
+        im_bottom.bbox_visual.top * sy + 2,
+        im_bottom.bbox_visual.right * sx - 2,
+        im_bottom.bbox_visual.bottom * sy - 2,
+    )]
+    assert np.array_equal(arr_before[by0:by1, bx0:bx1], arr_after[by0:by1, bx0:bx1])
+
+    top_region = arr_after[: int(200 * sy), :]
+    top_red, top_blue = _color_masks(top_region)
+    assert int(top_red.sum()) > 1000
+    assert int(top_blue.sum()) == 0
+    _cx_pt, cy_pt = _mask_centroid_pt(top_red, page_size_pt=200.0)
+    assert cy_pt < 100.0
+
+    with pikepdf.open(BytesIO(transformed)) as p_after:
+        assert p_after.pages[0].Resources.XObject[Name("/ImRB")].read_bytes() == raw_rgb
+
+
+def test_invalid_crop_refused_with_rotation():
+    src = _blank_square_pdf(420.0)
+    png_bytes = _red_blue_png_bytes(120, 40)
+    with pytest.raises(NativeEditRefusal) as exc:
+        insert_image_bytes(
+            src,
+            0,
+            png_bytes,
+            {"xPt": 130.0, "yPt": 140.0, "widthPt": 120.0, "rotationDeg": 90.0, "crop": [0.8, 0.0, 0.2, 1.0]},
+        )
+    assert exc.value.code == "INVALID_CROP_RECT"
+
