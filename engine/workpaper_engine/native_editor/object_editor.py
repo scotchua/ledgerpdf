@@ -551,6 +551,8 @@ def transform_image_bytes(
             obj_id = existing_meta["id"]
         else:
             # EDR-11: Preserve original orientation, mirror, clip, and opacity when moving a native image.
+            if im.special_effect:
+                raise NativeEditRefusal("UNSUPPORTED_NATIVE_IMAGE_TRANSFORM", "This image uses a soft mask or blend mode that moving it would lose, so it cannot be changed safely.")
             if im.nonrect_clip:
                 raise NativeEditRefusal("UNSUPPORTED_NATIVE_IMAGE_TRANSFORM", "Native images with non-rectangular clipping cannot be moved safely.")
             if not native_translate_only and (im.clipped or abs(im.ctm[1]) > 1e-4 or abs(im.ctm[2]) > 1e-4 or im.ctm[0] < 0 or im.ctm[3] < 0):

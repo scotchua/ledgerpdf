@@ -230,6 +230,37 @@ def test_edr3_save_is_refused_when_the_color_was_lost(monkeypatch):
     assert exc.value.code == "TEXT_STYLE_CHANGED"
 
 
+def _effects_hook(pdf, page):
+    group = pdf.make_stream(b"0.3 g 0 0 612 792 re f", Type=Name("/XObject"), Subtype=Name("/Form"),
+                            BBox=Array([0, 0, 612, 792]), Group=Dictionary(S=Name("/Transparency"), CS=Name("/DeviceGray")))
+    page.Resources.ExtGState = Dictionary(
+        SM=Dictionary(SMask=Dictionary(S=Name("/Luminosity"), G=group)),
+        BM=Dictionary(BM=Name("/Multiply")),
+        OK=Dictionary(SMask=Name("/None"), BM=Name("/Normal")),
+    )
+    page.Resources.XObject = Dictionary(Im=pdf.make_stream(
+        b"\xff\x00\x00" * 100, Type=Name("/XObject"), Subtype=Name("/Image"), Width=10, Height=10,
+        ColorSpace=Name("/DeviceRGB"), BitsPerComponent=8))
+
+
+@pytest.mark.parametrize("gs, allowed", [(b"/SM gs", False), (b"/BM gs", False), (b"/OK gs", True), (b"/SM gs /OK gs", True)])
+def test_edr11_soft_masks_and_blend_modes_are_refused_not_dropped(gs, allowed):
+    text_src = _mk_pdf(b"q " + gs + b" BT /F1 24 Tf 72 700 Td (HHHH rent paid) Tj ET Q", hook=_effects_hook)
+    image_src = _mk_pdf(b"q " + gs + b" 60 0 0 60 100 200 cm /Im Do Q", hook=_effects_hook)
+    with pikepdf.open(BytesIO(text_src)) as pdf:
+        para = inspect_page(pdf, 0).paragraphs[0]
+    with pikepdf.open(BytesIO(image_src)) as pdf:
+        image = inspect_page(pdf, 0).images[0]
+    if allowed:
+        replace_paragraph_bytes(text_src, 0, para.id, "HHHH rent")
+        transform_image_bytes(image_src, 0, image.id, {"dxPt": 100, "dyPt": 0})
+        return
+    with pytest.raises(NativeEditRefusal, match="soft mask or blend mode"):
+        replace_paragraph_bytes(text_src, 0, para.id, "HHHH rent")
+    with pytest.raises(NativeEditRefusal, match="soft mask or blend mode"):
+        transform_image_bytes(image_src, 0, image.id, {"dxPt": 100, "dyPt": 0})
+
+
 def test_edr4_unencoded_helvetica_supports_accents_bullets_and_euro(tmp_path: Path):
     src = _mk_pdf(b"BT /F1 14 Tf 72 700 Td (The quick brown fox jumps over it) Tj ET")
     p = _first_para(src, "quick")

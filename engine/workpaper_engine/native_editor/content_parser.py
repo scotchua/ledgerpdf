@@ -729,7 +729,7 @@ class _GState:
     __slots__ = (
         "ctm", "fill_rgb", "stroke_rgb", "fill_cs", "fill_cs_raw", "stroke_cs",
         "fill_color_ops",
-        "fill_alpha", "stroke_alpha",
+        "fill_alpha", "stroke_alpha", "soft_mask", "blend_mode",
         "line_width", "clip_rects_user", "nonrect_clip",
         "font_res", "font_size",
         "char_space", "word_space", "horiz_scale", "leading",
@@ -746,6 +746,8 @@ class _GState:
         self.fill_color_ops: tuple[tuple[str, tuple[Any, ...]], ...] = (("g", (0.0,)),)
         self.fill_alpha = 1.0
         self.stroke_alpha = 1.0
+        self.soft_mask = False
+        self.blend_mode = False
         self.line_width = 1.0
         self.clip_rects_user: list[list[tuple[float, float]]] = []
         self.nonrect_clip = False
@@ -769,6 +771,8 @@ class _GState:
         g.fill_color_ops = self.fill_color_ops
         g.fill_alpha = self.fill_alpha
         g.stroke_alpha = self.stroke_alpha
+        g.soft_mask = self.soft_mask
+        g.blend_mode = self.blend_mode
         g.line_width = self.line_width
         g.clip_rects_user = list(self.clip_rects_user)
         g.nonrect_clip = self.nonrect_clip
@@ -1389,6 +1393,8 @@ def inspect_page(pdf: pikepdf.Pdf, page_index: int) -> PageModel:
             run_refusal: str | None = None
             if oc_hidden:
                 run_refusal = "Text run belongs to a hidden Optional Content Group (/OC)."
+            elif gstate.soft_mask or gstate.blend_mode:
+                run_refusal = "Text run uses a soft mask or blend mode that editing cannot keep."
             elif has_actual_text:
                 run_refusal = "Text run uses /ActualText marked content; editing cannot safely update extracted text."
             elif gstate.render_mode in (3, 7):
@@ -1485,6 +1491,10 @@ def inspect_page(pdf: pikepdf.Pdf, page_index: int) -> PageModel:
                             gstate.fill_alpha = max(0.0, min(1.0, _num(ext_dict.get(Name("/ca")), 1.0)))
                         if Name("/CA") in ext_dict:
                             gstate.stroke_alpha = max(0.0, min(1.0, _num(ext_dict.get(Name("/CA")), 1.0)))
+                        if Name("/SMask") in ext_dict:
+                            gstate.soft_mask = ext_dict.get(Name("/SMask")) != Name("/None")
+                        if Name("/BM") in ext_dict:
+                            gstate.blend_mode = ext_dict.get(Name("/BM")) not in (Name("/Normal"), Name("/Compatible"))
             elif op_name in ("W", "W*"):
                 clip_path.pending = True
             elif op_name == "w" and len(operands) == 1:
@@ -1754,6 +1764,7 @@ def inspect_page(pdf: pikepdf.Pdf, page_index: int) -> PageModel:
                                 alpha=gstate.fill_alpha,
                                 clip_rects_user=tuple(tuple(r) for r in gstate.clip_rects_user),
                                 nonrect_clip=gstate.nonrect_clip,
+                                special_effect=gstate.soft_mask or gstate.blend_mode,
                             )
                         )
                     elif xsub == Name("/Form"):

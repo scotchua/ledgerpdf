@@ -351,6 +351,7 @@ class ImageObject:
     alpha: float = 1.0
     clip_rects_user: tuple[tuple[tuple[float, float], ...], ...] = ()
     nonrect_clip: bool = False
+    special_effect: bool = False
 
     def to_public_dict(self, page_w: float, page_h: float) -> dict[str, Any]:
         return {
