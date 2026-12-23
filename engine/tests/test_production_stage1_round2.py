@@ -330,10 +330,11 @@ def test_s3_checkpoint_refuses_symlink_case_alias_wrong_workflow_and_wrong_input
         run_workflow("optimize-financial-statements-email", [src], out_dir, checkpoint_path=link_ckpt, resume=True)
     assert outside_target.read_text(encoding="utf-8") == "KEEP_ME"
 
-    # 2. Case-changed spelling of source PDF refused
+    # 2. Case-changed spelling of source PDF refused. On a case-sensitive disk it names a different, absent file.
     alias_src = tmp_path / "SOURCE.PDF"
-    with pytest.raises(ProductionRefusal):
-        run_workflow("optimize-financial-statements-email", [src], out_dir, checkpoint_path=alias_src, resume=False)
+    if alias_src.exists():
+        with pytest.raises(ProductionRefusal):
+            run_workflow("optimize-financial-statements-email", [src], out_dir, checkpoint_path=alias_src, resume=False)
     assert src.read_bytes() == orig_bytes
 
     # 3. Create valid checkpoint for workflow A + src

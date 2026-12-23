@@ -52,13 +52,36 @@ _READ_ONLY_ON_SIGNED_OPS = frozenset({
 })
 
 
+def _windows_pid_alive(pid: int, open_process: Any, close_handle: Any, last_error: Any) -> bool | None:
+    """Query-only Windows probe. An exited process whose handle still opens counts as alive (never deletes early)."""
+    handle = open_process(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if handle:
+        close_handle(handle)
+        return True
+    code = last_error()
+    if code == 87:  # ERROR_INVALID_PARAMETER: no process has this id
+        return False
+    if code == 5:  # ERROR_ACCESS_DENIED: the process exists
+        return True
+    return None
+
+
 def _is_pid_alive(pid: int) -> bool | None:
-    """Return True if alive, False ONLY when confirmed absent (POSIX ESRCH), None if ambiguous."""
+    """Return True if alive, False ONLY when confirmed absent, None if ambiguous."""
     if pid <= 0:
         return False
     if os.name == "nt":
-        # Windows os.kill(pid, 0) is not a safe non-destructive liveness probe across builds.
-        return None
+        # os.kill(pid, 0) is not a harmless probe on Windows, so ask the kernel instead.
+        try:
+            import ctypes
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            kernel.OpenProcess.restype = ctypes.c_void_p
+            kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel.CloseHandle.restype = ctypes.c_int
+            return _windows_pid_alive(pid, kernel.OpenProcess, kernel.CloseHandle, ctypes.get_last_error)
+        except (OSError, AttributeError, ctypes.ArgumentError):
+            return None
     try:
         os.kill(pid, 0)
         return True

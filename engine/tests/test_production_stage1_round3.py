@@ -593,6 +593,17 @@ def test_e8_cleans_up_stale_ledgerpdf_preview_dirs_only(tmp_path: Path, monkeypa
     assert removed >= 1
     assert not stale_owned.exists(), "Stale dead-PID LedgerPDF preview dir should be removed"
     assert foreign_dir.exists(), "Unmarked directory must NEVER be deleted"
+    assert preview_mod._is_pid_alive(os.getpid()) is True
+
+
+@pytest.mark.parametrize("handle,error,expected", [
+    (4, 0, True), (None, 87, False), (None, 5, True), (None, 8, None),
+])
+def test_windows_pid_probe_reports_absent_only_when_windows_says_so(handle, error, expected):
+    closed: list[int] = []
+    result = preview_mod._windows_pid_alive(1234, lambda *_: handle, closed.append, lambda: error)
+    assert result is expected
+    assert closed == ([handle] if handle else [])
 
 
 # ---------------------------------------------------------------------------
