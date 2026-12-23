@@ -338,9 +338,9 @@ async function run(win) {
   await until(`document.body.innerText.includes('2 pending operation(s) queued')`, '2 ops queued')
 
   // Undo & Redo check on textbox op
-  await clickSelector('button[title="Undo (⌘Z)"]')
+  await clickSelector('.ne-shell button[title^="Undo ("]')
   await until(`document.body.innerText.includes('1 pending operation(s) queued')`, 'undo reduced ops to 1')
-  await clickSelector('button[title="Redo (⌘⇧Z)"]')
+  await clickSelector('.ne-shell button[title^="Redo ("]')
   await until(`document.body.innerText.includes('2 pending operation(s) queued')`, 'redo restored ops to 2')
 
   // Preview Changes -> Cancel Preview -> verify preview invalidated & Save Copy disabled

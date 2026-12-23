@@ -324,12 +324,12 @@ async function run(win, hooks) {
   )
 
   // 4. Exercise Undo & Redo via real toolbar buttons
-  await clickSelector('button[title="Undo (⌘Z)"]')
+  await clickSelector('.ne-shell button[title^="Undo ("]')
   await until(
-    `document.querySelector('button[title="Undo (⌘Z)"]').disabled && !document.querySelector('button[title="Redo (⌘⇧Z)"]').disabled`,
+    `document.querySelector('.ne-shell button[title^="Undo ("]').disabled && !document.querySelector('.ne-shell button[title^="Redo ("]').disabled`,
     'undo state toggled'
   )
-  await clickSelector('button[title="Redo (⌘⇧Z)"]')
+  await clickSelector('.ne-shell button[title^="Redo ("]')
   await until(
     `document.body.innerText.includes('1 pending operation(s) queued')`,
     'redo restored queued operation'
@@ -582,9 +582,9 @@ async function run(win, hooks) {
   await clickEditorButton('Dismiss')
 
   // Undo, switch back to Edit view mode, then verify Escape cancels inline typing without queuing anything
-  await clickSelector('button[title^="Undo ("]')
+  await clickSelector('.ne-shell button[title^="Undo ("]')
   await until(
-    `document.querySelector('button[title^="Undo ("]')?.disabled === true && !document.body.innerText.includes('pending operation(s) queued')`,
+    `document.querySelector('.ne-shell button[title^="Undo ("]')?.disabled === true && !document.body.innerText.includes('pending operation(s) queued')`,
     'undo cleared queued operation before Escape test'
   )
   await evaluate(`(() => {
@@ -612,12 +612,12 @@ async function run(win, hooks) {
   await delay(100)
   const afterEscape = await evaluate(`({
     hasPending: document.body.innerText.includes('pending operation(s) queued'),
-    undoDisabled: document.querySelector('button[title^="Undo ("]')?.disabled === true
+    undoDisabled: document.querySelector('.ne-shell button[title^="Undo ("]')?.disabled === true
   })`)
   assert.equal(afterEscape.hasPending, false, 'Escape must not queue any operation')
   assert.equal(afterEscape.undoDisabled, true, 'Undo must remain disabled after Escape cancel')
 
-  await clickSelector('button[title^="Redo ("]')
+  await clickSelector('.ne-shell button[title^="Redo ("]')
   await until(`document.body.innerText.includes('pending operation(s) queued')`, 'redo restored the edits')
   process.env.WPT_TEST_NATIVE_EDIT_OPEN_PDF = originalSourcePath
   await clickEditorButton('Open Another PDF…')
@@ -628,7 +628,7 @@ async function run(win, hooks) {
   await until(
     `document.querySelector('.ne-file-badge').textContent.trim().startsWith('source.pdf') &&
       !document.body.innerText.includes('pending operation(s) queued') &&
-      document.querySelector('button[title^="Undo ("]')?.disabled`,
+      document.querySelector('.ne-shell button[title^="Undo ("]')?.disabled`,
     'explicit confirmation replaced the source and cleared edits'
   )
   await pressKey('Escape')
