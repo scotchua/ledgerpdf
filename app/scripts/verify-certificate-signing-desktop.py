@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -175,14 +176,17 @@ def main() -> int:
             expect(pw_input).to_have_value("", timeout=5000)
             assert not bad_out.exists(), "Wrong password unexpectedly created output PDF!"
 
-            # 2. Valid signing with Unicode reason and explicit field name
+            # 2. Valid signing with mismatched typed name (SIGN-4), Unicode reason, and explicit field name
             pw_input.fill(right_pw)
+            dlg.get_by_label("Signer name").fill("Someone Else, CPA")
             dlg.get_by_label("Signing reason").fill(unicode_reason)
             dlg.get_by_label("Signature field name").fill("DesktopCertSig1")
             dlg.get_by_role("button", name="Sign separate copy…").click()
 
             expect(dlg).to_contain_text("Integrity: VALID", timeout=30000)
             expect(dlg).to_contain_text("Trust: untrusted_no_trust_store_configured")
+            expect(dlg).to_contain_text("Signer: CN=Desktop E2E Signer")
+            expect(dlg).to_contain_text("Name typed by signer (not verified): Someone Else, CPA")
             expect(dlg).to_contain_text("Issuer:")
             expect(dlg).to_contain_text("Desktop E2E Synthetic CA")
             expect(dlg).to_contain_text("DesktopCertSig1")
@@ -219,9 +223,17 @@ print(json.dumps(validate_pdf_signatures({"path": sys.argv[1]})))
         assert val["signatures"][0]["reason"] == unicode_reason
         assert val["signatures"][0]["trustStatus"] == "untrusted_no_trust_store_configured"
 
-        # Independent Poppler pdfsig verification
-        if shutil.which("pdfsig"):
-            proc = subprocess.run(["pdfsig", "-nocert", str(signed_out)], capture_output=True, text=True, check=False)
+        # Independent Poppler pdfsig verification (required in CI / WPT_REQUIRE_PDFSIG=1)
+        pdfsig = shutil.which("pdfsig")
+        require_pdfsig = (
+            os.environ.get("CI", "").lower() in ("1", "true")
+            or os.environ.get("WPT_REQUIRE_PDFSIG", "").lower() in ("1", "true")
+        )
+        if not pdfsig:
+            if require_pdfsig:
+                raise AssertionError("pdfsig is required (CI=true or WPT_REQUIRE_PDFSIG=1) but was not found on PATH.")
+        else:
+            proc = subprocess.run([pdfsig, "-nocert", str(signed_out)], capture_output=True, text=True, check=False)
             out = proc.stdout + proc.stderr
             assert "Signature is Valid." in out, out
 

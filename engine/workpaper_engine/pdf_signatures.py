@@ -32,8 +32,13 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID, ObjectIdentifier
 import pikepdf
 from pikepdf import Array, Dictionary, Name
 
+from .comment_status_copy import has_signed_field
 from .edit_copy_io import publish_new_pdf
 from .pdf_snapshot import read_pdf_snapshot
+
+MAX_FIELD_DEPTH = 64
+MAX_FIELD_NODES = 10_000
+MAX_SCAN_OBJECTS = 50_000
 
 SIG_PLACEHOLDER_BYTES = 16384  # 32,768 hex chars — accommodates RSA-4096 + multi-cert chain + CMS attrs
 MAX_PKCS12_BYTES = 4 * 1024 * 1024
@@ -281,8 +286,11 @@ def _verify_cms_detached(der: bytes, signed_bytes: bytes) -> dict[str, Any]:
     cert_info = None
     if signer_cert is not None:
         self_signed = signer_cert.subject == signer_cert.issuer
+        cn_attrs = signer_cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+        cert_common_name = str(cn_attrs[0].value) if cn_attrs else None
         cert_info = {
             "subject": signer_cert.subject.rfc4514_string(),
+            "commonName": cert_common_name,
             "issuer": signer_cert.issuer.rfc4514_string(),
             "serialNumber": hex(signer_cert.serial_number),
             "sha256Fingerprint": signer_cert.fingerprint(hashes.SHA256()).hex(),
@@ -337,6 +345,194 @@ def _count_revisions(data: bytes) -> list[int]:
     return [m.end() for m in EOF_RE.finditer(data)]
 
 
+def _collect_signed_fields(pdf: pikepdf.Pdf) -> list[tuple[str, Dictionary]]:
+    """Collect signed fields at any nesting depth with inherited /FT and qualified names (SIGN-1)."""
+    results: list[tuple[str, Dictionary]] = []
+    visited_nodes: set[tuple[int, int]] = set()
+    seen_field_objgens: set[tuple[int, int]] = set()
+    seen_sig_objgens: set[tuple[int, int]] = set()
+    node_count = 0
+
+    def _record(qualified_name: str, field: Dictionary, sig_val: Dictionary) -> None:
+        fg = field.objgen
+        vg = sig_val.objgen
+        if fg != (0, 0) and fg in seen_field_objgens:
+            return
+        if vg != (0, 0) and vg in seen_sig_objgens:
+            return
+        if fg != (0, 0):
+            seen_field_objgens.add(fg)
+        if vg != (0, 0):
+            seen_sig_objgens.add(vg)
+        results.append((qualified_name, field))
+
+    def _walk(node: Any, prefix: str, inherited_ft: Any, depth: int) -> None:
+        nonlocal node_count
+        if depth > MAX_FIELD_DEPTH:
+            raise PdfSignatureRefusal("UNACCOUNTED_SIGNATURE_DATA", "Form field nesting exceeds safe inspection depth.")
+        if not isinstance(node, Dictionary):
+            return
+        node_count += 1
+        if node_count > MAX_FIELD_NODES:
+            raise PdfSignatureRefusal("UNACCOUNTED_SIGNATURE_DATA", "Form field count exceeds safe inspection limit.")
+        og = node.objgen
+        if og != (0, 0):
+            if og in visited_nodes:
+                return
+            visited_nodes.add(og)
+
+        ft = node.get("/FT", inherited_ft)
+        leaf = str(node["/T"]) if "/T" in node else ""
+        full = f"{prefix}.{leaf}" if (prefix and leaf) else (leaf or prefix)
+        kids = node.get("/Kids")
+        if isinstance(kids, Array) and len(kids) > 0:
+            for k in kids:
+                _walk(k, full, ft, depth + 1)
+            return
+
+        val = node.get("/V")
+        if ft == Name("/Sig") and isinstance(val, Dictionary):
+            _record(full, node, val)
+
+    acro = pdf.Root.get("/AcroForm")
+    if isinstance(acro, Dictionary) and isinstance(acro.get("/Fields"), Array):
+        for f in acro["/Fields"]:
+            _walk(f, "", None, 0)
+
+    # Also check page annotations for signed widgets not reachable from /AcroForm /Fields
+    for page in pdf.pages:
+        annots = page.obj.get("/Annots")
+        if not isinstance(annots, Array):
+            continue
+        for annot in annots:
+            if not isinstance(annot, Dictionary):
+                continue
+            if annot.get("/Subtype") != Name("/Widget"):
+                continue
+            parts: list[str] = []
+            ft = annot.get("/FT")
+            cur: Any = annot
+            chain_seen: set[tuple[int, int]] = set()
+            depth = 0
+            while isinstance(cur, Dictionary) and depth <= MAX_FIELD_DEPTH:
+                cog = cur.objgen
+                if cog != (0, 0):
+                    if cog in chain_seen:
+                        break
+                    chain_seen.add(cog)
+                if "/T" in cur:
+                    parts.append(str(cur["/T"]))
+                if ft is None and "/FT" in cur:
+                    ft = cur.get("/FT")
+                cur = cur.get("/Parent")
+                depth += 1
+            val = annot.get("/V")
+            if ft == Name("/Sig") and isinstance(val, Dictionary):
+                qname = ".".join(reversed(parts)) if parts else ""
+                _record(qname, annot, val)
+
+    return results
+
+
+def _has_unaccounted_signature_data(
+    pdf: pikepdf.Pdf,
+    raw_data: bytes,
+    sig_entries: list[tuple[str, Dictionary]],
+) -> bool:
+    """Return True if the PDF contains signature structures not accounted for by sig_entries (SIGN-1)."""
+    accounted_sig_objgens = {
+        field["/V"].objgen
+        for _, field in sig_entries
+        if isinstance(field.get("/V"), Dictionary) and field["/V"].objgen != (0, 0)
+    }
+    accounted_field_objgens = {
+        field.objgen for _, field in sig_entries if field.objgen != (0, 0)
+    }
+
+    # Check /Root /Perms entries
+    perms = pdf.Root.get("/Perms")
+    if perms is not None:
+        if not isinstance(perms, Dictionary):
+            return True
+        for pkey in ("/DocMDP", "/UR", "/UR3"):
+            pval = perms.get(pkey)
+            if pval is not None:
+                if not isinstance(pval, Dictionary) or pval.objgen not in accounted_sig_objgens:
+                    return True
+
+    # Bounded object scan for orphan /Sig dicts or /ByteRange+/Contents dicts or uncollected signed fields
+    scanned = 0
+    for obj in pdf.objects:
+        scanned += 1
+        if scanned > MAX_SCAN_OBJECTS:
+            return True
+        if not isinstance(obj, Dictionary):
+            continue
+        og = obj.objgen
+        if og != (0, 0) and (og in accounted_sig_objgens or og in accounted_field_objgens):
+            continue
+        if obj.get("/Type") == Name("/Sig"):
+            return True
+        if "/ByteRange" in obj and "/Contents" in obj:
+            return True
+        if obj.get("/FT") == Name("/Sig") and isinstance(obj.get("/V"), Dictionary):
+            return True
+
+    if not sig_entries:
+        if has_signed_field(pdf):
+            return True
+        if rb"/ByteRange" in raw_data:
+            return True
+    return False
+
+
+def _serialize_pdf_value(obj: Any) -> bytes:
+    """Serialize a PDF value while keeping indirect references intact (SIGN-2 / SIGN-3)."""
+    og = getattr(obj, "objgen", (0, 0))
+    if og != (0, 0):
+        return f"{og[0]} {og[1]} R".encode("ascii")
+    if isinstance(obj, bool):
+        return b"true" if obj else b"false"
+    if isinstance(obj, int):
+        return str(obj).encode("ascii")
+    if isinstance(obj, float):
+        return repr(obj).encode("ascii")
+    if hasattr(obj, "unparse"):
+        return obj.unparse(resolved=False)
+    return pikepdf.Object.unparse(obj, resolved=False)
+
+
+def _serialize_dict_with_overrides(
+    src: Dictionary | None,
+    overrides: dict[str, bytes | None],
+) -> bytes:
+    """Serialize a PDF dictionary from its object entries, applying raw-byte overrides (SIGN-2 / SIGN-3)."""
+    parts: list[bytes] = []
+    seen: set[str] = set()
+    if src is not None:
+        for key in src.keys():
+            kstr = str(key)
+            seen.add(kstr)
+            if kstr in overrides:
+                val_bytes = overrides[kstr]
+                if val_bytes is not None:
+                    parts.append(kstr.encode("latin1") + b" " + val_bytes)
+                continue
+            parts.append(kstr.encode("latin1") + b" " + _serialize_pdf_value(src[key]))
+    for kstr, val_bytes in overrides.items():
+        if kstr in seen or val_bytes is None:
+            continue
+        parts.append(kstr.encode("latin1") + b" " + val_bytes)
+    return b"<< " + b" ".join(parts) + b" >>"
+
+
+def _serialize_array_items(items: list[Any], extra_raw: list[bytes] | None = None) -> bytes:
+    parts = [_serialize_pdf_value(item) for item in items]
+    if extra_raw:
+        parts.extend(extra_raw)
+    return b"[" + b" ".join(parts) + b"]"
+
+
 def validate_pdf_signatures(command: dict[str, Any]) -> dict[str, Any]:
     """SIG-01: Read-only signature validation separating integrity from certificate trust."""
     path = command.get("path")
@@ -360,28 +556,23 @@ def validate_pdf_signatures(command: dict[str, Any]) -> dict[str, Any]:
     highest_docmdp_p: int | None = None
 
     with pikepdf.open(BytesIO(data), attempt_recovery=False) as pdf:
-        acro = pdf.Root.get("/AcroForm")
-        fields = acro.get("/Fields") if isinstance(acro, Dictionary) else None
-        sig_fields: list[Dictionary] = []
-        if isinstance(fields, Array):
-            for f in fields:
-                if isinstance(f, Dictionary) and f.get("/FT") == Name("/Sig") and isinstance(f.get("/V"), Dictionary):
-                    sig_fields.append(f)
+        sig_entries = _collect_signed_fields(pdf)
+        unaccounted_sig_data = _has_unaccounted_signature_data(pdf, data, sig_entries)
 
         # Sort signatures by ByteRange end so revision order is deterministic
-        def _sort_key(f: Dictionary) -> int:
-            br = f["/V"].get("/ByteRange")
+        def _sort_key(entry: tuple[str, Dictionary]) -> int:
+            br = entry[1]["/V"].get("/ByteRange")
             if isinstance(br, Array) and len(br) == 4:
                 return int(br[2]) + int(br[3])
             return 0
 
-        sig_fields.sort(key=_sort_key)
+        sig_entries.sort(key=_sort_key)
 
-        for idx, field in enumerate(sig_fields):
+        for idx, (qualified_name, field) in enumerate(sig_entries):
             v = field["/V"]
             br_arr = v.get("/ByteRange")
             contents_obj = v.get("/Contents")
-            field_name = str(field.get("/T", f"Signature{idx + 1}"))
+            field_name = qualified_name or f"Signature{idx + 1}"
             pdf_m = str(v.get("/M", ""))
             subfilter = str(v.get("/SubFilter", ""))
             docmdp_p = _docmdp_permission(v)
@@ -449,17 +640,28 @@ def validate_pdf_signatures(command: dict[str, Any]) -> dict[str, Any]:
                 change_status = "no_changes"
             elif docmdp_p == 1:
                 change_status = "forbidden_modification"
-            elif idx < len(sig_fields) - 1:
+            elif idx < len(sig_entries) - 1:
                 change_status = "permitted_incremental_update"
             else:
                 change_status = "unverified_trailing_changes"
 
             rev_idx = next((ri + 1 for ri, end in enumerate(revisions) if abs(end - covered_end) <= 4), None)
-            signer_name = str(v["/Name"]) if "/Name" in v else None
+            typed_name = str(v["/Name"]) if "/Name" in v else None
+            cert_info = cms.get("certificate")
+            cert_cn = cert_info.get("commonName") if isinstance(cert_info, dict) else None
+            cert_subj = cert_info.get("subject") if isinstance(cert_info, dict) else None
+            if typed_name is None or not typed_name.strip():
+                typed_matches = True
+            else:
+                norm_typed = typed_name.strip().casefold()
+                candidates = [c.strip().casefold() for c in (cert_cn, cert_subj) if isinstance(c, str) and c.strip()]
+                typed_matches = norm_typed in candidates if candidates else False
             sig_reason = str(v["/Reason"]) if "/Reason" in v else None
             sigs_out.append({
                 "fieldName": field_name,
-                "signerName": signer_name,
+                "signerName": typed_name,
+                "typedName": typed_name,
+                "typedNameMatchesCertificate": typed_matches,
                 "reason": sig_reason,
                 "subFilter": subfilter.lstrip("/"),
                 "pdfSigningTime": pdf_m,
@@ -484,6 +686,7 @@ def validate_pdf_signatures(command: dict[str, Any]) -> dict[str, Any]:
         "source_sha256": digest,
         "signed": len(sigs_out) > 0,
         "signatureCount": len(sigs_out),
+        "unaccountedSignatureData": unaccounted_sig_data,
         "revisionCount": len(revisions),
         "highestDocMdpP": highest_docmdp_p,
         "allIntegritiesValid": all(s["integrityValid"] for s in sigs_out) if sigs_out else True,
@@ -729,28 +932,72 @@ def _append_incremental_signature(
     with pikepdf.open(BytesIO(orig_data), attempt_recovery=False) as pdf:
         root_obj = pdf.Root
         root_num, root_gen = root_obj.objgen
-        page0_num, page0_gen = pdf.pages[0].obj.objgen
-        prev_size = int(pdf.trailer.get("/Size", len(pdf.objects) + 1))
+        page0_obj = pdf.pages[0].obj
+        page0_num, page0_gen = page0_obj.objgen
+        prev_size = int(pdf.trailer.get("/Size", 0))
+        max_objnum = max(
+            (int(obj.objgen[0]) for obj in pdf.objects if getattr(obj, "objgen", (0, 0)) != (0, 0)),
+            default=0,
+        )
+        next_obj = max(prev_size, max_objnum + 1, root_num + 1, page0_num + 1)
+
         existing_acro = root_obj.get("/AcroForm")
-        existing_fields: list[tuple[int, int]] = []
-        if isinstance(existing_acro, Dictionary) and isinstance(existing_acro.get("/Fields"), Array):
-            for f in existing_acro["/Fields"]:
-                if isinstance(f, Dictionary) and f.objgen != (0, 0):
-                    existing_fields.append(f.objgen)
-        existing_annots: list[tuple[int, int]] = []
-        if isinstance(pdf.pages[0].obj.get("/Annots"), Array):
-            for a in pdf.pages[0].obj["/Annots"]:
-                if isinstance(a, Dictionary) and a.objgen != (0, 0):
-                    existing_annots.append(a.objgen)
-        # Preserve existing Root keys serialized in updated Root dict
+        if isinstance(existing_acro, Dictionary) and "/XFA" in existing_acro and existing_acro.get("/XFA") is not None:
+            raise PdfSignatureRefusal(
+                "UNSUPPORTED_XFA",
+                "XFA forms are not supported for signing because LedgerPDF cannot safely preserve XFA payloads.",
+            )
+        acro_dict = existing_acro if isinstance(existing_acro, Dictionary) else None
+        existing_fields_raw = list(acro_dict["/Fields"]) if acro_dict is not None and isinstance(acro_dict.get("/Fields"), Array) else []
+        existing_sig_flags = 0
+        if acro_dict is not None:
+            sf_val = acro_dict.get("/SigFlags", 0)
+            if isinstance(sf_val, int) and not isinstance(sf_val, bool):
+                existing_sig_flags = sf_val
+
+        existing_annots_raw = list(page0_obj["/Annots"]) if isinstance(page0_obj.get("/Annots"), Array) else []
+
         prev_info_ref = pdf.trailer.get("/Info")
-        info_ref_str = f"/Info {prev_info_ref.objgen[0]} {prev_info_ref.objgen[1]} R " if prev_info_ref is not None and getattr(prev_info_ref, "objgen", (0, 0)) != (0, 0) else ""
-        root_raw = root_obj.unparse(resolved=True)
-        page0_raw = pdf.pages[0].obj.unparse(resolved=True)
-        acro_num = prev_size
-        sig_num = prev_size + 1
-        field_num = prev_size + 2
-        new_size = prev_size + 3
+        info_ref_str = (
+            f"/Info {prev_info_ref.objgen[0]} {prev_info_ref.objgen[1]} R "
+            if prev_info_ref is not None and getattr(prev_info_ref, "objgen", (0, 0)) != (0, 0)
+            else ""
+        )
+        prev_id = pdf.trailer.get("/ID")
+        id_str = f"/ID {prev_id.unparse(resolved=False).decode('latin1')} " if prev_id is not None else ""
+
+        acro_num = next_obj
+        sig_num = next_obj + 1
+        field_num = next_obj + 2
+        new_size = next_obj + 3
+
+        # 1. Updated Root dict referencing updated AcroForm (preserving all other Root entries!)
+        root_overrides: dict[str, bytes | None] = {
+            "/AcroForm": f"{acro_num} 0 R".encode("ascii"),
+        }
+        if docmdp_p is not None:
+            existing_perms = root_obj.get("/Perms")
+            perms_dict = existing_perms if isinstance(existing_perms, Dictionary) else None
+            root_overrides["/Perms"] = _serialize_dict_with_overrides(
+                perms_dict,
+                {"/DocMDP": f"{sig_num} 0 R".encode("ascii")},
+            )
+        updated_root_bytes = _serialize_dict_with_overrides(root_obj, root_overrides)
+
+        # 2. Updated Page 0 dict preserving inline and indirect annotations, appending widget ref
+        updated_page_bytes = _serialize_dict_with_overrides(
+            page0_obj,
+            {"/Annots": _serialize_array_items(existing_annots_raw, [f"{field_num} 0 R".encode("ascii")])},
+        )
+
+        # 3. Updated AcroForm dict preserving /DA, /DR, /CO, /NeedAppearances, inline fields, etc.
+        updated_acro_bytes = _serialize_dict_with_overrides(
+            acro_dict,
+            {
+                "/Fields": _serialize_array_items(existing_fields_raw, [f"{field_num} 0 R".encode("ascii")]),
+                "/SigFlags": str(existing_sig_flags | 3).encode("ascii"),
+            },
+        )
 
     prev_xref = _find_prev_startxref(orig_data)
 
@@ -778,30 +1025,9 @@ def _append_incremental_signature(
         buf.extend(body)
         buf.extend(b"\nendobj\n")
 
-    # 1. Updated Root dict referencing updated AcroForm (preserving all other Root entries!)
-    root_text = root_raw.decode("latin1")
-    root_text = re.sub(r"/AcroForm\s+\d+\s+\d+\s+R", "", root_text)
-    if docmdp_p is not None:
-        root_text = re.sub(r"/Perms\s+<<.*?>>", "", root_text, flags=re.S)
-        perms = f" /Perms << /DocMDP {sig_num} 0 R >>"
-    else:
-        perms = ""
-    updated_root = re.sub(r">>\s*$", f" /AcroForm {acro_num} 0 R{perms} >>", root_text.strip(), count=1)
-    add_obj(root_num, root_gen, updated_root.encode("latin1"))
-
-    # 2. Updated Page 0 dict adding signature widget annotation
-    all_annots = existing_annots + [(field_num, 0)]
-    annots_str = " ".join(f"{n} {g} R" for n, g in all_annots)
-    page_text = page0_raw.decode("latin1")
-    page_text = re.sub(r"/Annots\s+\[[^\]]*\]", "", page_text)
-    page_text = re.sub(r"/Annots\s+\d+\s+\d+\s+R", "", page_text)
-    updated_page = re.sub(r">>\s*$", f" /Annots [{annots_str}] >>", page_text.strip(), count=1)
-    add_obj(page0_num, page0_gen, updated_page.encode("latin1"))
-
-    # 3. AcroForm dictionary with SigFlags 3 (SignaturesExist | AppendOnly)
-    all_fields = existing_fields + [(field_num, 0)]
-    fields_str = " ".join(f"{n} {g} R" for n, g in all_fields)
-    add_obj(acro_num, 0, f"<< /Fields [{fields_str}] /SigFlags 3 >>".encode("ascii"))
+    add_obj(root_num, root_gen, updated_root_bytes)
+    add_obj(page0_num, page0_gen, updated_page_bytes)
+    add_obj(acro_num, 0, updated_acro_bytes)
 
     # 4. Signature dictionary with exact fixed-width /ByteRange and /Contents placeholder
     br_placeholder = b"[0000000000 0000000000 0000000000 0000000000]"
@@ -846,7 +1072,7 @@ def _append_incremental_signature(
         gen = root_gen if obj_num == root_num else (page0_gen if obj_num == page0_num else 0)
         buf.extend(f"{obj_num} 1\n{offsets[obj_num]:010d} {gen:05d} n \n".encode("ascii"))
     buf.extend(
-        f"trailer\n<< /Size {new_size} /Root {root_num} {root_gen} R {info_ref_str}/Prev {prev_xref} >>\n"
+        f"trailer\n<< /Size {new_size} /Root {root_num} {root_gen} R {info_ref_str}{id_str}/Prev {prev_xref} >>\n"
         f"startxref\n{xref_pos}\n%%EOF\n".encode("ascii")
     )
 
@@ -918,17 +1144,33 @@ def sign_pdf_copy(command: dict[str, Any]) -> dict[str, Any]:
         if expected_sha is not None and expected_sha != digest:
             raise PdfSignatureRefusal("SOURCE_CHANGED", "Source PDF changed. Reload before signing.")
 
-        # Inspect prior signatures first — refuse signing if tampered or locked with /DocMDP /P 1
+        # Inspect prior signatures first — refuse signing if unaccounted, tampered, locked, or invalid DocMDP request
         prior = validate_pdf_signatures({"path": path})
+        if prior.get("unaccountedSignatureData"):
+            raise PdfSignatureRefusal(
+                "UNACCOUNTED_SIGNATURE_DATA",
+                "Source PDF contains signature data that LedgerPDF cannot safely account for; refusing to sign.",
+            )
         if not prior["allIntegritiesValid"]:
             raise PdfSignatureRefusal("TAMPERED_SOURCE", "Source has an invalid/tampered signature; refusing countersignature.")
         if prior["highestDocMdpP"] == 1:
             raise PdfSignatureRefusal("FORBIDDEN_BY_DOCMDP", "Prior certifying signature (/DocMDP /P 1) forbids further changes.")
+        if docmdp_p is not None and prior["signatureCount"] > 0:
+            raise PdfSignatureRefusal(
+                "DOCMDP_REQUIRES_UNSIGNED",
+                "Certification locking (DocMDP) can only be set on the first signature of an unsigned PDF. Clear DocMDP to add an approval countersignature.",
+            )
 
-        # SG-7: Refuse duplicate signature/form field name before creating any output.
+        # SG-7: Refuse duplicate signature/form field name and XFA forms before creating any output.
         with pikepdf.open(BytesIO(data), attempt_recovery=False) as pdf:
             if pdf.is_encrypted:
                 raise PdfSignatureRefusal("ENCRYPTED_PDF", "Encrypted PDFs cannot be signed.")
+            acro = pdf.Root.get("/AcroForm")
+            if isinstance(acro, Dictionary) and "/XFA" in acro and acro.get("/XFA") is not None:
+                raise PdfSignatureRefusal(
+                    "UNSUPPORTED_XFA",
+                    "XFA forms are not supported for signing because LedgerPDF cannot safely preserve XFA payloads.",
+                )
             existing_names = _collect_existing_field_names(pdf)
             if field_name in existing_names:
                 raise PdfSignatureRefusal(
@@ -936,9 +1178,9 @@ def sign_pdf_copy(command: dict[str, Any]) -> dict[str, Any]:
                     f"Signature field name '{field_name}' is already in use. Choose a unique field name.",
                 )
 
-        # Normalize source only if it lacks classic xref/EOF (no prior signatures!)
+        # Normalize source ONLY when completely unsigned (no signatures, no unaccounted markers, no /ByteRange bytes)
         work_data = data
-        if prior["signatureCount"] == 0:
+        if prior["signatureCount"] == 0 and not prior.get("unaccountedSignatureData") and rb"/ByteRange" not in data:
             with pikepdf.open(BytesIO(data), attempt_recovery=False) as pdf:
                 tmp = BytesIO()
                 pdf.save(tmp, object_stream_mode=pikepdf.ObjectStreamMode.disable, deterministic_id=True)
@@ -965,14 +1207,14 @@ def sign_pdf_copy(command: dict[str, Any]) -> dict[str, Any]:
                 cert,
                 field_name,
                 str(reason),
-                docmdp_p if prior["signatureCount"] == 0 else None,
+                docmdp_p,
                 additional_certs=additional_certs,
                 signer_display_name=signer_display,
             )
             cert_issuer = cert.issuer.rfc4514_string()
             cert_subject = cert.subject.rfc4514_string()
             cn_attrs = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
-            resolved_cn = signer_display or (str(cn_attrs[0].value) if cn_attrs else cert_subject)
+            resolved_cn = str(cn_attrs[0].value) if cn_attrs else cert_subject
             ephemeral_pem = None if using_real_cert else cert.public_bytes(serialization.Encoding.PEM).decode("ascii")
         finally:
             key = None
@@ -998,7 +1240,7 @@ def sign_pdf_copy(command: dict[str, Any]) -> dict[str, Any]:
             "certificateIssuer": cert_issuer,
             "certificateSubject": cert_subject,
             "trustDisclosure": TRUST_DISCLOSURE_TEXT,
-            "docMdpP": docmdp_p if prior["signatureCount"] == 0 else None,
+            "docMdpP": docmdp_p,
             "validation": validation,
         }
         if ephemeral_pem is not None:

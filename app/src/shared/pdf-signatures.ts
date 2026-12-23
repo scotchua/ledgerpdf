@@ -6,6 +6,8 @@ export interface CertificatePickResult {
 export interface SignatureEntry {
   fieldName: string
   signerName?: string | null
+  typedName?: string | null
+  typedNameMatchesCertificate?: boolean
   reason?: string | null
   subFilter: string
   pdfSigningTime?: string
@@ -25,6 +27,7 @@ export interface SignatureEntry {
   changeStatus: string
   certificate?: {
     subject: string
+    commonName?: string | null
     issuer: string
     serialNumber: string
     sha256Fingerprint: string
@@ -38,6 +41,7 @@ export interface SignatureValidationResult {
   source_sha256: string
   signed: boolean
   signatureCount: number
+  unaccountedSignatureData?: boolean
   revisionCount: number
   highestDocMdpP: number | null
   allIntegritiesValid: boolean

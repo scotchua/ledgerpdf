@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -24,6 +25,26 @@ def _make_base_pdf(path: Path) -> None:
     c.setFont("Helvetica", 11)
     c.drawString(72, 720, "Synthetic Workpaper Deliverable — Net Total $45,000.00")
     c.save()
+
+
+def _pdfsig_required() -> bool:
+    return (
+        os.environ.get("CI", "").lower() in ("1", "true")
+        or os.environ.get("WPT_REQUIRE_PDFSIG", "").lower() in ("1", "true")
+    )
+
+
+def _run_pdfsig_required(pdf_path: Path) -> str | None:
+    """Run Poppler pdfsig -nocert; fail instead of skipping when CI or WPT_REQUIRE_PDFSIG=1."""
+    pdfsig = shutil.which("pdfsig")
+    if not pdfsig:
+        if _pdfsig_required():
+            raise AssertionError(
+                "pdfsig is required (CI=true or WPT_REQUIRE_PDFSIG=1) but was not found on PATH."
+            )
+        return None
+    proc = subprocess.run([pdfsig, "-nocert", str(pdf_path)], capture_output=True, text=True, check=False)
+    return proc.stdout + proc.stderr
 
 
 def test_single_and_dual_sequential_signatures_and_poppler_pdfsig(tmp_path: Path):
@@ -80,9 +101,8 @@ def test_single_and_dual_sequential_signatures_and_poppler_pdfsig(tmp_path: Path
     assert v2["signatures"][1]["trustStatus"] == "untrusted_self_signed"
 
     # Independent Poppler pdfsig cross-check
-    if shutil.which("pdfsig"):
-        proc = subprocess.run(["pdfsig", "-nocert", str(sig2_pdf)], capture_output=True, text=True)
-        out = proc.stdout + proc.stderr
+    out = _run_pdfsig_required(sig2_pdf)
+    if out is not None:
         assert "Signature #1:" in out
         assert "Signature #2:" in out
         assert out.count("Signature is Valid.") == 2, out
@@ -400,9 +420,8 @@ def test_real_p12_rsa_and_ecdsa_dual_signatures_and_pdfsig(tmp_path: Path):
     assert r2["validation"]["signatures"][0]["changeStatus"] == "permitted_incremental_update"
     assert r2["validation"]["signatures"][1]["changeStatus"] == "no_changes"
 
-    if shutil.which("pdfsig"):
-        proc = subprocess.run(["pdfsig", "-nocert", str(s2)], capture_output=True, text=True)
-        out = proc.stdout + proc.stderr
+    out = _run_pdfsig_required(s2)
+    if out is not None:
         assert "Signature #1:" in out and "Signature #2:" in out, out
         assert out.count("Signature is Valid.") == 2, out
 
@@ -526,9 +545,9 @@ def test_unicode_reason_and_signer_name_roundtrip(tmp_path: Path):
     assert s["reason"] == tricky_reason
     assert s["fieldName"] == "UnicodeSig_1"
 
-    if shutil.which("pdfsig"):
-        proc = subprocess.run(["pdfsig", "-nocert", str(signed)], capture_output=True, text=True)
-        assert "Signature is Valid." in (proc.stdout + proc.stderr)
+    out = _run_pdfsig_required(signed)
+    if out is not None:
+        assert "Signature is Valid." in out, out
 
 
 def test_duplicate_field_name_refused_with_no_output(tmp_path: Path):
@@ -572,7 +591,6 @@ def test_checked_in_synthetic_signed_sample_valid():
     for s in v["signatures"]:
         assert s["trustStatus"] == "untrusted_no_trust_store_configured"
         assert "Synthetic Test CA" in s["certificate"]["issuer"]
-    if shutil.which("pdfsig"):
-        proc = subprocess.run(["pdfsig", "-nocert", str(sample)], capture_output=True, text=True)
-        out = proc.stdout + proc.stderr
+    out = _run_pdfsig_required(sample)
+    if out is not None:
         assert out.count("Signature is Valid.") == 2, out

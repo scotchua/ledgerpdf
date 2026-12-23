@@ -61,6 +61,7 @@ export function SignatureWorkspace({
       .then((res) => {
         if (!active) return
         setResult(res)
+        if (res.signatureCount > 0) setDocMdpP('')
       })
       .catch((err) => {
         if (!active) return
@@ -104,7 +105,7 @@ export function SignatureWorkspace({
         ...(signingMode === 'certificate' && signerName.trim() ? { signer_name: signerName.trim() } : {}),
         reason: reason.trim() || 'Approved delivery copy',
         ...(fieldName.trim() ? { field_name: fieldName.trim() } : {}),
-        ...(docMdpP ? { docmdp_p: Number(docMdpP) as 1 | 2 | 3 } : {})
+        ...(docMdpP && result.signatureCount === 0 ? { docmdp_p: Number(docMdpP) as 1 | 2 | 3 } : {})
       })
       if (saved.cancelled) {
         onStatus?.('Signing cancelled. Original file unchanged.')
@@ -192,7 +193,10 @@ export function SignatureWorkspace({
                       <strong>{s.fieldName}</strong> — Integrity: <strong>{s.integrityValid ? 'VALID' : 'INVALID'}</strong> ·{' '}
                       Trust: <strong>{s.trustStatus}</strong> · Changes: <code>{s.changeStatus}</code> ·{' '}
                       Time: {s.cmsSigningTime || s.pdfSigningTime || 'unspecified'} ·{' '}
-                      Signer: {s.signerName || s.certificate?.subject || 'unknown'} ·{' '}
+                      Signer: {s.certificate?.subject || 'unknown'}
+                      {s.typedName && s.typedNameMatchesCertificate === false
+                        ? ` · Name typed by signer (not verified): ${s.typedName}`
+                        : ''} ·{' '}
                       Issuer: {s.certificate?.issuer || 'unknown'}
                       {s.reason ? ` · Reason: ${s.reason}` : ''}
                     </li>
@@ -277,7 +281,8 @@ export function SignatureWorkspace({
                   DocMDP{' '}
                   <select
                     aria-label="DocMDP level"
-                    value={docMdpP}
+                    value={(result?.signatureCount ?? 0) > 0 ? '' : docMdpP}
+                    disabled={busy || (result?.signatureCount ?? 0) > 0}
                     onChange={(e) => setDocMdpP(e.target.value as '' | '1' | '2' | '3')}
                   >
                     <option value="">None (approval)</option>
@@ -286,6 +291,11 @@ export function SignatureWorkspace({
                     <option value="3">P=3 (comments, forms &amp; signing)</option>
                   </select>
                 </label>
+                {(result?.signatureCount ?? 0) > 0 && (
+                  <p role="note">
+                    Certification lock (DocMDP) can only be set on the first signature of an unsigned PDF.
+                  </p>
+                )}
               </div>
             </section>
           )}
