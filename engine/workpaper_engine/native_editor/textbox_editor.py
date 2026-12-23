@@ -482,7 +482,8 @@ def _build_textbox_ops(
     basis = _rotation_basis(geom.rotate)
 
     ops.append(([], Operator("BT")))
-    ops.append(([Name("/" + plan.font_resource), round(fs, 3)], Operator("Tf")))
+    # Layout is in visual points; /UserUnit scales user space, so physical sizes divide by it.
+    ops.append(([Name("/" + plan.font_resource), round(fs / user_unit, 3)], Operator("Tf")))
     ops.append(([r, g, b], Operator("rg")))
 
     for ln in wrapped_lines:
@@ -510,7 +511,7 @@ def _build_textbox_ops(
     # Underline / Strikethrough vector strokes
     if norm_spec["underline"] or norm_spec["strikethrough"]:
         ops.append(([r, g, b], Operator("RG")))
-        ops.append(([round(max(0.5, fs * 0.065), 3)], Operator("w")))
+        ops.append(([round(max(0.5, fs * 0.065) / user_unit, 3)], Operator("w")))
         for ln in wrapped_lines:
             sx = ln["segments"][0][0]
             w_pt = ln["width"]

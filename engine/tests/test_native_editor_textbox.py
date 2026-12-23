@@ -158,3 +158,87 @@ def test_textbox_tabs_numbered_list_duplicate_guides_and_delete(tmp_path: Path):
     b3, _ = delete_text_box_bytes(b2, 0, m2["objectId"])
     with pikepdf.open(BytesIO(b3)) as pdf:
         assert len(inspect_page(pdf, 0).text_boxes) == 1
+
+
+def _unit_page_pdf(unit: float) -> bytes:
+    """600x800 visual-pt page. unit 1: plain page. Otherwise a cropped page with nonzero origin."""
+    pdf = pikepdf.Pdf.new()
+    if unit == 1:
+        pdf.add_blank_page(page_size=(600, 800))
+    else:
+        pdf.add_blank_page(page_size=(600 / unit + 100, 800 / unit + 120))
+        page = pdf.pages[0].obj
+        page.CropBox = [50, 60, 50 + 600 / unit, 60 + 800 / unit]
+        page.UserUnit = unit
+    buf = BytesIO()
+    pdf.save(buf)
+    return buf.getvalue()
+
+
+def _tf_sizes_and_widths(pdf_bytes: bytes) -> tuple[list[float], list[float]]:
+    sizes: list[float] = []
+    widths: list[float] = []
+    with pikepdf.open(BytesIO(pdf_bytes)) as pdf:
+        contents = pdf.pages[0].obj.Contents
+        streams = list(contents) if isinstance(contents, pikepdf.Array) else [contents]
+        for s in streams:
+            for args, op in pikepdf.parse_content_stream(s):
+                if str(op) == "Tf":
+                    sizes.append(float(args[1]))
+                elif str(op) == "w":
+                    widths.append(float(args[0]))
+    return sizes, widths
+
+
+def _ink_bbox_normalized(pdf_bytes: bytes) -> tuple[float, float, float, float]:
+    """Ink bbox in visual points, rendered at a fixed 600 px width regardless of UserUnit."""
+    doc = pdfium.PdfDocument(pdf_bytes)
+    try:
+        page = doc[0]
+        scale = 600.0 / page.get_width()
+        img = page.render(scale=scale).to_pil().convert("L")
+    finally:
+        doc.close()
+    assert img.size[0] == 600
+    ink = img.point(lambda v: 255 if v < 160 else 0).getbbox()
+    assert ink is not None
+    return tuple(float(v) for v in ink)  # type: ignore[return-value]
+
+
+@pytest.mark.parametrize("underline", [False, True])
+def test_user_unit_two_cropped_page_emits_physical_font_size(underline: bool):
+    spec = {
+        "text": "Physical Size",
+        "bbox": [72, 72, 400, 140],
+        "fontSizePt": 24,
+        "underline": underline,
+        "alignment": "justify",
+    }
+    ref_bytes, _ = insert_text_box_bytes(_unit_page_pdf(1), 0, spec)
+    out, meta = insert_text_box_bytes(_unit_page_pdf(2), 0, spec)
+    assert meta["pixelReport"]["unauthorizedChangedPixels"] == 0
+
+    ref_sizes, ref_widths = _tf_sizes_and_widths(ref_bytes)
+    sizes, widths = _tf_sizes_and_widths(out)
+    assert ref_sizes == [24.0]
+    assert sizes == [12.0]
+    assert widths == [round(w / 2, 3) for w in ref_widths]
+
+    # Glyph size and placement match the unit-1 physical reference.
+    ref_ink = _ink_bbox_normalized(ref_bytes)
+    ink = _ink_bbox_normalized(out)
+    for got, want in zip(ink, ref_ink):
+        assert abs(got - want) <= 2.0
+    # Ink sits inside the requested visual box (with small antialias slack).
+    assert ink[0] >= 72 - 2 and ink[2] <= 400 + 2
+    assert ink[1] >= 72 - 2 and ink[3] <= 140 + 2
+
+    # Visual-point metadata and reopen/update round trip stay in visual points.
+    assert meta["bbox"] == [72.0, 72.0, 400.0, 140.0]
+    with pikepdf.open(BytesIO(out)) as pdf:
+        model = inspect_page(pdf, 0)
+    assert len(model.text_boxes) == 1
+    updated, umeta = update_text_box_bytes(out, 0, meta["objectId"], {"text": "Updated Size"})
+    assert umeta["pixelReport"]["unauthorizedChangedPixels"] == 0
+    assert umeta["bbox"] == [72.0, 72.0, 400.0, 140.0]
+    assert _tf_sizes_and_widths(updated)[0] == [12.0]
