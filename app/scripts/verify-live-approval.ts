@@ -14,9 +14,11 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { ApprovalQueue, MAX_WAITING_PER_CONNECTION, type Approval, type ApprovalRequest } from '../src/main/live-approval'
 import { readAgentWriteMode, readPreparerInitials, writeAgentWriteMode, writePreparerInitials } from '../src/main/preferences'
-import { describeLiveChange, normalizeAgentWriteMode, plainText, type LiveApprovalView } from '../src/shared/live-approval'
+import { describeLiveChange as describeWith, normalizeAgentWriteMode, plainText, type LiveApprovalView } from '../src/shared/live-approval'
 import { LIVE_WRITE_TOOLS, REFUSED_WHEN_LIVE, WRITES_FILE_BEFORE_APPROVAL } from '../src/mcp/live-write-tools'
-import { newSession, type Session } from '../src/renderer/src/session'
+import { addTape, newSession, rotatePages, type Session } from '../src/renderer/src/session'
+
+const describeLiveChange = (before: Session, after: Session) => describeWith(before, after, rotatePages)
 
 let passed = 0
 const failures: string[] = []
@@ -184,7 +186,7 @@ function wordChecks(): void {
     any(s).marks = [{ id: 'mk', kind: 'tick', page: 'a', nx: 0, ny: 0 }]
   })
   says('a tape with its amounts', /calculator tape "Rent" on page 3: 2 lines \(\+ 1,200\.00, - 50\.25\)/, (s) => {
-    any(s).tapes = [{ id: 'tp', page: 'c', title: 'Rent', by: 'agent', entries: [{ op: '+', value: 1200 }, { op: '-', value: 50.25 }] }]
+    any(s).tapes = [{ id: 'tp', page: 'c', title: 'Rent', by: 'agent', entries: [{ op: '+', value: 1200, addedBy: 'agent' }, { op: '-', value: 50.25, addedBy: 'agent' }] }]
   })
   says('a status by its label or id', /Set the status of page 1 to "/, (s) => { any(s).statuses = { a: { status: 'reviewed' } } })
   says('reviewer initials', /Set the reviewer initials to "ZZ"/, (s) => { s.reviewer = 'ZZ' })
@@ -268,6 +270,84 @@ function wordChecks(): void {
     ['a new tape line with no agent label', change(tape(mine), tape(mine, { op: '+', value: 5 })), /\(1 new or changed line not labelled as agent work\)/],
     ['an ordinary agent tape line, with no warning', change(tape(mine), tape(mine, theirs)), /^Change calculator tape "Rent"[^|]*2 lines \(\+ 10\.00, \+ 20\.00\)$/]
   ] as Array<[string, string, RegExp]>) check(`says: ${name}`, expected.test(text), text)
+
+  // One rule: anything new or changed that is not clearly agent work is a warning.
+  const quiet = (text: string): boolean => !/labelled as agent work/.test(text)
+  const agentTape = (...entries: object[]) => (s: Session): void => {
+    any(s).tapes = [{ id: 'tp', page: 'a', nx: 0, ny: 0, title: 'Rent', by: 'agent', entries }]
+  }
+  const printed = { page: 'a', rect: [0.1, 0.2, 0.3, 0.4], text: '10.00' }
+  const swappedKeys = { text: '10.00', rect: [0.1, 0.2, 0.3, 0.4], page: 'a' }
+  const status2 = (agent: unknown) => (s: Session): void => { any(s).statuses = { a: { status: 'reviewed', agent } } }
+  for (const [name, text, expected] of [
+    ['an unlabelled line inside a new agent tape', change(nothing, agentTape(theirs, mine)), /^Add [^|]*\(1 new or changed line not labelled as agent work\)$/],
+    ['a new tape with no label at all', change(nothing, tape(mine)), /not labelled as agent work/],
+    ['a new unlabelled tape with only labelled lines', change(nothing, tape(theirs)), /^Add [^|]*\(not labelled as agent work\)$/],
+    ['an unlabelled line added to an agent tape', change(agentTape(theirs), agentTape(theirs, mine)), /\(1 new or changed line not labelled/],
+    ['a tape line label that is not exactly agent', change(nothing, agentTape({ ...mine, addedBy: 'Agent' })), /\(1 new or changed line not labelled/],
+    ['a person\'s tape moved', change(tape(mine), (s) => { tape(mine)(s); any(s).tapes[0].nx = 0.5 }), /position or settings[^|]*\(not labelled as agent work\)$/],
+    ['a person\'s tape line removed', change(tape(mine, { op: '+', value: 7 }), tape(mine)), /\(not labelled as agent work\)$/],
+    ['a person\'s tape lines put in another order', change(tape(mine, { op: '+', value: 7 }), tape({ op: '+', value: 7 }, mine)), /\(not labelled as agent work\)$/],
+    ['a stripped line even when its source keys are in another order',
+      change(tape({ ...mine, source: printed, addedBy: 'agent' }), tape({ ...mine, source: swappedKeys })), /\(1 line no longer labelled as agent work\)/],
+    ['a status label that is not exactly true', change(nothing, status2('false')), /not labelled as agent work/],
+    ['a status label of 1', change(nothing, status2(1)), /not labelled as agent work/],
+    ['a person\'s mark edited but left in their name', change(
+      (s) => { any(s).marks = [{ id: 'mk', kind: 'tick', page: 'a', nx: 0, ny: 0, note: 'x' }] },
+      (s) => { any(s).marks = [{ id: 'mk', kind: 'tick', page: 'a', nx: 0, ny: 0, note: 'y' }] }), /^Change [^|]*\(not labelled as agent work\)$/],
+    ['a second item under a used id', change(
+      (s) => { any(s).marks = [{ id: 'mk', kind: 'tick', page: 'a', nx: 0, ny: 0 }] },
+      (s) => { any(s).marks = [0, 1].map(() => ({ id: 'mk', kind: 'tick', page: 'a', nx: 0, ny: 0 })); s.reviewer = 'ZZ' }), /Add tick mark on page 1 \(not labelled/]
+  ] as Array<[string, string, RegExp]>) check(`says: ${name}`, expected.test(text), text)
+
+  const finding = (over: object = {}) => (s: Session): void => {
+    any(s).footingExceptions = [{ id: 'fx', page: 'a', detail: 'Off by 5', created: 'then', actor: 'human', followUps: [], ...over }]
+  }
+  const person = { actor: 'human', by: 'CB', reason: 'ok', at: 'now' }
+  const robot = { ...person, actor: 'agent', run: 'r1' }
+  for (const [name, text, expected] of [
+    ['an exception record filed in a person\'s name', change(nothing, finding()), /not labelled as agent work/],
+    ['an exception closed in a person\'s name', change(finding(), finding({ disposition: { ...person, decision: 'waived' } })), /closing decision is not labelled as agent work/],
+    ['a follow-up filed in a person\'s name', change(finding(), finding({ followUps: [person] })), /\(1 new or changed entry not labelled as agent work\)/],
+    ['two follow-ups filed in a person\'s name', change(finding(), finding({ followUps: [person, person] })), /\(2 new or changed entries not labelled/],
+    ['an earlier follow-up removed', change(finding({ followUps: [person] }), finding()), /earlier entries in it are rewritten or removed/],
+    ['a section sign-off made by an agent', change(nothing, (s) => { any(s).sectionSignoffs = [{ id: 'so' }] }), /Change section sign-offs \(not labelled as agent work\)/],
+    ['an ordinary agent exception, with no warning', change(nothing, finding({ actor: 'agent', run: 'r1' })), /^Add a footing exception record on page 1$/],
+    ['an ordinary agent follow-up and proposal, with no warning',
+      change(finding(), finding({ followUps: [robot], proposals: [{ ...robot, decision: 'resolved' }] })), /^Change the position or settings of a footing exception record on page 1$/],
+    ['a deleted page that had an exception, with no false warning', change(finding(), (s) => {
+      finding({ removedPage: { pageNumber: 1, label: '1' } })(s)
+      s.pages = s.pages.slice(1)
+    }), /^Delete page 1 \| Change [^(]*$/]
+  ] as Array<[string, string, RegExp]>) check(`says: ${name}`, expected.test(text), text)
+
+  const reordered = change(tape({ ...mine, source: printed }), tape({ ...mine, source: swappedKeys }, theirs))
+  check('the same line with its keys in another order gives no false warning', quiet(reordered), reordered)
+  const run = (s: Session): Session => ({ ...s, activeRun: 'run_1' })
+  const made = describeLiveChange(base(), addTape(run(base()), { page: 'a', nx: 0, ny: 0, title: 'Rent', entries: [{ op: '+', value: 5 }] }).session).lines.join(' | ')
+  check('a tape made by the app\'s own agent tool gives no warning', /Add calculator tape/.test(made) && quiet(made), made)
+  const byHand = addTape(base(), { page: 'a', nx: 0, ny: 0, entries: [{ op: '+', value: 5 }] }).session.tapes![0]
+  check('a person\'s own tape is never labelled as agent work', byHand.by === undefined && byHand.entries[0].addedBy === undefined, byHand)
+
+  const drawn = base()
+  Object.assign(any(drawn), {
+    marks: [{ id: 'mk', kind: 'tick', page: 'b', nx: 0.137, ny: 0.713 }],
+    shapes: [{ id: 'sh', kind: 'rect', page: 'b', nx: 0.1, ny: 0.2, nx2: 0.33, ny2: 0.47 }],
+    links: [{ id: 'ln', page: 'b', target: 'a', rect: [0.1, 0.2, 0.3, 0.4] }],
+    tapes: [{ id: 'tp', page: 'b', nx: 0.21, ny: 0.37, entries: [{ op: '+', value: 1, source: { ...printed, page: 'b' } }] }]
+  })
+  const once = describeLiveChange(drawn, rotatePages(drawn, ['b'], 90)).lines.join(' | ')
+  const twice = describeLiveChange(drawn, rotatePages(rotatePages(drawn, ['b'], 90), ['b'], 90)).lines.join(' | ')
+  check('turning a page does not warn about each mark that turns with it',
+    once === 'Turn page 2 90 degrees right' && twice === 'Turn page 2 180 degrees right', [once, twice])
+  const shifted = rotatePages(drawn, ['b'], 90)
+  any(shifted).marks[0].nx += 0.01
+  const alsoMoved = describeLiveChange(drawn, shifted).lines.join(' | ')
+  check('a mark moved while its page is turned still warns', /position or settings of tick mark on page 2 \(not labelled/.test(alsoMoved), alsoMoved)
+  const left = rotatePages(drawn, ['b'], 90)
+  any(left).marks = structuredClone(any(drawn).marks)
+  const leftBehind = describeLiveChange(drawn, left).lines.join(' | ')
+  check('a mark left behind when its page is turned still warns', /position or settings of tick mark on page 2 \(not labelled/.test(leftBehind), leftBehind)
 
   const relabel = (from: string | undefined, to: string | undefined): string => {
     const make = (by: string | undefined): Session => {

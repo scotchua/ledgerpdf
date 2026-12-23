@@ -45,7 +45,7 @@ import {
   readAgentRootsSync,
   writeAgentRoots
 } from '../shared/agent-roots'
-import { toSaved, type Session } from '../renderer/src/session'
+import { rotatePages, toSaved, type Session } from '../renderer/src/session'
 import { agentConnectCommand, unstableInstallReason } from '../shared/agent-connect'
 import { readStampLibraryFile, writeStampLibraryFileExclusive } from '../shared/stamp-library-file'
 import type { StampLibrary } from '../shared/stamp-library'
@@ -728,7 +728,7 @@ async function askPerson(
   if (!from.connected()) throw new Error('Live access to this binder ended. The change was not applied.')
   const timeoutMs = approvalTimeoutMs()
   const decision = liveApprovals.request({
-    ...describeLiveChange(now.session as Session, session as Session),
+    ...describeLiveChange(now.session as Session, session as Session, rotatePages),
     connection: from.connection,
     agent: `${from.agent || 'An agent that gave no name'} (connection ${from.connection})`,
     revision: expectedRevision,
