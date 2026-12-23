@@ -4,11 +4,15 @@ LedgerPDF refuses unsupported constructs with typed `NativeEditRefusal` codes ra
 
 ## 1. Unsupported Document & Text Constructs (Refused Safely)
 
-- **Encrypted / password-protected PDFs:** Refused (`ENCRYPTED_PDF`) prior to inspection or mutation.
-- **Digitally signed PDFs (ByteRange signatures):** Refused (`SIGNED_PDF`) to avoid invalidating cryptographic signatures.
+- **Encrypted / password-protected PDFs:** Refused (`UNSUPPORTED_ENCRYPTED`) prior to inspection or mutation.
+- **Digitally signed PDFs (ByteRange signatures, including direct `/V` dicts):** Refused (`UNSUPPORTED_SIGNED`) via `has_signed_field` to avoid invalidating cryptographic signatures.
 - **XFA / Dynamic XML Forms:** Refused (`XFA_UNSUPPORTED`).
 - **Text inside Nested Form XObjects:** Inspected cleanly with `occurrence_path` tracking, but paragraph reflow inside shared Form XObjects is refused (`UNSUPPORTED_FORM_XOBJECT`) to prevent mutating external or shared form templates silently.
-- **Clipped text runs (`W` / `W*`) or non-orthogonal skewed text:** Flagged non-editable on inspection and refused for automatic paragraph reflow (`CLIPPED_PARAGRAPH` / `SKEWED_PARAGRAPH`).
+- **ActualText spans (`BDC` `/ActualText`):** Refused on both tagged and untagged paths (`PARAGRAPH_UNEDITABLE` / `TAGGED_ACTUAL_TEXT_CONFLICT`) so copy/search cannot silently retain stale replacement text.
+- **Clipped or occluded paragraphs:** Expanding past a clipping rectangle or editing inside a non-rectangular clip is refused (`PARAGRAPH_CLIPPED`); editing text with zero visible contrasting ink before the edit (such as white-boxed text) is refused (`PARAGRAPH_OCCLUDED`).
+- **Damaged working binder sessions:** PDFs carrying an embedded binder session that is corrupt, mismatched in geometry, or has stale links are refused for editing (`DAMAGED_BINDER_SESSION`).
+- **Complex native image transforms:** Pure translation of native images preserves orientation, mirroring, opacity, and rectangular clips; non-rectangular clips or non-translation transforms on rotated/mirrored/clipped native images are refused (`UNSUPPORTED_NATIVE_IMAGE_TRANSFORM`).
+- **Post-edit verification failures:** Operations that alter another page (`UNAUTHORIZED_OTHER_PAGE_CHANGE`), fail PDFium/Poppler text readback (`TEXT_VERIFICATION_FAILED`), or resolve outside approved folders (`PATH_OUTSIDE_ROOT`) are refused with no output written.
 - **Corrupt / truncated PDF streams:** Refused (`CORRUPT_PDF` / `CORRUPT_CONTENT_STREAM`) with zero output mutation.
 
 ## 2. Fonts & Subset Extension Boundaries
@@ -31,5 +35,5 @@ LedgerPDF refuses unsupported constructs with typed `NativeEditRefusal` codes ra
 
 ## 5. Desktop / Cross-Platform Environment Notes
 
-- `app/scripts/verify-native-editor-ui.mjs` runs fast headless React SSR markup, ARIA role, undo-stack, and coordinate conversion checks (no Electron window). Real compiled hidden Chromium Electron UI acceptance tests are run by `app/scripts/verify-native-editor-electron.cjs` and `app/scripts/verify-native-editor-desktop-workflow.cjs` with `WPT_DEV_SHOW_WINDOW='0'`; on headless Linux CI without an X11/Wayland display server, wrap Electron runs in `xvfb-run -a`.
+- `app/scripts/verify-native-editor-ui.mjs` runs fast headless React SSR markup, ARIA role, undo-stack, and coordinate conversion checks (no Electron window). Real compiled hidden Chromium Electron UI acceptance tests are run by `app/scripts/verify-native-editor-desktop-workflow.cjs` with `WPT_DEV_SHOW_WINDOW='0'`; on headless Linux CI without an X11/Wayland display server, wrap Electron runs in `xvfb-run -a`.
 - Apple `Quartz` verification in `tools/validation/` runs natively on macOS and skips gracefully on Windows and Linux where PDFium + Poppler remain primary validators.

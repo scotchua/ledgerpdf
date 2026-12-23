@@ -1,6 +1,6 @@
 # Dependency & License Inventory
 
-All capabilities added on branch `gemini/native-editor-repairs` (rooted from `gemini/advanced-native-pdf-editor`) were implemented directly on top of LedgerPDF's **existing locked dependencies** and bundled fonts.
+The native PDF editor is implemented directly on top of LedgerPDF's **existing locked dependencies** and bundled fonts.
 
 ## 1. Net New Package Additions
 
@@ -19,7 +19,7 @@ All capabilities added on branch `gemini/native-editor-repairs` (rooted from `ge
 | `Pillow` | `>=10` (`requirements.lock`) | HPND | PNG RGBA/alpha `/SMask` splitting, JPEG raw stream metadata & dimensions, preview diff images | Compatible |
 | `numpy` | `>=1.26` (`requirements.lock`) | BSD | Fast per-pixel diff containment verification | Compatible |
 | `reportlab` | `>=4` (`requirements.lock`) | BSD-3-Clause | Deterministic validation test corpus generation | Compatible (test/validation only) |
-| `Liberation Sans` (Regular, Bold, Italic, BoldItalic) | Bundled via `pdfjs-dist` (`app/node_modules/pdfjs-dist/standard_fonts/LiberationSans-*.ttf`; dev-tree path, see `DEF-13`) | SIL OFL 1.1 | Verified TrueType subset extension & editable text boxes; `OS/2 fsType = 0x0000` (Installable) | Compatible |
+| `Liberation Sans` (Regular, Bold, Italic, BoldItalic) | Bundled via `pdfjs-dist` (`standard_fonts/LiberationSans-*.ttf`) | SIL OFL 1.1 | Verified TrueType subset extension & editable text boxes; `OS/2 fsType = 0x0000` (Installable) | Compatible |
 | `Bitstream Vera Sans` (Regular, Bold, Oblique, BoldOblique) | Bundled via `reportlab` (`reportlab/fonts/Vera*.ttf`) inside `engine/.venv` | Bitstream Vera License | Allowlisted explicit user-approved font substitution & textbox fallback (`get_bundled_font_face`); note raw `OS/2 fsType = 0x0004` is permitted exclusively for this bundled open-source face (`Vera License` grants free derivative/embedding/distribution rights), while third-party `0x0004` faces are refused (`FONT_LICENSE_PREVIEW_PRINT`) | Compatible |
 | `Poppler` (`pdftotext`, `pdftoppm`) | Host test CLI tool (not bundled/linked in runtime) | GPL-2.0+ | Independent external reader verification in tests & Phase 11 lab | Test-only external CLI |
 | Apple `Quartz` (`PyObjC`) | `pyobjc-framework-*` (`sys_platform == "darwin"`) | MIT (wrapper) / System | Validation lab macOS PDF generation & CoreGraphics cross-reader verification | Darwin validation/optional only; core engine runs cross-platform without Quartz |

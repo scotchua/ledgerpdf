@@ -435,10 +435,11 @@ async function run(win, hooks) {
   const alignInspect = hooks.getLastInspect()
   assert.ok(alignInspect && alignInspect.page.paragraphs.length === 2)
   const p0Align = alignInspect.page.paragraphs[0]
+  const p0AlignEditable = p0Align.flowText ?? p0Align.text.replace(/\n+/g, ' ')
 
   // Select paragraph 0 and verify Queue Reflow Edit is disabled for genuine no-op
   await evaluate(`document.querySelectorAll('.ne-obj-para')[0].click()`)
-  await until(`document.querySelector('#ne-para-textarea')?.value === ${JSON.stringify(p0Align.text)}`, 'p0 selected in inspector')
+  await until(`document.querySelector('#ne-para-textarea')?.value === ${JSON.stringify(p0AlignEditable)}`, 'p0 selected in inspector')
   const noopDisabled = await evaluate(`(() => {
     const b = Array.from(document.querySelectorAll('button')).find(x => x.textContent.includes('Queue Reflow Edit'));
     return Boolean(b && b.disabled);
@@ -466,7 +467,7 @@ async function run(win, hooks) {
   assert.equal(alignPreviewOps.length, 1)
   assert.equal(alignPreviewOps[0].kind, 'replace_paragraph')
   assert.equal(alignPreviewOps[0].paragraphId, p0Align.id)
-  assert.equal(alignPreviewOps[0].text, p0Align.text)
+  assert.equal(alignPreviewOps[0].text, p0AlignEditable)
   assert.equal(alignPreviewOps[0].alignment, 'right')
 
   await clickButtonByText('Save Copy')

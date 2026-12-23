@@ -1627,7 +1627,8 @@ def resolve_font_plan(
     }
     if (
         missing
-        and info.embedded_format == "standard14"
+        and info.embedded_format is None
+        and not info.is_subset
         and not info.is_cid
         and info.base_font in _LATIN_STD14
     ):

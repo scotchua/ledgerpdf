@@ -23,13 +23,14 @@
 | [object_editor.py](../../engine/workpaper_engine/native_editor/object_editor.py) | PNG RGBA `/SMask` + lossless verbatim JPEG `/DCTDecode` pass-through, normalized crop clips, rotation & flips, shared XObject occurrence isolation, vectors (`rectangle`, `rounded_rectangle`, `circle`, `ellipse`, `line`, `polyline`, `polygon`, `path`), align/distribute/z-order, pixel verification | `insert_image_bytes`, `transform_image_bytes`, `insert_vector_bytes`, `align_objects_bytes`, `distribute_objects_bytes`, `reorder_objects_bytes` |
 | [tagged_editor.py](../../engine/workpaper_engine/native_editor/tagged_editor.py) | `/StructTreeRoot` & `/ParentTree` traversal, `MCID` stream mapping, reading order preservation, accessible paragraph/textbox/image+`/Alt` edits, strict malformed-tree refusal, honest before/after validator (`pdfUaClaimed: false`) | `inspect_structure_tree`, `validate_tagged_consistency`, `replace_tagged_paragraph_bytes`, `insert_tagged_textbox_bytes`, `insert_tagged_image_bytes` |
 | [session_manager.py](../../engine/workpaper_engine/native_editor/session_manager.py) | Multi-level in-memory `EditSession` undo/redo stacks + safe publication preserving provenance & accounting session state | `EditSession` |
-| [api.py](../../engine/workpaper_engine/native_editor/api.py) | CLI command handlers wired into `cli.py`, preview ID canonical hashing, accounting evidence impact analyzer, side-by-side PNG preview + diff generation, byte-level provenance | `native_edit_{inspect,inspect_fonts,inspect_accessibility,preview,apply,compare}` |
+| [api.py](../../engine/workpaper_engine/native_editor/api.py) | CLI command handlers wired into `cli.py`, preview ID canonical hashing, accounting evidence impact analyzer, side-by-side PNG preview + diff generation, byte-level provenance, approved-root enforcement | `native_edit_{inspect,inspect_fonts,inspect_accessibility,preview,apply,compare}` |
+| [verifier.py](../../engine/workpaper_engine/native_editor/verifier.py) | Post-edit verification guards: unchanged other pages (stream + pixels), PDFium and Poppler dual-reader text check, visible-ink and pre-edit occlusion checks | `verify_other_pages_unchanged`, `verify_text_present_dual_readers`, `verify_paragraph_visible_before_edit`, `verify_region_has_ink`, `verify_edit_result` |
 
 ### 2.2 Desktop Electron UI & IPC Layer
 
 - **Shared Types:** [native-editor.ts](../../app/src/shared/native-editor.ts) defines canonical DTOs for page models, edit operations, preview responses, and tool modes (`select`, `paragraph`, `textbox`, `image`, `shape`).
-- **Main Process Bridge:** [native-editor.ts](../../app/src/main/native-editor.ts) registers `workpaper:native-edit-*` IPC channels (`inspect`, `inspect-fonts`, `inspect-accessibility`, `preview`, `apply`, `compare`, `choose-image`, `cancel-preview`) behind strict Zod validation, `bigint` inode identity pinning, and save-dialog destination gating (`showSaveDialog`, copy-only write).
-- **Preload Exposure:** [preload/index.ts](../../app/src/preload/index.ts) exposes typed `window.wpt.nativeEdit*` methods.
+- **Main Process Bridge:** [native-editor.ts](../../app/src/main/native-editor.ts) registers `nativeEditor:*` IPC channels (`choosePdf`, `inspect`, `inspectFonts`, `inspectAccessibility`, `preview`, `apply`, `continueCopy`, `compare`, `chooseImage`, `cancelPreview`, `close`, `handoffList`, `handoffResolve`) behind strict Zod validation, `bigint` inode identity pinning, approved-root verification, and save-dialog destination gating (`showSaveDialog`, copy-only write).
+- **Preload Exposure:** [preload/index.ts](../../app/src/preload/index.ts) exposes typed `window.wpt.nativeEditor*` methods.
 - **Renderer Workspace:** Integrated cleanly into existing `App.tsx` via `PdfToolsMenu` ("Edit PDF (Native Workspace)…"):
   - [NativeEditorToolbar.tsx](../../app/src/renderer/src/components/NativeEditor/NativeEditorToolbar.tsx)
   - [NativeEditorInspector.tsx](../../app/src/renderer/src/components/NativeEditor/NativeEditorInspector.tsx)
@@ -38,12 +39,14 @@
 
 ### 2.3 Public MCP Integration Layer
 
-- [mcp/native-editor.ts](../../app/src/mcp/native-editor.ts) wired into [mcp/server.ts](../../app/src/mcp/server.ts) exposes 10 tools under the `pdf` tool group:
+- [mcp/native-editor.ts](../../app/src/mcp/native-editor.ts) wired into [mcp/server.ts](../../app/src/mcp/server.ts) exposes 12 tools under the `pdf` tool group:
   - Read-only inspection: `pdf_inspect_editable_content`, `pdf_inspect_fonts`, `pdf_inspect_accessibility_structure`, `pdf_compare_edited_copy`
   - Two-phase preview/apply pairs: `pdf_preview_paragraph_edit` / `pdf_apply_paragraph_edit`, `pdf_preview_insert_text_box` / `pdf_apply_insert_text_box`, `pdf_preview_insert_object` / `pdf_apply_insert_object`
+  - Human-approval handoff queue: `pdf_handoff_propose`, `pdf_handoff_list`
 - **Security Controls:**
-  - Enforces `resolveEditCopyPdf`, `resolveAllowedPath` (including pinned image-asset SHA-256 digests), and `resolveNewEditCopyPdf` (never overwrites existing files or source).
-  - Refuses while desktop live binder endpoint is active (`assertNoActiveLiveEndpoint()`).
+  - Enforces `resolveApprovedReadFile` and `resolveApprovedOutputPath` (including pinned image-asset SHA-256 digests and live approved-root re-verification in both Node and Python).
+  - Refuses direct writes while the desktop live binder endpoint is active (`assertNoActiveLiveEndpoint()`).
   - Rejects stale revisions across processes using `sha256FileSync` + device/inode identity checks.
-  - Requires caller-asserted `userApproved: true` AND exact `approvalBinding = sha256(expectedSha256 + ":" + previewId + ":" + canonicalOpsDigest + ":" + canonicalOutputPath)` on every `apply` call (and preview returns `canonicalOutputPath` + `approvalBinding` context cleanly). Note: this cryptographically binds `apply` to one exact source SHA, preview, operation payload, and canonical destination; human confirmation is governed by the MCP host's tool-approval UX rather than an out-of-band server secret.
+  - Issues single-use server-held random `previewId` values (`mcpprev_<uuid>`, 15-min TTL) consumed before executing `apply`, requiring `userConfirmed: true`.
+  - Refuses direct MCP apply when `invalidatedLinkCount > 0` (`EVIDENCE_APPROVAL_REQUIRED`); those edits must be queued via `pdf_handoff_propose` and approved in the desktop app after reviewing the fresh preview.
   - Recursively strips all base64 preview images (`*PngDataUrl`, `dataUrl`, `data:image/*`) and internal tracebacks from MCP text responses.

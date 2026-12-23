@@ -398,6 +398,73 @@ pdf.save(sys.argv[1])`,
   assert.match(linkedErr, /EVIDENCE_APPROVAL_REQUIRED/)
   assert.equal(existsSync(linkedDeniedOut), false)
 
+  // EDR-12: Verify every object/textbox mutation kind over linked evidence reports impact & refuses direct MCP apply
+  const linkedObjPdf = path.join(root, 'linked-objects-binder.pdf')
+  const madeLinkedObj = spawnSync(
+    PY,
+    [
+      '-c',
+      `import sys, json, io, pikepdf
+from PIL import Image
+from workpaper_engine import session_store
+from workpaper_engine.native_editor.object_editor import insert_image_bytes, insert_vector_bytes
+from workpaper_engine.native_editor.textbox_editor import insert_text_box_bytes
+
+pdf = pikepdf.Pdf.new()
+pdf.add_blank_page(page_size=(612, 792))
+buf = io.BytesIO(); pdf.save(buf); base = buf.getvalue()
+
+img_buf = io.BytesIO(); Image.new('RGB', (40, 40), (30, 80, 150)).save(img_buf, 'PNG')
+b1, im_meta = insert_image_bytes(base, 0, img_buf.getvalue(), {'bbox': [80, 80, 160, 160]})
+b2, tb_meta = insert_text_box_bytes(b1, 0, {'text': 'Evidence TB', 'bbox': [80, 180, 220, 220], 'fontFamily': 'Liberation Sans', 'fontSizePt': 11}, refuse_overlap=False)
+b3, v_meta = insert_vector_bytes(b2, 0, {'shape': 'rectangle', 'bbox': [100, 100, 200, 200], 'fillRgb': [0.8, 0.2, 0.2]}, refuse_overlap=False)
+
+with pikepdf.open(io.BytesIO(b3)) as out_pdf:
+    session_store.embed_session(out_pdf, {
+        'formatVersion': 14,
+        'pages': [{'id': 'ev-obj-page', 'status': 'prepared'}],
+        'tapes': [{'id': 'ev-obj-tape', 'page': 'ev-obj-page', 'totalCents': 817500,
+                   'entries': [{'op': '+', 'amount': '8,175.00', 'cents': 817500,
+                                'source': {'page': 'ev-obj-page', 'text': '8,175.00', 'rect': [0.12, 0.10, 0.30, 0.26]}}]}],
+    })
+    out_pdf.save(sys.argv[1])
+print(json.dumps({'im': im_meta['objectId'], 'tb': tb_meta['objectId'], 'vec': v_meta['objectId']}))`,
+      linkedObjPdf
+    ],
+    { cwd: ENGINE, encoding: 'utf8' }
+  )
+  assert.equal(madeLinkedObj.status, 0, madeLinkedObj.stderr)
+  const linkedObjIds = JSON.parse(madeLinkedObj.stdout.trim())
+  const linkedObjInsp = await expectOk(client1, 'pdf_inspect_editable_content', { path: linkedObjPdf, pageNumber: 1 })
+  const edr12Cases = [
+    ['pdf_preview_insert_object', 'pdf_apply_insert_object', { kind: 'transform_image', objectId: linkedObjIds.im, patch: { bbox: [90, 90, 170, 170] }, refuseOverlap: false }],
+    ['pdf_preview_insert_object', 'pdf_apply_insert_object', { kind: 'delete_object', objectId: linkedObjIds.im }],
+    ['pdf_preview_insert_text_box', 'pdf_apply_insert_text_box', { kind: 'update_textbox', objectId: linkedObjIds.tb, patch: { bbox: [80, 400, 220, 440] }, refuseOverlap: false }],
+    ['pdf_preview_insert_text_box', 'pdf_apply_insert_text_box', { kind: 'delete_textbox', objectId: linkedObjIds.tb }],
+    ['pdf_preview_insert_object', 'pdf_apply_insert_object', { kind: 'align_objects', objectIds: [linkedObjIds.im, linkedObjIds.tb], alignment: 'right' }],
+    ['pdf_preview_insert_object', 'pdf_apply_insert_object', { kind: 'insert_vector', spec: { shape: 'rectangle', bbox: [95, 95, 165, 165], fillRgb: [0.1, 0.5, 0.2] }, refuseOverlap: false }],
+    ['pdf_preview_insert_object', 'pdf_apply_insert_object', { kind: 'reorder_object', objectId: linkedObjIds.vec, action: 'send_to_back' }]
+  ]
+  for (const [prevTool, applyTool, op] of edr12Cases) {
+    const pv = await expectOk(client1, prevTool, {
+      path: linkedObjPdf,
+      pageNumber: 1,
+      expectedSha256: linkedObjInsp.sha256,
+      operation: op
+    })
+    assert(pv.evidenceImpact.invalidatedLinkCount > 0, `EDR-12: ${op.kind} failed to flag overlapping evidence`)
+    assert.equal(pv.requiresDesktopApproval, true, `EDR-12: ${op.kind} must require desktop approval`)
+    const dOut = path.join(root, `edr12-denied-${op.kind}.pdf`)
+    const dErr = await expectDenied(
+      client1,
+      applyTool,
+      { previewId: pv.previewId, expectedSha256: linkedObjInsp.sha256, output: dOut, userConfirmed: true },
+      `EDR-12: direct MCP apply of ${op.kind} over evidence`
+    )
+    assert.match(dErr, /EVIDENCE_APPROVAL_REQUIRED/)
+    assert.equal(existsSync(dOut), false)
+  }
+
   // Agent-to-desktop handoff queue (client1 proposes -> client2 sees it -> output NOT written!)
   const handoffOut = path.join(root, 'handoff-out.pdf')
   const proposed = await expectOk(client1, 'pdf_handoff_propose', {

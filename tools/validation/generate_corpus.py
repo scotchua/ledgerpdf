@@ -1,7 +1,7 @@
 """Deterministic seeded corpus generator for LedgerPDF Native Editor Validation Lab (Phase 11).
 
-Generates synthetic PDFs ONLY (no client data, no network calls) outside the Git repository under
-/tmp/ledgerpdf-gemini-validation-artifacts/ using 4 independent PDF generators:
+Generates synthetic PDFs ONLY (no client data, no network calls) under
+`./.validation-artifacts/` (or `--out`) using 4 independent PDF generators:
   1. ReportLab
   2. pikepdf direct content streams
   3. pypdf + Pillow raster/hybrid builders
@@ -54,7 +54,7 @@ except Exception:
     HAVE_QUARTZ = False
 
 
-DEFAULT_ARTIFACTS_ROOT = Path("/tmp/ledgerpdf-gemini-validation-artifacts")
+DEFAULT_ARTIFACTS_ROOT = Path.cwd() / ".validation-artifacts"
 
 MAIN_COUNTS: dict[str, int] = {
     "native_text": 1000,

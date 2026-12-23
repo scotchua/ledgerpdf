@@ -86,7 +86,7 @@ def main() -> int:
     rss_raw = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     rss_mib = round(rss_raw / (1024.0 * 1024.0) if sys.platform == "darwin" else rss_raw / 1024.0, 2)
     results_summary = {"benchmarks": results, "maxRssMiB": rss_mib}
-    out_path = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("/tmp/ledgerpdf-gemini-native-editor-repairs-artifacts/results_v3/benchmarks_perf.json")
+    out_path = Path(sys.argv[1]) if len(sys.argv) > 1 else Path.cwd() / ".validation-artifacts" / "benchmarks_perf.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_out = out_path.with_suffix(".tmp")
     tmp_out.write_text(json.dumps(results_summary, indent=2), encoding="utf-8")

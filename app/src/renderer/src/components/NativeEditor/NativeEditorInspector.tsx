@@ -80,9 +80,12 @@ export function NativeEditorInspector(props: NativeEditorInspectorProps): React.
 
   const fonts: NativeEditorFontCapability[] = pageModel?.fontCapabilities ?? []
   const effectiveParagraphAlignment = paragraphAlignment ?? selectedParagraph?.alignment ?? 'left'
+  const selectedParagraphEditableText = selectedParagraph
+    ? (selectedParagraph.flowText ?? selectedParagraph.text.replace(/\n+/g, ' '))
+    : ''
   const hasParagraphChanges = Boolean(
     selectedParagraph &&
-      (paragraphDraft !== selectedParagraph.text || effectiveParagraphAlignment !== selectedParagraph.alignment)
+      (paragraphDraft !== selectedParagraphEditableText || effectiveParagraphAlignment !== selectedParagraph.alignment)
   )
 
   return (

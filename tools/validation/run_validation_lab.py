@@ -105,7 +105,7 @@ from workpaper_engine.native_editor.textbox_editor import (  # noqa: E402
 )
 
 
-DEFAULT_ARTIFACTS_ROOT = Path("/tmp/ledgerpdf-gemini-validation-artifacts")
+DEFAULT_ARTIFACTS_ROOT = Path.cwd() / ".validation-artifacts"
 
 STATUS_KEYS: tuple[str, ...] = (
     "edit_passed",

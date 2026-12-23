@@ -4,7 +4,7 @@
  */
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { spawnSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -284,6 +284,13 @@ pdf.save(${JSON.stringify(linkedPdf)})`
   assert.equal(hViews.length, 1)
   assert(hViews[0].approvalDigest, 'Expected approvalDigest on handoff view')
   assert.equal(hViews[0].invalidatedLinkCount, 1)
+  // EDR-13: handoff preview metadata + images
+  assert.equal(hViews[0].sourceName, 'linked.pdf')
+  assert.equal(hViews[0].sourcePath, linkedPdf)
+  assert.equal(hViews[0].outputName, 'handoff-approved.pdf')
+  assert.ok(Array.isArray(hViews[0].operationSummaries) && hViews[0].operationSummaries[0].includes('replace_paragraph'))
+  assert.ok(String(hViews[0].beforePngDataUrl || '').startsWith('data:image/png;base64,'))
+  assert.ok(String(hViews[0].afterPngDataUrl || '').startsWith('data:image/png;base64,'))
 
   const badDigest = await handlers.get('nativeEditor:handoffResolve')(
     event, 'nehoff_ipc_test1', 'approved', '', '0'.repeat(64), true
@@ -316,6 +323,47 @@ pdf.save(${JSON.stringify(linkedPdf)})`
   assert.equal(approvedRes.ok, true, approvedRes.error)
   assert.equal(approvedRes.output, handoffOut)
   assert((await readFile(handoffOut)).length > 0)
+
+  // EDR-13: interrupted handoff can be dismissed cleanly
+  const intItem = { ...handoffItem, id: 'nehoff_ipc_interrupted', status: 'interrupted', outputPath: path.join(root, 'never.pdf') }
+  await writeFile(handoffFile, JSON.stringify([intItem], null, 2), 'utf-8')
+  const dismissed = await handlers.get('nativeEditor:handoffResolve')(event, 'nehoff_ipc_interrupted', 'dismiss')
+  assert.equal(dismissed.ok, true, dismissed.error)
+  assert.equal(dismissed.item.status, 'dismissed')
+
+  // EDR-15: Engine itself refuses an output path swapped via symlink outside approved_output_roots
+  if (process.platform !== 'win32') {
+    const outsideDir = await realpath(await mkdtemp(path.join(tmpdir(), 'wpt-native-editor-outside-')))
+    try {
+      const symSub = path.join(root, 'sym-out')
+      await symlink(outsideDir, symSub)
+      const escapedOut = path.join(symSub, 'escaped.pdf')
+      const previewOnly = runPythonEngine({
+        cmd: 'native_edit_preview',
+        path: srcPdf,
+        expectedSha256: insp.sha256,
+        pageIndex: 0,
+        operations: [ops[0]]
+      })
+      assert.equal(previewOnly.ok, true, previewOnly.error)
+      const applyEsc = runPythonEngine({
+        cmd: 'native_edit_apply',
+        path: srcPdf,
+        expectedSha256: insp.sha256,
+        pageIndex: 0,
+        operations: [ops[0]],
+        previewId: previewOnly.result.previewId,
+        output: escapedOut,
+        approved_output_roots: [root],
+        actor: 'agent'
+      })
+      assert.equal(applyEsc.ok, false)
+      assert.match(String(applyEsc.error || ''), /PATH_OUTSIDE_ROOT/)
+      await assert.rejects(readFile(path.join(outsideDir, 'escaped.pdf')), { code: 'ENOENT' })
+    } finally {
+      await rm(outsideDir, { recursive: true, force: true })
+    }
+  }
 
   console.log('verify-native-editor-ipc: PASS')
 } finally {
