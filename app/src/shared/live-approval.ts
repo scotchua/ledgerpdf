@@ -137,18 +137,64 @@ const ITEM_WORDS: Partial<Record<keyof Session, string>> = {
   links: 'links', bookmarks: 'bookmarks', footingExceptions: 'footing exceptions', sources: 'source files',
   statuses: 'page statuses', titles: 'bookmark names', bookmarkPages: 'bookmark pages', legend: 'the legend'
 }
+/** Lists whose items carry an id. */
+const ID_LISTS = ['pages', 'sources', 'marks', 'tapes', 'shapes', 'links', 'bookmarks',
+  'footingExceptions', 'sectionSignoffs', 'statusDefs', 'journal']
+const isTable = (value: unknown): boolean => !!value && typeof value === 'object' && !Array.isArray(value)
+const listOf = (value: unknown, good: (item: Record<string, unknown>) => boolean): boolean =>
+  Array.isArray(value) && value.every((item) => isTable(item) && good(item as Record<string, unknown>))
+
+export const DAMAGED_CHANGE = 'The agent sent a damaged binder. It was refused.'
+
+/**
+ * Whether a binder holds something this file could not compare or describe. Such a change is
+ * refused whole: a warning about data nobody can read would not help the person decide.
+ */
+export function isDamagedBinder(value: unknown): boolean {
+  if (!isTable(value)) return true
+  const session = value as Record<string, unknown>
+  if (!Array.isArray(session.pages) || !Array.isArray(session.sources)) return true
+  for (const key of ID_LISTS) {
+    if (session[key] !== undefined && !listOf(session[key], (item) => typeof item.id === 'string')) return true
+  }
+  // Stamp designs go by their label.
+  if (session.graphicStamps !== undefined && !listOf(session.graphicStamps, (item) => typeof item.label === 'string')) return true
+  const pages = session.pages as Array<{ id: string; rotate?: unknown }>
+  if (new Set(pages.map((page) => page.id)).size !== pages.length) return true
+  if (pages.some((page) => page.rotate !== undefined && !Number.isFinite(page.rotate))) return true
+  for (const key of ['statuses', 'titles', 'bookmarkPages', 'legend']) {
+    if (session[key] !== undefined && !isTable(session[key])) return true
+  }
+  if (!Object.values(table(session.statuses)).every(isTable)) return true
+  if (!list<Record<string, unknown>>(session.tapes).every((tape) =>
+    listOf(tape.entries, (entry) => typeof entry.op === 'string' && Number.isFinite(entry.value)))) return true
+  return !list<Record<string, unknown>>(session.footingExceptions).every((item) =>
+    listOf(item.followUps, () => true) &&
+    (item.proposals === undefined || listOf(item.proposals, () => true)) &&
+    (item.disposition === undefined || isTable(item.disposition)) &&
+    (item.removedPage === undefined || isTable(item.removedPage)))
+}
+
+/** The app's own page actions, so the effects of a turn or a deletion can be told from other changes. */
+export interface PageActions {
+  rotatePages: (session: Session, ids: string[], degrees: number) => Session
+  deletePages: (session: Session, ids: string[]) => Session
+}
+
 const byAgent = (item: unknown): boolean => (item as { by?: unknown } | null)?.by === 'agent'
 const NOT_AGENT = ' (not labelled as agent work)'
 const NOW_AGENT = ' (now labelled as agent work)'
 const NO_LONGER_AGENT = ' (no longer labelled as agent work)'
 
 /**
- * `turnPages` is session.ts's rotatePages. It is handed in because the agent server loads this file
- * too, and importing session.ts from here changes that server's load order and stops it starting.
+ * `actions` come from session.ts. They are handed in because the agent server loads this file too,
+ * and importing session.ts from here changes that server's load order and stops it starting.
  */
-export function describeLiveChange(
-  before: Session, after: Session, turnPages: (session: Session, ids: string[], degrees: number) => Session
-): LiveChangeDescription {
+export function describeLiveChange(before: Session, after: Session, actions: PageActions): LiveChangeDescription {
+  if (isDamagedBinder(after)) throw new Error(DAMAGED_CHANGE)
+  if (isDamagedBinder(before)) {
+    throw new Error('The open binder holds damaged data, so this change could not be checked. It was not applied.')
+  }
   // Kept apart by subject, so a long list of one kind can never push another off the card.
   const groups: Array<{ name: string; warnings: string[]; lines: string[] }> = []
   let lines: string[] = []
@@ -221,7 +267,14 @@ export function describeLiveChange(
   // Turning a page carries its marks along. That is the turn itself, not a change to each mark,
   // so items are compared with where the turn alone would have put them.
   let start = before
-  for (const [degrees, pages] of turns) start = turnPages(start, pages.map((page) => page.id), degrees)
+  for (const [degrees, pages] of turns) start = actions.rotatePages(start, pages.map((page) => page.id), degrees)
+  // Deleting a page likewise leaves its number and label on its exceptions, which stay in the binder.
+  if (removed.length && before.footingExceptions) {
+    const { footingExceptions } = actions.deletePages(before, removed.map((page) => page.id))
+    const kept = list(footingExceptions).filter((item, i) => !sameValue(item, before.footingExceptions![i])).length
+    if (kept) lines.push(`Keep ${plural(kept, 'footing exception record')} from the deleted page${removed.length === 1 ? '' : 's'}`)
+    start = { ...start, footingExceptions }
+  }
 
   /**
    * The one rule for agent labels: anything new or changed that does not clearly say it is agent
@@ -313,10 +366,8 @@ export function describeLiveChange(
    */
   const exceptionParts = (prior: { id: string } | undefined, item: { id: string }): { settled: boolean; text: string } => {
     const split = (record: unknown): { own: Record<string, unknown>; added: unknown[][]; closing: unknown } => {
-      const { followUps, proposals, disposition, removedPage, ...own } = table(record)
-      // Deleting the page marks its records as detached. That is the deletion, not a change of its own.
-      const detached = oldNumber.has(own.page as string) && !newNumber.has(own.page as string)
-      return { own: detached ? own : { ...own, removedPage }, added: [list(followUps), list(proposals)], closing: disposition }
+      const { followUps, proposals, disposition, ...own } = table(record)
+      return { own, added: [list(followUps), list(proposals)], closing: disposition }
     }
     const isAgent = (part: unknown): boolean => table(part).actor === 'agent'
     const old = split(prior)

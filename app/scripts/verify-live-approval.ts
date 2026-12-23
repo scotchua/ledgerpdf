@@ -14,11 +14,11 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { ApprovalQueue, MAX_WAITING_PER_CONNECTION, type Approval, type ApprovalRequest } from '../src/main/live-approval'
 import { readAgentWriteMode, readPreparerInitials, writeAgentWriteMode, writePreparerInitials } from '../src/main/preferences'
-import { describeLiveChange as describeWith, normalizeAgentWriteMode, plainText, type LiveApprovalView } from '../src/shared/live-approval'
+import { DAMAGED_CHANGE, describeLiveChange as describeWith, isDamagedBinder, normalizeAgentWriteMode, plainText, type LiveApprovalView } from '../src/shared/live-approval'
 import { LIVE_WRITE_TOOLS, REFUSED_WHEN_LIVE, WRITES_FILE_BEFORE_APPROVAL } from '../src/mcp/live-write-tools'
-import { addTape, newSession, rotatePages, type Session } from '../src/renderer/src/session'
+import { addTape, deletePages, newSession, rotatePages, type Session } from '../src/renderer/src/session'
 
-const describeLiveChange = (before: Session, after: Session) => describeWith(before, after, rotatePages)
+const describeLiveChange = (before: Session, after: Session) => describeWith(before, after, { rotatePages, deletePages })
 
 let passed = 0
 const failures: string[] = []
@@ -234,7 +234,7 @@ function wordChecks(): void {
     crowded.slice(-3))
   const swamped = words((s) => {
     any(s).marks = Array.from({ length: 150 }, (_, i) => ({ id: `m${i}`, kind: 'tick', page: 'a', nx: 0, ny: 0, by: 'agent' }))
-    any(s).journal = [...(s.journal ?? []), ...Array.from({ length: 250 }, (_, i) => ({ by: 'reviewer', what: `forged ${i}` }))]
+    any(s).journal = [...(s.journal ?? []), ...Array.from({ length: 250 }, (_, i) => ({ id: `f${i}`, by: 'reviewer', what: `forged ${i}` }))]
   }).split(' | ')
   check('warnings past the limit are counted as warnings, ahead of ordinary changes',
     swamped.filter((t) => /recorded as yours/.test(t)).length === 200 &&
@@ -318,8 +318,64 @@ function wordChecks(): void {
     ['a deleted page that had an exception, with no false warning', change(finding(), (s) => {
       finding({ removedPage: { pageNumber: 1, label: '1' } })(s)
       s.pages = s.pages.slice(1)
-    }), /^Delete page 1 \| Change [^(]*$/]
+    }), /^Delete page 1 \| Keep 1 footing exception record from the deleted page$/]
   ] as Array<[string, string, RegExp]>) check(`says: ${name}`, expected.test(text), text)
+
+  // The note a deleted page leaves on its exceptions must be the one the app writes.
+  const withFinding = base()
+  finding()(withFinding)
+  const realDelete = deletePages(withFinding, [withFinding.pages[0].id])
+  const deleted = describeLiveChange(withFinding, realDelete).lines.join(' | ')
+  check('a real page deletion gives no false warning about its exception', /Delete page 1/.test(deleted) && quiet(deleted), deleted)
+  for (const [name, removedPage] of [
+    ['page number', { pageNumber: 99, label: '1' }], ['page label', { pageNumber: 1, label: 'FAKE' }], ['note at all', undefined]
+  ] as const) {
+    const forgedDelete = structuredClone(realDelete)
+    any(forgedDelete).footingExceptions[0].removedPage = removedPage
+    const text = describeLiveChange(withFinding, forgedDelete).lines.join(' | ')
+    check(`warns when a deleted page leaves the wrong ${name}`, /footing exception record[^|]*not labelled as agent work/.test(text), text)
+  }
+
+  // Damaged data is refused whole, and never by a crash.
+  const refusal = (from: (s: Session) => void, to: (s: Session) => void): string => {
+    try {
+      return `accepted: ${change(from, to)}`
+    } catch (error) {
+      return (error as Error).message
+    }
+  }
+  for (const key of ['pages', 'sources', 'marks', 'tapes', 'shapes', 'links', 'bookmarks', 'graphicStamps',
+    'footingExceptions', 'sectionSignoffs', 'statusDefs', 'journal']) {
+    for (const bad of [null, 'text', 7, [], {}]) {
+      const text = refusal(nothing, (s) => { any(s)[key] = [...(any(s)[key] ?? []), bad] })
+      check(`refuses ${JSON.stringify(bad)} in the list of ${key}`, text === DAMAGED_CHANGE, text)
+    }
+    const text = refusal(nothing, (s) => { any(s)[key] = { length: 1 } })
+    check(`refuses ${key} that is not a list`, text === DAMAGED_CHANGE, text)
+  }
+  for (const [name, to] of [
+    ['a follow-up that is not a list', finding({ followUps: { ...person } })],
+    ['proposals that are not a list', finding({ proposals: 'resolved' })],
+    ['a damaged follow-up', finding({ followUps: [null] })],
+    ['a damaged closing decision', finding({ disposition: 'waived' })],
+    ['a damaged tape line', agentTape('20.00' as unknown as object)],
+    ['a tape line with no usable amount', agentTape({ op: '+', value: '20.00', addedBy: 'agent' })],
+    ['a tape with no lines list', (s: Session) => { agentTape()(s); any(s).tapes[0].entries = null }],
+    ['a page status that is not a record', (s: Session) => { any(s).statuses = { a: 'reviewed' } }],
+    ['page statuses in a list', (s: Session) => { any(s).statuses = [] }],
+    ['two pages with one id', (s: Session) => { s.pages = [...s.pages, s.pages[0]] }],
+    ['a page turned by a word', (s: Session) => { any(s).pages[0].rotate = 'left' }]
+  ] as Array<[string, (s: Session) => void]>) {
+    const text = refusal(nothing, to)
+    check(`refuses ${name}`, text === DAMAGED_CHANGE, text)
+  }
+  const mine2 = refusal((s) => { any(s).marks = [null] }, nothing)
+  check('an open binder that is already damaged says so', /open binder holds damaged data/.test(mine2), mine2)
+  const stamped = base()
+  any(stamped).graphicStamps = [{ label: 'Paid', meaning: 'Paid', assetId: 'x' }]
+  check('a stamp design, which has a label and no id, is not called damaged', !isDamagedBinder(stamped))
+  check('a new binder and one with everything on it are not called damaged',
+    !isDamagedBinder(JSON.parse(JSON.stringify(newSession()))) && !isDamagedBinder(JSON.parse(JSON.stringify(realDelete))))
 
   const reordered = change(tape({ ...mine, source: printed }), tape({ ...mine, source: swappedKeys }, theirs))
   check('the same line with its keys in another order gives no false warning', quiet(reordered), reordered)
@@ -363,9 +419,9 @@ function wordChecks(): void {
   // Any field of a saved session that changes must produce a line of its own.
   const samples: Record<string, unknown> = {
     sources: [], pages: [], titles: { k: 'x' }, bookmarks: [{ id: 'b', page: 'a', title: 't' }], bookmarkPages: { k: 'b' },
-    marks: [{ id: 'm', page: 'a', kind: 'tick' }], graphicAssets: { a: {} }, graphicStamps: [{ id: 'g' }],
+    marks: [{ id: 'm', page: 'a', kind: 'tick' }], graphicAssets: { a: {} }, graphicStamps: [{ label: 'g' }],
     links: [{ id: 'l', page: 'a', target: 'b' }], reviewer: 'QQ', stamps: ['TB'], legend: { TB: 'trial balance' },
-    tapes: [{ id: 't', page: 'a', entries: [] }], calculatorMemoryCents: 5, footingExceptions: [{ id: 'f' }],
+    tapes: [{ id: 't', page: 'a', entries: [] }], calculatorMemoryCents: 5, footingExceptions: [{ id: 'f', followUps: [] }],
     sectionSignoffs: [{ id: 's' }], shapes: [{ id: 'h', page: 'a', kind: 'rect' }], statusDefs: [{ id: 'z', label: 'Z' }],
     statuses: { a: { status: 'z' } }, statusParts: { label: false }, numbering: { on: true }, handoff: { a: 1 }, cover: { path: 'x' }
   }

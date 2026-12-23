@@ -36,7 +36,7 @@ import {
   writePreparerInitials
 } from './preferences'
 import { APPROVAL_TIMEOUT_MS, ApprovalQueue, CHANGED, type Approval } from './live-approval'
-import { describeLiveChange, LIVE_PUSH_UNCONFIRMED, type AgentWriteMode } from '../shared/live-approval'
+import { DAMAGED_CHANGE, describeLiveChange, isDamagedBinder, LIVE_PUSH_UNCONFIRMED, type AgentWriteMode } from '../shared/live-approval'
 import type { LivePushContext } from './live-host'
 import { liveSignoffChange } from '../renderer/src/section-signoff'
 import {
@@ -45,7 +45,7 @@ import {
   readAgentRootsSync,
   writeAgentRoots
 } from '../shared/agent-roots'
-import { rotatePages, toSaved, type Session } from '../renderer/src/session'
+import { deletePages, rotatePages, toSaved, type Session } from '../renderer/src/session'
 import { agentConnectCommand, unstableInstallReason } from '../shared/agent-connect'
 import { readStampLibraryFile, writeStampLibraryFileExclusive } from '../shared/stamp-library-file'
 import type { StampLibrary } from '../shared/stamp-library'
@@ -718,7 +718,6 @@ async function askPerson(
   if (!from.canWait || expectedRevision === undefined) {
     throw new Error('This agent connection is outdated. Restart the agent, then retry.')
   }
-  if (typeof session !== 'object' || session === null) throw new Error('The agent sent a damaged binder. It was refused.')
   const now = (await askRenderer('pull')) as PulledBinder
   // Refuse now what could not apply anyway, instead of asking a person about it.
   if (now.revision !== expectedRevision || !now.documentId) throw new Error(CHANGED)
@@ -728,7 +727,7 @@ async function askPerson(
   if (!from.connected()) throw new Error('Live access to this binder ended. The change was not applied.')
   const timeoutMs = approvalTimeoutMs()
   const decision = liveApprovals.request({
-    ...describeLiveChange(now.session as Session, session as Session, rotatePages),
+    ...describeLiveChange(now.session as Session, session as Session, { rotatePages, deletePages }),
     connection: from.connection,
     agent: `${from.agent || 'An agent that gave no name'} (connection ${from.connection})`,
     revision: expectedRevision,
@@ -751,6 +750,7 @@ async function applyLivePush(
   from: LivePushContext
 ): Promise<void> {
   // Before a person is asked about it, and before the renderer is asked to draw it.
+  if (isDamagedBinder(session)) throw new Error(DAMAGED_CHANGE)
   let admitted = authorizeSessionSources(session)
   let approval: Approval | undefined
   let documentId: string | undefined
