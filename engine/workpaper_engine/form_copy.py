@@ -56,6 +56,7 @@ from .pdf_snapshot import read_pdf_snapshot
 
 MAX_PAGES = 500
 MAX_FIELDS = 500
+MAX_STRUCTURE_NODES = 200_000
 MAX_FIELD_DEPTH = 32
 MAX_WIDGETS_PER_FIELD = 20
 MAX_AP_BYTES = 65536
@@ -1450,13 +1451,104 @@ def _png(image, rect: list[float] | None = None) -> str:
     return base64.b64encode(output.getvalue()).decode("ascii")
 
 
+def _visual_order(entries: list[tuple], axis: str, right_to_left: bool) -> list:
+    """Row or column order of (key, [left, top, width, height]) on the displayed page.
+
+    PDF 32000 12.5 defines both orders on the page as viewed, after /Rotate. A widget
+    joins the current row (column) when its centre lies within the first member's
+    height (width).
+    """
+    major = 1 if axis == "row" else 0
+    minor = 1 - major
+
+    def start(entry, side: int) -> float:
+        rect = entry[1]
+        return -(rect[0] + rect[2]) if right_to_left and side == 0 else rect[side]
+
+    def centre(entry) -> float:
+        return start(entry, major) + entry[1][major + 2] / 2
+
+    remaining = sorted(entries, key=lambda entry: (centre(entry), start(entry, minor)))
+    ordered = []
+    while remaining:
+        limit = start(remaining[0], major) + remaining[0][1][major + 2]
+        line = [entry for entry in remaining if centre(entry) <= limit]
+        remaining = [entry for entry in remaining if centre(entry) > limit]
+        ordered.extend(sorted(line, key=lambda entry: start(entry, minor)))
+    return [key for key, _ in ordered]
+
+
+def _structure_positions(pdf) -> dict[tuple[int, int], int]:
+    """Position of each annotation referenced (by /OBJR) in the structure tree."""
+    tree = pdf.Root.get(Name("/StructTreeRoot"))
+    positions: dict[tuple[int, int], int] = {}
+    stack = [tree] if isinstance(tree, Dictionary) else []
+    seen: set[tuple[int, int]] = set()
+    visited = 0
+    while stack and visited < MAX_STRUCTURE_NODES:
+        node = stack.pop()
+        visited += 1
+        if isinstance(node, Array):
+            stack.extend(reversed(list(node)))
+            continue
+        if not isinstance(node, Dictionary):
+            continue
+        key = tuple(node.objgen)
+        if key[0] > 0:
+            if key in seen:
+                continue
+            seen.add(key)
+        if node.get(Name("/Type")) == Name("/OBJR"):
+            target = node.get(Name("/Obj"))
+            if isinstance(target, Dictionary):
+                positions.setdefault(tuple(target.objgen), len(positions))
+            continue
+        kids = node.get(Name("/K"))
+        if kids is not None:
+            stack.append(kids)
+    return positions
+
+
+def _tab_ranks(pdf, page_index: int) -> dict[tuple[int, int], int]:
+    """Rank of each widget on a page in the order a reader's Tab key visits it.
+
+    /Tabs /R and /C are geometric, /S follows the structure tree (untagged widgets
+    keep annotation order, after the tagged ones). Anything else, including no
+    /Tabs and the PDF 2.0 values /A and /W, is annotation array order.
+    """
+    page = pdf.pages[page_index]
+    widgets = [annot for annot in page.obj.get(Name("/Annots"), Array())
+               if annot.get(Name("/Subtype")) == Name("/Widget")]
+    keys = [_key(annot) for annot in widgets]
+    tabs = page.obj.get(Name("/Tabs"))
+    if tabs in (Name("/R"), Name("/C")):
+        preferences = pdf.Root.get(Name("/ViewerPreferences"))
+        right_to_left = isinstance(preferences, Dictionary) and \
+            preferences.get(Name("/Direction")) == Name("/R2L")
+        keys = _visual_order([(key, _rect(annot, page)[0]) for key, annot in zip(keys, widgets)],
+                             "row" if tabs == Name("/R") else "column", right_to_left)
+    elif tabs == Name("/S"):
+        positions = _structure_positions(pdf)
+        keys = sorted(keys, key=lambda key: positions.get(key, len(positions)))
+    return {key: rank for rank, key in enumerate(keys)}
+
+
+def _tab_rank(item: dict, page_index: int, ranks: dict[tuple[int, int], int]) -> int:
+    """A field's place on one page: its first widget there in tab order."""
+    holders = item.get("radio_options") or item["widgets"]
+    return min(ranks[_key(holder["widget"])] for holder in holders if holder["page_index"] == page_index)
+
+
 def form_fields(command: dict) -> dict:
     data, digest = _snapshot(command.get("path"))
     with _open(data) as pdf:
         fields = _fields(pdf, digest)
         _values(fields)
         index = _page(command, len(pdf.pages))
-        visible = [_public(item, index) for item in fields if index in item.get("page_indices", [item["page_index"]])]
+        ranks = {index: _tab_ranks(pdf, index)}
+        on_page = sorted((item for item in fields if index in item.get("page_indices", [item["page_index"]])),
+                         key=lambda item: _tab_rank(item, index, ranks[index]))
+        visible = [_public(item, index) for item in on_page]
         result = {"source_sha256": digest, "page_count": len(pdf.pages), "page_index": index,
                   "fields": visible, "field_count": len(visible)}
         if command.get("include_calculated_manifest") is True:
@@ -1464,9 +1556,15 @@ def form_fields(command: dict) -> dict:
             # the same full field list in one pass so a caller can verify an exact calculated-row
             # set without listing every page. Each entry is bound to its primary physical page,
             # which is the page_index the fill and calculation replies report for that field.
+            calculated = [item for item in fields if (item.get("meta") or {}).get("calculation") is not None]
+            for item in calculated:
+                if item["page_index"] not in ranks:
+                    ranks[item["page_index"]] = _tab_ranks(pdf, item["page_index"])
+            calculated.sort(key=lambda item: (item["page_index"],
+                                              _tab_rank(item, item["page_index"], ranks[item["page_index"]])))
             result["calculated_fields"] = [
                 {"page_index": item["page_index"], "field": _public(item, item["page_index"])}
-                for item in fields if (item.get("meta") or {}).get("calculation") is not None
+                for item in calculated
             ]
     if command.get("include_page_image") is True:
         result["page_png"] = _png(_render(data, index))

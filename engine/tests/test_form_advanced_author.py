@@ -160,8 +160,8 @@ def test_author_all_six_kinds_metadata_tab_order_and_preservation(tmp_path):
         assert Name("/StructTreeRoot") in pdf.Root
         assert Name("/Outlines") in pdf.Root
         assert Name("/SigFlags") not in pdf.Root.AcroForm
-        # Explicit tab ordering preserves /Annots array order natively in PDF 1.4 without PDF 2.0 /Tabs /A.
-        assert Name("/Tabs") not in pdf.pages[0].obj
+        # PDF 2.0 /W tells readers to follow the widgets' /Annots order.
+        assert pdf.pages[0].obj.Tabs == Name("/W")
         assert Name("/OpenAction") not in pdf.Root
         names_dict = pdf.Root.get(Name("/Names"))
         assert not (isinstance(names_dict, Dictionary) and Name("/JavaScript") in names_dict)
