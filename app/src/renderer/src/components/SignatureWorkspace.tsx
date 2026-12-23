@@ -21,11 +21,15 @@ export function SignatureWorkspace({
   const [busy, setBusy] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [result, setResult] = useState<SignatureValidationResult | null>(null)
-  const [signerName, setSignerName] = useState('LedgerPDF Synthetic Reviewer')
-  const [reason, setReason] = useState('Approved synthetic delivery copy')
+  const [signingMode, setSigningMode] = useState<'certificate' | 'ephemeral'>('certificate')
+  const [certId, setCertId] = useState<string | null>(null)
+  const [certName, setCertName] = useState<string | null>(null)
+  const [certPassword, setCertPassword] = useState('')
+  const [signerName, setSignerName] = useState('')
+  const [reason, setReason] = useState('Approved delivery copy')
+  const [fieldName, setFieldName] = useState('')
   const [docMdpP, setDocMdpP] = useState<'' | '1' | '2' | '3'>('')
   const [savedPath, setSavedPath] = useState<string | null>(null)
-  const [savedAnchor, setSavedAnchor] = useState<string | null>(null)
 
   useEffect(() => {
     const root = dialogRef.current
@@ -43,6 +47,8 @@ export function SignatureWorkspace({
     document.addEventListener('keydown', onKey, true)
     return () => {
       document.removeEventListener('keydown', onKey, true)
+      setCertPassword('')
+      void window.wpt.sigClearCertificates().catch(() => {})
       if (opener?.isConnected) opener.focus()
     }
   }, [])
@@ -66,16 +72,38 @@ export function SignatureWorkspace({
     return () => { active = false }
   }, [sourcePath])
 
+  const handleChooseCertificate = useCallback(async () => {
+    setError(null)
+    try {
+      const picked = await window.wpt.sigChooseCertificate()
+      if (!picked) return
+      setCertId(picked.certificateId)
+      setCertName(picked.name)
+      setCertPassword('')
+    } catch (err) {
+      setError((err as Error).message)
+    }
+  }, [])
+
   const handleSign = useCallback(async () => {
     if (!result?.source_sha256) return
+    if (signingMode === 'certificate' && !certId) {
+      setError('Choose a .p12 or .pfx signing certificate file first.')
+      return
+    }
     setBusy(true)
     setError(null)
+    const submittedPassword = signingMode === 'certificate' ? certPassword : undefined
     try {
       const saved = await window.wpt.sigSignCopySave({
         path: sourcePath,
         expected_sha256: result.source_sha256,
-        signer_name: signerName.trim() || 'LedgerPDF Synthetic Reviewer',
-        reason: reason.trim() || 'Approved synthetic delivery copy',
+        ...(signingMode === 'certificate' && certId
+          ? { certificate_id: certId, certificate_password: submittedPassword ?? '' }
+          : { signer_name: signerName.trim() || 'LedgerPDF Synthetic Reviewer' }),
+        ...(signingMode === 'certificate' && signerName.trim() ? { signer_name: signerName.trim() } : {}),
+        reason: reason.trim() || 'Approved delivery copy',
+        ...(fieldName.trim() ? { field_name: fieldName.trim() } : {}),
         ...(docMdpP ? { docmdp_p: Number(docMdpP) as 1 | 2 | 3 } : {})
       })
       if (saved.cancelled) {
@@ -83,34 +111,31 @@ export function SignatureWorkspace({
         return
       }
       setSavedPath(saved.result.output_path)
-      setSavedAnchor(saved.result.ephemeralCertPem)
       setResult(saved.result.validation)
       onStatus?.(
-        `Saved signed copy (${saved.result.fieldName}) using ephemeral synthetic identity; integrity and trust are reported separately.`
+        `Saved signed copy (${saved.result.fieldName}). Integrity verified; certificate trust depends on the recipient reader's trust list.`
       )
     } catch (err) {
       setError((err as Error).message)
     } finally {
+      setCertPassword('')
       setBusy(false)
     }
-  }, [sourcePath, result, signerName, reason, docMdpP, onStatus])
+  }, [sourcePath, result, signingMode, certId, certPassword, signerName, reason, fieldName, docMdpP, onStatus])
 
   const handleRevalidate = useCallback(async () => {
     if (!savedPath) return
     setBusy(true)
     setError(null)
     try {
-      const res = await window.wpt.sigValidate({
-        path: savedPath,
-        ...(savedAnchor ? { trust_anchor_pem: savedAnchor } : {})
-      })
+      const res = await window.wpt.sigValidate({ path: savedPath })
       setResult(res)
     } catch (err) {
       setError((err as Error).message)
     } finally {
       setBusy(false)
     }
-  }, [savedPath, savedAnchor])
+  }, [savedPath])
 
   return (
     <div className="preflight-backdrop" onMouseDown={onClose}>
@@ -141,8 +166,9 @@ export function SignatureWorkspace({
         <div className="preflight-body">
           <div className="preflight-fact">
             Cryptographic <strong>integrity</strong> and certificate <strong>trust</strong> are reported separately.
-            Signing uses an ephemeral synthetic X.509 identity (never personal keys or trust-store roots) and
-            writes to a separate copy.
+            Certificate trust depends on the recipient reader&apos;s own trust list — LedgerPDF never claims a certificate
+            is trusted when only integrity was checked. Passwords and private keys are never saved or logged.
+            Signing always writes to a separate copy.
           </div>
 
           {busy && <p role="status">Working…</p>}
@@ -166,7 +192,9 @@ export function SignatureWorkspace({
                       <strong>{s.fieldName}</strong> — Integrity: <strong>{s.integrityValid ? 'VALID' : 'INVALID'}</strong> ·{' '}
                       Trust: <strong>{s.trustStatus}</strong> · Changes: <code>{s.changeStatus}</code> ·{' '}
                       Time: {s.cmsSigningTime || s.pdfSigningTime || 'unspecified'} ·{' '}
-                      Signer: {s.certificate?.subject || 'unknown'}
+                      Signer: {s.signerName || s.certificate?.subject || 'unknown'} ·{' '}
+                      Issuer: {s.certificate?.issuer || 'unknown'}
+                      {s.reason ? ` · Reason: ${s.reason}` : ''}
                     </li>
                   ))}
                 </ul>
@@ -176,13 +204,52 @@ export function SignatureWorkspace({
 
           {!savedPath && (
             <section aria-label="Sign separate copy">
-              <h3>Sign Separate Copy (Ephemeral Synthetic Identity)</h3>
+              <h3>Sign Separate Copy</h3>
+              <div style={{ display: 'flex', gap: '12px', marginBottom: '8px', flexWrap: 'wrap' }}>
+                <label>
+                  <input
+                    type="radio"
+                    name="sig-mode"
+                    checked={signingMode === 'certificate'}
+                    onChange={() => setSigningMode('certificate')}
+                  />{' '}
+                  Certificate file (.p12 / .pfx)
+                </label>
+                <label>
+                  <input
+                    type="radio"
+                    name="sig-mode"
+                    checked={signingMode === 'ephemeral'}
+                    onChange={() => setSigningMode('ephemeral')}
+                  />{' '}
+                  Synthetic test identity
+                </label>
+              </div>
+              {signingMode === 'certificate' && (
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center', marginBottom: '8px' }}>
+                  <button type="button" onClick={() => void handleChooseCertificate()} disabled={busy}>
+                    Choose .p12 / .pfx certificate…
+                  </button>
+                  <span>{certName ? `Selected: ${certName}` : 'No certificate selected'}</span>
+                  <label>
+                    Certificate password{' '}
+                    <input
+                      type="password"
+                      aria-label="Certificate password"
+                      autoComplete="off"
+                      value={certPassword}
+                      onChange={(e) => setCertPassword(e.target.value)}
+                    />
+                  </label>
+                </div>
+              )}
               <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
                 <label>
                   Signer name{' '}
                   <input
                     type="text"
                     aria-label="Signer name"
+                    placeholder={signingMode === 'certificate' ? 'Defaults to certificate CN' : 'LedgerPDF Synthetic Reviewer'}
                     value={signerName}
                     onChange={(e) => setSignerName(e.target.value)}
                   />
@@ -194,6 +261,16 @@ export function SignatureWorkspace({
                     aria-label="Signing reason"
                     value={reason}
                     onChange={(e) => setReason(e.target.value)}
+                  />
+                </label>
+                <label>
+                  Field name{' '}
+                  <input
+                    type="text"
+                    aria-label="Signature field name"
+                    placeholder="Auto-generated if blank"
+                    value={fieldName}
+                    onChange={(e) => setFieldName(e.target.value)}
                   />
                 </label>
                 <label>
@@ -225,7 +302,7 @@ export function SignatureWorkspace({
               type="button"
               className="primary"
               onClick={() => void handleSign()}
-              disabled={busy || !result}
+              disabled={busy || !result || (signingMode === 'certificate' && !certId)}
             >
               Sign separate copy…
             </button>

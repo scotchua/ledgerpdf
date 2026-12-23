@@ -1,5 +1,12 @@
+export interface CertificatePickResult {
+  certificateId: string
+  name: string
+}
+
 export interface SignatureEntry {
   fieldName: string
+  signerName?: string | null
+  reason?: string | null
   subFilter: string
   pdfSigningTime?: string
   cmsSigningTime?: string | null
@@ -14,6 +21,7 @@ export interface SignatureEntry {
   digestMatches?: boolean
   signatureMatches?: boolean
   trustStatus: string
+  trustDisclosure?: string
   changeStatus: string
   certificate?: {
     subject: string
