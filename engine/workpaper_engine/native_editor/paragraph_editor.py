@@ -82,6 +82,20 @@ def _ensure_own_resources(page_obj: Dictionary) -> Dictionary:
     return res
 
 
+def _is_contents_array_shared(pdf: pikepdf.Pdf, page_obj: Dictionary, contents_obj: Any) -> bool:
+    if not isinstance(contents_obj, Array) or contents_obj.objgen == (0, 0):
+        return False
+    target_og = contents_obj.objgen
+    page_og = page_obj.objgen
+    for pg in pdf.pages:
+        if pg.obj.objgen == page_og:
+            continue
+        c = pg.obj.get(Name("/Contents"))
+        if isinstance(c, Array) and c.objgen == target_og:
+            return True
+    return False
+
+
 def _is_stream_shared_across_pages(pdf: pikepdf.Pdf, page_obj: Dictionary, stream: Stream) -> bool:
     """Return True if another page references the same indirect /Contents stream objgen."""
     if stream.objgen == (0, 0):
@@ -157,6 +171,7 @@ class _StyledSegment:
     font_size_pt: float
     color_rgb: tuple[float, float, float]
     alpha: float
+    color_ops: tuple[tuple[str, tuple[Any, ...]], ...] = ()
 
 
 @dataclass
@@ -378,7 +393,7 @@ def _emit_paragraph_operators(
 
     last_font: str | None = None
     last_fs: float | None = None
-    last_rgb: tuple[float, float, float] | None = None
+    last_color_key: Any = None
     last_gs: str | None = None
 
     for wline in lines:
@@ -391,12 +406,18 @@ def _emit_paragraph_operators(
             if not seg.text:
                 continue
             if seg.plan.font_resource != last_font or abs(seg.font_size_pt - (last_fs or 0.0)) > 0.005:
-                ops.append(([Name("/" + seg.plan.font_resource), round(seg.font_size_pt, 3)], Operator("Tf")))
+                ops.append(([Name("/" + seg.plan.font_resource), round(seg.font_size_pt / user_unit, 3)], Operator("Tf")))
                 last_font = seg.plan.font_resource
                 last_fs = seg.font_size_pt
-            if seg.color_rgb != last_rgb:
-                ops.append(([round(seg.color_rgb[0], 4), round(seg.color_rgb[1], 4), round(seg.color_rgb[2], 4)], Operator("rg")))
-                last_rgb = seg.color_rgb
+            color_key = seg.color_ops if seg.color_ops else ("rg", seg.color_rgb)
+            if color_key != last_color_key:
+                if seg.color_ops:
+                    for c_op, c_args in seg.color_ops:
+                        pdf_args = [Name(a) if isinstance(a, str) and a.startswith("/") else round(float(a), 5) for a in c_args]
+                        ops.append((pdf_args, Operator(c_op)))
+                else:
+                    ops.append(([round(seg.color_rgb[0], 4), round(seg.color_rgb[1], 4), round(seg.color_rgb[2], 4)], Operator("rg")))
+                last_color_key = color_key
             gs_name = _ensure_alpha_extgstate(page_obj, seg.alpha)
             if gs_name != last_gs:
                 ops.append(([Name("/" + gs_name)], Operator("gs")))
@@ -887,6 +908,9 @@ def neutralize_runs_in_page_streams(
     if contents_obj is None:
         streams: list[Stream] = []
     elif isinstance(contents_obj, Array):
+        if _is_contents_array_shared(pdf, page_obj, contents_obj):
+            contents_obj = Array(list(contents_obj))
+            page_obj[Name("/Contents")] = contents_obj
         streams = [s for s in contents_obj if isinstance(s, Stream)]
     elif isinstance(contents_obj, Stream):
         streams = [contents_obj]
@@ -1007,12 +1031,29 @@ def neutralize_runs_in_page_streams(
                         suppress_mc_ranges.append((enclosing_mc[0], enclosing_mc[1]))
                     in_place_planned = True
                 else:
-                    q_idx = _find_deferred_safe_q(ops, snaps_after, b_end + 1, target_op_indices, target_urect)
-                    if q_idx is not None:
-                        insert_after_idx = q_idx
+                    # EDR-18: If inside an invertible scaled q <cm> block with no clip/unsafe gs,
+                    # splice in-place using q <inv_ctm> cm ... Q so reading order is preserved!
+                    st_b = snaps_before[b_start]
+                    a, b_, c, d, e, f = st_b.ctm
+                    det = a * d - b_ * c
+                    clip_ok = (not st_b.nonrect_clip) and (not st_b.pending_clip) and (
+                        target_urect is None or all(_clip_contains_box(cr, target_urect) for cr in st_b.clip_rects_user)
+                    )
+                    if (not st_b.unsafe_gs) and clip_ok and abs(det) > 1e-8 and len(st_b.mc_stack) == 0:
+                        inv = [d / det, -b_ / det, -c / det, a / det, (c * f - d * e) / det, (b_ * e - a * f) / det]
+                        wrapped = [([], Operator("q")), ([round(v, 8) for v in inv], Operator("cm"))] + list(append_ops) + [([], Operator("Q"))]
+                        append_ops = wrapped
+                        insert_at_dropped_bt = (b_start, b_end)
                         if enclosing_mc is not None and b_start <= enclosing_mc[0] and enclosing_mc[1] <= b_end:
                             suppress_mc_ranges.append((enclosing_mc[0], enclosing_mc[1]))
                         in_place_planned = True
+                    else:
+                        q_idx = _find_deferred_safe_q(ops, snaps_after, b_end + 1, target_op_indices, target_urect)
+                        if q_idx is not None:
+                            insert_after_idx = q_idx
+                            if enclosing_mc is not None and b_start <= enclosing_mc[0] and enclosing_mc[1] <= b_end:
+                                suppress_mc_ranges.append((enclosing_mc[0], enclosing_mc[1]))
+                            in_place_planned = True
 
             # Case 3: First target run is inside a shared BT..ET block.
             elif enclosing_bt is not None:
@@ -1327,6 +1368,7 @@ def _diff_new_text_onto_spans(para: Paragraph, new_text: str) -> list[InlineStyl
             and out[-1].font_resource == st.font_resource
             and abs(out[-1].font_size_pt - st.font_size_pt) < 0.01
             and out[-1].color_rgb == st.color_rgb
+            and out[-1].color_ops == st.color_ops
             and abs(out[-1].alpha - st.alpha) < 0.005
         ):
             out[-1] = InlineStyleSpan(
@@ -1336,6 +1378,7 @@ def _diff_new_text_onto_spans(para: Paragraph, new_text: str) -> list[InlineStyl
                 font_size_pt=st.font_size_pt,
                 color_rgb=st.color_rgb,
                 alpha=st.alpha,
+                color_ops=st.color_ops,
             )
         else:
             out.append(
@@ -1346,6 +1389,7 @@ def _diff_new_text_onto_spans(para: Paragraph, new_text: str) -> list[InlineStyl
                     font_size_pt=st.font_size_pt,
                     color_rgb=st.color_rgb,
                     alpha=st.alpha,
+                    color_ops=st.color_ops,
                 )
             )
 
@@ -1398,6 +1442,7 @@ def _apply_spans_or_text(
                 font_size_pt=para.font_size_pt,
                 color_rgb=para.color_rgb,
                 alpha=para.alpha,
+                color_ops=para.color_ops,
             )
         )
     ]
@@ -1462,6 +1507,7 @@ def replace_paragraph_bytes(
                     font_size_pt=sp.font_size_pt,
                     color_rgb=sp.color_rgb,
                     alpha=sp.alpha,
+                    color_ops=sp.color_ops,
                 )
             )
 
@@ -1603,6 +1649,33 @@ def replace_paragraph_bytes(
                 },
             )
 
+        # EDR-7: Refuse expansion outside active clipping region (would render invisible text).
+        if para.nonrect_clip or para.clip_rects_user:
+            nr_pts = [
+                _visual_pt_to_user(geom, user_unit, new_rect.left, new_rect.top),
+                _visual_pt_to_user(geom, user_unit, new_rect.right, new_rect.top),
+                _visual_pt_to_user(geom, user_unit, new_rect.right, new_rect.bottom),
+                _visual_pt_to_user(geom, user_unit, new_rect.left, new_rect.bottom),
+            ]
+            nr_urect = (
+                min(p[0] for p in nr_pts),
+                min(p[1] for p in nr_pts),
+                max(p[0] for p in nr_pts),
+                max(p[1] for p in nr_pts),
+            )
+            if para.nonrect_clip or any(not _clip_contains_box(list(cr), nr_urect) for cr in para.clip_rects_user):
+                raise NativeEditRefusal(
+                    "PARAGRAPH_CLIPPED",
+                    "Reflowed paragraph extends outside its active clipping region and would be hidden.",
+                )
+
+        # EDR-8: Refuse editing text that is covered/occluded before the edit (e.g. white box overlay).
+        if verify_pixels:
+            from .verifier import verify_paragraph_visible_before_edit
+            verify_paragraph_visible_before_edit(
+                src_bytes, page_index, para.bbox_visual, model.display_width_pt, model.display_height_pt
+            )
+
         mcid_to_emit = target_mcid if target_mcid is not None else (para.mcids[0] if len(para.mcids) == 1 else None)
         append_ops = _emit_paragraph_operators(
             wrapped_lines,
@@ -1659,9 +1732,25 @@ def replace_paragraph_bytes(
                 {"pixelReport": pixel_report},
             )
 
-    # Re-inspect saved PDF to confirm edited text extracts cleanly with no parse regression
+    # Re-inspect saved PDF + common post-edit verifier (other pages, dual-reader text, visible ink)
     after_joined = " ".join("".join(s.text for s in wl.segments).strip() for wl in wrapped_lines).strip()
     if after_joined:
+        from .verifier import verify_edit_result
+        line_ink_rects = [
+            Rect(wl.left_x, wl.baseline_y - wl.ascent_pt, wl.left_x + max(wl.width_pt, 1.0), wl.baseline_y + wl.descent_pt)
+            for wl in wrapped_lines
+            if any(s.text.strip() for s in wl.segments)
+        ]
+        verify_edit_result(
+            src_bytes,
+            out_bytes,
+            page_index,
+            model.display_width_pt,
+            model.display_height_pt,
+            expected_text=after_joined,
+            require_ink_rects=line_ink_rects if verify_pixels else None,
+            check_other_pages=True,
+        )
         with pikepdf.open(BytesIO(out_bytes)) as check_pdf:
             check_model = inspect_page(check_pdf, page_index)
             extracted_norm = " ".join(p.text for p in check_model.paragraphs).replace("\n", " ")

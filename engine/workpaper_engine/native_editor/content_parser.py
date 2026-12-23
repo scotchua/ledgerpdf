@@ -415,7 +415,7 @@ def _build_simple_encoding(
             enc_seq = _fontdata.ZapfDingbatsEncoding
         elif base_name == "MacRomanEncoding":
             enc_seq = _fontdata.MacRomanEncoding
-        elif base_name == "StandardEncoding" or (base_name is None and isinstance(encoding_obj, Dictionary)):
+        elif base_name == "StandardEncoding" or base_name is None:
             enc_seq = _fontdata.StandardEncoding
         elif base_name == "MacExpertEncoding":
             enc_seq = _fontdata.MacExpertEncoding
@@ -727,7 +727,8 @@ class _ClipPath:
 
 class _GState:
     __slots__ = (
-        "ctm", "fill_rgb", "stroke_rgb", "fill_cs", "stroke_cs",
+        "ctm", "fill_rgb", "stroke_rgb", "fill_cs", "fill_cs_raw", "stroke_cs",
+        "fill_color_ops",
         "fill_alpha", "stroke_alpha",
         "line_width", "clip_rects_user", "nonrect_clip",
         "font_res", "font_size",
@@ -740,7 +741,9 @@ class _GState:
         self.fill_rgb = (0.0, 0.0, 0.0)
         self.stroke_rgb = (0.0, 0.0, 0.0)
         self.fill_cs = "DeviceGray"
+        self.fill_cs_raw = "/DeviceGray"
         self.stroke_cs = "DeviceGray"
+        self.fill_color_ops: tuple[tuple[str, tuple[Any, ...]], ...] = (("g", (0.0,)),)
         self.fill_alpha = 1.0
         self.stroke_alpha = 1.0
         self.line_width = 1.0
@@ -761,7 +764,9 @@ class _GState:
         g.fill_rgb = self.fill_rgb
         g.stroke_rgb = self.stroke_rgb
         g.fill_cs = self.fill_cs
+        g.fill_cs_raw = self.fill_cs_raw
         g.stroke_cs = self.stroke_cs
+        g.fill_color_ops = self.fill_color_ops
         g.fill_alpha = self.fill_alpha
         g.stroke_alpha = self.stroke_alpha
         g.line_width = self.line_width
@@ -799,6 +804,12 @@ def validate_editable_pdf(pdf: pikepdf.Pdf) -> bool:
         raise NativeEditRefusal(
             "UNSUPPORTED_XFA",
             "Dynamic XFA forms are not supported for native PDF editing.",
+        )
+    from ..comment_status_copy import has_signed_field
+    if has_signed_field(pdf):
+        raise NativeEditRefusal(
+            "UNSUPPORTED_SIGNED",
+            "Signed PDFs cannot be edited natively without invalidating digital signatures.",
         )
     for page in pdf.pages:
         for annot in page.obj.get(Name("/Annots"), []):
@@ -1162,7 +1173,13 @@ def inspect_page(pdf: pikepdf.Pdf, page_index: int) -> PageModel:
                 return str(cval).lstrip("/")
         return cname
 
-    def _apply_color_components(cs_name: str, operands: list[Any], fallback: tuple[float, float, float]) -> tuple[float, float, float]:
+    def _apply_color_components(
+        cs_name: str,
+        operands: list[Any],
+        fallback: tuple[float, float, float],
+        res_dict: Dictionary | None = None,
+        cs_raw: str = "",
+    ) -> tuple[float, float, float]:
         nums: list[float] = []
         for x in operands:
             if isinstance(x, Name):
@@ -1173,9 +1190,45 @@ def inspect_page(pdf: pikepdf.Pdf, page_index: int) -> PageModel:
                 pass
         if cs_name in ("DeviceCMYK", "ICCBased") and len(nums) == 4:
             return _cmyk_to_rgb(nums[0], nums[1], nums[2], nums[3])
-        if len(nums) >= 3:
+        if cs_name == "Indexed" and nums and res_dict is not None and cs_raw:
+            cs_tbl = res_dict.get(Name("/ColorSpace"))
+            cval = cs_tbl.get(Name("/" + cs_raw.lstrip("/"))) if isinstance(cs_tbl, Dictionary) else None
+            if isinstance(cval, Array) and len(cval) >= 4:
+                base_cs = str(cval[1]).lstrip("/")
+                lookup = cval[3]
+                raw_lut = bytes(lookup.read_bytes()) if isinstance(lookup, Stream) else bytes(lookup) if isinstance(lookup, (pikepdf.String, bytes)) else b""
+                idx = max(0, int(round(nums[0])))
+                if base_cs == "DeviceRGB" and len(raw_lut) >= (idx + 1) * 3:
+                    return (raw_lut[idx * 3] / 255.0, raw_lut[idx * 3 + 1] / 255.0, raw_lut[idx * 3 + 2] / 255.0)
+                if base_cs == "DeviceCMYK" and len(raw_lut) >= (idx + 1) * 4:
+                    return _cmyk_to_rgb(*(raw_lut[idx * 4 + j] / 255.0 for j in range(4)))
+                if base_cs == "DeviceGray" and len(raw_lut) >= idx + 1:
+                    v = raw_lut[idx] / 255.0
+                    return (v, v, v)
+            return fallback
+        if cs_name == "Separation" and nums and res_dict is not None and cs_raw:
+            cs_tbl = res_dict.get(Name("/ColorSpace"))
+            cval = cs_tbl.get(Name("/" + cs_raw.lstrip("/"))) if isinstance(cs_tbl, Dictionary) else None
+            if isinstance(cval, Array) and len(cval) >= 4 and isinstance(cval[3], Dictionary):
+                fn = cval[3]
+                alt = str(cval[2]).lstrip("/")
+                t = max(0.0, min(1.0, nums[0]))
+                if int(fn.get(Name("/FunctionType"), 0)) == 2:
+                    c0 = [float(v) for v in fn.get(Name("/C0"), [0.0])]
+                    c1 = [float(v) for v in fn.get(Name("/C1"), [1.0])]
+                    n_exp = float(fn.get(Name("/N"), 1.0))
+                    comps = [c0[i] + (t ** n_exp) * (c1[i] - c0[i]) for i in range(min(len(c0), len(c1)))]
+                    if alt == "DeviceCMYK" and len(comps) == 4:
+                        return _cmyk_to_rgb(*comps)
+                    if alt == "DeviceRGB" and len(comps) == 3:
+                        return tuple(max(0.0, min(1.0, v)) for v in comps)  # type: ignore[return-value]
+                    if alt == "DeviceGray" and len(comps) == 1:
+                        v = max(0.0, min(1.0, comps[0]))
+                        return (v, v, v)
+            return fallback
+        if cs_name in ("DeviceRGB", "CalRGB") and len(nums) >= 3:
             return tuple(max(0.0, min(1.0, v)) for v in nums[:3])  # type: ignore[return-value]
-        if len(nums) == 1:
+        if cs_name in ("DeviceGray", "CalGray") and len(nums) == 1:
             v = max(0.0, min(1.0, nums[0]))
             return (v, v, v)
         return fallback
@@ -1198,19 +1251,22 @@ def inspect_page(pdf: pikepdf.Pdf, page_index: int) -> PageModel:
         path_op_start: int | None = None
 
         def current_mcid() -> tuple[int | None, str | None]:
-            for tag, mcid, _, _ in reversed(mc_stack):
-                if mcid is not None:
-                    return mcid, tag
+            for item in reversed(mc_stack):
+                if item[1] is not None:
+                    return item[1], item[0]
             return None, None
 
         def current_edit_obj_id() -> str | None:
-            for _, _, obj_id, _ in reversed(mc_stack):
-                if obj_id is not None:
-                    return obj_id
+            for item in reversed(mc_stack):
+                if item[2] is not None:
+                    return item[2]
             return None
 
         def current_oc_hidden() -> bool:
-            return any(hidden for _, _, _, hidden in mc_stack)
+            return any(item[3] for item in mc_stack)
+
+        def current_actual_text() -> bool:
+            return any(len(item) > 4 and item[4] for item in mc_stack)
 
         def emit_text_op(raw_items: list[Any], op_idx: int, op_end: int) -> None:
             if not gstate.font_res:
@@ -1276,7 +1332,7 @@ def inspect_page(pdf: pikepdf.Pdf, page_index: int) -> PageModel:
                                 advance_visual=adv_v,
                                 bbox_visual=g_vrect,
                                 bbox_user=g_urect,
-                                font_size_pt=abs(tfs * math.hypot(gstate.ctm[0], gstate.ctm[1])),
+                                font_size_pt=abs(tfs * math.hypot(gstate.ctm[0], gstate.ctm[1]) * user_unit),
                                 char_space=tc,
                                 word_space=tw,
                                 horiz_scale=th,
@@ -1288,6 +1344,32 @@ def inspect_page(pdf: pikepdf.Pdf, page_index: int) -> PageModel:
                 else:
                     tj = _num(item, 0.0)
                     tx = -(tj / 1000.0) * tfs * th
+                    gap_em = -tj / 1000.0
+                    space_em = (font.widths.get(32, 278.0) or 278.0) / 1000.0
+                    if gap_em >= max(0.18, space_em * 0.55) and text_parts and text_parts[-1] != " ":
+                        sp_orig_u = _transform_pt(_mat_mul(text_state["tm"], gstate.ctm), 0.0, 0.0)
+                        sp_orig_v = _user_pt_to_visual(geom, user_unit, *sp_orig_u)
+                        sp_end_u = _transform_pt(_mat_mul(text_state["tm"], gstate.ctm), tx, 0.0)
+                        sp_end_v = _user_pt_to_visual(geom, user_unit, *sp_end_u)
+                        sp_adv_v = math.hypot(sp_end_v[0] - sp_orig_v[0], sp_end_v[1] - sp_orig_v[1])
+                        sp_vrect, sp_urect = _user_points_to_visual_rect(geom, user_unit, [sp_orig_u, sp_end_u])
+                        glyphs.append(
+                            Glyph(
+                                char=" ",
+                                code=32,
+                                origin_user=sp_orig_u,
+                                origin_visual=sp_orig_v,
+                                advance_visual=sp_adv_v,
+                                bbox_visual=sp_vrect,
+                                bbox_user=sp_urect,
+                                font_size_pt=abs(tfs * math.hypot(gstate.ctm[0], gstate.ctm[1]) * user_unit),
+                                char_space=tc,
+                                word_space=tw,
+                                horiz_scale=th,
+                                text_rise=trise,
+                            )
+                        )
+                        text_parts.append(" ")
                     text_state["tm"] = _mat_mul([1.0, 0.0, 0.0, 1.0, tx, 0.0], text_state["tm"])
 
             run_text = "".join(text_parts)
@@ -1300,12 +1382,15 @@ def inspect_page(pdf: pikepdf.Pdf, page_index: int) -> PageModel:
             mcid, mcid_tag = current_mcid()
             edit_obj_id = current_edit_obj_id()
             oc_hidden = current_oc_hidden()
+            has_actual_text = current_actual_text()
             is_clipped = clip_path.pending or gstate.is_clipped_for(run_urect)
             spans_streams = bool(text_state["in_text"] and text_state["bt_stream_index"] != stream_index)
-            eff_size = abs(tfs * text_scale)
+            eff_size = abs(tfs * text_scale * user_unit)
             run_refusal: str | None = None
             if oc_hidden:
                 run_refusal = "Text run belongs to a hidden Optional Content Group (/OC)."
+            elif has_actual_text:
+                run_refusal = "Text run uses /ActualText marked content; editing cannot safely update extracted text."
             elif gstate.render_mode in (3, 7):
                 run_refusal = f"Text run uses non-painted render mode Tr {gstate.render_mode}."
             elif font.capability == "inspect-only":
@@ -1362,6 +1447,9 @@ def inspect_page(pdf: pikepdf.Pdf, page_index: int) -> PageModel:
                     oc_hidden=oc_hidden,
                     editable=(run_refusal is None),
                     refusal_reason=run_refusal,
+                    color_ops=gstate.fill_color_ops,
+                    clip_rects_user=tuple(tuple(r) for r in gstate.clip_rects_user),
+                    nonrect_clip=gstate.nonrect_clip,
                 )
             )
 
@@ -1402,46 +1490,65 @@ def inspect_page(pdf: pikepdf.Pdf, page_index: int) -> PageModel:
             elif op_name == "w" and len(operands) == 1:
                 gstate.line_width = max(0.0, _num(operands[0], 1.0))
             elif op_name == "cs" and len(operands) == 1:
+                gstate.fill_cs_raw = str(operands[0])
                 gstate.fill_cs = _resolve_cs_name(res_dict, operands[0])
+                gstate.fill_rgb = (0.0, 0.0, 0.0)
+                gstate.fill_color_ops = (("cs", (gstate.fill_cs_raw,)),)
             elif op_name == "CS" and len(operands) == 1:
                 gstate.stroke_cs = _resolve_cs_name(res_dict, operands[0])
             elif op_name == "rg" and len(operands) == 3:
+                vals = tuple(max(0.0, min(1.0, _num(c))) for c in operands)
                 gstate.fill_cs = "DeviceRGB"
-                gstate.fill_rgb = tuple(max(0.0, min(1.0, _num(c))) for c in operands)  # type: ignore[assignment]
+                gstate.fill_cs_raw = "/DeviceRGB"
+                gstate.fill_rgb = vals  # type: ignore[assignment]
+                gstate.fill_color_ops = (("rg", vals),)
             elif op_name == "RG" and len(operands) == 3:
                 gstate.stroke_cs = "DeviceRGB"
                 gstate.stroke_rgb = tuple(max(0.0, min(1.0, _num(c))) for c in operands)  # type: ignore[assignment]
             elif op_name == "g" and len(operands) == 1:
-                gstate.fill_cs = "DeviceGray"
                 v = max(0.0, min(1.0, _num(operands[0])))
+                gstate.fill_cs = "DeviceGray"
+                gstate.fill_cs_raw = "/DeviceGray"
                 gstate.fill_rgb = (v, v, v)
+                gstate.fill_color_ops = (("g", (v,)),)
             elif op_name == "G" and len(operands) == 1:
                 gstate.stroke_cs = "DeviceGray"
                 v = max(0.0, min(1.0, _num(operands[0])))
                 gstate.stroke_rgb = (v, v, v)
             elif op_name == "k" and len(operands) == 4:
+                cvals = tuple(max(0.0, min(1.0, _num(c))) for c in operands)
                 gstate.fill_cs = "DeviceCMYK"
-                gstate.fill_rgb = _cmyk_to_rgb(*[_num(c) for c in operands])
+                gstate.fill_cs_raw = "/DeviceCMYK"
+                gstate.fill_rgb = _cmyk_to_rgb(*cvals)
+                gstate.fill_color_ops = (("k", cvals),)
             elif op_name == "K" and len(operands) == 4:
                 gstate.stroke_cs = "DeviceCMYK"
                 gstate.stroke_rgb = _cmyk_to_rgb(*[_num(c) for c in operands])
             elif op_name in ("sc", "scn"):
-                gstate.fill_rgb = _apply_color_components(gstate.fill_cs, operands, gstate.fill_rgb)
+                gstate.fill_rgb = _apply_color_components(gstate.fill_cs, operands, gstate.fill_rgb, res_dict, gstate.fill_cs_raw)
+                frozen_sc = tuple(str(x) if isinstance(x, Name) else float(_num(x)) for x in operands)
+                if gstate.fill_cs_raw and gstate.fill_cs_raw not in ("/DeviceRGB", "/DeviceGray", "/DeviceCMYK"):
+                    gstate.fill_color_ops = (("cs", (gstate.fill_cs_raw,)), (op_name, frozen_sc))
+                else:
+                    gstate.fill_color_ops = ((op_name, frozen_sc),)
             elif op_name in ("SC", "SCN"):
-                gstate.stroke_rgb = _apply_color_components(gstate.stroke_cs, operands, gstate.stroke_rgb)
+                gstate.stroke_rgb = _apply_color_components(gstate.stroke_cs, operands, gstate.stroke_rgb, res_dict, "")
             elif op_name == "BMC" and len(operands) >= 1:
-                mc_stack.append((str(operands[0]).lstrip("/"), None, None, False))
+                mc_stack.append((str(operands[0]).lstrip("/"), None, None, False, False))
             elif op_name == "BDC" and len(operands) >= 2:
                 tag = str(operands[0]).lstrip("/")
                 props = operands[1]
                 mcid_val: int | None = None
                 edit_id_val: str | None = None
                 oc_off = False
-                if isinstance(props, Name) and tag == "OC":
+                actual_text_flag = False
+                if isinstance(props, Name):
                     prop_tbl = res_dict.get(Name("/Properties"))
                     if isinstance(prop_tbl, Dictionary):
                         props = prop_tbl.get(props, props)
                 if isinstance(props, Dictionary):
+                    if Name("/ActualText") in props:
+                        actual_text_flag = True
                     if Name("/MCID") in props:
                         try:
                             mcid_val = int(props.get(Name("/MCID")))
@@ -1458,7 +1565,7 @@ def inspect_page(pdf: pikepdf.Pdf, page_index: int) -> PageModel:
                         elif isinstance(ocgs_ref, Array):
                             if any(isinstance(o, Dictionary) and o.objgen in off_ocgs for o in ocgs_ref):
                                 oc_off = True
-                mc_stack.append((tag, mcid_val, edit_id_val, oc_off))
+                mc_stack.append((tag, mcid_val, edit_id_val, oc_off, actual_text_flag))
             elif op_name == "EMC":
                 if mc_stack:
                     mc_stack.pop()
@@ -1647,6 +1754,9 @@ def inspect_page(pdf: pikepdf.Pdf, page_index: int) -> PageModel:
                                 alt_text=alt_text,
                                 editable_object_id=edit_id,
                                 clipped=is_clipped,
+                                alpha=gstate.fill_alpha,
+                                clip_rects_user=tuple(tuple(r) for r in gstate.clip_rects_user),
+                                nonrect_clip=gstate.nonrect_clip,
                             )
                         )
                     elif xsub == Name("/Form"):

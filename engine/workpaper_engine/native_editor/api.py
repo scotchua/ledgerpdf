@@ -467,14 +467,60 @@ def _execute_single_op(cur_bytes: bytes, page_index: int, op: dict[str, Any], ta
     raise NativeEditRefusal("UNSUPPORTED_OPERATION", f"Unsupported native edit operation '{kind}'.")
 
 
-def _edited_rects_from_results(results: list[dict[str, Any]]) -> list[Rect]:
+def _edited_rects_from_results(results: list[dict[str, Any]], display_w: float, display_h: float) -> list[Rect]:
     rects: list[Rect] = []
     for res in results:
+        op_rects: list[Rect] = []
         for key in ("beforeRect", "afterRect", "bbox"):
             box = res.get(key)
             if isinstance(box, list) and len(box) == 4:
-                rects.append(Rect(*[float(v) for v in box]))
+                op_rects.append(Rect(*[float(v) for v in box]))
+        extra = res.get("editedRects")
+        if isinstance(extra, list):
+            for box in extra:
+                if isinstance(box, list) and len(box) == 4:
+                    op_rects.append(Rect(*[float(v) for v in box]))
+        if not op_rects:
+            # EDR-12: Fail closed — if an operation returns no rectangles, treat the entire page as edited.
+            op_rects.append(Rect(0.0, 0.0, max(1.0, display_w), max(1.0, display_h)))
+        rects.extend(op_rects)
     return rects
+
+
+def _validate_binder_session(pdf: pikepdf.Pdf, *, for_edit: bool) -> None:
+    """EDR-14: Refuse binders with damaged payload or mismatched geometry (matching edit_copy.py:275-283)."""
+    saved = session_store.read_session(pdf)
+    stale_links = saved.get("changed_linked_evidence_page_ids", saved.get("changed_evidence_page_ids"))
+    if saved.get("found") and (
+        saved.get("payload_intact") is not True
+        or saved.get("geometry_matches") is False
+        or (for_edit and stale_links)
+    ):
+        raise NativeEditRefusal(
+            "DAMAGED_BINDER_SESSION",
+            "This binder has damaged or changed review evidence. Resolve it before editing a copy.",
+        )
+
+
+def _assert_output_in_approved_roots(out_path: str, approved_roots: list[str] | None) -> None:
+    """EDR-15: Re-verify output destination stays strictly inside approved_output_roots right before writing."""
+    if approved_roots is None:
+        return
+    import os
+    if not isinstance(approved_roots, list) or not approved_roots:
+        raise NativeEditRefusal("PATH_OUTSIDE_ROOT", "approved_output_roots must be a non-empty list of folders.")
+    real_out = os.path.realpath(os.path.dirname(os.path.abspath(out_path)))
+    for root in approved_roots:
+        if not isinstance(root, str) or not root.strip():
+            continue
+        real_root = os.path.realpath(root)
+        try:
+            common = os.path.commonpath([real_root, real_out])
+        except ValueError:
+            continue
+        if common == real_root:
+            return
+    raise NativeEditRefusal("PATH_OUTSIDE_ROOT", "Output destination resolves outside the approved folders.")
 
 
 def _normalize_ops(command: dict[str, Any]) -> list[dict[str, Any]]:
@@ -515,6 +561,7 @@ def native_edit_inspect(command: dict[str, Any]) -> dict[str, Any]:
 
     with _open_pdf(data) as pdf:
         tagged = validate_editable_pdf(pdf)
+        _validate_binder_session(pdf, for_edit=False)
         page_count = len(pdf.pages)
         model = inspect_page(pdf, page_index)
         provenance = read_edit_provenance(pdf)
@@ -545,6 +592,7 @@ def native_edit_inspect_fonts(command: dict[str, Any]) -> dict[str, Any]:
     page_index = int(command.get("pageIndex", 0))
     with _open_pdf(data) as pdf:
         validate_editable_pdf(pdf)
+        _validate_binder_session(pdf, for_edit=False)
         if not 0 <= page_index < len(pdf.pages):
             raise NativeEditRefusal("PAGE_OUT_OF_RANGE", "Page index out of range.")
         fonts = inspect_font_capabilities(pdf, page_index)
@@ -558,6 +606,7 @@ def native_edit_inspect_accessibility(command: dict[str, Any]) -> dict[str, Any]
         raise NativeEditRefusal("SOURCE_CHANGED", "The selected PDF changed on disk. Reopen it.")
     with _open_pdf(data) as pdf:
         tagged = validate_editable_pdf(pdf)
+        _validate_binder_session(pdf, for_edit=False)
         structure = inspect_structure_tree(pdf) if tagged else None
     validation = validate_tagged_consistency(data) if tagged else {
         "valid": False,
@@ -695,10 +744,15 @@ def native_edit_preview(command: dict[str, Any]) -> dict[str, Any]:
     canonical_ops, resolved_ops = _resolve_ops_with_immutable_inputs(ops)
     scale = float(command.get("scale", 1.5))
 
+    with _open_pdf(data) as pdf:
+        validate_editable_pdf(pdf)
+        _validate_binder_session(pdf, for_edit=True)
     edited_bytes, results, tagged, dw, dh = _run_operations(data, page_index, resolved_ops)
+    from .verifier import verify_other_pages_unchanged
+    verify_other_pages_unchanged(data, edited_bytes, page_index)
     preview_id = _canonical_preview_id(digest, page_index, canonical_ops)
     edited_sha = sha256(edited_bytes).hexdigest()
-    evidence_impact = _check_evidence_impact(data, page_index, _edited_rects_from_results(results), dw, dh)
+    evidence_impact = _check_evidence_impact(data, page_index, _edited_rects_from_results(results, dw, dh), dw, dh)
 
     before_b64, bw, bh, before_arr = _render_png_b64(data, page_index, scale=scale)
     after_b64, aw, ah, after_arr = _render_png_b64(edited_bytes, page_index, scale=scale)
@@ -750,12 +804,21 @@ def native_edit_apply(command: dict[str, Any]) -> dict[str, Any]:
     if preview_id != expected_preview:
         raise NativeEditRefusal("PREVIEW_MISMATCH", "Preview ID does not match the current source, page, and edit parameters.")
 
+    approved_roots = command.get("approved_output_roots")
+    if approved_roots is not None:
+        _assert_output_in_approved_roots(out_path, approved_roots)
+
+    with _open_pdf(data) as pdf:
+        validate_editable_pdf(pdf)
+        _validate_binder_session(pdf, for_edit=True)
     edited_bytes, results, tagged, dw, dh = _run_operations(data, page_index, resolved_ops)
+    from .verifier import verify_other_pages_unchanged
+    verify_other_pages_unchanged(data, edited_bytes, page_index)
     edited_sha = sha256(edited_bytes).hexdigest()
     if isinstance(expected_edited_sha, str) and expected_edited_sha and edited_sha != expected_edited_sha.lower():
         raise NativeEditRefusal("PREVIEW_MISMATCH", "Edited output digest diverges from previewed bytes.")
 
-    evidence_impact = _check_evidence_impact(data, page_index, _edited_rects_from_results(results), dw, dh)
+    evidence_impact = _check_evidence_impact(data, page_index, _edited_rects_from_results(results, dw, dh), dw, dh)
     if evidence_impact.get("invalidatedLinks") and not ack_evidence:
         raise NativeEditRefusal(
             "EVIDENCE_IMPACT_UNACKNOWLEDGED",
@@ -781,10 +844,15 @@ def native_edit_apply(command: dict[str, Any]) -> dict[str, Any]:
         if len(final_bytes) > MAX_SOURCE_BYTES:
             raise NativeEditRefusal("OUTPUT_TOO_LARGE", "Edited PDF exceeds maximum supported size.")
 
+    def _before_publish_check() -> None:
+        require_current_snapshot(src_path, expected)
+        if approved_roots is not None:
+            _assert_output_in_approved_roots(out_path, approved_roots)
+
     published = publish_new_pdf(
         out_path,
         final_bytes,
-        before_publish=lambda: require_current_snapshot(src_path, expected),
+        before_publish=_before_publish_check,
     )
     out_sha = sha256(final_bytes).hexdigest()
 

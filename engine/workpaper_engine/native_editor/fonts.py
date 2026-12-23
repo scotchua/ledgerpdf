@@ -1618,6 +1618,70 @@ def resolve_font_plan(
             None,
         )
 
+    # Tier 1b: Companion WinAnsiEncoding resource for unencoded Latin Standard-14 fonts (EDR-4)
+    # e.g., Helvetica with no /Encoding uses StandardEncoding, which lacks é, •, €, curly quotes.
+    _LATIN_STD14 = {
+        "Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "Helvetica-BoldOblique",
+        "Times-Roman", "Times-Bold", "Times-Italic", "Times-BoldItalic",
+        "Courier", "Courier-Bold", "Courier-Oblique", "Courier-BoldOblique",
+    }
+    if (
+        missing
+        and info.embedded_format == "standard14"
+        and not info.is_cid
+        and info.base_font in _LATIN_STD14
+    ):
+        try:
+            "".join(sorted(needed)).encode("cp1252")
+            can_winansi = True
+        except UnicodeEncodeError:
+            can_winansi = False
+        if can_winansi:
+            from reportlab.pdfbase import _fontdata, pdfmetrics
+            win_c2c: dict[str, int] = {}
+            win_widths: dict[int, float] = {}
+            try:
+                rl_font = pdfmetrics.getFont(info.base_font)
+                g_widths = rl_font.face.glyphWidths
+            except Exception:
+                g_widths = {}
+            for code in range(32, 256):
+                try:
+                    ch = bytes([code]).decode("cp1252")
+                except UnicodeDecodeError:
+                    continue
+                if len(ch) == 1 and ch not in win_c2c:
+                    win_c2c[ch] = code
+                if code < len(_fontdata.WinAnsiEncoding):
+                    gname = _fontdata.WinAnsiEncoding[code]
+                    if gname and gname in g_widths:
+                        win_widths[code] = float(g_widths[gname])
+            if all(ch in win_c2c for ch in needed):
+                font_table = _ensure_own_font_table(page_obj)
+                new_res = _next_font_resource_name(font_table, "FWIN")
+                font_table[Name("/" + new_res)] = pdf.make_indirect(
+                    Dictionary(
+                        Type=Name("/Font"),
+                        Subtype=Name("/Type1"),
+                        BaseFont=Name("/" + info.base_font),
+                        Encoding=Name("/WinAnsiEncoding"),
+                    )
+                )
+                return (
+                    FontResolutionPlan(
+                        tier="exact-preservation",
+                        font_resource=new_res,
+                        base_font=info.base_font,
+                        is_cid=False,
+                        char_to_code=win_c2c,
+                        widths_1000=win_widths or info.widths,
+                        missing_width=info.missing_width,
+                        code_lengths=(1,),
+                        notes=[f"Added WinAnsiEncoding companion /{new_res} for {info.base_font} to preserve special characters."],
+                    ),
+                    new_res,
+                )
+
     # Check license restriction before attempting TrueType subset extension
     if sub_face is not None and sub_face.license_status in _UNEMBEDDABLE_LICENSES:
         if not approved_substitution:

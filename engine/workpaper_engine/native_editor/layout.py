@@ -53,6 +53,7 @@ class InlineStyleSpan:
     font_size_pt: float
     color_rgb: tuple[float, float, float]
     alpha: float
+    color_ops: tuple[tuple[str, tuple[Any, ...]], ...] = ()
 
 
 def _make_line(page_index: int, idx: int, group: list[TextRun]) -> TextLine:
@@ -272,6 +273,7 @@ def extract_paragraph_spans(para: Paragraph) -> list[InlineStyleSpan]:
                 and spans[-1].font_resource == run.font_resource
                 and abs(spans[-1].font_size_pt - run.font_size_pt) < 0.05
                 and spans[-1].color_rgb == run.color_rgb
+                and spans[-1].color_ops == run.color_ops
                 and abs(spans[-1].alpha - run.alpha) < 0.01
             ):
                 last = spans[-1]
@@ -283,6 +285,7 @@ def extract_paragraph_spans(para: Paragraph) -> list[InlineStyleSpan]:
                     font_size_pt=last.font_size_pt,
                     color_rgb=last.color_rgb,
                     alpha=last.alpha,
+                    color_ops=last.color_ops,
                 )
             else:
                 if l_idx > 0 and r_idx == 0 and spans and not spans[-1].text.endswith((" ", "-")) and not text.startswith(" "):
@@ -295,6 +298,7 @@ def extract_paragraph_spans(para: Paragraph) -> list[InlineStyleSpan]:
                         font_size_pt=run.font_size_pt,
                         color_rgb=run.color_rgb,
                         alpha=run.alpha,
+                        color_ops=run.color_ops,
                     )
                 )
     return spans
@@ -438,6 +442,20 @@ def build_page_layout(
             edit_obj_ids = {r.editable_object_id for ln in grp for r in ln.runs if r.editable_object_id}
             edit_obj_id = next(iter(edit_obj_ids)) if len(edit_obj_ids) == 1 else None
 
+            all_runs = [r for ln in grp for r in ln.runs]
+            para_clips = tuple(dict.fromkeys(c for r in all_runs for c in r.clip_rects_user))
+            para_nonrect = any(r.nonrect_clip for r in all_runs)
+            flow_parts: list[str] = []
+            for li, ln in enumerate(grp):
+                t = ln.text.strip()
+                if not t:
+                    continue
+                if li > 0 and flow_parts and flow_parts[-1].endswith("-") and len(flow_parts[-1]) > 1 and t[0].islower():
+                    flow_parts[-1] = flow_parts[-1] + t
+                else:
+                    flow_parts.append(t)
+            para_flow_text = " ".join(flow_parts)
+
             para = Paragraph(
                 id=para_id,
                 text="\n".join(ln.text for ln in grp),
@@ -459,6 +477,10 @@ def build_page_layout(
                 refusal_reason=refusal,
                 mcids=mcids,
                 editable_object_id=edit_obj_id,
+                flow_text=para_flow_text,
+                color_ops=first_run.color_ops,
+                clip_rects_user=para_clips,
+                nonrect_clip=para_nonrect,
             )
             all_paragraphs.append(para)
             col_para_ids.append(para_id)

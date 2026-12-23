@@ -188,6 +188,9 @@ class TextRun:
     oc_hidden: bool = False
     editable: bool = True
     refusal_reason: str | None = None
+    color_ops: tuple[tuple[str, tuple[Any, ...]], ...] = ()
+    clip_rects_user: tuple[tuple[tuple[float, float], ...], ...] = ()
+    nonrect_clip: bool = False
 
     def to_public_dict(self, page_w: float, page_h: float) -> dict[str, Any]:
         return {
@@ -267,12 +270,17 @@ class Paragraph:
     refusal_reason: str | None = None
     mcids: list[int] = field(default_factory=list)
     editable_object_id: str | None = None
+    flow_text: str | None = None
+    color_ops: tuple[tuple[str, tuple[Any, ...]], ...] = ()
+    clip_rects_user: tuple[tuple[tuple[float, float], ...], ...] = ()
+    nonrect_clip: bool = False
 
     def to_public_dict(self, page_w: float, page_h: float) -> dict[str, Any]:
         return {
             "id": self.id,
             "kind": "paragraph",
             "text": self.text,
+            "flowText": self.flow_text if self.flow_text is not None else self.text.replace("\n", " "),
             "lineCount": len(self.lines),
             "lineIds": [ln.id for ln in self.lines],
             "runIds": [r.id for ln in self.lines for r in ln.runs],
@@ -340,6 +348,9 @@ class ImageObject:
     alt_text: str | None = None
     editable_object_id: str | None = None
     clipped: bool = False
+    alpha: float = 1.0
+    clip_rects_user: tuple[tuple[tuple[float, float], ...], ...] = ()
+    nonrect_clip: bool = False
 
     def to_public_dict(self, page_w: float, page_h: float) -> dict[str, Any]:
         return {
