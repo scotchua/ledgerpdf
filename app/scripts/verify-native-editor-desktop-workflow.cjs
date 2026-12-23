@@ -346,6 +346,28 @@ async function run(win) {
   // Preview Changes -> Cancel Preview -> verify preview invalidated & Save Copy disabled
   await clickButtonByText('Preview Changes')
   await until(`document.body.innerText.includes('Preview verified and ready to save.')`, 'preview ready before cancel')
+
+  // A half-typed box left behind in another view: asking to save must bring its buttons back.
+  const clickView = (index) => clickSelector(`[aria-label="Comparison view"] button:nth-child(${index})`)
+  await clickView(1)
+  await until('!!document.querySelector(".ne-page-surface")', 'edit view before the second text box')
+  await clickButtonByText('Text Box')
+  for (const [type, dx, dy] of [['pointerdown', 80, 0], ['pointerup', 260, 50]]) {
+    await evaluate(`(() => {
+      const surf = document.querySelector('.ne-page-surface');
+      const r = surf.getBoundingClientRect();
+      surf.dispatchEvent(new PointerEvent('${type}', { bubbles: true, clientX: r.left + ${dx}, clientY: r.top + r.height * 0.7 + ${dy} }));
+    })()`)
+    if (type === 'pointerdown') await until('!!document.querySelector(".ne-drag-marquee")', 'second textbox drag marquee')
+  }
+  await until('!!document.querySelector(".ne-new-textbox-textarea")', 'second new textbox')
+  await clickView(3)
+  await until('!document.querySelector(".ne-new-textbox-textarea")', 'the text box is hidden in the After view')
+  await clickButtonByText('Save Copy')
+  await until('!!document.querySelector(".ne-new-textbox-textarea")', 'the unfinished text box is shown again')
+  assert.equal(await evaluate(`document.body.innerText.includes('Add or cancel the new text box before you preview or save.')`), true)
+  await clickSelector('.ne-new-textbox-overlay .ne-tool-btn')
+  await until('!document.querySelector(".ne-new-textbox-textarea")', 'second text box cancelled')
   await clickButtonByText('Cancel Preview')
   await until(
     `document.body.innerText.includes('Preview cancelled') && Array.from(document.querySelectorAll('button')).find(b => b.textContent.includes('Save Copy')).disabled`,

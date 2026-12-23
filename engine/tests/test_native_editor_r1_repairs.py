@@ -214,7 +214,18 @@ def test_edr3_requested_color_change_still_applies_and_requests_cannot_write_ope
     assert b"1 0 0 rg" in drawn and b" k" not in drawn
 
 
-def test_edr3_save_is_refused_when_the_color_was_lost(monkeypatch):
+def test_edr3_color_operands_that_round_twice_are_not_refused():
+    src = _mk_pdf(b"0.123451 0.00005 0.99995 0 k BT /F1 24 Tf 72 700 Td (HHHH rent paid) Tj ET")
+    p = _first_para(src, "HHHH")
+    out, _ = replace_paragraph_bytes(src, 0, p.id, "HHHH rent")
+    assert b"0.12345 0.00005 0.99995 0 k" in _content(out).rsplit(b"BT", 1)[1]
+
+
+@pytest.mark.parametrize("elsewhere", [
+    b"",
+    b" 1 0 0 0 k BT /F1 24 Tf 72 500 Td (HHHH rent) Tj ET",
+])
+def test_edr3_save_is_refused_when_the_color_was_lost(monkeypatch, elsewhere):
     from workpaper_engine.native_editor import paragraph_editor as pe
     real = pe._emit_paragraph_operators
 
@@ -223,7 +234,8 @@ def test_edr3_save_is_refused_when_the_color_was_lost(monkeypatch):
         return [([0, 0, 0], pikepdf.Operator("rg")) if str(op) == "k" else (a, op) for a, op in emitted]
 
     monkeypatch.setattr(pe, "_emit_paragraph_operators", lose_color)
-    src = _mk_pdf(b"1 0 0 0 k BT /F1 24 Tf 72 700 Td (HHHH rent paid) Tj ET")
+    # The same words in the right color elsewhere on the page must not hide the loss.
+    src = _mk_pdf(b"1 0 0 0 k BT /F1 24 Tf 72 700 Td (HHHH rent paid) Tj ET" + elsewhere)
     p = _first_para(src, "HHHH")
     with pytest.raises(NativeEditRefusal) as exc:
         replace_paragraph_bytes(src, 0, p.id, "HHHH rent")

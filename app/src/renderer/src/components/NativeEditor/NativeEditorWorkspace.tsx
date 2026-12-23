@@ -466,6 +466,8 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
   const handlePreview = async (): Promise<void> => {
     if (!source || !inspectData || operations.length === 0 || busy) return
     if (newTextboxDraft) {
+      // Its Add and Cancel buttons are only drawn in the edit view.
+      setViewMode('edit')
       setError(UNFINISHED_TEXTBOX)
       return
     }
@@ -523,6 +525,7 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
   const handleSaveCopy = async (): Promise<void> => {
     if (!source || !inspectData || !preview || !isPreviewCurrent || busy) return
     if (newTextboxDraft) {
+      setViewMode('edit')
       setError(UNFINISHED_TEXTBOX)
       return
     }

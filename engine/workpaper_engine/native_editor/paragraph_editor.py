@@ -1436,23 +1436,41 @@ def _normalized_color_ops(
     color_ops: tuple[tuple[str, tuple[Any, ...]], ...],
     rgb: tuple[float, float, float],
 ) -> tuple[tuple[str, tuple[Any, ...]], ...]:
-    source = color_ops or (("rg", tuple(round(c, 4) for c in rgb)),)
-    return tuple((op, tuple(a if isinstance(a, str) else round(float(a), 4) for a in args)) for op, args in source)
+    source = color_ops or (("rg", tuple(rgb)),)
+    return tuple((op, tuple(a if isinstance(a, str) else float(a) for a in args)) for op, args in source)
+
+
+def _same_color_ops(
+    a: tuple[tuple[str, tuple[Any, ...]], ...],
+    b: tuple[tuple[str, tuple[Any, ...]], ...],
+) -> bool:
+    """Operands are rounded when they are written, so numbers match within that rounding."""
+    return len(a) == len(b) and all(
+        op_a == op_b and len(args_a) == len(args_b) and all(
+            x == y if isinstance(x, str) or isinstance(y, str) else abs(x - y) <= 0.0001
+            for x, y in zip(args_a, args_b)
+        )
+        for (op_a, args_a), (op_b, args_b) in zip(a, b)
+    )
 
 
 def _require_saved_styles(lines: list[_WrappedLine], check_model: PageModel) -> None:
     """Refuse when the saved page does not show the edited text in the expected color and size."""
-    saved = [
-        ("".join(r.text.split()), _normalized_color_ops(r.color_ops, r.color_rgb), r.font_size_pt)
-        for r in check_model.runs
-    ]
     for wline in lines:
+        # Only this line's own text counts. The same words elsewhere on the page prove nothing.
+        saved = [
+            ("".join(r.text.split()), _normalized_color_ops(r.color_ops, r.color_rgb), r.font_size_pt)
+            for r in check_model.runs
+            if abs(r.baseline_visual[1] - wline.baseline_y) < 0.5
+            and r.bbox_visual.right > wline.left_x - 0.5
+            and r.bbox_visual.left < wline.left_x + wline.width_pt + 0.5
+        ]
         for seg in wline.segments:
             want = "".join(seg.text.split())
             if not want:
                 continue
             color = _normalized_color_ops(seg.color_ops, seg.color_rgb)
-            if not any(want in text and color == ops and abs(size - seg.font_size_pt) < 0.05 for text, ops, size in saved):
+            if not any(want in text and _same_color_ops(color, ops) and abs(size - seg.font_size_pt) < 0.05 for text, ops, size in saved):
                 raise NativeEditRefusal(
                     "TEXT_STYLE_CHANGED",
                     "The saved text did not keep its expected color and size, so nothing was written.",
