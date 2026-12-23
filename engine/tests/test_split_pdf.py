@@ -306,9 +306,11 @@ def test_sp5_preserves_in_part_links_and_bookmarks_removes_cross_part(tmp_path: 
     assert prev["parts"][0]["kept_links"] == 1
     assert prev["parts"][0]["omitted_links"] == 1
     assert prev["parts"][0]["kept_bookmarks"] == 2
-    assert prev["parts"][0]["omitted_bookmarks"] == 1
+    assert prev["parts"][0]["omitted_bookmarks"] == 0
+    assert prev["kept_bookmarks"] == 3
+    assert prev["omitted_bookmarks"] == 0
     assert any("cross-part link" in w for w in prev["warnings"])
-    assert any("cross-part bookmark" in w for w in prev["warnings"])
+    assert not any("bookmark" in w.lower() and "removed" in w.lower() for w in prev["warnings"])
 
     applied = split_pdf(
         {
@@ -460,3 +462,278 @@ def test_sp6_refuses_signed_encrypted_changed_source_and_handles_real_binder(tmp
     for out_item in b_applied["outputs"]:
         info_out = split_pdf_info({"path": out_item["path"]})
         assert info_out["has_binder_session"] is False
+
+
+# ---------------------------------------------------------------- SPL-1: isolation & form refusal
+def test_spl1_form_refused_and_comment_reply_does_not_leak(tmp_path: Path):
+    # (a) 2-page PDF with shared parent form field -> refused, no output written
+    base = _make_multipage_pdf(tmp_path / "form_base.pdf", count=2)
+    form_pdf = tmp_path / "shared_form.pdf"
+    with pikepdf.open(base) as pdf:
+        parent = pdf.make_indirect(Dictionary(FT=Name("/Tx"), T=String("SharedSSN"), V=String("999-00-1234")))
+        w1 = pdf.make_indirect(Dictionary(
+            Type=Name("/Annot"), Subtype=Name("/Widget"),
+            Rect=Array([72, 600, 200, 620]), Parent=parent, P=pdf.pages[0].obj,
+        ))
+        w2 = pdf.make_indirect(Dictionary(
+            Type=Name("/Annot"), Subtype=Name("/Widget"),
+            Rect=Array([72, 600, 200, 620]), Parent=parent, P=pdf.pages[1].obj,
+        ))
+        parent[Name("/Kids")] = Array([w1, w2])
+        pdf.pages[0].obj[Name("/Annots")] = Array([w1])
+        pdf.pages[1].obj[Name("/Annots")] = Array([w2])
+        pdf.Root[Name("/AcroForm")] = Dictionary(Fields=Array([parent]))
+        pdf.save(form_pdf)
+
+    with pytest.raises(SplitRefusal) as exc_form:
+        split_pdf_info({"path": str(form_pdf)})
+    assert exc_form.value.code == "SPLIT_UNSUPPORTED_FORM"
+
+    # (b) 2-page PDF with comment on page 2 and /IRT reply on page 1 -> zero leak of page 2 text
+    reply_pdf = tmp_path / "cross_reply.pdf"
+    with pikepdf.open(base) as pdf:
+        p2_comment = pdf.make_indirect(Dictionary(
+            Type=Name("/Annot"), Subtype=Name("/Text"),
+            Rect=Array([72, 600, 92, 620]),
+            Contents=String("SECRET_PAGE_2_COMMENT"),
+            P=pdf.pages[1].obj,
+        ))
+        p1_reply = pdf.make_indirect(Dictionary(
+            Type=Name("/Annot"), Subtype=Name("/Text"),
+            Rect=Array([72, 600, 92, 620]),
+            Contents=String("Page 1 reply text"),
+            IRT=p2_comment, RT=Name("/R"),
+            P=pdf.pages[0].obj,
+        ))
+        p1_local_reply = pdf.make_indirect(Dictionary(
+            Type=Name("/Annot"), Subtype=Name("/Text"),
+            Rect=Array([100, 600, 120, 620]),
+            Contents=String("Page 1 local follow-up"),
+            IRT=p1_reply, RT=Name("/R"),
+            P=pdf.pages[0].obj,
+        ))
+        pdf.pages[0].obj[Name("/Annots")] = Array([p1_reply, p1_local_reply])
+        pdf.pages[1].obj[Name("/Annots")] = Array([p2_comment])
+        pdf.save(reply_pdf)
+
+    out_dir = tmp_path / "out_reply"
+    out_dir.mkdir()
+    info = split_pdf_info({"path": str(reply_pdf)})
+    prev = split_pdf(
+        {"path": str(reply_pdf), "source_sha256": info["source_sha256"], "mode": "every_n", "pages_per_part": 1, "output_dir": str(out_dir)},
+        apply=False,
+    )
+    assert any("reply link" in w.lower() and "detach" in w.lower() for w in prev["warnings"])
+    applied = split_pdf(
+        {
+            "path": str(reply_pdf), "source_sha256": info["source_sha256"],
+            "mode": "every_n", "pages_per_part": 1, "output_dir": str(out_dir),
+            "preview_id": prev["preview_id"],
+        },
+        apply=True,
+    )
+    p1_bytes = Path(applied["outputs"][0]["path"]).read_bytes()
+    assert b"SECRET_PAGE_2_COMMENT" not in p1_bytes
+    with pikepdf.open(applied["outputs"][0]["path"]) as p1:
+        p1_annots = list(p1.pages[0].obj.get(Name("/Annots"), []))
+        assert len(p1_annots) == 2
+        assert Name("/IRT") not in p1_annots[0]
+        assert p1_annots[1][Name("/IRT")].objgen == p1_annots[0].objgen
+        assert not any(
+            isinstance(obj, Dictionary) and obj.get(Name("/Contents")) == String("SECRET_PAGE_2_COMMENT")
+            for obj in p1.objects
+        )
+
+
+# ---------------------------------------------------------------- SPL-3: named destinations
+def test_spl3_named_destinations_names_tree_and_legacy_dict(tmp_path: Path):
+    base = _make_multipage_pdf(tmp_path / "named_base.pdf", count=4)
+    named_pdf = tmp_path / "named_dests.pdf"
+    with pikepdf.open(base) as pdf:
+        # /Names /Dests tree + legacy /Dests dictionary
+        d1 = Array([pdf.pages[0].obj, Name("/Fit")])
+        d2 = Dictionary(D=Array([pdf.pages[1].obj, Name("/Fit")]))
+        d3 = Array([pdf.pages[2].obj, Name("/Fit")])
+        pdf.Root[Name("/Names")] = Dictionary(
+            Dests=Dictionary(Names=Array([String("chap1"), d1, String("sub2"), d2]))
+        )
+        pdf.Root[Name("/Dests")] = Dictionary(chap2=d3)
+
+        bm1 = pdf.make_indirect(Dictionary(Title=String("Chapter One"), Dest=String("chap1")))
+        bm2 = pdf.make_indirect(Dictionary(Title=String("Chapter Two"), A=Dictionary(S=Name("/GoTo"), D=Name("/chap2"))))
+        bm1[Name("/Next")] = bm2
+        bm2[Name("/Prev")] = bm1
+        pdf.Root[Name("/Outlines")] = pdf.make_indirect(Dictionary(Type=Name("/Outlines"), First=bm1, Last=bm2, Count=2))
+        bm1[Name("/Parent")] = pdf.Root[Name("/Outlines")]
+        bm2[Name("/Parent")] = pdf.Root[Name("/Outlines")]
+
+        intra_link = pdf.make_indirect(Dictionary(
+            Type=Name("/Annot"), Subtype=Name("/Link"),
+            Rect=Array([72, 620, 200, 640]),
+            A=Dictionary(S=Name("/GoTo"), D=String("sub2")),
+            P=pdf.pages[0].obj,
+        ))
+        remote_link = pdf.make_indirect(Dictionary(
+            Type=Name("/Annot"), Subtype=Name("/Link"),
+            Rect=Array([72, 580, 200, 600]),
+            A=Dictionary(S=Name("/GoToR"), F=String("other.pdf"), D=Array([0, Name("/Fit")])),
+            P=pdf.pages[0].obj,
+        ))
+        pdf.pages[0].obj[Name("/Annots")] = Array([intra_link, remote_link])
+        pdf.save(named_pdf)
+
+    out_dir = tmp_path / "out_named"
+    out_dir.mkdir()
+    info = split_pdf_info({"path": str(named_pdf)})
+    assert [(b["title"], b["page"]) for b in info["top_level_bookmarks"]] == [("Chapter One", 1), ("Chapter Two", 3)]
+    prev = split_pdf(
+        {"path": str(named_pdf), "source_sha256": info["source_sha256"], "mode": "bookmarks", "output_dir": str(out_dir)},
+        apply=False,
+    )
+    assert [p["page_indices"] for p in prev["parts"]] == [[0, 1], [2, 3]]
+    assert prev["kept_links"] == 1
+    assert prev["omitted_links"] == 1
+    assert prev["omitted_bookmarks"] == 0
+
+    applied = split_pdf(
+        {
+            "path": str(named_pdf), "source_sha256": info["source_sha256"],
+            "mode": "bookmarks", "output_dir": str(out_dir), "preview_id": prev["preview_id"],
+        },
+        apply=True,
+    )
+    with pikepdf.open(applied["outputs"][0]["path"]) as p1:
+        annots = list(p1.pages[0].obj.get(Name("/Annots"), []))
+        assert len(annots) == 1
+        assert annots[0][Name("/A")][Name("/S")] == Name("/GoTo")
+        assert annots[0][Name("/A")][Name("/D")][0].objgen == p1.pages[1].obj.objgen
+        with p1.open_outline() as ol:
+            assert [it.title for it in ol.root] == ["Chapter One"]
+
+
+# ---------------------------------------------------------------- SPL-4: accurate bookmark loss counts
+def test_spl4_three_chapters_reports_zero_lost_bookmarks(tmp_path: Path):
+    src = _make_multipage_pdf(
+        tmp_path / "three_chapters.pdf",
+        count=3,
+        bookmarks=[("Chapter 1", 0), ("Chapter 2", 1), ("Chapter 3", 2)],
+    )
+    out_dir = tmp_path / "out_ch"
+    out_dir.mkdir()
+    info = split_pdf_info({"path": str(src)})
+    prev = split_pdf(
+        {"path": str(src), "source_sha256": info["source_sha256"], "mode": "bookmarks", "output_dir": str(out_dir)},
+        apply=False,
+    )
+    assert len(prev["parts"]) == 3
+    assert prev["kept_bookmarks"] == 3
+    assert prev["omitted_bookmarks"] == 0
+    assert all(p["omitted_bookmarks"] == 0 for p in prev["parts"])
+    assert not any("bookmark" in w.lower() and "removed" in w.lower() for w in prev["warnings"])
+
+    # Now add one unlinked bookmark -> exactly 1 lost bookmark reported
+    with_dead = tmp_path / "three_plus_dead.pdf"
+    with pikepdf.open(src) as pdf:
+        with pdf.open_outline() as ol:
+            ol.root.append(OutlineItem("No Destination"))
+        pdf.save(with_dead)
+    info2 = split_pdf_info({"path": str(with_dead)})
+    prev2 = split_pdf(
+        {"path": str(with_dead), "source_sha256": info2["source_sha256"], "mode": "bookmarks", "output_dir": str(out_dir)},
+        apply=False,
+    )
+    assert prev2["kept_bookmarks"] == 3
+    assert prev2["omitted_bookmarks"] == 1
+    assert any("1 bookmark(s) have no page destination" in w for w in prev2["warnings"])
+
+
+# ---------------------------------------------------------------- SPL-5: loss disclosures
+def test_spl5_discloses_tag_and_attachment_loss(tmp_path: Path):
+    base = _make_multipage_pdf(tmp_path / "loss_base.pdf", count=2)
+    tagged_att = tmp_path / "tagged_attached.pdf"
+    with pikepdf.open(base) as pdf:
+        pdf.Root[Name("/StructTreeRoot")] = pdf.make_indirect(Dictionary(Type=Name("/StructTreeRoot"), K=Array()))
+        pdf.Root[Name("/MarkInfo")] = Dictionary(Marked=True)
+        ef_stream = pdf.make_stream(b"synthetic attachment")
+        filespec = pdf.make_indirect(Dictionary(Type=Name("/Filespec"), F=String("note.txt"), EF=Dictionary(F=ef_stream)))
+        pdf.Root[Name("/Names")] = Dictionary(EmbeddedFiles=Dictionary(Names=Array([String("note.txt"), filespec])))
+        pdf.save(tagged_att)
+
+    info = split_pdf_info({"path": str(tagged_att)})
+    assert info["has_structure_tags"] is True
+    assert info["has_attachments"] is True
+    assert any("accessibility" in w.lower() or "structure tags" in w.lower() for w in info["warnings"])
+    assert any("attachment" in w.lower() for w in info["warnings"])
+
+    out_dir = tmp_path / "out_loss"
+    out_dir.mkdir()
+    prev = split_pdf(
+        {"path": str(tagged_att), "source_sha256": info["source_sha256"], "mode": "every_n", "pages_per_part": 1, "output_dir": str(out_dir)},
+        apply=False,
+    )
+    assert prev["has_structure_tags"] is True
+    assert prev["has_attachments"] is True
+    assert any("structure tags" in w.lower() for w in prev["warnings"])
+    assert any("attachment" in w.lower() for w in prev["warnings"])
+
+
+# ---------------------------------------------------------------- SPL-6: exclusive publish on all OSes
+def test_spl6_publish_uses_exclusive_helper_and_rolls_back_on_race(tmp_path: Path, monkeypatch):
+    from workpaper_engine import split_pdf as split_mod
+
+    out_dir = tmp_path / "out_excl"
+    out_dir.mkdir()
+    calls: list[Path] = []
+    real_pub = split_mod._publish_exclusively
+
+    def spy_publish(tmp: str, dst: Path) -> None:
+        calls.append(dst)
+        if len(calls) == 2:
+            raise FileExistsError("Simulated concurrent file creation")
+        real_pub(tmp, dst)
+
+    monkeypatch.setattr(split_mod, "_publish_exclusively", spy_publish)
+    with pytest.raises(SplitRefusal) as exc:
+        split_mod._publish_all_or_nothing(
+            out_dir,
+            [("01_a.pdf", b"%PDF-1.7\n1"), ("02_b.pdf", b"%PDF-1.7\n2")],
+            before_commit=lambda: None,
+        )
+    assert exc.value.code == "SPLIT_OUTPUT_EXISTS"
+    assert len(calls) == 2
+    assert list(out_dir.iterdir()) == []
+
+
+# ---------------------------------------------------------------- SPL-7: direct /V signatures
+def test_spl7_refuses_direct_v_signatures_inherited_and_widgetless(tmp_path: Path):
+    base = _make_multipage_pdf(tmp_path / "sig_base.pdf", count=2)
+
+    # (a) Widget inheriting /FT /Sig from parent with direct /V dictionary
+    inh_sig = tmp_path / "sig_inherited_direct_v.pdf"
+    with pikepdf.open(base) as pdf:
+        direct_v = Dictionary(Filter=Name("/Adobe.PPKLite"), SubFilter=Name("/adbe.pkcs7.detached"), Contents=String(b"\x01\x02"))
+        parent = pdf.make_indirect(Dictionary(FT=Name("/Sig"), T=String("Signature1"), V=direct_v))
+        widget = pdf.make_indirect(Dictionary(
+            Type=Name("/Annot"), Subtype=Name("/Widget"),
+            Rect=Array([72, 100, 200, 140]), Parent=parent, P=pdf.pages[0].obj,
+        ))
+        parent[Name("/Kids")] = Array([widget])
+        pdf.pages[0].obj[Name("/Annots")] = Array([widget])
+        pdf.Root[Name("/AcroForm")] = Dictionary(Fields=Array([parent]))
+        pdf.save(inh_sig)
+
+    with pytest.raises(SplitRefusal) as exc_a:
+        split_pdf_info({"path": str(inh_sig)})
+    assert exc_a.value.code == "SPLIT_SIGNED_PDF"
+
+    # (b) Signature field in /AcroForm /Fields with direct /V and NO page widget
+    nowidget_sig = tmp_path / "sig_nowidget_direct_v.pdf"
+    with pikepdf.open(base) as pdf:
+        direct_v = Dictionary(Filter=Name("/Adobe.PPKLite"), Contents=String(b"\x01\x02"))
+        field = pdf.make_indirect(Dictionary(FT=Name("/Sig"), T=String("HiddenSig"), V=direct_v))
+        pdf.Root[Name("/AcroForm")] = Dictionary(Fields=Array([field]))
+        pdf.save(nowidget_sig)
+
+    with pytest.raises(SplitRefusal) as exc_b:
+        split_pdf_info({"path": str(nowidget_sig)})
+    assert exc_b.value.code == "SPLIT_SIGNED_PDF"

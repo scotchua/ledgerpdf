@@ -316,9 +316,15 @@ export function registerSplitPdfIpc(deps: SplitPdfMainDependencies): void {
         const canonicalDir = resolveApprovedOutputPath(item.params.output_dir, roots, 'dir', {
           allowExistingDirSymlink: false
         })
+        const resolvedMeta = {
+          sourceName: path.basename(canonicalPdf),
+          sourcePath: canonicalPdf,
+          outputDirName: path.basename(canonicalDir) || canonicalDir,
+          outputDirPath: canonicalDir
+        }
         const sha = sha256File(canonicalPdf)
         if (sha.toLowerCase() !== item.params.expected_sha256.toLowerCase()) {
-          views.push({ item, expired: false, freshError: safeSplitErrorMessage('SPLIT_SOURCE_CHANGED') })
+          views.push({ item, ...resolvedMeta, expired: false, freshError: safeSplitErrorMessage('SPLIT_SOURCE_CHANGED') })
           continue
         }
         const res = await deps.runEngine({
@@ -331,13 +337,13 @@ export function registerSplitPdfIpc(deps: SplitPdfMainDependencies): void {
           output_dir: canonicalDir
         })
         if (!res.ok) {
-          views.push({ item, expired: false, freshError: safeSplitErrorMessage(res.error) })
+          views.push({ item, ...resolvedMeta, expired: false, freshError: safeSplitErrorMessage(res.error) })
           continue
         }
         const preview = splitPreviewResultSchema.parse(res.result)
         const digest = splitProposalDigest(item, preview)
         shownHandoffs.set(item.id, { digest, preview })
-        views.push({ item, expired: false, freshPreview: preview, freshDigest: digest })
+        views.push({ item, ...resolvedMeta, expired: false, freshPreview: preview, freshDigest: digest })
       } catch (err) {
         views.push({ item, expired: false, freshError: safeSplitErrorMessage(err) })
       }

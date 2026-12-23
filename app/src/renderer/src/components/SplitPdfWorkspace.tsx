@@ -355,13 +355,37 @@ export function SplitPdfWorkspace({ onClose }: { onClose: () => void }): React.J
                   <strong>{view.item.params.mode === 'bookmarks' ? 'By bookmarks' : `Every ${view.item.params.pages_per_part} page(s)`}</strong>
                   {' — '}{view.item.reason}
                 </div>
+                {view.sourceName && (
+                  <p className="split-pdf-meta split-pdf-handoff-source">
+                    <strong>Source PDF:</strong> {view.sourceName}{' '}
+                    <span className="mono">({view.sourcePath})</span>
+                  </p>
+                )}
+                {view.outputDirName && (
+                  <p className="split-pdf-meta split-pdf-handoff-dir">
+                    <strong>Output folder:</strong> {view.outputDirName}{' '}
+                    <span className="mono">({view.outputDirPath})</span>
+                  </p>
+                )}
                 {view.freshError && <p className="split-pdf-error">{view.freshError}</p>}
                 {view.freshPreview && (
                   <>
                     <p className="split-pdf-meta">
-                      {view.freshPreview.parts.length} file(s)
+                      {view.freshPreview.parts.length} file(s) · Links removed: {view.freshPreview.omitted_links} · Bookmarks removed: {view.freshPreview.omitted_bookmarks}
                       {view.freshPreview.will_strip_binder_session ? ' · Strips editable binder session' : ''}
                     </p>
+                    <ul className="split-pdf-handoff-files">
+                      {view.freshPreview.parts.map((p) => (
+                        <li key={p.part_index} className="mono">
+                          {p.filename} (pages {p.page_range_display})
+                        </li>
+                      ))}
+                    </ul>
+                    {view.freshPreview.warnings.length > 0 && (
+                      <ul className="split-pdf-warnings split-pdf-handoff-warnings">
+                        {view.freshPreview.warnings.map((w, i) => <li key={i}>{w}</li>)}
+                      </ul>
+                    )}
                     {view.freshPreview.will_strip_binder_session && (
                       <label className="split-pdf-confirm-strip">
                         <input

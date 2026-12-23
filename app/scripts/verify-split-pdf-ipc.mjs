@@ -159,6 +159,13 @@ export_binder({
   assert.equal(listed.ok, true)
   const view = listed.views.find((v) => v.item.id === item.id)
   assert.ok(view && view.freshDigest && view.freshPreview?.will_strip_binder_session === true)
+  // SPL-2: handoff view carries resolved source PDF, output dir, file list, and warnings
+  assert.equal(view.sourceName, 'binder.pdf')
+  assert.equal(view.sourcePath, binderPath)
+  assert.equal(view.outputDirName, 'out-handoff')
+  assert.equal(view.outputDirPath, hDir)
+  assert.equal(view.freshPreview.parts.length, 2)
+  assert.ok(view.freshPreview.warnings.length >= 1)
 
   // Wrong digest rejected
   const badDigest = await call('handoffResolve', item.id, 'approved', '0'.repeat(64), true)

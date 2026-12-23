@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+from hashlib import sha256
+import json
 from pathlib import Path
 import os
 import shutil
@@ -76,17 +79,43 @@ def main() -> int:
         src_pdf = work / "sample.pdf"
         binder_pdf = work / "open-binder.pdf"
         out_dir = work / "out"
+        handoff_dir = work / "handoff-out"
+        handoff_file = work / "split-handoffs.json"
+        fake_home = work / "home"
         userdata = work / "userdata"
         out_dir.mkdir()
+        handoff_dir.mkdir()
         userdata.mkdir()
+        roots_dir = fake_home / "Library" / "Application Support" / "workpaper-binder" if sys.platform == "darwin" else fake_home / ".config" / "workpaper-binder"
+        roots_dir.mkdir(parents=True)
+        (roots_dir / "agent-roots.json").write_text(json.dumps({"roots": [str(work.resolve())]}), encoding="utf-8")
         make_fixture(src_pdf, binder_pdf)
         orig_bytes = src_pdf.read_bytes()
+        src_sha = sha256(orig_bytes).hexdigest()
+        handoff_item = [{
+            "id": "sph_desktop_test",
+            "status": "pending",
+            "params": {
+                "path": str(src_pdf.resolve()),
+                "output_dir": str(handoff_dir.resolve()),
+                "mode": "bookmarks",
+                "pages_per_part": None,
+                "prefix": "",
+                "expected_sha256": src_sha,
+            },
+            "reason": "Review split proposal before running",
+            "proposedAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        }]
+        handoff_file.write_text(json.dumps(handoff_item), encoding="utf-8")
 
         with hidden_electron(
             APP,
             binder_pdf,
             userdata,
             extra_env={
+                "HOME": str(fake_home),
+                "XDG_CONFIG_HOME": str(fake_home / ".config"),
+                "WPT_SPLIT_PDF_HANDOFF_FILE": str(handoff_file),
                 "WPT_TEST_SPLIT_OPEN_PDF": str(src_pdf),
                 "WPT_TEST_SPLIT_OUTPUT_DIR": str(out_dir),
             },
@@ -99,9 +128,19 @@ def main() -> int:
             dialog = page.locator(".split-pdf-dialog")
             dialog.wait_for(timeout=10000)
 
+            # SPL-2: verify the agent proposal card displays source PDF, output folder, file list, and warnings
+            card = page.locator(".split-pdf-handoff-card")
+            card.wait_for(timeout=20000)
+            card.locator(".split-pdf-handoff-files li").first.wait_for(timeout=20000)
+            card_text = card.inner_text()
+            assert "sample.pdf" in card_text, f"Missing source PDF name in proposal card: {card_text}"
+            assert "handoff-out" in card_text, f"Missing output folder name in proposal card: {card_text}"
+            assert card.locator(".split-pdf-handoff-files li").count() == 2, f"Expected 2 planned files in card: {card_text}"
+            assert "cross-part link" in card_text.lower(), f"Missing preview warning in proposal card: {card_text}"
+
             page.locator(".split-pdf-choose-src").click()
-            page.locator(".split-pdf-meta").wait_for(timeout=15000)
-            assert "4 page(s)" in page.locator(".split-pdf-meta").inner_text()
+            page.locator(".split-pdf-controls .split-pdf-meta").wait_for(timeout=15000)
+            assert "4 page(s)" in page.locator(".split-pdf-controls .split-pdf-meta").inner_text()
 
             page.locator(".split-pdf-choose-dir").click()
             page.wait_for_function(

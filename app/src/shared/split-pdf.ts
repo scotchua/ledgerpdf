@@ -15,6 +15,8 @@ export const splitInfoSchema = z.object({
   labels: z.array(z.string()),
   top_level_bookmarks: z.array(splitBookmarkSchema),
   has_binder_session: z.boolean(),
+  has_structure_tags: z.boolean().optional(),
+  has_attachments: z.boolean().optional(),
   warnings: z.array(z.string())
 })
 
@@ -52,6 +54,8 @@ export const splitPreviewResultSchema = z.object({
   warnings: z.array(z.string()),
   has_binder_session: z.boolean(),
   will_strip_binder_session: z.boolean(),
+  has_structure_tags: z.boolean().optional(),
+  has_attachments: z.boolean().optional(),
   kept_links: z.number().int().nonnegative(),
   omitted_links: z.number().int().nonnegative(),
   kept_bookmarks: z.number().int().nonnegative(),
@@ -110,6 +114,10 @@ export interface SplitPdfHandoffItem {
 
 export interface SplitPdfHandoffView {
   item: SplitPdfHandoffItem
+  sourceName?: string
+  sourcePath?: string
+  outputDirName?: string
+  outputDirPath?: string
   freshPreview?: SplitPreviewResult
   freshDigest?: string
   freshError?: string
@@ -142,6 +150,8 @@ export function safeSplitErrorMessage(raw: unknown): string {
       return 'Split output verification failed; no files were written.'
     case 'SPLIT_UNSUPPORTED_PDF':
       return 'This PDF cannot be split safely. Choose an ordinary unencrypted PDF (1–500 pages).'
+    case 'SPLIT_UNSUPPORTED_FORM':
+      return 'This PDF contains interactive form fields. Splitting a fillable form is not supported because shared fields can carry data across pages; flatten a copy first.'
     case 'BINDER_APPROVAL_REQUIRED':
       return 'Splitting a LedgerPDF binder strips its editable session. Submit a handoff proposal for human approval in the desktop app.'
     case 'PREVIEW_NOT_FOUND':
