@@ -7,6 +7,13 @@ Versioning once a stable compatibility promise is published.
 
 ### Added
 
+- **Edit PDF (Native Workspace).** Edit a paragraph and it rewraps in its own
+  column with the original font, size and color. Add text boxes, images and
+  shapes, and move, align or reorder them. Tagged PDFs keep a consistent
+  structure. Every edit is previewed and saved as a new file, and a save is
+  refused if another page changed, the new text does not read back, or it cannot
+  be seen. An edit that touches a figure linked to a tape needs your approval,
+  including when an agent asks. See `docs/native-editor/KNOWN-LIMITATIONS.md`.
 - **Ask me before each change**, in Agent access. When it is on, every change an
   agent makes to the open binder waits. A card names the agent, says what the
   change would do and on which page, and you approve or reject that one change.
