@@ -1,12 +1,42 @@
-import { createHash } from 'node:crypto'
+/**
+ * Public MCP tools for LedgerPDF's advanced native PDF editor.
+ *
+ * Security & authorization contract matching Document Production on main:
+ * - Every source PDF, image asset, and output PDF is resolved via `resolveApprovedReadFile`
+ *   / `resolveApprovedOutputPath` against live `readAgentRootsSync()` (refusing relative paths,
+ *   outside-root paths, escaping symlinks, dangling symlinks, and existing outputs).
+ * - `pdf_preview_*` runs a real dry-run preview and issues a server-held single-use random
+ *   `previewId` (`mcpprev_<uuid>`, 15-min TTL) binding exact raw/resolved paths and input hashes.
+ * - `pdf_apply_*` consumes `previewId` BEFORE executing, re-verifies every raw path inside live
+ *   approved roots and every source/image SHA-256 right before publishing, and refuses unknown,
+ *   forged, expired, or reused preview IDs.
+ * - Agents CANNOT self-approve evidence-impacting edits (where `invalidatedLinkCount > 0`) by
+ *   passing a flag; those MUST go through `pdf_handoff_propose` and human approval in the
+ *   LedgerPDF desktop app.
+ */
+
+import { createHash, randomUUID } from 'node:crypto'
 import { readFileSync, statSync } from 'node:fs'
+import path from 'node:path'
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { z } from 'zod'
+import { readAgentRootsSync } from '../shared/agent-roots'
+import {
+  mutateNativeEditorHandoffs,
+  reconcileInterruptedNativeEditorHandoffs,
+  type NativeEditorHandoffItem
+} from '../shared/native-editor-handoff'
+import {
+  resolveApprovedOutputPath,
+  resolveApprovedReadFile,
+  sha256File
+} from '../shared/production-paths'
 import {
   assertLiveEndpointUnchanged,
   assertNoActiveLiveEndpoint,
   cleanupEditCopyStage,
   createEditCopyStage,
+  isEditCopyStagePath,
   publishEditCopyStage,
   sha256FileSync
 } from './edit-copy-file'
@@ -22,10 +52,7 @@ export interface NativeEditorMcpDeps {
 
 const pdfPathSchema = z.string().min(1).max(4096)
 const shaSchema = z.string().regex(/^[0-9a-f]{64}$/i, 'Expected 64-character hex SHA-256')
-const previewIdSchema = z
-  .string()
-  .regex(/^[0-9a-f]{16,64}$/i, 'Expected valid previewId')
-  .transform((v) => v.toLowerCase())
+const mcpPreviewIdSchema = z.string().regex(/^mcpprev_[0-9a-f-]{36}$/i, 'Expected server-issued previewId')
 const pageNumberSchema = z.number().int().min(1).max(50_000)
 
 const rectTupleSchema = z
@@ -262,6 +289,8 @@ const objectOpSchema = z.discriminatedUnion('kind', [
   })
 ])
 
+const anyNativeOpSchema = z.union([paragraphOpSchema, textBoxOpSchema, objectOpSchema])
+
 function okText(payload: unknown) {
   return { content: [{ type: 'text' as const, text: JSON.stringify({ ok: true, result: payload }, null, 2) }] }
 }
@@ -300,133 +329,212 @@ function stripImages(value: unknown): Record<string, unknown> {
   return cleaned && typeof cleaned === 'object' && !Array.isArray(cleaned) ? (cleaned as Record<string, unknown>) : {}
 }
 
-export function computeApprovalBinding(expectedSha256: string, previewId: string, canonicalOutputPath: string): string {
-  return createHash('sha256')
-    .update(`${expectedSha256.toLowerCase()}:${previewId.toLowerCase()}:${canonicalOutputPath}`, 'utf8')
-    .digest('hex')
-}
-
 function sameIdentity(file: string, dev: number, ino: number): boolean {
   const info = statSync(file)
   return info.dev === dev && info.ino === ino
 }
 
 const MAX_MCP_IMAGE_BYTES = 16 * 1024 * 1024
+const PREVIEW_TTL_MS = 15 * 60 * 1000
 
-interface PreviewRecord {
+function resolvePdfInput(raw: string, roots: string[]): string {
+  const resolved = resolveApprovedReadFile(raw, roots)
+  if (isEditCopyStagePath(raw) || isEditCopyStagePath(resolved)) {
+    throw new Error('Private PDF preparation files cannot be selected.')
+  }
+  if (!/\.pdf$/i.test(resolved)) {
+    throw new Error('INVALID_SOURCE: Expected a regular PDF file.')
+  }
+  return resolved
+}
+
+function resolveImageInput(raw: string, roots: string[]): string {
+  const resolved = resolveApprovedReadFile(raw, roots)
+  if (!/\.(png|jpe?g)$/i.test(resolved)) {
+    throw new Error('INVALID_IMAGE: Expected a regular PNG or JPEG file.')
+  }
+  return resolved
+}
+
+function resolvePdfOutput(raw: string, sourceResolved: string, roots: string[]): string {
+  const resolved = resolveApprovedOutputPath(raw, roots, 'file')
+  if (!/\.pdf$/i.test(resolved)) {
+    throw new Error('INVALID_OUTPUT: Destination must end in .pdf.')
+  }
+  if (resolved === sourceResolved) {
+    throw new Error('OVERWRITE_REFUSED: Output path must differ from the source PDF.')
+  }
+  return resolved
+}
+
+interface RawPair {
+  raw: string
+  resolved: string
+  sha256: string
+  dev: number
+  ino: number
+}
+
+interface HeldMcpPreview {
   previewId: string
-  expectedSha256: string
+  enginePreviewId: string
+  family: 'paragraph' | 'textbox' | 'object'
+  sourcePair: RawPair
+  imagePairs: RawPair[]
   pageNumber: number
   editedSha256: string
-  imageSha256s: string[]
-  used: boolean
+  operations: Array<Record<string, unknown>>
+  invalidatedLinkCount: number
+  createdAt: number
 }
 
 export function registerNativeEditorTools({
   registerTool,
-  sourcePath,
-  assetPath,
-  outputPath,
   live
 }: NativeEditorMcpDeps): void {
   const LIVE_REFUSAL = 'Native PDF editing is unavailable while live desktop binder access is active.'
-  const issuedPreviews = new Map<string, PreviewRecord>()
+  const heldPreviews = new Map<string, HeldMcpPreview>()
+
+  function prepareImageOps(rawOps: Array<Record<string, unknown>>, roots: string[]): {
+    engineOps: Array<Record<string, unknown>>
+    imagePairs: RawPair[]
+  } {
+    const engineOps: Array<Record<string, unknown>> = []
+    const imagePairs: RawPair[] = []
+    for (const op of rawOps) {
+      if (op.kind === 'insert_image') {
+        const rawImg = String(op.imagePath ?? '')
+        const resolvedImg = resolveImageInput(rawImg, roots)
+        const st = statSync(resolvedImg)
+        if (!st.isFile() || st.size <= 0 || st.size > MAX_MCP_IMAGE_BYTES) {
+          throw new Error('INVALID_IMAGE_SIZE: Image file is empty or exceeds 16 MiB limit.')
+        }
+        const buf = readFileSync(resolvedImg)
+        if (buf.length <= 0 || buf.length > MAX_MCP_IMAGE_BYTES) {
+          throw new Error('INVALID_IMAGE_SIZE: Image file is empty or exceeds 16 MiB limit.')
+        }
+        const imgSha = createHash('sha256').update(buf).digest('hex')
+        imagePairs.push({ raw: rawImg, resolved: resolvedImg, sha256: imgSha, dev: st.dev, ino: st.ino })
+        const rest = { ...op }
+        delete rest.imagePath
+        engineOps.push({ ...rest, imageBase64: buf.toString('base64'), imageSha256: imgSha })
+      } else {
+        engineOps.push({ ...op })
+      }
+    }
+    return { engineOps, imagePairs }
+  }
 
   async function runValidatedPreview(
+    family: 'paragraph' | 'textbox' | 'object',
     requestedPath: string,
     pageNumber: number,
     expectedSha256: string,
-    operations: Array<Record<string, unknown>>,
-    acknowledgeEvidenceImpact = false
+    rawOps: Array<Record<string, unknown>>
   ) {
-    const source = sourcePath(requestedPath)
+    const roots = readAgentRootsSync()
+    const source = resolvePdfInput(requestedPath, roots)
     const expected = expectedSha256.toLowerCase()
     const info = statSync(source)
     if (sha256FileSync(source) !== expected) {
-      throw new Error('Source PDF changed since inspection. Inspect again before previewing.')
+      throw new Error('SOURCE_CHANGED: Source PDF changed since inspection. Inspect again before previewing.')
     }
+    const { engineOps, imagePairs } = prepareImageOps(rawOps, roots)
     const res = await runEngine({
       cmd: 'native_edit_preview',
       path: source,
       expectedSha256: expected,
       pageIndex: pageNumber - 1,
-      operations,
-      ...(acknowledgeEvidenceImpact ? { acknowledgeEvidenceImpact: true } : {})
+      operations: engineOps
     })
     if (!res.ok || !res.result || typeof res.result !== 'object') {
       throw new Error(res.error || 'Native preview failed')
     }
     const cleaned = stripImages(res.result)
-    const previewId = String(cleaned.previewId ?? '').toLowerCase()
+    const enginePreviewId = String(cleaned.previewId ?? '').toLowerCase()
     const resultSha = String(cleaned.sha256 ?? '').toLowerCase()
     const editedSha256 = String(cleaned.editedSha256 ?? '').toLowerCase()
-    if (!/^[0-9a-f]{16,64}$/.test(previewId) || resultSha !== expected) {
+    if (!/^[0-9a-f]{16,64}$/.test(enginePreviewId) || resultSha !== expected) {
       throw new Error('Engine returned invalid preview metadata or mismatched source digest.')
     }
-    if (sourcePath(requestedPath) !== source || !sameIdentity(source, info.dev, info.ino) || sha256FileSync(source) !== expected) {
-      throw new Error('Source PDF changed during preview. Inspect again.')
+    if (resolvePdfInput(requestedPath, readAgentRootsSync()) !== source || !sameIdentity(source, info.dev, info.ino) || sha256FileSync(source) !== expected) {
+      throw new Error('SOURCE_CHANGED: Source PDF changed during preview. Inspect again.')
     }
-    const imgShas = operations
-      .map((op) => (typeof op.imageSha256 === 'string' ? op.imageSha256.toLowerCase() : ''))
-      .filter(Boolean)
-    issuedPreviews.set(previewId, {
+    const evidenceImpact = (cleaned.evidenceImpact ?? {}) as { invalidatedLinkCount?: number }
+    const invalidatedLinkCount = Number(evidenceImpact.invalidatedLinkCount ?? 0)
+    const previewId = `mcpprev_${randomUUID()}`
+
+    heldPreviews.set(previewId, {
       previewId,
-      expectedSha256: expected,
+      enginePreviewId,
+      family,
+      sourcePair: { raw: requestedPath, resolved: source, sha256: expected, dev: info.dev, ino: info.ino },
+      imagePairs,
       pageNumber,
       editedSha256,
-      imageSha256s: imgShas,
-      used: false
+      operations: engineOps,
+      invalidatedLinkCount,
+      createdAt: Date.now()
     })
-    return { ...cleaned, previewId, sourceCanonicalDir: source }
+    return {
+      ...cleaned,
+      previewId,
+      requiresUserConfirmation: true,
+      requiresDesktopApproval: invalidatedLinkCount > 0
+    }
   }
 
-  async function runConfirmedApply(opts: {
-    requestedPath: string
-    pageNumber: number
-    expectedSha256: string
-    previewId: string
-    requestedOutput: string
-    userApproved: boolean
-    approvalBinding: string
-    operations: Array<Record<string, unknown>>
-    acknowledgeEvidenceImpact?: boolean
-  }) {
-    if (live()) throw new Error(LIVE_REFUSAL)
-    if (opts.userApproved !== true) {
-      throw new Error('Caller-asserted confirmation (userApproved=true) and exact approvalBinding are required.')
+  async function runConfirmedApply(
+    family: 'paragraph' | 'textbox' | 'object',
+    opts: {
+      previewId: string
+      expectedSha256: string
+      requestedOutput: string
     }
-    const source = sourcePath(opts.requestedPath)
-    const destination = outputPath(opts.requestedOutput, source)
-    const expected = opts.expectedSha256.toLowerCase()
-    const previewId = opts.previewId.toLowerCase()
-    const expectedBinding = computeApprovalBinding(expected, previewId, destination)
-    if (opts.approvalBinding.toLowerCase() !== expectedBinding) {
+  ) {
+    if (live()) throw new Error(LIVE_REFUSAL)
+    const held = heldPreviews.get(opts.previewId)
+    if (!held) {
+      throw new Error('INVALID_PREVIEW: Unknown or already-used previewId. Run preview first.')
+    }
+    if (held.family !== family) {
+      throw new Error('PREVIEW_MISMATCH: previewId does not belong to this editing tool.')
+    }
+    if (Date.now() - held.createdAt > PREVIEW_TTL_MS) {
+      heldPreviews.delete(opts.previewId)
+      throw new Error('PREVIEW_EXPIRED: Request a fresh preview before applying.')
+    }
+    if (held.sourcePair.sha256 !== opts.expectedSha256.toLowerCase()) {
+      throw new Error('SHA_MISMATCH: expectedSha256 does not match the previewed source PDF.')
+    }
+    if (held.invalidatedLinkCount > 0) {
       throw new Error(
-        'approvalBinding mismatch: confirmation must bind expectedSha256, previewId, and exact canonical output path.'
+        'EVIDENCE_APPROVAL_REQUIRED: This edit affects linked accounting evidence and cannot be self-approved by an agent. Use pdf_handoff_propose for human review in LedgerPDF.'
       )
     }
-    const prevRec = issuedPreviews.get(previewId)
-    if (prevRec) {
-      if (prevRec.used) {
-        throw new Error('PREVIEW_ALREADY_USED: This previewId has already been committed; generate a fresh preview.')
+
+    // Consume single-use previewId BEFORE executing (matches Document Production S7/C3).
+    heldPreviews.delete(opts.previewId)
+
+    // Re-resolve every input & output path against live approved roots and re-hash every file.
+    const roots = readAgentRootsSync()
+    const liveSource = resolvePdfInput(held.sourcePair.raw, roots)
+    if (liveSource !== held.sourcePair.resolved || !sameIdentity(liveSource, held.sourcePair.dev, held.sourcePair.ino)) {
+      throw new Error(`PATH_CHANGED: Source PDF path redirected after preview (${path.basename(held.sourcePair.raw)}).`)
+    }
+    if (sha256File(liveSource).toLowerCase() !== held.sourcePair.sha256) {
+      throw new Error('SOURCE_CHANGED: Source PDF changed after preview. Run preview again.')
+    }
+    for (const imgPair of held.imagePairs) {
+      const liveImg = resolveImageInput(imgPair.raw, roots)
+      if (liveImg !== imgPair.resolved || !sameIdentity(liveImg, imgPair.dev, imgPair.ino)) {
+        throw new Error(`PATH_CHANGED: Image path redirected after preview (${path.basename(imgPair.raw)}).`)
       }
-      if (prevRec.expectedSha256 !== expected || prevRec.pageNumber !== opts.pageNumber) {
-        throw new Error('PREVIEW_MISMATCH: Preview record does not match expected source digest or page number.')
-      }
-      const curImgShas = opts.operations
-        .map((op) => (typeof op.imageSha256 === 'string' ? op.imageSha256.toLowerCase() : ''))
-        .filter(Boolean)
-      if (
-        curImgShas.length !== prevRec.imageSha256s.length ||
-        curImgShas.some((h, i) => h !== prevRec.imageSha256s[i])
-      ) {
-        throw new Error('IMAGE_CHANGED: Selected image file changed on disk since preview. Preview again.')
+      if (sha256File(liveImg).toLowerCase() !== imgPair.sha256) {
+        throw new Error(`IMAGE_CHANGED: Image changed after preview (${path.basename(imgPair.raw)}).`)
       }
     }
-    const sourceInfo = statSync(source)
-    if (sha256FileSync(source) !== expected) {
-      throw new Error('Source PDF changed since preview. Run preview again.')
-    }
+    const destination = resolvePdfOutput(opts.requestedOutput, liveSource, roots)
 
     await assertNoActiveLiveEndpoint()
     const stage = createEditCopyStage(destination)
@@ -435,15 +543,14 @@ export function registerNativeEditorTools({
     try {
       const res = await runEngine({
         cmd: 'native_edit_apply',
-        path: source,
-        expectedSha256: expected,
-        pageIndex: opts.pageNumber - 1,
-        operations: opts.operations,
-        previewId,
+        path: liveSource,
+        expectedSha256: held.sourcePair.sha256,
+        pageIndex: held.pageNumber - 1,
+        operations: held.operations,
+        previewId: held.enginePreviewId,
         output: stage.file,
         actor: 'agent',
-        ...(prevRec?.editedSha256 ? { expectedEditedSha256: prevRec.editedSha256 } : {}),
-        ...(opts.acknowledgeEvidenceImpact ? { acknowledgeEvidenceImpact: true } : {})
+        ...(held.editedSha256 ? { expectedEditedSha256: held.editedSha256 } : {})
       })
       if (!res.ok) throw new Error(res.error || 'Native apply failed')
       result = stripImages(res.result)
@@ -451,27 +558,37 @@ export function registerNativeEditorTools({
       if (!/^[0-9a-f]{64}$/i.test(outputSha256)) {
         throw new Error('Engine returned invalid output digest')
       }
-      if (String(result.previewId ?? '').toLowerCase() !== previewId || String(result.sha256 ?? '').toLowerCase() !== expected) {
+      if (
+        String(result.previewId ?? '').toLowerCase() !== held.enginePreviewId ||
+        String(result.sha256 ?? '').toLowerCase() !== held.sourcePair.sha256
+      ) {
         throw new Error('Engine preview or source digest mismatch')
       }
       const liveSnapshot = await assertNoActiveLiveEndpoint()
       publishEditCopyStage(stage, destination, outputSha256, () => {
         if (live()) throw new Error(LIVE_REFUSAL)
-        const current = sourcePath(opts.requestedPath)
-        if (current !== source || !sameIdentity(source, sourceInfo.dev, sourceInfo.ino) || sha256FileSync(source) !== expected) {
+        const liveRoots = readAgentRootsSync()
+        const recheckSrc = resolvePdfInput(held.sourcePair.raw, liveRoots)
+        if (recheckSrc !== liveSource || !sameIdentity(liveSource, held.sourcePair.dev, held.sourcePair.ino) || sha256FileSync(liveSource) !== held.sourcePair.sha256) {
           throw new Error('Source PDF changed while publishing edited copy. Preview again.')
         }
-        if (outputPath(opts.requestedOutput, source) !== destination) {
+        for (const imgPair of held.imagePairs) {
+          const recheckImg = resolveImageInput(imgPair.raw, liveRoots)
+          if (recheckImg !== imgPair.resolved || sha256FileSync(recheckImg) !== imgPair.sha256) {
+            throw new Error('Image asset changed while publishing edited copy. Preview again.')
+          }
+        }
+        if (resolvePdfOutput(opts.requestedOutput, liveSource, liveRoots) !== destination) {
           throw new Error('Destination path changed while publishing edited copy.')
         }
         assertLiveEndpointUnchanged(liveSnapshot)
       })
-      if (prevRec) prevRec.used = true
     } finally {
       cleaned = cleanupEditCopyStage(stage)
     }
     return {
       ...result,
+      previewId: held.previewId,
       output: destination,
       cleanupComplete: cleaned
     }
@@ -482,7 +599,7 @@ export function registerNativeEditorTools({
     {
       title: 'Inspect native editable content on a PDF page',
       description:
-        'Inspect native paragraphs, lines, text runs, images, vector shapes, annotations, and page geometry on a 1-based page of a PDF in an approved folder. Returns source SHA-256 and persistent object IDs without mutating any file or returning raster page images. If OCR is also needed, make a searchable copy of an eligible original with searchable_copy_preview and searchable_copy_apply before editing, then use that saved copy here.',
+        'Inspect native paragraphs, lines, text runs, images, vector shapes, annotations, and page geometry on a 1-based page of a PDF in an approved folder. Returns source SHA-256 and persistent object IDs without mutating any file or returning raster page images.',
       inputSchema: {
         path: pdfPathSchema.describe('Existing PDF path in an approved folder'),
         pageNumber: pageNumberSchema.describe('1-based page number'),
@@ -491,7 +608,7 @@ export function registerNativeEditorTools({
     },
     async ({ path: p, pageNumber, expectedSha256 }) => {
       try {
-        const source = sourcePath(p)
+        const source = resolvePdfInput(p, readAgentRootsSync())
         const res = await runEngine({
           cmd: 'native_edit_inspect',
           path: source,
@@ -521,7 +638,7 @@ export function registerNativeEditorTools({
     },
     async ({ path: p, pageNumber, expectedSha256 }) => {
       try {
-        const source = sourcePath(p)
+        const source = resolvePdfInput(p, readAgentRootsSync())
         const res = await runEngine({
           cmd: 'native_edit_inspect_fonts',
           path: source,
@@ -549,7 +666,7 @@ export function registerNativeEditorTools({
     },
     async ({ path: p, expectedSha256 }) => {
       try {
-        const source = sourcePath(p)
+        const source = resolvePdfInput(p, readAgentRootsSync())
         const res = await runEngine({
           cmd: 'native_edit_inspect_accessibility',
           path: source,
@@ -568,18 +685,17 @@ export function registerNativeEditorTools({
     {
       title: 'Preview native paragraph edit or reflow',
       description:
-        'Preview replacing, inserting into, deleting inside, splitting, or joining native PDF paragraphs on a 1-based page. Checks font support, overlap, overflow, and accounting evidence impact without writing any file. Returns previewId for user confirmation.',
+        'Preview replacing, inserting into, deleting inside, splitting, or joining native PDF paragraphs on a 1-based page. Checks font support, overlap, overflow, and accounting evidence impact without writing any file. Returns a single-use server-held previewId.',
       inputSchema: {
         path: pdfPathSchema,
         pageNumber: pageNumberSchema,
         expectedSha256: shaSchema,
-        operation: paragraphOpSchema,
-        acknowledgeEvidenceImpact: z.boolean().optional()
+        operation: paragraphOpSchema
       }
     },
-    async ({ path: p, pageNumber, expectedSha256, operation, acknowledgeEvidenceImpact }) => {
+    async ({ path: p, pageNumber, expectedSha256, operation }) => {
       try {
-        const preview = await runValidatedPreview(p, pageNumber, expectedSha256, [operation], Boolean(acknowledgeEvidenceImpact))
+        const preview = await runValidatedPreview('paragraph', p, pageNumber, expectedSha256, [operation])
         return okText(preview)
       } catch (err) {
         return failText(safeErrorMessage(err))
@@ -590,33 +706,22 @@ export function registerNativeEditorTools({
   registerTool(
     'pdf_apply_paragraph_edit',
     {
-      title: 'Apply confirmed paragraph edit to a new PDF copy',
+      title: 'Apply previewed paragraph edit to a new PDF copy',
       description:
-        'Write a confirmed paragraph edit to a new absent PDF path in an approved folder. Binds apply to expectedSha256, previewId, exact operations, and canonicalOutputPath via approvalBinding=sha256(expectedSha256+":"+previewId+":"+canonicalOutputPath); userApproved is caller-asserted (host tool-approval UI governs human confirmation). Never overwrites existing files or mutates the source.',
+        'Apply a previously previewed paragraph edit to a new absent PDF path in an approved folder. Requires server-issued single-use previewId, matching expectedSha256, and userConfirmed=true. Refuses edits affecting linked accounting evidence (use pdf_handoff_propose for human approval in the desktop app).',
       inputSchema: {
-        path: pdfPathSchema,
-        pageNumber: pageNumberSchema,
+        previewId: mcpPreviewIdSchema,
         expectedSha256: shaSchema,
-        previewId: previewIdSchema,
-        operation: paragraphOpSchema,
         output: pdfPathSchema,
-        userApproved: z.boolean(),
-        approvalBinding: shaSchema,
-        acknowledgeEvidenceImpact: z.boolean().optional()
+        userConfirmed: z.literal(true)
       }
     },
-    async ({ path: p, pageNumber, expectedSha256, previewId, operation, output, userApproved, approvalBinding, acknowledgeEvidenceImpact }) => {
+    async ({ previewId, expectedSha256, output }) => {
       try {
-        const applied = await runConfirmedApply({
-          requestedPath: p,
-          pageNumber,
-          expectedSha256,
+        const applied = await runConfirmedApply('paragraph', {
           previewId,
-          requestedOutput: output,
-          userApproved,
-          approvalBinding,
-          operations: [operation],
-          acknowledgeEvidenceImpact
+          expectedSha256,
+          requestedOutput: output
         })
         return okText(applied)
       } catch (err) {
@@ -630,7 +735,7 @@ export function registerNativeEditorTools({
     {
       title: 'Preview inserting, updating, duplicating, or removing a text box',
       description:
-        'Preview inserting a formatted editable text box (or updating/duplicating/deleting one) on a 1-based PDF page without mutating any file. Returns previewId and overlap/evidence diagnostics.',
+        'Preview inserting a formatted editable text box (or updating/duplicating/deleting one) on a 1-based PDF page without mutating any file. Returns a single-use server-held previewId and overlap/evidence diagnostics.',
       inputSchema: {
         path: pdfPathSchema,
         pageNumber: pageNumberSchema,
@@ -640,7 +745,7 @@ export function registerNativeEditorTools({
     },
     async ({ path: p, pageNumber, expectedSha256, operation }) => {
       try {
-        const preview = await runValidatedPreview(p, pageNumber, expectedSha256, [operation])
+        const preview = await runValidatedPreview('textbox', p, pageNumber, expectedSha256, [operation])
         return okText(preview)
       } catch (err) {
         return failText(safeErrorMessage(err))
@@ -651,31 +756,22 @@ export function registerNativeEditorTools({
   registerTool(
     'pdf_apply_insert_text_box',
     {
-      title: 'Apply confirmed text box operation to a new PDF copy',
+      title: 'Apply previewed text box operation to a new PDF copy',
       description:
-        'Write a confirmed editable text box insertion/update/duplicate/deletion to a new absent PDF path in an approved folder. Binds apply via approvalBinding=sha256(expectedSha256+":"+previewId+":"+canonicalOutputPath); userApproved is caller-asserted.',
+        'Write a previously previewed text box edit to a new absent PDF path in an approved folder. Requires server-issued single-use previewId, matching expectedSha256, and userConfirmed=true. Refuses edits affecting linked accounting evidence (use pdf_handoff_propose instead).',
       inputSchema: {
-        path: pdfPathSchema,
-        pageNumber: pageNumberSchema,
+        previewId: mcpPreviewIdSchema,
         expectedSha256: shaSchema,
-        previewId: previewIdSchema,
-        operation: textBoxOpSchema,
         output: pdfPathSchema,
-        userApproved: z.boolean(),
-        approvalBinding: shaSchema
+        userConfirmed: z.literal(true)
       }
     },
-    async ({ path: p, pageNumber, expectedSha256, previewId, operation, output, userApproved, approvalBinding }) => {
+    async ({ previewId, expectedSha256, output }) => {
       try {
-        const applied = await runConfirmedApply({
-          requestedPath: p,
-          pageNumber,
-          expectedSha256,
+        const applied = await runConfirmedApply('textbox', {
           previewId,
-          requestedOutput: output,
-          userApproved,
-          approvalBinding,
-          operations: [operation]
+          expectedSha256,
+          requestedOutput: output
         })
         return okText(applied)
       } catch (err) {
@@ -684,31 +780,12 @@ export function registerNativeEditorTools({
     }
   )
 
-  function sanitizeObjectOp(op: z.infer<typeof objectOpSchema>): Record<string, unknown> {
-    if (op.kind === 'insert_image') {
-      const resolvedImage = assetPath(op.imagePath, 'embedding an image into a PDF copy')
-      const st = statSync(resolvedImage)
-      if (!st.isFile() || st.size <= 0 || st.size > MAX_MCP_IMAGE_BYTES) {
-        throw new Error('INVALID_IMAGE_SIZE: Image file is empty or exceeds 16 MiB limit.')
-      }
-      const buf = readFileSync(resolvedImage)
-      if (buf.length <= 0 || buf.length > MAX_MCP_IMAGE_BYTES) {
-        throw new Error('INVALID_IMAGE_SIZE: Image file is empty or exceeds 16 MiB limit.')
-      }
-      const imgSha = createHash('sha256').update(buf).digest('hex')
-      const rest = { ...op }
-      delete (rest as Record<string, unknown>).imagePath
-      return { ...rest, imageBase64: buf.toString('base64'), imageSha256: imgSha }
-    }
-    return { ...op }
-  }
-
   registerTool(
     'pdf_preview_insert_object',
     {
       title: 'Preview inserting or manipulating an image or vector object',
       description:
-        'Preview inserting a PNG/JPEG image (from an approved folder) or vector shape, or transforming, aligning, distributing, reordering, duplicating, or deleting an existing object without modifying any file.',
+        'Preview inserting a PNG/JPEG image (from an approved folder) or vector shape, or transforming, aligning, distributing, reordering, duplicating, or deleting an existing object without modifying any file. Returns a single-use server-held previewId.',
       inputSchema: {
         path: pdfPathSchema,
         pageNumber: pageNumberSchema,
@@ -718,8 +795,7 @@ export function registerNativeEditorTools({
     },
     async ({ path: p, pageNumber, expectedSha256, operation }) => {
       try {
-        const sanitized = sanitizeObjectOp(operation)
-        const preview = await runValidatedPreview(p, pageNumber, expectedSha256, [sanitized])
+        const preview = await runValidatedPreview('object', p, pageNumber, expectedSha256, [operation])
         return okText(preview)
       } catch (err) {
         return failText(safeErrorMessage(err))
@@ -730,37 +806,124 @@ export function registerNativeEditorTools({
   registerTool(
     'pdf_apply_insert_object',
     {
-      title: 'Apply confirmed image or vector object edit to a new PDF copy',
+      title: 'Apply previewed image or vector object edit to a new PDF copy',
       description:
-        'Write a confirmed image/vector insertion or object edit to a new absent PDF path in an approved folder. Binds apply via approvalBinding=sha256(expectedSha256+":"+previewId+":"+canonicalOutputPath); userApproved is caller-asserted.',
+        'Write a previously previewed image/vector insertion or object edit to a new absent PDF path in an approved folder. Requires server-issued single-use previewId, matching expectedSha256, and userConfirmed=true. Refuses edits affecting linked accounting evidence (use pdf_handoff_propose instead).',
       inputSchema: {
-        path: pdfPathSchema,
-        pageNumber: pageNumberSchema,
+        previewId: mcpPreviewIdSchema,
         expectedSha256: shaSchema,
-        previewId: previewIdSchema,
-        operation: objectOpSchema,
         output: pdfPathSchema,
-        userApproved: z.boolean(),
-        approvalBinding: shaSchema
+        userConfirmed: z.literal(true)
       }
     },
-    async ({ path: p, pageNumber, expectedSha256, previewId, operation, output, userApproved, approvalBinding }) => {
+    async ({ previewId, expectedSha256, output }) => {
       try {
-        const sanitized = sanitizeObjectOp(operation)
-        const applied = await runConfirmedApply({
-          requestedPath: p,
-          pageNumber,
-          expectedSha256,
+        const applied = await runConfirmedApply('object', {
           previewId,
-          requestedOutput: output,
-          userApproved,
-          approvalBinding,
-          operations: [sanitized]
+          expectedSha256,
+          requestedOutput: output
         })
         return okText(applied)
       } catch (err) {
         return failText(safeErrorMessage(err))
       }
+    }
+  )
+
+  // ---- Agent-to-desktop handoff queue (human approval required for execution) ----
+  registerTool(
+    'pdf_handoff_propose',
+    {
+      title: 'Queue a native PDF edit for human review and execution in LedgerPDF',
+      description:
+        'Validate and preview a native PDF edit inside approved folders, then queue it for human approval and execution in the LedgerPDF desktop app. Never writes the output PDF itself.',
+      inputSchema: {
+        path: pdfPathSchema,
+        pageNumber: pageNumberSchema,
+        output: pdfPathSchema,
+        reason: z.string().min(1).max(400),
+        operation: anyNativeOpSchema
+      }
+    },
+    async ({ path: rawIn, pageNumber, output: rawOut, reason, operation }) => {
+      try {
+        const roots = readAgentRootsSync()
+        const source = resolvePdfInput(rawIn, roots)
+        const sourceSha = sha256File(source).toLowerCase()
+        const destination = resolvePdfOutput(rawOut, source, roots)
+        const inputHashes: Record<string, string> = { [source]: sourceSha }
+        const imagePaths: Record<string, string> = {}
+
+        const rawOp = operation as Record<string, unknown>
+        const { engineOps, imagePairs } = prepareImageOps([rawOp], roots)
+        for (const pair of imagePairs) {
+          inputHashes[pair.resolved] = pair.sha256
+          imagePaths[pair.resolved] = pair.sha256
+        }
+        const storedOp =
+          rawOp.kind === 'insert_image' && imagePairs.length === 1
+            ? { ...rawOp, imagePath: imagePairs[0].resolved, imageSha256: imagePairs[0].sha256 }
+            : { ...rawOp }
+
+        const res = await runEngine({
+          cmd: 'native_edit_preview',
+          path: source,
+          expectedSha256: sourceSha,
+          pageIndex: pageNumber - 1,
+          operations: engineOps
+        })
+        if (!res.ok || !res.result || typeof res.result !== 'object') {
+          return failText(res.error ?? 'Dry-run preview failed for handoff proposal.')
+        }
+        const pData = stripImages(res.result)
+        const impact = (pData.evidenceImpact ?? {}) as { invalidatedLinkCount?: number }
+        const invalidatedCount = Number(impact.invalidatedLinkCount ?? 0)
+        const warnings: string[] = []
+        const requiredConfirmations: string[] = []
+        if (invalidatedCount > 0) {
+          warnings.push(`Edit overlaps ${invalidatedCount} linked accounting evidence item(s).`)
+          requiredConfirmations.push('acknowledge_evidence_impact')
+        }
+
+        const item: NativeEditorHandoffItem = {
+          id: `nehoff_${randomUUID().slice(0, 12)}`,
+          sourcePath: source,
+          sourceSha256: sourceSha,
+          pageIndex: pageNumber - 1,
+          outputPath: destination,
+          imagePaths,
+          operations: [storedOp],
+          inputHashes,
+          willChange: [`Page ${pageNumber}: ${String(rawOp.kind)}`],
+          potentialLosses: invalidatedCount > 0 ? [`${invalidatedCount} linked evidence reference(s) overlap edit`] : [],
+          warnings,
+          requiredConfirmations,
+          reason,
+          proposedAt: new Date().toISOString(),
+          status: 'pending'
+        }
+        mutateNativeEditorHandoffs((items) => ({
+          items: [...items, item],
+          result: undefined
+        }))
+        return okText({ queued: true, handoff: item })
+      } catch (err) {
+        return failText(safeErrorMessage(err))
+      }
+    }
+  )
+
+  registerTool(
+    'pdf_handoff_list',
+    {
+      title: 'List queued native PDF editor handoff proposals',
+      description: 'List agent-to-desktop native PDF editor handoff proposals and their execution statuses.',
+      inputSchema: {}
+    },
+    async () => {
+      const res = reconcileInterruptedNativeEditorHandoffs()
+      if (!res.ok) return failText(res.error)
+      return okText({ proposals: res.items })
     }
   )
 
@@ -778,8 +941,9 @@ export function registerNativeEditorTools({
     },
     async ({ sourcePath: srcReq, editedPath: dstReq, pageNumber }) => {
       try {
-        const source = sourcePath(srcReq)
-        const edited = sourcePath(dstReq)
+        const roots = readAgentRootsSync()
+        const source = resolvePdfInput(srcReq, roots)
+        const edited = resolvePdfInput(dstReq, roots)
         const res = await runEngine({
           cmd: 'native_edit_compare',
           sourcePath: source,

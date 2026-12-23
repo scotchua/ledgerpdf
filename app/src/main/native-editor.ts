@@ -6,9 +6,21 @@
 
 import { createHash, randomUUID } from 'node:crypto'
 import { lstat, readFile, realpath, stat } from 'node:fs/promises'
+import { readFileSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { ipcMain, type Dialog, type IpcMainInvokeEvent } from 'electron'
 import { z } from 'zod'
+import {
+  isNativeEditorHandoffExpired,
+  mutateNativeEditorHandoffs,
+  nativeEditorApprovalDigest,
+  readNativeEditorHandoffsStrict,
+  reconcileInterruptedNativeEditorHandoffs,
+  type NativeEditorHandoffItem,
+  type NativeEditorHandoffView
+} from '../shared/native-editor-handoff'
+import { getPidStartTime } from '../shared/production-handoff'
+import { resolveApprovedOutputPath, resolveApprovedReadFile, sha256File } from '../shared/production-paths'
 import type {
   NativeEditorAccessibilityReport,
   NativeEditorApplyResult,
@@ -240,6 +252,7 @@ export interface NativeEditorDeps {
   defaultDir: () => Promise<string | undefined>
   hiddenDevTest: boolean
   isActiveWorkingCopy?: (canonical: string) => boolean
+  readApprovedRoots?: () => Promise<string[]>
 }
 
 function samePath(a: string, b: string): boolean {
@@ -735,4 +748,283 @@ export function registerNativeEditorIpc(deps: NativeEditorDeps): void {
       }
     }
   })
+
+  // ---- Agent-to-desktop handoff queue (human review + fresh desktop preview + approvalDigest) ----
+  const shownHandoffs = new Map<string, {
+    approvalDigest: string
+    source: string
+    sourceSha256: string
+    output: string
+    pageIndex: number
+    enginePreviewId: string
+    editedSha256: string
+    engineOps: Array<Record<string, unknown>>
+    inputHashes: Record<string, string>
+    requiredConfirmations: string[]
+  }>()
+
+  const prepareHandoffOps = (rawOps: Array<Record<string, unknown>>, roots: string[]) => {
+    const engineOps: Array<Record<string, unknown>> = []
+    const inputHashes: Record<string, string> = {}
+    for (const op of rawOps) {
+      if (op.kind === 'insert_image') {
+        const rawImg = String(op.imagePath ?? '')
+        const resolvedImg = resolveApprovedReadFile(rawImg, roots)
+        const st = statSync(resolvedImg)
+        if (!st.isFile() || st.size <= 0 || st.size > MAX_IMAGE_BYTES) {
+          throw new Error('INVALID_IMAGE_SIZE: Image file is empty or exceeds 16 MiB limit.')
+        }
+        const buf = readFileSync(resolvedImg)
+        const imgSha = createHash('sha256').update(buf).digest('hex')
+        inputHashes[resolvedImg] = imgSha
+        const rest = { ...op }
+        delete rest.imagePath
+        engineOps.push({ ...rest, imageBase64: buf.toString('base64'), imageSha256: imgSha })
+      } else {
+        engineOps.push({ ...op })
+      }
+    }
+    return { engineOps, inputHashes }
+  }
+
+  ipcMain.handle('nativeEditor:handoffList', async (event): Promise<NativeEditorHandoffView[]> => {
+    deps.assertTrusted(event)
+    const strict = reconcileInterruptedNativeEditorHandoffs()
+    if (!strict.ok) throw new Error(strict.error)
+    const roots = deps.readApprovedRoots ? await deps.readApprovedRoots() : []
+    const views: NativeEditorHandoffView[] = []
+    const wcId = getSenderId(event)
+
+    for (const item of strict.items) {
+      if (!item || typeof item !== 'object' || typeof item.id !== 'string' || typeof item.status !== 'string') {
+        continue
+      }
+      if (item.status !== 'pending') {
+        views.push({ ...item, expired: item.status === 'expired' })
+        continue
+      }
+      if (isNativeEditorHandoffExpired(item)) {
+        views.push({ ...item, expired: true, previewError: 'Proposal expired (older than 7 days).' })
+        continue
+      }
+      try {
+        const source = resolveApprovedReadFile(item.sourcePath, roots)
+        const sourceSha = sha256File(source).toLowerCase()
+        const output = resolveApprovedOutputPath(item.outputPath, roots, 'file')
+        if (output === source) throw new Error('OVERWRITE_REFUSED: Output matches source.')
+        const { engineOps, inputHashes } = prepareHandoffOps(item.operations, roots)
+        inputHashes[source] = sourceSha
+
+        const storedKeys = Object.keys(item.inputHashes || {}).sort()
+        const freshKeys = Object.keys(inputHashes).sort()
+        if (
+          storedKeys.length === 0 ||
+          storedKeys.length !== freshKeys.length ||
+          storedKeys.some((k, i) => k !== freshKeys[i] || (item.inputHashes[k] || '').toLowerCase() !== (inputHashes[k] || '').toLowerCase())
+        ) {
+          throw new Error('SOURCE_CHANGED: Input files or hashes changed since the agent proposed this edit.')
+        }
+
+        const prevRes = await callEngine({
+          cmd: 'native_edit_preview',
+          path: source,
+          expectedSha256: sourceSha,
+          pageIndex: item.pageIndex,
+          operations: engineOps,
+          scale: 1.0
+        })
+        const impact = (prevRes.evidenceImpact ?? {}) as { invalidatedLinkCount?: number; invalidatedLinks?: Array<Record<string, unknown>> }
+        const invalidatedCount = Number(impact.invalidatedLinkCount ?? 0)
+        const freshWarnings = invalidatedCount > 0 ? [`Edit overlaps ${invalidatedCount} linked accounting evidence item(s).`] : []
+        const freshLosses = invalidatedCount > 0 ? [`${invalidatedCount} linked evidence reference(s) overlap edit`] : []
+        const freshRequired = invalidatedCount > 0 ? ['acknowledge_evidence_impact'] : []
+        const approvalDigest = nativeEditorApprovalDigest({
+          id: item.id,
+          pageIndex: item.pageIndex,
+          operations: item.operations,
+          inputHashes: item.inputHashes,
+          destination: output,
+          willChange: item.willChange ?? [],
+          potentialLosses: freshLosses,
+          warnings: freshWarnings,
+          requiredConfirmations: freshRequired,
+          proposedAt: item.proposedAt,
+          reason: item.reason
+        })
+        shownHandoffs.set(`${wcId}:${item.id}`, {
+          approvalDigest,
+          source,
+          sourceSha256: sourceSha,
+          output,
+          pageIndex: item.pageIndex,
+          enginePreviewId: String(prevRes.previewId ?? ''),
+          editedSha256: String(prevRes.editedSha256 ?? ''),
+          engineOps,
+          inputHashes,
+          requiredConfirmations: freshRequired
+        })
+        views.push({
+          ...item,
+          outputPath: output,
+          warnings: freshWarnings,
+          potentialLosses: freshLosses,
+          requiredConfirmations: freshRequired,
+          invalidatedLinkCount: invalidatedCount,
+          invalidatedLinks: impact.invalidatedLinks ?? [],
+          beforePngDataUrl: typeof prevRes.beforePngDataUrl === 'string' ? prevRes.beforePngDataUrl : undefined,
+          afterPngDataUrl: typeof prevRes.afterPngDataUrl === 'string' ? prevRes.afterPngDataUrl : undefined,
+          approvalDigest,
+          expired: false
+        })
+      } catch (err) {
+        shownHandoffs.delete(`${wcId}:${item.id}`)
+        views.push({ ...item, previewError: String((err as Error)?.message ?? err) })
+      }
+    }
+    return views
+  })
+
+  ipcMain.handle(
+    'nativeEditor:handoffResolve',
+    async (
+      event,
+      id: string,
+      decision: 'approved' | 'rejected' | 'dismiss',
+      note?: string,
+      approvalDigest?: string,
+      acknowledgeEvidenceImpact?: boolean
+    ) => {
+      deps.assertTrusted(event)
+      const wcId = getSenderId(event)
+      const key = `${wcId}:${id}`
+
+      if (decision === 'dismiss') {
+        return mutateNativeEditorHandoffs<{ ok: boolean; error?: string; item?: NativeEditorHandoffItem }>((items) => {
+          const target = items.find((i) => i && i.id === id)
+          if (!target) return { items, result: { ok: false, error: 'Handoff proposal not found.' }, persist: false }
+          if (target.status !== 'interrupted') {
+            return { items, result: { ok: false, error: `Only interrupted proposals can be dismissed (status: '${target.status}').` }, persist: false }
+          }
+          target.status = 'dismissed'
+          target.resolvedAt = new Date().toISOString()
+          target.resolutionNote = (note || 'Dismissed after interruption.').slice(0, 300)
+          shownHandoffs.delete(key)
+          return { items, result: { ok: true, item: target } }
+        })
+      }
+
+      if (decision === 'rejected') {
+        return mutateNativeEditorHandoffs<{ ok: boolean; error?: string; item?: NativeEditorHandoffItem }>((items) => {
+          const target = items.find((i) => i && i.id === id)
+          if (!target) return { items, result: { ok: false, error: 'Handoff proposal not found.' }, persist: false }
+          if (target.status !== 'pending') {
+            return { items, result: { ok: false, error: 'Proposal has already been resolved or claimed.' }, persist: false }
+          }
+          target.status = 'rejected'
+          target.resolvedAt = new Date().toISOString()
+          if (note) target.resolutionNote = note.slice(0, 300)
+          shownHandoffs.delete(key)
+          return { items, result: { ok: true, item: target } }
+        })
+      }
+
+      const shown = shownHandoffs.get(key)
+      if (!approvalDigest || typeof approvalDigest !== 'string') {
+        return { ok: false, error: 'APPROVAL_DIGEST_REQUIRED: Review the fresh desktop preview before approving.' }
+      }
+      if (!shown || shown.approvalDigest !== approvalDigest) {
+        return { ok: false, error: 'PROPOSAL_TAMPERED: Displayed approval digest does not match the desktop preview.' }
+      }
+      if (shown.requiredConfirmations.includes('acknowledge_evidence_impact') && acknowledgeEvidenceImpact !== true) {
+        return { ok: false, error: 'CONFIRMATION_REQUIRED: Acknowledge evidence link impact before approving.' }
+      }
+
+      const roots = deps.readApprovedRoots ? await deps.readApprovedRoots() : []
+      if (!roots.length) return { ok: false, error: 'NO_APPROVED_ROOTS: No approved agent folders are configured.' }
+
+      const preStrict = readNativeEditorHandoffsStrict()
+      if (!preStrict.ok) return { ok: false, error: preStrict.error }
+      const preTarget = preStrict.items.find((i) => i && i.id === id)
+      if (!preTarget) return { ok: false, error: 'Handoff proposal not found.' }
+      if (preTarget.status !== 'pending') return { ok: false, error: `ALREADY_CLAIMED: Proposal status is '${preTarget.status}'.` }
+      if (isNativeEditorHandoffExpired(preTarget)) return { ok: false, error: 'PROPOSAL_EXPIRED: Proposal is older than 7 days.' }
+
+      // Recompute canonical digest against the persisted record on disk before claiming
+      const persistedDigest = nativeEditorApprovalDigest({
+        id: preTarget.id,
+        pageIndex: preTarget.pageIndex,
+        operations: preTarget.operations,
+        inputHashes: preTarget.inputHashes,
+        destination: shown.output,
+        willChange: preTarget.willChange ?? [],
+        potentialLosses: preTarget.potentialLosses ?? [],
+        warnings: preTarget.warnings ?? [],
+        requiredConfirmations: preTarget.requiredConfirmations ?? [],
+        proposedAt: preTarget.proposedAt,
+        reason: preTarget.reason
+      })
+      if (persistedDigest !== shown.approvalDigest) {
+        return { ok: false, error: 'PROPOSAL_TAMPERED: Stored handoff proposal changed after preview.' }
+      }
+
+      const liveSource = resolveApprovedReadFile(preTarget.sourcePath, roots)
+      const liveSha = sha256File(liveSource).toLowerCase()
+      const liveOutput = resolveApprovedOutputPath(preTarget.outputPath, roots, 'file')
+      if (liveSource !== shown.source || liveSha !== shown.sourceSha256 || liveOutput !== shown.output) {
+        return { ok: false, error: 'SOURCE_CHANGED: Source, digest, or destination changed since preview.' }
+      }
+
+      const claimed = mutateNativeEditorHandoffs<{ ok: boolean; error?: string }>((items) => {
+        const target = items.find((i) => i && i.id === id)
+        if (!target || target.status !== 'pending') {
+          return { items, result: { ok: false, error: 'ALREADY_CLAIMED: Proposal already claimed or resolved.' }, persist: false }
+        }
+        target.status = 'running'
+        target.claimedByPid = process.pid
+        target.claimedByPidStartTime = getPidStartTime(process.pid)
+        return { items, result: { ok: true } }
+      })
+      if (!claimed.ok) return claimed
+      shownHandoffs.delete(key)
+
+      try {
+        const applied = await callEngine({
+          cmd: 'native_edit_apply',
+          path: liveSource,
+          expectedSha256: liveSha,
+          pageIndex: shown.pageIndex,
+          operations: shown.engineOps,
+          previewId: shown.enginePreviewId,
+          output: liveOutput,
+          actor: 'agent',
+          expectedEditedSha256: shown.editedSha256,
+          ...(acknowledgeEvidenceImpact === true ? { acknowledgeEvidenceImpact: true } : {})
+        })
+        const outSha = String(applied.outputSha256 ?? '')
+        mutateNativeEditorHandoffs((items) => {
+          const target = items.find((i) => i && i.id === id)
+          if (target) {
+            target.status = 'completed'
+            target.resolvedAt = new Date().toISOString()
+            target.outputSha256 = outSha
+            if (note) target.resolutionNote = note.slice(0, 300)
+          }
+          return { items, result: undefined }
+        })
+        return { ok: true, output: liveOutput, outputSha256: outSha }
+      } catch (err) {
+        const msg = String((err as Error)?.message ?? err)
+        mutateNativeEditorHandoffs((items) => {
+          const target = items.find((i) => i && i.id === id)
+          if (target) {
+            target.status = 'failed'
+            target.resolvedAt = new Date().toISOString()
+            target.resolutionNote = msg.slice(0, 300)
+          }
+          return { items, result: undefined }
+        })
+        return { ok: false, error: msg }
+      }
+    }
+  )
 }

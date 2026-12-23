@@ -660,7 +660,17 @@ const api = {
   nativeEditorContinueCopy: (sourceId: string, continueId: string): Promise<{ sourceId: string; name: string; sha256: string }> =>
     ipcRenderer.invoke('nativeEditor:continueCopy', sourceId, continueId),
   nativeEditorClose: (sourceId: string): Promise<void> =>
-    ipcRenderer.invoke('nativeEditor:close', sourceId)
+    ipcRenderer.invoke('nativeEditor:close', sourceId),
+  nativeEditorHandoffList: (): Promise<import('../shared/native-editor').NativeEditorHandoffView[]> =>
+    ipcRenderer.invoke('nativeEditor:handoffList'),
+  nativeEditorHandoffResolve: (
+    id: string,
+    decision: 'approved' | 'rejected' | 'dismiss',
+    note?: string,
+    approvalDigest?: string,
+    acknowledgeEvidenceImpact?: boolean
+  ): Promise<{ ok: boolean; error?: string; output?: string; outputSha256?: string }> =>
+    ipcRenderer.invoke('nativeEditor:handoffResolve', id, decision, note, approvalDigest, acknowledgeEvidenceImpact)
 }
 
 contextBridge.exposeInMainWorld('wpt', api)

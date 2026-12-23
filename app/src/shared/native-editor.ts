@@ -391,3 +391,46 @@ export class NativeEditorUndoStack<T> {
     this.redoItems = []
   }
 }
+
+export type NativeEditorHandoffStatus =
+  | 'pending'
+  | 'running'
+  | 'completed'
+  | 'rejected'
+  | 'failed'
+  | 'expired'
+  | 'interrupted'
+  | 'dismissed'
+
+export interface NativeEditorHandoffItem {
+  id: string
+  sourcePath: string
+  sourceSha256: string
+  pageIndex: number
+  outputPath: string
+  imagePaths: Record<string, string>
+  operations: Array<Record<string, unknown>>
+  inputHashes: Record<string, string>
+  willChange: string[]
+  potentialLosses: string[]
+  warnings: string[]
+  requiredConfirmations: string[]
+  reason: string
+  proposedAt: string
+  status: NativeEditorHandoffStatus
+  claimedByPid?: number
+  claimedByPidStartTime?: string
+  resolvedAt?: string
+  resolutionNote?: string
+  outputSha256?: string
+}
+
+export interface NativeEditorHandoffView extends NativeEditorHandoffItem {
+  approvalDigest?: string
+  expired?: boolean
+  previewError?: string
+  invalidatedLinkCount?: number
+  invalidatedLinks?: Array<Record<string, unknown>>
+  beforePngDataUrl?: string
+  afterPngDataUrl?: string
+}

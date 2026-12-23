@@ -28,8 +28,6 @@ const root = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'wpt-native-parity-
 const profile = isolatedAgentAccess(root, [root])
 
 const sha256File = (p) => createHash('sha256').update(readFileSync(p)).digest('hex')
-const bindApproval = (sha, previewId, dest) =>
-  createHash('sha256').update(`${sha}:${previewId}:${dest}`, 'utf8').digest('hex')
 
 function runCli(command) {
   const proc = spawnSync(PY, ['-m', 'workpaper_engine.cli'], {
@@ -210,14 +208,10 @@ Image.new('RGBA', (24, 24), (25, 110, 190, 180)).save(sys.argv[5], 'PNG')
   async function applyMcp(previewTool, applyTool, pdfPath, sha, op, outPath) {
     const prev = await callMcpOk(client, previewTool, { path: pdfPath, pageNumber: 1, expectedSha256: sha, operation: op })
     const res = await callMcpOk(client, applyTool, {
-      path: pdfPath,
-      pageNumber: 1,
-      expectedSha256: sha,
       previewId: prev.previewId,
-      operation: op,
+      expectedSha256: sha,
       output: outPath,
-      userApproved: true,
-      approvalBinding: bindApproval(sha, prev.previewId, outPath)
+      userConfirmed: true
     })
     return res.output
   }

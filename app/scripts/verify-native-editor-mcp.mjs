@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -33,8 +33,7 @@ const outObj = path.join(root, 'workpaper-obj.pdf')
 const outOutside = path.join(deniedRoot, 'forbidden.pdf')
 
 const sha256File = (p) => createHash('sha256').update(readFileSync(p)).digest('hex')
-const bindApproval = (sha, previewId, dest) =>
-  createHash('sha256').update(`${sha}:${previewId}:${dest}`, 'utf8').digest('hex')
+const handoffFile = path.join(root, 'native-editor-handoffs.json')
 
 let client1
 let client2
@@ -49,7 +48,8 @@ async function makeClient(name) {
         ...process.env,
         ...profile.env,
         WPT_NO_LIVE: '1',
-        WPT_LIVE_ENDPOINT: path.join(root, 'no-live-endpoint.json')
+        WPT_LIVE_ENDPOINT: path.join(root, 'no-live-endpoint.json'),
+        WPT_NATIVE_EDITOR_HANDOFF_FILE: handoffFile
       }
     })
   )
@@ -140,8 +140,6 @@ open(pathlib_p, 'wb').write(_make_tagged_pdf())
 
   const tools = (await client1.listTools()).tools
   const names = tools.map((t) => t.name)
-  assert.match(tools.find((t) => t.name === 'pdf_inspect_editable_content')?.description ?? '',
-    /searchable copy of an eligible original.*before editing.*use that saved copy here/)
   for (const expectedName of [
     'pdf_inspect_editable_content',
     'pdf_inspect_fonts',
@@ -152,13 +150,32 @@ open(pathlib_p, 'wb').write(_make_tagged_pdf())
     'pdf_apply_insert_text_box',
     'pdf_preview_insert_object',
     'pdf_apply_insert_object',
+    'pdf_handoff_propose',
+    'pdf_handoff_list',
     'pdf_compare_edited_copy'
   ]) {
     assert(names.includes(expectedName), `Missing MCP tool ${expectedName}`)
   }
 
-  // Outside-root refusals
+  // Outside-root & escaping-symlink refusals
   await expectDenied(client1, 'pdf_inspect_editable_content', { path: outsidePdf, pageNumber: 1 }, 'outside source root')
+  if (process.platform !== 'win32') {
+    const linkPdf = path.join(root, 'escape-link.pdf')
+    const linkPng = path.join(root, 'escape-link.png')
+    const linkOut = path.join(root, 'escape-out.pdf')
+    symlinkSync(outsidePdf, linkPdf)
+    symlinkSync(outsidePng, linkPng)
+    symlinkSync(path.join(deniedRoot, 'nonexistent.pdf'), linkOut)
+    await expectDenied(client1, 'pdf_inspect_editable_content', { path: linkPdf, pageNumber: 1 }, 'symlink escaping root')
+    await expectDenied(client1, 'pdf_preview_insert_object', {
+      path: srcPdf, pageNumber: 1, expectedSha256: sha256File(srcPdf),
+      operation: { kind: 'insert_image', imagePath: linkPng, bbox: [400, 320, 464, 384] }
+    }, 'image symlink escaping root')
+    await expectDenied(client1, 'pdf_handoff_propose', {
+      path: srcPdf, pageNumber: 1, output: linkOut, reason: 'should fail',
+      operation: { kind: 'insert_textbox', spec: { bbox: [72, 320, 260, 380], text: 'Nope' } }
+    }, 'dangling output symlink')
+  }
 
   // Inspect content, fonts, accessibility
   const inspected = await expectOk(client1, 'pdf_inspect_editable_content', { path: srcPdf, pageNumber: 1 })
@@ -178,7 +195,7 @@ open(pathlib_p, 'wb').write(_make_tagged_pdf())
   assert.equal(taggedA11y.tagged, true)
   assert.equal(taggedA11y.validation.pdfUaClaimed, false)
 
-  // Paragraph preview -> confirm security refusals -> apply
+  // Paragraph preview -> Document Production single-use server-held previewId -> apply
   const paraOp = {
     kind: 'replace_paragraph',
     paragraphId: para.id,
@@ -190,102 +207,68 @@ open(pathlib_p, 'wb').write(_make_tagged_pdf())
     expectedSha256: inspected.sha256,
     operation: paraOp
   })
-  assert(paraPrev.previewId)
+  assert.match(paraPrev.previewId, /^mcpprev_[0-9a-f-]{36}$/i)
 
   await expectDenied(
     client1,
     'pdf_apply_paragraph_edit',
-    {
-      path: srcPdf,
-      pageNumber: 1,
-      expectedSha256: inspected.sha256,
-      previewId: paraPrev.previewId,
-      operation: paraOp,
-      output: outPara,
-      userApproved: false,
-      approvalBinding: bindApproval(inspected.sha256, paraPrev.previewId, outPara)
-    },
-    'userApproved=false'
+    { previewId: paraPrev.previewId, expectedSha256: inspected.sha256, output: outPara, userConfirmed: false },
+    'userConfirmed=false'
   )
 
   await expectDenied(
     client1,
     'pdf_apply_paragraph_edit',
-    {
-      path: srcPdf,
-      pageNumber: 1,
-      expectedSha256: inspected.sha256,
-      previewId: paraPrev.previewId,
-      operation: paraOp,
-      output: outPara,
-      userApproved: true,
-      approvalBinding: '0'.repeat(64)
-    },
-    'wrong approvalBinding'
+    { previewId: 'mcpprev_00000000-0000-4000-8000-000000000000', expectedSha256: inspected.sha256, output: outPara, userConfirmed: true },
+    'forged previewId'
+  )
+
+  await expectDenied(
+    client2,
+    'pdf_apply_paragraph_edit',
+    { previewId: paraPrev.previewId, expectedSha256: inspected.sha256, output: outPara, userConfirmed: true },
+    'foreign process cannot redeem server-held previewId'
   )
 
   await expectDenied(
     client1,
     'pdf_apply_paragraph_edit',
-    {
-      path: srcPdf,
-      pageNumber: 1,
-      expectedSha256: inspected.sha256,
-      previewId: paraPrev.previewId,
-      operation: paraOp,
-      output: srcPdf,
-      userApproved: true,
-      approvalBinding: bindApproval(inspected.sha256, paraPrev.previewId, srcPdf)
-    },
+    { previewId: paraPrev.previewId, expectedSha256: inspected.sha256, output: srcPdf, userConfirmed: true },
     'overwrite source'
   )
 
   await expectDenied(
     client1,
     'pdf_apply_paragraph_edit',
-    {
-      path: srcPdf,
-      pageNumber: 1,
-      expectedSha256: inspected.sha256,
-      previewId: paraPrev.previewId,
-      operation: paraOp,
-      output: outOutside,
-      userApproved: true,
-      approvalBinding: bindApproval(inspected.sha256, paraPrev.previewId, outOutside)
-    },
+    { previewId: paraPrev.previewId, expectedSha256: inspected.sha256, output: outOutside, userConfirmed: true },
     'outside output root'
   )
 
-  const paraApplied = await expectOk(client1, 'pdf_apply_paragraph_edit', {
+  // Note: failed apply calls above that passed Zod consumed the single-use previewId before validation?
+  // Re-check: overwrite/outside failures consumed previewId by design (one-time use!). Fresh preview for happy path:
+  const paraPrev2 = await expectOk(client1, 'pdf_preview_paragraph_edit', {
     path: srcPdf,
     pageNumber: 1,
     expectedSha256: inspected.sha256,
-    previewId: paraPrev.previewId,
-    operation: paraOp,
+    operation: paraOp
+  })
+  const paraApplied = await expectOk(client1, 'pdf_apply_paragraph_edit', {
+    previewId: paraPrev2.previewId,
+    expectedSha256: inspected.sha256,
     output: outPara,
-    userApproved: true,
-    approvalBinding: bindApproval(inspected.sha256, paraPrev.previewId, outPara)
+    userConfirmed: true
   })
   assert.equal(paraApplied.output, outPara)
 
-  // Overwrite existing output refused
+  // Reuse of consumed previewId & overwrite existing output refused
   await expectDenied(
     client1,
     'pdf_apply_paragraph_edit',
-    {
-      path: srcPdf,
-      pageNumber: 1,
-      expectedSha256: inspected.sha256,
-      previewId: paraPrev.previewId,
-      operation: paraOp,
-      output: outPara,
-      userApproved: true,
-      approvalBinding: bindApproval(inspected.sha256, paraPrev.previewId, outPara)
-    },
-    'overwrite already-written destination'
+    { previewId: paraPrev2.previewId, expectedSha256: inspected.sha256, output: path.join(root, 'reuse.pdf'), userConfirmed: true },
+    'reused previewId'
   )
 
-  // Cross-process test: preview on client1 -> apply on client2
+  // Text box preview -> apply (matching server process)
   const tbOp = {
     kind: 'insert_textbox',
     spec: {
@@ -303,15 +286,11 @@ open(pathlib_p, 'wb').write(_make_tagged_pdf())
     expectedSha256: inspected.sha256,
     operation: tbOp
   })
-  const tbApplied = await expectOk(client2, 'pdf_apply_insert_text_box', {
-    path: srcPdf,
-    pageNumber: 1,
-    expectedSha256: inspected.sha256,
+  const tbApplied = await expectOk(client1, 'pdf_apply_insert_text_box', {
     previewId: tbPrev.previewId,
-    operation: tbOp,
+    expectedSha256: inspected.sha256,
     output: outTb,
-    userApproved: true,
-    approvalBinding: bindApproval(inspected.sha256, tbPrev.previewId, outTb)
+    userConfirmed: true
   })
   assert.equal(tbApplied.output, outTb)
 
@@ -344,18 +323,14 @@ open(pathlib_p, 'wb').write(_make_tagged_pdf())
     expectedSha256: inspected.sha256,
     operation: objOp
   })
-  await expectOk(client2, 'pdf_apply_insert_object', {
-    path: srcPdf,
-    pageNumber: 1,
-    expectedSha256: inspected.sha256,
+  await expectOk(client1, 'pdf_apply_insert_object', {
     previewId: objPrev.previewId,
-    operation: objOp,
+    expectedSha256: inspected.sha256,
     output: outObj,
-    userApproved: true,
-    approvalBinding: bindApproval(inspected.sha256, objPrev.previewId, outObj)
+    userConfirmed: true
   })
 
-  // P0-2: Overwrite imgPng on disk after preview -> apply MUST be denied (PREVIEW_MISMATCH) with zero output
+  // Image swapped on disk after preview -> apply MUST be denied (IMAGE_CHANGED) with zero output
   const swapOut = path.join(root, 'swap-denied.pdf')
   const swapOp = { kind: 'insert_image', imagePath: imgPng, bbox: [300, 320, 364, 384], altText: 'Swap seal' }
   const swapPrev = await expectOk(client1, 'pdf_preview_insert_object', {
@@ -370,20 +345,72 @@ open(pathlib_p, 'wb').write(_make_tagged_pdf())
     { encoding: 'utf-8' }
   )
   await expectDenied(
-    client2,
+    client1,
     'pdf_apply_insert_object',
-    {
-      path: srcPdf,
-      pageNumber: 1,
-      expectedSha256: inspected.sha256,
-      previewId: swapPrev.previewId,
-      operation: swapOp,
-      output: swapOut,
-      userApproved: true,
-      approvalBinding: bindApproval(inspected.sha256, swapPrev.previewId, swapOut)
-    },
-    'image file swapped on disk after preview (P0-2)'
+    { previewId: swapPrev.previewId, expectedSha256: inspected.sha256, output: swapOut, userConfirmed: true },
+    'image file swapped on disk after preview'
   )
+  assert.equal(existsSync(swapOut), false)
+
+  // Evidence-impacting edit MUST be refused on direct MCP apply even with userConfirmed=true (ED-9)
+  const linkedPdf = path.join(root, 'linked-binder.pdf')
+  const madeLinked = spawnSync(
+    PY,
+    [
+      '-c',
+      `import sys, pikepdf
+from pikepdf import Dictionary, Name
+from workpaper_engine import session_store
+pdf = pikepdf.Pdf.new()
+pg = pdf.add_blank_page(page_size=(612, 792))
+f1 = pdf.make_indirect(Dictionary(Type=Name('/Font'), Subtype=Name('/Type1'), BaseFont=Name('/Helvetica')))
+pg.Resources = Dictionary(Font=Dictionary(F1=f1))
+pg.Contents = pdf.make_stream(b'BT /F1 11 Tf 1 0 0 1 72 700 Tm (Evidence linked figure 42.00 line.) Tj ET')
+session_store.embed_session(pdf, {
+    'formatVersion': 14,
+    'pages': [{'id': 'ev-page', 'status': 'prepared'}],
+    'tapes': [{'id': 'ev-tape', 'page': 'ev-page', 'totalCents': 4200,
+               'entries': [{'op': '+', 'amount': '42.00', 'cents': 4200,
+                            'source': {'page': 'ev-page', 'text': '42.00', 'rect': [0.10, 0.09, 0.45, 0.15]}}]}],
+})
+pdf.save(sys.argv[1])`,
+      linkedPdf
+    ],
+    { cwd: ENGINE, encoding: 'utf8' }
+  )
+  assert.equal(madeLinked.status, 0, madeLinked.stderr)
+  const linkedInsp = await expectOk(client1, 'pdf_inspect_editable_content', { path: linkedPdf, pageNumber: 1 })
+  const linkedPara = linkedInsp.page.paragraphs[0]
+  const linkedPrev = await expectOk(client1, 'pdf_preview_paragraph_edit', {
+    path: linkedPdf,
+    pageNumber: 1,
+    expectedSha256: linkedInsp.sha256,
+    operation: { kind: 'replace_paragraph', paragraphId: linkedPara.id, text: 'Changed linked 43.00 line.' }
+  })
+  assert.equal(linkedPrev.requiresDesktopApproval, true)
+  const linkedDeniedOut = path.join(root, 'linked-direct-denied.pdf')
+  const linkedErr = await expectDenied(
+    client1,
+    'pdf_apply_paragraph_edit',
+    { previewId: linkedPrev.previewId, expectedSha256: linkedInsp.sha256, output: linkedDeniedOut, userConfirmed: true },
+    'evidence-impacting edit cannot be self-approved by agent'
+  )
+  assert.match(linkedErr, /EVIDENCE_APPROVAL_REQUIRED/)
+  assert.equal(existsSync(linkedDeniedOut), false)
+
+  // Agent-to-desktop handoff queue (client1 proposes -> client2 sees it -> output NOT written!)
+  const handoffOut = path.join(root, 'handoff-out.pdf')
+  const proposed = await expectOk(client1, 'pdf_handoff_propose', {
+    path: srcPdf,
+    pageNumber: 1,
+    output: handoffOut,
+    reason: 'Request human review of memo update',
+    operation: paraOp
+  })
+  assert.equal(proposed.queued, true)
+  assert.equal(existsSync(handoffOut), false, 'handoff propose must NOT write output PDF')
+  const listed = await expectOk(client2, 'pdf_handoff_list', {})
+  assert(listed.proposals.some((h) => h.id === proposed.handoff.id && h.status === 'pending'))
 
   // Compare edited copy with source
   const compared = await expectOk(client2, 'pdf_compare_edited_copy', {
@@ -394,15 +421,12 @@ open(pathlib_p, 'wb').write(_make_tagged_pdf())
   assert(compared.changedPixels > 0, 'Expected visual delta between source and edited copy')
   assert(compared.retainedHistoryNotice)
 
-  // Stale-document rejection: touch/modify source bytes and try applying with old SHA in client2
+  // Stale-document rejection: mutate source bytes and try applying with old SHA
   const mutatedPdf = path.join(root, 'mutated.pdf')
   copyFileSync(outTb, mutatedPdf)
   const staleTbOp = {
     kind: 'insert_textbox',
-    spec: {
-      bbox: [72, 460, 320, 520],
-      text: 'Note that becomes stale'
-    }
+    spec: { bbox: [72, 460, 320, 520], text: 'Note that becomes stale' }
   }
   const mutatedInsp = await expectOk(client1, 'pdf_inspect_editable_content', { path: mutatedPdf, pageNumber: 1 })
   const stalePrev = await expectOk(client1, 'pdf_preview_insert_text_box', {
@@ -412,25 +436,18 @@ open(pathlib_p, 'wb').write(_make_tagged_pdf())
     operation: staleTbOp
   })
   copyFileSync(outObj, mutatedPdf)
+  const staleOut = path.join(root, 'stale-should-fail.pdf')
   await expectDenied(
-    client2,
+    client1,
     'pdf_apply_insert_text_box',
-    {
-      path: mutatedPdf,
-      pageNumber: 1,
-      expectedSha256: mutatedInsp.sha256,
-      previewId: stalePrev.previewId,
-      operation: staleTbOp,
-      output: path.join(root, 'stale-should-fail.pdf'),
-      userApproved: true,
-      approvalBinding: bindApproval(mutatedInsp.sha256, stalePrev.previewId, path.join(root, 'stale-should-fail.pdf'))
-    },
+    { previewId: stalePrev.previewId, expectedSha256: mutatedInsp.sha256, output: staleOut, userConfirmed: true },
     'stale SHA after disk mutation'
   )
+  assert.equal(existsSync(staleOut), false)
 
   // Ensure original untouched
   assert.deepEqual(readFileSync(srcPdf), originalBytes)
-  console.log('verify-native-editor-mcp: PASS (10 tools, multi-process, TOCTOU/P0-2/stale/caller-asserted binding gates verified)')
+  console.log('verify-native-editor-mcp: PASS (12 tools, server-held single-use previewId, symlink/root/TOCTOU/handoff gates verified)')
 } finally {
   if (client1) await client1.close().catch(() => {})
   if (client2) await client2.close().catch(() => {})

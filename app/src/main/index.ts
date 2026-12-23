@@ -1115,7 +1115,8 @@ function registerIpc(): void {
     dialog,
     defaultDir: defaultSaveDir,
     hiddenDevTest: isDev && backgroundTest,
-    isActiveWorkingCopy
+    isActiveWorkingCopy,
+    readApprovedRoots: readAgentRoots
   })
   registerExceptionWorkbookIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, defaultDir: defaultSaveDir, hiddenDevTest: isDev && backgroundTest })
   registerFormCopyIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest })

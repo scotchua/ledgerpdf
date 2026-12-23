@@ -85,6 +85,8 @@ pdf.save(${JSON.stringify(linkedPdf)})`
   const applied = []
   let saveDialogCalls = 0
   let chooseSave = async () => ({ canceled: true })
+  const handoffFile = path.join(root, 'native-editor-handoffs.json')
+  process.env.WPT_NATIVE_EDITOR_HANDOFF_FILE = handoffFile
   registerNativeEditorIpc({
     assertTrusted: () => {},
     runEngine: async (cmd) => {
@@ -98,6 +100,7 @@ pdf.save(${JSON.stringify(linkedPdf)})`
         return chooseSave()
       }
     },
+    readApprovedRoots: async () => [root],
     defaultDir: async () => root,
     hiddenDevTest: true
   })
@@ -257,9 +260,67 @@ pdf.save(${JSON.stringify(linkedPdf)})`
   assert.equal(Object.hasOwn(applied.at(-1), 'acknowledgeEvidenceImpact'), false)
   assert.deepEqual(await readFile(linkedPdf), linkedBefore)
 
+  // ED-9 Handoff queue lifecycle: fresh desktop preview -> tampered digest refusal -> human ack & approve
+  const handoffOut = path.join(root, 'handoff-approved.pdf')
+  const handoffItem = {
+    id: 'nehoff_ipc_test1',
+    sourcePath: linkedPdf,
+    sourceSha256: linkedInsp.sha256,
+    pageIndex: 0,
+    outputPath: handoffOut,
+    imagePaths: {},
+    operations: linkedOps,
+    inputHashes: { [linkedPdf]: linkedInsp.sha256 },
+    willChange: ['Page 1: replace_paragraph'],
+    potentialLosses: ['1 linked evidence reference(s) overlap edit'],
+    warnings: ['Edit overlaps 1 linked accounting evidence item(s).'],
+    requiredConfirmations: ['acknowledge_evidence_impact'],
+    reason: 'Review linked edit proposal',
+    proposedAt: new Date().toISOString(),
+    status: 'pending'
+  }
+  await writeFile(handoffFile, JSON.stringify([handoffItem], null, 2), 'utf-8')
+  const hViews = await handlers.get('nativeEditor:handoffList')(event)
+  assert.equal(hViews.length, 1)
+  assert(hViews[0].approvalDigest, 'Expected approvalDigest on handoff view')
+  assert.equal(hViews[0].invalidatedLinkCount, 1)
+
+  const badDigest = await handlers.get('nativeEditor:handoffResolve')(
+    event, 'nehoff_ipc_test1', 'approved', '', '0'.repeat(64), true
+  )
+  assert.equal(badDigest.ok, false)
+  assert.match(badDigest.error, /PROPOSAL_TAMPERED/)
+
+  const missingAck = await handlers.get('nativeEditor:handoffResolve')(
+    event, 'nehoff_ipc_test1', 'approved', '', hViews[0].approvalDigest, false
+  )
+  assert.equal(missingAck.ok, false)
+  assert.match(missingAck.error, /CONFIRMATION_REQUIRED/)
+
+  // Tamper stored record on disk AFTER preview -> approval MUST fail
+  const tampered = [{ ...handoffItem, reason: 'Tampered reason' }]
+  await writeFile(handoffFile, JSON.stringify(tampered, null, 2), 'utf-8')
+  const tamperedRes = await handlers.get('nativeEditor:handoffResolve')(
+    event, 'nehoff_ipc_test1', 'approved', '', hViews[0].approvalDigest, true
+  )
+  assert.equal(tamperedRes.ok, false)
+  assert.match(tamperedRes.error, /PROPOSAL_TAMPERED/)
+  await assert.rejects(readFile(handoffOut), { code: 'ENOENT' })
+
+  // Restore exact proposal, re-list, and approve cleanly
+  await writeFile(handoffFile, JSON.stringify([handoffItem], null, 2), 'utf-8')
+  const hViews2 = await handlers.get('nativeEditor:handoffList')(event)
+  const approvedRes = await handlers.get('nativeEditor:handoffResolve')(
+    event, 'nehoff_ipc_test1', 'approved', 'Checked', hViews2[0].approvalDigest, true
+  )
+  assert.equal(approvedRes.ok, true, approvedRes.error)
+  assert.equal(approvedRes.output, handoffOut)
+  assert((await readFile(handoffOut)).length > 0)
+
   console.log('verify-native-editor-ipc: PASS')
 } finally {
   delete process.env.WPT_TEST_NATIVE_EDIT_OPEN_PDF
   delete process.env.WPT_TEST_NATIVE_EDIT_SAVE_AS
+  delete process.env.WPT_NATIVE_EDITOR_HANDOFF_FILE
   await rm(root, { recursive: true, force: true })
 }

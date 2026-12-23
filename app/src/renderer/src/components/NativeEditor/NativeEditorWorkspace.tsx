@@ -95,6 +95,10 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
   const [listStyle, setListStyle] = useState<'none' | 'bullet' | 'numbered'>('none')
   const [pendingImage, setPendingImage] = useState<{ imageId: string; name: string } | null>(null)
   const [pendingImageAlt, setPendingImageAlt] = useState('')
+  const [handoffsOpen, setHandoffsOpen] = useState(false)
+  const [handoffs, setHandoffs] = useState<import('../../../../shared/native-editor').NativeEditorHandoffView[]>([])
+  const [handoffAck, setHandoffAck] = useState<Record<string, boolean>>({})
+  const [handoffError, setHandoffError] = useState('')
   const [dragStart, setDragStart] = useState<[number, number] | null>(null)
   const [dragCurrent, setDragCurrent] = useState<[number, number] | null>(null)
 
@@ -794,6 +798,24 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
             <button ref={chooseButtonRef} type="button" className="ne-btn-secondary" aria-disabled={busy} data-ne-navigation onClick={choosePdf}>
               {source ? 'Open Another PDF…' : 'Choose PDF…'}
             </button>
+            <button
+              type="button"
+              className="ne-btn-secondary"
+              onClick={async () => {
+                const next = !handoffsOpen
+                setHandoffsOpen(next)
+                if (next) {
+                  setHandoffError('')
+                  try {
+                    setHandoffs(await window.wpt.nativeEditorHandoffList())
+                  } catch (e) {
+                    setHandoffError((e as Error).message)
+                  }
+                }
+              }}
+            >
+              Agent Handoffs
+            </button>
             {source && inspectData && (
               <span className="ne-file-badge">
                 {source.name} · Page {pageIndex + 1} / {inspectData.pageCount}
@@ -954,6 +976,67 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
           )}
         </div>
 
+        {handoffsOpen && (
+          <section className="ne-banner ne-banner-info" aria-label="Agent handoff proposals" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <strong>Pending Agent Handoffs ({handoffs.length})</strong>
+              <button type="button" className="ne-tool-btn" onClick={() => setHandoffsOpen(false)}>Hide</button>
+            </div>
+            {handoffError && <div className="ne-warning-box">{handoffError}</div>}
+            {handoffs.length === 0 && !handoffError && <span>No agent-proposed edits waiting for review.</span>}
+            {handoffs.map((h) => {
+              const needsAck = (h.requiredConfirmations ?? []).includes('acknowledge_evidence_impact')
+              const acked = Boolean(handoffAck[h.id])
+              return (
+                <div key={h.id} className="ne-font-card" data-ne-handoff-id={h.id}>
+                  <div className="ne-font-head">
+                    <strong>{h.status} · Page {h.pageIndex + 1} · {h.reason}</strong>
+                    <span className="ne-badge">{h.id}</span>
+                  </div>
+                  {h.previewError && <div className="ne-warning-box">{h.previewError}</div>}
+                  {h.warnings?.map((w, i) => <div key={i} className="ne-warning-box">{w}</div>)}
+                  {h.status === 'pending' && !h.previewError && !h.expired && h.approvalDigest && (
+                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+                      {needsAck && (
+                        <label className="ne-checkbox-row">
+                          <input
+                            type="checkbox"
+                            checked={acked}
+                            onChange={(e) => setHandoffAck((prev) => ({ ...prev, [h.id]: e.target.checked }))}
+                          />
+                          Acknowledge linked evidence impact
+                        </label>
+                      )}
+                      <button
+                        type="button"
+                        className="ne-btn-primary"
+                        disabled={needsAck && !acked}
+                        onClick={async () => {
+                          setHandoffError('')
+                          const res = await window.wpt.nativeEditorHandoffResolve(h.id, 'approved', '', h.approvalDigest, acked)
+                          if (!res.ok) setHandoffError(res.error || 'Approval failed')
+                          setHandoffs(await window.wpt.nativeEditorHandoffList())
+                        }}
+                      >
+                        Approve &amp; Save Copy
+                      </button>
+                      <button
+                        type="button"
+                        className="ne-tool-btn ne-danger-btn"
+                        onClick={async () => {
+                          await window.wpt.nativeEditorHandoffResolve(h.id, 'rejected')
+                          setHandoffs(await window.wpt.nativeEditorHandoffList())
+                        }}
+                      >
+                        Reject
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+          </section>
+        )}
         <div className="ne-main-split">
           <div className="ne-canvas-area" ref={canvasWrapRef}>
             {!page ? (

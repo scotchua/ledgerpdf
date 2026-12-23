@@ -2200,12 +2200,18 @@ def _verify_isolated_tagged_image_placement(
     if inner[:1] == ["gs"]:
         inner = inner[1:]
     has_crop = inner[:3] == ["re", "W", "n"]
+    valid_inner = False
     if has_crop:
-        inner = inner[3:]
+        valid_inner = inner[3:] in (["cm"], ["cm"] * 4)
+    elif inner[:3] == ["cm", "cm", "cm"] and inner[3:6] == ["re", "W", "n"]:
+        has_crop = True
+        valid_inner = inner[6:] == ["cm"]
+    else:
+        valid_inner = inner in (["cm"], ["cm"] * 4)
     if (
         names[:1] != ["q"]
         or names[-2:] != ["Do", "Q"]
-        or inner not in (["cm"], ["cm"] * 4)
+        or not valid_inner
         or any(len(args) != _PLACEMENT_OPERAND_COUNTS[name] for (args, _op), name in zip(operators, names))
         or any(not isinstance(args[0], Name) for (args, _op), name in zip(operators, names) if name in {"gs", "Do"})
         or any(
