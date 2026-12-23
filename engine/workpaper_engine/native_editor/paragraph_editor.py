@@ -15,7 +15,14 @@ from pikepdf import Array, Dictionary, Name, Operator, Stream, String
 import pypdfium2 as pdfium
 
 from ..geometry import PageGeom, visual_to_user
-from .content_parser import inspect_page, resolve_page_geometry
+from .content_parser import (
+    _clip_contains_box,
+    _mat_mul,
+    _num,
+    _transform_pt,
+    inspect_page,
+    resolve_page_geometry,
+)
 from .fonts import FontResolutionPlan, resolve_font_plan
 from .layout import (
     InlineStyleSpan,
@@ -424,6 +431,430 @@ _PERSISTENT_STATE_OPS = frozenset({
     "rg", "RG", "g", "G", "k", "K", "cs", "CS", "sc", "scn", "SC", "SCN", "gs", "w",
 })
 
+_INLINE_IMAGE_CLS = getattr(pikepdf, "ContentStreamInlineImage", None)
+_NON_TEXT_PAINTING_OPS = frozenset({
+    "Do", "sh",
+    "S", "s", "f", "F", "f*", "B", "B*", "b", "b*",
+    "BI", "ID", "EI", "INLINE IMAGE",
+})
+_TEXT_DRAW_OPS = frozenset({"Tj", "TJ", "'", '"'})
+_SAFE_INHERITED_GS_KEYS = frozenset({"/Type", "/ca", "/CA", "/SA", "/AIS", "/TK", "/BM", "/SMask"})
+
+
+def _resolve_inherited_resources_readonly(page_obj: Dictionary) -> Dictionary:
+    """Return page_obj's /Resources dict, merging inherited entries without mutating page_obj."""
+    local_res = page_obj.get(Name("/Resources")) if Name("/Resources") in page_obj else None
+    if isinstance(local_res, Dictionary):
+        return local_res
+    res = Dictionary()
+    cur: Any = page_obj.get(Name("/Parent"))
+    seen: set[tuple[int, int]] = set()
+    chain: list[Dictionary] = []
+    while isinstance(cur, Dictionary):
+        og = cur.objgen
+        if og != (0, 0):
+            if og in seen:
+                break
+            seen.add(og)
+        pres = cur.get(Name("/Resources"))
+        if isinstance(pres, Dictionary):
+            chain.append(pres)
+        cur = cur.get(Name("/Parent"))
+    for pres in reversed(chain):
+        for k, v in pres.items():
+            if k not in res:
+                res[k] = v
+    return res
+
+
+def _bdc_props_dict(args: Any, page_resources: Dictionary | None) -> Dictionary | None:
+    if len(args) < 2:
+        return None
+    if isinstance(args[1], Dictionary):
+        return args[1]
+    if isinstance(args[1], Name) and isinstance(page_resources, Dictionary):
+        ptbl = page_resources.get(Name("/Properties"))
+        if isinstance(ptbl, Dictionary):
+            resolved = ptbl.get(args[1])
+            if isinstance(resolved, Dictionary):
+                return resolved
+    return None
+
+
+def _is_painting_op(args: Any, operator: Any) -> bool:
+    """Return True if a content-stream instruction paints text, vector, shading, XObject, or inline image."""
+    oname = str(operator)
+    if oname in _NON_TEXT_PAINTING_OPS:
+        return True
+    if _INLINE_IMAGE_CLS is not None and any(isinstance(a, _INLINE_IMAGE_CLS) for a in args):
+        return True
+    if oname in ("Tj", "'"):
+        return bool(args and isinstance(args[0], (bytes, String)) and len(bytes(args[0])) > 0)
+    if oname == '"':
+        return bool(len(args) >= 3 and isinstance(args[2], (bytes, String)) and len(bytes(args[2])) > 0)
+    if oname == "TJ":
+        return bool(
+            args
+            and isinstance(args[0], Array)
+            and any(isinstance(it, (bytes, String)) and len(bytes(it)) > 0 for it in args[0])
+        )
+    return False
+
+
+def _is_identity_ctm(ctm: list[float] | tuple[float, ...]) -> bool:
+    return (
+        abs(ctm[0] - 1.0) <= 1e-6
+        and abs(ctm[1]) <= 1e-6
+        and abs(ctm[2]) <= 1e-6
+        and abs(ctm[3] - 1.0) <= 1e-6
+        and abs(ctm[4]) <= 1e-4
+        and abs(ctm[5]) <= 1e-4
+    )
+
+
+def _is_safe_inherited_gs(gs_name_obj: Any, page_resources: Dictionary | None) -> bool:
+    """Return True if gs sets no non-default blend mode, soft mask, or unknown state that would affect replacement text."""
+    if not isinstance(gs_name_obj, Name) or not isinstance(page_resources, Dictionary):
+        return False
+    ext = page_resources.get(Name("/ExtGState"))
+    if not isinstance(ext, Dictionary):
+        return False
+    gs = ext.get(gs_name_obj)
+    if not isinstance(gs, Dictionary):
+        return False
+    for key, val in gs.items():
+        kstr = str(key)
+        if kstr not in _SAFE_INHERITED_GS_KEYS:
+            return False
+        if kstr == "/BM" and val not in (Name("/Normal"), Name("/Compatible")):
+            return False
+        if kstr == "/SMask" and val != Name("/None"):
+            return False
+    return True
+
+
+@dataclass
+class _StreamExecState:
+    ctm: list[float]
+    clip_rects_user: list[list[tuple[float, float]]]
+    nonrect_clip: bool
+    pending_clip: bool
+    pending_rect: list[tuple[float, float]] | None
+    pending_complex: bool
+    unsafe_gs: bool
+    leading: float
+    q_stack: list[tuple[list[float], list[list[tuple[float, float]]], bool, bool, float]]
+    mc_stack: list[tuple[str, int | None, str | None]]
+    in_bt: bool
+    tlm: list[float]
+    tlm_known: bool
+    tm_known: bool
+
+
+@dataclass(frozen=True)
+class _OpStateSnap:
+    ctm: tuple[float, ...]
+    clip_rects_user: tuple[tuple[tuple[float, float], ...], ...]
+    nonrect_clip: bool
+    pending_clip: bool
+    unsafe_gs: bool
+    mc_stack: tuple[tuple[str, int | None, str | None], ...]
+    in_bt: bool
+    tlm: tuple[float, ...]
+    tlm_known: bool
+    tm_known: bool
+
+
+def _new_stream_exec_state() -> _StreamExecState:
+    return _StreamExecState(
+        ctm=[1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        clip_rects_user=[],
+        nonrect_clip=False,
+        pending_clip=False,
+        pending_rect=None,
+        pending_complex=False,
+        unsafe_gs=False,
+        leading=0.0,
+        q_stack=[],
+        mc_stack=[],
+        in_bt=False,
+        tlm=[1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        tlm_known=True,
+        tm_known=True,
+    )
+
+
+def _snap_state(st: _StreamExecState) -> _OpStateSnap:
+    return _OpStateSnap(
+        ctm=tuple(st.ctm),
+        clip_rects_user=tuple(tuple(rect) for rect in st.clip_rects_user),
+        nonrect_clip=st.nonrect_clip,
+        pending_clip=st.pending_clip,
+        unsafe_gs=st.unsafe_gs,
+        mc_stack=tuple(st.mc_stack),
+        in_bt=st.in_bt,
+        tlm=tuple(st.tlm),
+        tlm_known=st.tlm_known,
+        tm_known=st.tm_known,
+    )
+
+
+def _step_stream_state(
+    st: _StreamExecState,
+    args: Any,
+    operator: Any,
+    page_resources: Dictionary | None,
+) -> None:
+    oname = str(operator)
+    if oname in ("m", "l", "c", "v", "y") or (oname == "re" and len(args) != 4):
+        st.pending_complex = True
+
+    if oname == "q":
+        st.q_stack.append((list(st.ctm), list(st.clip_rects_user), st.nonrect_clip, st.unsafe_gs, st.leading))
+    elif oname == "Q":
+        if st.q_stack:
+            st.ctm, st.clip_rects_user, st.nonrect_clip, st.unsafe_gs, st.leading = st.q_stack.pop()
+    elif oname == "cm" and len(args) == 6:
+        st.ctm = _mat_mul([_num(x) for x in args], st.ctm)
+    elif oname == "re" and len(args) == 4:
+        if st.pending_rect is not None or st.pending_clip:
+            st.pending_complex = True
+        rx, ry, rw, rh = (_num(args[0]), _num(args[1]), _num(args[2]), _num(args[3]))
+        st.pending_rect = [
+            _transform_pt(st.ctm, px, py)
+            for px, py in ((rx, ry), (rx + rw, ry), (rx + rw, ry + rh), (rx, ry + rh))
+        ]
+    elif oname in ("W", "W*"):
+        st.pending_clip = True
+    elif oname in ("n", "S", "s", "f", "F", "f*", "B", "B*", "b", "b*"):
+        if st.pending_clip:
+            if st.pending_complex or st.pending_rect is None:
+                st.nonrect_clip = True
+            else:
+                st.clip_rects_user.append(st.pending_rect)
+        st.pending_clip = False
+        st.pending_rect = None
+        st.pending_complex = False
+    elif oname == "gs" and len(args) == 1:
+        if not _is_safe_inherited_gs(args[0], page_resources):
+            st.unsafe_gs = True
+    elif oname == "BMC":
+        tag = str(args[0]).lstrip("/") if args else ""
+        st.mc_stack.append((tag, None, None))
+    elif oname == "BDC":
+        tag = str(args[0]).lstrip("/") if args else ""
+        props = _bdc_props_dict(args, page_resources)
+        mcid_val: int | None = None
+        ledger_id: str | None = None
+        if props is not None:
+            if Name("/MCID") in props:
+                raw_m = props[Name("/MCID")]
+                if isinstance(raw_m, int) and not isinstance(raw_m, bool) and raw_m >= 0:
+                    mcid_val = int(raw_m)
+            if tag == "LedgerPDFObj" and Name("/Id") in props:
+                ledger_id = str(props[Name("/Id")])
+        st.mc_stack.append((tag, mcid_val, ledger_id))
+    elif oname == "EMC":
+        if st.mc_stack:
+            st.mc_stack.pop()
+    elif oname == "TL" and len(args) == 1:
+        st.leading = _num(args[0], 0.0)
+    elif oname == "BT":
+        st.in_bt = True
+        st.tlm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+        st.tlm_known = True
+        st.tm_known = True
+    elif oname == "ET":
+        st.in_bt = False
+    elif oname == "Tm" and len(args) == 6:
+        st.tlm = [_num(x) for x in args]
+        st.tlm_known = True
+        st.tm_known = True
+    elif oname == "Td" and len(args) == 2:
+        st.tlm = _mat_mul([1.0, 0.0, 0.0, 1.0, _num(args[0]), _num(args[1])], st.tlm)
+        st.tm_known = st.tlm_known
+    elif oname == "TD" and len(args) == 2:
+        tx, ty = _num(args[0]), _num(args[1])
+        st.leading = -ty
+        st.tlm = _mat_mul([1.0, 0.0, 0.0, 1.0, tx, ty], st.tlm)
+        st.tm_known = st.tlm_known
+    elif oname == "T*":
+        st.tlm = _mat_mul([1.0, 0.0, 0.0, 1.0, 0.0, -st.leading], st.tlm)
+        st.tm_known = st.tlm_known
+    elif oname in ("'", '"'):
+        st.tlm = _mat_mul([1.0, 0.0, 0.0, 1.0, 0.0, -st.leading], st.tlm)
+        st.tm_known = False
+    elif oname in ("Tj", "TJ"):
+        st.tm_known = False
+
+
+def _is_safe_insert_state(
+    snap: _OpStateSnap,
+    target_urect: tuple[float, float, float, float] | None,
+) -> bool:
+    """Return True if replacement operators emitted in page user space can safely be inserted at snap."""
+    if not _is_identity_ctm(snap.ctm):
+        return False
+    if snap.unsafe_gs or snap.pending_clip or snap.nonrect_clip:
+        return False
+    if snap.clip_rects_user:
+        if target_urect is None:
+            return False
+        if not all(_clip_contains_box(list(rect), target_urect) for rect in snap.clip_rects_user):
+            return False
+    for tag, mcid_val, _ledger_id in snap.mc_stack:
+        if mcid_val is not None or tag in ("Artifact", "LedgerPDFObj"):
+            return False
+    return True
+
+
+def _extract_persistent_ops(
+    ops: list[tuple[list[Any], Operator]],
+    start: int,
+    end: int,
+    *,
+    rel_q_only: bool = False,
+) -> list[tuple[list[Any], Operator]]:
+    """Extract graphics/text-state operators in [start, end] that persist past the removed block."""
+    out: list[tuple[list[Any], Operator]] = []
+    rel_q = 0
+    for idx in range(start, end + 1):
+        args, operator = ops[idx]
+        oname = str(operator)
+        if oname == "q":
+            rel_q += 1
+            continue
+        if oname == "Q":
+            rel_q -= 1
+            continue
+        if rel_q_only and rel_q != 0:
+            continue
+        if oname in _PERSISTENT_STATE_OPS:
+            out.append((args, operator))
+        elif oname == "TD" and len(args) == 2:
+            out.append(([-_num(args[1])], Operator("TL")))
+        elif oname == '"' and len(args) >= 2:
+            out.append(([args[0]], Operator("Tw")))
+            out.append(([args[1]], Operator("Tc")))
+    return out
+
+
+def _neutralize_single_target_op(
+    args: Any,
+    oname: str,
+    run: TextRun,
+) -> list[tuple[list[Any], Operator]]:
+    """Return neutral advance/state ops replacing one target text-showing op inside a shared BT..ET."""
+    out: list[tuple[list[Any], Operator]] = []
+    adv_pt = sum(g.advance_visual for g in run.glyphs)
+    scale = max(1e-4, run.font_size_pt * max(0.01, run.horiz_scale))
+    tj_adv = round(-adv_pt * 1000.0 / scale, 2)
+    if oname in ("Tj", "TJ"):
+        if abs(tj_adv) > 0.01:
+            out.append(([Array([tj_adv])], Operator("TJ")))
+    elif oname == "'":
+        out.append(([], Operator("T*")))
+        if abs(tj_adv) > 0.01:
+            out.append(([Array([tj_adv])], Operator("TJ")))
+    elif oname == '"':
+        out.append(([args[0]], Operator("Tw")))
+        out.append(([args[1]], Operator("Tc")))
+        out.append(([], Operator("T*")))
+        if abs(tj_adv) > 0.01:
+            out.append(([Array([tj_adv])], Operator("TJ")))
+    return out
+
+
+def _find_exclusive_mcid_blocks(
+    ops: list[tuple[list[Any], Operator]],
+    page_resources: Dictionary | None,
+    target_mcid: int,
+    target_op_indices: dict[int, TextRun],
+) -> list[tuple[int, int, bool]]:
+    """Return [(mc_start, mc_end, inside_bt), ...] for balanced, exclusively-target BDC..EMC blocks of target_mcid."""
+    results: list[tuple[int, int, bool]] = []
+    in_bt = False
+    active_start: int | None = None
+    active_depth = 0
+    active_inside_bt = False
+    active_rel_q = 0
+    active_min_q = 0
+    active_bt_depth = 0
+    active_bt_crossed = False
+    active_has_foreign_paint = False
+
+    for idx, (args, operator) in enumerate(ops):
+        oname = str(operator)
+        if active_start is None:
+            if oname == "BT":
+                in_bt = True
+            elif oname == "ET":
+                in_bt = False
+            elif oname == "BDC":
+                props = _bdc_props_dict(args, page_resources)
+                if props is not None and Name("/MCID") in props:
+                    raw_m = props[Name("/MCID")]
+                    if isinstance(raw_m, int) and not isinstance(raw_m, bool) and int(raw_m) == target_mcid:
+                        active_start = idx
+                        active_depth = 1
+                        active_inside_bt = in_bt
+                        active_rel_q = 0
+                        active_min_q = 0
+                        active_bt_depth = 0
+                        active_bt_crossed = False
+                        active_has_foreign_paint = False
+        else:
+            if oname in ("BDC", "BMC"):
+                active_depth += 1
+            elif oname == "EMC":
+                active_depth -= 1
+                if active_depth == 0:
+                    q_balanced = active_rel_q == 0 and active_min_q >= 0
+                    bt_balanced = (not active_bt_crossed) and active_bt_depth == 0
+                    if q_balanced and bt_balanced and not active_has_foreign_paint:
+                        results.append((active_start, idx, active_inside_bt))
+                    active_start = None
+            elif oname == "q":
+                active_rel_q += 1
+            elif oname == "Q":
+                active_rel_q -= 1
+                if active_rel_q < active_min_q:
+                    active_min_q = active_rel_q
+            elif oname == "BT":
+                if active_inside_bt:
+                    active_bt_crossed = True
+                active_bt_depth += 1
+                in_bt = True
+            elif oname == "ET":
+                if active_bt_depth == 0:
+                    active_bt_crossed = True
+                else:
+                    active_bt_depth -= 1
+                in_bt = False
+            elif _is_painting_op(args, operator) and idx not in target_op_indices:
+                active_has_foreign_paint = True
+
+    return results
+
+
+def _find_deferred_safe_q(
+    ops: list[tuple[list[Any], Operator]],
+    snaps_after: list[_OpStateSnap],
+    start_idx: int,
+    target_op_indices: dict[int, TextRun],
+    target_urect: tuple[float, float, float, float] | None,
+) -> int | None:
+    """Find the first Q at or after start_idx that restores a safe insert state with no intervening non-target paint."""
+    for idx in range(start_idx, len(ops)):
+        args, operator = ops[idx]
+        oname = str(operator)
+        if oname == "Q":
+            if not snaps_after[idx].in_bt and _is_safe_insert_state(snaps_after[idx], target_urect):
+                return idx
+        elif _is_painting_op(args, operator) and idx not in target_op_indices:
+            return None
+    return None
+
 
 def neutralize_runs_in_page_streams(
     pdf: pikepdf.Pdf,
@@ -432,8 +863,15 @@ def neutralize_runs_in_page_streams(
     append_ops: list[tuple[list[Any], Operator]] | None = None,
     *,
     preserve_marked_content: bool = False,
+    target_mcid: int | None = None,
+    target_urect: tuple[float, float, float, float] | None = None,
 ) -> None:
-    """Surgically remove or neutralize target runs' operators while keeping all other runs identical."""
+    """Surgically remove or neutralize target runs' operators while keeping all other runs identical.
+
+    When append_ops is supplied and a graphics-state-safe in-place position exists at the first
+    target run's location, replacement operators are spliced in place to preserve paint and logical
+    extraction order across PDFium, raw Poppler, and tagged marked-content sequences.
+    """
     by_stream: dict[int, list[TextRun]] = {}
     for r in target_runs:
         if r.form_chain:
@@ -460,7 +898,20 @@ def neutralize_runs_in_page_streams(
         page_obj[Name("/Contents")] = s
         return
 
-    for s_idx, s_runs in by_stream.items():
+    page_resources = _resolve_inherited_resources_readonly(page_obj)
+    insert_stream_idx = min(by_stream.keys()) if (append_ops and by_stream) else -1
+    max_stream_idx = max(by_stream.keys()) if by_stream else -1
+
+    # Advance execution state across streams preceding insert_stream_idx so CTM/clip/MCID state is exact.
+    exec_state = _new_stream_exec_state()
+    if insert_stream_idx > 0:
+        for pre_idx in range(min(insert_stream_idx, len(streams))):
+            pre_ops = pikepdf.parse_content_stream(streams[pre_idx])
+            for args, operator in pre_ops:
+                _step_stream_state(exec_state, args, operator, page_resources)
+
+    for s_idx in sorted(by_stream.keys()):
+        s_runs = by_stream[s_idx]
         if not 0 <= s_idx < len(streams):
             continue
         stream = streams[s_idx]
@@ -493,43 +944,288 @@ def neutralize_runs_in_page_streams(
             draw_ops = [
                 idx
                 for idx in range(b_start, b_end + 1)
-                if str(ops[idx][1]) in ("Tj", "TJ", "'", '"')
+                if str(ops[idx][1]) in _TEXT_DRAW_OPS
             ]
             if draw_ops and all(idx in target_op_indices for idx in draw_ops):
                 drop_ranges.append((b_start, b_end))
 
+        # Plan in-place splice for the first stream containing target runs.
+        replace_mc_range: tuple[int, int] | None = None
+        suppress_mc_ranges: list[tuple[int, int]] = []
+        insert_after_idx: int | None = None
+        insert_at_dropped_bt: tuple[int, int] | None = None
+        split_bt_plan: dict[str, Any] | None = None
+        in_place_planned = False
+
+        if append_ops is not None and s_idx == insert_stream_idx and target_op_indices:
+            snaps_before: list[_OpStateSnap] = []
+            snaps_after: list[_OpStateSnap] = []
+            cur_st = exec_state
+            for args, operator in ops:
+                snaps_before.append(_snap_state(cur_st))
+                _step_stream_state(cur_st, args, operator, page_resources)
+                snaps_after.append(_snap_state(cur_st))
+
+            first_target_idx = min(target_op_indices.keys())
+            target_mc_blocks = (
+                _find_exclusive_mcid_blocks(ops, page_resources, target_mcid, target_op_indices)
+                if target_mcid is not None
+                else []
+            )
+            enclosing_mc = next(
+                ((ms, me, in_bt) for ms, me, in_bt in target_mc_blocks if ms <= first_target_idx <= me),
+                None,
+            )
+            enclosing_bt = next(
+                ((bs, be) for bs, be in bt_blocks if bs <= first_target_idx <= be),
+                None,
+            )
+            enclosing_drop_bt = next(
+                ((bs, be) for bs, be in drop_ranges if bs <= first_target_idx <= be),
+                None,
+            )
+
+            # Case 1: Tagged edit with exclusively-target BDC..EMC outside BT..ET.
+            if enclosing_mc is not None and not enclosing_mc[2]:
+                mc_start, mc_end, _ = enclosing_mc
+                if _is_safe_insert_state(snaps_before[mc_start], target_urect):
+                    replace_mc_range = (mc_start, mc_end)
+                    in_place_planned = True
+                else:
+                    q_idx = _find_deferred_safe_q(ops, snaps_after, mc_end + 1, target_op_indices, target_urect)
+                    if q_idx is not None:
+                        suppress_mc_ranges.append((mc_start, mc_end))
+                        insert_after_idx = q_idx
+                        in_place_planned = True
+
+            # Case 2: First target run is inside a completely dropped BT..ET block.
+            elif enclosing_drop_bt is not None:
+                b_start, b_end = enclosing_drop_bt
+                if _is_safe_insert_state(snaps_before[b_start], target_urect):
+                    insert_at_dropped_bt = (b_start, b_end)
+                    if enclosing_mc is not None and b_start <= enclosing_mc[0] and enclosing_mc[1] <= b_end:
+                        suppress_mc_ranges.append((enclosing_mc[0], enclosing_mc[1]))
+                    in_place_planned = True
+                else:
+                    q_idx = _find_deferred_safe_q(ops, snaps_after, b_end + 1, target_op_indices, target_urect)
+                    if q_idx is not None:
+                        insert_after_idx = q_idx
+                        if enclosing_mc is not None and b_start <= enclosing_mc[0] and enclosing_mc[1] <= b_end:
+                            suppress_mc_ranges.append((enclosing_mc[0], enclosing_mc[1]))
+                        in_place_planned = True
+
+            # Case 3: First target run is inside a shared BT..ET block.
+            elif enclosing_bt is not None:
+                b_start, b_end = enclosing_bt
+                bt_mc_depth = len(snaps_before[b_start].mc_stack)
+                if _is_safe_insert_state(snaps_before[b_start], target_urect):
+                    split_start: int | None = None
+                    split_end: int | None = None
+                    if enclosing_mc is not None and b_start < enclosing_mc[0] and enclosing_mc[1] < b_end:
+                        # Subcase 3a: Tagged BDC..EMC inside a shared BT..ET.
+                        if (
+                            len(snaps_before[enclosing_mc[0]].mc_stack) == bt_mc_depth
+                            and len(snaps_after[enclosing_mc[1]].mc_stack) == bt_mc_depth
+                            and _is_safe_insert_state(snaps_before[enclosing_mc[0]], target_urect)
+                        ):
+                            split_start, split_end = enclosing_mc[0], enclosing_mc[1]
+                    elif target_mcid is None:
+                        # Subcase 3b: Untagged contiguous target run(s) inside a shared BT..ET.
+                        if (
+                            len(snaps_before[first_target_idx].mc_stack) == bt_mc_depth
+                            and _is_safe_insert_state(snaps_before[first_target_idx], target_urect)
+                        ):
+                            split_start = first_target_idx
+                            split_end = first_target_idx
+                            # Extend split_end across contiguous target runs (and intervening positioning/state ops).
+                            scan = first_target_idx + 1
+                            while scan < b_end:
+                                scan_name = str(ops[scan][1])
+                                if scan in target_op_indices:
+                                    split_end = scan
+                                    scan += 1
+                                    continue
+                                if scan_name in ("BDC", "BMC", "EMC") or scan_name in _TEXT_DRAW_OPS:
+                                    break
+                                # Look ahead for another target op before any non-target draw or MC op.
+                                nxt_target = None
+                                for look in range(scan + 1, b_end):
+                                    lname = str(ops[look][1])
+                                    if look in target_op_indices:
+                                        nxt_target = look
+                                        break
+                                    if lname in ("BDC", "BMC", "EMC") or lname in _TEXT_DRAW_OPS:
+                                        break
+                                if nxt_target is not None:
+                                    split_end = nxt_target
+                                    scan = nxt_target + 1
+                                else:
+                                    break
+
+                    if split_start is not None and split_end is not None:
+                        has_prefix_draw = any(
+                            str(ops[i][1]) in _TEXT_DRAW_OPS and i not in target_op_indices
+                            for i in range(b_start + 1, split_start)
+                        )
+                        has_suffix_draw = any(
+                            str(ops[i][1]) in _TEXT_DRAW_OPS and i not in target_op_indices
+                            for i in range(split_end + 1, b_end)
+                        )
+                        can_split = True
+                        restore_ops: list[tuple[list[Any], Operator]] = []
+                        if has_suffix_draw:
+                            first_suffix_op = next(
+                                (
+                                    k
+                                    for k in range(split_end + 1, b_end)
+                                    if str(ops[k][1]) in ("Tm", "Td", "TD", "T*", "Tj", "TJ", "'", '"')
+                                ),
+                                None,
+                            )
+                            if first_suffix_op is not None:
+                                fs_name = str(ops[first_suffix_op][1])
+                                if fs_name == "Tm":
+                                    pass
+                                elif fs_name in ("Td", "TD", "T*", "'", '"'):
+                                    if snaps_after[split_end].tlm_known:
+                                        restore_ops.append(
+                                            ([round(v, 6) for v in snaps_after[split_end].tlm], Operator("Tm"))
+                                        )
+                                    else:
+                                        can_split = False
+                                else:
+                                    # Next op is Tj/TJ on the same line: safe only when tm before split_start was known.
+                                    if snaps_before[split_start].tm_known and snaps_after[split_end].tlm_known:
+                                        restore_ops.append(
+                                            ([round(v, 6) for v in snaps_after[split_end].tlm], Operator("Tm"))
+                                        )
+                                        last_tlm_pos = split_start
+                                        for k in range(split_start, split_end + 1):
+                                            if str(ops[k][1]) in ("Tm", "Td", "TD", "T*", "'", '"'):
+                                                last_tlm_pos = k
+                                        for k in range(last_tlm_pos, split_end + 1):
+                                            if k in target_op_indices:
+                                                run_k = target_op_indices[k]
+                                                adv_pt = sum(g.advance_visual for g in run_k.glyphs)
+                                                scale = max(1e-4, run_k.font_size_pt * max(0.01, run_k.horiz_scale))
+                                                tj_adv = round(-adv_pt * 1000.0 / scale, 2)
+                                                if abs(tj_adv) > 0.01:
+                                                    restore_ops.append(([Array([tj_adv])], Operator("TJ")))
+                                    else:
+                                        can_split = False
+
+                        if can_split:
+                            split_bt_plan = {
+                                "b_start": b_start,
+                                "b_end": b_end,
+                                "split_start": split_start,
+                                "split_end": split_end,
+                                "has_prefix_draw": has_prefix_draw,
+                                "has_suffix_draw": has_suffix_draw,
+                                "restore_ops": restore_ops,
+                            }
+                            in_place_planned = True
+
+                # If shared BT..ET could not be split safely, insert right after ET when safe.
+                if not in_place_planned:
+                    if _is_safe_insert_state(snaps_after[b_end], target_urect):
+                        insert_after_idx = b_end
+                        in_place_planned = True
+                    else:
+                        q_idx = _find_deferred_safe_q(ops, snaps_after, b_end + 1, target_op_indices, target_urect)
+                        if q_idx is not None:
+                            insert_after_idx = q_idx
+                            in_place_planned = True
+
         def in_dropped_bt(idx: int) -> bool:
             return any(a <= idx <= b for a, b in drop_ranges)
 
+        def in_suppressed_mc(idx: int) -> bool:
+            return any(a <= idx <= b for a, b in suppress_mc_ranges)
+
         new_ops: list[tuple[list[Any], Operator]] = []
-        for idx, (args, operator) in enumerate(ops):
-            oname = str(operator)
-            if in_dropped_bt(idx):
-                if oname in _PERSISTENT_STATE_OPS or (preserve_marked_content and oname in ("BMC", "BDC", "EMC")):
-                    new_ops.append((args, operator))
+        idx = 0
+        n_ops = len(ops)
+        while idx < n_ops:
+            if replace_mc_range is not None and idx == replace_mc_range[0]:
+                mc_start, mc_end = replace_mc_range
+                new_ops.extend(_extract_persistent_ops(ops, mc_start, mc_end, rel_q_only=True))
+                if append_ops is not None:
+                    new_ops.extend(append_ops)
+                    append_ops = None
+                idx = mc_end + 1
                 continue
-            if idx in target_op_indices:
-                run = target_op_indices[idx]
-                adv_pt = sum(g.advance_visual for g in run.glyphs)
-                scale = max(1e-4, run.font_size_pt * max(0.01, run.horiz_scale))
-                tj_adv = round(-adv_pt * 1000.0 / scale, 2)
-                if oname in ("Tj", "TJ"):
-                    if abs(tj_adv) > 0.01:
-                        new_ops.append(([Array([tj_adv])], Operator("TJ")))
-                elif oname == "'":
-                    new_ops.append(([], Operator("T*")))
-                    if abs(tj_adv) > 0.01:
-                        new_ops.append(([Array([tj_adv])], Operator("TJ")))
-                elif oname == '"':
+
+            if split_bt_plan is not None and idx == split_bt_plan["b_start"]:
+                b_start = split_bt_plan["b_start"]
+                b_end = split_bt_plan["b_end"]
+                sp_start = split_bt_plan["split_start"]
+                sp_end = split_bt_plan["split_end"]
+                if split_bt_plan["has_prefix_draw"]:
+                    new_ops.append(([], Operator("BT")))
+                    new_ops.extend(ops[b_start + 1 : sp_start])
+                    new_ops.append(([], Operator("ET")))
+                else:
+                    new_ops.extend(_extract_persistent_ops(ops, b_start + 1, sp_start - 1))
+
+                new_ops.extend(_extract_persistent_ops(ops, sp_start, sp_end))
+                if append_ops is not None:
+                    new_ops.extend(append_ops)
+                    append_ops = None
+
+                if split_bt_plan["has_suffix_draw"]:
+                    new_ops.append(([], Operator("BT")))
+                    new_ops.extend(split_bt_plan["restore_ops"])
+                    for s_op_idx in range(sp_end + 1, b_end):
+                        s_args, s_op = ops[s_op_idx]
+                        if s_op_idx in target_op_indices:
+                            new_ops.extend(_neutralize_single_target_op(s_args, str(s_op), target_op_indices[s_op_idx]))
+                        else:
+                            new_ops.append((s_args, s_op))
+                    new_ops.append(([], Operator("ET")))
+                else:
+                    new_ops.extend(_extract_persistent_ops(ops, sp_end + 1, b_end - 1))
+
+                idx = b_end + 1
+                continue
+
+            args, operator = ops[idx]
+            oname = str(operator)
+
+            if in_suppressed_mc(idx) and not in_dropped_bt(idx):
+                # Suppressing an outer target BDC..EMC shell whose replacement is deferred to after Q.
+                if oname in ("BDC", "BMC", "EMC"):
+                    idx += 1
+                    continue
+
+            if in_dropped_bt(idx):
+                if oname in _PERSISTENT_STATE_OPS:
+                    new_ops.append((args, operator))
+                elif oname == "TD" and len(args) == 2:
+                    new_ops.append(([-_num(args[1])], Operator("TL")))
+                elif oname == '"' and len(args) >= 2:
                     new_ops.append(([args[0]], Operator("Tw")))
                     new_ops.append(([args[1]], Operator("Tc")))
-                    new_ops.append(([], Operator("T*")))
-                    if abs(tj_adv) > 0.01:
-                        new_ops.append(([Array([tj_adv])], Operator("TJ")))
+                elif preserve_marked_content and oname in ("BMC", "BDC", "EMC") and not in_suppressed_mc(idx):
+                    new_ops.append((args, operator))
+                if insert_at_dropped_bt is not None and idx == insert_at_dropped_bt[1] and append_ops is not None:
+                    new_ops.extend(append_ops)
+                    append_ops = None
+                idx += 1
                 continue
-            new_ops.append((args, operator))
 
-        if append_ops and s_idx == max(by_stream.keys()):
+            if idx in target_op_indices:
+                new_ops.extend(_neutralize_single_target_op(args, oname, target_op_indices[idx]))
+            else:
+                new_ops.append((args, operator))
+
+            if insert_after_idx is not None and idx == insert_after_idx and append_ops is not None:
+                new_ops.extend(append_ops)
+                append_ops = None
+
+            idx += 1
+
+        if append_ops and s_idx == max_stream_idx:
             new_ops.extend(append_ops)
             append_ops = None
 
@@ -918,8 +1614,27 @@ def replace_paragraph_bytes(
             mcid_language=target_mcid_language,
             edit_object_id=para.editable_object_id,
         )
+        pad_u = 2.0
+        u_pts = [
+            _visual_pt_to_user(geom, user_unit, new_rect.left - pad_u, new_rect.top - pad_u),
+            _visual_pt_to_user(geom, user_unit, new_rect.right + pad_u, new_rect.top - pad_u),
+            _visual_pt_to_user(geom, user_unit, new_rect.right + pad_u, new_rect.bottom + pad_u),
+            _visual_pt_to_user(geom, user_unit, new_rect.left - pad_u, new_rect.bottom + pad_u),
+        ]
+        target_urect = (
+            min(p[0] for p in u_pts),
+            min(p[1] for p in u_pts),
+            max(p[0] for p in u_pts),
+            max(p[1] for p in u_pts),
+        )
         neutralize_runs_in_page_streams(
-            pdf, page_obj, target_runs, append_ops=append_ops, preserve_marked_content=target_mcid is not None,
+            pdf,
+            page_obj,
+            target_runs,
+            append_ops=append_ops,
+            preserve_marked_content=target_mcid is not None,
+            target_mcid=mcid_to_emit,
+            target_urect=target_urect,
         )
 
         out_buf = BytesIO()
