@@ -105,6 +105,7 @@ export function BookmarkPanel({
             <input
               className="bm-input"
               autoFocus
+              onFocus={(e) => e.target.select()}
               value={editing.value}
               onChange={(e) => setEditing({ key: n.key, value: e.target.value })}
               onBlur={commit}

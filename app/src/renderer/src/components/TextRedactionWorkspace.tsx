@@ -1,3 +1,4 @@
+import { plainError } from '../../../shared/plain-errors'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { TextRedactionApplyResult, TextRedactionMatch } from '../../../shared/text-redaction'
 import { dialogKeyHandler } from '../dialog-focus'
@@ -77,7 +78,7 @@ export function TextRedactionWorkspace({
       setMatches(preview.matches)
       setSelectedIds(preview.matches.map((m) => m.matchId))
     } catch (err) {
-      setError((err as Error).message)
+      setError(plainError(err, 'That did not work. Nothing was changed.'))
     } finally {
       setBusy(false)
     }
@@ -122,7 +123,7 @@ export function TextRedactionWorkspace({
         `Saved redacted copy: ${saved.result.redactedMatchCount} match(es) excised, ${saved.result.rasterizedPages} rasterized page(s).`
       )
     } catch (err) {
-      setError((err as Error).message)
+      setError(plainError(err, 'That did not work. Nothing was changed.'))
     } finally {
       setBusy(false)
     }
@@ -140,7 +141,7 @@ export function TextRedactionWorkspace({
       })
       setRecheckMatches(check.matchCount)
     } catch (err) {
-      setError((err as Error).message)
+      setError(plainError(err, 'That did not work. Nothing was changed.'))
     } finally {
       setBusy(false)
     }

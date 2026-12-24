@@ -1386,7 +1386,7 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
                               {pending}
                             </span>
                           )}
-                          {isSel && (
+                          {isSel && pending === undefined && (
                             <>
                               <span className="ne-handle nw" />
                               <span className="ne-handle ne" />
@@ -1436,6 +1436,46 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
                         </div>
                       )
                     })}
+
+                    {!savedResult && operations.some((op) => op.kind === 'insert_vector') && (
+                      <svg className="ne-pending-shapes" role="img" aria-label="Shapes not saved yet"
+                        viewBox={`0 0 ${page.displayWidthPt} ${page.displayHeightPt}`} preserveAspectRatio="none">
+                        {operations.map((op, index) => {
+                          if (op.kind !== 'insert_vector') return null
+                          const { shape, bbox } = op.spec
+                          const key = `pending-shape-${index}`
+                          const rest = {
+                            fill: 'none', strokeWidth: op.spec.lineWidth ?? 1,
+                            stroke: `rgb(${(op.spec.strokeRgb ?? [0, 0, 0]).map((v) => Math.round(v * 255)).join(' ')})`
+                          }
+                          if (shape === 'line') {
+                            return <line key={key} {...rest} x1={op.spec.x1Pt} y1={op.spec.y1Pt} x2={op.spec.x2Pt} y2={op.spec.y2Pt} />
+                          }
+                          if (!bbox) return null
+                          const w = bbox[2] - bbox[0]
+                          const h = bbox[3] - bbox[1]
+                          return shape === 'circle' || shape === 'ellipse'
+                            ? <ellipse key={key} {...rest} cx={bbox[0] + w / 2} cy={bbox[1] + h / 2} rx={w / 2} ry={h / 2} />
+                            : <rect key={key} {...rest} x={bbox[0]} y={bbox[1]} width={w} height={h} />
+                        })}
+                      </svg>
+                    )}
+
+                    {!savedResult && operations.map((op, index) => op.kind === 'insert_image' && (
+                      <span
+                        key={`pending-image-${index}`}
+                        className="ne-pending-image"
+                        title="Not saved yet. Preview Changes shows the picture."
+                        style={{
+                          left: `${visualPtToScreenPx(op.spec.bbox[0], zoom)}px`,
+                          top: `${visualPtToScreenPx(op.spec.bbox[1], zoom)}px`,
+                          width: `${visualPtToScreenPx(op.spec.bbox[2] - op.spec.bbox[0], zoom)}px`,
+                          height: `${visualPtToScreenPx(op.spec.bbox[3] - op.spec.bbox[1], zoom)}px`
+                        }}
+                      >
+                        Image
+                      </span>
+                    ))}
 
                     {!savedResult && operations.map((op, index) => op.kind === 'insert_textbox' && (
                       <span

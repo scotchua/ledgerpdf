@@ -10,6 +10,8 @@ Every click goes to the point on screen, so a covered button fails the check.
    and the list of fields to total takes commas and spaces as typed.
 3. The four whole-document tools name the open file and use it.
 4. A blank form from another program can be filled and saved.
+5. A new bookmark takes the name typed, Find leaves the word readable, the
+   watermark window is laid out, and a shape shows as soon as it is drawn.
 """
 from hashlib import sha256
 from pathlib import Path
@@ -93,6 +95,14 @@ def check_editor(page):
     expect(add).to_have_count(0)
     expect(panel.locator('.ne-pending-box')).to_have_text('Synthetic note')
 
+    click(page, panel.get_by_role('button', name='Rect', exact=True))
+    page.mouse.move(box['x'] + box['width'] * 0.5, box['y'] + box['height'] * 0.5)
+    page.mouse.down()
+    page.mouse.move(box['x'] + box['width'] * 0.7, box['y'] + box['height'] * 0.55, steps=5)
+    page.mouse.up()
+    drawn = panel.locator('.ne-pending-shapes rect').bounding_box()
+    assert abs(drawn['x'] - box['x'] - box['width'] * 0.5) < 4 and abs(drawn['width'] - box['width'] * 0.2) < 6, drawn
+
     click(page, panel.get_by_role('button', name='Edit Text', exact=True))
     click(page, panel.get_by_role('button', name='Paragraph: Due'))
     editor = panel.get_by_label('Inline paragraph editor')
@@ -110,6 +120,35 @@ def check_editor(page):
     discard.wait_for(timeout=10000)
     click(page, discard)
     panel.wait_for(state='hidden', timeout=15000)
+
+
+def check_everyday(page):
+    click(page, page.locator('.bm-add'))
+    page.locator('.bm-input').wait_for(timeout=10000)
+    page.keyboard.type('Lead sheet')
+    page.keyboard.press('Enter')
+    expect(page.locator('.bm-row').filter(has_text='Lead sheet')).to_have_count(1)
+    assert 'New bookmark' not in page.locator('.bm-row').filter(has_text='Lead sheet').inner_text()
+
+    click_pdf_tool(page, '.stamp-copy-trigger')
+    dialog = page.get_by_role('dialog', name='Header, footer and watermark')
+    tops = [f.bounding_box()['y'] for f in dialog.locator('input').all()]
+    lefts = {round(f.bounding_box()['x']) for f in dialog.locator('input').all()}
+    assert len(lefts) == 1 and all(b - a > 40 for a, b in zip(tops, tops[1:])), (lefts, tops)
+    page.screenshot(path=str(SHOTS / '08-watermark.png'))
+    page.keyboard.press('Escape')
+    dialog.wait_for(state='hidden', timeout=10000)
+
+    click(page, page.get_by_role('button', name='Find', exact=True))
+    page.get_by_placeholder('Amount, word, or phrase').fill('synthetic')
+    page.keyboard.press('Enter')
+    step = page.get_by_role('button', name='Next match')
+    expect(step).to_be_enabled(timeout=30000)
+    click(page, step)
+    page.locator('.binder-find-highlight').first.wait_for(timeout=15000)
+    page.wait_for_timeout(600)
+    page.screenshot(path=str(SHOTS / '09-find.png'))
+    click(page, page.get_by_role('button', name='Close Find'))
 
 
 def check_builder(page):
@@ -216,6 +255,8 @@ def main():
             wait_open(page)
             check_copy_tool(page, plain, safe)
             print('PASS the four whole-document tools use the open file', flush=True)
+            check_everyday(page)
+            print('PASS bookmark name, watermark window and Find', flush=True)
             check_editor(page)
             print('PASS Edit PDF text box and paragraph editor work by mouse', flush=True)
             check_builder(page)

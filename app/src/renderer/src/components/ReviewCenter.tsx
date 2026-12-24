@@ -314,7 +314,7 @@ export function ReviewCenter({
                         setFootingDraft({ id: '', reason: '', by: reviewerInitials })
                       }}
                     >Save follow-up</button>
-                    <p>Follow-up is recorded. The footing exception stays open.</p>
+                    <p>Saving a follow-up keeps your reason with the binder. The footing exception stays open.</p>
                   </div>
                   {item.proposals?.map((proposal, index) => (
                     <div className="review-note" key={`${item.id}:proposal:${index}`}>

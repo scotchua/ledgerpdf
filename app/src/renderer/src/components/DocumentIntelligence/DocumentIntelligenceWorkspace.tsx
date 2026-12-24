@@ -1190,7 +1190,7 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
             return;
           }
           const selectedCols = tapeColumns.cols;
-          const title = tableBaseline?.tableId ? `Table ${tableBaseline.tableId}` : 'DocIntel Footing';
+          const title = tableBaseline ? `Table, page ${tableBaseline.pageIndex + 1}` : 'Footing';
           if (createNativeTapeFromCurrentTable(selectedCols, title)) return;
           if (!filePath) return;
           // The engine tape reads the original file, not the edited table, so it

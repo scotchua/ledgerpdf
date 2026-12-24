@@ -1,3 +1,4 @@
+import { plainError } from '../../../shared/plain-errors'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { PdfAExportResult } from '../../../shared/pdfa-export'
 import type { PrintPreflightReport } from '../../../shared/print-preflight'
@@ -58,7 +59,7 @@ export function PdfAExportWorkspace({
       })
       .catch((err) => {
         if (!active) return
-        setError((err as Error).message)
+        setError(plainError(err, 'That did not work. Nothing was changed.'))
       })
       .finally(() => {
         if (active) setBusy(false)
@@ -82,7 +83,7 @@ export function PdfAExportWorkspace({
         `Saved PDF/A-2b copy (${saved.result.output_sha256.slice(0, 12)}…) — independent veraPDF validator: ${saved.result.independentValidator.status}.`
       )
     } catch (err) {
-      setError((err as Error).message)
+      setError(plainError(err, 'That did not work. Nothing was changed.'))
     } finally {
       setBusy(false)
     }
@@ -96,7 +97,7 @@ export function PdfAExportWorkspace({
       const check = await window.wpt.pdfAPreflight({ path: result.output_path })
       setReloadedPreflight(check.preflight)
     } catch (err) {
-      setError((err as Error).message)
+      setError(plainError(err, 'That did not work. Nothing was changed.'))
     } finally {
       setBusy(false)
     }

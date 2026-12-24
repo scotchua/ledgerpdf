@@ -2720,7 +2720,9 @@ export default function App(): React.JSX.Element {
         if (!out) {
           const revision = liveRevision.current
           const documentId = liveDocumentId.current
-          const stem = binderPath ? baseName(binderPath).replace(/\.pdf$/i, '') : binderStem
+          const own = session.sources.some((source) =>
+            baseName(source.path).replace(/\.[^.]+$/, '').toLowerCase() === binderStem.toLowerCase())
+          const stem = binderPath ? baseName(binderPath).replace(/\.pdf$/i, '') : own ? `${binderStem} binder` : binderStem
           out = await window.wpt.chooseBinderOutput(binderPath ? `${stem} (editable copy).pdf` : `${stem}.pdf`)
           if (!out) return
           if (revision !== liveRevision.current || documentId !== liveDocumentId.current ||
@@ -3906,7 +3908,7 @@ export default function App(): React.JSX.Element {
       setPrintPreflight(prepared)
       setStatus(`Print preflight ready for ${prepared.pages} page(s). Review before confirming; no print job submitted.`)
     } catch (e) {
-      setStatus(`Print preflight stopped: ${(e as Error).message}`)
+      setStatus(`Print check stopped: ${plainError(e, 'This binder could not be prepared for printing.')}`)
     } finally {
       setBusy(false)
     }
@@ -3949,8 +3951,9 @@ export default function App(): React.JSX.Element {
         setStatus(`Print stopped: ${res.reason ?? 'Unable to complete print action.'}`)
       }
     } catch (e) {
-      setPrintPreflightError((e as Error).message)
-      setStatus(`Print stopped: ${(e as Error).message}`)
+      const why = plainError(e, 'The print job could not be started.')
+      setPrintPreflightError(why)
+      setStatus(`Print stopped: ${why}`)
     } finally {
       setPrintPreflightBusy(false)
     }
@@ -4351,7 +4354,7 @@ export default function App(): React.JSX.Element {
       const allowed = await window.wpt.pasteSources()
       if (allowed.length) await importPaths(allowed)
     } catch (e) {
-      setStatus(`Paste stopped: ${(e as Error).message}`)
+      setStatus(`Paste stopped: ${plainError(e, 'The clipboard could not be added.')}`)
     }
   }, [importPaths])
 

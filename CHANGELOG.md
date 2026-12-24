@@ -101,6 +101,11 @@ Versioning once a stable compatibility promise is published.
   spaces as you type them.
 - In Edit PDF, Add Text Box and Cancel can be clicked, a short paragraph gets an
   editor big enough to type in, and changes you have not saved show on the page.
+- A new bookmark takes the name you type, Find no longer hides the word it found,
+  long messages at the bottom of the window wrap instead of being cut off, and
+  Save no longer proposes a name it will refuse.
+- The header, footer and watermark window is laid out, lists of text and form
+  fields no longer overlap, and a chosen tab stays readable under the pointer.
 - Safe copy, smaller copy, pages as images and searchable copy use the PDF you
   have open and name it first. You can still choose another one.
 - Document Intelligence no longer has five tabs that did nothing. Results and

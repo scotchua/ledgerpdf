@@ -1,3 +1,4 @@
+import { plainError } from '../../../shared/plain-errors'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { dialogKeyHandler } from '../dialog-focus'
 import type { BinderPageOriginal } from '../edit-copy-original'
@@ -152,7 +153,7 @@ export function SplitPdfWorkspace({ binderPage = null, onClose }: { binderPage?:
       const picked = await window.wpt.splitPdfChooseOutputDir()
       if (picked) setOutDir(picked)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      setError(plainError(err, 'That did not work. Nothing was changed.'))
     } finally {
       setBusy(false)
     }
@@ -179,7 +180,7 @@ export function SplitPdfWorkspace({ binderPage = null, onClose }: { binderPage?:
       setPreview(res)
     } catch (err) {
       setPreview(null)
-      setError(err instanceof Error ? err.message : String(err))
+      setError(plainError(err, 'That did not work. Nothing was changed.'))
     } finally {
       setBusy(false)
     }
@@ -197,7 +198,7 @@ export function SplitPdfWorkspace({ binderPage = null, onClose }: { binderPage?:
       setResult(saved)
       setPreview(null)
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      setError(plainError(err, 'That did not work. Nothing was changed.'))
     } finally {
       setBusy(false)
     }
