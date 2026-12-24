@@ -24,7 +24,7 @@ import pikepdf
 from pikepdf import Array, Dictionary, Name, String
 from PIL import Image
 
-from .geometry import PageGeom, appearance_matrix, visual_rect_to_user_rect
+from .geometry import PageGeom, appearance_matrix, center_on_page, visual_rect_to_user_rect
 from .graphic_stamps import validate_graphic_mark
 
 # Visual constants (points, displayed size)
@@ -348,6 +348,13 @@ def tape_size(lines: list[str], font: float | None = None) -> tuple[float, float
     w = max_chars * char_w + 2 * pad
     h = len(lines) * line_h + 2 * pad
     return (w, h)
+
+
+def tape_exceeds_page(geom: PageGeom, lines: list[str], font: float | None = None) -> bool:
+    """True when no position shows the whole tape."""
+    w, h = tape_size(lines, font)
+    dw, dh = geom.display_size
+    return w > dw or h > dh
 
 
 def tape_appearance(
@@ -748,7 +755,7 @@ def make_tape(
     app can reopen and edit while ordinary viewers just show the appearance."""
     tape_data = _checked_tape_data(tape_data)
     form, w, h = tape_appearance(pdf, lines, geom.rotate, agent=agent, font=font)
-    rect = visual_rect_to_user_rect(geom, nx, ny, w, h)
+    rect = visual_rect_to_user_rect(geom, *center_on_page(geom, nx, ny, w, h), w, h)
     contents = "Calculator tape: " + (lines[-1].strip() if lines else "")
     annot = _base_annot(pdf, rect, form, nm, author, contents, "tape")
     annot[Name("/WPT_Data")] = String(json.dumps(tape_data, separators=(",", ":")))

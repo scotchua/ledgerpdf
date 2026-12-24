@@ -124,6 +124,23 @@ def visual_rect_to_user_rect(
     return (ux - uw / 2, uy - uh / 2, ux + uw / 2, uy + uh / 2)
 
 
+def center_on_page(
+    geom: PageGeom, nx: float, ny: float, visual_w: float, visual_h: float
+) -> tuple[float, float]:
+    """The nearest center that keeps a visual_w x visual_h mark on the page.
+
+    A center that already fits comes back unchanged. A mark larger than the
+    page is centered; the caller decides whether that may be written.
+    Mirrors `centerOnPage` in the app's mark-layout.ts.
+    """
+    def axis(at: float, size: float, page: float) -> float:
+        half = size / (2 * page)
+        return 0.5 if half > 0.5 else min(1 - half, max(half, at))
+
+    dw, dh = geom.display_size
+    return axis(nx, visual_w, dw), axis(ny, visual_h, dh)
+
+
 def appearance_matrix(rotate: int) -> list[float] | None:
     """Form-XObject /Matrix that keeps an appearance upright on a rotated page.
 

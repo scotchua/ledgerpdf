@@ -155,12 +155,28 @@ def _tape_row_rect(geom: PageGeom, spec: dict, line_index: int) -> tuple[float, 
     w, h = tape_size(spec["lines"], spec.get("size"))
     _, line_h, pad = tape_metrics(spec.get("size"))
     dw, dh = geom.display_size
-    left = float(spec["nx"]) * dw - w / 2
-    top = float(spec["ny"]) * dh - h / 2
+    nx, ny = center_on_page(geom, float(spec["nx"]), float(spec["ny"]), w, h)
+    left = nx * dw - w / 2
+    top = ny * dh - h / 2
     return ((left + pad / 2) / dw,
             (top + pad + line_index * line_h) / dh,
             (left + w - pad / 2) / dw,
             (top + pad + (line_index + 1) * line_h) / dh)
+
+
+def _refuse_cut_off(geom: PageGeom, spec: dict, page_number: int) -> None:
+    """Stop a sent copy that would lose figures or words off the page edge.
+
+    An editable save is never stopped: the binder keeps the full content.
+    """
+    if spec["kind"] == "tape" and appearance.tape_exceeds_page(geom, spec["lines"], spec.get("size")):
+        raise ValueError(
+            f"The calculator tape on page {page_number} is larger than the page, so amounts would be "
+            "cut off. Make its text smaller or split it into shorter tapes, then try again.")
+    if spec["kind"] == "textbox" and shapes.note_exceeds_page(geom, spec):
+        raise ValueError(
+            f"The text note on page {page_number} has more words than the page can hold. "
+            "Shorten it or split it into two notes, then try again.")
 
 
 def _placement_matrix(form: pikepdf.Stream, rect: list[float]) -> tuple[float, ...]:
