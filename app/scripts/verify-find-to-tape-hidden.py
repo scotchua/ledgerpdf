@@ -286,7 +286,8 @@ def main():
             entries = tape(after, 'Search selections')['entries']
             assert len(entries) == 3, entries
             assert [(row['op'], row['value']) for row in entries] == [('+', 10000), ('+', 8175), ('-', 125)], entries
-            assert all('addedBy' not in row for row in entries), 'human Find actions acquired agent attribution'
+            assert entries[0].get('addedBy') == 'agent', 'the line the agent created lost its label'
+            assert all('addedBy' not in row for row in entries[1:]), 'human Find actions acquired agent attribution'
             assert 'February receipt' in entries[1]['source']['context'], entries[1]
             assert 'Prior-year comparative' not in entries[1]['source']['context']
             assert entries[1]['source']['text'] == '8,175.00'
@@ -302,7 +303,8 @@ def main():
             entries_touch = tape(after_touch, 'Search selections')['entries']
             assert len(entries_touch) == 4, entries_touch
             assert (entries_touch[3]['op'], entries_touch[3]['value']) == ('+', 4375)
-            assert all('addedBy' not in row for row in entries_touch), 'human touch action acquired agent attribution'
+            assert entries_touch[0].get('addedBy') == 'agent', 'the line the agent created lost its label'
+            assert all('addedBy' not in row for row in entries_touch[1:]), 'human touch action acquired agent attribution'
             assert 'March receipt' in entries_touch[3]['source']['context']
             assert after_touch['footingExceptions'] == exceptions_before
             with hidden_electron(APP, binder, root / 'touch-reopen-profile') as page:

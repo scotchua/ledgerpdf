@@ -85,8 +85,8 @@ try {
   const linked = JSON.parse(await call('binder_tape_rows', { tapeId: footId }))
   assert.deepEqual(linked, {
     tapeId: footId, pageId: ids[0], rows: [
-      { line: 1, operation: '+', amount: '600', runningResult: '600.00', origin: 'linked', sourcePageId: ids[1], sourceAvailable: true },
-      { line: 2, operation: '+', amount: '400', runningResult: '1000.00', origin: 'linked', sourcePageId: ids[1], sourceAvailable: true }
+      { line: 1, operation: '+', amount: '600', runningResult: '600.00', origin: 'linked', sourcePageId: ids[1], sourceAvailable: true, addedBy: 'agent' },
+      { line: 2, operation: '+', amount: '400', runningResult: '1000.00', origin: 'linked', sourcePageId: ids[1], sourceAvailable: true, addedBy: 'agent' }
     ], total: '1000.00', expectedTotal: '750.00', statedTotalSource: 'manual', tolerance: '0.00',
     variance: '+250.00', foots: false, outstandingExceptionId: exceptionId
   })

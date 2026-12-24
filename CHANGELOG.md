@@ -22,6 +22,15 @@ Versioning once a stable compatibility promise is published.
   is on. While asking is on, an agent cannot refresh a cover memo in place; it
   deletes the old cover page and adds a new one, each approved on its own.
 
+### Fixed: approving agent changes
+
+- A long list of ordinary changes can no longer push a serious one off the
+  approval card. Rewritten history, entries recorded as yours, unlabelled marks
+  and unknown parts come first, and each kind says how many it leaves out.
+- The card says when a change removes or adds the "agent work" label.
+- When the binder window is too slow to answer, you and the agent are told the
+  change may or may not have been applied, instead of that it failed.
+
 ### Page boxes in the print check
 
 - The desktop print check lists the media, crop, trim, bleed and art boxes in
@@ -31,7 +40,8 @@ Versioning once a stable compatibility promise is published.
 
 - The form field list, the author's field list and the tab numbers now follow
   the order a PDF reader's Tab key uses on each page, then page order.
-- A saved fillable PDF states the author's order with `/Tabs /W` (PDF 2.0).
+- A saved fillable PDF lists the fields in the author's order. A PDF 2.0 file
+  also states it with `/Tabs /W`, which earlier versions do not allow.
   Row and column order keep `/R` and `/C`; a page's existing `/S` is kept.
 - An empty signature field reads as a place to sign. LedgerPDF still does not sign.
 
