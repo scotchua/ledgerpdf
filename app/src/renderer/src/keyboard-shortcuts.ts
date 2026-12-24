@@ -8,6 +8,7 @@
 export interface BinderModalState {
   registerSnapshot: boolean
   editCopyOpen: boolean
+  nativeEditorOpen?: boolean
   noteCopyOpen: boolean
   highlightCopyOpen: boolean
   replyCopyOpen: boolean
@@ -53,6 +54,7 @@ export function isBinderModalOpen(modals: BinderModalState): boolean {
   return (
     modals.registerSnapshot ||
     modals.editCopyOpen ||
+    Boolean(modals.nativeEditorOpen) ||
     modals.noteCopyOpen ||
     modals.highlightCopyOpen ||
     modals.replyCopyOpen ||

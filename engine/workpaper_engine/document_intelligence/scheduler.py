@@ -9,7 +9,7 @@ from __future__ import annotations
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 import os
-from .platform_utils import peak_rss_mb
+from .platform_utils import current_rss_mb, peak_rss_mb
 import threading
 import time
 from typing import Any, Callable, TypeVar
@@ -17,19 +17,6 @@ from typing import Any, Callable, TypeVar
 from . import CancelToken, DocumentIntelligenceError, check_cancelled
 
 T = TypeVar("T")
-
-
-def current_rss_mb() -> float:
-    """Return current process RSS in MiB (Linux /proc/self/status or ru_maxrss fallback)."""
-    try:
-        with open("/proc/self/status", "r", encoding="utf-8") as fh:
-            for line in fh:
-                if line.startswith("VmRSS:"):
-                    kb = int(line.split()[1])
-                    return round(kb / 1024.0, 2)
-    except OSError:
-        pass
-    return peak_rss_mb()
 
 
 @dataclass(frozen=True)
@@ -123,6 +110,7 @@ class DocumentIntelligenceScheduler:
                 "nativeSubmitted": self._native_submitted,
                 "ocrSubmitted": self._ocr_submitted,
                 "currentRssMb": current_rss_mb(),
+                "peakRssMb": peak_rss_mb(),
             }
 
     def shutdown(self, *, wait: bool = True) -> None:

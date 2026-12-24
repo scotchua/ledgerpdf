@@ -87,16 +87,19 @@ await access(veraBoldFont, constants.R_OK)
 await access(veraObliqueFont, constants.R_OK)
 await access(veraBoldObliqueFont, constants.R_OK)
 await access(veraLicense, constants.R_OK)
-// Edit a copy proves LiberationSans digits and letters against a full regular reference
-// (edit_copy_glyphs.reference_paths). The frozen engine cannot see the source tree, so bundle
-// the exact pdfjs-dist file and its license at the fixed path the engine reads under its own
-// bundle root.
+// Edit a copy and the native editor verify Liberation Sans glyphs against full reference faces,
+// and revision reports embed LiberationSans Bold. Bundle the exact pdfjs-dist files and their
+// license where the frozen engine looks for them.
 const liberationDir = path.join(appDir, 'node_modules', 'pdfjs-dist', 'standard_fonts')
-const liberationFont = path.join(liberationDir, 'LiberationSans-Regular.ttf')
-const liberationBoldFont = path.join(liberationDir, 'LiberationSans-Bold.ttf')
-const liberationLicense = path.join(liberationDir, 'LICENSE_LIBERATION')
-const liberationDest = 'workpaper_engine/reference_fonts'
-for (const file of [liberationFont, liberationBoldFont, liberationLicense]) {
+const liberationAssets = [
+  'LiberationSans-Regular.ttf',
+  'LiberationSans-Bold.ttf',
+  'LiberationSans-Italic.ttf',
+  'LiberationSans-BoldItalic.ttf',
+  'LICENSE_LIBERATION'
+].map((name) => path.join(liberationDir, name))
+const liberationDest = path.join('workpaper_engine', 'reference_fonts')
+for (const file of liberationAssets) {
   await access(file, constants.R_OK).catch(() => {
     throw new Error(`Edit a copy / revision report font asset is missing at ${file}. Run npm ci in app/ first.`)
   })
@@ -134,12 +137,7 @@ const pyInstallerArgs = [
   `${veraBoldObliqueFont}${path.delimiter}reportlab/fonts`,
   '--add-data',
   `${veraLicense}${path.delimiter}reportlab/fonts`,
-  '--add-data',
-  `${liberationFont}${path.delimiter}${liberationDest}`,
-  '--add-data',
-  `${liberationBoldFont}${path.delimiter}${liberationDest}`,
-  '--add-data',
-  `${liberationLicense}${path.delimiter}${liberationDest}`,
+  ...liberationAssets.flatMap((source) => ['--add-data', `${source}${path.delimiter}${liberationDest}`]),
   // Document Intelligence reads these packages' bundled data at runtime: the python-docx and
   // python-pptx default templates and pdfminer's CMaps (used by pdfplumber).
   '--collect-data',
@@ -183,27 +181,22 @@ const requiredData = [
   ['reportlab Vera font', /(?:^|[\\/])reportlab[\\/]fonts[\\/]Vera\.ttf$/],
   ['python-docx default template', /(?:^|[\\/])docx[\\/]templates[\\/]default\.docx$/],
   ['python-pptx default template', /(?:^|[\\/])pptx[\\/]templates[\\/]default\.pptx$/],
-  ['pdfminer CMaps', /(?:^|[\\/])pdfminer[\\/]cmap[\\/][^\\/]+$/],
-  [
-    'Edit a copy LiberationSans reference',
-    /(?:^|[\\/])workpaper_engine[\\/]reference_fonts[\\/]LiberationSans-Regular\.ttf$/
-  ],
-  [
-    'Revision report LiberationSans Bold font',
-    /(?:^|[\\/])workpaper_engine[\\/]reference_fonts[\\/]LiberationSans-Bold\.ttf$/
-  ],
-  ['Edit a copy Liberation license', /(?:^|[\\/])workpaper_engine[\\/]reference_fonts[\\/]LICENSE_LIBERATION$/]
+  ['pdfminer CMaps', /(?:^|[\\/])pdfminer[\\/]cmap[\\/][^\\/]+$/]
 ]
 const missingData = requiredData.filter(([, pattern]) => !bundled.some((f) => pattern.test(f))).map(([label]) => label)
 if (missingData.length > 0) {
   throw new Error(`Frozen sidecar is missing production engine data: ${missingData.join(', ')}`)
 }
-// The packaged reference must be byte-for-byte the pdfjs-dist file it was copied from.
-for (const source of [liberationFont, liberationBoldFont, liberationLicense]) {
-  const suffix = path.join(...liberationDest.split('/'), path.basename(source))
-  const copies = bundled.filter((f) => f === suffix || f.endsWith(`${path.sep}${suffix}`))
+// Every reference asset must occur once at the expected location and match its source bytes.
+for (const source of liberationAssets) {
+  const name = path.basename(source)
+  const suffix = path.join(liberationDest, name)
+  const copies = bundled.filter((f) => path.basename(f).toLowerCase() === name.toLowerCase())
   if (copies.length !== 1) {
     throw new Error(`Frozen sidecar must contain exactly one ${suffix}, found ${copies.length}`)
+  }
+  if (copies[0] !== suffix && !copies[0].endsWith(`${path.sep}${suffix}`)) {
+    throw new Error(`Frozen sidecar ${copies[0]} must be under ${liberationDest}`)
   }
   const [expected, actual] = await Promise.all([readFile(source), readFile(path.join(sidecarDir, copies[0]))])
   if (!expected.equals(actual)) {

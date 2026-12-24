@@ -38,6 +38,7 @@ from .form_calc import (
     DATE_FORMATS,
     FormCalcError,
     build_allowlisted_actions,
+    describe_acrobat_calc_compatibility,
     evaluate_form,
     external_calc_action_fields,
     format_decimal,
@@ -1473,6 +1474,21 @@ def _author(command: dict, *, apply: bool) -> dict:
         "fields": [_public_plan_field(row) for row in plan],
         **({"tab_order_mode": tab_mode} if ("tab_order_mode" in command or tab_mode != "explicit") else {}),
     }
+    if any(r["calculation"] is not None for r in rows):
+        compat_inputs = [
+            {
+                "name": r["name"],
+                "kind": r["kind"],
+                "format": r["format"],
+                "date_format": r["date_format"],
+                "calculation": r["calculation"],
+                "allow_override": r["allow_override"],
+                "overridden": False,
+                "value": r.get("initial_value", "") if isinstance(r.get("initial_value", ""), str) else "",
+            }
+            for r in rows
+        ]
+        result["acrobat_calculations"] = describe_acrobat_calc_compatibility(compat_inputs)
     if not apply:
         result["page_png"] = png
         return result
@@ -1577,6 +1593,19 @@ def form_author_draft_fill(command: dict) -> dict:
                 for f in calc_res["fields"]
             ],
             "calculation_order": calc_res["order"],
+            **({"acrobat_calculations": describe_acrobat_calc_compatibility([
+                {
+                    "name": r["name"],
+                    "kind": r["kind"],
+                    "format": r["format"],
+                    "date_format": r["date_format"],
+                    "calculation": r["calculation"],
+                    "allow_override": r["allow_override"],
+                    "overridden": False,
+                    "value": r.get("initial_value", "") if isinstance(r.get("initial_value", ""), str) else "",
+                }
+                for r in rows
+            ])} if any(r["calculation"] is not None for r in rows) else {}),
         }
     except FormAuthorRefusal:
         raise

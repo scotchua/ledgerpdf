@@ -6,15 +6,26 @@ import { buildPython, REPO } from './lib/build-python.mjs'
 // The inspection guard measures process-lifetime peak RSS. Keep the OCR and
 // Office fixtures in their own process so they cannot contaminate that reading.
 // On Windows that guard also caps the whole test process at 768 MB for good, so
-// the full-page scan fixtures in the production tests need their own process too.
+// the full-page scan fixtures in the production tests and the native editor
+// suites each run in their own process too.
 const intelligence = 'tests/document_intelligence'
-const production = readdirSync(path.join(REPO, 'engine', 'tests'))
+const testFiles = readdirSync(path.join(REPO, 'engine', 'tests')).sort()
+const production = testFiles
   .filter((name) => /^test_production_.*\.py$/.test(name))
-  .sort()
   .map((name) => `tests/${name}`)
 if (production.length === 0) throw new Error('No production tests found')
-const everythingElse = ['tests', '--ignore', intelligence, ...production.flatMap((file) => ['--ignore', file])]
-for (const args of [everythingElse, production, [intelligence]]) {
+const nativeEditor = testFiles
+  .filter((name) => /^test_native_(editor_.*|figure_identity)\.py$/.test(name))
+  .map((name) => `tests/${name}`)
+if (nativeEditor.length === 0) throw new Error('No native editor tests found')
+const everythingElse = [
+  'tests',
+  '--ignore',
+  intelligence,
+  ...production.flatMap((file) => ['--ignore', file]),
+  ...nativeEditor.flatMap((file) => ['--ignore', file])
+]
+for (const args of [everythingElse, production, nativeEditor, [intelligence]]) {
   const result = spawnSync(buildPython(), ['-m', 'pytest', ...args], {
     cwd: path.join(REPO, 'engine'),
     stdio: 'inherit'

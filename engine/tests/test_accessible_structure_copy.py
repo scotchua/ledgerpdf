@@ -165,6 +165,62 @@ def test_repeated_exports_keep_the_same_document_hierarchy(tmp_path):
         current = upcoming
 
 
+@pytest.mark.parametrize("language", ["fr-FR", ""])
+def test_preserves_direct_mcid_language_override(tmp_path, language):
+    source = make_source(tmp_path, "source", ["Summary"], "en-US")
+    overridden = tmp_path / "overridden.pdf"
+    with pikepdf.open(source) as pdf:
+        page = pdf.pages[0]
+        instructions = pikepdf.parse_content_stream(page)
+        for operands, operator in instructions:
+            if str(operator) == "BDC" and operands[1].MCID == 1:
+                operands[1].Lang = String(language)
+        program = pikepdf.unparse_content_stream(instructions)
+        page.obj.Contents = pdf.make_stream(program)
+        pdf.save(overridden)
+
+    output = tmp_path / "output.pdf"
+    result = export_binder(spec(output, {"source": overridden}, [("source", 0, 0), ("source", 0, 90)]))
+    assert result["accessible"]["mcidCount"] == 16
+    with pikepdf.open(output) as pdf:
+        assert pdf.Root.Lang == String("en-US")
+        for page in pdf.pages:
+            assert page.obj.Contents.read_bytes() == program
+            overrides = {
+                props.MCID: str(props.Lang)
+                for operands, operator in pikepdf.parse_content_stream(page)
+                if str(operator) == "BDC" and "/Lang" in (props := operands[1])
+            }
+            assert overrides == {1: language}
+
+
+@pytest.mark.parametrize("extra, message", [
+    (b"/Lang (fr FR)", "language is invalid"),
+    (b"/Lang /French", "language is invalid"),
+    (b"/Lang [(fr)]", "language is invalid"),
+    (b"/Lang 7", "language is invalid"),
+    (b"/Lang (fr) /ActualText (substituted)", "optional language"),
+    (b"/Lang (fr) /Private << /Secret (hidden) >>", "optional language"),
+])
+def test_refuses_unsafe_direct_marked_content_properties(tmp_path, extra, message):
+    source = make_source(tmp_path, "source", ["Summary"], "en-US")
+    altered = tmp_path / "altered.pdf"
+    with pikepdf.open(source) as pdf:
+        page = pdf.pages[0]
+        content = page.obj.Contents.read_bytes()
+        program = content.replace(b"/MCID 1 >>", b"/MCID 1 " + extra + b" >>", 1)
+        assert program != content
+        page.obj.Contents = pdf.make_stream(program)
+        pdf.save(altered)
+
+    output = tmp_path / "output.pdf"
+    marker = b"Leave this destination unchanged"
+    output.write_bytes(marker)
+    with pytest.raises(AccessibleExportRefusal, match=message):
+        export_binder(spec(output, {"source": altered}, [("source", 0, 0)]))
+    assert output.read_bytes() == marker
+
+
 @pytest.mark.parametrize("source_turn", [0, 90])
 def test_ordinary_repeated_pages_rotate_from_their_source(tmp_path, source_turn):
     original = make_source(tmp_path, "original", ["Summary"])
