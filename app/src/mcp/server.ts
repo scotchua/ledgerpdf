@@ -58,6 +58,7 @@ import { registerTextRedactionMcpTools } from './text-redaction'
 import { registerCommentExchangeMcpTools } from './comment-exchange'
 import { registerPdfSignaturesMcpTools } from './pdf-signatures'
 import { registerProductionMcpTools } from './production'
+import { registerSplitPdfMcpTools } from './split-pdf'
 import { registerRevisionRollforwardMcpTools } from './revision-rollforward'
 import { applySchema, editCopyIdSchema, editCopyOperationSchema, editCopySuccess, editFontStrategySchema,
   pageNumberSchema, publicApply, publicPreview,
@@ -3481,6 +3482,7 @@ registerTextRedactionMcpTools(deliveryMcpServer, deliveryMcpDeps)
 registerCommentExchangeMcpTools(deliveryMcpServer, deliveryMcpDeps)
 registerPdfSignaturesMcpTools(deliveryMcpServer, deliveryMcpDeps)
 registerProductionMcpTools(deliveryMcpServer, deliveryMcpDeps)
+registerSplitPdfMcpTools(deliveryMcpServer, { runEngine })
 registerRevisionRollforwardMcpTools(deliveryMcpServer, { ...deliveryMcpDeps, isLiveOwner: () => Boolean(owner) })
 
 registerTool(

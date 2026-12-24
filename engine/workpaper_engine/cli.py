@@ -442,6 +442,15 @@ def handle(command: dict) -> dict:
     if cmd == "native_edit_compare":
         from .native_editor.api import native_edit_compare
         return {"ok": True, "result": native_edit_compare(command)}
+    if cmd == "split_pdf_info":
+        from .split_pdf import split_pdf_info
+        return {"ok": True, "result": split_pdf_info(command)}
+    if cmd == "split_pdf_preview":
+        from .split_pdf import split_pdf
+        return {"ok": True, "result": split_pdf(command, apply=False)}
+    if cmd == "split_pdf_apply":
+        from .split_pdf import split_pdf
+        return {"ok": True, "result": split_pdf(command, apply=True)}
     if isinstance(cmd, str) and cmd.startswith("production_"):
         from .production.cli_dispatch import handle_production_command
         handled = handle_production_command(command)
@@ -588,6 +597,13 @@ def main() -> int:
                 result = {"ok": False, "error": f"OUTPUT_WRITE_FAILED: {type(exc).__name__}", "code": "OUTPUT_WRITE_FAILED"}
             else:
                 result = {"ok": False, "error": f"NATIVE_EDIT_REFUSED: {type(exc).__name__}", "code": "NATIVE_EDIT_REFUSED"}
+        elif isinstance(command, dict) and command.get("cmd") in {
+            "split_pdf_info", "split_pdf_preview", "split_pdf_apply"
+        }:
+            from .split_pdf import SplitRefusal
+            result = {"ok": False,
+                      "error": str(exc) if isinstance(exc, SplitRefusal)
+                      else "SPLIT_OPERATION_REFUSED: The PDF could not be split safely."}
         else:
             result = {
                 "ok": False,

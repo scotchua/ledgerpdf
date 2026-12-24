@@ -212,6 +212,7 @@ PDF_TOOL_ITEMS = [
     ('.text-redaction-trigger', 'Vector text redaction…'),
     ('.comment-exchange-trigger', 'Comments & XFDF…'),
     ('.pdf-signatures-trigger', 'Digital signatures…'),
+    ('.split-pdf-trigger', 'Split PDF…'),
 ]
 
 

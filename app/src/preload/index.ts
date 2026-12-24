@@ -46,6 +46,15 @@ import type {
   ProductionPreviewToken,
   ProductionResult
 } from '../shared/production'
+import type {
+  SplitApplyResult,
+  SplitMode,
+  SplitOutputDirSelection,
+  SplitPdfHandoffItem,
+  SplitPdfHandoffView,
+  SplitPdfSelection,
+  SplitPreviewDesktopResponse
+} from '../shared/split-pdf'
 
 /**
  * The entire surface the renderer gets. Everything is an explicit,
@@ -174,6 +183,37 @@ const api = {
     confirmations?: { confirm_destructive?: boolean }
   ): Promise<{ ok: boolean; item?: ProductionHandoffItem; result?: Record<string, unknown>; error?: string }> =>
     ipcRenderer.invoke('production:handoffResolve', id, decision, note, approvalDigest, confirmations),
+
+  /** Split PDF IPC surface (NAV-05). */
+  splitPdfChoosePdf: (): Promise<SplitPdfSelection | null> =>
+    ipcRenderer.invoke('splitPdf:choosePdf'),
+  splitPdfChooseOutputDir: (): Promise<SplitOutputDirSelection | null> =>
+    ipcRenderer.invoke('splitPdf:chooseOutputDir'),
+  splitPdfPreview: (payload: {
+    grantId: string
+    dirGrantId: string
+    mode: SplitMode
+    pagesPerPart?: number | null
+    prefix?: string
+  }): Promise<SplitPreviewDesktopResponse> =>
+    ipcRenderer.invoke('splitPdf:preview', payload),
+  splitPdfApply: (payload: {
+    desktopPreviewId: string
+    confirmStripSession?: boolean
+  }): Promise<SplitApplyResult> =>
+    ipcRenderer.invoke('splitPdf:apply', payload),
+  splitPdfClose: (grantId: string): Promise<void> =>
+    ipcRenderer.invoke('splitPdf:close', grantId),
+  splitPdfHandoffList: (): Promise<{ ok: boolean; views: SplitPdfHandoffView[]; error?: string }> =>
+    ipcRenderer.invoke('splitPdf:handoffList'),
+  splitPdfHandoffResolve: (
+    id: string,
+    decision: 'approved' | 'rejected' | 'dismiss',
+    approvalDigest?: string,
+    confirmStripSession?: boolean,
+    note?: string
+  ): Promise<{ ok: boolean; item?: SplitPdfHandoffItem; result?: SplitApplyResult; error?: string }> =>
+    ipcRenderer.invoke('splitPdf:handoffResolve', id, decision, approvalDigest, confirmStripSession, note),
 
   /** Open dialog; returns chosen paths (also authorizes them). PDFs or images. */
   openPdfs: (): Promise<string[]> => ipcRenderer.invoke('dialog:openPdfs'),
