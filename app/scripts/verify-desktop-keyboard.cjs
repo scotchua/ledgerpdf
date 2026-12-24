@@ -108,6 +108,11 @@ async function runChecks(win, dbg) {
     const snippet = await evaluate(`document.body ? document.body.innerText.slice(0, 400) : ''`).catch(() => '')
     throw new Error(`Timed out waiting for: ${label}\nPage text: ${snippet}`)
   }
+  // The app returns focus on the frame after a panel closes. Allow up to 2 seconds for it.
+  // This never fails by itself: the assertion after each call decides.
+  async function focusSettled(condition) {
+    for (let i = 0; i < 40 && !(await evaluate(condition)); i++) await delay(50)
+  }
   const KEY_DEFS = {
     Tab: { key: 'Tab', code: 'Tab', vk: 9, text: '' },
     Return: { key: 'Enter', code: 'Enter', vk: 13, text: '\r' },
@@ -290,6 +295,7 @@ async function runChecks(win, dbg) {
       `!document.querySelector(${JSON.stringify(dialogSelector)})`,
       `dialog ${label} closed on Escape`
     )
+    await focusSettled(`${expectedRestorePattern}.test(String(document.activeElement?.className || ''))`)
     const restored = await evaluate(`document.activeElement?.className || ''`)
     assert.match(restored, expectedRestorePattern, `${label} did not restore focus (${restored})`)
   }
@@ -341,6 +347,7 @@ async function runChecks(win, dbg) {
   await until(`document.activeElement?.matches('.binder-find-panel input[type=search]')`, 'Find input focused')
   await sendKey('Escape')
   await until(`!document.querySelector('.binder-find-panel')`, 'Find panel closed on Escape')
+  await focusSettled(`document.activeElement?.tagName !== 'BODY'`)
   const afterFind = await evaluate(`document.activeElement?.tagName || ''`)
   assert.notEqual(afterFind, 'BODY', 'Closing Find panel dropped focus to BODY')
 }
