@@ -155,7 +155,7 @@ const app = mountInteractive(InteractiveTableCorrector, {
     ['Subtotal Operating', '$310,400.00', '$355,200.00']
   ],
   colors,
-  onSaveConfig: (cfg) => { savedCfg = cfg },
+  onKeepVersion: (cfg) => { savedCfg = cfg },
   onSendColumnToTape: (colIdx, mat) => { sentTape = { colIdx, mat } },
   onExportCorrectedTable: (cfg) => { exportedCfg = cfg }
 })
@@ -195,13 +195,22 @@ const rows = app.findAll((n) => n.type === 'tr' && n.props?.['data-subtotal-row'
 assert.equal(rows.length, 1)
 
 const textOf = (n) => Array.isArray(n.props?.children) ? n.props.children.join('') : String(n.props?.children ?? '')
-// 6. Send selected column (Col 2) to Native Tape + Export Corrected Table + Save Config
+// 6. Send selected column (Col 2) to Native Tape + Export Corrected Table + Keep This Version
 app.findOne((n) => n.type === 'button' && textOf(n).includes('Send Col 2 to Native Tape'), 'Send to Native Tape').props.onClick()
 assert.equal(sentTape?.colIdx, 1)
 app.findOne((n) => n.type === 'button' && textOf(n).includes('Export Corrected Table'), 'Export Corrected Table').props.onClick()
 assert.ok(exportedCfg && exportedCfg.matrix.length === 3)
-app.findOne((n) => n.type === 'button' && textOf(n).includes('Save Config'), 'Save Config').props.onClick()
+app.findOne((n) => n.type === 'button' && textOf(n).includes('Keep This Version'), 'Keep This Version').props.onClick()
 assert.ok(savedCfg && savedCfg.colBoundaries[1] === 0.5)
+
+// 7. Changing a cell and going back restores the kept corrections, and undo returns to the change
+const r2c2Value = () => app.findOne((n) => n.props?.['aria-label'] === 'Row 2 Column 2', 'R2C2 kept').props.value
+app.findOne((n) => n.props?.['aria-label'] === 'Row 2 Column 2', 'R2C2 edit').props.onChange({ target: { value: '1.00' } })
+assert.equal(r2c2Value(), '1.00')
+app.findOne((n) => n.type === 'button' && textOf(n).includes('Go Back to Kept Version'), 'Go Back').props.onClick()
+assert.equal(r2c2Value(), '($310,400.00)')
+app.findOne((n) => n.props?.['data-testid'] === 'interactive-table-corrector', 'root').props.onKeyDown({ ctrlKey: true, metaKey: false, shiftKey: false, key: 'z', preventDefault() {} })
+assert.equal(r2c2Value(), '1.00')
 
 console.log(JSON.stringify({
   ok: true,
@@ -214,6 +223,6 @@ console.log(JSON.stringify({
     'mark_subtotal_row',
     'send_column_to_native_tape',
     'export_corrected_table',
-    'save_and_serialize_config'
+    'keep_and_go_back_to_a_version'
   ]
 }, null, 2))

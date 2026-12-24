@@ -110,6 +110,9 @@ Versioning once a stable compatibility promise is published.
   have open and name it first. You can still choose another one.
 - Document Intelligence no longer has five tabs that did nothing. Results and
   errors are in plain words, and the OCR quality report shows its figures.
+- In the table editor, Keep This Version replaces Save Config, which wrote a file
+  without your corrections that nothing could open. You can go back to the kept
+  version until you open another document or extract again.
 - Errors when adding a file or running a PDF tool say what to do, including for
   a PDF locked with a password.
 - Two touch-screen buttons no longer fill the top of the desktop window, the

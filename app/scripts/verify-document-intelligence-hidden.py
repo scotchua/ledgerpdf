@@ -316,6 +316,14 @@ def check_corrected_export(dialog, status, export_path: Path, amount_column: int
     values = cells.evaluate_all('nodes => nodes.map(node => node.value)')
     row = next(i for i, value in enumerate(values) if money_cents(value) == LINE_CENTS[0])
     cells.nth(row).fill('(98,765.43)')
+    # A kept version survives another edit and a trip to another tab.
+    corrector.get_by_role('button', name='Keep This Version').click()
+    cells.nth(row).fill('1.00')
+    select_tab(dialog, 'Conversion Hub', 'conversion')
+    select_tab(dialog, 'Table Extraction', 'tables')
+    expect(cells.nth(row)).to_have_value('1.00')
+    corrector.get_by_role('button', name='Go Back to Kept Version').click()
+    expect(cells.nth(row)).to_have_value('(98,765.43)')
     corrector.get_by_role('button', name='Export Corrected Table').click()
 
     panel = dialog.locator('[role="tabpanel"][data-workspace="conversion"]')

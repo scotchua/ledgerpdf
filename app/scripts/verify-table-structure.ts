@@ -231,7 +231,7 @@ check('a marked subtotal holds even when the table is no longer aligned', () => 
 check('subtotal marks survive save and reopen and a restored session, but never leave the editor', () => {
   const baseline = baselineOf(OPERATING, { 5: 'grand_total' })
   const marked = toggleSubtotalRow(stateOf(OPERATING), 3)
-  // Save Config captures the tracked config; Reopen restores it after later edits.
+  // Keep This Version captures the tracked config; going back restores it after later edits.
   const saved = cloneConfig(marked.config)
   assert.notEqual(saved.subtotalRows, marked.config.subtotalRows, 'the saved draft does not alias the live config')
   const later = toggleSubtotalRow(marked, 3)

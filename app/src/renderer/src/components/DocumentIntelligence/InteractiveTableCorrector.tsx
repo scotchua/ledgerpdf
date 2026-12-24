@@ -2,13 +2,13 @@
  * Milestone 30: Direct-Manipulation Interactive Table Correction UI.
  *
  * The pure reducer (bounds, dividers, merges, header rows, subtotal rows, cell
- * edits, sign flips, column periods, undo / redo, save / reopen and origin
+ * edits, sign flips, column periods, undo / redo, keep / go back and origin
  * tracking) lives in `./table-editor-model`. It is re-exported here for
  * existing callers.
  *
  * Subtotal marks live on the tracked editor config, so they follow undo / redo,
- * Reopen Saved Config, restored sessions (`initialState`) and every native tape
- * transfer. They are stripped, with origin tracking, from saved and exported
+ * Go Back to Kept Version, restored sessions (`initialState`) and every native tape
+ * transfer. They are stripped, with origin tracking, from exported
  * configs.
  */
 
@@ -20,7 +20,6 @@ import {
   adjustTableBbox,
   cloneConfig,
   createInitialTableEditorState,
-  deserializeTableConfig,
   editCellValue,
   flipCellSign,
   mergeCells,
@@ -28,7 +27,6 @@ import {
   redoTableEdit,
   removeColumnBoundary,
   removeRowBoundary,
-  serializeTableConfig,
   setColumnPeriod,
   setHeaderRowCount,
   splitMergedCell,
@@ -73,7 +71,9 @@ export interface InteractiveTableCorrectorProps {
   headerRowCount?: number;
   ocrCandidates?: Record<string, string[]>;
   colors: Record<string, string>;
-  onSaveConfig?: (config: TableCorrectionConfig) => void;
+  /** The version the person kept to go back to; the owner holds it so it survives switching tabs. */
+  keptVersion?: TrackedTableConfig | null;
+  onKeepVersion?: (config: TrackedTableConfig) => void;
   onHighlightBbox?: (bbox: [number, number, number, number], label: string) => void;
   /** `config` is the exact current editor config, including origin tracking and subtotal marks. */
   onSendColumnToTape?: (colIndex: number, matrix: string[][], config: TrackedTableConfig) => void;
@@ -90,7 +90,8 @@ export const InteractiveTableCorrector: React.FC<InteractiveTableCorrectorProps>
   headerRowCount,
   ocrCandidates,
   colors,
-  onSaveConfig,
+  keptVersion = null,
+  onKeepVersion,
   onHighlightBbox,
   onSendColumnToTape,
   onExportCorrectedTable,
@@ -106,10 +107,9 @@ export const InteractiveTableCorrector: React.FC<InteractiveTableCorrectorProps>
     }),
   );
   const [selectedCell, setSelectedCell] = useState<{ r: number; c: number }>({ r: 0, c: 0 });
-  const [savedSnapshot, setSavedSnapshot] = useState<string>('');
+  // A clone of the exact config, so going back restores its origin tracking and subtotal marks too.
+  const [kept, setKept] = useState<TrackedTableConfig | null>(keptVersion);
   const [dragColIdx, setDragColIdx] = useState<number | null>(null);
-  // The exact config captured at Save, so Reopen restores its origin tracking and subtotal marks too.
-  const savedConfigRef = useRef<TrackedTableConfig | null>(null);
   const onStateChangeRef = useRef(onStateChange);
   onStateChangeRef.current = onStateChange;
   useEffect(() => {
@@ -243,26 +243,27 @@ export const InteractiveTableCorrector: React.FC<InteractiveTableCorrectorProps>
           type="button"
           style={{ ...btn, background: colors.accent, color: colors.accentText }}
           onClick={() => {
-            savedConfigRef.current = cloneConfig(config);
-            setSavedSnapshot(serializeTableConfig(config));
-            onSaveConfig?.(toPublicTableConfig(config));
+            const version = cloneConfig(config);
+            setKept(version);
+            onKeepVersion?.(version);
           }}
+          title="Remembers the table as it is now, until you open another document or extract again."
         >
-          Save Config
+          Keep This Version
         </button>
-        {savedSnapshot && (
+        {kept && (
           <button
             type="button"
             style={btn}
             onClick={() =>
               setState((s) => ({
-                config: savedConfigRef.current ? cloneConfig(savedConfigRef.current) : deserializeTableConfig(savedSnapshot),
+                config: cloneConfig(kept),
                 undoStack: [...s.undoStack, cloneConfig(s.config)],
                 redoStack: [],
               }))
             }
           >
-            Reopen Saved Config
+            Go Back to Kept Version
           </button>
         )}
         {onSendColumnToTape && (

@@ -15,7 +15,6 @@ import {
   WORKSPACE_TABS,
   type DocumentIntelligenceClient,
   type HighlightBox,
-  type TableCorrectionConfig,
   type ThemeMode,
   type WorkspacePreferences,
   type WorkspaceTabId,
@@ -175,12 +174,6 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
   const [progressPct, setProgressPct] = useState<number>(0);
   const [statusMessage, setStatusMessage] = useState<string>('Ready — 100% local offline processing');
   const [sourceNotice, setSourceNotice] = useState<string>('');
-  const [pendingTableConfigSave, setPendingTableConfigSave] = useState<{
-    path: string;
-    outputPath: string;
-    config: TableCorrectionConfig;
-    confirmToken: string;
-  } | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const lastFocusedRef = useRef<HTMLElement | null>(null);
   const choiceSeqRef = useRef<number>(0);
@@ -222,11 +215,11 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
   const [ocrEditWordId, setOcrEditWordId] = useState<string>('');
   const [ocrEditText, setOcrEditText] = useState<string>('');
   const [editableMatrix, setEditableMatrix] = useState<string[][]>([]);
-  const [savedTableCfgMsg, setSavedTableCfgMsg] = useState<string>('');
   // DI-006 The one table every native tape transfer reads: the extraction it was
   // loaded from (bound to file and binder page) and the editor's current state.
   const [tableBaseline, setTableBaseline] = useState<ExtractedTableBaseline | null>(null);
   const [tableEditor, setTableEditor] = useState<{ key: string; state: TableEditorState } | null>(null);
+  const [keptTable, setKeptTable] = useState<TrackedTableConfig | null>(null);
   const extractionSeqRef = useRef<number>(0);
   const filePathRef = useRef<string>(filePath);
   filePathRef.current = filePath;
@@ -242,8 +235,8 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
     setTablesData(null);
     setTableBaseline(null);
     setTableEditor(null);
+    setKeptTable(null);
     setEditableMatrix([]);
-    setSavedTableCfgMsg('');
     setWorkpaperData(null);
     setExportSource('document');
     setConversionOut(null);
@@ -261,7 +254,6 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
     setExportDestPath('');
     setExportDestExists(false);
     setExportError('');
-    setPendingTableConfigSave(null);
     clearLoadedTable();
   }, [clearLoadedTable]);
 
@@ -551,66 +543,6 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
     fontSize: 13,
   };
 
-  const handleSaveTableConfig = async (cfg: TableCorrectionConfig) => {
-    setPendingTableConfigSave(null);
-    if (!filePath) {
-      setSavedTableCfgMsg('Choose a document first before saving a table configuration.');
-      return;
-    }
-    if (!client.chooseSave) {
-      setSavedTableCfgMsg('Choose a save destination in the desktop app to save a table configuration.');
-      return;
-    }
-    try {
-      const base = filePath.replace(/\.[^./\\]+$/, '');
-      const suggestedName = `${base.split(/[\\/]/).pop() || 'table'}.table_config.json`;
-      const picked = await client.chooseSave({
-        suggestedName,
-        format: 'json',
-        sourcePath: filePath,
-      });
-      if (!picked) {
-        setSavedTableCfgMsg('Save canceled. No table configuration was written.');
-        return;
-      }
-      const targetPath = picked.path;
-      const sourceForSave = filePath;
-      void runTool(
-        'document_tables_save_config',
-        { path: sourceForSave, output_path: targetPath, config: cfg, preview_only: true },
-        (res) => {
-          const token = typeof res?.confirmToken === 'string' ? res.confirmToken : '';
-          const planned = typeof res?.plannedOutput === 'string' ? res.plannedOutput : targetPath;
-          if (token) {
-            setPendingTableConfigSave({ path: sourceForSave, outputPath: planned, config: cfg, confirmToken: token });
-            setSavedTableCfgMsg(`Ready to save table configuration for ${cfg.tableId} to ${picked.name}. Confirm to write the file.`);
-          } else {
-            setSavedTableCfgMsg(`Preview issued to save config for ${cfg.tableId}.`);
-          }
-        },
-        (plain) => setSavedTableCfgMsg(plain),
-      );
-    } catch (err) {
-      const plain = formatDocIntelError(err);
-      setSavedTableCfgMsg(plain);
-      setStatusMessage(plain);
-    }
-  };
-
-  const confirmSaveTableConfig = () => {
-    if (!pendingTableConfigSave) return;
-    const { path: sourceForSave, outputPath, config, confirmToken } = pendingTableConfigSave;
-    void runTool(
-      'document_tables_save_config',
-      { path: sourceForSave, output_path: outputPath, config, confirm_token: confirmToken },
-      () => {
-        setPendingTableConfigSave(null);
-        setSavedTableCfgMsg(`Saved table configuration to ${outputPath.split(/[\\/]/).pop() || outputPath}.`);
-      },
-      (plain) => setSavedTableCfgMsg(plain),
-    );
-  };
-
   const renderActiveWorkspace = () => {
     switch (activeTab) {
       case 'overview':
@@ -751,7 +683,7 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
                     chooseExportSource('document');
                     setTablesData(res);
                     setTableEditor(null);
-                    setSavedTableCfgMsg('');
+                    setKeptTable(null);
                     const baseline = baselineFromExtractedTable(res?.tables?.items?.[0], {
                       key: `${requestedPath}#${seq}`,
                       filePath: requestedPath,
@@ -770,16 +702,6 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
                 Extract Tables
               </button>
             </div>
-            {savedTableCfgMsg && (
-              <div style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 12, color: colors.ok, marginBottom: 6 }}>
-                <span>{savedTableCfgMsg}</span>
-                {pendingTableConfigSave && (
-                  <button type="button" style={btnStyle} disabled={busy} onClick={confirmSaveTableConfig}>
-                    Confirm &amp; Save Config
-                  </button>
-                )}
-              </div>
-            )}
             {transferNotice && (
               <div role={transferNotice.error ? 'alert' : 'status'} style={{ fontSize: 12, color: transferNotice.error ? colors.danger : colors.ok, marginBottom: 6 }}>
                 {transferNotice.text}
@@ -805,7 +727,8 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
                 // A preview made from an earlier version of the table no longer matches it.
                 if (exportSource === 'table') setConversionOut(null);
               }}
-              onSaveConfig={(cfg) => { void handleSaveTableConfig(cfg); }}
+              keptVersion={keptTable}
+              onKeepVersion={setKeptTable}
               onHighlightBbox={(box, label) => setHighlight({ pageIndex, box, label })}
               onSendColumnToTape={(colIdx, mat, config) => {
                 setTapeSelectedColsDraft(String(colIdx));
