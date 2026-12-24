@@ -237,6 +237,11 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
     const op = operations.slice().reverse().find((o) => o.kind === 'replace_paragraph' && o.paragraphId === id)
     return op?.kind === 'replace_paragraph' && !savedResult ? op.alignment : undefined
   }
+  /** Whether an earlier edit set one, saved or not. The next edit is then applied on top of it. */
+  const alignmentWasSet = (id: string): boolean => operations.some(
+    (o) => o.kind === 'replace_paragraph' && o.paragraphId === id && Boolean(o.alignment))
+  const alignmentWasSetRef = useRef(alignmentWasSet)
+  alignmentWasSetRef.current = alignmentWasSet
   const pendingAlignmentRef = useRef(pendingParagraphAlignment)
   pendingAlignmentRef.current = pendingParagraphAlignment
   const hasUnfinishedTextboxText = Boolean(newTextboxDraft && newTextboxDraft.text.trim().length > 0)
@@ -503,7 +508,7 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
         kind: 'replace_paragraph',
         paragraphId: targetPara.id,
         text: nextText,
-        ...(queuedAlign || nextAlign !== targetPara.alignment ? { alignment: nextAlign } : {}),
+        ...(alignmentWasSetRef.current(targetPara.id) || nextAlign !== targetPara.alignment ? { alignment: nextAlign } : {}),
         ...(approvedSub ? { approvedSubstitution: approvedSub } : {}),
         allowExpandIntoClearSpace: allowExpand
       })

@@ -159,9 +159,10 @@ def format_number(value: int | float, number_format: str | None) -> str:
     shown = shown.strip()
     if number < 0:
         # Some formats mark a negative only by color, which this page does not draw.
-        # Words of its own, such as CR beside DR, mark it as well.
+        # A different word on each side, such as DR and CR, marks it as well.
+        own, other = words(tokens), words(_tokens(sections[0]))
         marked = index == 1 and ("-" in shown or ("(" in shown and ")" in shown) or
-                                 (words(tokens) and words(tokens) != words(_tokens(sections[0]))))
+                                 bool(own and other and own != other))
         if not marked:
             shown = f"-{shown}"
     return shown

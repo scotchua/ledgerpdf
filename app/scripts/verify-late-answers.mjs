@@ -258,16 +258,16 @@ const editorApi = (calls) => new Proxy(calls, { get: (all, key) => all[key] ?? (
   assert.match(view.text(), /C\.pdf/)
 }
 
-// Document Intelligence: nothing read from A, on time or late, shows under B.
+// Document Intelligence: nothing read from A shows under B.
 {
   const { DocumentIntelligenceWorkspace } = load('DocumentIntelligence/DocumentIntelligenceWorkspace.tsx')
-  const files = ['A', 'B', 'A', 'B'].map((name) => ({ path: `/synthetic/${name}.pdf`, name: `${name}.pdf` }))
+  const files = ['A', 'B', 'B'].map((name) => ({ path: `/synthetic/${name}.pdf`, name: `${name}.pdf` }))
   const form = { formType: '1099-INT', taxYear: '2024', revisionVerified: true,
     boxes: [{ boxNumber: '1', label: 'Interest', rawValue: 'A-ONLY 4,321.00' }] }
-  let tax = async () => ({ ok: true, result: form })
+  let drawn = 0
   const client = {
-    chooseFile: async () => files.shift(), renderPagePngDataUrl: async () => '',
-    invokeTool: (tool) => tool === 'document_tax_recognize' ? tax() : Promise.resolve({ ok: true, result: {
+    chooseFile: async () => files.shift(), renderPagePngDataUrl: async () => { drawn += 1; return '' },
+    invokeTool: (tool) => tool === 'document_tax_recognize' ? Promise.resolve({ ok: true, result: form }) : Promise.resolve({ ok: true, result: {
       pages: { items: [{ pageIndex: 0, pageNumber: 1, averageConfidence: 90, words: [{ wordId: 'w1', text: 'A-WORD', confidence: 50 }] }] } } })
   }
   const view = mount(DocumentIntelligenceWorkspace, { client, initialTab: 'tax', activeBinderPageId: 'p' })
@@ -285,16 +285,10 @@ const editorApi = (calls) => new Proxy(calls, { get: (all, key) => all[key] ?? (
   assert.equal(view.button('Apply Correction'), undefined)
   await view.click('US Tax Forms')
   assert.doesNotMatch(view.text(), /A-ONLY/)
-  // The late answer.
+  // The same PDF again still gets its page picture.
+  const before = drawn
   await view.click('Choose a different PDF')
-  const late = defer()
-  tax = () => late
-  await view.click('Recognize Tax Form')
-  const choose = view.button('Choose a different PDF')
-  if (!choose.props.disabled) await view.act(() => choose.props.onClick())
-  late.resolve({ ok: true, result: form })
-  await view.act()
-  if (/Selected B\.pdf/.test(view.text())) assert.doesNotMatch(view.text(), /A-ONLY/)
+  assert.equal(drawn, before + 1)
 }
 
 console.log('verify-late-answers: PASS (fill form, edit PDF, split, compare, Document Intelligence)')

@@ -57,6 +57,8 @@ export interface DocIntelMainDependencies {
   revealPath?: (target: string) => void
   /** Person-opened binder original grant check (no agent roots or agent-pushed sources). */
   authorizeOriginal?: (path: string) => string
+  /** Every file opened in this session, for refusing to save over one. */
+  openedFiles?: () => Iterable<string>
   /** The open binder's private de-marked sibling, held by the main process. */
   isActiveWorkingCopy?: (canonical: string) => boolean
 }
@@ -87,6 +89,7 @@ export function registerDocumentIntelligenceIpc({
   hiddenDevTest = false,
   revealPath = (target: string) => { shell.showItemInFolder(target) },
   authorizeOriginal,
+  openedFiles,
   isActiveWorkingCopy
 }: DocIntelMainDependencies): void {
   const grantsByWindow = new WeakMap<WebContents, WindowGrants>()
@@ -260,13 +263,12 @@ export function registerDocumentIntelligenceIpc({
       if (fmt !== 'pdf' && path.extname(canonicalTarget).toLowerCase() === '.pdf') {
         throw new Error('Choose a new file name. An existing PDF is never replaced with another kind of file.')
       }
-      let opened = false
-      try {
-        opened = !!authorizeOriginal?.(canonicalTarget)
-      } catch {
-        opened = false
+      for (const file of openedFiles?.() ?? []) {
+        const open = await stat(file, { bigint: true }).catch(() => null)
+        if (open && open.dev === existing.dev && open.ino === existing.ino) {
+          throw new Error('Choose a new file name. That file is open in LedgerPDF.')
+        }
       }
-      if (opened) throw new Error('Choose a new file name. That file is open in LedgerPDF.')
     }
     g.selectedOutputs.add(canonicalTarget)
     return {

@@ -9,7 +9,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { mkdir, mkdtemp, readFile, rename, rm, symlink, unlink, writeFile } from 'node:fs/promises'
+import { link, mkdir, mkdtemp, readFile, rename, rm, symlink, unlink, writeFile } from 'node:fs/promises'
 import { realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -395,7 +395,7 @@ try {
   registerDocumentPropertiesIpc(common)
   registerFormCopyIpc(common)
   registerPdfToolsIpc(common)
-  registerDocumentIntelligenceIpc({ ...common, defaultDir: async () => root, stateDir: () => path.join(root, 'docintel-state') })
+  registerDocumentIntelligenceIpc({ ...common, openedFiles: () => allowedInputs, defaultDir: async () => root, stateDir: () => path.join(root, 'docintel-state') })
   registerComparePagesIpc(common)
   registerFormAuthorIpc(common)
 
@@ -539,6 +539,20 @@ try {
     () => invoke('documentIntelligence:chooseSave', { suggestedName: 'Statement.pdf', format: 'pdf', sourcePath: fileB }),
     /cannot be overwritten in place/i
   )
+
+  // A file open in the binder is refused under any name that reaches it, such as other capitals or a linked folder.
+  const openBook = path.join(folderOut, 'open.xlsx')
+  const sameBook = path.join(folderOut, 'same file.xlsx')
+  await writeFile(openBook, 'synthetic workbook')
+  await link(openBook, sameBook)
+  personOpen(openBook)
+  for (const target of [openBook, sameBook]) {
+    nextSaveDialog = { canceled: false, filePath: target }
+    await assert.rejects(
+      () => invoke('documentIntelligence:chooseSave', { suggestedName: 'x.xlsx', format: 'xlsx', sourcePath: fileB }),
+      /open in LedgerPDF/)
+  }
+  allowedInputs.delete(path.resolve(openBook))
 
   // Save dialog grants ONLY the chosen table_config.json path, still with zero approved_roots.
   const tableCfgOut = path.join(folderOut, 'Statement.table_config.json')

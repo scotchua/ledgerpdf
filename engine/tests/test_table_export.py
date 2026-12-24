@@ -300,6 +300,52 @@ def test_a_long_label_close_to_its_amount_is_kept_apart(tmp_path):
     assert rows[1:] == [["Accounts receivable", 2167579.79], ["Fee of 5.00 paid", 300]]
 
 
+@pytest.mark.parametrize("font", ["Helvetica", "Courier"])
+@pytest.mark.parametrize("above", ["500.00", "1,500.00"])
+@pytest.mark.parametrize("minus,value", [("- 300.00", -300), ("- $300.00", -300), ("- $ 300.00", -300), ("300.00 -", -300)])
+def test_a_minus_sign_with_a_space_keeps_its_figure_negative(tmp_path, font, above, minus, value):
+    def draw(c):
+        c.setFont(font, 10)
+        for i, row in enumerate([("Item", "2025", "2024"), ("Cash", above, above), ("Loans", minus, minus),
+                                 ("Rent", "400.00", "400.00")]):
+            c.drawString(60, 700 - 18 * i, row[0])
+            c.drawRightString(300, 700 - 18 * i, row[1])
+            c.drawRightString(400, 700 - 18 * i, row[2])
+    assert _export(tmp_path, draw)[1][2] == ["Loans", value, value]
+
+
+def test_a_dash_that_could_be_a_sign_or_a_zero_is_refused(tmp_path):
+    # Every entry of the middle column is a zero and nothing names it, so only the gap could tell.
+    with pytest.raises(TableExportRefusal, match="minus sign or a zero"):
+        _close_columns(tmp_path, [("Cash", "13.23", "-", "641,338.68"), ("Rent", "20.00", "-", "85.14")], (250, 258.4, 320))
+    rows = _close_columns(tmp_path, [("Item", "2025", "2024", "2023"), ("Cash", "13.23", "-", "641,338.68"),
+                                     ("Rent", "20.00", "-", "85.14")], (250, 278, 340))
+    assert [row[1:] for row in rows[1:]] == [[13.23, "-", 641338.68], [20, "-", 85.14]]
+
+
+def test_minus_signs_drawn_apart_from_their_figures_stay_minus(tmp_path):
+    def draw(c):
+        c.setFont("Helvetica", 10)
+        for i, (label, sign, amount) in enumerate([("Item", "", "2025"), ("Cash", "", "1,500.00"),
+                                                   ("Loans", "-", "300.00"), ("Fees", "-", "250.00")]):
+            c.drawString(60, 700 - 18 * i, label)
+            c.drawRightString(300, 700 - 18 * i, amount)
+            c.drawRightString(300 - c.stringWidth(amount + " "), 700 - 18 * i, sign)
+    assert [row[1] for row in _export(tmp_path, draw)[1]] == ["2025", 1500, -300, -250]
+
+
+@pytest.mark.parametrize("font", ["Helvetica", "Courier"])
+def test_labels_holding_a_dash_or_a_rate_stay_whole(tmp_path, font):
+    labels = ["1000 - Cash", "0 - 9,950", "9,951 - 40,525", "Loan at 6.00%", "Bond 5.25% due 2030", "Lease 2 of 3"]
+
+    def draw(c):
+        c.setFont(font, 10)
+        for i, label in enumerate(["Description", *labels]):
+            c.drawString(60, 700 - 18 * i, label)
+            c.drawRightString(330, 700 - 18 * i, f"{i}25.00" if i else "2025")
+    assert [row[0] for row in _export(tmp_path, draw)[1][1:]] == labels
+
+
 def test_aging_headings_stay_whole(tmp_path):
     def draw(c):
         for i, row in enumerate([("Customer", "1 - 30", "31 - 60"), ("Sample", "10.00", "20.00"),

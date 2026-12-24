@@ -60,6 +60,12 @@ import type {
  * The entire surface the renderer gets. Everything is an explicit,
  * named operation — no generic "read any file" or "run any command".
  */
+// The window is told what to open as soon as it can paint, which on a slow machine is before the
+// page is listening. Hold that one message until it is.
+const devOpenWaiting: unknown[] = []
+let devOpen: ((arg: never) => void) | null = null
+ipcRenderer.on('dev:open', (_e, arg) => devOpen ? devOpen(arg as never) : devOpenWaiting.push(arg))
+
 const api = {
   platform: process.platform,
 
@@ -710,7 +716,8 @@ const api = {
       openRecent?: boolean
     }) => void
   ): void => {
-    ipcRenderer.on('dev:open', (_e, arg) => cb(arg))
+    devOpen = cb
+    for (const arg of devOpenWaiting.splice(0)) cb(arg as Parameters<typeof cb>[0])
   },
 
   /**

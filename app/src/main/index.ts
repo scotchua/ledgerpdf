@@ -1376,6 +1376,7 @@ function registerIpc(): void {
     stateDir: () => path.join(app.getPath('userData'), 'document-intelligence'),
     hiddenDevTest: isDev && backgroundTest,
     authorizeOriginal: authorizeOpenOriginal,
+    openedFiles: () => allowedInputs,
     isActiveWorkingCopy
   })
   registerProductionIpc({

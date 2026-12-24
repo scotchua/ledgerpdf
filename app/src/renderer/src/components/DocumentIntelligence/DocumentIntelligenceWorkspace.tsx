@@ -243,6 +243,8 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
     setTransferNotice(notice ? { text: notice, error: false } : null);
   }, []);
 
+  // Choosing the same PDF again changes neither its path nor the page, and still needs a new picture.
+  const [timesOpened, setTimesOpened] = useState(0);
   const switchDocument = useCallback((nextPath: string, nextPageIndex = 0) => {
     // Nothing read from the last document may show under this one, a late answer included.
     if (abortRef.current) {
@@ -254,6 +256,7 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
     setFilePath(nextPath);
     setPageIndex(nextPageIndex);
     setPagePng('');
+    setTimesOpened((n) => n + 1);
     setHighlight(null);
     setAnalysis(null);
     setOcrData(null);
@@ -412,7 +415,7 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
     if (filePath) {
       void loadPreview(filePath, pageIndex);
     }
-  }, [filePath, pageIndex, loadPreview]);
+  }, [filePath, pageIndex, timesOpened, loadPreview]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {

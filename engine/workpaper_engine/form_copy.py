@@ -899,7 +899,7 @@ def _fits_text(text: str, face: str, size: float, tx: float, ty: float,
         _refuse("FORM_INVALID_VALUE", "The complete text cannot be shown inside the saved appearance.")
 
 
-def _in_view(text: str, face: str, size: float, tx: float, ty: float, frame) -> None:
+def _in_view(text: str, face: str, size: float, tx: float, ty: float, frame, *, unit: float = 1.0) -> None:
     """Refuse saved text that a reader would not see. A short box may trim the space above and below
     its letters, but nothing may be cut from either end, where it could take a digit with it."""
     left, bottom, right, top, _, _ = frame
@@ -907,7 +907,7 @@ def _in_view(text: str, face: str, size: float, tx: float, ty: float, frame) -> 
     advance = pdfmetrics.stringWidth(text, face, size)
     high = min(top, ty + ascent) - max(bottom, ty + descent)
     if not all(math.isfinite(v) for v in (size, tx, ty)) or size <= 0 or \
-            tx < left - 1 or tx + advance > right + 1 or high < (ascent - descent) / 2:
+            tx < left - 1 / unit or tx + advance > right + 1 / unit or high < (ascent - descent) / 2:
         _refuse("FORM_INVALID_VALUE", "The complete text cannot be shown inside the saved appearance.")
 
 
@@ -1133,7 +1133,7 @@ def _text_ap_widget(item, widget, page_rotate: int, unit: float, new_value: str 
     if new_value is None:
         # Other programs let text touch or slightly pass the edge of a short box. It only has to
         # be in view here; whether it fits matters for a value being written.
-        _in_view(current, face, size, tm[4], tm[5], frame)
+        _in_view(current, face, size, tm[4], tm[5], frame, unit=unit)
         return normal, instructions
     try:
         _fits_text(check, face, size, tm[4], tm[5], frame, unit=unit)

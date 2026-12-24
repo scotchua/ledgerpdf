@@ -76,6 +76,70 @@ def _number(text: str) -> tuple[int | float, str] | None:
     return value, PERCENT_FMT if "%" in after else NUMBER_FMT
 
 
+def _dashes(parts: list[dict], elsewhere: list[dict], char: float, joined) -> list[dict]:
+    """Join a dash to the words it belongs to, and leave a dash that shows zero on its own.
+
+    A dash with a space beside it can be a minus sign (- 300.00), part of a label
+    (1000 - Cash, 31 - 60) or a zero in the column next to a figure. It is a zero
+    when other rows have an entry above or below it that stops short of the figure.
+    """
+    def zero(dash: dict, a: dict, b: dict) -> bool:
+        for other in elsewhere:
+            if other["x0"] > dash["x0"] or other["x1"] < dash["x1"] - 0.1 * char or \
+                    _ZERO_DASH.fullmatch(other["text"]):  # another dash is just as unclear
+                continue
+            if (other["x1"] < b["x0"] if a is dash else other["x0"] > a["x1"]):
+                # Words of one string share a column unless the dash lines up with an amount.
+                if not joined(a, b) or (_number(other["text"]) and abs(other["x1"] - dash["x1"]) < 0.6 * char):
+                    return True
+        return False
+
+    def near(a: dict, b: dict) -> bool:
+        return b["x0"] - a["x1"] <= (2 if joined(a, b) else 1.5) * char
+
+    def close(a: dict, b: dict, dash: dict) -> bool:
+        return near(a, b) and not zero(dash, a, b)
+
+    def sure(a: dict, b: dict) -> None:
+        # Drawn apart, more than a word space from the figure, and nothing above or below to tell.
+        if not joined(a, b) and b["x0"] - a["x1"] > 0.85 * char:
+            _refuse("NO_TABLE", "A dash on this page could be a minus sign or a zero. No workbook was written.")
+
+    def join(i: int, count: int, space: str) -> None:
+        run = parts[i:i + count]
+        parts[i:i + count] = [{"text": space.join(p["text"] for p in run), "x0": run[0]["x0"], "x1": run[-1]["x1"],
+                               "first": run[0]["first"], "last": run[-1]["last"]}]
+
+    for i in range(len(parts) - 1, -1, -1):
+        dash = parts[i]
+        if not re.fullmatch(r"[-\u2012-\u2015\u2212]", dash["text"]):
+            continue
+        low, high = parts[i - 1] if i else None, parts[i + 1] if i + 1 < len(parts) else None
+        left = low and _number(low["text"])
+        right = high and _number(high["text"])
+        after = high and close(dash, high, dash)
+        before = low and close(low, dash, dash)
+        if left and right:
+            # An aging heading such as 31 - 60 is one label.
+            aging = low["text"].isdigit() and high["text"].isdigit() and \
+                max(dash["x0"] - low["x1"], high["x0"] - dash["x1"]) <= 1.3 * char
+            printed = joined(low, dash) and joined(dash, high) and near(low, dash) and near(dash, high)
+            if left[0] < right[0] and (aging or printed or (before and after)):
+                join(i - 1, 3, " ")
+                continue
+        if after and re.match(r"[^\W\d_]", high["text"]) and not (left and left[1] != BARE_FMT):
+            join(i, 2, " ")
+        elif after and (high["text"] == "$" or (right and high["text"][0] in "$.0123456789")):
+            sure(dash, high)
+            dash["text"] = "-"
+            join(i, 2, "")
+        elif before and left and left[1] != BARE_FMT and not after and low["text"][-1] in "0123456789.":
+            sure(low, dash)
+            dash["text"] = "-"
+            join(i - 1, 2, "")
+    return parts
+
+
 def _rows(words: list[dict]) -> list[list[dict]]:
     """Rows from top to bottom, each a left-to-right list of cells.
 
@@ -101,21 +165,20 @@ def _rows(words: list[dict]) -> list[list[dict]]:
             anchor = w["ny"]
         lines[-1].append(w)
 
+    def measured(w: dict) -> dict:
+        drawn = [glyph[0] for glyph in w.get("_glyphs") or [None]]
+        return {"text": w["t"], "x0": w["box"][0], "x1": w["box"][2], "first": drawn[0], "last": drawn[-1]}
+
+    def joined(a: dict, b: dict) -> bool:
+        """Whether two words were drawn as one string."""
+        return a["last"] is not None and a["last"] == b["first"]
+
+    split = [[measured(w) for w in sorted(line, key=lambda w: w["box"][0])] for line in lines]
     rows = []
-    for line in lines:
+    for parts in split:
+        elsewhere = [other for line in split if line is not parts for other in line]
+        parts = _dashes(list(parts), elsewhere, char, joined)
         row: list[dict] = []
-        parts = [{"text": w["t"], "x0": w["box"][0], "x1": w["box"][2]}
-                 for w in sorted(line, key=lambda w: w["box"][0])]
-        for i in range(len(parts) - 3, -1, -1):
-            if len(parts) < i + 3:
-                continue
-            low, dash, high = parts[i:i + 3]
-            # An aging heading such as 31 - 60 is one label.
-            if low["text"].isdigit() and high["text"].isdigit() and _ZERO_DASH.fullmatch(dash["text"]) and \
-                    max(dash["x0"] - low["x1"], high["x0"] - dash["x1"]) <= 1.3 * char and \
-                    int(low["text"]) < int(high["text"]):
-                parts[i:i + 3] = [{"text": f"{low['text']} {dash['text']} {high['text']}",
-                                   "x0": low["x0"], "x1": high["x1"]}]
         for part in parts:
             last = row[-1] if row else None
             own = max(char, (part["x1"] - part["x0"]) / len(part["text"]))
@@ -123,10 +186,12 @@ def _rows(words: list[dict]) -> list[list[dict]]:
             amount = "$" in part["text"] or (_number(part["text"]) or (0, BARE_FMT))[1] != BARE_FMT
             starts_figure = opens or figure(part["text"])
             # A currency sign is often printed at the far edge of its column.
-            near = last is not None and part["x0"] - last["x1"] <= (own if amount else gap)
+            near = last is not None and part["x0"] - last["x1"] <= (
+                2 * char if joined(last, part) else own if amount else gap)
             if last and (last["text"] == "$" or (near and not (figure(last["text"]) and starts_figure))):
                 last["text"] += f" {part['text']}"
                 last["x1"] = max(last["x1"], part["x1"])
+                last["last"] = part["last"]
             else:
                 row.append(part)
         rows.append(row)

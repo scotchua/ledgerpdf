@@ -439,7 +439,11 @@ function wordChecks(): void {
   const hiding = structuredClone(drawn)
   any(hiding).pages[1].crop = [0.5, 0.5, 1, 1]
   const hidden = describeLiveChange(drawn, hiding).lines.join(' | ')
-  check('a crop that hides a mark is a warning', /would hide or cut off work/.test(hidden), hidden)
+  check('a crop that hides a mark is a warning', /Hide work with a crop: 1 .* on page 2 would be cut off or hidden\./.test(hidden) && !/Nothing was cropped|Crop less/.test(hidden), hidden)
+  const gone = structuredClone(hiding)
+  any(gone).marks = []
+  const goneLines = describeLiveChange(drawn, gone).lines.join(' | ')
+  check('a crop does not warn about work the same change deletes', !/Hide work with a crop: [^|]*mark/.test(goneLines), goneLines)
   check('a crop that leaves marks where they were is still named', /Crop page 2, hiding/.test(hidden), hidden)
   any(hiding).pages[1].crop = [0.5, 0.5, 0.5, 1]
   let refusedCrop = ''
