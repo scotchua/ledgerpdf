@@ -61,19 +61,20 @@ check('the keyboard shortcuts still call the same handlers',
   /shortcut && e\.key\.toLowerCase\(\) === 'f'[\s\S]{0,600}openFind\(\)/.test(app))
 
 const labels = [...tools.matchAll(/label: '([^']+)'/g)].map((m) => m[1])
-check('PDF tools lists twenty-two commands, with Create a fillable PDF immediately after Fill a form',
-  labels.length === 22 && labels[2] === 'Document Intelligence…' && labels.indexOf('Fill a form…') >= 0 &&
+check('PDF tools lists twenty-three commands, with Create a fillable PDF immediately after Fill a form',
+  labels.length === 23 && labels[2] === 'Document Intelligence…' && labels.indexOf('Fill a form…') >= 0 &&
   labels.indexOf('Create a fillable PDF…') === labels.indexOf('Fill a form…') + 1)
 const deliveryItems: Array<[string, string]> = [
   ['pdfa-export-trigger', 'Export PDF/A-2b…'],
   ['text-redaction-trigger', 'Vector text redaction…'],
   ['comment-exchange-trigger', 'Comments & XFDF…'],
-  ['pdf-signatures-trigger', 'Digital signatures…']
+  ['pdf-signatures-trigger', 'Digital signatures…'],
+  ['split-pdf-trigger', 'Split PDF…']
 ]
 for (const [cls, lbl] of deliveryItems) {
   check(`PDF tools includes delivery-prep item ${cls}`, tools.includes(`className: '${cls}'`) && tools.includes(`label: '${lbl}'`))
 }
-for (const ws of ['PrintPreflightWorkspace', 'PdfAExportWorkspace', 'TextRedactionWorkspace', 'CommentExchangeWorkspace', 'SignatureWorkspace']) {
+for (const ws of ['PrintPreflightWorkspace', 'PdfAExportWorkspace', 'TextRedactionWorkspace', 'CommentExchangeWorkspace', 'SignatureWorkspace', 'SplitPdfWorkspace']) {
   check(`${ws} is mounted once`, (app.match(new RegExp(`<${ws}\\b`, 'g')) ?? []).length === 1)
 }
 const author = labels.indexOf('Create a fillable PDF…')
