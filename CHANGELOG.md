@@ -82,6 +82,8 @@ Versioning once a stable compatibility promise is published.
   Tools sheet.
 ### Fixed
 
+- Signing no longer fails on the rare PDF whose stored document ID is mostly
+  readable text with a few other bytes.
 - PDF tools open on the document you already have open, at the page you are on,
   instead of asking you to find the file again.
 - Spreadsheet pages print figures the way their cells show them.
