@@ -32,11 +32,13 @@ function validHit(value: unknown, pageIds: Set<string>): value is BinderFindHit 
 function makePlan(session: Session, binderPath: string | null, documentKey: string, ocr: boolean): Plan {
   const pageSources = session.pages.map((page) => {
     const source = sourceOf(session, page)
-    return { pageId: page.id, sourceId: page.source, index: page.index, rotate: page.rotate,
+    return { pageId: page.id, sourceId: page.source, index: page.index, rotate: page.rotate, crop: page.crop,
       path: source?.path, sha256: source?.fingerprint?.sha256, kind: source?.kind }
   })
   const key = JSON.stringify({ binderPath, documentKey, pageSources, ocr })
   const batches: Batch[] = []
+  const wanted = (page: (typeof pageSources)[number]): Batch['pages'][number] =>
+    ({ pageId: page.pageId, index: page.index, rotate: page.rotate, ...(page.crop ? { crop: page.crop } : {}) })
   let unsearchable = 0
   let searchable = 0
   let imageNeedsOcr = 0
@@ -49,10 +51,9 @@ function makePlan(session: Session, binderPath: string | null, documentKey: stri
     searchable += 1
     const last = batches[batches.length - 1]
     if (last && last.path === page.path && last.sha256 === page.sha256 && last.pages.length < BATCH_PAGES) {
-      last.pages.push({ pageId: page.pageId, index: page.index, rotate: page.rotate })
+      last.pages.push(wanted(page))
     } else {
-      batches.push({ path: page.path, sha256: page.sha256,
-        pages: [{ pageId: page.pageId, index: page.index, rotate: page.rotate }] })
+      batches.push({ path: page.path, sha256: page.sha256, pages: [wanted(page)] })
     }
   }
   return { key, batches, pageOrder: pageSources.map((page) => page.pageId), searchable, unsearchable, imageNeedsOcr }

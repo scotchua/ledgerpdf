@@ -129,6 +129,7 @@ import {
   matchingWords, printedBox, printedColumn, printedFrameTurn, quarterTurn, readTextWindow,
   type BinderFindWord, type BinderFindWirePage
 } from '../shared/binder-find'
+import { marginsFromCrop, turnedToPage, uncroppedPages, visiblePart, type PageCrop } from '../shared/page-crop'
 import { listBinderComments, safeCommentsError } from '../main/source-comments'
 import { COMMENTS_DEFAULT_LIMIT, COMMENTS_MAX_LIMIT, type BinderComment, type CommentPlanPage } from '../shared/source-comments'
 import { COMMENT_SUMMARY_MAX_ROWS, commentSummaryCsv } from '../shared/comment-summary'
@@ -170,6 +171,9 @@ import {
   removeTapes,
   revertRun,
   rotatePages,
+  cropPages,
+  cropsFromMargins,
+  cropUndo,
   rebindToBinder,
   rotateVisual,
   samePrintedOccurrence,
@@ -542,6 +546,12 @@ const existingExportRefusal = (out: string): string =>
   'or replaced. Choose a new path instead.'
 
 /** Page ids are how every other tool refers to pages. The default stays 300. */
+/** The hidden edges of a cropped page, as binder_crop_pages takes them. */
+function cropWords(page: BinderPage): string {
+  const m = marginsFromCrop(page.crop, { w: page.w ?? 612, h: page.h ?? 792 }, page.rotate)
+  return `points hidden: left ${m.left}, top ${m.top}, right ${m.right}, bottom ${m.bottom}`
+}
+
 function pageTable(s: Session, options: { startPage?: number; pageCount?: number } = {}): string {
   const startPage = options.startPage ?? 1
   const pageCount = options.pageCount ?? 300
@@ -564,6 +574,7 @@ function pageTable(s: Session, options: { startPage?: number; pageCount?: number
       src?.name ?? p.source,
       `p.${p.index + 1}`,
       p.rotate ? `${p.rotate}°` : '',
+      p.crop ? 'cropped' : '',
       marks.get(p.id) ? `${marks.get(p.id)} mark(s)` : '',
       tapes.get(p.id) ? `${tapes.get(p.id)} tape(s)` : ''
     ]
@@ -3730,7 +3741,8 @@ registerTool(
         probed.probe as ProbeWire,
         working,
         baseName(target),
-        info.changed_evidence_page_ids ?? []
+        info.changed_evidence_page_ids ?? [],
+        uncroppedPages((cleaned as { result?: unknown }).result)
       )
       if (rebound.error) return fail(`cannot open binder — ${rebound.error}`)
 
@@ -3920,6 +3932,44 @@ registerTool(
     mutating('rotate_pages', `Rotated ${pageIds.length} page(s) by ${degrees}°`, true, undefined,
       { kind: 'rotate', pageIds: pageIds.filter((id) => present.has(id)), degrees })
     return text(`Rotated ${pageIds.length} page(s) by ${degrees}°.`)
+  }
+)
+
+registerTool(
+  'binder_crop_pages',
+  {
+    title: 'Crop pages',
+    description:
+      'Hide the edges of pages in the open binder, or show them whole again. Margins are in points (72 per inch), measured on each whole page as it is seen now, so they replace an earlier crop rather than adding to it; a margin left out is 0. Marks, tapes, shapes and links stay on the same spot of the page. Refused, with nothing changed, when a mark, tape, note, shape, link or figure used on a tape would be cut off or hidden. Source files are untouched and the hidden part stays in the file: cropping is not redaction. After a crop, nx and ny run across the visible page, so read positions again.',
+    inputSchema: {
+      pageIds: z.array(z.string()).min(1),
+      left: z.number().min(0).optional(),
+      top: z.number().min(0).optional(),
+      right: z.number().min(0).optional(),
+      bottom: z.number().min(0).optional(),
+      remove: z.boolean().optional().describe('Show the whole page again. Do not combine with margins.')
+    }
+  },
+  async ({ pageIds, left, top, right, bottom, remove }) => {
+    const known = new Set(session.pages.map((p) => p.id))
+    const unknown = pageIds.filter((id) => !known.has(id))
+    if (unknown.length) return fail(`unknown page id(s): ${unknown.join(', ')}`)
+    const given = [left, top, right, bottom].some((edge) => edge !== undefined)
+    if ((remove === true) === given) {
+      return fail(remove ? 'Give margins or remove: true, not both.' : 'Give at least one margin, or remove: true.')
+    }
+    const ids = [...new Set(pageIds)]
+    const wanted = remove ? { changes: ids.map((id) => ({ id })) }
+      : cropsFromMargins(session, ids, { left: left ?? 0, top: top ?? 0, right: right ?? 0, bottom: bottom ?? 0 })
+    if ('error' in wanted) return fail(wanted.error)
+    const cropped = cropPages(session, wanted.changes)
+    if ('error' in cropped) return fail(cropped.error)
+    if (cropped.session === session) return text('Nothing to change: those pages already look like that.')
+    const undo = cropUndo(session, wanted.changes)
+    session = cropped.session
+    const said = remove ? `Removed the crop from ${ids.length} page(s)` : `Cropped ${ids.length} page(s)`
+    mutating('crop_pages', said, true, undefined, undo)
+    return text(`${said}.${remove ? '' : ' The hidden part stays in the file; cropping is not redaction.'}`)
   }
 )
 
@@ -5028,7 +5078,7 @@ registerTool(
       return fail('The destination tape changed during source verification. Select it again.')
     }
     const source = bound[0]
-    if (currentTape.entries.some((entry) => samePrintedOccurrence(entry.source, source))) {
+    if (currentTape.entries.some((entry) => samePrintedOccurrence(entry.source, source, session.pages))) {
       return fail('This printed figure is already on the selected tape.')
     }
     const negative = cents < 0 || Object.is(cents, -0)
@@ -5556,7 +5606,8 @@ type Word = BinderFindWord
 /** Identify a particular printed occurrence, including the current source revision and display geometry. */
 function occurrenceId(page: BinderPage, word: Word): string {
   const source = session.sources.find((s) => s.id === page.source)
-  const identity = [page.id, source?.fingerprint?.sha256, page.index, page.rotate, word.t, word.box]
+  const identity = [page.id, source?.fingerprint?.sha256, page.index, page.rotate, word.t, word.box,
+    ...(page.crop ? [page.crop] : [])]
   return createHash('sha256').update(JSON.stringify(identity)).digest('hex')
 }
 
@@ -5784,10 +5835,11 @@ async function footingSources(choices: ChosenOccurrence[], cents: number[]): Pro
  *
  * Two corrections happen here and both matter. The engine is asked for the
  * SOURCE page index (a binder page can be any page of any file, in any order),
- * and every coordinate is then turned by the user's rotation delta so a word's
- * position means the same thing a mark's position does.
+ * and every coordinate is then turned by the user's rotation delta, and fitted
+ * to the binder's crop, so a word's position means the same thing a mark's
+ * position does. A word in the hidden part of a cropped page falls outside 0 to 1.
  */
-type TextPageRef = { id: string; source: string; index: number; rotate: number }
+type TextPageRef = { id: string; source: string; index: number; rotate: number; crop?: PageCrop }
 type PageTextResult = {
   text: string
   words: Word[]
@@ -5816,19 +5868,21 @@ function pageTextResult(page: TextPageRef, wire?: TextWirePage): PageTextResult 
       rotateVisual(x1, y1, page.rotate),
       rotateVisual(x0, y1, page.rotate)
     ]
-    const xs = corners.map((p) => p.nx)
-    const ys = corners.map((p) => p.ny)
+    const seen = corners.map((p) => turnedToPage(p.nx, p.ny, page))
+    const xs = seen.map(([x]) => x)
+    const ys = seen.map(([, y]) => y)
     return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)].map((v) =>
       Number(v.toFixed(5))
     ) as [number, number, number, number]
   }
   const turn = (w: Word): Word => {
-    if (!page.rotate) return w
+    if (!page.rotate && !page.crop) return w
     const c = rotateVisual(w.nx, w.ny, page.rotate)
+    const [nx, ny] = turnedToPage(c.nx, c.ny, page)
     return {
       ...w,
-      nx: Number(c.nx.toFixed(5)),
-      ny: Number(c.ny.toFixed(5)),
+      nx: Number(nx.toFixed(5)),
+      ny: Number(ny.toFixed(5)),
       box: turnBox(w.box),
       ...(w.amount ? { amount: { t: w.amount.t, box: turnBox(w.amount.box) } } : {})
     }
@@ -5914,7 +5968,8 @@ registerTool(
           ? `\n\n(Read by OCR${got.engine ? ` — ${got.engine}` : ''} — a machine reading of a picture, not the document\'s own text. Check a figure against the page before relying on it.)`
           : ''
       const hidden = got.source === 'unverified' ? '\n\nUnverified text layer. Check the visible page for these words.' : ''
-      return text(`${pageId}:\n${got.text}${provenance}${hidden}`)
+      const cropped = page.crop ? '\n\nThis page is cropped. The text above includes the part that is hidden.' : ''
+      return text(`${pageId}:\n${got.text}${provenance}${hidden}${cropped}`)
     } catch (e) {
       return fail(String((e as Error).message))
     }
@@ -6495,7 +6550,7 @@ registerTool(
         bound = addendSources ? verified.slice(0, addendSources.length) : []
         boundStated = statedSource ? verified[verified.length - 1] : undefined
       }
-      if (boundStated && bound.some((source) => samePrintedOccurrence(source, boundStated!))) {
+      if (boundStated && bound.some((source) => samePrintedOccurrence(source, boundStated!, session.pages))) {
         return fail('The stated total cannot reuse an addend occurrence.')
       }
     } catch (error) { return fail((error as Error).message) }
@@ -6911,7 +6966,7 @@ registerTool(
       `Binder page ${at + 1} of ${session.pages.length} — ${page.id}` +
         (formatBinderPageLabel(session, at) !== String(at + 1)
           ? ` · label ${JSON.stringify(formatBinderPageLabel(session, at))}` : ''),
-      `source: ${src?.name ?? page.source} p.${page.index + 1}${page.rotate ? ` · rotated ${page.rotate}°` : ''}`,
+      `source: ${src?.name ?? page.source} p.${page.index + 1}${page.rotate ? ` · rotated ${page.rotate}°` : ''}${page.crop ? ` · cropped (${cropWords(page)})` : ''}`,
       st ? `status: ${st.label}` : '',
       bookmark ? `bookmark: ${bookmark.trim()}` : '',
       marks.length
@@ -7140,6 +7195,7 @@ registerTool(
     const hits: string[] = []
     const skipped: string[] = []
     const truncated: string[] = []
+    let croppedOut = 0
     try {
       let at = 0
       while (at < pages.length && hits.length < cap) {
@@ -7168,6 +7224,11 @@ registerTool(
           }
           const matched = matchingWords(got.words, got.text, needle, page.rotate % 180 !== 0)
           for (const w of matched) {
+            // Nobody can see or mark a word in the hidden part of a cropped page.
+            if (page.crop && !visiblePart(w.box)) {
+              croppedOut++
+              continue
+            }
             // OCR remains a machine reading and can never issue a linked
             // evidence occurrence, even though it now carries row positions.
             const read = got.source === 'ocr' ? `  OCR ${w.conf !== undefined ? `${w.conf}%` : ''}`
@@ -7199,7 +7260,9 @@ registerTool(
       ? `\n\n${truncated.length} page(s) exceeded the per-page text extraction limit and may have more matches: ` +
         `${truncated.slice(0, 10).join(', ')}${truncated.length > 10 ? ' …' : ''}`
       : ''
-    const note = scanNote + truncationNote
+    const cropNote = croppedOut
+      ? `\n\n${croppedOut} match(es) are in the hidden part of a cropped page and are not listed.` : ''
+    const note = scanNote + truncationNote + cropNote
     return text(
       hits.length
         ? `${hits.length} hit(s) for "${query}":\n${hits.join('\n')}${note}`
@@ -7236,7 +7299,7 @@ registerTool(
         continue
       }
       pages.push({ pageId: page.id, binderPage: position + 1, path: source.path, sha256: source.fingerprint.sha256,
-        index: page.index, rotate: ((page.rotate % 360) + 360) % 360 })
+        index: page.index, rotate: ((page.rotate % 360) + 360) % 360, ...(page.crop ? { crop: page.crop } : {}) })
       names.set(page.id, baseName(source.name))
     }
     const empty = (): ReturnType<typeof text> => text(JSON.stringify({
@@ -7305,7 +7368,7 @@ registerTool(
         const source = sources.get(page.source)
         if (!source || source.kind !== 'pdf' || !source.fingerprint?.sha256 || !/\.pdf$/i.test(source.path)) continue
         pages.push({ pageId: page.id, binderPage: position + 1, path: source.path, sha256: source.fingerprint.sha256,
-          index: page.index, rotate: ((page.rotate % 360) + 360) % 360 })
+          index: page.index, rotate: ((page.rotate % 360) + 360) % 360, ...(page.crop ? { crop: page.crop } : {}) })
         names.set(page.id, baseName(source.name))
       }
       if (!pages.length) return fail('No binder page comes from a verified PDF source.')

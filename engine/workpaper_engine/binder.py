@@ -41,7 +41,7 @@ from pikepdf import Array, Dictionary, Name, OutlineItem
 from . import appearance, documents, graphic_stamps, images, native_links, outline_dest, session_store, sheets, shapes, status
 from .bookmark_index import append_bookmark_index, plan_index
 from .page_labels import write_page_labels
-from .geometry import PageGeom, center_on_page, page_geom, visual_to_user
+from .geometry import PageGeom, center_on_page, crop_page_object, is_page_crop, page_geom, visual_to_user
 from .probe import fingerprint_file, sanitize_text
 
 
@@ -670,7 +670,7 @@ def export_binder(spec: dict) -> dict:
                      if isinstance(node, dict) else node) for node in nodes]
         entries = spec.get("pages")
         index_plan = plan_index({
-            "pages": [({key: entry[key] for key in ("id", "source", "index", "rotate", "label")
+            "pages": [({key: entry[key] for key in ("id", "source", "index", "rotate", "crop", "label")
                        if key in entry} if isinstance(entry, dict) else entry)
                       for entry in entries] if isinstance(entries, list) else entries,
             "bookmarks": public_tree(spec.get("bookmarks")),
@@ -765,8 +765,15 @@ def export_binder(spec: dict) -> dict:
                 final_index[entry["id"]] = i
 
             # Repeated imports can inherit mutations made to their first
-            # imported occurrence. Apply rotation once all copies exist.
+            # imported occurrence. Apply crop and rotation once all copies exist.
+            # The crop is measured on the page as its source displays it, so it
+            # comes before the turn. Everything placed below then sees the final
+            # visible page.
             for page, entry in zip(out.pages, spec["pages"], strict=True):
+                if entry.get("crop") is not None:
+                    if not is_page_crop(entry["crop"]):
+                        raise ValueError("A page crop in this binder is not valid.")
+                    crop_page_object(page.obj, entry["crop"])
                 delta = int(entry.get("rotate", 0)) % 360
                 if delta:
                     current = int(page.obj.get(Name.Rotate, 0))

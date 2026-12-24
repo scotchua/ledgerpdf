@@ -30,11 +30,12 @@ export function makeCommentsPlan(session: Session, binderPath: string | null, do
       return
     }
     pages.push({ pageId: page.id, binderPage: position + 1, path: source.path,
-      sha256: source.fingerprint.sha256, index: page.index, rotate: ((page.rotate % 360) + 360) % 360 })
+      sha256: source.fingerprint.sha256, index: page.index, rotate: ((page.rotate % 360) + 360) % 360,
+      ...(page.crop ? { crop: page.crop } : {}) })
   })
   return {
     key: JSON.stringify([binderPath, documentKey,
-      pages.map((page) => [page.pageId, page.binderPage, page.path, page.sha256, page.index, page.rotate])]),
+      pages.map((page) => [page.pageId, page.binderPage, page.path, page.sha256, page.index, page.rotate, ...(page.crop ? [page.crop] : [])])]),
     pages, unavailable
   }
 }

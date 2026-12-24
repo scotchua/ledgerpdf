@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { isPageCrop, type PageCrop } from './page-crop'
 
 export interface IndexBookmark {
   title: string
@@ -11,6 +12,7 @@ const digest = z.string().regex(/^[0-9a-f]{64}$/i)
 const page = z.object({
   id, source: id, index: z.number().int().min(0).max(1_000_000),
   rotate: z.number().int().refine(value => [0, 90, 180, 270].includes(value)),
+  crop: z.custom<PageCrop>(isPageCrop).optional(),
   label: z.string().max(2048).optional()
 }).strict()
 const node = z.object({ title: z.string().min(1).max(1024), page: id, children: z.array(z.unknown()).max(500) }).strict()

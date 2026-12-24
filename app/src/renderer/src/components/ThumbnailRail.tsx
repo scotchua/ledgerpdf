@@ -10,6 +10,7 @@ import {
   type Mark,
   type Session
 } from '../session'
+import { cropKey } from '../../../shared/page-crop'
 import { renderThumb } from '../pdf'
 import { MARK_COLOR } from './MarkLayer'
 import { thumbnailContextTargetIds } from '../keyboard-shortcuts'
@@ -17,13 +18,13 @@ import { ROW_CHROME, THUMB_WIDTH, thumbnailAt, thumbnailGeometry, thumbnailOffse
 
 function Thumb({ session, page }: { session: Session; page: BinderPage }): React.JSX.Element {
   const src = sourceOf(session, page)
-  const identity = src ? `${src.id}:${src.path}:${src.kind}:${src.fingerprint?.sha256 ?? ''}:${page.index}:${page.rotate}` : ''
+  const identity = src ? `${src.id}:${src.path}:${src.kind}:${src.fingerprint?.sha256 ?? ''}:${page.index}:${page.rotate}${cropKey(page.crop)}` : ''
   const [image, setImage] = useState<{ identity: string; url: string } | null>(null)
 
   useEffect(() => {
     const controller = new AbortController()
     if (!src) return
-    renderThumb(src.id, src.path, page.index, page.rotate, THUMB_WIDTH, src.kind, controller.signal)
+    renderThumb(src.id, src.path, page.index, page.rotate, THUMB_WIDTH, src.kind, controller.signal, page.crop)
       .then((url) => { if (!controller.signal.aborted) setImage({ identity, url }) })
       .catch(() => { if (!controller.signal.aborted) setImage(null) })
     return () => controller.abort()
@@ -70,6 +71,7 @@ interface Props {
   onSelect: (id: string, mode: 'single' | 'toggle' | 'range') => void
   onReorder: (ids: string[], beforeIndex: number) => void
   onRotate?: (ids: string[], delta: number) => void
+  onCrop?: (ids: string[]) => void
   onDelete?: (ids: string[]) => void
 }
 
@@ -87,6 +89,7 @@ export function ThumbnailRail({
   onSelect,
   onReorder,
   onRotate,
+  onCrop,
   onDelete
 }: Props): React.JSX.Element {
   const [dropAt, setDropAt] = useState<number | null>(null)
@@ -355,7 +358,7 @@ export function ThumbnailRail({
             .filter(Boolean)
             .join(' ')}
           style={{ height: geometry.slotHeight + ROW_CHROME - 8 }}
-          title={`${pageProvenance(session, page)}${page.rotate ? ` · rotated ${page.rotate}°` : ''}${
+          title={`${pageProvenance(session, page)}${page.rotate ? ` · rotated ${page.rotate}°` : ''}${page.crop ? ' · cropped' : ''}${
             pageMarks.length ? ` · ${pageMarks.length} mark${pageMarks.length === 1 ? '' : 's'}` : ''
           }${status ? ` · ${status.label}` : ''}`}
           onPointerDown={(e) => {
@@ -408,6 +411,7 @@ export function ThumbnailRail({
               <span className="thumb-marks-count">✓{pageMarks.length}</span>
             )}
             {page.rotate !== 0 && <span className="thumb-badge">{page.rotate}°</span>}
+            {page.crop && <span className="thumb-badge">cropped</span>}
           </div>
         </div>
         </Fragment>
@@ -477,6 +481,21 @@ export function ThumbnailRail({
                 <span className="thumb-context-key" aria-hidden="true">]</span>
               </button>
             </>
+          )}
+          {onCrop && (
+            <button
+              type="button"
+              role="menuitem"
+              tabIndex={-1}
+              className="thumb-context-item"
+              onClick={() => {
+                const ids = contextMenu.ids
+                closeContextMenu(true)
+                onCrop(ids)
+              }}
+            >
+              <span>Crop {contextMenu.ids.length === 1 ? 'page' : `${contextMenu.ids.length} pages`}…</span>
+            </button>
           )}
           {onRotate && onDelete && <div className="thumb-context-sep" role="separator" />}
           {onDelete && (

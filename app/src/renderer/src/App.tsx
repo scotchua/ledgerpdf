@@ -34,6 +34,7 @@ import { FormCopyWorkspace } from './components/FormCopyWorkspace'
 import { FormAuthorWorkspace } from './components/FormAuthorWorkspace'
 import { createFormAuthorAdapter } from './form-author-adapter'
 import { ExtractPagesWorkspace } from './components/ExtractPagesWorkspace'
+import { CropPagesWorkspace } from './components/CropPagesWorkspace'
 import { RedactionCopyWorkspace } from './components/RedactionCopyWorkspace'
 import { binderFindHitKey, useBinderFind, type BinderFindHit } from './useBinderFind'
 import { makeCommentsPlan, type BinderComment } from './useBinderComments'
@@ -372,7 +373,9 @@ export default function App(): React.JSX.Element {
   const formCopyOpen = formCopyShown || formAuthorShown
   const formAuthorAdapter = useMemo(() => createFormAuthorAdapter(), [])
   const [extractOpen, setExtractOpen] = useState(false)
-  const [extractMode, setExtractMode] = useState<'extract' | 'crop' | 'searchable' | 'redact'>('extract')
+  const [extractMode, setExtractMode] = useState<'extract' | 'crop' | 'searchable' | 'redact' | 'binder-crop'>('extract')
+  /** Pages the crop window was opened for. */
+  const [cropIds, setCropIds] = useState<string[]>([])
   const [grandTotalOpen, setGrandTotalOpen] = useState(false)
   const [findQuery, setFindQuery] = useState('')
   const [findOcr, setFindOcr] = useState(false)
@@ -396,7 +399,7 @@ export default function App(): React.JSX.Element {
   const [commentJumpSeq, setCommentJumpSeq] = useState(0)
   const findTapeMessage = typeof findTapeNotice === 'string' ? findTapeNotice :
     samePrintedOccurrence(session.tapes?.find(t => t.id === findTapeNotice.tape)?.entries[findTapeNotice.line]?.source,
-      findTapeNotice.source) ? findTapeNotice.message : 'The tape changed. Select the figure again.'
+      findTapeNotice.source, session.pages) ? findTapeNotice.message : 'The tape changed. Select the figure again.'
   const findValidationSeq = useRef(0)
   const findReturnFocus = useRef<HTMLElement | null>(null)
   const cancelFindSelection = useCallback(() => {
@@ -547,7 +550,7 @@ export default function App(): React.JSX.Element {
   useEffect(() => {
     if (!sourceHighlight) return
     const holdsHighlight = (source?: TapeSource): boolean => source?.page === sourceHighlight.page &&
-      source.text === sourceHighlight.text && samePrintedOccurrence(source, sourceHighlight)
+      source.text === sourceHighlight.text && samePrintedOccurrence(source, sourceHighlight, session.pages)
     const stillLinked = (session.tapes ?? []).some((tape) =>
       holdsHighlight(tape.footing?.statedSource) || tape.entries.some((entry) => holdsHighlight(entry.source)))
     if (!displayedSourceHighlight || !stillLinked || !tapeSourceAvailable(session, sourceHighlight)) setSourceHighlight(null)
@@ -1453,12 +1456,19 @@ export default function App(): React.JSX.Element {
     }
   }, [])
 
-  const openExtract = useCallback((mode: 'extract' | 'crop' | 'searchable' | 'redact' = 'extract') => {
+  const openExtract = useCallback((mode: 'extract' | 'crop' | 'searchable' | 'redact' | 'binder-crop' = 'extract') => {
     if (extractOpen || grandTotalOpen || formCopyOpen || editCopyOpen || compareOpen || accessibilityOpen || documentPropertiesOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
     setTouchToolsOpen(false)
     setExtractMode(mode)
     setExtractOpen(true)
   }, [extractOpen, grandTotalOpen, formCopyOpen, editCopyOpen, compareOpen, accessibilityOpen, documentPropertiesOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
+
+  /** Crop these pages of the open binder, or the selected ones. */
+  const openCrop = useCallback((ids: string[] = targetIds()) => {
+    if (!ids.length) return
+    setCropIds(ids)
+    openExtract('binder-crop')
+  }, [targetIds, openExtract])
 
   const openGrandTotal = useCallback(() => {
     if (extractOpen || grandTotalOpen || formCopyOpen || editCopyOpen || compareOpen || accessibilityOpen || documentPropertiesOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
@@ -1528,7 +1538,7 @@ export default function App(): React.JSX.Element {
         throw new Error('Source unavailable')
       const reply = await window.wpt.findBinderBatch({
         path: source.path, sha256: source.fingerprint.sha256,
-        pages: [{ pageId: page.id, index: page.index, rotate: page.rotate }],
+        pages: [{ pageId: page.id, index: page.index, rotate: page.rotate, ...(page.crop ? { crop: page.crop } : {}) }],
         query: findQuery.trim(), ocr: findOcr, limit: 200
       })
       if (request !== findValidationSeq.current || latestFindContext.current !== context) return
@@ -1585,7 +1595,7 @@ export default function App(): React.JSX.Element {
         throw new Error('This figure could not be verified against the current PDF.')
       const figure = verifiedFindFigure(extracted.words, page, origin.fingerprint, origin.sourceIndex, hit)
       if (!figure) throw new Error('Choose one unambiguous PDF-native amount and inspect it on the page.')
-      if (tape.entries.some((entry) => samePrintedOccurrence(entry.source, figure.source))) {
+      if (tape.entries.some((entry) => samePrintedOccurrence(entry.source, figure.source, session.pages))) {
         setFindTapeNotice('This printed figure is already on the selected tape.')
         return
       }
@@ -3034,7 +3044,8 @@ export default function App(): React.JSX.Element {
         probed.probe as ProbeWire,
         res.workingPath,
         baseName(res.path),
-        res.changedEvidencePageIds
+        res.changedEvidencePageIds,
+        res.uncroppedPages
       )
       if (rebound.error) {
         await releaseFailedNext(res.path)
@@ -3053,7 +3064,8 @@ export default function App(): React.JSX.Element {
           probed.probe as ProbeWire,
           res.workingPath,
           baseName(res.path),
-          res.changedEvidencePageIds
+          res.changedEvidencePageIds,
+          res.uncroppedPages
         )
         const choice = await window.wpt.chooseAutosave(
           res.path,
@@ -4288,6 +4300,7 @@ export default function App(): React.JSX.Element {
       else if (action === 'redo') redo()
       else if (action === 'rotate-left') rotate(-90)
       else if (action === 'rotate-right') rotate(90)
+      else if (action === 'crop-pages') openCrop()
       else if (action === 'review') {
         setReviewTab('attention')
         setReviewOpen(true)
@@ -4308,7 +4321,8 @@ export default function App(): React.JSX.Element {
     openProduction,
     undo,
     redo,
-    rotate
+    rotate,
+    openCrop
   ])
 
   /** Drag the divider to widen the bookmark panel — real titles are long.
@@ -4671,7 +4685,8 @@ export default function App(): React.JSX.Element {
         <button type="button" className="touch-document-properties-menu" onClick={openDocumentProperties}>Edit PDF title/language…</button>
         <button type="button" className="touch-form-copy-menu" onClick={openFormCopy}>Fill a PDF form…</button>
         <button type="button" className="touch-form-author-menu" onClick={openFormAuthor}>Create a fillable PDF…</button>
-        <button type="button" className="touch-extract-pages-menu" onClick={() => openExtract('extract')}>Extract / crop…</button>
+        <button type="button" className="touch-crop-pages-menu" onClick={() => openCrop()} disabled={!count}>Crop page…</button>
+        <button type="button" className="touch-extract-pages-menu" onClick={() => openExtract('extract')}>Extract pages…</button>
         <button type="button" className="touch-searchable-copy-menu" onClick={() => openExtract('searchable')}>Make searchable copy…</button>
         <button type="button" className="touch-redact-menu" onClick={() => openExtract('redact')}>Redact a copy…</button>
         <button type="button" className="touch-grand-total-menu" onClick={openGrandTotal}
@@ -4764,9 +4779,15 @@ export default function App(): React.JSX.Element {
                 onSelect: () => setTableExportOpen(true)
               },
               {
+                className: 'crop-pages-trigger',
+                label: 'Crop page…',
+                title: 'Hide the edges of the current or selected pages in this binder. Undo brings them back',
+                onSelect: () => openCrop()
+              },
+              {
                 className: 'extract-pages-trigger',
-                label: 'Extract / crop…',
-                title: 'Extract pages or crop one page into a new PDF',
+                label: 'Extract pages…',
+                title: 'Copy pages of a PDF into a new PDF',
                 onSelect: () => openExtract('extract')
               },
               {
@@ -5091,6 +5112,7 @@ export default function App(): React.JSX.Element {
               onSelect={(id, mode) => { select(id, mode); setTouchPagesOpen(false) }}
               onReorder={(ids, before) => apply(movePages(session, ids, before), 'Reordered.')}
               onRotate={rotatePageIds}
+              onCrop={openCrop}
               onDelete={deletePageIds}
             />
           </>
@@ -5599,6 +5621,9 @@ export default function App(): React.JSX.Element {
       {formAuthorShown && <FormAuthorWorkspace adapter={formAuthorAdapter} binderPage={binderPageOriginal(session, current?.id)} onClose={() => setFormAuthorOpen(false)} />}
       {extractOpen && (extractMode === 'redact'
         ? <RedactionCopyWorkspace binderPage={binderPageOriginal(session, current?.id)} onClose={() => setExtractOpen(false)} />
+        : extractMode === 'binder-crop'
+        ? <CropPagesWorkspace session={session} ids={cropIds} currentId={current?.id ?? null}
+            onApply={apply} onSaveCopy={() => setExtractMode('crop')} onClose={() => setExtractOpen(false)} />
         : <ExtractPagesWorkspace initialMode={extractMode} binderPage={binderPageOriginal(session, current?.id)} onClose={() => setExtractOpen(false)} />)}
       {grandTotalOpen && <TapeGrandTotal session={session} unplacedBuffer={activeTape ? tapeBuffer : ''}
         onClose={() => setGrandTotalOpen(false)} />}

@@ -1,5 +1,5 @@
 /** Read-only arithmetic across explicitly chosen calculator tapes. */
-import { formatBinderPageLabel, parseMoney, samePrintedOccurrence, tapeRunningCents,
+import { evidenceRect, formatBinderPageLabel, parseMoney, sameEvidenceRect, tapeRunningCents,
   tapeSourceIdentity, toTapeEntry, type Session as BinderSession, type Tape,
   type TapeEntry, type TapeSource } from './session'
 import { decimalFromCents } from './calculator-memory'
@@ -78,7 +78,9 @@ function displayedCents(tape: Tape, entries: TapeEntry[]): number {
 }
 
 type SourceIdentity = ReturnType<typeof tapeSourceIdentity>
-type SourceBuckets = { byRect: Map<string, TapeSource>; pageIds: Set<string> }
+/** A source with its rectangle on the original page (`evidenceRect`). */
+type EvidenceSource = Omit<TapeSource, 'rect'> & { rect: number[] }
+type SourceBuckets = { byRect: Map<string, EvidenceSource>; pageIds: Set<string> }
 
 const RECT_GRID = 100000
 const OFFSETS = [-1, 0, 1] as const
@@ -87,14 +89,14 @@ function rectKey(coordinates: number[]): string {
   return coordinates.map((value) => Math.floor(value * RECT_GRID)).join(',')
 }
 
-function sourceCandidates(source: TapeSource, includeRotations: boolean): number[][] {
+function sourceCandidates(source: EvidenceSource, includeRotations: boolean): number[][] {
   const [l, t, r, b] = source.rect
   return includeRotations ? [source.rect, [1 - b, l, 1 - t, r],
     [1 - r, 1 - b, 1 - l, 1 - t], [t, 1 - r, b, 1 - l]] : [source.rect]
 }
 
 /** 4D grid lookup preserves samePrintedOccurrence's strict 1e-5 tolerance. */
-function addUniqueSource(groups: Map<string, SourceBuckets>, source: TapeSource): void {
+function addUniqueSource(groups: Map<string, SourceBuckets>, source: EvidenceSource): void {
   const identity = `${source.fingerprint}:${source.sourceIndex}`
   let group = groups.get(identity)
   if (!group) {
@@ -106,7 +108,7 @@ function addUniqueSource(groups: Map<string, SourceBuckets>, source: TapeSource)
     const q = candidate.map((value) => Math.floor(value * RECT_GRID))
     for (const a of OFFSETS) for (const b of OFFSETS) for (const c of OFFSETS) for (const d of OFFSETS) {
       const previous = group.byRect.get([q[0] + a, q[1] + b, q[2] + c, q[3] + d].join(','))
-      if (previous && samePrintedOccurrence(previous, source)) {
+      if (previous && sameEvidenceRect(previous, source)) {
         throw new Error('Selected tapes count the same printed occurrence twice.')
       }
     }
@@ -198,7 +200,8 @@ export function grandTotal(session: BinderSession, tapeIds: string[]): GrandTota
       if (!sourceAmountAgrees(entry)) {
         throw new Error(`Tape ${id} has a linked figure that disagrees with its declared amount.`)
       }
-      addUniqueSource(usedSources, entry.source)
+      const sourcePage = session.pages[pagePositions.get(entry.source.page)!]
+      addUniqueSource(usedSources, { ...entry.source, rect: evidenceRect([sourcePage], entry.source) })
     }
     const cents = displayedCents(tape, entries)
     sum += BigInt(cents)

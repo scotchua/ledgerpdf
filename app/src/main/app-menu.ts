@@ -91,7 +91,9 @@ export function buildAppMenuTemplate({
     label: 'Pages',
     submenu: [
       item('Rotate Left 90°', 'rotate-left', '['),
-      item('Rotate Right 90°', 'rotate-right', ']')
+      item('Rotate Right 90°', 'rotate-right', ']'),
+      { type: 'separator' },
+      item('Crop Page…', 'crop-pages')
     ]
   })
 

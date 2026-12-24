@@ -4,7 +4,8 @@
  */
 
 import * as pdfjs from 'pdfjs-dist'
-import type { PDFDocumentProxy } from 'pdfjs-dist'
+import type { PageViewport, PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist'
+import { cropInTurnedSpace, cropKey, turnedToPage, visiblePart, type PageCrop } from '../../shared/page-crop'
 import { imageLayout, type SourceKind } from './session'
 import { ThumbnailRenderer } from './thumbnail-renderer'
 
@@ -109,22 +110,29 @@ export function forgetDoc(sourceId: string): void {
 
 /**
  * Paint an image page onto a canvas at `zoom` CSS pixels per point, including
- * the user's rotation delta. Returns the displayed page size in points.
+ * the user's rotation delta and crop. Returns the displayed page size in points.
  */
 function paintImage(
   canvas: HTMLCanvasElement,
   bmp: ImageBitmap,
   rotate: number,
   zoom: number,
-  dpr: number
+  dpr: number,
+  crop?: PageCrop
 ): { dispW: number; dispH: number } {
   const L = imageLayout(bmp.width, bmp.height)
   const rot = (((rotate % 360) + 360) % 360) as 0 | 90 | 180 | 270
   const quarter = rot === 90 || rot === 270
-  const dispW = quarter ? L.pageH : L.pageW
-  const dispH = quarter ? L.pageW : L.pageH
+  const wholeW = quarter ? L.pageH : L.pageW
+  const wholeH = quarter ? L.pageW : L.pageH
+  const [left, top, right, bottom] = cropInTurnedSpace({ rotate, crop })
+  const dispW = wholeW * (right - left)
+  const dispH = wholeH * (bottom - top)
 
   const S = zoom * dpr
+  // The hidden part is painted off the canvas.
+  const ox = left * wholeW * S
+  const oy = top * wholeH * S
   canvas.width = Math.ceil(dispW * S)
   canvas.height = Math.ceil(dispH * S)
   canvas.style.width = `${Math.ceil(dispW * zoom)}px`
@@ -133,10 +141,10 @@ function paintImage(
   const ctx = canvas.getContext('2d')
   if (!ctx) return { dispW, dispH }
   // Map unrotated page space onto the (possibly rotated) canvas.
-  if (rot === 90) ctx.setTransform(0, S, -S, 0, L.pageH * S, 0)
-  else if (rot === 180) ctx.setTransform(-S, 0, 0, -S, L.pageW * S, L.pageH * S)
-  else if (rot === 270) ctx.setTransform(0, -S, S, 0, 0, L.pageW * S)
-  else ctx.setTransform(S, 0, 0, S, 0, 0)
+  if (rot === 90) ctx.setTransform(0, S, -S, 0, L.pageH * S - ox, -oy)
+  else if (rot === 180) ctx.setTransform(-S, 0, 0, -S, L.pageW * S - ox, L.pageH * S - oy)
+  else if (rot === 270) ctx.setTransform(0, -S, S, 0, -ox, L.pageW * S - oy)
+  else ctx.setTransform(S, 0, 0, S, -ox, -oy)
 
   // The exported page is a white sheet with the image on it — draw the sheet.
   ctx.fillStyle = '#ffffff'
@@ -154,6 +162,25 @@ function totalRotation(intrinsic: number, delta: number): number {
   return (((intrinsic + delta) % 360) + 360) % 360
 }
 
+/** The visible size of a page whose whole displayed size is `width` x `height`. */
+function croppedSize(width: number, height: number, rotate: number, crop?: PageCrop): { width: number; height: number } {
+  const [left, top, right, bottom] = cropInTurnedSpace({ rotate, crop })
+  return { width: width * (right - left), height: height * (bottom - top) }
+}
+
+/** A viewport for the visible part of a page: the hidden part falls outside a canvas of `width` x `height`. */
+function croppedViewport(
+  page: PDFPageProxy, scale: number, rotation: number, rotate: number, crop?: PageCrop
+): { viewport: PageViewport; width: number; height: number } {
+  const whole = page.getViewport({ scale, rotation })
+  if (!crop) return { viewport: whole, width: whole.width, height: whole.height }
+  const [left, top] = cropInTurnedSpace({ rotate, crop })
+  return {
+    viewport: page.getViewport({ scale, rotation, offsetX: -left * whole.width, offsetY: -top * whole.height }),
+    ...croppedSize(whole.width, whole.height, rotate, crop)
+  }
+}
+
 /** Small cached thumbnail as a data URL. */
 export async function renderThumb(
   sourceId: string,
@@ -162,10 +189,11 @@ export async function renderThumb(
   rotate: number,
   cssWidth = 132,
   kind: SourceKind = 'pdf',
-  signal: AbortSignal = new AbortController().signal
+  signal: AbortSignal = new AbortController().signal,
+  crop?: PageCrop
 ): Promise<string> {
   const dpr = Math.min(window.devicePixelRatio || 1, 2)
-  const key = JSON.stringify([sourceId, filePath, kind, index, rotate, cssWidth, dpr])
+  const key = JSON.stringify([sourceId, filePath, kind, index, rotate, cssWidth, dpr, ...(crop ? [crop] : [])])
   return thumbnails.request(sourceId, key, signal, async (active) => {
     function scaleFor(width: number, height: number): number {
       if (![width, height, cssWidth].every(value => Number.isFinite(value) && value > 0))
@@ -180,18 +208,18 @@ export async function renderThumb(
       active.throwIfAborted()
       const layout = imageLayout(bmp.width, bmp.height)
       const quarter = rotate % 180 !== 0
-      const scale = quarter ? scaleFor(layout.pageH, layout.pageW) : scaleFor(layout.pageW, layout.pageH)
-      paintImage(canvas, bmp, rotate, scale / dpr, dpr)
+      const shown = croppedSize(quarter ? layout.pageH : layout.pageW, quarter ? layout.pageW : layout.pageH, rotate, crop)
+      paintImage(canvas, bmp, rotate, scaleFor(shown.width, shown.height) / dpr, dpr, crop)
     } else {
       const doc = await getDoc(sourceId, filePath)
       active.throwIfAborted()
       const page = await doc.getPage(index + 1)
       active.throwIfAborted()
       const rotation = totalRotation(page.rotate, rotate)
-      const base = page.getViewport({ scale: 1, rotation })
-      const viewport = page.getViewport({ scale: scaleFor(base.width, base.height), rotation })
-      canvas.width = Math.ceil(viewport.width)
-      canvas.height = Math.ceil(viewport.height)
+      const base = croppedViewport(page, 1, rotation, rotate, crop)
+      const { viewport, width, height } = croppedViewport(page, scaleFor(base.width, base.height), rotation, rotate, crop)
+      canvas.width = Math.ceil(width)
+      canvas.height = Math.ceil(height)
       const ctx = canvas.getContext('2d')
       if (!ctx) throw new Error('no 2d context')
       const task = page.render({ canvasContext: ctx, viewport, canvas })
@@ -234,7 +262,8 @@ export async function renderInto(
   index: number,
   rotate: number,
   sizing: Sizing,
-  kind: SourceKind = 'pdf'
+  kind: SourceKind = 'pdf',
+  crop?: PageCrop
 ): Promise<number> {
   inFlight.get(canvas)?.cancel()
 
@@ -242,15 +271,15 @@ export async function renderInto(
     const bmp = await getBitmap(sourceId, filePath)
     const L = imageLayout(bmp.width, bmp.height)
     const quarter = rotate % 180 !== 0
-    const baseW = quarter ? L.pageH : L.pageW
-    const baseH = quarter ? L.pageW : L.pageH
+    const { width: baseW, height: baseH } = croppedSize(
+      quarter ? L.pageH : L.pageW, quarter ? L.pageW : L.pageH, rotate, crop)
     const zoom =
       sizing.mode === 'scale'
         ? sizing.factor
         : sizing.mode === 'fitWidth'
           ? sizing.boxW / baseW
           : Math.min(sizing.boxW / baseW, sizing.boxH / baseH)
-    paintImage(canvas, bmp, rotate, zoom, Math.min(window.devicePixelRatio || 1, 2))
+    paintImage(canvas, bmp, rotate, zoom, Math.min(window.devicePixelRatio || 1, 2), crop)
     return zoom
   }
 
@@ -258,7 +287,7 @@ export async function renderInto(
   const page = await doc.getPage(index + 1)
   const rotation = totalRotation(page.rotate, rotate)
   const dpr = Math.min(window.devicePixelRatio || 1, 2)
-  const base = page.getViewport({ scale: 1, rotation })
+  const base = croppedViewport(page, 1, rotation, rotate, crop)
 
   // Effective zoom: 1 = 100% (one PDF point per CSS pixel).
   const zoom =
@@ -268,10 +297,10 @@ export async function renderInto(
         ? sizing.boxW / base.width
         : Math.min(sizing.boxW / base.width, sizing.boxH / base.height)
 
-  const viewport = page.getViewport({ scale: zoom * dpr, rotation })
+  const { viewport, width, height } = croppedViewport(page, zoom * dpr, rotation, rotate, crop)
 
-  canvas.width = Math.ceil(viewport.width)
-  canvas.height = Math.ceil(viewport.height)
+  canvas.width = Math.ceil(width)
+  canvas.height = Math.ceil(height)
   canvas.style.width = `${Math.ceil(base.width * zoom)}px`
   canvas.style.height = `${Math.ceil(base.height * zoom)}px`
   const ctx = canvas.getContext('2d')
@@ -325,19 +354,21 @@ const linkCache = new Map<string, Promise<PageLink[]>>()
  * same transform `renderInto` paints through — so it already accounts for the
  * page's own /Rotate, the user's rotation delta, and a CropBox that differs
  * from the MediaBox. Doing this arithmetic by hand is how a hit region ends up
- * mirrored on a rotated page, which is the trap the OCR work hit.
+ * mirrored on a rotated page, which is the trap the OCR work hit. A crop is
+ * applied last: a link in the hidden part is left out, one at its edge is cut.
  */
 export function pageLinks(
   sourceId: string,
   filePath: string,
   index: number,
   rotate: number,
-  kind: SourceKind = 'pdf'
+  kind: SourceKind = 'pdf',
+  crop?: PageCrop
 ): Promise<PageLink[]> {
   // Images carry no annotations, and a spreadsheet's pages do not exist until
   // export — asking either for links would load a document for nothing.
   if (kind !== 'pdf') return Promise.resolve([])
-  const key = `${sourceId}:${index}:${rotate}`
+  const key = `${sourceId}:${index}:${rotate}${cropKey(crop)}`
   let existing = linkCache.get(key)
   if (existing) return existing
   existing = (async () => {
@@ -357,10 +388,11 @@ export function pageLinks(
       // the same transform.
       const [x1, y1] = base.convertToViewportPoint(rect[0], rect[1]) as number[]
       const [x2, y2] = base.convertToViewportPoint(rect[2], rect[3]) as number[]
-      const nx = Math.min(x1, x2) / base.width
-      const nx2 = Math.max(x1, x2) / base.width
-      const ny = Math.min(y1, y2) / base.height
-      const ny2 = Math.max(y1, y2) / base.height
+      const near = turnedToPage(Math.min(x1, x2) / base.width, Math.min(y1, y2) / base.height, { rotate, crop })
+      const far = turnedToPage(Math.max(x1, x2) / base.width, Math.max(y1, y2) / base.height, { rotate, crop })
+      const shown = crop ? visiblePart([...near, ...far]) : [...near, ...far]
+      if (!shown) continue
+      const [nx, ny, nx2, ny2] = shown
       // A zero-area link is unclickable and usually a generator artefact.
       if (nx2 - nx <= 0 || ny2 - ny <= 0) continue
 

@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { isPageCrop, type PageCrop } from './page-crop'
 
 /**
  * Desktop boundary for the recipient-page image preview.
@@ -62,7 +63,7 @@ export function recipientPreviewFailureMessage(code: unknown): string {
  */
 export interface RecipientPreviewBinder {
   sources: Record<string, string>
-  pages: Array<{ id: string; source: string; index: number; rotate: number; label?: string }>
+  pages: Array<{ id: string; source: string; index: number; rotate: number; crop?: PageCrop; label?: string }>
   bookmarks: unknown[]
   annotations: Array<Record<string, unknown>>
   links?: unknown[]
@@ -85,6 +86,7 @@ const binderSchema = z.object({
   pages: z.array(z.object({
     id, source: id, index: z.number().int().min(0).max(1_000_000),
     rotate: z.number().int().refine(value => [0, 90, 180, 270].includes(value)),
+    crop: z.custom<PageCrop>(isPageCrop).optional(),
     label: z.string().max(2048).optional()
   }).strict()).min(1).max(MAX_BINDER_PAGES),
   bookmarks: z.array(z.unknown()).max(100_000),

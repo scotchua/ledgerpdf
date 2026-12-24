@@ -7,6 +7,16 @@ Versioning once a stable compatibility promise is published.
 
 ### Added
 
+- **Crop pages in the open binder.** Crop page… (PDF tools, the Pages menu, or
+  right-click a thumbnail) opens on the page you are viewing. Drag the frame or
+  type the margins, for one page or all the selected ones. Marks, tapes, notes,
+  drawings and links stay on their spot, and a crop that would cut one off is
+  refused and says which pages. It is one Undo, the original PDF is not touched,
+  and Remove crop still works after you save and reopen. The send-out check
+  reminds you that the hidden part stays in the file. Agents can crop with
+  `binder_crop_pages`. A binder with a cropped page needs this version or later
+  to open for editing; any PDF reader shows it cropped. Rolling a cropped binder
+  forward is refused until the crop is removed.
 - **Edit PDF (Native Workspace).** Edit a paragraph and it rewraps in its own
   column with the original font, size and color. Add text boxes, images and
   shapes, and move, align or reorder them. Tagged PDFs keep a consistent
@@ -72,6 +82,19 @@ Versioning once a stable compatibility promise is published.
   Tools sheet.
 ### Fixed
 
+- PDF tools open on the document you already have open, at the page you are on,
+  instead of asking you to find the file again.
+- Spreadsheet pages print figures the way their cells show them.
+- Table to Excel keeps words and columns in order, and Document Intelligence
+  exports the table with your corrections. It no longer shows sample figures,
+  and a batch asks where to put its files.
+- Calculator tapes and text notes near a page edge stay whole on screen, in
+  exports and for agents. Escape lets go of a text note.
+- At Fit W and Fit P the page you are on stays wholly in view when its
+  neighbours are wider.
+- Two touch-screen buttons no longer fill the top of the desktop window, the
+  main button in PDF tool windows stays readable when you point at it, and the
+  explanations in the Save menu wrap.
 - When an agent's change to the open binder is refused, the agent no longer
   keeps the run number that change would have used. Another agent could be given
   the same number, and undoing one agent's run could then remove the other's work.

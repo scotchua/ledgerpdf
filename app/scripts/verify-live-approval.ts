@@ -16,9 +16,9 @@ import { ApprovalQueue, MAX_WAITING_PER_CONNECTION, type Approval, type Approval
 import { readAgentWriteMode, readPreparerInitials, writeAgentWriteMode, writePreparerInitials } from '../src/main/preferences'
 import { DAMAGED_CHANGE, describeLiveChange as describeWith, isDamagedBinder, normalizeAgentWriteMode, plainText, type LiveApprovalView } from '../src/shared/live-approval'
 import { LIVE_WRITE_TOOLS, REFUSED_WHEN_LIVE, WRITES_FILE_BEFORE_APPROVAL } from '../src/mcp/live-write-tools'
-import { addTape, deletePages, newSession, rotatePages, type Session } from '../src/renderer/src/session'
+import { addTape, cropPages, deletePages, newSession, rotatePages, type Session } from '../src/renderer/src/session'
 
-const describeLiveChange = (before: Session, after: Session) => describeWith(before, after, { rotatePages, deletePages })
+const describeLiveChange = (before: Session, after: Session) => describeWith(before, after, { rotatePages, cropPages, deletePages })
 
 let passed = 0
 const failures: string[] = []
@@ -417,6 +417,33 @@ function wordChecks(): void {
   any(left).marks = structuredClone(any(drawn).marks)
   const leftBehind = describeLiveChange(drawn, left).lines.join(' | ')
   check('a mark left behind when its page is turned still warns', /position or settings of tick mark on page 2 \(not labelled/.test(leftBehind), leftBehind)
+
+  const kept: [number, number, number, number] = [0.05, 0.05, 0.95, 0.9]
+  const cut = (s: Session, crop?: typeof kept): Session => {
+    const res = cropPages(s, [{ id: 'b', ...(crop ? { crop } : {}) }])
+    if ('error' in res) throw new Error(res.error)
+    return res.session
+  }
+  const cropLine = describeLiveChange(drawn, cut(drawn, kept)).lines.join(' | ')
+  check('cropping a page is one plain line, not a warning for each mark on it',
+    cropLine === 'Crop page 2, hiding these points: 30.6 left, 39.6 top, 30.6 right, 79.2 bottom', cropLine)
+  const uncropLine = describeLiveChange(cut(drawn, kept), cut(cut(drawn, kept))).lines.join(' | ')
+  check('removing a crop is one plain line', uncropLine === 'Remove the crop from page 2', uncropLine)
+  const both = describeLiveChange(drawn, cut(rotatePages(drawn, ['b'], 90), kept)).lines.join(' | ')
+  check('a page turned and cropped at once says both and nothing else',
+    /^Turn page 2 90 degrees right \| Crop page 2, hiding [^|]+$/.test(both), both)
+  const dragged = cut(drawn, kept)
+  any(dragged).marks[0].nx += 0.01
+  const alsoDragged = describeLiveChange(drawn, dragged).lines.join(' | ')
+  check('a mark moved while its page is cropped still warns', /position or settings of tick mark on page 2 \(not labelled/.test(alsoDragged), alsoDragged)
+  const hiding = structuredClone(drawn)
+  any(hiding).pages[1].crop = [0.5, 0.5, 1, 1]
+  const hidden = describeLiveChange(drawn, hiding).lines.join(' | ')
+  check('a crop that leaves marks where they were is still named', /Crop page 2, hiding/.test(hidden), hidden)
+  any(hiding).pages[1].crop = [0.5, 0.5, 0.5, 1]
+  let refusedCrop = ''
+  try { describeLiveChange(drawn, hiding) } catch (error) { refusedCrop = (error as Error).message }
+  check('a damaged crop is refused', /damaged binder/.test(refusedCrop), refusedCrop)
 
   const relabel = (from: string | undefined, to: string | undefined): string => {
     const make = (by: string | undefined): Session => {

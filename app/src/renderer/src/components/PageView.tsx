@@ -19,6 +19,7 @@ import {
   type TapeSource,
   type ToolKind
 } from '../session'
+import { pageToTurned, turnedToPage, type PageCrop } from '../../../shared/page-crop'
 import { renderInto } from '../pdf'
 import { MarkLayer } from './MarkLayer'
 import { TapeLayer } from './TapeLayer'
@@ -63,8 +64,17 @@ function quarterTurn(rotate: number): 0 | 90 | 180 | 270 {
   return ((((rotate % 360) + 360) % 360) / 90 * 90) as 0 | 90 | 180 | 270
 }
 
-/** Convert a stable physical line into the current displayed orientation. */
-function displayedPin(pin: RulerPin, rotate: number): { axis: 'x' | 'y'; fraction: number } {
+/**
+ * Convert a stable physical line into the page as it is seen now. On a cropped
+ * page a line in the hidden part comes back outside 0 to 1.
+ */
+function displayedPin(pin: RulerPin, page: { rotate: number; crop?: PageCrop }): { axis: 'x' | 'y'; fraction: number } {
+  const { axis, fraction } = turnedPin(pin, page.rotate)
+  const [x, y] = turnedToPage(fraction, fraction, page)
+  return { axis, fraction: axis === 'x' ? x : y }
+}
+
+function turnedPin(pin: RulerPin, rotate: number): { axis: 'x' | 'y'; fraction: number } {
   switch (quarterTurn(rotate)) {
     case 90: return pin.axis === 'y'
       ? { axis: 'x', fraction: 1 - pin.fraction } : { axis: 'y', fraction: pin.fraction }
@@ -107,14 +117,15 @@ function PageCanvas({
       page.index,
       page.rotate,
       { mode: 'scale', factor: zoom },
-      src.kind
+      src.kind,
+      page.crop
     )
       .then(() => live && setError(null))
       .catch((e) => live && setError(String(e?.message ?? e)))
     return () => {
       live = false
     }
-  }, [page.id, page.rotate, zoom, session.sources])
+  }, [page.id, page.rotate, page.crop, zoom, session.sources])
 
   return (
     <>
@@ -341,9 +352,12 @@ export function PageView({
   const hi = scrollTop + viewH * (1 + OVERSCAN)
 
   /** The page the reader is looking at: the last one starting above the fold. */
+  const seenTop = useRef(0)
   const onScroll = useCallback(() => {
     const el = scroller.current
     if (!el) return
+    const sideways = el.scrollTop === seenTop.current
+    seenTop.current = el.scrollTop
     setScrollTop(el.scrollTop)
     setRulerNotice((current) => current.startsWith('The ruler is between pages') ? '' : current)
     // A programmatic jump is over when the column has ARRIVED, not when a timer
@@ -360,6 +374,8 @@ export function PageView({
       }
       return
     }
+    // Moving sideways in a single column does not change which page is being read.
+    if (sideways && across === 1) return
     // A third down the viewport, not the very top: at a page boundary the page
     // filling most of the screen is the one you are reading, and a fixed 80px
     // offset kept naming the page that was mostly scrolled past.
@@ -388,6 +404,17 @@ export function PageView({
       pannedTo.current = accepted && across === 2 && tops[idx] === tops[pageIndex] ? id : null
     }
   }, [tops, pages, page?.id, pageIndex, onCurrentPage, across])
+
+  /**
+   * Fit measures the current page, so a wider neighbour (a landscape sheet, or
+   * the whole page beside a cropped one) overflows the column. Every page is
+   * centred in it, so centring the column keeps the fitted page wholly in view.
+   */
+  useLayoutEffect(() => {
+    const el = scroller.current
+    if (!el || across !== 1 || zoom.mode === 'scale') return
+    el.scrollLeft = Math.round((el.scrollWidth - el.clientWidth) / 2)
+  }, [pageIndex, topsKey, across, zoom.mode, box.w])
 
   /** Bring a page into view when NAVIGATION changed it, not scrolling. */
   // Depends on `tops`, not on pageIndex alone. The geometry is recomputed
@@ -614,14 +641,14 @@ export function PageView({
     if (!slot) return
     const slotRect = slot.getBoundingClientRect()
     const scrollerRect = el.getBoundingClientRect()
-    const line = displayedPin(activePin, page.rotate)
+    const line = displayedPin(activePin, page)
     const target = markRevealTarget({
       pageTop: el.scrollTop + slotRect.top - scrollerRect.top,
       pageHeight: slotRect.height,
       pageLeft: el.scrollLeft + slotRect.left - scrollerRect.left,
       pageWidth: slotRect.width,
-      nx: line.axis === 'x' ? line.fraction : 0.5,
-      ny: line.axis === 'y' ? line.fraction : 0.5,
+      nx: line.axis === 'x' ? Math.min(1, Math.max(0, line.fraction)) : 0.5,
+      ny: line.axis === 'y' ? Math.min(1, Math.max(0, line.fraction)) : 0.5,
       viewportWidth: el.clientWidth, viewportHeight: el.clientHeight,
       contentWidth: el.scrollWidth, contentHeight: el.scrollHeight
     })
@@ -702,7 +729,7 @@ export function PageView({
       setRulerNotice('This page is still rendering. Try pinning after it appears.')
       return
     }
-    const fraction = Math.min(1, Math.max(0, (clientY - rect.top) / rect.height))
+    const [, fraction] = pageToTurned(0, Math.min(1, Math.max(0, (clientY - rect.top) / rect.height)), physicalPage)
     const rotation = quarterTurn(physicalPage.rotate)
     setRulerPin({ documentId, pageId: physicalPage.id,
       axis: rotation === 90 || rotation === 270 ? 'x' : 'y',
@@ -761,6 +788,7 @@ export function PageView({
               {showLabel && <span className="page-logical-label" title={logicalLabel}>Label {logicalLabel} · </span>}
               {page ? pageProvenance(session, page) : ''}
               {page && page.rotate !== 0 && <span className="tag">rotated {page.rotate}°</span>}
+              {page?.crop && <span className="tag">cropped</span>}
             </span>
             <span className="zoom">
               <button type="button" className="ruler-toggle" aria-label="Reading ruler"
@@ -943,7 +971,8 @@ export function PageView({
                         <div className="sheet sheet-pending" style={{ width: w, height: h }} />
                       )}
                       {rulerVisible && activePin?.pageId === p.id && (() => {
-                        const line = displayedPin(activePin, p.rotate)
+                        const line = displayedPin(activePin, p)
+                        if (line.fraction < 0 || line.fraction > 1) return null
                         return <div className={`pinned-reading-guide ${line.axis === 'x' ? 'is-vertical' : 'is-horizontal'}`}
                           data-page-id={p.id} data-axis={line.axis} data-physical-axis={activePin.axis}
                           data-physical-fraction={activePin.fraction.toFixed(6)}

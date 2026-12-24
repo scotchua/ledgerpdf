@@ -45,7 +45,8 @@ import {
   readAgentRootsSync,
   writeAgentRoots
 } from '../shared/agent-roots'
-import { deletePages, rotatePages, toSaved, type Session } from '../renderer/src/session'
+import { cropPages, deletePages, rotatePages, toSaved, type Session } from '../renderer/src/session'
+import { uncroppedPages } from '../shared/page-crop'
 import { agentConnectCommand, unstableInstallReason } from '../shared/agent-connect'
 import { readStampLibraryFile, writeStampLibraryFileExclusive } from '../shared/stamp-library-file'
 import type { StampLibrary } from '../shared/stamp-library'
@@ -730,7 +731,7 @@ async function askPerson(
   if (!from.connected()) throw new Error('Live access to this binder ended. The change was not applied.')
   const timeoutMs = approvalTimeoutMs()
   const decision = liveApprovals.request({
-    ...describeLiveChange(now.session as Session, session as Session, { rotatePages, deletePages }),
+    ...describeLiveChange(now.session as Session, session as Session, { rotatePages, cropPages, deletePages }),
     connection: from.connection,
     agent: `${from.agent || 'An agent that gave no name'} (connection ${from.connection})`,
     revision: expectedRevision,
@@ -946,6 +947,7 @@ async function openBinderAt(target: string): Promise<unknown> {
       session: info.session,
       payloadIntact: info.payload_intact === true,
       geometryMatches: info.geometry_matches === true,
+      uncroppedPages: uncroppedPages((cleaned as { result?: unknown }).result),
       changedEvidencePageIds: Array.isArray(info.changed_evidence_page_ids)
         ? info.changed_evidence_page_ids.filter((id): id is string => typeof id === 'string')
         : [],

@@ -523,6 +523,8 @@ const api = {
         payloadIntact: boolean
         geometryMatches: boolean
         changedEvidencePageIds: string[]
+        /** Pages (0-based) the working copy shows whole although the binder crops them. */
+        uncroppedPages: number[]
         changedLinkedEvidencePageIds: string[]
         pendingAutosave?: unknown
       }

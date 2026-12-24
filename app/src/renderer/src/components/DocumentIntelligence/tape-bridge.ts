@@ -21,7 +21,7 @@
  *    that file's displayed CropBox with its own /Rotate applied (origin top
  *    left, see engine ir.BBox and analyzer coordinate_transform). TapeSource
  *    rects are in the binder's visual frame, which adds the page's user
- *    rotation delta (see printed-figures.ts and rotateVisual). When the DI file
+ *    rotation delta and crop (see printed-figures.ts and page-crop.ts). When the DI file
  *    is not the displayed file (for example the original input behind a
  *    reopened binder page, whose baked-in rotation is no longer recorded) the
  *    frame cannot be verified, so no link is made;
@@ -36,13 +36,13 @@
  * existing line, link and footing exception is left exactly as it was.
  */
 
+import { sourceRectToPage } from '../../../../shared/page-crop'
 import {
   addTape,
   compareTapeToStated,
   printedFigureCents,
   pushTapeEntry,
   removeTapeEntry,
-  rotateVisual,
   samePrintedOccurrence,
   setPageStatus,
   tapeSourceIdentity,
@@ -238,14 +238,11 @@ function isNormalizedRect(box: unknown): box is Rect {
  * visual frame, applying the page's user rotation delta exactly as
  * printed-figures.ts does for native Find and picker figures.
  */
-function binderVisualRect(box: Rect, rotate: unknown): Rect | null {
+function binderVisualRect(box: Rect, page: Session['pages'][number]): Rect | null {
+  const { rotate } = page as { rotate: unknown }
   if (typeof rotate !== 'number' || !Number.isInteger(rotate) || rotate % 90 !== 0) return null
-  const corners = [[box[0], box[1]], [box[2], box[1]], [box[2], box[3]], [box[0], box[3]]]
-    .map(([x, y]) => rotateVisual(x, y, rotate))
-  const rect: Rect = [
-    Math.min(...corners.map((p) => p.nx)), Math.min(...corners.map((p) => p.ny)),
-    Math.max(...corners.map((p) => p.nx)), Math.max(...corners.map((p) => p.ny))
-  ]
+  // A cell in the hidden part of a cropped page falls outside 0 to 1 and is not linked.
+  const rect: Rect = sourceRectToPage(box, page)
   return isNormalizedRect(rect) ? rect : null
 }
 
@@ -303,7 +300,7 @@ export function resolveCellTapeSource(
     // IR frame cannot be tied to the page's visual frame.
     const file = session.sources.find((source) => source.id === page.source)
     if (!file || file.kind !== 'pdf' || file.fingerprint?.sha256 !== sha || page.index !== pageIndex) continue
-    const rect = binderVisualRect(box, page.rotate)
+    const rect = binderVisualRect(box, page)
     if (rect) candidates.push({ page, rect })
   }
   const chosen = candidates.find((candidate) => candidate.page.id === activePageId) ??
@@ -324,9 +321,9 @@ export function resolveCellTapeSource(
   }
 }
 
-function sameOccurrence(a: TapeSource | undefined, b: TapeSource): boolean {
+function sameOccurrence(a: TapeSource | undefined, b: TapeSource, pages: Session['pages']): boolean {
   if (!a) return false
-  return (a.page === b.page && a.rect.every((edge, i) => edge === b.rect[i])) || samePrintedOccurrence(a, b)
+  return (a.page === b.page && a.rect.every((edge, i) => edge === b.rect[i])) || samePrintedOccurrence(a, b, pages)
 }
 
 // ------------------------------------------------------------ native tapes
@@ -399,7 +396,7 @@ export function createSessionTapeFromTableColumns(
       const resolved = resolveCellTapeSource(session, params.pageId, vc, cents)
       // Two lines never claim the same printed occurrence.
       const source = resolved.status === 'linked' &&
-        !entries.some((entry) => sameOccurrence(entry.source, resolved.source))
+        !entries.some((entry) => sameOccurrence(entry.source, resolved.source, session.pages))
         ? resolved.source
         : undefined
       entries.push({ ...line, note, ...(source ? { source } : {}) })
@@ -434,7 +431,7 @@ export function createSessionTapeFromTableColumns(
     statedTotalRaw = cell.text.trim()
     const resolved = resolveCellTapeSource(session, params.pageId, cell, cents)
     const statedSource = resolved.status === 'linked' &&
-      !entries.some((entry) => sameOccurrence(entry.source, resolved.source))
+      !entries.some((entry) => sameOccurrence(entry.source, resolved.source, session.pages))
       ? resolved.source
       : undefined
     let compared = compareTapeToStated(nextSession, created.id, centsText(cents), statedSource)
@@ -497,7 +494,7 @@ export function appendCellsToSessionTape(
     if (!current) break
     const resolved = resolveCellTapeSource(next, pageId, c, cents)
     const source = resolved.status === 'linked' &&
-      !current.entries.some((entry) => sameOccurrence(entry.source, resolved.source))
+      !current.entries.some((entry) => sameOccurrence(entry.source, resolved.source, session.pages))
       ? resolved.source
       : undefined
     const pushed = pushTapeEntry(next, tapeId, {

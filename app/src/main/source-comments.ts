@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
+import { isPageCrop } from '../shared/page-crop'
 import {
   COMMENTS_MAX_LIMIT, COMMENTS_MAX_PLAN_PAGES, COMMENTS_MAX_REPLIES_PER_RESPONSE, COMMENT_KINDS,
-  compareCommentsInPage, parseSourceCommentsWire, turnQuad, turnRect,
+  compareCommentsInPage, parseSourceCommentsWire, placeCommentQuads, placeCommentRect,
   type BinderComment, type BinderCommentsRequest, type BinderCommentsResult,
   type CommentPlanPage, type SourceCommentPage
 } from '../shared/source-comments'
@@ -52,7 +53,8 @@ export function validCommentsRequest(raw: unknown): BinderCommentsRequest {
         !/\.pdf$/i.test(page.path) ||
         typeof page.sha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(page.sha256) ||
         !Number.isSafeInteger(page.index) || page.index! < 0 || page.index! > 1_000_000 ||
-        !Number.isInteger(page.rotate) || ![0, 90, 180, 270].includes(((page.rotate! % 360) + 360) % 360)) {
+        !Number.isInteger(page.rotate) || ![0, 90, 180, 270].includes(((page.rotate! % 360) + 360) % 360) ||
+        (page.crop !== undefined && !isPageCrop(page.crop))) {
       return refuse()
     }
     seen.add(page.pageId)
@@ -116,7 +118,7 @@ export async function listBinderComments(raw: unknown, deps: SourceCommentsDepen
   const revision = createHash('sha256').update(JSON.stringify([
     'wpt-comments-v1', request.kind ?? null,
     scope.map((page) => [page.pageId, page.binderPage, page.sha256.toLowerCase(), page.index,
-      ((page.rotate % 360) + 360) % 360])
+      ((page.rotate % 360) + 360) % 360, ...(page.crop ? [page.crop] : [])])
   ])).digest('hex')
   const resume = request.cursor ? decodeCursor(request.cursor, revision, scope.length) : { p: 0, s: 0 }
 
@@ -181,11 +183,17 @@ export async function listBinderComments(raw: unknown, deps: SourceCommentsDepen
       skip = 0
       continue
     }
-    const turn = ((page.rotate % 360) + 360) % 360
-    const rows = result.rows
+    const wanted = result.rows
       .filter((row) => !request.kind || row.kind === request.kind)
-      .map((row) => ({ ...row, rect: turnRect(row.rect, turn) }))
+    const rows = wanted
+      .flatMap((row) => {
+        const rect = placeCommentRect(row.rect, page)
+        return rect ? [{ ...row, rect }] : []
+      })
       .sort(compareCommentsInPage)
+    // A comment in the part a crop hides is counted, not shown.
+    const cropped = wanted.length - rows.length
+    if (skip === 0) unlisted += cropped
     let index = skip
     for (; index < rows.length; index++) {
       if (comments.length >= request.limit) break
@@ -201,7 +209,7 @@ export async function listBinderComments(raw: unknown, deps: SourceCommentsDepen
         ...(row.author !== undefined ? { author: row.author } : {}),
         ...(row.contents !== undefined ? { contents: row.contents } : {}),
         rect: row.rect,
-        ...(row.quads ? { quads: row.quads.map((quad) => turnQuad(quad, turn)) } : {}),
+        ...(row.quads ? { quads: placeCommentQuads(row.quads, page) } : {}),
         ...(replies.length ? { replies: replies.map((reply) => ({
           id: bindingId(reply.id, page.pageId), sourceReplyId: reply.id,
           ...(reply.author !== undefined ? { author: reply.author } : {}),
@@ -213,7 +221,7 @@ export async function listBinderComments(raw: unknown, deps: SourceCommentsDepen
       // Nothing of this page was listed by this call: it is read again, and counted once, by the next.
       if (index === skip) {
         scanned -= 1
-        if (skip === 0) unlisted -= result.unlisted
+        if (skip === 0) unlisted -= result.unlisted + cropped
       }
       next = cursorAt(position, index)
       break

@@ -178,8 +178,8 @@ async function main() {
   assert.ok(figure && figure.value === 8175 && !figure.negative)
   assert.match(figure.context, /february/i)
   const comparison = verifiedFindFigure(nativeWords, sourcePage, sha256, 1, first.hits[0])
-  assert.ok(comparison && !samePrintedOccurrence(comparison.source, figure.source))
-  assert.ok(samePrintedOccurrence({ ...figure.source, rect: receiptHit.rect }, figure.source))
+  assert.ok(comparison && !samePrintedOccurrence(comparison.source, figure.source, [sourcePage]))
+  assert.ok(samePrintedOccurrence({ ...figure.source, rect: receiptHit.rect }, figure.source, [sourcePage]))
   assert.equal(verifiedFindFigure(nativeWords, sourcePage, sha256, 1, { ...receiptHit, source: 'ocr' }), null)
   assert.equal(verifiedFindFigure([...nativeWords, ...nativeWords], sourcePage, sha256, 1, receiptHit), null,
     'two identical glyph boxes cannot identify one unique source occurrence')
@@ -216,7 +216,7 @@ async function main() {
   for (const invalid of ['(-125)', '125)-', '(125', '--25', '($-10)']) assert.equal(isPrintedAmount(invalid), false)
   const [left, top, right, bottom] = figure.source.rect
   assert.ok(samePrintedOccurrence(figure.source, { ...figure.source, page: 'another-import-of-this-page',
-    rect: [1 - bottom, left, 1 - top, right] }))
+    rect: [1 - bottom, left, 1 - top, right] }, [sourcePage]))
   if (!benchmark) {
     const none = await findBinderBatch({ ...request, query: queries[3] }, deps)
     assert.equal(none.skipped, 1, 'image-only page must be accounted for')

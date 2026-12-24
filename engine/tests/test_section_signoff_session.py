@@ -59,8 +59,8 @@ def test_signoffs_survive_native_save_reopen_with_a_canonical_checksum(tmp_path)
         assert envelope["payload_sha256"] == sha256(body).hexdigest()
 
 
-def test_format_15_is_the_newest_the_writer_accepts():
-    assert session_store.MAX_SESSION_FORMAT_VERSION == 15
+def test_signoffs_need_format_15_and_the_writer_stops_at_page_crops():
+    assert session_store.MAX_SESSION_FORMAT_VERSION == 16
     assert session_store.SECTION_SIGNOFF_FORMAT_VERSION == 15
 
 

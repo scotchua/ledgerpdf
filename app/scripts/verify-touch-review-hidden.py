@@ -206,7 +206,7 @@ PDF_TOOL_ITEMS = [
     ('.print-binder-trigger', 'Print…'),
     ('.stamp-copy-trigger', 'Header, footer and watermark…'),
     ('.table-export-trigger', 'Table to Excel…'),
-    ('.extract-pages-trigger', 'Extract / crop…'), ('.searchable-copy-trigger', 'OCR copy…'),
+    ('.crop-pages-trigger', 'Crop page…'), ('.extract-pages-trigger', 'Extract pages…'), ('.searchable-copy-trigger', 'OCR copy…'),
     ('.redaction-copy-trigger', 'Redact a copy…'), ('.locate-original-trigger', 'Locate original…'),
     ('.pdfa-export-trigger', 'Export PDF/A-2b…'),
     ('.text-redaction-trigger', 'Vector text redaction…'),

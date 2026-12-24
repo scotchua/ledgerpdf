@@ -147,7 +147,7 @@ async function check(session: Session, tapeId: string, statedSource: TapeSource,
   sources.push({ source: statedSource })
   for (let first = 0; first < sources.length; first++) {
     for (let second = first + 1; second < sources.length; second++) {
-      if (samePrintedOccurrence(sources[first].source, sources[second].source)) {
+      if (samePrintedOccurrence(sources[first].source, sources[second].source, session.pages)) {
         failure('The same printed occurrence cannot be counted twice or used as its own stated total.')
       }
     }
@@ -180,7 +180,7 @@ async function check(session: Session, tapeId: string, statedSource: TapeSource,
     const cache = new Map<string, CandidateRow[]>()
     for (const subject of job.subjects) {
       const at = positions.get(subject.source)!
-      const transform = JSON.stringify([at.page.rotate, subject.source.fingerprint, subject.source.sourceIndex])
+      const transform = JSON.stringify([at.page.rotate, at.page.crop, subject.source.fingerprint, subject.source.sourceIndex])
       let candidates = cache.get(transform)
       if (!candidates) {
         candidates = candidateRows(words, at.page, subject.source)

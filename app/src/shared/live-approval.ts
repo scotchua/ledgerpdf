@@ -11,6 +11,8 @@ import type {
   BinderPage, JournalEntry, Link, Mark, Session, Shape, SourceDoc, Tape, UserBookmark
 } from '../renderer/src/session'
 
+import { isPageCrop, marginsFromCrop, sameCrop, type PageCrop } from './page-crop'
+
 /** 'direct' applies agent changes at once. 'ask' holds each one for a person. */
 export type AgentWriteMode = 'direct' | 'ask'
 
@@ -159,9 +161,10 @@ export function isDamagedBinder(value: unknown): boolean {
   }
   // Stamp designs go by their label.
   if (session.graphicStamps !== undefined && !listOf(session.graphicStamps, (item) => typeof item.label === 'string')) return true
-  const pages = session.pages as Array<{ id: string; rotate?: unknown }>
+  const pages = session.pages as Array<{ id: string; rotate?: unknown; crop?: unknown }>
   if (new Set(pages.map((page) => page.id)).size !== pages.length) return true
   if (pages.some((page) => page.rotate !== undefined && !Number.isFinite(page.rotate))) return true
+  if (pages.some((page) => page.crop !== undefined && !isPageCrop(page.crop))) return true
   for (const key of ['statuses', 'titles', 'bookmarkPages', 'legend']) {
     if (session[key] !== undefined && !isTable(session[key])) return true
   }
@@ -175,10 +178,11 @@ export function isDamagedBinder(value: unknown): boolean {
     (item.removedPage === undefined || isTable(item.removedPage)))
 }
 
-/** The app's own page actions, so the effects of a turn or a deletion can be told from other changes. */
+/** The app's own page actions, so the effects of a turn, a crop or a deletion can be told from other changes. */
 export interface PageActions {
   rotatePages: (session: Session, ids: string[], degrees: number) => Session
   deletePages: (session: Session, ids: string[]) => Session
+  cropPages: (session: Session, changes: Array<{ id: string; crop?: PageCrop }>) => { session: Session } | { error: string }
 }
 
 const byAgent = (item: unknown): boolean => (item as { by?: unknown } | null)?.by === 'agent'
@@ -251,12 +255,25 @@ export function describeLiveChange(before: Session, after: Session, actions: Pag
   }
   const oldPage = new Map(beforePages.map((page) => [page.id, page]))
   const turns = new Map<number, BinderPage[]>()
+  const crops = new Map<string, BinderPage[]>()
+  const points = (value: number): string => String(Number(value.toFixed(1)))
+  /** The hidden edges, measured on the page as it will be seen. */
+  const cropped = (page: BinderPage): string => {
+    if (!page.crop) return ''
+    const m = marginsFromCrop(page.crop, { w: page.w ?? 612, h: page.h ?? 792 }, page.rotate)
+    return `${points(m.left)} left, ${points(m.top)} top, ${points(m.right)} right, ${points(m.bottom)} bottom`
+  }
   for (const page of afterPages) {
     const was = oldPage.get(page.id)
+    if (!was ? page.crop : !sameCrop(was.crop, page.crop)) {
+      const key = cropped(page)
+      crops.set(key, [...(crops.get(key) ?? []), page])
+    }
     if (!was || sameValue(was, page)) continue
     const degrees = ((((page.rotate ?? 0) - (was.rotate ?? 0)) % 360) + 360) % 360
     if (degrees) turns.set(degrees, [...(turns.get(degrees) ?? []), page])
-    if (!degrees || !sameValue({ ...was, rotate: 0 }, { ...page, rotate: 0 })) {
+    if (!sameValue({ ...was, rotate: 0, crop: undefined }, { ...page, rotate: 0, crop: undefined }) ||
+        (!degrees && sameCrop(was.crop, page.crop))) {
       lines.push(`Change what ${at(page.id)} shows (its file, source page or size)`)
     }
   }
@@ -264,10 +281,22 @@ export function describeLiveChange(before: Session, after: Session, actions: Pag
     lines.push(`Turn ${numbers(pages, newNumber)} ${degrees === 270 ? '90 degrees left' : `${degrees} degrees right`}`)
   }
 
-  // Turning a page carries its marks along. That is the turn itself, not a change to each mark,
-  // so items are compared with where the turn alone would have put them.
+  for (const [margins, pages] of crops) {
+    lines.push(margins ? `Crop ${numbers(pages, newNumber)}, hiding these points: ${margins}`
+      : `Remove the crop from ${numbers(pages, newNumber)}`)
+  }
+
+  // Turning or cropping a page carries its marks along. That is the turn or crop itself, not a change
+  // to each mark, so items are compared with where it alone would have put them.
   let start = before
   for (const [degrees, pages] of turns) start = actions.rotatePages(start, pages.map((page) => page.id), degrees)
+  if (crops.size) {
+    const changes = [...crops.values()].flat().filter((page) => oldPage.has(page.id))
+      .map((page) => ({ id: page.id, ...(page.crop ? { crop: page.crop } : {}) }))
+    // A crop the app itself would refuse is left out, so each item it moved is listed on its own.
+    const moved = actions.cropPages(start, changes)
+    if ('session' in moved) start = moved.session
+  }
   // Deleting a page likewise leaves its number and label on its exceptions, which stay in the binder.
   if (removed.length && before.footingExceptions) {
     const { footingExceptions } = actions.deletePages(before, removed.map((page) => page.id))

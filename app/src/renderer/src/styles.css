@@ -4813,15 +4813,18 @@ button.preflight-anyway.armed:hover:not(:disabled) {
 
 /* PDF utility workspaces stay outside the binder's editing canvas. */
 .touch-compare-menu, .touch-pdf-accessibility-menu, .touch-document-properties-menu { display: none; }
-.touch-form-copy-menu { display: none; }
-.touch-extract-pages-menu, .touch-searchable-copy-menu, .touch-redact-menu, .touch-grand-total-menu { display: none; }
+.touch-form-copy-menu, .touch-form-author-menu, .touch-doc-intel-menu { display: none; }
+.touch-crop-pages-menu, .touch-extract-pages-menu, .touch-searchable-copy-menu, .touch-redact-menu, .touch-grand-total-menu { display: none; }
 .touch-locate-original-menu { display: none; }
 @media (pointer: coarse), (max-width: 1100px) {
   .app:has(.touch-review-nav) .toolbar .touch-locate-original-menu { display: inline-flex; }
   .app:has(.touch-review-nav) .toolbar .touch-compare-menu { display: inline-flex; }
   .app:has(.touch-review-nav) .toolbar .touch-pdf-accessibility-menu { display: inline-flex; }
   .app:has(.touch-review-nav) .toolbar .touch-document-properties-menu { display: inline-flex; }
-  .app:has(.touch-review-nav) .toolbar .touch-form-copy-menu { display: inline-flex; }
+  .app:has(.touch-review-nav) .toolbar .touch-form-copy-menu,
+  .app:has(.touch-review-nav) .toolbar .touch-form-author-menu,
+  .app:has(.touch-review-nav) .toolbar .touch-doc-intel-menu { display: inline-flex; }
+  .app:has(.touch-review-nav) .toolbar .touch-crop-pages-menu,
   .app:has(.touch-review-nav) .toolbar .touch-extract-pages-menu,
   .app:has(.touch-review-nav) .toolbar .touch-searchable-copy-menu,
   .app:has(.touch-review-nav) .toolbar .touch-redact-menu,
@@ -4919,9 +4922,30 @@ button.preflight-anyway.armed:hover:not(:disabled) {
 .extract-pages-crop-images figcaption { margin-bottom: 6px; font-size: 13px; font-weight: 600; }
 .extract-pages-crop-images img { display: block; width: auto; max-width: 100%; max-height: 42dvh; margin-inline: auto;
   border: 1px solid var(--border); background: white; object-fit: contain; }
+/* The whole page with the kept part framed. The frame's own shadow dims the rest. */
+.crop-pages-stage { position: relative; align-self: center; overflow: hidden; touch-action: none; user-select: none;
+  cursor: crosshair; border: 1px solid var(--border); background: white; line-height: 0; }
+.crop-pages-frame { position: absolute; cursor: move; outline: 2px solid var(--primary); outline-offset: -1px;
+  box-shadow: 0 0 0 4000px rgb(17 30 34 / 0.45); }
+.crop-pages-handle { position: absolute; width: 22px; height: 22px; margin: -11px; }
+.crop-pages-handle::after { content: ''; position: absolute; inset: 6px; background: white; border: 2px solid var(--primary); border-radius: 2px; }
+.crop-pages-handle.is-n, .crop-pages-handle.is-s { left: 50%; cursor: ns-resize; }
+.crop-pages-handle.is-e, .crop-pages-handle.is-w { top: 50%; cursor: ew-resize; }
+.crop-pages-handle.is-n, .crop-pages-handle.is-ne, .crop-pages-handle.is-nw { top: 0; }
+.crop-pages-handle.is-s, .crop-pages-handle.is-se, .crop-pages-handle.is-sw { top: 100%; }
+.crop-pages-handle.is-w, .crop-pages-handle.is-nw, .crop-pages-handle.is-sw { left: 0; }
+.crop-pages-handle.is-e, .crop-pages-handle.is-ne, .crop-pages-handle.is-se { left: 100%; }
+.crop-pages-handle.is-ne, .crop-pages-handle.is-sw { cursor: nesw-resize; }
+.crop-pages-handle.is-nw, .crop-pages-handle.is-se { cursor: nwse-resize; }
+.crop-pages-actions { flex-wrap: wrap; }
+.crop-pages-actions .spacer { flex: 1; }
 .extract-pages-preview { border-color: var(--primary); }
 .extract-pages-actions { justify-content: flex-end; }
 .extract-pages-primary { background: var(--primary); color: white; }
+/* The shared hover fill is light, which left white text on it unreadable. */
+:is(.extract-pages-primary, .compare-primary):is(:hover, :active):not(:disabled):not(.primary),
+:is(.extract-pages-modes, .compare-modes, .edit-copy-mode, .preflight-preview)
+  button[aria-pressed='true']:is(:hover, :active):not(:disabled):not(.primary) { background: var(--primary); }
 .extract-pages-workspace footer { border-top: 1px solid var(--border); padding-top: 8px; font-size: 12px; }
 .extract-pages-saved { display: grid; gap: 12px; padding: 20px 0; }
 .extract-pages-saved p { overflow-wrap: anywhere; user-select: text; }

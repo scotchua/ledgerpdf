@@ -253,7 +253,7 @@ for (const [label, extra, pattern] of [
 {
   const saved = toSaved({ ...session, activeRun: undefined })
   assert.equal(saved.formatVersion, 15)
-  assert.equal(SESSION_FORMAT_VERSION, 15)
+  assert.equal(SESSION_FORMAT_VERSION, 16)
   assert.equal(toSaved(base).formatVersion, 8, 'an unsigned binder keeps its earlier format')
   assert.equal(toSaved({ ...base, sectionSignoffs: [] }).sectionSignoffs, undefined, 'an empty list is not written')
   const wire = JSON.parse(JSON.stringify(saved))

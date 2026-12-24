@@ -35,7 +35,7 @@ check('the row renders PDF tools and the Review binder group',
   bar.includes('<PdfToolsMenu') && bar.includes('className="review-binder-group"'))
 const direct = bar.replace(/<PdfToolsMenu[\s\S]*?\n          \/>/, '')
 check('no other PDF command is a direct button in the row',
-  !/compare-trigger|pdf-accessibility-trigger|document-properties-trigger|form-copy-trigger|form-author-trigger|extract-pages-trigger|searchable-copy-trigger|redaction-copy-trigger|locate-original-trigger/.test(direct))
+  !/compare-trigger|pdf-accessibility-trigger|document-properties-trigger|form-copy-trigger|form-author-trigger|crop-pages-trigger|extract-pages-trigger|searchable-copy-trigger|redaction-copy-trigger|locate-original-trigger/.test(direct))
 
 // ---- every moved command keeps its class and action inside PDF tools
 const moved: Array<[string, string]> = [
@@ -44,7 +44,7 @@ const moved: Array<[string, string]> = [
   ['doc-intel-trigger', 'openDocIntel'],
   ['document-properties-trigger', 'openDocumentProperties'], ['form-copy-trigger', 'openFormCopy'],
   ['form-author-trigger', 'openFormAuthor'],
-  ['extract-pages-trigger', "() => openExtract('extract')"], ['searchable-copy-trigger', "() => openExtract('searchable')"],
+  ['crop-pages-trigger', '() => openCrop()'], ['extract-pages-trigger', "() => openExtract('extract')"], ['searchable-copy-trigger', "() => openExtract('searchable')"],
   ['redaction-copy-trigger', "() => openExtract('redact')"], ['locate-original-trigger', 'startLocateOriginal']
 ]
 const tools = bar.slice(bar.indexOf('<PdfToolsMenu'))
@@ -77,7 +77,8 @@ const expectedItems = [
   ['print-binder-trigger', 'Print…'],
   ['stamp-copy-trigger', 'Header, footer and watermark…'],
   ['table-export-trigger', 'Table to Excel…'],
-  ['extract-pages-trigger', 'Extract / crop…'],
+  ['crop-pages-trigger', 'Crop page…'],
+  ['extract-pages-trigger', 'Extract pages…'],
   ['searchable-copy-trigger', 'OCR copy…'],
   ['redaction-copy-trigger', 'Redact a copy…'],
   ['locate-original-trigger', 'Locate original…'],
@@ -89,7 +90,7 @@ const expectedItems = [
 ]
 const selectors = [...tools.matchAll(/className: '([^']+)'/g)].map((m) => m[1])
 const labels = [...tools.matchAll(/label: '([^']+)'/g)].map((m) => m[1])
-check('PDF tools lists all 24 commands in order with their unique selectors',
+check('PDF tools lists all 25 commands in order with their unique selectors',
   selectors.length === expectedItems.length && labels.length === expectedItems.length &&
   expectedItems.every(([selector, label], index) => selectors[index] === selector && labels[index] === label))
 check('PDF tools has Create a fillable PDF immediately after Fill a form',
@@ -121,6 +122,13 @@ check('Create a fillable PDF has no shortcut of its own and the touch and empty-
   app.includes('className="touch-form-author-menu"') && app.includes('className="link form-author-empty-trigger"'))
 check('the form author workspace is mounted once',
   (app.match(/<FormAuthorWorkspace\b/g) ?? []).length === 1)
+
+// ---- touch-only entries never show on the desktop, and do show on a touch screen
+const touchMenus = [...new Set([...app.matchAll(/className="(touch-[a-z-]+-menu)"/g)].map((m) => m[1]))]
+check('every touch-only toolbar entry is hidden on the desktop and shown on a touch screen',
+  touchMenus.length >= 11 && touchMenus.every((name) =>
+    [...css.matchAll(/^(\.touch-[^{]*)\{ display: none; \}/gm)].some((m) => m[1].split(/[\s,]+/).includes(`.${name}`)) &&
+    css.includes(`.app:has(.touch-review-nav) .toolbar .${name}`)))
 
 // ---- the count
 check('the badge shows the existing openReviewCount and nothing else',
