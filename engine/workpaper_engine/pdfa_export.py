@@ -16,6 +16,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from hashlib import sha256
 from io import BytesIO
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -188,6 +189,9 @@ def _sanitize_annotations_for_pdfa(pdf: pikepdf.Pdf) -> None:
 
 
 def _find_verapdf() -> str | None:
+    override = os.environ.get("VERAPDF_BIN")
+    if override and os.path.isfile(override) and os.access(override, os.X_OK):
+        return override
     return shutil.which("verapdf")
 
 
