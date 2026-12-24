@@ -20,9 +20,14 @@ SHOWN = [
     (0.655, "0.000", "0.655"),
     (0.1429, "0.0000", "0.1429"),
     (-0.05, "0.0%", "-5.0%"),
-    # General shows what is stored, without grouping and without float noise.
-    (1234.5600000000001, "General", "1234.56"),
-    (0.1 + 0.2, "General", "0.3"),
+    # No format: an amount in cents reads as money, without float noise. Anything
+    # finer shows every digit, and a whole number may be an account number.
+    (1234.5600000000001, "General", "1,234.56"),
+    (5310.4, "General", "5,310.40"),
+    (-41850.25, "General", "-41,850.25"),
+    (0.1 + 0.2, "General", "0.30"),
+    (0.0725, "General", "0.0725"),
+    (1234.567, "General", "1234.567"),
     (1001, "General", "1001"),
     (1001.0, "0", "1001"),
     (-42, "General", "-42"),

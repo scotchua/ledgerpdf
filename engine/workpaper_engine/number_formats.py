@@ -4,7 +4,8 @@ Covers what a workpaper uses: General, fixed and optional decimals, grouping,
 percent, currency, thousands scaling, and separate sections for negatives and
 zeros, including the accounting formats. Fractions, scientific notation, digit
 masks and conditions are not covered. Those show the whole stored value, because
-a long figure can still be checked and a wrongly rounded one cannot.
+a long figure can still be checked and a wrongly rounded one cannot. The one
+difference from Excel is an amount in cents with no format, which is grouped.
 """
 
 from __future__ import annotations
@@ -111,7 +112,13 @@ def format_number(value: int | float, number_format: str | None) -> str:
     whole = plain_number(value)
     number = _stored(value)
     fmt = (number_format or "General").strip()
-    if not number.is_finite() or fmt in ("General", "@"):
+    if not number.is_finite():
+        return whole
+    if fmt in ("General", "@"):
+        # An amount in cents reads as money (5310.4 as 5,310.40). No digit is lost.
+        # Anything finer is shown whole, and a whole number may be an account number.
+        if number.as_tuple().exponent < 0 and "." in whole and len(whole.partition(".")[2]) <= 2:
+            return f"{number:,.2f}"
         return whole
     sections = _sections(fmt)
     if len(sections) > 4:
