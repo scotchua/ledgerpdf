@@ -1344,6 +1344,80 @@ def _external_number_decimals(fmt: dict[str, Any] | None) -> int | None:
     return decimals
 
 
+_RE_SIMPLE_MIN_MAX = re.compile(
+    r"^\s*(MIN|MAX)\s*\(\s*([A-Za-z_][A-Za-z0-9_-]{0,119}(?:\s*,\s*[A-Za-z_][A-Za-z0-9_-]{0,119})+)\s*\)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _extract_simple_min_max(expression: object) -> tuple[str, list[str]] | None:
+    if not isinstance(expression, str):
+        return None
+    m = _RE_SIMPLE_MIN_MAX.fullmatch(expression)
+    if not m:
+        return None
+    fn = m.group(1).upper()
+    args = [a.strip() for a in m.group(2).split(",")]
+    if not 2 <= len(args) <= 64:
+        return None
+    return fn, args
+
+
+def _external_calc_script(
+    calculation: dict[str, Any] | None,
+    fmt: dict[str, Any] | None,
+    allow_override: object,
+    overridden: object,
+) -> tuple[str, str, list[str]] | None:
+    """Return (af_func, js_script, referenced_fields) for a field-local Acrobat-safe spec, else None.
+
+    Supports:
+    - ``sum`` with ``blank_mode="zero"`` -> ``AFSimple_Calculate("SUM", ...)``
+    - ``product`` with ``blank_mode="skip"`` (2..16 fields, no constant) -> ``AFSimple_Calculate("PRD", ...)``
+    - ``formula`` strictly matching ``MIN(a, b, ...)`` or ``MAX(a, b, ...)`` with ``blank_mode="skip"``
+      -> ``AFSimple_Calculate("MIN"|"MAX", ...)``
+
+    ``product`` with ``blank_mode="zero"`` stays suppressed to preserve existing AF-calc-13 behavior.
+    """
+    if not isinstance(calculation, dict) or allow_override is not False or overridden is not False:
+        return None
+    if (
+        calculation.get("rounding", "half_up") != "half_up"
+        or "decimals" in calculation
+        or calculation.get("constant") is not None
+    ):
+        return None
+    if _external_number_decimals(fmt) is None:
+        return None
+
+    op = calculation.get("op")
+    blank_mode = calculation.get("blank_mode")
+    if op == "sum" and blank_mode == "zero":
+        af_fn = "SUM"
+        fields = calculation.get("fields")
+        if not isinstance(fields, list) or not 1 <= len(fields) <= 64:
+            return None
+    elif op == "product" and blank_mode == "skip":
+        af_fn = "PRD"
+        fields = calculation.get("fields")
+        if not isinstance(fields, list) or not 2 <= len(fields) <= 16:
+            return None
+    elif op == "formula" and blank_mode == "skip":
+        parsed = _extract_simple_min_max(calculation.get("expression"))
+        if parsed is None:
+            return None
+        af_fn, fields = parsed
+    else:
+        return None
+
+    if any(not isinstance(f, str) or not _AF_FIELD_NAME_RE.fullmatch(f) for f in fields):
+        return None
+    if len(set(fields)) != len(fields):
+        return None
+    args = ", ".join(f'"{f}"' for f in fields)
+    return af_fn, f'AFSimple_Calculate("{af_fn}", new Array({args}));', list(fields)
+
+
 def _external_sum_script(
     calculation: dict[str, Any] | None,
     fmt: dict[str, Any] | None,
@@ -1353,34 +1427,10 @@ def _external_sum_script(
     """Return the exact AFSimple_Calculate script for a field-local supported spec, else None.
 
     This is the single local predicate shared by ``build_allowlisted_actions``
-    (emission) and ``external_calc_action_fields`` (eligibility). Only
-    non-overridable ``sum`` with ``blank_mode="zero"``, ``half_up``, no explicit
-    decimals or constant, distinct script-safe field names, and an emitted
-    number/currency display format qualifies. ``product`` is never emitted: binary
-    products add fractional digits and create half-up ties that external readers
-    round differently from ``Decimal`` (AF-calc-13).
+    (emission) and ``external_calc_action_fields`` (eligibility).
     """
-    if not isinstance(calculation, dict) or allow_override is not False or overridden is not False:
-        return None
-    if (
-        calculation.get("op") != "sum"
-        or calculation.get("blank_mode") != "zero"
-        or calculation.get("rounding", "half_up") != "half_up"
-        or "decimals" in calculation
-        or calculation.get("constant") is not None
-    ):
-        return None
-    if _external_number_decimals(fmt) is None:
-        return None
-    fields = calculation.get("fields")
-    if not isinstance(fields, list) or not 1 <= len(fields) <= 64:
-        return None
-    if any(not isinstance(f, str) or not _AF_FIELD_NAME_RE.fullmatch(f) for f in fields):
-        return None
-    if len(set(fields)) != len(fields):
-        return None
-    args = ", ".join(f'"{f}"' for f in fields)
-    return f'AFSimple_Calculate("SUM", new Array({args}));'
+    info = _external_calc_script(calculation, fmt, allow_override, overridden)
+    return info[1] if info is not None else None
 
 
 def build_allowlisted_actions(
@@ -1399,7 +1449,7 @@ def build_allowlisted_actions(
     numeric date masks. ``/C`` is emitted only when the caller passes
     ``has_ledger_only_dependents=False`` (meaning the field is in
     ``external_calc_action_fields`` for the whole form) AND the field-local
-    predicate ``_external_sum_script`` accepts it. Omitting the suppression input
+    predicate ``_external_calc_script`` accepts it. Omitting the suppression input
     (``None``) or passing anything other than ``False`` fails closed with no ``/C``.
     """
     actions = _format_actions(kind, fmt)
@@ -1410,6 +1460,64 @@ def build_allowlisted_actions(
     return actions
 
 
+def _external_calc_within_bound(
+    af_fn: str,
+    refs: list[str],
+    decimals: int,
+    by_name: dict[str, dict[str, Any]],
+    formats: dict[str, dict[str, Any]],
+) -> tuple[bool, str | None]:
+    """Check binary64 precision/blank parity bounds against the values LedgerPDF is about to save."""
+    parsed_vals: list[Decimal | None] = []
+    for ref in refs:
+        raw = by_name[ref].get("value", "")
+        if raw is None or isinstance(raw, bool):
+            raw = ""
+        if not isinstance(raw, str):
+            return False, f"Referenced field '{ref}' does not hold a text value."
+        try:
+            parsed = parse_numeric(
+                raw, field=ref, currency_symbol=formats[ref].get("currency_symbol", "$"), allow_extra_frac=True,
+            )
+        except FormCalcError:
+            return False, f"Referenced field '{ref}' holds a non-numeric value."
+        parsed_vals.append(parsed)
+
+    if af_fn == "PRD":
+        if any(v is None for v in parsed_vals):
+            return False, "Acrobat PRD treats blank inputs differently when all fields are blank; enter numeric values."
+        with localcontext() as ctx:
+            ctx.prec = 40
+            prod_mag = Decimal("1")
+            for v in parsed_vals:
+                assert v is not None
+                prod_mag *= max(Decimal("1"), abs(v))
+            scaled = prod_mag * (Decimal(10) ** decimals)
+        if scaled > EXTERNAL_SUM_SCALED_LIMIT:
+            return False, "Product magnitude exceeds Acrobat safe binary64 range."
+        return True, None
+
+    if af_fn in ("MIN", "MAX"):
+        present = [v for v in parsed_vals if v is not None]
+        if not present:
+            return False, f"Acrobat {af_fn} returns 0 when all inputs are blank, whereas skip mode stays blank."
+        with localcontext() as ctx:
+            ctx.prec = 40
+            scaled = max(abs(v) for v in present) * (Decimal(10) ** decimals)
+        if scaled > EXTERNAL_SUM_SCALED_LIMIT:
+            return False, f"{af_fn} magnitude exceeds Acrobat safe binary64 range."
+        return True, None
+
+    # SUM
+    total = sum((abs(v) for v in parsed_vals if v is not None), Decimal("0"))
+    with localcontext() as ctx:
+        ctx.prec = 40
+        scaled = total * (Decimal(10) ** decimals) * len(refs)
+    if scaled > EXTERNAL_SUM_SCALED_LIMIT:
+        return False, "Sum magnitude exceeds Acrobat safe binary64 range."
+    return True, None
+
+
 def _external_sum_within_bound(
     name: str,
     spec: dict[str, Any],
@@ -1417,54 +1525,76 @@ def _external_sum_within_bound(
     by_name: dict[str, dict[str, Any]],
     formats: dict[str, dict[str, Any]],
 ) -> bool:
-    """Check the AF-calc-13 binary64 bound against the values LedgerPDF is about to save."""
-    total = Decimal("0")
-    for ref in spec["fields"]:
-        raw = by_name[ref].get("value", "")
-        if raw is None or isinstance(raw, bool):
-            raw = ""
-        if not isinstance(raw, str):
-            return False
-        try:
-            parsed = parse_numeric(
-                raw, field=ref, currency_symbol=formats[ref].get("currency_symbol", "$"), allow_extra_frac=True,
-            )
-        except FormCalcError:
-            return False
-        if parsed is not None:
-            total += abs(parsed)
-    with localcontext() as ctx:
-        ctx.prec = 40
-        scaled = total * (Decimal(10) ** decimals) * len(spec["fields"])
-    return scaled <= EXTERNAL_SUM_SCALED_LIMIT
+    """Backward-compatible wrapper for the SUM binary64 bound check."""
+    ok, _ = _external_calc_within_bound("SUM", spec["fields"], decimals, by_name, formats)
+    return ok
 
 
-def external_calc_action_fields(fields: list[dict[str, Any]]) -> frozenset[str]:
-    """Return the calculated field names allowed to carry ``/AA /C`` (AF-calc-12, AF-calc-13).
+def _external_field_reason(
+    name: str,
+    f: dict[str, Any],
+    spec: dict[str, Any],
+    fmt: dict[str, Any],
+    by_name: dict[str, dict[str, Any]],
+    formats: dict[str, dict[str, Any]],
+) -> tuple[str | None, str | None]:
+    """Return (af_script, None) if locally eligible for Acrobat /AA /C, else (None, reason)."""
+    if f.get("kind", "text") != "text":
+        return None, "Only text fields can carry Acrobat calculation actions."
+    if f.get("allow_override", True) is not False:
+        return None, "Manual override is enabled; disable allow_override so Acrobat will not overwrite edits."
+    if f.get("overridden", False) is not False:
+        return None, "Field is currently overridden with a manual value."
+    if spec.get("rounding", "half_up") != "half_up":
+        return None, f"Rounding mode '{spec.get('rounding')}' is not supported by Acrobat standard calculations."
+    if "decimals" in spec:
+        return None, "Explicit calculation rounding decimals are handled by LedgerPDF only."
+    if spec.get("constant") is not None:
+        return None, "Constant multipliers are handled by LedgerPDF only."
+    decimals = _external_number_decimals(fmt)
+    if decimals is None:
+        return None, "Field needs a half-up number or currency display format (minus or parentheses) for Acrobat."
 
-    ``fields`` lists every field LedgerPDF knows in the form being written, each with
-    ``name``, ``kind``, ``format``, ``date_format``, ``calculation``,
-    ``allow_override``, ``overridden`` and the ``value`` about to be saved.
+    info = _external_calc_script(spec, fmt, f.get("allow_override", True), f.get("overridden", False))
+    if info is None:
+        op = spec.get("op")
+        if op == "sum":
+            return None, "Sum requires blank_mode='zero' and 1-64 unique script-safe field names for Acrobat SUM."
+        if op == "product":
+            return None, "Product requires blank_mode='skip' and 2-16 unique script-safe field names for Acrobat PRD."
+        return None, f"Operation '{op}' has no exact standard Acrobat AFSimple_Calculate equivalent; LedgerPDF computes it."
 
-    A calculated field is eligible only when:
-    - ``_external_sum_script`` accepts it (the same predicate used for emission);
-    - every referenced field is a known ``text`` field with an emitted number/currency
-      format whose decimals do not exceed the total's decimals;
-    - the saved values satisfy ``EXTERNAL_SUM_SCALED_LIMIT``; and
-    - after a fixpoint over normalized dependencies, no calculated field it depends
-      on and no calculated field that depends on it (transitively, in both
-      directions) is ineligible. Any unsupported calculation therefore suppresses
-      ``/AA /C`` on its entire upstream chain, however deep, and on any sums fed by
-      a suppressed field.
+    af_fn, script, refs = info
+    total_ref_decimals = 0
+    for ref in refs:
+        other = by_name.get(ref)
+        if other is None or other.get("kind", "text") != "text":
+            return None, f"Referenced field '{ref}' is missing or not a text field."
+        ref_decimals = _external_number_decimals(formats[ref])
+        if ref_decimals is None:
+            return None, f"Referenced field '{ref}' lacks an Acrobat-compatible number or currency format."
+        if af_fn == "PRD":
+            total_ref_decimals += ref_decimals
+        elif ref_decimals > decimals:
+            return None, f"Referenced field '{ref}' has more decimal places ({ref_decimals}) than this total ({decimals})."
+    if af_fn == "PRD" and total_ref_decimals > decimals:
+        return None, (
+            f"Product input decimal places ({total_ref_decimals}) exceed display decimals ({decimals}); "
+            "Acrobat binary64 rounding can differ from LedgerPDF Decimal."
+        )
+    ok, bound_reason = _external_calc_within_bound(af_fn, refs, decimals, by_name, formats)
+    if not ok:
+        return None, bound_reason or "Saved values fall outside Acrobat safe calculation bounds."
+    return script, None
 
-    Any malformed input, duplicate name, or cycle fails closed with an empty set.
-    """
+
+def _analyze_external_calcs(fields: list[dict[str, Any]]) -> tuple[frozenset[str], dict[str, dict[str, Any]]]:
     try:
         by_name: dict[str, dict[str, Any]] = {}
         for f in fields:
             name = f.get("name") if isinstance(f, dict) else None
             if not isinstance(name, str) or not name or name in by_name:
-                return frozenset()
+                return frozenset(), {}
             by_name[name] = f
         formats: dict[str, dict[str, Any]] = {}
         specs: dict[str, dict[str, Any]] = {}
@@ -1475,36 +1605,23 @@ def external_calc_action_fields(fields: list[dict[str, Any]]) -> frozenset[str]:
             if spec is not None:
                 specs[name] = spec
         if _find_cycle({n: list(s["dependencies"]) for n, s in specs.items()}) is not None:
-            return frozenset()
+            return frozenset(), {}
 
         dependents: dict[str, set[str]] = {}
         for name, spec in specs.items():
             for dep in spec["dependencies"]:
                 dependents.setdefault(dep, set()).add(name)
 
+        local_scripts: dict[str, str] = {}
+        reasons: dict[str, str] = {}
         eligible: set[str] = set()
         for name, spec in specs.items():
-            f = by_name[name]
-            fmt = formats[name]
-            if f.get("kind", "text") != "text":
-                continue
-            if _external_sum_script(spec, fmt, f.get("allow_override", True), f.get("overridden", False)) is None:
-                continue
-            decimals = _external_number_decimals(fmt)
-            if decimals is None:
-                continue
-            refs_ok = True
-            for ref in spec["dependencies"]:
-                other = by_name.get(ref)
-                if other is None or other.get("kind", "text") != "text":
-                    refs_ok = False
-                    break
-                ref_decimals = _external_number_decimals(formats[ref])
-                if ref_decimals is None or ref_decimals > decimals:
-                    refs_ok = False
-                    break
-            if refs_ok and _external_sum_within_bound(name, spec, decimals, by_name, formats):
+            script, reason = _external_field_reason(name, by_name[name], spec, formats[name], by_name, formats)
+            if script is not None:
+                local_scripts[name] = script
                 eligible.add(name)
+            else:
+                reasons[name] = reason or "Handled by LedgerPDF only."
 
         changed = True
         while changed:
@@ -1512,12 +1629,52 @@ def external_calc_action_fields(fields: list[dict[str, Any]]) -> frozenset[str]:
             for name in sorted(eligible):
                 upstream = [d for d in specs[name]["dependencies"] if d in specs]
                 downstream = dependents.get(name, set())
-                if any(d not in eligible for d in upstream) or any(d not in eligible for d in downstream):
+                bad_up = next((d for d in upstream if d not in eligible), None)
+                bad_down = next((d for d in downstream if d not in eligible), None)
+                if bad_up is not None:
                     eligible.discard(name)
+                    reasons[name] = f"Depends on LedgerPDF-only calculation '{bad_up}'; suppressed so Acrobat does not show stale totals."
                     changed = True
-        return frozenset(eligible)
+                elif bad_down is not None:
+                    eligible.discard(name)
+                    reasons[name] = f"Feeds LedgerPDF-only calculation '{bad_down}'; suppressed so Acrobat does not partially recalculate."
+                    changed = True
+
+        details: dict[str, dict[str, Any]] = {}
+        for name in specs:
+            is_ok = name in eligible
+            details[name] = {
+                "name": name,
+                "acrobat_recalculates": is_ok,
+                "action": local_scripts[name] if is_ok else None,
+                "label": "Acrobat & LedgerPDF" if is_ok else "LedgerPDF only",
+                "reason": (
+                    "Recalculates in Adobe Acrobat using standard AFSimple_Calculate."
+                    if is_ok
+                    else reasons.get(name, "Handled by LedgerPDF only.")
+                ),
+            }
+        return frozenset(eligible), details
     except (FormCalcError, TypeError, ValueError, KeyError, AttributeError, ArithmeticError):
-        return frozenset()
+        return frozenset(), {}
+
+
+def external_calc_action_fields(fields: list[dict[str, Any]]) -> frozenset[str]:
+    """Return the calculated field names allowed to carry ``/AA /C`` (AF-calc-12, AF-calc-13)."""
+    eligible, _ = _analyze_external_calcs(fields)
+    return eligible
+
+
+def describe_acrobat_calc_compatibility(fields: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return per-field Acrobat recalculation compatibility and plain-English reasons (FC-3)."""
+    _, details = _analyze_external_calcs(fields)
+    if not details:
+        return []
+    try:
+        order = topological_calc_order(fields)
+    except FormCalcError:
+        order = list(details.keys())
+    return [details[name] for name in order if name in details]
 
 
 def is_allowlisted_action_script(key: str, script: str) -> bool:

@@ -1,0 +1,160 @@
+%PDF-1.4
+%¿÷¢ş
+1 0 obj
+<< /AcroForm 3 0 R /PageMode /UseNone /Pages 4 0 R /Type /Catalog >>
+endobj
+2 0 obj
+<< /Author (anonymous) /CreationDate (D:20261223220246-08'00') /Creator (anonymous) /Keywords () /ModDate (D:20261223220246-08'00') /Producer (ReportLab PDF Library - \(opensource\)) /Subject (unspecified) /Title (04 - Synthetic LedgerPDF-Only Tax Worksheet) /Trapped /False >>
+endobj
+3 0 obj
+<< /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 5 0 R >> >> /Fields [ 6 0 R 7 0 R 8 0 R 9 0 R 10 0 R 11 0 R 12 0 R 13 0 R ] /LedgerCalc ({"fields":{"eff_credit":{"allow_override":false,"calculation":{"blank_mode":"propagate_blank","dependencies":["opt_credit"],"else_value":"500.00","field":"opt_credit","op":"if_blank","rounding":"half_up"},"format":{"currency_symbol":"$","decimals":2,"kind":"currency","negative_style":"minus","rounding":"half_up","thousands_sep":true},"kind":"text","overridden":false},"eff_rate":{"allow_override":false,"calculation":{"blank_mode":"zero","denominator":"gross_income","dependencies":["tax_due","gross_income"],"numerator":"tax_due","op":"percent","rounding":"half_up","scale":"1","zero_denominator":"error"},"format":{"currency_symbol":"$","decimals":2,"kind":"percent","negative_style":"minus","rounding":"half_up","thousands_sep":true},"kind":"text","overridden":false},"gross_income":{"format":{"currency_symbol":"$","decimals":2,"kind":"currency","negative_style":"minus","rounding":"half_up","thousands_sep":true},"kind":"text"},"net_income":{"allow_override":false,"calculation":{"blank_mode":"zero","dependencies":["gross_income","total_ded"],"minuend":"gross_income","op":"difference","rounding":"half_up","subtrahends":["total_ded"]},"format":{"currency_symbol":"$","decimals":2,"kind":"currency","negative_style":"minus","rounding":"half_up","thousands_sep":true},"kind":"text","overridden":false},"opt_credit":{"format":{"currency_symbol":"$","decimals":2,"kind":"currency","negative_style":"minus","rounding":"half_up","thousands_sep":true},"kind":"text"},"tax_due":{"allow_override":false,"calculation":{"blank_mode":"skip","dependencies":["net_income","tax_rate"],"fields":["net_income","tax_rate"],"op":"product","rounding":"half_up"},"format":{"currency_symbol":"$","decimals":2,"kind":"currency","negative_style":"minus","rounding":"half_up","thousands_sep":true},"kind":"text","overridden":false},"tax_rate":{"format":{"currency_symbol":"$","decimals":4,"kind":"number","negative_style":"minus","rounding":"half_up","thousands_sep":false},"kind":"text"},"total_ded":{"format":{"currency_symbol":"$","decimals":2,"kind":"currency","negative_style":"minus","rounding":"half_up","thousands_sep":true},"kind":"text"}},"tab_order_mode":"explicit","version":1}) >>
+endobj
+4 0 obj
+<< /Count 1 /Kids [ 14 0 R ] /Type /Pages >>
+endobj
+5 0 obj
+<< /BaseFont /Helvetica /Encoding /WinAnsiEncoding /Subtype /Type1 /Type /Font >>
+endobj
+6 0 obj
+<< /AA << /F << /JS (AFNumber_Format\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> /K << /JS (AFNumber_Keystroke\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> >> /AP << /N 15 0 R >> /BS << /S /S /W 1 >> /DA (/Helv 12 Tf 0 0 0 rg) /DV ($100,000.00) /F 4 /FT /Tx /MK << /BC [ 0.2 0.2 0.2 ] /BG [ 0.961 0.969 1 ] >> /P 14 0 R /Q 0 /Rect [ 293.7600 661.3200 465.1200 685.0800 ] /Subtype /Widget /T (gross_income) /Type /Annot /V ($100,000.00) >>
+endobj
+7 0 obj
+<< /AA << /F << /JS (AFNumber_Format\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> /K << /JS (AFNumber_Keystroke\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> >> /AP << /N 16 0 R >> /BS << /S /S /W 1 >> /DA (/Helv 12 Tf 0 0 0 rg) /DV ($25,000.00) /F 4 /FT /Tx /MK << /BC [ 0.2 0.2 0.2 ] /BG [ 0.961 0.969 1 ] >> /P 14 0 R /Q 0 /Rect [ 293.7600 621.7200 465.1200 645.4800 ] /Subtype /Widget /T (total_ded) /Type /Annot /V ($25,000.00) >>
+endobj
+8 0 obj
+<< /AA << /F << /JS (AFNumber_Format\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> /K << /JS (AFNumber_Keystroke\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> >> /AP << /N 17 0 R >> /BS << /S /S /W 1 >> /DA (/Helv 12 Tf 0 0 0 rg) /F 4 /FT /Tx /Ff 1 /MK << /BC [ 0.2 0.2 0.2 ] /BG [ 0.961 0.969 1 ] >> /P 14 0 R /Q 0 /Rect [ 293.7600 582.1200 465.1200 605.8800 ] /Subtype /Widget /T (net_income) /Type /Annot /V ($75,000.00) >>
+endobj
+9 0 obj
+<< /AA << /F << /JS (AFNumber_Format\(4, 1, 0, 0, "", true\);) /S /JavaScript >> /K << /JS (AFNumber_Keystroke\(4, 1, 0, 0, "", true\);) /S /JavaScript >> >> /AP << /N 18 0 R >> /BS << /S /S /W 1 >> /DA (/Helv 12 Tf 0 0 0 rg) /DV (0.2100) /F 4 /FT /Tx /MK << /BC [ 0.2 0.2 0.2 ] /BG [ 0.961 0.969 1 ] >> /P 14 0 R /Q 0 /Rect [ 293.7600 526.6801 465.1200 550.4400 ] /Subtype /Widget /T (tax_rate) /Type /Annot /V (0.2100) >>
+endobj
+10 0 obj
+<< /AA << /F << /JS (AFNumber_Format\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> /K << /JS (AFNumber_Keystroke\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> >> /AP << /N 19 0 R >> /BS << /S /S /W 1 >> /DA (/Helv 12 Tf 0 0 0 rg) /F 4 /FT /Tx /Ff 1 /MK << /BC [ 0.2 0.2 0.2 ] /BG [ 0.961 0.969 1 ] >> /P 14 0 R /Q 0 /Rect [ 293.7600 487.0800 465.1200 510.8400 ] /Subtype /Widget /T (tax_due) /Type /Annot /V ($15,750.00) >>
+endobj
+11 0 obj
+<< /AA << /F << /JS (AFPercent_Format\(2, 0\);) /S /JavaScript >> /K << /JS (AFPercent_Keystroke\(2, 0\);) /S /JavaScript >> >> /AP << /N 20 0 R >> /BS << /S /S /W 1 >> /DA (/Helv 12 Tf 0 0 0 rg) /F 4 /FT /Tx /Ff 1 /MK << /BC [ 0.2 0.2 0.2 ] /BG [ 0.961 0.969 1 ] >> /P 14 0 R /Q 0 /Rect [ 293.7600 447.4800 465.1200 471.2399 ] /Subtype /Widget /T (eff_rate) /Type /Annot /V (15.75%) >>
+endobj
+12 0 obj
+<< /AA << /F << /JS (AFNumber_Format\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> /K << /JS (AFNumber_Keystroke\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> >> /AP << /N 21 0 R >> /BS << /S /S /W 1 >> /DA (/Helv 12 Tf 0 0 0 rg) /F 4 /FT /Tx /MK << /BC [ 0.2 0.2 0.2 ] /BG [ 0.961 0.969 1 ] >> /P 14 0 R /Q 0 /Rect [ 293.7600 392.0400 465.1200 415.8000 ] /Subtype /Widget /T (opt_credit) /Type /Annot >>
+endobj
+13 0 obj
+<< /AA << /F << /JS (AFNumber_Format\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> /K << /JS (AFNumber_Keystroke\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> >> /AP << /N 22 0 R >> /BS << /S /S /W 1 >> /DA (/Helv 12 Tf 0 0 0 rg) /F 4 /FT /Tx /Ff 1 /MK << /BC [ 0.2 0.2 0.2 ] /BG [ 0.961 0.969 1 ] >> /P 14 0 R /Q 0 /Rect [ 293.7600 352.4400 465.1200 376.2000 ] /Subtype /Widget /T (eff_credit) /Type /Annot /V ($500.00) >>
+endobj
+14 0 obj
+<< /Annots [ 6 0 R 7 0 R 8 0 R 9 0 R 10 0 R 11 0 R 12 0 R 13 0 R ] /Contents 23 0 R /MediaBox [ 0 0 612 792 ] /Parent 4 0 R /Resources << /Font 24 0 R /ProcSet [ /PDF /Text /ImageB /ImageC /ImageI ] >> /Rotate 0 /Tabs /W /Trans << >> /Type /Page >>
+endobj
+15 0 obj
+<< /BBox [ 0 0 171.3600 23.7600 ] /Resources << /Font << /Helv 5 0 R >> >> /Subtype /Form /Type /XObject /Length 148 /Filter /FlateDecode >>
+stream
+xœ=NA
+Â0¼ï+æàAAÒÙ´&æZ)õâA	ø‚V¬ >ß¤Ô²ÌÎ²Ì0Cœ‚i(†‹„z5¥#aKã3ôBcñÇ©Å'½6ÈPÏÉ`gÃKŠøE}ØÉ3iÓ¸0itÖœå‘sh+u”bßİŞP‹Ø=˜éx(*l+Ä»,J®Ir…x•&ÊQš”ô¨Ê)n
+endstream
+endobj
+16 0 obj
+<< /BBox [ 0 0 171.3600 23.7600 ] /Resources << /Font << /Helv 5 0 R >> >> /Subtype /Form /Type /XObject /Length 148 /Filter /FlateDecode >>
+stream
+xœ=NA
+Â@»Ï+rğ  ÛÌ¶İµ×J©Ê‚/h…¢‚Ôç»[j2†„„¦r
+Æ]A1^… Ô«É	›Ÿxì¤‹?Î­(>ñU"A=gƒ]/ÉÂõq/Ï¨ãªY£‹æ"˜B[©ƒd‡îö†Z„~êÁTH§CQ`gX Üe½²å–¤!7ƒ4ANÒÄ €))D
+endstream
+endobj
+17 0 obj
+<< /BBox [ 0 0 171.3600 23.7600 ] /Resources << /Font << /Helv 5 0 R >> >> /Subtype /Form /Type /XObject /Length 148 /Filter /FlateDecode >>
+stream
+xœ=NA
+Â@»Ï+rğ  ÛÌ¶İµ×J©Ê‚/h…¢‚Ôç»[j2†„„¦r
+Æ]A1^… Ô«É	›Ÿxì¤‹?Î­(>ñU"A=gƒ]/ÉÂõq/Ï¨ãªY£‹æ"˜B[©ƒd‡îö†Z„~êÁTH§CQ`gX Üe½òå–¤!7ƒ4ANÒÄ €œ)I
+endstream
+endobj
+18 0 obj
+<< /BBox [ 0 0 171.3600 23.7599 ] /Resources << /Font << /Helv 5 0 R >> >> /Subtype /Form /Type /XObject /Length 145 /Filter /FlateDecode >>
+stream
+xœ=Í
+Â@„ïósÔË6Ùş¹×J©Ê‚OĞ
+b+¨o¶Ô&„0Ã|âB¥ÛÊé
+¡Pkuy%BŸ»ºSâ<ÿ:wP~ìU2IkY~¼Å/›ãOóÚTañèê¹àa…©´C‘úû›ê‡™CÎ‡²àÎIÁ8bc*²e¼¡8¡µ’öM(Ã
+endstream
+endobj
+19 0 obj
+<< /BBox [ 0 0 171.3600 23.7600 ] /Resources << /Font << /Helv 5 0 R >> >> /Subtype /Form /Type /XObject /Length 149 /Filter /FlateDecode >>
+stream
+xœ=NË
+Â@»ÏWäàAA¶™ícİk¥Ô‹eÁ/h…¢‚ÔÏw·Ô2d2		¯ŒÛC1^… Ô©É+67.ñØI/4œ[Q|â«D‚:Î»^’…/êã^Q§ò³FÍE10…¶RÉİíµıÔƒ©N‡¢ÀÎ°@¸Ëz¥åÖ•4äa&ÈIšô€ı)O
+endstream
+endobj
+20 0 obj
+<< /BBox [ 0 0 171.3600 23.7599 ] /Resources << /Font << /Helv 5 0 R >> >> /Subtype /Form /Type /XObject /Length 145 /Filter /FlateDecode >>
+stream
+xœ=NË
+Â@¼ÏWÌEĞË6Ù¾Ük¥Ô‹eÁ/hQÁ
+êç›-µ„	!ÌK\¨”b;P9^ j­.¯DèsW—!pì1@œç§Ê½J&h-³À/‚²øesØái\›*Ì]8g<,0…vh"²}{S=ã0õTH§CYpë¤`¼c­¥9¬6ŒW´G´òö¯(Ç
+endstream
+endobj
+21 0 obj
+<< /BBox [ 0 0 171.3600 23.7600 ] /Resources << /Font << /Helv 5 0 R >> >> /Subtype /Form /Type /XObject /Length 108 /Filter /FlateDecode >>
+stream
+xœ3Ğ³43T0 ’–
+†
+Eé\
+
+†æ†zÆf
+FÆzæ º(•+Ë@ÏH†ƒÜ¹ÊB¦
+ lhn Õ`×PÌ¥R¡àäëÌUT„f–P5†p5á\y@A–ºsr¹Õ Ì°
+endstream
+endobj
+22 0 obj
+<< /BBox [ 0 0 171.3600 23.7600 ] /Resources << /Font << /Helv 5 0 R >> >> /Subtype /Form /Type /XObject /Length 146 /Filter /FlateDecode >>
+stream
+xœ=NA
+Â0¼ï+æàA/élÚ&æZ)õâA	ø‚V¬ >ß¤Ô²ÌÎ²Ì0Cœ‚i(Æ‹„z5¥#aKã3½BcñÇ©Å'½jd¨çl°‹á%Eü¢9ìä™´i\˜5ºhÎòH9´“&J±ïoo¨E¦Ì…t:¶†â]Ö«š4äñ*m”£´)åö(¶
+endstream
+endobj
+23 0 obj
+<< /Length 353 /Filter /FlateDecode >>
+stream
+xœ•’Qo‚0…ßı÷Q—ØÑZ§ÈbæÔ¸&{1Y:(“	Ô”²è¿_•-AÓ¤7÷œïŞÓb°ÌÁÕf #L€Å€)¢Àf0aªNL¥ª;Èmêød1$0¤F—A×¢Ğ‡·C®7B'!ÌDô%ÔÒú‹<= ã{x—j[l„Ğ=`ßÀ.Ã¶*i'ZZÌ!X¬^û–¡T»²€8ÙëR	X2„\‚<Í÷;~
+"®9jã
+>@íxÇñ®w|V²(`š‡2ÿ}şöÙu?“Úğ}•¡Nd^\ÕØ®‡¼Z3úD€u×Ÿ‰µÙWš0×½ë>ó|nÍ6‰¯¸>ºPˆD˜d<-nH©G‘ÛHıò¨Œa¹òï™Ú6"µÑ$…ÙüGœ'YÙ=VÏCnıø‹İ1A“æX‰(ÑÆë3åùö–Ø±Ğéç4s\ÔÓàc4{š¿Ü:¿QXÔ
+endstream
+endobj
+24 0 obj
+<< /F1 25 0 R /F2 26 0 R >>
+endobj
+25 0 obj
+<< /BaseFont /Helvetica /Encoding /WinAnsiEncoding /Name /F1 /Subtype /Type1 /Type /Font >>
+endobj
+26 0 obj
+<< /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding /Name /F2 /Subtype /Type1 /Type /Font >>
+endobj
+xref
+0 27
+0000000000 65535 f 
+0000000015 00000 n 
+0000000099 00000 n 
+0000000392 00000 n 
+0000002720 00000 n 
+0000002780 00000 n 
+0000002877 00000 n 
+0000003332 00000 n 
+0000003782 00000 n 
+0000004222 00000 n 
+0000004661 00000 n 
+0000005099 00000 n 
+0000005502 00000 n 
+0000005921 00000 n 
+0000006359 00000 n 
+0000006624 00000 n 
+0000006947 00000 n 
+0000007270 00000 n 
+0000007593 00000 n 
+0000007913 00000 n 
+0000008237 00000 n 
+0000008557 00000 n 
+0000008840 00000 n 
+0000009161 00000 n 
+0000009587 00000 n 
+0000009631 00000 n 
+0000009739 00000 n 
+trailer << /Info 2 0 R /Root 1 0 R /Size 27 /ID [<007e6bb1158ee7cf26c01833f512f03d><f1c50b745af7ef7b786c1a616cf307b7>] >>
+startxref
+9852
+%%EOF

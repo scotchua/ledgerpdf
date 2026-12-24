@@ -267,6 +267,22 @@ export type FormAuthorDraftFillRequest = z.infer<typeof formAuthorDraftFillSchem
 
 // ---- engine to main (never forwarded as-is) ---------------------------------
 
+export interface FormAcrobatCalcStatus {
+  name: string
+  acrobat_recalculates: boolean
+  action: string | null
+  label: 'Acrobat & LedgerPDF' | 'LedgerPDF only'
+  reason: string
+}
+
+export const formAcrobatCalcStatusSchema = z.object({
+  name: nameSchema,
+  acrobat_recalculates: z.boolean(),
+  action: z.string().max(2048).nullable(),
+  label: z.enum(['Acrobat & LedgerPDF', 'LedgerPDF only']),
+  reason: z.string().max(512)
+})
+
 export const formAuthorNativePreviewSchema = z.object({
   preview_id: shaSchema,
   page_count: pageCountSchema,
@@ -274,6 +290,7 @@ export const formAuthorNativePreviewSchema = z.object({
   preview_page_number: pageNumberSchema,
   tab_order_mode: formTabOrderModeSchema.optional(),
   fields: z.array(z.object(fieldShape)).min(1).max(FORM_AUTHOR_MAX_FIELDS).refine(distinctNames),
+  acrobat_calculations: z.array(formAcrobatCalcStatusSchema).max(FORM_AUTHOR_MAX_FIELDS).optional(),
   page_png: previewRaster
 })
 
@@ -284,6 +301,7 @@ export const formAuthorNativeApplySchema = z.object({
   preview_page_number: pageNumberSchema,
   tab_order_mode: formTabOrderModeSchema.optional(),
   fields: z.array(z.object(fieldShape)).min(1).max(FORM_AUTHOR_MAX_FIELDS).refine(distinctNames),
+  acrobat_calculations: z.array(formAcrobatCalcStatusSchema).max(FORM_AUTHOR_MAX_FIELDS).optional(),
   output_path: z.string().min(1),
   output_sha256: shaSchema
 })
@@ -301,7 +319,8 @@ export const formAuthorNativeDraftFillSchema = z.object({
     overridden: z.boolean().optional(),
     dependencies: z.array(nameSchema).max(64).optional()
   })).max(FORM_AUTHOR_MAX_FIELDS),
-  calculation_order: z.array(nameSchema).max(FORM_AUTHOR_MAX_FIELDS)
+  calculation_order: z.array(nameSchema).max(FORM_AUTHOR_MAX_FIELDS),
+  acrobat_calculations: z.array(formAcrobatCalcStatusSchema).max(FORM_AUTHOR_MAX_FIELDS).optional()
 })
 
 export type FormAuthorNativePreview = z.infer<typeof formAuthorNativePreviewSchema>
@@ -338,6 +357,7 @@ export interface FormAuthorPreview {
   page_count: number
   preview_page_number: number
   fields: FormAuthorField[]
+  acrobat_calculations?: FormAcrobatCalcStatus[]
   raster: FormAuthorRaster
 }
 
@@ -355,6 +375,7 @@ export interface FormAuthorDraftFillResult {
     dependencies?: string[]
   }[]
   calculation_order: string[]
+  acrobat_calculations?: FormAcrobatCalcStatus[]
 }
 
 export interface FormAuthorSaved {

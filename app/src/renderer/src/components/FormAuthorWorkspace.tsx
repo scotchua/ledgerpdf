@@ -8,7 +8,8 @@ import type {
   FormAuthorWidgetSpec,
   FormCalculationSpec,
   FormDateFormat,
-  FormFormatSpec
+  FormFormatSpec,
+  FormAcrobatCalcStatus
 } from '../../../shared/form-author'
 import { inTabOrder } from '../../../shared/form-tab-order'
 
@@ -58,6 +59,7 @@ export interface FormAuthorPreview {
   source_token: string
   fields: FormAuthorFieldDefinition[]
   preview_page_index?: number
+  acrobat_calculations?: FormAcrobatCalcStatus[]
   raster?: { png: string; width: number; height: number }
 }
 
@@ -1243,6 +1245,16 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
                     <strong>{ev.name}</strong>: {typeof ev.value === 'boolean' ? (ev.value ? 'Checked' : 'Unchecked') : (ev.value || '(blank)')}
                     {ev.calculated_value !== undefined && ev.overridden && ` (overridden; calculated: ${ev.calculated_value})`}
                   </li>)}</ul>
+                  {draftResult.acrobat_calculations && draftResult.acrobat_calculations.length > 0 && (
+                    <div role="note" data-testid="form-author-acrobat-calc-status" style={{ marginTop: 8 }}>
+                      <strong>Acrobat recalculation support:</strong>
+                      <ul>{draftResult.acrobat_calculations.map(c => (
+                        <li key={c.name}>
+                          <strong>{c.name}</strong> — <em>{c.label}</em>: {c.reason}
+                        </li>
+                      ))}</ul>
+                    </div>
+                  )}
                   {draftResult.raster?.png && <img src={imageUrl(draftResult.raster.png)} alt="Draft test preview"
                     style={{ maxWidth: '100%', maxHeight: '45dvh', border: '1px solid var(--border)' }} />}
                 </div> : <p className="form-author-hint">Run draft recalculation to inspect formatted totals and rendered preview.</p>}
@@ -1673,6 +1685,16 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
               <li key={`${index}:${field.name}`}>
                 <strong>{field.name}</strong>, {kindLabel[field.kind].toLowerCase()}, page {field.page_index + 1}, {describe(field.rect)}
               </li>)}</ol>
+            {preview.result.acrobat_calculations && preview.result.acrobat_calculations.length > 0 && (
+              <div role="note" data-testid="form-author-preview-acrobat-status">
+                <strong>Acrobat recalculation support:</strong>
+                <ul>{preview.result.acrobat_calculations.map(c => (
+                  <li key={c.name}>
+                    <strong>{c.name}</strong> — <em>{c.label}</em>: {c.reason}
+                  </li>
+                ))}</ul>
+              </div>
+            )}
             {preview.result.raster?.png && <img src={imageUrl(preview.result.raster.png)} data-testid="form-author-preview-image"
               id="form-author-preview-image" style={{ maxWidth: '100%', maxHeight: '60dvh', objectFit: 'contain', justifySelf: 'center', border: '1px solid var(--border)' }}
               alt={`Preview of page ${(preview.result.preview_page_index ?? pageIndex) + 1} with the new fields`} />}
