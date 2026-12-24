@@ -29,6 +29,8 @@ export function SplitPdfWorkspace({ binderPage = null, onClose }: { binderPage?:
   const [confirmStrip, setConfirmStrip] = useState(false)
   const [result, setResult] = useState<SplitApplyResult | null>(null)
   const [busy, setBusy] = useState(false)
+  /** A preview or split of the chosen PDF is running, so that PDF stays chosen. */
+  const [working, setWorking] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [handoffs, setHandoffs] = useState<SplitPdfHandoffView[]>([])
@@ -153,7 +155,7 @@ export function SplitPdfWorkspace({ binderPage = null, onClose }: { binderPage?:
       const picked = await window.wpt.splitPdfChooseOutputDir()
       if (picked) setOutDir(picked)
     } catch (err) {
-      setError(plainError(err, 'That did not work. Nothing was changed.'))
+      setError(plainError(err, 'That folder could not be used. Choose another.'))
     } finally {
       setBusy(false)
     }
@@ -168,6 +170,7 @@ export function SplitPdfWorkspace({ binderPage = null, onClose }: { binderPage?:
     setResult(null)
     setConfirmStrip(false)
     setBusy(true)
+    setWorking(true)
     try {
       const n = mode === 'every_n' ? Math.floor(Number(pagesPerPart)) : null
       const res = await window.wpt.splitPdfPreview({
@@ -180,8 +183,9 @@ export function SplitPdfWorkspace({ binderPage = null, onClose }: { binderPage?:
       setPreview(res)
     } catch (err) {
       setPreview(null)
-      setError(plainError(err, 'That did not work. Nothing was changed.'))
+      setError(plainError(err, 'The split could not be previewed.'))
     } finally {
+      setWorking(false)
       setBusy(false)
     }
   }
@@ -190,6 +194,7 @@ export function SplitPdfWorkspace({ binderPage = null, onClose }: { binderPage?:
     if (!preview) return
     setError('')
     setBusy(true)
+    setWorking(true)
     try {
       const saved = await window.wpt.splitPdfApply({
         desktopPreviewId: preview.desktopPreviewId,
@@ -198,8 +203,9 @@ export function SplitPdfWorkspace({ binderPage = null, onClose }: { binderPage?:
       setResult(saved)
       setPreview(null)
     } catch (err) {
-      setError(plainError(err, 'That did not work. Nothing was changed.'))
+      setError(plainError(err, 'The split did not finish. Check the output folder before trying again.'))
     } finally {
+      setWorking(false)
       setBusy(false)
     }
   }
@@ -252,7 +258,7 @@ export function SplitPdfWorkspace({ binderPage = null, onClose }: { binderPage?:
         <div className="split-pdf-controls">
           {notice && <p className="split-pdf-meta" role="status">{notice}</p>}
           <div className="split-pdf-row">
-            <button type="button" className="split-pdf-choose-src" onClick={() => void handleChoosePdf()}>
+            <button type="button" className="split-pdf-choose-src" onClick={() => void handleChoosePdf()} disabled={working}>
               {selection ? `Source: ${selection.name} (Choose a different PDF…)` : 'Choose PDF…'}
             </button>
             <button type="button" className="split-pdf-choose-dir" onClick={() => void handleChooseOutDir()} disabled={busy}>

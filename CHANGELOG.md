@@ -87,7 +87,8 @@ Versioning once a stable compatibility promise is published.
 - Spreadsheet pages print figures the way their cells show them.
 - Table to Excel keeps words and columns in order, and Document Intelligence
   exports the table with your corrections. It no longer shows sample figures,
-  and a batch asks where to put its files.
+  and a batch asks where to put its files. Columns printed close together stay
+  apart, and a page whose columns cannot be told apart is refused.
 - Calculator tapes and text notes near a page edge stay whole on screen, in
   exports and for agents. Escape lets go of a text note.
 - At Fit W and Fit P the page you are on stays wholly in view when its
@@ -107,7 +108,11 @@ Versioning once a stable compatibility promise is published.
 - The header, footer and watermark window is laid out, lists of text and form
   fields no longer overlap, and a chosen tab stays readable under the pointer.
 - Safe copy, smaller copy, pages as images and searchable copy use the PDF you
-  have open and name it first. You can still choose another one.
+  have open and name it first. You can still choose another one. If that file is
+  replaced before the copy is made, no copy is made.
+- Choosing another PDF in a tool window no longer leaves the last one's page or
+  results on screen, and cancelling the picker keeps your queued form entries.
+- An export or batch no longer replaces a PDF or an earlier batch's files.
 - Document Intelligence no longer has five tabs that did nothing. Results and
   errors are in plain words, and the OCR quality report shows its figures.
 - In the table editor, Keep This Version replaces Save Config, which wrote a file

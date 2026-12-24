@@ -269,7 +269,19 @@ class SecureMcpAdapter:
             "document_separation_export": "pdf_folder",
             "document_tables_save_config": "json",
         }
-        return in_paths, out_path, fmt_map.get(tool_name, "unknown")
+        # The same file under another spelling, such as other capitals on a Mac disk.
+        if out_path.exists() and any(out_path.samefile(inp) for inp in in_paths):
+            raise DocumentIntelligenceError(
+                "ORIGINAL_DOCUMENT_PRESERVATION",
+                "Refusing to overwrite an original source document in place; choose a separate output path.",
+            )
+        out_fmt = fmt_map.get(tool_name, "unknown")
+        if out_path.is_file() and out_path.suffix.lower() == ".pdf" and out_fmt != "pdf":
+            raise DocumentIntelligenceError(
+                "ORIGINAL_DOCUMENT_PRESERVATION",
+                "Refusing to replace an existing PDF with another kind of file; choose a new output path.",
+            )
+        return in_paths, out_path, out_fmt
 
     def _check_write_gate(self, tool_name: str, args: dict[str, Any]) -> dict[str, Any] | None:
         """Enforce parameter-bound, expiring, single-use preview-before-write authorization on ALL mutating tools."""
@@ -595,12 +607,21 @@ class SecureMcpAdapter:
                     "Name an approved output folder in output_dir. Batch files are never written to a folder nobody chose.",
                 )
             out_dir = self._assert_approved_path(str(args["output_dir"]), must_exist=False, for_write=True)
+            if out_dir.exists() and (not out_dir.is_dir() or any(out_dir.iterdir())):
+                raise DocumentIntelligenceError(
+                    "OUTPUT_FOLDER_NOT_EMPTY",
+                    "That output folder already has files in it, which a batch could replace. Name a new or empty folder.",
+                )
             recipe = str(args.get("recipe", "accounting"))
             job_id = f"batch_{secrets.token_hex(6)}"
-            if recipe == "tax_organizer":
-                rep = run_tax_organizer_recipe(in_paths, out_dir, checkpoint_db=self.state_dir / f"{job_id}.db")
-            else:
-                rep = run_accounting_pipeline_recipe(in_paths, out_dir, checkpoint_db=self.state_dir / f"{job_id}.db")
+            checkpoint = self.state_dir / f"{job_id}.db"
+            run = run_tax_organizer_recipe if recipe == "tax_organizer" else run_accounting_pipeline_recipe
+            try:
+                rep = run(in_paths, out_dir, checkpoint_db=checkpoint)
+            finally:
+                # It names every source file, and the finished job is answered from memory.
+                for suffix in ("", "-wal", "-shm"):
+                    Path(f"{checkpoint}{suffix}").unlink(missing_ok=True)
             self._batch_runners[job_id] = rep
             return {"jobId": job_id, "summary": rep}, None, False
 

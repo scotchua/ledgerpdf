@@ -119,6 +119,9 @@ export function registerPdfToolsIpc({ assertTrusted, runEngine, dialog, hiddenDe
       }
     }
 
+    // The engine reads the file itself, so it is told which file this must be.
+    const pinned = verified ? { expected_sha256: verified.sha256 } : {}
+
     if (kind === 'sanitize' || kind === 'compress' || kind === 'ocr' || kind === 'stamp') {
       const { dir, name } = path.parse(source)
       const suffix = { sanitize: '-safe.pdf', compress: '-small.pdf', ocr: '-searchable.pdf', stamp: '-stamped.pdf' }[kind]
@@ -159,7 +162,7 @@ export function registerPdfToolsIpc({ assertTrusted, runEngine, dialog, hiddenDe
         assertCurrent()
       }
       const cmd = { sanitize: 'sanitize_copy', compress: 'compress_copy', ocr: 'searchable_copy_batch', stamp: 'stamp_copy' }[kind]
-      const result = await runEngine({ ...stampOptions, cmd, path: canonicalSource, output_path: output })
+      const result = await runEngine({ ...stampOptions, cmd, path: canonicalSource, output_path: output, ...pinned })
       if (!result.ok) throw new Error(result.error ?? 'The PDF tool failed.')
       return { kind, output, result: result.result }
     }
@@ -195,7 +198,7 @@ export function registerPdfToolsIpc({ assertTrusted, runEngine, dialog, hiddenDe
         })
         assertCurrent()
       }
-      const result = await runEngine({ cmd: 'table_export', path: canonicalSource, page: tablePage, output_path: output })
+      const result = await runEngine({ cmd: 'table_export', path: canonicalSource, page: tablePage, output_path: output, ...pinned })
       if (!result.ok) throw new Error(String(result.error ?? 'The table could not be exported.').replace(/^TableExportRefusal: /, ''))
       return { kind, output, result: result.result }
     }
@@ -230,7 +233,7 @@ export function registerPdfToolsIpc({ assertTrusted, runEngine, dialog, hiddenDe
     }
     // page_export takes 1-based page numbers.
     const pageIndices = Array.from({ length: count }, (_, i) => i + 1)
-    const result = await runEngine({ cmd: 'page_export', path: canonicalSource, pages: pageIndices, format: 'png', output_dir: folder })
+    const result = await runEngine({ cmd: 'page_export', path: canonicalSource, pages: pageIndices, format: 'png', output_dir: folder, ...pinned })
     if (!result.ok) throw new Error(result.error ?? 'The PDF tool failed.')
     return { kind, output: folder, result: result.result }
   })

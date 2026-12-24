@@ -296,6 +296,7 @@ export function describeLiveChange(before: Session, after: Session, actions: Pag
     // A crop the app itself would refuse is left out, so each item it moved is listed on its own.
     const moved = actions.cropPages(start, changes)
     if ('session' in moved) start = moved.session
+    else warnings.push(`The crop would hide or cut off work on a page. ${moved.error}`)
   }
   // Deleting a page likewise leaves its number and label on its exceptions, which stay in the binder.
   if (removed.length && before.footingExceptions) {

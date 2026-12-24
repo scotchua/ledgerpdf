@@ -15,6 +15,7 @@ from decimal import ROUND_HALF_UP, Context, Decimal
 
 _CURRENCY = re.compile(r"\[\$([^\]-]*)(?:-[^\]]*)?\]")
 _COLOR = re.compile(r"\[(?:black|blue|cyan|green|magenta|red|white|yellow|color ?\d+)\]", re.I)
+_CONDITION = re.compile(r"\[\s*[<>=]")
 _DIGITS = "0#?.,"
 # Characters Excel shows as typed, without quotes.
 _LITERAL = "$-+/():!^&'~{}<>= €£¥"
@@ -107,6 +108,10 @@ def _digits(number: Decimal, pattern: str) -> str | None:
     return f"{left}.{right}" if right else left
 
 
+def words(tokens: list[tuple[str, str]] | None) -> str:
+    return "".join(ch for kind, piece in tokens or [] if kind == "text" for ch in piece if ch.isalpha())
+
+
 def format_number(value: int | float, number_format: str | None) -> str:
     """`value` as its cell shows it, or the whole stored value."""
     whole = plain_number(value)
@@ -121,7 +126,8 @@ def format_number(value: int | float, number_format: str | None) -> str:
             return f"{number:,.2f}"
         return whole
     sections = _sections(fmt)
-    if len(sections) > 4:
+    # With a condition anywhere, the sign no longer decides which section is used.
+    if len(sections) > 4 or any(_CONDITION.search(section) for section in sections):
         return whole
     # The first section draws a sign itself; the others are given the size only.
     index = 0
@@ -153,7 +159,9 @@ def format_number(value: int | float, number_format: str | None) -> str:
     shown = shown.strip()
     if number < 0:
         # Some formats mark a negative only by color, which this page does not draw.
-        marked = index == 1 and ("-" in shown or ("(" in shown and ")" in shown))
+        # Words of its own, such as CR beside DR, mark it as well.
+        marked = index == 1 and ("-" in shown or ("(" in shown and ")" in shown) or
+                                 (words(tokens) and words(tokens) != words(_tokens(sections[0]))))
         if not marked:
             shown = f"-{shown}"
     return shown

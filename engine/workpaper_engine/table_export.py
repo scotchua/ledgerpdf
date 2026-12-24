@@ -39,15 +39,22 @@ BARE_FMT = '0'
 
 _FIGURE = re.compile(r"(?P<before>[-$(]*)(?P<digits>\d{1,3}(?:,\d{3})+(?:\.\d*)?|\d+(?:\.\d*)?|\.\d+)(?P<after>[%)-]*)")
 _LEADER = re.compile(r"[._\u2026\u00b7]+")
+# A dash alone is how a printed schedule shows zero.
+_ZERO_DASH = re.compile(r"[$(]?\s*[-\u2012-\u2015\u2212]\s*\)?")
 
 
 def _number(text: str) -> tuple[int | float, str] | None:
     """(value, cell format) for a figure, or None when the text is not one.
 
     Digits with no comma, decimal, currency or sign are more often an account
-    number or a count than an amount, so they keep their printed form.
+    number or a count than an amount, so they keep their printed form. A space
+    may set apart a currency sign, parenthesis or percent sign. One between
+    digits, or beside a dash, may be the gap between two columns.
     """
-    compact = text.replace(" ", "").replace("\u2212", "-")
+    text = text.strip().replace("\u2212", "-")
+    if re.search(r"[\d.,]\s+[\d.,]|-\s|\s-$", text):
+        return None
+    compact = text.replace(" ", "")
     match = _FIGURE.fullmatch(compact)
     if match is None:
         return None
@@ -72,13 +79,18 @@ def _number(text: str) -> tuple[int | float, str] | None:
 def _rows(words: list[dict]) -> list[list[dict]]:
     """Rows from top to bottom, each a left-to-right list of cells.
 
-    A cell is a run of words with ordinary word spacing between them.
+    A cell is a run of words with ordinary word spacing between them. Two
+    figures are never one cell, however close their columns are printed.
     """
     words = [w for w in words if not _LEADER.fullmatch(w["t"])]
     if not words:
         return []
     height = statistics.median(w["box"][3] - w["box"][1] for w in words)
-    gap = 1.5 * statistics.median((w["box"][2] - w["box"][0]) / len(w["t"]) for w in words)
+    char = statistics.median((w["box"][2] - w["box"][0]) / len(w["t"]) for w in words)
+    gap = 1.5 * char
+
+    def figure(text: str) -> bool:
+        return _number(text) is not None or _ZERO_DASH.fullmatch(text) is not None
 
     lines: list[list[dict]] = []
     anchor = None
@@ -92,14 +104,31 @@ def _rows(words: list[dict]) -> list[list[dict]]:
     rows = []
     for line in lines:
         row: list[dict] = []
-        for w in sorted(line, key=lambda w: w["box"][0]):
-            x0, x1 = w["box"][0], w["box"][2]
+        parts = [{"text": w["t"], "x0": w["box"][0], "x1": w["box"][2]}
+                 for w in sorted(line, key=lambda w: w["box"][0])]
+        for i in range(len(parts) - 3, -1, -1):
+            if len(parts) < i + 3:
+                continue
+            low, dash, high = parts[i:i + 3]
+            # An aging heading such as 31 - 60 is one label.
+            if low["text"].isdigit() and high["text"].isdigit() and _ZERO_DASH.fullmatch(dash["text"]) and \
+                    max(dash["x0"] - low["x1"], high["x0"] - dash["x1"]) <= 1.3 * char and \
+                    int(low["text"]) < int(high["text"]):
+                parts[i:i + 3] = [{"text": f"{low['text']} {dash['text']} {high['text']}",
+                                   "x0": low["x0"], "x1": high["x1"]}]
+        for part in parts:
+            last = row[-1] if row else None
+            own = max(char, (part["x1"] - part["x0"]) / len(part["text"]))
+            opens = part["text"] in ("$", "(", "$(", "($", "-$")
+            amount = "$" in part["text"] or (_number(part["text"]) or (0, BARE_FMT))[1] != BARE_FMT
+            starts_figure = opens or figure(part["text"])
             # A currency sign is often printed at the far edge of its column.
-            if row and (x0 - row[-1]["x1"] <= gap or row[-1]["text"] == "$"):
-                row[-1]["text"] += f" {w['t']}"
-                row[-1]["x1"] = max(row[-1]["x1"], x1)
+            near = last is not None and part["x0"] - last["x1"] <= (own if amount else gap)
+            if last and (last["text"] == "$" or (near and not (figure(last["text"]) and starts_figure))):
+                last["text"] += f" {part['text']}"
+                last["x1"] = max(last["x1"], part["x1"])
             else:
-                row.append({"text": w["t"], "x0": x0, "x1": x1})
+                row.append(part)
         rows.append(row)
     return rows
 
@@ -172,7 +201,8 @@ def table_export(command: dict) -> dict:
 
     # Snapshot the source PDF
     try:
-        data, digest = read_pdf_snapshot(path, operation="Table export")
+        data, digest = read_pdf_snapshot(path, operation="Table export",
+                                         expected=command.get("expected_sha256"))
     except OSError:
         _refuse("UNSUPPORTED_PDF", "The source file is no longer available.")
     except ValueError as exc:
@@ -221,7 +251,13 @@ def table_export(command: dict) -> dict:
     n_cols = len(grid[0])
     formatted = [any((_number(text) or (0, BARE_FMT))[1] != BARE_FMT for text in row if text)
                  for row in grid]
-    first_figures = next((i for i, has in enumerate(formatted) if has), n_rows)
+
+    def year(value) -> bool:
+        return 1900 <= value <= 2100
+
+    # Headings end at the first amount, or at the first plain figure that is not a year.
+    first_figures = next((ri for ri, row in enumerate(grid) if formatted[ri] or (
+        ri > first_table_row and any(not year(n[0]) for n in map(_number, filter(None, row)) if n))), n_rows)
 
     wb = Workbook()
     ws = wb.active
@@ -235,7 +271,7 @@ def table_export(command: dict) -> dict:
             # A year heading such as 2025 is a label, not an amount.
             if parsed is not None and parsed[1] == BARE_FMT and (
                     (ri <= first_table_row and not formatted[ri])
-                    or (ri < first_figures and 1900 <= parsed[0] <= 2100)):
+                    or (ri < first_figures and year(parsed[0]))):
                 parsed = None
             cell = ws.cell(row=ri + 1, column=ci + 1)
             if parsed is None:

@@ -900,14 +900,14 @@ def _fits_text(text: str, face: str, size: float, tx: float, ty: float,
 
 
 def _in_view(text: str, face: str, size: float, tx: float, ty: float, frame) -> None:
-    """Refuse saved text that a reader would not see: most of it must be inside the visible part."""
+    """Refuse saved text that a reader would not see. A short box may trim the space above and below
+    its letters, but nothing may be cut from either end, where it could take a digit with it."""
     left, bottom, right, top, _, _ = frame
     ascent, descent = pdfmetrics.getAscentDescent(face, size)
     advance = pdfmetrics.stringWidth(text, face, size)
-    wide = min(right, tx + advance) - max(left, tx)
     high = min(top, ty + ascent) - max(bottom, ty + descent)
     if not all(math.isfinite(v) for v in (size, tx, ty)) or size <= 0 or \
-            wide < advance / 2 or high < (ascent - descent) / 2:
+            tx < left - 1 or tx + advance > right + 1 or high < (ascent - descent) / 2:
         _refuse("FORM_INVALID_VALUE", "The complete text cannot be shown inside the saved appearance.")
 
 

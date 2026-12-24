@@ -30,6 +30,8 @@ const DOC_INTEL_ERROR_MESSAGES: Readonly<Record<string, string>> = {
     'No tables were found in this document.',
   CORRECTED_TABLE_INVALID:
     'The corrected table could not be exported. Its rows are uneven, or it is larger than one export can hold.',
+  OUTPUT_FOLDER_NOT_EMPTY:
+    'That folder already has files in it. Choose a new or empty folder for the batch files.',
   OUTPUT_FOLDER_REQUIRED:
     'Choose a folder for the batch files first. Nothing was written.',
   JOB_NOT_FOUND:

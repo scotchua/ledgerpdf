@@ -175,6 +175,27 @@ def test_batch_needs_a_named_folder_and_keeps_state_out_of_approved_folders(tmp_
     assert done["ok"] is True, done
     assert (approved / "out/accounting_pipeline_summary.json").exists()
     assert not (approved / ".docintel_state").exists()
+    # The working file named every source, so it goes when the job ends.
+    assert not list(adapter.state_dir.glob("batch_*"))
+
+    # A second run never replaces what the first one wrote, which may have been edited since.
+    edited = approved / "out/accounting_pipeline_summary.json"
+    edited.write_text("edited by a person", encoding="utf-8")
+    again = adapter.invoke("document_batch_submit", {"paths": [str(source)], "output_dir": str(approved / "out")})
+    assert again["error"]["code"] == "OUTPUT_FOLDER_NOT_EMPTY"
+    assert edited.read_text(encoding="utf-8") == "edited by a person"
+
+
+def test_an_export_never_replaces_a_pdf_with_another_kind_of_file(tmp_path: Path) -> None:
+    source, other = _make_pdf(tmp_path / "Statement.pdf"), _make_pdf(tmp_path / "Other.pdf")
+    before = other.read_bytes(), source.read_bytes()
+    adapter = SecureMcpAdapter([tmp_path], state_dir=tmp_path / "state")
+    names = ["Other.pdf"] + (["statement.PDF"] if (tmp_path / "statement.PDF").exists() else [])
+    for name in names:
+        refused = adapter.invoke("document_export_universal", {
+            "path": str(source), "output_path": str(tmp_path / name), "format": "txt", "overwrite": True, "preview_only": True})
+        assert refused["error"]["code"] == "ORIGINAL_DOCUMENT_PRESERVATION", refused
+    assert (other.read_bytes(), source.read_bytes()) == before
 
 
 def test_a_picked_batch_folder_allows_writing_there_and_nothing_else(tmp_path: Path) -> None:

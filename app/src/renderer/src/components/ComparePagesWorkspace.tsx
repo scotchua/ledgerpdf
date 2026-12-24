@@ -41,7 +41,9 @@ export function ComparePagesWorkspace({ binderPage = null, onClose }: { binderPa
   const [afterPage, setAfterPage] = useState(0)
   const [beforeDraft, setBeforeDraft] = useState('1')
   const [afterDraft, setAfterDraft] = useState('1')
-  const [choosing, setChoosing] = useState<CompareSide | null>(null)
+  const [choosingSides, setChoosingSides] = useState<Record<CompareSide, boolean>>({ before: false, after: false })
+  const choosing = choosingSides.before || choosingSides.after
+  const setChoosing = (side: CompareSide, on: boolean): void => setChoosingSides((prev) => ({ ...prev, [side]: on }))
   const [comparing, setComparing] = useState(false)
   const [result, setResult] = useState<ComparePageResult | null>(null)
   const [diffOpen, setDiffOpen] = useState(false)
@@ -131,7 +133,7 @@ export function ComparePagesWorkspace({ binderPage = null, onClose }: { binderPa
       return
     }
     const sideRun = ++sideGen.current.before
-    setChoosing('before')
+    setChoosing('before', true)
     setError('')
     setNotice('')
     void (async () => {
@@ -144,7 +146,7 @@ export function ComparePagesWorkspace({ binderPage = null, onClose }: { binderPa
       } catch (reason) {
         if (sideRun === sideGen.current.before) setNotice(errorMessage(reason))
       } finally {
-        if (sideRun === sideGen.current.before) setChoosing((prev) => (prev === 'before' ? null : prev))
+        if (sideRun === sideGen.current.before) setChoosing('before', false)
       }
     })()
     return () => {
@@ -159,16 +161,18 @@ export function ComparePagesWorkspace({ binderPage = null, onClose }: { binderPa
     setNotice('')
     if (view === 'range-detail') setView('overview')
     const sideRun = ++sideGen.current[side]
-    setChoosing(side)
+    setChoosing(side, true)
     try {
       const picked = await window.wpt.compareChoose(side)
       if (sideRun !== sideGen.current[side] || !picked) return
+      invalidate()
+      discardOverview()
       if (side === 'before') { setBefore(picked); setBeforePage(0); setBeforeDraft('1') }
       else { setAfter(picked); setAfterPage(0); setAfterDraft('1') }
     } catch (reason) {
       if (sideRun === sideGen.current[side]) setError(errorMessage(reason))
     } finally {
-      if (sideRun === sideGen.current[side]) setChoosing((prev) => (prev === side ? null : prev))
+      if (sideRun === sideGen.current[side]) setChoosing(side, false)
     }
   }
 
@@ -409,7 +413,7 @@ export function ComparePagesWorkspace({ binderPage = null, onClose }: { binderPa
       {view === 'pair' && <div className="compare-command">
         <span>{before && after ? before.sha256 === after.sha256 ? 'Same PDF revision selected' : 'Different PDF revisions selected'
           : 'Choose both PDFs to compare pages.'}</span>
-        <button type="button" className="compare-primary primary" disabled={!before || !after || !!choosing || comparing}
+        <button type="button" className="compare-primary primary" disabled={!before || !after || choosing || comparing}
           onClick={() => void compare()}>{comparing ? 'Comparing…' : 'Compare selected pages'}</button>
       </div>}
       {view === 'overview' && before && after && <CompareDocumentOverview before={before} after={after}

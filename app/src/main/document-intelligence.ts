@@ -249,6 +249,25 @@ export function registerDocumentIntelligenceIpc({
     if (g.selectedFiles.has(canonicalTarget)) {
       throw new Error('Choose a new destination file; original source documents cannot be overwritten in place.')
     }
+    // The same file under another spelling, such as other capitals on a Mac disk.
+    const existing = await stat(canonicalTarget, { bigint: true }).catch(() => null)
+    if (existing) {
+      for (const file of g.selectedFiles.values()) {
+        if (file.dev === existing.dev && file.ino === existing.ino) {
+          throw new Error('Choose a new destination file; original source documents cannot be overwritten in place.')
+        }
+      }
+      if (fmt !== 'pdf' && path.extname(canonicalTarget).toLowerCase() === '.pdf') {
+        throw new Error('Choose a new file name. An existing PDF is never replaced with another kind of file.')
+      }
+      let opened = false
+      try {
+        opened = !!authorizeOriginal?.(canonicalTarget)
+      } catch {
+        opened = false
+      }
+      if (opened) throw new Error('Choose a new file name. That file is open in LedgerPDF.')
+    }
     g.selectedOutputs.add(canonicalTarget)
     return {
       path: canonicalTarget,

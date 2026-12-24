@@ -75,6 +75,7 @@ export function FormCopyWorkspace({ binderPage = null, onClose }: { binderPage?:
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
   const [choosing, setChoosing] = useState(false)
+  const chooseSeq = useRef(0)
   const [previewing, setPreviewing] = useState(false)
   const [saving, setSaving] = useState(false)
   const [ambiguous, setAmbiguous] = useState<string[]>([])
@@ -125,6 +126,7 @@ export function FormCopyWorkspace({ binderPage = null, onClose }: { binderPage?:
   const close = (): void => {
     if (saveInFlight.current) return
     ++generation.current
+    ++chooseSeq.current
     jumpTargetName.current = null
     onClose()
   }
@@ -137,6 +139,7 @@ export function FormCopyWorkspace({ binderPage = null, onClose }: { binderPage?:
     chooser.current?.focus()
     return () => {
       ++generation.current
+      ++chooseSeq.current
       if (sourceRef.current) void window.wpt.formCopyClose(sourceRef.current.sourceId).catch(() => {})
       if (background) background.inert = false
       if (prior?.isConnected) prior.focus()
@@ -269,17 +272,21 @@ export function FormCopyWorkspace({ binderPage = null, onClose }: { binderPage?:
 
   const choose = async (): Promise<void> => {
     if (saving) return
-    invalidate()
-    jumpTargetName.current = null
-    const run = ++generation.current
+    // Only a chosen file replaces the work here. Until then the page keeps loading.
+    const seq = ++chooseSeq.current
     setChoosing(true)
+    setError('')
     try {
       const picked = await window.wpt.formCopyOpen()
       if (!picked) return
-      if (run !== generation.current) {
+      if (seq !== chooseSeq.current) {
         void window.wpt.formCopyClose(picked.sourceId).catch(() => {})
         return
       }
+      invalidate()
+      jumpTargetName.current = null
+      queuedFocus.current = null
+      setLoading(false)
       sourceHash.current = null
       setSource(picked)
       setPageIndex(0)
@@ -293,8 +300,8 @@ export function FormCopyWorkspace({ binderPage = null, onClose }: { binderPage?:
       setOverrides({})
       setResetOverrides([])
       setOverrideInput('')
-    } catch (reason) { if (run === generation.current) setError(message(reason)) }
-    finally { if (run === generation.current) setChoosing(false) }
+    } catch (reason) { if (seq === chooseSeq.current) setError(message(reason)) }
+    finally { if (seq === chooseSeq.current) setChoosing(false) }
   }
 
   const changePage = (next: number): boolean => {

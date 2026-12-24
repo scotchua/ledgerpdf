@@ -8,7 +8,7 @@ import pytest
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
 
-from workpaper_engine.table_export import table_export, TableExportRefusal
+from workpaper_engine.table_export import _number, table_export, TableExportRefusal
 
 
 def _make_pdf() -> bytes:
@@ -259,3 +259,56 @@ def test_a_page_without_a_table_is_refused_and_writes_nothing(tmp_path, lines):
         _export(tmp_path, lambda c: [c.drawString(60, 700 - 18 * i, t) for i, t in enumerate(lines)])
     assert exc.value.code == "NO_TABLE"
     assert not (tmp_path / "drawn.xlsx").exists()
+
+
+def _close_columns(tmp_path, rows, rights):
+    def draw(c):
+        c.setFont("Helvetica", 10)
+        for i, row in enumerate(rows):
+            c.drawString(60, 700 - 18 * i, row[0])
+            for x, text in zip(rights, row[1:]):
+                c.drawRightString(x, 700 - 18 * i, text)
+    return _export(tmp_path, draw)[1]
+
+
+def test_two_close_figures_are_never_joined_into_one(tmp_path):
+    rows = _close_columns(tmp_path, [("Item", "Note", "Amount"), ("Cash", "5", "1,234,567"),
+                                     ("Bank", "6", "2,345,678"), ("Loans", "7", "3,456,789")], (250, 300))
+    assert [row[1:] for row in rows[1:]] == [[5, 1234567], [6, 2345678], [7, 3456789]]
+
+
+def test_a_zero_dash_is_not_the_sign_of_the_next_column(tmp_path):
+    rows = _close_columns(tmp_path, [("Item", "2025", "2024"), ("Cash", "1,200.00", "89,235.00"),
+                                     ("Rent", "-", "12,400.00"), ("Fees", "-", "$ 71,000.00")], (250, 311))
+    assert [row[1:] for row in rows[1:]] == [[1200, 89235], ["-", 12400], ["-", 71000]]
+
+
+@pytest.mark.parametrize("text", ["5 1,234", "- 89,235.00", "12.00 -", "$ - 500.00", "1 234"])
+def test_text_with_a_gap_in_it_is_not_read_as_a_figure(text):
+    assert _number(text) is None
+
+
+@pytest.mark.parametrize("text,value", [("$ 5.00", 5), ("-$ 5.00", -5), ("( 5.00 )", -5), ("$ (5.00)", -5),
+                                        ("5.00 %", 0.05), ("5.00-", -5), ("\u22125.00", -5)])
+def test_a_sign_set_apart_from_its_figure_still_counts(text, value):
+    assert _number(text)[0] == pytest.approx(value)
+
+
+def test_a_long_label_close_to_its_amount_is_kept_apart(tmp_path):
+    rows = _close_columns(tmp_path, [("Item", "Amount"), ("Accounts receivable", "2,167,579.79"),
+                                     ("Fee of 5.00 paid", "300.00")], (212,))
+    assert rows[1:] == [["Accounts receivable", 2167579.79], ["Fee of 5.00 paid", 300]]
+
+
+def test_aging_headings_stay_whole(tmp_path):
+    def draw(c):
+        for i, row in enumerate([("Customer", "1 - 30", "31 - 60"), ("Sample", "10.00", "20.00"),
+                                 ("Other", "30.00", "40.00")]):
+            for x, text in zip((60, 200, 340), row):
+                c.drawString(x, 700 - 18 * i, text)
+    assert _export(tmp_path, draw)[1][0] == ["Customer", "1 - 30", "31 - 60"]
+
+
+def test_a_count_that_looks_like_a_year_stays_a_number(tmp_path):
+    rows = _close_columns(tmp_path, [("Item", "Units"), ("Bolts", "500"), ("Nuts", "1950"), ("Gears", "2300")], (300,))
+    assert [row[1] for row in rows] == ["Units", 500, 1950, 2300]

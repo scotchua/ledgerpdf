@@ -78,7 +78,7 @@ export function TextRedactionWorkspace({
       setMatches(preview.matches)
       setSelectedIds(preview.matches.map((m) => m.matchId))
     } catch (err) {
-      setError(plainError(err, 'That did not work. Nothing was changed.'))
+      setError(plainError(err, 'This PDF could not be searched.'))
     } finally {
       setBusy(false)
     }
@@ -123,7 +123,7 @@ export function TextRedactionWorkspace({
         `Saved redacted copy: ${saved.result.redactedMatchCount} match(es) excised, ${saved.result.rasterizedPages} rasterized page(s).`
       )
     } catch (err) {
-      setError(plainError(err, 'That did not work. Nothing was changed.'))
+      setError(plainError(err, 'The redacted copy could not be saved.'))
     } finally {
       setBusy(false)
     }
@@ -141,7 +141,7 @@ export function TextRedactionWorkspace({
       })
       setRecheckMatches(check.matchCount)
     } catch (err) {
-      setError(plainError(err, 'That did not work. Nothing was changed.'))
+      setError(plainError(err, 'The saved copy could not be checked.'))
     } finally {
       setBusy(false)
     }

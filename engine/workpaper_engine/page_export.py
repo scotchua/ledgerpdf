@@ -50,7 +50,8 @@ def export_pages(command: dict) -> dict:
 
     # Snapshot the source
     try:
-        data, digest = read_pdf_snapshot(path, operation="Export pages")
+        data, digest = read_pdf_snapshot(path, operation="Export pages",
+                                         expected=command.get("expected_sha256"))
     except OSError:
         _refuse("PAGE_EXPORT_SOURCE_CHANGED", "The source file is no longer available.")
     except ValueError as exc:

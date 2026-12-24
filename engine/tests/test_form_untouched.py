@@ -140,14 +140,15 @@ def test_a_blank_field_that_could_hide_text_is_still_refused(tmp_path, body):
         form_fields({"path": str(source), "page_index": 0})
 
 
-def test_saved_text_out_of_view_is_still_refused(tmp_path):
+@pytest.mark.parametrize("moved", [b"1 0 0 1 4 24 Tm", b"1 0 0 1 -28 14 Tm", b"1 0 0 1 150 14 Tm"])
+def test_saved_text_out_of_view_is_still_refused(tmp_path, moved):
     source = tmp_path / "hidden.pdf"
-    reportlab_form(source, height=28, value="Old")
+    reportlab_form(source, height=28, value="1,234,567.00")
     with pikepdf.open(source, allow_overwriting_input=True) as pdf:
         look = pdf.pages[0].Annots[0].AP.N
         data = look.read_bytes()
         assert b"1 0 0 1 4 14 Tm" in data
-        look.write(data.replace(b"1 0 0 1 4 14 Tm", b"1 0 0 1 4 24 Tm"))
+        look.write(data.replace(b"1 0 0 1 4 14 Tm", moved))
         pdf.save(source)
     with pytest.raises(FormCopyRefusal, match="FORM_INVALID_VALUE"):
         form_fields({"path": str(source), "page_index": 0})

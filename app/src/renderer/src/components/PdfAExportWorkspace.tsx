@@ -59,7 +59,7 @@ export function PdfAExportWorkspace({
       })
       .catch((err) => {
         if (!active) return
-        setError(plainError(err, 'That did not work. Nothing was changed.'))
+        setError(plainError(err, 'This PDF could not be checked.'))
       })
       .finally(() => {
         if (active) setBusy(false)
@@ -83,7 +83,7 @@ export function PdfAExportWorkspace({
         `Saved PDF/A-2b copy (${saved.result.output_sha256.slice(0, 12)}…) — independent veraPDF validator: ${saved.result.independentValidator.status}.`
       )
     } catch (err) {
-      setError(plainError(err, 'That did not work. Nothing was changed.'))
+      setError(plainError(err, 'The PDF/A copy could not be saved and checked. If a new file is there, do not use it.'))
     } finally {
       setBusy(false)
     }
@@ -97,7 +97,7 @@ export function PdfAExportWorkspace({
       const check = await window.wpt.pdfAPreflight({ path: result.output_path })
       setReloadedPreflight(check.preflight)
     } catch (err) {
-      setError(plainError(err, 'That did not work. Nothing was changed.'))
+      setError(plainError(err, 'The saved copy could not be checked.'))
     } finally {
       setBusy(false)
     }

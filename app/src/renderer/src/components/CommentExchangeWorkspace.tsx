@@ -131,7 +131,7 @@ export function CommentExchangeWorkspace({
       })
       .catch((err) => {
         if (!active) return
-        setError(plainError(err, 'That did not work. Nothing was changed.'))
+        setError(plainError(err, 'The comments in this PDF could not be read.'))
       })
       .finally(() => {
         if (active) setBusy(false)
@@ -162,7 +162,7 @@ export function CommentExchangeWorkspace({
       setReloadedStatuses(null)
       onStatus?.(`Saved ${saved.result.state} review status reply to separate copy.`)
     } catch (err) {
-      setError(plainError(err, 'That did not work. Nothing was changed.'))
+      setError(plainError(err, 'The status reply could not be saved.'))
     } finally {
       setBusy(false)
     }
@@ -192,7 +192,7 @@ export function CommentExchangeWorkspace({
         onStatus?.(`Exported ${saved.result.exportedCount} annotation(s) to XFDF.`)
       }
     } catch (err) {
-      setError(plainError(err, 'That did not work. Nothing was changed.'))
+      setError(plainError(err, 'The comments could not be exported.'))
     } finally {
       setBusy(false)
     }
@@ -227,7 +227,7 @@ export function CommentExchangeWorkspace({
         )
       }
     } catch (err) {
-      setError(plainError(err, 'That did not work. Nothing was changed.'))
+      setError(plainError(err, 'The comments could not be imported.'))
     } finally {
       setBusy(false)
     }
@@ -241,7 +241,7 @@ export function CommentExchangeWorkspace({
       const res = await window.wpt.commentsReadStatuses({ path: savedPdfPath })
       setReloadedStatuses(res)
     } catch (err) {
-      setError(plainError(err, 'That did not work. Nothing was changed.'))
+      setError(plainError(err, 'The saved copy could not be read.'))
     } finally {
       setBusy(false)
     }

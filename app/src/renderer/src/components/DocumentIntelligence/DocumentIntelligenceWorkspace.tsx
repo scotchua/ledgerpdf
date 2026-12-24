@@ -244,9 +244,25 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
   }, []);
 
   const switchDocument = useCallback((nextPath: string, nextPageIndex = 0) => {
+    // Nothing read from the last document may show under this one, a late answer included.
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+      setBusy(false);
+      setProgressPct(0);
+    }
     setFilePath(nextPath);
     setPageIndex(nextPageIndex);
+    setPagePng('');
     setHighlight(null);
+    setAnalysis(null);
+    setOcrData(null);
+    setOcrEditWordId('');
+    setOcrEditText('');
+    setFinancialData(null);
+    setTaxData(null);
+    setSeparationData(null);
+    setLastExportedPath('');
     setOcrQuality(null);
     setBatchData(null);
     setBatchNotice(null);
@@ -384,9 +400,9 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
       if (!targetPath) return;
       try {
         const dataUrl = await client.renderPagePngDataUrl(targetPath, pIdx);
-        setPagePng(dataUrl);
+        if (filePathRef.current === targetPath) setPagePng(dataUrl);
       } catch {
-        setPagePng('');
+        if (filePathRef.current === targetPath) setPagePng('');
       }
     },
     [client],

@@ -645,6 +645,33 @@ try {
     'mid-read replacement must be refused'
   )
 
+  // The Tools menu copies tell the engine which file it must read, so a file swapped in after the
+  // last check here is refused by the engine (test_expected_source.py covers that side).
+  for (const [kind, extra] of [['sanitize', {}], ['compress', {}], ['ocr', {}], ['pages', {}],
+    ['stamp', { footer: { center: 'Page {page}' } }], ['table', { page: 1 }]]) {
+    if (kind === 'pages') nextOpenDialog = { canceled: false, filePaths: [folderOut] }
+    else nextSaveDialog = { canceled: false, filePath: path.join(folderOut, `pinned-${kind}.${kind === 'table' ? 'xlsx' : 'pdf'}`) }
+    await invoke('pdfTools:run', kind, { ...extra, original: claim(fileB, 2, shaB) })
+    assert.equal(engineCalls.at(-1).expected_sha256, shaB, `${kind}: the engine was not told which file to read`)
+    // And one replaced while the person is choosing where to save never reaches the engine.
+    const file = path.join(folderA, `Swap-${kind}.pdf`)
+    const bytes = pdfBytes(`SWAP_${kind}`, 3)
+    await writeFile(file, bytes)
+    personOpen(file)
+    const answer = kind === 'pages' ? { canceled: false, filePaths: [folderOut] }
+      : { canceled: false, filePath: path.join(folderOut, `swap-${kind}.${kind === 'table' ? 'xlsx' : 'pdf'}`) }
+    const swapThenAnswer = async () => {
+      const next = path.join(folderA, 'Swap.next.pdf')
+      await writeFile(next, pdfBytes(`SWAPPED_${kind}`, 3))
+      await rename(next, file)
+      return answer
+    }
+    if (kind === 'pages') nextOpenDialog = swapThenAnswer
+    else nextSaveDialog = swapThenAnswer
+    await assert.rejects(() => invoke('pdfTools:run', kind, { ...extra, original: claim(file, 0, sha(bytes)) }),
+      /changed since it was added|moved or was replaced/, `${kind}: file swapped while saving`)
+  }
+
   // Document Intelligence revokes an openOriginal grant if the file changes later before invoke.
   const fileDiMut = path.join(folderA, 'DiMut.pdf')
   const diMutBytes = pdfBytes('DIMUT_1', 3)

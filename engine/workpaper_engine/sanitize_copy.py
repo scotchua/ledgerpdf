@@ -35,7 +35,8 @@ def sanitize_copy(command: dict) -> dict:
         raise SanitizeRefusal("SANITIZE_OUTPUT_EXISTS", "Output file already exists.")
 
     try:
-        data, _digest = read_pdf_snapshot(path, operation="Sanitize copy")
+        data, _digest = read_pdf_snapshot(path, operation="Sanitize copy",
+                                         expected=command.get("expected_sha256"))
     except OSError:
         raise SanitizeRefusal("SANITIZE_SOURCE_CHANGED", "The saved source is no longer available.") from None
     except ValueError as exc:

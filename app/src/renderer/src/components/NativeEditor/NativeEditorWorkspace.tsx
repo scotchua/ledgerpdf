@@ -222,8 +222,8 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
   const hasParagraphDraft = Boolean(selectedParagraph?.editable && (
     (paragraphDraft !== paragraphEditableText(selectedParagraph) &&
       (queuedParagraph?.kind !== 'replace_paragraph' || paragraphDraft !== queuedParagraph.text)) ||
-    (alignment !== selectedParagraph.alignment &&
-      (queuedParagraph?.kind !== 'replace_paragraph' || alignment !== queuedParagraph.alignment))
+    (alignment !== ((queuedParagraph?.kind === 'replace_paragraph' ? queuedParagraph.alignment : undefined) ??
+      selectedParagraph.alignment) && !(savedResult && alignment === selectedParagraph.alignment))
   ))
   /** What a paragraph will say once its queued edits are applied. */
   const pendingParagraphText = (id: string): string | undefined => {
@@ -232,8 +232,17 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
   }
   const pendingTextRef = useRef(pendingParagraphText)
   pendingTextRef.current = pendingParagraphText
+  /** The alignment its queued edits give a paragraph, or undefined when none of them set one. */
+  const pendingParagraphAlignment = (id: string): 'left' | 'center' | 'right' | 'justify' | undefined => {
+    const op = operations.slice().reverse().find((o) => o.kind === 'replace_paragraph' && o.paragraphId === id)
+    return op?.kind === 'replace_paragraph' && !savedResult ? op.alignment : undefined
+  }
+  const pendingAlignmentRef = useRef(pendingParagraphAlignment)
+  pendingAlignmentRef.current = pendingParagraphAlignment
   const hasUnfinishedTextboxText = Boolean(newTextboxDraft && newTextboxDraft.text.trim().length > 0)
   const hasUnsavedEdits = hasParagraphDraft || Boolean(newTextboxDraft) || (operations.length > 0 && !savedResult)
+  const hasUnsavedEditsRef = useRef(hasUnsavedEdits)
+  hasUnsavedEditsRef.current = hasUnsavedEdits
 
   const clearPreview = useCallback(() => {
     setPreview(null)
@@ -332,7 +341,8 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
   }, [replaceSource])
 
   const choosePdf = async (): Promise<void> => {
-    if (previewBusy || saveBusy) return
+    // A page still being read belongs to the open file, so it finishes before another can replace it.
+    if (previewBusy || saveBusy || inspectInFlightRef.current) return
     dismissDiscard()
     const invoker = document.activeElement as HTMLElement | null
     const seq = ++chooseSeqRef.current
@@ -349,8 +359,8 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
       // Reopening after Save Copy starts fresh on the original. An unchanged
       // selection during editing keeps the current session and its history.
       const sameSource = source?.name === picked.name && inspectData?.sha256 === loaded.inspection.sha256
-      if (sameSource && (!savedResult || hasUnsavedEdits)) return
-      if (hasUnsavedEdits) {
+      if (sameSource && (!savedResult || hasUnsavedEditsRef.current)) return
+      if (hasUnsavedEditsRef.current) {
         pendingSourceRef.current = picked
         discardInvokerRef.current = invoker
         setDiscardAction({ kind: 'source', source: picked, sha256: loaded.inspection.sha256 })
@@ -482,14 +492,18 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
       const nextText = typeof overrideText === 'string' ? overrideText : paragraphDraft
       const nextAlign =
         overrideAlignment ??
-        (selectedParagraph && selectedParagraph.id === targetPara.id ? alignment : targetPara.alignment)
+        (selectedParagraph && selectedParagraph.id === targetPara.id
+          ? alignment
+          : pendingAlignmentRef.current(targetPara.id) ?? targetPara.alignment)
       const queuedText = pendingTextRef.current(targetPara.id)
-      if (nextText === (queuedText ?? paragraphEditableText(targetPara)) && nextAlign === targetPara.alignment) return
+      const queuedAlign = pendingAlignmentRef.current(targetPara.id)
+      if (nextText === (queuedText ?? paragraphEditableText(targetPara)) &&
+          nextAlign === (queuedAlign ?? targetPara.alignment)) return
       queueOp({
         kind: 'replace_paragraph',
         paragraphId: targetPara.id,
         text: nextText,
-        ...(nextAlign !== targetPara.alignment ? { alignment: nextAlign } : {}),
+        ...(queuedAlign || nextAlign !== targetPara.alignment ? { alignment: nextAlign } : {}),
         ...(approvedSub ? { approvedSubstitution: approvedSub } : {}),
         allowExpandIntoClearSpace: allowExpand
       })
@@ -536,14 +550,15 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
         commitInlineEdit()
       }
       const editable = pendingTextRef.current(para.id) ?? paragraphEditableText(para)
+      const align = pendingAlignmentRef.current(para.id) ?? para.alignment
       inlineAbortRef.current = false
       inlineSessionRef.current = {
         paragraphId: para.id,
         draft: editable,
-        alignment: para.alignment
+        alignment: align
       }
       setParagraphDraft(editable)
-      setAlignment(para.alignment)
+      setAlignment(align)
       setInlineEditId(para.id)
     },
     [commitInlineEdit]
@@ -572,7 +587,7 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
       if (inlineSessionRef.current?.paragraphId !== para.id) {
         setInlineEditId(null)
         setParagraphDraft(pendingTextRef.current(para.id) ?? paragraphEditableText(para))
-        setAlignment(para.alignment)
+        setAlignment(pendingAlignmentRef.current(para.id) ?? para.alignment)
       }
     } else {
       setInlineEditId(null)
