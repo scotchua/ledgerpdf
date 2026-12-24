@@ -14,9 +14,11 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { ApprovalQueue, MAX_WAITING_PER_CONNECTION, type Approval, type ApprovalRequest } from '../src/main/live-approval'
 import { readAgentWriteMode, readPreparerInitials, writeAgentWriteMode, writePreparerInitials } from '../src/main/preferences'
-import { describeLiveChange, normalizeAgentWriteMode, plainText, type LiveApprovalView } from '../src/shared/live-approval'
+import { DAMAGED_CHANGE, describeLiveChange as describeWith, isDamagedBinder, normalizeAgentWriteMode, plainText, type LiveApprovalView } from '../src/shared/live-approval'
 import { LIVE_WRITE_TOOLS, REFUSED_WHEN_LIVE, WRITES_FILE_BEFORE_APPROVAL } from '../src/mcp/live-write-tools'
-import { newSession, type Session } from '../src/renderer/src/session'
+import { addTape, deletePages, newSession, rotatePages, type Session } from '../src/renderer/src/session'
+
+const describeLiveChange = (before: Session, after: Session) => describeWith(before, after, { rotatePages, deletePages })
 
 let passed = 0
 const failures: string[] = []
@@ -184,7 +186,7 @@ function wordChecks(): void {
     any(s).marks = [{ id: 'mk', kind: 'tick', page: 'a', nx: 0, ny: 0 }]
   })
   says('a tape with its amounts', /calculator tape "Rent" on page 3: 2 lines \(\+ 1,200\.00, - 50\.25\)/, (s) => {
-    any(s).tapes = [{ id: 'tp', page: 'c', title: 'Rent', by: 'agent', entries: [{ op: '+', value: 1200 }, { op: '-', value: 50.25 }] }]
+    any(s).tapes = [{ id: 'tp', page: 'c', title: 'Rent', by: 'agent', entries: [{ op: '+', value: 1200, addedBy: 'agent' }, { op: '-', value: 50.25, addedBy: 'agent' }] }]
   })
   says('a status by its label or id', /Set the status of page 1 to "/, (s) => { any(s).statuses = { a: { status: 'reviewed' } } })
   says('reviewer initials', /Set the reviewer initials to "ZZ"/, (s) => { s.reviewer = 'ZZ' })
@@ -198,12 +200,241 @@ function wordChecks(): void {
   says('a part this version has no words for', /Change other binder data \(brandNewPart\)/, (s) => { any(s).brandNewPart = 1 })
   says('an empty change', /No visible change/, () => undefined)
 
+  const flood = (s: Session): void => {
+    any(s).marks = Array.from({ length: 400 }, (_, i) => ({ id: `m${i}`, kind: 'tick', page: 'a', nx: 0, ny: 0, by: 'agent' }))
+    any(s).shapes = Array.from({ length: 400 }, (_, i) => ({ id: `s${i}`, kind: 'rect', page: 'b', by: 'agent' }))
+    any(s).marks.push({ id: 'mine', kind: 'tick', page: 'd', nx: 0, ny: 0, note: 'forged' })
+    any(s).journal = [{ id: 'jx', action: 'x', what: 'not me' }]
+    s.journal!.push({ id: 'jy', action: 'x', what: 'forged entry' } as never)
+    any(s).calculatorMemoryCents = 5
+    s.reviewer = 'ZZ'
+    any(s).brandNewPart = 1
+    s.seq = 0
+  }
+  const flooded = words(flood)
+  for (const [name, expected] of Object.entries({
+    'rewritten history': /Rewrite or remove earlier/, 'an entry recorded as yours': /recorded as yours: "forged entry"/,
+    'an unlabelled mark': /"forged" \(not labelled as agent work\)/, 'the calculator memory': /calculator memory/,
+    'reviewer initials': /reviewer initials/, 'an unknown part': /brandNewPart/, 'reset numbering': /Reset the numbering/,
+    'how many marks are left out': /And \d+ more changes to marks not listed/, 'how many shapes are left out': /And \d+ more changes to shapes not listed/
+  })) check(`a flood of ordinary changes cannot hide ${name}`, expected.test(flooded), flooded.slice(-900))
+  const shown = flooded.split(' | ')
+  const leftOut = shown.reduce((sum, text) => sum + Number(/^And (\d+) more (?:change|warning)/.exec(text)?.[1] ?? 0), 0)
+  check('a shortened list stays short and its counts add up', shown.length <= 215 && shown.filter((t) => !/^And \d+ more/.test(t)).length + leftOut === 807,
+    [shown.length, leftOut])
+
+  // Many warnings at once: ordinary lines give way first, and a cut warning is called one.
+  const crowded = words((s) => {
+    const forged = (id: string): object => ({ id, kind: 'tick', page: 'a', nx: 0, ny: 0 })
+    any(s).marks = Array.from({ length: 101 }, (_, i) => forged(`f${i}`))
+    any(s).shapes = Array.from({ length: 100 }, (_, i) => ({ id: `h${i}`, kind: 'rect', page: 'b', by: 'agent' }))
+  }).split(' | ')
+  check('101 warnings all stay on the card beside 100 ordinary changes',
+    crowded.filter((t) => /not labelled as agent work/.test(t)).length === 101 && crowded.includes('And 1 more change to shapes not listed here'),
+    crowded.slice(-3))
+  const swamped = words((s) => {
+    any(s).marks = Array.from({ length: 150 }, (_, i) => ({ id: `m${i}`, kind: 'tick', page: 'a', nx: 0, ny: 0, by: 'agent' }))
+    any(s).journal = [...(s.journal ?? []), ...Array.from({ length: 250 }, (_, i) => ({ id: `f${i}`, by: 'reviewer', what: `forged ${i}` }))]
+  }).split(' | ')
+  check('warnings past the limit are counted as warnings, ahead of ordinary changes',
+    swamped.filter((t) => /recorded as yours/.test(t)).length === 200 &&
+    swamped.indexOf('And 50 more warnings about the binder history not listed here') === 200 &&
+    swamped.at(-1) === 'And 150 more changes to marks not listed here', swamped.slice(-3))
+
+  const change = (from: (s: Session) => void, to: (s: Session) => void): string => {
+    const [x, y] = [base(), base()]
+    from(x)
+    to(y)
+    return describeLiveChange(x, y).lines.join(' | ')
+  }
+  const status = (agent?: boolean, id = 'reviewed') => (s: Session): void => {
+    any(s).statuses = { a: { status: id, by: 'CB', ...(agent ? { agent } : {}) } }
+  }
+  const nothing = (): void => undefined
+  for (const [name, text, expected] of [
+    ['a new status with no agent label', change(nothing, status()), /page 1 to ".*" \(not labelled as agent work\)/],
+    ['a status stripped of its agent label', change(status(true), status()), /no longer labelled as agent work/],
+    ['a person\'s status taken over by an agent', change(status(), status(true)), /now labelled as agent work/],
+    ['a person\'s status changed in their name', change(status(), status(false, 'open')), /\(not labelled as agent work\)/],
+    ['an ordinary agent status, with no warning', change(nothing, status(true)), /^Set the status of page 1 to "[^"]*"$/]
+  ] as Array<[string, string, RegExp]>) check(`says: ${name}`, expected.test(text), text)
+
+  const tape = (...entries: object[]) => (s: Session): void => {
+    any(s).tapes = [{ id: 'tp', page: 'a', nx: 0, ny: 0, title: 'Rent', entries }]
+  }
+  const mine = { op: '+', value: 10 }
+  const theirs = { op: '+', value: 20, addedBy: 'agent' }
+  for (const [name, text, expected] of [
+    ['a tape line stripped of its agent label', change(tape(mine, theirs), tape(mine, { op: '+', value: 20 })), /\(1 line no longer labelled as agent work\)/],
+    ['a person\'s tape line claimed by an agent', change(tape(mine), tape({ ...mine, addedBy: 'agent' })), /\(1 line now labelled as agent work\)/],
+    ['a new tape line with no agent label', change(tape(mine), tape(mine, { op: '+', value: 5 })), /\(1 new or changed line not labelled as agent work\)/],
+    ['an ordinary agent tape line, with no warning', change(tape(mine), tape(mine, theirs)), /^Change calculator tape "Rent"[^|]*2 lines \(\+ 10\.00, \+ 20\.00\)$/]
+  ] as Array<[string, string, RegExp]>) check(`says: ${name}`, expected.test(text), text)
+
+  // One rule: anything new or changed that is not clearly agent work is a warning.
+  const quiet = (text: string): boolean => !/labelled as agent work/.test(text)
+  const agentTape = (...entries: object[]) => (s: Session): void => {
+    any(s).tapes = [{ id: 'tp', page: 'a', nx: 0, ny: 0, title: 'Rent', by: 'agent', entries }]
+  }
+  const printed = { page: 'a', rect: [0.1, 0.2, 0.3, 0.4], text: '10.00' }
+  const swappedKeys = { text: '10.00', rect: [0.1, 0.2, 0.3, 0.4], page: 'a' }
+  const status2 = (agent: unknown) => (s: Session): void => { any(s).statuses = { a: { status: 'reviewed', agent } } }
+  for (const [name, text, expected] of [
+    ['an unlabelled line inside a new agent tape', change(nothing, agentTape(theirs, mine)), /^Add [^|]*\(1 new or changed line not labelled as agent work\)$/],
+    ['a new tape with no label at all', change(nothing, tape(mine)), /not labelled as agent work/],
+    ['a new unlabelled tape with only labelled lines', change(nothing, tape(theirs)), /^Add [^|]*\(not labelled as agent work\)$/],
+    ['an unlabelled line added to an agent tape', change(agentTape(theirs), agentTape(theirs, mine)), /\(1 new or changed line not labelled/],
+    ['a tape line label that is not exactly agent', change(nothing, agentTape({ ...mine, addedBy: 'Agent' })), /\(1 new or changed line not labelled/],
+    ['a person\'s tape moved', change(tape(mine), (s) => { tape(mine)(s); any(s).tapes[0].nx = 0.5 }), /position or settings[^|]*\(not labelled as agent work\)$/],
+    ['a person\'s tape line removed', change(tape(mine, { op: '+', value: 7 }), tape(mine)), /\(not labelled as agent work\)$/],
+    ['a person\'s tape lines put in another order', change(tape(mine, { op: '+', value: 7 }), tape({ op: '+', value: 7 }, mine)), /\(not labelled as agent work\)$/],
+    ['a stripped line even when its source keys are in another order',
+      change(tape({ ...mine, source: printed, addedBy: 'agent' }), tape({ ...mine, source: swappedKeys })), /\(1 line no longer labelled as agent work\)/],
+    ['a status label that is not exactly true', change(nothing, status2('false')), /not labelled as agent work/],
+    ['a status label of 1', change(nothing, status2(1)), /not labelled as agent work/],
+    ['a person\'s mark edited but left in their name', change(
+      (s) => { any(s).marks = [{ id: 'mk', kind: 'tick', page: 'a', nx: 0, ny: 0, note: 'x' }] },
+      (s) => { any(s).marks = [{ id: 'mk', kind: 'tick', page: 'a', nx: 0, ny: 0, note: 'y' }] }), /^Change [^|]*\(not labelled as agent work\)$/],
+    ['a second item under a used id', change(
+      (s) => { any(s).marks = [{ id: 'mk', kind: 'tick', page: 'a', nx: 0, ny: 0 }] },
+      (s) => { any(s).marks = [0, 1].map(() => ({ id: 'mk', kind: 'tick', page: 'a', nx: 0, ny: 0 })); s.reviewer = 'ZZ' }), /Add tick mark on page 1 \(not labelled/]
+  ] as Array<[string, string, RegExp]>) check(`says: ${name}`, expected.test(text), text)
+
+  const finding = (over: object = {}) => (s: Session): void => {
+    any(s).footingExceptions = [{ id: 'fx', page: 'a', detail: 'Off by 5', created: 'then', actor: 'human', followUps: [], ...over }]
+  }
+  const person = { actor: 'human', by: 'CB', reason: 'ok', at: 'now' }
+  const robot = { ...person, actor: 'agent', run: 'r1' }
+  for (const [name, text, expected] of [
+    ['an exception record filed in a person\'s name', change(nothing, finding()), /not labelled as agent work/],
+    ['an exception closed in a person\'s name', change(finding(), finding({ disposition: { ...person, decision: 'waived' } })), /closing decision is not labelled as agent work/],
+    ['a follow-up filed in a person\'s name', change(finding(), finding({ followUps: [person] })), /\(1 new or changed entry not labelled as agent work\)/],
+    ['two follow-ups filed in a person\'s name', change(finding(), finding({ followUps: [person, person] })), /\(2 new or changed entries not labelled/],
+    ['an earlier follow-up removed', change(finding({ followUps: [person] }), finding()), /earlier entries in it are rewritten or removed/],
+    ['a section sign-off made by an agent', change(nothing, (s) => { any(s).sectionSignoffs = [{ id: 'so' }] }), /Change section sign-offs \(not labelled as agent work\)/],
+    ['an ordinary agent exception, with no warning', change(nothing, finding({ actor: 'agent', run: 'r1' })), /^Add a footing exception record on page 1$/],
+    ['an ordinary agent follow-up and proposal, with no warning',
+      change(finding(), finding({ followUps: [robot], proposals: [{ ...robot, decision: 'resolved' }] })), /^Change the position or settings of a footing exception record on page 1$/],
+    ['a deleted page that had an exception, with no false warning', change(finding(), (s) => {
+      finding({ removedPage: { pageNumber: 1, label: '1' } })(s)
+      s.pages = s.pages.slice(1)
+    }), /^Delete page 1 \| Keep 1 footing exception record from the deleted page$/]
+  ] as Array<[string, string, RegExp]>) check(`says: ${name}`, expected.test(text), text)
+
+  // The note a deleted page leaves on its exceptions must be the one the app writes.
+  const badNote = /footing exception record[^|]*\(its deleted page note is wrong or missing\)/
+  let realDelete = base()
+  for (const actor of ['human', 'agent']) {
+    const without = base()
+    const withFinding = base()
+    finding({ actor })(withFinding)
+    realDelete = deletePages(withFinding, ['a'])
+    // The exception is either there already, or made in the same change that deletes its page.
+    for (const [kind, start] of [['an earlier', withFinding], ['a new', without]] as const) {
+      const real = describeLiveChange(start, realDelete).lines.join(' | ')
+      check(`a real page deletion keeps the note on ${kind} ${actor} exception without a warning about it`,
+        /Delete page 1/.test(real) && !badNote.test(real) && (quiet(real) || (kind === 'a new' && actor === 'human')), real)
+      for (const [name, removedPage] of [
+        ['page number', { pageNumber: 99, label: '1' }], ['page label', { pageNumber: 1, label: 'FAKE' }], ['note at all', undefined]
+      ] as const) {
+        const forgedDelete = structuredClone(realDelete)
+        any(forgedDelete).footingExceptions[0].removedPage = removedPage
+        const text = describeLiveChange(start, forgedDelete).lines.join(' | ')
+        check(`warns when a deleted page leaves ${kind} ${actor} exception the wrong ${name}`, badNote.test(text), text)
+      }
+      const live = structuredClone(withFinding)
+      any(live).footingExceptions[0].removedPage = { pageNumber: 1, label: '1' }
+      const text = describeLiveChange(start, live).lines.join(' | ')
+      check(`warns when ${kind} ${actor} exception says its page is deleted and it is not`, badNote.test(text), text)
+    }
+  }
+
+  // Damaged data is refused whole, and never by a crash.
+  const refusal = (from: (s: Session) => void, to: (s: Session) => void): string => {
+    try {
+      return `accepted: ${change(from, to)}`
+    } catch (error) {
+      return (error as Error).message
+    }
+  }
+  for (const key of ['pages', 'sources', 'marks', 'tapes', 'shapes', 'links', 'bookmarks', 'graphicStamps',
+    'footingExceptions', 'sectionSignoffs', 'statusDefs', 'journal']) {
+    for (const bad of [null, 'text', 7, [], {}]) {
+      const text = refusal(nothing, (s) => { any(s)[key] = [...(any(s)[key] ?? []), bad] })
+      check(`refuses ${JSON.stringify(bad)} in the list of ${key}`, text === DAMAGED_CHANGE, text)
+    }
+    const text = refusal(nothing, (s) => { any(s)[key] = { length: 1 } })
+    check(`refuses ${key} that is not a list`, text === DAMAGED_CHANGE, text)
+  }
+  for (const [name, to] of [
+    ['a follow-up that is not a list', finding({ followUps: { ...person } })],
+    ['proposals that are not a list', finding({ proposals: 'resolved' })],
+    ['a damaged follow-up', finding({ followUps: [null] })],
+    ['a damaged closing decision', finding({ disposition: 'waived' })],
+    ['a damaged tape line', agentTape('20.00' as unknown as object)],
+    ['a tape line with no usable amount', agentTape({ op: '+', value: '20.00', addedBy: 'agent' })],
+    ['a tape with no lines list', (s: Session) => { agentTape()(s); any(s).tapes[0].entries = null }],
+    ['a page status that is not a record', (s: Session) => { any(s).statuses = { a: 'reviewed' } }],
+    ['page statuses in a list', (s: Session) => { any(s).statuses = [] }],
+    ['two pages with one id', (s: Session) => { s.pages = [...s.pages, s.pages[0]] }],
+    ['a page turned by a word', (s: Session) => { any(s).pages[0].rotate = 'left' }]
+  ] as Array<[string, (s: Session) => void]>) {
+    const text = refusal(nothing, to)
+    check(`refuses ${name}`, text === DAMAGED_CHANGE, text)
+  }
+  const mine2 = refusal((s) => { any(s).marks = [null] }, nothing)
+  check('an open binder that is already damaged says so', /open binder holds damaged data/.test(mine2), mine2)
+  const stamped = base()
+  any(stamped).graphicStamps = [{ label: 'Paid', meaning: 'Paid', assetId: 'x' }]
+  check('a stamp design, which has a label and no id, is not called damaged', !isDamagedBinder(stamped))
+  check('a new binder and one with everything on it are not called damaged',
+    !isDamagedBinder(JSON.parse(JSON.stringify(newSession()))) && !isDamagedBinder(JSON.parse(JSON.stringify(realDelete))))
+
+  const reordered = change(tape({ ...mine, source: printed }), tape({ ...mine, source: swappedKeys }, theirs))
+  check('the same line with its keys in another order gives no false warning', quiet(reordered), reordered)
+  const run = (s: Session): Session => ({ ...s, activeRun: 'run_1' })
+  const made = describeLiveChange(base(), addTape(run(base()), { page: 'a', nx: 0, ny: 0, title: 'Rent', entries: [{ op: '+', value: 5 }] }).session).lines.join(' | ')
+  check('a tape made by the app\'s own agent tool gives no warning', /Add calculator tape/.test(made) && quiet(made), made)
+  const byHand = addTape(base(), { page: 'a', nx: 0, ny: 0, entries: [{ op: '+', value: 5 }] }).session.tapes![0]
+  check('a person\'s own tape is never labelled as agent work', byHand.by === undefined && byHand.entries[0].addedBy === undefined, byHand)
+
+  const drawn = base()
+  Object.assign(any(drawn), {
+    marks: [{ id: 'mk', kind: 'tick', page: 'b', nx: 0.137, ny: 0.713 }],
+    shapes: [{ id: 'sh', kind: 'rect', page: 'b', nx: 0.1, ny: 0.2, nx2: 0.33, ny2: 0.47 }],
+    links: [{ id: 'ln', page: 'b', target: 'a', rect: [0.1, 0.2, 0.3, 0.4] }],
+    tapes: [{ id: 'tp', page: 'b', nx: 0.21, ny: 0.37, entries: [{ op: '+', value: 1, source: { ...printed, page: 'b' } }] }]
+  })
+  const once = describeLiveChange(drawn, rotatePages(drawn, ['b'], 90)).lines.join(' | ')
+  const twice = describeLiveChange(drawn, rotatePages(rotatePages(drawn, ['b'], 90), ['b'], 90)).lines.join(' | ')
+  check('turning a page does not warn about each mark that turns with it',
+    once === 'Turn page 2 90 degrees right' && twice === 'Turn page 2 180 degrees right', [once, twice])
+  const shifted = rotatePages(drawn, ['b'], 90)
+  any(shifted).marks[0].nx += 0.01
+  const alsoMoved = describeLiveChange(drawn, shifted).lines.join(' | ')
+  check('a mark moved while its page is turned still warns', /position or settings of tick mark on page 2 \(not labelled/.test(alsoMoved), alsoMoved)
+  const left = rotatePages(drawn, ['b'], 90)
+  any(left).marks = structuredClone(any(drawn).marks)
+  const leftBehind = describeLiveChange(drawn, left).lines.join(' | ')
+  check('a mark left behind when its page is turned still warns', /position or settings of tick mark on page 2 \(not labelled/.test(leftBehind), leftBehind)
+
+  const relabel = (from: string | undefined, to: string | undefined): string => {
+    const make = (by: string | undefined): Session => {
+      const s = base()
+      any(s).marks = [{ id: 'mk', kind: 'tick', page: 'a', nx: 0, ny: 0, ...(by ? { by } : {}) }]
+      return s
+    }
+    return describeLiveChange(make(from), make(to)).lines.join(' | ')
+  }
+  check('says: agent work passed off as the person\'s', /no longer labelled as agent work/.test(relabel('agent', undefined)), relabel('agent', undefined))
+  check('says: the person\'s work claimed by an agent', /now labelled as agent work/.test(relabel(undefined, 'agent')), relabel(undefined, 'agent'))
+
   // Any field of a saved session that changes must produce a line of its own.
   const samples: Record<string, unknown> = {
     sources: [], pages: [], titles: { k: 'x' }, bookmarks: [{ id: 'b', page: 'a', title: 't' }], bookmarkPages: { k: 'b' },
-    marks: [{ id: 'm', page: 'a', kind: 'tick' }], graphicAssets: { a: {} }, graphicStamps: [{ id: 'g' }],
+    marks: [{ id: 'm', page: 'a', kind: 'tick' }], graphicAssets: { a: {} }, graphicStamps: [{ label: 'g' }],
     links: [{ id: 'l', page: 'a', target: 'b' }], reviewer: 'QQ', stamps: ['TB'], legend: { TB: 'trial balance' },
-    tapes: [{ id: 't', page: 'a', entries: [] }], calculatorMemoryCents: 5, footingExceptions: [{ id: 'f' }],
+    tapes: [{ id: 't', page: 'a', entries: [] }], calculatorMemoryCents: 5, footingExceptions: [{ id: 'f', followUps: [] }],
     sectionSignoffs: [{ id: 's' }], shapes: [{ id: 'h', page: 'a', kind: 'rect' }], statusDefs: [{ id: 'z', label: 'Z' }],
     statuses: { a: { status: 'z' } }, statusParts: { label: false }, numbering: { on: true }, handoff: { a: 1 }, cover: { path: 'x' }
   }
@@ -217,6 +448,7 @@ function wordChecks(): void {
   check('every saved field of a session is covered by that check', fields.length > 20 && unsampled.length === 0, unsampled)
 
   check('agent text cannot break or reorder its line', plainText('ok\n\u202eevil\u200b\u0007 x') === 'ok evil x', plainText('ok\n\u202eevil\u200b\u0007 x'))
+  check('the Arabic letter mark is stripped too', plainText('a\u061cb') === 'ab')
   const pages = describeLiveChange(base(), { ...base(), pages: base().pages.slice(1) }).pages
   check('the page of a deletion is offered to look at', pages.some((page) => page.id === 'a' && page.number === 1))
 }

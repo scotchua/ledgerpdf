@@ -36,7 +36,7 @@ import {
   writePreparerInitials
 } from './preferences'
 import { APPROVAL_TIMEOUT_MS, ApprovalQueue, CHANGED, type Approval } from './live-approval'
-import { describeLiveChange, type AgentWriteMode } from '../shared/live-approval'
+import { DAMAGED_CHANGE, describeLiveChange, isDamagedBinder, LIVE_PUSH_UNCONFIRMED, type AgentWriteMode } from '../shared/live-approval'
 import type { LivePushContext } from './live-host'
 import { liveSignoffChange } from '../renderer/src/section-signoff'
 import {
@@ -45,7 +45,7 @@ import {
   readAgentRootsSync,
   writeAgentRoots
 } from '../shared/agent-roots'
-import { toSaved, type Session } from '../renderer/src/session'
+import { deletePages, rotatePages, toSaved, type Session } from '../renderer/src/session'
 import { agentConnectCommand, unstableInstallReason } from '../shared/agent-connect'
 import { readStampLibraryFile, writeStampLibraryFileExclusive } from '../shared/stamp-library-file'
 import type { StampLibrary } from '../shared/stamp-library'
@@ -585,7 +585,9 @@ function askRenderer(
       reject(
         new Error(
           pending?.sent
-            ? 'the binder window did not respond'
+            // The window may have started applying before the timer fired, so
+            // this must not claim that nothing changed.
+            ? kind === 'push' ? LIVE_PUSH_UNCONFIRMED : 'the binder window did not respond'
             : 'the binder window did not become ready'
         )
       )
@@ -599,8 +601,8 @@ function askRenderer(
         ...(focus ? { focus } : {}),
         ...(typeof expectedRevision === 'number' ? { expectedRevision } : {}),
         ...(expectedDocumentId ? { expectedDocumentId } : {}),
-        // The agent is told "did not respond" at the timer below. A window that
-        // wakes up after that must not apply what was already reported as failed.
+        // The agent stops being answered at the timer above. A window that wakes
+        // up late refuses the change instead of applying it unannounced.
         deadline: Date.now() + 14_000
       },
       sent: false,
@@ -717,7 +719,6 @@ async function askPerson(
   if (!from.canWait || expectedRevision === undefined) {
     throw new Error('This agent connection is outdated. Restart the agent, then retry.')
   }
-  if (typeof session !== 'object' || session === null) throw new Error('The agent sent a damaged binder. It was refused.')
   const now = (await askRenderer('pull')) as PulledBinder
   // Refuse now what could not apply anyway, instead of asking a person about it.
   if (now.revision !== expectedRevision || !now.documentId) throw new Error(CHANGED)
@@ -727,7 +728,7 @@ async function askPerson(
   if (!from.connected()) throw new Error('Live access to this binder ended. The change was not applied.')
   const timeoutMs = approvalTimeoutMs()
   const decision = liveApprovals.request({
-    ...describeLiveChange(now.session as Session, session as Session),
+    ...describeLiveChange(now.session as Session, session as Session, { rotatePages, deletePages }),
     connection: from.connection,
     agent: `${from.agent || 'An agent that gave no name'} (connection ${from.connection})`,
     revision: expectedRevision,
@@ -750,6 +751,7 @@ async function applyLivePush(
   from: LivePushContext
 ): Promise<void> {
   // Before a person is asked about it, and before the renderer is asked to draw it.
+  if (isDamagedBinder(session)) throw new Error(DAMAGED_CHANGE)
   let admitted = authorizeSessionSources(session)
   let approval: Approval | undefined
   let documentId: string | undefined

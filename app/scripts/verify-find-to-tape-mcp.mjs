@@ -117,6 +117,7 @@ async function verifyLiveRace(hitId) {
     assert.match(reply.content.map((part) => part.text ?? '').join('\n'), /live binder changed/i)
     assert.equal(revision, 2)
     assert.deepEqual(owned.tapes[0].entries.map((entry) => entry.value), [250, 42])
+    assert(owned.tapes[0].entries.every((entry) => !('addedBy' in entry)), "a person's lines acquired agent attribution")
 
     // A normal Find comparison previews the current tape from a validated
     // printed PDF row. A public agent turn then lands while Save's fresh page
@@ -266,8 +267,7 @@ try {
   const rows = JSON.parse(await call('binder_tape_rows', { tapeId }))
   assert.equal(rows.rows.length, 5)
   assert.equal(Number(rows.rows[0].amount), 250, 'existing $250 line is retained')
-  assert(!('addedBy' in rows.rows[0]), 'legacy/human $250 line acquired agent attribution')
-  assert(rows.rows.slice(1).every((row) => row.addedBy === 'agent'), 'agent-appended rows lack attribution')
+  assert(rows.rows.every((row) => row.addedBy === 'agent'), 'rows the agent created or appended lack attribution')
   assert.equal(rows.rows[1].operation, '+')
   assert.equal(rows.rows[2].operation, '-')
   assert.equal(rows.rows[3].operation, '-')
@@ -300,7 +300,7 @@ try {
   await call('binder_open', { path: saved })
   const reopenedRows = JSON.parse(await call('binder_tape_rows', { tapeId })).rows
   assert.equal(reopenedRows.length, 5, 'reopen retains the existing $250 and four verified lines')
-  assert(!('addedBy' in reopenedRows[0]) && reopenedRows.slice(1).every((row) => row.addedBy === 'agent'),
+  assert(reopenedRows.every((row) => row.addedBy === 'agent'),
     'saved/reopened row attribution was changed')
   await call('binder_add_pdfs', { paths: [source] })
   const imported = [...(await call('binder_status')).matchAll(/^\d+\s+(pg_\d+)\b/gm)].map((match) => match[1]).slice(-2)

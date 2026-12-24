@@ -812,12 +812,12 @@ def _order_page_annots(pdf, page_index: int, new_entries: list[dict], tab_mode: 
 def _set_page_tabs(pdf, page_obj, tab_mode: str, author_set_order: bool) -> None:
     """Say in /Tabs how a reader should step through the page.
 
-    PDF 1.7 offers only /R, /C and /S, none of which means "annotation order", so
-    without /Tabs the order is left to the reader. PDF 2.0 adds /W (widgets in
-    annotation order, then other annotations) and /A (all annotations in array
-    order). /W states the author's order without putting earlier links or notes
-    ahead of the fields; readers that predate it ignore the unknown name and use
-    annotation order. A page's /S is never replaced, so tagged pages stay tagged.
+    PDF 1.7 offers only /R, /C and /S, none of which means "annotation order". The
+    author's order is the /Annots order, so in those files /Tabs is left out, and
+    readers step through the annotations as listed. PDF 2.0 adds /W (widgets in
+    annotation order, then other annotations), which says so outright. It is
+    written only into PDF 2.0 files, because it is not valid in earlier ones.
+    A page's /S is never replaced, so tagged pages stay tagged.
     """
     current = page_obj.get(Name("/Tabs"))
     if current == Name("/S"):
@@ -828,8 +828,17 @@ def _set_page_tabs(pdf, page_obj, tab_mode: str, author_set_order: bool) -> None
         page_obj[Name("/Tabs")] = Name("/C")
     elif tab_mode == "structure" and Name("/StructTreeRoot") in pdf.Root:
         page_obj[Name("/Tabs")] = Name("/S")
-    elif current is None or (author_set_order and current in (Name("/R"), Name("/C"))):
-        page_obj[Name("/Tabs")] = Name("/W")
+    elif _is_pdf_2(pdf):
+        if current is None or (author_set_order and current in (Name("/R"), Name("/C"))):
+            page_obj[Name("/Tabs")] = Name("/W")
+    elif author_set_order and current in (Name("/R"), Name("/C")):
+        del page_obj[Name("/Tabs")]
+
+
+def _is_pdf_2(pdf) -> bool:
+    """The catalog can state a later version than the first line of the file."""
+    return any(str(version).lstrip("/").startswith("2.")
+               for version in (pdf.pdf_version, pdf.Root.get(Name("/Version"), "")))
 
 
 def _build(pdf, acro, rows: list[dict], tab_mode: str = "explicit", *, explicit_tab_mode_requested: bool = False) -> dict[int, list[str]]:
@@ -1100,6 +1109,11 @@ def _build(pdf, acro, rows: list[dict], tab_mode: str = "explicit", *, explicit_
         expected_page_tab_names[p_idx] = _order_page_annots(
             pdf, p_idx, entries, tab_mode, author_set_order=author_set_order
         )
+    if not _is_pdf_2(pdf):
+        # An earlier version wrote /W into these files too, so pages with no new field are cleaned as well.
+        for page in pdf.pages:
+            if page.obj.get(Name("/Tabs")) == Name("/W"):
+                del page.obj[Name("/Tabs")]
 
     calc_rows = [r for r in rows if r["calculation"] is not None]
     if calc_rows:
