@@ -200,6 +200,7 @@ import {
 } from '../renderer/src/session'
 import type { BinderPage, TapeSource } from '../renderer/src/session'
 import { recordFootingException } from '../renderer/src/footing-exceptions'
+import { centerOnPage, noteLayout } from '../renderer/src/mark-layout'
 import { tapeExport } from '../renderer/src/tape-export'
 import {
   addCalculatorMemory, clearCalculatorMemory, readCalculatorMemory,
@@ -4724,6 +4725,12 @@ registerTool(
         `a ${kind} needs two DIFFERENT corners — got (${nx}, ${ny}) to (${nx2}, ${ny2}), which has no area`
       )
     }
+    if (kind === 'textbox') {
+      const size = pageSize(session.pages.find((p) => p.id === pageId)!)
+      if (!noteLayout(body!, nx, ny, nx2, ny2, size.w, size.h).fitsPage) {
+        return fail('This text note has more words than the page can hold. Shorten it or split it into two notes.')
+      }
+    }
     mutating('draw', `Drew ${kind} on ${pageId}`)
     focus(pageId)
     const res = addShape(session, {
@@ -4967,6 +4974,11 @@ registerTool(
   async ({ pageId, nx, ny, entries, title }) => {
     if (!session.pages.some((p) => p.id === pageId)) return fail(`unknown page id: ${pageId}`)
     const lines = entries.map((e) => toTapeEntry(e as never))
+    const page = pageSize(session.pages.find((p) => p.id === pageId)!)
+    const card = tapeSize({ id: '', page: pageId, nx, ny, entries: lines, created: '', author: '', ...(title ? { title } : {}) })
+    if (card.w > page.w || card.h > page.h) {
+      return fail('This calculator tape is larger than the page, so amounts would be cut off. Split it into shorter tapes.')
+    }
     mutating(
       'add_tape',
       `Tape on ${pageId}${title ? ` ("${title}")` : ''}: ${lines.length} line(s), total ${formatAmount(tapeTotal(lines))}`
@@ -6499,11 +6511,16 @@ registerTool(
         ...(boundStated ? { statedSource: boundStated } : {}),
         ...(requestId ? { requestId, requestDigest } : {}) } }
     const dimensions = pageSize(session.pages.find((page) => page.id === pageId)!)
-    const tapeHeight = tapeSize({ ...tapeDraft, id: '', created: '', author: '' }).h
+    const card = tapeSize({ ...tapeDraft, id: '', created: '', author: '' })
+    if (card.w > dimensions.w || card.h > dimensions.h) {
+      return fail('This calculator tape is larger than the page, so amounts would be cut off. Foot a shorter column.')
+    }
+    // The tape is drawn whole on the page, so the stamp goes by where it really sits.
+    const drawnAt = centerOnPage(nx, ny, card.w, card.h, dimensions.w, dimensions.h)
     const stampSize = 20
-    const offset = (tapeHeight / 2 + stampSize / 2 + 4) / dimensions.h
-    const above = ny - offset
-    const below = ny + offset
+    const offset = (card.h / 2 + stampSize / 2 + 4) / dimensions.h
+    const above = drawnAt.ny - offset
+    const below = drawnAt.ny + offset
     const halfStamp = stampSize / (2 * dimensions.h)
     const stampNy = above >= halfStamp ? above : below <= 1 - halfStamp ? below : null
     if (stampNy === null) return fail('No room for the footing stamp above or below this tape. Choose a clearer position or a shorter column.')
@@ -6522,14 +6539,14 @@ registerTool(
 
     if (foots) {
       session = addMark(session, {
-        page: pageId, kind: 'text', nx, ny: stampNy, size: stampSize, text: 'F',
+        page: pageId, kind: 'text', nx: drawnAt.nx, ny: stampNy, size: stampSize, text: 'F',
         note: `${label} — footed to ${formatCents(sum)}`
       }).session
     } else {
       const detail = `${label} — DOES NOT FOOT. The ${parts.length} lines add to ${formatCents(sum)}, ` +
         `the page states ${formatCents(stated)}. Difference ${formatCents(diff)}.`
       const marked = addMark(session, {
-        page: pageId, kind: 'note', nx, ny: stampNy, size: stampSize,
+        page: pageId, kind: 'note', nx: drawnAt.nx, ny: stampNy, size: stampSize,
         note: detail
       })
       const finding = recordFootingException(marked.session, { page: pageId, tapeId: tape.id, markId: marked.id, detail })

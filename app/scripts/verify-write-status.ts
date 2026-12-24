@@ -20,6 +20,12 @@ for (const error of ['source changed since import: <x>', 'Error: ValueError: sou
   assert.equal(writeFailureStatus(false, error), `Save failed — ${error}`)
 }
 
+// A mark too large for its page is explained without the Python class name.
+assert.equal(writeFailureStatus(true, 'ValueError: The calculator tape on page 3 is larger than the page. Split it.'),
+  'Copy failed. The calculator tape on page 3 is larger than the page. Split it.')
+assert.equal(writeFailureStatus(true, 'ValueError: The text note on page 12 has more words than the page can hold.'),
+  'Copy failed. The text note on page 12 has more words than the page can hold.')
+
 // Generic errors pass through unchanged.
 assert.equal(writeFailureStatus(false, 'disk is full'), 'Save failed — disk is full')
 assert.equal(writeFailureStatus(true, 'disk is full'), 'Copy failed — disk is full')

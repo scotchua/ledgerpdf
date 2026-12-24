@@ -1277,12 +1277,20 @@ button.link {
   overflow: hidden;
 }
 
+/* A note at rest: the export's own line breaks, never the browser's. */
+.shape-lines {
+  position: absolute;
+  overflow: visible;
+  white-space: pre;
+  pointer-events: none;
+}
+
 .shape-text.is-editing {
   cursor: text;
 }
 
 .shape-text:focus {
-  background: rgb(255 255 255 / 0.65);
+  background: #fff;
 }
 
 /* colour: one button and a popover, not six inline swatches */

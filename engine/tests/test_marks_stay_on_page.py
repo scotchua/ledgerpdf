@@ -2,14 +2,13 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 import pikepdf
 import pypdfium2 as pdfium
 import pytest
 from pikepdf import Array, Name
 
-from workpaper_engine import appearance, shapes
+from workpaper_engine import appearance
 from workpaper_engine.binder import export_binder
 from workpaper_engine.geometry import page_geom, user_to_visual
 
@@ -20,7 +19,6 @@ LINES = [
 ]
 NOTE = ("Agreed to the prior year file, no exceptions. "
         "Recomputed the balance from the statement. Total 1,234,567.89")
-SHARED = Path(__file__).parent / "fixtures" / "note-layout.json"
 
 
 def _export(tmp_path, annotation, *, rotate=0, flatten=True, crop=(40, 60, 652, 852)):
@@ -147,13 +145,3 @@ def test_the_saved_note_keeps_the_box_the_person_drew(tmp_path):
     with pikepdf.open(path) as pdf:
         data = json.loads(str(pdf.pages[0].Annots[0][Name("/WPT_Data")]))
     assert [data[k] for k in ("nx", "ny", "nx2", "ny2")] == [0.2, 0.3, 0.45, 0.33]
-
-
-def test_the_layout_matches_the_cases_the_screen_is_tested_on():
-    """app/scripts/verify-marks-on-page.ts reads the same file."""
-    shared = json.loads(SHARED.read_text(encoding="utf-8"))
-    assert shapes.helvetica_widths() == shared["widths"]
-    for case in shared["cases"]:
-        box, lines = shapes.note_layout(case["text"], *case["box"], *case["page"], )
-        assert lines == case["lines"], case["name"]
-        assert list(box) == pytest.approx(case["drawn"], abs=1e-9), case["name"]

@@ -128,9 +128,9 @@ def note_layout(
     """The box a note is drawn in, normalized, and its lines.
 
     A box that holds its words stays as the person drew it. One that is too
-    small grows down, then up from the bottom edge, and only gets wider when a
-    single character would not fit. Mirrors `noteLayout` in the app's
-    mark-layout.ts.
+    small grows down, then up from the bottom edge. It gets wider only when a
+    single character would not fit or the lines would run past the page.
+    Mirrors `noteLayout` in the app's mark-layout.ts.
     """
     x0, x1, y0, y1 = min(nx, nx2), max(nx, nx2), min(ny, ny2), max(ny, ny2)
     text = _note_text(text)
@@ -141,10 +141,17 @@ def note_layout(
     if (x1 - x0) * page_w < need_w:
         x1 = min(1.0, x0 + need_w / page_w)
         x0 = x1 - need_w / page_w
-    lines = wrap_text(text, (x1 - x0) * page_w - 2 * TEXTBOX_PAD)
-    used_h = TEXTBOX_PAD + TEXTBOX_FONT_SIZE + (len(lines) - 1) * TEXTBOX_LINE_HEIGHT + TEXTBOX_DESCENT
-    if (y1 - y0) * page_h < used_h:
+    while True:
+        lines = wrap_text(text, (x1 - x0) * page_w - 2 * TEXTBOX_PAD)
+        used_h = TEXTBOX_PAD + TEXTBOX_FONT_SIZE + (len(lines) - 1) * TEXTBOX_LINE_HEIGHT + TEXTBOX_DESCENT
         need_h = (len(lines) * TEXTBOX_LINE_HEIGHT + 2 * TEXTBOX_PAD) / page_h
+        fits = (y1 - y0) * page_h >= used_h
+        if fits or need_h <= 1 or x1 - x0 >= 1:
+            break
+        wider = min(1.0, (x1 - x0) * 2)
+        x1 = min(1.0, x0 + wider)
+        x0 = x1 - wider
+    if not fits:
         y0 = max(0.0, min(y0, 1 - need_h))
         y1 = y0 + need_h
     return (x0, y0, x1, y1), lines

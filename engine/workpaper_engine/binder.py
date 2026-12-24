@@ -41,7 +41,7 @@ from pikepdf import Array, Dictionary, Name, OutlineItem
 from . import appearance, documents, graphic_stamps, images, native_links, outline_dest, session_store, sheets, shapes, status
 from .bookmark_index import append_bookmark_index, plan_index
 from .page_labels import write_page_labels
-from .geometry import PageGeom, page_geom, visual_to_user
+from .geometry import PageGeom, center_on_page, page_geom, visual_to_user
 from .probe import fingerprint_file, sanitize_text
 
 
@@ -845,6 +845,8 @@ def export_binder(spec: dict) -> dict:
                 page_obj = page.obj
                 geom = _page_geom(page_obj)
                 nm = f"wpt-{a['kind']}-{i:04d}"
+                if flatten:
+                    _refuse_cut_off(geom, a, idx + 1)
                 if a["kind"] in ("tick", "cross", "text", "note", "conn", "date"):
                     annot = appearance.make_mark(out, geom, a, nm)
                 elif a["kind"] == "graphic":
