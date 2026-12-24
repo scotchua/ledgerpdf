@@ -18,7 +18,7 @@ import { readFile } from 'node:fs/promises'
 import { connect, type Socket } from 'node:net'
 import { liveEndpointFile } from '../shared/live-endpoint'
 import type { Session } from '../renderer/src/session'
-import type { AgentWriteMode } from '../shared/live-approval'
+import { LIVE_PUSH_UNCONFIRMED, type AgentWriteMode } from '../shared/live-approval'
 import type { SessionOwner } from './server'
 
 interface Reply {
@@ -98,7 +98,7 @@ class LiveLink {
         this.held.delete(id)
         reject(new Error(message))
       }
-      let timer = setTimeout(() => giveUp('the binder window did not respond'), 20_000)
+      let timer = setTimeout(() => giveUp(verb === 'push' ? LIVE_PUSH_UNCONFIRMED : 'the binder window did not respond'), 20_000)
       this.waiting.set(id, (reply) => {
         clearTimeout(timer)
         this.held.delete(id)
