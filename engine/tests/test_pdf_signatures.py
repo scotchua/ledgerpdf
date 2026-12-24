@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 
 import pikepdf
 from pikepdf import Array, Dictionary, Name
@@ -28,14 +29,13 @@ def _make_base_pdf(path: Path) -> None:
 
 
 def _pdfsig_required() -> bool:
-    return (
-        os.environ.get("CI", "").lower() in ("1", "true")
-        or os.environ.get("WPT_REQUIRE_PDFSIG", "").lower() in ("1", "true")
-    )
+    # The Windows build of Poppler has no pdfsig, so Linux and macOS CI do the independent check.
+    in_ci = os.environ.get("CI", "").lower() in ("1", "true") and sys.platform != "win32"
+    return in_ci or os.environ.get("WPT_REQUIRE_PDFSIG", "").lower() in ("1", "true")
 
 
 def _run_pdfsig_required(pdf_path: Path) -> str | None:
-    """Run Poppler pdfsig -nocert; fail instead of skipping when CI or WPT_REQUIRE_PDFSIG=1."""
+    """Run Poppler pdfsig -nocert; fail instead of skipping in Linux or macOS CI, or when WPT_REQUIRE_PDFSIG=1."""
     pdfsig = shutil.which("pdfsig")
     if not pdfsig:
         if _pdfsig_required():

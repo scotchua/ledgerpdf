@@ -163,9 +163,12 @@ def test_sign1a_parent_sig_field_with_widget_child_detected_once_and_countersign
     assert r2["validation"]["allIntegritiesValid"] is True
     assert r2["validation"]["signatures"][0]["fieldName"] == "ParentSigField"
 
-    sig_out = _pdfsig_required(out)
-    if sig_out is not None:
-        assert sig_out.count("Signature is Valid.") == 2, sig_out
+    src_out, sig_out = _pdfsig_required(src), _pdfsig_required(out)
+    if src_out is not None and sig_out is not None:
+        before = src_out.count("Signature is Valid.")
+        # Older Poppler (22.02 on the Linux runner) reports a value held by the parent field as not signed.
+        assert before == 1 or "signature form field is not signed" in src_out, src_out
+        assert sig_out.count("Signature is Valid.") == before + 1, sig_out
 
 
 def test_sign1a_unaccounted_signature_data_warns_in_validation_and_never_says_unsigned(tmp_path: Path):
