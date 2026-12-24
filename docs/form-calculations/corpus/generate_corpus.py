@@ -52,7 +52,7 @@ def _make_background(path: Path, title: str, rows: list[tuple[str, float]]) -> s
     c.setFont("Helvetica-Bold", 14)
     c.drawString(72, 742, title)
     c.setFont("Helvetica", 10)
-    c.drawString(72, 724, "Synthetic LedgerPDF FORM-05 corpus fixture — no real taxpayer data.")
+    c.drawString(72, 724, "Synthetic LedgerPDF FORM-05 corpus fixture, no real taxpayer data.")
     c.setFont("Helvetica", 11)
     for label, top_frac in rows:
         y = 792 * (1 - top_frac) - 12
@@ -216,11 +216,11 @@ def main() -> int:
                 {"kind": "text", "name": "qty_1", "page_number": 1, "rect": [0.46, 0.135, 0.28, 0.03], "format": INT0, "default_value": "12"},
                 {"kind": "text", "name": "price_1", "page_number": 1, "rect": [0.46, 0.185, 0.28, 0.03], "format": CUR2, "default_value": "149.95"},
                 {"kind": "text", "name": "line1_total", "page_number": 1, "rect": [0.46, 0.235, 0.28, 0.03], "format": CUR2, "read_only": True, "allow_override": False,
-                 "calculation": {"op": "product", "fields": ["qty_1", "price_1"], "blank_mode": "skip"}},
+                 "calculation": {"op": "product", "fields": ["qty_1", "price_1"], "blank_mode": "zero"}},
                 {"kind": "text", "name": "qty_2", "page_number": 1, "rect": [0.46, 0.315, 0.28, 0.03], "format": INT0, "default_value": "-2"},
                 {"kind": "text", "name": "price_2", "page_number": 1, "rect": [0.46, 0.365, 0.28, 0.03], "format": CUR2, "default_value": "62.75"},
                 {"kind": "text", "name": "line2_total", "page_number": 1, "rect": [0.46, 0.415, 0.28, 0.03], "format": CUR2_PARENS, "read_only": True, "allow_override": False,
-                 "calculation": {"op": "product", "fields": ["qty_2", "price_2"], "blank_mode": "skip"}},
+                 "calculation": {"op": "product", "fields": ["qty_2", "price_2"], "blank_mode": "zero"}},
                 {"kind": "text", "name": "invoice_total", "page_number": 1, "rect": [0.46, 0.495, 0.28, 0.03], "format": CUR2, "read_only": True, "allow_override": False,
                  "calculation": {"op": "sum", "fields": ["line1_total", "line2_total"], "blank_mode": "zero"}},
             ],
@@ -258,7 +258,7 @@ def main() -> int:
                 {"kind": "text", "name": "tentative_ded", "page_number": 1, "rect": [0.46, 0.315, 0.28, 0.03], "format": CUR2, "default_value": "18450.56"},
                 {"kind": "text", "name": "statutory_cap", "page_number": 1, "rect": [0.46, 0.365, 0.28, 0.03], "format": CUR2, "default_value": "15000.00"},
                 {"kind": "text", "name": "allowed_ded", "page_number": 1, "rect": [0.46, 0.415, 0.28, 0.03], "format": CUR2, "read_only": True, "allow_override": False,
-                 "calculation": {"op": "formula", "expression": "MIN(tentative_ded, statutory_cap)", "blank_mode": "skip"}},
+                 "calculation": {"op": "formula", "expression": "MIN(tentative_ded, statutory_cap)", "blank_mode": "zero"}},
                 {"kind": "text", "name": "base_amt", "page_number": 1, "rect": [0.46, 0.495, 0.28, 0.03], "format": CUR2, "default_value": "100.55"},
                 {"kind": "text", "name": "carryover", "page_number": 1, "rect": [0.46, 0.545, 0.28, 0.03], "format": CUR2},
                 {"kind": "text", "name": "ded_total", "page_number": 1, "rect": [0.46, 0.595, 0.28, 0.03], "format": CUR2, "read_only": True, "allow_override": False,

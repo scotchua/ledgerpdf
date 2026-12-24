@@ -153,7 +153,24 @@ def run_author_flow(page, src: Path, out_authored: Path):
     draft_txt = draft_panel.get_by_test_id('form-author-draft-result').inner_text()
     assert '$350.00' in draft_txt and '1.01%' in draft_txt
     assert not out_authored.exists(), 'Draft fill test must not write to disk'
+    status = draft_panel.get_by_test_id('form-author-acrobat-calc-status')
+    assert 'LedgerPDF only' in status.inner_text()
     draft_panel.get_by_role('button', name='Return to editor').click()
+
+    # 6b. A person can make the total recalculate in Acrobat with the two controls the reasons name.
+    override = panel.get_by_label('Allow transparent manual override when filling')
+    panel.locator('#form-author-field-list button[data-draft-edit]').filter(has_text='total_rev').click()
+    panel.locator('#form-author-calc-blank').select_option('zero')
+    override.uncheck()
+    panel.locator('#form-author-test-draft').click()
+    draft_panel.locator('#form-author-run-draft').click()
+    status.wait_for(timeout=30000)
+    assert 'Acrobat & LedgerPDF' in status.inner_text(), status.inner_text()
+    draft_panel.get_by_role('button', name='Return to editor').click()
+    # Put the total back, because the fill steps below test a manual override.
+    panel.locator('#form-author-field-list button[data-draft-edit]').filter(has_text='total_rev').click()
+    panel.locator('#form-author-calc-blank').select_option('skip')
+    override.check()
 
     # 7. Preview -> Change fields -> Preview -> Save
     panel.locator('#form-author-preview').click()

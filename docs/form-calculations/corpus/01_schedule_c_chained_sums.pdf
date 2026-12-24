@@ -4,7 +4,7 @@
 << /AcroForm 3 0 R /PageMode /UseNone /Pages 4 0 R /Type /Catalog >>
 endobj
 2 0 obj
-<< /Author (anonymous) /CreationDate (D:20261223220246-08'00') /Creator (anonymous) /Keywords () /ModDate (D:20261223220246-08'00') /Producer (ReportLab PDF Library - \(opensource\)) /Subject (unspecified) /Title (01 - Synthetic Schedule C Chained Sums) /Trapped /False >>
+<< /Author (anonymous) /CreationDate (D:20261223221500-08'00') /Creator (anonymous) /Keywords () /ModDate (D:20261223221500-08'00') /Producer (ReportLab PDF Library - \(opensource\)) /Subject (unspecified) /Title (01 - Synthetic Schedule C Chained Sums) /Trapped /False >>
 endobj
 3 0 obj
 << /CO [ 5 0 R 6 0 R 7 0 R ] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 8 0 R >> >> /Fields [ 9 0 R 10 0 R 5 0 R 11 0 R 12 0 R 13 0 R 6 0 R 14 0 R 7 0 R ] /LedgerCalc ({"fields":{"combined_total":{"allow_override":false,"calculation":{"blank_mode":"zero","dependencies":["gross_income","total_expenses","opt_credit"],"fields":["gross_income","total_expenses","opt_credit"],"op":"sum","rounding":"half_up"},"format":{"currency_symbol":"$","decimals":2,"kind":"currency","negative_style":"minus","rounding":"half_up","thousands_sep":true},"kind":"text","overridden":false},"gross_income":{"allow_override":false,"calculation":{"blank_mode":"zero","dependencies":["wages","interest"],"fields":["wages","interest"],"op":"sum","rounding":"half_up"},"format":{"currency_symbol":"$","decimals":2,"kind":"currency","negative_style":"minus","rounding":"half_up","thousands_sep":true},"kind":"text","overridden":false},"interest":{"format":{"currency_symbol":"$","decimals":2,"kind":"currency","negative_style":"minus","rounding":"half_up","thousands_sep":true},"kind":"text"},"neg_adj":{"format":{"currency_symbol":"$","decimals":2,"kind":"currency","negative_style":"minus","rounding":"half_up","thousands_sep":true},"kind":"text"},"opt_credit":{"format":{"currency_symbol":"$","decimals":2,"kind":"currency","negative_style":"minus","rounding":"half_up","thousands_sep":true},"kind":"text"},"rent":{"format":{"currency_symbol":"$","decimals":2,"kind":"currency","negative_style":"minus","rounding":"half_up","thousands_sep":true},"kind":"text"},"supplies":{"format":{"currency_symbol":"$","decimals":2,"kind":"currency","negative_style":"minus","rounding":"half_up","thousands_sep":true},"kind":"text"},"total_expenses":{"allow_override":false,"calculation":{"blank_mode":"zero","dependencies":["rent","supplies","neg_adj"],"fields":["rent","supplies","neg_adj"],"op":"sum","rounding":"half_up"},"format":{"currency_symbol":"$","decimals":2,"kind":"currency","negative_style":"parens","rounding":"half_up","thousands_sep":true},"kind":"text","overridden":false},"wages":{"format":{"currency_symbol":"$","decimals":2,"kind":"currency","negative_style":"minus","rounding":"half_up","thousands_sep":true},"kind":"text"}},"tab_order_mode":"explicit","version":1}) >>
@@ -117,12 +117,12 @@ xœ=A
 endstream
 endobj
 25 0 obj
-<< /Length 348 /Filter /FlateDecode >>
+<< /Length 346 /Filter /FlateDecode >>
 stream
-xœ}’_OÂ0Åßù÷ŒÔµìï£"Ãf|á¥lnİÒu¾½µ5¢–%KvsÎïœÛ•‚£jŞi	ğÀİ”elºÄ…d“¤gæLOÌÜ'áyN¿ƒÀÕ¾ú…!Ä'¡ö¨òâtY[ Œa¼ç¹Àâ¶l ¹ùÁëXÇàÙe8süÌc¶Cùò8…érµ:¤•¬Û¶ùQµaÍX ¢‰¼ Å5?¡„Œ+N.„S>"—ã}?"Ô®÷Æwø¯ıo!‹ˆg…3¡Pb£®j½0"‘Õ>Éªi`&ÒªÔÅûñëb=¸îé_ß
-Åu¾¹$´º¸­ë"ïèízaVûŒ;®ò„ûìĞ6ªìŒ ñ­-©”>çÉ±FÑ`c—¸…šKıİ±Ì(ğ‰c	ËZå•Ğs°Æl
-.Ş» ,$o ãªÜ˜f»˜
-~]º?~è}$Â
+xœ}’QOÂ0…ßù÷QÔµlc{TCbØŒ/¼”íÃ­[ÚÎÀ¿·¶FÔ iÒ¤7ç|çŞ¶<³¨İ³
+à!…»	Ê İ õ‰éÆiÇÖ™©ØzH¢S~#††¾ñUpãQèCrz‡ºÈ Év˜·%ÂF;^Ì!i+Õ…téíŞÄzÏÎÃ™oá'îó-Ê—Ç	LËyß «eÓ*ØİJì¨A"/AóCÃ(!çš“3ÁÔÈùè0Œ	u£½ñ-şëü·Å$pÂ©Ğ(Qé‹Ú ŠIì´O²V
+¦"«+„ÕMò:_u/ûæY"ë[¢¸Ì÷cŸDN—´MSWúöƒ€0§}Æ-×ÅÂ}¾o•®®FĞ€„Î–ÖÚÜóøĞ P¨Ü=h¸4ç+Ã†!ñaÑè¢r
+6˜uÉÅû5 ‹HZÀ¨®Öös¹^l}}¸?~è|3yÁ+
 endstream
 endobj
 26 0 obj
@@ -162,10 +162,10 @@ xref
 0000009665 00000 n 
 0000009988 00000 n 
 0000010272 00000 n 
-0000010693 00000 n 
-0000010737 00000 n 
-0000010845 00000 n 
-trailer << /Info 2 0 R /Root 1 0 R /Size 29 /ID [<7431b8eafe9089140b821466ab17076d><224f89ffcf22d3dbd53a8f1946c2d7cc>] >>
+0000010691 00000 n 
+0000010735 00000 n 
+0000010843 00000 n 
+trailer << /Info 2 0 R /Root 1 0 R /Size 29 /ID [<8d1d26d4e5254b0c6077c9fb040cba3b><b33f4a26721599d5f82c48be4829de92>] >>
 startxref
-10958
+10956
 %%EOF

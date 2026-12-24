@@ -4,7 +4,7 @@
   "forms": [
     {
       "filename": "01_schedule_c_chained_sums.pdf",
-      "sha256": "a49fee7352dc28801302df3d5a7cedcbb424080a0bfc8097fb28f9da3aaa2902",
+      "sha256": "80aef72eaa4581a89b6f90fe5108743d0130a0ebd5219c3c53986d7d6ea25cbe",
       "title": "01 - Synthetic Schedule C Chained Sums",
       "fields": [
         {
@@ -243,21 +243,21 @@
           "acrobat_recalculates": true,
           "action": "AFSimple_Calculate(\"SUM\", new Array(\"wages\", \"interest\"));",
           "label": "Acrobat & LedgerPDF",
-          "reason": "Recalculates in Adobe Acrobat using standard AFSimple_Calculate."
+          "reason": "Acrobat recalculates this field too."
         },
         {
           "name": "total_expenses",
           "acrobat_recalculates": true,
           "action": "AFSimple_Calculate(\"SUM\", new Array(\"rent\", \"supplies\", \"neg_adj\"));",
           "label": "Acrobat & LedgerPDF",
-          "reason": "Recalculates in Adobe Acrobat using standard AFSimple_Calculate."
+          "reason": "Acrobat recalculates this field too."
         },
         {
           "name": "combined_total",
           "acrobat_recalculates": true,
           "action": "AFSimple_Calculate(\"SUM\", new Array(\"gross_income\", \"total_expenses\", \"opt_credit\"));",
           "label": "Acrobat & LedgerPDF",
-          "reason": "Recalculates in Adobe Acrobat using standard AFSimple_Calculate."
+          "reason": "Acrobat recalculates this field too."
         }
       ],
       "checklist_edit": {
@@ -277,7 +277,7 @@
     },
     {
       "filename": "02_invoice_exact_product_and_total.pdf",
-      "sha256": "1988c780d5882092973e41b04b4dd63a450f53f1f391e6e26b3bfbf67e5cf4a9",
+      "sha256": "a482e77beebd457ea1df926fe564f6e6ef7f8568230f7fb080e5bc62b15d941a",
       "title": "02 - Synthetic Invoice Exact Product & Total",
       "fields": [
         {
@@ -343,7 +343,7 @@
               "qty_1",
               "price_1"
             ],
-            "blank_mode": "skip"
+            "blank_mode": "zero"
           }
         },
         {
@@ -409,7 +409,7 @@
               "qty_2",
               "price_2"
             ],
-            "blank_mode": "skip"
+            "blank_mode": "zero"
           }
         },
         {
@@ -471,21 +471,21 @@
           "acrobat_recalculates": true,
           "action": "AFSimple_Calculate(\"PRD\", new Array(\"qty_1\", \"price_1\"));",
           "label": "Acrobat & LedgerPDF",
-          "reason": "Recalculates in Adobe Acrobat using standard AFSimple_Calculate."
+          "reason": "Acrobat recalculates this field too."
         },
         {
           "name": "line2_total",
           "acrobat_recalculates": true,
           "action": "AFSimple_Calculate(\"PRD\", new Array(\"qty_2\", \"price_2\"));",
           "label": "Acrobat & LedgerPDF",
-          "reason": "Recalculates in Adobe Acrobat using standard AFSimple_Calculate."
+          "reason": "Acrobat recalculates this field too."
         },
         {
           "name": "invoice_total",
           "acrobat_recalculates": true,
           "action": "AFSimple_Calculate(\"SUM\", new Array(\"line1_total\", \"line2_total\"));",
           "label": "Acrobat & LedgerPDF",
-          "reason": "Recalculates in Adobe Acrobat using standard AFSimple_Calculate."
+          "reason": "Acrobat recalculates this field too."
         }
       ],
       "checklist_edit": {
@@ -505,7 +505,7 @@
     },
     {
       "filename": "03_percent_rounding_and_cap.pdf",
-      "sha256": "04d7ab4d976cf8ab7f4067203ef0290c9cc9ef8f4ef5ce86d34b3c8889941d5a",
+      "sha256": "bdd317dda27293f2877aa1a1492d627430bcc9ed65cc2ba9986dc254f5194af4",
       "title": "03 - Synthetic Percent, Rounding & MIN Cap",
       "fields": [
         {
@@ -625,7 +625,7 @@
           "calculation": {
             "op": "formula",
             "expression": "MIN(tentative_ded, statutory_cap)",
-            "blank_mode": "skip"
+            "blank_mode": "zero"
           }
         },
         {
@@ -732,14 +732,14 @@
           "acrobat_recalculates": true,
           "action": "AFSimple_Calculate(\"MIN\", new Array(\"tentative_ded\", \"statutory_cap\"));",
           "label": "Acrobat & LedgerPDF",
-          "reason": "Recalculates in Adobe Acrobat using standard AFSimple_Calculate."
+          "reason": "Acrobat recalculates this field too."
         },
         {
           "name": "ded_total",
           "acrobat_recalculates": true,
           "action": "AFSimple_Calculate(\"SUM\", new Array(\"allowed_ded\", \"base_amt\", \"carryover\"));",
           "label": "Acrobat & LedgerPDF",
-          "reason": "Recalculates in Adobe Acrobat using standard AFSimple_Calculate."
+          "reason": "Acrobat recalculates this field too."
         }
       ],
       "checklist_edit": {
@@ -757,7 +757,7 @@
     },
     {
       "filename": "04_ledgerpdf_only_tax_worksheet.pdf",
-      "sha256": "c2a1701b84e4f27c6e2c10f36cfceff5717e32e0fdb6bde895f87ae9f206c5aa",
+      "sha256": "32db1d8d9005ecd2e7ac139b230ce6b753328ba47baf0dc31996311e50b71816",
       "title": "04 - Synthetic LedgerPDF-Only Tax Worksheet",
       "fields": [
         {
@@ -975,28 +975,28 @@
           "acrobat_recalculates": false,
           "action": null,
           "label": "LedgerPDF only",
-          "reason": "Operation 'if_blank' has no exact standard Acrobat AFSimple_Calculate equivalent; LedgerPDF computes it."
+          "reason": "Acrobat has no standard calculation that matches 'if_blank', so only LedgerPDF computes it."
         },
         {
           "name": "net_income",
           "acrobat_recalculates": false,
           "action": null,
           "label": "LedgerPDF only",
-          "reason": "Operation 'difference' has no exact standard Acrobat AFSimple_Calculate equivalent; LedgerPDF computes it."
+          "reason": "Acrobat has no standard calculation that matches 'difference', so only LedgerPDF computes it."
         },
         {
           "name": "tax_due",
           "acrobat_recalculates": false,
           "action": null,
           "label": "LedgerPDF only",
-          "reason": "Product input decimal places (6) exceed display decimals (2); Acrobat binary64 rounding can differ from LedgerPDF Decimal."
+          "reason": "A product needs blank boxes set to count as zero, and 2 to 16 different fields with plain names."
         },
         {
           "name": "eff_rate",
           "acrobat_recalculates": false,
           "action": null,
           "label": "LedgerPDF only",
-          "reason": "Field needs a half-up number or currency display format (minus or parentheses) for Acrobat."
+          "reason": "This field needs a number or currency format that rounds half up and shows negatives with a minus or parentheses."
         }
       ],
       "checklist_edit": {

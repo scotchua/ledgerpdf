@@ -1250,7 +1250,7 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
                       <strong>Acrobat recalculation support:</strong>
                       <ul>{draftResult.acrobat_calculations.map(c => (
                         <li key={c.name}>
-                          <strong>{c.name}</strong> — <em>{c.label}</em>: {c.reason}
+                          <strong>{c.name}</strong> (<em>{c.label}</em>): {c.reason}
                         </li>
                       ))}</ul>
                     </div>
@@ -1625,6 +1625,17 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
                           updateDraft(editing.id, { calculation: patch })
                         }} />
                     </label>}
+                    {['sum', 'difference', 'product', 'formula'].includes(editing.calculation.op) && <label>Blank boxes
+                      <select id="form-author-calc-blank" disabled={locked}
+                        value={editing.calculation.blank_mode ?? (editing.calculation.op === 'formula' ? 'propagate_blank' : 'skip')}
+                        onChange={(e) => updateDraft(editing.id, {
+                          calculation: { ...editing.calculation!, blank_mode: e.target.value as FormCalculationSpec['blank_mode'] }
+                        })}>
+                        <option value="skip">Skip them</option>
+                        <option value="zero">Count as zero (needed for Acrobat to recalculate)</option>
+                        <option value="propagate_blank">Leave the result blank</option>
+                      </select>
+                    </label>}
                     <label className="form-author-inline-check">
                       <input type="checkbox" checked={editing.allow_override !== false} disabled={locked}
                         onChange={(e) => updateDraft(editing.id, { allow_override: e.target.checked })} />
@@ -1690,7 +1701,7 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
                 <strong>Acrobat recalculation support:</strong>
                 <ul>{preview.result.acrobat_calculations.map(c => (
                   <li key={c.name}>
-                    <strong>{c.name}</strong> — <em>{c.label}</em>: {c.reason}
+                    <strong>{c.name}</strong> (<em>{c.label}</em>): {c.reason}
                   </li>
                 ))}</ul>
               </div>

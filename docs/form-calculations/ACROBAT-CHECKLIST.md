@@ -1,6 +1,6 @@
-# Adobe Acrobat Manual Verification Checklist — Form Calculations (FORM-05 / FC-4)
+# Adobe Acrobat Manual Verification Checklist: Form Calculations (FORM-05 / FC-4)
 
-These four synthetic PDFs live under `docs/form-calculations/corpus/`. None contain real taxpayer data or custom JavaScript — only allowlisted Adobe Acrobat built-in `AFSimple_Calculate`, `AFNumber_*`, and `AFPercent_*` scripts.
+These four synthetic PDFs live under `docs/form-calculations/corpus/`. None contain real taxpayer data or custom JavaScript, only allowlisted Adobe Acrobat built-in `AFSimple_Calculate`, `AFNumber_*`, and `AFPercent_*` scripts.
 
 Open each PDF in **Adobe Acrobat Pro / Reader** (not a browser preview), edit the single input field listed below, press `Tab` to trigger recalculation, and record the exact result.
 
@@ -25,11 +25,14 @@ Open each PDF in **Adobe Acrobat Pro / Reader** (not a browser preview), edit th
    - Initial check: `qty_1` = `12`, `price_1` = `$149.95`, `line1_total` = `$1,799.40`, `qty_2` = `-2`, `price_2` = `$62.75`, `line2_total` = `($125.50)`, `invoice_total` = `$1,673.90`.
    - Edit `qty_1` to `15`, press `Tab`.
    - Confirm `line1_total` updates to `$2,249.25` and `invoice_total` updates to `$2,123.75`.
+   - Clear `price_1`, press `Tab`. Confirm `line1_total` shows `$0.00`, not the quantity.
 
 3. **`03_percent_rounding_and_cap.pdf`**
    - Initial check: `tax_rate` = `21.00%`, `yoy_change` = `-5.25%`, `zero_pct` = `0.00%`, `tentative_ded` = `$18,450.56` (rounded half-up from `18450.555`), `statutory_cap` = `$15,000.00`, `allowed_ded` = `$15,000.00`, `base_amt` = `$100.55` (rounded down from `100.554`), `carryover` = blank, `ded_total` = `$15,100.55`.
    - Edit `tentative_ded` to `12000.00`, press `Tab`.
    - Confirm `allowed_ded` updates to `$12,000.00` and `ded_total` updates to `$12,100.55`.
+   - Clear `statutory_cap`, press `Tab`. Confirm `allowed_ded` shows `$0.00`.
+   - Type `100.554` in `base_amt`, press `Tab`, and write down `ded_total`. LedgerPDF rounds what is typed to the decimals the box shows. Acrobat may add the unrounded number.
 
 4. **`04_ledgerpdf_only_tax_worksheet.pdf`**
    - Initial check: `net_income` = `$75,000.00`, `tax_due` = `$15,750.00`, `eff_rate` = `15.75%`, `eff_credit` = `$500.00`.

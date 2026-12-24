@@ -447,8 +447,10 @@ def test_unsafe_arithmetic_options_names_and_formats_never_emit_c():
         )
 
     assert has_c() is True
-    # AF-calc-13: binary products (with or without constants) are never emitted.
-    assert has_c(calculation={"op": "product", "fields": ["a", "b"], "blank_mode": "zero"}) is False
+    # AF-calc-13: products with constants are never emitted, and a plain product only when blanks count
+    # as zero, as they do in Acrobat. The whole-form pass refuses inputs with too many decimals.
+    assert has_c(calculation={"op": "product", "fields": ["a", "b"], "blank_mode": "zero"}) is True
+    assert has_c(calculation={"op": "product", "fields": ["a", "b"], "blank_mode": "skip"}) is False
     assert has_c(calculation={"op": "product", "fields": ["a"], "constant": "3", "blank_mode": "zero"}) is False
     # Totals need an emitted half_up number/currency display format.
     for fmt in (None, {"kind": "none"}, {"kind": "percent", "decimals": 2},

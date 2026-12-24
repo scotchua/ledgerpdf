@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 from hashlib import sha256
+import itertools
 import json
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from workpaper_engine.form_author import form_author_preview
 from workpaper_engine.form_calc import (
     build_allowlisted_actions,
     describe_acrobat_calc_compatibility,
+    evaluate_form,
     is_allowlisted_aa_dict,
     normalize_calc_spec,
     normalize_format_spec,
@@ -40,15 +42,7 @@ def _load_manifest() -> dict:
 
 def test_fc1_allowlisted_prd_min_max_and_no_script_injection():
     cur2 = normalize_format_spec({"kind": "currency", "decimals": 2})
-    # product with blank_mode='skip' emits PRD; blank_mode='zero' stays suppressed (AF-calc-13)
-    prd_skip = build_allowlisted_actions(
-        kind="text",
-        fmt=cur2,
-        calculation=normalize_calc_spec({"op": "product", "fields": ["qty", "price"], "blank_mode": "skip"}),
-        allow_override=False,
-        has_ledger_only_dependents=False,
-    )
-    assert prd_skip["C"] == 'AFSimple_Calculate("PRD", new Array("qty", "price"));'
+    # product emits PRD only when blanks count as zero, as they do in Acrobat
     prd_zero = build_allowlisted_actions(
         kind="text",
         fmt=cur2,
@@ -56,13 +50,21 @@ def test_fc1_allowlisted_prd_min_max_and_no_script_injection():
         allow_override=False,
         has_ledger_only_dependents=False,
     )
-    assert "C" not in prd_zero
+    assert prd_zero["C"] == 'AFSimple_Calculate("PRD", new Array("qty", "price"));'
+    prd_skip = build_allowlisted_actions(
+        kind="text",
+        fmt=cur2,
+        calculation=normalize_calc_spec({"op": "product", "fields": ["qty", "price"], "blank_mode": "skip"}),
+        allow_override=False,
+        has_ledger_only_dependents=False,
+    )
+    assert "C" not in prd_skip
 
-    # simple MIN / MAX formula with blank_mode='skip' emits MIN / MAX
+    # simple MIN / MAX formula with blank_mode='zero' emits MIN / MAX
     min_act = build_allowlisted_actions(
         kind="text",
         fmt=cur2,
-        calculation=normalize_calc_spec({"op": "formula", "expression": "MIN(tentative_ded, statutory_cap)", "blank_mode": "skip"}),
+        calculation=normalize_calc_spec({"op": "formula", "expression": "MIN(tentative_ded, statutory_cap)", "blank_mode": "zero"}),
         allow_override=False,
         has_ledger_only_dependents=False,
     )
@@ -70,7 +72,7 @@ def test_fc1_allowlisted_prd_min_max_and_no_script_injection():
     max_act = build_allowlisted_actions(
         kind="text",
         fmt=cur2,
-        calculation=normalize_calc_spec({"op": "formula", "expression": "MAX(a, b, c)", "blank_mode": "skip"}),
+        calculation=normalize_calc_spec({"op": "formula", "expression": "MAX(a, b, c)", "blank_mode": "zero"}),
         allow_override=False,
         has_ledger_only_dependents=False,
     )
@@ -80,11 +82,41 @@ def test_fc1_allowlisted_prd_min_max_and_no_script_injection():
     compound = build_allowlisted_actions(
         kind="text",
         fmt=cur2,
-        calculation=normalize_calc_spec({"op": "formula", "expression": "MIN(a, b) + c", "blank_mode": "skip"}),
+        calculation=normalize_calc_spec({"op": "formula", "expression": "MIN(a, b) + c", "blank_mode": "zero"}),
         allow_override=False,
         has_ledger_only_dependents=False,
     )
     assert "C" not in compound
+
+
+@pytest.mark.parametrize("blank_mode", ["zero", "skip", "propagate_blank"])
+@pytest.mark.parametrize("fn", ["SUM", "PRD", "MIN", "MAX"])
+def test_fc3_an_emitted_calculation_agrees_with_acrobat_when_boxes_are_blank(fn: str, blank_mode: str):
+    """Acrobat reads a blank as zero, so a form labeled for Acrobat must agree for every mix of blanks."""
+    cur2, int0 = {"kind": "currency", "decimals": 2}, {"kind": "number", "decimals": 0}
+    spec = {
+        "SUM": {"op": "sum", "fields": ["a", "b"]},
+        "PRD": {"op": "product", "fields": ["a", "b"]},
+        "MIN": {"op": "formula", "expression": "MIN(a, b)"},
+        "MAX": {"op": "formula", "expression": "MAX(a, b)"},
+    }[fn]
+    labels = set()
+    for a, b in itertools.product(("", "3", "-3", "0"), ("", "500.25", "-500.25")):
+        fields = [
+            {"name": "a", "kind": "text", "format": int0, "value": a},
+            {"name": "b", "kind": "text", "format": cur2, "value": b},
+            {"name": "total", "kind": "text", "format": cur2, "value": "", "allow_override": False,
+             "calculation": {**spec, "blank_mode": blank_mode}},
+        ]
+        emitted = describe_acrobat_calc_compatibility(fields)[0]["acrobat_recalculates"]
+        labels.add(emitted)
+        if emitted:
+            x, y = Decimal(a or "0"), Decimal(b or "0")
+            acrobat = {"SUM": x + y, "PRD": x * y, "MIN": min(x, y), "MAX": max(x, y)}[fn]
+            shown = parse_numeric(evaluate_form(fields)["values"]["total"], field="total", currency_symbol="$")
+            assert shown == acrobat, (fn, blank_mode, a, b)
+    # The label describes the form, so it cannot depend on which boxes happen to be filled in.
+    assert labels == {blank_mode == "zero"}
 
 
 def test_fc2_fc3_corpus_hashes_allowlist_exact_cents_and_checklist_edits(tmp_path: Path):

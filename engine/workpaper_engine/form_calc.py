@@ -944,10 +944,9 @@ def _eval_formula_ast(
                 ctx.prec = 28
                 res = sum(present, Decimal("0"))
             return _check_magnitude(res, field)
-        if fn == "MIN":
-            return min(present)
-        if fn == "MAX":
-            return max(present)
+        if fn in ("MIN", "MAX"):
+            counted = [Decimal("0") if v is None else v for v in evaled] if blank_mode == "zero" else present
+            return min(counted) if fn == "MIN" else max(counted)
         prod = Decimal("1")
         with localcontext() as ctx:
             ctx.prec = 28
@@ -1373,11 +1372,13 @@ def _external_calc_script(
 
     Supports:
     - ``sum`` with ``blank_mode="zero"`` -> ``AFSimple_Calculate("SUM", ...)``
-    - ``product`` with ``blank_mode="skip"`` (2..16 fields, no constant) -> ``AFSimple_Calculate("PRD", ...)``
-    - ``formula`` strictly matching ``MIN(a, b, ...)`` or ``MAX(a, b, ...)`` with ``blank_mode="skip"``
+    - ``product`` with ``blank_mode="zero"`` (2..16 fields, no constant) -> ``AFSimple_Calculate("PRD", ...)``
+    - ``formula`` strictly matching ``MIN(a, b, ...)`` or ``MAX(a, b, ...)`` with ``blank_mode="zero"``
       -> ``AFSimple_Calculate("MIN"|"MAX", ...)``
 
-    ``product`` with ``blank_mode="zero"`` stays suppressed to preserve existing AF-calc-13 behavior.
+    Acrobat reads a blank box as zero in all four functions, so only ``blank_mode="zero"`` agrees with it
+    after someone clears a box there. ``_external_field_reason`` keeps products whose inputs carry more
+    decimals than the total out of this path (AF-calc-13).
     """
     if not isinstance(calculation, dict) or allow_override is not False or overridden is not False:
         return None
@@ -1397,12 +1398,12 @@ def _external_calc_script(
         fields = calculation.get("fields")
         if not isinstance(fields, list) or not 1 <= len(fields) <= 64:
             return None
-    elif op == "product" and blank_mode == "skip":
+    elif op == "product" and blank_mode == "zero":
         af_fn = "PRD"
         fields = calculation.get("fields")
         if not isinstance(fields, list) or not 2 <= len(fields) <= 16:
             return None
-    elif op == "formula" and blank_mode == "skip":
+    elif op == "formula" and blank_mode == "zero":
         parsed = _extract_simple_min_max(calculation.get("expression"))
         if parsed is None:
             return None
@@ -1467,8 +1468,8 @@ def _external_calc_within_bound(
     by_name: dict[str, dict[str, Any]],
     formats: dict[str, dict[str, Any]],
 ) -> tuple[bool, str | None]:
-    """Check binary64 precision/blank parity bounds against the values LedgerPDF is about to save."""
-    parsed_vals: list[Decimal | None] = []
+    """Check binary64 precision bounds against the values LedgerPDF is about to save. A blank is zero."""
+    parsed_vals: list[Decimal] = []
     for ref in refs:
         raw = by_name[ref].get("value", "")
         if raw is None or isinstance(raw, bool):
@@ -1481,16 +1482,13 @@ def _external_calc_within_bound(
             )
         except FormCalcError:
             return False, f"Referenced field '{ref}' holds a non-numeric value."
-        parsed_vals.append(parsed)
+        parsed_vals.append(Decimal("0") if parsed is None else parsed)
 
     if af_fn == "PRD":
-        if any(v is None for v in parsed_vals):
-            return False, "Acrobat PRD treats blank inputs differently when all fields are blank; enter numeric values."
         with localcontext() as ctx:
             ctx.prec = 40
             prod_mag = Decimal("1")
             for v in parsed_vals:
-                assert v is not None
                 prod_mag *= max(Decimal("1"), abs(v))
             scaled = prod_mag * (Decimal(10) ** decimals)
         if scaled > EXTERNAL_SUM_SCALED_LIMIT:
@@ -1498,18 +1496,15 @@ def _external_calc_within_bound(
         return True, None
 
     if af_fn in ("MIN", "MAX"):
-        present = [v for v in parsed_vals if v is not None]
-        if not present:
-            return False, f"Acrobat {af_fn} returns 0 when all inputs are blank, whereas skip mode stays blank."
         with localcontext() as ctx:
             ctx.prec = 40
-            scaled = max(abs(v) for v in present) * (Decimal(10) ** decimals)
+            scaled = max(abs(v) for v in parsed_vals) * (Decimal(10) ** decimals)
         if scaled > EXTERNAL_SUM_SCALED_LIMIT:
             return False, f"{af_fn} magnitude exceeds Acrobat safe binary64 range."
         return True, None
 
     # SUM
-    total = sum((abs(v) for v in parsed_vals if v is not None), Decimal("0"))
+    total = sum((abs(v) for v in parsed_vals), Decimal("0"))
     with localcontext() as ctx:
         ctx.prec = 40
         scaled = total * (Decimal(10) ** decimals) * len(refs)
@@ -1542,7 +1537,7 @@ def _external_field_reason(
     if f.get("kind", "text") != "text":
         return None, "Only text fields can carry Acrobat calculation actions."
     if f.get("allow_override", True) is not False:
-        return None, "Manual override is enabled; disable allow_override so Acrobat will not overwrite edits."
+        return None, "Manual override is allowed. Turn it off, or Acrobat would replace a typed total."
     if f.get("overridden", False) is not False:
         return None, "Field is currently overridden with a manual value."
     if spec.get("rounding", "half_up") != "half_up":
@@ -1553,16 +1548,18 @@ def _external_field_reason(
         return None, "Constant multipliers are handled by LedgerPDF only."
     decimals = _external_number_decimals(fmt)
     if decimals is None:
-        return None, "Field needs a half-up number or currency display format (minus or parentheses) for Acrobat."
+        return None, "This field needs a number or currency format that rounds half up and shows negatives with a minus or parentheses."
 
     info = _external_calc_script(spec, fmt, f.get("allow_override", True), f.get("overridden", False))
     if info is None:
         op = spec.get("op")
         if op == "sum":
-            return None, "Sum requires blank_mode='zero' and 1-64 unique script-safe field names for Acrobat SUM."
+            return None, "A sum needs blank boxes set to count as zero, and 1 to 64 different fields with plain names."
         if op == "product":
-            return None, "Product requires blank_mode='skip' and 2-16 unique script-safe field names for Acrobat PRD."
-        return None, f"Operation '{op}' has no exact standard Acrobat AFSimple_Calculate equivalent; LedgerPDF computes it."
+            return None, "A product needs blank boxes set to count as zero, and 2 to 16 different fields with plain names."
+        if op == "formula" and _extract_simple_min_max(spec.get("expression")) is not None:
+            return None, "MIN and MAX need blank boxes set to count as zero, and different fields with plain names."
+        return None, f"Acrobat has no standard calculation that matches '{op}', so only LedgerPDF computes it."
 
     af_fn, script, refs = info
     total_ref_decimals = 0
@@ -1580,7 +1577,7 @@ def _external_field_reason(
     if af_fn == "PRD" and total_ref_decimals > decimals:
         return None, (
             f"Product input decimal places ({total_ref_decimals}) exceed display decimals ({decimals}); "
-            "Acrobat binary64 rounding can differ from LedgerPDF Decimal."
+            "Acrobat could round the result differently."
         )
     ok, bound_reason = _external_calc_within_bound(af_fn, refs, decimals, by_name, formats)
     if not ok:
@@ -1649,7 +1646,7 @@ def _analyze_external_calcs(fields: list[dict[str, Any]]) -> tuple[frozenset[str
                 "action": local_scripts[name] if is_ok else None,
                 "label": "Acrobat & LedgerPDF" if is_ok else "LedgerPDF only",
                 "reason": (
-                    "Recalculates in Adobe Acrobat using standard AFSimple_Calculate."
+                    "Acrobat recalculates this field too."
                     if is_ok
                     else reasons.get(name, "Handled by LedgerPDF only.")
                 ),
