@@ -5983,6 +5983,24 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   resize: both;
   font-family: sans-serif;
 }
+/* In the flow of its panel, so the Add Text Box and Cancel buttons sit below it and take clicks. */
+.ne-inline-textarea.ne-new-textbox-textarea { position: static; display: block; box-sizing: border-box; resize: vertical; }
+.ne-pending-text {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: max-content;
+  min-width: 100%;
+  min-height: 100%;
+  box-sizing: border-box;
+  background: #fffbe6;
+  color: #111827;
+  font-family: sans-serif;
+  line-height: 1.2;
+  white-space: pre-wrap;
+  pointer-events: none;
+}
+.ne-pending-box { min-width: 0; min-height: 0; outline: 1px dashed #b45309; }
 .ne-drag-marquee {
   position: absolute;
   border: 2px dashed #1d4ed8;

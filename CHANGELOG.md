@@ -92,6 +92,21 @@ Versioning once a stable compatibility promise is published.
   exports and for agents. Escape lets go of a text note.
 - At Fit W and Fit P the page you are on stays wholly in view when its
   neighbours are wider.
+- Fill a form works on blank forms made by more programs, and going on to the
+  next field keeps what you typed in the last one. Forms with dashed field
+  borders, and forms that ask the reader to redraw their fields, are still
+  refused.
+- In the form builder, new fields no longer land on top of each other, fields
+  that overlap are named, and the list of fields to total takes commas and
+  spaces as you type them.
+- In Edit PDF, Add Text Box and Cancel can be clicked, a short paragraph gets an
+  editor big enough to type in, and changes you have not saved show on the page.
+- Safe copy, smaller copy, pages as images and searchable copy use the PDF you
+  have open and name it first. You can still choose another one.
+- Document Intelligence no longer has five tabs that did nothing. Results and
+  errors are in plain words, and the OCR quality report shows its figures.
+- Errors when adding a file or running a PDF tool say what to do, including for
+  a PDF locked with a password.
 - Two touch-screen buttons no longer fill the top of the desktop window, the
   main button in PDF tool windows stays readable when you point at it, and the
   explanations in the Save menu wrap.

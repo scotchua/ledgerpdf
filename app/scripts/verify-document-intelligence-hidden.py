@@ -25,7 +25,6 @@ The run drives the production renderer end to end:
    tape in the binder and checks every line keeps its printed-figure source.
 """
 
-import json
 import os
 import re
 import zipfile
@@ -62,7 +61,7 @@ STATED_CENTS = 2_125_000
 VARIANCE_TEXT = 'Variance −250.00'  # Keypad prints a true minus sign.
 
 XLSX_NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
-WORKSPACE_TAB_COUNT = 15  # WORKSPACE_TABS in src/shared/document-intelligence/types.ts
+WORKSPACE_TAB_COUNT = 10  # WORKSPACE_TABS in src/shared/document-intelligence/types.ts
 
 
 def digest(path: Path) -> str:
@@ -162,10 +161,11 @@ def select_tab(dialog, label: str, workspace_id: str):
 
 def wait_for_tool(status, tool: str) -> str:
     """Wait for runTool to settle and fail with the workspace's own message otherwise."""
-    expect(status).to_have_text(
-        re.compile(rf'^(Completed {re.escape(tool)}|Error \[|Bridge error)'), timeout=ENGINE_TIMEOUT_MS)
+    expect(status).to_have_attribute(
+        'data-tool-state', re.compile(rf'^{re.escape(tool)}:(done|failed)$'), timeout=ENGINE_TIMEOUT_MS)
     text = status.inner_text()
-    assert text == f'Completed {tool}', f'{tool} did not complete: {text}'
+    assert status.get_attribute('data-tool-state') == f'{tool}:done', f'{tool} did not complete: {text}'
+    assert 'document_' not in text, f'The screen shows a tool name: {text}'
     return text
 
 
@@ -270,21 +270,18 @@ def check_xlsx_export(dialog, status, pdf_path: Path, export_path: Path):
     preview = panel.get_by_role('button', name='Preview Export (Parameter-Bound Token)', exact=True)
     preview.click()
     wait_for_tool(status, 'document_export_excel')
-    planned = json.loads(panel.locator('pre').inner_text())
-    assert planned.get('status') == 'preview' and planned.get('requiresConfirmation') is True, planned
-    assert planned.get('confirmToken'), planned
-    assert planned.get('outputFormat') == 'xlsx', planned
-    assert planned.get('overwrite') is False, planned
-    assert canonical(planned.get('plannedOutput')) == canonical(export_path), planned
-    assert [canonical(p) for p in planned.get('boundInputPaths', [])] == [canonical(pdf_path)], planned
+    plan = panel.get_by_test_id('export-plan')
+    expect(plan).to_contain_text('Ready to save XLSX to')
+    assert canonical(plan.locator('code').inner_text()) == canonical(export_path)
+    assert 'replacing' not in plan.inner_text()
+    assert panel.locator('pre').count() == 0, 'The screen shows raw data'
     assert not export_path.exists(), 'Preview wrote the export before confirmation'
 
     confirm = panel.get_by_role('button', name='Confirm & Write', exact=True)
     confirm.click()
     expect_outcome(dialog, panel.get_by_text('Saved successfully to'), 'Confirmed XLSX export')
     expect(confirm).to_have_count(0)  # the single-use token is spent
-    written = json.loads(panel.locator('pre').inner_text())
-    assert canonical(written.get('outputPath')) == canonical(export_path), written
+    assert canonical(panel.get_by_text('Saved successfully to').locator('code').inner_text()) == canonical(export_path)
     dialog.screenshot(path=str(SHOTS / '03-xlsx-written.png'))
 
     # A separate workbook, never the source, with the exact printed figures as numbers.
@@ -348,7 +345,26 @@ def check_batch(dialog, status, batches: Path):
     assert len(made) == 1 and re.fullmatch(r'LedgerPDF batch \d{4}-\d\d-\d\d \d{6}', made[0]), made
     assert (batches / made[0] / 'accounting_pipeline_summary.json').is_file()
     expect(panel.get_by_text(re.compile('^Batch files are in '))).to_be_visible()
+    expect(panel.get_by_test_id('batch-result')).to_contain_text('trial-balance.pdf: done')
+    assert panel.locator('pre').count() == 0, 'The screen shows raw data'
     dialog.screenshot(path=str(SHOTS / '06-batch-written.png'))
+
+
+def check_ocr_quality(page, dialog, status):
+    """The quality report shows its figures and keeps the recognized pages on screen."""
+    panel = select_tab(dialog, 'OCR Review', 'ocr')
+    panel.get_by_role('button', name='Run Local OCR', exact=True).click()
+    wait_for_tool(status, 'document_ocr_run')
+    expect(panel.get_by_text('Page 1', exact=True)).to_be_visible()
+    panel.get_by_role('button', name='OCR Quality Audit', exact=True).click()
+    wait_for_tool(status, 'document_ocr_quality_report')
+    expect(panel.get_by_test_id('ocr-quality')).to_contain_text(re.compile(r'Page 1: average confidence [\d.]+%'))
+    expect(panel.get_by_text('Page 1', exact=True)).to_be_visible()
+    # The keys of the removed tabs do nothing.
+    for key in ('Alt+8', 'Alt+p', 'Alt+v', 'Alt+a', 'Alt+0'):
+        page.keyboard.press(key)
+        expect(panel).to_be_visible()
+    dialog.screenshot(path=str(SHOTS / '07-ocr-quality.png'))
 
 
 def check_finding_survives_and_sources(page, dialog, tape_id: str):
@@ -416,6 +432,7 @@ def run_acceptance() -> None:
             check_xlsx_export(dialog, status, pdf_path, export_path)
             check_corrected_export(dialog, status, export_path, amount_column)
             check_batch(dialog, status, batches)
+            check_ocr_quality(page, dialog, status)
             check_finding_survives_and_sources(page, dialog, tape_id)
 
         assert digest(pdf_path) == before_sha, 'Original fixture PDF was modified'

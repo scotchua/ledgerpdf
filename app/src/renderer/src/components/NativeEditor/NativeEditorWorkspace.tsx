@@ -225,6 +225,13 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
     (alignment !== selectedParagraph.alignment &&
       (queuedParagraph?.kind !== 'replace_paragraph' || alignment !== queuedParagraph.alignment))
   ))
+  /** What a paragraph will say once its queued edits are applied. */
+  const pendingParagraphText = (id: string): string | undefined => {
+    const op = operations.slice().reverse().find((o) => o.kind === 'replace_paragraph' && o.paragraphId === id)
+    return op?.kind === 'replace_paragraph' && !savedResult ? op.text : undefined
+  }
+  const pendingTextRef = useRef(pendingParagraphText)
+  pendingTextRef.current = pendingParagraphText
   const hasUnfinishedTextboxText = Boolean(newTextboxDraft && newTextboxDraft.text.trim().length > 0)
   const hasUnsavedEdits = hasParagraphDraft || Boolean(newTextboxDraft) || (operations.length > 0 && !savedResult)
 
@@ -476,7 +483,8 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
       const nextAlign =
         overrideAlignment ??
         (selectedParagraph && selectedParagraph.id === targetPara.id ? alignment : targetPara.alignment)
-      if (nextText === paragraphEditableText(targetPara) && nextAlign === targetPara.alignment) return
+      const queuedText = pendingTextRef.current(targetPara.id)
+      if (nextText === (queuedText ?? paragraphEditableText(targetPara)) && nextAlign === targetPara.alignment) return
       queueOp({
         kind: 'replace_paragraph',
         paragraphId: targetPara.id,
@@ -515,7 +523,7 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
       const targetId = inlineSessionRef.current?.paragraphId ?? inlineEditId
       inlineSessionRef.current = null
       const p = targetId ? page?.paragraphs.find((item) => item.id === targetId) ?? null : null
-      if (p) setParagraphDraft(paragraphEditableText(p))
+      if (p) setParagraphDraft(pendingTextRef.current(p.id) ?? paragraphEditableText(p))
       setInlineEditId(null)
     },
     [inlineEditId, page]
@@ -527,7 +535,7 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
       if (inlineSessionRef.current && inlineSessionRef.current.paragraphId !== para.id) {
         commitInlineEdit()
       }
-      const editable = paragraphEditableText(para)
+      const editable = pendingTextRef.current(para.id) ?? paragraphEditableText(para)
       inlineAbortRef.current = false
       inlineSessionRef.current = {
         paragraphId: para.id,
@@ -563,7 +571,7 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
     if (para) {
       if (inlineSessionRef.current?.paragraphId !== para.id) {
         setInlineEditId(null)
-        setParagraphDraft(paragraphEditableText(para))
+        setParagraphDraft(pendingTextRef.current(para.id) ?? paragraphEditableText(para))
         setAlignment(para.alignment)
       }
     } else {
@@ -1304,12 +1312,23 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
                         width: `${Math.max(8, visualPtToScreenPx(p.bbox[2] - p.bbox[0], zoom))}px`,
                         height: `${Math.max(8, visualPtToScreenPx(p.bbox[3] - p.bbox[1], zoom))}px`
                       }
+                      const pending = pendingParagraphText(p.id)
+                      const pageW = visualPtToScreenPx(page.displayWidthPt, zoom)
+                      const boxLeft = visualPtToScreenPx(p.bbox[0], zoom)
+                      // A short or small paragraph still gets an editor a person can read and type in.
+                      const editW = Math.min(pageW, Math.max(260, visualPtToScreenPx(p.bbox[2] - p.bbox[0], zoom) + 16))
                       return isInline ? (
                         <textarea
                           key={p.id}
                           aria-label="Inline paragraph editor"
                           className="ne-inline-textarea"
-                          style={{ ...style, fontSize: `${Math.max(9, p.fontSizePt * zoom)}px` }}
+                          style={{
+                            ...style,
+                            left: `${Math.max(0, Math.min(boxLeft, pageW - editW))}px`,
+                            width: `${editW}px`,
+                            height: `${Math.max(56, visualPtToScreenPx(p.bbox[3] - p.bbox[1], zoom) + 12)}px`,
+                            fontSize: `${Math.max(13, p.fontSizePt * zoom)}px`
+                          }}
                           autoFocus
                           value={paragraphDraft}
                           onChange={(e) => {
@@ -1330,7 +1349,7 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
                           key={p.id}
                           role="button"
                           tabIndex={0}
-                          aria-label={`Paragraph: ${p.text.slice(0, 40)}`}
+                          aria-label={`Paragraph: ${(pending ?? p.text).slice(0, 40)}${pending === undefined ? '' : ' (not saved yet)'}`}
                           className={`ne-obj-box ne-obj-para${isSel ? ' selected' : ''}`}
                           style={style}
                           onClick={(e) => {
@@ -1358,6 +1377,15 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
                             }
                           }}
                         >
+                          {pending !== undefined && (
+                            <span
+                              className="ne-pending-text"
+                              title="Not saved yet. Preview Changes shows the final layout."
+                              style={{ fontSize: `${p.fontSizePt * zoom}px`, maxWidth: `${pageW - boxLeft}px` }}
+                            >
+                              {pending}
+                            </span>
+                          )}
                           {isSel && (
                             <>
                               <span className="ne-handle nw" />
@@ -1408,6 +1436,22 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
                         </div>
                       )
                     })}
+
+                    {!savedResult && operations.map((op, index) => op.kind === 'insert_textbox' && (
+                      <span
+                        key={`pending-box-${index}`}
+                        className="ne-pending-text ne-pending-box"
+                        title="Not saved yet. Preview Changes shows the final layout."
+                        style={{
+                          left: `${visualPtToScreenPx(op.spec.bbox[0], zoom)}px`,
+                          top: `${visualPtToScreenPx(op.spec.bbox[1], zoom)}px`,
+                          width: `${visualPtToScreenPx(op.spec.bbox[2] - op.spec.bbox[0], zoom)}px`,
+                          fontSize: `${(op.spec.fontSizePt ?? 11) * zoom}px`
+                        }}
+                      >
+                        {op.spec.text}
+                      </span>
+                    ))}
 
                     {newTextboxDraft && (
                       <div

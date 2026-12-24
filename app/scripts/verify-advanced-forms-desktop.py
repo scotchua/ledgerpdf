@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from hashlib import sha256
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -22,6 +23,8 @@ from lib.binder_toolbar import click_pdf_tool
 from lib.hidden_cdp import hidden_electron, hidden_test_directory
 
 
+# Each form tool starts on the document already open, so the button may offer another PDF.
+CHOOSE_PDF = re.compile('^Choose (a PDF form|a saved PDF|another PDF)…$')
 APP = Path(__file__).resolve().parents[1]
 REPO = APP.parent
 ENGINE = REPO / 'engine'
@@ -52,7 +55,7 @@ def _open_author_workspace(page):
     click_pdf_tool(page, '.form-author-trigger')
     panel = page.locator('#form-author-workspace')
     panel.wait_for(timeout=30000)
-    panel.get_by_role('button', name='Choose a saved PDF…').click()
+    panel.get_by_role('button', name=CHOOSE_PDF).click()
     panel.get_by_test_id('form-author-image').wait_for(timeout=30000)
     return panel
 
@@ -190,7 +193,7 @@ def run_copy_and_override_flow(page, authored_pdf: Path, filled_pdf: Path):
     click_pdf_tool(page, '.form-copy-trigger')
     panel = page.locator('.form-copy-workspace')
     panel.wait_for(timeout=30000)
-    panel.get_by_role('button', name='Choose a PDF form…').click()
+    panel.get_by_role('button', name=CHOOSE_PDF).click()
     panel.locator('.form-copy-field-list button').first.wait_for(timeout=30000)
 
     def select_by_name(name: str):
@@ -248,7 +251,7 @@ def run_reset_override_flow(page, filled_pdf: Path, reset_pdf: Path):
     click_pdf_tool(page, '.form-copy-trigger')
     panel = page.locator('.form-copy-workspace')
     panel.wait_for(timeout=30000)
-    panel.get_by_role('button', name='Choose a PDF form…').click()
+    panel.get_by_role('button', name=CHOOSE_PDF).click()
     panel.locator('.form-copy-field-list button').first.wait_for(timeout=30000)
     panel.locator('.form-copy-field-list button').filter(has_text='total_rev').click()
     assert '$999.00' in panel.locator('.form-copy-calc-box').inner_text()

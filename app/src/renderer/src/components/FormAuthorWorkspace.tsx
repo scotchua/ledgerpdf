@@ -12,6 +12,7 @@ import type {
   FormAcrobatCalcStatus
 } from '../../../shared/form-author'
 import { inTabOrder } from '../../../shared/form-tab-order'
+import { fieldBoxes, freeSpot, moveBox, overlapProblems, parseFieldList } from '../../../shared/form-author-layout'
 import type { EditCopyOriginalRequest } from '../../../shared/edit-copy'
 import type { BinderPageOriginal } from '../edit-copy-original'
 
@@ -238,6 +239,20 @@ function NumberField({ label, unit, value, min, max, disabled, onCommit }: {
   </label>
 }
 
+/** Keeps what is typed, commas and spaces included, and passes on the names it holds. */
+function FieldListInput({ names, disabled, onNames }: {
+  names: string[]; disabled: boolean; onNames: (names: string[]) => void
+}): React.JSX.Element {
+  const [text, setText] = useState(names.join(', '))
+  const joined = names.join(',')
+  useEffect(() => {
+    setText(typed => parseFieldList(typed).join(',') === joined ? typed : joined.split(',').join(', '))
+  }, [joined])
+  return <input type="text" id="form-author-calc-fields" disabled={disabled} value={text}
+    onChange={(event) => { setText(event.target.value); onNames(parseFieldList(event.target.value)) }}
+    onBlur={() => setText(parseFieldList(text).join(', '))} />
+}
+
 const STYLES = `
 .form-author-backdrop { position: fixed; inset: 0; z-index: 500; padding: 16px; display: grid; place-items: center; background: rgb(17 30 34 / 0.55); }
 .form-author-workspace { display: flex; flex-direction: column; gap: 10px; width: min(1220px, 100%); max-height: calc(100dvh - 24px); overflow-y: auto; overscroll-behavior: contain; padding: 14px; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 20px 60px rgb(0 0 0 / 0.28); }
@@ -436,7 +451,7 @@ export function FormAuthorWorkspace({ adapter, binderPage = null, onClose }: For
     const om = optionsMessage(item)
     if (om) problems.push(`${label}: ${om}`)
   })
-  problems.push(...detectCalcIssues(drafts))
+  problems.push(...detectCalcIssues(drafts), ...overlapProblems(drafts))
 
   const canPreview = !!source && !!tokenRef.current && !stale && drafts.length > 0 && problems.length === 0 &&
     !saving && !choosing && !previewing && !draftTesting
@@ -718,6 +733,9 @@ export function FormAuthorWorkspace({ adapter, binderPage = null, onClose }: For
     return `${base}_${n}`
   }
 
+  const takenOn = (page: number, list: FormAuthorDraft[]): FormAuthorRect[] =>
+    list.flatMap(fieldBoxes).filter(box => box.page_index === page).map(box => box.rect)
+
   const addDraft = (kind: FormAuthorFieldKind): void => {
     if (!current || locked || stale || drafts.length >= MAX_FIELDS) return
     const W = current.width_pt, H = current.height_pt
@@ -742,9 +760,8 @@ export function FormAuthorWorkspace({ adapter, binderPage = null, onClose }: For
     }
     const [rw, rh] = dims[kind]
     const w = Math.min(rw, W), h = Math.min(rh, H)
-    const offset = (drafts.filter(item => item.page_index === pageIndex).length % 8) * 0.03
-    const nx = clamp(0.1 + offset, 0, 1 - w / W), ny = clamp(0.1 + offset, 0, 1 - h / H)
-    const rect: FormAuthorRect = [round6(nx), round6(ny), round6(w / W), round6(h / H)]
+    const start: FormAuthorRect = [round6(clamp(0.1, 0, 1 - w / W)), round6(clamp(0.1, 0, 1 - h / H)), round6(w / W), round6(h / H)]
+    const rect = moveBox(start, freeSpot([start], takenOn(pageIndex, drafts), [12 / W, 12 / H]))
 
     const hasCustomTabs = drafts.some(d => d.tab_index !== undefined)
     const draft: FormAuthorDraft = {
@@ -789,12 +806,14 @@ export function FormAuthorWorkspace({ adapter, binderPage = null, onClose }: For
     const hasCustomTabs = drafts.some(d => d.tab_index !== undefined)
     for (const src of targets) {
       const nextName = uniqueName(`${src.name}_copy`, currentPool)
-      const nr: FormAuthorRect = [
-        round6(clamp(src.rect[0] + 0.02, 0, 1 - src.rect[2])),
-        round6(clamp(src.rect[1] + 0.03, 0, 1 - src.rect[3])),
-        src.rect[2],
-        src.rect[3]
-      ]
+      const dims = pageSizes.current.get(src.page_index) ?? [612, 792]
+      const group = fieldBoxes(src).filter(box => box.page_index === src.page_index).map(box => box.rect)
+      const by = freeSpot(group.length ? group : [src.rect], takenOn(src.page_index, currentPool), [12 / dims[0], 12 / dims[1]])
+      const shift = (rect: FormAuthorRect): FormAuthorRect => {
+        const moved = moveBox(rect, by)
+        return [round6(clamp(moved[0], 0, 1 - rect[2])), round6(clamp(moved[1], 0, 1 - rect[3])), rect[2], rect[3]]
+      }
+      const nr = shift(src.rect)
       const clone: FormAuthorDraft = {
         ...structuredClone(src),
         id: `draft-${++counter.current}`,
@@ -807,8 +826,7 @@ export function FormAuthorWorkspace({ adapter, binderPage = null, onClose }: For
         ...(src.kind === 'radio' && src.options ? {
           options: src.options.map((o) => ({
             ...o,
-            rect: o.rect ? [round6(clamp(o.rect[0] + 0.02, 0, 1 - o.rect[2])),
-              round6(clamp(o.rect[1] + 0.03, 0, 1 - o.rect[3])), o.rect[2], o.rect[3]] as FormAuthorRect : undefined
+            rect: o.rect ? shift(o.rect) : undefined
           }))
         } : {})
       }
@@ -1679,10 +1697,9 @@ export function FormAuthorWorkspace({ adapter, binderPage = null, onClose }: For
                         </label>
                       </div>
                     ) : <label>Referenced fields (comma-separated)
-                      <input type="text" id="form-author-calc-fields" disabled={locked}
-                        value={(editing.calculation.fields ?? (editing.calculation.field ? [editing.calculation.field] : [])).join(', ')}
-                        onChange={(e) => {
-                          const list = e.target.value.split(',').map(s => s.trim()).filter(Boolean)
+                      <FieldListInput key={`${editing.id}-${editing.calculation.op}`} disabled={locked}
+                        names={editing.calculation.fields ?? (editing.calculation.field ? [editing.calculation.field] : [])}
+                        onNames={(list) => {
                           const patch: FormCalculationSpec = editing.calculation!.op === 'round' || editing.calculation!.op === 'if_blank'
                             ? { ...editing.calculation!, field: list[0] ?? '' }
                             : { ...editing.calculation!, fields: list }

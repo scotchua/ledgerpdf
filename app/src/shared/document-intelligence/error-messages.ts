@@ -3,6 +3,8 @@
  * The screen must never show raw codes such as PATH_OUTSIDE_APPROVED_ROOTS.
  */
 
+import { plainError } from '../plain-errors'
+
 const DOC_INTEL_ERROR_MESSAGES: Readonly<Record<string, string>> = {
   NO_APPROVED_ROOTS:
     'Choose a document first, or approve a folder in Agent Access before running this action.',
@@ -123,7 +125,7 @@ export function formatDocIntelError(
       .replace(/^Bridge error:\s*/i, '')
       .trim()
     if (cleaned && !RAW_CODE_TEST_RE.test(cleaned)) {
-      return cleaned
+      return plainError(cleaned, fallback)
     }
   }
 

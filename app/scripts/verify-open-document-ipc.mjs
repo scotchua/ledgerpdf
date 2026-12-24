@@ -337,7 +337,8 @@ try {
         }
       }
     }
-    if (cmd === 'stamp_copy' || cmd === 'table_export') {
+    if (cmd === 'probe') return { ok: true, probe: { pages: [{}, {}, {}] } }
+    if (['stamp_copy', 'table_export', 'sanitize_copy', 'compress_copy', 'searchable_copy_batch', 'page_export'].includes(cmd)) {
       const bytes = await readFile(command.path)
       return {
         ok: true,
@@ -471,6 +472,25 @@ try {
   assert.equal(stampRes.kind, 'stamp')
   assert.equal(stampRes.result.source_sha256, shaB)
 
+  // The whole-document tools use the open document too, without a file picker.
+  for (const [kind, cmd] of [['sanitize', 'sanitize_copy'], ['compress', 'compress_copy'],
+    ['ocr', 'searchable_copy_batch'], ['pages', 'page_export']]) {
+    const pickers = openDialogCalls
+    const savers = saveDialogCalls
+    if (kind === 'pages') nextOpenDialog = { canceled: false, filePaths: [folderOut] }
+    else nextSaveDialog = { canceled: false, filePath: path.join(folderOut, `whole-${kind}.pdf`) }
+    const res = await invoke('pdfTools:run', kind, { original: claim(fileB, 2, shaB) })
+    assert.equal(res.kind, kind)
+    assert.equal(res.result.source_sha256, shaB, `${kind}: used another file`)
+    assert.equal(engineCalls.at(-1).cmd, cmd)
+    // Only the images tool opens a picker, and that one asks for the folder.
+    assert.equal(openDialogCalls - pickers, kind === 'pages' ? 1 : 0, `${kind}: asked for a PDF again`)
+    assert.equal(saveDialogCalls - savers, kind === 'pages' ? 0 : 1, `${kind}: did not ask where to save once`)
+    // Counted here, so the totals checked below cover only the other tools.
+    openDialogCalls = pickers
+    saveDialogCalls = savers
+  }
+
   nextSaveDialog = { canceled: false, filePath: path.join(folderOut, 'table.xlsx') }
   const tableRes = await invoke('pdfTools:run', 'table', {
     page: 3,
@@ -556,6 +576,10 @@ try {
     ['properties', (req) => invoke('properties:openOriginal', req)],
     ['formCopy', (req) => invoke('formCopy:openOriginal', req)],
     ['pdfTools', (req) => invoke('pdfTools:run', 'table', { page: 1, original: req })],
+    ['pdfTools sanitize', (req) => invoke('pdfTools:run', 'sanitize', { original: req })],
+    ['pdfTools compress', (req) => invoke('pdfTools:run', 'compress', { original: req })],
+    ['pdfTools pages', (req) => invoke('pdfTools:run', 'pages', { original: req })],
+    ['pdfTools ocr', (req) => invoke('pdfTools:run', 'ocr', { original: req })],
     ['docIntel', (req) => invoke('documentIntelligence:openOriginal', req)],
     ['compare', (req) => invoke('comparePages:openOriginal', 'before', req)],
     ['formAuthor', (req) => invoke('formAuthor:openOriginal', req)]

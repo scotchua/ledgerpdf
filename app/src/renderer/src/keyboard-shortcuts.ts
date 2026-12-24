@@ -28,6 +28,7 @@ export interface BinderModalState {
   agentPanelOpen: boolean
   stampCopyOpen: boolean
   tableExportOpen: boolean
+  pdfCopyOpen: boolean
   locateChoices: boolean
   shortcutsOpen: boolean
   printPreflightOpen?: boolean
@@ -74,6 +75,7 @@ export function isBinderModalOpen(modals: BinderModalState): boolean {
     modals.agentPanelOpen ||
     modals.stampCopyOpen ||
     modals.tableExportOpen ||
+    modals.pdfCopyOpen ||
     modals.locateChoices ||
     modals.shortcutsOpen ||
     Boolean(modals.printPreflightOpen) ||

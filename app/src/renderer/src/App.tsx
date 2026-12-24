@@ -50,6 +50,8 @@ import type { PrintExecuteResult, PrintPrepareResult } from '../../shared/print-
 import { LocateOriginalDialog } from './components/LocateOriginalDialog'
 import StampCopyDialog, { type StampCopyOptions } from './components/StampCopyDialog'
 import TableExportDialog from './components/TableExportDialog'
+import PdfCopyDialog, { type PdfCopyTool } from './components/PdfCopyDialog'
+import { addFileError, plainError } from '../../shared/plain-errors'
 import { commitRelocation, locatableSources, locateRefusalFor, locateRefusalMessage, relocateSource,
   settleCommittedRelocation, type LocatableSource, type LocateTicket } from './locate-original'
 import type { BookmarkIndexPreview } from '../../shared/bookmark-index'
@@ -432,6 +434,7 @@ export default function App(): React.JSX.Element {
   const [locateChoices, setLocateChoices] = useState<LocatableSource[] | null>(null)
   const [stampCopyOpen, setStampCopyOpen] = useState(false)
   const [tableExportOpen, setTableExportOpen] = useState(false)
+  const [pdfCopyTool, setPdfCopyTool] = useState<PdfCopyTool | null>(null)
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
   const locating = useRef(false)
   const [reviewTab, setReviewTab] = useState<ReviewTab>('attention')
@@ -1116,7 +1119,7 @@ export default function App(): React.JSX.Element {
             for (const w of probe.warnings ?? []) caveats.push(`${baseName(p)} — ${w}`)
             for (const w of probe.sheet?.warnings ?? []) caveats.push(w)
           } else {
-            failed.push(`${baseName(p)}: ${res.error ?? 'unreadable'}`)
+            failed.push(`${baseName(p)}: ${addFileError(res.error)}`)
           }
         }
         let preview: Session | null = null
@@ -1431,7 +1434,7 @@ export default function App(): React.JSX.Element {
   }, [formCopyOpen, editCopyOpen, compareOpen, accessibilityOpen, documentPropertiesOpen, extractOpen, grandTotalOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
 
   const runPdfTool = useCallback(async (kind: 'sanitize' | 'compress' | 'ocr' | 'pages' | 'stamp' | 'table',
-    options?: (StampCopyOptions & { original?: EditCopyOriginalRequest }) | { page: number; original?: EditCopyOriginalRequest }) => {
+    options?: (StampCopyOptions & { original?: EditCopyOriginalRequest }) | { page: number; original?: EditCopyOriginalRequest } | { original: EditCopyOriginalRequest }) => {
     try {
       const res = await window.wpt.pdfToolsRun(kind, options)
       if (!res) return
@@ -1450,9 +1453,7 @@ export default function App(): React.JSX.Element {
       }
       else setStatus(`Saved page images to ${output}.`)
     } catch (e) {
-      const raw = e instanceof Error ? e.message : String(e)
-      const cleaned = raw.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '').trim()
-      setStatus(`PDF tool stopped: ${cleaned || raw}`)
+      setStatus(`Nothing was saved. ${plainError(e, 'This PDF could not be processed.')}`)
     }
   }, [])
 
@@ -4008,6 +4009,7 @@ export default function App(): React.JSX.Element {
       agentPanelOpen,
       stampCopyOpen,
       tableExportOpen,
+      pdfCopyOpen: Boolean(pdfCopyTool),
       locateChoices: Boolean(locateChoices),
       shortcutsOpen,
       printPreflightOpen: Boolean(printPreflight),
@@ -4039,6 +4041,7 @@ export default function App(): React.JSX.Element {
       agentPanelOpen,
       stampCopyOpen,
       tableExportOpen,
+      pdfCopyTool,
       locateChoices,
       shortcutsOpen,
       printPreflight,
@@ -4732,25 +4735,25 @@ export default function App(): React.JSX.Element {
                 className: 'pdf-sanitize-trigger',
                 label: 'Save a safe copy…',
                 title: 'Remove metadata, scripts, attachments and hidden content in a new copy',
-                onSelect: () => void runPdfTool('sanitize')
+                onSelect: () => setPdfCopyTool('sanitize')
               },
               {
                 className: 'pdf-compress-trigger',
                 label: 'Save a smaller copy…',
                 title: 'Downsample large images in a new copy',
-                onSelect: () => void runPdfTool('compress')
+                onSelect: () => setPdfCopyTool('compress')
               },
               {
                 className: 'pdf-pages-trigger',
                 label: 'Export pages as images…',
                 title: 'Save every page of a PDF as a PNG image',
-                onSelect: () => void runPdfTool('pages')
+                onSelect: () => setPdfCopyTool('pages')
               },
               {
                 className: 'pdf-ocr-batch-trigger',
                 label: 'Make every scanned page searchable…',
                 title: 'Run local OCR on every scanned page in a new copy',
-                onSelect: () => void runPdfTool('ocr')
+                onSelect: () => setPdfCopyTool('ocr')
               },
               {
                 className: 'paste-page-trigger',
@@ -5607,6 +5610,12 @@ export default function App(): React.JSX.Element {
         onRun={(page: number, original?: EditCopyOriginalRequest) => {
           setTableExportOpen(false)
           void runPdfTool('table', original ? { page, original } : { page })
+        }} />}
+      {pdfCopyTool && <PdfCopyDialog tool={pdfCopyTool} binderPage={binderPageOriginal(session, current?.id)}
+        onClose={() => setPdfCopyTool(null)}
+        onRun={(original?: EditCopyOriginalRequest) => {
+          setPdfCopyTool(null)
+          void runPdfTool(pdfCopyTool, original && { original })
         }} />}
       {locateChoices && <LocateOriginalDialog sources={locateChoices}
         onChoose={(id) => { setLocateChoices(null); void locateOriginal(id) }}

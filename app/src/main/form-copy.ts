@@ -95,10 +95,13 @@ function formError(reason: string | undefined): Error {
     case 'FORM_UNSUPPORTED_FIELD':
       if (/no ordinary AcroForm/i.test(reason ?? '')) return new Error('This PDF has no ordinary native form fields to fill.')
       if (/grouped widget/i.test(reason ?? '')) return new Error('This form groups several widgets under one field; exact single-widget editing is unavailable.')
-      return new Error('That field has an unsupported type or appearance. Choose a simple single-line text field or checkbox.')
+      return new Error('This form has a field that cannot be read or filled safely here, so nothing was filled. The original was not changed.')
     case 'FORM_SOURCE_CHANGED':
       return new Error('The saved PDF changed. Choose it again before filling a form.')
     case 'FORM_INVALID_VALUE':
+      if (/cannot be shown/i.test(reason ?? '')) return new Error('That text does not fit in the field. Shorten it.')
+      if (/length limit/i.test(reason ?? '')) return new Error('That text is longer than this field allows.')
+      if (/already has that value/i.test(reason ?? '')) return new Error('The field already has that value.')
       return new Error('That value is not allowed. Use single-line standard keyboard characters that fit the field, or a checkbox value.')
     case 'FORM_CALC_CYCLE':
       return new Error('A calculation cycle prevents computing totals safely. Review the form formulas.')

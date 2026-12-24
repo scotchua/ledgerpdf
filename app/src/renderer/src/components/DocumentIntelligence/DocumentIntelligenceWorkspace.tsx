@@ -95,6 +95,22 @@ function loadPreferences(fallbackTheme: ThemeMode): WorkspacePreferences {
   }
 }
 
+/** One plain line for each file in a batch. */
+function batchItemText(item: any): string {
+  const name = String(item?.fileName || 'File');
+  if (item?.status === 'failed') return `${name}: ${formatDocIntelError(item.error, 'This file could not be processed.')}`;
+  if (item?.status === 'cancelled') return `${name}: canceled`;
+  const r = item?.result?.cached ?? item?.result ?? {};
+  const count = (n: unknown, one: string, many: string): string[] =>
+    typeof n === 'number' ? [`${n} ${n === 1 ? one : many}`] : [];
+  const parts = [
+    ...count(r.tableCount, 'table', 'tables'),
+    ...count(r.discrepancyCount, 'difference to check', 'differences to check'),
+    ...count(r.groupCount, 'document', 'documents'),
+  ];
+  return `${name}: done${parts.length ? `, ${parts.join(', ')}` : ''}`;
+}
+
 const THEME_TOKENS: Record<ThemeMode, Record<string, string>> = {
   light: {
     bg: '#f8fafc',
@@ -182,7 +198,9 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
   const [taxData, setTaxData] = useState<any>(null);
   const [separationData, setSeparationData] = useState<any>(null);
   const [workpaperData, setWorkpaperData] = useState<any>(null);
-  const [auditData, setAuditData] = useState<any>(null);
+  const [ocrQuality, setOcrQuality] = useState<any>(null);
+  /** The last tool and how it ended, for checks that drive this screen. */
+  const [toolState, setToolState] = useState<string>('');
   const [batchData, setBatchData] = useState<any>(null);
   const [batchNotice, setBatchNotice] = useState<{ text: string; error: boolean } | null>(null);
   // DI-002 Export lifecycle state (explicit destination, consistent overwrite, stale-preview invalidation)
@@ -205,7 +223,6 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
   const [ocrEditText, setOcrEditText] = useState<string>('');
   const [editableMatrix, setEditableMatrix] = useState<string[][]>([]);
   const [savedTableCfgMsg, setSavedTableCfgMsg] = useState<string>('');
-  const [selectedPipeline, setSelectedPipeline] = useState<string>('bank_statements_to_recon');
   // DI-006 The one table every native tape transfer reads: the extraction it was
   // loaded from (bound to file and binder page) and the editor's current state.
   const [tableBaseline, setTableBaseline] = useState<ExtractedTableBaseline | null>(null);
@@ -237,6 +254,9 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
     setFilePath(nextPath);
     setPageIndex(nextPageIndex);
     setHighlight(null);
+    setOcrQuality(null);
+    setBatchData(null);
+    setBatchNotice(null);
     setConversionOut(null);
     setExportDestPath('');
     setExportDestExists(false);
@@ -433,7 +453,8 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
     abortRef.current = ctrl;
     setBusy(true);
     setProgressPct(25);
-    setStatusMessage(`Running ${tool}...`);
+    setStatusMessage('Working…');
+    setToolState(`${tool}:running`);
     try {
       const env: any = await client.invokeTool(tool, args, ctrl.signal);
       if (ctrl.signal.aborted) return;
@@ -441,15 +462,18 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
       if (!env?.ok) {
         const plain = formatDocIntelError(env?.error);
         setStatusMessage(plain);
+        setToolState(`${tool}:failed`);
         onError?.(plain);
       } else {
+        setStatusMessage('Done.');
+        setToolState(`${tool}:done`);
         onSuccess(env.result);
-        setStatusMessage(`Completed ${tool}`);
       }
     } catch (err: unknown) {
       if (!ctrl.signal.aborted) {
         const plain = formatDocIntelError(err);
         setStatusMessage(plain);
+        setToolState(`${tool}:failed`);
         onError?.(plain);
       }
     } finally {
@@ -481,7 +505,12 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
         { paths: [requestedPath], recipe, output_dir: folder.path },
         (res) => {
           setBatchData(res);
-          setBatchNotice({ text: `Batch files are in ${folder.path}`, error: false });
+          const failed = (res?.summary?.items || []).filter((item: any) => item.status === 'failed').length;
+          setBatchNotice(
+            failed
+              ? { text: `${failed} ${failed === 1 ? 'file' : 'files'} could not be processed. Anything written is in ${folder.path}`, error: true }
+              : { text: `Batch files are in ${folder.path}`, error: false },
+          );
         },
         (plain) => setBatchNotice({ text: plain, error: true }),
       );
@@ -620,10 +649,24 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
               >
                 Run Local OCR
               </button>
-              <button style={btnStyle} disabled={busy || !filePath} onClick={() => void runTool('document_ocr_quality_report', { path: filePath }, setOcrData)}>
+              <button style={btnStyle} disabled={busy || !filePath} onClick={() => void runTool('document_ocr_quality_report', { path: filePath }, setOcrQuality)}>
                 OCR Quality Audit
               </button>
             </div>
+            {Array.isArray(ocrQuality?.quality) && (
+              <div data-testid="ocr-quality" style={{ fontSize: 12, marginBottom: 10 }}>
+                <strong>Quality of the recognized text</strong>
+                <ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>
+                  {ocrQuality.quality.map((q: any) => (
+                    <li key={q.pageNumber}>
+                      Page {q.pageNumber}: average confidence {q.averageConfidence}%, {q.suspiciousWordCount}{' '}
+                      {q.suspiciousWordCount === 1 ? 'word' : 'words'} to check, {q.unrecognizedRegionCount}{' '}
+                      {q.unrecognizedRegionCount === 1 ? 'area' : 'areas'} not read
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
             {ocrData?.pages?.items && (
               <div style={{ maxHeight: 260, overflowY: 'auto', fontSize: 12 }}>
                 {ocrData.pages.items.map((pg: any) => (
@@ -1050,7 +1093,12 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
                 Saved successfully to <code>{lastExportedPath}</code> (source document unchanged).
               </div>
             )}
-            {conversionOut && <pre style={{ fontSize: 11, overflowX: 'auto' }}>{JSON.stringify(conversionOut, null, 2)}</pre>}
+            {conversionOut?.confirmToken && (
+              <div role="status" data-testid="export-plan" style={{ fontSize: 12 }}>
+                Ready to save {String(conversionOut.outputFormat || exportFormat).toUpperCase()} to <code>{conversionOut.plannedOutput}</code>
+                {conversionOut.overwrite ? ', replacing the file there' : ''}. Nothing is written until you confirm.
+              </div>
+            )}
           </div>
         );
       }
@@ -1075,7 +1123,13 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
                 {batchNotice.text}
               </div>
             )}
-            {batchData && <pre style={{ fontSize: 11, marginTop: 10, overflowX: 'auto' }}>{JSON.stringify(batchData, null, 2)}</pre>}
+            {Array.isArray(batchData?.summary?.items) && (
+              <ul data-testid="batch-result" style={{ fontSize: 12, marginTop: 8, paddingLeft: 18 }}>
+                {batchData.summary.items.map((item: any) => (
+                  <li key={item.itemId}>{batchItemText(item)}</li>
+                ))}
+              </ul>
+            )}
           </div>
         );
 
@@ -1095,16 +1149,6 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
                 ))}
               </ul>
             )}
-          </div>
-        );
-
-      case 'templates':
-        return (
-          <div style={panelStyle} data-workspace="templates" role="tabpanel">
-            <h3>Multi-Page Accounting Extraction Template Designer &amp; Drift Guard</h3>
-            <p style={{ fontSize: 13, color: colors.muted }}>
-              Supports multi-page anchors, version migration, template diffing, and strict layout-drift refusal (&gt; 8% anchor shift).
-            </p>
           </div>
         );
 
@@ -1258,72 +1302,32 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
                 </ul>
               </div>
             )}
-            {workpaperData && <pre style={{ fontSize: 11, marginTop: 10, overflowX: 'auto' }}>{JSON.stringify(workpaperData, null, 2)}</pre>}
-          </div>
-        );
-      }
-
-      case 'pipelines':
-        return (
-          <div style={panelStyle} data-workspace="pipelines" role="tabpanel">
-            <h3>8 Configurable Local Accounting Automation Pipelines</h3>
-            <select
-              aria-label="Accounting pipeline"
-              value={selectedPipeline}
-              onChange={(e) => setSelectedPipeline(e.target.value)}
-              style={{ padding: 6, borderRadius: 4, border: `1px solid ${colors.border}`, background: colors.bg, color: colors.text, marginRight: 8 }}
-            >
-              <option value="bank_statements_to_recon">Bank Statements -&gt; Reconciliation Workbook</option>
-              <option value="tax_package_to_indexed_binder">Tax Package -&gt; Indexed Binder &amp; Summary</option>
-              <option value="financial_statements_to_cross_footed_workpapers">Financial Statements -&gt; Cross-Footed Workpapers</option>
-              <option value="invoices_to_excel">Invoices &amp; Receipts -&gt; Categorized Excel</option>
-              <option value="general_ledger_to_support_index">General Ledger -&gt; Support Document Index</option>
-              <option value="depreciation_to_asset_register">Depreciation Schedule -&gt; Fixed Asset Register</option>
-              <option value="brokerage_to_transaction_inventory">Brokerage Statement -&gt; Transaction Inventory</option>
-              <option value="prior_vs_current_variance_analysis">Prior vs Current Period -&gt; Variance Analysis</option>
-            </select>
-            <span style={{ fontSize: 12, color: colors.muted }}>Preview + explicit approval enforced before writing files.</span>
-          </div>
-        );
-
-      case 'reconcile':
-        return (
-          <div style={panelStyle} data-workspace="reconcile" role="tabpanel">
-            <h3>Period Variance, Missing Periods &amp; Carryforward Reconciliation</h3>
-            <p style={{ fontSize: 13, color: colors.muted }}>
-              Screens prior-period vs current-period balances, beginning-to-ending carryforwards, and material variances.
-            </p>
-          </div>
-        );
-
-      case 'collaboration':
-        return (
-          <div style={panelStyle} data-workspace="collaboration" role="tabpanel">
-            <h3>Human &amp; Agent Collaborative Review</h3>
-            <p style={{ fontSize: 13, color: colors.muted }}>
-              All AI proposals remain editable, auditable, and strictly separated from human sign-off (`AGENT_CANNOT_IMPERSONATE_HUMAN`).
-            </p>
-          </div>
-        );
-
-      case 'history':
-        return (
-          <div style={panelStyle} data-workspace="history" role="tabpanel">
-            <h3>Extraction Audit Trail &amp; Correction History</h3>
-            <button style={btnStyle} disabled={busy} onClick={() => void runTool('document_extraction_audit', { limit: 50 }, setAuditData)}>
-              Refresh Audit Log
-            </button>
-            {auditData?.items && (
-              <ul style={{ marginTop: 10, fontSize: 12, maxHeight: 260, overflowY: 'auto' }}>
-                {auditData.items.map((a: any) => (
-                  <li key={a.auditId}>
-                    <code>{a.timestampUtc}</code> — <strong>{a.toolName}</strong> [{a.status}] {a.summary}
-                  </li>
-                ))}
-              </ul>
+            {workpaperData?.computedTotal !== undefined && (
+              <div data-testid="engine-tape" style={{ fontSize: 12, marginTop: 10 }}>
+                <strong>{workpaperData.title}</strong>: {(workpaperData.items || []).length} lines, total {workpaperData.computedTotal}
+                {workpaperData.targetTotal != null && `, printed total ${workpaperData.targetTotal}, difference ${workpaperData.variance}`}
+              </div>
+            )}
+            {Array.isArray(workpaperData?.exceptions) && (
+              <div data-testid="open-exceptions" style={{ fontSize: 12, marginTop: 10 }}>
+                <strong>
+                  {workpaperData.totalOpenExceptions === 0
+                    ? 'No open exceptions were found.'
+                    : `${workpaperData.totalOpenExceptions} open ${workpaperData.totalOpenExceptions === 1 ? 'exception' : 'exceptions'}`}
+                </strong>
+                <ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>
+                  {workpaperData.exceptions.map((e: any) => (
+                    <li key={e.exceptionId}>
+                      {e.summary}
+                      {e.difference != null && ` (difference ${e.difference})`}
+                    </li>
+                  ))}
+                </ul>
+              </div>
             )}
           </div>
         );
+      }
 
       case 'settings':
         return (
@@ -1395,7 +1399,7 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
             {prefs.navCollapsed ? '»' : '«'}
           </button>
           <strong style={{ fontSize: 16 }}>LedgerPDF Document Intelligence</strong>
-          <span role="status" aria-live="polite" style={{ fontSize: 12, color: colors.muted }}>
+          <span role="status" aria-live="polite" data-tool-state={toolState} style={{ fontSize: 12, color: colors.muted }}>
             {statusMessage}
           </span>
           {busy && (

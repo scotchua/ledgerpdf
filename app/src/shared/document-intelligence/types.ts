@@ -12,13 +12,8 @@ export type WorkspaceTabId =
   | 'conversion'
   | 'batch'
   | 'separation'
-  | 'templates'
   | 'tax'
-  | 'history'
   | 'workpapers'
-  | 'pipelines'
-  | 'reconcile'
-  | 'collaboration'
   | 'settings';
 
 export interface WorkspaceTabDef {
@@ -36,13 +31,8 @@ export const WORKSPACE_TABS: readonly WorkspaceTabDef[] = [
   { id: 'conversion', label: 'Conversion Hub', shortKey: '5', description: '16-format export, combine-to-PDF & Office round-trip' },
   { id: 'batch', label: 'Batch Dashboard', shortKey: '6', description: 'SQLite-checkpointed queue, crash recovery & progress' },
   { id: 'separation', label: 'Document Separation', shortKey: '7', description: '13 boundary cues, duplicate page check & naming templates' },
-  { id: 'templates', label: 'Template Designer', shortKey: '8', description: 'Multi-page anchors, versioning, diff & drift refusal' },
   { id: 'tax', label: 'US Tax Forms', shortKey: '9', description: '19 IRS forms, date-role separation & cross-box validation' },
   { id: 'workpapers', label: 'Evidence & Tapes', shortKey: '-', description: 'Native calculator tapes, reconciliations & open exceptions' },
-  { id: 'pipelines', label: 'Accounting Pipelines', shortKey: 'p', description: '8 configurable local accounting automation workflows' },
-  { id: 'reconcile', label: 'Period Variance', shortKey: 'v', description: 'Prior-year vs current-year variance & carryforward check' },
-  { id: 'collaboration', label: 'Agent Collaboration', shortKey: 'a', description: 'Human-in-the-loop proposals, approval & escalation' },
-  { id: 'history', label: 'Extraction History', shortKey: '0', description: 'PII-redacted MCP audit & correction log' },
   { id: 'settings', label: 'Preferences', shortKey: ',', description: 'Theme, OCR backend policy, split width & approved folders' },
 ] as const;
 

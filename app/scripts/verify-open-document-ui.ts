@@ -8,6 +8,7 @@ import assert from 'node:assert/strict'
 import { BINDER_SOURCE_ID, SESSION_FORMAT_VERSION, type Session } from '../src/renderer/src/session'
 import { binderPageOriginal } from '../src/renderer/src/edit-copy-original'
 import { formatDocIntelError, stripIpcErrorPrefix } from '../src/shared/document-intelligence/error-messages'
+import { addFileError, MISSING_PART_MESSAGE, plainError } from '../src/shared/plain-errors'
 
 const shaA = 'a'.repeat(64)
 const shaB = 'b'.repeat(64)
@@ -161,5 +162,22 @@ assert.equal(
   'This page is stored in the binder’s own working PDF, not an original. Choose the original PDF yourself.'
 )
 assert.equal(RAW_CODE_RE.test(formattedWrapped), false)
+
+// Engine errors reach the screen as sentences: no class name, code, path or raw data.
+const FALLBACK = 'This PDF could not be processed.'
+const ipc = (text: string): Error => new Error(`Error invoking remote method 'pdfTools:run': Error: ${text}`)
+assert.equal(plainError(ipc('CompressRefusal: COMPRESS_NOTHING_TO_DO: This PDF has no large images.'), FALLBACK),
+  'This PDF has no large images.')
+assert.equal(plainError(ipc('Choose a saved PDF up to 128 MiB.'), FALLBACK), 'Choose a saved PDF up to 128 MiB.')
+for (const raw of ['ValueError: /Users/someone/Clients/file.pdf: bad xref', 'KeyError: "/Root"', '{"ok": false}', '',
+  'Traceback (most recent call last):', 'RuntimeError: C:\\Users\\someone\\file.pdf failed', 'SOME_CODE'])
+  assert.ok(!/Error|Traceback|Users|SOME_CODE|[{}]/.test(plainError(ipc(raw), FALLBACK)), raw)
+assert.equal(plainError('ModuleNotFoundError: No module named cv2', FALLBACK), MISSING_PART_MESSAGE)
+assert.equal(formatDocIntelError('ModuleNotFoundError: No module named cv2'), MISSING_PART_MESSAGE)
+assert.match(plainError('SanitizeRefusal: SANITIZE_ENCRYPTED: The PDF is encrypted.', FALLBACK), /password protected/)
+assert.equal(addFileError('PasswordError: /Users/someone/locked.pdf: invalid password'),
+  'This PDF is password protected. Save an unlocked copy, then add that.')
+assert.ok(!/Error|Users/.test(addFileError('PdfError: /Users/someone/bad.pdf: unable to find trailer')))
+assert.ok(addFileError(undefined).length > 0)
 
 console.log('verify-open-document-ui: all OD-1, OD-3, OD-4 model & message checks passed')

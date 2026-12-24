@@ -87,7 +87,11 @@ function engineError(reason: unknown, family: 'FORM' | 'CROP' | 'EXTRACT'): Form
       return refuse('The selected PDF changed. Choose it again before authoring a form.', true)
     case 'FORM_OUTPUT_EXISTS':
       return refuse('That destination already exists. Choose a new PDF filename.')
-    case 'FORM_INVALID_VALUE': case 'FORM_NAME_CONFLICT':
+    case 'FORM_NAME_CONFLICT':
+      return refuse('This PDF already has a field with one of these names. Rename the new field and preview again.')
+    case 'FORM_INVALID_VALUE':
+      if (/overlap/i.test(String(reason)))
+        return refuse('A new field overlaps a field already in this PDF. Move the new field and preview again.')
       return refuse('A field name, type, page or position is not valid. Review the fields and preview again.')
     case 'FORM_CALC_CYCLE':
       return refuse('A calculation cycle was detected between fields. Remove the circular reference and try again.')

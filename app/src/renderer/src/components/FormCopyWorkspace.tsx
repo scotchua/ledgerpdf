@@ -324,11 +324,21 @@ export function FormCopyWorkspace({ binderPage = null, onClose }: { binderPage?:
   const select = (field: FormCopyField, option?: string): void => {
     if (working) return
     if (field.id === fieldId && option === undefined) return
-    if (pending && field.id !== fieldId) {
+    const kept = pending && field.id !== fieldId ? request : null
+    if (pending && field.id !== fieldId && !kept) {
       setNotice('This field has an unqueued change. Add it to the queue or discard it before selecting another field.')
       return
     }
+    if (kept && queue.length >= 24 && !queuedSelected) {
+      setError('A form packet can contain at most 24 distinct fields.')
+      return
+    }
     invalidate()
+    if (kept) {
+      // Going on to the next field keeps what was typed in this one.
+      setQueue(upsertQueue(kept))
+      setNotice(`${kept.label} on page ${kept.page_index + 1} added to the queue.`)
+    }
     setFieldId(field.id)
     setValue(option ?? queue.find(item => item.page_index === pageIndex && item.field_id === field.id)?.value ?? field.value)
     setOverrideInput(field.name ? (overrides[field.name] ?? '') : '')
