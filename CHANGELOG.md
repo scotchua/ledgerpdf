@@ -7,6 +7,12 @@ Versioning once a stable compatibility promise is published.
 
 ### Added
 
+- **Split PDF.** Split one PDF into separate files by top-level bookmark or by a
+  fixed number of pages. A preview lists each file, its pages and anything that
+  will be removed, and every file is checked page for page against the source
+  before any is written. Signed files and fillable forms are refused. The source
+  never changes. Agents can preview and run a split inside approved folders, but
+  splitting a LedgerPDF binder needs your approval.
 - **Ask me before each change**, in Agent access. When it is on, every change an
   agent makes to the open binder waits. A card names the agent, says what the
   change would do and on which page, and you approve or reject that one change.

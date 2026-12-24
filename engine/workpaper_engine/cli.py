@@ -424,6 +424,15 @@ def handle(command: dict) -> dict:
     if cmd == "table_export":
         from .table_export import table_export
         return {"ok": True, "result": table_export(command)}
+    if cmd == "split_pdf_info":
+        from .split_pdf import split_pdf_info
+        return {"ok": True, "result": split_pdf_info(command)}
+    if cmd == "split_pdf_preview":
+        from .split_pdf import split_pdf
+        return {"ok": True, "result": split_pdf(command, apply=False)}
+    if cmd == "split_pdf_apply":
+        from .split_pdf import split_pdf
+        return {"ok": True, "result": split_pdf(command, apply=True)}
     if isinstance(cmd, str) and cmd.startswith("production_"):
         from .production.cli_dispatch import handle_production_command
         handled = handle_production_command(command)
@@ -564,6 +573,13 @@ def main() -> int:
             result = {"ok": False,
                       "error": str(exc) if isinstance(exc, FormCopyRefusal)
                       else "FORM_UNSAFE_DOCUMENT: The PDF calculation could not be previewed."}
+        elif isinstance(command, dict) and command.get("cmd") in {
+            "split_pdf_info", "split_pdf_preview", "split_pdf_apply"
+        }:
+            from .split_pdf import SplitRefusal
+            result = {"ok": False,
+                      "error": str(exc) if isinstance(exc, SplitRefusal)
+                      else "SPLIT_OPERATION_REFUSED: The PDF could not be split safely."}
         else:
             result = {
                 "ok": False,
