@@ -2012,7 +2012,8 @@ def join_paragraphs_bytes(
         p1 = _find_paragraph(model, first_paragraph_id)
         p2 = _find_paragraph(model, second_paragraph_id)
         if not p1.editable or not p2.editable:
-            raise NativeEditRefusal("PARAGRAPH_UNEDITABLE", "One of the selected paragraphs cannot be edited.")
+            reason = next((p.refusal_reason for p in (p1, p2) if not p.editable and p.refusal_reason), None)
+            raise NativeEditRefusal("PARAGRAPH_UNEDITABLE", reason or "One of the selected paragraphs cannot be edited.")
         if p1.column_id != p2.column_id:
             raise NativeEditRefusal("CROSS_COLUMN_JOIN_REFUSED", "Cannot join paragraphs from different columns.")
         if p1.id == p2.id:

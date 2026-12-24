@@ -31,6 +31,7 @@ from workpaper_engine.native_editor.object_editor import (
     transform_image_bytes,
 )
 from workpaper_engine.native_editor.paragraph_editor import (
+    join_paragraphs_bytes,
     delete_in_paragraph_bytes,
     insert_in_paragraph_bytes,
     replace_paragraph_bytes,
@@ -249,13 +250,23 @@ def _effects_hook(pdf, page):
         SM=Dictionary(SMask=Dictionary(S=Name("/Luminosity"), G=group)),
         BM=Dictionary(BM=Name("/Multiply")),
         OK=Dictionary(SMask=Name("/None"), BM=Name("/Normal")),
+        LN=Dictionary(BM=Array([Name("/Normal")])),
+        LC=Dictionary(BM=Array([Name("/Compatible"), Name("/Multiply")])),
+        LU=Dictionary(BM=Array([Name("/Unknown"), Name("/Normal")])),
+        LX=Dictionary(BM=Array([Name("/Unknown")])),
+        LM=Dictionary(BM=Array([Name("/Multiply"), Name("/Normal")])),
+        LV=Dictionary(BM=Array([Name("/Unknown"), Name("/Screen"), Name("/Normal")])),
     )
     page.Resources.XObject = Dictionary(Im=pdf.make_stream(
         b"\xff\x00\x00" * 100, Type=Name("/XObject"), Subtype=Name("/Image"), Width=10, Height=10,
         ColorSpace=Name("/DeviceRGB"), BitsPerComponent=8))
 
 
-@pytest.mark.parametrize("gs, allowed", [(b"/SM gs", False), (b"/BM gs", False), (b"/OK gs", True), (b"/SM gs /OK gs", True)])
+@pytest.mark.parametrize("gs, allowed", [
+    (b"/SM gs", False), (b"/BM gs", False), (b"/OK gs", True), (b"/SM gs /OK gs", True),
+    # A list means the first blend mode the reader knows.
+    (b"/LN gs", True), (b"/LC gs", True), (b"/LU gs", True), (b"/LX gs", True), (b"/LM gs", False), (b"/LV gs", False),
+])
 def test_edr11_soft_masks_and_blend_modes_are_refused_not_dropped(gs, allowed):
     text_src = _mk_pdf(b"q " + gs + b" BT /F1 24 Tf 72 700 Td (HHHH rent paid) Tj ET Q", hook=_effects_hook)
     image_src = _mk_pdf(b"q " + gs + b" 60 0 0 60 100 200 cm /Im Do Q", hook=_effects_hook)
@@ -271,6 +282,18 @@ def test_edr11_soft_masks_and_blend_modes_are_refused_not_dropped(gs, allowed):
         replace_paragraph_bytes(text_src, 0, para.id, "HHHH rent")
     with pytest.raises(NativeEditRefusal, match="soft mask or blend mode"):
         transform_image_bytes(image_src, 0, image.id, {"dxPt": 100, "dyPt": 0})
+
+
+@pytest.mark.parametrize("masked", [0, 1])
+def test_msk4_joining_names_the_reason_a_paragraph_cannot_be_edited(masked):
+    gs = [b"/SM gs " if n == masked else b"" for n in range(2)]
+    src = _mk_pdf(b"q " + gs[0] + b"BT /F1 12 Tf 72 700 Td (First paragraph here) Tj ET Q "
+                  b"q " + gs[1] + b"BT /F1 12 Tf 72 660 Td (Second paragraph here) Tj ET Q", hook=_effects_hook)
+    with pikepdf.open(BytesIO(src)) as pdf:
+        first, second = inspect_page(pdf, 0).paragraphs
+    with pytest.raises(NativeEditRefusal, match="soft mask or blend mode") as exc:
+        join_paragraphs_bytes(src, 0, first.id, second.id)
+    assert exc.value.code == "PARAGRAPH_UNEDITABLE"
 
 
 def test_edr4_unencoded_helvetica_supports_accents_bullets_and_euro(tmp_path: Path):

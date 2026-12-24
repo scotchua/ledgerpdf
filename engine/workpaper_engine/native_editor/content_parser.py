@@ -701,6 +701,21 @@ def _clip_contains_box(
     return True
 
 
+_BLEND_MODES = frozenset(
+    "/" + name for name in (
+        "Normal Compatible Multiply Screen Overlay Darken Lighten ColorDodge ColorBurn HardLight SoftLight "
+        "Difference Exclusion Hue Saturation Color Luminosity"
+    ).split()
+)
+
+
+def _is_special_blend(value: Any) -> bool:
+    """True when /BM is anything but plain painting. A list means the first standard mode in it."""
+    if isinstance(value, Array):
+        value = next((v for v in value if isinstance(v, Name) and str(v) in _BLEND_MODES), Name("/Normal"))
+    return value not in (Name("/Normal"), Name("/Compatible"))
+
+
 class _ClipPath:
     """Track the path relevant to W/W* until its terminating paint or n operator."""
 
@@ -1494,7 +1509,7 @@ def inspect_page(pdf: pikepdf.Pdf, page_index: int) -> PageModel:
                         if Name("/SMask") in ext_dict:
                             gstate.soft_mask = ext_dict.get(Name("/SMask")) != Name("/None")
                         if Name("/BM") in ext_dict:
-                            gstate.blend_mode = ext_dict.get(Name("/BM")) not in (Name("/Normal"), Name("/Compatible"))
+                            gstate.blend_mode = _is_special_blend(ext_dict.get(Name("/BM")))
             elif op_name in ("W", "W*"):
                 clip_path.pending = True
             elif op_name == "w" and len(operands) == 1:
