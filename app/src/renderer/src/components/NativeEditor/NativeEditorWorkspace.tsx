@@ -159,6 +159,9 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
   const inspectInFlightRef = useRef(false)
   const chooseSeqRef = useRef(0)
   const initialBinderPageRef = useRef(binderPage)
+  // True only while the binder's document loads by itself. The person asked for
+  // nothing yet, so this load, unlike every other, must not hold the window open.
+  const openingBinderPageRef = useRef(false)
   const mountedRef = useRef(false)
 
   const dismissDiscard = useCallback(() => {
@@ -286,6 +289,7 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
       return
     }
     const seq = ++chooseSeqRef.current
+    openingBinderPageRef.current = true
     setInspectBusy(true)
     setError(null)
     setStatusNotice(null)
@@ -309,7 +313,10 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
         ) {
           releaseSource(opened.sourceId)
         }
-        if (mountedRef.current && seq === chooseSeqRef.current) setInspectBusy(false)
+        if (seq === chooseSeqRef.current) {
+          openingBinderPageRef.current = false
+          if (mountedRef.current) setInspectBusy(false)
+        }
       }
     })()
     return () => {
@@ -322,6 +329,7 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
     dismissDiscard()
     const invoker = document.activeElement as HTMLElement | null
     const seq = ++chooseSeqRef.current
+    openingBinderPageRef.current = false
     setInspectBusy(true)
     setError(null)
     setStatusNotice(null)
@@ -684,6 +692,10 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
   }
 
   const requestClose = useCallback(() => {
+    if (openingBinderPageRef.current) {
+      onClose()
+      return
+    }
     if (busy || inspectInFlightRef.current) return
     if (hasUnsavedEdits) {
       dismissDiscard()

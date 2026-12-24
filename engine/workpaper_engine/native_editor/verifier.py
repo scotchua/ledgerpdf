@@ -54,7 +54,25 @@ def verify_other_pages_unchanged(
     *,
     scale: float = 1.0,
 ) -> None:
-    """Verify every page other than `edited_page_index` kept identical streams and pixels."""
+    """Verify every page other than `edited_page_index` kept identical streams and pixels.
+
+    A single edit asks this twice about the same two documents: once inside the
+    edit and once for the whole request. The answer depends only on the inputs,
+    so the pair that passed last is not compared again.
+    """
+    global _last_unchanged
+    asked = (sha256(before_bytes).digest(), sha256(after_bytes).digest(), edited_page_index, scale)
+    if asked == _last_unchanged:
+        return
+    _compare_other_pages(before_bytes, after_bytes, edited_page_index, scale)
+    _last_unchanged = asked
+
+
+# Digests of the last pair that passed, never the documents and never a failure.
+_last_unchanged: tuple[bytes, bytes, int, float] | None = None
+
+
+def _compare_other_pages(before_bytes: bytes, after_bytes: bytes, edited_page_index: int, scale: float) -> None:
     with pikepdf.open(BytesIO(before_bytes)) as pb, pikepdf.open(BytesIO(after_bytes)) as pa:
         if len(pb.pages) != len(pa.pages):
             raise NativeEditRefusal(
