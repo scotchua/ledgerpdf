@@ -404,13 +404,15 @@ def _emit_paragraph_operators(
         if not wline.segments:
             continue
         ux, uy = _visual_pt_to_user(geom, user_unit, wline.left_x, wline.baseline_y)
-        ops.append(([basis[0], basis[1], basis[2], basis[3], round(ux, 4), round(uy, 4)], Operator("Tm")))
+        tm_dec = max(4, int(math.ceil(math.log10(max(user_unit, 1.0)))) + 3)
+        tf_dec = max(3, int(math.ceil(math.log10(max(user_unit, 1.0)))) + 3)
+        ops.append(([basis[0], basis[1], basis[2], basis[3], round(ux, tm_dec), round(uy, tm_dec)], Operator("Tm")))
 
         for seg in wline.segments:
             if not seg.text:
                 continue
             if seg.plan.font_resource != last_font or abs(seg.font_size_pt - (last_fs or 0.0)) > 0.005:
-                ops.append(([Name("/" + seg.plan.font_resource), round(seg.font_size_pt / user_unit, 3)], Operator("Tf")))
+                ops.append(([Name("/" + seg.plan.font_resource), round(seg.font_size_pt / user_unit, tf_dec)], Operator("Tf")))
                 last_font = seg.plan.font_resource
                 last_fs = seg.font_size_pt
             color_key = seg.color_ops if seg.color_ops else ("rg", seg.color_rgb)
@@ -1454,27 +1456,65 @@ def _same_color_ops(
     )
 
 
-def _require_saved_styles(lines: list[_WrappedLine], check_model: PageModel) -> None:
-    """Refuse when the saved page does not show the edited text in the expected color and size."""
+def _require_saved_styles(lines: list[_WrappedLine], check_model: PageModel, user_unit: float = 1.0) -> None:
+    """Refuse when saved runs do not match edited segments in position, order, color, and size (CLF-3).
+
+    - Tolerances derive from the writer's Tm (4+ decimals) and Tf (3+ decimals) rounding scaled by user_unit.
+    - Each saved run is consumed at most once, in reading order per line, with exact normalized text equality.
+    """
+    eff_unit = max(float(user_unit), 1.0)
+    pos_tol = max(0.05, 0.5e-4 * eff_unit * 2.0 + 0.01)
+    size_tol = max(0.05, 0.5e-3 * eff_unit * 1.1 + 0.01)
+    x_tol = max(1.0, pos_tol * 2.0)
+
+    used_run_indices: set[int] = set()
     for wline in lines:
-        # Only this line's own text counts. The same words elsewhere on the page prove nothing.
-        saved = [
-            ("".join(r.text.split()), _normalized_color_ops(r.color_ops, r.color_rgb), r.font_size_pt)
-            for r in check_model.runs
-            if abs(r.baseline_visual[1] - wline.baseline_y) < 0.5
-            and r.bbox_visual.right > wline.left_x - 0.5
-            and r.bbox_visual.left < wline.left_x + wline.width_pt + 0.5
+        line_runs = [
+            (idx, r)
+            for idx, r in enumerate(check_model.runs)
+            if idx not in used_run_indices
+            and abs(r.baseline_visual[1] - wline.baseline_y) <= pos_tol
+            and r.bbox_visual.right >= wline.left_x - x_tol
+            and r.bbox_visual.left <= wline.left_x + wline.width_pt + x_tol
         ]
+        line_runs.sort(key=lambda pair: (pair[1].bbox_visual.left, abs(pair[1].baseline_visual[1] - wline.baseline_y), pair[0]))
+
+        cursor = 0
         for seg in wline.segments:
             want = "".join(seg.text.split())
             if not want:
                 continue
             color = _normalized_color_ops(seg.color_ops, seg.color_rgb)
-            if not any(want in text and _same_color_ops(color, ops) and abs(size - seg.font_size_pt) < 0.05 for text, ops, size in saved):
+            matched_slice: list[tuple[int, TextRun]] | None = None
+            matched_end = cursor
+
+            for start in range(cursor, len(line_runs)):
+                acc = ""
+                for end in range(start + 1, len(line_runs) + 1):
+                    acc += "".join(line_runs[end - 1][1].text.split())
+                    if len(acc) > len(want):
+                        break
+                    if acc == want:
+                        candidate = line_runs[start:end]
+                        if all(
+                            _same_color_ops(color, _normalized_color_ops(r.color_ops, r.color_rgb))
+                            and abs(r.font_size_pt - seg.font_size_pt) <= size_tol
+                            for _, r in candidate
+                        ):
+                            matched_slice = candidate
+                            matched_end = end
+                        break
+                if matched_slice is not None:
+                    break
+
+            if matched_slice is None:
                 raise NativeEditRefusal(
                     "TEXT_STYLE_CHANGED",
                     "The saved text did not keep its expected color and size, so nothing was written.",
                 )
+            for idx, _ in matched_slice:
+                used_run_indices.add(idx)
+            cursor = matched_end
 
 
 def _apply_spans_or_text(
@@ -1829,7 +1869,7 @@ def replace_paragraph_bytes(
         )
         with pikepdf.open(BytesIO(out_bytes)) as check_pdf:
             check_model = inspect_page(check_pdf, page_index)
-            _require_saved_styles(wrapped_lines, check_model)
+            _require_saved_styles(wrapped_lines, check_model, user_unit=user_unit)
             extracted_norm = " ".join(p.text for p in check_model.paragraphs).replace("\n", " ")
             for tok in after_joined.split():
                 if len(tok) >= 2 and tok not in extracted_norm and tok not in " ".join(r.text for r in check_model.runs):

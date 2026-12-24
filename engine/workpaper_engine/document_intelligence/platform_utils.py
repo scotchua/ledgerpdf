@@ -76,6 +76,92 @@ def peak_rss_mb(*, include_children: bool = False) -> float:
     return round(self_mb + child_mb, 2)
 
 
+def current_rss_mb() -> float:
+    """Return current resident set size in MiB (never falls back to peak RSS)."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wintypes.DWORD),
+                    ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            counters = PROCESS_MEMORY_COUNTERS()
+            counters.cb = ctypes.sizeof(counters)
+            current = ctypes.windll.kernel32.GetCurrentProcess
+            current.argtypes = []
+            current.restype = wintypes.HANDLE
+            read = ctypes.windll.psapi.GetProcessMemoryInfo
+            read.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD]
+            read.restype = wintypes.BOOL
+            if read(current(), ctypes.byref(counters), counters.cb):
+                return round(counters.WorkingSetSize / (1024.0 * 1024.0), 2)
+        except Exception:
+            return 0.0
+        return 0.0
+
+    if sys.platform == "darwin":
+        try:
+            import ctypes
+
+            class _TimeValue(ctypes.Structure):
+                _fields_ = [("seconds", ctypes.c_int32), ("microseconds", ctypes.c_int32)]
+
+            class _MachTaskBasicInfo(ctypes.Structure):
+                _fields_ = [
+                    ("virtual_size", ctypes.c_uint64),
+                    ("resident_size", ctypes.c_uint64),
+                    ("resident_size_max", ctypes.c_uint64),
+                    ("user_time", _TimeValue),
+                    ("system_time", _TimeValue),
+                    ("policy", ctypes.c_int32),
+                    ("suspend_count", ctypes.c_int32),
+                ]
+
+            lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+            mach_task_self = lib.mach_task_self
+            mach_task_self.argtypes = []
+            mach_task_self.restype = ctypes.c_uint32
+            task_info = lib.task_info
+            task_info.argtypes = [
+                ctypes.c_uint32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_uint32),
+            ]
+            task_info.restype = ctypes.c_int32
+
+            MACH_TASK_BASIC_INFO = 20
+            info = _MachTaskBasicInfo()
+            count = ctypes.c_uint32(ctypes.sizeof(info) // ctypes.sizeof(ctypes.c_int32))
+            if task_info(mach_task_self(), MACH_TASK_BASIC_INFO, ctypes.byref(info), ctypes.byref(count)) == 0:
+                return round(info.resident_size / (1024.0 * 1024.0), 2)
+        except Exception:
+            return 0.0
+        return 0.0
+
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    kb = int(line.split()[1])
+                    return round(kb / 1024.0, 2)
+    except OSError:
+        return 0.0
+    return 0.0
+
+
 def find_libreoffice_exe() -> str | None:
     """Locate LibreOffice `soffice` across Linux, macOS, and Windows (DI-007)."""
     env_override = os.environ.get("WPT_LIBREOFFICE") or os.environ.get("LEDGERPDF_SOFFICE")

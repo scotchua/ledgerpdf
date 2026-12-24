@@ -43,6 +43,11 @@ type DiscardAction =
   | { kind: 'close' }
   | { kind: 'page'; targetPage: number }
   | { kind: 'source'; source: EditorSource; sha256: string }
+  | { kind: 'new_textbox'; bbox: [number, number, number, number] }
+  | { kind: 'tool'; nextTool: NativeEditorToolMode }
+  | { kind: 'pick_image' }
+  | { kind: 'view'; nextView: NativeEditorViewMode }
+  | { kind: 'continue_copy' }
 
 async function inspectPage(sourceId: string, index: number, expectedSha?: string): Promise<LoadedPage> {
   const [inspection, accessibility] = await Promise.all([
@@ -208,6 +213,7 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
     (alignment !== selectedParagraph.alignment &&
       (queuedParagraph?.kind !== 'replace_paragraph' || alignment !== queuedParagraph.alignment))
   ))
+  const hasUnfinishedTextboxText = Boolean(newTextboxDraft && newTextboxDraft.text.trim().length > 0)
   const hasUnsavedEdits = hasParagraphDraft || Boolean(newTextboxDraft) || (operations.length > 0 && !savedResult)
 
   const clearPreview = useCallback(() => {
@@ -293,7 +299,7 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
     })
   }
 
-  const pickImage = async (): Promise<void> => {
+  const executePickImage = async (): Promise<void> => {
     if (!source || busy) return
     try {
       const picked = await window.wpt.nativeEditorChooseImage(source.sourceId)
@@ -304,6 +310,42 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
     } catch (err) {
       if (mountedRef.current && sourceRef.current === source) setError(err instanceof Error ? err.message : String(err))
     }
+  }
+
+  const pickImage = async (): Promise<void> => {
+    if (!source || busy) return
+    if (hasUnfinishedTextboxText) {
+      dismissDiscard()
+      setError(null)
+      discardInvokerRef.current = document.activeElement as HTMLElement | null
+      setDiscardAction({ kind: 'pick_image' })
+      return
+    }
+    await executePickImage()
+  }
+
+  const requestToolChange = (nextTool: NativeEditorToolMode): void => {
+    if (nextTool === tool) return
+    if (hasUnfinishedTextboxText) {
+      dismissDiscard()
+      setError(null)
+      discardInvokerRef.current = document.activeElement as HTMLElement | null
+      setDiscardAction({ kind: 'tool', nextTool })
+      return
+    }
+    setTool(nextTool)
+  }
+
+  const requestViewModeChange = (nextView: NativeEditorViewMode): void => {
+    if (nextView === viewMode) return
+    if (hasUnfinishedTextboxText) {
+      dismissDiscard()
+      setError(null)
+      discardInvokerRef.current = document.activeElement as HTMLElement | null
+      setDiscardAction({ kind: 'view', nextView })
+      return
+    }
+    setViewMode(nextView)
   }
 
   const queueOp = useCallback((op: NativeEditorOperation) => {
@@ -555,7 +597,7 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
     }
   }
 
-  const handleContinueCopy = async (): Promise<void> => {
+  const executeContinueCopy = async (): Promise<void> => {
     if (!source || !savedResult || busy) return
     dismissDiscard()
     await runInspection(async () => {
@@ -568,6 +610,18 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
         if (sourceRef.current?.sourceId !== next.sourceId) releaseSource(next.sourceId)
       }
     })
+  }
+
+  const handleContinueCopy = async (): Promise<void> => {
+    if (!source || !savedResult || busy) return
+    if (hasUnfinishedTextboxText) {
+      dismissDiscard()
+      setError(null)
+      discardInvokerRef.current = document.activeElement as HTMLElement | null
+      setDiscardAction({ kind: 'continue_copy' })
+      return
+    }
+    await executeContinueCopy()
   }
 
   const requestClose = useCallback(() => {
@@ -618,6 +672,21 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
       })
     } else if (discardAction.kind === 'page') {
       changePage(discardAction.targetPage)
+    } else if (discardAction.kind === 'new_textbox') {
+      setNewTextboxDraft({ bbox: discardAction.bbox, text: '' })
+      setTool('select')
+    } else if (discardAction.kind === 'tool') {
+      setNewTextboxDraft(null)
+      setTool(discardAction.nextTool)
+    } else if (discardAction.kind === 'pick_image') {
+      setNewTextboxDraft(null)
+      void executePickImage()
+    } else if (discardAction.kind === 'view') {
+      setNewTextboxDraft(null)
+      setViewMode(discardAction.nextView)
+    } else if (discardAction.kind === 'continue_copy') {
+      setNewTextboxDraft(null)
+      void executeContinueCopy()
     } else {
       onClose()
     }
@@ -743,8 +812,15 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
       : [Math.min(x0, x1), Math.min(y0, y1), Math.max(x0, x1), Math.max(y0, y1)]
 
     if (tool === 'textbox') {
-      setNewTextboxDraft({ bbox, text: '' })
-      setTool('select')
+      if (hasUnfinishedTextboxText) {
+        dismissDiscard()
+        setError(null)
+        discardInvokerRef.current = document.activeElement as HTMLElement | null
+        setDiscardAction({ kind: 'new_textbox', bbox })
+      } else {
+        setNewTextboxDraft({ bbox, text: '' })
+        setTool('select')
+      }
     } else if (tool === 'image' && pendingImage) {
       const explicitAlt = pendingImageAlt.trim()
       queueOp({
@@ -863,10 +939,10 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
 
         <NativeEditorToolbar
           tool={tool}
-          onSelectTool={setTool}
+          onSelectTool={requestToolChange}
           onPickImage={pickImage}
           viewMode={viewMode}
-          onChangeViewMode={setViewMode}
+          onChangeViewMode={requestViewModeChange}
           hasPreview={Boolean(preview)}
           canUndo={undoStackRef.current.canUndo}
           canRedo={undoStackRef.current.canRedo}
@@ -934,7 +1010,17 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
                 ? `Discard them to open ${discardAction.source.name}?`
                 : discardAction.kind === 'page'
                   ? `Discard them to switch to page ${discardAction.targetPage + 1}?`
-                  : 'Discard them to close the editor?'}
+                  : discardAction.kind === 'new_textbox'
+                    ? 'Discard the unfinished text box to draw a new one?'
+                    : discardAction.kind === 'tool'
+                      ? 'Discard the unfinished text box to switch tools?'
+                      : discardAction.kind === 'pick_image'
+                        ? 'Discard the unfinished text box to insert an image?'
+                        : discardAction.kind === 'view'
+                          ? `Discard the unfinished text box to switch to ${discardAction.nextView} view?`
+                          : discardAction.kind === 'continue_copy'
+                            ? 'Discard the unfinished text box to continue editing the saved copy?'
+                            : 'Discard them to close the editor?'}
             </span>
             <button type="button" className="ne-tool-btn" data-ne-navigation onClick={confirmDiscard}>Discard edits</button>
             <button ref={keepEditsButtonRef} type="button" className="ne-tool-btn" data-ne-navigation onClick={cancelDiscard}>Dismiss</button>
