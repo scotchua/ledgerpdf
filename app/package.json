@@ -110,7 +110,9 @@
     "verify:form-author-mcp": "npm run build:mcp && node scripts/verify-form-author-mcp.mjs",
     "verify:tape-evidence-origin": "esbuild scripts/verify-tape-evidence-origin.ts --bundle --platform=node --format=cjs --outfile=out/verify-tape-evidence-origin.cjs --log-level=warning && node out/verify-tape-evidence-origin.cjs",
     "verify:vector-print": "node scripts/verify-vector-print.mjs",
-    "verify:desktop-a11y": "python3 scripts/verify-desktop-a11y-audit.py"
+    "verify:desktop-a11y": "python3 scripts/verify-desktop-a11y-audit.py",
+    "verify:desktop-keyboard": "node scripts/verify-desktop-keyboard.cjs",
+    "verify:desktop-accessible-export": "node scripts/verify-desktop-accessible-export.cjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.30.0",

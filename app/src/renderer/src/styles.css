@@ -5756,3 +5756,14 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   .binder-find-panel:has(.find-comparison) { max-height: 72dvh; }
   .app:has(.touch-review-nav):has(.find-comparison) .body { padding-bottom: 72dvh; }
 }
+
+/* Global keyboard-visible focus indicator across desktop controls (AC-4). */
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[tabindex="0"]:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}

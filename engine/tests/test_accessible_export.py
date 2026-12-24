@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import shutil
 
@@ -26,10 +27,18 @@ from workpaper_engine.accessible_export import (
     validate_pdfua_structural,
 )
 from workpaper_engine.binder import export_binder
+from workpaper_engine.pdfa_export import _find_verapdf
 
 ROOT = Path(__file__).resolve().parents[2]
 LIBERATION_TTF = ROOT / "tools" / "document-intelligence" / "assets" / "fonts" / "LiberationSans-Regular.ttf"
 EMBEDDED_FONT_NAME = "LibSansPdfUA"
+
+
+def _verapdf_required() -> bool:
+    return (
+        os.environ.get("CI", "").lower() in ("1", "true")
+        or os.environ.get("WPT_REQUIRE_VERAPDF", "").lower() in ("1", "true")
+    )
 
 
 def _register_embedded_font() -> str:
@@ -139,12 +148,17 @@ def test_binder_accessible_export_creates_valid_structure_and_table_scopes(tmp_p
     val = validate_accessible_file({"path": str(out)})
     assert val["structuralValidation"]["passed"] is True
     ind = val["independentValidator"]
-    assert ind["status"] in ("RAN", "NOT_RUN")
-    if ind["status"] == "NOT_RUN":
-        assert val["verifiedCompliant"] is False
-    else:
-        assert ind["passed"] is True
+    if _verapdf_required():
+        assert ind["status"] == "RAN", f"veraPDF is required in CI (WPT_REQUIRE_VERAPDF=1): {ind}"
+        assert ind["passed"] is True, ind
         assert val["verifiedCompliant"] is True
+    else:
+        assert ind["status"] in ("RAN", "NOT_RUN")
+        if ind["status"] == "NOT_RUN":
+            assert val["verifiedCompliant"] is False
+        else:
+            assert ind["passed"] is True
+            assert val["verifiedCompliant"] is True
 
     with pikepdf.open(out) as pdf:
         assert pdf.Root["/MarkInfo"]["/Marked"] is True
@@ -594,8 +608,10 @@ def test_verapdf_json_parser_and_honest_unverified_status(tmp_path: Path, monkey
 
 
 def test_verapdf_ua1_independent_json_validation_when_present(tmp_path: Path):
-    """Optional independent veraPDF --flavour ua1 JSON check when veraPDF CLI is installed locally."""
-    if shutil.which("verapdf") is None:
+    """Independent veraPDF --flavour ua1 JSON check (required in CI, skipped locally without veraPDF)."""
+    if _find_verapdf() is None:
+        if _verapdf_required():
+            pytest.fail("veraPDF CLI is required in CI (WPT_REQUIRE_VERAPDF=1) but was not found")
         pytest.skip("veraPDF CLI not installed on this host")
 
     src = tmp_path / "src_embedded.pdf"
