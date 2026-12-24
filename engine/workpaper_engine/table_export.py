@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import re
 import statistics
 from pathlib import Path
 
@@ -30,6 +31,123 @@ class TableExportRefusal(ValueError):
 
 def _refuse(code: str, message: str) -> None:
     raise TableExportRefusal(code, message)
+
+
+NUMBER_FMT = '#,##0.00;(#,##0.00)'
+PERCENT_FMT = '0.00%'
+BARE_FMT = '0'
+
+_FIGURE = re.compile(r"(?P<before>[-$(]*)(?P<digits>\d{1,3}(?:,\d{3})+(?:\.\d*)?|\d+(?:\.\d*)?|\.\d+)(?P<after>[%)-]*)")
+_LEADER = re.compile(r"[._\u2026\u00b7]+")
+
+
+def _number(text: str) -> tuple[int | float, str] | None:
+    """(value, cell format) for a figure, or None when the text is not one.
+
+    Digits with no comma, decimal, currency or sign are more often an account
+    number or a count than an amount, so they keep their printed form.
+    """
+    compact = text.replace(" ", "").replace("\u2212", "-")
+    match = _FIGURE.fullmatch(compact)
+    if match is None:
+        return None
+    before, digits, after = match["before"], match["digits"], match["after"]
+    if before not in ("", "$", "-", "-$", "$-", "(", "($", "$(") or after not in ("", "%", ")", "%)", ")%", "-"):
+        return None
+    if ("(" in before) != (")" in after) or (after == "-" and before not in ("", "$")):
+        return None
+    if compact == digits and digits.isdigit():
+        # Excel would drop leading zeros and anything past 15 digits.
+        if len(digits) > 15 or (len(digits) > 1 and digits[0] == "0"):
+            return None
+        return int(digits), BARE_FMT
+    value = float(digits.replace(",", ""))
+    if "%" in after:
+        value /= 100
+    if "-" in before or "(" in before or after == "-":
+        value = -value
+    return value, PERCENT_FMT if "%" in after else NUMBER_FMT
+
+
+def _rows(words: list[dict]) -> list[list[dict]]:
+    """Rows from top to bottom, each a left-to-right list of cells.
+
+    A cell is a run of words with ordinary word spacing between them.
+    """
+    words = [w for w in words if not _LEADER.fullmatch(w["t"])]
+    if not words:
+        return []
+    height = statistics.median(w["box"][3] - w["box"][1] for w in words)
+    gap = 1.5 * statistics.median((w["box"][2] - w["box"][0]) / len(w["t"]) for w in words)
+
+    lines: list[list[dict]] = []
+    anchor = None
+    # Display space runs top to bottom (ny grows downward), like mark positions.
+    for w in sorted(words, key=lambda w: w["ny"]):
+        if anchor is None or w["ny"] - anchor > 0.6 * height:
+            lines.append([])
+            anchor = w["ny"]
+        lines[-1].append(w)
+
+    rows = []
+    for line in lines:
+        row: list[dict] = []
+        for w in sorted(line, key=lambda w: w["box"][0]):
+            x0, x1 = w["box"][0], w["box"][2]
+            # A currency sign is often printed at the far edge of its column.
+            if row and (x0 - row[-1]["x1"] <= gap or row[-1]["text"] == "$"):
+                row[-1]["text"] += f" {w['t']}"
+                row[-1]["x1"] = max(row[-1]["x1"], x1)
+            else:
+                row.append({"text": w["t"], "x0": x0, "x1": x1})
+        rows.append(row)
+    return rows
+
+
+def _overlap(a: dict, b: dict) -> float:
+    return min(a["x1"], b["x1"]) - max(a["x0"], b["x0"])
+
+
+def _grid(rows: list[list[dict]]) -> list[list[str | None]]:
+    """Place every cell in a column, or refuse when the columns are not clear."""
+    table = [row for row in rows if len(row) > 1]
+    if len(table) < 2:
+        _refuse("NO_TABLE", "No table with rows and columns was found on this page. No workbook was written.")
+
+    def spans(cell: dict, own: list[dict]) -> bool:
+        # A heading over several columns covers cells that other rows keep apart.
+        covered = [sum(_overlap(cell, other) > 0 for other in row) for row in table if row is not own]
+        across = sum(n > 1 for n in covered)
+        return across > 0 and 2 * across >= sum(n > 0 for n in covered)
+
+    # Titles and sentences stand alone on their row, so they never set a column.
+    columns: list[dict] = []
+    for cell in sorted((c for row in table for c in row if not spans(c, row)), key=lambda c: c["x0"]):
+        if columns and cell["x0"] <= columns[-1]["x1"]:
+            columns[-1]["x1"] = max(columns[-1]["x1"], cell["x1"])
+        else:
+            columns.append({"x0": cell["x0"], "x1": cell["x1"]})
+    if len(columns) < 2:
+        _refuse("NO_TABLE", "The columns on this page could not be told apart. No workbook was written.")
+
+    grid: list[list[str | None]] = []
+    for row in rows:
+        out: list[str | None] = [None] * len(columns)
+        for cell in row:
+            under = [i for i, col in enumerate(columns) if _overlap(cell, col) > 0]
+            if len(under) > 1 and (len(row) == 1 or spans(cell, row)):
+                at = under[0]
+            else:
+                at = max(range(len(columns)), key=lambda i: _overlap(cell, columns[i]))
+            if out[at] is None:
+                out[at] = cell["text"]
+            elif _number(cell["text"]) or _number(out[at]):
+                # Two cells in one place would run a figure into its neighbor.
+                _refuse("NO_TABLE", "The columns on this page could not be told apart. No workbook was written.")
+            else:
+                out[at] += f" {cell['text']}"
+        grid.append(out)
+    return grid
 
 
 def table_export(command: dict) -> dict:
@@ -93,137 +211,39 @@ def table_export(command: dict) -> dict:
         words = [w for w in words if x0 <= w["nx"] <= x1 and y0 <= w["ny"] <= y1]
         if not words:
             _refuse("NO_TEXT", "Run OCR first, then try again.")
+    if truncated:
+        _refuse("UNSUPPORTED_PDF", "This page has too much text to export as one table.")
 
-    # ---- row grouping ----
-    heights = [w["box"][3] - w["box"][1] for w in words]
-    median_height = statistics.median(heights) if heights else 0.01
-    row_tolerance = 0.6 * median_height
-
-    # Display space runs top to bottom (ny grows downward), like mark positions.
-    ordered = sorted(words, key=lambda w: w["ny"])
-    rows: list[list[dict]] = []
-    current: list[dict] = []
-    anchor = None
-    for w in ordered:
-        if anchor is None:
-            current.append(w)
-            anchor = w["ny"]
-        elif w["ny"] - anchor > row_tolerance:
-            rows.append(current)
-            current = [w]
-            anchor = w["ny"]
-        else:
-            current.append(w)
-    if current:
-        rows.append(current)
-
-    # ---- column detection ----
-    char_widths = []
-    for w in words:
-        text = w["t"]
-        if len(text) > 0:
-            char_widths.append((w["box"][2] - w["box"][0]) / len(text))
-    median_char_width = statistics.median(char_widths) if char_widths else 0.01
-    merge_gap = 0.5 * median_char_width
-
-    intervals = sorted((w["box"][0], w["box"][2]) for w in words)
-    merged: list[list[float]] = []
-    for x0, x1 in intervals:
-        if not merged:
-            merged.append([x0, x1])
-        else:
-            last = merged[-1]
-            if x0 <= last[1] + merge_gap:
-                last[1] = max(last[1], x1)
-            else:
-                merged.append([x0, x1])
-    columns = [(c[0], c[1]) for c in merged]
-
-    # Assign every word to the column that contains its centre x
-    word_col: dict[int, int] = {}
-    for w in words:
-        cx = w["nx"]
-        for ci, (col_x0, col_x1) in enumerate(columns):
-            if col_x0 <= cx <= col_x1:
-                word_col[id(w)] = ci
-                break
-        else:
-            # Fallback: nearest column centre
-            centres = [(col_x0 + col_x1) / 2 for col_x0, col_x1 in columns]
-            ci = min(range(len(centres)), key=lambda i: abs(cx - centres[i]))
-            word_col[id(w)] = ci
-
-    n_rows = len(rows)
-    n_cols = len(columns)
-    grid = [[[] for _ in range(n_cols)] for _ in range(n_rows)]
-    for ri, row_words in enumerate(rows):
-        for w in row_words:
-            ci = word_col[id(w)]
-            grid[ri][ci].append(w["t"])
-
-    # ---- value parsing ----
-    NUMBER_FMT = '#,##0.00;(#,##0.00)'
-    PERCENT_FMT = '0.00%'
-
-    def _parse_number(text: str):
-        t = text.strip()
-        if not t:
-            return None
-        if t.endswith('%'):
-            body = t[:-1].strip().replace('$', '').replace(',', '').replace(' ', '')
-            neg = False
-            if body.startswith('(') and body.endswith(')'):
-                body = body[1:-1]
-                neg = True
-            elif body.startswith('-'):
-                body = body[1:]
-                neg = True
-            try:
-                val = float(body)
-            except ValueError:
-                return None
-            if neg:
-                val = -val
-            return val / 100, PERCENT_FMT
-        # plain number
-        s = t.replace('$', '').replace(',', '').replace(' ', '')
-        neg = False
-        if s.startswith('(') and s.endswith(')'):
-            s = s[1:-1]
-            neg = True
-        elif s.startswith('-'):
-            s = s[1:]
-            neg = True
-        try:
-            val = float(s)
-        except ValueError:
-            return None
-        if neg:
-            val = -val
-        return val, NUMBER_FMT
+    rows = _rows(words)
+    first_table_row = next((i for i, row in enumerate(rows) if len(row) > 1), len(rows))
+    grid = _grid(rows)
+    n_rows = len(grid)
+    n_cols = len(grid[0])
+    formatted = [any((_number(text) or (0, BARE_FMT))[1] != BARE_FMT for text in row if text)
+                 for row in grid]
+    first_figures = next((i for i, has in enumerate(formatted) if has), n_rows)
 
     wb = Workbook()
     ws = wb.active
     ws.title = "Table"
     numeric = 0
-    # A first row with any text cell is a header: keep all of it as text, so a
-    # year heading such as 2025 is not turned into 2,025.00.
-    header_row = n_rows > 1 and any(
-        grid[0][ci] and _parse_number(" ".join(grid[0][ci])) is None for ci in range(n_cols))
-    for ri in range(n_rows):
-        for ci in range(n_cols):
-            parts = grid[ri][ci]
-            if not parts:
+    for ri, row in enumerate(grid):
+        for ci, text in enumerate(row):
+            if text is None:
                 continue
-            joined = " ".join(parts)
-            parsed = None if (ri == 0 and header_row) else _parse_number(joined)
-            if parsed is not None:
-                value, fmt = parsed
-                cell = ws.cell(row=ri + 1, column=ci + 1, value=value)
-                cell.number_format = fmt
-                numeric += 1
+            parsed = _number(text)
+            # A year heading such as 2025 is a label, not an amount.
+            if parsed is not None and parsed[1] == BARE_FMT and (
+                    (ri <= first_table_row and not formatted[ri])
+                    or (ri < first_figures and 1900 <= parsed[0] <= 2100)):
+                parsed = None
+            cell = ws.cell(row=ri + 1, column=ci + 1)
+            if parsed is None:
+                cell.value = text
+                cell.data_type = "s"  # text starting with "=" is never a formula
             else:
-                ws.cell(row=ri + 1, column=ci + 1, value=joined)
+                cell.value, cell.number_format = parsed
+                numeric += 1
 
     buf = io.BytesIO()
     wb.save(buf)

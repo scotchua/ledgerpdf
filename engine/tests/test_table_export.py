@@ -157,3 +157,105 @@ def test_source_unchanged(pdf_bytes, tmp_path):
     out = tmp_path / "out.xlsx"
     table_export({"path": str(src), "page": 1, "output_path": str(out)})
     assert src.read_bytes() == pdf_bytes
+
+
+def _export(tmp_path, draw):
+    """Export a page drawn by `draw` and return the result and the written rows."""
+    src, out = tmp_path / "drawn.pdf", tmp_path / "drawn.xlsx"
+    c = canvas.Canvas(str(src), pagesize=letter)
+    c.setFont("Helvetica", 11)
+    draw(c)
+    c.showPage()
+    c.save()
+    result = table_export({"path": str(src), "page": 1, "output_path": str(out)})
+    sheet = openpyxl.load_workbook(out)["Table"]
+    return result, [[cell.value for cell in row] for row in sheet.iter_rows()], sheet
+
+
+TRIAL_BALANCE = [("Cash and Equivalents", "12,500.00"), ("Accounts Receivable", "8,250.00"),
+                 ("Loans", "(4,000.00)")]
+
+
+def test_title_and_sentences_do_not_merge_the_columns(tmp_path):
+    def draw(c):
+        c.setFont("Helvetica-Bold", 15)
+        c.drawString(60, 730, "Sample Co. 2025 Fixture Trial Balance for the Whole Year")
+        c.setFont("Helvetica", 11)
+        for i, (name, amount) in enumerate(TRIAL_BALANCE):
+            c.drawString(60, 690 - 18 * i, name)
+            c.drawRightString(420, 690 - 18 * i, amount)
+        c.drawString(60, 610, "This synthetic page was prepared for a test and runs across both of the columns.")
+
+    result, rows, _ = _export(tmp_path, draw)
+    assert result["columns"] == 2 and result["numeric_cells"] == 3
+    assert rows[0] == ["Sample Co. 2025 Fixture Trial Balance for the Whole Year", None]
+    assert rows[1:4] == [["Cash and Equivalents", 12500], ["Accounts Receivable", 8250], ["Loans", -4000]]
+    assert rows[4] == ["This synthetic page was prepared for a test and runs across both of the columns.", None]
+
+
+def test_words_read_left_to_right_even_when_their_heights_differ(tmp_path):
+    _, rows, _ = _export(tmp_path, lambda c: [
+        c.drawString(60, 700, "average gain (net) on assets"), c.drawString(300, 700, "10.00"),
+        c.drawString(60, 680, "Your copy, page one"), c.drawString(300, 680, "20.00")])
+    assert rows == [["average gain (net) on assets", 10], ["Your copy, page one", 20]]
+
+
+def test_a_heading_over_two_columns_keeps_them_apart(tmp_path):
+    def draw(c):
+        c.drawString(60, 720, "Account")
+        c.drawString(215, 720, "Year ended December 31, both years")
+        c.drawString(215, 702, "2025")
+        c.drawString(350, 702, "2024")
+        for i in range(4):
+            c.drawString(60, 684 - 18 * i, f"Line {i}")
+            c.drawString(215, 684 - 18 * i, f"1,00{i}.00")
+            c.drawString(350, 684 - 18 * i, f"2,00{i}.00")
+
+    result, rows, _ = _export(tmp_path, draw)
+    assert result["columns"] == 3
+    assert rows[0] == ["Account", "Year ended December 31, both years", None]
+    assert rows[1] == [None, "2025", "2024"]
+    assert rows[2] == ["Line 0", 1000, 2000]
+
+
+def test_dollar_signs_set_apart_and_dot_leaders(tmp_path):
+    def draw(c):
+        for i, (name, amount) in enumerate(TRIAL_BALANCE):
+            y = 700 - 18 * i
+            c.drawString(60, y, f"{name} . . . . . . .")
+            c.drawString(330, y, "$")
+            c.drawRightString(440, y, amount)
+
+    _, rows, _ = _export(tmp_path, draw)
+    assert rows == [["Cash and Equivalents", 12500], ["Accounts Receivable", 8250], ["Loans", -4000]]
+
+
+def test_account_numbers_and_formula_text_stay_what_they_were(tmp_path):
+    def draw(c):
+        for i, row in enumerate([("Number", "Name", "Amount"), ("1001", "=SUM(A1)", "5.00"),
+                                 ("0042", "Nan", "($6.50)"), ("1003", "Rate", "(2.5%)")]):
+            for x, text in zip((60, 200, 340), row):
+                c.drawString(x, 700 - 18 * i, text)
+
+    _, rows, sheet = _export(tmp_path, draw)
+    assert rows[1:] == [[1001, "=SUM(A1)", 5], ["0042", "Nan", -6.5], [1003, "Rate", -0.025]]
+    assert sheet["A2"].number_format == "0"
+    assert sheet["B2"].data_type == "s"
+
+
+def test_a_table_with_no_heading_keeps_its_first_figure(tmp_path):
+    _, rows, _ = _export(tmp_path, lambda c: [
+        c.drawString(60, 700, "Cash"), c.drawString(300, 700, "1,250.00"),
+        c.drawString(60, 680, "Loans"), c.drawString(300, 680, "300.00")])
+    assert rows == [["Cash", 1250], ["Loans", 300]]
+
+
+@pytest.mark.parametrize("lines", [
+    ["Only a paragraph of ordinary text is on this page.", "It has no columns, so there is no table."],
+    ["Total due"],
+])
+def test_a_page_without_a_table_is_refused_and_writes_nothing(tmp_path, lines):
+    with pytest.raises(TableExportRefusal) as exc:
+        _export(tmp_path, lambda c: [c.drawString(60, 700 - 18 * i, t) for i, t in enumerate(lines)])
+    assert exc.value.code == "NO_TABLE"
+    assert not (tmp_path / "drawn.xlsx").exists()

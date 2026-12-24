@@ -4100,7 +4100,7 @@ registerTool(
   'pdf_table_to_excel',
   {
     title: 'Export a table on a PDF page to Excel',
-    description: 'Group the native text on one page (or inside rect) into rows and columns and write a new single-sheet .xlsx. Amounts become numbers: $ and commas are stripped, (1,234.50) is negative, 12.5% is 0.125. A first row with text is kept as a header. Scanned pages need OCR first (pdf_ocr_batch_copy). The source is never changed and existing files are never overwritten.',
+    description: 'Group the native text on one page (or inside rect) into rows and columns and write a new single-sheet .xlsx. Amounts become numbers: $ and commas are stripped, (1,234.50) is negative, 12.5% is 0.125. Year headings and account numbers with leading zeros stay text. A page with no clear table is refused. Scanned pages need OCR first (pdf_ocr_batch_copy). The source is never changed and existing files are never overwritten.',
     inputSchema: {
       path: z.string().describe('Source .pdf path in an approved folder'),
       page: z.number().int().min(1).describe('1-based page number'),

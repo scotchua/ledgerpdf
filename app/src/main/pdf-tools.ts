@@ -196,7 +196,7 @@ export function registerPdfToolsIpc({ assertTrusted, runEngine, dialog, hiddenDe
         assertCurrent()
       }
       const result = await runEngine({ cmd: 'table_export', path: canonicalSource, page: tablePage, output_path: output })
-      if (!result.ok) throw new Error(result.error ?? 'The table could not be exported.')
+      if (!result.ok) throw new Error(String(result.error ?? 'The table could not be exported.').replace(/^TableExportRefusal: /, ''))
       return { kind, output, result: result.result }
     }
 
