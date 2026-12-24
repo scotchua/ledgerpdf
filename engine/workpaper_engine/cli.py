@@ -583,6 +583,15 @@ def main() -> int:
             result = {"ok": False,
                       "error": str(exc) if isinstance(exc, FormAuthorRefusal)
                       else "FORM_UNSAFE_DOCUMENT: The PDF could not be inspected or authored."}
+        elif isinstance(command, dict) and command.get("cmd") in {
+            "validate_pdf_signatures", "sign_pdf_copy"
+        }:
+            # Never leak certificate passwords, keys, or tracebacks in CLI error responses (SG-2).
+            command.pop("certificate_password", None)
+            from .pdf_signatures import PdfSignatureRefusal
+            result = {"ok": False,
+                      "error": str(exc) if isinstance(exc, PdfSignatureRefusal)
+                      else "SIG_OPERATION_FAILED: The PDF signature operation could not be completed."}
         elif isinstance(command, dict) and command.get("cmd") == "form_calc_preview":
             from .form_copy import FormCopyRefusal
             result = {"ok": False,

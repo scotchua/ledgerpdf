@@ -6111,3 +6111,14 @@ button.preflight-anyway.armed:hover:not(:disabled) {
 .split-pdf-actions { display: flex; gap: 8px; justify-content: flex-end; }
 .split-pdf-handoffs { border-top: 1px solid var(--border); padding-top: 10px; display: flex; flex-direction: column; gap: 8px; }
 .split-pdf-handoff-card { border: 1px solid var(--border); border-radius: 6px; padding: 10px; display: flex; flex-direction: column; gap: 6px; }
+
+/* Global keyboard-visible focus indicator across desktop controls (AC-4). */
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[tabindex="0"]:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}

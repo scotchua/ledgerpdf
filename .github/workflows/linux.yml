@@ -46,7 +46,7 @@ jobs:
       - name: Install Electron, display, and viewer dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb xauth libgtk-3-0 libnss3 libgbm1 libasound2 libatk-bridge2.0-0 poppler-utils tesseract-ocr libreoffice-writer libreoffice-calc libreoffice-impress
+          sudo apt-get install -y xvfb xauth libgtk-3-0 libnss3 libgbm1 libasound2 libatk-bridge2.0-0 poppler-utils tesseract-ocr libreoffice-writer libreoffice-calc libreoffice-impress openjdk-17-jre-headless
 
       - name: Create the engine venv
         run: |
@@ -93,6 +93,25 @@ jobs:
           node tools/document-intelligence/verify_phase1_production_integration.mjs
           node tools/document-intelligence/verify_phase3_table_editor_dom.mjs
           node app/scripts/verify-document-intelligence-mcp.mjs
+
+      - name: Install pinned veraPDF
+        run: bash tools/ci/install-verapdf.sh "${RUNNER_TEMP}/verapdf"
+
+      - name: Accessible PDF/UA-1 and whole-app keyboard checks
+        env:
+          WPT_REQUIRE_VERAPDF: '1'
+        run: |
+          PYTHONPATH=engine engine/.venv/bin/python -m pytest -v engine/tests/test_accessible_export.py engine/tests/test_accessible_native_notes.py engine/tests/test_accessible_structure_copy.py engine/tests/test_accessible_ci_matrix.py
+          xvfb-run --auto-servernum --server-args='-screen 0 1920x1080x24' npm --prefix app run verify:desktop-keyboard
+          xvfb-run --auto-servernum --server-args='-screen 0 1920x1080x24' npm --prefix app run verify:desktop-accessible-export
+
+      - name: Certificate signing verification
+        env:
+          WPT_REQUIRE_PDFSIG: '1'
+        run: |
+          PYTHONPATH=engine engine/.venv/bin/python -m pytest -v engine/tests/test_pdf_signatures.py engine/tests/test_pdf_signatures_r1.py engine/tests/test_pdf_signatures_r2.py
+          npm --prefix app run verify:certificate-signing-ipc
+          xvfb-run --auto-servernum --server-args='-screen 0 1920x1080x24' npm --prefix app run verify:certificate-signing-desktop
 
       - name: Build and verify the unpacked Linux app
         if: env.PACKAGE == 'true'

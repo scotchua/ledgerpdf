@@ -38,7 +38,7 @@ import type { TextRedactionApplyResult, TextRedactionMatch, TextRedactionSearchR
 import type {
   CommentStatuses, CommentStatusParent, CommentStatusResult, ReviewStatusValue, XfdfExportResult, XfdfImportResult
 } from '../shared/comment-exchange'
-import type { SignatureValidationResult } from '../shared/pdf-signatures'
+import type { CertificatePickResult, SignatureValidationResult } from '../shared/pdf-signatures'
 import type {
   ProductionHandoffItem,
   ProductionHandoffView,
@@ -411,6 +411,10 @@ const api = {
     xfdf_path?: string
   }): Promise<{ cancelled: true } | { cancelled: false; result: XfdfImportResult }> =>
     ipcRenderer.invoke('comments:import_xfdf_save', req),
+  sigChooseCertificate: (): Promise<CertificatePickResult | null> =>
+    ipcRenderer.invoke('sig:choose_certificate'),
+  sigClearCertificates: (): Promise<void> =>
+    ipcRenderer.invoke('sig:clear_certificates'),
   sigValidate: (req: {
     path: string
     expected_sha256?: string
@@ -419,7 +423,9 @@ const api = {
   sigSignCopySave: (req: {
     path: string
     expected_sha256?: string
-    signer_name: string
+    certificate_id?: string
+    certificate_password?: string
+    signer_name?: string
     reason: string
     field_name?: string
     docmdp_p?: 1 | 2 | 3
@@ -434,8 +440,11 @@ const api = {
       ephemeralSyntheticIdentity: boolean
       fieldName: string
       signerCommonName: string
+      certificateIssuer?: string
+      certificateSubject?: string
+      trustDisclosure?: string
       docMdpP: number | null
-      ephemeralCertPem: string
+      ephemeralCertPem?: string
       validation: SignatureValidationResult
     }
   }> => ipcRenderer.invoke('sig:sign_copy_save', req),
