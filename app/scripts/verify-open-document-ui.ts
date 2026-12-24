@@ -5,7 +5,7 @@
  * - formatDocIntelError maps every Document Intelligence error code to a plain sentence with zero raw codes
  */
 import assert from 'node:assert/strict'
-import { BINDER_SOURCE_ID, type Session } from '../src/renderer/src/session'
+import { BINDER_SOURCE_ID, SESSION_FORMAT_VERSION, type Session } from '../src/renderer/src/session'
 import { binderPageOriginal } from '../src/renderer/src/edit-copy-original'
 import { formatDocIntelError, stripIpcErrorPrefix } from '../src/shared/document-intelligence/error-messages'
 
@@ -14,7 +14,8 @@ const shaB = 'b'.repeat(64)
 const shaImg = 'c'.repeat(64)
 
 const session: Session = {
-  version: 1,
+  formatVersion: SESSION_FORMAT_VERSION,
+  seq: 0,
   sources: [
     {
       id: 'src-a',
@@ -22,7 +23,8 @@ const session: Session = {
       name: 'Statement.pdf',
       kind: 'pdf',
       nPages: 3,
-      fingerprint: { sha256: shaA, size: 1024, mtime_ns: 1 }
+      fingerprint: { sha256: shaA, size: 1024, mtime_ns: 1 },
+      outline: []
     },
     {
       id: 'src-b',
@@ -30,7 +32,8 @@ const session: Session = {
       name: 'Statement.pdf',
       kind: 'pdf',
       nPages: 5,
-      fingerprint: { sha256: shaB, size: 2048, mtime_ns: 1 }
+      fingerprint: { sha256: shaB, size: 2048, mtime_ns: 1 },
+      outline: []
     },
     {
       id: BINDER_SOURCE_ID,
@@ -38,7 +41,8 @@ const session: Session = {
       name: 'Binder.pdf',
       kind: 'pdf',
       nPages: 2,
-      fingerprint: { sha256: 'd'.repeat(64), size: 4096, mtime_ns: 1 }
+      fingerprint: { sha256: 'd'.repeat(64), size: 4096, mtime_ns: 1 },
+      outline: []
     },
     {
       id: 'src-img',
@@ -46,7 +50,8 @@ const session: Session = {
       name: 'Receipt.png',
       kind: 'image',
       nPages: 1,
-      fingerprint: { sha256: shaImg, size: 512, mtime_ns: 1 }
+      fingerprint: { sha256: shaImg, size: 512, mtime_ns: 1 },
+      outline: []
     },
     {
       id: 'src-sheet',
@@ -54,7 +59,8 @@ const session: Session = {
       name: 'TrialBalance.xlsx',
       kind: 'sheet',
       nPages: 2,
-      fingerprint: { sha256: 'e'.repeat(64), size: 512, mtime_ns: 1 }
+      fingerprint: { sha256: 'e'.repeat(64), size: 512, mtime_ns: 1 },
+      outline: []
     }
   ],
   // Deliberately reordered: binder position 1 is physical page 4 (index 3) of clientB/Statement.pdf.
@@ -80,7 +86,7 @@ assert.equal(resolvedB.sourcePage, 4, 'physical source page must be 4 (not binde
 assert.deepEqual(resolvedB.request, {
   path: '/synthetic/clientB/Statement.pdf',
   sha256: shaB,
-  nPages: 5,
+  pageCount: 5,
   sourceIndex: 3
 })
 
@@ -139,7 +145,7 @@ for (const code of codes) {
 // Raw string code (as returned by documentIntelligence:revealFile)
 const revealMsg = formatDocIntelError('PATH_OUTSIDE_APPROVED_ROOTS')
 assert.equal(RAW_CODE_RE.test(revealMsg), false, `raw code leaked: ${revealMsg}`)
-assert.match(revealMsg, /Choose Document/i)
+assert.match(revealMsg, /Choose the document/i)
 
 // Electron IPC-wrapped Error from main process
 const ipcWrapped = new Error(

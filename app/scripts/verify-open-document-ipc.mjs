@@ -235,7 +235,7 @@ try {
     engineCalls.push(command)
     if (engineHook) await engineHook(command)
     const cmd = command.cmd
-    if (cmd === 'extract_info' || cmd === 'ocr_copy_info') {
+    if (cmd === 'extract_info') {
       const bytes = await readFile(command.path)
       const count = pageCountFor(bytes)
       return {
@@ -245,6 +245,31 @@ try {
           page_count: count,
           labels: Array.from({ length: count }, (_, i) => String(i + 1)),
           bookmark_sections_status: 'none'
+        }
+      }
+    }
+    if (cmd === 'searchable_copy_info') {
+      const bytes = await readFile(command.path)
+      const count = pageCountFor(bytes)
+      return {
+        ok: true,
+        result: {
+          source_sha256: sha(bytes),
+          page_count: count,
+          labels: Array.from({ length: count }, (_, i) => String(i + 1))
+        }
+      }
+    }
+    if (cmd === 'redaction_copy_info') {
+      const bytes = await readFile(command.path)
+      const count = pageCountFor(bytes)
+      return {
+        ok: true,
+        result: {
+          source_sha256: sha(bytes),
+          page_count: count,
+          labels: Array.from({ length: count }, (_, i) => String(i + 1)),
+          raster_dpi: 144
         }
       }
     }
@@ -338,7 +363,7 @@ try {
         }
       }
     }
-    if (cmd === 'production_space_audit') {
+    if (cmd === 'production_space_analyze') {
       return {
         ok: true,
         result: {
@@ -348,7 +373,7 @@ try {
         }
       }
     }
-    return { ok: true, result: { echoed: cmd } }
+    throw new Error(`unexpected engine command: ${String(cmd)}`)
   }
 
   const common = {
@@ -412,10 +437,10 @@ try {
   assert.equal(prodSel.path, native(fileB))
   assert.equal(prodSel.sha256, shaB)
   // Read-only single-file grant works on fileB...
-  const prodInspect = await invoke('production:inspect', 'production_space_audit', { path: prodSel.path })
+  const prodInspect = await invoke('production:inspect', 'production_space_analyze', { path: prodSel.path })
   assert.equal(prodInspect.ok, true)
   // ...and NEVER grants a sibling PDF in the same folder!
-  const prodSibling = await invoke('production:inspect', 'production_space_audit', { path: fileSibling })
+  const prodSibling = await invoke('production:inspect', 'production_space_analyze', { path: fileSibling })
   assert.equal(prodSibling.ok, false)
   assert.match(prodSibling.error, /not selected/i)
 
@@ -592,7 +617,7 @@ try {
   }
   await assert.rejects(
     () => invoke('extractPages:openOriginal', claim(fileMidSwap, 0, midSha1), 'crop'),
-    /moved or was replaced|changed/i,
+    /no longer matches the binder’s record/,
     'mid-read replacement must be refused'
   )
 
@@ -655,13 +680,16 @@ try {
   // =========================================================================
   // Race 1: slow earlier extractPages:openOriginal superseded by a faster extractPages:open
   const gateExtract = makeDeferred()
+  const atExtract = makeDeferred()
   engineHook = async (cmd) => {
     if (cmd.path === native(fileA)) {
       engineHook = null
+      atExtract.resolve()
       await gateExtract.promise
     }
   }
   const slowExtract = invoke('extractPages:openOriginal', claim(fileA, 1, shaA), 'crop')
+  await atExtract.promise
   nextOpenDialog = { canceled: false, filePaths: [fileOther] }
   const fastExtract = await invoke('extractPages:open', 'crop')
   assert.equal(fastExtract.name, 'Other.pdf')
@@ -683,13 +711,16 @@ try {
 
   // Race 3: slow earlier comparePages:openOriginal superseded by faster comparePages:choose
   const gateCmp = makeDeferred()
+  const atCmp = makeDeferred()
   engineHook = async (cmd) => {
     if (cmd.cmd === 'compare_pdf_info' && cmd.path === native(fileA)) {
       engineHook = null
+      atCmp.resolve()
       await gateCmp.promise
     }
   }
   const slowCmp = invoke('comparePages:openOriginal', 'before', claim(fileA, 0, shaA))
+  await atCmp.promise
   nextOpenDialog = { canceled: false, filePaths: [fileOther] }
   const fastCmp = await invoke('comparePages:choose', 'before')
   assert.equal(fastCmp.name, 'Other.pdf')
@@ -698,13 +729,16 @@ try {
 
   // Race 4: slow earlier formAuthor:openOriginal superseded by faster formAuthor:choose
   const gateFa = makeDeferred()
+  const atFa = makeDeferred()
   engineHook = async (cmd) => {
     if (cmd.cmd === 'extract_info' && cmd.path === native(fileA)) {
       engineHook = null
+      atFa.resolve()
       await gateFa.promise
     }
   }
   const slowFa = invoke('formAuthor:openOriginal', claim(fileA, 0, shaA))
+  await atFa.promise
   nextOpenDialog = { canceled: false, filePaths: [fileOther] }
   const fastFa = await invoke('formAuthor:choose')
   assert.equal(fastFa.name, 'Other.pdf')
@@ -714,13 +748,16 @@ try {
 
   // Race 5: slow earlier splitPdf:openOriginal superseded by faster splitPdf:choosePdf
   const gateSplit = makeDeferred()
+  const atSplit = makeDeferred()
   engineHook = async (cmd) => {
     if (cmd.cmd === 'split_pdf_info' && cmd.path === native(fileA)) {
       engineHook = null
+      atSplit.resolve()
       await gateSplit.promise
     }
   }
   const slowSplit = invoke('splitPdf:openOriginal', claim(fileA, 0, shaA))
+  await atSplit.promise
   nextOpenDialog = { canceled: false, filePaths: [fileOther] }
   const fastSplit = await invoke('splitPdf:choosePdf')
   assert.equal(fastSplit.name, 'Other.pdf')
