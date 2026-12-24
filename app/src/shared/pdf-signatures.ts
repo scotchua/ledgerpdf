@@ -42,6 +42,8 @@ export interface SignatureValidationResult {
   signed: boolean
   signatureCount: number
   unaccountedSignatureData?: boolean
+  unaccountedSignatureWarning?: string | null
+  summary?: string
   revisionCount: number
   highestDocMdpP: number | null
   allIntegritiesValid: boolean

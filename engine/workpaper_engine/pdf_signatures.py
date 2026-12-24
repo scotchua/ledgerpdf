@@ -384,15 +384,14 @@ def _collect_signed_fields(pdf: pikepdf.Pdf) -> list[tuple[str, Dictionary]]:
         ft = node.get("/FT", inherited_ft)
         leaf = str(node["/T"]) if "/T" in node else ""
         full = f"{prefix}.{leaf}" if (prefix and leaf) else (leaf or prefix)
+        # SIGN-1a: Record a parent field that holds /V itself before inspecting /Kids.
+        val = node.get("/V")
+        if ft == Name("/Sig") and isinstance(val, Dictionary):
+            _record(full, node, val)
         kids = node.get("/Kids")
         if isinstance(kids, Array) and len(kids) > 0:
             for k in kids:
                 _walk(k, full, ft, depth + 1)
-            return
-
-        val = node.get("/V")
-        if ft == Name("/Sig") and isinstance(val, Dictionary):
-            _record(full, node, val)
 
     acro = pdf.Root.get("/AcroForm")
     if isinstance(acro, Dictionary) and isinstance(acro.get("/Fields"), Array):
@@ -411,6 +410,8 @@ def _collect_signed_fields(pdf: pikepdf.Pdf) -> list[tuple[str, Dictionary]]:
                 continue
             parts: list[str] = []
             ft = annot.get("/FT")
+            found_field: Dictionary | None = None
+            found_val: Dictionary | None = None
             cur: Any = annot
             chain_seen: set[tuple[int, int]] = set()
             depth = 0
@@ -424,12 +425,14 @@ def _collect_signed_fields(pdf: pikepdf.Pdf) -> list[tuple[str, Dictionary]]:
                     parts.append(str(cur["/T"]))
                 if ft is None and "/FT" in cur:
                     ft = cur.get("/FT")
+                if found_val is None and isinstance(cur.get("/V"), Dictionary):
+                    found_field = cur
+                    found_val = cur.get("/V")
                 cur = cur.get("/Parent")
                 depth += 1
-            val = annot.get("/V")
-            if ft == Name("/Sig") and isinstance(val, Dictionary):
+            if ft == Name("/Sig") and found_field is not None and found_val is not None:
                 qname = ".".join(reversed(parts)) if parts else ""
-                _record(qname, annot, val)
+                _record(qname, found_field, found_val)
 
     return results
 
@@ -486,51 +489,40 @@ def _has_unaccounted_signature_data(
     return False
 
 
-def _serialize_pdf_value(obj: Any) -> bytes:
-    """Serialize a PDF value while keeping indirect references intact (SIGN-2 / SIGN-3)."""
-    og = getattr(obj, "objgen", (0, 0))
-    if og != (0, 0):
-        return f"{og[0]} {og[1]} R".encode("ascii")
-    if isinstance(obj, bool):
-        return b"true" if obj else b"false"
-    if isinstance(obj, int):
-        return str(obj).encode("ascii")
-    if isinstance(obj, float):
-        return repr(obj).encode("ascii")
-    if hasattr(obj, "unparse"):
-        return obj.unparse(resolved=False)
-    return pikepdf.Object.unparse(obj, resolved=False)
-
-
 def _serialize_dict_with_overrides(
     src: Dictionary | None,
     overrides: dict[str, bytes | None],
 ) -> bytes:
-    """Serialize a PDF dictionary from its object entries, applying raw-byte overrides (SIGN-2 / SIGN-3)."""
-    parts: list[bytes] = []
-    seen: set[str] = set()
+    """Serialize a PDF dictionary using pikepdf's QPDF writer, applying raw-byte overrides (SIGN-2a/2b)."""
+    copy_d = Dictionary()
     if src is not None:
         for key in src.keys():
-            kstr = str(key)
-            seen.add(kstr)
-            if kstr in overrides:
-                val_bytes = overrides[kstr]
-                if val_bytes is not None:
-                    parts.append(kstr.encode("latin1") + b" " + val_bytes)
+            if str(key) in overrides:
                 continue
-            parts.append(kstr.encode("latin1") + b" " + _serialize_pdf_value(src[key]))
-    for kstr, val_bytes in overrides.items():
-        if kstr in seen or val_bytes is None:
-            continue
-        parts.append(kstr.encode("latin1") + b" " + val_bytes)
-    return b"<< " + b" ".join(parts) + b" >>"
+            copy_d[key] = src[key]
+    raw = copy_d.unparse(resolved=False).rstrip()
+    assert raw.endswith(b">>")
+    extra = [
+        Name(kstr).unparse(resolved=False) + b" " + val_bytes
+        for kstr, val_bytes in overrides.items()
+        if val_bytes is not None
+    ]
+    if not extra:
+        return raw
+    inner = raw[:-2].rstrip()
+    sep = b"" if inner.endswith(b"<<") else b" "
+    return inner + sep + b" ".join(extra) + b" >>"
 
 
 def _serialize_array_items(items: list[Any], extra_raw: list[bytes] | None = None) -> bytes:
-    parts = [_serialize_pdf_value(item) for item in items]
-    if extra_raw:
-        parts.extend(extra_raw)
-    return b"[" + b" ".join(parts) + b"]"
+    """Serialize a PDF array using pikepdf's QPDF writer while preserving indirect refs (SIGN-2a/2b)."""
+    raw = Array(items).unparse(resolved=False).rstrip()
+    assert raw.endswith(b"]")
+    if not extra_raw:
+        return raw
+    inner = raw[:-1].rstrip()
+    sep = b"" if inner.endswith(b"[") else b" "
+    return inner + sep + b" ".join(extra_raw) + b"]"
 
 
 def validate_pdf_signatures(command: dict[str, Any]) -> dict[str, Any]:
@@ -682,20 +674,35 @@ def validate_pdf_signatures(command: dict[str, Any]) -> dict[str, Any]:
                 "certificate": cms.get("certificate"),
             })
 
+    unaccounted_warning = (
+        "This PDF contains unaccounted signature data that LedgerPDF could not safely verify. "
+        "Do not treat this document as unsigned; signing is refused."
+        if unaccounted_sig_data
+        else None
+    )
+    if unaccounted_sig_data:
+        summary = "Unaccounted signature data detected — document is not treated as unsigned and signing is refused."
+    elif len(sigs_out) > 0:
+        summary = f"{len(sigs_out)} digital signature(s) found."
+    else:
+        summary = "No digital signatures found."
+    base_note = (
+        "Document integrity and certificate trust are reported separately. "
+        "Certificate trust depends on the recipient reader's own trust list; "
+        "LedgerPDF never claims a certificate is trusted when only integrity was checked."
+    )
     return {
         "source_sha256": digest,
         "signed": len(sigs_out) > 0,
         "signatureCount": len(sigs_out),
         "unaccountedSignatureData": unaccounted_sig_data,
+        "unaccountedSignatureWarning": unaccounted_warning,
+        "summary": summary,
         "revisionCount": len(revisions),
         "highestDocMdpP": highest_docmdp_p,
         "allIntegritiesValid": all(s["integrityValid"] for s in sigs_out) if sigs_out else True,
         "signatures": sigs_out,
-        "note": (
-            "Document integrity and certificate trust are reported separately. "
-            "Certificate trust depends on the recipient reader's own trust list; "
-            "LedgerPDF never claims a certificate is trusted when only integrity was checked."
-        ),
+        "note": f"{unaccounted_warning} {base_note}" if unaccounted_warning else base_note,
     }
 
 

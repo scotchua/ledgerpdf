@@ -150,8 +150,8 @@ export function SignatureWorkspace({
         onMouseDown={(e) => e.stopPropagation()}
       >
         <header className="preflight-head">
-          <div className={`preflight-signal${error || (result && !result.allIntegritiesValid) ? ' needs-attention' : ''}`}>
-            {error || (result && !result.allIntegritiesValid) ? '!' : '✓'}
+          <div className={`preflight-signal${error || (result && (!result.allIntegritiesValid || result.unaccountedSignatureData)) ? ' needs-attention' : ''}`}>
+            {error || (result && (!result.allIntegritiesValid || result.unaccountedSignatureData)) ? '!' : '✓'}
           </div>
           <div>
             <h2 ref={headingRef} tabIndex={-1}>
@@ -183,9 +183,22 @@ export function SignatureWorkspace({
             <section aria-label="Signature validation report" role="status">
               <h3>{savedPath ? 'Saved Signed Copy Validation' : 'Current Signature Validation'}</h3>
               {savedPath && <p>Output: <code>{savedPath}</code></p>}
+              {result.unaccountedSignatureData && (
+                <div className="preflight-row attention" role="alert">
+                  <span>!</span>
+                  <p>
+                    {result.unaccountedSignatureWarning ||
+                      'This PDF contains signature data that LedgerPDF could not safely account for. Do not treat this document as unsigned; signing is refused.'}
+                  </p>
+                </div>
+              )}
               <p>{result.note}</p>
               {result.signatures.length === 0 ? (
-                <p>This document has no digital signatures.</p>
+                result.unaccountedSignatureData ? (
+                  <p>Signature status is incomplete because unaccounted signature data is present. Do not treat this document as unsigned.</p>
+                ) : (
+                  <p>This document has no digital signatures.</p>
+                )
               ) : (
                 <ul>
                   {result.signatures.map((s) => (
@@ -312,7 +325,7 @@ export function SignatureWorkspace({
               type="button"
               className="primary"
               onClick={() => void handleSign()}
-              disabled={busy || !result || (signingMode === 'certificate' && !certId)}
+              disabled={busy || !result || Boolean(result.unaccountedSignatureData) || (signingMode === 'certificate' && !certId)}
             >
               Sign separate copy…
             </button>

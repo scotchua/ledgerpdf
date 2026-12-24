@@ -170,7 +170,42 @@ if (!process.versions.electron) {
     if (phase2.error) throw phase2.error
     assert.equal(phase2.status, 0, 'Phase 2 (signed PDF checks) failed')
 
-    console.log('verify-certificate-signing-desktop: PASS (hidden Electron .p12 signing, SIGN-4, SIGN-5, hygiene, Unicode reason, pdfsig)')
+    // Phase 3: open orphan-signature PDF and verify SIGN-1a alert banner & disabled signing
+    const orphanPdf = path.join(work, 'orphan-sig.pdf')
+    const genOrphan = spawnSync(
+      pyBin,
+      [
+        '-c',
+        `import sys, pikepdf
+from pikepdf import Array, Dictionary, Name, String
+with pikepdf.new() as pdf:
+    pdf.add_blank_page(page_size=(612, 792))
+    orphan = pdf.make_indirect(Dictionary(Type=Name('/Sig'), Filter=Name('/Adobe.PPKLite'), SubFilter=Name('/adbe.pkcs7.detached'), ByteRange=Array([0, 10, 20, 10]), Contents=String(b'\\x30\\x00')))
+    pdf.Root['/LedgerTestOrphanSig'] = orphan
+    pdf.save(sys.argv[1], object_stream_mode=pikepdf.ObjectStreamMode.disable)`,
+        orphanPdf
+      ],
+      { cwd: engineDir, encoding: 'utf-8' }
+    )
+    assert.equal(genOrphan.status, 0, genOrphan.stderr)
+    const phase3 = spawnSync(electron, [__filename], {
+      cwd: appDir,
+      stdio: 'inherit',
+      timeout: 90000,
+      killSignal: 'SIGKILL',
+      env: {
+        ...process.env,
+        WPT_DEV_SHOW_WINDOW: '0',
+        WPT_DEV_OPEN: orphanPdf,
+        WPT_DEV_USERDATA: path.join(work, 'userdata-3'),
+        WPT_CERT_SIG_PHASE: 'orphan-check',
+        ELECTRON_RENDERER_URL: rendererUrl
+      }
+    })
+    if (phase3.error) throw phase3.error
+    assert.equal(phase3.status, 0, 'Phase 3 (unaccounted signature data check) failed')
+
+    console.log('verify-certificate-signing-desktop: PASS (hidden Electron .p12 signing, SIGN-1a, SIGN-4, SIGN-5, hygiene, Unicode reason, pdfsig)')
   } finally {
     fs.rmSync(work, { recursive: true, force: true, maxRetries: 5 })
   }
@@ -222,6 +257,26 @@ async function run(win) {
   }
 
   await openSignaturesDialog()
+
+  if (phase === 'orphan-check') {
+    await until(
+      `document.querySelector('[role="dialog"][aria-label="Digital Signatures"]')?.innerText.includes('unaccounted signature data')`,
+      'SIGN-1a unaccounted signature data warning'
+    )
+    const state = await evaluate(`(() => {
+      const dlg = document.querySelector('[role="dialog"][aria-label="Digital Signatures"]');
+      const signBtn = Array.from(dlg.querySelectorAll('button')).find((b) => b.textContent.includes('Sign separate copy'));
+      return {
+        text: dlg.innerText,
+        signDisabled: signBtn ? signBtn.disabled : null,
+        hasAlert: !!dlg.querySelector('[role="alert"]')
+      };
+    })()`)
+    assert.equal(state.hasAlert, true, 'SIGN-1a alert banner missing')
+    assert.doesNotMatch(state.text, /This document has no digital signatures/i, 'SIGN-1a must never describe orphan-sig PDF as unsigned')
+    assert.equal(state.signDisabled, true, 'SIGN-1a Sign button must be disabled when unaccounted signature data exists')
+    return
+  }
 
   if (phase === 'signed-check') {
     await until(

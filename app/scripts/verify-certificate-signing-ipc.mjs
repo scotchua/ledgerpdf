@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
+import { isolatedAgentAccess } from './lib/isolated-agent-access.mjs'
 
 const require = createRequire(import.meta.url)
 const APP = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -208,11 +209,30 @@ open(p12_path, 'wb').write(data)`,
   )
 
   // SG-3: Verify compiled MCP server exposes NO signing tool and accepts NO certificate/password
+  const orphanPdf = path.join(root, 'orphan-sig.pdf')
+  const genOrphan = spawnSync(
+    PY,
+    [
+      '-c',
+      `import sys, pikepdf
+from pikepdf import Array, Dictionary, Name, String
+with pikepdf.new() as pdf:
+    pdf.add_blank_page(page_size=(612, 792))
+    orphan = pdf.make_indirect(Dictionary(Type=Name('/Sig'), Filter=Name('/Adobe.PPKLite'), SubFilter=Name('/adbe.pkcs7.detached'), ByteRange=Array([0, 10, 20, 10]), Contents=String(b'\\x30\\x00')))
+    pdf.Root['/LedgerTestOrphanSig'] = orphan
+    pdf.save(sys.argv[1], object_stream_mode=pikepdf.ObjectStreamMode.disable)`,
+      orphanPdf
+    ],
+    { encoding: 'utf-8' }
+  )
+  assert.equal(genOrphan.status, 0, genOrphan.stderr)
+
+  const access = isolatedAgentAccess(path.join(root, 'agent-profile'), [root])
   const client = new Client({ name: 'sig-mcp-check', version: '1.0.0' })
   await client.connect(new StdioClientTransport({
     command: process.execPath,
     args: [SERVER],
-    env: { ...process.env, WPT_NO_LIVE: '1' }
+    env: { ...process.env, ...access.env, WPT_NO_LIVE: '1' }
   }))
   try {
     const tools = (await client.listTools()).tools
@@ -220,6 +240,15 @@ open(p12_path, 'wb').write(data)`,
     assert.deepEqual(sigTools.map((t) => t.name), ['pdf_validate_signatures'], `Unexpected signing MCP tools: ${sigTools.map((t) => t.name)}`)
     const props = JSON.stringify(sigTools[0].inputSchema ?? {})
     assert(!/password|certificate|p12|pfx/i.test(props), `Unexpected cert/password parameter on ${sigTools[0].name}: ${props}`)
+
+    // SIGN-1a: Verify agent validation output surfaces unaccounted signature data explicitly
+    const mcpVal = await client.callTool({ name: 'pdf_validate_signatures', arguments: { path: orphanPdf } })
+    assert(!mcpVal.isError, `Expected validation result for orphan sig PDF, got error: ${JSON.stringify(mcpVal)}`)
+    const mcpJson = JSON.parse(mcpVal.content[0].text)
+    assert.equal(mcpJson.unaccountedSignatureData, true)
+    assert.match(String(mcpJson.unaccountedSignatureWarning || ''), /account/i)
+    assert.match(String(mcpJson.summary || ''), /unaccounted/i)
+    assert.doesNotMatch(String(mcpJson.summary || ''), /no digital signatures/i)
   } finally {
     await client.close().catch(() => {})
   }
