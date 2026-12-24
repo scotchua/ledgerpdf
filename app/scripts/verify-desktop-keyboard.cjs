@@ -168,61 +168,68 @@ async function runChecks(win, dbg) {
   assert(unlabeled.total > 5, `Expected visible toolbar buttons, found ${unlabeled.total}`)
   assert.deepEqual(unlabeled.bad, [], `Visible unlabeled buttons: ${JSON.stringify(unlabeled.bad)}`)
 
-  // 2. Real Tab traversal across the main app — verify reachability, visible focus, and no trap
-  await evaluate(`(() => {
-    const first = Array.from(document.querySelectorAll('button:not(:disabled)')).find((b) => b.getBoundingClientRect().width > 0);
-    if (first) first.focus();
+  // 2. Real Tab traversal across the main app: every command reached, focus shown, no trap.
+  // Focus counts as visible only when an outline, shadow, border or background really changes,
+  // so an element that matches :focus-visible with its outline removed still fails.
+  const total = await evaluate(`(() => {
+    const shown = (el) => {
+      const r = el.getBoundingClientRect();
+      const s = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+    };
+    const look = (el) => {
+      const s = getComputedStyle(el);
+      const outline = s.outlineStyle !== 'none' && parseFloat(s.outlineWidth || '0') > 0
+        ? [s.outlineStyle, s.outlineWidth, s.outlineColor].join(' ') : 'none';
+      return [outline, s.boxShadow, s.borderColor, s.backgroundColor].join('|');
+    };
+    const nameOf = (el) => el.tagName + '|' + String(el.className || '') + '|' +
+      (el.getAttribute('aria-label') || el.textContent || '').trim().slice(0, 40);
+    // One Tab stop stands for a whole group that uses arrow keys, so tabIndex -1 is not expected here.
+    const expected = Array.from(document.querySelectorAll('button, a[href], input, select, textarea, [tabindex="0"]'))
+      .filter((el) => !el.disabled && el.tabIndex >= 0 && shown(el));
+    const plain = new Map(expected.map((el) => [el, look(el)]));
+    window.__kbd = { shown, look, nameOf, expected, plain, seen: new Set() };
+    expected[0].focus();
+    return expected.length;
   })()`)
+  assert(total > 5, `Expected the main window to have commands, found ${total}`)
 
-  const visitedClasses = new Set()
-  const visitedTags = new Set()
-  let sawPdfTools = false
-  let sawThumb = false
-  let sawNoTrap = true
-  let sameInRow = 0
-  let lastKey = ''
-  let focusVisibleCount = 0
   const invisibleFocus = []
-
-  for (let i = 0; i < 65; i++) {
+  let sameInRow = 0
+  let last = ''
+  for (let i = 0; i < total * 2 + 20; i++) {
     const info = await evaluate(`(() => {
+      const k = window.__kbd;
       const el = document.activeElement;
-      if (!el || el === document.body) return { key: 'BODY', tag: 'BODY', cls: '', vis: false };
-      const cs = getComputedStyle(el);
-      const outlineVisible = cs.outlineStyle !== 'none' && parseFloat(cs.outlineWidth || '0') > 0;
-      const boxShadowVisible = cs.boxShadow && cs.boxShadow !== 'none';
-      const isFV = el.matches(':focus-visible');
+      if (!el || el === document.body) return { key: 'BODY', left: k.expected.length - k.seen.size, ok: true };
+      const before = k.plain.get(el);
+      if (before !== undefined) k.seen.add(el);
       return {
-        key: el.tagName + '|' + (el.className || '') + '|' + (el.getAttribute('aria-label') || el.textContent || '').trim().slice(0, 30),
-        tag: el.tagName,
-        cls: String(el.className || ''),
-        vis: isFV || outlineVisible || Boolean(boxShadowVisible)
+        key: k.nameOf(el),
+        id: Array.prototype.indexOf.call(document.querySelectorAll('*'), el),
+        left: k.expected.filter((e) => !k.seen.has(e) && e.isConnected && !e.disabled && e.tabIndex >= 0 && k.shown(e)).length,
+        ok: before === undefined ? k.look(el).split('|')[0] !== 'none' : k.look(el) !== before
       };
     })()`)
-    if (info.key === lastKey) {
-      sameInRow++
-      if (sameInRow >= 4) {
-        sawNoTrap = false
-        break
-      }
-    } else {
-      sameInRow = 0
-    }
-    lastKey = info.key
-    visitedTags.add(info.tag)
-    visitedClasses.add(info.cls)
-    if (info.cls.includes('pdf-tools-trigger')) sawPdfTools = true
-    if (info.cls.includes('thumb')) sawThumb = true
-    if (info.vis) focusVisibleCount++
-    else if (info.tag !== 'BODY') invisibleFocus.push(info.key)
+    const here = `${info.id}:${info.key}`
+    sameInRow = here === last ? sameInRow + 1 : 0
+    assert(sameInRow < 4, `Focus trapped on element: ${info.key}`)
+    last = here
+    if (!info.ok) invisibleFocus.push(info.key)
+    if (info.left === 0) break
     await sendKey('Tab')
   }
-  assert(sawNoTrap, `Focus trapped on element: ${lastKey}`)
-  assert(visitedClasses.size >= 5, `Expected Tab to visit >=5 distinct elements, visited ${visitedClasses.size}`)
-  assert(sawPdfTools, 'Tab traversal never reached .pdf-tools-trigger')
-  assert(sawThumb, 'Tab traversal never reached thumbnail rail (.thumb)')
-  assert.deepEqual(invisibleFocus, [], `Focused elements missing visible focus styling: ${JSON.stringify(invisibleFocus)}`)
-  assert(focusVisibleCount >= 3, `Expected visible focus styling on tabbed elements, got ${focusVisibleCount} (visited=${visitedClasses.size})`)
+  const unreached = await evaluate(`(() => {
+    const k = window.__kbd;
+    return k.expected.filter((e) => !k.seen.has(e) && e.isConnected && !e.disabled && e.tabIndex >= 0 && k.shown(e)).map(k.nameOf);
+  })()`)
+  assert.deepEqual(unreached, [], `Commands Tab never reached: ${JSON.stringify(unreached)}`)
+  assert.deepEqual([...new Set(invisibleFocus)], [], `Focused elements with no visible change: ${JSON.stringify([...new Set(invisibleFocus)])}`)
+  const reached = await evaluate(`[...window.__kbd.seen].map((e) => String(e.className || '')).join(' ')`)
+  assert.match(reached, /pdf-tools-trigger/, 'Tab traversal never reached .pdf-tools-trigger')
+  assert.match(reached, /thumb/, 'Tab traversal never reached the thumbnail rail')
+  console.log(`verify-desktop-keyboard: Tab reached all ${total} commands in the main window, each with a visible change`)
 
   // 3. PdfToolsMenu keyboard flow (Enter opens, ArrowDown cycles, Escape restores .pdf-tools-trigger)
   await evaluate(`document.querySelector('.pdf-tools-trigger').focus()`)

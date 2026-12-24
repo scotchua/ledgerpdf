@@ -35,10 +35,9 @@ EMBEDDED_FONT_NAME = "LibSansPdfUA"
 
 
 def _verapdf_required() -> bool:
-    return (
-        os.environ.get("CI", "").lower() in ("1", "true")
-        or os.environ.get("WPT_REQUIRE_VERAPDF", "").lower() in ("1", "true")
-    )
+    # The Linux and macOS accessibility step sets this after installing veraPDF. The general engine
+    # run comes before that step, and Windows has no veraPDF, so CI alone does not require it.
+    return os.environ.get("WPT_REQUIRE_VERAPDF", "").lower() in ("1", "true")
 
 
 def _register_embedded_font() -> str:

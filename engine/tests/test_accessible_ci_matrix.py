@@ -30,10 +30,9 @@ PINNED_VERAPDF_SHA = "d1693a5f0bf0997180f6d97e8a5568b0cf39e27eee338d439c8adb5843
 
 
 def _verapdf_required() -> bool:
-    return (
-        os.environ.get("CI", "").lower() in ("1", "true")
-        or os.environ.get("WPT_REQUIRE_VERAPDF", "").lower() in ("1", "true")
-    )
+    # The Linux and macOS accessibility step sets this after installing veraPDF. The general engine
+    # run comes before that step, and Windows has no veraPDF, so CI alone does not require it.
+    return os.environ.get("WPT_REQUIRE_VERAPDF", "").lower() in ("1", "true")
 
 
 def _assert_accessible_gate(val: dict) -> None:
