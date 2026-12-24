@@ -2464,6 +2464,8 @@ export function addTape(
   const id = `tp_${seq}`
   const next: Tape = {
     ...tape,
+    // An agent's tape labels each line too, so a line a person adds later still reads as theirs.
+    ...(session.activeRun ? { entries: tape.entries.map((entry) => ({ ...entry, addedBy: 'agent' as const })) } : {}),
     ...stamp(session),
     id,
     author: tape.author ?? session.reviewer ?? '',
