@@ -17,6 +17,8 @@ import type { TextHighlightDraft, TextHighlightOpenRequest, TextHighlightPreview
 import type { EditFontStrategy, EditCopyTargets, EditCopyEdit, EditCopyPreview, EditCopySaved, EditCopyContinued,
   EditCopyOriginalRequest, EditCopyOriginalSelection, EditCopyRecordedOrigin, ImageCopyEdit, ImageCopyPreview,
   ImageCopyReplacement, ImageCopyTargets } from '../shared/edit-copy'
+import type { NativeEditorAccessibilityReport, NativeEditorApplyResult, NativeEditorInspectResult,
+  NativeEditorOperation, NativeEditorPreviewResult } from '../shared/native-editor'
 import type { FormBatchPlan, FormBatchPreview, FormCalcPreviewResult, FormCopyChange, FormCopyFields,
   FormCopyPreview, FormCopySaved, FormCopySelection } from '../shared/form-copy'
 import type { FormAuthorDraftFillRequest, FormAuthorDraftFillResult, FormAuthorInspection, FormAuthorPlan,
@@ -695,7 +697,38 @@ const api = {
    * binder from an empty window; a failed import still reaches this line.
    */
   devRendered: (loaded: { pages: number; sources: number; exported?: string }): void =>
-    ipcRenderer.send('dev:rendered', loaded)
+    ipcRenderer.send('dev:rendered', loaded),
+
+  nativeEditorChoosePdf: (): Promise<{ sourceId: string; name: string } | null> =>
+    ipcRenderer.invoke('nativeEditor:choosePdf'),
+  nativeEditorChooseImage: (sourceId: string): Promise<{ imageId: string; name: string; sha256: string } | null> =>
+    ipcRenderer.invoke('nativeEditor:chooseImage', sourceId),
+  nativeEditorInspect: (sourceId: string, pageIndex: number, expectedSha256?: string, scale?: number): Promise<NativeEditorInspectResult> =>
+    ipcRenderer.invoke('nativeEditor:inspect', sourceId, pageIndex, expectedSha256, scale),
+  nativeEditorInspectFonts: (sourceId: string, pageIndex: number, expectedSha256?: string) =>
+    ipcRenderer.invoke('nativeEditor:inspectFonts', sourceId, pageIndex, expectedSha256),
+  nativeEditorInspectAccessibility: (sourceId: string, expectedSha256?: string): Promise<NativeEditorAccessibilityReport> =>
+    ipcRenderer.invoke('nativeEditor:inspectAccessibility', sourceId, expectedSha256),
+  nativeEditorPreview: (sourceId: string, pageIndex: number, expectedSha256: string, operations: NativeEditorOperation[], scale?: number): Promise<NativeEditorPreviewResult> =>
+    ipcRenderer.invoke('nativeEditor:preview', sourceId, pageIndex, expectedSha256, operations, scale),
+  nativeEditorCancelPreview: (sourceId: string): Promise<{ cancelled: boolean }> =>
+    ipcRenderer.invoke('nativeEditor:cancelPreview', sourceId),
+  nativeEditorApply: (sourceId: string, pageIndex: number, expectedSha256: string, operations: NativeEditorOperation[], previewId: string, acknowledgeEvidenceImpact?: boolean): Promise<NativeEditorApplyResult | null> =>
+    ipcRenderer.invoke('nativeEditor:apply', sourceId, pageIndex, expectedSha256, operations, previewId, acknowledgeEvidenceImpact),
+  nativeEditorContinueCopy: (sourceId: string, continueId: string): Promise<{ sourceId: string; name: string; sha256: string }> =>
+    ipcRenderer.invoke('nativeEditor:continueCopy', sourceId, continueId),
+  nativeEditorClose: (sourceId: string): Promise<void> =>
+    ipcRenderer.invoke('nativeEditor:close', sourceId),
+  nativeEditorHandoffList: (): Promise<import('../shared/native-editor').NativeEditorHandoffView[]> =>
+    ipcRenderer.invoke('nativeEditor:handoffList'),
+  nativeEditorHandoffResolve: (
+    id: string,
+    decision: 'approved' | 'rejected' | 'dismiss',
+    note?: string,
+    approvalDigest?: string,
+    acknowledgeEvidenceImpact?: boolean
+  ): Promise<{ ok: boolean; error?: string; output?: string; outputSha256?: string }> =>
+    ipcRenderer.invoke('nativeEditor:handoffResolve', id, decision, note, approvalDigest, acknowledgeEvidenceImpact)
 }
 
 contextBridge.exposeInMainWorld('wpt', api)

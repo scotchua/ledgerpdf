@@ -1,0 +1,40 @@
+# Known Limitations & Explicit Refusal Boundaries
+
+LedgerPDF refuses unsupported constructs with typed `NativeEditRefusal` codes rather than silently rasterizing pages, corrupting PDF structure, or overwriting financial figures.
+
+## 1. Unsupported Document & Text Constructs (Refused Safely)
+
+- **Encrypted / password-protected PDFs:** Refused (`UNSUPPORTED_ENCRYPTED`) prior to inspection or mutation.
+- **Digitally signed PDFs (ByteRange signatures, including direct `/V` dicts):** Refused (`UNSUPPORTED_SIGNED`) via `has_signed_field` to avoid invalidating cryptographic signatures.
+- **XFA / Dynamic XML Forms:** Refused (`XFA_UNSUPPORTED`).
+- **Text inside Nested Form XObjects:** Inspected cleanly with `occurrence_path` tracking, but paragraph reflow inside shared Form XObjects is refused (`UNSUPPORTED_FORM_XOBJECT`) to prevent mutating external or shared form templates silently.
+- **ActualText spans (`BDC` `/ActualText`):** Refused on both tagged and untagged paths (`PARAGRAPH_UNEDITABLE` / `TAGGED_ACTUAL_TEXT_CONFLICT`) so copy/search cannot silently retain stale replacement text.
+- **Clipped or occluded paragraphs:** Expanding past a clipping rectangle or editing inside a non-rectangular clip is refused (`PARAGRAPH_CLIPPED`); editing text with zero visible contrasting ink before the edit (such as white-boxed text) is refused (`PARAGRAPH_OCCLUDED`).
+- **Soft masks and blend modes:** Text and existing images drawn through a soft mask or a blend mode other than Normal are refused (`PARAGRAPH_UNEDITABLE` / `UNSUPPORTED_NATIVE_IMAGE_TRANSFORM`), because the edited copy would lose the effect.
+- **Damaged working binder sessions:** PDFs carrying an embedded binder session that is corrupt, mismatched in geometry, or has stale links are refused for editing (`DAMAGED_BINDER_SESSION`).
+- **Complex native image transforms:** Pure translation of native images preserves orientation, mirroring, opacity, and rectangular clips; non-rectangular clips or non-translation transforms on rotated/mirrored/clipped native images are refused (`UNSUPPORTED_NATIVE_IMAGE_TRANSFORM`).
+- **Post-edit verification failures:** Operations that alter another page (`UNAUTHORIZED_OTHER_PAGE_CHANGE`), fail PDFium/Poppler text readback (`TEXT_VERIFICATION_FAILED`), or resolve outside approved folders (`PATH_OUTSIDE_ROOT`) are refused with no output written.
+- **Corrupt / truncated PDF streams:** Refused (`CORRUPT_PDF` / `CORRUPT_CONTENT_STREAM`) with zero output mutation.
+
+## 2. Fonts & Subset Extension Boundaries
+
+- **Absent glyph recovery cannot be synthesized out of thin air:** When an embedded TrueType or CFF/Type1C subset (such as Apple Quartz `AAAAAB+Helvetica` or custom proprietary subsets) lacks a glyph and no matching local verified reference font resource exists on disk, unapproved character additions are strictly refused (`FONT_GLYPH_UNAVAILABLE`). The user must explicitly approve a font substitution (e.g. `Liberation Sans` or `Bitstream Vera Sans`).
+- **License-restricted fonts:** Fonts whose TrueType `OS/2 fsType` indicates Restricted License (`0x0002`), No Subsetting (`0x0100`), Bitmap-Only (`0x0200`), or Preview & Print (`0x0004`) are refused for editable subset extension (`FONT_LICENSE_RESTRICTED`, `FONT_LICENSE_NO_SUBSETTING`, `FONT_LICENSE_BITMAP_ONLY`, `FONT_LICENSE_PREVIEW_PRINT`), requiring explicit user-approved substitution.
+- **Type0/CFF/Type1C glyph extension:** CFF and Type1C embedded subsets are inspected cleanly (`inspect_cff_bytes`), while automated binary glyph program extension is implemented for TrueType (`glyf`/`loca`) SFNT programs; CFF subsets requiring absent glyphs require explicit approved substitution.
+
+## 3. Tagged PDF & Accessibility Disclaimer
+
+- `validate_tagged_consistency()` verifies `/MarkInfo /Marked`, `/StructTreeRoot`, `/ParentTree` bijections, stream `MCID` pairing, reading-order continuity, and `/Figure /Alt` alternative text before and after edits.
+- **Does NOT claim full PDF/UA certification (`pdfUaClaimed: false`):** Formal PDF/UA-1 / PDF/UA-2 compliance certification requires an external dedicated PDF/UA validator (e.g., veraPDF) outside this scope.
+- **Malformed structure trees:** If a tagged PDF has mismatched `/ParentTree` entries or orphaned stream MCIDs prior to editing, structural edits are refused (`TAGGED_STRUCTURE_UNSAFE` / `CORRUPT_STRUCTURE_TREE`).
+
+## 4. Retained Edit History vs Permanent Redaction
+
+- Ordinary native editing (`Edit PDF (Native Workspace)…` and `pdf_apply_*` MCP tools) **may leave prior objects in PDF incremental history or unreferenced indirect objects**.
+- Confidential removal MUST continue to use LedgerPDF's dedicated permanent redaction flow (`Redact a copy`), which permanently blacks out areas and purges underlying content streams.
+- UI, IPC, and MCP payloads explicitly surface `retainedHistoryNotice` to preserve this distinction.
+
+## 5. Desktop / Cross-Platform Environment Notes
+
+- `app/scripts/verify-native-editor-ui.mjs` runs fast headless React SSR markup, ARIA role, undo-stack, and coordinate conversion checks (no Electron window). Real compiled hidden Chromium Electron UI acceptance tests are run by `app/scripts/verify-native-editor-desktop-workflow.cjs` with `WPT_DEV_SHOW_WINDOW='0'`; on headless Linux CI without an X11/Wayland display server, wrap Electron runs in `xvfb-run -a`.
+- Apple `Quartz` verification in `tools/validation/` runs natively on macOS and skips gracefully on Windows and Linux where PDFium + Poppler remain primary validators.

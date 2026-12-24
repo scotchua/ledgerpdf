@@ -10,6 +10,7 @@ import { exceptionRegister } from './exception-register'
 import { parseRegister, type ExceptionRegister } from '../../shared/exception-register'
 import { BinderFindPanel } from './components/BinderFindPanel'
 import { EditCopyWorkspace } from './components/EditCopyWorkspace'
+import { NativeEditorWorkspace } from './components/NativeEditor/NativeEditorWorkspace'
 import { binderPageOriginal, reboundPageChoice } from './edit-copy-original'
 import { NativeNoteWorkspace } from './components/NativeNoteWorkspace'
 import { CommentReplyWorkspace } from './components/CommentReplyWorkspace'
@@ -347,6 +348,7 @@ export default function App(): React.JSX.Element {
   latestSession.current = session
   const [findOpen, setFindOpen] = useState(false)
   const [editCopyOpen, setEditCopyOpen] = useState(false)
+  const [nativeEditorOpen, setNativeEditorOpen] = useState(false)
   /** The page a sticky-note copy was opened on, fixed at open so a later page change cannot retarget it. */
   const [noteCopyPage, setNoteCopyPage] = useState<NativeNotePage | null>(null)
   const noteCopyOpen = noteCopyPage !== null
@@ -1301,8 +1303,21 @@ export default function App(): React.JSX.Element {
     [pages, cancelFindSelection]
   )
 
+  const anyOtherModalOpen = Boolean(
+    initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen || editCopyOpen || nativeEditorOpen ||
+    compareOpen || docIntelOpen || productionOpen || accessibilityOpen || documentPropertiesOpen ||
+    formCopyOpen || extractOpen || grandTotalOpen || printPreflight || pdfAExportOpen ||
+    textRedactionOpen || commentExchangeOpen || signatureOpen
+  )
+
+  const openNativeEditor = useCallback(() => {
+    if (anyOtherModalOpen) return
+    setTouchToolsOpen(false)
+    setNativeEditorOpen(true)
+  }, [anyOtherModalOpen])
+
   const openFind = useCallback(() => {
-    if (!session.pages.length || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen || editCopyOpen || compareOpen || accessibilityOpen || documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen) return
+    if (!session.pages.length || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen || editCopyOpen || nativeEditorOpen || compareOpen || accessibilityOpen || documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen) return
     if (!findOpen) {
       findReturnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
       setFindTapeId(activeTape && !activeTape.footing ? activeTape.id : '')
@@ -1314,12 +1329,12 @@ export default function App(): React.JSX.Element {
     setTouchPagesOpen(false)
     setFindOpen(true)
     setFindFocusSeq((number) => number + 1)
-  }, [findOpen, session.pages.length, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen, editCopyOpen, compareOpen, accessibilityOpen, documentPropertiesOpen, formCopyOpen, extractOpen, grandTotalOpen, activeTape])
+  }, [findOpen, session.pages.length, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen, editCopyOpen, nativeEditorOpen, compareOpen, accessibilityOpen, documentPropertiesOpen, formCopyOpen, extractOpen, grandTotalOpen, activeTape])
 
   const openEditCopy = useCallback(() => {
-    if (editCopyOpen || compareOpen || accessibilityOpen || documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+    if (editCopyOpen || nativeEditorOpen || compareOpen || accessibilityOpen || documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
     setEditCopyOpen(true)
-  }, [editCopyOpen, compareOpen, accessibilityOpen, documentPropertiesOpen, formCopyOpen, extractOpen, grandTotalOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
+  }, [editCopyOpen, nativeEditorOpen, compareOpen, accessibilityOpen, documentPropertiesOpen, formCopyOpen, extractOpen, grandTotalOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
 
   const openCompare = useCallback(() => {
     if (compareOpen || docIntelOpen || editCopyOpen || accessibilityOpen || documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
@@ -3956,6 +3971,7 @@ export default function App(): React.JSX.Element {
     () => ({
       registerSnapshot: Boolean(registerSnapshot),
       editCopyOpen,
+      nativeEditorOpen,
       noteCopyOpen,
       highlightCopyOpen,
       replyCopyOpen,
@@ -3986,6 +4002,7 @@ export default function App(): React.JSX.Element {
     [
       registerSnapshot,
       editCopyOpen,
+      nativeEditorOpen,
       noteCopyOpen,
       highlightCopyOpen,
       replyCopyOpen,
@@ -4339,7 +4356,7 @@ export default function App(): React.JSX.Element {
   const minSelectedIndex = activeIdxs.length ? Math.min(...activeIdxs) : -1
   const maxSelectedIndex = activeIdxs.length ? Math.max(...activeIdxs) : -1
 
-  return (
+  return <>
     <div
       className="app"
       onDragOver={(e) => {
@@ -4667,6 +4684,12 @@ export default function App(): React.JSX.Element {
           <PdfToolsMenu
             triggerAttributes={{ 'data-locate-original-trigger': '' }}
             items={[
+              {
+                className: 'native-editor-trigger',
+                label: 'Edit PDF (Advanced)…',
+                title: 'Reflow paragraphs, insert text boxes, images, vectors, and edit tagged PDFs in a separate copy',
+                onSelect: openNativeEditor
+              },
               { className: 'compare-trigger', label: 'Compare pages…', onSelect: openCompare },
               { className: 'pdf-accessibility-trigger', label: 'Inspect PDF…', onSelect: openAccessibility },
               { className: 'doc-intel-trigger', label: 'Document Intelligence…', title: 'Local OCR, financial tables, Excel/Word/PPTX export, tax forms & native tapes', onSelect: openDocIntel },
@@ -5624,5 +5647,6 @@ export default function App(): React.JSX.Element {
         />
       )}
     </div>
-  )
+    {nativeEditorOpen && <NativeEditorWorkspace onClose={() => setNativeEditorOpen(false)} />}
+  </>
 }
