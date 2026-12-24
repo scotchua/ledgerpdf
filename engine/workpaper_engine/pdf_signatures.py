@@ -681,7 +681,7 @@ def validate_pdf_signatures(command: dict[str, Any]) -> dict[str, Any]:
         else None
     )
     if unaccounted_sig_data:
-        summary = "Unaccounted signature data detected — document is not treated as unsigned and signing is refused."
+        summary = "Unaccounted signature data detected. This document is not treated as unsigned, and signing is refused."
     elif len(sigs_out) > 0:
         summary = f"{len(sigs_out)} digital signature(s) found."
     else:
