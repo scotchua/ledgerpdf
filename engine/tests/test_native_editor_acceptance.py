@@ -14,6 +14,8 @@ from pikepdf import Array, Dictionary, Name, String
 from PIL import Image
 import pypdfium2 as pdfium
 import pytest
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen.canvas import Canvas
 
 from workpaper_engine import session_store
@@ -188,6 +190,59 @@ def test_ed1_multiline_paragraph_reflow_dual_reader_and_isolated_neighbors(tmp_p
     assert "$12,345.67" in _pdfium_text(edited_bytes, 1)
 
 
+def test_ed1_rewrapped_paragraph_draws_identically_in_pdfium_and_poppler(tmp_path: Path):
+    """The rewrapped lines themselves match a page drawn independently at the original size and leading."""
+    face_path = next(p for _kind, p in _bundled_font_paths() if p.name == "LiberationSans-Regular.ttf")
+    font_name, size, leading, left, top = "Ed1ReflowFace", 12, 16, 48, 700
+    if font_name not in pdfmetrics.getRegisteredFontNames():
+        pdfmetrics.registerFont(TTFont(font_name, str(face_path)))
+
+    def draw(lines: list[str]) -> bytes:
+        buf = BytesIO()
+        c = Canvas(buf, pagesize=(612, 792), invariant=1)
+        c.setFont(font_name, size)
+        for i, line in enumerate(lines):
+            c.drawString(left, top - i * leading, line)
+        c.drawString(330, top, "Cash - Operating $8,175.00")
+        c.save()
+        return buf.getvalue()
+
+    original = [
+        "The management team completed",
+        "its preliminary review of cash",
+        "balances for the fiscal year.",
+    ]
+    column = max(pdfmetrics.stringWidth(line, font_name, size) for line in original)
+    src_bytes = draw(original)
+    with pikepdf.open(BytesIO(src_bytes)) as pdf:
+        para = next(p for p in inspect_page(pdf, 0).paragraphs if "management team" in p.text)
+
+    new_text = "The audit committee completed its detailed review of cash reserves and all related bank accounts."
+    edited_bytes, _meta = replace_paragraph_bytes(
+        src_bytes, 0, para.id, new_text, allow_expand_into_clear_space=True
+    )
+
+    # Wrap the same words here, without the editor, to say where the lines should fall.
+    expected: list[str] = []
+    for word in new_text.split():
+        joined = f"{expected[-1]} {word}" if expected else word
+        if expected and pdfmetrics.stringWidth(joined, font_name, size) <= column + 0.01:
+            expected[-1] = joined
+        elif expected:
+            expected.append(word)
+        else:
+            expected = [word]
+    assert len(expected) >= 3
+    reference_bytes = draw(expected)
+
+    assert np.array_equal(_pdfium_rgb(edited_bytes, scale=2.0), _pdfium_rgb(reference_bytes, scale=2.0))
+    for dpi in (72, 144, 288):
+        assert np.array_equal(
+            _poppler_rgb(edited_bytes, tmp_path, f"reflow_edit_{dpi}", dpi=dpi),
+            _poppler_rgb(reference_bytes, tmp_path, f"reflow_ref_{dpi}", dpi=dpi),
+        ), f"Poppler draws the rewrapped paragraph differently at {dpi} dpi"
+
+
 # ---------------------------------------------------------------- ED-2 (EDIT-06)
 @pytest.mark.parametrize(
     ("rotate", "crop_offset", "user_unit"),
@@ -303,9 +358,11 @@ def test_ed5_insert_image_and_vector_share_same_refusals(tmp_path: Path):
         insert_vector_bytes(signed_bytes, 0, {"shape": "rectangle", "bbox": [40, 40, 120, 100], "strokeRgb": [0, 0, 0]})
     assert exc_s_vec.value.code == "UNSUPPORTED_SIGNED"
 
-    # Encrypted PDF refused
+    # Encrypted PDF refused for both
     with pytest.raises(pikepdf.PasswordError):
         insert_image_bytes(encrypted_bytes, 0, png_bytes, {"xPt": 40, "yPt": 40, "widthPt": 60})
+    with pytest.raises(pikepdf.PasswordError):
+        insert_vector_bytes(encrypted_bytes, 0, {"shape": "rectangle", "bbox": [40, 40, 120, 100]})
 
     # Out-of-bounds refused for both image and vector
     with pytest.raises(NativeEditRefusal) as exc_oob_im:
@@ -327,6 +384,9 @@ def test_ed5_insert_image_and_vector_share_same_refusals(tmp_path: Path):
     with pytest.raises(NativeEditRefusal) as exc_ov:
         insert_image_bytes(with_vec, 0, png_bytes, {"xPt": 50, "yPt": 50, "widthPt": 60}, refuse_overlap=True)
     assert exc_ov.value.code == "OBJECT_OVERLAP_REFUSED"
+    with pytest.raises(NativeEditRefusal) as exc_ov_vec:
+        insert_vector_bytes(with_vec, 0, {"shape": "rectangle", "bbox": [50, 50, 110, 110]}, refuse_overlap=True)
+    assert exc_ov_vec.value.code == "OBJECT_OVERLAP_REFUSED"
 
 
 # ---------------------------------------------------------------- ED-6 & ED-7
