@@ -112,7 +112,7 @@
     "verify:vector-print": "node scripts/verify-vector-print.mjs",
     "verify:desktop-a11y": "python3 scripts/verify-desktop-a11y-audit.py",
     "verify:native-editor": "npm run build && npm run verify:native-editor:built",
-    "verify:native-editor:built": "npm run build:mcp && node scripts/verify-native-editor-ipc.mjs && node scripts/verify-native-editor-ui.mjs && node scripts/verify-native-editor-electron.cjs && node scripts/verify-native-editor-mcp.mjs && node scripts/verify-native-editor-parity.mjs && node scripts/verify-native-editor-desktop-workflow.cjs"
+    "verify:native-editor:built": "npm run build:mcp && node scripts/verify-native-editor-ipc.mjs && node scripts/verify-native-editor-ui.mjs && node scripts/verify-native-editor-electron.cjs && node scripts/verify-native-editor-mcp.mjs && node scripts/verify-native-editor-parity.mjs && node scripts/verify-native-editor-desktop-workflow.cjs && node scripts/verify-native-editor-clf5.cjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.30.0",
