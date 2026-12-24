@@ -19,6 +19,7 @@ import { nativeNotePage, type NativeNotePage } from './native-note-page'
 import { ComparePagesWorkspace } from './components/ComparePagesWorkspace'
 import { DocumentIntelligenceWorkspace } from './components/DocumentIntelligence/DocumentIntelligenceWorkspace'
 import { DocumentProductionWorkspace } from './components/DocumentProductionWorkspace'
+import { SplitPdfWorkspace } from './components/SplitPdfWorkspace'
 import {
   appendCellsToSessionTape,
   createSessionTapeFromTableColumns,
@@ -358,6 +359,8 @@ export default function App(): React.JSX.Element {
   const [docIntelOpen, setDocIntelOpen] = useState(false)
   const [productionOpen, setProductionOpen] = useState(false)
   const productionRestoreFocusRef = useRef<HTMLElement | null>(null)
+  const [splitPdfOpen, setSplitPdfOpen] = useState(false)
+  const splitPdfRestoreFocusRef = useRef<HTMLElement | null>(null)
   const [accessibilityOpen, setAccessibilityOpen] = useState(false)
   const [documentPropertiesOpen, setDocumentPropertiesOpen] = useState(false)
   const [formCopyShown, setFormCopyOpen] = useState(false)
@@ -1342,6 +1345,21 @@ export default function App(): React.JSX.Element {
     requestAnimationFrame(() => {
       productionRestoreFocusRef.current?.focus()
       productionRestoreFocusRef.current = null
+    })
+  }, [])
+
+  const openSplitPdf = useCallback(() => {
+    if (splitPdfOpen || productionOpen || docIntelOpen || compareOpen || editCopyOpen || accessibilityOpen || documentPropertiesOpen || formCopyOpen || extractOpen || grandTotalOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
+    splitPdfRestoreFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    setTouchToolsOpen(false)
+    setSplitPdfOpen(true)
+  }, [splitPdfOpen, productionOpen, docIntelOpen, compareOpen, editCopyOpen, accessibilityOpen, documentPropertiesOpen, formCopyOpen, extractOpen, grandTotalOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
+
+  const closeSplitPdf = useCallback(() => {
+    setSplitPdfOpen(false)
+    requestAnimationFrame(() => {
+      splitPdfRestoreFocusRef.current?.focus()
+      splitPdfRestoreFocusRef.current = null
     })
   }, [])
 
@@ -3944,6 +3962,7 @@ export default function App(): React.JSX.Element {
       compareOpen,
       docIntelOpen,
       productionOpen,
+      splitPdfOpen,
       accessibilityOpen,
       documentPropertiesOpen,
       formCopyOpen,
@@ -3973,6 +3992,7 @@ export default function App(): React.JSX.Element {
       compareOpen,
       docIntelOpen,
       productionOpen,
+      splitPdfOpen,
       accessibilityOpen,
       documentPropertiesOpen,
       formCopyOpen,
@@ -4758,6 +4778,12 @@ export default function App(): React.JSX.Element {
                 label: 'Digital signatures…',
                 title: 'Validate integrity and trust separately or sign a copy with an ephemeral synthetic identity',
                 onSelect: () => openDeliveryTool('signatures')
+              },
+              {
+                className: 'split-pdf-trigger',
+                label: 'Split PDF…',
+                title: 'Split a PDF by top-level bookmarks or every N pages into new verified files',
+                onSelect: openSplitPdf
               }
             ]}
           />
@@ -5143,6 +5169,7 @@ export default function App(): React.JSX.Element {
       )}
       {accessibilityOpen && <PdfAccessibilityWorkspace onClose={() => setAccessibilityOpen(false)} />}
       {productionOpen && <DocumentProductionWorkspace onClose={closeProduction} />}
+      {splitPdfOpen && <SplitPdfWorkspace onClose={closeSplitPdf} />}
       {documentPropertiesOpen && <DocumentPropertiesWorkspace onClose={() => setDocumentPropertiesOpen(false)} />}
 
       {reviewOpen && (

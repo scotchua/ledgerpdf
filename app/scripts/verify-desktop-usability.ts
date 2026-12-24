@@ -49,6 +49,7 @@ const noModals: BinderModalState = {
   highlightCopyOpen: false,
   replyCopyOpen: false,
   compareOpen: false,
+  splitPdfOpen: false,
   accessibilityOpen: false,
   documentPropertiesOpen: false,
   formCopyOpen: false,
@@ -68,7 +69,7 @@ check('isBinderModalOpen is false when no modal or drawer is open', !isBinderMod
 const allFlagsBlock = (Object.keys(noModals) as Array<keyof BinderModalState>).every((flag) =>
   isBinderModalOpen({ ...noModals, [flag]: true })
 )
-check('every one of the 20 modal/drawer flags blocks binder keyboard shortcuts', allFlagsBlock)
+check('every one of the 21 modal/drawer flags blocks binder keyboard shortcuts', allFlagsBlock)
 
 // ---- 2. Windows & macOS shortcut parity (Undo/Redo, Print, Shortcuts help, Page navigation)
 check(
