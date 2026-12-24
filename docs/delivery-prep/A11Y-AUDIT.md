@@ -49,7 +49,7 @@ Starting from a passing accessible binder export, `validate_accessible_file` fai
 3. Deleted `/Lang` from catalog
 4. Deleted `/Title` from `/Info` and `<dc:title>` from XMP metadata
 
-## Impact of Making Tagged Export the Default (NOT Enabled — Scott's Decision)
+## Impact of Making Tagged Export the Default (Not Enabled)
 Tagged export remains **opt-in**. Making it the default for recipient binder exports would immediately change behavior for common accounting binders:
 - Any binder containing **Standard-14 unembedded fonts** (Helvetica, Courier, Times-Roman — including typical ReportLab/legacy workpapers and **every calculator tape** rendered with Courier) would **fail to export** with `PDFUA_UNEMBEDDED_FONT` until fonts are embedded.
 - Any binder containing **tick marks**, **stamps**, **drawings/vector paths**, or **scanned receipts/images** would **fail to export** with `PDFUA_UNSUPPORTED_CONTENT` (flattened) or `PDFUA_UNTAGGED_ANNOTATIONS` (unflattened).
