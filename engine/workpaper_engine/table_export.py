@@ -37,6 +37,9 @@ NUMBER_FMT = '#,##0.00;(#,##0.00)'
 PERCENT_FMT = '0.00%'
 BARE_FMT = '0'
 
+# The widest ordinary space between two words, in average letter widths.
+WORD_SPACE = 0.85
+
 _FIGURE = re.compile(r"(?P<before>[-$(]*)(?P<digits>\d{1,3}(?:,\d{3})+(?:\.\d*)?|\d+(?:\.\d*)?|\.\d+)(?P<after>[%)-]*)")
 _LEADER = re.compile(r"[._\u2026\u00b7]+")
 # A dash alone is how a printed schedule shows zero.
@@ -102,7 +105,7 @@ def _dashes(parts: list[dict], elsewhere: list[dict], char: float, joined) -> li
 
     def sure(a: dict, b: dict) -> None:
         # Drawn apart, more than a word space from the figure, and nothing above or below to tell.
-        if not joined(a, b) and b["x0"] - a["x1"] > 0.85 * char:
+        if not joined(a, b) and b["x0"] - a["x1"] > WORD_SPACE * char:
             _refuse("NO_TABLE", "A dash on this page could be a minus sign or a zero. No workbook was written.")
 
     def join(i: int, count: int, space: str) -> None:
@@ -181,13 +184,12 @@ def _rows(words: list[dict]) -> list[list[dict]]:
         row: list[dict] = []
         for part in parts:
             last = row[-1] if row else None
-            own = max(char, (part["x1"] - part["x0"]) / len(part["text"]))
             opens = part["text"] in ("$", "(", "$(", "($", "-$")
             amount = "$" in part["text"] or (_number(part["text"]) or (0, BARE_FMT))[1] != BARE_FMT
             starts_figure = opens or figure(part["text"])
             # A currency sign is often printed at the far edge of its column.
             near = last is not None and part["x0"] - last["x1"] <= (
-                2 * char if joined(last, part) else own if amount else gap)
+                2 * char if joined(last, part) else WORD_SPACE * char if amount else gap)
             if last and (last["text"] == "$" or (near and not (figure(last["text"]) and starts_figure))):
                 last["text"] += f" {part['text']}"
                 last["x1"] = max(last["x1"], part["x1"])
