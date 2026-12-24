@@ -1,0 +1,2 @@
+# Signed files must stay byte for byte the same on Windows too.
+*.pdf -text

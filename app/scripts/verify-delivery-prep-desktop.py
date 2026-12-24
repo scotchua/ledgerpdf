@@ -307,9 +307,47 @@ def main() -> int:
         xfdf_import_out = work / "export-xfdf-imported.pdf"
         signed_out = work / "export-signed.pdf"
         accessible_out = work / "export-accessible.pdf"
+        cert_p12 = work / "dp01_signer.p12"
+        cert_pw = "Dp01-Synthetic-Pass!"
+        run_venv_json(
+            r"""
+import json, sys
+from datetime import datetime, timedelta, timezone
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.serialization import pkcs12
+from cryptography.x509.oid import NameOID
+p12_path, pw = sys.argv[1], sys.argv[2]
+now = datetime.now(timezone.utc)
+ca_key = rsa.generate_private_key(65537, 2048)
+ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "DP01 Synthetic CA")])
+ca_cert = (x509.CertificateBuilder().subject_name(ca_name).issuer_name(ca_name)
+    .public_key(ca_key.public_key()).serial_number(x509.random_serial_number())
+    .not_valid_before(now - timedelta(days=1)).not_valid_after(now + timedelta(days=30))
+    .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+    .sign(ca_key, hashes.SHA256()))
+key = rsa.generate_private_key(65537, 2048)
+ee_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "DP01 Synthetic Signer")])
+ee_cert = (x509.CertificateBuilder().subject_name(ee_name).issuer_name(ca_name)
+    .public_key(key.public_key()).serial_number(x509.random_serial_number())
+    .not_valid_before(now - timedelta(days=1)).not_valid_after(now + timedelta(days=30))
+    .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+    .add_extension(x509.KeyUsage(digital_signature=True, content_commitment=True, key_encipherment=False,
+        data_encipherment=False, key_agreement=False, key_cert_sign=False, crl_sign=False,
+        encipher_only=False, decipher_only=False), critical=True)
+    .sign(ca_key, hashes.SHA256()))
+open(p12_path, "wb").write(pkcs12.serialize_key_and_certificates(
+    b"dp01", key, ee_cert, [ca_cert], serialization.BestAvailableEncryption(pw.encode("utf-8"))))
+print(json.dumps({"ok": True}))
+""",
+            str(cert_p12),
+            cert_pw,
+        )
 
         extra_env = {
             "WPT_DEV_OPEN": str(src_pdf),
+            "WPT_DEV_CERT_PATH": str(cert_p12),
             "WPT_DEV_PRINT_CAPTURE_SEQUENCE": json.dumps([str(spool_300), str(spool_600)]),
             "WPT_DEV_DELIVERY_SAVE_SEQUENCE": json.dumps([
                 None,
@@ -504,9 +542,14 @@ def main() -> int:
 
             open_tool_by_keyboard(page, ".pdf-signatures-trigger")
             expect(dlg).to_contain_text("no digital signatures", timeout=20000)
+            dlg.get_by_role("button", name="Choose .p12 / .pfx certificate…").click()
+            expect(dlg).to_contain_text("dp01_signer.p12", timeout=10000)
+            dlg.get_by_label("Certificate password").fill(cert_pw)
             dlg.get_by_role("button", name="Sign separate copy…").click()
             expect(dlg).to_contain_text("Integrity: VALID", timeout=30000)
             expect(dlg).to_contain_text("Trust:")
+            expect(dlg).to_contain_text("Issuer:")
+            expect(dlg).to_contain_text("DP01 Synthetic CA")
             dlg.get_by_role("button", name="Re-validate saved copy").click()
             expect(dlg).to_contain_text("Integrity: VALID", timeout=20000)
             page.keyboard.press("Escape")

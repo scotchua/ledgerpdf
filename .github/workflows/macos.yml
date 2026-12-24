@@ -101,6 +101,14 @@ jobs:
           npm --prefix app run verify:desktop-keyboard
           npm --prefix app run verify:desktop-accessible-export
 
+      - name: Certificate signing verification
+        env:
+          WPT_REQUIRE_PDFSIG: '1'
+        run: |
+          PYTHONPATH=engine engine/.venv/bin/python -m pytest -v engine/tests/test_pdf_signatures.py engine/tests/test_pdf_signatures_r1.py engine/tests/test_pdf_signatures_r2.py
+          npm --prefix app run verify:certificate-signing-ipc
+          npm --prefix app run verify:certificate-signing-desktop
+
       - name: Package and verify clean app
         if: env.PACKAGE == 'true'
         working-directory: app
