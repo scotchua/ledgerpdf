@@ -1,5 +1,14 @@
+export interface CertificatePickResult {
+  certificateId: string
+  name: string
+}
+
 export interface SignatureEntry {
   fieldName: string
+  signerName?: string | null
+  typedName?: string | null
+  typedNameMatchesCertificate?: boolean
+  reason?: string | null
   subFilter: string
   pdfSigningTime?: string
   cmsSigningTime?: string | null
@@ -14,9 +23,11 @@ export interface SignatureEntry {
   digestMatches?: boolean
   signatureMatches?: boolean
   trustStatus: string
+  trustDisclosure?: string
   changeStatus: string
   certificate?: {
     subject: string
+    commonName?: string | null
     issuer: string
     serialNumber: string
     sha256Fingerprint: string
@@ -30,6 +41,9 @@ export interface SignatureValidationResult {
   source_sha256: string
   signed: boolean
   signatureCount: number
+  unaccountedSignatureData?: boolean
+  unaccountedSignatureWarning?: string | null
+  summary?: string
   revisionCount: number
   highestDocMdpP: number | null
   allIntegritiesValid: boolean
