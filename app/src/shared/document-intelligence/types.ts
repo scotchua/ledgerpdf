@@ -89,5 +89,7 @@ export interface DocumentIntelligenceClient {
   chooseFile?: () => Promise<{ path: string; name: string } | null>;
   openOriginal?: (request: EditCopyOriginalRequest) => Promise<{ path: string; name: string; pageIndex: number }>;
   chooseSave?: (opts: { suggestedName?: string; format?: string; sourcePath?: string }) => Promise<{ path: string; name: string; exists: boolean } | null>;
+  /** Asks for a folder and returns the new, not yet created folder one batch run may write to. */
+  chooseOutputFolder?: () => Promise<{ path: string; name: string } | null>;
   revealFile?: (path: string) => Promise<{ ok: boolean; path?: string; error?: string }>;
 }

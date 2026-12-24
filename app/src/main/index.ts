@@ -1371,6 +1371,7 @@ function registerIpc(): void {
     dialog,
     readApprovedRoots: readAgentRoots,
     defaultDir: defaultSaveDir,
+    stateDir: () => path.join(app.getPath('userData'), 'document-intelligence'),
     hiddenDevTest: isDev && backgroundTest,
     authorizeOriginal: authorizeOpenOriginal,
     isActiveWorkingCopy

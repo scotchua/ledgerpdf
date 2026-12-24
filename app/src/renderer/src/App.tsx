@@ -1393,6 +1393,7 @@ export default function App(): React.JSX.Element {
       chooseFile: () => window.wpt.docIntelChooseFile(),
       openOriginal: (request) => window.wpt.docIntelOpenOriginal(request),
       chooseSave: (opts) => window.wpt.docIntelChooseSave(opts),
+      chooseOutputFolder: () => window.wpt.docIntelChooseOutputFolder(),
       revealFile: (filePath) => window.wpt.docIntelRevealFile(filePath)
     }),
     []

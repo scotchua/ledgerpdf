@@ -26,6 +26,10 @@ const DOC_INTEL_ERROR_MESSAGES: Readonly<Record<string, string>> = {
     'Choose a new destination file. Original documents are never overwritten in place.',
   NO_TABLES:
     'No tables were found in this document.',
+  CORRECTED_TABLE_INVALID:
+    'The corrected table could not be exported. Its rows are uneven, or it is larger than one export can hold.',
+  OUTPUT_FOLDER_REQUIRED:
+    'Choose a folder for the batch files first. Nothing was written.',
   JOB_NOT_FOUND:
     'That batch job could not be found.',
   INVALID_CONFIRM_TOKEN:

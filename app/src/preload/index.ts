@@ -153,6 +153,8 @@ const api = {
     ipcRenderer.invoke('documentIntelligence:openOriginal', request),
   docIntelChooseSave: (payload: { suggestedName?: string; format?: string; sourcePath?: string }): Promise<{ path: string; name: string; exists: boolean } | null> =>
     ipcRenderer.invoke('documentIntelligence:chooseSave', payload),
+  docIntelChooseOutputFolder: (): Promise<{ path: string; name: string } | null> =>
+    ipcRenderer.invoke('documentIntelligence:chooseOutputFolder'),
   docIntelRevealFile: (filePath: string): Promise<{ ok: boolean; path?: string; error?: string }> =>
     ipcRenderer.invoke('documentIntelligence:revealFile', filePath),
   docIntelInvoke: (tool: string, args: Record<string, unknown>): Promise<Record<string, unknown>> =>

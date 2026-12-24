@@ -107,7 +107,13 @@ def handle(command: dict) -> dict:
         roots = command.get("approved_roots") or []
         files = command.get("approved_files") or []
         outputs = command.get("approved_outputs") or []
-        adapter = SecureMcpAdapter(roots, approved_files=files, approved_outputs=outputs, state_dir=command.get("state_dir"))
+        adapter = SecureMcpAdapter(
+            roots,
+            approved_files=files,
+            approved_outputs=outputs,
+            approved_output_folders=command.get("approved_output_folders") or [],
+            state_dir=command.get("state_dir"),
+        )
         envelope = adapter.invoke(str(command.get("tool") or ""), dict(command.get("args") or {}))
         return {"ok": bool(envelope.get("ok")), "result": envelope}
     if cmd == "docintel_render_page":

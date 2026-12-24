@@ -10,6 +10,10 @@
  * - Choosing an export destination via `documentIntelligence:chooseSave` authorizes
  *   ONLY that exact canonical destination (`selectedOutputs`) and refuses to target
  *   any open input document in place.
+ * - A batch run writes only to one new folder the person picked a place for
+ *   (`documentIntelligence:chooseOutputFolder`), and each pick is good for one run.
+ * - Engine state (preview tokens, batch checkpoints) goes in the app's own data
+ *   folder, never in an approved folder or a shared temp folder.
  * - Approved folders come strictly from LedgerPDF's `readApprovedRoots` (`readAgentRoots`).
  * - Supports background hidden-dev test automation (`hiddenDevTest`) via env overrides
  *   matching LedgerPDF's existing IPC modules (`compare-pages.ts`, `edit-copy.ts`).
@@ -30,7 +34,7 @@ import {
 } from 'electron'
 import {
   DOCUMENT_INTELLIGENCE_MCP_TOOLS,
-  MCP_TOOL_INPUT_SCHEMAS,
+  DESKTOP_TOOL_INPUT_SCHEMAS,
   type DocumentIntelligenceToolName
 } from '../shared/document-intelligence/mcp-contracts'
 import {
@@ -47,6 +51,8 @@ export interface DocIntelMainDependencies {
   readApprovedRoots: () => Promise<string[]>
   /** Matches the main process `defaultSaveDir`, which resolves undefined when no folder applies. */
   defaultDir?: () => Promise<string | undefined>
+  /** The app's own data folder for Document Intelligence state. */
+  stateDir: () => string
   hiddenDevTest?: boolean
   revealPath?: (target: string) => void
   /** Person-opened binder original grant check (no agent roots or agent-pushed sources). */
@@ -67,6 +73,8 @@ interface WindowGrants {
   selectedFiles: Map<string, FileIdentity>
   /** Exact canonical destinations selected by the user via native save dialog. */
   selectedOutputs: Set<string>
+  /** New folders picked for a batch run. `true` until that one run starts. */
+  batchFolders: Map<string, boolean>
 }
 
 export function registerDocumentIntelligenceIpc({
@@ -75,6 +83,7 @@ export function registerDocumentIntelligenceIpc({
   dialog,
   readApprovedRoots,
   defaultDir,
+  stateDir,
   hiddenDevTest = false,
   revealPath = (target: string) => { shell.showItemInFolder(target) },
   authorizeOriginal,
@@ -86,7 +95,7 @@ export function registerDocumentIntelligenceIpc({
   function getGrants(sender: WebContents): WindowGrants {
     let g = grantsByWindow.get(sender)
     if (!g) {
-      g = { selectedFiles: new Map(), selectedOutputs: new Set() }
+      g = { selectedFiles: new Map(), selectedOutputs: new Set(), batchFolders: new Map() }
       grantsByWindow.set(sender, g)
     }
     return g
@@ -248,6 +257,40 @@ export function registerDocumentIntelligenceIpc({
     }
   })
 
+  ipcMain.handle('documentIntelligence:chooseOutputFolder', async (event) => {
+    assertTrusted(event)
+    let chosenRaw: string
+    if (hiddenDevTest && process.env.WPT_DEV_DOCINTEL_FOLDER) {
+      chosenRaw = process.env.WPT_DEV_DOCINTEL_FOLDER
+    } else {
+      const startDir: string | undefined = defaultDir ? await defaultDir() : undefined
+      const options: OpenDialogOptions = {
+        title: 'Choose where to save the batch files',
+        buttonLabel: 'Save Here',
+        ...(startDir ? { defaultPath: startDir } : {}),
+        properties: ['openDirectory', 'createDirectory']
+      }
+      const parent = BrowserWindow.fromWebContents(event.sender)
+      const picked = parent ? await dialog.showOpenDialog(parent, options) : await dialog.showOpenDialog(options)
+      if (picked.canceled || !picked.filePaths[0]) return null
+      chosenRaw = picked.filePaths[0]
+    }
+    const chosen = await realpath(path.resolve(chosenRaw))
+    if (!(await stat(chosen)).isDirectory()) throw new Error('Choose a folder for the batch files.')
+    assertTrusted(event)
+    // Grant one new folder, never the chosen folder itself, so a run cannot replace anything already there.
+    const now = new Date()
+    const two = (n: number): string => String(n).padStart(2, '0')
+    const stamp = `${now.getFullYear()}-${two(now.getMonth() + 1)}-${two(now.getDate())} ${two(now.getHours())}${two(now.getMinutes())}${two(now.getSeconds())}`
+    const { batchFolders } = getGrants(event.sender)
+    let target = path.join(chosen, `LedgerPDF batch ${stamp}`)
+    for (let n = 2; existsSync(target) || batchFolders.has(target); n++) {
+      target = path.join(chosen, `LedgerPDF batch ${stamp} (${n})`)
+    }
+    batchFolders.set(target, true)
+    return { path: target, name: path.basename(target) }
+  })
+
   ipcMain.handle('documentIntelligence:revealFile', async (event, payload: unknown) => {
     assertTrusted(event)
     const raw = typeof payload === 'string' ? payload : (payload as { path?: unknown } | null)?.path
@@ -256,7 +299,7 @@ export function registerDocumentIntelligenceIpc({
     const g = getGrants(event.sender)
     const roots = await readApprovedRoots()
     const validFiles = await verifiedSelectedFiles(event.sender)
-    const inOutput = g.selectedOutputs.has(canonical) || validFiles.includes(canonical)
+    const inOutput = g.selectedOutputs.has(canonical) || validFiles.includes(canonical) || g.batchFolders.has(canonical)
     const inRoot = roots.some((r) => {
       try {
         const rel = path.relative(path.resolve(r), canonical)
@@ -282,8 +325,14 @@ export function registerDocumentIntelligenceIpc({
       return { ok: false, error: { code: 'UNKNOWN_TOOL', message: `Unknown Document Intelligence tool '${String(tool)}'.` } }
     }
     const toolName = tool as DocumentIntelligenceToolName
-    const parsed = MCP_TOOL_INPUT_SCHEMAS[toolName].safeParse(args ?? {})
+    const parsed = DESKTOP_TOOL_INPUT_SCHEMAS[toolName].safeParse(args ?? {})
     if (!parsed.success) {
+      if (parsed.error.issues.some((i) => i.path[0] === 'corrected_table')) {
+        return {
+          ok: false,
+          error: { code: 'CORRECTED_TABLE_INVALID', message: 'The corrected table is uneven or too large to export.' }
+        }
+      }
       return {
         ok: false,
         error: {
@@ -304,13 +353,28 @@ export function registerDocumentIntelligenceIpc({
         }
       }
     }
+    const approvedOutputFolders: string[] = []
+    if (toolName === 'document_batch_submit') {
+      const { batchFolders } = getGrants(event.sender)
+      const outputDir = String(parsed.data.output_dir)
+      if (batchFolders.get(outputDir) !== true) {
+        return {
+          ok: false,
+          error: { code: 'OUTPUT_FOLDER_REQUIRED', message: 'Choose a folder for the batch files first.' }
+        }
+      }
+      batchFolders.set(outputDir, false)
+      approvedOutputFolders.push(outputDir)
+    }
     const response = await runEngine({
       cmd: 'docintel_invoke',
       tool: toolName,
       args: parsed.data,
       approved_roots: approvedRoots,
       approved_files: approvedFiles,
-      approved_outputs: approvedOutputs
+      approved_outputs: approvedOutputs,
+      approved_output_folders: approvedOutputFolders,
+      state_dir: stateDir()
     })
     return response.result ?? response
   })
@@ -330,7 +394,8 @@ export function registerDocumentIntelligenceIpc({
       page_index: typeof pageIndex === 'number' && Number.isInteger(pageIndex) && pageIndex >= 0 ? pageIndex : 0,
       approved_roots: approvedRoots,
       approved_files: approvedFiles,
-      approved_outputs: approvedOutputs
+      approved_outputs: approvedOutputs,
+      state_dir: stateDir()
     })
     return response.result ?? response
   })

@@ -10,6 +10,7 @@ import base64
 import io
 import json
 import sys
+import tempfile
 from pathlib import Path
 
 import pypdfium2 as pdfium
@@ -22,7 +23,9 @@ def main() -> None:
     approved_roots = payload.get("approvedRoots", [])
     action = payload.get("action")
 
-    adapter = SecureMcpAdapter(approved_roots)
+    # Each call is its own process, so preview tokens need one fixed folder to outlive it.
+    state_dir = Path(tempfile.gettempdir()) / "ledgerpdf_ui_harness_state"
+    adapter = SecureMcpAdapter(approved_roots, state_dir=state_dir)
 
     if action == "invoke":
         res = adapter.invoke(payload["tool"], payload.get("args", {}))

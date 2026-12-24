@@ -394,7 +394,7 @@ try {
   registerDocumentPropertiesIpc(common)
   registerFormCopyIpc(common)
   registerPdfToolsIpc(common)
-  registerDocumentIntelligenceIpc({ ...common, defaultDir: async () => root })
+  registerDocumentIntelligenceIpc({ ...common, defaultDir: async () => root, stateDir: () => path.join(root, 'docintel-state') })
   registerComparePagesIpc(common)
   registerFormAuthorIpc(common)
 

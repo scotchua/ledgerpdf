@@ -116,9 +116,59 @@ export const MCP_TOOL_INPUT_SCHEMAS: Record<DocumentIntelligenceToolName, z.ZodO
   document_separation_export: PathInputSchema.extend({ output_path: z.string().min(1) }).merge(WriteGateSchema),
   document_workpaper_create_tape: PathInputSchema.extend({ binder_id: z.string().optional(), source_id: z.string().optional(), col_index: z.number().int().min(0).optional() }),
   document_workpaper_sync_exceptions: PathInputSchema.extend({ binder_id: z.string().optional(), source_id: z.string().optional() }),
-  document_batch_submit: z.object({ paths: z.array(z.string().min(1)), output_dir: z.string().optional(), recipe: z.enum(['accounting', 'tax_organizer']).optional() }),
+  document_batch_submit: z.object({ paths: z.array(z.string().min(1)), output_dir: z.string().min(1).describe('Folder inside an approved folder where every batch file is written. Required.'), recipe: z.enum(['accounting', 'tax_organizer']).optional() }),
   document_batch_status: z.object({ job_id: z.string().min(1) }),
   document_extraction_audit: PaginationSchema.partial(),
+};
+
+/** Same limits as the engine (corrected_table.py), checked first in the main process. */
+export const CORRECTED_TABLE_LIMITS = {
+  rows: 10_000,
+  cols: 256,
+  cells: 200_000,
+  cellChars: 32_767,
+  totalChars: 5_000_000,
+  periodChars: 200,
+} as const;
+
+export const CorrectedTableSchema = z
+  .object({
+    matrix: z
+      .array(z.array(z.string().max(CORRECTED_TABLE_LIMITS.cellChars)).min(1).max(CORRECTED_TABLE_LIMITS.cols))
+      .min(1)
+      .max(CORRECTED_TABLE_LIMITS.rows),
+    header_row_count: z.number().int().min(0),
+    subtotal_rows: z.array(z.number().int().min(0)).max(CORRECTED_TABLE_LIMITS.rows).optional(),
+    column_periods: z.record(z.string().regex(/^(?:0|[1-9]\d{0,3})$/), z.string().max(CORRECTED_TABLE_LIMITS.periodChars)).optional(),
+    page_index: z.number().int().min(0).optional(),
+  })
+  .strict()
+  .superRefine((table, ctx) => {
+    const rows = table.matrix.length;
+    const cols = table.matrix[0]?.length ?? 0;
+    const refuse = (message: string) => ctx.addIssue({ code: 'custom', message });
+    if (!cols || table.matrix.some((row) => row.length !== cols)) refuse('Every row must have the same number of columns.');
+    if (rows * cols > CORRECTED_TABLE_LIMITS.cells) refuse('The table has too many cells.');
+    let chars = 0;
+    for (const row of table.matrix) for (const text of row) chars += text.length;
+    if (chars > CORRECTED_TABLE_LIMITS.totalChars) refuse('The table holds too much text.');
+    if (table.header_row_count > rows) refuse('header_row_count is outside the table.');
+    if (table.subtotal_rows?.some((r) => r >= rows)) refuse('subtotal_rows is outside the table.');
+    if (Object.keys(table.column_periods ?? {}).some((c) => Number(c) >= cols)) refuse('column_periods is outside the table.');
+  });
+
+export type CorrectedTableArgs = z.infer<typeof CorrectedTableSchema>;
+
+/**
+ * What the desktop screen may send. Only a person at the screen can export a
+ * corrected table: the workbook says a person corrected it, so agents are
+ * never offered this argument.
+ */
+export const DESKTOP_TOOL_INPUT_SCHEMAS: Record<DocumentIntelligenceToolName, z.ZodObject<any>> = {
+  ...MCP_TOOL_INPUT_SCHEMAS,
+  document_export_excel: MCP_TOOL_INPUT_SCHEMAS.document_export_excel.extend({
+    corrected_table: CorrectedTableSchema.optional(),
+  }),
 };
 
 export interface McpToolEnvelope<T = unknown> {

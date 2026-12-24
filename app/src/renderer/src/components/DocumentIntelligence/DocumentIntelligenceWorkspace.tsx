@@ -20,6 +20,7 @@ import {
   type WorkspacePreferences,
   type WorkspaceTabId,
 } from '../../../../shared/document-intelligence/types';
+import type { CorrectedTableArgs } from '../../../../shared/document-intelligence/mcp-contracts';
 import { formatDocIntelError } from '../../../../shared/document-intelligence/error-messages';
 import type { BinderPageOriginal } from '../../edit-copy-original';
 import {
@@ -39,11 +40,6 @@ import {
 
 import type { ExtractedCellInput } from './tape-bridge';
 import { parseTapeColumnsDraft } from './tape-column-selection';
-
-const SAMPLE_TABLE: string[][] = [
-  ['Account', '2024', '2025'],
-  ['Revenue', '$310,400.00', '$355,200.00'],
-];
 
 export interface NativeBinderTapeSummary {
   id: string;
@@ -188,9 +184,12 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
   const [workpaperData, setWorkpaperData] = useState<any>(null);
   const [auditData, setAuditData] = useState<any>(null);
   const [batchData, setBatchData] = useState<any>(null);
+  const [batchNotice, setBatchNotice] = useState<{ text: string; error: boolean } | null>(null);
   // DI-002 Export lifecycle state (explicit destination, consistent overwrite, stale-preview invalidation)
   const [conversionOut, setConversionOut] = useState<any>(null);
   const [exportFormat, setExportFormat] = useState<string>('xlsx');
+  // B26 What the Excel export holds: the whole document read again from the PDF, or the table as corrected on screen.
+  const [exportSource, setExportSource] = useState<'document' | 'table'>('document');
   const [excelProfile, setExcelProfile] = useState<string>('editable_accounting');
   const [exportDestPath, setExportDestPath] = useState<string>('');
   const [exportDestExists, setExportDestExists] = useState<boolean>(false);
@@ -229,6 +228,8 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
     setEditableMatrix([]);
     setSavedTableCfgMsg('');
     setWorkpaperData(null);
+    setExportSource('document');
+    setConversionOut(null);
     setTransferNotice(notice ? { text: notice, error: false } : null);
   }, []);
 
@@ -297,6 +298,31 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
       pageIndex: tableBaseline.pageIndex,
       headerRowCount: tableBaseline.headerRowCount,
     }).config;
+  };
+
+  /** The table on screen, bound to the document it was read from. Null when there is nothing real to export. */
+  const tableForExport = (): CorrectedTableArgs | null => {
+    if (!tableBaseline || tableBaseline.filePath !== filePath || tableBaseline.binderPageId !== activeBinderPageId) return null;
+    const config = currentTableConfig();
+    if (!config) return null;
+    return {
+      matrix: config.matrix,
+      header_row_count: config.headerRowCount,
+      subtotal_rows: config.subtotalRows ?? [],
+      column_periods: { ...config.columnPeriods },
+      page_index: tableBaseline.pageIndex,
+    };
+  };
+
+  const chooseExportSource = (next: 'document' | 'table') => {
+    setExportSource(next);
+    if (next === 'table') setExportFormat('xlsx');
+    setExportDestPath('');
+    setExportDestExists(false);
+    setExportOverwrite(false);
+    setConversionOut(null);
+    setExportError('');
+    setLastExportedPath('');
   };
 
   /** Shared by Tables Send and Workpapers Create / Append: same table, same conversion. */
@@ -431,6 +457,36 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
         abortRef.current = null;
         setBusy(false);
       }
+    }
+  };
+
+  /** B27 A batch run writes only where the person just chose. Cancelling writes nothing. */
+  const runBatch = async (recipe: 'accounting' | 'tax_organizer') => {
+    if (!client.chooseOutputFolder || !filePath) return;
+    const requestedPath = filePath;
+    setBatchNotice(null);
+    setBatchData(null);
+    try {
+      const folder = await client.chooseOutputFolder();
+      if (!folder) {
+        setBatchNotice({ text: 'Canceled. No batch files were written.', error: false });
+        return;
+      }
+      if (filePathRef.current !== requestedPath) {
+        setBatchNotice({ text: 'The document changed while you were choosing a folder. Run the batch again.', error: true });
+        return;
+      }
+      await runTool(
+        'document_batch_submit',
+        { paths: [requestedPath], recipe, output_dir: folder.path },
+        (res) => {
+          setBatchData(res);
+          setBatchNotice({ text: `Batch files are in ${folder.path}`, error: false });
+        },
+        (plain) => setBatchNotice({ text: plain, error: true }),
+      );
+    } catch (err) {
+      setBatchNotice({ text: formatDocIntelError(err), error: true });
     }
   };
 
@@ -648,6 +704,8 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
                       setTransferNotice({ text: 'A table extraction for a previous document or page finished late and was discarded.', error: false });
                       return;
                     }
+                    // A new extraction drops the old correction and any export prepared from it.
+                    chooseExportSource('document');
                     setTablesData(res);
                     setTableEditor(null);
                     setSavedTableCfgMsg('');
@@ -685,29 +743,29 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
               </div>
             )}
             {!tableBaseline && (
-              <div style={{ fontSize: 12, color: colors.muted, marginBottom: 6 }}>
-                Sample table shown. Extract tables from the current document before sending figures to a native tape.
+              <div data-testid="table-empty-state" style={{ fontSize: 13, color: colors.muted, margin: '12px 0' }}>
+                {filePath
+                  ? 'No table yet. Select Extract Tables to read one from this document.'
+                  : 'No table yet. Choose a document, then select Extract Tables.'}
               </div>
             )}
-            <InteractiveTableCorrector
-              key={tableBaseline ? tableBaseline.key : 'sample'}
-              initialMatrix={tableBaseline ? tableBaseline.matrix : SAMPLE_TABLE}
-              initialState={tableBaseline && tableEditor?.key === tableBaseline.key ? tableEditor.state : undefined}
-              tableId={tableBaseline?.tableId}
-              headerRowCount={tableBaseline?.headerRowCount}
-              pageIndex={tableBaseline ? tableBaseline.pageIndex : pageIndex}
+            {tableBaseline && <InteractiveTableCorrector
+              key={tableBaseline.key}
+              initialMatrix={tableBaseline.matrix}
+              initialState={tableEditor?.key === tableBaseline.key ? tableEditor.state : undefined}
+              tableId={tableBaseline.tableId}
+              headerRowCount={tableBaseline.headerRowCount}
+              pageIndex={tableBaseline.pageIndex}
               colors={colors}
               onStateChange={(state) => {
-                if (tableBaseline) setTableEditor({ key: tableBaseline.key, state });
+                setTableEditor({ key: tableBaseline.key, state });
+                // A preview made from an earlier version of the table no longer matches it.
+                if (exportSource === 'table') setConversionOut(null);
               }}
               onSaveConfig={(cfg) => { void handleSaveTableConfig(cfg); }}
               onHighlightBbox={(box, label) => setHighlight({ pageIndex, box, label })}
               onSendColumnToTape={(colIdx, mat, config) => {
                 setTapeSelectedColsDraft(String(colIdx));
-                if (!tableBaseline) {
-                  notifyTransfer('This is a sample table. Extract tables from the current document before sending figures to a native tape.', true);
-                  return;
-                }
                 setEditableMatrix(mat);
                 if (!createNativeTapeFromCurrentTable([colIdx], `Table Col ${colIdx + 1}`, config)) {
                   setActiveTab('workpapers');
@@ -715,11 +773,11 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
               }}
               onExportCorrectedTable={(cfg) => {
                 setEditableMatrix(cfg.matrix);
-                setExportFormat('xlsx');
+                chooseExportSource('table');
                 setActiveTab('conversion');
-                setStatusMessage(`Prepared corrected table (${cfg.matrix.length} rows) for export.`);
+                setStatusMessage(`Ready to export the table as shown (${cfg.matrix.length} rows). Choose a destination.`);
               }}
-            />
+            />}
           </div>
         );
 
@@ -758,9 +816,15 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
       case 'conversion': {
         const effectiveOutputPath = exportDestPath || (!client.chooseSave && filePath ? `${filePath}.out.${exportFormat}` : '');
         const useExcelSpecialist = exportFormat === 'xlsx';
+        const shownTable = tableForExport();
+        const exportingTable = exportSource === 'table' && shownTable !== null;
+        const shownConfig = shownTable ? currentTableConfig() : null;
+        const tableWasCorrected = Boolean(
+          tableBaseline && shownConfig && tableDiffersFromExtraction(tableBaseline, shownConfig));
+        const tableArgs = exportingTable ? { corrected_table: shownTable } : { profile: excelProfile };
         const exportTool = useExcelSpecialist ? 'document_export_excel' : 'document_export_universal';
         const baseExportArgs: Record<string, unknown> = useExcelSpecialist
-          ? { path: filePath, profile: excelProfile, output_path: effectiveOutputPath, overwrite: exportOverwrite }
+          ? { path: filePath, ...tableArgs, output_path: effectiveOutputPath, overwrite: exportOverwrite }
           : { path: filePath, format: exportFormat, output_path: effectiveOutputPath, overwrite: exportOverwrite };
         const invalidateExportPreview = () => {
           setConversionOut(null);
@@ -772,7 +836,7 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
           try {
             const base = filePath ? filePath.replace(/\.[^./\\]+$/, '') : 'export';
             const picked = await client.chooseSave({
-              suggestedName: `${base.split(/[\\/]/).pop() || 'export'}.${exportFormat}`,
+              suggestedName: `${base.split(/[\\/]/).pop() || 'export'}${exportingTable ? ' table' : ''}.${exportFormat}`,
               format: exportFormat,
               sourcePath: filePath,
             });
@@ -813,7 +877,7 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
           const confirmArgs: Record<string, unknown> = useExcelSpecialist
             ? {
                 path: filePath,
-                profile: excelProfile,
+                ...tableArgs,
                 output_path: conversionOut.plannedOutput,
                 overwrite: Boolean(conversionOut.overwrite),
                 confirm_token: conversionOut.confirmToken,
@@ -844,10 +908,29 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
             <p style={{ fontSize: 12, color: colors.muted }}>
               Original source PDF is strictly preserved (never modified in place). Preview binds destination, format, profile, and overwrite choice to a single-use token.
             </p>
+            {shownTable && (
+              <fieldset style={{ border: `1px solid ${colors.border}`, borderRadius: 4, padding: 8, marginBottom: 10, fontSize: 12 }}>
+                <legend>What to export</legend>
+                <label style={{ display: 'block', marginBottom: 4 }}>
+                  <input type="radio" name="docintel-export-source" checked={!exportingTable} disabled={busy} onChange={() => chooseExportSource('document')} />{' '}
+                  Whole document, read from the PDF
+                </label>
+                <label style={{ display: 'block' }}>
+                  <input type="radio" name="docintel-export-source" checked={exportingTable} disabled={busy} onChange={() => chooseExportSource('table')} />{' '}
+                  Only the table on the Table Extraction tab, exactly as shown (Excel)
+                </label>
+                {!exportingTable && tableWasCorrected && (
+                  <div role="status" style={{ color: colors.warn, marginTop: 6 }}>
+                    Your table corrections are not in this export.
+                  </div>
+                )}
+              </fieldset>
+            )}
             <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 10 }}>
               <select
                 aria-label="Export format"
                 value={exportFormat}
+                disabled={exportingTable}
                 onChange={(e) => {
                   const nextFmt = e.target.value;
                   setExportFormat(nextFmt);
@@ -861,7 +944,7 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
                   <option key={f} value={f}>{f.toUpperCase()}</option>
                 ))}
               </select>
-              {useExcelSpecialist && (
+              {useExcelSpecialist && !exportingTable && (
                 <select
                   aria-label="Excel accounting profile"
                   value={excelProfile}
@@ -976,14 +1059,22 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
         return (
           <div style={panelStyle} data-workspace="batch" role="tabpanel">
             <h3>Industrial Batch Processing &amp; Crash-Safe Queue</h3>
+            <p style={{ fontSize: 12, color: colors.muted }}>
+              Each run asks where to save, then writes its files to a new folder there.
+            </p>
             <div style={{ display: 'flex', gap: 8 }}>
-              <button style={btnStyle} disabled={busy || !filePath} onClick={() => void runTool('document_batch_submit', { paths: [filePath], recipe: 'accounting' }, setBatchData)}>
+              <button style={btnStyle} disabled={busy || !filePath || !client.chooseOutputFolder} onClick={() => void runBatch('accounting')}>
                 Run Accounting Pipeline Recipe
               </button>
-              <button style={btnStyle} disabled={busy || !filePath} onClick={() => void runTool('document_batch_submit', { paths: [filePath], recipe: 'tax_organizer' }, setBatchData)}>
+              <button style={btnStyle} disabled={busy || !filePath || !client.chooseOutputFolder} onClick={() => void runBatch('tax_organizer')}>
                 Run Tax Organizer Recipe
               </button>
             </div>
+            {batchNotice && (
+              <div role={batchNotice.error ? 'alert' : 'status'} style={{ fontSize: 12, marginTop: 8, color: batchNotice.error ? colors.danger : colors.ok }}>
+                {batchNotice.text}
+              </div>
+            )}
             {batchData && <pre style={{ fontSize: 11, marginTop: 10, overflowX: 'auto' }}>{JSON.stringify(batchData, null, 2)}</pre>}
           </div>
         );
