@@ -4097,6 +4097,12 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   border-radius: var(--r-sm);
 }
 
+/* The menu sits inside the toolbar, whose buttons never wrap. Without this the
+   explanations ran past the edge of the menu and were cut off. */
+.toolbar .sm-item {
+  white-space: normal;
+}
+
 .sm-item:hover:not(:disabled) {
   background: #f1efe9;
 }
