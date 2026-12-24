@@ -181,7 +181,11 @@ async function runChecks(win, dbg) {
       const s = getComputedStyle(el);
       const outline = s.outlineStyle !== 'none' && parseFloat(s.outlineWidth || '0') > 0
         ? [s.outlineStyle, s.outlineWidth, s.outlineColor].join(' ') : 'none';
-      return [outline, s.boxShadow, s.borderColor, s.backgroundColor].join('|');
+      // A border color shows only on a side that has a border.
+      const border = ['Top', 'Right', 'Bottom', 'Left']
+        .map((side) => s['border' + side + 'Style'] !== 'none' && parseFloat(s['border' + side + 'Width'] || '0') > 0
+          ? s['border' + side + 'Width'] + ' ' + s['border' + side + 'Color'] : 'none').join(' ');
+      return [outline, s.boxShadow, border, s.backgroundColor].join('|');
     };
     const nameOf = (el) => el.tagName + '|' + String(el.className || '') + '|' +
       (el.getAttribute('aria-label') || el.textContent || '').trim().slice(0, 40);
@@ -198,6 +202,8 @@ async function runChecks(win, dbg) {
   const invisibleFocus = []
   let sameInRow = 0
   let last = ''
+  // The starting command was focused by script, so it counts only once Tab comes back around to it.
+  await sendKey('Tab')
   for (let i = 0; i < total * 2 + 20; i++) {
     const info = await evaluate(`(() => {
       const k = window.__kbd;
