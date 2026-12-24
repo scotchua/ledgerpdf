@@ -272,6 +272,7 @@ function matchesPreview(raw: unknown, source: SourceGrant, plan: FormAuthorPlan)
   return { native: parsed.data, client: { preview_id: parsed.data.preview_id, source_sha256: source.sha256,
     page_count: source.pageCount, preview_page_number: plan.preview_page_number,
     fields: plan.fields.map(field => ({ ...field, rect: [...field.rect] as FormAuthorField['rect'] })),
+    ...(parsed.data.acrobat_calculations ? { acrobat_calculations: parsed.data.acrobat_calculations } : {}),
     raster: { png: parsed.data.page_png, width: size[0], height: size[1] } } }
 }
 
@@ -536,7 +537,8 @@ export function registerFormAuthorIpc({ assertTrusted, runEngine, dialog, hidden
       preview_page_number: reply.data.preview_page_number,
       raster: { png: reply.data.page_png, width: size[0], height: size[1] },
       evaluated: reply.data.evaluated,
-      calculation_order: reply.data.calculation_order
+      calculation_order: reply.data.calculation_order,
+      ...(reply.data.acrobat_calculations ? { acrobat_calculations: reply.data.acrobat_calculations } : {})
     }
   })
 

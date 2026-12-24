@@ -39,6 +39,7 @@ check('no other PDF command is a direct button in the row',
 
 // ---- every moved command keeps its class and action inside PDF tools
 const moved: Array<[string, string]> = [
+  ['native-editor-trigger', 'openNativeEditor'],
   ['compare-trigger', 'openCompare'], ['pdf-accessibility-trigger', 'openAccessibility'],
   ['doc-intel-trigger', 'openDocIntel'],
   ['document-properties-trigger', 'openDocumentProperties'], ['form-copy-trigger', 'openFormCopy'],
@@ -60,10 +61,41 @@ check('the keyboard shortcuts still call the same handlers',
   /shortcut && e\.shiftKey && e\.key\.toLowerCase\(\) === 'e'[\s\S]{0,200}openEditCopy\(\)/.test(app) &&
   /shortcut && e\.key\.toLowerCase\(\) === 'f'[\s\S]{0,600}openFind\(\)/.test(app))
 
+const expectedItems = [
+  ['native-editor-trigger', 'Edit PDF (Advanced)…'],
+  ['compare-trigger', 'Compare pages…'],
+  ['pdf-accessibility-trigger', 'Inspect PDF…'],
+  ['doc-intel-trigger', 'Document Intelligence…'],
+  ['document-properties-trigger', 'PDF title/language…'],
+  ['form-copy-trigger', 'Fill a form…'],
+  ['form-author-trigger', 'Create a fillable PDF…'],
+  ['pdf-sanitize-trigger', 'Save a safe copy…'],
+  ['pdf-compress-trigger', 'Save a smaller copy…'],
+  ['pdf-pages-trigger', 'Export pages as images…'],
+  ['pdf-ocr-batch-trigger', 'Make every scanned page searchable…'],
+  ['paste-page-trigger', 'Paste as a new page'],
+  ['print-binder-trigger', 'Print…'],
+  ['stamp-copy-trigger', 'Header, footer and watermark…'],
+  ['table-export-trigger', 'Table to Excel…'],
+  ['extract-pages-trigger', 'Extract / crop…'],
+  ['searchable-copy-trigger', 'OCR copy…'],
+  ['redaction-copy-trigger', 'Redact a copy…'],
+  ['locate-original-trigger', 'Locate original…'],
+  ['pdfa-export-trigger', 'Export PDF/A-2b…'],
+  ['text-redaction-trigger', 'Vector text redaction…'],
+  ['comment-exchange-trigger', 'Comments & XFDF…'],
+  ['pdf-signatures-trigger', 'Digital signatures…'],
+  ['split-pdf-trigger', 'Split PDF…']
+]
+const selectors = [...tools.matchAll(/className: '([^']+)'/g)].map((m) => m[1])
 const labels = [...tools.matchAll(/label: '([^']+)'/g)].map((m) => m[1])
-check('PDF tools lists twenty-three commands, with Create a fillable PDF immediately after Fill a form',
-  labels.length === 23 && labels[2] === 'Document Intelligence…' && labels.indexOf('Fill a form…') >= 0 &&
+check('PDF tools lists all 24 commands in order with their unique selectors',
+  selectors.length === expectedItems.length && labels.length === expectedItems.length &&
+  expectedItems.every(([selector, label], index) => selectors[index] === selector && labels[index] === label))
+check('PDF tools has Create a fillable PDF immediately after Fill a form',
+  labels.indexOf('Fill a form…') >= 0 &&
   labels.indexOf('Create a fillable PDF…') === labels.indexOf('Fill a form…') + 1)
+check('NativeEditorWorkspace is mounted once', (app.match(/<NativeEditorWorkspace\b/g) ?? []).length === 1)
 const deliveryItems: Array<[string, string]> = [
   ['pdfa-export-trigger', 'Export PDF/A-2b…'],
   ['text-redaction-trigger', 'Vector text redaction…'],

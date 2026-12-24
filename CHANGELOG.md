@@ -7,6 +7,13 @@ Versioning once a stable compatibility promise is published.
 
 ### Added
 
+- **Edit PDF (Native Workspace).** Edit a paragraph and it rewraps in its own
+  column with the original font, size and color. Add text boxes, images and
+  shapes, and move, align or reorder them. Tagged PDFs keep a consistent
+  structure. Every edit is previewed and saved as a new file, and a save is
+  refused if another page changed, the new text does not read back, or it cannot
+  be seen. An edit that touches a figure linked to a tape needs your approval,
+  including when an agent asks. See `docs/native-editor/KNOWN-LIMITATIONS.md`.
 - **Split PDF.** Split one PDF into separate files by top-level bookmark or by a
   fixed number of pages. A preview lists each file, its pages and anything that
   will be removed, and every file is checked page for page against the source

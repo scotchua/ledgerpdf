@@ -1,0 +1,1020 @@
+{
+  "version": 1,
+  "description": "Synthetic FORM-05 Acrobat calculation & LedgerPDF parity corpus.",
+  "forms": [
+    {
+      "filename": "01_schedule_c_chained_sums.pdf",
+      "sha256": "80aef72eaa4581a89b6f90fe5108743d0130a0ebd5219c3c53986d7d6ea25cbe",
+      "title": "01 - Synthetic Schedule C Chained Sums",
+      "fields": [
+        {
+          "kind": "text",
+          "name": "wages",
+          "page_number": 1,
+          "rect": [
+            0.46,
+            0.135,
+            0.28,
+            0.03
+          ],
+          "format": {
+            "kind": "currency",
+            "decimals": 2,
+            "rounding": "half_up",
+            "thousands_sep": true,
+            "negative_style": "minus"
+          },
+          "default_value": "50000.00"
+        },
+        {
+          "kind": "text",
+          "name": "interest",
+          "page_number": 1,
+          "rect": [
+            0.46,
+            0.185,
+            0.28,
+            0.03
+          ],
+          "format": {
+            "kind": "currency",
+            "decimals": 2,
+            "rounding": "half_up",
+            "thousands_sep": true,
+            "negative_style": "minus"
+          },
+          "default_value": "1250.75"
+        },
+        {
+          "kind": "text",
+          "name": "gross_income",
+          "page_number": 1,
+          "rect": [
+            0.46,
+            0.235,
+            0.28,
+            0.03
+          ],
+          "format": {
+            "kind": "currency",
+            "decimals": 2,
+            "rounding": "half_up",
+            "thousands_sep": true,
+            "negative_style": "minus"
+          },
+          "read_only": true,
+          "allow_override": false,
+          "calculation": {
+            "op": "sum",
+            "fields": [
+              "wages",
+              "interest"
+            ],
+            "blank_mode": "zero"
+          }
+        },
+        {
+          "kind": "text",
+          "name": "rent",
+          "page_number": 1,
+          "rect": [
+            0.46,
+            0.305,
+            0.28,
+            0.03
+          ],
+          "format": {
+            "kind": "currency",
+            "decimals": 2,
+            "rounding": "half_up",
+            "thousands_sep": true,
+            "negative_style": "minus"
+          },
+          "default_value": "-1200.00"
+        },
+        {
+          "kind": "text",
+          "name": "supplies",
+          "page_number": 1,
+          "rect": [
+            0.46,
+            0.355,
+            0.28,
+            0.03
+          ],
+          "format": {
+            "kind": "currency",
+            "decimals": 2,
+            "rounding": "half_up",
+            "thousands_sep": true,
+            "negative_style": "minus"
+          },
+          "default_value": "-345.50"
+        },
+        {
+          "kind": "text",
+          "name": "neg_adj",
+          "page_number": 1,
+          "rect": [
+            0.46,
+            0.405,
+            0.28,
+            0.03
+          ],
+          "format": {
+            "kind": "currency",
+            "decimals": 2,
+            "rounding": "half_up",
+            "thousands_sep": true,
+            "negative_style": "minus"
+          },
+          "default_value": "-250.00"
+        },
+        {
+          "kind": "text",
+          "name": "total_expenses",
+          "page_number": 1,
+          "rect": [
+            0.46,
+            0.455,
+            0.28,
+            0.03
+          ],
+          "format": {
+            "kind": "currency",
+            "decimals": 2,
+            "rounding": "half_up",
+            "thousands_sep": true,
+            "negative_style": "parens"
+          },
+          "read_only": true,
+          "allow_override": false,
+          "calculation": {
+            "op": "sum",
+            "fields": [
+              "rent",
+              "supplies",
+              "neg_adj"
+            ],
+            "blank_mode": "zero"
+          }
+        },
+        {
+          "kind": "text",
+          "name": "opt_credit",
+          "page_number": 1,
+          "rect": [
+            0.46,
+            0.505,
+            0.28,
+            0.03
+          ],
+          "format": {
+            "kind": "currency",
+            "decimals": 2,
+            "rounding": "half_up",
+            "thousands_sep": true,
+            "negative_style": "minus"
+          }
+        },
+        {
+          "kind": "text",
+          "name": "combined_total",
+          "page_number": 1,
+          "rect": [
+            0.46,
+            0.565,
+            0.28,
+            0.03
+          ],
+          "format": {
+            "kind": "currency",
+            "decimals": 2,
+            "rounding": "half_up",
+            "thousands_sep": true,
+            "negative_style": "minus"
+          },
+          "read_only": true,
+          "allow_override": false,
+          "calculation": {
+            "op": "sum",
+            "fields": [
+              "gross_income",
+              "total_expenses",
+              "opt_credit"
+            ],
+            "blank_mode": "zero"
+          }
+        }
+      ],
+      "initial_values": {
+        "wages": "50000.00",
+        "interest": "1250.75",
+        "rent": "-1200.00",
+        "supplies": "-345.50",
+        "neg_adj": "-250.00",
+        "opt_credit": ""
+      },
+      "expected_display_text": {
+        "wages": "$50,000.00",
+        "interest": "$1,250.75",
+        "gross_income": "$51,250.75",
+        "rent": "-$1,200.00",
+        "supplies": "-$345.50",
+        "neg_adj": "-$250.00",
+        "total_expenses": "($1,795.50)",
+        "opt_credit": "",
+        "combined_total": "$49,455.25"
+      },
+      "expected_numeric_values": {
+        "wages": "50000.00",
+        "interest": "1250.75",
+        "gross_income": "51250.75",
+        "rent": "-1200.00",
+        "supplies": "-345.50",
+        "neg_adj": "-250.00",
+        "total_expenses": "-1795.50",
+        "opt_credit": null,
+        "combined_total": "49455.25"
+      },
+      "acrobat_calculations": [
+        {
+          "name": "gross_income",
+          "acrobat_recalculates": true,
+          "action": "AFSimple_Calculate(\"SUM\", new Array(\"wages\", \"interest\"));",
+          "label": "Acrobat & LedgerPDF",
+          "reason": "Acrobat recalculates this field too."
+        },
+        {
+          "name": "total_expenses",
+          "acrobat_recalculates": true,
+          "action": "AFSimple_Calculate(\"SUM\", new Array(\"rent\", \"supplies\", \"neg_adj\"));",
+          "label": "Acrobat & LedgerPDF",
+          "reason": "Acrobat recalculates this field too."
+        },
+        {
+          "name": "combined_total",
+          "acrobat_recalculates": true,
+          "action": "AFSimple_Calculate(\"SUM\", new Array(\"gross_income\", \"total_expenses\", \"opt_credit\"));",
+          "label": "Acrobat & LedgerPDF",
+          "reason": "Acrobat recalculates this field too."
+        }
+      ],
+      "checklist_edit": {
+        "field": "wages",
+        "new_value": "51000.00",
+        "expected_after_display": {
+          "gross_income": "$52,250.75",
+          "total_expenses": "($1,795.50)",
+          "combined_total": "$50,455.25"
+        },
+        "expected_after_numeric": {
+          "gross_income": "52250.75",
+          "total_expenses": "-1795.50",
+          "combined_total": "50455.25"
+        }
+      }
+    },
+    {
+      "filename": "02_invoice_exact_product_and_total.pdf",
+      "sha256": "a482e77beebd457ea1df926fe564f6e6ef7f8568230f7fb080e5bc62b15d941a",
+      "title": "02 - Synthetic Invoice Exact Product & Total",
+      "fields": [
+        {
+          "kind": "text",
+          "name": "qty_1",
+          "page_number": 1,
+          "rect": [
+            0.46,
+            0.135,
+            0.28,
+            0.03
+          ],
+          "format": {
+            "kind": "number",
+            "decimals": 0,
+            "rounding": "half_up",
+            "thousands_sep": true,
+            "negative_style": "minus"
+          },
+          "default_value": "12"
+        },
+        {
+          "kind": "text",
+          "name": "price_1",
+          "page_number": 1,
+          "rect": [
+            0.46,
+            0.185,
+            0.28,
+            0.03
+          ],
+          "format": {
+            "kind": "currency",
+            "decimals": 2,
+            "rounding": "half_up",
+            "thousands_sep": true,
+            "negative_style": "minus"
+          },
+          "default_value": "149.95"
+        },
+        {
+          "kind": "text",
+          "name": "line1_total",
+          "page_number": 1,
+          "rect": [
+            0.46,
+            0.235,
+            0.28,
+            0.03
+          ],
+          "format": {
+            "kind": "currency",
+            "decimals": 2,
+            "rounding": "half_up",
+            "thousands_sep": true,
+            "negative_style": "minus"
+          },
+          "read_only": true,
+          "allow_override": false,
+          "calculation": {
+            "op": "product",
+            "fields": [
+              "qty_1",
+              "price_1"
+            ],
+            "blank_mode": "zero"
+          }
+        },
+        {
+          "kind": "text",
+          "name": "qty_2",
+          "page_number": 1,
+          "rect": [
+            0.46,
+            0.315,
+            0.28,
+            0.03
+          ],
+          "format": {
+            "kind": "number",
+            "decimals": 0,
+            "rounding": "half_up",
+            "thousands_sep": true,
+            "negative_style": "minus"
+          },
+          "default_value": "-2"
+        },
+        {
+          "kind": "text",
+          "name": "price_2",
+          "page_number": 1,
+          "rect": [
+            0.46,
+            0.365,
+            0.28,
+            0.03
+          ],
+          "format": {
+            "kind": "currency",
+            "decimals": 2,
+            "rounding": "half_up",
+            "thousands_sep": true,
+            "negative_style": "minus"
+          },
+          "default_value": "62.75"
+        },
+        {
+          "kind": "text",
+          "name": "line2_total",
+          "page_number": 1,
+          "rect": [
+            0.46,
+            0.415,
+            0.28,
+            0.03
+          ],
+          "format": {
+            "kind": "currency",
+            "decimals": 2,
+            "rounding": "half_up",
+            "thousands_sep": true,
+            "negative_style": "parens"
+          },
+          "read_only": true,
+          "allow_override": false,
+          "calculation": {
+            "op": "product",
+            "fields": [
+              "qty_2",
+              "price_2"
+            ],
+            "blank_mode": "zero"
+          }
+        },
+        {
+          "kind": "text",
+          "name": "invoice_total",
+          "page_number": 1,
+          "rect": [
+            0.46,
+            0.495,
+            0.28,
+            0.03
+          ],
+          "format": {
+            "kind": "currency",
+            "decimals": 2,
+            "rounding": "half_up",
+            "thousands_sep": true,
+            "negative_style": "minus"
+          },
+          "read_only": true,
+          "allow_override": false,
+          "calculation": {
+            "op": "sum",
+            "fields": [
+              "line1_total",
+              "line2_total"
+            ],
+            "blank_mode": "zero"
+          }
+        }
+      ],
+      "initial_values": {
+        "qty_1": "12",
+        "price_1": "149.95",
+        "qty_2": "-2",
+        "price_2": "62.75"
+      },
+      "expected_display_text": {
+        "qty_1": "12",
+        "price_1": "$149.95",
+        "line1_total": "$1,799.40",
+        "qty_2": "-2",
+        "price_2": "$62.75",
+        "line2_total": "($125.50)",
+        "invoice_total": "$1,673.90"
+      },
+      "expected_numeric_values": {
+        "qty_1": "12",
+        "price_1": "149.95",
+        "line1_total": "1799.40",
+        "qty_2": "-2",
+        "price_2": "62.75",
+        "line2_total": "-125.50",
+        "invoice_total": "1673.90"
+      },
+      "acrobat_calculations": [
+        {
+          "name": "line1_total",
+          "acrobat_recalculates": true,
+          "action": "AFSimple_Calculate(\"PRD\", new Array(\"qty_1\", \"price_1\"));",
+          "label": "Acrobat & LedgerPDF",
+          "reason": "Acrobat recalculates this field too."
+        },
+        {
+          "name": "line2_total",
+          "acrobat_recalculates": true,
+          "action": "AFSimple_Calculate(\"PRD\", new Array(\"qty_2\", \"price_2\"));",
+          "label": "Acrobat & LedgerPDF",
+          "reason": "Acrobat recalculates this field too."
+        },
+        {
+          "name": "invoice_total",
+          "acrobat_recalculates": true,
+          "action": "AFSimple_Calculate(\"SUM\", new Array(\"line1_total\", \"line2_total\"));",
+          "label": "Acrobat & LedgerPDF",
+          "reason": "Acrobat recalculates this field too."
+        }
+      ],
+      "checklist_edit": {
+        "field": "qty_1",
+        "new_value": "15",
+        "expected_after_display": {
+          "line1_total": "$2,249.25",
+          "line2_total": "($125.50)",
+          "invoice_total": "$2,123.75"
+        },
+        "expected_after_numeric": {
+          "line1_total": "2249.25",
+          "line2_total": "-125.50",
+          "invoice_total": "2123.75"
+        }
+      }
+    },
+    {
+      "filename": "03_percent_rounding_and_cap.pdf",
+      "sha256": "bdd317dda27293f2877aa1a1492d627430bcc9ed65cc2ba9986dc254f5194af4",
+      "title": "03 - Synthetic Percent, Rounding & MIN Cap",
+      "fields": [
+        {
+          "kind": "text",
+          "name": "tax_rate",
+          "page_number": 1,
+          "rect": [
+            0.46,
+            0.135,
+            0.28,
+            0.03
+          ],
+          "format": {
+            "kind": "percent",
+            "decimals": 2,
+            "rounding": "half_up",
+            "thousands_sep": true,
+            "negative_style": "minus"
+          },
+          "default_value": "21.00%"
+        },
+        {
+          "kind": "text",
+          "name": "yoy_change",
+          "page_number": 1,
+          "rect": [
+            0.46,
+            0.185,
+            0.28,
+            0.03
+          ],
+          "format": {
+            "kind": "percent",
+            "decimals": 2,
+            "rounding": "half_up",
+            "thousands_sep": true,
+            "negative_style": "minus"
+          },
+          "default_value": "-5.25%"
+        },
+        {
+          "kind": "text",
+          "name": "zero_pct",
+          "page_number": 1,
+          "rect": [
+            0.46,
+            0.235,
+            0.28,
+            0.03
+          ],
+          "format": {
+            "kind": "percent",
+            "decimals": 2,
+            "rounding": "half_up",
+            "thousands_sep": true,
+            "negative_style": "minus"
+          },
+          "default_value": "0.00%"
+        },
+        {
+          "kind": "text",
+          "name": "tentative_ded",
+          "page_number": 1,
+          "rect": [
+            0.46,
+            0.315,
+            0.28,
+            0.03
+          ],
+          "format": {
+            "kind": "currency",
+            "decimals": 2,
+            "rounding": "half_up",
+            "thousands_sep": true,
+            "negative_style": "minus"
+          },
+          "default_value": "18450.56"
+        },
+        {
+          "kind": "text",
+          "name": "statutory_cap",
+          "page_number": 1,
+          "rect": [
+            0.46,
+            0.365,
+            0.28,
+            0.03
+          ],
+          "format": {
+            "kind": "currency",
+            "decimals": 2,
+            "rounding": "half_up",
+            "thousands_sep": true,
+            "negative_style": "minus"
+          },
+          "default_value": "15000.00"
+        },
+        {
+          "kind": "text",
+          "name": "allowed_ded",
+          "page_number": 1,
+          "rect": [
+            0.46,
+            0.415,
+            0.28,
+            0.03
+          ],
+          "format": {
+            "kind": "currency",
+            "decimals": 2,
+            "rounding": "half_up",
+            "thousands_sep": true,
+            "negative_style": "minus"
+          },
+          "read_only": true,
+          "allow_override": false,
+          "calculation": {
+            "op": "formula",
+            "expression": "MIN(tentative_ded, statutory_cap)",
+            "blank_mode": "zero"
+          }
+        },
+        {
+          "kind": "text",
+          "name": "base_amt",
+          "page_number": 1,
+          "rect": [
+            0.46,
+            0.495,
+            0.28,
+            0.03
+          ],
+          "format": {
+            "kind": "currency",
+            "decimals": 2,
+            "rounding": "half_up",
+            "thousands_sep": true,
+            "negative_style": "minus"
+          },
+          "default_value": "100.55"
+        },
+        {
+          "kind": "text",
+          "name": "carryover",
+          "page_number": 1,
+          "rect": [
+            0.46,
+            0.545,
+            0.28,
+            0.03
+          ],
+          "format": {
+            "kind": "currency",
+            "decimals": 2,
+            "rounding": "half_up",
+            "thousands_sep": true,
+            "negative_style": "minus"
+          }
+        },
+        {
+          "kind": "text",
+          "name": "ded_total",
+          "page_number": 1,
+          "rect": [
+            0.46,
+            0.595,
+            0.28,
+            0.03
+          ],
+          "format": {
+            "kind": "currency",
+            "decimals": 2,
+            "rounding": "half_up",
+            "thousands_sep": true,
+            "negative_style": "minus"
+          },
+          "read_only": true,
+          "allow_override": false,
+          "calculation": {
+            "op": "sum",
+            "fields": [
+              "allowed_ded",
+              "base_amt",
+              "carryover"
+            ],
+            "blank_mode": "zero"
+          }
+        }
+      ],
+      "initial_values": {
+        "tax_rate": "21.00%",
+        "yoy_change": "-5.25%",
+        "zero_pct": "0.00%",
+        "tentative_ded": "18450.555",
+        "statutory_cap": "15000.00",
+        "base_amt": "100.554",
+        "carryover": ""
+      },
+      "expected_display_text": {
+        "tax_rate": "21.00%",
+        "yoy_change": "-5.25%",
+        "zero_pct": "0.00%",
+        "tentative_ded": "$18,450.56",
+        "statutory_cap": "$15,000.00",
+        "allowed_ded": "$15,000.00",
+        "base_amt": "$100.55",
+        "carryover": "",
+        "ded_total": "$15,100.55"
+      },
+      "expected_numeric_values": {
+        "tax_rate": "0.21",
+        "yoy_change": "-0.0525",
+        "zero_pct": "0.00",
+        "tentative_ded": "18450.56",
+        "statutory_cap": "15000.00",
+        "allowed_ded": "15000.00",
+        "base_amt": "100.55",
+        "carryover": null,
+        "ded_total": "15100.55"
+      },
+      "acrobat_calculations": [
+        {
+          "name": "allowed_ded",
+          "acrobat_recalculates": true,
+          "action": "AFSimple_Calculate(\"MIN\", new Array(\"tentative_ded\", \"statutory_cap\"));",
+          "label": "Acrobat & LedgerPDF",
+          "reason": "Acrobat recalculates this field too."
+        },
+        {
+          "name": "ded_total",
+          "acrobat_recalculates": true,
+          "action": "AFSimple_Calculate(\"SUM\", new Array(\"allowed_ded\", \"base_amt\", \"carryover\"));",
+          "label": "Acrobat & LedgerPDF",
+          "reason": "Acrobat recalculates this field too."
+        }
+      ],
+      "checklist_edit": {
+        "field": "tentative_ded",
+        "new_value": "12000.00",
+        "expected_after_display": {
+          "allowed_ded": "$12,000.00",
+          "ded_total": "$12,100.55"
+        },
+        "expected_after_numeric": {
+          "allowed_ded": "12000.00",
+          "ded_total": "12100.55"
+        }
+      }
+    },
+    {
+      "filename": "04_ledgerpdf_only_tax_worksheet.pdf",
+      "sha256": "32db1d8d9005ecd2e7ac139b230ce6b753328ba47baf0dc31996311e50b71816",
+      "title": "04 - Synthetic LedgerPDF-Only Tax Worksheet",
+      "fields": [
+        {
+          "kind": "text",
+          "name": "gross_income",
+          "page_number": 1,
+          "rect": [
+            0.48,
+            0.135,
+            0.28,
+            0.03
+          ],
+          "format": {
+            "kind": "currency",
+            "decimals": 2,
+            "rounding": "half_up",
+            "thousands_sep": true,
+            "negative_style": "minus"
+          },
+          "default_value": "100000.00"
+        },
+        {
+          "kind": "text",
+          "name": "total_ded",
+          "page_number": 1,
+          "rect": [
+            0.48,
+            0.185,
+            0.28,
+            0.03
+          ],
+          "format": {
+            "kind": "currency",
+            "decimals": 2,
+            "rounding": "half_up",
+            "thousands_sep": true,
+            "negative_style": "minus"
+          },
+          "default_value": "25000.00"
+        },
+        {
+          "kind": "text",
+          "name": "net_income",
+          "page_number": 1,
+          "rect": [
+            0.48,
+            0.235,
+            0.28,
+            0.03
+          ],
+          "format": {
+            "kind": "currency",
+            "decimals": 2,
+            "rounding": "half_up",
+            "thousands_sep": true,
+            "negative_style": "minus"
+          },
+          "read_only": true,
+          "allow_override": false,
+          "calculation": {
+            "op": "difference",
+            "minuend": "gross_income",
+            "subtrahends": [
+              "total_ded"
+            ],
+            "blank_mode": "zero"
+          }
+        },
+        {
+          "kind": "text",
+          "name": "tax_rate",
+          "page_number": 1,
+          "rect": [
+            0.48,
+            0.305,
+            0.28,
+            0.03
+          ],
+          "format": {
+            "kind": "number",
+            "decimals": 4,
+            "rounding": "half_up",
+            "thousands_sep": false,
+            "negative_style": "minus"
+          },
+          "default_value": "0.2100"
+        },
+        {
+          "kind": "text",
+          "name": "tax_due",
+          "page_number": 1,
+          "rect": [
+            0.48,
+            0.355,
+            0.28,
+            0.03
+          ],
+          "format": {
+            "kind": "currency",
+            "decimals": 2,
+            "rounding": "half_up",
+            "thousands_sep": true,
+            "negative_style": "minus"
+          },
+          "read_only": true,
+          "allow_override": false,
+          "calculation": {
+            "op": "product",
+            "fields": [
+              "net_income",
+              "tax_rate"
+            ],
+            "blank_mode": "skip"
+          }
+        },
+        {
+          "kind": "text",
+          "name": "eff_rate",
+          "page_number": 1,
+          "rect": [
+            0.48,
+            0.405,
+            0.28,
+            0.03
+          ],
+          "format": {
+            "kind": "percent",
+            "decimals": 2,
+            "rounding": "half_up",
+            "thousands_sep": true,
+            "negative_style": "minus"
+          },
+          "read_only": true,
+          "allow_override": false,
+          "calculation": {
+            "op": "percent",
+            "numerator": "tax_due",
+            "denominator": "gross_income",
+            "blank_mode": "zero"
+          }
+        },
+        {
+          "kind": "text",
+          "name": "opt_credit",
+          "page_number": 1,
+          "rect": [
+            0.48,
+            0.475,
+            0.28,
+            0.03
+          ],
+          "format": {
+            "kind": "currency",
+            "decimals": 2,
+            "rounding": "half_up",
+            "thousands_sep": true,
+            "negative_style": "minus"
+          }
+        },
+        {
+          "kind": "text",
+          "name": "eff_credit",
+          "page_number": 1,
+          "rect": [
+            0.48,
+            0.525,
+            0.28,
+            0.03
+          ],
+          "format": {
+            "kind": "currency",
+            "decimals": 2,
+            "rounding": "half_up",
+            "thousands_sep": true,
+            "negative_style": "minus"
+          },
+          "read_only": true,
+          "allow_override": false,
+          "calculation": {
+            "op": "if_blank",
+            "field": "opt_credit",
+            "else_value": "500.00"
+          }
+        }
+      ],
+      "initial_values": {
+        "gross_income": "100000.00",
+        "total_ded": "25000.00",
+        "tax_rate": "0.2100",
+        "opt_credit": ""
+      },
+      "expected_display_text": {
+        "gross_income": "$100,000.00",
+        "total_ded": "$25,000.00",
+        "net_income": "$75,000.00",
+        "tax_rate": "0.2100",
+        "tax_due": "$15,750.00",
+        "eff_rate": "15.75%",
+        "opt_credit": "",
+        "eff_credit": "$500.00"
+      },
+      "expected_numeric_values": {
+        "gross_income": "100000.00",
+        "total_ded": "25000.00",
+        "net_income": "75000.00",
+        "tax_rate": "0.2100",
+        "tax_due": "15750.00",
+        "eff_rate": "0.1575",
+        "opt_credit": null,
+        "eff_credit": "500.00"
+      },
+      "acrobat_calculations": [
+        {
+          "name": "eff_credit",
+          "acrobat_recalculates": false,
+          "action": null,
+          "label": "LedgerPDF only",
+          "reason": "Acrobat has no standard calculation that matches 'if_blank', so only LedgerPDF computes it."
+        },
+        {
+          "name": "net_income",
+          "acrobat_recalculates": false,
+          "action": null,
+          "label": "LedgerPDF only",
+          "reason": "Acrobat has no standard calculation that matches 'difference', so only LedgerPDF computes it."
+        },
+        {
+          "name": "tax_due",
+          "acrobat_recalculates": false,
+          "action": null,
+          "label": "LedgerPDF only",
+          "reason": "A product needs blank boxes set to count as zero, and 2 to 16 different fields with plain names."
+        },
+        {
+          "name": "eff_rate",
+          "acrobat_recalculates": false,
+          "action": null,
+          "label": "LedgerPDF only",
+          "reason": "This field needs a number or currency format that rounds half up and shows negatives with a minus or parentheses."
+        }
+      ],
+      "checklist_edit": {
+        "field": "gross_income",
+        "new_value": "120000.00",
+        "expected_after_display": {
+          "net_income": "$95,000.00",
+          "tax_due": "$19,950.00",
+          "eff_rate": "16.63%",
+          "eff_credit": "$500.00"
+        },
+        "expected_after_numeric": {
+          "net_income": "95000.00",
+          "tax_due": "19950.00",
+          "eff_rate": "0.1663",
+          "eff_credit": "500.00"
+        }
+      }
+    }
+  ]
+}
