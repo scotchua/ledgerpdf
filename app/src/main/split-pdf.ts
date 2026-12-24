@@ -9,6 +9,12 @@ import path from 'node:path'
 import { ipcMain, type Dialog, type IpcMainInvokeEvent } from 'electron'
 import { isEditCopyStagePath } from '../mcp/edit-copy-file'
 import {
+  isApplicationPrivateOriginal,
+  parseOpenDocumentOriginalRequest,
+  reverifyOpenDocumentOriginal,
+  verifyOpenDocumentOriginal
+} from './open-document-original'
+import {
   resolveApprovedOutputPath,
   resolveApprovedReadFile,
   sha256File
@@ -79,6 +85,7 @@ export interface SplitPdfMainDependencies {
   dialog: Pick<Dialog, 'showOpenDialog'>
   readApprovedRoots?: () => Promise<string[]>
   hiddenDevTest?: boolean
+  authorizeOriginal?: (path: string) => string
   isActiveWorkingCopy?: (canonical: string) => boolean
 }
 
@@ -92,7 +99,7 @@ async function resolvePdfGrant(
   if (!st.isFile() || st.size > BigInt(MAX_SOURCE_BYTES) || path.extname(canonical).toLowerCase() !== '.pdf') {
     throw new Error('SPLIT_UNSUPPORTED_PDF: Choose a regular PDF file up to 128 MiB.')
   }
-  if (isActiveWorkingCopy?.(canonical) || isEditCopyStagePath(chosen) || isEditCopyStagePath(canonical)) {
+  if (isApplicationPrivateOriginal(chosen, canonical, isActiveWorkingCopy) || isEditCopyStagePath(chosen) || isEditCopyStagePath(canonical)) {
     throw new Error('SPLIT_UNSUPPORTED_PDF: Private working copies cannot be split directly.')
   }
   return {
@@ -135,6 +142,7 @@ export function registerSplitPdfIpc(deps: SplitPdfMainDependencies): void {
   const dirGrants = new Map<string, DirGrant>()
   const heldPreviews = new Map<string, HeldDesktopPreview>()
   const shownHandoffs = new Map<string, { digest: string; preview: SplitPreviewResult }>()
+  const choices = new Map<number, number>()
 
   const getPdfGrant = (grantId: string, senderId: number): PdfGrant => {
     const g = pdfGrants.get(grantId)
@@ -154,6 +162,8 @@ export function registerSplitPdfIpc(deps: SplitPdfMainDependencies): void {
 
   ipcMain.handle('splitPdf:choosePdf', async (event): Promise<SplitPdfSelection | null> => {
     deps.assertTrusted(event)
+    const choice = (choices.get(event.sender.id) ?? 0) + 1
+    choices.set(event.sender.id, choice)
     let chosen: string | undefined
     if (deps.hiddenDevTest && process.env.WPT_TEST_SPLIT_OPEN_PDF) {
       chosen = process.env.WPT_TEST_SPLIT_OPEN_PDF
@@ -166,6 +176,10 @@ export function registerSplitPdfIpc(deps: SplitPdfMainDependencies): void {
       if (pick.canceled || !pick.filePaths.length) return null
       chosen = pick.filePaths[0]
     }
+    deps.assertTrusted(event)
+    if (choices.get(event.sender.id) !== choice) {
+      throw new Error('The PDF selection changed. Choose it again.')
+    }
     if (!chosen || !existsSync(chosen)) {
       throw new Error('SPLIT_SOURCE_CHANGED: The selected PDF does not exist.')
     }
@@ -174,9 +188,54 @@ export function registerSplitPdfIpc(deps: SplitPdfMainDependencies): void {
     if (!res.ok) throw new Error(safeSplitErrorMessage(res.error))
     const info = splitInfoSchema.parse(res.result)
     grant.sha256 = info.source_sha256.toLowerCase()
+    await assertPdfUnchanged(grant)
+    deps.assertTrusted(event)
+    if (choices.get(event.sender.id) !== choice) {
+      throw new Error('The PDF selection changed. Choose it again.')
+    }
     const grantId = `spg_${randomUUID()}`
     pdfGrants.set(grantId, grant)
     return { grantId, name: path.basename(grant.canonical), info }
+  })
+
+  ipcMain.handle('splitPdf:openOriginal', async (event, raw: unknown): Promise<SplitPdfSelection> => {
+    deps.assertTrusted(event)
+    const request = parseOpenDocumentOriginalRequest(raw)
+    const choice = (choices.get(event.sender.id) ?? 0) + 1
+    choices.set(event.sender.id, choice)
+    const verified = await verifyOpenDocumentOriginal(request, {
+      authorizeOriginal: deps.authorizeOriginal,
+      isActiveWorkingCopy: deps.isActiveWorkingCopy,
+      maxBytes: MAX_SOURCE_BYTES
+    })
+    const grant = await resolvePdfGrant(verified.chosen, event.sender.id, deps.isActiveWorkingCopy)
+    if (
+      grant.canonical !== verified.canonical ||
+      grant.dev !== verified.dev ||
+      grant.ino !== verified.ino ||
+      grant.sha256.toLowerCase() !== verified.sha256
+    ) {
+      throw new Error('The original PDF moved or was replaced. Choose the PDF yourself.')
+    }
+    const res = await deps.runEngine({ cmd: 'split_pdf_info', path: grant.canonical })
+    if (!res.ok) throw new Error(safeSplitErrorMessage(res.error))
+    const info = splitInfoSchema.parse(res.result)
+    if (info.source_sha256.toLowerCase() !== verified.sha256 || info.page_count !== verified.pageCount) {
+      throw new Error('The original PDF no longer matches the binder’s record. Choose the PDF yourself.')
+    }
+    await assertPdfUnchanged(grant)
+    await reverifyOpenDocumentOriginal(verified, {
+      authorizeOriginal: deps.authorizeOriginal,
+      isActiveWorkingCopy: deps.isActiveWorkingCopy,
+      maxBytes: MAX_SOURCE_BYTES
+    })
+    deps.assertTrusted(event)
+    if (choices.get(event.sender.id) !== choice) {
+      throw new Error('The PDF selection changed. Choose it again.')
+    }
+    const grantId = `spg_${randomUUID()}`
+    pdfGrants.set(grantId, grant)
+    return { grantId, name: path.basename(verified.chosen), info }
   })
 
   ipcMain.handle('splitPdf:chooseOutputDir', async (event): Promise<SplitOutputDirSelection | null> => {

@@ -19,6 +19,7 @@ function paragraphEditableText(p: NativeEditorParagraph): string {
   return p.flowText ?? p.text.replace(/\n+/g, ' ')
 }
 import { dialogKeyHandler } from '../../dialog-focus'
+import type { BinderPageOriginal } from '../../edit-copy-original'
 import { NativeEditorInspector } from './NativeEditorInspector'
 import { NativeEditorToolbar } from './NativeEditorToolbar'
 
@@ -79,11 +80,17 @@ export function nativeEditorChangeErrorText(error: unknown): string {
   return message
 }
 
+function cleanNativeEditorError(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error)
+  return raw.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '').trim() || 'Could not open this PDF.'
+}
+
 export interface NativeEditorWorkspaceProps {
+  binderPage?: BinderPageOriginal | null
   onClose: () => void
 }
 
-export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): React.JSX.Element {
+export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEditorWorkspaceProps): React.JSX.Element {
   const [source, setSource] = useState<EditorSource | null>(null)
   const [pageIndex, setPageIndex] = useState(0)
   const [inspectData, setInspectData] = useState<NativeEditorInspectResult | null>(null)
@@ -150,6 +157,8 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
   const pendingSourceRef = useRef<EditorSource | null>(null)
   const discardInvokerRef = useRef<HTMLElement | null>(null)
   const inspectInFlightRef = useRef(false)
+  const chooseSeqRef = useRef(0)
+  const initialBinderPageRef = useRef(binderPage)
   const mountedRef = useRef(false)
 
   const dismissDiscard = useCallback(() => {
@@ -269,34 +278,84 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
     }
   }, [])
 
-  const choosePdf = async (): Promise<void> => {
-    if (busy || inspectInFlightRef.current) return
-    dismissDiscard()
-    const invoker = document.activeElement as HTMLElement | null
-    await runInspection(async () => {
-      const picked = await window.wpt.nativeEditorChoosePdf()
-      if (!picked) return
+  useEffect(() => {
+    const initial = initialBinderPageRef.current
+    if (!initial) return
+    if (!initial.available) {
+      setStatusNotice(initial.reason)
+      return
+    }
+    const seq = ++chooseSeqRef.current
+    setInspectBusy(true)
+    setError(null)
+    setStatusNotice(null)
+    void (async () => {
+      let opened: { sourceId: string; name: string; pageIndex: number; sha256: string } | null = null
       try {
-        if (!mountedRef.current) return
-        const loaded = await inspectPage(picked.sourceId, 0)
-        if (!mountedRef.current) return
-        // Reopening after Save Copy starts fresh on the original. An unchanged
-        // selection during editing keeps the current session and its history.
-        const sameSource = source?.name === picked.name && inspectData?.sha256 === loaded.inspection.sha256
-        if (sameSource && (!savedResult || hasUnsavedEdits)) return
-        if (hasUnsavedEdits) {
-          pendingSourceRef.current = picked
-          discardInvokerRef.current = invoker
-          setDiscardAction({ kind: 'source', source: picked, sha256: loaded.inspection.sha256 })
-        } else {
-          replaceSource(picked, loaded)
+        opened = await window.wpt.nativeEditorOpenOriginal(initial.request)
+        if (!mountedRef.current || seq !== chooseSeqRef.current) return
+        const loaded = await inspectPage(opened.sourceId, opened.pageIndex, opened.sha256)
+        if (!mountedRef.current || seq !== chooseSeqRef.current) return
+        replaceSource({ sourceId: opened.sourceId, name: opened.name }, loaded)
+      } catch (err) {
+        if (mountedRef.current && seq === chooseSeqRef.current) {
+          setStatusNotice(cleanNativeEditorError(err))
         }
       } finally {
-        if (sourceRef.current?.sourceId !== picked.sourceId && pendingSourceRef.current?.sourceId !== picked.sourceId) {
-          releaseSource(picked.sourceId)
+        if (
+          opened &&
+          sourceRef.current?.sourceId !== opened.sourceId &&
+          pendingSourceRef.current?.sourceId !== opened.sourceId
+        ) {
+          releaseSource(opened.sourceId)
         }
+        if (mountedRef.current && seq === chooseSeqRef.current) setInspectBusy(false)
       }
-    })
+    })()
+    return () => {
+      chooseSeqRef.current += 1
+    }
+  }, [replaceSource])
+
+  const choosePdf = async (): Promise<void> => {
+    if (previewBusy || saveBusy) return
+    dismissDiscard()
+    const invoker = document.activeElement as HTMLElement | null
+    const seq = ++chooseSeqRef.current
+    setInspectBusy(true)
+    setError(null)
+    setStatusNotice(null)
+    let picked: EditorSource | null = null
+    try {
+      picked = await window.wpt.nativeEditorChoosePdf()
+      if (!picked || !mountedRef.current || seq !== chooseSeqRef.current) return
+      const loaded = await inspectPage(picked.sourceId, 0)
+      if (!mountedRef.current || seq !== chooseSeqRef.current) return
+      // Reopening after Save Copy starts fresh on the original. An unchanged
+      // selection during editing keeps the current session and its history.
+      const sameSource = source?.name === picked.name && inspectData?.sha256 === loaded.inspection.sha256
+      if (sameSource && (!savedResult || hasUnsavedEdits)) return
+      if (hasUnsavedEdits) {
+        pendingSourceRef.current = picked
+        discardInvokerRef.current = invoker
+        setDiscardAction({ kind: 'source', source: picked, sha256: loaded.inspection.sha256 })
+      } else {
+        replaceSource(picked, loaded)
+      }
+    } catch (err) {
+      if (mountedRef.current && seq === chooseSeqRef.current) {
+        setError(cleanNativeEditorError(err))
+      }
+    } finally {
+      if (
+        picked &&
+        sourceRef.current?.sourceId !== picked.sourceId &&
+        pendingSourceRef.current?.sourceId !== picked.sourceId
+      ) {
+        releaseSource(picked.sourceId)
+      }
+      if (mountedRef.current && seq === chooseSeqRef.current) setInspectBusy(false)
+    }
   }
 
   const executePickImage = async (): Promise<void> => {

@@ -4,12 +4,19 @@ import path from 'node:path'
 import { BrowserWindow, ipcMain, type Dialog, type IpcMainInvokeEvent, type OpenDialogOptions, type WebContents } from 'electron'
 import { COMPARE_RANGE_LIMIT, compareDesktopSchema, compareInfoSchema, compareRangeSchema, safeCompareError,
   type ComparePageRequest, type CompareRangeRequest, type CompareSelection, type CompareSide } from '../shared/compare-pages'
+import {
+  isApplicationPrivateOriginal,
+  reverifyOpenDocumentOriginal,
+  verifyOpenDocumentOriginal,
+  type VerifiedOpenDocument
+} from './open-document-original'
 
 export interface ChosenCompareFile extends CompareSelection {
   chosen: string
   canonical: string
   dev: bigint
   ino: bigint
+  openOriginal?: VerifiedOpenDocument
 }
 
 export type ReadSelectedPair = <T>(
@@ -29,6 +36,8 @@ interface Dependencies {
   runEngine: (command: unknown) => Promise<{ ok: boolean; error?: string; result?: unknown }>
   dialog: Pick<Dialog, 'showOpenDialog'>
   hiddenDevTest: boolean
+  authorizeOriginal?: (path: string) => string
+  isActiveWorkingCopy?: (canonical: string) => boolean
 }
 
 function pageIndex(value: unknown, file: ChosenCompareFile): number {
@@ -37,7 +46,14 @@ function pageIndex(value: unknown, file: ChosenCompareFile): number {
   return value
 }
 
-export function registerComparePagesIpc({ assertTrusted, runEngine, dialog, hiddenDevTest }: Dependencies): { readSelectedPair: ReadSelectedPair } {
+export function registerComparePagesIpc({
+  assertTrusted,
+  runEngine,
+  dialog,
+  hiddenDevTest,
+  authorizeOriginal,
+  isActiveWorkingCopy
+}: Dependencies): { readSelectedPair: ReadSelectedPair } {
   const windows = new WeakMap<WebContents, ComparisonFiles>()
   async function engine(request: object, phase: 'info' | 'pages'): Promise<unknown> {
     try {
@@ -76,6 +92,9 @@ export function registerComparePagesIpc({ assertTrusted, runEngine, dialog, hidd
       chosen = path.resolve(picked.filePaths[0])
     }
     const original = await identity(chosen)
+    if (isApplicationPrivateOriginal(chosen, original.canonical, isActiveWorkingCopy)) {
+      throw new Error('Choose an ordinary saved PDF, not a binder working copy or temporary draft.')
+    }
     const info = compareInfoSchema.safeParse(await engine({ cmd: 'compare_pdf_info', path: original.canonical }, 'info'))
     if (!info.success) throw new Error('Could not verify the page count or revision of this PDF.')
     const { sha256, pageCount } = info.data
@@ -89,6 +108,46 @@ export function registerComparePagesIpc({ assertTrusted, runEngine, dialog, hidd
     return selection
   })
 
+  ipcMain.handle(
+    'comparePages:openOriginal',
+    async (event, side: unknown, raw: unknown): Promise<CompareSelection & { pageIndex: number }> => {
+      assertTrusted(event)
+      if (side !== 'before' && side !== 'after') throw new Error('Choose an earlier or later PDF.')
+      const files = windows.get(event.sender) ?? ({ generations: { before: 0, after: 0 } } as ComparisonFiles)
+      windows.set(event.sender, files)
+      const generation = ++files.generations[side]
+      const verified = await verifyOpenDocumentOriginal(raw, { authorizeOriginal, isActiveWorkingCopy })
+      const info = compareInfoSchema.safeParse(
+        await engine({ cmd: 'compare_pdf_info', path: verified.canonical }, 'info')
+      )
+      if (!info.success) throw new Error('Could not verify the page count or revision of this PDF.')
+      const { sha256, pageCount } = info.data
+      if (sha256 !== verified.sha256 || pageCount !== verified.pageCount) {
+        throw new Error('The original PDF has changed since it was added to the binder. Choose the PDF yourself.')
+      }
+      await reverifyOpenDocumentOriginal(verified, { authorizeOriginal, isActiveWorkingCopy })
+      assertTrusted(event)
+      if (files.generations[side] !== generation) {
+        throw new Error('The comparison file selection changed. Choose it again.')
+      }
+      const selection: CompareSelection = {
+        sourceId: randomUUID(),
+        name: path.basename(verified.chosen),
+        sha256,
+        pageCount
+      }
+      files[side] = {
+        ...selection,
+        chosen: verified.chosen,
+        canonical: verified.canonical,
+        dev: verified.dev,
+        ino: verified.ino,
+        openOriginal: verified
+      }
+      return { ...selection, pageIndex: verified.sourceIndex }
+    }
+  )
+
   async function readSelected<T>(event: IpcMainInvokeEvent, request: { beforeId: string; afterId: string },
     compare: (before: ChosenCompareFile, after: ChosenCompareFile) => Promise<T>): Promise<T> {
     assertTrusted(event)
@@ -100,6 +159,11 @@ export function registerComparePagesIpc({ assertTrusted, runEngine, dialog, hidd
     async function checkFiles(earlier: ChosenCompareFile, later: ChosenCompareFile): Promise<void> {
       const selected = [earlier, later]
       const ids = await Promise.all(selected.map(file => identity(file.chosen)))
+      for (const file of selected) {
+        if (file.openOriginal) {
+          await reverifyOpenDocumentOriginal(file.openOriginal, { authorizeOriginal, isActiveWorkingCopy })
+        }
+      }
       assertTrusted(event)
       if (files?.before !== earlier || files?.after !== later || ids.some((id, i) =>
         id.canonical !== selected[i].canonical || id.ino !== selected[i].ino || id.dev !== selected[i].dev))

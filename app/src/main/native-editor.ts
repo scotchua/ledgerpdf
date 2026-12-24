@@ -28,6 +28,12 @@ import type {
   NativeEditorOperation,
   NativeEditorPreviewResult
 } from '../shared/native-editor'
+import {
+  isApplicationPrivateOriginal,
+  parseOpenDocumentOriginalRequest,
+  reverifyOpenDocumentOriginal,
+  verifyOpenDocumentOriginal
+} from './open-document-original'
 
 const MAX_PDF_BYTES = 128 * 1024 * 1024
 const MAX_IMAGE_BYTES = 16 * 1024 * 1024
@@ -251,6 +257,7 @@ export interface NativeEditorDeps {
   dialog: Pick<Dialog, 'showOpenDialog' | 'showSaveDialog'>
   defaultDir: () => Promise<string | undefined>
   hiddenDevTest: boolean
+  authorizeOriginal?: (path: string) => string
   isActiveWorkingCopy?: (canonical: string) => boolean
   readApprovedRoots?: () => Promise<string[]>
 }
@@ -323,6 +330,7 @@ async function canonicalDestination(requestedOutput: string, sourceCanonical: st
 
 export function registerNativeEditorIpc(deps: NativeEditorDeps): void {
   const sessions = new Map<string, SourceSession>()
+  const choices = new Map<number, number>()
   const trackedWebContents = new Set<number>()
 
   function getSenderId(event: IpcMainInvokeEvent): number {
@@ -335,6 +343,7 @@ export function registerNativeEditorIpc(deps: NativeEditorDeps): void {
       trackedWebContents.add(wcId)
       event.sender.once('destroyed', () => {
         trackedWebContents.delete(wcId)
+        choices.delete(wcId)
         for (const [sid, sess] of sessions.entries()) {
           if (sess.ownerWebContentsId === wcId) {
             sessions.delete(sid)
@@ -400,6 +409,8 @@ export function registerNativeEditorIpc(deps: NativeEditorDeps): void {
   ipcMain.handle('nativeEditor:choosePdf', async (event): Promise<{ sourceId: string; name: string } | null> => {
     deps.assertTrusted(event)
     const wcId = trackWebContents(event)
+    const choice = (choices.get(wcId) ?? 0) + 1
+    choices.set(wcId, choice)
     let chosen: string | undefined
     const testPick = deps.hiddenDevTest ? process.env.WPT_TEST_NATIVE_EDIT_OPEN_PDF : undefined
     if (testPick) {
@@ -414,11 +425,15 @@ export function registerNativeEditorIpc(deps: NativeEditorDeps): void {
       if (picked.canceled || !picked.filePaths[0]) return null
       chosen = picked.filePaths[0]
     }
+    deps.assertTrusted(event)
+    if (choices.get(wcId) !== choice) throw new Error('The PDF selection changed. Choose it again.')
     const pinned = await pinFile(chosen)
-    if (deps.isActiveWorkingCopy?.(pinned.canonical)) {
+    if (deps.isActiveWorkingCopy?.(pinned.canonical) || isApplicationPrivateOriginal(chosen, pinned.canonical, deps.isActiveWorkingCopy)) {
       throw new Error('Save the binder first, then choose the saved PDF instead of an active working copy.')
     }
     const pinnedSha256 = await fileSha256(pinned.canonical, MAX_PDF_BYTES)
+    deps.assertTrusted(event)
+    if (choices.get(wcId) !== choice) throw new Error('The PDF selection changed. Choose it again.')
     const id = randomUUID()
     const name = path.basename(pinned.canonical)
     sessions.set(id, {
@@ -432,6 +447,52 @@ export function registerNativeEditorIpc(deps: NativeEditorDeps): void {
     })
     return { sourceId: id, name }
   })
+
+  ipcMain.handle(
+    'nativeEditor:openOriginal',
+    async (event, raw: unknown): Promise<{ sourceId: string; name: string; pageIndex: number; sha256: string }> => {
+      deps.assertTrusted(event)
+      const wcId = trackWebContents(event)
+      const request = parseOpenDocumentOriginalRequest(raw)
+      const choice = (choices.get(wcId) ?? 0) + 1
+      choices.set(wcId, choice)
+      const verified = await verifyOpenDocumentOriginal(request, {
+        authorizeOriginal: deps.authorizeOriginal,
+        isActiveWorkingCopy: deps.isActiveWorkingCopy,
+        maxBytes: MAX_PDF_BYTES
+      })
+      const pinned = await pinFile(verified.chosen)
+      if (!samePath(pinned.canonical, verified.canonical) || pinned.dev !== verified.dev || pinned.ino !== verified.ino) {
+        throw new Error('The original PDF moved or was replaced. Choose the PDF yourself.')
+      }
+      if (deps.isActiveWorkingCopy?.(pinned.canonical) || isApplicationPrivateOriginal(verified.chosen, pinned.canonical, deps.isActiveWorkingCopy)) {
+        throw new Error('This page is stored in the binder’s own working PDF, not an original. Choose the original PDF yourself.')
+      }
+      const pinnedSha256 = await fileSha256(pinned.canonical, MAX_PDF_BYTES)
+      if (pinnedSha256 !== verified.sha256) {
+        throw new Error('The original PDF has changed since it was added to the binder. Choose the PDF yourself.')
+      }
+      await reverifyOpenDocumentOriginal(verified, {
+        authorizeOriginal: deps.authorizeOriginal,
+        isActiveWorkingCopy: deps.isActiveWorkingCopy,
+        maxBytes: MAX_PDF_BYTES
+      })
+      deps.assertTrusted(event)
+      if (choices.get(wcId) !== choice) throw new Error('The PDF selection changed. Choose it again.')
+      const id = randomUUID()
+      const name = path.basename(verified.chosen)
+      sessions.set(id, {
+        ...pinned,
+        id,
+        ownerWebContentsId: wcId,
+        name,
+        pinnedSha256,
+        previewSeq: 0,
+        images: new Map()
+      })
+      return { sourceId: id, name, pageIndex: verified.sourceIndex, sha256: pinnedSha256 }
+    }
+  )
 
   ipcMain.handle('nativeEditor:chooseImage', async (event, sourceId: string): Promise<{ imageId: string; name: string; sha256: string } | null> => {
     deps.assertTrusted(event)

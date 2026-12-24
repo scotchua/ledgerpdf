@@ -66,11 +66,15 @@ const api = {
   ping: () => ipcRenderer.invoke('engine:ping'),
 
   accessibilityChoose: (): Promise<PdfAccessibilitySelection | null> => ipcRenderer.invoke('accessibility:choose'),
+  accessibilityOpenOriginal: (request: EditCopyOriginalRequest): Promise<PdfAccessibilitySelection> =>
+    ipcRenderer.invoke('accessibility:openOriginal', request),
   accessibilityRead: (sourceId: string, startPageIndex: number, pageLimit?: number): Promise<PdfAccessibilityReport> =>
     ipcRenderer.invoke('accessibility:read', sourceId, startPageIndex, pageLimit),
   accessibilityClose: (sourceId: string): Promise<void> => ipcRenderer.invoke('accessibility:close', sourceId),
 
   propertiesChoose: (): Promise<DocumentPropertiesSelection | null> => ipcRenderer.invoke('properties:choose'),
+  propertiesOpenOriginal: (request: EditCopyOriginalRequest): Promise<DocumentPropertiesSelection> =>
+    ipcRenderer.invoke('properties:openOriginal', request),
   propertiesPreview: (sourceId: string, changes: DocumentPropertiesChanges): Promise<DocumentPropertiesPreview> =>
     ipcRenderer.invoke('properties:preview', sourceId, changes),
   propertiesSave: (sourceId: string, changes: DocumentPropertiesChanges, previewSha256: string): Promise<DocumentPropertiesSaved | null> =>
@@ -79,6 +83,8 @@ const api = {
   propertiesClose: (sourceId: string): Promise<void> => ipcRenderer.invoke('properties:close', sourceId),
 
   compareChoose: (side: CompareSide): Promise<CompareSelection | null> => ipcRenderer.invoke('comparePages:choose', side),
+  compareOpenOriginal: (side: CompareSide, request: EditCopyOriginalRequest): Promise<CompareSelection & { pageIndex: number }> =>
+    ipcRenderer.invoke('comparePages:openOriginal', side, request),
   comparePages: (request: ComparePageRequest): Promise<ComparePageResult> => ipcRenderer.invoke('comparePages:read', request),
   compareRange: (request: CompareRangeRequest): Promise<CompareRangeResult> => ipcRenderer.invoke('comparePages:range', request),
   revisionCancel: (): Promise<{ cancelled: boolean }> => ipcRenderer.invoke('revision:cancel'),
@@ -143,6 +149,8 @@ const api = {
     ipcRenderer.invoke('documentIntelligence:listTools'),
   docIntelChooseFile: (): Promise<{ path: string; name: string } | null> =>
     ipcRenderer.invoke('documentIntelligence:chooseFile'),
+  docIntelOpenOriginal: (request: EditCopyOriginalRequest): Promise<{ path: string; name: string; pageIndex: number }> =>
+    ipcRenderer.invoke('documentIntelligence:openOriginal', request),
   docIntelChooseSave: (payload: { suggestedName?: string; format?: string; sourcePath?: string }): Promise<{ path: string; name: string; exists: boolean } | null> =>
     ipcRenderer.invoke('documentIntelligence:chooseSave', payload),
   docIntelRevealFile: (filePath: string): Promise<{ ok: boolean; path?: string; error?: string }> =>
@@ -155,6 +163,8 @@ const api = {
   /** Professional PDF Production Platform IPC surface (M121-M135). */
   productionChooseFile: (): Promise<{ path: string; name: string; sha256: string } | null> =>
     ipcRenderer.invoke('production:chooseFile'),
+  productionOpenOriginal: (request: EditCopyOriginalRequest): Promise<{ path: string; name: string; sha256: string }> =>
+    ipcRenderer.invoke('production:openOriginal', request),
   productionChooseFiles: (): Promise<Array<{ path: string; name: string; sha256: string }>> =>
     ipcRenderer.invoke('production:chooseFiles'),
   productionChooseSave: (payload?: { suggestedName?: string; sourcePath?: string }): Promise<{ path: string; name: string; exists: boolean } | null> =>
@@ -187,6 +197,8 @@ const api = {
   /** Split PDF IPC surface (NAV-05). */
   splitPdfChoosePdf: (): Promise<SplitPdfSelection | null> =>
     ipcRenderer.invoke('splitPdf:choosePdf'),
+  splitPdfOpenOriginal: (request: EditCopyOriginalRequest): Promise<SplitPdfSelection> =>
+    ipcRenderer.invoke('splitPdf:openOriginal', request),
   splitPdfChooseOutputDir: (): Promise<SplitOutputDirSelection | null> =>
     ipcRenderer.invoke('splitPdf:chooseOutputDir'),
   splitPdfPreview: (payload: {
@@ -312,6 +324,8 @@ const api = {
     ipcRenderer.invoke('imageCopy:save', sourceId, request, previewId),
 
   formCopyOpen: (): Promise<FormCopySelection | null> => ipcRenderer.invoke('formCopy:open'),
+  formCopyOpenOriginal: (request: EditCopyOriginalRequest): Promise<FormCopySelection & { pageIndex: number; sha256: string }> =>
+    ipcRenderer.invoke('formCopy:openOriginal', request),
   pasteSources: (): Promise<string[]> => ipcRenderer.invoke('clipboard:pasteSources'),
   printBinder: (spec: unknown): Promise<PrintBinderResult> => ipcRenderer.invoke('print:binder', spec),
   printPreflightPrepare: (spec: unknown): Promise<PrintPrepareResult> => ipcRenderer.invoke('print:preflight_prepare', spec),
@@ -436,6 +450,8 @@ const api = {
 
   /** Author a fillable PDF. Main picks the source and the output; the renderer holds opaque handles only. */
   formAuthorChoose: (): Promise<FormAuthorSelection | null> => ipcRenderer.invoke('formAuthor:choose'),
+  formAuthorOpenOriginal: (request: EditCopyOriginalRequest): Promise<FormAuthorSelection & { pageIndex: number }> =>
+    ipcRenderer.invoke('formAuthor:openOriginal', request),
   /** One-based physical page: bounded raster, displayed size and document digest. */
   formAuthorInspect: (sourceId: string, pageNumber: number): Promise<FormAuthorInspection> =>
     ipcRenderer.invoke('formAuthor:inspect', sourceId, pageNumber),
@@ -449,6 +465,8 @@ const api = {
   formAuthorClose: (sourceId: string): Promise<void> => ipcRenderer.invoke('formAuthor:close', sourceId),
 
   extractPagesOpen: (mode?: 'extract' | 'crop' | 'searchable' | 'redact'): Promise<ExtractSelection | null> => ipcRenderer.invoke('extractPages:open', mode),
+  extractPagesOpenOriginal: (request: EditCopyOriginalRequest, mode?: 'extract' | 'crop' | 'searchable' | 'redact'): Promise<ExtractSelection & { pageIndex: number }> =>
+    ipcRenderer.invoke('extractPages:openOriginal', request, mode),
   extractPagesInfo: (sourceId: string): Promise<ExtractInfo> => ipcRenderer.invoke('extractPages:info', sourceId),
   extractPagesClose: (sourceId: string): Promise<void> => ipcRenderer.invoke('extractPages:close', sourceId),
   extractPagesInvalidate: (sourceId: string): Promise<void> => ipcRenderer.invoke('extractPages:invalidate', sourceId),
@@ -701,6 +719,8 @@ const api = {
 
   nativeEditorChoosePdf: (): Promise<{ sourceId: string; name: string } | null> =>
     ipcRenderer.invoke('nativeEditor:choosePdf'),
+  nativeEditorOpenOriginal: (request: EditCopyOriginalRequest): Promise<{ sourceId: string; name: string; pageIndex: number; sha256: string }> =>
+    ipcRenderer.invoke('nativeEditor:openOriginal', request),
   nativeEditorChooseImage: (sourceId: string): Promise<{ imageId: string; name: string; sha256: string } | null> =>
     ipcRenderer.invoke('nativeEditor:chooseImage', sourceId),
   nativeEditorInspect: (sourceId: string, pageIndex: number, expectedSha256?: string, scale?: number): Promise<NativeEditorInspectResult> =>

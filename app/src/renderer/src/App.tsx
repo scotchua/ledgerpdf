@@ -12,6 +12,7 @@ import { BinderFindPanel } from './components/BinderFindPanel'
 import { EditCopyWorkspace } from './components/EditCopyWorkspace'
 import { NativeEditorWorkspace } from './components/NativeEditor/NativeEditorWorkspace'
 import { binderPageOriginal, reboundPageChoice } from './edit-copy-original'
+import type { EditCopyOriginalRequest } from '../../shared/edit-copy'
 import { NativeNoteWorkspace } from './components/NativeNoteWorkspace'
 import { CommentReplyWorkspace } from './components/CommentReplyWorkspace'
 import { commentReplyTarget, type CommentReplyTarget } from './comment-reply-target'
@@ -1390,6 +1391,7 @@ export default function App(): React.JSX.Element {
         return res?.result?.pngDataUrl ?? res?.pngDataUrl ?? ''
       },
       chooseFile: () => window.wpt.docIntelChooseFile(),
+      openOriginal: (request) => window.wpt.docIntelOpenOriginal(request),
       chooseSave: (opts) => window.wpt.docIntelChooseSave(opts),
       revealFile: (filePath) => window.wpt.docIntelRevealFile(filePath)
     }),
@@ -1425,7 +1427,7 @@ export default function App(): React.JSX.Element {
   }, [formCopyOpen, editCopyOpen, compareOpen, accessibilityOpen, documentPropertiesOpen, extractOpen, grandTotalOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
 
   const runPdfTool = useCallback(async (kind: 'sanitize' | 'compress' | 'ocr' | 'pages' | 'stamp' | 'table',
-    options?: StampCopyOptions | { page: number }) => {
+    options?: (StampCopyOptions & { original?: EditCopyOriginalRequest }) | { page: number; original?: EditCopyOriginalRequest }) => {
     try {
       const res = await window.wpt.pdfToolsRun(kind, options)
       if (!res) return
@@ -1444,7 +1446,9 @@ export default function App(): React.JSX.Element {
       }
       else setStatus(`Saved page images to ${output}.`)
     } catch (e) {
-      setStatus(`PDF tool stopped: ${(e as Error).message}`)
+      const raw = e instanceof Error ? e.message : String(e)
+      const cleaned = raw.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '').trim()
+      setStatus(`PDF tool stopped: ${cleaned || raw}`)
     }
   }, [])
 
@@ -5111,7 +5115,7 @@ export default function App(): React.JSX.Element {
         onAddFigure={() => void addFindFigure()}
         onSelect={(hit) => void activateFindHit(hit)} onStep={stepFindHit} onStop={stopFind} onClose={closeFind} />}
 
-      {compareOpen && <ComparePagesWorkspace onClose={() => setCompareOpen(false)} />}
+      {compareOpen && <ComparePagesWorkspace binderPage={binderPageOriginal(session, current?.id)} onClose={() => setCompareOpen(false)} />}
       {docIntelOpen && (
         <div
           role="dialog"
@@ -5121,11 +5125,7 @@ export default function App(): React.JSX.Element {
         >
           <DocumentIntelligenceWorkspace
             client={docIntelClient}
-            initialFilePath={
-              session.sources.find((s) => s.id === current?.source)?.path ??
-              session.sources[0]?.path ??
-              ''
-            }
+            binderPage={binderPageOriginal(session, current?.id)}
             activeBinderPageId={current?.id ?? pages[0]?.id ?? null}
             nativeTapes={(session.tapes ?? []).map((t) => ({
               id: t.id,
@@ -5190,10 +5190,10 @@ export default function App(): React.JSX.Element {
           />
         </div>
       )}
-      {accessibilityOpen && <PdfAccessibilityWorkspace onClose={() => setAccessibilityOpen(false)} />}
-      {productionOpen && <DocumentProductionWorkspace onClose={closeProduction} />}
-      {splitPdfOpen && <SplitPdfWorkspace onClose={closeSplitPdf} />}
-      {documentPropertiesOpen && <DocumentPropertiesWorkspace onClose={() => setDocumentPropertiesOpen(false)} />}
+      {accessibilityOpen && <PdfAccessibilityWorkspace binderPage={binderPageOriginal(session, current?.id)} onClose={() => setAccessibilityOpen(false)} />}
+      {productionOpen && <DocumentProductionWorkspace binderPage={binderPageOriginal(session, current?.id)} onClose={closeProduction} />}
+      {splitPdfOpen && <SplitPdfWorkspace binderPage={binderPageOriginal(session, current?.id)} onClose={closeSplitPdf} />}
+      {documentPropertiesOpen && <DocumentPropertiesWorkspace binderPage={binderPageOriginal(session, current?.id)} onClose={() => setDocumentPropertiesOpen(false)} />}
 
       {reviewOpen && (
         <ReviewCenter
@@ -5575,10 +5575,16 @@ export default function App(): React.JSX.Element {
       </footer>
       {shortcutsOpen && <ShortcutsDialog isMac={window.wpt.platform === 'darwin'}
         onClose={() => setShortcutsOpen(false)} />}
-      {stampCopyOpen && <StampCopyDialog onClose={() => setStampCopyOpen(false)}
-        onRun={(options: StampCopyOptions) => { setStampCopyOpen(false); void runPdfTool('stamp', options) }} />}
-      {tableExportOpen && <TableExportDialog onClose={() => setTableExportOpen(false)}
-        onRun={(page: number) => { setTableExportOpen(false); void runPdfTool('table', { page }) }} />}
+      {stampCopyOpen && <StampCopyDialog binderPage={binderPageOriginal(session, current?.id)} onClose={() => setStampCopyOpen(false)}
+        onRun={(options: StampCopyOptions, original?: EditCopyOriginalRequest) => {
+          setStampCopyOpen(false)
+          void runPdfTool('stamp', original ? { ...options, original } : options)
+        }} />}
+      {tableExportOpen && <TableExportDialog binderPage={binderPageOriginal(session, current?.id)} onClose={() => setTableExportOpen(false)}
+        onRun={(page: number, original?: EditCopyOriginalRequest) => {
+          setTableExportOpen(false)
+          void runPdfTool('table', original ? { page, original } : { page })
+        }} />}
       {locateChoices && <LocateOriginalDialog sources={locateChoices}
         onChoose={(id) => { setLocateChoices(null); void locateOriginal(id) }}
         onClose={() => setLocateChoices(null)} />}
@@ -5588,11 +5594,11 @@ export default function App(): React.JSX.Element {
       {noteCopyPage && <NativeNoteWorkspace page={noteCopyPage} onClose={() => setNoteCopyPage(null)} />}
       {highlightCopyPage && <TextHighlightWorkspace page={highlightCopyPage} onClose={() => setHighlightCopyPage(null)} />}
       {replyCopyTarget && <CommentReplyWorkspace target={replyCopyTarget} onClose={() => setReplyCopyTarget(null)} />}
-      {formCopyShown && <FormCopyWorkspace onClose={() => setFormCopyOpen(false)} />}
-      {formAuthorShown && <FormAuthorWorkspace adapter={formAuthorAdapter} onClose={() => setFormAuthorOpen(false)} />}
+      {formCopyShown && <FormCopyWorkspace binderPage={binderPageOriginal(session, current?.id)} onClose={() => setFormCopyOpen(false)} />}
+      {formAuthorShown && <FormAuthorWorkspace adapter={formAuthorAdapter} binderPage={binderPageOriginal(session, current?.id)} onClose={() => setFormAuthorOpen(false)} />}
       {extractOpen && (extractMode === 'redact'
-        ? <RedactionCopyWorkspace onClose={() => setExtractOpen(false)} />
-        : <ExtractPagesWorkspace initialMode={extractMode} onClose={() => setExtractOpen(false)} />)}
+        ? <RedactionCopyWorkspace binderPage={binderPageOriginal(session, current?.id)} onClose={() => setExtractOpen(false)} />
+        : <ExtractPagesWorkspace initialMode={extractMode} binderPage={binderPageOriginal(session, current?.id)} onClose={() => setExtractOpen(false)} />)}
       {grandTotalOpen && <TapeGrandTotal session={session} unplacedBuffer={activeTape ? tapeBuffer : ''}
         onClose={() => setGrandTotalOpen(false)} />}
       {printPreflight && (
@@ -5647,6 +5653,6 @@ export default function App(): React.JSX.Element {
         />
       )}
     </div>
-    {nativeEditorOpen && <NativeEditorWorkspace onClose={() => setNativeEditorOpen(false)} />}
+    {nativeEditorOpen && <NativeEditorWorkspace binderPage={binderPageOriginal(session, current?.id)} onClose={() => setNativeEditorOpen(false)} />}
   </>
 }

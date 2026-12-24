@@ -4,6 +4,7 @@ import { FORM_TEXT_LIMIT, fieldValueText, valuesMatchFormRequest } from '../../.
 import type { FormBatchChange, FormBatchPlan, FormBatchPreview, FormCalcPreviewResult,
   FormCopyField, FormCopyFields, FormCopySelection } from '../../../shared/form-copy'
 import type { FormDateFormat, FormFormatSpec } from '../../../shared/form-author'
+import type { BinderPageOriginal } from '../edit-copy-original'
 
 interface QueuedField extends FormBatchChange {
   label: string; kind: FormCopyField['kind']; before: string | boolean; options?: FormCopyField['options']
@@ -15,7 +16,9 @@ function queueKey(item: Pick<FormBatchChange, 'page_index' | 'field_id'>): strin
 
 function imageUrl(png: string): string { return `data:image/png;base64,${png}` }
 function message(error: unknown): string {
-  return error instanceof Error && error.message ? error.message : 'This form could not be read. Choose the PDF again.'
+  if (!(error instanceof Error) || !error.message) return 'This form could not be read. Choose the PDF again.'
+  const cleaned = error.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '').trim()
+  return cleaned || 'This form could not be read. Choose the PDF again.'
 }
 function location(rect: FormCopyField['rect']): string {
   return `${Math.round(rect[0] * 100)}% from left, ${Math.round(rect[1] * 100)}% from top`
@@ -37,7 +40,7 @@ function shown(value: string | boolean, options?: FormCopyField['options']): str
   return fieldValueText('text', value, options)
 }
 
-export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.JSX.Element {
+export function FormCopyWorkspace({ binderPage = null, onClose }: { binderPage?: BinderPageOriginal | null; onClose: () => void }): React.JSX.Element {
   const dialog = useRef<HTMLElement>(null)
   const chooser = useRef<HTMLButtonElement>(null)
   const editor = useRef<HTMLInputElement | HTMLSelectElement>(null)
@@ -48,6 +51,7 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
   const generation = useRef(0)
   const sourceHash = useRef<string | null>(null)
   const sourceRef = useRef<FormCopySelection | null>(null)
+  const initialBinderPageRef = useRef(binderPage)
   const queuedFocus = useRef<QueuedField | null>(null)
   const jumpTargetName = useRef<string | null>(null)
   const jumpHops = useRef(0)
@@ -224,15 +228,58 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [source, pageIndex])
 
+  useEffect(() => {
+    const initial = initialBinderPageRef.current
+    if (!initial) return
+    if (!initial.available) {
+      setNotice(initial.reason)
+      return
+    }
+    const run = ++generation.current
+    setChoosing(true)
+    setError('')
+    setNotice('')
+    void (async () => {
+      try {
+        const opened = await window.wpt.formCopyOpenOriginal(initial.request)
+        if (run !== generation.current) {
+          void window.wpt.formCopyClose(opened.sourceId).catch(() => {})
+          return
+        }
+        sourceHash.current = opened.sha256
+        setSource({ sourceId: opened.sourceId, name: opened.name })
+        setPageIndex(opened.pageIndex)
+        setPageDraft(String(opened.pageIndex + 1))
+        setPageCount(null)
+        setListing(null)
+        setFieldId(null)
+        setValue('')
+        setSaved(null)
+        setQueue([])
+        setOverrides({})
+        setResetOverrides([])
+        setOverrideInput('')
+      } catch (reason) {
+        if (run === generation.current) setNotice(message(reason))
+      } finally {
+        if (run === generation.current) setChoosing(false)
+      }
+    })()
+  }, [])
+
   const choose = async (): Promise<void> => {
-    if (working) return
+    if (saving) return
     invalidate()
     jumpTargetName.current = null
     const run = ++generation.current
     setChoosing(true)
     try {
       const picked = await window.wpt.formCopyOpen()
-      if (run !== generation.current || !picked) return
+      if (!picked) return
+      if (run !== generation.current) {
+        void window.wpt.formCopyClose(picked.sourceId).catch(() => {})
+        return
+      }
       sourceHash.current = null
       setSource(picked)
       setPageIndex(0)
@@ -472,7 +519,7 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
         <button ref={doneButton} type="button" onClick={close}>Done</button>
       </div> : <>
         <div className="form-copy-source">
-          <button ref={chooser} type="button" onClick={() => void choose()} disabled={working}>
+          <button ref={chooser} type="button" onClick={() => void choose()} disabled={saving}>
             {source ? 'Choose another PDF…' : 'Choose a PDF form…'}</button>
           <span>{source?.name ?? 'Select an on-disk PDF with native form fields.'}</span>
         </div>
@@ -682,6 +729,7 @@ export function FormCopyWorkspace({ onClose }: { onClose: () => void }): React.J
             </div>
           </section>}
         </>}
+        {!source && notice && <p className="form-copy-notice" role="status">{notice}</p>}
         {error && <p className="form-copy-error" role="alert">{error}</p>}
         <footer className="form-copy-foot">Tab moves between controls. Escape closes this workspace. Saving creates a separate PDF.</footer>
       </>}

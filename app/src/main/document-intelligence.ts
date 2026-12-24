@@ -33,6 +33,12 @@ import {
   MCP_TOOL_INPUT_SCHEMAS,
   type DocumentIntelligenceToolName
 } from '../shared/document-intelligence/mcp-contracts'
+import {
+  isApplicationPrivateOriginal,
+  reverifyOpenDocumentOriginal,
+  verifyOpenDocumentOriginal,
+  type VerifiedOpenDocument
+} from './open-document-original'
 
 export interface DocIntelMainDependencies {
   assertTrusted: (event: IpcMainInvokeEvent) => void
@@ -43,12 +49,17 @@ export interface DocIntelMainDependencies {
   defaultDir?: () => Promise<string | undefined>
   hiddenDevTest?: boolean
   revealPath?: (target: string) => void
+  /** Person-opened binder original grant check (no agent roots or agent-pushed sources). */
+  authorizeOriginal?: (path: string) => string
+  /** The open binder's private de-marked sibling, held by the main process. */
+  isActiveWorkingCopy?: (canonical: string) => boolean
 }
 
 interface FileIdentity {
   canonical: string
   dev: bigint
   ino: bigint
+  openOriginal?: VerifiedOpenDocument
 }
 
 interface WindowGrants {
@@ -65,9 +76,12 @@ export function registerDocumentIntelligenceIpc({
   readApprovedRoots,
   defaultDir,
   hiddenDevTest = false,
-  revealPath = (target: string) => { shell.showItemInFolder(target) }
+  revealPath = (target: string) => { shell.showItemInFolder(target) },
+  authorizeOriginal,
+  isActiveWorkingCopy
 }: DocIntelMainDependencies): void {
   const grantsByWindow = new WeakMap<WebContents, WindowGrants>()
+  const choices = new WeakMap<WebContents, number>()
 
   function getGrants(sender: WebContents): WindowGrants {
     let g = grantsByWindow.get(sender)
@@ -78,15 +92,26 @@ export function registerDocumentIntelligenceIpc({
     return g
   }
 
-  /** Re-verify `(dev, ino)` identity of granted single files before each engine invocation. */
+  /** Re-verify `(dev, ino)` identity (and open-original digest/grant) of granted single files before each engine invocation. */
   async function verifiedSelectedFiles(sender: WebContents): Promise<string[]> {
     const g = getGrants(sender)
     const valid: string[] = []
     for (const [key, ident] of g.selectedFiles.entries()) {
       try {
+        if (ident.openOriginal) {
+          await reverifyOpenDocumentOriginal(ident.openOriginal, { authorizeOriginal, isActiveWorkingCopy })
+          valid.push(ident.canonical)
+          continue
+        }
         const liveCanon = await realpath(ident.canonical)
         const liveStat = await stat(liveCanon, { bigint: true })
-        if (liveCanon === ident.canonical && liveStat.isFile() && liveStat.dev === ident.dev && liveStat.ino === ident.ino) {
+        if (
+          liveCanon === ident.canonical &&
+          liveStat.isFile() &&
+          liveStat.dev === ident.dev &&
+          liveStat.ino === ident.ino &&
+          !isApplicationPrivateOriginal(ident.canonical, liveCanon, isActiveWorkingCopy)
+        ) {
           valid.push(ident.canonical)
         } else {
           g.selectedFiles.delete(key)
@@ -111,6 +136,8 @@ export function registerDocumentIntelligenceIpc({
 
   ipcMain.handle('documentIntelligence:chooseFile', async (event) => {
     assertTrusted(event)
+    const choice = (choices.get(event.sender) ?? 0) + 1
+    choices.set(event.sender, choice)
     let chosenRaw: string | null = null
     if (hiddenDevTest && process.env.WPT_DEV_DOCINTEL_FILE) {
       chosenRaw = process.env.WPT_DEV_DOCINTEL_FILE
@@ -136,11 +163,46 @@ export function registerDocumentIntelligenceIpc({
     const canonical = await realpath(chosen)
     const info = await stat(canonical, { bigint: true })
     if (!info.isFile()) throw new Error('Choose a readable regular file.')
+    if (isApplicationPrivateOriginal(chosen, canonical, isActiveWorkingCopy)) {
+      throw new Error('Choose an ordinary saved document, not a binder working copy or temporary draft.')
+    }
+    assertTrusted(event)
+    if (choices.get(event.sender) !== choice) {
+      throw new Error('The document selection changed. Choose it again.')
+    }
     const g = getGrants(event.sender)
     // DI-018 FIX: Authorize ONLY the exact chosen file — NEVER add path.dirname(canonical)!
     g.selectedFiles.set(canonical, { canonical, dev: info.dev, ino: info.ino })
     return { path: canonical, name: path.basename(canonical) }
   })
+
+  ipcMain.handle(
+    'documentIntelligence:openOriginal',
+    async (event, raw: unknown): Promise<{ path: string; name: string; pageIndex: number }> => {
+      assertTrusted(event)
+      const choice = (choices.get(event.sender) ?? 0) + 1
+      choices.set(event.sender, choice)
+      const verified = await verifyOpenDocumentOriginal(raw, { authorizeOriginal, isActiveWorkingCopy })
+      await reverifyOpenDocumentOriginal(verified, { authorizeOriginal, isActiveWorkingCopy })
+      assertTrusted(event)
+      if (choices.get(event.sender) !== choice) {
+        throw new Error('The document selection changed. Choose it again.')
+      }
+      const g = getGrants(event.sender)
+      // Read-only grant for this single file only — never grants its parent folder or any output path.
+      g.selectedFiles.set(verified.canonical, {
+        canonical: verified.canonical,
+        dev: verified.dev,
+        ino: verified.ino,
+        openOriginal: verified
+      })
+      return {
+        path: verified.canonical,
+        name: path.basename(verified.chosen),
+        pageIndex: verified.sourceIndex
+      }
+    }
+  )
 
   ipcMain.handle('documentIntelligence:chooseSave', async (event, payload: unknown) => {
     assertTrusted(event)
@@ -171,6 +233,9 @@ export function registerDocumentIntelligenceIpc({
     }
 
     const canonicalTarget = await canonicalizeTarget(targetRaw)
+    if (isApplicationPrivateOriginal(canonicalTarget, canonicalTarget, isActiveWorkingCopy)) {
+      throw new Error('Choose an ordinary destination outside LedgerPDF’s private working files.')
+    }
     const g = getGrants(event.sender)
     if (g.selectedFiles.has(canonicalTarget)) {
       throw new Error('Choose a new destination file; original source documents cannot be overwritten in place.')
@@ -190,7 +255,8 @@ export function registerDocumentIntelligenceIpc({
     const canonical = await realpath(path.resolve(raw))
     const g = getGrants(event.sender)
     const roots = await readApprovedRoots()
-    const inOutput = g.selectedOutputs.has(canonical) || g.selectedFiles.has(canonical)
+    const validFiles = await verifiedSelectedFiles(event.sender)
+    const inOutput = g.selectedOutputs.has(canonical) || validFiles.includes(canonical)
     const inRoot = roots.some((r) => {
       try {
         const rel = path.relative(path.resolve(r), canonical)

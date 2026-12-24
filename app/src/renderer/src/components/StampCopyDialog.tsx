@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
+import type { EditCopyOriginalRequest } from '../../../shared/edit-copy'
 import { dialogKeyHandler, focusReturnTarget } from '../dialog-focus'
+import type { BinderPageOriginal } from '../edit-copy-original'
 
 export interface StampCopyOptions {
   header?: { center?: string }
@@ -14,8 +16,9 @@ export interface StampCopyOptions {
  * PDF (usually the send-out copy). The original is never changed. Fields
  * {page}, {pages} and {date} fill in per page.
  */
-export default function StampCopyDialog({ onRun, onClose }: {
-  onRun: (options: StampCopyOptions) => void
+export default function StampCopyDialog({ binderPage = null, onRun, onClose }: {
+  binderPage?: BinderPageOriginal | null
+  onRun: (options: StampCopyOptions, original?: EditCopyOriginalRequest) => void
   onClose: () => void
 }): React.JSX.Element {
   const [header, setHeader] = useState('')
@@ -57,7 +60,8 @@ export default function StampCopyDialog({ onRun, onClose }: {
   const batesOk = !bates.trim() || /^[A-Za-z0-9_-]{1,20}$/.test(bates.trim())
   const startOk = /^[1-9][0-9]{0,8}$/.test(batesStart)
   const anything = header.trim() || footer.trim() || watermark.trim() || bates.trim()
-  const run = (): void => {
+  const disabled = !anything || !batesOk || (!!bates.trim() && !startOk)
+  const run = (useOpenOriginal: boolean): void => {
     const options: StampCopyOptions = {}
     if (header.trim()) options.header = { center: header.trim() }
     const foot: NonNullable<StampCopyOptions['footer']> = {}
@@ -70,7 +74,7 @@ export default function StampCopyDialog({ onRun, onClose }: {
     }
     if (Object.keys(foot).length) options.footer = foot
     if (watermark.trim()) options.watermark = watermark.trim()
-    onRun(options)
+    onRun(options, useOpenOriginal && binderPage?.available ? binderPage.request : undefined)
   }
 
   return (
@@ -79,9 +83,11 @@ export default function StampCopyDialog({ onRun, onClose }: {
         aria-labelledby="stamp-copy-title" tabIndex={-1} onMouseDown={(e) => e.stopPropagation()}>
         <h2 id="stamp-copy-title">Header, footer and watermark</h2>
         <p className="lo-why">
-          Makes a new stamped copy of a PDF you choose next. The original is not changed.
-          Use {'{page}'}, {'{pages}'} and {'{date}'} in the text.
+          {binderPage?.available
+            ? `Makes a new stamped copy of ${binderPage.name}. The original is not changed. Use {page}, {pages} and {date} in the text.`
+            : 'Makes a new stamped copy of a PDF you choose next. The original is not changed. Use {page}, {pages} and {date} in the text.'}
         </p>
+        {binderPage && !binderPage.available && <p className="lo-note" role="status">{binderPage.reason}</p>}
         <label>Header <input ref={first} value={header} maxLength={200}
           onChange={(e) => setHeader(e.target.value)} placeholder="e.g. 2026 return, draft" /></label>
         <label>Footer <input value={footer} maxLength={200} onChange={(e) => setFooter(e.target.value)} /></label>
@@ -96,9 +102,20 @@ export default function StampCopyDialog({ onRun, onClose }: {
         {!batesOk && <p className="lo-note">Bates prefix: letters, digits, dash or underscore only.</p>}
         <div className="lo-foot">
           <button type="button" onClick={onClose}>Cancel</button>
-          <button type="button" disabled={!anything || !batesOk || (!!bates.trim() && !startOk)} onClick={run}>
-            Choose PDF…
-          </button>
+          {binderPage?.available ? (
+            <>
+              <button type="button" disabled={disabled} onClick={() => run(false)}>
+                Choose a different PDF…
+              </button>
+              <button type="button" disabled={disabled} onClick={() => run(true)}>
+                Save stamped copy…
+              </button>
+            </>
+          ) : (
+            <button type="button" disabled={disabled} onClick={() => run(false)}>
+              Choose PDF…
+            </button>
+          )}
         </div>
       </section>
     </div>

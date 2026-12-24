@@ -5,12 +5,15 @@ import { escapeCompareBidi, type ComparePageResult, type CompareSelection,
 import { CompareDocumentOverview, type DocumentOverview } from './CompareDocumentOverview'
 import { CompareRevisionWorkspace } from './CompareRevisionWorkspace'
 import { overviewCategory, overviewFlags } from './compare-document-categories'
+import type { BinderPageOriginal } from '../edit-copy-original'
 
 type CompareView = 'pair' | 'overview' | 'range-detail' | 'revision'
 const OVERVIEW_WINDOW_LIMIT = 200
 
 function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : 'These pages could not be compared. Choose the PDFs again.'
+  if (!(error instanceof Error)) return 'These pages could not be compared. Choose the PDFs again.'
+  const cleaned = error.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '').trim()
+  return cleaned || 'These pages could not be compared. Choose the PDFs again.'
 }
 
 function imageUrl(base64: string): string {
@@ -22,7 +25,7 @@ function pageNumber(draft: string, count: number): number | null {
   return Number.isInteger(value) && value >= 1 && value <= count ? value - 1 : null
 }
 
-export function ComparePagesWorkspace({ onClose }: { onClose: () => void }): React.JSX.Element {
+export function ComparePagesWorkspace({ binderPage = null, onClose }: { binderPage?: BinderPageOriginal | null; onClose: () => void }): React.JSX.Element {
   const dialog = useRef<HTMLElement>(null)
   const closeRef = useRef<() => void>(() => {})
   const beforeButton = useRef<HTMLButtonElement>(null)
@@ -30,6 +33,8 @@ export function ComparePagesWorkspace({ onClose }: { onClose: () => void }): Rea
   const returnPosition = useRef<number | null>(null)
   const overviewRunInFlight = useRef(false)
   const generation = useRef(0)
+  const sideGen = useRef<Record<CompareSide, number>>({ before: 0, after: 0 })
+  const initialBinderPageRef = useRef(binderPage)
   const [before, setBefore] = useState<CompareSelection | null>(null)
   const [after, setAfter] = useState<CompareSelection | null>(null)
   const [beforePage, setBeforePage] = useState(0)
@@ -41,6 +46,7 @@ export function ComparePagesWorkspace({ onClose }: { onClose: () => void }): Rea
   const [result, setResult] = useState<ComparePageResult | null>(null)
   const [diffOpen, setDiffOpen] = useState(false)
   const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
   const [view, setView] = useState<CompareView>('pair')
   const [overview, setOverview] = useState<DocumentOverview | null>(null)
   const [overviewBusy, setOverviewBusy] = useState(false)
@@ -117,22 +123,52 @@ export function ComparePagesWorkspace({ onClose }: { onClose: () => void }): Rea
   }
   closeRef.current = close
 
+  useEffect(() => {
+    const initial = initialBinderPageRef.current
+    if (!initial) return
+    if (!initial.available) {
+      setNotice(initial.reason)
+      return
+    }
+    const sideRun = ++sideGen.current.before
+    setChoosing('before')
+    setError('')
+    setNotice('')
+    void (async () => {
+      try {
+        const opened = await window.wpt.compareOpenOriginal('before', initial.request)
+        if (sideRun !== sideGen.current.before) return
+        setBefore({ sourceId: opened.sourceId, name: opened.name, sha256: opened.sha256, pageCount: opened.pageCount })
+        setBeforePage(opened.pageIndex)
+        setBeforeDraft(String(opened.pageIndex + 1))
+      } catch (reason) {
+        if (sideRun === sideGen.current.before) setNotice(errorMessage(reason))
+      } finally {
+        if (sideRun === sideGen.current.before) setChoosing((prev) => (prev === 'before' ? null : prev))
+      }
+    })()
+    return () => {
+      ++sideGen.current.before
+      ++sideGen.current.after
+    }
+  }, [])
+
   const choose = async (side: CompareSide): Promise<void> => {
-    if (choosing) return
     invalidate()
     discardOverview()
+    setNotice('')
     if (view === 'range-detail') setView('overview')
-    const run = ++generation.current
+    const sideRun = ++sideGen.current[side]
     setChoosing(side)
     try {
       const picked = await window.wpt.compareChoose(side)
-      if (run !== generation.current || !picked) return
+      if (sideRun !== sideGen.current[side] || !picked) return
       if (side === 'before') { setBefore(picked); setBeforePage(0); setBeforeDraft('1') }
       else { setAfter(picked); setAfterPage(0); setAfterDraft('1') }
     } catch (reason) {
-      if (run === generation.current) setError(errorMessage(reason))
+      if (sideRun === sideGen.current[side]) setError(errorMessage(reason))
     } finally {
-      if (run === generation.current) setChoosing(null)
+      if (sideRun === sideGen.current[side]) setChoosing((prev) => (prev === side ? null : prev))
     }
   }
 
@@ -357,18 +393,19 @@ export function ComparePagesWorkspace({ onClose }: { onClose: () => void }): Rea
       </div>
       <div className="compare-choices">
         <section aria-label="Before PDF">
-          <div className="compare-file"><button ref={beforeButton} type="button" disabled={!!choosing}
-            onClick={() => void choose('before')}>Choose before PDF…</button>
+          <div className="compare-file"><button ref={beforeButton} type="button"
+            onClick={() => void choose('before')}>{before ? 'Choose different before PDF…' : 'Choose before PDF…'}</button>
             <strong><bdi dir="auto">{before ? escapeCompareBidi(before.name) : 'No PDF selected'}</bdi></strong></div>
           {view === 'pair' && pageControl('before', before, beforePage, beforeDraft)}
         </section>
         <section aria-label="After PDF">
-          <div className="compare-file"><button type="button" disabled={!!choosing}
-            onClick={() => void choose('after')}>Choose after PDF…</button>
+          <div className="compare-file"><button type="button"
+            onClick={() => void choose('after')}>{after ? 'Choose different after PDF…' : 'Choose after PDF…'}</button>
             <strong><bdi dir="auto">{after ? escapeCompareBidi(after.name) : 'No PDF selected'}</bdi></strong></div>
           {view === 'pair' && pageControl('after', after, afterPage, afterDraft)}
         </section>
       </div>
+      {notice && <p className="compare-limits" role="status">{notice}</p>}
       {view === 'pair' && <div className="compare-command">
         <span>{before && after ? before.sha256 === after.sha256 ? 'Same PDF revision selected' : 'Different PDF revisions selected'
           : 'Choose both PDFs to compare pages.'}</span>

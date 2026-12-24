@@ -17,6 +17,12 @@ import {
   buildWorkflowRunArgs
 } from '../../../shared/production-ui-payloads'
 import './DocumentProductionWorkspace.css'
+import type { BinderPageOriginal } from '../edit-copy-original'
+
+function cleanProdError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err)
+  return raw.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '').trim() || 'Could not open this PDF.'
+}
 
 interface SelectedFile {
   path: string
@@ -83,6 +89,7 @@ const TAB_LABELS: Record<ProductionTab, string> = {
 }
 
 export interface DocumentProductionWorkspaceProps {
+  binderPage?: BinderPageOriginal | null
   onClose: () => void
 }
 
@@ -163,8 +170,10 @@ function ResultSummaryCard({ title, data }: { title: string; data: Record<string
   )
 }
 
-export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorkspaceProps): React.ReactElement {
+export function DocumentProductionWorkspace({ binderPage = null, onClose }: DocumentProductionWorkspaceProps): React.ReactElement {
   const closeBtnRef = useRef<HTMLButtonElement | null>(null)
+  const choiceSeqRef = useRef(0)
+  const initialBinderPageRef = useRef(binderPage)
   const [tab, setTab] = useState<ProductionTab>('optimize')
   const [prefs, setPrefs] = useState<ProductionPreferences>(DEFAULT_PRODUCTION_PREFS)
   const [source, setSource] = useState<SelectedFile | null>(null)
@@ -305,30 +314,53 @@ export function DocumentProductionWorkspace({ onClose }: DocumentProductionWorks
   const undoMarks = useCallback(() => setMarksCursor((c) => Math.max(0, c - 1)), [])
   const redoMarks = useCallback(() => setMarksCursor((c) => Math.min(marksHistory.length - 1, c + 1)), [marksHistory.length])
 
+  useEffect(() => {
+    const initial = initialBinderPageRef.current
+    if (!initial) return
+    if (!initial.available) {
+      setStatusMsg({ kind: 'info', text: initial.reason })
+      return
+    }
+    const seq = ++choiceSeqRef.current
+    void (async () => {
+      try {
+        const opened = await window.wpt.productionOpenOriginal(initial.request)
+        if (seq !== choiceSeqRef.current) return
+        setSource(opened)
+        setStatusMsg({ kind: 'info', text: `Loaded ${opened.name} (SHA-256 ${opened.sha256.slice(0, 12)}…)` })
+      } catch (e) {
+        if (seq === choiceSeqRef.current) setStatusMsg({ kind: 'info', text: cleanProdError(e) })
+      }
+    })()
+    return () => {
+      choiceSeqRef.current += 1
+    }
+  }, [])
+
   const pickSource = useCallback(async () => {
+    const seq = ++choiceSeqRef.current
     try {
       const chosen = await window.wpt.productionChooseFile()
-      if (chosen) {
-        setSource(chosen)
-        setStatusMsg({ kind: 'info', text: `Loaded ${chosen.name} (SHA-256 ${chosen.sha256.slice(0, 12)}…)` })
-      }
+      if (seq !== choiceSeqRef.current || !chosen) return
+      setSource(chosen)
+      setStatusMsg({ kind: 'info', text: `Loaded ${chosen.name} (SHA-256 ${chosen.sha256.slice(0, 12)}…)` })
     } catch (e) {
-      setStatusMsg({ kind: 'error', text: String(e) })
+      if (seq === choiceSeqRef.current) setStatusMsg({ kind: 'error', text: cleanProdError(e) })
     }
   }, [])
 
   const pickBatchFiles = useCallback(async () => {
+    const seq = ++choiceSeqRef.current
     try {
       const list = await window.wpt.productionChooseFiles()
-      if (list.length) {
-        setBatchFiles(list)
-        if (!source) setSource(list[0])
-        setStatusMsg({ kind: 'info', text: `Selected ${list.length} PDF file(s).` })
-      }
+      if (seq !== choiceSeqRef.current || !list.length) return
+      setBatchFiles(list)
+      setSource((prev) => prev ?? list[0])
+      setStatusMsg({ kind: 'info', text: `Selected ${list.length} PDF file(s).` })
     } catch (e) {
-      setStatusMsg({ kind: 'error', text: String(e) })
+      if (seq === choiceSeqRef.current) setStatusMsg({ kind: 'error', text: cleanProdError(e) })
     }
-  }, [source])
+  }, [])
 
   const pickOutput = useCallback(async (suggested = 'production-output.pdf') => {
     try {

@@ -1,12 +1,21 @@
-import { lstat } from 'node:fs/promises'
+import { lstat, realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
-import { BrowserWindow, ipcMain, type Dialog, type IpcMainInvokeEvent } from 'electron'
+import { BrowserWindow, ipcMain, type Dialog, type IpcMainInvokeEvent, type WebContents } from 'electron'
+import {
+  MAX_OPEN_ORIGINAL_BYTES,
+  isApplicationPrivateOriginal,
+  reverifyOpenDocumentOriginal,
+  verifyOpenDocumentOriginal,
+  type VerifiedOpenDocument
+} from './open-document-original'
 
 interface Dependencies {
   assertTrusted: (event: IpcMainInvokeEvent) => void
   runEngine: (command: unknown) => Promise<{ ok: boolean; error?: string; result?: unknown }>
   dialog: Pick<Dialog, 'showOpenDialog' | 'showSaveDialog'>
   hiddenDevTest: boolean
+  authorizeOriginal?: (path: string) => string
+  isActiveWorkingCopy?: (canonical: string) => boolean
 }
 
 type Slots = { left?: string; center?: string; right?: string }
@@ -38,8 +47,9 @@ function pickStampOptions(value: unknown): Record<string, unknown> {
   return out
 }
 
-export function registerPdfToolsIpc({ assertTrusted, runEngine, dialog, hiddenDevTest }: Dependencies): void {
+export function registerPdfToolsIpc({ assertTrusted, runEngine, dialog, hiddenDevTest, authorizeOriginal, isActiveWorkingCopy }: Dependencies): void {
   const pdfFilter = [{ name: 'PDF document', extensions: ['pdf'] }]
+  const choices = new WeakMap<WebContents, number>()
 
   ipcMain.handle('pdfTools:run', async (event, kind: unknown, options?: unknown) => {
     assertTrusted(event)
@@ -55,9 +65,33 @@ export function registerPdfToolsIpc({ assertTrusted, runEngine, dialog, hiddenDe
     // engine validates every value and refuses an empty stamp.
     const stampOptions = kind === 'stamp' ? pickStampOptions(options) : {}
     const parent = BrowserWindow.fromWebContents(event.sender)
+    const choice = (choices.get(event.sender) ?? 0) + 1
+    choices.set(event.sender, choice)
+    const assertCurrent = (): void => {
+      assertTrusted(event)
+      if (choices.get(event.sender) !== choice) {
+        throw new Error('The PDF selection changed. Choose it again.')
+      }
+    }
 
+    const rawOriginal =
+      options && typeof options === 'object' && 'original' in (options as Record<string, unknown>)
+        ? (options as { original?: unknown }).original
+        : undefined
+    let verified: VerifiedOpenDocument | null = null
     let source: string | null = null
-    if (hiddenDevTest && process.env.WPT_DEV_PDF_TOOLS_SOURCE) {
+    let canonicalSource: string | null = null
+
+    if (rawOriginal !== undefined) {
+      verified = await verifyOpenDocumentOriginal(rawOriginal, {
+        authorizeOriginal,
+        isActiveWorkingCopy,
+        maxBytes: MAX_OPEN_ORIGINAL_BYTES
+      })
+      assertCurrent()
+      source = verified.chosen
+      canonicalSource = verified.canonical
+    } else if (hiddenDevTest && process.env.WPT_DEV_PDF_TOOLS_SOURCE) {
       source = path.resolve(process.env.WPT_DEV_PDF_TOOLS_SOURCE)
     } else {
       const openResult = parent
@@ -67,6 +101,23 @@ export function registerPdfToolsIpc({ assertTrusted, runEngine, dialog, hiddenDe
       source = path.resolve(openResult.filePaths[0])
     }
     if (!source) return null
+    assertCurrent()
+
+    if (!canonicalSource) {
+      let info: Awaited<ReturnType<typeof stat>>
+      try {
+        canonicalSource = await realpath(source)
+        info = await stat(canonicalSource)
+      } catch {
+        throw new Error('Choose an available saved PDF.')
+      }
+      if (!info.isFile() || info.size > MAX_OPEN_ORIGINAL_BYTES || path.extname(source).toLowerCase() !== '.pdf' || path.extname(canonicalSource).toLowerCase() !== '.pdf') {
+        throw new Error('Choose a saved PDF up to 128 MiB.')
+      }
+      if (isApplicationPrivateOriginal(source, canonicalSource, isActiveWorkingCopy)) {
+        throw new Error('Choose an ordinary saved PDF, not a binder working copy or temporary draft.')
+      }
+    }
 
     if (kind === 'sanitize' || kind === 'compress' || kind === 'ocr' || kind === 'stamp') {
       const { dir, name } = path.parse(source)
@@ -86,10 +137,11 @@ export function registerPdfToolsIpc({ assertTrusted, runEngine, dialog, hiddenDe
         output = path.resolve(saveResult.filePath)
       }
       if (!output) return null
+      assertCurrent()
       if (path.extname(output).toLowerCase() !== '.pdf') {
         throw new Error('Choose a new file name ending in .pdf.')
       }
-      if (output === source) {
+      if (output === source || output === canonicalSource) {
         throw new Error('Choose a new file name; existing files are never replaced.')
       }
       try {
@@ -98,24 +150,36 @@ export function registerPdfToolsIpc({ assertTrusted, runEngine, dialog, hiddenDe
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
       }
+      if (verified) {
+        await reverifyOpenDocumentOriginal(verified, {
+          authorizeOriginal,
+          isActiveWorkingCopy,
+          maxBytes: MAX_OPEN_ORIGINAL_BYTES
+        })
+        assertCurrent()
+      }
       const cmd = { sanitize: 'sanitize_copy', compress: 'compress_copy', ocr: 'searchable_copy_batch', stamp: 'stamp_copy' }[kind]
-      const result = await runEngine({ ...stampOptions, cmd, path: source, output_path: output })
+      const result = await runEngine({ ...stampOptions, cmd, path: canonicalSource, output_path: output })
       if (!result.ok) throw new Error(result.error ?? 'The PDF tool failed.')
       return { kind, output, result: result.result }
     }
 
     if (kind === 'table') {
+      if (verified && (tablePage as number) > verified.pageCount) {
+        throw new Error(`Choose a page number from 1 to ${verified.pageCount}.`)
+      }
       const { dir, name } = path.parse(source)
       const xlsxFilter = [{ name: 'Excel workbook', extensions: ['xlsx'] }]
-      const options = { title: 'Save table as Excel', defaultPath: path.join(dir, `${name}-page${tablePage}.xlsx`), filters: xlsxFilter }
+      const saveOptions = { title: 'Save table as Excel', defaultPath: path.join(dir, `${name}-page${tablePage}.xlsx`), filters: xlsxFilter }
       let output: string | null = null
       if (hiddenDevTest && process.env.WPT_DEV_PDF_TOOLS_SAVE) {
         output = path.resolve(process.env.WPT_DEV_PDF_TOOLS_SAVE)
       } else {
-        const saveResult = parent ? await dialog.showSaveDialog(parent, options) : await dialog.showSaveDialog(options)
+        const saveResult = parent ? await dialog.showSaveDialog(parent, saveOptions) : await dialog.showSaveDialog(saveOptions)
         if (saveResult.canceled || !saveResult.filePath) return null
         output = path.resolve(saveResult.filePath)
       }
+      assertCurrent()
       if (path.extname(output).toLowerCase() !== '.xlsx') throw new Error('Choose a new file name ending in .xlsx.')
       try {
         await lstat(output)
@@ -123,13 +187,21 @@ export function registerPdfToolsIpc({ assertTrusted, runEngine, dialog, hiddenDe
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
       }
-      const result = await runEngine({ cmd: 'table_export', path: source, page: tablePage, output_path: output })
+      if (verified) {
+        await reverifyOpenDocumentOriginal(verified, {
+          authorizeOriginal,
+          isActiveWorkingCopy,
+          maxBytes: MAX_OPEN_ORIGINAL_BYTES
+        })
+        assertCurrent()
+      }
+      const result = await runEngine({ cmd: 'table_export', path: canonicalSource, page: tablePage, output_path: output })
       if (!result.ok) throw new Error(result.error ?? 'The table could not be exported.')
       return { kind, output, result: result.result }
     }
 
     // kind === 'pages'
-    const probeResult = await runEngine({ cmd: 'probe', path: source })
+    const probeResult = await runEngine({ cmd: 'probe', path: canonicalSource })
     if (!probeResult.ok) throw new Error(probeResult.error ?? 'Could not read the PDF.')
     // The engine replies with the probe beside ok, not inside result.
     const pages = (probeResult as { probe?: { pages?: unknown[] } }).probe?.pages
@@ -147,9 +219,18 @@ export function registerPdfToolsIpc({ assertTrusted, runEngine, dialog, hiddenDe
       folder = path.resolve(folderResult.filePaths[0])
     }
     if (!folder) return null
+    assertCurrent()
+    if (verified) {
+      await reverifyOpenDocumentOriginal(verified, {
+        authorizeOriginal,
+        isActiveWorkingCopy,
+        maxBytes: MAX_OPEN_ORIGINAL_BYTES
+      })
+      assertCurrent()
+    }
     // page_export takes 1-based page numbers.
     const pageIndices = Array.from({ length: count }, (_, i) => i + 1)
-    const result = await runEngine({ cmd: 'page_export', path: source, pages: pageIndices, format: 'png', output_dir: folder })
+    const result = await runEngine({ cmd: 'page_export', path: canonicalSource, pages: pageIndices, format: 'png', output_dir: folder })
     if (!result.ok) throw new Error(result.error ?? 'The PDF tool failed.')
     return { kind, output: folder, result: result.result }
   })

@@ -7,6 +7,11 @@ import { isEditCopyStagePath } from '../mcp/edit-copy-file'
 import { isPrivateWorkingPdf } from './persistence'
 import { ACCESSIBILITY_DEFAULT_LIMIT, ACCESSIBILITY_MAX_LIMIT, matchesAccessibilityWindow, pdfAccessibilityReportSchema,
   type PdfAccessibilitySelection } from '../shared/pdf-accessibility'
+import {
+  parseOpenDocumentOriginalRequest,
+  reverifyOpenDocumentOriginal,
+  verifyOpenDocumentOriginal
+} from './open-document-original'
 
 const MAX_BYTES = 128 * 1024 * 1024
 const CHANGED = 'ACCESSIBILITY_SOURCE_CHANGED'
@@ -25,10 +30,11 @@ interface Dependencies {
   runEngine: (command: unknown) => Promise<{ ok: boolean; error?: string; result?: unknown }>
   dialog: Pick<Dialog, 'showOpenDialog'>
   hiddenDevTest: boolean
+  authorizeOriginal?: (path: string) => string
   isActiveWorkingCopy: (canonical: string) => boolean
 }
 
-export function registerPdfAccessibilityIpc({ assertTrusted, runEngine, dialog, hiddenDevTest, isActiveWorkingCopy }: Dependencies): void {
+export function registerPdfAccessibilityIpc({ assertTrusted, runEngine, dialog, hiddenDevTest, authorizeOriginal, isActiveWorkingCopy }: Dependencies): void {
   const windows = new WeakMap<WebContents, WindowState>()
   let inspectionsRunning = 0
 
@@ -127,6 +133,50 @@ export function registerPdfAccessibilityIpc({ assertTrusted, runEngine, dialog, 
     const id = randomUUID()
     state.file = { ...original, chosen, id, pageCount: report.page_count }
     return { sourceId: id, name: path.basename(chosen), report }
+  })
+
+  ipcMain.handle('accessibility:openOriginal', async (event, raw: unknown): Promise<PdfAccessibilitySelection> => {
+    check(event)
+    const request = parseOpenDocumentOriginalRequest(raw)
+    const state = stateFor(event.sender)
+    const generation = ++state.generation
+    delete state.file
+    const current = (): void => {
+      check(event)
+      if (state.generation !== generation) throw new Error(CHANGED)
+    }
+    const verified = await verifyOpenDocumentOriginal(request, {
+      authorizeOriginal,
+      isActiveWorkingCopy,
+      maxBytes: MAX_BYTES
+    })
+    current()
+    const original = await revision(verified.chosen)
+    if (
+      original.canonical !== verified.canonical ||
+      original.dev !== verified.dev ||
+      original.ino !== verified.ino ||
+      original.sha256 !== verified.sha256
+    ) {
+      throw new Error(CHANGED)
+    }
+    current()
+    const startPage = Math.floor(verified.sourceIndex / ACCESSIBILITY_DEFAULT_LIMIT) * ACCESSIBILITY_DEFAULT_LIMIT
+    const report = await inspect(original, startPage, ACCESSIBILITY_DEFAULT_LIMIT)
+    current()
+    if (report.page_count !== verified.pageCount) throw new Error(CHANGED)
+    const latest = await revision(verified.chosen)
+    current()
+    if (!sameRevision(original, latest)) throw new Error(CHANGED)
+    await reverifyOpenDocumentOriginal(verified, {
+      authorizeOriginal,
+      isActiveWorkingCopy,
+      maxBytes: MAX_BYTES
+    })
+    current()
+    const id = randomUUID()
+    state.file = { ...original, chosen: verified.chosen, id, pageCount: report.page_count }
+    return { sourceId: id, name: path.basename(verified.chosen), report }
   })
 
   ipcMain.handle('accessibility:read', async (event, id: unknown, start: number, limit: number = ACCESSIBILITY_DEFAULT_LIMIT) => {

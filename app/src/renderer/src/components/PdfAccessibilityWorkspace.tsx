@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { PdfAccessibilityReport, PdfAccessibilitySelection } from '../../../shared/pdf-accessibility'
+import type { BinderPageOriginal } from '../edit-copy-original'
 
 type Selection = PdfAccessibilitySelection
 const PAGE_LIMIT = 10
@@ -16,6 +17,13 @@ function errorText(error: unknown): string {
   if (text.includes('ACCESSIBILITY_REPORT_INVALID'))
     return 'The inspection response could not be verified. Choose the PDF again.'
   return 'This PDF could not be inspected. Choose it again.'
+}
+
+function openOriginalErrorText(error: unknown): string {
+  const text = error instanceof Error ? error.message : ''
+  if (/ACCESSIBILITY_[A-Z_]+/.test(text)) return errorText(error)
+  const cleaned = text.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '').trim()
+  return cleaned || 'This binder page has no verified original PDF. Choose the PDF yourself.'
 }
 
 function presenceSignal(state: 'present' | 'absent' | 'unknown'): string {
@@ -54,7 +62,7 @@ function validPageReply(reply: PdfAccessibilityReport, selected: Selection, star
     reply.pages.every((page, index) => page.page_index === start + index)
 }
 
-export function PdfAccessibilityWorkspace({ onClose }: { onClose: () => void }): React.JSX.Element {
+export function PdfAccessibilityWorkspace({ binderPage = null, onClose }: { binderPage?: BinderPageOriginal | null; onClose: () => void }): React.JSX.Element {
   const dialog = useRef<HTMLElement>(null)
   const chooseButton = useRef<HTMLButtonElement>(null)
   const previousButton = useRef<HTMLButtonElement>(null)
@@ -63,6 +71,7 @@ export function PdfAccessibilityWorkspace({ onClose }: { onClose: () => void }):
   const closeRef = useRef<() => void>(() => {})
   const generation = useRef(0)
   const selectionRef = useRef<Selection | null>(null)
+  const initialBinderPageRef = useRef(binderPage)
   const choosingRef = useRef(false)
   const readingRef = useRef(false)
   const [selection, setSelection] = useState<Selection | null>(null)
@@ -70,6 +79,7 @@ export function PdfAccessibilityWorkspace({ onClose }: { onClose: () => void }):
   const [choosing, setChoosing] = useState(false)
   const [reading, setReading] = useState(false)
   const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
 
   const release = (selected: Selection | null): void => {
     if (selected) void window.wpt.accessibilityClose(selected.sourceId).catch(() => {})
@@ -137,6 +147,40 @@ export function PdfAccessibilityWorkspace({ onClose }: { onClose: () => void }):
     return () => document.removeEventListener('keydown', onKey, true)
   }, [])
 
+  useEffect(() => {
+    const initial = initialBinderPageRef.current
+    if (!initial) return
+    if (!initial.available) {
+      setNotice(initial.reason)
+      return
+    }
+    const run = ++generation.current
+    setChoosing(true)
+    setError('')
+    setNotice('')
+    void (async () => {
+      try {
+        const opened = await window.wpt.accessibilityOpenOriginal(initial.request)
+        if (run !== generation.current) {
+          release(opened)
+          return
+        }
+        if (opened.report.page_count < 1 ||
+            !validPageReply(opened.report, opened, opened.report.start_page_index)) {
+          release(opened)
+          throw new Error('ACCESSIBILITY_REPORT_INVALID')
+        }
+        selectionRef.current = opened
+        setSelection(opened)
+        setReport(opened.report)
+      } catch (cause) {
+        if (run === generation.current) setNotice(openOriginalErrorText(cause))
+      } finally {
+        if (run === generation.current) setChoosing(false)
+      }
+    })()
+  }, [])
+
   const choose = async (): Promise<void> => {
     if (choosingRef.current) return
     choosingRef.current = true
@@ -150,6 +194,7 @@ export function PdfAccessibilityWorkspace({ onClose }: { onClose: () => void }):
     setReading(false)
     setChoosing(true)
     setError('')
+    setNotice('')
     try {
       const picked = await window.wpt.accessibilityChoose()
       if (run !== generation.current) {
@@ -219,13 +264,14 @@ export function PdfAccessibilityWorkspace({ onClose }: { onClose: () => void }):
           <button type="button" className="pdf-accessibility-close" onClick={close}>Close</button>
         </header>
         <div className="pdf-accessibility-source">
-          <button type="button" ref={chooseButton} onClick={() => void choose()} disabled={choosing}>
+          <button type="button" ref={chooseButton} onClick={() => void choose()} disabled={choosingRef.current}>
             {selection ? 'Choose another PDF…' : 'Choose PDF…'}
           </button>
           {selection && <strong dir="auto" title={selection.name}>{selection.name}</strong>}
-          {choosing && <span role="status">Choosing PDF…</span>}
+          {choosing && <span role="status">Inspecting PDF…</span>}
         </div>
         <p className="pdf-accessibility-caveat">These signals do not establish reading order or accessibility compliance. Extractable text alone cannot tell whether a page is accessible.</p>
+        {notice && <p className="pdf-accessibility-notice" role="status">{notice}</p>}
         {error && <p className="pdf-accessibility-error" role="alert">{error}</p>}
         {selection && report && <>
           <div className="pdf-accessibility-summary">

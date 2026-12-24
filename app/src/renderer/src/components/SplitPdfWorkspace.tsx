@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { dialogKeyHandler } from '../dialog-focus'
+import type { BinderPageOriginal } from '../edit-copy-original'
 import type {
   SplitApplyResult,
   SplitMode,
@@ -9,8 +10,15 @@ import type {
   SplitPreviewDesktopResponse
 } from '../../../shared/split-pdf'
 
-export function SplitPdfWorkspace({ onClose }: { onClose: () => void }): React.JSX.Element {
+function cleanError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err)
+  return raw.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '').trim() || 'Could not open this PDF.'
+}
+
+export function SplitPdfWorkspace({ binderPage = null, onClose }: { binderPage?: BinderPageOriginal | null; onClose: () => void }): React.JSX.Element {
   const rootRef = useRef<HTMLDivElement>(null)
+  const choiceSeqRef = useRef(0)
+  const initialBinderPageRef = useRef(binderPage)
   const [selection, setSelection] = useState<SplitPdfSelection | null>(null)
   const [outDir, setOutDir] = useState<SplitOutputDirSelection | null>(null)
   const [mode, setMode] = useState<SplitMode>('bookmarks')
@@ -21,6 +29,7 @@ export function SplitPdfWorkspace({ onClose }: { onClose: () => void }): React.J
   const [result, setResult] = useState<SplitApplyResult | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
   const [handoffs, setHandoffs] = useState<SplitPdfHandoffView[]>([])
   const [handoffError, setHandoffError] = useState('')
   const [handoffConfirm, setHandoffConfirm] = useState<Record<string, boolean>>({})
@@ -71,8 +80,45 @@ export function SplitPdfWorkspace({ onClose }: { onClose: () => void }): React.J
     [onClose]
   )
 
-  const handleChoosePdf = async (): Promise<void> => {
+  useEffect(() => {
+    const initial = initialBinderPageRef.current
+    if (!initial) return
+    if (!initial.available) {
+      setNotice(initial.reason)
+      return
+    }
+    const seq = ++choiceSeqRef.current
+    setBusy(true)
     setError('')
+    setNotice('')
+    void (async () => {
+      try {
+        const opened = await window.wpt.splitPdfOpenOriginal(initial.request)
+        if (seq !== choiceSeqRef.current) {
+          void window.wpt.splitPdfClose(opened.grantId).catch(() => {})
+          return
+        }
+        setSelection(opened)
+        if (!opened.info.top_level_bookmarks.some((b) => b.page !== null)) {
+          setMode('every_n')
+        } else {
+          setMode('bookmarks')
+        }
+      } catch (err) {
+        if (seq === choiceSeqRef.current) setNotice(cleanError(err))
+      } finally {
+        if (seq === choiceSeqRef.current) setBusy(false)
+      }
+    })()
+    return () => {
+      choiceSeqRef.current += 1
+    }
+  }, [])
+
+  const handleChoosePdf = async (): Promise<void> => {
+    const seq = ++choiceSeqRef.current
+    setError('')
+    setNotice('')
     setResult(null)
     setPreview(null)
     setConfirmStrip(false)
@@ -80,7 +126,10 @@ export function SplitPdfWorkspace({ onClose }: { onClose: () => void }): React.J
     try {
       const picked = await window.wpt.splitPdfChoosePdf()
       if (!picked) return
-      if (selection?.grantId) void window.wpt.splitPdfClose(selection.grantId).catch(() => {})
+      if (seq !== choiceSeqRef.current) {
+        void window.wpt.splitPdfClose(picked.grantId).catch(() => {})
+        return
+      }
       setSelection(picked)
       if (!picked.info.top_level_bookmarks.some((b) => b.page !== null)) {
         setMode('every_n')
@@ -88,9 +137,9 @@ export function SplitPdfWorkspace({ onClose }: { onClose: () => void }): React.J
         setMode('bookmarks')
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
+      if (seq === choiceSeqRef.current) setError(cleanError(err))
     } finally {
-      setBusy(false)
+      if (seq === choiceSeqRef.current) setBusy(false)
     }
   }
 
@@ -200,9 +249,10 @@ export function SplitPdfWorkspace({ onClose }: { onClose: () => void }): React.J
         </header>
 
         <div className="split-pdf-controls">
+          {notice && <p className="split-pdf-meta" role="status">{notice}</p>}
           <div className="split-pdf-row">
-            <button type="button" className="split-pdf-choose-src" onClick={() => void handleChoosePdf()} disabled={busy}>
-              {selection ? `Source: ${selection.name}` : 'Choose PDF…'}
+            <button type="button" className="split-pdf-choose-src" onClick={() => void handleChoosePdf()}>
+              {selection ? `Source: ${selection.name} (Choose a different PDF…)` : 'Choose PDF…'}
             </button>
             <button type="button" className="split-pdf-choose-dir" onClick={() => void handleChooseOutDir()} disabled={busy}>
               {outDir ? `Folder: ${outDir.name}` : 'Choose output folder…'}

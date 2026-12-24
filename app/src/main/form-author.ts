@@ -10,8 +10,15 @@ import { formAuthorDraftFillSchema, formAuthorNativeApplySchema, formAuthorNativ
   type FormAuthorDraftFillResult, type FormAuthorField, type FormAuthorInspection,
   type FormAuthorNativePreview, type FormAuthorPlan, type FormAuthorPreview,
   type FormAuthorRaster, type FormAuthorSaved, type FormAuthorSelection } from '../shared/form-author'
-import { cleanupEditCopyStage, createEditCopyStage, isEditCopyStagePath, publishEditCopyStage,
+import { cleanupEditCopyStage, createEditCopyStage, publishEditCopyStage,
   sha256FileSync } from '../mcp/edit-copy-file'
+import {
+  isApplicationPrivateOriginal,
+  reverifyOpenDocumentOriginal,
+  reverifyOpenDocumentOriginalSync,
+  verifyOpenDocumentOriginal,
+  type VerifiedOpenDocument
+} from './open-document-original'
 
 const MAX_SOURCE_BYTES = 128 * 1024 * 1024
 
@@ -28,12 +35,15 @@ interface SourceGrant extends PickedPdf {
   /** The exact verified inputs main will hand to the engine at save time. */
   preview?: { plan: FormAuthorPlan; result: FormAuthorNativePreview }
   saving: boolean
+  openOriginal?: VerifiedOpenDocument
 }
 interface Dependencies {
   assertTrusted: (event: IpcMainInvokeEvent) => void
   runEngine: (command: unknown) => Promise<{ ok: boolean; error?: string; result?: unknown }>
   dialog: Pick<Dialog, 'showOpenDialog' | 'showSaveDialog'>
   hiddenDevTest: boolean
+  /** Person-opened binder original grant check (no agent roots or agent-pushed sources). */
+  authorizeOriginal?: (path: string) => string
   /** The open binder's private de-marked sibling, held by the main process. */
   isActiveWorkingCopy?: (canonical: string) => boolean
   /** Test seam; the production cleanup still pins the private directory. */
@@ -66,8 +76,7 @@ async function stillPicked(file: PickedPdf): Promise<boolean> {
 }
 
 function isApplicationPrivatePdf(file: PickedPdf, isActiveWorkingCopy?: (canonical: string) => boolean): boolean {
-  if (isActiveWorkingCopy?.(file.canonical)) return true
-  return [file.chosen, file.canonical].some(isEditCopyStagePath)
+  return isApplicationPrivateOriginal(file.chosen, file.canonical, isActiveWorkingCopy)
 }
 
 /** Engine failures are reduced to a code; raw text may contain a client path. */
@@ -328,7 +337,7 @@ async function destination(requested: string, source: SourceGrant): Promise<stri
 
 /** A person-selected static PDF and a fresh output, separate from the open binder. */
 export function registerFormAuthorIpc({ assertTrusted, runEngine, dialog, hiddenDevTest,
-  isActiveWorkingCopy, removeStage }: Dependencies): void {
+  authorizeOriginal, isActiveWorkingCopy, removeStage }: Dependencies): void {
   const sources = new WeakMap<WebContents, SourceGrant>()
   const choices = new WeakMap<WebContents, number>()
   const watched = new WeakSet<WebContents>()
@@ -362,6 +371,17 @@ export function registerFormAuthorIpc({ assertTrusted, runEngine, dialog, hidden
       throw refuse('Choose the saved PDF again.')
     if (!await stillPicked(source) || source.revoked || sources.get(event.sender) !== source)
       throw refuse('Choose the saved PDF again.', true)
+    if (source.openOriginal) {
+      try {
+        await reverifyOpenDocumentOriginal(source.openOriginal, {
+          authorizeOriginal,
+          isActiveWorkingCopy,
+          maxBytes: MAX_SOURCE_BYTES
+        })
+      } catch {
+        throw refuse('The selected PDF changed. Choose it again before authoring a form.', true)
+      }
+    }
     return source
   }
 
@@ -373,6 +393,17 @@ export function registerFormAuthorIpc({ assertTrusted, runEngine, dialog, hidden
       if (event.sender.isDestroyed?.() || source.revoked || sources.get(event.sender) !== source ||
           (generation !== undefined && source.generation !== generation) || (pin && source.preview !== pin))
         throw refuse('The form plan changed. Choose the PDF and preview again.', true)
+      if (source.openOriginal) {
+        try {
+          reverifyOpenDocumentOriginalSync(source.openOriginal, {
+            authorizeOriginal,
+            isActiveWorkingCopy,
+            maxBytes: MAX_SOURCE_BYTES
+          })
+        } catch {
+          throw refuse('The selected PDF changed. Choose it again before authoring a form.', true)
+        }
+      }
       const canonical = realpathSync.native(source.chosen)
       const info = statSync(canonical, { bigint: true })
       if (canonical !== source.canonical || !info.isFile() || info.dev !== source.dev ||
@@ -451,6 +482,65 @@ export function registerFormAuthorIpc({ assertTrusted, runEngine, dialog, hidden
     return { sourceId: grant.id, name: path.basename(chosen), page_count: grant.pageCount,
       source_sha256: grant.sha256 }
   })
+
+  ipcMain.handle(
+    'formAuthor:openOriginal',
+    async (event, raw: unknown): Promise<FormAuthorSelection & { pageIndex: number }> => {
+      assertTrusted(event)
+      watch(event.sender)
+      if (sources.get(event.sender)?.saving) throw refuse('Finish saving the current form first.')
+      const choice = (choices.get(event.sender) ?? 0) + 1
+      choices.set(event.sender, choice)
+      const verified = await verifyOpenDocumentOriginal(raw, {
+        authorizeOriginal,
+        isActiveWorkingCopy,
+        maxBytes: MAX_SOURCE_BYTES
+      })
+      const checked = extractInfoSchema.safeParse(
+        await engine({ cmd: 'extract_info', path: verified.canonical }, 'EXTRACT')
+      )
+      if (!checked.success) throw refuse('The PDF page count could not be verified. Choose it again.')
+      if (
+        checked.data.source_sha256 !== verified.sha256 ||
+        checked.data.page_count !== verified.pageCount
+      ) {
+        throw refuse('The original PDF has changed since it was added to the binder. Choose the PDF yourself.')
+      }
+      await reverifyOpenDocumentOriginal(verified, {
+        authorizeOriginal,
+        isActiveWorkingCopy,
+        maxBytes: MAX_SOURCE_BYTES
+      })
+      assertTrusted(event)
+      if (choices.get(event.sender) !== choice || sources.get(event.sender)?.saving) {
+        throw refuse('The PDF selection changed. Choose it again.')
+      }
+      const prior = sources.get(event.sender)
+      if (prior) retire(prior)
+      const grant: SourceGrant = {
+        chosen: verified.chosen,
+        canonical: verified.canonical,
+        dev: verified.dev,
+        ino: verified.ino,
+        id: randomUUID(),
+        sha256: checked.data.source_sha256,
+        pageCount: checked.data.page_count,
+        generation: 0,
+        revoked: false,
+        inspections: new Map(),
+        saving: false,
+        openOriginal: verified
+      }
+      sources.set(event.sender, grant)
+      return {
+        sourceId: grant.id,
+        name: path.basename(verified.chosen),
+        page_count: grant.pageCount,
+        source_sha256: grant.sha256,
+        pageIndex: verified.sourceIndex
+      }
+    }
+  )
 
   ipcMain.handle('formAuthor:close', (event, id: unknown): void => {
     assertTrusted(event)

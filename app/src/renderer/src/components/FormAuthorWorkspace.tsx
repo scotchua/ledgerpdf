@@ -12,6 +12,8 @@ import type {
   FormAcrobatCalcStatus
 } from '../../../shared/form-author'
 import { inTabOrder } from '../../../shared/form-tab-order'
+import type { EditCopyOriginalRequest } from '../../../shared/edit-copy'
+import type { BinderPageOriginal } from '../edit-copy-original'
 
 /** Top-left normalized rectangle: [left, top, width, height], each 0..1 of the physical page. */
 export type FormAuthorRect = [number, number, number, number]
@@ -67,6 +69,7 @@ export interface FormAuthorSaveResult { output: string }
 
 export interface FormAuthorAdapter {
   chooseSource(): Promise<FormAuthorSource | null>
+  openOriginal?(request: EditCopyOriginalRequest): Promise<FormAuthorSource & { pageIndex: number }>
   inspectPage(sourceId: string, pageIndex: number): Promise<FormAuthorPage>
   preview(sourceId: string, plan: FormAuthorPlan): Promise<FormAuthorPreview>
   draftFill?(
@@ -81,7 +84,11 @@ export interface FormAuthorAdapter {
   closeSource?(sourceId: string): Promise<void> | void
 }
 
-export interface FormAuthorWorkspaceProps { adapter: FormAuthorAdapter; onClose: () => void }
+export interface FormAuthorWorkspaceProps {
+  adapter: FormAuthorAdapter
+  binderPage?: BinderPageOriginal | null
+  onClose: () => void
+}
 
 type Axis = 'x' | 'y' | 'w' | 'h'
 interface PreviewState { plan: FormAuthorPlan; result: FormAuthorPreview }
@@ -128,7 +135,9 @@ const fmt = (n: number): string => String(Math.round(n * 10) / 10)
 const fmtInput = (n: number): string => String(Math.round(n * 100) / 100)
 const pct = (n: number): string => `${Math.round(n * 1000) / 10}%`
 function message(error: unknown): string {
-  return error instanceof Error && error.message ? error.message : 'This request could not be completed. Try again.'
+  if (!(error instanceof Error) || !error.message) return 'This request could not be completed. Try again.'
+  const cleaned = error.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '').trim()
+  return cleaned || 'This request could not be completed. Try again.'
 }
 function imageUrl(png: string): string { return `data:image/png;base64,${png}` }
 function describe(rect: FormAuthorRect): string {
@@ -307,9 +316,10 @@ const STYLES = `
 }
 `
 
-export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspaceProps): React.JSX.Element {
+export function FormAuthorWorkspace({ adapter, binderPage = null, onClose }: FormAuthorWorkspaceProps): React.JSX.Element {
   const adapterRef = useRef(adapter)
   adapterRef.current = adapter
+  const initialBinderPageRef = useRef(binderPage)
   const dialog = useRef<HTMLElement>(null)
   const chooser = useRef<HTMLButtonElement>(null)
   const addText = useRef<HTMLButtonElement>(null)
@@ -586,8 +596,62 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
     setNotice('Redid form edit.')
   }
 
+  useEffect(() => {
+    const initial = initialBinderPageRef.current
+    if (!initial) return
+    if (!initial.available) {
+      setNotice(initial.reason)
+      return
+    }
+    const openOriginal = adapterRef.current.openOriginal
+    if (!openOriginal) return
+    const run = ++opGen.current
+    setChoosing(true)
+    setError('')
+    setNotice('')
+    void (async () => {
+      try {
+        const opened = await openOriginal(initial.request)
+        if (run !== opGen.current) {
+          try { void Promise.resolve(adapterRef.current.closeSource?.(opened.sourceId)).catch(() => {}) } catch { /* ignore */ }
+          return
+        }
+        const prior = sourceRef.current
+        if (prior) { try { void Promise.resolve(adapterRef.current.closeSource?.(prior.sourceId)).catch(() => {}) } catch { /* ignore */ } }
+        discard()
+        ++inspectGen.current
+        tokenRef.current = null
+        pageSizes.current.clear()
+        pendingFocus.current = null
+        setSource({ sourceId: opened.sourceId, name: opened.name })
+        setPageIndex(opened.pageIndex)
+        setPageDraft(String(opened.pageIndex + 1))
+        setPageCount(null)
+        setPage(null)
+        setDrafts([])
+        setUndoStack([])
+        setRedoStack([])
+        setSelectedId(null)
+        setMultiIds(new Set())
+        setDraftMode(false)
+        setDraftValues({})
+        setDraftOverrides({})
+        setDraftResult(null)
+        setPreview(null)
+        setSaved(null)
+        setStale(false)
+        setNotice('')
+      } catch (reason) {
+        if (run === opGen.current) setNotice(message(reason))
+      } finally {
+        if (run === opGen.current) setChoosing(false)
+      }
+    })()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
   const choose = async (): Promise<void> => {
-    if (locked || previewing) return
+    if (saving || draftTesting || previewing) return
     const trigger = chooser.current
     const run = ++opGen.current
     setDraftTesting(false)
@@ -1143,7 +1207,7 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
         <button ref={doneButton} type="button" id="form-author-done" onClick={close}>Done</button>
       </div> : <>
         <div className="form-author-source">
-          <button ref={chooser} type="button" id="form-author-choose" onClick={() => void choose()} disabled={choosing || saving || previewing}>
+          <button ref={chooser} type="button" id="form-author-choose" onClick={() => void choose()} disabled={saving || previewing || draftTesting}>
             {choosing ? 'Choosing…' : source ? 'Choose another PDF…' : 'Choose a saved PDF…'}</button>
           <span data-testid="form-author-source-name">{source?.name ?? 'Select a saved PDF to add fillable fields to.'}</span>
         </div>
@@ -1718,6 +1782,7 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
             </div>
           </section>}
         </>}
+        {!source && notice && <p className="form-author-notice" role="status" data-testid="form-author-notice">{notice}</p>}
         {error && <p className="form-author-error" role="alert" data-testid="form-author-error">{error}</p>}
         <footer className="form-author-foot">Tab moves between controls. Ctrl/Cmd+Z undo, Ctrl/Cmd+D duplicate, Escape closes. Saving creates a separate PDF.</footer>
       </>}
