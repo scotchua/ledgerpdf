@@ -27,6 +27,8 @@ export function ExtractPagesWorkspace({ initialMode = 'extract', binderPage = nu
   const generation = useRef(0)
   const sourceRef = useRef<ExtractSelection | null>(null)
   const initialBinderPage = useRef(binderPage)
+  // A canceled picker leaves the binder page to open after all.
+  const [openAgain, setOpenAgain] = useState(0)
   const initialModeRef = useRef(initialMode)
   const closeRef = useRef<() => void>(() => {})
   const saveInFlight = useRef(false)
@@ -170,7 +172,7 @@ export function ExtractPagesWorkspace({ initialMode = 'extract', binderPage = nu
         if (run === generation.current) setChoosing(false)
       }
     })()
-  }, [])
+  }, [openAgain])
 
   const choose = async (): Promise<void> => {
     if (previewing || saving) return
@@ -178,7 +180,10 @@ export function ExtractPagesWorkspace({ initialMode = 'extract', binderPage = nu
     setChoosing(true); setError(''); setNotice('')
     try {
       const selected = await window.wpt.extractPagesOpen(mode)
-      if (!selected) return
+      if (!selected) {
+        if (!source && run === generation.current) setOpenAgain(n => n + 1)
+        return
+      }
       if (run !== generation.current) {
         void window.wpt.extractPagesClose(selected.sourceId).catch(() => {})
         return

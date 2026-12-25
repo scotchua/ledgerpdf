@@ -147,6 +147,7 @@ const onClose = () => {}
   assert.match(view.text(), /1 of 24 fields queued/)
   await view.click('Next page')
   await view.click('Choose another PDF')
+  await view.click('Continue without saving')
   picker.resolve(null)
   await view.act()
   second.resolve(page(1))
@@ -158,6 +159,13 @@ const onClose = () => {}
   // A chosen file does replace the work.
   picker = Promise.resolve({ sourceId: 'B', name: 'B.pdf' })
   await view.click('Choose another PDF')
+  assert.match(view.text(), /1 change is not saved in a copy yet/)
+  assert.doesNotMatch(view.text(), /B\.pdf/)
+  await view.click('Keep working')
+  assert.doesNotMatch(view.text(), /not saved in a copy yet/)
+  assert.match(view.text(), /1 of 24 fields queued/)
+  await view.click('Choose another PDF')
+  await view.click('Continue without saving')
   assert.match(view.text(), /B\.pdf/)
   assert.doesNotMatch(view.text(), /1 of 24 fields queued/)
 }
@@ -291,4 +299,114 @@ const editorApi = (calls) => new Proxy(calls, { get: (all, key) => all[key] ?? (
   assert.equal(drawn, before + 1)
 }
 
-console.log('verify-late-answers: PASS (fill form, edit PDF, split, compare, Document Intelligence)')
+// A picker cancelled while the binder page is still opening leaves the page to open.
+{
+  const pdf = (extra) => ({ sourceId: 'A', path: '/synthetic/A.pdf', name: 'A.pdf', sha256: 'shaA', pageIndex: 0, pageCount: 4, ...extra })
+  const report = { page_count: 4, start_page_index: 0 }
+  const split = { grantId: 'A', name: 'A.pdf', info: { page_count: 4, top_level_bookmarks: [], has_binder_session: false } }
+  const windows = [
+    ['FormAuthorWorkspace', 'FormAuthorWorkspace.tsx', 'Choos', pdf(), (open, choose) => ({ adapter: {
+      openOriginal: open, chooseSource: choose, closeSource: async () => {}, inspectPage: () => new Promise(() => {}) } })],
+    ['DocumentIntelligenceWorkspace', 'DocumentIntelligence/DocumentIntelligenceWorkspace.tsx', 'Choose', pdf(), (open, choose) => ({
+      activeBinderPageId: 'p', client: { openOriginal: open, chooseFile: choose, renderPagePngDataUrl: async () => '', invokeTool: async () => ({}) } })],
+    ['SplitPdfWorkspace', 'SplitPdfWorkspace.tsx', 'Choos', split, (open, choose) => { window.wpt = editorApi({
+      splitPdfOpenOriginal: open, splitPdfChoosePdf: choose, splitPdfHandoffList: async () => [] }) }],
+    ['ExtractPagesWorkspace', 'ExtractPagesWorkspace.tsx', 'Choos', pdf({ page_count: 4, source_sha256: 'shaA', labels: ['1', '2', '3', '4'] }), (open, choose) => { window.wpt = editorApi({
+      extractPagesOpenOriginal: open, extractPagesOpen: choose }) }],
+    ['ComparePagesWorkspace', 'ComparePagesWorkspace.tsx', null, pdf(), (open, choose) => { window.wpt = editorApi({
+      compareOpenOriginal: open, compareChoose: choose }) }],
+    ['NativeEditorWorkspace', 'NativeEditor/NativeEditorWorkspace.tsx', 'Choos', pdf(), (open, choose) => { window.wpt = editorApi({
+      nativeEditorOpenOriginal: open, nativeEditorChoosePdf: choose, nativeEditorInspect: async (id, index) => inspection(id, index) }) }],
+    ['DocumentPropertiesWorkspace', 'DocumentPropertiesWorkspace.tsx', 'Choos', pdf({ info: { title: '', language: '' } }), (open, choose) => { window.wpt = editorApi({
+      propertiesOpenOriginal: open, propertiesChoose: choose }) }],
+    ['DocumentProductionWorkspace', 'DocumentProductionWorkspace.tsx', 'Choos', pdf(), (open, choose) => { window.wpt = editorApi({
+      productionOpenOriginal: open, productionChooseFile: choose }) }],
+    ['RedactionCopyWorkspace', 'RedactionCopyWorkspace.tsx', 'Choose source', pdf({ page_count: 4, labels: ['1', '2', '3', '4'] }), (open, choose) => { window.wpt = editorApi({
+      extractPagesOpenOriginal: open, extractPagesOpen: choose, redactionPage: () => new Promise(() => {}) }) }]
+  ]
+  for (const [name, file, label, answer, setUp] of windows) {
+    const first = defer()
+    let opens = 0
+    const props = setUp(() => (++opens === 1 ? first : Promise.resolve(answer)), async () => null) ?? {}
+    const view = mount(load(file)[name], { binderPage: opened, onClose, ...props })
+    await view.act()
+    assert.doesNotMatch(view.text(), /A\.pdf/, name)
+    if (label) await view.click(label)
+    else await view.act(() => view.find((n) => n.props?.className === 'compare-file')[0].props.children[0].props.onClick())
+    first.resolve(answer)
+    await view.act()
+    await view.act()
+    assert.match(view.text(), /A\.pdf/, `${name} was left empty`)
+    assert.equal(opens, 2, name)
+  }
+}
+
+// Form builder: closing or choosing another PDF asks once there is a field to lose.
+{
+  const { FormAuthorWorkspace } = load('FormAuthorWorkspace.tsx')
+  let closed = 0
+  const adapter = { openOriginal: async () => ({ sourceId: 'A', name: 'A.pdf', pageIndex: 0 }), closeSource: async () => {},
+    chooseSource: async () => ({ sourceId: 'B', name: 'B.pdf' }),
+    inspectPage: async (id, index) => ({ source_token: id, page_index: index, page_count: 1, png: 'AA==', width_pt: 612, height_pt: 792 }) }
+  const view = mount(FormAuthorWorkspace, { adapter, binderPage: opened, onClose: () => { closed += 1 } })
+  await view.act()
+  await view.act(() => view.find((n) => n.props?.id === 'form-author-add-text')[0].props.onClick())
+  const close = () => view.act(() => view.find((n) => n.props?.id === 'form-author-close')[0].props.onClick())
+  await close()
+  assert.equal(closed, 0)
+  assert.match(view.text(), /1 field is not saved in a PDF yet/)
+  await view.click('Keep working')
+  await view.act(() => view.find((n) => n.props?.id === 'form-author-choose')[0].props.onClick())
+  assert.doesNotMatch(view.text(), /B\.pdf/)
+  await view.click('Keep working')
+  await close()
+  await view.click('Close without saving')
+  assert.equal(closed, 1)
+}
+
+// Accessibility: a cancelled choice lets go of the old file, so the binder page opens again.
+{
+  const { PdfAccessibilityWorkspace } = load('PdfAccessibilityWorkspace.tsx')
+  let opens = 0
+  const report = { source_sha256: 'a', page_count: 1, start_page_index: 0, limit: 10, pages: [{ page_index: 0, text_state: 'present' }] }
+  window.wpt = { accessibilityOpenOriginal: async () => { opens += 1; return { sourceId: `A${opens}`, name: 'A.pdf', report } },
+    accessibilityChoose: async () => null, accessibilityClose: async () => {} }
+  const view = mount(PdfAccessibilityWorkspace, { binderPage: opened, onClose })
+  await view.act()
+  assert.match(view.text(), /A\.pdf/)
+  await view.click('Choose another PDF')
+  assert.match(view.text(), /A\.pdf/)
+  assert.equal(opens, 2)
+}
+
+// Document Intelligence: corrected cells are not dropped without asking.
+{
+  const { DocumentIntelligenceWorkspace } = load('DocumentIntelligence/DocumentIntelligenceWorkspace.tsx')
+  let closed = 0
+  const client = { openOriginal: async () => ({ path: '/synthetic/A.pdf', name: 'A.pdf', pageIndex: 0 }),
+    chooseFile: async () => ({ path: '/synthetic/B.pdf', name: 'B.pdf' }), renderPagePngDataUrl: async () => '',
+    invokeTool: async () => ({ ok: true, result: { tables: { items: [{ tableId: 't', pageIndex: 0,
+      matrix: [['Label', 'Amount'], ['Rent', '100']], rows: [['Label', 'Amount'], ['Rent', '100']] }] } } }) }
+  const view = mount(DocumentIntelligenceWorkspace, { client, initialTab: 'tables', activeBinderPageId: 'p', binderPage: opened,
+    onClose: () => { closed += 1 } })
+  await view.act()
+  await view.click('Extract Tables')
+  const editor = () => view.find((n) => typeof n.props?.onStateChange === 'function')[0]
+  assert.ok(editor(), view.text())
+  const config = { matrix: [['Label', 'Amount'], ['Rent', '100']] }
+  await view.act(() => editor().props.onStateChange({ config, undoStack: [], redoStack: [] }))
+  await view.click('Close Document Intelligence')
+  assert.equal(closed, 1, 'an untouched table closes at once')
+  await view.act(() => editor().props.onStateChange({ config: { ...config }, undoStack: [config], redoStack: [] }))
+  await view.click('Close Document Intelligence')
+  assert.equal(closed, 1)
+  await view.click('Keep working')
+  await view.click('Choose a different PDF')
+  assert.doesNotMatch(view.text(), /B\.pdf/)
+  await view.click('Continue without exporting')
+  assert.match(view.text(), /B\.pdf/)
+  await view.click('Close Document Intelligence')
+  assert.equal(closed, 2)
+}
+
+console.log('verify-late-answers: PASS (fill form, edit PDF, split, compare, Document Intelligence, cancelled pickers, unsaved work)')

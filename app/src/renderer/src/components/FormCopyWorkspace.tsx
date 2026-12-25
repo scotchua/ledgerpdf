@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { useDiscardGuard } from './DiscardPrompt'
 import { createPortal } from 'react-dom'
 import { FORM_TEXT_LIMIT, fieldValueText, valuesMatchFormRequest } from '../../../shared/form-copy'
 import type { FormBatchChange, FormBatchPlan, FormBatchPreview, FormCalcPreviewResult,
@@ -123,8 +124,17 @@ export function FormCopyWorkspace({ binderPage = null, onClose }: { binderPage?:
     setNotice('')
   }
 
+  const discard = useDiscardGuard(saving)
+  const changeCount = queue.length + Object.keys(overrides).length + resetOverrides.length + (pending && !queuedSelected ? 1 : 0)
+  const lost = saved || !changeCount ? null
+    : `${changeCount} ${changeCount === 1 ? 'change is' : 'changes are'} not saved in a copy yet.`
+
   const close = (): void => {
     if (saveInFlight.current) return
+    if (discard.asking) { discard.keep(); return }
+    discard.guard(lost && `${lost} Close and lose ${changeCount === 1 ? 'it' : 'them'}?`, 'Close without saving', leave)
+  }
+  const leave = (): void => {
     ++generation.current
     ++chooseSeq.current
     jumpTargetName.current = null
@@ -531,12 +541,14 @@ export function FormCopyWorkspace({ binderPage = null, onClose }: { binderPage?:
         <div><h2>Fill a form in a copy</h2><p>Choose a saved PDF. The open binder and original PDF stay unchanged.</p></div>
         <button type="button" aria-label="Close form copy" onClick={close} disabled={saving}>Close</button>
       </header>
+      {discard.prompt}
       {saved ? <div className="form-copy-saved" role="status">
         <h3>Filled form copy saved</h3><p>{saved}</p>
         <button ref={doneButton} type="button" onClick={close}>Done</button>
       </div> : <>
         <div className="form-copy-source">
-          <button ref={chooser} type="button" onClick={() => void choose()} disabled={saving}>
+          <button ref={chooser} type="button" onClick={() => discard.guard(
+              lost && `${lost} Another PDF replaces ${changeCount === 1 ? 'it' : 'them'}.`, 'Continue without saving', () => void choose())} disabled={saving}>
             {source ? 'Choose another PDF…' : 'Choose a PDF form…'}</button>
           <span>{source?.name ?? 'Select an on-disk PDF with native form fields.'}</span>
         </div>

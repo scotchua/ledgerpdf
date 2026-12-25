@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type PointerEvent } from 'react'
+import { useDiscardGuard } from './DiscardPrompt'
 import { createPortal } from 'react-dom'
 import type { ExtractSaved, ExtractSelection } from '../../../shared/extract-pages'
 import { redactionCopyRectSchema, type RedactionCopyInfo, type RedactionCopyPreview,
@@ -43,6 +44,8 @@ export function RedactionCopyWorkspace({ binderPage = null, onClose }: { binderP
   const serial = useRef(0)
   const selected = useRef<ExtractSelection | null>(null)
   const initialBinderPage = useRef(binderPage)
+  // A canceled picker leaves the binder page to open after all.
+  const [openAgain, setOpenAgain] = useState(0)
   const drag = useRef<{ pointer: number; point: Point } | null>(null)
   const saving = useRef(false)
   const changingPlan = useRef(false)
@@ -143,14 +146,30 @@ export function RedactionCopyWorkspace({ binderPage = null, onClose }: { binderP
         if (run === serial.current) setBusy('')
       }
     })()
-  }, [])
+  }, [openAgain])
+
+  const discard = useDiscardGuard(busy === 'save')
+  const areaCount = masks.length + Object.keys(drafts).length
+  const lost = saved || !areaCount ? null
+    : `${areaCount} marked ${areaCount === 1 ? 'area is' : 'areas are'} not saved in a redacted copy yet.`
+  const close = (): void => {
+    if (saving.current) return
+    if (discard.asking) { discard.keep(); return }
+    discard.guard(lost && `${lost} Close and lose ${areaCount === 1 ? 'it' : 'them'}?`, 'Close without saving', onClose)
+  }
 
   const choose = async (): Promise<void> => {
     const run = ++serial.current
+    const reading = busy === 'page'
     setBusy('choose'); setMessage('')
     try {
       const file = await window.wpt.extractPagesOpen('redact')
-      if (!file) return
+      if (!file) {
+        if (run !== serial.current) return
+        if (!selected.current) setOpenAgain(n => n + 1)
+        else if (reading) await readPage(selected.current, index)
+        return
+      }
       if (run !== serial.current) {
         await window.wpt.extractPagesClose(file.sourceId)
         return
@@ -343,17 +362,19 @@ export function RedactionCopyWorkspace({ binderPage = null, onClose }: { binderP
   }
 
   return createPortal(<dialog ref={dialog} className="redaction-dialog" aria-labelledby="redaction-title"
-    onCancel={event => { event.preventDefault(); if (!saving.current) onClose() }}>
+    onCancel={event => { event.preventDefault(); close() }}>
     <section className="extract-pages-workspace redaction-workspace">
       <header className="extract-pages-header">
         <h2 id="redaction-title">Redact a PDF copy</h2>
-        <button type="button" disabled={busy === 'save'} onClick={onClose}>Close</button>
+        <button type="button" disabled={busy === 'save'} onClick={close}>Close</button>
       </header>
+      {discard.prompt}
       <p>The copy turns every page into a 144 dpi image. Searchable text, links, bookmarks and editable annotations are removed.
         {batchMode ? ' Add up to 64 areas, then inspect and mark every affected physical page reviewed.'
           : ' Only the rectangle you select is blacked out. Check the other pages for repeated information.'}</p>
       <div className="extract-pages-actions">
-        <button type="button" disabled={busy === 'save'} onClick={() => void choose()}>{source ? 'Change source PDF…' : 'Choose source PDF…'}</button>
+        <button type="button" disabled={busy === 'save'} onClick={() => discard.guard(
+          lost && `${lost} Another PDF replaces ${areaCount === 1 ? 'it' : 'them'}.`, 'Continue without saving', () => void choose())}>{source ? 'Change source PDF…' : 'Choose source PDF…'}</button>
         {source && <bdi>{source.name}</bdi>}
         {source && !batchMode && <button type="button" disabled={!!busy} onClick={() => void enterBatch()}>Add more areas or pages…</button>}
         {batchMode && <strong>Batch: {masks.length} of 64 areas</strong>}

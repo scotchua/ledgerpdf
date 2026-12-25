@@ -36,6 +36,8 @@ export function DocumentPropertiesWorkspace({ binderPage = null, onClose }: { bi
   const generation = useRef(0)
   const selectionRef = useRef<DocumentPropertiesSelection | null>(null)
   const initialBinderPageRef = useRef(binderPage)
+  // A canceled picker leaves the binder page to open after all.
+  const [openAgain, setOpenAgain] = useState(0)
   const choosingRef = useRef(false)
   const previewingRef = useRef(false)
   const savingRef = useRef(false)
@@ -171,7 +173,7 @@ export function DocumentPropertiesWorkspace({ binderPage = null, onClose }: { bi
         if (run === generation.current) setChoosing(false)
       }
     })()
-  }, [])
+  }, [openAgain])
 
   const choose = async (): Promise<void> => {
     if (choosingRef.current || savingRef.current) return
@@ -192,6 +194,7 @@ export function DocumentPropertiesWorkspace({ binderPage = null, onClose }: { bi
       if (!picked) {
         setPreview(current => current && current.selection === previous
           ? { ...current, generation: run } : current)
+        if (!previous) setOpenAgain(n => n + 1)
         return
       }
       selectionRef.current = picked

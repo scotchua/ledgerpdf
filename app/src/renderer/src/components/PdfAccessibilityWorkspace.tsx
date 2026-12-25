@@ -72,6 +72,8 @@ export function PdfAccessibilityWorkspace({ binderPage = null, onClose }: { bind
   const generation = useRef(0)
   const selectionRef = useRef<Selection | null>(null)
   const initialBinderPageRef = useRef(binderPage)
+  // A canceled picker leaves the binder page to open after all.
+  const [openAgain, setOpenAgain] = useState(0)
   const choosingRef = useRef(false)
   const readingRef = useRef(false)
   const [selection, setSelection] = useState<Selection | null>(null)
@@ -179,7 +181,7 @@ export function PdfAccessibilityWorkspace({ binderPage = null, onClose }: { bind
         if (run === generation.current) setChoosing(false)
       }
     })()
-  }, [])
+  }, [openAgain])
 
   const choose = async (): Promise<void> => {
     if (choosingRef.current) return
@@ -201,7 +203,10 @@ export function PdfAccessibilityWorkspace({ binderPage = null, onClose }: { bind
         release(picked)
         return
       }
-      if (!picked) return
+      if (!picked) {
+        setOpenAgain(n => n + 1)
+        return
+      }
       if (picked.report.start_page_index !== 0 || picked.report.page_count < 1 ||
           !validPageReply(picked.report, picked, 0)) {
         release(picked)

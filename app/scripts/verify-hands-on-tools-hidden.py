@@ -185,9 +185,17 @@ def check_builder(page):
     page.keyboard.type('income_a, income_b')
     expect(fields).to_have_value('income_a, income_b')
     page.screenshot(path=str(SHOTS / '04-form-builder.png'))
+    # Three fields are not saved, so closing asks first and Escape keeps them.
+    click(page, panel.locator('#form-author-close'))
+    ask = panel.get_by_role('alertdialog', name='Unsaved work')
+    expect(ask).to_contain_text('3 fields are not saved in a PDF yet.')
+    expect(ask.get_by_role('button', name='Keep working')).to_be_focused()
+    page.screenshot(path=str(SHOTS / '04b-unsaved-fields.png'))
     page.keyboard.press('Escape')
-    if panel.is_visible():
-        click(page, panel.locator('#form-author-close'))
+    ask.wait_for(state='hidden', timeout=10000)
+    assert panel.locator('#form-author-page .form-author-box').count() == 3
+    click(page, panel.locator('#form-author-close'))
+    click(page, ask.get_by_role('button', name='Close without saving'))
     panel.wait_for(state='hidden', timeout=15000)
 
 

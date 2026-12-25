@@ -20,6 +20,8 @@ export function SplitPdfWorkspace({ binderPage = null, onClose }: { binderPage?:
   const rootRef = useRef<HTMLDivElement>(null)
   const choiceSeqRef = useRef(0)
   const initialBinderPageRef = useRef(binderPage)
+  // A canceled picker leaves the binder page to open after all.
+  const [openAgain, setOpenAgain] = useState(0)
   const [selection, setSelection] = useState<SplitPdfSelection | null>(null)
   const [outDir, setOutDir] = useState<SplitOutputDirSelection | null>(null)
   const [mode, setMode] = useState<SplitMode>('bookmarks')
@@ -116,7 +118,7 @@ export function SplitPdfWorkspace({ binderPage = null, onClose }: { binderPage?:
     return () => {
       choiceSeqRef.current += 1
     }
-  }, [])
+  }, [openAgain])
 
   const handleChoosePdf = async (): Promise<void> => {
     const seq = ++choiceSeqRef.current
@@ -128,7 +130,10 @@ export function SplitPdfWorkspace({ binderPage = null, onClose }: { binderPage?:
     setBusy(true)
     try {
       const picked = await window.wpt.splitPdfChoosePdf()
-      if (!picked) return
+      if (!picked) {
+        if (!selection && seq === choiceSeqRef.current) setOpenAgain(n => n + 1)
+        return
+      }
       if (seq !== choiceSeqRef.current) {
         void window.wpt.splitPdfClose(picked.grantId).catch(() => {})
         return

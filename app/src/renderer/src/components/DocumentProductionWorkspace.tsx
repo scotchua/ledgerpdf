@@ -174,9 +174,13 @@ export function DocumentProductionWorkspace({ binderPage = null, onClose }: Docu
   const closeBtnRef = useRef<HTMLButtonElement | null>(null)
   const choiceSeqRef = useRef(0)
   const initialBinderPageRef = useRef(binderPage)
+  // A canceled picker leaves the binder page to open after all.
+  const [openAgain, setOpenAgain] = useState(0)
   const [tab, setTab] = useState<ProductionTab>('optimize')
   const [prefs, setPrefs] = useState<ProductionPreferences>(DEFAULT_PRODUCTION_PREFS)
   const [source, setSource] = useState<SelectedFile | null>(null)
+  const sourceRef = useRef(source)
+  sourceRef.current = source
   const [batchFiles, setBatchFiles] = useState<SelectedFile[]>([])
   const [outputPath, setOutputPath] = useState<string>('')
   const [outputDir, setOutputDir] = useState<string>('')
@@ -335,13 +339,17 @@ export function DocumentProductionWorkspace({ binderPage = null, onClose }: Docu
     return () => {
       choiceSeqRef.current += 1
     }
-  }, [])
+  }, [openAgain])
 
   const pickSource = useCallback(async () => {
     const seq = ++choiceSeqRef.current
     try {
       const chosen = await window.wpt.productionChooseFile()
-      if (seq !== choiceSeqRef.current || !chosen) return
+      if (seq !== choiceSeqRef.current) return
+      if (!chosen) {
+        if (!sourceRef.current) setOpenAgain(n => n + 1)
+        return
+      }
       setSource(chosen)
       setStatusMsg({ kind: 'info', text: `Loaded ${chosen.name} (SHA-256 ${chosen.sha256.slice(0, 12)}…)` })
     } catch (e) {
@@ -353,7 +361,11 @@ export function DocumentProductionWorkspace({ binderPage = null, onClose }: Docu
     const seq = ++choiceSeqRef.current
     try {
       const list = await window.wpt.productionChooseFiles()
-      if (seq !== choiceSeqRef.current || !list.length) return
+      if (seq !== choiceSeqRef.current) return
+      if (!list.length) {
+        if (!sourceRef.current) setOpenAgain(n => n + 1)
+        return
+      }
       setBatchFiles(list)
       setSource((prev) => prev ?? list[0])
       setStatusMsg({ kind: 'info', text: `Selected ${list.length} PDF file(s).` })

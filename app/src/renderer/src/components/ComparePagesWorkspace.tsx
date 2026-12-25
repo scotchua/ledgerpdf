@@ -35,6 +35,8 @@ export function ComparePagesWorkspace({ binderPage = null, onClose }: { binderPa
   const generation = useRef(0)
   const sideGen = useRef<Record<CompareSide, number>>({ before: 0, after: 0 })
   const initialBinderPageRef = useRef(binderPage)
+  // A canceled picker leaves the binder page to open after all.
+  const [openAgain, setOpenAgain] = useState(0)
   const [before, setBefore] = useState<CompareSelection | null>(null)
   const [after, setAfter] = useState<CompareSelection | null>(null)
   const [beforePage, setBeforePage] = useState(0)
@@ -153,7 +155,7 @@ export function ComparePagesWorkspace({ binderPage = null, onClose }: { binderPa
       ++sideGen.current.before
       ++sideGen.current.after
     }
-  }, [])
+  }, [openAgain])
 
   const choose = async (side: CompareSide): Promise<void> => {
     invalidate()
@@ -164,7 +166,11 @@ export function ComparePagesWorkspace({ binderPage = null, onClose }: { binderPa
     setChoosing(side, true)
     try {
       const picked = await window.wpt.compareChoose(side)
-      if (sideRun !== sideGen.current[side] || !picked) return
+      if (sideRun !== sideGen.current[side]) return
+      if (!picked) {
+        if (side === 'before' && !before) setOpenAgain(n => n + 1)
+        return
+      }
       invalidate()
       discardOverview()
       if (side === 'before') { setBefore(picked); setBeforePage(0); setBeforeDraft('1') }

@@ -237,7 +237,12 @@ def check_changed_source(page, source, output):
     panel.locator('.form-copy-error').wait_for(timeout=30000)
     assert 'changed' in panel.locator('.form-copy-error').inner_text().lower()
     assert not output.exists()
+    # The typed change was never saved, so closing asks first.
     page.keyboard.press('Escape')
+    ask = panel.get_by_role('alertdialog', name='Unsaved work')
+    ask.wait_for(timeout=10000)
+    assert '1 change is not saved in a copy yet.' in ask.inner_text()
+    ask.get_by_role('button', name='Close without saving').click()
     panel.wait_for(state='hidden')
 
 

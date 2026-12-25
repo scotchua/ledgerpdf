@@ -93,6 +93,12 @@ Versioning once a stable compatibility promise is published.
   Tools sheet.
 ### Fixed
 
+- **Unsaved work is no longer dropped without asking.** Closing or choosing another
+  PDF in Fill form, Create a fillable PDF, Redact a copy or Document Intelligence
+  asks first when there are changes, new fields, marked areas or table corrections
+  that were not saved. Escape keeps the work.
+- **Canceling the file picker no longer leaves a tool empty.** If you cancel while
+  the open binder page is still loading, the page opens after all.
 - Signing no longer fails on the rare PDF whose stored document ID is mostly
   readable text with a few other bytes.
 - PDF tools open on the document you already have open, at the page you are on,

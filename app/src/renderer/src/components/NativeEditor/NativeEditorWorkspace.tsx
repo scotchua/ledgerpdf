@@ -159,6 +159,8 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
   const inspectInFlightRef = useRef(false)
   const chooseSeqRef = useRef(0)
   const initialBinderPageRef = useRef(binderPage)
+  // A canceled picker leaves the binder page to open after all.
+  const [openAgain, setOpenAgain] = useState(0)
   // True only while the binder's document loads by itself. The person asked for
   // nothing yet, so this load, unlike every other, must not hold the window open.
   const openingBinderPageRef = useRef(false)
@@ -343,7 +345,7 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
     return () => {
       chooseSeqRef.current += 1
     }
-  }, [replaceSource])
+  }, [replaceSource, openAgain])
 
   const choosePdf = async (): Promise<void> => {
     // A page still being read belongs to the open file, so it finishes before another can replace it.
@@ -358,7 +360,11 @@ export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEdit
     let picked: EditorSource | null = null
     try {
       picked = await window.wpt.nativeEditorChoosePdf()
-      if (!picked || !mountedRef.current || seq !== chooseSeqRef.current) return
+      if (!mountedRef.current || seq !== chooseSeqRef.current) return
+      if (!picked) {
+        if (!sourceRef.current) setOpenAgain(n => n + 1)
+        return
+      }
       const loaded = await inspectPage(picked.sourceId, 0)
       if (!mountedRef.current || seq !== chooseSeqRef.current) return
       // Reopening after Save Copy starts fresh on the original. An unchanged

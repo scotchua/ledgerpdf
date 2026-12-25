@@ -228,6 +228,20 @@ def flow(page, source, binder, output, touch):
     panel.wait_for(state='hidden')
 
 
+def close_unsaved(page, panel):
+    """Escape asks before dropping a marked area; a second Escape keeps it."""
+    ask = panel.get_by_role('alertdialog', name='Unsaved work')
+    page.keyboard.press('Escape')
+    ask.wait_for(timeout=10000)
+    assert '1 marked area is not saved in a redacted copy yet.' in ask.inner_text()
+    page.keyboard.press('Escape')
+    ask.wait_for(state='hidden', timeout=10000)
+    assert panel.is_visible()
+    page.keyboard.press('Escape')
+    ask.get_by_role('button', name='Close without saving').click()
+    panel.wait_for(state='hidden')
+
+
 def stale_and_cancel(page, source, output):
     panel, surface = open_panel(page, False)
     before = image_from_dom(surface.locator('img'))
@@ -240,8 +254,7 @@ def stale_and_cancel(page, source, output):
     panel.get_by_role('button', name='Save image-only redacted PDF…').click()
     panel.get_by_text('changed', exact=False).wait_for(timeout=30000)
     assert not output.exists()
-    page.keyboard.press('Escape')
-    panel.wait_for(state='hidden')
+    close_unsaved(page, panel)
     assert not output.exists()
 
 
@@ -251,8 +264,7 @@ def cancel_before_save(page, output):
     draw_box(page, surface, selected_box_rect(blue_boxes(original)[0], original), False)
     panel.get_by_role('button', name='Preview redacted copy').click()
     panel.get_by_role('region', name='Redaction preview').wait_for(timeout=30000)
-    page.keyboard.press('Escape')
-    panel.wait_for(state='hidden')
+    close_unsaved(page, panel)
     assert not output.exists(), 'closing a preview published an output'
 
 
