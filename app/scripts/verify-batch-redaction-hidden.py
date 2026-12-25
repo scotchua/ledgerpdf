@@ -284,11 +284,14 @@ def close_unsaved(page, panel):
     assert '1 marked area is not saved in a redacted copy yet.' in ask.inner_text()
     # Keys only, with nothing read from the page in between: reading it counts as a
     # click to the browser, and hides a dialog that closes itself on a later Escape.
-    for _ in range(6):
+    for _ in range(5):
         page.keyboard.press('Escape')
         time.sleep(.15)
     assert page.locator('.redaction-dialog').evaluate('node => node.open'), 'Escape closed the window by itself'
+    assert ask.count() == 0 and panel.is_visible(), 'Escape did not put the question away'
+    page.keyboard.press('Escape')
     ask.wait_for(timeout=10000)
+    assert '1 marked area is not saved' in ask.inner_text(), 'the marked area was lost'
     ask.get_by_role('button', name='Close without saving').click()
     panel.wait_for(state='hidden')
 

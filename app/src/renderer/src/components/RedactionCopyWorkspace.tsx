@@ -43,8 +43,10 @@ export function RedactionCopyWorkspace({ binderPage = null, onClose }: { binderP
   const dialog = useRef<HTMLDialogElement>(null)
   const serial = useRef(0)
   const closeRef = useRef<() => void>(() => {})
-  /** The areas in the last saved copy; the same list means none is unsaved. */
+  /** What the last saved copy holds; the same list or draft means nothing new is unsaved. */
   const savedMasks = useRef<Mask[] | null>(null)
+  const savedDrafts = useRef<Record<number, string[]> | null>(null)
+  const chooseRef = useRef<() => Promise<void>>(async () => {})
   const selected = useRef<ExtractSelection | null>(null)
   const initialBinderPage = useRef(binderPage)
   // A canceled picker leaves the binder page to open after all.
@@ -151,8 +153,9 @@ export function RedactionCopyWorkspace({ binderPage = null, onClose }: { binderP
     })()
   }, [openAgain])
 
-  const areaCount = (masks === savedMasks.current ? 0 : masks.length) + pendingDraftPages.length
-  const lost = saved || !areaCount ? null
+  const areaCount = (masks === savedMasks.current ? 0 : masks.length) +
+    (drafts === savedDrafts.current ? 0 : pendingDraftPages.length)
+  const lost = !areaCount ? null
     : `${areaCount} marked ${areaCount === 1 ? 'area is' : 'areas are'} not saved in a redacted copy yet.`
   const discard = useDiscardGuard(busy === 'save', !!lost)
   const close = (): void => {
@@ -199,6 +202,7 @@ export function RedactionCopyWorkspace({ binderPage = null, onClose }: { binderP
       if (run === serial.current) setMessage(errorText(error))
     } finally { if (run === serial.current) setBusy('') }
   }
+  chooseRef.current = choose
 
   const invalidate = (): void => {
     ++serial.current
@@ -366,7 +370,7 @@ export function RedactionCopyWorkspace({ binderPage = null, onClose }: { binderP
     try {
       const result = await window.wpt.redactionSave(source.sourceId, preview.preview_id)
       if (run !== serial.current) return
-      if (result) { setSaved(result); setPreview(null) }
+      if (result) { savedDrafts.current = drafts; setSaved(result); setPreview(null) }
       else setMessage('Save canceled. The preview is ready.')
     } catch (error) {
       if (run === serial.current) { setPreview(null); setMessage(errorText(error)) }
@@ -389,7 +393,7 @@ export function RedactionCopyWorkspace({ binderPage = null, onClose }: { binderP
           : ' Only the rectangle you select is blacked out. Check the other pages for repeated information.'}</p>
       <div className="extract-pages-actions">
         <button type="button" disabled={busy === 'save'} onClick={() => discard.guard(
-          lost && `${lost} Another PDF replaces ${areaCount === 1 ? 'it' : 'them'}.`, 'Continue without saving', () => void choose())}>{source ? 'Change source PDF…' : 'Choose source PDF…'}</button>
+          lost && `${lost} Another PDF replaces ${areaCount === 1 ? 'it' : 'them'}.`, 'Continue without saving', () => void chooseRef.current())}>{source ? 'Change source PDF…' : 'Choose source PDF…'}</button>
         {source && <bdi>{source.name}</bdi>}
         {source && !batchMode && <button type="button" disabled={!!busy} onClick={() => void enterBatch()}>Add more areas or pages…</button>}
         {batchMode && <strong>Batch: {masks.length} of 64 areas</strong>}

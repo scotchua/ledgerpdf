@@ -512,9 +512,38 @@ const asks = (view) => !!view.button('Keep working')
     : view.find((n) => n.type === 'input' && n.props.type === 'checkbox')[0].props.onChange({ target: { checked: true } }))
   await view.click('Save image-only redacted PDF')
   assert.match(view.text(), /Saved redacted copy to/)
+  await drag(view, 60, 80)
+  await view.click('Close')
+  assert.equal(closed, 0, 'an area drawn after a save was dropped')
+  await view.click('Keep working')
+  await drag(view, 20, 20)
   await view.act(() => view.find((n) => n.type === 'select')[0].props.onChange({ target: { value: '1' } }))
   await view.click('Close')
   assert.equal(closed, 1, 'a saved batch still asked')
+  // One area, saved, then previewed again: nothing new to lose.
+  view = await start()
+  window.wpt = editorApi({ ...window.wpt, redactionPage: async (id, index) => ({ before_png: 'AA==', page_index: index }),
+    redactionPreview: async () => ({ preview_id: 'p', before_png: 'a', after_png: 'b', page_index: 0 }),
+    redactionSave: async () => ({ output: '/synthetic/y.pdf', output_path: '/synthetic/y.pdf' }) })
+  await drag(view, 20, 50)
+  await view.click('Preview redacted copy')
+  await view.click('Save image-only redacted PDF')
+  assert.match(view.text(), /Saved redacted copy to/)
+  await view.click('Preview redacted copy')
+  await view.click('Close')
+  assert.equal(closed, 1, 'a saved area still asked')
+  // The picker is cancelled after another page was asked for: that page is still read.
+  view = await start()
+  const slow = defer()
+  let reads = 0
+  window.wpt = editorApi({ redactionPage: (id, index) => (++reads === 1 ? slow : Promise.resolve({ before_png: 'AA==', page_index: index })),
+    extractPagesOpen: async () => null })
+  await drag(view, 20, 50)
+  await view.click('Change source PDF')
+  await view.act(() => view.find((n) => n.type === 'select')[0].props.onChange({ target: { value: '1' } }))
+  if (asks(view)) await view.click('Continue without saving')
+  else await view.click('Change source PDF')
+  assert.equal(reads, 2, 'the page asked for was never read')
 }
 
 // Compare: cancelling one side leaves a file still opening on the other side alone.
