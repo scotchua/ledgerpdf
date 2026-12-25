@@ -103,6 +103,8 @@ def mk05_acrobat_to_ledgerpdf():
         xfdf.write_text(run(source, f"this.exportAsXFDF({{bAllFields:false,bAnnotations:true,cPath:{given!r}}});"
                                     f"return util.stringFromStream(util.readFileIntoStream({given!r}),'utf-8');"),
                         encoding="utf-8")
+        # Acrobat keeps this file between runs. The export names its source, so an old one cannot pass.
+        assert Path(folder).name in xfdf.read_text(encoding="utf-8"), "Acrobat did not write a new export"
         once, twice = Path(folder) / "once.pdf", Path(folder) / "twice.pdf"
         first = import_xfdf({"path": str(target), "xfdf_path": str(xfdf), "output_path": str(once)})
         assert first["importedCount"] == 23 and first["unsupportedCount"] == 0, first

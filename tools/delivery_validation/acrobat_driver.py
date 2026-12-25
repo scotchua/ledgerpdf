@@ -85,7 +85,7 @@ def main(name: str, checks) -> int:
             except Exception as exc:
                 report["tests"].append({"name": check.__name__, "ok": False, "error": f"{type(exc).__name__}: {exc}"})
         report["remainingOpenDocs"] = open_documents()
-        report["status"] = "PASS" if all(t["ok"] for t in report["tests"]) else "FAIL"
+        report["status"] = "PASS" if all(t["ok"] for t in report["tests"]) and not report["remainingOpenDocs"] else "FAIL"
     text = json.dumps(report, indent=2, ensure_ascii=False)
     if args.out:
         args.out.write_text(text + "\n", encoding="utf-8")

@@ -9,11 +9,16 @@ from pathlib import Path
 
 import pikepdf
 from pikepdf import Array, Name, String
+import pypdf
 import pytest
 from reportlab.pdfgen.canvas import Canvas
 
+from workpaper_engine.binder import export_binder
 from workpaper_engine.form_author import form_author_apply, form_author_preview
+from workpaper_engine.form_calc import shown_field_text
 from workpaper_engine.form_copy import FormCopyRefusal, form_batch_apply, form_batch_preview, form_fields
+from workpaper_engine.production.assembly import assemble_documents
+from workpaper_engine.revision.diff_engine import _page_form_values
 
 MONEY = {"kind": "currency", "decimals": 2, "thousands_sep": True, "negative_style": "parens"}
 PERCENT = {"kind": "percent", "decimals": 2}
@@ -139,8 +144,73 @@ def test_words_typed_in_acrobat_open_and_change_here(tmp_path):
     "(Filled ) Tj\n90 0 Td\n(in Acrobat) Tj",      # a gap a reader would see
     "(Filled ) Tj\n0 0 Td\n(in Acrobat) Tj",       # words on top of each other
     "(Filled ) Tj\n31.98 -9 Td\n(in Acrobat) Tj",  # a second line
+    "(Filled ) Tj\n31.98 0 Td\n() Tj\n0 0 Td\n(in Acrobat) Tj",  # an empty run
 ])
 def test_words_that_are_not_one_plain_line_are_still_refused(tmp_path, runs):
     saved = _acrobat_saved(_author(tmp_path, [{"name": "note"}]), "note", "Filled in Acrobat", runs)
     with pytest.raises(FormCopyRefusal):
         form_fields({"path": str(saved), "page_index": 0})
+
+
+@pytest.mark.parametrize("step", ["0.24", "-0.24"])
+def test_small_steps_cannot_add_up_to_a_hidden_or_covered_digit(tmp_path, step):
+    form = _author(tmp_path, [{"name": "wages", "format": {**MONEY, "decimals": 0}, "default_value": "1"}])
+    width = {"$": 6.672, "1": 6.672, ",": 3.336, "2": 6.672, "5": 6.672}
+    runs = "($) Tj\n" + "\n".join(f"{width[a] + 5 * float(step):.3f} 0 Td\n({b}) Tj" for a, b in zip("$1,25", "1,250"))
+    with pytest.raises(FormCopyRefusal):
+        form_fields({"path": str(_acrobat_saved(form, "wages", "1250", runs)), "page_index": 0})
+    runs = "($1,2) Tj\n23.352 0 Td\n" + f"() Tj\n{step} 0 Td\n" * 300 + "(50) Tj"
+    with pytest.raises(FormCopyRefusal):
+        form_fields({"path": str(_acrobat_saved(form, "wages", "1250", runs)), "page_index": 0})
+
+
+def test_a_tiny_negative_shown_by_acrobat_opens_and_changes_here(tmp_path):
+    form = _author(tmp_path, [{"name": "wages", "format": MONEY, "default_value": "1"}])
+    saved = _acrobat_saved(form, "wages", "-0.004", "(\\050$0.00\\051) Tj")
+    assert _values(saved) == {"wages": "$0.00"}
+    assert _fill(saved, tmp_path / "next.pdf", {"wages": "5"}) == {"wages": "$5.00"}
+    wrong = _acrobat_saved(form, "wages", "-3", "(\\050$0.00\\051) Tj")
+    with pytest.raises(FormCopyRefusal):
+        form_fields({"path": str(wrong), "page_index": 0})
+
+
+def test_a_box_with_drawn_lines_is_not_taken_for_a_cleared_one(tmp_path):
+    saved = _acrobat_saved(_author(tmp_path, [{"name": "note"}]), "note", "", None)
+    with pikepdf.open(saved, allow_overwriting_input=True) as pdf:
+        normal = pdf.Root.AcroForm.Fields[0].AP.N
+        normal.write(normal.read_bytes() + b"q\n4 18 m\n10 18 l\n6 4 l\nS\nQ\n")
+        pdf.save(saved)
+    with pytest.raises(FormCopyRefusal):
+        form_fields({"path": str(saved), "page_index": 0})
+
+
+def test_copies_that_lose_the_calculation_record_still_open_and_fill(tmp_path):
+    form = _author(tmp_path, [{"name": "wages", "format": MONEY, "default_value": "-1250.75"},
+                              {"name": "rate", "format": PERCENT, "default_value": "21%"}])
+    shown = {"wages": "($1,250.75)", "rate": "21.00%"}
+    flat, package = tmp_path / "flat.pdf", tmp_path / "package.pdf"
+    export_binder({"sources": {"a": str(form)}, "pages": [{"id": "p0", "source": "a", "index": 0}],
+                   "annotations": [], "flatten": True, "output": str(flat)})
+    assemble_documents([{"sourcePath": str(form)}], str(package), include_toc=False)
+    for copy in (flat, package):
+        with pikepdf.open(copy) as pdf:
+            assert "/LedgerCalc" not in pdf.Root.AcroForm
+        assert _values(copy) == shown
+    assert _fill(package, tmp_path / "next.pdf", {"wages": "10", "rate": "5%"}) == {"wages": "$10.00", "rate": "5.00%"}
+    assert _stored(tmp_path / "next.pdf") == {"wages": "10", "rate": "0.05"}
+
+
+def test_other_readers_report_what_the_box_shows(tmp_path):
+    form = _author(tmp_path, [{"name": "wages", "format": MONEY, "default_value": "1250.75"},
+                              {"name": "rate", "format": PERCENT, "default_value": "21%"}])
+    shown = {"wages": "$1,250.75", "rate": "21.00%"}
+    old = tmp_path / "old.pdf"
+    with pikepdf.open(form) as pdf:
+        assert _page_form_values(pdf.pages[0].obj) == shown
+        for field in pdf.Root.AcroForm.Fields:
+            field[Name("/V")] = String(shown[str(field.T)])
+        assert _page_form_values(pdf.pages[0].obj) == shown  # so old and new copies compare as equal
+        pdf.save(old)
+    for path in (form, old):
+        annots = [a.get_object() for a in pypdf.PdfReader(str(path)).pages[0]["/Annots"]]
+        assert {a["/T"]: shown_field_text(a, a["/V"]) for a in annots} == shown

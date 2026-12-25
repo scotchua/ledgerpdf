@@ -1357,6 +1357,44 @@ def shown_number_text(stored: str, fmt: dict[str, Any] | None) -> str:
         return stored
 
 
+_RE_SAVED_FORMAT = re.compile(
+    r'AF(?:Number_Format\(([0-6]), ([01]), ([02]), 0, "([^"]*)", true|Percent_Format\(([0-6]), ([01]))\);')
+
+
+def _entry(node: Any, key: str) -> Any:
+    """One dictionary entry from either PDF library, or None."""
+    try:
+        return node[key]
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+
+
+def format_from_actions(field: Any) -> dict[str, Any] | None:
+    """The number or percent format a box's own Acrobat action states, for files without /LedgerCalc.
+
+    Flattened exports, assembled packages and other programs keep the box and drop that record. Only a
+    script this module would write itself is recognized."""
+    code = str(_entry(_entry(_entry(field, "/AA"), "/F"), "/JS"))
+    match = _RE_SAVED_FORMAT.fullmatch(code)
+    if match is None:
+        return None
+    decimals, separator, negative, symbol, pct_decimals, pct_separator = match.groups()
+    raw = ({"kind": "percent", "decimals": int(pct_decimals), "thousands_sep": pct_separator == "0"}
+           if pct_decimals is not None else
+           {"kind": "currency" if symbol else "number", "decimals": int(decimals), "thousands_sep": separator == "0",
+            "negative_style": "parens" if negative == "2" else "minus", **({"currency_symbol": symbol} if symbol else {})})
+    try:
+        fmt = normalize_format_spec(raw)
+    except FormCalcError:
+        return None
+    return fmt if _format_actions("text", fmt).get("F") == code else None
+
+
+def shown_field_text(field: Any, value: object) -> str:
+    """What a box shows for its saved value: 0.21 in a percent box reads 21.00%."""
+    return shown_number_text(str(value), format_from_actions(field) or format_from_actions(_entry(field, "/Parent")))
+
+
 def _external_number_decimals(fmt: dict[str, Any] | None) -> int | None:
     """Display decimals for a number/currency format that also emits AFNumber_* actions, else None."""
     if not isinstance(fmt, dict) or fmt.get("kind") not in ("number", "currency"):

@@ -42,6 +42,7 @@ from .edit_copy_io import MAX_SOURCE_BYTES, publish_new_pdf
 from .form_calc import (
     FormCalcError,
     evaluate_form,
+    format_from_actions,
     is_allowlisted_aa_dict,
     is_allowlisted_action_script,
     normalize_calc_spec,
@@ -1022,15 +1023,17 @@ def _joined_acrobat_runs(instructions, resources):
         name, size = instructions[14].operands
         size = _numbers([size], 1)[0]
         face, _ = _font_vector(_named_font({"attributes": {}}, resources, str(name)[1:]))
-        words = []
+        words, drift = [], 0.0
         for index in range(17, len(instructions) - 3, 2):
             (shown,) = instructions[index].operands
-            if not isinstance(shown, String):
+            if not isinstance(shown, String) or not bytes(shown):
                 return None
             if words:
                 across, down = _numbers(instructions[index - 1].operands, 2)
-                width = pdfmetrics.stringWidth(words[-1], face, size)
-                if down or abs(across - width) > 0.02 * size:
+                drift += across - pdfmetrics.stringWidth(words[-1], face, size)
+                # Acrobat rounds each step. The total stays far below the width of any digit, so no
+                # figure can be pushed out of view or printed over another.
+                if down or abs(drift) > 0.1 * size:
                     return None
             words.append(bytes(shown).decode("ascii"))
     except (ValueError, TypeError, OverflowError):
@@ -1136,7 +1139,7 @@ def _text_ap_widget(item, widget, page_rotate: int, unit: float, new_value: str 
     matrices = [inst for inst in instructions if str(inst.operator) == "Tm"]
     current = _ascii(item.get("display_value", item["value"]))
     if not shows and current == "":
-        if not any(str(inst.operator) == "BMC" for inst in instructions):
+        if tuple(str(inst.operator) for inst in instructions) == _ACROBAT_TEXT_AP_OPS[:8]:
             # A box cleared in Acrobat keeps its background and border and has no /Tx part at all.
             instructions += [ContentStreamInstruction([Name("/Tx")], Operator("BMC")),
                              ContentStreamInstruction([], Operator("EMC"))]
@@ -1427,7 +1430,12 @@ def _values(fields: list[dict]) -> None:
             if not isinstance(value, String):
                 _refuse("FORM_UNSUPPORTED_FIELD", "A text field has an unsupported saved value.")
             item["value"] = _ascii(str(value))
-            shown = shown_number_text(item["value"], (item.get("meta") or {}).get("format"))
+            fmt = (item.get("meta") or {}).get("format")
+            if fmt is None and item["kind"] == "text":
+                fmt = format_from_actions(item["field"])
+                if fmt is not None:
+                    item["meta"] = {**(item.get("meta") or {}), "format": fmt}
+            shown = shown_number_text(item["value"], fmt)
             if shown == item["value"]:
                 _text_ap(item)
                 continue
@@ -1435,6 +1443,14 @@ def _values(fields: list[dict]) -> None:
             # programs, save and show the same text, so that is still accepted.
             plain = item["value"]
             item["value"] = shown
+            if plain.startswith("-") and not shown.startswith(("-", "(")):
+                # Acrobat shows a negative that rounds to nothing as ($0.00), LedgerPDF as $0.00.
+                item["display_value"] = f"({shown})" if fmt.get("negative_style") == "parens" else f"-{shown}"
+                try:
+                    _text_ap(item)
+                    continue
+                except FormCopyRefusal:
+                    del item["display_value"]
             try:
                 _text_ap(item)
             except FormCopyRefusal:
@@ -1787,7 +1803,7 @@ def _apply_to_pdf(pdf, item: dict, wanted) -> None:
     if item["kind"] == "choice" and item["has_selection_index"]:
         selected = next(index for index, option in enumerate(item["options"]) if option["value"] == wanted)
         field[Name("/I")] = Array([selected])
-    if item["kind"] == "choice":
+    if item["kind"] == "choice" or "display_value" in item:
         item["display_value"] = display
 
 

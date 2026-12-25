@@ -15,6 +15,7 @@ from pikepdf import Array, Dictionary, Name
 from PIL import Image, ImageChops, ImageFilter
 import pypdfium2 as pdfium
 
+from ..form_calc import shown_field_text
 from ..geometry import PageGeom
 from ..pdf_snapshot import read_pdf_snapshot
 from .descriptors import RevisionInputError, _page_geometry
@@ -78,7 +79,7 @@ def _page_form_values(page_obj: Any) -> dict[str, str]:
             t = str(a.get("/T", "")) or str(a.get("/Parent", {}).get("/T", "") if isinstance(a.get("/Parent"), Dictionary) else "")
             if t:
                 v = a.get("/V", "")
-                vals[t] = str(v) if v is not None else ""
+                vals[t] = shown_field_text(a, v) if v is not None else ""
     return vals
 
 

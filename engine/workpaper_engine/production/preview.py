@@ -14,6 +14,7 @@ from typing import Any
 import pikepdf
 from pikepdf import Array, Dictionary, Name
 
+from ..form_calc import shown_field_text
 from .common import (
     ProductionRefusal,
     extract_all_text,
@@ -218,7 +219,7 @@ def _collect_form_info(pdf: pikepdf.Pdf) -> tuple[bool, dict[str, str], dict[str
                     _walk_field(k, full_name, depth + 1)
                 return
         v = node.get("/V")
-        sv = str(v).strip() if v is not None else ""
+        sv = shown_field_text(node, v).strip() if v is not None else ""
         pg_num = _widget_page(node)
         if pg_num is None and isinstance(kids, Array):
             for k in kids:
@@ -253,7 +254,7 @@ def _collect_form_info(pdf: pikepdf.Pdf) -> tuple[bool, dict[str, str], dict[str
                         t = str(a.get("/T", "")) if "/T" in a else ""
                         v = a.get("/V")
                         if v is not None and str(v).strip() and t:
-                            sv = str(v).strip()
+                            sv = shown_field_text(a, v).strip()
                             if t not in values:
                                 values[t] = sv
                             entries.append({"name": t, "value": sv, "page": p_idx})

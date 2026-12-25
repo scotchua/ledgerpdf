@@ -39,7 +39,7 @@ LedgerPDF evaluates every formula locally with Python `Decimal` (28-digit `local
 
 | Format | Emitted | External Display Bound |
 |---|---|---|
-| `number` / `currency`, `rounding: "half_up"`, `negative_style` `minus` or `parens` | `AFNumber_Format` + `AFNumber_Keystroke` | LedgerPDF-saved values already sit on the display grid. Values typed in an external reader with more fractional digits are rounded by that reader in binary64 (`1.005` may display as `1.00` where LedgerPDF shows `1.01`). Unverified in any external reader. |
+| `number` / `currency`, `rounding: "half_up"`, `negative_style` `minus` or `parens` | `AFNumber_Format` + `AFNumber_Keystroke` | LedgerPDF-saved values already sit on the display grid. Values typed in an external reader with more fractional digits are rounded by that reader in binary64 (`1.005` may display as `1.00` where LedgerPDF shows `1.01`). Checked in Acrobat 26.003: `1.005`, `2.675` and `10.005%` display as `1.01`, `2.68` and `10.01%`, the same as LedgerPDF, and `-0.004` displays as `($0.00)`, which LedgerPDF accepts. Other readers are unverified. |
 | `percent`, `half_up`, `minus` | `AFPercent_Format` + `AFPercent_Keystroke` | Adobe documents `AFPercent_*` as treating the field value as a fraction and multiplying by 100. LedgerPDF stores the fraction (`0.215`). |
 | Numeric dates `YYYY-MM-DD`, `MM/DD/YYYY`, `DD/MM/YYYY` | `AFDate_FormatEx` + `AFDate_KeystrokeEx` | Fixed zero-padded mask. Unverified in any external reader. |
 | `trailing_minus`, `rounding` other than `half_up`, `parens` on percent, `MMM DD, YYYY` | **None** | LedgerPDF writes `/V` and `/AP` only. |
