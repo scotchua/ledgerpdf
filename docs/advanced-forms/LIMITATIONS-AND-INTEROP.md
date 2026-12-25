@@ -29,17 +29,18 @@ LedgerPDF evaluates every formula locally with Python `Decimal` (28-digit `local
 
 ### What LedgerPDF Saves
 
-- **`/V` and `/AP`** hold LedgerPDF's `Decimal` result already formatted as display text (for example `$1,250.00`, `($1,250.00)`, `21.50%`). These are the authoritative saved values.
+- **`/AP`** shows LedgerPDF's `Decimal` result formatted (for example `$1,250.00`, `($1,250.00)`, `21.50%`). **`/V` and `/DV`** hold the same number in plain text (`1250`, `-1250`, `0.215`) when the box carries `AFNumber_*` or `AFPercent_*` actions, and the formatted text otherwise.
+- **Forms saved by 0.3.6 and earlier** hold formatted text in `/V`. LedgerPDF still opens them, but Acrobat reads `$1,250.00` as not a number, so editing an amount there stops with an error. A box is saved the new way when its value next changes in LedgerPDF.
 - **`/AcroForm /LedgerCalc`** holds the declarative format and calculation specs. It is unchanged by `/AA` gating: suppressed calculations keep their full metadata.
-- **External parsing is unverified.** How any external reader parses a stored currency symbol, grouping commas, accounting parentheses, or trailing `%` when it reformats or recalculates is not tested.
+- **Checked in Acrobat 26.003 (macOS), 2026-12-24** with `tools/delivery_validation/verify_acrobat_forms.py`: every field kind filled in either program opens in the other, a signature box can be signed there, and the boxes labeled "Acrobat & LedgerPDF" on the four sample forms show the same results. No other reader has been checked.
 - **LedgerPDF re-evaluates in `Decimal`.** When it next recalculates the form, it evaluates from stored inputs rather than trusting an externally computed total. Pre-existing binary-float `/V` text (for example `0.30000000000000004`) is accepted on reopen via `allow_extra_frac=True` and quantized to the field format (`test_acrobat_binary_float_stored_value_quantized_on_reopen`).
 
 ### Display Actions (`/AA /F`, `/AA /K`)
 
 | Format | Emitted | External Display Bound |
 |---|---|---|
-| `number` / `currency`, `rounding: "half_up"`, `negative_style` `minus` or `parens` | `AFNumber_Format` + `AFNumber_Keystroke` | LedgerPDF-saved values already sit on the display grid. Values typed in an external reader with more fractional digits are rounded by that reader in binary64 (`1.005` may display as `1.00` where LedgerPDF shows `1.01`). Unverified in any external reader. |
-| `percent`, `half_up`, `minus` | `AFPercent_Format` + `AFPercent_Keystroke` | Adobe documents `AFPercent_*` as treating the field value as a fraction and multiplying by 100. LedgerPDF stores the display string (`21.50%`), not the fraction. External percent display of LedgerPDF-saved values is **unverified and may differ**. Treat LedgerPDF's `/V` and `/AP` as authoritative. |
+| `number` / `currency`, `rounding: "half_up"`, `negative_style` `minus` or `parens` | `AFNumber_Format` + `AFNumber_Keystroke` | LedgerPDF-saved values already sit on the display grid. Values typed in an external reader with more fractional digits are rounded by that reader in binary64 (`1.005` may display as `1.00` where LedgerPDF shows `1.01`). Checked in Acrobat 26.003: `1.005`, `2.675` and `10.005%` display as `1.01`, `2.68` and `10.01%`, the same as LedgerPDF, and `-0.004` displays as `($0.00)`, which LedgerPDF accepts. Other readers are unverified. |
+| `percent`, `half_up`, `minus` | `AFPercent_Format` + `AFPercent_Keystroke` | Adobe documents `AFPercent_*` as treating the field value as a fraction and multiplying by 100. LedgerPDF stores the fraction (`0.215`). |
 | Numeric dates `YYYY-MM-DD`, `MM/DD/YYYY`, `DD/MM/YYYY` | `AFDate_FormatEx` + `AFDate_KeystrokeEx` | Fixed zero-padded mask. Unverified in any external reader. |
 | `trailing_minus`, `rounding` other than `half_up`, `parens` on percent, `MMM DD, YYYY` | **None** | LedgerPDF writes `/V` and `/AP` only. |
 

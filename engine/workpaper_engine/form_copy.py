@@ -42,6 +42,7 @@ from .edit_copy_io import MAX_SOURCE_BYTES, publish_new_pdf
 from .form_calc import (
     FormCalcError,
     evaluate_form,
+    format_from_actions,
     is_allowlisted_aa_dict,
     is_allowlisted_action_script,
     normalize_calc_spec,
@@ -49,6 +50,8 @@ from .form_calc import (
     parse_and_format_date,
     parse_ledger_calc_metadata,
     serialize_ledger_calc_metadata,
+    shown_number_text,
+    stored_number_text,
 )
 from .geometry import appearance_matrix, user_to_visual
 from .pdf_snapshot import read_pdf_snapshot
@@ -872,7 +875,7 @@ def _simple_ap_frame(instructions, bbox, *, blank: bool, unit: float = 1.0) -> t
     if len(background) != 4 or len(clip) != 4 or \
             not all(math.isfinite(v) for v in (x0, y0, x1, y1, *background, *clip)) or \
             x0 != 0 or y0 != 0 or x1 * unit < 8 - 0.05 or y1 * unit < 8 - 0.05 or \
-            background != [0, 0, x1, y1]:
+            not _covers_box(background, x1, y1):
         _refuse("FORM_UNSUPPORTED_FIELD", "The saved text appearance has unsupported bounds.")
     cx, cy, cw, ch = clip
     if not (0 <= cx < cx + cw <= x1 + 1e-4 and 0 <= cy < cy + ch <= y1 + 1e-4 and cw * unit > 4 and ch * unit > 4):
@@ -990,6 +993,11 @@ def _numbers(operands, count: int) -> list[float]:
     return numbers
 
 
+def _covers_box(background, x1: float, y1: float) -> bool:
+    """Acrobat writes the box to two decimals and its background to four, so they can differ slightly."""
+    return background[:2] == [0, 0] and abs(background[2] - x1) <= 1e-3 and abs(background[3] - y1) <= 1e-3
+
+
 def _acrobat_resources_ok(resources) -> bool:
     if not set(resources) <= {"/Font", "/ProcSet"}:
         return False
@@ -999,6 +1007,40 @@ def _acrobat_resources_ok(resources) -> bool:
         return False
     fonts = resources.get(Name("/Font"))
     return isinstance(fonts, Dictionary) and 1 <= len(fonts) <= 4
+
+
+def _joined_acrobat_runs(instructions, resources):
+    """Acrobat saves "Filled in Acrobat" as one run per word, each moved right by the width of the
+    last. Return the same text as one run, or None when it is not one unbroken line of text."""
+    ops = tuple(str(inst.operator) for inst in instructions)
+    head, tail = _ACROBAT_TEXT_AP_OPS[:18], _ACROBAT_TEXT_AP_OPS[18:]
+    middle = ops[18:-3]
+    if ops[:18] != head or ops[-3:] != tail or middle != ("Td", "Tj") * (len(middle) // 2):
+        return None
+    if not middle:
+        return instructions
+    try:
+        name, size = instructions[14].operands
+        size = _numbers([size], 1)[0]
+        face, _ = _font_vector(_named_font({"attributes": {}}, resources, str(name)[1:]))
+        words, drift = [], 0.0
+        for index in range(17, len(instructions) - 3, 2):
+            (shown,) = instructions[index].operands
+            if not isinstance(shown, String) or not bytes(shown):
+                return None
+            if words:
+                across, down = _numbers(instructions[index - 1].operands, 2)
+                step = across - pdfmetrics.stringWidth(words[-1], face, size)
+                drift += step
+                # Acrobat starts a run only after a space and rounds each step by up to about 0.004 of
+                # the size. So nothing inside a figure can move, and a line cannot slide out of its box.
+                if down or not words[-1].endswith(" ") or abs(step) > 0.02 * size or abs(drift) > 0.1 * size:
+                    return None
+            words.append(bytes(shown).decode("ascii"))
+    except (ValueError, TypeError, OverflowError):
+        return None
+    run = ContentStreamInstruction([String("".join(words).encode("ascii"))], Operator("Tj"))
+    return [*instructions[:17], run, *instructions[-3:]]
 
 
 def _acrobat_text_ap(item, normal, instructions, resources, bbox, new_value, *, unit: float = 1.0):
@@ -1029,7 +1071,7 @@ def _acrobat_text_ap(item, normal, instructions, resources, bbox, new_value, *, 
     if list(instructions[8].operands) != [Name("/Tx")]:
         _refuse("FORM_UNSUPPORTED_FIELD", unsupported)
     if x0 != 0 or y0 != 0 or x1 * unit < 8 - 0.05 or y1 * unit < 8 - 0.05 or \
-            background != [0, 0, x1, y1] or \
+            not _covers_box(background, x1, y1) or \
             any(not 0 <= v <= 1 for v in (*fill, *stroke, *ink)):
         _refuse("FORM_UNSUPPORTED_FIELD", "The saved text appearance has unsupported bounds.")
     if not (0 <= bx and 0 <= by and bw > 0 and bh > 0 and bx + bw <= x1 + 1e-4 and by + bh <= y1 + 1e-4):
@@ -1088,8 +1130,9 @@ def _text_ap_widget(item, widget, page_rotate: int, unit: float, new_value: str 
         instructions = list(pikepdf.parse_content_stream(normal))
     except pikepdf.PdfError:
         _refuse("FORM_UNSUPPORTED_FIELD", "The saved text appearance cannot be parsed.")
-    if tuple(str(inst.operator) for inst in instructions) == _ACROBAT_TEXT_AP_OPS:
-        return _acrobat_text_ap(item, normal, instructions, resources, bbox, new_value, unit=unit)
+    joined = _joined_acrobat_runs(instructions, resources)
+    if joined is not None:
+        return _acrobat_text_ap(item, normal, joined, resources, bbox, new_value, unit=unit)
     if any(str(inst.operator) not in _SAFE_AP_OPS for inst in instructions):
         _refuse("FORM_UNSUPPORTED_FIELD", "The saved text appearance has dynamic content.")
     shows = [i for i, inst in enumerate(instructions) if str(inst.operator) == "Tj"]
@@ -1097,6 +1140,10 @@ def _text_ap_widget(item, widget, page_rotate: int, unit: float, new_value: str 
     matrices = [inst for inst in instructions if str(inst.operator) == "Tm"]
     current = _ascii(item.get("display_value", item["value"]))
     if not shows and current == "":
+        if tuple(str(inst.operator) for inst in instructions) == _ACROBAT_TEXT_AP_OPS[:8]:
+            # A box cleared in Acrobat keeps its background and border and has no /Tx part at all.
+            instructions += [ContentStreamInstruction([Name("/Tx")], Operator("BMC")),
+                             ContentStreamInstruction([], Operator("EMC"))]
         return _blank_text_ap(item, normal, instructions, resources, bbox, new_value, unit=unit)
     if len(shows) != 1 or len(fonts) != 1 or len(matrices) != 1 or \
             sum(str(inst.operator) == "BT" for inst in instructions) != 1 or \
@@ -1384,7 +1431,32 @@ def _values(fields: list[dict]) -> None:
             if not isinstance(value, String):
                 _refuse("FORM_UNSUPPORTED_FIELD", "A text field has an unsupported saved value.")
             item["value"] = _ascii(str(value))
-            _text_ap(item)
+            fmt = (item.get("meta") or {}).get("format")
+            if fmt is None and item["kind"] == "text":
+                fmt = format_from_actions(item["field"])
+                if fmt is not None:
+                    item["meta"] = {**(item.get("meta") or {}), "format": fmt}
+            shown = shown_number_text(item["value"], fmt)
+            if shown == item["value"]:
+                _text_ap(item)
+                continue
+            # A plain number is saved under formatted text. Files from earlier versions, and other
+            # programs, save and show the same text, so that is still accepted.
+            plain = item["value"]
+            item["value"] = shown
+            if plain.startswith("-") and not shown.startswith(("-", "(")):
+                # Acrobat shows a negative that rounds to nothing as ($0.00), LedgerPDF as $0.00.
+                item["display_value"] = f"({shown})" if fmt.get("negative_style") == "parens" else f"-{shown}"
+                try:
+                    _text_ap(item)
+                    continue
+                except FormCopyRefusal:
+                    del item["display_value"]
+            try:
+                _text_ap(item)
+            except FormCopyRefusal:
+                item["value"] = plain
+                _text_ap(item)
         elif item["kind"] == "choice":
             options, index, display = _choice_options(item)
             choice_count += len(options)
@@ -1727,11 +1799,12 @@ def _apply_to_pdf(pdf, item: dict, wanted) -> None:
         appearances = Dictionary(w_obj[Name("/AP")])
         appearances[Name("/N")] = revised
         w_obj[Name("/AP")] = appearances
-    field[Name("/V")] = String(wanted)
+    field[Name("/V")] = String(stored_number_text(wanted, (item.get("meta") or {}).get("format"))
+                               if item["kind"] == "text" else wanted)
     if item["kind"] == "choice" and item["has_selection_index"]:
         selected = next(index for index, option in enumerate(item["options"]) if option["value"] == wanted)
         field[Name("/I")] = Array([selected])
-    if item["kind"] == "choice":
+    if item["kind"] == "choice" or "display_value" in item:
         item["display_value"] = display
 
 

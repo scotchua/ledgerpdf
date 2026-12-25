@@ -4,7 +4,7 @@
   "forms": [
     {
       "filename": "01_schedule_c_chained_sums.pdf",
-      "sha256": "80aef72eaa4581a89b6f90fe5108743d0130a0ebd5219c3c53986d7d6ea25cbe",
+      "sha256": "5f45f1856cdecd9270b141820d08477ab0b4d08b57b2edb2af6c382e695a3438",
       "title": "01 - Synthetic Schedule C Chained Sums",
       "fields": [
         {
@@ -277,7 +277,7 @@
     },
     {
       "filename": "02_invoice_exact_product_and_total.pdf",
-      "sha256": "a482e77beebd457ea1df926fe564f6e6ef7f8568230f7fb080e5bc62b15d941a",
+      "sha256": "71eac6f151b6c7ec0755371ace94fe730b74140ecc16d0b0d18a218ad33ab2c3",
       "title": "02 - Synthetic Invoice Exact Product & Total",
       "fields": [
         {
@@ -505,7 +505,7 @@
     },
     {
       "filename": "03_percent_rounding_and_cap.pdf",
-      "sha256": "bdd317dda27293f2877aa1a1492d627430bcc9ed65cc2ba9986dc254f5194af4",
+      "sha256": "0fdd9fcc872eaac3296887b76a7c71e3b50147966e7325dfb683e465eed31cdb",
       "title": "03 - Synthetic Percent, Rounding & MIN Cap",
       "fields": [
         {
@@ -757,7 +757,7 @@
     },
     {
       "filename": "04_ledgerpdf_only_tax_worksheet.pdf",
-      "sha256": "32db1d8d9005ecd2e7ac139b230ce6b753328ba47baf0dc31996311e50b71816",
+      "sha256": "0808b6801df1d418955c0505a0c964a431f82e85437dfd6e9bb66e24c516bbdd",
       "title": "04 - Synthetic LedgerPDF-Only Tax Worksheet",
       "fields": [
         {

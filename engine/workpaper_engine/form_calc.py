@@ -1331,6 +1331,90 @@ def _format_actions(kind: str, fmt: dict[str, Any] | None) -> dict[str, str]:
     return actions
 
 
+def stored_number_text(shown: object, fmt: dict[str, Any] | None) -> str:
+    """Text to save in /V or /DV for a value LedgerPDF shows as ``shown``.
+
+    Acrobat's own number functions read "$1,250.75" as not a number and stop with an error box, so a
+    box that carries Acrobat's number or percent format is saved as a plain number ("1250.75", and
+    "0.21" for 21%). Its appearance keeps the formatted text. Every other value is saved as shown.
+    """
+    text = "" if shown is None else str(shown)
+    if text == "" or not isinstance(fmt, dict) or fmt.get("kind") not in ("number", "currency", "percent") \
+            or "F" not in _format_actions("text", fmt):
+        return text
+    value = parse_numeric(text, currency_symbol=fmt.get("currency_symbol", "$"), allow_extra_frac=True)
+    return "" if value is None else format_decimal(value, {"kind": "none"})
+
+
+def shown_number_text(stored: str, fmt: dict[str, Any] | None) -> str:
+    """Formatted text for a plain number saved in /V. Text that is not a number comes back unchanged."""
+    if stored == "" or not isinstance(fmt, dict) or fmt.get("kind") not in ("number", "currency", "percent"):
+        return stored
+    try:
+        value = parse_numeric(stored, currency_symbol=fmt.get("currency_symbol", "$"), allow_extra_frac=True)
+        return format_decimal(value, fmt)
+    except FormCalcError:
+        return stored
+
+
+_RE_SAVED_FORMAT = re.compile(
+    r'AF(?:Number_Format\(([0-6]), ([01]), ([02]), 0, "([^"]*)", true|Percent_Format\(([0-6]), ([01]))\);')
+
+
+def _entry(node: Any, key: str | int) -> Any:
+    """One dictionary entry from either PDF library, or None."""
+    try:
+        return node[key]
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError):
+        return None
+
+
+def format_from_actions(field: Any) -> dict[str, Any] | None:
+    """The number or percent format a box's own Acrobat action states, for files without /LedgerCalc.
+
+    Flattened exports, assembled packages and other programs keep the box and drop that record. Only a
+    script this module would write itself is recognized."""
+    code = str(_entry(_entry(_entry(field, "/AA"), "/F"), "/JS"))
+    match = _RE_SAVED_FORMAT.fullmatch(code)
+    if match is None:
+        return None
+    decimals, separator, negative, symbol, pct_decimals, pct_separator = match.groups()
+    raw = ({"kind": "percent", "decimals": int(pct_decimals), "thousands_sep": pct_separator == "0"}
+           if pct_decimals is not None else
+           {"kind": "currency" if symbol else "number", "decimals": int(decimals), "thousands_sep": separator == "0",
+            "negative_style": "parens" if negative == "2" else "minus", **({"currency_symbol": symbol} if symbol else {})})
+    try:
+        fmt = normalize_format_spec(raw)
+    except FormCalcError:
+        return None
+    return fmt if _format_actions("text", fmt).get("F") == code else None
+
+
+_RE_SHOWN_RUN = re.compile(rb"\(((?:\\.|[^\\()])*)\)\s*Tj", re.DOTALL)
+
+
+def _printed_text(field: Any) -> str | None:
+    """The plain text a box's own appearance prints, or None when it cannot be read simply."""
+    box = field if _entry(field, "/AP") is not None else _entry(_entry(field, "/Kids"), 0)
+    normal = _entry(_entry(box, "/AP"), "/N")
+    try:
+        if hasattr(normal, "get_object"):
+            normal = normal.get_object()
+        read = getattr(normal, "read_bytes", None) or getattr(normal, "get_data", None)
+        text = b"".join(_RE_SHOWN_RUN.findall(read()))
+    except Exception:  # noqa: BLE001 - a damaged appearance only means the saved value is reported as is
+        return None
+    text = text.replace(b"\\050", b"(").replace(b"\\051", b")")
+    return re.sub(rb"\\([()\\])", rb"\1", text).decode("latin-1")
+
+
+def shown_field_text(field: Any, value: object) -> str:
+    """The saved value as the box prints it (0.21 as 21.00%), or as saved when it prints something else."""
+    text = str(value)
+    shown = shown_number_text(text, format_from_actions(field) or format_from_actions(_entry(field, "/Parent")))
+    return shown if shown != text and _printed_text(field) == shown else text
+
+
 def _external_number_decimals(fmt: dict[str, Any] | None) -> int | None:
     """Display decimals for a number/currency format that also emits AFNumber_* actions, else None."""
     if not isinstance(fmt, dict) or fmt.get("kind") not in ("number", "currency"):

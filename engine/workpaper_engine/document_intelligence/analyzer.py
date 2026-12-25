@@ -22,6 +22,7 @@ import pypdf
 import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
 
+from ..form_calc import shown_field_text
 from ..geometry import PageGeom, user_to_visual
 from ..pdf_snapshot import read_pdf_snapshot
 from . import (
@@ -302,6 +303,8 @@ def _extract_annotations_and_fields(
                 except Exception:
                     t_name = ""
             val = str(obj.get("/V", obj.get("/AS", "")))
+            if ft == "Tx":
+                val = shown_field_text(obj, val)
             ff = int(obj.get("/Ff", 0) or 0)
             ftype = {
                 "Tx": "text",
