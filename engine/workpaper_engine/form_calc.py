@@ -1361,11 +1361,11 @@ _RE_SAVED_FORMAT = re.compile(
     r'AF(?:Number_Format\(([0-6]), ([01]), ([02]), 0, "([^"]*)", true|Percent_Format\(([0-6]), ([01]))\);')
 
 
-def _entry(node: Any, key: str) -> Any:
+def _entry(node: Any, key: str | int) -> Any:
     """One dictionary entry from either PDF library, or None."""
     try:
         return node[key]
-    except (KeyError, TypeError, ValueError, AttributeError):
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError):
         return None
 
 
@@ -1390,9 +1390,29 @@ def format_from_actions(field: Any) -> dict[str, Any] | None:
     return fmt if _format_actions("text", fmt).get("F") == code else None
 
 
+_RE_SHOWN_RUN = re.compile(rb"\(((?:\\.|[^\\()])*)\)\s*Tj", re.DOTALL)
+
+
+def _printed_text(field: Any) -> str | None:
+    """The plain text a box's own appearance prints, or None when it cannot be read simply."""
+    box = field if _entry(field, "/AP") is not None else _entry(_entry(field, "/Kids"), 0)
+    normal = _entry(_entry(box, "/AP"), "/N")
+    if hasattr(normal, "get_object"):
+        normal = normal.get_object()
+    read = getattr(normal, "read_bytes", None) or getattr(normal, "get_data", None)
+    try:
+        text = b"".join(_RE_SHOWN_RUN.findall(read()))
+    except Exception:  # noqa: BLE001 - a damaged appearance only means the saved value is reported as is
+        return None
+    text = text.replace(b"\\050", b"(").replace(b"\\051", b")")
+    return re.sub(rb"\\([()\\])", rb"\1", text).decode("latin-1")
+
+
 def shown_field_text(field: Any, value: object) -> str:
-    """What a box shows for its saved value: 0.21 in a percent box reads 21.00%."""
-    return shown_number_text(str(value), format_from_actions(field) or format_from_actions(_entry(field, "/Parent")))
+    """The saved value as the box prints it (0.21 as 21.00%), or as saved when it prints something else."""
+    text = str(value)
+    shown = shown_number_text(text, format_from_actions(field) or format_from_actions(_entry(field, "/Parent")))
+    return shown if shown != text and _printed_text(field) == shown else text
 
 
 def _external_number_decimals(fmt: dict[str, Any] | None) -> int | None:

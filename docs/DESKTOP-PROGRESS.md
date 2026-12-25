@@ -93,12 +93,12 @@ Rubric version 1
 | MK-01 | Markup and comparison | 2 | earned | #23 | Tick marks, stamps, tapes and shapes export as standard annotations that land within tolerance in pdfium and poppler. | `engine/tests/test_graphic_pdf.py`, `engine/tests/test_shape_pdfkit_compatibility.py`, `app/scripts/verify-viewers.mjs` |
 | MK-02 | Markup and comparison | 2 | earned | #23 | Native notes, text highlights and replies are listed, added and answered on a new copy without changing the source. | `engine/tests/test_source_comments.py`, `engine/tests/test_native_note_copy.py`, `engine/tests/test_text_highlight_copy.py`, `engine/tests/test_comment_reply_copy.py` |
 | MK-03 | Markup and comparison | 2 | earned | #23 | Compare a page or page range of two PDFs with text line deltas and a visual difference image, leaving both files intact. | `engine/tests/test_compare_pages.py`, `engine/tests/test_compare_range.py` |
-| MK-04 | Markup and comparison | 1 | open | none | Set a review status (Accepted, Rejected, Cancelled or Completed) on a native comment as a standard status reply that Acrobat displays. | none |
-| MK-05 | Markup and comparison | 1 | open | none | Exchange comments with Acrobat through XFDF import and export with no lost or duplicated annotations on a fixed corpus. | none |
+| MK-04 | Markup and comparison | 1 | earned | #51 | Set a review status (Accepted, Rejected, Cancelled or Completed) on a native comment as a standard status reply that Acrobat displays. | `engine/tests/test_comment_status_copy.py`, `tools/delivery_validation/acrobat_mk_verify.py` |
+| MK-05 | Markup and comparison | 1 | earned | #51 | Exchange comments with Acrobat through XFDF import and export with no lost or duplicated annotations on a fixed corpus. | `engine/tests/test_xfdf_exchange.py`, `tools/delivery_validation/acrobat_mk_verify.py` |
 | FORM-01 | Forms | 2 | earned | #23 | Fill text and checkbox fields across several pages and save one new interactive PDF whose saved appearances match the values. | `engine/tests/test_form_copy.py`, `engine/tests/test_form_batch.py` |
 | FORM-02 | Forms | 2 | earned | #23 | Fill dropdown and radio fields by export value without changing other widgets. | `engine/tests/test_form_choice_copy.py`, `engine/tests/test_form_radio_copy.py` |
 | FORM-03 | Forms | 1 | earned | #23 | Author blank text and checkbox fields on a static PDF copy that the fill tools then fill and save. | `engine/tests/test_form_author.py` |
-| FORM-04 | Forms | 2 | open | none | Author dropdown, radio, date and signature fields with a set tab order, verified fillable in Acrobat and the app. | none |
+| FORM-04 | Forms | 2 | earned | #51 | Author dropdown, radio, date and signature fields with a set tab order, verified fillable in Acrobat and the app. | `engine/tests/test_form_advanced_author.py`, `engine/tests/test_form_acrobat_saved.py`, `tools/delivery_validation/acrobat_forms_verify.py` |
 | FORM-05 | Forms | 1 | open | none | Field calculations and number formats compute the same in the app and Acrobat on a fixed tax form corpus. | none |
 | OCR-01 | OCR and tables | 3 | earned | #23 | Make a scanned page searchable in a new file with the page image unchanged and words labeled as OCR estimates. | `engine/tests/test_searchable_copy.py`, `engine/tests/test_ocr_writer_provenance.py`, `engine/tests/test_ocr_vision_bridge.py` |
 | OCR-02 | OCR and tables | 1 | earned | #23 | Batch OCR adds text layers to the scanned pages of a mixed document and skips pages that already have native text. | `engine/tests/test_searchable_copy.py`, `app/scripts/verify-searchable-copy-mcp.mjs` |
@@ -114,13 +114,13 @@ Rubric version 1
 | PRIV-04 | Privacy and preservation | 2 | earned | #26 | Search and redact. Remove every occurrence of a term or pattern such as an SSN or EIN as text without rasterizing whole pages, verified by extraction in two readers. | `engine/tests/test_text_redaction.py` |
 | AGT-01 | Agents | 3 | earned | #23 | An MCP agent drives the same binder model as the UI, every action is attributed and journalled, and agent marks are removable by run. | `app/scripts/mcp-check.mjs`, `app/scripts/live-check.mjs` |
 | AGT-02 | Agents | 2 | earned | #23 | Standalone agent file access is refused outside user-approved folders, and an agent-compiled engagement binder is checked against a hidden answer key. | `app/scripts/mcp-check.mjs`, `spike/verify_engagement.py` |
-| AGT-03 | Agents | 1 | open | none | Per-action approval. A user can hold agent writes to the open binder for individual approval before they apply. | none |
+| AGT-03 | Agents | 1 | earned | #41 | Per-action approval. A user can hold agent writes to the open binder for individual approval before they apply. | `app/scripts/verify-live-approval.ts`, `app/scripts/live-approval-check.mjs` |
 | A11Y-01 | Accessibility and release | 1 | earned | #23 | Inspect a PDF's tagging, title and language read-only, and set the title and language on a new copy. | `engine/tests/test_accessibility_inspection.py`, `engine/tests/test_document_properties_copy.py`, `app/scripts/verify-pdf-accessibility-ipc.mjs` |
 | REL-01 | Accessibility and release | 1 | earned | #23 | Release checks tie app and engine versions together and enforce Electron fuses and packaging settings. | `app/scripts/verify-release-config.mjs`, `app/scripts/verify-package.mjs` |
 | A11Y-02 | Accessibility and release | 1 | open | none | Accessible output. Binder exports carry tags that pass an independent PDF/UA check, and the desktop UI passes a keyboard and screen reader audit. | none |
 | REL-02 | Accessibility and release | 1 | open | none | A signed Windows installer that installs without an unrecognised publisher warning. | none |
 | SIG-01 | Digital signatures | 1 | earned | #26 | Validate existing digital signatures and show signer, time and integrity without changing the file. | `engine/tests/test_pdf_signatures.py` |
-| SIG-02 | Digital signatures | 1 | open | none | Apply a certificate-based signature that validates in Acrobat and keeps earlier signatures valid. | none |
+| SIG-02 | Digital signatures | 1 | earned | #51 | Apply a certificate-based signature that validates in Acrobat and keeps earlier signatures valid. | `app/scripts/verify-certificate-signing-desktop.py`, `tools/delivery_validation/acrobat_sig_verify.py` |
 <!-- checklist:end -->
 
 ## Rebaseline log

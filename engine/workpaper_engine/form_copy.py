@@ -1030,10 +1030,11 @@ def _joined_acrobat_runs(instructions, resources):
                 return None
             if words:
                 across, down = _numbers(instructions[index - 1].operands, 2)
-                drift += across - pdfmetrics.stringWidth(words[-1], face, size)
-                # Acrobat rounds each step. The total stays far below the width of any digit, so no
-                # figure can be pushed out of view or printed over another.
-                if down or abs(drift) > 0.1 * size:
+                step = across - pdfmetrics.stringWidth(words[-1], face, size)
+                drift += step
+                # Acrobat starts a run only after a space and rounds each step by up to about 0.004 of
+                # the size. So nothing inside a figure can move, and a line cannot slide out of its box.
+                if down or not words[-1].endswith(" ") or abs(step) > 0.02 * size or abs(drift) > 0.1 * size:
                     return None
             words.append(bytes(shown).decode("ascii"))
     except (ValueError, TypeError, OverflowError):

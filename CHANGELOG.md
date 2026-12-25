@@ -51,8 +51,10 @@ Versioning once a stable compatibility promise is published.
   text. Acrobat read "$1,250.75" as not a number, so editing an amount there
   showed an error and broke the totals. In a form saved by 0.3.6 or earlier, a
   box is saved the new way when its value next changes in LedgerPDF.
-- Boxes filled or cleared in Acrobat open here again. Before, anything typed
-  there with a space in it, and most amounts, was refused.
+- Text, amounts and percents typed in Acrobat, and boxes cleared there, open
+  here. Before, anything typed there with a space in it, and most amounts, was
+  refused. A form where the saved value and the printed one disagree is still
+  refused.
 
 ### Fixed: approving agent changes
 

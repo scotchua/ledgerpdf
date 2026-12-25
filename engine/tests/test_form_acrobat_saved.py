@@ -6,11 +6,13 @@ tools/delivery_validation/acrobat_forms_verify.py.
 
 from hashlib import sha256
 from pathlib import Path
+import re
 
 import pikepdf
 from pikepdf import Array, Name, String
 import pypdf
 import pytest
+from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfgen.canvas import Canvas
 
 from workpaper_engine.binder import export_binder
@@ -214,3 +216,38 @@ def test_other_readers_report_what_the_box_shows(tmp_path):
     for path in (form, old):
         annots = [a.get_object() for a in pypdf.PdfReader(str(path)).pages[0]["/Annots"]]
         assert {a["/T"]: shown_field_text(a, a["/V"]) for a in annots} == shown
+
+
+@pytest.mark.parametrize("name,value", [("rate", "21"), ("rate", "7.5"), ("wages", "1250.756")])
+def test_other_readers_leave_a_value_another_program_printed_as_saved(tmp_path, name, value):
+    form = _author(tmp_path, [{"name": "wages", "format": MONEY, "default_value": "1"},
+                              {"name": "rate", "format": PERCENT, "default_value": "1%"}])
+    saved = _acrobat_saved(form, name, value, f"({value}) Tj")
+    with pikepdf.open(saved) as pdf:
+        assert _page_form_values(pdf.pages[0].obj)[name] == value
+    annots = [a.get_object() for a in pypdf.PdfReader(str(saved)).pages[0]["/Annots"]]
+    assert {a["/T"]: shown_field_text(a, a["/V"]) for a in annots}[name] == value
+
+
+@pytest.mark.parametrize("moved", [0, 0.05, 1.19, -1.19])
+def test_a_figure_printed_in_separate_pieces_is_refused(tmp_path, moved):
+    form = _author(tmp_path, [{"name": "wages", "format": MONEY, "default_value": "1"}])
+    with pikepdf.open(form) as pdf:
+        drawn = pdf.Root.AcroForm.Fields[0].AP.N.read_bytes()
+    size = float(re.search(rb" ([\d.]+) Tf", drawn)[1])
+    first, dot = (pdfmetrics.stringWidth(part, "Helvetica", size) for part in ("$1,250", "."))
+    runs = f"($1,250) Tj\n{first + moved:.4f} 0 Td\n(.) Tj\n{dot - 2 * moved:.4f} 0 Td\n(25) Tj"
+    saved = _acrobat_saved(form, "wages", "1250.25", runs)
+    with pytest.raises(FormCopyRefusal):
+        form_fields({"path": str(saved), "page_index": 0})
+
+
+def test_a_long_sentence_typed_in_acrobat_opens(tmp_path):
+    text = "We agreed all of the wages in box 1 to the final W-2 forms, less two small items."
+    form = _author(tmp_path, [{"name": "note", "rect": [0.03, 0.1, 0.94, 0.03]}])
+    words = [f"{word} " for word in text.split(" ")]
+    words[-1] = words[-1][:-1]
+    runs = f"({words[0]}) Tj"
+    for before, word in zip(words, words[1:]):  # Acrobat's own rounding, about 0.002 of the size a word
+        runs += f"\n{pdfmetrics.stringWidth(before, 'Helvetica', 12) - 0.024:.3f} 0 Td\n({word}) Tj"
+    assert _values(_acrobat_saved(form, "note", text, runs)) == {"note": text}
