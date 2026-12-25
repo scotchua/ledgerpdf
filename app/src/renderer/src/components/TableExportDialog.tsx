@@ -1,16 +1,19 @@
 import { useEffect, useRef, useState } from 'react'
+import type { EditCopyOriginalRequest } from '../../../shared/edit-copy'
 import { dialogKeyHandler, focusReturnTarget } from '../dialog-focus'
+import type { BinderPageOriginal } from '../edit-copy-original'
 
 /**
- * Table to Excel: asks for the page that holds the table, then main asks for
- * the PDF and the new .xlsx name. Native text only; a scanned page needs a
- * searchable copy first.
+ * Table to Excel: asks for the page that holds the table, then main exports
+ * from the currently open PDF (or a PDF you choose) into a new .xlsx file.
+ * Native text only; a scanned page needs a searchable copy first.
  */
-export default function TableExportDialog({ onRun, onClose }: {
-  onRun: (page: number) => void
+export default function TableExportDialog({ binderPage = null, onRun, onClose }: {
+  binderPage?: BinderPageOriginal | null
+  onRun: (page: number, original?: EditCopyOriginalRequest) => void
   onClose: () => void
 }): React.JSX.Element {
-  const [page, setPage] = useState('1')
+  const [page, setPage] = useState(binderPage?.available ? String(binderPage.sourcePage) : '1')
   const dialog = useRef<HTMLElement>(null)
   const first = useRef<HTMLInputElement>(null)
   const closeRef = useRef(onClose)
@@ -49,16 +52,30 @@ export default function TableExportDialog({ onRun, onClose }: {
         aria-labelledby="table-export-title" tabIndex={-1} onMouseDown={(e) => e.stopPropagation()}>
         <h2 id="table-export-title">Table to Excel</h2>
         <p className="lo-why">
-          Groups the text on one page of a PDF you choose next into rows and columns and saves a new
-          Excel workbook. Amounts become numbers. Check the result against the page; scanned pages
-          need a searchable copy first.
+          {binderPage?.available
+            ? `Groups the text on one page of ${binderPage.name} (starting on physical page ${binderPage.sourcePage}) into rows and columns and saves a new Excel workbook. Amounts become numbers. Check the result against the page; scanned pages need a searchable copy first.`
+            : 'Groups the text on one page of a PDF you choose next into rows and columns and saves a new Excel workbook. Amounts become numbers. Check the result against the page; scanned pages need a searchable copy first.'}
         </p>
-        <form onSubmit={(e) => { e.preventDefault(); if (pageOk) onRun(Number(page.trim())) }}>
+        {binderPage && !binderPage.available && <p className="lo-note" role="status">{binderPage.reason}</p>}
+        <form onSubmit={(e) => {
+          e.preventDefault()
+          if (pageOk) onRun(Number(page.trim()), binderPage?.available ? binderPage.request : undefined)
+        }}>
           <label>Page number <input ref={first} value={page} inputMode="numeric" aria-invalid={!pageOk}
             onChange={(e) => setPage(e.target.value)} /></label>
           <div className="lo-foot">
             <button type="button" onClick={onClose}>Cancel</button>
-            <button type="submit" disabled={!pageOk}>Choose PDF…</button>
+            {binderPage?.available ? (
+              <>
+                <button type="button" disabled={!pageOk}
+                  onClick={() => { if (pageOk) onRun(Number(page.trim()), undefined) }}>
+                  Choose a different PDF…
+                </button>
+                <button type="submit" disabled={!pageOk}>Export table…</button>
+              </>
+            ) : (
+              <button type="submit" disabled={!pageOk}>Choose PDF…</button>
+            )}
           </div>
         </form>
       </section>

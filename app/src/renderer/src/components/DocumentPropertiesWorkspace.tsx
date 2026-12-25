@@ -3,6 +3,14 @@ import { createPortal } from 'react-dom'
 import { documentPropertiesChangesSchema, documentPropertiesErrorCode, documentPropertiesErrorMessage, expectedPropertyChanges,
   type DocumentPropertiesChanges, type DocumentPropertiesPreview,
   type DocumentPropertiesSaved, type DocumentPropertiesSelection } from '../../../shared/document-properties'
+import type { BinderPageOriginal } from '../edit-copy-original'
+
+function openOriginalPropertiesError(cause: unknown): string {
+  const raw = cause instanceof Error ? cause.message : ''
+  if (/\bDOC_PROPERTIES_[A-Z_]+\b/.test(raw)) return documentPropertiesErrorMessage(cause)
+  const cleaned = raw.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '').trim()
+  return cleaned || 'This binder page has no verified original PDF. Choose the PDF yourself.'
+}
 
 type PreviewRecord = {
   selection: DocumentPropertiesSelection
@@ -19,7 +27,7 @@ function displayPreference(value: boolean | null): string {
   return value === true ? 'On' : value === false ? 'Off' : 'Could not determine'
 }
 
-export function DocumentPropertiesWorkspace({ onClose }: { onClose: () => void }): React.JSX.Element {
+export function DocumentPropertiesWorkspace({ binderPage = null, onClose }: { binderPage?: BinderPageOriginal | null; onClose: () => void }): React.JSX.Element {
   const dialog = useRef<HTMLElement>(null)
   const chooseButton = useRef<HTMLButtonElement>(null)
   const previewButton = useRef<HTMLButtonElement>(null)
@@ -27,6 +35,7 @@ export function DocumentPropertiesWorkspace({ onClose }: { onClose: () => void }
   const closeRef = useRef<() => void>(() => {})
   const generation = useRef(0)
   const selectionRef = useRef<DocumentPropertiesSelection | null>(null)
+  const initialBinderPageRef = useRef(binderPage)
   const choosingRef = useRef(false)
   const previewingRef = useRef(false)
   const savingRef = useRef(false)
@@ -129,6 +138,40 @@ export function DocumentPropertiesWorkspace({ onClose }: { onClose: () => void }
     setError('')
     setNotice('')
   }
+
+  useEffect(() => {
+    const initial = initialBinderPageRef.current
+    if (!initial) return
+    if (!initial.available) {
+      setNotice(initial.reason)
+      return
+    }
+    const run = ++generation.current
+    setError('')
+    setNotice('')
+    setChoosing(true)
+    void (async () => {
+      try {
+        const opened = await window.wpt.propertiesOpenOriginal(initial.request)
+        if (run !== generation.current) {
+          release(opened)
+          return
+        }
+        selectionRef.current = opened
+        setSelection(opened)
+        setPreview(null)
+        setSaved(null)
+        setChangeTitle(false)
+        setChangeLanguage(false)
+        setTitle(opened.info.title ?? '')
+        setLanguage(opened.info.language ?? '')
+      } catch (cause) {
+        if (run === generation.current) setNotice(openOriginalPropertiesError(cause))
+      } finally {
+        if (run === generation.current) setChoosing(false)
+      }
+    })()
+  }, [])
 
   const choose = async (): Promise<void> => {
     if (choosingRef.current || savingRef.current) return
@@ -263,11 +306,11 @@ export function DocumentPropertiesWorkspace({ onClose }: { onClose: () => void }
           <button type="button" onClick={close} disabled={saving} aria-label="Close document properties">Close</button>
         </header>
         <div className="document-properties-source">
-          <button type="button" ref={chooseButton} onClick={() => void choose()} disabled={choosing || saving}>
+          <button type="button" ref={chooseButton} onClick={() => void choose()} disabled={choosingRef.current || saving}>
             {selection ? 'Choose another PDF…' : 'Choose PDF…'}
           </button>
           {selection && <strong dir="auto" title={selection.name}>{selection.name}</strong>}
-          {choosing && <span role="status">Choosing PDF…</span>}
+          {choosing && <span role="status">Loading PDF…</span>}
         </div>
         {error && <p className="document-properties-error" role="alert">{error}</p>}
         {notice && <p className="document-properties-notice" role="status">{notice}</p>}

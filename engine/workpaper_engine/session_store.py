@@ -39,16 +39,19 @@ from PIL import Image
 from pikepdf import Array, Name, String
 
 from . import __version__
+from .geometry import is_page_crop, rect_within, turn_rect, uncrop_page_object
 from .graphic_stamps import normalized_graphic_state
 
 PAYLOAD_NAME = "workpaper.session.json"
 SESSION_ENVELOPE_VERSION = 1
-MAX_SESSION_FORMAT_VERSION = 15
+MAX_SESSION_FORMAT_VERSION = 16
 DETACHED_FINDING_FORMAT_VERSION = 11
 #: Resolve/Waive decisions and agent proposals on footing findings.
 DISPOSITION_FORMAT_VERSION = 14
 #: Human preparer and reviewer sign-offs on workpaper sections.
 SECTION_SIGNOFF_FORMAT_VERSION = 15
+#: Pages cropped inside the binder.
+PAGE_CROP_FORMAT_VERSION = 16
 _ATTRIBUTION_KEYS = {"actor", "run"}
 _SIGNOFF_KEYS = {"id", "role", "initials", "date", "at", "actor", "title", "pages", "supersedes"}
 _SIGNOFF_REQUIRED = _SIGNOFF_KEYS - {"supersedes"}
@@ -202,6 +205,37 @@ def _stated_cents(text: str) -> int | None:
     if int(integral) + (1 if fraction >= 0.5 else 0) != cents:
         return None
     return -cents if negative else cents
+
+
+def _validate_page_crops(pages: list, version: int) -> None:
+    """A crop decides where every mark on the page belongs, so a damaged one is refused."""
+    for page in pages:
+        origin = page.get("evidenceOrigin")
+        kept = origin.get("kept") if isinstance(origin, dict) else None
+        crop = page.get("crop")
+        if crop is None and kept is None:
+            continue
+        if version < PAGE_CROP_FORMAT_VERSION:
+            raise ValueError("A saved page crop requires binder format 16.")
+        if any(value is not None and not is_page_crop(value) for value in (crop, kept)):
+            raise ValueError("Invalid saved page crop.")
+
+
+def _evidence_rect(source: dict, pages: dict[str, dict]):
+    """A printed figure's place on its whole original page. Mirrors `evidenceRect` in the app."""
+    rect = source.get("rect")
+    page = pages.get(source.get("page")) or {}
+    origin = page.get("evidenceOrigin")
+    kept = origin.get("kept") if isinstance(origin, dict) else None
+    crop = page.get("crop")
+    if (kept is None and crop is None) or not isinstance(rect, list) or len(rect) != 4 or any(
+            type(value) not in (int, float) or not math.isfinite(value) for value in rect):
+        return rect
+    turn = page.get("rotate") or 0
+    for frame in (crop, kept):
+        if frame is not None:
+            rect = rect_within(rect, turn_rect(frame, turn))
+    return rect
 
 
 def _same_source_occurrence(first: dict, second: dict) -> bool:
@@ -373,7 +407,9 @@ def _validate_saved_findings(session: dict) -> None:
     if not isinstance(pages, list) or any(not isinstance(page, dict) or
                                           not isinstance(page.get("id"), str) for page in pages):
         raise ValueError("Invalid editable session pages.")
-    live = {page["id"] for page in pages}
+    _validate_page_crops(pages, version)
+    page_by_id = {page["id"]: page for page in pages}
+    live = set(page_by_id)
     findings = session.get("footingExceptions", [])
     if not isinstance(findings, list):
         raise ValueError("Invalid saved footing findings.")
@@ -411,7 +447,9 @@ def _validate_saved_findings(session: dict) -> None:
         if not isinstance(entries, list) or any(not isinstance(entry, dict) for entry in entries):
             raise ValueError("Invalid saved stated-total tape lines.")
         if any(isinstance(entry.get("source"), dict) and
-               _same_source_occurrence(entry["source"], source) for entry in entries):
+               _same_source_occurrence(
+                   {**entry["source"], "rect": _evidence_rect(entry["source"], page_by_id)},
+                   {**source, "rect": _evidence_rect(source, page_by_id)}) for entry in entries):
             raise ValueError("Saved stated-total evidence reuses an addend occurrence.")
     for item in findings:
         if not isinstance(item, dict) or not isinstance(item.get("page"), str) or not item["page"]:
@@ -1786,6 +1824,36 @@ def strip_embedded_session(pdf: pikepdf.Pdf) -> None:
         pass
 
 
+def _restore_cropped_pages(pdf: pikepdf.Pdf) -> list[int]:
+    """Show pages cropped inside the binder whole again, and say which (0-based).
+
+    The app applies the crop itself from the session, so it can still be changed
+    or removed after a reopen. Only an intact session whose page geometry nobody
+    has changed can say what the whole page was; otherwise the page stays as it is.
+    """
+    for raw in (_read_catalog_attachment(pdf), _read_page_attachment(pdf)):
+        try:
+            envelope = json.loads(raw.decode("utf-8")) if raw is not None else None
+            session = envelope["session"]
+            pages = session["pages"]
+            body = json.dumps(session, separators=(",", ":"), sort_keys=True).encode("utf-8")
+            if (envelope.get("wpt_session_version") != SESSION_ENVELOPE_VERSION or
+                    hashlib.sha256(body).hexdigest() != envelope.get("payload_sha256") or
+                    len(pages) != len(pdf.pages)):
+                continue
+            recorded = (envelope.get("binder_fingerprint") or {}).get("sha256")
+            _validate_page_crops(pages, session.get("formatVersion", 0))
+        except (UnicodeDecodeError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+        cropped = [index for index, page in enumerate(pages) if page.get("crop") is not None]
+        if not cropped or recorded != page_geometry_fingerprint(pdf):
+            return []
+        for index in cropped:
+            uncrop_page_object(pdf.pages[index].obj, pages[index]["crop"], int(pages[index].get("rotate") or 0))
+        return cropped
+    return []
+
+
 def clean_copy(source: str, destination: str) -> dict:
     """Write `source` to `destination` with our marks and session removed.
 
@@ -1793,6 +1861,9 @@ def clean_copy(source: str, destination: str) -> dict:
     carries our marks as real PDF annotations so that any viewer displays them;
     the app draws its own interactive layer on top from the session, so it needs
     the pages *without* them or every mark would appear twice.
+
+    A page cropped inside the binder is written whole again; `uncropped_pages`
+    lists those pages, and the app shows their crop from the session.
 
     Annotations from the client's original PDF are preserved and still render,
     which is the behaviour the app has always had for source files.
@@ -1812,6 +1883,7 @@ def clean_copy(source: str, destination: str) -> dict:
         with os.fdopen(fd, "w+b") as output:
             fd = -1
             with pikepdf.open(source) as pdf:
+                uncropped = _restore_cropped_pages(pdf)
                 removed = strip_wpt_annotations(pdf)
                 strip_embedded_session(pdf)
                 pdf.save(output)
@@ -1836,4 +1908,4 @@ def clean_copy(source: str, destination: str) -> dict:
             os.unlink(temporary)
         except FileNotFoundError:
             pass
-    return {"path": destination, "annotations_removed": removed}
+    return {"path": destination, "annotations_removed": removed, "uncropped_pages": uncropped}

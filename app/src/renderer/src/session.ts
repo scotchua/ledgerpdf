@@ -21,7 +21,14 @@ import { footingExceptionCoverSnapshot, footingExceptionsSchema, migrateLegacyFo
 import { z } from 'zod'
 import type { BookmarkIndexPlan, IndexBookmark } from '../../shared/bookmark-index'
 import type { RecipientPreviewBinder } from '../../shared/recipient-page-preview-desktop'
-import { checkGraphicState, usedGraphicAssets, type GraphicAsset, type GraphicStamp } from '../../shared/graphic-stamps'
+import {
+  checkGraphicState, graphicDimensions, usedGraphicAssets, type GraphicAsset, type GraphicStamp
+} from '../../shared/graphic-stamps'
+import {
+  cropError, cropFromMargins, evidenceFrame, isPageCrop, isWholePage, pageRectToEvidence, pageToTurned,
+  sameCrop, turnedToPage, turnRect, visiblePart, whollyVisible, type CropMargins, type PageCrop
+} from '../../shared/page-crop'
+import { centerOnPage, noteLayout } from './mark-layout'
 import {
   hasSectionSignoffs, sectionSignoffsSchema, SECTION_SIGNOFF_SESSION_VERSION, type SectionSignoff
 } from './section-signoff-record'
@@ -33,7 +40,10 @@ import {
 // v14 records a reviewer's Resolve/Waive decision (or an agent proposal) on a
 // footing finding. An older reader must refuse it rather than drop the decision.
 // v15 records human preparer and reviewer sign-offs on workpaper sections.
-export const SESSION_FORMAT_VERSION = 15
+// v16 records a cropped page. Marks on it are stored in the cropped page's
+// space, so an older reader would draw every one of them in the wrong place.
+export const SESSION_FORMAT_VERSION = 16
+const CROP_SESSION_VERSION = 16
 const DISPOSITION_SESSION_VERSION = 14
 const STATED_SOURCE_SESSION_VERSION = 13
 const PAIRED_CONNECTOR_SESSION_VERSION = 12
@@ -114,15 +124,28 @@ export interface BinderPage {
   /** Exact native logical label from the imported PDF, anchored to this page ID. */
   sourceLabel?: string
   /** Original input bytes and ordinal, retained when an editable PDF becomes its own source. */
-  evidenceOrigin?: { fingerprint: string; sourceIndex: number }
+  evidenceOrigin?: {
+    fingerprint: string
+    sourceIndex: number
+    /**
+     * The part of that original page this page's file shows, when a crop was
+     * saved into it. Fractions of the original, turned as the file shows it.
+     */
+    kept?: PageCrop
+  }
   source: string
   /** 0-based index in the source document. Never changes. */
   index: number
   /** User's rotation DELTA in degrees on top of the page's own /Rotate. */
   rotate: number
   /**
+   * The kept rectangle, as fractions of the page as its source displays it,
+   * before the user's `rotate`. Absent means the whole page. See page-crop.ts.
+   */
+  crop?: PageCrop
+  /**
    * Displayed size in points WITH the page's own /Rotate already applied, but
-   * not the user's delta. Recorded at import so the continuous scroller can lay
+   * not the user's delta or crop. Recorded at import so the continuous scroller can lay
    * out 62 page slots without rendering them first — windowed rendering needs
    * to know how tall a page is before it decides not to draw it.
    */
@@ -130,10 +153,10 @@ export interface BinderPage {
   h?: number
 }
 
-/** Displayed size of a binder page, including the user's rotation delta. */
+/** Displayed size of a binder page, including the user's rotation delta and crop. */
 export function pageSize(p: BinderPage): { w: number; h: number } {
-  const w = p.w ?? 612
-  const h = p.h ?? 792
+  const w = (p.w ?? 612) * (p.crop ? p.crop[2] - p.crop[0] : 1)
+  const h = (p.h ?? 792) * (p.crop ? p.crop[3] - p.crop[1] : 1)
   const quarter = (((p.rotate % 360) + 360) % 360) % 180 !== 0
   return quarter ? { w: h, h: w } : { w, h }
 }
@@ -201,7 +224,8 @@ export interface JournalEntry {
   /**
    * How to reverse a structural change, when that can be done without a
    * snapshot. An order change is reversed only if the page order is still
-   * exactly what the change left; a rotation is reversed by the opposite turn.
+   * exactly what the change left; a rotation is reversed by the opposite turn;
+   * a crop only while each page still has the crop the change left.
    */
   undo?: StructuralUndo
   /** On a `revert_run` entry: the run it reverted. See `retiredEntryIds`. */
@@ -215,6 +239,7 @@ export interface JournalEntry {
 export type StructuralUndo =
   | { kind: 'order'; before: string[]; after: string[] }
   | { kind: 'rotate'; pageIds: string[]; degrees: number }
+  | { kind: 'crop'; pages: Array<{ id: string; before: PageCrop | null; after: PageCrop | null }> }
 
 export interface UserBookmark extends Provenance {
   id: string
@@ -660,9 +685,27 @@ const tapeSourceSchema = z.object({
 })
 export type TapeSource = z.infer<typeof tapeSourceSchema>
 
+/**
+ * A tape source's rectangle on the original page, so copies of one page with
+ * different crops can be compared. Unchanged for a page that was never cropped.
+ */
+export function evidenceRect(pages: readonly BinderPage[], source: TapeSource): number[] {
+  const page = pages.find((candidate) => candidate.id === source.page)
+  return page && (page.crop || page.evidenceOrigin?.kept) ? pageRectToEvidence(source.rect, page) : source.rect
+}
+
 /** Search rounds rotated bounds to five decimals. Keep distinct printed rows separate. */
-export function samePrintedOccurrence(first: TapeSource | undefined, second: TapeSource): boolean {
+export function samePrintedOccurrence(
+  first: TapeSource | undefined, second: TapeSource, pages: readonly BinderPage[]
+): boolean {
   if (!first || first.sourceIndex !== second.sourceIndex || first.fingerprint !== second.fingerprint) return false
+  return sameEvidenceRect({ ...first, rect: evidenceRect(pages, first) }, { ...second, rect: evidenceRect(pages, second) })
+}
+
+type EvidenceBox = { page: string; text: string; rect: number[] }
+
+/** The comparison itself, for two boxes already on the original page. */
+export function sameEvidenceRect(first: EvidenceBox, second: EvidenceBox): boolean {
   const matches = (box: number[], tolerance: number) =>
     box.every((edge, i) => Math.abs(edge - second.rect[i]) < tolerance)
   // Within one binder page, direct source identity stays strict even if a
@@ -766,7 +809,7 @@ function statedSourceError(session: Session, tape: Tape): string | undefined {
       statedSourceCents(source) !== tape.footing?.expectedCents) {
     return 'The stated-total source is damaged or does not equal the recorded signed total.'
   }
-  if (tape.entries.some((entry) => entry && samePrintedOccurrence(entry.source, source))) {
+  if (tape.entries.some((entry) => entry && samePrintedOccurrence(entry.source, source, session.pages))) {
     return 'The stated total reuses a printed addend occurrence.'
   }
   return undefined
@@ -935,7 +978,7 @@ export interface ExportSpec {
   /** The editable session, stored inside the binder. Absent on a flattened copy. */
   session?: Session
   source_fingerprints?: Record<string, SourceFingerprint>
-  pages: Array<{ id: string; source: string; index: number; rotate: number; label?: string }>
+  pages: Array<{ id: string; source: string; index: number; rotate: number; crop?: PageCrop; label?: string }>
   bookmarks: BookmarkNode[]
   /** Engine-side annotation specs — review marks, tapes and shapes. */
   annotations: Array<Record<string, unknown>>
@@ -1143,6 +1186,12 @@ export const BINDER_SOURCE_ID = 'binder'
  * binder was written, so the page in the file is already the right way up.
  * Carrying the old delta forward would rotate it a second time.
  *
+ * A crop stays removable: the working copy shows those pages whole again
+ * (`uncroppedPages`, 0-based), so the crop is only turned with its page. A page
+ * that could not be made whole keeps the crop for good; `evidenceOrigin.kept`
+ * remembers which part of the original is left, so a printed figure is still
+ * recognized as itself.
+ *
  * Bookmarks come from the binder's own outline (`probe.outline`), which export
  * wrote with the final titles already in place. The rename and re-target
  * overrides are therefore dropped: they are keyed to source documents that this
@@ -1153,7 +1202,8 @@ export function rebindToBinder(
   probe: ProbeWire,
   workingPath: string,
   binderName: string,
-  changedEvidencePageIds: string[] = []
+  changedEvidencePageIds: string[] = [],
+  uncroppedPages: readonly number[] = []
 ): { session: Session; error?: string } {
   if (probe.n_pages !== session.pages.length) {
     return {
@@ -1174,6 +1224,7 @@ export function rebindToBinder(
     outline: normalizeOutline(probe.outline)
   }
   const changed = new Set(changedEvidencePageIds)
+  const whole = new Set(uncroppedPages)
 
   const pages: BinderPage[] = session.pages.map((page, index) => {
     const geometry = probe.pages[index]
@@ -1184,13 +1235,17 @@ export function rebindToBinder(
     const { fingerprint, sourceIndex } = changed.has(page.id)
       ? { fingerprint: probe.fingerprint?.sha256, sourceIndex: index }
       : tapeSourceIdentity(session, page)
+    const { crop: _crop, ...uncropped } = page
+    const crop = page.crop && whole.has(index) ? turnRect(page.crop, page.rotate) : undefined
+    const kept = changed.has(page.id) ? undefined : evidenceFrame(crop ? uncropped : page)
     return {
       id: page.id,
       ...(page.sourceLabel !== undefined ? { sourceLabel: page.sourceLabel } : {}),
-      ...(fingerprint ? { evidenceOrigin: { fingerprint, sourceIndex } } : {}),
+      ...(fingerprint ? { evidenceOrigin: { fingerprint, sourceIndex, ...(kept ? { kept } : {}) } } : {}),
       source: BINDER_SOURCE_ID,
       index,
       rotate: 0,
+      ...(crop ? { crop } : {}),
       w: quarter ? ch : cw,
       h: quarter ? cw : ch
     }
@@ -1228,7 +1283,8 @@ function sameRecoveryStructure(candidate: Session, baseline: Session): boolean {
         page.id !== other.id ||
         page.source !== other.source ||
         page.index !== other.index ||
-        (page.rotate ?? 0) !== (other.rotate ?? 0)
+        (page.rotate ?? 0) !== (other.rotate ?? 0) ||
+        JSON.stringify(page.crop) !== JSON.stringify(other.crop)
       )
     })
   ) {
@@ -1268,7 +1324,8 @@ export function recoverBinderAutosave(
   probe: ProbeWire,
   workingPath: string,
   binderName: string,
-  changedEvidencePageIds: string[] = []
+  changedEvidencePageIds: string[] = [],
+  uncroppedPages: readonly number[] = []
 ): AutosaveRecovery {
   const wrapper = typeof raw === 'object' && raw !== null ? (raw as Record<string, unknown>) : null
   const savedAt = typeof wrapper?.savedAt === 'string' ? wrapper.savedAt : undefined
@@ -1290,7 +1347,7 @@ export function recoverBinderAutosave(
   ) {
     return {
       error:
-        'the recovery includes page order, page rotation, added or removed pages, or bookmark changes',
+        'the recovery includes page order, page rotation, page cropping, added or removed pages, or bookmark changes',
       ...(savedAt ? { savedAt } : {})
     }
   }
@@ -1302,7 +1359,7 @@ export function recoverBinderAutosave(
     page.sourceLabel !== undefined || labelsById.get(page.id) === undefined
       ? page : { ...page, sourceLabel: labelsById.get(page.id) }
   ) }
-  const recovered = rebindToBinder(withLabels, probe, workingPath, binderName, changedEvidencePageIds)
+  const recovered = rebindToBinder(withLabels, probe, workingPath, binderName, changedEvidencePageIds, uncroppedPages)
   if (recovered.error) {
     return { error: recovered.error, ...(savedAt ? { savedAt } : {}) }
   }
@@ -1400,6 +1457,184 @@ export function rotatePages(session: Session, ids: string[], delta: number): Ses
   }
 }
 
+export interface PageCropChange {
+  id: string
+  /** The kept rectangle, or nothing to show the whole page again. */
+  crop?: PageCrop
+}
+
+type HiddenKind = 'mark' | 'tape' | 'note' | 'drawing' | 'link' | 'figure'
+const HIDDEN_NAMES: Record<HiddenKind, [string, string]> = {
+  mark: ['mark', 'marks'],
+  tape: ['calculator tape', 'calculator tapes'],
+  note: ['text note', 'text notes'],
+  drawing: ['drawing', 'drawings'],
+  link: ['link', 'links'],
+  figure: ['printed figure used on a tape', 'printed figures used on tapes']
+}
+
+/**
+ * Crop pages, or show them whole again, carrying their annotations with them.
+ *
+ * Annotations are stored in the space of the page as it is seen, so everything
+ * `rotatePages` turns is remapped here too. An item that would end up in the
+ * hidden part, even partly, stops the whole change: nothing is dropped, cut or
+ * moved without the person knowing. The source file is never touched.
+ */
+export function cropPages(
+  session: Session, changes: readonly PageCropChange[]
+): { session: Session } | { error: string } {
+  const from = new Map(session.pages.map((page) => [page.id, page]))
+  const number = new Map(session.pages.map((page, index) => [page.id, index + 1]))
+  const to = new Map<string, BinderPage>()
+  for (const { id, crop } of changes) {
+    const page = from.get(id)
+    if (!page) return { error: 'A page to crop is no longer in the binder. Nothing was changed.' }
+    const error = crop && cropError(crop, { w: page.w ?? 612, h: page.h ?? 792 })
+    if (error) return { error: `Page ${number.get(id)}: ${error} Nothing was changed.` }
+    const { crop: before, ...whole } = page
+    const kept = crop && !isWholePage(crop) ? crop : undefined
+    if (!sameCrop(before, kept)) to.set(id, kept ? { ...whole, crop: [...kept] } : whole)
+  }
+  if (!to.size) return { session }
+
+  const hidden = new Map<HiddenKind, number>()
+  const hiddenPages = new Set<number>()
+  const unit = (value: number): number => Math.min(1, Math.max(0, value))
+  const point = (page: string, x: number, y: number): [number, number] => {
+    const [tx, ty] = pageToTurned(x, y, from.get(page)!)
+    return turnedToPage(tx, ty, to.get(page)!)
+  }
+  const box = (page: string, rect: readonly number[]): [number, number, number, number] =>
+    [...point(page, rect[0], rect[1]), ...point(page, rect[2], rect[3])]
+  const inside = (page: string, x: number, y: number): { nx: number; ny: number } => {
+    const [nx, ny] = point(page, x, y)
+    return { nx: unit(nx), ny: unit(ny) }
+  }
+  /** Checks the part of an item that shows now; what already ran off the page stays off it. */
+  const check = (kind: HiddenKind, page: string, drawn: readonly number[]): void => {
+    const shown = visiblePart(drawn)
+    if (!shown || whollyVisible(box(page, shown))) return
+    hidden.set(kind, (hidden.get(kind) ?? 0) + 1)
+    hiddenPages.add(number.get(page)!)
+  }
+  const around = (page: string, nx: number, ny: number, w: number, h: number): number[] => {
+    const size = pageSize(from.get(page)!)
+    const halfW = w / (2 * size.w)
+    const halfH = h / (2 * size.h)
+    return [nx - halfW, ny - halfH, nx + halfW, ny + halfH]
+  }
+
+  const cropMark = (mark: Mark): Mark => {
+    if (!to.has(mark.page)) return mark
+    const asset = mark.kind === 'graphic' && mark.assetId ? session.graphicAssets?.[mark.assetId] : undefined
+    const drawn = asset ? graphicDimensions(asset, mark.size)
+      : mark.kind === 'text' ? textMarkSize(mark.text ?? '', mark.size)
+      : mark.kind === 'date' ? textMarkSize(dateMarkText(mark), mark.size)
+      : { width: mark.size, height: mark.size }
+    check('mark', mark.page, around(mark.page, mark.nx, mark.ny, drawn.width, drawn.height))
+    return { ...mark, ...inside(mark.page, mark.nx, mark.ny) }
+  }
+  const cropFigure = (source: TapeSource): TapeSource => {
+    if (!to.has(source.page)) return source
+    check('figure', source.page, source.rect)
+    return { ...source, rect: box(source.page, source.rect).map(unit) as TapeSource['rect'] }
+  }
+  const cropTape = (tape: Tape): Tape => {
+    let placed = tape
+    if (to.has(tape.page)) {
+      // A tape near an edge is drawn moved inward. Keep it where it is seen.
+      const size = pageSize(from.get(tape.page)!)
+      const card = tapeSize(tape)
+      const at = centerOnPage(tape.nx, tape.ny, card.w, card.h, size.w, size.h)
+      check('tape', tape.page, around(tape.page, at.nx, at.ny, card.w, card.h))
+      placed = { ...tape, ...inside(tape.page, at.nx, at.ny) }
+    }
+    return {
+      ...placed,
+      entries: tape.entries.map((entry) => entry.source ? { ...entry, source: cropFigure(entry.source) } : entry),
+      ...(tape.footing?.statedSource
+        ? { footing: { ...tape.footing, statedSource: cropFigure(tape.footing.statedSource) } } : {})
+    }
+  }
+  const cropShape = (shape: Shape): Shape => {
+    if (!to.has(shape.page)) return shape
+    const size = pageSize(from.get(shape.page)!)
+    let [nx, ny, nx2, ny2] = [shape.nx, shape.ny, shape.nx2, shape.ny2]
+    if (shape.kind === 'textbox') {
+      // A note that outgrew its box is drawn larger. Keep it as it is seen.
+      const drawn = noteLayout(shape.text ?? '', nx, ny, nx2, ny2, size.w, size.h)
+      nx = drawn.x0
+      ny = drawn.y0
+      nx2 = drawn.x1
+      ny2 = drawn.y1
+      check('note', shape.page, [nx, ny, nx2, ny2])
+    } else {
+      const stroke = shape.kind === 'highlight' ? 0 : shape.width
+      const outer = around(shape.page, (nx + nx2) / 2, (ny + ny2) / 2,
+        Math.abs(nx2 - nx) * size.w + stroke, Math.abs(ny2 - ny) * size.h + stroke)
+      check('drawing', shape.page, outer)
+    }
+    const a = inside(shape.page, nx, ny)
+    const b = inside(shape.page, nx2, ny2)
+    return { ...shape, ...a, nx2: b.nx, ny2: b.ny }
+  }
+  const cropLink = (link: Link): Link => {
+    if (!to.has(link.page)) return link
+    // A connector's area is drawn from its mark, which is checked above.
+    if (link.connectorFromMarkId === undefined) check('link', link.page, link.rect)
+    return { ...link, rect: box(link.page, link.rect).map(unit) as Link['rect'] }
+  }
+
+  const next: Session = {
+    ...session,
+    pages: session.pages.map((page) => to.get(page.id) ?? page),
+    ...(session.marks ? { marks: session.marks.map(cropMark) } : {}),
+    ...(session.tapes ? { tapes: session.tapes.map(cropTape) } : {}),
+    ...(session.shapes ? { shapes: session.shapes.map(cropShape) } : {}),
+    ...(session.links ? { links: session.links.map(cropLink) } : {})
+  }
+  if (hidden.size) {
+    const parts = [...hidden].map(([kind, n]) => `${n} ${HIDDEN_NAMES[kind][n === 1 ? 0 : 1]}`)
+    const list = parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts[parts.length - 1]}` : parts[0]
+    const where = [...hiddenPages].sort((a, b) => a - b)
+    return {
+      error: `Nothing was cropped. ${list} on page${where.length === 1 ? '' : 's'} ${where.join(', ')} ` +
+        'would be cut off or hidden. Crop less, or move or remove what is there first.'
+    }
+  }
+  return { session: next }
+}
+
+/** The same margins, in points as each page is seen now, turned into one crop per page. */
+export function cropsFromMargins(
+  session: Session, ids: readonly string[], margins: CropMargins
+): { changes: PageCropChange[] } | { error: string } {
+  const edges = [margins.left, margins.top, margins.right, margins.bottom]
+  if (edges.some((edge) => typeof edge !== 'number' || !Number.isFinite(edge) || edge < 0)) {
+    return { error: 'Each margin must be a number of points, zero or more.' }
+  }
+  const changes: PageCropChange[] = []
+  for (const id of ids) {
+    const index = session.pages.findIndex((page) => page.id === id)
+    if (index < 0) return { error: 'A page to crop is no longer in the binder.' }
+    const page = session.pages[index]
+    const size = { w: page.w ?? 612, h: page.h ?? 792 }
+    const crop = cropFromMargins(margins, size, page.rotate)
+    if (cropError(crop, size)) {
+      return { error: `Those margins leave nothing to see on page ${index + 1}. Leave at least one point each way.` }
+    }
+    changes.push(isWholePage(crop) ? { id } : { id, crop })
+  }
+  return { changes }
+}
+
+/** What a crop is about to change, in the form `revertRun` can reverse. */
+export function cropUndo(session: Session, changes: readonly PageCropChange[]): StructuralUndo {
+  const now = new Map(session.pages.map((page) => [page.id, page.crop]))
+  return { kind: 'crop', pages: changes.map(({ id, crop }) => ({ id, before: now.get(id) ?? null, after: crop ?? null })) }
+}
+
 export function deletePages(session: Session, ids: string[]): Session {
   const idSet = new Set(ids)
   const removedPages = new Map(session.pages.flatMap((page, index) => idSet.has(page.id)
@@ -1486,6 +1721,8 @@ export function toSaved(session: Session): Session {
   }
   const connectorError = validateConnectorSnapshot(session)
   if (connectorError) throw new Error(`${connectorError} The binder was not saved.`)
+  const cropDamage = pageCropDamage(session)
+  if (cropDamage) throw new Error(`Cannot save: ${cropDamage}. The binder was not saved.`)
   const livePageIds = new Set(session.pages.map((page) => page.id))
   const exceptions = footingExceptionsSchema.safeParse(session.footingExceptions ?? [])
   if (!exceptions.success || exceptions.data.some((item) =>
@@ -1518,7 +1755,8 @@ export function toSaved(session: Session): Session {
     !!saved.marks?.some(mark => mark.kind === 'graphic')
   const exactConnectors = usesExactConnectorPairs(saved)
   const hasStatedSource = saved.tapes?.some((tape) => !!tape.footing?.statedSource) ?? false
-  const formatVersion = hasSectionSignoffs(saved.sectionSignoffs) ? SECTION_SIGNOFF_SESSION_VERSION
+  const formatVersion = usesPageCrop(saved) ? CROP_SESSION_VERSION
+    : hasSectionSignoffs(saved.sectionSignoffs) ? SECTION_SIGNOFF_SESSION_VERSION
     : exceptions.data.some(hasDispositionRecord) ? DISPOSITION_SESSION_VERSION
     : hasStatedSource ? STATED_SOURCE_SESSION_VERSION
     : exactConnectors || saved.formatVersion >= PAIRED_CONNECTOR_SESSION_VERSION
@@ -1534,6 +1772,24 @@ export function toSaved(session: Session): Session {
     return { ...textOnly, formatVersion }
   }
   return { ...saved, graphicAssets, formatVersion }
+}
+
+function usesPageCrop(s: Partial<Session>): boolean {
+  return Array.isArray(s.pages) && s.pages.some((page) =>
+    page?.crop !== undefined || page?.evidenceOrigin?.kept !== undefined)
+}
+
+/** Same rule at save and reopen: a damaged crop is refused, never guessed. */
+function pageCropDamage(s: Partial<Session>): string | undefined {
+  for (const page of s.pages ?? []) {
+    if (page?.crop !== undefined && cropError(page.crop, { w: page.w ?? 612, h: page.h ?? 792 })) {
+      return `page ${page.id} has an invalid crop`
+    }
+    if (page?.evidenceOrigin?.kept !== undefined && !isPageCrop(page.evidenceOrigin.kept)) {
+      return `page ${page.id} has an invalid record of an earlier crop`
+    }
+  }
+  return undefined
 }
 
 function hasDispositionRecord(item: FootingException): boolean {
@@ -1724,6 +1980,21 @@ export function revertRun(
         reversedIds.push(entry.id)
         continue
       }
+    } else if (undo?.kind === 'crop' && Array.isArray(undo.pages) && undo.pages.every((page) =>
+      page && typeof page.id === 'string' && (page.before === null || isPageCrop(page.before)) &&
+      (page.after === null || isPageCrop(page.after)))) {
+      // A person's later crop of the same page wins, as a later reorder does.
+      const now = new Map(pagesNow.pages.map((page) => [page.id, page]))
+      const present = undo.pages.filter((page) => now.has(page.id))
+      if (present.length && present.every((page) => sameCrop(now.get(page.id)!.crop, page.after ?? undefined))) {
+        const back = cropPages(pagesNow, present.map(({ id, before }) => before ? { id, crop: before } : { id }))
+        if ('session' in back) {
+          pagesNow = back.session
+          reversed++
+          reversedIds.push(entry.id)
+          continue
+        }
+      }
     }
     structural.unshift(entry)
   }
@@ -1753,11 +2024,11 @@ export function revertRun(
         ...(reversedIds.length ? { reversed: reversedIds } : {}),
         what:
           `Reverted ${run}: removed ${removed} agent item(s)` +
-          (reversed ? `; reversed ${reversed} page order or rotation change(s)` : '') +
+          (reversed ? `; reversed ${reversed} page order, rotation or crop change(s)` : '') +
           (structural.length
             ? `; ${structural.length} structural change(s) could not be undone`
             : '') +
-          (retired ? `; ${retired} page order or rotation change(s) left alone after an earlier undo` : '')
+          (retired ? `; ${retired} page order, rotation or crop change(s) left alone after an earlier undo` : '')
       }
     ]
   }
@@ -2486,7 +2757,7 @@ export function updateTape(session: Session, id: string, patch: Partial<Tape>): 
   if (tape && patch.footing?.statedSource &&
       (statedSourceError(session, { ...tape, ...patch }) || !tapeSourceAvailable(session, patch.footing.statedSource))) return session
   if (tape?.footing?.statedSource && patch.entries?.some((entry) =>
-    entry && samePrintedOccurrence(entry.source, tape.footing!.statedSource!))) return session
+    entry && samePrintedOccurrence(entry.source, tape.footing!.statedSource!, session.pages))) return session
   if (tape?.footing && patch.entries && (tape.entries.length !== patch.entries.length ||
     tape.entries.some((e, i) => e.value !== patch.entries![i].value || e.op !== patch.entries![i].op))) return session
   return {
@@ -3636,6 +3907,7 @@ function exportPageEntries(session: Session): ExportSpec['pages'] {
     source: p.source,
     index: p.index,
     rotate: p.rotate,
+    ...(p.crop ? { crop: p.crop } : {}),
     ...(emitPageLabels ? { label: formatBinderPageLabel(session, index) } : {})
   }))
 }
@@ -3914,6 +4186,11 @@ export function parseSession(raw: unknown): { session: Session } | { error: stri
       return { error: `page ${p.id} has an invalid source page label` }
     }
   }
+  const cropDamage = pageCropDamage(s)
+  if (cropDamage) return { error: cropDamage }
+  if (usesPageCrop(s) && s.formatVersion < CROP_SESSION_VERSION) {
+    return { error: 'A saved page crop requires binder format 16. No changes were made.' }
+  }
   const pageIds = new Set(s.pages.map((p) => p.id))
   const exceptions = s.footingExceptions === undefined ? undefined : footingExceptionsSchema.safeParse(s.footingExceptions)
   if (exceptions && (!exceptions.success || exceptions.data.some((item) =>
@@ -3966,7 +4243,8 @@ export function parseSession(raw: unknown): { session: Session } | { error: stri
   if (handoff && !handoff.success) return { error: 'The compilation handoff is damaged or unsupported; it was not discarded.' }
   const seq = sequenceHighWater(s)
   const parsed: Session = {
-      formatVersion: signed ? SECTION_SIGNOFF_SESSION_VERSION
+      formatVersion: usesPageCrop(s) ? CROP_SESSION_VERSION
+        : signed ? SECTION_SIGNOFF_SESSION_VERSION
         : exceptions?.success && exceptions.data.some(hasDispositionRecord)
         ? DISPOSITION_SESSION_VERSION
         : s.formatVersion >= STATED_SOURCE_SESSION_VERSION &&

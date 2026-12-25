@@ -15,6 +15,14 @@ import { redactionBatchApplySchema, redactionBatchAreasSchema, redactionBatchPre
   redactionCopyRectSchema, redactionOutputByteLimit, type RedactionCopyPreview } from '../shared/redaction-copy'
 import { cleanupEditCopyStage, createEditCopyStage, publishEditCopyStage,
   isEditCopyStagePath, sha256FileSync } from '../mcp/edit-copy-file'
+import {
+  OpenDocumentOriginalError,
+  isApplicationPrivateOriginal,
+  parseOpenDocumentOriginalRequest,
+  reverifyOpenDocumentOriginal,
+  verifyOpenDocumentOriginal,
+  type VerifiedOpenDocument
+} from './open-document-original'
 
 const MAX_SOURCE_BYTES = 128 * 1024 * 1024
 interface PickedPdf { chosen: string; canonical: string; dev: bigint; ino: bigint }
@@ -43,6 +51,8 @@ interface Dependencies {
   runEngine: (command: unknown) => Promise<{ ok: boolean; error?: string; result?: unknown }>
   dialog: Pick<Dialog, 'showOpenDialog' | 'showSaveDialog'>
   hiddenDevTest: boolean
+  /** Person-opened inputs only, never an agent-pushed source. */
+  authorizeOriginal?: (path: string) => string
   /** The open binder's private de-marked sibling, held by the main process. */
   isActiveWorkingCopy?: (canonical: string) => boolean
   /** Test seam; the production cleanup still pins the private directory. */
@@ -66,8 +76,8 @@ async function stillPicked(file: PickedPdf): Promise<boolean> {
 }
 
 function isApplicationPrivatePdf(file: PickedPdf, isActiveWorkingCopy?: (canonical: string) => boolean): boolean {
-  if (isActiveWorkingCopy?.(file.canonical)) return true
-  return [file.chosen, file.canonical].some(isEditCopyStagePath)
+  return isApplicationPrivateOriginal(file.chosen, file.canonical, isActiveWorkingCopy) ||
+    [file.chosen, file.canonical].some(isEditCopyStagePath)
 }
 
 class ExtractUserError extends Error {}
@@ -111,6 +121,7 @@ function safeSearchableEngineError(reason: unknown): ExtractUserError {
 }
 function safeBoundaryError(error: unknown): ExtractUserError {
   if (error instanceof ExtractUserError) return error
+  if (error instanceof OpenDocumentOriginalError) return refuse(error.message)
   if ((error as NodeJS.ErrnoException | null)?.code === 'EEXIST')
     return refuse('That destination already exists. Choose a new PDF filename.')
   return refuse('The PDF copy could not be prepared safely. The source PDF was not modified.')
@@ -281,7 +292,7 @@ function matchesSearchableApply(raw: unknown, pin: NonNullable<SourceGrant['sear
 
 /** A person-selected source and output, separate from the open binder. */
 export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hiddenDevTest,
-  removeStage, isActiveWorkingCopy }: Dependencies): void {
+  removeStage, authorizeOriginal, isActiveWorkingCopy }: Dependencies): void {
   const sources = new WeakMap<WebContents, SourceGrant>()
   const choices = new WeakMap<WebContents, number>()
   const watched = new WeakSet<WebContents>()
@@ -339,21 +350,80 @@ export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hidd
     }
   }
 
+  function watchSender(sender: WebContents): void {
+    if (watched.has(sender)) return
+    const revoke = (): void => {
+      sources.delete(sender)
+      choices.set(sender, (choices.get(sender) ?? 0) + 1)
+    }
+    sender.on('did-navigate', revoke)
+    sender.on('render-process-gone', revoke)
+    sender.once('destroyed', revoke)
+    watched.add(sender)
+  }
+
+  async function inspectAndGrant(
+    event: IpcMainInvokeEvent,
+    mode: 'extract' | 'crop' | 'searchable' | 'redact',
+    choice: number,
+    chosen: string,
+    verified?: VerifiedOpenDocument
+  ): Promise<ExtractSelection> {
+    assertTrusted(event)
+    if (choices.get(event.sender) !== choice || sources.get(event.sender)?.saving)
+      throw refuse('The PDF selection changed. Choose it again.')
+    let file: PickedPdf
+    try { file = await picked(chosen) }
+    catch (error) {
+      if (error instanceof Error && error.message.includes('128 MiB')) throw refuse('Choose a saved PDF up to 128 MiB.')
+      throw refuse('Choose an available saved PDF.')
+    }
+    if (isApplicationPrivatePdf(file, isActiveWorkingCopy))
+      throw refuse('Choose an ordinary saved PDF, not a binder working copy or temporary draft.')
+    if (verified && (file.canonical !== verified.canonical || file.dev !== verified.dev || file.ino !== verified.ino))
+      throw refuse('The original PDF moved or was replaced. Choose the PDF yourself.')
+    const inspection = mode === 'redact'
+      ? { cmd: 'redaction_copy_info', error: redactionError, schema: redactionCopyInfoSchema }
+      : mode === 'searchable'
+        ? { cmd: 'searchable_copy_info', error: safeSearchableEngineError, schema: searchableCopyInfoSchema }
+        : { cmd: 'extract_info', error: safeEngineError, schema: extractInfoSchema }
+    const raw = await engine({ cmd: inspection.cmd, path: file.canonical }, inspection.error)
+    const checked = inspection.schema.safeParse(raw)
+    if (!checked.success) throw new Error('The PDF page count or labels could not be verified.')
+    if (verified && (checked.data.source_sha256 !== verified.sha256 || checked.data.page_count !== verified.pageCount))
+      throw refuse('The original PDF no longer matches the binder’s record. Choose the PDF yourself.')
+    let latest: PickedPdf
+    try { latest = await picked(chosen) }
+    catch { throw refuse('The selected PDF changed while it was being inspected. Choose it again.') }
+    assertTrusted(event)
+    if (choices.get(event.sender) !== choice || latest.canonical !== file.canonical ||
+        latest.dev !== file.dev || latest.ino !== file.ino || sources.get(event.sender)?.saving)
+      throw refuse('The PDF selection changed. Choose it again.')
+    try {
+      if (sha256FileSync(file.canonical, MAX_SOURCE_BYTES) !== checked.data.source_sha256)
+        throw refuse('The selected PDF changed while it was being inspected. Choose it again.')
+      if (verified) {
+        await reverifyOpenDocumentOriginal(verified, {
+          authorizeOriginal, isActiveWorkingCopy, maxBytes: MAX_SOURCE_BYTES
+        })
+      }
+    } catch (error) { throw safeBoundaryError(error) }
+    assertTrusted(event)
+    if (choices.get(event.sender) !== choice || sources.get(event.sender)?.saving)
+      throw refuse('The PDF selection changed. Choose it again.')
+    const prior = sources.get(event.sender)
+    if (prior) { ++prior.generation; delete prior.preview; delete prior.cropInfo; delete prior.cropPreview; delete prior.searchablePreview }
+    const grant: SourceGrant = { ...file, id: randomUUID(), redaction: mode === 'redact', info: checked.data,
+      generation: 0, saving: false }
+    sources.set(event.sender, grant)
+    return { sourceId: grant.id, name: path.basename(chosen), ...grant.info }
+  }
+
   ipcMain.handle('extractPages:open', async (event, mode: unknown = 'extract'): Promise<ExtractSelection | null> => {
     assertTrusted(event)
     if (mode !== 'extract' && mode !== 'crop' && mode !== 'searchable' && mode !== 'redact')
       throw refuse('Choose a PDF copy operation.')
-    if (!watched.has(event.sender)) {
-      const sender = event.sender
-      const revoke = (): void => {
-        sources.delete(sender)
-        choices.set(sender, (choices.get(sender) ?? 0) + 1)
-      }
-      sender.on('did-navigate', revoke)
-      sender.on('render-process-gone', revoke)
-      sender.once('destroyed', revoke)
-      watched.add(sender)
-    }
+    watchSender(event.sender)
     if (sources.get(event.sender)?.saving) throw refuse('Finish saving the current copy first.')
     const choice = (choices.get(event.sender) ?? 0) + 1
     choices.set(event.sender, choice)
@@ -375,42 +445,25 @@ export function registerExtractPagesIpc({ assertTrusted, runEngine, dialog, hidd
       }
     } catch { throw refuse('The PDF picker could not open. Try again.') }
     if (!chosen) return null
+    return inspectAndGrant(event, mode, choice, chosen)
+  })
+
+  ipcMain.handle('extractPages:openOriginal', async (
+    event, raw: unknown, mode: unknown = 'extract'
+  ): Promise<ExtractSelection & { pageIndex: number }> => {
     assertTrusted(event)
-    if (choices.get(event.sender) !== choice || sources.get(event.sender)?.saving)
-      throw refuse('The PDF selection changed. Choose it again.')
-    let file: PickedPdf
-    try { file = await picked(chosen) }
-    catch (error) {
-      if (error instanceof Error && error.message.includes('128 MiB')) throw refuse('Choose a saved PDF up to 128 MiB.')
-      throw refuse('Choose an available saved PDF.')
-    }
-    if (isApplicationPrivatePdf(file, isActiveWorkingCopy))
-      throw refuse('Choose an ordinary saved PDF, not a binder working copy or temporary draft.')
-    const inspection = mode === 'redact'
-      ? { cmd: 'redaction_copy_info', error: redactionError, schema: redactionCopyInfoSchema }
-      : mode === 'searchable'
-        ? { cmd: 'searchable_copy_info', error: safeSearchableEngineError, schema: searchableCopyInfoSchema }
-        : { cmd: 'extract_info', error: safeEngineError, schema: extractInfoSchema }
-    const raw = await engine({ cmd: inspection.cmd, path: file.canonical }, inspection.error)
-    const checked = inspection.schema.safeParse(raw)
-    if (!checked.success) throw new Error('The PDF page count or labels could not be verified.')
-    let latest: PickedPdf
-    try { latest = await picked(chosen) }
-    catch { throw refuse('The selected PDF changed while it was being inspected. Choose it again.') }
-    assertTrusted(event)
-    if (choices.get(event.sender) !== choice || latest.canonical !== file.canonical ||
-        latest.dev !== file.dev || latest.ino !== file.ino || sources.get(event.sender)?.saving)
-      throw refuse('The PDF selection changed. Choose it again.')
-    try {
-      if (sha256FileSync(file.canonical, MAX_SOURCE_BYTES) !== checked.data.source_sha256)
-        throw refuse('The selected PDF changed while it was being inspected. Choose it again.')
-    } catch (error) { throw safeBoundaryError(error) }
-    const prior = sources.get(event.sender)
-    if (prior) { ++prior.generation; delete prior.preview; delete prior.cropInfo; delete prior.cropPreview; delete prior.searchablePreview }
-    const grant: SourceGrant = { ...file, id: randomUUID(), redaction: mode === 'redact', info: checked.data,
-      generation: 0, saving: false }
-    sources.set(event.sender, grant)
-    return { sourceId: grant.id, name: path.basename(chosen), ...grant.info }
+    if (mode !== 'extract' && mode !== 'crop' && mode !== 'searchable' && mode !== 'redact')
+      throw refuse('Choose a PDF copy operation.')
+    watchSender(event.sender)
+    if (sources.get(event.sender)?.saving) throw refuse('Finish saving the current copy first.')
+    const request = parseOpenDocumentOriginalRequest(raw)
+    const choice = (choices.get(event.sender) ?? 0) + 1
+    choices.set(event.sender, choice)
+    const verified = await verifyOpenDocumentOriginal(request, {
+      authorizeOriginal, isActiveWorkingCopy, maxBytes: MAX_SOURCE_BYTES
+    })
+    const selection = await inspectAndGrant(event, mode, choice, verified.chosen, verified)
+    return { ...selection, pageIndex: verified.sourceIndex }
   })
 
   ipcMain.handle('extractPages:info', async (event, id: unknown) => {

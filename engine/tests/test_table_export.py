@@ -8,7 +8,7 @@ import pytest
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
 
-from workpaper_engine.table_export import table_export, TableExportRefusal
+from workpaper_engine.table_export import _number, table_export, TableExportRefusal
 
 
 def _make_pdf() -> bytes:
@@ -157,3 +157,204 @@ def test_source_unchanged(pdf_bytes, tmp_path):
     out = tmp_path / "out.xlsx"
     table_export({"path": str(src), "page": 1, "output_path": str(out)})
     assert src.read_bytes() == pdf_bytes
+
+
+def _export(tmp_path, draw):
+    """Export a page drawn by `draw` and return the result and the written rows."""
+    src, out = tmp_path / "drawn.pdf", tmp_path / "drawn.xlsx"
+    c = canvas.Canvas(str(src), pagesize=letter)
+    c.setFont("Helvetica", 11)
+    draw(c)
+    c.showPage()
+    c.save()
+    result = table_export({"path": str(src), "page": 1, "output_path": str(out)})
+    sheet = openpyxl.load_workbook(out)["Table"]
+    return result, [[cell.value for cell in row] for row in sheet.iter_rows()], sheet
+
+
+TRIAL_BALANCE = [("Cash and Equivalents", "12,500.00"), ("Accounts Receivable", "8,250.00"),
+                 ("Loans", "(4,000.00)")]
+
+
+def test_title_and_sentences_do_not_merge_the_columns(tmp_path):
+    def draw(c):
+        c.setFont("Helvetica-Bold", 15)
+        c.drawString(60, 730, "Sample Co. 2025 Fixture Trial Balance for the Whole Year")
+        c.setFont("Helvetica", 11)
+        for i, (name, amount) in enumerate(TRIAL_BALANCE):
+            c.drawString(60, 690 - 18 * i, name)
+            c.drawRightString(420, 690 - 18 * i, amount)
+        c.drawString(60, 610, "This synthetic page was prepared for a test and runs across both of the columns.")
+
+    result, rows, _ = _export(tmp_path, draw)
+    assert result["columns"] == 2 and result["numeric_cells"] == 3
+    assert rows[0] == ["Sample Co. 2025 Fixture Trial Balance for the Whole Year", None]
+    assert rows[1:4] == [["Cash and Equivalents", 12500], ["Accounts Receivable", 8250], ["Loans", -4000]]
+    assert rows[4] == ["This synthetic page was prepared for a test and runs across both of the columns.", None]
+
+
+def test_words_read_left_to_right_even_when_their_heights_differ(tmp_path):
+    _, rows, _ = _export(tmp_path, lambda c: [
+        c.drawString(60, 700, "average gain (net) on assets"), c.drawString(300, 700, "10.00"),
+        c.drawString(60, 680, "Your copy, page one"), c.drawString(300, 680, "20.00")])
+    assert rows == [["average gain (net) on assets", 10], ["Your copy, page one", 20]]
+
+
+def test_a_heading_over_two_columns_keeps_them_apart(tmp_path):
+    def draw(c):
+        c.drawString(60, 720, "Account")
+        c.drawString(215, 720, "Year ended December 31, both years")
+        c.drawString(215, 702, "2025")
+        c.drawString(350, 702, "2024")
+        for i in range(4):
+            c.drawString(60, 684 - 18 * i, f"Line {i}")
+            c.drawString(215, 684 - 18 * i, f"1,00{i}.00")
+            c.drawString(350, 684 - 18 * i, f"2,00{i}.00")
+
+    result, rows, _ = _export(tmp_path, draw)
+    assert result["columns"] == 3
+    assert rows[0] == ["Account", "Year ended December 31, both years", None]
+    assert rows[1] == [None, "2025", "2024"]
+    assert rows[2] == ["Line 0", 1000, 2000]
+
+
+def test_dollar_signs_set_apart_and_dot_leaders(tmp_path):
+    def draw(c):
+        for i, (name, amount) in enumerate(TRIAL_BALANCE):
+            y = 700 - 18 * i
+            c.drawString(60, y, f"{name} . . . . . . .")
+            c.drawString(330, y, "$")
+            c.drawRightString(440, y, amount)
+
+    _, rows, _ = _export(tmp_path, draw)
+    assert rows == [["Cash and Equivalents", 12500], ["Accounts Receivable", 8250], ["Loans", -4000]]
+
+
+def test_account_numbers_and_formula_text_stay_what_they_were(tmp_path):
+    def draw(c):
+        for i, row in enumerate([("Number", "Name", "Amount"), ("1001", "=SUM(A1)", "5.00"),
+                                 ("0042", "Nan", "($6.50)"), ("1003", "Rate", "(2.5%)")]):
+            for x, text in zip((60, 200, 340), row):
+                c.drawString(x, 700 - 18 * i, text)
+
+    _, rows, sheet = _export(tmp_path, draw)
+    assert rows[1:] == [[1001, "=SUM(A1)", 5], ["0042", "Nan", -6.5], [1003, "Rate", -0.025]]
+    assert sheet["A2"].number_format == "0"
+    assert sheet["B2"].data_type == "s"
+
+
+def test_a_table_with_no_heading_keeps_its_first_figure(tmp_path):
+    _, rows, _ = _export(tmp_path, lambda c: [
+        c.drawString(60, 700, "Cash"), c.drawString(300, 700, "1,250.00"),
+        c.drawString(60, 680, "Loans"), c.drawString(300, 680, "300.00")])
+    assert rows == [["Cash", 1250], ["Loans", 300]]
+
+
+@pytest.mark.parametrize("lines", [
+    ["Only a paragraph of ordinary text is on this page.", "It has no columns, so there is no table."],
+    ["Total due"],
+])
+def test_a_page_without_a_table_is_refused_and_writes_nothing(tmp_path, lines):
+    with pytest.raises(TableExportRefusal) as exc:
+        _export(tmp_path, lambda c: [c.drawString(60, 700 - 18 * i, t) for i, t in enumerate(lines)])
+    assert exc.value.code == "NO_TABLE"
+    assert not (tmp_path / "drawn.xlsx").exists()
+
+
+def _close_columns(tmp_path, rows, rights):
+    def draw(c):
+        c.setFont("Helvetica", 10)
+        for i, row in enumerate(rows):
+            c.drawString(60, 700 - 18 * i, row[0])
+            for x, text in zip(rights, row[1:]):
+                c.drawRightString(x, 700 - 18 * i, text)
+    return _export(tmp_path, draw)[1]
+
+
+def test_two_close_figures_are_never_joined_into_one(tmp_path):
+    rows = _close_columns(tmp_path, [("Item", "Note", "Amount"), ("Cash", "5", "1,234,567"),
+                                     ("Bank", "6", "2,345,678"), ("Loans", "7", "3,456,789")], (250, 300))
+    assert [row[1:] for row in rows[1:]] == [[5, 1234567], [6, 2345678], [7, 3456789]]
+
+
+def test_a_zero_dash_is_not_the_sign_of_the_next_column(tmp_path):
+    rows = _close_columns(tmp_path, [("Item", "2025", "2024"), ("Cash", "1,200.00", "89,235.00"),
+                                     ("Rent", "-", "12,400.00"), ("Fees", "-", "$ 71,000.00")], (250, 311))
+    assert [row[1:] for row in rows[1:]] == [[1200, 89235], ["-", 12400], ["-", 71000]]
+
+
+@pytest.mark.parametrize("text", ["5 1,234", "- 89,235.00", "12.00 -", "$ - 500.00", "1 234"])
+def test_text_with_a_gap_in_it_is_not_read_as_a_figure(text):
+    assert _number(text) is None
+
+
+@pytest.mark.parametrize("text,value", [("$ 5.00", 5), ("-$ 5.00", -5), ("( 5.00 )", -5), ("$ (5.00)", -5),
+                                        ("5.00 %", 0.05), ("5.00-", -5), ("\u22125.00", -5)])
+def test_a_sign_set_apart_from_its_figure_still_counts(text, value):
+    assert _number(text)[0] == pytest.approx(value)
+
+
+def test_a_long_label_close_to_its_amount_is_kept_apart(tmp_path):
+    rows = _close_columns(tmp_path, [("Item", "Amount"), ("Accounts receivable", "2,167,579.79"),
+                                     ("Fee of 5.00 paid", "300.00")], (212,))
+    assert rows[1:] == [["Accounts receivable", 2167579.79], ["Fee of 5.00 paid", 300]]
+
+
+@pytest.mark.parametrize("font", ["Helvetica", "Courier"])
+@pytest.mark.parametrize("above", ["500.00", "1,500.00"])
+@pytest.mark.parametrize("minus,value", [("- 300.00", -300), ("- $300.00", -300), ("- $ 300.00", -300), ("300.00 -", -300)])
+def test_a_minus_sign_with_a_space_keeps_its_figure_negative(tmp_path, font, above, minus, value):
+    def draw(c):
+        c.setFont(font, 10)
+        for i, row in enumerate([("Item", "2025", "2024"), ("Cash", above, above), ("Loans", minus, minus),
+                                 ("Rent", "400.00", "400.00")]):
+            c.drawString(60, 700 - 18 * i, row[0])
+            c.drawRightString(300, 700 - 18 * i, row[1])
+            c.drawRightString(400, 700 - 18 * i, row[2])
+    assert _export(tmp_path, draw)[1][2] == ["Loans", value, value]
+
+
+def test_a_dash_that_could_be_a_sign_or_a_zero_is_refused(tmp_path):
+    # Every entry of the middle column is a zero and nothing names it, so only the gap could tell.
+    with pytest.raises(TableExportRefusal, match="minus sign or a zero"):
+        _close_columns(tmp_path, [("Cash", "13.23", "-", "641,338.68"), ("Rent", "20.00", "-", "85.14")], (250, 258.4, 320))
+    rows = _close_columns(tmp_path, [("Item", "2025", "2024", "2023"), ("Cash", "13.23", "-", "641,338.68"),
+                                     ("Rent", "20.00", "-", "85.14")], (250, 278, 340))
+    assert [row[1:] for row in rows[1:]] == [[13.23, "-", 641338.68], [20, "-", 85.14]]
+
+
+def test_minus_signs_drawn_apart_from_their_figures_stay_minus(tmp_path):
+    def draw(c):
+        c.setFont("Helvetica", 10)
+        for i, (label, sign, amount) in enumerate([("Item", "", "2025"), ("Cash", "", "1,500.00"),
+                                                   ("Loans", "-", "300.00"), ("Fees", "-", "250.00")]):
+            c.drawString(60, 700 - 18 * i, label)
+            c.drawRightString(300, 700 - 18 * i, amount)
+            c.drawRightString(300 - c.stringWidth(amount + " "), 700 - 18 * i, sign)
+    assert [row[1] for row in _export(tmp_path, draw)[1]] == ["2025", 1500, -300, -250]
+
+
+@pytest.mark.parametrize("font", ["Helvetica", "Courier"])
+def test_labels_holding_a_dash_or_a_rate_stay_whole(tmp_path, font):
+    labels = ["1000 - Cash", "0 - 9,950", "9,951 - 40,525", "Loan at 6.00%", "Bond 5.25% due 2030", "Lease 2 of 3"]
+
+    def draw(c):
+        c.setFont(font, 10)
+        for i, label in enumerate(["Description", *labels]):
+            c.drawString(60, 700 - 18 * i, label)
+            c.drawRightString(330, 700 - 18 * i, f"{i}25.00" if i else "2025")
+    assert [row[0] for row in _export(tmp_path, draw)[1][1:]] == labels
+
+
+def test_aging_headings_stay_whole(tmp_path):
+    def draw(c):
+        for i, row in enumerate([("Customer", "1 - 30", "31 - 60"), ("Sample", "10.00", "20.00"),
+                                 ("Other", "30.00", "40.00")]):
+            for x, text in zip((60, 200, 340), row):
+                c.drawString(x, 700 - 18 * i, text)
+    assert _export(tmp_path, draw)[1][0] == ["Customer", "1 - 30", "31 - 60"]
+
+
+def test_a_count_that_looks_like_a_year_stays_a_number(tmp_path):
+    rows = _close_columns(tmp_path, [("Item", "Units"), ("Bolts", "500"), ("Nuts", "1950"), ("Gears", "2300")], (300,))
+    assert [row[1] for row in rows] == ["Units", 500, 1950, 2300]

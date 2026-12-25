@@ -12,6 +12,9 @@ import type {
   FormAcrobatCalcStatus
 } from '../../../shared/form-author'
 import { inTabOrder } from '../../../shared/form-tab-order'
+import { fieldBoxes, freeSpot, moveBox, overlapProblems, parseFieldList } from '../../../shared/form-author-layout'
+import type { EditCopyOriginalRequest } from '../../../shared/edit-copy'
+import type { BinderPageOriginal } from '../edit-copy-original'
 
 /** Top-left normalized rectangle: [left, top, width, height], each 0..1 of the physical page. */
 export type FormAuthorRect = [number, number, number, number]
@@ -67,6 +70,7 @@ export interface FormAuthorSaveResult { output: string }
 
 export interface FormAuthorAdapter {
   chooseSource(): Promise<FormAuthorSource | null>
+  openOriginal?(request: EditCopyOriginalRequest): Promise<FormAuthorSource & { pageIndex: number }>
   inspectPage(sourceId: string, pageIndex: number): Promise<FormAuthorPage>
   preview(sourceId: string, plan: FormAuthorPlan): Promise<FormAuthorPreview>
   draftFill?(
@@ -81,7 +85,11 @@ export interface FormAuthorAdapter {
   closeSource?(sourceId: string): Promise<void> | void
 }
 
-export interface FormAuthorWorkspaceProps { adapter: FormAuthorAdapter; onClose: () => void }
+export interface FormAuthorWorkspaceProps {
+  adapter: FormAuthorAdapter
+  binderPage?: BinderPageOriginal | null
+  onClose: () => void
+}
 
 type Axis = 'x' | 'y' | 'w' | 'h'
 interface PreviewState { plan: FormAuthorPlan; result: FormAuthorPreview }
@@ -128,7 +136,9 @@ const fmt = (n: number): string => String(Math.round(n * 10) / 10)
 const fmtInput = (n: number): string => String(Math.round(n * 100) / 100)
 const pct = (n: number): string => `${Math.round(n * 1000) / 10}%`
 function message(error: unknown): string {
-  return error instanceof Error && error.message ? error.message : 'This request could not be completed. Try again.'
+  if (!(error instanceof Error) || !error.message) return 'This request could not be completed. Try again.'
+  const cleaned = error.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '').trim()
+  return cleaned || 'This request could not be completed. Try again.'
 }
 function imageUrl(png: string): string { return `data:image/png;base64,${png}` }
 function describe(rect: FormAuthorRect): string {
@@ -229,6 +239,20 @@ function NumberField({ label, unit, value, min, max, disabled, onCommit }: {
   </label>
 }
 
+/** Keeps what is typed, commas and spaces included, and passes on the names it holds. */
+function FieldListInput({ names, disabled, onNames }: {
+  names: string[]; disabled: boolean; onNames: (names: string[]) => void
+}): React.JSX.Element {
+  const [text, setText] = useState(names.join(', '))
+  const joined = names.join(',')
+  useEffect(() => {
+    setText(typed => parseFieldList(typed).join(',') === joined ? typed : joined.split(',').join(', '))
+  }, [joined])
+  return <input type="text" id="form-author-calc-fields" disabled={disabled} value={text}
+    onChange={(event) => { setText(event.target.value); onNames(parseFieldList(event.target.value)) }}
+    onBlur={() => setText(parseFieldList(text).join(', '))} />
+}
+
 const STYLES = `
 .form-author-backdrop { position: fixed; inset: 0; z-index: 500; padding: 16px; display: grid; place-items: center; background: rgb(17 30 34 / 0.55); }
 .form-author-workspace { display: flex; flex-direction: column; gap: 10px; width: min(1220px, 100%); max-height: calc(100dvh - 24px); overflow-y: auto; overscroll-behavior: contain; padding: 14px; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 20px 60px rgb(0 0 0 / 0.28); }
@@ -307,9 +331,10 @@ const STYLES = `
 }
 `
 
-export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspaceProps): React.JSX.Element {
+export function FormAuthorWorkspace({ adapter, binderPage = null, onClose }: FormAuthorWorkspaceProps): React.JSX.Element {
   const adapterRef = useRef(adapter)
   adapterRef.current = adapter
+  const initialBinderPageRef = useRef(binderPage)
   const dialog = useRef<HTMLElement>(null)
   const chooser = useRef<HTMLButtonElement>(null)
   const addText = useRef<HTMLButtonElement>(null)
@@ -426,7 +451,7 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
     const om = optionsMessage(item)
     if (om) problems.push(`${label}: ${om}`)
   })
-  problems.push(...detectCalcIssues(drafts))
+  problems.push(...detectCalcIssues(drafts), ...overlapProblems(drafts))
 
   const canPreview = !!source && !!tokenRef.current && !stale && drafts.length > 0 && problems.length === 0 &&
     !saving && !choosing && !previewing && !draftTesting
@@ -586,8 +611,62 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
     setNotice('Redid form edit.')
   }
 
+  useEffect(() => {
+    const initial = initialBinderPageRef.current
+    if (!initial) return
+    if (!initial.available) {
+      setNotice(initial.reason)
+      return
+    }
+    const openOriginal = adapterRef.current.openOriginal
+    if (!openOriginal) return
+    const run = ++opGen.current
+    setChoosing(true)
+    setError('')
+    setNotice('')
+    void (async () => {
+      try {
+        const opened = await openOriginal(initial.request)
+        if (run !== opGen.current) {
+          try { void Promise.resolve(adapterRef.current.closeSource?.(opened.sourceId)).catch(() => {}) } catch { /* ignore */ }
+          return
+        }
+        const prior = sourceRef.current
+        if (prior) { try { void Promise.resolve(adapterRef.current.closeSource?.(prior.sourceId)).catch(() => {}) } catch { /* ignore */ } }
+        discard()
+        ++inspectGen.current
+        tokenRef.current = null
+        pageSizes.current.clear()
+        pendingFocus.current = null
+        setSource({ sourceId: opened.sourceId, name: opened.name })
+        setPageIndex(opened.pageIndex)
+        setPageDraft(String(opened.pageIndex + 1))
+        setPageCount(null)
+        setPage(null)
+        setDrafts([])
+        setUndoStack([])
+        setRedoStack([])
+        setSelectedId(null)
+        setMultiIds(new Set())
+        setDraftMode(false)
+        setDraftValues({})
+        setDraftOverrides({})
+        setDraftResult(null)
+        setPreview(null)
+        setSaved(null)
+        setStale(false)
+        setNotice('')
+      } catch (reason) {
+        if (run === opGen.current) setNotice(message(reason))
+      } finally {
+        if (run === opGen.current) setChoosing(false)
+      }
+    })()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
   const choose = async (): Promise<void> => {
-    if (locked || previewing) return
+    if (saving || draftTesting || previewing) return
     const trigger = chooser.current
     const run = ++opGen.current
     setDraftTesting(false)
@@ -654,6 +733,9 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
     return `${base}_${n}`
   }
 
+  const takenOn = (page: number, list: FormAuthorDraft[]): FormAuthorRect[] =>
+    list.flatMap(fieldBoxes).filter(box => box.page_index === page).map(box => box.rect)
+
   const addDraft = (kind: FormAuthorFieldKind): void => {
     if (!current || locked || stale || drafts.length >= MAX_FIELDS) return
     const W = current.width_pt, H = current.height_pt
@@ -678,9 +760,8 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
     }
     const [rw, rh] = dims[kind]
     const w = Math.min(rw, W), h = Math.min(rh, H)
-    const offset = (drafts.filter(item => item.page_index === pageIndex).length % 8) * 0.03
-    const nx = clamp(0.1 + offset, 0, 1 - w / W), ny = clamp(0.1 + offset, 0, 1 - h / H)
-    const rect: FormAuthorRect = [round6(nx), round6(ny), round6(w / W), round6(h / H)]
+    const start: FormAuthorRect = [round6(clamp(0.1, 0, 1 - w / W)), round6(clamp(0.1, 0, 1 - h / H)), round6(w / W), round6(h / H)]
+    const rect = moveBox(start, freeSpot([start], takenOn(pageIndex, drafts), [12 / W, 12 / H]))
 
     const hasCustomTabs = drafts.some(d => d.tab_index !== undefined)
     const draft: FormAuthorDraft = {
@@ -725,12 +806,14 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
     const hasCustomTabs = drafts.some(d => d.tab_index !== undefined)
     for (const src of targets) {
       const nextName = uniqueName(`${src.name}_copy`, currentPool)
-      const nr: FormAuthorRect = [
-        round6(clamp(src.rect[0] + 0.02, 0, 1 - src.rect[2])),
-        round6(clamp(src.rect[1] + 0.03, 0, 1 - src.rect[3])),
-        src.rect[2],
-        src.rect[3]
-      ]
+      const dims = pageSizes.current.get(src.page_index) ?? [612, 792]
+      const group = fieldBoxes(src).filter(box => box.page_index === src.page_index).map(box => box.rect)
+      const by = freeSpot(group.length ? group : [src.rect], takenOn(src.page_index, currentPool), [12 / dims[0], 12 / dims[1]])
+      const shift = (rect: FormAuthorRect): FormAuthorRect => {
+        const moved = moveBox(rect, by)
+        return [round6(clamp(moved[0], 0, 1 - rect[2])), round6(clamp(moved[1], 0, 1 - rect[3])), rect[2], rect[3]]
+      }
+      const nr = shift(src.rect)
       const clone: FormAuthorDraft = {
         ...structuredClone(src),
         id: `draft-${++counter.current}`,
@@ -743,8 +826,7 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
         ...(src.kind === 'radio' && src.options ? {
           options: src.options.map((o) => ({
             ...o,
-            rect: o.rect ? [round6(clamp(o.rect[0] + 0.02, 0, 1 - o.rect[2])),
-              round6(clamp(o.rect[1] + 0.03, 0, 1 - o.rect[3])), o.rect[2], o.rect[3]] as FormAuthorRect : undefined
+            rect: o.rect ? shift(o.rect) : undefined
           }))
         } : {})
       }
@@ -1143,7 +1225,7 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
         <button ref={doneButton} type="button" id="form-author-done" onClick={close}>Done</button>
       </div> : <>
         <div className="form-author-source">
-          <button ref={chooser} type="button" id="form-author-choose" onClick={() => void choose()} disabled={choosing || saving || previewing}>
+          <button ref={chooser} type="button" id="form-author-choose" onClick={() => void choose()} disabled={saving || previewing || draftTesting}>
             {choosing ? 'Choosing…' : source ? 'Choose another PDF…' : 'Choose a saved PDF…'}</button>
           <span data-testid="form-author-source-name">{source?.name ?? 'Select a saved PDF to add fillable fields to.'}</span>
         </div>
@@ -1615,10 +1697,9 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
                         </label>
                       </div>
                     ) : <label>Referenced fields (comma-separated)
-                      <input type="text" id="form-author-calc-fields" disabled={locked}
-                        value={(editing.calculation.fields ?? (editing.calculation.field ? [editing.calculation.field] : [])).join(', ')}
-                        onChange={(e) => {
-                          const list = e.target.value.split(',').map(s => s.trim()).filter(Boolean)
+                      <FieldListInput key={`${editing.id}-${editing.calculation.op}`} disabled={locked}
+                        names={editing.calculation.fields ?? (editing.calculation.field ? [editing.calculation.field] : [])}
+                        onNames={(list) => {
                           const patch: FormCalculationSpec = editing.calculation!.op === 'round' || editing.calculation!.op === 'if_blank'
                             ? { ...editing.calculation!, field: list[0] ?? '' }
                             : { ...editing.calculation!, fields: list }
@@ -1718,6 +1799,7 @@ export function FormAuthorWorkspace({ adapter, onClose }: FormAuthorWorkspacePro
             </div>
           </section>}
         </>}
+        {!source && notice && <p className="form-author-notice" role="status" data-testid="form-author-notice">{notice}</p>}
         {error && <p className="form-author-error" role="alert" data-testid="form-author-error">{error}</p>}
         <footer className="form-author-foot">Tab moves between controls. Ctrl/Cmd+Z undo, Ctrl/Cmd+D duplicate, Escape closes. Saving creates a separate PDF.</footer>
       </>}

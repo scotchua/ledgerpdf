@@ -112,8 +112,23 @@ try {
   assert.equal(await call('binder_history'), history, 'agent read left journal untouched')
   assert.match(await call('binder_review_queue'), /250\.00/, 'exception survives agent read')
   await call('binder_save', { path: binder })
-  await call('binder_add_tape', { pageId: ids[0], nx: 0.95, ny: 0.95,
-    entries: Array.from({ length: 1001 }, () => 1) })
+  const manyLines = Array.from({ length: 1001 }, () => 1)
+  assert.match(await call('binder_add_tape', { pageId: ids[0], nx: 0.95, ny: 0.95, entries: manyLines }, true),
+    /larger than the page/)
+  // Only a page tall enough to show every line can carry a tape past the read limit.
+  const tall = path.join(out, 'tall.pdf')
+  const made = spawnSync(buildPython(), ['-c', `
+import sys
+from reportlab.pdfgen.canvas import Canvas
+c = Canvas(sys.argv[1], pagesize=(612, 12000))
+c.drawString(72, 11900, 'Synthetic tall page')
+c.save()
+`, tall], { cwd: APP, encoding: 'utf8' })
+  assert.equal(made.status, 0, made.stderr)
+  await call('binder_add_pdfs', { paths: [tall] })
+  const tallId = [...new Set((await call('binder_status')).match(/pg_\d+/g))].find((id) => !ids.includes(id))
+  assert.ok(tallId)
+  await call('binder_add_tape', { pageId: tallId, nx: 0.95, ny: 0.95, entries: manyLines })
   const oversizedId = (await call('binder_annotations')).match(/tp_\d+/g)?.find((id) =>
     id !== footId && id !== manualId && id !== roundingId)
   assert.ok(oversizedId)

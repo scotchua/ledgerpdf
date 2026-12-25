@@ -156,7 +156,7 @@ def compress_copy(command: dict) -> dict:
     if max_dpi is not None:
         if not isinstance(max_dpi, int) or not MIN_IMAGE_DPI <= max_dpi <= MAX_IMAGE_DPI:
             raise CompressRefusal("COMPRESS_INVALID_DPI", f"max_image_dpi must be an integer between {MIN_IMAGE_DPI} and {MAX_IMAGE_DPI}.")
-    source_data, source_digest = _snapshot(path)
+    source_data, source_digest = _snapshot(path, command.get("expected_sha256"))
     bytes_before = len(source_data)
     with _open(source_data) as pdf:
         page_count = _preflight(pdf)

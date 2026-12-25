@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { realpathSync } from 'node:fs'
 import path from 'node:path'
 import { BrowserWindow, ipcMain, type Dialog, type IpcMainInvokeEvent, type WebContents } from 'electron'
 import { cleanupEditCopyStage, createEditCopyStage, publishEditCopyStage } from '../mcp/edit-copy-file'
@@ -6,7 +7,12 @@ import { newPropertyDestination, propertyFileRevision, samePropertyRevision, typ
 import { verifyPropertyDraft } from '../mcp/document-properties-verification'
 import { documentPropertiesApplySchema, documentPropertiesChangesSchema, documentPropertiesErrorCode, documentPropertiesInfoSchema,
   documentPropertiesPreviewSchema, expectedPropertyChanges, type DocumentPropertiesChanges, type DocumentPropertiesInfo,
-  type DocumentPropertiesPreview, type DocumentPropertiesSaved } from '../shared/document-properties'
+  type DocumentPropertiesPreview, type DocumentPropertiesSaved, type DocumentPropertiesSelection } from '../shared/document-properties'
+import {
+  parseOpenDocumentOriginalRequest,
+  reverifyOpenDocumentOriginal,
+  verifyOpenDocumentOriginal
+} from './open-document-original'
 
 interface Source {
   id: string
@@ -23,6 +29,7 @@ interface Dependencies {
   runEngine: (command: unknown) => Promise<{ ok: boolean; error?: string; result?: unknown }>
   dialog: Pick<Dialog, 'showOpenDialog' | 'showSaveDialog'>
   hiddenDevTest: boolean
+  authorizeOriginal?: (path: string) => string
   isActiveWorkingCopy: (canonical: string) => boolean
 }
 const stale = () => new Error('DOC_PROPERTIES_SOURCE_CHANGED')
@@ -30,7 +37,7 @@ const previewChanged = () => new Error('DOC_PROPERTIES_PREVIEW_CHANGED')
 const invalid = () => new Error('DOC_PROPERTIES_VERIFY_FAILED')
 const filters = [{ name: 'PDF document', extensions: ['pdf'] }]
 
-export function registerDocumentPropertiesIpc({ assertTrusted, runEngine, dialog, hiddenDevTest, isActiveWorkingCopy }: Dependencies): void {
+export function registerDocumentPropertiesIpc({ assertTrusted, runEngine, dialog, hiddenDevTest, authorizeOriginal, isActiveWorkingCopy }: Dependencies): void {
   const windows = new WeakMap<WebContents, WindowState>()
   function trusted(event: IpcMainInvokeEvent): void {
     assertTrusted(event)
@@ -88,6 +95,33 @@ export function registerDocumentPropertiesIpc({ assertTrusted, runEngine, dialog
     const source: Source = { id: randomUUID(), path: chosen, revision, info: checked.data, generation: 0, saving: false }
     state.source = source
     return { sourceId: source.id, name: path.basename(chosen), info: checked.data }
+  })
+  ipcMain.handle('properties:openOriginal', async (event, raw: unknown): Promise<DocumentPropertiesSelection> => {
+    trusted(event)
+    const state = stateFor(event.sender)
+    if (state.source?.saving) throw previewChanged()
+    const request = parseOpenDocumentOriginalRequest(raw)
+    const generation = ++state.generation
+    function checkChoice(): void { trusted(event); if (state.generation !== generation || state.source?.saving) throw stale() }
+    const verified = await verifyOpenDocumentOriginal(request, { authorizeOriginal, isActiveWorkingCopy })
+    checkChoice()
+    const revision = propertyFileRevision(verified.chosen)
+    if (
+      isActiveWorkingCopy(revision.canonical) ||
+      realpathSync.native(revision.canonical) !== verified.canonical ||
+      revision.dev !== verified.dev ||
+      revision.ino !== verified.ino ||
+      revision.sha256 !== verified.sha256
+    ) throw stale()
+    const checked = documentPropertiesInfoSchema.safeParse(await engine({ cmd: 'document_properties_info', path: revision.canonical }))
+    checkChoice()
+    if (!checked.success || checked.data.source_sha256 !== revision.sha256 || checked.data.page_count !== verified.pageCount) throw invalid()
+    if (!samePropertyRevision(revision, propertyFileRevision(verified.chosen)) || isActiveWorkingCopy(revision.canonical)) throw stale()
+    await reverifyOpenDocumentOriginal(verified, { authorizeOriginal, isActiveWorkingCopy })
+    checkChoice()
+    const source: Source = { id: randomUUID(), path: verified.chosen, revision, info: checked.data, generation: 0, saving: false }
+    state.source = source
+    return { sourceId: source.id, name: path.basename(verified.chosen), info: checked.data }
   })
   ipcMain.handle('properties:close', (event, id: unknown) => {
     trusted(event)

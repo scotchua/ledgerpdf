@@ -41,7 +41,7 @@ from pikepdf import Array, Dictionary, Name, OutlineItem
 from . import appearance, documents, graphic_stamps, images, native_links, outline_dest, session_store, sheets, shapes, status
 from .bookmark_index import append_bookmark_index, plan_index
 from .page_labels import write_page_labels
-from .geometry import PageGeom, page_geom, visual_to_user
+from .geometry import PageGeom, center_on_page, crop_page_object, is_page_crop, page_geom, visual_to_user
 from .probe import fingerprint_file, sanitize_text
 
 
@@ -155,12 +155,28 @@ def _tape_row_rect(geom: PageGeom, spec: dict, line_index: int) -> tuple[float, 
     w, h = tape_size(spec["lines"], spec.get("size"))
     _, line_h, pad = tape_metrics(spec.get("size"))
     dw, dh = geom.display_size
-    left = float(spec["nx"]) * dw - w / 2
-    top = float(spec["ny"]) * dh - h / 2
+    nx, ny = center_on_page(geom, float(spec["nx"]), float(spec["ny"]), w, h)
+    left = nx * dw - w / 2
+    top = ny * dh - h / 2
     return ((left + pad / 2) / dw,
             (top + pad + line_index * line_h) / dh,
             (left + w - pad / 2) / dw,
             (top + pad + (line_index + 1) * line_h) / dh)
+
+
+def _refuse_cut_off(geom: PageGeom, spec: dict, page_number: int) -> None:
+    """Stop a sent copy that would lose figures or words off the page edge.
+
+    An editable save is never stopped: the binder keeps the full content.
+    """
+    if spec["kind"] == "tape" and appearance.tape_exceeds_page(geom, spec["lines"], spec.get("size")):
+        raise ValueError(
+            f"The calculator tape on page {page_number} is larger than the page, so amounts would be "
+            "cut off. Make its text smaller or split it into shorter tapes, then try again.")
+    if spec["kind"] == "textbox" and shapes.note_exceeds_page(geom, spec):
+        raise ValueError(
+            f"The text note on page {page_number} has more words than the page can hold. "
+            "Shorten it or split it into two notes, then try again.")
 
 
 def _placement_matrix(form: pikepdf.Stream, rect: list[float]) -> tuple[float, ...]:
@@ -654,7 +670,7 @@ def export_binder(spec: dict) -> dict:
                      if isinstance(node, dict) else node) for node in nodes]
         entries = spec.get("pages")
         index_plan = plan_index({
-            "pages": [({key: entry[key] for key in ("id", "source", "index", "rotate", "label")
+            "pages": [({key: entry[key] for key in ("id", "source", "index", "rotate", "crop", "label")
                        if key in entry} if isinstance(entry, dict) else entry)
                       for entry in entries] if isinstance(entries, list) else entries,
             "bookmarks": public_tree(spec.get("bookmarks")),
@@ -749,8 +765,15 @@ def export_binder(spec: dict) -> dict:
                 final_index[entry["id"]] = i
 
             # Repeated imports can inherit mutations made to their first
-            # imported occurrence. Apply rotation once all copies exist.
+            # imported occurrence. Apply crop and rotation once all copies exist.
+            # The crop is measured on the page as its source displays it, so it
+            # comes before the turn. Everything placed below then sees the final
+            # visible page.
             for page, entry in zip(out.pages, spec["pages"], strict=True):
+                if entry.get("crop") is not None:
+                    if not is_page_crop(entry["crop"]):
+                        raise ValueError("A page crop in this binder is not valid.")
+                    crop_page_object(page.obj, entry["crop"])
                 delta = int(entry.get("rotate", 0)) % 360
                 if delta:
                     current = int(page.obj.get(Name.Rotate, 0))
@@ -829,6 +852,8 @@ def export_binder(spec: dict) -> dict:
                 page_obj = page.obj
                 geom = _page_geom(page_obj)
                 nm = f"wpt-{a['kind']}-{i:04d}"
+                if flatten:
+                    _refuse_cut_off(geom, a, idx + 1)
                 if a["kind"] in ("tick", "cross", "text", "note", "conn", "date"):
                     annot = appearance.make_mark(out, geom, a, nm)
                 elif a["kind"] == "graphic":

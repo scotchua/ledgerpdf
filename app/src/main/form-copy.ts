@@ -7,6 +7,12 @@ import type { FormBatchChange, FormBatchPlan, FormBatchPreview, FormCalcPreviewR
 import { FORM_TEXT_LIMIT, formBatchApplySchema, formBatchPlanSchema, formBatchPreviewSchema,
   formCalcPreviewPlanSchema, formCalcPreviewSchema, formCopyApplySchema, formCopyFieldsSchema,
   formCopyPreviewSchema, valuesMatchFormRequest } from '../shared/form-copy'
+import {
+  isApplicationPrivateOriginal,
+  parseOpenDocumentOriginalRequest,
+  reverifyOpenDocumentOriginal,
+  verifyOpenDocumentOriginal
+} from './open-document-original'
 
 const MAX_SOURCE_BYTES = 128 * 1024 * 1024
 
@@ -26,6 +32,8 @@ interface Dependencies {
   runEngine: (command: unknown) => Promise<{ ok: boolean; error?: string; result?: unknown }>
   dialog: Pick<Dialog, 'showOpenDialog' | 'showSaveDialog'>
   hiddenDevTest: boolean
+  authorizeOriginal?: (path: string) => string
+  isActiveWorkingCopy?: (canonical: string) => boolean
 }
 
 function sha(value: unknown): string {
@@ -87,10 +95,13 @@ function formError(reason: string | undefined): Error {
     case 'FORM_UNSUPPORTED_FIELD':
       if (/no ordinary AcroForm/i.test(reason ?? '')) return new Error('This PDF has no ordinary native form fields to fill.')
       if (/grouped widget/i.test(reason ?? '')) return new Error('This form groups several widgets under one field; exact single-widget editing is unavailable.')
-      return new Error('That field has an unsupported type or appearance. Choose a simple single-line text field or checkbox.')
+      return new Error('This form has a field that cannot be read or filled safely here, so nothing was filled. The original was not changed.')
     case 'FORM_SOURCE_CHANGED':
       return new Error('The saved PDF changed. Choose it again before filling a form.')
     case 'FORM_INVALID_VALUE':
+      if (/cannot be shown/i.test(reason ?? '')) return new Error('That text does not fit in the field. Shorten it.')
+      if (/length limit/i.test(reason ?? '')) return new Error('That text is longer than this field allows.')
+      if (/already has that value/i.test(reason ?? '')) return new Error('The field already has that value.')
       return new Error('That value is not allowed. Use single-line standard keyboard characters that fit the field, or a checkbox value.')
     case 'FORM_CALC_CYCLE':
       return new Error('A calculation cycle prevents computing totals safely. Review the form formulas.')
@@ -306,7 +317,7 @@ async function destination(output: string, source: SourceGrant): Promise<string>
 }
 
 /** A separate, source-granted workflow; it does not authorize binder edits. */
-export function registerFormCopyIpc({ assertTrusted, runEngine, dialog, hiddenDevTest }: Dependencies): void {
+export function registerFormCopyIpc({ assertTrusted, runEngine, dialog, hiddenDevTest, authorizeOriginal, isActiveWorkingCopy }: Dependencies): void {
   const sources = new WeakMap<WebContents, SourceGrant>()
   const chooserGeneration = new WeakMap<WebContents, number>()
   const watched = new WeakSet<WebContents>()
@@ -328,19 +339,21 @@ export function registerFormCopyIpc({ assertTrusted, runEngine, dialog, hiddenDe
     return reply.result as T
   }
 
+  function watchSender(sender: WebContents): void {
+    if (watched.has(sender)) return
+    const revoke = (): void => {
+      sources.delete(sender)
+      chooserGeneration.set(sender, (chooserGeneration.get(sender) ?? 0) + 1)
+    }
+    sender.on('did-navigate', revoke)
+    sender.on('render-process-gone', revoke)
+    sender.once('destroyed', revoke)
+    watched.add(sender)
+  }
+
   ipcMain.handle('formCopy:open', async (event): Promise<FormCopySelection | null> => {
     assertTrusted(event)
-    if (!watched.has(event.sender)) {
-      const sender = event.sender
-      const revoke = (): void => {
-        sources.delete(sender)
-        chooserGeneration.set(sender, (chooserGeneration.get(sender) ?? 0) + 1)
-      }
-      sender.on('did-navigate', revoke)
-      sender.on('render-process-gone', revoke)
-      sender.once('destroyed', revoke)
-      watched.add(sender)
-    }
+    watchSender(event.sender)
     if (sources.get(event.sender)?.saving) throw new Error('Finish saving the current copy first.')
     const choice = (chooserGeneration.get(event.sender) ?? 0) + 1
     chooserGeneration.set(event.sender, choice)
@@ -367,6 +380,8 @@ export function registerFormCopyIpc({ assertTrusted, runEngine, dialog, hiddenDe
       if (error instanceof Error && error.message.includes('128 MiB')) throw error
       throw new Error('Choose an available saved PDF form.')
     }
+    if (isApplicationPrivateOriginal(chosen, file.canonical, isActiveWorkingCopy))
+      throw new Error('Choose an ordinary saved PDF, not a binder working copy or temporary draft.')
     if (chooserGeneration.get(event.sender) !== choice)
       throw new Error('The PDF selection changed. Choose it again.')
     const prior = sources.get(event.sender)
@@ -376,6 +391,45 @@ export function registerFormCopyIpc({ assertTrusted, runEngine, dialog, hiddenDe
     sources.set(event.sender, grant)
     return { sourceId: grant.id, name: path.basename(chosen) }
   })
+
+  ipcMain.handle(
+    'formCopy:openOriginal',
+    async (event, raw: unknown): Promise<FormCopySelection & { pageIndex: number; sha256: string }> => {
+      assertTrusted(event)
+      watchSender(event.sender)
+      if (sources.get(event.sender)?.saving) throw new Error('Finish saving the current copy first.')
+      const request = parseOpenDocumentOriginalRequest(raw)
+      const choice = (chooserGeneration.get(event.sender) ?? 0) + 1
+      chooserGeneration.set(event.sender, choice)
+      const verified = await verifyOpenDocumentOriginal(request, {
+        authorizeOriginal,
+        isActiveWorkingCopy,
+        maxBytes: MAX_SOURCE_BYTES
+      })
+      let file: PickedPdf
+      try { file = await picked(verified.chosen) }
+      catch (error) {
+        if (error instanceof Error && error.message.includes('128 MiB')) throw error
+        throw new Error('The original PDF is no longer available. Choose the PDF yourself.')
+      }
+      if (file.canonical !== verified.canonical || file.dev !== verified.dev || file.ino !== verified.ino)
+        throw new Error('The original PDF moved or was replaced. Choose the PDF yourself.')
+      await reverifyOpenDocumentOriginal(verified, {
+        authorizeOriginal,
+        isActiveWorkingCopy,
+        maxBytes: MAX_SOURCE_BYTES
+      })
+      assertTrusted(event)
+      if (chooserGeneration.get(event.sender) !== choice || sources.get(event.sender)?.saving)
+        throw new Error('The PDF selection changed. Choose it again.')
+      const prior = sources.get(event.sender)
+      if (prior) { ++prior.generation; delete prior.preview; delete prior.batchPreview; delete prior.listing }
+      const grant: SourceGrant = { ...file, id: randomUUID(), generation: 0,
+        listings: new Map(), saving: false }
+      sources.set(event.sender, grant)
+      return { sourceId: grant.id, name: path.basename(verified.chosen), pageIndex: verified.sourceIndex, sha256: verified.sha256 }
+    }
+  )
 
   ipcMain.handle('formCopy:close', (event, id: unknown) => {
     assertTrusted(event)

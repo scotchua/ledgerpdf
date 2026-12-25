@@ -7,6 +7,8 @@
  * dispatching over `runEngine({ cmd: 'docintel_invoke', ... })`.
  */
 
+import path from 'node:path'
+import { liveDir } from '../shared/live-endpoint'
 import {
   DOCUMENT_INTELLIGENCE_MCP_TOOLS,
   MCP_TOOL_INPUT_SCHEMAS,
@@ -57,7 +59,7 @@ const TOOL_DESCRIPTIONS: Record<DocumentIntelligenceToolName, string> = {
   document_separation_export: 'Split and organize separated packet PDFs + inventories (preview+confirm required).',
   document_workpaper_create_tape: 'Create an evidence-linked exact-Decimal calculator tape from an extracted table column.',
   document_workpaper_sync_exceptions: 'Sync financial discrepancies into open review exceptions without closing prior open items.',
-  document_batch_submit: 'Run a crash-recoverable SQLite batch accounting or tax-organizer recipe.',
+  document_batch_submit: 'Run a crash-recoverable SQLite batch accounting or tax-organizer recipe. output_dir is required and must be inside an approved folder.',
   document_batch_status: 'Query progress, counts, and ETA for a local batch job.',
   document_extraction_audit: 'Read paginated, PII-redacted Document Intelligence audit trail.'
 }
@@ -115,7 +117,9 @@ export function registerDocumentIntelligenceMcpTools(
           cmd: 'docintel_invoke',
           tool: toolName,
           args: parsed.data,
-          approved_roots: roots
+          approved_roots: roots,
+          // The app's own data folder. App state never goes in an approved folder.
+          state_dir: path.join(liveDir(), 'document-intelligence')
         })
         const envelope = (raw.result ?? raw) as { ok?: boolean }
         return {

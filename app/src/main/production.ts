@@ -64,6 +64,14 @@ import {
   resolveApprovedReadFile,
   sha256File
 } from '../shared/production-paths'
+import {
+  authorizeNativeOriginal,
+  isApplicationPrivateOriginal,
+  parseOpenDocumentOriginalRequest,
+  reverifyOpenDocumentOriginal,
+  verifyOpenDocumentOriginal,
+  type VerifiedOpenDocument
+} from './open-document-original'
 
 export interface ProductionMainDependencies {
   assertTrusted: (event: IpcMainInvokeEvent) => void
@@ -84,12 +92,15 @@ export interface ProductionMainDependencies {
   readApprovedRoots?: () => Promise<string[]>
   defaultDir?: () => Promise<string | undefined>
   hiddenDevTest?: boolean
+  authorizeOriginal?: (path: string) => string
+  isActiveWorkingCopy?: (canonical: string) => boolean
 }
 
 interface FileIdentity {
   canonical: string
   dev: bigint
   ino: bigint
+  openOriginal?: VerifiedOpenDocument
 }
 
 interface WindowGrants {
@@ -181,9 +192,12 @@ export function registerProductionIpc({
   dialog,
   readApprovedRoots,
   defaultDir,
-  hiddenDevTest = false
+  hiddenDevTest = false,
+  authorizeOriginal,
+  isActiveWorkingCopy
 }: ProductionMainDependencies): void {
   const grantsByWindow = new WeakMap<WebContents, WindowGrants>()
+  const choices = new WeakMap<WebContents, number>()
   const heldPreviews = new Map<string, HeldPreview>()
   const shownHandoffs = new Map<string, ShownHandoffSnapshot>()
   const cancelFlags = new Map<string, string>()
@@ -211,6 +225,9 @@ export function registerProductionIpc({
   async function recordFileGrant(sender: WebContents, rawPath: string): Promise<{ path: string; name: string; sha256: string }> {
     if (!isAbsolutePath(rawPath)) throw new Error('RELATIVE_PATH: Selected file path must be absolute.')
     const canon = await realpath(rawPath)
+    if (isApplicationPrivateOriginal(rawPath, canon, isActiveWorkingCopy)) {
+      throw new Error('Choose an ordinary saved PDF, not a binder working copy or temporary draft.')
+    }
     const st = await stat(canon, { bigint: true })
     if (!st.isFile()) throw new Error('Selected path is not a regular file.')
     getGrants(sender).selectedFiles.set(canon, { canonical: canon, dev: st.dev, ino: st.ino })
@@ -230,6 +247,22 @@ export function registerProductionIpc({
     if (!st.isFile() || st.dev !== ident.dev || st.ino !== ident.ino) {
       getGrants(sender).selectedFiles.delete(canon)
       throw new Error('Source file changed identity after selection.')
+    }
+    if (ident.openOriginal) {
+      let ok = false
+      try {
+        ok =
+          Boolean(authorizeOriginal) &&
+          authorizeNativeOriginal(ident.openOriginal.chosen, authorizeOriginal!) === ident.openOriginal.canonical &&
+          !isApplicationPrivateOriginal(ident.openOriginal.chosen, canon, isActiveWorkingCopy) &&
+          sha256File(canon).toLowerCase() === ident.openOriginal.sha256
+      } catch {
+        ok = false
+      }
+      if (!ok) {
+        getGrants(sender).selectedFiles.delete(canon)
+        throw new Error('The original PDF changed or was replaced. Choose the PDF yourself.')
+      }
     }
     return canon
   }
@@ -262,6 +295,8 @@ export function registerProductionIpc({
 
   ipcMain.handle('production:chooseFile', async (event) => {
     assertTrusted(event)
+    const choice = (choices.get(event.sender) ?? 0) + 1
+    choices.set(event.sender, choice)
     let chosen: string | null = null
     if (hiddenDevTest && process.env.WPT_DEV_PRODUCTION_FILE) {
       chosen = process.env.WPT_DEV_PRODUCTION_FILE
@@ -277,7 +312,34 @@ export function registerProductionIpc({
       if (!res.canceled && res.filePaths[0]) chosen = res.filePaths[0]
     }
     if (!chosen) return null
+    assertTrusted(event)
+    if (choices.get(event.sender) !== choice) throw new Error('The PDF selection changed. Choose it again.')
     return await recordFileGrant(event.sender, chosen)
+  })
+
+  ipcMain.handle('production:openOriginal', async (event, raw: unknown) => {
+    assertTrusted(event)
+    const request = parseOpenDocumentOriginalRequest(raw)
+    const choice = (choices.get(event.sender) ?? 0) + 1
+    choices.set(event.sender, choice)
+    const verified = await verifyOpenDocumentOriginal(request, {
+      authorizeOriginal,
+      isActiveWorkingCopy
+    })
+    await reverifyOpenDocumentOriginal(verified, {
+      authorizeOriginal,
+      isActiveWorkingCopy
+    })
+    assertTrusted(event)
+    if (choices.get(event.sender) !== choice) throw new Error('The PDF selection changed. Choose it again.')
+    // Read-only grant for this single file only — never grants an output file or folder.
+    getGrants(event.sender).selectedFiles.set(verified.canonical, {
+      canonical: verified.canonical,
+      dev: verified.dev,
+      ino: verified.ino,
+      openOriginal: verified
+    })
+    return { path: verified.canonical, name: path.basename(verified.chosen), sha256: verified.sha256 }
   })
 
   ipcMain.handle('production:chooseFiles', async (event) => {

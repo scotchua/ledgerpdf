@@ -1,11 +1,11 @@
 import { useEffect, useRef } from 'react'
 import { trackTapeDrag, type DragHost } from '../tape-drag'
 import type { TapeEvidenceOrigin } from '../tape-evidence-origin'
+import { centerOnPage } from '../mark-layout'
 import {
   TAPE_CHAR_W,
   TAPE_FONT_SIZE,
   tapeMetrics,
-  TAPE_LINE_HEIGHT,
   TAPE_PAD,
   TAPE_TITLE_MAX_LEN,
   formatAmount,
@@ -216,12 +216,22 @@ export function TapeLayer({
         const fs = (tape.size ?? TAPE_FONT_SIZE) * scale
         const all = hasTitle ? rows.slice(1) : rows
         // Header and committed entries precede the total. A footing adds a
-        // trailing variance row, so the last row is no longer always Total.
+        // variance row after it, and a linked stated total adds one before
+        // that, so the last row is not always Total.
         // Keep pending entry above Total and keep each source row at its
         // printed index regardless of whether variance is shown.
         const body = all.slice(0, tape.entries.length + 1)
         const totalRow = all[tape.entries.length + 1]
-        const varianceRow = all[tape.entries.length + 2]
+        const afterTotal = all.slice(tape.entries.length + 2)
+        // The size of the card really drawn here, in points, caption field and
+        // the line being keyed included. The export keeps a tape whole on the
+        // page, so the card moves in from an edge the same way. The stored
+        // position is left alone.
+        const rowCount = all.length + (active || hasTitle ? 1 : 0) + (pending ? 1 : 0)
+        const cardW = cols * m.charW + 2 * m.pad
+        const cardH = rowCount * m.lineH + 2 * m.pad
+        const at = centerOnPage(tape.nx, tape.ny, cardW, cardH, width / scale, height / scale)
+        const rowStyle = { height: m.lineH * scale }
 
         return (
           <div
@@ -232,11 +242,12 @@ export function TapeLayer({
             role="group"
             aria-label={`Calculator tape, total ${formatAmount(tapeTotal(tape.entries))}`}
             style={{
-              left: `${tape.nx * 100}%`,
-              top: `${tape.ny * 100}%`,
+              left: `${at.nx * 100}%`,
+              top: `${at.ny * 100}%`,
               // Width from the same character advance the engine uses, so the
               // card can't be one size here and another in the PDF.
-              width: (cols * m.charW + 2 * m.pad) * scale,
+              width: cardW * scale,
+              height: cardH * scale,
               padding: m.pad * scale,
               fontSize: fs,
               lineHeight: `${m.lineH * scale}px`,
@@ -313,7 +324,7 @@ export function TapeLayer({
                   id={tape.id}
                   value={tape.title ?? ''}
                   fontSize={fs}
-                  height={TAPE_LINE_HEIGHT * scale}
+                  height={m.lineH * scale}
                   onBegin={onBeginTitle}
                   onChange={onTitle}
                   onEnd={onEndTitle}
@@ -334,11 +345,11 @@ export function TapeLayer({
                 )}
               </>
             ) : (
-              hasTitle && <div className="tape-line tape-title">{tape.title}</div>
+              hasTitle && <div className="tape-line tape-title" style={rowStyle}>{tape.title}</div>
             )}
             {body.map((r, i) => {
               const source = i > 0 ? tape.entries[i - 1]?.source : undefined
-              return source ? <button key={i} type="button" className="tape-line tape-linked-line"
+              return source ? <button key={i} type="button" className="tape-line tape-linked-line" style={rowStyle}
                 title={`Show printed figure ${source.text}`} aria-label={`Line ${i}, show printed figure ${source.text}`}
                 data-origin-tape={tape.id} data-origin-line={i - 1} data-origin-surface="card"
                 onPointerDown={(event) => event.stopPropagation()}
@@ -346,16 +357,18 @@ export function TapeLayer({
                   event.stopPropagation()
                   onJumpSource(source, { tapeId: tape.id, index: i - 1, entry: tape.entries[i - 1], surface: 'card' })
                 }}>{r}</button>
-                : <div key={i} className="tape-line">{r}</div>
+                : <div key={i} className="tape-line" style={rowStyle}>{r}</div>
             })}
             {pending && (
-              <div className="tape-line tape-pending">
+              <div className="tape-line tape-pending" style={rowStyle}>
                 {pending}
                 <span className="tape-caret" />
               </div>
             )}
-            <div className="tape-line tape-total">{totalRow}</div>
-            {varianceRow && <div className="tape-line tape-variance">{varianceRow}</div>}
+            <div className="tape-line tape-total" style={rowStyle}>{totalRow}</div>
+            {afterTotal.map((r, i) => (
+              <div key={`after-${i}`} className="tape-line tape-variance" style={rowStyle}>{r}</div>
+            ))}
             {active && (
               <button
                 className="tape-close"

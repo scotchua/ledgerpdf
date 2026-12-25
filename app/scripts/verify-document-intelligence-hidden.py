@@ -7,9 +7,9 @@ synthetic PDF is used; it must stay byte-for-byte unchanged.
 The run drives the production renderer end to end:
 1. Opens Document Intelligence from the production PDF tools command
    (`.doc-intel-trigger`) and finds the workspace by its dialog and tab roles.
-2. Proves the file grant is real: Tables extraction is refused before a file is
-   chosen, then succeeds only after "Choose Document..." returns the isolated
-   hidden dev dialog fixture (WPT_DEV_DOCINTEL_FILE).
+2. The workspace starts on the PDF already open, with no table and no made-up
+   figures. "Choose a different PDF..." still works through the isolated hidden
+   dev dialog fixture (WPT_DEV_DOCINTEL_FILE).
 3. Runs a real engine Tables extraction and checks the extracted figures.
 4. Sends the extracted amount column to a native binder calculator tape. The
    fixture's printed total is $250.00 more than its lines, so the native
@@ -18,15 +18,17 @@ The run drives the production renderer end to end:
    Preview, then Confirm & Write, and reads the workbook back for exact values.
    A second preview against the now existing file must be blocked unless
    Overwrite is checked.
-6. Confirms the open $250 finding survived the export, then opens the native
+6. Corrects a figure, exports the corrected table and reads the correction back.
+7. Runs a batch, which writes only to one new folder in the chosen place
+   (WPT_DEV_DOCINTEL_FOLDER).
+8. Confirms the open $250 finding survived the export, then opens the native
    tape in the binder and checks every line keeps its printed-figure source.
 """
 
-import json
 import os
 import re
 import zipfile
-from decimal import Decimal, InvalidOperation
+from decimal import Context, Decimal, InvalidOperation
 from hashlib import sha256
 from pathlib import Path
 from xml.etree import ElementTree
@@ -59,7 +61,7 @@ STATED_CENTS = 2_125_000
 VARIANCE_TEXT = 'Variance −250.00'  # Keypad prints a true minus sign.
 
 XLSX_NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
-WORKSPACE_TAB_COUNT = 15  # WORKSPACE_TABS in src/shared/document-intelligence/types.ts
+WORKSPACE_TAB_COUNT = 10  # WORKSPACE_TABS in src/shared/document-intelligence/types.ts
 
 
 def digest(path: Path) -> str:
@@ -139,7 +141,7 @@ def read_xlsx_cells(path: Path):
 
 def numeric_cents(text: str):
     try:
-        value = Decimal(text)
+        value = Context(prec=15).create_decimal(text)  # the digits Excel itself keeps
     except InvalidOperation:
         return None
     scaled = value * 100
@@ -159,10 +161,11 @@ def select_tab(dialog, label: str, workspace_id: str):
 
 def wait_for_tool(status, tool: str) -> str:
     """Wait for runTool to settle and fail with the workspace's own message otherwise."""
-    expect(status).to_have_text(
-        re.compile(rf'^(Completed {re.escape(tool)}|Error \[|Bridge error)'), timeout=ENGINE_TIMEOUT_MS)
+    expect(status).to_have_attribute(
+        'data-tool-state', re.compile(rf'^{re.escape(tool)}:(done|failed)$'), timeout=ENGINE_TIMEOUT_MS)
     text = status.inner_text()
-    assert text == f'Completed {tool}', f'{tool} did not complete: {text}'
+    assert status.get_attribute('data-tool-state') == f'{tool}:done', f'{tool} did not complete: {text}'
+    assert 'document_' not in text, f'The screen shows a tool name: {text}'
     return text
 
 
@@ -189,18 +192,15 @@ def check_grant_and_tables(dialog, status, pdf_path: Path):
     panel = select_tab(dialog, 'Table Extraction', 'tables')
     extract = panel.get_by_role('button', name='Extract Tables', exact=True)
 
-    # The binder having the PDF open is not a Document Intelligence grant.
-    # With no chosen file, main refuses (no roots at all) or the engine refuses
-    # (agent roots exist elsewhere but do not cover this temp fixture).
-    expect(extract).to_be_enabled()
-    extract.click()
-    expect(status).to_have_text(
-        re.compile(r'^Error \[(NO_APPROVED_ROOTS|PATH_OUTSIDE_APPROVED_ROOTS)\]'), timeout=ENGINE_TIMEOUT_MS)
+    # The PDF open in the binder is already loaded. No table is shown yet.
+    expect(status).to_have_text(f'Loaded {pdf_path.name} (page 1)', timeout=30_000)
+    expect(panel.get_by_test_id('table-empty-state')).to_be_visible()
+    expect(panel.locator('[data-testid="interactive-table-corrector"]')).to_have_count(0)
 
     # Genuine selection through the production chooser. In a hidden dev run
     # main answers it from WPT_DEV_DOCINTEL_FILE instead of a native dialog,
     # then grants exactly that canonical file.
-    dialog.get_by_role('button', name='Choose Document…', exact=True).click()
+    dialog.get_by_role('button', name='Choose a different PDF…', exact=True).click()
     expect(status).to_have_text(f'Selected {pdf_path.name}', timeout=30_000)
 
     expect(extract).to_be_enabled()
@@ -270,21 +270,18 @@ def check_xlsx_export(dialog, status, pdf_path: Path, export_path: Path):
     preview = panel.get_by_role('button', name='Preview Export (Parameter-Bound Token)', exact=True)
     preview.click()
     wait_for_tool(status, 'document_export_excel')
-    planned = json.loads(panel.locator('pre').inner_text())
-    assert planned.get('status') == 'preview' and planned.get('requiresConfirmation') is True, planned
-    assert planned.get('confirmToken'), planned
-    assert planned.get('outputFormat') == 'xlsx', planned
-    assert planned.get('overwrite') is False, planned
-    assert canonical(planned.get('plannedOutput')) == canonical(export_path), planned
-    assert [canonical(p) for p in planned.get('boundInputPaths', [])] == [canonical(pdf_path)], planned
+    plan = panel.get_by_test_id('export-plan')
+    expect(plan).to_contain_text('Ready to save XLSX to')
+    assert canonical(plan.locator('code').inner_text()) == canonical(export_path)
+    assert 'replacing' not in plan.inner_text()
+    assert panel.locator('pre').count() == 0, 'The screen shows raw data'
     assert not export_path.exists(), 'Preview wrote the export before confirmation'
 
     confirm = panel.get_by_role('button', name='Confirm & Write', exact=True)
     confirm.click()
     expect_outcome(dialog, panel.get_by_text('Saved successfully to'), 'Confirmed XLSX export')
     expect(confirm).to_have_count(0)  # the single-use token is spent
-    written = json.loads(panel.locator('pre').inner_text())
-    assert canonical(written.get('outputPath')) == canonical(export_path), written
+    assert canonical(panel.get_by_text('Saved successfully to').locator('code').inner_text()) == canonical(export_path)
     dialog.screenshot(path=str(SHOTS / '03-xlsx-written.png'))
 
     # A separate workbook, never the source, with the exact printed figures as numbers.
@@ -309,6 +306,73 @@ def check_xlsx_export(dialog, status, pdf_path: Path, export_path: Path):
     expect(panel.get_by_role('alert')).to_contain_text('Destination file already exists')
     expect(confirm).to_have_count(0)
     assert digest(export_path) == export_digest, 'Blocked preview changed the exported workbook'
+
+
+def check_corrected_export(dialog, status, export_path: Path, amount_column: int):
+    """A figure typed over on screen is the figure in the workbook."""
+    panel = select_tab(dialog, 'Table Extraction', 'tables')
+    corrector = panel.locator('[data-testid="interactive-table-corrector"]')
+    cells = corrector.locator(f'input[aria-label$=" Column {amount_column + 1}"]')
+    values = cells.evaluate_all('nodes => nodes.map(node => node.value)')
+    row = next(i for i, value in enumerate(values) if money_cents(value) == LINE_CENTS[0])
+    cells.nth(row).fill('(98,765.43)')
+    # A kept version survives another edit and a trip to another tab.
+    corrector.get_by_role('button', name='Keep This Version').click()
+    cells.nth(row).fill('1.00')
+    select_tab(dialog, 'Conversion Hub', 'conversion')
+    select_tab(dialog, 'Table Extraction', 'tables')
+    expect(cells.nth(row)).to_have_value('1.00')
+    corrector.get_by_role('button', name='Go Back to Kept Version').click()
+    expect(cells.nth(row)).to_have_value('(98,765.43)')
+    corrector.get_by_role('button', name='Export Corrected Table').click()
+
+    panel = dialog.locator('[role="tabpanel"][data-workspace="conversion"]')
+    panel.wait_for()
+    expect(panel.get_by_role('radio', name=re.compile('^Only the table'))).to_be_checked()
+    panel.get_by_role('button', name='Choose Destination…', exact=True).click()
+    expect(panel.locator('code').first).to_have_text(canonical(export_path), timeout=30_000)
+    panel.get_by_label('Overwrite existing file').check()
+    panel.get_by_role('button', name='Preview Export (Parameter-Bound Token)', exact=True).click()
+    wait_for_tool(status, 'document_export_excel')
+    panel.get_by_role('button', name='Confirm & Write', exact=True).click()
+    expect_outcome(dialog, panel.get_by_text('Saved successfully to'), 'Corrected table export')
+    dialog.screenshot(path=str(SHOTS / '05-corrected-table-written.png'))
+
+    stored = read_xlsx_cells(export_path)
+    numbers = {numeric_cents(text) for _, _, kind, text in stored if kind == 'num'}
+    assert -9_876_543 in numbers, f'The correction is not in the workbook: {sorted(n for n in numbers if n)}'
+    assert LINE_CENTS[0] not in numbers, 'The workbook still holds the figure that was corrected'
+    assert any(text == 'Corrected by a person' for _, _, _, text in stored)
+
+
+def check_batch(dialog, status, batches: Path):
+    panel = select_tab(dialog, 'Batch Dashboard', 'batch')
+    panel.get_by_role('button', name='Run Accounting Pipeline Recipe').click()
+    wait_for_tool(status, 'document_batch_submit')
+    made = [p.name for p in batches.iterdir()]
+    assert len(made) == 1 and re.fullmatch(r'LedgerPDF batch \d{4}-\d\d-\d\d \d{6}', made[0]), made
+    assert (batches / made[0] / 'accounting_pipeline_summary.json').is_file()
+    expect(panel.get_by_text(re.compile('^Batch files are in '))).to_be_visible()
+    expect(panel.get_by_test_id('batch-result')).to_contain_text('trial-balance.pdf: done')
+    assert panel.locator('pre').count() == 0, 'The screen shows raw data'
+    dialog.screenshot(path=str(SHOTS / '06-batch-written.png'))
+
+
+def check_ocr_quality(page, dialog, status):
+    """The quality report shows its figures and keeps the recognized pages on screen."""
+    panel = select_tab(dialog, 'OCR Review', 'ocr')
+    panel.get_by_role('button', name='Run Local OCR', exact=True).click()
+    wait_for_tool(status, 'document_ocr_run')
+    expect(panel.get_by_text('Page 1', exact=True)).to_be_visible()
+    panel.get_by_role('button', name='OCR Quality Audit', exact=True).click()
+    wait_for_tool(status, 'document_ocr_quality_report')
+    expect(panel.get_by_test_id('ocr-quality')).to_contain_text(re.compile(r'Page 1: average confidence [\d.]+%'))
+    expect(panel.get_by_text('Page 1', exact=True)).to_be_visible()
+    # The keys of the removed tabs do nothing.
+    for key in ('Alt+8', 'Alt+p', 'Alt+v', 'Alt+a', 'Alt+0'):
+        page.keyboard.press(key)
+        expect(panel).to_be_visible()
+    dialog.screenshot(path=str(SHOTS / '07-ocr-quality.png'))
 
 
 def check_finding_survives_and_sources(page, dialog, tape_id: str):
@@ -345,8 +409,10 @@ def run_acceptance() -> None:
     with hidden_test_directory('wpt-docintel-hidden-') as tmp:
         inputs = tmp / 'inputs'
         exports = tmp / 'exports'
+        batches = tmp / 'batches'
         inputs.mkdir()
         exports.mkdir()
+        batches.mkdir()
         pdf_path = inputs / 'trial-balance.pdf'
         make_fixture_pdf(pdf_path)
         export_path = exports / 'trial-balance-tables.xlsx'
@@ -357,6 +423,7 @@ def run_acceptance() -> None:
             # Isolated hidden dev dialog fixtures, honored only in a hidden dev run.
             'WPT_DEV_DOCINTEL_FILE': str(pdf_path),
             'WPT_DEV_DOCINTEL_SAVE': str(export_path),
+            'WPT_DEV_DOCINTEL_FOLDER': str(batches),
             # The disposable binder gains a tape; discard it on teardown
             # without a native prompt.
             'WPT_DEV_CLOSE_DIALOG_HOLD_MS': '0',
@@ -371,6 +438,9 @@ def run_acceptance() -> None:
             amount_column = check_grant_and_tables(dialog, status, pdf_path)
             tape_id = check_native_transfer(dialog, status, amount_column)
             check_xlsx_export(dialog, status, pdf_path, export_path)
+            check_corrected_export(dialog, status, export_path, amount_column)
+            check_batch(dialog, status, batches)
+            check_ocr_quality(page, dialog, status)
             check_finding_survives_and_sources(page, dialog, tape_id)
 
         assert digest(pdf_path) == before_sha, 'Original fixture PDF was modified'

@@ -280,6 +280,7 @@ try {
     ['binder_add_folder', { path: path.join(REPO, 'spike', 'fixtures') }],
     ['binder_move_pages', { pageIds: [p3], beforeIndex: 0 }],
     ['binder_rotate_pages', { pageIds: [p1], degrees: 90 }],
+    ['binder_crop_pages', { pageIds: [p1], top: 2, bottom: 2 }],
     ['binder_delete_pages', { pageIds: [p1, p2] }],
     ['binder_add_bookmark', { pageId: p2, title: 'Extra' }],
     ['binder_add_section', { pageId: p1, title: 'Receivables' }],

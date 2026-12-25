@@ -1,3 +1,4 @@
+import { sourceRectToPage, whollyVisible } from '../../shared/page-crop'
 import { printedFigureCents, type BinderPage, type Tape, type TapeSource } from './session'
 
 export { printedFigureCents } from './session'
@@ -39,14 +40,15 @@ function validWord(value: unknown): value is Word {
     amount.box[2] <= word.box[2] + 0.00001 && amount.box[3] <= word.box[3] + 0.00001
 }
 
-/** Engine words are in the PDF's intrinsic display frame. Apply the user's turn. */
-function rotatedRect(box: Word['box'], degrees: number): Word['box'] {
-  const turn = ((degrees % 360) + 360) % 360
-  const corners: Array<[number, number]> = [[box[0], box[1]], [box[2], box[1]], [box[2], box[3]], [box[0], box[3]]]
-  const points = corners.map(([x, y]): [number, number] =>
-    turn === 90 ? [1 - y, x] : turn === 180 ? [1 - x, 1 - y] : turn === 270 ? [y, 1 - x] : [x, y])
-  return [Math.min(...points.map((p) => p[0])), Math.min(...points.map((p) => p[1])),
-    Math.max(...points.map((p) => p[0])), Math.max(...points.map((p) => p[1]))]
+/**
+ * Engine words are in the PDF's intrinsic display frame. Apply the user's turn
+ * and crop. Null when any of the word is in the hidden part of a cropped page:
+ * a figure nobody can see whole is not offered or confirmed.
+ */
+function pageRect(box: Word['box'], page: BinderPage): Word['box'] | null {
+  const rect = sourceRectToPage(box, page)
+  if (!page.crop) return rect
+  return whollyVisible(rect) ? rect.map((edge) => Math.min(1, Math.max(0, edge))) as Word['box'] : null
 }
 
 export function isPrintedAmount(text: string): boolean {
@@ -64,14 +66,17 @@ export function printedFigures(words: unknown[], page: BinderPage, fingerprint: 
     // somehow reads positive, the sign was not understood: never fall back to
     // the bare amount.
     if (word.amount && !(cents < 0 || Object.is(cents, -0))) return []
+    const rect = pageRect(word.box, page)
+    const anchor = word.amount && pageRect(word.amount.box, page)
+    if (!rect || (word.amount && !anchor)) return []
     const nearby = (typeof word.row === 'string' && word.row.trim() ? word.row : word.t).slice(0, 150)
     return [{
-      source: { page: page.id, rect: rotatedRect(word.box, page.rotate), text: word.t,
+      source: { page: page.id, rect, text: word.t,
         fingerprint, sourceIndex },
       value: Math.abs(cents) / 100,
       negative: cents < 0 || Object.is(cents, -0),
       context: nearby || word.t,
-      ...(word.amount ? { anchor: { text: word.amount.t, rect: rotatedRect(word.amount.box, page.rotate) } } : {})
+      ...(word.amount && anchor ? { anchor: { text: word.amount.t, rect: anchor } } : {})
     }]
   })
 }
@@ -96,8 +101,8 @@ export function verifiedFindFigure(words: unknown[], page: BinderPage, fingerpri
 function matchedSourceWord(words: unknown[], page: BinderPage, source: TapeSource): Word | undefined {
   return words.filter(validWord).find((word) => {
     if (word.t !== source.text) return false
-    const rect = rotatedRect(word.box, page.rotate)
-    return rect.every((n, i) => Math.abs(n - source.rect[i]) < 0.003)
+    const rect = pageRect(word.box, page)
+    return !!rect && rect.every((n, i) => Math.abs(n - source.rect[i]) < 0.003)
   })
 }
 

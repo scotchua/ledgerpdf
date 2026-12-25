@@ -1,8 +1,10 @@
+import { turnedToPage, type PageCrop } from './page-crop'
+
 /** A bounded, source-local search request from the desktop renderer. */
 export type BinderFindBatchRequest = {
   path: string
   sha256: string
-  pages: Array<{ pageId: string; index: number; rotate: number }>
+  pages: Array<{ pageId: string; index: number; rotate: number; crop?: PageCrop }>
   query: string
   ocr: boolean
   limit: number
@@ -205,6 +207,16 @@ export function printedBox(box: BinderFindWord['box'], totalTurn: number): Binde
 export function printedColumn(box: BinderFindWord['box'], totalTurn: number): number {
   const printed = printedBox(box, totalTurn)
   return Number(((printed[0] + printed[2]) / 2).toFixed(5))
+}
+
+/**
+ * A turned box on the page as the binder shows it. Call it after phrases are matched, so a cropped
+ * page still joins only words that really sit together. The hidden part lands outside 0 to 1.
+ */
+export function cropFindBox(box: BinderFindWord['box'], page: { rotate: number; crop?: PageCrop }): BinderFindWord['box'] {
+  if (!page.crop) return box
+  return [...turnedToPage(box[0], box[1], page), ...turnedToPage(box[2], box[3], page)]
+    .map((v) => Number(v.toFixed(7))) as BinderFindWord['box']
 }
 
 /** Engine coordinates already include PDF /Rotate; this applies the binder's additional turn. */

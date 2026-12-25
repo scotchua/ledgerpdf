@@ -68,9 +68,12 @@ tapes that show their addends, and link a figure to the page that supports it.
 - **Extract selected pages.** Enter physical pages in the order you want, such
   as `5, 2-3`. Review their original page labels and any omitted links or
   bookmarks before saving a new PDF.
-- **Crop a page.** Trim any edge of a page by a measured number of PDF points.
-  Preview the visible area before saving a separate PDF. Content outside the
-  crop remains in the file.
+- **Crop pages.** Drag a frame over the page, or type how many points to hide on
+  each side, and crop one page or every selected page of the open binder. Marks
+  and tapes stay on their spot, Undo brings the page back, and the crop can still
+  be removed after you save and reopen. You can save a separate cropped PDF
+  instead. Content outside the crop remains in the file: cropping is not
+  redaction.
 - **Make a scan searchable.** Choose a scanned page, review the words an
   on-device reader recognized, then save a separate PDF. The page image
   stays intact. LedgerPDF labels the searchable words as OCR estimates.

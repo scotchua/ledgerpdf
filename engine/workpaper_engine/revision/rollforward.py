@@ -357,6 +357,17 @@ def preview_rollforward(
     """Inventory and classify EVERY prior workpaper session item for rollforward."""
     sess = _load_prior_session(prior_binder_path, prior_session)
 
+    # Marks on a cropped page are placed on its visible part, and the pages compared here are whole.
+    for number, page in enumerate(sess.get("pages", []), 1):
+        origin = page.get("evidenceOrigin") if isinstance(page, dict) else None
+        if isinstance(page, dict) and (page.get("crop") is not None or
+                                       isinstance(origin, dict) and origin.get("kept") is not None):
+            raise RevisionInputError(
+                "PRIOR_BINDER_CROPPED",
+                f"Page {number} of the prior binder is cropped, so its marks cannot be lined up with the whole "
+                "page. Remove the crop in the prior binder, save it, and try again.",
+            )
+
     # RF-6 & RF-14: Tie cleaned, un-turned prior binder to the compared "before" PDF.
     if prior_binder_path is not None:
         if before_pdf_path is None:

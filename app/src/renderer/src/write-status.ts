@@ -14,6 +14,9 @@ const CHANGED_SOURCE = /^ValueError: source changed (?:since import|during expor
  */
 const MISSING_FILE = /^FileNotFoundError: \[(?:Errno 2|WinError 2)\] [^'"]*?: (['"])([\s\S]*)\1$/
 
+/** A tape or note that cannot fit its page. The engine's sentence says what to do. */
+const CUT_OFF_MARK = /^ValueError: (The (?:calculator tape|text note) on page \d+ .+)$/
+
 export const CHANGED_SOURCE_INSTRUCTION = 'Restore the original source file, then try again.'
 
 const MISSING_SOURCE_LOCATE =
@@ -53,6 +56,8 @@ export function writeFailureStatus(flatten: boolean, error: unknown, context: Wr
   if (CHANGED_SOURCE.test(text)) {
     return `${label} failed — a source file changed. ${CHANGED_SOURCE_INSTRUCTION}`
   }
+  const cutOff = CUT_OFF_MARK.exec(text)
+  if (cutOff) return `${label} failed. ${cutOff[1]}`
   // A missing file is an input only when it is exactly one of this write's
   // sources and is not the destination. Any other missing file (a destination
   // folder that is gone, a temporary file) keeps its own meaning.

@@ -15,6 +15,7 @@ export const APP_MENU_ACTIONS = [
   'redo',
   'rotate-left',
   'rotate-right',
+  'crop-pages',
   'review',
   'document-intelligence',
   'document-production',

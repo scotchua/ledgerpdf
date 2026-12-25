@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 import type { ExtractSaved, ExtractSelection } from '../../../shared/extract-pages'
 import { redactionCopyRectSchema, type RedactionCopyInfo, type RedactionCopyPreview,
   type RedactionBatchArea, type RedactionBatchPreview } from '../../../shared/redaction-copy'
+import type { BinderPageOriginal } from '../edit-copy-original'
 
 type Point = [number, number]
 type Rect = RedactionCopyPreview['rect']
@@ -12,7 +13,11 @@ type EditingDraft = { rect: Rect; fields: string[] }
 const edges = ['Left', 'Top', 'Right', 'Bottom'] as const
 const emptyFields = (): string[] => ['', '', '', '']
 const png = (base64: string): string => 'data:image/png;base64,' + base64
-const errorText = (error: unknown): string => error instanceof Error ? error.message : 'Could not prepare the redacted copy.'
+const errorText = (error: unknown): string => {
+  if (!(error instanceof Error)) return 'Could not prepare the redacted copy.'
+  const cleaned = error.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '').trim()
+  return cleaned || 'Could not prepare the redacted copy.'
+}
 
 function selectedRect(fields: string[]): Rect | null {
   if (fields.some(value => value.trim() === '')) return null
@@ -33,10 +38,11 @@ function dragFields(first: Point, last: Point): string[] {
   return edges.map((v, index) => String((index < 2 ? Math.floor(v * 100000) : Math.ceil(v * 100000)) / 1000))
 }
 
-export function RedactionCopyWorkspace({ onClose }: { onClose: () => void }): React.JSX.Element {
+export function RedactionCopyWorkspace({ binderPage = null, onClose }: { binderPage?: BinderPageOriginal | null; onClose: () => void }): React.JSX.Element {
   const dialog = useRef<HTMLDialogElement>(null)
   const serial = useRef(0)
   const selected = useRef<ExtractSelection | null>(null)
+  const initialBinderPage = useRef(binderPage)
   const drag = useRef<{ pointer: number; point: Point } | null>(null)
   const saving = useRef(false)
   const changingPlan = useRef(false)
@@ -108,6 +114,36 @@ export function RedactionCopyWorkspace({ onClose }: { onClose: () => void }): Re
     } finally { if (run === serial.current) setBusy('') }
     return false
   }
+
+  useEffect(() => {
+    const initial = initialBinderPage.current
+    if (!initial) return
+    if (!initial.available) {
+      setMessage(initial.reason)
+      return
+    }
+    const run = ++serial.current
+    setBusy('choose'); setMessage('')
+    void (async () => {
+      try {
+        const file = await window.wpt.extractPagesOpenOriginal(initial.request, 'redact')
+        if (run !== serial.current) {
+          await window.wpt.extractPagesClose(file.sourceId).catch(() => {})
+          return
+        }
+        selected.current = file
+        ++planVersion.current
+        setDrafts({}); setEditingDrafts({}); setMasks([]); setPageReviews({}); hideVisibleReview()
+        setPreview(null); setSaved(null)
+        setSource(file)
+        await readPage(file, file.pageIndex)
+      } catch (error) {
+        if (run === serial.current) setMessage(errorText(error))
+      } finally {
+        if (run === serial.current) setBusy('')
+      }
+    })()
+  }, [])
 
   const choose = async (): Promise<void> => {
     const run = ++serial.current
@@ -317,7 +353,7 @@ export function RedactionCopyWorkspace({ onClose }: { onClose: () => void }): Re
         {batchMode ? ' Add up to 64 areas, then inspect and mark every affected physical page reviewed.'
           : ' Only the rectangle you select is blacked out. Check the other pages for repeated information.'}</p>
       <div className="extract-pages-actions">
-        <button type="button" disabled={!!busy} onClick={() => void choose()}>{source ? 'Change source PDF…' : 'Choose source PDF…'}</button>
+        <button type="button" disabled={busy === 'save'} onClick={() => void choose()}>{source ? 'Change source PDF…' : 'Choose source PDF…'}</button>
         {source && <bdi>{source.name}</bdi>}
         {source && !batchMode && <button type="button" disabled={!!busy} onClick={() => void enterBatch()}>Add more areas or pages…</button>}
         {batchMode && <strong>Batch: {masks.length} of 64 areas</strong>}

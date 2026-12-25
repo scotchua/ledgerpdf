@@ -12,6 +12,7 @@ import { BinderFindPanel } from './components/BinderFindPanel'
 import { EditCopyWorkspace } from './components/EditCopyWorkspace'
 import { NativeEditorWorkspace } from './components/NativeEditor/NativeEditorWorkspace'
 import { binderPageOriginal, reboundPageChoice } from './edit-copy-original'
+import type { EditCopyOriginalRequest } from '../../shared/edit-copy'
 import { NativeNoteWorkspace } from './components/NativeNoteWorkspace'
 import { CommentReplyWorkspace } from './components/CommentReplyWorkspace'
 import { commentReplyTarget, type CommentReplyTarget } from './comment-reply-target'
@@ -33,6 +34,7 @@ import { FormCopyWorkspace } from './components/FormCopyWorkspace'
 import { FormAuthorWorkspace } from './components/FormAuthorWorkspace'
 import { createFormAuthorAdapter } from './form-author-adapter'
 import { ExtractPagesWorkspace } from './components/ExtractPagesWorkspace'
+import { CropPagesWorkspace } from './components/CropPagesWorkspace'
 import { RedactionCopyWorkspace } from './components/RedactionCopyWorkspace'
 import { binderFindHitKey, useBinderFind, type BinderFindHit } from './useBinderFind'
 import { makeCommentsPlan, type BinderComment } from './useBinderComments'
@@ -48,6 +50,8 @@ import type { PrintExecuteResult, PrintPrepareResult } from '../../shared/print-
 import { LocateOriginalDialog } from './components/LocateOriginalDialog'
 import StampCopyDialog, { type StampCopyOptions } from './components/StampCopyDialog'
 import TableExportDialog from './components/TableExportDialog'
+import PdfCopyDialog, { type PdfCopyTool } from './components/PdfCopyDialog'
+import { addFileError, plainError } from '../../shared/plain-errors'
 import { commitRelocation, locatableSources, locateRefusalFor, locateRefusalMessage, relocateSource,
   settleCommittedRelocation, type LocatableSource, type LocateTicket } from './locate-original'
 import type { BookmarkIndexPreview } from '../../shared/bookmark-index'
@@ -371,7 +375,9 @@ export default function App(): React.JSX.Element {
   const formCopyOpen = formCopyShown || formAuthorShown
   const formAuthorAdapter = useMemo(() => createFormAuthorAdapter(), [])
   const [extractOpen, setExtractOpen] = useState(false)
-  const [extractMode, setExtractMode] = useState<'extract' | 'crop' | 'searchable' | 'redact'>('extract')
+  const [extractMode, setExtractMode] = useState<'extract' | 'crop' | 'searchable' | 'redact' | 'binder-crop'>('extract')
+  /** Pages the crop window was opened for. */
+  const [cropIds, setCropIds] = useState<string[]>([])
   const [grandTotalOpen, setGrandTotalOpen] = useState(false)
   const [findQuery, setFindQuery] = useState('')
   const [findOcr, setFindOcr] = useState(false)
@@ -395,7 +401,7 @@ export default function App(): React.JSX.Element {
   const [commentJumpSeq, setCommentJumpSeq] = useState(0)
   const findTapeMessage = typeof findTapeNotice === 'string' ? findTapeNotice :
     samePrintedOccurrence(session.tapes?.find(t => t.id === findTapeNotice.tape)?.entries[findTapeNotice.line]?.source,
-      findTapeNotice.source) ? findTapeNotice.message : 'The tape changed. Select the figure again.'
+      findTapeNotice.source, session.pages) ? findTapeNotice.message : 'The tape changed. Select the figure again.'
   const findValidationSeq = useRef(0)
   const findReturnFocus = useRef<HTMLElement | null>(null)
   const cancelFindSelection = useCallback(() => {
@@ -428,6 +434,7 @@ export default function App(): React.JSX.Element {
   const [locateChoices, setLocateChoices] = useState<LocatableSource[] | null>(null)
   const [stampCopyOpen, setStampCopyOpen] = useState(false)
   const [tableExportOpen, setTableExportOpen] = useState(false)
+  const [pdfCopyTool, setPdfCopyTool] = useState<PdfCopyTool | null>(null)
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
   const locating = useRef(false)
   const [reviewTab, setReviewTab] = useState<ReviewTab>('attention')
@@ -546,7 +553,7 @@ export default function App(): React.JSX.Element {
   useEffect(() => {
     if (!sourceHighlight) return
     const holdsHighlight = (source?: TapeSource): boolean => source?.page === sourceHighlight.page &&
-      source.text === sourceHighlight.text && samePrintedOccurrence(source, sourceHighlight)
+      source.text === sourceHighlight.text && samePrintedOccurrence(source, sourceHighlight, session.pages)
     const stillLinked = (session.tapes ?? []).some((tape) =>
       holdsHighlight(tape.footing?.statedSource) || tape.entries.some((entry) => holdsHighlight(entry.source)))
     if (!displayedSourceHighlight || !stillLinked || !tapeSourceAvailable(session, sourceHighlight)) setSourceHighlight(null)
@@ -1112,7 +1119,7 @@ export default function App(): React.JSX.Element {
             for (const w of probe.warnings ?? []) caveats.push(`${baseName(p)} — ${w}`)
             for (const w of probe.sheet?.warnings ?? []) caveats.push(w)
           } else {
-            failed.push(`${baseName(p)}: ${res.error ?? 'unreadable'}`)
+            failed.push(`${baseName(p)}: ${addFileError(res.error)}`)
           }
         }
         let preview: Session | null = null
@@ -1390,7 +1397,9 @@ export default function App(): React.JSX.Element {
         return res?.result?.pngDataUrl ?? res?.pngDataUrl ?? ''
       },
       chooseFile: () => window.wpt.docIntelChooseFile(),
+      openOriginal: (request) => window.wpt.docIntelOpenOriginal(request),
       chooseSave: (opts) => window.wpt.docIntelChooseSave(opts),
+      chooseOutputFolder: () => window.wpt.docIntelChooseOutputFolder(),
       revealFile: (filePath) => window.wpt.docIntelRevealFile(filePath)
     }),
     []
@@ -1425,7 +1434,7 @@ export default function App(): React.JSX.Element {
   }, [formCopyOpen, editCopyOpen, compareOpen, accessibilityOpen, documentPropertiesOpen, extractOpen, grandTotalOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
 
   const runPdfTool = useCallback(async (kind: 'sanitize' | 'compress' | 'ocr' | 'pages' | 'stamp' | 'table',
-    options?: StampCopyOptions | { page: number }) => {
+    options?: (StampCopyOptions & { original?: EditCopyOriginalRequest }) | { page: number; original?: EditCopyOriginalRequest } | { original: EditCopyOriginalRequest }) => {
     try {
       const res = await window.wpt.pdfToolsRun(kind, options)
       if (!res) return
@@ -1444,16 +1453,23 @@ export default function App(): React.JSX.Element {
       }
       else setStatus(`Saved page images to ${output}.`)
     } catch (e) {
-      setStatus(`PDF tool stopped: ${(e as Error).message}`)
+      setStatus(`Nothing was saved. ${plainError(e, 'This PDF could not be processed.')}`)
     }
   }, [])
 
-  const openExtract = useCallback((mode: 'extract' | 'crop' | 'searchable' | 'redact' = 'extract') => {
+  const openExtract = useCallback((mode: 'extract' | 'crop' | 'searchable' | 'redact' | 'binder-crop' = 'extract') => {
     if (extractOpen || grandTotalOpen || formCopyOpen || editCopyOpen || compareOpen || accessibilityOpen || documentPropertiesOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
     setTouchToolsOpen(false)
     setExtractMode(mode)
     setExtractOpen(true)
   }, [extractOpen, grandTotalOpen, formCopyOpen, editCopyOpen, compareOpen, accessibilityOpen, documentPropertiesOpen, initialsPrompt, reviewOpen, sendPreflightOpen, agentPanelOpen])
+
+  /** Crop these pages of the open binder, or the selected ones. */
+  const openCrop = useCallback((ids: string[] = targetIds()) => {
+    if (!ids.length) return
+    setCropIds(ids)
+    openExtract('binder-crop')
+  }, [targetIds, openExtract])
 
   const openGrandTotal = useCallback(() => {
     if (extractOpen || grandTotalOpen || formCopyOpen || editCopyOpen || compareOpen || accessibilityOpen || documentPropertiesOpen || initialsPrompt || reviewOpen || sendPreflightOpen || agentPanelOpen) return
@@ -1523,7 +1539,7 @@ export default function App(): React.JSX.Element {
         throw new Error('Source unavailable')
       const reply = await window.wpt.findBinderBatch({
         path: source.path, sha256: source.fingerprint.sha256,
-        pages: [{ pageId: page.id, index: page.index, rotate: page.rotate }],
+        pages: [{ pageId: page.id, index: page.index, rotate: page.rotate, ...(page.crop ? { crop: page.crop } : {}) }],
         query: findQuery.trim(), ocr: findOcr, limit: 200
       })
       if (request !== findValidationSeq.current || latestFindContext.current !== context) return
@@ -1580,7 +1596,7 @@ export default function App(): React.JSX.Element {
         throw new Error('This figure could not be verified against the current PDF.')
       const figure = verifiedFindFigure(extracted.words, page, origin.fingerprint, origin.sourceIndex, hit)
       if (!figure) throw new Error('Choose one unambiguous PDF-native amount and inspect it on the page.')
-      if (tape.entries.some((entry) => samePrintedOccurrence(entry.source, figure.source))) {
+      if (tape.entries.some((entry) => samePrintedOccurrence(entry.source, figure.source, session.pages))) {
         setFindTapeNotice('This printed figure is already on the selected tape.')
         return
       }
@@ -2704,7 +2720,9 @@ export default function App(): React.JSX.Element {
         if (!out) {
           const revision = liveRevision.current
           const documentId = liveDocumentId.current
-          const stem = binderPath ? baseName(binderPath).replace(/\.pdf$/i, '') : binderStem
+          const own = session.sources.some((source) =>
+            baseName(source.path).replace(/\.[^.]+$/, '').toLowerCase() === binderStem.toLowerCase())
+          const stem = binderPath ? baseName(binderPath).replace(/\.pdf$/i, '') : own ? `${binderStem} binder` : binderStem
           out = await window.wpt.chooseBinderOutput(binderPath ? `${stem} (editable copy).pdf` : `${stem}.pdf`)
           if (!out) return
           if (revision !== liveRevision.current || documentId !== liveDocumentId.current ||
@@ -3029,7 +3047,8 @@ export default function App(): React.JSX.Element {
         probed.probe as ProbeWire,
         res.workingPath,
         baseName(res.path),
-        res.changedEvidencePageIds
+        res.changedEvidencePageIds,
+        res.uncroppedPages
       )
       if (rebound.error) {
         await releaseFailedNext(res.path)
@@ -3048,7 +3067,8 @@ export default function App(): React.JSX.Element {
           probed.probe as ProbeWire,
           res.workingPath,
           baseName(res.path),
-          res.changedEvidencePageIds
+          res.changedEvidencePageIds,
+          res.uncroppedPages
         )
         const choice = await window.wpt.chooseAutosave(
           res.path,
@@ -3888,7 +3908,7 @@ export default function App(): React.JSX.Element {
       setPrintPreflight(prepared)
       setStatus(`Print preflight ready for ${prepared.pages} page(s). Review before confirming; no print job submitted.`)
     } catch (e) {
-      setStatus(`Print preflight stopped: ${(e as Error).message}`)
+      setStatus(`Print check stopped: ${plainError(e, 'This binder could not be prepared for printing.')}`)
     } finally {
       setBusy(false)
     }
@@ -3931,8 +3951,9 @@ export default function App(): React.JSX.Element {
         setStatus(`Print stopped: ${res.reason ?? 'Unable to complete print action.'}`)
       }
     } catch (e) {
-      setPrintPreflightError((e as Error).message)
-      setStatus(`Print stopped: ${(e as Error).message}`)
+      const why = plainError(e, 'The print job could not be started.')
+      setPrintPreflightError(why)
+      setStatus(`Print stopped: ${why}`)
     } finally {
       setPrintPreflightBusy(false)
     }
@@ -3991,6 +4012,7 @@ export default function App(): React.JSX.Element {
       agentPanelOpen,
       stampCopyOpen,
       tableExportOpen,
+      pdfCopyOpen: Boolean(pdfCopyTool),
       locateChoices: Boolean(locateChoices),
       shortcutsOpen,
       printPreflightOpen: Boolean(printPreflight),
@@ -4022,6 +4044,7 @@ export default function App(): React.JSX.Element {
       agentPanelOpen,
       stampCopyOpen,
       tableExportOpen,
+      pdfCopyTool,
       locateChoices,
       shortcutsOpen,
       printPreflight,
@@ -4283,6 +4306,7 @@ export default function App(): React.JSX.Element {
       else if (action === 'redo') redo()
       else if (action === 'rotate-left') rotate(-90)
       else if (action === 'rotate-right') rotate(90)
+      else if (action === 'crop-pages') openCrop()
       else if (action === 'review') {
         setReviewTab('attention')
         setReviewOpen(true)
@@ -4303,7 +4327,8 @@ export default function App(): React.JSX.Element {
     openProduction,
     undo,
     redo,
-    rotate
+    rotate,
+    openCrop
   ])
 
   /** Drag the divider to widen the bookmark panel — real titles are long.
@@ -4329,7 +4354,7 @@ export default function App(): React.JSX.Element {
       const allowed = await window.wpt.pasteSources()
       if (allowed.length) await importPaths(allowed)
     } catch (e) {
-      setStatus(`Paste stopped: ${(e as Error).message}`)
+      setStatus(`Paste stopped: ${plainError(e, 'The clipboard could not be added.')}`)
     }
   }, [importPaths])
 
@@ -4666,7 +4691,8 @@ export default function App(): React.JSX.Element {
         <button type="button" className="touch-document-properties-menu" onClick={openDocumentProperties}>Edit PDF title/language…</button>
         <button type="button" className="touch-form-copy-menu" onClick={openFormCopy}>Fill a PDF form…</button>
         <button type="button" className="touch-form-author-menu" onClick={openFormAuthor}>Create a fillable PDF…</button>
-        <button type="button" className="touch-extract-pages-menu" onClick={() => openExtract('extract')}>Extract / crop…</button>
+        <button type="button" className="touch-crop-pages-menu" onClick={() => openCrop()} disabled={!count}>Crop page…</button>
+        <button type="button" className="touch-extract-pages-menu" onClick={() => openExtract('extract')}>Extract pages…</button>
         <button type="button" className="touch-searchable-copy-menu" onClick={() => openExtract('searchable')}>Make searchable copy…</button>
         <button type="button" className="touch-redact-menu" onClick={() => openExtract('redact')}>Redact a copy…</button>
         <button type="button" className="touch-grand-total-menu" onClick={openGrandTotal}
@@ -4712,25 +4738,25 @@ export default function App(): React.JSX.Element {
                 className: 'pdf-sanitize-trigger',
                 label: 'Save a safe copy…',
                 title: 'Remove metadata, scripts, attachments and hidden content in a new copy',
-                onSelect: () => void runPdfTool('sanitize')
+                onSelect: () => setPdfCopyTool('sanitize')
               },
               {
                 className: 'pdf-compress-trigger',
                 label: 'Save a smaller copy…',
                 title: 'Downsample large images in a new copy',
-                onSelect: () => void runPdfTool('compress')
+                onSelect: () => setPdfCopyTool('compress')
               },
               {
                 className: 'pdf-pages-trigger',
                 label: 'Export pages as images…',
                 title: 'Save every page of a PDF as a PNG image',
-                onSelect: () => void runPdfTool('pages')
+                onSelect: () => setPdfCopyTool('pages')
               },
               {
                 className: 'pdf-ocr-batch-trigger',
                 label: 'Make every scanned page searchable…',
                 title: 'Run local OCR on every scanned page in a new copy',
-                onSelect: () => void runPdfTool('ocr')
+                onSelect: () => setPdfCopyTool('ocr')
               },
               {
                 className: 'paste-page-trigger',
@@ -4759,9 +4785,15 @@ export default function App(): React.JSX.Element {
                 onSelect: () => setTableExportOpen(true)
               },
               {
+                className: 'crop-pages-trigger',
+                label: 'Crop page…',
+                title: 'Hide the edges of the current or selected pages in this binder. Undo brings them back',
+                onSelect: () => openCrop()
+              },
+              {
                 className: 'extract-pages-trigger',
-                label: 'Extract / crop…',
-                title: 'Extract pages or crop one page into a new PDF',
+                label: 'Extract pages…',
+                title: 'Copy pages of a PDF into a new PDF',
                 onSelect: () => openExtract('extract')
               },
               {
@@ -5086,6 +5118,7 @@ export default function App(): React.JSX.Element {
               onSelect={(id, mode) => { select(id, mode); setTouchPagesOpen(false) }}
               onReorder={(ids, before) => apply(movePages(session, ids, before), 'Reordered.')}
               onRotate={rotatePageIds}
+              onCrop={openCrop}
               onDelete={deletePageIds}
             />
           </>
@@ -5111,7 +5144,7 @@ export default function App(): React.JSX.Element {
         onAddFigure={() => void addFindFigure()}
         onSelect={(hit) => void activateFindHit(hit)} onStep={stepFindHit} onStop={stopFind} onClose={closeFind} />}
 
-      {compareOpen && <ComparePagesWorkspace onClose={() => setCompareOpen(false)} />}
+      {compareOpen && <ComparePagesWorkspace binderPage={binderPageOriginal(session, current?.id)} onClose={() => setCompareOpen(false)} />}
       {docIntelOpen && (
         <div
           role="dialog"
@@ -5121,11 +5154,7 @@ export default function App(): React.JSX.Element {
         >
           <DocumentIntelligenceWorkspace
             client={docIntelClient}
-            initialFilePath={
-              session.sources.find((s) => s.id === current?.source)?.path ??
-              session.sources[0]?.path ??
-              ''
-            }
+            binderPage={binderPageOriginal(session, current?.id)}
             activeBinderPageId={current?.id ?? pages[0]?.id ?? null}
             nativeTapes={(session.tapes ?? []).map((t) => ({
               id: t.id,
@@ -5190,10 +5219,10 @@ export default function App(): React.JSX.Element {
           />
         </div>
       )}
-      {accessibilityOpen && <PdfAccessibilityWorkspace onClose={() => setAccessibilityOpen(false)} />}
-      {productionOpen && <DocumentProductionWorkspace onClose={closeProduction} />}
-      {splitPdfOpen && <SplitPdfWorkspace onClose={closeSplitPdf} />}
-      {documentPropertiesOpen && <DocumentPropertiesWorkspace onClose={() => setDocumentPropertiesOpen(false)} />}
+      {accessibilityOpen && <PdfAccessibilityWorkspace binderPage={binderPageOriginal(session, current?.id)} onClose={() => setAccessibilityOpen(false)} />}
+      {productionOpen && <DocumentProductionWorkspace binderPage={binderPageOriginal(session, current?.id)} onClose={closeProduction} />}
+      {splitPdfOpen && <SplitPdfWorkspace binderPage={binderPageOriginal(session, current?.id)} onClose={closeSplitPdf} />}
+      {documentPropertiesOpen && <DocumentPropertiesWorkspace binderPage={binderPageOriginal(session, current?.id)} onClose={() => setDocumentPropertiesOpen(false)} />}
 
       {reviewOpen && (
         <ReviewCenter
@@ -5575,10 +5604,22 @@ export default function App(): React.JSX.Element {
       </footer>
       {shortcutsOpen && <ShortcutsDialog isMac={window.wpt.platform === 'darwin'}
         onClose={() => setShortcutsOpen(false)} />}
-      {stampCopyOpen && <StampCopyDialog onClose={() => setStampCopyOpen(false)}
-        onRun={(options: StampCopyOptions) => { setStampCopyOpen(false); void runPdfTool('stamp', options) }} />}
-      {tableExportOpen && <TableExportDialog onClose={() => setTableExportOpen(false)}
-        onRun={(page: number) => { setTableExportOpen(false); void runPdfTool('table', { page }) }} />}
+      {stampCopyOpen && <StampCopyDialog binderPage={binderPageOriginal(session, current?.id)} onClose={() => setStampCopyOpen(false)}
+        onRun={(options: StampCopyOptions, original?: EditCopyOriginalRequest) => {
+          setStampCopyOpen(false)
+          void runPdfTool('stamp', original ? { ...options, original } : options)
+        }} />}
+      {tableExportOpen && <TableExportDialog binderPage={binderPageOriginal(session, current?.id)} onClose={() => setTableExportOpen(false)}
+        onRun={(page: number, original?: EditCopyOriginalRequest) => {
+          setTableExportOpen(false)
+          void runPdfTool('table', original ? { page, original } : { page })
+        }} />}
+      {pdfCopyTool && <PdfCopyDialog tool={pdfCopyTool} binderPage={binderPageOriginal(session, current?.id)}
+        onClose={() => setPdfCopyTool(null)}
+        onRun={(original?: EditCopyOriginalRequest) => {
+          setPdfCopyTool(null)
+          void runPdfTool(pdfCopyTool, original && { original })
+        }} />}
       {locateChoices && <LocateOriginalDialog sources={locateChoices}
         onChoose={(id) => { setLocateChoices(null); void locateOriginal(id) }}
         onClose={() => setLocateChoices(null)} />}
@@ -5588,11 +5629,14 @@ export default function App(): React.JSX.Element {
       {noteCopyPage && <NativeNoteWorkspace page={noteCopyPage} onClose={() => setNoteCopyPage(null)} />}
       {highlightCopyPage && <TextHighlightWorkspace page={highlightCopyPage} onClose={() => setHighlightCopyPage(null)} />}
       {replyCopyTarget && <CommentReplyWorkspace target={replyCopyTarget} onClose={() => setReplyCopyTarget(null)} />}
-      {formCopyShown && <FormCopyWorkspace onClose={() => setFormCopyOpen(false)} />}
-      {formAuthorShown && <FormAuthorWorkspace adapter={formAuthorAdapter} onClose={() => setFormAuthorOpen(false)} />}
+      {formCopyShown && <FormCopyWorkspace binderPage={binderPageOriginal(session, current?.id)} onClose={() => setFormCopyOpen(false)} />}
+      {formAuthorShown && <FormAuthorWorkspace adapter={formAuthorAdapter} binderPage={binderPageOriginal(session, current?.id)} onClose={() => setFormAuthorOpen(false)} />}
       {extractOpen && (extractMode === 'redact'
-        ? <RedactionCopyWorkspace onClose={() => setExtractOpen(false)} />
-        : <ExtractPagesWorkspace initialMode={extractMode} onClose={() => setExtractOpen(false)} />)}
+        ? <RedactionCopyWorkspace binderPage={binderPageOriginal(session, current?.id)} onClose={() => setExtractOpen(false)} />
+        : extractMode === 'binder-crop'
+        ? <CropPagesWorkspace session={session} ids={cropIds} currentId={current?.id ?? null}
+            onApply={apply} onSaveCopy={() => setExtractMode('crop')} onClose={() => setExtractOpen(false)} />
+        : <ExtractPagesWorkspace initialMode={extractMode} binderPage={binderPageOriginal(session, current?.id)} onClose={() => setExtractOpen(false)} />)}
       {grandTotalOpen && <TapeGrandTotal session={session} unplacedBuffer={activeTape ? tapeBuffer : ''}
         onClose={() => setGrandTotalOpen(false)} />}
       {printPreflight && (
@@ -5647,6 +5691,6 @@ export default function App(): React.JSX.Element {
         />
       )}
     </div>
-    {nativeEditorOpen && <NativeEditorWorkspace onClose={() => setNativeEditorOpen(false)} />}
+    {nativeEditorOpen && <NativeEditorWorkspace binderPage={binderPageOriginal(session, current?.id)} onClose={() => setNativeEditorOpen(false)} />}
   </>
 }

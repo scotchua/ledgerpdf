@@ -295,6 +295,11 @@ export function safeRevisionError(reason: unknown, audience: 'desktop' | 'mcp'):
   if (/PREVIEW_TAMPERED|digest does not match|altered preview/i.test(message)) {
     return 'The rollforward preview does not match the server-held preview. Run a fresh preview before applying.'
   }
+  const cropped = /PRIOR_BINDER_CROPPED: (Page \d{1,6}) /.exec(message)
+  if (cropped) {
+    return `${cropped[1]} of the prior binder is cropped, so its marks cannot be lined up with the whole page. ` +
+      'Remove the crop in the prior binder, save it, and try again.'
+  }
   if (/PRIOR_BINDER_MISMATCH|reordered relative|content does not match/i.test(message)) {
     return 'The selected prior binder does not match the compared "before" PDF in page order and content.'
   }

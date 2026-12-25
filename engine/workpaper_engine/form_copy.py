@@ -76,7 +76,7 @@ _PUSHBUTTON_FLAG = 1 << 16
 _RADIO_SAFE_FLAGS = _RADIO_FLAG | (1 << 14) | (1 << 0) | (1 << 1) | (1 << 2)
 _SENSITIVE_ANNOT_FLAGS = 1 | 2 | 32 | 256
 _SAFE_AP_OPS = frozenset({"q", "Q", "rg", "RG", "g", "G", "re", "f", "f*", "S", "s", "w",
-                           "W", "n", "BMC", "EMC", "BT", "ET", "Tf", "Tm", "Tj"})
+                           "W", "n", "BMC", "EMC", "BT", "ET", "Tf", "Tm", "Tj", "m", "l", "d"})
 _SAFE_RADIO_AP_OPS = frozenset({"q", "Q", "cm", "g", "G", "rg", "RG", "w", "m", "l", "c",
                                  "v", "y", "h", "re", "S", "s", "f", "f*", "B", "B*", "b", "b*", "n"})
 _SAFE_SIG_AP_OPS = frozenset({"q", "Q", "rg", "RG", "g", "G", "re", "f", "f*", "S", "s", "w",
@@ -88,6 +88,12 @@ _LATIN_FONTS = frozenset({"Helvetica", "Helvetica-Bold", "Helvetica-Oblique",
 _BLANK_AP_OPS = ("rg", "re", "f", "RG", "w", "re", "s", "BMC", "q",
                  "re", "W", "n", "g", "G", "Q", "EMC")
 _FILLED_AP_OPS = _BLANK_AP_OPS[:14] + ("BT", "Tf", "rg", "Tm", "Tj", "ET") + _BLANK_AP_OPS[14:]
+# Other programs draw other backgrounds and borders, or none, before the /Tx part. Only plain
+# painting may come first, and it cannot cover text that is drawn after it.
+_AP_PAINT_OPS = frozenset({"q", "Q", "rg", "RG", "g", "G", "re", "f", "f*", "S", "s", "w", "d", "m", "l", "n"})
+_BLANK_AP_TAIL = _BLANK_AP_OPS[7:]
+_FILLED_AP_TAIL = _FILLED_AP_OPS[7:]
+_EMPTY_AP_TAIL = ("BMC", "EMC")
 # Acrobat-saved single-run text appearance: background and border group, then one clipped /Tx run.
 _ACROBAT_TEXT_AP_OPS = ("q", "rg", "re", "f", "G", "re", "s", "Q", "BMC", "q", "re", "W", "n",
                         "BT", "Tf", "g", "Td", "Tj", "ET", "Q", "EMC")
@@ -559,7 +565,7 @@ def _fields(pdf, digest: str) -> list[dict]:
     names = set()
     radio_ap_budget = [0]
 
-    defaults = {key: acro.get(key) for key in ("/Q", "/DA", "/MaxLen")}
+    defaults = {key: acro.get(key) for key in ("/Q", "/DA", "/MaxLen", "/DR")}
 
     def walk(node, parent_name: str, inherited, inherited_type=None, inherited_flags=0,
              ancestor_selected=False, depth=0):
@@ -833,15 +839,34 @@ def _font_vector(font) -> tuple[str, list[str | None]]:
     return face, vector
 
 
+def _ap_text_part(instructions, *, blank: bool) -> tuple[int, bool]:
+    """Where the /Tx part starts, and whether it is empty. Refuses anything but plain painting before it."""
+    unsupported = "Only a static, single-run saved text appearance is supported."
+    ops = tuple(str(inst.operator) for inst in instructions)
+    tails = (_BLANK_AP_TAIL, _EMPTY_AP_TAIL) if blank else (_FILLED_AP_TAIL,)
+    tail = next((tail for tail in tails if ops[-len(tail):] == tail), None)
+    if tail is None:
+        _refuse("FORM_UNSUPPORTED_FIELD", unsupported)
+    start = len(ops) - len(tail)
+    depth = 0
+    for op in ops[:start]:
+        depth += (op == "q") - (op == "Q")
+        if op not in _AP_PAINT_OPS or depth < 0:
+            _refuse("FORM_UNSUPPORTED_FIELD", unsupported)
+    if depth or list(instructions[start].operands) != [Name("/Tx")]:
+        _refuse("FORM_UNSUPPORTED_FIELD", unsupported)
+    return start, tail == _EMPTY_AP_TAIL
+
+
 def _simple_ap_frame(instructions, bbox, *, blank: bool, unit: float = 1.0) -> tuple[float, float, float, float, float, float]:
-    expected = _BLANK_AP_OPS if blank else _FILLED_AP_OPS
-    if tuple(str(inst.operator) for inst in instructions) != expected or \
-            list(instructions[7].operands) != [Name("/Tx")]:
-        _refuse("FORM_UNSUPPORTED_FIELD", "Only a static, single-run saved text appearance is supported.")
+    start, empty = _ap_text_part(instructions, blank=blank)
+    ops = tuple(str(inst.operator) for inst in instructions)
     try:
         x0, y0, x1, y1 = (float(v) for v in bbox)
-        background = [float(v) for v in instructions[1].operands]
-        clip = [float(v) for v in instructions[9].operands]
+        background = ([float(v) for v in instructions[1].operands]
+                      if ops[:7] == _BLANK_AP_OPS[:7] else [0, 0, x1, y1])
+        clip = ([1 / unit, 1 / unit, x1 - 2 / unit, y1 - 2 / unit] if empty
+                else [float(v) for v in instructions[start + 2].operands])
     except (TypeError, ValueError, OverflowError):
         _refuse("FORM_UNSUPPORTED_FIELD", "The saved text appearance has invalid geometry.")
     if len(background) != 4 or len(clip) != 4 or \
@@ -874,33 +899,52 @@ def _fits_text(text: str, face: str, size: float, tx: float, ty: float,
         _refuse("FORM_INVALID_VALUE", "The complete text cannot be shown inside the saved appearance.")
 
 
+def _in_view(text: str, face: str, size: float, tx: float, ty: float, frame, *, unit: float = 1.0) -> None:
+    """Refuse saved text that a reader would not see. A short box may trim the space above and below
+    its letters, but nothing may be cut from either end, where it could take a digit with it."""
+    left, bottom, right, top, _, _ = frame
+    ascent, descent = pdfmetrics.getAscentDescent(face, size)
+    advance = pdfmetrics.stringWidth(text, face, size)
+    high = min(top, ty + ascent) - max(bottom, ty + descent)
+    if not all(math.isfinite(v) for v in (size, tx, ty)) or size <= 0 or \
+            tx < left - 1 / unit or tx + advance > right + 1 / unit or high < (ascent - descent) / 2:
+        _refuse("FORM_INVALID_VALUE", "The complete text cannot be shown inside the saved appearance.")
+
+
 def _blank_text_ap(item, normal, instructions, resources, bbox, new_value, *, unit: float = 1.0):
     frame = _simple_ap_frame(instructions, bbox, blank=True, unit=unit)
+    _check_length(item, new_value)
+    if new_value is None:
+        return normal, instructions  # nothing is written, so whether text would fit does not matter
     da = item["attributes"]["/DA"]
-    pattern = r"\s*/([A-Za-z0-9]+)\s+([0-9]+(?:\.[0-9]+)?)\s+Tf\s+" \
-              r"([0-9]*\.?[0-9]+)\s+([0-9]*\.?[0-9]+)\s+([0-9]*\.?[0-9]+)\s+rg\s*"
-    match = re.fullmatch(pattern, str(da)) if isinstance(da, String) else None
+    number = r"([0-9]*\.?[0-9]+)"
+    font_part = rf"/(?P<font>[A-Za-z0-9]+)\s+(?P<size>[0-9]+(?:\.[0-9]+)?)\s+Tf"
+    ink_part = r"(?P<ink>(?:[0-9]*\.?[0-9]+\s+){3}rg|[0-9]*\.?[0-9]+\s+g)"
+    match = next((found for pattern in (rf"\s*{font_part}\s+{ink_part}\s*", rf"\s*{ink_part}\s+{font_part}\s*",
+                                        rf"\s*{font_part}\s*")
+                  if isinstance(da, String) and (found := re.fullmatch(pattern, str(da)))), None)
     if match is None:
         _refuse("FORM_UNSUPPORTED_FIELD", "The blank field has unsupported default text styling.")
-    font_name, size_text, red, green, blue = match.groups()
-    font_resources = resources.get(Name("/Font"))
-    font = font_resources.get(Name("/" + font_name)) if isinstance(font_resources, Dictionary) else None
-    face, vector = _font_vector(font)
-    check = new_value if new_value is not None else ""
-    if any(vector[ord(c)] != _fontdata.WinAnsiEncoding[ord(c)] for c in check):
-        _refuse("FORM_UNSUPPORTED_FIELD", "The saved font does not map text to standard visible glyphs.")
-    size = float(size_text)
-    tx = min(4.0, 4.0 / unit) if unit > 1 else 4.0
-    ty = frame[5] / 2.0
-    _fits_text(check, face, size, tx, ty, frame, unit=unit)
-    max_len = item["attributes"]["/MaxLen"]
-    if max_len is not None and (type(max_len) is not int or len(check) > max_len or max_len < 0):
-        _refuse("FORM_INVALID_VALUE", "The text exceeds this field's length limit.")
-    if new_value is None:
-        return normal, instructions
-    color = [float(red), float(green), float(blue)]
+    font_name = match["font"]
+    color = [float(v) for v in re.findall(number, match.groupdict().get("ink") or "0")]
+    color = color * 3 if len(color) == 1 else color
     if any(not 0 <= c <= 1 for c in color):
         _refuse("FORM_UNSUPPORTED_FIELD", "The blank field has unsupported text color.")
+    face, vector = _font_vector(_named_font(item, resources, font_name))
+    if any(vector[ord(c)] != _fontdata.WinAnsiEncoding[ord(c)] for c in new_value):
+        _refuse("FORM_UNSUPPORTED_FIELD", "The saved font does not map text to standard visible glyphs.")
+    left, bottom, right, top, _, _ = frame
+    pad = min(1.0, 1.0 / unit)
+    tx = max(min(4.0, 4.0 / unit) if unit > 1 else 4.0, left + pad)
+    ascent, descent = pdfmetrics.getAscentDescent(face, 1)
+    # Size 0 means the reader picks one: up to 12 points, smaller for a long value. A size too tall
+    # for its box is brought down to the box, never up.
+    room = (top - bottom - 2 * pad) / (ascent - descent)
+    size = float(match["size"]) or min([12.0 / unit] + [
+        (right - pad - tx) / width for width in [pdfmetrics.stringWidth(new_value, face, 1)] if width > 0])
+    size = math.floor(min(size, room) * 100) / 100
+    ty = round(bottom + (top - bottom - (ascent - descent) * size) / 2 - descent * size, 4)
+    _fits_text(new_value, face, size, tx, ty, frame, unit=unit)
     replacement = [
         ContentStreamInstruction([], Operator("BT")),
         ContentStreamInstruction([Name("/" + font_name), size], Operator("Tf")),
@@ -909,7 +953,30 @@ def _blank_text_ap(item, normal, instructions, resources, bbox, new_value, *, un
         ContentStreamInstruction([String(new_value.encode("ascii"))], Operator("Tj")),
         ContentStreamInstruction([], Operator("ET")),
     ]
-    return normal, instructions[:14] + replacement + instructions[14:]
+    start, empty = _ap_text_part(instructions, blank=True)
+    if empty:
+        clip = [round(v, 4) for v in (left, bottom, right - left, top - bottom)]
+        opened = [([], "q"), (clip, "re"), ([], "W"), ([], "n"), ([0], "g"), ([0], "G")]
+        replacement = [ContentStreamInstruction(operands, Operator(op)) for operands, op in opened] + \
+            replacement + [ContentStreamInstruction([], Operator("Q"))]
+        return normal, instructions[:start + 1] + replacement + instructions[start + 1:]
+    return normal, instructions[:start + 7] + replacement + instructions[start + 7:]
+
+
+def _check_length(item, new_value: str | None) -> None:
+    max_len = item["attributes"]["/MaxLen"]
+    if max_len is not None and (type(max_len) is not int or max_len < 0 or
+                                new_value is not None and len(new_value) > max_len):
+        _refuse("FORM_INVALID_VALUE", "The text exceeds this field's length limit.")
+
+
+def _named_font(item, resources, name: str):
+    """The field's own font: beside its appearance, or in the form's shared resources."""
+    for source in (resources, item["attributes"].get("/DR")):
+        fonts = source.get(Name("/Font")) if isinstance(source, Dictionary) else None
+        if isinstance(fonts, Dictionary) and Name("/" + name) in fonts:
+            return fonts[Name("/" + name)]
+    return None
 
 
 def _numbers(operands, count: int) -> list[float]:
@@ -990,9 +1057,7 @@ def _acrobat_text_ap(item, normal, instructions, resources, bbox, new_value, *, 
     at_clip_edge = item["kind"] == "choice" and abs(tx - cx) <= 1e-6
     _fits_text(check, face, size, tx, ty, (cx, cy, cx + cw, cy + ch, x1, y1), unit=unit,
                left_pad=0.0 if at_clip_edge else None)
-    max_len = item["attributes"]["/MaxLen"]
-    if max_len is not None and (type(max_len) is not int or len(check) > max_len or max_len < 0):
-        _refuse("FORM_INVALID_VALUE", "The text exceeds this field's length limit.")
+    _check_length(item, check)
     if new_value is None:
         return normal, instructions
     instructions[17] = ContentStreamInstruction([String(new_value.encode("ascii"))], Operator("Tj"))
@@ -1064,12 +1129,20 @@ def _text_ap_widget(item, widget, page_rotate: int, unit: float, new_value: str 
         _refuse("FORM_UNSUPPORTED_FIELD", "The saved text placement is invalid.")
     if tm[:4] != [1, 0, 0, 1]:
         _refuse("FORM_UNSUPPORTED_FIELD", "Transformed or scaled text is not supported.")
-    _fits_text(check, face, size, tm[4], tm[5], frame, unit=unit)
-    max_len = item["attributes"]["/MaxLen"]
-    if max_len is not None and (type(max_len) is not int or len(check) > max_len or max_len < 0):
-        _refuse("FORM_INVALID_VALUE", "The text exceeds this field's length limit.")
+    _check_length(item, check)
     if new_value is None:
+        # Other programs let text touch or slightly pass the edge of a short box. It only has to
+        # be in view here; whether it fits matters for a value being written.
+        _in_view(current, face, size, tm[4], tm[5], frame, unit=unit)
         return normal, instructions
+    try:
+        _fits_text(check, face, size, tm[4], tm[5], frame, unit=unit)
+    except FormCopyRefusal:
+        # The saved position was made for other text. Place this value as in a blank field.
+        begin = next(i for i, inst in enumerate(instructions) if str(inst.operator) == "BT")
+        end = next(i for i, inst in enumerate(instructions) if str(inst.operator) == "ET")
+        return _blank_text_ap(item, normal, instructions[:begin] + instructions[end + 1:],
+                              resources, bbox, new_value, unit=unit)
     instructions[shows[0]] = ContentStreamInstruction([String(new_value.encode("ascii"))], Operator("Tj"))
     return normal, instructions
 
@@ -1644,6 +1717,13 @@ def _apply_to_pdf(pdf, item: dict, wanted) -> None:
                     Name("/Resources"), Name("/FormType")):
             if key in normal:
                 revised[key] = normal[key]
+        for used in (inst.operands[0] for inst in instructions if str(inst.operator) == "Tf"):
+            shared = Dictionary(revised[Name("/Resources")])
+            fonts = Dictionary(shared.get(Name("/Font"), Dictionary()))
+            if used not in fonts:
+                fonts[used] = _named_font(item, shared, str(used)[1:])
+                shared[Name("/Font")] = fonts
+                revised[Name("/Resources")] = shared
         appearances = Dictionary(w_obj[Name("/AP")])
         appearances[Name("/N")] = revised
         w_obj[Name("/AP")] = appearances

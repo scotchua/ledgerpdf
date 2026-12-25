@@ -19,6 +19,8 @@ Two traps handled here, both of which produce broken PDFs rather than ugly ones:
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 import pikepdf
 from pikepdf import Array, Dictionary, Name, String
 
@@ -47,9 +49,8 @@ HIGHLIGHT_ALPHA = 0.4
 TEXTBOX_FONT_SIZE = 11.0
 TEXTBOX_PAD = 4.0
 TEXTBOX_LINE_HEIGHT = 13.0
-# Helvetica's average advance. Only used to wrap text; exact metrics would mean
-# embedding the font, which is a Phase 5 decision.
-TEXTBOX_CHAR_W = 0.52
+# How far a descender reaches below the baseline at the note's font size.
+TEXTBOX_DESCENT = 2.5
 
 STROKE_DEFAULT = 1.5
 # Bezier constant for approximating a quarter circle.
@@ -70,30 +71,101 @@ def _rgb(prefix: str, c: tuple[float, float, float]) -> str:
     return f"{_fmt(r)} {_fmt(g)} {_fmt(b)} {prefix}"
 
 
-def wrap_text(text: str, max_chars: int) -> list[str]:
-    """Greedy word wrap. Long unbroken tokens are hard-split rather than left to
-    overflow the box."""
+@lru_cache(maxsize=1)
+def helvetica_widths() -> list[int]:
+    """Helvetica's published advances, in thousandths of an em, by WinAnsi byte."""
+    from reportlab.pdfbase import pdfmetrics
+
+    return [int(w) for w in pdfmetrics.getFont("Helvetica").widths]
+
+
+def _advance(ch: str) -> int:
+    """Width of one character the way `appearance._esc` draws it."""
+    widths = helvetica_widths()
+    try:
+        return widths[ch.encode("cp1252")[0]]
+    except UnicodeEncodeError:
+        return sum(widths[ord(c)] for c in f"[U+{ord(ch):04X}]")
+
+
+def _note_text(text: str) -> str:
+    """The note without outer blanks or characters that print nothing."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
+    return "".join(ch for ch in text if ch == "\n" or ord(ch) >= 32).strip(" \n")
+
+
+def wrap_text(text: str, width: float) -> list[str]:
+    """Greedy word wrap to `width` points at the note's font size. A word wider
+    than the line is split, so nothing runs out of the box."""
+    limit = width * 1000 / TEXTBOX_FONT_SIZE + 0.01
     lines: list[str] = []
     for para in text.split("\n"):
-        if not para:
-            lines.append("")
-            continue
-        line = ""
+        line, used = "", 0
         for word in para.split(" "):
-            while len(word) > max_chars:
-                if line:
-                    lines.append(line)
-                    line = ""
-                lines.append(word[:max_chars])
-                word = word[max_chars:]
-            candidate = f"{line} {word}".strip()
-            if len(candidate) <= max_chars or not line:
-                line = candidate
-            else:
+            size = sum(map(_advance, word))
+            gap = _advance(" ") if line else 0
+            if used + gap + size <= limit:
+                line += (" " if line else "") + word
+                used += gap + size
+                continue
+            if line:
                 lines.append(line)
-                line = word
+            line, used = "", 0
+            for ch in word:
+                step = _advance(ch)
+                if line and used + step > limit:
+                    lines.append(line)
+                    line, used = "", 0
+                line += ch
+                used += step
         lines.append(line)
-    return lines or [""]
+    return lines
+
+
+def note_layout(
+    text: str, nx: float, ny: float, nx2: float, ny2: float, page_w: float, page_h: float
+) -> tuple[tuple[float, float, float, float], list[str]]:
+    """The box a note is drawn in, normalized, and its lines.
+
+    A box that holds its words stays as the person drew it. One that is too
+    small grows down, then up from the bottom edge. It gets wider only when a
+    single character would not fit or the lines would run past the page.
+    Mirrors `noteLayout` in the app's mark-layout.ts.
+    """
+    x0, x1, y0, y1 = min(nx, nx2), max(nx, nx2), min(ny, ny2), max(ny, ny2)
+    text = _note_text(text)
+    if not text:
+        return (x0, y0, x1, y1), [""]
+    widest = max(_advance(ch) for ch in text if ch != "\n") * TEXTBOX_FONT_SIZE / 1000
+    need_w = widest + 2 * TEXTBOX_PAD
+    if (x1 - x0) * page_w < need_w:
+        x1 = min(1.0, x0 + need_w / page_w)
+        x0 = x1 - need_w / page_w
+    while True:
+        lines = wrap_text(text, (x1 - x0) * page_w - 2 * TEXTBOX_PAD)
+        used_h = TEXTBOX_PAD + TEXTBOX_FONT_SIZE + (len(lines) - 1) * TEXTBOX_LINE_HEIGHT + TEXTBOX_DESCENT
+        need_h = (len(lines) * TEXTBOX_LINE_HEIGHT + 2 * TEXTBOX_PAD) / page_h
+        fits = (y1 - y0) * page_h >= used_h
+        if fits or need_h <= 1 or x1 - x0 >= 1:
+            break
+        wider = min(1.0, (x1 - x0) * 2)
+        x1 = min(1.0, x0 + wider)
+        x0 = x1 - wider
+    if not fits:
+        y0 = max(0.0, min(y0, 1 - need_h))
+        y1 = y0 + need_h
+    return (x0, y0, x1, y1), lines
+
+
+def _note_on_page(geom: PageGeom, spec: dict) -> tuple[tuple[float, float, float, float], list[str]]:
+    corners = [float(spec[key]) for key in ("nx", "ny", "nx2", "ny2")]
+    return note_layout(str(spec.get("text", "")), *corners, *geom.display_size)
+
+
+def note_exceeds_page(geom: PageGeom, spec: dict) -> bool:
+    """True when no position shows every word of the note."""
+    x0, _, _, y1 = _note_on_page(geom, spec)[0]
+    return x0 < -1e-9 or y1 > 1 + 1e-9
 
 
 def _ellipse_path(x0: float, y0: float, x1: float, y1: float) -> str:
@@ -157,7 +229,12 @@ def make_shape(pdf: pikepdf.Pdf, geom: PageGeom, spec: dict, nm: str) -> pikepdf
     kind = spec.get("kind", "rect")
     stroke = float(spec.get("width", STROKE_DEFAULT))
     color = color_of(str(spec.get("color", DEFAULT_COLOR)))
-    pad, box_w, box_h, cx, cy, sx, sy = shape_geometry(geom, spec)
+    placed = spec
+    if kind == "textbox":
+        # The saved data keeps the box the person drew; only the drawing grows.
+        (left, top, right, bottom), lines = _note_on_page(geom, spec)
+        placed = {**spec, "nx": left, "ny": top, "nx2": right, "ny2": bottom}
+    pad, box_w, box_h, cx, cy, sx, sy = shape_geometry(geom, placed)
 
     x0, y0 = pad, pad
     x1, y1 = box_w - pad, box_h - pad
@@ -177,10 +254,6 @@ def make_shape(pdf: pikepdf.Pdf, geom: PageGeom, spec: dict, nm: str) -> pikepdf
             f"{_fmt(x0)} {_fmt(y0)} {_fmt(x1 - x0)} {_fmt(y1 - y0)} re f",
         ]
     elif kind == "textbox":
-        text = str(spec.get("text", "")).strip()
-        inner = max(box_w - 2 * (pad + TEXTBOX_PAD), 1.0)
-        max_chars = max(int(inner / (TEXTBOX_FONT_SIZE * TEXTBOX_CHAR_W)), 1)
-        lines = wrap_text(text, max_chars) if text else [""]
         resources = Dictionary(
             Font=Dictionary(
                 F1=Dictionary(Type=Name.Font, Subtype=Name.Type1, BaseFont=Name.Helvetica, Encoding=Name("/WinAnsiEncoding"))

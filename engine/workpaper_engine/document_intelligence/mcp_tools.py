@@ -14,9 +14,12 @@ Intelligence tools with:
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import os
 import secrets
+import shutil
+import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -26,6 +29,7 @@ from typing import Any
 from . import DocumentIntelligenceError
 from .analyzer import AnalysisOptions, analyze_pdf
 from .batch_runner import BatchQueueRunner, run_accounting_pipeline_recipe, run_tax_organizer_recipe
+from .corrected_table import export_corrected_table, parse_corrected_table
 from .convert_to_pdf import ReverseConversionOptions, convert_to_pdf
 from .export_excel import ExcelExportOptions, export_pdf_to_excel
 from .export_pptx import PptxExportOptions, export_pdf_to_pptx
@@ -123,6 +127,22 @@ class AuditRecord:
 from .authorization import WriteAuthorizationManager
 
 
+_fallback_state_dir: Path | None = None
+
+
+def _private_state_dir() -> Path:
+    """State for a caller that named no folder: private to this process and removed when it ends.
+
+    Never an approved folder, where client files live, and never a temp folder
+    other programs share.
+    """
+    global _fallback_state_dir
+    if _fallback_state_dir is None or not _fallback_state_dir.is_dir():
+        _fallback_state_dir = Path(tempfile.mkdtemp(prefix="ledgerpdf_docintel_"))
+        atexit.register(shutil.rmtree, _fallback_state_dir, ignore_errors=True)
+    return _fallback_state_dir
+
+
 class SecureMcpAdapter:
     """Capability-scoped local dispatcher for all 32 Document Intelligence MCP tools."""
 
@@ -132,6 +152,7 @@ class SecureMcpAdapter:
         *,
         approved_files: list[str | Path] | None = None,
         approved_outputs: list[str | Path] | None = None,
+        approved_output_folders: list[str | Path] | None = None,
         state_dir: str | Path | None = None,
     ) -> None:
         roots_list = list(approved_roots or [])
@@ -147,13 +168,11 @@ class SecureMcpAdapter:
         self.approved_outputs: set[Path] = {
             Path(os.path.realpath(str(Path(o).parent))) / Path(o).name for o in outputs_list
         }
-        if state_dir:
-            self.state_dir = Path(state_dir)
-        elif self.approved_roots:
-            self.state_dir = self.approved_roots[0] / ".docintel_state"
-        else:
-            import tempfile
-            self.state_dir = Path(tempfile.gettempdir()) / "ledgerpdf_docintel_state"
+        # Folders a person picked for one batch run. They allow writing only, never reading.
+        self.approved_output_folders: list[Path] = [
+            Path(os.path.realpath(str(f))) for f in approved_output_folders or []
+        ]
+        self.state_dir = Path(state_dir) if state_dir else _private_state_dir()
         self.audit_log: list[AuditRecord] = []
         self._auth_mgr = WriteAuthorizationManager(
             default_ttl_seconds=300.0,
@@ -198,6 +217,8 @@ class SecureMcpAdapter:
         if not allowed:
             if for_write:
                 if real_full in self.approved_outputs:
+                    allowed = True
+                elif any(real_full.is_relative_to(folder) for folder in self.approved_output_folders):
                     allowed = True
             else:
                 if real_full in self.approved_files or real_full in self.approved_outputs:
@@ -248,13 +269,27 @@ class SecureMcpAdapter:
             "document_separation_export": "pdf_folder",
             "document_tables_save_config": "json",
         }
-        return in_paths, out_path, fmt_map.get(tool_name, "unknown")
+        # The same file under another spelling, such as other capitals on a Mac disk.
+        if out_path.exists() and any(out_path.samefile(inp) for inp in in_paths):
+            raise DocumentIntelligenceError(
+                "ORIGINAL_DOCUMENT_PRESERVATION",
+                "Refusing to overwrite an original source document in place; choose a separate output path.",
+            )
+        out_fmt = fmt_map.get(tool_name, "unknown")
+        if out_path.is_file() and out_path.suffix.lower() == ".pdf" and out_fmt != "pdf":
+            raise DocumentIntelligenceError(
+                "ORIGINAL_DOCUMENT_PRESERVATION",
+                "Refusing to replace an existing PDF with another kind of file; choose a new output path.",
+            )
+        return in_paths, out_path, out_fmt
 
     def _check_write_gate(self, tool_name: str, args: dict[str, Any]) -> dict[str, Any] | None:
         """Enforce parameter-bound, expiring, single-use preview-before-write authorization on ALL mutating tools."""
         if tool_name not in WRITE_TOOLS:
             return None
         in_paths, out_path, out_fmt = self._resolve_write_inputs_and_format(tool_name, args)
+        if tool_name == "document_export_excel" and args.get("corrected_table") is not None:
+            parse_corrected_table(args["corrected_table"])  # Refuse a bad table before the preview.
         overwrite = bool(args.get("overwrite", False))
         doc_rev = args.get("expected_sha256")
 
@@ -455,6 +490,19 @@ class SecureMcpAdapter:
             p = self._assert_approved_path(args["path"])
             out = self._assert_approved_path(args["output_path"], must_exist=False, for_write=True)
             sha = self._verify_sha256(p, args.get("expected_sha256"))
+            if args.get("corrected_table") is not None:
+                table = parse_corrected_table(args["corrected_table"])
+                # The table editor always starts from the first table found.
+                found = extract_tables(p).tables
+                rep = export_corrected_table(
+                    p,
+                    out,
+                    table,
+                    extracted_matrix=found[0].to_matrix() if found else None,
+                    source_sha256=sha,
+                    overwrite=bool(args.get("overwrite", False)),
+                )
+                return rep.to_dict(), sha, False
             rep = export_pdf_to_excel(p, out, options=ExcelExportOptions(profile=args.get("profile", "editable_accounting"), overwrite=bool(args.get("overwrite", False))))
             return rep.to_dict(), sha, False
 
@@ -553,13 +601,27 @@ class SecureMcpAdapter:
 
         if tool == "document_batch_submit":
             in_paths = [self._assert_approved_path(fp) for fp in args.get("paths", [])]
-            out_dir = self._assert_approved_path(args.get("output_dir", str(self.state_dir / "batch_out")), must_exist=False, for_write=True)
+            if not str(args.get("output_dir") or "").strip():
+                raise DocumentIntelligenceError(
+                    "OUTPUT_FOLDER_REQUIRED",
+                    "Name an approved output folder in output_dir. Batch files are never written to a folder nobody chose.",
+                )
+            out_dir = self._assert_approved_path(str(args["output_dir"]), must_exist=False, for_write=True)
+            if out_dir.exists() and (not out_dir.is_dir() or any(out_dir.iterdir())):
+                raise DocumentIntelligenceError(
+                    "OUTPUT_FOLDER_NOT_EMPTY",
+                    "That output folder already has files in it, which a batch could replace. Name a new or empty folder.",
+                )
             recipe = str(args.get("recipe", "accounting"))
             job_id = f"batch_{secrets.token_hex(6)}"
-            if recipe == "tax_organizer":
-                rep = run_tax_organizer_recipe(in_paths, out_dir, checkpoint_db=self.state_dir / f"{job_id}.db")
-            else:
-                rep = run_accounting_pipeline_recipe(in_paths, out_dir, checkpoint_db=self.state_dir / f"{job_id}.db")
+            checkpoint = self.state_dir / f"{job_id}.db"
+            run = run_tax_organizer_recipe if recipe == "tax_organizer" else run_accounting_pipeline_recipe
+            try:
+                rep = run(in_paths, out_dir, checkpoint_db=checkpoint)
+            finally:
+                # It names every source file, and the finished job is answered from memory.
+                for suffix in ("", "-wal", "-shm"):
+                    Path(f"{checkpoint}{suffix}").unlink(missing_ok=True)
             self._batch_runners[job_id] = rep
             return {"jobId": job_id, "summary": rep}, None, False
 

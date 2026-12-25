@@ -19,6 +19,7 @@ function paragraphEditableText(p: NativeEditorParagraph): string {
   return p.flowText ?? p.text.replace(/\n+/g, ' ')
 }
 import { dialogKeyHandler } from '../../dialog-focus'
+import type { BinderPageOriginal } from '../../edit-copy-original'
 import { NativeEditorInspector } from './NativeEditorInspector'
 import { NativeEditorToolbar } from './NativeEditorToolbar'
 
@@ -79,11 +80,17 @@ export function nativeEditorChangeErrorText(error: unknown): string {
   return message
 }
 
+function cleanNativeEditorError(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error)
+  return raw.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '').trim() || 'Could not open this PDF.'
+}
+
 export interface NativeEditorWorkspaceProps {
+  binderPage?: BinderPageOriginal | null
   onClose: () => void
 }
 
-export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): React.JSX.Element {
+export function NativeEditorWorkspace({ binderPage = null, onClose }: NativeEditorWorkspaceProps): React.JSX.Element {
   const [source, setSource] = useState<EditorSource | null>(null)
   const [pageIndex, setPageIndex] = useState(0)
   const [inspectData, setInspectData] = useState<NativeEditorInspectResult | null>(null)
@@ -150,6 +157,11 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
   const pendingSourceRef = useRef<EditorSource | null>(null)
   const discardInvokerRef = useRef<HTMLElement | null>(null)
   const inspectInFlightRef = useRef(false)
+  const chooseSeqRef = useRef(0)
+  const initialBinderPageRef = useRef(binderPage)
+  // True only while the binder's document loads by itself. The person asked for
+  // nothing yet, so this load, unlike every other, must not hold the window open.
+  const openingBinderPageRef = useRef(false)
   const mountedRef = useRef(false)
 
   const dismissDiscard = useCallback(() => {
@@ -210,11 +222,32 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
   const hasParagraphDraft = Boolean(selectedParagraph?.editable && (
     (paragraphDraft !== paragraphEditableText(selectedParagraph) &&
       (queuedParagraph?.kind !== 'replace_paragraph' || paragraphDraft !== queuedParagraph.text)) ||
-    (alignment !== selectedParagraph.alignment &&
-      (queuedParagraph?.kind !== 'replace_paragraph' || alignment !== queuedParagraph.alignment))
+    (alignment !== ((queuedParagraph?.kind === 'replace_paragraph' ? queuedParagraph.alignment : undefined) ??
+      selectedParagraph.alignment) && !(savedResult && alignment === selectedParagraph.alignment))
   ))
+  /** What a paragraph will say once its queued edits are applied. */
+  const pendingParagraphText = (id: string): string | undefined => {
+    const op = operations.slice().reverse().find((o) => o.kind === 'replace_paragraph' && o.paragraphId === id)
+    return op?.kind === 'replace_paragraph' && !savedResult ? op.text : undefined
+  }
+  const pendingTextRef = useRef(pendingParagraphText)
+  pendingTextRef.current = pendingParagraphText
+  /** The alignment its queued edits give a paragraph, or undefined when none of them set one. */
+  const pendingParagraphAlignment = (id: string): 'left' | 'center' | 'right' | 'justify' | undefined => {
+    const op = operations.slice().reverse().find((o) => o.kind === 'replace_paragraph' && o.paragraphId === id)
+    return op?.kind === 'replace_paragraph' && !savedResult ? op.alignment : undefined
+  }
+  /** Whether an earlier edit set one, saved or not. The next edit is then applied on top of it. */
+  const alignmentWasSet = (id: string): boolean => operations.some(
+    (o) => o.kind === 'replace_paragraph' && o.paragraphId === id && Boolean(o.alignment))
+  const alignmentWasSetRef = useRef(alignmentWasSet)
+  alignmentWasSetRef.current = alignmentWasSet
+  const pendingAlignmentRef = useRef(pendingParagraphAlignment)
+  pendingAlignmentRef.current = pendingParagraphAlignment
   const hasUnfinishedTextboxText = Boolean(newTextboxDraft && newTextboxDraft.text.trim().length > 0)
   const hasUnsavedEdits = hasParagraphDraft || Boolean(newTextboxDraft) || (operations.length > 0 && !savedResult)
+  const hasUnsavedEditsRef = useRef(hasUnsavedEdits)
+  hasUnsavedEditsRef.current = hasUnsavedEdits
 
   const clearPreview = useCallback(() => {
     setPreview(null)
@@ -269,34 +302,90 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
     }
   }, [])
 
-  const choosePdf = async (): Promise<void> => {
-    if (busy || inspectInFlightRef.current) return
-    dismissDiscard()
-    const invoker = document.activeElement as HTMLElement | null
-    await runInspection(async () => {
-      const picked = await window.wpt.nativeEditorChoosePdf()
-      if (!picked) return
+  useEffect(() => {
+    const initial = initialBinderPageRef.current
+    if (!initial) return
+    if (!initial.available) {
+      setStatusNotice(initial.reason)
+      return
+    }
+    const seq = ++chooseSeqRef.current
+    openingBinderPageRef.current = true
+    setInspectBusy(true)
+    setError(null)
+    setStatusNotice(null)
+    void (async () => {
+      let opened: { sourceId: string; name: string; pageIndex: number; sha256: string } | null = null
       try {
-        if (!mountedRef.current) return
-        const loaded = await inspectPage(picked.sourceId, 0)
-        if (!mountedRef.current) return
-        // Reopening after Save Copy starts fresh on the original. An unchanged
-        // selection during editing keeps the current session and its history.
-        const sameSource = source?.name === picked.name && inspectData?.sha256 === loaded.inspection.sha256
-        if (sameSource && (!savedResult || hasUnsavedEdits)) return
-        if (hasUnsavedEdits) {
-          pendingSourceRef.current = picked
-          discardInvokerRef.current = invoker
-          setDiscardAction({ kind: 'source', source: picked, sha256: loaded.inspection.sha256 })
-        } else {
-          replaceSource(picked, loaded)
+        opened = await window.wpt.nativeEditorOpenOriginal(initial.request)
+        if (!mountedRef.current || seq !== chooseSeqRef.current) return
+        const loaded = await inspectPage(opened.sourceId, opened.pageIndex, opened.sha256)
+        if (!mountedRef.current || seq !== chooseSeqRef.current) return
+        replaceSource({ sourceId: opened.sourceId, name: opened.name }, loaded)
+      } catch (err) {
+        if (mountedRef.current && seq === chooseSeqRef.current) {
+          setStatusNotice(cleanNativeEditorError(err))
         }
       } finally {
-        if (sourceRef.current?.sourceId !== picked.sourceId && pendingSourceRef.current?.sourceId !== picked.sourceId) {
-          releaseSource(picked.sourceId)
+        if (
+          opened &&
+          sourceRef.current?.sourceId !== opened.sourceId &&
+          pendingSourceRef.current?.sourceId !== opened.sourceId
+        ) {
+          releaseSource(opened.sourceId)
+        }
+        if (seq === chooseSeqRef.current) {
+          openingBinderPageRef.current = false
+          if (mountedRef.current) setInspectBusy(false)
         }
       }
-    })
+    })()
+    return () => {
+      chooseSeqRef.current += 1
+    }
+  }, [replaceSource])
+
+  const choosePdf = async (): Promise<void> => {
+    // A page still being read belongs to the open file, so it finishes before another can replace it.
+    if (previewBusy || saveBusy || inspectInFlightRef.current) return
+    dismissDiscard()
+    const invoker = document.activeElement as HTMLElement | null
+    const seq = ++chooseSeqRef.current
+    openingBinderPageRef.current = false
+    setInspectBusy(true)
+    setError(null)
+    setStatusNotice(null)
+    let picked: EditorSource | null = null
+    try {
+      picked = await window.wpt.nativeEditorChoosePdf()
+      if (!picked || !mountedRef.current || seq !== chooseSeqRef.current) return
+      const loaded = await inspectPage(picked.sourceId, 0)
+      if (!mountedRef.current || seq !== chooseSeqRef.current) return
+      // Reopening after Save Copy starts fresh on the original. An unchanged
+      // selection during editing keeps the current session and its history.
+      const sameSource = source?.name === picked.name && inspectData?.sha256 === loaded.inspection.sha256
+      if (sameSource && (!savedResult || hasUnsavedEditsRef.current)) return
+      if (hasUnsavedEditsRef.current) {
+        pendingSourceRef.current = picked
+        discardInvokerRef.current = invoker
+        setDiscardAction({ kind: 'source', source: picked, sha256: loaded.inspection.sha256 })
+      } else {
+        replaceSource(picked, loaded)
+      }
+    } catch (err) {
+      if (mountedRef.current && seq === chooseSeqRef.current) {
+        setError(cleanNativeEditorError(err))
+      }
+    } finally {
+      if (
+        picked &&
+        sourceRef.current?.sourceId !== picked.sourceId &&
+        pendingSourceRef.current?.sourceId !== picked.sourceId
+      ) {
+        releaseSource(picked.sourceId)
+      }
+      if (mountedRef.current && seq === chooseSeqRef.current) setInspectBusy(false)
+    }
   }
 
   const executePickImage = async (): Promise<void> => {
@@ -408,13 +497,18 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
       const nextText = typeof overrideText === 'string' ? overrideText : paragraphDraft
       const nextAlign =
         overrideAlignment ??
-        (selectedParagraph && selectedParagraph.id === targetPara.id ? alignment : targetPara.alignment)
-      if (nextText === paragraphEditableText(targetPara) && nextAlign === targetPara.alignment) return
+        (selectedParagraph && selectedParagraph.id === targetPara.id
+          ? alignment
+          : pendingAlignmentRef.current(targetPara.id) ?? targetPara.alignment)
+      const queuedText = pendingTextRef.current(targetPara.id)
+      const queuedAlign = pendingAlignmentRef.current(targetPara.id)
+      if (nextText === (queuedText ?? paragraphEditableText(targetPara)) &&
+          nextAlign === (queuedAlign ?? targetPara.alignment)) return
       queueOp({
         kind: 'replace_paragraph',
         paragraphId: targetPara.id,
         text: nextText,
-        ...(nextAlign !== targetPara.alignment ? { alignment: nextAlign } : {}),
+        ...(alignmentWasSetRef.current(targetPara.id) || nextAlign !== targetPara.alignment ? { alignment: nextAlign } : {}),
         ...(approvedSub ? { approvedSubstitution: approvedSub } : {}),
         allowExpandIntoClearSpace: allowExpand
       })
@@ -448,7 +542,7 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
       const targetId = inlineSessionRef.current?.paragraphId ?? inlineEditId
       inlineSessionRef.current = null
       const p = targetId ? page?.paragraphs.find((item) => item.id === targetId) ?? null : null
-      if (p) setParagraphDraft(paragraphEditableText(p))
+      if (p) setParagraphDraft(pendingTextRef.current(p.id) ?? paragraphEditableText(p))
       setInlineEditId(null)
     },
     [inlineEditId, page]
@@ -460,15 +554,16 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
       if (inlineSessionRef.current && inlineSessionRef.current.paragraphId !== para.id) {
         commitInlineEdit()
       }
-      const editable = paragraphEditableText(para)
+      const editable = pendingTextRef.current(para.id) ?? paragraphEditableText(para)
+      const align = pendingAlignmentRef.current(para.id) ?? para.alignment
       inlineAbortRef.current = false
       inlineSessionRef.current = {
         paragraphId: para.id,
         draft: editable,
-        alignment: para.alignment
+        alignment: align
       }
       setParagraphDraft(editable)
-      setAlignment(para.alignment)
+      setAlignment(align)
       setInlineEditId(para.id)
     },
     [commitInlineEdit]
@@ -496,8 +591,8 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
     if (para) {
       if (inlineSessionRef.current?.paragraphId !== para.id) {
         setInlineEditId(null)
-        setParagraphDraft(paragraphEditableText(para))
-        setAlignment(para.alignment)
+        setParagraphDraft(pendingTextRef.current(para.id) ?? paragraphEditableText(para))
+        setAlignment(pendingAlignmentRef.current(para.id) ?? para.alignment)
       }
     } else {
       setInlineEditId(null)
@@ -625,6 +720,10 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
   }
 
   const requestClose = useCallback(() => {
+    if (openingBinderPageRef.current) {
+      onClose()
+      return
+    }
     if (busy || inspectInFlightRef.current) return
     if (hasUnsavedEdits) {
       dismissDiscard()
@@ -1233,12 +1332,23 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
                         width: `${Math.max(8, visualPtToScreenPx(p.bbox[2] - p.bbox[0], zoom))}px`,
                         height: `${Math.max(8, visualPtToScreenPx(p.bbox[3] - p.bbox[1], zoom))}px`
                       }
+                      const pending = pendingParagraphText(p.id)
+                      const pageW = visualPtToScreenPx(page.displayWidthPt, zoom)
+                      const boxLeft = visualPtToScreenPx(p.bbox[0], zoom)
+                      // A short or small paragraph still gets an editor a person can read and type in.
+                      const editW = Math.min(pageW, Math.max(260, visualPtToScreenPx(p.bbox[2] - p.bbox[0], zoom) + 16))
                       return isInline ? (
                         <textarea
                           key={p.id}
                           aria-label="Inline paragraph editor"
                           className="ne-inline-textarea"
-                          style={{ ...style, fontSize: `${Math.max(9, p.fontSizePt * zoom)}px` }}
+                          style={{
+                            ...style,
+                            left: `${Math.max(0, Math.min(boxLeft, pageW - editW))}px`,
+                            width: `${editW}px`,
+                            height: `${Math.max(56, visualPtToScreenPx(p.bbox[3] - p.bbox[1], zoom) + 12)}px`,
+                            fontSize: `${Math.max(13, p.fontSizePt * zoom)}px`
+                          }}
                           autoFocus
                           value={paragraphDraft}
                           onChange={(e) => {
@@ -1259,7 +1369,7 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
                           key={p.id}
                           role="button"
                           tabIndex={0}
-                          aria-label={`Paragraph: ${p.text.slice(0, 40)}`}
+                          aria-label={`Paragraph: ${(pending ?? p.text).slice(0, 40)}${pending === undefined ? '' : ' (not saved yet)'}`}
                           className={`ne-obj-box ne-obj-para${isSel ? ' selected' : ''}`}
                           style={style}
                           onClick={(e) => {
@@ -1287,7 +1397,16 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
                             }
                           }}
                         >
-                          {isSel && (
+                          {pending !== undefined && (
+                            <span
+                              className="ne-pending-text"
+                              title="Not saved yet. Preview Changes shows the final layout."
+                              style={{ fontSize: `${p.fontSizePt * zoom}px`, maxWidth: `${pageW - boxLeft}px` }}
+                            >
+                              {pending}
+                            </span>
+                          )}
+                          {isSel && pending === undefined && (
                             <>
                               <span className="ne-handle nw" />
                               <span className="ne-handle ne" />
@@ -1337,6 +1456,62 @@ export function NativeEditorWorkspace({ onClose }: NativeEditorWorkspaceProps): 
                         </div>
                       )
                     })}
+
+                    {!savedResult && operations.some((op) => op.kind === 'insert_vector') && (
+                      <svg className="ne-pending-shapes" role="img" aria-label="Shapes not saved yet"
+                        viewBox={`0 0 ${page.displayWidthPt} ${page.displayHeightPt}`} preserveAspectRatio="none">
+                        {operations.map((op, index) => {
+                          if (op.kind !== 'insert_vector') return null
+                          const { shape, bbox } = op.spec
+                          const key = `pending-shape-${index}`
+                          const rest = {
+                            fill: 'none', strokeWidth: op.spec.lineWidth ?? 1,
+                            stroke: `rgb(${(op.spec.strokeRgb ?? [0, 0, 0]).map((v) => Math.round(v * 255)).join(' ')})`
+                          }
+                          if (shape === 'line') {
+                            return <line key={key} {...rest} x1={op.spec.x1Pt} y1={op.spec.y1Pt} x2={op.spec.x2Pt} y2={op.spec.y2Pt} />
+                          }
+                          if (!bbox) return null
+                          const w = bbox[2] - bbox[0]
+                          const h = bbox[3] - bbox[1]
+                          return shape === 'circle' || shape === 'ellipse'
+                            ? <ellipse key={key} {...rest} cx={bbox[0] + w / 2} cy={bbox[1] + h / 2} rx={w / 2} ry={h / 2} />
+                            : <rect key={key} {...rest} x={bbox[0]} y={bbox[1]} width={w} height={h} />
+                        })}
+                      </svg>
+                    )}
+
+                    {!savedResult && operations.map((op, index) => op.kind === 'insert_image' && (
+                      <span
+                        key={`pending-image-${index}`}
+                        className="ne-pending-image"
+                        title="Not saved yet. Preview Changes shows the picture."
+                        style={{
+                          left: `${visualPtToScreenPx(op.spec.bbox[0], zoom)}px`,
+                          top: `${visualPtToScreenPx(op.spec.bbox[1], zoom)}px`,
+                          width: `${visualPtToScreenPx(op.spec.bbox[2] - op.spec.bbox[0], zoom)}px`,
+                          height: `${visualPtToScreenPx(op.spec.bbox[3] - op.spec.bbox[1], zoom)}px`
+                        }}
+                      >
+                        Image
+                      </span>
+                    ))}
+
+                    {!savedResult && operations.map((op, index) => op.kind === 'insert_textbox' && (
+                      <span
+                        key={`pending-box-${index}`}
+                        className="ne-pending-text ne-pending-box"
+                        title="Not saved yet. Preview Changes shows the final layout."
+                        style={{
+                          left: `${visualPtToScreenPx(op.spec.bbox[0], zoom)}px`,
+                          top: `${visualPtToScreenPx(op.spec.bbox[1], zoom)}px`,
+                          width: `${visualPtToScreenPx(op.spec.bbox[2] - op.spec.bbox[0], zoom)}px`,
+                          fontSize: `${(op.spec.fontSizePt ?? 11) * zoom}px`
+                        }}
+                      >
+                        {op.spec.text}
+                      </span>
+                    ))}
 
                     {newTextboxDraft && (
                       <div

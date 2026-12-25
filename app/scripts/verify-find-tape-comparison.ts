@@ -187,21 +187,21 @@ async function main(): Promise<void> {
     { pageWords: positive.pageWords, isCurrent: () => true }),
     'the same imported source occurrence rotated on an alias page is still duplicate')
   const slightlyRoundedRotation = source(support.t, [0.870011, 0.1, 0.9, 0.2], support.row, 'pg_2')
-  assert.ok(samePrintedOccurrence(source(support.t, support.box, support.row), slightlyRoundedRotation),
+  assert.ok(samePrintedOccurrence(source(support.t, support.box, support.row), slightlyRoundedRotation, rotatedAlias.pages),
     'five-decimal transformed alias differs just beyond the original 1e-5 tolerance')
   rotatedAlias.tapes![0].entries[1].source = slightlyRoundedRotation
   assert.ok('error' in await previewFindTapeComparison(rotatedAlias, 'tp_1', positive.stated,
     { pageWords: positive.pageWords, isCurrent: () => true }),
     'the rounded rotated alias still cannot double-count a printed occurrence')
   const slightlyRoundedZeroTurn = source(support.t, [0.100011, 0.1, 0.2, 0.13], support.row, 'pg_2')
-  assert.ok(samePrintedOccurrence(source(support.t, support.box, support.row), slightlyRoundedZeroTurn),
+  assert.ok(samePrintedOccurrence(source(support.t, support.box, support.row), slightlyRoundedZeroTurn, rotatedAlias.pages),
     'a zero-turn alias also receives the bounded alias tolerance')
   assert.ok(!samePrintedOccurrence(source(support.t, support.box, support.row),
-    { ...slightlyRoundedZeroTurn, page: 'pg_1' }), 'same-page direct identity remains strict')
+    { ...slightlyRoundedZeroTurn, page: 'pg_1' }, rotatedAlias.pages), 'same-page direct identity remains strict')
   assert.ok(!samePrintedOccurrence(source(support.t, support.box, support.row),
-    { ...slightlyRoundedZeroTurn, text: 'different' }), 'alias needs the same native text')
+    { ...slightlyRoundedZeroTurn, text: 'different' }, rotatedAlias.pages), 'alias needs the same native text')
   assert.ok(!samePrintedOccurrence(source(support.t, support.box, support.row),
-    source(support.t, [0.1, 0.14, 0.2, 0.17], support.row, 'pg_2')),
+    source(support.t, [0.1, 0.14, 0.2, 0.17], support.row, 'pg_2'), rotatedAlias.pages),
     'a separate nearby printed row is not collapsed into the alias')
   assert.ok('error' in await previewFindTapeComparison(positive.session, 'tp_1',
     source(support.t, support.box, support.row), deps), 'stated reusing addend refused')

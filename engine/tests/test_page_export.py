@@ -375,7 +375,7 @@ def test_source_hash_change_rollback(tmp_path, monkeypatch):
     out_dir.mkdir()
     original = read_pdf_snapshot
     call_count = 0
-    def fake_read_snapshot(path, operation):
+    def fake_read_snapshot(path, operation, **_):
         nonlocal call_count
         call_count += 1
         data, digest = original(path, operation=operation)

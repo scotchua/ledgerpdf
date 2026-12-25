@@ -7,6 +7,8 @@
  * digests are enforced by `main/source-comments.ts`.
  */
 
+import { sourceRectToPage, sourceToPage, visiblePart, type PageCrop } from './page-crop'
+
 export const COMMENTS_DEFAULT_LIMIT = 25
 export const COMMENTS_MAX_LIMIT = 100
 export const COMMENTS_MAX_PLAN_PAGES = 10_000
@@ -33,6 +35,8 @@ export type CommentPlanPage = {
   index: number
   /** The binder's extra rotation on top of the source page's own /Rotate. */
   rotate: number
+  /** The binder's crop, when the page has one. A comment in the hidden part is not listed. */
+  crop?: PageCrop
 }
 
 export type BinderCommentsRequest = {
@@ -234,6 +238,28 @@ export function turnQuad(quad: readonly number[], degrees: number): number[] {
   const out: number[] = []
   for (let at = 0; at < quad.length; at += 2) out.push(...turnPoint(quad[at], quad[at + 1], degrees))
   return out
+}
+
+/** A comment's place on the binder page, or null when it is wholly in the hidden part of a cropped page. */
+export function placeCommentRect(
+  rect: readonly number[], page: { rotate: number; crop?: PageCrop }
+): [number, number, number, number] | null {
+  if (!page.crop) return turnRect(rect, page.rotate)
+  const shown = visiblePart(sourceRectToPage(rect, page))?.map(round) as [number, number, number, number] | undefined
+  return shown && shown[0] < shown[2] && shown[1] < shown[3] ? shown : null
+}
+
+/** Marked-word areas on the binder page. Those wholly in the hidden part are left out. */
+export function placeCommentQuads(quads: readonly number[][], page: { rotate: number; crop?: PageCrop }): number[][] {
+  if (!page.crop) return quads.map((quad) => turnQuad(quad, page.rotate))
+  return quads.flatMap((quad) => {
+    const points: Array<[number, number]> = []
+    for (let at = 0; at < quad.length; at += 2) points.push(sourceToPage(quad[at], quad[at + 1], page))
+    const xs = points.map(([x]) => x)
+    const ys = points.map(([, y]) => y)
+    return visiblePart([Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)])
+      ? [points.flatMap(([x, y]) => [round(x), round(y)])] : []
+  })
 }
 
 /** Reading order inside one displayed page: top to bottom, then left to right. */

@@ -1645,7 +1645,7 @@ export function EditCopyWorkspace({ onClose, binderPage = null, reboundPage = nu
         </p> : binderPage?.available ? <p id="edit-copy-original-note" className="edit-copy-original-note">
           Binder page {binderPage.pageNumber} comes from <bdi>{binderPage.name}</bdi>, source page {binderPage.sourcePage} of {binderPage.sourcePages}.
           The action above opens that exact verified original at that page. Choosing a PDF yourself still starts at page 1.
-        </p> : reboundPage?.available ? <p id="edit-copy-original-note" className="edit-copy-original-note">
+        </p> : source ? null : reboundPage?.available ? <p id="edit-copy-original-note" className="edit-copy-original-note">
           Binder page {reboundPage.pageNumber} was saved from source page {reboundPage.sourcePage} of an original PDF, but the file’s location was not kept.
           Choose original for this page, then pick that PDF yourself. It opens only if its contents match the saved fingerprint and it has that page.
           A different file is rejected and not used. Choosing a PDF with the button above still starts at page 1.

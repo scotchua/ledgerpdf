@@ -7,6 +7,16 @@ Versioning once a stable compatibility promise is published.
 
 ### Added
 
+- **Crop pages in the open binder.** Crop page… (PDF tools, the Pages menu, or
+  right-click a thumbnail) opens on the page you are viewing. Drag the frame or
+  type the margins, for one page or all the selected ones. Marks, tapes, notes,
+  drawings and links stay on their spot, and a crop that would cut one off is
+  refused and says which pages. It is one Undo, the original PDF is not touched,
+  and Remove crop still works after you save and reopen. The send-out check
+  reminds you that the hidden part stays in the file. Agents can crop with
+  `binder_crop_pages`. A binder with a cropped page needs this version or later
+  to open for editing; any PDF reader shows it cropped. Rolling a cropped binder
+  forward is refused until the crop is removed.
 - **Edit PDF (Native Workspace).** Edit a paragraph and it rewraps in its own
   column with the original font, size and color. Add text boxes, images and
   shapes, and move, align or reorder them. Tagged PDFs keep a consistent
@@ -72,6 +82,49 @@ Versioning once a stable compatibility promise is published.
   Tools sheet.
 ### Fixed
 
+- Signing no longer fails on the rare PDF whose stored document ID is mostly
+  readable text with a few other bytes.
+- PDF tools open on the document you already have open, at the page you are on,
+  instead of asking you to find the file again.
+- Spreadsheet pages print figures the way their cells show them.
+- Table to Excel keeps words and columns in order, and Document Intelligence
+  exports the table with your corrections. It no longer shows sample figures,
+  and a batch asks where to put its files. Columns printed close together stay
+  apart, and a page whose columns cannot be told apart is refused.
+- Calculator tapes and text notes near a page edge stay whole on screen, in
+  exports and for agents. Escape lets go of a text note.
+- At Fit W and Fit P the page you are on stays wholly in view when its
+  neighbours are wider.
+- Fill a form works on blank forms made by more programs, and going on to the
+  next field keeps what you typed in the last one. Forms with dashed field
+  borders, and forms that ask the reader to redraw their fields, are still
+  refused.
+- In the form builder, new fields no longer land on top of each other, fields
+  that overlap are named, and the list of fields to total takes commas and
+  spaces as you type them.
+- In Edit PDF, Add Text Box and Cancel can be clicked, a short paragraph gets an
+  editor big enough to type in, and changes you have not saved show on the page.
+- A new bookmark takes the name you type, Find no longer hides the word it found,
+  long messages at the bottom of the window wrap instead of being cut off, and
+  Save no longer proposes a name it will refuse.
+- The header, footer and watermark window is laid out, lists of text and form
+  fields no longer overlap, and a chosen tab stays readable under the pointer.
+- Safe copy, smaller copy, pages as images and searchable copy use the PDF you
+  have open and name it first. You can still choose another one. If that file is
+  replaced before the copy is made, no copy is made.
+- Choosing another PDF in a tool window no longer leaves the last one's page or
+  results on screen, and cancelling the picker keeps your queued form entries.
+- An export or batch no longer replaces a PDF or an earlier batch's files.
+- Document Intelligence no longer has five tabs that did nothing. Results and
+  errors are in plain words, and the OCR quality report shows its figures.
+- In the table editor, Keep This Version replaces Save Config, which wrote a file
+  without your corrections that nothing could open. You can go back to the kept
+  version until you open another document or extract again.
+- Errors when adding a file or running a PDF tool say what to do, including for
+  a PDF locked with a password.
+- Two touch-screen buttons no longer fill the top of the desktop window, the
+  main button in PDF tool windows stays readable when you point at it, and the
+  explanations in the Save menu wrap.
 - When an agent's change to the open binder is refused, the agent no longer
   keeps the run number that change would have used. Another agent could be given
   the same number, and undoing one agent's run could then remove the other's work.

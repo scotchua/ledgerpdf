@@ -40,6 +40,7 @@ import pikepdf
 from pikepdf import Array, Dictionary, Name
 
 from .appearance import _esc
+from .number_formats import format_number
 
 SHEET_SUFFIXES = frozenset({".xlsx", ".xlsm", ".csv"})
 
@@ -71,24 +72,17 @@ def _clean(value, number_format: str = "") -> str:
     """One cell as a string a Courier/WinAnsi page can actually show.
 
     `number_format` is the workbook's own format for the cell, and it decides
-    whether a whole number is grouped. Guessing gets account numbers wrong:
-    1001 rendered as "1,001" is not a formatting nicety, it is a value an agent
-    searching for account 1001 will never find.
+    how a number is grouped, rounded and signed. Guessing gets account numbers
+    wrong: 1001 rendered as "1,001" is not a formatting nicety, it is a value an
+    agent searching for account 1001 will never find. It gets rates wrong too:
+    7.25% rounded to two decimals reads 0.07.
     """
     if value is None:
         return ""
     if isinstance(value, bool):
         return "TRUE" if value else "FALSE"
-    grouped = "#,#" in (number_format or "")
-    if isinstance(value, float):
-        # Trailing-zero noise ("1234.5600000000001") is not what was in the cell.
-        text = (
-            f"{value:,.2f}"
-            if value != int(value)
-            else (f"{int(value):,}" if grouped else f"{int(value)}")
-        )
-    elif isinstance(value, int):
-        text = f"{value:,}" if grouped else f"{value}"
+    if isinstance(value, (int, float)):
+        text = format_number(value, number_format)
     elif isinstance(value, (dt.datetime, dt.date)):
         text = value.strftime("%Y-%m-%d")
     else:
@@ -205,7 +199,8 @@ def read_grids(path: str | Path) -> tuple[list[tuple[str, list[list[str]]]], lis
                     warnings.append(f"{name}: stopped at {MAX_COLS} columns ({len(row)} in the sheet)")
                 for i, cell in enumerate(row[:MAX_COLS]):
                     text = _clean(cell.value, getattr(cell, "number_format", ""))
-                    if not text and i < len(frow):
+                    # A format can hide a zero. That cell has a value.
+                    if not text and cell.value in (None, "") and i < len(frow):
                         raw = frow[i]
                         if isinstance(raw, str) and raw.startswith("="):
                             text = _clean(raw)
@@ -227,6 +222,14 @@ def read_grids(path: str | Path) -> tuple[list[tuple[str, list[list[str]]]], lis
     return grids, warnings
 
 
+#: What a figure may carry besides digits: grouping, sign, currency, percent.
+_FIGURE_MARKS = str.maketrans("", "", ",.-+()$€£¥% ")
+
+
+def _is_figure(text: str) -> bool:
+    return text.translate(_FIGURE_MARKS).isdigit()
+
+
 def _header_row(rows: list[list[str]]) -> int:
     """Which row names the columns.
 
@@ -239,12 +242,7 @@ def _header_row(rows: list[list[str]]) -> int:
         filled = [c for c in row if c.strip()]
         if len(filled) < 2:
             continue
-        numeric = sum(
-            1
-            for c in filled
-            if c.replace(",", "").replace(".", "").replace("-", "").isdigit()
-        )
-        if numeric == 0:
+        if not any(_is_figure(c) for c in filled):
             return i
     return 0
 
@@ -398,11 +396,8 @@ def _numeric_columns(rows: list[list[str]], n_cols: int) -> list[bool]:
         if not values:
             out.append(False)
             continue
-        numeric = sum(
-            1
-            for v in values
-            if v.replace(",", "").replace(".", "").replace("-", "").replace("(", "").replace(")", "").isdigit()
-        )
+        # An accounting zero prints as a lone dash and sits with the figures.
+        numeric = sum(1 for v in values if _is_figure(v) or v.strip(" $€£¥") == "-")
         out.append(numeric >= max(1, len(values) * 0.6))
     return out
 

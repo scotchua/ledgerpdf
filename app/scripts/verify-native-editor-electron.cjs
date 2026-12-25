@@ -131,6 +131,10 @@ with pikepdf.open(${JSON.stringify(alignSourcePdf)}) as p_src, pikepdf.open(${JS
   let lastInspectResult = null
   let resumePicker
   const pickerPause = new Promise((resolve) => { resumePicker = resolve })
+  const openedOriginals = []
+  const closedSources = []
+  let resumeOpening
+  const openingPause = new Promise((resolve) => { resumeOpening = resolve })
   const origHandle = electron.ipcMain.handle.bind(electron.ipcMain)
   electron.ipcMain.handle = (channel, listener) => {
     if (channel === 'nativeEditor:choosePdf') {
@@ -138,6 +142,21 @@ with pikepdf.open(${JSON.stringify(alignSourcePdf)}) as p_src, pikepdf.open(${JS
         await pickerPause
         const result = await listener(...args)
         pickerResults.push(result)
+        return result
+      })
+    }
+    if (channel === 'nativeEditor:openOriginal') {
+      return origHandle(channel, async (...args) => {
+        await openingPause
+        const result = await listener(...args)
+        openedOriginals.push(result.sourceId)
+        return result
+      })
+    }
+    if (channel === 'nativeEditor:close') {
+      return origHandle(channel, async (event, sourceId) => {
+        const result = await listener(event, sourceId)
+        closedSources.push(sourceId)
         return result
       })
     }
@@ -158,7 +177,7 @@ with pikepdf.open(${JSON.stringify(alignSourcePdf)}) as p_src, pikepdf.open(${JS
   }
   electron.app.once('browser-window-created', (_, win) => {
     win.webContents.once('did-finish-load', () =>
-      run(win, { recordedPreviewOps, pickerResults, resumePicker, getLastInspect: () => lastInspectResult }).then(
+      run(win, { recordedPreviewOps, pickerResults, resumePicker, resumeOpening, openedOriginals, closedSources, getLastInspect: () => lastInspectResult }).then(
         () => electron.app.exit(0),
         (err) => {
           console.error(err)
@@ -276,7 +295,13 @@ async function run(win, hooks) {
   await openEditor()
   await checkTabWrap()
   await pressKey('Escape')
+  // The binder's own document is still being opened here, held by the test.
   await until(openerFocused, 'Escape returned focus to PDF tools')
+  assert.equal(hooks.openedOriginals.length, 0, 'Escape closed the editor while its document was still opening')
+  hooks.resumeOpening()
+  for (let i = 0; i < 300 && !hooks.closedSources.length; i++) await delay(50)
+  assert.equal(hooks.openedOriginals.length, 1)
+  assert.deepEqual(hooks.closedSources, hooks.openedOriginals, 'a document that finished opening after Escape is released')
   await openEditor()
 
   // 2. Keep the real picker IPC pending to test containment while busy.

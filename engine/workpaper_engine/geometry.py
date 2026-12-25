@@ -24,6 +24,8 @@ The functions below are the inverses of those mappings.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal
+import math
 
 
 @dataclass(frozen=True)
@@ -66,6 +68,73 @@ def page_geom(page_obj) -> PageGeom:
     crop = [float(v) for v in page_obj.CropBox] if "/CropBox" in page_obj else media
     rotate = int(page_obj.get("/Rotate", 0))
     return PageGeom(crop=tuple(crop), rotate=rotate)
+
+
+# ---------------------------------------------------------------- page crops
+#
+# A binder page's `crop` is the kept rectangle [left, top, right, bottom] as
+# fractions of the page as its SOURCE displays it: the source's own /Rotate
+# applied, the binder's extra turn not applied. Mirrors the app's page-crop.ts.
+
+MIN_VISIBLE_POINTS = 1
+
+
+def is_page_crop(value) -> bool:
+    return (isinstance(value, list) and len(value) == 4 and
+            all(type(v) in (int, float) and math.isfinite(v) and 0 <= v <= 1 for v in value) and
+            value[0] < value[2] and value[1] < value[3])
+
+
+def turn_rect(rect, degrees: int) -> list[float]:
+    """Turn a normalized rectangle clockwise with its page."""
+    x0, y0, x1, y1 = rect
+    turn = degrees % 360
+    if turn == 90:
+        return [1 - y1, x0, 1 - y0, x1]
+    if turn == 180:
+        return [1 - x1, 1 - y1, 1 - x0, 1 - y0]
+    if turn == 270:
+        return [y0, 1 - x1, y1, 1 - x0]
+    return [x0, y0, x1, y1]
+
+
+def rect_within(rect, frame) -> list[float]:
+    """A rectangle given as fractions of `frame`, in the space `frame` is given in."""
+    w, h = frame[2] - frame[0], frame[3] - frame[1]
+    return [frame[0] + rect[0] * w, frame[1] + rect[1] * h,
+            frame[0] + rect[2] * w, frame[1] + rect[3] * h]
+
+
+def _user_box(geom: PageGeom, rect) -> list[float]:
+    (ax, ay), (bx, by) = (visual_to_user(geom, rect[0], rect[1]), visual_to_user(geom, rect[2], rect[3]))
+    return [min(ax, bx), min(ay, by), max(ax, bx), max(ay, by)]
+
+
+def crop_page_object(page_obj, crop: list) -> None:
+    """Narrow a page's CropBox to `crop`. Call before the binder's turn is added to /Rotate."""
+    import pikepdf
+
+    geom = page_geom(page_obj)
+    width, height = geom.display_size
+    if ((crop[2] - crop[0]) * width < MIN_VISIBLE_POINTS - 1e-6 or
+            (crop[3] - crop[1]) * height < MIN_VISIBLE_POINTS - 1e-6):
+        raise ValueError("A page crop must leave at least one visible point in each direction.")
+    page_obj.CropBox = pikepdf.Array([Decimal(str(round(v, 6))) for v in _user_box(geom, crop)])
+
+
+def uncrop_page_object(page_obj, crop: list, turn: int) -> None:
+    """Undo `crop_page_object` on a page whose /Rotate now includes the binder's `turn`.
+
+    Page boxes are written to thousandths of a point, so saving and reopening
+    again and again cannot make the page creep.
+    """
+    import pikepdf
+
+    left, top, right, bottom = turn_rect(crop, turn)
+    w, h = right - left, bottom - top
+    whole = [-left / w, -top / h, (1 - left) / w, (1 - top) / h]
+    page_obj.CropBox = pikepdf.Array(
+        [Decimal(str(round(v, 3))) for v in _user_box(page_geom(page_obj), whole)])
 
 
 def visual_to_user(geom: PageGeom, nx: float, ny: float) -> tuple[float, float]:
@@ -122,6 +191,23 @@ def visual_rect_to_user_rect(
     else:
         uw, uh = visual_w, visual_h
     return (ux - uw / 2, uy - uh / 2, ux + uw / 2, uy + uh / 2)
+
+
+def center_on_page(
+    geom: PageGeom, nx: float, ny: float, visual_w: float, visual_h: float
+) -> tuple[float, float]:
+    """The nearest center that keeps a visual_w x visual_h mark on the page.
+
+    A center that already fits comes back unchanged. A mark larger than the
+    page is centered; the caller decides whether that may be written.
+    Mirrors `centerOnPage` in the app's mark-layout.ts.
+    """
+    def axis(at: float, size: float, page: float) -> float:
+        half = size / (2 * page)
+        return 0.5 if half > 0.5 else min(1 - half, max(half, at))
+
+    dw, dh = geom.display_size
+    return axis(nx, visual_w, dw), axis(ny, visual_h, dh)
 
 
 def appearance_matrix(rotate: int) -> list[float] | None:

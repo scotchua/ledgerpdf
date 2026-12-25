@@ -14,7 +14,8 @@ def pdf_path(value: str) -> Path:
     return Path(value).absolute()
 
 
-def read_pdf_snapshot(value: str, *, operation: str) -> tuple[bytes, str]:
+def read_pdf_snapshot(value: str, *, operation: str, expected: str | None = None) -> tuple[bytes, str]:
+    """The file's bytes and fingerprint. With `expected`, any other file at that path is refused."""
     path = pdf_path(value)
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     with os.fdopen(os.open(path, flags), "rb") as stream:
@@ -30,4 +31,7 @@ def read_pdf_snapshot(value: str, *, operation: str) -> tuple[bytes, str]:
             raise ValueError("The PDF changed while it was being read. Select it again.")
     if b"%PDF-" not in data[:1024]:
         raise ValueError("The selected file has no PDF header.")
-    return data, sha256(data).hexdigest()
+    digest = sha256(data).hexdigest()
+    if expected is not None and digest != expected:
+        raise ValueError("This PDF changed after it was opened. Open it again, then make the copy.")
+    return data, digest

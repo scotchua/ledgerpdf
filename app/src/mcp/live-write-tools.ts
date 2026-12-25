@@ -19,6 +19,7 @@ export const LIVE_WRITE_TOOLS: ReadonlySet<string> = new Set([
   'binder_append_found_figure',
   'binder_apply_repagination',
   'binder_calculator_memory',
+  'binder_crop_pages',
   'binder_delete_pages',
   'binder_disposition_footing_exception',
   'binder_draw',

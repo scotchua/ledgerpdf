@@ -45,7 +45,8 @@ import {
   readAgentRootsSync,
   writeAgentRoots
 } from '../shared/agent-roots'
-import { deletePages, rotatePages, toSaved, type Session } from '../renderer/src/session'
+import { cropPages, deletePages, rotatePages, toSaved, type Session } from '../renderer/src/session'
+import { uncroppedPages } from '../shared/page-crop'
 import { agentConnectCommand, unstableInstallReason } from '../shared/agent-connect'
 import { readStampLibraryFile, writeStampLibraryFileExclusive } from '../shared/stamp-library-file'
 import type { StampLibrary } from '../shared/stamp-library'
@@ -53,6 +54,7 @@ import { checkGraphicAsset, type GraphicAsset } from '../shared/graphic-stamps'
 import { argvOpenTarget } from '../shared/argv-open'
 import { acquireBinderLock, type BinderLease } from '../shared/binder-lock'
 import { authorizeBinderFindSource, findBinderBatch } from './binder-find'
+import { createPersonOpenedAuthorizer } from './open-document-original'
 import { listBinderComments, safeCommentsError } from './source-comments'
 import { COMMENTS_MAX_LIMIT, type BinderComment } from '../shared/source-comments'
 import { COMMENT_SUMMARY_MAX_ROWS, commentSummaryCsv } from '../shared/comment-summary'
@@ -729,7 +731,7 @@ async function askPerson(
   if (!from.connected()) throw new Error('Live access to this binder ended. The change was not applied.')
   const timeoutMs = approvalTimeoutMs()
   const decision = liveApprovals.request({
-    ...describeLiveChange(now.session as Session, session as Session, { rotatePages, deletePages }),
+    ...describeLiveChange(now.session as Session, session as Session, { rotatePages, cropPages, deletePages }),
     connection: from.connection,
     agent: `${from.agent || 'An agent that gave no name'} (connection ${from.connection})`,
     revision: expectedRevision,
@@ -945,6 +947,7 @@ async function openBinderAt(target: string): Promise<unknown> {
       session: info.session,
       payloadIntact: info.payload_intact === true,
       geometryMatches: info.geometry_matches === true,
+      uncroppedPages: uncroppedPages((cleaned as { result?: unknown }).result),
       changedEvidencePageIds: Array.isArray(info.changed_evidence_page_ids)
         ? info.changed_evidence_page_ids.filter((id): id is string => typeof id === 'string')
         : [],
@@ -1244,12 +1247,12 @@ function registerIpc(): void {
   const isActiveWorkingCopy = (canonical: string): boolean => [...openWorkingCopies.values()].some(working => {
     try { return realpathSync.native(working) === canonical } catch { return false }
   })
+  // Person-opened inputs only, with no agent roots or agent-pushed sources.
+  // Shared by every PDF tool that starts on the open binder page's original PDF.
+  const authorizeOpenOriginal = createPersonOpenedAuthorizer({ allowedInputs, openedInputCanonical })
   registerEditCopyIpc({
     assertTrusted: assertTrustedIpc, runEngine, dialog, defaultDir: defaultSaveDir, hiddenDevTest: isDev && backgroundTest,
-    // Person-opened inputs only. An agent-pushed source never feeds Edit a copy.
-    authorizeOriginal: (candidate) => authorizeBinderFindSource(candidate, {
-      allowedInputs, openedInputCanonical, agentSessionCanonical: new Map(), currentAgentRoots: []
-    }),
+    authorizeOriginal: authorizeOpenOriginal,
     isActiveWorkingCopy
   })
   registerNativeEditorIpc({
@@ -1258,12 +1261,19 @@ function registerIpc(): void {
     dialog,
     defaultDir: defaultSaveDir,
     hiddenDevTest: isDev && backgroundTest,
+    authorizeOriginal: authorizeOpenOriginal,
     isActiveWorkingCopy,
     readApprovedRoots: readAgentRoots
   })
   registerExceptionWorkbookIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, defaultDir: defaultSaveDir, hiddenDevTest: isDev && backgroundTest })
-  registerFormCopyIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest })
-  registerPdfToolsIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest })
+  registerFormCopyIpc({
+    assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest,
+    authorizeOriginal: authorizeOpenOriginal, isActiveWorkingCopy
+  })
+  registerPdfToolsIpc({
+    assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest,
+    authorizeOriginal: authorizeOpenOriginal, isActiveWorkingCopy
+  })
   registerClipboardPasteIpc({ assertTrusted: assertTrustedIpc, authorize: authorizeOpenedInput })
   registerPrintIpc({
     assertTrusted: assertTrustedIpc,
@@ -1276,33 +1286,33 @@ function registerIpc(): void {
       for (const v of Object.values(sources)) assertAllowed(allowedInputs, v, 'source file')
     }
   })
-  registerFormAuthorIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest, isActiveWorkingCopy })
-  registerExtractPagesIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest, isActiveWorkingCopy })
+  registerFormAuthorIpc({
+    assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest,
+    authorizeOriginal: authorizeOpenOriginal, isActiveWorkingCopy
+  })
+  registerExtractPagesIpc({
+    assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest,
+    authorizeOriginal: authorizeOpenOriginal, isActiveWorkingCopy
+  })
   registerNativeNoteIpc({
     assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest,
-    // Person-opened inputs only, like Edit a copy. An agent-pushed source never receives a note copy.
-    authorizeOriginal: (candidate) => authorizeBinderFindSource(candidate, {
-      allowedInputs, openedInputCanonical, agentSessionCanonical: new Map(), currentAgentRoots: []
-    }),
+    authorizeOriginal: authorizeOpenOriginal,
     isActiveWorkingCopy
   })
   registerTextHighlightIpc({
     assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest,
-    // Person-opened inputs only, like the sticky note copy. An agent-pushed source never receives a highlight copy.
-    authorizeOriginal: (candidate) => authorizeBinderFindSource(candidate, {
-      allowedInputs, openedInputCanonical, agentSessionCanonical: new Map(), currentAgentRoots: []
-    }),
+    authorizeOriginal: authorizeOpenOriginal,
     isActiveWorkingCopy
   })
   registerCommentReplyIpc({
     assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest,
-    // Person-opened inputs only, like the sticky note copy. An agent-pushed source never receives a reply copy.
-    authorizeOriginal: (candidate) => authorizeBinderFindSource(candidate, {
-      allowedInputs, openedInputCanonical, agentSessionCanonical: new Map(), currentAgentRoots: []
-    }),
+    authorizeOriginal: authorizeOpenOriginal,
     isActiveWorkingCopy
   })
-  registerPdfAccessibilityIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest, isActiveWorkingCopy })
+  registerPdfAccessibilityIpc({
+    assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest,
+    authorizeOriginal: authorizeOpenOriginal, isActiveWorkingCopy
+  })
   registerPrintPreflightIpc({
     assertTrusted: assertTrustedIpc,
     assertReadable: (p) => { assertAllowed(allowedInputs, p, 'source file') },
@@ -1348,8 +1358,14 @@ function registerIpc(): void {
     hiddenDevTest: isDev && backgroundTest,
     runEngine
   })
-  registerDocumentPropertiesIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest, isActiveWorkingCopy })
-  const { readSelectedPair } = registerComparePagesIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest })
+  registerDocumentPropertiesIpc({
+    assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest,
+    authorizeOriginal: authorizeOpenOriginal, isActiveWorkingCopy
+  })
+  const { readSelectedPair } = registerComparePagesIpc({
+    assertTrusted: assertTrustedIpc, runEngine, dialog, hiddenDevTest: isDev && backgroundTest,
+    authorizeOriginal: authorizeOpenOriginal, isActiveWorkingCopy
+  })
   registerRevisionRollforwardIpc({ assertTrusted: assertTrustedIpc, runEngine, dialog, readSelectedPair, hiddenDevTest: isDev && backgroundTest })
   registerDocumentIntelligenceIpc({
     assertTrusted: assertTrustedIpc,
@@ -1357,7 +1373,11 @@ function registerIpc(): void {
     dialog,
     readApprovedRoots: readAgentRoots,
     defaultDir: defaultSaveDir,
-    hiddenDevTest: isDev && backgroundTest
+    stateDir: () => path.join(app.getPath('userData'), 'document-intelligence'),
+    hiddenDevTest: isDev && backgroundTest,
+    authorizeOriginal: authorizeOpenOriginal,
+    openedFiles: () => allowedInputs,
+    isActiveWorkingCopy
   })
   registerProductionIpc({
     assertTrusted: assertTrustedIpc,
@@ -1365,7 +1385,9 @@ function registerIpc(): void {
     dialog,
     readApprovedRoots: readAgentRoots,
     defaultDir: defaultSaveDir,
-    hiddenDevTest: isDev && backgroundTest
+    hiddenDevTest: isDev && backgroundTest,
+    authorizeOriginal: authorizeOpenOriginal,
+    isActiveWorkingCopy
   })
   registerSplitPdfIpc({
     assertTrusted: assertTrustedIpc,
@@ -1373,6 +1395,7 @@ function registerIpc(): void {
     dialog,
     readApprovedRoots: readAgentRoots,
     hiddenDevTest: isDev && backgroundTest,
+    authorizeOriginal: authorizeOpenOriginal,
     isActiveWorkingCopy
   })
   // The same input grants the reader and the export writer use; no output grant is involved.

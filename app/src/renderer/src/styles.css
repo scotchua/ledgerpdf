@@ -1277,12 +1277,20 @@ button.link {
   overflow: hidden;
 }
 
+/* A note at rest: the export's own line breaks, never the browser's. */
+.shape-lines {
+  position: absolute;
+  overflow: visible;
+  white-space: pre;
+  pointer-events: none;
+}
+
 .shape-text.is-editing {
   cursor: text;
 }
 
 .shape-text:focus {
-  background: rgb(255 255 255 / 0.65);
+  background: #fff;
 }
 
 /* colour: one button and a popover, not six inline swatches */
@@ -2129,9 +2137,8 @@ button.link {
 }
 
 .statusbar > span:first-child {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 /* Changed-source recovery message: its own full-width wrapping row at every
@@ -3824,7 +3831,7 @@ button.review-page-link {
 .preflight-preview button, .preflight-preview input { min-height: 44px; }
 .preflight-preview > button { justify-self: start; }
 .preflight-preview button[aria-disabled="true"] { opacity: 0.55; cursor: default; }
-.preflight-preview button[aria-pressed="true"] { background: var(--primary); border-color: var(--primary); color: #fff; }
+.preflight-preview button[aria-pressed="true"]:not(:disabled):not(.primary) { background: var(--primary); border-color: var(--primary); color: #fff; }
 .preflight-preview-nav, .preflight-preview-zoom { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sm); }
 .preflight-preview-nav form { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sm); }
 .preflight-preview-nav label { display: flex; align-items: center; gap: var(--sm); }
@@ -4095,6 +4102,12 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   background: none;
   padding: var(--sm);
   border-radius: var(--r-sm);
+}
+
+/* The menu sits inside the toolbar, whose buttons never wrap. Without this the
+   explanations ran past the edge of the menu and were cut off. */
+.toolbar .sm-item {
+  white-space: normal;
 }
 
 .sm-item:hover:not(:disabled) {
@@ -4398,8 +4411,19 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   font-size: 12px;
 }
 
+.stamp-copy-dialog { display: grid; gap: var(--sm); }
+.stamp-copy-dialog > * { margin: 0; }
+.stamp-copy-dialog label { display: grid; gap: 4px; font-size: 12.5px; font-weight: 600; }
+.stamp-copy-dialog input {
+  width: 100%; min-height: 34px; box-sizing: border-box; padding: 6px 8px;
+  font: 400 14px var(--ui); color: var(--text); background: var(--surface);
+  border: 1px solid var(--muted); border-radius: var(--r-sm);
+}
+
 .lo-foot {
   display: flex;
+  flex-wrap: wrap;
+  gap: var(--sm);
   justify-content: flex-end;
   margin-top: var(--md);
 }
@@ -4799,15 +4823,18 @@ button.preflight-anyway.armed:hover:not(:disabled) {
 
 /* PDF utility workspaces stay outside the binder's editing canvas. */
 .touch-compare-menu, .touch-pdf-accessibility-menu, .touch-document-properties-menu { display: none; }
-.touch-form-copy-menu { display: none; }
-.touch-extract-pages-menu, .touch-searchable-copy-menu, .touch-redact-menu, .touch-grand-total-menu { display: none; }
+.touch-form-copy-menu, .touch-form-author-menu, .touch-doc-intel-menu { display: none; }
+.touch-crop-pages-menu, .touch-extract-pages-menu, .touch-searchable-copy-menu, .touch-redact-menu, .touch-grand-total-menu { display: none; }
 .touch-locate-original-menu { display: none; }
 @media (pointer: coarse), (max-width: 1100px) {
   .app:has(.touch-review-nav) .toolbar .touch-locate-original-menu { display: inline-flex; }
   .app:has(.touch-review-nav) .toolbar .touch-compare-menu { display: inline-flex; }
   .app:has(.touch-review-nav) .toolbar .touch-pdf-accessibility-menu { display: inline-flex; }
   .app:has(.touch-review-nav) .toolbar .touch-document-properties-menu { display: inline-flex; }
-  .app:has(.touch-review-nav) .toolbar .touch-form-copy-menu { display: inline-flex; }
+  .app:has(.touch-review-nav) .toolbar .touch-form-copy-menu,
+  .app:has(.touch-review-nav) .toolbar .touch-form-author-menu,
+  .app:has(.touch-review-nav) .toolbar .touch-doc-intel-menu { display: inline-flex; }
+  .app:has(.touch-review-nav) .toolbar .touch-crop-pages-menu,
   .app:has(.touch-review-nav) .toolbar .touch-extract-pages-menu,
   .app:has(.touch-review-nav) .toolbar .touch-searchable-copy-menu,
   .app:has(.touch-review-nav) .toolbar .touch-redact-menu,
@@ -4879,7 +4906,7 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   justify-content: space-between; border-bottom: 1px solid var(--border); padding-bottom: 10px; }
 .extract-pages-head p, .extract-pages-range small, .extract-pages-workspace footer { color: var(--muted); }
 .extract-pages-modes { display: flex; flex-wrap: wrap; gap: 8px; }
-.extract-pages-modes button[aria-pressed='true'] { background: var(--primary); border-color: var(--primary); color: white; }
+.extract-pages-modes button[aria-pressed='true']:not(:disabled):not(.primary) { background: var(--primary); border-color: var(--primary); color: white; }
 .extract-pages-source { flex-wrap: wrap; }
 .extract-pages-source strong { overflow-wrap: anywhere; }
 .extract-pages-range { display: grid; gap: 6px; font-weight: 600; }
@@ -4905,9 +4932,30 @@ button.preflight-anyway.armed:hover:not(:disabled) {
 .extract-pages-crop-images figcaption { margin-bottom: 6px; font-size: 13px; font-weight: 600; }
 .extract-pages-crop-images img { display: block; width: auto; max-width: 100%; max-height: 42dvh; margin-inline: auto;
   border: 1px solid var(--border); background: white; object-fit: contain; }
+/* The whole page with the kept part framed. The frame's own shadow dims the rest. */
+.crop-pages-stage { position: relative; align-self: center; overflow: hidden; touch-action: none; user-select: none;
+  cursor: crosshair; border: 1px solid var(--border); background: white; line-height: 0; }
+.crop-pages-frame { position: absolute; cursor: move; outline: 2px solid var(--primary); outline-offset: -1px;
+  box-shadow: 0 0 0 4000px rgb(17 30 34 / 0.45); }
+.crop-pages-handle { position: absolute; width: 22px; height: 22px; margin: -11px; }
+.crop-pages-handle::after { content: ''; position: absolute; inset: 6px; background: white; border: 2px solid var(--primary); border-radius: 2px; }
+.crop-pages-handle.is-n, .crop-pages-handle.is-s { left: 50%; cursor: ns-resize; }
+.crop-pages-handle.is-e, .crop-pages-handle.is-w { top: 50%; cursor: ew-resize; }
+.crop-pages-handle.is-n, .crop-pages-handle.is-ne, .crop-pages-handle.is-nw { top: 0; }
+.crop-pages-handle.is-s, .crop-pages-handle.is-se, .crop-pages-handle.is-sw { top: 100%; }
+.crop-pages-handle.is-w, .crop-pages-handle.is-nw, .crop-pages-handle.is-sw { left: 0; }
+.crop-pages-handle.is-e, .crop-pages-handle.is-ne, .crop-pages-handle.is-se { left: 100%; }
+.crop-pages-handle.is-ne, .crop-pages-handle.is-sw { cursor: nesw-resize; }
+.crop-pages-handle.is-nw, .crop-pages-handle.is-se { cursor: nwse-resize; }
+.crop-pages-actions { flex-wrap: wrap; }
+.crop-pages-actions .spacer { flex: 1; }
 .extract-pages-preview { border-color: var(--primary); }
 .extract-pages-actions { justify-content: flex-end; }
 .extract-pages-primary { background: var(--primary); color: white; }
+/* The shared hover fill is light, which left white text on it unreadable. */
+:is(.extract-pages-primary, .compare-primary):is(:hover, :active):not(:disabled):not(.primary),
+:is(.extract-pages-modes, .compare-modes, .edit-copy-mode, .preflight-preview)
+  button[aria-pressed='true']:is(:hover, :active):not(:disabled):not(.primary) { background: var(--primary); }
 .extract-pages-workspace footer { border-top: 1px solid var(--border); padding-top: 8px; font-size: 12px; }
 .extract-pages-saved { display: grid; gap: 12px; padding: 20px 0; }
 .extract-pages-saved p { overflow-wrap: anywhere; user-select: text; }
@@ -5198,7 +5246,7 @@ button.preflight-anyway.armed:hover:not(:disabled) {
 .compare-lines p { margin-top: 5px; color: var(--muted); }
 .compare-foot { border-top: 1px solid var(--border); padding-top: 8px; font-size: 12px; }
 .compare-modes { display: flex; gap: 8px; }
-.compare-modes button[aria-pressed="true"] { color: #fff; background: var(--primary); }
+.compare-modes button[aria-pressed="true"]:not(:disabled):not(.primary) { color: #fff; background: var(--primary); }
 .compare-overview { display: grid; gap: 12px; min-width: 0; }
 .compare-overview-intro { display: flex; justify-content: space-between; align-items: end; gap: 18px; }
 .compare-overview-intro > div:first-child { display: grid; gap: 5px; }
@@ -5273,10 +5321,11 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   position: absolute;
   z-index: 13;
   box-sizing: border-box;
-  border: 3px solid #b25700;
-  border-radius: 3px;
-  background: rgb(245 157 38 / 20%);
-  box-shadow: 0 0 0 3px rgb(255 255 255 / 85%);
+  /* Drawn outside the word, so the word itself stays readable. */
+  outline: 2px solid #b25700;
+  outline-offset: 2px;
+  border-radius: 1px;
+  background: rgb(245 157 38 / 25%);
   pointer-events: none;
 }
 .binder-find-highlight::after {
@@ -5381,7 +5430,7 @@ button.preflight-anyway.armed:hover:not(:disabled) {
 .edit-copy-source span { font-weight: 600; overflow-wrap: anywhere; }
 .edit-copy-original-note { margin: 0; color: var(--muted); overflow-wrap: anywhere; user-select: text; }
 .edit-copy-mode { display: flex; gap: 6px; border-bottom: 1px solid var(--border); padding-bottom: 10px; }
-.edit-copy-mode button[aria-pressed="true"] { border-color: var(--primary); background: var(--primary); color: white; }
+.edit-copy-mode button[aria-pressed="true"]:not(:disabled):not(.primary) { border-color: var(--primary); background: var(--primary); color: white; }
 .edit-copy-image-replacement { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .edit-copy-image-replacement span { overflow-wrap: anywhere; }
 /* Move image: each label sits above its own field and each hint on its own
@@ -5511,7 +5560,7 @@ button.preflight-anyway.armed:hover:not(:disabled) {
 .edit-copy-font-choice p { overflow-wrap: anywhere; }
 .edit-copy-ambiguity { color: var(--warning); font-weight: 600; }
 .edit-copy-target-list { display: flex; flex-direction: column; gap: 4px; max-height: min(38dvh, 360px); overflow-y: auto; border: 1px solid var(--border); padding: 4px; }
-.edit-copy-target-list button { display: grid; gap: 2px; text-align: left; white-space: normal; }
+.edit-copy-target-list button { flex: none; display: grid; gap: 2px; text-align: left; white-space: normal; }
 .edit-copy-target-list button.is-selected { background: #fff0dd; border-color: #b84e00; }
 .edit-copy-target-list button.is-nearby { background: #e7f3f6; border-color: #147b93; }
 .edit-copy-target-list strong { overflow-wrap: anywhere; }
@@ -5647,7 +5696,7 @@ button.preflight-anyway.armed:hover:not(:disabled) {
 .form-copy-field-box.is-signature { border-style: dashed; overflow: hidden; display: flex; align-items: center; justify-content: flex-end; padding-right: 4px; font-size: 11px; font-weight: 600; color: #0c4a5a; }
 .form-copy-detail { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .form-copy-field-list { display: flex; flex-direction: column; gap: 4px; max-height: min(40dvh, 360px); overflow-y: auto; border: 1px solid var(--border); padding: 4px; }
-.form-copy-field-list button { display: grid; gap: 2px; text-align: left; white-space: normal; }
+.form-copy-field-list button { flex: none; display: grid; gap: 2px; text-align: left; white-space: normal; }
 .form-copy-field-list button.is-selected { background: #fff0dd; border-color: #b84e00; }
 .form-copy-field-list button.is-nearby { background: #e7f3f6; border-color: #147b93; }
 .form-copy-field-list strong, .form-copy-field-list small { overflow-wrap: anywhere; }
@@ -5944,6 +5993,30 @@ button.preflight-anyway.armed:hover:not(:disabled) {
   color: #111827;
   resize: both;
   font-family: sans-serif;
+}
+/* In the flow of its panel, so the Add Text Box and Cancel buttons sit below it and take clicks. */
+.ne-inline-textarea.ne-new-textbox-textarea { position: static; display: block; box-sizing: border-box; resize: vertical; }
+.ne-pending-text {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: max-content;
+  min-width: 100%;
+  min-height: 100%;
+  box-sizing: border-box;
+  background: #fffbe6;
+  color: #111827;
+  font-family: sans-serif;
+  line-height: 1.2;
+  white-space: pre-wrap;
+  pointer-events: none;
+}
+.ne-pending-box { min-width: 0; min-height: 0; outline: 1px dashed #b45309; }
+.ne-pending-shapes { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
+.ne-pending-image {
+  position: absolute; display: grid; place-items: center; overflow: hidden; box-sizing: border-box;
+  border: 1px dashed #b45309; background: rgb(255 251 230 / 0.85); color: #111827;
+  font-size: 11px; text-align: center; pointer-events: none;
 }
 .ne-drag-marquee {
   position: absolute;

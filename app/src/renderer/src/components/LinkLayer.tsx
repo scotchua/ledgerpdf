@@ -37,7 +37,7 @@ export function LinkLayer({
   useEffect(() => {
     if (!src) return
     let live = true
-    pageLinks(src.id, src.path, page.index, page.rotate, src.kind)
+    pageLinks(src.id, src.path, page.index, page.rotate, src.kind, page.crop)
       .then((ls) => {
         if (live) setLinks(ls)
       })
@@ -47,7 +47,7 @@ export function LinkLayer({
     return () => {
       live = false
     }
-  }, [src?.id, src?.path, page.index, page.rotate, src?.kind])
+  }, [src?.id, src?.path, page.index, page.rotate, page.crop, src?.kind])
 
   if (!src || links.length === 0) return null
 

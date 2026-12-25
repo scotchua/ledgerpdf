@@ -5,6 +5,7 @@ import { bookmarkSectionIndices, EXTRACT_MAX_SELECTED_PAGES, parseExtractRange, 
 import { cropMarginsSchema, type CropMargins, type CropPageInfo,
   type CropPagePlan, type CropPagePreview } from '../../../shared/crop-page'
 import type { SearchableCopyBackend, SearchableCopyPreview } from '../../../shared/searchable-copy'
+import type { BinderPageOriginal } from '../edit-copy-original'
 
 type Mode = 'extract' | 'crop' | 'searchable'
 const edges = ['left', 'top', 'right', 'bottom'] as const
@@ -12,17 +13,21 @@ const emptyMargins = (): Record<(typeof edges)[number], string> =>
   ({ left: '0', top: '0', right: '0', bottom: '0' })
 
 function message(error: unknown): string {
-  return error instanceof Error ? error.message : 'The pages could not be extracted safely.'
+  if (!(error instanceof Error)) return 'The pages could not be extracted safely.'
+  const cleaned = error.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '').trim()
+  return cleaned || 'The pages could not be extracted safely.'
 }
 
-export function ExtractPagesWorkspace({ initialMode = 'extract', onClose }:
-  { initialMode?: Mode; onClose: () => void }): React.JSX.Element {
+export function ExtractPagesWorkspace({ initialMode = 'extract', binderPage = null, onClose }:
+  { initialMode?: Mode; binderPage?: BinderPageOriginal | null; onClose: () => void }): React.JSX.Element {
   const dialog = useRef<HTMLElement>(null)
   const chooser = useRef<HTMLButtonElement>(null)
   const previewRegion = useRef<HTMLElement>(null)
   const done = useRef<HTMLButtonElement>(null)
   const generation = useRef(0)
   const sourceRef = useRef<ExtractSelection | null>(null)
+  const initialBinderPage = useRef(binderPage)
+  const initialModeRef = useRef(initialMode)
   const closeRef = useRef<() => void>(() => {})
   const saveInFlight = useRef(false)
   const [source, setSource] = useState<ExtractSelection | null>(null)
@@ -127,13 +132,57 @@ export function ExtractPagesWorkspace({ initialMode = 'extract', onClose }:
     if (dialog.current && !dialog.current.contains(document.activeElement)) dialog.current.focus({ preventScroll: true })
   }, [choosing, previewing, readingCrop, saving, saved])
 
+  useEffect(() => {
+    const initial = initialBinderPage.current
+    if (!initial) return
+    if (!initial.available) {
+      setNotice(initial.reason)
+      return
+    }
+    const run = ++generation.current
+    const startMode = initialModeRef.current
+    setChoosing(true); setError(''); setNotice('')
+    void (async () => {
+      try {
+        const selected = await window.wpt.extractPagesOpenOriginal(initial.request, startMode)
+        if (run !== generation.current) {
+          void window.wpt.extractPagesClose(selected.sourceId).catch(() => {})
+          return
+        }
+        setSource(selected)
+        setSectionId('')
+        setRange(String(selected.pageIndex + 1))
+        setPreview(null)
+        setCropInfo(null)
+        setCropPreview(null)
+        setScanPreview(null)
+        setCropPageIndex(selected.pageIndex)
+        setScanPageIndex(selected.pageIndex)
+        setMarginsDraft(emptyMargins())
+        setSaved(null)
+        if (startMode === 'crop') {
+          const info = await window.wpt.cropPageInfo(selected.sourceId, selected.pageIndex)
+          if (run === generation.current) setCropInfo(info)
+        }
+      } catch (cause) {
+        if (run === generation.current) setNotice(message(cause))
+      } finally {
+        if (run === generation.current) setChoosing(false)
+      }
+    })()
+  }, [])
+
   const choose = async (): Promise<void> => {
-    if (choosing || previewing || saving) return
+    if (previewing || saving) return
     const run = ++generation.current
     setChoosing(true); setError(''); setNotice('')
     try {
       const selected = await window.wpt.extractPagesOpen(mode)
-      if (run !== generation.current || !selected) return
+      if (!selected) return
+      if (run !== generation.current) {
+        void window.wpt.extractPagesClose(selected.sourceId).catch(() => {})
+        return
+      }
       setSource(selected)
       setSectionId('')
       setRange('1')
@@ -345,7 +394,7 @@ export function ExtractPagesWorkspace({ initialMode = 'extract', onClose }:
         {saved.cleanupIncomplete && <p className="extract-pages-notice">The PDF was saved successfully, but its private temporary copy could not be cleaned up.</p>}
         <button ref={done} type="button" onClick={close}>Done</button></div> : <>
         <div className="extract-pages-source"><button ref={chooser} type="button" onClick={() => void choose()}
-          disabled={choosing || previewing || readingCrop || saving}>{source ? 'Choose another PDF…' : 'Choose a PDF…'}</button>
+          disabled={previewing || readingCrop || saving}>{source ? 'Choose another PDF…' : 'Choose a PDF…'}</button>
           <strong>{source?.name ?? 'Select an ordinary saved PDF.'}</strong></div>
         {source && mode === 'extract' && <>
           {source.bookmark_sections_status === 'available' && <label className="extract-pages-crop-page">

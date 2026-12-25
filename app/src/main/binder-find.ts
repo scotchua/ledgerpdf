@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto'
 import { createReadStream, realpathSync } from 'node:fs'
 import path from 'node:path'
 import type { BinderFindBatchRequest, BinderFindBatchResult, BinderFindWord, BinderFindWirePage } from '../shared/binder-find'
-import { matchingWords, readTextWindow, rotateFindWord } from '../shared/binder-find'
+import { cropFindBox, matchingWords, readTextWindow, rotateFindWord } from '../shared/binder-find'
+import { isPageCrop } from '../shared/page-crop'
 import { isPathInsideRoot } from '../shared/agent-roots'
 import { isImagePath, isSourcePath } from '../shared/source-types'
 
@@ -67,7 +68,8 @@ function validRequest(raw: unknown): BinderFindBatchRequest {
     if (!page || typeof page !== 'object' || typeof page.pageId !== 'string' ||
         page.pageId.length < 1 || page.pageId.length > 200 ||
         !Number.isSafeInteger(page.index) || page.index < 0 || page.index > 1_000_000 ||
-        !Number.isInteger(page.rotate) || ![0, 90, 180, 270].includes(((page.rotate % 360) + 360) % 360)) {
+        !Number.isInteger(page.rotate) || ![0, 90, 180, 270].includes(((page.rotate % 360) + 360) % 360) ||
+        (page.crop !== undefined && !isPageCrop(page.crop))) {
       throw new Error('refused: invalid binder search page')
     }
   }
@@ -144,7 +146,7 @@ export async function findBinderBatch(raw: unknown, deps: BinderFindDependencies
     const words = got.words.map((word) => rotateFindWord(word, page.rotate))
     const matched = matchingWords(words, got.text, needle, page.rotate % 180 !== 0)
     for (const word of matched) {
-      const rect = visibleRect(word.box)
+      const rect = visibleRect(cropFindBox(word.box, page))
       if (!rect) { unlocatable++; continue }
       if (seen++ < offset) continue
       if (hits.length >= request.limit) { capped = true; continue }

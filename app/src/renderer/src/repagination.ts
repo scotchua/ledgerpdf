@@ -56,7 +56,7 @@ function sourceSignature(session: Session): string | undefined {
 
 function structureSnapshot(session: Session): string {
   return JSON.stringify({
-    pages: session.pages.map((page) => [page.id, page.source, page.index, page.rotate]),
+    pages: session.pages.map((page) => [page.id, page.source, page.index, page.rotate, ...(page.crop ? [page.crop] : [])]),
     bookmarks: paths(buildBookmarks(session, { pageCounts: false })).map((node) => [node.key, node.page, node.path]),
     sourceSignature: sourceSignature(session)
   })

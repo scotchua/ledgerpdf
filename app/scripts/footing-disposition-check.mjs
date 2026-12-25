@@ -147,7 +147,7 @@ assert.ok('session' in decide(humanView, outstandingId, { decision: 'resolved', 
 // Persistence: format 14, exact round trip, no activeRun, and older readers fail closed.
 const saved = toSaved(proposed)
 assert.equal(saved.formatVersion, 14)
-assert.equal(SESSION_FORMAT_VERSION, 15, 'format 15 (section sign-offs) is the newest this build reads')
+assert.equal(SESSION_FORMAT_VERSION, 16, 'format 16 (page crops) is the newest this build reads')
 assert.equal(saved.activeRun, undefined)
 const wire = JSON.parse(JSON.stringify(saved))
 const reopened = parseSession(wire)

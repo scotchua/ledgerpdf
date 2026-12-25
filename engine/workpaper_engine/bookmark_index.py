@@ -25,6 +25,7 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen.canvas import Canvas
 
+from .geometry import is_page_crop
 from .page_labels import write_page_labels
 
 
@@ -186,14 +187,16 @@ def plan_index(binder: dict) -> IndexPlan:
     for number, page in enumerate(pages, 1):
         if not isinstance(page, dict):
             raise ValueError(f"Physical page {number} has an invalid index identity.")
-        if set(page) - {"id", "source", "index", "rotate", "label"}:
+        if set(page) - {"id", "source", "index", "rotate", "crop", "label"}:
             raise ValueError(f"Physical page {number} includes data outside the public index plan.")
         page_id, source, index = page.get("id"), page.get("source"), page.get("index")
         rotate = page.get("rotate", 0)
+        crop = page.get("crop")
         if (not isinstance(page_id, str) or not 1 <= len(page_id) <= 256 or
                 not isinstance(source, str) or not 1 <= len(source) <= 256 or
                 type(index) is not int or not 0 <= index <= 1_000_000 or
                 type(rotate) is not int or rotate not in (0, 90, 180, 270) or
+                (crop is not None and not is_page_crop(crop)) or
                 page_id in page_by_id):
             raise ValueError(f"Physical page {number} has an invalid or duplicate index identity.")
         fingerprint = fingerprints.get(source)
@@ -209,6 +212,7 @@ def plan_index(binder: dict) -> IndexPlan:
         page_by_id[page_id] = (number, label)
         canonical_pages.append({"id": page_id, "source": source, "index": index,
                                 "rotate": rotate, "label": label,
+                                **({"crop": crop} if crop is not None else {}),
                                 "source_sha256": digest.lower()})
     if set(fingerprints) != {page["source"] for page in canonical_pages}:
         raise ValueError("Index preview source digests do not match its used pages.")

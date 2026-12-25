@@ -244,6 +244,36 @@ def test_sign2a_decimal_values_in_page_catalog_and_acroform_preserved(tmp_path: 
             assert "Signature is Valid." in sig_out, sig_out
 
 
+def test_a_document_id_with_bytes_outside_ascii_can_be_signed(tmp_path: Path):
+    # A mostly readable ID is written as text, with its other bytes as they are, not as hex.
+    file_id = b"ReadableFileId\xeb!"
+    src = tmp_path / "id.pdf"
+    out = tmp_path / "id_signed.pdf"
+    _make_base_pdf(tmp_path / "base.pdf")
+    with pikepdf.open(tmp_path / "base.pdf") as pdf:
+        pdf.trailer[Name("/ID")] = Array([String(file_id), String(file_id)])
+        pdf.save(src, object_stream_mode=pikepdf.ObjectStreamMode.disable)
+    with pikepdf.open(src) as pdf:
+        assert bytes(pdf.trailer[Name("/ID")][0]) == file_id
+        assert b"\xeb" in pdf.trailer[Name("/ID")].unparse(resolved=False)
+
+    sign_pdf_copy({
+        "path": str(src),
+        "output_path": str(out),
+        "signer_name": "Id Signer",
+        "reason": "Keep the document ID",
+        "field_name": "IdSig",
+    })
+
+    with pikepdf.open(out, attempt_recovery=False) as pdf:
+        assert list(pdf.get_warnings()) == []
+        # The first half stays for the life of the file. The second changes with each save.
+        assert bytes(pdf.trailer[Name("/ID")][0]) == file_id
+    sig_out = _pdfsig_required(out)
+    if sig_out is not None:
+        assert "Signature is Valid." in sig_out, sig_out
+
+
 def test_sign2b_keys_with_spaces_delimiters_and_non_ascii_preserved_cleanly(tmp_path: Path):
     src = tmp_path / "special_keys.pdf"
     out = tmp_path / "special_keys_signed.pdf"

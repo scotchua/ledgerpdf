@@ -6,6 +6,7 @@ the test opens no visible window or native dialog.
 
 from hashlib import sha256
 from pathlib import Path
+import re
 import json
 import shutil
 import subprocess
@@ -14,6 +15,8 @@ from lib.binder_toolbar import click_pdf_tool
 from lib.hidden_cdp import hidden_electron, hidden_test_directory
 
 
+# Each form tool starts on the document already open, so the button may offer another PDF.
+CHOOSE_PDF = re.compile('^Choose (a PDF form|a saved PDF|another PDF)…$')
 APP = Path(__file__).resolve().parents[1]
 REPO = APP.parent
 ENGINE = REPO / 'engine'
@@ -83,7 +86,7 @@ def open_workspace(page, touch=False):
     panel = page.locator('.form-copy-workspace')
     panel.wait_for()
     assert page.locator('.app').evaluate('node => node.inert')
-    panel.get_by_role('button', name='Choose a PDF form…').click()
+    panel.get_by_role('button', name=CHOOSE_PDF).click()
     panel.locator('.form-copy-field-list button').first.wait_for(timeout=30000)
     assert panel.locator('.form-copy-page img').count() == 1
     assert 'of 2' in panel.locator('.form-copy-pages').inner_text()
@@ -241,7 +244,7 @@ def check_changed_source(page, source, output):
 def check_protected(page, output):
     click_pdf_tool(page, '.form-copy-trigger')
     panel = page.locator('.form-copy-workspace')
-    panel.get_by_role('button', name='Choose a PDF form…').click()
+    panel.get_by_role('button', name=CHOOSE_PDF).click()
     panel.locator('.form-copy-error').filter(has_text='encrypted').wait_for(timeout=30000)
     assert not panel.locator('.form-copy-field-list button').count()
     assert not output.exists()

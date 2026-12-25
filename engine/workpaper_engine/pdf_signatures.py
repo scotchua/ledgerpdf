@@ -971,7 +971,7 @@ def _append_incremental_signature(
             else ""
         )
         prev_id = pdf.trailer.get("/ID")
-        id_str = f"/ID {prev_id.unparse(resolved=False).decode('latin1')} " if prev_id is not None else ""
+        id_bytes = b"/ID " + prev_id.unparse(resolved=False) + b" " if prev_id is not None else b""
 
         acro_num = next_obj
         sig_num = next_obj + 1
@@ -1079,8 +1079,9 @@ def _append_incremental_signature(
         gen = root_gen if obj_num == root_num else (page0_gen if obj_num == page0_num else 0)
         buf.extend(f"{obj_num} 1\n{offsets[obj_num]:010d} {gen:05d} n \n".encode("ascii"))
     buf.extend(
-        f"trailer\n<< /Size {new_size} /Root {root_num} {root_gen} R {info_ref_str}{id_str}/Prev {prev_xref} >>\n"
-        f"startxref\n{xref_pos}\n%%EOF\n".encode("ascii")
+        f"trailer\n<< /Size {new_size} /Root {root_num} {root_gen} R {info_ref_str}".encode("ascii")
+        + id_bytes
+        + f"/Prev {prev_xref} >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii")
     )
 
     # Compute exact /ByteRange covering everything except `<hex>`

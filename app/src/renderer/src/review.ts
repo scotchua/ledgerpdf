@@ -110,6 +110,7 @@ export type ReadinessKind =
   | 'connector-integrity'
   | 'stale-cover'
   | 'source-coverage'
+  | 'cropped-pages'
   | 'without-status'
   | 'missing-attribution'
   | 'compilation-handoff'
@@ -482,6 +483,16 @@ export function reviewSnapshot(session: Session): ReviewSnapshot {
       count: omitted,
       message: `${plural(omitted, 'source page')} deliberately or accidentally differs from its imported source`,
       pageIds: []
+    })
+  }
+  const cropped = session.pages.filter((page) => page.crop || page.evidenceOrigin?.kept)
+  if (cropped.length) {
+    readiness.push({
+      kind: 'cropped-pages',
+      level: 'advisory',
+      count: cropped.length,
+      message: `${plural(cropped.length, 'page')} cropped. The hidden part is still inside the file and can be brought back by whoever receives it. Cropping is not redaction`,
+      pageIds: cropped.map((page) => page.id)
     })
   }
   if (statuses.unset) {

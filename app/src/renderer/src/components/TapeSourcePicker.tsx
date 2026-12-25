@@ -47,7 +47,7 @@ export function TapeSourcePicker({ session, defaultPageId, onPick, onCancel }: {
       .catch((error) => { if (live) setMessage(error instanceof Error ? error.message : 'Source unavailable') })
       .finally(() => { if (live) setLoading(false) })
     return () => { live = false }
-  }, [pageId, page?.rotate, page?.index, source?.path, source?.fingerprint?.sha256, identity?.fingerprint, identity?.sourceIndex])
+  }, [pageId, page?.rotate, page?.crop, page?.index, source?.path, source?.fingerprint?.sha256, identity?.fingerprint, identity?.sourceIndex])
 
   const visible = useMemo(() => items.filter((candidate) =>
     `${candidate.source.text} ${candidate.context}`.toLowerCase().includes(query.toLowerCase())), [items, query])

@@ -15,11 +15,13 @@ import {
   WORKSPACE_TABS,
   type DocumentIntelligenceClient,
   type HighlightBox,
-  type TableCorrectionConfig,
   type ThemeMode,
   type WorkspacePreferences,
   type WorkspaceTabId,
 } from '../../../../shared/document-intelligence/types';
+import type { CorrectedTableArgs } from '../../../../shared/document-intelligence/mcp-contracts';
+import { formatDocIntelError } from '../../../../shared/document-intelligence/error-messages';
+import type { BinderPageOriginal } from '../../edit-copy-original';
 import {
   InteractiveTableCorrector,
   createInitialTableEditorState,
@@ -38,11 +40,6 @@ import {
 import type { ExtractedCellInput } from './tape-bridge';
 import { parseTapeColumnsDraft } from './tape-column-selection';
 
-const SAMPLE_TABLE: string[][] = [
-  ['Account', '2024', '2025'],
-  ['Revenue', '$310,400.00', '$355,200.00'],
-];
-
 export interface NativeBinderTapeSummary {
   id: string;
   title: string;
@@ -54,6 +51,7 @@ export interface NativeBinderTapeSummary {
 
 export interface DocumentIntelligenceWorkspaceProps {
   client: DocumentIntelligenceClient;
+  binderPage?: BinderPageOriginal | null;
   initialFilePath?: string;
   initialTab?: WorkspaceTabId;
   initialTheme?: ThemeMode;
@@ -94,6 +92,22 @@ function loadPreferences(fallbackTheme: ThemeMode): WorkspacePreferences {
   } catch {
     return { ...DEFAULT_PREFS, theme: fallbackTheme };
   }
+}
+
+/** One plain line for each file in a batch. */
+function batchItemText(item: any): string {
+  const name = String(item?.fileName || 'File');
+  if (item?.status === 'failed') return `${name}: ${formatDocIntelError(item.error, 'This file could not be processed.')}`;
+  if (item?.status === 'cancelled') return `${name}: canceled`;
+  const r = item?.result?.cached ?? item?.result ?? {};
+  const count = (n: unknown, one: string, many: string): string[] =>
+    typeof n === 'number' ? [`${n} ${n === 1 ? one : many}`] : [];
+  const parts = [
+    ...count(r.tableCount, 'table', 'tables'),
+    ...count(r.discrepancyCount, 'difference to check', 'differences to check'),
+    ...count(r.groupCount, 'document', 'documents'),
+  ];
+  return `${name}: done${parts.length ? `, ${parts.join(', ')}` : ''}`;
 }
 
 const THEME_TOKENS: Record<ThemeMode, Record<string, string>> = {
@@ -137,6 +151,7 @@ const THEME_TOKENS: Record<ThemeMode, Record<string, string>> = {
 
 export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspaceProps> = ({
   client,
+  binderPage = null,
   initialFilePath = '',
   initialTab = 'overview',
   initialTheme = 'light',
@@ -158,8 +173,13 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
   const [busy, setBusy] = useState<boolean>(false);
   const [progressPct, setProgressPct] = useState<number>(0);
   const [statusMessage, setStatusMessage] = useState<string>('Ready — 100% local offline processing');
+  const [sourceNotice, setSourceNotice] = useState<string>('');
   const abortRef = useRef<AbortController | null>(null);
   const lastFocusedRef = useRef<HTMLElement | null>(null);
+  const choiceSeqRef = useRef<number>(0);
+  const initialBinderPageRef = useRef<BinderPageOriginal | null>(binderPage);
+  const clientRef = useRef<DocumentIntelligenceClient>(client);
+  clientRef.current = client;
 
   // Workspace data states
   const [analysis, setAnalysis] = useState<any>(null);
@@ -171,11 +191,16 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
   const [taxData, setTaxData] = useState<any>(null);
   const [separationData, setSeparationData] = useState<any>(null);
   const [workpaperData, setWorkpaperData] = useState<any>(null);
-  const [auditData, setAuditData] = useState<any>(null);
+  const [ocrQuality, setOcrQuality] = useState<any>(null);
+  /** The last tool and how it ended, for checks that drive this screen. */
+  const [toolState, setToolState] = useState<string>('');
   const [batchData, setBatchData] = useState<any>(null);
+  const [batchNotice, setBatchNotice] = useState<{ text: string; error: boolean } | null>(null);
   // DI-002 Export lifecycle state (explicit destination, consistent overwrite, stale-preview invalidation)
   const [conversionOut, setConversionOut] = useState<any>(null);
   const [exportFormat, setExportFormat] = useState<string>('xlsx');
+  // B26 What the Excel export holds: the whole document read again from the PDF, or the table as corrected on screen.
+  const [exportSource, setExportSource] = useState<'document' | 'table'>('document');
   const [excelProfile, setExcelProfile] = useState<string>('editable_accounting');
   const [exportDestPath, setExportDestPath] = useState<string>('');
   const [exportDestExists, setExportDestExists] = useState<boolean>(false);
@@ -190,12 +215,11 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
   const [ocrEditWordId, setOcrEditWordId] = useState<string>('');
   const [ocrEditText, setOcrEditText] = useState<string>('');
   const [editableMatrix, setEditableMatrix] = useState<string[][]>([]);
-  const [savedTableCfgMsg, setSavedTableCfgMsg] = useState<string>('');
-  const [selectedPipeline, setSelectedPipeline] = useState<string>('bank_statements_to_recon');
   // DI-006 The one table every native tape transfer reads: the extraction it was
   // loaded from (bound to file and binder page) and the editor's current state.
   const [tableBaseline, setTableBaseline] = useState<ExtractedTableBaseline | null>(null);
   const [tableEditor, setTableEditor] = useState<{ key: string; state: TableEditorState } | null>(null);
+  const [keptTable, setKeptTable] = useState<TrackedTableConfig | null>(null);
   const extractionSeqRef = useRef<number>(0);
   const filePathRef = useRef<string>(filePath);
   filePathRef.current = filePath;
@@ -211,22 +235,77 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
     setTablesData(null);
     setTableBaseline(null);
     setTableEditor(null);
+    setKeptTable(null);
     setEditableMatrix([]);
-    setSavedTableCfgMsg('');
     setWorkpaperData(null);
+    setExportSource('document');
+    setConversionOut(null);
     setTransferNotice(notice ? { text: notice, error: false } : null);
   }, []);
 
-  const switchDocument = (nextPath: string) => {
+  // Choosing the same PDF again changes neither its path nor the page, and still needs a new picture.
+  const [timesOpened, setTimesOpened] = useState(0);
+  const switchDocument = useCallback((nextPath: string, nextPageIndex = 0) => {
+    // Nothing read from the last document may show under this one, a late answer included.
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+      setBusy(false);
+      setProgressPct(0);
+    }
     setFilePath(nextPath);
-    setPageIndex(0);
+    setPageIndex(nextPageIndex);
+    setPagePng('');
+    setTimesOpened((n) => n + 1);
     setHighlight(null);
+    setAnalysis(null);
+    setOcrData(null);
+    setOcrEditWordId('');
+    setOcrEditText('');
+    setFinancialData(null);
+    setTaxData(null);
+    setSeparationData(null);
+    setLastExportedPath('');
+    setOcrQuality(null);
+    setBatchData(null);
+    setBatchNotice(null);
     setConversionOut(null);
     setExportDestPath('');
     setExportDestExists(false);
     setExportError('');
     clearLoadedTable();
-  };
+  }, [clearLoadedTable]);
+
+  useEffect(() => {
+    const initial = initialBinderPageRef.current;
+    if (!initial) return;
+    if (!initial.available) {
+      setSourceNotice(initial.reason);
+      setStatusMessage(initial.reason);
+      return;
+    }
+    const openOriginal = clientRef.current.openOriginal;
+    if (!openOriginal) return;
+    const seq = ++choiceSeqRef.current;
+    setSourceNotice('');
+    setStatusMessage(`Opening ${initial.name}…`);
+    void (async () => {
+      try {
+        const opened = await openOriginal(initial.request);
+        if (seq !== choiceSeqRef.current) return;
+        switchDocument(opened.path, opened.pageIndex);
+        setStatusMessage(`Loaded ${opened.name} (page ${opened.pageIndex + 1})`);
+      } catch (err) {
+        if (seq !== choiceSeqRef.current) return;
+        const plain = formatDocIntelError(err);
+        setSourceNotice(plain);
+        setStatusMessage(plain);
+      }
+    })();
+    return () => {
+      choiceSeqRef.current += 1;
+    };
+  }, [switchDocument]);
 
   // A table extracted while another binder page was active is never reused.
   useEffect(() => {
@@ -250,6 +329,31 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
       pageIndex: tableBaseline.pageIndex,
       headerRowCount: tableBaseline.headerRowCount,
     }).config;
+  };
+
+  /** The table on screen, bound to the document it was read from. Null when there is nothing real to export. */
+  const tableForExport = (): CorrectedTableArgs | null => {
+    if (!tableBaseline || tableBaseline.filePath !== filePath || tableBaseline.binderPageId !== activeBinderPageId) return null;
+    const config = currentTableConfig();
+    if (!config) return null;
+    return {
+      matrix: config.matrix,
+      header_row_count: config.headerRowCount,
+      subtotal_rows: config.subtotalRows ?? [],
+      column_periods: { ...config.columnPeriods },
+      page_index: tableBaseline.pageIndex,
+    };
+  };
+
+  const chooseExportSource = (next: 'document' | 'table') => {
+    setExportSource(next);
+    if (next === 'table') setExportFormat('xlsx');
+    setExportDestPath('');
+    setExportDestExists(false);
+    setExportOverwrite(false);
+    setConversionOut(null);
+    setExportError('');
+    setLastExportedPath('');
   };
 
   /** Shared by Tables Send and Workpapers Create / Append: same table, same conversion. */
@@ -299,9 +403,9 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
       if (!targetPath) return;
       try {
         const dataUrl = await client.renderPagePngDataUrl(targetPath, pIdx);
-        setPagePng(dataUrl);
+        if (filePathRef.current === targetPath) setPagePng(dataUrl);
       } catch {
-        setPagePng('');
+        if (filePathRef.current === targetPath) setPagePng('');
       }
     },
     [client],
@@ -311,7 +415,7 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
     if (filePath) {
       void loadPreview(filePath, pageIndex);
     }
-  }, [filePath, pageIndex, loadPreview]);
+  }, [filePath, pageIndex, timesOpened, loadPreview]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -349,32 +453,80 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
     }
   };
 
-  const runTool = async (tool: string, args: Record<string, unknown>, onSuccess: (res: any) => void) => {
+  const runTool = async (
+    tool: string,
+    args: Record<string, unknown>,
+    onSuccess: (res: any) => void,
+    onError?: (plainMessage: string) => void,
+  ) => {
     abortRef.current?.abort();
     const ctrl = new AbortController();
     abortRef.current = ctrl;
     setBusy(true);
     setProgressPct(25);
-    setStatusMessage(`Running ${tool}...`);
+    setStatusMessage('Working…');
+    setToolState(`${tool}:running`);
     try {
       const env: any = await client.invokeTool(tool, args, ctrl.signal);
       if (ctrl.signal.aborted) return;
       setProgressPct(100);
-      if (!env.ok) {
-        setStatusMessage(`Error [${env.error?.code || 'ERR'}]: ${env.error?.message || 'Unknown error'}`);
+      if (!env?.ok) {
+        const plain = formatDocIntelError(env?.error);
+        setStatusMessage(plain);
+        setToolState(`${tool}:failed`);
+        onError?.(plain);
       } else {
+        setStatusMessage('Done.');
+        setToolState(`${tool}:done`);
         onSuccess(env.result);
-        setStatusMessage(`Completed ${tool}`);
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       if (!ctrl.signal.aborted) {
-        setStatusMessage(`Bridge error: ${err?.message || String(err)}`);
+        const plain = formatDocIntelError(err);
+        setStatusMessage(plain);
+        setToolState(`${tool}:failed`);
+        onError?.(plain);
       }
     } finally {
       if (abortRef.current === ctrl) {
         abortRef.current = null;
         setBusy(false);
       }
+    }
+  };
+
+  /** B27 A batch run writes only where the person just chose. Cancelling writes nothing. */
+  const runBatch = async (recipe: 'accounting' | 'tax_organizer') => {
+    if (!client.chooseOutputFolder || !filePath) return;
+    const requestedPath = filePath;
+    setBatchNotice(null);
+    setBatchData(null);
+    try {
+      const folder = await client.chooseOutputFolder();
+      if (!folder) {
+        setBatchNotice({ text: 'Canceled. No batch files were written.', error: false });
+        return;
+      }
+      if (filePathRef.current !== requestedPath) {
+        setBatchNotice({ text: 'The document changed while you were choosing a folder. Run the batch again.', error: true });
+        return;
+      }
+      await runTool(
+        'document_batch_submit',
+        { paths: [requestedPath], recipe, output_dir: folder.path },
+        (res) => {
+          setBatchData(res);
+          const failed = (res?.summary?.items || []).filter((item: any) => item.status === 'failed').length;
+          setBatchNotice(
+            failed
+              ? { text: `${failed} ${failed === 1 ? 'file' : 'files'} could not be processed. Anything written is in ${folder.path}`, error: true }
+              : { text: `Batch files are in ${folder.path}`, error: false },
+          );
+        },
+        (plain) => setBatchNotice({ text: plain, error: true }),
+      );
+    } catch (err) {
+      setBatchNotice({ text: formatDocIntelError(err), error: true });
     }
   };
 
@@ -408,17 +560,6 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
     cursor: 'pointer',
     fontWeight: 600,
     fontSize: 13,
-  };
-
-  const handleSaveTableConfig = (cfg: TableCorrectionConfig) => {
-    setSavedTableCfgMsg(`Table config ${cfg.tableId} ready (${cfg.matrix.length} rows, ${cfg.headerRowCount} header rows)`);
-    if (filePath) {
-      void runTool(
-        'document_tables_save_config',
-        { path: filePath, output_path: `${filePath}.table_config.json`, config: cfg, preview_only: true },
-        () => setSavedTableCfgMsg(`Preview issued to save config for ${cfg.tableId}`),
-      );
-    }
   };
 
   const renderActiveWorkspace = () => {
@@ -459,10 +600,24 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
               >
                 Run Local OCR
               </button>
-              <button style={btnStyle} disabled={busy || !filePath} onClick={() => void runTool('document_ocr_quality_report', { path: filePath }, setOcrData)}>
+              <button style={btnStyle} disabled={busy || !filePath} onClick={() => void runTool('document_ocr_quality_report', { path: filePath }, setOcrQuality)}>
                 OCR Quality Audit
               </button>
             </div>
+            {Array.isArray(ocrQuality?.quality) && (
+              <div data-testid="ocr-quality" style={{ fontSize: 12, marginBottom: 10 }}>
+                <strong>Quality of the recognized text</strong>
+                <ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>
+                  {ocrQuality.quality.map((q: any) => (
+                    <li key={q.pageNumber}>
+                      Page {q.pageNumber}: average confidence {q.averageConfidence}%, {q.suspiciousWordCount}{' '}
+                      {q.suspiciousWordCount === 1 ? 'word' : 'words'} to check, {q.unrecognizedRegionCount}{' '}
+                      {q.unrecognizedRegionCount === 1 ? 'area' : 'areas'} not read
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
             {ocrData?.pages?.items && (
               <div style={{ maxHeight: 260, overflowY: 'auto', fontSize: 12 }}>
                 {ocrData.pages.items.map((pg: any) => (
@@ -543,9 +698,11 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
                       setTransferNotice({ text: 'A table extraction for a previous document or page finished late and was discarded.', error: false });
                       return;
                     }
+                    // A new extraction drops the old correction and any export prepared from it.
+                    chooseExportSource('document');
                     setTablesData(res);
                     setTableEditor(null);
-                    setSavedTableCfgMsg('');
+                    setKeptTable(null);
                     const baseline = baselineFromExtractedTable(res?.tables?.items?.[0], {
                       key: `${requestedPath}#${seq}`,
                       filePath: requestedPath,
@@ -564,36 +721,36 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
                 Extract Tables
               </button>
             </div>
-            {savedTableCfgMsg && <div style={{ fontSize: 12, color: colors.ok, marginBottom: 6 }}>{savedTableCfgMsg}</div>}
             {transferNotice && (
               <div role={transferNotice.error ? 'alert' : 'status'} style={{ fontSize: 12, color: transferNotice.error ? colors.danger : colors.ok, marginBottom: 6 }}>
                 {transferNotice.text}
               </div>
             )}
             {!tableBaseline && (
-              <div style={{ fontSize: 12, color: colors.muted, marginBottom: 6 }}>
-                Sample table shown. Extract tables from the current document before sending figures to a native tape.
+              <div data-testid="table-empty-state" style={{ fontSize: 13, color: colors.muted, margin: '12px 0' }}>
+                {filePath
+                  ? 'No table yet. Select Extract Tables to read one from this document.'
+                  : 'No table yet. Choose a document, then select Extract Tables.'}
               </div>
             )}
-            <InteractiveTableCorrector
-              key={tableBaseline ? tableBaseline.key : 'sample'}
-              initialMatrix={tableBaseline ? tableBaseline.matrix : SAMPLE_TABLE}
-              initialState={tableBaseline && tableEditor?.key === tableBaseline.key ? tableEditor.state : undefined}
-              tableId={tableBaseline?.tableId}
-              headerRowCount={tableBaseline?.headerRowCount}
-              pageIndex={tableBaseline ? tableBaseline.pageIndex : pageIndex}
+            {tableBaseline && <InteractiveTableCorrector
+              key={tableBaseline.key}
+              initialMatrix={tableBaseline.matrix}
+              initialState={tableEditor?.key === tableBaseline.key ? tableEditor.state : undefined}
+              tableId={tableBaseline.tableId}
+              headerRowCount={tableBaseline.headerRowCount}
+              pageIndex={tableBaseline.pageIndex}
               colors={colors}
               onStateChange={(state) => {
-                if (tableBaseline) setTableEditor({ key: tableBaseline.key, state });
+                setTableEditor({ key: tableBaseline.key, state });
+                // A preview made from an earlier version of the table no longer matches it.
+                if (exportSource === 'table') setConversionOut(null);
               }}
-              onSaveConfig={handleSaveTableConfig}
+              keptVersion={keptTable}
+              onKeepVersion={setKeptTable}
               onHighlightBbox={(box, label) => setHighlight({ pageIndex, box, label })}
               onSendColumnToTape={(colIdx, mat, config) => {
                 setTapeSelectedColsDraft(String(colIdx));
-                if (!tableBaseline) {
-                  notifyTransfer('This is a sample table. Extract tables from the current document before sending figures to a native tape.', true);
-                  return;
-                }
                 setEditableMatrix(mat);
                 if (!createNativeTapeFromCurrentTable([colIdx], `Table Col ${colIdx + 1}`, config)) {
                   setActiveTab('workpapers');
@@ -601,11 +758,11 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
               }}
               onExportCorrectedTable={(cfg) => {
                 setEditableMatrix(cfg.matrix);
-                setExportFormat('xlsx');
+                chooseExportSource('table');
                 setActiveTab('conversion');
-                setStatusMessage(`Prepared corrected table (${cfg.matrix.length} rows) for export.`);
+                setStatusMessage(`Ready to export the table as shown (${cfg.matrix.length} rows). Choose a destination.`);
               }}
-            />
+            />}
           </div>
         );
 
@@ -642,11 +799,17 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
         );
 
       case 'conversion': {
-        const effectiveOutputPath = exportDestPath || (filePath ? `${filePath}.out.${exportFormat}` : '');
+        const effectiveOutputPath = exportDestPath || (!client.chooseSave && filePath ? `${filePath}.out.${exportFormat}` : '');
         const useExcelSpecialist = exportFormat === 'xlsx';
+        const shownTable = tableForExport();
+        const exportingTable = exportSource === 'table' && shownTable !== null;
+        const shownConfig = shownTable ? currentTableConfig() : null;
+        const tableWasCorrected = Boolean(
+          tableBaseline && shownConfig && tableDiffersFromExtraction(tableBaseline, shownConfig));
+        const tableArgs = exportingTable ? { corrected_table: shownTable } : { profile: excelProfile };
         const exportTool = useExcelSpecialist ? 'document_export_excel' : 'document_export_universal';
         const baseExportArgs: Record<string, unknown> = useExcelSpecialist
-          ? { path: filePath, profile: excelProfile, output_path: effectiveOutputPath, overwrite: exportOverwrite }
+          ? { path: filePath, ...tableArgs, output_path: effectiveOutputPath, overwrite: exportOverwrite }
           : { path: filePath, format: exportFormat, output_path: effectiveOutputPath, overwrite: exportOverwrite };
         const invalidateExportPreview = () => {
           setConversionOut(null);
@@ -658,7 +821,7 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
           try {
             const base = filePath ? filePath.replace(/\.[^./\\]+$/, '') : 'export';
             const picked = await client.chooseSave({
-              suggestedName: `${base.split(/[\\/]/).pop() || 'export'}.${exportFormat}`,
+              suggestedName: `${base.split(/[\\/]/).pop() || 'export'}${exportingTable ? ' table' : ''}.${exportFormat}`,
               format: exportFormat,
               sourcePath: filePath,
             });
@@ -667,8 +830,8 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
               setExportDestExists(Boolean(picked.exists));
               if (!picked.exists) setExportOverwrite(false);
             }
-          } catch (err: any) {
-            setExportError(err?.message || String(err));
+          } catch (err: unknown) {
+            setExportError(formatDocIntelError(err));
           }
         };
         const runPreviewExport = () => {
@@ -689,6 +852,7 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
               setConversionOut(res);
               setExportError('');
             },
+            (plain) => setExportError(plain),
           );
         };
         const runConfirmExport = () => {
@@ -698,7 +862,7 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
           const confirmArgs: Record<string, unknown> = useExcelSpecialist
             ? {
                 path: filePath,
-                profile: excelProfile,
+                ...tableArgs,
                 output_path: conversionOut.plannedOutput,
                 overwrite: Boolean(conversionOut.overwrite),
                 confirm_token: conversionOut.confirmToken,
@@ -719,6 +883,7 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
               setLastExportedPath(String(written || ''));
               setExportError('');
             },
+            (plain) => setExportError(plain),
           );
         };
 
@@ -728,10 +893,29 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
             <p style={{ fontSize: 12, color: colors.muted }}>
               Original source PDF is strictly preserved (never modified in place). Preview binds destination, format, profile, and overwrite choice to a single-use token.
             </p>
+            {shownTable && (
+              <fieldset style={{ border: `1px solid ${colors.border}`, borderRadius: 4, padding: 8, marginBottom: 10, fontSize: 12 }}>
+                <legend>What to export</legend>
+                <label style={{ display: 'block', marginBottom: 4 }}>
+                  <input type="radio" name="docintel-export-source" checked={!exportingTable} disabled={busy} onChange={() => chooseExportSource('document')} />{' '}
+                  Whole document, read from the PDF
+                </label>
+                <label style={{ display: 'block' }}>
+                  <input type="radio" name="docintel-export-source" checked={exportingTable} disabled={busy} onChange={() => chooseExportSource('table')} />{' '}
+                  Only the table on the Table Extraction tab, exactly as shown (Excel)
+                </label>
+                {!exportingTable && tableWasCorrected && (
+                  <div role="status" style={{ color: colors.warn, marginTop: 6 }}>
+                    Your table corrections are not in this export.
+                  </div>
+                )}
+              </fieldset>
+            )}
             <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 10 }}>
               <select
                 aria-label="Export format"
                 value={exportFormat}
+                disabled={exportingTable}
                 onChange={(e) => {
                   const nextFmt = e.target.value;
                   setExportFormat(nextFmt);
@@ -745,7 +929,7 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
                   <option key={f} value={f}>{f.toUpperCase()}</option>
                 ))}
               </select>
-              {useExcelSpecialist && (
+              {useExcelSpecialist && !exportingTable && (
                 <select
                   aria-label="Excel accounting profile"
                   value={excelProfile}
@@ -822,7 +1006,19 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
                 <button
                   type="button"
                   style={btnStyle}
-                  onClick={() => void client.revealFile?.(lastExportedPath)}
+                  onClick={() =>
+                    void client.revealFile?.(lastExportedPath).then((res) => {
+                      if (res && !res.ok) {
+                        const plain = formatDocIntelError(res.error);
+                        setExportError(plain);
+                        setStatusMessage(plain);
+                      }
+                    }).catch((err) => {
+                      const plain = formatDocIntelError(err);
+                      setExportError(plain);
+                      setStatusMessage(plain);
+                    })
+                  }
                 >
                   Reveal Exported File
                 </button>
@@ -839,7 +1035,12 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
                 Saved successfully to <code>{lastExportedPath}</code> (source document unchanged).
               </div>
             )}
-            {conversionOut && <pre style={{ fontSize: 11, overflowX: 'auto' }}>{JSON.stringify(conversionOut, null, 2)}</pre>}
+            {conversionOut?.confirmToken && (
+              <div role="status" data-testid="export-plan" style={{ fontSize: 12 }}>
+                Ready to save {String(conversionOut.outputFormat || exportFormat).toUpperCase()} to <code>{conversionOut.plannedOutput}</code>
+                {conversionOut.overwrite ? ', replacing the file there' : ''}. Nothing is written until you confirm.
+              </div>
+            )}
           </div>
         );
       }
@@ -848,15 +1049,29 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
         return (
           <div style={panelStyle} data-workspace="batch" role="tabpanel">
             <h3>Industrial Batch Processing &amp; Crash-Safe Queue</h3>
+            <p style={{ fontSize: 12, color: colors.muted }}>
+              Each run asks where to save, then writes its files to a new folder there.
+            </p>
             <div style={{ display: 'flex', gap: 8 }}>
-              <button style={btnStyle} disabled={busy || !filePath} onClick={() => void runTool('document_batch_submit', { paths: [filePath], recipe: 'accounting' }, setBatchData)}>
+              <button style={btnStyle} disabled={busy || !filePath || !client.chooseOutputFolder} onClick={() => void runBatch('accounting')}>
                 Run Accounting Pipeline Recipe
               </button>
-              <button style={btnStyle} disabled={busy || !filePath} onClick={() => void runTool('document_batch_submit', { paths: [filePath], recipe: 'tax_organizer' }, setBatchData)}>
+              <button style={btnStyle} disabled={busy || !filePath || !client.chooseOutputFolder} onClick={() => void runBatch('tax_organizer')}>
                 Run Tax Organizer Recipe
               </button>
             </div>
-            {batchData && <pre style={{ fontSize: 11, marginTop: 10, overflowX: 'auto' }}>{JSON.stringify(batchData, null, 2)}</pre>}
+            {batchNotice && (
+              <div role={batchNotice.error ? 'alert' : 'status'} style={{ fontSize: 12, marginTop: 8, color: batchNotice.error ? colors.danger : colors.ok }}>
+                {batchNotice.text}
+              </div>
+            )}
+            {Array.isArray(batchData?.summary?.items) && (
+              <ul data-testid="batch-result" style={{ fontSize: 12, marginTop: 8, paddingLeft: 18 }}>
+                {batchData.summary.items.map((item: any) => (
+                  <li key={item.itemId}>{batchItemText(item)}</li>
+                ))}
+              </ul>
+            )}
           </div>
         );
 
@@ -876,16 +1091,6 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
                 ))}
               </ul>
             )}
-          </div>
-        );
-
-      case 'templates':
-        return (
-          <div style={panelStyle} data-workspace="templates" role="tabpanel">
-            <h3>Multi-Page Accounting Extraction Template Designer &amp; Drift Guard</h3>
-            <p style={{ fontSize: 13, color: colors.muted }}>
-              Supports multi-page anchors, version migration, template diffing, and strict layout-drift refusal (&gt; 8% anchor shift).
-            </p>
           </div>
         );
 
@@ -927,7 +1132,7 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
             return;
           }
           const selectedCols = tapeColumns.cols;
-          const title = tableBaseline?.tableId ? `Table ${tableBaseline.tableId}` : 'DocIntel Footing';
+          const title = tableBaseline ? `Table, page ${tableBaseline.pageIndex + 1}` : 'Footing';
           if (createNativeTapeFromCurrentTable(selectedCols, title)) return;
           if (!filePath) return;
           // The engine tape reads the original file, not the edited table, so it
@@ -1039,72 +1244,32 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
                 </ul>
               </div>
             )}
-            {workpaperData && <pre style={{ fontSize: 11, marginTop: 10, overflowX: 'auto' }}>{JSON.stringify(workpaperData, null, 2)}</pre>}
-          </div>
-        );
-      }
-
-      case 'pipelines':
-        return (
-          <div style={panelStyle} data-workspace="pipelines" role="tabpanel">
-            <h3>8 Configurable Local Accounting Automation Pipelines</h3>
-            <select
-              aria-label="Accounting pipeline"
-              value={selectedPipeline}
-              onChange={(e) => setSelectedPipeline(e.target.value)}
-              style={{ padding: 6, borderRadius: 4, border: `1px solid ${colors.border}`, background: colors.bg, color: colors.text, marginRight: 8 }}
-            >
-              <option value="bank_statements_to_recon">Bank Statements -&gt; Reconciliation Workbook</option>
-              <option value="tax_package_to_indexed_binder">Tax Package -&gt; Indexed Binder &amp; Summary</option>
-              <option value="financial_statements_to_cross_footed_workpapers">Financial Statements -&gt; Cross-Footed Workpapers</option>
-              <option value="invoices_to_excel">Invoices &amp; Receipts -&gt; Categorized Excel</option>
-              <option value="general_ledger_to_support_index">General Ledger -&gt; Support Document Index</option>
-              <option value="depreciation_to_asset_register">Depreciation Schedule -&gt; Fixed Asset Register</option>
-              <option value="brokerage_to_transaction_inventory">Brokerage Statement -&gt; Transaction Inventory</option>
-              <option value="prior_vs_current_variance_analysis">Prior vs Current Period -&gt; Variance Analysis</option>
-            </select>
-            <span style={{ fontSize: 12, color: colors.muted }}>Preview + explicit approval enforced before writing files.</span>
-          </div>
-        );
-
-      case 'reconcile':
-        return (
-          <div style={panelStyle} data-workspace="reconcile" role="tabpanel">
-            <h3>Period Variance, Missing Periods &amp; Carryforward Reconciliation</h3>
-            <p style={{ fontSize: 13, color: colors.muted }}>
-              Screens prior-period vs current-period balances, beginning-to-ending carryforwards, and material variances.
-            </p>
-          </div>
-        );
-
-      case 'collaboration':
-        return (
-          <div style={panelStyle} data-workspace="collaboration" role="tabpanel">
-            <h3>Human &amp; Agent Collaborative Review</h3>
-            <p style={{ fontSize: 13, color: colors.muted }}>
-              All AI proposals remain editable, auditable, and strictly separated from human sign-off (`AGENT_CANNOT_IMPERSONATE_HUMAN`).
-            </p>
-          </div>
-        );
-
-      case 'history':
-        return (
-          <div style={panelStyle} data-workspace="history" role="tabpanel">
-            <h3>Extraction Audit Trail &amp; Correction History</h3>
-            <button style={btnStyle} disabled={busy} onClick={() => void runTool('document_extraction_audit', { limit: 50 }, setAuditData)}>
-              Refresh Audit Log
-            </button>
-            {auditData?.items && (
-              <ul style={{ marginTop: 10, fontSize: 12, maxHeight: 260, overflowY: 'auto' }}>
-                {auditData.items.map((a: any) => (
-                  <li key={a.auditId}>
-                    <code>{a.timestampUtc}</code> — <strong>{a.toolName}</strong> [{a.status}] {a.summary}
-                  </li>
-                ))}
-              </ul>
+            {workpaperData?.computedTotal !== undefined && (
+              <div data-testid="engine-tape" style={{ fontSize: 12, marginTop: 10 }}>
+                <strong>{workpaperData.title}</strong>: {(workpaperData.items || []).length} lines, total {workpaperData.computedTotal}
+                {workpaperData.targetTotal != null && `, printed total ${workpaperData.targetTotal}, difference ${workpaperData.variance}`}
+              </div>
+            )}
+            {Array.isArray(workpaperData?.exceptions) && (
+              <div data-testid="open-exceptions" style={{ fontSize: 12, marginTop: 10 }}>
+                <strong>
+                  {workpaperData.totalOpenExceptions === 0
+                    ? 'No open exceptions were found.'
+                    : `${workpaperData.totalOpenExceptions} open ${workpaperData.totalOpenExceptions === 1 ? 'exception' : 'exceptions'}`}
+                </strong>
+                <ul style={{ margin: '4px 0 0', paddingLeft: 18 }}>
+                  {workpaperData.exceptions.map((e: any) => (
+                    <li key={e.exceptionId}>
+                      {e.summary}
+                      {e.difference != null && ` (difference ${e.difference})`}
+                    </li>
+                  ))}
+                </ul>
+              </div>
             )}
           </div>
         );
+      }
 
       case 'settings':
         return (
@@ -1176,7 +1341,7 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
             {prefs.navCollapsed ? '»' : '«'}
           </button>
           <strong style={{ fontSize: 16 }}>LedgerPDF Document Intelligence</strong>
-          <span role="status" aria-live="polite" style={{ fontSize: 12, color: colors.muted }}>
+          <span role="status" aria-live="polite" data-tool-state={toolState} style={{ fontSize: 12, color: colors.muted }}>
             {statusMessage}
           </span>
           {busy && (
@@ -1195,14 +1360,22 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
               style={btnStyle}
               disabled={busy}
               onClick={async () => {
-                const picked = await client.chooseFile?.();
-                if (picked?.path) {
-                  switchDocument(picked.path);
+                const seq = ++choiceSeqRef.current;
+                try {
+                  const picked = await client.chooseFile?.();
+                  if (seq !== choiceSeqRef.current || !picked?.path) return;
+                  setSourceNotice('');
+                  switchDocument(picked.path, 0);
                   setStatusMessage(`Selected ${picked.name}`);
+                } catch (err) {
+                  if (seq !== choiceSeqRef.current) return;
+                  const plain = formatDocIntelError(err);
+                  setSourceNotice(plain);
+                  setStatusMessage(plain);
                 }
               }}
             >
-              Choose Document…
+              {filePath ? 'Choose a different PDF…' : 'Choose Document…'}
             </button>
           )}
           {availableDemoFiles.length > 0 && (
@@ -1239,6 +1412,21 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
           )}
         </div>
       </header>
+
+      {sourceNotice && (
+        <div
+          role="status"
+          style={{
+            padding: '8px 16px',
+            background: colors.surface,
+            borderBottom: `1px solid ${colors.border}`,
+            fontSize: 13,
+            color: colors.warn,
+          }}
+        >
+          {sourceNotice}
+        </div>
+      )}
 
       <div
         style={{

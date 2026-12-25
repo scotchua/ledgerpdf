@@ -471,7 +471,7 @@ def searchable_copy_batch(command):
     target = command.get('output_path')
     if not isinstance(target, str):
         _refuse('WRITE_FAILED', 'Choose a new output PDF path.')
-    data, digest = _snapshot(command.get('path'))
+    data, digest = _snapshot(command.get('path'), command.get('expected_sha256'))
     with _open_pdf(data) as pdf:
         labels = _labels(pdf)
         page_count = len(labels)

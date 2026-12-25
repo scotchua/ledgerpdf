@@ -88,6 +88,10 @@ export function createFormAuthorAdapter(): FormAuthorAdapter {
       if (!picked) return null
       return { sourceId: picked.sourceId, name: picked.name }
     },
+    async openOriginal(request) {
+      const opened = await window.wpt.formAuthorOpenOriginal(request)
+      return { sourceId: opened.sourceId, name: opened.name, pageIndex: opened.pageIndex }
+    },
     async inspectPage(sourceId, pageIndex) {
       let state = sources.get(sourceId)
       if (!state) { state = { seq: 0, page: null, preview: null }; sources.set(sourceId, state) }
