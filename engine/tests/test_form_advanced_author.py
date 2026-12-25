@@ -190,7 +190,7 @@ def test_author_all_six_kinds_metadata_tab_order_and_preservation(tmp_path):
     reader = pypdf.PdfReader(str(out))
     p_fields = reader.get_fields()
     assert p_fields["period_end"]["/V"] == "12/31/2025"
-    assert p_fields["doubled_rev"]["/V"] == "$25,000.00"
+    assert p_fields["doubled_rev"]["/V"] == "25000"
     assert p_fields["filing_status"]["/DV"] == "S"
     assert p_fields["reviewed"]["/V"] == "/Yes"
 
@@ -394,8 +394,8 @@ def test_author_defaults_and_calc_reopen_dv_and_blank_dropdown_i(tmp_path):
                        "preview_id": prev["preview_id"], "fields": fields, "output_path": str(out)})
     with pikepdf.open(out) as p:
         by_t = {str(f.T): f for f in p.Root.AcroForm.Fields}
-        assert str(by_t["a"].DV) == "$10.00"
-        assert str(by_t["tot"].V) == "$25.00"
+        assert str(by_t["a"].DV) == "10"
+        assert str(by_t["tot"].V) == "25"
         assert by_t["chk"].DV == Name("/Yes")
         assert str(by_t["dd_def"].DV) == "B" and list(by_t["dd_def"].I) == [1]
         assert list(by_t["dd_blank"].I) == []
@@ -513,13 +513,13 @@ def test_saved_pdf_aa_c_transitive_closure_branching_unrelated_and_unsafe_arithm
 
         # Saved LedgerPDF Decimal results and /DV defaults are unchanged.
         expected_v = {
-            "a": "$10.00", "s1": "$30.00", "s2": "$35.00", "s3": "$35.00", "f": "$70.00",
-            "t1": "$10.00", "t2": "$10.00", "t3": "1.6667", "u": "$3.75", "p": "$3.13",
-            "m1": "$9,000,000,000,000.00", "big": "$18,000,000,000,000.00",
+            "a": "10", "s1": "30", "s2": "35", "s3": "35", "f": "70",
+            "t1": "10", "t2": "10", "t3": "1.6667", "u": "3.75", "p": "3.13",
+            "m1": "9000000000000", "big": "18000000000000",
         }
         for name, value in expected_v.items():
             assert str(by_t[name].V) == value, name
-        assert str(by_t["x"].DV) == "$1.25" and str(by_t["e"].DV) == "$6.00"
+        assert str(by_t["x"].DV) == "1.25" and str(by_t["e"].DV) == "6"
 
         # LedgerPDF Decimal metadata still carries every calculation, including suppressed ones.
         meta = parse_ledger_calc_metadata(acro.LedgerCalc)
@@ -560,8 +560,8 @@ def test_saved_aa_c_gate_on_rotated_and_user_unit_pages_with_defaults(tmp_path, 
         assert _aa_c_js(by_t["tot"]) == 'AFSimple_Calculate("SUM", new Array("a", "b"));'
         assert _aa_c_js(by_t["s1"]) is None and _aa_c_js(by_t["r"]) is None
         assert [str(f.T) for f in acro.get(Name("/CO"), Array())] == ["tot"]
-        assert str(by_t["a"].DV) == "$10.00" and str(by_t["b"].DV) == "$20.00" and str(by_t["c"].DV) == "$7.00"
-        assert str(by_t["tot"].V) == "$30.00" and str(by_t["s1"].V) == "$7.00" and str(by_t["r"].V) == "$3.50"
+        assert str(by_t["a"].DV) == "10" and str(by_t["b"].DV) == "20" and str(by_t["c"].DV) == "7"
+        assert str(by_t["tot"].V) == "30" and str(by_t["s1"].V) == "7" and str(by_t["r"].V) == "3.5"
         mk = by_t["tot"].MK
         if rotation:
             assert int(mk.R) == rotation

@@ -1,140 +1,106 @@
-"""Live background Adobe Acrobat DC verifier for SIG-01 & SIG-02."""
+"""Live Acrobat checks for SIG-01 (damage is found) and SIG-02 (certificate signing keeps earlier signatures)."""
 
 from __future__ import annotations
 
-import argparse
-import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tempfile
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "engine"))
+from acrobat_driver import main, run
 
-from reportlab.lib.pagesizes import letter
-from reportlab.pdfgen import canvas
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.serialization import pkcs12
+from cryptography.x509.oid import NameOID
+from reportlab.pdfgen.canvas import Canvas
 
 from workpaper_engine.pdf_signatures import sign_pdf_copy
 
-ACROBAT_APP = "/Applications/Adobe Acrobat DC/Adobe Acrobat.app"
+PASSWORD = "made-up-test-only"  # for the throwaway certificate files written below
+# signatureValidate: 2 = changed or damaged, 3 = intact but the signer is not on this Mac's trusted list,
+# 4 = intact and trusted. A made-up certificate can only ever reach 3.
+READ = ("var o=[];for(var i=0;i<this.numFields;i++){var f=this.getField(this.getNthFieldName(i));"
+        "if(f.type=='signature'){var c=f.signatureValidate(),s=f.signatureInfo();"
+        "o.push([f.name,c,s.name||'']);}}return o;")
 
 
-def _osascript(script: str, timeout: int = 30) -> str:
-    proc = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=timeout)
-    if proc.returncode != 0:
-        raise RuntimeError(f"osascript failed ({proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}")
-    return proc.stdout.strip()
+def make_p12(path: Path, name: str) -> Path:
+    """A throwaway certificate file, the same kind of file a person signs with."""
+    now = datetime.now(timezone.utc)
+    key = rsa.generate_private_key(65537, 2048)
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
+    usage = dict.fromkeys(("key_encipherment", "data_encipherment", "key_agreement", "key_cert_sign",
+                           "crl_sign", "encipher_only", "decipher_only"), False)
+    cert = (x509.CertificateBuilder().subject_name(subject).issuer_name(subject).public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(days=1)).not_valid_after(now + timedelta(days=30))
+            .add_extension(x509.KeyUsage(digital_signature=True, content_commitment=True, **usage), critical=True)
+            .sign(key, hashes.SHA256()))
+    path.write_bytes(pkcs12.serialize_key_and_certificates(
+        name.encode(), key, cert, None, serialization.BestAvailableEncryption(PASSWORD.encode())))
+    return path
 
 
-def _acrobat_sig_inspect(in_pdf: Path) -> dict:
-    assert in_pdf.exists() and in_pdf.stat().st_size > 0
-    doc_name = in_pdf.name
-    js = (
-        "var out = []; "
-        "for (var i=0; i<this.numFields; i++) { "
-        "  var fn = this.getNthFieldName(i); "
-        "  var f = this.getField(fn); "
-        "  if (f && f.type === 'signature') { "
-        "    var st = -99; "
-        "    var info = {}; "
-        "    try { st = f.signatureValidate(); } catch (e) { st = -98; } "
-        "    try { info = f.signatureInfo() || {}; } catch (e) {} "
-        "    out.push({name: fn, validateCode: st, status: info.status || 0, statusText: info.statusText || '', nameInfo: info.name || ''}); "
-        "  } "
-        "} "
-        "JSON.stringify({numFields: this.numFields, signatures: out});"
-    )
-    escaped_js = js.replace("\\", "\\\\").replace('"', '\\"')
-    script = f'''
-tell application "{ACROBAT_APP}"
-  set opened to false
-  try
-    open (POSIX file "{in_pdf}") invisible yes
-    set opened to true
-    set res to do script "{escaped_js}"
-    close (document "{doc_name}")
-    set opened to false
-    return res
-  on error errMsg number errNum
-    if opened then
-      try
-        close (document "{doc_name}")
-      end try
-    end if
-    error errMsg number errNum
-  end try
-end tell
-'''
-    return json.loads(_osascript(script, timeout=45))
+def _base(path: Path) -> Path:
+    canvas = Canvas(str(path), invariant=1)
+    canvas.drawString(72, 740, "Made-up engagement letter")
+    canvas.save()
+    return path
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--out", default="/tmp/ledgerpdf-gemini-delivery-prep-artifacts/acrobat_sig_results.json")
-    args = parser.parse_args()
-    out_json = Path(args.out)
-    out_json.parent.mkdir(parents=True, exist_ok=True)
-    report: dict = {"app": ACROBAT_APP, "tests": [], "passed": 0, "failed": 0}
+def _sign(src: Path, out: Path, name: str, field: str) -> Path:
+    p12 = make_p12(out.with_suffix(".p12"), name)
+    sign_pdf_copy({"path": str(src), "output_path": str(out), "certificate_path": str(p12),
+                   "certificate_password": PASSWORD, "field_name": field})
+    return out
 
-    count_str = _osascript(f'tell application "{ACROBAT_APP}" to count of documents', timeout=20)
-    if int(count_str) != 0:
-        report["status"] = "SKIPPED_PREEXISTING_DOCS"
-        report["reason"] = f"{count_str} pre-existing docs open"
-        out_json.write_text(json.dumps(report, indent=2))
-        print(json.dumps(report, indent=2))
-        return 2
 
-    with tempfile.TemporaryDirectory(prefix="lpdf-acrobat-sig-") as td:
-        d = Path(td)
-        base = d / "sig_base.pdf"
-        s1 = d / "sig_one.pdf"
-        s2 = d / "sig_two.pdf"
-        tampered = d / "sig_tampered.pdf"
-        c = canvas.Canvas(str(base), pagesize=letter)
-        c.drawString(72, 720, "Acrobat SIG-01/SIG-02 Dual Signature Verification — $45,000.00")
-        c.save()
+def _pdfsig(path: Path, count: int) -> None:
+    if shutil.which("pdfsig"):
+        text = subprocess.run(["pdfsig", "-nocert", str(path)], capture_output=True, text=True).stdout
+        assert text.count("Signature is Valid.") == count, text
 
-        sign_pdf_copy({
-            "path": str(base), "output_path": str(s1),
-            "signer_name": "Preparer Ephemeral", "field_name": "PreparerSig", "docmdp_p": 2,
-        })
-        sign_pdf_copy({
-            "path": str(s1), "output_path": str(s2),
-            "signer_name": "Reviewer Ephemeral", "field_name": "ReviewerSig",
-        })
-        raw = bytearray(s2.read_bytes())
-        idx = raw.find(b"Approved synthetic")
-        assert idx > 0
-        raw[idx] = ord("X")
-        tampered.write_bytes(bytes(raw))
 
-        # Test 1: Acrobat validates dual signature doc (statusCode 3 = valid integrity / unknown signer trust!)
-        res_dual = _acrobat_sig_inspect(s2)
-        sigs = res_dual.get("signatures", [])
-        ok_dual = len(sigs) == 2 and all(s.get("validateCode") in (3, 4) for s in sigs)
-        report["tests"].append({"name": "sig02_dual_signature_acrobat", "ok": ok_dual, "acrobat": res_dual})
+def sig02_two_certificate_signatures_stay_valid():
+    with tempfile.TemporaryDirectory(prefix="lpdf-sig02-") as folder:
+        first = _sign(_base(Path(folder) / "letter.pdf"), Path(folder) / "one.pdf", "Made-up Preparer", "Preparer")
+        both = _sign(first, Path(folder) / "two.pdf", "Made-up Reviewer", "Reviewer")
+        seen = run(both, READ)
+        assert seen == [["Preparer", 3, "Made-up Preparer"], ["Reviewer", 3, "Made-up Reviewer"]], seen
+        _pdfsig(both, 2)
+        return seen
 
-        # Test 2: Acrobat detects tampered document (Acrobat JS signatureValidate: 0=blank, 1=unknown, 2=invalid, 3=valid/unknown trust, 4=valid/trusted)
-        res_tamp = _acrobat_sig_inspect(tampered)
-        ok_tamp = any(s.get("validateCode") == 2 for s in res_tamp.get("signatures", []))
-        report["tests"].append({"name": "sig01_tamper_detection_acrobat", "ok": ok_tamp, "acrobat": res_tamp})
 
-        # Cross-check Poppler pdfsig version
-        if shutil.which("pdfsig"):
-            ps = subprocess.run(["pdfsig", "-nocert", str(s2)], capture_output=True, text=True)
-            report["popplerPdfsigOk"] = ps.stdout.count("Signature is Valid.") == 2
+def sig02_signature_made_in_acrobat_stays_valid():
+    with tempfile.TemporaryDirectory(prefix="lpdf-sig02-") as folder:
+        letter = _base(Path(folder) / "letter.pdf")
+        p12 = make_p12(Path(folder) / "client.p12", "Made-up Client")
+        run(letter, "var f=this.addField('Client','signature',0,[72,200,300,150]);"
+                    f"var h=security.getHandler('Adobe.PPKLite');h.login({{cPassword:{PASSWORD!r},cDIPath:{str(p12)!r}}});"
+                    f"f.signatureSign({{oSig:h,oInfo:{{password:{PASSWORD!r}}},bUI:false}});h.logout();")
+        both = _sign(letter, Path(folder) / "two.pdf", "Made-up Preparer", "Preparer")
+        seen = run(both, READ)
+        assert sorted(seen) == [["Client", 3, "Made-up Client"], ["Preparer", 3, "Made-up Preparer"]], seen
+        _pdfsig(both, 2)
+        return seen
 
-        report["acrobatVersion"] = _osascript(f'tell application "{ACROBAT_APP}" to version')
-        report["remainingOpenDocs"] = int(_osascript(f'tell application "{ACROBAT_APP}" to count of documents'))
 
-    report["passed"] = sum(1 for t in report["tests"] if t.get("ok"))
-    report["failed"] = sum(1 for t in report["tests"] if not t.get("ok"))
-    report["status"] = "PASS" if report["failed"] == 0 else "FAIL"
-    out_json.write_text(json.dumps(report, indent=2))
-    print(json.dumps(report, indent=2))
-    return 0 if report["failed"] == 0 else 1
+def sig01_damage_is_found():
+    with tempfile.TemporaryDirectory(prefix="lpdf-sig01-") as folder:
+        signed = _sign(_base(Path(folder) / "letter.pdf"), Path(folder) / "one.pdf", "Made-up Preparer", "Preparer")
+        damaged = Path(folder) / "damaged.pdf"
+        data = signed.read_bytes()
+        assert data.count(b"Approved synthetic") == 1
+        damaged.write_bytes(data.replace(b"Approved synthetic", b"Xpproved synthetic"))
+        seen = run(damaged, READ)
+        assert seen[0][1] == 2, seen
+        return seen
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main("Acrobat signatures", [
+        sig02_two_certificate_signatures_stay_valid, sig02_signature_made_in_acrobat_stays_valid,
+        sig01_damage_is_found]))

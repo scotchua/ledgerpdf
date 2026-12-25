@@ -333,10 +333,13 @@ def _verify_saved(path: Path, expected: dict) -> None:
     for name, cell in expected.items():
         saved = rb.fields[name]
         assert saved.pypdf_v == saved.v, f"{name}: pypdf /V disagrees with pikepdf /V"
-        assert saved.ap == [saved.v] * len(saved.ap), f"{name}: widget display {saved.ap} != /V {saved.v!r}"
+        assert saved.ap == [saved.ap[0]] * len(saved.ap), f"{name}: widgets show different text {saved.ap}"
+        # /V holds the plain number Acrobat's own functions can read; the widget shows it formatted.
+        assert not set(saved.v) & set("$,%()"), f"{name}: /V {saved.v!r} is not a plain number"
+        assert _parse_display(saved.ap[0]) == cell.value, f"{name}: widget shows {saved.ap[0]!r}, not {cell.value}"
         assert saved.pages == WIDGET_PAGES[name], f"{name}: widget pages {saved.pages}"
         if cell.display is not None:
-            assert saved.v == cell.display, f"{name}: displayed {saved.v!r} != {cell.display!r}"
+            assert saved.ap[0] == cell.display, f"{name}: displayed {saved.ap[0]!r} != {cell.display!r}"
         assert _parse_display(saved.v) == cell.value, f"{name}: saved numeric {saved.v!r} != {cell.value}"
         if name in CALC_NAMES:
             entry = rb.meta_fields[name]

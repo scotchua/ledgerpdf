@@ -9,6 +9,7 @@ Checks saved PDFs using:
 """
 from __future__ import annotations
 
+from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
 import re
@@ -310,6 +311,28 @@ def _checkbox_on_state(pf) -> str | None:
     return next(iter(states))
 
 
+def _plain_number(shown: str) -> str:
+    """Independent of the app: the plain number a formatted amount or percent must be saved as."""
+    text = shown.strip()
+    if not text:
+        return ""
+    negative = text.startswith(("-", "("))
+    percent = text.endswith("%")
+    number = Decimal(re.sub(r"[^0-9.]", "", text))
+    if percent:
+        number /= 100
+    out = format(number.normalize(), "f")
+    return f"-{out}" if negative and number else out
+
+
+def _stored_text(pf, shown: str) -> str:
+    """A box with Acrobat's number or percent format must hold a plain number in /V (FORM-05)."""
+    actions = pf.get(pikepdf.Name("/AA"))
+    script = actions.get(pikepdf.Name("/F")) if isinstance(actions, pikepdf.Dictionary) else None
+    code = str(script.get(pikepdf.Name("/JS"), "")) if isinstance(script, pikepdf.Dictionary) else ""
+    return _plain_number(shown) if code.startswith(("AFNumber_Format(", "AFPercent_Format(")) else shown
+
+
 def _inherited(page_obj, key: str):
     node = page_obj
     for _ in range(64):
@@ -393,6 +416,15 @@ def verify_pdf_contract(pdf_path: Path, *, source_path: Path | None = None, expe
                 if on:
                     checkbox_on_states[n] = on
 
+    with pikepdf.open(pdf_path) as pre:
+        pre_acro = pre.Root.get(pikepdf.Name("/AcroForm"))
+        pre_fields = pre_acro.get(pikepdf.Name("/Fields"), []) if pre_acro is not None else []
+        stored_spec = {
+            n: _stored_text(f, str(values_spec[n]))
+            for f in pre_fields for n in [str(f.get(pikepdf.Name("/T"), ""))]
+            if isinstance(values_spec.get(n), str) and f.get(pikepdf.Name("/FT")) == pikepdf.Name("/Tx")
+        }
+
     # 1. Verify expected field values independently via pypdf first
     for name, exp_val in values_spec.items():
         if name not in fields:
@@ -411,8 +443,9 @@ def verify_pdf_contract(pdf_path: Path, *, source_path: Path | None = None, expe
             if str(py_v) != want_py:
                 raise OracleFailure("pypdf_radio_mismatch", f"{name}: pypdf got {py_v}, expected {want_py}")
         else:
-            if ("" if py_v is None else str(py_v)) != str(exp_val):
-                raise OracleFailure("pypdf_value_mismatch", f"{name}: pypdf got '{py_v}', expected '{exp_val}'")
+            want_v = stored_spec.get(name, str(exp_val))
+            if ("" if py_v is None else str(py_v)) != want_v:
+                raise OracleFailure("pypdf_value_mismatch", f"{name}: pypdf got '{py_v}', expected '{want_v}'")
 
     # 2. Cross-check pikepdf tree, /AP streams, geometry, tab order, signatures, and optional widget rects
     with pikepdf.open(pdf_path) as pike:
@@ -494,8 +527,8 @@ def verify_pdf_contract(pdf_path: Path, *, source_path: Path | None = None, expe
                     raise OracleFailure("appearance_stream_mismatch", f"{name}: AP shows '{ap_text}', expected '{expected_disp}'")
             elif ft == pikepdf.Name("/Tx"):
                 actual_v = str(pf.get(pikepdf.Name("/V"), ""))
-                if actual_v != exp_val:
-                    raise OracleFailure("value_mismatch", f"{name}: expected '{exp_val}', got '{actual_v}'")
+                if actual_v != stored_spec.get(name, exp_val):
+                    raise OracleFailure("value_mismatch", f"{name}: expected '{stored_spec.get(name, exp_val)}', got '{actual_v}'")
                 widgets = list(pf.Kids) if pikepdf.Name("/Kids") in pf else [pf]
                 for w in widgets:
                     ap_text = _extract_ap_text(w.AP.N)
@@ -570,7 +603,7 @@ def verify_pdf_contract(pdf_path: Path, *, source_path: Path | None = None, expe
 
     pdfium_res = _pdfium_verify(pdf_path, source_path, expected)
     poppler_res = _poppler_verify(pdf_path)
-    pdfkit_res = _pdfkit_verify(pdf_path, values_spec, option_labels, field_kinds, checkbox_on_states)
+    pdfkit_res = _pdfkit_verify(pdf_path, {**values_spec, **stored_spec}, option_labels, field_kinds, checkbox_on_states)
     acrobat_res = _check_adobe_acrobat_status()
 
     return {

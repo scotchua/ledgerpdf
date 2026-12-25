@@ -188,7 +188,7 @@ def test_oracle_rejects_corrupted_calculated_total(tmp_path):
     bad = tmp_path / "c3_bad_total.pdf"
     with pikepdf.open(filled) as pdf:
         tot = next(f for f in pdf.Root.AcroForm.Fields if str(f.T) == "total")
-        tot[Name("/V")] = String("$150.01")
+        tot[Name("/V")] = String("150.01")
         for k in tot.Kids:
             k.AP.N.write(k.AP.N.read_bytes().replace(b"$150.00", b"$150.01"))
         pdf.save(bad)
@@ -202,8 +202,8 @@ def test_oracle_rejects_true_swapped_fields(tmp_path):
     with pikepdf.open(filled) as pdf:
         a = next(f for f in pdf.Root.AcroForm.Fields if str(f.T) == "item_a")
         b = next(f for f in pdf.Root.AcroForm.Fields if str(f.T) == "item_b")
-        a[Name("/V")] = String("$50.00")
-        b[Name("/V")] = String("$100.00")
+        a[Name("/V")] = String("50")
+        b[Name("/V")] = String("100")
         a.AP.N.write(a.AP.N.read_bytes().replace(b"$100.00", b"$50.00"))
         b.AP.N.write(b.AP.N.read_bytes().replace(b"$50.00", b"$100.00"))
         pdf.save(bad)

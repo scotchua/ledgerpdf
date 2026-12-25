@@ -1331,6 +1331,32 @@ def _format_actions(kind: str, fmt: dict[str, Any] | None) -> dict[str, str]:
     return actions
 
 
+def stored_number_text(shown: object, fmt: dict[str, Any] | None) -> str:
+    """Text to save in /V or /DV for a value LedgerPDF shows as ``shown``.
+
+    Acrobat's own number functions read "$1,250.75" as not a number and stop with an error box, so a
+    box that carries Acrobat's number or percent format is saved as a plain number ("1250.75", and
+    "0.21" for 21%). Its appearance keeps the formatted text. Every other value is saved as shown.
+    """
+    text = "" if shown is None else str(shown)
+    if text == "" or not isinstance(fmt, dict) or fmt.get("kind") not in ("number", "currency", "percent") \
+            or "F" not in _format_actions("text", fmt):
+        return text
+    value = parse_numeric(text, currency_symbol=fmt.get("currency_symbol", "$"), allow_extra_frac=True)
+    return "" if value is None else format_decimal(value, {"kind": "none"})
+
+
+def shown_number_text(stored: str, fmt: dict[str, Any] | None) -> str:
+    """Formatted text for a plain number saved in /V. Text that is not a number comes back unchanged."""
+    if stored == "" or not isinstance(fmt, dict) or fmt.get("kind") not in ("number", "currency", "percent"):
+        return stored
+    try:
+        value = parse_numeric(stored, currency_symbol=fmt.get("currency_symbol", "$"), allow_extra_frac=True)
+        return format_decimal(value, fmt)
+    except FormCalcError:
+        return stored
+
+
 def _external_number_decimals(fmt: dict[str, Any] | None) -> int | None:
     """Display decimals for a number/currency format that also emits AFNumber_* actions, else None."""
     if not isinstance(fmt, dict) or fmt.get("kind") not in ("number", "currency"):

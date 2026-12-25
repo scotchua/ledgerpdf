@@ -4,7 +4,7 @@
 << /AcroForm 3 0 R /PageMode /UseNone /Pages 4 0 R /Type /Catalog >>
 endobj
 2 0 obj
-<< /Author (anonymous) /CreationDate (D:20261223221500-08'00') /Creator (anonymous) /Keywords () /ModDate (D:20261223221500-08'00') /Producer (ReportLab PDF Library - \(opensource\)) /Subject (unspecified) /Title (01 - Synthetic Schedule C Chained Sums) /Trapped /False >>
+<< /Author (anonymous) /CreationDate (D:20261224193006-08'00') /Creator (anonymous) /Keywords () /ModDate (D:20261224193006-08'00') /Producer (ReportLab PDF Library - \(opensource\)) /Subject (unspecified) /Title (01 - Synthetic Schedule C Chained Sums) /Trapped /False >>
 endobj
 3 0 obj
 << /CO [ 5 0 R 6 0 R 7 0 R ] /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 8 0 R >> >> /Fields [ 9 0 R 10 0 R 5 0 R 11 0 R 12 0 R 13 0 R 6 0 R 14 0 R 7 0 R ] /LedgerCalc ({"fields":{"combined_total":{"allow_override":false,"calculation":{"blank_mode":"zero","dependencies":["gross_income","total_expenses","opt_credit"],"fields":["gross_income","total_expenses","opt_credit"],"op":"sum","rounding":"half_up"},"format":{"currency_symbol":"$","decimals":2,"kind":"currency","negative_style":"minus","rounding":"half_up","thousands_sep":true},"kind":"text","overridden":false},"gross_income":{"allow_override":false,"calculation":{"blank_mode":"zero","dependencies":["wages","interest"],"fields":["wages","interest"],"op":"sum","rounding":"half_up"},"format":{"currency_symbol":"$","decimals":2,"kind":"currency","negative_style":"minus","rounding":"half_up","thousands_sep":true},"kind":"text","overridden":false},"interest":{"format":{"currency_symbol":"$","decimals":2,"kind":"currency","negative_style":"minus","rounding":"half_up","thousands_sep":true},"kind":"text"},"neg_adj":{"format":{"currency_symbol":"$","decimals":2,"kind":"currency","negative_style":"minus","rounding":"half_up","thousands_sep":true},"kind":"text"},"opt_credit":{"format":{"currency_symbol":"$","decimals":2,"kind":"currency","negative_style":"minus","rounding":"half_up","thousands_sep":true},"kind":"text"},"rent":{"format":{"currency_symbol":"$","decimals":2,"kind":"currency","negative_style":"minus","rounding":"half_up","thousands_sep":true},"kind":"text"},"supplies":{"format":{"currency_symbol":"$","decimals":2,"kind":"currency","negative_style":"minus","rounding":"half_up","thousands_sep":true},"kind":"text"},"total_expenses":{"allow_override":false,"calculation":{"blank_mode":"zero","dependencies":["rent","supplies","neg_adj"],"fields":["rent","supplies","neg_adj"],"op":"sum","rounding":"half_up"},"format":{"currency_symbol":"$","decimals":2,"kind":"currency","negative_style":"parens","rounding":"half_up","thousands_sep":true},"kind":"text","overridden":false},"wages":{"format":{"currency_symbol":"$","decimals":2,"kind":"currency","negative_style":"minus","rounding":"half_up","thousands_sep":true},"kind":"text"}},"tab_order_mode":"explicit","version":1}) >>
@@ -13,37 +13,37 @@ endobj
 << /Count 1 /Kids [ 15 0 R ] /Type /Pages >>
 endobj
 5 0 obj
-<< /AA << /C << /JS (AFSimple_Calculate\("SUM", new Array\("wages", "interest"\)\);) /S /JavaScript >> /F << /JS (AFNumber_Format\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> /K << /JS (AFNumber_Keystroke\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> >> /AP << /N 16 0 R >> /BS << /S /S /W 1 >> /DA (/Helv 12 Tf 0 0 0 rg) /F 4 /FT /Tx /Ff 1 /MK << /BC [ 0.2 0.2 0.2 ] /BG [ 0.961 0.969 1 ] >> /P 15 0 R /Q 0 /Rect [ 281.5201 582.1200 452.8800 605.8800 ] /Subtype /Widget /T (gross_income) /Type /Annot /V ($51,250.75) >>
+<< /AA << /C << /JS (AFSimple_Calculate\("SUM", new Array\("wages", "interest"\)\);) /S /JavaScript >> /F << /JS (AFNumber_Format\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> /K << /JS (AFNumber_Keystroke\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> >> /AP << /N 16 0 R >> /BS << /S /S /W 1 >> /DA (/Helv 12 Tf 0 0 0 rg) /F 4 /FT /Tx /Ff 1 /MK << /BC [ 0.2 0.2 0.2 ] /BG [ 0.961 0.969 1 ] >> /P 15 0 R /Q 0 /Rect [ 281.5201 582.1200 452.8800 605.8800 ] /Subtype /Widget /T (gross_income) /Type /Annot /V (51250.75) >>
 endobj
 6 0 obj
-<< /AA << /C << /JS (AFSimple_Calculate\("SUM", new Array\("rent", "supplies", "neg_adj"\)\);) /S /JavaScript >> /F << /JS (AFNumber_Format\(2, 0, 2, 0, "$", true\);) /S /JavaScript >> /K << /JS (AFNumber_Keystroke\(2, 0, 2, 0, "$", true\);) /S /JavaScript >> >> /AP << /N 17 0 R >> /BS << /S /S /W 1 >> /DA (/Helv 12 Tf 0 0 0 rg) /F 4 /FT /Tx /Ff 1 /MK << /BC [ 0.2 0.2 0.2 ] /BG [ 0.961 0.969 1 ] >> /P 15 0 R /Q 0 /Rect [ 281.5201 407.8800 452.8800 431.6400 ] /Subtype /Widget /T (total_expenses) /Type /Annot /V (\($1,795.50\)) >>
+<< /AA << /C << /JS (AFSimple_Calculate\("SUM", new Array\("rent", "supplies", "neg_adj"\)\);) /S /JavaScript >> /F << /JS (AFNumber_Format\(2, 0, 2, 0, "$", true\);) /S /JavaScript >> /K << /JS (AFNumber_Keystroke\(2, 0, 2, 0, "$", true\);) /S /JavaScript >> >> /AP << /N 17 0 R >> /BS << /S /S /W 1 >> /DA (/Helv 12 Tf 0 0 0 rg) /F 4 /FT /Tx /Ff 1 /MK << /BC [ 0.2 0.2 0.2 ] /BG [ 0.961 0.969 1 ] >> /P 15 0 R /Q 0 /Rect [ 281.5201 407.8800 452.8800 431.6400 ] /Subtype /Widget /T (total_expenses) /Type /Annot /V (-1795.5) >>
 endobj
 7 0 obj
-<< /AA << /C << /JS (AFSimple_Calculate\("SUM", new Array\("gross_income", "total_expenses", "opt_credit"\)\);) /S /JavaScript >> /F << /JS (AFNumber_Format\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> /K << /JS (AFNumber_Keystroke\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> >> /AP << /N 18 0 R >> /BS << /S /S /W 1 >> /DA (/Helv 12 Tf 0 0 0 rg) /F 4 /FT /Tx /Ff 1 /MK << /BC [ 0.2 0.2 0.2 ] /BG [ 0.961 0.969 1 ] >> /P 15 0 R /Q 0 /Rect [ 281.5201 320.7601 452.8800 344.5200 ] /Subtype /Widget /T (combined_total) /Type /Annot /V ($49,455.25) >>
+<< /AA << /C << /JS (AFSimple_Calculate\("SUM", new Array\("gross_income", "total_expenses", "opt_credit"\)\);) /S /JavaScript >> /F << /JS (AFNumber_Format\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> /K << /JS (AFNumber_Keystroke\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> >> /AP << /N 18 0 R >> /BS << /S /S /W 1 >> /DA (/Helv 12 Tf 0 0 0 rg) /F 4 /FT /Tx /Ff 1 /MK << /BC [ 0.2 0.2 0.2 ] /BG [ 0.961 0.969 1 ] >> /P 15 0 R /Q 0 /Rect [ 281.5201 320.7601 452.8800 344.5200 ] /Subtype /Widget /T (combined_total) /Type /Annot /V (49455.25) >>
 endobj
 8 0 obj
 << /BaseFont /Helvetica /Encoding /WinAnsiEncoding /Subtype /Type1 /Type /Font >>
 endobj
 9 0 obj
-<< /AA << /F << /JS (AFNumber_Format\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> /K << /JS (AFNumber_Keystroke\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> >> /AP << /N 19 0 R >> /BS << /S /S /W 1 >> /DA (/Helv 12 Tf 0 0 0 rg) /DV ($50,000.00) /F 4 /FT /Tx /MK << /BC [ 0.2 0.2 0.2 ] /BG [ 0.961 0.969 1 ] >> /P 15 0 R /Q 0 /Rect [ 281.5201 661.3200 452.8800 685.0800 ] /Subtype /Widget /T (wages) /Type /Annot /V ($50,000.00) >>
+<< /AA << /F << /JS (AFNumber_Format\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> /K << /JS (AFNumber_Keystroke\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> >> /AP << /N 19 0 R >> /BS << /S /S /W 1 >> /DA (/Helv 12 Tf 0 0 0 rg) /DV (50000) /F 4 /FT /Tx /MK << /BC [ 0.2 0.2 0.2 ] /BG [ 0.961 0.969 1 ] >> /P 15 0 R /Q 0 /Rect [ 281.5201 661.3200 452.8800 685.0800 ] /Subtype /Widget /T (wages) /Type /Annot /V (50000) >>
 endobj
 10 0 obj
-<< /AA << /F << /JS (AFNumber_Format\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> /K << /JS (AFNumber_Keystroke\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> >> /AP << /N 20 0 R >> /BS << /S /S /W 1 >> /DA (/Helv 12 Tf 0 0 0 rg) /DV ($1,250.75) /F 4 /FT /Tx /MK << /BC [ 0.2 0.2 0.2 ] /BG [ 0.961 0.969 1 ] >> /P 15 0 R /Q 0 /Rect [ 281.5201 621.7200 452.8800 645.4800 ] /Subtype /Widget /T (interest) /Type /Annot /V ($1,250.75) >>
+<< /AA << /F << /JS (AFNumber_Format\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> /K << /JS (AFNumber_Keystroke\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> >> /AP << /N 20 0 R >> /BS << /S /S /W 1 >> /DA (/Helv 12 Tf 0 0 0 rg) /DV (1250.75) /F 4 /FT /Tx /MK << /BC [ 0.2 0.2 0.2 ] /BG [ 0.961 0.969 1 ] >> /P 15 0 R /Q 0 /Rect [ 281.5201 621.7200 452.8800 645.4800 ] /Subtype /Widget /T (interest) /Type /Annot /V (1250.75) >>
 endobj
 11 0 obj
-<< /AA << /F << /JS (AFNumber_Format\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> /K << /JS (AFNumber_Keystroke\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> >> /AP << /N 21 0 R >> /BS << /S /S /W 1 >> /DA (/Helv 12 Tf 0 0 0 rg) /DV (-$1,200.00) /F 4 /FT /Tx /MK << /BC [ 0.2 0.2 0.2 ] /BG [ 0.961 0.969 1 ] >> /P 15 0 R /Q 0 /Rect [ 281.5201 526.6801 452.8800 550.4400 ] /Subtype /Widget /T (rent) /Type /Annot /V (-$1,200.00) >>
+<< /AA << /F << /JS (AFNumber_Format\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> /K << /JS (AFNumber_Keystroke\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> >> /AP << /N 21 0 R >> /BS << /S /S /W 1 >> /DA (/Helv 12 Tf 0 0 0 rg) /DV (-1200) /F 4 /FT /Tx /MK << /BC [ 0.2 0.2 0.2 ] /BG [ 0.961 0.969 1 ] >> /P 15 0 R /Q 0 /Rect [ 281.5201 526.6801 452.8800 550.4400 ] /Subtype /Widget /T (rent) /Type /Annot /V (-1200) >>
 endobj
 12 0 obj
-<< /AA << /F << /JS (AFNumber_Format\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> /K << /JS (AFNumber_Keystroke\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> >> /AP << /N 22 0 R >> /BS << /S /S /W 1 >> /DA (/Helv 12 Tf 0 0 0 rg) /DV (-$345.50) /F 4 /FT /Tx /MK << /BC [ 0.2 0.2 0.2 ] /BG [ 0.961 0.969 1 ] >> /P 15 0 R /Q 0 /Rect [ 281.5201 487.0800 452.8800 510.8400 ] /Subtype /Widget /T (supplies) /Type /Annot /V (-$345.50) >>
+<< /AA << /F << /JS (AFNumber_Format\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> /K << /JS (AFNumber_Keystroke\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> >> /AP << /N 22 0 R >> /BS << /S /S /W 1 >> /DA (/Helv 12 Tf 0 0 0 rg) /DV (-345.5) /F 4 /FT /Tx /MK << /BC [ 0.2 0.2 0.2 ] /BG [ 0.961 0.969 1 ] >> /P 15 0 R /Q 0 /Rect [ 281.5201 487.0800 452.8800 510.8400 ] /Subtype /Widget /T (supplies) /Type /Annot /V (-345.5) >>
 endobj
 13 0 obj
-<< /AA << /F << /JS (AFNumber_Format\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> /K << /JS (AFNumber_Keystroke\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> >> /AP << /N 23 0 R >> /BS << /S /S /W 1 >> /DA (/Helv 12 Tf 0 0 0 rg) /DV (-$250.00) /F 4 /FT /Tx /MK << /BC [ 0.2 0.2 0.2 ] /BG [ 0.961 0.969 1 ] >> /P 15 0 R /Q 0 /Rect [ 281.5201 447.4800 452.8800 471.2399 ] /Subtype /Widget /T (neg_adj) /Type /Annot /V (-$250.00) >>
+<< /AA << /F << /JS (AFNumber_Format\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> /K << /JS (AFNumber_Keystroke\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> >> /AP << /N 23 0 R >> /BS << /S /S /W 1 >> /DA (/Helv 12 Tf 0 0 0 rg) /DV (-250) /F 4 /FT /Tx /MK << /BC [ 0.2 0.2 0.2 ] /BG [ 0.961 0.969 1 ] >> /P 15 0 R /Q 0 /Rect [ 281.5201 447.4800 452.8800 471.2399 ] /Subtype /Widget /T (neg_adj) /Type /Annot /V (-250) >>
 endobj
 14 0 obj
 << /AA << /F << /JS (AFNumber_Format\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> /K << /JS (AFNumber_Keystroke\(2, 0, 0, 0, "$", true\);) /S /JavaScript >> >> /AP << /N 24 0 R >> /BS << /S /S /W 1 >> /DA (/Helv 12 Tf 0 0 0 rg) /F 4 /FT /Tx /MK << /BC [ 0.2 0.2 0.2 ] /BG [ 0.961 0.969 1 ] >> /P 15 0 R /Q 0 /Rect [ 281.5201 368.2800 452.8800 392.0400 ] /Subtype /Widget /T (opt_credit) /Type /Annot >>
 endobj
 15 0 obj
-<< /Annots [ 9 0 R 10 0 R 5 0 R 11 0 R 12 0 R 13 0 R 6 0 R 14 0 R 7 0 R ] /Contents 25 0 R /MediaBox [ 0 0 612 792 ] /Parent 4 0 R /Resources << /Font 26 0 R /ProcSet [ /PDF /Text /ImageB /ImageC /ImageI ] >> /Rotate 0 /Tabs /W /Trans << >> /Type /Page >>
+<< /Annots [ 9 0 R 10 0 R 5 0 R 11 0 R 12 0 R 13 0 R 6 0 R 14 0 R 7 0 R ] /Contents 25 0 R /MediaBox [ 0 0 612 792 ] /Parent 4 0 R /Resources << /Font 26 0 R /ProcSet [ /PDF /Text /ImageB /ImageC /ImageI ] >> /Rotate 0 /Trans << >> /Type /Page >>
 endobj
 16 0 obj
 << /BBox [ 0 0 171.3599 23.7600 ] /Resources << /Font << /Helv 8 0 R >> >> /Subtype /Form /Type /XObject /Length 151 /Filter /FlateDecode >>
@@ -142,30 +142,30 @@ xref
 0000000387 00000 n 
 0000002658 00000 n 
 0000002718 00000 n 
-0000003253 00000 n 
-0000003803 00000 n 
-0000004367 00000 n 
-0000004464 00000 n 
-0000004910 00000 n 
-0000005358 00000 n 
-0000005804 00000 n 
-0000006250 00000 n 
-0000006695 00000 n 
-0000007114 00000 n 
-0000007386 00000 n 
-0000007712 00000 n 
-0000008042 00000 n 
-0000008366 00000 n 
-0000008691 00000 n 
-0000009016 00000 n 
-0000009340 00000 n 
-0000009665 00000 n 
-0000009988 00000 n 
-0000010272 00000 n 
-0000010691 00000 n 
-0000010735 00000 n 
-0000010843 00000 n 
-trailer << /Info 2 0 R /Root 1 0 R /Size 29 /ID [<8d1d26d4e5254b0c6077c9fb040cba3b><b33f4a26721599d5f82c48be4829de92>] >>
+0000003251 00000 n 
+0000003795 00000 n 
+0000004357 00000 n 
+0000004454 00000 n 
+0000004890 00000 n 
+0000005334 00000 n 
+0000005770 00000 n 
+0000006212 00000 n 
+0000006649 00000 n 
+0000007068 00000 n 
+0000007331 00000 n 
+0000007657 00000 n 
+0000007987 00000 n 
+0000008311 00000 n 
+0000008636 00000 n 
+0000008961 00000 n 
+0000009285 00000 n 
+0000009610 00000 n 
+0000009933 00000 n 
+0000010217 00000 n 
+0000010636 00000 n 
+0000010680 00000 n 
+0000010788 00000 n 
+trailer << /Info 2 0 R /Root 1 0 R /Size 29 /ID [<773972a65a17db2b7e72506b238b431b><55ae98e1090366ccda8bf47aa3ef32fb>] >>
 startxref
-10956
+10901
 %%EOF

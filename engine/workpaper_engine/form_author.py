@@ -48,6 +48,7 @@ from .form_calc import (
     parse_ledger_calc_metadata,
     parse_numeric,
     serialize_ledger_calc_metadata,
+    stored_number_text,
 )
 from .form_copy import (
     MAX_FIELDS,
@@ -1016,9 +1017,9 @@ def _build(pdf, acro, rows: list[dict], tab_mode: str = "explicit", *, explicit_
             else:
                 init_v = row.get("initial_value", "")
                 if init_v != "" or row["calculation"] is not None or row["default_value"] is not None:
-                    target_dict["/V"] = String(init_v)
+                    target_dict["/V"] = String(stored_number_text(init_v, row["format"]))
                 if row.get("default_value") is not None:
-                    target_dict["/DV"] = String(str(row["default_value"]))
+                    target_dict["/DV"] = String(stored_number_text(row["default_value"], row["format"]))
             total_flags = base_flags | ff_extra
             if total_flags:
                 target_dict["/Ff"] = total_flags
@@ -1324,7 +1325,8 @@ def _verify(source: bytes, changed: bytes, changed_digest: str, rows: list[dict]
                     exp_v = row.get("initial_value", "")
                     if item["value"] != exp_v:
                         _refuse("FORM_RENDER_MISMATCH", "A saved text/date field value disagrees.")
-                    if row.get("default_value") is not None and str(item["field"].get(Name("/DV"), "")) != str(row["default_value"]):
+                    if row.get("default_value") is not None and \
+                            str(item["field"].get(Name("/DV"), "")) != stored_number_text(row["default_value"], row["format"]):
                         _refuse("FORM_RENDER_MISMATCH", "A saved text/date default value (/DV) disagrees.")
 
         if len(reopened.pages) != before["page_count"] or \
