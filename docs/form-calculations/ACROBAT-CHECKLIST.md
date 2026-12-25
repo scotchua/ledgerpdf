@@ -2,7 +2,7 @@
 
 These four synthetic PDFs live under `docs/form-calculations/corpus/`. None contain real taxpayer data or custom JavaScript, only allowlisted Adobe Acrobat built-in `AFSimple_Calculate`, `AFNumber_*`, and `AFPercent_*` scripts.
 
-**Last run: 2026-12-24, Acrobat 26.003.22210 (macOS), all steps below pass.** On a Mac with Acrobat, `python tools/delivery_validation/acrobat_forms_verify.py` repeats them on temporary copies.
+**Last run: 2026-12-24, Acrobat 26.003.22210 (macOS), all steps below pass.** On a Mac with Acrobat, `python tools/delivery_validation/verify_acrobat_forms.py` repeats them on temporary copies.
 
 To check by hand, open each PDF in **Adobe Acrobat Pro / Reader** (not a browser preview), edit the single input field listed below, press `Tab` to trigger recalculation, and record the exact result.
 

@@ -107,7 +107,7 @@ def form04_filled_in_ledgerpdf_opens_in_acrobat():
 
 
 def form04_signature_box_signed_in_acrobat():
-    from acrobat_sig_verify import PASSWORD, make_p12
+    from verify_acrobat_signatures import PASSWORD, make_p12
     with tempfile.TemporaryDirectory(prefix="lpdf-form04-") as folder:
         signed = _author(Path(folder))
         p12 = make_p12(Path(folder) / "signer.p12", "Made-up Signer")

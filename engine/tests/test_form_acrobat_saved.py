@@ -1,7 +1,7 @@
 """Forms filled in Acrobat must open here again, and ours must calculate there.
 
 The box drawings below are what Acrobat 26.003 saved for these same made-up forms. The live run is
-tools/delivery_validation/acrobat_forms_verify.py.
+tools/delivery_validation/verify_acrobat_forms.py.
 """
 
 from hashlib import sha256
