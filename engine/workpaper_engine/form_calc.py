@@ -1397,10 +1397,10 @@ def _printed_text(field: Any) -> str | None:
     """The plain text a box's own appearance prints, or None when it cannot be read simply."""
     box = field if _entry(field, "/AP") is not None else _entry(_entry(field, "/Kids"), 0)
     normal = _entry(_entry(box, "/AP"), "/N")
-    if hasattr(normal, "get_object"):
-        normal = normal.get_object()
-    read = getattr(normal, "read_bytes", None) or getattr(normal, "get_data", None)
     try:
+        if hasattr(normal, "get_object"):
+            normal = normal.get_object()
+        read = getattr(normal, "read_bytes", None) or getattr(normal, "get_data", None)
         text = b"".join(_RE_SHOWN_RUN.findall(read()))
     except Exception:  # noqa: BLE001 - a damaged appearance only means the saved value is reported as is
         return None

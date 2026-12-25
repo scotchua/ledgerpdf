@@ -251,3 +251,19 @@ def test_a_long_sentence_typed_in_acrobat_opens(tmp_path):
     for before, word in zip(words, words[1:]):  # Acrobat's own rounding, about 0.002 of the size a word
         runs += f"\n{pdfmetrics.stringWidth(before, 'Helvetica', 12) - 0.024:.3f} 0 Td\n({word}) Tj"
     assert _values(_acrobat_saved(form, "note", text, runs)) == {"note": text}
+
+
+@pytest.mark.parametrize("broken", [Array([1]), Name("/Off"), String("x"), None])
+def test_a_damaged_box_drawing_does_not_stop_the_other_readers(tmp_path, broken):
+    form = _author(tmp_path, [{"name": "rate", "format": PERCENT, "default_value": "21%"}])
+    damaged = tmp_path / "damaged.pdf"
+    with pikepdf.open(form) as pdf:
+        field = pdf.Root.AcroForm.Fields[0]
+        if broken is None:
+            del field[Name("/AP")]
+        else:
+            field.AP[Name("/N")] = broken
+        assert _page_form_values(pdf.pages[0].obj) == {"rate": "0.21"}
+        pdf.save(damaged)
+    (box,) = (a.get_object() for a in pypdf.PdfReader(str(damaged)).pages[0]["/Annots"])
+    assert shown_field_text(box, box["/V"]) == "0.21"
