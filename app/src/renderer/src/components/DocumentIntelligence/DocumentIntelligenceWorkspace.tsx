@@ -319,10 +319,10 @@ export const DocumentIntelligenceWorkspace: React.FC<DocumentIntelligenceWorkspa
     }
   }, [activeBinderPageId, tableBaseline, clearLoadedTable]);
 
-  const discard = useDiscardGuard(busy);
   const tableLost = tableBaseline && tableEditor?.key === tableBaseline.key &&
     tableEditor.state.undoStack.length > 0 && tableEditor.state.config !== exportedTableRef.current
     ? 'Your corrections to the table are not exported yet.' : null;
+  const discard = useDiscardGuard(busy, !!tableLost);
 
   const notifyTransfer = (text: string, error: boolean) => {
     setTransferNotice({ text, error });

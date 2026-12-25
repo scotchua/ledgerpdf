@@ -124,10 +124,14 @@ export function FormCopyWorkspace({ binderPage = null, onClose }: { binderPage?:
     setNotice('')
   }
 
-  const discard = useDiscardGuard(saving)
-  const changeCount = queue.length + Object.keys(overrides).length + resetOverrides.length + (pending && !queuedSelected ? 1 : 0)
+  const typedOverride = overrideInput.trim()
+  const overridePending = !!selected?.calculation && !!selected.name && !!typedOverride &&
+    typedOverride !== (overrides[selected.name] ?? '')
+  const changeCount = queue.length + Object.keys(overrides).length + resetOverrides.length + (pending && !queuedSelected ? 1 : 0) +
+    (overridePending && !(selected.name! in overrides) ? 1 : 0)
   const lost = saved || !changeCount ? null
     : `${changeCount} ${changeCount === 1 ? 'change is' : 'changes are'} not saved in a copy yet.`
+  const discard = useDiscardGuard(saving, !!lost)
 
   const close = (): void => {
     if (saveInFlight.current) return

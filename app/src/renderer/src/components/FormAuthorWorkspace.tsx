@@ -493,9 +493,9 @@ export function FormAuthorWorkspace({ adapter, binderPage = null, onClose }: For
     setNotice('')
   }
 
-  const guard = useDiscardGuard(saving || previewing || draftTesting)
   const lost = saved || !drafts.length ? null
     : `${drafts.length} ${drafts.length === 1 ? 'field is' : 'fields are'} not saved in a PDF yet.`
+  const guard = useDiscardGuard(saving || previewing || draftTesting, !!lost)
 
   const close = (): void => {
     if (saveInFlight.current) return

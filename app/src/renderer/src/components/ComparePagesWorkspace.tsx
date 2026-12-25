@@ -151,11 +151,12 @@ export function ComparePagesWorkspace({ binderPage = null, onClose }: { binderPa
         if (sideRun === sideGen.current.before) setChoosing('before', false)
       }
     })()
-    return () => {
-      ++sideGen.current.before
-      ++sideGen.current.after
-    }
+    return () => { ++sideGen.current.before }
   }, [openAgain])
+  useEffect(() => () => {
+    ++sideGen.current.before
+    ++sideGen.current.after
+  }, [])
 
   const choose = async (side: CompareSide): Promise<void> => {
     invalidate()

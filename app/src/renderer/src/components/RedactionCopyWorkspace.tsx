@@ -42,6 +42,9 @@ function dragFields(first: Point, last: Point): string[] {
 export function RedactionCopyWorkspace({ binderPage = null, onClose }: { binderPage?: BinderPageOriginal | null; onClose: () => void }): React.JSX.Element {
   const dialog = useRef<HTMLDialogElement>(null)
   const serial = useRef(0)
+  const closeRef = useRef<() => void>(() => {})
+  /** The areas in the last saved copy; the same list means none is unsaved. */
+  const savedMasks = useRef<Mask[] | null>(null)
   const selected = useRef<ExtractSelection | null>(null)
   const initialBinderPage = useRef(binderPage)
   // A canceled picker leaves the binder page to open after all.
@@ -148,15 +151,27 @@ export function RedactionCopyWorkspace({ binderPage = null, onClose }: { binderP
     })()
   }, [openAgain])
 
-  const discard = useDiscardGuard(busy === 'save')
-  const areaCount = masks.length + Object.keys(drafts).length
+  const areaCount = (masks === savedMasks.current ? 0 : masks.length) + pendingDraftPages.length
   const lost = saved || !areaCount ? null
     : `${areaCount} marked ${areaCount === 1 ? 'area is' : 'areas are'} not saved in a redacted copy yet.`
+  const discard = useDiscardGuard(busy === 'save', !!lost)
   const close = (): void => {
     if (saving.current) return
     if (discard.asking) { discard.keep(); return }
     discard.guard(lost && `${lost} Close and lose ${areaCount === 1 ? 'it' : 'them'}?`, 'Close without saving', onClose)
   }
+  closeRef.current = close
+  // The browser lets a dialog refuse its own Escape only once without a click in between,
+  // so Escape is handled here, before the dialog sees it.
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      closeRef.current()
+    }
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [])
 
   const choose = async (): Promise<void> => {
     const run = ++serial.current
@@ -333,7 +348,7 @@ export function RedactionCopyWorkspace({ binderPage = null, onClose }: { binderP
     try {
       const result = await window.wpt.redactionBatchSave(source.sourceId, batchId)
       if (run !== serial.current || version !== planVersion.current) return
-      if (result) setSaved(result)
+      if (result) { savedMasks.current = masks; setSaved(result) }
       else setMessage('Save canceled. All reviewed pages remain ready.')
     } catch (error) {
       if (run === serial.current) { setPageReviews({}); hideVisibleReview(); setMessage(errorText(error)) }

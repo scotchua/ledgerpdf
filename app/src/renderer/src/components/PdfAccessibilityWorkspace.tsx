@@ -71,6 +71,7 @@ export function PdfAccessibilityWorkspace({ binderPage = null, onClose }: { bind
   const closeRef = useRef<() => void>(() => {})
   const generation = useRef(0)
   const selectionRef = useRef<Selection | null>(null)
+  const binderSelection = useRef<Selection | null>(null)
   const initialBinderPageRef = useRef(binderPage)
   // A canceled picker leaves the binder page to open after all.
   const [openAgain, setOpenAgain] = useState(0)
@@ -173,6 +174,7 @@ export function PdfAccessibilityWorkspace({ binderPage = null, onClose }: { bind
           throw new Error('ACCESSIBILITY_REPORT_INVALID')
         }
         selectionRef.current = opened
+        binderSelection.current = opened
         setSelection(opened)
         setReport(opened.report)
       } catch (cause) {
@@ -187,6 +189,7 @@ export function PdfAccessibilityWorkspace({ binderPage = null, onClose }: { bind
     if (choosingRef.current) return
     choosingRef.current = true
     const run = ++generation.current
+    const ownFile = selectionRef.current !== null && selectionRef.current !== binderSelection.current
     release(selectionRef.current)
     selectionRef.current = null
     readingRef.current = false
@@ -204,7 +207,7 @@ export function PdfAccessibilityWorkspace({ binderPage = null, onClose }: { bind
         return
       }
       if (!picked) {
-        setOpenAgain(n => n + 1)
+        if (!ownFile) setOpenAgain(n => n + 1)
         return
       }
       if (picked.report.start_page_index !== 0 || picked.report.page_count < 1 ||

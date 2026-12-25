@@ -1,5 +1,6 @@
 """Monitored hidden Electron redaction copy acceptance, desktop and emulated touch."""
 
+import time
 from base64 import b64decode
 from hashlib import sha256
 from io import BytesIO
@@ -234,10 +235,13 @@ def close_unsaved(page, panel):
     page.keyboard.press('Escape')
     ask.wait_for(timeout=10000)
     assert '1 marked area is not saved in a redacted copy yet.' in ask.inner_text()
-    page.keyboard.press('Escape')
-    ask.wait_for(state='hidden', timeout=10000)
-    assert panel.is_visible()
-    page.keyboard.press('Escape')
+    # Keys only, with nothing read from the page in between: reading it counts as a
+    # click to the browser, and hides a dialog that closes itself on a later Escape.
+    for _ in range(6):
+        page.keyboard.press('Escape')
+        time.sleep(.15)
+    assert page.locator('.redaction-dialog').evaluate('node => node.open'), 'Escape closed the window by itself'
+    ask.wait_for(timeout=10000)
     ask.get_by_role('button', name='Close without saving').click()
     panel.wait_for(state='hidden')
 
