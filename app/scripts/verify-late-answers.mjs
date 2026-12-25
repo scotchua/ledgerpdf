@@ -539,10 +539,11 @@ const asks = (view) => !!view.button('Keep working')
   window.wpt = editorApi({ redactionPage: (id, index) => (++reads === 1 ? slow : Promise.resolve({ before_png: 'AA==', page_index: index })),
     extractPagesOpen: async () => null })
   await drag(view, 20, 50)
+  await view.click('Add more areas')
   await view.click('Change source PDF')
+  assert.ok(asks(view))
   await view.act(() => view.find((n) => n.type === 'select')[0].props.onChange({ target: { value: '1' } }))
-  if (asks(view)) await view.click('Continue without saving')
-  else await view.click('Change source PDF')
+  await view.click('Continue without saving')
   assert.equal(reads, 2, 'the page asked for was never read')
 }
 
