@@ -71,7 +71,7 @@ import { imageRefuseScaleField, imageResizeApplySchema, imageResizeForbiddenSche
 import { formApplySchema, formBatchApplySchema, formBatchChangesSchema,
   formBatchMatchesRequest, formBatchPreviewSchema, formCalcMatchesRequest, formFieldIdSchema,
   formFieldsSchema, formFillMatchesMeta, formOverridesSchema, formPageFieldKey,
-  formPageNumberSchema, formPreviewSchema, formResetOverridesSchema, formShaSchema,
+  formPageNumberSchema, formPreserveInputPrecisionSchema, formPreviewSchema, formResetOverridesSchema, formShaSchema,
   formValueSchema, parseFormCalcManifest, parseFormCalcReply, publicFormApply,
   publicFormBatchApply, publicFormBatchPreview, publicFormCalcPreview, publicFormFields,
   publicFormPreview, safeFormError, type FormCalcGuard } from './form-copy'
@@ -3085,11 +3085,12 @@ registerTool(
       sourceSha256: formShaSchema,
       changes: formBatchChangesSchema.optional(),
       overrides: formOverridesSchema,
+      preserve_input_precision: formPreserveInputPrecisionSchema,
       resetOverrides: formResetOverridesSchema
     },
     annotations: { readOnlyHint: true, openWorldHint: false }
   },
-  async ({ path: requested, sourceSha256, changes, overrides, resetOverrides }) => {
+  async ({ path: requested, sourceSha256, changes, preserve_input_precision, overrides, resetOverrides }) => {
     try {
       const source = resolveEditCopyPdf(requested, 'previewing PDF form calculations')
       const info = statSync(source)
@@ -3114,6 +3115,7 @@ registerTool(
         changes: changeList.map(({ pageNumber, fieldId, value }) => ({
           page_index: pageNumber - 1, field_id: fieldId, value
         })),
+        preserve_input_precision,
         ...(overrides ? { overrides } : {}),
         ...(resetOverrides ? { reset_overrides: resetOverrides } : {})
       })
@@ -3143,10 +3145,11 @@ registerTool(
       sourceSha256: formShaSchema,
       changes: formBatchChangesSchema,
       overrides: formOverridesSchema,
+      preserve_input_precision: formPreserveInputPrecisionSchema,
       resetOverrides: formResetOverridesSchema
     }
   },
-  async ({ path: requested, sourceSha256, changes, overrides, resetOverrides }) => {
+  async ({ path: requested, sourceSha256, changes, preserve_input_precision, overrides, resetOverrides }) => {
     try {
       if ((changes.length === 0 && (!overrides || Object.keys(overrides).length === 0) && (!resetOverrides || resetOverrides.length === 0)) ||
           (overrides && resetOverrides && resetOverrides.some(n => Object.prototype.hasOwnProperty.call(overrides, n)))) {
@@ -3168,13 +3171,14 @@ registerTool(
         source_sha256: expected, changes: changes.map(({ pageNumber, fieldId, value }) => ({
           page_index: pageNumber - 1, field_id: fieldId, value
         })), include_images: false,
+        preserve_input_precision,
         ...(overrides ? { overrides } : {}),
         ...(resetOverrides ? { reset_overrides: resetOverrides } : {}) })
       if (!res.ok) return fail(safeFormError(res.error))
       const parsed = formBatchPreviewSchema.parse(res.result)
       if (parsed.source_sha256 !== expected || parsed.page_count !== meta.pageCount ||
           !formBatchMatchesRequest(parsed, changes, {
-            overrides, resetOverrides, metaByPageField: meta.metaByPageField, ...meta.calc
+            overrides, resetOverrides, preserve_input_precision, metaByPageField: meta.metaByPageField, ...meta.calc
           }) ||
           resolveEditCopyPdf(requested, 'previewing a PDF form fill') !== source ||
           !sameEditCopyFile(source, info.dev, info.ino) || sha256FileSync(source) !== expected) {
@@ -3197,12 +3201,13 @@ registerTool(
       sourceSha256: formShaSchema,
       changes: formBatchChangesSchema,
       overrides: formOverridesSchema,
+      preserve_input_precision: formPreserveInputPrecisionSchema,
       resetOverrides: formResetOverridesSchema,
       previewId: z.string().min(1).max(256),
       output: editCopyPathSchema
     }
   },
-  async ({ path: requested, sourceSha256, changes, overrides, resetOverrides, previewId, output }) => {
+  async ({ path: requested, sourceSha256, changes, preserve_input_precision, overrides, resetOverrides, previewId, output }) => {
     if (owner) return fail(editCopyLiveRefusal)
     let cleaned = true
     try {
@@ -3231,6 +3236,7 @@ registerTool(
           source_sha256: expected, changes: changes.map(({ pageNumber, fieldId, value }) => ({
             page_index: pageNumber - 1, field_id: fieldId, value
           })), preview_id: previewId, output_path: stage.file, include_images: false,
+          preserve_input_precision,
           ...(overrides ? { overrides } : {}),
           ...(resetOverrides ? { reset_overrides: resetOverrides } : {}) })
         if (!res.ok) throw new Error(safeFormError(res.error))
@@ -3238,7 +3244,7 @@ registerTool(
         if (prepared.output_path !== stage.file || prepared.source_sha256 !== expected ||
             prepared.preview_id !== previewId || prepared.page_count !== meta.pageCount ||
             !formBatchMatchesRequest(prepared, changes, {
-              overrides, resetOverrides, metaByPageField: meta.metaByPageField, ...meta.calc
+              overrides, resetOverrides, preserve_input_precision, metaByPageField: meta.metaByPageField, ...meta.calc
             })) {
           throw new Error('FORM_SOURCE_CHANGED')
         }

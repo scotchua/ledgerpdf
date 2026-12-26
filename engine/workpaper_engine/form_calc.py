@@ -1396,6 +1396,24 @@ def stored_number_text(shown: object, fmt: dict[str, Any] | None) -> str:
     return "" if value is None else format_decimal(value, {"kind": "none"})
 
 
+def format_typed_number(raw: str, fmt: dict[str, Any], *, field: str) -> tuple[str, str | None]:
+    """Return the Acrobat display and canonical /V for an opted-in number input."""
+    fmt = normalize_format_spec(fmt)
+    value = parse_numeric(raw, field=field, currency_symbol=fmt["currency_symbol"])
+    rounded = _quantize_stored_decimal(value, fmt, field=field)
+    shown = signed_zero_text(value, rounded, fmt) or format_decimal(rounded, fmt, field=field)
+    return shown, None if value is None else format_decimal(value, {"kind": "none"})
+
+
+def matches_acrobat_number_actions(field: Any, fmt: dict[str, Any]) -> bool:
+    """Require the field's saved format and keystroke actions to match its number format."""
+    if _external_number_decimals(fmt) is None:
+        return False
+    actual = _entry(field, "/AA")
+    return all(str(_entry(_entry(actual, f"/{key}"), "/JS")) == script
+               for key, script in _format_actions("text", fmt).items())
+
+
 def shown_number_text(stored: str, fmt: dict[str, Any] | None) -> str:
     """Formatted text for a plain number saved in /V. Text that is not a number comes back unchanged."""
     if stored == "" or not isinstance(fmt, dict) or fmt.get("kind") not in ("number", "currency", "percent"):
@@ -1850,12 +1868,14 @@ def acrobat_action_dependencies(script: str) -> set[str]:
 
 
 def acrobat_raw_chain_fields(fields: list[dict[str, Any]], saved_actions: dict[str, str],
-                             calculation_order: list[str]) -> frozenset[str]:
+                             calculation_order: list[str], *,
+                             matching_formats: set[str] | None = None) -> frozenset[str]:
     """Names whose saved precision can flow through a complete Acrobat calculation chain.
 
     Match the effective saved actions and `/CO` against the declarative graph. Check numeric
     bounds later on the operands as each calculation runs, after any stale totals are replaced.
     An imported overridable field may carry an action when no override is active.
+    For typed precision, also require matching saved number format actions throughout the chain.
     """
     active = [{**f, "allow_override": False, "overridden": False} if f["name"] in saved_actions else f
               for f in fields]
@@ -1881,6 +1901,7 @@ def acrobat_raw_chain_fields(fields: list[dict[str, Any]], saved_actions: dict[s
         name for name in eligible
         if saved_actions.get(name) == details[name]["action"]
         and name in positions and name not in duplicate
+        and (matching_formats is None or {name, *specs[name]["dependencies"]} <= matching_formats)
         and all(positions.get(dep, len(calculation_order)) < positions[name]
                 for dep in specs[name]["dependencies"] if dep in specs)
     }

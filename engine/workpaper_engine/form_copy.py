@@ -45,8 +45,10 @@ from .form_calc import (
     acrobat_raw_chain_fields,
     evaluate_form,
     format_from_actions,
+    format_typed_number,
     is_allowlisted_aa_dict,
     is_allowlisted_action_script,
+    matches_acrobat_number_actions,
     normalize_calc_spec,
     normalize_format_spec,
     parse_and_format_date,
@@ -1741,7 +1743,7 @@ def form_fields(command: dict) -> dict:
     return result
 
 
-def _choose(command: dict, fields: list[dict], page_index: int):
+def _choose(command: dict, fields: list[dict], page_index: int, *, preserve_input_precision: bool):
     ident = command.get("field_id")
     if not isinstance(ident, str) or len(ident) != 32:
         _refuse("FORM_UNSUPPORTED_FIELD", "Select a current form field id.")
@@ -1756,13 +1758,19 @@ def _choose(command: dict, fields: list[dict], page_index: int):
     if (item.get("meta") or {}).get("calculation") is not None:
         _refuse("FORM_PROTECTED_FIELD", "Calculated fields cannot be edited directly; submit an override instead.")
     wanted = command.get("value")
+    typed_number = None
+    currency_symbol = "$"
     if item["kind"] == "text":
         wanted = _ascii(wanted)
         fmt_spec = (item.get("meta") or {}).get("format")
         if fmt_spec and fmt_spec.get("kind") in ("number", "currency", "percent") and wanted != "":
             try:
-                eval_one = evaluate_form([{"name": item["name"], "kind": "text", "value": wanted, "format": fmt_spec}])
-                wanted = str(eval_one["values"][item["name"]])
+                if preserve_input_precision and fmt_spec["kind"] in ("number", "currency"):
+                    wanted, typed_number = format_typed_number(wanted, fmt_spec, field=item["name"])
+                    currency_symbol = fmt_spec.get("currency_symbol", "$")
+                else:
+                    eval_one = evaluate_form([{"name": item["name"], "kind": "text", "value": wanted, "format": fmt_spec}])
+                    wanted = str(eval_one["values"][item["name"]])
             except FormCalcError as exc:
                 _refuse(exc.code, exc.detail)
         _text_ap(item, wanted)
@@ -1784,20 +1792,26 @@ def _choose(command: dict, fields: list[dict], page_index: int):
             _refuse("FORM_INVALID_VALUE", "Select one exact radio export value from the listed options.")
     elif type(wanted) is not bool:
         _refuse("FORM_INVALID_VALUE", "A checkbox requires a true or false value.")
-    if wanted == item["value"]:
+    if typed_number is None:
+        unchanged = wanted == item["value"]
+    else:
+        unchanged = wanted == item.get("display_value", item["value"]) and _stored_matches(
+            item["raw_value"], typed_number, currency_symbol=currency_symbol,
+        )
+    if unchanged:
         _refuse("FORM_INVALID_VALUE", "The form field already has that value.")
-    return item, wanted
+    return item, wanted, typed_number
 
 
-def _stored_matches(saved: object, expected: str) -> bool:
+def _stored_matches(saved: object, expected: str, *, currency_symbol: str = "$") -> bool:
     """The reopened /V holds the number we meant to save: the same text, or the same exact Decimal."""
     if not isinstance(saved, str):
         return False
     if saved == expected:
         return True
     try:
-        left = parse_numeric(saved, allow_extra_frac=True)
-        right = parse_numeric(expected, allow_extra_frac=True)
+        left = parse_numeric(saved, currency_symbol=currency_symbol, allow_extra_frac=True)
+        right = parse_numeric(expected, currency_symbol=currency_symbol, allow_extra_frac=True)
     except FormCalcError:
         return False
     return left is not None and right is not None and left == right and (
@@ -1805,7 +1819,7 @@ def _stored_matches(saved: object, expected: str) -> bool:
 
 
 def _apply_to_pdf(pdf, item: dict, wanted, exact: str | None = None) -> None:
-    """Write one value. ``exact`` is the unrounded number Acrobat would store for a total in a supported chain."""
+    """Write one value, optionally keeping the unrounded number used by its calculation chain."""
     field = item["field"]
     if item["kind"] == "checkbox":
         state = item["on_state"] if wanted else Name("/Off")
@@ -1902,7 +1916,8 @@ def _overlaps(left, right):
     return left[0] < right[2] and right[0] < left[2] and left[1] < right[3] and right[1] < left[3]
 
 
-def _verify_visual_changes(before, after, display_size, changes, page_fields, selected_crop, *, batch):
+def _verify_visual_changes(before, after, display_size, changes, page_fields, selected_crop, *,
+                           batch, storage_only_fields: set[str] | None = None):
     if before.size != after.size or abs(before.width / before.height - display_size[0] / display_size[1]) > .01:
         _refuse("FORM_RENDER_MISMATCH", "The rendered page geometry changed.")
     difference = ImageChops.difference(before, after)
@@ -1941,6 +1956,10 @@ def _verify_visual_changes(before, after, display_size, changes, page_fields, se
                 _refuse("FORM_UNSUPPORTED_FIELD", "Overlapping form fields cannot be filled safely.")
             proof_box = widget_boxes[key]
             proof = difference.crop(proof_box)
+            if storage_only_fields and field_id in storage_only_fields:
+                if proof.getbbox() is not None:
+                    _refuse("FORM_RENDER_MISMATCH", "An edit to stored precision changed its field appearance.")
+                continue
             if row["kind"] == "radio":
                 for other, box in widget_boxes.items():
                     if other == key or not _overlaps(proof_box, box):
@@ -2012,11 +2031,11 @@ def _validate_override_requests(
 
 
 def _run_document_calcs(pdf, fields: list[dict], proposed_values: dict[str, object],
-                        overrides: object,
-                        reset_overrides: object) -> dict | None:
+                        overrides: object, reset_overrides: object,
+                        typed_numbers: dict[str, str]) -> dict | None:
     norm_ov, norm_rst = _validate_override_requests(fields, overrides, reset_overrides)
     has_calcs = any((f.get("meta") or {}).get("calculation") is not None for f in fields)
-    if not has_calcs and not norm_ov and not norm_rst:
+    if not has_calcs and not norm_ov and not norm_rst and not typed_numbers:
         return None
     calc_inputs = []
     for f in fields:
@@ -2042,12 +2061,18 @@ def _run_document_calcs(pdf, fields: list[dict], proposed_values: dict[str, obje
         })
     effective_actions = _effective_calc_actions(fields, norm_ov, norm_rst)
     calculation_order = _saved_calc_order(pdf, fields)
-    external_operands = _apply_saved_precision(fields, calc_inputs, proposed_values, effective_actions,
-                                               calculation_order)
+    order_has_only_listed_fields = len(calculation_order) == len(pdf.Root.AcroForm.get(Name("/CO"), []))
+    external_operands, typed_storage = _apply_saved_precision(
+        fields, calc_inputs, proposed_values, effective_actions, calculation_order, typed_numbers,
+        order_has_only_listed_fields=order_has_only_listed_fields,
+    )
+    if not has_calcs and not norm_ov and not norm_rst:
+        return None
     result = evaluate_form(calc_inputs, overrides=norm_ov, reset_overrides=norm_rst)
     result["effective_actions"] = effective_actions
     result["external_operands"] = external_operands
     result["saved_calc_order"] = calculation_order
+    result["typed_storage"] = typed_storage
     return result
 
 
@@ -2089,12 +2114,23 @@ def _effective_calc_actions(fields: list[dict], overrides: dict[str, str], reset
 
 
 def _apply_saved_precision(fields: list[dict], calc_inputs: list[dict], proposed_values: dict[str, object],
-                           effective_actions: dict[str, str], calculation_order: list[str]) -> set[str]:
-    """Use saved precision where both the declarative and Acrobat calculation chains support it."""
-    if not effective_actions:
-        return set()
+                           effective_actions: dict[str, str], calculation_order: list[str],
+                           typed_numbers: dict[str, str], *,
+                           order_has_only_listed_fields: bool) -> tuple[set[str], dict[str, str]]:
+    """Use saved and opted-in typed precision in the applicable Acrobat calculation chains."""
+    if not effective_actions and not typed_numbers:
+        return set(), {}
     by_name = {f["name"]: f for f in fields}
     chain = acrobat_raw_chain_fields(calc_inputs, effective_actions, calculation_order)
+    typed_chain = frozenset()
+    if typed_numbers and chain and order_has_only_listed_fields:
+        matching_formats = {
+            name for name in chain
+            if matches_acrobat_number_actions(by_name[name]["field"], (by_name[name].get("meta") or {})["format"])
+        }
+        typed_chain = acrobat_raw_chain_fields(calc_inputs, effective_actions, calculation_order,
+                                              matching_formats=matching_formats)
+    typed_storage: dict[str, str] = {}
     external_operands = {dep for script in effective_actions.values() for dep in acrobat_action_dependencies(script)}
     acrobat_fed = set(external_operands)
     for name in effective_actions:
@@ -2102,6 +2138,19 @@ def _apply_saved_precision(fields: list[dict], calc_inputs: list[dict], proposed
         acrobat_fed.update((spec or {}).get("dependencies", []))
     for entry in calc_inputs:
         name = entry["name"]
+        if name in typed_numbers:
+            exact = typed_numbers[name]
+            if name in typed_chain:
+                typed_storage[name] = entry["value"] = exact
+            else:
+                if not _stored_matches(entry["value"], exact, currency_symbol=entry["format"].get("currency_symbol", "$")):
+                    _refuse(
+                        "FORM_UNSUPPORTED_FIELD",
+                        f"Field '{name}' has more decimal places than it shows. Enter a rounded value "
+                        "or use a supported Acrobat calculation chain.",
+                    )
+                if proposed_values[name] == by_name[name]["value"]:
+                    _refuse("FORM_INVALID_VALUE", "The form field already has that value.")
         if name in chain:
             entry["trust_raw"] = True
             if entry["calculation"] is None and name not in proposed_values:
@@ -2114,7 +2163,7 @@ def _apply_saved_precision(fields: list[dict], calc_inputs: list[dict], proposed
                 f"Field '{name}' holds more decimal places than it shows and feeds a calculation Acrobat "
                 "also runs, but not in a form LedgerPDF can add up the same way. Round it in Acrobat first.",
             )
-    return external_operands
+    return external_operands, typed_storage
 
 
 def _holds_hidden_precision(entry: dict, raw: str) -> bool:
@@ -2130,10 +2179,18 @@ def _holds_hidden_precision(entry: dict, raw: str) -> bool:
         return False  # evaluate_form reports a malformed number itself
 
 
+def _preserve_input_precision(command: dict) -> bool:
+    enabled = command.get("preserve_input_precision", False)
+    if type(enabled) is not bool:
+        _refuse("FORM_INVALID_VALUE", "preserve_input_precision must be true or false.")
+    return enabled
+
+
 def form_calc_preview(command: dict) -> dict:
     """Read-only full-document calculation & dependency inspection preview."""
     if not isinstance(command, dict):
         _refuse("FORM_INVALID_VALUE", "Send one calculation preview request.")
+    preserve_input_precision = _preserve_input_precision(command)
     data, digest = _snapshot(command.get("path"), _sha(command.get("source_sha256")))
     changes = command.get("changes") if "changes" in command else []
     if not isinstance(changes, list) or len(changes) > 24:
@@ -2146,16 +2203,19 @@ def form_calc_preview(command: dict) -> dict:
         _values(fields)
         _validate_override_requests(fields, overrides, reset_overrides)
         proposed: dict[str, object] = {}
+        typed_numbers: dict[str, str] = {}
         for ch in changes:
             if not isinstance(ch, dict):
                 _refuse("FORM_INVALID_VALUE", "Invalid draft change.")
             p_idx = _page(ch, len(pdf.pages))
-            item, wanted = _choose(ch, fields, p_idx)
+            item, wanted, typed_number = _choose(ch, fields, p_idx, preserve_input_precision=preserve_input_precision)
             if item["name"] in proposed:
                 _refuse("FORM_INVALID_VALUE", "Each field can appear only once in the proposed changes.")
             proposed[item["name"]] = wanted
+            if typed_number is not None:
+                typed_numbers[item["name"]] = typed_number
         try:
-            evaluated = _run_document_calcs(pdf, fields, proposed, overrides, reset_overrides)
+            evaluated = _run_document_calcs(pdf, fields, proposed, overrides, reset_overrides, typed_numbers)
         except FormCalcError as exc:
             _refuse(exc.code, exc.detail)
             raise AssertionError("unreachable")
@@ -2186,6 +2246,7 @@ def form_calc_preview(command: dict) -> dict:
 
 
 def _edited(command: dict, *, apply: bool, batch: bool = False) -> dict:
+    preserve_input_precision = batch and _preserve_input_precision(command)
     requests = command.get("changes") if batch else [command]
     overrides = command.get("overrides")
     reset_overrides = command.get("reset_overrides")
@@ -2240,9 +2301,11 @@ def _edited(command: dict, *, apply: bool, batch: bool = False) -> dict:
 
         display_sizes = {}
         selections = []
+        typed_numbers: dict[str, str] = {}
+        storage_only_fields: set[str] = set()
         for request in requests:
             index = _page(request, count)
-            item, wanted = _choose(request, fields, index)
+            item, wanted, typed_number = _choose(request, fields, index, preserve_input_precision=preserve_input_precision)
             if item["name"] in proposed:
                 _refuse("FORM_INVALID_VALUE", "Each field can appear only once in the proposed changes.")
             target_rect = item["rect"]
@@ -2250,6 +2313,10 @@ def _edited(command: dict, *, apply: bool, batch: bool = False) -> dict:
                 matched_w = next((w for w in item["widgets"] if w["page_index"] == index), None)
                 if matched_w:
                     target_rect = matched_w["rect"]
+            if typed_number is not None:
+                typed_numbers[item["name"]] = typed_number
+                if wanted == item.get("display_value", item["value"]):
+                    storage_only_fields.add(item["id"])
             row: dict = {"page_index": index, "field_id": item["id"], "label": item["label"],
                          "kind": item["kind"], "rect": target_rect, "before": item["value"], "after": wanted}
             fmeta_row = item.get("meta") or {}
@@ -2284,7 +2351,7 @@ def _edited(command: dict, *, apply: bool, batch: bool = False) -> dict:
             selections.append((item, wanted))
 
         try:
-            calc_res = _run_document_calcs(pdf, fields, proposed, norm_ov, norm_rst)
+            calc_res = _run_document_calcs(pdf, fields, proposed, norm_ov, norm_rst, typed_numbers)
         except FormCalcError as exc:
             _refuse(exc.code, exc.detail)
             raise AssertionError("unreachable")
@@ -2293,6 +2360,7 @@ def _edited(command: dict, *, apply: bool, batch: bool = False) -> dict:
         calc_updates = []
         storage_only_updates: list[tuple[dict, str]] = []
         calc_storage: dict[str, str] = {}
+        typed_storage = calc_res["typed_storage"] if calc_res is not None else {}
         saved_c_actions: dict[str, str] = {}
         cleared_c_actions: set[str] = set()
         if calc_res is not None:
@@ -2363,6 +2431,8 @@ def _edited(command: dict, *, apply: bool, batch: bool = False) -> dict:
         values = [[row["page_index"], row["field_id"], row["after"]] for row in rows]
         if batch:
             token_base: list = [digest, "form_batch_v1", values]
+            if preserve_input_precision:
+                token_base.extend(["preserve_input_precision", typed_storage])
             if norm_ov or norm_rst:
                 token_base.extend([norm_ov, norm_rst])
         else:
@@ -2378,9 +2448,14 @@ def _edited(command: dict, *, apply: bool, batch: bool = False) -> dict:
         if crop not in valid_crops:
             _refuse("FORM_INVALID_VALUE", "Choose a preview from the proposed fields.")
 
-        typed = {item["name"] for item, _ in selections}
         for item, wanted in selections + calc_updates:
-            _apply_to_pdf(pdf, item, wanted, None if item["name"] in typed else calc_storage.get(item["name"]))
+            name = item["name"]
+            exact = typed_storage.get(name, calc_storage.get(name))
+            if item["id"] in storage_only_fields:
+                assert exact is not None
+                storage_only_updates.append((item, exact))
+                continue
+            _apply_to_pdf(pdf, item, wanted, exact)
             if item["kind"] in ("text", "date", "choice"):
                 shape, old_value, _ = original[item["name"]]
                 original[item["name"]] = (shape, old_value, _appearance_digest(item))
@@ -2389,10 +2464,10 @@ def _edited(command: dict, *, apply: bool, batch: bool = False) -> dict:
 
         # What the saved copy must hold as each box's stored number: typed text as the box stores it,
         # a total as the number Acrobat would save for it.
-        expected_stored: dict[str, str] = dict(calc_storage)
+        expected_stored: dict[str, str] = {**calc_storage, **typed_storage}
         for item, wanted in selections:
             if item["kind"] == "text":
-                expected_stored[item["name"]] = stored_number_text(wanted, (item.get("meta") or {}).get("format"))
+                expected_stored.setdefault(item["name"], stored_number_text(wanted, (item.get("meta") or {}).get("format")))
         for item, wanted in calc_updates:
             expected_stored.setdefault(item["name"], stored_number_text(wanted, (item.get("meta") or {}).get("format")))
 
@@ -2433,7 +2508,8 @@ def _edited(command: dict, *, apply: bool, batch: bool = False) -> dict:
         for other in after_fields:
             name = other["name"]
             shape, old_value, expected_appearance = original[name]
-            if _field_shape(other) != shape or other["value"] != proposed.get(name, old_value):
+            actual = other.get("display_value", other["value"]) if name in typed_storage else other["value"]
+            if _field_shape(other) != shape or actual != proposed.get(name, old_value):
                 _refuse("FORM_RENDER_MISMATCH", "The saved field value, position or type disagrees.")
             if name in expected_stored and not _stored_matches(other.get("raw_value"), expected_stored[name]):
                 _refuse("FORM_RENDER_MISMATCH", "The saved field number disagrees with its calculated result.")
@@ -2461,7 +2537,8 @@ def _edited(command: dict, *, apply: bool, batch: bool = False) -> dict:
                     _refuse("FORM_RENDER_MISMATCH", "An unrelated page changed while filling the form.")
                 continue
             images = _verify_visual_changes(before, after, display_sizes[index], by_page[index],
-                                            page_fields[index], crop if include_images else None, batch=batch)
+                                            page_fields[index], crop if include_images else None,
+                                            batch=batch, storage_only_fields=storage_only_fields)
             if images:
                 result.update(images)
                 if batch:

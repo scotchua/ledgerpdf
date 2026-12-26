@@ -8,6 +8,7 @@ export type FormCopyRect = [number, number, number, number]
 export type FormCopyFieldKind = 'text' | 'checkbox' | 'choice' | 'radio' | 'date' | 'signature'
 
 export interface FormValueMatchMeta {
+  preserve_input_precision?: boolean
   format?: FormFormatSpec
   date_format?: FormDateFormat
 }
@@ -152,7 +153,7 @@ function divideAndRound(absNum: bigint, divisor: bigint, neg: boolean, mode: Non
   return neg ? -mag : mag
 }
 
-function formatCanonicalScaledDecimal(scaled: bigint, fmt: FormFormatSpec): string {
+function formatCanonicalScaledDecimal(scaled: bigint, fmt: FormFormatSpec, keepSign: boolean): string {
   const decimals = fmt.decimals ?? 2
   const rounding = fmt.rounding ?? 'half_up'
   const thousands = fmt.thousands_sep ?? true
@@ -163,7 +164,8 @@ function formatCanonicalScaledDecimal(scaled: bigint, fmt: FormFormatSpec): stri
   const divisor = 10n ** BigInt(SCALE_FRAC - decimals)
   const neg = displayScaled < 0n
   const roundedUnits = divideAndRound(neg ? -displayScaled : displayScaled, divisor, neg, rounding)
-  const finalNeg = roundedUnits < 0n
+  // An exact negative operand can still paint a minus when it rounds to zero.
+  const finalNeg = roundedUnits < 0n || (keepSign && neg && fmt.kind !== 'percent')
   const absUnits = finalNeg ? -roundedUnits : roundedUnits
 
   const tenDec = 10n ** BigInt(decimals)
@@ -203,7 +205,7 @@ export function valuesMatchFormRequest(
   if (kind === 'text' && meta?.format && (meta.format.kind === 'number' || meta.format.kind === 'currency' || meta.format.kind === 'percent')) {
     const parsedReq = parseExactScaledDecimal(requested, meta.format.currency_symbol ?? '$')
     if (parsedReq === null) return false
-    return actual === formatCanonicalScaledDecimal(parsedReq, meta.format)
+    return actual === formatCanonicalScaledDecimal(parsedReq, meta.format, meta.preserve_input_precision === true)
   }
   return requested === actual
 }
@@ -294,6 +296,7 @@ export interface FormBatchPlan {
   source_sha256: string
   changes: FormBatchChange[]
   preview_field_id?: string
+  preserve_input_precision?: boolean
   overrides?: Record<string, string>
   reset_overrides?: string[]
 }
@@ -435,6 +438,7 @@ export const formBatchPlanSchema = z.object({
   source_sha256: shaSchema,
   changes: z.array(batchChangeSchema).max(24),
   preview_field_id: fieldIdSchema.optional(),
+  preserve_input_precision: z.boolean().optional(),
   overrides: formOverridesRecordSchema.optional(),
   reset_overrides: formResetOverridesArraySchema.optional()
 }).refine(({ changes, overrides, reset_overrides }) =>
@@ -446,6 +450,7 @@ export const formCalcPreviewPlanSchema = z.object({
   source_sha256: shaSchema,
   changes: z.array(batchChangeSchema).max(24),
   preview_field_id: fieldIdSchema.optional(),
+  preserve_input_precision: z.boolean().optional(),
   overrides: formOverridesRecordSchema.optional(),
   reset_overrides: formResetOverridesArraySchema.optional()
 }).refine(({ changes, overrides, reset_overrides }) =>

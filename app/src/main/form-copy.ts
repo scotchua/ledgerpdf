@@ -241,6 +241,7 @@ function sameResets(a?: string[], b?: string[]): boolean {
 
 function sameBatch(a: FormBatchPlan, b: FormBatchPlan): boolean {
   return a.source_sha256 === b.source_sha256 &&
+    (a.preserve_input_precision ?? false) === (b.preserve_input_precision ?? false) &&
     a.changes.length === b.changes.length &&
     a.changes.every((item, index) =>
       item.page_index === b.changes[index].page_index &&
@@ -275,6 +276,7 @@ function nativeBatch(raw: unknown, plan: FormBatchPlan, source: SourceGrant): Fo
         actual.before !== original.value ||
         !valuesMatchFormRequest(original.kind, requested.value, actual.after, {
           format: original.format,
+          preserve_input_precision: plan.preserve_input_precision,
           date_format: original.date_format
         }) ||
         actual.rect.some((value, rectIndex) => value !== original.rect[rectIndex]))
@@ -547,6 +549,7 @@ export function registerFormCopyIpc({ assertTrusted, runEngine, dialog, hiddenDe
       path: source.canonical,
       source_sha256: knownSha,
       changes: plan.changes,
+      preserve_input_precision: plan.preserve_input_precision,
       ...(plan.overrides ? { overrides: plan.overrides } : {}),
       ...(plan.reset_overrides ? { reset_overrides: plan.reset_overrides } : {})
     })
@@ -572,12 +575,14 @@ export function registerFormCopyIpc({ assertTrusted, runEngine, dialog, hiddenDe
     const rawResult = await engine<unknown>({ cmd: 'form_batch_preview', path: source.canonical,
       source_sha256: plan.source_sha256, changes: plan.changes,
       include_images: true, preview_field_id: plan.preview_field_id,
+      preserve_input_precision: plan.preserve_input_precision,
       ...(plan.overrides ? { overrides: plan.overrides } : {}),
       ...(plan.reset_overrides ? { reset_overrides: plan.reset_overrides } : {}) })
     if (await sourceFor(event, id) !== source || source.generation !== generation)
       throw new Error('The form packet preview changed. Preview the queue again.')
     const result = nativeBatch(rawResult, plan, source)
     source.batchPreview = { plan: { source_sha256: plan.source_sha256, changes: plan.changes,
+      preserve_input_precision: plan.preserve_input_precision,
       ...(plan.overrides ? { overrides: plan.overrides } : {}),
       ...(plan.reset_overrides ? { reset_overrides: plan.reset_overrides } : {}) }, result }
     return result
@@ -612,6 +617,7 @@ export function registerFormCopyIpc({ assertTrusted, runEngine, dialog, hiddenDe
       const result = await engine<unknown>({ cmd: 'form_batch_apply', path: source.canonical,
         source_sha256: plan.source_sha256, changes: plan.changes,
         preview_id: pin.result.preview_id, output_path: output, include_images: false,
+        preserve_input_precision: plan.preserve_input_precision,
         ...(plan.overrides ? { overrides: plan.overrides } : {}),
         ...(plan.reset_overrides ? { reset_overrides: plan.reset_overrides } : {}) })
       const saved: FormCopySaved = { output, outputSha256: nativeBatchApply(result, pin, output) }

@@ -68,6 +68,7 @@ export function FormCopyWorkspace({ binderPage = null, onClose }: { binderPage?:
   const [preview, setPreview] = useState<FormBatchPreview | null>(null)
   const [calcPreview, setCalcPreview] = useState<FormCalcPreviewResult | null>(null)
   const [queue, setQueue] = useState<QueuedField[]>([])
+  const [preserveInputPrecision, setPreserveInputPrecision] = useState(false)
   const [overrides, setOverrides] = useState<Record<string, string>>({})
   const [resetOverrides, setResetOverrides] = useState<string[]>([])
   const [overrideInput, setOverrideInput] = useState('')
@@ -108,6 +109,7 @@ export function FormCopyWorkspace({ binderPage = null, onClose }: { binderPage?:
       source_sha256: sourceHash.current,
       changes: rows.map(({ page_index, field_id, value }) => ({ page_index, field_id, value })),
       ...(inspect ? { preview_field_id: inspect } : {}),
+      ...(preserveInputPrecision ? { preserve_input_precision: true } : {}),
       ...(Object.keys(overrides).length ? { overrides } : {}),
       ...(resetOverrides.length ? { reset_overrides: resetOverrides } : {})
     }
@@ -311,6 +313,7 @@ export function FormCopyWorkspace({ binderPage = null, onClose }: { binderPage?:
       setValue('')
       setSaved(null)
       setQueue([])
+      setPreserveInputPrecision(false)
       setOverrides({})
       setResetOverrides([])
       setOverrideInput('')
@@ -583,6 +586,16 @@ export function FormCopyWorkspace({ binderPage = null, onClose }: { binderPage?:
               Overrides: {Object.entries(overrides).map(([k, v]) => `${k}=${v}`).join(', ') || 'none'}
               {resetOverrides.length ? ` · Reset: ${resetOverrides.join(', ')}` : ''}
             </p>}
+            <label className="form-copy-checkbox">
+              <input type="checkbox" checked={preserveInputPrecision} disabled={working}
+                aria-describedby="form-copy-precision-help"
+                onChange={(event) => { invalidate(); setPreserveInputPrecision(event.target.checked) }} />
+              Keep extra decimal places for calculations
+            </label>
+            <p id="form-copy-precision-help" className="form-copy-count">
+              By default, entries round to the decimal places shown. Select this to keep extra digits in
+              number and currency fields for supported Acrobat calculations. The printed format stays the same.
+            </p>
             <div className="form-copy-actions">
               <button type="button" onClick={() => void previewCalculations()}
                 disabled={working || previewing || !canPreviewAny}>
@@ -731,6 +744,14 @@ export function FormCopyWorkspace({ binderPage = null, onClose }: { binderPage?:
           </div>}
           {preview && <section ref={previewSection} className="form-copy-preview" role="region" aria-label="Filled form preview" tabIndex={-1}>
             <h3>Preview all {preview.changes.length} queued field{preview.changes.length === 1 ? '' : 's'} before saving</h3>
+            {preserveInputPrecision && queue.some(item => item.format?.kind === 'number' || item.format?.kind === 'currency') &&
+              <div role="group" aria-label="Calculation inputs">
+                <h4>Entries before display rounding</h4>
+                <ul>{queue.map(item => (item.format?.kind === 'number' || item.format?.kind === 'currency') &&
+                  <li key={queueKey(item)} style={{ overflowWrap: 'anywhere' }}>
+                    Page {item.page_index + 1} · {item.label} · {shown(item.value)}
+                  </li>)}</ul>
+              </div>}
             {preview.changes.length > 0 && <div className="form-copy-preview-list" aria-label="Preview field crops">{preview.changes.map((item, index) =>
               <button key={queueKey(item)} type="button" disabled={working || previewing}
                 aria-pressed={preview.preview_field_id === item.field_id}

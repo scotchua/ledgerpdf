@@ -13,6 +13,8 @@ export const formFieldIdSchema = z.string().min(1).max(256)
 export const formValueSchema = z.union([z.string().max(FORM_TEXT_LIMIT), z.boolean()])
 export const formOverridesSchema = formOverridesRecordSchema.optional()
 export const formResetOverridesSchema = formResetOverridesArraySchema.optional()
+export const formPreserveInputPrecisionSchema = z.boolean().optional()
+  .describe('Preserve exact typed number and currency operands in supported Acrobat calculation chains. Defaults to false. Use the same setting and exact input strings when applying a batch preview.')
 
 export const formBatchChangesSchema = z.array(z.object({
   pageNumber: formPageNumberSchema,
@@ -325,6 +327,7 @@ export function formBatchMatchesRequest(
   options?: {
     overrides?: Readonly<Record<string, string>>
     resetOverrides?: readonly string[]
+    preserve_input_precision?: boolean
     /** Listed metadata keyed by formPageFieldKey(1-based physical page, field id). */
     metaByPageField?: ReadonlyMap<string, FormCopyField>
     metaByName?: ReadonlyMap<string, FormCopyField>
@@ -356,6 +359,7 @@ export function formBatchMatchesRequest(
     if (!sameFormatSpec(change.format, meta.format) || change.date_format !== meta.date_format) return false
     if (meta.kind === 'choice' && !(meta.options ?? []).some(option => option.value === req.value)) return false
     return valuesMatchFormRequest(meta.kind, req.value, change.after, {
+      preserve_input_precision: options.preserve_input_precision,
       format: meta.format,
       date_format: meta.date_format
     })
