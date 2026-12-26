@@ -54,6 +54,7 @@ from .form_calc import (
     round_decimal,
     serialize_ledger_calc_metadata,
     shown_number_text,
+    signed_zero_text,
     stored_number_text,
 )
 from .geometry import appearance_matrix, user_to_visual
@@ -1426,6 +1427,20 @@ def _choice_options(item) -> tuple[list[dict], int | None, str]:
     return options, actual_index, display
 
 
+def _signed_zero_total(item: dict, plain: str, fmt: dict | None) -> str | None:
+    """Signed zero text for a calculated box whose saved number is negative but rounds to zero, else None."""
+    if (item.get("meta") or {}).get("calculation") is None or not isinstance(fmt, dict):
+        return None
+    try:
+        exact = parse_numeric(plain, currency_symbol=fmt.get("currency_symbol", "$"), allow_extra_frac=True)
+        if exact is None:
+            return None
+        rounded = round_decimal(exact, fmt.get("decimals", 2), fmt.get("rounding", "half_up"), field=item["name"])
+    except FormCalcError:
+        return None
+    return signed_zero_text(exact, rounded, fmt)
+
+
 def _values(fields: list[dict]) -> None:
     choice_count = choice_bytes = 0
     for item in fields:
@@ -1453,9 +1468,14 @@ def _values(fields: list[dict]) -> None:
                 item["display_value"] = f"({shown})" if fmt.get("negative_style") == "parens" else f"-{shown}"
                 try:
                     _text_ap(item)
-                    continue
                 except FormCopyRefusal:
                     del item["display_value"]
+                else:
+                    if _signed_zero_total(item, plain, fmt) == item["display_value"]:
+                        # A calculated total reports the signed zero its box prints; inputs keep the
+                        # unsigned text they have always reported.
+                        item["value"] = item["display_value"]
+                    continue
             try:
                 _text_ap(item)
             except FormCopyRefusal:

@@ -27,6 +27,8 @@ Design invariants:
   and a total's unrounded result, for downstream math only for fields flagged ``trust_raw``;
   ``acrobat_raw_chain_fields`` decides which fields qualify (exact saved script text, closed chain,
   no LedgerPDF-only reader). Every other input keeps the round-to-displayed-decimals contract.
+- Such a total that is genuinely negative but rounds to zero is shown with its negative style, as Acrobat
+  paints it (``signed_zero_text``). ``format_decimal`` and every other value still show a rounded zero unsigned.
 """
 from __future__ import annotations
 
@@ -478,6 +480,24 @@ def format_decimal(value: Decimal | None, fmt: dict[str, Any] | None, *, field: 
     if neg_style == "trailing_minus":
         return f"{core}-"
     return f"-{core}"
+
+
+def signed_zero_text(exact: Decimal | None, rounded: Decimal | None, fmt: dict[str, Any] | None) -> str | None:
+    """The text Acrobat paints for a genuinely negative number that rounds to zero, else None.
+
+    ``exact`` is the preserved unrounded result and ``rounded`` the same number at the display decimals.
+    Acrobat keeps the negative style there ("-$0.00", "($0.00)"). Exact zero is never signed, and only
+    the minus and parentheses styles that Acrobat's number format can express are covered.
+    ``format_decimal`` itself is unchanged: it still shows any rounded zero unsigned.
+    """
+    if exact is None or rounded is None or not isinstance(fmt, dict):
+        return None
+    if fmt.get("kind") not in ("number", "currency") or fmt.get("negative_style", "minus") not in ("minus", "parens"):
+        return None
+    if not exact < 0 or rounded != 0:
+        return None
+    zero = format_decimal(Decimal("0"), fmt)
+    return f"({zero})" if fmt.get("negative_style") == "parens" else f"-{zero}"
 
 
 # ---------------------------------------------------------------------------
@@ -1269,6 +1289,10 @@ def evaluate_form(
             numeric_vals[name] = raw_dec
             # Acrobat also saves that unrounded number as the box value, so callers publish it as /V.
             exact_text = format_decimal(raw_dec, {"kind": "none"})
+            # Acrobat keeps the negative style when a genuinely negative total rounds to zero.
+            signed = signed_zero_text(raw_dec, calc_dec, fmt)
+            if signed is not None:
+                calc_disp = effective_disp = signed
         records[name] = {
             "name": name,
             "calculated_value": calc_disp,
