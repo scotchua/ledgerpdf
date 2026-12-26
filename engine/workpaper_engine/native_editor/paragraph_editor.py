@@ -230,6 +230,7 @@ def _wrap_paragraph_block(
     *,
     right_indent: float = 0.0,
     slack: float = 0.0,
+    center_x: float | None = None,
 ) -> list[_WrappedLine]:
     """Wrap one logical paragraph into _WrappedLine objects with exact font advances."""
     lines_tokens: list[list[tuple[str, _StyledSegment]]] = []
@@ -342,7 +343,7 @@ def _wrap_paragraph_block(
         if alignment == "right":
             x_start = eff_right_margin - line_w
         elif alignment == "center":
-            x_start = (left_margin_x + right_margin_x) / 2.0 - line_w / 2.0
+            x_start = (center_x if center_x is not None else (left_margin_x + right_margin_x) / 2.0) - line_w / 2.0
         elif alignment == "justify" and not is_last:
             spaces = sum(s.text.count(" ") for s in merged_segs)
             if spaces > 0 and avail > line_w:
@@ -1840,6 +1841,7 @@ def replace_paragraph_bytes(
                         cur_y,
                         right_indent=eff_right_indent,
                         slack=slack,
+                        center_x=None if alignment_changed else para.center_x,
                     )
                 )
                 cur_y = laid[-1].baseline_y + eff_leading * _paragraph_gap_multiplier

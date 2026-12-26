@@ -234,6 +234,68 @@ def test_separate_texts_read_as_one_keep_their_line_breaks(texts: list[str]) -> 
     assert refusal.value.code == "PARAGRAPH_UNEDITABLE"
 
 
+def _justified(y: float, text: str, indent: float = 0) -> bytes:
+    """Text wrapped at 300 points, with every line but the last stretched to that width, as a browser does."""
+    lines, out = [""], b""
+    for word in text.split():
+        longer = f"{lines[-1]} {word}".strip()
+        if stringWidth(longer, "Helvetica", 12) > 300 - (indent if len(lines) == 1 else 0):
+            lines.append(word)
+        else:
+            lines[-1] = longer
+    for i, line in enumerate(lines):
+        words, x = line.split(), 72 + (indent if i == 0 else 0)
+        used = sum(stringWidth(word, "Helvetica", 12) for word in words)
+        gap = (372 - x - used) / (len(words) - 1) if i < len(lines) - 1 else stringWidth(" ", "Helvetica", 12)
+        for word in words:
+            out += _text(x, y + 14 * i, word)
+            x += stringWidth(word, "Helvetica", 12) + gap
+    return out
+
+
+@pytest.mark.parametrize("wide_heading", [False, True])
+@pytest.mark.parametrize("indent", [0, 24])
+@pytest.mark.parametrize("count", [2, 4])
+def test_justified_text_keeps_both_edges(count: int, indent: float, wide_heading: bool) -> None:
+    text = "Repairs of 3,250.00 in April were charged to expense, and the bank paid. "
+    text += "" if count == 2 else "The lease runs through June 30, 2025 and renews by notice. The owner paid the bill for the month in cash."
+    heading = _text(72, 80, "Sample Harbor and the other tenants of the building on Dock Street") if wide_heading else b""
+    source = _make(PAGE + heading + _justified(125, text, indent))
+    with pikepdf.open(BytesIO(source)) as pdf:
+        found = next(p for p in inspect_page(pdf, 0).paragraphs if "Repairs" in p.text)
+    assert len(found.lines) == count
+    assert found.editable and found.alignment == "justify" and "\n" not in found.flow_text
+    done = replace_paragraph_bytes(source, 0, found.id, found.flow_text.replace("April", "Aprli"))[0]
+    with pikepdf.open(BytesIO(done)) as pdf:
+        after = next(p for p in inspect_page(pdf, 0).paragraphs if "Repairs" in p.text)
+    assert len(after.lines) == count
+    for old, new in zip(found.lines[:-1], after.lines[:-1]):
+        assert abs(old.left_x - new.left_x) < 1 and abs(old.right_x - new.right_x) < 1
+
+
+def test_two_justified_texts_read_as_one_are_not_editable() -> None:
+    text = "Repairs of 3,250.00 in April were charged to expense, and the bank paid all of them on the first day."
+    source = _make(PAGE + _justified(125, text) + _justified(153, text))
+    with pikepdf.open(BytesIO(source)) as pdf:
+        found = inspect_page(pdf, 0).paragraphs[0]
+    assert len(found.lines) == 4 and not found.editable
+
+
+@pytest.mark.parametrize("align", ["left", "center", "right"])
+def test_lines_of_nearly_the_same_length_keep_their_alignment(align: str) -> None:
+    lines = ["The owner paid the rent on April 15 and asked for", "a receipt, which the office sent by post the same", "day together with a copy of the signed return, so"]
+    widths = [stringWidth(line, "Helvetica", 12) for line in lines]
+    shift = {"left": 0.0, "center": 0.5, "right": 1.0}[align]
+    source = _make(PAGE + b"".join(_text(72 + (300 - w) * shift, 100 + 14 * i, t) for i, (t, w) in enumerate(zip(lines, widths))))
+    with pikepdf.open(BytesIO(source)) as pdf:
+        found = inspect_page(pdf, 0).paragraphs[0]
+    assert len(found.lines) == 3 and found.alignment == align
+    done = replace_paragraph_bytes(source, 0, found.id, found.flow_text.replace("15", "51"))[0]
+    with pikepdf.open(BytesIO(done)) as pdf:
+        after = inspect_page(pdf, 0).paragraphs[0]
+    assert all(abs(a.left_x - b.left_x) < 1 for a, b in zip(found.lines, after.lines))
+
+
 @pytest.mark.parametrize("gap", [14, 18])
 def test_one_wrapped_paragraph_stays_editable(gap: float) -> None:
     lines = ["The owner paid the balance on April 15 and asked for a", "receipt, which the office sent the same day together with", "a copy of the signed return."]

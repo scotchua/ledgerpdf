@@ -309,6 +309,58 @@ def has_uneven_line_gaps(para: Paragraph) -> bool:
     return bool(gaps) and max(gaps) > max(min(gaps) * 1.25, min(gaps) + 2.0)
 
 
+def _word_gaps(line: TextLine) -> list[float]:
+    """The space between each two words, from the letters on either side of it."""
+    gaps: list[float] = []
+    before: float | None = None
+    spaced = False
+    for glyph in (g for run in line.runs for g in run.glyphs):
+        if not glyph.char.strip():
+            spaced = True
+            continue
+        gap = glyph.bbox_visual.left - before if before is not None else 0.0
+        if before is not None and (spaced or gap > line.font_size_pt * 0.15):
+            gaps.append(gap)
+        before, spaced = glyph.bbox_visual.right, False
+    return gaps
+
+
+def stretched_lines(para: Paragraph) -> list[int]:
+    """The lines whose word gaps are wider than in the last line, which justified text never stretches."""
+    gaps = [_word_gaps(line) for line in para.lines]
+    natural = gaps[-1] or [g.advance_visual for line in para.lines for run in line.runs for g in run.glyphs if g.char == " "]
+    if not natural:
+        return []
+    limit = statistics.median(natural) + para.font_size_pt * 0.01
+    return [i for i, line_gaps in enumerate(gaps[:-1]) if line_gaps and statistics.median(line_gaps) > limit]
+
+
+def _text_right(line: TextLine) -> float:
+    """Where the last letter ends. A space after it does not count."""
+    return max((g.bbox_visual.right for run in line.runs for g in run.glyphs if g.char.strip()), default=line.right_x)
+
+
+def justified_right_edge(para: Paragraph) -> float | None:
+    """The right edge of a block whose lines end there, all but the last, and start together, all but the first."""
+    rights = [_text_right(line) for line in para.lines[:-1]]
+    lefts = [line.left_x for line in para.lines[1:]]
+    return max(rights) if max(rights) - min(rights) <= 1.5 and max(lefts) - min(lefts) <= 1.5 else None
+
+
+def exact_alignment(para: Paragraph) -> str:
+    """The alignment of lines that nothing stretched, where the program that wrote them placed them exactly."""
+    lefts = [line.left_x for line in para.lines]
+    rights = [line.right_x for line in para.lines]
+    centers = [(left + right) / 2.0 for left, right in zip(lefts, rights)]
+    spread, name = min((max(at) - min(at), name) for name, at in (("left", lefts), ("center", centers), ("right", rights)))
+    if spread <= 1.0:
+        return name
+    # Only the first line is indented.
+    if len(lefts) > 2 and max(lefts[1:]) - min(lefts[1:]) <= 1.0:
+        return "left"
+    return para.alignment
+
+
 def may_hold_several_texts(para: Paragraph) -> bool:
     """Whether any line break may be one that wrapping did not make, as between two short paragraphs or address lines.
 

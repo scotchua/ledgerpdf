@@ -273,6 +273,8 @@ class Paragraph:
     flow_text: str | None = None
     # Set where taking out the line breaks could run separate texts together. flow_text then keeps them.
     keeps_line_breaks: bool = False
+    # Where centered lines have their middle, if known. Otherwise it is taken from the column.
+    center_x: float | None = None
     color_ops: tuple[tuple[str, tuple[Any, ...]], ...] = ()
     clip_rects_user: tuple[tuple[tuple[float, float], ...], ...] = ()
     nonrect_clip: bool = False
