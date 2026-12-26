@@ -10,6 +10,9 @@
  * This is a structural readback only. It does not run veraPDF and asserts no
  * PDF/UA compliance; that needs separate independent validation.
  *
+ * A table caption is optional; an explicit one must match an unclaimed adjacent printed
+ * line or the export is refused (TABLE_CAPTION_MISMATCH) with a fixed message.
+ *
  * Run: npm run build:mcp && node scripts/verify-accessible-meta-mcp.mjs   (from app/)
  */
 import assert from 'node:assert/strict'
@@ -38,6 +41,7 @@ const access = isolatedAgentAccess(root, [root])
 let client
 
 const FIXED_MISMATCH = 'Accessible export refused: a heading or table in accessibleMeta does not match the printed text on its binder page. Text must match a printed line exactly, and table rows must match printed rows cell by cell, in order. Check the page numbers and the exact text, then retry. No output was written; any existing export is unchanged.'
+const FIXED_CAPTION = 'Accessible export refused: a table caption in accessibleMeta does not match an unclaimed printed line directly above the first row or directly below the last row of its table. Correct the caption to the printed text, or omit it to tag the table without a caption, then retry. No output was written; any existing export is unchanged.'
 const FIXED_HIERARCHY = 'Accessible export refused: heading levels in accessibleMeta must start at level 1 for the first heading in binder order and must not skip a level. Adjust the levels, then retry. No output was written; any existing export is unchanged.'
 const NO_CLAIM = /certified (as|to)|is compliant|PDF\/UA-1 compliant|validation (passed|complete)|validated (as|against)|conforms/i
 
@@ -258,8 +262,14 @@ async function checkSchemaAndFallback() {
   assert.deepEqual(Object.keys(metaSchema.properties).sort(), ['headings', 'lang', 'tables', 'title'])
   assert.equal(metaSchema.properties.headings.items.additionalProperties, false)
   assert.equal(metaSchema.properties.tables.items.additionalProperties, false)
-  assert.match(tool.description, /caption is always recorded as the table title/i)
-  assert.match(tool.description, /also tagged as the caption/i)
+  assert.match(tool.description, /caption is optional/i)
+  assert.match(tool.description, /must match an unclaimed printed line/i)
+  assert.match(tool.description, /caption that does not match is refused with nothing written/i)
+  assert.doesNotMatch(tool.description, /always recorded as the table title/i)
+  const captionHelp = metaSchema.properties.tables.items.properties.caption.description
+  assert.match(captionHelp, /unclaimed printed line directly above the first row or directly below the last row/i)
+  assert.match(captionHelp, /does not match is refused/i)
+  assert.match(captionHelp, /Omit it/i)
   assert.match(tool.description, /separate independent validation/i)
   assert.doesNotMatch(tool.description, NO_CLAIM)
   assert(!tool.inputSchema.required?.includes('accessibleMeta'), 'accessibleMeta must be optional')
@@ -326,18 +336,18 @@ async function checkWrittenTags() {
   assert.equal(collect(back.tree, '/Table').filter(node => node.page === 1).length, 0)
   assert.equal(sha256(source), sourceHash, 'source hash changed by a successful export')
 
-  // Caption that is not printed beside the table: still the table title, no Caption element.
+  // Language test with the caption omitted: table is tagged with no Caption element and no title.
   const titleOnly = path.join(outDir, 'title-only.pdf')
-  const unprinted = meta(m => {
+  const uncaptioned = meta(m => {
     m.lang = 'fr-CA'
-    m.tables[0].caption = 'Quarter-end balances'
+    delete m.tables[0].caption
     return m
   })
-  await ok('binder_export', { output: titleOnly, flatten: true, accessible: true, accessibleMeta: unprinted })
+  await ok('binder_export', { output: titleOnly, flatten: true, accessible: true, accessibleMeta: uncaptioned })
   const second = readBack(titleOnly)
   assert.equal(second.lang, 'fr-CA')
   const [secondTable] = collect(second.tree, '/Table')
-  assert.equal(secondTable.title, 'Quarter-end balances')
+  assert.equal(secondTable.title, undefined, 'omitted caption records no table title')
   assert.equal(secondTable.kids.filter(kid => kid.role === '/Caption').length, 0)
   assert.deepEqual(secondTable.kids.filter(kid => kid.role === '/TR').map(row => row.kids.map(cell => cell.text)).slice(1), [
     ['Cash', '12,345.00', '(1,234.56)'],
@@ -348,7 +358,7 @@ async function checkWrittenTags() {
   const replaced = await ok('binder_export', { output, flatten: true, accessible: true, accessibleMeta: meta() })
   assert.match(replaced, /^Replaced prior export/)
   assert.equal(readBack(output).lang, 'en-US')
-  console.log('PASS public binder_export accessibleMeta: H1, Table, scoped TH and TD text (including "(1,234.56)") read back from the file; caption rules, title and lang as documented')
+  console.log('PASS public binder_export accessibleMeta: H1, Table, scoped TH and TD text (including "(1,234.56)") read back from the file; matching caption tagged, omitted caption and lang as documented')
 }
 
 async function checkToolLevelRefusals() {
@@ -462,6 +472,12 @@ async function checkEngineRefusals() {
     ['row not printed', m => { m.tables[0].rows[1] = ['Notes payable', '(250.00)', '0.00']; return m }, FIXED_MISMATCH],
     ['rows in the wrong order', m => { m.tables[0].rows.reverse(); return m }, FIXED_MISMATCH],
     ['cells in the wrong order', m => { m.tables[0].rows[0] = ['Cash', '(1,234.56)', '12,345.00']; return m }, FIXED_MISMATCH],
+    ['caption text not printed', m => { m.tables[0].caption = 'Quarter-end balances'; return m }, FIXED_CAPTION, ['Quarter-end balances']],
+    ['caption printed but not adjacent', m => { m.tables[0].caption = 'Lead Sheet A-1'; return m }, FIXED_CAPTION],
+    ['caption already claimed by a heading', m => {
+      m.headings.push({ page: 2, level: 2, text: 'Trial Balance' })
+      return m
+    }, FIXED_CAPTION],
     ['first heading is not level 1', m => { m.headings[0].level = 2; return m }, FIXED_HIERARCHY]
   ]
   for (const [label, change, expected, leaks = []] of cases) {

@@ -322,12 +322,27 @@ assert.equal(build(drafts([heading(), heading({ id: 'h2', page: '2', level: '2' 
   const engine = read('../../engine/workpaper_engine/accessible_export.py')
   const binder = read('../../engine/workpaper_engine/binder.py')
   const engineTests = read('../../engine/tests/test_accessible_export.py')
+  const captionTests = read('../../engine/tests/test_accessible_table_caption.py')
   for (const needle of [
     'h.get("pageIndex", 0)', 'h.get("level", 1)', 'h.get("text", "")', '1 <= raw_lvl <= 6',
-    'tbl.get("pageIndex", 0)', 'tbl.get("headers")', 'tbl.get("rows")', 'tbl.get("caption", "")',
+    'tbl.get("pageIndex", 0)', 'tbl.get("headers")', 'tbl.get("rows")',
     'HEADING_CONTENT_MISMATCH', 'TABLE_CONTENT_MISMATCH', 'IRREGULAR_TABLE', 'INVALID_HEADING_HIERARCHY',
     'First document heading must be level 1', 'Validation complete'
   ]) assert.ok(engine.includes(needle), `engine contract changed: ${needle}`)
+  // Caption rule, independent of how the engine spells the lookup: a missing, null or blank
+  // caption means "no caption"; a non-blank one must match adjacent unclaimed printed text
+  // or the export is refused with TABLE_CAPTION_MISMATCH and no output.
+  const captionRule = engine.slice(engine.indexOf('raw_caption = tbl.get("caption")'))
+  assert.ok(engine.includes('raw_caption = tbl.get("caption")'), 'engine reads the optional caption key')
+  assert.match(captionRule, /caption_str = "" if raw_caption is None else str\(raw_caption\)\.strip\(\)\s+[\s\S]*?if caption_str:/,
+    'missing, null and blank captions are treated as no caption')
+  assert.match(captionRule, /if caption_str:[\s\S]*?else:[\s\S]*?raise AccessibleExportRefusal\(\s*"TABLE_CAPTION_MISMATCH"/,
+    'a non-blank caption with no adjacent unclaimed match is refused')
+  assert.ok(/not in claimed_lines\[raw_pidx\]/.test(captionRule) && captionRule.includes('"before"') && captionRule.includes('"after"'),
+    'only unclaimed lines directly before or after the table can be the caption')
+  for (const needle of ['"Incorrect caption"', 'PDFUA_TABLE_CAPTION_MISMATCH', '["", "   ", None, ...]']) {
+    assert.ok(captionTests.includes(needle), `engine caption test covers: ${needle}`)
+  }
   assert.ok(binder.includes('UNSUPPORTED_SOURCE_STRUCTURE') && binder.includes('("headings", "tables", "reading_order")'),
     'already tagged pages refuse new headings and tables')
   assert.ok(binder.includes('index_plan is not None') && binder.includes('out.add_pages_from(src, [entry["index"]])'),

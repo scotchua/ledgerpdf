@@ -5377,6 +5377,8 @@ const ACCESSIBLE_META_REFUSALS: Record<string, string> = {
     'a heading or table in accessibleMeta does not match the printed text on its binder page. Text must match a printed line exactly, and table rows must match printed rows cell by cell, in order. Check the page numbers and the exact text, then retry.',
   TABLE_CONTENT_MISMATCH:
     'a heading or table in accessibleMeta does not match the printed text on its binder page. Text must match a printed line exactly, and table rows must match printed rows cell by cell, in order. Check the page numbers and the exact text, then retry.',
+  TABLE_CAPTION_MISMATCH:
+    'a table caption in accessibleMeta does not match an unclaimed printed line directly above the first row or directly below the last row of its table. Correct the caption to the printed text, or omit it to tag the table without a caption, then retry.',
   INVALID_HEADING_HIERARCHY:
     'heading levels in accessibleMeta must start at level 1 for the first heading in binder order and must not skip a level. Adjust the levels, then retry.',
   INVALID_HEADING: 'a heading in accessibleMeta could not be used. Check its page number and text, then retry.',
@@ -5421,7 +5423,7 @@ const accessibleMetaSchema = z.object({
   tables: z.array(z.object({
     page: metaPage.describe('1-based binder page number (position in this binder, not a printed page label)'),
     caption: metaText(500).optional()
-      .describe('Table title. It is always recorded as the table title; if the same text is also printed on the line directly before or after the table it is tagged as the table caption.'),
+      .describe('Optional printed table caption. It must match, ignoring letter case and extra spaces, an unclaimed printed line directly above the first row or directly below the last row; it is then tagged as the caption and recorded as the table title. A caption that does not match is refused. Omit it to tag the table without a caption.'),
     headers: z.array(metaText(200)).min(1).max(META_MAX_COLUMNS)
       .describe('Exact printed header cell text, one string per column'),
     rows: z.array(z.array(metaText(200)).min(1).max(META_MAX_COLUMNS)).min(1).max(META_MAX_ROWS)
@@ -5485,7 +5487,7 @@ registerTool(
   {
     title: 'Export the binder to PDF',
     description:
-      "Write the binder to a single PDF: pages in order, bookmarks retargeted, marks and tapes applied. Source files are opened read-only and never modified. A path may replace only this binder's own prior export when its current SHA-256 still matches the journal; unrelated or edited files are refused. Returns qpdf validation results. For a flattened copy with accessibility structure tags, set accessible to true. To tag headings and tables, also pass accessibleMeta (requires accessible true and flatten true): headings and tables name a 1-based binder page, and their text must match printed text on that page exactly or the export is refused with nothing written. A table caption is always recorded as the table title, and is also tagged as the caption when the same text is printed on the line directly before or after the table. Omit accessibleMeta for the default tagging. PDF/UA conformance requires separate independent validation.",
+      "Write the binder to a single PDF: pages in order, bookmarks retargeted, marks and tapes applied. Source files are opened read-only and never modified. A path may replace only this binder's own prior export when its current SHA-256 still matches the journal; unrelated or edited files are refused. Returns qpdf validation results. For a flattened copy with accessibility structure tags, set accessible to true. To tag headings and tables, also pass accessibleMeta (requires accessible true and flatten true): headings and tables name a 1-based binder page, and their text must match printed text on that page exactly or the export is refused with nothing written. A table caption is optional. When given, it must match an unclaimed printed line directly before the first row or directly after the last row, and it is then tagged as the caption and recorded as the table title; a caption that does not match is refused with nothing written. Omit the caption to tag the table without one. Omit accessibleMeta for the default tagging. PDF/UA conformance requires separate independent validation.",
     inputSchema: {
       output: z.string().describe('Path for the exported .pdf'),
       includeVariance: z.boolean().optional().describe('Print the signed variance line on calculator tapes (default true).'),
