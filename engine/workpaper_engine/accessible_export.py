@@ -10,7 +10,9 @@ Design guarantees:
   `/ActualText`, never applies a blanket single-tag wrapper to arbitrary pages,
   and never hides or removes material.
 - Parses actual page content streams, decodes text runs in visual reading order
-  (accounting for `/CropBox` and `/Rotate`), wraps actual content operators with
+  (accounting for `/CropBox` and `/Rotate`, and for each page's printed reading direction taken from
+  the text and graphics matrices: upright, 90/270 degrees sideways or upside down; mixed, skewed or
+  mirrored axes are refused, never guessed), wraps actual content operators with
   unique per-page `/MCID` marked-content sequences (`BDC`/`EMC`), and links them
   bidirectionally to `/StructTreeRoot` (`/Document` -> `/Sect` -> `/H1`..`/H6`,
   `/P`, `/Table` -> `/Caption`, `/TR`, `/TH` with `/Scope`, `/TD`) and `/ParentTree`.
@@ -518,6 +520,75 @@ class _TextOp:
     vx_end_pt: float
     font_size: float
     op_name: str
+    # Raw display-space start/end (points, origin top-left, y down) and the text's own
+    # (baseline, up) axes in display space; resolved into readable coordinates per page.
+    disp_start: tuple[float, float] = (0.0, 0.0)
+    disp_end: tuple[float, float] = (0.0, 0.0)
+    axes: tuple[tuple[int, int], tuple[int, int]] | None = None
+
+
+# Printed reading directions, as (baseline, up) unit vectors in display space (y down). Only
+# the four unmirrored axis-aligned turns are readable without guessing.
+_UPRIGHT_AXES = ((1, 0), (0, -1))
+_READABLE_AXES = frozenset({
+    _UPRIGHT_AXES,
+    ((0, 1), (1, 0)),    # page turned 90 degrees clockwise to read
+    ((-1, 0), (0, 1)),   # upside down
+    ((0, -1), (-1, 0)),  # page turned 90 degrees counter-clockwise to read
+})
+
+
+def _display_dir(rotate: int, vx: float, vy: float) -> tuple[float, float]:
+    """Map a user-space direction into display space (y down) under the effective /Rotate."""
+    if rotate == 90:
+        return (vy, vx)
+    if rotate == 180:
+        return (-vx, vy)
+    if rotate == 270:
+        return (-vy, -vx)
+    return (vx, -vy)
+
+
+def _snap_axis(x: float, y: float) -> tuple[int, int] | None:
+    norm = math.hypot(x, y)
+    if not math.isfinite(norm) or norm < 1e-9:
+        return None
+    x, y = x / norm, y / norm
+    for sx, sy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        if abs(x - sx) <= 1e-3 and abs(y - sy) <= 1e-3:
+            return (sx, sy)
+    return None
+
+
+def _text_axes(
+    geom: PageGeom, trm: tuple[float, ...], font_size: float, tz: float
+) -> tuple[tuple[int, int], tuple[int, int]] | None:
+    """The text's (baseline, up) display axes from its text and graphics matrices, or None
+    when they are degenerate, skewed, mirrored or not one of the four readable turns."""
+    scale_x = font_size * tz
+    if not (math.isfinite(scale_x) and math.isfinite(font_size)) or scale_x == 0 or font_size == 0:
+        return None
+    sx = math.copysign(1.0, scale_x)
+    sy = math.copysign(1.0, font_size)
+    baseline = _snap_axis(*_display_dir(geom.rotate, trm[0] * sx, trm[1] * sx))
+    up = _snap_axis(*_display_dir(geom.rotate, trm[2] * sy, trm[3] * sy))
+    if baseline is None or up is None or (baseline, up) not in _READABLE_AXES:
+        return None
+    return (baseline, up)
+
+
+def _to_readable(
+    axes: tuple[tuple[int, int], tuple[int, int]], dw: float, dh: float, x: float, y: float
+) -> tuple[float, float]:
+    """Display point -> readable point (x along the baseline, y toward the text's down)."""
+    baseline = axes[0]
+    if baseline == (0, 1):
+        return (y, dw - x)
+    if baseline == (-1, 0):
+        return (dw - x, dh - y)
+    if baseline == (0, -1):
+        return (dh - y, x)
+    return (x, y)
 
 
 @dataclass
@@ -557,6 +628,8 @@ class _PagePlan:
     bt_et_spans: dict[int, int]  # bt_idx -> et_idx
     lines: list[_VisualLine]
     blocks: list[tuple[str, float, float, Any]] = field(default_factory=list)
+    axes: tuple[tuple[int, int], tuple[int, int]] = _UPRIGHT_AXES
+    display_size: tuple[float, float] = (0.0, 0.0)
 
 
 def _parse_page_content(page: Any, page_index: int) -> _PagePlan:
@@ -754,7 +827,7 @@ def _parse_page_content(page: Any, page_index: int) -> _PagePlan:
                     tm = _mat_mul((1.0, 0.0, 0.0, 1.0, tx, 0.0), tm)
 
             trm_end = _mat_mul(tm, ctm)
-            end_nx, _ = user_to_visual(geom, trm_end[4], trm_end[5])
+            end_nx, end_ny = user_to_visual(geom, trm_end[4], trm_end[5])
             vx_pt = start_nx * dw
             vy_pt = start_ny * dh
             vx_end_pt = max(vx_pt, end_nx * dw)
@@ -769,6 +842,9 @@ def _parse_page_content(page: Any, page_index: int) -> _PagePlan:
                 vx_end_pt=vx_end_pt,
                 font_size=eff_size,
                 op_name=op,
+                disp_start=(vx_pt, vy_pt),
+                disp_end=(end_nx * dw, end_ny * dh),
+                axes=_text_axes(geom, trm_start, font_size, tz),
             )
             pending_ops_in_bt.append(top)
             all_text_ops.append(top)
@@ -779,12 +855,35 @@ def _parse_page_content(page: Any, page_index: int) -> _PagePlan:
             f"Page {page_num} has an unclosed BT text object.",
         )
 
+    # Resolve ONE printed reading direction for the page from the text's own baseline and up
+    # axes. Mixed, skewed, mirrored or degenerate axes are never guessed.
+    visible_axes = {o.axes for o in all_text_ops if o.text.strip()}
+    if not visible_axes:
+        axes = _UPRIGHT_AXES
+    elif len(visible_axes) != 1 or None in visible_axes:
+        raise AccessibleExportRefusal(
+            "AMBIGUOUS_READING_ORDER",
+            f"Page {page_num} text does not share one unmirrored, axis-aligned reading direction "
+            "(mixed, skewed, mirrored or degenerate text matrices); refusing to guess a reading "
+            "order. No output was written.",
+        )
+    else:
+        axes = next(iter(visible_axes))
+    if axes != _UPRIGHT_AXES:
+        for o in all_text_ops:
+            sx, sy = _to_readable(axes, dw, dh, *o.disp_start)
+            ex, _ = _to_readable(axes, dw, dh, *o.disp_end)
+            o.vx_pt, o.vy_pt = sx, sy
+            o.vx_end_pt = max(sx, ex)
+
     lines = _group_text_ops_into_lines(all_text_ops)
     return _PagePlan(
         page_index=page_index,
         instructions=instructions,
         bt_et_spans=bt_et_spans,
         lines=lines,
+        axes=axes,
+        display_size=(dw, dh),
     )
 
 
@@ -1028,6 +1127,7 @@ class _NotePlan:
     vx_pt: float
     vy_pt: float
     popup: Dictionary | None = None
+    corners_pt: tuple[tuple[float, float], ...] = ()  # display-space rect corners (points)
 
 
 # Marker for an explicitly present but unusable /Pg: never replaced by an inherited page.
@@ -1318,6 +1418,7 @@ def _validate_note(
         vx_pt=min(c[0] for c in corners) * dw,
         vy_pt=min(c[1] for c in corners) * dh,
         popup=claimed_popup,
+        corners_pt=tuple((c[0] * dw, c[1] * dh) for c in corners),
     )
 
 
@@ -2213,8 +2314,16 @@ def apply_accessible_tagging(
 
         # Native sticky notes join the page-local visual reading order (top-left of the note's
         # displayed rectangle); the stable sort keeps /Annots order for notes at the same spot.
+        # On a page printed in a sideways or inverted direction the anchor is the top-left of
+        # the note's rectangle as read, mapped with the same frame as the text.
         for note_plan in page_notes[p_idx]:
-            blocks.append(("note", note_plan.vy_pt, note_plan.vx_pt, note_plan))
+            note_x, note_y = note_plan.vx_pt, note_plan.vy_pt
+            if plan.axes != _UPRIGHT_AXES and note_plan.corners_pt:
+                dw_p, dh_p = plan.display_size
+                mapped = [_to_readable(plan.axes, dw_p, dh_p, cx, cy) for cx, cy in note_plan.corners_pt]
+                note_x = min(m[0] for m in mapped)
+                note_y = min(m[1] for m in mapped)
+            blocks.append(("note", note_y, note_x, note_plan))
 
         blocks.sort(key=lambda b: (b[1], b[2]))
         plan.blocks = blocks
