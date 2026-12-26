@@ -26,7 +26,6 @@ from workpaper_engine.native_editor.api import native_edit_apply, native_edit_in
 from workpaper_engine.native_editor.cff_fonts import CffFont, build_cid_subset, same_glyph
 from workpaper_engine.native_editor.fonts import OpenTypeCffFace, TrueTypeFace, get_bundled_font_face
 from workpaper_engine.native_editor.models import NativeEditRefusal
-from workpaper_engine.native_editor.paragraph_editor import join_paragraphs_bytes
 
 BEFORE = "Total due 125. Total due 125. Total due 125."
 AFTER = "Total paid 3,467.89 to Zoë"
@@ -544,17 +543,13 @@ SHUFFLED = BEFORE.replace("125", "152")
 
 
 @needs_cff
-@pytest.mark.parametrize("program", ["scaled", "damaged"])
-def test_a_character_the_font_may_lack_is_asked_about(
-    program: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_character_the_font_may_lack_is_asked_about(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The text would save, but the page would show nothing where the new digits belong."""
     _install(monkeypatch)
     chars = "".join(sorted(set(BEFORE)))
-    data = _name_keyed_cff(_cff_parts()[1], chars, scale=1 / 2048) if program == "scaled" else b"not a font" * 9
-    pdf = _cff_sample(data)
+    pdf = _cff_sample(_name_keyed_cff(_cff_parts()[1], chars, scale=1 / 2048))
     assert _asked(pdf, tmp_path, BEFORE.replace("1", "7"))[0]["characters"] == ["7"]
-    # What the page already shows can still be reused.
+    # A character the font has can still be reused.
     _out, result = _edit(pdf, tmp_path, SHUFFLED)
     assert {plan["tier"] for plan in result["fontPlans"].values()} == {"exact-preservation"}
 
@@ -779,9 +774,9 @@ def test_a_character_counts_as_drawn_only_when_the_page_shows_it(kinds: str, fla
         assert not wrong
 
 
-@pytest.mark.parametrize("cid", [False, True])
+@pytest.mark.parametrize("cid", [None, "Identity-H", "own CMap"])
 def test_an_empty_box_already_on_the_page_is_never_reused(
-    cid: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    cid: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Text the page draws as an empty box, here in white, says nothing about what the font holds."""
     _install(monkeypatch)
@@ -802,9 +797,19 @@ def test_an_empty_box_already_on_the_page_is_never_reused(
         if cid:
             table = page.Resources.Font.F1.ToUnicode
             table.write(table.read_bytes().replace(b"endcmap", b"1 beginbfchar\n<0000> <0037>\nendbfchar\nendcmap", 1))
+            if cid == "own CMap":
+                page.Resources.Font.F1.Encoding = pdf.make_stream(
+                    b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /Own def\n"
+                    b"1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n"
+                    b"1 begincidrange\n<0000> <FFFF> 0\nendcidrange\nendcmap end end",
+                    Type=Name.CMap, CMapName=Name.Own,
+                )
         page.contents_add(pdf.make_stream(b"q 1 g BT /F1 14 Tf 72 500 Td " + box + b" Tj ET Q"))
         source = _saved(pdf)
-    assert _asked(source, tmp_path, "Total due 725.")[0]["characters"] == ["7"]
+    asked = _asked(source, tmp_path, "Total due 725.")[0]
+    # A font with its own code table isn't read, so all of its text would change font.
+    assert asked["scope"] == ("all" if cid == "own CMap" else "missing")
+    assert "7" in asked["characters"]
 
 
 def test_characters_already_on_the_page_are_never_asked_about(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -851,16 +856,15 @@ def test_a_ligature_elsewhere_in_the_font_does_not_stop_an_edit(tmp_path: Path, 
 
 
 @needs_cff
-def test_joining_paragraphs_in_an_unreadable_font_keeps_both(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_an_unreadable_font_always_asks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Even for characters the page already has. A yes puts all of the edited text in the similar font."""
     _install(monkeypatch)
-    with pikepdf.open(BytesIO(_cff_sample(b"not a font" * 9, "Total due 125."))) as pdf:
-        pdf.pages[0].Contents = pdf.make_stream(b"BT /F1 14 Tf 72 700 Td (Total) Tj 0 -30 Td (due 125.) Tj ET")
-        source = _saved(pdf)
-    path = tmp_path / "two.pdf"
-    path.write_bytes(source)
-    first, second = native_edit_inspect({"path": str(path), "pageIndex": 0})["page"]["paragraphs"]
-    out, _meta = join_paragraphs_bytes(source, 0, first["id"], second["id"])
-    assert _read_back(out, tmp_path) == ["Total due 125."] * 2
+    source = _cff_sample(b"not a font" * 9, "Total due 125.")
+    assert _asked(source, tmp_path, "Total due 152.")[0]["scope"] == "all"
+    out, _result = _edit(
+        source, tmp_path, "Total due 152.", approvedSubstitution="Liberation Sans", allowExpandIntoClearSpace=True
+    )
+    assert _read_back(out, tmp_path) == ["Total due 152."] * 2
 
 
 @pytest.mark.parametrize("family", ["Liberation Sans", "Bitstream Vera Sans"])

@@ -13,7 +13,7 @@ from pathlib import Path
 import re
 import struct
 import sys
-from typing import Any, Iterator, Sequence
+from typing import Any, Iterator
 import unicodedata
 import zlib
 
@@ -21,8 +21,8 @@ import pikepdf
 from pikepdf import Array, Dictionary, Name, Stream, String
 
 from .cff_fonts import CffFont, build_cid_subset, same_glyph
-from .content_parser import _build_simple_encoding, inspect_font_resource, inspect_page
-from .models import FontInfo, NativeEditRefusal, TextRun
+from .content_parser import _build_simple_encoding, inspect_font_resource
+from .models import FontInfo, NativeEditRefusal
 
 MAX_FONT_BYTES = 8_000_000
 # An installed font can be far larger than one embedded in a PDF (Asian font collections).
@@ -1504,20 +1504,17 @@ class _EmbeddedProgram:
             return bool(self.cff.glyph(gid).outline)
         return bool(self.face is not None and self.face.glyph_bytes(gid))
 
-    def draws(self, code: int, ch: str) -> bool | None:
-        """True or False when it is known, None when a glyph is drawn that may be another character."""
-        gid, sure = self._lookup(code, ch)
+    def draws(self, code: int, ch: str) -> bool:
+        """True only when the font is known to draw this character for this code."""
+        gid = self.gid(code, ch)
         if gid is None:
             return False
         try:
-            if not ch.isspace() and not self.has_ink(gid):
-                return False
+            return ch.isspace() or self.has_ink(gid)
         except (ValueError, IndexError, struct.error):
             # A CFF glyph this reader can't run, such as an accent built from two others, is still
             # there to reuse. It just can't be compared or copied.
-            if self.cff is None:
-                return False
-        return True if sure else None
+            return self.cff is not None
 
 
 _LIGATURES = {"ff": "\ufb00", "fi": "\ufb01", "fl": "\ufb02", "ffi": "\ufb03", "ffl": "\ufb04"}
@@ -1546,20 +1543,6 @@ def _parse_embedded(font_dict: Dictionary, info: FontInfo) -> _EmbeddedProgram |
 def _open_embedded(font_dict: Dictionary, info: FontInfo) -> _EmbeddedProgram | None:
     program = _parse_embedded(font_dict, info)
     return program if program is not None and program.readable else None
-
-
-def _shown_codes(
-    pdf: pikepdf.Pdf, page_obj: Dictionary, font_resource: str, moved_runs: Sequence[TextRun]
-) -> set[tuple[int, str]]:
-    """(code, character) pairs in the text this font paints on the page. moved_runs are being rewritten."""
-    index = next((i for i, page in enumerate(pdf.pages) if page.obj.objgen == page_obj.objgen), None)
-    runs = [*moved_runs, *(inspect_page(pdf, index).runs if index is not None else ())]
-    return {
-        (glyph.code, glyph.char)
-        for run in runs
-        if run.font_resource == font_resource and not run.form_chain and not run.oc_hidden and run.render_mode not in (3, 7)
-        for glyph in run.glyphs
-    }
 
 
 def _simple_outline(data: bytes) -> tuple[Any, ...]:
@@ -2024,7 +2007,6 @@ def resolve_font_plan(
     *,
     preserve_chars: str = "",
     approved_substitution: str | None = None,
-    moved_runs: Sequence[TextRun] = (),
 ) -> tuple[FontResolutionPlan, str | None]:
     """Resolve how required_text can be encoded on page_obj.
 
@@ -2048,22 +2030,11 @@ def resolve_font_plan(
     sub_face = program.face if program is not None else None
     if program is not None and not program.readable:
         program = None
-    shown: set[tuple[int, str]] | None = None
+    # Nothing on the page can prove what an unreadable font holds, so every character counts as missing.
+    unreadable = program is None and info.embedded_format in ("truetype", *_CFF_FORMATS)
 
     def _has_real_glyph(code: int, ch: str) -> bool:
-        nonlocal shown
-        if program is None:
-            if info.embedded_format not in ("truetype", *_CFF_FORMATS):
-                return True
-        else:
-            known = program.draws(code, ch)
-            if known is not None:
-                return known
-        # The font can't be read, or viewers may differ on this code. What the page already shows
-        # can be shown again.
-        if shown is None:
-            shown = _shown_codes(pdf, page_obj, req_key, moved_runs)
-        return (code, ch) in shown
+        return not unreadable if program is None else program.draws(code, ch)
 
     if info.is_subset and not info.is_cid:
         # For Simple subset fonts, never assume un-embedded WinAnsi/MacRoman slots exist:
@@ -2307,7 +2278,8 @@ def resolve_font_plan(
     # reused at all, or an accent would sit in a different font from its letter, it draws everything.
     substitute_chars = list(best_gap["unsupported"]) if best_gap else list(missing)
     whole = (
-        not uniform_encoding
+        unreadable
+        or not uniform_encoding
         or info.capability == "inspect-only"
         or any(unicodedata.category(ch)[0] == "M" for ch in substitute_chars)
     )
@@ -2385,7 +2357,6 @@ def resolve_text_fonts(
     font_resource: str,
     text: str,
     approved_substitution: str | None = None,
-    moved_runs: Sequence[TextRun] = (),
 ) -> tuple[FontResolutionPlan, FontResolutionPlan | None, frozenset[str]]:
     """Return (main plan, substitute plan or None, characters the substitute draws).
 
@@ -2393,7 +2364,7 @@ def resolve_text_fonts(
     approval for this edit, a character neither has is refused rather than drawn in another font.
     """
     try:
-        return resolve_font_plan(pdf, page_obj, font_resource, text, moved_runs=moved_runs)[0], None, frozenset()
+        return resolve_font_plan(pdf, page_obj, font_resource, text)[0], None, frozenset()
     except NativeEditRefusal as exc:
         if not approved_substitution or not exc.details.get("canSubstitute"):
             raise
@@ -2401,11 +2372,9 @@ def resolve_text_fonts(
     chars = frozenset(details.get("substituteChars") or ())
     kept = "".join(ch for ch in text if ch not in chars)
     if details.get("substitutionScope") != "missing" or not kept.strip():
-        plan, _ = resolve_font_plan(
-            pdf, page_obj, font_resource, text, approved_substitution=approved_substitution, moved_runs=moved_runs
-        )
+        plan, _ = resolve_font_plan(pdf, page_obj, font_resource, text, approved_substitution=approved_substitution)
         return plan, None, frozenset()
-    main, _ = resolve_font_plan(pdf, page_obj, font_resource, kept, moved_runs=moved_runs)
+    main, _ = resolve_font_plan(pdf, page_obj, font_resource, kept)
     substitute, _ = resolve_font_plan(
         pdf, page_obj, font_resource, "".join(sorted(chars)), approved_substitution=approved_substitution
     )
