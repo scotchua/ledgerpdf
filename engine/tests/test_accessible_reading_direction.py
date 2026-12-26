@@ -29,6 +29,7 @@ from workpaper_engine.accessible_export import (
     _extract_tounicode_map,
     _simple_encoding_table,
     apply_accessible_tagging,
+    validate_pdfua_structural,
 )
 from workpaper_engine.binder import export_binder
 from workpaper_engine.geometry import page_geom
@@ -179,19 +180,21 @@ def spec(src: Path, out: Path, binder_turn: int, meta: dict | None = None, acces
 # ------------------------------------------------------------------------------- readers
 
 
-def painted_texts(page) -> list[tuple[int | None, str]]:
-    """(MCID or None, decoded text) for every text-showing operator, in paint order."""
+def painted_texts(page) -> list[tuple[int | str | None, str]]:
+    """(MCID, /Artifact or None, decoded text) for every text show in paint order."""
     fonts = page.obj.Resources.Font
     cache: dict[str, tuple] = {}
-    painted: list[tuple[int | None, str]] = []
-    mcid = None
+    painted: list[tuple[int | str | None, str]] = []
+    mark = None
     font = None
     for operands, operator in pikepdf.parse_content_stream(page):
         op = str(operator)
         if op == "BDC":
-            mcid = int(operands[1]["/MCID"])
+            mark = int(operands[1]["/MCID"])
+        elif op == "BMC":
+            mark = str(operands[0])
         elif op == "EMC":
-            mcid = None
+            mark = None
         elif op == "Tf":
             font = str(operands[0])
         elif op in ("Tj", "TJ"):
@@ -202,7 +205,7 @@ def painted_texts(page) -> list[tuple[int | None, str]]:
             fobj, cmap, code_len, table = cache[font]
             strings = [operands[0]] if op == "Tj" else [e for e in operands[0] if isinstance(e, pikepdf.String)]
             text = "".join(_decode_pdf_string(bytes(s), fobj, cmap, code_len, table)[0] for s in strings)
-            painted.append((mcid, text))
+            painted.append((mark, text))
     return painted
 
 
@@ -210,7 +213,9 @@ def texts_by_mcid(page) -> dict[int, str]:
     """The text painted inside each MCID of the output page (decoded from the real fonts)."""
     found: dict[int, list[str]] = {}
     for mcid, text in painted_texts(page):
-        assert mcid is not None, "text painted outside any marked-content sequence"
+        if mcid == "/Artifact":
+            continue
+        assert isinstance(mcid, int), "text painted outside any marked-content sequence"
         found.setdefault(mcid, []).append(text)
     return {key: "".join(value) for key, value in found.items()}
 
@@ -267,7 +272,7 @@ def normalized(instructions) -> list:
             return str(value)
 
     return [([norm(o) for o in operands], str(operator))
-            for operands, operator in instructions if str(operator) not in ("BDC", "EMC")]
+            for operands, operator in instructions if str(operator) not in ("BMC", "BDC", "EMC")]
 
 
 def page_instructions(path: Path):
@@ -275,12 +280,12 @@ def page_instructions(path: Path):
         return normalized(pikepdf.parse_content_stream(pdf.pages[0]))
 
 
-def render(path: Path):
+def render(path: Path, scale=1):
     doc = pdfium.PdfDocument(str(path))
     try:
         page = doc[0]
         try:
-            return page.render(scale=1).to_pil().convert("RGB")
+            return page.render(scale=scale).to_pil().convert("RGB")
         finally:
             page.close()
     finally:
@@ -549,6 +554,114 @@ def test_inconsistent_or_ambiguous_axes_are_refused_not_guessed(tmp_path, extra,
         export_binder(spec(src, out, binder_turn, meta))
     assert not out.exists()
     assert src.read_bytes() == before
+
+
+def add_crop_stamp(pdf, _turn, operators, *, same_text_object=False, graphics=b""):
+    page = pdf.pages[0]
+    instructions = list(pikepdf.parse_content_stream(page))
+    font = next(args[0] for args, op in instructions if str(op) == "Tf")
+    stamp = f"{font} 11 Tf {operators}".encode("ascii")
+    contents = page.Contents.read_bytes()
+    if same_text_object:
+        # Put the stamp in the same BT..ET as North, so an MCID around the whole
+        # text object would wrongly absorb the artifact along with the heading.
+        head, end, tail = contents.rpartition(b"ET")
+        assert end == b"ET"
+        contents = head + stamp + b"\n" + end + tail
+    else:
+        contents += b"\nq " + graphics + b" BT " + stamp + b" ET Q\n"
+    page.Contents = pdf.make_stream(contents)
+
+
+@pytest.mark.parametrize("source_turn", TURNS)
+@pytest.mark.parametrize("operators,same_text_object", [
+    ("0 1 -1 0 608 640 Tm (STAMP) Tj", True),
+    ("0 1 -1 0 608 640 Tm [240 (ST) -110 (AMP) 6000] TJ", False),
+    ("0 -1 1 0 300 810 Tm [6000 (STAMP) -6000] TJ", False),
+], ids=["Tj-shared-text-object", "TJ-outside-row", "TJ-along-baseline"])
+def test_cropped_stamp_is_marked_but_excluded_from_table_and_reading_order(
+    tmp_path, source_turn, operators, same_text_object,
+):
+    case = (0, source_turn, 0)
+    clean = make_source(tmp_path, case, name="clean.pdf")
+    src = make_source(tmp_path, case, mutate=lambda pdf, turn: add_crop_stamp(
+        pdf, turn, operators, same_text_object=same_text_object,
+    ))
+    before = src.read_bytes()
+    clean_pixels = render(clean, scale=2)
+    assert ImageChops.difference(clean_pixels, render(src, scale=2)).getbbox() is None
+
+    out = tmp_path / "tagged.pdf"
+    result = export_binder(spec(src, out, 0, META))
+    assert result["accessible"]["mcidCount"] == len(ITEMS)
+    assert mcid_reading_order(out) == EXPECTED_TEXTS
+    assert struct_leaves(out) == (EXPECTED_LEAVES, list(range(len(ITEMS))))
+    with pikepdf.open(out) as pdf:
+        assert [text for mark, text in painted_texts(pdf.pages[0]) if mark == "/Artifact"] == ["STAMP"]
+    assert page_instructions(src) == page_instructions(out)
+    assert ImageChops.difference(clean_pixels, render(out, scale=2)).getbbox() is None
+    assert src.read_bytes() == before
+
+
+@pytest.mark.parametrize("source_turn", TURNS)
+@pytest.mark.parametrize("operators,graphics", [
+    ("0 1 -1 0 565 640 Tm (STAMP) Tj", b""),
+    ("0 1 -1 0 598 640 Tm (STAMP) Tj", b""),
+    ("0 -1 1 0 300 810 Tm [-5000 (STAMP) 10000] TJ", b""),
+    ("50 Ts 0 1 -1 0 608 640 Tm (STAMP) Tj", b""),
+    ("400 Tz 0 -1 1 0 300 810 Tm (STAMP) Tj", b""),
+    ("0 1 -1 0 304 320 Tm (STAMP) Tj", b"2 0 0 2 0 0 cm"),
+], ids=["Tj-visible", "Tj-edge", "TJ-intermediate-displacement", "rise", "text-scale", "graphics-scale"])
+def test_crop_does_not_hide_visible_mixed_direction(tmp_path, source_turn, operators, graphics):
+    case = (0, source_turn, 0)
+    clean = make_source(tmp_path, case, name="clean.pdf")
+    src = make_source(tmp_path, case, mutate=lambda pdf, turn: add_crop_stamp(pdf, turn, operators, graphics=graphics))
+    before = src.read_bytes()
+    assert ImageChops.difference(render(clean, scale=2), render(src, scale=2)).getbbox() is not None
+
+    out = tmp_path / "tagged.pdf"
+    with pytest.raises(AccessibleExportRefusal, match="PDFUA_AMBIGUOUS_READING_ORDER"):
+        export_binder(spec(src, out, 0, META))
+    assert not out.exists()
+    assert src.read_bytes() == before
+
+
+def test_uncertain_font_bounds_cannot_exclude_mixed_direction(tmp_path):
+    def mutate(pdf, turn):
+        add_crop_stamp(pdf, turn, "0 1 -1 0 608 640 Tm (STAMP) Tj")
+        fonts = pdf.pages[0].Resources.Font
+        for _, font in fonts.items():
+            if font.get("/Subtype") == Name("/TrueType"):
+                del font.FontDescriptor["/FontBBox"]
+
+    src = make_source(tmp_path, (0, 0, 0), mutate=mutate)
+    out = tmp_path / "tagged.pdf"
+    with pytest.raises(AccessibleExportRefusal, match="PDFUA_AMBIGUOUS_READING_ORDER"):
+        export_binder(spec(src, out, 0, META))
+    assert not out.exists()
+
+
+def test_crop_only_page_still_wraps_all_of_its_text(tmp_path):
+    def only_stamp(pdf, turn):
+        add_crop_stamp(pdf, turn, "0 1 -1 0 608 640 Tm (STAMP) Tj")
+        page = pdf.pages[0]
+        _, save, stamp = page.Contents.read_bytes().rpartition(b"\nq ")
+        assert save
+        page.Contents = pdf.make_stream(save + stamp)
+
+    clean = make_source(tmp_path, (0, 0, 0), name="clean.pdf")
+    clipped = make_source(tmp_path, (0, 0, 0), mutate=only_stamp)
+    out = tmp_path / "tagged.pdf"
+    command = spec(clean, out, 0, META)
+    command["sources"]["B"] = str(clipped)
+    command["pages"].append({"id": "p2", "source": "B", "index": 0})
+    result = export_binder(command)
+    assert result["accessible"]["mcidCount"] == len(ITEMS)
+    failures = [check for check in validate_pdfua_structural(out.read_bytes())["checks"] if not check["passed"]]
+    assert not failures
+    with pikepdf.open(out) as pdf:
+        assert painted_texts(pdf.pages[1]) == [("/Artifact", "STAMP")]
+        assert page_instructions(clipped) == normalized(pikepdf.parse_content_stream(pdf.pages[1]))
 
 
 def effective_rotate(page_obj) -> int:

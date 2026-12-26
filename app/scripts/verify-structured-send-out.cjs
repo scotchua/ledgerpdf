@@ -210,10 +210,11 @@ function verifySavedCopy(pyBin, engineDir, pdf) {
 }
 
 if (!process.versions.electron) {
+  const { buildPython } = require('./lib/build-python.mjs')
   const appDir = path.resolve(__dirname, '..')
   const repoDir = path.resolve(appDir, '..')
   const engineDir = path.join(repoDir, 'engine')
-  const pyBin = path.join(engineDir, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python')
+  const pyBin = buildPython()
   const fontPath = path.join(repoDir, 'tools', 'document-intelligence', 'assets', 'fonts', 'LiberationSans-Regular.ttf')
   const rendererUrl = pathToFileURL(path.join(appDir, 'out/renderer/index.html')).href
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'lpdf-structured-send-out-'))
