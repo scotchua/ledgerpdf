@@ -407,6 +407,24 @@ async function main() {
         pages: 2,
         report: (r) => ({ ...r, vectorPages: [1], rasterWrappedPages: [2], isVectorPreserved: true }),
         reason: /NOT verified as all vector.*page\(s\) 2 are scanned images/
+      },
+      {
+        name: 'hybrid-page',
+        pages: 2,
+        report: (r) => ({ ...r, vectorPages: [1], hybridPages: [2], isVectorPreserved: false }),
+        reason: /NOT verified as all vector.*page\(s\) 2 combine vector content with images.*1 of 2/
+      },
+      {
+        name: 'unknown-page',
+        pages: 2,
+        report: (r) => ({ ...r, vectorPages: [1], unknownPages: [2], isVectorPreserved: false }),
+        reason: /NOT verified as all vector.*page\(s\) 2 could not be confirmed as vector or image content.*1 of 2/
+      },
+      {
+        name: 'unknown-page-with-true-flag',
+        pages: 2,
+        report: (r) => ({ ...r, vectorPages: [1, 2], unknownPages: [2], isVectorPreserved: true }),
+        reason: /NOT verified as all vector.*page\(s\) 2 could not be confirmed/
       }
     ]
     for (const m of mixed) {
@@ -431,6 +449,8 @@ async function main() {
       { name: 'wrong-count', hook: (_f, r) => ({ ...r, pageCount: 5 }) },
       { name: 'incomplete-report', hook: () => ({ vectorReady: true, pageCount: 1 }) },
       { name: 'null-report', hook: () => null },
+      { name: 'malformed-hybrid-list', hook: (_f, r) => ({ ...r, hybridPages: '1' }) },
+      { name: 'malformed-unknown-list', hook: (_f, r) => ({ ...r, unknownPages: { 0: 1 } }) },
       {
         name: 'staged-bytes-changed',
         hook: (file) => {
@@ -561,6 +581,12 @@ async function main() {
         pages: 2,
         report: (r) => ({ ...r, vectorPages: [1, 2], rasterWrappedPages: [7], isVectorPreserved: true }),
         reason: /NOT verified as all vector.*the report listed a page number that is repeated.*2 of 2/
+      },
+      {
+        name: 'repeated-unknown-entry',
+        pages: 2,
+        report: (r) => ({ ...r, vectorPages: [1], unknownPages: [2, 2], isVectorPreserved: false }),
+        reason: /NOT verified as all vector.*page\(s\) 2 could not be confirmed.*the report listed a page number that is repeated/
       },
       {
         name: 'repeated-scanned-entry',

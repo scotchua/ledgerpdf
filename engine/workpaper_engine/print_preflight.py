@@ -8,16 +8,20 @@ Read-only inspection of:
 - Page geometry: MediaBox, CropBox, TrimBox, BleedBox, ArtBox, inherited /Rotate,
   /UserUnit, clipping risks (box outside MediaBox or content outside CropBox),
   and mixed page sizes across the document.
-- Vector preservation check: verifies that a captured print spool PDF retains
-  vector text/path operators and embedded fonts instead of rasterized page images.
+- Vector preservation check: classifies every page of a captured print spool PDF
+  from rendered evidence (see `classify_pages`), not from operator presence.
+  Operators such as Tj or re only show that content was written, not that it
+  paints anything (invisible OCR text, clip-only paths, zero-alpha fills).
 """
 
 from __future__ import annotations
 
+from ctypes import byref, c_int, c_void_p, cast
 from hashlib import sha256
 from io import BytesIO
 import math
 import re
+import time
 from typing import Any
 
 import pikepdf
@@ -35,6 +39,41 @@ STANDARD_14 = frozenset({
 })
 SUBSET_PREFIX = re.compile(r"^[A-Z]{6}\+")
 SIZE_TOLERANCE_PT = 0.5
+
+# Content classification bounds. Anything beyond a bound is reported as unknown
+# (never as vector), so a hostile or huge file cannot make the check pass.
+MAX_CLASSIFY_PAGES = 500
+MAX_FORM_DEPTH = 8
+MAX_PAGE_OBJECTS = 20_000
+MAX_TOTAL_OBJECTS = 200_000
+MAX_PAGE_PIXELS = 1_100_000
+MAX_TOTAL_RENDER_PIXELS = 600_000_000
+MAX_CLASSIFY_SECONDS = 120.0
+RENDER_DPI_SCALE = 96 / 72
+RENDER_MAX_SIDE_PX = 1024
+# Smallest per-channel change, out of 255, that counts as ink. Both renders come
+# from the same engine, so unchanged pixels match exactly; this only ignores
+# differences nobody could see.
+MIN_INK_DELTA = 8
+_WHITE = (255, 255, 255, 255)
+_BLACK = (0, 0, 0, 255)
+
+CLASS_VECTOR = "vector"
+CLASS_RASTER = "raster"
+CLASS_HYBRID = "hybrid"
+CLASS_UNKNOWN = "unknown"
+
+CLASSIFICATION_LIMITATIONS = [
+    "Each page is rendered in memory at no more than 96/72 scale and 1024 pixels on its longest side, "
+    "and compared with the same page with its text, path and shading objects switched off, then with its "
+    "images switched off. Vector art too thin or too faint to change that render is reported as unknown.",
+    "Vector paint that matches the paper color is not counted as vector. An image that paints only the "
+    "paper color is still reported as an image.",
+    "Annotations and form-field appearances are not classified. A page whose only visible content is an "
+    "annotation is reported as unknown.",
+    "Image resolution and the resolution of any output device are not measured.",
+    "A page beyond the page, object, nesting, pixel or time limits is reported as unknown.",
+]
 
 
 class PreflightRefusal(ValueError):
@@ -468,8 +507,300 @@ def print_preflight(command: dict[str, Any]) -> dict[str, Any]:
     return preflight_bytes(data, source_sha256=digest)
 
 
+class _Incomplete(Exception):
+    """The analysis of a page could not be finished. The page is reported as unknown."""
+
+
+class _Budget:
+    """Shared limits for one document. Exceeding any of them raises _Incomplete."""
+
+    def __init__(self) -> None:
+        self.started = time.monotonic()
+        self.objects = 0
+        self.pixels = 0
+
+    def check_time(self) -> None:
+        if time.monotonic() - self.started > MAX_CLASSIFY_SECONDS:
+            raise _Incomplete("The time limit for checking page content was reached.")
+
+    def spend_pixels(self, pixels: int) -> None:
+        self.check_time()
+        self.pixels += pixels
+        if self.pixels > MAX_TOTAL_RENDER_PIXELS:
+            raise _Incomplete("The rendering limit for checking page content was reached.")
+
+
+def _collect_candidates(raw_page: Any, budget: _Budget) -> tuple[list[Any], list[Any]]:
+    """List the active objects that might paint, including those inside nested Forms.
+
+    Returns (vector, images). Text in an invisible or clip-only render mode and
+    paths with neither fill nor stroke cannot paint, so they are left out; this
+    only avoids work, because the renders decide what is visible. Anything the
+    walk cannot account for raises _Incomplete.
+    """
+    import pypdfium2.raw as raw
+
+    vector: list[Any] = []
+    images: list[Any] = []
+    count = raw.FPDFPage_CountObjects(raw_page)
+    if count < 0 or count > MAX_PAGE_OBJECTS:
+        raise _Incomplete("The page has too many objects, or they could not be counted.")
+    stack: list[tuple[Any, int]] = []
+    for index in range(count):
+        obj = raw.FPDFPage_GetObject(raw_page, index)
+        if not obj:
+            raise _Incomplete("A page object could not be read.")
+        stack.append((obj, 0))
+    seen: set[int] = set()
+    visited = 0
+    while stack:
+        obj, depth = stack.pop()
+        key = cast(obj, c_void_p).value
+        if key is None:
+            raise _Incomplete("A page object could not be identified.")
+        if key in seen:
+            continue
+        seen.add(key)
+        visited += 1
+        budget.objects += 1
+        if visited > MAX_PAGE_OBJECTS or budget.objects > MAX_TOTAL_OBJECTS:
+            raise _Incomplete("The object limit for checking page content was reached.")
+        if visited % 256 == 0:
+            budget.check_time()
+        active = c_int()
+        if not raw.FPDFPageObj_GetIsActive(obj, byref(active)):
+            raise _Incomplete("A page object's state could not be read.")
+        if not active.value:
+            continue
+        kind = raw.FPDFPageObj_GetType(obj)
+        if kind == raw.FPDF_PAGEOBJ_FORM:
+            if depth >= MAX_FORM_DEPTH:
+                raise _Incomplete("Nested forms go deeper than the checking limit.")
+            children = raw.FPDFFormObj_CountObjects(obj)
+            if children < 0 or visited + len(stack) + children > MAX_PAGE_OBJECTS:
+                raise _Incomplete("A form has too many objects, or they could not be counted.")
+            for index in range(children):
+                child = raw.FPDFFormObj_GetObject(obj, index)
+                if not child:
+                    raise _Incomplete("A form object could not be read.")
+                stack.append((child, depth + 1))
+        elif kind == raw.FPDF_PAGEOBJ_TEXT:
+            # Render modes 3 (invisible, as OCR text layers use) and 7 (clip only) never paint.
+            if raw.FPDFTextObj_GetTextRenderMode(obj) not in (3, 7):
+                vector.append(obj)
+        elif kind == raw.FPDF_PAGEOBJ_PATH:
+            fill = c_int()
+            stroke = c_int()
+            if not raw.FPDFPath_GetDrawMode(obj, byref(fill), byref(stroke)):
+                raise _Incomplete("A path object's paint mode could not be read.")
+            if fill.value != 0 or stroke.value:
+                vector.append(obj)
+        elif kind == raw.FPDF_PAGEOBJ_SHADING:
+            vector.append(obj)
+        elif kind == raw.FPDF_PAGEOBJ_IMAGE:
+            images.append(obj)
+        else:
+            raise _Incomplete("The page has an object of a kind the check does not recognize.")
+    return vector, images
+
+
+def _render_rgb(page: Any, scale: float, pixels: int, budget: _Budget, background: tuple[int, int, int, int]) -> Any:
+    budget.spend_pixels(pixels)
+    bitmap = page.render(scale=scale, may_draw_forms=False, draw_annots=False, fill_color=background)
+    try:
+        return bitmap.to_pil().convert("RGB")
+    finally:
+        bitmap.close()
+
+
+def _ink_changed(before: Any, after: Any) -> bool:
+    from PIL import ImageChops
+
+    if before.size != after.size:
+        raise _Incomplete("The comparison renders did not match in size.")
+    extrema = ImageChops.difference(before, after).getextrema()
+    return max(high for _, high in extrema) >= MIN_INK_DELTA
+
+
+def _painted_when_objects_off(
+    page: Any,
+    targets: list[Any],
+    reference: Any,
+    scale: float,
+    pixels: int,
+    budget: _Budget,
+    background: tuple[int, int, int, int],
+) -> bool:
+    """True when switching `targets` off changes the render. Every object is switched back on."""
+    import pypdfium2.raw as raw
+
+    switched: list[Any] = []
+    try:
+        for obj in targets:
+            active = c_int()
+            if not raw.FPDFPageObj_GetIsActive(obj, byref(active)):
+                raise _Incomplete("A page object's state could not be read.")
+            if not active.value:
+                continue
+            if not raw.FPDFPageObj_SetIsActive(obj, False):
+                raise _Incomplete("A page object could not be switched off for the comparison.")
+            switched.append(obj)
+            now = c_int()
+            if not raw.FPDFPageObj_GetIsActive(obj, byref(now)) or now.value:
+                raise _Incomplete("A page object did not switch off for the comparison.")
+        if not switched:
+            return False
+        return _ink_changed(reference, _render_rgb(page, scale, pixels, budget, background))
+    finally:
+        restored = True
+        for obj in switched:
+            if not raw.FPDFPageObj_SetIsActive(obj, True):
+                restored = False
+                continue
+            now = c_int()
+            if not raw.FPDFPageObj_GetIsActive(obj, byref(now)) or not now.value:
+                restored = False
+        if not restored:
+            raise _Incomplete("The page state could not be restored after the comparison.")
+
+
+def _classification(vector: bool | None, image: bool | None, reason: str, complete: bool = True) -> dict[str, Any]:
+    if vector and image:
+        label = CLASS_HYBRID
+    elif vector:
+        label = CLASS_VECTOR
+    elif image:
+        label = CLASS_RASTER
+    else:
+        label = CLASS_UNKNOWN
+    return {
+        "classification": label,
+        "vectorPainted": vector,
+        "imagePainted": image,
+        "reason": reason,
+        "analysisComplete": complete,
+    }
+
+
+def _classify_page(page: Any, budget: _Budget) -> dict[str, Any]:
+    """Classify one open PDFium page by what it visibly paints.
+
+    The page must belong to a private in-memory document. Objects are switched
+    off only for the length of one comparison and are always switched back on.
+    """
+    budget.check_time()
+    vector, images = _collect_candidates(page.raw, budget)
+    if not vector and not images:
+        return _classification(
+            False, False,
+            "No object on the page can paint (the page is blank, or holds only invisible text or clip-only paths).",
+        )
+    width, height = page.get_size()
+    if not all(isinstance(v, float) and math.isfinite(v) and v > 0 for v in (width, height)):
+        raise _Incomplete("The page size could not be read.")
+    scale = min(RENDER_DPI_SCALE, RENDER_MAX_SIDE_PX / max(width, height))
+    pixels = math.ceil(width * scale) * math.ceil(height * scale)
+    if pixels > MAX_PAGE_PIXELS:
+        raise _Incomplete("The page is too large to check within the pixel limit.")
+    reference = _render_rgb(page, scale, pixels, budget, _WHITE)
+    vector_painted = bool(vector) and _painted_when_objects_off(
+        page, vector, reference, scale, pixels, budget, _WHITE
+    )
+    image_painted = False
+    if images:
+        image_painted = _painted_when_objects_off(page, images, reference, scale, pixels, budget, _WHITE)
+        if not image_painted:
+            # An image that paints only the paper color (a blank scan) leaves no mark on white.
+            # Against black it does, while a zero-alpha, clipped-out or covered image still does not.
+            dark = _render_rgb(page, scale, pixels, budget, _BLACK)
+            image_painted = _painted_when_objects_off(page, images, dark, scale, pixels, budget, _BLACK)
+    if vector_painted and image_painted:
+        reason = "Visible vector content and visible images were both found on the page."
+    elif vector_painted:
+        reason = "Visible vector content was found and no visible image was found."
+    elif image_painted:
+        reason = "A visible image was found and no visible vector content was found; the page prints as an image."
+    else:
+        reason = "Nothing on the page was confirmed as visible (blank, covered, transparent or faint content)."
+    return _classification(vector_painted, image_painted, reason)
+
+
+def _unknown_page(reason: str, complete: bool = False) -> dict[str, Any]:
+    return _classification(None if not complete else False, None if not complete else False, reason, complete)
+
+
+def classify_pages(data: bytes, page_count: int) -> list[dict[str, Any]]:
+    """Classify each page as vector, raster, hybrid or unknown from rendered evidence.
+
+    Per page, on a private in-memory PDFium copy of `data` (nothing is written
+    and the input bytes are never changed): render the page, render it again
+    with every active text, path and shading object switched off (nested Form
+    contents included), then again with images switched off. A kind counts as
+    painted only if switching it off changes the render.
+    - vector: visible vector content and no visible image
+    - raster: a visible image and no visible vector content
+    - hybrid: both
+    - unknown: neither confirmed (blank, hidden, covered, transparent), or the
+      analysis could not be completed within its limits (`analysisComplete` false)
+    Embedded scripts are never run: no form environment is created.
+    """
+    results: list[dict[str, Any]] = []
+
+    def fill(reason: str, start: int) -> None:
+        for number in range(start, page_count + 1):
+            results.append({"pageNumber": number, **_unknown_page(reason)})
+
+    try:
+        import pypdfium2 as pdfium
+
+        doc = pdfium.PdfDocument(bytes(data))
+    except Exception:
+        fill("The page content could not be opened for checking.", 1)
+        return results
+    try:
+        if len(doc) != page_count:
+            results.clear()
+            fill("The page count did not match while checking page content.", 1)
+            return results
+        budget = _Budget()
+        for index in range(page_count):
+            number = index + 1
+            if index >= MAX_CLASSIFY_PAGES:
+                results.append({"pageNumber": number, **_unknown_page(
+                    f"Only the first {MAX_CLASSIFY_PAGES} pages are checked for content type.")})
+                continue
+            page = None
+            try:
+                page = doc[index]
+                results.append({"pageNumber": number, **_classify_page(page, budget)})
+            except _Incomplete as exc:
+                results.append({"pageNumber": number, **_unknown_page(str(exc))})
+            except Exception:
+                results.append({"pageNumber": number, **_unknown_page("The page content could not be checked.")})
+            finally:
+                if page is not None:
+                    try:
+                        page.close()
+                    except Exception:
+                        pass
+    finally:
+        try:
+            doc.close()
+        except Exception:
+            pass
+    return results
+
+
 def verify_vector_spool(command: dict[str, Any]) -> dict[str, Any]:
-    """Confirm a captured spool PDF retains vector text/paths and is NOT rasterized page images."""
+    """Classify a captured spool PDF page by page; claim vector only where it is confirmed.
+
+    `vectorPages` lists pages with visible vector content and no visible image,
+    `rasterWrappedPages` pages that show an image and no vector content,
+    `hybridPages` pages with both, and `unknownPages` pages where neither was
+    confirmed (blank, hidden or unverifiable content). `isVectorPreserved` is
+    true only when every page is in `vectorPages`. This does not measure image
+    resolution or what a printer driver does with the file.
+    """
     path = command.get("path")
     if not isinstance(path, str) or not path:
         raise PreflightRefusal("INVALID_PATH", "Provide a captured spool PDF path.")
@@ -478,23 +809,26 @@ def verify_vector_spool(command: dict[str, Any]) -> dict[str, Any]:
     except (OSError, ValueError):
         raise PreflightRefusal("UNSUPPORTED_PDF", "Captured spool PDF could not be read.") from None
     report = preflight_bytes(data, source_sha256=digest)
-    raster_pages: list[int] = []
-    vector_pages: list[int] = []
-    with pikepdf.open(BytesIO(data), attempt_recovery=False) as pdf:
-        for idx, page in enumerate(pdf.pages):
-            info = _scan_stream_operators(pdf, page)
-            _, _, images, _ = _collect_resources(_inherited(page.obj, "/Resources"))
-            is_raster_wrapped = (not info["hasTextOps"] and not info["hasPathOps"] and len(images) >= 1)
-            if is_raster_wrapped:
-                raster_pages.append(idx + 1)
-            if info["hasTextOps"] or info["hasPathOps"]:
-                vector_pages.append(idx + 1)
+    classes = classify_pages(data, report["pageCount"])
+    by_class: dict[str, list[int]] = {CLASS_VECTOR: [], CLASS_RASTER: [], CLASS_HYBRID: [], CLASS_UNKNOWN: []}
+    for item in classes:
+        by_class[item["classification"]].append(item["pageNumber"])
+    for page_report, item in zip(report["pages"], classes):
+        page_report["contentClass"] = item["classification"]
+        page_report["vectorPainted"] = item["vectorPainted"]
+        page_report["imagePainted"] = item["imagePainted"]
+        page_report["contentClassReason"] = item["reason"]
     return {
         "spool_sha256": digest,
         "pageCount": report["pageCount"],
-        "vectorPages": vector_pages,
-        "rasterWrappedPages": raster_pages,
-        "isVectorPreserved": len(raster_pages) == 0 and len(vector_pages) == report["pageCount"],
+        "vectorPages": by_class[CLASS_VECTOR],
+        "rasterWrappedPages": by_class[CLASS_RASTER],
+        "hybridPages": by_class[CLASS_HYBRID],
+        "unknownPages": by_class[CLASS_UNKNOWN],
+        "isVectorPreserved": len(by_class[CLASS_VECTOR]) == report["pageCount"],
+        "classificationComplete": all(item["analysisComplete"] for item in classes),
+        "pageClassifications": classes,
+        "limitations": list(CLASSIFICATION_LIMITATIONS),
         "totalFonts": report["totalFonts"],
         "unembeddedFonts": report["unembeddedFonts"],
         "mixedPageSizes": report["mixedPageSizes"],

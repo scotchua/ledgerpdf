@@ -96,7 +96,7 @@ export function PrintPreflightWorkspace({
             Review this report before confirming. LedgerPDF does not silently submit a print job:
             you may cancel, save a verified PDF copy to a new file name (300 or 600 DPI is a request, not a
             measured resolution; the saved copy is checked for vector text or paths on each page, which does not
-            rule out images, and a copy with scanned pages is saved but not described as vector),
+            rule out images, and a copy with scanned, mixed or unconfirmed pages is saved but not described as vector),
             or open the system print dialog (macOS and Windows). The app sends the verified PDF unchanged to
             Chromium's built-in PDF viewer, which opens that dialog. What the operating system and printer
             driver receive, and whether the device output stays vector, depends on the system and the printer.
@@ -121,8 +121,8 @@ export function PrintPreflightWorkspace({
                 <p>
                   Submitted through the system print dialog from the verified PDF
                   {result.vectorMode
-                    ? ' (no scanned-image pages found, images may still be present; device output depends on the system and printer)'
-                    : ' (includes scanned pages, see the note below)'}. Dialog
+                    ? ' (visible vector content confirmed on every page and no image-only page found, images may still be present; device output depends on the system and printer)'
+                    : ' (not verified as all vector, see the note below)'}. Dialog
                   completion confirms submission to the OS print system, not physical paper output.
                 </p>
               )}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from hashlib import sha256
 from pathlib import Path
 import shutil
 import subprocess
@@ -16,8 +17,10 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import canvas
 
+from workpaper_engine import print_preflight as pf
 from workpaper_engine.print_preflight import (
     PreflightRefusal,
+    classify_pages,
     print_preflight,
     verify_vector_spool,
 )
@@ -139,6 +142,306 @@ def test_vector_spool_verification_accepts_vector_and_rejects_raster(tmp_path: P
     ras_res = verify_vector_spool({"path": str(ras_pdf)})
     assert ras_res["isVectorPreserved"] is False
     assert ras_res["rasterWrappedPages"] == [1]
+    # A blank scan paints only the paper color, but it is still an image page and never vector.
+    assert ras_res["vectorPages"] == []
+    assert ras_res["unknownPages"] == []
+
+
+# ---------------------------------------------------------------------------
+# Content classification from rendered evidence. Synthetic pages are written
+# with raw content streams so each hidden or visible element is exact.
+
+PATH = "0 0 0 rg 100 100 200 200 re f\n"
+TEXT = "BT /F1 36 Tf 100 600 Td (Visible) Tj ET\n"
+IMAGE = "q 300 0 0 300 100 400 cm /Im1 Do Q\n"
+FULL_IMAGE = "q 612 0 0 792 0 0 cm /Im1 Do Q\n"
+# The searchable-copy writer's OCR layer: text render mode 3 over a scanned page image.
+OCR_LAYER = (
+    "q\nBT /F1 12.00000 Tf 3 Tr 0 Tc 0 Tw 0 Ts 100.00000 Tz "
+    "1 0 0 1 72.00000 700.00000 Tm (Hidden words ) Tj ET\nQ\n"
+)
+
+
+def _image(pdf, font, rgb=(90, 130, 170)):
+    stream = pdf.make_stream(bytes(rgb) * 16)
+    stream["/Type"] = Name.XObject
+    stream["/Subtype"] = Name.Image
+    stream["/Width"] = 4
+    stream["/Height"] = 4
+    stream["/ColorSpace"] = Name.DeviceRGB
+    stream["/BitsPerComponent"] = 8
+    return stream
+
+
+def _form(pdf, content, resources=None):
+    stream = pdf.make_stream(content.encode("ascii"))
+    stream["/Type"] = Name.XObject
+    stream["/Subtype"] = Name.Form
+    stream["/BBox"] = Array([0, 0, 612, 792])
+    if resources is not None:
+        stream["/Resources"] = resources
+    return stream
+
+
+def _form_with(content):
+    def make(pdf, font):
+        return _form(pdf, content, Dictionary(Font=Dictionary(F1=font)))
+    return make
+
+
+def _nested_form(content, depth):
+    def make(pdf, font):
+        form = _form(pdf, content, Dictionary(Font=Dictionary(F1=font)))
+        for level in range(depth):
+            form = _form(pdf, "q /Inner Do Q\n", Dictionary(XObject=Dictionary(Inner=form)))
+        return form
+    return make
+
+
+def _image_form(pdf, font):
+    image = _image(pdf, font)
+    return _form(pdf, "q 300 0 0 300 100 400 cm /Im1 Do Q\n", Dictionary(XObject=Dictionary(Im1=image)))
+
+
+def _build(path: Path, pages) -> bytes:
+    """pages: (content, {xobject name: factory(pdf, font)}, rotate) tuples."""
+    pdf = pikepdf.new()
+    font = pdf.make_indirect(Dictionary(Type=Name.Font, Subtype=Name.Type1, BaseFont=Name.Helvetica))
+    for content, factories, rotate in pages:
+        page = pdf.add_blank_page(page_size=(612, 792))
+        xobjects = Dictionary()
+        for name, factory in factories.items():
+            xobjects[f"/{name}"] = factory(pdf, font)
+        page.obj["/Resources"] = Dictionary(
+            Font=Dictionary(F1=font),
+            XObject=xobjects,
+            ExtGState=Dictionary(Zero=Dictionary(Type=Name.ExtGState, ca=0, CA=0)),
+        )
+        page.obj["/Contents"] = pdf.make_stream(content.encode("ascii"))
+        if rotate:
+            page.obj["/Rotate"] = rotate
+    pdf.save(path)
+    return path.read_bytes()
+
+
+def _one(content: str, factories=None, rotate: int = 0):
+    return (content, factories or {}, rotate)
+
+
+IM = {"Im1": _image}
+
+CLASSIFICATION_CASES = {
+    # Painted vector content.
+    "visible path": ([_one(PATH)], "vector"),
+    "visible text": ([_one(TEXT)], "vector"),
+    "visible path and text": ([_one(PATH + TEXT)], "vector"),
+    "nested form path": ([_one("q /Fm1 Do Q\n", {"Fm1": _nested_form(PATH, 2)})], "vector"),
+    "form text": ([_one("q /Fm1 Do Q\n", {"Fm1": _form_with(TEXT)})], "vector"),
+    "visible vector on a turned page": ([_one(PATH + TEXT, rotate=90)], "vector"),
+    # Scanned images with content that does not paint.
+    "image only": ([_one(FULL_IMAGE, IM)], "raster"),
+    "image with mode 3 text": ([_one(FULL_IMAGE + OCR_LAYER, IM)], "raster"),
+    "image with mode 7 text": ([_one(FULL_IMAGE + "BT /F1 12 Tf 7 Tr 72 700 Td (Clip) Tj ET\n", IM)], "raster"),
+    "image with nonpainting path": ([_one(FULL_IMAGE + "100 100 200 200 re n\n", IM)], "raster"),
+    "image with clip only": ([_one(FULL_IMAGE + "q 100 100 300 300 re W n Q\n", IM)], "raster"),
+    "image with clipped ocr text": (
+        [_one(FULL_IMAGE + "q 50 50 500 700 re W n\n" + OCR_LAYER + "Q\n", IM)],
+        "raster",
+    ),
+    "image with zero alpha path": ([_one(FULL_IMAGE + "/Zero gs\n" + PATH, IM)], "raster"),
+    "image form": ([_one("q /Fm1 Do Q\n", {"Fm1": _image_form})], "raster"),
+    "image form with mode 3 text": ([_one("q /Fm1 Do Q\n" + OCR_LAYER, {"Fm1": _image_form})], "raster"),
+    "scanned page turned": ([_one(FULL_IMAGE + OCR_LAYER, IM, rotate=270)], "raster"),
+    # Visible vector content together with visible images.
+    "path over image": ([_one(IMAGE + "1 0 0 rg 100 100 200 200 re f\n", IM)], "hybrid"),
+    "text over image": ([_one(IMAGE + TEXT, IM)], "hybrid"),
+    "nested form path with image": (
+        [_one(IMAGE + "q /Fm1 Do Q\n", {**IM, "Fm1": _nested_form("1 0 0 rg 400 100 100 100 re f\n", 2)})],
+        "hybrid",
+    ),
+    "image form with vector": (
+        [_one("q /Fm1 Do Q\n" + "1 0 0 rg 400 100 100 100 re f\n", {"Fm1": _image_form})],
+        "hybrid",
+    ),
+    "hybrid page turned": ([_one(IMAGE + "1 0 0 rg 100 100 200 200 re f\n", IM, rotate=90)], "hybrid"),
+    # Nothing confirmed. These are never vector and never scanned.
+    "blank page": ([_one("")], "unknown"),
+    "mode 3 text only": ([_one(OCR_LAYER)], "unknown"),
+    "mode 7 text only": ([_one("BT /F1 12 Tf 7 Tr 72 700 Td (Clip) Tj ET\n")], "unknown"),
+    "nonpainting path only": ([_one("100 100 200 200 re n\n")], "unknown"),
+    "clip only": ([_one("q 100 100 300 300 re W n Q\n")], "unknown"),
+    "zero alpha path only": ([_one("/Zero gs\n" + PATH)], "unknown"),
+    "zero alpha text only": ([_one("/Zero gs\n" + TEXT)], "unknown"),
+    "zero alpha image only": ([_one("/Zero gs\n" + FULL_IMAGE, IM)], "unknown"),
+    "image outside its clip": ([_one("q 0 0 1 1 re W n 300 0 0 300 400 400 cm /Im1 Do Q\n", IM)], "unknown"),
+    "paper colored fill only": ([_one("1 1 1 rg 0 0 612 792 re f\n")], "unknown"),
+    "form with only hidden text": ([_one("q /Fm1 Do Q\n", {"Fm1": _form_with(OCR_LAYER)})], "unknown"),
+    "form with zero alpha path": ([_one("/Zero gs\nq /Fm1 Do Q\n", {"Fm1": _nested_form(PATH, 1)})], "unknown"),
+}
+
+
+@pytest.mark.parametrize("name", list(CLASSIFICATION_CASES))
+def test_page_content_classification(tmp_path: Path, name: str):
+    pages, expected = CLASSIFICATION_CASES[name]
+    data = _build(tmp_path / "case.pdf", pages)
+    result = classify_pages(data, len(pages))
+    assert [item["classification"] for item in result] == [expected] * len(pages), result
+    assert all(item["analysisComplete"] is True for item in result)
+
+
+def test_visible_vector_pdf_still_classifies_as_vector(tmp_path: Path):
+    pdf_path = tmp_path / "vector_hairline.pdf"
+    _make_vector_hairline_pdf(pdf_path)
+    result = classify_pages(pdf_path.read_bytes(), 2)
+    assert [item["classification"] for item in result] == ["vector", "vector"]
+    assert all(item["vectorPainted"] is True and item["imagePainted"] is False for item in result)
+
+
+def test_verify_vector_spool_reports_mixed_pages_and_turns(tmp_path: Path):
+    pages = [
+        _one(PATH + TEXT),
+        _one(FULL_IMAGE + OCR_LAYER + "q 50 50 500 700 re W n Q\n", IM),
+        _one(IMAGE + "1 0 0 rg 100 100 200 200 re f\n", IM),
+        _one(""),
+        _one(PATH, rotate=90),
+        _one(FULL_IMAGE + "/Zero gs\n" + PATH, IM, rotate=270),
+        _one("q /Fm1 Do Q\n", {"Fm1": _nested_form(PATH, 3)}),
+    ]
+    pdf_path = tmp_path / "mixed.pdf"
+    _build(pdf_path, pages)
+    report = verify_vector_spool({"path": str(pdf_path)})
+    assert report["pageCount"] == 7
+    assert report["vectorPages"] == [1, 5, 7]
+    assert report["rasterWrappedPages"] == [2, 6]
+    assert report["hybridPages"] == [3]
+    assert report["unknownPages"] == [4]
+    assert report["isVectorPreserved"] is False
+    assert report["classificationComplete"] is True
+    assert [p["contentClass"] for p in report["pages"]] == [
+        "vector", "raster", "hybrid", "unknown", "vector", "raster", "vector"
+    ]
+    assert [c["pageNumber"] for c in report["pageClassifications"]] == list(range(1, 8))
+    # Existing response fields stay present and operator facts are unchanged.
+    assert report["pages"][0]["hasTextOps"] is True
+    assert report["pages"][1]["imageCount"] == 1
+    assert report["spool_sha256"] == sha256(pdf_path.read_bytes()).hexdigest()
+    notes = " ".join(report["limitations"])
+    assert "not measured" in notes and "Annotations" in notes
+
+
+def test_verify_vector_spool_ocr_raster_is_not_vector(tmp_path: Path):
+    pdf_path = tmp_path / "ocr.pdf"
+    _build(pdf_path, [_one(FULL_IMAGE + OCR_LAYER + "q 10 10 100 100 re W n Q\n", IM)])
+    report = verify_vector_spool({"path": str(pdf_path)})
+    assert report["isVectorPreserved"] is False
+    assert report["vectorPages"] == []
+    assert report["rasterWrappedPages"] == [1]
+
+
+def test_verify_vector_spool_blank_page_is_never_vector(tmp_path: Path):
+    pdf_path = tmp_path / "blank.pdf"
+    _build(pdf_path, [_one(PATH), _one("")])
+    report = verify_vector_spool({"path": str(pdf_path)})
+    assert report["vectorPages"] == [1]
+    assert report["rasterWrappedPages"] == []
+    assert report["unknownPages"] == [2]
+    assert report["isVectorPreserved"] is False
+    assert report["classificationComplete"] is True
+
+
+def test_classification_does_not_modify_source_bytes_or_file(tmp_path: Path):
+    pdf_path = tmp_path / "source.pdf"
+    data = _build(pdf_path, [
+        _one(IMAGE + "q /Fm1 Do Q\n", {**IM, "Fm1": _nested_form(PATH, 2)}),
+        _one(FULL_IMAGE + OCR_LAYER, IM),
+    ])
+    stat_before = pdf_path.stat()
+    digest = sha256(data).hexdigest()
+    snapshot = bytes(data)
+    first = verify_vector_spool({"path": str(pdf_path)})
+    second = verify_vector_spool({"path": str(pdf_path)})
+    assert first == second
+    assert data == snapshot and sha256(data).hexdigest() == digest
+    assert pdf_path.read_bytes() == data
+    stat_after = pdf_path.stat()
+    assert (stat_after.st_size, stat_after.st_mtime_ns) == (stat_before.st_size, stat_before.st_mtime_ns)
+    assert first["spool_sha256"] == digest
+
+
+def test_classification_restores_every_switched_object(tmp_path: Path):
+    data = _build(tmp_path / "state.pdf", [
+        _one(IMAGE + "q /Fm1 Do Q\n" + TEXT, {**IM, "Fm1": _nested_form(PATH, 2)}),
+    ])
+    with pdfium.PdfDocument(data) as doc:
+        page = doc[0]
+
+        def snapshot() -> bytes:
+            bitmap = page.render(scale=1, draw_annots=False)
+            try:
+                return bitmap.to_pil().convert("RGB").tobytes()
+            finally:
+                bitmap.close()
+
+        before = snapshot()
+        first = pf._classify_page(page, pf._Budget())
+        assert snapshot() == before
+        assert first["classification"] == "hybrid"
+        assert pf._classify_page(page, pf._Budget()) == first
+        assert snapshot() == before
+        page.close()
+
+
+def test_classification_fails_closed_when_incomplete(tmp_path: Path, monkeypatch):
+    data = _build(tmp_path / "limits.pdf", [_one(PATH + TEXT), _one(PATH + TEXT)])
+
+    def unknown_incomplete(result):
+        assert [item["classification"] for item in result] == ["unknown"] * len(result)
+        assert all(item["analysisComplete"] is False for item in result)
+        assert all(item["vectorPainted"] is None and item["imagePainted"] is None for item in result)
+
+    with monkeypatch.context() as limit:
+        limit.setattr(pf, "MAX_TOTAL_OBJECTS", 1)
+        unknown_incomplete(classify_pages(data, 2))
+    with monkeypatch.context() as limit:
+        limit.setattr(pf, "MAX_PAGE_OBJECTS", 1)
+        unknown_incomplete(classify_pages(data, 2))
+    with monkeypatch.context() as limit:
+        limit.setattr(pf, "MAX_PAGE_PIXELS", 100)
+        unknown_incomplete(classify_pages(data, 2))
+    with monkeypatch.context() as limit:
+        limit.setattr(pf, "MAX_TOTAL_RENDER_PIXELS", 100)
+        unknown_incomplete(classify_pages(data, 2))
+    with monkeypatch.context() as limit:
+        limit.setattr(pf, "MAX_CLASSIFY_SECONDS", -1.0)
+        unknown_incomplete(classify_pages(data, 2))
+    # A page count that disagrees with the file, and bytes PDFium cannot open.
+    unknown_incomplete(classify_pages(data, 5))
+    unknown_incomplete(classify_pages(b"%PDF-not really", 2))
+
+    # Only the pages inside the page limit are classified.
+    with monkeypatch.context() as limit:
+        limit.setattr(pf, "MAX_CLASSIFY_PAGES", 1)
+        result = classify_pages(data, 2)
+        assert [item["classification"] for item in result] == ["vector", "unknown"]
+        assert result[1]["analysisComplete"] is False
+
+    # Nesting beyond the depth limit is unknown, not vector.
+    deep = _build(tmp_path / "deep.pdf", [_one("q /Fm1 Do Q\n", {"Fm1": _nested_form(PATH, 3)})])
+    assert classify_pages(deep, 1)[0]["classification"] == "vector"
+    with monkeypatch.context() as limit:
+        limit.setattr(pf, "MAX_FORM_DEPTH", 1)
+        result = classify_pages(deep, 1)
+        assert result[0]["classification"] == "unknown" and result[0]["analysisComplete"] is False
+
+    pdf_path = tmp_path / "limited.pdf"
+    pdf_path.write_bytes(data)
+    with monkeypatch.context() as limit:
+        limit.setattr(pf, "MAX_TOTAL_OBJECTS", 1)
+        report = verify_vector_spool({"path": str(pdf_path)})
+    assert report["isVectorPreserved"] is False
+    assert report["classificationComplete"] is False
+    assert report["unknownPages"] == [1, 2]
+    assert report["vectorPages"] == []
 
 
 @pytest.mark.skipif(

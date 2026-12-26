@@ -332,14 +332,19 @@ interface StagedAssessment {
   verification: VectorSpoolVerification
   /**
    * True only when the report lists every page from 1 to the page count exactly
-   * once as having vector text or paths, and no page as only an image. This is
-   * what the engine observed (some text or paths on each page). It does not show
-   * that a page has no images.
+   * once as having visible vector content, and no page as scanned, hybrid
+   * (vector content with images) or unknown (blank, hidden or unverifiable).
+   * This is what the engine observed from rendered evidence. It does not show
+   * that a page has no images, and it never reflects what a printer receives.
    */
   vectorOnEveryPage: boolean
   /** Valid, distinct, in-range scanned-image page numbers from the report. */
   rasterPages: number[]
-  /** Valid, distinct, in-range page numbers the report counted as having vector text or paths. */
+  /** Valid, distinct, in-range pages with both visible vector content and images. */
+  hybridPages: number[]
+  /** Valid, distinct, in-range pages where neither was confirmed (blank, hidden or unverifiable). */
+  unknownPages: number[]
+  /** Valid, distinct, in-range page numbers the report counted as having visible vector content. */
   vectorPageCount: number
   /** Pages the report places in neither list (after dropping invalid entries). */
   uncoveredPageCount: number
@@ -391,24 +396,36 @@ function assessStagedVerification(report: unknown, stagedSha256: string, expecte
   }
   const raster = Array.isArray(v.rasterWrappedPages) ? v.rasterWrappedPages : null
   const vectorPages = Array.isArray(v.vectorPages) ? v.vectorPages : null
-  if (!raster || !vectorPages || typeof v.isVectorPreserved !== 'boolean') {
+  // Reports from before hybrid and unknown pages were tracked omit these lists; absent means none.
+  const hybrid = v.hybridPages === undefined ? [] : Array.isArray(v.hybridPages) ? v.hybridPages : null
+  const unknown = v.unknownPages === undefined ? [] : Array.isArray(v.unknownPages) ? v.unknownPages : null
+  if (!raster || !vectorPages || !hybrid || !unknown || typeof v.isVectorPreserved !== 'boolean') {
     throw new Error('The verification report is incomplete, so nothing was saved.')
   }
   const vectorSet = validPageNumbers(vectorPages, expectedPages)
   const rasterSet = validPageNumbers(raster, expectedPages)
+  const hybridSet = validPageNumbers(hybrid, expectedPages)
+  const unknownSet = validPageNumbers(unknown, expectedPages)
   const rasterPages = [...rasterSet.pages].sort((a, b) => a - b)
-  const covered = new Set([...vectorSet.pages, ...rasterSet.pages])
-  const pageListsValid = vectorSet.clean && rasterSet.clean
+  const hybridPages = [...hybridSet.pages].sort((a, b) => a - b)
+  const unknownPages = [...unknownSet.pages].sort((a, b) => a - b)
+  const covered = new Set([...vectorSet.pages, ...rasterSet.pages, ...hybridSet.pages, ...unknownSet.pages])
+  const pageListsValid = vectorSet.clean && rasterSet.clean && hybridSet.clean && unknownSet.clean
   return {
     verification: v,
     // The flag alone is not trusted. Every page 1..N must appear in the vector list exactly once,
-    // with no page-number entry that is repeated, out of range or not an integer, and no scanned page.
+    // with no page-number entry that is repeated, out of range or not an integer, and no scanned,
+    // hybrid or unknown page.
     vectorOnEveryPage:
       v.isVectorPreserved === true &&
       pageListsValid &&
       raster.length === 0 &&
+      hybrid.length === 0 &&
+      unknown.length === 0 &&
       vectorSet.pages.size === expectedPages,
     rasterPages,
+    hybridPages,
+    unknownPages,
     vectorPageCount: vectorSet.pages.size,
     uncoveredPageCount: expectedPages - covered.size,
     pageListsValid,
@@ -432,18 +449,53 @@ function describeCapture(
       assessed.imageCount === null
         ? 'the check gave no image count'
         : `the report counted ${assessed.imageCount} image(s)`
-    return `Saved a PDF copy (${how}) with zero physical print jobs. Verification detected some vector text or paths on each of the ${pages} page(s) and found no page that is only an image; images may still be present on those pages (${imageNote}), so this does not show the pages are free of images. ${dpiNote}`
+    return `Saved a PDF copy (${how}) with zero physical print jobs. Verification detected some vector text or paths on each of the ${pages} page(s), confirmed by comparing page renders, and found no page that is only an image; images may still be present on those pages (${imageNote}), so this does not show the pages are free of images. ${dpiNote}`
   }
   const parts: string[] = []
   if (assessed.rasterPages.length) {
     parts.push(`page(s) ${assessed.rasterPages.join(', ')} are scanned images`)
+  }
+  if (assessed.hybridPages.length) {
+    parts.push(`page(s) ${assessed.hybridPages.join(', ')} combine vector content with images`)
+  }
+  if (assessed.unknownPages.length) {
+    parts.push(
+      `page(s) ${assessed.unknownPages.join(', ')} could not be confirmed as vector or image content (blank, hidden or unverifiable)`
+    )
   }
   if (assessed.uncoveredPageCount > 0) parts.push(`${assessed.uncoveredPageCount} page(s) have no vector text or paths`)
   if (!assessed.pageListsValid) {
     parts.push('the report listed a page number that is repeated, out of range or not a whole number')
   }
   const detail = parts.length ? parts.join('; ') : 'the check did not confirm vector content on every page'
-  return `Saved a PDF copy (${how}) with zero physical print jobs, but it is NOT verified as all vector: ${detail}. ${assessed.vectorPageCount} of ${pages} page(s) carry vector text or paths; images may still be present. ${dpiNote}`
+  return `Saved a PDF copy (${how}) with zero physical print jobs, but it is NOT verified as all vector: ${detail}. ${assessed.vectorPageCount} of ${pages} page(s) are confirmed as having visible vector text or paths; images may still be present. ${dpiNote}`
+}
+
+/**
+ * What the print source check found, for the system print result. Empty only when the
+ * report confirms visible vector content on every page. An unreadable or contradictory
+ * report is treated as not confirmed, never as vector.
+ */
+function describeSourceNote(assessed: StagedAssessment | null): string {
+  if (assessed?.vectorOnEveryPage) return ''
+  const sentences: string[] = []
+  if (assessed?.rasterPages.length) {
+    sentences.push(`Page(s) ${assessed.rasterPages.join(', ')} are scanned images in the source and print as images.`)
+  }
+  if (assessed?.hybridPages.length) {
+    sentences.push(`Page(s) ${assessed.hybridPages.join(', ')} combine vector content with images and print partly as images.`)
+  }
+  if (assessed?.unknownPages.length) {
+    sentences.push(
+      `Page(s) ${assessed.unknownPages.join(', ')} could not be confirmed as vector or image content (blank, hidden or unverifiable), so no vector claim is made for them.`
+    )
+  }
+  if (!assessed || assessed.uncoveredPageCount > 0 || !assessed.pageListsValid || sentences.length === 0) {
+    sentences.push('The check did not confirm vector content on every page.')
+  }
+  const notVector = Boolean(assessed && (assessed.rasterPages.length || assessed.hybridPages.length))
+  sentences.push(notVector ? 'The source is not fully vector.' : 'The source is not verified as fully vector.')
+  return ` ${sentences.join(' ')}`
 }
 
 /** True when the path is inside the spool folder, which is removed when the action ends. */
@@ -543,8 +595,9 @@ async function captureAndPublish(
  *                               rasterize; what the OS and driver receive is not known.
  *                               Where no adapter is available the request is refused
  *                               and the vector save option is offered. `vectorMode`
- *                               is true only for a verified vector source with no raster
- *                               wrapped pages (not a claim about device output), and `printed` only after the dialog
+ *                               is true only when the report confirms visible vector content on
+ *                               every page, with no scanned, hybrid or unknown (blank, hidden or
+ *                               unverifiable) page (not a claim about device output), and `printed` only after the dialog
  *                               reports submission (never proof of paper output).
  */
 export function registerPrintIpc({
@@ -780,7 +833,7 @@ export function registerPrintIpc({
     }
 
     // action === 'system_viewer' | 'system_print' -> hand the exact verified spool PDF to the OS print dialog.
-    // Nothing is rasterized here. vectorMode is only ever true for a verified spool with no raster-wrapped pages.
+    // Nothing is rasterized here. vectorMode is only ever true when the verification report confirms every page as vector.
     if (backgroundMode) {
       const cleanedUp = await disposeSpool(spoolId)
       return {
@@ -814,16 +867,16 @@ export function registerPrintIpc({
         const verified = await verifyExactSpool(entry)
         const result = await printAdapter.print({ pdfPath: entry.pdf, sha256: verified.sha256, pages: entry.pages })
         if (result.privateCopyRemoved === false) privateCopyRemoved = false
-        const rasterNote = verified.rasterWrappedPages.length
-          ? ` Page(s) ${verified.rasterWrappedPages.join(', ')} are scanned images in the source and print as images; the source is not fully vector.`
-          : ''
+        // An empty scanned-page list is not proof of vector: a blank, hidden-content or hybrid page
+        // is in no other list. vectorMode needs the report to confirm every page as vector.
+        const rasterNote = describeSourceNote(verified.assessed)
         if (result.status === 'submitted') {
           return {
             ...base,
             printed: true,
             outcome: 'printed',
             viewerHandoff: false,
-            vectorMode: verified.rasterWrappedPages.length === 0,
+            vectorMode: verified.assessed?.vectorOnEveryPage === true,
             spoolVerification: verified.verification,
             cleanedUp: false,
             reason:
@@ -876,7 +929,8 @@ export function registerPrintIpc({
   async function verifyExactSpool(entry: PendingSpool): Promise<{
     sha256: string
     verification: VectorSpoolVerification
-    rasterWrappedPages: number[]
+    /** Null when the report cannot be read as a page classification; the print still proceeds, with no vector claim. */
+    assessed: StagedAssessment | null
   }> {
     const readHash = async (): Promise<string> => sha256Hex(await readFile(entry.pdf))
     const sha256 = await readHash()
@@ -896,11 +950,13 @@ export function registerPrintIpc({
     if ((await readHash()) !== sha256) {
       throw new Error('The prepared print copy changed during verification; nothing was sent to print.')
     }
-    return {
-      sha256,
-      verification,
-      rasterWrappedPages: raster.filter((p): p is number => typeof p === 'number')
+    let assessed: StagedAssessment | null = null
+    try {
+      assessed = assessStagedVerification(verification, sha256, entry.pages)
+    } catch {
+      assessed = null
     }
+    return { sha256, verification, assessed }
   }
 
   ipcMain.handle('print:preflight_prepare', async (event, spec: unknown): Promise<PrintPrepareResult> => {

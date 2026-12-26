@@ -26,10 +26,17 @@ export interface PrintPreflightPage {
   colorSpaces: string[]
   imageCount: number
   hasTransparency: boolean
+  /** Operators were present in the content stream. This does not show that anything paints. */
   hasTextOps: boolean
+  /** Operators were present in the content stream. This does not show that anything paints. */
   hasPathOps: boolean
   clipOpCount: number
   clippingRisks: string[]
+  /** Present only in a spool verification report: what the page visibly paints, from rendered evidence. */
+  contentClass?: 'vector' | 'raster' | 'hybrid' | 'unknown'
+  vectorPainted?: boolean | null
+  imagePainted?: boolean | null
+  contentClassReason?: string
 }
 
 export interface PrintPreflightFinding {
@@ -65,8 +72,35 @@ export interface VirtualSpoolCaptureResult {
   bytes: number
 }
 
+export type PrintPageContentClass = 'vector' | 'raster' | 'hybrid' | 'unknown'
+
+export interface PrintPageClassification {
+  pageNumber: number
+  classification: PrintPageContentClass
+  /** True or false when decided, null when the analysis could not be completed. */
+  vectorPainted: boolean | null
+  imagePainted: boolean | null
+  reason: string
+  analysisComplete: boolean
+}
+
 export interface VectorSpoolVerification {
   path?: string
+  spool_sha256?: string
+  /** Pages with visible vector content and no visible image. */
+  vectorPages?: unknown[]
+  /** Pages that show an image and no vector content (scanned). */
+  rasterWrappedPages?: unknown[]
+  /** Pages with both visible vector content and images. */
+  hybridPages?: unknown[]
+  /** Pages where neither was confirmed: blank, hidden or unverifiable content. */
+  unknownPages?: unknown[]
+  /** True only when every page is in vectorPages. */
+  isVectorPreserved?: boolean
+  classificationComplete?: boolean
+  pageClassifications?: PrintPageClassification[]
+  /** Plain-language limits of the check, including that resolution is not measured. */
+  limitations?: string[]
   vectorReady?: boolean
   textOps?: number
   pathOps?: number
