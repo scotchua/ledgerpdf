@@ -1930,7 +1930,7 @@ def inspect_page(pdf: pikepdf.Pdf, page_index: int) -> PageModel:
         for p in paragraphs:
             p.editable = False
             p.refusal_reason = "The page could not be fully inspected."
-    from .layout import exact_alignment, has_uneven_line_gaps, justified_right_edge, may_hold_several_texts, stretched_lines
+    from .layout import exact_alignment, has_stretched_word_spaces, has_uneven_line_gaps, may_hold_several_texts
 
     # Pages printed from a browser scale the whole page and never undo it. Their paragraphs often sit
     # close enough to be read as one, and an edit would then run them together.
@@ -1941,23 +1941,17 @@ def inspect_page(pdf: pikepdf.Pdf, page_index: int) -> PageModel:
         if len(p.lines) == 1:
             p.center_x = middle
             continue
+        p.alignment = exact_alignment(p)
+        p.center_x = middle
         if has_uneven_line_gaps(p):
             p.editable = False
             p.refusal_reason = SEVERAL_PARAGRAPHS
-        elif stretched_lines(p):
-            # An edit stretches these lines again only if the whole block is one justified text.
-            if (right := justified_right_edge(p)) is not None:
-                p.alignment = "justify"
-                p.right_indent_pt = round(max(0.0, p.column_bbox.right - right), 3)
-            else:
-                p.editable = False
-                p.refusal_reason = SEVERAL_PARAGRAPHS
-        else:
-            p.alignment = exact_alignment(p)
-            p.center_x = middle
-            if may_hold_several_texts(p):
-                p.keeps_line_breaks = True
-                p.flow_text = "\n".join(ln.text.strip() for ln in p.lines)
+        elif has_stretched_word_spaces(p):
+            p.editable = False
+            p.refusal_reason = "This text looks justified. Editing it could join separate paragraphs."
+        elif may_hold_several_texts(p):
+            p.keeps_line_breaks = True
+            p.flow_text = "\n".join(ln.text.strip() for ln in p.lines)
     if tagged:
         for p in paragraphs:
             if p.editable and not p.mcids:

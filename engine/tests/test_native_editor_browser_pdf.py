@@ -22,11 +22,12 @@ from workpaper_engine.native_editor.paragraph_editor import _state_ops_of_empty_
 PAGE = b".24 0 0 -.24 0 792 cm\n"
 
 
-def _text(x: float, y: float, text: str, *, size: float = 12, kern: float = 0) -> bytes:
+def _text(x: float, y: float, text: str, *, size: float = 12, kern: float = 0, space_kern: float = 0) -> bytes:
     """Letters placed one by one, x and y in points from the top left. kern pulls each one back."""
     out = f"BT /F1 {size / 0.24:g} Tf 1 0 0 -1 {x / 0.24:.4f} {y / 0.24:.4f} Tm "
     for ch in text:
-        out += f"({ch}) Tj {stringWidth(ch, 'Helvetica', size / 0.24) - kern:.4f} 0 Td "
+        advance = stringWidth(ch, "Helvetica", size / 0.24) - kern - (space_kern if ch == " " else 0)
+        out += f"({ch}) Tj {advance:.4f} 0 Td "
     return (out + "ET\n").encode()
 
 
@@ -256,7 +257,7 @@ def _justified(y: float, text: str, indent: float = 0) -> bytes:
 @pytest.mark.parametrize("wide_heading", [False, True])
 @pytest.mark.parametrize("indent", [0, 24])
 @pytest.mark.parametrize("count", [2, 4])
-def test_justified_text_keeps_both_edges(count: int, indent: float, wide_heading: bool) -> None:
+def test_justified_browser_text_is_refused(count: int, indent: float, wide_heading: bool) -> None:
     text = "Repairs of 3,250.00 in April were charged to expense, and the bank paid. "
     text += "" if count == 2 else "The lease runs through June 30, 2025 and renews by notice. The owner paid the bill for the month in cash."
     heading = _text(72, 80, "Sample Harbor and the other tenants of the building on Dock Street") if wide_heading else b""
@@ -264,14 +265,20 @@ def test_justified_text_keeps_both_edges(count: int, indent: float, wide_heading
     with pikepdf.open(BytesIO(source)) as pdf:
         found = next(p for p in inspect_page(pdf, 0).paragraphs if "Repairs" in p.text)
     assert len(found.lines) == count
-    assert found.editable and found.alignment == "justify" and "\n" not in found.flow_text
-    done = replace_paragraph_bytes(source, 0, found.id, found.flow_text.replace("April", "Aprli"))[0]
-    with pikepdf.open(BytesIO(done)) as pdf:
-        after = next(p for p in inspect_page(pdf, 0).paragraphs if "Repairs" in p.text)
-    assert len(after.lines) == count
-    for old, new in zip(found.lines[:-1], after.lines[:-1]):
-        # The letters end at 372, before the space that the browser leaves at the end of the line.
-        assert abs(old.left_x - new.left_x) < 1 and abs(new.right_x - 372) < 1
+    assert not found.editable and "justified" in found.refusal_reason
+    with pytest.raises(NativeEditRefusal) as refusal:
+        replace_paragraph_bytes(source, 0, found.id, text.replace("April", "March"))
+    assert refusal.value.code == "PARAGRAPH_UNEDITABLE"
+
+
+def test_balanced_transform_keeps_existing_paragraph_behavior() -> None:
+    text = "Repairs of 3,250.00 in April were charged to expense, and the bank paid. "
+    source = _make(b"q " + PAGE + _justified(125, text) + b"Q")
+    with pikepdf.open(BytesIO(source)) as pdf:
+        found = inspect_page(pdf, 0).paragraphs[0]
+    assert len(found.lines) == 2 and found.editable
+    assert found.flow_text == text.strip()
+    assert found.center_x is None and not found.keeps_line_breaks
 
 
 def test_two_justified_texts_read_as_one_are_not_editable() -> None:
@@ -296,6 +303,69 @@ def test_a_larger_line_or_a_wide_gap_is_not_justified_text(first: bytes) -> None
         for found in inspect_page(pdf, 0).paragraphs:
             assert found.alignment != "justify"
             assert len(found.lines) == 1 or "\n" in found.flow_text
+
+
+def test_stretched_words_without_space_characters_are_refused() -> None:
+    x = 72.0
+    first = b""
+    for word in "Sample Harbor Holdings LLC".split():
+        first += _text(x, 125, word)
+        x += _width(word) + 6
+    source = _make(PAGE + first + _text(72, 140, "100 Dock Street"))
+    with pikepdf.open(BytesIO(source)) as pdf:
+        found, = inspect_page(pdf, 0).paragraphs
+    assert not found.editable and "justified" in found.refusal_reason
+
+
+# Spacing in em. A browser can position every letter, or just adjust the spaces.
+_SPACING = [(0, 0, False)] + [
+    (tracking, space, first_only)
+    for first_only in (False, True)
+    for tracking, space in [(0, -0.02), (0, 0.02), (-0.012, 0), (0.005, 0), (0.01, 0), (0.025, 0)]
+]
+
+
+def _placed(line: str, index: int, align: str, tracking: float, space: float, size: float = 12) -> bytes:
+    width = _width(line, size) + size * (tracking * (len(line) - 1) + space * line.count(" "))
+    x = 72 + {"left": 0, "center": 0.5, "right": 1}[align] * (350 - width)
+    return _text(x, 125 + 15 * index, line, size=size, kern=-tracking * size / 0.24, space_kern=-space * size / 0.24)
+
+
+@pytest.mark.parametrize("tracking,space,first_only", _SPACING)
+@pytest.mark.parametrize("size,address", [(12, "100 Dock Street"), (12, "accounts payable"), (13, "accounts payable")])
+def test_browser_spacing_never_joins_address_lines(
+    first_only: bool, tracking: float, space: float, size: float, address: str
+) -> None:
+    lines = ["Sample Harbor Holdings LLC", address]
+    source = _make(PAGE + _placed(lines[0], 0, "left", tracking, space, size)
+                   + _placed(lines[1], 1, "left", 0 if first_only else tracking, 0 if first_only else space))
+    with pikepdf.open(BytesIO(source)) as pdf:
+        found, = inspect_page(pdf, 0).paragraphs
+    assert found.editable and found.keeps_line_breaks and found.flow_text == "\n".join(lines)
+    with pytest.raises(NativeEditRefusal) as refusal:
+        replace_paragraph_bytes(source, 0, found.id, " ".join(lines))
+    assert refusal.value.code == "PARAGRAPH_UNEDITABLE"
+    shorter = f"Harbor Holdings LLC\n{address}"
+    done = replace_paragraph_bytes(source, 0, found.id, shorter)[0]
+    assert shorter in _lines(done)
+
+
+@pytest.mark.parametrize("align", ["left", "center", "right"])
+@pytest.mark.parametrize("tracking,space,first_only", _SPACING)
+def test_browser_wrapped_prose_stays_editable(align: str, first_only: bool, tracking: float, space: float) -> None:
+    lines = ["The owner paid the balance on April 15 and asked for a",
+             "receipt, which the office sent the same day together with",
+             "a copy of the signed return."]
+    source = _make(PAGE + b"".join(
+        _placed(line, i, align, tracking, space) if not first_only or i == 0 else _placed(line, i, align, 0, 0)
+        for i, line in enumerate(lines)
+    ))
+    with pikepdf.open(BytesIO(source)) as pdf:
+        found, = inspect_page(pdf, 0).paragraphs
+    assert found.editable and found.alignment == align
+    assert found.flow_text == " ".join(lines)
+    done = replace_paragraph_bytes(source, 0, found.id, found.flow_text.replace("April 15", "April 16"))[0]
+    assert "April 16" in " ".join(_lines(done))
 
 
 @pytest.mark.parametrize("align", ["left", "center", "right"])

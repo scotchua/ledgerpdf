@@ -325,32 +325,29 @@ def _word_gaps(line: TextLine) -> list[float]:
     return gaps
 
 
-def stretched_lines(para: Paragraph) -> list[int]:
-    """The lines a browser stretched to justify them: every word gap is about as wide, and wider than a space."""
-    found = []
-    for i, line in enumerate(para.lines[:-1]):
+def has_stretched_word_spaces(para: Paragraph) -> bool:
+    """Flag repeated wide word spaces, never infer that the lines belong together."""
+    for line in para.lines[:-1]:
         gaps = _word_gaps(line)
-        spaces = [g.advance_visual for run in line.runs for g in run.glyphs if g.char == " "]
-        if not spaces and len(para.lines) > 2:
-            spaces = _word_gaps(para.lines[-1])
-        # One wide gap may be a column, and a slightly wider one may come from the font or its size.
-        if len(gaps) < 2 or not spaces or max(gaps) - min(gaps) > line.font_size_pt * 0.15:
+        if len(gaps) < 2:
             continue
-        if statistics.median(gaps) > statistics.median(spaces) + line.font_size_pt * 0.01:
-            found.append(i)
-    return found
-
-
-def _text_right(line: TextLine) -> float:
-    """Where the last letter ends. A space after it does not count."""
-    return max((g.bbox_visual.right for run in line.runs for g in run.glyphs if g.char.strip()), default=line.right_x)
-
-
-def justified_right_edge(para: Paragraph) -> float | None:
-    """The right edge of a block whose lines end there, all but the last, and start together, all but the first."""
-    rights = [_text_right(line) for line in para.lines[:-1]]
-    lefts = [line.left_x for line in para.lines[1:]]
-    return max(rights) if max(rights) - min(rights) <= 1.5 and max(lefts) - min(lefts) <= 1.5 else None
+        # Use this line's own space width. The first line can have a larger font.
+        spaces = [g.bbox_visual.width for run in line.runs for g in run.glyphs
+                  if g.char == " " and g.bbox_visual.height > 0]
+        if spaces:
+            natural = statistics.median(spaces)
+        else:
+            # Some writers position words without drawing space characters.
+            last = para.lines[-1]
+            final_gaps = _word_gaps(last)
+            if not final_gaps or not last.font_size_pt:
+                continue
+            natural = statistics.median(final_gaps) * line.font_size_pt / last.font_size_pt
+        # Modest kerning or tracking on both sides of a space is ordinary.
+        # One oversized gap alone can be a column boundary.
+        if sum(gap > natural + 0.06 * line.font_size_pt for gap in gaps) >= 2:
+            return True
+    return False
 
 
 def exact_alignment(para: Paragraph) -> str:
@@ -364,7 +361,7 @@ def exact_alignment(para: Paragraph) -> str:
     # Only the first line is indented.
     if len(lefts) > 2 and max(lefts[1:]) - min(lefts[1:]) <= 1.0:
         return "left"
-    return para.alignment
+    return "left" if para.alignment == "justify" else para.alignment
 
 
 def may_hold_several_texts(para: Paragraph) -> bool:
@@ -372,6 +369,9 @@ def may_hold_several_texts(para: Paragraph) -> bool:
 
     A break counts as made by wrapping only when the text clearly runs on in the next line.
     """
+    # With only one break, even a lowercase address can look like a continuation.
+    if len(para.lines) == 2:
+        return True
     widest = max(line.bbox_visual.width for line in para.lines)
     for line, below in zip(para.lines, para.lines[1:]):
         text, before = below.text.strip(), line.text.strip()
