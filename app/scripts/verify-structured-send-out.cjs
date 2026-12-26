@@ -18,6 +18,8 @@
  * PDF/UA compliance; `verify-desktop-accessible-export` and the other existing
  * gates stay the independent checks for that.
  *
+ * Also verifies a held Enter cannot confirm Send anyway. To run only the
+ * scripted-cancel case after building, pass --repeat-only to this script.
  * Run (from app/): npm run verify:structured-send-out
  */
 const assert = require('node:assert/strict')
@@ -209,6 +211,7 @@ function verifySavedCopy(pyBin, engineDir, pdf) {
   assert.equal(allTh.length, 6, 'six column headers')
 }
 
+let chooserCalls = 0
 if (!process.versions.electron) {
   const { buildPython } = require('./lib/build-python.mjs')
   const appDir = path.resolve(__dirname, '..')
@@ -228,23 +231,31 @@ if (!process.versions.electron) {
     assert.equal(before.hasStructTree, false, 'the fixture must start untagged')
     const sourceHash = sha256(srcPdf)
 
-    const result = spawnSync(electron, [__filename], {
-      cwd: appDir,
-      stdio: 'inherit',
-      timeout: 180000,
-      killSignal: 'SIGKILL',
-      env: {
-        ...process.env,
-        WPT_DEV_SHOW_WINDOW: '0',
-        WPT_DEV_OPEN: srcPdf,
-        WPT_DEV_USERDATA: path.join(work, 'userdata'),
-        WPT_DEV_BOOKMARK_INDEX_SAVE: outPdf,
-        ELECTRON_RENDERER_URL: rendererUrl
-      }
-    })
-    if (result.error) throw result.error
-    assert.equal(result.status, 0, 'verify-structured-send-out Electron run failed')
-
+    function launch(repeat) {
+      const result = spawnSync(electron, [__filename, ...(repeat ? ['--repeat-only'] : [])], {
+        cwd: appDir,
+        stdio: 'inherit',
+        timeout: 180000,
+        killSignal: 'SIGKILL',
+        env: {
+          ...process.env,
+          WPT_DEV_SHOW_WINDOW: '0',
+          WPT_DEV_OPEN: srcPdf,
+          WPT_DEV_USERDATA: path.join(work, repeat ? 'repeat' : 'userdata'),
+          ELECTRON_RENDERER_URL: rendererUrl,
+          ...(repeat
+            ? { WPT_DEV_MARKS: '1', WPT_DEV_PREFLIGHT: '1', WPT_DEV_BINDER_SAVE_SEQUENCE: '[null]' }
+            : { WPT_DEV_BOOKMARK_INDEX_SAVE: outPdf })
+        }
+      })
+      if (result.error) throw result.error
+      assert.equal(result.status, 0, 'verify-structured-send-out Electron run failed')
+    }
+    launch(true)
+    assert.equal(sha256(srcPdf), sourceHash)
+    assert.equal(fs.existsSync(outPdf), false)
+    if (process.argv.includes('--repeat-only')) return
+    launch(false)
     assert.equal(fs.existsSync(outPdf), true, 'Expected send-out copy was not written')
     assert.notEqual(path.resolve(outPdf), path.resolve(srcPdf), 'the copy must be a separate file')
     assert.equal(sha256(srcPdf), sourceHash, 'the source PDF must be unchanged')
@@ -255,6 +266,18 @@ if (!process.versions.electron) {
   }
 } else {
   assert(process.env.WPT_DEV_USERDATA && process.env.WPT_DEV_SHOW_WINDOW === '0')
+  if (process.argv.includes('--repeat-only')) {
+    assert.equal(process.env.WPT_DEV_BINDER_SAVE_SEQUENCE, '[null]')
+    // Count the real requests, leaving the scripted cancel handler in place.
+    const handle = electron.ipcMain.handle.bind(electron.ipcMain)
+    electron.ipcMain.handle = (channel, listener) => {
+      if (channel !== 'dialog:saveBinderAs') return handle(channel, listener)
+      handle(channel, (...args) => {
+        chooserCalls++
+        return listener(...args)
+      })
+    }
+  }
   electron.app.once('browser-window-created', (_, win) => {
     win.webContents.once('did-finish-load', () => {
       run(win).then(
@@ -278,6 +301,40 @@ async function run(win) {
     }
     const snippet = await evaluate(`document.body ? document.body.innerText.slice(0, 700) : ''`).catch(() => '')
     throw new Error(`Timed out waiting for: ${label}\nPage text: ${snippet}`)
+  }
+
+  if (process.argv.includes('--repeat-only')) {
+    const dbg = win.webContents.debugger
+    dbg.attach('1.3')
+    await dbg.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true })
+    const enter = (type, autoRepeat = false) => dbg.sendCommand('Input.dispatchKeyEvent', {
+      type, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13,
+      text: type === 'keyDown' ? '\r' : '', autoRepeat
+    })
+    await until("!!document.querySelector('.preflight-anyway')", 'Send anyway')
+    await evaluate(`
+      window.repeats = 0
+      window.addEventListener('keydown', e => { if (e.repeat) window.repeats++ }, true)
+      document.querySelector('.preflight-anyway').focus()
+    `)
+    const armed = "document.activeElement.matches('.preflight-anyway.armed')"
+    await enter('keyDown')
+    await until(armed, 'first Enter arms the focused button')
+    for (let i = 0; i < 3; i++) {
+      await enter('keyDown', true)
+      assert.equal(await evaluate(armed), true, 'held Enter must leave Send anyway armed')
+    }
+    await enter('keyUp')
+    assert.equal(await evaluate('window.repeats'), 3)
+    assert.equal(chooserCalls, 0)
+    await enter('keyDown')
+    await enter('keyUp')
+    await until("!document.querySelector('.preflight-anyway')", 'deliberate confirmation')
+    for (let i = 0; !chooserCalls && i < 100; i++) await delay(50)
+    assert.equal(chooserCalls, 1, 'only a fresh press may reach the scripted chooser')
+    dbg.detach()
+    console.log('PASS held Enter ignored, fresh Enter confirmed once, chooser canceled')
+    return
   }
 
   const outPdf = process.env.WPT_DEV_BOOKMARK_INDEX_SAVE

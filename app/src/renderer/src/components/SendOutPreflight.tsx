@@ -101,6 +101,7 @@ export function SendOutPreflight({
     ? [...new Set(indexPreview.rows.map(row => row.index_page))]
     : []
   const dialog = useRef<HTMLElement>(null)
+  const sendAnyway = useRef<HTMLButtonElement>(null)
   const heading = useRef<HTMLHeadingElement>(null)
   const indexButton = useRef<HTMLButtonElement>(null)
   const closeRef = useRef(onClose)
@@ -153,7 +154,7 @@ export function SendOutPreflight({
     if (!root) return
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
     heading.current?.focus({ preventScroll: true })
-    const onKey = dialogKeyHandler({
+    const handleDialogKey = dialogKeyHandler({
       root: {
         querySelectorAll: (selector) => root.querySelectorAll<HTMLElement>(selector),
         focus: (focusOptions) => root.focus(focusOptions)
@@ -161,6 +162,13 @@ export function SendOutPreflight({
       active: () => document.activeElement,
       onEscape: () => closeRef.current()
     })
+    const onKey = (event: KeyboardEvent): void => {
+      // Both steps reuse one button. Holding Enter must not count as a second press.
+      if (event.key === 'Enter' && event.repeat && event.target === sendAnyway.current) {
+        event.preventDefault()
+      }
+      handleDialogKey(event)
+    }
     document.addEventListener('keydown', onKey, true)
     return () => {
       document.removeEventListener('keydown', onKey, true)
@@ -386,7 +394,7 @@ export function SendOutPreflight({
           <button onClick={onClose}>Cancel</button>
           {attention.length ? (
             <>
-              <button onClick={unlessStructureBlocked(onArmAnyway)} disabled={indexBusy} className={confirmAnyway ? 'preflight-anyway armed' : 'preflight-anyway'}>
+              <button ref={sendAnyway} onClick={unlessStructureBlocked(onArmAnyway)} disabled={indexBusy} className={confirmAnyway ? 'preflight-anyway armed' : 'preflight-anyway'}>
                 {confirmAnyway ? 'Send anyway — choose file' : 'Send anyway…'}
               </button>
               <button className="primary" onClick={onReview}>Review items</button>
