@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
 from io import BytesIO
 import math
@@ -16,6 +16,7 @@ import pypdfium2 as pdfium
 
 from ..geometry import PageGeom, visual_to_user
 from .content_parser import (
+    SEVERAL_PARAGRAPHS,
     _clip_contains_box,
     _mat_mul,
     _num,
@@ -161,6 +162,7 @@ def _ensure_alpha_extgstate(page_obj: Dictionary, alpha: float) -> str:
     return gs_name
 
 
+_AMOUNT_WITH_CENTS_RE = re.compile(r"[(\-\u2212]?\s*[$\u20ac\u00a3\u00a5]?\s*[(\-\u2212]?[\d,]*\.\d\d\s*\)?")
 _NUMERIC_TOKEN_RE = re.compile(r"^[(\[\-\+\u2212\$€£¥]*\d[\d,\.]*[%\)\]]*$")
 
 
@@ -227,6 +229,8 @@ def _wrap_paragraph_block(
     start_baseline_y: float,
     *,
     right_indent: float = 0.0,
+    slack: float = 0.0,
+    center_x: float | None = None,
 ) -> list[_WrappedLine]:
     """Wrap one logical paragraph into _WrappedLine objects with exact font advances."""
     lines_tokens: list[list[tuple[str, _StyledSegment]]] = []
@@ -236,7 +240,7 @@ def _wrap_paragraph_block(
 
     def avail_for_line(line_idx: int) -> float:
         indent = (left_indent + first_line_indent) if line_idx == 0 else left_indent
-        return max(12.0, (eff_right_margin - left_margin_x) - indent)
+        return max(12.0, (eff_right_margin - left_margin_x) - indent) + slack
 
     max_w = avail_for_line(0)
     # Build atomic word groups (consecutive non-space tokens stay attached unless oversized)
@@ -339,7 +343,7 @@ def _wrap_paragraph_block(
         if alignment == "right":
             x_start = eff_right_margin - line_w
         elif alignment == "center":
-            x_start = (left_margin_x + right_margin_x) / 2.0 - line_w / 2.0
+            x_start = (center_x if center_x is not None else (left_margin_x + right_margin_x) / 2.0) - line_w / 2.0
         elif alignment == "justify" and not is_last:
             spaces = sum(s.text.count(" ") for s in merged_segs)
             if spaces > 0 and avail > line_w:
@@ -735,6 +739,78 @@ def _is_safe_insert_state(
     return True
 
 
+def _undo_transform(
+    snap: _OpStateSnap, target_urect: tuple[float, float, float, float] | None
+) -> list[float] | None:
+    """The transform back to page coordinates, when that is all that keeps snap from being a safe place."""
+    a, b, c, d, e, f = snap.ctm
+    det = a * d - b * c
+    if abs(det) < 1e-8 or not _is_safe_insert_state(replace(snap, ctm=(1.0, 0.0, 0.0, 1.0, 0.0, 0.0)), target_urect):
+        return None
+    inverse = (d / det, -b / det, -c / det, a / det, (c * f - d * e) / det, (b * e - a * f) / det)
+    return [round(value, 8) for value in inverse]
+
+
+def _covered_later(model: PageModel, target_runs: list[TextRun], area: Rect) -> bool:
+    """Whether anything drawn after the text may touch the area."""
+    if model.unlisted_drawing:
+        return True
+    last = max((run.stream_index, run.op_start) for run in target_runs)
+    return any(
+        (item.stream_index, item.form_chain[0][0] if item.form_chain else item.op_start) > last
+        and item.bbox_visual.intersects(area)
+        for item in (*model.images, *model.vectors)
+    )
+
+
+def _state_ops_of_empty_block(ops: list[tuple[list[Any], Operator]]) -> list[tuple[list[Any], Operator]]:
+    """What a marked block without content must leave behind: colors, transforms and q/Q for later text."""
+    out: list[tuple[list[Any], Operator]] = []
+    in_text = False
+    for args, operator in ops:
+        name = str(operator)
+        if name in ("BT", "ET"):
+            in_text = name == "BT"
+        elif name in ("BDC", "BMC", "EMC") or (in_text and name not in _PERSISTENT_STATE_OPS):
+            continue
+        elif name == "Q" and out and str(out[-1][1]) == "q":
+            out.pop()
+        else:
+            out.append((args, operator))
+    return out
+
+
+def _tightened_by(para: Paragraph) -> float:
+    """How far kerning pulls in the widest line. New text is laid out without it and needs that room."""
+    widest = max(para.lines, key=lambda line: line.bbox_visual.width)
+    glyphs = [glyph for run in widest.runs for glyph in run.glyphs]
+    while glyphs and glyphs[-1].char.isspace():
+        glyphs.pop()
+    if not glyphs:
+        return 0.0
+    drawn = glyphs[-1].origin_visual[0] + glyphs[-1].advance_visual - glyphs[0].origin_visual[0]
+    return min(max(0.0, sum(glyph.advance_visual for glyph in glyphs) - drawn), para.font_size_pt)
+
+
+def _figure_in_right_edge_column(para: Paragraph, model: PageModel) -> bool:
+    """A lone amount with cents, lined up on the right with others.
+
+    Equal widths line up on both sides. Account numbers and dates then stay on the left, and so does
+    a column whose heading or any other entry starts at the same place but ends elsewhere.
+    """
+    if len(para.lines) != 1 or not _AMOUNT_WITH_CENTS_RE.fullmatch(para.text.strip()):
+        return False
+    box = para.bbox_visual
+    others = [line for line in model.lines if line.id != para.lines[0].id]
+    return any(
+        abs(other.bbox_visual.right - box.right) <= 1.0 and _AMOUNT_WITH_CENTS_RE.fullmatch(other.text.strip())
+        for other in others
+    ) and not any(
+        abs(other.bbox_visual.left - box.left) <= 1.0 and abs(other.bbox_visual.right - box.right) > 1.0
+        for other in others
+    )
+
+
 def _extract_persistent_ops(
     ops: list[tuple[list[Any], Operator]],
     start: int,
@@ -892,6 +968,7 @@ def neutralize_runs_in_page_streams(
     preserve_marked_content: bool = False,
     target_mcid: int | None = None,
     target_urect: tuple[float, float, float, float] | None = None,
+    covered_later: bool = False,
 ) -> None:
     """Surgically remove or neutralize target runs' operators while keeping all other runs identical.
 
@@ -939,6 +1016,16 @@ def neutralize_runs_in_page_streams(
             pre_ops = pikepdf.parse_content_stream(streams[pre_idx])
             for args, operator in pre_ops:
                 _step_stream_state(exec_state, args, operator, page_resources)
+
+    # Browsers scale the whole page once and never undo it. New text is in page coordinates, so
+    # adding it after such a transform would scale it again.
+    leaves_transform = False
+    if append_ops:
+        end_state = _new_stream_exec_state()
+        for stream in streams[: max_stream_idx + 1]:
+            for args, operator in pikepdf.parse_content_stream(stream):
+                _step_stream_state(end_state, args, operator, page_resources)
+        leaves_transform = not _is_identity_ctm(end_state.ctm)
 
     for s_idx in sorted(by_stream.keys()):
         s_runs = by_stream[s_idx]
@@ -1019,6 +1106,13 @@ def neutralize_runs_in_page_streams(
             if enclosing_mc is not None and not enclosing_mc[2]:
                 mc_start, mc_end, _ = enclosing_mc
                 if _is_safe_insert_state(snaps_before[mc_start], target_urect):
+                    replace_mc_range = (mc_start, mc_end)
+                    in_place_planned = True
+                elif (undo := _undo_transform(snaps_before[mc_start], target_urect)) and all(
+                    str(operator) in _PERSISTENT_STATE_OPS
+                    for _args, operator in _state_ops_of_empty_block(ops[mc_start : mc_end + 1])
+                ):
+                    append_ops = [([], Operator("q")), (undo, Operator("cm")), *append_ops, ([], Operator("Q"))]
                     replace_mc_range = (mc_start, mc_end)
                     in_place_planned = True
                 else:
@@ -1272,13 +1366,21 @@ def neutralize_runs_in_page_streams(
 
             idx += 1
 
-        if append_ops and s_idx == max_stream_idx:
+        if append_ops and s_idx == max_stream_idx and not leaves_transform:
             new_ops.extend(append_ops)
             append_ops = None
 
         stream.write(pikepdf.unparse_content_stream(new_ops))
 
-    if append_ops:
+    if append_ops and leaves_transform:
+        from .textbox_editor import append_ops_to_page
+
+        if covered_later:
+            raise NativeEditRefusal(
+                "PARAGRAPH_UNEDITABLE", "Something is drawn over this text, and the edited text would end up on top of it."
+            )
+        append_ops_to_page(pdf, page_obj, append_ops)
+    elif append_ops:
         app_stream = pdf.make_stream(pikepdf.unparse_content_stream(append_ops))
         if isinstance(contents_obj, Array):
             contents_obj.append(app_stream)
@@ -1628,12 +1730,12 @@ def replace_paragraph_bytes(
             )
 
         para_blocks = _tokenize_spans(styled_segments)
+        if para.keeps_line_breaks and len(para_blocks) < len(para.lines):
+            raise NativeEditRefusal("PARAGRAPH_UNEDITABLE", SEVERAL_PARAGRAPHS)
         left_margin = para.column_bbox.left
         right_margin = max(para.column_bbox.right, para.bbox_visual.right)
         # Preserve original first-line baseline Y
         first_baseline_y = para.lines[0].baseline_y
-        wrapped_lines: list[_WrappedLine] = []
-        cur_y = first_baseline_y
         default_seg = styled_segments[0] if styled_segments else _StyledSegment(
             "", plans_cache[para.primary_font_resource], para.font_size_pt, para.color_rgb, para.alpha, para.color_ops
         )
@@ -1647,32 +1749,123 @@ def replace_paragraph_bytes(
         eff_left_indent = 0.0 if reset_indents_for_alignment else para.left_indent_pt
         eff_first_line_indent = 0.0 if reset_indents_for_alignment else para.first_line_indent_pt
 
-        for b_idx, block in enumerate(para_blocks):
-            blk_first_indent = eff_first_line_indent if (b_idx == 0 or _paragraph_gap_multiplier > 1.0) else 0.0
-            blk_lines = _wrap_paragraph_block(
-                block,
-                default_seg,
-                left_margin,
-                right_margin,
-                blk_first_indent,
-                eff_left_indent,
-                eff_alignment,
-                eff_leading,
-                cur_y,
-                right_indent=eff_right_indent,
+        if not alignment_changed and eff_alignment in ("right", "center"):
+            # These lines start wherever their length puts them. Only the widest one shows the room.
+            eff_left_indent = max(0.0, min(ln.left_x for ln in para.lines) - left_margin)
+            eff_first_line_indent = 0.0
+
+        target_runs = [r for ln in para.lines for r in ln.runs]
+        exclude_ids = {r.id for r in target_runs}
+        obstacles = collect_page_obstacles(
+            model, geom, page_obj, exclude_ids, target_rect=para.bbox_visual
+        )
+        enclosing_vectors = collect_enclosing_vectors(model, para.bbox_visual)
+
+        def collisions_with(rect: Rect) -> list[dict[str, Any]]:
+            return [
+                {"id": obs_id, "kind": obs_kind, "bbox": obs_rect.to_list()}
+                for obs_id, obs_kind, obs_rect in obstacles
+                if rect.intersects(obs_rect, margin=1.5)
+            ]
+
+        def borders_crossed_by(rect: Rect) -> list[dict[str, Any]]:
+            crossed = []
+            for enc_id, enc_kind, enc_rect in enclosing_vectors:
+                eff_enclosure = Rect(
+                    min(enc_rect.left, para.bbox_visual.left),
+                    min(enc_rect.top, para.bbox_visual.top),
+                    max(enc_rect.right, para.bbox_visual.right),
+                    max(enc_rect.bottom, para.bbox_visual.bottom),
+                )
+                if not _rect_encloses(eff_enclosure, rect, slack=0.0):
+                    crossed.append({"id": enc_id, "kind": enc_kind, "bbox": enc_rect.to_list()})
+            return crossed
+
+        def clipped(rect: Rect) -> bool:
+            if para.nonrect_clip:
+                return True
+            corners = [
+                _visual_pt_to_user(geom, user_unit, x, y)
+                for x, y in ((rect.left, rect.top), (rect.right, rect.top), (rect.right, rect.bottom), (rect.left, rect.bottom))
+            ]
+            xs, ys = zip(*corners)
+            box = (min(xs), min(ys), max(xs), max(ys))
+            return any(not _clip_contains_box(list(cr), box) for cr in para.clip_rects_user)
+
+        placed_alignment = eff_alignment
+        if alignment is None and eff_alignment == "left" and _figure_in_right_edge_column(para, model):
+            placed_alignment = "right"
+
+        # A single line has no wrapping width of its own. Let it grow while the space beside it is empty.
+        if len(para.lines) == 1 and len(para_blocks) == 1 and not model.unlisted_drawing:
+            needed = sum(_measure_token(tok, seg) for tok, seg in para_blocks[0])
+            line = para.bbox_visual
+            extra = needed - (right_margin - max(0.0, eff_right_indent) - left_margin - eff_left_indent) + 0.02
+            grow_left = {"right": extra, "center": extra / 2.0}.get(placed_alignment, 0.0)
+            grow_right = extra - grow_left
+            beside = max(1.0, para.font_size_pt * 0.5)
+            # Keep to the page's own margins: where its text starts and ends, or the same space on both sides.
+            text_left = max(18.0, min(ln.bbox_visual.left for ln in model.lines))
+            text_right = max(ln.bbox_visual.right for ln in model.lines)
+            text_right = min(model.display_width_pt - 18.0, max(text_right, model.display_width_pt - text_left))
+            grown = Rect(
+                line.left - (grow_left + beside if grow_left else 0.0),
+                line.top,
+                line.right + (grow_right + beside if grow_right else 0.0),
+                line.bottom,
             )
-            wrapped_lines.extend(blk_lines)
-            if b_idx + 1 < len(para_blocks):
-                cur_y = blk_lines[-1].baseline_y + eff_leading * _paragraph_gap_multiplier
+            if (
+                extra > 0.02
+                and not alignment_changed
+                and line.left - grow_left >= min(text_left, line.left)
+                and line.right + grow_right <= max(text_right, line.right)
+                and not (collisions_with(grown) or borders_crossed_by(grown) or clipped(grown))
+            ):
+                left_margin -= grow_left
+                right_margin += grow_right
+
+        def lay_out(slack: float) -> list[_WrappedLine]:
+            laid: list[_WrappedLine] = []
+            cur_y = first_baseline_y
+            for b_idx, block in enumerate(para_blocks):
+                laid.extend(
+                    _wrap_paragraph_block(
+                        block,
+                        default_seg,
+                        left_margin,
+                        right_margin,
+                        eff_first_line_indent if (b_idx == 0 or _paragraph_gap_multiplier > 1.0) else 0.0,
+                        eff_left_indent,
+                        placed_alignment,
+                        eff_leading,
+                        cur_y,
+                        right_indent=eff_right_indent,
+                        slack=slack,
+                        center_x=None if alignment_changed else para.center_x,
+                    )
+                )
+                cur_y = laid[-1].baseline_y + eff_leading * _paragraph_gap_multiplier
+            return laid
+
+        def rect_of(lines: list[_WrappedLine]) -> Rect:
+            return Rect(
+                min(wl.left_x for wl in lines),
+                min(wl.baseline_y - wl.ascent_pt for wl in lines),
+                max(wl.left_x + max(wl.width_pt, 1.0) for wl in lines),
+                max(wl.baseline_y + wl.descent_pt for wl in lines),
+            )
+
+        wrapped_lines = lay_out(0.0)
+        if len(wrapped_lines) > len(para.lines) and not model.unlisted_drawing and (room := _tightened_by(para)):
+            tighter = lay_out(room)
+            area = rect_of(tighter)
+            if len(tighter) <= len(para.lines) and not (collisions_with(area) or borders_crossed_by(area) or clipped(area)):
+                wrapped_lines = tighter
 
         # Compute exact bounding box of wrapped output
         if not wrapped_lines or not any(wl.segments and any(s.text.strip() for s in wl.segments) for wl in wrapped_lines):
             raise NativeEditRefusal("EMPTY_PARAGRAPH_EDIT", "Paragraph text cannot be completely empty.")
-        new_left = min(wl.left_x for wl in wrapped_lines)
-        new_right = max(wl.left_x + max(wl.width_pt, 1.0) for wl in wrapped_lines)
-        new_top = min(wl.baseline_y - wl.ascent_pt for wl in wrapped_lines)
-        new_bottom = max(wl.baseline_y + wl.descent_pt for wl in wrapped_lines)
-        new_rect = Rect(new_left, new_top, new_right, new_bottom)
+        new_rect = rect_of(wrapped_lines)
 
         # Page boundary check
         margin = 2.0
@@ -1695,16 +1888,7 @@ def replace_paragraph_bytes(
             )
 
         # Obstacle collision check (strict non-overlap with nearby text, schedules, figures, images, vectors, annots)
-        target_runs = [r for ln in para.lines for r in ln.runs]
-        exclude_ids = {r.id for r in target_runs}
-        obstacles = collect_page_obstacles(
-            model, geom, page_obj, exclude_ids, target_rect=para.bbox_visual
-        )
-        collisions: list[dict[str, Any]] = []
-        for obs_id, obs_kind, obs_rect in obstacles:
-            if new_rect.intersects(obs_rect, margin=1.5):
-                collisions.append({"id": obs_id, "kind": obs_kind, "bbox": obs_rect.to_list()})
-
+        collisions = collisions_with(new_rect)
         if collisions:
             raise NativeEditRefusal(
                 "PARAGRAPH_COLLISION",
@@ -1721,18 +1905,7 @@ def replace_paragraph_bytes(
 
         # Enclosing container check: text starting inside a shaded card or table cell may reflow within it,
         # but must be refused before writing a copy if the proposed bounds cross the enclosing border.
-        enclosing_vectors = collect_enclosing_vectors(model, para.bbox_visual)
-        enclosure_violations: list[dict[str, Any]] = []
-        for enc_id, enc_kind, enc_rect in enclosing_vectors:
-            eff_enclosure = Rect(
-                min(enc_rect.left, para.bbox_visual.left),
-                min(enc_rect.top, para.bbox_visual.top),
-                max(enc_rect.right, para.bbox_visual.right),
-                max(enc_rect.bottom, para.bbox_visual.bottom),
-            )
-            if not _rect_encloses(eff_enclosure, new_rect, slack=0.0):
-                enclosure_violations.append({"id": enc_id, "kind": enc_kind, "bbox": enc_rect.to_list()})
-
+        enclosure_violations = borders_crossed_by(new_rect)
         if enclosure_violations:
             raise NativeEditRefusal(
                 "PARAGRAPH_COLLISION",
@@ -1766,24 +1939,11 @@ def replace_paragraph_bytes(
             )
 
         # EDR-7: Refuse expansion outside active clipping region (would render invisible text).
-        if para.nonrect_clip or para.clip_rects_user:
-            nr_pts = [
-                _visual_pt_to_user(geom, user_unit, new_rect.left, new_rect.top),
-                _visual_pt_to_user(geom, user_unit, new_rect.right, new_rect.top),
-                _visual_pt_to_user(geom, user_unit, new_rect.right, new_rect.bottom),
-                _visual_pt_to_user(geom, user_unit, new_rect.left, new_rect.bottom),
-            ]
-            nr_urect = (
-                min(p[0] for p in nr_pts),
-                min(p[1] for p in nr_pts),
-                max(p[0] for p in nr_pts),
-                max(p[1] for p in nr_pts),
+        if clipped(new_rect):
+            raise NativeEditRefusal(
+                "PARAGRAPH_CLIPPED",
+                "Reflowed paragraph extends outside its active clipping region and would be hidden.",
             )
-            if para.nonrect_clip or any(not _clip_contains_box(list(cr), nr_urect) for cr in para.clip_rects_user):
-                raise NativeEditRefusal(
-                    "PARAGRAPH_CLIPPED",
-                    "Reflowed paragraph extends outside its active clipping region and would be hidden.",
-                )
 
         # EDR-8: Refuse editing text that is covered/occluded before the edit (e.g. white box overlay).
         if verify_pixels:
@@ -1824,6 +1984,7 @@ def replace_paragraph_bytes(
             preserve_marked_content=target_mcid is not None,
             target_mcid=mcid_to_emit,
             target_urect=target_urect,
+            covered_later=_covered_later(model, target_runs, para.bbox_visual.union(new_rect)),
         )
 
         out_buf = BytesIO()

@@ -304,6 +304,91 @@ def extract_paragraph_spans(para: Paragraph) -> list[InlineStyleSpan]:
     return spans
 
 
+def has_uneven_line_gaps(para: Paragraph) -> bool:
+    gaps = [below.baseline_y - line.baseline_y for line, below in zip(para.lines, para.lines[1:])]
+    return bool(gaps) and max(gaps) > max(min(gaps) * 1.25, min(gaps) + 2.0)
+
+
+def _word_gaps(line: TextLine) -> list[float]:
+    """The space between each two words, from the letters on either side of it."""
+    gaps: list[float] = []
+    before: float | None = None
+    spaced = False
+    for glyph in (g for run in line.runs for g in run.glyphs):
+        if not glyph.char.strip():
+            spaced = True
+            continue
+        gap = glyph.bbox_visual.left - before if before is not None else 0.0
+        if before is not None and (spaced or gap > line.font_size_pt * 0.15):
+            gaps.append(gap)
+        before, spaced = glyph.bbox_visual.right, False
+    return gaps
+
+
+def has_stretched_word_spaces(para: Paragraph) -> bool:
+    """Flag repeated wide word spaces, never infer that the lines belong together."""
+    for line in para.lines[:-1]:
+        gaps = _word_gaps(line)
+        if len(gaps) < 2:
+            continue
+        # Use this line's own space width. The first line can have a larger font.
+        spaces = [g.bbox_visual.width for run in line.runs for g in run.glyphs
+                  if g.char == " " and g.bbox_visual.height > 0]
+        if spaces:
+            natural = statistics.median(spaces)
+        else:
+            # Some writers position words without drawing space characters.
+            last = para.lines[-1]
+            final_gaps = _word_gaps(last)
+            if not final_gaps or not last.font_size_pt:
+                continue
+            natural = statistics.median(final_gaps) * line.font_size_pt / last.font_size_pt
+        # Modest kerning or tracking on both sides of a space is ordinary.
+        # One oversized gap alone can be a column boundary.
+        if sum(gap > natural + 0.06 * line.font_size_pt for gap in gaps) >= 2:
+            return True
+    return False
+
+
+def exact_alignment(para: Paragraph) -> str:
+    """The alignment of lines that nothing stretched, where the program that wrote them placed them exactly."""
+    lefts = [line.left_x for line in para.lines]
+    rights = [line.right_x for line in para.lines]
+    centers = [(left + right) / 2.0 for left, right in zip(lefts, rights)]
+    spread, name = min((max(at) - min(at), name) for name, at in (("left", lefts), ("center", centers), ("right", rights)))
+    if spread <= 1.0:
+        return name
+    # Only the first line is indented.
+    if len(lefts) > 2 and max(lefts[1:]) - min(lefts[1:]) <= 1.0:
+        return "left"
+    return "left" if para.alignment == "justify" else para.alignment
+
+
+def may_hold_several_texts(para: Paragraph) -> bool:
+    """Whether any line break may be one that wrapping did not make, as between two short paragraphs or address lines.
+
+    A break counts as made by wrapping only when the text clearly runs on in the next line.
+    """
+    # With only one break, even a lowercase address can look like a continuation.
+    if len(para.lines) == 2:
+        return True
+    widest = max(line.bbox_visual.width for line in para.lines)
+    for line, below in zip(para.lines, para.lines[1:]):
+        text, before = below.text.strip(), line.text.strip()
+        if not text or not before:
+            return True
+        first_word = text.split()[0]
+        if not text[0].islower() or before[-1] in ".!?:;" or "@" in first_word or "://" in first_word or first_word.startswith("www."):
+            return True
+        if before[-1].isdigit() and text[-1].isdigit():
+            return True
+        # The next word would have fit. Its width is an estimate, so ask for some room to spare.
+        next_word = below.bbox_visual.width * (len(first_word) + 1) / len(text)
+        if not before.endswith("-") and line.bbox_visual.width + next_word * 1.25 + line.font_size_pt * 0.5 < widest:
+            return True
+    return False
+
+
 def build_page_layout(
     page_index: int,
     runs: list[TextRun],

@@ -271,6 +271,10 @@ class Paragraph:
     mcids: list[int] = field(default_factory=list)
     editable_object_id: str | None = None
     flow_text: str | None = None
+    # Set where taking out the line breaks could run separate texts together. flow_text then keeps them.
+    keeps_line_breaks: bool = False
+    # Where centered lines have their middle, if known. Otherwise it is taken from the column.
+    center_x: float | None = None
     color_ops: tuple[tuple[str, tuple[Any, ...]], ...] = ()
     clip_rects_user: tuple[tuple[tuple[float, float], ...], ...] = ()
     nonrect_clip: bool = False
@@ -493,6 +497,8 @@ class PageModel:
     editable_objects: dict[str, dict[str, Any]] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
     truncated: bool = False
+    # Shadings and inline images are drawn but not listed in images or vectors.
+    unlisted_drawing: bool = False
 
     def to_public_dict(self) -> dict[str, Any]:
         pw, ph = self.display_width_pt, self.display_height_pt
