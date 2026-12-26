@@ -1131,6 +1131,7 @@ def inspect_page(pdf: pikepdf.Pdf, page_index: int) -> PageModel:
 
     warnings: list[str] = []
     truncated = False
+    unlisted_drawing = False
 
     # Collect raw /Contents streams individually so operator spans are exact per stream
     contents_obj = page.obj.get(Name("/Contents"))
@@ -1264,7 +1265,7 @@ def inspect_page(pdf: pikepdf.Pdf, page_index: int) -> PageModel:
         q_start_stack: list[tuple[int, int]],
         clip_path: _ClipPath,
     ) -> _GState:
-        nonlocal truncated
+        nonlocal truncated, unlisted_drawing
         cur_path_pts: list[tuple[float, float]] = []
         cur_path_is_rect = True
         path_op_start: int | None = None
@@ -1726,6 +1727,8 @@ def inspect_page(pdf: pikepdf.Pdf, page_index: int) -> PageModel:
                 cur_path_is_rect = True
                 path_op_start = None
                 clip_path.finish(gstate)
+            elif op_name in ("sh", "INLINE IMAGE"):
+                unlisted_drawing = True
             elif op_name == "Do" and len(operands) == 1:
                 xname = str(operands[0]).lstrip("/")
                 xtable = res_dict.get(Name("/XObject"))
@@ -1948,6 +1951,7 @@ def inspect_page(pdf: pikepdf.Pdf, page_index: int) -> PageModel:
         editable_objects=editable_objects,
         warnings=warnings,
         truncated=truncated,
+        unlisted_drawing=unlisted_drawing,
     )
 
 

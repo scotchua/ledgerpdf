@@ -334,13 +334,17 @@ def build_page_layout(
             for i in range(1, len(col_lines))
             if 2.0 < (col_lines[i].baseline_y - col_lines[i - 1].baseline_y) < col_lines[i].font_size_pt * 3.0
         ]
-        tight_leadings = [
-            col_lines[i].baseline_y - col_lines[i - 1].baseline_y
+        near_lines = [
+            i
             for i in range(1, len(col_lines))
             if 2.0 < (col_lines[i].baseline_y - col_lines[i - 1].baseline_y) <= col_lines[i - 1].font_size_pt * 1.65
-            # The gap under a heading is not line spacing. Counting it would join separate paragraphs.
-            and abs(col_lines[i].font_size_pt - col_lines[i - 1].font_size_pt) <= 1.2
         ]
+        # The gap under a heading is not line spacing. Counting it would join separate paragraphs.
+        tight_leadings = [
+            col_lines[i].baseline_y - col_lines[i - 1].baseline_y
+            for i in near_lines
+            if abs(col_lines[i].font_size_pt - col_lines[i - 1].font_size_pt) <= 1.2
+        ] or [col_lines[i].baseline_y - col_lines[i - 1].baseline_y for i in near_lines]
         if tight_leadings:
             median_lead = statistics.median(tight_leadings)
         elif positive_leadings:

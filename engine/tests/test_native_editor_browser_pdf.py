@@ -33,7 +33,9 @@ def _text(x: float, y: float, text: str, *, size: float = 12, kern: float = 0) -
 def _pdf(streams: list[bytes], pdf: pikepdf.Pdf) -> bytes:
     page = pdf.add_blank_page(page_size=(612, 792))
     font = Dictionary(Type=Name.Font, Subtype=Name.Type1, BaseFont=Name.Helvetica, Encoding=Name.WinAnsiEncoding)
-    page.Resources = Dictionary(Font=Dictionary(F1=pdf.make_indirect(font)))
+    page.Resources = Dictionary(
+        Font=Dictionary(F1=pdf.make_indirect(font)), ExtGState=Dictionary(Faded=Dictionary(ca=0.6))
+    )
     parts = [pdf.make_stream(stream) for stream in streams]
     page.Contents = parts[0] if len(parts) == 1 else Array(parts)
     out = BytesIO()
@@ -125,13 +127,80 @@ def test_a_single_line_grows_into_the_empty_space_beside_it() -> None:
     [
         _text(190, 100, "Net 480.00"),
         b"0 0 0 RG 2 w 250 340 542 100 re S\n",  # a box around the line that ends at 190 points
+        b"q 333 0 0 125 916 330 cm BI /W 1 /H 1 /BPC 8 /CS /G ID \xff EI Q\n",
     ],
-    ids=["other text", "a box"],
+    ids=["other text", "a box", "an inline image drawn later"],
 )
 def test_a_single_line_does_not_grow_over_what_is_beside_it(beside: bytes) -> None:
     source = _make(PAGE + _text(72, 100, "Total due 125.00") + beside)
     with pytest.raises(NativeEditRefusal):
         _replace(source, "125.00", "125.00 on April 15 at the latest")
+
+
+def _width(text: str, size: float = 12) -> float:
+    return stringWidth(text, "Helvetica", size)
+
+
+@pytest.mark.parametrize("align", ["right", "center"])
+def test_kerned_text_keeps_its_right_edge_or_center(align: str) -> None:
+    kern = 0.6
+    lines = ["Balance brought forward from the year before 900.00", "Less all deposits received 480.00", "Net 420.00"]
+    drawn = [_width(line) - 0.24 * kern * (len(line) - 1) for line in lines]
+    start = [540 - w if align == "right" else 306 - w / 2 for w in drawn]
+    source = _make(PAGE + b"".join(_text(x, 100 + 14 * i, t, kern=kern) for i, (x, t) in enumerate(zip(start, lines))))
+    edited = _replace(source, "480.00", "48.00")
+    with pikepdf.open(BytesIO(edited)) as pdf:
+        for line in inspect_page(pdf, 0).lines:
+            box = line.bbox_visual
+            assert abs(box.right - 540 if align == "right" else (box.left + box.right) / 2 - 306) < 0.8, line.text
+
+
+def test_an_amount_lined_up_on_the_right_grows_to_the_left() -> None:
+    amounts = ["900.00", "350.00", "605.00"]
+    source = _make(PAGE + b"".join(_text(400 - _width(a), 100 + 30 * i, a) for i, a in enumerate(amounts)))
+    boxes = _line_boxes(_replace(source, "605.00", "1,605.00"))
+    assert all(abs(box[2] - 400) < 0.5 for box in boxes.values())
+
+
+def test_a_full_line_wraps_at_the_page_margin() -> None:
+    full = "Prepared for the owner of the business and its accountant, and for nobody else at all"
+    source = _make(PAGE + _text(72, 100, full))
+    with pikepdf.open(BytesIO(source)) as pdf:
+        found = inspect_page(pdf, 0).paragraphs[0]
+    edited = replace_paragraph_bytes(source, 0, found.id, full + " today", allow_expand_into_clear_space=True)[0]
+    assert all(box[2] <= 540 for box in _line_boxes(edited).values())
+
+
+def test_double_spaced_lines_under_a_heading_stay_one_paragraph() -> None:
+    body = ["The owner paid the balance on April 15 and asked for a", "receipt, which the office sent the same day together with", "a copy of the signed return."]
+    source = _make(
+        PAGE
+        + _text(72, 100, "Sample Harbor", size=16)
+        + b"".join(_text(72, 124 + 27.6 * i, line) for i, line in enumerate(body))
+    )
+    assert sorted(len(text.split("\n")) for text in _lines(source)) == [1, 3]
+
+
+FADED = b"/Faded gs 1 g 250 350 900 80 re f\n"
+
+
+def test_tagged_text_stays_under_what_is_drawn_over_it() -> None:
+    def page(text: str) -> bytes:
+        return _make(PAGE + b"/P <</MCID 0>> BDC\n" + _text(72, 100, text) + b"EMC\n" + FADED)
+
+    source = page("Total due 125.00")
+    with pikepdf.open(BytesIO(source)) as pdf:
+        found = inspect_page(pdf, 0).paragraphs[0]
+    edited = replace_paragraph_bytes(source, 0, found.id, "Total due 152.00", target_mcid=0)[0]
+    assert (abs(_image(edited) - _image(page("Total due 152.00"))) > 90).mean() < 0.0005
+    assert _image(edited).min() > 120
+
+    # The transform is undone inside the block itself, so the text can only go at the end.
+    awkward = _make(b"q\n" + PAGE + b"/P <</MCID 0>> BDC\n" + _text(72, 100, "Total due 125.00") + b"Q EMC\n" + PAGE + FADED)
+    with pikepdf.open(BytesIO(awkward)) as pdf:
+        found = inspect_page(pdf, 0).paragraphs[0]
+    with pytest.raises(NativeEditRefusal, match="drawn over this text"):
+        replace_paragraph_bytes(awkward, 0, found.id, "Total due 152.00", target_mcid=0)
 
 
 def test_an_emptied_marked_block_leaves_its_colors_and_groups_behind() -> None:
