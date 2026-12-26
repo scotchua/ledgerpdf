@@ -1387,10 +1387,9 @@ class _EmbeddedProgram:
         flags = int(desc.get(Name("/Flags"), 0) or 0)
         encoding = font_dict.get(Name("/Encoding"))
         self._symbolic, self._nonsymbolic = bool(flags & 4), bool(flags & 32)
-        self._no_encoding = encoding is None
-        self._differences = bool(_difference_names(encoding))
-        base = encoding.get(Name("/BaseEncoding")) if isinstance(encoding, Dictionary) else encoding
-        self._mac_encoding = base == Name("/MacRomanEncoding")
+        self._encoded = encoding is not None
+        self._differences = _difference_names(encoding)
+        self._has_tounicode = isinstance(font_dict.get(Name("/ToUnicode")), Stream)
         if info.is_cid and info.encoding_name not in ("Identity-H", "Identity-V"):
             self._mapped = False
         tt_stream = desc.get(Name("/FontFile2"))
@@ -1404,7 +1403,7 @@ class _EmbeddedProgram:
             if not info.is_cid:
                 self._cmaps = self.face.viewer_cmaps()
                 self._mapped = any(self._cmaps)
-                self._chars = _build_simple_encoding(encoding, info.base_font)[1]
+                self._base, self._chars, _names = _build_simple_encoding(encoding, info.base_font)
         elif isinstance(cff_stream, Stream):
             data = _font_program_bytes(cff_stream)
             if data[:4] == b"OTTO":
@@ -1427,39 +1426,52 @@ class _EmbeddedProgram:
     def readable(self) -> bool:
         return self._mapped and (self.cff is not None or self.face is not None)
 
-    def _simple_truetype_gid(self, code: int, ch: str) -> int | None:
-        """The glyph viewers agree on. When they would not, the character counts as missing.
+    def _simple_truetype_gid(self, code: int, ch: str) -> tuple[int | None, bool]:
+        """(glyph the PDF renderer draws for this code, whether it is known to be this character).
 
-        A viewer picks one table, by the font's flags and encoding. A code that table leaves out
+        The renderer picks one table, by the font's flags and encoding. A code that table leaves out
         draws an empty box, whatever the other tables hold.
         """
         by_char, mac, symbol = self._cmaps
-        named = self._chars.get(code, "\ufffd")
+        named = self._chars.get(code, "\ufffd") if self._encoded else "\ufffd"
         named = _LIGATURES.get(named, named)
         if len(named) == 1 and named != "\ufffd":
             ch = named
-        by_name = by_char.get(ord(ch)) if len(ch) == 1 else None
-        if not self._nonsymbolic and (self._no_encoding or self._differences):
-            found = next((table for table in (symbol, mac, by_char) if table), {}).get(code)
-            # Some viewers go by the names in /Differences here.
-            return None if self._differences and by_name not in (None, found) else found
-        if self._no_encoding and self._symbolic:
-            return (by_char or mac).get(code)
-        if by_char:
-            if symbol and not self._nonsymbolic and symbol.get(code) != by_name:
-                return None
-            if self._symbolic and self._mac_encoding and not mac:
-                as_windows = bytes([code]).decode("cp1252", errors="ignore")
-                return by_name if as_windows and by_char.get(ord(as_windows)) == by_name else None
-            return by_name
-        if mac and (self._nonsymbolic or not symbol):
-            mac_code = ch.encode("mac_roman", errors="ignore")
-            found = mac.get(mac_code[0]) if mac_code else None
-            return None if self._symbolic and found != mac.get(code) else found
-        return symbol.get(code)
 
-    def gid(self, code: int, ch: str) -> int | None:
-        """Glyph drawn for this code, or None when the font has none."""
+        def for_char(char: str) -> int | None:
+            if by_char:
+                return by_char.get(ord(char)) if len(char) == 1 else None
+            if mac:
+                mac_code = char.encode("mac_roman", errors="ignore")
+                return mac.get(mac_code[0]) if mac_code else None
+            return symbol.get(code) if char.encode("cp1252", errors="ignore") == bytes([code]) else None
+
+        if not self._nonsymbolic and (not self._encoded or self._differences):
+            found = next((table for table in (symbol, mac, by_char) if table), {}).get(code)
+            if self._has_tounicode:
+                # Some viewers go by the names in /Differences here.
+                return found, not (self._differences and by_char and for_char(ch) not in (None, found))
+            return found, for_char(ch) == found
+        if not self._encoded and self._symbolic:
+            found = (by_char or mac).get(code)
+            return found, self._has_tounicode or for_char(ch) == found
+        if by_char or (mac and (self._nonsymbolic or not symbol)):
+            # The renderer reads the code as Windows or Mac text by the tables a symbolic font has.
+            drawn = ch
+            if self._symbolic and code not in self._differences:
+                if self._base == "WinAnsiEncoding" and not by_char and not symbol:
+                    drawn = bytes([code]).decode("mac_roman")
+                elif self._base == "MacRomanEncoding" and not mac:
+                    drawn = bytes([code]).decode("cp1252", errors="ignore")
+            found = for_char(drawn)
+            agreed = self._nonsymbolic or not symbol or symbol.get(code) == found
+            return found, agreed and for_char(ch) == found
+        found = symbol.get(code)
+        return found, self._has_tounicode or ch.encode("cp1252", errors="ignore") == bytes([code])
+
+    def _lookup(self, code: int, ch: str) -> tuple[int | None, bool]:
+        """(glyph drawn for this code or None, whether it is known to be this character)."""
+        sure = True
         if self.cff is not None:
             if self.info.is_cid:
                 gid = self.cff.gid_for_cid(code)
@@ -1468,14 +1480,19 @@ class _EmbeddedProgram:
             else:
                 gid = self._builtin.get(code)
         elif self.face is None:
-            return None
+            return None, True
         elif self.info.is_cid:
             gid = code if self._cid_to_gid is None else self._cid_to_gid.get(code, code)
             if gid >= self.face.num_glyphs:
-                return None
+                return None, True
         else:
-            gid = self._simple_truetype_gid(code, ch)
-        return gid or None
+            gid, sure = self._simple_truetype_gid(code, ch)
+        return gid or None, sure
+
+    def gid(self, code: int, ch: str) -> int | None:
+        """Glyph for this character, or None when the font has none or it can't be told which."""
+        gid, sure = self._lookup(code, ch)
+        return gid if sure else None
 
     def coded_glyphs(self) -> list[tuple[int, int]]:
         """[(glyph, code point)] for every code the PDF gives a character and the font draws."""
@@ -1487,16 +1504,20 @@ class _EmbeddedProgram:
             return bool(self.cff.glyph(gid).outline)
         return bool(self.face is not None and self.face.glyph_bytes(gid))
 
-    def draws(self, code: int, ch: str) -> bool:
-        gid = self.gid(code, ch)
-        if gid is None or ch.isspace():
-            return gid is not None
+    def draws(self, code: int, ch: str) -> bool | None:
+        """True or False when it is known, None when a glyph is drawn that may be another character."""
+        gid, sure = self._lookup(code, ch)
+        if gid is None:
+            return False
         try:
-            return self.has_ink(gid)
-        except ValueError:
+            if not ch.isspace() and not self.has_ink(gid):
+                return False
+        except (ValueError, IndexError, struct.error):
             # A CFF glyph this reader can't run, such as an accent built from two others, is still
             # there to reuse. It just can't be compared or copied.
-            return self.cff is not None
+            if self.cff is None:
+                return False
+        return True if sure else None
 
 
 _LIGATURES = {"ff": "\ufb00", "fi": "\ufb01", "fl": "\ufb02", "ffi": "\ufb03", "ffl": "\ufb04"}
@@ -1530,13 +1551,13 @@ def _open_embedded(font_dict: Dictionary, info: FontInfo) -> _EmbeddedProgram | 
 def _shown_codes(
     pdf: pikepdf.Pdf, page_obj: Dictionary, font_resource: str, moved_runs: Sequence[TextRun]
 ) -> set[tuple[int, str]]:
-    """(code, character) pairs the page already draws in this font. moved_runs are being rewritten."""
+    """(code, character) pairs in the text this font paints on the page. moved_runs are being rewritten."""
     index = next((i for i, page in enumerate(pdf.pages) if page.obj.objgen == page_obj.objgen), None)
     runs = [*moved_runs, *(inspect_page(pdf, index).runs if index is not None else ())]
     return {
         (glyph.code, glyph.char)
         for run in runs
-        if run.font_resource == font_resource and not run.form_chain and not run.oc_hidden and run.render_mode != 3
+        if run.font_resource == font_resource and not run.form_chain and not run.oc_hidden and run.render_mode not in (3, 7)
         for glyph in run.glyphs
     }
 
@@ -2035,12 +2056,11 @@ def resolve_font_plan(
             if info.embedded_format not in ("truetype", *_CFF_FORMATS):
                 return True
         else:
-            try:
-                if program.draws(code, ch):
-                    return True
-            except (ValueError, IndexError, struct.error):
-                pass
-        # Whatever the font file seems to say, what the page already shows can be shown again.
+            known = program.draws(code, ch)
+            if known is not None:
+                return known
+        # The font can't be read, or viewers may differ on this code. What the page already shows
+        # can be shown again.
         if shown is None:
             shown = _shown_codes(pdf, page_obj, req_key, moved_runs)
         return (code, ch) in shown

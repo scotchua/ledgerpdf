@@ -728,14 +728,20 @@ ENCODINGS = {
 @pytest.mark.parametrize("flags", [0, 4, 32, 36])
 @pytest.mark.parametrize("kinds", ["u", "m", "s", "um", "ms", "us", "ums"])
 def test_a_character_counts_as_drawn_only_when_the_page_shows_it(kinds: str, flags: int) -> None:
-    """Every code, against what the PDF renderer really draws. An empty box must never pass."""
+    """Every code, against the letter the PDF renderer really draws, not an empty box or another one."""
     chars = "a'\u00df\u00c6\u00ec\u00c8\u00e9\u2022\u2013"
-    square = struct.pack(">hhhhh", 1, 0, 0, 900, 900) + struct.pack(">HH", 3, 0) + bytes([1] * 4)
-    square += struct.pack(">hhhh", 0, 0, 900, 0) + struct.pack(">hhhh", 0, 900, 0, -900)
-    square += b"\0" * (-len(square) % 4)
+    # Glyph 1 is a bar at the left, and each later glyph's bar stands further right.
+    glyphs = [b""]
+    for left in range(100, 100 + 200 * len(chars), 200):
+        bar = struct.pack(">hhhhh", 1, left, 0, left + 100, 900) + struct.pack(">HH", 3, 0) + bytes([1] * 4)
+        bar += struct.pack(">hhhh", left, 0, 100, 0) + struct.pack(">hhhh", 0, 900, 0, -900)
+        glyphs.append(bar + b"\0" * (-len(bar) % 4))
     tables = _tables(TrueTypeFace(_mac_writer_truetype(get_bundled_font_face("Liberation Sans"), "abcdefghi")))
-    tables[b"glyf"] = square * len(chars)
-    tables[b"loca"] = struct.pack(">11I", 0, *(len(square) * i for i in range(10)))
+    tables[b"glyf"] = b"".join(glyphs)
+    tables[b"hmtx"] = struct.pack(">Hh", 2048, 0) + b"".join(
+        struct.pack(">Hh", 2048, 100 + 200 * i) for i in range(len(chars))
+    )
+    tables[b"loca"] = struct.pack(">11I", *(sum(map(len, glyphs[:i])) for i in range(11)))
     tables[b"cmap"] = _cmap_table(chars, kinds)
     program = _sfnt(b"\0\1\0\0", tables)
     codes = range(33, 256)
@@ -750,24 +756,55 @@ def test_a_character_counts_as_drawn_only_when_the_page_shows_it(kinds: str, fla
             del font["/Encoding"]
         else:
             font.Encoding = encoding
-        page = pdf.add_blank_page(page_size=(40, 20 * len(codes)))
+        page = pdf.add_blank_page(page_size=(100, 20 * len(codes)))
         page.Resources = Dictionary(Font=Dictionary(F1=font))
         page.Contents = pdf.make_stream(
             b"BT /F1 20 Tf 20 TL 2 4 Td " + b"".join(b"<%02x> Tj 0 20 Td " % code for code in codes) + b"ET"
         )
-        image = pdfium.PdfDocument(_saved(pdf))[0].render(grayscale=True).to_numpy()
-        rows = 255 - image.reshape(len(codes), 20, -1)[::-1]
+        image = pdfium.PdfDocument(_saved(pdf))[0].render(scale=4, grayscale=True).to_numpy()
+        rows = 255 - image.reshape(len(codes), 80, -1)[::-1]
         info = fonts.inspect_font_resource("F1", font)
         embedded = fonts._open_embedded(font, info)
         assert embedded is not None
-        empty = [
-            (label, hex(code), info.unicode_map[code])
-            for row, code in zip(rows, codes)
-            if len(info.unicode_map.get(code, "")) == 1
-            and embedded.draws(code, info.unicode_map[code])
-            and not row[4:14].any()
-        ]
-        assert not empty
+        wrong = []
+        for row, code in zip(rows, codes):
+            ch = info.unicode_map.get(code, "")
+            if len(ch) != 1 or not embedded.draws(code, ch):
+                continue
+            # The bars are 100 units wide, 200 apart, at 20 pt and 4 pixels a point from x = 2.
+            inked = np.flatnonzero(row[20:56].sum(axis=0))
+            shown = chars[round(((inked.mean() / 4 - 2) / 20 * 2048 - 150) / 200)] if len(inked) else None
+            if shown != ch:
+                wrong.append((label, hex(code), ch, shown))
+        assert not wrong
+
+
+@pytest.mark.parametrize("cid", [False, True])
+def test_an_empty_box_already_on_the_page_is_never_reused(
+    cid: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Text the page draws as an empty box, here in white, says nothing about what the font holds."""
+    _install(monkeypatch)
+    face = get_bundled_font_face("Liberation Sans")
+    text = "Total due 125."
+    if cid:
+        source = _type0_pdf(face, text)
+        box = b"<0000>"
+    else:
+        source = _simple_pdf(
+            text, "".join(sorted({*text, "7"})), name="AAAAAB+ClientSans", codec="cp1252", encoding="WinAnsiEncoding",
+            subtype="/TrueType", key="/FontFile2", program=fonts.build_truetype_subset(face, set(text))[0],
+            width_of=_truetype_width(face),
+        )
+        box = b"(7)"
+    with pikepdf.open(BytesIO(source)) as pdf:
+        page = pdf.pages[0]
+        if cid:
+            table = page.Resources.Font.F1.ToUnicode
+            table.write(table.read_bytes().replace(b"endcmap", b"1 beginbfchar\n<0000> <0037>\nendbfchar\nendcmap", 1))
+        page.contents_add(pdf.make_stream(b"q 1 g BT /F1 14 Tf 72 500 Td " + box + b" Tj ET Q"))
+        source = _saved(pdf)
+    assert _asked(source, tmp_path, "Total due 725.")[0]["characters"] == ["7"]
 
 
 def test_characters_already_on_the_page_are_never_asked_about(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
