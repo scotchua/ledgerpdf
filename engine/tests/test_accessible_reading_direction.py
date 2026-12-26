@@ -9,6 +9,7 @@ each MCID, in MCID order, and the structure tree leaves in tree order.
 
 from __future__ import annotations
 
+import hashlib
 from itertools import product
 from pathlib import Path
 
@@ -316,10 +317,25 @@ def test_metadata_path_matches_headings_and_tables_whatever_the_turns(tmp_path, 
     assert sect_kinds(out) == ["/H1", "/Table"]
     with pikepdf.open(out) as pdf:
         table = pdf.Root.StructTreeRoot.K[0].K[0].K[1]
-        assert [str(k.S) for k in table.K] == ["/Caption", "/TR", "/TR"]
-        assert [str(c.S) for c in table.K[1].K] == ["/TH"] * 3
-        assert all(str(c.A.Scope) == "/Column" for c in table.K[1].K)
-        assert [str(c.S) for c in table.K[2].K] == ["/TD"] * 3
+        assert [str(k.S) for k in table.K] == ["/Caption", "/TR", "/TR", "/TR"]
+        texts = texts_by_mcid(pdf.pages[0])
+
+        def cell_mcids(cell) -> list[int]:
+            kids = cell.K
+            return [int(k) for k in kids] if isinstance(kids, Array) else [int(kids)]
+
+        header_row, first_row, second_row = table.K[1], table.K[2], table.K[3]
+        # Header row: three TH cells, column scope, one MCID each, values from the spec constants.
+        assert [str(c.S) for c in header_row.K] == ["/TH"] * 3
+        assert all(str(c.A.Scope) == "/Column" for c in header_row.K)
+        assert [cell_mcids(c) for c in header_row.K] == [[2], [3], [4]]
+        assert ["".join(texts[m] for m in cell_mcids(c)) for c in header_row.K] == HEADERS
+        # Both body rows: three TD cells each, in order, with the exact signed values.
+        for row, mcids, expected in ((first_row, [[5], [6], [7]], ROWS[0]),
+                                     (second_row, [[8], [9], [10]], ROWS[1])):
+            assert [str(c.S) for c in row.K] == ["/TD"] * 3
+            assert [cell_mcids(c) for c in row.K] == mcids
+            assert ["".join(texts[m] for m in cell_mcids(c)) for c in row.K] == expected
 
 
 @pytest.mark.parametrize("case", SAMPLE_CASES, ids=case_id)
@@ -535,11 +551,39 @@ def test_inconsistent_or_ambiguous_axes_are_refused_not_guessed(tmp_path, extra,
     assert src.read_bytes() == before
 
 
-def test_upright_page_without_rotation_is_unchanged_control(tmp_path):
-    case = (0, 0, 0)
-    src = make_source(tmp_path, case)
+def effective_rotate(page_obj) -> int:
+    """The page's effective /Rotate (inherited if needed); absent everywhere means 0."""
+    node = page_obj
+    while node is not None:
+        if "/Rotate" in node:
+            return int(node.Rotate) % 360
+        node = node.get("/Parent")
+    return 0
+
+
+@pytest.mark.parametrize("input_rotate", ["absent", "explicit-zero"])
+def test_upright_page_without_rotation_is_unchanged_control(tmp_path, input_rotate):
+    def mutate(pdf, turn):
+        page_obj = pdf.pages[0].obj
+        if input_rotate == "absent":
+            # ReportLab may write an explicit zero; remove the key so the input truly has none.
+            if "/Rotate" in page_obj:
+                del page_obj["/Rotate"]
+        else:
+            page_obj.Rotate = 0
+
+    src = make_source(tmp_path, (0, 0, 0), mutate=mutate)
+    with pikepdf.open(src) as pdf:
+        if input_rotate == "absent":
+            assert "/Rotate" not in pdf.pages[0].obj
+        else:
+            assert "/Rotate" in pdf.pages[0].obj
+            assert int(pdf.pages[0].obj.Rotate) == 0
+    digest = hashlib.sha256(src.read_bytes()).hexdigest()
     out = tmp_path / "out.pdf"
     export_binder(spec(src, out, 0, META))
+    assert hashlib.sha256(src.read_bytes()).hexdigest() == digest
     assert struct_leaves(out)[0] == EXPECTED_LEAVES
     with pikepdf.open(out) as pdf:
-        assert "/Rotate" not in pdf.pages[0].obj
+        # Zero, explicit or implicit, is the same upright page.
+        assert effective_rotate(pdf.pages[0].obj) == 0
