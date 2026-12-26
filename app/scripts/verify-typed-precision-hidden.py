@@ -71,6 +71,42 @@ def exercise(page, output):
     assert output.is_file()
 
 
+def save_signed_case(root, source, destination, *, clear):
+    root.mkdir()
+    unchanged = sha256(source.read_bytes()).digest()
+    with hidden_electron(APP, None, root / "profile", {
+        "WPT_DEV_OPEN": str(APP.parent / "tools/document-intelligence/frozen-cross-platform-kit/pdfs/m99_native_bal_01.pdf"),
+        "WPT_DEV_FORM_COPY_SOURCE": str(source),
+        "WPT_DEV_FORM_COPY_SAVE": str(destination),
+    }) as page:
+        click_pdf_tool(page, ".form-copy-trigger")
+        panel = page.locator(".form-copy-workspace")
+        panel.get_by_role("button", name=re.compile(r"^Choose (a PDF form|a saved PDF|another PDF)…$")).click()
+        edits = {"carryover": ""} if clear else {"base_amt": "-0.004", "carryover": "-0.004"}
+        for name, value in edits.items():
+            panel.locator(".form-copy-field-list button").filter(has_text=name).click()
+            panel.get_by_role("textbox", name="New text").fill(value)
+            panel.get_by_role("button", name="Add to queue").click()
+        panel.get_by_role("checkbox", name=re.compile("Keep extra decimal places", re.I)).press("Space")
+        panel.get_by_role("button", name=re.compile("^Preview filled form")).click()
+        preview = panel.get_by_role("region", name="Filled form preview")
+        try:
+            expect(preview).to_contain_text("$15,000.00" if clear else "$14,999.99", timeout=15000)
+        except AssertionError:
+            print("Visible error", panel.get_by_role("alert").all_text_contents(), flush=True)
+            raise
+        if not clear:
+            expect(preview).to_contain_text("-$0.00")
+        preview.get_by_role("button", name="Save filled copy…").click()
+        panel.get_by_text("Filled form copy saved").wait_for(timeout=30000)
+    assert sha256(source.read_bytes()).digest() == unchanged
+    boxes = readback(destination)
+    assert boxes["base_amt"] == ("-0.004", "-$0.00")
+    assert boxes["carryover"] == (("", "") if clear else ("-0.004", "-$0.00"))
+    assert boxes["ded_total"] == (("14999.996", "$15,000.00") if clear else ("14999.992", "$14,999.99"))
+    print("PASS signed input and cleared field" if clear else "PASS signed inputs", flush=True)
+
+
 def main():
     digest = sha256(SOURCE.read_bytes()).digest()
     with hidden_test_directory("ledgerpdf-typed-precision-") as root:
@@ -93,7 +129,10 @@ def main():
                 assert (Decimal(raw), painted) == (Decimal(expected[k][0]), expected[k][1]), (k, raw, painted)
             else:
                 assert before[k] == after[k], (k, before[k], after[k])
-        print("PASS raw values, appearances, unaffected fields, source preservation")
+        print("PASS raw values, appearances, unaffected fields, source preservation", flush=True)
+        signed = root / "Signed values.pdf"
+        save_signed_case(root / "signed", source, signed, clear=False)
+        save_signed_case(root / "clear", signed, root / "Cleared.pdf", clear=True)
 
 
 if __name__ == "__main__":

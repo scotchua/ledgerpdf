@@ -20,6 +20,13 @@ try {
     bundle: true, platform: 'node', format: 'cjs', outfile: sharedCopyBundle, logLevel: 'silent'
   })
   const { valuesMatchFormRequest } = require(sharedCopyBundle)
+  for (const kind of ['currency', 'number', 'percent']) {
+    const spec = { format: { kind, decimals: 2 } }
+    assert.equal(valuesMatchFormRequest('text', '', '', spec), true)
+    assert.equal(valuesMatchFormRequest('text', ' ', '', spec), false)
+    assert.equal(valuesMatchFormRequest('text', '0', '', spec), false)
+    assert.equal(valuesMatchFormRequest('text', '', '0.00', spec), false)
+  }
   const exactMoney = { format: { kind: 'currency', decimals: 2 }, preserve_input_precision: true }
   for (const [input, output, matches] of [
     ['-0.004', '-$0.00', true], ['-0.004', '$0.00', false], ['0.004', '-$0.00', false],

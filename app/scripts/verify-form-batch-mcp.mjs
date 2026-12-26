@@ -268,6 +268,14 @@ with pikepdf.open(sys.argv[1]) as pdf:
     ...revise, previewId: again.preview_id, output: path.join(root, 'tiny-revised.pdf')
   })
   assert.equal(total(revised), '$14,999.99')
+  const clearing = { ...revise, changes: [{ ...revise.changes[0], value: '' }] }
+  const blank = await success('form_batch_preview', clearing)
+  assert.equal(blank.changes[0].after, '')
+  assert.equal(total(blank), '$15,000.00')
+  const blankPath = path.join(root, 'cleared.pdf')
+  await success('form_batch_apply', { ...clearing, previewId: blank.preview_id, output: blankPath })
+  const blankFields = await success('form_fields', { path: blankPath, pageNumber: 1 })
+  assert.equal(blankFields.fields.find(field => field.name === 'carryover').value, '')
   assert.equal(digest(signedPath), revise.sourceSha256)
   const legacyOutput = path.join(root, 'precision-legacy.pdf')
   const legacyResult = await success('form_batch_apply', { ...legacy,

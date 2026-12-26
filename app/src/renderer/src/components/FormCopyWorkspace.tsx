@@ -489,7 +489,8 @@ export function FormCopyWorkspace({ binderPage = null, onClose }: { binderPage?:
           result.changes.some((change, index) => queueKey(change) !== queueKey(rows[index]) ||
             change.before !== rows[index].before ||
             !valuesMatchFormRequest(rows[index].kind, rows[index].value, change.after, {
-              format: rows[index].format, date_format: rows[index].date_format
+              format: rows[index].format, date_format: rows[index].date_format,
+              preserve_input_precision: snapshot.preserve_input_precision
             }) ||
             change.kind !== rows[index].kind))
         throw new Error('The preview no longer matches this queue. Preview it again.')

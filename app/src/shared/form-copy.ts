@@ -203,6 +203,8 @@ export function valuesMatchFormRequest(
       actual === canonical
   }
   if (kind === 'text' && meta?.format && (meta.format.kind === 'number' || meta.format.kind === 'currency' || meta.format.kind === 'percent')) {
+    // A cleared numeric box is blank. Do not let a zero or whitespace stand in for it.
+    if (requested === '') return actual === ''
     const parsedReq = parseExactScaledDecimal(requested, meta.format.currency_symbol ?? '$')
     if (parsedReq === null) return false
     return actual === formatCanonicalScaledDecimal(parsedReq, meta.format, meta.preserve_input_precision === true)
