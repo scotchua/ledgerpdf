@@ -323,7 +323,13 @@ async function main() {
     try {
       const prepared = await prepare(event, { sources: {} })
       // Runs between preflight and the save, so it can change the prepared PDF the way a local process could.
-      if (afterPrepare) afterPrepare(lastExportPath)
+      try {
+        if (afterPrepare) await afterPrepare(lastExportPath)
+      } catch (error) {
+        // Fixture setup failed before execute could take ownership of this spool.
+        await execute(event, { spoolId: prepared.spoolId, action: 'cancel' })
+        throw error
+      }
       return await execute(event, {
         spoolId: prepared.spoolId,
         action: 'virtual_capture',
