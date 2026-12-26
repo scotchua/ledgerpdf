@@ -36,13 +36,13 @@ def source(tmp_path, prefix, suffix="Q", *, target="Extra", rotation=0):
     return src
 
 
-def export(src, out):
+def export(src, out, *, existing=False):
     before = src.read_bytes()
     try:
         export_binder({
             "sources": {"A": str(src)}, "pages": [{"id": "p", "source": "A", "index": 0}],
             "annotations": [], "links": [], "bookmarks": [], "flatten": True, "accessible": True,
-            "accessible_meta": {"title": "Sales", "lang": "en-US", "tables": [TABLE]},
+            "accessible_meta": {"title": "Sales", "lang": "en-US", "tables": [] if existing else [TABLE]},
             "output": str(out),
         })
     finally:
@@ -146,5 +146,101 @@ def test_painted_clipping_path_is_still_real_content(tmp_path, paint):
     src = source(tmp_path, f"q 40 270 300 200 re W {paint}")
     out = tmp_path / "tagged.pdf"
     with pytest.raises(AccessibleExportRefusal, match="PDFUA_UNSUPPORTED_CONTENT"):
+        export(src, out)
+    assert not out.exists()
+
+
+def change_crop(src, box):
+    with pikepdf.open(src, allow_overwriting_input=True) as pdf:
+        pdf.pages[0].CropBox = box
+        pdf.save(src)
+
+
+@pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+@pytest.mark.parametrize("path", ["", "650 300 300 100 re W n", "650 300 300 100 re W* n"])
+def test_oversized_crop_cannot_enlarge_media(tmp_path, rotation, path):
+    src = source(tmp_path, f"q {path} 1 0 0 1 600 0 cm", rotation=rotation)
+    change_crop(src, [0, 0, 1000, 792])
+    out = tmp_path / "tagged.pdf"
+    export(src, out)
+    # Inspect the actual MCID association. A text extractor may independently
+    # clip the string, leaving a misleadingly empty paragraph in its report.
+    marks = read_marks(out)
+    assert marks["Extra"] == "/Artifact"
+    assert marks["Restored"] != "/Artifact"
+
+
+@pytest.mark.parametrize("box,code", [
+    ([0, 0, 1000, 792], "UNCERTAIN_TEXT_CLIP"),
+    ([650, 100, 900, 700], "INVALID_PAGE_BOX"),
+])
+def test_partial_or_empty_media_intersection_is_refused(tmp_path, box, code):
+    src = source(tmp_path, "q 1 0 0 1 502 0 cm")
+    change_crop(src, box)
+    out = tmp_path / "tagged.pdf"
+    with pytest.raises(AccessibleExportRefusal, match=f"PDFUA_{code}: Page 1"):
+        export(src, out)
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("operators,code", [
+    ("3 Tr", "UNVERIFIED_INVISIBLE_TEXT"),
+    ("1 Tr 1 0 0 1 480 0 cm", "UNCERTAIN_TEXT_CLIP"),
+    ("2 Tr 1 0 0 1 480 0 cm", "UNCERTAIN_TEXT_CLIP"),
+    ("7 Tr", "UNCERTAIN_TEXT_CLIP"),
+    ("8 Tr", "UNCERTAIN_TEXT_CLIP"),
+])
+def test_unproven_visibility_is_not_treated_as_a_cell_or_paragraph(tmp_path, operators, code):
+    src = source(tmp_path, "q " + operators)
+    out = tmp_path / "tagged.pdf"
+    out.write_bytes(b"previous")
+    with pytest.raises(AccessibleExportRefusal, match=f"PDFUA_{code}: Page 1") as exc:
+        export(src, out)
+    assert "Extra" not in str(exc.value)
+    assert out.read_bytes() == b"previous"
+
+
+def test_unused_invisible_mode_does_not_hide_later_visible_text(tmp_path):
+    src = source(tmp_path, "q 3 Tr 0 Tr")
+    out = tmp_path / "tagged.pdf"
+    export(src, out)
+    assert read_marks(out)["Extra"] == "/P"
+
+
+def test_existing_tagged_overlay_keeps_its_semantic_text(tmp_path):
+    # Synthetic OCR-style overlay. The visible duplicate is artifact ink and
+    # only the matching non-painting run belongs to the verified structure.
+    src = source(tmp_path, "q")
+    tagged = tmp_path / "tagged.pdf"
+    export(src, tagged)
+    with pikepdf.open(tagged, allow_overwriting_input=True) as pdf:
+        page = pdf.pages[0]
+        raw = page.Contents.read_bytes()
+        start = raw.rindex(b"BT", 0, raw.index(b"(Extra) Tj"))
+        end = raw.index(b"ET", start) + 2
+        ink = raw[start:end]
+        page.Contents = pikepdf.Stream(
+            pdf, b"/Artifact BMC\n" + ink + b"\nEMC\n" +
+            raw[:start] + ink.replace(b"BT", b"BT 3 Tr") + raw[end:]
+        )
+        pdf.save(tagged)
+    out = tmp_path / "reopened.pdf"
+    export(tagged, out, existing=True)
+    with pikepdf.open(out) as pdf:
+        content = pdf.pages[0].Contents.read_bytes()
+        assert content.count(b"(Extra) Tj") == 2
+        assert b"3 Tr" in content
+    assert read_marks(out)["Extra"] == "/P"
+
+
+def test_unknown_ink_bounds_on_cropped_sheet_refuse(tmp_path):
+    src = source(tmp_path, "q")
+    with pikepdf.open(src, allow_overwriting_input=True) as pdf:
+        for _, font in pdf.pages[0].Resources.Font.items():
+            if font.Subtype == pikepdf.Name.TrueType:
+                del font.FontDescriptor["/FontBBox"]
+        pdf.save(src)
+    out = tmp_path / "tagged.pdf"
+    with pytest.raises(AccessibleExportRefusal, match="PDFUA_UNCERTAIN_TEXT_CLIP: Page 1"):
         export(src, out)
     assert not out.exists()

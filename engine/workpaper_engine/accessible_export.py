@@ -140,22 +140,35 @@ def _inherited(node: Any, key: str) -> Any:
     return None
 
 
-def _safe_page_geom(page_obj: Any) -> PageGeom:
+def _safe_page_geom(page_obj: Any, page_num: int) -> PageGeom:
+    # A CropBox can trim the physical sheet, but never enlarge it. Use the
+    # same page-space intersection for path clips, reading axes and notes.
     raw_media = _inherited(page_obj, "/MediaBox")
-    if isinstance(raw_media, Array) and len(raw_media) == 4:
-        media = [float(v) for v in raw_media]
-    else:
-        media = [0.0, 0.0, 612.0, 792.0]
     raw_crop = _inherited(page_obj, "/CropBox")
-    if isinstance(raw_crop, Array) and len(raw_crop) == 4:
-        crop = [float(v) for v in raw_crop]
-    else:
-        crop = media
+    if raw_crop is None:
+        raw_crop = raw_media
+    for box in (raw_media, raw_crop):
+        if (not isinstance(box, Array) or len(box) != 4
+                or any(_finite_number(v) is None for v in box)):
+            raise AccessibleExportRefusal(
+                "INVALID_PAGE_BOX",
+                f"Page {page_num} has an unreadable MediaBox or CropBox. Repair the page bounds before exporting.",
+            )
+    media = tuple(map(float, raw_media))
+    declared = tuple(map(float, raw_crop))
+    crop = (max(media[0], declared[0]), max(media[1], declared[1]),
+            min(media[2], declared[2]), min(media[3], declared[3]))
+    if crop[0] >= crop[2] or crop[1] >= crop[3]:
+        raise AccessibleExportRefusal(
+            "INVALID_PAGE_BOX",
+            f"Page {page_num} has no visible area shared by its MediaBox and CropBox. "
+            "Correct the page bounds before exporting.",
+        )
     raw_rot = _inherited(page_obj, "/Rotate")
     rotate = int(raw_rot) % 360 if _is_int(raw_rot) else 0
     if rotate not in (0, 90, 180, 270):
         rotate = 0
-    return PageGeom(crop=(crop[0], crop[1], crop[2], crop[3]), rotate=rotate)
+    return PageGeom(crop=crop, rotate=rotate)
 
 
 def _stream_non_empty(obj: Any) -> bool:
@@ -822,7 +835,7 @@ def _parse_page_content(page: Any, page_index: int) -> _PagePlan:
         cmap, code_len = cmap_cache[fname]
         return fobj, cmap, code_len, simple_cache[fname]
 
-    geom = _safe_page_geom(page.obj)
+    geom = _safe_page_geom(page.obj, page_num)
     dw, dh = geom.display_size
 
     identity = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
@@ -841,8 +854,8 @@ def _parse_page_content(page: Any, page_index: int) -> _PagePlan:
     clip: _Box | None = None
     path: list[tuple[str, list[Any]]] = []
     pending_clip = False
-    media = _inherited(page.obj, "/MediaBox")
-    cropped_page = isinstance(media, Array) and tuple(map(float, media)) != geom.crop
+    raw_crop = _inherited(page.obj, "/CropBox")
+    cropped_page = raw_crop is not None and raw_crop != _inherited(page.obj, "/MediaBox")
     uncertain_crop = False
     gs_stack: list[tuple[tuple[float, ...], str, float, float, float, float, float, float, int, _Box | None]] = []
     user_unit = _finite_number(page.obj.get("/UserUnit", 1))
@@ -989,11 +1002,10 @@ def _parse_page_content(page: Any, page_index: int) -> _PagePlan:
         elif op == "Ts" and operands:
             if (value := _finite_number(operands[0])) is not None:
                 rise = value
-        elif op == "Tr" and operands:
-            if _is_int(operands[0]):
-                render_mode = operands[0]
-            else:
-                crop_geometry_known = False
+        elif op == "Tr":
+            if len(operands) != 1 or not _is_int(operands[0]) or not 0 <= operands[0] <= 7:
+                raise _clip_refusal(page_num)
+            render_mode = operands[0]
         elif op == "Tm" and len(operands) >= 6:
             try:
                 tm = tlm = tuple(float(operands[i]) for i in range(6))
@@ -1075,11 +1087,26 @@ def _parse_page_content(page: Any, page_index: int) -> _PagePlan:
 
             # The origin envelope includes each glyph after intervening TJ adjustments.
             # Crop proof is separate from layout and is restricted to ordinary fill text.
-            if render_mode >= 4:
-                # Text clipping changes the clip at ET without a path operator.
-                raise _clip_refusal(page_num)
+            if render_mode == 3:
+                # Untagged invisible text may be OCR. Neither the mode nor a
+                # producer marker proves it corresponds to visible page ink.
+                raise AccessibleExportRefusal(
+                    "UNVERIFIED_INVISIBLE_TEXT",
+                    f"Page {page_num} contains invisible text that may be an OCR layer. "
+                    "Use a verified tagged source or make the text visible before exporting. "
+                    "No output was written.",
+                )
+            if render_mode != 0:
+                # Glyph bounds alone cannot account for stroke joins or text
+                # that modifies the clip at ET without a path operator.
+                raise AccessibleExportRefusal(
+                    "UNCERTAIN_TEXT_CLIP",
+                    f"Page {page_num} uses stroked or clipping text whose visibility cannot "
+                    "be verified. Use fully visible, fill-only text or a verified tagged source "
+                    "before exporting. No output was written.",
+                )
             bounds = None
-            if (crop_geometry_known and position_known and render_mode == 0 and font_size and tz
+            if (crop_geometry_known and position_known and font_size and tz
                     and min_origin <= max_origin):
                 if current_font not in crop_font_cache:
                     crop_font_cache[current_font] = _crop_font_bounds(fobj)
@@ -1097,7 +1124,7 @@ def _parse_page_content(page: Any, page_index: int) -> _PagePlan:
                 continue
             if clip is not None and (bounds is None or not _inside(bounds, clip)):
                 raise _clip_refusal(page_num)
-            if cropped_page and bounds and not _inside(bounds, geom.crop):
+            if (bounds is None and cropped_page) or (bounds and not _inside(bounds, geom.crop)):
                 # Preserve the more specific mixed-direction diagnosis when applicable.
                 uncertain_crop = True
             trm_end = _mat_mul(tm, ctm)
@@ -1600,10 +1627,7 @@ def _plan_native_notes(pdf: pikepdf.Pdf) -> list[list[_NotePlan]]:
                 )
             seen_gens[gen] = page_num
 
-        geom = _safe_page_geom(page.obj)
-        if geom.crop_w <= 0 or geom.crop_h <= 0:
-            if notes:
-                raise _refuse_annotation(page_num, "the page has no usable CropBox for placing notes")
+        geom = _safe_page_geom(page.obj, page_num)
         popup_by_gen = {p.objgen: p for p in popups}
         claimed_popups: set[tuple[int, int]] = set()
 
@@ -1867,9 +1891,7 @@ def _audit_annotations(
             if "/T" in annot and _plain_pdf_text(annot.get("/T")) is None:
                 errors.append(f"{label} has an unreadable /T author.")
             try:
-                note_geom: PageGeom | None = _safe_page_geom(page.obj)
-                if note_geom.crop_w <= 0 or note_geom.crop_h <= 0:
-                    note_geom = None
+                note_geom: PageGeom | None = _safe_page_geom(page.obj, page_num)
             except (TypeError, ValueError):
                 note_geom = None
             rect_problem = _note_rect_problem(annot, note_geom)
