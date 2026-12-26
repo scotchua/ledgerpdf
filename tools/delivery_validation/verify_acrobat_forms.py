@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 from hashlib import sha256
+from itertools import permutations
 import json
 from pathlib import Path
 import shutil
@@ -140,6 +141,45 @@ def _numeric_boxes(path: Path) -> dict:
     return boxes
 
 
+def _check_cross_saves(captures: list[tuple[str, Path]]) -> None:
+    """Use each Acrobat save as both a starting point and an independent target."""
+    # Only change inputs. Copying calculated fields would hide a broken calculation chain.
+    inputs = {
+        "01_schedule_c_chained_sums": ("wages",),
+        "02_invoice_exact_product_and_total": ("qty_1", "price_1"),
+        "03_percent_rounding_and_cap": ("base_amt", "carryover", "statutory_cap", "tentative_ded"),
+    }
+    references = {path: _numeric_boxes(path) for _, path in captures}
+    original = {path: _sha(path) for path in references}
+    with tempfile.TemporaryDirectory(prefix="lpdf-resave-") as directory:
+        for name, keys in inputs.items():
+            variants = [path for form, path in captures if form == name]
+            assert len(set(variants)) >= 2, (name, "need distinct Acrobat saves")
+            for start, end in permutations(variants, 2):
+                changed = [key for key in keys if references[start][key][0] != references[end][key][0]]
+                assert changed, (name, start.name, end.name, "no input change")
+                source = start
+                for step, target in enumerate((end, start)):
+                    expected = references[target]
+                    edits = {key: "" if expected[key][0] is None else str(expected[key][0]) for key in changed}
+                    out = Path(directory) / f"{start.stem}-{end.stem}-{step}.pdf"
+                    before = _sha(source)
+                    _fill(source, out, edits, keep_precision=True)
+                    context = (name, start.name, end.name, step)
+                    assert _sha(source) == before, (context, "source changed")
+                    saved = _numeric_boxes(out)
+                    assert saved.keys() == expected.keys(), (context, "saved field set changed")
+                    for key, value in saved.items():
+                        assert value == expected[key], (context, key, value, expected[key])
+                    fields = _fields(out)
+                    assert fields.keys() == expected.keys(), (context, "listed field set changed")
+                    for key, field in fields.items():
+                        displayed = field.get("display_value", field["value"])
+                        assert displayed == expected[key][1], (context, key, displayed, expected[key][1])
+                    source = out
+    assert all(_sha(path) == digest for path, digest in original.items()), "Acrobat capture changed"
+
+
 def form05_same_results_on_the_fixed_forms():
     cases = [("01_schedule_c_chained_sums", {}), ("01_schedule_c_chained_sums", {"wages": "51000.00"}),
              ("02_invoice_exact_product_and_total", {}), ("02_invoice_exact_product_and_total", {"qty_1": "15"}),
@@ -156,11 +196,14 @@ def form05_same_results_on_the_fixed_forms():
              ("04_ledgerpdf_only_tax_worksheet", {"opt_credit": "625.00"}),
              ("04_ledgerpdf_only_tax_worksheet", {"gross_income": "120000.00"})]
     seen, wrong = [], []
+    captures = []
     with tempfile.TemporaryDirectory(prefix="lpdf-form05-") as folder:
         for index, (name, edits) in enumerate(cases):
             src, theirs, ours = (Path(folder) / f"{kind}{index}.pdf" for kind in ("case", "acrobat", "ledger"))
             shutil.copy2(CORPUS / f"{name}.pdf", src)
             run(src, f"var e={json.dumps(edits)};for(var k in e)this.getField(k).value=e[k];this.calculateNow();", theirs)
+            if not name.startswith("04"):
+                captures.append((name, theirs))
             keep_precision = "base_amt" in edits
             if edits:
                 _fill(src, ours, edits, keep_precision=keep_precision)
@@ -196,6 +239,7 @@ def form05_same_results_on_the_fixed_forms():
             row = {"form": name, "edit": edits, "preserve_input_precision": keep_precision, "different": {k: [pair[0][k], pair[1][k]] for k in pair[0] if pair[0][k] != pair[1][k]}}
             seen.append(row)
             wrong += [row] if row["different"] else []
+        _check_cross_saves(captures)
     assert not wrong, wrong
     return seen
 

@@ -8,7 +8,7 @@ The single-edit results below were recorded on 2026-12-24 with Acrobat 26.003.22
 (cd tools/delivery_validation && python -c 'from verify_acrobat_forms import form05_same_results_on_the_fixed_forms as verify; print(verify())')
 ```
 
-The verifier compares both the saved numeric values and the displayed text of all the fields in these four fixtures. Worksheet 04 has separate expectations for calculations that run only in LedgerPDF.
+The verifier compares both the saved numeric values and the displayed text of all the fields in these four fixtures. For forms 01 through 03 it then starts with each Acrobat save, changes only the inputs needed to match each other saved version of that form, and reverses the changes in another copy. The 80 pairs of saves check stored numbers, painted text, and values displayed on reopening. The test keeps extra decimal places and checks that the input files stay unchanged. Worksheet 04 has separate expectations for calculations that run only in LedgerPDF.
 
 To check by hand, open each PDF in **Adobe Acrobat Pro / Reader** (not a browser preview), edit the single input field listed below, press `Tab` to trigger recalculation, and record the exact result.
 
